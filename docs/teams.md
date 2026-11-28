@@ -2662,7 +2662,7 @@ The host keeps those numbers per run and per goal cycle, and the owner reads the
 - `configured` and `label` come from the project's checks at the time of the read. `label` is the command and its arguments joined by spaces, cut at 200 characters (code points, so no character is split). A series whose command is no longer configured has `configured: false` and no `label`; a client can show its name and a short prefix of its digest. The read compares only with the project's configured checks. When the team established a run's checks, or the run verifies with its own check list from a handoff, a series reads as configured, with a label, only when its command is also among the project's checks; for a project that configures none, never.
 - `omittedSeries` counts the series past 8. `omittedValues` sums the entries' `more`. `dropped` is the goal's count of entries retention removed.
 
-The roles are owner, controller, and viewer, as for the objective record and verdicts reads. An unknown goal is `404`. The relay allows this one `GET` (`remote-access.ts`), so a relay device reads the curve and the bounds below. No web, phone, or CLI view shows the curve yet.
+The roles are owner, controller, and viewer, as for the objective record and verdicts reads. An unknown goal is `404`. The relay allows this one `GET` (`remote-access.ts`), so a relay device reads the curve and the bounds below. The phone shows the curve (`GoalDetail`) and does not read `bounds`; no web or CLI view shows the curve yet.
 
 **Metric criteria and the bound overlay.** A `metric` criterion (see Owner pins and metric criteria under the Objective Record) names a configured team command and a metric name, and carries a `bound` and pins. At a reviewed head, the register pass reads the reviewed observations for that `(command, name)`, the same numbers this section stores, and writes one receipt of kind `metric`.
 
@@ -4576,7 +4576,7 @@ mutation returns the current Goal or Team record.
 | `POST /api/goals/:id/pause`, `/resume`, `/cancel` | `requestId`, `revision` | Owner |
 | `POST /api/goals/:id/extend` | `requestId`, `revision`, `minutes` (5–1,440) | Owner |
 | `GET /api/goals/:id/verdicts` | None; returns each cycle's provisional verdict with its criteria; the relay refuses it | Owner, controller, or viewer |
-| `GET /api/goals/:id/metrics` | None; returns the curve of numbers the goal's checks reported (see [Reported numbers](#reported-numbers)); the relay refuses it | Owner, controller, or viewer |
+| `GET /api/goals/:id/metrics` | None; returns the curve of numbers the goal's checks reported (see [Reported numbers](#reported-numbers)); the relay allows it, and the read carries each point's metric-criterion bounds | Owner, controller, or viewer |
 | `POST /api/goals/:id/outcome` | `requestId`, `revision`, `result`, `summary`, `evidence`; optional `verdictId` and `continue` (see [Verdicts](#verdicts)) | Owner/controller |
 
 Creation requires `requestId` (UUID), `projectId`, `title` (up to 100 characters),

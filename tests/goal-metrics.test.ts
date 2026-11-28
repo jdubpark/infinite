@@ -222,3 +222,14 @@ test("a bound is shown only on the series of its own command, also when another 
   const ids = (command: TeamCommand) => read.series.find(item => item.command === commandDigest(command))!.points[0]!.bounds?.map(bound => bound.criterion);
   assert.deepEqual([ids(lint), ids(unit)], [["c1"], ["c4"]]);
 });
+
+test("a read with a bound overlay holds only the listed fields and nothing else from the record", () => {
+  const state: GoalMetrics = { dropped: 0, entries: [{ ...entry("run-1", [[lint, "speed", 10, 10]]), bounds: [boundOf("c1", lint, "speed", { atLeast: 1 })] }] };
+  const read = goalMetricsRead(JSON.parse(JSON.stringify(state)), cycles("run-1"), [lint]);
+  assert.deepEqual(Object.keys(read).sort(), ["dropped", "omittedSeries", "omittedValues", "series"]);
+  const series = read.series[0]!;
+  assert.deepEqual(Object.keys(series).sort(), ["command", "configured", "label", "name", "points"]);
+  const point = series.points[0]!;
+  assert.deepEqual(Object.keys(point).sort(), ["at", "bounds", "cycle", "head", "revision", "run", "value"]);
+  assert.deepEqual(Object.keys(point.bounds![0]!).sort(), ["atLeast", "atMost", "criterion", "digest", "unit"]);
+});

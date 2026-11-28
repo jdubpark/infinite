@@ -315,15 +315,17 @@ test("met needs every pin to hold at the reviewed head", () => {
     find(composeVerdict(input({ receipts, pins, changedPaths })).criteria, "c4");
   assert.equal(composed(pinsFor(part9())).state, "met");
   assert.equal(composed(pinsFor(part9()), { paths: [PINNED], truncated: true }).state, "met", "the change list no longer decides a pin");
-  const unverified: PinState[] = ["missing", "not-regular", "capped", "unreadable", "not-run", "unverified"];
+  const unverified: PinState[] = ["capped", "unreadable", "not-run", "unverified"];
   for (const state of unverified) {
     const row = composed(pinsFor(part9(), state));
     assert.equal(row.state, "inconclusive", state);
     assert.equal(row.reason, "pin-unverified", state);
   }
-  const changed = composed(pinsFor(part9(), "changed"));
-  assert.equal(changed.state, "inconclusive");
-  assert.equal(changed.reason, "pinned-changed");
+  for (const state of ["changed", "missing", "not-regular"] as PinState[]) {
+    const row = composed(pinsFor(part9(), state));
+    assert.equal(row.state, "inconclusive", state);
+    assert.equal(row.reason, "pinned-changed", state);
+  }
   for (const [name, pins] of [
     ["no result", undefined],
     ["another head", pinsFor(part9(), "holds", OLD)],

@@ -58,6 +58,6 @@ export function pinReason(criterion: Pick<Criterion, "id" | "pinned">, head: str
   const found = pins?.head === head ? pins.criteria[criterion.id] : undefined;
   if (found === undefined || found.pinDigest !== pinDigest(pinned)) return "pin-unverified";
   if (!pinned.every(pin => found.entries.filter(entry => entry.path === pin.path).length === 1)) return "pin-unverified";
-  if (found.entries.some(entry => entry.state === "changed")) return "pinned-changed";
+  if (found.entries.some(entry => entry.state === "changed" || entry.state === "missing" || entry.state === "not-regular")) return "pinned-changed";
   return found.entries.every(entry => entry.state === "holds") ? undefined : "pin-unverified";
 }

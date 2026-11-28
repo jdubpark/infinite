@@ -14,7 +14,7 @@ import { TeamError, assertMemberReadOnly } from "./team-workspace.js";
 import { commandStopReasons, stopFenced } from "./team-command-fence.js";
 import { HOST_LOAD_REASON_PREFIX } from "./host-load.js";
 import { permissionEvidenceHash } from "./team-permissions.js";
-import { activeMember, answerFeedback, livePermissionRecoveryStatuses, permissionCoordinatorDecision, terminalPermissionCoordinator, timestamp, type TeamKernel } from "./team-kernel.js";
+import { activeMember, answerFeedback, assignment, livePermissionRecoveryStatuses, permissionCoordinatorDecision, terminalPermissionCoordinator, timestamp, type TeamKernel } from "./team-kernel.js";
 import { expireQueuedPermissionReview, isBenignFenceError, isBenignStopError, type TeamDiagnostics } from "./team-diagnostics.js";
 import type { TeamReviewFeedback } from "./team-review-feedback.js";
 import { recoverableOperationFailure, recoverableUnattributedResult } from "./team-recovery.js";
@@ -267,7 +267,8 @@ export class TeamStepper {
             continue;
           }
           if (!member.report) {
-            const state = await this.host.manager.state(member.sessionId);
+            let state = await this.host.manager.state(member.sessionId);
+            if (state.status === "unavailable") state = (await this.host.manager.confirmDeadTeamSession?.(member.sessionId, assignment(member), state)) ?? state;
             syncObservedMemberState(run, member, state, timestamp());
             const journalDrained = !page.more && member.cursor >= state.seq;
             if (state.status === "exited" && (page.more || member.cursor < state.seq)) { this.host.save(stored); continue; }

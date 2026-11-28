@@ -333,7 +333,7 @@ test("met needs every pin to hold at the reviewed head", () => {
     ["another digest", { head: HEAD, criteria: { c4: { pinDigest: "f".repeat(64), entries: [{ path: PINNED, state: "holds" as const }] } } }],
     ["no entry for the path", { head: HEAD, criteria: { c4: { pinDigest: pinDigest(part9()[4]!.pinned!), entries: [] } } }],
     ["two entries for the path", { head: HEAD, criteria: { c4: { pinDigest: pinDigest(part9()[4]!.pinned!), entries: [{ path: PINNED, state: "holds" as const }, { path: PINNED, state: "holds" as const }] } } }],
-    ["an entry that does not hold beside one that does", { head: HEAD, criteria: { c4: { pinDigest: pinDigest(part9()[4]!.pinned!), entries: [{ path: PINNED, state: "holds" as const }, { path: "x", state: "missing" as const }] } } }],
+    ["an entry that does not hold beside one that does", { head: HEAD, criteria: { c4: { pinDigest: pinDigest(part9()[4]!.pinned!), entries: [{ path: PINNED, state: "holds" as const }, { path: "x", state: "unreadable" as const }] } } }],
   ] as const) {
     assert.equal(composed(pins as PinResult | undefined).reason, "pin-unverified", name);
   }

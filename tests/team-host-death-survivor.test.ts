@@ -44,7 +44,7 @@ function noted(log: string, word: string) {
 
 test("a command that ignores SIGTERM and outlives a host killed between the stop's SIGTERM and SIGKILL still holds its run's directories, by the operation record the dead host left, against the owner's delete and retention while it runs", {
   timeout: 240_000, skip: notInSuite,
-}, async t => {
+}, async () => {
   execFileSync("sudo", ["-n", "-u", SELF, "--", process.execPath, "-e", ""], { stdio: "ignore", timeout: 10_000 });
   const dir = mkdtempSync("/tmp/team-survivor-");
   chmodSync(dir, 0o777);
@@ -74,16 +74,13 @@ test("a command that ignores SIGTERM and outlives a host killed between the stop
     const cancelled = await f.host.fetchApi(`/teams/${id}/cancel`, "owner", { requestId: randomUUID(), revision: running.revision });
     assert.equal(cancelled.body?.status, "cancelled", JSON.stringify(cancelled.body));
     await waitFor(async () => noted(log, "term"), pids => pids.includes(survivor!), 20_000);
-    await f.host.stopApi();
-    assert.equal(alive(survivor!), true, "the command outlived the host's SIGKILL, which fell before the stop's own");
     const runDirectory = dirname(running.workspace);
     const file = join(f.host.config.stateDir, "teams", `${id}.sealed`);
-    const onDisk = () => unseal<{ run: { status: string }; pending?: { kind: string; failure?: unknown; witness?: unknown }; leftover?: unknown }>(readFileSync(f.host.config.keyFile), `team:${id}`, readFileSync(file, "utf8"));
-    const dead = onDisk();
-    t.diagnostic(`after the host death: ${JSON.stringify({ status: dead.run.status, pending: dead.pending && { kind: dead.pending.kind, failure: dead.pending.failure, witness: Boolean(dead.pending.witness) }, leftover: dead.leftover })}`);
+    const onDisk = () => unseal<{ run: { status: string }; pending?: { kind: string; failure?: unknown; witness?: unknown; recording?: boolean }; leftover?: unknown }>(readFileSync(f.host.config.keyFile), `team:${id}`, readFileSync(file, "utf8"));
+    await waitFor(async () => onDisk().pending?.recording, recording => !recording, 3_000);
+    await f.host.stopApi();
+    assert.equal(alive(survivor!), true, "the command outlived the host's SIGKILL, which fell before the stop's own");
     await f.host.start();
-    const restarted = onDisk();
-    t.diagnostic(`after the restart: ${JSON.stringify({ status: restarted.run.status, pending: restarted.pending && { kind: restarted.pending.kind, failure: restarted.pending.failure }, leftover: restarted.leftover })}`);
     const held = await waitFor(() => f.get(id), run => run.pendingOperation?.processes === "running", 30_000);
     assert.equal(held.status, "cancelled");
     assert.equal(held.leftoverProcesses, undefined, "the restarted host holds the run by its operation record, which it kept, not by a leftover record");
@@ -103,9 +100,6 @@ test("a command that ignores SIGTERM and outlives a host killed between the stop
       if (existsSync(runDirectory)) last = await f.host.fetchApi(`/teams/${id}`, "owner", undefined, {}, "DELETE");
       return existsSync(runDirectory);
     }, present => !present, 60_000).catch(() => {});
-    const final = await f.get(id).catch(() => undefined);
-    t.diagnostic(`the final view: ${JSON.stringify({ pending: final?.pendingOperation, events: final?.events.slice(-3).map(event => event.text) })}`);
-    t.diagnostic(`survivor alive: ${alive(survivor!)}; tail of the table: ${execFileSync("ps", ["-eo", "pid,user,stat,args"], { encoding: "utf8" }).split("\n").slice(0, 40).join(" | ")}`);
     assert.equal(existsSync(runDirectory), false, `the directories are removed once the survivor ended: ${JSON.stringify(last)}`);
   } finally {
     writeFileSync(release, "done");

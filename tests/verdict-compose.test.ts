@@ -42,9 +42,12 @@ function record(criteria: Criterion[], extra: LogEntry[] = [], entries = 1): Obj
   const log: LogEntry[] = Array.from({ length: entries }, (_, index) => ({
     seq: index + 1, at: AT, version: 1, actor: "owner", authority: "direction", op: "record.created", target: RUN,
   }));
-  const withExtra = [...log, ...extra.map((entry, index) => ({ ...entry, seq: log.length + index + 1 }))];
+  const promotion: LogEntry[] = criteria.some(item => item.pinned !== undefined)
+    ? [{ seq: 0, at: AT, version: 1, actor: "owner", authority: "direction", op: "schema.promoted", target: "schema", before: { inline: { schemaVersion: 1 } }, after: { inline: { schemaVersion: 2 } } }]
+    : [];
+  const withExtra = [...log, ...promotion, ...extra].map((entry, index) => ({ ...entry, seq: index + 1 }));
   const body: Omit<ObjectiveRecord, "digest"> = {
-    schemaVersion: 1, owner: { kind: "run", runId: RUN }, version: 1,
+    schemaVersion: promotion.length > 0 ? 2 : 1, owner: { kind: "run", runId: RUN }, version: 1,
     statement: { objective: "Rank founders", directions: [] }, definitions: [],
     constraints: { allowedPaths: ["."], excludedPaths: [], rules: [] }, nonGoals: [], ownerEvidence: [],
     criteria, assumptions: [], questions: [], rubricVersion: 1, log: withExtra,

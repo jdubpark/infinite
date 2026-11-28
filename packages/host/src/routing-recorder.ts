@@ -14,7 +14,7 @@ import { decideAutoEscalation, decideAutoScout, evaluateScout, type RouterEscala
 import { escalationFallback, fallbackProfile, PROFILE_MESSAGES, scoutFallback } from "./routing-rules.js";
 import { decisionKey, insertDecision, PAYLOAD_LIMIT_BYTES, readDecision } from "./routing-store.js";
 import type { RoutingPoint, TeamRunRouting } from "./routing-types.js";
-import { coversPoint, fixedRuleFailure, scoutCandidates, type TeamLineup, type TeamModelProfile, type TeamRun, type TeamScout } from "./team-types.js";
+import { coversPoint, fixedRuleFailure, scoutCandidates, type TeamLineup, type TeamModelProfile, type TeamRun, type TeamScout, type TeamTask } from "./team-types.js";
 import type { EvidenceStore } from "./evidence/store.js";
 import { TeamError } from "./team-workspace.js";
 
@@ -96,6 +96,15 @@ export class RoutingRecorder {
       return shadowPin();
     }
     return pin;
+  }
+
+  isExploratoryStart(run: TeamRun, task: TeamTask): boolean {
+    if (run.routing?.mode !== "auto" || task.routing?.by !== "router") return false;
+    try {
+      return this.store.read(db => readDecision(db, decisionKey(run.id, run.revision, db.index("task", task.id), "start", 1))?.explore === true);
+    } catch {
+      return false;
+    }
   }
 
   recordStart(input: RouterStart): void {

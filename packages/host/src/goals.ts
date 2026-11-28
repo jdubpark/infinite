@@ -12,6 +12,7 @@ import type { Config } from "./types.js";
 import { DEFAULT_TEAM_RETENTION, hostClosedBlockedReason, type CreateTeam, type TeamGoalContext, type TeamView } from "./team-types.js";
 import { addRollups, type StoredRollup } from "./team-usage.js";
 import { ceilingOf, cycleUsageSnapshot, snapshotRollup } from "./goal-cycle-usage.js";
+import { advanceGoalDigest, formatPreviousWork } from "./goal-cycle-digest.js";
 import { terminal, timeLimitReason, stoppingReason, ownerStopReason, trackingHoldPrefix, trackingHoldReason, repeatedFailuresReason, maxExtensionFailures, correctionEvent, launchRetryMs } from "./goal-reasons.js";
 import type { LinearService } from "./linear.js";
 import { applyFuseReason } from "./fuse/rules.js";
@@ -19,7 +20,7 @@ import type { FuseGate } from "./fuse/types.js";
 import { KeyedQueue, PendingCreates, mapConcurrent, pauseWithPendingCreates } from "./keyed-queue.js";
 import { readSignals } from "./signals/consume.js";
 import { addToPendingWake, type PendingWake, type SignalReader } from "./signals/types.js";
-import { cadenceDue, classifyCycle, cycleWakeOf, defaultWakeMinGapMinutes, foldedCycles, isReviewed, keptCycles, latestReviewed, maxFailedCycles, maxPreviousWork, restoreWake, runObjectiveLimitBytes, unresolvedOperation, wakeObjective, retryableCreationFailure } from "./goal-standing.js";
+import { cadenceDue, classifyCycle, cycleWakeOf, defaultWakeMinGapMinutes, foldedCycles, keptCycles, latestReviewed, maxFailedCycles, restoreWake, runObjectiveLimitBytes, unresolvedOperation, wakeObjective, retryableCreationFailure } from "./goal-standing.js";
 import { KEPT_PAUSED, LEFT_AS_IS, LEFT_PAUSED, STILL_HALTED, isHaltReason, pauseFailure, releaseRefusal, type HaltCovers, type HaltHeldBy, type HaltMark, type HaltOutcome } from "./halt/rules.js";
 import { correctionGate, correctionPins, creationGate, creationPins, digestEvent, correctGoalObjective, createGoalObjective, goalObjectiveNote, goalObjectiveView, goalRecordDigest, goalRecordPort, loadGoalObjective, ratingStamp, steerGoalObjective, type ObjectiveUnavailable } from "./objective-goals.js";
 import { objectivePromptsOn, objectiveRegisterOn } from "./objective-digest.js";
@@ -53,6 +54,7 @@ type Stored = {
 };
 const now = () => new Date().toISOString();
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+
 export class GoalService {
   private readonly records = new Map<string, Stored>();
   private readonly saved = new Map<string, string>();
@@ -711,6 +713,8 @@ export class GoalService {
           goal.activeTeamId = undefined;
           if (goal.standing) this.settleCycle(stored, cycle);
           else if (["running", "needs-input"].includes(goal.status)) {
+            const nextDigest = advanceGoalDigest(goal, cycle);
+            if (nextDigest) goal.digest = nextDigest;
             const deadlineStopped = goal.stopReason === "deadline" || goal.deadlineContinuation === true;
             const extendedDeadline = deadlineStopped && goal.deadlineContinuation === true && Date.now() < Date.parse(goal.deadlineAt);
             const reason = cycle.reason ?? "The active team stopped before producing a reviewed result.";
@@ -738,6 +742,8 @@ export class GoalService {
         if (goal.standing) { if (!goal.activeTeamId) this.settleCycle(stored, goal.cycles.find(value => value.teamId === team!.id)!, team); }
         else if (["running", "needs-input"].includes(goal.status) && !classified) {
           stored.endedAs = { teamId: team.id, status: team.status, headCommit: team.headCommit };
+          const endedCycle = goal.cycles.find(value => value.teamId === team!.id);
+          if (endedCycle) { const nextDigest = advanceGoalDigest(goal, endedCycle, team); if (nextDigest) goal.digest = nextDigest; }
           if (team.status === "blocked" || team.status === "cancelled") {
             const deadlineStopped = team.stopReason === "deadline" || goal.stopReason === "deadline" || goal.deadlineContinuation === true;
             if (deadlineStopped) { goal.stopReason = "deadline"; goal.deadlineContinuation = true; }
@@ -822,7 +828,7 @@ export class GoalService {
     const sourceIssue = goal.linear?.issue;
     const context: TeamGoalContext = { id: goal.id, revision: goal.revision, cycle, successCriteria: goal.successCriteria, nonGoals: goal.nonGoals, allowedPaths: goal.allowedPaths, evidence: goal.evidence,
       ...(sourceIssue ? { sourceIssue: { id: sourceIssue.id, identifier: sourceIssue.identifier, url: sourceIssue.url, title: sourceIssue.title, description: sourceIssue.description } } : {}),
-      previousWork: goal.cycles.filter(isReviewed).slice(-maxPreviousWork).map(value => `${value.brief?.title ?? `Feature ${value.cycle}`}: ${value.brief?.expectedOutcome ?? "Reviewed change"}`.slice(0, 2000)),
+      previousWork: formatPreviousWork(goal),
       deadlineAt: goal.deadlineAt, maxMembers, ...(parent ? { parentRunId: parent.teamId } : {}),
       extendMinutes: goal.extendMinutes ?? 0, ceilingAt: ceilingOf(goal), ...(pinned && "digest" in pinned ? { record: pinned.digest } : {}), ...criteriaRowsFor(stored, project) };
     const wake = goal.standing && useWake ? goal.pendingWake : undefined;
@@ -927,6 +933,8 @@ export class GoalService {
     cycle.class = classifyCycle({ status: cycle.status, stopReason: team?.stopReason, blockCode: team?.blockCode, deadlineStop: cycle.deadlineStop, ownerStop,
       fuseOpen: !ownerStop && this.fuse?.check({ projectId: goal.projectId }).state === "open" });
     cycle.settledAt = now();
+    const nextDigest = advanceGoalDigest(goal, cycle, team);
+    if (nextDigest) goal.digest = nextDigest;
     this.event(stored, `Cycle ${cycle.cycle} settled as ${cycle.class}.`);
     const unresolved = team && unresolvedOperation(team, this.teams.hasDeliveryAttempt(team.id));
     if (unresolved) {

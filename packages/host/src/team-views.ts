@@ -9,6 +9,7 @@ import { holdsWorkerSlot } from "./team-launcher.js";
 import { leftoverView } from "./team-leftover.js";
 import { validVerificationRecovery } from "./team-lifecycle.js";
 import { heldWaiting } from "./team-mutations.js";
+import { selectPermissionRecoveryHistory } from "./team-permissions.js";
 import { capacityCeiling } from "./team-planning.js";
 import type { TeamPublisher } from "./team-publisher.js";
 import { missingAgentReportReason, verificationRecoveryReason } from "./team-restore.js";
@@ -69,20 +70,7 @@ export class TeamViews {
     return true;
   }
   permissionRecoveryHistory(run: TeamRun): TeamPermissionRecoveryView[] {
-    const steps = (run.permissionRecovery?.steps ?? []).slice(-10);
-    const relevantActions = new Set(steps.map(step => step.action.toLowerCase()));
-    const stopWords = new Set(["about", "after", "before", "could", "from", "into", "needs", "permission", "prompt", "request", "same", "that", "this", "with"]);
-    const tokens = (value: string) => new Set((value.toLowerCase().match(/[a-z0-9][a-z0-9-]{3,}/g) ?? []).filter(word => !stopWords.has(word)));
-    const causes = [run.reason, run.recovery?.source.reason, ...steps.map(step => step.cause)].filter((value): value is string => Boolean(value));
-    const currentTokens = new Set(causes.flatMap(cause => [...tokens(cause)]));
-    if (!relevantActions.size && !currentTokens.size) return [];
-    return [...this.host.records.values()].filter(item => item.run.id !== run.id && item.run.projectId === run.projectId)
-      .flatMap(item => (item.run.permissionRecovery?.outcomes ?? []).map(({ requestId: _requestId, ...outcome }) => outcome))
-      .filter(outcome => relevantActions.has(outcome.action.toLowerCase()) || [...tokens(outcome.cause)].filter(token => currentTokens.has(token)).length >= 3)
-      .sort((a, b) => b.at.localeCompare(a.at)).slice(0, 5).map(outcome => ({
-        ...outcome, cause: boundedRecoveryText(outcome.cause), action: boundedRecoveryText(outcome.action),
-        decision: boundedRecoveryText(outcome.decision), consequence: boundedRecoveryText(outcome.consequence),
-      }));
+    return selectPermissionRecoveryHistory(run, this.host.records.values(), boundedRecoveryText);
   }
   private trackingHold(stored: Stored, tracking: TeamRun["linear"]) {
     const run = stored.run;

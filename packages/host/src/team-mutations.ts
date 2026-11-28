@@ -9,6 +9,7 @@ import { isBenignFenceError, type TeamDiagnostics } from "./team-diagnostics.js"
 import type { TeamReviewFeedback } from "./team-review-feedback.js";
 import { runObjectiveNote, steerRunObjective } from "./objective-runs.js";
 import type { TeamIntent } from "./team-intent.js";
+import type { TeamSearchRuntime } from "./team-search-runtime.js";
 import { capacityCeiling } from "./team-planning.js";
 import { recommendationOutcome } from "./question-recommendation.js";
 import type { Action, Mutation, Stored } from "./teams.js";
@@ -21,6 +22,7 @@ export type MutationsHost = Pick<TeamKernel, "commands" | "manager" | "config" |
   readonly fence: Pick<CommandFence, "recent" | "check" | "lift">;
   readonly reviewFeedback: Pick<TeamReviewFeedback, "resolveLegacyPullRequestBranch">;
   readonly intentChecks: Pick<TeamIntent, "answerNote">;
+  readonly searchRuntime: Pick<TeamSearchRuntime, "onHalt">;
   visible(id: string): Stored;
   view(stored: Stored): TeamView;
   emit(stored: Stored, kind: string, keyParts: readonly (string | number)[], ids: { memberId?: string; taskId?: string; revision?: number }, data: Record<string, unknown>): void;
@@ -28,7 +30,7 @@ export type MutationsHost = Pick<TeamKernel, "commands" | "manager" | "config" |
   mutation(stored: Stored, operation: string, body: Action | Mutation | TeamParallelism): boolean;
   admit(stored: Stored, operation: string, body: Action | Mutation | TeamParallelism): string | undefined;
   recordReceipt(stored: Stored, requestId: string, fingerprint: string): void;
-  memberStopped(stored: Stored, member: TeamMember, reason: MemberStopReason, detail?: MemberStopDetail): void;
+  memberStopped(stored: Stored, member: TeamMember, reason: MemberStopReason, detail?: MemberStopDetail): boolean;
   agentEligible(stored: Stored): boolean;
   fenceAgentDeliveries(runId: string): Promise<boolean>;
   finishLinkedPermissionRecovery(stored: Stored, decision: TeamPermissionDecision, cause: string, action: string, outcome: string, consequence: string): void;
@@ -65,6 +67,7 @@ export class TeamMutations {
       const objectiveNote = runObjectiveNote(stored, steerRunObjective(stored, body.requestId, timestamp())); if (objectiveNote) this.host.event(stored, objectiveNote);
       this.host.emit(stored, "run.revision-advanced", [stored.run.revision], {}, { cause: "steer", fromRevision: stored.run.revision - 1, baseChanged: false });
       stored.run.status = "planning"; stored.halt = "steer"; stored.run.reason = "Stopping earlier members before planning the updated request."; stored.run.blockCode = undefined;
+      if (stored.run.searches?.length) this.host.searchRuntime.onHalt(stored, "steer");
       stored.run.tasks = []; stored.run.review = undefined; stored.run.round = 0; stored.checkHead = undefined;
       stored.run.brief = undefined; stored.run.noChange = undefined;
       if (stored.run.discovery && !stored.run.discovery.completedAt) stored.run.discovery.completedAt = timestamp();

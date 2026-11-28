@@ -142,7 +142,7 @@ export class ProjectSourceService {
     const source = this.project(projectId).source;
     if (source?.mode !== "github" || this.status(projectId).mirrorHead === undefined) return undefined;
     const mirror = this.mirrorPath(projectId);
-    const result = await this.command(mirror, ["rev-parse", `refs/heads/${source.baseBranch}`], signal);
+    const result = await this.command(mirror, ["rev-parse", "--verify", `refs/heads/${source.baseBranch}`], signal);
     const commit = commandSucceeded(result) ? result.stdout.trim() : "";
     return /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit) ? { mirror, commit } : undefined;
   }

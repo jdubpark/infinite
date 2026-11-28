@@ -16,7 +16,7 @@ export const CORRECTION_LIMITS = {
   criterionCanonicalBytes: OBJECTIVE_LIMITS.inlineValueBytes,
 } as const;
 
-export type CheckInput = Exclude<Check, { kind: "command" } | { kind: "artifact" }>
+export type CheckInput = Exclude<Check, { kind: "command" } | { kind: "artifact" } | { kind: "metric" }>
   | { kind: "command"; run: TeamCommand }
   | { kind: "artifact"; path: string; count?: string };
 export type CriterionInput = { statement: string; check: CheckInput; threshold: Threshold; producer?: Criterion["producer"] };
@@ -26,7 +26,8 @@ export type CorrectionOp =
   | { op: "criterion.retire"; id: string }
   | { op: "criterion.confirm"; id: string }
   | { op: "assumption.set"; id: string; status: "verified" | "refuted" }
-  | { op: "rating.record"; subject: string; score: number };
+  | { op: "rating.record"; subject: string; score: number }
+  | { op: "schema.promote"; to: 2 };
 export const RATING_SCALE = { min: 1, max: 5, step: 0.5 } as const;
 export type Correction = { requestId: string; version: number; ops: CorrectionOp[] };
 
@@ -47,12 +48,15 @@ const checkInputSchema = z.union([
   z.strictObject({ kind: z.literal("owner-rating"), subject: idSchema }),
 ]);
 
-export const criterionInputSchema: z.ZodType<CriterionInput> = z.strictObject({
+const criterionFields = {
   statement: statementSchema,
   check: checkInputSchema,
   threshold: thresholdSchema,
   producer: z.enum(["host", "evaluator", "owner"]).optional(),
-});
+};
+
+export const criterionInputSchema: z.ZodType<CriterionInput> = z.strictObject(criterionFields);
+export const intentCriterionSchema: z.ZodType<CriterionInput> = z.strictObject(criterionFields);
 
 const correctionOpSchema: z.ZodType<CorrectionOp> = z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("criterion.add"), criterion: criterionInputSchema }),
@@ -66,6 +70,7 @@ const correctionOpSchema: z.ZodType<CorrectionOp> = z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("criterion.retire"), id: idSchema }),
   z.strictObject({ op: z.literal("criterion.confirm"), id: idSchema }),
   z.strictObject({ op: z.literal("assumption.set"), id: idSchema, status: z.enum(["verified", "refuted"]) }),
+  z.strictObject({ op: z.literal("schema.promote"), to: z.literal(2) }),
   z.strictObject({
     op: z.literal("rating.record"),
     subject: idSchema,

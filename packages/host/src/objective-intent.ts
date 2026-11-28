@@ -3,7 +3,7 @@ import { z } from "zod";
 import { canonicalJson } from "./evidence/crypto.js";
 import { findSecret } from "./evidence/secret-scan.js";
 import { recordDigestFor } from "./objective-digest.js";
-import { commandDigest, criterionInputSchema } from "./objective-input.js";
+import { commandDigest, intentCriterionSchema } from "./objective-input.js";
 import type { CriterionInput } from "./objective-input.js";
 import { CORRECTION_LOG, criterionFromInput, nextCriterionId } from "./objective-ops.js";
 import { INTENT_OPS, logValue, objectiveError } from "./objective-record.js";
@@ -110,7 +110,7 @@ function splitDerived(raw: unknown): { derivedFrom: string; rest: Record<string,
 
 function criterionVerdict(raw: unknown, statement: IntentStatement | undefined, configured: readonly TeamCommand[]): Verdict<{ input: CriterionInput; derivedFrom: string }> {
   const split = splitDerived(raw);
-  const parsed = split ? criterionInputSchema.safeParse(split.rest) : undefined;
+  const parsed = split ? intentCriterionSchema.safeParse(split.rest) : undefined;
   if (!split || !parsed?.success) return { ok: false, drop: "shape" };
   if (findSecret(raw, NO_OWN)) return { ok: false, drop: "secret" };
   const texts = statement ? [statement.objective, ...statement.directions] : [];

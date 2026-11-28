@@ -2,7 +2,7 @@ import { findSecret } from "./evidence/secret-scan.js";
 import { commandDigest, CORRECTION_LIMITS } from "./objective-input.js";
 import type { CheckInput, Correction, CorrectionOp, CriterionInput } from "./objective-input.js";
 import { objectiveError, logValue, type ObjectiveErrorCode } from "./objective-record.js";
-import { OBJECTIVE_LIMITS, canonicalBytes, cappedBytes, objectiveRecordSchema, producerOf, recordDigest, thresholdFits } from "./objective-types.js";
+import { OBJECTIVE_LIMITS, SCHEMA_PROMOTED_OP, canonicalBytes, cappedBytes, objectiveRecordSchema, producerOf, recordDigest, thresholdFits } from "./objective-types.js";
 import type { Check, Criterion, LogEntry, ObjectiveRecord, Assumption } from "./objective-types.js";
 import { recordDigestFor } from "./objective-digest.js";
 import { SHARED_INPUT_LIMITS, type TeamCommand } from "./schema-primitives.js";
@@ -16,6 +16,7 @@ const CHANGES_PER_ENTRY = 8;
 
 const L = OBJECTIVE_LIMITS;
 type EditOp = Extract<CorrectionOp, { op: "criterion.edit" }>;
+export type PlacedCriterionOp = { op: "criterion.place"; criterion: Omit<Criterion, "id"> };
 
 function fail(code: ObjectiveErrorCode): never {
   throw objectiveError(code);
@@ -77,15 +78,19 @@ function editOf(current: Criterion, op: EditOp, configured: readonly TeamCommand
     check,
     producer: producerOf(check),
     threshold: op.threshold ?? current.threshold,
+    ...(current.pinned === undefined ? {} : { pinned: current.pinned }),
     state: "active",
   });
 }
 
-function applyOps(record: ObjectiveRecord, ops: readonly CorrectionOp[], version: number, context: OwnerOpContext): ObjectiveRecord {
+export function applyOps(record: ObjectiveRecord, ops: readonly (CorrectionOp | PlacedCriterionOp)[], version: number, context: OwnerOpContext): ObjectiveRecord {
   if (findSecret(ops, { token: "", url: "" })) fail("objective-secret");
 
   let criteria: Criterion[] = [...record.criteria];
   let assumptions: Assumption[] = [...record.assumptions];
+  let schemaVersion = record.schemaVersion;
+  let promoted = false;
+  let metricAdded = false;
   const entries: LogEntry[] = [];
   let seq = (record.log[record.log.length - 1]?.seq ?? 0) + 1;
   const log = (op: string, id: string, before: Criterion | undefined, after: Criterion): void => {
@@ -106,6 +111,20 @@ function applyOps(record: ObjectiveRecord, ops: readonly CorrectionOp[], version
   };
 
   for (const op of ops) {
+    if (op.op === "schema.promote") {
+      if (schemaVersion !== 1) fail("objective-promotion-unneeded");
+      schemaVersion = 2;
+      promoted = true;
+      register(SCHEMA_PROMOTED_OP, "schema", { schemaVersion: 1 }, { schemaVersion: 2 }, "record:schema");
+      continue;
+    }
+    if (op.op === "criterion.place") {
+      const created = verified({ ...op.criterion, id: nextId(criteria) });
+      metricAdded ||= created.check.kind === "metric";
+      criteria = [...criteria, created];
+      log("criterion.added", created.id, undefined, created);
+      continue;
+    }
     if (op.op === "assumption.set") {
       const target = record.assumptions.find(item => item.id === op.id);
       if (target?.test.kind !== "owner" || target.origin === "member") fail("objective-assumption-target");
@@ -180,6 +199,8 @@ function applyOps(record: ObjectiveRecord, ops: readonly CorrectionOp[], version
     log("criterion.edited", current.id, current, edited);
   }
 
+  if (metricAdded && schemaVersion === 1) fail("objective-promotion-required");
+  if (promoted && !metricAdded) fail("objective-promotion-unneeded");
   if (criteria.filter(item => item.state === "active").length > L.activeCriteria || criteria.length > L.criteria) {
     fail("objective-criteria-limit");
   }
@@ -188,7 +209,7 @@ function applyOps(record: ObjectiveRecord, ops: readonly CorrectionOp[], version
     fail("objective-log-full");
   }
 
-  const body = { ...record, version, criteria, assumptions, log: fullLog };
+  const body = { ...record, schemaVersion, version, criteria, assumptions, log: fullLog };
   const sealed: ObjectiveRecord = { ...body, digest: recordDigest(body) };
   if (cappedBytes(sealed) > L.cappedBytes) fail("objective-too-large");
   if (recordDigestBytes(recordDigestFor(sealed, context.configured)) > RECORD_DIGEST_BYTES) fail("objective-digest-too-large");

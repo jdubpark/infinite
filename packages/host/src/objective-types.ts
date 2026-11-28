@@ -9,6 +9,8 @@ const UTF8_MAX_BYTES_PER_UTF16_UNIT = 3;
 const DIRECTION_CORRECTION_RESERVE = 20;
 
 export const OBJECTIVE_SCHEMA_VERSION = 1;
+export const OBJECTIVE_SCHEMA_READABLE = 2;
+export const SCHEMA_PROMOTED_OP = "schema.promoted";
 export const RUBRIC_VERSION_DEFAULT = 1;
 export const OBJECTIVE_LIMITS = {
   cappedBytes: 32 * 1024, activeCriteria: CRITERIA_ROWS_MAX, assumptions: 32, openQuestions: 8, definitions: 16, rules: 16, logEntries: 400, logBytes: 256 * 1024,
@@ -31,8 +33,12 @@ export const OBJECTIVE_LIMITS = {
 export type ObjectiveOwner = { kind: "goal"; goalId: string } | { kind: "run"; runId: string };
 export type Direction = { id: string; text: string; source: "steering" | "correction"; at: string };
 export type Threshold = { kind: "pass" } | { kind: "count"; min?: number; max?: number } | { kind: "share"; min: number } | { kind: "score"; min: number; of: 5 };
+export type Bound = { kind: "bound"; atMost?: number; atLeast?: number; unit?: string };
+export type CriterionThreshold = Threshold | Bound;
+export type Pin = { path: string; blob: string; mode: "100644" | "100755" };
 export type Check =
   | { kind: "command"; command: string }
+  | { kind: "metric"; command: string; name: string }
   | { kind: "receipt"; receipt: "checks-passed" | "review-approved" | "merged" | "landed" }
   | { kind: "artifact"; path: string; schema?: string; count?: string }
   | { kind: "citations" | "citation-form"; path: string; entries: string; perEntry: number }
@@ -40,7 +46,7 @@ export type Check =
   | { kind: "owner-rating"; subject: string };
 export type Criterion = { id: string; origin: "owner" | "derived"; derivedFrom?: string; statement: string;
   statementOf?: "objective";
-  check: Check; producer: "host" | "evaluator" | "owner"; threshold: Threshold; pinned?: { path: string; blob: string; mode: "100644" | "100755" }[];
+  check: Check; producer: "host" | "evaluator" | "owner"; threshold: CriterionThreshold; pinned?: Pin[];
   latest?: { state: "met" | "not-met" | "inconclusive" | "pending-owner"; note?: string; verdictId: string }; state: "active" | "retired" };
 export type AssumptionTest =
   | { kind: "command"; command: string; refutesOn: "fail" | "pass" }
@@ -57,7 +63,7 @@ export type LogValue = { inline: unknown } | { ref: string; digest: string; byte
 export type LogEntry = { seq: number; at: string; version: number;
   actor: "host" | "owner" | "intent-check" | "coordinator" | "evaluator" | "member"; authority: "receipt" | "direction" | "claim";
   op: string; target: string; before?: LogValue; after?: LogValue; handle?: string };
-export type ObjectiveRecord = { schemaVersion: 1; owner: ObjectiveOwner; version: number; digest: string;
+export type ObjectiveRecord = { schemaVersion: 1 | 2; owner: ObjectiveOwner; version: number; digest: string;
   statement: { objective: string; directions: Direction[] }; definitions: { id: string; term: string; meaning: string }[];
   constraints: { allowedPaths: string[]; excludedPaths: string[]; rules: { id: string; text: string }[] };
   nonGoals: { id: string; text: string }[]; ownerEvidence: string[]; criteria: Criterion[]; assumptions: Assumption[];
@@ -67,6 +73,9 @@ const L = OBJECTIVE_LIMITS;
 const HANDLE_RE = new RegExp(`^[A-Za-z0-9:._-]{1,${L.handleChars}}$`);
 const OP_RE = /^[a-z]+(?:[.-][a-z]+)*$/;
 const HEX64_RE = /^[0-9a-f]{64}$/;
+const METRIC_NAME_RE = /^[a-z][a-z0-9_.-]{0,39}$/;
+const BOUND_UNIT_RE = /^[A-Za-z0-9%/_.-]{1,16}$/;
+const BOUND_LIMIT = 1e15;
 const BLOB_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const POINTER_RE = /^(?:\/[^/\x00-\x1f]{1,64}){1,8}$/;
 
@@ -95,9 +104,24 @@ export const thresholdSchema: z.ZodType<Threshold> = z.union([
   z.strictObject({ kind: z.literal("score"), min: z.number().int().min(1).max(5), of: z.literal(5) }),
 ]);
 
+const boundSide = z.number().min(-BOUND_LIMIT).max(BOUND_LIMIT);
+
+export const boundSchema: z.ZodType<Bound> = z.strictObject({
+  kind: z.literal("bound"),
+  atMost: boundSide.optional(),
+  atLeast: boundSide.optional(),
+  unit: z.string().regex(BOUND_UNIT_RE).optional(),
+})
+  .refine(value => value.atMost !== undefined || value.atLeast !== undefined, "A bound needs atMost or atLeast")
+  .refine(value => value.atMost === undefined || value.atLeast === undefined || value.atLeast <= value.atMost, "A bound needs atLeast at most atMost");
+
+export const criterionThresholdSchema: z.ZodType<CriterionThreshold> = z.union([thresholdSchema, boundSchema]);
+
 const commandDigest = z.string().regex(/^[0-9a-f]{64}$/, "A command is a 64-character lower-case hex digest");
 
-export const checkSchema: z.ZodType<Check> = z.union([
+type PlainCheck = Exclude<Check, { kind: "metric" }>;
+
+const plainCheckSchema: z.ZodType<PlainCheck> = z.union([
   z.strictObject({ kind: z.literal("command"), command: commandDigest }),
   z.strictObject({ kind: z.literal("receipt"), receipt: z.enum(["checks-passed", "review-approved", "merged", "landed"]) }),
   z.strictObject({ kind: z.literal("artifact"), path: pathSchema, schema: handleSchema.optional(), count: pointer.optional() }),
@@ -106,22 +130,34 @@ export const checkSchema: z.ZodType<Check> = z.union([
   z.strictObject({ kind: z.literal("owner-rating"), subject: idSchema }),
 ]);
 
-const criterion = z.strictObject({
+export const checkSchema: z.ZodType<Check> = z.union([
+  plainCheckSchema,
+  z.strictObject({ kind: z.literal("metric"), command: commandDigest, name: z.string().regex(METRIC_NAME_RE) }),
+]);
+
+const pinSchema = z.strictObject({ path: pathSchema, blob: z.string().regex(BLOB_RE), mode: z.enum(["100644", "100755"]) });
+
+const criterionFields = {
   id: idSchema,
   origin: z.enum(["owner", "derived"]),
   derivedFrom: bytesBetween(1, L.derivedFromBytes).optional(),
   statement: z.string().refine(value => byteLength(value) <= L.c0Bytes, "Criterion statement is over 16,000 bytes"),
   statementOf: z.literal("objective").optional(),
-  check: checkSchema,
   producer: z.enum(["host", "evaluator", "owner"]),
-  threshold: thresholdSchema,
-  pinned: z.array(z.strictObject({ path: pathSchema, blob: z.string().regex(BLOB_RE), mode: z.enum(["100644", "100755"]) })).max(L.pinnedPaths).optional(),
   latest: z.strictObject({
     state: z.enum(["met", "not-met", "inconclusive", "pending-owner"]),
     note: bytesBetween(1, L.noteBytes).optional(),
     verdictId: z.uuid(),
   }).optional(),
   state: z.enum(["active", "retired"]),
+};
+
+const criterionV1 = z.strictObject({ ...criterionFields, check: plainCheckSchema, threshold: thresholdSchema });
+const criterionV2 = z.strictObject({
+  ...criterionFields,
+  check: checkSchema,
+  threshold: criterionThresholdSchema,
+  pinned: z.array(pinSchema).max(L.pinnedPaths).optional(),
 });
 
 export const assumptionTestSchema: z.ZodType<AssumptionTest> = z.union([
@@ -198,7 +234,9 @@ export function producerOf(check: Check): Criterion["producer"] {
   return "host";
 }
 
-export function thresholdFits(check: Check, threshold: Threshold): boolean {
+export function thresholdFits(check: Check, threshold: CriterionThreshold): boolean {
+  if (check.kind === "metric") return threshold.kind === "bound";
+  if (threshold.kind === "bound") return false;
   switch (check.kind) {
     case "artifact": return check.count !== undefined ? threshold.kind === "count" : threshold.kind === "pass";
     case "citations": case "citation-form": return threshold.kind === "share";
@@ -252,9 +290,17 @@ function recordProblems(record: ObjectiveRecord): string[] {
   }
 
   for (const item of record.criteria) {
+    const metric = item.check.kind === "metric";
+    const pinned = item.pinned !== undefined;
+    if (record.schemaVersion === 1 && (metric || item.threshold.kind === "bound" || pinned)) fail("A version 1 record holds no metric, bound or pins");
+    if (metric && item.origin !== "owner") fail("A metric criterion is the owner's");
+    if (metric && (item.pinned?.length ?? 0) < 1) fail("A metric criterion needs at least one pin");
+    if (item.origin === "derived" && (metric || pinned)) fail("A derived criterion has no metric or pins");
     if (item.producer !== producerOf(item.check)) fail("A criterion's producer must fit its check");
     if (!thresholdFits(item.check, item.threshold)) fail("A criterion's threshold must fit its check");
   }
+  const promotions = record.log.filter(entry => entry.op === SCHEMA_PROMOTED_OP).length;
+  if (promotions !== (record.schemaVersion === 2 ? 1 : 0)) fail("A version 2 record has one schema.promoted entry and a version 1 record has none");
 
   const texts = [record.statement.objective, ...record.statement.directions.map(item => item.text)];
   for (const item of record.criteria) {
@@ -316,31 +362,40 @@ function recordProblems(record: ObjectiveRecord): string[] {
   return problems;
 }
 
-export const objectiveRecordSchema: z.ZodType<ObjectiveRecord> = z.strictObject({
-  schemaVersion: z.literal(OBJECTIVE_SCHEMA_VERSION),
-  owner,
-  version: positiveInt,
-  digest: hex64,
-  statement: z.strictObject({
-    objective: charsBetween(1, L.runObjectiveChars),
-    directions: z.array(direction).max(L.directions),
-  }),
-  definitions: z.array(z.strictObject({ id: idSchema, term: bytesBetween(1, L.termBytes), meaning: bytesBetween(1, L.meaningBytes) })).max(L.definitions),
-  constraints: z.strictObject({
-    allowedPaths: z.array(pathSchema).min(1).max(L.allowedPaths),
-    excludedPaths: z.array(pathSchema).max(L.excludedPaths),
-    rules: z.array(z.strictObject({ id: idSchema, text: bytesBetween(1, L.ruleBytes) })).max(L.rules),
-  }),
-  nonGoals: z.array(z.strictObject({ id: idSchema, text: charsBetween(1, L.nonGoalChars) })).max(L.nonGoals),
-  ownerEvidence: z.array(charsBetween(1, L.evidenceChars)).max(L.ownerEvidence),
-  criteria: z.array(criterion).max(L.criteria),
-  assumptions: z.array(assumption).max(L.assumptions),
-  questions: z.array(question).max(L.questions),
-  rubricVersion: z.number().int().min(1).max(1000),
-  log: z.array(logEntry).min(1).max(L.logEntries),
-}).superRefine((record, context) => {
+function recordShape<V extends 1 | 2, C extends z.ZodType>(schemaVersion: V, criterion: C) {
+  return {
+    schemaVersion: z.literal(schemaVersion),
+    owner,
+    version: positiveInt,
+    digest: hex64,
+    statement: z.strictObject({
+      objective: charsBetween(1, L.runObjectiveChars),
+      directions: z.array(direction).max(L.directions),
+    }),
+    definitions: z.array(z.strictObject({ id: idSchema, term: bytesBetween(1, L.termBytes), meaning: bytesBetween(1, L.meaningBytes) })).max(L.definitions),
+    constraints: z.strictObject({
+      allowedPaths: z.array(pathSchema).min(1).max(L.allowedPaths),
+      excludedPaths: z.array(pathSchema).max(L.excludedPaths),
+      rules: z.array(z.strictObject({ id: idSchema, text: bytesBetween(1, L.ruleBytes) })).max(L.rules),
+    }),
+    nonGoals: z.array(z.strictObject({ id: idSchema, text: charsBetween(1, L.nonGoalChars) })).max(L.nonGoals),
+    ownerEvidence: z.array(charsBetween(1, L.evidenceChars)).max(L.ownerEvidence),
+    criteria: z.array(criterion).max(L.criteria),
+    assumptions: z.array(assumption).max(L.assumptions),
+    questions: z.array(question).max(L.questions),
+    rubricVersion: z.number().int().min(1).max(1000),
+    log: z.array(logEntry).min(1).max(L.logEntries),
+  };
+}
+
+const checkedRecord = (record: unknown, context: z.RefinementCtx): void => {
   for (const message of recordProblems(record as ObjectiveRecord)) context.addIssue({ code: "custom", message });
-});
+};
+
+const objectiveRecordV1 = z.strictObject(recordShape(1, criterionV1)).superRefine(checkedRecord);
+const objectiveRecordV2 = z.strictObject(recordShape(2, criterionV2)).superRefine(checkedRecord);
+
+export const objectiveRecordSchema: z.ZodType<ObjectiveRecord> = z.discriminatedUnion("schemaVersion", [objectiveRecordV1, objectiveRecordV2]);
 
 export function canonicalBytes(value: unknown): number {
   return byteLength(canonicalJson(JSON.parse(JSON.stringify(value))));

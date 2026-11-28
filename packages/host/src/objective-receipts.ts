@@ -41,7 +41,7 @@ const isCommandOrArtifact = (check: Check): check is Extract<Check, { kind: "com
 export function passSubjects(record: ObjectiveRecord, kind: PassKind): Subject[] {
   const subjects: Subject[] = [];
   for (const criterion of record.criteria) {
-    if (criterion.state !== "active" || !isCommandOrArtifact(criterion.check)) continue;
+    if (criterion.state !== "active" || !isCommandOrArtifact(criterion.check) || criterion.threshold.kind === "bound") continue;
     if (kind === "check" && criterion.check.kind !== "command") continue;
     subjects.push({ subject: "criterion", id: criterion.id, check: criterion.check, threshold: criterion.threshold, ...(criterion.pinned === undefined ? {} : { pinned: criterion.pinned }) });
   }

@@ -28,12 +28,15 @@ export function recordDigestFor(record: ObjectiveRecord, configured: readonly Te
   };
 }
 
+function commandText(digest: string, configured: readonly TeamCommand[]): string {
+  const match = configured.find(command => commandDigest(command) === digest);
+  return match ? [match.command, ...match.args].join(" ") : `${digest.slice(0, 12)} (not configured)`;
+}
+
 function labelOf(check: Check, configured: readonly TeamCommand[]): string {
   switch (check.kind) {
-    case "command": {
-      const match = configured.find(command => commandDigest(command) === check.command);
-      return match ? `command:${[match.command, ...match.args].join(" ")}` : `command:${check.command.slice(0, 12)} (not configured)`;
-    }
+    case "command": return `command:${commandText(check.command, configured)}`;
+    case "metric": return `metric:${commandText(check.command, configured)} ${check.name}`;
     case "receipt": return `receipt:${check.receipt}`;
     case "artifact": return `artifact:${check.path}`;
     case "citations":

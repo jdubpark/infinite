@@ -6,7 +6,9 @@ import { TeamError } from "./team-workspace.js";
 import { canonicalJson } from "./evidence/crypto.js";
 import {
   OBJECTIVE_LIMITS,
+  OBJECTIVE_SCHEMA_READABLE,
   OBJECTIVE_SCHEMA_VERSION,
+  SCHEMA_PROMOTED_OP,
   RUBRIC_VERSION_DEFAULT,
   logValueOf,
   objectiveRecordSchema,
@@ -26,7 +28,7 @@ export type ObjectiveErrorCode = "objective-record-absent" | "objective-source-i
   | "objective-prompts-off" | "objective-op-invalid" | "objective-op-target" | "objective-op-c0" | "objective-op-refused"
   | "objective-version-stale" | "objective-criterion-misfit" | "objective-criterion-too-large" | "objective-command-unknown"
   | "objective-secret" | "objective-criteria-limit" | "objective-too-large" | "objective-log-full" | "objective-digest-too-large"
-  | "objective-register-off" | "objective-assumption-target" | "objective-rating-subject" | "objective-rating-no-head";
+  | "objective-promotion-required" | "objective-promotion-unneeded" | "objective-register-off" | "objective-assumption-target" | "objective-rating-subject" | "objective-rating-no-head";
 
 export const OBJECTIVE_ERRORS: Record<ObjectiveErrorCode, { status: 400 | 404 | 409; message: string }> = {
   "objective-record-absent": { status: 404, message: "This run has no objective record yet. It gets one at its next accepted plan." },
@@ -52,6 +54,8 @@ export const OBJECTIVE_ERRORS: Record<ObjectiveErrorCode, { status: 400 | 404 | 
   "objective-too-large": { status: 409, message: "The corrected record would be over its size limit." },
   "objective-log-full": { status: 409, message: "The record's log is full. Start a new goal with consolidated criteria." },
   "objective-digest-too-large": { status: 409, message: "The active criteria would be over the 6 KiB prompt digest." },
+  "objective-promotion-required": { status: 409, message: "A metric criterion needs the record promoted to schema version 2 in the same correction." },
+  "objective-promotion-unneeded": { status: 409, message: "Promote a record to schema version 2 only in the correction that adds its first metric criterion." },
   "objective-register-off": { status: 409, message: "Turn on the assumption register for this goal's project before recording owner results." },
   "objective-assumption-target": { status: 409, message: "A correction names an assumption that is missing, has no owner test, or was proposed by a member." },
   "objective-rating-subject": { status: 409, message: "A rating names a subject that no active criterion or owner test names." },
@@ -198,7 +202,7 @@ export function readStoredRecord(raw: unknown, owner: ObjectiveOwner): Objective
   try {
     if (typeof raw === "object" && raw !== null && "schemaVersion" in raw) {
       const version = (raw as { schemaVersion: unknown }).schemaVersion;
-      if (typeof version === "number" && Number.isInteger(version) && version > OBJECTIVE_SCHEMA_VERSION) {
+      if (typeof version === "number" && Number.isInteger(version) && version > OBJECTIVE_SCHEMA_READABLE) {
         return { kind: "unavailable", reason: "record-newer" };
       }
     }
@@ -468,13 +472,15 @@ export function rebuildVersion(record: ObjectiveRecord, version: number): Object
       state = undoVerdict(state, entry);
       continue;
     }
-    if (entry.op === VERDICT_OPS.contradicted) continue;
+    if (entry.op === VERDICT_OPS.contradicted || entry.op === SCHEMA_PROMOTED_OP) continue;
     if (entry.op !== "direction.appended" && entry.op !== "direction.copied") throw objectiveError("objective-version-unavailable");
     if (!record.statement.directions.some(item => item.id === entry.target)) throw objectiveError("objective-version-unavailable");
     state = { ...state, directions: state.directions.filter(item => item.id !== entry.target) };
   }
+  const promotion = record.log.find(entry => entry.op === SCHEMA_PROMOTED_OP);
   const rebuilt = seal({
     ...record,
+    schemaVersion: promotion !== undefined && version < promotion.version ? 1 : record.schemaVersion,
     version,
     assumptions: state.assumptions,
     questions: state.questions,

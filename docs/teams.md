@@ -2064,6 +2064,29 @@ mission subteams, and handoff runs have no record of their own. The relay does n
 carry the record or its corrections. Its assumptions, open questions, and derived
 criteria come from the intent check; see [Intent check](#intent-check).
 
+A record has one of two schema versions.
+
+- Version 1 is what every new record gets. A criterion in it has no `metric`
+  check, no `bound` threshold, and no pins.
+- Version 2 lets a criterion hold a `metric` check, a `bound` threshold
+  (`atMost`, `atLeast`, or both, with an optional unit label), and pins. A
+  `metric` criterion needs an owner origin, at least one pin, and a `bound`.
+  A derived criterion never holds a `metric` check or pins.
+- A record reaches version 2 only through the owner op `schema.promote`, which
+  logs a `schema.promoted` entry. The op is refused with
+  `objective-promotion-unneeded` unless the same correction adds a `metric`
+  criterion, and a correction that adds one to a version 1 record without it is
+  refused with `objective-promotion-required`. Nothing demotes a record. A
+  version 2 record has exactly one `schema.promoted` entry, and a version 1
+  record has none.
+- Rebuilding a version before the promotion gives a version 1 record with its
+  original digest. Rebuilding the promotion version or later keeps version 2.
+- The intent check can never add a `metric` check, a `bound`, or pins, and no
+  owner route writes them yet.
+- Rollback: a host from before this change reads a version 2 record as
+  `record-newer`, so the goal runs without its criteria. Do not roll back after
+  the first promotion.
+
 With `extendMinutes` above 0, the host moves the deadline forward when it arrives,
 if the active team has a member with attention activity within the stall window
 (`teams.stallMinutes`, default 30). The new deadline is the later of now or the

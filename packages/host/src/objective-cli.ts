@@ -77,6 +77,7 @@ function checkText(check: ObjectiveRecordView["record"]["criteria"][number]["che
   switch (check.kind) {
     case "judgement": return `judgement ${check.item}`;
     case "command": return `command ${short(check.command)}`;
+    case "metric": return `metric ${short(check.command)} ${check.name}`;
     case "receipt": return `receipt ${check.receipt}`;
     case "artifact": return check.count === undefined ? `artifact ${check.path}` : `artifact ${check.path} count ${check.count}`;
     case "citations": case "citation-form": return `${check.kind} ${check.path}`;
@@ -92,6 +93,11 @@ function thresholdText(threshold: ObjectiveRecordView["record"]["criteria"][numb
       return threshold.min !== undefined ? `count at least ${threshold.min}` : `count at most ${threshold.max}`;
     case "share": return `share at least ${threshold.min}`;
     case "score": return `score at least ${threshold.min} of ${threshold.of}`;
+    case "bound": {
+      const unit = threshold.unit === undefined ? "" : ` ${threshold.unit}`;
+      if (threshold.atLeast !== undefined && threshold.atMost !== undefined) return `bound ${threshold.atLeast} to ${threshold.atMost}${unit}`;
+      return threshold.atLeast !== undefined ? `bound at least ${threshold.atLeast}${unit}` : `bound at most ${threshold.atMost}${unit}`;
+    }
   }
 }
 

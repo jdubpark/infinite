@@ -1,5 +1,5 @@
 import type { ObjectiveReceipt, ReceiptOutcome } from "./objective-receipts.js";
-import type { Check, ObjectiveRecord, Threshold } from "./objective-types.js";
+import type { Check, CriterionThreshold, ObjectiveRecord } from "./objective-types.js";
 import { buildPrompt, readOnlyWorkspaceInstructions, type TeamPromptSection } from "./team-prompt-sections.js";
 import type { TeamModelProfile, TeamRun } from "./team-types.js";
 import type { Provider } from "./types.js";
@@ -39,7 +39,7 @@ export function evaluatorPrompt(provider: Provider, profile?: TeamModelProfile):
 export type VerdictContext = {
   kind: "verdict-context"; verdictKind: "reviewed" | "no-change"; head: string; base: string;
   record: { objective: string; directions: string[]; definitions: { term: string; meaning: string }[]; rules: string[]; nonGoals: string[];
-    criteria: { id: string; statement: string; check: Check; producer: "host" | "evaluator" | "owner"; threshold: Threshold }[] };
+    criteria: { id: string; statement: string; check: Check; producer: "host" | "evaluator" | "owner"; threshold: CriterionThreshold }[] };
   rubric: { version: number; items: readonly string[] };
   changedPaths: { paths: string[]; truncated: boolean };
   checks: { name: string; status: string }[];

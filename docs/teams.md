@@ -2085,7 +2085,9 @@ A record has one of two schema versions.
   the owner route and the goal create body can (see below).
 - Rollback: a host from before this change reads a version 2 record as
   `record-newer`, so the goal runs without its criteria. Do not roll back after
-  the first promotion.
+  the first promotion. It also leaves the goal's stored metrics as they are
+  once a cycle carries bounds: its curve reads empty and it records no new
+  numbers for that goal (see the Rollback paragraph under Reported numbers).
 
 **Owner pins and metric criteria.** On `POST /api/goals/:id/record` and in the
 `criteria` of `POST /api/goals`, the owner can add a criterion with a `metric`
@@ -2672,7 +2674,7 @@ The roles are owner, controller, and viewer, as for the objective record and ver
 - `met` also needs the pins to hold at the reviewed head. A pin that changed gives `pinned-changed`, and a missing or skewed pin result gives `pin-unverified`.
 - Only the reviewed pass reads metric criteria. A check pass does not.
 
-When the goal settles a cycle at a reviewed head, it also copies at most 8 bounds, one per metric receipt of that run's reviewed pass, into the cycle's entry: `criterion`, `digest`, `command`, `name`, and the bound's `atMost`, `atLeast` and `unit`. A cycle whose reviewed pass is still pending stores none, and a later poll of the same run replaces the entry with the bounds once the pass is done. A goal that has released the run before the pass finished gets them on a later poll: each poll gives the entry of the goal's newest cycle that has one, if it has no bounds, the bounds of the run's done reviewed pass, and never changes its values. Three cases keep none: the run's record is gone, the pass never finishes or its head is no longer the reviewed head, and a cycle whose pass finishes after a newer cycle already has an entry. A cycle without a reviewed pass stores none. The curve attaches to each point the bounds of its own cycle for that series, as `bounds` entries keyed by `criterion` and `digest` (the command and name are the series'). Two criteria with different bounds on one series both show. Retiring a criterion stops new overlays, and its old cycles keep theirs. Later edits do not change a stored overlay.
+When the goal settles a cycle at a reviewed head, it also copies at most 8 bounds (8 is the most active criteria a record can hold, so no bound is dropped), one per metric receipt of that run's reviewed pass, into the cycle's entry: `criterion`, `digest`, `command`, `name`, and the bound's `atMost`, `atLeast` and `unit`. A cycle whose reviewed pass is still pending stores none, and a later poll of the same run replaces the entry with the bounds once the pass is done. A goal that has released the run before the pass finished gets them on a later poll: each poll gives the entry of the goal's newest cycle that has one, if it has no bounds, the bounds of the run's done reviewed pass at the entry's own head, and never changes its values. Three cases keep none: the run's record is gone, the pass never finishes or its head is no longer the reviewed head, and a cycle whose pass finishes after a newer cycle already has an entry. A cycle without a reviewed pass stores none. The curve attaches to each point the bounds of its own cycle for that series, as `bounds` entries keyed by `criterion` and `digest` (the command and name are the series'). Two criteria with different bounds on one series both show. Retiring a criterion stops new overlays, and its old cycles keep theirs. Later edits do not change a stored overlay.
 
 **What a number means.** The host observed that a configured check ran at the head, passed, and printed the line. It does not establish that the quantity was measured or that the name means what it says. The check runs on the head the team wrote, so the team's code decides what it prints. Read a curve as what the checks reported, not as evidence of an outcome.
 

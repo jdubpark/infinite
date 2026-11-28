@@ -154,11 +154,11 @@ export class TeamRegister {
     return pass.state === "pending" ? "pending" : pass.pins;
   }
 
-  reviewedBounds(runId: string): CycleBound[] | undefined {
+  reviewedBounds(runId: string, head?: string): CycleBound[] | undefined {
     const holder = this.host.holder(runId);
     const pass = holder?.register?.pass;
     if (holder === undefined || pass === undefined || pass.kind !== "reviewed" || pass.state !== "done") return undefined;
-    if (pass.commit !== holder.run.headCommit || !reviewedHead(holder)) return undefined;
+    if (pass.commit !== holder.run.headCommit || !reviewedHead(holder) || (head !== undefined && pass.commit !== head)) return undefined;
     return boundsOf(pass.receipts ?? []);
   }
 

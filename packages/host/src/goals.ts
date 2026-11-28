@@ -663,7 +663,7 @@ export class GoalService {
       this.block(stored, reason); this.setControl(stored, "cancel"); this.event(stored, reason);
     }
     this.save(stored);
-    if (fillBounds(stored, run => this.teams.reviewedMetricBounds?.(run))) this.save(stored);
+    if (fillBounds(stored, (run, head) => this.teams.reviewedMetricBounds?.(run, head))) this.save(stored);
     const inbox = goal.standing ? this.readWake(stored) : "current";
     const trackingReady = !goal.linear || goal.linear.status === "synced";
     if (trackingReady && goal.reason?.startsWith(trackingHoldPrefix)) { goal.reason = undefined; this.save(stored); }

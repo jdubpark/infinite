@@ -40,9 +40,10 @@ function stubTeams() {
   const observations = new Map<string, CheckObservation[] | undefined>();
   const holders = new Map<string, ObservationHolder>();
   const bounds = new Map<string, CycleBound[] | undefined>();
+  const boundsHead = new Map<string, string>();
   const usage = () => ({ total: emptyUsage(), byProfile: {}, byProvider: {}, unmeasuredMembers: 0, partialMembers: 0 });
   const service = {
-    launches, observations, holders, bounds,
+    launches, observations, holders, bounds, boundsHead,
     get(id: string) {
       const found = views.get(id);
       if (!found) throw new TeamError(404, "team-not-found", "The team was not found.");
@@ -51,7 +52,7 @@ function stubTeams() {
     goalIdOf: (id: string) => views.get(id)?.goal?.id,
     hasDeliveryAttempt: () => false,
     reviewedObservations: (id: string) => holders.has(id) ? reviewedObservationsOf(holders.get(id)) : structuredClone(observations.get(id)),
-    reviewedMetricBounds: (id: string) => structuredClone(bounds.get(id)),
+    reviewedMetricBounds: (id: string, head?: string) => (head !== undefined && boundsHead.has(id) && boundsHead.get(id) !== head ? undefined : structuredClone(bounds.get(id))),
     async createForGoal(request: CreateTeam, context: TeamGoalContext) {
       createTeamSchema.parse(request); teamGoalContextSchema.parse(context);
       const prior = views.get(request.requestId);
@@ -182,6 +183,25 @@ test("a cycle the goal released before its reviewed pass finished gets its bound
   teams.bounds.set(first, [{ ...bound, atMost: 99 }]);
   await new Promise(resolve => setTimeout(resolve, 1200));
   assert.deepEqual(f.readRecord<Holder>("goal", created.id).metrics!.entries[0]!.bounds, [bound], "an entry that has bounds is not filled again");
+});
+
+test("bounds of a pass at another head than the entry's are not put on the entry", async t => {
+  const { f, teams, open } = fixture(t);
+  const goals = open();
+  const created = await goals.create(finite());
+  goals.start();
+  const first = (await until(() => teams.launches[0], Boolean)).request.requestId;
+  teams.observations.set(first, observed(HEAD_A, 1, [["svc_speed", 10]]));
+  teams.settle(first, "ready-for-review", "stopped");
+  const second = (await until(() => teams.launches[1], Boolean)).request.requestId;
+  await until(() => goals.get(created.id), goal => goal.activeTeamId === second);
+  await until(() => curve(goals, created.id), value => value.length === 1);
+  teams.bounds.set(first, [{ criterion: "c2", digest: "d".repeat(64), command: commandDigest(check), name: "svc_speed", atMost: 12 }]);
+  teams.boundsHead.set(first, HEAD_B);
+  await new Promise(resolve => setTimeout(resolve, 1200));
+  assert.equal("bounds" in f.readRecord<Holder>("goal", created.id).metrics!.entries[0]!, false);
+  teams.boundsHead.set(first, HEAD_A);
+  await until(() => goals.metrics(created.id).series[0]!.points[0]!.bounds, Boolean);
 });
 
 test("a standing goal settles each cycle, and its pause and an objective correction keep the entries", async t => {

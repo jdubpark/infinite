@@ -103,6 +103,9 @@ test("a command that ignores SIGTERM and outlives a host killed between the stop
       if (existsSync(runDirectory)) last = await f.host.fetchApi(`/teams/${id}`, "owner", undefined, {}, "DELETE");
       return existsSync(runDirectory);
     }, present => !present, 60_000).catch(() => {});
+    const final = await f.get(id).catch(() => undefined);
+    t.diagnostic(`the final view: ${JSON.stringify({ pending: final?.pendingOperation, events: final?.events.slice(-3).map(event => event.text) })}`);
+    t.diagnostic(`survivor alive: ${alive(survivor!)}; tail of the table: ${execFileSync("ps", ["-eo", "pid,user,stat,args"], { encoding: "utf8" }).split("\n").slice(0, 40).join(" | ")}`);
     assert.equal(existsSync(runDirectory), false, `the directories are removed once the survivor ended: ${JSON.stringify(last)}`);
   } finally {
     writeFileSync(release, "done");

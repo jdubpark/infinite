@@ -39,10 +39,11 @@ function part9(): Criterion[] {
 }
 
 function record(criteria: Criterion[], extra: LogEntry[] = [], entries = 1): ObjectiveRecord {
-  const log: LogEntry[] = Array.from({ length: entries }, (_, index) => ({
+  const pinned = criteria.some(item => item.pinned !== undefined);
+  const log: LogEntry[] = Array.from({ length: entries - (pinned ? 1 : 0) }, (_, index) => ({
     seq: index + 1, at: AT, version: 1, actor: "owner", authority: "direction", op: "record.created", target: RUN,
   }));
-  const promotion: LogEntry[] = criteria.some(item => item.pinned !== undefined)
+  const promotion: LogEntry[] = pinned
     ? [{ seq: 0, at: AT, version: 1, actor: "owner", authority: "direction", op: "schema.promoted", target: "schema", before: { inline: { schemaVersion: 1 } }, after: { inline: { schemaVersion: 2 } } }]
     : [];
   const withExtra = [...log, ...promotion, ...extra].map((entry, index) => ({ ...entry, seq: index + 1 }));

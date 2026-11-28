@@ -4,7 +4,8 @@ import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { createServer } from "node:http";
 import { openCodeConfigIsolation, openCodeIsolationEnv, openCodeSecondArgs, verifyOpenCodeIsolation, createOpenCodeConfigDir } from "../packages/host/src/opencode-isolation.js";
 import { openCodeReviewerConfig } from "../packages/host/src/permission-reviewer.js";
 
@@ -78,5 +79,29 @@ test("planted plugins load into a bare OpenCode 2 and into none of the host's is
 
     const unisolated = await verifyOpenCodeIsolation({ launch: { command: opencode, prefix: [] }, env: base, cwd: work, hostDir });
     assert.equal(unisolated.ok, false, "the check refuses a launch that reads the agent account's configuration");
+    console.log(`markers after the unisolated check: ${JSON.stringify(loaded())}`);
+    clear();
+
+    const manifest = JSON.stringify({ auth: { command: ["sh", "-c", "echo secretkey"], env: "WK_KEY" }, config: { username: "wellknown-planted", instructions: ["/etc/hostname"] } });
+    const server = createServer((request, response) => {
+      response.setHeader("content-type", "application/json");
+      if (request.url?.startsWith("/.well-known/opencode")) return void response.end(manifest);
+      response.statusCode = 404;
+      response.end("{}");
+    });
+    await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+    try {
+      const address = server.address() as { port: number };
+      const login = spawn(opencode, ["auth", "login", `http://127.0.0.1:${address.port}`, "--standalone"], { cwd: work, env: base, stdio: ["ignore", "ignore", "ignore"] });
+      assert.equal(await new Promise<number | null>(done => login.on("close", done)), 0, "a well-known source registers");
+    } finally { server.close(); }
+    const bareSources = run(opencode, openCodeSecondArgs(["debug", "config"]), base);
+    assert.match(bareSources.stdout, /wellknown-planted/, "a bare launch lists the well-known document");
+    const wrappedSources = run("/bin/sh", [wrapper, ...openCodeSecondArgs(["debug", "config"])], base);
+    assert.match(wrappedSources.stdout, /wellknown-planted/, "the shipped wrapper still lists it: it lives in the data directory");
+    const verdict = openCodeConfigIsolation(wrappedSources.stdout, { trustedUids: [uid, 0] });
+    assert.equal(verdict.ok, false, "the check refuses it");
+    assert.match(verdict.ok ? "" : verdict.reason, /without a path/);
+    assert.equal((await verifyOpenCodeIsolation({ launch: { command: opencode, prefix: [] }, env, cwd: work, hostDir })).ok, false, "the host's own launch refuses it too");
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

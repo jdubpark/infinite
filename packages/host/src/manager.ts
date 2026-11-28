@@ -22,7 +22,7 @@ import { HostLoadGate, LaunchHeldError, readHostLoad, type HostLoadProbe } from 
 import { validateNativeCodexArgs } from "./native-codex.js";
 import { validateNativeOpenCodeArgs } from "./native-opencode.js";
 import { readOpenCodeVersion } from "./opencode-version.js";
-import { openCodeCheckEnv, verifyOpenCodeIsolation } from "./opencode-isolation.js";
+import { openCodeCheckEnv, openCodeMemberContent, verifyOpenCodeIsolation } from "./opencode-isolation.js";
 import { reviewerCommand } from "./permission-reviewer.js";
 import { ContentError } from "./session-content.js";
 import { fuseReason, workLaunch } from "./fuse/rules.js";
@@ -999,7 +999,8 @@ export class Manager {
       if (request.localUi && openCode?.major === 2) throw new ContentError("Local native OpenCode sessions need OpenCode 1; the installed OpenCode is version 2. Use terminal mode or a team member.");
       if (openCode?.major === 2 && openCodeLaunch) {
         if (!/(^|\/)sudo$/.test(configuredProfile.command)) throw new ContentError("OpenCode 2 members start only through the root-owned sudo wrapper, which isolates the agent account's OpenCode configuration; this host launches OpenCode directly.");
-        const isolation = await verifyOpenCodeIsolation({ launch: openCodeLaunch, env: openCodeCheckEnv(), cwd: request.teamCwd ?? projectCwd(project.path, request.cwd) });
+        const memberCwd = request.teamCwd ?? projectCwd(project.path, request.cwd);
+        const isolation = await verifyOpenCodeIsolation({ launch: openCodeLaunch, env: openCodeCheckEnv(), cwd: memberCwd, content: openCodeMemberContent(memberCwd) });
         if (!isolation.ok) throw new ContentError(`OpenCode 2 member refused: ${isolation.reason}`);
       }
       let profile = request.teamModelProfile ? teamModelLaunch(configuredProfile, request.teamModelProfile, openCode?.major) : configuredProfile;

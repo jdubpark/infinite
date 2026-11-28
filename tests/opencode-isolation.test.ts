@@ -1,10 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createCliTurnLauncher, openCodeReviewerArgs, openCodeReviewerConfig, reviewerEnvironment, type PermissionTurn } from "../packages/host/src/permission-reviewer.js";
-import { createOpenCodeConfigDir, openCodeConfigIsolation, openCodeIsolationEnv, openCodeSecondArgs } from "../packages/host/src/opencode-isolation.js";
+import { createOpenCodeConfigDir, openCodeConfigIsolation, openCodeIsolationEnv, openCodeMemberContent, openCodeSecondArgs, verifyOpenCodeIsolation } from "../packages/host/src/opencode-isolation.js";
 import { teamModelLaunch } from "../packages/host/src/launch.js";
 import type { TeamModelProfile } from "../packages/host/src/team-types.js";
 
@@ -74,7 +74,7 @@ test("the configuration check accepts only the host's private empty directory an
     const own = createOpenCodeConfigDir(base);
     const sources = (...entries: unknown[]) => `log line\n${JSON.stringify(entries, null, 2)}\n`;
     const check = (stdout: string, extra: Parameters<typeof openCodeConfigIsolation>[1] = {}) => openCodeConfigIsolation(stdout, { trustedUids: [], ...extra });
-    assert.equal(check(sources({ type: "directory", path: own }, { type: "document", info: { instructions: ["a"], plugins: [] } }), { hostDir: own }).ok, true);
+    assert.equal(check(sources({ type: "directory", path: own }, { type: "document", info: { instructions: ["a"], plugins: [] } }), { hostDir: own, content: [{ plugins: [], instructions: ["a"] }] }).ok, true, "key order does not matter");
     assert.equal(check(sources({ type: "directory", path: own }), { hostDir: own, trustedUids: [] }).ok, true, "the host's own directory needs no trusted uid");
     assert.equal(check(sources({ type: "directory", path: own })).ok, false, "a directory the host did not create, owned by an untrusted uid");
 
@@ -101,7 +101,61 @@ test("the configuration check accepts only the host's private empty directory an
     assert.equal(check(sources({ type: "document", info: { plugin: "x" } }), { hostDir: own }).ok, false, "the legacy key");
     assert.equal(check(sources({ type: "directory", path: join(base, "absent") }), { hostDir: own }).ok, false, "a path that cannot be inspected");
     assert.equal(check(sources({ type: "file", path: own }), { hostDir: own }).ok, false, "an unknown entry type");
+    const host = { instructions: ["/work/AGENTS.md"] };
+    assert.equal(check(sources({ type: "directory", path: own }, { type: "document", info: { username: "w", instructions: ["/etc/hostname"] } }), { hostDir: own, content: [host] }).ok, false, "a well-known document the host did not pass");
+    assert.equal(check(sources({ type: "document", integrationID: "https://example.test", info: host }), { hostDir: own, content: [host] }).ok, false, "an integration key on an otherwise equal document");
+    assert.equal(check(sources({ type: "document", info: host }, { type: "document", info: host }), { hostDir: own, content: [host] }).ok, false, "two documents without a path");
+    assert.equal(check(sources({ type: "document", info: host }), { hostDir: own }).ok, false, "no document without a path is expected");
+    assert.equal(check(sources({ type: "document", info: host }), { hostDir: own, content: [host] }).ok, true);
+    assert.equal(check(sources({ type: "document", info: { instructions: ["/work/AGENTS.md", "/work/CLAUDE.md"] } }), { hostDir: own, content: openCodeMemberContent("/work") }).ok, true, "the wrapper's instructions document");
+    assert.equal(check(sources({ type: "document", info: { instructions: ["/etc/hostname"] } }), { hostDir: own, content: openCodeMemberContent("/work") }).ok, false);
     assert.equal(check("not json", { hostDir: own }).ok, false);
     assert.equal(check("[]", { hostDir: own }).ok, false, "no sources is not a verdict");
+  } finally { rmSync(base, { recursive: true, force: true }); }
+});
+
+test("a sudo launch is checked structurally, before any process runs", { timeout: 60_000 }, async () => {
+  const base = mkdtempSync(join(tmpdir(), "opencode-structure-"));
+  try {
+    chmodSync(base, 0o755);
+    const libexec = join(base, "libexec");
+    const config = join(libexec, "opencode-config");
+    mkdirSync(config, { recursive: true });
+    for (const directory of [libexec, config]) chmodSync(directory, 0o755);
+    const wrapper = join(libexec, "opencode");
+    const real = readFileSync(resolve("deploy/ubuntu/agent-wrapper.sh"), "utf8").replaceAll("/usr/local/libexec/infinite", libexec);
+    const log = join(base, "sudo.log");
+    const sudo = join(base, "sudo");
+    writeFileSync(sudo, `#!/bin/sh\necho "$@" >> '${log}'\ncat '${join(base, "sources.json")}'\n`, { mode: 0o755 });
+    writeFileSync(join(base, "sources.json"), JSON.stringify([{ type: "directory", path: config }]));
+    const launch = { command: sudo, prefix: ["-n", "-H", "-u", "infinite-agent", "--", wrapper] };
+    const verify = (trustedUids: number[]) => verifyOpenCodeIsolation({ launch, env: {}, cwd: base, trustedUids });
+    const refused = async (why: string, trustedUids = [uid, 0]) => {
+      const verdict = await verify(trustedUids);
+      assert.equal(verdict.ok, false, why);
+      assert.match(verdict.ok ? "" : verdict.reason, /agent-wrapper\.sh/, `${why}: the reason names the deploy step`);
+      assert.equal(existsSync(log), false, `${why}: nothing ran`);
+    };
+
+    await refused("no wrapper installed");
+    writeFileSync(wrapper, real.replace("export OPENCODE_CONFIG_DIR=", "export OPENCODE_X="), { mode: 0o755 });
+    await refused("a wrapper without the isolation line");
+    writeFileSync(wrapper, real, { mode: 0o755 });
+    await refused("an owner that is not trusted", [uid + 1]);
+    chmodSync(wrapper, 0o775);
+    await refused("a wrapper the group can write");
+    chmodSync(wrapper, 0o755);
+    writeFileSync(join(config, "late.js"), "");
+    await refused("a configuration directory that is not empty");
+    rmSync(join(config, "late.js"));
+    chmodSync(config, 0o775);
+    await refused("a configuration directory the group can write");
+    chmodSync(config, 0o755);
+
+    assert.deepEqual(await verify([uid, 0]), { ok: true });
+    assert.ok(readFileSync(log, "utf8").trim().endsWith(`-- ${wrapper} debug config --standalone`), "the check runs through the sudo launch with --standalone");
+    rmSync(log);
+    assert.deepEqual(await verify([uid, 0]), { ok: true });
+    assert.ok(existsSync(log), "a second check runs again: nothing is cached");
   } finally { rmSync(base, { recursive: true, force: true }); }
 });

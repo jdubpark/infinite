@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
-import { chmodSync, lstatSync, mkdirSync, readdirSync, realpathSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import { dirname, join } from "node:path";
 
 export interface OpenCodeLaunchCommand { command: string; prefix: readonly string[] }
@@ -41,14 +42,6 @@ export function parseOpenCodeConfigSources(stdout: string): SourceEntry[] | unde
   return undefined;
 }
 
-function namesPlugin(info: unknown): boolean {
-  if (info === null || typeof info !== "object") return false;
-  return ["plugins", "plugin"].some(key => {
-    const value = (info as Record<string, unknown>)[key];
-    return value !== undefined && !(Array.isArray(value) && value.length === 0);
-  });
-}
-
 function rootOwnedChain(path: string, trustedUids: readonly number[]): string | undefined {
   let current = path;
   for (;;) {
@@ -64,8 +57,7 @@ function rootOwnedChain(path: string, trustedUids: readonly number[]): string | 
 
 function judgeEntry(entry: SourceEntry, hostDir: string | undefined, trustedUids: readonly number[], hostUid: number | undefined): string | undefined {
   if (entry.type !== "document" && entry.type !== "directory") return `an entry of unknown type ${JSON.stringify(entry.type)}`;
-  if (namesPlugin(entry.info)) return "the configuration names a plugin";
-  if (entry.path === undefined) return entry.type === "document" ? undefined : "a directory entry has no path";
+  if (entry.path === undefined) return undefined;
   if (typeof entry.path !== "string") return "an entry has a path that is not text";
   try {
     const real = realpathSync(entry.path);
@@ -81,16 +73,56 @@ function judgeEntry(entry: SourceEntry, hostDir: string | undefined, trustedUids
   }
 }
 
-export function openCodeConfigIsolation(stdout: string, options: { hostDir?: string; trustedUids?: readonly number[]; hostUid?: number } = {}): IsolationVerdict {
+export interface IsolationOptions { hostDir?: string; trustedUids?: readonly number[]; hostUid?: number; content?: readonly unknown[] }
+
+export function openCodeConfigIsolation(stdout: string, options: IsolationOptions = {}): IsolationVerdict {
   const entries = parseOpenCodeConfigSources(stdout);
   if (!entries || entries.length === 0) return { ok: false, reason: "the configuration sources could not be read" };
   const trusted = options.trustedUids ?? [0];
   const hostUid = options.hostUid ?? process.getuid?.();
+  let pathless = 0;
   for (const entry of entries) {
     const problem = judgeEntry(entry, options.hostDir, trusted, hostUid);
     if (problem) return { ok: false, reason: problem };
+    if (entry.path !== undefined) continue;
+    pathless += 1;
+    const allowed = entry.type === "document" && Object.keys(entry).every(key => key === "type" || key === "info")
+      && (options.content ?? []).some(candidate => isDeepStrictEqual(candidate, entry.info));
+    if (!allowed) return { ok: false, reason: "a configuration document without a path is not the one the host passed (a well-known source or a cached remote configuration)" };
+    if (pathless > 1) return { ok: false, reason: "more than one configuration document without a path" };
   }
   return { ok: true };
+}
+
+export function openCodeMemberContent(cwd: string): unknown[] {
+  let physical = cwd;
+  try { physical = realpathSync(cwd); } catch {}
+  return [...new Set([cwd, physical])].flatMap(directory => {
+    const agents = join(directory, "AGENTS.md"), claude = join(directory, "CLAUDE.md");
+    return [{ instructions: [agents] }, { instructions: [claude] }, { instructions: [agents, claude] }];
+  });
+}
+
+const WRAPPER_EXPORT = /^\s*export OPENCODE_CONFIG_DIR=(\/\S+) OPENCODE_DISABLE_PROJECT_CONFIG=1 OPENCODE_DISABLE_CLAUDE_CODE=1$/m;
+const DEPLOY = "install deploy/ubuntu/agent-wrapper.sh as the opencode launcher and create its empty root-owned configuration directory (deploy/ubuntu/README.md)";
+
+export function checkOpenCodeWrapper(launch: OpenCodeLaunchCommand, trustedUids: readonly number[] = [0]): IsolationVerdict {
+  const executable = launch.prefix.at(-1);
+  if (!executable) return { ok: false, reason: `the sudo launch names no executable; ${DEPLOY}` };
+  try {
+    const real = realpathSync(executable);
+    const chain = rootOwnedChain(real, trustedUids);
+    if (chain) return { ok: false, reason: `${executable}: ${chain}; ${DEPLOY}` };
+    const match = WRAPPER_EXPORT.exec(readFileSync(real, "utf8"));
+    if (!match) return { ok: false, reason: `${executable} does not set the OpenCode isolation variables; ${DEPLOY}` };
+    const directory = realpathSync(match[1]);
+    const problem = rootOwnedChain(directory, trustedUids);
+    if (problem) return { ok: false, reason: `${match[1]}: ${problem}; ${DEPLOY}` };
+    if (!lstatSync(directory).isDirectory() || readdirSync(directory).length > 0) return { ok: false, reason: `${match[1]} is not an empty directory; ${DEPLOY}` };
+    return { ok: true };
+  } catch {
+    return { ok: false, reason: `the OpenCode wrapper or its configuration directory cannot be inspected; ${DEPLOY}` };
+  }
 }
 
 function runCheck(command: string, args: string[], options: { env: NodeJS.ProcessEnv; cwd: string }): Promise<{ code: number; stdout: string }> {
@@ -106,17 +138,15 @@ function runCheck(command: string, args: string[], options: { env: NodeJS.Proces
   });
 }
 
-const CACHE_MS = 30_000;
-const verified = new Map<string, { at: number; verdict: Promise<IsolationVerdict> }>();
-
-export async function verifyOpenCodeIsolation(input: { launch: OpenCodeLaunchCommand; env: NodeJS.ProcessEnv; cwd: string; hostDir?: string; trustedUids?: readonly number[] }): Promise<IsolationVerdict> {
-  const key = JSON.stringify([input.launch, input.hostDir, input.cwd, Object.entries(input.env).sort()]);
-  const cached = verified.get(key);
-  if (cached && Date.now() - cached.at < CACHE_MS) return cached.verdict;
-  const verdict = runCheck(input.launch.command, [...input.launch.prefix, ...openCodeSecondArgs(["debug", "config"])], { env: input.env, cwd: input.cwd }).then((result): IsolationVerdict =>
-    result.code === 0 ? openCodeConfigIsolation(result.stdout, { hostDir: input.hostDir, trustedUids: input.trustedUids }) : { ok: false, reason: "the configuration check did not run" });
-  verified.set(key, { at: Date.now(), verdict });
-  const result = await verdict;
-  if (!result.ok) verified.delete(key);
-  return result;
+export async function verifyOpenCodeIsolation(input: { launch: OpenCodeLaunchCommand; env: NodeJS.ProcessEnv; cwd: string; hostDir?: string; trustedUids?: readonly number[]; content?: readonly unknown[] }): Promise<IsolationVerdict> {
+  if (/(^|\/)sudo$/.test(input.launch.command)) {
+    const wrapper = checkOpenCodeWrapper(input.launch, input.trustedUids);
+    if (!wrapper.ok) return wrapper;
+  }
+  let content = input.content ?? [];
+  if (input.env.OPENCODE_CONFIG_CONTENT) {
+    try { content = [JSON.parse(input.env.OPENCODE_CONFIG_CONTENT)]; } catch { return { ok: false, reason: "the host's configuration content is not JSON" }; }
+  }
+  const result = await runCheck(input.launch.command, [...input.launch.prefix, ...openCodeSecondArgs(["debug", "config"])], { env: input.env, cwd: input.cwd });
+  return result.code === 0 ? openCodeConfigIsolation(result.stdout, { hostDir: input.hostDir, trustedUids: input.trustedUids, content }) : { ok: false, reason: "the configuration check did not run" };
 }

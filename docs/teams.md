@@ -3406,8 +3406,13 @@ root-owned directory, `OPENCODE_DISABLE_PROJECT_CONFIG=1` and
 directory, in a project `.opencode` directory or in an environment file reaches
 a member. Before a member starts, the host runs `opencode debug config
 --standalone` through the same launch and refuses the member unless every
-configuration source is root-owned and not writable by others, and no source
-names a plugin. A host that launches OpenCode without the sudo wrapper refuses
+configuration source with a path is root-owned and not writable by others, and at most
+one source has no path, which must equal the host's own content or the
+wrapper's instructions document (a well-known document is refused). The wrapper
+is checked first, and nothing is cached. A source added while a member runs can
+still load through a configuration reload; a root-owned `/etc/opencode` policy
+denying `integration.use` and `plugin.use` is the authoritative fix, tracked
+separately. A host that launches OpenCode without the sudo wrapper refuses
 OpenCode 2 members. Members lose the project `.opencode` directory and
 `~/.config/opencode`; the wrapper passes the workspace's `AGENTS.md` and
 `CLAUDE.md`, when present, as text in `OPENCODE_CONFIG_CONTENT` (an

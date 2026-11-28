@@ -11,11 +11,11 @@ import { missionHarness } from "./mission-harness.js";
 const FIXTURE = resolve("tests/fixtures/permission-reviewer.mjs");
 const scout = { id: "scout", label: "Scout", provider: "opencode", model: "example/scout" };
 
-async function attempt(sudo: boolean, sources?: unknown[]) {
+async function attempt(sudo: boolean) {
   const dir = mkdtempSync(join(tmpdir(), "opencode-member-"));
   const log = join(dir, "launches.jsonl");
   const executable = join(dir, "opencode");
-  const env = `PERMISSION_FIXTURE_VERSION=2.4.2 PERMISSION_FIXTURE_LOG='${log}'${sources ? ` PERMISSION_FIXTURE_SOURCES='${JSON.stringify(sources)}'` : ""}`;
+  const env = `PERMISSION_FIXTURE_VERSION=2.4.2 PERMISSION_FIXTURE_LOG='${log}'`;
   writeFileSync(executable, `#!/bin/sh\n${env} exec '${process.execPath}' '${FIXTURE}' "$@"\n`, { mode: 0o755 });
   const fakeSudo = join(dir, "sudo");
   writeFileSync(fakeSudo, `#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n`, { mode: 0o755 });
@@ -40,13 +40,9 @@ test("an OpenCode 2 member is refused when the host launches OpenCode directly",
   assert.deepEqual(launches, []);
 });
 
-test("an OpenCode 2 member behind sudo is refused when the check finds an agent-writable source, and the check carries --standalone", { timeout: 60_000 }, async () => {
+test("an OpenCode 2 member behind sudo is refused before any process runs when the wrapper is not the root-owned isolating one", { timeout: 60_000 }, async () => {
   const { result, launches } = await attempt(true);
   assert.match(result, /OpenCode 2 member refused/);
-  assert.deepEqual(launches.map(launch => launch.argv), [["debug", "config", "--standalone"]]);
-});
-
-test("an OpenCode 2 member behind sudo is refused when the configuration names a plugin", { timeout: 60_000 }, async () => {
-  const { result } = await attempt(true, [{ type: "document", info: { plugins: ["p"] } }]);
-  assert.match(result, /names a plugin/);
+  assert.match(result, /agent-wrapper\.sh/);
+  assert.deepEqual(launches, [], "only the version probe ran");
 });

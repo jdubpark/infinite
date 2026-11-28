@@ -748,16 +748,25 @@ isolate it: the launch carries `--standalone`, an empty `OPENCODE_CONFIG_DIR`,
 environment file could carry; a host that launches OpenCode directly sets them
 itself with a private empty directory). Before the agents listing and before
 every turn the host runs `opencode debug config --standalone` through the same
-launch and accepts it only when every configuration source is root-owned with
+launch and accepts it only when every source with a path is root-owned with
 no group or other write bit on it or its ancestors (or is that private empty
-directory), and no source, including the path-less `OPENCODE_CONFIG_CONTENT`
-document, names a plugin. A launch that fails the check is `unsupported`: no
-agents listing and no turn run. OpenCode 2 members get the same wrapper
+directory), and at most one source has no path and that one equals, key for
+key, the `OPENCODE_CONFIG_CONTENT` the host passed (for a member, the
+wrapper's instructions-only document naming the workspace's `AGENTS.md` and
+`CLAUDE.md`). A well-known (integration) document has no path and lives in the
+agent-owned data directory, so the allowlist refuses it. Behind sudo the host
+first checks the wrapper itself, before running anything: the executable and
+its ancestors are root-owned and not writable by others, it holds the
+isolation `export` line, and the directory that line names is root-owned and
+empty. A failure names the deploy step. The result is never cached. A launch
+that fails the check is `unsupported`: no agents listing and no turn run. OpenCode 2 members get the same wrapper
 isolation and check, and a host without the sudo wrapper refuses them. The
 agent account's OpenCode data directory (database, `auth.json`) and its
 `~/.agents` skills stay readable; the agent-owned CLI tree under
 `/opt/infinite-agents/v1` is a separate boundary that this isolation does not
-cover. A failed turn is no
+cover. A source added while a member runs can still load through a
+configuration reload; the authoritative fix is a root-owned `/etc/opencode`
+policy denying `integration.use` and `plugin.use`, tracked separately. A failed turn is no
 verdict: after a failed light turn the request goes to the strong tier, and
 when no strong turn reports, the result is a reject with `unavailable`. The task
 text, the request and the collected source are passed as marked untrusted

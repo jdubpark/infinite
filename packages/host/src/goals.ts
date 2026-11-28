@@ -726,7 +726,7 @@ export class GoalService {
       if (!ended) delete stored.endedAs;
       const classified = ended && stored.endedAs?.teamId === team.id && stored.endedAs.status === team.status && stored.endedAs.headCommit === team.headCommit;
       if (ended) {
-        settleMetrics(stored, team.id, this.teams.reviewedObservations?.(team.id));
+        settleMetrics(stored, team.id, this.teams.reviewedObservations?.(team.id), this.teams.reviewedMetricBounds?.(team.id));
         if (["running", "needs-input"].includes(goal.status) && ["ready-for-review", "merged", "no-change"].includes(team.status) && team.linear && team.linear.status !== "synced") {
           if (team.linear.status === "blocked") {
             const reason = team.linear.reason ?? "The feature's Linear issue no longer permits continuation.";

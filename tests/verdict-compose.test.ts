@@ -495,3 +495,29 @@ test("a delivery receipt never records an evaluator contradiction", () => {
     assert.equal(c2.contradicted, undefined);
   }
 });
+
+test("a metric receipt composes like a command receipt, needs its pins and goes stale with its definition", () => {
+  const bound = { kind: "bound" as const, atLeast: 100, atMost: 900, unit: "ms" };
+  const metric = base("c6", {
+    check: { kind: "metric", command: DIGEST, name: "bench.ms" }, producer: "host", threshold: bound, pinned: [{ path: PINNED, blob: BLOB, mode: "100644" }],
+  });
+  const criteria = [...part9(), metric];
+  const metricReceipt = (outcome: ObjectiveReceipt["outcome"], item = metric): ObjectiveReceipt => ({
+    handle: `receipt:${RUN}:1:c6`, kind: "metric", subject: "criterion", id: "c6", commit: HEAD, outcome, at: AT, digest: definitionDigest(item),
+    detail: { kind: "metric", observed: outcome === "unknown" ? "ambiguous" : "value", name: "bench.ms", command: DIGEST, bound },
+  });
+  const composed = (receipts: ObjectiveReceipt[], pins: PinResult | undefined = pinsFor(criteria), rec = record(criteria)) =>
+    find(composeVerdict(input({ record: rec, receipts, pins })).criteria, "c6");
+  assert.equal(composed([metricReceipt("pass")]).state, "met");
+  assert.equal(composed([metricReceipt("fail")]).state, "not-met");
+  assert.equal(composed([metricReceipt("fail")], pinsFor(criteria, "changed")).state, "not-met", "a failing number is never hidden by a pin");
+  const unknown = composed([metricReceipt("unknown")]);
+  assert.deepStrictEqual([unknown.state, unknown.reason], ["inconclusive", "receipt-unknown"]);
+  const changed = composed([metricReceipt("pass")], pinsFor(criteria, "changed"));
+  assert.deepStrictEqual([changed.state, changed.reason], ["inconclusive", "pinned-changed"]);
+  assert.equal(composed([metricReceipt("pass")], undefined).reason, "pin-unverified");
+  assert.equal(composed([]).reason, "no-receipt");
+  const edited = criteria.map(item => (item.id === "c6" ? { ...item, threshold: { ...bound, atMost: 950 } } : item));
+  const stale = composed([metricReceipt("pass")], pinsFor(edited), record(edited));
+  assert.deepStrictEqual([stale.state, stale.reason], ["inconclusive", "receipt-stale"]);
+});

@@ -824,6 +824,7 @@ export class TeamService {
     return ids.filter((_, index) => settled[index]);
   }
   reviewedObservations(id: string) { return reviewedObservationsOf(this.records.get(id)); }
+  reviewedMetricBounds(id: string) { return this.objectiveTests.reviewedBounds(id); }
   hasDeliveryAttempt(id: string): boolean { return Boolean(this.records.get(id)?.deliveryAttempt); }
   ensureMissionCapacityCeiling(id: string, missionId: string, ceiling: number): number | undefined {
     if (!Number.isInteger(ceiling) || ceiling < 1 || ceiling > 4)

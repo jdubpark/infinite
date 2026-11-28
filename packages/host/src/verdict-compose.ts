@@ -73,7 +73,7 @@ export function deliveryReceiptOf(criterion: Criterion): "merged" | "landed" | u
 
 function judgeHost(criterion: Criterion, input: ComposeInput): Judged {
   const check = criterion.check;
-  if (check.kind === "command" || check.kind === "artifact") {
+  if (check.kind === "command" || check.kind === "artifact" || check.kind === "metric") {
     const found = (input.receipts ?? []).filter(item => item.subject === "criterion" && item.id === criterion.id && item.commit === input.head).at(-1);
     if (found === undefined) return { state: "inconclusive", reason: "no-receipt" };
     if (found.digest !== definitionDigest(criterion)) return { state: "inconclusive", reason: "receipt-stale" };

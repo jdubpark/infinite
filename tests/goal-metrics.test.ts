@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import type { CheckObservation } from "../packages/host/src/check-observations.js";
-import { cycleEntry, goalMetricsRead, GOAL_METRICS, pruneGoalMetrics, pruneMetrics, settleCycleMetrics, settleMetrics, type CycleMetrics, type GoalMetrics } from "../packages/host/src/goal-metrics.js";
+import { boundsOf, cycleEntry, goalMetricsRead, GOAL_METRICS, pruneGoalMetrics, pruneMetrics, settleCycleMetrics, settleMetrics, type CycleBound, type CycleMetrics, type GoalMetrics } from "../packages/host/src/goal-metrics.js";
 import { commandDigest } from "../packages/host/src/objective-input.js";
 import type { TeamCommand } from "../packages/host/src/team-types.js";
 
@@ -145,4 +145,71 @@ test("an absent field and the shape this version writes are settled and pruned a
   pruneMetrics(holder);
   assert.deepEqual((holder.metrics as GoalMetrics).entries.map(item => item.run), ["run-2"]);
   assert.equal((holder.metrics as GoalMetrics).dropped, 1);
+});
+
+const boundOf = (criterion: string, command: TeamCommand, name: string, rest: Partial<CycleBound> = {}): CycleBound =>
+  ({ criterion, digest: criterion.repeat(32), command: commandDigest(command), name, atMost: 900, unit: "ms", ...rest });
+
+test("a stored entry may carry up to 8 bounds and no other key; a stored ninth bound or an unknown bound key is foreign", () => {
+  const entryWith = (bounds: unknown) => ({ dropped: 0, entries: [{ ...entry("run-1", [[lint, "speed", 1, 0]]), bounds }] });
+  const holds = (state: unknown) => {
+    const holder = { goal: { cycles: cycles("run-1") }, metrics: state as unknown };
+    settleMetrics(holder, "run-1", undefined);
+    return holder.metrics === undefined;
+  };
+  const eight = Array.from({ length: 8 }, (_, index) => boundOf("c1", lint, `m${index}`));
+  assert.equal(holds(entryWith(eight)), true, "eight bounds are this version's shape, so a settlement may replace them");
+  assert.equal(holds(entryWith(undefined)), true);
+  assert.equal(holds(entryWith([...eight, boundOf("c1", lint, "m8")])), false, "nine bounds are foreign");
+  assert.equal(holds(entryWith([{ ...eight[0], value: 3 }])), false, "an unknown bound key is foreign");
+  assert.equal(holds({ dropped: 0, entries: [{ ...entry("run-1", [[lint, "speed", 1, 0]]), extra: 1 }] }), false, "an unknown entry key is still foreign");
+  assert.equal(holds(entryWith([{ ...eight[0], atMost: "900" }])), false);
+});
+
+test("settling stores a copy of at most 8 bounds on the cycle's entry, and none when the pass gave none", () => {
+  const many = Array.from({ length: 10 }, (_, index) => boundOf("c1", lint, `m${index}`));
+  const settled = settleCycleMetrics(undefined, "run-1", [observation(lint, "speed", 1)], many);
+  assert.deepEqual(settled?.entries[0]?.bounds, many.slice(0, 8));
+  assert.notEqual(settled?.entries[0]?.bounds?.[0], many[0], "the stored bound is a copy");
+  assert.equal("bounds" in settleCycleMetrics(undefined, "run-1", [observation(lint, "speed", 1)])!.entries[0]!, false);
+  assert.equal("bounds" in settleCycleMetrics(undefined, "run-1", [observation(lint, "speed", 1)], [])!.entries[0]!, false);
+  const later = settleCycleMetrics(settled, "run-1", [observation(lint, "speed", 1)], [boundOf("c2", lint, "speed")]);
+  assert.deepEqual(later?.entries.map(item => item.bounds?.map(bound => bound.criterion)), [["c2"]], "a later settlement replaces the bounds");
+});
+
+test("a point shows the bounds of its own cycle for its series, keyed by criterion and digest", () => {
+  const first = boundOf("c1", lint, "speed");
+  const second = boundOf("c2", lint, "speed", { atMost: undefined, atLeast: 5, unit: undefined });
+  const other = boundOf("c3", lint, "size");
+  const state: GoalMetrics = { dropped: 0, entries: [
+    { ...entry("run-1", [[lint, "speed", 10, 10], [lint, "size", 1, 10]]), bounds: [first, other] },
+    { ...entry("run-2", [[lint, "speed", 11, 20]]), bounds: [first, second] },
+    entry("run-3", [[lint, "speed", 12, 30]]),
+  ] };
+  const read = goalMetricsRead(JSON.parse(JSON.stringify(state)), cycles("run-1", "run-2", "run-3"), [lint]);
+  const speed = read.series.find(item => item.name === "speed")!;
+  const strip = ({ command: _command, name: _name, ...rest }: CycleBound) => JSON.parse(JSON.stringify(rest));
+  assert.deepEqual(speed.points.map(point => point.bounds), [[strip(first)], [strip(first), strip(second)], undefined], "two criteria on one series both show, and a cycle without bounds shows none");
+  assert.equal("bounds" in speed.points[2]!, false);
+  assert.deepEqual(read.series.find(item => item.name === "size")!.points[0]!.bounds, [strip(other)], "a bound is matched by its own name");
+});
+
+test("a retired criterion's old cycles keep their bounds while a new cycle stores none", () => {
+  let state = settleCycleMetrics(undefined, "run-1", [observation(lint, "speed", 1)], [boundOf("c1", lint, "speed")]);
+  state = settleCycleMetrics(state, "run-2", [observation(lint, "speed", 2)], []);
+  const read = goalMetricsRead(state, cycles("run-1", "run-2"), [lint]);
+  assert.deepEqual(read.series[0]!.points.map(point => point.bounds?.map(bound => bound.criterion)), [["c1"], undefined]);
+});
+
+test("bounds are read from the metric receipts of the pass and from nothing else", () => {
+  const detail = (name: string) => ({ kind: "metric" as const, observed: "value" as const, name, command: commandDigest(lint), bound: { kind: "bound" as const, atMost: 9, unit: "ms" } });
+  const receipt = (id: string, extra: object, digest: string | undefined = "d".repeat(64)) => ({
+    handle: `receipt:r:1:${id}`, kind: "metric" as const, subject: "criterion" as const, id, commit: HEAD, outcome: "pass" as const, at: at(0), detail: detail("speed"),
+    ...(digest === undefined ? {} : { digest }), ...extra,
+  });
+  const command = { handle: "h", kind: "command" as const, subject: "criterion" as const, id: "c5", commit: HEAD, outcome: "pass" as const, at: at(0), digest: "e".repeat(64),
+    detail: { kind: "command" as const, observed: "passed" as const } };
+  assert.deepEqual(boundsOf([command, receipt("c1", {}), receipt("c2", {}, undefined)]),
+    [{ criterion: "c1", digest: "d".repeat(64), command: commandDigest(lint), name: "speed", atMost: 9, unit: "ms" }]);
+  assert.equal(boundsOf(Array.from({ length: 12 }, (_, index) => receipt(`c${index}`, {}))).length, 8);
 });

@@ -1,4 +1,7 @@
 import type { MemberPostRecord } from "./evidence/blackboard.js";
+import { reviewedObservationsOf } from "./check-observations.js";
+import { boundsOf } from "./goal-metrics.js";
+import type { CycleBound } from "./goal-metrics.js";
 import { blobReader } from "./git-stream.js";
 import type { BlobReader, StreamRead } from "./git-stream.js";
 import { heldRecordState, writeHeldRecord } from "./objective-holder.js";
@@ -27,7 +30,7 @@ export type RegisterPass = {
 };
 export type RegisterDrop = ProposalDrop | "record-unavailable" | "write-failed";
 export type RegisterState = { pass?: RegisterPass; drops?: Partial<Record<RegisterDrop, number>> };
-export type RegisterHolder = { run: TeamRun; objectiveRecord?: unknown; checkHead?: string; register?: RegisterState };
+export type RegisterHolder = { run: TeamRun; objectiveRecord?: unknown; checkHead?: string; checkObservations?: unknown; register?: RegisterState };
 export type RegisterHost = {
   holder(runId: string): RegisterHolder | undefined;
   configured(run: TeamRun): readonly TeamCommand[];
@@ -149,6 +152,14 @@ export class TeamRegister {
     const pass = this.host.holder(runId)?.register?.pass;
     if (pass === undefined || pass.kind !== "reviewed" || pass.commit !== head) return undefined;
     return pass.state === "pending" ? "pending" : pass.pins;
+  }
+
+  reviewedBounds(runId: string): CycleBound[] | undefined {
+    const holder = this.host.holder(runId);
+    const pass = holder?.register?.pass;
+    if (holder === undefined || pass === undefined || pass.kind !== "reviewed" || pass.state !== "done") return undefined;
+    if (pass.commit !== holder.run.headCommit || !reviewedHead(holder)) return undefined;
+    return boundsOf(pass.receipts ?? []);
   }
 
   restore(holders: Iterable<RegisterHolder>): void {
@@ -317,6 +328,7 @@ export class TeamRegister {
     const { holder, pass } = job;
     const at = this.host.now();
     const input: PassInput = { runId: holder.run.id, revision: pass.revision, kind: pass.kind, head: plan.head, at, checks: plan.checks, configured: plan.configured, blobs: new Map(blobs) };
+    if (pass.kind === "reviewed") input.observations = (reviewedObservationsOf(holder) ?? []).filter(item => item.head === plan.head);
     const state = heldRecordState(holder, this.goals);
     const result = pass.kind === "reviewed" ? pinResultOf(plan.head, plan.pins, outcomes, state.kind === "ready" ? liveDigests(state.record.criteria) : undefined) : undefined;
     const pins = result === undefined ? {} : { pins: result };

@@ -13,6 +13,7 @@ import type { PinResult } from "../packages/host/src/pin-result.js";
 import { composeVerdict } from "../packages/host/src/verdict-compose.js";
 import type { ObjectiveReceipt } from "../packages/host/src/objective-receipts.js";
 import { sealRecord } from "../packages/host/src/objective-write.js";
+import { promotedSeal } from "./objective-v2-fixture.js";
 import type { Assumption, ObjectiveRecord } from "../packages/host/src/objective-types.js";
 import type { Project } from "../packages/host/src/types.js";
 import type { TeamCheck, TeamCommand, TeamRun } from "../packages/host/src/team-types.js";
@@ -291,7 +292,7 @@ test("a pinned criterion is judged from the pin result a real reviewed pass wrot
         id: "c1", origin: "owner" as const, statement: "Ranking verifies", check: { kind: "command" as const, command: commandDigest(RANK) },
         producer: "host" as const, threshold: { kind: "pass" as const }, state: "active" as const, pinned,
       };
-      const record = sealRecord(created, { criteria: [...created.criteria, criterion] }, []);
+      const record = promotedSeal(created, { criteria: [...created.criteria, criterion] });
       seedRun(f, head, record, { check: "passed" });
       const teams = f.openTeam({ entries: new Blackboard(store) });
       const tests = registerOf(teams);

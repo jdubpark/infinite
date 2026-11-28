@@ -11,6 +11,7 @@ import type { ObjectiveState } from "../packages/host/src/objective-record.js";
 import { pinDigest, splitPinPaths } from "../packages/host/src/pin-result.js";
 import type { PinResult } from "../packages/host/src/pin-result.js";
 import { sealRecord } from "../packages/host/src/objective-write.js";
+import { promotedSeal } from "./objective-v2-fixture.js";
 import type { Assumption, Criterion, ObjectiveRecord } from "../packages/host/src/objective-types.js";
 import { REGISTER_EVENTS, TeamRegister } from "../packages/host/src/team-register.js";
 import type { RegisterHolder, RegisterHost } from "../packages/host/src/team-register.js";
@@ -118,7 +119,8 @@ function goalFixture(): ProductGoal {
 function baseRecord(assumptions: Assumption[] = [], criteria: Criterion[] = []): ObjectiveRecord {
   const created = goalRecord(goalFixture(), AT, "created");
   if (typeof created === "string") throw new Error(`the fixture record is ${created}`);
-  return sealRecord(created, { assumptions, criteria: [...created.criteria, ...criteria] }, []);
+  const changes = { assumptions, criteria: [...created.criteria, ...criteria] };
+  return criteria.some(item => item.pinned !== undefined) ? promotedSeal(created, changes) : sealRecord(created, changes, []);
 }
 
 function artifactAssumption(id: string, path: string, min: number): Assumption {

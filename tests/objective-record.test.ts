@@ -392,7 +392,8 @@ test("a stored record is read strictly", () => {
   ];
   for (const raw of damaged) assert.deepEqual(readStoredRecord(raw, owner), invalid);
   assert.deepEqual(readStoredRecord(record, { kind: "goal", goalId: OTHER_GOAL_ID }), invalid);
-  assert.deepEqual(readStoredRecord({ schemaVersion: 2, future: true }, owner), { kind: "unavailable", reason: "record-newer" });
+  assert.deepEqual(readStoredRecord({ schemaVersion: 3, future: true }, owner), { kind: "unavailable", reason: "record-newer" });
+  assert.deepEqual(readStoredRecord({ schemaVersion: 2, future: true }, owner), invalid);
 });
 
 test("the view returns a version and its log", () => {

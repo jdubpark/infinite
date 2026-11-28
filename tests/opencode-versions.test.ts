@@ -4,15 +4,13 @@ import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { teamModelLaunch } from "../packages/host/src/launch.js";
 import { readOpenCodeVersion } from "../packages/host/src/opencode-version.js";
 import { nestedToolsFromRunLine, toolFromRunLine, usageFromRunLine } from "../packages/host/src/opencode-usage.js";
-import { createCliTurnLauncher, openCodeAgentsDenyEverything, openCodeParser, openCodeReviewerArgs, openCodeReviewerConfig, reviewerEnvironment, type PermissionTurn } from "../packages/host/src/permission-reviewer.js";
+import { openCodeAgentsDenyEverything, openCodeParser, openCodeReviewerArgs, openCodeReviewerConfig } from "../packages/host/src/permission-reviewer.js";
 import type { TeamModelProfile } from "../packages/host/src/team-types.js";
 import { startHost } from "./helpers.js";
-
-const FIXTURE = resolve("tests/fixtures/permission-reviewer.mjs");
 
 function fakeOpenCode(dir: string, version: string, log = join(dir, "argv.jsonl")) {
   mkdirSync(dir, { recursive: true });
@@ -86,21 +84,6 @@ test("a version 2 member launch drops the version 1 plugin switch in every spell
 
 const strong = (extra: Partial<TeamModelProfile> = {}): TeamModelProfile => ({ id: "strong-deepseek", label: "Strong DeepSeek", provider: "opencode", model: "deepseek/deepseek-pro", ...extra }) as TeamModelProfile;
 
-test("an OpenCode 2 reviewer turn is refused before any run or debug process starts", { timeout: 60_000 }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), "opencode-reviewer-"));
-  const log = join(dir, "launches.jsonl");
-  try {
-    const command = join(dir, "opencode");
-    writeFileSync(command, `#!/bin/sh\nPERMISSION_FIXTURE_VERSION=2.3.2 PERMISSION_FIXTURE_LOG='${log}' exec '${process.execPath}' '${FIXTURE}' "$@"\n`, { mode: 0o755 });
-    const launcher = createCliTurnLauncher({ agents: { opencode: { command, args: [] } }, env: reviewerEnvironment({ ...process.env }), workRoot: dir });
-    const turn: PermissionTurn = { purpose: "review", tier: "strong", profile: strong({ variant: "high" }), timeoutMs: 20_000, system: "You review.", schema: {}, prompt: "Decide." };
-    assert.deepEqual(await launcher.run(turn), { ok: false, failure: "unsupported" });
-    assert.throws(() => readFileSync(log), "the fake opencode was never invoked for run or debug");
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
 test("the version 2 reviewer builders deny every permission and the execute tool", () => {
   const config = JSON.parse(openCodeReviewerConfig("You review.", 2));
   const agent = config.agents["infinite-permission-review"];
@@ -108,6 +91,7 @@ test("the version 2 reviewer builders deny every permission and the execute tool
   assert.ok(agent.permissions.every((rule: { resource: string; effect: string }) => rule.resource === "*" && rule.effect === "deny"));
   assert.ok(agent.permissions.some((rule: { action: string }) => rule.action === "execute"));
   assert.deepEqual(openCodeReviewerArgs({ profile: strong({ variant: "high" }), prompt: "p" }, 2).slice(0, 2), ["run", "--standalone"]);
+  assert.ok(!JSON.stringify(config).match(/"plugins?"/), "the host content names no plugin");
 });
 
 test("the version 2 reviewer check accepts only an agent whose last matching rule denies every tool and execute", () => {

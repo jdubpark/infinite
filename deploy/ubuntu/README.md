@@ -145,6 +145,16 @@ sudo install -o root -g root -m 0755 deploy/ubuntu/agent-wrapper.sh \
   /usr/local/libexec/infinite/codex-app-server
 ```
 
+OpenCode 2 needs the isolation in the same wrapper. Install `agent-wrapper.sh` as the `opencode` launcher and create the empty configuration directory it points at; the wrapper activates only for launches that carry `--standalone`, and OpenCode 1 launches are unchanged. The sudoers file does not change.
+
+```sh
+sudo install -o root -g root -m 0755 deploy/ubuntu/agent-wrapper.sh \
+  /usr/local/libexec/infinite/opencode
+sudo install -d -o root -g root -m 0555 /usr/local/libexec/infinite/opencode-config
+```
+
+Until both exist the host refuses OpenCode 2 members and reviewer turns, because its `opencode debug config --standalone` check finds the agent account's own configuration directory.
+
 Run initialization as the control user, using the actual tailnet name and an already-created project directory:
 
 ```sh

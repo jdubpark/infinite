@@ -24,7 +24,33 @@ case "$provider" in
     export npm_config_prefix=/opt/infinite-agents/v1
     set -- --no-daemon "$@"
     ;;
-  codex-app-server|grok|opencode) ;;
+  codex-app-server|grok) ;;
+  opencode)
+    case " $* " in
+      *" --standalone "*)
+        for _infinite_name in $(env | sed -n 's/^\(OPENCODE_[A-Za-z0-9_]*\)=.*/\1/p'); do
+          case $_infinite_name in
+            OPENCODE_CONFIG_CONTENT|OPENCODE_SERVER_PASSWORD|OPENCODE_SERVER_USERNAME) ;;
+            *) unset "$_infinite_name" ;;
+          esac
+        done
+        export OPENCODE_CONFIG_DIR=/usr/local/libexec/infinite/opencode-config OPENCODE_DISABLE_PROJECT_CONFIG=1 OPENCODE_DISABLE_CLAUDE_CODE=1
+        if [ -z "${OPENCODE_CONFIG_CONTENT:-}" ]; then
+          _infinite_list=
+          case $PWD in
+            *[!A-Za-z0-9_./-]*) ;;
+            *) for _infinite_file in AGENTS.md CLAUDE.md; do
+                 if [ -f "$PWD/$_infinite_file" ]; then
+                   _infinite_list="${_infinite_list:+$_infinite_list,}\"$PWD/$_infinite_file\""
+                 fi
+               done ;;
+          esac
+          if [ -n "$_infinite_list" ]; then
+            OPENCODE_CONFIG_CONTENT="{\"instructions\":[$_infinite_list]}"
+            export OPENCODE_CONFIG_CONTENT
+          fi
+        fi ;;
+    esac ;;
   demo)
     exec /usr/local/bin/node /opt/infinite/packages/host/dist/demo.js "$@"
     ;;

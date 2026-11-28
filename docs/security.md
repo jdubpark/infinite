@@ -741,10 +741,23 @@ What can decide:
 
 A reviewer turn runs through Claude Code or OpenCode with no tools, no MCP
 servers, no hooks and no project settings, in an empty directory. OpenCode 2
-cannot serve as the reviewer: it has no equivalent of `--pure`, so plugins from
-the agent account's OpenCode configuration would load into the reviewer and
-could forge its verdict. A reviewer turn on OpenCode 2 fails as `unsupported`
-before any process other than the version probe starts. A failed turn is no
+has no equivalent of `--pure`, so the host and the root-owned agent wrapper
+isolate it: the launch carries `--standalone`, an empty `OPENCODE_CONFIG_DIR`,
+`OPENCODE_DISABLE_PROJECT_CONFIG=1` and `OPENCODE_DISABLE_CLAUDE_CODE=1`
+(the wrapper sets them and removes every other `OPENCODE_*` variable that an
+environment file could carry; a host that launches OpenCode directly sets them
+itself with a private empty directory). Before the agents listing and before
+every turn the host runs `opencode debug config --standalone` through the same
+launch and accepts it only when every configuration source is root-owned with
+no group or other write bit on it or its ancestors (or is that private empty
+directory), and no source, including the path-less `OPENCODE_CONFIG_CONTENT`
+document, names a plugin. A launch that fails the check is `unsupported`: no
+agents listing and no turn run. OpenCode 2 members get the same wrapper
+isolation and check, and a host without the sudo wrapper refuses them. The
+agent account's OpenCode data directory (database, `auth.json`) and its
+`~/.agents` skills stay readable; the agent-owned CLI tree under
+`/opt/infinite-agents/v1` is a separate boundary that this isolation does not
+cover. A failed turn is no
 verdict: after a failed light turn the request goes to the strong tier, and
 when no strong turn reports, the result is a reject with `unavailable`. The task
 text, the request and the collected source are passed as marked untrusted

@@ -3397,13 +3397,29 @@ Claude launches receive `--model` and `--effort`; Codex receives `--model` and
 `--model` and optional `--variant`.
 On OpenCode 2 the host launches `run --standalone` with the variant inside the
 model string (`provider/model#variant`) and no `--variant`. Version 2 has no
-`--pure`, so the argument is dropped and plugins from the agent account's
-OpenCode configuration load into members; a plugin one member writes reaches
-later members. The host reads the version by running `opencode --version` as
+`--pure`, so the argument is dropped and the root-owned agent wrapper isolates
+the launch instead: when the arguments contain `--standalone` it removes every
+`OPENCODE_*` variable except `OPENCODE_CONFIG_CONTENT`, `OPENCODE_SERVER_PASSWORD`
+and `OPENCODE_SERVER_USERNAME`, then sets `OPENCODE_CONFIG_DIR` to an empty
+root-owned directory, `OPENCODE_DISABLE_PROJECT_CONFIG=1` and
+`OPENCODE_DISABLE_CLAUDE_CODE=1`. Nothing in the agent account's configuration
+directory, in a project `.opencode` directory or in an environment file reaches
+a member. Before a member starts, the host runs `opencode debug config
+--standalone` through the same launch and refuses the member unless every
+configuration source is root-owned and not writable by others, and no source
+names a plugin. A host that launches OpenCode without the sudo wrapper refuses
+OpenCode 2 members. Members lose the project `.opencode` directory and
+`~/.config/opencode`; the wrapper passes the workspace's `AGENTS.md` and
+`CLAUDE.md`, when present, as text in `OPENCODE_CONFIG_CONTENT` (an
+`instructions` list, no plugin entry). Provider definitions that live in the
+agent account's global `opencode.json` are no longer read on version 2:
+built-in providers, `auth.json` and environment-file keys still work, and a
+custom provider must come through the host's configuration. The host reads the
+version by running `opencode --version` as
 the agent account (5 s timeout, 4 KiB of output), caches it for 10 s, and reads
 it again when the executable changes. An unreadable version is retried at the
 next launch and uses the OpenCode 1 form meanwhile. Local native OpenCode
-sessions need version 1 and are refused on version 2. These are requested settings, not evidence
+sessions need version 1 and are refused on version 2. The real-binary check of this isolation downloads the pinned release and is not part of the default suite: `npx tsx --test tests/opencode2-isolation.real.ts`. These are requested settings, not evidence
 of the backend model that served a turn. Provider account access and
 organization restrictions still apply. A provider failure leaves the assignment
 unresolved. The configuration example does not establish model availability on

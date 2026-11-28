@@ -28,7 +28,7 @@ import { correctionPinPaths, correctionSchema, inputPinPaths, type CriterionInpu
 import type { PinResolution } from "./objective-ops.js";
 import type { PinReader } from "./pin-reader.js";
 import { objectiveError, recordView, type ObjectiveRecordView } from "./objective-record.js";
-import { goalMetricsRead, pruneMetrics, settleMetrics } from "./goal-metrics.js";
+import { fillBounds, goalMetricsRead, pruneMetrics, settleMetrics } from "./goal-metrics.js";
 import { cancelReleasedGoalRun } from "./goal-released-run.js";
 
 type Action = { requestId: string; revision: number };
@@ -663,6 +663,7 @@ export class GoalService {
       this.block(stored, reason); this.setControl(stored, "cancel"); this.event(stored, reason);
     }
     this.save(stored);
+    if (fillBounds(stored, run => this.teams.reviewedMetricBounds?.(run))) this.save(stored);
     const inbox = goal.standing ? this.readWake(stored) : "current";
     const trackingReady = !goal.linear || goal.linear.status === "synced";
     if (trackingReady && goal.reason?.startsWith(trackingHoldPrefix)) { goal.reason = undefined; this.save(stored); }

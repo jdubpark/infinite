@@ -85,6 +85,18 @@ export function settleMetrics(holder: MetricsHolder, run: string, observations: 
   if (holder.metrics !== undefined && !isGoalMetrics(holder.metrics)) return;
   assign(holder, settleCycleMetrics(holder.metrics, run, observations, bounds));
 }
+export function fillBounds(holder: MetricsHolder, bounds: (run: string) => readonly CycleBound[] | undefined): boolean {
+  const state = holder.metrics;
+  if (!isGoalMetrics(state)) return false;
+  const newest = [...holder.goal.cycles].reverse().map(cycle => state.entries.find(item => item.run === cycle.teamId)).find(item => item !== undefined);
+  if (newest === undefined || newest.bounds !== undefined) return false;
+  const found = bounds(newest.run);
+  if (found === undefined || found.length === 0) return false;
+  const held = found.slice(0, GOAL_METRICS.bounds).map(item => ({ ...item }));
+  holder.metrics = { ...state, entries: state.entries.map(item => (item === newest ? { ...item, bounds: held } : item)) };
+  return true;
+}
+
 export function pruneMetrics(holder: MetricsHolder) {
   if (isGoalMetrics(holder.metrics)) assign(holder, pruneGoalMetrics(holder.metrics, holder.goal.cycles));
 }

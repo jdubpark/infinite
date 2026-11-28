@@ -159,6 +159,31 @@ test("a cycle settled while the reviewed pass is pending gets its bounds when a 
   assert.equal(goals.metrics(created.id).series[0]!.points[0]!.bounds, undefined, "the entry is replaced whole, so a later settlement without a pass keeps no stale overlay");
 });
 
+test("a cycle the goal released before its reviewed pass finished gets its bounds from a later poll", async t => {
+  const { f, teams, open } = fixture(t);
+  const goals = open();
+  const created = await goals.create(finite());
+  goals.start();
+  const first = (await until(() => teams.launches[0], Boolean)).request.requestId;
+  teams.observations.set(first, observed(HEAD_A, 1, [["svc_speed", 10]]));
+  teams.settle(first, "ready-for-review", "stopped");
+  const second = (await until(() => teams.launches[1], Boolean)).request.requestId;
+  await until(() => goals.get(created.id), goal => goal.activeTeamId === second);
+  await until(() => curve(goals, created.id), value => value.length === 1);
+  assert.equal("bounds" in f.readRecord<Holder>("goal", created.id).metrics!.entries[0]!, false, "the pass was not done at the release");
+
+  const bound: CycleBound = { criterion: "c2", digest: "d".repeat(64), command: commandDigest(check), name: "svc_speed", atMost: 12, unit: "ms" };
+  teams.bounds.set(first, [bound]);
+  const shown = await until(() => goals.metrics(created.id).series[0]!.points[0]!.bounds, Boolean);
+  assert.deepEqual(shown, [{ criterion: "c2", digest: "d".repeat(64), atMost: 12, unit: "ms" }]);
+  const entry = f.readRecord<Holder>("goal", created.id).metrics!.entries[0]!;
+  assert.deepEqual([entry.bounds, entry.values.map(value => value.value)], [[bound], [10]], "the values are untouched");
+
+  teams.bounds.set(first, [{ ...bound, atMost: 99 }]);
+  await new Promise(resolve => setTimeout(resolve, 1200));
+  assert.deepEqual(f.readRecord<Holder>("goal", created.id).metrics!.entries[0]!.bounds, [bound], "an entry that has bounds is not filled again");
+});
+
 test("a standing goal settles each cycle, and its pause and an objective correction keep the entries", async t => {
   const { f, teams, open, advance } = fixture(t);
   const goals = open();

@@ -1,10 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { blobArgs, blobReader } from "../packages/host/src/git-stream.js";
+import { blobArgs, blobReader, parsePinEntry, pinEntryArgs } from "../packages/host/src/git-stream.js";
 import { teamGitArgs } from "../packages/host/src/team-workspace.js";
 import type { TeamCommand } from "../packages/host/src/team-types.js";
 
@@ -107,6 +107,77 @@ test("a blob read streams within its limits", async () => {
     } finally {
       writeFileSync(hold.release, "");
     }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const BLOB40 = "c".repeat(40);
+const entry = (mode: string, type: string, id: string, path: string) => Buffer.from(`${mode} ${type} ${id}\t${path}\0`);
+
+test("a pin lookup is one bounded form", () => {
+  assert.deepEqual(pinEntryArgs(ID40, "docs/a.json"), ["ls-tree", "-z", "--full-tree", ID40, "--", "docs/a.json"]);
+  for (const id of ["A".repeat(40), "a".repeat(39)]) assert.throws(() => pinEntryArgs(id, "docs/a.json"), TypeError);
+  for (const path of ["../a", "a:b", ".", ".git/x", "x".repeat(301), "docs/a\u0001b", "a^", "a@{1}"]) assert.throws(() => pinEntryArgs(ID40, path), TypeError, JSON.stringify(path));
+});
+
+test("a pin entry parses strictly", () => {
+  const regular = (mode: "100644" | "100755") => ({ state: "regular", commit: ID40, path: "docs/a.json", mode, blob: BLOB40 });
+  const table: [string, Buffer, unknown][] = [
+    ["a regular file", entry("100644", "blob", BLOB40, "docs/a.json"), regular("100644")],
+    ["an executable file", entry("100755", "blob", BLOB40, "docs/a.json"), regular("100755")],
+    ["a sha-256 object", entry("100644", "blob", "d".repeat(64), "docs/a.json"), { ...regular("100644"), blob: "d".repeat(64) }],
+    ["a symlink", entry("120000", "blob", BLOB40, "docs/a.json"), { state: "not-regular" }],
+    ["a submodule", entry("160000", "commit", BLOB40, "docs/a.json"), { state: "not-regular" }],
+    ["a tree", entry("040000", "tree", BLOB40, "docs/a.json"), { state: "not-regular" }],
+    ["no output", Buffer.alloc(0), { state: "missing" }],
+    ["another path", entry("100644", "blob", BLOB40, "docs/a.json.bak"), { state: "missing" }],
+    ["a different case", entry("100644", "blob", BLOB40, "docs/A.json"), { state: "missing" }],
+    ["two records", Buffer.concat([entry("100644", "blob", BLOB40, "docs/a.json"), entry("100644", "blob", BLOB40, "docs/a.json")]), { state: "missing" }],
+    ["a child of the path", Buffer.concat([entry("100644", "blob", BLOB40, "docs/a.json/x"), entry("100644", "blob", BLOB40, "docs/a.json/y")]), { state: "missing" }],
+    ["a partial trailing record", Buffer.concat([entry("100644", "blob", BLOB40, "docs/a.json"), Buffer.from("100644 blob")]), { state: "unreadable" }],
+    ["an unterminated record", Buffer.from(`100644 blob ${BLOB40}\tdocs/a.json`), { state: "unreadable" }],
+    ["a record with no tab", Buffer.from(`100644 blob ${BLOB40} docs/a.json\0`), { state: "unreadable" }],
+    ["a short object id", entry("100644", "blob", "c".repeat(39), "docs/a.json"), { state: "unreadable" }],
+    ["a regular mode on a tree", entry("100644", "tree", BLOB40, "docs/a.json"), { state: "unreadable" }],
+    ["only a terminator", Buffer.from("\0"), { state: "unreadable" }],
+  ];
+  for (const [name, bytes, expected] of table) assert.deepEqual(parsePinEntry(bytes, ID40, "docs/a.json"), expected, name);
+});
+
+test("a pin lookup reads the real tree entry of a commit", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "git-pin-"));
+  try {
+    run(dir, "init", "-q", "--template=");
+    run(dir, "config", "user.name", "Placeholder Author");
+    run(dir, "config", "user.email", "placeholder@example.invalid");
+    mkdirSync(join(dir, "scripts"));
+    writeFileSync(join(dir, "scripts", "rank.mjs"), "export {};\n");
+    writeFileSync(join(dir, "scripts", "run.sh"), "#!/bin/sh\n");
+    symlinkSync("rank.mjs", join(dir, "scripts", "link.mjs"));
+    run(dir, "add", "-A");
+    run(dir, "update-index", "--chmod=+x", "scripts/run.sh");
+    run(dir, "update-index", "--add", "--cacheinfo", `160000,${"e".repeat(40)},vendor/sub`);
+    run(dir, "commit", "-q", "-m", "first");
+    const first = run(dir, "rev-parse", "HEAD");
+    const blob = run(dir, "rev-parse", "HEAD:scripts/rank.mjs");
+    run(dir, "update-index", "--chmod=+x", "scripts/rank.mjs");
+    run(dir, "commit", "-q", "-m", "mode");
+    const second = run(dir, "rev-parse", "HEAD");
+    const reader = blobReader(() => undefined);
+    const signal = new AbortController().signal;
+    const at = (commit: string, path: string) => reader.pin(dir, commit, path, signal);
+
+    assert.deepEqual(await at(first, "scripts/rank.mjs"), { state: "regular", commit: first, path: "scripts/rank.mjs", mode: "100644", blob });
+    assert.deepEqual(await at(second, "scripts/rank.mjs"), { state: "regular", commit: second, path: "scripts/rank.mjs", mode: "100755", blob }, "a mode change keeps the blob and changes the mode");
+    assert.deepEqual(await at(first, "scripts/run.sh"), { state: "regular", commit: first, path: "scripts/run.sh", mode: "100755", blob: run(dir, "rev-parse", "HEAD~1:scripts/run.sh") });
+    assert.deepEqual(await at(first, "scripts/link.mjs"), { state: "not-regular" }, "a symlink is not a regular file");
+    assert.deepEqual(await at(first, "vendor/sub"), { state: "not-regular" }, "a submodule is not a regular file");
+    assert.deepEqual(await at(first, "scripts"), { state: "not-regular" }, "a directory is not a regular file");
+    assert.deepEqual(await at(first, "scripts/rank"), { state: "missing" }, "a prefix of a name is missing");
+    assert.deepEqual(await at(first, "scripts/nothing.mjs"), { state: "missing" });
+    assert.deepEqual(await at("f".repeat(40), "scripts/rank.mjs"), { state: "unreadable" }, "an unknown commit cannot be read");
+    assert.deepEqual(await at(first, "../scripts"), { state: "unreadable" }, "a refused path starts no process");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

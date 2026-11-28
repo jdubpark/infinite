@@ -234,7 +234,7 @@ class RunSim {
     const flips = [this.r.chance(0.03), this.r.chance(0.03), this.r.chance(0.03), this.r.chance(0.03), this.r.chance(0.03)];
     const criterion: Criterion = { id: `c-${task.id}`, origin: flips[2] ? "derived" : "owner", statement: "The check passes",
       check: { kind: "command", command: "digest-check" }, producer: "host", threshold: { kind: "pass" },
-      pinned: [{ path: "tests/check.test.ts", blob: "a".repeat(40) }], state: "active" };
+      pinned: [{ path: "tests/check.test.ts", blob: "a".repeat(40), mode: "100644" }], state: "active" };
     const searches = this.tasks.filter(other => other.search !== undefined).length;
     const wide = this.tasks.some(other => this.wide(other));
     const facts: AdmissionFacts = {

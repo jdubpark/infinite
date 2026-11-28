@@ -40,7 +40,7 @@ export type Check =
   | { kind: "owner-rating"; subject: string };
 export type Criterion = { id: string; origin: "owner" | "derived"; derivedFrom?: string; statement: string;
   statementOf?: "objective";
-  check: Check; producer: "host" | "evaluator" | "owner"; threshold: Threshold; pinned?: { path: string; blob: string }[];
+  check: Check; producer: "host" | "evaluator" | "owner"; threshold: Threshold; pinned?: { path: string; blob: string; mode: "100644" | "100755" }[];
   latest?: { state: "met" | "not-met" | "inconclusive" | "pending-owner"; note?: string; verdictId: string }; state: "active" | "retired" };
 export type AssumptionTest =
   | { kind: "command"; command: string; refutesOn: "fail" | "pass" }
@@ -115,7 +115,7 @@ const criterion = z.strictObject({
   check: checkSchema,
   producer: z.enum(["host", "evaluator", "owner"]),
   threshold: thresholdSchema,
-  pinned: z.array(z.strictObject({ path: pathSchema, blob: z.string().regex(BLOB_RE) })).max(L.pinnedPaths).optional(),
+  pinned: z.array(z.strictObject({ path: pathSchema, blob: z.string().regex(BLOB_RE), mode: z.enum(["100644", "100755"]) })).max(L.pinnedPaths).optional(),
   latest: z.strictObject({
     state: z.enum(["met", "not-met", "inconclusive", "pending-owner"]),
     note: bytesBetween(1, L.noteBytes).optional(),

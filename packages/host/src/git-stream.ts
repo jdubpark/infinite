@@ -130,14 +130,57 @@ function toBlobRead(read: GitStreamRead): StreamRead {
 
 const REVISION_SYNTAX = /[\^~{}@]|-g[0-9A-Fa-f]+$/;
 
+function checkedTarget(commit: string, path: string, what: string): void {
+  if (!COMMIT_ID.test(commit)) throw new TypeError(`${what} needs a full commit id.`);
+  if (!isScopedPath(path) || path === "." || path.length > BLOB_PATH_CHARS || /[\u0000-\u001f\u007f]/.test(path) || REVISION_SYNTAX.test(path)) throw new TypeError(`${what} needs one repository path.`);
+}
+
 export function blobArgs(commit: string, path: string): string[] {
-  if (!COMMIT_ID.test(commit)) throw new TypeError("A blob read needs a full commit id.");
-  if (!isScopedPath(path) || path === "." || path.length > BLOB_PATH_CHARS || /[\u0000-\u001f\u007f]/.test(path) || REVISION_SYNTAX.test(path)) throw new TypeError("A blob read needs one repository path.");
+  checkedTarget(commit, path, "A blob read");
   return ["cat-file", "blob", `${commit}:${path}`];
+}
+
+export const PIN_MAX_BYTES = 1_024;
+
+export function pinEntryArgs(commit: string, path: string): string[] {
+  checkedTarget(commit, path, "A pin lookup");
+  return ["ls-tree", "-z", "--full-tree", commit, "--", path];
+}
+
+export type PinMode = "100644" | "100755";
+export type PinLookup =
+  | { state: "regular"; commit: string; path: string; mode: PinMode; blob: string }
+  | { state: "missing" | "not-regular" | "unreadable" };
+
+const PIN_HEADER = /^([0-7]{6}) (blob|tree|commit) ([0-9a-f]{40}|[0-9a-f]{64})$/;
+
+export function parsePinEntry(bytes: Buffer, commit: string, path: string): PinLookup {
+  if (bytes.length === 0) return { state: "missing" };
+  if (bytes[bytes.length - 1] !== 0) return { state: "unreadable" };
+  const records: Buffer[] = [];
+  let start = 0;
+  for (let index = 0; index < bytes.length; index++) {
+    if (bytes[index] !== 0) continue;
+    records.push(bytes.subarray(start, index));
+    start = index + 1;
+  }
+  if (records.length !== 1) return { state: "missing" };
+  const record = records[0]!;
+  const tab = record.indexOf(9);
+  if (tab < 0) return { state: "unreadable" };
+  const header = PIN_HEADER.exec(record.subarray(0, tab).toString("latin1"));
+  if (header === null) return { state: "unreadable" };
+  if (!record.subarray(tab + 1).equals(Buffer.from(path, "utf8"))) return { state: "missing" };
+  const [, mode, type, blob] = header as unknown as [string, string, string, string];
+  if (mode === "100644" || mode === "100755") {
+    return type === "blob" ? { state: "regular", commit, path, mode, blob } : { state: "unreadable" };
+  }
+  return { state: "not-regular" };
 }
 
 export type BlobReader = {
   read(cwd: string, commit: string, path: string, signal: AbortSignal): Promise<StreamRead>;
+  pin(cwd: string, commit: string, path: string, signal: AbortSignal): Promise<PinLookup>;
   stalled(): number;
 };
 
@@ -147,39 +190,45 @@ export function blobReader(
 ): BlobReader {
   const { timeoutMs = BLOB_READ_MS, stop = stopGroup, releaseMs = BLOB_RELEASE_MS } = options;
   let stalled = 0;
-  return {
-    read(cwd, commit, path, signal) {
-      let args: string[];
-      try {
-        args = teamGitArgs(cwd, blobArgs(commit, path));
-      } catch {
-        return Promise.resolve({ state: "failed" });
-      }
-      return new Promise(resolveRead => {
-        let answered = false;
-        const answer = (read: StreamRead) => {
-          if (answered) return;
-          answered = true;
-          resolveRead(read);
-        };
-        const countedStop = (child: ChildProcess) => {
-          const ended = stop(child);
-          if (!ended) {
-            stalled++;
-            child.once("close", () => { stalled--; });
-          }
-          return ended;
-        };
-        let command: TeamCommand | undefined;
-        try {
-          command = prefix();
-        } catch {
-          answer({ state: "failed" });
-          return;
+  const stream = (cwd: string, build: () => string[], maxBytes: number, signal: AbortSignal): Promise<GitStreamRead> => {
+    let args: string[];
+    try {
+      args = teamGitArgs(cwd, build());
+    } catch {
+      return Promise.resolve({ state: "failed" });
+    }
+    return new Promise(resolveRead => {
+      let answered = false;
+      const answer = (read: GitStreamRead) => {
+        if (answered) return;
+        answered = true;
+        resolveRead(read);
+      };
+      const countedStop = (child: ChildProcess) => {
+        const ended = stop(child);
+        if (!ended) {
+          stalled++;
+          child.once("close", () => { stalled--; });
         }
-        readGitStream({ cwd, args, prefix: command, maxBytes: BLOB_MAX_BYTES, timeoutMs, signal, stop: countedStop, releaseMs, env: { GIT_NO_LAZY_FETCH: "1" }, decided: read => answer(toBlobRead(read)) })
-          .then(read => answer(toBlobRead(read)), () => answer({ state: "failed" }));
-      });
+        return ended;
+      };
+      let command: TeamCommand | undefined;
+      try {
+        command = prefix();
+      } catch {
+        answer({ state: "failed" });
+        return;
+      }
+      readGitStream({ cwd, args, prefix: command, maxBytes, timeoutMs, signal, stop: countedStop, releaseMs, env: { GIT_NO_LAZY_FETCH: "1" }, decided: answer })
+        .then(answer, () => answer({ state: "failed" }));
+    });
+  };
+  return {
+    read: async (cwd, commit, path, signal) => toBlobRead(await stream(cwd, () => blobArgs(commit, path), BLOB_MAX_BYTES, signal)),
+    async pin(cwd, commit, path, signal) {
+      const read = await stream(cwd, () => pinEntryArgs(commit, path), PIN_MAX_BYTES, signal);
+      if (read.state === "read") return parsePinEntry(read.bytes, commit, path);
+      return { state: read.state === "empty" || read.state === "missing" ? "missing" : "unreadable" };
     },
     stalled: () => stalled,
   };

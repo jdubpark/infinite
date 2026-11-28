@@ -3,11 +3,13 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { canonicalJson } from "../packages/host/src/evidence/crypto.js";
 import type { MemberPostRecord } from "../packages/host/src/evidence/blackboard.js";
-import type { BlobReader, StreamRead } from "../packages/host/src/git-stream.js";
+import type { BlobReader, PinLookup, StreamRead } from "../packages/host/src/git-stream.js";
 import { commandDigest } from "../packages/host/src/objective-input.js";
 import type { GoalRecordPort } from "../packages/host/src/objective-intent.js";
 import { goalRecord, REGISTER_OPS } from "../packages/host/src/objective-record.js";
 import type { ObjectiveState } from "../packages/host/src/objective-record.js";
+import { pinDigest, splitPinPaths } from "../packages/host/src/pin-result.js";
+import type { PinResult } from "../packages/host/src/pin-result.js";
 import { sealRecord } from "../packages/host/src/objective-write.js";
 import type { Assumption, Criterion, ObjectiveRecord } from "../packages/host/src/objective-types.js";
 import { REGISTER_EVENTS, TeamRegister } from "../packages/host/src/team-register.js";
@@ -58,18 +60,27 @@ class Reader implements BlobReader {
     await Promise.resolve();
     return this.files.get(key) ?? { state: "failed" };
   }
+  pins = new Map<string, PinLookup>();
+  pinCalls: string[] = [];
+  onPin?: (path: string) => void;
+  async pin(_cwd: string, commit: string, path: string): Promise<PinLookup> {
+    this.pinCalls.push(`${commit}:${path}`);
+    this.onPin?.(path);
+    await Promise.resolve();
+    return this.pins.get(path) ?? { state: "missing" };
+  }
   stalled(): number {
     return this.stalls;
   }
 }
 
-type World = { holders: Map<string, RegisterHolder>; events: Ev[]; saves: RegisterHolder[]; clock: { ms: number }; port: Port; reader: Reader; register: TeamRegister };
+type World = { noWorkspace?: true; holders: Map<string, RegisterHolder>; events: Ev[]; saves: RegisterHolder[]; clock: { ms: number }; port: Port; reader: Reader; register: TeamRegister };
 
 function makeRegister(w: World): TeamRegister {
   const host: RegisterHost = {
     holder: id => w.holders.get(id),
     configured: () => CONFIGURED,
-    workspace: () => "integration-checkout",
+    workspace: () => (w.noWorkspace ? undefined : "integration-checkout"),
     enqueue: (_runId, work) => {
       const next = chain.then(() => work());
       chain = next.catch(() => undefined);
@@ -643,4 +654,137 @@ test("a verdict's reviewed pass is the run's only pass", async () => {
   assert.equal(w.register.markReviewed(moved), false, "a check head that is not the run's head gets no pass");
   assert.equal(moved.register?.pass, undefined, "no pass on a moved head");
   assert.equal(w.saves.length, saved, "a refused call saves nothing");
+});
+
+const SCRIPT = "scripts/rank.mjs";
+const OTHER_SCRIPT = "scripts/other.mjs";
+const BLOB_A = "a".repeat(40);
+const BLOB_B = "b".repeat(40);
+
+function pinnedCriterion(id: string, paths: string[], blob = BLOB_A, mode: "100644" | "100755" = "100644"): Criterion {
+  return {
+    id, origin: "owner", statement: `Criterion ${id}`, check: { kind: "command", command: commandDigest(RANK) },
+    producer: "host", threshold: { kind: "pass" }, state: "active", pinned: paths.map(path => ({ path, blob, mode })),
+  };
+}
+
+function regular(path: string, blob = BLOB_A, mode: "100644" | "100755" = "100644"): PinLookup {
+  return { state: "regular", commit: HEAD, path, mode, blob };
+}
+
+async function reviewedPass(w: World, holder: RegisterHolder): Promise<PinResult | undefined> {
+  w.register.mark(holder);
+  w.register.drain();
+  await w.register.idle();
+  const pins = w.register.reviewedPins(RUN, HEAD);
+  assert.notEqual(pins, "pending");
+  return pins === "pending" ? undefined : pins;
+}
+
+test("a reviewed pass looks every pin up at the head and files one state per path", async () => {
+  const w = world();
+  const holder = holderOf(w, runOf(), baseRecord([], [pinnedCriterion("c11", [SCRIPT, OTHER_SCRIPT, "tests/x.mjs", "tests/y.mjs", "tests/z.mjs", "tests/w.mjs"])]));
+  w.reader.pins.set(SCRIPT, regular(SCRIPT));
+  w.reader.pins.set(OTHER_SCRIPT, regular(OTHER_SCRIPT, BLOB_B));
+  w.reader.pins.set("tests/x.mjs", regular("tests/x.mjs", BLOB_A, "100755"));
+  w.reader.pins.set("tests/y.mjs", { state: "not-regular" });
+  w.reader.pins.set("tests/z.mjs", { state: "unreadable" });
+  const pins = await reviewedPass(w, holder);
+  const record = w.port.records.get(GOAL_ID)!;
+  const pinned = record.criteria.find(item => item.id === "c11")!.pinned!;
+  assert.deepEqual(w.reader.pinCalls, pinned.map(item => `${HEAD}:${item.path}`), "one lookup per path, at the head");
+  assert.deepEqual(pins, {
+    head: HEAD,
+    criteria: { c11: { pinDigest: pinDigest(pinned), entries: [
+      { path: SCRIPT, state: "holds" }, { path: OTHER_SCRIPT, state: "changed" }, { path: "tests/x.mjs", state: "changed" },
+      { path: "tests/y.mjs", state: "not-regular" }, { path: "tests/z.mjs", state: "unreadable" }, { path: "tests/w.mjs", state: "missing" },
+    ] } },
+  });
+  assert.equal(w.register.reviewedPins(RUN, OTHER), undefined, "another head has no result");
+});
+
+test("a pass without pinned criteria still files a result, and a check pass files none", async () => {
+  const w = world();
+  const holder = holderOf(w, runOf(), baseRecord([commandAssumption("a4", "fail")]));
+  assert.deepEqual(await reviewedPass(w, holder), { head: HEAD, criteria: {} });
+  assert.deepEqual(w.reader.pinCalls, []);
+
+  const check = world();
+  const unreviewed = holderOf(check, runOf({ review: undefined }), baseRecord([], [pinnedCriterion("c11", [SCRIPT])]));
+  unreviewed.checkHead = undefined;
+  check.register.mark(unreviewed);
+  assert.equal(unreviewed.register?.pass?.kind, "check");
+  check.register.drain();
+  await check.register.idle();
+  assert.equal(unreviewed.register?.pass?.state, "done");
+  assert.equal(unreviewed.register?.pass?.pins, undefined, "a check pass writes no pin result");
+  assert.deepEqual(check.reader.pinCalls, [], "a check pass looks nothing up");
+});
+
+test("a criterion added or re-pinned between plan and apply is never verified", async () => {
+  const added = world();
+  const holder = holderOf(added, runOf(), baseRecord([], [pinnedCriterion("c11", [SCRIPT])]));
+  added.reader.pins.set(SCRIPT, regular(SCRIPT));
+  added.reader.onPin = () => {
+    const current = added.port.records.get(GOAL_ID)!;
+    added.port.records.set(GOAL_ID, sealRecord(current, { criteria: [...current.criteria, pinnedCriterion("c12", [SCRIPT])] }, []));
+    added.reader.onPin = undefined;
+  };
+  const pins = await reviewedPass(added, holder);
+  assert.deepEqual(Object.keys(pins?.criteria ?? {}), ["c11"], "a criterion that appeared after plan gets no entry");
+  assert.equal(pins?.criteria.c11?.entries[0]?.state, "holds", "the criterion planned and unchanged is verified");
+
+  const moved = world();
+  const second = holderOf(moved, runOf(), baseRecord([], [pinnedCriterion("c11", [SCRIPT])]));
+  moved.reader.pins.set(SCRIPT, regular(SCRIPT));
+  moved.reader.onPin = () => {
+    const current = moved.port.records.get(GOAL_ID)!;
+    moved.port.records.set(GOAL_ID, sealRecord(current, { criteria: current.criteria.map(item => (item.id === "c11" ? pinnedCriterion("c11", [SCRIPT], BLOB_B) : item)) }, []));
+  };
+  const skewed = await reviewedPass(moved, second);
+  const planned = pinnedCriterion("c11", [SCRIPT]).pinned!;
+  assert.deepEqual(skewed?.criteria.c11, { pinDigest: pinDigest(planned), entries: [{ path: SCRIPT, state: "unverified" }] });
+});
+
+test("pin lookups stop at the deadline, a stall and a missing workspace", async () => {
+  const late = world();
+  const holder = holderOf(late, runOf(), baseRecord([], [pinnedCriterion("c11", [SCRIPT, OTHER_SCRIPT])]));
+  late.reader.pins.set(SCRIPT, regular(SCRIPT));
+  late.reader.onPin = () => { late.clock.ms += 120_000; };
+  const pins = await reviewedPass(late, holder);
+  assert.deepEqual(pins?.criteria.c11?.entries.map(item => item.state), ["holds", "not-run"], "the deadline stops later lookups");
+  assert.deepEqual(late.reader.pinCalls, [`${HEAD}:${SCRIPT}`]);
+
+  const stalled = world();
+  const second = holderOf(stalled, runOf(), baseRecord([], [pinnedCriterion("c11", [SCRIPT])]));
+  stalled.reader.stalls = 4;
+  assert.deepEqual((await reviewedPass(stalled, second))?.criteria.c11?.entries, [{ path: SCRIPT, state: "not-run" }]);
+  assert.deepEqual(stalled.reader.pinCalls, []);
+
+  const bare = world();
+  bare.noWorkspace = true;
+  const third = holderOf(bare, runOf(), baseRecord([], [pinnedCriterion("c11", [SCRIPT])]));
+  assert.deepEqual((await reviewedPass(bare, third))?.criteria.c11?.entries, [{ path: SCRIPT, state: "not-run" }]);
+});
+
+test("pin lookups share one cap of 72 distinct paths", () => {
+  const plans = Array.from({ length: 10 }, (_, row) => {
+    const pinned = Array.from({ length: 8 }, (_, col) => ({ path: `scripts/p${row}-${col}.mjs`, blob: BLOB_A, mode: "100644" as const }));
+    return { id: `c${20 + row}`, pinDigest: pinDigest(pinned), pinned };
+  });
+  const split = splitPinPaths([...plans, plans[0]!]);
+  assert.equal(split.read.length, 72);
+  assert.equal(split.capped.length, 8);
+  assert.equal(new Set([...split.read, ...split.capped]).size, 80, "a repeated path counts once");
+  assert.deepEqual(split.capped, plans[9]!.pinned.map(item => item.path));
+});
+
+test("one path pinned by two criteria is looked up once", async () => {
+  const w = world();
+  const holder = holderOf(w, runOf(), baseRecord([], [pinnedCriterion("c11", [SCRIPT]), pinnedCriterion("c12", [SCRIPT, OTHER_SCRIPT])]));
+  w.reader.pins.set(SCRIPT, regular(SCRIPT));
+  const pins = await reviewedPass(w, holder);
+  assert.equal(w.reader.pinCalls.length, 2);
+  assert.equal(pins?.criteria.c11?.entries[0]?.state, "holds");
+  assert.deepEqual(pins?.criteria.c12?.entries.map(item => item.state), ["holds", "missing"]);
 });

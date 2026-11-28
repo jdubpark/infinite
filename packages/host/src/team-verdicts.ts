@@ -4,6 +4,7 @@ import { chooseEvaluator } from "./evaluator-profiles.js";
 import { heldRecordState, writeHeldRecord } from "./objective-holder.js";
 import type { GoalRecordPort } from "./objective-intent.js";
 import type { ObjectiveReceipt } from "./objective-receipts.js";
+import type { PinResult } from "./pin-result.js";
 import { VERDICT_OPS } from "./objective-record.js";
 import type { ObjectiveRecord } from "./objective-types.js";
 import type { TeamRegister } from "./team-register.js";
@@ -63,7 +64,7 @@ export type VerdictHost = {
   configured(run: TeamRun): readonly TeamCommand[];
   limited(): Set<Provider>;
   prefix(): TeamCommand | undefined;
-  register: Pick<TeamRegister, "markReviewed" | "reviewedReceipts">;
+  register: Pick<TeamRegister, "markReviewed" | "reviewedReceipts" | "reviewedPins">;
   now(): string;
   uuid(): string;
 };
@@ -512,7 +513,7 @@ export class TeamVerdicts {
   private composeFor(holder: VerdictHolder, state: VerdictState, record: ObjectiveRecord, report?: VerdictReport, reason?: VerdictReason): ComposedVerdict {
     const held = state.earlier === undefined ? undefined : heldIds(state);
     return composeVerdict({
-      record: held === undefined ? record : { ...record, criteria: record.criteria.filter(item => held.has(item.id)) }, head: state.head, kind: state.kind, configured: this.host.configured(holder.run), receipts: this.receiptsOf(state),
+      record: held === undefined ? record : { ...record, criteria: record.criteria.filter(item => held.has(item.id)) }, head: state.head, kind: state.kind, configured: this.host.configured(holder.run), receipts: this.receiptsOf(state), ...this.pinsOf(state),
       facts: this.factsOf(holder, state), changedPaths: this.changeListOf(holder, state),
       ...(report === undefined ? {} : { report: this.judgedOnly(state, record, report) }), ...(reason === undefined ? {} : { reason }),
     });
@@ -721,6 +722,11 @@ export class TeamVerdicts {
   private receiptsOf(state: VerdictState): readonly ObjectiveReceipt[] | undefined {
     const receipts = this.host.register.reviewedReceipts(state.receiptsFrom, state.head);
     return receipts === "pending" ? undefined : receipts;
+  }
+
+  private pinsOf(state: VerdictState): { pins?: PinResult } {
+    const pins = this.host.register.reviewedPins(state.receiptsFrom, state.head);
+    return pins === undefined || pins === "pending" ? {} : { pins };
   }
 
   private cycleFor(run: TeamRun, state: VerdictState): Cycle | undefined {

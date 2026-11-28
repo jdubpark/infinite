@@ -764,9 +764,14 @@ isolation and check, and a host without the sudo wrapper refuses them. The
 agent account's OpenCode data directory (database, `auth.json`) and its
 `~/.agents` skills stay readable; the agent-owned CLI tree under
 `/opt/infinite-agents/v1` is a separate boundary that this isolation does not
-cover. A source added while a member runs can still load through a
-configuration reload; the authoritative fix is a root-owned `/etc/opencode`
-policy denying `integration.use` and `plugin.use`, tracked separately. A failed turn is no
+cover. The check detects a well-known source but is not a
+boundary against a hostile agent account: a plugin that such a source names can
+run during the check itself and can forge its result. The boundary is a
+root-owned managed policy in `/etc/opencode` (a fixed path on Linux) that denies
+`integration.use` and `plugin.use`. That policy must be in place before any
+OpenCode 2 rollout of members or reviewer turns; it is tracked separately. A
+source added while a member runs can also still load through a configuration
+reload. A failed turn is no
 verdict: after a failed light turn the request goes to the strong tier, and
 when no strong turn reports, the result is a reject with `unavailable`. The task
 text, the request and the collected source are passed as marked untrusted

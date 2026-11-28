@@ -3409,10 +3409,14 @@ a member. Before a member starts, the host runs `opencode debug config
 configuration source with a path is root-owned and not writable by others, and at most
 one source has no path, which must equal the host's own content or the
 wrapper's instructions document (a well-known document is refused). The wrapper
-is checked first, and nothing is cached. A source added while a member runs can
-still load through a configuration reload; a root-owned `/etc/opencode` policy
-denying `integration.use` and `plugin.use` is the authoritative fix, tracked
-separately. A host that launches OpenCode without the sudo wrapper refuses
+is checked first, and nothing is cached. The check detects a
+well-known source but is not a boundary against a hostile agent account: a
+plugin that such a source names can run during the check itself and can forge
+its result. The boundary is a root-owned managed policy in `/etc/opencode` (a
+fixed path on Linux) that denies `integration.use` and `plugin.use`; it must be
+in place before any OpenCode 2 rollout of members or reviewer turns, and is
+tracked separately. A source added while a member runs can also still load
+through a configuration reload. A host that launches OpenCode without the sudo wrapper refuses
 OpenCode 2 members. Members lose the project `.opencode` directory and
 `~/.config/opencode`; the wrapper passes the workspace's `AGENTS.md` and
 `CLAUDE.md`, when present, as text in `OPENCODE_CONFIG_CONTENT` (an

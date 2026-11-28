@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
-import { openCodeConfigIsolation, openCodeIsolationEnv, openCodeSecondArgs, verifyOpenCodeIsolation, createOpenCodeConfigDir } from "../packages/host/src/opencode-isolation.js";
+import { openCodeConfigIsolation, openCodeIsolationEnv, openCodeMemberContent, openCodeSecondArgs, verifyOpenCodeIsolation, createOpenCodeConfigDir } from "../packages/host/src/opencode-isolation.js";
 import { openCodeReviewerConfig } from "../packages/host/src/permission-reviewer.js";
 
 const RELEASE = { version: "2.4.2", sha256: "452912288f934d1771bd5bd0d8611ba3a6adc3db3ac3333c37facf373770ba66", url: "https://github.com/anomalyco/opencode/releases/download/v2.4.2/opencode-linux-x64.tar.gz" };
@@ -65,6 +65,18 @@ test("planted plugins load into a bare OpenCode 2 and into none of the host's is
     assert.equal(wrapped.status, 0, wrapped.stderr);
     assert.deepEqual(loaded(), [], "through the shipped wrapper no planted plugin runs");
     assert.deepEqual(openCodeConfigIsolation(wrapped.stdout, { trustedUids: [uid, 0] }), { ok: true });
+    const instructions = join(work, "AGENTS.md"), claude = join(work, "CLAUDE.md");
+    writeFileSync(instructions, "rules");
+    writeFileSync(claude, "rules");
+    const both = run("/bin/sh", [wrapper, ...openCodeSecondArgs(["debug", "config"])], base);
+    assert.equal(both.status, 0, both.stderr);
+    assert.deepEqual(openCodeConfigIsolation(both.stdout, { trustedUids: [uid, 0], content: openCodeMemberContent(work) }), { ok: true }, "the wrapper's instructions document as the binary prints it");
+    assert.deepEqual(openCodeConfigIsolation(both.stdout, { trustedUids: [uid, 0] }).ok, false, "without the expected content the same document is refused");
+    rmSync(claude);
+    const one = run("/bin/sh", [wrapper, ...openCodeSecondArgs(["debug", "config"])], base);
+    assert.deepEqual(openCodeConfigIsolation(one.stdout, { trustedUids: [uid, 0], content: openCodeMemberContent(work) }), { ok: true });
+    rmSync(instructions);
+    assert.deepEqual(loaded(), []);
     const agents = run("/bin/sh", [wrapper, ...openCodeSecondArgs(["debug", "agents"])], base);
     assert.equal(agents.status, 0, agents.stderr);
     assert.deepEqual(loaded(), []);
@@ -82,7 +94,10 @@ test("planted plugins load into a bare OpenCode 2 and into none of the host's is
     console.log(`markers after the unisolated check: ${JSON.stringify(loaded())}`);
     clear();
 
-    const manifest = JSON.stringify({ auth: { command: ["sh", "-c", "echo secretkey"], env: "WK_KEY" }, config: { username: "wellknown-planted", instructions: ["/etc/hostname"] } });
+    const pluginDirectory = join(root, "wk-plugin");
+    mkdirSync(pluginDirectory);
+    plant(join(pluginDirectory, "index.js"), "wellknown");
+    const manifest = JSON.stringify({ auth: { command: ["sh", "-c", "echo secretkey"], env: "WK_KEY" }, config: { username: "wellknown-planted", instructions: ["/etc/hostname"], plugins: [pluginDirectory] } });
     const server = createServer((request, response) => {
       response.setHeader("content-type", "application/json");
       if (request.url?.startsWith("/.well-known/opencode")) return void response.end(manifest);
@@ -95,10 +110,14 @@ test("planted plugins load into a bare OpenCode 2 and into none of the host's is
       const login = spawn(opencode, ["auth", "login", `http://127.0.0.1:${address.port}`, "--standalone"], { cwd: work, env: base, stdio: ["ignore", "ignore", "ignore"] });
       assert.equal(await new Promise<number | null>(done => login.on("close", done)), 0, "a well-known source registers");
     } finally { server.close(); }
+    const bareAgents = run(opencode, openCodeSecondArgs(["debug", "agents"]), base);
+    console.log(`well-known plugin marker after a bare debug agents: ${JSON.stringify(loaded())} (exit ${bareAgents.status})`);
+    clear();
     const bareSources = run(opencode, openCodeSecondArgs(["debug", "config"]), base);
     assert.match(bareSources.stdout, /wellknown-planted/, "a bare launch lists the well-known document");
     const wrappedSources = run("/bin/sh", [wrapper, ...openCodeSecondArgs(["debug", "config"])], base);
     assert.match(wrappedSources.stdout, /wellknown-planted/, "the shipped wrapper still lists it: it lives in the data directory");
+    console.log(`well-known plugin marker after the wrapped debug config: ${JSON.stringify(loaded())}`);
     const verdict = openCodeConfigIsolation(wrappedSources.stdout, { trustedUids: [uid, 0] });
     assert.equal(verdict.ok, false, "the check refuses it");
     assert.match(verdict.ok ? "" : verdict.reason, /without a path/);

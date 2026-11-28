@@ -127,7 +127,7 @@ export function correctionGate(project: Pick<Project, "team"> | undefined, corre
 export function creationGate(project: Pick<Project, "team"> | undefined, criteria: readonly CriterionInput[], promote: boolean | undefined): void {
   if (!objectivePromptsOn(project)) throw objectiveError("objective-prompts-off");
   if (usesRegisterPins(criteria) && !objectiveRegisterOn(project)) throw objectiveError("objective-register-off");
-  const metric = criteria.some(input => input.check.kind === "metric");
+  const metric = criteria.some(input => input.check.kind === "metric" || (input.pins?.length ?? 0) > 0);
   if (metric !== (promote === true)) throw objectiveError(metric ? "objective-promotion-required" : "objective-promotion-unneeded");
 }
 

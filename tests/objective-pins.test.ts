@@ -307,3 +307,23 @@ test("an owner pin on a command criterion composes met only while the pinned fil
     assert.equal(moved.reason, "pinned-changed");
   } finally { w.close(); }
 });
+
+test("pins on a command criterion need a promotion, and a promotion needs a metric criterion or pins", { timeout: 120000 }, async () => {
+  const w = world();
+  try {
+    const id = await started(w);
+    const pinned = (): CorrectionOp => ({ op: "criterion.add", criterion: { statement: "The ranking verifies", check: { kind: "command", run: BENCH }, threshold: { kind: "pass" }, pins: [RANK] } });
+    assert.equal(await codeOf(() => correct(w, id, [pinned()])), "objective-promotion-required");
+    assert.equal(await codeOf(() => correct(w, id, [promote])), "objective-promotion-unneeded");
+    assert.equal(w.goals.objectiveRecord(id).version, 1);
+    const view = await correct(w, id, [promote, pinned()]);
+    assert.equal(view.record.schemaVersion, 2);
+    assert.equal(view.log.filter(entry => entry.op === "schema.promoted").length, 1);
+    assert.deepEqual(view.record.criteria.find(item => item.id === "c1")!.pinned, w.tree(w.tip(), RANK));
+
+    const body = (): CriterionInput => ({ statement: "The ranking verifies", check: { kind: "command", run: BENCH }, threshold: { kind: "pass" }, pins: [RANK] });
+    assert.equal(await codeOf(async () => w.goals.create({ ...createInput(), requestId: randomUUID() }, undefined, [body()])), "objective-promotion-required");
+    const goal = await w.goals.create({ ...createInput(), requestId: randomUUID() }, undefined, [body()], true);
+    assert.equal(w.goals.objectiveRecord(goal.id).record.schemaVersion, 2);
+  } finally { w.close(); }
+});

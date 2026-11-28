@@ -211,7 +211,7 @@ function applyOps(record: ObjectiveRecord, ops: readonly CorrectionOp[], version
   }
 
   if ((metricAdded || pinsSet) && schemaVersion === 1) fail("objective-promotion-required");
-  if (promoted && !metricAdded) fail("objective-promotion-unneeded");
+  if (promoted && !metricAdded && !pinsSet) fail("objective-promotion-unneeded");
   if (criteria.filter(item => item.state === "active").length > L.activeCriteria || criteria.length > L.criteria) {
     fail("objective-criteria-limit");
   }

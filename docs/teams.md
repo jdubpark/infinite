@@ -2075,7 +2075,7 @@ A record has one of two schema versions.
 - A record reaches version 2 only through the owner op `schema.promote`, which
   logs a `schema.promoted` entry. The op is refused with
   `objective-promotion-unneeded` unless the same correction adds a `metric`
-  criterion, and a correction that adds one to a version 1 record without it is
+  criterion or sets pins, and a correction that does either on a version 1 record without it is
   refused with `objective-promotion-required`. Nothing demotes a record. A
   version 2 record has exactly one `schema.promoted` entry, and a version 1
   record has none.
@@ -2124,10 +2124,11 @@ check and pin files to any criterion.
   can check a pin. Otherwise the request is refused with `409` and
   `objective-register-off`, before any file is read.
 - The first metric criterion needs the promotion in the same correction:
-  `{ "op": "schema.promote", "to": 2 }` beside the add. A create body says so
+  `{ "op": "schema.promote", "to": 2 }` beside the add. A promotion must come
+  with the metric criterion or the pins that need it. A create body says so
   with `promote: true`. A body with a metric criterion and no `promote` is
   refused with `409` and `objective-promotion-required`; `promote: true`
-  without a metric criterion is refused with `objective-promotion-unneeded`.
+  without a metric criterion or pins is refused with `objective-promotion-unneeded`.
   The host never adds the promotion itself. Pins on any criterion of a version 1
   record need the same promotion.
 - The host reads git before it queues the request, never inside the goal's

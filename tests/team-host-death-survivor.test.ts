@@ -16,14 +16,8 @@ import { fixture } from "./team-fixture.js";
 const SELF = userInfo().username;
 const CENSUS_FILE = fileURLToPath(new URL("../packages/host/src/process-census.ts", import.meta.url));
 const quote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
-const sudoUnavailable = process.platform === "linux" && (() => {
-  try {
-    execFileSync("sudo", ["-n", "-u", SELF, "--", process.execPath, "-e", ""], { stdio: "ignore", timeout: 10_000 });
-    return false;
-  } catch {
-    return `sudo -n -u ${SELF} cannot run Node on this machine`;
-  }
-})() || (process.platform !== "linux" && "the prefix census runs on Linux");
+const inSuite = process.env.INFINITE_SUDO_SUITE === "1";
+const notInSuite = !inSuite && "the test needs the private process table and sudo of the --team-check-stop suite";
 const CHECK = [
   "const { appendFileSync, existsSync } = require('node:fs');",
   "const [log, release] = process.argv.slice(2);",
@@ -49,8 +43,9 @@ function noted(log: string, word: string) {
 }
 
 test("a command that ignores SIGTERM and outlives a host killed between the stop's SIGTERM and SIGKILL still holds its run's directories, by the operation record the dead host left, against the owner's delete and retention while it runs", {
-  timeout: 240_000, skip: sudoUnavailable,
+  timeout: 240_000, skip: notInSuite,
 }, async t => {
+  execFileSync("sudo", ["-n", "-u", SELF, "--", process.execPath, "-e", ""], { stdio: "ignore", timeout: 10_000 });
   const dir = mkdtempSync("/tmp/team-survivor-");
   chmodSync(dir, 0o777);
   const script = join(dir, "check.cjs"), log = join(dir, "check.log"), release = join(dir, "release");
@@ -103,11 +98,12 @@ test("a command that ignores SIGTERM and outlives a host killed between the stop
     assert.equal(alive(survivor!), true);
     writeFileSync(release, "done");
     await waitFor(async () => noted(log, "end"), pids => pids.includes(survivor!), 10_000);
-    const ended = await waitFor(async () => {
-      await f.host.fetchApi(`/teams/${id}`, "owner", undefined, {}, "DELETE");
-      return f.get(id);
-    }, run => run.pendingOperation?.processes !== "running", 60_000);
-    assert.notEqual(ended.pendingOperation?.processes, "running", "the census stops reporting the survivor once it ended");
+    let last: { status: number; body?: unknown } | undefined;
+    await waitFor(async () => {
+      if (existsSync(runDirectory)) last = await f.host.fetchApi(`/teams/${id}`, "owner", undefined, {}, "DELETE");
+      return existsSync(runDirectory);
+    }, present => !present, 60_000).catch(() => {});
+    assert.equal(existsSync(runDirectory), false, `the directories are removed once the survivor ended: ${JSON.stringify(last)}`);
   } finally {
     writeFileSync(release, "done");
     for (const pid of noted(log, "start")) if (alive(pid)) process.kill(pid, "SIGKILL");

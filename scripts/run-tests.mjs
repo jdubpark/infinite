@@ -6,12 +6,12 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
 const teamOperationFailureFile = "team-operation-failure.test.ts";
-const teamCheckStopFile = "team-check-stop.test.ts";
+const teamCheckStopFiles = ["team-check-stop.test.ts", "team-host-death-survivor.test.ts"];
 const mainCheckRealFile = "main-check-real.test.ts";
 const processIsolationImage = "buildpack-deps@sha256:c4e7382cc1abefe0bbaaf99324fad5122f9def4d3840fbfad17d3c2fd77b9dc9";
 const privateSuites = new Map([
   ["--team-operation-failure", [teamOperationFailureFile]],
-  ["--team-check-stop", [teamCheckStopFile]],
+  ["--team-check-stop", teamCheckStopFiles],
   ["--team-leftovers", ["team-witness-hold.test.ts", "team-leftover-hold.test.ts"]],
   ["--main-check-real", [mainCheckRealFile]],
 ]);
@@ -92,8 +92,8 @@ exec node --import tsx --test --test-concurrency=1 tests/${file}`;
   });
 }
 
-async function runTeamCheckStop(file) {
-  if (process.platform !== "linux") return run([file], 1);
+async function runTeamCheckStop(files) {
+  if (process.platform !== "linux") return run(files, 1);
 
   const uid = process.getuid?.() ?? -1;
   const gid = process.getgid?.() ?? -1;
@@ -126,7 +126,7 @@ async function runTeamCheckStop(file) {
   const args = [
     "-n", "--", "/usr/bin/unshare", "--pid", "--fork", "--mount-proc", "--propagation", "private", "--kill-child=KILL", "--",
     "/usr/bin/setpriv", `--reuid=${uid}`, `--regid=${gid}`, "--init-groups", "--",
-    "/usr/bin/env", "-i", ...userEnv, "/usr/bin/docker-init", "--", "/bin/sh", helper, nodePath,
+    "/usr/bin/env", "-i", ...userEnv, "/usr/bin/docker-init", "--", "/bin/sh", helper, nodePath, ...files.map(file => `tests/${file}`),
   ];
   await new Promise((resolve, reject) => {
     const child = spawn("/usr/bin/sudo", args, { cwd: checkout, stdio: "inherit" });
@@ -160,9 +160,10 @@ async function run(files, fileConcurrency) {
 }
 
 if (selectedFiles.includes(teamOperationFailureFile)) await runInPrivateLinuxContainer(teamOperationFailureFile);
-if (selectedFiles.includes(teamCheckStopFile)) await runTeamCheckStop(teamCheckStopFile);
+const stopFiles = selectedFiles.filter(file => teamCheckStopFiles.includes(file));
+if (stopFiles.length) await runTeamCheckStop(stopFiles);
 if (parallelFiles.length) await run(parallelFiles, concurrency);
 if (serial.length) await run(serial, 1);
 for (const file of selectedFiles) {
-  if (file !== teamOperationFailureFile && file !== teamCheckStopFile && privateFiles.has(file)) await runInPrivateLinuxContainer(file);
+  if (file !== teamOperationFailureFile && !teamCheckStopFiles.includes(file) && privateFiles.has(file)) await runInPrivateLinuxContainer(file);
 }

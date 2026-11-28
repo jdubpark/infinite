@@ -73,6 +73,7 @@ import { projectMissionChild, type MissionProgressChild } from "./mission-progre
 export { applyTeamBriefTitle } from "./team-planning.js";
 import { TeamVerdicts, type VerdictState } from "./team-verdicts.js";
 import type { DeliveryFact } from "./verdict-types.js";
+import type { PlannerMemoryOption } from "./memory/planner-context.js";
 export { TeamError } from "./team-workspace.js";
 export { changeIndex } from "./team-changes.js";
 
@@ -94,7 +95,7 @@ export type TeamServiceOptions = {
   volumeUsage?: (path: string) => Promise<VolumeUsage>;
   events?: EventOutbox;
   entries?: Blackboard;
-  capture?: CaptureSink;
+  capture?: CaptureSink; memory?: PlannerMemoryOption;
   delivery?: (runId: string, head: string, since: string) => DeliveryFact | undefined; replayLaunchGate?: ReplayLaunchGate;
 };
 export type RetentionState = { status: TeamRun["status"]; statusAt: string; integratedAt: Record<string, string>; removalErrors: Record<string, string[]>; retryAt?: Record<string, string>;

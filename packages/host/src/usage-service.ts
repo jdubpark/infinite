@@ -89,6 +89,7 @@ const sessionOverlaps = (session: StoredSession, records: readonly UsageRecord[]
       if (at > sEnd) sEnd = at;
     }
   }
+  if (!Number.isFinite(sStart) || !Number.isFinite(sEnd)) return true;
   return sStart < endMs && sEnd >= startMs;
 };
 const keyOf = (state: { lastActiveAt?: string; exited: boolean; cursor: number; seen: number; refused: number; coverage: string; reason?: string; journaled?: object }) =>
@@ -780,8 +781,11 @@ export class UsageService {
       : undefined;
     const ingestion = this.ingestionGap(provider, projectId);
     const baseSessions = projectId === undefined ? data.sessions : (data.byProject.get(projectId) ?? []);
+    const startMs = start.getTime();
+    const endMs = end.getTime();
     const undrainedStored = baseSessions.some(session => session.provider === provider
-      && !session.exited && session.coverage === "partial" && session.reason === "drain-incomplete");
+      && !session.exited && session.coverage === "partial" && session.reason === "drain-incomplete"
+      && sessionOverlaps(session, data.bySession.get(session.sessionId), startMs, endMs));
     const gap = reconciliation !== undefined ? reconciliation
       : ingestion !== undefined ? ingestion
       : undrainedStored ? "ingestion-incomplete" as const

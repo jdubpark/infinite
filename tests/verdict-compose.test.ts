@@ -506,8 +506,8 @@ test("a metric receipt composes like a command receipt, needs its pins and goes 
     handle: `receipt:${RUN}:1:c6`, kind: "metric", subject: "criterion", id: "c6", commit: HEAD, outcome, at: AT, digest: definitionDigest(item),
     detail: { kind: "metric", observed: outcome === "unknown" ? "ambiguous" : "value", name: "bench.ms", command: DIGEST, bound },
   });
-  const composed = (receipts: ObjectiveReceipt[], pins: PinResult | undefined = pinsFor(criteria), rec = record(criteria)) =>
-    find(composeVerdict(input({ record: rec, receipts, pins })).criteria, "c6");
+  const composed = (receipts: ObjectiveReceipt[], pins: PinResult | null = pinsFor(criteria), rec = record(criteria)) =>
+    find(composeVerdict(input({ record: rec, receipts, pins: pins ?? undefined })).criteria, "c6");
   assert.equal(composed([metricReceipt("pass")]).state, "met");
   assert.equal(composed([metricReceipt("fail")]).state, "not-met");
   assert.equal(composed([metricReceipt("fail")], pinsFor(criteria, "changed")).state, "not-met", "a failing number is never hidden by a pin");
@@ -515,7 +515,7 @@ test("a metric receipt composes like a command receipt, needs its pins and goes 
   assert.deepStrictEqual([unknown.state, unknown.reason], ["inconclusive", "receipt-unknown"]);
   const changed = composed([metricReceipt("pass")], pinsFor(criteria, "changed"));
   assert.deepStrictEqual([changed.state, changed.reason], ["inconclusive", "pinned-changed"]);
-  assert.equal(composed([metricReceipt("pass")], undefined).reason, "pin-unverified");
+  assert.equal(composed([metricReceipt("pass")], null).reason, "pin-unverified");
   assert.equal(composed([]).reason, "no-receipt");
   const edited = criteria.map(item => (item.id === "c6" ? { ...item, threshold: { ...bound, atMost: 950 } } : item));
   const stale = composed([metricReceipt("pass")], pinsFor(edited), record(edited));

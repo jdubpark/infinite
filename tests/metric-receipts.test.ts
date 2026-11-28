@@ -149,8 +149,10 @@ async function reviewedPass(w: World, goalId: string, port: Port, head: string, 
     recordObservations(holder, checks[index]!, scanner.finish());
   });
   register.mark(holder);
+  const pending = register.reviewedBounds(runId);
   register.drain();
   await register.idle();
+  const bounds = register.reviewedBounds(runId);
   const record = port.records.get(goalId)!;
   const receipts = register.reviewedReceipts(runId, head);
   const pins = register.reviewedPins(runId, head);
@@ -158,7 +160,7 @@ async function reviewedPass(w: World, goalId: string, port: Port, head: string, 
   assert.ok(pins !== undefined && pins !== "pending");
   const composed = composeVerdict({ record, head, kind: "reviewed", configured: [BENCH], receipts, pins, facts: {}, changedPaths: { paths: [], truncated: false } });
   const criterion = composed.criteria.find(item => item.id === record.criteria.find(item2 => item2.check.kind === "metric")!.id)!;
-  return { holder, run, record, receipts, composed, criterion, events, runId };
+  return { holder, run, record, receipts, composed, criterion, events, runId, pending, bounds };
 }
 
 async function started() {
@@ -183,6 +185,8 @@ test("an owner's metric criterion with pins composes met inside the bound, not-m
     assert.deepEqual([receipt.kind, receipt.outcome], ["metric", "pass"]);
     assert.deepEqual(receipt.detail, { kind: "metric", observed: "value", name: "bench.ms", command: commandDigest(BENCH), bound: { kind: "bound", atMost: 900, unit: "ms" } });
     assert.equal(inside.criterion.state, "met");
+    assert.equal(inside.pending, undefined, "a pending pass gives no bounds");
+    assert.deepEqual(inside.bounds, [{ criterion: metric.id, digest: receipt.digest, command: commandDigest(BENCH), name: "bench.ms", atMost: 900, unit: "ms" }]);
 
     const outside = await reviewedPass(w, id, port, head, [{ status: "passed", printed: "950.5" }]);
     assert.equal(outside.criterion.state, "not-met");

@@ -203,13 +203,22 @@ test("a retired criterion's old cycles keep their bounds while a new cycle store
 
 test("bounds are read from the metric receipts of the pass and from nothing else", () => {
   const detail = (name: string) => ({ kind: "metric" as const, observed: "value" as const, name, command: commandDigest(lint), bound: { kind: "bound" as const, atMost: 9, unit: "ms" } });
-  const receipt = (id: string, extra: object, digest: string | undefined = "d".repeat(64)) => ({
+  const receipt = (id: string, extra: object, digest: string | null = "d".repeat(64)) => ({
     handle: `receipt:r:1:${id}`, kind: "metric" as const, subject: "criterion" as const, id, commit: HEAD, outcome: "pass" as const, at: at(0), detail: detail("speed"),
-    ...(digest === undefined ? {} : { digest }), ...extra,
+    ...(digest === null ? {} : { digest }), ...extra,
   });
   const command = { handle: "h", kind: "command" as const, subject: "criterion" as const, id: "c5", commit: HEAD, outcome: "pass" as const, at: at(0), digest: "e".repeat(64),
     detail: { kind: "command" as const, observed: "passed" as const } };
-  assert.deepEqual(boundsOf([command, receipt("c1", {}), receipt("c2", {}, undefined)]),
+  assert.deepEqual(boundsOf([command, receipt("c1", {}), receipt("c2", {}, null)]),
     [{ criterion: "c1", digest: "d".repeat(64), command: commandDigest(lint), name: "speed", atMost: 9, unit: "ms" }]);
   assert.equal(boundsOf(Array.from({ length: 12 }, (_, index) => receipt(`c${index}`, {}))).length, 8);
+});
+
+test("a bound is shown only on the series of its own command, also when another command prints the same name", () => {
+  const state: GoalMetrics = { dropped: 0, entries: [
+    { ...entry("run-1", [[lint, "speed", 10, 10], [unit, "speed", 20, 10]]), bounds: [boundOf("c1", lint, "speed"), boundOf("c4", unit, "speed", { atMost: 50 })] },
+  ] };
+  const read = goalMetricsRead(JSON.parse(JSON.stringify(state)), cycles("run-1"), [lint, unit]);
+  const ids = (command: TeamCommand) => read.series.find(item => item.command === commandDigest(command))!.points[0]!.bounds?.map(bound => bound.criterion);
+  assert.deepEqual([ids(lint), ids(unit)], [["c1"], ["c4"]]);
 });

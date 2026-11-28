@@ -2081,11 +2081,65 @@ A record has one of two schema versions.
   record has none.
 - Rebuilding a version before the promotion gives a version 1 record with its
   original digest. Rebuilding the promotion version or later keeps version 2.
-- The intent check can never add a `metric` check, a `bound`, or pins, and no
-  owner route writes them yet.
+- The intent check can never add a `metric` check, a `bound`, or pins. Only
+  the owner route and the goal create body can (see below).
 - Rollback: a host from before this change reads a version 2 record as
   `record-newer`, so the goal runs without its criteria. Do not roll back after
   the first promotion.
+
+**Owner pins and metric criteria.** On `POST /api/goals/:id/record` and in the
+`criteria` of `POST /api/goals`, the owner can add a criterion with a `metric`
+check and pin files to any criterion.
+
+- A `metric` check takes `run` (a configured team command, like a `command`
+  check) and a `name` that matches `[a-z][a-z0-9_.-]{0,39}`. Its threshold is a
+  `bound`: `atMost`, `atLeast`, or both, and an optional `unit` label. The
+  criterion needs `pins`. A metric criterion with no pins is refused with
+  `400` and `objective-op-invalid`.
+- `pins` is a list of 1 to 8 repository paths, each naming one file once.
+  `criterion.add` takes it on the criterion. `criterion.edit` takes it too:
+  leaving it out keeps the current pins, a new list replaces them, and an empty
+  list removes them. An empty list on a metric criterion is refused with `400`
+  and `objective-pin-required`. An edit never turns a check into or out of
+  `metric` (`objective-criterion-misfit`); retire the criterion and add a new
+  one. An edit may change a metric criterion's `name`, `run`, bound and pins.
+- Pins resolve against the tip of the project's base branch in the host's
+  mirror, at the moment the owner pins. The host reads the branch once with
+  `git rev-parse` and looks every path up at that commit. A pin stores the blob
+  and the file mode. The correction's answer shows the commit: the CLI prints
+  `pinned at COMMIT` under each pinned criterion, and the log holds a
+  `pins.resolved` entry (`target` the criterion, `after` the commit and the
+  paths) in the same version as the add or edit. A pin op writes that entry
+  beside its criterion entry, so both count against the correction log budget.
+  The entry is no-op when the record is rebuilt to an earlier version.
+- A path that is missing, a symlink, a submodule, a directory or unreadable
+  refuses the whole correction with `409` and `objective-pin-unresolved`.
+  Nothing is written. A project with no source, a laptop-mode project, or a
+  GitHub project whose mirror has not yet fetched, refuses metric criteria and
+  pins with `409` and `objective-pins-unavailable`. A project whose mirror
+  cannot be read does the same.
+- Pins count toward the criterion's 2,048 canonical bytes. A criterion whose
+  pins make it longer is refused with `400` and `objective-criterion-too-large`.
+- Both need `objective.register: "on"`, because only a reviewed register pass
+  can check a pin. Otherwise the request is refused with `409` and
+  `objective-register-off`, before any file is read.
+- The first metric criterion needs the promotion in the same correction:
+  `{ "op": "schema.promote", "to": 2 }` beside the add. A create body says so
+  with `promote: true`. A body with a metric criterion and no `promote` is
+  refused with `409` and `objective-promotion-required`; `promote: true`
+  without a metric criterion is refused with `objective-promotion-unneeded`.
+  The host never adds the promotion itself. Pins on any criterion of a version 1
+  record need the same promotion.
+- The host reads git before it queues the request, never inside the goal's
+  queue. A replayed request returns its first answer without reading git, so it
+  works while the mirror is down. A request refused by a gate reads nothing. The
+  queued step checks both again and is the authority.
+- The CLI sends these through `infinite goal record ID apply --file PATH`,
+  with the ops in the file.
+- Relay: the create route is owner-only and already carries `criteria`, so a
+  goal created over the relay can carry a metric criterion, its bound, `pins`
+  and `promote`. They are request fields. The record, its log and the
+  `pins.resolved` entry stay off the relay, and no view gains a field.
 
 With `extendMinutes` above 0, the host moves the deadline forward when it arrives,
 if the active team has a member with attention activity within the stall window

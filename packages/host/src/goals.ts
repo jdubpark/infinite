@@ -10,9 +10,10 @@ import { goalActionSchema, goalExtendSchema, goalOutcomeSchema, goalParallelismS
 import { SHARED_INPUT_LIMITS } from "./schema-primitives.js";
 import type { Config } from "./types.js";
 import { DEFAULT_TEAM_RETENTION, hostClosedBlockedReason, type CreateTeam, type TeamGoalContext, type TeamView } from "./team-types.js";
-import { addRollups, emptyRollup, type StoredRollup, type UsageRollup } from "./team-usage.js";
+import { addRollups, type StoredRollup } from "./team-usage.js";
+import { ceilingOf, cycleUsageSnapshot, snapshotRollup } from "./goal-cycle-usage.js";
+import { terminal, timeLimitReason, stoppingReason, ownerStopReason, trackingHoldPrefix, trackingHoldReason, repeatedFailuresReason, maxExtensionFailures, correctionEvent, launchRetryMs } from "./goal-reasons.js";
 import type { LinearService } from "./linear.js";
-import type { LinearTrackingView } from "./linear-types.js";
 import { applyFuseReason } from "./fuse/rules.js";
 import type { FuseGate } from "./fuse/types.js";
 import { KeyedQueue, PendingCreates, mapConcurrent, pauseWithPendingCreates } from "./keyed-queue.js";
@@ -20,10 +21,12 @@ import { readSignals } from "./signals/consume.js";
 import { addToPendingWake, type PendingWake, type SignalReader } from "./signals/types.js";
 import { cadenceDue, classifyCycle, cycleWakeOf, defaultWakeMinGapMinutes, foldedCycles, isReviewed, keptCycles, latestReviewed, maxFailedCycles, maxPreviousWork, restoreWake, runObjectiveLimitBytes, unresolvedOperation, wakeObjective, retryableCreationFailure } from "./goal-standing.js";
 import { KEPT_PAUSED, LEFT_AS_IS, LEFT_PAUSED, STILL_HALTED, isHaltReason, pauseFailure, releaseRefusal, type HaltCovers, type HaltHeldBy, type HaltMark, type HaltOutcome } from "./halt/rules.js";
-import { correctionGate, digestEvent, correctGoalObjective, createGoalObjective, goalObjectiveNote, goalObjectiveView, goalRecordDigest, goalRecordPort, loadGoalObjective, ratingStamp, steerGoalObjective, type ObjectiveUnavailable } from "./objective-goals.js";
+import { correctionGate, correctionPins, creationGate, creationPins, digestEvent, correctGoalObjective, createGoalObjective, goalObjectiveNote, goalObjectiveView, goalRecordDigest, goalRecordPort, loadGoalObjective, ratingStamp, steerGoalObjective, type ObjectiveUnavailable } from "./objective-goals.js";
 import { objectivePromptsOn, objectiveRegisterOn } from "./objective-digest.js";
 import { answerProvisional, applyLateVerdict, assertVerdictAnswer, continueGoal, criteriaRowsFor, deliveryHold, holdReasonChange, markProvisional, owedStop, provisionalStop, refreshCycleVerdict, verdictFailed, CONTINUE_EVENT, DELIVERY_HOLD_REASON, LATE_RECEIPT_EVENT, PROVISIONAL_EVENT } from "./goal-verdicts.js";
-import { correctionSchema, type CriterionInput } from "./objective-input.js";
+import { correctionPinPaths, correctionSchema, inputPinPaths, type CriterionInput } from "./objective-input.js";
+import type { PinResolution } from "./objective-ops.js";
+import type { PinReader } from "./pin-reader.js";
 import { objectiveError, recordView, type ObjectiveRecordView } from "./objective-record.js";
 import { goalMetricsRead, pruneMetrics, settleMetrics } from "./goal-metrics.js";
 import { cancelReleasedGoalRun } from "./goal-released-run.js";
@@ -50,27 +53,6 @@ type Stored = {
 };
 const now = () => new Date().toISOString();
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-const terminal = new Set(["blocked", "ready-for-review", "no-opportunity", "limit-reached", "cancelled", "achieved"]);
-const timeLimitReason = "The approved time limit has expired.";
-const stoppingReason = "The goal is stopping its active team. Existing work will remain available.";
-const ownerStopReason = { pause: "The owner paused this goal. No new work starts until it resumes.", cancel: "The owner cancelled this goal. Existing work remains available." };
-const trackingHoldPrefix = "New work waits for Linear tracking: ";
-const trackingHoldReason = (view: LinearTrackingView | undefined) => `${trackingHoldPrefix}${view?.reason ?? "Linear has not confirmed this goal's issue."}`;
-const repeatedFailuresReason = "Three cycles in a row failed, so this standing goal paused. Review the failed cycles, then resume it to reset the count.";
-const maxExtensionFailures = 3;
-const correctionEvent = (version: number) => `The owner corrected the objective record to version ${version}.`;
-const launchRetryMs = 60_000;
-const ceilingOf = (goal: ProductGoal) => goal.ceilingAt ?? new Date(Date.parse(goal.createdAt) + (goal.maxTotalMinutes ?? goal.maxMinutes) * 60000).toISOString();
-const cycleUsageSnapshot = (usage: UsageRollup) => ({ ...usage.total, ...usage });
-function snapshotRollup(cycle: GoalCycle): StoredRollup {
-  const snapshot = cycle.usage;
-  if (snapshot?.total && snapshot.byProfile && snapshot.byProvider && Number.isInteger(snapshot.unmeasuredMembers))
-    return { total: snapshot.total, byProfile: snapshot.byProfile, byProvider: snapshot.byProvider, unmeasuredMembers: snapshot.unmeasuredMembers };
-  const rollup = emptyRollup(cycle.memberCount);
-  if (snapshot) rollup.total = { cost: snapshot.cost, tokens: snapshot.tokens, messages: snapshot.messages, pricing: { ...snapshot.pricing, catalog: snapshot.pricing.catalog ?? 0 } };
-  return rollup;
-}
-
 export class GoalService {
   private readonly records = new Map<string, Stored>();
   private readonly saved = new Map<string, string>();
@@ -83,6 +65,7 @@ export class GoalService {
   private tickQueued = false;
   private fuse?: FuseGate;
   private signals?: SignalReader;
+  private pinReader?: PinReader;
 
   constructor(private readonly config: Config, private readonly key: Buffer, private readonly teams: TeamService, private readonly linear?: LinearService) {
     this.directory = join(config.stateDir, "goals");
@@ -115,6 +98,7 @@ export class GoalService {
   }
   useFuse(fuse: FuseGate) { this.fuse = fuse; }
   useSignals(reader: SignalReader) { this.signals = reader; }
+  usePinReader(reader: PinReader) { this.pinReader = reader; }
   private wakeGapMinutes() { return this.config.autonomy?.continuity?.wakeMinGapMinutes ?? defaultWakeMinGapMinutes; }
   private signalHead() {
     try { const head = this.signals?.head(); return Number.isInteger(head) && head! >= 0 ? head : undefined; }
@@ -219,10 +203,13 @@ export class GoalService {
   activeForProject(projectId: string) {
     return [...this.records.values()].some(({ goal, launch, control }) => goal.projectId === projectId && (Boolean(launch || control || goal.activeTeamId) || ["running", "needs-input", "paused"].includes(goal.status)));
   }
-  create(input: CreateGoal, admit?: () => void, criteria?: CriterionInput[]) {
+  create(input: CreateGoal, admit?: () => void, criteria?: CriterionInput[], promote?: true) {
     const request = parseCreateGoal(input);
-    const payload = criteria ? { ...request, criteria } : request;
-    return this.pendingCreates.track(request.requestId, [request.projectId], this.enqueue(request.requestId, () => {
+    const payload = criteria ? { ...request, criteria, ...(promote ? { promote } : {}) } : request;
+    const paths = criteria ? inputPinPaths(criteria) : [];
+    const resolving = paths.length === 0 || this.records.has(request.requestId) ? undefined
+      : creationPins(this.config.projects.find(value => value.id === request.projectId), request.projectId, criteria!, promote, paths, this.pinReader);
+    const queued = (pins?: PinResolution) => this.enqueue(request.requestId, () => {
       const fingerprint = digest(payload), prior = this.records.get(request.requestId);
       if (prior) {
         if (prior.fingerprint !== fingerprint) throw new TeamError(409, "request-conflict", "This request ID belongs to a different goal.");
@@ -238,7 +225,7 @@ export class GoalService {
         throw new TeamError(409, "standing-requires-autonomy", start.reason ? "A standing goal needs an evaluator: no lineup profile of a model family other than the coordinator's can evaluate it. Add one to the lineup's evaluators, or start a finite goal." : "A standing goal needs an autonomous project. Start a finite goal, or make the project autonomous first.");
       if (request.standing && Buffer.byteLength(request.objective) > runObjectiveLimitBytes)
         throw new TeamError(400, "standing-objective-too-large", `A standing goal's objective must fit in ${runObjectiveLimitBytes.toLocaleString("en-US")} bytes of UTF-8. Shorten it and start the goal again.`);
-      if (criteria !== undefined && !objectivePromptsOn(project)) throw objectiveError("objective-prompts-off");
+      if (criteria !== undefined) creationGate(project, criteria, promote);
       const { requestId, parallelism: _legacyParallelism, ...fields } = request;
       const createdAt = now();
       const cursor = request.standing?.wakeOn ? this.signalHead() : undefined;
@@ -249,7 +236,7 @@ export class GoalService {
         lineup: structuredClone(this.config.teams!.lineup!), autonomy: start.mode, cycles: [], memberCount: 0, steering: [], events: [], outcomes: [],
         ...(cursor !== undefined ? { signalCursor: cursor } : {}),
       } };
-      { const note = goalObjectiveNote(stored, createGoalObjective(stored, createdAt, criteria && { inputs: criteria, context: { configured: project.team!.checks, requestId, at: createdAt } })); if (note) this.event(stored, note); }
+      { const note = goalObjectiveNote(stored, createGoalObjective(stored, createdAt, criteria && { inputs: criteria, ...(promote ? { promote } : {}), context: { configured: project.team!.checks, requestId, at: createdAt, ...(pins ? { pins } : {}) } })); if (note) this.event(stored, note); }
       if (start.reason) this.event(stored, autonomyStartEvent("goal", start.reason));
       this.event(stored, request.standing
         ? `Standing goal approved. A cycle starts now and then every ${request.standing.cadenceMinutes} minutes, each within its own time and attempt limits.`
@@ -257,7 +244,8 @@ export class GoalService {
       this.records.set(requestId, stored); this.save(stored);
       stored.goal.linear = this.linear?.updateGoal(stored.goal, stored.goal.linearTracking === true); this.save(stored);
       return structuredClone(stored.goal);
-    }));
+    });
+    return this.pendingCreates.track(request.requestId, [request.projectId], resolving ? resolving.then(queued) : queued());
   }
   private replay(stored: Stored, action: string, body: { requestId: string }) {
     const prior = stored.receipts[body.requestId];
@@ -497,16 +485,18 @@ export class GoalService {
     const { goal, metrics } = this.record(id);
     return goalMetricsRead(metrics, goal.cycles, this.config.projects.find(value => value.id === goal.projectId)?.team?.checks ?? []);
   }
-  correctObjective(id: string, input: unknown): Promise<ObjectiveRecordView> {
+  async correctObjective(id: string, input: unknown): Promise<ObjectiveRecordView> {
     const parsed = correctionSchema.safeParse(input);
-    if (!parsed.success) return Promise.reject(objectiveError("objective-op-invalid"));
-    const body = parsed.data;
+    if (!parsed.success) throw objectiveError("objective-op-invalid");
+    const body = parsed.data, paths = correctionPinPaths(body.ops);
+    const peek = paths.length === 0 ? undefined : this.record(id);
+    const pins = peek && await correctionPins(peek, this.config.projects.find(value => value.id === peek.goal.projectId), body, paths, this.replay(peek, "record", body), this.pinReader);
     return this.enqueue(id, () => {
       const stored = this.record(id), goal = stored.goal;
       if (this.replay(stored, "record", body)) return goalObjectiveView(stored);
       const project = this.config.projects.find(value => value.id === goal.projectId);
       correctionGate(project, body);
-      const next = correctGoalObjective(stored, body, { configured: project?.team?.checks ?? [], requestId: body.requestId, at: now(), rating: ratingStamp(goal) });
+      const next = correctGoalObjective(stored, body, { configured: project?.team?.checks ?? [], requestId: body.requestId, at: now(), rating: ratingStamp(goal), ...(pins ? { pins } : {}) });
       const draft: Stored = { ...stored, goal: { ...goal, events: [...goal.events] }, receipts: { ...stored.receipts, [body.requestId]: digest({ action: "record", ...body }) }, objectiveRecord: next };
       this.event(draft, correctionEvent(next.version));
       this.save(draft);

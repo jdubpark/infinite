@@ -14,8 +14,9 @@ import type { GoalRecordPort } from "./objective-intent.js";
 import type { ObjectiveRecord } from "./objective-types.js";
 import { objectivePromptsOn, objectiveRegisterOn, recordDigestFor, registerDigestFor } from "./objective-digest.js";
 import { latestReviewed } from "./goal-standing.js";
-import type { Correction, CriterionInput } from "./objective-input.js";
-import { REGISTER_OP_NAMES, addCreationCriteria, applyOwnerOps, type OwnerOpContext } from "./objective-ops.js";
+import { usesRegisterPins, type CheckInput, type Correction, type CriterionInput } from "./objective-input.js";
+import { REGISTER_OP_NAMES, addCreationCriteria, applyOwnerOps, type OwnerOpContext, type PinResolution } from "./objective-ops.js";
+import type { PinReader } from "./pin-reader.js";
 import { RECORD_DIGEST_BYTES, recordDigestBytes, recordDigestSchema, type RecordDigest } from "./team-types.js";
 import type { TeamCommand } from "./team-types.js";
 import type { Project } from "./types.js";
@@ -40,12 +41,12 @@ function store(holder: GoalHolder, built: ObjectiveRecord | "source-invalid", re
   return result;
 }
 
-export function createGoalObjective(holder: GoalHolder, at: string, criteria?: { inputs: readonly CriterionInput[]; context: OwnerOpContext }): GoalObjectiveResult {
+export function createGoalObjective(holder: GoalHolder, at: string, criteria?: { inputs: readonly CriterionInput[]; context: OwnerOpContext; promote?: true }): GoalObjectiveResult {
   const built = goalRecord(holder.goal, at, "created");
   if (criteria !== undefined && built === "source-invalid") throw objectiveError("objective-source-invalid");
   if (criteria === undefined || built === "source-invalid") return store(holder, built, "built");
   let record: ObjectiveRecord;
-  try { record = addCreationCriteria(built, criteria.inputs, criteria.context); }
+  try { record = addCreationCriteria(built, criteria.inputs, criteria.context, criteria.promote); }
   catch (error) {
     if (error instanceof TeamError) throw error;
     throw objectiveError("objective-op-refused");
@@ -118,7 +119,16 @@ export function correctGoalObjective(holder: GoalHolder, correction: Correction,
 
 export function correctionGate(project: Pick<Project, "team"> | undefined, correction: Pick<Correction, "ops">): void {
   if (correction.ops.some(op => !REGISTER_OP_NAMES.has(op.op)) && !objectivePromptsOn(project)) throw objectiveError("objective-prompts-off");
-  if (correction.ops.some(op => REGISTER_OP_NAMES.has(op.op)) && !objectiveRegisterOn(project)) throw objectiveError("objective-register-off");
+  const criteria = correction.ops.flatMap((op): { check?: CheckInput; pins?: string[] }[] => (op.op === "criterion.add" ? [op.criterion] : op.op === "criterion.edit" ? [op] : []));
+  const registerOp = correction.ops.some(op => REGISTER_OP_NAMES.has(op.op)) || usesRegisterPins(criteria);
+  if (registerOp && !objectiveRegisterOn(project)) throw objectiveError("objective-register-off");
+}
+
+export function creationGate(project: Pick<Project, "team"> | undefined, criteria: readonly CriterionInput[], promote: boolean | undefined): void {
+  if (!objectivePromptsOn(project)) throw objectiveError("objective-prompts-off");
+  if (usesRegisterPins(criteria) && !objectiveRegisterOn(project)) throw objectiveError("objective-register-off");
+  const metric = criteria.some(input => input.check.kind === "metric");
+  if (metric !== (promote === true)) throw objectiveError(metric ? "objective-promotion-required" : "objective-promotion-unneeded");
 }
 
 export function ratingStamp(goal: Pick<ProductGoal, "cycles">): { commit: string; cycle: number } | undefined {
@@ -153,4 +163,18 @@ export function goalRecordDigest(holder: GoalHolder, configured: readonly TeamCo
   } catch {
     return { skipped: "record-unavailable" };
   }
+}
+
+export async function correctionPins(holder: GoalHolder, project: Project | undefined, body: Correction, paths: string[], replayed: boolean, read: PinReader | undefined): Promise<PinResolution | undefined> {
+  if (replayed) return undefined;
+  correctionGate(project, body);
+  if (read === undefined) throw objectiveError("objective-pins-unavailable");
+  return read(holder.goal.projectId, paths);
+}
+
+export async function creationPins(project: Project | undefined, projectId: string, criteria: readonly CriterionInput[], promote: true | undefined, paths: string[], read: PinReader | undefined): Promise<PinResolution | undefined> {
+  try { creationGate(project, criteria, promote); }
+  catch { return undefined; }
+  if (read === undefined) throw objectiveError("objective-pins-unavailable");
+  return read(projectId, paths);
 }

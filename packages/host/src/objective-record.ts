@@ -8,6 +8,7 @@ import {
   OBJECTIVE_LIMITS,
   OBJECTIVE_SCHEMA_READABLE,
   OBJECTIVE_SCHEMA_VERSION,
+  PINS_RESOLVED_OP,
   SCHEMA_PROMOTED_OP,
   RUBRIC_VERSION_DEFAULT,
   logValueOf,
@@ -28,7 +29,8 @@ export type ObjectiveErrorCode = "objective-record-absent" | "objective-source-i
   | "objective-prompts-off" | "objective-op-invalid" | "objective-op-target" | "objective-op-c0" | "objective-op-refused"
   | "objective-version-stale" | "objective-criterion-misfit" | "objective-criterion-too-large" | "objective-command-unknown"
   | "objective-secret" | "objective-criteria-limit" | "objective-too-large" | "objective-log-full" | "objective-digest-too-large"
-  | "objective-promotion-required" | "objective-promotion-unneeded" | "objective-register-off" | "objective-assumption-target" | "objective-rating-subject" | "objective-rating-no-head";
+  | "objective-promotion-required" | "objective-promotion-unneeded" | "objective-register-off" | "objective-assumption-target" | "objective-rating-subject" | "objective-rating-no-head"
+  | "objective-pins-unavailable" | "objective-pin-unresolved" | "objective-pin-required";
 
 export const OBJECTIVE_ERRORS: Record<ObjectiveErrorCode, { status: 400 | 404 | 409; message: string }> = {
   "objective-record-absent": { status: 404, message: "This run has no objective record yet. It gets one at its next accepted plan." },
@@ -60,6 +62,9 @@ export const OBJECTIVE_ERRORS: Record<ObjectiveErrorCode, { status: 400 | 404 | 
   "objective-assumption-target": { status: 409, message: "A correction names an assumption that is missing, has no owner test, or was proposed by a member." },
   "objective-rating-subject": { status: 409, message: "A rating names a subject that no active criterion or owner test names." },
   "objective-rating-no-head": { status: 409, message: "The goal has no reviewed cycle to rate yet." },
+  "objective-pins-unavailable": { status: 409, message: "Metric criteria and pinned files need a GitHub project whose mirror has fetched its base branch." },
+  "objective-pin-unresolved": { status: 409, message: "A pinned path is not a regular file at the tip of the project's base branch." },
+  "objective-pin-required": { status: 400, message: "A metric criterion needs at least one pinned file." },
 };
 
 const L = OBJECTIVE_LIMITS;
@@ -472,7 +477,7 @@ export function rebuildVersion(record: ObjectiveRecord, version: number): Object
       state = undoVerdict(state, entry);
       continue;
     }
-    if (entry.op === VERDICT_OPS.contradicted || entry.op === SCHEMA_PROMOTED_OP) continue;
+    if (entry.op === VERDICT_OPS.contradicted || entry.op === SCHEMA_PROMOTED_OP || entry.op === PINS_RESOLVED_OP) continue;
     if (entry.op !== "direction.appended" && entry.op !== "direction.copied") throw objectiveError("objective-version-unavailable");
     if (!record.statement.directions.some(item => item.id === entry.target)) throw objectiveError("objective-version-unavailable");
     state = { ...state, directions: state.directions.filter(item => item.id !== entry.target) };

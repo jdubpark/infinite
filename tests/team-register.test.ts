@@ -11,7 +11,7 @@ import type { ObjectiveState } from "../packages/host/src/objective-record.js";
 import { pinDigest, splitPinPaths } from "../packages/host/src/pin-result.js";
 import type { PinResult } from "../packages/host/src/pin-result.js";
 import { sealRecord } from "../packages/host/src/objective-write.js";
-import { promotedSeal } from "./objective-v2-fixture.js";
+import { promotedSeal, repinnedSeal } from "./objective-v2-fixture.js";
 import type { Assumption, Criterion, ObjectiveRecord } from "../packages/host/src/objective-types.js";
 import { REGISTER_EVENTS, TeamRegister } from "../packages/host/src/team-register.js";
 import type { RegisterHolder, RegisterHost } from "../packages/host/src/team-register.js";
@@ -729,7 +729,7 @@ test("a criterion added or re-pinned between plan and apply is never verified", 
   added.reader.pins.set(SCRIPT, regular(SCRIPT));
   added.reader.onPin = () => {
     const current = added.port.records.get(GOAL_ID)!;
-    added.port.records.set(GOAL_ID, sealRecord(current, { criteria: [...current.criteria, pinnedCriterion("c12", [SCRIPT])] }, []));
+    added.port.records.set(GOAL_ID, repinnedSeal(current, [...current.criteria, pinnedCriterion("c12", [SCRIPT])]));
     added.reader.onPin = undefined;
   };
   const pins = await reviewedPass(added, holder);
@@ -741,7 +741,7 @@ test("a criterion added or re-pinned between plan and apply is never verified", 
   moved.reader.pins.set(SCRIPT, regular(SCRIPT));
   moved.reader.onPin = () => {
     const current = moved.port.records.get(GOAL_ID)!;
-    moved.port.records.set(GOAL_ID, sealRecord(current, { criteria: current.criteria.map(item => (item.id === "c11" ? pinnedCriterion("c11", [SCRIPT], BLOB_B) : item)) }, []));
+    moved.port.records.set(GOAL_ID, repinnedSeal(current, current.criteria.map(item => (item.id === "c11" ? pinnedCriterion("c11", [SCRIPT], BLOB_B) : item))));
   };
   const skewed = await reviewedPass(moved, second);
   const planned = pinnedCriterion("c11", [SCRIPT]).pinned!;

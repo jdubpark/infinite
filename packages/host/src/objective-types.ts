@@ -11,6 +11,7 @@ const DIRECTION_CORRECTION_RESERVE = 20;
 export const OBJECTIVE_SCHEMA_VERSION = 1;
 export const OBJECTIVE_SCHEMA_READABLE = 2;
 export const SCHEMA_PROMOTED_OP = "schema.promoted";
+export const PINS_RESOLVED_OP = "pins.resolved";
 export const RUBRIC_VERSION_DEFAULT = 1;
 export const OBJECTIVE_LIMITS = {
   cappedBytes: 32 * 1024, activeCriteria: CRITERIA_ROWS_MAX, assumptions: 32, openQuestions: 8, definitions: 16, rules: 16, logEntries: 400, logBytes: 256 * 1024,
@@ -73,7 +74,7 @@ const L = OBJECTIVE_LIMITS;
 const HANDLE_RE = new RegExp(`^[A-Za-z0-9:._-]{1,${L.handleChars}}$`);
 const OP_RE = /^[a-z]+(?:[.-][a-z]+)*$/;
 const HEX64_RE = /^[0-9a-f]{64}$/;
-const METRIC_NAME_RE = /^[a-z][a-z0-9_.-]{0,39}$/;
+export const METRIC_NAME_RE = /^[a-z][a-z0-9_.-]{0,39}$/;
 const BOUND_UNIT_RE = /^[A-Za-z0-9%/_.-]{1,16}$/;
 const BOUND_LIMIT = 1e15;
 const BLOB_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
@@ -298,6 +299,20 @@ function recordProblems(record: ObjectiveRecord): string[] {
     if (item.origin === "derived" && (metric || pinned)) fail("A derived criterion has no metric or pins");
     if (item.producer !== producerOf(item.check)) fail("A criterion's producer must fit its check");
     if (!thresholdFits(item.check, item.threshold)) fail("A criterion's threshold must fit its check");
+  }
+  for (const item of record.criteria) {
+    if ((item.pinned?.length ?? 0) === 0) continue;
+    const resolved = record.log.filter(entry => entry.op === PINS_RESOLVED_OP && entry.target === item.id).at(-1);
+    if (resolved === undefined) {
+      fail("A pinned criterion needs a pins.resolved entry");
+      continue;
+    }
+    const after = resolved.after;
+    if (after === undefined || !("inline" in after)) continue;
+    const paths = (after.inline as { paths?: unknown } | null)?.paths;
+    if (canonicalJson(paths ?? null) !== canonicalJson(item.pinned!.map(pin => pin.path))) {
+      fail("A pinned criterion's latest pins.resolved entry names its pinned paths");
+    }
   }
   const promotions = record.log.filter(entry => entry.op === SCHEMA_PROMOTED_OP).length;
   if (promotions !== (record.schemaVersion === 2 ? 1 : 0)) fail("A version 2 record has one schema.promoted entry and a version 1 record has none");

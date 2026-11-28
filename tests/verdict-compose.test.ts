@@ -40,13 +40,18 @@ function part9(): Criterion[] {
 
 function record(criteria: Criterion[], extra: LogEntry[] = [], entries = 1): ObjectiveRecord {
   const pinned = criteria.some(item => item.pinned !== undefined);
-  const log: LogEntry[] = Array.from({ length: entries - (pinned ? 1 : 0) }, (_, index) => ({
+  const withPins = criteria.filter(item => (item.pinned?.length ?? 0) > 0);
+  const log: LogEntry[] = Array.from({ length: entries - (pinned ? 1 : 0) - withPins.length }, (_, index) => ({
     seq: index + 1, at: AT, version: 1, actor: "owner", authority: "direction", op: "record.created", target: RUN,
   }));
   const promotion: LogEntry[] = pinned
     ? [{ seq: 0, at: AT, version: 1, actor: "owner", authority: "direction", op: "schema.promoted", target: "schema", before: { inline: { schemaVersion: 1 } }, after: { inline: { schemaVersion: 2 } } }]
     : [];
-  const withExtra = [...log, ...promotion, ...extra].map((entry, index) => ({ ...entry, seq: index + 1 }));
+  const resolved: LogEntry[] = withPins.map(item => ({
+    seq: 0, at: AT, version: 1, actor: "owner", authority: "direction", op: "pins.resolved", target: item.id,
+    after: { inline: { commit: "c".repeat(40), paths: item.pinned!.map(pin => pin.path) } },
+  }));
+  const withExtra = [...log, ...promotion, ...resolved, ...extra].map((entry, index) => ({ ...entry, seq: index + 1 }));
   const body: Omit<ObjectiveRecord, "digest"> = {
     schemaVersion: promotion.length > 0 ? 2 : 1, owner: { kind: "run", runId: RUN }, version: 1,
     statement: { objective: "Rank founders", directions: [] }, definitions: [],

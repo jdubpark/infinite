@@ -569,6 +569,18 @@ test("register refusals have fixed codes and sentences", () => {
   }
 });
 
+test("pin refusals have fixed codes and sentences", () => {
+  const expected: [ObjectiveErrorCode, number, string][] = [
+    ["objective-pins-unavailable", 409, "Metric criteria and pinned files need a GitHub project whose mirror has fetched its base branch."],
+    ["objective-pin-unresolved", 409, "A pinned path is not a regular file at the tip of the project's base branch."],
+    ["objective-pin-required", 400, "A metric criterion needs at least one pinned file."],
+  ];
+  for (const [code, status, message] of expected) {
+    assert.deepEqual(OBJECTIVE_ERRORS[code], { status, message }, code);
+    assert.equal(objectiveError(code).code, code);
+  }
+});
+
 test("verdict ops rebuild their latest states", () => {
   const VERDICT_1 = "11111111-2222-4333-8444-555555555555";
   const VERDICT_2 = "66666666-7777-4888-8999-aaaaaaaaaaaa";

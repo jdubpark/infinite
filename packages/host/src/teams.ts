@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { type Config, type Session, isEvalSession } from "./types.js";
 import type { Manager } from "./manager.js";
 import type { HostProcesses, ProcessWitness } from "./process-census.js";
-import { notedLeftover, type StoredLeftover } from "./team-leftover.js";
+import type { StoredLeftover } from "./team-leftover.js";
 import { writeSealed } from "./vault.js";
 import type { AttentionState, Prompt } from "@infinite/attention";
 import { clearStopRefusedReason, evaluateStallRecovery, MEMBER_STALL_REASON, StopRefusalBackoff, type LivePromptRef } from "./stall-recovery.js";
@@ -18,18 +18,17 @@ import { type CreateTeam, type TeamContinue, type TeamGoalContext, type TeamLine
 import { storedWithPrunedPromptSections, type StoredMemberPromptSections } from "./team-prompts.js";
 import { reviewedObservationsOf } from "./check-observations.js";
 import type { UsageService } from "./usage-service.js";
-import { type EvidenceStore, eventProblem } from "./evidence/store.js";
+import type { EvidenceStore } from "./evidence/store.js";
 import { applyFuseReason } from "./fuse/rules.js";
 import type { FuseAdmission, FuseCheck, FuseGate } from "./fuse/types.js";
 import { KeyedQueue, PendingCreates, mapConcurrent } from "./keyed-queue.js";
 import type { CaptureSink } from "./eval-types.js";
-import { captureStart } from "./eval-rules.js";
 import type { HaltCovers, HaltHeldBy, HaltMark, HaltOutcome } from "./halt/rules.js";
 import type { EventOutbox, OutboxEvent } from "./evidence/outbox.js";
 import type { Blackboard } from "./evidence/blackboard.js";
 import type { RoutingRecorder } from "./routing-recorder.js";
-import { ENTRY_DROP_TEXT, ENTRY_INGEST_MEMBERS, ENTRY_INGEST_MS, EntryIngestQueue, ingestRunMemberEntries } from "./team-entry-ingest.js";
-import { MAX_OUTBOX_EVENTS, appendRunEvent as runEvent, runEventKey, runSummaryCounts, type MemberStopDetail, type MemberStopReason, type ReplacementCause } from "./run-events.js";
+import { ENTRY_INGEST_MS, EntryIngestQueue } from "./team-entry-ingest.js";
+import { appendRunEvent as runEvent, type ReplacementCause } from "./run-events.js";
 import { teamListItem, type TeamListItem } from "./team-list.js";
 import { TeamSaveTracker } from "./team-activity.js";
 import { ProviderLimits } from "./provider-limits.js";
@@ -37,7 +36,7 @@ import type { LinearService } from "./linear.js";
 import type { Readings } from "./readings.js";
 import type { ProjectSourceService } from "./project-source.js";
 import type { RepositoryGraphs } from "./repository-graphs.js";
-import { TeamError, assertTeamPath, ensureDefaultTeamRoot, ensureHostDirectory, type CommandResult } from "./team-workspace.js";
+import { TeamError, assertTeamPath, ensureDefaultTeamRoot, ensureHostDirectory } from "./team-workspace.js";
 import { CommandFence, commandStopReasons, type OwnerStatement } from "./team-command-fence.js";
 import type { VolumeUsage } from "./storage.js";
 import type { PermissionAgentServices } from "./permission-agent-types.js";
@@ -46,7 +45,7 @@ import type { PermissionHost } from "./team-permission-agent.js";
 import { TeamPermissionReview } from "./team-permission-review.js";
 import { teamRetentionState, TeamRetention, type RetentionHost } from "./team-retention.js";
 import { TeamPublisher, type PublisherHost } from "./team-publisher.js";
-import { isBenignOutboxError, TeamDiagnostics, TrackedTaskSet, type TeamDiagnosticsSnapshot } from "./team-diagnostics.js";
+import { TeamDiagnostics, TrackedTaskSet, type TeamDiagnosticsSnapshot } from "./team-diagnostics.js";
 import { TeamReviewFeedback, type ReviewFeedbackHost } from "./team-review-feedback.js";
 import type { ReviewIntake } from "./review-feedback.js";
 import { TeamRecovery, type RecoveryHost } from "./team-recovery.js";
@@ -59,6 +58,7 @@ import { TeamLifecycle, receiptDigest, type LifecycleHost } from "./team-lifecyc
 import { TeamStepper, type StepperHost } from "./team-stepper.js";
 import { TeamRestore, type RestoreHost } from "./team-restore.js";
 import { TeamViews, type ViewsHost } from "./team-views.js";
+import { TeamOutbox, type OutboxHost } from "./team-outbox.js";
 export { checkTimeoutReason };
 export { repeatedCheckFailureReason } from "./team-consumer.js";
 import { runObjectiveView, type ObjectiveUnavailable } from "./objective-runs.js";
@@ -96,7 +96,6 @@ export type TeamServiceOptions = {
 };
 export type RetentionState = { status: TeamRun["status"]; statusAt: string; integratedAt: Record<string, string>; removalErrors: Record<string, string[]>; retryAt?: Record<string, string>;
   evidenceHeldAt?: string };
-const ENTRY_DRAIN_RUNS = 4;
 const REVIEW_QUIET_WINDOW_MS = 5 * 60_000;
 export type PendingOperation = { id: string; kind: "prepare" | "member" | "result" | "check"; revision: number;
   source?: { memberId: string; role: TeamMember["role"]; cwd: string; baseCommit: string; headCommit: string; workspace: "member" | "integration" };
@@ -196,6 +195,7 @@ export class TeamService {
   private readonly stepper = new TeamStepper(this.stepperHost());
   private readonly restore = new TeamRestore(this.restoreHost());
   private readonly views = new TeamViews(this.viewsHost());
+  private readonly outbox = new TeamOutbox(this.outboxHost());
   private readonly permissions = new TeamPermissionReview(this.permissionHost());
   private readonly reviewFeedback = new TeamReviewFeedback((service => ({ get records() { return service.records; }, get config() { return service.config; },
     get key() { return service.key; }, get directory() { return service.directory; }, save: stored => service.save(stored), event: (stored, text) => service.event(stored, text),
@@ -291,135 +291,40 @@ export class TeamService {
     if (this.options?.events && (wrote || stored.outbox?.length)) this.flushOutbox(stored);
     if (wrote || this.entryBacklog.has(stored.run.id) && this.options?.entries?.retryable()) this.mirrorEntries(stored.run);
   }
-  private mirrorEntries(run: TeamRun) {
-    const entries = this.options?.entries;
-    if (!entries) return;
-    if (entries.mirror(run)) this.entryBacklog.delete(run.id);
-    else this.entryBacklog.add(run.id);
+  private outboxHost(): OutboxHost {
+    const service = this;
+    return {
+      get records() { return service.records; },
+      get manager() { return service.manager; },
+      get closed() { return service.closed; },
+      save: stored => service.save(stored),
+      event: (stored, text) => service.event(stored, text),
+      enqueue: (runId, task) => service.enqueue(runId, task),
+      get options() { return service.options; },
+      get entryBacklog() { return service.entryBacklog; },
+      get entryQueue() { return service.entryQueue; },
+      get deletingRuns() { return service.retention.deletingRuns; },
+      get diag() { return service.diag; },
+      get objectiveTests() { return service.objectiveTests; },
+      get stopBackoff() { return service.stopBackoff; },
+      sealedRun: id => service.sealedRun(id),
+    };
   }
-  private drainEntries() {
-    const entries = this.options?.entries;
-    if (!entries || this.entryBacklog.size === 0) return;
-    for (const id of [...this.entryBacklog].slice(0, ENTRY_DRAIN_RUNS)) {
-      if (!entries.retryable()) return;
-      this.entryBacklog.delete(id);
-      if (!this.records.has(id)) continue;
-      if (entries.held(id) || entries.unread(id)) { this.entryBacklog.add(id); continue; }
-      const run = this.sealedRun(id);
-      if (run === undefined) { entries.noteUnread(id); this.entryBacklog.add(id); continue; }
-      if (entries.retry(run) !== "done") this.entryBacklog.add(id);
-    }
-  }
-  private ingestGroups(): [string, string[]][] {
-    const groups = new Map<string, string[]>();
-    for (const { runId, memberId } of this.entryQueue.take(ENTRY_INGEST_MEMBERS)) groups.set(runId, [...(groups.get(runId) ?? []), memberId]);
-    return [...groups.entries()];
-  }
-  private ingestRun(runId: string, memberIds: readonly string[]) {
-    const entries = this.options?.entries;
-    if (!entries || this.closed || this.retention.deletingRuns.has(runId)) return;
-    const stored = this.records.get(runId);
-    const result = ingestRunMemberEntries(this.entryQueue, stored?.run, memberIds, { events: (id, after, limit, types) => this.manager.events(id, after, limit, types), entries, kept: (run, member, posts) => this.objectiveTests.propose(run.id, member, posts) });
-    if (!result || !stored) return;
-    const newDrop = result.dropped > 0 && !stored.run.events.some(event => event.text === ENTRY_DROP_TEXT);
-    if (newDrop) this.event(stored, ENTRY_DROP_TEXT);
-    if (newDrop || result.advanced) this.save(stored);
-  }
-  ingestEntries() { if (this.options?.entries && this.entryQueue.size > 0) for (const [runId, memberIds] of this.ingestGroups()) this.ingestRun(runId, memberIds); }
-  private async ingestEntriesAsync() { if (this.options?.entries && this.entryQueue.size > 0) await mapConcurrent(this.ingestGroups(), 16, ([runId, memberIds]) => this.enqueue(runId, () => { this.ingestRun(runId, memberIds); })); }
+  private mirrorEntries(...args: Parameters<TeamOutbox["mirrorEntries"]>) { return this.outbox.mirrorEntries(...args); }
+  private drainEntries(...args: Parameters<TeamOutbox["drainEntries"]>) { return this.outbox.drainEntries(...args); }
+  ingestEntries() { return this.outbox.ingestEntries(); }
+  private ingestEntriesAsync(...args: Parameters<TeamOutbox["ingestEntriesAsync"]>) { return this.outbox.ingestEntriesAsync(...args); }
   private sealedRun(...args: Parameters<TeamRestore["sealedRun"]>) { return this.restore.sealedRun(...args); }
-  private emitStatusEvents(stored: Stored, statusAt: string) {
-    const run = stored.run;
-    if (stored.ledgerStatus !== run.status) {
-      stored.ledgerStatus = run.status;
-      if (run.status === "blocked") {
-        this.emit(stored, "run.blocked", [run.revision, statusAt], {}, { code: run.blockCode, sourceMemberId: stored.ledgerBlockSource });
-      } else if (["ready-for-review", "merged", "no-change", "cancelled"].includes(run.status)) {
-        this.emit(stored, "run.settled", [run.revision, run.status, statusAt], {}, { status: run.status, summary: runSummaryCounts(run) });
-      }
-    }
-    stored.ledgerBlockSource = undefined;
-  }
-  private emit(stored: Stored, kind: string, keyParts: readonly (string | number)[],
-    ids: { memberId?: string; taskId?: string; revision?: number }, data: Record<string, unknown>): void {
-    try {
-      if (!this.options?.events) return;
-      const run = stored.run, key = runEventKey(kind, run.id, keyParts);
-      const outbox = (stored.outbox ??= []);
-      if (outbox.some(waiting => waiting.key === key)) return;
-      const event: OutboxEvent = {
-        key, runId: run.id, revision: ids.revision ?? run.revision, at: timestamp(), kind,
-        ...(ids.memberId === undefined ? {} : { memberId: ids.memberId }),
-        ...(ids.taskId === undefined ? {} : { taskId: ids.taskId }),
-        data: { v: 1, ...Object.fromEntries(Object.entries(data).filter(([, value]) => value !== undefined)) },
-      };
-      const problem = eventProblem(event);
-      if (problem !== undefined) { this.diag.warnDroppedEventKind(kind, problem); return; }
-      if (outbox.length >= MAX_OUTBOX_EVENTS) {
-        outbox.shift();
-        stored.ledgerGap = { dropped: (stored.ledgerGap?.dropped ?? 0) + 1, firstAt: stored.ledgerGap?.firstAt ?? timestamp() };
-      }
-      outbox.push(event);
-    } catch (error) { this.diag.warnUnexpected("emit", error); }
-  }
-  private emitWith(stored: Stored, kind: string, keyParts: readonly (string | number)[],
-    ids: { memberId?: string; taskId?: string; revision?: number }, build: () => Record<string, unknown>): void {
-    if (!this.options?.events) return;
-    let data: Record<string, unknown>;
-    try { data = build(); }
-    catch { this.diag.warnUnbuiltEventKind(kind); return; }
-    this.emit(stored, kind, keyParts, ids, data);
-  }
-  private captureIntegrated(stored: Stored, member: TeamMember, task: TeamTask, commit: string, head: string): void {
-    try {
-      if (!this.options?.capture?.enabled(stored.run.projectId)) return;
-      this.options?.capture?.integrated(captureStart(stored.run, task, member, { commit, head, at: timestamp() }));
-    } catch (error) { this.diag.warnUnexpected("capture-integrated", error); }
-  }
-  private captureApproved(stored: Stored, reviewedHead: string): void {
-    try {
-      if (!this.options?.capture?.enabled(stored.run.projectId)) return;
-      this.options?.capture?.approved({ runId: stored.run.id, workspace: stored.run.workspace, anchorCommit: stored.run.baseCommit, reviewedHead, at: timestamp() });
-    } catch (error) { this.diag.warnUnexpected("capture-approved", error); }
-  }
-  private linkReplacement(stored: Stored, next: TeamMember, previous: TeamMember, cause: ReplacementCause): void {
-    if (previous.goalCriteriaPlan) next.goalCriteriaPlan = previous.goalCriteriaPlan;
-    if (!this.options?.events) return;
-    (stored.ledgerReplaces ??= {})[next.memberId] = { memberId: previous.memberId, cause };
-  }
-  private memberStopped(stored: Stored, member: TeamMember, reason: MemberStopReason, detail?: MemberStopDetail): void { this.stopBackoff.clear(member.memberId); clearStopRefusedReason(stored.run, member);
-    if (member.role === "permission-coordinator") return;
-    this.emitWith(stored, "member.stopped", [member.memberId],
-      { memberId: member.memberId, taskId: member.taskId, revision: member.revision },
-      () => ({ role: member.role, reason, ...(detail ? { detail } : {}), reported: Boolean(member.report) }));
-  }
-  private flushOutbox(stored: Stored, afterGap = false): boolean {
-    const events = this.options?.events;
-    if (!events) return true;
-    try {
-      if (stored.outbox?.length) {
-        const result = events.flush(stored.outbox);
-        if (!result.stored) return false;
-        stored.outbox = [];
-        if (result.refused > 0) stored.ledgerGap = { dropped: (stored.ledgerGap?.dropped ?? 0) + result.refused, firstAt: stored.ledgerGap?.firstAt ?? timestamp() };
-      }
-      const gap = stored.ledgerGap;
-      if (!gap || afterGap) return !stored.outbox?.length;
-      stored.ledgerGap = undefined;
-      this.emit(stored, "ledger.gap", [gap.firstAt], {}, { dropped: gap.dropped });
-      return this.flushOutbox(stored, true);
-    } catch (error) { if (!isBenignOutboxError(error, this.closed)) this.diag.warnUnexpected("flush-outbox", error); return false; }
-  }
+  private emitStatusEvents(...args: Parameters<TeamOutbox["emitStatusEvents"]>) { return this.outbox.emitStatusEvents(...args); }
+  private emit(...args: Parameters<TeamOutbox["emit"]>) { return this.outbox.emit(...args); }
+  private emitWith(...args: Parameters<TeamOutbox["emitWith"]>) { return this.outbox.emitWith(...args); }
+  private captureIntegrated(...args: Parameters<TeamOutbox["captureIntegrated"]>) { return this.outbox.captureIntegrated(...args); }
+  private captureApproved(...args: Parameters<TeamOutbox["captureApproved"]>) { return this.outbox.captureApproved(...args); }
+  private linkReplacement(...args: Parameters<TeamOutbox["linkReplacement"]>) { return this.outbox.linkReplacement(...args); }
+  private memberStopped(...args: Parameters<TeamOutbox["memberStopped"]>) { return this.outbox.memberStopped(...args); }
+  private flushOutbox(...args: Parameters<TeamOutbox["flushOutbox"]>) { return this.outbox.flushOutbox(...args); }
   private event(stored: Stored, text: string) { runEvent(stored.run, text); }
-  private async noteLeftover(stored: Stored, result: CommandResult) {
-    if (!result.leftover) return;
-    await this.enqueue(stored.run.id, () => {
-      if (this.closed) return;
-      stored.leftover = notedLeftover(stored.leftover, stored.pending?.witness, stored.pending?.id, timestamp());
-      this.event(stored, commandLeftoverEvent);
-      this.save(stored);
-    });
-  }
+  private noteLeftover(...args: Parameters<TeamOutbox["noteLeftover"]>) { return this.outbox.noteLeftover(...args); }
   list(): TeamView[] { return [...this.records.values()].filter(stored => !stored.run.replay).map(record => this.view(record)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)); }
   listItems(): TeamListItem[] { return this.list().map(teamListItem); }
   understandingRecords() { return [...this.records.values()].filter(stored => !stored.run.replay).map(stored => structuredClone(stored.run)); }

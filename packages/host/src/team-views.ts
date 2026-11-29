@@ -1,0 +1,171 @@
+import { accountSettingPrompt, type Prompt } from "@infinite/attention";
+import type { LinearService } from "./linear.js";
+import type { ProviderLimits } from "./provider-limits.js";
+import { teamLastActivityAt } from "./team-activity.js";
+import { stopFenceLifted } from "./team-command-fence.js";
+import { repairLimitReason } from "./team-consumer.js";
+import { activeMember, boundedRecoveryText, coordinatorPermissionPrompt, livePermissionRecoveryStatuses, permissionRequestCount, type TeamKernel } from "./team-kernel.js";
+import { holdsWorkerSlot } from "./team-launcher.js";
+import { leftoverView } from "./team-leftover.js";
+import { validVerificationRecovery } from "./team-lifecycle.js";
+import { heldWaiting } from "./team-mutations.js";
+import { capacityCeiling } from "./team-planning.js";
+import type { TeamPublisher } from "./team-publisher.js";
+import { missingAgentReportReason, verificationRecoveryReason } from "./team-restore.js";
+import { taskLimitations } from "./team-task-limitations.js";
+import { buildTeamPendingOperation, type TeamPermissionRecoveryView, type TeamRun, type TeamView } from "./team-types.js";
+import { teamUsage } from "./team-usage.js";
+import { describeTeamWaitReasons } from "./team-wait-reasons.js";
+import { TeamError, teamCommand, teamGitArgs } from "./team-workspace.js";
+import { blockedTeamCanResume, type Stored } from "./teams.js";
+import { combineCoverage, type UsageService } from "./usage-service.js";
+
+const promptTooLargeReason = "The accumulated team requirements exceed the prompt limit. Start a new team with consolidated requirements.";
+const recoverableContinueCodes = new Set(["repair-limit", "team-prompt-too-large", "repeated-check-failure", "agent-blocked", "missing-agent-report"]);
+
+function blockedTeamCanContinue(run: TeamRun, allowRemovedWorkspace = false): boolean {
+  if (run.status !== "blocked" || run.workspaceRemovedAt && !allowRemovedWorkspace || run.goal || run.missionId || run.handoff || run.stopReason || run.deliveryReceipt) return false;
+  const code = run.blockCode ?? (run.reason === repairLimitReason ? "repair-limit"
+    : run.reason === promptTooLargeReason || run.reason === "The team requirements exceed the prompt limit. Start a new team with consolidated requirements." ? "team-prompt-too-large"
+      : run.reason === missingAgentReportReason ? "missing-agent-report" : undefined);
+  return code !== undefined && recoverableContinueCodes.has(code);
+}
+
+export type ViewsHost = Pick<TeamKernel, "records" | "commands" | "config" | "assertRunPath"> & {
+  readonly linear: Pick<LinearService, "updateTeam" | "getTeam"> | undefined;
+  readonly usage: UsageService | undefined;
+  readonly limits: Pick<ProviderLimits, "active">;
+  readonly publisher: Pick<TeamPublisher, "isPublicationPending">;
+  currentDate(): Date;
+  visible(id: string): Stored;
+  agentEligible(stored: Stored): boolean;
+};
+
+export class TeamViews {
+  constructor(private readonly host: ViewsHost) {}
+  canResume(stored: Stored, linearStatus = stored.run.linear?.status, allowRemovedWorkspace = false) {
+    const run = stored.run;
+    if (run.workspaceRemovedAt && !allowRemovedWorkspace) return false;
+    const verificationRecovery = validVerificationRecovery(stored);
+    return blockedTeamCanResume({
+      status: run.status,
+      reason: verificationRecovery ? verificationRecoveryReason : run.reason,
+      pending: Boolean(stored.pending) && !verificationRecovery && !stopFenceLifted(stored),
+      deliveryAttempt: Boolean(stored.deliveryAttempt),
+      deliveryReceipt: Boolean(run.deliveryReceipt),
+      prepared: stored.prepared,
+      stopReason: run.stopReason,
+      linearStatus,
+      verificationRecovery,
+    });
+  }
+  canContinue(stored: Stored, linearStatus = stored.run.linear?.status, allowRemovedWorkspace = false) {
+    const run = stored.run;
+    if (!blockedTeamCanContinue(run, allowRemovedWorkspace) || !stored.prepared || stored.pending || this.host.commands.has(run.id) || stored.halt ||
+        stored.deliveryAttempt || run.deliveryReceipt || run.stopReason || run.members.length >= 60 || run.members.some(member =>
+          member.status !== "stopped" && !(member.role === "permission-coordinator" && member.status === "waiting")) ||
+        (run.permissionDecisions ?? []).some(decision => ["pending", "reviewing", "approved", "answering", "uncertain"].includes(decision.status))) return false;
+    if ((run.linearTracking || run.linear) && (!this.host.linear || linearStatus !== "synced")) return false;
+    return true;
+  }
+  permissionRecoveryHistory(run: TeamRun): TeamPermissionRecoveryView[] {
+    const steps = (run.permissionRecovery?.steps ?? []).slice(-10);
+    const relevantActions = new Set(steps.map(step => step.action.toLowerCase()));
+    const stopWords = new Set(["about", "after", "before", "could", "from", "into", "needs", "permission", "prompt", "request", "same", "that", "this", "with"]);
+    const tokens = (value: string) => new Set((value.toLowerCase().match(/[a-z0-9][a-z0-9-]{3,}/g) ?? []).filter(word => !stopWords.has(word)));
+    const causes = [run.reason, run.recovery?.source.reason, ...steps.map(step => step.cause)].filter((value): value is string => Boolean(value));
+    const currentTokens = new Set(causes.flatMap(cause => [...tokens(cause)]));
+    if (!relevantActions.size && !currentTokens.size) return [];
+    return [...this.host.records.values()].filter(item => item.run.id !== run.id && item.run.projectId === run.projectId)
+      .flatMap(item => (item.run.permissionRecovery?.outcomes ?? []).map(({ requestId: _requestId, ...outcome }) => outcome))
+      .filter(outcome => relevantActions.has(outcome.action.toLowerCase()) || [...tokens(outcome.cause)].filter(token => currentTokens.has(token)).length >= 3)
+      .sort((a, b) => b.at.localeCompare(a.at)).slice(0, 5).map(outcome => ({
+        ...outcome, cause: boundedRecoveryText(outcome.cause), action: boundedRecoveryText(outcome.action),
+        decision: boundedRecoveryText(outcome.decision), consequence: boundedRecoveryText(outcome.consequence),
+      }));
+  }
+  private trackingHold(stored: Stored, tracking: TeamRun["linear"]) {
+    const run = stored.run;
+    if (!run.linearTracking || !tracking || (tracking.status !== "pending" && tracking.status !== "error") || run.reason || stored.halt
+      || ["paused", "ready-for-review", "merged", "no-change", "blocked", "cancelled"].includes(run.status)) return false;
+    return tracking.status === "error" || Boolean(tracking.retryAt) || Date.now() - Date.parse(tracking.checkedAt ?? run.createdAt) > 60000;
+  }
+  view(stored: Stored): TeamView {
+    const { members, permissionRecovery, replay, ...run } = structuredClone(stored.run);
+    const tracking = this.host.linear?.updateTeam(stored.run, stored.run.linearTracking === true, this.canResume(stored));
+    run.linear = this.host.linear?.getTeam(run.id) ?? tracking ?? run.linear;
+    const safeRun = {
+      ...run, lastActivityAt: teamLastActivityAt(stored.run),
+      checks: run.checks.map(({ scan: _scan, ...check }) => check),
+      ...(this.trackingHold(stored, run.linear) ? { reason: `New work waits for Linear tracking: ${run.linear!.reason ?? "Linear has not confirmed current requirements."}` } : {}),
+      resumable: this.canResume(stored, run.linear?.status),
+      continuable: this.canContinue(stored, run.linear?.status),
+      ...(run.permissionDecisions ? { permissionDecisions: run.permissionDecisions.map(({ prompt: _prompt, coordinatorSessionId: _sessionId, ...decision }) => decision) } : {}),
+      ...(permissionRecovery ? { permissionRecovery: { outcomes: permissionRecovery.outcomes.slice(-10).map(({ requestId: _requestId, ...outcome }) => ({
+        ...outcome, cause: boundedRecoveryText(outcome.cause), action: boundedRecoveryText(outcome.action),
+        decision: boundedRecoveryText(outcome.decision), consequence: boundedRecoveryText(outcome.consequence),
+      })) } } : {}),
+    };
+    const withUsage = teamUsage(members.map(({ prompt: _prompt, contextFeedback: _feedback, nativeSessionId: _nativeSessionId, goalCriteriaPlan: _goalCriteriaPlan,
+      continuation: _continuation, turns: _turns, pendingFeedback: _pendingFeedback, ...member }) => member), run.provider, this.host.usage);
+    const max = capacityCeiling(run);
+    const ready = run.tasks.filter(task => task.status === "pending" && task.dependsOn.every(id => run.tasks.find(item => item.id === id)?.status === "integrated")).length +
+      (run.discovery && run.discovery.revision === run.revision && !run.discovery.completedAt ? run.discovery.tasks.filter(task => task.status === "pending").length : 0);
+    const workers = { limit: run.parallelism, max, running: members.filter(member => holdsWorkerSlot(member, run.revision)).length, ready };
+    const providerLimits = this.host.limits.active(this.host.currentDate());
+    const waitReasons = describeTeamWaitReasons({ ...safeRun, members: withUsage.members }, providerLimits, this.host.currentDate().getTime());
+    return { ...safeRun, ...(this.host.publisher.isPublicationPending(stored) ? { publishing: true } : {}), ...(stored.pending ? { pendingOperation: buildTeamPendingOperation({ id: stored.pending.id, kind: stored.pending.kind, revision: stored.pending.revision, failure: stored.pending.failure, source: stored.pending.source, census: stored.census?.pendingId === stored.pending.id ? stored.census : undefined }) } : {}), ...(stored.leftover ? { leftoverProcesses: leftoverView(stored.leftover) } : {}), tasks: safeRun.tasks.map(task => {
+      const revision = task.revision ?? safeRun.revision;
+      const attempts = withUsage.members.filter(member => member.taskId === task.id && member.revision === revision);
+      const usage = attempts.flatMap(member => member.usage?.messages ? [member.usage] : []);
+      const coverage = combineCoverage(attempts.map(member => member.usage ?? { coverage: "none" as const }));
+      return { ...task, revision, limitations: taskLimitations(task), ...(usage.length ? { usage: { usd: Math.round(usage.reduce((n, row) => n + row.cost, 0) * 1_000_000) / 1_000_000, unpriced: usage.reduce((n, row) => n + row.pricing.unknown, 0), tokens: usage.reduce((n, row) => n + Object.values(row.tokens).reduce((a, b) => a + b, 0), 0), attempts: attempts.length, profiles: [...new Set(attempts.map(member => member.modelProfile?.id).filter((id): id is string => Boolean(id)))].sort(), coverage: coverage.coverage as "partial" | "complete", ...(coverage.reason ? { coverageReason: coverage.reason } : {}) } } : {}) };
+    }), members: withUsage.members, usage: withUsage.rollup, providerLimits, workers, waitReasons };
+  }
+  decisionQueueCandidates() { return [...this.host.records.values()].flatMap(stored => {
+    const run = stored.run, held = heldWaiting(stored), decisions = run.decisions.filter(item => item.revision === run.revision && !item.answer);
+    return !run.replay && ((!stored.halt && run.status !== "paused") || held) && decisions.length
+      ? [{ id: run.id, title: run.title, projectId: run.projectId, revision: run.revision, status: run.status, missionId: run.missionId,
+        goal: Boolean(run.goal), held, decisions: structuredClone(decisions) }]
+      : [];
+  }); }
+  promptOwner(sessionId: string, prompt: Prompt): "coordinator" | "user" | "undecided" {
+    if (accountSettingPrompt(prompt)) return "user";
+    for (const stored of this.host.records.values()) {
+      const run = stored.run;
+      const member = run.members.find(item => item.sessionId === sessionId && item.revision === run.revision);
+      if (!member) continue;
+      const activeRecovery = (run.permissionRecovery?.requests ?? []).find(item => item.targetSessionId === sessionId &&
+        (item.promptId === prompt.id || item.status === "expanding" && item.expansion?.observedPromptId === undefined) &&
+        item.revision === run.revision && livePermissionRecoveryStatuses.has(item.status));
+      if (activeRecovery && run.permissions && !run.permissionsRevokedAt && !stored.halt && !["paused", "cancelled", "blocked"].includes(run.status)) return "coordinator";
+      const decision = (run.permissionDecisions ?? []).filter(item => item.targetSessionId === sessionId && item.promptId === prompt.id &&
+        (!prompt.hash || item.promptHash === prompt.hash)).at(-1);
+      if (decision) return ["pending", "reviewing", "approved", "answering"].includes(decision.status) ? "coordinator" : "user";
+      if (this.host.agentEligible(stored)) return "user";
+      if (!run.permissions || run.permissionsRevokedAt || stored.halt || ["paused", "cancelled", "blocked"].includes(run.status) ||
+          !activeMember(member) || member.role === "permission-coordinator" || !run.lineup ||
+          !run.lineup.permissionReviewer && run.lineup.coordinator.tier !== "strong" ||
+          permissionRequestCount(run) >= run.permissions.maxDecisions || !coordinatorPermissionPrompt(prompt))
+        return "user";
+      return "undecided";
+    }
+    return "user";
+  }
+  async bundle(id: string) {
+    const stored = this.host.visible(id), run = stored.run;
+    if (run.workspaceRemovedAt) throw new TeamError(409, "team-workspace-removed", "This run's workspaces were removed under the retention policy; start a new run.");
+    if (run.status !== "ready-for-review") throw new TeamError(409, "team-not-ready", "This team is not ready to pull.");
+    const { revision, headCommit, branch, workspace } = run;
+    if (!headCommit) throw new TeamError(409, "team-no-result", "This team has no recorded result to pull.");
+    this.host.assertRunPath(stored, workspace);
+    const head = await teamCommand({ command: "git", args: teamGitArgs(workspace, ["rev-parse", "--verify", `refs/heads/${branch}`]) }, workspace, undefined, 30000, this.host.config.teams?.commandPrefix).catch(() => {
+      throw new TeamError(409, "team-branch-changed", "The team's integration branch no longer matches its recorded result.");
+    });
+    if (run.status !== "ready-for-review" || run.revision !== revision || run.headCommit !== headCommit)
+      throw new TeamError(409, "team-not-ready", "This team changed while its result was being prepared. Refresh team status and retry.");
+    if (head.exitCode !== 0 || head.interrupted || head.truncated || head.stdout.trim() !== headCommit)
+      throw new TeamError(409, "team-branch-changed", "The team's integration branch no longer matches its recorded result.");
+    return { workspace, branch, head: headCommit };
+  }
+}

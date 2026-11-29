@@ -1,17 +1,36 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { unseal, writeSealed } from "./vault.js";
+import { unsealWith, writeSealed } from "./vault.js";
 
 export interface PushDevice { deviceId: string; token: string; platform: "android" | "ios"; addedAt: string }
 export interface PushMessage { to: string; title: string; body: string; data: { url: string; machineId?: string }; channelId: "attention"; priority: "high" | "default"; collapseId: string }
 export interface PushTicket { status: "ok" | "error"; id?: string; message?: string; details?: { error?: string } }
 export type PushSender = (messages: PushMessage[]) => Promise<PushTicket[]>;
 
+function parsePushDevices(value: unknown): PushDevice[] {
+  if (!Array.isArray(value)) throw new Error("Invalid push device store");
+  return value.map((item) => {
+    if (item === null || typeof item !== "object" || Array.isArray(item)) {
+      throw new Error("Invalid push device store");
+    }
+    const { deviceId, token, platform, addedAt } = item as Record<string, unknown>;
+    if (
+      typeof deviceId !== "string"
+      || typeof token !== "string"
+      || (platform !== "android" && platform !== "ios")
+      || typeof addedAt !== "string"
+    ) {
+      throw new Error("Invalid push device store");
+    }
+    return { deviceId, token, platform, addedAt };
+  });
+}
+
 export class PushStore {
   private readonly file: string;
   constructor(stateDir: string, private readonly key: Buffer) { this.file = join(stateDir, "push-devices.sealed"); }
   list(): PushDevice[] {
-    return existsSync(this.file) ? unseal<PushDevice[]>(this.key, "push-devices", readFileSync(this.file, "utf8")) : [];
+    return existsSync(this.file) ? unsealWith(this.key, "push-devices", readFileSync(this.file, "utf8"), parsePushDevices) : [];
   }
   private save(devices: PushDevice[]) { writeSealed(this.file, this.key, "push-devices", devices); }
   add(deviceId: string, token: string, platform: "android" | "ios") {

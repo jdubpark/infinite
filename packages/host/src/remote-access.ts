@@ -14,6 +14,7 @@ import {
   type RemoteTerminalCommand, type RemoteTerminalEvent, type RemoteEventsCommand, type RemoteEventsEvent,
 } from "@infinite/remote/protocol";
 import { runtimeSecurity } from "./deployment.js";
+import { nodeRemoteAead } from "./remote-crypto.js";
 import type { Config } from "./types.js";
 
 const MAX_CHANNELS = 32;
@@ -276,7 +277,7 @@ export function connectRemoteAccess(server: Server, config: Config): () => void 
             }
             const update = object(JSON.parse(data));
             if (typeof update.topic !== "string" || !("data" in update)) throw new Error("Invalid live event");
-            const eventBytes = Buffer.byteLength(JSON.stringify({ topic: update.topic, data: update.data }));
+            const eventBytes = Object.keys(update).length === 2 && stream.buffered + size <= MAX_EVENTS_BUFFERED_BYTES ? size : Buffer.byteLength(JSON.stringify({ topic: update.topic, data: update.data }));
             if (stream.buffered + eventBytes > MAX_EVENTS_BUFFERED_BYTES) {
               stopEvents(command.id, 1013, true, "Remote event stream buffer limit exceeded"); return;
             }
@@ -329,9 +330,11 @@ export function connectRemoteAccess(server: Server, config: Config): () => void 
       upstream.on("message", (data, binary) => {
         try {
           if (dead) return;
-          if (binary || Buffer.byteLength(data.toString()) > MAX_RESPONSE_BYTES) throw new Error("Invalid terminal output");
+          if (binary) throw new Error("Invalid terminal output");
+          const text = data.toString();
+          if (Buffer.byteLength(text) > MAX_RESPONSE_BYTES) throw new Error("Invalid terminal output");
           refreshIdle();
-          reply({ type: "terminal-event", streamId: command.id, message: object(JSON.parse(data.toString())) });
+          reply({ type: "terminal-event", streamId: command.id, message: object(JSON.parse(text)) });
         } catch { upstream.terminate(); }
       });
       upstream.on("error", () => upstream.terminate());
@@ -399,7 +402,7 @@ export function connectRemoteAccess(server: Server, config: Config): () => void 
           for (const key of candidates) if (key !== authenticatedKey) key.fill(0);
           if (!authenticatedKey) throw new Error("Unknown device");
           const welcome = createServerHello(authenticatedKey, hello, machineId!, randomBytes);
-          channel = createCipherChannel(authenticatedKey, hello, welcome, "server");
+          channel = createCipherChannel(authenticatedKey, hello, welcome, "server", { aead: nodeRemoteAead });
           if (!send(JSON.stringify(welcome))) close();
           return;
         }

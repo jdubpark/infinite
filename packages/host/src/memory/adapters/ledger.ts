@@ -1,8 +1,9 @@
-import { createCipheriv, createDecipheriv, createHmac, hkdfSync, randomBytes } from "node:crypto";
+import { createHmac, hkdfSync } from "node:crypto";
 import { mkdirSync, chmodSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { MemoryAdapterPartition, IndexedCandidateMapping, MemoryIndexReceipt, MemoryProjectionLedger } from "./types.js";
+import { sealCompactGcm, unsealCompactGcm } from "../crypto.js";
 import { canonicalMemoryDigest, canonicalMemoryJson } from "../policy.js";
 
 type State = "building" | "ready" | "sealed" | "active" | "retired" | "quarantined";
@@ -289,8 +290,8 @@ export class SqliteProjectionLedger implements MemoryProjectionLedger {
   private quarantineNow(p:MemoryAdapterPartition,reason:string):void{const part=this.partition(p);this.db.prepare("INSERT INTO projection_generations(partition_key,state,reason_cipher) VALUES(?,'quarantined',?) ON CONFLICT(partition_key) DO UPDATE SET state='quarantined',reason_cipher=excluded.reason_cipher").run(part,this.encrypt("reason",part,reason.slice(0,500)));}
   private partition(p:MemoryAdapterPartition):string{return this.key("partition",JSON.stringify([p.workspaceId,p.collectionId,p.generationId,p.bindingEpoch,p.sourceEpoch]));}
   private key(domain:string,value:string):string{return createHmac("sha256",this.indexKey).update(domain).update("\0").update(value).digest("base64url");}
-  private encrypt(domain:string,aad:string,value:string):string{const nonce=randomBytes(12),cipher=createCipheriv("aes-256-gcm",this.encryptionKey,nonce);cipher.setAAD(Buffer.from(`${domain}\0${aad}`));const body=Buffer.concat([cipher.update(value,"utf8"),cipher.final()]);return Buffer.concat([nonce,cipher.getAuthTag(),body]).toString("base64url");}
-  private decrypt(domain:string,aad:string,value:string):string{try{const raw=Buffer.from(value,"base64url");if(raw.length<28)throw new Error();const decipher=createDecipheriv("aes-256-gcm",this.encryptionKey,raw.subarray(0,12));decipher.setAAD(Buffer.from(`${domain}\0${aad}`));decipher.setAuthTag(raw.subarray(12,28));return Buffer.concat([decipher.update(raw.subarray(28)),decipher.final()]).toString("utf8");}catch{throw new Error("projection ledger ciphertext is invalid; ledger remains quarantined");}}
+  private encrypt(domain:string,aad:string,value:string):string{return sealCompactGcm(this.encryptionKey,`${domain}\0${aad}`,value);}
+  private decrypt(domain:string,aad:string,value:string):string{try{return unsealCompactGcm(this.encryptionKey,`${domain}\0${aad}`,value);}catch{throw new Error("projection ledger ciphertext is invalid; ledger remains quarantined");}}
   private zeroKeys():void{this.indexKey.fill(0);this.encryptionKey.fill(0);}
   private assertOpen():void{if(this.closed)throw new Error("projection ledger is closed");}
 }

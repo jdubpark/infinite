@@ -7,7 +7,7 @@ import { validateLinearConfig } from "./config.js";
 import type { Config, Project } from "./types.js";
 import { projectSourceSchema, teamProjectSchema, type ProjectSource, type TeamCommand } from "./team-types.js";
 import { TeamError, teamCommand } from "./team-workspace.js";
-import { unseal, writeSealed } from "./vault.js";
+import { unsealWith, writeSealed } from "./vault.js";
 import { homeRelativePath } from "./mirrored-projects.js";
 import { autonomyReady, evaluatorOverlaps, type NotReady } from "./evaluator-profiles.js";
 import { autonomyModeSchema, autonomyOf, enrollmentAutonomy, type AutonomyMode, type AutonomySource } from "./autonomy.js";
@@ -63,6 +63,64 @@ interface EnrollmentStore { version: 1; projects: Record<string, StoredEnrollmen
 interface Options { isBusy?: (projectId: string) => boolean | Promise<boolean> }
 
 const emptyStore = (): EnrollmentStore => ({ version: 1, projects: {}, requests: {} });
+const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+const isSafeKey = (key: string) => key !== "__proto__" && key !== "constructor" && key !== "prototype" && !(key in Object.prototype);
+
+function parseEnrollmentStore(value: unknown): EnrollmentStore {
+  if (!isPlainRecord(value) || value.version !== 1 || !isPlainRecord(value.projects) || !isPlainRecord(value.requests)) {
+    throw new Error("Unsupported repository enrollment store");
+  }
+  const projects: Record<string, StoredEnrollment> = {};
+  for (const [id, entry] of Object.entries(value.projects)) {
+    if (!isSafeKey(id)) throw new Error("Unsupported repository enrollment store");
+    if (
+      !isPlainRecord(entry)
+      || typeof entry.path !== "string"
+      || !isPlainRecord(entry.team)
+      || typeof entry.revision !== "number"
+      || !Number.isInteger(entry.revision)
+      || entry.revision < 0
+      || (entry.linear !== undefined && entry.linear !== null && (!isPlainRecord(entry.linear) || typeof entry.linear.teamId !== "string" || (entry.linear.projectId !== undefined && typeof entry.linear.projectId !== "string")))
+      || (entry.source !== undefined && !isPlainRecord(entry.source))
+    ) {
+      throw new Error("Unsupported repository enrollment store");
+    }
+    const stored: StoredEnrollment = {
+      path: entry.path,
+      team: entry.team as StoredEnrollment["team"],
+      revision: entry.revision,
+    };
+    if (Object.hasOwn(entry, "linear")) stored.linear = entry.linear as StoredEnrollment["linear"];
+    if (Object.hasOwn(entry, "teamwork")) stored.teamwork = entry.teamwork as StoredEnrollment["teamwork"];
+    if (Object.hasOwn(entry, "source")) stored.source = entry.source as StoredEnrollment["source"];
+    if (Object.hasOwn(entry, "autonomy")) stored.autonomy = entry.autonomy as StoredEnrollment["autonomy"];
+    projects[id] = stored;
+  }
+  const requests: Record<string, Receipt> = {};
+  for (const [requestId, receipt] of Object.entries(value.requests)) {
+    if (!isSafeKey(requestId)) throw new Error("Unsupported repository enrollment store");
+    if (
+      !isPlainRecord(receipt)
+      || typeof receipt.fingerprint !== "string"
+      || typeof receipt.projectId !== "string"
+      || typeof receipt.path !== "string"
+      || !isPlainRecord(receipt.response)
+      || (receipt.created !== undefined && receipt.created !== true)
+    ) {
+      throw new Error("Unsupported repository enrollment store");
+    }
+    const storedReceipt: Receipt = {
+      fingerprint: receipt.fingerprint,
+      projectId: receipt.projectId,
+      path: receipt.path,
+      response: receipt.response as unknown as RepoEnrollmentView,
+    };
+    if (receipt.created === true) storedReceipt.created = true;
+    requests[requestId] = storedReceipt;
+  }
+  return { version: 1, projects, requests };
+}
 const canonicalPath = (path: string) => realpathSync(resolve(path));
 const fingerprint = (value: RepoEnrollmentRequest) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
@@ -109,8 +167,7 @@ export class RepoEnrollmentService {
 
   constructor(private readonly config: Config, private readonly key: Buffer, private readonly options: Options = {}) {
     this.file = join(config.stateDir, "repo-enrollments.sealed");
-    this.store = existsSync(this.file) ? unseal<EnrollmentStore>(key, "repo-enrollments", readFileSync(this.file, "utf8")) : emptyStore();
-    if (this.store.version !== 1 || !this.store.projects || !this.store.requests) throw new Error("Unsupported repository enrollment store");
+    this.store = existsSync(this.file) ? unsealWith(key, "repo-enrollments", readFileSync(this.file, "utf8"), parseEnrollmentStore) : emptyStore();
     this.applyOverlays();
   }
 

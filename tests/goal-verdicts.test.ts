@@ -219,6 +219,25 @@ test("refresh withdraws a provisional reason when the newest cycle's verdict is 
   assert.equal(ownerStopped.reason, "The deadline passed.");
 });
 
+test("refresh restores a withdrawn provisional reason when the newest cycle's new verdict is a reviewed met", () => {
+  const newest = cycle(1, { assessment: { ...assessment(), progress: 1 } });
+  const subject = goal({ status: "ready-for-review", stopReason: "provisional-met", reason: PROVISIONAL_REASON, cycles: [newest] });
+  refreshCycleVerdict(subject, newest, team({ revision: 2 }));
+  assert.equal(subject.reason, PROVISIONAL_WITHDRAWN_REASON);
+
+  refreshCycleVerdict(subject, newest, team({ revision: 2, assessment: assessment({ revision: 2 }) }));
+
+  assert.equal(newest.assessment?.result, "met");
+  assert.equal(subject.status, "ready-for-review");
+  assert.equal(subject.stopReason, "provisional-met");
+  assert.equal(subject.reason, PROVISIONAL_REASON);
+
+  const unchanged = cycle(1, { assessment: { ...assessment(), progress: 1 } });
+  const notReviewed = goal({ status: "ready-for-review", stopReason: "provisional-met", reason: PROVISIONAL_WITHDRAWN_REASON, cycles: [unchanged] });
+  refreshCycleVerdict(notReviewed, unchanged, team({ revision: 2, assessment: assessment({ revision: 2, kind: "no-change" }) }));
+  assert.equal(notReviewed.reason, PROVISIONAL_WITHDRAWN_REASON, "Only a reviewed met restores the reason");
+});
+
 const FINISHED = Date.parse("2026-01-01T00:00:00.000Z");
 const inconclusive = assessment({ result: "inconclusive", counts: { met: 0, notMet: 0, inconclusive: 1, pendingOwner: 0 } });
 const detailOf = (reasons: (string | undefined)[], overrides: Record<string, unknown> = {}) => ({

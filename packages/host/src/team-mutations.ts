@@ -191,8 +191,6 @@ export class TeamMutations {
     });
   }
   async invalidatePermissionDecisions(stored: Stored, reason: string, fenceAgent = true): Promise<boolean> {
-    if (fenceAgent && !await this.host.fenceAgentDeliveries(stored.run.id))
-      this.host.event(stored, "An in-flight permission agent answer could not be conclusively fenced. Inspect the member session before acting.");
     const inFlight: TeamPermissionDecision[] = [];
     for (const decision of stored.run.permissionDecisions ?? []) if (["pending", "reviewing", "approved", "answering"].includes(decision.status)) {
       if (decision.status === "answering") { decision.status = "uncertain"; inFlight.push(decision); }
@@ -202,6 +200,8 @@ export class TeamMutations {
         decision.status === "uncertain" ? "Inspect the target session before any further action." : "No provider answer was sent; execution is unknown.");
     }
     if (inFlight.length) this.host.save(stored);
+    if (fenceAgent && !await this.host.fenceAgentDeliveries(stored.run.id))
+      this.host.event(stored, "An in-flight permission agent answer could not be conclusively fenced. Inspect the member session before acting.");
     let uncertain = false;
     for (const decision of inFlight) {
       let fence: "invalidated" | "uncertain" = "uncertain";

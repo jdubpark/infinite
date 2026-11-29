@@ -162,6 +162,77 @@ test("an unchanged inline session list is sent again once a minute, so a phone's
   } finally { feed.close(); t.mock.timers.reset(); }
 });
 
+test("live feed encodes each shared snapshot and cursor group once per tick and passes pre-encoded JSON", async t => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  let rev = 1, sessionsToJson = 0, sessionToJson = 0;
+  const source = {
+    sessions: async () => {
+      const current = rev;
+      return { sessions: [{ toJSON: () => { sessionsToJson++; return { rev: current }; } }] };
+    },
+    teams: () => ({}),
+    session: async () => {
+      const current = rev;
+      return { toJSON: () => { sessionToJson++; return { rev: current }; } };
+    },
+    events: async (_id: string, after: number) => ({ events: [{ seq: after + 1, rev }], cursor: after + 1, more: false }),
+  };
+  const feed = new LiveFeed(source, 750);
+  const first: { update: unknown; json: string }[] = [];
+  const second: { update: unknown; json: string }[] = [];
+  const third: { update: unknown; json: string }[] = [];
+  const fourth: { update: unknown; json: string }[] = [];
+  try {
+    feed.subscribe(["sessions", "session/shared"], 0, (update, json) => first.push({ update, json }));
+    feed.subscribe(["sessions", "session/shared"], 0, (update, json) => second.push({ update, json }));
+    feed.subscribe(["session/shared"], 0, (update, json) => third.push({ update, json }));
+    feed.subscribe(["session/shared"], 10, (update, json) => fourth.push({ update, json }));
+    await flush();
+    assert.equal(sessionsToJson, 1, "multiple listeners on sessions serialize once per tick");
+    assert.equal(sessionToJson, 2, "multiple listeners on session/shared serialize once per unique cursor group");
+    for (const rows of [first, second, third, fourth]) {
+      assert.ok(rows.length > 0);
+      for (const row of rows) assert.equal(row.json, JSON.stringify(row.update));
+    }
+    rev = 2;
+    sessionsToJson = 0;
+    sessionToJson = 0;
+    t.mock.timers.tick(750);
+    await flush();
+    assert.equal(sessionsToJson, 1);
+    assert.equal(sessionToJson, 2);
+    assert.equal(first.length, 4);
+    assert.equal(second.length, 4);
+    assert.equal(third.length, 2);
+    assert.equal(fourth.length, 2);
+    for (const rows of [first, second, third, fourth]) for (const row of rows) assert.equal(row.json, JSON.stringify(row.update));
+  } finally { feed.close(); t.mock.timers.reset(); }
+});
+
+test("oversized refetch payloads pass pre-encoded refetch JSON and stay latched on subsequent updates", async t => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  let payload = { sessions: [{ title: "x".repeat(MAX_EVENTS_EVENT_BYTES) }] };
+  const feed = new LiveFeed({
+    sessions: async () => payload,
+    teams: () => ({}), session: async () => ({}), events: async () => ({ events: [], cursor: 0, more: false }),
+  });
+  const sent: { update: unknown; json: string }[] = [];
+  const expectedJson = JSON.stringify({ topic: "refetch", data: { topic: "sessions" } });
+  try {
+    feed.subscribe(["sessions"], 0, (update, json) => sent.push({ update, json }));
+    await flush();
+    assert.equal(sent.length, 1);
+    assert.deepEqual(sent[0]!.update, { topic: "refetch", data: { topic: "sessions" } });
+    assert.equal(sent[0]!.json, expectedJson);
+    payload = { sessions: [{ title: "small" }] };
+    t.mock.timers.tick(750);
+    await flush();
+    assert.equal(sent.length, 2);
+    assert.deepEqual(sent[1]!.update, { topic: "refetch", data: { topic: "sessions" } });
+    assert.equal(sent[1]!.json, expectedJson);
+  } finally { feed.close(); t.mock.timers.reset(); }
+});
+
 const buffers = new WeakMap<ReadableStreamDefaultReader<Uint8Array>, string>();
 async function readSse(reader: ReadableStreamDefaultReader<Uint8Array>) {
   let text = buffers.get(reader) ?? "";

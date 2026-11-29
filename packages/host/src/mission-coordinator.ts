@@ -77,6 +77,8 @@ export function classifyContextReadError(error: unknown): string {
     message === "Journal sequence mismatch"
     || message === "Incomplete journal; recovery required"
     || message === "Unsupported vault version"
+    || message === "Invalid vault envelope"
+    || message === "Invalid journal event"
   ) {
     return "journal-integrity";
   }

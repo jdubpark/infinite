@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { MAX_EVENTS_EVENT_BYTES } from "@infinite/remote/protocol";
 
 export type LiveTopic = "sessions" | "teams" | `session/${string}`;
@@ -8,13 +9,33 @@ export interface LiveSource {
   session(id: string): Promise<unknown>;
   events(id: string, after: number): Promise<{ events: unknown[]; cursor: number; more: boolean }>;
 }
-type Listener = { topics: Set<LiveTopic>; cursors: Map<string, number>; values: Map<string, string>; sentAt: Map<LiveTopic, number>; refetch: Map<LiveTopic, number>; emit(update: LiveUpdate): void };
+type EncodedUpdate = { update: LiveUpdate; json: string; bytes: number; digest: string };
+type RefetchUpdate = { update: LiveUpdate; json: string };
+type Listener = { topics: Set<LiveTopic>; cursors: Map<string, number>; digests: Map<LiveTopic, string>; sentAt: Map<LiveTopic, number>; refetch: Map<LiveTopic, number>; emit(update: LiveUpdate, json: string): void };
 type EventPage = { events: unknown[]; cursor: number; more: boolean };
 type EventRead = { topic: `session/${string}`; id: string; after: number };
 
 const MAX_EVENT_READS_PER_TICK = 32;
 const MAX_EVENT_READ_CONCURRENCY = 4;
 const UNCHANGED_SESSIONS_RESEND_MS = 60_000;
+const refetchCache = new Map<LiveTopic, RefetchUpdate>();
+
+function encodeUpdate(topic: LiveTopic, data: unknown): EncodedUpdate | undefined {
+  if (data === undefined) return undefined;
+  const update: LiveUpdate = { topic, data }, json = JSON.stringify(update), bytes = Buffer.byteLength(json);
+  return { update, json, bytes, digest: createHash("sha256").update(json).digest("base64") };
+}
+
+function encodeRefetch(topic: LiveTopic): RefetchUpdate {
+  let cached = refetchCache.get(topic);
+  if (!cached) {
+    const update: LiveUpdate = { topic: "refetch", data: { topic } };
+    cached = { update, json: JSON.stringify(update) };
+    if (refetchCache.size >= 1024) refetchCache.clear();
+    refetchCache.set(topic, cached);
+  }
+  return cached;
+}
 
 export class LiveFeed {
   private listeners = new Set<Listener>();
@@ -26,8 +47,8 @@ export class LiveFeed {
     if (!Number.isFinite(intervalMs) || intervalMs < 100 || intervalMs > 5000) throw new Error("Invalid live feed interval");
   }
 
-  subscribe(topics: LiveTopic[], after: number, emit: (update: LiveUpdate) => void): () => void {
-    const listener: Listener = { topics: new Set(topics), cursors: new Map(), values: new Map(), sentAt: new Map(), refetch: new Map(), emit };
+  subscribe(topics: LiveTopic[], after: number, emit: (update: LiveUpdate, json: string) => void): () => void {
+    const listener: Listener = { topics: new Set(topics), cursors: new Map(), digests: new Map(), sentAt: new Map(), refetch: new Map(), emit };
     for (const topic of topics) if (topic.startsWith("session/")) listener.cursors.set(topic, after);
     this.listeners.add(listener);
     if (!this.timer) this.timer = setInterval(() => { void this.tick(); }, this.intervalMs);
@@ -85,29 +106,32 @@ export class LiveFeed {
           } catch {}
         }
       }));
+      const encodedTopics = new Map<LiveTopic, EncodedUpdate>(), encodedPages = new Map<string, EncodedUpdate>();
       for (const listener of this.listeners) for (const topic of listener.topics) {
         if (!snapshots.has(topic)) continue;
-        let data = snapshots.get(topic);
+        let encoded: EncodedUpdate | undefined;
         if (topic.startsWith("session/")) {
-          const sessionTopic = topic as `session/${string}`;
-          const after = listener.cursors.get(sessionTopic) ?? 0, page = eventPages.get(sessionTopic)?.get(after);
+          const sessionTopic = topic as `session/${string}`, after = listener.cursors.get(sessionTopic) ?? 0, page = eventPages.get(sessionTopic)?.get(after);
           if (!page) continue;
-          data = { state: data, events: { ...page, events: page.events.filter(event => Number((event as { seq?: unknown }).seq) > after) } };
+          const key = `${sessionTopic}:${after}`;
+          encoded = encodedPages.get(key) ?? encodeUpdate(sessionTopic, { state: snapshots.get(sessionTopic), events: { ...page, events: page.events.filter(event => Number((event as { seq?: unknown }).seq) > after) } });
+          if (encoded && !encodedPages.has(key)) encodedPages.set(key, encoded);
           listener.cursors.set(topic, Math.max(after, page.cursor));
+        } else {
+          encoded = encodedTopics.get(topic) ?? encodeUpdate(topic, snapshots.get(topic));
+          if (encoded && !encodedTopics.has(topic)) encodedTopics.set(topic, encoded);
         }
-        const serialized = JSON.stringify(data);
+        if (!encoded) continue;
         const lastRefetch = listener.refetch.get(topic);
         const held = lastRefetch === undefined
           ? topic !== "sessions" || Date.now() - (listener.sentAt.get(topic) ?? 0) < UNCHANGED_SESSIONS_RESEND_MS
           : Date.now() - lastRefetch < 15000;
-        if (listener.values.get(topic) === serialized && held) continue;
-        listener.values.set(topic, serialized);
+        if (listener.digests.get(topic) === encoded.digest && held) continue;
+        listener.digests.set(topic, encoded.digest);
         listener.sentAt.set(topic, Date.now());
-        const update = { topic, data };
-        const eventBytes = Buffer.byteLength(JSON.stringify(update));
-        if (eventBytes > MAX_EVENTS_EVENT_BYTES || lastRefetch !== undefined) listener.refetch.set(topic, Date.now());
-        const outgoing = listener.refetch.has(topic) ? { topic: "refetch" as const, data: { topic } } : update;
-        try { listener.emit(outgoing); } catch {}
+        if (encoded.bytes > MAX_EVENTS_EVENT_BYTES || lastRefetch !== undefined) listener.refetch.set(topic, Date.now());
+        const outgoing = listener.refetch.has(topic) ? encodeRefetch(topic) : encoded;
+        try { listener.emit(outgoing.update, outgoing.json); } catch {}
       }
     } finally { this.ticking = false; }
   }

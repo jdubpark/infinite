@@ -5,7 +5,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { initialAttention } from "@infinite/attention";
+import { initialAttention, type Prompt } from "@infinite/attention";
 import { createRemoteClient, RemoteError } from "@infinite/remote";
 import { hashToken } from "../packages/host/src/config.js";
 import { TeamStopRefused, type Manager } from "../packages/host/src/manager.js";
@@ -13,6 +13,7 @@ import { MissionService, type ProjectGroupLookup } from "../packages/host/src/mi
 import { connectRemoteAccess } from "../packages/host/src/remote-access.js";
 import { STOP_REFUSED_REASON } from "../packages/host/src/stall-recovery.js";
 import { TeamService } from "../packages/host/src/teams.js";
+import { permissionEvidenceHash } from "../packages/host/src/team-permissions.js";
 import type { TeamMember, TeamRun, TeamTask } from "../packages/host/src/team-types.js";
 import type { Config } from "../packages/host/src/types.js";
 import { schedulerFixture } from "./fixtures/team-scheduler.js";
@@ -478,4 +479,80 @@ test("non-control TeamStopRefused respects retry backoff across ticks while pres
     await teams?.close();
     f.close();
   }
+});
+
+test("block persists retired permission decisions synchronously before awaiting agent delivery fencing", async t => {
+  const f = schedulerFixture();
+  t.after(() => f.close());
+  const now = Date.parse("2026-11-27T12:00:00.000Z");
+  const target = f.run.members[0]!;
+  target.role = "implementer";
+  target.status = "running";
+  target.startedAt = new Date(now).toISOString();
+  const prompt: Prompt = {
+    id: 9,
+    kind: "permission",
+    source: "screen",
+    title: "Run checks?",
+    detail: "$ npm test",
+    options: [
+      { index: 0, label: "Yes, once", role: "accept" },
+      { index: 1, label: "No", role: "reject" },
+    ],
+    acceptsText: false,
+    hash: "prompt-hash-9",
+  };
+  f.run.status = "implementing";
+  f.run.headCommit = f.run.baseCommit;
+  f.run.permissions = { mode: "coordinator", scope: "Routine tests", maxDecisions: 5 };
+  f.run.permissionDecisions = [{
+    id: randomUUID(),
+    revision: 1,
+    policyHash: "p",
+    targetMemberId: target.memberId,
+    targetSessionId: target.sessionId,
+    targetCwd: f.run.workspace,
+    promptId: prompt.id,
+    promptHash: prompt.hash!,
+    evidenceHash: permissionEvidenceHash(prompt),
+    prompt,
+    option: 0,
+    expiresAt: new Date(now + 60_000).toISOString(),
+    answerRequestId: randomUUID(),
+    status: "approved",
+  }];
+  f.writeTeam();
+
+  const teams = new TeamService(f.config, f.key, f.manager as unknown as Manager, (_project, start) => start(), undefined, undefined, { now: () => now });
+  t.after(() => teams.close());
+  const internal = teams as unknown as {
+    records: Map<string, { run: TeamRun }>;
+    block(stored: { run: TeamRun }, error: unknown): void;
+    permissions: { fenceAgentDeliveries(runId: string): Promise<boolean> };
+  };
+  const stored = internal.records.get(f.run.id)!;
+
+  let fenceStarted = false;
+  let resolveFence!: (fenced: boolean) => void;
+  internal.permissions.fenceAgentDeliveries = () => {
+    fenceStarted = true;
+    return new Promise<boolean>(resolve => {
+      resolveFence = resolve;
+    });
+  };
+
+  internal.block(stored, new Error("blocked while fencing"));
+  assert.equal(fenceStarted, true);
+
+  const sealedBeforeFence = f.readRecord<{ run: TeamRun }>("team", f.run.id);
+  assert.equal(sealedBeforeFence.run.status, "blocked");
+  assert.equal(sealedBeforeFence.run.permissionDecisions?.[0]?.status, "stale");
+
+  resolveFence(true);
+  await Promise.resolve();
+  await teams.idle();
+
+  const sealedAfterFence = f.readRecord<{ run: TeamRun }>("team", f.run.id);
+  assert.equal(sealedAfterFence.run.status, "blocked");
+  assert.equal(sealedAfterFence.run.permissionDecisions?.[0]?.status, "stale");
 });

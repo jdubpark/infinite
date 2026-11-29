@@ -219,9 +219,11 @@ test("refresh withdraws a provisional reason when the newest cycle's verdict is 
   assert.equal(ownerStopped.reason, "The deadline passed.");
 });
 
-test("refresh restores a withdrawn provisional reason when the newest cycle's new verdict is a reviewed met", () => {
+test("a withdrawn provisional reason returns only when the newest cycle's verdict is a reviewed met again", () => {
+  const stopped = (reason: string, cycles: GoalCycle[]) => goal({ status: "ready-for-review", stopReason: "provisional-met", reason, cycles });
+  const reverted = assessment({ result: "not-met", counts: { met: 0, notMet: 1, inconclusive: 0, pendingOwner: 0 }, criteria: [{ id: "c0", state: "not-met" }] });
   const newest = cycle(1, { assessment: { ...assessment(), progress: 1 } });
-  const subject = goal({ status: "ready-for-review", stopReason: "provisional-met", reason: PROVISIONAL_REASON, cycles: [newest] });
+  const subject = stopped(PROVISIONAL_REASON, [newest]);
   refreshCycleVerdict(subject, newest, team({ revision: 2 }));
   assert.equal(subject.reason, PROVISIONAL_WITHDRAWN_REASON);
 
@@ -232,10 +234,22 @@ test("refresh restores a withdrawn provisional reason when the newest cycle's ne
   assert.equal(subject.stopReason, "provisional-met");
   assert.equal(subject.reason, PROVISIONAL_REASON);
 
+  const held = cycle(1, { assessment: { ...assessment(), progress: 1 } });
+  const late = stopped(PROVISIONAL_REASON, [held]);
+  assert.equal(applyLateVerdict(late, held, team({ assessment: reverted })), true);
+  assert.equal(late.reason, PROVISIONAL_WITHDRAWN_REASON);
+  assert.equal(applyLateVerdict(late, held, team({ assessment: assessment() })), true);
+  assert.equal(late.reason, PROVISIONAL_REASON, "A late receipt that is met again restores the reason");
+
+  const older = cycle(1, { assessment: { ...reverted, progress: 0 } });
+  const elsewhere = stopped(PROVISIONAL_WITHDRAWN_REASON, [older, cycle(2, { teamId: "team-2", assessment: { ...reverted, progress: 0 } })]);
+  assert.equal(applyLateVerdict(elsewhere, older, team({ assessment: assessment() })), true);
+  assert.equal(elsewhere.reason, PROVISIONAL_WITHDRAWN_REASON, "A historical cycle does not change the goal's reason");
+
   const unchanged = cycle(1, { assessment: { ...assessment(), progress: 1 } });
-  const notReviewed = goal({ status: "ready-for-review", stopReason: "provisional-met", reason: PROVISIONAL_WITHDRAWN_REASON, cycles: [unchanged] });
+  const notReviewed = stopped(PROVISIONAL_REASON, [unchanged]);
   refreshCycleVerdict(notReviewed, unchanged, team({ revision: 2, assessment: assessment({ revision: 2, kind: "no-change" }) }));
-  assert.equal(notReviewed.reason, PROVISIONAL_WITHDRAWN_REASON, "Only a reviewed met restores the reason");
+  assert.equal(notReviewed.reason, PROVISIONAL_WITHDRAWN_REASON, "Only a reviewed met keeps the reason");
 });
 
 const FINISHED = Date.parse("2026-01-01T00:00:00.000Z");

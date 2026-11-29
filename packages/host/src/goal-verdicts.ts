@@ -55,19 +55,22 @@ export function applyLateVerdict(goal: ProductGoal, cycle: GoalCycle, team: Pick
   const late = lateVerdict(goal, cycle, team);
   if (late === undefined) return false;
   Object.assign(cycle, late);
-  withdrawProvisional(goal, cycle);
+  syncProvisionalReason(goal, cycle);
   return true;
 }
 
-export function withdrawProvisional(goal: ProductGoal, cycle: GoalCycle): void {
-  if (cycle.assessment?.result === "met" || goal.cycles.at(-1) !== cycle) return;
-  if (goal.status === "ready-for-review" && goal.stopReason === "provisional-met" && goal.reason === PROVISIONAL_REASON) goal.reason = PROVISIONAL_WITHDRAWN_REASON;
+function syncProvisionalReason(goal: ProductGoal, cycle: GoalCycle): void {
+  if (goal.cycles.at(-1) !== cycle || goal.status !== "ready-for-review" || goal.stopReason !== "provisional-met") return;
+  if (goal.reason !== PROVISIONAL_REASON && goal.reason !== PROVISIONAL_WITHDRAWN_REASON) return;
+  const assessment = cycle.assessment;
+  if (assessment?.result !== "met") goal.reason = PROVISIONAL_WITHDRAWN_REASON;
+  else if (assessment.kind === "reviewed") goal.reason = PROVISIONAL_REASON;
 }
 
 export function refreshCycleVerdict(goal: ProductGoal, cycle: GoalCycle, team: Pick<TeamView, "revision" | "assessment">): boolean {
   const late = lateVerdict(goal, cycle, team) !== undefined;
   Object.assign(cycle, cycleVerdict(goal, cycle, team));
-  withdrawProvisional(goal, cycle);
+  syncProvisionalReason(goal, cycle);
   return late;
 }
 

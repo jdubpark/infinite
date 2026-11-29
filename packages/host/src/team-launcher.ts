@@ -1,0 +1,438 @@
+import { randomUUID } from "node:crypto";
+import type { WorkerState } from "./types.js";
+import { TeamStopRefused, type Manager } from "./manager.js";
+import type { WorkerError } from "./ipc.js";
+import { PROVIDER_NAMES, recoveryTurnEnd, type AttentionState, type SignalData } from "@infinite/attention";
+import { activeStageForRole, clearStopRefusedReason, STOP_REFUSED_REASON, type LivePromptRef, type StallRecoveryDecision, type StopRefusalBackoff } from "./stall-recovery.js";
+import { SESSION_SLOT_REASON } from "./team-wait-reasons.js";
+import { autoPinned, decisionAnswerLabel, hostProfilesFor, recordedTeamReportEnvelopeSchema, resolveLimitFallback, switchFallback, type TeamCommand, type TeamMember, type TeamModelProfile, type TeamPermissionRecoveryView, type TeamRun, type TeamScout, type TeamTask } from "./team-types.js";
+import { memberConfiguration, type MemberConfiguration } from "./config-identity.js";
+import { appendBuiltPrompt, appendStoredMemberPrompt, attachMemberScratchPrompt, builtPromptForMember, commitMemberPromptStore, deliveryPromptStale, getMemberPromptSections, pullRequestBranch, refreshBuiltPrompt, refreshMemberPromptForLaunch, setMemberPromptSections, setStoredMemberPrompt, takeMemberPromptStore, TEAM_PROMPT_LIMIT_BYTES, teamContext, teamDeliveryBranch, teamPromptSpec, type BuiltPrompt, type TeamPromptSection } from "./team-prompts.js";
+import { memberCodeModeExpected } from "./launch.js";
+import { workLaunch } from "./fuse/rules.js";
+import type { FuseAdmission, FuseCheck, FuseGate } from "./fuse/types.js";
+import { canonicalJson } from "./evidence/crypto.js";
+import { entryToolsFor } from "./entry-roles.js";
+import type { RoutingRecorder } from "./routing-recorder.js";
+import { assertTaskProfiles, fallbackProfile, routingComponent } from "./routing-rules.js";
+import type { EntryIngestQueue } from "./team-entry-ingest.js";
+import { appendRunEvent as runEvent, profileIdentity, type MemberStopDetail, type MemberStopReason, type ReplacementCause } from "./run-events.js";
+import { switchesMember, type LimitObservation, type ProviderLimits } from "./provider-limits.js";
+import type { LinearService } from "./linear.js";
+import { projectGithubRepository, sessionGithubScope } from "./github-grants.js";
+import type { RepositoryGraphResult } from "./repository-graphs.js";
+import { TeamError, assertMemberReadOnly, assertMemberScope, prepareMemberScratch, prepareMemberWorkspace, teamOperationCommand, writeTeamContext, type CommandResult } from "./team-workspace.js";
+import { LaunchHeldError } from "./host-load.js";
+import { assignment, digest, permissionCoordinatorDecision, timestamp, type TeamKernel } from "./team-kernel.js";
+import { applyLaunchHoldReason, commitProviderLimitSwitch, evaluateLaunchAdmission, evaluateLaunchAdmissionAsync, isDeferredWorkerMember, limitFallbackEligibility, resolveLaunchHoldReason, retargetForFallback } from "./team-diagnostics.js";
+import type { TeamReviewFeedback } from "./team-review-feedback.js";
+import type { TeamIntent } from "./team-intent.js";
+import { objectivePromptOf } from "./team-register.js";
+import type { TeamReplay } from "./team-replay.js";
+import { capacityCeiling } from "./team-planning.js";
+import { automaticMergeReviewReason } from "./delivery-review.js";
+import type { TeamVerdicts } from "./team-verdicts.js";
+import type { StartInProject, Stored, TeamServiceOptions } from "./teams.js";
+
+export type LimitSwitch = LimitObservation & { at: string; seq: number };
+export const holdsWorkerSlot = (member: TeamMember, revision: number) => member.revision === revision &&
+  (member.role === "scout" || member.role === "implementer") &&
+  (!isDeferredWorkerMember(member) && ["queued", "running", "unavailable"].includes(member.status) || member.status === "reported" && !member.exitConfirmedAt);
+export const clock = (iso: string) => `${iso.slice(11, 16)} UTC`;
+const configuredData = (data: MemberConfiguration) => ({
+  configId: data.configId, provider: data.provider,
+  ...(data.model == null ? {} : { model: data.model }), ...(data.effort == null ? {} : { effort: data.effort }),
+  promptVersion: data.promptVersion, guidance: data.guidance, knowledge: data.knowledge, routing: data.routing, shape: data.shape,
+});
+
+export type LauncherHost = Pick<TeamKernel, "records" | "manager" | "config" | "save" | "event" | "operation" | "assertRunPath" | "assertBudget" | "block"> & {
+  readonly options: TeamServiceOptions | undefined;
+  readonly limits: Pick<ProviderLimits, "active" | "limited" | "history" | "observe">;
+  readonly linear: Pick<LinearService, "updateTeam"> | undefined;
+  readonly fuse: Pick<FuseGate, "check" | "admit" | "release"> | undefined;
+  readonly router: Pick<RoutingRecorder, "applyStart" | "routeScout" | "recordStart"> | undefined;
+  readonly replays: Pick<TeamReplay, "end" | "setupFor" | "launchBlocked" | "judgeContext" | "trusted" | "header">;
+  readonly intentChecks: Pick<TeamIntent, "screen" | "failed" | "context">;
+  readonly verdicts: Pick<TeamVerdicts, "screen" | "failed" | "context">;
+  readonly reviewFeedback: Pick<TeamReviewFeedback, "ensureLegacyPullRequestBranch">;
+  readonly entryQueue: Pick<EntryIngestQueue, "add">;
+  readonly startInProject: StartInProject;
+  readonly stopBackoff: Pick<StopRefusalBackoff, "clear" | "record">;
+  assertDelivery(stored: Stored): void;
+  currentDate(): Date;
+  emitWith(stored: Stored, kind: string, keyParts: readonly (string | number)[], ids: { memberId?: string; taskId?: string; revision?: number }, build: () => Record<string, unknown>): void;
+  enrich(stored: Stored, read: (signal: AbortSignal) => Promise<(() => void) | undefined>): void;
+  evalStall(stored: Stored, member: TeamMember, attentionState: AttentionState, journalDrained: boolean, phase: "detect" | "replace", activePrompt?: LivePromptRef | null, controlHeld?: boolean, stopBackoffActive?: boolean): StallRecoveryDecision;
+  fuseWait(stored: Stored, result: FuseCheck | FuseAdmission): boolean;
+  hasLaunch(member: TeamMember): boolean;
+  linkReplacement(stored: Stored, next: TeamMember, previous: TeamMember, cause: ReplacementCause): void;
+  memberStopped(stored: Stored, member: TeamMember, reason: MemberStopReason, detail?: MemberStopDetail): void;
+  noteLeftover(stored: Stored, result: CommandResult): Promise<void>;
+  permissionRecoveryHistory(run: TeamRun): TeamPermissionRecoveryView[];
+  prefixFor(run: TeamRun): TeamCommand | undefined;
+  publicationGate(stored: Stored, role: TeamMember["role"]): boolean;
+  publishHeadsEnabled(): boolean;
+  stallWindowFor(member: TeamMember): number;
+  stopped(member: TeamMember): Promise<WorkerState | undefined>;
+};
+
+export class TeamLauncher {
+  constructor(private readonly host: LauncherHost) {}
+  holdAutomaticMerge(stored: Stored, queued?: TeamMember): boolean {
+    const { run } = stored;
+    if (run.delivery?.mode !== "merge") return false;
+    const reason = automaticMergeReviewReason({ run: { headCommit: run.headCommit, revision: run.revision, round: run.round, review: run.review, checkHead: stored.checkHead },
+      lineage: stored.deliveryReviewLineage, approval: stored.deliveryReviewApproval, members: run.members });
+    if (!reason) return false;
+    if (stored.deliveryAttempt) throw new TeamError(409, "delivery-reconciliation-required", "An earlier delivery attempt requires reconciliation before any new merge attempt.");
+    if (queued) { queued.status = "stopped"; queued.stoppedReason = reason; }
+    run.status = "ready-for-review"; run.reason = reason;
+    if (run.recovery) run.recovery.status = "complete";
+    this.host.event(stored, "Ready for human review. Automatic merge requires an exact-head approval from a known model family independent of every contributing family.");
+    this.host.save(stored); return true;
+  }
+  memberProfile(run: TeamRun, role: TeamMember["role"], task?: TeamTask | TeamScout): TeamModelProfile | undefined {
+    if (!run.lineup) return undefined;
+    if (role === "permission-coordinator") return this.reviewerProfile(run);
+    if (role === "project-manager" || role === "delivery") return run.lineup.coordinator;
+    if (role === "integrator" || role === "reviewer") return run.lineup[role];
+    if (!task) throw new TeamError(409, "invalid-agent-profile", "An implementer requires an assigned task and allowed model profile.");
+    assertTaskProfiles(run, [task], role === "scout" ? "scouts" : "plan");
+    return role === "implementer" && autoPinned(run) ? fallbackProfile(run, task) : run.lineup.implementers.find(profile => profile.id === task.agentProfileId) ?? fallbackProfile(run, task);
+  }
+  reviewerProfile(run: TeamRun): TeamModelProfile | undefined {
+    return run.lineup?.permissionReviewer ?? run.lineup?.coordinator;
+  }
+  newMember(run: TeamRun, role: TeamMember["role"], cwd: string, baseCommit: string, taskId?: string, promptInput?: string | BuiltPrompt, pinnedProfile?: TeamModelProfile, planMemberId?: string): TeamMember {
+    this.host.assertBudget(run, true);
+    const memberId = randomUUID();
+    const task = role === "scout" ? run.discovery?.tasks.find(task => task.id === taskId) : run.tasks.find(task => task.id === taskId);
+    let selected = pinnedProfile ?? this.memberProfile(run, role, task);
+    const now = this.host.currentDate(), targetProvider = selected?.provider ?? run.provider;
+    const limit = this.host.limits.active(now).find(item => item.provider === targetProvider);
+    const fallback = !run.replay && selected && limit && run.lineup ? resolveLimitFallback(run.lineup, selected.id, this.host.limits.limited(now), limitFallbackEligibility(run, role, planMemberId)) : undefined;
+    let carried: BuiltPrompt | undefined = typeof promptInput === "string" ? { prompt: promptInput } : promptInput;
+    const retargetedRaw = fallback && carried !== undefined ? retargetForFallback(run, role, carried, selected?.id, fallback) : undefined;
+    const retargeted = retargetedRaw !== undefined && Buffer.byteLength(retargetedRaw.prompt, "utf8") <= TEAM_PROMPT_LIMIT_BYTES ? retargetedRaw : undefined;
+    const switched = Boolean(selected && limit && fallback && (carried === undefined || retargeted !== undefined));
+    if (switched) {
+      runEvent(run, `${selected!.label} launched on ${fallback!.label}: ${PROVIDER_NAMES[limit!.provider]} is limited until ${clock(limit!.expiresAt)}`);
+      carried = retargeted; selected = fallback;
+    }
+    const modelProfile = selected ? structuredClone(selected) : undefined;
+    const provider = modelProfile?.provider ?? run.provider;
+    const configuredProject = this.host.config.projects.find(project => project.id === run.projectId)?.team;
+    const permissionRecoveryHistory = this.host.permissionRecoveryHistory(run);
+    let built = carried === undefined ? teamPromptSpec(run, role, task, undefined, provider, modelProfile, configuredProject, permissionRecoveryHistory, this.host.publishHeadsEnabled()) : refreshBuiltPrompt(carried, { provider, profile: modelProfile, role, entryTools: entryToolsFor(run, role) });
+    if (role !== "permission-coordinator" && Buffer.byteLength(built.prompt) > 80 * 1024)
+      built = teamPromptSpec(run, role, task, carried?.prompt, provider, modelProfile, configuredProject, permissionRecoveryHistory, this.host.publishHeadsEnabled());
+    if (Buffer.byteLength(built.prompt) > 80 * 1024) throw new TeamError(409, "team-prompt-too-large", "The accumulated team requirements exceed the prompt limit. Start a new team with consolidated requirements.");
+    setMemberPromptSections(this.host.records.get(run.id), memberId, built.promptSections, built.prompt);
+    return { runId: run.id, memberId, revision: run.revision, role, ...(role === "project-manager" && !run.establishChecks && !run.verification ? { verificationRefused: true as const } : {}), ...(entryToolsFor(run, role) ? { entryTools: true as const } : {}), ...(hostProfilesFor(run, role, modelProfile?.id) ? { hostProfiles: true as const } : {}), provider, ...(modelProfile ? { modelProfile } : {}), ...(taskId ? { taskId } : {}), ...(limit && !switched ? { pendingLimit: true } : {}), sessionId: randomUUID(), title: `${role}: ${taskId ?? run.title}`.slice(0, 100), status: "queued", cwd, baseCommit, prompt: built.prompt, ...(carried?.prompt ? { contextFeedback: carried.prompt } : {}), cursor: 0, stopRequestId: randomUUID() };
+  }
+  readMemberJournal(stored: Stored, member: TeamMember, exited = false, singlePage = false) {
+    const run = stored.run;
+    let page: ReturnType<Manager["events"]>, limit: LimitSwitch | undefined;
+    do {
+      page = this.host.manager.events(member.sessionId, member.cursor, 200, new Set(["team-report", "signal"]));
+      member.cursor = page.cursor;
+      for (const event of page.events) {
+        if (event.type === "signal") {
+          const data = event.data;
+          if (switchesMember(data)) { if (!limit || (limit.confidence !== "corroborated" && data.confidence === "corroborated")) limit = { ...data, at: event.at, seq: event.seq }; }
+          else if (recoveryTurnEnd(data as unknown as SignalData) || (data.kind === "notice" && data.type === "quota_auto_resume_fired")) limit = undefined;
+          continue;
+        }
+        const parsed = recordedTeamReportEnvelopeSchema.safeParse(event.data);
+        if (!parsed.success) continue;
+        const envelope = parsed.data;
+        if (envelope.runId !== run.id || envelope.memberId !== member.memberId || envelope.revision !== member.revision) continue;
+        member.report = member.role === "intent-checker" ? this.host.intentChecks.screen(stored, member, envelope.report) : member.role === "evaluator" ? this.host.verdicts.screen(stored, member, envelope.report) : envelope.report; member.status = "reported"; member.reportedAt = timestamp(); member.stalledAt = undefined; member.spinnerOnlySince = undefined;
+        if (member.stoppedReason?.startsWith("No activity for ")) member.stoppedReason = undefined;
+        if (member.role !== "permission-coordinator") this.host.emitWith(stored, "member.reported", [member.memberId],
+          { memberId: member.memberId, taskId: member.taskId, revision: member.revision }, () => ({ role: member.role, reportKind: envelope.report.kind }));
+        break;
+      }
+    } while (!singlePage && !member.report && (exited || limit) && page.more);
+    return { page, limit };
+  }
+  async replaceStalledMember(stored: Stored, member: TeamMember, attentionState: AttentionState = "working", activePrompt?: LivePromptRef | null) {
+    if (stored.run.replay) return void this.host.replays.end(stored, "stalled");
+    const run = stored.run, minutes = this.host.stallWindowFor(member) / 60000;
+    const pre = this.host.evalStall(stored, member, attentionState, true, "detect", activePrompt);
+    if (pre.action === "suppress-duplicate") { member.status = "stopped"; this.host.save(stored); return; }
+    if (pre.action !== "initiate-stop") return;
+    const earlierStop = Boolean(member.stalledAt);
+    member.stalledAt ??= timestamp();
+    member.stoppedReason ??= `No activity for ${minutes} minutes`;
+    this.host.save(stored);
+    let exited;
+    try { exited = await this.host.stopped(member); if (!exited) { this.host.save(stored); return; } this.host.stopBackoff.clear(member.memberId); clearStopRefusedReason(run, member); }
+    catch (error) {
+      const refused = error instanceof TeamStopRefused || error instanceof Error && ["control-busy", "control-lost"].includes((error as WorkerError).code ?? "");
+      if (refused && !earlierStop) { member.stalledAt = undefined; if (member.stoppedReason?.startsWith("No activity for ")) member.stoppedReason = undefined; this.host.stopBackoff.record(member.memberId, this.host.currentDate().getTime()); }
+      member.status = "unavailable"; run.reason = STOP_REFUSED_REASON; this.host.save(stored); return;
+    }
+    const { page, limit } = this.readMemberJournal(stored, member, true);
+    if (member.report) { this.host.save(stored); return; }
+    if (page.more || member.cursor < exited.seq) { member.status = "unavailable"; this.host.save(stored); return; }
+    if (limit) { member.stalledAt = undefined; if (member.stoppedReason?.startsWith("No activity for ")) member.stoppedReason = undefined; await this.switchLimitedMember(stored, member, limit); return; }
+    this.host.memberStopped(stored, member, "stall");
+    if (this.host.intentChecks.failed(stored, member) || this.host.verdicts.failed(stored, member)) return;
+    const decision = this.host.evalStall(stored, member, attentionState, true, "replace", activePrompt);
+    if (decision.action === "block") { if (decision.code === "goal-deadline" && (run.goal || run.handoff)) run.stopReason = "deadline"; if (decision.code === "team-attempt-limit" && (run.goal || run.handoff)) run.stopReason = "member-limit"; return this.host.block(stored, new TeamError(409, decision.code, decision.message)); }
+    if (decision.action !== "replace") { if (decision.action !== "wait") this.host.save(stored); return; }
+    const task = member.role === "implementer" ? run.tasks.find(item => item.id === member.taskId && item.memberId === member.memberId) : undefined;
+    const scout = member.role === "scout" ? run.discovery?.tasks.find(item => item.id === member.taskId && item.memberId === member.memberId) : undefined;
+    const prefix = this.host.config.teams?.commandPrefix, editing = decision.editing, note = `The previous ${member.role} stalled with no activity for ${minutes} minutes before reporting. Its workspace was preserved. ${editing ? "Its partial edits are present in this working copy and have passed the host's path-scope check. Inspect them before continuing." : "Its working copy was checked unchanged; complete the same assignment."}`;
+    this.host.operation(stored, "result", signal => editing ? assertMemberScope(member.cwd, member.baseCommit, task ? task.paths : run.goal?.allowedPaths, prefix, signal) : assertMemberReadOnly(member.cwd, member.baseCommit, prefix, signal), () => {
+      if (run.members.some(item => item !== member && item.stalledSourceMemberId === member.memberId)) return;
+      const next = this.newMember(run, member.role, member.cwd, member.baseCommit, member.taskId, appendBuiltPrompt(builtPromptForMember(stored, member), note), member.modelProfile);
+      next.stalledSourceMemberId = member.memberId; next.contextFeedback = [member.contextFeedback ?? member.prompt, note].filter(Boolean).join("\n\n");
+      if (task) { task.memberId = next.memberId; task.status = "running"; }
+      if (scout) scout.memberId = next.memberId;
+      run.members.push(next); this.host.linkReplacement(stored, next, member, "stall");
+      this.host.event(stored, `${member.title} stalled with no activity for ${minutes} minutes; its workspace was preserved and a replacement continues the assignment.`);
+    });
+  }
+  async switchLimitedMember(stored: Stored, member: TeamMember, limit: LimitSwitch) {
+    if (stored.run.replay) return void this.host.replays.end(stored, "void-limit", limit.resetsAt);
+    const run = stored.run, provider = member.provider ?? run.provider, name = PROVIDER_NAMES[provider];
+    const kind = limit.limit === "credits" ? "credit limit" : "usage limit", resets = limit.resetsAt ? clock(limit.resetsAt) : undefined;
+    if (limit.confidence === "corroborated") this.host.limits.observe({ provider, limit: limit.limit, detectedAt: limit.at, ...(limit.resetsAt ? { resetsAt: limit.resetsAt } : {}), sessionId: member.sessionId, runId: run.id, confidence: "corroborated" });
+    try { if (!await this.host.stopped(member)) { member.cursor = limit.seq - 1; this.host.save(stored); return; } this.host.stopBackoff.clear(member.memberId); clearStopRefusedReason(run, member); }
+    catch { member.cursor = limit.seq - 1; member.status = "unavailable"; run.reason = STOP_REFUSED_REASON; this.host.save(stored); return; }
+    member.stoppedReason = `${name} ${kind}${resets ? `, resets ${resets}` : ""}`;
+    if (member.role === "permission-coordinator") {
+      const decision = permissionCoordinatorDecision(run, member);
+      if (decision && ["pending", "reviewing"].includes(decision.status)) {
+        decision.status = "escalated";
+        decision.reason = "The permission reviewer reached a provider limit; the request remains with the user.";
+      }
+      member.status = "waiting";
+      member.report = undefined;
+      this.host.event(stored, "The permission reviewer reached a provider limit; the request remains with the user.");
+      this.host.save(stored);
+      return;
+    }
+    this.host.memberStopped(stored, member, "limit");
+    if (this.host.intentChecks.failed(stored, member) || this.host.verdicts.failed(stored, member)) return;
+    if (member.role === "delivery" && stored.deliveryAttempt) {
+      this.host.block(stored, new TeamError(409, "delivery-reconciliation-required", "The delivery provider stopped at a limit. Inspect the remote branch and PR before replacing a possibly completed publication.")); return;
+    }
+    const from = member.modelProfile, selected = from && run.lineup ? switchFallback(run.lineup, from.id, provider, this.host.limits.limited(this.host.currentDate()), limitFallbackEligibility(run, member.role, stored.intentCheck?.planMemberId)) : undefined;
+    const fallback = selected;
+    if (!from || !fallback) {
+      this.host.block(stored, new TeamError(409, "provider-limit", `${name} ${kind} reached at ${clock(limit.at)}${resets ? `, resets ${resets}` : ""}; no fallback profile is configured for ${from?.id ?? provider}.`));
+      return;
+    }
+    const task = member.role === "implementer" ? run.tasks.find(item => item.id === member.taskId && item.memberId === member.memberId) : undefined;
+    if (member.role === "implementer" && !task) throw new TeamError(409, "invalid-task", "The implementer has no current task assignment.");
+    const scout = member.role === "scout" ? run.discovery?.tasks.find(item => item.id === member.taskId && item.memberId === member.memberId) : undefined;
+    const prefix = this.host.config.teams?.commandPrefix, editing = member.role === "implementer" || member.role === "integrator";
+    const note = editing ? `The previous ${member.role} stopped at a ${name} ${kind}. Its partial edits are present in this working copy and have passed the host's path-scope check. Inspect them before continuing.`
+      : `The previous ${member.role} stopped at a ${name} ${kind} before reporting. Its working copy was checked unchanged; complete the same assignment.`;
+    this.host.operation(stored, "result", signal => editing ? assertMemberScope(member.cwd, member.baseCommit, task ? task.paths : run.goal?.allowedPaths, prefix, signal) : assertMemberReadOnly(member.cwd, member.baseCommit, prefix, signal), () => {
+      const configuredProject = this.host.config.projects.find(project => project.id === run.projectId)?.team;
+      const carried = retargetForFallback(run, member.role, builtPromptForMember(stored, member), from.id, fallback, member.hostProfiles === true) ?? appendBuiltPrompt(teamPromptSpec(run, member.role, task ?? scout, undefined, fallback.provider, fallback, configuredProject, this.host.permissionRecoveryHistory(run), this.host.publishHeadsEnabled()), run.decisions.filter(decision => decision.answer && run.members.some(prior => prior.memberId === decision.memberId && prior.role === member.role && prior.taskId === member.taskId && prior.revision === member.revision)).map(decision => `${decisionAnswerLabel(decision)} answered: ${decision.answer}`));
+      const next = this.newMember(run, member.role, member.cwd, member.baseCommit, member.taskId, appendBuiltPrompt(carried, note), fallback);
+      next.contextFeedback = [member.contextFeedback ?? member.prompt, note].filter(Boolean).join("\n\n");
+      if (task) {
+        (task.limitSwitches ??= []).push({ fromProfileId: from.id, toProfileId: fallback.id, reason: limit.message, ...(limit.resetsAt ? { resetsAt: limit.resetsAt } : {}), memberId: member.memberId, at: timestamp() });
+        task.memberId = next.memberId; task.status = "running";
+      }
+      if (scout) scout.memberId = next.memberId;
+      if (member.role === "permission-coordinator") {
+        const decision = run.permissionDecisions?.find(item => item.coordinatorMemberId === member.memberId);
+        if (decision && decision.status === "reviewing") decision.coordinatorMemberId = next.memberId;
+      }
+      run.members.push(next);
+      this.host.linkReplacement(stored, next, member, "limit");
+      this.host.emitWith(stored, "task.limit-switched", [member.memberId], { memberId: member.memberId, taskId: member.taskId, revision: member.revision }, () => ({
+        role: member.role, fromProfileId: from.id, toProfileId: fallback.id,
+      }));
+      this.host.event(stored, `${from.label} hit a ${name} ${kind}${resets ? ` (resets ${resets})` : ""}; ${task?.title ?? member.title} continues on ${fallback.label}${editing ? " with partial work preserved" : ""}.`);
+    });
+  }
+  prepareMember(stored: Stored, role: TeamMember["role"], task?: TeamTask | TeamScout, feedback?: string, onPrepared?: (member: TeamMember) => void, prebuilt?: { prompt: string; promptSections?: TeamPromptSection[]; profile: TeamModelProfile }, onFailed?: () => void) {
+    if (this.host.publicationGate(stored, role)) return;
+    const run = stored.run, routed = task && run.routing && this.host.router && (role === "implementer" || role === "scout") ? this.routerInput(run) : undefined;
+    const start = routed && role === "implementer" ? { ...routed, run, task: task as TeamTask } : undefined, scout = routed && role === "scout" ? { run, scout: task as TeamScout, limited: routed.limited, featureMap: routed.featureMap } : undefined;
+    const member = this.newMember(run, role, "", run.headCommit!, task?.id, prebuilt, prebuilt?.profile ?? (start && autoPinned(run) ? this.host.router!.applyStart(start) : scout ? this.host.router!.routeScout(scout) : undefined), stored.intentCheck?.planMemberId); const promptDraft = takeMemberPromptStore(stored, member);
+    if (role === "project-manager" && run.goal?.record) member.goalCriteriaPlan = { objectiveVersion: run.goal.record.version };
+    if (start) this.host.router!.recordStart(start);
+    const continuationHead = role === "project-manager" && stored.continuationHead?.revision === run.revision
+      ? structuredClone(stored.continuationHead) : undefined;
+    if (feedback) {
+      member.contextFeedback = feedback;
+      setStoredMemberPrompt(promptDraft, member, teamPromptSpec(run, role, task, feedback, member.provider ?? run.provider, member.modelProfile,
+        this.host.config.projects.find(project => project.id === run.projectId)?.team, this.host.permissionRecoveryHistory(run), this.host.publishHeadsEnabled()));
+    }
+    if (role !== "permission-coordinator") run.status = activeStageForRole(role);
+    let failure: string | undefined;
+    this.host.operation(stored, "member", async signal => {
+      this.host.assertRunPath(stored, run.workspace);
+      if (continuationHead) await assertMemberReadOnly(run.workspace, continuationHead.headCommit, this.host.config.teams?.commandPrefix, signal, "integration");
+      let cwd: string;
+      try { cwd = run.replay ? run.workspace : await prepareMemberWorkspace(run.workspace, member.memberId, member.baseCommit, this.host.config.teams?.commandPrefix, signal); }
+      catch (error) { if (!onFailed || signal.aborted || (error instanceof TeamError && error.code === "team-root-unsafe")) throw error; failure = error instanceof TeamError ? error.code : "workspace-operation-failed"; return undefined; }
+      this.host.assertRunPath(stored, cwd);
+      if (continuationHead) await assertMemberReadOnly(run.workspace, continuationHead.headCommit, this.host.config.teams?.commandPrefix, signal, "integration");
+      const setup = role === "permission-coordinator" || role === "intent-checker" || role === "evaluator" || role === "judge" ? undefined : run.establishChecks
+        ? role === "reviewer" ? run.verification?.setup : undefined
+        : this.host.config.projects.find(project => project.id === run.projectId)!.team!.setup;
+      if (setup) {
+        const setupCommand = this.host.replays.setupFor(run, this.host.config.teams?.commandPrefix); const result = await teamOperationCommand(setup, cwd, signal, 600000, setupCommand.prefix, setupCommand.input);
+        await this.host.noteLeftover(stored, result);
+        if (result.exitCode !== 0 || result.interrupted) throw new TeamError(409, "team-setup-failed", "A member's configured setup command failed. Its isolated workspace was preserved.");
+        await assertMemberReadOnly(cwd, member.baseCommit, this.host.prefixFor(run), signal, "setup");
+      }
+      if (role !== "permission-coordinator" && this.host.options?.graphs && !run.replay) {
+        let graph: RepositoryGraphResult;
+        try {
+          graph = await this.host.options.graphs.refresh(run.projectId, cwd, member.baseCommit, `run-${run.id}`, signal);
+        } catch (error) {
+          graph = { status: "failed", requestedHead: member.baseCommit, reason: error instanceof Error ? error.message.slice(0, 300) : "Graph refresh unavailable." };
+        }
+        const ready = ["ready", "unchanged"].includes(graph.status) && graph.head === member.baseCommit && graph.graphPath;
+        appendStoredMemberPrompt(promptDraft, member, ready
+          ? `Repository graph checkpoint: available at ${graph.graphPath} for exact checkout head ${member.baseCommit}. This code-only Graphify artifact is advisory; verify relevant claims against source files. Do not treat it as approval or permission.`
+          : `Repository graph checkpoint: unavailable for exact checkout head ${member.baseCommit}${graph.reason ? ` (${graph.reason})` : graph.head ? `; last successful artifact is for a different head and must be treated as stale` : ""}. Search the checkout source directly. Graph refresh status is advisory and does not affect permissions or approval.`);
+      }
+      return cwd;
+    }, cwd => {
+      if (cwd === undefined) { this.host.event(stored, `${member.title}'s working copy could not be prepared (${failure}). The run goes on without it.`); onFailed?.(); return; }
+      if (continuationHead && stored.continuationHead?.revision === continuationHead.revision && stored.continuationHead.headCommit === continuationHead.headCommit)
+        delete stored.continuationHead;
+      member.cwd = cwd; run.members.push(member); commitMemberPromptStore(stored, promptDraft, member);
+      if (task) { task.status = "running"; task.memberId = member.memberId; }
+      onPrepared?.(member);
+      this.host.event(stored, `${member.title} queued in an isolated working copy.`);
+    });
+  }
+  routerInput(run: TeamRun, now = this.host.currentDate()) {
+    return { publishHeads: this.host.publishHeadsEnabled(), entryTools: entryToolsFor(run, "implementer"), objectiveDigest: objectivePromptOf(run), codeMode: memberCodeModeExpected(this.host.config),
+      limited: this.host.limits.limited(now), limitHistory: this.host.limits.history(now), prices: this.host.config.usage?.prices, featureMap: (run.handoff?.project ?? this.host.config.projects.find(project => project.id === run.projectId)?.team)?.features };
+  }
+  rebuildDeliveryPrompts(stored: Stored, target?: TeamMember): () => void {
+    const run = stored.run, members = target ? [target] : run.members.filter(m => m.role === "delivery" && m.revision === run.revision && m.status === "queued");
+    const saved = members.filter(m => !this.host.hasLaunch(m) && deliveryPromptStale(run, m)).map(m => ({ m, prompt: m.prompt, promptSections: getMemberPromptSections(stored, m), scratch: m.scratchDirectory }));
+    for (const { m } of saved) { setStoredMemberPrompt(stored, m, teamPromptSpec(run, "delivery", undefined, m.contextFeedback, m.provider ?? run.provider, m.modelProfile, this.host.config.projects.find(p => p.id === run.projectId)?.team, this.host.permissionRecoveryHistory(run), this.host.publishHeadsEnabled())); delete m.scratchDirectory; }
+    return () => { for (const { m, prompt, promptSections, scratch } of saved) { setStoredMemberPrompt(stored, m, { prompt, ...(promptSections ? { promptSections } : {}) }); if (scratch === undefined) delete m.scratchDirectory; else m.scratchDirectory = scratch; } };
+  }
+  async launch(stored: Stored, member: TeamMember) {
+    if (member.entryTools === true) this.host.entryQueue.add(stored.run.id, member.memberId);
+    if (this.host.publicationGate(stored, member.role)) return;
+    const run = stored.run;
+    if (member.role === "delivery" && run.pullRequest && !pullRequestBranch(run) && !this.host.reviewFeedback.ensureLegacyPullRequestBranch(stored)) return;
+    if (member.role === "delivery" && !this.host.hasLaunch(member) && deliveryPromptStale(run, member)) { this.rebuildDeliveryPrompts(stored, member); this.host.save(stored); }
+    this.host.assertBudget(stored.run);
+    this.host.assertRunPath(stored, member.cwd);
+    if (!this.host.hasLaunch(member)) {
+      const tracking = this.host.linear?.updateTeam(stored.run, stored.run.linearTracking === true) ?? stored.run.linear;
+      if (JSON.stringify(stored.run.linear) !== JSON.stringify(tracking)) { stored.run.linear = tracking; this.host.save(stored); }
+      if (tracking?.status === "blocked") throw new TeamError(409, "linear-issue-changed", tracking.reason ?? "The Linear issue no longer permits this work.");
+      if (tracking && tracking.status !== "synced") return;
+    }
+    if (this.host.fuse && !this.host.hasLaunch(member) && this.host.fuseWait(stored, this.host.fuse.check({ projectId: stored.run.projectId, role: member.role }))) return;
+    let pendingSwitch: Extract<ReturnType<typeof evaluateLaunchAdmission>, { proceed: true }>["pendingSwitch"];
+    if (!this.host.hasLaunch(member)) {
+      const now = this.host.currentDate(), activeLimits = this.host.limits.active(now), hostLoadReason = this.host.manager.hostLoad.held();
+      if (run.replay && this.host.replays.launchBlocked(stored, member, activeLimits, this.host.options?.replayLaunchGate)) return;
+      const workerCapacityFull = (member.role === "scout" || member.role === "implementer") && run.members.filter(other => other !== member && holdsWorkerSlot(other, run.revision) && (isDeferredWorkerMember(member) || other.status !== "queued")).length >= run.parallelism;
+      const checkSessionSlotFull = async () => (await this.host.manager.list()).filter(session => session.status === "running" || session.status === "starting").length >= this.host.config.maxSessions;
+      const gate = await evaluateLaunchAdmissionAsync(run, member, activeLimits, this.host.limits.limited(now), SESSION_SLOT_REASON, text => this.host.event(stored, text), { planMemberId: stored.intentCheck?.planMemberId, workerCapacityFull, hostLoadReason, checkSessionSlotFull, promptSections: getMemberPromptSections(stored, member) });
+      if (gate.changed) this.host.save(stored);
+      if (!gate.proceed) return;
+      pendingSwitch = gate.pendingSwitch;
+    }
+    if (member.role === "delivery") {
+      this.host.assertDelivery(stored);
+      if (!this.host.hasLaunch(member) && this.holdAutomaticMerge(stored, member)) return;
+      const attempt = stored.deliveryAttempt;
+      if (attempt && (attempt.memberId !== member.memberId || attempt.revision !== member.revision || attempt.headCommit !== member.baseCommit))
+        throw new TeamError(409, "delivery-reconciliation-required", "A different delivery attempt is unresolved; inspect the remote pull request before continuing.");
+      await assertMemberReadOnly(stored.run.workspace, member.baseCommit, this.host.prefixFor(run), undefined, "integration");
+      stored.deliveryAttempt = { memberId: member.memberId, revision: member.revision, headCommit: member.baseCommit };
+      if (stored.run.deliveryRecovery && ["planning", "replanning"].includes(stored.run.deliveryRecovery.status)) {
+        stored.run.deliveryRecovery.revision = member.revision;
+        stored.run.deliveryRecovery.headCommit = member.baseCommit;
+        stored.run.deliveryRecovery.policyHash = digest(stored.run.delivery!);
+        stored.run.deliveryRecovery.sourceMemberId = member.memberId;
+        stored.run.deliveryRecovery.status = "planning";
+      }
+      this.host.save(stored);
+    }
+    const undoSwitch = pendingSwitch ? commitProviderLimitSwitch(run, member, pendingSwitch, text => this.host.event(stored, text), stored) : () => false;
+    if (!this.host.hasLaunch(member) && !pendingSwitch && refreshMemberPromptForLaunch(stored, member, stored.run.provider)) this.host.save(stored);
+    if (!this.host.hasLaunch(member) && member.role !== "permission-coordinator") {
+      if (!member.scratchDirectory && !stored.run.replay) {
+        try { attachMemberScratchPrompt(stored, member, () => prepareMemberScratch(stored.run.workspace, member.memberId)); this.host.save(stored); }
+        catch (error) { if (undoSwitch()) this.host.save(stored); throw error; }
+      }
+      const configuredProject = stored.run.handoff?.project ?? this.host.config.projects.find(project => project.id === stored.run.projectId)?.team;
+      const intentContext = member.role === "intent-checker" ? this.host.intentChecks.context(stored, member) : member.role === "evaluator" ? this.host.verdicts.context(stored, member) : member.role === "judge" ? this.host.replays.judgeContext(stored, member) : undefined; if (intentContext === null) { if (undoSwitch()) this.host.save(stored); return; }
+      const launchSeq = this.host.options?.entries?.launchMark(stored.run.id);
+      const digest = intentContext ? undefined : this.host.options?.entries?.memberDigest(stored.run, member, launchSeq);
+      const contextBytes = await writeTeamContext(member.cwd, { ...(intentContext ?? teamContext(stored.run, member.contextFeedback, configuredProject, member.role, this.host.permissionRecoveryHistory(stored.run))), ...(digest ? { entries: digest } : {}), ...(member.role === "judge" ? {} : { assignment: assignment(member, true) }), memberBaseCommit: member.baseCommit, scratchDirectory: member.scratchDirectory }, this.host.prefixFor(run));
+      this.host.options?.entries?.recordLaunch(stored.run, member, { launchSeq, promptBytes: Buffer.byteLength(member.prompt, "utf8"), contextBytes, digestBytes: digest ? Buffer.byteLength(canonicalJson(digest), "utf8") : 0 });
+    }
+    if (this.host.fuse && !this.host.hasLaunch(member) && this.host.fuseWait(stored, this.host.fuse.admit(workLaunch({ launchId: member.sessionId, projectId: stored.run.projectId,
+      provider: member.provider ?? stored.run.provider, team: assignment(member), profile: member.modelProfile })))) { if (undoSwitch()) this.host.save(stored); return; }
+    if (run.replay && !this.host.hasLaunch(member) && this.host.replays.launchBlocked(stored, member, this.host.limits.active(this.host.currentDate()), this.host.options?.replayLaunchGate)) { this.host.fuse?.release(member.sessionId); if (undoSwitch()) this.host.save(stored); return; } let result;
+    const request = { requestId: member.sessionId, provider: member.provider ?? stored.run.provider,
+      projectId: stored.run.projectId, title: member.title, prompt: member.prompt,
+      ...(member.role === "permission-coordinator" ? { continuation: member.continuation } : {}) };
+    const delivery = stored.run.delivery;
+    const github = stored.run.replay ? undefined : sessionGithubScope({ kind: "team", role: member.role,
+      repository: delivery?.repository ?? projectGithubRepository(this.host.config.projects.find(project => project.id === stored.run.projectId)),
+      ...(delivery && teamDeliveryBranch(stored.run) ? { delivery: { mode: delivery.mode, repository: delivery.repository, headBranch: teamDeliveryBranch(stored.run)! } } : {}) });
+    try { result = await this.host.startInProject(stored.run.projectId, () => this.host.manager.createTeamSession(request, assignment(member), member.cwd, member.modelProfile, stored.root, this.host.replays.trusted(stored.run), this.host.replays.header(stored.run), github)); }
+    catch (error) {
+      this.host.fuse?.release(member.sessionId);
+      if (error instanceof LaunchHeldError) { const rolled = undoSwitch(); if (applyLaunchHoldReason(stored.run, error.reason, SESSION_SLOT_REASON) || rolled) this.host.save(stored); return; }
+      if (error instanceof Error && /configured session limit/.test(error.message)) { const rolled = undoSwitch(); if (applyLaunchHoldReason(stored.run, resolveLaunchHoldReason(stored.run, this.host.limits.active(this.host.currentDate()), SESSION_SLOT_REASON, { sessionSlotFull: true }), SESSION_SLOT_REASON) || rolled) this.host.save(stored); return; }
+      if (error instanceof TeamError && (error.code === "fuse-open" || error.code === "halted")) { const rolled = undoSwitch(); if (stored.run.reason !== error.message) { stored.run.reason = error.message; this.host.save(stored); } else if (rolled) this.host.save(stored); return; }
+      throw error;
+    }
+    applyLaunchHoldReason(stored.run, resolveLaunchHoldReason(stored.run, this.host.limits.active(this.host.currentDate()), SESSION_SLOT_REASON), SESSION_SLOT_REASON);
+    member.status = result.status === "unavailable" ? "unavailable" : "running";
+    member.startedAt ??= timestamp();
+    const turn = member.turns?.at(-1);
+    if (turn?.sessionId === member.sessionId) turn.startedAt = member.startedAt;
+    const replaces = stored.ledgerReplaces?.[member.memberId];
+    if (member.role !== "permission-coordinator") this.host.emitWith(stored, "member.started", [member.memberId],
+      { memberId: member.memberId, taskId: member.taskId, revision: member.revision }, () => ({
+        role: member.role, purpose: run.replay?.purpose ?? "work", sessionId: member.sessionId, startedAt: member.startedAt, baseCommit: member.baseCommit,
+        ...profileIdentity(member.modelProfile, member.provider ?? run.provider),
+        ...(result.status === "unavailable" ? { unavailable: true } : {}), ...(replaces ? { replaces } : {}),
+      }));
+    if (member.role !== "permission-coordinator") {
+      const captured = { memberId: member.memberId, taskId: member.taskId, revision: member.revision, workspace: stored.run.workspace,
+        baseCommit: member.baseCommit, role: member.role, provider: member.provider ?? run.provider, profile: member.modelProfile,
+        publishHeads: this.host.publishHeadsEnabled(), prefix: this.host.prefixFor(run), entryTools: Boolean(member.entryTools), objectiveDigest: objectivePromptOf(stored.run), routing: routingComponent(stored.run), shape: run.replay ? "trial" as const : "team" as const, codeMode: result.codeMode === true };
+      this.host.enrich(stored, async signal => {
+        const data = await memberConfiguration(captured, signal);
+        if (!data) return undefined;
+        return () => this.host.emitWith(stored, "member.configured", [captured.memberId],
+          { memberId: captured.memberId, taskId: captured.taskId, revision: captured.revision }, () => configuredData(data));
+      });
+    }
+    if (stored.ledgerReplaces) {
+      delete stored.ledgerReplaces[member.memberId];
+      if (!Object.keys(stored.ledgerReplaces).length) delete stored.ledgerReplaces;
+    }
+    this.host.save(stored);
+  }
+  holdForHostLoad(stored: Stored, reason: string) {
+    if (applyLaunchHoldReason(stored.run, reason, SESSION_SLOT_REASON)) this.host.save(stored);
+  }
+  applyProjectManagerCapacity(stored: Stored, requested?: number) {
+    const run = stored.run, ceiling = capacityCeiling(run), limit = requested ?? ceiling;
+    if (limit > ceiling)
+      throw new TeamError(409, "team-parallelism-limit", `The project manager selected ${limit} workers, above this run's capacity ceiling of ${ceiling}.`);
+    const previous = run.parallelism;
+    run.parallelism = limit;
+    this.host.event(stored, `The project manager set the worker limit from ${previous} to ${limit} (capacity ceiling ${ceiling}).`);
+  }
+}

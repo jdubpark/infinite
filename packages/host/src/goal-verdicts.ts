@@ -62,9 +62,8 @@ export function applyLateVerdict(goal: ProductGoal, cycle: GoalCycle, team: Pick
 function syncProvisionalReason(goal: ProductGoal, cycle: GoalCycle): void {
   if (goal.cycles.at(-1) !== cycle || goal.status !== "ready-for-review" || goal.stopReason !== "provisional-met") return;
   if (goal.reason !== PROVISIONAL_REASON && goal.reason !== PROVISIONAL_WITHDRAWN_REASON) return;
-  const assessment = cycle.assessment;
-  if (assessment?.result !== "met") goal.reason = PROVISIONAL_WITHDRAWN_REASON;
-  else if (assessment.kind === "reviewed") goal.reason = PROVISIONAL_REASON;
+  const met = cycle.assessment?.kind === "reviewed" && cycle.assessment.result === "met";
+  goal.reason = met ? PROVISIONAL_REASON : PROVISIONAL_WITHDRAWN_REASON;
 }
 
 export function refreshCycleVerdict(goal: ProductGoal, cycle: GoalCycle, team: Pick<TeamView, "revision" | "assessment">): boolean {

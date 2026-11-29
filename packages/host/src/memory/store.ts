@@ -1,9 +1,6 @@
 import {
-  createCipheriv,
-  createDecipheriv,
   createHmac,
   hkdfSync,
-  randomBytes,
   randomUUID,
   timingSafeEqual,
 } from "node:crypto";
@@ -11,6 +8,7 @@ import { chmodSync, closeSync, mkdirSync, openSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { SQLInputValue } from "node:sqlite";
+import { sealMemoryEnvelope, unsealMemoryEnvelope } from "./crypto.js";
 import {
   MEMORY_RECOVERY_GENESIS_HASH,
   MemoryRecoveryCoordinator,
@@ -495,22 +493,21 @@ export class MemoryStoreService implements MemoryStoreContract {
   }
 
   private seal(table: string, id: string, revision: number, value: unknown): string {
-    const nonce = randomBytes(12);
-    const cipher = createCipheriv("aes-256-gcm", this.encryptionKey, nonce);
-    cipher.setAAD(Buffer.from(`infinite:memory:v${CURRENT_KEY_VERSION}:${table}:${id}:${revision}`, "utf8"));
-    const encrypted = Buffer.concat([cipher.update(canonicalMemoryJson(value), "utf8"), cipher.final()]);
-    return JSON.stringify({ v: CURRENT_KEY_VERSION, n: nonce.toString("base64"), c: encrypted.toString("base64"), t: cipher.getAuthTag().toString("base64") });
+    return sealMemoryEnvelope(
+      this.encryptionKey,
+      CURRENT_KEY_VERSION,
+      `infinite:memory:v${CURRENT_KEY_VERSION}:${table}:${id}:${revision}`,
+      canonicalMemoryJson(value),
+    );
   }
 
   private unseal<T>(table: string, id: string, revision: number, value: string): T {
-    const envelope: unknown = JSON.parse(value);
-    if (!envelope || typeof envelope !== "object" || Array.isArray(envelope)) throw new Error("Invalid encrypted memory envelope");
-    const data = envelope as Record<string, unknown>;
-    if (data.v !== CURRENT_KEY_VERSION || typeof data.n !== "string" || typeof data.c !== "string" || typeof data.t !== "string") throw new Error("Unsupported encrypted memory envelope");
-    const decipher = createDecipheriv("aes-256-gcm", this.encryptionKey, Buffer.from(data.n, "base64"));
-    decipher.setAAD(Buffer.from(`infinite:memory:v${CURRENT_KEY_VERSION}:${table}:${id}:${revision}`, "utf8"));
-    decipher.setAuthTag(Buffer.from(data.t, "base64"));
-    const plain = Buffer.concat([decipher.update(Buffer.from(data.c, "base64")), decipher.final()]).toString("utf8");
+    const plain = unsealMemoryEnvelope(
+      this.encryptionKey,
+      CURRENT_KEY_VERSION,
+      `infinite:memory:v${CURRENT_KEY_VERSION}:${table}:${id}:${revision}`,
+      value,
+    );
     return JSON.parse(plain) as T;
   }
 

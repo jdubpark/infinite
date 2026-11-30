@@ -3,8 +3,8 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync,
 import { createConnection, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import { unseal } from "./vault.js";
-import type { Config, WorkerRequest, WorkerState } from "./types.js";
+import { unsealWith } from "./vault.js";
+import type { Config, WorkerRequest } from "./types.js";
 
 export const MAX_SOCKET_PATH_BYTES = 100;
 const SAMPLE_SESSION_ID = "00000000-0000-0000-0000-000000000000";
@@ -116,10 +116,17 @@ function assertTrustedAncestors(normalized: string, label: string, allowMissing:
   }
 }
 
-function sharedRootPaths(): Set<string> {
-  const roots = new Set(["/", "/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", resolve(tmpdir())]);
+let cachedTmpDir: string | undefined;
+let cachedSharedRoots: ReadonlySet<string> | undefined;
+
+function sharedRootPaths(): ReadonlySet<string> {
+  const currentTmpDir = tmpdir();
+  if (cachedSharedRoots && cachedTmpDir === currentTmpDir) return cachedSharedRoots;
+  const roots = new Set(["/", "/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", resolve(currentTmpDir)]);
   try {
-    roots.add(realpathSync(tmpdir()));
+    roots.add(realpathSync(currentTmpDir));
+    cachedTmpDir = currentTmpDir;
+    cachedSharedRoots = roots;
   } catch {
   }
   return roots;
@@ -227,10 +234,16 @@ export function removeWorkerSockets(target: SocketTarget, id: string, recordedSo
   }
 }
 
+function parseWorkerStatusRecord(value: unknown): Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value))
+    throw new Error("Invalid worker status record");
+  return value as Record<string, unknown>;
+}
+
 export function readRecordedSocketPath(stateDir: string, key: Buffer, id: string): string | undefined {
   const file = join(stateDir, "sessions", id, "status.sealed");
   try {
-    const saved = unseal<WorkerState>(key, `${id}:status`, readFileSync(file, "utf8"));
+    const saved = unsealWith(key, `${id}:status`, readFileSync(file, "utf8"), parseWorkerStatusRecord);
     return typeof saved.socketPath === "string" ? saved.socketPath : undefined;
   } catch {
     return undefined;
@@ -248,7 +261,7 @@ export function collectLivePermissionSockets(stateDir: string, key: Buffer): str
     const file = join(sessionsDir, id, "status.sealed");
     if (!existsSync(file)) continue;
     try {
-      const saved = unseal<WorkerState>(key, `${id}:status`, readFileSync(file, "utf8"));
+      const saved = unsealWith(key, `${id}:status`, readFileSync(file, "utf8"), parseWorkerStatusRecord);
       if (saved.status === "exited") continue;
       const path = saved.permissionSocketPath;
       if (typeof path !== "string" || !path || path.includes("\0") || Buffer.byteLength(path) > MAX_SOCKET_PATH_BYTES) continue;
@@ -317,44 +330,96 @@ export function destroyWhenSilent(socket: Socket, timeoutMs: number, message: st
   });
 }
 
-export function workerCallAt<T>(
+export function callJsonLineSocket<T>(
   path: string,
-  request: WorkerRequest,
-  timeoutMs = 4000,
+  payload: unknown,
+  options: {
+    timeoutMs: number;
+    timeoutMessage: string;
+    maxBytes: number;
+    oversizedMessage: string;
+    unavailableMessage: string;
+  },
 ): Promise<T> {
   return new Promise((resolve, reject) => {
+    const encoded = JSON.stringify(payload) + "\n";
     const socket = createConnection(path);
-    let data = "";
-    destroyWhenSilent(
-      socket,
-      timeoutMs,
-      "Worker response timed out; delivery may be uncertain",
-    );
-    socket.on("connect", () => socket.write(JSON.stringify(request) + "\n"));
-    socket.on("data", (chunk) => {
-      data += chunk;
-      if (data.length > (request.op === "workspace-export" ? 40 : 2) * 1024 * 1024)
-        return socket.destroy(new Error("Oversized worker response"));
-      const end = data.indexOf("\n");
-      if (end < 0) return;
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let settled = false;
+    destroyWhenSilent(socket, options.timeoutMs, options.timeoutMessage);
+    socket.on("connect", () => socket.write(encoded));
+    socket.on("data", (chunk: Buffer | string) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      const nl = buf.indexOf(0x0a);
+      if (nl < 0) {
+        const nextBytes = totalBytes + buf.length;
+        if (nextBytes > options.maxBytes) {
+          settled = true;
+          const err = new Error(options.oversizedMessage);
+          socket.destroy(err);
+          reject(err);
+          return;
+        }
+        chunks.push(buf);
+        totalBytes = nextBytes;
+        return;
+      }
+      const frameBytes = totalBytes + nl;
+      if (frameBytes > options.maxBytes) {
+        settled = true;
+        const err = new Error(options.oversizedMessage);
+        socket.destroy(err);
+        reject(err);
+        return;
+      }
+      const lineBuf = chunks.length === 0 ? buf.subarray(0, nl) : Buffer.concat([...chunks, buf.subarray(0, nl)], frameBytes);
+      settled = true;
       try {
-        const response = JSON.parse(data.slice(0, end));
+        const parsed = JSON.parse(lineBuf.toString("utf8")) as T;
         socket.end();
-        if (response.error) {
-          const error: WorkerError = new Error(response.error);
-          if (typeof response.code === "string") error.code = response.code;
-          reject(error);
-        } else resolve(response.result);
+        resolve(parsed);
       } catch (error) {
         socket.destroy();
         reject(error);
       }
     });
-    socket.on("error", reject);
+    socket.on("error", (error) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    });
     socket.on("close", () => {
-      if (!data.includes("\n")) reject(new Error("Worker unavailable"));
+      if (settled) return;
+      settled = true;
+      reject(new Error(options.unavailableMessage));
     });
   });
+}
+
+export async function workerCallAt<T>(
+  path: string,
+  request: WorkerRequest,
+  timeoutMs = 4000,
+): Promise<T> {
+  const response = await callJsonLineSocket<unknown>(path, request, {
+    timeoutMs,
+    timeoutMessage: "Worker response timed out; delivery may be uncertain",
+    maxBytes: (request.op === "workspace-export" ? 40 : 2) * 1024 * 1024,
+    oversizedMessage: "Oversized worker response",
+    unavailableMessage: "Worker unavailable",
+  });
+  if (response === null || typeof response !== "object" || Array.isArray(response)) {
+    throw new Error("Invalid worker response");
+  }
+  const envelope = response as { error?: unknown; code?: unknown; result: T };
+  if (typeof envelope.error === "string" && envelope.error) {
+    const error: WorkerError = new Error(envelope.error);
+    if (typeof envelope.code === "string") error.code = envelope.code;
+    throw error;
+  }
+  return envelope.result;
 }
 
 export function workerCall<T>(

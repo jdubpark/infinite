@@ -186,6 +186,7 @@ test("a line becomes a legacy row", () => {
   );
 
   assert.deepEqual(legacyRow(line({ reviewerModel: "model-one" }), REF).flags, ["same-model-review"]);
+  assert.deepEqual(legacyRow(line({ reviewerModel: "vendor/Model-One" }), REF).flags, ["same-model-review"]);
   assert.deepEqual(legacyRow(line({ result: "rejected", reviewerModel: "model-one" }), REF).flags, []);
 
   for (const [key, value] of Object.entries(accepted)) {

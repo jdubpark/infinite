@@ -167,6 +167,15 @@ test("the evaluator rule excludes authors by model and prefers independence", ()
   assert.equal(shared.alsoReviewed, false);
 });
 
+test("one model reached through two providers is one model", () => {
+  const routed: TeamModelProfile = { id: "evaluator-gpt-routed", label: "GPT through OpenCode", provider: "opencode", model: "openai/GPT-6-Astra", variant: "high", tier: "strong", dataUse: "standard" };
+  const cycle = { authors: [{ ...gptReviewer, id: "author-gpt" }], reviewers: [], managers: [] };
+  assert.deepEqual(chooseEvaluator(acceptance11([routed]), cycle, noLimits), { skipped: "no-independent-evaluator" }, "The author's model through another provider is never chosen");
+  assert.deepEqual(evaluatorOverlaps({ ...acceptance11([routed]), implementers: [gptReviewer] }), ["evaluator-gpt-routed"], "The lineup warning names it");
+  const tagged: TeamModelProfile = { ...routed, id: "evaluator-claude-routed", model: "anthropic/claude-opus-5.5:thinking" };
+  assert.deepEqual(evaluatorOverlaps({ ...acceptance11([tagged]), implementers: [claudeStrong] }), ["evaluator-claude-routed"], "A tag and a dot in the version do not make another model");
+});
+
 test("the evaluator rule prefers a family that authored nothing over one that authored", () => {
   const sameFamilyOtherModel: TeamModelProfile = { ...deepseekEvaluator, id: "evaluator-deepseek-pro", model: "deepseek/deepseek-pro" };
   const cycle = { authors: [deepseekAuthor], reviewers: [gptReviewer], managers: [] };

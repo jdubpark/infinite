@@ -2407,7 +2407,7 @@ A blocked, paused, or cancelled run gets no verdict. A standalone run gets one a
 
 **Choosing the evaluator.** The host picks a profile from the lineup's `evaluators` (see [Intent check](#intent-check) for how that list is derived) by three rules:
 
-1. The profile's model family is known and differs from the family of the lineup's coordinator and of every project manager member of the run, and the profile's model never authored work in the run. A project manager can run on a fallback profile of another family after a provider limit. For a no-change assessment, the members of the parent run, which made the head, count as well; when that run is gone the result is `no-independent-evaluator`. A cycle's parent is always the goal's latest reviewed cycle, so a no-change cycle is never a parent. A manager of unknown family gives `no-independent-evaluator`. An author is any implementer or integrator member of the run, in any revision and whatever it reported. An implementer that escalated, or that stopped at a limit without a report, may have left edits that its replacement kept, and work integrated before a steer or a resume still counts. A second profile of the same model cannot pass. Counting too many authors only gives `no-independent-evaluator`.
+1. The profile's model family is known and differs from the family of the lineup's coordinator and of every project manager member of the run, and the profile's model never authored work in the run. Two profiles name the same model when the last segment of their model ids matches, whatever the provider, ignoring case, a `:` tag, and the difference between `.` and `-`: `openai/gpt-6-astra` through OpenCode is `gpt-6-astra` through Codex, and `anthropic/claude-opus-5.5` is `claude-opus-5-5`. A bare alias such as `opus` does not match a full id such as `claude-opus-5-5`. A project manager can run on a fallback profile of another family after a provider limit. For a no-change assessment, the members of the parent run, which made the head, count as well; when that run is gone the result is `no-independent-evaluator`. A cycle's parent is always the goal's latest reviewed cycle, so a no-change cycle is never a parent. A manager of unknown family gives `no-independent-evaluator`. An author is any implementer or integrator member of the run, in any revision and whatever it reported. An implementer that escalated, or that stopped at a limit without a report, may have left edits that its replacement kept, and work integrated before a steer or a resume still counts. A second profile of the same model cannot pass. Counting too many authors only gives `no-independent-evaluator`.
 2. Among the profiles that pass, the host prefers the first whose family neither authored nor reviewed in the run, then the first whose family authored nothing, then the first.
 3. The assessment records `sharedFamily` (the evaluator's family authored integrated work) and `alsoReviewed` (its model reviewed a change in the run). Having reviewed does not exclude a profile, because the evaluator never sees its own review.
 
@@ -2491,7 +2491,7 @@ What a late receipt does:
 | `running` or `needs-input` with an active team, a launch, or a control | Cycle and record change. Nothing else: a launch already recorded goes ahead, and the cycle is then no longer the newest. |
 | The cycle is not the newest | Cycle and record change. Nothing else. |
 | `paused` | Cycle and record change. The pause stays. At a resume the finite-goal rule applies, so a `met` newest cycle stops the goal. |
-| `ready-for-review` with `provisional-met` (for example `landed` turns `not-met`) | Cycle and record change. The stop and its text stay. |
+| `ready-for-review` with `provisional-met` (for example `landed` turns `not-met`) | Cycle and record change. The stop stays. While the reason is one of the two provisional texts, it follows the newest cycle: a reviewed `met` gives the reason that begins `An agent assessment, provisional, found every criterion met.`, and anything else gives the one that begins `A later agent assessment no longer finds every criterion met.` |
 | `ready-for-review` at the run limit, `no-opportunity`, `limit-reached`, `blocked` | Cycle and record change. Nothing else. |
 | `achieved`, `cancelled` | Cycle and record change. The earlier outcome stays attached. |
 | Standing goal, supervised goal | Cycle and record change. No count, stop, or hold changes. |
@@ -2512,7 +2512,7 @@ What a late receipt does:
 **Known limits.**
 
 - A `merged` or `landed` criterion is `inconclusive` (`before-delivery`) until the host sees the delivery. A project without scans never sees it, so a goal whose record holds one never reaches a provisional `met` there: the owner retires or edits that criterion.
-- A goal stopped `provisional-met` keeps its stop and text after a revert.
+- A goal stopped `provisional-met` keeps its stop after a revert. Only its reason changes, as the table above says.
 - A standing goal keeps the failure count it took when its cycle settled.
 - Later cycles' `progress` is not computed again after a late receipt.
 - A squash merge on a moved base never lands, so it never settles.
@@ -2522,6 +2522,7 @@ What a late receipt does:
 - A landing recorded before this change stores no head for two of the three match rules. It is refused only when it is older than the verdict.
 - A pull-request run whose landing was seen while it was `delivering` settles at the next applied scan, at the next merge report, or within the hour.
 - A run whose status is not `merged` or `ready-for-review` gets no late verdict until its status settles.
+- A late verdict whose save a restart interrupted stays pending when the host cannot read the objective record at recovery, and the run keeps its earlier assessment. When that assessment is `met`, the verdict ends `record-unavailable` instead, so a revert never leaves a stale `met`. Each later pass tries again, so a record that never reads leaves the verdict pending.
 - The ledger undercounts: a `record-unavailable` verdict writes no row, because a row needs a record version.
 - After a crash between the goal record's write and the run's save, the record holds one `verdict.recorded` entry for a verdict that has no assessment on the run and no ledger row. The run is fenced, and nothing is written twice.
 - For a no-change verdict, the run can be saved as released one step before the service saves the no-change result.

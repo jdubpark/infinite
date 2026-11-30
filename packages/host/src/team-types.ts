@@ -1,6 +1,7 @@
 import type { ConnectorSource } from "./mcp-types.js";
 import { z } from "zod";
 import { featureMapSchema, TASK_KINDS } from "./task-features.js";
+import { sameModel } from "./permission-families.js";
 import { MAX_TASK_LIMITATION_CHARS, MAX_TASK_LIMITATIONS } from "./team-task-limitations.js";
 import { evalProjectSchema, CANDIDATE_PROFILES_MAX } from "./eval-config.js";
 import type { TrialEnding } from "./eval-types.js";
@@ -323,7 +324,7 @@ export function lineupProfiles(lineup: LineupShape): TeamModelProfile[] {
 }
 export function fixedRuleFailure(lineup: Pick<TeamLineup, "reviewer">, knobs: Pick<RoutingKnobs, "allowContributor">, profile: TeamModelProfile): "contributor" | "reviewer-model" | undefined {
   if (profile.dataUse === "contributor" && !knobs.allowContributor) return "contributor";
-  if (profile.model === lineup.reviewer.model) return "reviewer-model";
+  if (sameModel(profile, lineup.reviewer)) return "reviewer-model";
   return undefined;
 }
 export function autoPinned(run: Pick<TeamRun, "routing">): boolean {

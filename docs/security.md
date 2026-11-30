@@ -741,10 +741,37 @@ What can decide:
 
 A reviewer turn runs through Claude Code or OpenCode with no tools, no MCP
 servers, no hooks and no project settings, in an empty directory. OpenCode 2
-cannot serve as the reviewer: it has no equivalent of `--pure`, so plugins from
-the agent account's OpenCode configuration would load into the reviewer and
-could forge its verdict. A reviewer turn on OpenCode 2 fails as `unsupported`
-before any process other than the version probe starts. A failed turn is no
+has no equivalent of `--pure`, so the host and the root-owned agent wrapper
+isolate it: the launch carries `--standalone`, an empty `OPENCODE_CONFIG_DIR`,
+`OPENCODE_DISABLE_PROJECT_CONFIG=1` and `OPENCODE_DISABLE_CLAUDE_CODE=1`
+(the wrapper sets them and removes every other `OPENCODE_*` variable that an
+environment file could carry; a host that launches OpenCode directly sets them
+itself with a private empty directory). Before the agents listing and before
+every turn the host runs `opencode debug config --standalone` through the same
+launch and accepts it only when every source with a path is root-owned with
+no group or other write bit on it or its ancestors (or is that private empty
+directory), and at most one source has no path and that one equals, key for
+key, the `OPENCODE_CONFIG_CONTENT` the host passed (for a member, the
+wrapper's instructions-only document naming the workspace's `AGENTS.md` and
+`CLAUDE.md`). A well-known (integration) document has no path and lives in the
+agent-owned data directory, so the allowlist refuses it. Behind sudo the host
+first checks the wrapper itself, before running anything: the executable and
+its ancestors are root-owned and not writable by others, it holds the
+isolation `export` line, and the directory that line names is root-owned and
+empty. A failure names the deploy step. The result is never cached. A launch
+that fails the check is `unsupported`: no agents listing and no turn run. OpenCode 2 members get the same wrapper
+isolation and check, and a host without the sudo wrapper refuses them. The
+agent account's OpenCode data directory (database, `auth.json`) and its
+`~/.agents` skills stay readable; the agent-owned CLI tree under
+`/opt/infinite-agents/v1` is a separate boundary that this isolation does not
+cover. The check detects a well-known source but is not a
+boundary against a hostile agent account: a plugin that such a source names can
+run during the check itself and can forge its result. The boundary is a
+root-owned managed policy in `/etc/opencode` (a fixed path on Linux) that denies
+`integration.use` and `plugin.use`. That policy must be in place before any
+OpenCode 2 rollout of members or reviewer turns; it is tracked separately. A
+source added while a member runs can also still load through a configuration
+reload. A failed turn is no
 verdict: after a failed light turn the request goes to the strong tier, and
 when no strong turn reports, the result is a reject with `unavailable`. The task
 text, the request and the collected source are passed as marked untrusted

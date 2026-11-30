@@ -558,9 +558,12 @@ record; the next removal proceeds as for a run without one. The statement lifts
 an unresolved operation's record for removal in the same way. Run removal and
 the statement are not on the relay allowlist.
 
-The record covers only the case above. A process that a command leaves behind
-without holding the command's output is never noted, so the host takes no look
-for it, and the run's directory may be removed while that process runs.
+The record covers only the two cases above (output still held at leader exit,
+and processes still matching the operation's recorded processes, groups, or
+sessions when the operation settles). A process that a command leaves behind
+without holding the command's output and that left its recorded group and
+session before a sample caught it is not noted, so the host takes no look for
+it, and the run's directories may be removed while that process runs.
 
 What holds a run's directories, in three rules:
 
@@ -794,7 +797,7 @@ Promotion codes. The ledger's decision rule runs first, then the facts, in this 
 | `ledger-missing` | The run was deleted, and its ledger row no longer exists. |
 | `ledger-withheld` | The ledger withholds the attempt because it is backfilled or has a gap. |
 | `excluded` | The owner excluded the attempt. |
-| `same-model-review` | The approving review ran on the same model as the work. |
+| `same-model-review` | The approving review ran on the same model as the work, by the evaluator's same-model rule in [Verdicts](#verdicts). An approval with no recorded reviewer model, as in a run without a lineup, is never flagged. |
 | `not-accepted` | The ledger counts the attempt as not accepted. |
 | `acceptance-unknown` | The ledger cannot tell whether the attempt was accepted. |
 | `patch-missing` | A patch commit/ref is missing (pre-upgrade partial rows created before empty/failed patch reads were split can also settle here; newly read failures record `capture-failed`). |
@@ -1502,7 +1505,7 @@ The owner starts one with a request. It is finite and it expires.
 
 The state needs 30 counted pairs, so a request for exactly 30 fails on its first dropped pair. The default leaves six spare.
 
-**Pair selection.** At creation the host reads pairs through the calibration read: dev-set tasks only, one pair per task, and `isolated` trials only. It goes round-robin over the projects in ID order, a page of up to 20 at a time. It skips a pair when either trial's recorded profile has the judge's provider and model. It keeps up to `pairs` pairs and then orders them by project. The sealed payload stores the pair list and the pair count of each project. With fewer than 30 pairs the request is refused `too-few-pairs` and nothing is stored.
+**Pair selection.** At creation the host reads pairs through the calibration read: dev-set tasks only, one pair per task, and `isolated` trials only. It goes round-robin over the projects in ID order, a page of up to 20 at a time. It skips a pair when either trial's recorded profile is on the judge's model, by the evaluator's same-model rule in [Verdicts](#verdicts). It keeps up to `pairs` pairs and then orders them by project. The sealed payload stores the pair list and the pair count of each project. With fewer than 30 pairs the request is refused `too-few-pairs` and nothing is stored.
 
 **Refusals.**
 
@@ -3494,13 +3497,38 @@ Claude launches receive `--model` and `--effort`; Codex receives `--model` and
 `--model` and optional `--variant`.
 On OpenCode 2 the host launches `run --standalone` with the variant inside the
 model string (`provider/model#variant`) and no `--variant`. Version 2 has no
-`--pure`, so the argument is dropped and plugins from the agent account's
-OpenCode configuration load into members; a plugin one member writes reaches
-later members. The host reads the version by running `opencode --version` as
+`--pure`, so the argument is dropped and the root-owned agent wrapper isolates
+the launch instead: when the arguments contain `--standalone` it removes every
+`OPENCODE_*` variable except `OPENCODE_CONFIG_CONTENT`, `OPENCODE_SERVER_PASSWORD`
+and `OPENCODE_SERVER_USERNAME`, then sets `OPENCODE_CONFIG_DIR` to an empty
+root-owned directory, `OPENCODE_DISABLE_PROJECT_CONFIG=1` and
+`OPENCODE_DISABLE_CLAUDE_CODE=1`. Nothing in the agent account's configuration
+directory, in a project `.opencode` directory or in an environment file reaches
+a member. Before a member starts, the host runs `opencode debug config
+--standalone` through the same launch and refuses the member unless every
+configuration source with a path is root-owned and not writable by others, and at most
+one source has no path, which must equal the host's own content or the
+wrapper's instructions document (a well-known document is refused). The wrapper
+is checked first, and nothing is cached. The check detects a
+well-known source but is not a boundary against a hostile agent account: a
+plugin that such a source names can run during the check itself and can forge
+its result. The boundary is a root-owned managed policy in `/etc/opencode` (a
+fixed path on Linux) that denies `integration.use` and `plugin.use`; it must be
+in place before any OpenCode 2 rollout of members or reviewer turns, and is
+tracked separately. A source added while a member runs can also still load
+through a configuration reload. A host that launches OpenCode without the sudo wrapper refuses
+OpenCode 2 members. Members lose the project `.opencode` directory and
+`~/.config/opencode`; the wrapper passes the workspace's `AGENTS.md` and
+`CLAUDE.md`, when present, as text in `OPENCODE_CONFIG_CONTENT` (an
+`instructions` list, no plugin entry). Provider definitions that live in the
+agent account's global `opencode.json` are no longer read on version 2:
+built-in providers, `auth.json` and environment-file keys still work, and a
+custom provider must come through the host's configuration. The host reads the
+version by running `opencode --version` as
 the agent account (5 s timeout, 4 KiB of output), caches it for 10 s, and reads
 it again when the executable changes. An unreadable version is retried at the
 next launch and uses the OpenCode 1 form meanwhile. Local native OpenCode
-sessions need version 1 and are refused on version 2. These are requested settings, not evidence
+sessions need version 1 and are refused on version 2. The real-binary check of this isolation downloads the pinned release and is not part of the default suite: `npx tsx --test tests/opencode2-isolation.real.ts`. These are requested settings, not evidence
 of the backend model that served a turn. Provider account access and
 organization restrictions still apply. A provider failure leaves the assignment
 unresolved. The configuration example does not establish model availability on
@@ -3942,7 +3970,7 @@ In an `auto` run, the coordinator's plan may omit `agentProfileId` on its tasks,
 An `auto` run applies these rules to its profiles:
 
 1. A contributor profile is used only when the policy sets `allowContributor`. This holds for implementers, scouts, escalations, and their limit fallbacks. The coordinator, integrator, and reviewer slots and their limit fallbacks are the owner's lineup choices, and the router does not check them.
-2. A profile on the reviewer's model is never used for an implementer's start, or for an implementer's limit fallback, escalated or not. A profile the host chooses for an escalation or a scout is checked against this rule; a profile a member names is not.
+2. A profile on the reviewer's model is never used for an implementer's start, or for an implementer's limit fallback, escalated or not. The same model through another provider or under another spelling of its id counts, by the evaluator's same-model rule in [Verdicts](#verdicts). A profile the host chooses for an escalation or a scout is checked against this rule; a profile a member names is not.
 3. A profile outside the owner's lineup is never used.
 
 When the router cannot choose a profile at a start, the task starts on the coordinator's profile if it passes rules 1 and 2, and otherwise on the first implementer in lineup order that passes them. The run's events then hold one line for that task and revision: `Host routing could not choose a profile for task ID; it is assigned LABEL.` A provider-limit fallback passes over a profile that fails its member's rules: rules 1 and 2 for an implementer, escalated or not, rules 1 and 2 for a scout of a run that covers `scout`, and rule 1 for any other scout. A saved `auto` whose lineup has no implementer that passes rules 1 and 2 is refused with 409 `routing-no-eligible-profile` when a run is created. The autonomous default never refuses a run: it stays in shadow and logs once per host process that no implementer profile passes the rules.
@@ -4649,6 +4677,7 @@ cycle's PM selects capacity for its work. The refusal uses `409` with
 | `GET /api/teams/:id/context-usage` | None; returns recorded launch and blackboard read sizes per member (`member_scopes`) | Any paired device |
 | `GET /api/teams/:id/routing/:taskId` | None; explains the shadow or auto routing decision for a task | Any paired device |
 | `POST /api/teams/:id/reconcile-delivery`, `/reconcile-verification` | `requestId`, `revision`, reconciliation attestation fields (standalone runs) | Owner |
+| `POST /api/teams/:id/processes-ended` | `requestId` (UUID); states that a stopped command's or leftover processes have ended when the census reports `unknown` (not on the remote relay allowlist) | Owner |
 | `GET /api/teams/:id/members/:memberId/runtime`, `POST /api/teams/:id/members/:memberId/retire` | Inspect live process census or retire a member runtime tree (`SIGSTOP` -> `SIGKILL`) | Owner |
 | `POST /api/teams/:id/permissions/revoke`, `/routing/revoke` | `requestId`, `revision`; revokes active permission delegation or auto routing for the run | Owner |
 | `GET /api/teams/:id/bundle` | None; downloads the run's inspection bundle | Owner bearer key (owner CLI; session cookies refused) |

@@ -16,6 +16,7 @@ import {
   CALIBRATION_DEFAULT_PAIRS, CALIBRATION_MAX_PAIRS, CALIBRATION_MIN_PAIRS, CALIBRATION_RELEASES, CALIBRATION_RETRIES, calibrationSummary, type OrderingResult,
 } from "./judge-calibration-rules.js";
 import { labelDraw } from "./judge-package.js";
+import { sameModel } from "./permission-families.js";
 import {
   activeCalibration, calibrationJudgements, calibrationViews, dropJudgement, finishCalibration, finishJudgement, insertCalibration,
   insertJudgement, liveJudgements, readCalibration, releaseJudgement, releaseUnstartedJudgement, startJudgement, sweepJudge, type CalibrationEnd, type CalibrationPairRef, type CalibrationRow,
@@ -101,11 +102,9 @@ function pairStates(count: number, rows: readonly JudgementRow[]): Pair[] {
   return states;
 }
 
-function modelOf(db: EvidenceDb, trialId: string): { provider: string; model: string | null } | undefined {
+function profileOf(db: EvidenceDb, trialId: string): TrialPayload["configuration"]["profile"] | undefined {
   const row = db.get<{ payload: string }>("SELECT payload FROM eval_trials WHERE trial_id = ?", trialId);
-  if (row === undefined) return undefined;
-  const profile = db.open<TrialPayload>("eval_trials", trialId, row.payload).configuration.profile;
-  return { provider: profile.provider, model: profile.model ?? null };
+  return row === undefined ? undefined : db.open<TrialPayload>("eval_trials", trialId, row.payload).configuration.profile;
 }
 
 export class JudgeCalibrations {
@@ -327,8 +326,8 @@ export class JudgeCalibrations {
     const page = calibrationPairs(this.store, { projectId: cursor.projectId, ...(cursor.after === undefined || cursor.after === null ? {} : { after: cursor.after }), limit: CALIBRATION_PAGE });
     cursor.after = page.next;
     const own = (trialId: string) => {
-      const used = this.store.read(db => modelOf(db, trialId));
-      return used !== undefined && used.provider === judge.provider && used.model === (judge.model ?? null);
+      const used = this.store.read(db => profileOf(db, trialId));
+      return used !== undefined && sameModel(used, judge);
     };
     for (const pair of page.pairs) {
       if (own(pair.resolved.trialId) || own(pair.unresolved.trialId)) continue;

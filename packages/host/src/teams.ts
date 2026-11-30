@@ -7,8 +7,8 @@ import { lstatSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { type Config, type Session, isEvalSession } from "./types.js";
 import type { Manager } from "./manager.js";
-import { extendWitness, hostProcesses, liveWitness, newWitness, recordCommand, type HostProcesses, type ProcessWitness } from "./process-census.js";
-import { commandStillRunningEvent, leftoverView, notedLeftover, settledLeftover, type StoredLeftover } from "./team-leftover.js";
+import type { HostProcesses, ProcessWitness } from "./process-census.js";
+import { leftoverView, notedLeftover, type StoredLeftover } from "./team-leftover.js";
 import { writeSealed, unseal } from "./vault.js";
 import { accountSettingPrompt, type AttentionState, type Prompt } from "@infinite/attention";
 import { activeStageForRole, clearStopRefusedReason, evaluateStallRecovery, hasActiveControl, MEMBER_STALL_REASON, STOP_REFUSED_REASON, StopRefusalBackoff, syncObservedMemberState, type LivePromptRef } from "./stall-recovery.js";
@@ -40,7 +40,7 @@ import type { LinearService } from "./linear.js";
 import type { Readings } from "./readings.js";
 import type { ProjectSourceService } from "./project-source.js";
 import type { RepositoryGraphs } from "./repository-graphs.js";
-import { LEGACY_READ_ONLY_ROLE_CHANGED_FILES_REASON, TeamError, assertMemberReadOnly, assertTeamPath, ensureDefaultTeamRoot, ensureHostDirectory, commandScope, type CommandResult, type CommandScope, CommandStopUnconfirmed, teamCommand, teamGitArgs } from "./team-workspace.js";
+import { LEGACY_READ_ONLY_ROLE_CHANGED_FILES_REASON, TeamError, assertMemberReadOnly, assertTeamPath, ensureDefaultTeamRoot, ensureHostDirectory, type CommandResult, teamCommand, teamGitArgs } from "./team-workspace.js";
 import { CommandFence, HALT_CENSUS_MS, commandStopReasons, stopFenceLifted, stopFenced, type OwnerStatement, type TakenCensus } from "./team-command-fence.js";
 import { HOST_LOAD_REASON_PREFIX } from "./host-load.js";
 import { permissionEvidenceHash } from "./team-permissions.js";
@@ -54,11 +54,12 @@ import { TeamPublisher, type PublisherHost } from "./team-publisher.js";
 import { expireQueuedPermissionReview, isBenignFenceError, isBenignOutboxError, isBenignStopError, TeamDiagnostics, TrackedTaskSet, type TeamDiagnosticsSnapshot } from "./team-diagnostics.js";
 import { TeamReviewFeedback, type ReviewFeedbackHost } from "./team-review-feedback.js";
 import type { ReviewIntake } from "./review-feedback.js";
-import { TeamRecovery, automaticOperationRecoveryCodes, genericOperationFailureReason, interruptedOperationReason, recoverableOperationFailure, recoverableUnattributedResult, type RecoveryHost } from "./team-recovery.js";
+import { TeamRecovery, automaticOperationRecoveryCodes, interruptedOperationReason, recoverableOperationFailure, recoverableUnattributedResult, type RecoveryHost } from "./team-recovery.js";
 import { TeamConsumer, agentQuestionReason, checkTimeoutReason, invalidNoChangeReason, repairLimitReason, type ConsumerHost } from "./team-consumer.js";
 import { TeamCreator, type CreatorHost } from "./team-creator.js";
 import { TeamMutations, heldWaiting, runtimeUnavailableReason, type MutationsHost } from "./team-mutations.js";
 import { TeamLauncher, clock, holdsWorkerSlot, type LauncherHost } from "./team-launcher.js";
+import { TeamOperations, automaticRecoveryCodes, completedChecks, type OperationRecorder, type OperationsHost } from "./team-operations.js";
 export { checkTimeoutReason };
 export { repeatedCheckFailureReason } from "./team-consumer.js";
 import { runObjectiveView, type ObjectiveUnavailable } from "./objective-runs.js";
@@ -107,8 +108,6 @@ export type PendingOperation = { id: string; kind: "prepare" | "member" | "resul
   processesEnded?: OwnerStatement;
 };
 type OperationCensus = { pendingId: string; at: string; state: "running" | "in-use" | "ended" | "unknown"; recorded?: number; using?: number; detail?: string };
-const WITNESS_SAVE_MS = 200;
-type OperationRecorder = { pendingId: string; inFlight: number; spawning: number; sampling?: true; save?: NodeJS.Timeout };
 export type Stored = {
   run: TeamRun; fingerprint: string; receipts: Record<string, string>; prepared: boolean; root?: string; anchor?: string;
   goalPlanCorrectionRevision?: number;
@@ -155,7 +154,6 @@ export const commandLeftoverEvent = "A configured command exited while a process
 const promptTooLargeReason = "The accumulated team requirements exceed the prompt limit. Start a new team with consolidated requirements.";
 const missingAgentReportReason = "An agent exited without a valid structured report. Its task is unresolved.";
 const wrongAgentReportReason = "An agent's report does not match its assigned role.";
-const automaticRecoveryCodes = new Set(["agent-blocked", "agent-question", "missing-agent-report", "invalid-no-change", "wrong-agent-report"]);
 function roleAcceptsReport(role: TeamMember["role"], kind: NonNullable<TeamMember["report"]>["kind"]) {
   const expected: Record<TeamMember["role"], string[]> = {
     "permission-coordinator": ["permission-decision"], "project-manager": ["plan", "explore", "no-change"], scout: ["findings"],
@@ -165,10 +163,6 @@ function roleAcceptsReport(role: TeamMember["role"], kind: NonNullable<TeamMembe
 }
 const recoverableContinueCodes = new Set(["repair-limit", "team-prompt-too-large", "repeated-check-failure", "agent-blocked", "missing-agent-report"]);
 const verificationRecoveryReason = "A read-only verification command changed its workspace. Inspect the check evidence before resuming from the recorded integration commit.";
-function completedChecks(stored: Stored, revision: number) {
-  const checks = stored.run.checks.filter(check => check.revision === revision);
-  return checks.length > 0 && checks.every(check => (check.status === "passed" || check.status === "failed") && Boolean(check.finishedAt));
-}
 function validVerificationRecovery(stored: Stored) {
   const { run, pending, verificationRecovery } = stored;
   const head = run.headCommit;
@@ -247,6 +241,7 @@ export class TeamService {
   private readonly creator = new TeamCreator(this.creatorHost());
   private readonly mutations = new TeamMutations(this.mutationsHost());
   private readonly launcher = new TeamLauncher(this.launcherHost());
+  private readonly operations = new TeamOperations(this.operationsHost());
   private readonly permissions = new TeamPermissionReview(this.permissionHost());
   private readonly reviewFeedback = new TeamReviewFeedback((service => ({ get records() { return service.records; }, get config() { return service.config; },
     get key() { return service.key; }, get directory() { return service.directory; }, save: stored => service.save(stored), event: (stored, text) => service.event(stored, text),
@@ -714,21 +709,6 @@ export class TeamService {
     } catch (error) { if (!isBenignOutboxError(error, this.closed)) this.diag.warnUnexpected("flush-outbox", error); return false; }
   }
   private event(stored: Stored, text: string) { runEvent(stored.run, text); }
-  private async stillRunning(pending: PendingOperation) {
-    if (!pending.witness || process.platform === "win32") return undefined;
-    try {
-      const processes = this.options?.processes ?? hostProcesses;
-      if (!liveWitness(pending.witness, await processes.table())) return undefined;
-      await new Promise(resolve => setTimeout(resolve, 250));
-      return liveWitness(pending.witness, await processes.table());
-    } catch { return undefined; }
-  }
-  private holdLive(stored: Stored, pending: PendingOperation, live: ReturnType<typeof liveWitness>) {
-    if (!live) return;
-    const drained = stored.leftover?.operation === pending.id;
-    stored.leftover = notedLeftover(stored.leftover, live.witness, pending.id, timestamp());
-    if (!drained) this.event(stored, commandStillRunningEvent(live.count));
-  }
   private async noteLeftover(stored: Stored, result: CommandResult) {
     if (!result.leftover) return;
     await this.enqueue(stored.run.id, () => {
@@ -1392,210 +1372,28 @@ export class TeamService {
       throw new TeamError(409, "team-attempt-limit", `The team reached its limit of ${limit} agent attempts. Review its evidence before continuing.`);
     }
   }
-  private commandRecorder(stored: Stored, id: string): CommandScope {
-    const recorder: OperationRecorder = { pendingId: id, inFlight: 0, spawning: 0 };
-    this.recorders.set(stored.run.id, recorder);
-    const settle = () => { recorder.inFlight--; this.saveWitnessSoon(stored, recorder); };
-    const failed = () => new TeamError(409, "command-unavailable", "The team operation failed; the command was not started.");
-    this.saveWitnessSoon(stored, recorder);
+  private operationsHost(): OperationsHost {
+    const service = this;
     return {
-      starting: () => {
-        if (this.intent(stored, id)?.failure) return Promise.reject(failed());
-        recorder.inFlight++;
-        recorder.spawning++;
-        if (this.intent(stored, id)?.recording) return undefined;
-        return this.enqueue(stored.run.id, () => {
-          if (this.closed) throw new TeamError(409, "command-unavailable", "The host is stopping; the command was not started.");
-          const pending = this.intent(stored, id);
-          if (pending?.failure) throw failed();
-          if (!pending || pending.recording) return;
-          pending.recording = true;
-          try { this.save(stored); } catch (error) { delete pending.recording; throw error; }
-        }).catch(error => { recorder.inFlight--; recorder.spawning--; throw error; });
-      },
-      started: pid => {
-        recorder.spawning--;
-        const witness = this.intent(stored, id)?.witness;
-        if (pid === undefined || !witness) { settle(); return; }
-        if (process.platform !== "win32") recordCommand(witness, pid);
-        if (!recorder.sampling) {
-          recorder.sampling = true;
-          this.sampleWitness(stored, id, [250, 1000, 5000]);
-        }
-        const processes = this.options?.processes ?? hostProcesses;
-        void Promise.resolve().then(() => processes.start(pid)).then(start => this.enqueue(stored.run.id, () => {
-          const current = this.intent(stored, id)?.witness;
-          if (start && current) recordCommand(current, pid, start);
-        })).catch(() => {}).finally(settle);
-      },
+      get commands() { return service.commands; }, get closed() { return service.closed; },
+      save: stored => service.save(stored), event: (stored, text) => service.event(stored, text),
+      enqueue: (runId, task) => service.enqueue(runId, task),
+      assertBudget: (run, addingMember) => service.assertBudget(run, addingMember),
+      get options() { return service.options; }, get recorders() { return service.recorders; },
+      get sampleTimers() { return service.sampleTimers; }, get fence() { return service.fence; },
+      get replays() { return service.replays; }, get linear() { return service.linear; },
+      canResume: stored => service.canResume(stored),
+      queueAutomaticDeliveryRecovery: (stored, member, reason) => service.queueAutomaticDeliveryRecovery(stored, member, reason),
+      invalidatePermissionDecisions: (stored, reason, fenceAgent) => service.invalidatePermissionDecisions(stored, reason, fenceAgent),
+      recordPermissionRecoveryStep: (stored, request, step) => service.recordPermissionRecoveryStep(stored, request, step),
+      finishPermissionRecovery: (stored, request, status, cause, action, decision, consequence, decisionId) => service.finishPermissionRecovery(stored, request, status, cause, action, decision, consequence, decisionId),
     };
   }
-  private intent(stored: Stored, id: string) { return stored.pending?.id === id ? stored.pending : undefined; }
-  private recorderOf(stored: Stored, pending: PendingOperation) {
-    const recorder = this.recorders.get(stored.run.id);
-    return recorder?.pendingId === pending.id ? recorder : undefined;
-  }
-  private saveWitnessSoon(stored: Stored, recorder: OperationRecorder) {
-    if (recorder.save) { clearTimeout(recorder.save); this.sampleTimers.delete(recorder.save); }
-    const timer = setTimeout(() => {
-      this.sampleTimers.delete(timer);
-      if (recorder.save === timer) recorder.save = undefined;
-      void this.enqueue(stored.run.id, () => {
-        const pending = this.intent(stored, recorder.pendingId);
-        if (this.closed || !pending) return;
-        const open = pending.recording;
-        if (recorder.inFlight === 0) delete pending.recording;
-        try { this.save(stored); } catch (error) { if (open) pending.recording = open; throw error; }
-      }).catch(() => {});
-    }, WITNESS_SAVE_MS);
-    timer.unref();
-    this.sampleTimers.add(timer);
-    recorder.save = timer;
-  }
-  private sampleWitness(stored: Stored, id: string, delays: number[]) {
-    const delay = delays[0] ?? 15000;
-    const timer = setTimeout(() => {
-      this.sampleTimers.delete(timer);
-      if (this.closed || !this.intent(stored, id) || !this.commands.has(stored.run.id)) return;
-      const processes = this.options?.processes ?? hostProcesses;
-      void Promise.resolve().then(() => processes.table()).then(table => this.enqueue(stored.run.id, () => {
-        const witness = this.intent(stored, id)?.witness;
-        if (this.closed || !witness) return;
-        if (extendWitness(witness, table)) this.save(stored);
-      })).catch(() => {}).finally(() => this.sampleWitness(stored, id, delays.slice(1)));
-    }, delay);
-    timer.unref();
-    this.sampleTimers.add(timer);
-  }
-  private replaceCheck(stored: Stored, running: TeamRun["checks"][number], finished: TeamRun["checks"][number], observe?: () => void) {
-    return this.enqueue(stored.run.id, () => {
-      if (this.closed) return;
-      const index = stored.run.checks.indexOf(running);
-      if (index >= 0) stored.run.checks[index] = finished;
-      observe?.();
-      this.save(stored);
-    });
-  }
-  private operation<T>(stored: Stored, kind: NonNullable<Stored["pending"]>["kind"], perform: (signal: AbortSignal) => Promise<T>, complete: (value: T) => void,
-    sourceMember?: TeamMember, sourceWorkspace: "member" | "integration" = "member") {
-    if (stored.pending) throw new TeamError(409, "team-operation-running", "A team workspace operation is already running.");
-    const pending: PendingOperation = { id: randomUUID(), kind, revision: stored.run.revision, witness: newWitness(), recording: true,
-      ...(sourceMember ? { source: { memberId: sourceMember.memberId, role: sourceMember.role, cwd: sourceMember.cwd, baseCommit: sourceMember.baseCommit,
-        headCommit: stored.run.headCommit ?? sourceMember.baseCommit, workspace: sourceWorkspace } } : {}) };
-    const controller = new AbortController(); this.commands.set(stored.run.id, controller);
-    stored.pending = pending; this.save(stored);
-    void commandScope.run(this.commandRecorder(stored, pending.id), () => perform(controller.signal)).then(async value => {
-      const live = await this.stillRunning(pending);
-      return this.enqueue(stored.run.id, () => {
-      if (this.closed || stored.pending?.id !== pending.id) return;
-      this.commands.delete(stored.run.id);
-      stored.leftover = settledLeftover(stored.leftover, pending);
-      this.holdLive(stored, pending, live);
-      try { this.assertBudget(stored.run); } catch (error) { this.block(stored, error); return; }
-      if (stored.run.stopReason) { this.block(stored, new TeamError(409, "goal-budget-exhausted", "The goal exhausted its execution budget.")); return; }
-      const held = ["paused", "cancelled", "blocked"].includes(stored.run.status) ? stored.run.status : undefined;
-      stored.pending = undefined;
-      try { complete(value); } catch (error) { this.block(stored, error); }
-      if (held) stored.run.status = held;
-      this.save(stored);
-    });
-    }, error => this.enqueue(stored.run.id, async () => {
-      if (this.closed || stored.pending?.id !== pending.id) return;
-      this.commands.get(stored.run.id)?.abort();
-      this.commands.delete(stored.run.id);
-      stored.leftover = settledLeftover(stored.leftover, pending);
-      const failed = stored.pending, recorder = this.recorderOf(stored, failed);
-      if (recorder?.spawning === 0 && (process.platform !== "win32" || recorder.inFlight === 0)) delete failed.recording;
-      failed.failure = { code: error instanceof TeamError ? error.code : "workspace-operation-failed",
-        reason: error instanceof Error ? error.message : "A team workspace operation failed.", at: timestamp() };
-      this.save(stored);
-      const live = error instanceof CommandStopUnconfirmed ? undefined : await this.stillRunning(pending);
-      if (this.closed || stored.pending?.id !== pending.id) return;
-      this.holdLive(stored, pending, live);
-      this.block(stored, error);
-      this.fence.watch(stored);
-    })).catch(() => {});
-  }
-  private block(stored: Stored, error: unknown, sourceMember?: TeamMember) {
-    if (stored.run.replay) return void this.replays.blocked(stored, error);
-    const pending = stored.pending, run = stored.run;
-    const code = error instanceof TeamError ? error.code : undefined;
-    if (!pending && sourceMember?.role === "delivery" && sourceMember.report?.kind === "blocked" &&
-        this.queueAutomaticDeliveryRecovery(stored, sourceMember, sourceMember.report.summary)) return;
-    const operationSource = pending && recoverableOperationFailure(stored, pending);
-    const unattributedOperation = pending && recoverableUnattributedResult(stored, pending);
-    if ((operationSource || unattributedOperation) && !stored.deliveryAttempt && !run.deliveryReceipt && !deliveredAtRevision(run) && !run.stopReason &&
-        !run.permissionsRevokedAt && (!run.linearTracking || run.linear?.status === "synced") && !["paused", "cancelled"].includes(run.status) &&
-        !["pause", "cancel", "steer"].includes(stored.halt ?? "")) {
-      const attempts = run.recovery?.attempts ?? 0;
-      const source = { code: pending!.failure?.code ?? "unattributed-result", memberId: operationSource?.memberId ?? "unattributed", revision: pending!.revision,
-        ...(operationSource?.report ? { reportKind: operationSource.report.kind } : {}),
-        reason: pending!.failure?.reason ?? (error instanceof Error ? error.message : "A retained result intent needs coordinator diagnosis."), at: pending!.failure?.at ?? timestamp() };
-      if (attempts < automaticRecoveryLimit) {
-        run.recovery = { attempts: attempts + 1, status: "stopping", source };
-        this.commands.get(run.id)?.abort();
-        void this.invalidatePermissionDecisions(stored, "The team is stopping members before an automatic PM recovery.").catch(error => console.warn("Team permission invalidation failed during automatic recovery.", error));
-        run.status = "planning"; stored.halt = "block"; run.blockCode = source.code; run.reason = source.reason;
-        this.event(stored, "The project manager will diagnose the retained result after write-capable members stop; no result intent will be replayed.");
-        this.save(stored); return;
-      }
-      run.recovery = { attempts, status: "exhausted", source };
-    }
-    const permissionUncertain = (run.permissionDecisions ?? []).some(decision => ["pending", "reviewing", "approved", "answering", "escalated", "uncertain"].includes(decision.status));
-    const recoverable = Boolean(code && automaticRecoveryCodes.has(code) && sourceMember && sourceMember.revision === run.revision &&
-      sourceMember.role !== "delivery" && sourceMember.role !== "permission-coordinator" && !pending && !stored.deliveryAttempt &&
-      !run.deliveryReceipt && !deliveredAtRevision(run) && !run.stopReason && !run.permissionsRevokedAt && !permissionUncertain &&
-      (!run.linearTracking || run.linear?.status === "synced") && !["paused", "cancelled"].includes(run.status));
-    if (recoverable && code && sourceMember) {
-      const attempts = run.recovery?.attempts ?? 0;
-      const source = { code, memberId: sourceMember.memberId, revision: sourceMember.revision,
-        ...(sourceMember.report ? { reportKind: sourceMember.report.kind } : {}), reason: error instanceof Error ? error.message : "A team member needs a corrected plan.", at: timestamp() };
-      if (attempts < automaticRecoveryLimit) {
-        run.recovery = { attempts: attempts + 1, status: "stopping", source };
-        this.commands.get(run.id)?.abort();
-        void this.invalidatePermissionDecisions(stored, "The team is stopping members before an automatic PM recovery.").catch(error => console.warn("Team permission invalidation failed during automatic recovery.", error));
-        run.status = "planning"; stored.halt = "block"; run.blockCode = code; run.reason = source.reason;
-        this.event(stored, `The project manager will diagnose ${sourceMember.title}'s ${code} report after all active members stop.`);
-        this.save(stored); return;
-      }
-      run.recovery = { attempts, status: "exhausted", source };
-    } else if (run.recovery) {
-      run.recovery.status = "exhausted";
-    }
-    for (const request of run.permissionRecovery?.requests ?? []) if (livePermissionRecoveryStatuses.has(request.status)) {
-      const cause = error instanceof Error ? error.message : "The team became blocked during permission recovery.";
-      const latest = request.latestDecisionId ? run.permissionDecisions?.find(item => item.id === request.latestDecisionId) : undefined;
-      const uncertainAnswer = latest?.status === "answering" || latest?.status === "uncertain";
-      this.recordPermissionRecoveryStep(stored, request, { ...(request.latestDecisionId ? { decisionId: request.latestDecisionId } : {}), cause,
-        action: "team-blocked", decision: "stop-recovery", consequence: uncertainAnswer ? "An answer may have been sent; inspect the target session before further action." :
-          "No answer is in flight; the retained prompt remains for owner review." });
-      this.finishPermissionRecovery(stored, request, "interrupted", cause, "team-blocked", "stop-recovery", uncertainAnswer ?
-        "An answer may have been sent; inspect the target session before further action. Command execution remains unknown." :
-        "No answer is in flight; the retained prompt remains for owner review.", request.latestDecisionId);
-    }
-    const failure = error instanceof TeamError && (error.code === "setup-changed-files" || error.code === "verification-changed-files") ? error.code : undefined;
-    if (failure && pending?.kind === "check" && pending.revision === run.revision && run.status === "verifying" &&
-        run.headCommit && commitId.test(run.headCommit) && stored.checkHead !== run.headCommit && !stored.deliveryAttempt &&
-        !run.deliveryReceipt && !run.stopReason && !stored.halt && completedChecks(stored, run.revision)) {
-      stored.verificationRecovery = { pendingId: pending.id, pendingKind: "check", revision: pending.revision, headCommit: run.headCommit, failure };
-    } else if (pending?.kind === "check") delete stored.verificationRecovery;
-    this.commands.get(stored.run.id)?.abort();
-    void this.invalidatePermissionDecisions(stored, "The team became blocked before the permission request could be answered.").catch(error => console.warn("Team permission invalidation failed while blocking the run.", error));
-    if (!["paused", "cancelled"].includes(stored.run.status)) { stored.run.status = "blocked"; stored.halt = "block"; }
-    if (run.deliveryRecovery && run.deliveryRecovery.status !== "complete") {
-      run.deliveryRecovery.status = "exhausted";
-      if (run.recovery) run.recovery.status = "exhausted";
-    }
-    stored.run.blockCode = code;
-    stored.run.reason = stored.run.stopReason === "deadline" ? "The goal reached its deadline. Active work is being stopped and retained for inspection."
-      : stored.run.stopReason === "member-limit" ? "The goal reached this run's agent attempt limit. Active work is being stopped and retained for inspection."
-        : error instanceof TeamError ? error.message : genericOperationFailureReason;
-    if (this.options?.events) stored.ledgerBlockSource = sourceMember?.memberId ?? pending?.source?.memberId;
-    this.event(stored, stored.run.reason); this.save(stored); this.trackBlocked(stored);
-  }
-  private trackBlocked(stored: Stored) {
-    if (stored.run.status === "blocked") this.linear?.updateTeam(stored.run, stored.run.linearTracking === true, this.canResume(stored));
-  }
+  private recorderOf(...args: Parameters<TeamOperations["recorderOf"]>) { return this.operations.recorderOf(...args); }
+  private replaceCheck(...args: Parameters<TeamOperations["replaceCheck"]>) { return this.operations.replaceCheck(...args); }
+  private operation<T>(stored: Stored, kind: NonNullable<Stored["pending"]>["kind"], perform: (signal: AbortSignal) => Promise<T>, complete: (value: T) => void, sourceMember?: TeamMember, sourceWorkspace?: "member" | "integration") { return this.operations.operation(stored, kind, perform, complete, sourceMember, sourceWorkspace); }
+  private block(...args: Parameters<TeamOperations["block"]>) { return this.operations.block(...args); }
+  private trackBlocked(...args: Parameters<TeamOperations["trackBlocked"]>) { return this.operations.trackBlocked(...args); }
   private hasLaunch(member: TeamMember) {
     try { this.manager.meta(member.sessionId); return true; }
     catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }

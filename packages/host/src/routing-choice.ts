@@ -4,7 +4,7 @@ import { limitPressure } from "./routing-headroom.js";
 import { betaMean, betaSd } from "./routing-posterior.js";
 import { betaSample, candidateSeed } from "./routing-sample.js";
 import type { Basis, CandidateRecord, CostBasis, ProfilePosterior, ProviderHeadroom, RoutingKnobs, RoutingPoint, RuleRemoval } from "./routing-types.js";
-import type { TeamLineup, TeamModelProfile } from "./team-types.js";
+import { fixedRuleFailure, type TeamLineup, type TeamModelProfile } from "./team-types.js";
 import type { Provider } from "./types.js";
 
 export const TIER_COSTS = { light: 0.40, strong: 2.20 } as const;
@@ -31,8 +31,8 @@ export function screenProfiles(profiles: readonly TeamModelProfile[], lineup: Pi
   limited: ReadonlySet<Provider>): Screened[] {
   return profiles.map(profile => {
     const identity = identityOf(profile);
-    if (profile.dataUse === "contributor" && !knobs.allowContributor) return { profile, identity, removed: "contributor" };
-    if (profile.model === lineup.reviewer.model) return { profile, identity, removed: "reviewer-model" };
+    const fixed = fixedRuleFailure(lineup, knobs, profile);
+    if (fixed) return { profile, identity, removed: fixed };
     if (limited.has(profile.provider)) return { profile, identity, removed: "limited" };
     return { profile, identity };
   });

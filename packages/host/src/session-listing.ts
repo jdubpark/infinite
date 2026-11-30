@@ -70,8 +70,11 @@ export class SealedFileCache<T> {
     if (hit && hit.key === key) return structuredClone(hit.value);
     this.entries.delete(id);
     const value = this.parse(id, readFileSync(file, "utf8"), info.mtimeMs);
-    if (now - Math.max(info.mtimeMs, info.ctimeMs) >= SETTLED_MS) this.entries.set(id, { key, value });
-    return structuredClone(value);
+    if (now - Math.max(info.mtimeMs, info.ctimeMs) >= SETTLED_MS) {
+      this.entries.set(id, { key, value });
+      return structuredClone(value);
+    }
+    return value;
   }
 
   retain(ids: ReadonlySet<string>, now: number) {

@@ -7,6 +7,7 @@ import hmac
 import importlib.util
 import json
 import sys
+import time
 from pathlib import Path
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
@@ -26,24 +27,31 @@ def reconcile(controller, config, state, api):
     secret = controller.private_file(Path(config["webhookSecretFile"]))
     token_file = Path(config["githubTokenFile"])
     token = controller.private_file(token_file) if token_file.exists() else None
+    started_at_ns = time.time_ns()
+    started_at = started_at_ns // 1_000_000_000
 
-    def submit(event, ref, sha, payload):
-        identity = json.dumps([repo, event, ref, sha], separators=(",", ":")).encode()
+    def submit(event, ref, sha, payload, head_ref=None):
+        parts = [repo, event, ref, head_ref, sha] if head_ref is not None else [repo, event, ref, sha]
+        identity = json.dumps(parts, separators=(",", ":")).encode()
         body = json.dumps({"repository": {"full_name": repo}, **payload}).encode()
         headers = {"X-GitHub-Event": event, "X-GitHub-Delivery": "sync-" + hashlib.sha256(identity).hexdigest(),
                    "X-Hub-Signature-256": "sha256=" + hmac.new(secret, body, hashlib.sha256).hexdigest()}
-        status, message = controller.receive(config, state, body, headers, api)
+        status, message = controller.receive(config, state, body, headers, api, update_heads=False)
         if status != 202:
             raise ValueError(f"controller refused observed revision: {message}")
 
+    observed_branches = {}
+    submissions = []
     for ref in config["refs"]:
         branch = ref.removeprefix("refs/heads/")
         tip = github_json(f"{endpoint}/branches/{quote(branch, safe='')}", token)
         if tip.get("name") != branch:
             raise ValueError("branch returned by GitHub differs from enrollment")
         sha = tip["commit"]["sha"]
-        submit("push", ref, sha, {"ref": ref, "after": sha})
+        observed_branches[ref] = sha
+        submissions.append(("push", ref, sha, {"ref": ref, "after": sha}, None))
 
+    observed_pulls = {}
     page = 1
     while True:
         query = urlencode({"state": "open", "sort": "created", "direction": "asc", "per_page": 100, "page": page})
@@ -57,13 +65,21 @@ def reconcile(controller, config, state, api):
             if (ref not in config["refs"] or (base.get("repo") or {}).get("full_name") != repo
                     or source.get("full_name") != repo or source.get("fork") is True):
                 continue
+            head_ref = head["ref"]
             accepted = {key: {"ref": side["ref"], "repo": {"full_name": repo}}
                         for key, side in (("base", base), ("head", head))}
             accepted["head"]["sha"] = head["sha"]
-            submit("pull_request", ref, head["sha"], {"action": "synchronize", "pull_request": accepted})
+            observed_pulls[controller.pull_key(ref, head_ref)] = {"sha": head["sha"], "ref": ref, "headRef": head_ref}
+            submissions.append(("pull_request", ref, head["sha"], {"action": "synchronize", "pull_request": accepted}, head_ref))
         if len(pulls) < 100:
-            return
+            break
         page += 1
+
+    heads = controller.record_observed_heads(config, state, observed_branches, observed_pulls, started_at, started_at_ns=started_at_ns)
+    active = controller.active_head_shas(heads)
+    for event, ref, sha, payload, head_ref in submissions:
+        if sha in active:
+            submit(event, ref, sha, payload, head_ref)
 
 
 def main():

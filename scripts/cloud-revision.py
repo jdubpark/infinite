@@ -7,6 +7,7 @@ import argparse
 import fcntl
 import hashlib
 import hmac
+import importlib.util
 import json
 import os
 import re
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -220,37 +222,56 @@ def atomic_json(path: Path, value: dict) -> None:
             os.unlink(tmp)
 
 
+def load_heads_module():
+    path = Path(__file__).resolve().parent / "cloud-revision/heads.py"
+    spec = importlib.util.spec_from_file_location("infinite_cloud_revision_heads", path)
+    if spec is None or spec.loader is None:
+        raise RevisionError("trusted heads module is unavailable")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+HEADS = load_heads_module()
+valid_head_ref = HEADS.valid_head_ref
+pull_key = HEADS.pull_key
+active_head_shas = HEADS.active_head_shas
+
+
 def event_from(payload: dict, event: str, config: dict) -> dict | None:
     repository = payload.get("repository")
     if not isinstance(repository, dict) or repository.get("full_name") != config["repository"]:
         raise RevisionError("event repository is not enrolled")
-    ref = None
-    sha = None
+    ref, sha, head_ref, out_event = None, None, None, event
     if event == "push":
-        ref = payload.get("ref")
-        sha = payload.get("after")
+        ref, sha = payload.get("ref"), payload.get("after")
         if sha == "0" * len(str(sha)):
             return None
     elif event == "pull_request":
-        if payload.get("action") not in {"opened", "reopened", "synchronize", "ready_for_review"}:
+        action = payload.get("action")
+        if action not in {"opened", "reopened", "synchronize", "ready_for_review", "closed"}:
             return None
         pr = payload.get("pull_request")
-        if not isinstance(pr, dict):
+        base, head = (pr.get("base") or {}, pr.get("head") or {}) if isinstance(pr, dict) else (None, None)
+        if not isinstance(base, dict) or not isinstance(head, dict):
             raise RevisionError("malformed pull request event")
-        base = pr.get("base") or {}
-        head = pr.get("head") or {}
-        base_repo = base.get("repo") or {}
-        head_repo = head.get("repo") or {}
+        base_repo, head_repo = base.get("repo") or {}, head.get("repo") or {}
         if base_repo.get("full_name") != config["repository"] or head_repo.get("full_name") != config["repository"] or head_repo.get("fork") is True:
             raise RevisionError("fork and foreign-repository heads are not trusted")
-        base_ref = base.get("ref")
-        ref = f"refs/heads/{base_ref}" if isinstance(base_ref, str) else None
-        sha = head.get("sha")
+        ref = f"refs/heads/{base.get('ref')}" if isinstance(base.get("ref"), str) else None
+        head_ref, sha = head.get("ref"), head.get("sha")
+        if not valid_head_ref(head_ref):
+            raise RevisionError("invalid pull request head ref")
+        if action == "closed":
+            out_event = "pull_request_closed"
     else:
         return None
     if ref not in config["refs"] or not isinstance(sha, str) or not SHA.fullmatch(sha):
         raise RevisionError("event ref or revision is outside the enrollment")
-    return {"event": event, "ref": ref, "sha": sha, "receivedAt": int(time.time())}
+    now_ns = time.time_ns()
+    return {"event": out_event, "ref": ref, "sha": sha, "receivedAt": now_ns // 1_000_000_000, "receivedAtNs": now_ns,
+            **({"headRef": head_ref} if head_ref is not None else {})}
 
 
 def publish(config: dict, token: bytes, sha: str, state: str, description: str, api: str) -> None:
@@ -263,6 +284,14 @@ def publish(config: dict, token: bytes, sha: str, state: str, description: str, 
 
 def publish_current(config: dict, sha: str, state: str, description: str, api: str) -> None:
     publish(config, private_file(Path(config["githubTokenFile"])), sha, state, description, api)
+
+
+HEADS_DEPS = HEADS.HeadsDeps(RevisionError, private_file, atomic_json, config_digest, publish_current)
+load_heads = partial(HEADS.load_heads, deps=HEADS_DEPS)
+update_heads_for_event = partial(HEADS.update_heads_for_event, deps=HEADS_DEPS)
+record_observed_heads = partial(HEADS.record_observed_heads, deps=HEADS_DEPS)
+apply_superseded = partial(HEADS.apply_superseded, deps=HEADS_DEPS)
+mark_superseded = partial(HEADS.mark_superseded, deps=HEADS_DEPS)
 
 
 def git(root: Path, *args: str, env: dict | None = None) -> str:
@@ -445,6 +474,12 @@ def verification_attempts(job: dict) -> int:
     return max(0, int(job.get("attempts", 0)) - int(job.get("admissionWaits", 0)))
 
 
+def is_capacity_wait_recoverable(job_path: Path, job: dict, config: dict) -> bool:
+    return (job.get("result") == "error" and job.get("publishedResult") == "error"
+            and job.get("error") == "RevisionError: cloud launcher returned no receipt"
+            and "receiptSha256" not in job and confirmed_capacity_wait(job_path, job, config))
+
+
 def run_job(config: dict, state: Path, job_path: Path, api: str) -> None:
     worker_lock_path = job_path.with_suffix(".worker.lock")
     queue_lock_path = job_path.with_suffix(".queue.lock")
@@ -454,17 +489,15 @@ def run_job(config: dict, state: Path, job_path: Path, api: str) -> None:
             fcntl.flock(queue_lock, fcntl.LOCK_EX)
             job = json.loads(job_path.read_text(encoding="utf-8"))
             sha = job["sha"]
-            if job.get("configDigest") != config_digest(config):
+            digest = config_digest(config)
+            if job.get("configDigest") != digest:
                 raise RevisionError("queued event belongs to a different enrollment")
-            if (job.get("result") == "error" and job.get("publishedResult") == "error"
-                    and job.get("error") == "RevisionError: cloud launcher returned no receipt"
-                    and "receiptSha256" not in job
-                    and confirmed_capacity_wait(job_path, job, config)):
+            heads = load_heads(config, state)
+            if is_capacity_wait_recoverable(job_path, job, config) and not HEADS.sha_superseded(job, heads, digest):
                 evidence = preserve_terminal_evidence(job_path, job)
                 publish_current(config, sha, "pending", "Cloud verification queued", api)
                 job.setdefault("terminalEvidence", evidence)
-                prior_admission_waits = int(job.get("admissionWaits", 0))
-                job["admissionWaits"] = prior_admission_waits + 1
+                job["admissionWaits"] = int(job.get("admissionWaits", 0)) + 1
                 for key in ("result", "description", "error", "completedAt", "publishedResult"):
                     job.pop(key, None)
                 job["pendingPublished"] = True
@@ -474,6 +507,9 @@ def run_job(config: dict, state: Path, job_path: Path, api: str) -> None:
                     publish_current(config, sha, job["result"], job["description"], api)
                     job["publishedResult"] = job["result"]
                     atomic_json(job_path, job)
+                return
+            if job.get("superseded") is True or HEADS.is_superseded(job, heads, digest):
+                apply_superseded(config, job_path, job, api)
                 return
             if verification_attempts(job) >= MAX_ATTEMPTS:
                 job["result"] = "error"
@@ -536,15 +572,8 @@ def run_job(config: dict, state: Path, job_path: Path, api: str) -> None:
             job["lastAdmissionWaitAt"] = int(time.time())
             for key in ("result", "description", "error", "completedAt", "publishedResult"):
                 job.pop(key, None)
-            with queue_lock_path.open("a+b") as queue_lock:
-                fcntl.flock(queue_lock, fcntl.LOCK_EX)
-                current = json.loads(job_path.read_text(encoding="utf-8"))
-                for key, value in job.items():
-                    if key != "deliveries":
-                        current[key] = value
-                atomic_json(job_path, current)
-            return
-        job["completedAt"] = int(time.time())
+        else:
+            job["completedAt"] = int(time.time())
         with queue_lock_path.open("a+b") as queue_lock:
             fcntl.flock(queue_lock, fcntl.LOCK_EX)
             current = json.loads(job_path.read_text(encoding="utf-8"))
@@ -552,12 +581,16 @@ def run_job(config: dict, state: Path, job_path: Path, api: str) -> None:
                 if key != "deliveries":
                     current[key] = value
             atomic_json(job_path, current)
-            publish_current(config, sha, current["result"], current["description"], api)
-            current["publishedResult"] = current["result"]
-            atomic_json(job_path, current)
+            if not validated_capacity_wait:
+                publish_current(config, sha, current["result"], current["description"], api)
+                current["publishedResult"] = current["result"]
+                atomic_json(job_path, current)
 
 
-def receive(config: dict, state: Path, body: bytes, headers: dict[str, str], api: str) -> tuple[int, str]:
+run_pending = partial(HEADS.run_pending, run_job=run_job, is_capacity_wait_recoverable=is_capacity_wait_recoverable, deps=HEADS_DEPS)
+
+
+def receive(config: dict, state: Path, body: bytes, headers: dict[str, str], api: str, *, update_heads: bool = True) -> tuple[int, str]:
     headers = {key.lower(): value for key, value in headers.items()}
     secret = private_file(Path(config["webhookSecretFile"]))
     signature = headers.get("x-hub-signature-256", "")
@@ -569,29 +602,50 @@ def receive(config: dict, state: Path, body: bytes, headers: dict[str, str], api
         delivery = headers.get("x-github-delivery", "")
         if not NAME.fullmatch(delivery):
             raise RevisionError("invalid delivery id")
-        event = headers.get("x-github-event", "")
-        accepted = event_from(payload, event, config)
+        accepted = event_from(payload, headers.get("x-github-event", ""), config)
         if accepted is None:
             return 202, "ignored"
-        accepted["delivery"] = delivery
-        accepted["configDigest"] = config_digest(config)
-        digest = hashlib.sha256((config_digest(config) + accepted["sha"]).encode()).hexdigest()
-        queue = state / "jobs" / (digest + ".json")
+        if accepted["event"] == "pull_request_closed":
+            update_heads_for_event(config, state, accepted)
+            return 202, "closed"
+        accepted["delivery"], accepted["configDigest"] = delivery, config_digest(config)
+        queue = state / "jobs" / (hashlib.sha256((config_digest(config) + accepted["sha"]).encode()).hexdigest() + ".json")
         with queue.with_suffix(".queue.lock").open("a+b") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             current = json.loads(queue.read_text(encoding="utf-8")) if queue.exists() else None
-            delivery_record = {key: accepted[key] for key in ("delivery", "event", "ref", "sha", "receivedAt")}
+            delivery_record = {key: accepted[key] for key in ("delivery", "event", "ref", "sha", "receivedAt", "receivedAtNs", "headRef") if key in accepted}
+            deliveries = current.setdefault("deliveries", []) if current is not None else []
+            matching = next((item for item in deliveries if item.get("delivery") == delivery), None)
+            is_new_delivery = current is None or matching is None
+            if update_heads and is_new_delivery:
+                update_heads_for_event(config, state, accepted)
             if current is None:
                 check, _mode = check_argv(config)
                 command_hash = hashlib.sha256(json.dumps(check, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
                 current = {**accepted, "attempts": 0, "admissionWaits": 0, "runner": config["runner"], "profileSha256": config["profileSha256"], "commandSha256": command_hash, "deliveries": [delivery_record]}
-            elif not any(item.get("delivery") == delivery for item in current.get("deliveries", [])):
-                current.setdefault("deliveries", []).append(delivery_record)
+            else:
+                reactivate = current.get("superseded") is True and current.get("result") not in {"success", "failure", "error"}
+                if reactivate and update_heads and not is_new_delivery:
+                    reactivate = False
+                elif reactivate and not update_heads:
+                    heads = load_heads(config, state)
+                    reactivate = heads is None or accepted["sha"] in active_head_shas(heads)
+                if reactivate:
+                    for key in ("superseded", "supersededAt", "supersededPublished", "pendingPublished"):
+                        current.pop(key, None)
+                    current["receivedAt"], current["receivedAtNs"] = accepted["receivedAt"], accepted["receivedAtNs"]
+                if matching is None:
+                    deliveries.append(delivery_record)
+                elif reactivate:
+                    matching.update(receivedAt=accepted["receivedAt"], receivedAtNs=accepted["receivedAtNs"],
+                                    **({"headRef": delivery_record["headRef"]} if "headRef" in delivery_record else {}))
+                elif "headRef" in delivery_record and "headRef" not in matching:
+                    matching["headRef"] = delivery_record["headRef"]
             atomic_json(queue, current)
             try:
                 result = current.get("result") if current.get("result") in {"success", "failure", "error"} else "pending"
                 description = current.get("description", "Cloud verification queued")
-                if result == "pending" and not current.get("pendingPublished"):
+                if result == "pending" and not current.get("superseded") and not current.get("pendingPublished"):
                     publish_current(config, accepted["sha"], result, description, api)
                     current["pendingPublished"] = True
                     atomic_json(queue, current)
@@ -620,14 +674,7 @@ def main() -> int:
         state = state_dir(config)
         pin_enrollment(config, state)
         if args.once:
-            failures = 0
-            for job in sorted((state / "jobs").glob("*.json")):
-                try:
-                    run_job(config, state, job, args.api)
-                except Exception as error:
-                    failures += 1
-                    print(f"cloud-revision: job failed: {type(error).__name__}: {error}", file=sys.stderr)
-            return 1 if failures else 0
+            return 1 if run_pending(config, state, args.api) else 0
         if not args.serve or args.host != "127.0.0.1" or not (1 <= args.port <= 65535):
             raise RevisionError("choose --once or --serve on loopback")
 

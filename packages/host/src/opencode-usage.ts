@@ -60,15 +60,44 @@ export function nestedToolsFromRunLine(line: unknown): { tool: string; toolUseId
 }
 
 export class JsonLineAssembler {
-  private partial = "";
+  private parts: string[] = [];
+  private partialLen = 0;
   private discarding = false;
 
   push(chunk: string): unknown[] {
-    const lines = (this.partial + chunk).split("\n");
-    this.partial = lines.pop()!;
+    let start = 0;
     const objects: unknown[] = [];
-    for (const raw of lines) {
-      if (this.discarding) { this.discarding = false; continue; }
+    while (true) {
+      const nl = chunk.indexOf("\n", start);
+      if (nl < 0) {
+        const tail = start === 0 ? chunk : chunk.slice(start);
+        if (!this.discarding && tail.length > 0) {
+          if (this.partialLen + tail.length > MAX_PARTIAL_LINE) {
+            this.parts.length = 0;
+            this.partialLen = 0;
+            this.discarding = true;
+          } else {
+            this.parts.push(tail);
+            this.partialLen += tail.length;
+          }
+        }
+        break;
+      }
+      const segment = chunk.slice(start, nl);
+      start = nl + 1;
+      if (this.discarding) {
+        this.discarding = false;
+        continue;
+      }
+      const totalLen = this.partialLen + segment.length;
+      if (totalLen > MAX_PARTIAL_LINE) {
+        this.parts.length = 0;
+        this.partialLen = 0;
+        continue;
+      }
+      const raw = this.parts.length === 0 ? segment : (this.parts.push(segment), this.parts.join(""));
+      this.parts.length = 0;
+      this.partialLen = 0;
       const line = raw.trim();
       if (!line.startsWith("{")) continue;
       try {
@@ -76,7 +105,6 @@ export class JsonLineAssembler {
         if (value && typeof value === "object" && !Array.isArray(value)) objects.push(value);
       } catch {}
     }
-    if (this.partial.length > MAX_PARTIAL_LINE) { this.partial = ""; this.discarding = true; }
     return objects;
   }
 }

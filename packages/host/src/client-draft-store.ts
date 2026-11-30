@@ -1,11 +1,37 @@
 import { createHash, hkdfSync, randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { unseal, writeSealed } from "./vault.js";
+import { unsealWith, writeSealed } from "./vault.js";
 
 export type LocalDraft = { text: string; state: "draft" | "uncertain"; requestId?: string };
 type StoredDraft = LocalDraft & { pid: number; updatedAt: number };
 const validText = (text: unknown): text is string => typeof text === "string" && text.length <= 32000 && !/[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(text);
+function parseStoredDraft(raw: unknown): StoredDraft {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("Invalid draft record");
+  }
+  const record = raw as Record<string, unknown>;
+  if (
+    !validText(record.text)
+    || (record.state !== "draft" && record.state !== "uncertain")
+    || typeof record.pid !== "number"
+    || !Number.isSafeInteger(record.pid)
+    || record.pid < 0
+    || typeof record.updatedAt !== "number"
+    || !Number.isFinite(record.updatedAt)
+    || (record.requestId !== undefined && typeof record.requestId !== "string")
+    || (record.state === "uncertain" && !/^[a-f0-9-]{36}$/.test(record.requestId ?? ""))
+  ) {
+    throw new Error("Invalid draft record");
+  }
+  return {
+    text: record.text,
+    state: record.state,
+    pid: record.pid,
+    updatedAt: record.updatedAt,
+    ...(record.requestId !== undefined ? { requestId: record.requestId } : {}),
+  };
+}
 const alive = (pid: number) => {
   if (pid === 0) return false;
   try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
@@ -50,8 +76,7 @@ export function localDraftStore(configFile: string, identity: { origin: string; 
           try {
             const stat = fstatSync(fd);
             if (!stat.isFile() || stat.size > 512 * 1024 || (stat.mode & 0o077) || (process.getuid && stat.uid !== process.getuid())) throw new Error("Unsafe draft record");
-            const draft = unseal<StoredDraft>(key, scope, readFileSync(fd, "utf8"));
-            if (!validText(draft.text) || !["draft", "uncertain"].includes(draft.state) || !Number.isSafeInteger(draft.pid) || draft.pid < 0 || !Number.isFinite(draft.updatedAt) || (draft.state === "uncertain" && !/^[a-f0-9-]{36}$/.test(draft.requestId ?? ""))) throw new Error("Invalid draft record");
+            const draft = unsealWith(key, scope, readFileSync(fd, "utf8"), parseStoredDraft);
             if (draft.text && !alive(draft.pid)) candidates.push({ path, value: draft });
           } finally { closeSync(fd); }
         }

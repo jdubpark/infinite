@@ -229,10 +229,15 @@ test("pairs judged by the judge's own model are skipped", () => {
   const f = ready();
   try {
     seedPairs(f, "P", 31, [0]);
+    addGroup(f, "P", "g-t-P-routed", 0);
+    addTask(f, "P", "t-P-routed", "g-t-P-routed");
+    addTrial(f, "P", "t-P-routed", true, { ...JUDGE, provider: "opencode", model: "vendor/Judge-Model" } as TeamModelProfile);
+    addTrial(f, "P", "t-P-routed", false, OTHER);
     const id = created(f);
     const tasks = f.store.read(db => readCalibration(db, id)?.payload.pairs.map(pair => pair.taskId) ?? []);
     assert.equal(tasks.length, 30);
     assert.equal(tasks.includes("t-P-000"), false);
+    assert.equal(tasks.includes("t-P-routed"), false, "The judge's model through another provider is its own model");
   } finally { f.close(); }
 });
 

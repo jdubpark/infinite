@@ -9,7 +9,7 @@ import { ROUTE_INPUT_LIMIT, type RouteReading } from "./intake-route.js";
 import type { Summarizer } from "./summary.js";
 import type { Manager } from "./manager.js";
 import type { Config, Session } from "./types.js";
-import { unseal, writeSealed } from "./vault.js";
+import { unsealWith, writeSealed } from "./vault.js";
 
 export type SessionReading = {
   now?: { text: string; source: "jev"; for: string; at: string };
@@ -68,6 +68,81 @@ function defaultTitle(title: string, generatedTitle?: boolean) {
 function keyOf(id: string, type: Key, hash: string) { return `${id}:${type}:${hash}`; }
 function pairOf(id: string, type: Key) { return `${id}:${type}`; }
 function firstLine(prompt: string) { return prompt.split(/\r?\n/, 1)[0]?.trim() ?? ""; }
+
+const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
+
+function parseSessionReading(value: unknown): SessionReading | undefined {
+  if (!isRecord(value)) return undefined;
+  const reading: SessionReading = {};
+  if (value.now !== undefined) {
+    if (
+      !isRecord(value.now)
+      || typeof value.now.text !== "string"
+      || value.now.source !== "jev"
+      || typeof value.now.for !== "string"
+      || typeof value.now.at !== "string"
+    ) return undefined;
+    reading.now = { text: value.now.text, source: "jev", for: value.now.for, at: value.now.at };
+  }
+  if (value.waitingOnYou !== undefined) {
+    if (typeof value.waitingOnYou !== "boolean") return undefined;
+    reading.waitingOnYou = value.waitingOnYou;
+  }
+  if (value.title !== undefined) {
+    if (
+      !isRecord(value.title)
+      || typeof value.title.text !== "string"
+      || (value.title.source !== "first-line" && value.title.source !== "jev-first-line" && value.title.source !== "writer")
+      || (value.title.model !== undefined && typeof value.title.model !== "string")
+    ) return undefined;
+    reading.title = {
+      text: value.title.text,
+      source: value.title.source,
+      ...(value.title.model !== undefined ? { model: value.title.model } : {}),
+    };
+  }
+  return reading;
+}
+
+function parseStoredEvaluations(value: unknown): StoredEvaluation[] {
+  if (!Array.isArray(value)) return [];
+  const parsed: StoredEvaluation[] = [];
+  for (const item of value) {
+    if (
+      !isRecord(item)
+      || typeof item.sessionId !== "string"
+      || (item.type !== "now" && item.type !== "title")
+      || typeof item.hash !== "string"
+      || !isRecord(item.outcome)
+    ) continue;
+    if (item.outcome.kind === "result") {
+      const reading = parseSessionReading(item.outcome.value);
+      if (reading) parsed.push({ sessionId: item.sessionId, type: item.type, hash: item.hash, outcome: { kind: "result", value: reading } });
+    } else if (
+      item.outcome.kind === "failure"
+      && typeof item.outcome.failedUntil === "number"
+      && Number.isFinite(item.outcome.failedUntil)
+    ) {
+      parsed.push({ sessionId: item.sessionId, type: item.type, hash: item.hash, outcome: { kind: "failure", failedUntil: item.outcome.failedUntil } });
+    }
+  }
+  return parsed;
+}
+
+function parseStoredEntries(value: unknown): StoredEntry[] {
+  if (!Array.isArray(value)) return [];
+  const parsed: StoredEntry[] = [];
+  for (const item of value) {
+    if (!isRecord(item) || typeof item.key !== "string") continue;
+    if (item.value !== undefined) {
+      const reading = parseSessionReading(item.value);
+      if (reading) parsed.push({ key: item.key, value: reading });
+    } else if (typeof item.failedUntil === "number" && Number.isFinite(item.failedUntil)) {
+      parsed.push({ key: item.key, failedUntil: item.failedUntil });
+    }
+  }
+  return parsed;
+}
 
 export function titleInput(value: string) {
   const omitted = "[local path omitted]";
@@ -381,19 +456,16 @@ export class Readings {
   private restore() {
     if (existsSync(this.evaluationsFile)) {
       try {
-        const stored = unseal<StoredEvaluation[]>(this.key, "reading-evaluations", readFileSync(this.evaluationsFile, "utf8"));
-        if (Array.isArray(stored)) for (const item of stored) {
-          if (!item || typeof item.sessionId !== "string" || !["now", "title"].includes(item.type) || typeof item.hash !== "string" || !item.outcome) continue;
+        const stored = unsealWith(this.key, "reading-evaluations", readFileSync(this.evaluationsFile, "utf8"), parseStoredEvaluations);
+        for (const item of stored) {
           if (item.outcome.kind === "failure" && item.outcome.failedUntil <= Date.now()) continue;
           this.evaluations.set(item.sessionId, { ...this.evaluations.get(item.sessionId), [item.type]: { hash: item.hash, outcome: item.outcome } });
         }
       } catch {}
     }
     if (existsSync(this.file)) try {
-      const stored = unseal<StoredEntry[]>(this.key, "readings", readFileSync(this.file, "utf8"));
-      if (!Array.isArray(stored)) return;
+      const stored = unsealWith(this.key, "readings", readFileSync(this.file, "utf8"), parseStoredEntries);
       for (const entry of stored) {
-        if (!entry || typeof entry.key !== "string") continue;
         const match = /^([^:]+):(now|title):([a-f0-9]{64})$/.exec(entry.key);
         if (!match) continue;
         const sessionId = match[1]!;

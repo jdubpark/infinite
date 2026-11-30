@@ -160,16 +160,16 @@ function memberStarted(ctx: Ctx): void {
   const role = str(data.role) ?? UNKNOWN;
   const facts = factsOf(tx, event);
   const provider = str(data.provider);
-  const modelName = str(data.model);
+  const startedModel = str(data.model);
   const effort = str(data.effort) ?? null;
   const startedAt = str(data.startedAt) ?? event.at;
   const epoch = provider === undefined
     ? 0
-    : epochAt(tx, profileIdentityKey({ provider, model: modelName ?? null, effort }), startedAt);
+    : epochAt(tx, profileIdentityKey({ provider, model: startedModel ?? null, effort }), startedAt);
   const sessionId = str(data.sessionId) ?? null;
   const replacement = replacementOf(data.replaces);
   const profileId = str(data.profileId) ?? DEFAULT_PROFILE;
-  const model = modelName ?? DEFAULT_PROFILE;
+  const model = startedModel ?? DEFAULT_PROFILE;
   if (isRowRole(role)) {
     const runId = event.runId;
     const row = readOutcome(tx, outcomeId(runId, memberId)) ?? blankOutcome(ctx, memberId, role, facts, facts.gap ? ["gap"] : []);

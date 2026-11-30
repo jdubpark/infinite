@@ -794,7 +794,7 @@ Promotion codes. The ledger's decision rule runs first, then the facts, in this 
 | `ledger-missing` | The run was deleted, and its ledger row no longer exists. |
 | `ledger-withheld` | The ledger withholds the attempt because it is backfilled or has a gap. |
 | `excluded` | The owner excluded the attempt. |
-| `same-model-review` | The approving review ran on the same model as the work, by the evaluator's same-model rule in [Verdicts](#verdicts). |
+| `same-model-review` | The approving review ran on the same model as the work, by the evaluator's same-model rule in [Verdicts](#verdicts). An approval with no recorded reviewer model, as in a run without a lineup, is never flagged. |
 | `not-accepted` | The ledger counts the attempt as not accepted. |
 | `acceptance-unknown` | The ledger cannot tell whether the attempt was accepted. |
 | `patch-missing` | A patch commit/ref is missing (pre-upgrade partial rows created before empty/failed patch reads were split can also settle here; newly read failures record `capture-failed`). |
@@ -1502,7 +1502,7 @@ The owner starts one with a request. It is finite and it expires.
 
 The state needs 30 counted pairs, so a request for exactly 30 fails on its first dropped pair. The default leaves six spare.
 
-**Pair selection.** At creation the host reads pairs through the calibration read: dev-set tasks only, one pair per task, and `isolated` trials only. It goes round-robin over the projects in ID order, a page of up to 20 at a time. It skips a pair when either trial's recorded profile has the judge's provider and model. It keeps up to `pairs` pairs and then orders them by project. The sealed payload stores the pair list and the pair count of each project. With fewer than 30 pairs the request is refused `too-few-pairs` and nothing is stored.
+**Pair selection.** At creation the host reads pairs through the calibration read: dev-set tasks only, one pair per task, and `isolated` trials only. It goes round-robin over the projects in ID order, a page of up to 20 at a time. It skips a pair when either trial's recorded profile is on the judge's model, by the evaluator's same-model rule in [Verdicts](#verdicts). It keeps up to `pairs` pairs and then orders them by project. The sealed payload stores the pair list and the pair count of each project. With fewer than 30 pairs the request is refused `too-few-pairs` and nothing is stored.
 
 **Refusals.**
 

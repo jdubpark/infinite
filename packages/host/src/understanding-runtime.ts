@@ -833,21 +833,30 @@ export function runRepositoryContext(config: Config, root: string, options: Unde
     catch { rejectPromise(new Error("context-spawn-failed")); return; }
     onChild(child);
     const leader = watchLeader(child);
-    let out = Buffer.alloc(0), stderrTail = Buffer.alloc(0), settled = false;
+    const outChunks: Buffer[] = [];
+    const limit = Math.min(options.maxBytes, MAX_CONTEXT_BYTES);
+    let outBytes = 0, stderrTail = Buffer.alloc(0), settled = false;
     const failed = (name: string) => new Error(failureReason(new Error(name), stderrTail.toString("utf8")));
     const finish = (error?: Error) => {
       if (settled) return; settled = true; options.signal.removeEventListener("abort", abort); onDone(child);
-      if (error) { rejectPromise(error); return; }
-      try { resolvePromise(parseRepoContext(JSON.parse(out.toString("utf8")))); }
+      if (error) { outChunks.length = 0; rejectPromise(error); return; }
+      const text = Buffer.concat(outChunks, outBytes).toString("utf8");
+      outChunks.length = 0;
+      try { resolvePromise(parseRepoContext(JSON.parse(text))); }
       catch (error) { rejectPromise(new Error(`context-output-invalid: ${error instanceof Error ? error.message : "invalid context"}`)); }
     };
     const abort = () => { terminateGroup(child, CONTEXT_STOP_MS); finish(failed("context-aborted")); };
     options.signal.addEventListener("abort", abort, { once: true });
     child.stdout?.on("data", (chunk: Buffer) => {
-      out = Buffer.concat([out, chunk]);
-      if (out.length > Math.min(options.maxBytes, MAX_CONTEXT_BYTES)) { terminateGroup(child, CONTEXT_STOP_MS); finish(new Error("context-output-too-large")); }
+      if (settled) return;
+      outBytes += chunk.length;
+      if (outBytes > limit) { outChunks.length = 0; terminateGroup(child, CONTEXT_STOP_MS); finish(new Error("context-output-too-large")); return; }
+      outChunks.push(chunk);
     });
-    child.stderr?.on("data", (chunk: Buffer) => { stderrTail = Buffer.concat([stderrTail, chunk]).subarray(-2048); });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (settled) return;
+      stderrTail = chunk.length >= 2048 ? Buffer.from(chunk.subarray(-2048)) : Buffer.concat([stderrTail, chunk]).subarray(-2048);
+    });
     child.once("error", () => finish(new Error("context-process-error")));
     child.once("close", code => {
       if (leader.leftover) finish(failed("context-output-held"));

@@ -229,21 +229,49 @@ export class HeadlessPermissionChannel implements PermissionHeadlessChannel {
       if (!info.isSymbolicLink() && info.isSocket()) rmSync(path);
     } catch {}
     const server = createServer(connection => {
-      let data = "";
+      const chunks: Buffer[] = [];
+      let bytes = 0;
+      let handled = false;
       connection.setTimeout(10_000, () => connection.destroy());
       connection.on("error", () => {});
-      connection.on("data", chunk => {
-        data += chunk;
-        if (data.length > MAX_LINE) return connection.destroy();
-        const end = data.indexOf("\n");
-        if (end < 0) return;
+      connection.on("data", (rawChunk: Buffer | string) => {
+        if (handled) return;
+        const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk, "utf8");
+        const newline = chunk.indexOf(0x0a);
+        if (newline < 0) {
+          bytes += chunk.length;
+          if (bytes > MAX_LINE) {
+            handled = true;
+            chunks.length = 0;
+            connection.destroy();
+            return;
+          }
+          chunks.push(chunk);
+          return;
+        }
+        if (bytes + newline + 1 > MAX_LINE) {
+          handled = true;
+          chunks.length = 0;
+          connection.destroy();
+          return;
+        }
+        handled = true;
         connection.pause();
         connection.setTimeout(0);
+        const line = chunks.length === 0
+          ? chunk.subarray(0, newline).toString("utf8")
+          : Buffer.concat([...chunks, chunk.subarray(0, newline)], bytes + newline).toString("utf8");
+        chunks.length = 0;
         let request: unknown;
-        try { request = JSON.parse(data.slice(0, end)); } catch { return void connection.end(JSON.stringify({ error: "invalid" }) + "\n"); }
+        try {
+          request = JSON.parse(line);
+        } catch {
+          if (!connection.destroyed) connection.end(JSON.stringify({ error: "invalid" }) + "\n");
+          return;
+        }
         this.handle(request).then(
-          reply => connection.end(JSON.stringify(reply) + "\n"),
-          () => connection.end(JSON.stringify({ error: "refused" }) + "\n"),
+          reply => { if (!connection.destroyed) connection.end(JSON.stringify(reply) + "\n"); },
+          () => { if (!connection.destroyed) connection.end(JSON.stringify({ error: "refused" }) + "\n"); },
         );
       });
     });

@@ -5,10 +5,40 @@ import type { Config } from "./types.js";
 import type { Manager } from "./manager.js";
 import type { TeamService } from "./teams.js";
 import { handoffEnvelopeSchema, handoffObjective, handoffPathsOverlap, type HandoffPolicy, type HandoffRequest, type HandoffView } from "./handoff-types.js";
+import { handoffLifecycle, type HandoffLifecycleStatus } from "./state-machine.js";
 import { cleanTeamCheckpoint } from "./team-workspace.js";
-import { unseal, writeSealed } from "./vault.js";
+import { unsealWith, writeSealed } from "./vault.js";
 
-type Stored = HandoffView & { sessionId: string; projectId: string; teamId: string; stopId: string; acceptedAt: string; deadlineAt: string; request: HandoffRequest; policy: HandoffPolicy };
+type Stored = Omit<HandoffView, "status"> & { status: HandoffLifecycleStatus; sessionId: string; projectId: string; teamId: string; stopId: string; acceptedAt: string; deadlineAt: string; request: HandoffRequest; policy: HandoffPolicy };
+const handoffLifecycleStates = new Set<string>(handoffLifecycle.states);
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+const isNonEmptyString = (value: unknown): value is string =>
+  typeof value === "string" && value.length > 0;
+function parseStoredHandoff(expectedSessionId: string) {
+  return (raw: unknown): Stored => {
+    if (!isRecord(raw)) throw new Error("Invalid handoff record");
+    if (
+      raw.sessionId !== expectedSessionId
+      || !isNonEmptyString(raw.projectId)
+      || !isNonEmptyString(raw.teamId)
+      || !isNonEmptyString(raw.stopId)
+      || !isNonEmptyString(raw.acceptedAt)
+      || !isNonEmptyString(raw.deadlineAt)
+      || typeof raw.status !== "string"
+      || !handoffLifecycleStates.has(raw.status)
+      || (raw.reason !== undefined && typeof raw.reason !== "string")
+      || !isRecord(raw.request)
+      || !isRecord(raw.policy)
+      || !isNonEmptyString(raw.policy.sourceSessionId)
+      || !isNonEmptyString(raw.policy.projectId)
+      || !isNonEmptyString(raw.policy.path)
+    ) {
+      throw new Error("Invalid handoff record");
+    }
+    return raw as Stored;
+  };
+}
 type StartInProject = <T>(projectId: string, action: () => Promise<T>) => Promise<T>;
 export class HandoffService {
   private readonly records = new Map<string, Stored>();
@@ -21,16 +51,25 @@ export class HandoffService {
     this.directory = join(config.stateDir, "handoffs");
     mkdirSync(this.directory, { recursive: true, mode: 0o700 });
     for (const file of readdirSync(this.directory).filter(name => /^[a-f0-9-]{36}\.sealed$/.test(name))) {
-      const id = file.slice(0, -7), record = unseal<Stored>(key, `handoff:${id}`, readFileSync(join(this.directory, file), "utf8"));
-      if (record.sessionId !== id) throw new Error("Invalid handoff record");
+      const id = file.slice(0, -7), record = unsealWith(key, `handoff:${id}`, readFileSync(join(this.directory, file), "utf8"), parseStoredHandoff(id));
       this.records.set(id, record);
-      if (!["started", "blocked"].includes(record.status)) {
+      if (!handoffLifecycle.isTerminal(record.status)) {
         try { manager.reserveHandoff(record.projectId); }
-        catch { record.status = "blocked"; record.reason = "The source project is no longer available in host configuration."; this.save(record); }
+        catch { this.commit(record, "blocked", "The source project is no longer available in host configuration."); }
       }
     }
   }
   private save(record: Stored) { writeSealed(join(this.directory, `${record.sessionId}.sealed`), this.key, `handoff:${record.sessionId}`, record); }
+  private commit(record: Stored, status: HandoffLifecycleStatus, reason?: string) {
+    const nextStatus = handoffLifecycle.transition(record.status, status);
+    const next: Stored = { ...record, status: nextStatus };
+    if (reason === undefined) delete next.reason;
+    else next.reason = reason;
+    this.save(next);
+    record.status = nextStatus;
+    if (reason === undefined) delete record.reason;
+    else record.reason = reason;
+  }
   private discover(sessionId: string, exited = false): Stored | undefined {
     const previous = this.records.get(sessionId);
     if (previous) return previous;
@@ -68,10 +107,10 @@ export class HandoffService {
   activeForProject(projectId: string) {
     const project = this.config.projects.find(project => project.id === projectId);
     const canonical = project ? realpathSync(project.path) : undefined;
-    return [...this.records.values()].some(record => (record.projectId === projectId || (canonical && handoffPathsOverlap(record.policy.path, canonical))) && !["started", "blocked"].includes(record.status));
+    return [...this.records.values()].some(record => (record.projectId === projectId || (canonical && handoffPathsOverlap(record.policy.path, canonical))) && !handoffLifecycle.isTerminal(record.status));
   }
   ownsActiveTeam(teamId: string) {
-    return [...this.records.values()].some(record => record.teamId === teamId && !["started", "blocked"].includes(record.status));
+    return [...this.records.values()].some(record => record.teamId === teamId && !handoffLifecycle.isTerminal(record.status));
   }
   start() {
     if (this.running) return;
@@ -85,14 +124,22 @@ export class HandoffService {
     try {
       const listed = await this.manager.list(); const ids = new Set(listed.map(source => source.id)); for (const id of this.settled.keys()) if (!ids.has(id)) this.settled.delete(id); for (const source of listed) this.discover(source.id, source.status === "exited");
       for (const record of this.records.values()) {
-        if (["started", "blocked"].includes(record.status)) continue;
+        if (handoffLifecycle.isTerminal(record.status)) continue;
         try { await this.step(record); }
         catch (error) {
-          if (error && typeof error === "object" && "code" in error && error.code === "control-busy") {
-            record.status = "waiting-for-control"; record.reason = "The controlling client must detach before transfer."; this.save(record); continue;
+          if (handoffLifecycle.isTerminal(record.status)) {
+            try { this.manager.releaseHandoff(record.projectId); } catch {}
+            continue;
           }
-          record.status = "blocked"; record.reason = error instanceof Error ? error.message : "Handoff could not be confirmed; inspect the preserved source.";
-          this.save(record); this.manager.releaseHandoff(record.projectId);
+          if (error && typeof error === "object" && "code" in error && error.code === "control-busy") {
+            try { this.commit(record, "waiting-for-control", "The controlling client must detach before transfer."); } catch {}
+            continue;
+          }
+          const reason = error instanceof Error ? error.message : "Handoff could not be confirmed; inspect the preserved source.";
+          try {
+            this.commit(record, "blocked", reason);
+            this.manager.releaseHandoff(record.projectId);
+          } catch {}
         }
       }
     } finally { this.busy = false; }
@@ -102,9 +149,9 @@ export class HandoffService {
       const team = this.teams.get(record.teamId);
       if (team.handoff?.sourceSessionId !== record.sessionId || team.projectId !== record.projectId) throw new Error("Conflicting handoff team identity");
       if (!team.baseCommit && team.status !== "blocked") return;
-      record.status = team.baseCommit ? "started" : "blocked";
-      record.reason = team.baseCommit ? undefined : team.reason;
-      this.save(record); this.manager.releaseHandoff(record.projectId); return;
+      this.commit(record, team.baseCommit ? "started" : "blocked", team.baseCommit ? undefined : team.reason);
+      this.manager.releaseHandoff(record.projectId);
+      return;
     } catch (error) { if (!(error && typeof error === "object" && "code" in error && error.code === "team-not-found")) throw error; }
     if (Date.now() >= Date.parse(record.deadlineAt)) throw new Error("Handoff expired before team creation; the source and its edits were preserved.");
     const source = this.manager.meta(record.sessionId).session;
@@ -112,7 +159,7 @@ export class HandoffService {
       throw new Error("The handoff policy no longer matches its source session and project.");
     const state = await this.manager.state(record.sessionId);
     if (state.control && state.control.expiresAt > Date.now()) {
-      record.status = "waiting-for-control"; record.reason = "The source yielded. Detach its controlling client to allow transfer."; this.save(record); return;
+      this.commit(record, "waiting-for-control", "The source yielded. Detach its controlling client to allow transfer."); return;
     }
     await this.startInProject(record.projectId, async () => {
       await this.manager.assertHandoffAlone(record.sessionId);
@@ -123,11 +170,11 @@ export class HandoffService {
       const objective = handoffObjective(record.policy, record.request);
       await cleanTeamCheckpoint(record.policy.path, record.request.checkpointHead, record.policy.commandPrefix);
       if (!this.running) return;
-      record.status = "stopping"; delete record.reason; this.save(record);
+      this.commit(record, "stopping");
       const stopped = await this.manager.stopHandoffSession(record.sessionId, record.stopId);
       if (stopped.status !== "exited") return;
       await cleanTeamCheckpoint(record.policy.path, record.request.checkpointHead, record.policy.commandPrefix);
-      record.status = "creating"; this.save(record);
+      this.commit(record, "creating");
       await this.teams.createForHandoff({ requestId: record.teamId, projectId: record.projectId, provider: record.policy.lineup.coordinator.provider,
         title: this.manager.meta(record.sessionId).session.title.slice(0, 100), objective, parallelism: record.request.parallelism },
         { sourceSessionId: record.sessionId, checkpointHead: record.request.checkpointHead, deadlineAt: record.deadlineAt, maxMembers: record.policy.maxMembers, project: record.policy.project,

@@ -22,6 +22,7 @@ import { changeIndex, changedPathList, diffStat } from "./team-changes.js";
 import { recommendationLine } from "./question-recommendation.js";
 import { integrationGauge } from "./outcome-gauges.js";
 import type { TeamReplay } from "./team-replay.js";
+import { sameModel } from "./permission-families.js";
 import type { TeamIntent } from "./team-intent.js";
 import type { TeamVerdicts } from "./team-verdicts.js";
 import type { RetentionState, Stored, TeamServiceOptions } from "./teams.js";
@@ -382,7 +383,7 @@ export class TeamConsumer {
             const task = run.tasks.find(item => item.id === entry.taskId && item.status === "integrated");
             if (!task) continue;
             const implementer = run.members.find(candidate => candidate.memberId === task.memberId)?.modelProfile;
-            if (reviewer && implementer && reviewer.model === implementer.model) {
+            if (reviewer && implementer && sameModel(reviewer, implementer)) {
               this.host.event(stored, `The rubric for task ${task.id} was dropped because reviewer and implementer use the same model.`);
               continue;
             }

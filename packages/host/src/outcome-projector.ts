@@ -5,6 +5,7 @@ import type { EventProjector } from "./evidence/outbox.js";
 import type { EvidenceStore } from "./evidence/store.js";
 import type { EvidenceDb, EvidenceTx, RunEvent } from "./evidence/types.js";
 import { applyOutcomeCost } from "./outcome-cost.js";
+import { modelName } from "./permission-families.js";
 import { integrationOf } from "./outcome-gauges.js";
 import { usageModule } from "./usage-store.js";
 import {
@@ -346,7 +347,7 @@ function reviewRecorded(ctx: Ctx): void {
     row.payload.lastReview = verdict;
     if (verdict === "approved") {
       row.acceptance = 1;
-      if (reviewerModel !== undefined && reviewerModel === row.model) row.flags = withFlag(row.flags, "same-model-review");
+      if (reviewerModel !== undefined && modelName(reviewerModel) === modelName(row.model)) row.flags = withFlag(row.flags, "same-model-review");
       const entry = rubric.find(item => item.taskId === row.payload.taskId);
       const kept = entry ? rubricOf(entry, reviewerProfile) : undefined;
       if (kept) row.payload.rubric = kept;

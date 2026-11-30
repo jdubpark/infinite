@@ -96,6 +96,8 @@ test("fixed rules remove contributor, reviewer-model, and limited candidates", (
 
   const sameModel = lineupWith([codex("same-model", mixedLineup.reviewer.model), mixedLineup.implementers[1]]);
   assert.deepEqual(removed(sameModel, knobs()), [["same-model", "reviewer-model"], ["astra-xhigh", null]]);
+  const routed = lineupWith([{ id: "routed", label: "routed", provider: "opencode", model: "anthropic/Claude-Opus-5.5" }, mixedLineup.implementers[1]]);
+  assert.deepEqual(removed(routed, knobs()), [["routed", "reviewer-model"], ["astra-xhigh", null]], "The reviewer's model through another provider and spelling is the reviewer's model");
 
   assert.deepEqual(removed(mixedLineup, knobs(), new Set<Provider>(["codex"])), [["spark-high", "contributor"], ["astra-xhigh", "limited"]]);
   assert.deepEqual(removed(mixedLineup, knobs({ allowContributor: true }), new Set<Provider>(["opencode"])), [["spark-high", "limited"], ["astra-xhigh", null]]);

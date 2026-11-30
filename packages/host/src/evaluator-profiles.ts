@@ -1,5 +1,5 @@
 import { autonomyOf, type AutonomyMode } from "./autonomy.js";
-import { familyOf } from "./permission-families.js";
+import { familyOf, sameModel } from "./permission-families.js";
 import type { TeamLineup, TeamModelProfile } from "./team-types.js";
 import type { Provider } from "./types.js";
 
@@ -66,14 +66,6 @@ export function chooseIntentChecker(lineup: TeamLineup | undefined, planAuthor: 
 export type EvaluatorChoice =
   | { profile: TeamModelProfile; family: string; sharedFamily: boolean; alsoReviewed: boolean }
   | { skipped: "no-independent-evaluator" | "evaluator-unavailable" };
-
-const modelName = (model: string | undefined) => model === undefined ? undefined
-  : (model.split("/").filter(Boolean).at(-1) ?? model).replace(/:.*$/, "").replaceAll(".", "-").toLowerCase();
-
-function sameModel(a: TeamModelProfile, b: TeamModelProfile): boolean {
-  const name = modelName(a.model);
-  return name === undefined ? b.model === undefined && a.provider === b.provider : name === modelName(b.model);
-}
 
 export function chooseEvaluator(
   lineup: TeamLineup | undefined,

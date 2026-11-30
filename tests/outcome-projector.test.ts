@@ -426,14 +426,14 @@ test("configuration and epoch reach the row", () => {
   }
 });
 
-test("a same-model approval is flagged", () => {
+test("a same-model approval is flagged however the model id is spelled", () => {
   const h = harness();
   try {
     h.flush([
       created(RUN), prepared(RUN), planned(RUN, "a", ["a.txt"]), planned(RUN, "b", ["b.txt"]),
       started(RUN, "m2", 2, { taskId: "a", model: "shared-model" }), integrated(RUN, "m2", "a", 3),
       started(RUN, "m3", 4, { taskId: "b", model: "other-model" }), integrated(RUN, "m3", "b", 5),
-      review(RUN, 6, "approved", { profileId: "rev", model: "shared-model" }),
+      review(RUN, 6, "approved", { profileId: "rev", model: "vendor/Shared-Model" }),
     ]);
     assert.deepEqual(rowOf(h.store, RUN, "m2")?.flags, ["same-model-review"]);
     assert.deepEqual(rowOf(h.store, RUN, "m3")?.flags, []);

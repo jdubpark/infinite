@@ -1064,7 +1064,7 @@ test("changeIndex parses name-status and numstat -z records with statuses, count
 
 test("review rubrics drop self-grading, integration records docs/tests, and owner ratings are idempotent", { timeout: 120000 }, async () => {
   const { limitFallback: _limitFallback, ...implementerProfile } = fallbackLineup.implementers[0];
-  const reviewerProfile = { ...implementerProfile, id: "rubric-reviewer", label: "Rubric reviewer", tier: "strong" as const };
+  const reviewerProfile = { ...implementerProfile, id: "rubric-reviewer", label: "Rubric reviewer", model: "Claude-Haiku-5.5", tier: "strong" as const };
   const lineup: TeamLineup = { ...fallbackLineup, reviewer: reviewerProfile };
   const f = await fixture("rubric", lineup);
   try {

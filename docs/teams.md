@@ -794,7 +794,7 @@ Promotion codes. The ledger's decision rule runs first, then the facts, in this 
 | `ledger-missing` | The run was deleted, and its ledger row no longer exists. |
 | `ledger-withheld` | The ledger withholds the attempt because it is backfilled or has a gap. |
 | `excluded` | The owner excluded the attempt. |
-| `same-model-review` | The approving review ran on the same model as the work. |
+| `same-model-review` | The approving review ran on the same model as the work, by the evaluator's same-model rule in [Verdicts](#verdicts). An approval with no recorded reviewer model, as in a run without a lineup, is never flagged. |
 | `not-accepted` | The ledger counts the attempt as not accepted. |
 | `acceptance-unknown` | The ledger cannot tell whether the attempt was accepted. |
 | `patch-missing` | A patch commit/ref is missing (pre-upgrade partial rows created before empty/failed patch reads were split can also settle here; newly read failures record `capture-failed`). |
@@ -1502,7 +1502,7 @@ The owner starts one with a request. It is finite and it expires.
 
 The state needs 30 counted pairs, so a request for exactly 30 fails on its first dropped pair. The default leaves six spare.
 
-**Pair selection.** At creation the host reads pairs through the calibration read: dev-set tasks only, one pair per task, and `isolated` trials only. It goes round-robin over the projects in ID order, a page of up to 20 at a time. It skips a pair when either trial's recorded profile has the judge's provider and model. It keeps up to `pairs` pairs and then orders them by project. The sealed payload stores the pair list and the pair count of each project. With fewer than 30 pairs the request is refused `too-few-pairs` and nothing is stored.
+**Pair selection.** At creation the host reads pairs through the calibration read: dev-set tasks only, one pair per task, and `isolated` trials only. It goes round-robin over the projects in ID order, a page of up to 20 at a time. It skips a pair when either trial's recorded profile is on the judge's model, by the evaluator's same-model rule in [Verdicts](#verdicts). It keeps up to `pairs` pairs and then orders them by project. The sealed payload stores the pair list and the pair count of each project. With fewer than 30 pairs the request is refused `too-few-pairs` and nothing is stored.
 
 **Refusals.**
 
@@ -3871,7 +3871,7 @@ In an `auto` run, the coordinator's plan may omit `agentProfileId` on its tasks,
 An `auto` run applies these rules to its profiles:
 
 1. A contributor profile is used only when the policy sets `allowContributor`. This holds for implementers, scouts, escalations, and their limit fallbacks. The coordinator, integrator, and reviewer slots and their limit fallbacks are the owner's lineup choices, and the router does not check them.
-2. A profile on the reviewer's model is never used for an implementer's start, or for an implementer's limit fallback, escalated or not. A profile the host chooses for an escalation or a scout is checked against this rule; a profile a member names is not.
+2. A profile on the reviewer's model is never used for an implementer's start, or for an implementer's limit fallback, escalated or not. The same model through another provider or under another spelling of its id counts, by the evaluator's same-model rule in [Verdicts](#verdicts). A profile the host chooses for an escalation or a scout is checked against this rule; a profile a member names is not.
 3. A profile outside the owner's lineup is never used.
 
 When the router cannot choose a profile at a start, the task starts on the coordinator's profile if it passes rules 1 and 2, and otherwise on the first implementer in lineup order that passes them. The run's events then hold one line for that task and revision: `Host routing could not choose a profile for task ID; it is assigned LABEL.` A provider-limit fallback passes over a profile that fails its member's rules: rules 1 and 2 for an implementer, escalated or not, rules 1 and 2 for a scout of a run that covers `scout`, and rule 1 for any other scout. A saved `auto` whose lineup has no implementer that passes rules 1 and 2 is refused with 409 `routing-no-eligible-profile` when a run is created. The autonomous default never refuses a run: it stays in shadow and logs once per host process that no implementer profile passes the rules.

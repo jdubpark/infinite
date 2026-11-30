@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { canonicalJson } from "./evidence/crypto.js";
 import type { Disposition, Exclusion, Flag, Level } from "./outcome-rules.js";
+import { modelName } from "./permission-families.js";
 import type { LegacyLineState, LegacyPayload, OutcomePayload, OutcomeRow } from "./outcome-store.js";
 
 export const LEGACY_BATCH_MAX = 50, LEGACY_LINE_BYTES = 1024, LEGACY_FILE_LINES = 20_000, LEGACY_LINE_CAP = 50_000, LEGACY_ERRORS_SHOWN = 20;
@@ -125,7 +126,7 @@ export function legacyRow(line: LegacyOutcome, ref: string): OutcomeRow {
     ...(line.elapsedMs !== undefined ? { wallMs: line.elapsedMs } : {}),
     legacy,
   };
-  const flags: Flag[] = isAccepted && line.reviewerModel === line.profile.model ? ["same-model-review"] : [];
+  const flags: Flag[] = isAccepted && line.reviewerModel !== undefined && modelName(line.reviewerModel) === modelName(line.profile.model) ? ["same-model-review"] : [];
   const disposition: Disposition = isExcluded ? "host-stop" : "integrated";
   const exclusion: Exclusion | null = isExcluded ? "host" : null;
   const integrated: Level = isAccepted ? 1 : null;

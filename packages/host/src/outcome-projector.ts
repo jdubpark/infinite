@@ -5,6 +5,7 @@ import type { EventProjector } from "./evidence/outbox.js";
 import type { EvidenceStore } from "./evidence/store.js";
 import type { EvidenceDb, EvidenceTx, RunEvent } from "./evidence/types.js";
 import { applyOutcomeCost } from "./outcome-cost.js";
+import { modelName } from "./permission-families.js";
 import { integrationOf } from "./outcome-gauges.js";
 import { usageModule } from "./usage-store.js";
 import {
@@ -159,16 +160,16 @@ function memberStarted(ctx: Ctx): void {
   const role = str(data.role) ?? UNKNOWN;
   const facts = factsOf(tx, event);
   const provider = str(data.provider);
-  const modelName = str(data.model);
+  const startedModel = str(data.model);
   const effort = str(data.effort) ?? null;
   const startedAt = str(data.startedAt) ?? event.at;
   const epoch = provider === undefined
     ? 0
-    : epochAt(tx, profileIdentityKey({ provider, model: modelName ?? null, effort }), startedAt);
+    : epochAt(tx, profileIdentityKey({ provider, model: startedModel ?? null, effort }), startedAt);
   const sessionId = str(data.sessionId) ?? null;
   const replacement = replacementOf(data.replaces);
   const profileId = str(data.profileId) ?? DEFAULT_PROFILE;
-  const model = modelName ?? DEFAULT_PROFILE;
+  const model = startedModel ?? DEFAULT_PROFILE;
   if (isRowRole(role)) {
     const runId = event.runId;
     const row = readOutcome(tx, outcomeId(runId, memberId)) ?? blankOutcome(ctx, memberId, role, facts, facts.gap ? ["gap"] : []);
@@ -346,7 +347,7 @@ function reviewRecorded(ctx: Ctx): void {
     row.payload.lastReview = verdict;
     if (verdict === "approved") {
       row.acceptance = 1;
-      if (reviewerModel !== undefined && reviewerModel === row.model) row.flags = withFlag(row.flags, "same-model-review");
+      if (reviewerModel !== undefined && modelName(reviewerModel) === modelName(row.model)) row.flags = withFlag(row.flags, "same-model-review");
       const entry = rubric.find(item => item.taskId === row.payload.taskId);
       const kept = entry ? rubricOf(entry, reviewerProfile) : undefined;
       if (kept) row.payload.rubric = kept;

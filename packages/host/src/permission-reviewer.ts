@@ -12,6 +12,7 @@ import { sudoShape } from "./sudo-profile.js";
 import { hostEgressEnvironment } from "./egress.js";
 import { usageFromRunLine } from "./opencode-usage.js";
 import { openCodeModelArg, readOpenCodeVersion, type OpenCodeMajor } from "./opencode-version.js";
+import { createOpenCodeConfigDir, openCodeIsolationEnv, openCodeSecondArgs, verifyOpenCodeIsolation } from "./opencode-isolation.js";
 import type { UsageTokens } from "./usage.js";
 
 export type PermissionTierName = "light" | "strong";
@@ -271,7 +272,7 @@ const OPENCODE_2_DENY_ALL = [
 export function openCodeReviewerArgs(turn: Pick<PermissionTurn, "profile" | "prompt">, major: OpenCodeMajor = 1): string[] {
   const profile = turn.profile;
   if (profile.provider !== "opencode") throw new Error("An OpenCode reviewer needs an OpenCode profile.");
-  if (major === 2) return ["run", "--standalone", "--format", "json", "--agent", REVIEW_AGENT, "--model", openCodeModelArg(profile.model, profile.variant, 2), "--", turn.prompt];
+  if (major === 2) return openCodeSecondArgs(["run"], ["--format", "json", "--agent", REVIEW_AGENT, "--model", openCodeModelArg(profile.model, profile.variant, 2), "--", turn.prompt]);
   return ["--pure", "run", "--format", "json", "--agent", REVIEW_AGENT, "--model", profile.model,
     ...(profile.variant ? ["--variant", profile.variant] : []), "--", turn.prompt];
 }
@@ -317,7 +318,7 @@ export function createCliTurnLauncher(options: CliTurnLauncherOptions): Permissi
     const key = JSON.stringify([launch, major]);
     const cached = verified.get(key);
     if (cached) return cached;
-    const args = major === 2 ? ["debug", "agents", "--standalone"] : ["--pure", "debug", "agent", REVIEW_AGENT];
+    const args = major === 2 ? openCodeSecondArgs(["debug", "agents"]) : ["--pure", "debug", "agent", REVIEW_AGENT];
     const check = run(launch.command, [...launch.prefix, ...args], {
       env: { ...env, OPENCODE_CONFIG_CONTENT: openCodeReviewerConfig("Verification.", major) }, cwd, timeoutMs: 60_000, maxOutput: 1024 * 1024,
     }).then(result => {
@@ -348,11 +349,18 @@ export function createCliTurnLauncher(options: CliTurnLauncherOptions): Permissi
       if (await held()) return { ok: false, failure: "held" };
       if (turn.signal?.aborted) return { ok: false, failure: "aborted" };
       const major = turn.profile.provider === "opencode" ? (await readOpenCodeVersion(launch)).major : 1;
-      if (major === 2) return { ok: false, failure: "unsupported" };
       const cwd = mkdtempSync(join(options.workRoot ?? tmpdir(), "infinite-permission-turn-"));
       try {
         chmodSync(cwd, 0o755);
         const env = { ...(options.env ?? reviewerEnvironment()) };
+        if (major === 2) {
+          Object.assign(env, openCodeIsolationEnv(createOpenCodeConfigDir(cwd)));
+          const isolation = await verifyOpenCodeIsolation({ launch, env: { ...env, ...OPENCODE_ENV, OPENCODE_CONFIG_CONTENT: openCodeReviewerConfig("Verification.", 2) }, cwd, hostDir: env.OPENCODE_CONFIG_DIR });
+          if (!isolation.ok) {
+            process.stderr.write(`[Infinite] OpenCode 2 reviewer refused: ${isolation.reason}\n`);
+            return { ok: false, failure: "unsupported" };
+          }
+        }
         if (turn.profile.provider === "opencode" && !(await openCodeToolsOff(launch, major, { ...env, ...OPENCODE_ENV }, cwd))) return { ok: false, failure: "tools-offered" };
         if (await held()) return { ok: false, failure: "held" };
         const startedAt = now().toISOString();

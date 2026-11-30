@@ -11,6 +11,7 @@ import { sudoShape } from "./sudo-profile.js";
 import { EGRESS_ENVIRONMENT_NAMES } from "./egress.js";
 import { CLAUDE_CODE_MODE_ENV, codeModeEnabled } from "./code-mode.js";
 import { openCodeModelArg, type OpenCodeMajor } from "./opencode-version.js";
+import { openCodeSecondArgs } from "./opencode-isolation.js";
 
 const HOST_LAUNCH_FIELDS = ["executionIdentity", "purpose", "configId", "team", "teamCwd", "teamModelProfile", "recordedCodeMode"] as const;
 
@@ -98,7 +99,7 @@ export function teamModelLaunch(profile: AgentProfile, input: TeamModelProfile, 
     }
     const wrapper = profile.args.slice(0, profile.args.length - providerArgs.length);
     const second = openCodeMajor === 2;
-    return { ...profile, args: [...wrapper, "run", ...(second ? ["--standalone"] : []), ...(second ? providerArgs.filter(arg => arg !== "--pure" && !arg.startsWith("--pure=")) : providerArgs),
+    return { ...profile, args: [...wrapper, ...(second ? openCodeSecondArgs(["run"], providerArgs.filter(arg => arg !== "--pure" && !arg.startsWith("--pure="))) : ["run", ...providerArgs]),
       ...(providerArgs.some(arg => arg === "--format" || arg.startsWith("--format=")) ? [] : ["--format", "json"]),
       "--model", openCodeModelArg(selection.model, selection.variant, openCodeMajor),
       ...(selection.variant && !second ? ["--variant", selection.variant] : []),

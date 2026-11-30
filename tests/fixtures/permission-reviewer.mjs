@@ -9,7 +9,7 @@ const stdin = opencode ? "" : (() => { try { return readFileSync(0, "utf8"); } c
 
 if (process.env.PERMISSION_FIXTURE_LOG) {
   appendFileSync(process.env.PERMISSION_FIXTURE_LOG, `${JSON.stringify({
-    provider: opencode ? "opencode" : "claude", argv, env: Object.keys(process.env).sort(),
+    provider: opencode ? "opencode" : "claude", argv, env: Object.keys(process.env).sort(), configDir: process.env.OPENCODE_CONFIG_DIR ?? null,
     openCodeConfig: process.env.OPENCODE_CONFIG_CONTENT ?? null, cwd: process.cwd(), cwdEntries: readdirSync(process.cwd()), stdinBytes: stdin.length,
   })}\n`);
 }
@@ -41,6 +41,14 @@ if (opencode) {
   const config = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT ?? "{}");
   const agent = second ? config.agents?.["infinite-permission-review"] : config.agent?.["infinite-permission-review"];
   if (argv.includes("debug")) {
+    if (second && argv.includes("config")) {
+      const home = process.env.HOME ?? "/agent-home";
+      const sources = process.env.PERMISSION_FIXTURE_SOURCES
+        ? JSON.parse(process.env.PERMISSION_FIXTURE_SOURCES)
+        : [{ type: "directory", path: process.env.OPENCODE_CONFIG_DIR ?? `${home}/.config/opencode` }, ...(process.env.OPENCODE_CONFIG_CONTENT ? [{ type: "document", info: config }] : [])];
+      process.stdout.write(`warn: noisy line\n${JSON.stringify(sources, null, 2)}\n`);
+      process.exit(0);
+    }
     if (second) {
       const permissions = mode === "tools-on" ? [{ action: "*", resource: "*", effect: "allow" }] : agent?.permissions ?? [];
       process.stdout.write(`${JSON.stringify([{ id: "build", permissions: [] }, { id: "infinite-permission-review", permissions }], null, 2)}\n`);

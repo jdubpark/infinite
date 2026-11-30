@@ -3,10 +3,10 @@ import { createHmac } from "node:crypto";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
@@ -469,3 +469,318 @@ function exists(path: string): boolean {
     return false;
   }
 }
+
+async function createRevisionHarness(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), "cloud-revision-heads-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const source = join(dir, "source");
+  const origin = join(dir, "origin.git");
+  mkdirSync(source);
+  execFileSync("git", ["init", "-q", "--template=", source]);
+  const git = (...args: string[]) => execFileSync("git", ["-C", source, ...args], { encoding: "utf8" }).trim();
+  git("config", "user.name", "Fixture");
+  git("config", "user.email", "fixture@example.invalid");
+  const profile = readFileSync(new URL("../scripts/cloud-check/linux-runner.json", import.meta.url));
+  const profileValue = JSON.parse(profile.toString());
+  writeFileSync(join(source, "README.md"), "seed\n");
+  git("add", ".");
+  git("commit", "-qm", "seed");
+  execFileSync("git", ["clone", "--bare", "-q", source, origin]);
+  git("remote", "add", "origin", origin);
+  git("push", "-q", "origin", "HEAD:refs/heads/main");
+
+  let commitSeq = 0;
+  function commitOn(refName: string, label: string): string {
+    commitSeq += 1;
+    git("checkout", "-q", "-B", refName);
+    writeFileSync(join(source, `${label}-${commitSeq}.txt`), `${label}-${commitSeq}\n`);
+    git("add", ".");
+    git("commit", "-qm", `${label}-${commitSeq}`);
+    const sha = git("rev-parse", "HEAD");
+    git("push", "-q", "-f", "origin", `HEAD:refs/heads/${refName}`);
+    return sha;
+  }
+
+  const configDir = join(dir, "config");
+  const state = join(dir, "state");
+  const token = join(dir, "token");
+  const secret = join(dir, "webhook-secret");
+  writeFileSync(token, "controller-only-token\n", { mode: 0o600 });
+  writeFileSync(secret, "webhook-secret-value\n", { mode: 0o600 });
+  const launcherCalls = join(dir, "launcher-calls");
+  const triggerPath = join(dir, "launcher-trigger.json");
+  const installed = join(dir, "installed");
+  const launcher = join(installed, "scripts", "cloud-check.py");
+  mkdirSync(join(installed, "scripts/cloud-check"), { recursive: true });
+  writeFileSync(join(installed, "scripts/cloud-check/linux-runner.json"), profile);
+  const command = ["npm", "run", "check"];
+  const projectHash = createHash("sha256").update(origin).digest("hex");
+  const launcherSource = `#!/usr/bin/env python3
+import hashlib, hmac, json, os, subprocess, sys
+from pathlib import Path
+from urllib.request import ProxyHandler, Request, build_opener
+head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+with open(${JSON.stringify(launcherCalls)}, "a", encoding="utf-8") as calls:
+    calls.write(head + "\\n")
+trigger = Path(${JSON.stringify(triggerPath)})
+if trigger.exists():
+    spec = json.loads(trigger.read_text(encoding="utf-8"))
+    if spec.get("onSha") == head:
+        trigger.unlink()
+        opener = build_opener(ProxyHandler({}))
+        for item in spec["deliveries"]:
+            data = json.dumps(item["payload"]).encode("utf-8")
+            sig = "sha256=" + hmac.new(b"webhook-secret-value", data, hashlib.sha256).hexdigest()
+            req = Request(spec["url"], data=data, method="POST", headers={
+                "Content-Type": "application/json",
+                "X-GitHub-Event": item["event"],
+                "X-GitHub-Delivery": item["delivery"],
+                "X-Hub-Signature-256": sig,
+            })
+            with opener.open(req, timeout=20) as resp:
+                if resp.status != 202:
+                    raise SystemExit(33)
+root = Path(os.environ["XDG_STATE_HOME"]) / "fixture-workspace" / "cloud-check" / "receipts"
+for directory in (root.parent.parent, root.parent, root):
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory.chmod(0o700)
+envelope = "fixture-envelope-" + head
+guest = {"base": head, "snapshot": "fixture-snapshot", "envelope": envelope, "exit": 0, "mode": "npm", "commandSha256": hashlib.sha256(json.dumps(${JSON.stringify(command)}, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest(), "profile": ${JSON.stringify(profileValue)}, "machine": "fixture-machine", "engine": "fixture-engine"}
+receipt = {"version": 1, "workspace": "fixture-workspace", "project": ${JSON.stringify(projectHash)}, "base": head, "archive": "fixture-archive", "envelope": envelope, "requiredTip": None, "current": True, "worktreeChanges": 0, "comparison": None, "runs": [{"runner": "fixture-runner", "exit": 0, "receipt": guest}], "exit": 0}
+path = root / (head + ".json")
+path.write_text(json.dumps(receipt), encoding="utf-8")
+path.chmod(0o600)
+print("RECEIPT " + str(path), flush=True)
+raise SystemExit(0)
+`;
+  writeFileSync(launcher, launcherSource, { mode: 0o700 });
+  const config = {
+    repository: "fixture/project",
+    origin,
+    workspace: "fixture-workspace",
+    snapshotRoot: dir,
+    runner: "fixture-runner",
+    refs: ["refs/heads/main"],
+    mode: "npm",
+    command,
+    profileSha256: createHash("sha256").update(JSON.stringify(profileValue, Object.keys(profileValue).sort())).digest("hex"),
+    context: "infinite/cloud-check",
+    stateDirectory: state,
+    launcher,
+    webhookSecretFile: secret,
+    githubTokenFile: token,
+  };
+  mkdirSync(configDir, { mode: 0o700 });
+  const configPath = join(configDir, "enrollment.json");
+  writeFileSync(configPath, JSON.stringify(config), { mode: 0o600 });
+
+  const published: Array<{ sha: string; state: string; description: string }> = [];
+  const api = createServer(async (req, res) => {
+    const data = await body(req);
+    const match = req.url?.match(/^\/repos\/fixture\/project\/statuses\/([0-9a-f]+)$/);
+    if (!match) return respond(res, 404, "unknown route");
+    const record = JSON.parse(data.toString());
+    published.push({ sha: match[1]!, state: record.state, description: record.description });
+    respond(res, 201, "{}", "application/json");
+  });
+  const apiPort = await listen(api);
+  t.after(() => api.close());
+  const ingressPort = await freePort();
+  const xdgState = join(dir, "xdg-state");
+  const localBypass = "127.0.0.1,localhost,::1";
+  const controllerEnv = { ...globalThis.process.env, XDG_STATE_HOME: xdgState, NO_PROXY: localBypass, no_proxy: localBypass };
+  const serverProc = spawn("python3", [controller, "--config", configPath, "--serve", "--port", String(ingressPort), "--api", `http://127.0.0.1:${apiPort}`], { env: controllerEnv });
+  let startupError = "";
+  serverProc.stderr?.on("data", chunk => { startupError += chunk.toString(); });
+  t.after(async () => {
+    if (serverProc.exitCode === null && serverProc.signalCode === null) {
+      const exited = new Promise<void>(resolve => serverProc.once("exit", () => resolve()));
+      serverProc.kill("SIGTERM");
+      await exited;
+    }
+  });
+  let ready = false;
+  for (let attempt = 0; attempt < 250; attempt++) {
+    try {
+      await fetch(`http://127.0.0.1:${ingressPort}/health`);
+      ready = true;
+      break;
+    } catch {
+      await delay(20);
+    }
+  }
+  assert.equal(ready, true, startupError);
+
+  const webhookUrl = `http://127.0.0.1:${ingressPort}/github-webhook`;
+  let deliverySeq = 0;
+  async function deliver(event: string, payload: object, delivery?: string) {
+    deliverySeq += 1;
+    const data = Buffer.from(JSON.stringify(payload));
+    const sig = `sha256=${createHmac("sha256", "webhook-secret-value").update(data).digest("hex")}`;
+    return fetch(webhookUrl, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-github-event": event,
+        "x-github-delivery": delivery ?? `d-${deliverySeq}`,
+        "x-hub-signature-256": sig,
+      },
+      body: data,
+    });
+  }
+  const push = (sha: string, delivery?: string) => deliver("push", { repository: { full_name: "fixture/project" }, ref: "refs/heads/main", after: sha }, delivery);
+  const pullRequest = (action: string, headRef: string, sha: string, fork = false) => deliver("pull_request", {
+    action,
+    repository: { full_name: "fixture/project" },
+    pull_request: {
+      base: { ref: "main", repo: { full_name: "fixture/project" } },
+      head: { ref: headRef, sha, repo: { full_name: fork ? "attacker/project" : "fixture/project", fork } },
+    },
+  });
+  const runOnce = () => new Promise<{ status: number | string; stdout: string; stderr: string }>(resolve => {
+    execFile("python3", [controller, "--config", configPath, "--once", "--api", `http://127.0.0.1:${apiPort}`],
+      { encoding: "utf8", env: controllerEnv }, (error, stdout, stderr) => {
+        resolve({ status: error ? (error.code ?? 1) : 0, stdout, stderr });
+      });
+  });
+  const ranShas = () => exists(launcherCalls) ? readFileSync(launcherCalls, "utf8").trim().split("\n").filter(Boolean) : [];
+  const jobForSha = (sha: string) => {
+    const file = readdirSync(join(state, "jobs")).find(name => name.endsWith(".json") && JSON.parse(readFileSync(join(state, "jobs", name), "utf8")).sha === sha);
+    return file ? JSON.parse(readFileSync(join(state, "jobs", file), "utf8")) : undefined;
+  };
+  return { state, webhookUrl, triggerPath, commitOn, push, pullRequest, runOnce, ranShas, jobForSha, published };
+}
+
+test("superseded push is skipped without passing status while active tip verifies, and redelivery does not regress heads", async t => {
+  const h = await createRevisionHarness(t);
+  const sha1 = h.commitOn("main", "push-old");
+  const sha2 = h.commitOn("main", "push-new");
+  assert.equal((await h.push(sha1, "push-redeliver-sha1")).status, 202);
+  assert.equal((await h.push(sha2, "push-active-sha2")).status, 202);
+  assert.equal((await h.push(sha1, "push-redeliver-sha1")).status, 202);
+  assert.equal(JSON.parse(readFileSync(join(h.state, "heads.json"), "utf8")).branches["refs/heads/main"].sha, sha2);
+  assert.equal(statSync(join(h.state, "heads.json")).mode & 0o777, 0o600);
+  const res = await h.runOnce();
+  assert.equal(res.status, 0, res.stderr);
+  assert.deepEqual(h.ranShas(), [sha2]);
+  const skipped = h.jobForSha(sha1);
+  assert.equal(skipped.superseded, true);
+  assert.equal(typeof skipped.supersededAt, "number");
+  assert.equal(skipped.supersededPublished, true);
+  assert.equal(skipped.attempts, 0);
+  assert.equal(skipped.result, undefined);
+  assert.equal(h.published.some(row => row.sha === sha1 && row.state === "error" && row.description === "Cloud verification superseded by newer revision"), true);
+  assert.equal(h.published.some(row => row.sha === sha1 && row.state === "success"), false);
+  assert.equal(h.published.some(row => row.sha === sha2 && row.state === "success"), true);
+
+  assert.equal((await h.push(sha1, "push-redeliver-sha1")).status, 202);
+  assert.equal(JSON.parse(readFileSync(join(h.state, "heads.json"), "utf8")).branches["refs/heads/main"].sha, sha2);
+  assert.equal(h.jobForSha(sha1).superseded, true);
+  assert.equal((await h.runOnce()).status, 0);
+  assert.deepEqual(h.ranShas(), [sha2]);
+});
+
+test("superseded PR synchronize and closed PRs are skipped, and reopening re-verifies cleanly", async t => {
+  const h = await createRevisionHarness(t);
+  const prOld = h.commitOn("release/sync", "pr-old");
+  const prNew = h.commitOn("release/sync", "pr-new");
+  const prClose = h.commitOn("feat-close", "pr-close");
+  const unseenClose = h.commitOn("feat-unseen", "pr-unseen");
+  assert.equal((await h.pullRequest("opened", "bad..ref", prNew)).status, 400);
+  assert.equal((await h.pullRequest("opened", "bad\x01ref", prNew)).status, 400);
+  assert.equal((await h.pullRequest("opened", "release/sync", prOld)).status, 202);
+  assert.equal((await h.pullRequest("synchronize", "release/sync", prNew)).status, 202);
+  assert.equal((await h.pullRequest("opened", "feat-close", prClose)).status, 202);
+  const closedResp = await h.pullRequest("closed", "feat-close", prClose);
+  assert.equal(closedResp.status, 202);
+  assert.equal(await closedResp.text(), "closed");
+  const unseenClosedResp = await h.pullRequest("closed", "feat-unseen", unseenClose);
+  assert.equal(unseenClosedResp.status, 202);
+  assert.equal(h.jobForSha(unseenClose), undefined);
+  assert.equal((await h.pullRequest("closed", "release/sync", prNew, true)).status, 400);
+
+  const first = await h.runOnce();
+  assert.equal(first.status, 0, first.stderr);
+  assert.deepEqual(h.ranShas(), [prNew]);
+  for (const stale of [prOld, prClose]) {
+    const job = h.jobForSha(stale);
+    assert.equal(job.superseded, true);
+    assert.equal(job.supersededPublished, true);
+    assert.equal(job.attempts, 0);
+    assert.equal(h.published.some(row => row.sha === stale && row.state === "error" && row.description === "Cloud verification superseded by newer revision"), true);
+    assert.equal(h.published.some(row => row.sha === stale && row.state === "success"), false);
+  }
+  assert.equal(h.jobForSha(prNew).result, "success");
+
+  const pendingBefore = h.published.filter(row => row.sha === prClose && row.state === "pending").length;
+  assert.equal((await h.pullRequest("reopened", "feat-close", prClose)).status, 202);
+  const reactivated = h.jobForSha(prClose);
+  assert.equal(reactivated.superseded, undefined);
+  assert.equal(reactivated.supersededAt, undefined);
+  assert.equal(reactivated.supersededPublished, undefined);
+  assert.equal(reactivated.pendingPublished, true);
+  assert.equal(h.published.filter(row => row.sha === prClose && row.state === "pending").length, pendingBefore + 1);
+  const second = await h.runOnce();
+  assert.equal(second.status, 0, second.stderr);
+  assert.deepEqual(h.ranShas(), [prNew, prClose]);
+  assert.equal(h.jobForSha(prClose).result, "success");
+  assert.equal(h.published.some(row => row.sha === prClose && row.state === "success"), true);
+});
+
+test("shared SHA stays active when branch advances while open PR still points to it", async t => {
+  const h = await createRevisionHarness(t);
+  const sharedSha = h.commitOn("main", "shared");
+  assert.equal((await h.push(sharedSha)).status, 202);
+  assert.equal((await h.pullRequest("opened", "shared-pr", sharedSha)).status, 202);
+  const mainNext = h.commitOn("main", "main-next");
+  assert.equal((await h.push(mainNext)).status, 202);
+  const res = await h.runOnce();
+  assert.equal(res.status, 0, res.stderr);
+  assert.deepEqual(h.ranShas().sort(), [mainNext, sharedSha].sort());
+  assert.equal(h.jobForSha(sharedSha).superseded, undefined);
+  assert.equal(h.jobForSha(sharedSha).result, "success");
+  assert.equal(h.jobForSha(mainNext).result, "success");
+});
+
+test("dynamic rescan schedules newly arrived Tier-0 PRs FIFO before older behind PRs in one --once run", async t => {
+  const h = await createRevisionHarness(t);
+  const behindSha = h.commitOn("behind-pr", "behind");
+  assert.equal((await h.pullRequest("opened", "behind-pr", behindSha)).status, 202);
+  const mainTip = h.commitOn("main", "main-tip");
+  assert.equal((await h.push(mainTip)).status, 202);
+  const freshA = h.commitOn("fresh-a", "fresh-a");
+  const freshB = h.commitOn("fresh-b", "fresh-b");
+  writeFileSync(h.triggerPath, JSON.stringify({
+    onSha: mainTip,
+    url: h.webhookUrl,
+    deliveries: [
+      {
+        event: "pull_request",
+        delivery: "midrun-fresh-a",
+        payload: {
+          action: "opened",
+          repository: { full_name: "fixture/project" },
+          pull_request: {
+            base: { ref: "main", repo: { full_name: "fixture/project" } },
+            head: { ref: "fresh-a", sha: freshA, repo: { full_name: "fixture/project", fork: false } },
+          },
+        },
+      },
+      {
+        event: "pull_request",
+        delivery: "midrun-fresh-b",
+        payload: {
+          action: "opened",
+          repository: { full_name: "fixture/project" },
+          pull_request: {
+            base: { ref: "main", repo: { full_name: "fixture/project" } },
+            head: { ref: "fresh-b", sha: freshB, repo: { full_name: "fixture/project", fork: false } },
+          },
+        },
+      },
+    ],
+  }));
+  const res = await h.runOnce();
+  assert.equal(res.status, 0, res.stderr);
+  assert.deepEqual(h.ranShas(), [mainTip, freshA, freshB, behindSha]);
+});

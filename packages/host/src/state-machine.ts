@@ -67,3 +67,23 @@ export const workerLifecycle = defineStateMachine<WorkerLifecycleStatus>({
     "recording-error": [],
   },
 });
+
+export type HandoffLifecycleStatus =
+  | "requested"
+  | "waiting-for-control"
+  | "stopping"
+  | "creating"
+  | "started"
+  | "blocked";
+
+export const handoffLifecycle = defineStateMachine<HandoffLifecycleStatus>({
+  name: "HandoffLifecycle",
+  transitions: {
+    requested: ["waiting-for-control", "stopping", "started", "blocked"],
+    "waiting-for-control": ["waiting-for-control", "stopping", "started", "blocked"],
+    stopping: ["waiting-for-control", "stopping", "creating", "started", "blocked"],
+    creating: ["waiting-for-control", "stopping", "creating", "started", "blocked"],
+    started: [],
+    blocked: [],
+  },
+});

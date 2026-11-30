@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { writeSealed, unseal } from "./vault.js";
+import { writeSealed, unsealWith } from "./vault.js";
 import type { IntakeRecord, IntakeThread } from "./intake-types.js";
 import type { Config } from "./types.js";
 
@@ -10,6 +10,49 @@ const recordScope = (issueId: string) => `intake-record:${issueId}`;
 const now = () => new Date().toISOString();
 const oldestIssueFirst = (a: IntakeRecord, b: IntakeRecord) =>
   a.issueCreatedAt.localeCompare(b.issueCreatedAt) || a.issueId.localeCompare(b.issueId);
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+const intakeStates = new Set<string>(["queued", "started", "finished", "skipped"]);
+
+function parseIntakeRecord(expectedIssueId: string) {
+  return (raw: unknown): IntakeRecord => {
+    if (!isRecord(raw)) throw new Error("Invalid intake record");
+    if (
+      raw.issueId !== expectedIssueId
+      || typeof raw.identifier !== "string"
+      || typeof raw.url !== "string"
+      || typeof raw.title !== "string"
+      || typeof raw.description !== "string"
+      || typeof raw.issueCreatedAt !== "string"
+      || typeof raw.issueUpdatedAt !== "string"
+      || typeof raw.createdAt !== "string"
+      || typeof raw.updatedAt !== "string"
+      || typeof raw.state !== "string"
+      || !intakeStates.has(raw.state)
+      || !isRecord(raw.comments)
+      || !Array.isArray(raw.messages)
+      || !Array.isArray(raw.questions)
+      || !Array.isArray(raw.inbound)
+      || (raw.slackAudienceId !== undefined && typeof raw.slackAudienceId !== "string")
+    ) {
+      throw new Error("Invalid intake record");
+    }
+    if (raw.state === "skipped" && typeof raw.skipReason !== "string") {
+      throw new Error("Invalid intake record");
+    }
+    if ((raw.state === "started" || raw.state === "finished") && (typeof raw.rule !== "string" || typeof raw.missionId !== "string")) {
+      throw new Error("Invalid intake record");
+    }
+    return raw as unknown as IntakeRecord;
+  };
+}
+
+function parseIntakeMeta(raw: unknown): { enabledAt: string } {
+  if (!isRecord(raw) || typeof raw.enabledAt !== "string" || raw.enabledAt.length === 0) {
+    throw new Error("Invalid intake metadata");
+  }
+  return { enabledAt: raw.enabledAt };
+}
 
 export class IntakeStore {
   private readonly directory: string;
@@ -31,8 +74,7 @@ export class IntakeStore {
     for (const file of readdirSync(this.recordsDirectory).filter(name => name.endsWith(".sealed") && uuidPattern.test(name.slice(0, -7)))) {
       const issueId = file.slice(0, -7);
       try {
-        const record = unseal<IntakeRecord>(key, recordScope(issueId), readFileSync(join(this.recordsDirectory, file), "utf8"));
-        if (record.issueId !== issueId) throw new Error("Intake record issue ID does not match its file.");
+        const record = unsealWith(key, recordScope(issueId), readFileSync(join(this.recordsDirectory, file), "utf8"), parseIntakeRecord(issueId));
         this.records.set(issueId, record);
       } catch {
         this.skippedRecordCount += 1;
@@ -43,7 +85,7 @@ export class IntakeStore {
   enabledAt(): string {
     if (this.enabledAtValue) return this.enabledAtValue;
     if (existsSync(this.metaFile)) {
-      this.enabledAtValue = unseal<{ enabledAt: string }>(this.key, metaScope, readFileSync(this.metaFile, "utf8")).enabledAt;
+      this.enabledAtValue = unsealWith(this.key, metaScope, readFileSync(this.metaFile, "utf8"), parseIntakeMeta).enabledAt;
       return this.enabledAtValue;
     }
     const enabledAt = now();

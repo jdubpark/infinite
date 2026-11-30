@@ -1,4 +1,4 @@
-import { closeSync, constants, fchmodSync, lstatSync, mkdirSync, openSync, realpathSync, renameSync, writeSync } from "node:fs";
+import { closeSync, constants, fchmodSync, fsyncSync, lstatSync, mkdirSync, openSync, realpathSync, renameSync, rmSync, writeSync } from "node:fs";
 import { lstat, open, readdir, realpath, rename, rmdir, unlink } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
@@ -66,6 +66,31 @@ async function traceDirectory(stateDir: string, parts: [string] | [string, strin
   return true;
 }
 
+function writeManifestSync(directory: string, manifest: Manifest) {
+  const bytes = Buffer.from(manifestText(manifest), "utf8");
+  const temporary = join(directory, temporaryName());
+  let fd: number | undefined;
+  try {
+    fd = openSync(temporary, NEW_FILE, 0o600);
+    fchmodSync(fd, 0o600);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const written = writeSync(fd, bytes, offset, bytes.length - offset);
+      if (written <= 0) throw new Error("Short trace manifest write");
+      offset += written;
+    }
+    fsyncSync(fd);
+    const closing = fd;
+    fd = undefined;
+    closeSync(closing);
+    renameSync(temporary, join(directory, MANIFEST));
+  } catch (error) {
+    if (fd !== undefined) try { closeSync(fd); } catch {}
+    try { rmSync(temporary, { force: true }); } catch {}
+    throw error;
+  }
+}
+
 export function prepareMemberTrace(config: Pick<Config, "stateDir" | "teams">, sessionId: string, provider: Provider,
   team: TeamAssignment | undefined, profile: AgentProfile): string | undefined {
   const settings = config.teams?.memberTraces;
@@ -85,9 +110,7 @@ export function prepareMemberTrace(config: Pick<Config, "stateDir" | "teams">, s
     const manifest: Manifest = recording
       ? { version: 1, sessionId, state: "recording", caps: { memberBytes: settings.memberBytes, runBytes: settings.runBytes }, at, sessionRecord: "kept" }
       : { version: 1, sessionId, state: "not-recorded", bytes: 0, at, reason: "separate-account", sessionRecord: "kept" };
-    const temporary = join(directory, temporaryName()), fd = openSync(temporary, NEW_FILE, 0o600);
-    try { fchmodSync(fd, 0o600); writeSync(fd, manifestText(manifest)); } finally { closeSync(fd); }
-    renameSync(temporary, join(directory, MANIFEST));
+    writeManifestSync(directory, manifest);
     return recording ? directory : undefined;
   } catch (error) {
     console.warn(`Member ${team.memberId} of team ${team.runId} starts without a trace: its trace directory could not be prepared (${errorCode(error)}).`);
@@ -147,9 +170,22 @@ async function readManifest(directory: string): Promise<Manifest | undefined> {
   } finally { await file.close(); }
 }
 async function writeManifest(directory: string, manifest: Manifest) {
-  const temporary = join(directory, temporaryName()), file = await open(temporary, NEW_FILE, 0o600);
-  try { await file.chmod(0o600); await file.writeFile(manifestText(manifest)); } finally { await file.close(); }
-  await rename(temporary, join(directory, MANIFEST));
+  const bytes = Buffer.from(manifestText(manifest), "utf8");
+  const temporary = join(directory, temporaryName());
+  const file = await open(temporary, NEW_FILE, 0o600);
+  try {
+    try {
+      await file.chmod(0o600);
+      await file.writeFile(bytes);
+      await file.sync();
+    } finally {
+      await file.close();
+    }
+    await rename(temporary, join(directory, MANIFEST));
+  } catch (error) {
+    await unlink(temporary).catch(() => {});
+    throw error;
+  }
 }
 async function keptBytes(run: string, exceptMemberId: string) {
   let total = 0;

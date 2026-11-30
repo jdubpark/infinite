@@ -61,6 +61,13 @@ export function seal(key: Buffer, scope: string, value: unknown): string {
   });
 }
 
+function decodeCanonicalBase64(value: string): Buffer {
+  if (!BASE64_RE.test(value)) throw new Error("Invalid vault envelope");
+  const decoded = Buffer.from(value, "base64");
+  if (decoded.toString("base64") !== value) throw new Error("Invalid vault envelope");
+  return decoded;
+}
+
 export function unseal<T>(key: Buffer, scope: string, raw: string): T {
   const envelope: unknown = JSON.parse(raw);
   if (!isRecord(envelope)) throw new Error("Invalid vault envelope");
@@ -72,23 +79,17 @@ export function unseal<T>(key: Buffer, scope: string, raw: string): T {
   ) {
     throw new Error("Invalid vault envelope");
   }
-  if (
-    !BASE64_RE.test(envelope.n)
-    || !BASE64_RE.test(envelope.c)
-    || !BASE64_RE.test(envelope.t)
-  ) {
-    throw new Error("Invalid vault envelope");
-  }
-  const nonce = Buffer.from(envelope.n, "base64");
+  const nonce = decodeCanonicalBase64(envelope.n);
+  const ciphertext = decodeCanonicalBase64(envelope.c);
+  const tag = decodeCanonicalBase64(envelope.t);
   if (nonce.length !== VAULT_NONCE_BYTES) throw new Error("Invalid vault envelope");
-  const tag = Buffer.from(envelope.t, "base64");
   if (tag.length !== VAULT_AUTH_TAG_BYTES) throw new Error("Invalid authentication tag length");
   const decipher = createDecipheriv("aes-256-gcm", key, nonce, { authTagLength: VAULT_AUTH_TAG_BYTES });
   decipher.setAAD(Buffer.from(`infinite:v1:${scope}`));
   decipher.setAuthTag(tag);
   return JSON.parse(
     Buffer.concat([
-      decipher.update(Buffer.from(envelope.c, "base64")),
+      decipher.update(ciphertext),
       decipher.final(),
     ]).toString("utf8"),
   ) as T;
@@ -237,21 +238,30 @@ export function readEvents(
       `${String(segment).padStart(10, "0")}.journal`,
     );
     if (!existsSync(file)) break;
-    const lines = readFileSync(file, "utf8").split("\n");
-    lines.pop();
-    for (let i = 0; i < lines.length; i++) {
-      const seq = segment * SEGMENT_SIZE + i + 1;
-      if (seq <= after) continue;
+    const buf = readFileSync(file);
+    let pos = 0;
+    let lineCount = 0;
+    while (pos < buf.length) {
+      const nl = buf.indexOf(0x0a, pos);
+      if (nl < 0) break;
+      const seq = segment * SEGMENT_SIZE + lineCount + 1;
+      lineCount++;
+      if (seq <= after) {
+        pos = nl + 1;
+        continue;
+      }
       if (events.length >= limit || totalBytes >= MAX_EVENT_PAGE_BYTES)
         return { events, cursor: scanned, more: true };
-      const event = unsealWith(key, `${sessionId}:${seq}`, lines[i], parseJournalEvent);
+      const line = buf.toString("utf8", pos, nl);
+      const event = unsealWith(key, `${sessionId}:${seq}`, line, parseJournalEvent);
       if (event.seq !== seq) throw new Error("Journal sequence mismatch");
       scanned = seq;
-      totalBytes += lines[i].length;
+      totalBytes += line.length;
+      pos = nl + 1;
       if (types && !types.has(event.type)) continue;
       events.push(event);
     }
-    if (lines.length < SEGMENT_SIZE) break;
+    if (lineCount < SEGMENT_SIZE) break;
     segment++;
   }
   return { events, cursor: scanned, more: false };

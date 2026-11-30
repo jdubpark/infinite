@@ -1,9 +1,9 @@
-import { createConnection, createServer, type Server } from "node:net";
+import { createServer, type Server } from "node:net";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { chmodSync, lstatSync, realpathSync, rmSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { matchDestructive } from "@infinite/attention";
-import { MAX_SOCKET_PATH_BYTES, canonicalOrResolved, destroyWhenSilent, isTrustedPrivateDir, permissionChannelPath, runDirOf, socketDirOf, type SocketTarget } from "./ipc.js";
+import { MAX_SOCKET_PATH_BYTES, callJsonLineSocket, canonicalOrResolved, isTrustedPrivateDir, permissionChannelPath, runDirOf, socketDirOf, type SocketTarget } from "./ipc.js";
 import { headlessLaunch } from "./launch.js";
 import { REJECT_CODES, requesterNotice, type InterruptClass, type RejectCode } from "./permission-policy.js";
 import { teamPermissionAssignment } from "./team-permission-adapter.js";
@@ -53,27 +53,20 @@ export type ChannelReply =
   | { result: "ok" }
   | { result: "withheld"; reason: "halted" | "stale" };
 
-export function channelCall(socket: string, request: ChannelRequest, timeoutMs: number): Promise<ChannelReply> {
-  return new Promise((resolve, reject) => {
-    const connection = createConnection(socket);
-    let data = "";
-    destroyWhenSilent(connection, timeoutMs, "The permission channel did not answer in time");
-    connection.on("connect", () => connection.write(JSON.stringify(request) + "\n"));
-    connection.on("data", chunk => {
-      data += chunk;
-      if (data.length > MAX_LINE) return connection.destroy(new Error("Oversized permission channel reply"));
-      const end = data.indexOf("\n");
-      if (end < 0) return;
-      try {
-        const reply = JSON.parse(data.slice(0, end)) as ChannelReply & { error?: string };
-        connection.end();
-        if (reply.error) reject(new Error("The permission channel refused the request"));
-        else resolve(reply);
-      } catch (error) { connection.destroy(); reject(error); }
-    });
-    connection.on("error", reject);
-    connection.on("close", () => { if (!data.includes("\n")) reject(new Error("The permission channel is unavailable")); });
+export async function channelCall(socket: string, request: ChannelRequest, timeoutMs: number): Promise<ChannelReply> {
+  const reply = await callJsonLineSocket<unknown>(socket, request, {
+    timeoutMs,
+    timeoutMessage: "The permission channel did not answer in time",
+    maxBytes: MAX_LINE,
+    oversizedMessage: "Oversized permission channel reply",
+    unavailableMessage: "The permission channel is unavailable",
   });
+  if (reply === null || typeof reply !== "object" || Array.isArray(reply)) {
+    throw new Error("Invalid permission channel reply");
+  }
+  const envelope = reply as ChannelReply & { error?: unknown };
+  if (envelope.error) throw new Error("The permission channel refused the request");
+  return envelope;
 }
 
 const sha256 = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");

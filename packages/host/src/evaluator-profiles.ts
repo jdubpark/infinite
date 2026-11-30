@@ -67,8 +67,10 @@ export type EvaluatorChoice =
   | { profile: TeamModelProfile; family: string; sharedFamily: boolean; alsoReviewed: boolean }
   | { skipped: "no-independent-evaluator" | "evaluator-unavailable" };
 
+const modelName = (profile: TeamModelProfile) => (profile.model.split("/").filter(Boolean).at(-1) ?? profile.model).toLowerCase();
+
 function sameModel(a: TeamModelProfile, b: TeamModelProfile): boolean {
-  return a.provider === b.provider && a.model === b.model;
+  return modelName(a) === modelName(b);
 }
 
 export function chooseEvaluator(

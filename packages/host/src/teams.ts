@@ -8,16 +8,16 @@ import { join } from "node:path";
 import { type Config, type Session, isEvalSession } from "./types.js";
 import type { Manager } from "./manager.js";
 import type { HostProcesses, ProcessWitness } from "./process-census.js";
-import { leftoverView, notedLeftover, type StoredLeftover } from "./team-leftover.js";
+import { notedLeftover, type StoredLeftover } from "./team-leftover.js";
 import { writeSealed } from "./vault.js";
-import { accountSettingPrompt, type AttentionState, type Prompt } from "@infinite/attention";
+import type { AttentionState, Prompt } from "@infinite/attention";
 import { clearStopRefusedReason, evaluateStallRecovery, MEMBER_STALL_REASON, StopRefusalBackoff, type LivePromptRef } from "./stall-recovery.js";
-import { describeTeamWaitReasons, PERMISSION_AGENT_REASON, PERMISSION_REVIEW_REASON, PROVIDER_INPUT_REASON } from "./team-wait-reasons.js";
+import { PERMISSION_AGENT_REASON, PERMISSION_REVIEW_REASON, PROVIDER_INPUT_REASON } from "./team-wait-reasons.js";
 import type { AutonomyMode } from "./autonomy.js";
-import { buildTeamPendingOperation, type CreateTeam, type TeamContinue, type TeamGoalContext, type TeamLineup, type TeamMember, type TeamMemberRetire, type TeamParallelism, type TeamProcessesEnded, type TeamPermissionRecoveryView, type TeamRun, type TeamTask, type TeamView, type TeamVerificationReconcile, type TeamDeliveryReconcile, memberLimit, type SteeringSource } from "./team-types.js";
+import { type CreateTeam, type TeamContinue, type TeamGoalContext, type TeamLineup, type TeamMember, type TeamMemberRetire, type TeamParallelism, type TeamProcessesEnded, type TeamRun, type TeamTask, type TeamView, type TeamVerificationReconcile, type TeamDeliveryReconcile, memberLimit, type SteeringSource } from "./team-types.js";
 import { storedWithPrunedPromptSections, type StoredMemberPromptSections } from "./team-prompts.js";
 import { reviewedObservationsOf } from "./check-observations.js";
-import { combineCoverage, type UsageService } from "./usage-service.js";
+import type { UsageService } from "./usage-service.js";
 import { type EvidenceStore, eventProblem } from "./evidence/store.js";
 import { applyFuseReason } from "./fuse/rules.js";
 import type { FuseAdmission, FuseCheck, FuseGate } from "./fuse/types.js";
@@ -30,20 +30,18 @@ import type { Blackboard } from "./evidence/blackboard.js";
 import type { RoutingRecorder } from "./routing-recorder.js";
 import { ENTRY_DROP_TEXT, ENTRY_INGEST_MEMBERS, ENTRY_INGEST_MS, EntryIngestQueue, ingestRunMemberEntries } from "./team-entry-ingest.js";
 import { MAX_OUTBOX_EVENTS, appendRunEvent as runEvent, runEventKey, runSummaryCounts, type MemberStopDetail, type MemberStopReason, type ReplacementCause } from "./run-events.js";
-import { taskLimitations } from "./team-task-limitations.js";
-import { teamUsage } from "./team-usage.js";
 import { teamListItem, type TeamListItem } from "./team-list.js";
-import { teamLastActivityAt, TeamSaveTracker } from "./team-activity.js";
+import { TeamSaveTracker } from "./team-activity.js";
 import { ProviderLimits } from "./provider-limits.js";
 import type { LinearService } from "./linear.js";
 import type { Readings } from "./readings.js";
 import type { ProjectSourceService } from "./project-source.js";
 import type { RepositoryGraphs } from "./repository-graphs.js";
-import { TeamError, assertTeamPath, ensureDefaultTeamRoot, ensureHostDirectory, type CommandResult, teamCommand, teamGitArgs } from "./team-workspace.js";
-import { CommandFence, commandStopReasons, stopFenceLifted, type OwnerStatement } from "./team-command-fence.js";
+import { TeamError, assertTeamPath, ensureDefaultTeamRoot, ensureHostDirectory, type CommandResult } from "./team-workspace.js";
+import { CommandFence, commandStopReasons, type OwnerStatement } from "./team-command-fence.js";
 import type { VolumeUsage } from "./storage.js";
 import type { PermissionAgentServices } from "./permission-agent-types.js";
-import { activeMember, activeTeamRun, assignment, boundedRecoveryText, coordinatorPermissionPrompt, digest, livePermissionRecoveryStatuses, permissionRequestCount, timestamp } from "./team-kernel.js";
+import { activeMember, activeTeamRun, assignment, digest, timestamp } from "./team-kernel.js";
 import type { PermissionHost } from "./team-permission-agent.js";
 import { TeamPermissionReview } from "./team-permission-review.js";
 import { teamRetentionState, TeamRetention, type RetentionHost } from "./team-retention.js";
@@ -52,21 +50,21 @@ import { isBenignOutboxError, TeamDiagnostics, TrackedTaskSet, type TeamDiagnost
 import { TeamReviewFeedback, type ReviewFeedbackHost } from "./team-review-feedback.js";
 import type { ReviewIntake } from "./review-feedback.js";
 import { TeamRecovery, type RecoveryHost } from "./team-recovery.js";
-import { TeamConsumer, checkTimeoutReason, repairLimitReason, type ConsumerHost } from "./team-consumer.js";
+import { TeamConsumer, checkTimeoutReason, type ConsumerHost } from "./team-consumer.js";
 import { TeamCreator, type CreatorHost } from "./team-creator.js";
-import { TeamMutations, heldWaiting, runtimeUnavailableReason, type MutationsHost } from "./team-mutations.js";
-import { TeamLauncher, clock, holdsWorkerSlot, type LauncherHost } from "./team-launcher.js";
+import { TeamMutations, runtimeUnavailableReason, type MutationsHost } from "./team-mutations.js";
+import { TeamLauncher, clock, type LauncherHost } from "./team-launcher.js";
 import { TeamOperations, type OperationRecorder, type OperationsHost } from "./team-operations.js";
-import { TeamLifecycle, receiptDigest, validVerificationRecovery, type LifecycleHost } from "./team-lifecycle.js";
+import { TeamLifecycle, receiptDigest, type LifecycleHost } from "./team-lifecycle.js";
 import { TeamStepper, type StepperHost } from "./team-stepper.js";
-import { TeamRestore, missingAgentReportReason, verificationRecoveryReason, type RestoreHost } from "./team-restore.js";
+import { TeamRestore, type RestoreHost } from "./team-restore.js";
+import { TeamViews, type ViewsHost } from "./team-views.js";
 export { checkTimeoutReason };
 export { repeatedCheckFailureReason } from "./team-consumer.js";
 import { runObjectiveView, type ObjectiveUnavailable } from "./objective-runs.js";
 import { TeamIntent, type GoalRecordPort, type IntentCheckState } from "./team-intent.js";
 import { TeamRegister, type RegisterState } from "./team-register.js";
 import { TeamReplay, type JudgeCreate, type ReplayCreate, type ReplayLaunchGate, type ReplayState } from "./team-replay.js";
-import { capacityCeiling } from "./team-planning.js";
 import { assertReviewedDelivery, type DeliveryReviewApproval, type DeliveryReviewLineage } from "./delivery-review.js";
 import { projectMissionChild, type MissionProgressChild } from "./mission-progress.js";
 export { applyTeamBriefTitle } from "./team-planning.js";
@@ -146,8 +144,6 @@ export const memberStateReasons: ReadonlySet<string> = new Set([runtimeUnavailab
 export const memberTimeLimitReason = "An agent exceeded its one-hour runtime limit. Its workspace was preserved.";
 export const memberStallReason = MEMBER_STALL_REASON;
 export const commandLeftoverEvent = "A configured command exited while a process it started still held its output. The host judged the command by its exit code and neither waited for that process nor stopped it. It keeps this run's directories until a process census finds none of that command's processes.";
-const promptTooLargeReason = "The accumulated team requirements exceed the prompt limit. Start a new team with consolidated requirements.";
-const recoverableContinueCodes = new Set(["repair-limit", "team-prompt-too-large", "repeated-check-failure", "agent-blocked", "missing-agent-report"]);
 
 export function blockedTeamCanResume(input: {
   status: string;
@@ -168,13 +164,6 @@ export function blockedTeamCanResume(input: {
     && !input.deliveryReceipt
     && !input.stopReason
     && input.linearStatus !== "blocked";
-}
-function blockedTeamCanContinue(run: TeamRun, allowRemovedWorkspace = false): boolean {
-  if (run.status !== "blocked" || run.workspaceRemovedAt && !allowRemovedWorkspace || run.goal || run.missionId || run.handoff || run.stopReason || run.deliveryReceipt) return false;
-  const code = run.blockCode ?? (run.reason === repairLimitReason ? "repair-limit"
-    : run.reason === promptTooLargeReason || run.reason === "The team requirements exceed the prompt limit. Start a new team with consolidated requirements." ? "team-prompt-too-large"
-      : run.reason === missingAgentReportReason ? "missing-agent-report" : undefined);
-  return code !== undefined && recoverableContinueCodes.has(code);
 }
 export class TeamService {
   private readonly records = new Map<string, Stored>();
@@ -206,6 +195,7 @@ export class TeamService {
   private readonly lifecycle = new TeamLifecycle(this.lifecycleHost());
   private readonly stepper = new TeamStepper(this.stepperHost());
   private readonly restore = new TeamRestore(this.restoreHost());
+  private readonly views = new TeamViews(this.viewsHost());
   private readonly permissions = new TeamPermissionReview(this.permissionHost());
   private readonly reviewFeedback = new TeamReviewFeedback((service => ({ get records() { return service.records; }, get config() { return service.config; },
     get key() { return service.key; }, get directory() { return service.directory; }, save: stored => service.save(stored), event: (stored, text) => service.event(stored, text),
@@ -271,85 +261,26 @@ export class TeamService {
     const canonical = stored.anchor ? ensureHostDirectory(stored.anchor, root, 0o750, create) : stored.run.replay ? this.replays.canonicalRoot() : ensureDefaultTeamRoot(root, create);
     assertTeamPath(canonical, path);
   }
-  private canResume(stored: Stored, linearStatus = stored.run.linear?.status, allowRemovedWorkspace = false) {
-    const run = stored.run;
-    if (run.workspaceRemovedAt && !allowRemovedWorkspace) return false;
-    const verificationRecovery = validVerificationRecovery(stored);
-    return blockedTeamCanResume({
-      status: run.status,
-      reason: verificationRecovery ? verificationRecoveryReason : run.reason,
-      pending: Boolean(stored.pending) && !verificationRecovery && !stopFenceLifted(stored),
-      deliveryAttempt: Boolean(stored.deliveryAttempt),
-      deliveryReceipt: Boolean(run.deliveryReceipt),
-      prepared: stored.prepared,
-      stopReason: run.stopReason,
-      linearStatus,
-      verificationRecovery,
-    });
-  }
-  private canContinue(stored: Stored, linearStatus = stored.run.linear?.status, allowRemovedWorkspace = false) {
-    const run = stored.run;
-    if (!blockedTeamCanContinue(run, allowRemovedWorkspace) || !stored.prepared || stored.pending || this.commands.has(run.id) || stored.halt ||
-        stored.deliveryAttempt || run.deliveryReceipt || run.stopReason || run.members.length >= 60 || run.members.some(member =>
-          member.status !== "stopped" && !(member.role === "permission-coordinator" && member.status === "waiting")) ||
-        (run.permissionDecisions ?? []).some(decision => ["pending", "reviewing", "approved", "answering", "uncertain"].includes(decision.status))) return false;
-    if ((run.linearTracking || run.linear) && (!this.linear || linearStatus !== "synced")) return false;
-    return true;
-  }
-  private permissionRecoveryHistory(run: TeamRun): TeamPermissionRecoveryView[] {
-    const steps = (run.permissionRecovery?.steps ?? []).slice(-10);
-    const relevantActions = new Set(steps.map(step => step.action.toLowerCase()));
-    const stopWords = new Set(["about", "after", "before", "could", "from", "into", "needs", "permission", "prompt", "request", "same", "that", "this", "with"]);
-    const tokens = (value: string) => new Set((value.toLowerCase().match(/[a-z0-9][a-z0-9-]{3,}/g) ?? []).filter(word => !stopWords.has(word)));
-    const causes = [run.reason, run.recovery?.source.reason, ...steps.map(step => step.cause)].filter((value): value is string => Boolean(value));
-    const currentTokens = new Set(causes.flatMap(cause => [...tokens(cause)]));
-    if (!relevantActions.size && !currentTokens.size) return [];
-    return [...this.records.values()].filter(item => item.run.id !== run.id && item.run.projectId === run.projectId)
-      .flatMap(item => (item.run.permissionRecovery?.outcomes ?? []).map(({ requestId: _requestId, ...outcome }) => outcome))
-      .filter(outcome => relevantActions.has(outcome.action.toLowerCase()) || [...tokens(outcome.cause)].filter(token => currentTokens.has(token)).length >= 3)
-      .sort((a, b) => b.at.localeCompare(a.at)).slice(0, 5).map(outcome => ({
-        ...outcome, cause: boundedRecoveryText(outcome.cause), action: boundedRecoveryText(outcome.action),
-        decision: boundedRecoveryText(outcome.decision), consequence: boundedRecoveryText(outcome.consequence),
-      }));
-  }
-  private trackingHold(stored: Stored, tracking: TeamRun["linear"]) {
-    const run = stored.run;
-    if (!run.linearTracking || !tracking || (tracking.status !== "pending" && tracking.status !== "error") || run.reason || stored.halt
-      || ["paused", "ready-for-review", "merged", "no-change", "blocked", "cancelled"].includes(run.status)) return false;
-    return tracking.status === "error" || Boolean(tracking.retryAt) || Date.now() - Date.parse(tracking.checkedAt ?? run.createdAt) > 60000;
-  }
-  private view(stored: Stored): TeamView {
-    const { members, permissionRecovery, replay, ...run } = structuredClone(stored.run);
-    const tracking = this.linear?.updateTeam(stored.run, stored.run.linearTracking === true, this.canResume(stored));
-    run.linear = this.linear?.getTeam(run.id) ?? tracking ?? run.linear;
-    const safeRun = {
-      ...run, lastActivityAt: teamLastActivityAt(stored.run),
-      checks: run.checks.map(({ scan: _scan, ...check }) => check),
-      ...(this.trackingHold(stored, run.linear) ? { reason: `New work waits for Linear tracking: ${run.linear!.reason ?? "Linear has not confirmed current requirements."}` } : {}),
-      resumable: this.canResume(stored, run.linear?.status),
-      continuable: this.canContinue(stored, run.linear?.status),
-      ...(run.permissionDecisions ? { permissionDecisions: run.permissionDecisions.map(({ prompt: _prompt, coordinatorSessionId: _sessionId, ...decision }) => decision) } : {}),
-      ...(permissionRecovery ? { permissionRecovery: { outcomes: permissionRecovery.outcomes.slice(-10).map(({ requestId: _requestId, ...outcome }) => ({
-        ...outcome, cause: boundedRecoveryText(outcome.cause), action: boundedRecoveryText(outcome.action),
-        decision: boundedRecoveryText(outcome.decision), consequence: boundedRecoveryText(outcome.consequence),
-      })) } } : {}),
+  private viewsHost(): ViewsHost {
+    const service = this;
+    return {
+      get records() { return service.records; },
+      get commands() { return service.commands; },
+      get config() { return service.config; },
+      assertRunPath: (stored, path, create) => service.assertRunPath(stored, path, create),
+      get linear() { return service.linear; },
+      get usage() { return service.usage; },
+      get limits() { return service.limits; },
+      get publisher() { return service.publisher; },
+      currentDate: () => service.currentDate(),
+      visible: id => service.visible(id),
+      agentEligible: stored => service.agentEligible(stored),
     };
-    const withUsage = teamUsage(members.map(({ prompt: _prompt, contextFeedback: _feedback, nativeSessionId: _nativeSessionId, goalCriteriaPlan: _goalCriteriaPlan,
-      continuation: _continuation, turns: _turns, pendingFeedback: _pendingFeedback, ...member }) => member), run.provider, this.usage);
-    const max = capacityCeiling(run);
-    const ready = run.tasks.filter(task => task.status === "pending" && task.dependsOn.every(id => run.tasks.find(item => item.id === id)?.status === "integrated")).length +
-      (run.discovery && run.discovery.revision === run.revision && !run.discovery.completedAt ? run.discovery.tasks.filter(task => task.status === "pending").length : 0);
-    const workers = { limit: run.parallelism, max, running: members.filter(member => holdsWorkerSlot(member, run.revision)).length, ready };
-    const providerLimits = this.limits.active(this.currentDate());
-    const waitReasons = describeTeamWaitReasons({ ...safeRun, members: withUsage.members }, providerLimits, this.currentDate().getTime());
-    return { ...safeRun, ...(this.publisher.isPublicationPending(stored) ? { publishing: true } : {}), ...(stored.pending ? { pendingOperation: buildTeamPendingOperation({ id: stored.pending.id, kind: stored.pending.kind, revision: stored.pending.revision, failure: stored.pending.failure, source: stored.pending.source, census: stored.census?.pendingId === stored.pending.id ? stored.census : undefined }) } : {}), ...(stored.leftover ? { leftoverProcesses: leftoverView(stored.leftover) } : {}), tasks: safeRun.tasks.map(task => {
-      const revision = task.revision ?? safeRun.revision;
-      const attempts = withUsage.members.filter(member => member.taskId === task.id && member.revision === revision);
-      const usage = attempts.flatMap(member => member.usage?.messages ? [member.usage] : []);
-      const coverage = combineCoverage(attempts.map(member => member.usage ?? { coverage: "none" as const }));
-      return { ...task, revision, limitations: taskLimitations(task), ...(usage.length ? { usage: { usd: Math.round(usage.reduce((n, row) => n + row.cost, 0) * 1_000_000) / 1_000_000, unpriced: usage.reduce((n, row) => n + row.pricing.unknown, 0), tokens: usage.reduce((n, row) => n + Object.values(row.tokens).reduce((a, b) => a + b, 0), 0), attempts: attempts.length, profiles: [...new Set(attempts.map(member => member.modelProfile?.id).filter((id): id is string => Boolean(id)))].sort(), coverage: coverage.coverage as "partial" | "complete", ...(coverage.reason ? { coverageReason: coverage.reason } : {}) } } : {}) };
-    }), members: withUsage.members, usage: withUsage.rollup, providerLimits, workers, waitReasons };
   }
+  private canResume(...args: Parameters<TeamViews["canResume"]>) { return this.views.canResume(...args); }
+  private canContinue(...args: Parameters<TeamViews["canContinue"]>) { return this.views.canContinue(...args); }
+  private permissionRecoveryHistory(...args: Parameters<TeamViews["permissionRecoveryHistory"]>) { return this.views.permissionRecoveryHistory(...args); }
+  private view(...args: Parameters<TeamViews["view"]>) { return this.views.view(...args); }
   private save(stored: Stored) {
     const retention = this.retentionState(stored);
     if (retention.status !== stored.run.status) { retention.status = stored.run.status; retention.statusAt = this.retentionNow(); }
@@ -497,37 +428,9 @@ export class TeamService {
   pendingOperation(runId: string): boolean { return Boolean(this.records.get(runId)?.pending); }
   understandingOwnsSession(runId: string, memberId: string, sessionId: string, projectId: string): boolean { const stored = this.records.get(runId); return Boolean(stored && stored.run.projectId === projectId && stored.run.members.some(member => member.memberId === memberId && member.sessionId === sessionId && member.runId === runId)); }
   statuses() { return [...this.records.values()].filter(stored => !stored.run.replay).map(stored => ({ id: stored.run.id, title: stored.run.title, status: stored.run.status, reason: stored.run.reason, resumable: this.canResume(stored) && !stored.run.goal && !stored.run.missionId, goal: Boolean(stored.run.goal), mission: Boolean(stored.run.missionId) })); }
-  decisionQueueCandidates() { return [...this.records.values()].flatMap(stored => {
-    const run = stored.run, held = heldWaiting(stored), decisions = run.decisions.filter(item => item.revision === run.revision && !item.answer);
-    return !run.replay && ((!stored.halt && run.status !== "paused") || held) && decisions.length
-      ? [{ id: run.id, title: run.title, projectId: run.projectId, revision: run.revision, status: run.status, missionId: run.missionId,
-        goal: Boolean(run.goal), held, decisions: structuredClone(decisions) }]
-      : [];
-  }); }
+  decisionQueueCandidates() { return this.views.decisionQueueCandidates(); }
   decisionQueueSessionOrigin(runId: string, role: string) { const run = this.records.get(runId)?.run; return run && { id: run.id, title: run.title, role }; }
-  promptOwner(sessionId: string, prompt: Prompt): "coordinator" | "user" | "undecided" {
-    if (accountSettingPrompt(prompt)) return "user";
-    for (const stored of this.records.values()) {
-      const run = stored.run;
-      const member = run.members.find(item => item.sessionId === sessionId && item.revision === run.revision);
-      if (!member) continue;
-      const activeRecovery = (run.permissionRecovery?.requests ?? []).find(item => item.targetSessionId === sessionId &&
-        (item.promptId === prompt.id || item.status === "expanding" && item.expansion?.observedPromptId === undefined) &&
-        item.revision === run.revision && livePermissionRecoveryStatuses.has(item.status));
-      if (activeRecovery && run.permissions && !run.permissionsRevokedAt && !stored.halt && !["paused", "cancelled", "blocked"].includes(run.status)) return "coordinator";
-      const decision = (run.permissionDecisions ?? []).filter(item => item.targetSessionId === sessionId && item.promptId === prompt.id &&
-        (!prompt.hash || item.promptHash === prompt.hash)).at(-1);
-      if (decision) return ["pending", "reviewing", "approved", "answering"].includes(decision.status) ? "coordinator" : "user";
-      if (this.agentEligible(stored)) return "user";
-      if (!run.permissions || run.permissionsRevokedAt || stored.halt || ["paused", "cancelled", "blocked"].includes(run.status) ||
-          !activeMember(member) || member.role === "permission-coordinator" || !run.lineup ||
-          !run.lineup.permissionReviewer && run.lineup.coordinator.tier !== "strong" ||
-          permissionRequestCount(run) >= run.permissions.maxDecisions || !coordinatorPermissionPrompt(prompt))
-        return "user";
-      return "undecided";
-    }
-    return "user";
-  }
+  promptOwner(sessionId: string, prompt: Prompt): "coordinator" | "user" | "undecided" { return this.views.promptOwner(sessionId, prompt); }
   missionIdOf(id: string): string | undefined { return this.record(id).run.missionId; }
   goalIdOf(id: string): string | undefined { return this.records.get(id)?.run.goal?.id; }
   assessmentOf(id: string): Pick<TeamRun, "revision" | "assessment"> | undefined {
@@ -684,22 +587,7 @@ export class TeamService {
     this.event(stored, `The owner rated task ${taskId}.`); this.save(stored);
     return task;
   }
-  async bundle(id: string) {
-    const stored = this.visible(id), run = stored.run;
-    if (run.workspaceRemovedAt) throw new TeamError(409, "team-workspace-removed", "This run's workspaces were removed under the retention policy; start a new run.");
-    if (run.status !== "ready-for-review") throw new TeamError(409, "team-not-ready", "This team is not ready to pull.");
-    const { revision, headCommit, branch, workspace } = run;
-    if (!headCommit) throw new TeamError(409, "team-no-result", "This team has no recorded result to pull.");
-    this.assertRunPath(stored, workspace);
-    const head = await teamCommand({ command: "git", args: teamGitArgs(workspace, ["rev-parse", "--verify", `refs/heads/${branch}`]) }, workspace, undefined, 30000, this.config.teams?.commandPrefix).catch(() => {
-      throw new TeamError(409, "team-branch-changed", "The team's integration branch no longer matches its recorded result.");
-    });
-    if (run.status !== "ready-for-review" || run.revision !== revision || run.headCommit !== headCommit)
-      throw new TeamError(409, "team-not-ready", "This team changed while its result was being prepared. Refresh team status and retry.");
-    if (head.exitCode !== 0 || head.interrupted || head.truncated || head.stdout.trim() !== headCommit)
-      throw new TeamError(409, "team-branch-changed", "The team's integration branch no longer matches its recorded result.");
-    return { workspace, branch, head: headCommit };
-  }
+  bundle(id: string) { return this.views.bundle(id); }
   activeForProject(projectId: string) { return [...this.records.values()].some(({ run }) => !run.replay && run.projectId === projectId && activeTeamRun(run.status)); }
   projectHolders(projectId: string): Pick<TeamView, "id" | "projectId" | "status" | "reason" | "missionId">[] { return [...this.records.values()].flatMap(({ run }) => !run.replay && run.projectId === projectId && activeTeamRun(run.status) ? [{ id: run.id, projectId: run.projectId, status: run.status, ...(run.reason ? { reason: run.reason } : {}), ...(run.missionId ? { missionId: run.missionId } : {}) }] : []); }
   isActiveRun(id: string) { const stored = this.records.get(id); return Boolean(stored && activeTeamRun(stored.run.status)); }

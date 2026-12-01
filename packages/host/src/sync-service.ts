@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -47,8 +47,11 @@ function canonical(path: string): string {
     }
   }
 }
-const fingerprint = (manifest: WorkspaceManifest) =>
-  createHash("sha256").update(JSON.stringify(manifest.entries.map(({ sourceStamp: _stamp, ...entry }) => entry))).digest("hex");
+function fingerprint(manifest: WorkspaceManifest): string {
+  return createHash("sha256")
+    .update(JSON.stringify(manifest.entries.map(({ sourceStamp: _stamp, ...entry }) => entry)))
+    .digest("hex");
+}
 
 function validateOptions(options: SyncServiceOptions): SyncServiceOptions {
   const origin = new URL(options.origin);
@@ -69,10 +72,26 @@ function validateOptions(options: SyncServiceOptions): SyncServiceOptions {
   return { ...options, origin: origin.origin, root, storeDir, stateFile, sharedPoolDirectory };
 }
 
+const OPTIONAL_SYNC_STRING_KEYS = ["publisherId", "lastCommitAt", "lastManifest", "problem", "bootId", "processStart"] as const;
 export const syncServiceRunning = (state: SyncState) => runningService(state.pid);
 export function readSyncState(stateFile: string): SyncState | undefined {
-  try { return JSON.parse(readFileSync(stateFile, "utf8")) as SyncState; }
+  let raw: string;
+  try { raw = readFileSync(stateFile, "utf8"); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
+  const parsed: unknown = JSON.parse(raw);
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Invalid sync service state");
+  }
+  const s = parsed as Record<string, unknown>;
+  if (typeof s.pid !== "number" || !Number.isInteger(s.pid) ||
+      typeof s.projectId !== "string" || typeof s.root !== "string" ||
+      typeof s.origin !== "string" || typeof s.startedAt !== "string" ||
+      (s.skipped !== undefined && (typeof s.skipped !== "number" || !Number.isInteger(s.skipped) || s.skipped < 0)) ||
+      (s.poolLeases !== undefined && s.poolLeases !== true) ||
+      OPTIONAL_SYNC_STRING_KEYS.some(key => s[key] !== undefined && typeof s[key] !== "string")) {
+    throw new Error("Invalid sync service state");
+  }
+  return parsed as SyncState;
 }
 function publisherFile(stateFile: string) { return `${stateFile}.publisher`; }
 function readPublisherId(stateFile: string, previous?: SyncState) {
@@ -82,18 +101,40 @@ function readPublisherId(stateFile: string, previous?: SyncState) {
   } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   return previous?.publisherId && UUID.test(previous.publisherId) ? previous.publisherId : undefined;
 }
-function writePublisherId(stateFile: string, publisherId: string) {
-  const file = publisherFile(stateFile);
+function writeAtomicFile(file: string, content: string): void {
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   const temporary = `${file}.${randomUUID()}.tmp`;
-  writeFileSync(temporary, `${publisherId}\n`, { mode: 0o600, flag: "wx" });
-  renameSync(temporary, file);
+  const bytes = Buffer.from(content, "utf8");
+  let fd: number | undefined;
+  try {
+    fd = openSync(temporary, "wx", 0o600);
+    for (let offset = 0; offset < bytes.length;) {
+      const written = writeSync(fd, bytes, offset, bytes.length - offset);
+      if (written <= 0) throw new Error("Failed to write temporary file");
+      offset += written;
+    }
+    fsyncSync(fd);
+    const handle = fd;
+    fd = undefined;
+    closeSync(handle);
+    renameSync(temporary, file);
+  } catch (error) {
+    if (fd !== undefined) try { closeSync(fd); } catch {}
+    rmSync(temporary, { force: true });
+    throw error;
+  }
+  const dir = openSync(dirname(file), "r");
+  try {
+    fsyncSync(dir);
+  } finally {
+    closeSync(dir);
+  }
+}
+function writePublisherId(stateFile: string, publisherId: string) {
+  writeAtomicFile(publisherFile(stateFile), `${publisherId}\n`);
 }
 function writeState(stateFile: string, state: SyncState) {
-  mkdirSync(dirname(stateFile), { recursive: true, mode: 0o700 });
-  const temporary = `${stateFile}.${randomUUID()}.tmp`;
-  writeFileSync(temporary, JSON.stringify(state, null, 2) + "\n", { mode: 0o600, flag: "wx" });
-  renameSync(temporary, stateFile);
+  writeAtomicFile(stateFile, JSON.stringify(state, null, 2) + "\n");
 }
 export function stopSyncService(stateFile: string): boolean {
   const state = readSyncState(stateFile);

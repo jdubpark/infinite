@@ -9,7 +9,7 @@ import { z } from "zod";
 import { createTeamSchema, gitBranchSchema, githubRepositorySchema, teamDeliverySchema, teamDeliveryReconcileSchema, teamPermissionsSchema, type ProjectSource, type TeamDelivery, DEFAULT_PERMISSION_LIMIT, DEFAULT_PERMISSION_SCOPE} from "./team-types.js";
 import { describeSource } from "./client.js";
 import type { ClientApi as Api, ClientConfig } from "./client-api.js";
-import { beginSourceUploadAttempt, type SourceUploadAttempt } from "./source-upload-receipt.js";
+import { beginSourceUploadAttempt, writePrivateJsonFile, type SourceUploadAttempt } from "./source-upload-receipt.js";
 import { assertRoutingSupport, requestedRouting, ROUTING_AUTO_NOTE } from "./routing-cli.js";
 import { autonomyModeSchema } from "./autonomy.js";
 import type { EntryPage } from "./evidence/blackboard.js";
@@ -47,10 +47,11 @@ const directoryDefaultsSchema = z.object({
 
 type PrivateJsonWriter = { writeFileSync?: typeof writeFileSync; renameSync?: typeof renameSync };
 function privateJson(path: string, value: unknown, io?: PrivateJsonWriter) {
+  if (!io) { writePrivateJsonFile(path, value); return; }
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const temporary = `${path}.${randomUUID()}.tmp`;
-  (io?.writeFileSync ?? writeFileSync)(temporary, JSON.stringify(value, null, 2) + "\n", { flag: "wx", mode: 0o600 });
-  try { (io?.renameSync ?? renameSync)(temporary, path); } catch (error) { rmSync(temporary, { force: true }); throw error; }
+  (io.writeFileSync ?? writeFileSync)(temporary, JSON.stringify(value, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+  try { (io.renameSync ?? renameSync)(temporary, path); } catch (error) { rmSync(temporary, { force: true }); throw error; }
 }
 function readPrivateJson(path: string, fallback: unknown) {
   try { return JSON.parse(readFileSync(path, "utf8")); } catch (error) {
@@ -720,9 +721,14 @@ export async function handleTeamClientCommand(command: "repo" | "team", position
     if (agentLine) process.stderr.write(`[Infinite] ${agentLine}\n`);
     if (sourceSupported && projectSource.mode === "github") {
       const syncStateFile = join(dirname(configPath), "sync", `${selected}.json`);
-      const syncState = readSyncState(syncStateFile);
-      if (syncState && syncState.origin === config.origin && syncServiceRunning(syncState) && stopSyncService(syncStateFile))
-        process.stderr.write(`[Infinite] Stopped the laptop sync service for ${selected}; this project now follows GitHub.\n`);
+      try {
+        const syncState = readSyncState(syncStateFile);
+        if (syncState && syncState.origin === config.origin && syncServiceRunning(syncState) && stopSyncService(syncStateFile))
+          process.stderr.write(`[Infinite] Stopped the laptop sync service for ${selected}; this project now follows GitHub.\n`);
+      } catch (error) {
+        const message = error instanceof Error ? clean(error.message) : "unknown error";
+        process.stderr.write(`[Infinite] Warning: local sync state could not be read: ${message}\n`);
+      }
       try {
         const refreshed = await api.json<ProjectSourceStatus>(`/projects/${selected}/source/refresh`, {}, undefined, undefined, "POST");
         process.stderr.write(`[Infinite] ${describeSource(refreshed)}\n`);

@@ -1,6 +1,6 @@
 import { lstatSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { unseal, writeSealed } from "./vault.js";
+import { unsealWith, writeSealed } from "./vault.js";
 import type { TeamMember, TeamPermissionDecision, TeamPermissionRecoveryOutcome, TeamPermissionRecoveryRequest, TeamPermissionRecoveryStep, TeamRun } from "./team-types.js";
 import { pruneMemberPromptSections } from "./team-prompts.js";
 import type { EntryIngestQueue } from "./team-entry-ingest.js";
@@ -62,14 +62,68 @@ export type RestoreHost = Pick<TeamKernel, "records" | "save" | "event"> & {
   drainEntries(): void;
 };
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+function parseRetiredRunIds(raw: unknown): string[] {
+  if (!Array.isArray(raw) || raw.some(id => typeof id !== "string" || !/^[a-f0-9-]{36}$/i.test(id)))
+    throw new TeamError(409, "invalid-team-retired", "The team deletion history cannot be authenticated.");
+  return raw;
+}
+function isValidMember(value: unknown): boolean {
+  return isRecord(value)
+    && typeof value.memberId === "string"
+    && typeof value.role === "string"
+    && typeof value.status === "string"
+    && typeof value.prompt === "string";
+}
+function isValidCheck(value: unknown): boolean {
+  return isRecord(value) && typeof value.status === "string";
+}
+function isOptionalRecordArray(value: unknown, check: (item: unknown) => boolean = isRecord): boolean {
+  return value === undefined || (Array.isArray(value) && value.every(check));
+}
+function parseStoredTeam(expectedId: string): (raw: unknown) => Stored {
+  return (raw: unknown): Stored => {
+    if (!isRecord(raw) || !isRecord(raw.run) || !isRecord(raw.receipts)) {
+      throw new TeamError(409, "invalid-team-record", "A team record cannot be authenticated.");
+    }
+    const { run } = raw;
+    if (
+      run.id !== expectedId
+      || typeof run.projectId !== "string"
+      || typeof run.title !== "string"
+      || typeof run.objective !== "string"
+      || typeof run.status !== "string"
+      || typeof run.createdAt !== "string"
+      || typeof run.updatedAt !== "string"
+      || typeof run.revision !== "number"
+      || !Number.isInteger(run.revision)
+      || !Array.isArray(run.members) || !run.members.every(isValidMember)
+      || !Array.isArray(run.checks) || !run.checks.every(isValidCheck)
+      || !Array.isArray(run.tasks) || !run.tasks.every(isRecord)
+      || !Array.isArray(run.events) || !run.events.every(isRecord)
+      || !Array.isArray(run.decisions) || !run.decisions.every(isRecord)
+      || !Array.isArray(run.steering) || !run.steering.every(isRecord)
+      || !isOptionalRecordArray(run.permissionDecisions, d => isRecord(d) && typeof d.id === "string" && typeof d.status === "string")
+      || !(run.permissionRecovery === undefined || (isRecord(run.permissionRecovery) && Array.isArray(run.permissionRecovery.requests) && run.permissionRecovery.requests.every(r => isRecord(r) && typeof r.id === "string" && typeof r.status === "string")))
+      || !isOptionalRecordArray(run.reviewFeedback)
+      || !isOptionalRecordArray(run.continuations)
+      || !(raw.pending === undefined || (isRecord(raw.pending) && typeof raw.pending.kind === "string" && typeof raw.pending.revision === "number"))
+      || !isOptionalRecordArray(raw.outbox)
+    ) {
+      throw new TeamError(409, "invalid-team-record", "A team record cannot be authenticated.");
+    }
+    return raw as unknown as Stored;
+  };
+}
+
 export class TeamRestore {
   constructor(private readonly host: RestoreHost) {}
   restore() {
     const retiredPath = join(this.host.directory, "retired.sealed");
     try {
-      const retired = unseal<unknown>(this.host.key, "team:retired", readFileSync(retiredPath, "utf8"));
-      if (!Array.isArray(retired) || retired.some(id => typeof id !== "string" || !/^[a-f0-9-]{36}$/i.test(id)))
-        throw new TeamError(409, "invalid-team-retired", "The team deletion history cannot be authenticated.");
+      const retired = unsealWith(this.host.key, "team:retired", readFileSync(retiredPath, "utf8"), parseRetiredRunIds);
       for (const id of retired.slice(-2000)) this.host.retiredRunIds.add(id);
     } catch (error) {
       if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
@@ -79,8 +133,7 @@ export class TeamRestore {
     }
     for (const file of readdirSync(this.host.directory).filter(name => /^[a-f0-9-]{36}\.sealed$/.test(name))) {
       const id = file.slice(0, -7);
-      const stored = unseal<Stored>(this.host.key, `team:${id}`, readFileSync(join(this.host.directory, file), "utf8"));
-      if (stored.run.id !== id) throw new TeamError(409, "invalid-team-record", "A team record cannot be authenticated.");
+      const stored = unsealWith(this.host.key, `team:${id}`, readFileSync(join(this.host.directory, file), "utf8"), parseStoredTeam(id));
       pruneMemberPromptSections(stored, stored.run.members); this.host.records.set(id, stored); this.host.activity.seed(stored);
       if (stored.run.blackboard?.tools === true) for (const member of stored.run.members) if (member.entryTools === true) this.host.entryQueue.add(stored.run.id, member.memberId);
       if (this.host.options?.events && stored.ledgerStatus === undefined) stored.ledgerStatus = stored.run.status;
@@ -259,7 +312,7 @@ export class TeamRestore {
     }
   }
   sealedRun(id: string): TeamRun | undefined {
-    try { return unseal<Stored>(this.host.key, `team:${id}`, readFileSync(join(this.host.directory, `${id}.sealed`), "utf8")).run; }
+    try { return unsealWith(this.host.key, `team:${id}`, readFileSync(join(this.host.directory, `${id}.sealed`), "utf8"), parseStoredTeam(id)).run; }
     catch (error) { if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") this.host.diag.warnUnexpected("sealed-run", error); return undefined; }
   }
   persistRetiredRunId(id: string) {

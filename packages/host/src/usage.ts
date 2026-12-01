@@ -85,14 +85,23 @@ export function priceUsage(record: UsageRecord, prices: UsageConfig["prices"] | 
   return { cost: 0, pricing: "unknown" };
 }
 
+const MAX_GLOB_CACHE = 512;
+const globCache = new Map<string, RegExp>();
+
 export function accountOf(providerId: string, modelId: string, accounts: UsageConfig["accounts"]): string {
   const value = `${providerId}/${modelId}`;
   for (const [id, account] of Object.entries(accounts)) if (account.match.some(pattern => glob(pattern, value))) return id;
   return providerId;
 }
 function glob(pattern: string, value: string) {
-  const escaped = pattern.split("*").map(part => part.replace(/[|\\{}()[\]^$+?.]/g, "\\$&")).join(".*");
-  return new RegExp(`^${escaped}$`).test(value);
+  let compiled = globCache.get(pattern);
+  if (!compiled) {
+    const escaped = pattern.split("*").map(part => part.replace(/[|\\{}()[\]^$+?.]/g, "\\$&")).join(".*");
+    compiled = new RegExp(`^${escaped}$`);
+    if (globCache.size >= MAX_GLOB_CACHE) globCache.clear();
+    globCache.set(pattern, compiled);
+  }
+  return compiled.test(value);
 }
 
 export function periodStart(period: UsagePeriod, now: Date): Date {

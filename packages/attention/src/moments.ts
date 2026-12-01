@@ -13,11 +13,43 @@ export interface Moment {
   expanded: { label: string; text: string }[];
 }
 
-const basename = (p: string) => p.split("/").filter(Boolean).at(-1) ?? p;
+function basename(p: string): string {
+  let end = p.length;
+  while (end > 0 && p.charCodeAt(end - 1) === 47) end--;
+  if (end === 0) return p;
+  const start = p.lastIndexOf("/", end - 1);
+  return p.slice(start + 1, end);
+}
+
+function firstNonEmptyLine(text: string): string | undefined {
+  let pos = 0;
+  while (pos < text.length) {
+    const nl = text.indexOf("\n", pos);
+    const end = nl < 0 ? text.length : nl;
+    const trimmed = text.slice(pos, end).trim();
+    if (trimmed) return trimmed;
+    if (nl < 0) break;
+    pos = nl + 1;
+  }
+  return undefined;
+}
+
+function firstLinePrefix(text: string, max: number): string {
+  const limit = Math.min(text.length, max);
+  const head = text.length > limit ? text.slice(0, limit) : text;
+  const nl = head.indexOf("\n");
+  return nl < 0 ? head : head.slice(0, nl);
+}
+
 const s = (v: unknown) => (typeof v === "string" ? v : "");
 
 export function deriveMoments(events: SignalEvent[]): Moment[] {
-  const out: Moment[] = [];
+  const slots: (Moment | undefined)[] = [];
+  const slotOf = new Map<Moment, number>();
+  const append = (m: Moment) => {
+    slotOf.set(m, slots.length);
+    slots.push(m);
+  };
   const openTools = new Map<string, Moment>();
   const openByName = new Map<string, Moment>();
   let quiet: { reads: number; searches: number; other: number; moment?: Moment } = { reads: 0, searches: 0, other: 0 };
@@ -39,16 +71,16 @@ export function deriveMoments(events: SignalEvent[]): Moment[] {
     switch (d.kind) {
       case "turn-start":
         flushQuiet(); lastEdit = undefined;
-        out.push({ id, at: e.at, kind: "turn", title: d.automatic ? "Continued after the answer" : d.prompt ?? "New turn", source: d.source, expanded: d.prompt ? [{ label: d.automatic ? "Provider's own prompt" : "Request", text: d.prompt }] : [] });
+        append({ id, at: e.at, kind: "turn", title: d.automatic ? "Continued after the answer" : d.prompt ?? "New turn", source: d.source, expanded: d.prompt ? [{ label: d.automatic ? "Provider's own prompt" : "Request", text: d.prompt }] : [] });
         break;
       case "turn-end":
         flushQuiet(); lastEdit = undefined;
-        out.push({ id, at: e.at, kind: "turn", title: d.failed ? "Turn failed" : d.message?.split("\n").find((l) => l.trim())?.trim() ?? "Finished a turn", source: d.source, status: d.failed ? "failed" : undefined, expanded: d.message ? [{ label: "Message", text: d.message }] : [] });
+        append({ id, at: e.at, kind: "turn", title: d.failed ? "Turn failed" : (d.message ? firstNonEmptyLine(d.message) : undefined) ?? "Finished a turn", source: d.source, status: d.failed ? "failed" : undefined, expanded: d.message ? [{ label: "Message", text: d.message }] : [] });
         break;
       case "tool-start": {
         if (d.quiet) {
           if (d.tool === "Read") quiet.reads++; else if (d.tool === "Grep" || d.tool === "Glob" || d.tool === "WebSearch") quiet.searches++; else quiet.other++;
-          if (!quiet.moment) { quiet.moment = { id, at: e.at, kind: "quiet", title: "", source: d.source, expanded: [] }; out.push(quiet.moment); }
+          if (!quiet.moment) { quiet.moment = { id, at: e.at, kind: "quiet", title: "", source: d.source, expanded: [] }; append(quiet.moment); }
           quiet.moment.title = quietTitle();
           break;
         }
@@ -63,9 +95,9 @@ export function deriveMoments(events: SignalEvent[]): Moment[] {
         }
         const m: Moment = isEdit
           ? { id, at: e.at, kind: "edit", title: basename(path) || d.tool, detail: path, status: "running", count: 1, source: d.source, expanded: [editExpansion(d.tool, d.input)] }
-          : { id, at: e.at, kind: "command", title: d.tool === "Bash" || d.tool === "PowerShell" ? s(d.input.command).split("\n")[0].slice(0, 200) : d.tool === "AskUserQuestion" ? "Asked a question" : d.tool, destructive: d.destructive?.pattern, status: "running", source: d.source, expanded: [{ label: "Input", text: JSON.stringify(d.input, null, 2) }] };
+          : { id, at: e.at, kind: "command", title: d.tool === "Bash" || d.tool === "PowerShell" ? firstLinePrefix(s(d.input.command), 200) : d.tool === "AskUserQuestion" ? "Asked a question" : d.tool, destructive: d.destructive?.pattern, status: "running", source: d.source, expanded: [{ label: "Input", text: JSON.stringify(d.input, null, 2) }] };
         if (isEdit) lastEdit = m;
-        out.push(m);
+        append(m);
         openTools.set(d.toolUseId ?? id, m);
         openByName.set(d.tool, m);
         break;
@@ -78,8 +110,12 @@ export function deriveMoments(events: SignalEvent[]): Moment[] {
         if (m.kind === "command" && bits.length) m.detail = bits.join(" · ");
         if (d.files?.length) m.expanded.push({ label: "Changed files", text: d.files.join("\n") });
         if (d.error) m.expanded.push({ label: "Error", text: d.error });
-        const at = out.lastIndexOf(m);
-        if (at !== -1 && at !== out.length - 1) { out.splice(at, 1); out.push(m); }
+        const at = slotOf.get(m);
+        if (at !== undefined && at !== slots.length - 1) {
+          slots[at] = undefined;
+          slotOf.set(m, slots.length);
+          slots.push(m);
+        }
         if (d.toolUseId) openTools.delete(d.toolUseId);
         openByName.delete(d.tool);
         break;
@@ -87,7 +123,7 @@ export function deriveMoments(events: SignalEvent[]): Moment[] {
       case "prompt-open": {
         const m: Moment = { id, at: e.at, kind: "decision", title: d.prompt.title, detail: "Waiting", destructive: d.prompt.destructive?.pattern, source: d.source, expanded: d.prompt.detail ? [{ label: "Detail", text: d.prompt.detail }] : [] };
         prompts.set(e.seq, m);
-        out.push(m);
+        append(m);
         break;
       }
       case "answer": {
@@ -101,7 +137,7 @@ export function deriveMoments(events: SignalEvent[]): Moment[] {
         break;
       }
       case "error":
-        out.push({ id, at: e.at, kind: "notice", title: d.message.split("\n")[0].slice(0, 200), status: "failed", source: d.source, expanded: [{ label: "Error", text: d.message }] });
+        append({ id, at: e.at, kind: "notice", title: firstLinePrefix(d.message, 200), status: "failed", source: d.source, expanded: [{ label: "Error", text: d.message }] });
         break;
       case "notice":
         if (d.type === "prompt-merged" && d.promptId !== undefined) {
@@ -113,12 +149,17 @@ export function deriveMoments(events: SignalEvent[]): Moment[] {
           break;
         }
         if (d.type === "session_end" || d.type === "auth_success" || d.type === "permission_denied")
-          out.push({ id, at: e.at, kind: "notice", title: d.title ?? d.type.replace(/_/g, " "), detail: d.message, source: d.source, expanded: [] });
+          append({ id, at: e.at, kind: "notice", title: d.title ?? d.type.replace(/_/g, " "), detail: d.message, source: d.source, expanded: [] });
         break;
       default: break;
     }
   }
-  return out.reverse();
+  const out: Moment[] = [];
+  for (let i = slots.length - 1; i >= 0; i--) {
+    const m = slots[i];
+    if (m !== undefined) out.push(m);
+  }
+  return out;
 }
 
 function editExpansion(tool: string, input: Record<string, unknown>) {

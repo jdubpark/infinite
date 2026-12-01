@@ -1524,8 +1524,8 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     res.on("close", close);
     res.flushHeaders();
     if (!writeFrame(": connected\n\n")) return;
-    const unsubscribe = live.subscribe(topics, after, update => {
-      writeFrame(`event: update\ndata: ${JSON.stringify(update)}\n\n`);
+    const unsubscribe = live.subscribe(topics, after, (_update, json) => {
+      writeFrame(`event: update\ndata: ${json}\n\n`);
     });
     if (closed) unsubscribe(); else stop = unsubscribe;
     if (!closed) {

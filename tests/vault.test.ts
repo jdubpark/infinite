@@ -1,11 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { createCipheriv, randomBytes } from "node:crypto";
 import { closeSync, fstatSync, fsyncSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { classifyContextReadError } from "../packages/host/src/mission-coordinator.js";
 import type { Event } from "../packages/host/src/types.js";
-import { Journal, readEvents, seal, SEGMENT_SIZE, unseal, writeSealed, type JournalAppendMeta } from "../packages/host/src/vault.js";
+import { Journal, readEvents, seal, SEGMENT_SIZE, unseal, unsealWith, writeSealed, type JournalAppendMeta } from "../packages/host/src/vault.js";
 
 test("encrypted replay crosses segment boundaries and rejects wrong keys and record substitution", () => {
   const directory = mkdtempSync(join(tmpdir(), "inf-vault-"));
@@ -555,4 +556,161 @@ test("a batch that fails in its second segment leaves the first segment readable
   assert.equal(journal.seq, 256);
   const events = readEvents(directory, key, "latch", 0, 1000).events;
   assert.deepEqual(events.map(event => event.seq), Array.from({ length: 256 }, (_, index) => index + 1));
+});
+
+test("seal, unseal, and writeSealed round-trip small and multi-hundred-KiB payloads", () => {
+  const directory = mkdtempSync(join(tmpdir(), "inf-vault-large-"));
+  const key = randomBytes(32);
+  try {
+    const small = { ok: true, items: [1, "two", { nested: null }] };
+    const sealedSmall = seal(key, "small-scope", small);
+    assert.deepEqual(unseal(key, "small-scope", sealedSmall), small);
+
+    const large = {
+      blob: "a".repeat(384 * 1024),
+      chunks: Array.from({ length: 512 }, (_, index) => ({ index, text: `chunk-${index}` })),
+    };
+    const file = join(directory, "nested", "large.sealed");
+    writeSealed(file, key, "large-scope", large);
+    const raw = readFileSync(file, "utf8");
+    assert.ok(Buffer.byteLength(raw, "utf8") > 300 * 1024);
+    assert.deepEqual(unseal(key, "large-scope", raw), large);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("unseal rejects truncated and oversized GCM authentication tags", () => {
+  const key = randomBytes(32);
+  const scope = "tag-scope";
+  for (const tagBytes of [4, 8, 12] as const) {
+    const nonce = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", key, nonce, { authTagLength: tagBytes });
+    cipher.setAAD(Buffer.from(`infinite:v1:${scope}`));
+    const ciphertext = Buffer.concat([cipher.update(JSON.stringify({ ok: true })), cipher.final()]);
+    const raw = JSON.stringify({
+      v: 1,
+      n: nonce.toString("base64"),
+      c: ciphertext.toString("base64"),
+      t: cipher.getAuthTag().toString("base64"),
+    });
+    assert.throws(() => unseal(key, scope, raw), { message: "Invalid authentication tag length" });
+  }
+
+  const envelope = JSON.parse(seal(key, scope, { ok: true })) as { v: number; n: string; c: string; t: string };
+  const oversizedTag = Buffer.concat([Buffer.from(envelope.t, "base64"), randomBytes(4)]).toString("base64");
+  assert.throws(
+    () => unseal(key, scope, JSON.stringify({ ...envelope, t: oversizedTag })),
+    { message: "Invalid authentication tag length" },
+  );
+});
+
+test("unseal rejects malformed envelopes, invalid nonces, wrong version, and wrong scope or key", () => {
+  const key = randomBytes(32);
+  const scope = "envelope-scope";
+  const valid = JSON.parse(seal(key, scope, { hello: "world" })) as { v: number; n: string; c: string; t: string };
+
+  for (const raw of ["null", "[]", "123", "\"str\""]) {
+    assert.throws(() => unseal(key, scope, raw), { message: "Invalid vault envelope" });
+  }
+  assert.throws(
+    () => unseal(key, scope, JSON.stringify({ ...valid, v: 2 })),
+    { message: "Unsupported vault version" },
+  );
+  for (const missing of [
+    { v: 1, c: valid.c, t: valid.t },
+    { v: 1, n: valid.n, t: valid.t },
+    { v: 1, n: valid.n, c: valid.c },
+    { v: 1, n: 123, c: valid.c, t: valid.t },
+    { v: 1, n: valid.n, c: null, t: valid.t },
+    { v: 1, n: valid.n, c: valid.c, t: [] },
+  ]) {
+    assert.throws(() => unseal(key, scope, JSON.stringify(missing)), { message: "Invalid vault envelope" });
+  }
+  for (const field of ["n", "c", "t"] as const) {
+    for (const badBase64 of ["not-base64!", "AA=", "A===="]) {
+      assert.throws(
+        () => unseal(key, scope, JSON.stringify({ ...valid, [field]: badBase64 })),
+        { message: "Invalid vault envelope" },
+      );
+    }
+  }
+  for (const nonceBytes of [0, 8, 16]) {
+    assert.throws(
+      () => unseal(key, scope, JSON.stringify({ ...valid, n: randomBytes(nonceBytes).toString("base64") })),
+      { message: "Invalid vault envelope" },
+    );
+  }
+  assert.throws(() => unseal(key, "wrong-scope", JSON.stringify(valid)));
+  assert.throws(() => unseal(randomBytes(32), scope, JSON.stringify(valid)));
+});
+
+test("unsealWith enforces caller parser validation after decryption", () => {
+  const key = randomBytes(32);
+  const raw = seal(key, "parser-scope", { count: 42 });
+  const parsed = unsealWith(key, "parser-scope", raw, (value) => {
+    if (!value || typeof value !== "object" || typeof (value as { count?: unknown }).count !== "number") {
+      throw new Error("Bad payload");
+    }
+    return (value as { count: number }).count;
+  });
+  assert.equal(parsed, 42);
+  assert.throws(
+    () => unsealWith(key, "parser-scope", raw, () => {
+      throw new Error("Schema rejected");
+    }),
+    { message: "Schema rejected" },
+  );
+});
+
+test("Journal and readEvents reject tampered sequence numbers and invalid decrypted event payloads", () => {
+  const key = randomBytes(32);
+  const sessionId = "journal-validation";
+
+  const seqDir = mkdtempSync(join(tmpdir(), "inf-vault-seq-"));
+  try {
+    const journal = new Journal(seqDir, key, sessionId);
+    journal.append("output", { text: "ok" });
+    const segmentFile = join(seqDir, "0000000000.journal");
+    writeFileSync(
+      segmentFile,
+      `${seal(key, `${sessionId}:1`, { seq: 99, at: new Date().toISOString(), type: "output", data: { text: "tampered" } })}\n`,
+    );
+    assert.throws(() => readEvents(seqDir, key, sessionId), { message: "Journal sequence mismatch" });
+    assert.throws(() => new Journal(seqDir, key, sessionId), { message: "Journal sequence mismatch" });
+  } finally {
+    rmSync(seqDir, { recursive: true, force: true });
+  }
+
+  const invalidPayloads: unknown[] = [
+    null,
+    [],
+    { seq: 0, at: new Date().toISOString(), type: "output", data: {} },
+    { seq: 1.5, at: new Date().toISOString(), type: "output", data: {} },
+    { seq: 1, at: 123, type: "output", data: {} },
+    { seq: 1, at: new Date().toISOString(), type: "", data: {} },
+    { seq: 1, at: new Date().toISOString(), type: 123, data: {} },
+    { seq: 1, at: new Date().toISOString(), type: "output", data: [] },
+    { seq: 1, at: new Date().toISOString(), type: "output", data: null },
+  ];
+  for (const payload of invalidPayloads) {
+    const badDir = mkdtempSync(join(tmpdir(), "inf-vault-bad-event-"));
+    try {
+      const journal = new Journal(badDir, key, sessionId);
+      journal.append("output", { text: "ok" });
+      writeFileSync(join(badDir, "0000000000.journal"), `${seal(key, `${sessionId}:1`, payload)}\n`);
+      assert.throws(() => readEvents(badDir, key, sessionId), { message: "Invalid journal event" });
+      assert.throws(() => new Journal(badDir, key, sessionId), { message: "Invalid journal event" });
+    } finally {
+      rmSync(badDir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("classifyContextReadError maps vault envelope, event schema, and auth tag errors", () => {
+  assert.equal(classifyContextReadError(new Error("Invalid vault envelope")), "journal-integrity");
+  assert.equal(classifyContextReadError(new Error("Invalid journal event")), "journal-integrity");
+  assert.equal(classifyContextReadError(new Error("Unsupported vault version")), "journal-integrity");
+  assert.equal(classifyContextReadError(new Error("Journal sequence mismatch")), "journal-integrity");
+  assert.equal(classifyContextReadError(new Error("Invalid authentication tag length")), "decrypt-failed");
 });

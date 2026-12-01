@@ -46,10 +46,18 @@ export type RemoteEventsCommand =
 export type RemoteEventsEvent =
   | { type: "events-event"; streamId: string; topic: string; data: unknown }
   | { type: "events-closed"; streamId: string; code: number; reason?: string };
+export interface CipherAead {
+  encrypt(key: Uint8Array, nonce: Uint8Array, plaintext: Uint8Array, aad: Uint8Array): Uint8Array;
+  decrypt(key: Uint8Array, nonce: Uint8Array, ciphertext: Uint8Array, aad: Uint8Array): Uint8Array;
+  toHex?(bytes: Uint8Array): string;
+  fromHex?(hex: string): Uint8Array;
+}
+export interface CipherChannelOptions { aead?: CipherAead }
 export interface CipherChannel { seal(value: unknown): CipherFrame; open(frame: unknown): unknown; destroy(): void }
 export type RelayEnvelope = { type: "open"; id: string } | { type: "close"; id: string } | { type: "data"; id: string; data: string };
 
 const encode = utf8ToBytes;
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 const domain = "infinite-remote-v1";
 const tokenPattern = /^[\x21-\x7e]{32,200}$/;
 const noncePattern = /^[a-f0-9]{64}$/;
@@ -130,7 +138,7 @@ export function acceptServerHello(key: Uint8Array, client: ClientHello, value: u
   return hello;
 }
 
-export function createCipherChannel(key: Uint8Array, client: ClientHello, server: ServerHello, side: "client" | "server"): CipherChannel {
+export function createCipherChannel(key: Uint8Array, client: ClientHello, server: ServerHello, side: "client" | "server", options?: CipherChannelOptions): CipherChannel {
   const context = sha256(transcript(client, server));
   const keys = hkdf(sha256, key, context, encode(`${domain}:directional-keys`), 64);
   const clientKey = keys.slice(0, 32), serverKey = keys.slice(32);
@@ -141,24 +149,30 @@ export function createCipherChannel(key: Uint8Array, client: ClientHello, server
     view.setUint32(4, Math.floor(seq / 0x100000000)); view.setUint32(8, seq >>> 0);
     return bytes;
   };
-  const associated = (direction: string, seq: number) => encode(JSON.stringify([domain, bytesToHex(context), direction, seq]));
   const sendDirection = side === "client" ? "client" : "server", receiveDirection = side === "client" ? "server" : "client";
   const sendKey = side === "client" ? clientKey : serverKey, receiveKey = side === "client" ? serverKey : clientKey;
+  const contextHex = bytesToHex(context);
+  const sendAadPrefix = `${JSON.stringify([domain, contextHex, sendDirection]).slice(0, -1)},`;
+  const receiveAadPrefix = `${JSON.stringify([domain, contextHex, receiveDirection]).slice(0, -1)},`;
+  const aead = options?.aead, toHex = aead?.toHex ?? bytesToHex, fromHex = aead?.fromHex ?? hexToBytes;
   return {
     seal(value) {
       if (destroyed || !Number.isSafeInteger(sent)) throw new Error("Remote channel is closed");
       const plaintext = encode(JSON.stringify(value));
       if (plaintext.length > MAX_RESPONSE_BYTES + 1024) throw new Error("Remote message is too large");
       const seq = sent++;
-      return { type: "ciphertext", seq, data: bytesToHex(gcm(sendKey, nonce(seq), associated(sendDirection, seq)).encrypt(plaintext)) };
+      const iv = nonce(seq), aad = encode(`${sendAadPrefix}${seq}]`);
+      const ciphertext = aead ? aead.encrypt(sendKey, iv, plaintext, aad) : gcm(sendKey, iv, aad).encrypt(plaintext);
+      return { type: "ciphertext", seq, data: toHex(ciphertext) };
     },
     open(value) {
       if (destroyed) throw new Error("Remote channel is closed");
       const frame = object(value);
       if (frame.type !== "ciphertext" || frame.seq !== received || !Number.isSafeInteger(frame.seq) || typeof frame.data !== "string" ||
           frame.data.length > MAX_FRAME_BYTES || frame.data.length < 32 || frame.data.length % 2 !== 0 || !/^[a-f0-9]+$/.test(frame.data) || Object.keys(frame).length !== 3) throw new Error("Invalid or replayed remote frame");
-      const plaintext = gcm(receiveKey, nonce(received), associated(receiveDirection, received)).decrypt(hexToBytes(frame.data));
-      const result: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(plaintext));
+      const iv = nonce(received), aad = encode(`${receiveAadPrefix}${received}]`), raw = fromHex(frame.data);
+      const plaintext = aead ? aead.decrypt(receiveKey, iv, raw, aad) : gcm(receiveKey, iv, aad).decrypt(raw);
+      const result: unknown = JSON.parse(utf8Decoder.decode(plaintext));
       received++;
       return result;
     },

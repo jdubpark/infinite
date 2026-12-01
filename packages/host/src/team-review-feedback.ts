@@ -4,7 +4,7 @@ import { githubReviewSource, type GithubReviewSource } from "./team-types.js";
 import { hostGithubGrantEnvironment } from "./github-grants.js";
 import { teamCommand, TeamError } from "./team-workspace.js";
 import { HALT_CENSUS_MS } from "./team-command-fence.js";
-import { unseal, writeSealed } from "./vault.js";
+import { unsealWith, writeSealed } from "./vault.js";
 import type { TeamKernel } from "./team-kernel.js";
 import type { Stored } from "./teams.js";
 import type { MissionReviewDestination, MissionReviewTeams } from "./mission-review.js";
@@ -30,6 +30,19 @@ type LegacyBranchReadResult =
   | { kind: "parsed"; parsed: ReturnType<typeof parsePullRequestBranchView> };
 
 type Marker = { enabled: boolean; enabledAt?: string };
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+function parseMarker(raw: unknown): Marker {
+  if (
+    !isRecord(raw)
+    || typeof raw.enabled !== "boolean"
+    || (raw.enabledAt !== undefined && typeof raw.enabledAt !== "string")
+  ) {
+    throw new Error("Invalid review feedback marker");
+  }
+  return raw as unknown as Marker;
+}
 const MARKER_FILE = "review-feedback.sealed", MARKER_SCOPE = "team:review-feedback";
 const SETTLED_INTENT_LIMIT = 20;
 const READ_TIMEOUT_MS = 60_000;
@@ -381,7 +394,7 @@ export class TeamReviewFeedback {
   }
 
   private readMarker(): Marker | undefined {
-    try { return unseal<Marker>(this.host.key, MARKER_SCOPE, readFileSync(join(this.host.directory, MARKER_FILE), "utf8")); }
+    try { return unsealWith(this.host.key, MARKER_SCOPE, readFileSync(join(this.host.directory, MARKER_FILE), "utf8"), parseMarker); }
     catch (error) {
       if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return undefined;
       throw error;

@@ -7,7 +7,7 @@ import { readGit } from "./checkout-identity.js";
 import type { TeamRun } from "./team-types.js";
 import type { Config } from "./types.js";
 import type { TeamService } from "./teams.js";
-import { seal, unseal, writeSealed } from "./vault.js";
+import { seal, unsealWith, writeSealed } from "./vault.js";
 import type { NarrativeRecord } from "./understanding-work.js";
 
 const STORE_SCOPE = "understanding-work-narrative";
@@ -26,6 +26,26 @@ interface StoredNarratives {
   jobs: number;
   records: Record<string, NarrativeRecord>;
   failures: Record<string, { at: string; reason: string }>;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function parseStoredNarratives(raw: unknown): StoredNarratives {
+  if (
+    !isRecord(raw)
+    || raw.version !== 1
+    || typeof raw.day !== "string"
+    || typeof raw.jobs !== "number"
+    || !Number.isInteger(raw.jobs)
+    || raw.jobs < 0
+    || !isRecord(raw.records)
+    || !isRecord(raw.failures)
+  ) {
+    throw new Error("Invalid work narrative store");
+  }
+  return raw as unknown as StoredNarratives;
 }
 
 export function workQuestion(run: TeamRun): string {
@@ -295,8 +315,7 @@ export class WorkNarrativeStore {
       state = { version: 1, day: utcDay(this.now()), jobs: 0, records: {}, failures: {} };
       if (existsSync(file)) {
         try {
-          const parsed = unseal<StoredNarratives>(this.options.key, STORE_SCOPE, readFileSync(file, "utf8"));
-          if (parsed.version === 1 && typeof parsed.day === "string" && Number.isInteger(parsed.jobs) && parsed.jobs >= 0 && parsed.records && typeof parsed.records === "object" && parsed.failures && typeof parsed.failures === "object") state = parsed;
+          state = unsealWith(this.options.key, STORE_SCOPE, readFileSync(file, "utf8"), parseStoredNarratives);
         } catch {}
       }
       this.states.set(workspaceId, state);

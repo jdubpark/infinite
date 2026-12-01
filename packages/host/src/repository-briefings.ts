@@ -185,35 +185,49 @@ async function collectProcess(command: string, args: string[], options: { cwd: s
     try { child = spawnGroup(command, args, { cwd: options.cwd, env: options.env, stdio: ["pipe", "pipe", "pipe"] }, STOP_GRACE_MS); }
     catch { rejectPromise(new Error("spawn")); return; }
     const leader = watchLeader(child);
-    let stdout = Buffer.alloc(0), stderrTail = Buffer.alloc(0), stopped: string | undefined;
+    const stdoutChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrTail = Buffer.alloc(0), stopped: string | undefined;
     let closeCode: number | null | undefined, closeHandled = false, escalationDone = false;
     const finish = () => {
       if (closeHandled || closeCode === undefined || (stopped && !escalationDone)) return;
       closeHandled = true;
       clearTimeout(timer);
       options.signal?.removeEventListener("abort", abort);
-      if (stopped || closeCode !== 0) rejectPromise(stopped ? new Error(stopped) : new Error(failureReason(new Error(`exit ${closeCode}`), stderrTail.toString("utf8"))));
-      else resolvePromise(stdout.toString("utf8"));
+      if (stopped || closeCode !== 0) {
+        stdoutChunks.length = 0;
+        rejectPromise(stopped ? new Error(stopped) : new Error(failureReason(new Error(`exit ${closeCode}`), stderrTail.toString("utf8"))));
+      } else {
+        const text = Buffer.concat(stdoutChunks, stdoutBytes).toString("utf8");
+        stdoutChunks.length = 0;
+        resolvePromise(text);
+      }
     };
     const stop = (reason: string) => {
       if (stopped) return;
       stopped = reason;
       signalGroup(child, "SIGTERM");
-      setTimeout(() => {
+      const killTimer = setTimeout(() => {
         signalGroup(child, "SIGKILL");
         escalationDone = true;
         finish();
       }, STOP_GRACE_MS);
+      killTimer.unref();
     };
     const timer = setTimeout(() => stop("timeout"), options.timeoutMs);
     timer.unref();
     const abort = () => stop("cancelled");
     options.signal?.addEventListener("abort", abort, { once: true });
     child.stdout!.on("data", (chunk: Buffer) => {
-      if (stdout.length + chunk.length > options.maxBytes) { stop("oversized"); return; }
-      stdout = Buffer.concat([stdout, chunk]);
+      if (stopped || closeHandled) return;
+      if (stdoutBytes + chunk.length > options.maxBytes) { stdoutChunks.length = 0; stop("oversized"); return; }
+      stdoutChunks.push(chunk);
+      stdoutBytes += chunk.length;
     });
-    child.stderr!.on("data", (chunk: Buffer) => { stderrTail = Buffer.concat([stderrTail, chunk]).subarray(-2048); });
+    child.stderr!.on("data", (chunk: Buffer) => {
+      if (closeHandled) return;
+      stderrTail = chunk.length >= 2048 ? Buffer.from(chunk.subarray(-2048)) : Buffer.concat([stderrTail, chunk]).subarray(-2048);
+    });
     child.on("error", () => { stopped ??= "spawn"; escalationDone = true; });
     child.on("close", code => {
       closeCode = code;

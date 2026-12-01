@@ -2,7 +2,7 @@ import {
   acceptServerHello, createCipherChannel, createClientHello, HANDSHAKE_TIMEOUT_MS, MAX_FRAME_BYTES,
   MAX_PENDING_REQUESTS, MAX_REQUEST_BYTES, MAX_TERMINAL_STREAMS, MAX_TERMINAL_BUFFERED_BYTES, MAX_EVENTS_STREAMS,
   object, remoteSocketUrl, systemRandomBytes, tokenKey, UUID,
-  type CipherChannel, type RandomBytes, type RemoteMethod, type RemoteRequest, type RemoteTerminalCommand, type RemoteEventsCommand, type TerminalInput,
+  type CipherAead, type CipherChannel, type RandomBytes, type RemoteMethod, type RemoteRequest, type RemoteTerminalCommand, type RemoteEventsCommand, type TerminalInput,
 } from "./protocol.js";
 
 export type {
@@ -23,7 +23,7 @@ export interface RemoteConnection { url: string; token: string; relay?: { machin
 export interface RemoteRequestOptions {
   method?: RemoteMethod; body?: unknown; headers?: Record<string, string>; signal?: AbortSignal;
 }
-export interface RemoteClientOptions { randomBytes?: RandomBytes; requestTimeoutMs?: number }
+export interface RemoteClientOptions { randomBytes?: RandomBytes; requestTimeoutMs?: number; aead?: CipherAead }
 export interface RemoteTerminalOptions {
   clientId: string;
   after?: number;
@@ -42,7 +42,7 @@ export interface RemoteEventsOptions {
   onClose(event: { code: number; error?: RemoteError }): void;
 }
 export interface RemoteEvents { close(): void }
-export type { TerminalInput } from "./protocol.js";
+export type { CipherAead, TerminalInput } from "./protocol.js";
 export interface RemoteClient {
   request<T = unknown>(path: string, options?: RemoteRequestOptions): Promise<T>;
   openTerminal(sessionId: string, options: RemoteTerminalOptions): Promise<RemoteTerminal>;
@@ -55,6 +55,8 @@ export class RemoteError extends Error {
     super(message); this.name = "RemoteError";
   }
 }
+
+const utf8Encoder = new TextEncoder();
 
 type Pending = { mutation: boolean; resolve: (value: unknown) => void; reject: (error: Error) => void; cleanup: () => void };
 
@@ -160,7 +162,7 @@ export function createRemoteClient(connection: RemoteConnection, options: Remote
         const frame: unknown = JSON.parse(event.data);
         if (conn.state === "connecting") {
           const welcome = acceptServerHello(key, hello, frame);
-          const channel = createCipherChannel(key, hello, welcome, "client");
+          const channel = createCipherChannel(key, hello, welcome, "client", options.aead ? { aead: options.aead } : undefined);
           clearTimeout(conn.timer);
           conn = { state: "open", socket: current, channel };
           resolveReady();
@@ -209,7 +211,7 @@ export function createRemoteClient(connection: RemoteConnection, options: Remote
   };
   const send = (message: RemoteRequest | RemoteTerminalCommand | RemoteEventsCommand) => {
     if (conn.state !== "open" || conn.socket.readyState !== WebSocket.OPEN) throw new RemoteError("Machine disconnected before delivery", 0, undefined, "disconnected");
-    if (new TextEncoder().encode(JSON.stringify(message)).length > MAX_REQUEST_BYTES) throw new RemoteError("Request is too large", 413, undefined, "request-too-large");
+    if (utf8Encoder.encode(JSON.stringify(message)).length > MAX_REQUEST_BYTES) throw new RemoteError("Request is too large", 413, undefined, "request-too-large");
     const frame = JSON.stringify(conn.channel.seal(message));
     if (conn.socket.bufferedAmount + frame.length > MAX_TERMINAL_BUFFERED_BYTES) {
       disconnect(new RemoteError("Machine input buffer is full", 0, undefined, "busy"));
@@ -238,7 +240,7 @@ export function createRemoteClient(connection: RemoteConnection, options: Remote
       if (conn.state !== "open" || conn.socket.readyState !== WebSocket.OPEN) throw new RemoteError("Machine disconnected before delivery", 0, undefined, "disconnected");
       if (pending.size >= MAX_PENDING_REQUESTS) throw new RemoteError("Too many pending machine requests", 429, undefined, "busy");
       const request: RemoteRequest = { type: "request", id: nextId(), token, method, path: apiPath, headers: init.headers, body: init.body };
-      if (new TextEncoder().encode(JSON.stringify(request)).length > MAX_REQUEST_BYTES) throw new RemoteError("Request is too large", 413, undefined, "request-too-large");
+      if (utf8Encoder.encode(JSON.stringify(request)).length > MAX_REQUEST_BYTES) throw new RemoteError("Request is too large", 413, undefined, "request-too-large");
       const mutation = method !== "GET", activeSocket = conn.socket, activeChannel = conn.channel;
       return new Promise<T>((resolve, reject) => {
         const cancel = () => {

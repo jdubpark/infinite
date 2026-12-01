@@ -43,23 +43,26 @@ export function startHookServer(opts: {
       res.writeHead(401).end();
       return;
     }
-    let body = "";
+    const chunks: Buffer[] = [];
     let bytes = 0;
     let tooBig = false;
-    req.setEncoding("utf8");
-    req.on("data", (chunk: string) => {
+    req.on("data", (rawChunk: Buffer | string) => {
       if (tooBig) return;
-      body += chunk;
-      bytes += Buffer.byteLength(chunk);
+      const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk, "utf8");
+      bytes += chunk.length;
       if (bytes > MAX_BODY) {
         tooBig = true;
-        body = "";
+        chunks.length = 0;
         opts.onError();
         res.writeHead(413, { Connection: "close" }).end();
+        return;
       }
+      chunks.push(chunk);
     });
     req.on("end", async () => {
       if (tooBig) return;
+      const body = chunks.length === 0 ? "" : chunks.length === 1 ? chunks[0].toString("utf8") : Buffer.concat(chunks, bytes).toString("utf8");
+      chunks.length = 0;
       let parsed: unknown;
       try {
         parsed = JSON.parse(body);

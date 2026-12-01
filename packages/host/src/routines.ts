@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
-import { writeSealed, unseal } from "./vault.js";
+import { writeSealed, unsealWith } from "./vault.js";
 import { TeamError } from "./teams.js";
 import type { Config, Project } from "./types.js";
 import { createGoalSchema, type CreateGoal, type ProductGoal } from "./goal-types.js";
@@ -51,6 +51,33 @@ const maxApprovalMs = 30 * 24 * 60 * 60 * 1000;
 const minute = 60_000;
 const defaultWakeMinGapMinutes = 5;
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function parseStoredRoutine(expectedId: string): (raw: unknown) => Stored {
+  return (raw: unknown): Stored => {
+    if (
+      !isRecord(raw)
+      || !isRecord(raw.routine)
+      || raw.routine.id !== expectedId
+      || !Array.isArray(raw.routine.occurrences)
+      || typeof raw.routine.maxOccurrences !== "number"
+      || !Number.isSafeInteger(raw.routine.maxOccurrences)
+      || raw.routine.maxOccurrences < 0
+      || raw.routine.occurrences.length > raw.routine.maxOccurrences
+      || typeof raw.fingerprint !== "string"
+      || typeof raw.authority !== "string"
+      || !isRecord(raw.receipts)
+      || (raw.launch !== undefined && !isRecord(raw.launch))
+      || (raw.ownerHalt !== undefined && (!isRecord(raw.ownerHalt) || typeof raw.ownerHalt.haltId !== "string"))
+    ) {
+      throw new TeamError(409, "invalid-routine-record", "A routine record cannot be authenticated.");
+    }
+    return raw as unknown as Stored;
+  };
+}
+
 export class RoutineService {
   private readonly records = new Map<string, Stored>();
   private readonly saved = new Map<string, string>();
@@ -69,8 +96,7 @@ export class RoutineService {
     mkdirSync(this.directory, { recursive: true, mode: 0o700 });
     for (const file of readdirSync(this.directory).filter(name => /^[a-f0-9-]{36}\.sealed$/.test(name))) {
       const id = file.slice(0, -7);
-      const stored = unseal<Stored>(key, `routine:${id}`, readFileSync(join(this.directory, file), "utf8"));
-      if (stored.routine.id !== id || stored.routine.occurrences.length > stored.routine.maxOccurrences) throw new TeamError(409, "invalid-routine-record", "A routine record cannot be authenticated.");
+      const stored = unsealWith(key, `routine:${id}`, readFileSync(join(this.directory, file), "utf8"), parseStoredRoutine(id));
       if (stored.launch?.attempted) stored.launch.attempted = false;
       this.records.set(id, stored); this.saved.set(id, digest(stored));
       if (stored.launch?.attempted === false) this.save(stored);

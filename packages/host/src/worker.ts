@@ -65,6 +65,7 @@ import { CODEX_ENVIRONMENT_STATE_FILE, nativeCodexObserverArgs, prepareCodexWork
 import { startNativeOpenCode, validateNativeOpenCodeArgs } from "./native-opencode.js";
 import { createExecutorTunnel, type ExecutorTunnel } from "./executor-tunnel.js";
 import { JsonLineAssembler, nestedToolsFromRunLine, toolFromRunLine, usageFromRunLine } from "./opencode-usage.js";
+import { workerLifecycle, type WorkerLifecycleStatus } from "./state-machine.js";
 import { createHybridWorkspace } from "./hybrid-workspace.js";
 import { WorkerLimitWatch, WorkerScreenActivity } from "./worker-screen-activity.js";
 import { normalizeWorkerControlRequest, resolveBootstrapExecutionIdentity, teamAnswerWorkerRequestSchema, workerControlRequestSchema, workerWorkspaceExportRequestSchema,
@@ -117,7 +118,7 @@ const initial = initialAttention(
   Boolean(config.prompt),
 );
 let attention: Attention = { ...initial, now: describeNow(initial, provider) };
-let state: WorkerState = {
+let state: WorkerState & { status: WorkerLifecycleStatus } = {
   status: "starting", seq: 0, screen: "", attention,
   capabilities: { terminalSnapshot: 1, inputControl: 1 },
   control: null,
@@ -210,10 +211,8 @@ function publish(next: Attention) {
 }
 function recordingFailure() {
   if (state.status === "recording-error") return;
-  state = { ...state, status: "recording-error" };
-  publish(
-    applyLifecycle(attention, "recording-error", new Date().toISOString()),
-  );
+  state = { ...state, status: workerLifecycle.transition(state.status, "recording-error") };
+  publish(applyLifecycle(attention, "recording-error", new Date().toISOString()));
   try {
     child?.kill("SIGSTOP");
     native?.suspend();
@@ -1582,7 +1581,7 @@ server.listen(workerSocket, async () => {
       rows: terminal.rows,
       name: "xterm-256color",
     });
-    state = { ...state, status: "running", pid: child.pid, terminalSize: { cols: terminal.cols, rows: terminal.rows } };
+    state = { ...state, status: workerLifecycle.transition(state.status, "running"), pid: child.pid, terminalSize: { cols: terminal.cols, rows: terminal.rows } };
     publish(attention);
     const runningEvent = journal.append("lifecycle", { status: "running", pid: child.pid, cols: terminal.cols, rows: terminal.rows });
     sizeIndex.append(runningEvent.seq, { cols: terminal.cols, rows: terminal.rows });
@@ -1644,14 +1643,14 @@ server.listen(workerSocket, async () => {
       } catch {}
     };
     const exited = (exitCode: number, forced = false) => {
-      if (permissionChannel?.exited(exitCode)) return;
+      if (state.status === "exited" || (state.status === "recording-error" && state.exitCode !== undefined) || (state.status !== "recording-error" && permissionChannel?.exited(exitCode))) return;
       native?.stop();
       void hybrid?.close().catch(() => {}); executor?.close();
       try {
         flush();
         controller = null;
         const tail = tails.marker(forced ? child : undefined);
-        state = { ...state, status: "exited", exitCode, control: null, ...tail };
+        state = { ...state, status: workerLifecycle.transition(state.status, "exited"), exitCode, control: null, ...tail };
         publish(applyLifecycle(attention, "exited", new Date().toISOString()));
         append("lifecycle", { status: "exited", exitCode, ...tail });
         signalIndex?.checkpoint(journal.seq);
@@ -1681,13 +1680,14 @@ server.listen(workerSocket, async () => {
     child.onExit(bindExit(initialPty));
     restartNativeObserver = restoredThreadId => {
       if (!native) return;
+      const nextStatus = workerLifecycle.transition(state.status, "running");
       const previous = child;
       const args = [...profile.args, "--remote", native.url, "--remote-auth-token-env", "INFINITE_NATIVE_TOKEN",
         ...nativeCodexObserverArgs(session.nativeArgs ?? [], config.prompt, Boolean(session.workspace), restoredThreadId)];
       const pty = spawnPty(profile.command, args, { cwd: session.cwd, env, cols: terminal.cols, rows: terminal.rows, name: "xterm-256color" });
       child = pty;
       previous?.kill("SIGTERM");
-      state = { ...state, status: "running", pid: pty.pid };
+      state = { ...state, status: nextStatus, pid: pty.pid };
       const restartedEvent = append("lifecycle", { status: "running", pid: pty.pid, cols: terminal.cols, rows: terminal.rows, providerRestarted: true });
       sizeIndex.append(restartedEvent.seq, { cols: terminal.cols, rows: terminal.rows });
       persist();
@@ -1696,6 +1696,7 @@ server.listen(workerSocket, async () => {
       pty.onExit(bindExit(pty));
     };
     resumeProvider = nativeSessionId => {
+      const nextStatus = workerLifecycle.transition(state.status, "running");
       const next = buildLaunch(
         provider, headlessResumeProfile(profile, nativeSessionId), "",
         hookServer ? { url: hookServer.url, token: hookToken } : null, relayPath, config.attention.hooks,
@@ -1705,7 +1706,7 @@ server.listen(workerSocket, async () => {
       );
       const pty = spawnPty(next.command, next.args, { cwd: session.cwd, env, cols: terminal.cols, rows: terminal.rows, name: "xterm-256color" });
       child = pty;
-      state = { ...state, status: "running", pid: pty.pid };
+      state = { ...state, status: nextStatus, pid: pty.pid };
       const resumedEvent = append("lifecycle", { status: "running", pid: pty.pid, cols: terminal.cols, rows: terminal.rows, permissionChannel: { event: "resumed" } });
       sizeIndex.append(resumedEvent.seq, { cols: terminal.cols, rows: terminal.rows });
       persist();
@@ -1715,13 +1716,12 @@ server.listen(workerSocket, async () => {
     };
     endSession = () => { nativeRestartHold = false; terminalBarrier.dispatch(() => exited(0, true)); };
   } catch (error) {
-    state = { ...state, status: "exited", exitCode: 1 };
-    publish(applyLifecycle(attention, "exited", new Date().toISOString()));
+    if (state.status !== "recording-error" && state.status !== "exited") {
+      state = { ...state, status: workerLifecycle.transition(state.status, "exited"), exitCode: 1 };
+      publish(applyLifecycle(attention, "exited", new Date().toISOString()));
+    }
     try {
-      journal.append("lifecycle", {
-        status: "exited",
-        error: (error as Error).message,
-      });
+      journal.append("lifecycle", { status: "exited", error: (error as Error).message });
       signalIndex?.checkpoint(journal.seq);
       persist();
     } catch {}

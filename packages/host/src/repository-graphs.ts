@@ -63,6 +63,12 @@ const MAX_OUTPUT = 1024 * 1024;
 const STOP_GRACE_MS = 2_000;
 const isHead = (value: string) => /^[a-f0-9]{40,64}$/i.test(value);
 const safeLane = (value: string) => /^[a-z0-9-]{1,80}$/.test(value);
+function decodeUtf8Tail(buf: Buffer, truncated: boolean): string {
+  if (!truncated) return buf.toString("utf8");
+  let start = 0;
+  while (start < buf.length && start < 3 && (buf[start]! & 0xc0) === 0x80) start++;
+  return buf.subarray(start).toString("utf8");
+}
 
 export class RepositoryGraphs {
   private readonly lanes = new Map<string, Lane>();
@@ -248,21 +254,56 @@ export class RepositoryGraphs {
   private run(command: string, args: string[]) {
     return new Promise<{ stdout: string; error?: string }>(resolve => {
       if (this.lifecycle.kind === "closed") return resolve({ stdout: "", error: "Repository graph service is closed." });
-      let stdout = "", failed = "", settled = false;
+      const stdoutChunks: Buffer[] = [];
+      let stdoutBytes = 0;
+      let stderrTail = Buffer.alloc(0);
+      let stderrTruncated = false;
+      let settled = false;
       const child = spawnGroup(command, args, { stdio: ["ignore", "pipe", "pipe"], env: { PATH: process.env.PATH ?? "", LANG: "C.UTF-8" } }, STOP_GRACE_MS);
       this.children.add(child);
       const leader = watchLeader(child);
-      const finish = (error?: string) => { if (settled) return; settled = true; clearTimeout(timeout); this.children.delete(child); resolve({ stdout, ...(error ? { error } : {}) }); };
-      const timeout = setTimeout(() => { terminateGroup(child, STOP_GRACE_MS); finish("Graph refresh timed out."); }, this.config.timeoutMs);
-      child.stdout?.setEncoding("utf8");
-      child.stdout?.on("data", (chunk: string) => {
+      const finish = (error?: string) => {
         if (settled) return;
-        if (Buffer.byteLength(stdout) + Buffer.byteLength(chunk) > MAX_OUTPUT) { terminateGroup(child, STOP_GRACE_MS); finish("Graph builder output exceeded the limit."); return; }
-        stdout += chunk;
+        settled = true;
+        clearTimeout(timeout);
+        this.children.delete(child);
+        const stdout = error ? "" : Buffer.concat(stdoutChunks, stdoutBytes).toString("utf8");
+        stdoutChunks.length = 0;
+        stderrTail = Buffer.alloc(0);
+        resolve({ stdout, ...(error ? { error } : {}) });
+      };
+      const timeout = setTimeout(() => { terminateGroup(child, STOP_GRACE_MS); finish("Graph refresh timed out."); }, this.config.timeoutMs);
+      child.stdout?.on("data", (rawChunk: Buffer | string) => {
+        if (settled) return;
+        const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk, "utf8");
+        if (stdoutBytes + chunk.length > MAX_OUTPUT) {
+          stdoutChunks.length = 0;
+          terminateGroup(child, STOP_GRACE_MS);
+          finish("Graph builder output exceeded the limit.");
+          return;
+        }
+        stdoutChunks.push(chunk);
+        stdoutBytes += chunk.length;
       });
-      child.stderr?.on("data", chunk => { failed += chunk.toString(); if (Buffer.byteLength(failed) > MAX_OUTPUT) failed = failed.slice(-MAX_OUTPUT); });
+      child.stderr?.on("data", (rawChunk: Buffer | string) => {
+        if (settled) return;
+        const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk, "utf8");
+        const overflow = stderrTail.length + chunk.length > MAX_OUTPUT;
+        if (chunk.length >= MAX_OUTPUT) {
+          stderrTail = Buffer.from(chunk.subarray(-MAX_OUTPUT));
+          if (overflow) stderrTruncated = true;
+        } else if (overflow) {
+          stderrTail = Buffer.concat([stderrTail, chunk]).subarray(-MAX_OUTPUT);
+          stderrTruncated = true;
+        } else {
+          stderrTail = Buffer.concat([stderrTail, chunk]);
+        }
+      });
       child.once("error", error => finish(error.message.slice(0, 300)));
-      child.once("close", code => finish(leader.leftover ? "Graph builder left a process holding its output." : code === 0 ? undefined : failed.trim().slice(-400) || `Graph builder exited with code ${code}.`));
+      child.once("close", code => {
+        const failed = decodeUtf8Tail(stderrTail, stderrTruncated);
+        finish(leader.leftover ? "Graph builder left a process holding its output." : code === 0 ? undefined : failed.trim().slice(-400) || `Graph builder exited with code ${code}.`);
+      });
     });
   }
 

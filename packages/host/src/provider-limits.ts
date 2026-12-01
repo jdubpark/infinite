@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { recoveryTurnEnd, type SignalData } from "@infinite/attention";
 import type { Provider } from "./types.js";
-import { writeSealed, unseal } from "./vault.js";
+import { writeSealed, unsealWith } from "./vault.js";
 
 export interface ProviderLimit { provider: Provider; limit?: "usage" | "credits"; detectedAt: string; resetsAt?: string; expiresAt: string; sessionId: string; runId?: string; confidence: "corroborated" }
 export interface ProviderLimitEvent { provider: Provider; limit: "usage" | "credits"; detectedAt: string; resetsAt?: string; sessionId: string; runId?: string }
@@ -23,8 +23,25 @@ const DAY_MS = 86_400_000;
 const HISTORY_DAYS = 30;
 const MAX_HISTORY = 500;
 const UNSTATED_MS = 15 * 60_000;
+const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const isSafeProviderKey = (key: string) => !UNSAFE_KEYS.has(key) && !(key in Object.prototype);
 const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 const time = (value?: string) => { const ms = value === undefined ? NaN : Date.parse(value); return Number.isNaN(ms) ? undefined : ms; };
+
+function validLimit(value: unknown, expectedProvider: string): value is ProviderLimit {
+  return isRecord(value)
+    && typeof value.provider === "string"
+    && value.provider === expectedProvider
+    && typeof value.detectedAt === "string"
+    && time(value.detectedAt) !== undefined
+    && typeof value.expiresAt === "string"
+    && time(value.expiresAt) !== undefined
+    && typeof value.sessionId === "string"
+    && value.confidence === "corroborated"
+    && (value.limit === undefined || value.limit === "usage" || value.limit === "credits")
+    && (value.resetsAt === undefined || (typeof value.resetsAt === "string" && time(value.resetsAt) !== undefined))
+    && (value.runId === undefined || typeof value.runId === "string");
+}
 
 function validEvent(value: unknown): value is ProviderLimitEvent {
   return isRecord(value) && typeof value.provider === "string" && (value.limit === "usage" || value.limit === "credits")
@@ -42,6 +59,84 @@ function validEpisode(value: unknown): value is LimitEpisode {
     && (value.runId === undefined || typeof value.runId === "string");
 }
 
+function normalizeLimit(entry: ProviderLimit): ProviderLimit {
+  return {
+    provider: entry.provider,
+    ...(entry.limit !== undefined ? { limit: entry.limit } : {}),
+    detectedAt: entry.detectedAt,
+    ...(entry.resetsAt !== undefined ? { resetsAt: entry.resetsAt } : {}),
+    expiresAt: entry.expiresAt,
+    sessionId: entry.sessionId,
+    ...(entry.runId !== undefined ? { runId: entry.runId } : {}),
+    confidence: entry.confidence,
+  };
+}
+
+function normalizeEvent(item: ProviderLimitEvent): ProviderLimitEvent {
+  return {
+    provider: item.provider,
+    limit: item.limit,
+    detectedAt: item.detectedAt,
+    ...(item.resetsAt !== undefined ? { resetsAt: item.resetsAt } : {}),
+    sessionId: item.sessionId,
+    ...(item.runId !== undefined ? { runId: item.runId } : {}),
+  };
+}
+
+function parseStoredState(value: unknown): State {
+  if (!isRecord(value) || !isRecord(value.limits) || !isRecord(value.cleared)) {
+    throw new Error("unexpected provider limit shape");
+  }
+  const limits: Partial<Record<Provider, ProviderLimit>> = {};
+  for (const [provider, entry] of Object.entries(value.limits)) {
+    if (isSafeProviderKey(provider) && validLimit(entry, provider)) {
+      limits[provider as Provider] = normalizeLimit(entry);
+    }
+  }
+  const cleared: Partial<Record<Provider, string>> = {};
+  for (const [provider, entry] of Object.entries(value.cleared)) {
+    if (isSafeProviderKey(provider) && typeof entry === "string" && time(entry) !== undefined) {
+      cleared[provider as Provider] = entry;
+    }
+  }
+  const history = Array.isArray(value.history)
+    ? value.history.filter(validEvent).map(normalizeEvent)
+    : undefined;
+  const episodes: Partial<Record<Provider, LimitEpisode>> = {};
+  if (isRecord(value.episodes)) {
+    for (const [provider, entry] of Object.entries(value.episodes)) {
+      if (isSafeProviderKey(provider) && validEpisode(entry)) {
+        episodes[provider as Provider] = {
+          limit: entry.limit,
+          startedAt: entry.startedAt,
+          lastDetectedAt: entry.lastDetectedAt,
+          ...(entry.resetsAt !== undefined ? { resetsAt: entry.resetsAt } : {}),
+          sessionId: entry.sessionId,
+          ...(entry.runId !== undefined ? { runId: entry.runId } : {}),
+        };
+      }
+    }
+  } else {
+    for (const [provider, entry] of Object.entries(limits)) {
+      if (!entry) continue;
+      episodes[provider as Provider] = {
+        limit: entry.limit === "credits" ? "credits" : "usage",
+        startedAt: entry.detectedAt,
+        lastDetectedAt: entry.detectedAt,
+        ...(entry.resetsAt !== undefined ? { resetsAt: entry.resetsAt } : {}),
+        sessionId: entry.sessionId,
+        ...(entry.runId !== undefined ? { runId: entry.runId } : {}),
+      };
+    }
+  }
+  return {
+    limits,
+    cleared,
+    ...(Object.keys(episodes).length > 0 ? { episodes } : {}),
+    ...(history && history.length > 0 ? { history } : {}),
+  };
+}
+
 export const switchesMember = (data: Record<string, unknown>): data is LimitObservation =>
   data.kind === "provider-limit" && (data.confidence === "corroborated" || (data.source === "hook" && data.provider === "claude"));
 
@@ -52,34 +147,7 @@ export class ProviderLimits {
   private listener?: () => void;
   constructor(private readonly file: string, private readonly key: Buffer) {
     if (existsSync(file)) try {
-      const stored = unseal<State>(key, SCOPE, readFileSync(file, "utf8"));
-      if (!isRecord(stored) || !isRecord(stored.limits) || !isRecord(stored.cleared)) throw new Error("unexpected provider limit shape");
-      const history = Array.isArray(stored.history) ? stored.history.filter(validEvent) : undefined;
-      const episodes: Partial<Record<Provider, LimitEpisode>> = {};
-      if (isRecord(stored.episodes)) {
-        for (const [provider, value] of Object.entries(stored.episodes)) {
-          if (validEpisode(value)) episodes[provider as Provider] = value;
-        }
-      } else {
-        for (const [provider, value] of Object.entries(stored.limits)) {
-          if (isRecord(value) && typeof value.detectedAt === "string" && time(value.detectedAt) !== undefined && typeof value.sessionId === "string") {
-            episodes[provider as Provider] = {
-              limit: value.limit === "credits" ? "credits" : "usage",
-              startedAt: value.detectedAt,
-              lastDetectedAt: value.detectedAt,
-              ...(typeof value.resetsAt === "string" && time(value.resetsAt) !== undefined ? { resetsAt: value.resetsAt } : {}),
-              sessionId: value.sessionId,
-              ...(typeof value.runId === "string" ? { runId: value.runId } : {}),
-            };
-          }
-        }
-      }
-      this.state = {
-        limits: stored.limits,
-        cleared: stored.cleared,
-        ...(Object.keys(episodes).length > 0 ? { episodes } : {}),
-        ...(history && history.length > 0 ? { history } : {}),
-      };
+      this.state = unsealWith(key, SCOPE, readFileSync(file, "utf8"), parseStoredState);
     } catch (error) {
       console.warn(`[Infinite] Provider limits cannot be read and start empty: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -91,15 +159,21 @@ export class ProviderLimits {
     if (detected <= floor) return;
     const { resetsAt, ...entry } = limit, resets = time(resetsAt);
     const kind = limit.limit ?? "usage";
-    this.state.limits[limit.provider] = { ...entry, limit: kind, ...(resets === undefined ? {} : { resetsAt }),
-      expiresAt: new Date(resets === undefined ? detected + UNSTATED_MS : Math.min(resets, detected + DAY_MS)).toISOString() };
+    this.state.limits[limit.provider] = normalizeLimit({
+      ...entry,
+      limit: kind,
+      ...(resets === undefined ? {} : { resetsAt }),
+      expiresAt: new Date(resets === undefined ? detected + UNSTATED_MS : Math.min(resets, detected + DAY_MS)).toISOString(),
+    });
     const open = this.state.episodes?.[limit.provider];
     if (open) {
       open.lastDetectedAt = limit.detectedAt;
       if (resets !== undefined && open.resetsAt === undefined) {
         open.resetsAt = resetsAt;
-        const match = this.state.history?.find(item => item.provider === limit.provider && item.detectedAt === open.startedAt);
-        if (match) match.resetsAt = resetsAt;
+        const matchIndex = this.state.history?.findIndex(item => item.provider === limit.provider && item.detectedAt === open.startedAt) ?? -1;
+        if (matchIndex >= 0 && this.state.history) {
+          this.state.history[matchIndex] = normalizeEvent({ ...this.state.history[matchIndex]!, resetsAt });
+        }
       }
     } else {
       const episode: LimitEpisode = {
@@ -111,14 +185,14 @@ export class ProviderLimits {
         ...(limit.runId === undefined ? {} : { runId: limit.runId }),
       };
       this.state.episodes = { ...this.state.episodes, [limit.provider]: episode };
-      const event: ProviderLimitEvent = {
+      const event = normalizeEvent({
         provider: limit.provider,
         limit: kind,
         detectedAt: limit.detectedAt,
         ...(resets === undefined ? {} : { resetsAt }),
         sessionId: limit.sessionId,
         ...(limit.runId === undefined ? {} : { runId: limit.runId }),
-      };
+      });
       const cutoff = detected - HISTORY_DAYS * DAY_MS;
       const kept = (this.state.history ?? []).filter(item => {
         const at = time(item.detectedAt);

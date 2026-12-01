@@ -74,11 +74,19 @@ function run(command: string, args: string[], options: UnderstandingAdapterOptio
     try { child = spawnGroup(command, args, { cwd: options.cwd, env: options.env ?? agentModelClientEnvironment(), stdio: ["ignore", "pipe", "pipe"] }, STOP_GRACE_MS); }
     catch { rejectPromise(new Error("understanding-process-unavailable")); return; }
     const leader = watchLeader(child);
-    let output = Buffer.alloc(0), stderrTail = Buffer.alloc(0), reason: string | undefined, closed: number | null | undefined, escalated = false, settled = false;
+    const outputChunks: Buffer[] = [];
+    const limit = options.maxBytes ?? MAX_STDOUT;
+    let outputBytes = 0, stderrTail = Buffer.alloc(0), reason: string | undefined, closed: number | null | undefined, escalated = false, settled = false;
     const finish = () => {
       if (settled || closed === undefined || (reason && !escalated)) return;
       settled = true; clearTimeout(timer); options.signal.removeEventListener("abort", abort);
-      if (!reason && closed === 0) { resolvePromise(output.toString("utf8")); return; }
+      if (!reason && closed === 0) {
+        const text = Buffer.concat(outputChunks, outputBytes).toString("utf8");
+        outputChunks.length = 0;
+        resolvePromise(text);
+        return;
+      }
+      outputChunks.length = 0;
       const failure = new Error(reason ?? `exit ${closed}`);
       rejectPromise(!reason || reason === "understanding-process-timeout" ? new Error(failureReason(failure, stderrTail.toString("utf8"))) : failure);
     };
@@ -95,8 +103,16 @@ function run(command: string, args: string[], options: UnderstandingAdapterOptio
     timer.unref();
     const abort = () => stop("understanding-process-cancelled");
     options.signal.addEventListener("abort", abort, { once: true });
-    child.stdout!.on("data", (chunk: Buffer) => { if (output.length + chunk.length > (options.maxBytes ?? MAX_STDOUT)) stop("understanding-output-too-large"); else output = Buffer.concat([output, chunk]); });
-    child.stderr!.on("data", (chunk: Buffer) => { stderrTail = Buffer.concat([stderrTail, chunk]).subarray(-2048); });
+    child.stdout!.on("data", (chunk: Buffer) => {
+      if (reason || settled) return;
+      if (outputBytes + chunk.length > limit) { outputChunks.length = 0; stop("understanding-output-too-large"); return; }
+      outputChunks.push(chunk);
+      outputBytes += chunk.length;
+    });
+    child.stderr!.on("data", (chunk: Buffer) => {
+      if (settled) return;
+      stderrTail = chunk.length >= 2048 ? Buffer.from(chunk.subarray(-2048)) : Buffer.concat([stderrTail, chunk]).subarray(-2048);
+    });
     child.on("error", () => { reason ??= "understanding-process-unavailable"; closed = -1; escalated = true; finish(); });
     child.on("close", code => {
       closed = code;

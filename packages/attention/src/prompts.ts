@@ -33,8 +33,40 @@ export function normalisedLines(text?: string): string[] {
   return (text ?? "").split("\n").map((l) => l.replace(/\s+/g, " ").trim()).filter(Boolean);
 }
 
+function isCleanBoundaryChar(code: number): boolean {
+  return (
+    code === 0x20 ||
+    (code >= 0x09 && code <= 0x0d) ||
+    code === 0x2502 ||
+    code === 0x2503
+  );
+}
+
 export function cleanLine(line: string): string {
-  return line.replace(/^[\s│┃]+|[\s│┃]+$/g, "");
+  let start = 0;
+  let end = line.length;
+  while (start < end) {
+    const code = line.charCodeAt(start);
+    if (isCleanBoundaryChar(code)) {
+      start++;
+    } else if (code >= 0x80) {
+      return line.replace(/^[\s│┃]+|[\s│┃]+$/g, "");
+    } else {
+      break;
+    }
+  }
+  while (end > start) {
+    const code = line.charCodeAt(end - 1);
+    if (isCleanBoundaryChar(code)) {
+      end--;
+    } else if (code >= 0x80) {
+      return line.replace(/^[\s│┃]+|[\s│┃]+$/g, "");
+    } else {
+      break;
+    }
+  }
+  if (start === 0 && end === line.length) return line;
+  return line.slice(start, end);
 }
 
 export function detectPrompt(lines: string[], provider: Provider): DetectedPrompt | null {
@@ -127,6 +159,21 @@ function compact(line: string): string {
   return line.replace(/[^a-z0-9]/gi, "").toLowerCase();
 }
 
+function equalsCompact(line: string, expected: string): boolean {
+  let pos = 0;
+  for (let i = 0; i < line.length; i++) {
+    let code = line.charCodeAt(i);
+    if (code >= 0x41 && code <= 0x5a) {
+      code |= 32;
+    } else if (!((code >= 0x61 && code <= 0x7a) || (code >= 0x30 && code <= 0x39))) {
+      continue;
+    }
+    if (pos >= expected.length || code !== expected.charCodeAt(pos)) return false;
+    pos++;
+  }
+  return pos === expected.length;
+}
+
 function boundedDetail(lines: string[]): string | undefined {
   if (!lines.length) return undefined;
   const joined = lines.join("\n");
@@ -134,7 +181,11 @@ function boundedDetail(lines: string[]): string | undefined {
 }
 
 function pinnedAfter(clean: string[], end: number): boolean {
-  return clean.slice(end + 1).every(line => line === "" || RULE.test(line) || KEY_HINT.test(line));
+  for (let i = end + 1; i < clean.length; i++) {
+    const line = clean[i];
+    if (line !== "" && !RULE.test(line) && !KEY_HINT.test(line)) return false;
+  }
+  return true;
 }
 
 function compactedOptionAt(clean: string[], start: number, expected: string) {
@@ -152,7 +203,7 @@ function compactedOptionAt(clean: string[], start: number, expected: string) {
 }
 
 function detectCodeModeConfirmation(clean: string[]): DetectedPrompt | null {
-  const titleIndex = findLastIndex(clean, line => accountSettingPrompt({ title: line }));
+  const titleIndex = findLastIndex(clean, (line) => equalsCompact(line, "codemodeexperimental") && accountSettingPrompt({ title: line }));
   if (titleIndex < 0) return null;
   let firstOption: ReturnType<typeof compactedOptionAt>;
   let secondOption: ReturnType<typeof compactedOptionAt>;
@@ -205,9 +256,9 @@ function detectWorkspaceTrust(clean: string[]): DetectedPrompt | null {
   let yes = -1;
   let no = -1;
   for (let i = 0; i < clean.length; i++) {
-    const text = compact(clean[i]);
-    if (text === "yesitrustthisfolder") yes = i;
-    if (text === "noexit") no = i;
+    const line = clean[i];
+    if (equalsCompact(line, "yesitrustthisfolder")) yes = i;
+    else if (equalsCompact(line, "noexit")) no = i;
   }
   if (yes < 0 || no < 0) return null;
   const question = findLastIndex(clean, (line) => compact(line).includes("isthisaprojectyoucreatedoroneyoutrust"));

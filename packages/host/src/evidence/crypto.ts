@@ -10,6 +10,14 @@ const INDEX_CLASSES: ReadonlySet<string> = new Set<EvidenceIndexClass>(["project
 const TABLE_NAME = /^[a-z][a-z0-9_]{0,63}$/;
 const NONCE_BYTES = 12;
 const TAG_BYTES = 16;
+const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+function decodeCanonicalBase64(value: string): Buffer {
+  if (!STRICT_BASE64_RE.test(value)) throw new Error("Invalid encrypted evidence envelope");
+  const decoded = Buffer.from(value, "base64");
+  if (decoded.toString("base64") !== value) throw new Error("Invalid encrypted evidence envelope");
+  return decoded;
+}
 
 export function deriveEvidenceKey(vaultKey: Buffer, purpose: EvidenceKeyPurpose): Buffer {
   const salt = Buffer.from("infinite-evidence-kdf-v1", "utf8");
@@ -18,6 +26,14 @@ export function deriveEvidenceKey(vaultKey: Buffer, purpose: EvidenceKeyPurpose)
 }
 
 export function canonicalJson(value: unknown): string {
+  if (value === null || typeof value === "boolean" || typeof value === "string") {
+    return JSON.stringify(value);
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw new TypeError("Canonical JSON requires finite numbers");
+    return JSON.stringify(value);
+  }
+  if (typeof value !== "object") throw new TypeError("Canonical JSON accepts only JSON values");
   return canonical(value, new Set());
 }
 
@@ -44,7 +60,11 @@ function canonical(value: unknown, ancestors: Set<object>): string {
     }
     const record = value as Record<string, unknown>;
     const keys = Object.keys(record).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-    const members = keys.map(key => `${JSON.stringify(key)}:${canonical(record[key], ancestors)}`);
+    const members: string[] = [];
+    for (let index = 0; index < keys.length; index++) {
+      const key = keys[index];
+      members.push(`${JSON.stringify(key)}:${canonical(record[key], ancestors)}`);
+    }
     return `{${members.join(",")}}`;
   } finally {
     ancestors.delete(value);
@@ -81,13 +101,14 @@ export function openRow<T>(key: Buffer, table: string, rowId: string, sealed: st
   if (data.v !== EVIDENCE_KEY_VERSION || typeof data.n !== "string" || typeof data.c !== "string" || typeof data.t !== "string") {
     throw new Error("Unsupported encrypted evidence envelope");
   }
-  const nonce = Buffer.from(data.n, "base64");
-  const tag = Buffer.from(data.t, "base64");
+  const nonce = decodeCanonicalBase64(data.n);
+  const ciphertext = decodeCanonicalBase64(data.c);
+  const tag = decodeCanonicalBase64(data.t);
   if (nonce.length !== NONCE_BYTES || tag.length !== TAG_BYTES) throw new Error("Invalid encrypted evidence envelope");
   const decipher = createDecipheriv("aes-256-gcm", key, nonce, { authTagLength: TAG_BYTES });
   decipher.setAAD(aad);
   decipher.setAuthTag(tag);
-  const plain = Buffer.concat([decipher.update(Buffer.from(data.c, "base64")), decipher.final()]).toString("utf8");
+  const plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
   return JSON.parse(plain) as T;
 }
 

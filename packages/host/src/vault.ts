@@ -15,9 +15,39 @@ import {
 import { join, dirname } from "node:path";
 import type { Event } from "./types.js";
 
+const VAULT_NONCE_BYTES = 12;
+const VAULT_AUTH_TAG_BYTES = 16;
+const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function parseJournalEvent(value: unknown): Event {
+  if (!isRecord(value)) throw new Error("Invalid journal event");
+  const { seq, at, type, data } = value;
+  if (
+    typeof seq !== "number"
+    || !Number.isSafeInteger(seq)
+    || seq < 1
+    || typeof at !== "string"
+    || typeof type !== "string"
+    || type.length === 0
+    || !isRecord(data)
+  ) {
+    throw new Error("Invalid journal event");
+  }
+  return {
+    seq,
+    at,
+    type: type as Event["type"],
+    data,
+  };
+}
+
 export function seal(key: Buffer, scope: string, value: unknown): string {
-  const nonce = randomBytes(12);
-  const cipher = createCipheriv("aes-256-gcm", key, nonce);
+  const nonce = randomBytes(VAULT_NONCE_BYTES);
+  const cipher = createCipheriv("aes-256-gcm", key, nonce, { authTagLength: VAULT_AUTH_TAG_BYTES });
   cipher.setAAD(Buffer.from(`infinite:v1:${scope}`));
   const ciphertext = Buffer.concat([
     cipher.update(JSON.stringify(value)),
@@ -31,22 +61,47 @@ export function seal(key: Buffer, scope: string, value: unknown): string {
   });
 }
 
+function decodeCanonicalBase64(value: string): Buffer {
+  if (!BASE64_RE.test(value)) throw new Error("Invalid vault envelope");
+  const decoded = Buffer.from(value, "base64");
+  if (decoded.toString("base64") !== value) throw new Error("Invalid vault envelope");
+  return decoded;
+}
+
 export function unseal<T>(key: Buffer, scope: string, raw: string): T {
-  const envelope = JSON.parse(raw);
+  const envelope: unknown = JSON.parse(raw);
+  if (!isRecord(envelope)) throw new Error("Invalid vault envelope");
   if (envelope.v !== 1) throw new Error("Unsupported vault version");
-  const decipher = createDecipheriv(
-    "aes-256-gcm",
-    key,
-    Buffer.from(envelope.n, "base64"),
-  );
+  if (
+    typeof envelope.n !== "string"
+    || typeof envelope.c !== "string"
+    || typeof envelope.t !== "string"
+  ) {
+    throw new Error("Invalid vault envelope");
+  }
+  const nonce = decodeCanonicalBase64(envelope.n);
+  const ciphertext = decodeCanonicalBase64(envelope.c);
+  const tag = decodeCanonicalBase64(envelope.t);
+  if (nonce.length !== VAULT_NONCE_BYTES) throw new Error("Invalid vault envelope");
+  if (tag.length !== VAULT_AUTH_TAG_BYTES) throw new Error("Invalid authentication tag length");
+  const decipher = createDecipheriv("aes-256-gcm", key, nonce, { authTagLength: VAULT_AUTH_TAG_BYTES });
   decipher.setAAD(Buffer.from(`infinite:v1:${scope}`));
-  decipher.setAuthTag(Buffer.from(envelope.t, "base64"));
+  decipher.setAuthTag(tag);
   return JSON.parse(
     Buffer.concat([
-      decipher.update(Buffer.from(envelope.c, "base64")),
+      decipher.update(ciphertext),
       decipher.final(),
     ]).toString("utf8"),
   ) as T;
+}
+
+export function unsealWith<T>(
+  key: Buffer,
+  scope: string,
+  raw: string,
+  parse: (value: unknown) => T,
+): T {
+  return parse(unseal<unknown>(key, scope, raw));
 }
 
 export function writeSealed(
@@ -60,7 +115,9 @@ export function writeSealed(
   const fd = openSync(temporary, "wx", 0o600);
   try {
     try {
-      writeSync(fd, seal(key, scope, value));
+      const bytes = Buffer.from(seal(key, scope, value), "utf8");
+      let offset = 0;
+      while (offset < bytes.length) offset += writeSync(fd, bytes, offset);
       fsyncSync(fd);
     } finally {
       closeSync(fd);
@@ -105,7 +162,7 @@ export class Journal {
         throw new Error("Incomplete journal; recovery required");
       const lines = raw.trimEnd().split("\n");
       const seq = Number(last.slice(0, 10)) * SEGMENT_SIZE + lines.length;
-      const event = unseal<Event>(key, `${sessionId}:${seq}`, lines.at(-1)!);
+      const event = unsealWith(key, `${sessionId}:${seq}`, lines.at(-1)!, parseJournalEvent);
       if (event.seq !== seq) throw new Error("Journal sequence mismatch");
       this.seq = seq;
     }
@@ -181,21 +238,30 @@ export function readEvents(
       `${String(segment).padStart(10, "0")}.journal`,
     );
     if (!existsSync(file)) break;
-    const lines = readFileSync(file, "utf8").split("\n");
-    lines.pop();
-    for (let i = 0; i < lines.length; i++) {
-      const seq = segment * SEGMENT_SIZE + i + 1;
-      if (seq <= after) continue;
+    const buf = readFileSync(file);
+    let pos = 0;
+    let lineCount = 0;
+    while (pos < buf.length) {
+      const nl = buf.indexOf(0x0a, pos);
+      if (nl < 0) break;
+      const seq = segment * SEGMENT_SIZE + lineCount + 1;
+      lineCount++;
+      if (seq <= after) {
+        pos = nl + 1;
+        continue;
+      }
       if (events.length >= limit || totalBytes >= MAX_EVENT_PAGE_BYTES)
         return { events, cursor: scanned, more: true };
-      const event = unseal<Event>(key, `${sessionId}:${seq}`, lines[i]);
+      const line = buf.toString("utf8", pos, nl);
+      const event = unsealWith(key, `${sessionId}:${seq}`, line, parseJournalEvent);
       if (event.seq !== seq) throw new Error("Journal sequence mismatch");
       scanned = seq;
-      totalBytes += lines[i].length;
+      totalBytes += line.length;
+      pos = nl + 1;
       if (types && !types.has(event.type)) continue;
       events.push(event);
     }
-    if (lines.length < SEGMENT_SIZE) break;
+    if (lineCount < SEGMENT_SIZE) break;
     segment++;
   }
   return { events, cursor: scanned, more: false };

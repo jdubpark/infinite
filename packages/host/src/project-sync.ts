@@ -4,7 +4,7 @@ import { chmod, lstat, open, readdir, realpath, rename, rm, stat } from "node:fs
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { z } from "zod";
-import { unseal, writeSealed } from "./vault.js";
+import { unsealWith, writeSealed } from "./vault.js";
 import {
   captureWorkspace, decodeChunkBatch, describeMaterializedTree, hasWorkspaceBlobs, materializeWorkspace, putWorkspaceBlob, putWorkspaceBlobs, readWorkspaceBlob,
   validateWorkspaceManifest, WorkspaceCaptureChangedError, type WorkspaceEntry, type WorkspaceManifest,
@@ -32,7 +32,8 @@ export interface ProjectSyncStatus {
 }
 type Received = { manifest: WorkspaceManifest; receivedAt: string; generation: string };
 export interface SyncWriter { deviceId: string; publisherId: string }
-type UploadLease = { generation: string; writer: SyncWriter; updatedAt: string; committing: boolean };
+type SavedWriter = { deviceId: string; publisherId?: string };
+type UploadLease = { generation: string; writer: SavedWriter; updatedAt: string; committing: boolean };
 type ActiveUploadLease = { value: UploadLease; expiresAt: number; lastActivityAt: number; lastPersistedAt: number };
 export type RunningCheck = () => Promise<boolean>;
 type Applied = { manifest: WorkspaceManifest; appliedAt: string; baseline?: WorkspaceManifest };
@@ -40,6 +41,70 @@ type ExportRootRecord = { version: 1; manifestId: string; hashes: string[]; expo
 type LegacyExportEntry = { manifest: WorkspaceManifest; exportedAt: string; expiresAt: number };
 type LegacyExportedStore = { version: 2; entries: LegacyExportEntry[] };
 type LegacyExported = { manifest: WorkspaceManifest; exportedAt: string };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function parseReceived(raw: unknown): Received {
+  if (!isRecord(raw) || !isRecord(raw.manifest) || typeof raw.receivedAt !== "string" || typeof raw.generation !== "string") {
+    throw new Error("Invalid project received record");
+  }
+  return raw as unknown as Received;
+}
+
+function parseApplied(raw: unknown): Applied {
+  if (
+    !isRecord(raw)
+    || !isRecord(raw.manifest)
+    || typeof raw.appliedAt !== "string"
+    || (raw.baseline !== undefined && !isRecord(raw.baseline))
+  ) {
+    throw new Error("Invalid project applied record");
+  }
+  return raw as unknown as Applied;
+}
+
+function parseLegacyExported(raw: unknown): LegacyExportedStore | LegacyExported {
+  if (!isRecord(raw)) {
+    throw new Error("Invalid legacy export record");
+  }
+  return raw as unknown as LegacyExportedStore | LegacyExported;
+}
+
+function parseExportRootRecord(manifestId: string): (raw: unknown) => ExportRootRecord {
+  return (raw: unknown): ExportRootRecord => {
+    if (
+      !isRecord(raw)
+      || raw.version !== 1
+      || raw.manifestId !== manifestId
+      || !Array.isArray(raw.hashes)
+      || !raw.hashes.every(hash => typeof hash === "string" && /^[a-f0-9]{64}$/.test(hash))
+      || typeof raw.exportedAt !== "number"
+      || !Number.isFinite(raw.exportedAt)
+      || typeof raw.expiresAt !== "number"
+      || !Number.isFinite(raw.expiresAt)
+    ) {
+      throw new Error("Invalid project export root record");
+    }
+    return raw as unknown as ExportRootRecord;
+  };
+}
+
+function parseUploadLease(raw: unknown): UploadLease {
+  if (
+    !isRecord(raw)
+    || typeof raw.generation !== "string"
+    || typeof raw.updatedAt !== "string"
+    || typeof raw.committing !== "boolean"
+    || !isRecord(raw.writer)
+    || typeof raw.writer.deviceId !== "string"
+    || (raw.writer.publisherId !== undefined && typeof raw.writer.publisherId !== "string")
+  ) {
+    throw new Error("Invalid upload lease record");
+  }
+  return raw as unknown as UploadLease;
+}
 
 export interface ProjectSyncOptions {
   inspectHybridSessions?: () => Promise<HybridSessionsInspection>;
@@ -192,12 +257,12 @@ export class ProjectSync {
     mkdirSync(join(dir, "blobs"), { recursive: true, mode: 0o700 });
     return dir;
   }
-  private read<T>(projectId: string, name: "received" | "applied" | "exported"): T | undefined {
-    return this.readAt<T>(this.dir(projectId), projectId, name);
+  private read<T>(projectId: string, name: "received" | "applied" | "exported", parse: (value: unknown) => T): T | undefined {
+    return this.readAt(this.dir(projectId), projectId, name, parse);
   }
-  private readAt<T>(syncDir: string, projectId: string, name: "received" | "applied" | "exported" | "upload-lease"): T | undefined {
+  private readAt<T>(syncDir: string, projectId: string, name: "received" | "applied" | "exported" | "upload-lease", parse: (value: unknown) => T): T | undefined {
     const file = join(syncDir, `${name}.sealed`);
-    return existsSync(file) ? unseal<T>(this.key, `project-sync:${projectId}:${name}`, readFileSync(file, "utf8")) : undefined;
+    return existsSync(file) ? unsealWith(this.key, `project-sync:${projectId}:${name}`, readFileSync(file, "utf8"), parse) : undefined;
   }
   private store(projectId: string) {
     return { directory: join(this.dir(projectId), "blobs"), sharedPoolDirectory: join(this.config.stateDir, "workspace-pool") };
@@ -230,13 +295,7 @@ export class ProjectSync {
         const manifestId = name.slice(0, -7);
         if (!/^[a-f0-9]{64}$/.test(manifestId)) throw new Error("Invalid project export filename");
         const file = join(exportsDir, name);
-        const record = unseal<ExportRootRecord>(this.key, `project-sync:${projectId}:export:${manifestId}`, readFileSync(file, "utf8"));
-        if (!record || typeof record !== "object" || record.version !== 1 || record.manifestId !== manifestId ||
-            !Array.isArray(record.hashes) || !record.hashes.every(hash => typeof hash === "string" && /^[a-f0-9]{64}$/.test(hash)) ||
-            typeof record.exportedAt !== "number" || !Number.isFinite(record.exportedAt) ||
-            typeof record.expiresAt !== "number" || !Number.isFinite(record.expiresAt)) {
-          throw new Error("Invalid project export root record");
-        }
+        const record = unsealWith(this.key, `project-sync:${projectId}:export:${manifestId}`, readFileSync(file, "utf8"), parseExportRootRecord(manifestId));
         const deadline = exportRetentionMs !== undefined ? record.exportedAt + exportRetentionMs : record.expiresAt;
         if (nowMs < deadline) {
           for (const hash of record.hashes) liveHashes.add(hash);
@@ -246,7 +305,7 @@ export class ProjectSync {
       }
     }
     let legacyRewrite: LegacyExportedStore | "delete" | undefined;
-    const rawLegacy = this.readAt<LegacyExportedStore | LegacyExported>(syncDir, projectId, "exported");
+    const rawLegacy = this.readAt(syncDir, projectId, "exported", parseLegacyExported);
     if (rawLegacy) {
       const legacyEntries: LegacyExportEntry[] = "version" in rawLegacy && rawLegacy.version === 2 && Array.isArray(rawLegacy.entries)
         ? rawLegacy.entries
@@ -286,7 +345,7 @@ export class ProjectSync {
   }
   private readLease(projectId: string): UploadLease | undefined {
     const file = join(this.dir(projectId), "upload-lease.sealed");
-    return existsSync(file) ? unseal<UploadLease>(this.key, `project-sync:${projectId}:upload-lease`, readFileSync(file, "utf8")) : undefined;
+    return existsSync(file) ? unsealWith(this.key, `project-sync:${projectId}:upload-lease`, readFileSync(file, "utf8"), parseUploadLease) : undefined;
   }
   private writeLease(projectId: string, value: UploadLease) {
     writeSealed(join(this.dir(projectId), "upload-lease.sealed"), this.key, `project-sync:${projectId}:upload-lease`, value);
@@ -300,7 +359,7 @@ export class ProjectSync {
     if (active && !active.value.committing && active.expiresAt <= now) this.clearLease(projectId);
     return this.uploads.get(projectId);
   }
-  private sameWriter(a: SyncWriter, b: SyncWriter) {
+  private sameWriter(a: SavedWriter, b: SyncWriter) {
     return a.deviceId === b.deviceId && a.publisherId === b.publisherId;
   }
   private conflict(active: ActiveUploadLease, now = Date.now()): never {
@@ -370,8 +429,8 @@ export class ProjectSync {
 
   status(projectId: string): ProjectSyncStatus {
     this.project(projectId);
-    const received = this.read<Received>(projectId, "received");
-    const applied = this.read<Applied>(projectId, "applied");
+    const received = this.read(projectId, "received", parseReceived);
+    const applied = this.read(projectId, "applied", parseApplied);
     const status: ProjectSyncStatus = { projectId };
     if (received) { status.lastSyncedAt = received.receivedAt; status.lastSyncedManifest = received.manifest.id; }
     if (applied) { status.appliedAt = applied.appliedAt; status.appliedManifest = applied.manifest.id; }
@@ -407,7 +466,7 @@ export class ProjectSync {
       if (options.expectEmpty) {
         if (this.changing.has(projectId))
           throw new ProjectSyncError("A workspace sync is being applied to this project. Retry after it finishes.", "sync-applying");
-        if (this.read<Received>(projectId, "received") || this.read<Applied>(projectId, "applied") || this.readPending(projectId))
+        if (this.read(projectId, "received", parseReceived) || this.read(projectId, "applied", parseApplied) || this.readPending(projectId))
           throw new ProjectSyncError("This project already received a workspace sync generation; inspect its status before uploading again.", "cloud-changed");
       }
       const emptyConfirmed = options.expectEmpty ? { emptyConfirmed: true as const } : {};
@@ -521,9 +580,9 @@ export class ProjectSync {
 
   private async applyReceived(projectId: string, options: { force?: boolean; running: RunningCheck }, explicit = false): Promise<ProjectSyncStatus> {
     const project = this.project(projectId);
-    const received = this.read<Received>(projectId, "received");
+    const received = this.read(projectId, "received", parseReceived);
     if (!received) return this.status(projectId);
-    const applied = this.read<Applied>(projectId, "applied");
+    const applied = this.read(projectId, "applied", parseApplied);
     if (!options.force && applied && (applied.manifest.id === received.manifest.id || sameEntries(applied.manifest, received.manifest))) {
       if (applied.manifest.id !== received.manifest.id) this.write(projectId, "applied", { ...applied, manifest: received.manifest } satisfies Applied);
       this.writePending(projectId, undefined);
@@ -573,7 +632,7 @@ export class ProjectSync {
       throw error;
     } finally { if (restored) await removeTree(stage).catch(() => {}); }
     const baseline = written ?? await this.scan(projectId, target).catch(() => undefined);
-    const previousApplied = this.read<Applied>(projectId, "applied");
+    const previousApplied = this.read(projectId, "applied", parseApplied);
     this.write(projectId, "applied", { manifest: received.manifest, appliedAt: new Date().toISOString(), baseline } satisfies Applied);
     this.writePending(projectId, undefined);
     if (previousApplied && previousApplied.manifest.id !== received.manifest.id) this.scheduleGarbageCollection();
@@ -626,7 +685,7 @@ export class ProjectSync {
   async exportTree(projectId: string): Promise<WorkspaceManifest> {
     const project = this.project(projectId);
     return this.queue(projectId, async () => {
-      const manifest = await this.scan(projectId, project.path, this.read<Applied>(projectId, "applied")?.baseline);
+      const manifest = await this.scan(projectId, project.path, this.read(projectId, "applied", parseApplied)?.baseline);
       const syncDir = this.dir(projectId);
       const exportsDir = join(syncDir, "exports");
       mkdirSync(exportsDir, { recursive: true, mode: 0o700 });
@@ -647,7 +706,7 @@ export class ProjectSync {
   private diskLeaseActive(syncDir: string, projectId: string, nowMs: number): boolean {
     const active = this.expireLease(projectId, nowMs);
     if (active) return true;
-    const saved = this.readAt<UploadLease>(syncDir, projectId, "upload-lease");
+    const saved = this.readAt(syncDir, projectId, "upload-lease", parseUploadLease);
     if (!saved) return false;
     if (saved.committing) return true;
     const updatedAt = Date.parse(saved.updatedAt);
@@ -679,8 +738,8 @@ export class ProjectSync {
         let exportRoots: { liveHashes: Set<string>; expiredFiles: string[]; legacyRewrite?: LegacyExportedStore | "delete" };
         try {
           if (this.diskLeaseActive(syncDir, projectId, nowMs)) return 0;
-          received = this.readAt<Received>(syncDir, projectId, "received");
-          applied = this.readAt<Applied>(syncDir, projectId, "applied");
+          received = this.readAt(syncDir, projectId, "received", parseReceived);
+          applied = this.readAt(syncDir, projectId, "applied", parseApplied);
           exportRoots = await this.readExportRoots(syncDir, projectId, nowMs, options.exportRetentionMs);
         } catch {
           return 0;

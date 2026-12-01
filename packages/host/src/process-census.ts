@@ -450,12 +450,14 @@ async function wrapperCensus(command: string, args: string[], wrapper: string, d
 function runWrapper(command: string, args: string[], directory: string): Promise<CensusResult> {
   return new Promise(resolvePromise => {
     let settled = false;
-    let output = "";
+    const outputChunks: Buffer[] = [];
+    let outputBytes = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const finish = (result: CensusResult) => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
+      outputChunks.length = 0;
       resolvePromise(result);
     };
     let child: ReturnType<typeof spawn>;
@@ -471,18 +473,29 @@ function runWrapper(command: string, args: string[], directory: string): Promise
     }, WRAPPER_LIMIT_MS);
     child.stdin?.on("error", () => {});
     child.stdin?.end(`${directory}\n`);
-    child.stdout?.setEncoding("utf8");
-    child.stdout?.on("data", (chunk: string) => {
-      output += chunk;
-      if (output.length > WRAPPER_OUTPUT_BYTES) {
+    child.stdout?.on("data", (rawChunk: Buffer | string) => {
+      if (settled) return;
+      const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk, "utf8");
+      if (outputBytes + chunk.length > WRAPPER_OUTPUT_BYTES) {
+        outputChunks.length = 0;
         try { child.kill("SIGKILL"); } catch {}
         finish({ ok: false, problem: "census wrapper output too large" });
+        return;
       }
+      outputChunks.push(chunk);
+      outputBytes += chunk.length;
     });
     child.once("error", () => finish({ ok: false, problem: "census wrapper could not start" }));
     child.once("close", code => {
-      if (code !== 0) finish({ ok: false, problem: `census wrapper exited ${code ?? "by signal"}` });
-      else finish(parseWrapperOutput(output));
+      if (settled) return;
+      if (code !== 0) {
+        outputChunks.length = 0;
+        finish({ ok: false, problem: `census wrapper exited ${code ?? "by signal"}` });
+      } else {
+        const text = Buffer.concat(outputChunks, outputBytes).toString("utf8");
+        outputChunks.length = 0;
+        finish(parseWrapperOutput(text));
+      }
     });
   });
 }

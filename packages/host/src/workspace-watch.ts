@@ -64,7 +64,9 @@ export async function createWorkspaceWatch(roots: string[], cacheDir: string, op
   const canonicalRoots = await Promise.all(roots.map(root => realpath(root)));
   const binary = await helper(cacheDir);
   const child = spawn(binary, [...(options.purpose === "changes" ? ["--changes"] : []), ...new Set(canonicalRoots)], { stdio: ["pipe", "pipe", "pipe"] });
-  let closed = false, failure: Error | undefined, nextId = 1, lastRevision = -1, input = "";
+  let closed = false, failure: Error | undefined, nextId = 1, lastRevision = -1;
+  const pendingChunks: Buffer[] = [];
+  let pendingBytes = 0;
   let closing: Promise<void> | undefined;
   const pending = new Map<number, {
     resolve: (value: WorkspaceWatchRevision) => void;
@@ -74,6 +76,8 @@ export async function createWorkspaceWatch(roots: string[], cacheDir: string, op
   const exited = new Promise<void>(resolve => { child.once("close", () => resolve()); });
   function fail(message: string) {
     failure ??= new Error(message);
+    pendingChunks.length = 0;
+    pendingBytes = 0;
     for (const item of pending.values()) { clearTimeout(item.timer); item.reject(failure); }
     pending.clear();
     child.kill("SIGKILL");
@@ -92,32 +96,57 @@ export async function createWorkspaceWatch(roots: string[], cacheDir: string, op
   child.once("close", () => {
     if (!closed || pending.size) fail("Workspace watch helper stopped before capture completed");
   });
-  child.stdout.setEncoding("utf8");
-  child.stdout.on("data", (chunk: string) => {
-    input += chunk;
-    if (Buffer.byteLength(input) > MAX_LINE_BYTES * MAX_PENDING) { fail("Workspace watch reply exceeded its bound"); return; }
-    for (;;) {
-      const end = input.indexOf("\n");
-      if (end < 0) {
-        if (Buffer.byteLength(input) > MAX_LINE_BYTES) fail("Workspace watch reply exceeded its bound");
+  child.stdout.on("data", (rawChunk: Buffer | string) => {
+    if (failure || closed) return;
+    const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk, "utf8");
+    if (pendingBytes + chunk.length > MAX_LINE_BYTES * MAX_PENDING) {
+      fail("Workspace watch reply exceeded its bound");
+      return;
+    }
+    let offset = 0;
+    while (offset < chunk.length) {
+      if (failure || closed) return;
+      const nl = chunk.indexOf(0x0a, offset);
+      if (nl < 0) {
+        const tail = offset === 0 ? chunk : chunk.subarray(offset);
+        if (pendingBytes + tail.length > MAX_LINE_BYTES) {
+          fail("Workspace watch reply exceeded its bound");
+          return;
+        }
+        pendingChunks.push(tail);
+        pendingBytes += tail.length;
+        break;
+      }
+      const segLen = nl - offset;
+      const lineBytes = pendingBytes + segLen;
+      if (lineBytes > MAX_LINE_BYTES) {
+        fail("Workspace watch returned an invalid barrier");
         return;
       }
-      const line = input.slice(0, end);
-      input = input.slice(end + 1);
+      const lineBuf = pendingChunks.length === 0 ? chunk.subarray(offset, nl) : Buffer.concat([...pendingChunks, chunk.subarray(offset, nl)], lineBytes);
+      pendingChunks.length = 0;
+      pendingBytes = 0;
+      offset = nl + 1;
       try {
-        if (Buffer.byteLength(line) > MAX_LINE_BYTES) throw new Error();
-        const value = JSON.parse(line) as { id: number; revision: number; overflow: boolean; error?: unknown };
-        if (value && typeof value.error === "string" && /^[a-z-]{1,40}$/.test(value.error)) {
-          fail(`Workspace watch unavailable: ${value.error}`); return;
+        const value = JSON.parse(lineBuf.toString("utf8")) as Record<string, unknown> | null;
+        if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error();
+        if (typeof value.error === "string" && /^[a-z-]{1,40}$/.test(value.error)) {
+          fail(`Workspace watch unavailable: ${value.error}`);
+          return;
         }
-        if (!value || !Number.isSafeInteger(value.id) || !Number.isSafeInteger(value.revision) || value.revision < lastRevision ||
-            value.revision < 0 || typeof value.overflow !== "boolean" || !pending.has(value.id)) throw new Error();
+        if (typeof value.id !== "number" || !Number.isSafeInteger(value.id) ||
+            typeof value.revision !== "number" || !Number.isSafeInteger(value.revision) ||
+            value.revision < lastRevision || value.revision < 0 ||
+            typeof value.overflow !== "boolean" || !pending.has(value.id)) throw new Error();
         const item = pending.get(value.id)!;
         pending.delete(value.id);
         clearTimeout(item.timer);
         lastRevision = value.revision;
         item.resolve({ revision: value.revision, valid: !value.overflow });
-      } catch { fail("Workspace watch returned an invalid barrier"); return; }
+      } catch {
+        fail("Workspace watch returned an invalid barrier");
+        return;
+      }
     }
   });
   async function close(): Promise<void> {

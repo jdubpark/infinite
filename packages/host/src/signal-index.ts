@@ -175,6 +175,24 @@ function readSegmentRaw(
   return { ok: true, lines: raw.slice(0, end).split("\n"), hasTrailingNewline };
 }
 
+function countNewlines(buf: Buffer): number {
+  let count = 0;
+  let pos = 0;
+  while ((pos = buf.indexOf(0x0a, pos)) !== -1) { count += 1; pos += 1; }
+  return count;
+}
+
+function readSegmentTail(path: string): { ok: false } | { ok: true; count: number; hasTrailingNewline: boolean; lastLine: string } {
+  let buf: Buffer;
+  try { buf = readFileSync(path); } catch { return { ok: false }; }
+  if (buf.length === 0) return { ok: true, count: 0, hasTrailingNewline: true, lastLine: "" };
+  const hasTrailingNewline = buf[buf.length - 1] === 0x0a;
+  const lastNl = buf.lastIndexOf(0x0a);
+  if (lastNl < 0) return { ok: true, count: 0, hasTrailingNewline: false, lastLine: "" };
+  const prevNl = lastNl > 0 ? buf.lastIndexOf(0x0a, lastNl - 1) : -1;
+  return { ok: true, count: countNewlines(buf), hasTrailingNewline, lastLine: buf.subarray(prevNl + 1, lastNl).toString("utf8") };
+}
+
 function unsealSegmentLine(
   key: Buffer,
   sessionId: string,
@@ -357,15 +375,9 @@ export function probeJournalTip(eventsDir: string, hint?: JournalTipHint): Journ
   if (cached && cached.key === cacheKey) {
     return { kind: "ok", seq: cached.seq, segment, bytes: info.size };
   }
-  let raw: string;
-  try {
-    raw = readFileSync(lastFile, "utf8");
-  } catch {
-    return { kind: "error" };
-  }
-  const lines = raw.split("\n");
-  lines.pop();
-  const seq = lastSegment * SEGMENT_SIZE + lines.length;
+  let buf: Buffer;
+  try { buf = readFileSync(lastFile); } catch { return { kind: "error" }; }
+  const seq = lastSegment * SEGMENT_SIZE + countNewlines(buf);
   cacheTip(lastFile, cacheKey, seq);
   return { kind: "ok", seq, segment, bytes: info.size };
 }
@@ -383,18 +395,16 @@ function probeExactTipForSeq(eventsDir: string, seq: number): JournalAppendMeta 
   if (existsSync(join(eventsDir, nextSegment))) return undefined;
   const file = join(eventsDir, segment);
   let info;
-  let raw: string;
+  let buf: Buffer;
   try {
     info = statSync(file);
     if (!info.isFile()) return undefined;
-    raw = readFileSync(file, "utf8");
+    buf = readFileSync(file);
   } catch {
     return undefined;
   }
-  const lines = raw.split("\n");
-  lines.pop();
   const expectedLines = ((seq - 1) % SEGMENT_SIZE) + 1;
-  if (lines.length !== expectedLines) return undefined;
+  if (countNewlines(buf) !== expectedLines) return undefined;
   return { segment, bytes: info.size };
 }
 
@@ -737,22 +747,22 @@ function inspectFinalSegment(
 } | undefined {
   const lastSeg = segments[segments.length - 1];
   if (lastSeg.startSeq > tipSeq) return undefined;
-  const raw = readSegmentRaw(lastSeg.path);
+  const raw = readSegmentTail(lastSeg.path);
   if (
     raw.ok &&
     raw.hasTrailingNewline &&
-    raw.lines.length > 0 &&
-    raw.lines.length <= SIGNAL_SEGMENT_SIZE &&
+    raw.count > 0 &&
+    raw.count <= SIGNAL_SEGMENT_SIZE &&
     state !== undefined &&
-    stateMatchesSegments(state, segments, raw.lines.length, state.lastSignalSeq, tipSeq)
+    stateMatchesSegments(state, segments, raw.count, state.lastSignalSeq, tipSeq)
   ) {
     const tailEvent = unsealSegmentLine(
       key,
       sessionId,
       lastSeg,
-      raw.lines.length - 1,
-      raw.lines[raw.lines.length - 1],
-      raw.lines.length === 1 ? 0 : lastSeg.startSeq,
+      raw.count - 1,
+      raw.lastLine,
+      raw.count === 1 ? 0 : lastSeg.startSeq,
     );
     if (tailEvent && tailEvent.seq === state.lastSignalSeq) {
       return {
@@ -781,8 +791,8 @@ function inspectFinalSegment(
   }
   if (segments.length < 2) return undefined;
   const prevSeg = segments[segments.length - 2];
-  const prevRaw = readSegmentRaw(prevSeg.path);
-  if (!prevRaw.ok || !prevRaw.hasTrailingNewline || prevRaw.lines.length !== SIGNAL_SEGMENT_SIZE) {
+  const prevRaw = readSegmentTail(prevSeg.path);
+  if (!prevRaw.ok || !prevRaw.hasTrailingNewline || prevRaw.count !== SIGNAL_SEGMENT_SIZE) {
     return undefined;
   }
   const prevTail = unsealSegmentLine(
@@ -790,7 +800,7 @@ function inspectFinalSegment(
     sessionId,
     prevSeg,
     SIGNAL_SEGMENT_SIZE - 1,
-    prevRaw.lines[SIGNAL_SEGMENT_SIZE - 1],
+    prevRaw.lastLine,
     prevSeg.startSeq,
   );
   if (!prevTail || prevTail.seq > tipSeq) return undefined;

@@ -371,13 +371,17 @@ session (`/api/teams/:id/context`, `/api/sessions/:id/context`)—carry
 directory names, repository-relative file paths, and counts, which is the
 class of data the file listing and session events already serve, and no source
 text. A team view also carries `leftoverProcesses` while a run records a
-process that an earlier command left holding its output, or a process of an
-earlier operation that was still alive when that operation ended: a state (`unchecked`,
+process that an earlier command left holding its output, a process of an
+earlier operation that was still alive when that operation ended, or a process
+that a pre-removal directory census found using the run's directories: a state
+(`unchecked`,
 `running`, `in-use` or `unknown`) and two times, with no process ids, paths or
 census details. Run removal and the owner's statement that a run's processes
 ended (`processes-ended`) are not on the allowlist. `GET /api/decision-queue` is admitted as a read; global API
 authentication still applies, and the route adds no role guard. The read answers
-nothing. Like `GET /api/sessions`, it first shows the listed dialogs to the session
+nothing (web `#/decisions` and mobile `/decisions` submit answers through the
+existing allowlisted session, team, and mission answer routes, adding no new
+relay route). Like `GET /api/sessions`, it first shows the listed dialogs to the session
 permission service, which may then start its review of a dialog the owner delegated
 to it; ownership is judged after that, so such a dialog is not listed as the
 owner's. A session prompt that only its terminal can answer is listed with

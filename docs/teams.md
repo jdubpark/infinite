@@ -562,8 +562,10 @@ The record covers only the two cases above (output still held at leader exit,
 and processes still matching the operation's recorded processes, groups, or
 sessions when the operation settles). A process that a command leaves behind
 without holding the command's output and that left its recorded group and
-session before a sample caught it is not noted, so the host takes no look for
-it, and the run's directories may be removed while that process runs.
+session before a sample caught it is not noted at command end or settle, so no
+process record is kept for it in advance; before removing a run's directories,
+however, the host still takes the directory census below and holds removal if an
+inspectable process uses them.
 
 What holds a run's directories, in three rules:
 
@@ -1836,8 +1838,10 @@ ids are not exposed): `running` when processes match the host's record of the
 check, `in-use` when none does but a process uses the run directory, `ended`
 when the host looked and found neither, and `unknown` when it could not tell.
 The host's view is limited: it inspects processes of its own account and, through
-the installed `process-census` wrapper where a sudo command prefix is set, of the
-account that runs team commands; it does not inspect other accounts. A process
+the installed `process-census` wrapper where a `sudo` command prefix or the
+instance skeleton's direct `/usr/local/libexec/infinite[-NAME]/team-command`
+launcher (with no arguments) is set, of the account that runs team commands; it
+does not inspect other accounts. A process
 counts for the account it runs as, so the `sudo` process of a command the host
 started is root's and is not inspected. Without that
 wrapper or its sudo rule the result is `unknown`. An `ended` or `unknown` result
@@ -2655,7 +2659,7 @@ The host keeps those numbers per run and per goal cycle, and the owner reads the
 
 **On the run.** The numbers sit in the run's sealed holder beside `run`, never inside it. Every view, member context file, prompt, Understanding record, and event selects `run`, so none of them carries a number. The holder keeps the numbers of one revision, round, and head, at most 64, the first recorded. Only a passed, non-setup, first-occurrence check at a later revision or round, or at another head, replaces them, also when it printed nothing. A failed check there leaves the older numbers stored, and no read uses them, because the goal reads only the run's current revision, its final round, and its head. A check at an earlier revision or round changes nothing.
 
-**On the goal.** When a cycle's run ends (`ready-for-review`, `merged`, `no-change`, `blocked`, or `cancelled`) and the goal steps it while it is the goal's active run, the goal settles one entry for that cycle. It reads the run's numbers only at a reviewed head: the head the checks passed at is the run's head, and the review approved the current revision. It then reads only the final round of that revision at that head. The entry sits beside `goal` in the goal's sealed holder, never in `goal` or a cycle, so no goal view, Understanding record, relay read, or member context carries it.
+**On the goal.** When a cycle's run ends (`ready-for-review`, `merged`, `no-change`, `blocked`, or `cancelled`) and the goal steps it while it is the goal's active run, the goal settles one entry for that cycle. It reads the run's numbers only at a reviewed head: the head the checks passed at is the run's head, and the review approved the current revision. It then reads only the final round of that revision at that head. The entry sits beside `goal` in the goal's sealed holder, never in `goal` or a cycle, so no goal view, Understanding record, or member context carries it.
 
 - A later end of the same run replaces the entry whole. An end without a reviewed head, or with no `value`, removes it.
 - An entry keeps 16 values, in byte order of command digest, then name. It counts the rest in `more`.
@@ -2668,7 +2672,7 @@ The host keeps those numbers per run and per goal cycle, and the owner reads the
 - `configured` and `label` come from the project's checks at the time of the read. `label` is the command and its arguments joined by spaces, cut at 200 characters (code points, so no character is split). A series whose command is no longer configured has `configured: false` and no `label`; a client can show its name and a short prefix of its digest. The read compares only with the project's configured checks. When the team established a run's checks, or the run verifies with its own check list from a handoff, a series reads as configured, with a label, only when its command is also among the project's checks; for a project that configures none, never.
 - `omittedSeries` counts the series past 8. `omittedValues` sums the entries' `more`. `dropped` is the goal's count of entries retention removed.
 
-The roles are owner, controller, and viewer, as for the objective record and verdicts reads. An unknown goal is `404`. The relay allows this one `GET` (`remote-access.ts`), so a relay device reads the curve and the bounds below. The phone shows the curve (`GoalDetail`) and does not read `bounds`; no web or CLI view shows the curve yet.
+The roles are owner, controller, and viewer, as for the objective record and verdicts reads. An unknown goal is `404`. `GET /api/goals/:id/metrics` is admitted on the remote relay allowlist (`packages/host/src/remote-access.ts`), so a relay device reads the curve and the bounds below. Both the web goal view (`apps/web/src/goal-metrics.tsx`, "Reported numbers") and the phone goal screen (`apps/mobile/src/features/teams/GoalDetail.tsx` polling every 10 s and refreshing with the goal, rendering curves with `GoalCurves.tsx`) draw one curve per series across the goal's cycles, leaving gaps for cycles without a report, showing the latest value and cycle, marking commands no longer configured, and listing non-zero omitted/dropped counts; neither client reads `bounds` yet, and the CLI has no curve view yet.
 
 **Metric criteria and the bound overlay.** A `metric` criterion (see Owner pins and metric criteria under the Objective Record) names a configured team command and a metric name, and carries a `bound` and pins. At a reviewed head, the register pass reads the reviewed observations for that `(command, name)`, the same numbers this section stores, and writes one receipt of kind `metric`.
 
@@ -3287,10 +3291,11 @@ or check, no member, and no workspace removal. Resume and steering answer
 `team-command-running` (409) until then. Each of these requests takes a fresh
 look before it enters the run's queue; requests that arrive during a look share
 it, and the run's other requests are answered meanwhile. The host also looks
-once after it records the failure: at once without a command prefix, and under
-a prefix seven seconds later, which is at least two seconds after the anchor's
-SIGKILL, so that the look does not find the anchor's group still ending. The
-retention sweep looks every
+after it records the failure: once at once without a command prefix, and under
+a prefix after a seven-second settle wait (at least two seconds after the
+anchor's SIGKILL, so the anchor's group has time to exit) followed by up to
+eight one-second retries while the census still reports `running`, applying
+only the final result. The retention sweep looks every
 ten minutes. The run shows as resumable once a look has found the operation
 ended.
 
@@ -3338,8 +3343,8 @@ request ID with the run unchanged. The host looks first:
   halt release and workspace removal then treat the operation as ended.
 
 A run without a process record answers `team-no-process-record` (409). No client
-offers the statement yet; it is a CLI and API action only. Census support for
-the instance launcher is a follow-up. A process that survives the stop is held
+offers the statement yet; it is a CLI and API action only. A process that
+survives the stop is held
 off in this way, not killed; ending it is follow-up INF-428. Other commands
 under the prefix, the Git commands among them, are stopped the same way but do
 not hold the run.
@@ -4159,7 +4164,7 @@ If the host cannot read a project's main-check record, the owner's read answers 
 Limits of this first slice, stated in full:
 
 - After a host stop during a check, a command that never ends blocks every main check on that host until it ends or the host boots again. The record shows `waiting: processes` while that holds.
-- A prefix the process census does not support leaves the feature waiting on `census-unavailable`. The only supported forms are no prefix and the sudo shape with the census wrapper.
+- A prefix the process census does not support leaves the feature waiting on `census-unavailable`. The supported forms are no prefix, a `sudo` prefix with the `process-census` wrapper beside the launcher, and the instance skeleton's direct `/usr/local/libexec/infinite[-NAME]/team-command` launcher (with no arguments) with the `process-census` wrapper beside it.
 - A project that lets the team establish its own checks has none configured and cannot use this.
 - The result of a head that main has already left can still be announced, with the commit it was measured at.
 - Tests cannot prove that a deployed launcher admits the forms the check uses. Audit the launcher before the setting is turned on in any project.
@@ -4470,7 +4475,11 @@ the separate guarded Resume path described above; other blocks, including an
 interrupted workspace or check operation, still require inspection and a new
 team. Stopping an agent does not prove that arbitrary detached tool
 descendants have stopped, and a current human input lease can prevent the
-scheduler from stopping a member. Such conflicts remain visible.
+scheduler from stopping a member. Stall recovery holds off (`waiting-on-control`)
+while a human control lease is active (`hasActiveControl`) and backs off for 30 s
+(`StopRefusalBackoff`, `STOP_REFUSAL_BACKOFF_MS = 30_000`) after a stop refusal
+(`TeamStopRefused`, `control-busy`, or `control-lost`), clearing the refusal
+reason once the member stops or exits. Such conflicts remain visible.
 
 ## Blocked runs
 

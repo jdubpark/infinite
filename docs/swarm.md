@@ -1,6 +1,6 @@
 # Swarm view
 
-> **Scope note:** This page documents the read-only **web Swarm visualization** (`#/swarm`, `#/swarm/wall`, `#/swarm/graph`), its links into the **Team Run Inspector** (`#/teams/:id`) and **Mission Inspector** (`#/missions/:id`), and the **Decision Queue** (`#/decisions`). For multi-agent orchestration lifecycles, mission-to-subteam scheduling, and the Blackboard, see [System Architecture](architecture.md#orchestration-stack-and-state-machines), [Teams](teams.md#team-runs), [Missions](missions.md), and [Blackboard and member entry tools](teams.md#blackboard-and-member-entry-tools).
+> **Scope note:** This page documents the read-only **web Swarm visualization** (`#/swarm`, `#/swarm/wall`, `#/swarm/graph`), its links into the **Team Run Inspector** (`#/teams/:id`) and **Mission Inspector** (`#/missions/:id`), and the **Decision Queue** (web `#/decisions` and mobile `/decisions`). For multi-agent orchestration lifecycles, mission-to-subteam scheduling, and the Blackboard, see [System Architecture](architecture.md#orchestration-stack-and-state-machines), [Teams](teams.md#team-runs), [Missions](missions.md), and [Blackboard and member entry tools](teams.md#blackboard-and-member-entry-tools).
 
 The Swarm view is the web client's landing page. It shows the agents on the
 active machine: how they are organised into teams and missions, what each one
@@ -260,3 +260,14 @@ one at a time, oldest first. The sidebar says how many wait.
 - A host without the queue route gets one line that says the queue is not
   available there. The same line replaces the last queue if the host stops
   serving the route.
+
+The phone app provides the same oldest-first Decision Queue at `/decisions`
+(`apps/mobile/src/features/queue/DecisionQueueScreen.tsx`), entered from a
+"Decisions" row with a live count on the Board (hidden when the host returns
+`404` for `/api/decision-queue`). It applies the same role, offline, refocus,
+swap-guard, and five-read restore rules as the web queue, sends team and
+mission answers once with their `requestId` and `revision` (reusing both on
+retry), and for session prompts that require input control offers explicit
+"Take control" or "Take over" buttons rather than claiming control silently.
+Answers use the existing allowlisted session, team, and mission routes, so the
+remote relay gains no new route.

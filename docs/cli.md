@@ -140,9 +140,12 @@ with the mission. `--project` accepts a project ID or a checkout ID. A project I
 lets the host choose the repository's checkout, and a checkout ID starts the
 mission on that checkout. Mission controls read the
 current revision before submitting an action. `board` refreshes every two
-seconds in a terminal: use Up/Down to select a row, Tab to change the composer
-target, Enter to open the selected row or submit a mission, `a` to answer its
-open decision, and `q` or Ctrl+C to exit. In an interactive terminal, opening a
+seconds in a terminal (retaining the last received board with a notice on
+transient read failures instead of exiting): use Up/Down to select a row, Tab to
+change the composer target, Enter to open the selected row or submit a mission,
+`a` to answer its open decision (reusing one `requestId` across retries of the
+same pending answer and locking navigation while an answer is in flight), and
+`q` or Ctrl+C to exit. In an interactive terminal, opening a
 mission row launches `infinite mission watch` (non-TTY prints its decision and
 subtask summary); `infinite mission watch MISSION_ID [--json]` follows live
 mission progress (`GET /api/missions/:id/progress`) and linked subteam
@@ -225,7 +228,10 @@ Additional orchestration and evaluation command families follow the same paired 
 `infinite team status` without an ID lists each team (using the monitor view with wait reasons and member `stalled` / `spinner-only` flags). `infinite team status TEAM_ID`
 prints that team's open decisions and Jevcode summary. `infinite team watch
 TEAM_ID` keeps it full screen, surfacing host-ordered `WAIT REASONS` in the summary, monitor, and board views and `stalled` / `spinner-only` member flags in the monitor, board, and review-log headers: `b` opens the blackboard entry board (`↑`/`↓`
-entry, `Enter` detail, `p` kind filter, `f` follow, `o` member logs), `l` opens
+entry, `Enter` detail, `p` kind filter, `f` follow, `o` member logs; synced
+incrementally by cursor via `syncBoardEntryCache` with periodic tail
+revalidation every five ticks so withdrawn or superseded entry updates
+propagate without refetching the full board), `l` opens
 one agent's review log, `←` `→` or `n` `p` change agents in log view, `s`
 returns to the summary, `↑` `↓`, `j` `k`, Space, and Page Up or Down scroll,
 `a` asks Jevcode when the summary is empty or failed, and `q` or Ctrl+C detaches.
@@ -391,7 +397,7 @@ infinite resume SESSION_ID
 infinite --takeover resume SESSION_ID
 ```
 
-The installed OpenCode TUI runs locally and attaches to one persistent cloud OpenCode server and conversation. Empty sessions work. Supported launch options are `--model`/`-m`, `--agent`, `--prompt`, and `--pure`; other native arguments use ordinary terminal mode. `--pure` remains opt-in and disables external provider plugins. A bare positional argument is not treated as a prompt because OpenCode normally interprets it as a project directory.
+The installed OpenCode TUI runs locally and attaches to one persistent cloud OpenCode server and conversation. It requires OpenCode 1 and is refused when OpenCode 2 is installed on the host (use ordinary terminal mode or a team member instead). Empty sessions work. Supported launch options are `--model`/`-m`, `--agent`, `--prompt`, and `--pure`; other native arguments use ordinary terminal mode. `--pure` remains opt-in and disables external provider plugins. A bare positional argument is not treated as a prompt because OpenCode normally interprets it as a project directory.
 
 A paired owner key is required. The native interface receives only a temporary loopback password; Infinite retains the paired device credential. `resume` rejoins the recorded conversation without creating one or replaying a prompt. A takeover invalidates the old interface's requests and closes its event stream. The cloud backend and observer continue after the laptop interface exits. The observer supplies the existing web/phone recording and terminal controls.
 
@@ -607,10 +613,13 @@ Without `light`, the host uses `teams.lineup.permissionReviewer`. The light
 tier can allow a request or refer it to the strong tier; it never rejects one.
 A strong turn runs on a profile from a model family other than the requester's,
 so the host is ready only with strong profiles from at least two families. A
-reviewer turn runs only through Claude Code or OpenCode, each launched with no
+reviewer turn runs only through Claude Code or OpenCode 1, each launched with no
 tools, no MCP servers, no hooks and no project settings, in an empty directory.
-Codex has no launch that the host can verify as tool-less, so a Codex profile
-is not counted.
+OpenCode 2 cannot serve as the reviewer because it has no equivalent of `--pure`
+and would load plugins from the agent account's OpenCode configuration; an
+OpenCode 2 reviewer turn fails as `unsupported` before launching any process
+other than the version probe. Codex has no launch that the host can verify as
+tool-less, so a Codex profile is not counted.
 
 `status` prints `Permission agent: ready` or `not ready` with each reason, and
 the latest replay result for the current policy and profiles. Any change to the

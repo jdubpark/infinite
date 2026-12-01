@@ -127,7 +127,11 @@ what happened.
 The host allows eight simultaneous worker probes across all progress readers.
 A child marked `not-sampled` has no new liveness reading on that page. Each
 retained mission rotates through its eligible children as probe slots become
-available. Polling other missions leaves its place in that rotation intact.
+available, and retained liveness values fill `not-sampled` slots when
+fingerprinting the snapshot (`packages/host/src/mission-progress.ts`) so
+rotating probes across more than eight children do not churn cursor sequence
+numbers on idle missions. Polling other missions leaves its place in that
+rotation intact.
 
 `infinite mission progress ID --after CURSOR --json` reads
 `GET /api/missions/:id/progress?cursor=CURSOR`. Save the returned `cursor`
@@ -701,13 +705,17 @@ and a collapsed Ended section, with a composer that targets a project.
   full-screen board with a composer at the bottom.
 - Mac: the sidebar lists projects. Home shows the board and a composer with a
   project picker. Selecting a project filters the board to it.
-- Phone: the first tab is the board with a composer and project picker. The
+- Phone: the first tab is the board with a composer, a project picker, and a
+  "Decisions" row showing the live waiting count (hidden on hosts without
+  `GET /api/decision-queue`) that opens the `/decisions` queue screen to answer
+  session prompts, team decisions, and mission decisions oldest first. The
   picker lists non-hidden projects by name, with a count of unfinished items and
   no paths, and offers a **Combine** control for each suggestion. Manage projects
   lists projects, suggestions, and a folded "Hidden" section. A project screen
   edits the name, hides or shows the project, sets each repository's primary,
   moves a checkout to its own project, and removes an owner project. Controllers
-  and viewers see these screens read-only.
+  and viewers see these screens read-only. In `MissionDetail`, a typed steer
+  draft stays in the composer until the host accepts `/missions/:id/steer`.
 
 A mission row opens a detail view: open decisions first, then subtasks with
 their repository and status. Each subtask opens the existing team detail.

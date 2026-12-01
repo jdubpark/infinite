@@ -1,0 +1,273 @@
+import { lstatSync, readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { unseal, writeSealed } from "./vault.js";
+import type { TeamMember, TeamPermissionDecision, TeamPermissionRecoveryOutcome, TeamPermissionRecoveryRequest, TeamPermissionRecoveryStep, TeamRun } from "./team-types.js";
+import { pruneMemberPromptSections } from "./team-prompts.js";
+import type { EntryIngestQueue } from "./team-entry-ingest.js";
+import type { TeamSaveTracker } from "./team-activity.js";
+import { LEGACY_READ_ONLY_ROLE_CHANGED_FILES_REASON, TeamError } from "./team-workspace.js";
+import { stopFenced } from "./team-command-fence.js";
+import { activeTeamRun, automaticRecoveryLimit, commitId, deliveredAtRevision, livePermissionRecoveryStatuses, terminalPermissionCoordinator, timestamp, type TeamKernel } from "./team-kernel.js";
+import type { TeamDiagnostics } from "./team-diagnostics.js";
+import { automaticOperationRecoveryCodes, interruptedOperationReason, recoverableOperationFailure, recoverableUnattributedResult } from "./team-recovery.js";
+import { agentQuestionReason, invalidNoChangeReason } from "./team-consumer.js";
+import { automaticRecoveryCodes, completedChecks } from "./team-operations.js";
+import { validVerificationRecovery } from "./team-lifecycle.js";
+import type { TeamRegister } from "./team-register.js";
+import type { TeamVerdicts } from "./team-verdicts.js";
+import type { PendingOperation, Stored, TeamServiceOptions } from "./teams.js";
+
+export const missingAgentReportReason = "An agent exited without a valid structured report. Its task is unresolved.";
+const wrongAgentReportReason = "An agent's report does not match its assigned role.";
+function roleAcceptsReport(role: TeamMember["role"], kind: NonNullable<TeamMember["report"]>["kind"]) {
+  const expected: Record<TeamMember["role"], string[]> = {
+    "permission-coordinator": ["permission-decision"], "project-manager": ["plan", "explore", "no-change"], scout: ["findings"],
+    implementer: ["result", "escalate"], integrator: ["result"], reviewer: ["review"], delivery: ["delivery", "delivery-repair", "delivery-reconciliation", "pull-request"], "intent-checker": ["intent-check"], evaluator: ["verdict"], judge: ["judgement"],
+  };
+  return kind === "question" || kind === "blocked" || expected[role].includes(kind);
+}
+export const verificationRecoveryReason = "A read-only verification command changed its workspace. Inspect the check evidence before resuming from the recorded integration commit.";
+function obsoletePermissionResult(stored: Stored, pending: PendingOperation) {
+  const { run } = stored;
+  if (run.status === "paused" || run.status === "cancelled" || stored.halt === "pause" || stored.halt === "cancel" || pending.kind !== "result" || pending.revision !== run.revision) return undefined;
+  const reported = run.members.filter(member => member.revision === pending.revision && member.report && roleAcceptsReport(member.role, member.report.kind));
+  const candidates = reported.filter(member => {
+    const report = member.report;
+    return member.role === "permission-coordinator" &&
+      (!pending.source || pending.source.memberId === member.memberId) && report?.kind === "permission-decision" &&
+      Boolean(run.permissionDecisions?.some(decision => decision.coordinatorMemberId === member.memberId &&
+        (decision.coordinatorSessionId === member.sessionId || decision.coordinatorSessionId === undefined) && decision.id === report.decisionId &&
+        decision.revision === member.revision && terminalPermissionCoordinator(run, member)));
+  });
+  return candidates.length === 1 && (pending.source || reported.length === 1) ? candidates[0] : undefined;
+}
+
+export type RestoreHost = Pick<TeamKernel, "records" | "save" | "event"> & {
+  readonly directory: string;
+  readonly key: Buffer;
+  readonly retiredRunIds: Set<string>;
+  readonly activity: Pick<TeamSaveTracker, "seed">;
+  readonly entryQueue: Pick<EntryIngestQueue, "add">;
+  readonly entryBacklog: Set<string>;
+  readonly options: TeamServiceOptions | undefined;
+  readonly diag: Pick<TeamDiagnostics, "warnUnexpected">;
+  readonly objectiveTests: Pick<TeamRegister, "restore">;
+  readonly verdicts: Pick<TeamVerdicts, "restore">;
+  recordPermissionRecoveryStep(stored: Stored, request: TeamPermissionRecoveryRequest, step: Omit<TeamPermissionRecoveryStep, "id" | "requestId" | "at" | "execution"> & { at?: string }): void;
+  finishPermissionRecovery(stored: Stored, request: TeamPermissionRecoveryRequest, status: TeamPermissionRecoveryOutcome["status"], cause: string, action: string, decision: string, consequence: string, decisionId?: string): void;
+  finishLinkedPermissionRecovery(stored: Stored, decision: TeamPermissionDecision, cause: string, action: string, outcome: string, consequence: string): void;
+  trackBlocked(stored: Stored): void;
+  admitBlockedDeliveryRecovery(stored: Stored): void;
+  flushOutbox(stored: Stored, afterGap?: boolean): boolean;
+  drainEntries(): void;
+};
+
+export class TeamRestore {
+  constructor(private readonly host: RestoreHost) {}
+  restore() {
+    const retiredPath = join(this.host.directory, "retired.sealed");
+    try {
+      const retired = unseal<unknown>(this.host.key, "team:retired", readFileSync(retiredPath, "utf8"));
+      if (!Array.isArray(retired) || retired.some(id => typeof id !== "string" || !/^[a-f0-9-]{36}$/i.test(id)))
+        throw new TeamError(409, "invalid-team-retired", "The team deletion history cannot be authenticated.");
+      for (const id of retired.slice(-2000)) this.host.retiredRunIds.add(id);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        if (error instanceof TeamError) throw error;
+        throw new TeamError(409, "invalid-team-retired", "The team deletion history cannot be authenticated.");
+      }
+    }
+    for (const file of readdirSync(this.host.directory).filter(name => /^[a-f0-9-]{36}\.sealed$/.test(name))) {
+      const id = file.slice(0, -7);
+      const stored = unseal<Stored>(this.host.key, `team:${id}`, readFileSync(join(this.host.directory, file), "utf8"));
+      if (stored.run.id !== id) throw new TeamError(409, "invalid-team-record", "A team record cannot be authenticated.");
+      pruneMemberPromptSections(stored, stored.run.members); this.host.records.set(id, stored); this.host.activity.seed(stored);
+      if (stored.run.blackboard?.tools === true) for (const member of stored.run.members) if (member.entryTools === true) this.host.entryQueue.add(stored.run.id, member.memberId);
+      if (this.host.options?.events && stored.ledgerStatus === undefined) stored.ledgerStatus = stored.run.status;
+      for (const request of stored.run.permissionRecovery?.requests ?? []) if (request.status === "expanding" &&
+          (request.expansion?.status === "intent" || request.expansion?.status === "uncertain")) {
+        request.expansion.status = "uncertain";
+        request.status = "interrupted";
+        const cause = "The host restarted with an unresolved display-expansion intent; the keystroke will not be replayed.";
+        this.host.recordPermissionRecoveryStep(stored, request, { cause, action: "expand-display", decision: "do-not-replay", consequence: "The prompt remains unanswered and requires fresh owner or coordinator inspection." });
+        this.host.finishPermissionRecovery(stored, request, "interrupted", cause, "expand-display", "do-not-replay", "The prompt remains unanswered; no provider command execution was observed.");
+        this.host.event(stored, cause);
+        this.host.save(stored);
+      }
+      if (stored.run.parallelismCeiling === undefined && !stored.run.missionId &&
+          !["cancelled", "ready-for-review", "merged", "no-change"].includes(stored.run.status)) {
+        const ceiling = stored.run.handoff ? 2 : 4;
+        const previous = stored.run.parallelism;
+        stored.run.parallelismCeiling = ceiling;
+        stored.run.parallelism = ceiling;
+        this.host.event(stored, `Legacy worker capacity was moved to agent management: ${previous} to ${ceiling} (capacity ceiling ${ceiling}).`);
+        this.host.save(stored);
+      }
+      if (!stored.pending && !stored.prepared && stored.run.members.length === 0 &&
+          !["cancelled", "merged", "no-change", "ready-for-review", "blocked"].includes(stored.run.status)) {
+        stored.run.status = "blocked"; stored.halt = "block";
+        stored.run.reason = "The host restarted before this team's workspace was prepared. Start a new team.";
+        this.host.event(stored, stored.run.reason);
+        this.host.save(stored); this.host.trackBlocked(stored);
+      }
+      if (stored.pending) {
+        stored.run.checks = stored.run.checks.map(check => check.status === "running" ? { ...check, status: "interrupted", finishedAt: timestamp() } : check);
+        const pending = stored.pending, run = stored.run;
+        const recoverableMarker = validVerificationRecovery(stored);
+        const legacyGuardFailure = run.reason === LEGACY_READ_ONLY_ROLE_CHANGED_FILES_REASON;
+        const legacyCompletedCheck = run.status === "blocked" && legacyGuardFailure && pending.kind === "check" &&
+          pending.revision === run.revision && Boolean(run.headCommit && commitId.test(run.headCommit)) && stored.checkHead !== run.headCommit &&
+          !stored.deliveryAttempt && !run.deliveryReceipt && !run.stopReason && completedChecks(stored, run.revision);
+        if (stored.run.status === "paused") {
+          stored.halt = "pause";
+          this.host.event(stored, "The host restarted with an unresolved operation from a paused team. The pause remains in effect and the intent will not be replayed.");
+        } else if (stored.run.status === "cancelled") {
+          stored.halt = "cancel";
+          this.host.event(stored, "The host restarted with an unresolved operation from a cancelled team. The intent remains retained and will not be replayed.");
+        } else if (stopFenced(stored)) {
+          run.status = "blocked";
+          stored.halt = "block";
+          this.host.event(stored, "The host restarted while a configured command it had stopped may still run. The run keeps its reason and its record of that operation's processes.");
+        } else if (obsoletePermissionResult(stored, pending)) {
+          stored.pending = undefined;
+          stored.halt = undefined;
+          run.status = "planning"; run.reason = undefined; run.blockCode = undefined;
+          this.host.event(stored, "A retained permission-review result was dispositioned because its one-shot decision is already terminal. Its report and unavailable session record remain in history; no permission answer or report was replayed.");
+          this.host.save(stored);
+        } else if (recoverableOperationFailure(stored, pending) || recoverableUnattributedResult(stored, pending)) {
+          const sourceMember = recoverableOperationFailure(stored, pending);
+          if (!pending.failure) pending.failure = {
+            code: run.blockCode && automaticOperationRecoveryCodes.has(run.blockCode) ? run.blockCode : "unattributed-result",
+            reason: run.reason ?? "The host restarted with a result intent that has no member provenance. All original reports and workspaces are retained for coordinator diagnosis.",
+            at: timestamp(),
+          };
+          pending.failure.code ??= run.blockCode && automaticOperationRecoveryCodes.has(run.blockCode) ? run.blockCode : "unattributed-result";
+          const source = { code: pending.failure.code, memberId: sourceMember?.memberId ?? "unattributed", revision: pending.revision,
+            ...(sourceMember?.report ? { reportKind: sourceMember.report.kind } : {}),
+            reason: pending.failure.reason, at: pending.failure.at };
+          const attempts = run.recovery?.attempts ?? 0;
+          const reserved = run.recovery?.status === "stopping" && run.recovery.source.revision === pending.revision &&
+            run.recovery.source.memberId === source.memberId && run.recovery.source.code === source.code;
+          if (reserved) {
+            run.status = "planning"; stored.halt = "block"; run.reason = run.recovery!.source.reason; run.blockCode = run.recovery!.source.code;
+            this.host.event(stored, "The persisted automatic recovery reservation was restored without consuming another attempt.");
+          } else if (attempts < automaticRecoveryLimit) {
+            run.recovery = { attempts: attempts + 1, status: "stopping", source };
+            run.status = "planning"; stored.halt = "block"; run.reason = source.reason; run.blockCode = source.code;
+            this.host.event(stored, "The project manager will diagnose the retained result intent after write-capable members are confirmed stopped.");
+          } else {
+            run.recovery = { attempts, status: "exhausted", source };
+            run.status = "blocked"; stored.halt = "block"; run.reason = interruptedOperationReason; run.blockCode = source.code;
+          }
+          this.host.save(stored);
+        } else if (recoverableMarker || legacyCompletedCheck) {
+          if (!recoverableMarker) stored.verificationRecovery = {
+            pendingId: pending.id, pendingKind: "check", revision: pending.revision, headCommit: run.headCommit!, failure: "legacy-completed-check",
+          };
+          run.status = "blocked"; stored.halt = "block";
+          run.reason ??= verificationRecoveryReason;
+          this.host.event(stored, "The host restarted with a completed verification operation. Its rejected evidence and original integration workspace were preserved for review.");
+        } else {
+          stored.run.status = "blocked"; stored.halt = "block";
+          stored.run.reason = interruptedOperationReason;
+          stored.run.blockCode = undefined;
+          delete stored.verificationRecovery;
+          this.host.event(stored, stored.run.reason);
+        }
+        this.host.save(stored); this.host.trackBlocked(stored);
+      }
+      if (!stored.answersMarked) {
+        const uncertain = (stored.run.permissionDecisions ?? []).filter(decision => decision.status === "uncertain").map(decision => decision.id);
+        stored.answersMarked = true;
+        if (uncertain.length) {
+          stored.unfencedAnswers = [...new Set([...(stored.unfencedAnswers ?? []), ...uncertain])];
+          this.host.save(stored);
+        }
+      }
+      for (const decision of stored.run.permissionDecisions ?? []) if (decision.status === "answering") {
+        decision.status = "uncertain";
+        stored.unfencedAnswers = [...new Set([...(stored.unfencedAnswers ?? []), decision.id])];
+        decision.reason = "The host restarted while an answer was in flight. Inspect the target session before taking any further action.";
+        this.host.finishLinkedPermissionRecovery(stored, decision, decision.reason, "restore-after-restart", "answer-state-uncertain",
+          "The target session must be inspected before any further action.");
+        this.host.event(stored, decision.reason);
+        this.host.save(stored);
+      }
+      for (const decision of stored.run.permissionDecisions ?? []) if (["pending", "reviewing", "approved"].includes(decision.status) &&
+          (stored.pending || decision.recoveryRequestId && stored.run.permissionRecovery?.requests.some(request => request.id === decision.recoveryRequestId))) {
+        decision.status = "stale";
+        decision.reason = "The host restarted during a team operation. Review this request with the user.";
+        this.host.finishLinkedPermissionRecovery(stored, decision, decision.reason, "restore-after-restart", "do-not-replay",
+          "No permission answer was sent; execution is unknown.");
+        this.host.save(stored);
+      }
+      for (const request of stored.run.permissionRecovery?.requests ?? []) if (livePermissionRecoveryStatuses.has(request.status)) {
+        const cause = "The host restarted during permission recovery; the retained operation will not be replayed.";
+        this.host.recordPermissionRecoveryStep(stored, request, { cause, action: "restore-after-restart", decision: "do-not-replay", consequence: "The provider request remains unanswered and requires fresh owner review." });
+        this.host.finishPermissionRecovery(stored, request, "interrupted", cause, "restore-after-restart", "do-not-replay", "No permission answer was sent; execution is unknown.", request.latestDecisionId);
+        this.host.save(stored);
+      }
+      for (const decision of stored.run.permissionDecisions ?? []) if (!decision.authorityHash && ["pending", "reviewing", "approved"].includes(decision.status)) {
+        decision.status = "stale";
+        decision.reason = "Recorded before owner authority was pinned; the request is reviewed again under the current owner direction.";
+        this.host.save(stored);
+      }
+      this.recoverLegacyBlocked(stored);
+      this.host.admitBlockedDeliveryRecovery(stored);
+    }
+    if (this.host.options?.events) for (const stored of this.host.records.values()) if (stored.outbox?.length) this.host.flushOutbox(stored);
+    if (this.host.options?.entries) {
+      for (const stored of this.host.records.values()) if (activeTeamRun(stored.run.status)) this.host.entryBacklog.add(stored.run.id);
+      for (const stored of this.host.records.values()) this.host.entryBacklog.add(stored.run.id);
+      this.host.drainEntries();
+    }
+    this.host.objectiveTests.restore(this.host.records.values()); this.host.verdicts.restore(this.host.records.values());
+  }
+  recoverLegacyBlocked(stored: Stored) {
+    const run = stored.run, code = run.blockCode;
+    if (run.status !== "blocked" || stored.run.recovery || !stored.prepared || stored.pending || stored.deliveryAttempt ||
+        run.deliveryReceipt || deliveredAtRevision(run) || run.goal || run.missionId || run.handoff || run.stopReason || run.permissionsRevokedAt ||
+        run.linearTracking && run.linear?.status !== "synced" ||
+        (run.permissionDecisions ?? []).some(decision => ["pending", "reviewing", "approved", "answering", "escalated", "uncertain"].includes(decision.status)) ||
+        !code || !automaticRecoveryCodes.has(code)) return;
+    if (code === "invalid-no-change" && (run.headCommit !== run.baseCommit || run.tasks.some(task => task.status === "integrated"))) return;
+    const candidates = run.members.filter(member => member.revision === run.revision && member.status === "stopped" &&
+      member.role !== "delivery" && member.role !== "permission-coordinator" && (
+        code === "agent-blocked" ? member.report?.kind === "blocked" && member.report.summary === run.reason :
+          code === "agent-question" ? member.report?.kind === "question" && agentQuestionReason(member.role, member.report) === run.reason :
+            code === "missing-agent-report" ? member.report === undefined && run.reason === missingAgentReportReason :
+              code === "invalid-no-change" ? member.role === "project-manager" && member.report?.kind === "no-change" && run.reason === invalidNoChangeReason :
+                code === "wrong-agent-report" ? Boolean(member.report && !roleAcceptsReport(member.role, member.report.kind)) && run.reason === wrongAgentReportReason : false));
+    if (candidates.length !== 1) return;
+    const source = candidates[0]!;
+    const reason = run.reason ?? "The recorded agent report requires a corrected plan.";
+    run.recovery = { attempts: 1, status: "stopping", source: { code, memberId: source.memberId, revision: source.revision,
+      ...(source.report ? { reportKind: source.report.kind } : {}), reason, at: timestamp() } };
+    run.status = "planning"; stored.halt = "block";
+    this.host.event(stored, `The project manager will diagnose the retained ${code} report from ${source.title} after confirming all members stopped.`);
+    this.host.save(stored);
+  }
+  hasRecordFile(id: string) {
+    if (!/^[a-f0-9-]{36}$/.test(id)) return false;
+    try {
+      lstatSync(join(this.host.directory, `${id}.sealed`));
+      return true;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") return false;
+      throw error;
+    }
+  }
+  sealedRun(id: string): TeamRun | undefined {
+    try { return unseal<Stored>(this.host.key, `team:${id}`, readFileSync(join(this.host.directory, `${id}.sealed`), "utf8")).run; }
+    catch (error) { if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") this.host.diag.warnUnexpected("sealed-run", error); return undefined; }
+  }
+  persistRetiredRunId(id: string) {
+    const ids = [...this.host.retiredRunIds].filter(item => item !== id);
+    ids.push(id);
+    if (ids.length > 2000) ids.splice(0, ids.length - 2000);
+    writeSealed(join(this.host.directory, "retired.sealed"), this.host.key, "team:retired", ids);
+    this.host.retiredRunIds.clear();
+    for (const item of ids) this.host.retiredRunIds.add(item);
+  }
+}

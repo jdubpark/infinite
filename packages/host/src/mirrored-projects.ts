@@ -4,12 +4,37 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { ProjectSyncError } from "./project-sync.js";
 import { chmodDirectoryNoFollow } from "./team-workspace.js";
-import { unseal, writeSealed } from "./vault.js";
+import { unsealWith, writeSealed } from "./vault.js";
 import type { Config, Project } from "./types.js";
 
 const inside = (root: string, path: string) => path === root || path.startsWith(root.endsWith(sep) ? root : root + sep);
 const invalid = () => new ProjectSyncError("Choose a project below the home directory, or select a configured project with --project ID.", "invalid-manifest", 400);
 type Entry = { path: string; id: string; forgotten?: true };
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+function parseMirroredProjects(raw: unknown): Entry[] {
+  if (Array.isArray(raw)) {
+    return raw.map((path): Entry => {
+      if (typeof path !== "string") throw invalid();
+      return { path, id: `folder-${createHash("sha256").update(path).digest("hex").slice(0, 32)}` };
+    });
+  }
+  if (isRecord(raw) && raw.version === 2 && Array.isArray(raw.entries)) {
+    return raw.entries.map((entry): Entry => {
+      if (
+        !isRecord(entry)
+        || typeof entry.path !== "string"
+        || typeof entry.id !== "string"
+        || (entry.forgotten !== undefined && entry.forgotten !== true)
+      ) {
+        throw invalid();
+      }
+      return { path: entry.path, id: entry.id, ...(entry.forgotten ? { forgotten: true as const } : {}) };
+    });
+  }
+  throw invalid();
+}
 const slug = (value: string) => value.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60).replace(/-+$/g, "") || "project";
 
 export function homeRelativePath(path: string): boolean {
@@ -29,16 +54,7 @@ export class MirroredProjects {
   constructor(private readonly config: Config, private readonly key: Buffer) {
     this.file = join(config.stateDir, "mirrored-projects.sealed");
     if (!existsSync(this.file)) this.entries = [];
-    else {
-      const stored = unseal<unknown>(key, "mirrored-projects", readFileSync(this.file, "utf8"));
-      if (Array.isArray(stored)) this.entries = stored.map(path => {
-        if (typeof path !== "string") throw invalid();
-        return { path, id: `folder-${createHash("sha256").update(path).digest("hex").slice(0, 32)}` };
-      });
-      else if (stored && typeof stored === "object" && (stored as { version?: unknown }).version === 2 && Array.isArray((stored as { entries?: unknown }).entries))
-        this.entries = (stored as { entries: Entry[] }).entries.map(entry => ({ path: entry.path, id: entry.id, ...(entry.forgotten ? { forgotten: true as const } : {}) }));
-      else throw invalid();
-    }
+    else this.entries = unsealWith(key, "mirrored-projects", readFileSync(this.file, "utf8"), parseMirroredProjects);
     for (const entry of this.entries) if (!entry.forgotten) this.register(entry.path, entry.id);
   }
 

@@ -30,10 +30,27 @@ const post: ChannelPost = (url, token, body, timeoutMs) => new Promise((resolve,
     method: "POST",
     headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body), Authorization: `Bearer ${token}` },
   }, response => {
-    let text = "";
-    response.setEncoding("utf8");
-    response.on("data", (chunk: string) => { text += chunk; if (text.length > MAX_BODY) request.destroy(new Error("oversized")); });
-    response.on("end", () => resolve({ status: response.statusCode ?? 0, text }));
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    let oversized = false;
+    response.on("data", (rawChunk: Buffer | string) => {
+      if (oversized) return;
+      const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk, "utf8");
+      bytes += chunk.length;
+      if (bytes > MAX_BODY) {
+        oversized = true;
+        chunks.length = 0;
+        request.destroy(new Error("oversized"));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    response.on("end", () => {
+      if (oversized) return;
+      const text = chunks.length === 0 ? "" : chunks.length === 1 ? chunks[0].toString("utf8") : Buffer.concat(chunks, bytes).toString("utf8");
+      chunks.length = 0;
+      resolve({ status: response.statusCode ?? 0, text });
+    });
     response.on("error", reject);
   });
   request.setTimeout(timeoutMs, () => request.destroy(new Error("timeout")));
@@ -69,12 +86,15 @@ if (/permission-hook\.(?:ts|js)$/.test(entry)) {
   const main = async (): Promise<ChannelAnswer> => {
     const url = process.env.INFINITE_HOOK_URL, token = process.env.INFINITE_HOOK_TOKEN, run = process.argv[3];
     if (!url || !token) return { decision: "deny", reason: UNAVAILABLE };
-    let body = "";
-    process.stdin.setEncoding("utf8");
-    for await (const chunk of process.stdin) {
-      body += chunk;
-      if (body.length > MAX_BODY) return { decision: "deny", reason: UNAVAILABLE };
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    for await (const rawChunk of process.stdin) {
+      const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(String(rawChunk), "utf8");
+      bytes += chunk.length;
+      if (bytes > MAX_BODY) return { decision: "deny", reason: UNAVAILABLE };
+      chunks.push(chunk);
     }
+    const body = chunks.length === 0 ? "" : chunks.length === 1 ? chunks[0].toString("utf8") : Buffer.concat(chunks, bytes).toString("utf8");
     return ask(route, body, { url, token, run });
   };
   main().catch((): ChannelAnswer => ({ decision: "deny", reason: UNAVAILABLE })).then(answer => { clearTimeout(deadline); finish(answer); });

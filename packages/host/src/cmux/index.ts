@@ -7,7 +7,7 @@ import { basename, isAbsolute, join, relative } from "node:path";
 import { applyLifecycle, initialAttention, type Attention, type Prompt } from "@infinite/attention";
 import { projectCwd, type CreateSession } from "../manager.js";
 import type { Config, ControlActor, ControlLease, Event, InputControl, Receipt, Session, WorkerRequest, WorkerState } from "../types.js";
-import { Journal, unseal, writeSealed } from "../vault.js";
+import { Journal, unsealWith, writeSealed } from "../vault.js";
 import { readIndexedEvents, SignalIndex } from "../signal-index.js";
 import { CmuxClient, CmuxError, array, string, type Json, type Surface } from "./client.js";
 import { foregroundAgent, LAUNCH_ENV, processAlive, readHooks, type CmuxProvider, type HookSession } from "./discovery.js";
@@ -52,6 +52,17 @@ const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
 const cleanTitle = (value: string) => value.replace(/^[^\p{L}\p{N}]+\s+/u, "").trim().slice(0, 160);
 const now = () => new Date().toISOString();
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function parseStoredCmux(raw: unknown): Stored {
+  if (!isRecord(raw) || !isRecord(raw.session) || typeof raw.session.id !== "string") {
+    throw new Error("Invalid cmux record");
+  }
+  return raw as unknown as Stored;
+}
+
 export class CmuxSessions {
   private readonly client: CmuxClient;
   private readonly projectContexts: ProjectContexts;
@@ -76,7 +87,7 @@ export class CmuxSessions {
     mkdirSync(this.directory, { recursive: true, mode: 0o700 });
     for (const id of readdirSync(this.directory).filter((value) => UUID.test(value)).sort(compareCodeUnits)) {
       try {
-        const stored = unseal<Stored>(key, `cmux:${id}:meta`, readFileSync(join(this.directory, id, "meta.sealed"), "utf8"));
+        const stored = unsealWith(key, `cmux:${id}:meta`, readFileSync(join(this.directory, id, "meta.sealed"), "utf8"), parseStoredCmux);
         if (stored.session.id !== id) continue;
         this.records.set(id, stored);
         try { this.openJournal(id); }

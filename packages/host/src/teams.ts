@@ -11,13 +11,12 @@ import type { HostProcesses, ProcessWitness } from "./process-census.js";
 import { leftoverView, notedLeftover, type StoredLeftover } from "./team-leftover.js";
 import { writeSealed, unseal } from "./vault.js";
 import { accountSettingPrompt, type AttentionState, type Prompt } from "@infinite/attention";
-import { activeStageForRole, clearStopRefusedReason, evaluateStallRecovery, hasActiveControl, MEMBER_STALL_REASON, STOP_REFUSED_REASON, StopRefusalBackoff, syncObservedMemberState, type LivePromptRef } from "./stall-recovery.js";
+import { clearStopRefusedReason, evaluateStallRecovery, MEMBER_STALL_REASON, StopRefusalBackoff, type LivePromptRef } from "./stall-recovery.js";
 import { describeTeamWaitReasons, PERMISSION_AGENT_REASON, PERMISSION_REVIEW_REASON, PROVIDER_INPUT_REASON } from "./team-wait-reasons.js";
 import type { AutonomyMode } from "./autonomy.js";
-import { buildTeamPendingOperation, type CreateTeam, type TeamContinue, type TeamGoalContext, type TeamLineup, type TeamMember, type TeamMemberRetire, type TeamParallelism, type TeamPermissionDecision, type TeamProcessesEnded, type TeamPermissionRecoveryView, type TeamRun, type TeamTask, type TeamView, type TeamVerificationReconcile, type TeamDeliveryReconcile, memberLimit, decisionAnswerLabel, type SteeringSource } from "./team-types.js";
-import { appendBuiltPrompt, builtPromptForMember, pruneMemberPromptSections, pullRequestBranch, setStoredMemberPrompt, storedWithPrunedPromptSections, teamPromptSpec, type BuiltPrompt, type StoredMemberPromptSections } from "./team-prompts.js";
+import { buildTeamPendingOperation, type CreateTeam, type TeamContinue, type TeamGoalContext, type TeamLineup, type TeamMember, type TeamMemberRetire, type TeamParallelism, type TeamProcessesEnded, type TeamPermissionRecoveryView, type TeamRun, type TeamTask, type TeamView, type TeamVerificationReconcile, type TeamDeliveryReconcile, memberLimit, type SteeringSource } from "./team-types.js";
+import { pruneMemberPromptSections, storedWithPrunedPromptSections, type StoredMemberPromptSections } from "./team-prompts.js";
 import { reviewedObservationsOf } from "./check-observations.js";
-import { resumeFailed } from "./native-continuation.js";
 import { combineCoverage, type UsageService } from "./usage-service.js";
 import { type EvidenceStore, eventProblem } from "./evidence/store.js";
 import { applyFuseReason } from "./fuse/rules.js";
@@ -40,18 +39,16 @@ import type { LinearService } from "./linear.js";
 import type { Readings } from "./readings.js";
 import type { ProjectSourceService } from "./project-source.js";
 import type { RepositoryGraphs } from "./repository-graphs.js";
-import { LEGACY_READ_ONLY_ROLE_CHANGED_FILES_REASON, TeamError, assertMemberReadOnly, assertTeamPath, ensureDefaultTeamRoot, ensureHostDirectory, type CommandResult, teamCommand, teamGitArgs } from "./team-workspace.js";
+import { LEGACY_READ_ONLY_ROLE_CHANGED_FILES_REASON, TeamError, assertTeamPath, ensureDefaultTeamRoot, ensureHostDirectory, type CommandResult, teamCommand, teamGitArgs } from "./team-workspace.js";
 import { CommandFence, commandStopReasons, stopFenceLifted, stopFenced, type OwnerStatement } from "./team-command-fence.js";
-import { HOST_LOAD_REASON_PREFIX } from "./host-load.js";
-import { permissionEvidenceHash } from "./team-permissions.js";
 import type { VolumeUsage } from "./storage.js";
 import type { PermissionAgentServices } from "./permission-agent-types.js";
-import { activeMember, activeTeamRun, answerFeedback, assignment, automaticRecoveryLimit, boundedRecoveryText, commitId, coordinatorPermissionPrompt, deliveredAtRevision, digest, livePermissionRecoveryStatuses, permissionCoordinatorDecision, permissionRequestCount, terminalPermissionCoordinator, timestamp } from "./team-kernel.js";
+import { activeMember, activeTeamRun, assignment, automaticRecoveryLimit, boundedRecoveryText, commitId, coordinatorPermissionPrompt, deliveredAtRevision, digest, livePermissionRecoveryStatuses, permissionRequestCount, terminalPermissionCoordinator, timestamp } from "./team-kernel.js";
 import type { PermissionHost } from "./team-permission-agent.js";
 import { TeamPermissionReview } from "./team-permission-review.js";
 import { teamRetentionState, TeamRetention, type RetentionHost } from "./team-retention.js";
 import { TeamPublisher, type PublisherHost } from "./team-publisher.js";
-import { expireQueuedPermissionReview, isBenignFenceError, isBenignOutboxError, isBenignStopError, TeamDiagnostics, TrackedTaskSet, type TeamDiagnosticsSnapshot } from "./team-diagnostics.js";
+import { isBenignOutboxError, TeamDiagnostics, TrackedTaskSet, type TeamDiagnosticsSnapshot } from "./team-diagnostics.js";
 import { TeamReviewFeedback, type ReviewFeedbackHost } from "./team-review-feedback.js";
 import type { ReviewIntake } from "./review-feedback.js";
 import { TeamRecovery, automaticOperationRecoveryCodes, interruptedOperationReason, recoverableOperationFailure, recoverableUnattributedResult, type RecoveryHost } from "./team-recovery.js";
@@ -61,6 +58,7 @@ import { TeamMutations, heldWaiting, runtimeUnavailableReason, type MutationsHos
 import { TeamLauncher, clock, holdsWorkerSlot, type LauncherHost } from "./team-launcher.js";
 import { TeamOperations, automaticRecoveryCodes, completedChecks, type OperationRecorder, type OperationsHost } from "./team-operations.js";
 import { TeamLifecycle, receiptDigest, validVerificationRecovery, type LifecycleHost } from "./team-lifecycle.js";
+import { TeamStepper, type StepperHost } from "./team-stepper.js";
 export { checkTimeoutReason };
 export { repeatedCheckFailureReason } from "./team-consumer.js";
 import { runObjectiveView, type ObjectiveUnavailable } from "./objective-runs.js";
@@ -143,7 +141,7 @@ export type Stored = {
 export const providerInputReason = PROVIDER_INPUT_REASON;
 const permissionReviewReason = PERMISSION_REVIEW_REASON;
 const permissionAgentReason = PERMISSION_AGENT_REASON;
-const memberStateReasons: ReadonlySet<string> = new Set([runtimeUnavailableReason, permissionReviewReason, permissionAgentReason, providerInputReason]);
+export const memberStateReasons: ReadonlySet<string> = new Set([runtimeUnavailableReason, permissionReviewReason, permissionAgentReason, providerInputReason]);
 export const memberTimeLimitReason = "An agent exceeded its one-hour runtime limit. Its workspace was preserved.";
 export const memberStallReason = MEMBER_STALL_REASON;
 export const commandLeftoverEvent = "A configured command exited while a process it started still held its output. The host judged the command by its exit code and neither waited for that process nor stopped it. It keeps this run's directories until a process census finds none of that command's processes.";
@@ -229,6 +227,7 @@ export class TeamService {
   private readonly launcher = new TeamLauncher(this.launcherHost());
   private readonly operations = new TeamOperations(this.operationsHost());
   private readonly lifecycle = new TeamLifecycle(this.lifecycleHost());
+  private readonly stepper = new TeamStepper(this.stepperHost());
   private readonly permissions = new TeamPermissionReview(this.permissionHost());
   private readonly reviewFeedback = new TeamReviewFeedback((service => ({ get records() { return service.records; }, get config() { return service.config; },
     get key() { return service.key; }, get directory() { return service.directory; }, save: stored => service.save(stored), event: (stored, text) => service.event(stored, text),
@@ -1193,376 +1192,54 @@ export class TeamService {
     if (state.status !== "exited") return undefined;
     member.status = "stopped"; return state;
   }
-  private expirePermissionDecision(stored: Stored, decision: TeamPermissionDecision, expired: ReturnType<typeof expireQueuedPermissionReview>) {
-    if (!expired.decisionChanged) return false;
-    if (decision.purpose === "diagnose" && expired.recovery) return this.queuePermissionRecoveryPm(stored, expired.recovery, decision.reason!, decision.id);
-    this.finishLinkedPermissionRecovery(stored, decision, decision.reason!, "coordinator-timeout", "review-expired", "No provider answer was sent; the request remains with the owner."); return false;
+  private stepperHost(): StepperHost {
+    const service = this;
+    return {
+      get records() { return service.records; }, get manager() { return service.manager; },
+      get config() { return service.config; }, get closed() { return service.closed; },
+      save: stored => service.save(stored), event: (stored, text) => service.event(stored, text),
+      assertRunPath: (stored, path, create) => service.assertRunPath(stored, path, create),
+      assertBudget: (run, addingMember) => service.assertBudget(run, addingMember),
+      block: (stored, error, sourceMember) => service.block(stored, error, sourceMember),
+      get diag() { return service.diag; }, get limits() { return service.limits; },
+      get linear() { return service.linear; }, get replays() { return service.replays; },
+      get intentChecks() { return service.intentChecks; }, get verdicts() { return service.verdicts; },
+      get reviewFeedback() { return service.reviewFeedback; }, get stopBackoff() { return service.stopBackoff; },
+      get agentSwitched() { return service.agentSwitched; },
+      retire: stored => service.retire(stored),
+      startPublication: stored => service.startPublication(stored),
+      currentDate: () => service.currentDate(),
+      hasLaunch: member => service.hasLaunch(member),
+      stopped: member => service.stopped(member),
+      readMemberJournal: (stored, member, exited, singlePage) => service.readMemberJournal(stored, member, exited, singlePage),
+      memberStopped: (stored, member, reason, detail) => service.memberStopped(stored, member, reason, detail),
+      startAutomaticRecovery: (stored, trackingReady) => service.startAutomaticRecovery(stored, trackingReady),
+      promptHolder: (run, sessionId, promptId) => service.promptHolder(run, sessionId, promptId),
+      launch: (stored, member) => service.launch(stored, member),
+      switchLimitedMember: (stored, member, limit) => service.switchLimitedMember(stored, member, limit),
+      detectStall: (stored, member, attentionState, journalDrained, exited, activePrompt, controlHeld, stopBackoffActive) => service.detectStall(stored, member, attentionState, journalDrained, exited, activePrompt, controlHeld, stopBackoffActive),
+      queuePermissionRecoveryPm: (stored, request, cause, decisionId) => service.queuePermissionRecoveryPm(stored, request, cause, decisionId),
+      finishLinkedPermissionRecovery: (stored, decision, cause, action, outcome, consequence) => service.finishLinkedPermissionRecovery(stored, decision, cause, action, outcome, consequence),
+      advanceExpandedPermissionPrompt: (stored, request, target, prompt) => service.advanceExpandedPermissionPrompt(stored, request, target, prompt),
+      agentEligible: stored => service.agentEligible(stored),
+      retireCoordinatorReviews: stored => service.retireCoordinatorReviews(stored),
+      agentServes: stored => service.agentServes(stored),
+      handOffPermission: (stored, member, state) => service.handOffPermission(stored, member, state),
+      agentBusy: runId => service.agentBusy(runId),
+      maybeStartPermissionReview: (stored, member, observedState) => service.maybeStartPermissionReview(stored, member, observedState),
+      consume: (stored, member) => service.consume(stored, member),
+      newMember: (run, role, cwd, baseCommit, taskId, promptInput, pinnedProfile) => service.newMember(run, role, cwd, baseCommit, taskId, promptInput, pinnedProfile),
+      linkReplacement: (stored, next, previous, cause) => service.linkReplacement(stored, next, previous, cause),
+      prepareMember: (stored, role, task, feedback, onPrepared) => service.prepareMember(stored, role, task, feedback, onPrepared),
+      holdForHostLoad: (stored, reason) => service.holdForHostLoad(stored, reason),
+      check: stored => service.check(stored),
+      assertDelivery: stored => service.assertDelivery(stored),
+      holdAutomaticMerge: (stored, queued) => service.holdAutomaticMerge(stored, queued),
+      stopObsoletePermissionCoordinators: stored => service.stopObsoletePermissionCoordinators(stored),
+    };
   }
-  private async stopObsoletePermissionCoordinators(stored: Stored) {
-    const run = stored.run;
-    for (const member of run.members.filter(item => item.role === "permission-coordinator" &&
-      (activeMember(item) || item.status === "waiting"))) {
-      if (member.status === "unavailable" && terminalPermissionCoordinator(run, member)) continue;
-      const terminal = member.revision !== run.revision || run.permissionsRevokedAt !== undefined ||
-        !run.permissions || ["paused", "cancelled", "blocked", "ready-for-review", "merged", "no-change"].includes(run.status);
-      if (member.status === "waiting") {
-        if (terminal) { member.status = "stopped"; member.report = undefined; this.save(stored); }
-        continue;
-      }
-      const decision = permissionCoordinatorDecision(run, member);
-      const target = decision && run.members.find(item => item.memberId === decision.targetMemberId && item.sessionId === decision.targetSessionId);
-      const recovery = decision?.recoveryRequestId
-        ? run.permissionRecovery?.requests.find(request => request.id === decision.recoveryRequestId)
-        : undefined;
-      let continuedAfterExpansion = false;
-      const awaitingExpandedPrompt = Boolean(recovery?.expansion && ["expanded", "uncertain"].includes(recovery.expansion.status) &&
-        recovery.expansion.observedPromptId === undefined && livePermissionRecoveryStatuses.has(recovery.status));
-      let obsolete = terminal || !decision || decision.status !== "reviewing" || !target || !activeMember(target), promptClosed = !target || !activeMember(target);
-      if (!obsolete && decision && target) {
-        try {
-          const state = await this.manager.state(target.sessionId, true), prompt = state.attention.prompt;
-          obsolete = state.status !== "running" || state.attention.state !== "needs-you" || !prompt ||
-            prompt.id !== decision.promptId || prompt.hash !== decision.promptHash ||
-            permissionEvidenceHash(prompt) !== decision.evidenceHash;
-          promptClosed = obsolete && (state.status === "running" || state.status === "exited");
-          if (obsolete && state.status === "running" && state.attention.state === "needs-you" &&
-              (!state.control || state.control.expiresAt <= Date.now()) && prompt && recovery)
-            continuedAfterExpansion = this.advanceExpandedPermissionPrompt(stored, recovery, target, prompt);
-        } catch (error) { if (!isBenignFenceError(error, this.closed)) this.diag.warnUnexpected("permission-target-state", error); obsolete = true; }
-      }
-      if (!obsolete) continue;
-      const decisionChanged = decision?.status === "reviewing";
-      if (decision && decisionChanged) {
-        decision.status = "escalated"; if (promptClosed) decision.promptClosedAt ??= timestamp();
-        decision.reason = "The target request or team stage changed while the read-only permission review was running.";
-        if (!continuedAfterExpansion && !awaitingExpandedPrompt) this.finishLinkedPermissionRecovery(stored, decision, decision.reason, "target-prompt-changed", "stop-stale-review",
-          "No provider answer was sent; the current prompt requires a fresh review or owner attention.");
-        else if (recovery) {
-          recovery.latestDecisionId = undefined;
-          if (!continuedAfterExpansion) recovery.status = "expanding";
-        }
-      }
-      if (member.status === "queued" && !this.hasLaunch(member)) {
-        member.status = terminal ? "stopped" : "waiting";
-        member.report = undefined;
-        this.event(stored, terminal
-          ? "The queued permission reviewer was stopped because the run authority or revision changed."
-          : "The obsolete queued permission review turn was cleared; the request remains with the user.");
-        this.save(stored);
-        continue;
-      }
-      const wasUnavailable = member.status === "unavailable";
-      let stopConfirmed = false;
-      try { stopConfirmed = Boolean(await this.stopped(member)); }
-      catch (error) { if (!isBenignStopError(error, this.closed)) this.diag.warnUnexpected("stop-permission-coordinator", error); }
-      if (!stopConfirmed) {
-        member.status = "unavailable";
-        if (!wasUnavailable) {
-          this.event(stored, "The obsolete permission coordinator could not be confirmed stopped and remains unavailable for inspection.");
-        }
-        if (decisionChanged || !wasUnavailable) this.save(stored);
-        continue;
-      }
-      member.status = terminal ? "stopped" : "waiting";
-      member.report = undefined;
-      this.event(stored, terminal
-        ? "The permission reviewer was stopped because the run authority or revision changed."
-        : "The obsolete permission review turn was confirmed stopped; the request remains with the user.");
-      this.save(stored);
-    }
-  }
-  private async step(stored: Stored) {
-    const run = stored.run;
-    await this.retire(stored);
-    if (!this.records.has(run.id)) return;
-    this.startPublication(stored);
-    try {
-      const tracking = this.linear?.updateTeam(run, run.linearTracking === true) ?? run.linear;
-      if (JSON.stringify(run.linear) !== JSON.stringify(tracking)) { run.linear = tracking; this.save(stored); }
-      if (tracking?.status === "blocked" && !stored.halt && !["cancelled", "blocked", "ready-for-review", "merged", "no-change"].includes(run.status)) {
-        this.block(stored, new TeamError(409, "linear-issue-changed", tracking.reason ?? "The Linear issue no longer permits this work. Review its requirements before starting another team."));
-      }
-      const trackingReady = !tracking || tracking.status === "synced";
-      const budget = run.goal ?? run.handoff;
-      if (!stored.halt && budget?.extendMinutes && budget.ceilingAt && Date.now() >= Date.parse(budget.deadlineAt) && Date.now() < Date.parse(budget.ceilingAt)) {
-        for (const member of run.members.filter(item => item.revision === run.revision && item.status === "running" && !item.report)) {
-          const state = await this.manager.state(member.sessionId);
-          if (state.status !== "running") member.status = "unavailable";
-          syncObservedMemberState(run, member, state, timestamp());
-        }
-        this.save(stored);
-      }
-      if (!stored.halt && !["paused", "cancelled", "blocked", "ready-for-review", "merged", "no-change"].includes(run.status)) this.assertBudget(run);
-      if (stored.halt) {
-        let all = true;
-        const drainRevision = stored.halt === "block" && run.recovery?.status === "stopping" ? run.recovery.source.revision
-          : stored.halt === "steer" && run.recovery ? run.revision - 1 : undefined;
-        const membersToStop = run.members.filter(member => (activeMember(member) ||
-          member.role === "permission-coordinator" && member.status === "waiting" ||
-          drainRevision !== undefined && member.revision === drainRevision) &&
-          !(drainRevision !== undefined && member.revision === drainRevision && member.status !== "waiting" && terminalPermissionCoordinator(run, member)));
-        const halt = stored.halt;
-        for (const member of membersToStop) {
-          const statusBefore = member.status;
-          try {
-            if (member.role === "permission-coordinator" && member.status === "waiting") {
-              member.status = "stopped"; member.report = undefined; continue;
-            }
-            if (drainRevision === undefined || member.revision !== drainRevision) {
-              if (member.status === "queued" && !this.hasLaunch(member)) member.status = "stopped";
-              else if (!await this.stopped(member)) {
-                if (member.role === "permission-coordinator") member.status = "unavailable";
-                all = false;
-              }
-              continue;
-            }
-            if (!member.startedAt && !member.report && !this.hasLaunch(member)) { member.status = "stopped"; continue; }
-            let stopped = member.status === "stopped" ? await this.manager.state(member.sessionId) : undefined;
-            if (stopped?.status !== "exited") stopped = await this.stopped(member);
-            if (!stopped) {
-              if (member.role === "permission-coordinator") member.status = "unavailable";
-              all = false; continue;
-            }
-            const { page } = this.readMemberJournal(stored, member, false, true);
-            member.status = "stopped";
-            if (page.more || member.cursor < stopped.seq) all = false;
-          } catch { all = false; member.status = "unavailable"; }
-          finally {
-            if (statusBefore !== "stopped" && member.status === "stopped")
-              this.memberStopped(stored, member, halt === "block" ? "host" : "owner", halt);
-          }
-        }
-        const safePendingRecovery = Boolean(run.recovery?.status === "stopping" && stored.pending &&
-          (recoverableOperationFailure(stored, stored.pending) || recoverableUnattributedResult(stored, stored.pending)));
-        if (all && (!stored.pending || safePendingRecovery || stopFenced(stored) || run.status === "blocked" || run.status === "cancelled")) { stored.halt = undefined; if (!["blocked", "cancelled"].includes(run.status) && !commandStopReasons.has(run.reason ?? "")) run.reason = run.status === "paused" ? stored.ownerHalt?.reason : undefined; }
-        this.save(stored); return;
-      }
-      if (await this.startAutomaticRecovery(stored, trackingReady)) return;
-      if (!stored.prepared) return;
-      this.verdicts.recover(stored);
-      if (["paused", "cancelled", "blocked", "ready-for-review", "merged", "no-change"].includes(run.status)) {
-        await this.stopObsoletePermissionCoordinators(stored); return;
-      }
-      await this.stopObsoletePermissionCoordinators(stored);
-      if (memberStateReasons.has(run.reason ?? "")) {
-        const observedMembers = run.members.filter(member => member.revision === run.revision && activeMember(member) && member.status !== "queued" && !member.report);
-        const states = await Promise.all(observedMembers.map(member => this.manager.state(member.sessionId)));
-        if (this.closed) return;
-        const held = states.flatMap((state, index) => state.status !== "exited" && state.attention.state === "needs-you"
-          ? [this.promptHolder(run, observedMembers[index].sessionId, state.attention.prompt?.id)] : []);
-        const reason = states.some(state => ["unavailable", "recording-error"].includes(state.status)) ? runtimeUnavailableReason
-          : held.includes("user") ? providerInputReason : held.includes("agent") ? permissionAgentReason : held.length ? permissionReviewReason : undefined;
-        if (run.reason !== reason) { run.reason = reason; this.save(stored); }
-      }
-      if (stored.pending) return;
-      this.assertRunPath(stored, run.workspace);
-      for (const member of run.members.filter(item => item.revision === run.revision && activeMember(item))) {
-        if (member.status === "queued") {
-          const decision = member.role === "permission-coordinator" && !this.hasLaunch(member) ? permissionCoordinatorDecision(run, member) : undefined;
-          if (decision && this.currentDate().getTime() >= Date.parse(decision.expiresAt)) {
-            if (this.expirePermissionDecision(stored, decision, expireQueuedPermissionReview(run, member, decision, this.limits.active(this.currentDate()), { reviewing: permissionReviewReason, userInput: providerInputReason }))) return;
-            this.event(stored, "The permission coordinator exceeded its review window; the request remains with the user."); this.save(stored); continue;
-          }
-          await this.launch(stored, member);
-          if (run.status === "ready-for-review") return;
-          continue;
-        }
-        if (!member.report) {
-          if (member.role === "permission-coordinator" && member.startedAt && Date.now() - Date.parse(member.startedAt) > 5 * 60 * 1000) {
-            const decision = permissionCoordinatorDecision(run, member), decisionChanged = decision?.status === "reviewing", before = member.status;
-            if (decision && decisionChanged) {
-              decision.status = "escalated"; decision.reason = "The five-minute review window expired without a decision.";
-              const recovery = decision.recoveryRequestId ? run.permissionRecovery?.requests.find(item => item.id === decision.recoveryRequestId) : undefined;
-              if (this.expirePermissionDecision(stored, decision, { decisionChanged: true, recovery })) return;
-            }
-            let stopConfirmed = false;
-            try { stopConfirmed = Boolean(await this.stopped(member)); }
-            catch (error) { if (!isBenignStopError(error, this.closed)) this.diag.warnUnexpected("stop-permission-timeout", error); }
-            member.status = stopConfirmed ? "waiting" : "unavailable";
-            if (stopConfirmed) member.report = undefined;
-            if (decisionChanged || before !== "unavailable") this.event(stored, "The permission coordinator exceeded its review window; the request remains with the user.");
-            if (decisionChanged || member.status !== before) this.save(stored);
-            continue;
-          }
-          const { page, limit } = this.readMemberJournal(stored, member);
-          if (!member.report && limit) {
-            await this.switchLimitedMember(stored, member, limit);
-            if (stored.pending || run.status === "blocked") return;
-            continue;
-          }
-          if (!member.report) {
-            const state = await this.manager.state(member.sessionId);
-            syncObservedMemberState(run, member, state, timestamp());
-            const journalDrained = !page.more && member.cursor >= state.seq;
-            if (state.status === "exited" && (page.more || member.cursor < state.seq)) { this.save(stored); continue; }
-            if (member.role === "permission-coordinator" && resumeFailed(state, member.continuation) &&
-                member.turns?.at(-1)?.mode === "resume") {
-              const decision = permissionCoordinatorDecision(run, member);
-              let prompt: BuiltPrompt;
-              try {
-                prompt = teamPromptSpec(run, "permission-coordinator", undefined, member.pendingFeedback ?? "", member.provider ?? run.provider, member.modelProfile);
-              } catch (error) { this.block(stored, error); return; }
-              const nativeSessionId = randomUUID(), sessionId = randomUUID(), startedAt = timestamp();
-              const turn = member.turns.at(-1)!;
-              member.sessionId = sessionId;
-              member.stopRequestId = randomUUID();
-              member.cursor = 0;
-              member.startedAt = undefined;
-              member.lastActivityAt = undefined; member.spinnerOnlySince = undefined;
-              member.pendingLimit = undefined;
-              member.report = undefined;
-              member.exitConfirmedAt = undefined;
-              setStoredMemberPrompt(stored, member, prompt);
-              member.nativeSessionId = nativeSessionId;
-              member.continuation = { mode: "start", nativeSessionId };
-              turn.sessionId = sessionId;
-              turn.startedAt = startedAt;
-              turn.mode = "start";
-              if (decision) decision.coordinatorSessionId = sessionId;
-              member.status = "queued";
-              runEvent(run, "The permission reviewer's conversation could not be resumed; the review restarts with the full assignment.");
-              this.save(stored);
-              continue;
-            }
-            if (state.status === "exited") { this.stopBackoff.clear(member.memberId);
-              if (member.stalledAt && journalDrained) { if (await this.detectStall(stored, member, state.attention.state, journalDrained, true, null)) return; continue; }
-              if (member.role === "permission-coordinator") {
-                const decision = permissionCoordinatorDecision(run, member);
-                member.status = "waiting"; clearStopRefusedReason(run, member); member.report = undefined;
-                if (decision && ["pending", "reviewing"].includes(decision.status)) {
-                  decision.status = "escalated"; decision.reason = "The permission coordinator exited without its assigned decision report.";
-                  const recovery = decision.recoveryRequestId ? run.permissionRecovery?.requests.find(item => item.id === decision.recoveryRequestId) : undefined;
-                  if (decision.purpose === "diagnose" && recovery) {
-                    if (this.queuePermissionRecoveryPm(stored, recovery, decision.reason, decision.id)) return;
-                  } else this.finishLinkedPermissionRecovery(stored, decision, decision.reason, "coordinator-exit", "report-missing",
-                    "No provider answer was sent; the request remains with the owner.");
-                }
-                this.event(stored, "The permission coordinator exited without a decision; the provider request remains with the user."); this.save(stored); continue;
-              }
-              member.status = "stopped";
-              this.memberStopped(stored, member, "no-report");
-              if (this.intentChecks.failed(stored, member) || this.verdicts.failed(stored, member)) return;
-              this.block(stored, new TeamError(409, "missing-agent-report", "An agent exited without a valid structured report. Its task is unresolved."), member); return;
-            }
-            const nowMs = this.currentDate().getTime(), controlHeld = hasActiveControl(state, nowMs), stopBackoffActive = this.stopBackoff.isActive(member.memberId, nowMs);
-            if (state.status === "running" && member.status === "unavailable" && member.role !== "permission-coordinator" && !stopBackoffActive) member.status = "running";
-            if (this.agentEligible(stored)) {
-              await this.retireCoordinatorReviews(stored);
-              if (this.agentServes(stored)) this.handOffPermission(stored, member, state);
-            } else {
-              this.agentSwitched.delete(run.id);
-              if (!this.agentBusy(run.id) && await this.maybeStartPermissionReview(stored, member, state)) return;
-            }
-            if (["unavailable", "recording-error"].includes(state.status)) { member.status = "unavailable"; run.reason = runtimeUnavailableReason; }
-            else if (state.attention.state === "needs-you") {
-              const holder = this.promptHolder(run, member.sessionId, state.attention.prompt?.id);
-              if (run.replay && holder === "user") return void this.replays.end(stored, "permission");
-              run.reason = run.reason === providerInputReason || holder === "user" ? providerInputReason : holder === "agent" ? permissionAgentReason : permissionReviewReason;
-            }
-            else if (member.role === "permission-coordinator" ? (member.status !== "unavailable" || permissionCoordinatorDecision(run, member)?.status === "reviewing") : !stopBackoffActive) member.status = "running";
-            this.save(stored);
-            if (state.status === "running" && member.role !== "permission-coordinator" && await this.detectStall(stored, member, state.attention.state, journalDrained, false, state.attention.state === "needs-you" && state.attention.prompt ? { id: state.attention.prompt.id, ...(state.attention.prompt.hash ? { hash: state.attention.prompt.hash } : {}) } : null, controlHeld, stopBackoffActive)) return;
-            continue;
-          }
-          this.save(stored);
-        }
-        const reportedState = await this.manager.state(member.sessionId).catch(() => undefined);
-        if (reportedState && reportedState.status !== "exited" && hasActiveControl(reportedState, this.currentDate().getTime())) { if (member.status !== "unavailable" || run.reason !== STOP_REFUSED_REASON) { member.status = "unavailable"; run.reason = STOP_REFUSED_REASON; this.save(stored); } continue; }
-        try { if (!await this.stopped(member)) continue; this.stopBackoff.clear(member.memberId); clearStopRefusedReason(run, member); }
-        catch { member.status = "unavailable"; run.reason = STOP_REFUSED_REASON; this.save(stored); continue; }
-        if (!trackingReady) { member.status = "reported"; member.exitConfirmedAt ??= timestamp(); this.save(stored); continue; }
-        if (member.role === "implementer" && member.report?.kind === "result") {
-          const position = run.tasks.findIndex(task => task.id === member.taskId);
-          if (run.tasks.slice(0, position).some(task => task.status !== "integrated")) { member.status = "reported"; member.exitConfirmedAt ??= timestamp(); this.save(stored); continue; }
-        }
-        this.consume(stored, member);
-        if (stored.pending || stored.halt || run.status === "blocked" || run.status === "no-change") return;
-      }
-      await this.stopObsoletePermissionCoordinators(stored);
-      if (!trackingReady) return;
-      for (const decision of run.decisions.filter(item => item.revision === run.revision && item.answer)) {
-        const prior = run.members.find(member => member.memberId === decision.memberId);
-        if (prior === undefined && !run.replay) throw new TeamError(409, "decision-member-missing", "A team decision names a member its run does not hold.");
-        if (prior?.status !== "waiting") continue;
-        if ((prior.role === "scout" || prior.role === "implementer") && run.members.filter(member => holdsWorkerSlot(member, run.revision)).length >= run.parallelism) continue;
-        const answeredBy = decisionAnswerLabel(decision);
-        const next = this.newMember(run, prior.role, prior.cwd, prior.baseCommit, prior.taskId, appendBuiltPrompt(builtPromptForMember(stored, prior), `${answeredBy} answered: ${decision.answer}`), prior.modelProfile);
-        next.contextFeedback = answerFeedback(prior, decision);
-        next.provider = next.modelProfile?.provider ?? prior.provider ?? run.provider;
-        prior.status = "stopped"; run.members.push(next);
-        this.linkReplacement(stored, next, prior, "answer");
-        if (prior.role === "delivery" && stored.deliveryAttempt?.memberId === prior.memberId)
-          stored.deliveryAttempt.memberId = next.memberId;
-        const task = prior.role === "scout" ? run.discovery?.tasks.find(item => item.id === prior.taskId) : run.tasks.find(item => item.id === prior.taskId);
-        if (task) { task.memberId = next.memberId; task.status = "running"; }
-        if (run.status === "needs-input" && !run.decisions.some(item => item.revision === run.revision && !item.answer) && !run.members.some(item => item.revision === run.revision && item.status === "waiting" && item.role !== "permission-coordinator")) run.status = activeStageForRole(next.role);
-        this.save(stored);
-      }
-      if (run.discovery && !run.discovery.completedAt && run.discovery.revision === run.revision) {
-        const scouts = run.discovery.tasks;
-        const active = run.members.filter(member => member.role === "scout" && holdsWorkerSlot(member, run.revision)).length;
-        const next = scouts.find(scout => scout.status === "pending");
-        if (next && active < run.parallelism) { this.prepareMember(stored, "scout", next); return; }
-        if (scouts.every(scout => scout.status === "complete")) {
-          run.discovery.completedAt = timestamp(); run.status = "planning";
-          this.event(stored, "Read-only discovery finished. The coordinator will use its recorded evidence once."); this.save(stored);
-        } else {
-          run.status = scouts.some(scout => scout.status === "waiting") ? "needs-input" : "discovering";
-          this.save(stored); return;
-        }
-      }
-      if (run.members.some(member => member.revision === run.revision && activeMember(member) && member.role !== "implementer" && member.role !== "permission-coordinator")) return;
-      if (run.members.some(member => member.revision === run.revision && member.status === "waiting" && member.role !== "implementer" && member.role !== "permission-coordinator")) { run.status = "needs-input"; this.save(stored); return; }
-      const reconciledBaseline = run.deliveryRecovery?.status === "replanning" && run.deliveryRecovery.revision === run.revision &&
-        Boolean(run.deliveryRecovery.integratedHeadCommit) && run.deliveryRecovery.integratedHeadCommit === run.headCommit;
-      if (!run.tasks.length && !reconciledBaseline) {
-        if (this.intentChecks.step(stored) || this.verdicts.step(stored) || this.replays.judgeStep(stored)) return;
-        if (run.members.some(member => member.revision === run.revision && member.role === "project-manager" && member.status === "waiting")) { run.status = "needs-input"; this.save(stored); return; }
-        this.prepareMember(stored, "project-manager"); return;
-      }
-      const pendingTasks = run.tasks.filter(task => task.status === "pending");
-      const activeCount = run.members.filter(member => member.revision === run.revision && activeMember(member) && member.role !== "permission-coordinator").length;
-      const workerCount = run.members.filter(member => holdsWorkerSlot(member, run.revision)).length;
-      const nextTask = pendingTasks.find(task => task.dependsOn.every(id => run.tasks.find(item => item.id === id)?.status === "integrated"));
-      if (nextTask && workerCount < run.parallelism) { this.prepareMember(stored, "implementer", nextTask); return; }
-      if (run.tasks.some(task => task.status !== "integrated")) {
-        run.status = run.decisions.some(decision => decision.revision === run.revision && !decision.answer) ? "needs-input" : "implementing";
-        this.save(stored); return;
-      }
-      if (activeCount) return;
-      if (run.replay) return void this.replays.step(stored);
-      if (run.establishChecks && !run.verification?.checks.length)
-        throw new TeamError(409, "verification-required", "Required verification commands have not been established; review cannot start.");
-      if (stored.checkHead !== run.headCommit) {
-        const hold = this.manager.hostLoad.held();
-        if (hold) { this.holdForHostLoad(stored, hold); return; }
-        if (run.reason?.startsWith(HOST_LOAD_REASON_PREFIX)) run.reason = undefined;
-        this.check(stored); return;
-      }
-      if (!run.review || run.review.revision !== run.revision) {
-        this.prepareMember(stored, "reviewer"); return;
-      }
-      if (run.review.verdict === "approved") {
-        if (this.verdicts.reviewed(stored)) return;
-        await assertMemberReadOnly(run.workspace, run.headCommit!, this.config.teams?.commandPrefix, undefined, "integration");
-        this.assertBudget(run);
-        if (run.delivery) {
-          if (run.pullRequest && !pullRequestBranch(run) && !this.reviewFeedback.ensureLegacyPullRequestBranch(stored)) return;
-          this.assertDelivery(stored);
-          if (stored.deliveryAttempt) throw new TeamError(409, "delivery-reconciliation-required", "Delivery started without a confirmed report. Inspect the recorded branch and pull request before retrying.");
-          if (this.holdAutomaticMerge(stored)) return;
-          this.prepareMember(stored, "delivery");
-        } else {
-          run.status = "ready-for-review"; run.reason = undefined;
-          if (run.recovery) run.recovery.status = "complete";
-          const publication = run.publication?.commit === run.headCommit ? run.publication : undefined;
-          this.event(stored, publication
-            ? `The reviewer approved the integrated change and configured checks passed. Ready for human review. The host published the integration head to GitHub ${publication.repository} ${publication.branch}.`
-            : "The reviewer approved the integrated change and configured checks passed. Ready for human review; nothing was published."); this.save(stored);
-        }
-      }
-    } catch (error) { this.block(stored, error); }
-  }
+  private stopObsoletePermissionCoordinators(...args: Parameters<TeamStepper["stopObsoletePermissionCoordinators"]>) { return this.stepper.stopObsoletePermissionCoordinators(...args); }
+  private step(...args: Parameters<TeamStepper["step"]>) { return this.stepper.step(...args); }
 
   private permissionHost(): PermissionHost {
     const service = this;

@@ -2,15 +2,18 @@ import { createHash } from "node:crypto";
 import type { CheckObservation } from "./check-observations.js";
 import { canonicalJson } from "./evidence/crypto.js";
 import type { GoalCycle } from "./goal-types.js";
+import type { ObjectiveReceipt } from "./objective-receipts.js";
 import { commandDigest } from "./objective-input.js";
 import type { TeamCommand } from "./team-types.js";
 
-export const GOAL_METRICS = { values: 16, entries: 50, series: 8, label: 200 } as const;
+export const GOAL_METRICS = { values: 16, entries: 50, series: 8, label: 200, bounds: 8 } as const;
 
 export type CycleValue = { command: string; name: string; value: number; at: string };
-export type CycleMetrics = { run: string; revision: number; head: string; values: CycleValue[]; more: number };
+export type CycleBound = { criterion: string; digest: string; command: string; name: string; atMost?: number; atLeast?: number; unit?: string };
+export type CycleMetrics = { run: string; revision: number; head: string; values: CycleValue[]; more: number; bounds?: CycleBound[] };
 export type GoalMetrics = { entries: CycleMetrics[]; dropped: number };
-export type MetricPoint = { cycle: number; run: string; revision: number; head: string; value: number; at: string };
+export type PointBound = Omit<CycleBound, "command" | "name">;
+export type MetricPoint = { cycle: number; run: string; revision: number; head: string; value: number; at: string; bounds?: PointBound[] };
 export type MetricSeries = { command: string; label?: string; name: string; configured: boolean; points: MetricPoint[] };
 export type GoalMetricsView = { series: MetricSeries[]; omittedSeries: number; omittedValues: number; dropped: number };
 type Cycles = readonly Pick<GoalCycle, "teamId">[];
@@ -29,24 +32,31 @@ const record = (value: unknown, keys: readonly string[]): value is Record<string
 const count = (value: unknown) => Number.isSafeInteger(value) && (value as number) >= 0;
 const isValue = (value: unknown) => record(value, ["command", "name", "value", "at"]) && typeof value.command === "string"
   && typeof value.name === "string" && typeof value.value === "number" && Number.isFinite(value.value) && typeof value.at === "string";
-const isEntry = (value: unknown) => record(value, ["run", "revision", "head", "values", "more"]) && typeof value.run === "string"
+const optionalNumber = (value: unknown) => value === undefined || (typeof value === "number" && Number.isFinite(value));
+const isBound = (value: unknown) => record(value, ["criterion", "digest", "command", "name", "atMost", "atLeast", "unit"]) && typeof value.criterion === "string"
+  && typeof value.digest === "string" && typeof value.command === "string" && typeof value.name === "string"
+  && optionalNumber(value.atMost) && optionalNumber(value.atLeast) && (value.unit === undefined || typeof value.unit === "string");
+const isBounds = (value: unknown) => value === undefined || (Array.isArray(value) && value.length <= GOAL_METRICS.bounds && value.every(isBound));
+const isEntry = (value: unknown) => record(value, ["run", "revision", "head", "values", "more", "bounds"]) && isBounds(value.bounds) && typeof value.run === "string"
   && Number.isSafeInteger(value.revision) && typeof value.head === "string" && count(value.more) && Array.isArray(value.values) && value.values.every(isValue);
 
 export function isGoalMetrics(value: unknown): value is GoalMetrics {
   return record(value, ["entries", "dropped"]) && count(value.dropped) && Array.isArray(value.entries) && value.entries.every(isEntry);
 }
 
-export function cycleEntry(run: string, observations: readonly CheckObservation[] | undefined): CycleMetrics | undefined {
+export function cycleEntry(run: string, observations: readonly CheckObservation[] | undefined, bounds?: readonly CycleBound[]): CycleMetrics | undefined {
   const values = (observations ?? []).filter(item => item.state === "value" && typeof item.value === "number")
     .sort((a, b) => byteOrder(a.command, b.command) || byteOrder(a.name, b.name));
   const first = values[0];
   if (first === undefined) return undefined;
+  const held = (bounds ?? []).slice(0, GOAL_METRICS.bounds).map(item => ({ ...item }));
   return { run, revision: first.revision, head: first.head, more: Math.max(0, values.length - GOAL_METRICS.values),
-    values: values.slice(0, GOAL_METRICS.values).map(item => ({ command: item.command, name: item.name, value: item.value!, at: item.at })) };
+    values: values.slice(0, GOAL_METRICS.values).map(item => ({ command: item.command, name: item.name, value: item.value!, at: item.at })),
+    ...(held.length === 0 ? {} : { bounds: held }) };
 }
 
-export function settleCycleMetrics(state: GoalMetrics | undefined, run: string, observations: readonly CheckObservation[] | undefined): GoalMetrics | undefined {
-  const entry = cycleEntry(run, observations);
+export function settleCycleMetrics(state: GoalMetrics | undefined, run: string, observations: readonly CheckObservation[] | undefined, bounds?: readonly CycleBound[]): GoalMetrics | undefined {
+  const entry = cycleEntry(run, observations, bounds);
   const others = (state?.entries ?? []).filter(item => item.run !== run);
   return kept({ entries: entry ? [...others, entry] : others, dropped: state?.dropped ?? 0 });
 }
@@ -59,10 +69,34 @@ export function pruneGoalMetrics(state: GoalMetrics | undefined, cycles: Cycles)
   return kept({ entries, dropped: state.dropped + state.entries.length - entries.length });
 }
 
-export function settleMetrics(holder: MetricsHolder, run: string, observations: readonly CheckObservation[] | undefined) {
-  if (holder.metrics !== undefined && !isGoalMetrics(holder.metrics)) return;
-  assign(holder, settleCycleMetrics(holder.metrics, run, observations));
+export function boundsOf(receipts: readonly ObjectiveReceipt[]): CycleBound[] {
+  const bounds: CycleBound[] = [];
+  for (const receipt of receipts) {
+    const { detail } = receipt;
+    if (receipt.subject !== "criterion" || detail.kind !== "metric" || receipt.digest === undefined) continue;
+    const { atMost, atLeast, unit } = detail.bound;
+    bounds.push({ criterion: receipt.id, digest: receipt.digest, command: detail.command, name: detail.name,
+      ...(atMost === undefined ? {} : { atMost }), ...(atLeast === undefined ? {} : { atLeast }), ...(unit === undefined ? {} : { unit }) });
+  }
+  return bounds.slice(0, GOAL_METRICS.bounds);
 }
+
+export function settleMetrics(holder: MetricsHolder, run: string, observations: readonly CheckObservation[] | undefined, bounds?: readonly CycleBound[]) {
+  if (holder.metrics !== undefined && !isGoalMetrics(holder.metrics)) return;
+  assign(holder, settleCycleMetrics(holder.metrics, run, observations, bounds));
+}
+export function fillBounds(holder: MetricsHolder, bounds: (run: string, head: string) => readonly CycleBound[] | undefined): boolean {
+  const state = holder.metrics;
+  if (!isGoalMetrics(state)) return false;
+  const newest = [...holder.goal.cycles].reverse().map(cycle => state.entries.find(item => item.run === cycle.teamId)).find(item => item !== undefined);
+  if (newest === undefined || newest.bounds !== undefined) return false;
+  const found = bounds(newest.run, newest.head);
+  if (found === undefined || found.length === 0) return false;
+  const held = found.slice(0, GOAL_METRICS.bounds).map(item => ({ ...item }));
+  holder.metrics = { ...state, entries: state.entries.map(item => (item === newest ? { ...item, bounds: held } : item)) };
+  return true;
+}
+
 export function pruneMetrics(holder: MetricsHolder) {
   if (isGoalMetrics(holder.metrics)) assign(holder, pruneGoalMetrics(holder.metrics, holder.goal.cycles));
 }
@@ -85,7 +119,10 @@ export function goalMetricsRead(stored: unknown, cycles: readonly Pick<GoalCycle
       const id = identity(value.command, value.name);
       const found = series.get(id) ?? { id, command: value.command, name: value.name, newest: value.at, points: [] };
       if (value.at > found.newest) found.newest = value.at;
-      found.points.push({ cycle, run: entry.run, revision: entry.revision, head: entry.head, value: value.value, at: value.at });
+      const overlay = (entry.bounds ?? []).filter(item => item.command === value.command && item.name === value.name)
+        .map(({ command: _command, name: _name, ...rest }): PointBound => rest);
+      found.points.push({ cycle, run: entry.run, revision: entry.revision, head: entry.head, value: value.value, at: value.at,
+        ...(overlay.length === 0 ? {} : { bounds: overlay }) });
       series.set(id, found);
     }
   }

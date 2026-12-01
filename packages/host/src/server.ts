@@ -25,6 +25,7 @@ import { ContentError, recordedMessages, sessionFile } from "./session-content.j
 import { connectRemoteAccess } from "./remote-access.js";
 import { parseSyncGeneration, parseSyncPublisherId, ProjectSync, ProjectSyncError, syncFailure } from "./project-sync.js";
 import { ProjectSourceError, ProjectSourceService } from "./project-source.js";
+import { pinReaderOf } from "./pin-reader.js";
 import { MirroredProjects } from "./mirrored-projects.js";
 import { RepoEnrollmentService, autonomyChangeSchema, repoEnrollmentRequestSchema } from "./repo-enrollment.js";
 import { onboardingPermissions } from "./permission-onboarding.js";
@@ -310,6 +311,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   usage.useBalances(balances);
   teams.useUsage(usage); const refreshHeadrooms = () => router.refreshHeadrooms(config.teams?.lineup, teams.providerLimitHistory(), config.usage?.prices); refreshHeadrooms(); usage.onUpdated(refreshHeadrooms); teams.onLimitsChanged(refreshHeadrooms);
   const goals = new GoalService(config, key, teams, linear);
+  goals.usePinReader(pinReaderOf(projectSource, () => config.teams?.commandPrefix));
   lateReceipts = () => { void teams.settleReceipts().then(() => goals.syncReceipts()).catch(() => {}); };
   ownerServices.goals = goals;
   const projectGroups = new ProjectGroupService(config, key, undefined, { appliedAt: id => projectSync.status(id).appliedAt });
@@ -1184,9 +1186,9 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   registerPermissionControlRoutes(app, { guards: [requireRole(["owner"]), requireOwnerCli], controls: permissionControls });
   registerPermissionReviewRoutes(app, { journal: permissionJournal, requireRole, requireOwnerCli, workspaces: projectGroups, projects: () => config.projects });
   app.post("/api/goals", requireRole(["owner"]), async (req, res) => {
-    const { goal: body, criteria } = parseGoalCreateBody(req.body);
+    const { goal: body, criteria, promote } = parseGoalCreateBody(req.body);
     assertNoHandoff(body.projectId);
-    return res.json(await startInProject(body.projectId, () => goals.create(body, undefined, criteria)));
+    return res.json(await startInProject(body.projectId, () => goals.create(body, undefined, criteria, promote)));
   });
   app.post("/api/goals/:id/steer", requireRole(["owner", "controller"]), async (req, res) => res.json(await goals.steer(id.parse(req.params.id), goalSteerSchema.parse(req.body))));
   app.post("/api/goals/:id/parallelism", requireRole(["owner"]), async (req, res) => res.json(await goals.setParallelism(id.parse(req.params.id), goalParallelismSchema.parse(req.body))));

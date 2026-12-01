@@ -7,6 +7,8 @@ import type { ObjectiveReceipt } from "../packages/host/src/objective-receipts.j
 import { objectiveError } from "../packages/host/src/objective-record.js";
 import { recordDigest } from "../packages/host/src/objective-types.js";
 import type { Criterion, LogEntry, ObjectiveRecord } from "../packages/host/src/objective-types.js";
+import { pinDigest } from "../packages/host/src/pin-result.js";
+import type { PinState } from "../packages/host/src/pin-result.js";
 import { evaluatorPrompt } from "../packages/host/src/verdict-prompt.js";
 import type { VerdictEventData } from "../packages/host/src/verdict-store.js";
 import type { AssessedState, VerdictReport } from "../packages/host/src/verdict-types.js";
@@ -405,13 +407,15 @@ test("an implementer that escalated or stopped without a report still counts as 
 const PINNED = "research/pinned.json";
 const pinnedCriterion = (): Criterion[] => [{
   id: "c6", origin: "owner", statement: "Pinned ranking verifies", check: { kind: "command", command: commandDigest({ command: "npm", args: ["run", "rank-verify"] }) },
-  producer: "host", threshold: { kind: "pass" }, state: "active", pinned: [{ path: PINNED, blob: "3".repeat(40) }],
+  producer: "host", threshold: { kind: "pass" }, state: "active", pinned: [{ path: PINNED, blob: "3".repeat(40), mode: "100644" }],
 }];
 
-function noChangeWithParent(parentChanges: unknown, lineup: TeamLineup = SAME_FAMILY): Fixture {
+function noChangeWithParent(parentChanges: unknown, lineup: TeamLineup = SAME_FAMILY, pinState: PinState | "none" = "holds"): Fixture {
   const f = noChangeFixture({ lineup }, recordOf(RUN, 1, pinnedCriterion()));
   if (parentChanges !== "gone") f.host.holders.set(PARENT, holderOf(runOf({ id: PARENT, headCommit: BASE, changes: parentChanges as never })));
-  f.world.passes.set(PARENT, { head: BASE, pending: false, receipts: [receiptOf("c6", "pass", PARENT, BASE, pinnedCriterion()[0])] });
+  const pinned = pinnedCriterion()[0]!;
+  const pins = pinState === "none" ? {} : { pins: { head: BASE, criteria: { c6: { pinDigest: pinDigest(pinned.pinned!), entries: [{ path: PINNED, state: pinState }] } } } };
+  f.world.passes.set(PARENT, { head: BASE, pending: false, receipts: [receiptOf("c6", "pass", PARENT, BASE, pinned)], ...pins });
   f.verdicts.holdNoChange(f.holder, memberOf(f.holder.run, "project-manager", { status: "reported" }));
   return f;
 }
@@ -433,7 +437,24 @@ test("a no-change verdict takes its change list from the parent run", () => {
   const touched = { ...list, files: [{ path: PINNED, status: "modified", added: 1, removed: 1 }] };
   const g = noChangeWithParent(touched);
   drive(g, "releasing");
-  assert.equal(g.verdicts.detail(RUN)!.criteria.find(item => item.id === "c6")?.reason, "pinned-changed", "a pinned file in the parent's list voids met");
+  assert.equal(g.verdicts.detail(RUN)!.criteria.find(item => item.id === "c6")?.state, "met", "the parent's change list no longer decides a pin");
+});
+
+test("a no-change verdict reads the parent's pin result", () => {
+  const cases: [string, unknown, PinState | "none", string | undefined, string | undefined][] = [
+    ["a changed pin", "gone", "changed", "inconclusive", "pinned-changed"],
+    ["a changed pin with no list", undefined, "changed", "inconclusive", "pinned-changed"],
+    ["an unreadable pin", "gone", "unreadable", "inconclusive", "pin-unverified"],
+    ["no result", "gone", "none", "inconclusive", "pin-unverified"],
+    ["a pin that holds", "gone", "holds", "met", undefined],
+  ];
+  for (const [name, parent, pinState, state, reason] of cases) {
+    const f = noChangeWithParent(parent, SAME_FAMILY, pinState);
+    drive(f, "releasing");
+    const row = f.verdicts.detail(RUN)!.criteria.find(item => item.id === "c6");
+    assert.equal(row?.state, state, name);
+    assert.equal(row?.reason, reason, name);
+  }
 });
 
 test("a no-change verdict without the parent's list at its head has an empty complete list", () => {

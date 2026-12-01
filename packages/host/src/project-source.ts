@@ -138,6 +138,14 @@ export class ProjectSourceService {
   private async command(cwd: string, args: string[], signal?: AbortSignal, timeoutMs = COMMAND_TIMEOUT_MS, env?: Record<string, string>) {
     return teamCommand({ command: "git", args: teamGitArgs(cwd, args) }, cwd, signal, timeoutMs, this.options.prefix, undefined, env);
   }
+  async baseTip(projectId: string, signal?: AbortSignal): Promise<{ mirror: string; commit: string } | undefined> {
+    const source = this.project(projectId).source;
+    if (source?.mode !== "github" || this.status(projectId).mirrorHead === undefined) return undefined;
+    const mirror = this.mirrorPath(projectId);
+    const result = await this.command(mirror, ["rev-parse", "--verify", `refs/heads/${source.baseBranch}`], signal);
+    const commit = commandSucceeded(result) ? result.stdout.trim() : "";
+    return /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit) ? { mirror, commit } : undefined;
+  }
   private async git(cwd: string, args: string[], signal?: AbortSignal, timeoutMs = COMMAND_TIMEOUT_MS) {
     const result = await this.command(cwd, args, signal, timeoutMs);
     if (!commandSucceeded(result)) throw new TeamError(409, "workspace-operation-failed", "A team Git operation failed. The isolated workspace was preserved for inspection.");

@@ -5,6 +5,7 @@ import { correctionSchema } from "./objective-input.js";
 import type { Correction, CorrectionOp } from "./objective-input.js";
 import { OBJECTIVE_ERRORS } from "./objective-record.js";
 import type { ObjectiveErrorCode, ObjectiveRecordView } from "./objective-record.js";
+import { PINS_RESOLVED_OP } from "./objective-types.js";
 import type { GoalVerdictView } from "./verdict-view.js";
 
 type GoalApi = { json<T = unknown>(path: string, body?: unknown, signal?: AbortSignal, headers?: Record<string, string>, method?: string): Promise<T> };
@@ -77,6 +78,7 @@ function checkText(check: ObjectiveRecordView["record"]["criteria"][number]["che
   switch (check.kind) {
     case "judgement": return `judgement ${check.item}`;
     case "command": return `command ${short(check.command)}`;
+    case "metric": return `metric ${short(check.command)} ${check.name}`;
     case "receipt": return `receipt ${check.receipt}`;
     case "artifact": return check.count === undefined ? `artifact ${check.path}` : `artifact ${check.path} count ${check.count}`;
     case "citations": case "citation-form": return `${check.kind} ${check.path}`;
@@ -92,7 +94,20 @@ function thresholdText(threshold: ObjectiveRecordView["record"]["criteria"][numb
       return threshold.min !== undefined ? `count at least ${threshold.min}` : `count at most ${threshold.max}`;
     case "share": return `share at least ${threshold.min}`;
     case "score": return `score at least ${threshold.min} of ${threshold.of}`;
+    case "bound": {
+      const unit = threshold.unit === undefined ? "" : ` ${threshold.unit}`;
+      if (threshold.atLeast !== undefined && threshold.atMost !== undefined) return `bound ${threshold.atLeast} to ${threshold.atMost}${unit}`;
+      return threshold.atLeast !== undefined ? `bound at least ${threshold.atLeast}${unit}` : `bound at most ${threshold.atMost}${unit}`;
+    }
   }
+}
+
+function pinLines(view: ObjectiveRecordView, criterion: ObjectiveRecordView["record"]["criteria"][number]): string[] {
+  if ((criterion.pinned?.length ?? 0) === 0) return [];
+  const resolved = view.log.filter(entry => entry.op === PINS_RESOLVED_OP && entry.target === criterion.id).at(-1);
+  const commit = resolved?.after !== undefined && "inline" in resolved.after ? (resolved.after.inline as { commit?: unknown }).commit : undefined;
+  const at = typeof commit === "string" ? ` at ${commit.slice(0, 12)}` : "";
+  return [`    pinned${at}: ${criterion.pinned!.map(pin => pin.path).join(", ")}`];
 }
 
 export function objectiveRecordLines(view: ObjectiveRecordView, goalId: string): string[] {
@@ -101,9 +116,9 @@ export function objectiveRecordLines(view: ObjectiveRecordView, goalId: string):
     `Goal ${goalId} · record version ${view.version} of ${view.latestVersion}${view.rebuilt ? " · rebuilt" : ""} · digest ${short(record.digest)}`,
     `Objective: ${record.statement.objective}`,
     "Criteria:",
-    ...record.criteria.map(criterion => {
+    ...record.criteria.flatMap(criterion => {
       const statement = criterion.statementOf === "objective" ? "(the objective)" : criterion.statement;
-      return `  ${criterion.id} ${criterion.origin} ${criterion.state} · ${checkText(criterion.check)} · ${criterion.producer} · ${thresholdText(criterion.threshold)}: ${statement}`;
+      return [`  ${criterion.id} ${criterion.origin} ${criterion.state} · ${checkText(criterion.check)} · ${criterion.producer} · ${thresholdText(criterion.threshold)}: ${statement}`, ...pinLines(view, criterion)];
     }),
   ];
   const assumptions = record.assumptions;

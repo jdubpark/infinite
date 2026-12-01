@@ -1,4 +1,7 @@
 import type { MemberPostRecord } from "./evidence/blackboard.js";
+import { reviewedObservationsOf } from "./check-observations.js";
+import { boundsOf } from "./goal-metrics.js";
+import type { CycleBound } from "./goal-metrics.js";
 import { blobReader } from "./git-stream.js";
 import type { BlobReader, StreamRead } from "./git-stream.js";
 import { heldRecordState, writeHeldRecord } from "./objective-holder.js";
@@ -7,7 +10,10 @@ import { applyProposals } from "./objective-proposals.js";
 import type { Proposal, ProposalDrop, ProposalsApplied } from "./objective-proposals.js";
 import { applyReceipts } from "./objective-register.js";
 import { passReads, passSubjects, receiptsFor } from "./objective-receipts.js";
+import { pinPlans, pinResultOf, splitPinPaths } from "./pin-result.js";
+import type { PinOutcome, PinPlan, PinResult } from "./pin-result.js";
 import type { BlobResult, ObjectiveReceipt, PassInput, PassKind, Subject } from "./objective-receipts.js";
+import type { Criterion } from "./objective-types.js";
 import { TeamError } from "./team-workspace.js";
 import type { TeamCheck, TeamCommand, TeamMember, TeamRun, TeamStatus } from "./team-types.js";
 
@@ -18,12 +24,13 @@ export const REGISTER_PASS = { passMs: 120_000, stalledReads: 4 } as const;
 export type RegisterPass = {
   revision: number; kind: PassKind; commit?: string; state: "pending" | "done"; markedAt: string; finishedAt?: string;
   receipts?: ObjectiveReceipt[];
+  pins?: PinResult;
   wrote?: number;
   skipped?: "record-unavailable" | "log-full" | "write-failed";
 };
 export type RegisterDrop = ProposalDrop | "record-unavailable" | "write-failed";
 export type RegisterState = { pass?: RegisterPass; drops?: Partial<Record<RegisterDrop, number>> };
-export type RegisterHolder = { run: TeamRun; objectiveRecord?: unknown; checkHead?: string; register?: RegisterState };
+export type RegisterHolder = { run: TeamRun; objectiveRecord?: unknown; checkHead?: string; checkObservations?: unknown; register?: RegisterState };
 export type RegisterHost = {
   holder(runId: string): RegisterHolder | undefined;
   configured(run: TeamRun): readonly TeamCommand[];
@@ -51,7 +58,7 @@ const DUE: ReadonlySet<TeamStatus> = new Set<TeamStatus>(["ready-for-review", "m
 
 type Target = ReturnType<typeof passReads>[number];
 type Job = { holder: RegisterHolder; pass: RegisterPass };
-type Plan = { head: string; subjects: Subject[]; reads: Target[]; checks: TeamCheck[]; configured: TeamCommand[]; startedMs: number; cwd?: string };
+type Plan = { head: string; subjects: Subject[]; reads: Target[]; pins: PinPlan[]; checks: TeamCheck[]; configured: TeamCommand[]; startedMs: number; cwd?: string };
 type Running = { job: Job; controller: AbortController; done: Promise<void> };
 
 export function reviewedHead(holder: RegisterHolder): boolean {
@@ -77,6 +84,10 @@ function proposalsOf(member: TeamMember, posts: readonly MemberPostRecord[]): Pr
 function countsOf(receipts: readonly ObjectiveReceipt[], changed: number): { pass: number; fail: number; unknown: number; changed: number } {
   const count = (outcome: ObjectiveReceipt["outcome"]) => receipts.filter(receipt => receipt.outcome === outcome).length;
   return { pass: count("pass"), fail: count("fail"), unknown: count("unknown"), changed };
+}
+
+function liveDigests(criteria: readonly Criterion[]): Map<string, string> {
+  return new Map(pinPlans(criteria).map(plan => [plan.id, plan.pinDigest]));
 }
 
 const isLogFull = (error: unknown): boolean => error instanceof TeamError && error.code === "objective-log-full";
@@ -135,6 +146,20 @@ export class TeamRegister {
     const pass = this.host.holder(runId)?.register?.pass;
     if (pass === undefined || pass.kind !== "reviewed" || pass.commit !== head) return undefined;
     return pass.state === "pending" ? "pending" : (pass.receipts ?? []);
+  }
+
+  reviewedPins(runId: string, head: string): PinResult | "pending" | undefined {
+    const pass = this.host.holder(runId)?.register?.pass;
+    if (pass === undefined || pass.kind !== "reviewed" || pass.commit !== head) return undefined;
+    return pass.state === "pending" ? "pending" : pass.pins;
+  }
+
+  reviewedBounds(runId: string, head?: string): CycleBound[] | undefined {
+    const holder = this.host.holder(runId);
+    const pass = holder?.register?.pass;
+    if (holder === undefined || pass === undefined || pass.kind !== "reviewed" || pass.state !== "done") return undefined;
+    if (pass.commit !== holder.run.headCommit || !reviewedHead(holder) || (head !== undefined && pass.commit !== head)) return undefined;
+    return boundsOf(pass.receipts ?? []);
   }
 
   restore(holders: Iterable<RegisterHolder>): void {
@@ -227,9 +252,11 @@ export class TeamRegister {
     await this.host.enqueue(job.holder.run.id, () => { box.plan = this.plan(job); });
     const plan = box.plan;
     if (plan === undefined || signal.aborted) return;
+    const pins = await this.readPins(plan, signal);
+    if (signal.aborted) return;
     const blobs = await this.readBlobs(plan, signal);
     if (signal.aborted) return;
-    await this.host.enqueue(job.holder.run.id, () => this.apply(job, plan, blobs, signal));
+    await this.host.enqueue(job.holder.run.id, () => this.apply(job, plan, blobs, pins, signal));
   }
 
   private plan(job: Job): Plan | undefined {
@@ -239,10 +266,31 @@ export class TeamRegister {
     const head = pass.commit ?? "";
     const state = heldRecordState(holder, this.goals);
     const subjects = state.kind === "ready" ? passSubjects(state.record, pass.kind) : [];
+    const pins = state.kind === "ready" && pass.kind === "reviewed" ? pinPlans(state.record.criteria) : [];
     return {
-      head, subjects, reads: passReads(subjects, head), checks: [...run.checks], configured: [...this.host.configured(run)],
+      head, subjects, reads: passReads(subjects, head), pins, checks: [...run.checks], configured: [...this.host.configured(run)],
       startedMs: Date.parse(this.host.now()), cwd: this.host.workspace(holder),
     };
+  }
+
+  private async readPins(plan: Plan, signal: AbortSignal): Promise<Map<string, PinOutcome>> {
+    const outcomes = new Map<string, PinOutcome>();
+    const { read, capped } = splitPinPaths(plan.pins);
+    for (const path of capped) outcomes.set(path, { state: "capped" });
+    for (const path of read) {
+      if (signal.aborted) break;
+      const late = Date.parse(this.host.now()) - plan.startedMs >= REGISTER_PASS.passMs || this.reader.stalled() >= REGISTER_PASS.stalledReads;
+      if (late || plan.cwd === undefined) {
+        outcomes.set(path, { state: "not-run" });
+        continue;
+      }
+      try {
+        outcomes.set(path, await this.reader.pin(plan.cwd, plan.head, path, signal));
+      } catch {
+        outcomes.set(path, { state: "unreadable" });
+      }
+    }
+    return outcomes;
   }
 
   private async readBlobs(plan: Plan, signal: AbortSignal): Promise<Map<string, BlobResult>> {
@@ -275,14 +323,17 @@ export class TeamRegister {
     }
   }
 
-  private apply(job: Job, plan: Plan, blobs: ReadonlyMap<string, BlobResult>, signal: AbortSignal): void {
+  private apply(job: Job, plan: Plan, blobs: ReadonlyMap<string, BlobResult>, outcomes: ReadonlyMap<string, PinOutcome>, signal: AbortSignal): void {
     if (signal.aborted || !this.current(job)) return;
     const { holder, pass } = job;
     const at = this.host.now();
     const input: PassInput = { runId: holder.run.id, revision: pass.revision, kind: pass.kind, head: plan.head, at, checks: plan.checks, configured: plan.configured, blobs: new Map(blobs) };
+    if (pass.kind === "reviewed") input.observations = (reviewedObservationsOf(holder) ?? []).filter(item => item.head === plan.head);
     const state = heldRecordState(holder, this.goals);
+    const result = pass.kind === "reviewed" ? pinResultOf(plan.head, plan.pins, outcomes, state.kind === "ready" ? liveDigests(state.record.criteria) : undefined) : undefined;
+    const pins = result === undefined ? {} : { pins: result };
     if (state.kind !== "ready") {
-      this.settle(job, receiptsFor(plan.subjects, input), { skipped: "record-unavailable" });
+      this.settle(job, receiptsFor(plan.subjects, input), { skipped: "record-unavailable", ...pins });
       return;
     }
     const receipts = receiptsFor(passSubjects(state.record, pass.kind), input);
@@ -290,27 +341,28 @@ export class TeamRegister {
     try {
       applied = applyReceipts(state.record, receipts, { runId: holder.run.id, revision: pass.revision, kind: pass.kind, at });
     } catch (error) {
-      this.settle(job, receipts, { skipped: isLogFull(error) ? "log-full" : "write-failed" });
+      this.settle(job, receipts, { skipped: isLogFull(error) ? "log-full" : "write-failed", ...pins });
       return;
     }
     if (applied === undefined) {
-      this.settle(job, receipts, {});
+      this.settle(job, receipts, { ...pins });
       return;
     }
     try {
       writeHeldRecord(holder, this.goals, state.record, applied.record);
     } catch {
-      this.settle(job, receipts, { skipped: "write-failed" });
+      this.settle(job, receipts, { skipped: "write-failed", ...pins });
       return;
     }
-    this.settle(job, receipts, { wrote: applied.record.version, changed: applied.changed.length, refuted: applied.refutedOutcome });
+    this.settle(job, receipts, { wrote: applied.record.version, changed: applied.changed.length, refuted: applied.refutedOutcome, ...pins });
   }
 
-  private settle(job: Job, receipts: ObjectiveReceipt[], outcome: { skipped?: NonNullable<RegisterPass["skipped"]>; wrote?: number; changed?: number; refuted?: string[] }): void {
+  private settle(job: Job, receipts: ObjectiveReceipt[], outcome: { skipped?: NonNullable<RegisterPass["skipped"]>; wrote?: number; changed?: number; refuted?: string[]; pins?: PinResult }): void {
     const { holder, pass } = job;
     pass.state = "done";
     pass.finishedAt = this.host.now();
     pass.receipts = receipts;
+    if (outcome.pins !== undefined) pass.pins = outcome.pins;
     if (outcome.wrote !== undefined) pass.wrote = outcome.wrote;
     if (outcome.skipped !== undefined) {
       pass.skipped = outcome.skipped;

@@ -8,6 +8,8 @@ import { canonicalBytes, objectiveRecordSchema, recordDigest } from "../packages
 import type { Criterion, LogEntry, ObjectiveRecord } from "../packages/host/src/objective-types.js";
 import { composeVerdict, deliveryReceiptOf, resolveHandle, verdictRecord } from "../packages/host/src/verdict-compose.js";
 import type { ComposeInput, ComposedCriterion } from "../packages/host/src/verdict-compose.js";
+import { pinDigest } from "../packages/host/src/pin-result.js";
+import type { PinResult, PinState } from "../packages/host/src/pin-result.js";
 import type { AssessedState, DeliveryFact, VerdictReport } from "../packages/host/src/verdict-types.js";
 
 const RUN = "5f0c1d2e-3a4b-4c5d-8e6f-7a8b9c0d1e2f";
@@ -31,18 +33,27 @@ function part9(): Criterion[] {
     base("c1", { check: { kind: "artifact", path: SHORTLIST, count: "/entries" }, producer: "host", threshold: { kind: "count", min: 10, max: 25 } }),
     base("c2", { check: { kind: "citation-form", path: SHORTLIST, entries: "/entries", perEntry: 2 }, producer: "host", threshold: { kind: "share", min: 1 } }),
     base("c3", { check: { kind: "judgement", item: "method-applied" }, producer: "evaluator", threshold: { kind: "pass" } }),
-    base("c4", { check: { kind: "command", command: DIGEST }, producer: "host", threshold: { kind: "pass" }, pinned: [{ path: PINNED, blob: BLOB }] }),
+    base("c4", { check: { kind: "command", command: DIGEST }, producer: "host", threshold: { kind: "pass" }, pinned: [{ path: PINNED, blob: BLOB, mode: "100644" }] }),
     base("c5", { check: { kind: "owner-rating", subject: "top-10" }, producer: "owner", threshold: { kind: "score", min: 4, of: 5 } }),
   ];
 }
 
 function record(criteria: Criterion[], extra: LogEntry[] = [], entries = 1): ObjectiveRecord {
-  const log: LogEntry[] = Array.from({ length: entries }, (_, index) => ({
+  const pinned = criteria.some(item => item.pinned !== undefined);
+  const withPins = criteria.filter(item => (item.pinned?.length ?? 0) > 0);
+  const log: LogEntry[] = Array.from({ length: entries - (pinned ? 1 : 0) - withPins.length }, (_, index) => ({
     seq: index + 1, at: AT, version: 1, actor: "owner", authority: "direction", op: "record.created", target: RUN,
   }));
-  const withExtra = [...log, ...extra.map((entry, index) => ({ ...entry, seq: log.length + index + 1 }))];
+  const promotion: LogEntry[] = pinned
+    ? [{ seq: 0, at: AT, version: 1, actor: "owner", authority: "direction", op: "schema.promoted", target: "schema", before: { inline: { schemaVersion: 1 } }, after: { inline: { schemaVersion: 2 } } }]
+    : [];
+  const resolved: LogEntry[] = withPins.map(item => ({
+    seq: 0, at: AT, version: 1, actor: "owner", authority: "direction", op: "pins.resolved", target: item.id,
+    after: { inline: { commit: "c".repeat(40), paths: item.pinned!.map(pin => pin.path) } },
+  }));
+  const withExtra = [...log, ...promotion, ...resolved, ...extra].map((entry, index) => ({ ...entry, seq: index + 1 }));
   const body: Omit<ObjectiveRecord, "digest"> = {
-    schemaVersion: 1, owner: { kind: "run", runId: RUN }, version: 1,
+    schemaVersion: promotion.length > 0 ? 2 : 1, owner: { kind: "run", runId: RUN }, version: 1,
     statement: { objective: "Rank founders", directions: [] }, definitions: [],
     constraints: { allowedPaths: ["."], excludedPaths: [], rules: [] }, nonGoals: [], ownerEvidence: [],
     criteria, assumptions: [], questions: [], rubricVersion: 1, log: withExtra,
@@ -69,9 +80,18 @@ function report(states: Record<string, AssessedState>, evidence: string[] = [`fi
   return { kind: "verdict", result, criteria: Object.entries(states).map(([id, state]) => ({ id, state, evidence })) };
 }
 
+function pinsFor(criteria: readonly Criterion[], state: PinState = "holds", head = HEAD): PinResult {
+  const result: PinResult = { head, criteria: {} };
+  for (const item of criteria) {
+    if (item.pinned === undefined || item.pinned.length === 0) continue;
+    result.criteria[item.id] = { pinDigest: pinDigest(item.pinned), entries: item.pinned.map(pin => ({ path: pin.path, state })) };
+  }
+  return result;
+}
+
 function input(overrides: Partial<ComposeInput> = {}): ComposeInput {
   return {
-    record: record(part9()), head: HEAD, kind: "reviewed", configured: [], facts: {},
+    record: record(part9()), head: HEAD, kind: "reviewed", configured: [], facts: {}, pins: pinsFor(part9()),
     changedPaths: { paths: [], truncated: false }, ...overrides,
   };
 }
@@ -116,7 +136,7 @@ test("a receipt is judged only against the definition it measured", () => {
     ["c1", "path", item => ({ ...item, check: { kind: "artifact", path: "research/other.json", count: "/entries" } })],
     ["c1", "threshold", item => ({ ...item, threshold: { kind: "count", min: 11, max: 25 } })],
     ["c4", "command", item => ({ ...item, check: { kind: "command", command: "f".repeat(64) } })],
-    ["c4", "pinned", item => ({ ...item, pinned: [{ path: PINNED, blob: "4".repeat(40) }] })],
+    ["c4", "pinned", item => ({ ...item, pinned: [{ path: PINNED, blob: "4".repeat(40), mode: "100644" }] })],
   ];
   for (const [id, what, change] of edits) {
     const stale = judged(edited(id, change), id);
@@ -177,8 +197,8 @@ test("the result follows the composition rules", () => {
   }
   assert.equal(deliveryReceiptOf(deliveryCriteria("merged")[2]!), "merged");
   assert.equal(deliveryReceiptOf(part9()[2]!), undefined);
-  const pinnedDelivery = deliveryCriteria("merged").map(entry => (entry.id === "c2" ? { ...entry, pinned: [{ path: PINNED, blob: BLOB }] } : entry));
-  const voided = find(composeVerdict(input({ record: record(pinnedDelivery), facts: { delivery: "landed" }, changedPaths: { paths: [PINNED], truncated: false } })).criteria, "c2");
+  const pinnedDelivery = deliveryCriteria("merged").map(entry => (entry.id === "c2" ? { ...entry, pinned: [{ path: PINNED, blob: BLOB, mode: "100644" }] } : entry));
+  const voided = find(composeVerdict(input({ record: record(pinnedDelivery), facts: { delivery: "landed" }, pins: pinsFor(pinnedDelivery, "changed") })).criteria, "c2");
   assert.equal(voided.state, "inconclusive");
   assert.equal(voided.reason, "pinned-changed");
   assert.equal(find(composeVerdict(input()).criteria, "c2").reason, "no-receipt");
@@ -298,18 +318,44 @@ test("handles resolve by form and membership", () => {
   assert.equal(find(ok.criteria, "c0").state, "not-met");
 });
 
-test("a changed pinned file voids met", () => {
+test("met needs every pin to hold at the reviewed head", () => {
   const receipts = [receipt("c4", "pass")];
-  const state = (changedPaths: ComposeInput["changedPaths"]) => find(composeVerdict(input({ receipts, changedPaths })).criteria, "c4");
-  const changed = state({ paths: [PINNED], truncated: false });
-  assert.equal(changed.state, "inconclusive");
-  assert.equal(changed.reason, "pinned-changed");
-  assert.equal(state({ paths: [], truncated: true }).reason, "pinned-changed");
-  assert.equal(state({ paths: ["src/a.ts"], truncated: false }).state, "met");
-  assert.equal(state({ paths: [], truncated: false }).state, "met");
-  assert.equal(find(composeVerdict(input({ receipts: [receipt("c4", "fail")], changedPaths: { paths: [PINNED], truncated: false } })).criteria, "c4").state, "not-met");
-  assert.equal(find(composeVerdict(input({ receipts: [receipt("c1", "pass")], changedPaths: { paths: [], truncated: true } })).criteria, "c1").state, "met");
-  const voided = composeVerdict(input({ receipts, changedPaths: { paths: [PINNED], truncated: false }, report: report({ c4: "not-met" }) }));
+  const composed = (pins: PinResult | undefined, changedPaths: ComposeInput["changedPaths"] = { paths: [], truncated: false }) =>
+    find(composeVerdict(input({ receipts, pins, changedPaths })).criteria, "c4");
+  assert.equal(composed(pinsFor(part9())).state, "met");
+  assert.equal(composed(pinsFor(part9()), { paths: [PINNED], truncated: true }).state, "met", "the change list no longer decides a pin");
+  const unverified: PinState[] = ["capped", "unreadable", "not-run", "unverified"];
+  for (const state of unverified) {
+    const row = composed(pinsFor(part9(), state));
+    assert.equal(row.state, "inconclusive", state);
+    assert.equal(row.reason, "pin-unverified", state);
+  }
+  for (const state of ["changed", "missing", "not-regular"] as PinState[]) {
+    const row = composed(pinsFor(part9(), state));
+    assert.equal(row.state, "inconclusive", state);
+    assert.equal(row.reason, "pinned-changed", state);
+  }
+  for (const [name, pins] of [
+    ["no result", undefined],
+    ["another head", pinsFor(part9(), "holds", OLD)],
+    ["no entry for the criterion", { head: HEAD, criteria: {} }],
+    ["another digest", { head: HEAD, criteria: { c4: { pinDigest: "f".repeat(64), entries: [{ path: PINNED, state: "holds" as const }] } } }],
+    ["no entry for the path", { head: HEAD, criteria: { c4: { pinDigest: pinDigest(part9()[4]!.pinned!), entries: [] } } }],
+    ["two entries for the path", { head: HEAD, criteria: { c4: { pinDigest: pinDigest(part9()[4]!.pinned!), entries: [{ path: PINNED, state: "holds" as const }, { path: PINNED, state: "holds" as const }] } } }],
+    ["an entry that does not hold beside one that does", { head: HEAD, criteria: { c4: { pinDigest: pinDigest(part9()[4]!.pinned!), entries: [{ path: PINNED, state: "holds" as const }, { path: "x", state: "unreadable" as const }] } } }],
+  ] as const) {
+    assert.equal(composed(pins as PinResult | undefined).reason, "pin-unverified", name);
+  }
+  const modified = part9().map(item => (item.id === "c4" ? { ...item, pinned: [{ path: PINNED, blob: BLOB, mode: "100755" as const }] } : item));
+  const fresh = { ...receipt("c4", "pass"), digest: definitionDigest(modified[4]!) };
+  const skewed = find(composeVerdict(input({ record: record(modified), receipts: [fresh], pins: pinsFor(part9()) })).criteria, "c4");
+  assert.equal(skewed.reason, "pin-unverified", "a result for other pins never serves the current pins");
+  assert.equal(find(composeVerdict(input({ record: record(modified), receipts: [fresh], pins: pinsFor(modified) })).criteria, "c4").state, "met");
+
+  const failed = find(composeVerdict(input({ receipts: [receipt("c4", "fail")], pins: pinsFor(part9(), "changed") })).criteria, "c4");
+  assert.equal(failed.state, "not-met", "not-met is never hidden by a pin");
+  assert.equal(find(composeVerdict(input({ receipts: [receipt("c1", "pass")], pins: undefined })).criteria, "c1").state, "met", "an unpinned criterion needs no result");
+  const voided = composeVerdict(input({ receipts, pins: pinsFor(part9(), "changed"), report: report({ c4: "not-met" }) }));
   assert.equal(find(voided.criteria, "c4").state, "inconclusive");
   assert.equal(find(voided.criteria, "c4").contradicted, undefined);
 });
@@ -448,4 +494,30 @@ test("a delivery receipt never records an evaluator contradiction", () => {
     assert.equal(c2.state, delivery === "landed" ? "met" : "not-met");
     assert.equal(c2.contradicted, undefined);
   }
+});
+
+test("a metric receipt composes like a command receipt, needs its pins and goes stale with its definition", () => {
+  const bound = { kind: "bound" as const, atLeast: 100, atMost: 900, unit: "ms" };
+  const metric = base("c6", {
+    check: { kind: "metric", command: DIGEST, name: "bench.ms" }, producer: "host", threshold: bound, pinned: [{ path: PINNED, blob: BLOB, mode: "100644" }],
+  });
+  const criteria = [...part9(), metric];
+  const metricReceipt = (outcome: ObjectiveReceipt["outcome"], item = metric): ObjectiveReceipt => ({
+    handle: `receipt:${RUN}:1:c6`, kind: "metric", subject: "criterion", id: "c6", commit: HEAD, outcome, at: AT, digest: definitionDigest(item),
+    detail: { kind: "metric", observed: outcome === "unknown" ? "ambiguous" : "value", name: "bench.ms", command: DIGEST, bound },
+  });
+  const composed = (receipts: ObjectiveReceipt[], pins: PinResult | null = pinsFor(criteria), rec = record(criteria)) =>
+    find(composeVerdict(input({ record: rec, receipts, pins: pins ?? undefined })).criteria, "c6");
+  assert.equal(composed([metricReceipt("pass")]).state, "met");
+  assert.equal(composed([metricReceipt("fail")]).state, "not-met");
+  assert.equal(composed([metricReceipt("fail")], pinsFor(criteria, "changed")).state, "not-met", "a failing number is never hidden by a pin");
+  const unknown = composed([metricReceipt("unknown")]);
+  assert.deepStrictEqual([unknown.state, unknown.reason], ["inconclusive", "receipt-unknown"]);
+  const changed = composed([metricReceipt("pass")], pinsFor(criteria, "changed"));
+  assert.deepStrictEqual([changed.state, changed.reason], ["inconclusive", "pinned-changed"]);
+  assert.equal(composed([metricReceipt("pass")], null).reason, "pin-unverified");
+  assert.equal(composed([]).reason, "no-receipt");
+  const edited = criteria.map(item => (item.id === "c6" ? { ...item, threshold: { ...bound, atMost: 950 } } : item));
+  const stale = composed([metricReceipt("pass")], pinsFor(edited), record(edited));
+  assert.deepStrictEqual([stale.state, stale.reason], ["inconclusive", "receipt-stale"]);
 });

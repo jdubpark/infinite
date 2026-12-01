@@ -2,15 +2,16 @@ import { findSecret } from "./evidence/secret-scan.js";
 import { commandDigest, CORRECTION_LIMITS } from "./objective-input.js";
 import type { CheckInput, Correction, CorrectionOp, CriterionInput } from "./objective-input.js";
 import { objectiveError, logValue, type ObjectiveErrorCode } from "./objective-record.js";
-import { OBJECTIVE_LIMITS, canonicalBytes, cappedBytes, objectiveRecordSchema, producerOf, recordDigest, thresholdFits } from "./objective-types.js";
-import type { Check, Criterion, LogEntry, ObjectiveRecord, Assumption } from "./objective-types.js";
+import { OBJECTIVE_LIMITS, PINS_RESOLVED_OP, SCHEMA_PROMOTED_OP, canonicalBytes, cappedBytes, objectiveRecordSchema, producerOf, recordDigest, thresholdFits } from "./objective-types.js";
+import type { Check, Criterion, LogEntry, ObjectiveRecord, Assumption, Pin } from "./objective-types.js";
 import { recordDigestFor } from "./objective-digest.js";
 import { SHARED_INPUT_LIMITS, type TeamCommand } from "./schema-primitives.js";
 import { RECORD_DIGEST_BYTES, recordDigestBytes } from "./team-types.js";
 
 export const CORRECTION_LOG = { entries: OBJECTIVE_LIMITS.logEntries - SHARED_INPUT_LIMITS.steeringEntries, bytes: 210 * 1024 } as const;
+export type PinResolution = { commit: string; entries: ReadonlyMap<string, Pin> };
 export type OwnerOpContext = { configured: readonly TeamCommand[]; requestId: string; at: string;
-  rating?: { commit: string; cycle: number } };
+  rating?: { commit: string; cycle: number }; pins?: PinResolution };
 export const REGISTER_OP_NAMES: ReadonlySet<CorrectionOp["op"]> = new Set<CorrectionOp["op"]>(["assumption.set", "rating.record"]);
 const CHANGES_PER_ENTRY = 8;
 
@@ -26,14 +27,15 @@ export function applyOwnerOps(record: ObjectiveRecord, correction: Pick<Correcti
   return applyOps(record, correction.ops, record.version + 1, context);
 }
 
-export function addCreationCriteria(record: ObjectiveRecord, inputs: readonly CriterionInput[], context: OwnerOpContext): ObjectiveRecord {
-  return applyOps(record, inputs.map(criterion => ({ op: "criterion.add", criterion })), record.version, context);
+export function addCreationCriteria(record: ObjectiveRecord, inputs: readonly CriterionInput[], context: OwnerOpContext, promote?: true): ObjectiveRecord {
+  const adds: CorrectionOp[] = inputs.map(criterion => ({ op: "criterion.add", criterion }));
+  return applyOps(record, promote === true ? [{ op: "schema.promote", to: 2 }, ...adds] : adds, record.version, context);
 }
 
-export function criterionFromInput(input: CriterionInput, id: string, configured: readonly TeamCommand[]): Criterion {
+export function criterionFromInput(input: CriterionInput, id: string, configured: readonly TeamCommand[], pinned?: Pin[]): Criterion {
   const check = checkOf(input.check, configured);
   if (input.producer !== undefined && input.producer !== producerOf(check)) fail("objective-criterion-misfit");
-  return verified({ id, origin: "owner", statement: input.statement, check, producer: producerOf(check), threshold: input.threshold, state: "active" });
+  return verified({ id, origin: "owner", statement: input.statement, check, producer: producerOf(check), threshold: input.threshold, ...(pinned === undefined ? {} : { pinned }), state: "active" });
 }
 
 export function withHandle(evidence: readonly string[], prefix: string, handle: string): { evidence: string[]; replaced?: { handle: string; at: number } } {
@@ -56,10 +58,10 @@ function nextId(criteria: readonly Criterion[]): string {
 }
 
 function checkOf(input: CheckInput, configured: readonly TeamCommand[]): Check {
-  if (input.kind !== "command") return input;
+  if (input.kind !== "command" && input.kind !== "metric") return input;
   const digest = commandDigest(input.run);
   if (!configured.some(command => commandDigest(command) === digest)) fail("objective-command-unknown");
-  return { kind: "command", command: digest };
+  return input.kind === "metric" ? { kind: "metric", command: digest, name: input.name } : { kind: "command", command: digest };
 }
 
 function verified(criterion: Criterion): Criterion {
@@ -68,8 +70,11 @@ function verified(criterion: Criterion): Criterion {
   return criterion;
 }
 
-function editOf(current: Criterion, op: EditOp, configured: readonly TeamCommand[]): Criterion {
+function editOf(current: Criterion, op: EditOp, configured: readonly TeamCommand[], resolved: Pin[] | undefined): Criterion {
   const check = op.check !== undefined ? checkOf(op.check, configured) : current.check;
+  if ((check.kind === "metric") !== (current.check.kind === "metric")) fail("objective-criterion-misfit");
+  const pinned = resolved === undefined ? current.pinned : resolved.length === 0 ? undefined : resolved;
+  if (check.kind === "metric" && pinned === undefined) fail("objective-pin-required");
   return verified({
     id: current.id,
     origin: "owner",
@@ -77,6 +82,7 @@ function editOf(current: Criterion, op: EditOp, configured: readonly TeamCommand
     check,
     producer: producerOf(check),
     threshold: op.threshold ?? current.threshold,
+    ...(pinned === undefined ? {} : { pinned }),
     state: "active",
   });
 }
@@ -86,6 +92,10 @@ function applyOps(record: ObjectiveRecord, ops: readonly CorrectionOp[], version
 
   let criteria: Criterion[] = [...record.criteria];
   let assumptions: Assumption[] = [...record.assumptions];
+  let schemaVersion = record.schemaVersion;
+  let promoted = false;
+  let metricAdded = false;
+  let pinsSet = false;
   const entries: LogEntry[] = [];
   let seq = (record.log[record.log.length - 1]?.seq ?? 0) + 1;
   const log = (op: string, id: string, before: Criterion | undefined, after: Criterion): void => {
@@ -105,7 +115,24 @@ function applyOps(record: ObjectiveRecord, ops: readonly CorrectionOp[], version
     entries.push(entry);
   };
 
+  const pinsOf = (paths: readonly string[]): Pin[] => paths.map(path => {
+    const found = context.pins?.entries.get(path);
+    if (found === undefined) fail("objective-pin-unresolved");
+    return found;
+  });
+  const pinsResolved = (id: string, paths: readonly string[]): void => {
+    pinsSet = true;
+    register(PINS_RESOLVED_OP, id, undefined, { commit: context.pins!.commit, paths }, `record:pins:${id}`);
+  };
+
   for (const op of ops) {
+    if (op.op === "schema.promote") {
+      if (schemaVersion !== 1) fail("objective-promotion-unneeded");
+      schemaVersion = 2;
+      promoted = true;
+      register(SCHEMA_PROMOTED_OP, "schema", { schemaVersion: 1 }, { schemaVersion: 2 }, "record:schema");
+      continue;
+    }
     if (op.op === "assumption.set") {
       const target = record.assumptions.find(item => item.id === op.id);
       if (target?.test.kind !== "owner" || target.origin === "member") fail("objective-assumption-target");
@@ -152,9 +179,11 @@ function applyOps(record: ObjectiveRecord, ops: readonly CorrectionOp[], version
       continue;
     }
     if (op.op === "criterion.add") {
-      const created = criterionFromInput(op.criterion, nextId(criteria), context.configured);
+      const created = criterionFromInput(op.criterion, nextId(criteria), context.configured, op.criterion.pins === undefined ? undefined : pinsOf(op.criterion.pins));
+      metricAdded ||= created.check.kind === "metric";
       criteria = [...criteria, created];
       log("criterion.added", created.id, undefined, created);
+      if (op.criterion.pins !== undefined) pinsResolved(created.id, op.criterion.pins);
       continue;
     }
     const current = record.criteria.find(item => item.id === op.id);
@@ -175,11 +204,14 @@ function applyOps(record: ObjectiveRecord, ops: readonly CorrectionOp[], version
       log("criterion.retired", current.id, current, retired);
       continue;
     }
-    const edited = editOf(current, op, context.configured);
+    const edited = editOf(current, op, context.configured, op.pins === undefined ? undefined : pinsOf(op.pins));
     criteria[index] = edited;
     log("criterion.edited", current.id, current, edited);
+    if (op.pins !== undefined && op.pins.length > 0) pinsResolved(current.id, op.pins);
   }
 
+  if ((metricAdded || pinsSet) && schemaVersion === 1) fail("objective-promotion-required");
+  if (promoted && !metricAdded && !pinsSet) fail("objective-promotion-unneeded");
   if (criteria.filter(item => item.state === "active").length > L.activeCriteria || criteria.length > L.criteria) {
     fail("objective-criteria-limit");
   }
@@ -188,7 +220,7 @@ function applyOps(record: ObjectiveRecord, ops: readonly CorrectionOp[], version
     fail("objective-log-full");
   }
 
-  const body = { ...record, version, criteria, assumptions, log: fullLog };
+  const body = { ...record, schemaVersion, version, criteria, assumptions, log: fullLog };
   const sealed: ObjectiveRecord = { ...body, digest: recordDigest(body) };
   if (cappedBytes(sealed) > L.cappedBytes) fail("objective-too-large");
   if (recordDigestBytes(recordDigestFor(sealed, context.configured)) > RECORD_DIGEST_BYTES) fail("objective-digest-too-large");

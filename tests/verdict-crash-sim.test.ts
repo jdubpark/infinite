@@ -208,6 +208,11 @@ class DiskHarness {
           if (pass === undefined || pass.head !== head) return undefined;
           return pass.pending ? "pending" : (pass.receipts ?? []);
         },
+        reviewedPins: (runId, head) => {
+          const pass = this.world.passes.get(runId);
+          if (pass === undefined || pass.head !== head) return undefined;
+          return pass.pending ? "pending" : pass.pins;
+        },
       },
       now: () => AT,
       uuid: () => { this.world.uuids += 1; return uuidOf(this.world.uuids); },

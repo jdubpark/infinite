@@ -214,7 +214,7 @@ test("an unreadable record is kept and never rewritten", async () => {
   const f = fixture(), teams = f.openTeam();
   try {
     const invalidId = randomUUID(), newerId = randomUUID();
-    const invalid = { schemaVersion: 1, junk: true }, newer = { schemaVersion: 2, future: "x" };
+    const invalid = { schemaVersion: 1, junk: true }, newer = { schemaVersion: 3, future: "x" };
     f.writeRecord("goal", invalidId, { goal: legacyGoal({ id: invalidId }), receipts: {}, fingerprint: "fixture", objectiveRecord: invalid });
     f.writeRecord("goal", newerId, { goal: legacyGoal({ id: newerId }), receipts: {}, fingerprint: "fixture", objectiveRecord: newer });
     const damagedId = randomUUID();

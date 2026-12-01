@@ -2067,6 +2067,86 @@ mission subteams, and handoff runs have no record of their own. The relay does n
 carry the record or its corrections. Its assumptions, open questions, and derived
 criteria come from the intent check; see [Intent check](#intent-check).
 
+A record has one of two schema versions.
+
+- Version 1 is what every new record gets. A criterion in it has no `metric`
+  check, no `bound` threshold, and no pins.
+- Version 2 lets a criterion hold a `metric` check, a `bound` threshold
+  (`atMost`, `atLeast`, or both, with an optional unit label), and pins. A
+  `metric` criterion needs an owner origin, at least one pin, and a `bound`.
+  A derived criterion never holds a `metric` check or pins.
+- A record reaches version 2 only through the owner op `schema.promote`, which
+  logs a `schema.promoted` entry. The op is refused with
+  `objective-promotion-unneeded` unless the same correction adds a `metric`
+  criterion or sets pins, and a correction that does either on a version 1 record without it is
+  refused with `objective-promotion-required`. Nothing demotes a record. A
+  version 2 record has exactly one `schema.promoted` entry, and a version 1
+  record has none.
+- Rebuilding a version before the promotion gives a version 1 record with its
+  original digest. Rebuilding the promotion version or later keeps version 2.
+- The intent check can never add a `metric` check, a `bound`, or pins. Only
+  the owner route and the goal create body can (see below).
+- Rollback: a host from before this change reads a version 2 record as
+  `record-newer`, so the goal runs without its criteria. Do not roll back after
+  the first promotion. It also leaves the goal's stored metrics as they are
+  once a cycle carries bounds: its curve reads empty and it records no new
+  numbers for that goal (see the Rollback paragraph under Reported numbers).
+
+**Owner pins and metric criteria.** On `POST /api/goals/:id/record` and in the
+`criteria` of `POST /api/goals`, the owner can add a criterion with a `metric`
+check and pin files to any criterion.
+
+- A `metric` check takes `run` (a configured team command, like a `command`
+  check) and a `name` that matches `[a-z][a-z0-9_.-]{0,39}`. Its threshold is a
+  `bound`: `atMost`, `atLeast`, or both, and an optional `unit` label. The
+  criterion needs `pins`. A metric criterion with no pins is refused with
+  `400` and `objective-op-invalid`.
+- `pins` is a list of 1 to 8 repository paths, each naming one file once.
+  `criterion.add` takes it on the criterion. `criterion.edit` takes it too:
+  leaving it out keeps the current pins, a new list replaces them, and an empty
+  list removes them. An empty list on a metric criterion is refused with `400`
+  and `objective-pin-required`. An edit never turns a check into or out of
+  `metric` (`objective-criterion-misfit`); retire the criterion and add a new
+  one. An edit may change a metric criterion's `name`, `run`, bound and pins.
+- Pins resolve against the tip of the project's base branch in the host's
+  mirror, at the moment the owner pins. The host reads the branch once with
+  `git rev-parse` and looks every path up at that commit. A pin stores the blob
+  and the file mode. The correction's answer shows the commit: the CLI prints
+  `pinned at COMMIT` under each pinned criterion, and the log holds a
+  `pins.resolved` entry (`target` the criterion, `after` the commit and the
+  paths) in the same version as the add or edit. A pin op writes that entry
+  beside its criterion entry, so both count against the correction log budget.
+  The entry is no-op when the record is rebuilt to an earlier version.
+- A path that is missing, a symlink, a submodule, a directory or unreadable
+  refuses the whole correction with `409` and `objective-pin-unresolved`.
+  Nothing is written. A project with no source, a laptop-mode project, or a
+  GitHub project whose mirror has not yet fetched, refuses metric criteria and
+  pins with `409` and `objective-pins-unavailable`. A project whose mirror
+  cannot be read does the same.
+- Pins count toward the criterion's 2,048 canonical bytes. A criterion whose
+  pins make it longer is refused with `400` and `objective-criterion-too-large`.
+- Both need `objective.register: "on"`, because only a reviewed register pass
+  can check a pin. Otherwise the request is refused with `409` and
+  `objective-register-off`, before any file is read.
+- The first metric criterion needs the promotion in the same correction:
+  `{ "op": "schema.promote", "to": 2 }` beside the add. A promotion must come
+  with the metric criterion or the pins that need it. A create body says so
+  with `promote: true`. A body with a metric criterion and no `promote` is
+  refused with `409` and `objective-promotion-required`; `promote: true`
+  without a metric criterion or pins is refused with `objective-promotion-unneeded`.
+  The host never adds the promotion itself. Pins on any criterion of a version 1
+  record need the same promotion.
+- The host reads git before it queues the request, never inside the goal's
+  queue. A replayed request returns its first answer without reading git, so it
+  works while the mirror is down. A request refused by a gate reads nothing. The
+  queued step checks both again and is the authority.
+- The CLI sends these through `infinite goal record ID apply --file PATH`,
+  with the ops in the file.
+- Relay: the create route is owner-only and already carries `criteria`, so a
+  goal created over the relay can carry a metric criterion, its bound, `pins`
+  and `promote`. They are request fields. The record, its log and the
+  `pins.resolved` entry stay off the relay, and no view gains a field.
+
 With `extendMinutes` above 0, the host moves the deadline forward when it arrives,
 if the active team has a member with attention activity within the stall window
 (`teams.stallMinutes`, default 30). The new deadline is the later of now or the
@@ -2433,7 +2513,13 @@ A profile on a limited provider is skipped. The router does not avoid `evaluator
 
 Two rules apply on top:
 
-- A criterion whose `pinned` file changed in the run cannot be `met`. It is `inconclusive` (`pinned-changed`) until the owner pins the new blob. A change list that is cut short voids `met` for every pinned criterion.
+- A criterion with `pinned` files:
+  - **When `met` is allowed.** The reviewed pass looked every pinned path up at the reviewed head (`git ls-tree`, one lookup per distinct path, before the artifact reads) and found a regular file (mode `100644` or `100755`) with the pinned blob and mode. The pass's result is for this head, and its digest equals the digest of the criterion's current pins.
+  - **`pinned-changed`.** A path is `changed` (other blob or mode), `missing` (the commit lists no entry) or `not-regular` (symlink, submodule or directory). The criterion is `inconclusive` until the owner pins again or restores the file.
+  - **`pin-unverified`.** The host could not establish the comparison: `capped`, `unreadable`, `not-run` or `unverified` (the criterion was added or re-pinned while the pass ran), no result, a result for another head or other pins, or a wrong number of entries. The criterion is `inconclusive`.
+  - **Where it lives.** One state per path sits beside the receipts on the run's sealed register state, not on the record and in no view. Only a reviewed pass writes it; a check pass writes none.
+  - **Cap.** At most 72 distinct paths are looked up per pass; later paths are `capped`.
+  - A `not-met` is never raised or hidden by a pin. The change list no longer decides a pin.
 - When a host criterion's receipt and the evaluator disagree (`met` against `not-met`), the receipt stands and the record's log gets an `evaluator-contradicted-receipt` entry. An evaluator `inconclusive` is no contradiction. A `merged` or `landed` criterion records none either: the evaluator answered before the delivery.
 
 The composed result is `not-met` when any criterion is `not-met`, whoever produced it. Otherwise it is `inconclusive` when any criterion is `inconclusive`, or when there are no active criteria. Otherwise it is `met`. A `pending-owner` criterion never blocks `met`. `c0` is always an evaluator criterion, so every composed result holds an agent judgement.
@@ -2458,7 +2544,7 @@ The composed result is `not-met` when any criterion is `not-met`, whoever produc
 - **On the run:** `run.assessment`, with ids, enumerations, and counts only: the verdict id, revision, head, kind (`reviewed` or `no-change`), the composed result, the evaluator's result, the reason, the four counts, and each criterion's state. It reaches every team view and relay device.
 - **In the record:** each active criterion's `latest` (`{ state, verdictId }`, never a note) and one `verdict.recorded` log entry per verdict (a late verdict, below, is another verdict), plus one `evaluator-contradicted-receipt` entry for each contradicted criterion. Verdict entries write only while the log stays under 300 entries and 160 KiB.
 - **In the ledger:** one `objective_verdicts` row per verdict, in the evidence store module `objective-verdicts`, projected from the run's `verdict.recorded` event. The row holds the verdict id, blind indexes of the project and the goal, the run id, the cycle, the revision, the kind, the record version, the rubric version, the evaluator's profile id, provider, model, and family, the flags `shared_family` and `also_reviewed`, the composed and the evaluator's result, the reason, one count per state, and the time. It holds no note, handle, or other text. A run revision can hold several verdicts, and the newest row wins. Rows are kept 730 days, and a deleted run's rows are marked, not removed.
-- **Reasons.** A verdict carries at most one of four reasons: `no-independent-evaluator`, `evaluator-unavailable`, `record-unavailable`, and `context-too-large`. A criterion carries at most one of eight: `no-receipt`, `receipt-unknown`, `receipt-stale`, `before-delivery`, `pinned-changed`, `unresolved-evidence`, `not-assessed`, and `no-evaluator`.
+- **Reasons.** A verdict carries at most one of four reasons: `no-independent-evaluator`, `evaluator-unavailable`, `record-unavailable`, and `context-too-large`. A criterion carries at most one of nine: `no-receipt`, `receipt-unknown`, `receipt-stale`, `before-delivery`, `pinned-changed`, `pin-unverified`, `unresolved-evidence`, `not-assessed`, and `no-evaluator`.
 - **In events:** fixed text with a result and counts. They never hold evaluator text.
 
 **Late delivery receipts.** A verdict comes before the delivery, so a `merged` or `landed` criterion first reads `inconclusive` (`before-delivery`). Later the host's outcome ledger can show the delivery, and the team service composes the verdict again. Two definitions apply:
@@ -2582,7 +2668,17 @@ The host keeps those numbers per run and per goal cycle, and the owner reads the
 - `configured` and `label` come from the project's checks at the time of the read. `label` is the command and its arguments joined by spaces, cut at 200 characters (code points, so no character is split). A series whose command is no longer configured has `configured: false` and no `label`; a client can show its name and a short prefix of its digest. The read compares only with the project's configured checks. When the team established a run's checks, or the run verifies with its own check list from a handoff, a series reads as configured, with a label, only when its command is also among the project's checks; for a project that configures none, never.
 - `omittedSeries` counts the series past 8. `omittedValues` sums the entries' `more`. `dropped` is the goal's count of entries retention removed.
 
-The roles are owner, controller, and viewer, as for the objective record and verdicts reads. An unknown goal is `404`. The relay refuses the path, so a relay device never reads a number. No web, phone, or CLI view shows the curve yet.
+The roles are owner, controller, and viewer, as for the objective record and verdicts reads. An unknown goal is `404`. The relay allows this one `GET` (`remote-access.ts`), so a relay device reads the curve and the bounds below. The phone shows the curve (`GoalDetail`) and does not read `bounds`; no web or CLI view shows the curve yet.
+
+**Metric criteria and the bound overlay.** A `metric` criterion (see Owner pins and metric criteria under the Objective Record) names a configured team command and a metric name, and carries a `bound` and pins. At a reviewed head, the register pass reads the reviewed observations for that `(command, name)`, the same numbers this section stores, and writes one receipt of kind `metric`.
+
+- The outcome is `pass` when the number is inside the bound and `fail` when it is outside. Both edges are inclusive, the comparison is exact, and the host never converts units. Every other case is `unknown`, which composes as `receipt-unknown`: the command is no longer configured, no observation exists (a failed check records none, and a command configured twice records only its first row), or the observation is `ambiguous` or `invalid`. A failing check can never produce `not-met`.
+- The receipt's detail holds `observed` (`value`, `ambiguous`, `invalid`, `absent`, or `not-configured`), the name, the command digest and the bound. It never holds the number. The number stays only in the metric storage above. The evaluator sees the bound and the receipt's outcome, never the number.
+- The receipt carries the digest of the criterion's definition (check, threshold and pins). An edit between the pass and the verdict gives `receipt-stale`.
+- `met` also needs the pins to hold at the reviewed head. A pin that changed gives `pinned-changed`, and a missing or skewed pin result gives `pin-unverified`.
+- Only the reviewed pass reads metric criteria. A check pass does not.
+
+When the goal settles a cycle at a reviewed head, it also copies at most 8 bounds (8 is the most active criteria a record can hold, so no bound is dropped), one per metric receipt of that run's reviewed pass, into the cycle's entry: `criterion`, `digest`, `command`, `name`, and the bound's `atMost`, `atLeast` and `unit`. A cycle whose reviewed pass is still pending stores none, and a later poll of the same run replaces the entry with the bounds once the pass is done. A goal that has released the run before the pass finished gets them on a later poll: each poll gives the entry of the goal's newest cycle that has one, if it has no bounds, the bounds of the run's done reviewed pass at the entry's own head, and never changes its values. Three cases keep none: the run's record is gone, the pass never finishes or its head is no longer the reviewed head, and a cycle whose pass finishes after a newer cycle already has an entry. A cycle without a reviewed pass stores none. The curve attaches to each point the bounds of its own cycle for that series, as `bounds` entries keyed by `criterion` and `digest` (the command and name are the series'). Two criteria with different bounds on one series both show. Retiring a criterion stops new overlays, and its old cycles keep theirs. Later edits do not change a stored overlay.
 
 **What a number means.** The host observed that a configured check ran at the head, passed, and printed the line. It does not establish that the quantity was measured or that the name means what it says. The check runs on the head the team wrote, so the team's code decides what it prints. Read a curve as what the checks reported, not as evidence of an outcome.
 
@@ -4511,7 +4607,7 @@ mutation returns the current Goal or Team record.
 | `POST /api/goals/:id/pause`, `/resume`, `/cancel` | `requestId`, `revision` | Owner |
 | `POST /api/goals/:id/extend` | `requestId`, `revision`, `minutes` (5–1,440) | Owner |
 | `GET /api/goals/:id/verdicts` | None; returns each cycle's provisional verdict with its criteria; the relay refuses it | Owner, controller, or viewer |
-| `GET /api/goals/:id/metrics` | None; returns the curve of numbers the goal's checks reported (see [Reported numbers](#reported-numbers)); the relay refuses it | Owner, controller, or viewer |
+| `GET /api/goals/:id/metrics` | None; returns the curve of numbers the goal's checks reported (see [Reported numbers](#reported-numbers)); the relay allows it, and the read carries each point's metric-criterion bounds | Owner, controller, or viewer |
 | `POST /api/goals/:id/outcome` | `requestId`, `revision`, `result`, `summary`, `evidence`; optional `verdictId` and `continue` (see [Verdicts](#verdicts)) | Owner/controller |
 
 Creation requires `requestId` (UUID), `projectId`, `title` (up to 100 characters),

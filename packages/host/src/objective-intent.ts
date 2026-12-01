@@ -3,8 +3,8 @@ import { z } from "zod";
 import { canonicalJson } from "./evidence/crypto.js";
 import { findSecret } from "./evidence/secret-scan.js";
 import { recordDigestFor } from "./objective-digest.js";
-import { commandDigest, criterionInputSchema } from "./objective-input.js";
-import type { CriterionInput } from "./objective-input.js";
+import { commandDigest, intentCriterionSchema } from "./objective-input.js";
+import type { IntentCriterionInput } from "./objective-input.js";
 import { CORRECTION_LOG, criterionFromInput, nextCriterionId } from "./objective-ops.js";
 import { INTENT_OPS, logValue, objectiveError } from "./objective-record.js";
 import { assertLogRoom, nextRecordId, nextSeq, sealRecord } from "./objective-write.js";
@@ -108,9 +108,9 @@ function splitDerived(raw: unknown): { derivedFrom: string; rest: Record<string,
   return { derivedFrom, rest };
 }
 
-function criterionVerdict(raw: unknown, statement: IntentStatement | undefined, configured: readonly TeamCommand[]): Verdict<{ input: CriterionInput; derivedFrom: string }> {
+function criterionVerdict(raw: unknown, statement: IntentStatement | undefined, configured: readonly TeamCommand[]): Verdict<{ input: IntentCriterionInput; derivedFrom: string }> {
   const split = splitDerived(raw);
-  const parsed = split ? criterionInputSchema.safeParse(split.rest) : undefined;
+  const parsed = split ? intentCriterionSchema.safeParse(split.rest) : undefined;
   if (!split || !parsed?.success) return { ok: false, drop: "shape" };
   if (findSecret(raw, NO_OWN)) return { ok: false, drop: "secret" };
   const texts = statement ? [statement.objective, ...statement.directions] : [];
@@ -273,7 +273,7 @@ function addItem(draft: Draft, item: IntentItem, env: Env): Step {
   return { ok: true, draft: next, effect };
 }
 
-function addCriterion(draft: Draft, input: CriterionInput, derivedFrom: string, env: Env): Step {
+function addCriterion(draft: Draft, input: IntentCriterionInput, derivedFrom: string, env: Env): Step {
   if (draft.criteria.filter(item => item.state === "active").length >= L.activeCriteria || draft.criteria.length >= L.criteria) {
     return { ok: false, drop: "cap" };
   }

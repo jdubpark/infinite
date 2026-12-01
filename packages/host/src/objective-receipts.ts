@@ -1,20 +1,22 @@
 import { createHash } from "node:crypto";
+import type { CheckObservation } from "./check-observations.js";
 import { canonicalJson } from "./evidence/crypto.js";
 import type { StreamRead } from "./git-stream.js";
 import { parseCitation, qualifyingEntries, quotePresent } from "./objective-citations.js";
 import { commandDigest } from "./objective-input.js";
-import type { AssumptionTest, Check, Criterion, ObjectiveRecord, Threshold } from "./objective-types.js";
+import type { AssumptionTest, Bound, Check, Criterion, CriterionThreshold, ObjectiveRecord, Threshold } from "./objective-types.js";
 import type { TeamCheck, TeamCommand } from "./team-types.js";
 
 export const PASS_LIMITS = { subjects: 40, reads: 40 } as const;
 export type PassKind = "reviewed" | "check";
-export type ReceiptKind = "command" | "artifact" | "citation";
+export type ReceiptKind = "command" | "artifact" | "citation" | "metric";
 export type ReceiptOutcome = "pass" | "fail" | "unknown";
 export type ReadState = "read" | "too-large" | "read-failed" | "not-run";
 export type ReceiptDetail =
   | { kind: "command"; observed: "passed" | "failed" | "interrupted" | "running" | "absent" | "not-configured"; round?: number }
   | { kind: "artifact"; read: ReadState; problem?: "not-text" | "not-json" | "no-array" | "threshold-misfit" | "schema-deferred" | "empty" | "deadline" | "stalled";
       total?: number; qualifying?: number }
+  | { kind: "metric"; observed: "value" | "ambiguous" | "invalid" | "absent" | "not-configured"; name: string; command: string; bound: Bound }
   | { kind: "citation"; read: ReadState; problem?: "outside-unchecked" | "malformed" | "not-text" | "deadline" | "stalled"; present?: boolean };
 export type ObjectiveReceipt = {
   handle: string;
@@ -22,12 +24,13 @@ export type ObjectiveReceipt = {
   commit: string; outcome: ReceiptOutcome; at: string; detail: ReceiptDetail; digest?: string;
 };
 export type Subject =
-  | { subject: "criterion"; id: string; check: Extract<Check, { kind: "command" | "artifact" }>; threshold: Threshold; pinned?: Criterion["pinned"] }
+  | { subject: "criterion"; id: string; check: Extract<Check, { kind: "command" | "artifact" | "metric" }>; threshold: CriterionThreshold; pinned?: Criterion["pinned"] }
   | { subject: "assumption"; id: string; test: Extract<AssumptionTest, { kind: "command" | "artifact" | "citation" }> };
 export type BlobResult = StreamRead | { state: "not-run"; why: "deadline" | "stalled" };
 export type PassInput = {
   runId: string; revision: number; kind: PassKind; head: string; at: string;
   checks: readonly TeamCheck[]; configured: readonly TeamCommand[]; blobs: ReadonlyMap<string, BlobResult>;
+  observations?: readonly CheckObservation[];
 };
 
 type CommandObserved = Extract<ReceiptDetail, { kind: "command" }>["observed"];
@@ -41,9 +44,14 @@ const isCommandOrArtifact = (check: Check): check is Extract<Check, { kind: "com
 export function passSubjects(record: ObjectiveRecord, kind: PassKind): Subject[] {
   const subjects: Subject[] = [];
   for (const criterion of record.criteria) {
-    if (criterion.state !== "active" || !isCommandOrArtifact(criterion.check)) continue;
-    if (kind === "check" && criterion.check.kind !== "command") continue;
-    subjects.push({ subject: "criterion", id: criterion.id, check: criterion.check, threshold: criterion.threshold, ...(criterion.pinned === undefined ? {} : { pinned: criterion.pinned }) });
+    const { check, threshold } = criterion;
+    if (criterion.state !== "active") continue;
+    if (check.kind === "metric") {
+      if (kind !== "reviewed" || threshold.kind !== "bound") continue;
+    } else if (!isCommandOrArtifact(check) || threshold.kind === "bound" || (kind === "check" && check.kind !== "command")) {
+      continue;
+    }
+    subjects.push({ subject: "criterion", id: criterion.id, check, threshold, ...(criterion.pinned === undefined ? {} : { pinned: criterion.pinned }) });
   }
   for (const assumption of record.assumptions) {
     const { test } = assumption;
@@ -111,9 +119,10 @@ function resultOf(subject: Subject, input: PassInput, rounds: Rounds): Result {
   if (subject.subject === "criterion") {
     const { check } = subject;
     if (check.kind === "command") return commandResult(subject, check.command, input, rounds);
-    return artifactResult({
-      path: check.path, pointer: check.count, schema: check.schema, threshold: subject.threshold, criterion: true,
-    }, input);
+    const { threshold } = subject;
+    if (check.kind === "metric") return metricResult(check, threshold, input, rounds);
+    if (threshold.kind === "bound") return { commit: input.head, outcome: "unknown", detail: { kind: "artifact", read: "not-run", problem: "threshold-misfit" } };
+    return artifactResult({ path: check.path, pointer: check.count, schema: check.schema, threshold, criterion: true }, input);
   }
   const { test } = subject;
   if (test.kind === "command") return commandResult(subject, test.command, input, rounds);
@@ -133,6 +142,19 @@ function commandResult(subject: Subject, digest: string, input: PassInput, round
     ? { kind: "command", observed }
     : { kind: "command", observed, round: rounds.number };
   return { commit: entry?.headCommit ?? input.head, outcome: configured ? commandOutcome(subject, observed) : "unknown", detail };
+}
+
+function metricResult(check: Extract<Check, { kind: "metric" }>, threshold: CriterionThreshold, input: PassInput, rounds: Rounds): Result {
+  const bound: Bound = threshold.kind === "bound" ? threshold : { kind: "bound" };
+  const found = (input.observations ?? []).find(item => item.command === check.command && item.name === check.name && item.head === input.head);
+  const configured = rounds.configured.has(check.command);
+  const observed = !configured ? "not-configured" : found === undefined ? "absent" : found.state;
+  const detail: ReceiptDetail = { kind: "metric", observed, name: check.name, command: check.command, bound };
+  if (!configured || found === undefined || found.state !== "value" || found.value === undefined || threshold.kind !== "bound") {
+    return { commit: input.head, outcome: "unknown", detail };
+  }
+  const inside = (bound.atLeast === undefined || found.value >= bound.atLeast) && (bound.atMost === undefined || found.value <= bound.atMost);
+  return { commit: input.head, outcome: inside ? "pass" : "fail", detail };
 }
 
 function commandOutcome(subject: Subject, observed: CommandObserved): ReceiptOutcome {

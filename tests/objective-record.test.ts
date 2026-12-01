@@ -392,7 +392,8 @@ test("a stored record is read strictly", () => {
   ];
   for (const raw of damaged) assert.deepEqual(readStoredRecord(raw, owner), invalid);
   assert.deepEqual(readStoredRecord(record, { kind: "goal", goalId: OTHER_GOAL_ID }), invalid);
-  assert.deepEqual(readStoredRecord({ schemaVersion: 2, future: true }, owner), { kind: "unavailable", reason: "record-newer" });
+  assert.deepEqual(readStoredRecord({ schemaVersion: 3, future: true }, owner), { kind: "unavailable", reason: "record-newer" });
+  assert.deepEqual(readStoredRecord({ schemaVersion: 2, future: true }, owner), invalid);
 });
 
 test("the view returns a version and its log", () => {
@@ -565,6 +566,18 @@ test("register refusals have fixed codes and sentences", () => {
     assert.equal(error.status, status, code);
     assert.equal(error.code, code);
     assert.equal(error.message, message);
+  }
+});
+
+test("pin refusals have fixed codes and sentences", () => {
+  const expected: [ObjectiveErrorCode, number, string][] = [
+    ["objective-pins-unavailable", 409, "Metric criteria and pinned files need a GitHub project whose mirror has fetched its base branch."],
+    ["objective-pin-unresolved", 409, "A pinned path is not a regular file at the tip of the project's base branch."],
+    ["objective-pin-required", 400, "A metric criterion needs at least one pinned file."],
+  ];
+  for (const [code, status, message] of expected) {
+    assert.deepEqual(OBJECTIVE_ERRORS[code], { status, message }, code);
+    assert.equal(objectiveError(code).code, code);
   }
 });
 

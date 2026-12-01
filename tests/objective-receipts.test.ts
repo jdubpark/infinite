@@ -5,6 +5,7 @@ import { commandDigest } from "../packages/host/src/objective-input.js";
 import { definitionDigest, passReads, passSubjects, receiptsFor } from "../packages/host/src/objective-receipts.js";
 import type { BlobResult, PassInput, Subject } from "../packages/host/src/objective-receipts.js";
 import type { Assumption, AssumptionTest, Check, Criterion, ObjectiveRecord, Threshold } from "../packages/host/src/objective-types.js";
+import type { CheckObservation } from "../packages/host/src/check-observations.js";
 import type { TeamCheck, TeamCommand } from "../packages/host/src/team-types.js";
 
 const HEAD = "1".repeat(40);
@@ -274,4 +275,60 @@ test("member and owner tests are never planned, reads keep their own cap, and a 
   const [missing] = receiptsOf([], [assumption("a2", { kind: "artifact", path: ENTRIES, count: "/entries", threshold: { kind: "count", min: 1 } })]);
   assert.equal(missing?.outcome, "unknown");
   assert.deepStrictEqual(missing?.detail, { kind: "artifact", read: "not-run", problem: "deadline" });
+});
+
+const BENCH_NAME = "bench.ms";
+const metricCriterion = (bound: Extract<Criterion["threshold"], { kind: "bound" }> = { kind: "bound", atLeast: 100, atMost: 900, unit: "ms" }): Criterion => ({
+  ...criterion("c9", { kind: "metric", command: RANK_DIGEST, name: BENCH_NAME }, bound), pinned: [{ path: ENTRIES, blob: "3".repeat(40), mode: "100644" }],
+});
+const observation = (value: number | undefined, extra: Partial<CheckObservation> = {}): CheckObservation => ({
+  command: RANK_DIGEST, name: BENCH_NAME, revision: 1, round: 1, head: HEAD, at: AT, state: value === undefined ? "invalid" : "value", ...(value === undefined ? {} : { value }), ...extra,
+});
+const metricReceipt = (parts: Partial<PassInput>, criteria: Criterion[] = [metricCriterion()]) =>
+  receiptsFor(passSubjects(record({ criteria }), "reviewed"), passInput({ checks: [check(RANK, "passed", 1)], configured: [RANK], ...parts }))[0]!;
+
+test("a metric receipt compares the reviewed number with an inclusive bound and keeps no number", () => {
+  const outcomes = [[99.99, "fail"], [100, "pass"], [500, "pass"], [900, "pass"], [900.01, "fail"]] as const;
+  for (const [value, outcome] of outcomes) {
+    const found = metricReceipt({ observations: [observation(value)] });
+    assert.equal(found.outcome, outcome, String(value));
+    assert.equal(found.kind, "metric");
+    assert.deepStrictEqual(found.detail, { kind: "metric", observed: "value", name: BENCH_NAME, command: RANK_DIGEST, bound: { kind: "bound", atLeast: 100, atMost: 900, unit: "ms" } });
+    assert.equal(found.digest, definitionDigest(metricCriterion()));
+  }
+  const inside = metricReceipt({ observations: [observation(777.25)] });
+  assert.equal(inside.outcome, "pass");
+  assert.equal(JSON.stringify(inside).includes("777"), false, "the receipt never holds the value");
+  const upper = [{ kind: "bound", atMost: 2 }, 2, "pass"] as const;
+  const lower = [{ kind: "bound", atLeast: 2 }, 2, "pass"] as const;
+  for (const [bound, value, outcome] of [upper, lower, [{ kind: "bound", atMost: 2 }, 2.5, "fail"], [{ kind: "bound", atLeast: 2 }, 1.5, "fail"]] as const) {
+    assert.equal(metricReceipt({ observations: [observation(value)] }, [metricCriterion(bound)]).outcome, outcome, JSON.stringify([bound, value]));
+  }
+});
+
+test("a metric receipt is unknown unless the command is configured and a value was recorded at the reviewed head", () => {
+  const unknown: [string, Partial<PassInput>, string][] = [
+    ["no observation", { observations: [] }, "absent"],
+    ["no observation list", {}, "absent"],
+    ["a failed check records nothing", { checks: [check(RANK, "failed", 1)], observations: [] }, "absent"],
+    ["ambiguous", { observations: [observation(undefined, { state: "ambiguous" })] }, "ambiguous"],
+    ["invalid", { observations: [observation(undefined)] }, "invalid"],
+    ["another name", { observations: [observation(5, { name: "other" })] }, "absent"],
+    ["another command", { observations: [observation(5, { command: TESTS_DIGEST })] }, "absent"],
+    ["another head", { observations: [observation(5, { head: OTHER })] }, "absent"],
+    ["the command is no longer configured", { configured: [TESTS], observations: [observation(5)] }, "not-configured"],
+  ];
+  for (const [name, parts, observed] of unknown) {
+    const found = metricReceipt(parts);
+    assert.equal(found.outcome, "unknown", name);
+    assert.equal((found.detail as { observed: string }).observed, observed, name);
+  }
+});
+
+test("a metric criterion joins only the reviewed pass", () => {
+  const rec = record({ criteria: [metricCriterion(), criterion("c1", { kind: "command", command: RANK_DIGEST })] });
+  assert.deepStrictEqual(passSubjects(rec, "reviewed").map(subject => subject.id), ["c9", "c1"]);
+  assert.deepStrictEqual(passSubjects(rec, "check").map(subject => subject.id), ["c1"]);
+  const retired = { ...metricCriterion(), state: "retired" as const };
+  assert.deepStrictEqual(passSubjects(record({ criteria: [retired] }), "reviewed"), []);
 });

@@ -9,8 +9,11 @@ import { memberEntryId, type MemberEntryPost } from "../packages/host/src/eviden
 import { EvidenceStore, evidenceDatabasePath } from "../packages/host/src/evidence/store.js";
 import { commandDigest } from "../packages/host/src/objective-input.js";
 import { runRecord } from "../packages/host/src/objective-record.js";
+import type { PinResult } from "../packages/host/src/pin-result.js";
+import { composeVerdict } from "../packages/host/src/verdict-compose.js";
 import type { ObjectiveReceipt } from "../packages/host/src/objective-receipts.js";
 import { sealRecord } from "../packages/host/src/objective-write.js";
+import { promotedSeal } from "./objective-v2-fixture.js";
 import type { Assumption, ObjectiveRecord } from "../packages/host/src/objective-types.js";
 import type { Project } from "../packages/host/src/types.js";
 import type { TeamCheck, TeamCommand, TeamRun } from "../packages/host/src/team-types.js";
@@ -26,7 +29,7 @@ type Internal = {
 };
 const internal = (teams: TeamService) => teams as unknown as Internal;
 
-type Tests = { drain(): void; idle(): Promise<void>; pending(runId: string): boolean; receipts(runId: string): ObjectiveReceipt[] | undefined };
+type Tests = { reviewedPins(runId: string, head: string): PinResult | "pending" | undefined; drain(): void; idle(): Promise<void>; pending(runId: string): boolean; receipts(runId: string): ObjectiveReceipt[] | undefined };
 const registerOf = (teams: TeamService) => (teams as unknown as { objectiveTests: Tests }).objectiveTests;
 
 const FIXTURE = resolve("tests/fixtures/team-agent.mjs");
@@ -83,12 +86,12 @@ function recordFor(f: Fixture): ObjectiveRecord {
   }, []);
 }
 
-function seedRun(f: Fixture, head: string, record: ObjectiveRecord, options: { register?: boolean; status?: TeamRun["status"] } = {}): void {
+function seedRun(f: Fixture, head: string, record: ObjectiveRecord, options: { register?: boolean; status?: TeamRun["status"]; check?: TeamCheck["status"] } = {}): void {
   f.run.status = options.status ?? "ready-for-review";
   f.run.revision = 1;
   f.run.headCommit = head;
   f.run.review = { verdict: "approved", summary: "Approved.", revision: 1 } as TeamRun["review"];
-  f.run.checks = [{ command: RANK, status: "failed", startedAt: AT, output: "", revision: 1, headCommit: head, round: 1 }] as TeamCheck[];
+  f.run.checks = [{ command: RANK, status: options.check ?? "failed", startedAt: AT, output: "", revision: 1, headCommit: head, round: 1 }] as TeamCheck[];
   f.run.blackboard = { tools: true };
   f.run.members[0]!.role = "reviewer";
   f.run.members[0]!.entryTools = true;
@@ -274,4 +277,38 @@ test("the view shows the pin and nothing else", async () => {
     assert.equal(text.includes("qualifying"), false, "no receipt detail");
     assert.equal(text.includes("Only 31 entries cite two sources"), false, "no proposal summary");
   } finally { store.close(); f.close(); }
+});
+
+test("a pinned criterion is judged from the pin result a real reviewed pass wrote", async () => {
+  const outcomes: string[] = [];
+  for (const edited of [false, true]) {
+    const { f } = registerFixture(), store = openStore(f);
+    try {
+      const first = commitEntries(f, entriesDocument(31));
+      const pinned = [{ path: ENTRIES, blob: git(f, "rev-parse", `${first}:${ENTRIES}`), mode: "100644" as const }];
+      const head = edited ? commitEntries(f, entriesDocument(32)) : first;
+      const created = recordFor(f);
+      const criterion = {
+        id: "c1", origin: "owner" as const, statement: "Ranking verifies", check: { kind: "command" as const, command: commandDigest(RANK) },
+        producer: "host" as const, threshold: { kind: "pass" as const }, state: "active" as const, pinned,
+      };
+      const record = promotedSeal(created, { criteria: [...created.criteria, criterion] });
+      seedRun(f, head, record, { check: "passed" });
+      const teams = f.openTeam({ entries: new Blackboard(store) });
+      const tests = registerOf(teams);
+      tests.drain();
+      await tests.idle();
+      const pins = tests.reviewedPins(f.run.id, head);
+      assert.notEqual(pins, "pending");
+      const entry = pins === "pending" ? undefined : pins?.criteria.c1?.entries[0];
+      assert.equal(entry?.state, edited ? "changed" : "holds");
+      const stored = recordOf(teams, f.run.id);
+      const composed = composeVerdict({
+        record: stored, head, kind: "reviewed", configured: [RANK], receipts: tests.receipts(f.run.id)!,
+        ...(pins === "pending" || pins === undefined ? {} : { pins }), facts: {}, changedPaths: { paths: [], truncated: false },
+      }).criteria.find(item => item.id === "c1")!;
+      outcomes.push(`${composed.state}:${composed.reason ?? ""}`);
+    } finally { store.close(); f.close(); }
+  }
+  assert.deepEqual(outcomes, ["met:", "inconclusive:pinned-changed"]);
 });

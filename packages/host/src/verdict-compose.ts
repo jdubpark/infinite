@@ -4,6 +4,8 @@ import { VERDICT_OPS } from "./objective-record.js";
 import { canonicalBytes } from "./objective-types.js";
 import type { Criterion, LogEntry, ObjectiveRecord } from "./objective-types.js";
 import { nextSeq, sealRecord } from "./objective-write.js";
+import { pinReason } from "./pin-result.js";
+import type { PinResult } from "./pin-result.js";
 import type { TeamCommand } from "./team-types.js";
 import type { AssessedState, ComposedState, CriterionReason, DeliveryFact, VerdictCounts, VerdictReason, VerdictReport } from "./verdict-types.js";
 import { VERDICT_LIMITS } from "./verdict-types.js";
@@ -16,6 +18,7 @@ export type ComposeInput = {
   kind: "reviewed" | "no-change";
   configured: readonly TeamCommand[];
   receipts?: readonly ObjectiveReceipt[];
+  pins?: PinResult;
   facts: { checksPassed?: boolean; reviewApproved?: boolean; delivery?: DeliveryFact };
   changedPaths: { paths: readonly string[]; truncated: boolean };
   report?: VerdictReport;
@@ -70,7 +73,7 @@ export function deliveryReceiptOf(criterion: Criterion): "merged" | "landed" | u
 
 function judgeHost(criterion: Criterion, input: ComposeInput): Judged {
   const check = criterion.check;
-  if (check.kind === "command" || check.kind === "artifact") {
+  if (check.kind === "command" || check.kind === "artifact" || check.kind === "metric") {
     const found = (input.receipts ?? []).filter(item => item.subject === "criterion" && item.id === criterion.id && item.commit === input.head).at(-1);
     if (found === undefined) return { state: "inconclusive", reason: "no-receipt" };
     if (found.digest !== definitionDigest(criterion)) return { state: "inconclusive", reason: "receipt-stale" };
@@ -154,9 +157,8 @@ export function composeVerdict(input: ComposeInput): ComposedVerdict {
       judged = { state: entry.state };
     }
 
-    const pinned = criterion.pinned ?? [];
-    const changed = pinned.length > 0 && (input.changedPaths.truncated || pinned.some(item => input.changedPaths.paths.includes(item.path)));
-    if (judged.state === "met" && changed) judged = { ...judged, state: "inconclusive", reason: "pinned-changed" };
+    const pinReasonOf = judged.state === "met" ? pinReason(criterion, input.head, input.pins) : undefined;
+    if (pinReasonOf !== undefined) judged = { ...judged, state: "inconclusive", reason: pinReasonOf };
 
     const composed: ComposedCriterion = { id: criterion.id, producer: criterion.producer, state: judged.state, handles: kept };
     if (judged.reason !== undefined) composed.reason = judged.reason;

@@ -4,6 +4,7 @@ import { commandDigest } from "../../packages/host/src/objective-input.js";
 import type { GoalRecordPort } from "../../packages/host/src/objective-intent.js";
 import { definitionDigest } from "../../packages/host/src/objective-receipts.js";
 import type { ObjectiveReceipt } from "../../packages/host/src/objective-receipts.js";
+import type { PinResult } from "../../packages/host/src/pin-result.js";
 import { objectiveError } from "../../packages/host/src/objective-record.js";
 import { recordDigest } from "../../packages/host/src/objective-types.js";
 import type { Criterion, LogEntry, ObjectiveRecord } from "../../packages/host/src/objective-types.js";
@@ -77,7 +78,7 @@ export function reportOf(states: Record<string, AssessedState>, note?: string, e
 }
 
 export type FakeHolder = VerdictHolder & { outbox: VerdictEventData[] };
-export type PassEntry = { head: string; pending: boolean; receipts?: ObjectiveReceipt[] };
+export type PassEntry = { head: string; pending: boolean; receipts?: ObjectiveReceipt[]; pins?: PinResult };
 export type World = { passes: Map<string, PassEntry>; uuids: number; store?: { record: ObjectiveRecord; failing: boolean; failNextWrite?: boolean }; marks: number };
 export const newWorld = (): World => ({ passes: new Map(), uuids: 0, marks: 0 });
 
@@ -198,13 +199,18 @@ export class FakeHost implements VerdictHost {
       if (pass === undefined || pass.head !== head) return undefined;
       return pass.pending ? "pending" : (pass.receipts ?? []);
     },
+    reviewedPins: (runId: string, head: string): PinResult | "pending" | undefined => {
+      const pass = this.world.passes.get(runId);
+      if (pass === undefined || pass.head !== head) return undefined;
+      return pass.pending ? "pending" : pass.pins;
+    },
   };
 }
 
-export function finishPass(world: World, runId: string, receipts: ObjectiveReceipt[]): void {
+export function finishPass(world: World, runId: string, receipts: ObjectiveReceipt[], pins?: PinResult): void {
   const pass = world.passes.get(runId);
   assert.ok(pass, "a pass was marked");
-  world.passes.set(runId, { head: pass.head, pending: false, receipts });
+  world.passes.set(runId, { head: pass.head, pending: false, receipts, ...(pins === undefined ? {} : { pins }) });
 }
 
 export type Fixture = { world: World; host: FakeHost; verdicts: TeamVerdicts; holder: FakeHolder };

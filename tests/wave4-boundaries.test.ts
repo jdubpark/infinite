@@ -291,14 +291,17 @@ test("HandoffService tick survives releaseHandoff failure after terminal commit 
     writeSealed(join(handoffsDir, `${firstSession}.sealed`), key, `handoff:${firstSession}`, makeRecord(firstSession, "proj-1", firstTeam));
     writeSealed(join(handoffsDir, `${secondSession}.sealed`), key, `handoff:${secondSession}`, makeRecord(secondSession, "proj-2", secondTeam));
 
-    let releasedFirst = 0;
+    let failedProject: string | undefined;
     const releasedProjects: string[] = [];
     const manager = {
       async list() { return []; },
       reserveHandoff() {},
       releaseHandoff(projectId: string) {
         releasedProjects.push(projectId);
-        if (projectId === "proj-1" && releasedFirst++ === 0) throw new Error("transient release failure");
+        if (failedProject === undefined) {
+          failedProject = projectId;
+          throw new Error("transient release failure");
+        }
       },
       metaRevision: () => undefined,
     };
@@ -321,7 +324,9 @@ test("HandoffService tick survives releaseHandoff failure after terminal commit 
 
     assert.equal(service.view(firstSession).status, "started");
     assert.equal(service.view(secondSession).status, "started");
-    assert.deepEqual(releasedProjects, ["proj-1", "proj-1", "proj-2"]);
+    assert.ok(failedProject === "proj-1" || failedProject === "proj-2");
+    const siblingProject = failedProject === "proj-1" ? "proj-2" : "proj-1";
+    assert.deepEqual(releasedProjects, [failedProject, failedProject, siblingProject]);
   } finally {
     rmSync(stateDir, { recursive: true, force: true });
   }

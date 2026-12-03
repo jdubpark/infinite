@@ -61,13 +61,17 @@ export function defaultLockAlive(lock: SourceUploadLockRecord): boolean {
   return lock.pid === process.pid ? activeLocks.has(lock.attemptId) : processAlive(lock.pid);
 }
 
-function readJson(path: string): Record<string, any> {
+function isRecord(value: unknown): value is object {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readJson(path: string): Record<string, unknown> {
   try {
     const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
-    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    if (!isRecord(parsed)) {
       throw new Error("not an object");
     }
-    return parsed as Record<string, any>;
+    return parsed as Record<string, unknown>;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
     throw new Error("Private CLI state is unreadable; preserve it and inspect the file before retrying.");
@@ -176,6 +180,9 @@ export async function beginSourceUploadAttempt(params: {
   isLockAlive?: (lock: SourceUploadLockRecord) => boolean;
 }): Promise<SourceUploadStartResult> {
   const { receiptsPath, uploadKey, requestId, projectId, commit, confirmEmptyBegin } = params;
+  if (!uploadKey || uploadKey === "__proto__" || uploadKey === "constructor" || uploadKey === "prototype") {
+    throw new Error(UNCERTAIN_UPLOAD_ERROR);
+  }
   const isLockAlive = params.isLockAlive ?? defaultLockAlive;
   const lockPath = sourceUploadLockPath(receiptsPath, uploadKey);
   const attemptId = randomUUID();
@@ -183,7 +190,12 @@ export async function beginSourceUploadAttempt(params: {
   let handedOff = false;
   try {
     const records = readJson(receiptsPath);
-    const prior = Object.hasOwn(records, uploadKey) ? (records[uploadKey] as SourceUploadReceiptRecord | undefined) : undefined;
+    let prior: SourceUploadReceiptRecord | undefined;
+    if (Object.hasOwn(records, uploadKey)) {
+      const rawPrior = records[uploadKey];
+      if (!isRecord(rawPrior)) throw new Error(UNCERTAIN_UPLOAD_ERROR);
+      prior = rawPrior as SourceUploadReceiptRecord;
+    }
     if (prior?.state === "confirmed") return { kind: "confirmed" };
     let publisherId: string;
     let initialGeneration: string | undefined;
@@ -191,12 +203,11 @@ export async function beginSourceUploadAttempt(params: {
     if (!prior) {
       publisherId = randomUUID();
     } else if (prior.state === "pending" && prior.phase === "preparing") {
-      if (prior.publisherId && UUID_RE.test(prior.publisherId)) {
-        publisherId = prior.publisherId;
-        reusedPublisher = true;
-      } else {
-        publisherId = randomUUID();
+      if (typeof prior.publisherId !== "string" || !UUID_RE.test(prior.publisherId)) {
+        throw new Error(UNCERTAIN_UPLOAD_ERROR);
       }
+      publisherId = prior.publisherId;
+      reusedPublisher = true;
     } else if (prior.state === "pending" && prior.phase === undefined) {
       publisherId = prior.publisherId && UUID_RE.test(prior.publisherId) ? prior.publisherId : randomUUID();
       let reply: { generation: string; emptyConfirmed?: boolean };
@@ -231,7 +242,8 @@ export async function beginSourceUploadAttempt(params: {
 
     const updateOwned = (mutate: (current: SourceUploadReceiptRecord) => SourceUploadReceiptRecord | undefined) => {
       const latest = readJson(receiptsPath);
-      const current = Object.hasOwn(latest, uploadKey) ? (latest[uploadKey] as SourceUploadReceiptRecord | undefined) : undefined;
+      const rawCurrent = Object.hasOwn(latest, uploadKey) ? latest[uploadKey] : undefined;
+      const current = isRecord(rawCurrent) ? rawCurrent as SourceUploadReceiptRecord : undefined;
       if (!current || current.state !== "pending" || current.attemptId !== attemptId) {
         throw new Error("Source upload receipt ownership was lost.");
       }

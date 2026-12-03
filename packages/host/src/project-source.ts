@@ -37,13 +37,15 @@ function withoutPending(status: ProjectSourceStatus): ProjectSourceStatus {
 }
 
 const PENDING_REASONS: ReadonlySet<string> = new Set(["session-running", "fetch-failed", "diverged", "apply-failed"]);
-const SOURCE_STRING_KEYS = [
-  "repository", "baseBranch", "mirrorHead", "fetchStamp", "mirrorHeadSince",
-  "appliedHead", "fetchedAt", "appliedAt", "attemptedAt",
-] as const;
+const SOURCE_STRING_KEYS = ["repository", "baseBranch", "mirrorHead", "appliedHead"] as const;
+const SOURCE_TIMESTAMP_KEYS = ["fetchStamp", "mirrorHeadSince", "fetchedAt", "appliedAt", "attemptedAt"] as const;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function isTimestamp(value: unknown): boolean {
+  return typeof value === "string" && Number.isFinite(Date.parse(value));
 }
 
 function isValidSavedSourceStatus(value: unknown): value is Partial<ProjectSourceStatus> {
@@ -52,7 +54,10 @@ function isValidSavedSourceStatus(value: unknown): value is Partial<ProjectSourc
   for (const key of SOURCE_STRING_KEYS) {
     if (value[key] !== undefined && typeof value[key] !== "string") return false;
   }
-  if (value.fetchFailures !== undefined && (typeof value.fetchFailures !== "number" || !Number.isInteger(value.fetchFailures) || value.fetchFailures < 0)) {
+  for (const key of SOURCE_TIMESTAMP_KEYS) {
+    if (value[key] !== undefined && !isTimestamp(value[key])) return false;
+  }
+  if (value.fetchFailures !== undefined && (typeof value.fetchFailures !== "number" || !Number.isSafeInteger(value.fetchFailures) || value.fetchFailures < 0)) {
     return false;
   }
   if (value.savedBranches !== undefined && (!Array.isArray(value.savedBranches) || value.savedBranches.some(branch => typeof branch !== "string"))) {
@@ -61,7 +66,7 @@ function isValidSavedSourceStatus(value: unknown): value is Partial<ProjectSourc
   if (value.pending !== undefined) {
     if (!isRecord(value.pending)) return false;
     if (typeof value.pending.reason !== "string" || !PENDING_REASONS.has(value.pending.reason)) return false;
-    if (typeof value.pending.since !== "string") return false;
+    if (!isTimestamp(value.pending.since)) return false;
     if (value.pending.category !== undefined && typeof value.pending.category !== "string") return false;
     if (value.pending.message !== undefined && typeof value.pending.message !== "string") return false;
   }
@@ -169,16 +174,34 @@ export class ProjectSourceService {
       if (!isValidSavedSourceStatus(parsed)) throw new Error("Invalid project source status");
       saved = parsed;
     }
-    if (saved.repository !== project.source.repository || saved.baseBranch !== project.source.baseBranch) {
-      return {
-        mode: "github",
-        repository: project.source.repository,
-        baseBranch: project.source.baseBranch,
-        ...(saved.savedBranches ? { savedBranches: saved.savedBranches } : {}),
-        ...(saved.fetchStamp ? { fetchStamp: saved.fetchStamp } : {}),
-      };
-    }
-    return { ...saved, mode: "github", repository: project.source.repository, baseBranch: project.source.baseBranch };
+    const status: ProjectSourceStatus = {
+      mode: "github",
+      repository: project.source.repository,
+      baseBranch: project.source.baseBranch,
+      ...(saved.savedBranches === undefined ? {} : { savedBranches: [...saved.savedBranches] }),
+      ...(saved.fetchStamp === undefined ? {} : { fetchStamp: saved.fetchStamp }),
+    };
+    if (saved.repository !== project.source.repository || saved.baseBranch !== project.source.baseBranch) return status;
+
+    const { pending } = saved;
+    return {
+      ...status,
+      ...(saved.mirrorHead === undefined ? {} : { mirrorHead: saved.mirrorHead }),
+      ...(saved.mirrorHeadSince === undefined ? {} : { mirrorHeadSince: saved.mirrorHeadSince }),
+      ...(saved.appliedHead === undefined ? {} : { appliedHead: saved.appliedHead }),
+      ...(saved.fetchedAt === undefined ? {} : { fetchedAt: saved.fetchedAt }),
+      ...(saved.appliedAt === undefined ? {} : { appliedAt: saved.appliedAt }),
+      ...(saved.attemptedAt === undefined ? {} : { attemptedAt: saved.attemptedAt }),
+      ...(saved.fetchFailures === undefined ? {} : { fetchFailures: saved.fetchFailures }),
+      ...(pending === undefined ? {} : {
+        pending: {
+          reason: pending.reason,
+          ...(pending.category ? { category: pending.category } : {}),
+          ...(pending.message ? { message: pending.message } : {}),
+          since: pending.since,
+        },
+      }),
+    };
   }
   private writeStatus(projectId: string, status: ProjectSourceStatus, expected?: { repository: string; baseBranch: string }) {
     const project = this.project(projectId);

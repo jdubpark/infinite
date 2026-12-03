@@ -142,7 +142,7 @@ function parseStoredTeam(expectedId: string): (raw: unknown) => Stored {
       || !Array.isArray(run.events) || !run.events.every(item => isRecordWithTimestamps(item, "at"))
       || !Array.isArray(run.decisions) || !run.decisions.every(item => isRecordWithTimestamps(item, "createdAt", "answeredAt"))
       || !Array.isArray(run.steering) || !run.steering.every(item => isRecordWithTimestamps(item, "at"))
-      || !isOptionalRecordArray(run.permissionDecisions, d => isRecord(d) && typeof d.id === "string" && typeof d.status === "string")
+      || !isOptionalRecordArray(run.permissionDecisions, d => isRecord(d) && (d.id === undefined || typeof d.id === "string") && typeof d.status === "string")
       || !(run.permissionRecovery === undefined || (isRecord(run.permissionRecovery) && Array.isArray(run.permissionRecovery.requests) && run.permissionRecovery.requests.every(r => isRecord(r) && typeof r.id === "string" && typeof r.status === "string")))
       || !isOptionalRecordArray(run.reviewFeedback, item => isRecordWithTimestamps(item, "receivedAt"))
       || !isOptionalRecordArray(run.continuations, item => isRecordWithTimestamps(item, "at"))
@@ -279,7 +279,7 @@ export class TeamRestore {
         this.host.save(stored); this.host.trackBlocked(stored);
       }
       if (!stored.answersMarked) {
-        const uncertain = (stored.run.permissionDecisions ?? []).filter(decision => decision.status === "uncertain").map(decision => decision.id);
+        const uncertain = (stored.run.permissionDecisions ?? []).filter(decision => decision.status === "uncertain").map(decision => decision.id).filter((id): id is string => typeof id === "string");
         stored.answersMarked = true;
         if (uncertain.length) {
           stored.unfencedAnswers = [...new Set([...(stored.unfencedAnswers ?? []), ...uncertain])];
@@ -288,7 +288,7 @@ export class TeamRestore {
       }
       for (const decision of stored.run.permissionDecisions ?? []) if (decision.status === "answering") {
         decision.status = "uncertain";
-        stored.unfencedAnswers = [...new Set([...(stored.unfencedAnswers ?? []), decision.id])];
+        if (typeof decision.id === "string") stored.unfencedAnswers = [...new Set([...(stored.unfencedAnswers ?? []), decision.id])];
         decision.reason = "The host restarted while an answer was in flight. Inspect the target session before taking any further action.";
         this.host.finishLinkedPermissionRecovery(stored, decision, decision.reason, "restore-after-restart", "answer-state-uncertain",
           "The target session must be inspected before any further action.");

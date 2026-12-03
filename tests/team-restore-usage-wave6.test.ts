@@ -188,10 +188,15 @@ test("TeamRestore.restore rejects malformed sealed team records with invalid-tea
     }
 
     const validDir = mkdtempSync(join(root, "valid-"));
-    writeSealed(join(validDir, `${id}.sealed`), key, `team:${id}`, base);
+    writeSealed(join(validDir, `${id}.sealed`), key, `team:${id}`, {
+      ...base,
+      answersMarked: false,
+      run: { ...base.run, permissionDecisions: [{ status: "uncertain" } as never] },
+    });
     const { host, records } = createHost(validDir, key);
     new TeamRestore(host).restore();
     assert.equal(records.get(id)?.run.id, id);
+    assert.equal(records.get(id)?.unfencedAnswers, undefined);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -196,8 +196,8 @@ sudo install -o root -g root -m 0440 ".local/instance-$NAME/infinite-$NAME.sudoe
 Install the systemd unit, GitHub refresh unit and timer, and tmpfiles rule from
 the rendered directory. Install the rendered config as
 `/etc/infinite-NAME/config.json`, owned by `infinite-NAME-host` with mode
-`0600`. Install `agent-wrapper.sh` as the `claude`, `codex`, `grok`, and
-`opencode` wrappers under `/usr/local/libexec/infinite-NAME/`; the
+`0600`. Install `agent-wrapper.sh` as the `claude`, `codex`, `grok`, `opencode`, and
+`agy` wrappers under `/usr/local/libexec/infinite-NAME/`; the
 `codex-app-server` wrapper is installed with the prepared backend below. Then
 run the rendered `install-agent-env.sh` so the instance-specific environment
 loader is installed. Install `github-app-gh.sh` as
@@ -239,7 +239,7 @@ sudo install -d -o root -g root -m 0755 "/usr/local/libexec/infinite-$NAME/bin"
 sudo install -o root -g root -m 0755 ".local/instance-$NAME/github-app-gh.sh" \
   "/usr/local/libexec/infinite-$NAME/bin/gh"
 sudo install -d -o root -g root -m 0755 "/usr/local/libexec/infinite-$NAME"
-for provider in claude codex grok opencode; do
+for provider in claude codex grok opencode agy; do
   sudo install -o root -g root -m 0755 ".local/instance-$NAME/agent-wrapper.sh" \
     "/usr/local/libexec/infinite-$NAME/$provider"
 done
@@ -414,7 +414,7 @@ then install that prefix at
 `/srv/infinite-data/instances/$NAME/agents/v1`, owned by
 `infinite-$NAME-agent` so the agent can replace its own CLIs. The rendered
 wrapper executes provider binaries from this prefix's `bin/` directory; make
-the enabled `claude`, `codex`, `grok`, and `opencode` binaries available there.
+the enabled `claude`, `codex`, `grok`, `opencode`, and `agy` binaries available there.
 Do not share the first instance's writable provider prefix or provider home.
 
 ```sh

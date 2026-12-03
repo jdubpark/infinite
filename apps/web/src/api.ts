@@ -51,7 +51,7 @@ export type LogEvent = {
   data: Record<string, unknown>;
 };
 type TeamProfileDetails = { id: string; label: string; model: string; tier?: "light" | "strong"; dataUse?: "standard" | "contributor"; limitFallback?: string };
-export type TeamModelProfile = TeamProfileDetails & ({ provider: "claude" | "codex"; effort: string } | { provider: "opencode"; variant?: string });
+export type TeamModelProfile = TeamProfileDetails & ({ provider: "claude" | "codex" | "antigravity"; effort: string } | { provider: "opencode"; variant?: string });
 export type TeamLineup = { coordinator: TeamModelProfile; implementers: TeamModelProfile[]; integrator: TeamModelProfile; reviewer: TeamModelProfile; escalations?: TeamModelProfile[]; fallbacks?: TeamModelProfile[] };
 export type TeamEvidence = { source: string; observation: string };
 export type TeamBrief = { title: string; problem: string; evidence: TeamEvidence[]; dataShape: string; acceptance: string[]; expectedOutcome: string; uiChanges: boolean };
@@ -170,6 +170,7 @@ export const names: Record<string, string> = {
   codex: "Codex",
   grok: "Grok Build",
   opencode: "OpenCode",
+  antigravity: "Antigravity",
   demo: "Rehearsal",
 };
 

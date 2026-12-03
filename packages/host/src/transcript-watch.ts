@@ -24,10 +24,14 @@ export interface WatchOptions {
   onUsage: (record: UsageRecord) => void;
 }
 
+type TranscriptBinding = { path: string } & (
+  { provider: Exclude<TranscriptProvider, "antigravity"> } | { provider: "antigravity"; nativeId: string }
+);
+
 export interface WatchHook {
   subagent: boolean;
   turnEnd: boolean;
-  transcript?: { path: string; provider: TranscriptProvider };
+  transcript?: TranscriptBinding;
   sessionEnd?: boolean;
   endOnly?: boolean;
 }
@@ -48,8 +52,7 @@ interface Listing {
 }
 
 interface Current {
-  path: string;
-  provider: TranscriptProvider;
+  binding: TranscriptBinding;
   tail: TranscriptTail;
   usage: UsageTail;
   readers: Map<string, Reader>;
@@ -101,8 +104,8 @@ export class TranscriptWatch {
   private closed = false;
   private finalDrain: number | undefined;
   private finalStart: { path: string; after: number; drain: number; secondaries?: true } | undefined;
-  private readonly retired: { rows: number; records: number; dropped: boolean; gap: boolean; midTurn: boolean; secondary: SecondaryState; mismatch: boolean; childThreads: boolean } = {
-    rows: 0, records: 0, dropped: false, gap: false, midTurn: false, secondary: "none", mismatch: false, childThreads: false,
+  private readonly retired: { rows: number; records: number; dropped: boolean; gap: boolean; midTurn: boolean; secondary: SecondaryState; mismatch: boolean; childThreads: boolean; unmeasuredSteps: boolean } = {
+    rows: 0, records: 0, dropped: false, gap: false, midTurn: false, secondary: "none", mismatch: false, childThreads: false, unmeasuredSteps: false,
   };
 
   constructor(options: WatchOptions) {
@@ -111,6 +114,13 @@ export class TranscriptWatch {
 
   get reading(): boolean {
     return this.current !== undefined && !this.closed;
+  }
+
+  invalidateBinding(): void {
+    if (this.current) this.retire(this.current);
+    this.current = undefined;
+    this.retired.gap = true;
+    this.last = undefined;
   }
 
   stopRequested(): void {
@@ -133,7 +143,7 @@ export class TranscriptWatch {
       if (this.closed || !current) return undefined;
       if (this.finalStart) return { ...this.finalStart, after: current.tail.offset };
       const started = this.receiveHook({
-        subagent: false, turnEnd: this.last?.turnEnd ?? false, transcript: { path: current.path, provider: current.provider },
+        subagent: false, turnEnd: this.last?.turnEnd ?? false, transcript: current.binding,
       });
       if (started) {
         this.finalDrain = started.drain;
@@ -157,13 +167,13 @@ export class TranscriptWatch {
       if (this.current) this.current.subagentHook = true;
       else this.pendingSubagent = true;
     }
-    const transcript = input.subagent && input.transcript?.path !== this.current?.path ? undefined : input.transcript;
+    const transcript = input.subagent && input.transcript?.path !== this.current?.binding.path ? undefined : input.transcript;
     if (!transcript) {
       this.last = { turnEnd: input.turnEnd, drain: undefined };
       return undefined;
     }
     const path = transcript.path;
-    const current = this.current?.path === path ? this.current : this.switchTo({ path, provider: transcript.provider });
+    const current = this.current?.binding.path === path ? this.current : this.switchTo(transcript);
     this.drainSeq += 1;
     this.drain = this.drainSeq;
     this.last = { turnEnd: input.turnEnd, drain: this.drain };
@@ -178,7 +188,7 @@ export class TranscriptWatch {
   private receivePost(body: unknown): { messages: TranscriptMessage[]; after: number; secondaries?: SecondaryRequest[] } | undefined {
     const current = this.current;
     const b = body as Record<string, unknown>;
-    if (!current || b.path !== current.path) return undefined;
+    if (!current || b.path !== current.binding.path) return undefined;
     if (typeof b.secondary === "string") return this.receiveSecondary(current, b.secondary, b);
     const applied = b.offset === current.tail.offset;
     if (typeof b.text === "string") {
@@ -295,12 +305,12 @@ export class TranscriptWatch {
     return worse(this.retired.secondary, now);
   }
 
-  private switchTo(next: { path: string; provider: TranscriptProvider }): Current {
+  private switchTo(next: TranscriptBinding): Current {
     if (this.current) this.retire(this.current);
     this.evidence = undefined;
-    const usage = new UsageTail({ provider: next.provider, requestedModel: this.options.requestedModel });
+    const usage = new UsageTail({ ...next, requestedModel: this.options.requestedModel });
     const tail = new TranscriptTail(next.provider, 4096, row => this.emit(usage.push(row)));
-    this.current = { path: next.path, provider: next.provider, tail, usage, readers: new Map(), cut: false, subagentHook: this.pendingSubagent, listedAny: false };
+    this.current = { binding: next, tail, usage, readers: new Map(), cut: false, subagentHook: this.pendingSubagent, listedAny: false };
     this.pendingSubagent = false;
     return this.current;
   }
@@ -321,6 +331,7 @@ export class TranscriptWatch {
     this.retired.dropped = this.retired.dropped || tail.dropped || tail.discarded > 0 || usage.rejectedCount() > 0;
     this.retired.mismatch = this.retired.mismatch || !usage.reconciled();
     this.retired.childThreads = this.retired.childThreads || usage.sawChildThreads();
+    this.retired.unmeasuredSteps ||= usage.hasUnmeasuredSteps();
     this.emit(records);
   }
 
@@ -361,6 +372,7 @@ export class TranscriptWatch {
       finalDrain: finalState,
       secondary: this.sessionSecondary(current),
       childThreads: this.retired.childThreads || (tail?.sawChildThreads() ?? false),
+      unmeasuredSteps: this.retired.unmeasuredSteps || (tail?.hasUnmeasuredSteps() ?? false),
       totalMismatch: this.retired.mismatch || (tail !== undefined && !tail.reconciled()) || readers.some(reader => !reader.usage.reconciled()),
     });
     return { ...result, records, provider: this.options.provider, ...(finalState ? { finalDrain: finalState } : {}) };

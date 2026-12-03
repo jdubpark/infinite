@@ -24,7 +24,7 @@ install -d -o root -g infinite-agent -m 0750 "$target/secrets" "$target/projects
 printf '%s\n' "Ensured $target/secrets and $target/projects (root:infinite-agent 0750)."
 
 reference=$script_dir/agent-wrapper.sh
-for provider in claude codex codex-app-server grok opencode; do
+for provider in claude codex codex-app-server grok opencode agy; do
   wrapper=$target/$provider
   if [ ! -f "$wrapper" ]; then
     printf '%s\n' "Skipped missing wrapper: $wrapper"

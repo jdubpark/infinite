@@ -23,7 +23,7 @@ const nonNegative = z.number().min(0).finite();
 export const usageConfigSchema = z.object({
   prices: z.record(z.string().min(1), z.object({ input: nonNegative, output: nonNegative, cacheRead: nonNegative.optional(), cacheWrite: nonNegative.optional() }).strict()).default({}),
   accounts: z.record(z.string().min(1), z.object({ kind: z.enum(["metered", "subscription"]), match: z.array(z.string().min(1)).default([]), planUsd: nonNegative.optional(), balance: z.object({ source: z.literal("deepseek"), apiKeyFile: z.string().refine(isAbsolute, "Balance key file must be absolute") }).strict().optional() }).strict()).default({}),
-  budgets: z.partialRecord(z.enum(["claude", "codex", "grok", "opencode", "demo"]), z.object({ usd: nonNegative, period: z.enum(["day", "week", "month"]).default("month") }).strict()).default({}),
+  budgets: z.partialRecord(z.enum(["claude", "codex", "grok", "opencode", "antigravity", "demo"]), z.object({ usd: nonNegative, period: z.enum(["day", "week", "month"]).default("month") }).strict()).default({}),
 }).strict();
 export type UsageConfig = z.infer<typeof usageConfigSchema>;
 export const machineLabelSchema = z.string().trim().min(1).max(80);
@@ -163,7 +163,7 @@ const schema = z
       .min(1),
     agents: z
       .partialRecord(
-        z.enum(["claude", "codex", "grok", "opencode", "demo"]),
+        z.enum(["claude", "codex", "grok", "opencode", "antigravity", "demo"]),
         agentProfileSchema,
       )
       .default({}),
@@ -258,7 +258,7 @@ export function validateIntakeConfig(config: Config): void {
     throw new Error("intake.mission.answerProjectId must name a configured project");
   if (config.teams?.lineup) {
     const lineup = missionLineupSchema.safeParse(config.teams.lineup);
-    if (!lineup.success) throw new Error(lineup.error.issues[0]?.message ?? "Intake requires a strong Claude Code coordinator and strong reviewer");
+    if (!lineup.success) throw new Error(lineup.error.issues[0]?.message ?? "Intake requires a strong Claude Code or Antigravity coordinator and a strong reviewer");
   }
 }
 function validateMcpCredentials(config: Config): void {

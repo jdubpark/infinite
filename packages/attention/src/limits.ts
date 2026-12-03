@@ -47,6 +47,13 @@ export function parseResetTime(text: string, now: Date): string | undefined {
   return undefined;
 }
 
+function antigravityReset(text: string, now: Date): string | undefined {
+  const duration = /\b(?:resets in|will reset after|retry in)\s+(?:(\d{1,3})h\s*)?(?:(\d{1,3})m\s*)?(?:(\d{1,3})s)?(?=\W|$)/i.exec(text);
+  if (!duration) return parseResetTime(text, now);
+  const seconds = Number(duration[1] ?? 0) * 3600 + Number(duration[2] ?? 0) * 60 + Number(duration[3] ?? 0);
+  return seconds > 0 ? new Date(now.getTime() + seconds * 1000).toISOString() : undefined;
+}
+
 export function detectLimit(lines: string[], provider: Provider, now: Date): DetectedLimit | null {
   const clean = lines.map(cleanLine);
   if (provider === "claude") {
@@ -66,6 +73,20 @@ export function detectLimit(lines: string[], provider: Provider, now: Date): Det
       resetsAt: reset,
       message: (credits ?? reached ?? "Codex reported a usage limit").slice(0, 300),
     };
+  }
+  if (provider === "antigravity") {
+    const prefix = /^(?:API error \(attempt \d+\):\s*)?(?:RESOURCE_EXHAUSTED(?: \(code 429\))?:\s*)?/i;
+    const credits = /^(?:out of|insufficient) (?:AI )?credits\b/i;
+    const usage = /^(?:individual quota reached|quota (?:exceeded|exhausted)|you exceeded your current quota|you have exhausted your (?:capacity|quota) on this model|rate[- ]limit (?:exceeded|reached)|(?:HTTP 429 )?too many requests)\b/i;
+    for (let index = clean.length - 1; index >= 0; index--) {
+      const line = clean[index];
+      const reason = line.replace(prefix, "");
+      const isCredits = credits.test(reason);
+      if (!isCredits && !usage.test(reason)) continue;
+      const continuation = clean[index + 1] ?? "";
+      const resetsAt = antigravityReset(`${line} ${continuation}`, now);
+      return { limit: isCredits ? "credits" : "usage", resetsAt, message: line.slice(0, 300) };
+    }
   }
   return null;
 }

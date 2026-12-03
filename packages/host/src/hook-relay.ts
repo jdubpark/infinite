@@ -1,5 +1,6 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync, realpathSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import { antigravityHook, antigravityTranscriptFile } from "./antigravity-hooks.js";
 import { FINAL_DRAIN_MS } from "./final-drain.js";
 import { MAX_SECONDARY_FILES, MAX_SECONDARY_PASSES, SECONDARY_ID, SECONDARY_NAME, type SecondaryListing } from "./transcript-secondary.js";
 
@@ -162,6 +163,11 @@ async function streamWanted(
 
 export async function relay(route: string, body: string, options: RelayOptions) {
   let payload = body;
+  if (route === "antigravity") {
+    const hook = antigravityHook.safeParse(JSON.parse(body));
+    if (!hook.success) return;
+    payload = JSON.stringify(hook.data);
+  }
   if (options.home && (route === "codex" || route === "codex-notify")) {
     try {
       const parsed = JSON.parse(body) as Record<string, unknown>;
@@ -188,7 +194,9 @@ async function serve(options: RelayOptions, wanted: unknown, secondariesAllowed:
       listed.scan = scanSecondaries(path);
       return { secondaries: listed.scan?.listing ?? { files: [], total: 0 } };
     } : undefined;
-    const end = await stream(options, path, { file: path }, (wanted as { after: number }).after, echo, { left: MAX_CHUNKS }, endFields);
+    const file = path.startsWith("antigravity:") ? antigravityTranscriptFile(path, options.home) : path;
+    if (!file) return;
+    const end = await stream(options, path, { file }, (wanted as { after: number }).after, echo, { left: MAX_CHUNKS }, endFields);
     if (listed.scan) await streamWanted(options, path, listed.scan, end?.secondaries, echo, { left: MAX_SECONDARY_PASSES });
   }
 }
@@ -206,7 +214,7 @@ if (/hook-relay\.(?:ts|js)$/.test(entry)) {
   const deadline = setTimeout(() => process.exit(0), route === "drain" ? FINAL_DRAIN_MS : 4000);
   const main = async () => {
     if (!url || !token) return;
-    if (route === "drain") return drain({ url, token });
+    if (route === "drain") return drain({ url, token, home: process.env.HOME });
     let body = process.argv[3];
     if (!body) {
       body = "";
@@ -221,6 +229,7 @@ if (/hook-relay\.(?:ts|js)$/.test(entry)) {
   main()
     .catch(() => {})
     .finally(() => {
+      if (route === "antigravity") process.stdout.write("{}\n");
       clearTimeout(deadline);
       process.exit(0);
     });

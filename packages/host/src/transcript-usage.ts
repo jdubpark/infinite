@@ -1,12 +1,13 @@
+import { antigravityTranscriptUsage } from "./antigravity-usage.js";
+import type { TranscriptProvider } from "./transcript.js";
 import type { UsageRecord, UsageTokens } from "./usage.js";
 
-export type UsageTranscriptProvider = "claude" | "codex";
+export type UsageTranscriptProvider = TranscriptProvider;
 
-export interface UsageTailOptions {
-  provider: UsageTranscriptProvider;
+export type UsageTailOptions = {
   requestedModel?: string;
   secondary?: boolean;
-}
+} & ({ provider: Exclude<UsageTranscriptProvider, "antigravity"> } | { provider: "antigravity"; nativeId: string });
 
 type ModelOrigin = { providerId: string; modelId: string; modelSource: UsageRecord["modelSource"] };
 
@@ -64,6 +65,7 @@ export class UsageTail {
   private records = 0;
   private requestTokens = 0;
   private childThreads = false;
+  private unmeasuredSteps = false;
   private rejected = 0;
   private readonly requests = new Map<string, { total: number; tokens: UsageTokens }>();
   private requestOverflow = false;
@@ -77,7 +79,13 @@ export class UsageTail {
     let records: UsageRecord[] = [];
     try {
       const value = object(row);
-      if (value) records = this.options.provider === "claude" ? this.pushClaude(value) : this.pushCodex(value);
+      if (value) {
+        switch (this.options.provider) {
+          case "claude": records = this.pushClaude(value); break;
+          case "codex": records = this.pushCodex(value); break;
+          case "antigravity": records = this.pushAntigravity(value, this.options.nativeId); break;
+        }
+      }
     } catch {
       records = [];
     }
@@ -119,6 +127,10 @@ export class UsageTail {
     return this.childThreads;
   }
 
+  hasUnmeasuredSteps(): boolean {
+    return this.unmeasuredSteps;
+  }
+
   rejectedCount(): number {
     return this.rejected;
   }
@@ -139,6 +151,28 @@ export class UsageTail {
       nativeId: threadId, modelSource: model.modelSource, completedAt: this.cumulativeAt,
       tokens: { ...this.cumulative }, reportedCost: 0,
     })];
+  }
+
+  private pushAntigravity(row: Record<string, unknown>, nativeId: string): UsageRecord[] {
+    const response = row.type === "PLANNER_RESPONSE" && row.source === "MODEL";
+    const calls = row.tool_calls;
+    const subagents = object(row.subagent_info)?.subagents;
+    if ((Array.isArray(subagents) && subagents.length > 0)
+      || (response && Array.isArray(calls) && calls.some(call => object(call)?.name === "invoke_subagent"))) this.childThreads = true;
+    if (row.status !== "DONE") return [];
+    const checkpoint = row.type === "CHECKPOINT" && row.source === "SYSTEM";
+    if (!response && !checkpoint) return [];
+    const record = antigravityTranscriptUsage(row, nativeId);
+    if (record === "no-usage-fields") {
+      this.unmeasuredSteps = true;
+      return [];
+    }
+    if (record === "row-dropped") {
+      this.rejected += 1;
+      return [];
+    }
+    const { input, output, cacheRead } = record.tokens;
+    return input || output || cacheRead ? [record] : [];
   }
 
   private pushClaude(row: Record<string, unknown>): UsageRecord[] {
@@ -295,9 +329,10 @@ export interface UsageCoverageInput {
   secondary: SecondaryState;
   childThreads: boolean;
   totalMismatch: boolean;
+  unmeasuredSteps?: boolean;
 }
 
-const COVERED_PROVIDERS = new Set(["claude", "codex", "demo"]);
+const COVERED_PROVIDERS = new Set(["claude", "codex", "antigravity", "demo"]);
 
 export function usageCoverage(input: UsageCoverageInput): { coverage: UsageCoverage; reason?: UsageCoverageReason } {
   if (!COVERED_PROVIDERS.has(input.provider)) return { coverage: "none", reason: "unsupported" };
@@ -310,5 +345,6 @@ export function usageCoverage(input: UsageCoverageInput): { coverage: UsageCover
   if (!input.lastDrain.turnEnd) return { coverage: "partial", reason: "stopped-mid-turn" };
   if (input.secondary === "missing") return { coverage: "partial", reason: "secondary-missing" };
   if (input.childThreads) return { coverage: "partial", reason: "child-threads" };
+  if (input.unmeasuredSteps) return { coverage: "partial", reason: "no-usage-fields" };
   return { coverage: "complete" };
 }

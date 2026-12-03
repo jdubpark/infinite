@@ -1,4 +1,4 @@
-export type TranscriptProvider = "claude" | "codex";
+export type TranscriptProvider = "claude" | "codex" | "antigravity";
 
 export interface TranscriptMessage {
   id: string;
@@ -45,6 +45,24 @@ export function parseTranscriptRecord(raw: string, provider: TranscriptProvider,
 
 export function parseTranscriptRow(value: unknown, provider: TranscriptProvider, offset: number): TranscriptMessage[] {
   const row = object(value);
+  if (provider === "antigravity") {
+    const step = row.step_index;
+    if (!Number.isSafeInteger(step) || step < 0 || row.status !== "DONE") return [];
+    const id = `step-${step}`;
+    const ts = string(row.created_at);
+    const content = string(row.content);
+    if (row.type === "USER_INPUT" && row.source === "USER_EXPLICIT") {
+      const text = userText(content ?? "");
+      return text && !INJECTED.test(text) ? [{ id, role: "user", text, ts }] : [];
+    }
+    if (row.type !== "PLANNER_RESPONSE" || row.source !== "MODEL") return [];
+    const messages: TranscriptMessage[] = content ? [{ id, role: "assistant", text: content, ts }] : [];
+    array(row.tool_calls).forEach((call, index) => {
+      const name = string(call.name);
+      if (name) messages.push({ id: `${id}:${index}`, role: "tool", text: toolText(name, call.args), toolName: name, ts });
+    });
+    return messages;
+  }
   const ts = string(row.timestamp);
   if (provider === "claude") {
     if (row.isSidechain || row.isMeta || row.isCompactSummary || row.isVisibleInTranscriptOnly) return [];

@@ -209,7 +209,7 @@ export class HeadlessPermissionChannel implements PermissionHeadlessChannel {
   }
 
   admit(input: { provider: Provider; profile: AgentProfile; session: Session; hooks: boolean }): HeadlessAdmission | undefined {
-    const shape = headlessLaunch(input.provider, input.profile);
+    const shape = headlessLaunch(input.provider, input.profile, Boolean(input.session.team));
     if (!shape.headless) return undefined;
     const refuse = (reason: string): HeadlessAdmission => ({ record: { channel: false, reason, ...(shape.allowlist.length ? { allowlist: shape.allowlist } : {}) } });
     if (input.session.team?.role === "permission-coordinator") return refuse("The permission agent's own turns are never served.");

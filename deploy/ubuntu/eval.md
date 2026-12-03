@@ -69,7 +69,7 @@ The wrapper of each provider is one file, `deploy/ubuntu/eval-wrapper.sh`. It ch
 
 ```sh
 sudo install -d -o root -g root -m 0755 /usr/local/libexec/infinite/eval
-for name in claude codex codex-app-server opencode; do
+for name in claude codex codex-app-server opencode agy; do
   sudo install -o root -g root -m 0755 deploy/ubuntu/eval-wrapper.sh "/usr/local/libexec/infinite/eval/$name"
 done
 sudo install -o root -g root -m 0755 deploy/ubuntu/transcript-drain.sh /usr/local/libexec/infinite/eval/transcript-drain
@@ -176,6 +176,8 @@ Turn off the provider's history and memory where the provider offers that. Use t
 - `.claude/.credentials.json`
 - `.codex/auth.json`
 - `.local/share/opencode/auth.json`
+
+Configure an `antigravity` eval member only when its dedicated `agy` wrapper supplies eval-only authentication after every reset.
 
 If a provider keeps its login anywhere else, the reset removes that login, and no trial can log in again. Report it rather than editing the launcher's list.
 

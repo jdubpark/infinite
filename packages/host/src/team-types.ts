@@ -258,8 +258,10 @@ const modelProfileFields = {
 const effort = z.enum(["low", "medium", "high", "xhigh", "max"]);
 export const claudeTeamModelProfileSchema = z.object({ id: modelProfileFields.id, label: modelProfileFields.label, provider: z.literal("claude"), model: modelProfileFields.model, effort, tier: modelProfileFields.tier, dataUse: modelProfileFields.dataUse, limitFallback: modelProfileFields.limitFallback, tracks: modelProfileFields.tracks }).strict();
 export type ClaudeTeamModelProfile = z.infer<typeof claudeTeamModelProfileSchema>;
+export const antigravityTeamModelProfileSchema = claudeTeamModelProfileSchema.extend({ provider: z.literal("antigravity") });
 export const teamModelProfileSchema = z.discriminatedUnion("provider", [
   claudeTeamModelProfileSchema,
+  antigravityTeamModelProfileSchema,
   z.object({ id: modelProfileFields.id, label: modelProfileFields.label, provider: z.literal("codex"), model: modelProfileFields.model, effort, tier: modelProfileFields.tier, dataUse: modelProfileFields.dataUse, limitFallback: modelProfileFields.limitFallback, tracks: modelProfileFields.tracks }).strict(),
   z.object({ id: modelProfileFields.id, label: modelProfileFields.label, provider: z.literal("opencode"), model: z.string().max(180).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$/), variant: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/).optional(), tier: modelProfileFields.tier, dataUse: modelProfileFields.dataUse, limitFallback: modelProfileFields.limitFallback, tracks: modelProfileFields.tracks }).strict(),
 ]);
@@ -433,7 +435,7 @@ export function switchFallback(lineup: TeamLineup, profileId: string, provider: 
 export const createTeamSchema = z.object({
   requestId: z.uuid(),
   projectId: z.string().regex(/^[a-z0-9-]{1,80}$/),
-  provider: z.enum(["claude", "codex", "grok", "opencode", "demo"]),
+  provider: z.enum(["claude", "codex", "grok", "opencode", "antigravity", "demo"]),
   useConfiguredLineup: z.boolean().optional(),
   title: z.string().trim().min(1).max(100),
   objective: z.string().trim().min(1).max(SHARED_INPUT_LIMITS.runObjectiveChars),

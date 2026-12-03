@@ -160,7 +160,7 @@ const createSchema = z
   .object({
     requestId: id,
     backend: z.enum(["infinite", "cmux"]).optional(),
-    provider: z.enum(["claude", "codex", "grok", "opencode", "demo"]),
+    provider: z.enum(["claude", "codex", "grok", "opencode", "antigravity", "demo"]),
     projectId: z.string().max(80),
     title: z.string().trim().min(1).max(100),
     generatedTitle: z.literal(true).optional(),
@@ -438,7 +438,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   const mcp = config.mcp && intakeStore && intake ? createMcpServer(config, new McpRequestService(config, intakeStore, intake, missions, projectGroups)) : undefined;
   const intakeSlack = intakeStore && intakeSlackClient && intake ? new IntakeSlackSurface(config, intakeStore, missions, teams, intakeSlackClient, { audience: intakeAudience, direct: input => intake.requestFromSlack(input) }) : undefined;
   const resumable = (session: { status: string; provider: string; workspace?: unknown; team?: unknown; nativeSession?: unknown; resumeNativeSession?: unknown }) =>
-    session.status === "exited" && !session.workspace && !session.team && Boolean(session.nativeSession ?? session.resumeNativeSession) && ["claude", "codex", "opencode"].includes(session.provider);
+    session.status === "exited" && !session.workspace && !session.team && Boolean(session.nativeSession || (session.provider !== "antigravity" && session.resumeNativeSession)) && ["claude", "codex", "opencode", "antigravity"].includes(session.provider);
   const executionLocation = (session: { executionLocation?: "cloud" | "laptop"; workspace?: unknown }): "cloud" | "laptop" =>
     session.executionLocation ?? (session.workspace ? "laptop" : "cloud");
   const usageRow = (id: string) => { const row = usage.session(id); return row.measured ? { usage: row } : {}; };

@@ -24,6 +24,14 @@ case "$provider" in
     export npm_config_prefix=/opt/infinite-agents/v1
     set -- --no-daemon "$@"
     ;;
+  agy)
+    if [ "${1:-}" = "--infinite-mission-home-check" ]; then
+      [ -n "${INFINITE_MISSION_ASSIGNMENT:-}" ] || exit 64
+      shift
+      /usr/local/bin/node /opt/infinite/packages/host/dist/antigravity-mission-home.js
+    elif [ -n "${INFINITE_MISSION_ASSIGNMENT:-}" ]; then
+      exit 64
+    fi ;;
   codex-app-server|grok) ;;
   opencode)
     case " $* " in

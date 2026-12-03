@@ -96,7 +96,7 @@ export const VERDICT_TESTING_WAIT_MS = 300_000;
 const DELIVERY_ORDER: readonly DeliveryFact[] = ["none", "landed", "reverted"];
 const heldIds = (state: VerdictState): Set<string> => new Set(state.composed?.criteria.map(item => item.id));
 const STOPPED: readonly TeamRun["status"][] = ["paused", "cancelled", "blocked"];
-const EVENT_PROVIDERS: readonly Provider[] = ["claude", "codex", "opencode"];
+const EVENT_PROVIDERS = ["claude", "codex", "opencode", "antigravity"] as const;
 
 const headOf = (run: TeamRun): string | undefined => run.headCommit ?? run.baseCommit;
 
@@ -682,6 +682,7 @@ export class TeamVerdicts {
   private rowOf(holder: VerdictHolder, state: VerdictState, composed: ComposedVerdict, rubricVersion: number, version: number, answered: boolean): VerdictEventData {
     const run = holder.run;
     const choice = answered ? state.choice : undefined;
+    const provider = EVENT_PROVIDERS.find(value => value === choice?.provider);
     return {
       verdictId: state.verdictId,
       projectId: run.projectId,
@@ -690,7 +691,7 @@ export class TeamVerdicts {
       recordVersion: version,
       rubricVersion,
       ...(choice === undefined ? {} : { profileId: choice.profileId, family: choice.family }),
-      ...(choice === undefined || !EVENT_PROVIDERS.includes(choice.provider) ? {} : { provider: choice.provider as "claude" | "codex" | "opencode" }),
+      ...(provider === undefined ? {} : { provider }),
       ...(choice?.model === undefined ? {} : { model: choice.model }),
       sharedFamily: choice?.sharedFamily ?? false,
       alsoReviewed: choice?.alsoReviewed ?? false,

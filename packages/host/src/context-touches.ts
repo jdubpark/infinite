@@ -8,6 +8,7 @@ export const PROVIDER_TOOL_INPUT_OBSERVABILITY: Readonly<Record<Provider, boolea
   codex: true,
   grok: false,
   opencode: false,
+  antigravity: false,
   demo: false,
 };
 export function providerObservesToolInputs(provider: string): boolean {

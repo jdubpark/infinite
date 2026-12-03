@@ -233,7 +233,7 @@ test("permission coordinator rejects conflicting Claude permission and tool sett
   assert.throws(() => permissionCoordinatorLaunch("codex", { command: "codex", args: [] }), /Claude Code/);
 });
 
-test("mission coordinators can only read repositories and report, and only on Claude Code", () => {
+test("Claude mission coordinators can only read repositories and report", () => {
   const claude = missionCoordinatorLaunch("claude", { command: "claude", args: ["--model", "opus"] });
   assert.ok(claude.args.includes("--permission-mode") && claude.args[claude.args.indexOf("--permission-mode") + 1] === "dontAsk");
   assert.ok(claude.args.includes("--tools") && claude.args[claude.args.indexOf("--tools") + 1] === "Read,Glob,Grep");

@@ -669,10 +669,17 @@ A repository-held message means a ready subtask cannot start because only paused
 After the report, stop. The host starts a new attempt when a subteam opens a decision, becomes blocked, or finishes, when a ready subtask's repository is held only by paused or blocked runs, when the owner answers or gives direction, or when one of your follow-ups comes due.`,
   ];
 }
-function missionReportingInstructions(_provider: MissionCoordinatorProvider) {
-  return `You MUST submit exactly one structured report for this attempt by calling mcp__infinite_team__mission_report with {"report": <one report object from above>}, optionally with a "note" string beside "report". Wait for its durable success receipt. If that tool is unavailable or permission is denied, stop and request user attention. Never use a shell command, direct HTTP, or another tool as a reporting workaround. After a successful report, stop work and wait; the host will stop this attempt.
+function missionReportingInstructions(provider: MissionCoordinatorProvider) {
+  const action = provider === "antigravity" ? "via mcp_infinite-team_infinite_team_mission_report" : "for this attempt by calling mcp__infinite_team__mission_report";
+  return `You MUST submit exactly one structured report ${action} with {"report": <one report object from above>}, optionally with a "note" string beside "report". Wait for its durable success receipt. If that tool is unavailable or permission is denied, stop and request user attention. Never use a shell command, direct HTTP, or another tool as a reporting workaround. After a successful report, stop work and wait; the host will stop this attempt.
 Use the note (up to 2,000 characters) for what the mission state does not show: decisions and their reasons, what you are waiting for, and what to check next. The host may continue in a new conversation that has only the mission state and your notes.`;
 }
+export function upgradeQueuedAntigravityMissionPrompt(prompt: string): string | undefined {
+  const previous = missionReportingInstructions("claude").replace("mcp__infinite_team__mission_report", "mcp_infinite_team_mission_report");
+  if (!prompt.endsWith("\n\n" + previous)) return undefined;
+  return prompt.slice(0, -previous.length) + missionReportingInstructions("antigravity");
+}
+
 const clip = (text: string, max: number) => text.length > max ? `${text.slice(0, max - 3)}...` : text;
 export type MissionPromptContext = { openChildDecisions: MissionOpenChildDecision[]; waiting: number; answerProjectId?: string;
   notes?: MissionCoordinatorNote[];

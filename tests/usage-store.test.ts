@@ -4,7 +4,10 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { detectLimit } from "@infinite/attention";
+import { AntigravityStreamUsage } from "../packages/host/src/antigravity-usage.js";
 import { EvidenceStore, evidenceDatabasePath } from "../packages/host/src/evidence/store.js";
+import { TranscriptWatch } from "../packages/host/src/transcript-watch.js";
 import type { UsageRecord, UsageTokens } from "../packages/host/src/usage.js";
 import {
   importLedger, importState, ledgerRecord, readBriefings, readRecords, readSessions, usageModule, writeBriefing,
@@ -88,6 +91,105 @@ test("a Claude or Codex key belongs to its first session", () => {
     store.close();
     f.close();
   }
+});
+
+test("Antigravity stores a completed step once across resumed sessions and ignores cumulative results", () => {
+  const model = "gemini-4-neon-xhigh";
+  const usage = { input_tokens: 278, output_tokens: 4, thinking_tokens: 0, cache_read_tokens: 30214, total_tokens: 282 };
+  const step = { state: "DONE", conversation_id: "11111111-1111-4111-8111-111111111111", step_index: 3, usage };
+  const event = { event: "step_update", step_update: step };
+  const start = () => {
+    const stream = new AntigravityStreamUsage();
+    stream.observe({ event: "init", conversation_id: step.conversation_id }, model, AT);
+    return stream;
+  };
+  const stream = start();
+  const record = stream.observe(event, model, AT).usage;
+  assert.ok(record);
+  assert.equal(record.modelSource, "requested");
+  assert.equal(stream.observe(event, model, AT).usage, undefined);
+  const reasoningStep = stream.observe({
+    ...event, step_update: { ...step, step_index: 4, usage: { ...usage, thinking_tokens: 2 } },
+  }, model, AT).usage;
+  assert.ok(reasoningStep);
+  assert.equal(stream.observe({ event: "result", result: {
+    conversation_id: step.conversation_id, status: "SUCCESS",
+    usage: { input_tokens: 556, output_tokens: 8, thinking_tokens: 2, cache_read_tokens: 60428, total_tokens: 564 },
+  } }, model, AT).usage, undefined);
+  assert.deepEqual(stream.coverage(), { coverage: "complete" });
+  const resumed = start();
+  for (const invalid of [{ ...usage, total_tokens: 283 }, { ...usage, thinking_tokens: 5 }]) {
+    assert.equal(resumed.observe({ ...event, step_update: { ...step, usage: invalid } }, model, AT).usage, undefined);
+  }
+  const duplicate = resumed.observe(event, model, AT).usage;
+  assert.ok(duplicate);
+  assert.deepEqual(resumed.coverage(), { coverage: "partial", reason: "row-dropped" });
+
+  const f = fixture();
+  const store = open(f);
+  try {
+    store.write(tx => {
+      writeSession(tx, header("session-a", { provider: "antigravity" }), LIVE);
+      writeSession(tx, header("session-b", { provider: "antigravity" }), LIVE);
+      writeRecord(tx, "session-a", record);
+      writeRecord(tx, "session-b", duplicate);
+      writeRecord(tx, "session-b", reasoningStep);
+    });
+    const rows = store.read(db => readRecords(db, { providers: ["antigravity"] }));
+    assert.deepEqual(Object.fromEntries(rows.map(row => [row.sessionId, row.record.tokens])), {
+      "session-a": { input: 278, output: 4, reasoning: 0, cacheRead: 30214, cacheWrite: 0 },
+      "session-b": { input: 278, output: 2, reasoning: 2, cacheRead: 30214, cacheWrite: 0 },
+    });
+    assert.equal(rows.length, 2);
+    assert.deepEqual(rows.map(row => row.record.modelId), [model, model]);
+  } finally {
+    store.close();
+    f.close();
+  }
+});
+
+test("Antigravity stream events without usage still report child work and quota errors", () => {
+  const conversationId = "11111111-1111-4111-8111-111111111111";
+  const model = "gemini-4-hydrogen-high";
+  const stream = new AntigravityStreamUsage();
+  const usage = { input_tokens: 10, output_tokens: 2, thinking_tokens: 1, cache_read_tokens: 0, total_tokens: 12 };
+  stream.observe({ event: "init", conversation_id: conversationId }, model, AT);
+  const step = { conversation_id: conversationId, step_index: 1, state: "DONE" };
+  assert.ok(stream.observe({ event: "step_update", step_update: { ...step, usage } }, model, AT).usage);
+  stream.observe({ event: "step_update", step_update: {
+    ...step, step_index: 2, step_type: "tool", subagent_info: { subagents: [{ conversation_id: "22222222-2222-4222-8222-222222222222" }] },
+  } }, model, AT);
+  stream.observe({ event: "result", result: { conversation_id: conversationId, status: "SUCCESS", usage } }, model, AT);
+  assert.deepEqual(stream.coverage(), { coverage: "partial", reason: "child-threads" });
+
+  const refused = new AntigravityStreamUsage();
+  const message = "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 2h39m52s.";
+  const error = refused.observe({ event: "result", result: { status: "ERROR", conversation_id: "", error: message } }, model, AT).error;
+  assert.ok(error);
+  const limit = detectLimit([error], "antigravity", new Date(AT));
+  assert.ok(limit);
+  assert.equal(limit.limit, "usage");
+  assert.equal(limit.resetsAt, "2026-10-21T12:39:52.000Z");
+  assert.deepEqual(refused.coverage(), { coverage: "none", reason: "no-usage-fields" });
+});
+
+test("a fully drained Antigravity transcript with a subagent call reports partial usage", () => {
+  const nativeId = "11111111-1111-4111-8111-111111111111";
+  const path = `antigravity:${nativeId}`;
+  const records: UsageRecord[] = [];
+  const watch = new TranscriptWatch({ provider: "antigravity", onUsage: record => records.push(record) });
+  const started = watch.hook({ subagent: false, turnEnd: true, transcript: { path, provider: "antigravity", nativeId } });
+  assert.ok(started);
+  const row = {
+    type: "PLANNER_RESPONSE", source: "MODEL", status: "DONE", step_index: 1, created_at: AT,
+    model: "gemini-4-hydrogen-high", input_tokens: 10, output_tokens: 2, cache_read_tokens: 0,
+    tool_calls: [{ name: "invoke_subagent", args: { TypeName: "research", Prompt: "Inspect the example." } }],
+  };
+  const text = `${JSON.stringify(row)}\n`;
+  watch.post({ path, offset: 0, text, drain: started.drain });
+  watch.post({ path, offset: Buffer.byteLength(text), end: true, drain: started.drain });
+  assert.equal(records.length, 1);
+  assert.deepEqual(watch.finish(true), { provider: "antigravity", records: 1, coverage: "partial", reason: "child-threads" });
 });
 
 test("the larger whole record wins", () => {

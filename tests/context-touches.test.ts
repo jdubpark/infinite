@@ -381,6 +381,7 @@ test("host provider capabilities report tool-input observability consistently wi
   assert.equal(providerObservesToolInputs("claude"), true);
   assert.equal(providerObservesToolInputs("codex"), true);
   assert.equal(providerObservesToolInputs("opencode"), false);
+  assert.equal(providerObservesToolInputs("antigravity"), false);
   assert.equal(providerObservesToolInputs("grok"), false);
   assert.equal(providerObservesToolInputs("demo"), false);
   assert.equal(providerObservesToolInputs("unknown"), false);
@@ -389,12 +390,14 @@ test("host provider capabilities report tool-input observability consistently wi
     codex: { observesToolInputs: true },
     grok: { observesToolInputs: false },
     opencode: { observesToolInputs: false },
+    antigravity: { observesToolInputs: false },
   });
   assert.deepEqual(hostProviderCapabilities(true), {
     claude: { observesToolInputs: true },
     codex: { observesToolInputs: true },
     grok: { observesToolInputs: false },
     opencode: { observesToolInputs: false },
+    antigravity: { observesToolInputs: false },
     demo: { observesToolInputs: false },
   });
 });

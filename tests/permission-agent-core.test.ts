@@ -619,7 +619,7 @@ test("a reviewer launch offers no tools, no settings and no project files", { ti
   const dir = mkdtempSync(join(tmpdir(), "permission-reviewer-"));
   const log = join(dir, "launches.jsonl");
   try {
-    const cli = (name: "claude" | "opencode", mode = "decide") => {
+    const cli = (name: "claude" | "opencode" | "agy", mode = "decide") => {
       const bin = join(dir, mode);
       mkdirSync(bin, { recursive: true });
       const command = join(bin, name);
@@ -629,7 +629,7 @@ test("a reviewer launch offers no tools, no settings and no project files", { ti
     const launches = () => { try { return readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line)); } catch { return []; } };
     const usage: unknown[] = [];
     const launcher = (mode = "decide", gate?: () => boolean) => createCliTurnLauncher({
-      agents: { claude: cli("claude", mode), opencode: cli("opencode", mode), codex: { command: "/usr/local/bin/codex", args: [] } },
+      agents: { claude: cli("claude", mode), opencode: cli("opencode", mode), antigravity: cli("agy", mode), codex: { command: "/usr/local/bin/codex", args: [] } },
       env: reviewerEnvironment({ ...process.env, INFINITE_TEST_SECRET: "do-not-pass" }), workRoot: dir, gate, onUsage: entry => usage.push(entry),
     });
     const request = bash("npm test");
@@ -686,8 +686,14 @@ test("a reviewer launch offers no tools, no settings and no project files", { ti
     assert.deepEqual(await launcher("decide").run(halting), { ok: false, failure: "held" });
     assert.deepEqual(launches().slice(before).map(entry => entry.argv[1]), ["debug"], "only the verification ran; the halted turn never started");
     const codex: TeamModelProfile = { id: "strong-codex", label: "Codex", provider: "codex", model: "gpt-5.5", effort: "high" };
-    assert.equal(launcher().supports(codex), false);
-    assert.deepEqual(await launcher().run(turn(codex)), { ok: false, failure: "unsupported" });
+    const antigravity: TeamModelProfile = { id: "strong-neon", label: "Neon", provider: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh" };
+    const count = launches().length;
+    for (const profile of [codex, antigravity]) {
+      const reviewer = launcher();
+      assert.equal(reviewer.supports(profile), false);
+      assert.deepEqual(await reviewer.run(turn(profile)), { ok: false, failure: "unsupported" });
+    }
+    assert.equal(launches().length, count);
     assert.deepEqual(readdirSync(dir).filter(name => name.startsWith("infinite-permission-turn-")), []);
   } finally {
     rmSync(dir, { recursive: true, force: true });

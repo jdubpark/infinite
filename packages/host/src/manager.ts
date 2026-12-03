@@ -1,5 +1,6 @@
 import { ProjectContexts } from "./project-context.js";
-import { assertFreshNativeContext } from "./context-continuation.js";
+import { prepareAntigravityMissionMcp } from "./antigravity-launch.js";
+import { assertFreshAntigravityProfile, assertFreshNativeContext, nativeResumeArgs } from "./context-continuation.js";
 import { handoffNativePrompt, handoffPathsOverlap } from "./handoff-types.js";
 import { spawn } from "node:child_process";
 import { readFileSync, mkdirSync, readdirSync, existsSync, rmSync, realpathSync, statSync } from "node:fs";
@@ -37,7 +38,7 @@ import { projectGithubRepository, sessionGithubGrant, sessionGithubScopeFor, typ
 import {
   isEvalSession, resolveLaunchExecutionIdentity, sessionExecutionIdentity,
   type Bootstrap, type Config, type ControlLease, type ExecutionIdentity, type LaptopWorkspace, type Provider,
-  type Receipt, type Session, type SessionPurpose, type TeamMemberAssignment, type TeamPermissionExpansionExpectation,
+  type Receipt, type Session, type SessionPurpose, type TeamLaunchScope, type TeamMemberAssignment, type TeamPermissionExpansionExpectation,
   type WorkerRequest, type WorkerState,
 } from "./types.js";
 
@@ -370,7 +371,7 @@ export class Manager {
     );
   }
   createTeamSession(request: CreateSession, team: TeamAssignment, cwd: string, modelProfile?: TeamModelProfile, workspaceRoot?: string, workspaceTrusted = false,
-    header: { purpose?: SessionPurpose; executionIdentity?: ExecutionIdentity; configId?: string; haltScope?: readonly string[] } = {}, github?: GithubGrantScope): Promise<Session & WorkerState> {
+    header: TeamLaunchScope & { purpose?: SessionPurpose; executionIdentity?: ExecutionIdentity; configId?: string } = {}, github?: GithubGrantScope): Promise<Session & WorkerState> {
     if (!this.config.teams || request.nativeArgs !== undefined || request.localUi || request.workspace || request.resumedFrom)
       throw new ContentError("Team sessions require a configured team workspace and managed launch", 400);
     if (hasHostLaunchFields(request))
@@ -398,7 +399,7 @@ export class Manager {
       ...(header.purpose !== undefined ? { purpose: header.purpose } : {}),
       ...(header.executionIdentity !== undefined ? { executionIdentity: header.executionIdentity } : {}),
       ...(header.configId !== undefined ? { configId: header.configId } : {}),
-    }, workspaceTrusted, { team: github }, header.haltScope));
+    }, workspaceTrusted, { team: github }, header));
   }
   async inspectTeamRuntime(sessionId: string, team: TeamAssignment): Promise<TeamRuntimeInspection> {
     const stored = this.meta(sessionId).session;
@@ -895,13 +896,11 @@ export class Manager {
     if (session.headless?.channel && deferredCallOpen((after, limit) => this.events(sessionId, after, limit, new Set(["lifecycle"]))))
       throw new ContentError("This session ended while a call waited for the owner's answer. Start a new session instead of resuming it.", 409);
     if (state.status === "running" || state.status === "starting") return remember({ ...session, ...state });
-    const native = state.nativeSession ?? session.resumeNativeSession;
+    const native = state.nativeSession ?? (session.provider === "antigravity" ? undefined : session.resumeNativeSession);
     if (state.status !== "exited") throw new ContentError("The previous process has not confirmed exit. Reconnect before resuming.");
-    if (!native || !/^[A-Za-z0-9_-]{1,200}$/.test(native.id) || !["claude", "codex", "opencode"].includes(session.provider))
-      throw new ContentError("This recording has no supported native conversation to resume");
+    const args = native && nativeResumeArgs(session.provider, native.id);
+    if (!native || !args) throw new ContentError("This recording has no supported native conversation to resume");
     if (session.workspace) throw new ContentError("Recover this hybrid workspace with the laptop CLI before starting a new runtime");
-    const args = session.provider === "claude" ? ["--resume", native.id]
-      : session.provider === "codex" ? ["resume", native.id] : ["--session", native.id];
     const request: ManagedCreateSession = { requestId, provider: session.provider, projectId: session.projectId,
       title: session.title, prompt: "", nativeArgs: args, resumedFrom: sessionId, resumeNativeSession: native, ...(session.codeMode === true ? { recordedCodeMode: true as const } : {}) };
     if (project) {
@@ -933,14 +932,14 @@ export class Manager {
       return remember(await this.createOnce(request, false, github));
     });
   }
-  private async createOnce(request: ManagedCreateSession & { team?: TeamAssignment; teamCwd?: string; teamModelProfile?: TeamModelProfile; purpose?: SessionPurpose; executionIdentity?: ExecutionIdentity; configId?: string }, workspaceTrusted = false, github?: SessionGithubOrigin, haltScope?: readonly string[]) {
-    try { return await this.createRecorded(request, workspaceTrusted, github, haltScope); }
+  private async createOnce(request: ManagedCreateSession & { team?: TeamAssignment; teamCwd?: string; teamModelProfile?: TeamModelProfile; purpose?: SessionPurpose; executionIdentity?: ExecutionIdentity; configId?: string }, workspaceTrusted = false, github?: SessionGithubOrigin, scope?: TeamLaunchScope) {
+    try { return await this.createRecorded(request, workspaceTrusted, github, scope); }
     catch (error) {
       if (request.team) try { this.fuse?.release(request.requestId); } catch { }
       throw error;
     }
   }
-  private async createRecorded(request: ManagedCreateSession & { team?: TeamAssignment; teamCwd?: string; teamModelProfile?: TeamModelProfile; purpose?: SessionPurpose; executionIdentity?: ExecutionIdentity; configId?: string }, workspaceTrusted = false, github?: SessionGithubOrigin, haltScope?: readonly string[]) {
+  private async createRecorded(request: ManagedCreateSession & { team?: TeamAssignment; teamCwd?: string; teamModelProfile?: TeamModelProfile; purpose?: SessionPurpose; executionIdentity?: ExecutionIdentity; configId?: string }, workspaceTrusted = false, github?: SessionGithubOrigin, scope?: TeamLaunchScope) {
     const resolvedIdentity = resolveLaunchExecutionIdentity(request);
     if (!resolvedIdentity.ok) throw new ContentError(resolvedIdentity.message, 400);
     const executionIdentity = resolvedIdentity.identity;
@@ -981,7 +980,7 @@ export class Manager {
     try {
       assertHostLoad();
       if (request.team && this.fuse) {
-        const spanning = haltScope?.length ? this.fuse.held?.(haltScope) : undefined;
+        const spanning = scope?.haltScope?.length ? this.fuse.held?.(scope.haltScope) : undefined;
         const admission = spanning ? { ok: false as const, launchId: id, halted: spanning }
           : this.fuse.admit(workLaunch({ launchId: id, projectId: request.projectId, provider: request.provider, team: request.team, profile: request.teamModelProfile, purpose: request.purpose }));
         if (!admission.ok && "halted" in admission) {
@@ -993,6 +992,7 @@ export class Manager {
       if (!request.team && [...this.handoffProjects.values()].some(path => handoffPathsOverlap(path, realpathSync(project.path)))) throw new ContentError("This project is capturing an accepted team handoff");
       const configuredProfile = sessionAgentProfile(this.config, request.provider, executionIdentity);
       if (!configuredProfile) throw new Error("Provider is not configured on this host");
+      if (request.provider === "antigravity") assertFreshAntigravityProfile(configuredProfile);
       const openCodeLaunch = reviewerCommand("opencode", configuredProfile);
       const openCode = request.provider === "opencode" && (request.localUi || request.teamModelProfile) ? await readOpenCodeVersion(openCodeLaunch) : undefined;
       if (request.localUi && openCode?.major === 2) throw new ContentError("Local native OpenCode sessions need OpenCode 1; the installed OpenCode is version 2. Use terminal mode or a team member.");
@@ -1004,7 +1004,7 @@ export class Manager {
       }
       let profile = request.teamModelProfile ? teamModelLaunch(configuredProfile, request.teamModelProfile, openCode?.major) : configuredProfile;
       if (request.team?.role === "permission-coordinator") profile = permissionCoordinatorLaunch(request.provider, profile);
-      if (request.team?.role === "mission-coordinator") profile = missionCoordinatorLaunch(parseMissionCoordinatorProvider(request.provider), profile);
+      if (request.team?.role === "mission-coordinator") profile = missionCoordinatorLaunch(parseMissionCoordinatorProvider(request.provider), profile, scope?.missionReadPaths, request.teamCwd);
       if (request.continuation) profile = withNativeContinuation(profile, request.continuation);
       const context = withoutSharedContext(this.projectContexts.snapshot(request.projectId), executionIdentity);
       const session: Session = {
@@ -1059,7 +1059,7 @@ export class Manager {
       const headless = this.headlessChannel?.admit({ provider: request.provider, profile: launchProfile, session, hooks: request.nativeArgs === undefined && !request.localUi });
       if (headless) session.headless = headless.record;
       const coordinator = request.team?.role === "permission-coordinator" || request.team?.role === "mission-coordinator";
-      const facts = { headless: headlessLaunch(request.provider, launchProfile).headless, served: session.headless?.channel === true, excluded: coordinator };
+      const facts = { headless: headlessLaunch(request.provider, launchProfile, Boolean(request.team)).headless, served: session.headless?.channel === true, excluded: coordinator };
       const recorded = request.recordedCodeMode ?? (request.resumedFrom === undefined ? undefined : false);
       session.codeMode = codeModeEnabled(this.config.codeMode?.claude, request.provider, facts, recorded, executionIdentity);
       if (request.recordedCodeMode && !session.codeMode)
@@ -1072,6 +1072,7 @@ export class Manager {
       ]
         .filter(Boolean)
         .join("\n\n");
+      if (request.team?.role === "mission-coordinator" && request.provider === "antigravity") prepareAntigravityMissionMcp(session.cwd, scope?.missionReadPaths);
       mkdirSync(dir, { recursive: true, mode: 0o700 });
       writeSealed(join(dir, "meta.sealed"), this.key, `${id}:meta`, {
         session,

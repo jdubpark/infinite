@@ -174,8 +174,9 @@ test("a loopback Slack endpoint is local-only", () => {
     assert.throws(() => validate({ slack: { ...slack, endpoint } }, { environment: "local" }), /official HTTPS endpoint/, endpoint);
 });
 test("the answer repository is a configured project", () => assert.throws(() => validate({ mission: { groupId: "work", answerProjectId: "missing" } }), /answerProjectId/));
-test("intake rejects non-Claude or non-strong mission coordinators at config parse time while allowing standalone Codex team lineups", () => {
+test("intake requires a strong Claude or Antigravity mission coordinator while allowing standalone Codex team lineups", () => {
   const claudeStrong = { id: "lead", label: "Lead", provider: "claude", model: "claude-opus-5-5", effort: "xhigh", tier: "strong" };
+  const antigravityStrong = { id: "neon-lead", label: "Neon lead", provider: "antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh", tier: "strong" };
   const codexStrong = { id: "codex-lead", label: "Codex lead", provider: "codex", model: "gpt-6-astra", effort: "xhigh", tier: "strong" };
   const opencodeStrong = { id: "oc-lead", label: "OpenCode lead", provider: "opencode", model: "vendor/strong", variant: "high", tier: "strong" };
   const implementer = { id: "light", label: "Light", provider: "codex", model: "gpt-6-luna", effort: "high", tier: "light" };
@@ -186,8 +187,11 @@ test("intake rejects non-Claude or non-strong mission coordinators at config par
   });
 
   assert.doesNotThrow(() => parsed({}, { teams: teamsWith(claudeStrong) }));
-  assert.throws(() => parsed({}, { teams: teamsWith(codexStrong) }), /Mission coordinators require Claude Code; Codex merges inherited MCP server tables/);
-  assert.throws(() => parsed({}, { teams: teamsWith(opencodeStrong) }), /Mission coordinators require Claude Code/);
+  const antigravity = parsed({}, { agents: { antigravity: { command: "agy", args: [] } }, teams: teamsWith(antigravityStrong) });
+  assert.equal(antigravity.agents.antigravity?.command, "agy");
+  assert.equal(antigravity.teams?.lineup?.coordinator.provider, "antigravity");
+  assert.throws(() => parsed({}, { teams: teamsWith(codexStrong) }), /Mission coordinators require Claude Code or Antigravity\..*Codex merges inherited MCP server tables/);
+  assert.throws(() => parsed({}, { teams: teamsWith(opencodeStrong) }), /Mission coordinators require Claude Code or Antigravity/);
   assert.throws(() => parsed({}, { teams: teamsWith(claudeLight) }), /mission coordinator must be a strong profile/);
   assert.throws(() => parsed({}, { teams: teamsWith(claudeStrong, claudeLight) }), /mission reviewer must be a strong profile/);
 

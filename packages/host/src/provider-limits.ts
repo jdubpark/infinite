@@ -23,6 +23,7 @@ const DAY_MS = 86_400_000;
 const HISTORY_DAYS = 30;
 const MAX_HISTORY = 500;
 const UNSTATED_MS = 15 * 60_000;
+const SUPPORTED_PROVIDERS = new Set<Provider>(["claude", "codex", "antigravity"]);
 const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const isSafeProviderKey = (key: string) => !UNSAFE_KEYS.has(key) && !(key in Object.prototype);
 const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -237,7 +238,7 @@ export class ProviderLimits {
       if (at === undefined) continue;
       if (event.data.kind === "provider-limit") {
         seen.limitAt = Math.max(at, seen.limitAt ?? at);
-        if ((session.provider === "claude" || session.provider === "codex") && event.data.confidence === "corroborated") {
+        if (SUPPORTED_PROVIDERS.has(session.provider) && event.data.confidence === "corroborated") {
           const resetsAt = typeof event.data.resetsAt === "string" && time(event.data.resetsAt) !== undefined ? event.data.resetsAt : undefined;
           seen.pending.push({
             kind: "limit",
@@ -336,7 +337,7 @@ export class ProviderLimits {
     let observedNew = false;
     for (const session of rows) {
       const shown = session.attention.limit;
-      if ((session.provider === "claude" || session.provider === "codex") && shown?.confidence === "corroborated") {
+      if (SUPPORTED_PROVIDERS.has(session.provider) && shown?.confidence === "corroborated") {
         if (undrained.has(session.provider) && (this.state.limits[session.provider] || this.state.episodes?.[session.provider])) continue;
         const before = this.state.limits[session.provider]?.detectedAt;
         this.observe({

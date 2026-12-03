@@ -10,6 +10,10 @@ export type TeamRunRoutingShadow = { mode: "shadow"; requested: "shadow" | "auto
 export type TeamRunRoutingAuto = Omit<TeamRunRoutingShadow, "mode" | "requested"> & { mode: "auto"; requested: "auto"; periodEndedAt: string };
 export type TeamRunRouting = TeamRunRoutingShadow | TeamRunRoutingAuto;
 export type Identity = { provider: string; model: string; effort: string | null };
+export type EvalPriorInput = {
+  areaRef: string | null; kind: string | null; profileEpoch: number; promptVersion: string;
+  trials: number; resolved: number; generatedAt: string;
+};
 export type RoutingEvidenceRow = Pick<OutcomeRow, "outcomeId" | "source" | "projectRef" | "areaRef" | "provider" | "model"
   | "effort" | "profileEpoch" | "kind" | "track" | "featureVersion" | "disposition" | "exclusion" | "flags" | "integrated" | "accepted"
   | "firstPass" | "held" | "endedAt" | "frozenAt">

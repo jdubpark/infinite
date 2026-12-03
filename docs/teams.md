@@ -1384,7 +1384,7 @@ A job with more than two configurations reports every pair. The spec names no co
 
 #### Priors
 
-A finished `baseline` or `compare` job also writes prior rows, for the evidence router. A `confirm` job writes none, and the prospective confirm export waits for a later design. A row is one cell: configuration, area, kind, prompt origin, profile epoch, and prompt version. It counts a trial when it is final, not void, `isolated`, and has a known configuration id, epoch, and prompt version, and when its task has a known prompt origin. `tasks` is the number of distinct tasks, and it is the sample size to trust. `trials` and `resolved` count the trials. The export leaves out reused copies. The job that ran a source trial exports it, so a compare job's rows count only the trials that job ran itself. A compare job whose every slot is reused writes a report and no prior row. One row has one epoch and one prompt version.
+Finished `baseline` and `compare` jobs write `dev` priors. A finished `confirm` job writes `holdout` priors for trials that match the job’s pins and whose tasks are still in holdout. A row is one cell: configuration, area, kind, prompt origin, profile epoch, and prompt version. It counts a trial when it is final, not void, `isolated`, and has a known configuration id, epoch, and prompt version, and when its task has a known prompt origin. `tasks` is the number of distinct tasks, and it is the sample size to trust. `trials` and `resolved` count the trials. The export leaves out reused copies. The job that ran a source trial exports it, so a compare job's rows count only the trials that job ran itself. A compare job whose every slot is reused writes a report and no prior row. One row has one epoch and one prompt version.
 
 The priors read returns the project's newest 500 rows as the spec's `ReplayPrior`:
 
@@ -1392,7 +1392,7 @@ The priors read returns the project's newest 500 rows as the spec's `ReplayPrior
 - `area` is the area name from the project's feature map, `mixed`, or `root`, and `other` for an area that the map no longer names. `kind` stays null when unknown.
 - `role` is `implementer` and `source` is `replay`.
 
-The report never names a model. The priors read does, because the router needs it to match a prior to a profile. The router's read of the export is not built.
+Runs started with the version 3 trial module available pin routing algorithm 4. Older pins keep their original routing behavior. The implementer router on version 4 reads unexpired holdout priors for the same project, provider, model, and effort. It requires the current profile epoch and replay prompt version. Trials up to 180 days old contribute success and failure counts with a 30-day half-life. Counts for a matching area and task kind enter the cell prior. Other counts enter the project prior. The two levels share a cap of six pseudo-observations. Production and duel outcomes still supply all first-pass rescue evidence.
 
 #### Commands and routes
 
@@ -1449,7 +1449,7 @@ A comparison job waits for the same gates as a baseline job, in creation order w
 
 #### Rollback
 
-The first start of this version migrates the corpus to version 3 and the trial store to version 2. A host without this version cannot read them. After the migrations ran, an older host reads `eval-corpus` and `eval-trials` as `unavailable`. Capture, mining, validation, and trials then stop until the newer host runs again. So rolling back this version is a step with a cost: stop the host, start the older one, and expect those four to stay stopped. Run the newer host again to resume them. Reports, priors, and subjects exist only in the newer version.
+The trial store migrates to version 3 on open. Existing version 2 prior rows become `dev`. A rollback to a host supporting trial schema version 2 marks `eval-trials` unavailable until a compatible host reopens it. The corpus schema stays at version 3. A host predating that corpus version also pauses capture, mining, and validation.
 
 ### Judge calibration
 

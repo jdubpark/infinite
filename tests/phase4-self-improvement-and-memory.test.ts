@@ -112,6 +112,7 @@ function makeReplayPrior(overrides: Partial<ReplayPrior> = {}): ReplayPrior {
     trials: 20,
     resolved: 20,
     source: "replay",
+    set: "dev",
     promptOrigin: "assignment",
     generatedAt: NOW,
     jobId: "job-1",

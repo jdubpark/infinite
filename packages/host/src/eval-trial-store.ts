@@ -7,6 +7,7 @@ export const EVAL_TRIALS_MODULE = "eval-trials", TRIAL_KEEP_DAYS_DEFAULT = 365, 
   TRIAL_PATCH_MAX_BYTES = 1_048_576, TRIAL_PATCHES_HOST_MAX_BYTES = 268_435_456, TRIAL_SWEEP_BATCH = 100, LIVE_TRIALS_MAX = 8;
 
 export const REUSE_DAYS = 30, REPORT_KEEP_DAYS = 365, JOB_ROWS_MAX = 5_000;
+export const EVAL_TRIALS_VERSION = 3;
 
 const TRIAL_COUNTS_IDS_MAX = 100;
 const DAY_MS = 86_400_000;
@@ -48,6 +49,10 @@ export const SCHEMA_TRIALS_V2 = [
     generated_at TEXT NOT NULL, expires_at TEXT NOT NULL)`,
   "CREATE INDEX IF NOT EXISTS eval_priors_project ON eval_priors (project_ref, generated_at)",
   "CREATE INDEX IF NOT EXISTS eval_priors_expiry ON eval_priors (expires_at)",
+];
+const SCHEMA_TRIALS_V3 = [
+  "ALTER TABLE eval_priors ADD COLUMN set_kind TEXT NOT NULL DEFAULT 'dev' CHECK (set_kind IN ('dev', 'holdout'))",
+  "CREATE INDEX IF NOT EXISTS eval_priors_holdout_profile ON eval_priors (project_ref, provider, model, effort, generated_at DESC, prior_id) WHERE set_kind = 'holdout'",
 ];
 export const LIVE_TRIALS_SQL = "SELECT trial_id, job_id, task_id, state FROM eval_trials WHERE state != 'final' ORDER BY state, created_at LIMIT 8";
 export const JOB_SLOTS_SQL = "SELECT task_id, config_ref, slot, attempt, state, ending FROM eval_trials WHERE job_id = ? AND task_id = ?";
@@ -93,8 +98,8 @@ const addDays = (at: string, days: number) => new Date(Date.parse(at) + days * D
 export function evalTrialsModule(_store: EvidenceStore, _now: () => string): EvidenceModule {
   return {
     name: EVAL_TRIALS_MODULE,
-    version: 2,
-    readVersion: 2,
+    version: EVAL_TRIALS_VERSION,
+    readVersion: EVAL_TRIALS_VERSION,
     migrate(tx, from) {
       if (from === 0) {
         for (const statement of SCHEMA_TRIALS_V1) tx.exec(statement);
@@ -102,6 +107,9 @@ export function evalTrialsModule(_store: EvidenceStore, _now: () => string): Evi
       }
       if (from < 2) {
         for (const statement of SCHEMA_TRIALS_V2) tx.exec(statement);
+      }
+      if (from < 3) {
+        for (const statement of SCHEMA_TRIALS_V3) tx.exec(statement);
       }
     },
   };

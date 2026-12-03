@@ -2,6 +2,9 @@ import type { AutonomyMode } from "./autonomy.js";
 import { promptVersion, type ObjectivePrompt } from "./config-identity.js";
 import type { UsageConfig } from "./config.js";
 import { CONFIGURATIONS_MODULE, epochAt } from "./configuration-store.js";
+import { readHoldoutPriorsForProfile } from "./eval-priors.js";
+import { trialPromptVersion } from "./eval-trial-rules.js";
+import { EVAL_TRIALS_MODULE } from "./eval-trial-store.js";
 import type { EvidenceDb } from "./evidence/types.js";
 import type { EvidenceStore } from "./evidence/store.js";
 import { EvidenceError } from "./evidence/types.js";
@@ -12,13 +15,13 @@ import { choose, expectedCost, RESCUE_USD, screen, TIER_COSTS, type Screened, ty
 import { overlayLimitedHeadrooms, readProviderHeadrooms, type ProviderHeadroomCache } from "./routing-headroom.js";
 import { effectiveRouting, type TeamRouting } from "./routing-policy.js";
 import {
-  betaMean, betaSd, CHOSEN_WEIGHT, MAX_AGE_DAYS, observedCost, posterior, type RoutingTarget,
+  betaMean, betaSd, CHOSEN_WEIGHT, MAX_AGE_DAYS, observedCost, posterior, type EvalPriors, type RoutingTarget,
 } from "./routing-posterior.js";
 import {
   appliedOutcomeIds, computedPeriodEnd, projectCells, projectDecisions, readProjectState, ROUTING_MODULE, shadowProgress, shareWindow, taskDecisions,
 } from "./routing-store.js";
 import type {
-  CostsBasis, DecisionRow, ExplainedDecision, Identity, ProviderHeadroom, RoutingEvidenceRow, RoutingExplain, RoutingKnobs, RoutingMode, RoutingStatus, StatusCell,
+  CostsBasis, DecisionRow, EvalPriorInput, ExplainedDecision, Identity, ProviderHeadroom, RoutingEvidenceRow, RoutingExplain, RoutingKnobs, RoutingMode, RoutingStatus, StatusCell,
   StatusProfile,
 } from "./routing-types.js";
 import type { TeamLineup, TeamModelProfile } from "./team-types.js";
@@ -63,17 +66,19 @@ function identityOf(profile: TeamModelProfile): Identity {
   return { provider: identity.provider, model: identity.model ?? profile.model, effort: identity.effort ?? null };
 }
 
-type Evidence = Map<string, { rows: RoutingEvidenceRow[]; epoch: number; applied: Set<string> }>;
+type Evidence = Map<string, { rows: RoutingEvidenceRow[]; epoch: number; applied: Set<string>; holdout: EvalPriorInput[] }>;
 
-function readEvidence(db: EvidenceDb, screened: readonly Screened[], now: string): Evidence {
+function readEvidence(db: EvidenceDb, projectRef: string, screened: readonly Screened[], now: string, evalPriorsReady: boolean): Evidence {
   const since = daysBefore(now, MAX_AGE_DAYS);
   const evidence: Evidence = new Map();
   for (const { identity, profile } of screened) {
     if (evidence.has(identity)) continue;
+    const profileKey = identityOf(profile);
     evidence.set(identity, {
-      rows: selectRoutingEvidence(db, identityOf(profile), "start", since),
+      rows: selectRoutingEvidence(db, profileKey, "start", since),
       epoch: epochAt(db, identity, now),
       applied: appliedOutcomeIds(db, identity, since),
+      holdout: evalPriorsReady ? readHoldoutPriorsForProfile(db, projectRef, profileKey, now) : [],
     });
   }
   return evidence;
@@ -92,9 +97,10 @@ function scoreAt(
   const ordered = [...screened.filter(item => item.removed === undefined), ...screened.filter(item => item.removed !== undefined)];
   for (const { identity, profile } of ordered) {
     if (scored.has(identity)) continue;
-    const { rows, epoch, applied } = evidence.get(identity)!;
+    const { rows, epoch, applied, holdout } = evidence.get(identity)!;
     const version = promptVersion("implementer", profile.provider, profile, publishHeads, entryTools, objectiveDigest, codeMode);
-    const found = posterior(rows, target, { epoch, promptVersion: version }, now, CHOSEN_WEIGHT, applied);
+    const evalPriors: EvalPriors | undefined = holdout.length ? { rows: holdout, expectedPromptVersion: trialPromptVersion(profile) } : undefined;
+    const found = posterior(rows, target, { epoch, promptVersion: version }, now, CHOSEN_WEIGHT, applied, evalPriors);
     const cost = expectedCost(profile, observedCost(rows, target, epoch, now).listUsd);
     scored.set(identity, { profile, identity, posterior: found, costUsd: cost.costUsd, costBasis: cost.basis, headroom: headrooms.get(profile.provider) });
   }
@@ -164,8 +170,8 @@ export function routingStatus(store: EvidenceStore, input: RoutingStatusInput): 
     let cells: { cell: StatusCell; profiles: StatusProfile[] }[] = [];
     let cellsCapped = false, unreadableCells = 0;
     if (knobs && reason === null && input.lineup) {
-      const evidence = readEvidence(db, screened, input.now);
       const projectRef = db.index("project", input.projectId);
+      const evidence = readEvidence(db, projectRef, screened, input.now, store.status().modules[EVAL_TRIALS_MODULE] === "ready");
       const found = projectCells(db, input.projectId, since, STATUS_CELL_LIMIT);
       cellsCapped = found.capped;
       for (const cell of found.cells) {

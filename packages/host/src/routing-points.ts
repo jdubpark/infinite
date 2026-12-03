@@ -1,4 +1,5 @@
 import { epochAt } from "./configuration-store.js";
+import { EVAL_TRIALS_MODULE } from "./eval-trial-store.js";
 import type { EvidenceStore } from "./evidence/store.js";
 import type { EvidenceDb, EvidenceTx } from "./evidence/types.js";
 import { selectScoutEvidence } from "./outcome-store.js";
@@ -139,7 +140,8 @@ export function decideAutoEscalation(store: EvidenceStore, input: RouterEscalati
       const key = decisionKey(run.id, run.revision, taskKey, "escalation", 1);
       const existing = readDecision(db, key);
       if (existing !== undefined) return { existing };
-      return evaluateImplementer(db, input, frame, { taskKey, key }, at, true, { point: "escalation", named: namedProfileId ?? null });
+      const evalPriorsReady = modules[EVAL_TRIALS_MODULE] === "ready";
+      return evaluateImplementer(db, { ...input, evalPriorsReady }, frame, { taskKey, key }, at, true, { point: "escalation", named: namedProfileId ?? null });
     });
     if (decided === undefined) return fallback("failed");
     if ("existing" in decided) return { profile: poolNamed(lineup.escalations, decided.existing.chosenProfileId, task.track), by: "router" };

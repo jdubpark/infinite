@@ -206,7 +206,7 @@ test("the share rounds down, so it never reaches 90% by rounding", () => {
 const prior = (over: Partial<ReplayPrior> = {}): ReplayPrior => ({
   projectId: "proj-1", profileId: "light-a", profile: { provider: "codex", model: "model-x", effort: "low" },
   profileEpoch: 1, promptVersion: "1a2b3c4d" + "0".repeat(56), role: "implementer", area: "host", kind: "feature", tasks: 6, trials: 18,
-  resolved: 7, source: "replay", promptOrigin: "assignment", generatedAt: "2026-11-21T10:00:00.000Z", jobId: JOB_ID, ...over,
+  resolved: 7, source: "replay", set: "dev", promptOrigin: "assignment", generatedAt: "2026-11-21T10:00:00.000Z", jobId: JOB_ID, ...over,
 });
 
 test("the priors print one line per row", async () => {

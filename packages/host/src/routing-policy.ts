@@ -8,6 +8,7 @@ import type { TeamLineup } from "./team-types.js";
 export const ROUTING_ALGORITHM_VERSION = 1;
 export const POINTS_ALGORITHM_VERSION = 2;
 export const COST_HEADROOM_ALGORITHM_VERSION = 3;
+export const EVAL_PRIOR_ALGORITHM_VERSION = 4;
 export const REWARD_VERSION = 1;
 
 export const ROUTING_DEFAULTS: RoutingKnobs = {
@@ -63,27 +64,30 @@ export function effectiveRouting(saved: TeamRouting | undefined, autonomy: Auton
   return { mode: "shadow", requested: mode === "auto" ? "auto" : "shadow", source: "saved", knobs, defaults };
 }
 
-export function algorithmVersionOf(_knobs: Pick<RoutingKnobs, "points">): number {
-  return COST_HEADROOM_ALGORITHM_VERSION;
+export function algorithmVersionOf(_knobs: Pick<RoutingKnobs, "points">, evalPriorsReady = false): number {
+  return evalPriorsReady ? EVAL_PRIOR_ALGORITHM_VERSION : COST_HEADROOM_ALGORITHM_VERSION;
 }
 
-export function policyDigest(effective: Extract<EffectiveRouting, { mode: "shadow" }>, mode: "shadow" | "auto" = "shadow"): string {
+export function policyDigest(effective: Extract<EffectiveRouting, { mode: "shadow" }>, mode: "shadow" | "auto" = "shadow",
+  algorithmVersion = algorithmVersionOf(effective.knobs)): string {
   const knobs = { ...effective.knobs, points: normalizePoints(effective.knobs.points) };
-  return createHash("sha256").update(canonicalJson({ algorithmVersion: algorithmVersionOf(knobs), rewardVersion: REWARD_VERSION, mode, knobs })).digest("hex");
+  return createHash("sha256").update(canonicalJson({ algorithmVersion, rewardVersion: REWARD_VERSION, mode, knobs })).digest("hex");
 }
 
-export function pinRouting(saved: TeamRouting | undefined, autonomy: AutonomyMode, lineup: TeamLineup | undefined, periodEndedAt?: string): TeamRunRouting | undefined {
+export function pinRouting(saved: TeamRouting | undefined, autonomy: AutonomyMode, lineup: TeamLineup | undefined,
+  periodEndedAt?: string, evalPriorsReady = false): TeamRunRouting | undefined {
   const effective = effectiveRouting(saved, autonomy);
   if (effective.mode !== "shadow" || !effective.knobs.points.includes("start") || !lineup) return undefined;
   const auto = saved?.mode === "auto" || (saved?.mode === undefined && autonomy === "autonomous");
+  const algorithmVersion = algorithmVersionOf(effective.knobs, evalPriorsReady);
   if (periodEndedAt !== undefined && auto) {
     return {
       mode: "auto", requested: "auto", source: effective.source, knobs: effective.knobs, defaults: effective.defaults,
-      algorithmVersion: algorithmVersionOf(effective.knobs), rewardVersion: REWARD_VERSION, digest: policyDigest(effective, "auto"), periodEndedAt,
+      algorithmVersion, rewardVersion: REWARD_VERSION, digest: policyDigest(effective, "auto", algorithmVersion), periodEndedAt,
     };
   }
   return {
     mode: "shadow", requested: effective.requested, source: effective.source, knobs: effective.knobs, defaults: effective.defaults,
-    algorithmVersion: algorithmVersionOf(effective.knobs), rewardVersion: REWARD_VERSION, digest: policyDigest(effective),
+    algorithmVersion, rewardVersion: REWARD_VERSION, digest: policyDigest(effective, "shadow", algorithmVersion),
   };
 }

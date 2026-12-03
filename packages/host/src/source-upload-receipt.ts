@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { HttpError } from "./client-api.js";
 
@@ -61,26 +61,56 @@ export function defaultLockAlive(lock: SourceUploadLockRecord): boolean {
   return lock.pid === process.pid ? activeLocks.has(lock.attemptId) : processAlive(lock.pid);
 }
 
-function readJson(path: string): Record<string, any> {
+function isRecord(value: unknown): value is object {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readJson(path: string): Record<string, unknown> {
   try {
-    return JSON.parse(readFileSync(path, "utf8")) as Record<string, any>;
+    const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+    if (!isRecord(parsed)) {
+      throw new Error("not an object");
+    }
+    return parsed as Record<string, unknown>;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
     throw new Error("Private CLI state is unreadable; preserve it and inspect the file before retrying.");
   }
 }
 
-function writeJson(path: string, value: unknown) {
+export function writePrivateJsonFile(path: string, value: unknown) {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const bytes = Buffer.from(JSON.stringify(value, null, 2) + "\n", "utf8");
   const temporary = `${path}.${randomUUID()}.tmp`;
-  writeFileSync(temporary, JSON.stringify(value, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+  let fd: number | undefined = openSync(temporary, "wx", 0o600);
   try {
+    let offset = 0;
+    while (offset < bytes.length) {
+      const written = writeSync(fd, bytes, offset, bytes.length - offset);
+      if (written <= 0) throw new Error("Short source upload receipt write");
+      offset += written;
+    }
+    fsyncSync(fd);
+    const closing = fd;
+    fd = undefined;
+    closeSync(closing);
     renameSync(temporary, path);
   } catch (error) {
-    rmSync(temporary, { force: true });
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch {}
+    }
+    try { rmSync(temporary, { force: true }); } catch {}
     throw error;
   }
+  const dir = openSync(dirname(path), "r");
+  try {
+    fsyncSync(dir);
+  } finally {
+    closeSync(dir);
+  }
 }
+
+const writeJson = writePrivateJsonFile;
 
 function readLock(path: string): SourceUploadLockRecord | undefined {
   try {
@@ -150,6 +180,9 @@ export async function beginSourceUploadAttempt(params: {
   isLockAlive?: (lock: SourceUploadLockRecord) => boolean;
 }): Promise<SourceUploadStartResult> {
   const { receiptsPath, uploadKey, requestId, projectId, commit, confirmEmptyBegin } = params;
+  if (!uploadKey || uploadKey === "__proto__" || uploadKey === "constructor" || uploadKey === "prototype") {
+    throw new Error(UNCERTAIN_UPLOAD_ERROR);
+  }
   const isLockAlive = params.isLockAlive ?? defaultLockAlive;
   const lockPath = sourceUploadLockPath(receiptsPath, uploadKey);
   const attemptId = randomUUID();
@@ -157,7 +190,12 @@ export async function beginSourceUploadAttempt(params: {
   let handedOff = false;
   try {
     const records = readJson(receiptsPath);
-    const prior = records[uploadKey] as SourceUploadReceiptRecord | undefined;
+    let prior: SourceUploadReceiptRecord | undefined;
+    if (Object.hasOwn(records, uploadKey)) {
+      const rawPrior = records[uploadKey];
+      if (!isRecord(rawPrior)) throw new Error(UNCERTAIN_UPLOAD_ERROR);
+      prior = rawPrior as SourceUploadReceiptRecord;
+    }
     if (prior?.state === "confirmed") return { kind: "confirmed" };
     let publisherId: string;
     let initialGeneration: string | undefined;
@@ -165,12 +203,11 @@ export async function beginSourceUploadAttempt(params: {
     if (!prior) {
       publisherId = randomUUID();
     } else if (prior.state === "pending" && prior.phase === "preparing") {
-      if (prior.publisherId && UUID_RE.test(prior.publisherId)) {
-        publisherId = prior.publisherId;
-        reusedPublisher = true;
-      } else {
-        publisherId = randomUUID();
+      if (typeof prior.publisherId !== "string" || !UUID_RE.test(prior.publisherId)) {
+        throw new Error(UNCERTAIN_UPLOAD_ERROR);
       }
+      publisherId = prior.publisherId;
+      reusedPublisher = true;
     } else if (prior.state === "pending" && prior.phase === undefined) {
       publisherId = prior.publisherId && UUID_RE.test(prior.publisherId) ? prior.publisherId : randomUUID();
       let reply: { generation: string; emptyConfirmed?: boolean };
@@ -205,7 +242,8 @@ export async function beginSourceUploadAttempt(params: {
 
     const updateOwned = (mutate: (current: SourceUploadReceiptRecord) => SourceUploadReceiptRecord | undefined) => {
       const latest = readJson(receiptsPath);
-      const current = latest[uploadKey] as SourceUploadReceiptRecord | undefined;
+      const rawCurrent = Object.hasOwn(latest, uploadKey) ? latest[uploadKey] : undefined;
+      const current = isRecord(rawCurrent) ? rawCurrent as SourceUploadReceiptRecord : undefined;
       if (!current || current.state !== "pending" || current.attemptId !== attemptId) {
         throw new Error("Source upload receipt ownership was lost.");
       }

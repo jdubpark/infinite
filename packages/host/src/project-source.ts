@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Config } from "./types.js";
 import type { TeamCommand } from "./team-types.js";
@@ -34,6 +34,74 @@ function withoutPending(status: ProjectSourceStatus): ProjectSourceStatus {
   const next = { ...status };
   delete next.pending;
   return next;
+}
+
+const PENDING_REASONS: ReadonlySet<string> = new Set(["session-running", "fetch-failed", "diverged", "apply-failed"]);
+const SOURCE_STRING_KEYS = ["repository", "baseBranch", "mirrorHead", "appliedHead"] as const;
+const SOURCE_TIMESTAMP_KEYS = ["fetchStamp", "mirrorHeadSince", "fetchedAt", "appliedAt", "attemptedAt"] as const;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function isTimestamp(value: unknown): boolean {
+  return typeof value === "string" && Number.isFinite(Date.parse(value));
+}
+
+function isValidSavedSourceStatus(value: unknown): value is Partial<ProjectSourceStatus> {
+  if (!isRecord(value)) return false;
+  if (value.mode !== undefined && value.mode !== "github" && value.mode !== "laptop") return false;
+  for (const key of SOURCE_STRING_KEYS) {
+    if (value[key] !== undefined && typeof value[key] !== "string") return false;
+  }
+  for (const key of SOURCE_TIMESTAMP_KEYS) {
+    if (value[key] !== undefined && !isTimestamp(value[key])) return false;
+  }
+  if (value.fetchFailures !== undefined && (typeof value.fetchFailures !== "number" || !Number.isSafeInteger(value.fetchFailures) || value.fetchFailures < 0)) {
+    return false;
+  }
+  if (value.savedBranches !== undefined && (!Array.isArray(value.savedBranches) || value.savedBranches.some(branch => typeof branch !== "string"))) {
+    return false;
+  }
+  if (value.pending !== undefined) {
+    if (!isRecord(value.pending)) return false;
+    if (typeof value.pending.reason !== "string" || !PENDING_REASONS.has(value.pending.reason)) return false;
+    if (!isTimestamp(value.pending.since)) return false;
+    if (value.pending.category !== undefined && typeof value.pending.category !== "string") return false;
+    if (value.pending.message !== undefined && typeof value.pending.message !== "string") return false;
+  }
+  return true;
+}
+
+function writeDurableJson(file: string, value: unknown) {
+  const bytes = Buffer.from(JSON.stringify(value), "utf8");
+  const temporary = `${file}.${randomUUID()}.tmp`;
+  let fd: number | undefined = openSync(temporary, "wx", 0o600);
+  try {
+    let offset = 0;
+    while (offset < bytes.length) {
+      const written = writeSync(fd, bytes, offset, bytes.length - offset);
+      if (written <= 0) throw new Error("Short project source status write");
+      offset += written;
+    }
+    fsyncSync(fd);
+    const closing = fd;
+    fd = undefined;
+    closeSync(closing);
+    renameSync(temporary, file);
+  } catch (error) {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch {}
+    }
+    try { rmSync(temporary, { force: true }); } catch {}
+    throw error;
+  }
+  const dir = openSync(dirname(file), "r");
+  try {
+    fsyncSync(dir);
+  } finally {
+    closeSync(dir);
+  }
 }
 
 export type SourceFetchCategory = "auth" | "network" | "not-found" | "other";
@@ -100,17 +168,40 @@ export class ProjectSourceService {
     const project = this.project(projectId);
     if (project.source?.mode !== "github") return { mode: "laptop" };
     const file = this.statusFile(projectId);
-    const saved = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) as Partial<ProjectSourceStatus> : {};
-    if (saved.repository !== project.source.repository || saved.baseBranch !== project.source.baseBranch) {
-      return {
-        mode: "github",
-        repository: project.source.repository,
-        baseBranch: project.source.baseBranch,
-        ...(saved.savedBranches ? { savedBranches: saved.savedBranches } : {}),
-        ...(saved.fetchStamp ? { fetchStamp: saved.fetchStamp } : {}),
-      };
+    let saved: Partial<ProjectSourceStatus> = {};
+    if (existsSync(file)) {
+      const parsed: unknown = JSON.parse(readFileSync(file, "utf8"));
+      if (!isValidSavedSourceStatus(parsed)) throw new Error("Invalid project source status");
+      saved = parsed;
     }
-    return { ...saved, mode: "github", repository: project.source.repository, baseBranch: project.source.baseBranch };
+    const status: ProjectSourceStatus = {
+      mode: "github",
+      repository: project.source.repository,
+      baseBranch: project.source.baseBranch,
+      ...(saved.savedBranches === undefined ? {} : { savedBranches: [...saved.savedBranches] }),
+      ...(saved.fetchStamp === undefined ? {} : { fetchStamp: saved.fetchStamp }),
+    };
+    if (saved.repository !== project.source.repository || saved.baseBranch !== project.source.baseBranch) return status;
+
+    const { pending } = saved;
+    return {
+      ...status,
+      ...(saved.mirrorHead === undefined ? {} : { mirrorHead: saved.mirrorHead }),
+      ...(saved.mirrorHeadSince === undefined ? {} : { mirrorHeadSince: saved.mirrorHeadSince }),
+      ...(saved.appliedHead === undefined ? {} : { appliedHead: saved.appliedHead }),
+      ...(saved.fetchedAt === undefined ? {} : { fetchedAt: saved.fetchedAt }),
+      ...(saved.appliedAt === undefined ? {} : { appliedAt: saved.appliedAt }),
+      ...(saved.attemptedAt === undefined ? {} : { attemptedAt: saved.attemptedAt }),
+      ...(saved.fetchFailures === undefined ? {} : { fetchFailures: saved.fetchFailures }),
+      ...(pending === undefined ? {} : {
+        pending: {
+          reason: pending.reason,
+          ...(pending.category ? { category: pending.category } : {}),
+          ...(pending.message ? { message: pending.message } : {}),
+          since: pending.since,
+        },
+      }),
+    };
   }
   private writeStatus(projectId: string, status: ProjectSourceStatus, expected?: { repository: string; baseBranch: string }) {
     const project = this.project(projectId);
@@ -118,9 +209,7 @@ export class ProjectSourceService {
     if (expected && !this.sourceMatches(projectId, expected)) return false;
     const file = this.statusFile(projectId);
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-    const temporary = `${file}.${randomUUID()}.tmp`;
-    writeFileSync(temporary, JSON.stringify(source ? { ...status, mode: "github", repository: source.repository, baseBranch: source.baseBranch } : status), { mode: 0o600, flag: "wx" });
-    renameSync(temporary, file);
+    writeDurableJson(file, source ? { ...status, mode: "github", repository: source.repository, baseBranch: source.baseBranch } : status);
     return true;
   }
   private savePending(projectId: string, status: ProjectSourceStatus, pending: Omit<NonNullable<ProjectSourceStatus["pending"]>, "since">, expected?: { repository: string; baseBranch: string }) {

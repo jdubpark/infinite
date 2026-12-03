@@ -69,20 +69,26 @@ function abort(signal?: AbortSignal) { signal?.throwIfAborted(); }
 function record(value: unknown): value is Record<string, unknown> { return !!value && typeof value === "object" && !Array.isArray(value); }
 function invalid(): never { throw new Error("Invalid workspace manifest"); }
 
+function sameEntryShape(a: WorkspaceEntry, b: WorkspaceEntry): boolean {
+  return a.kind === b.kind && a.mode === b.mode && a.size === b.size && a.target === b.target && a.sourceStamp === b.sourceStamp &&
+    (a.chunks === b.chunks || (Array.isArray(a.chunks) && Array.isArray(b.chunks) && a.chunks.length === b.chunks.length && a.chunks.every((c, i) => c === b.chunks![i])));
+}
+
 function checkLinks(roots: string[], entries: WorkspaceEntry[]) {
   const byPath = new Map<string, WorkspaceEntry>();
   const destinations = new Map<string, string>();
   for (const entry of entries) {
     const path = sourcePath(roots, entry), previous = byPath.get(path);
-    if (previous && JSON.stringify({ ...previous, root: 0, path: "" }) !== JSON.stringify({ ...entry, root: 0, path: "" })) invalid();
+    if (previous && !sameEntryShape(previous, entry)) invalid();
     byPath.set(path, entry);
   }
   for (const entry of entries) {
     if (entry.kind !== "symlink") continue;
     const start = entry.target!.startsWith("/") ? entry.target! : `${posix.dirname(sourcePath(roots, entry))}/${entry.target}`;
-    let todo = start.split("/"), parts: string[] = [], links = 0;
-    while (todo.length) {
-      const part = todo.shift()!;
+    const stack = start.split("/").reverse();
+    let parts: string[] = [], links = 0;
+    while (stack.length) {
+      const part = stack.pop()!;
       if (!part || part === ".") continue;
       if (part === "..") {
         if (!parts.length) throw new Error("Workspace symlink traverses above the filesystem root");
@@ -96,7 +102,8 @@ function checkLinks(roots: string[], entries: WorkspaceEntry[]) {
         if (++links > 40) throw new Error("Workspace symlink cycle is unsupported");
         parts.pop();
         if (target.target!.startsWith("/")) parts = [];
-        todo = [...target.target!.split("/"), ...todo];
+        const segs = target.target!.split("/");
+        for (let i = segs.length - 1; i >= 0; i--) stack.push(segs[i]!);
       }
     }
     if (!roots.some(root => inside(root, `/${parts.join("/")}`))) throw new Error("Workspace symlink escapes selected roots");
@@ -380,15 +387,20 @@ export async function putWorkspaceBlob(storeDir: WorkspaceStoreTarget, hash: str
   else await run();
 }
 export function encodeChunkBatch(chunks: { hash: string; bytes: Buffer }[]): Buffer {
-  const parts: Buffer[] = [];
+  let totalBytes = 0;
   for (const { hash, bytes } of chunks) {
     if (!HASH.test(hash) || bytes.length > CHUNK_BYTES) throw new Error("Invalid workspace chunk");
-    const frame = Buffer.alloc(CHUNK_FRAME_BYTES);
-    frame.write(hash, 0, "hex"); frame.writeUInt32BE(bytes.length, 32);
-    parts.push(frame, bytes);
+    totalBytes += CHUNK_FRAME_BYTES + bytes.length;
   }
-  const body = Buffer.concat(parts);
-  if (chunks.length > BATCH_CHUNKS || body.length > BATCH_BYTES) throw new Error("Workspace chunk batch exceeds its bound");
+  if (chunks.length > BATCH_CHUNKS || totalBytes > BATCH_BYTES) throw new Error("Workspace chunk batch exceeds its bound");
+  const body = Buffer.allocUnsafe(totalBytes);
+  let offset = 0;
+  for (const { hash, bytes } of chunks) {
+    body.write(hash, offset, 32, "hex");
+    body.writeUInt32BE(bytes.length, offset + 32);
+    bytes.copy(body, offset + CHUNK_FRAME_BYTES);
+    offset += CHUNK_FRAME_BYTES + bytes.length;
+  }
   return body;
 }
 export function decodeChunkBatch(body: Buffer): { hash: string; bytes: Buffer }[] {

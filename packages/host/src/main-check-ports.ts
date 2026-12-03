@@ -10,7 +10,7 @@ import { volumeUsage, type VolumeUsage } from "./storage.js";
 import type { TeamCommand } from "./team-types.js";
 import { assertMemberReadOnly, prepareTeamWorkspaceFromMirror, prepareVerificationWorkspace, removeTeamWorkspace, teamCommand } from "./team-workspace.js";
 import type { Config } from "./types.js";
-import { unseal, writeSealed } from "./vault.js";
+import { unsealWith, writeSealed } from "./vault.js";
 
 export type MainCheckHalt = { check(input: { projectId: string }): { state: string } };
 export type MainCheckHostLoad = { held(): string | undefined };
@@ -49,6 +49,32 @@ export const anchorDirectory = (config: Config) => join(config.stateDir, "main-c
 export const anchorScope = (projectId: string, directory: string) => `main-check-anchor:${projectId}:${directory}`;
 const isMissing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function hasProtoKey(root: Record<string, unknown>): boolean {
+  const stack: unknown[] = [root];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (Array.isArray(current)) {
+      for (const item of current) stack.push(item);
+      continue;
+    }
+    if (!isPlainRecord(current)) continue;
+    if (Object.hasOwn(current, "__proto__")) return true;
+    for (const entry of Object.values(current)) stack.push(entry);
+  }
+  return false;
+}
+
+function parseSealedRecord(value: unknown): Record<string, unknown> {
+  if (!isPlainRecord(value) || hasProtoKey(value)) throw new Error("Invalid sealed record");
+  return value;
+}
+
 function sealedFiles(directory: string, key: Buffer) {
   const file = (name: string) => join(directory, `${name}.sealed`);
   return {
@@ -60,7 +86,7 @@ function sealedFiles(directory: string, key: Buffer) {
     read: (name: string, scope: string) => {
       let raw: string;
       try { raw = readFileSync(file(name), "utf8"); } catch (error) { if (isMissing(error)) return undefined; throw error; }
-      return unseal<unknown>(key, scope, raw);
+      return unsealWith(key, scope, raw, parseSealedRecord);
     },
     write: (name: string, scope: string, value: unknown) => writeSealed(file(name), key, scope, value),
     remove: (name: string) => rmSync(file(name), { force: true }),

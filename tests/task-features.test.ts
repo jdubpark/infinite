@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { teamProjectSchema, teamTaskPlanSchema } from "../packages/host/src/team-types.js";
+import { teamProjectSchema, teamReportSchema, teamTaskPlanSchema } from "../packages/host/src/team-types.js";
 import {
   featureMapDigest,
   featureMapSchema,
@@ -192,6 +192,9 @@ test("task features combine the rules", () => {
 
   const unlabeled = taskFeatures({ role: "implementer", paths: ["packages/host/src/usage.ts"] });
   assert.equal(unlabeled.kind, null);
+  assert.equal(Object.hasOwn(unlabeled, "track"), false);
+  assert.equal(taskFeatures({ role: "implementer", paths: ["src/view.ts"], track: "track4-product-ui" }).track, "track4-product-ui");
+  assert.equal(taskFeatures({ role: "scout", paths: [], track: null }).track, null);
 
   const scout = taskFeatures({ role: "scout", paths: ["packages/host/src/usage.ts"] });
   assert.equal(scout.area, "none");
@@ -282,4 +285,21 @@ test("project configuration and plan tasks accept feature inputs", () => {
   assert.equal(teamTaskPlanSchema.parse(task).risk, undefined, "risk stays optional with no default");
   assert.equal(teamTaskPlanSchema.safeParse({ ...task, kind: "chore" }).success, false);
   assert.equal(teamTaskPlanSchema.safeParse({ ...task, risk: "normal" }).success, false);
+});
+
+test("the plan report preserves optional tracks on the brief and individual tasks", () => {
+  const brief = {
+    title: "Filter clips", problem: "Archived clips appear in results", evidence: [{ source: "Fixture", observation: "Archived row returned" }],
+    dataShape: "Clip rows", acceptance: ["Hide archived clips"], expectedOutcome: "Only active clips are shown", uiChanges: true,
+  };
+  const task = { id: "filter", title: "Filter archived clips", instructions: "Filter active rows", paths: ["src/clips.ts"], dependsOn: [] };
+  const legacy = { kind: "plan", summary: "Filter archived rows", brief, tasks: [task] };
+  assert.deepEqual(teamReportSchema.parse(legacy), legacy);
+  const tracked = {
+    ...legacy,
+    brief: { ...brief, track: "track4-product-ui" },
+    tasks: [{ ...task, track: "track3-spec-coding" }],
+  };
+  assert.deepEqual(teamReportSchema.parse(tracked), tracked);
+  assert.equal(teamReportSchema.safeParse({ ...tracked, tasks: [{ ...task, track: "unknown" }] }).success, false);
 });

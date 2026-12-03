@@ -8,6 +8,7 @@ import { join } from "node:path";
 import {
   configId,
   guidanceDigest,
+  judgePromptVersion,
   memberConfiguration,
   parseGuidanceTree,
   profileIdentityKey,
@@ -18,8 +19,10 @@ import {
   type ConfigComponents,
 } from "../packages/host/src/config-identity.js";
 import { intentCheckerPrompt } from "../packages/host/src/intent-prompt.js";
-import { reportCommand } from "../packages/host/src/team-prompts.js";
+import { judgePromptSpec } from "../packages/host/src/judge-prompt.js";
+import { refreshBuiltPrompt, reportCommand } from "../packages/host/src/team-prompts.js";
 import type { TeamModelProfile } from "../packages/host/src/team-types.js";
+import { beforeFamilySteering } from "./fixtures/team-prompt-run.js";
 
 const HEX64 = /^[0-9a-f]{64}$/;
 
@@ -405,16 +408,39 @@ const PIN_VERSIONS_SHA256 = "fc702f2f30c8f491371252dea4f30b12c493a0d4cb918619354
 const PIN_CODEX_VERSIONS_SHA256 = "1690257f5cd174cc239aa2dcfa555a1f6b9bb4d723344181744b6a92cbf424e5";
 const PIN_NON_CODEX_VERSIONS_SHA256 = "804d29fbd0d0bc826c7ef1cbcceff6b985ac61ed83b43996001ff4657418154c";
 
-test("the switch off keeps every prompt version", () => {
-  const versions = PIN_ROLES.flatMap(role => PIN_PROVIDERS.map(provider => promptVersion(role, provider, undefined, true)));
+test("family steering changes only the expected legacy prompt versions", () => {
+  const previousVersion = (role: typeof PIN_ROLES[number], provider: typeof PIN_PROVIDERS[number]) => {
+    const fixtures = renderedPrompts(role, provider, undefined, true);
+    const original = fixtures.slice(0, 2).map(prompt => beforeFamilySteering(prompt, role, provider));
+    const previous = createHash("sha256").update(JSON.stringify(original)).digest("hex");
+    const current = promptVersion(role, provider, undefined, true);
+    assert.equal(current, createHash("sha256").update(JSON.stringify(fixtures)).digest("hex"));
+    assert.equal(current === previous, provider === "opencode" || role === "permission-coordinator", `${role} ${provider}`);
+    return previous;
+  };
+  const versions = PIN_ROLES.flatMap(role => PIN_PROVIDERS.map(provider => previousVersion(role, provider)));
   assert.equal(createHash("sha256").update(JSON.stringify(versions)).digest("hex"), PIN_VERSIONS_SHA256);
-  const codex = PIN_ROLES.map(role => promptVersion(role, "codex", undefined, true));
-  const nonCodex = PIN_ROLES.flatMap(role => (["claude", "opencode"] as const).map(provider => promptVersion(role, provider, undefined, true)));
+  const codex = PIN_ROLES.map(role => previousVersion(role, "codex"));
+  const nonCodex = PIN_ROLES.flatMap(role => (["claude", "opencode"] as const).map(provider => previousVersion(role, provider)));
   assert.equal(createHash("sha256").update(JSON.stringify(codex)).digest("hex"), PIN_CODEX_VERSIONS_SHA256);
   assert.equal(createHash("sha256").update(JSON.stringify(nonCodex)).digest("hex"), PIN_NON_CODEX_VERSIONS_SHA256, "Claude and OpenCode versions include the all-provider guidance");
   for (const role of PIN_ROLES) for (const provider of PIN_PROVIDERS) {
     assert.equal(promptVersion(role, provider, undefined, true, false, false), promptVersion(role, provider, undefined, true));
   }
+});
+
+test("the implementer prompt version covers both visual steering templates", () => {
+  const profile: TeamModelProfile = { id: "claude-visual", label: "Claude", provider: "claude", model: "claude-sonnet-5-2", effort: "high" };
+  const fixtures = renderedPrompts("implementer", "claude", profile, true);
+  assert.equal(fixtures.filter(prompt => /real browser.*screenshot/.test(prompt)).length, 2);
+  assert.ok(fixtures.some(prompt => /Exercise the changed flow in a real browser/.test(prompt)));
+  assert.ok(fixtures.some(prompt => /Reproduce the visual scenario in a real browser/.test(prompt)));
+  const digest = createHash("sha256").update(JSON.stringify(fixtures)).digest("hex");
+  assert.equal(promptVersion("implementer", "claude", profile, true), digest);
+  assert.equal(promptVersion("implementer", "claude", profile, true), digest);
+  const permissionFixtures = renderedPrompts("permission-coordinator", "claude", profile, true);
+  assert.equal(permissionFixtures.length, 2);
+  assert.ok(permissionFixtures.every(prompt => !/ownership of your assignment|real browser.*screenshot/.test(prompt)));
 });
 
 test("the record digest changes the prompt version only for goal roles", () => {
@@ -437,6 +463,18 @@ test("the intent checker's prompt version is its own", () => {
   const render = renderedPrompts("intent-checker", "opencode", profile, false);
   assert.ok(render[0].includes("<report-command>"));
   assert.deepEqual(render, [intentCheckerPrompt("opencode", profile).split(reportCommand()).join("<report-command>")], "the version digests the prompt the checker launches with");
+});
+
+test("the judge configuration hashes Gemini steering without exposing the judge profile", () => {
+  const profile: TeamModelProfile = { id: "gemini-judge", label: "Test judge", provider: "opencode", model: "google/gemini-3-pro" };
+  const target = { provider: profile.provider, profile, role: "judge", entryTools: false } as const;
+  const refreshed = refreshBuiltPrompt(judgePromptSpec(profile.provider), target).prompt;
+  assert.match(refreshed, /Halt and report missing data.*Prove relevant edge cases/);
+  assert.ok(!refreshed.includes(profile.model) && !refreshed.includes(profile.id));
+  const fixtures = renderedPrompts("judge", profile.provider, profile, false);
+  assert.deepEqual(fixtures, [refreshed.replaceAll(reportCommand(), "<report-command>")]);
+  assert.equal(judgePromptVersion(profile.provider, profile), createHash("sha256").update(JSON.stringify(fixtures)).digest("hex"));
+  assert.notEqual(judgePromptVersion(profile.provider, profile), judgePromptVersion(profile.provider));
 });
 
 test("the register changes the prompt version only where the prompt changes", () => {

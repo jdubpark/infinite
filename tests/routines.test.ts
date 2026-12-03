@@ -10,7 +10,7 @@ import type { CreateGoal, ProductGoal } from "../packages/host/src/goal-types.js
 import type { ProjectSignal, SignalKind, SignalReader } from "../packages/host/src/signals/types.js";
 import type { Config } from "../packages/host/src/types.js";
 import { TeamError } from "../packages/host/src/teams.js";
-import { teamProjectSchema } from "../packages/host/src/team-types.js";
+import { teamLineupSchema, teamProjectSchema } from "../packages/host/src/team-types.js";
 import { unseal } from "../packages/host/src/vault.js";
 
 const lineup = {
@@ -163,6 +163,31 @@ test("routing settings change the approval digest, and their absence keeps it", 
     f.config.projects[0]!.team!.routing = { mode: "shadow" };
     await service.tick();
     assert.equal(service.list()[0]!.status, "blocked");
+  } finally { service.close(); rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test("lineup pools and track assignments change a routine's approved authority", async () => {
+  const f = setup(); const service = f.createService();
+  try {
+    const settings = f.config.teams!;
+    const current = settings.lineup!;
+    const legacy = { coordinator: current.coordinator, integrator: current.integrator, reviewer: current.reviewer, implementers: [current.coordinator] };
+    settings.lineup = legacy;
+    const first = await service.create(f.create());
+    settings.lineup = teamLineupSchema.parse(legacy);
+    advance(30); await service.tick();
+    assert.equal(service.get(first.id).status, "running");
+
+    const profile = { ...legacy.reviewer, id: "ui-reviewer", tracks: ["track4-product-ui"] };
+    settings.lineup = teamLineupSchema.parse({ ...legacy, reviewers: [profile] });
+    await service.tick();
+    assert.equal(service.get(first.id).status, "blocked");
+
+    const second = await service.create(f.create());
+    settings.lineup = teamLineupSchema.parse({ ...legacy, reviewers: [{ ...profile, tracks: ["track5-review"] }] });
+    advance(30); await service.tick();
+    assert.equal(service.get(second.id).status, "blocked");
+    assert.equal(f.launched.length, 1);
   } finally { service.close(); rmSync(f.root, { recursive: true, force: true }); }
 });
 

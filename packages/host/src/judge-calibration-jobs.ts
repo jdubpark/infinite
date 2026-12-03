@@ -147,7 +147,7 @@ export class JudgeCalibrations {
       if (raced !== undefined) return raced;
       insertCalibration(tx, {
         calibrationId, requestId: request.requestId, judgeKey: profileIdentityKey(trialProfileKey(judge)),
-        profileEpoch: epochAt(tx, profileIdentityKey(trialProfileKey(judge)), at), promptVersion: judgePromptVersion(judge.provider),
+        profileEpoch: epochAt(tx, profileIdentityKey(trialProfileKey(judge)), at), promptVersion: judgePromptVersion(judge.provider, judge),
         pairsPlanned: count, judgeMinutes: request.judgeMinutes ?? CALIBRATION_MINUTES_DEFAULT, createdAt: at, expiresAt: new Date(expiresMs).toISOString(),
         payload: { profileId: judge.id, request, pairs: pairs.list, perProject: pairs.perProject },
       });
@@ -172,7 +172,7 @@ export class JudgeCalibrations {
     const judge = this.config.teams?.lineup?.judge;
     return this.store.read(db => calibrationViews(db, at, judgeKey => {
       if (judge === undefined || profileIdentityKey(trialProfileKey(judge)) !== judgeKey) return undefined;
-      return { epoch: epochAt(db, judgeKey, at), promptVersion: judgePromptVersion(judge.provider) };
+      return { epoch: epochAt(db, judgeKey, at), promptVersion: judgePromptVersion(judge.provider, judge) };
     })).map(view => view.status === "running" ? { ...view, waiting: this.waiting } : view);
   }
 
@@ -337,7 +337,7 @@ export class JudgeCalibrations {
 
   private pinsOf(db: EvidenceDb, judge: TeamModelProfile, at: string): Pins {
     const judgeKey = profileIdentityKey(trialProfileKey(judge));
-    return { judgeKey, epoch: epochAt(db, judgeKey, at), promptVersion: judgePromptVersion(judge.provider) };
+    return { judgeKey, epoch: epochAt(db, judgeKey, at), promptVersion: judgePromptVersion(judge.provider, judge) };
   }
 
   private endOf(db: EvidenceDb, row: CalibrationRow, status: "cancelled" | "expired", reason: string): CalibrationEnd {

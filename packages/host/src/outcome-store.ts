@@ -14,6 +14,7 @@ import type {
 import type { ReplacementCause, RunSummaryCounts } from "./run-events.js";
 import type { TeamTask } from "./team-types.js";
 import type { Identity, RoutingEvidenceRow } from "./routing-types.js";
+import type { CapabilityTrack } from "./task-features.js";
 
 export const OUTCOMES_MODULE = "outcomes";
 export const OUTCOME_RETENTION_DAYS = 730;
@@ -111,6 +112,7 @@ export type OutcomeRow = {
   configId: string | null;
   experimentRef: string | null;
   kind: string | null;
+  track?: CapabilityTrack | null;
   risk: string;
   featureVersion: number;
   disposition: Disposition;
@@ -242,7 +244,7 @@ const OUTCOME_COLUMNS = [
   "attempt_index", "inherited", "role", "profile_id", "provider", "model", "effort", "profile_epoch", "config_id",
   "experiment_ref", "area_ref", "kind", "risk", "feature_version", "disposition", "exclusion", "flags",
   "integrated", "accepted", "acceptance", "first_pass", "held", "started_at", "ended_at", "frozen_at", "hold_until",
-  "run_deleted_at", "payload", "goal_ref", "mission_ref", "point", "feature_map_ref", "owner_score", "list_usd",
+  "run_deleted_at", "payload", "goal_ref", "mission_ref", "point", "feature_map_ref", "owner_score", "list_usd", "track",
 ] as const;
 const SUMMARY_COLUMNS = [
   "run_id", "source", "project_ref", "revision", "status", "block_code", "flags", "created_at", "settled_at",
@@ -279,6 +281,7 @@ type OutcomeSql = {
   experiment_ref: string | null;
   area_ref: string;
   kind: string | null;
+  track: CapabilityTrack | null;
   risk: string;
   feature_version: number;
   disposition: Disposition;
@@ -348,7 +351,7 @@ export function outcomeModule(options?: { now?: () => string }): EvidenceModule 
   const now = options?.now ?? (() => new Date().toISOString());
   return {
     name: OUTCOMES_MODULE,
-    version: 6,
+    version: 7,
     readVersion: 2,
     migrate(tx, from) {
       if (from < 1) migrateVersion1(tx);
@@ -357,6 +360,7 @@ export function outcomeModule(options?: { now?: () => string }): EvidenceModule 
       if (from < 4) migrateVersion4(tx);
       if (from < 5) migrateVersion5(tx);
       if (from < 6) migrateVersion6(tx);
+      if (from < 7) tx.exec("ALTER TABLE outcomes ADD COLUMN track TEXT");
     },
     deleteRun(tx, runId) {
       const stamp = now();
@@ -559,10 +563,7 @@ function migrateVersion5(tx: EvidenceTx): void {
 }
 
 function migrateVersion6(tx: EvidenceTx): void {
-  tx.exec(
-    "CREATE INDEX IF NOT EXISTS outcomes_pending_list_usd ON outcomes (list_usd, outcome_id) "
-    + "WHERE source <> 'legacy' AND disposition <> 'open' AND list_usd IS NULL",
-  );
+  tx.exec("CREATE INDEX IF NOT EXISTS outcomes_pending_list_usd ON outcomes (list_usd, outcome_id) WHERE source <> 'legacy' AND disposition <> 'open' AND list_usd IS NULL");
 }
 
 type RoutingPointValue = "start" | "escalation";
@@ -632,14 +633,14 @@ export function selectOutcomes(db: EvidenceDb, filter: OutcomeFilter): { rows: O
 }
 
 export const ROUTING_EVIDENCE_SQL = "SELECT o.outcome_id, o.source, o.project_ref, o.area_ref, o.provider, o.model, o.effort, "
-  + "o.profile_epoch, o.kind, o.feature_version, o.disposition, o.exclusion, o.flags, o.integrated, o.accepted, "
+  + "o.profile_epoch, o.kind, o.track, o.feature_version, o.disposition, o.exclusion, o.flags, o.integrated, o.accepted, "
   + "o.first_pass, o.held, o.ended_at, o.frozen_at, o.point, o.feature_map_ref, o.owner_score, o.list_usd, c.prompt_version "
   + "FROM outcomes o LEFT JOIN configurations c ON c.config_id = o.config_id "
   + "WHERE o.source = ? AND o.role = 'implementer' AND o.point = ? AND o.provider = ? AND o.model = ? AND o.effort IS ? "
   + "AND o.ended_at >= ? ORDER BY o.ended_at DESC, o.outcome_id DESC LIMIT ?";
 
 export const SCOUT_EVIDENCE_SQL = "SELECT o.outcome_id, o.source, o.project_ref, o.area_ref, o.provider, o.model, o.effort, "
-  + "o.profile_epoch, o.kind, o.feature_version, o.disposition, o.exclusion, o.flags, o.integrated, o.accepted, "
+  + "o.profile_epoch, o.kind, o.track, o.feature_version, o.disposition, o.exclusion, o.flags, o.integrated, o.accepted, "
   + "o.first_pass, o.held, o.ended_at, o.frozen_at, o.point, o.feature_map_ref, o.owner_score, o.list_usd, c.prompt_version "
   + "FROM outcomes o LEFT JOIN configurations c ON c.config_id = o.config_id "
   + "WHERE o.source = ? AND o.role = 'scout' AND o.point IS NULL AND o.provider = ? AND o.model = ? AND o.effort IS ? "
@@ -680,7 +681,7 @@ export function selectScoutEvidence(db: EvidenceDb, identity: Identity, since: s
 }
 
 type RoutingSql = Pick<OutcomeSql, "outcome_id" | "source" | "project_ref" | "area_ref" | "provider" | "model" | "effort"
-  | "profile_epoch" | "kind" | "feature_version" | "disposition" | "exclusion" | "integrated" | "accepted" | "first_pass" | "held"
+  | "profile_epoch" | "kind" | "track" | "feature_version" | "disposition" | "exclusion" | "integrated" | "accepted" | "first_pass" | "held"
   | "ended_at" | "frozen_at"> & { flags: string; point: RoutingPointValue; feature_map_ref: string | null; owner_score: number | null; list_usd: number | null; prompt_version: string | null };
 
 function toRoutingEvidence(row: RoutingSql): RoutingEvidenceRow {
@@ -688,6 +689,7 @@ function toRoutingEvidence(row: RoutingSql): RoutingEvidenceRow {
     outcomeId: row.outcome_id, source: row.source, projectRef: row.project_ref, areaRef: row.area_ref,
     provider: row.provider, model: row.model, effort: row.effort, profileEpoch: row.profile_epoch,
     kind: row.kind, featureVersion: row.feature_version, disposition: row.disposition, exclusion: row.exclusion,
+    ...(row.track === null ? {} : { track: row.track }),
     flags: splitFlags(row.flags), integrated: row.integrated, accepted: row.accepted, firstPass: row.first_pass,
     held: row.held, endedAt: row.ended_at, frozenAt: row.frozen_at, point: row.point,
     featureMapRef: row.feature_map_ref, ownerScore: row.owner_score, listUsd: row.list_usd, promptVersion: row.prompt_version,
@@ -707,7 +709,7 @@ export function writeOutcome(tx: EvidenceTx, row: OutcomeRow): void {
     joinFlags(row.flags), row.integrated, row.accepted, row.acceptance === undefined ? row.accepted : row.acceptance,
     row.firstPass, row.held, row.startedAt, row.endedAt, row.frozenAt, row.holdUntil, row.runDeletedAt,
     tx.seal(OUTCOMES, row.outcomeId, payload), refs.goalRef, refs.missionRef,
-    routing.point, routing.featureMapRef, routing.ownerScore, routing.listUsd,
+    routing.point, routing.featureMapRef, routing.ownerScore, routing.listUsd, row.track ?? null,
   );
 }
 
@@ -988,6 +990,7 @@ function toOutcome(db: EvidenceDb, row: OutcomeSql): OutcomeRow {
     configId: row.config_id,
     experimentRef: row.experiment_ref,
     kind: row.kind,
+    ...(row.track === null ? {} : { track: row.track }),
     risk: row.risk,
     featureVersion: row.feature_version,
     disposition: row.disposition,

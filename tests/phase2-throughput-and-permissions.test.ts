@@ -176,7 +176,7 @@ test("outcomeModule v6 creates outcomes_pending_list_usd index and UsageService 
   try {
     store.register(outcomeModule());
     const version = store.read(db => db.get<{ version: number }>("SELECT version FROM schema_modules WHERE name='outcomes'"));
-    assert.equal(version?.version, 6);
+    assert.equal(version?.version, 7);
     const plan = store.read(db => db.all<{ detail: string }>(
       "EXPLAIN QUERY PLAN SELECT outcome_id FROM outcomes WHERE outcome_id > ? AND source <> 'legacy' AND disposition <> 'open' AND list_usd IS NULL "
       + "AND (session_id IS NOT NULL OR run_id IS NOT NULL) ORDER BY outcome_id ASC LIMIT ?",

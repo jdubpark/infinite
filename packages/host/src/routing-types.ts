@@ -1,4 +1,5 @@
 import type { OutcomeRow } from "./outcome-store.js";
+import type { CapabilityTrack } from "./task-features.js";
 
 export type RoutingMode = "off" | "shadow" | "auto";
 export type RoutingPoint = "start" | "escalation" | "scout";
@@ -10,10 +11,10 @@ export type TeamRunRoutingAuto = Omit<TeamRunRoutingShadow, "mode" | "requested"
 export type TeamRunRouting = TeamRunRoutingShadow | TeamRunRoutingAuto;
 export type Identity = { provider: string; model: string; effort: string | null };
 export type RoutingEvidenceRow = Pick<OutcomeRow, "outcomeId" | "source" | "projectRef" | "areaRef" | "provider" | "model"
-  | "effort" | "profileEpoch" | "kind" | "featureVersion" | "disposition" | "exclusion" | "flags" | "integrated" | "accepted"
+  | "effort" | "profileEpoch" | "kind" | "track" | "featureVersion" | "disposition" | "exclusion" | "flags" | "integrated" | "accepted"
   | "firstPass" | "held" | "endedAt" | "frozenAt">
   & { point: RoutingPoint; featureMapRef: string | null; ownerScore: number | null; listUsd: number | null; promptVersion: string | null };
-export type RuleRemoval = "contributor" | "reviewer-model" | "limited";
+export type RuleRemoval = "contributor" | "reviewer-model" | "track-mismatch" | "limited";
 export type CostBasis = "tier-default" | "observed";
 export type CostsBasis = "tier-default" | "observed" | "mixed";
 export type HeadroomBasis = "limited" | "estimated" | "unestimated";
@@ -33,6 +34,7 @@ export type CandidateRecord = { profileId: string; identity: string; tier: "ligh
   pressure?: number; thetaMean?: number; thetaSd?: number; phiMean?: number;
   greedyUtility?: number; sample?: number; sampledUtility?: number; samplerFallback?: true };
 export type RoutingPayload = { projectId: string; taskId: string; area: string; featureMap: string; coordinatorProfileId: string | null;
+  track?: CapabilityTrack | null;
   knobs: RoutingKnobs; costs: { lightUsd: number; strongUsd: number; rescueUsd: number; basis: CostsBasis };
   headroom: "not-modelled" | "modelled"; chosenWeight: number; current: { identity: string; epoch: number; promptVersion: string }[];
   candidates: CandidateRecord[]; elapsedMs: number; guards?: ExploreGuards };
@@ -42,10 +44,11 @@ export type DecisionRow = { key: string; runId: string; revision: number; taskKe
   policyDigest: string; seed: string; basis: string; chosenProfileId: string; chosenIdentity: string; greedyProfileId: string;
   coordinatorProfileId: string | null; explore: boolean; state: "pending" | "applied" | "released" | "recorded";
   memberId: string | null; decidedAt: string };
-export type StatusProfile = { profileId: string; removed?: "contributor" | "reviewer-model"; rows: { production: number; duel: number };
+export type StatusProfile = { profileId: string; removed?: Exclude<RuleRemoval, "limited">; rows: { production: number; duel: number };
   earlier: { rows: number; mass: number; appliedMass: number }; mean: number; interval: [number, number]; rescue: number;
   level: LevelName | "none"; costUsd: number; costBasis?: CostBasis; greedy: boolean };
-export type StatusCell = { scope: "cell"; area: string; taskKind: string | null; featureVersion: number; featureMap: string } | { scope: "new-task" };
+export type StatusCell = { scope: "cell"; area: string; taskKind: string | null; track?: CapabilityTrack | null; featureVersion: number; featureMap: string }
+  | { scope: "new-task" };
 export type RoutingStatus = {
   projectId: string; mode: RoutingMode; requested: RoutingMode | null; source: "saved" | "autonomous-default" | null;
   modeSource: "saved" | "autonomous-default" | null;

@@ -38,13 +38,14 @@ function open(f: Fixture): EvidenceStore {
 
 type Seed = { runId?: string; taskId?: string; revision?: number; ordinal?: number; projectId?: string; area?: string;
   decidedAt?: string; chosen?: string; coordinator?: string | null; greedy?: string; explore?: boolean;
-  state?: DecisionRow["state"]; memberId?: string | null; identity?: string };
+  state?: DecisionRow["state"]; memberId?: string | null; identity?: string; track?: RoutingPayload["track"] };
 
 function seed(store: EvidenceStore, spec: Seed): void {
   const runId = spec.runId ?? "run-1", taskId = spec.taskId ?? "task-1", revision = spec.revision ?? 1, ordinal = spec.ordinal ?? 1;
   const projectId = spec.projectId ?? "rehearsal", area = spec.area ?? "host", chosen = spec.chosen ?? "astra-xhigh";
   const payload: RoutingPayload = {
     projectId, taskId, area, featureMap: "default", coordinatorProfileId: spec.coordinator ?? null, knobs: ROUTING_DEFAULTS,
+    ...(spec.track === undefined ? {} : { track: spec.track }),
     costs: { lightUsd: 0.4, strongUsd: 2.2, rescueUsd: 1.5, basis: "tier-default" }, headroom: "not-modelled", chosenWeight: 0.5,
     current: [], candidates: [], elapsedMs: 1,
   };
@@ -387,6 +388,45 @@ test("a recorded cell counts its own rows, and the new-task line counts the proj
     assert.deepEqual([cell.level, cell.rows.production, newTaskProfile(status, "astra-xhigh").level], ["cell", 30, "project"]);
     for (const profile of status.cells.flatMap(line => line.profiles)) assert.ok(profile.interval[0] >= 0 && profile.interval[1] <= 1, `interval ${profile.interval}`);
     assert.equal(cell.interval[1], 1);
+  } finally {
+    store?.close();
+    f.close();
+  }
+});
+
+test("status groups recorded cells by track and applies track eligibility to each", () => {
+  const f = fixture();
+  let store: EvidenceStore | undefined;
+  try {
+    store = open(f);
+    const track = "track3-spec-coding";
+    const otherTrack = "track4-product-ui";
+    const astra: TeamModelProfile = { ...mixedLineup.implementers[1]!, tracks: [track] };
+    const ui: TeamModelProfile = { ...astra, id: "codex-ui", tracks: [otherTrack] };
+    const lineup = { ...mixedLineup, implementers: [ui, astra] };
+    seed(store, { taskId: "spec-coding", track, decidedAt: daysBefore(1) });
+    seed(store, { taskId: "product-ui", track: otherTrack, decidedAt: daysBefore(2) });
+    seed(store, { taskId: "wildcard", track: null, decidedAt: daysBefore(3) });
+    seed(store, { taskId: "legacy", decidedAt: daysBefore(4) });
+    store.write(tx => {
+      configRow(tx, "coding", astra, promptVersion("implementer", "codex", astra, false, false));
+      configRow(tx, "ui", ui, promptVersion("implementer", "codex", ui, false, false));
+      writeOutcome(tx, { ...integratedRow({ id: "spec-coding", profile: astra, configId: "coding" }), track });
+      writeOutcome(tx, integratedRow({ id: "legacy-ui", profile: ui, configId: "ui" }));
+    });
+
+    const status = routingStatus(store, statusInput({ lineup, saved: { mode: "shadow" } }));
+    const cells = status.cells.flatMap(({ cell, profiles }) => cell.scope === "cell" ? [{ cell, profiles }] : []);
+    assert.deepEqual(cells.map(({ cell, profiles }) => {
+      const greedy = profiles.find(profile => profile.greedy);
+      const removed = profiles.filter(profile => profile.removed === "track-mismatch").map(profile => profile.profileId);
+      return [cell.track, greedy?.profileId, greedy?.level, removed];
+    }), [
+      [track, astra.id, "cell", [ui.id]],
+      [otherTrack, ui.id, "project", [astra.id]],
+      [undefined, ui.id, "cell", []],
+    ]);
+    assert.equal(Object.hasOwn(cells[2]!.cell, "track"), false);
   } finally {
     store?.close();
     f.close();

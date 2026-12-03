@@ -92,7 +92,7 @@ export class TeamReplay {
       lineup: { coordinator: profile, integrator: profile, reviewer: profile, implementers: [profile] },
       parallelism: 1, revision: 1, status: "implementing", createdAt: at, updatedAt: at, lastActivityAt: at,
       workspace: this.workspace(input.workspace), branch: `replay/${input.trialId}`, baseCommit: input.baseCommit, headCommit: input.baseCommit,
-      tasks: [{ id: task.id, title: task.title, instructions: task.instructions, agentProfileId: profile.id, paths: [...task.paths], dependsOn: [], revision: 1, status: "pending" }],
+      tasks: [{ id: task.id, title: task.title, instructions: task.instructions, agentProfileId: profile.id, ...(input.features.track ? { track: input.features.track } : {}), paths: [...task.paths], dependsOn: [], revision: 1, status: "pending" }],
       members: [], decisions, checks: [], events: [], round: 0,
       steering: capsule.steering.map(text => ({ text, revision: 1, at, source: "coordinator" as const })),
       autonomy: "supervised", linearTracking: false,

@@ -584,14 +584,14 @@ test("a version 1 store migrates in place", () => {
     store = open(f);
     store.register(outcomeModule({ now: () => NOW }));
     const row = store.read(db => readOutcome(db, "run-1:member-1"));
-    assert.equal(row?.accepted, 1);
-    assert.equal(row?.acceptance, 1);
+    assert.deepEqual([row?.accepted, row?.acceptance], [1, 1]);
     assert.deepEqual([row?.integrated, row?.firstPass, row?.held, row?.exclusion, row?.flags, row?.holdUntil], [1, 1, null, null, [], null]);
     const tables = store.read(db => db.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table'"))
       .map(table => table.name);
     for (const table of ["outcome_signals", "base_scans", "base_scan_state"]) assert.ok(tables.includes(table), table);
     const stored = store.read(db => db.get<{ version: number }>("SELECT version FROM schema_modules WHERE name='outcomes'"));
-    assert.equal(stored?.version, 6);
+    assert.equal(stored?.version, 7);
+    assert.equal(Object.hasOwn(row!, "track"), false);
     const columns = store.read(db => db.all<{ name: string }>("SELECT name FROM pragma_table_info('outcomes')"))
       .map(column => column.name);
     const summaryColumns = store.read(db => db.all<{ name: string }>("SELECT name FROM pragma_table_info('run_summaries')"))
@@ -922,7 +922,7 @@ test("a version 2 store migrates to version 3 and indexes goals and missions", (
       summaries: db.all("SELECT * FROM run_summaries ORDER BY run_id"),
     }));
     const withoutRefs = (row: Record<string, unknown>) => {
-      const { goal_ref: _goal, mission_ref: _mission, point: _point, feature_map_ref: _featureMap, owner_score: _score, list_usd: _listUsd, ...rest } = row;
+      const { goal_ref: _goal, mission_ref: _mission, point: _point, feature_map_ref: _featureMap, owner_score: _score, list_usd: _listUsd, track: _track, ...rest } = row;
       return { ...rest };
     };
     assert.equal(later.outcomes.length, earlier.outcomes.length);
@@ -932,7 +932,7 @@ test("a version 2 store migrates to version 3 and indexes goals and missions", (
     const stored = store.read(db => db.get<{ version: number; read_version: number }>(
       "SELECT version, read_version FROM schema_modules WHERE name='outcomes'",
     ));
-    assert.deepEqual({ ...stored }, { version: 6, read_version: 2 });
+    assert.deepEqual({ ...stored }, { version: 7, read_version: 2 });
 
     const refs = store.read(db => ({
       goal: db.index("goal", GOAL),
@@ -1323,7 +1323,7 @@ test("a version 3 store migrates to version 4 and fills the routing columns", ()
     assert.equal(store.status().modules.outcomes, "ready");
     const later = store.read(db => db.all("SELECT * FROM outcomes ORDER BY outcome_id"));
     const withoutRouting = (row: Record<string, unknown>) => {
-      const { point: _point, feature_map_ref: _featureMap, owner_score: _score, list_usd: _listUsd, ...rest } = row;
+      const { point: _point, feature_map_ref: _featureMap, owner_score: _score, list_usd: _listUsd, track: _track, ...rest } = row;
       return { ...rest };
     };
     assert.equal(later.length, earlier.length);
@@ -1331,7 +1331,7 @@ test("a version 3 store migrates to version 4 and fills the routing columns", ()
     const stored = store.read(db => db.get<{ version: number; read_version: number }>(
       "SELECT version, read_version FROM schema_modules WHERE name='outcomes'",
     ));
-    assert.deepEqual({ ...stored }, { version: 6, read_version: 2 });
+    assert.deepEqual({ ...stored }, { version: 7, read_version: 2 });
 
     const migrated = store.read(db => ({
       featureMap: db.index("feature-map", "map-1"),

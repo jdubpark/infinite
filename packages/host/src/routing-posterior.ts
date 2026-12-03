@@ -1,11 +1,22 @@
 import type { ReplayPrior } from "./eval-types.js";
 import { rowUse } from "./outcome-cells.js";
 import type { Beta, LevelName, LevelRecord, ProfilePosterior, RoutingEvidenceRow, RoutingPoint } from "./routing-types.js";
+import type { CapabilityTrack } from "./task-features.js";
 
 export const HALF_LIFE_DAYS = 30, MAX_AGE_DAYS = 180, LEVEL_STRENGTH = 20, EARLIER_MASS = 10, REPLAY_PRIOR_MASS = 4, MIN_COST_ROWS = 5;
 export const CHOSEN_WEIGHT = 0.5;
 
-export type RoutingTarget = { projectRef: string; areaRef: string; kind: string | null; featureVersion: number; featureMapRef: string; point: RoutingPoint; projectId?: string; area?: string };
+export type RoutingTarget = {
+  projectRef: string;
+  areaRef: string;
+  kind: string | null;
+  track?: CapabilityTrack | null;
+  featureVersion: number;
+  featureMapRef: string;
+  point: RoutingPoint;
+  projectId?: string;
+  area?: string;
+};
 export type CurrentConfig = { epoch: number; promptVersion: string };
 export type Observation = { reward?: { r: number; w: number }; rescue?: { x: 0 | 1; w: number } };
 export type ObservedCost = { listUsd: number | null; level: LevelName | "none"; rows: number };
@@ -57,7 +68,8 @@ export function observe(row: RoutingEvidenceRow, now: string, chosenWeight: numb
 function levelOf(row: RoutingEvidenceRow, target: RoutingTarget): LevelName {
   if (row.projectRef !== target.projectRef) return "tenant";
   const inCell = row.areaRef === target.areaRef && row.kind === target.kind
-    && row.featureVersion === target.featureVersion && row.featureMapRef === target.featureMapRef;
+    && row.featureVersion === target.featureVersion && row.featureMapRef === target.featureMapRef
+    && (target.track == null || row.track === target.track);
   return inCell ? "cell" : "project";
 }
 
@@ -120,7 +132,7 @@ function applyReplayPriors(
     const age = ageDays(prior.generatedAt, now);
     if (!Number.isFinite(age) || age > MAX_AGE_DAYS) continue;
     const decay = 0.5 ** (age / HALF_LIFE_DAYS);
-    const level = prior.area === targetArea && prior.kind === target.kind ? "cell" : "project";
+    const level = target.track == null && prior.area === targetArea && prior.kind === target.kind ? "cell" : "project";
     replay[level].success += decay * prior.resolved;
     replay[level].failure += decay * (prior.trials - prior.resolved);
     replay[level].rows += prior.trials;

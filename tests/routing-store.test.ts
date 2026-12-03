@@ -289,9 +289,9 @@ test("the decision key is the sha256 of the plan's formula, revision included", 
   assert.notEqual(decisionKey("run-1", 2, "tref", "start", 1), decisionKey("run-1", 1, "tref", "start", 1));
 });
 
-test("the module is version 2 with no run hooks", () => {
+test("the module is version 3 with no run hooks", () => {
   const module = routingModule();
-  assert.deepEqual([module.name, module.version, module.readVersion], ["routing", 2, 1]);
+  assert.deepEqual([module.name, module.version, module.readVersion], ["routing", 3, 1]);
   assert.equal(module.deleteRun, undefined);
   assert.equal(module.runIds, undefined);
 });
@@ -417,28 +417,41 @@ function reopen(f: Fixture, module: EvidenceModule): EvidenceStore {
   return store;
 }
 
-test("a version 1 store migrates to version 2 and keeps every row", () => {
+test("a version 1 store migrates to version 3 and keeps every row", () => {
   const f = fixture();
   let store: EvidenceStore | undefined;
   try {
     store = reopen(f, version1Module());
-    for (let ordinal = 1; ordinal <= 3; ordinal++) insertSpec(store, { ordinal, decidedAt: daysBefore(ordinal) });
+    store.write(tx => {
+      for (let ordinal = 1; ordinal <= 3; ordinal++) {
+        const row = rowOf(tx, { ordinal, decidedAt: daysBefore(ordinal) });
+        tx.run(
+          "INSERT INTO routing_decisions (key, run_id, revision, task_key, point, ordinal, project_ref, role, area_ref, kind, "
+          + "risk, feature_version, feature_map_ref, mode, algorithm_version, reward_version, policy_digest, seed, basis, "
+          + "chosen_profile_id, chosen_identity, greedy_profile_id, coordinator_profile_id, explore, state, member_id, decided_at, encrypted_payload) "
+          + "VALUES (?, ?, 1, ?, 'start', ?, ?, 'implementer', ?, 'feature', 'normal', 1, ?, 'shadow', 1, 1, ?, ?, 'single-candidate', "
+          + "'astra-xhigh', ?, 'astra-xhigh', 'astra-xhigh', 0, 'recorded', NULL, ?, ?)",
+          row.key, row.runId, row.taskKey, row.ordinal, row.projectRef, row.areaRef, row.featureMapRef, row.policyDigest, row.seed,
+          row.chosenIdentity, row.decidedAt, tx.seal("routing_decisions", row.key, payloadOf({})),
+        );
+      }
+    });
     const before = store.read(db => db.all(ALL_ROWS));
     store.close();
     store = reopen(f, routingModule());
     assert.equal(store.status().modules.routing, "ready");
-    assert.deepEqual(store.read(db => db.all(ALL_ROWS)), before);
+    assert.deepEqual(store.read(db => db.all(ALL_ROWS).map(row => ({ ...row }))), before.map(row => ({ ...row, track: null })));
     assert.equal(before.length, 3);
     const names = store.read(db => db.all<{ name: string }>("SELECT name FROM sqlite_master").map(row => row.name));
     for (const name of ["routing_projects", "routing_by_state", "routing_by_identity"]) assert.ok(names.includes(name), name);
-    assert.equal(store.read(db => db.get<{ version: number }>("SELECT version FROM schema_modules WHERE name='routing'"))?.version, 2);
+    assert.equal(store.read(db => db.get<{ version: number }>("SELECT version FROM schema_modules WHERE name='routing'"))?.version, 3);
   } finally {
     store?.close();
     f.close();
   }
 });
 
-test("a version 1 host leaves a version 2 store alone", () => {
+test("a version 1 host leaves a version 3 store alone", () => {
   const f = fixture();
   let store: EvidenceStore | undefined;
   try {
@@ -447,7 +460,7 @@ test("a version 1 host leaves a version 2 store alone", () => {
     store.close();
     store = reopen(f, version1Module());
     assert.equal(store.status().modules.routing, "unavailable");
-    assert.equal(store.read(db => db.get<{ version: number }>("SELECT version FROM schema_modules WHERE name='routing'"))?.version, 2);
+    assert.equal(store.read(db => db.get<{ version: number }>("SELECT version FROM schema_modules WHERE name='routing'"))?.version, 3);
     assert.equal(store.read(db => db.all(ALL_ROWS)).length, 1);
   } finally {
     store?.close();

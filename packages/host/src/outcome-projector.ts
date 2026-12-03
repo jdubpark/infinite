@@ -39,6 +39,7 @@ import {
   writeSummary,
 } from "./outcome-store.js";
 import { MEMBER_STOP_REASONS, type MemberStopReason, type ReplacementCause, type RunSummaryCounts } from "./run-events.js";
+import { CAPABILITY_TRACKS, type CapabilityTrack } from "./task-features.js";
 
 const UNKNOWN = "unknown";
 const DEFAULT_PROFILE = "default";
@@ -59,7 +60,7 @@ const COUNT_KEYS = [
 type RowRole = RowState["role"];
 type Data = Record<string, unknown>;
 type Facts = { projectId: string; goal?: OutcomePayload["goal"]; missionId?: string; gap: boolean; source: "production" | "replay"; experimentRef: string | null };
-type Features = { area: string; kind: string | null; risk: string; featureVersion: number; featureMap: string };
+type Features = { area: string; kind: string | null; track?: CapabilityTrack | null; risk: string; featureVersion: number; featureMap: string };
 type Ctx = { tx: EvidenceTx; store: EvidenceStore; event: RunEvent; log: (line: string) => void; prices?: UsageConfig["prices"]; usageReady: boolean };
 
 function saveWithCost(ctx: Ctx, row: OutcomeRow): void {
@@ -730,6 +731,7 @@ function startFeatures(ctx: Ctx, role: RowRole): Features | undefined {
 
 function applyFeatures(row: OutcomeRow, features: Features): void {
   row.kind = features.kind;
+  row.track = features.track;
   row.risk = features.risk;
   row.featureVersion = features.featureVersion;
   row.payload.area = features.area;
@@ -820,7 +822,8 @@ function featuresOf(value: unknown): Features | undefined {
   const featureMap = str(source.featureMap);
   const featureVersion = num(source.featureVersion);
   if (area === undefined || risk === undefined || featureMap === undefined || featureVersion === undefined) return undefined;
-  return { area, kind: str(source.kind) ?? null, risk, featureVersion, featureMap };
+  const track = source.track === null ? null : CAPABILITY_TRACKS.find(value => value === source.track);
+  return { area, kind: str(source.kind) ?? null, ...(track === undefined ? {} : { track }), risk, featureVersion, featureMap };
 }
 
 function replacementOf(value: unknown): OutcomePayload["replaces"] | undefined {

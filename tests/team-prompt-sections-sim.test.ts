@@ -22,6 +22,7 @@ import {
   scratchDirectoryInstructions,
   setMemberPromptSections,
   setStoredMemberPrompt,
+  steeringInstructions,
   storedPromptSectionsEntry,
   storedWithPrunedPromptSections,
   teamPrompt,
@@ -40,6 +41,7 @@ type PromptSimMutant =
   | "none"
   | "leak-sections-on-member"
   | "drop-appended-section"
+  | "drop-steering-track"
   | "stale-provider-blocks"
   | "bypass-refresh-byte-limit"
   | "bypass-scratch-byte-limit"
@@ -68,7 +70,7 @@ const claudeLight: TeamModelProfile = {
   id: "claude-light",
   label: "Claude Light",
   provider: "claude",
-  model: "claude-haiku-5-5",
+  model: "claude-haiku-5-2",
   effort: "medium",
   tier: "light",
   limitFallback: "codex-fallback",
@@ -77,7 +79,7 @@ const codexPrimary: TeamModelProfile = {
   id: "codex-primary",
   label: "Codex Primary",
   provider: "codex",
-  model: "gpt-6-astra",
+  model: "gpt-6.2-astra",
   effort: "low",
   tier: "light",
   limitFallback: "opencode-fallback",
@@ -86,7 +88,7 @@ const codexFallback: TeamModelProfile = {
   id: "codex-fallback",
   label: "Codex Fallback",
   provider: "codex",
-  model: "gpt-6-astra",
+  model: "gpt-6.2-astra",
   effort: "low",
   tier: "light",
 };
@@ -94,7 +96,7 @@ const opencodeFallback: TeamModelProfile = {
   id: "opencode-fallback",
   label: "OpenCode Fallback",
   provider: "opencode",
-  model: "deepseek/deepseek-flash",
+  model: "google/antigravity-gemini-4-neon",
   variant: "high",
   tier: "light",
 };
@@ -102,7 +104,7 @@ const strongCoord: TeamModelProfile = {
   id: "coord-strong",
   label: "Coord Strong",
   provider: "claude",
-  model: "claude-opus-5-5",
+  model: "claude-opus-5-2",
   effort: "xhigh",
   tier: "strong",
 };
@@ -110,7 +112,7 @@ const strongReviewer: TeamModelProfile = {
   id: "rev-strong",
   label: "Reviewer Strong",
   provider: "claude",
-  model: "claude-opus-5-5",
+  model: "claude-opus-5-2",
   effort: "xhigh",
   tier: "strong",
 };
@@ -159,8 +161,8 @@ function runPromptStateSimulation(seed: number, mutant: PromptSimMutant): Prompt
     lineup: structuredClone(simLineup),
     status: "implementing",
     tasks: [
-      { id: "t1", title: "Task 1", instructions: "Implement task 1", agentProfileId: "claude-light", paths: ["a.ts"], dependsOn: [], revision: 1, status: "running" },
-      { id: "t2", title: "Task 2", instructions: "Implement task 2", agentProfileId: "codex-primary", paths: ["b.ts"], dependsOn: [], revision: 1, status: "running" },
+      { id: "t1", title: "Task 1", instructions: "Implement task 1", track: "track4-product-ui", agentProfileId: "claude-light", paths: ["a.ts"], dependsOn: [], revision: 1, status: "running" },
+      { id: "t2", title: "Task 2", instructions: "Implement task 2", track: "track6b-visual-qa", agentProfileId: "codex-primary", paths: ["b.ts"], dependsOn: [], revision: 1, status: "running" },
     ],
     members: [],
   });
@@ -201,6 +203,9 @@ function runPromptStateSimulation(seed: number, mutant: PromptSimMutant): Prompt
         const liveMember = liveById.get(memberId);
         assert.ok(liveMember, `noOrphanSectionsOnDisk step=${step}: orphan section key ${memberId} on disk`);
         assert.equal(entry.promptSha256, promptDigest(liveMember.prompt), `noOrphanSectionsOnDisk step=${step}: mismatched promptSha256 persisted for ${memberId}`);
+        const track = disk.run.tasks.find(task => task.id === liveMember.taskId)?.track;
+        const expected = liveMember.role === "permission-coordinator" ? [] : [{ kind: "steering", ...(track ? { track } : {}) }];
+        assert.deepEqual(entry.sections.filter(section => section.kind === "steering"), expected, `steeringTrackSurvivesRestart step=${step}: wrong steering in persisted member ${memberId}`);
       }
     }
 
@@ -238,6 +243,12 @@ function runPromptStateSimulation(seed: number, mutant: PromptSimMutant): Prompt
         assert.equal(member.prompt, rendered, `providerBlocksConsistent step=${step}: rendered prompt diverged from sections`);
         const provider = member.provider ?? stored.run.provider;
         const expectCodex = provider === "codex" && member.role !== "permission-coordinator";
+        const task = stored.run.tasks.find(task => task.id === member.taskId);
+        const hasVisualProof = provider === "claude" && task !== undefined;
+        assert.equal(/real browser.*screenshot/.test(member.prompt), hasVisualProof, `providerBlocksConsistent step=${step}: visual proof mismatch`);
+        assert.equal(member.prompt.includes("Take ownership of your assignment in this codebase"), provider === "claude" && member.role !== "permission-coordinator", `providerBlocksConsistent step=${step}: Claude steering mismatch`);
+        assert.equal(member.prompt.includes("Work as a colleague"), expectCodex, `providerBlocksConsistent step=${step}: Codex steering mismatch`);
+        assert.equal(member.prompt.includes("Halt and report missing data"), provider === "opencode", `providerBlocksConsistent step=${step}: Gemini steering mismatch`);
         assert.equal(member.prompt.includes(codexSandboxInstructions), expectCodex, `providerBlocksConsistent step=${step}: codex sandbox mismatch`);
         assert.equal(member.prompt.includes(codexMemberToolInstructions(member.entryTools === true)), expectCodex, `providerBlocksConsistent step=${step}: codex rule mismatch`);
         assert.equal(member.prompt.includes(reportingInstructions(provider)), true, `providerBlocksConsistent step=${step}: reporting mismatch`);
@@ -293,6 +304,9 @@ function runPromptStateSimulation(seed: number, mutant: PromptSimMutant): Prompt
       stopRequestId: randomUUID(),
     };
     setStoredMemberPrompt(stored, member, built);
+    if (mutant === "drop-steering-track") {
+      setMemberPromptSections(stored, memberId, built.promptSections.map(section => section.kind === "steering" ? { kind: "steering" } : section), built.prompt);
+    }
     if (mutant === "leak-sections-on-member") {
       (member as TeamMember & { promptSections?: TeamPromptSection[] }).promptSections = built.promptSections;
     }
@@ -411,7 +425,24 @@ function runPromptStateSimulation(seed: number, mutant: PromptSimMutant): Prompt
 
   const runLegacyRetargetUpgradeCheck = (step: number) => {
     const legacyPrompt = teamPrompt(stored.run, "implementer", stored.run.tasks[1], undefined, "codex", codexPrimary)
+      .replace(steeringInstructions("codex") + "\n\n", "")
       .replace(codexMemberToolInstructions(true), FROZEN_LEGACY_V1_ENTRY_RULE);
+    const legacyMember = {
+      prompt: legacyPrompt, memberId: randomUUID(), provider: "codex", modelProfile: codexPrimary, role: "implementer", entryTools: true,
+    } as const;
+    const sameProvider = { ...legacyMember };
+    const store: MemberPromptSectionStore = {};
+    assert.equal(refreshMemberPromptForLaunch(store, sameProvider, stored.run.provider), true);
+    assert.match(sameProvider.prompt, /Work as a colleague/);
+    assert.ok(getMemberPromptSections(store, sameProvider)?.some(section => section.kind === "steering"));
+    const stale = { ...legacyMember, prompt: `${legacyPrompt}\n\nAn owner answer recorded by the previous host.` };
+    const stalePrompt = stale.prompt;
+    const rollbackStore = { memberPromptSections: {
+      [stale.memberId]: storedPromptSectionsEntry(sameProvider.prompt, getMemberPromptSections(store, sameProvider)!),
+    } };
+    assert.equal(refreshMemberPromptForLaunch(rollbackStore, stale, stored.run.provider), true);
+    assert.equal(stale.prompt, stalePrompt);
+    assert.equal(getMemberPromptSections(rollbackStore, stale), undefined);
     const retargeted = retargetBuiltPrompt(
       { prompt: legacyPrompt },
       { provider: "opencode", profile: opencodeFallback, role: "implementer", entryTools: true },
@@ -604,6 +635,7 @@ test("seeded structured-prompt durable-state simulator enforces storage privacy,
   const expectedMutants: Array<[PromptSimMutant, RegExp]> = [
     ["leak-sections-on-member", /noSectionsOnRunMembers|rollbackViewPrivacy/],
     ["drop-appended-section", /appendedAnswersPreserved/],
+    ["drop-steering-track", /steeringTrackSurvivesRestart/],
     ["stale-provider-blocks", /providerBlocksConsistent/],
     ["bypass-refresh-byte-limit", /refreshByteLimitEnforced/],
     ["bypass-scratch-byte-limit", /scratchAppendByteLimitEnforced/],

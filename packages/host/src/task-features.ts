@@ -6,6 +6,20 @@ export const FEATURE_VERSION = 1;
 export const TASK_KINDS = ["feature", "fix", "refactor", "test", "docs", "investigation"] as const;
 export type TaskKind = typeof TASK_KINDS[number];
 
+export const CAPABILITY_TRACKS = [
+  "track1-intent-arch",
+  "track2-repo-refactor",
+  "track3-spec-coding",
+  "track4-product-ui",
+  "track5-review",
+  "track6a-browser-qa",
+  "track6b-visual-qa",
+  "track7a-workhorse",
+  "track7b-utility",
+] as const;
+export const capabilityTrackSchema = z.enum(CAPABILITY_TRACKS);
+export type CapabilityTrack = z.infer<typeof capabilityTrackSchema>;
+
 export type TaskRisk = "normal" | "elevated";
 
 export const DEFAULT_ELEVATED_TOKENS: readonly string[] = [
@@ -52,6 +66,7 @@ export interface TaskFeatures {
   risk: TaskRisk;
   featureVersion: number;
   featureMap: string;
+  track?: CapabilityTrack | null;
 }
 
 const areaIdPattern = /^[a-z][a-z0-9-]{0,39}$/;
@@ -184,13 +199,14 @@ export function featureMapDigest(map?: FeatureMap): string {
 }
 
 export function taskFeatures(
-  input: { role: "implementer" | "scout"; paths: readonly string[]; kind?: TaskKind; risk?: "elevated" },
+  input: { role: "implementer" | "scout"; paths: readonly string[]; kind?: TaskKind; risk?: "elevated"; track?: CapabilityTrack | null },
   map?: FeatureMap,
 ): TaskFeatures {
   const risk = taskRisk(input.paths, map, input.risk);
   const featureMap = featureMapDigest(map);
+  const track = input.track === undefined ? {} : { track: input.track };
   if (input.role === "scout") {
-    return { role: "scout", area: "none", kind: "investigation", risk, featureVersion: FEATURE_VERSION, featureMap };
+    return { role: "scout", area: "none", kind: "investigation", risk, featureVersion: FEATURE_VERSION, featureMap, ...track };
   }
   return {
     role: "implementer",
@@ -199,5 +215,6 @@ export function taskFeatures(
     risk,
     featureVersion: FEATURE_VERSION,
     featureMap,
+    ...track,
   };
 }

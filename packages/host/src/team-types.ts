@@ -1,7 +1,7 @@
 import type { ConnectorSource } from "./mcp-types.js";
 import { z } from "zod";
-import { featureMapSchema, TASK_KINDS } from "./task-features.js";
-import { sameModel } from "./permission-families.js";
+import { capabilityTrackSchema, featureMapSchema, TASK_KINDS, type CapabilityTrack } from "./task-features.js";
+import { familyOf, sameModel } from "./permission-families.js";
 import { MAX_TASK_LIMITATION_CHARS, MAX_TASK_LIMITATIONS } from "./team-task-limitations.js";
 import { evalProjectSchema, CANDIDATE_PROFILES_MAX } from "./eval-config.js";
 import type { TrialEnding } from "./eval-types.js";
@@ -51,6 +51,7 @@ import {
 } from "./team-state-schemas.js";
 
 export * from "./team-state-schemas.js";
+export { CAPABILITY_TRACKS, capabilityTrackSchema, type CapabilityTrack } from "./task-features.js";
 
 export const teamRetentionSchema = z.object({
   finishedMinutes: z.number().int().min(0).max(10080).default(60),
@@ -252,14 +253,15 @@ const modelProfileFields = {
   tier: z.enum(["light", "strong"]).optional(),
   dataUse: z.enum(["standard", "contributor"]).optional(),
   limitFallback: z.string().regex(ID_RE).optional(),
+  tracks: z.array(capabilityTrackSchema).min(1).max(9).optional(),
 };
 const effort = z.enum(["low", "medium", "high", "xhigh", "max"]);
-export const claudeTeamModelProfileSchema = z.object({ id: modelProfileFields.id, label: modelProfileFields.label, provider: z.literal("claude"), model: modelProfileFields.model, effort, tier: modelProfileFields.tier, dataUse: modelProfileFields.dataUse, limitFallback: modelProfileFields.limitFallback }).strict();
+export const claudeTeamModelProfileSchema = z.object({ id: modelProfileFields.id, label: modelProfileFields.label, provider: z.literal("claude"), model: modelProfileFields.model, effort, tier: modelProfileFields.tier, dataUse: modelProfileFields.dataUse, limitFallback: modelProfileFields.limitFallback, tracks: modelProfileFields.tracks }).strict();
 export type ClaudeTeamModelProfile = z.infer<typeof claudeTeamModelProfileSchema>;
 export const teamModelProfileSchema = z.discriminatedUnion("provider", [
   claudeTeamModelProfileSchema,
-  z.object({ id: modelProfileFields.id, label: modelProfileFields.label, provider: z.literal("codex"), model: modelProfileFields.model, effort, tier: modelProfileFields.tier, dataUse: modelProfileFields.dataUse, limitFallback: modelProfileFields.limitFallback }).strict(),
-  z.object({ id: modelProfileFields.id, label: modelProfileFields.label, provider: z.literal("opencode"), model: z.string().max(180).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$/), variant: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/).optional(), tier: modelProfileFields.tier, dataUse: modelProfileFields.dataUse, limitFallback: modelProfileFields.limitFallback }).strict(),
+  z.object({ id: modelProfileFields.id, label: modelProfileFields.label, provider: z.literal("codex"), model: modelProfileFields.model, effort, tier: modelProfileFields.tier, dataUse: modelProfileFields.dataUse, limitFallback: modelProfileFields.limitFallback, tracks: modelProfileFields.tracks }).strict(),
+  z.object({ id: modelProfileFields.id, label: modelProfileFields.label, provider: z.literal("opencode"), model: z.string().max(180).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$/), variant: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/).optional(), tier: modelProfileFields.tier, dataUse: modelProfileFields.dataUse, limitFallback: modelProfileFields.limitFallback, tracks: modelProfileFields.tracks }).strict(),
 ]);
 export type TeamModelProfile = z.infer<typeof teamModelProfileSchema>;
 export const teamLineupSchema = z.object({
@@ -271,6 +273,8 @@ export const teamLineupSchema = z.object({
   fallbacks: z.array(teamModelProfileSchema).min(1).max(8).optional(),
   permissionReviewer: teamModelProfileSchema.optional(),
   evaluators: z.array(teamModelProfileSchema).min(1).max(4).optional(),
+  coordinators: z.array(teamModelProfileSchema).min(1).max(8).optional(),
+  reviewers: z.array(teamModelProfileSchema).min(1).max(8).optional(),
   judge: teamModelProfileSchema.optional(),
 }).strict().superRefine((lineup, context) => {
   for (const [index, profile] of (lineup.evaluators ?? []).entries()) {
@@ -279,7 +283,7 @@ export const teamLineupSchema = z.object({
   if (lineup.judge?.limitFallback !== undefined) context.addIssue({ code: "custom", path: ["judge", "limitFallback"], message: "A judge profile cannot have a limit fallback" });
   if (lineup.permissionReviewer && lineup.permissionReviewer.provider !== "claude")
     context.addIssue({ code: "custom", path: ["permissionReviewer", "provider"], message: "The permission reviewer profile must use Claude Code." });
-  for (const pool of ["implementers", "escalations", "fallbacks", "evaluators"] as const) {
+  for (const pool of ["implementers", "escalations", "fallbacks", "evaluators", "coordinators", "reviewers"] as const) {
     const ids = new Set<string>();
     for (const [index, profile] of (lineup[pool] ?? []).entries()) {
       if (ids.has(profile.id)) context.addIssue({ code: "custom", path: [pool, index, "id"], message: "Profile IDs must be unique within a pool" });
@@ -289,7 +293,7 @@ export const teamLineupSchema = z.object({
   const identities = new Map<string, string>();
   const profiles = lineupProfiles(lineup);
   for (const profile of [...profiles, ...(lineup.judge ? [lineup.judge] : [])]) {
-    const identity = JSON.stringify([profile.provider, profile.model, profile.provider === "opencode" ? profile.variant : profile.effort, profile.tier, profile.dataUse ?? "standard", profile.limitFallback ?? null]);
+    const identity = JSON.stringify([profile.provider, profile.model, profile.provider === "opencode" ? profile.variant : profile.effort, profile.tier, profile.dataUse ?? "standard", profile.limitFallback ?? null, profile.tracks ?? null]);
     if (identities.has(profile.id) && identities.get(profile.id) !== identity)
       context.addIssue({ code: "custom", message: "A profile ID must identify the same provider, model, and effort throughout a lineup" });
     identities.set(profile.id, identity);
@@ -323,9 +327,27 @@ export const teamLineupSchema = z.object({
   }
 });
 export type TeamLineup = z.infer<typeof teamLineupSchema>;
-type LineupShape = Pick<TeamLineup, "coordinator" | "integrator" | "reviewer" | "implementers" | "escalations" | "fallbacks" | "permissionReviewer" | "evaluators">;
+type LineupShape = Omit<TeamLineup, "judge">;
 export function lineupProfiles(lineup: LineupShape): TeamModelProfile[] {
-  return [lineup.coordinator, lineup.integrator, lineup.reviewer, ...lineup.implementers, ...(lineup.escalations ?? []), ...(lineup.fallbacks ?? []), ...(lineup.permissionReviewer ? [lineup.permissionReviewer] : []), ...(lineup.evaluators ?? [])];
+  return [lineup.coordinator, lineup.integrator, lineup.reviewer, ...lineup.implementers, ...(lineup.escalations ?? []), ...(lineup.fallbacks ?? []), ...(lineup.permissionReviewer ? [lineup.permissionReviewer] : []), ...(lineup.evaluators ?? []), ...(lineup.coordinators ?? []), ...(lineup.reviewers ?? [])];
+}
+export function profileSupportsTrack(profile: TeamModelProfile, track?: CapabilityTrack | null): boolean {
+  return track == null || profile.tracks === undefined || profile.tracks.includes(track);
+}
+export function roleProfileEligible(profile: TeamModelProfile, track?: CapabilityTrack | null, excludeFamilies?: ReadonlySet<string>, requireStrong = false): boolean {
+  if ((requireStrong && profile.tier !== "strong") || !profileSupportsTrack(profile, track)) return false;
+  if (!excludeFamilies?.size) return true;
+  const family = familyOf(profile);
+  return family !== undefined && !excludeFamilies.has(family);
+}
+export function selectLineupRoleProfile(lineup: TeamLineup, role: "coordinator" | "reviewer", track?: CapabilityTrack, excludeFamilies?: ReadonlySet<string>, requireStrong = false): TeamModelProfile | undefined {
+  const pool = role === "coordinator" ? lineup.coordinators : lineup.reviewers;
+  const profiles = [...(pool ?? []), lineup[role]];
+  const choose = (families?: ReadonlySet<string>) => {
+    const eligible = profiles.filter(profile => roleProfileEligible(profile, track, families, requireStrong));
+    return eligible.find(profile => track === undefined ? profile.tracks === undefined : profile.tracks?.includes(track)) ?? eligible[0];
+  };
+  return choose(excludeFamilies) ?? (role === "reviewer" && excludeFamilies?.size ? choose() : undefined);
 }
 export function fixedRuleFailure(lineup: Pick<TeamLineup, "reviewer">, knobs: Pick<RoutingKnobs, "allowContributor">, profile: TeamModelProfile): "contributor" | "reviewer-model" | undefined {
   if (profile.dataUse === "contributor" && !knobs.allowContributor) return "contributor";
@@ -350,30 +372,30 @@ export function scoutPool(run: Pick<TeamRun, "routing" | "lineup">): TeamModelPr
   if (routing?.mode !== "auto") return lineup.implementers;
   return lineup.implementers.filter(profile => fixedRuleFailure(lineup, routing.knobs, profile) !== "contributor");
 }
-export function escalationPool(run: Pick<TeamRun, "routing" | "lineup">): TeamModelProfile[] {
+export function escalationPool(run: Pick<TeamRun, "routing" | "lineup">, track?: CapabilityTrack | null): TeamModelProfile[] {
   const { routing, lineup } = run;
-  const pool = lineup?.escalations ?? [];
+  const pool = (lineup?.escalations ?? []).filter(profile => profileSupportsTrack(profile, track));
   if (!lineup || routing?.mode !== "auto") return pool;
   return pool.filter(profile => fixedRuleFailure(lineup, routing.knobs, profile) !== "contributor");
 }
-export function escalationCandidates(lineup: TeamLineup, knobs: Pick<RoutingKnobs, "allowContributor">, ownProfileId?: string): TeamModelProfile[] {
-  return (lineup.escalations ?? []).filter(profile => profile.id !== ownProfileId && fixedRuleFailure(lineup, knobs, profile) === undefined);
+export function escalationCandidates(lineup: TeamLineup, knobs: Pick<RoutingKnobs, "allowContributor">, ownProfileId?: string, track?: CapabilityTrack | null): TeamModelProfile[] {
+  return (lineup.escalations ?? []).filter(profile => profile.id !== ownProfileId && profileSupportsTrack(profile, track) && fixedRuleFailure(lineup, knobs, profile) === undefined);
 }
 export function scoutCandidates(lineup: TeamLineup, knobs: Pick<RoutingKnobs, "allowContributor">): TeamModelProfile[] {
   return lineup.implementers.filter(profile => profile.tier !== "strong" && fixedRuleFailure(lineup, knobs, profile) === undefined);
 }
-export function coversPoint(run: Pick<TeamRun, "routing" | "lineup">, point: RoutingPoint, ownProfileId?: string): boolean {
+export function coversPoint(run: Pick<TeamRun, "routing" | "lineup">, point: RoutingPoint, ownProfileId?: string, track?: CapabilityTrack): boolean {
   const { routing, lineup } = run;
   if (!lineup || !routing || routing.mode !== "auto" || !routing.knobs.points.includes(point)) return false;
-  if (point === "start") return lineup.implementers.some(profile => fixedRuleFailure(lineup, routing.knobs, profile) === undefined);
+  if (point === "start") return lineup.implementers.some(profile => profileSupportsTrack(profile, track) && fixedRuleFailure(lineup, routing.knobs, profile) === undefined);
   if (routing.algorithmVersion < POINTS_ALGORITHM_VERSION) return false;
-  return point === "scout" ? scoutCandidates(lineup, routing.knobs).length > 0 : escalationCandidates(lineup, routing.knobs, ownProfileId).length > 0;
+  return point === "scout" ? scoutCandidates(lineup, routing.knobs).length > 0 : escalationCandidates(lineup, routing.knobs, ownProfileId, track).length > 0;
 }
-export function hostSelects(run: Pick<TeamRun, "routing" | "routingRevokedAt" | "lineup">, point: "escalation" | "scout", ownProfileId?: string): boolean {
-  return run.routingRevokedAt === undefined && coversPoint(run, point, ownProfileId);
+export function hostSelects(run: Pick<TeamRun, "routing" | "routingRevokedAt" | "lineup">, point: "escalation" | "scout", ownProfileId?: string, track?: CapabilityTrack): boolean {
+  return run.routingRevokedAt === undefined && coversPoint(run, point, ownProfileId, track);
 }
-export function hostProfilesFor(run: Pick<TeamRun, "routing" | "lineup">, role: TeamRole, ownProfileId?: string): boolean {
-  if (role === "implementer") return coversPoint(run, "escalation", ownProfileId);
+export function hostProfilesFor(run: Pick<TeamRun, "routing" | "lineup">, role: TeamRole, ownProfileId?: string, track?: CapabilityTrack): boolean {
+  if (role === "implementer") return coversPoint(run, "escalation", ownProfileId, track);
   if (role === "project-manager") return coversPoint(run, "scout");
   return false;
 }
@@ -389,17 +411,23 @@ export function reportRefusal(team: TeamAssignment, report: TeamReport): string 
 export function memberLimit(run: Pick<TeamRun, "goal" | "handoff">): number {
   return (run.goal ?? run.handoff)?.maxMembers ?? 60;
 }
-export function resolveLimitFallback(lineup: LineupShape, profileId: string, limited: Set<Provider>, eligible?: (profile: TeamModelProfile) => boolean): TeamModelProfile | undefined {
+export type LimitFallbackEligibility = (profile: TeamModelProfile) => boolean | "last-resort";
+export function resolveLimitFallback(lineup: LineupShape, profileId: string, limited: Set<Provider>, eligible?: LimitFallbackEligibility): TeamModelProfile | undefined {
   const profiles = lineupProfiles(lineup);
   let current = profiles.find(profile => profile.id === profileId);
+  let lastResort: TeamModelProfile | undefined;
   for (let hop = 0; hop < 2 && current?.limitFallback; hop++) {
     const next = profiles.find(profile => profile.id === current!.limitFallback);
-    if (next && !limited.has(next.provider) && (eligible?.(next) ?? true)) return next;
+    if (next && !limited.has(next.provider)) {
+      const match = eligible?.(next) ?? true;
+      if (match === true) return next;
+      if (match === "last-resort") lastResort ??= next;
+    }
     current = next;
   }
-  return undefined;
+  return lastResort;
 }
-export function switchFallback(lineup: TeamLineup, profileId: string, provider: Provider, limited: Set<Provider>, eligible?: (profile: TeamModelProfile) => boolean): TeamModelProfile | undefined {
+export function switchFallback(lineup: TeamLineup, profileId: string, provider: Provider, limited: Set<Provider>, eligible?: LimitFallbackEligibility): TeamModelProfile | undefined {
   return resolveLimitFallback(lineup, profileId, new Set([...limited, provider]), eligible);
 }
 export const createTeamSchema = z.object({
@@ -515,6 +543,7 @@ export const teamBriefSchema = z.object({
   evidence: z.array(teamEvidenceSchema).min(1).max(12), dataShape: z.string().trim().min(1).max(3000),
   acceptance: z.array(z.string().trim().min(1).max(1000)).min(1).max(8),
   expectedOutcome: z.string().trim().min(1).max(2000), uiChanges: z.boolean(),
+  track: capabilityTrackSchema.optional(),
 }).strict();
 export type TeamBrief = z.infer<typeof teamBriefSchema>;
 export const teamAcceptanceEvidenceSchema = z.object({
@@ -543,6 +572,7 @@ export const teamTaskPlanSchema = z.object({
   criterionRefs: teamTaskCriterionRefsSchema.optional(),
   kind: z.enum(TASK_KINDS).optional(),
   risk: z.literal("elevated").optional(),
+  track: capabilityTrackSchema.optional(),
 }).strict();
 export type TeamTaskPlan = z.infer<typeof teamTaskPlanSchema>;
 export const blockerEvidenceSchema = z.object({

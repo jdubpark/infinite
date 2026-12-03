@@ -2,11 +2,12 @@ import { PROVIDER_NAMES } from "@infinite/attention";
 import { entryToolsFor } from "./entry-roles.js";
 import { evaluatorProfiles } from "./evaluator-profiles.js";
 import { HOST_LOAD_REASON_PREFIX } from "./host-load.js";
+import type { DeliveryReviewLineage } from "./delivery-review.js";
 import { familyOf } from "./permission-families.js";
 import type { ProviderLimit } from "./provider-limits.js";
 import { fallbackRule } from "./routing-rules.js";
 import { escalationInstructions, escalationRetarget, getMemberPromptSections, retargetBuiltPrompt, setMemberPromptSections, TEAM_PROMPT_LIMIT_BYTES, type BuiltPrompt, type MemberPromptSectionStore, type PromptEscalationUpdate, type TeamPromptSection } from "./team-prompts.js";
-import { hostProfilesFor, resolveLimitFallback, type TeamMember, type TeamModelProfile, type TeamRun } from "./team-types.js";
+import { hostProfilesFor, resolveLimitFallback, roleProfileEligible, type CapabilityTrack, type LimitFallbackEligibility, type TeamMember, type TeamModelProfile, type TeamRun } from "./team-types.js";
 import { TeamError } from "./team-workspace.js";
 import { TeamStopRefused } from "./manager.js";
 import type { Provider } from "./types.js";
@@ -396,11 +397,20 @@ export function isDeferredWorkerMember(member: Pick<TeamMember, "status" | "pend
   return member.status === "queued" && (member.pendingLimit === true || member.pendingCapacity === true);
 }
 
+export function roleRoutingOptions(run: TeamRun, role: "project-manager" | "reviewer", lineage?: DeliveryReviewLineage) {
+  const families = role === "reviewer" && run.lineup?.reviewers && lineage && lineage.headCommit === run.headCommit
+    ? new Set(lineage.families) : undefined;
+  const primary = role === "reviewer" ? run.lineup?.reviewer : run.lineup?.coordinator;
+  return { track: role === "reviewer" ? run.brief?.track : undefined, families, requireStrong: primary?.tier === "strong" && Boolean(run.goal || run.delivery || run.handoff || run.missionId) };
+}
+
 export function limitFallbackEligibility(
   run: TeamRun,
   role: TeamMember["role"],
   planMemberId?: string,
-): ((profile: TeamModelProfile) => boolean) | undefined {
+  taskTrack?: CapabilityTrack,
+  lineage?: DeliveryReviewLineage,
+): LimitFallbackEligibility | undefined {
   if (role === "permission-coordinator") return profile => profile.provider === "claude";
   if (role === "evaluator") return () => false;
   if (role === "intent-checker") {
@@ -418,7 +428,15 @@ export function limitFallbackEligibility(
       return family !== undefined && family !== coordinatorFamily && family !== authorFamily;
     };
   }
-  return fallbackRule(run, role);
+  if (role === "project-manager" || role === "reviewer") {
+    const { track, families, requireStrong } = roleRoutingOptions(run, role, lineage);
+    return profile => {
+      if (roleProfileEligible(profile, track, families, requireStrong)) return true;
+      if (role === "reviewer" && families?.size && roleProfileEligible(profile, track, undefined, requireStrong)) return "last-resort";
+      return false;
+    };
+  }
+  return fallbackRule(run, role, taskTrack);
 }
 
 export function escalationRetargetFor(
@@ -428,15 +446,16 @@ export function escalationRetargetFor(
   toProfileId: string | undefined,
   currentHostProfiles?: boolean,
   hasSections = false,
+  track?: CapabilityTrack,
 ): PromptEscalationUpdate | undefined {
   if (role !== "implementer") return undefined;
-  if (hasSections) return escalationRetarget(run, fromProfileId, toProfileId);
-  const fromHost = currentHostProfiles ?? hostProfilesFor(run, role, fromProfileId);
-  const toHost = hostProfilesFor(run, role, toProfileId);
-  const fromText = escalationInstructions(run, fromProfileId);
-  const toText = escalationInstructions(run, toProfileId);
+  if (hasSections) return escalationRetarget(run, fromProfileId, toProfileId, track);
+  const fromHost = currentHostProfiles ?? hostProfilesFor(run, role, fromProfileId, track);
+  const toHost = hostProfilesFor(run, role, toProfileId, track);
+  const fromText = escalationInstructions(run, fromProfileId, track);
+  const toText = escalationInstructions(run, toProfileId, track);
   if (fromHost === toHost && fromText === toText) return undefined;
-  return escalationRetarget(run, fromProfileId, toProfileId);
+  return escalationRetarget(run, fromProfileId, toProfileId, track);
 }
 
 export function retargetForFallback(
@@ -446,12 +465,14 @@ export function retargetForFallback(
   fromProfileId: string | undefined,
   fallback: TeamModelProfile,
   currentHostProfiles?: boolean,
+  track?: CapabilityTrack,
 ): BuiltPrompt | undefined {
-  const escalation = escalationRetargetFor(run, role, fromProfileId, fallback.id, currentHostProfiles, Boolean(built.promptSections));
+  const escalation = escalationRetargetFor(run, role, fromProfileId, fallback.id, currentHostProfiles, Boolean(built.promptSections), track);
   return retargetBuiltPrompt(built, {
     provider: fallback.provider,
     profile: fallback,
     role,
+    track: track ?? run.brief?.track,
     entryTools: entryToolsFor(run, role),
     ...(escalation ? { escalation } : {}),
   });
@@ -489,18 +510,20 @@ export function resolveProviderLimitLaunch(
   limitedProviders: Set<Provider>,
   planMemberId?: string,
   promptSections?: readonly TeamPromptSection[],
+  lineage?: DeliveryReviewLineage,
 ): ProviderLimitLaunchAction {
   const provider = member.provider ?? run.provider;
   const limit = activeLimits.find(item => item.provider === provider);
   if (!limit) return { kind: "proceed" };
   const selected = member.modelProfile;
-  const eligible = limitFallbackEligibility(run, member.role, planMemberId);
+  const track = member.role === "implementer" ? run.tasks.find(task => task.id === member.taskId)?.track : undefined;
+  const eligible = limitFallbackEligibility(run, member.role, planMemberId, track, lineage);
   const fallback = selected && run.lineup
     ? resolveLimitFallback(run.lineup, selected.id, limitedProviders, eligible)
     : undefined;
   const source: BuiltPrompt = promptSections ? { prompt: member.prompt, promptSections: [...promptSections] } : member;
   const retargeted = fallback
-    ? retargetForFallback(run, member.role, source, selected?.id, fallback, member.hostProfiles === true)
+    ? retargetForFallback(run, member.role, source, selected?.id, fallback, member.hostProfiles === true, track)
     : undefined;
   const fitsLimit = retargeted !== undefined && Buffer.byteLength(retargeted.prompt, "utf8") <= TEAM_PROMPT_LIMIT_BYTES;
   if (selected && fallback && fitsLimit) {
@@ -622,9 +645,9 @@ export function evaluateLaunchAdmission(
   limitedProviders: Set<Provider>,
   sessionSlotReason: string,
   appendEvent: (text: string) => void,
-  options: { planMemberId?: string; workerCapacityFull?: boolean; hostLoadReason?: string; sessionSlotFull?: boolean; promptSections?: readonly TeamPromptSection[] } = {},
+  options: { planMemberId?: string; lineage?: DeliveryReviewLineage; workerCapacityFull?: boolean; hostLoadReason?: string; sessionSlotFull?: boolean; promptSections?: readonly TeamPromptSection[] } = {},
 ): LaunchAdmissionResult {
-  const decision = resolveProviderLimitLaunch(run, member, activeLimits, limitedProviders, options.planMemberId, options.promptSections);
+  const decision = resolveProviderLimitLaunch(run, member, activeLimits, limitedProviders, options.planMemberId, options.promptSections, options.lineage);
   return evaluateLaunchAdmissionWithDecision(run, member, activeLimits, decision, sessionSlotReason, appendEvent, options);
 }
 
@@ -635,9 +658,9 @@ export async function evaluateLaunchAdmissionAsync(
   limitedProviders: Set<Provider>,
   sessionSlotReason: string,
   appendEvent: (text: string) => void,
-  options: { planMemberId?: string; workerCapacityFull?: boolean; hostLoadReason?: string; checkSessionSlotFull: () => Promise<boolean>; promptSections?: readonly TeamPromptSection[] },
+  options: { planMemberId?: string; lineage?: DeliveryReviewLineage; workerCapacityFull?: boolean; hostLoadReason?: string; checkSessionSlotFull: () => Promise<boolean>; promptSections?: readonly TeamPromptSection[] },
 ): Promise<LaunchAdmissionResult> {
-  const decision = resolveProviderLimitLaunch(run, member, activeLimits, limitedProviders, options.planMemberId, options.promptSections);
+  const decision = resolveProviderLimitLaunch(run, member, activeLimits, limitedProviders, options.planMemberId, options.promptSections, options.lineage);
   const sessionSlotFull = decision.kind !== "defer" && !options.workerCapacityFull && !options.hostLoadReason
     ? await options.checkSessionSlotFull()
     : false;
@@ -667,7 +690,8 @@ export function commitProviderLimitSwitch(
   member.provider = pendingSwitch.fallback.provider;
   member.prompt = pendingSwitch.prompt;
   setMemberPromptSections(promptStore, member.memberId, pendingSwitch.promptSections, member.prompt);
-  if (hostProfilesFor(run, member.role, pendingSwitch.fallback.id)) member.hostProfiles = true;
+  const track = member.role === "implementer" ? run.tasks.find(task => task.id === member.taskId)?.track : undefined;
+  if (hostProfilesFor(run, member.role, pendingSwitch.fallback.id, track)) member.hostProfiles = true;
   else delete member.hostProfiles;
   appendEvent(pendingSwitch.eventText);
   return () => {
@@ -693,7 +717,7 @@ export function applyProviderLimitGate(
   limitedProviders: Set<Provider>,
   sessionSlotReason: string,
   appendEvent: (text: string) => void,
-  options: { planMemberId?: string; workerCapacityFull?: boolean; hostLoadReason?: string; sessionSlotFull?: boolean; promptSections?: readonly TeamPromptSection[]; promptStore?: MemberPromptSectionStore } = {},
+  options: { planMemberId?: string; lineage?: DeliveryReviewLineage; workerCapacityFull?: boolean; hostLoadReason?: string; sessionSlotFull?: boolean; promptSections?: readonly TeamPromptSection[]; promptStore?: MemberPromptSectionStore } = {},
 ): { proceed: boolean; changed: boolean } {
   const promptSections = options.promptSections ?? getMemberPromptSections(options.promptStore, member);
   const result = evaluateLaunchAdmission(run, member, activeLimits, limitedProviders, sessionSlotReason, appendEvent, { ...options, ...(promptSections ? { promptSections } : {}) });

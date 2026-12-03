@@ -161,6 +161,23 @@ test("levels hold their own rows", () => {
   assert.equal(matching.reward[2]!.observed.rows, 1);
   assert.equal(matching.level, "cell");
 
+  const trackedRows = [
+    row({ outcomeId: "match", track: "track3-spec-coding" }),
+    row({ outcomeId: "other-track", track: "track4-product-ui" }),
+    row({ outcomeId: "previous-version" }),
+    row({ outcomeId: "other-project", projectRef: "other", track: "track3-spec-coding" }),
+  ];
+  const tracked = posterior(trackedRows, { ...TARGET, track: "track3-spec-coding" }, CURRENT, NOW, 1);
+  assert.deepEqual(tracked.reward.map(record => [record.level, record.observed.rows]), [
+    ["tenant", 1], ["project", 2], ["cell", 1],
+  ]);
+  for (const target of [TARGET, { ...TARGET, track: null }]) {
+    const wildcard = posterior(trackedRows, target, CURRENT, NOW, 1);
+    assert.deepEqual(wildcard.reward.map(record => [record.level, record.observed.rows]), [
+      ["tenant", 1], ["project", 0], ["cell", 3],
+    ]);
+  }
+
   const other = posterior([row({ point: "escalation" }), row({ point: "escalation", projectRef: "other" })], TARGET, CURRENT, NOW, 1);
   assert.equal(other.rows.production + other.rows.duel, 0);
   assert.equal(other.level, "none");

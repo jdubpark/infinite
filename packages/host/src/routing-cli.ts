@@ -134,7 +134,8 @@ export function routingStatusLines(status: RoutingStatus): string[] {
     else {
       const cell = entry.cell;
       const map = cell.featureMap === "default" ? "default" : clean(cell.featureMap.slice(0, 12));
-      lines.push(`Cell ${clean(cell.area)} · ${cell.taskKind === null ? "no kind" : clean(cell.taskKind)} · features v${cell.featureVersion} ${map}`);
+      const track = cell.track == null ? "" : ` · track ${clean(cell.track)}`;
+      lines.push(`Cell ${clean(cell.area)} · ${cell.taskKind === null ? "no kind" : clean(cell.taskKind)}${track} · features v${cell.featureVersion} ${map}`);
     }
     for (const profile of entry.profiles) lines.push(profileLine(profile));
   }
@@ -159,6 +160,8 @@ export function routingExplainLines(explain: RoutingExplain): string[] {
       `Chosen ${clean(decision.chosenProfileId)} · greedy ${clean(decision.greedyProfileId)} · coordinator ${decision.coordinatorProfileId === null ? "none" : clean(decision.coordinatorProfileId)} · explore ${decision.explore ? "yes" : "no"}`,
       `Policy ${clean(decision.policyDigest.slice(0, 12))} · seed ${clean(decision.seed.slice(0, 12))} · algorithm ${decision.algorithmVersion} · reward ${decision.rewardVersion}`,
     ];
+    const track = decision.payload?.track;
+    if (track != null) lines.push(`Task track ${clean(track)}`);
     const guards = decision.payload?.guards;
     if (guards) lines.push(`Guards: pause ${guards.pausedAt ? `since ${clean(guards.pausedAt)}` : "none"} · spare attempts ${guards.spareAttempts} · share ${guards.share.exploratory} of ${guards.share.of}`);
     if (decision.payload === null) lines.push("The decision's details are unreadable.");

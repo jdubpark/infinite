@@ -16,6 +16,7 @@ import {
   readOutcome,
   readSummary,
   runOutcomes,
+  selectRoutingEvidence,
   writeOutcome,
 } from "../packages/host/src/outcome-store.js";
 import { runEventKey } from "../packages/host/src/run-events.js";
@@ -90,8 +91,9 @@ function ev(kind: string, runId: string, time: string, fields: {
 const created = (runId: string, time = at(0)) => ev("run.created", runId, time, { data: { projectId: "example", purpose: "work" } });
 const prepared = (runId: string) => ev("run.prepared", runId, at(0), { data: { baseCommit: BASE } });
 
-function planned(runId: string, taskId: string, paths: string[], minute = 1, revision = 1): OutboxEvent {
-  return ev("task.planned", runId, at(minute), { taskId, revision, data: { profileId: "impl", paths, features: FEATURES } });
+function planned(runId: string, taskId: string, paths: string[], minute = 1, revision = 1,
+  features: typeof FEATURES & { track?: string } = FEATURES): OutboxEvent {
+  return ev("task.planned", runId, at(minute), { taskId, revision, data: { profileId: "impl", paths, features } });
 }
 
 function started(runId: string, memberId: string, minute: number, fields: {
@@ -198,9 +200,10 @@ function repairScenario(runId: string, options: {
 test("a stalled attempt and its replacement", () => {
   const h = harness();
   try {
+    const track = "track3-spec-coding";
     h.flush([
       created(RUN), prepared(RUN),
-      planned(RUN, "a", ["a.txt"]), planned(RUN, "b", ["b.txt"]),
+      planned(RUN, "a", ["a.txt"], 1, 1, { ...FEATURES, track }), planned(RUN, "b", ["b.txt"]),
       started(RUN, "m1", 2, { taskId: "a" }),
       stopped(RUN, "m1", 3, "stall", "implementer", "a"),
       started(RUN, "m2", 4, { taskId: "a", replaces: { memberId: "m1", cause: "stall" } }),
@@ -222,6 +225,11 @@ test("a stalled attempt and its replacement", () => {
     assert.deepEqual(levelsOf(m3), [1, 1, 1, null]);
     assert.equal(m2?.frozenAt, at(9));
     assert.equal(m3?.frozenAt, at(9));
+    const evidence = h.store.read(db => selectRoutingEvidence(db, { provider: "claude", model: "m-1", effort: null }, "start", at(0)));
+    assert.deepEqual(evidence.map(row => [row.outcomeId, row.track]), [
+      [`${RUN}:m1`, track], [`${RUN}:m2`, track], [`${RUN}:m3`, undefined],
+    ]);
+    assert.equal(Object.hasOwn(evidence[2]!, "track"), false);
   } finally {
     h.close();
   }

@@ -22,7 +22,7 @@ import {
   type SearchState,
   type TeamSearch,
 } from "./search-engine.js";
-import { coversPoint, memberLimit, type TeamCommand, type TeamMember, type TeamModelProfile, type TeamRun, type TeamTask } from "./team-types.js";
+import { coversPoint, memberLimit, profileSupportsTrack, type TeamCommand, type TeamMember, type TeamModelProfile, type TeamRun, type TeamTask } from "./team-types.js";
 import { teamPathAllowed } from "./team-workspace.js";
 import type { Config, Provider } from "./types.js";
 
@@ -176,7 +176,7 @@ export class TeamSearchRuntime {
       policy,
       routing: {
         mode: run.routing?.mode ?? "off",
-        coversStart: coversPoint(run, "start"),
+        coversStart: coversPoint(run, "start", undefined, task.track),
         revoked: Boolean(run.routingRevokedAt),
       },
       run: {
@@ -308,7 +308,7 @@ export class TeamSearchRuntime {
 
     const current = searches[index]!;
     const task = run.tasks.find(item => item.id === current.decisionKey);
-    const view = this.buildRunView(run, current);
+    const view = this.buildRunView(run, current, task);
     const result = step(current, event, view);
     searches[index] = result.search;
     if (task) this.applyDecisions(holder, result.search, task, result.decisions);
@@ -316,13 +316,13 @@ export class TeamSearchRuntime {
     return result.search;
   }
 
-  private buildRunView(run: TeamRun, current: SearchState): RunView {
+  private buildRunView(run: TeamRun, current: SearchState, task: TeamTask | undefined): RunView {
     const policy = this.policyFor(run);
     const championId = current.contestants[0]?.memberId;
     const champion = run.members.find(item => item.memberId === championId);
     const championFamily = champion?.modelProfile ? familyOf(champion.modelProfile) : undefined;
     const limited = this.host.limited();
-    const candidates = (run.lineup?.implementers ?? []).map(profile => ({
+    const candidates = (run.lineup?.implementers ?? []).filter(profile => profileSupportsTrack(profile, task?.track)).map(profile => ({
       profileId: profile.id,
       ...(familyOf(profile) ? { family: familyOf(profile) } : {}),
       limited: limited.has(profile.provider),
@@ -360,9 +360,9 @@ export class TeamSearchRuntime {
         if (command) this.host.runCheckCommand(holder, search, command, decision.commit, decision.memberId);
       } else if (decision.kind === "start-challengers") {
         const profiles = decision.profileIds
-          .map(id => run.lineup?.implementers.find(profile => profile.id === id))
+          .map(id => run.lineup?.implementers.find(profile => profile.id === id && profileSupportsTrack(profile, task.track)))
           .filter((profile): profile is TeamModelProfile => profile !== undefined);
-        if (profiles.length) this.host.startChallengers(holder, search, task, decision.launch, profiles, decision.baseCommit);
+        this.host.startChallengers(holder, search, task, decision.launch, profiles, decision.baseCommit);
       } else if (decision.kind === "stop") {
         for (const memberId of decision.memberIds) {
           const member = run.members.find(item => item.memberId === memberId);

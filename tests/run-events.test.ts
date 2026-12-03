@@ -40,11 +40,12 @@ test("a plan digest covers every planned field", () => {
   const second = task({ id: "b", paths: ["src/b.ts"], dependsOn: ["a"] });
   const plan = [task(), second];
   const digest = planDigest(plan);
-  assert.match(digest, /^[0-9a-f]{64}$/);
+  assert.equal(digest, "60ecec16b4a79277bda7d03b12acc92857001323f8fbd4d08aaa5b3971a77c68", "legacy task-plan fingerprint");
   assert.equal(planDigest(structuredClone(plan)), digest);
   assert.notEqual(planDigest([task({ instructions: "Do something else" }), second]), digest, "instructions");
   assert.notEqual(planDigest([task({ kind: "fix" }), second]), digest, "kind");
   assert.notEqual(planDigest([task({ risk: "elevated" }), second]), digest, "risk");
+  assert.notEqual(planDigest([task({ track: "track3-spec-coding" }), second]), digest, "track");
   const linked = (objectiveVersion: number, criteria: string[]) =>
     planDigest([task({ criterionRefs: { objectiveVersion, criteria } }), second]);
   assert.notEqual(linked(1, ["c0"]), digest, "a goal link changes the plan receipt");

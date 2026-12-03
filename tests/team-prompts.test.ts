@@ -13,7 +13,7 @@ import { outputSchemas } from "../packages/host/src/team-mcp-results.js";
 import { schemaType, toolSignature } from "../packages/host/src/tool-signature.js";
 import { recordedTeamReportSchema, teamReportSchema, type TeamBrief, type TeamMember, type TeamModelProfile, type TeamRun, type TeamScout, type TeamTask } from "../packages/host/src/team-types.js";
 import type { TeamRunRouting, TeamRunRoutingAuto } from "../packages/host/src/routing-types.js";
-import { ENTRY_PROFILE, ENTRY_PROVIDERS, smallRun } from "./fixtures/team-prompt-run.js";
+import { ENTRY_PROFILE, ENTRY_PROVIDERS, beforeFamilySteering, smallRun } from "./fixtures/team-prompt-run.js";
 
 const { z } = createRequire(new URL("../packages/host/package.json", import.meta.url))("zod") as typeof import("zod");
 
@@ -699,8 +699,10 @@ const placeholdered = (text: string) => text.split(reportCommand()).join("<repor
 function pinnedPrompts() {
   const run = goalRun();
   const entryRun = { ...run, blackboard: { tools: true } } as TeamRun;
-  return [run, entryRun].flatMap(item => PIN_ROLES.flatMap(role => ENTRY_PROVIDERS.map(provider =>
-    placeholdered(teamPrompt(item, role, undefined, undefined, provider, ENTRY_PROFILE, { checks: PIN_CHECKS }, [], true)))));
+  return [run, entryRun].flatMap(item => PIN_ROLES.flatMap(role => ENTRY_PROVIDERS.map(provider => {
+    const prompt = teamPrompt(item, role, undefined, undefined, provider, ENTRY_PROFILE, { checks: PIN_CHECKS }, [], true);
+    return placeholdered(beforeFamilySteering(prompt, role, provider, ENTRY_PROFILE));
+  })));
 }
 function pinnedContexts() {
   const run = goalRun();
@@ -709,7 +711,7 @@ function pinnedContexts() {
 const PIN_PROMPTS_SHA256 = "3686933351c62af2577448bf68a95620e0d78e732ea5b103cb2b257164631ef8";
 const PIN_CONTEXTS_SHA256 = "9ee8fe8ac898e2d70ddbb012ba398387d526294ea61739fb7aad4385b7a7412b";
 
-test("the switch off keeps every prompt and context byte", () => {
+test("original prompt and context bytes survive family steering", () => {
   assert.equal(sha256(pinnedPrompts()), PIN_PROMPTS_SHA256, "every role and provider, with and without entry tools");
   assert.equal(sha256(pinnedContexts()), PIN_CONTEXTS_SHA256, "the full context file of every role");
 });
@@ -783,6 +785,14 @@ test("an auto coordinator is told the host assigns profiles", () => {
   assert.doesNotMatch(prompt, ROUTING_VALUE_WORDS);
   assert.equal(prompt.slice(0, 4000).includes(AUTO_DIGEST), false, "the policy digest stays out of the first 4,000 characters");
   assert.equal(prompt.includes(AUTO_DIGEST), false, "the policy digest stays out of the prompt");
+});
+
+test("a coordinator using configured role pools can tag tasks and briefs", () => {
+  const run = autoRunWith({ lineup: { ...AUTO_LINEUP!, coordinators: [ENTRY_PROFILE], reviewers: [AUTO_LINEUP!.reviewer] } });
+  const prompt = teamPrompt(run, "project-manager", undefined, undefined, "opencode", ENTRY_PROFILE);
+  assert.match(prompt, /Each plan task and the brief may include a "track" field.*track1-intent-arch.*track7b-utility/);
+  assert.match(prompt, /The host selects coordinator and reviewer profiles from their configured pools or defaults/);
+  assert.doesNotMatch(prompt, /Coordinator, integrator, and reviewer profiles are fixed/);
 });
 
 test("a revoked run and an auto implementer see only the profiles that pass", () => {

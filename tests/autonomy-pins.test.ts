@@ -18,10 +18,10 @@ import { unseal } from "../packages/host/src/vault.js";
 
 const lineup: TeamLineup = {
   coordinator: { id: "coordinator", label: "Coordinator", provider: "claude", model: "claude-opus-5-5", effort: "xhigh", tier: "strong" },
-  implementers: [{ id: "light", label: "Light worker", provider: "codex", model: "gpt-6-luna", effort: "high", tier: "light" }],
-  escalations: [{ id: "strong", label: "Strong worker", provider: "codex", model: "gpt-6-astra", effort: "xhigh", tier: "strong" }],
   integrator: { id: "integrator", label: "Integrator", provider: "claude", model: "claude-opus-5-5", effort: "high", tier: "strong" },
   reviewer: { id: "reviewer", label: "Reviewer", provider: "claude", model: "claude-opus-5-5", effort: "xhigh", tier: "strong" },
+  implementers: [{ id: "light", label: "Light worker", provider: "codex", model: "gpt-6-luna", effort: "high", tier: "light" }],
+  escalations: [{ id: "strong", label: "Strong worker", provider: "codex", model: "gpt-6-astra", effort: "xhigh", tier: "strong" }],
 };
 
 function teamFixture() {
@@ -134,7 +134,8 @@ test("a goal launch prepared before this slice replays without a conflict", asyn
   const runId = randomUUID(), request: CreateTeam = { ...teamRequest(), requestId: runId, useConfiguredLineup: true } as CreateTeam;
   const context = goalContext(randomUUID());
   const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-  const fingerprint = digest({ request: createTeamSchema.parse(request), goal: teamGoalContextSchema.parse(context), lineup: teamLineupSchema.parse(lineup) });
+  assert.equal(JSON.stringify(teamLineupSchema.parse(lineup)), JSON.stringify(lineup));
+  const fingerprint = digest({ request: createTeamSchema.parse(request), goal: teamGoalContextSchema.parse(context), lineup });
   const run = { ...structuredClone(f.run), id: runId, provider: "claude" as const, title: request.title, objective: request.objective, parallelismCeiling: 1 } as TeamRun;
   delete (run as { autonomy?: unknown }).autonomy;
   f.writeRecord("team", runId, { run, prepared: true, fingerprint, receipts: {} });

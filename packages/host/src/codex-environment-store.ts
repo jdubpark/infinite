@@ -3,7 +3,7 @@ import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, rea
 import { dirname, isAbsolute, normalize, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
-import { seal, unseal } from "./vault.js";
+import { seal, unsealWith } from "./vault.js";
 
 export const CODEX_ENVIRONMENT_STATE_FILE = "codex-environments.sealed";
 export const MAX_CODEX_ENVIRONMENT_STATE_BYTES = 2 * 1024 * 1024;
@@ -417,8 +417,7 @@ export function openCodexEnvironmentStore(options: CodexEnvironmentPersistenceOp
         return { state: "unreadable", reason: "Persisted execution environment state could not be read" };
       }
       try {
-        const unsealed = unseal<unknown>(options.key, options.scope, raw);
-        const parsed = persistedCodexEnvironmentStateSchema.safeParse(unsealed);
+        const parsed = unsealWith(options.key, options.scope, raw, value => persistedCodexEnvironmentStateSchema.safeParse(value));
         if (!parsed.success || parsed.data.scope !== options.scope) {
           return { state: "unreadable", reason: "Persisted execution environment state is invalid or mismatched" };
         }

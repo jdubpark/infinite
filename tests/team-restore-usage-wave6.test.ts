@@ -239,6 +239,8 @@ test("TeamRestore.restore strips unknown Stored keys and reserved run keys while
     verdict: { verdictId: "v1", revision, head, kind: "reviewed", status: "done", failures: 0, receiptsFrom: at },
     reviewIntake: { intents: [], handled: [], accepted: 0 },
     memberPromptSections: { [memberId]: storedPromptSectionsEntry(prompt, [{ kind: "text", text: prompt }]) },
+    readFindings: {},
+    readSpecs: {},
   } satisfies Required<Stored>;
   const reserved = { ["__proto__"]: {}, constructor: "untrusted", prototype: "untrusted" };
   writeSealed(join(dir, `${id}.sealed`), key, `team:${id}`, {

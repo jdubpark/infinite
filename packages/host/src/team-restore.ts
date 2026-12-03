@@ -118,6 +118,7 @@ const storedFields = {
   deliveryAttempt: true, continuationHead: true, checkHead: true, checkObservations: true, source: true,
   handoffPolicy: true, goalExtensions: true, ratings: true, ledgerReplaces: true, objectiveRecord: true,
   objectiveNotice: true, intentCheck: true, register: true, verdict: true, reviewIntake: true, memberPromptSections: true,
+  readFindings: true, readSpecs: true,
 } satisfies Record<Exclude<keyof Stored, "run">, true>;
 
 function parseStoredTeam(expectedId: string): (raw: unknown) => Stored {
@@ -155,7 +156,7 @@ function parseStoredTeam(expectedId: string): (raw: unknown) => Stored {
       || (run.publication !== undefined && !(isRecordWithTimestamps(run.publication, "publishedAt") && isOptionalRecordWithTimestamp(run.publication.failure, "at")))
       || (run.recovery !== undefined && !(isRecord(run.recovery) && isRecordWithTimestamps(run.recovery.source, "at") && typeof run.recovery.source.reason === "string"))
       || (raw.pending !== undefined && !isValidPending(raw.pending))
-      || ![raw.census, raw.verificationRecovery, raw.memberPromptSections].every(isOptionalRecord)
+      || ![raw.census, raw.verificationRecovery, raw.memberPromptSections, raw.readFindings, raw.readSpecs].every(isOptionalRecord)
       || (raw.unfencedAnswers !== undefined && !(Array.isArray(raw.unfencedAnswers) && raw.unfencedAnswers.every(id => typeof id === "string")))
       || !isOptionalRecordArray(raw.outbox)
     ) {

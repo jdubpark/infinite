@@ -11,6 +11,7 @@ import { notedLeftover } from "./team-leftover.js";
 import type { TeamRegister } from "./team-register.js";
 import type { TeamMember, TeamRun, TeamTask } from "./team-types.js";
 import type { CommandResult } from "./team-workspace.js";
+import type { TeamSearchRuntime } from "./team-search-runtime.js";
 import { commandLeftoverEvent, type Stored, type TeamServiceOptions } from "./teams.js";
 
 const ENTRY_DRAIN_RUNS = 4;
@@ -23,6 +24,7 @@ export type OutboxHost = Pick<TeamKernel, "records" | "manager" | "closed" | "sa
   readonly diag: Pick<TeamDiagnostics, "warnDroppedEventKind" | "warnUnexpected" | "warnUnbuiltEventKind">;
   readonly objectiveTests: Pick<TeamRegister, "propose">;
   readonly stopBackoff: Pick<StopRefusalBackoff, "clear">;
+  readonly searchRuntime: Pick<TeamSearchRuntime, "onMemberLeft">;
   sealedRun(id: string): TeamRun | undefined;
 };
 
@@ -123,11 +125,15 @@ export class TeamOutbox {
     if (!this.host.options?.events) return;
     (stored.ledgerReplaces ??= {})[next.memberId] = { memberId: previous.memberId, cause };
   }
-  memberStopped(stored: Stored, member: TeamMember, reason: MemberStopReason, detail?: MemberStopDetail): void { this.host.stopBackoff.clear(member.memberId); clearStopRefusedReason(stored.run, member);
-    if (member.role === "permission-coordinator") return;
+  memberStopped(stored: Stored, member: TeamMember, reason: MemberStopReason, detail?: MemberStopDetail): boolean { this.host.stopBackoff.clear(member.memberId); clearStopRefusedReason(stored.run, member);
+    const handled = member.role === "implementer"
+      ? this.host.searchRuntime.onMemberLeft(stored, member, reason === "stall" ? "stall" : reason === "limit" ? "limit" : reason === "no-report" ? "no-report" : "conflict")
+      : false;
+    if (member.role === "permission-coordinator") return handled;
     this.emitWith(stored, "member.stopped", [member.memberId],
       { memberId: member.memberId, taskId: member.taskId, revision: member.revision },
       () => ({ role: member.role, reason, ...(detail ? { detail } : {}), reported: Boolean(member.report) }));
+    return handled;
   }
   flushOutbox(stored: Stored, afterGap = false): boolean {
     const events = this.host.options?.events;

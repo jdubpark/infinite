@@ -32,6 +32,8 @@ import type { TeamReplay } from "./team-replay.js";
 import { capacityCeiling } from "./team-planning.js";
 import { automaticMergeReviewReason } from "./delivery-review.js";
 import type { TeamVerdicts } from "./team-verdicts.js";
+import type { TeamReadPool } from "./team-read-pool.js";
+import type { TeamSearchRuntime } from "./team-search-runtime.js";
 import type { StartInProject, Stored, TeamServiceOptions } from "./teams.js";
 
 export type LimitSwitch = LimitObservation & { at: string; seq: number };
@@ -54,6 +56,8 @@ export type LauncherHost = Pick<TeamKernel, "records" | "manager" | "config" | "
   readonly replays: Pick<TeamReplay, "end" | "setupFor" | "launchBlocked" | "judgeContext" | "trusted" | "header">;
   readonly intentChecks: Pick<TeamIntent, "screen" | "failed" | "context">;
   readonly verdicts: Pick<TeamVerdicts, "screen" | "failed" | "context">;
+  readonly readPool: TeamReadPool;
+  readonly searchRuntime: Pick<TeamSearchRuntime, "admitTaskSearch">;
   readonly reviewFeedback: Pick<TeamReviewFeedback, "ensureLegacyPullRequestBranch">;
   readonly entryQueue: Pick<EntryIngestQueue, "add">;
   readonly startInProject: StartInProject;
@@ -66,7 +70,7 @@ export type LauncherHost = Pick<TeamKernel, "records" | "manager" | "config" | "
   fuseWait(stored: Stored, result: FuseCheck | FuseAdmission): boolean;
   hasLaunch(member: TeamMember): boolean;
   linkReplacement(stored: Stored, next: TeamMember, previous: TeamMember, cause: ReplacementCause): void;
-  memberStopped(stored: Stored, member: TeamMember, reason: MemberStopReason, detail?: MemberStopDetail): void;
+  memberStopped(stored: Stored, member: TeamMember, reason: MemberStopReason, detail?: MemberStopDetail): boolean;
   noteLeftover(stored: Stored, result: CommandResult): Promise<void>;
   permissionRecoveryHistory(run: TeamRun): TeamPermissionRecoveryView[];
   prefixFor(run: TeamRun): TeamCommand | undefined;
@@ -106,7 +110,7 @@ export class TeamLauncher {
   newMember(run: TeamRun, role: TeamMember["role"], cwd: string, baseCommit: string, taskId?: string, promptInput?: string | BuiltPrompt, pinnedProfile?: TeamModelProfile, planMemberId?: string): TeamMember {
     this.host.assertBudget(run, true);
     const memberId = randomUUID();
-    const task = role === "scout" ? run.discovery?.tasks.find(task => task.id === taskId) : run.tasks.find(task => task.id === taskId);
+    const task = role === "scout" ? (run.discovery?.tasks.find(task => task.id === taskId) ?? (taskId ? this.host.readPool.findScoutTask(this.host.records.get(run.id) ?? run, taskId) : undefined)) : run.tasks.find(task => task.id === taskId);
     let selected = pinnedProfile ?? this.memberProfile(run, role, task);
     const now = this.host.currentDate(), targetProvider = selected?.provider ?? run.provider;
     const limit = this.host.limits.active(now).find(item => item.provider === targetProvider);
@@ -177,13 +181,15 @@ export class TeamLauncher {
     if (member.report) { this.host.save(stored); return; }
     if (page.more || member.cursor < exited.seq) { member.status = "unavailable"; this.host.save(stored); return; }
     if (limit) { member.stalledAt = undefined; if (member.stoppedReason?.startsWith("No activity for ")) member.stoppedReason = undefined; await this.switchLimitedMember(stored, member, limit); return; }
-    this.host.memberStopped(stored, member, "stall");
+    if (this.host.memberStopped(stored, member, "stall")) { this.host.save(stored); return; }
     if (this.host.intentChecks.failed(stored, member) || this.host.verdicts.failed(stored, member)) return;
+    const poolMatch = member.role === "scout" ? this.host.readPool.findMemberStep(run, member.memberId) : undefined;
     const decision = this.host.evalStall(stored, member, attentionState, true, "replace", activePrompt);
+    if (decision.action === "block" && poolMatch && decision.code === "member-stalled" && this.host.readPool.failMemberStep(stored, member.memberId, decision.message)) { this.host.event(stored, `${member.title} stalled twice; read step ${poolMatch.step.id} was marked failed.`); this.host.save(stored); return; }
     if (decision.action === "block") { if (decision.code === "goal-deadline" && (run.goal || run.handoff)) run.stopReason = "deadline"; if (decision.code === "team-attempt-limit" && (run.goal || run.handoff)) run.stopReason = "member-limit"; return this.host.block(stored, new TeamError(409, decision.code, decision.message)); }
     if (decision.action !== "replace") { if (decision.action !== "wait") this.host.save(stored); return; }
     const task = member.role === "implementer" ? run.tasks.find(item => item.id === member.taskId && item.memberId === member.memberId) : undefined;
-    const scout = member.role === "scout" ? run.discovery?.tasks.find(item => item.id === member.taskId && item.memberId === member.memberId) : undefined;
+    const scout = member.role === "scout" ? (run.discovery?.tasks.find(item => item.id === member.taskId && item.memberId === member.memberId) ?? (member.taskId ? this.host.readPool.findScoutTask(stored, member.taskId) : undefined)) : undefined;
     const prefix = this.host.config.teams?.commandPrefix, editing = decision.editing, note = `The previous ${member.role} stalled with no activity for ${minutes} minutes before reporting. Its workspace was preserved. ${editing ? "Its partial edits are present in this working copy and have passed the host's path-scope check. Inspect them before continuing." : "Its working copy was checked unchanged; complete the same assignment."}`;
     this.host.operation(stored, "result", signal => editing ? assertMemberScope(member.cwd, member.baseCommit, task ? task.paths : run.goal?.allowedPaths, prefix, signal) : assertMemberReadOnly(member.cwd, member.baseCommit, prefix, signal), () => {
       if (run.members.some(item => item !== member && item.stalledSourceMemberId === member.memberId)) return;
@@ -191,6 +197,7 @@ export class TeamLauncher {
       next.stalledSourceMemberId = member.memberId; next.contextFeedback = [member.contextFeedback ?? member.prompt, note].filter(Boolean).join("\n\n");
       if (task) { task.memberId = next.memberId; task.status = "running"; }
       if (scout) scout.memberId = next.memberId;
+      if (poolMatch) this.host.readPool.markStarted(stored, poolMatch.request.id, poolMatch.step.id, next.memberId);
       run.members.push(next); this.host.linkReplacement(stored, next, member, "stall");
       this.host.event(stored, `${member.title} stalled with no activity for ${minutes} minutes; its workspace was preserved and a replacement continues the assignment.`);
     });
@@ -215,11 +222,12 @@ export class TeamLauncher {
       this.host.save(stored);
       return;
     }
-    this.host.memberStopped(stored, member, "limit");
+    if (this.host.memberStopped(stored, member, "limit")) { this.host.save(stored); return; }
     if (this.host.intentChecks.failed(stored, member) || this.host.verdicts.failed(stored, member)) return;
     if (member.role === "delivery" && stored.deliveryAttempt) {
       this.host.block(stored, new TeamError(409, "delivery-reconciliation-required", "The delivery provider stopped at a limit. Inspect the remote branch and PR before replacing a possibly completed publication.")); return;
     }
+    const poolMatch = member.role === "scout" ? this.host.readPool.findMemberStep(run, member.memberId) : undefined;
     const from = member.modelProfile, selected = from && run.lineup ? switchFallback(run.lineup, from.id, provider, this.host.limits.limited(this.host.currentDate()), limitFallbackEligibility(run, member.role, stored.intentCheck?.planMemberId)) : undefined;
     const fallback = selected;
     if (!from || !fallback) {
@@ -228,7 +236,7 @@ export class TeamLauncher {
     }
     const task = member.role === "implementer" ? run.tasks.find(item => item.id === member.taskId && item.memberId === member.memberId) : undefined;
     if (member.role === "implementer" && !task) throw new TeamError(409, "invalid-task", "The implementer has no current task assignment.");
-    const scout = member.role === "scout" ? run.discovery?.tasks.find(item => item.id === member.taskId && item.memberId === member.memberId) : undefined;
+    const scout = member.role === "scout" ? (run.discovery?.tasks.find(item => item.id === member.taskId && item.memberId === member.memberId) ?? (member.taskId ? this.host.readPool.findScoutTask(stored, member.taskId) : undefined)) : undefined;
     const prefix = this.host.config.teams?.commandPrefix, editing = member.role === "implementer" || member.role === "integrator";
     const note = editing ? `The previous ${member.role} stopped at a ${name} ${kind}. Its partial edits are present in this working copy and have passed the host's path-scope check. Inspect them before continuing.`
       : `The previous ${member.role} stopped at a ${name} ${kind} before reporting. Its working copy was checked unchanged; complete the same assignment.`;
@@ -242,6 +250,7 @@ export class TeamLauncher {
         task.memberId = next.memberId; task.status = "running";
       }
       if (scout) scout.memberId = next.memberId;
+      if (poolMatch) this.host.readPool.markStarted(stored, poolMatch.request.id, poolMatch.step.id, next.memberId);
       if (member.role === "permission-coordinator") {
         const decision = run.permissionDecisions?.find(item => item.coordinatorMemberId === member.memberId);
         if (decision && decision.status === "reviewing") decision.coordinatorMemberId = next.memberId;
@@ -254,11 +263,11 @@ export class TeamLauncher {
       this.host.event(stored, `${from.label} hit a ${name} ${kind}${resets ? ` (resets ${resets})` : ""}; ${task?.title ?? member.title} continues on ${fallback.label}${editing ? " with partial work preserved" : ""}.`);
     });
   }
-  prepareMember(stored: Stored, role: TeamMember["role"], task?: TeamTask | TeamScout, feedback?: string, onPrepared?: (member: TeamMember) => void, prebuilt?: { prompt: string; promptSections?: TeamPromptSection[]; profile: TeamModelProfile }, onFailed?: () => void) {
+  prepareMember(stored: Stored, role: TeamMember["role"], task?: TeamTask | TeamScout, feedback?: string, onPrepared?: (member: TeamMember) => void, prebuilt?: { prompt: string; promptSections?: TeamPromptSection[]; profile: TeamModelProfile }, onFailed?: () => void, pinnedProfile?: TeamModelProfile) {
     if (this.host.publicationGate(stored, role)) return;
     const run = stored.run, routed = task && run.routing && this.host.router && (role === "implementer" || role === "scout") ? this.routerInput(run) : undefined;
     const start = routed && role === "implementer" ? { ...routed, run, task: task as TeamTask } : undefined, scout = routed && role === "scout" ? { run, scout: task as TeamScout, limited: routed.limited, featureMap: routed.featureMap } : undefined;
-    const member = this.newMember(run, role, "", run.headCommit!, task?.id, prebuilt, prebuilt?.profile ?? (start && autoPinned(run) ? this.host.router!.applyStart(start) : scout ? this.host.router!.routeScout(scout) : undefined), stored.intentCheck?.planMemberId); const promptDraft = takeMemberPromptStore(stored, member);
+    const member = this.newMember(run, role, "", run.headCommit!, task?.id, prebuilt, prebuilt?.profile ?? pinnedProfile ?? (start && autoPinned(run) ? this.host.router!.applyStart(start) : scout ? this.host.router!.routeScout(scout) : undefined), stored.intentCheck?.planMemberId); const promptDraft = takeMemberPromptStore(stored, member);
     if (role === "project-manager" && run.goal?.record) member.goalCriteriaPlan = { objectiveVersion: run.goal.record.version };
     if (start) this.host.router!.recordStart(start);
     const continuationHead = role === "project-manager" && stored.continuationHead?.revision === run.revision
@@ -307,6 +316,7 @@ export class TeamLauncher {
       member.cwd = cwd; run.members.push(member); commitMemberPromptStore(stored, promptDraft, member);
       if (task) { task.status = "running"; task.memberId = member.memberId; }
       onPrepared?.(member);
+      if (role === "implementer" && task) this.host.searchRuntime.admitTaskSearch(stored, member, task as TeamTask);
       this.host.event(stored, `${member.title} queued in an isolated working copy.`);
     });
   }

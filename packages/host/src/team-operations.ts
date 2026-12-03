@@ -8,6 +8,7 @@ import type { CommandFence } from "./team-command-fence.js";
 import { automaticRecoveryLimit, commitId, deliveredAtRevision, livePermissionRecoveryStatuses, timestamp, type TeamKernel } from "./team-kernel.js";
 import { genericOperationFailureReason, recoverableOperationFailure, recoverableUnattributedResult } from "./team-recovery.js";
 import type { TeamReplay } from "./team-replay.js";
+import type { TeamSearchRuntime } from "./team-search-runtime.js";
 import type { PendingOperation, Stored, TeamServiceOptions } from "./teams.js";
 
 const WITNESS_SAVE_MS = 200;
@@ -25,6 +26,7 @@ export type OperationsHost = Pick<TeamKernel, "commands" | "closed" | "save" | "
   readonly fence: Pick<CommandFence, "watch">;
   readonly replays: Pick<TeamReplay, "blocked">;
   readonly linear: Pick<LinearService, "updateTeam"> | undefined;
+  readonly searchRuntime: Pick<TeamSearchRuntime, "onHalt">;
   canResume(stored: Stored): boolean;
   queueAutomaticDeliveryRecovery(stored: Stored, member: TeamMember, reason: string): boolean;
   invalidatePermissionDecisions(stored: Stored, reason: string, fenceAgent?: boolean): Promise<boolean>;
@@ -239,6 +241,7 @@ export class TeamOperations {
     this.host.commands.get(stored.run.id)?.abort();
     void this.host.invalidatePermissionDecisions(stored, "The team became blocked before the permission request could be answered.").catch(error => console.warn("Team permission invalidation failed while blocking the run.", error));
     if (!["paused", "cancelled"].includes(stored.run.status)) { stored.run.status = "blocked"; stored.halt = "block"; }
+    if (run.searches?.length) this.host.searchRuntime.onHalt(stored, "block");
     if (run.deliveryRecovery && run.deliveryRecovery.status !== "complete") {
       run.deliveryRecovery.status = "exhausted";
       if (run.recovery) run.recovery.status = "exhausted";

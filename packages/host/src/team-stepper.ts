@@ -23,6 +23,8 @@ import { holdsWorkerSlot, type LimitSwitch, type TeamLauncher } from "./team-lau
 import type { TeamIntent } from "./team-intent.js";
 import type { TeamReplay } from "./team-replay.js";
 import type { TeamVerdicts } from "./team-verdicts.js";
+import { readStepToScout, type TeamReadPool } from "./team-read-pool.js";
+import type { TeamSearchRuntime } from "./team-search-runtime.js";
 import { memberStateReasons, type Stored } from "./teams.js";
 
 export type StepperHost = Pick<TeamKernel, "records" | "manager" | "config" | "closed" | "save" | "event" | "assertRunPath" | "assertBudget" | "block"> & {
@@ -32,6 +34,8 @@ export type StepperHost = Pick<TeamKernel, "records" | "manager" | "config" | "c
   readonly replays: Pick<TeamReplay, "judgeStep" | "step" | "end">;
   readonly intentChecks: Pick<TeamIntent, "failed" | "step">;
   readonly verdicts: Pick<TeamVerdicts, "recover" | "failed" | "step" | "reviewed">;
+  readonly readPool: TeamReadPool;
+  readonly searchRuntime: Pick<TeamSearchRuntime, "onTick">;
   readonly reviewFeedback: Pick<TeamReviewFeedback, "ensureLegacyPullRequestBranch">;
   readonly stopBackoff: Pick<StopRefusalBackoff, "clear" | "isActive">;
   readonly agentSwitched: Set<string>;
@@ -41,7 +45,7 @@ export type StepperHost = Pick<TeamKernel, "records" | "manager" | "config" | "c
   hasLaunch(member: TeamMember): boolean;
   stopped(member: TeamMember): Promise<WorkerState | undefined>;
   readMemberJournal(stored: Stored, member: TeamMember, exited?: boolean, singlePage?: boolean): ReturnType<TeamLauncher["readMemberJournal"]>;
-  memberStopped(stored: Stored, member: TeamMember, reason: MemberStopReason, detail?: MemberStopDetail): void;
+  memberStopped(stored: Stored, member: TeamMember, reason: MemberStopReason, detail?: MemberStopDetail): boolean;
   startAutomaticRecovery(stored: Stored, trackingReady: boolean): Promise<boolean>;
   promptHolder(run: TeamRun, sessionId: string, promptId?: number): "agent" | "coordinator" | "user";
   launch(stored: Stored, member: TeamMember): Promise<void>;
@@ -231,6 +235,7 @@ export class TeamStepper {
         if (run.reason !== reason) { run.reason = reason; this.host.save(stored); }
       }
       if (stored.pending) return;
+      if (run.searches?.length) this.host.searchRuntime.onTick(stored);
       this.host.assertRunPath(stored, run.workspace);
       for (const member of run.members.filter(item => item.revision === run.revision && activeMember(item))) {
         if (member.status === "queued") {
@@ -317,7 +322,8 @@ export class TeamStepper {
                 this.host.event(stored, "The permission coordinator exited without a decision; the provider request remains with the user."); this.host.save(stored); continue;
               }
               member.status = "stopped";
-              this.host.memberStopped(stored, member, "no-report");
+              if (this.host.memberStopped(stored, member, "no-report")) { this.host.save(stored); continue; }
+              if (member.role === "scout" && this.host.readPool.failMemberStep(stored, member.memberId, "Scout exited without a report.")) { this.host.event(stored, `${member.title} exited without a report; its read step was marked failed.`); this.host.save(stored); continue; }
               if (this.host.intentChecks.failed(stored, member) || this.host.verdicts.failed(stored, member)) return;
               this.host.block(stored, new TeamError(409, "missing-agent-report", "An agent exited without a valid structured report. Its task is unresolved."), member); return;
             }
@@ -388,6 +394,11 @@ export class TeamStepper {
           this.host.save(stored); return;
         }
       }
+      const readyRead = this.host.readPool.nextReadySteps(stored)[0];
+      if (readyRead && run.members.filter(member => holdsWorkerSlot(member, run.revision)).length < run.parallelism) {
+        this.host.prepareMember(stored, "scout", readStepToScout(readyRead), undefined, member => this.host.readPool.markStarted(stored, readyRead.requestId, readyRead.step.id, member.memberId));
+        return;
+      }
       if (run.members.some(member => member.revision === run.revision && activeMember(member) && member.role !== "implementer" && member.role !== "permission-coordinator")) return;
       if (run.members.some(member => member.revision === run.revision && member.status === "waiting" && member.role !== "implementer" && member.role !== "permission-coordinator")) { run.status = "needs-input"; this.host.save(stored); return; }
       const reconciledBaseline = run.deliveryRecovery?.status === "replanning" && run.deliveryRecovery.revision === run.revision &&
@@ -395,7 +406,7 @@ export class TeamStepper {
       if (!run.tasks.length && !reconciledBaseline) {
         if (this.host.intentChecks.step(stored) || this.host.verdicts.step(stored) || this.host.replays.judgeStep(stored)) return;
         if (run.members.some(member => member.revision === run.revision && member.role === "project-manager" && member.status === "waiting")) { run.status = "needs-input"; this.host.save(stored); return; }
-        this.host.prepareMember(stored, "project-manager"); return;
+        this.host.prepareMember(stored, "project-manager", undefined, this.host.readPool.formatFindingsFeedback(stored)); return;
       }
       const pendingTasks = run.tasks.filter(task => task.status === "pending");
       const activeCount = run.members.filter(member => member.revision === run.revision && activeMember(member) && member.role !== "permission-coordinator").length;

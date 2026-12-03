@@ -72,7 +72,6 @@ function validateOptions(options: SyncServiceOptions): SyncServiceOptions {
   return { ...options, origin: origin.origin, root, storeDir, stateFile, sharedPoolDirectory };
 }
 
-const OPTIONAL_SYNC_STRING_KEYS = ["publisherId", "lastCommitAt", "lastManifest", "problem", "bootId", "processStart"] as const;
 export const syncServiceRunning = (state: SyncState) => runningService(state.pid);
 export function readSyncState(stateFile: string): SyncState | undefined {
   let raw: string;
@@ -82,16 +81,34 @@ export function readSyncState(stateFile: string): SyncState | undefined {
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error("Invalid sync service state");
   }
-  const s = parsed as Record<string, unknown>;
-  if (typeof s.pid !== "number" || !Number.isInteger(s.pid) ||
-      typeof s.projectId !== "string" || typeof s.root !== "string" ||
-      typeof s.origin !== "string" || typeof s.startedAt !== "string" ||
-      (s.skipped !== undefined && (typeof s.skipped !== "number" || !Number.isInteger(s.skipped) || s.skipped < 0)) ||
-      (s.poolLeases !== undefined && s.poolLeases !== true) ||
-      OPTIONAL_SYNC_STRING_KEYS.some(key => s[key] !== undefined && typeof s[key] !== "string")) {
+  const {
+    pid, projectId, root, origin, startedAt,
+    publisherId, lastCommitAt, lastManifest, problem, skipped, poolLeases, bootId, processStart,
+  } = parsed as Record<string, unknown>;
+  if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0 ||
+      typeof projectId !== "string" || typeof root !== "string" || typeof origin !== "string" ||
+      typeof startedAt !== "string" || !Number.isFinite(Date.parse(startedAt)) ||
+      (publisherId !== undefined && typeof publisherId !== "string") ||
+      (lastCommitAt !== undefined && (typeof lastCommitAt !== "string" || !Number.isFinite(Date.parse(lastCommitAt)))) ||
+      (lastManifest !== undefined && typeof lastManifest !== "string") ||
+      (problem !== undefined && typeof problem !== "string") ||
+      (skipped !== undefined && (typeof skipped !== "number" || !Number.isSafeInteger(skipped) || skipped < 0)) ||
+      (poolLeases !== undefined && poolLeases !== true) ||
+      (bootId !== undefined && typeof bootId !== "string") ||
+      (processStart !== undefined && typeof processStart !== "string")) {
     throw new Error("Invalid sync service state");
   }
-  return parsed as SyncState;
+  return {
+    pid, projectId, root, origin, startedAt,
+    ...(publisherId === undefined ? {} : { publisherId }),
+    ...(lastCommitAt === undefined ? {} : { lastCommitAt }),
+    ...(lastManifest === undefined ? {} : { lastManifest }),
+    ...(problem === undefined ? {} : { problem }),
+    ...(skipped === undefined ? {} : { skipped }),
+    ...(poolLeases === undefined ? {} : { poolLeases }),
+    ...(bootId === undefined ? {} : { bootId }),
+    ...(processStart === undefined ? {} : { processStart }),
+  };
 }
 function publisherFile(stateFile: string) { return `${stateFile}.publisher`; }
 function readPublisherId(stateFile: string, previous?: SyncState) {
@@ -120,7 +137,7 @@ function writeAtomicFile(file: string, content: string): void {
     renameSync(temporary, file);
   } catch (error) {
     if (fd !== undefined) try { closeSync(fd); } catch {}
-    rmSync(temporary, { force: true });
+    try { rmSync(temporary, { force: true }); } catch {}
     throw error;
   }
   const dir = openSync(dirname(file), "r");

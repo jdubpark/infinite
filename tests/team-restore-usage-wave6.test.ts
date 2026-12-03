@@ -6,11 +6,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { UsageConfig } from "../packages/host/src/config.js";
 import { TeamSaveTracker } from "../packages/host/src/team-activity.js";
+import { storedPromptSectionsEntry } from "../packages/host/src/team-prompt-sections.js";
 import { TeamRestore, type RestoreHost } from "../packages/host/src/team-restore.js";
 import type { TeamRun } from "../packages/host/src/team-types.js";
 import { TeamError, type Stored } from "../packages/host/src/teams.js";
 import { accountOf } from "../packages/host/src/usage.js";
 import { writeSealed } from "../packages/host/src/vault.js";
+import { mixedLineup } from "./team-fixture.js";
 
 function validRun(id: string): TeamRun {
   const at = "2026-10-18T10:00:00.000Z";
@@ -45,6 +47,14 @@ function validStored(id: string): Stored {
     fingerprint: "fp",
     receipts: {},
     prepared: true,
+  };
+}
+
+function stoppedMember(run: TeamRun): TeamRun["members"][number] {
+  return {
+    runId: run.id, revision: run.revision, memberId: "m1", role: "reviewer", sessionId: "s1",
+    title: "Reviewer", status: "stopped", cwd: run.workspace, baseCommit: run.baseCommit,
+    prompt: "Review the change.", cursor: 0, stopRequestId: "stop-1",
   };
 }
 
@@ -126,6 +136,8 @@ test("TeamRestore.restore rejects malformed sealed team records with invalid-tea
   try {
     const base = validStored(id);
     const { run: _run, ...missingRun } = base;
+    const member = stoppedMember(base.run);
+    const pending = { id: "p1", kind: "result", revision: 1 };
     const malformedPayloads: unknown[] = [
       null,
       [],
@@ -135,9 +147,27 @@ test("TeamRestore.restore rejects malformed sealed team records with invalid-tea
       { ...base, run: { ...base.run, members: {} } },
       { ...base, run: { ...base.run, members: [null] } },
       { ...base, run: { ...base.run, members: [{ memberId: "m1" }] } },
+      ...["unknown", "__proto__"].map(role => ({ ...base, run: { ...base.run, members: [{ ...member, role }] } })),
+      ...[-1, 1.5, Number.MAX_SAFE_INTEGER + 1].map(revision => ({ ...base, run: { ...base.run, revision } })),
       { ...base, run: { ...base.run, checks: "bad" } },
       { ...base, run: { ...base.run, checks: [null] } },
       { ...base, run: { ...base.run, tasks: [null] } },
+      ...[{ limitSwitches: "bad" }, { limitSwitches: [null] }, { ownerRating: 1 }, { escalation: [] }]
+        .map(fields => ({ ...base, run: { ...base.run, tasks: [{ id: "t1", ...fields }] } })),
+      ...["publication", "discovery", "deliveryReceipt", "pullRequest", "changes", "assessment", "blackboard", "linear"]
+        .map(field => ({ ...base, run: { ...base.run, [field]: "bad" } })),
+      { ...base, run: { ...base.run, publication: { failure: "bad" } } },
+      { ...base, run: { ...base.run, publication: { failure: { at: {} } } } },
+      { ...base, run: { ...base.run, recovery: {} } },
+      { ...base, run: { ...base.run, recovery: { source: { reason: "interrupted", at: {} } } } },
+      { ...base, run: { ...base.run, tasks: [{ id: "t1", limitSwitches: [{ at: [] }] }] } },
+      ...["memberPromptSections", "unfencedAnswers", "census", "verificationRecovery"].map(field => ({ ...base, [field]: "bad" })),
+      { ...base, unfencedAnswers: ["answer", 1] },
+      { ...base, pending: null },
+      ...[
+        { id: "" }, { kind: "bad" }, { kind: "__proto__" }, { revision: -1 }, { revision: 1.5 }, { revision: Number.MAX_SAFE_INTEGER + 1 },
+        { source: [] }, { source: {} }, { failure: null }, { failure: { at: "now" } }, { failure: { reason: "stopped" } },
+      ].map(fields => ({ ...base, pending: { ...pending, ...fields } })),
       { ...base, receipts: [] },
       { ...base, receipts: null },
       { ...base, receipts: "bad" },
@@ -152,6 +182,7 @@ test("TeamRestore.restore rejects malformed sealed team records with invalid-tea
       assert.throws(
         () => restore.restore(),
         (error: unknown) => error instanceof TeamError && error.code === "invalid-team-record",
+        JSON.stringify(payload),
       );
       assert.equal(records.size, 0);
     }
@@ -164,6 +195,54 @@ test("TeamRestore.restore rejects malformed sealed team records with invalid-tea
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("TeamRestore.restore strips unknown Stored keys and reserved run keys while preserving persisted state", t => {
+  const dir = mkdtempSync(join(tmpdir(), "inf-wave6-fields-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const id = randomUUID(), key = randomBytes(32);
+  const run = validRun(id);
+  run.status = "paused";
+  run.revision = 0;
+  run.intentCheck = "on";
+  run.register = "on";
+  const member = stoppedMember(run);
+  run.members.push(member);
+  const { workspace, revision, baseCommit: head, createdAt: at } = run;
+  const { memberId, sessionId, prompt } = member;
+  run.recovery = { attempts: 1, status: "complete", source: { code: "agent-blocked", memberId, revision, reason: "interrupted", at } };
+  const witness = { boot: "fixture", processes: [], sessions: [], groups: [] };
+  const stored = {
+    run, prepared: true, fingerprint: "fp", receipts: { request: "accepted" }, root: workspace, anchor: head,
+    goalPlanCorrectionRevision: revision, deliveryReviewLineage: { headCommit: head, families: [], unknown: false },
+    deliveryReviewApproval: { reviewerMemberId: memberId, revision, round: 0, headCommit: head },
+    retention: { status: run.status, statusAt: at, integratedAt: {}, removalErrors: {} },
+    census: { pendingId: "p1", at, state: "ended" }, leftover: { since: at, witness },
+    outbox: [], ledgerStatus: run.status, permissionTaskEnded: true, ledgerBlockSource: memberId, ledgerGap: { dropped: 1, firstAt: at },
+    pending: { id: "p1", kind: "check", revision, witness, failure: { reason: "interrupted", at },
+      source: { memberId, role: member.role, cwd: workspace, baseCommit: head, headCommit: head, workspace: "integration" } },
+    verificationRecovery: { pendingId: "p1", pendingKind: "check", revision, headCommit: head, failure: "verification-changed-files" },
+    halt: "pause", ownerHalt: { reason: "paused" }, unfencedAnswers: ["answer"], answersMarked: true,
+    deliveryAttempt: { memberId, revision, headCommit: head }, continuationHead: { revision, headCommit: head },
+    checkHead: head, checkObservations: [], source: { path: workspace, head },
+    handoffPolicy: { sourceSessionId: sessionId, projectId: run.projectId, path: workspace, userRequest: run.objective,
+      lineup: mixedLineup, project: { establishChecks: true, checks: [] }, workspaceDir: workspace, maxMinutes: 60, maxMembers: 16, parallelism: 2 },
+    goalExtensions: { extension: { deadlineAt: at, ceilingAt: at } },
+    ratings: { rating: { fingerprint: "rating", result: { score: 4, at } } }, ledgerReplaces: { replacement: { memberId, cause: "stall" } },
+    objectiveRecord: null, objectiveNotice: "record-invalid", intentCheck: { revision, planMemberId: memberId, status: "done", failures: 0 },
+    register: { drops: { "record-unavailable": 1 } },
+    verdict: { verdictId: "v1", revision, head, kind: "reviewed", status: "done", failures: 0, receiptsFrom: at },
+    reviewIntake: { intents: [], handled: [], accepted: 0 },
+    memberPromptSections: { [memberId]: storedPromptSectionsEntry(prompt, [{ kind: "text", text: prompt }]) },
+  } satisfies Required<Stored>;
+  const reserved = { ["__proto__"]: {}, constructor: "untrusted", prototype: "untrusted" };
+  writeSealed(join(dir, `${id}.sealed`), key, `team:${id}`, {
+    ...stored, ...reserved, extraTopLevel: "dropped", run: { ...run, ...reserved },
+    memberPromptSections: { ...stored.memberPromptSections, removedMember: null },
+  });
+  const { host, records } = createHost(dir, key);
+  new TeamRestore(host).restore();
+  assert.deepEqual(records.get(id), stored);
 });
 
 test("TeamRestore.sealedRun warns on malformed payloads, stays quiet on ENOENT, and returns valid runs", () => {

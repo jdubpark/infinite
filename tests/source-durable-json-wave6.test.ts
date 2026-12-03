@@ -1,12 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { ProjectSourceService } from "../packages/host/src/project-source.js";
-import { beginSourceUploadAttempt } from "../packages/host/src/source-upload-receipt.js";
+import { beginSourceUploadAttempt, UNCERTAIN_UPLOAD_ERROR } from "../packages/host/src/source-upload-receipt.js";
+import { startSyncService } from "../packages/host/src/sync-service.js";
 import type { Config } from "../packages/host/src/types.js";
 
 const require = createRequire(import.meta.url);
@@ -87,7 +88,7 @@ test("ProjectSourceService.status rejects non-object and truncated status.json p
     mkdirSync(dirname(statusFile), { recursive: true });
     for (const payload of ["null", "[1,2]", "42"]) {
       writeFileSync(statusFile, payload, "utf8");
-      assert.throws(() => service.status("example"), /Invalid project source status/);
+      assert.throws(() => service.status("example"), /Invalid project source status/, payload);
     }
     writeFileSync(statusFile, '{"mode":"github"', "utf8");
     assert.throws(() => service.status("example"), SyntaxError);
@@ -110,8 +111,15 @@ test("ProjectSourceService.status rejects non-object and truncated status.json p
       { appliedHead: 42 },
       { mirrorHead: [] },
       { fetchFailures: -1 },
+      { fetchFailures: Number.MAX_SAFE_INTEGER + 1 },
+      { fetchStamp: "not-a-date" },
+      { mirrorHeadSince: "not-a-date" },
+      { fetchedAt: "not-a-date" },
+      { appliedAt: "not-a-date" },
+      { attemptedAt: "not-a-date" },
       { pending: { reason: "unknown", since: "2026-12-01T00:00:00.000Z" } },
       { pending: { reason: "fetch-failed" } },
+      { pending: { reason: "fetch-failed", since: "bad" } },
     ]) {
       writeFileSync(statusFile, JSON.stringify({
         mode: "github",
@@ -119,8 +127,33 @@ test("ProjectSourceService.status rejects non-object and truncated status.json p
         baseBranch: "main",
         ...badField,
       }), "utf8");
-      assert.throws(() => service.status("example"), /Invalid project source status/);
+      assert.throws(() => service.status("example"), /Invalid project source status/, JSON.stringify(badField));
     }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("ProjectSourceService.status returns only supported fields from saved status", () => {
+  const { root, service, statusFile } = projectSourceSetup();
+  try {
+    mkdirSync(dirname(statusFile), { recursive: true });
+    const status = {
+      mode: "github",
+      repository: "example/product",
+      baseBranch: "main",
+      fetchFailures: 0,
+      pending: { reason: "apply-failed", category: "permission", message: "Access denied", since: "2026-12-01T00:00:00.000Z" },
+      savedBranches: ["infinite/saved-20261201-abcd1234"],
+    };
+    writeFileSync(statusFile, JSON.stringify({
+      ...status,
+      extra: 123,
+      ["__proto__"]: { extra: 123 },
+      pending: { ...status.pending, extra: 123, ["__proto__"]: { extra: 123 } },
+    }), "utf8");
+
+    assert.deepEqual(service.status("example"), status);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -252,6 +285,36 @@ test("source-upload-receipt rejects non-object and truncated JSON receipts files
   }
 });
 
+test("source-upload-receipt preserves corrupt entries and refuses to retry them", async () => {
+  const root = mkdtempSync(join(tmpdir(), "inf-receipt-wave6-"));
+  const receiptsPath = join(root, "receipts.json");
+  const params = receiptAttemptParams(receiptsPath);
+  const preparing = { state: "pending", phase: "preparing" };
+  try {
+    for (const receipt of [null, 0, false, "", [], preparing, { ...preparing, publisherId: "not-a-uuid" }]) {
+      const payload = JSON.stringify({ [params.uploadKey]: receipt });
+      writeFileSync(receiptsPath, payload, "utf8");
+      await assert.rejects(() => beginSourceUploadAttempt(params), { message: UNCERTAIN_UPLOAD_ERROR }, payload);
+      assert.equal(readFileSync(receiptsPath, "utf8"), payload);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("source-upload-receipt rejects unsafe upload keys before creating state", async () => {
+  const root = mkdtempSync(join(tmpdir(), "inf-receipt-wave6-"));
+  const params = receiptAttemptParams(join(root, "receipts.json"));
+  try {
+    for (const uploadKey of ["__proto__", "constructor", "prototype", ""]) {
+      await assert.rejects(() => beginSourceUploadAttempt({ ...params, uploadKey }), { message: UNCERTAIN_UPLOAD_ERROR });
+      assert.deepEqual(readdirSync(root), []);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("source-upload-receipt writeJson loops on short writeSync returns, fsyncs file and parent dir, sets 0o600, and leaves no temp files", async () => {
   const root = mkdtempSync(join(tmpdir(), "inf-receipt-wave6-"));
   const receiptsPath = join(root, "receipts.json");
@@ -375,6 +438,42 @@ test("source-upload-receipt writeJson cleans up temp files when renameSync throw
     assert.equal(renameCalls, 1);
     assert.equal(existsSync(receiptsPath), false);
     assert.equal(readdirSync(dirname(receiptsPath)).some(name => name.endsWith(".tmp")), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("sync startup reports the publisher rename failure when temporary file cleanup also fails", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "inf-sync-atomic-wave6-")));
+  const projectRoot = join(root, "project");
+  const stateFile = join(root, "sync", "state.json");
+  const publisherFile = `${stateFile}.publisher`;
+  const renameError = Object.assign(new Error("Permission denied"), { code: "EACCES" });
+  const cleanupError = Object.assign(new Error("Operation not permitted"), { code: "EPERM" });
+  let cleanupAttempted = false;
+  try {
+    mkdirSync(projectRoot);
+    await assert.rejects(
+      () => withPatchedFs({
+        renameSync: original => (...args) => {
+          if (args[1] === publisherFile) throw renameError;
+          return original(...args);
+        },
+        rmSync: original => (...args) => {
+          if (isTempTargetPath(publisherFile, args[0])) {
+            cleanupAttempted = true;
+            throw cleanupError;
+          }
+          return original(...args);
+        },
+      }, () => startSyncService({
+        origin: "http://localhost", token: "x".repeat(40), projectId: "example", root: projectRoot,
+        stateFile, storeDir: join(root, "store"),
+      })),
+      error => error === renameError,
+    );
+    assert.equal(cleanupAttempted, true);
+    assert.equal(existsSync(publisherFile), false);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

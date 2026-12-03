@@ -232,18 +232,38 @@ test("readSyncState validates state shape and handles missing files", () => {
       JSON.stringify({ pid: 1.5 }),
       "{}",
       JSON.stringify({ pid: 4242 }),
+      JSON.stringify({ ...valid, pid: 0 }),
+      JSON.stringify({ ...valid, pid: -5 }),
+      JSON.stringify({ ...valid, pid: Number.MAX_SAFE_INTEGER + 1 }),
       JSON.stringify({ ...valid, root: 123 }),
       JSON.stringify({ ...valid, skipped: -1 }),
+      JSON.stringify({ ...valid, skipped: Number.MAX_SAFE_INTEGER + 1 }),
       JSON.stringify({ ...valid, problem: 99 }),
+      JSON.stringify({ ...valid, startedAt: "not-a-date" }),
+      JSON.stringify({ ...valid, lastCommitAt: "bad" }),
     ]) {
       const file = join(dir, "state.json");
       writeFileSync(file, bad, "utf8");
-      assert.throws(() => readSyncState(file), /Invalid sync service state/);
+      assert.throws(() => readSyncState(file), /Invalid sync service state/, bad);
     }
 
     const validFile = join(dir, "valid.json");
     writeFileSync(validFile, JSON.stringify(valid), "utf8");
     assert.deepEqual(readSyncState(validFile), valid);
+
+    const withOptionals = {
+      ...valid,
+      publisherId: "00000000-0000-4000-8000-000000000001",
+      lastCommitAt: "2026-01-01T00:00:01.000Z",
+      lastManifest: "a".repeat(64),
+      problem: "Waiting to retry",
+      skipped: 0,
+      poolLeases: true,
+      bootId: "fixture-boot",
+      processStart: "1",
+    };
+    writeFileSync(validFile, JSON.stringify({ ...withOptionals, extra: "ignored", ["__proto__"]: { extra: "ignored" } }), "utf8");
+    assert.deepEqual(readSyncState(validFile), withOptionals);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { unsealWith, writeSealed } from "./vault.js";
 import type { TeamMember, TeamPermissionDecision, TeamPermissionRecoveryOutcome, TeamPermissionRecoveryRequest, TeamPermissionRecoveryStep, TeamRun } from "./team-types.js";
 import { pruneMemberPromptSections } from "./team-prompts.js";
+import { TEAM_ROLE_VALUES } from "./team-role.js";
 import type { EntryIngestQueue } from "./team-entry-ingest.js";
 import type { TeamSaveTracker } from "./team-activity.js";
 import { LEGACY_READ_ONLY_ROLE_CHANGED_FILES_REASON, TeamError } from "./team-workspace.js";
@@ -24,7 +25,7 @@ function roleAcceptsReport(role: TeamMember["role"], kind: NonNullable<TeamMembe
     "permission-coordinator": ["permission-decision"], "project-manager": ["plan", "explore", "no-change"], scout: ["findings"],
     implementer: ["result", "escalate"], integrator: ["result"], reviewer: ["review"], delivery: ["delivery", "delivery-repair", "delivery-reconciliation", "pull-request"], "intent-checker": ["intent-check"], evaluator: ["verdict"], judge: ["judgement"],
   };
-  return kind === "question" || kind === "blocked" || expected[role].includes(kind);
+  return Object.hasOwn(expected, role) && (kind === "question" || kind === "blocked" || expected[role].includes(kind));
 }
 export const verificationRecoveryReason = "A read-only verification command changed its workspace. Inspect the check evidence before resuming from the recorded integration commit.";
 function obsoletePermissionResult(stored: Stored, pending: PendingOperation) {
@@ -65,24 +66,60 @@ export type RestoreHost = Pick<TeamKernel, "records" | "save" | "event"> & {
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
+function isRecordWithTimestamps(value: unknown, ...fields: string[]): value is Record<string, unknown> {
+  return isRecord(value) && fields.every(field => value[field] === undefined || typeof value[field] === "string");
+}
+function isOptionalRecordWithTimestamp(value: unknown, field: string): boolean {
+  return value === undefined || isRecordWithTimestamps(value, field);
+}
 function parseRetiredRunIds(raw: unknown): string[] {
   if (!Array.isArray(raw) || raw.some(id => typeof id !== "string" || !/^[a-f0-9-]{36}$/i.test(id)))
     throw new TeamError(409, "invalid-team-retired", "The team deletion history cannot be authenticated.");
   return raw;
 }
 function isValidMember(value: unknown): boolean {
-  return isRecord(value)
+  return isRecordWithTimestamps(value, "startedAt", "lastActivityAt", "reportedAt", "exitConfirmedAt", "stalledAt")
     && typeof value.memberId === "string"
     && typeof value.role === "string"
+    && (TEAM_ROLE_VALUES as readonly string[]).includes(value.role)
     && typeof value.status === "string"
     && typeof value.prompt === "string";
 }
 function isValidCheck(value: unknown): boolean {
-  return isRecord(value) && typeof value.status === "string";
+  return isRecordWithTimestamps(value, "startedAt", "finishedAt") && typeof value.status === "string";
 }
 function isOptionalRecordArray(value: unknown, check: (item: unknown) => boolean = isRecord): boolean {
   return value === undefined || (Array.isArray(value) && value.every(check));
 }
+function isOptionalRecord(value: unknown): boolean {
+  return value === undefined || isRecord(value);
+}
+function isValidTask(value: unknown): boolean {
+  return isRecord(value) && isOptionalRecordArray(value.limitSwitches, item => isRecordWithTimestamps(item, "at"))
+    && isOptionalRecordWithTimestamp(value.ownerRating, "at") && isOptionalRecordWithTimestamp(value.escalation, "at");
+}
+function isValidRevision(value: unknown): boolean {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+const pendingKinds = { prepare: true, member: true, result: true, check: true } satisfies Record<PendingOperation["kind"], true>;
+function isValidPending(value: unknown): boolean {
+  return isRecord(value)
+    && typeof value.id === "string" && value.id.length > 0
+    && typeof value.kind === "string" && Object.hasOwn(pendingKinds, value.kind)
+    && isValidRevision(value.revision)
+    && (value.source === undefined || (isRecord(value.source) && typeof value.source.memberId === "string"))
+    && (value.failure === undefined || (isRecord(value.failure) && typeof value.failure.reason === "string" && typeof value.failure.at === "string"));
+}
+const storedFields = {
+  fingerprint: true, receipts: true, prepared: true, root: true, anchor: true, goalPlanCorrectionRevision: true,
+  deliveryReviewLineage: true, deliveryReviewApproval: true, retention: true, census: true, leftover: true,
+  outbox: true, ledgerStatus: true, permissionTaskEnded: true, ledgerBlockSource: true, ledgerGap: true,
+  pending: true, verificationRecovery: true, halt: true, ownerHalt: true, unfencedAnswers: true, answersMarked: true,
+  deliveryAttempt: true, continuationHead: true, checkHead: true, checkObservations: true, source: true,
+  handoffPolicy: true, goalExtensions: true, ratings: true, ledgerReplaces: true, objectiveRecord: true,
+  objectiveNotice: true, intentCheck: true, register: true, verdict: true, reviewIntake: true, memberPromptSections: true,
+} satisfies Record<Exclude<keyof Stored, "run">, true>;
+
 function parseStoredTeam(expectedId: string): (raw: unknown) => Stored {
   return (raw: unknown): Stored => {
     if (!isRecord(raw) || !isRecord(raw.run) || !isRecord(raw.receipts)) {
@@ -97,24 +134,36 @@ function parseStoredTeam(expectedId: string): (raw: unknown) => Stored {
       || typeof run.status !== "string"
       || typeof run.createdAt !== "string"
       || typeof run.updatedAt !== "string"
-      || typeof run.revision !== "number"
-      || !Number.isInteger(run.revision)
+      || !isRecordWithTimestamps(run, "lastActivityAt", "permissionsRevokedAt", "routingRevokedAt", "workspaceRemovedAt")
+      || !isValidRevision(run.revision)
       || !Array.isArray(run.members) || !run.members.every(isValidMember)
       || !Array.isArray(run.checks) || !run.checks.every(isValidCheck)
-      || !Array.isArray(run.tasks) || !run.tasks.every(isRecord)
-      || !Array.isArray(run.events) || !run.events.every(isRecord)
-      || !Array.isArray(run.decisions) || !run.decisions.every(isRecord)
-      || !Array.isArray(run.steering) || !run.steering.every(isRecord)
+      || !Array.isArray(run.tasks) || !run.tasks.every(isValidTask)
+      || !Array.isArray(run.events) || !run.events.every(item => isRecordWithTimestamps(item, "at"))
+      || !Array.isArray(run.decisions) || !run.decisions.every(item => isRecordWithTimestamps(item, "createdAt", "answeredAt"))
+      || !Array.isArray(run.steering) || !run.steering.every(item => isRecordWithTimestamps(item, "at"))
       || !isOptionalRecordArray(run.permissionDecisions, d => isRecord(d) && typeof d.id === "string" && typeof d.status === "string")
       || !(run.permissionRecovery === undefined || (isRecord(run.permissionRecovery) && Array.isArray(run.permissionRecovery.requests) && run.permissionRecovery.requests.every(r => isRecord(r) && typeof r.id === "string" && typeof r.status === "string")))
-      || !isOptionalRecordArray(run.reviewFeedback)
-      || !isOptionalRecordArray(run.continuations)
-      || !(raw.pending === undefined || (isRecord(raw.pending) && typeof raw.pending.kind === "string" && typeof raw.pending.revision === "number"))
+      || !isOptionalRecordArray(run.reviewFeedback, item => isRecordWithTimestamps(item, "receivedAt"))
+      || !isOptionalRecordArray(run.continuations, item => isRecordWithTimestamps(item, "at"))
+      || !isOptionalRecordWithTimestamp(run.discovery, "completedAt")
+      || !isOptionalRecordWithTimestamp(run.deliveryReceipt, "reportedAt")
+      || !isOptionalRecordWithTimestamp(run.pullRequest, "reportedAt")
+      || !isOptionalRecordWithTimestamp(run.changes, "recordedAt")
+      || !isOptionalRecordWithTimestamp(run.assessment, "at")
+      || !isOptionalRecord(run.blackboard) || !isOptionalRecord(run.linear)
+      || (run.publication !== undefined && !(isRecordWithTimestamps(run.publication, "publishedAt") && isOptionalRecordWithTimestamp(run.publication.failure, "at")))
+      || (run.recovery !== undefined && !(isRecord(run.recovery) && isRecordWithTimestamps(run.recovery.source, "at") && typeof run.recovery.source.reason === "string"))
+      || (raw.pending !== undefined && !isValidPending(raw.pending))
+      || ![raw.census, raw.verificationRecovery, raw.memberPromptSections].every(isOptionalRecord)
+      || (raw.unfencedAnswers !== undefined && !(Array.isArray(raw.unfencedAnswers) && raw.unfencedAnswers.every(id => typeof id === "string")))
       || !isOptionalRecordArray(raw.outbox)
     ) {
       throw new TeamError(409, "invalid-team-record", "A team record cannot be authenticated.");
     }
-    return raw as unknown as Stored;
+    const stored = Object.fromEntries(Object.entries(raw).filter(([key, value]) => Object.hasOwn(storedFields, key) && value !== undefined));
+    stored.run = Object.fromEntries(Object.entries(run).filter(([key]) => key !== "__proto__" && key !== "constructor" && key !== "prototype"));
+    return stored as Stored;
   };
 }
 

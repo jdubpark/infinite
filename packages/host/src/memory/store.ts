@@ -8,6 +8,21 @@ import { chmodSync, closeSync, mkdirSync, openSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { SQLInputValue } from "node:sqlite";
+import {
+  parseStoredGrantPayload,
+  parseStoredMutation,
+  parseStoredOwnerBinding,
+  parseStoredRebindContext,
+  parseStoredRecordPayload,
+  parseStoredSourcePayload,
+  parseStoredWorkspaceBinding,
+  parseVaultKeyCheck,
+  type StoredMutation,
+  type StoredOwnerBinding,
+  type StoredRecordPayload,
+  type StoredSourcePayload,
+  type StoredWorkspaceBinding,
+} from "./row-parsers.js";
 import { sealMemoryEnvelope, unsealMemoryEnvelope } from "./crypto.js";
 import {
   MEMORY_RECOVERY_GENESIS_HASH,
@@ -67,41 +82,6 @@ import type {
 
 type SqlRow = Record<string, unknown>;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-type StoredOwnerBinding = {
-  principalId: string;
-  deviceId: string;
-  workspaceId: string;
-  bindingEpoch: number;
-  grantEpoch: number;
-  capabilities: MemoryCapability[];
-  state: "active" | "revoked";
-  intentEventId: string;
-};
-type StoredWorkspaceBinding = {
-  workspaceId: string;
-  repositoryBindings: MemoryCurrentWorkspaceBinding["repositoryBindings"];
-  bindingDigest: string;
-  state: MemoryWorkspace["status"];
-  createdAt: string;
-  updatedAt: string;
-};
-type StoredRecordPayload = {
-  workspaceId: string;
-  payload: MemoryRecordPayload;
-  provenanceClass: MemoryRecord["provenanceClass"];
-  authorPrincipalId: string;
-  payloadDigest: string;
-};
-type StoredGrantPayload = { subjectId: string };
-type StoredSourcePayload = Omit<MemorySourceEnrollment, "id" | "workspaceId" | "collectionId" | "status" | "revision">;
-type StoredMutation = {
-  state: "pending" | "committed" | "failed";
-  response: MemoryMutationResult | MemoryMutationStatusResult;
-  eventId: string;
-  resourceKey: string;
-  targetCollectionId: string | null;
-  recoveryDelta?: MemoryRecoveryDelta;
-};
 type FenceSnapshot = {
   expiresAt: number;
   selector: MemoryPrincipalSelector;
@@ -424,7 +404,7 @@ export class MemoryStoreService implements MemoryStoreContract {
       const check = database.prepare("SELECT CASE WHEN typeof(value)='text' AND length(CAST(value AS BLOB))<=? THEN value ELSE NULL END AS value FROM memory_meta WHERE key='vault_key_check'")
         .get(MAX_VAULT_KEY_CHECK_BYTES) as { value: string | null } | undefined;
       if (!check || typeof check.value !== "string"
-        || this.unseal<unknown>("memory_meta", "vault_key_check", CURRENT_KEY_VERSION, check.value) !== VAULT_KEY_CHECK) throw new Error();
+        || this.unseal("memory_meta", "vault_key_check", CURRENT_KEY_VERSION, check.value, parseVaultKeyCheck) !== VAULT_KEY_CHECK) throw new Error();
     } catch {
       throw new Error("Memory vault key authentication failed; existing databases require a valid encrypted key check");
     }
@@ -501,14 +481,20 @@ export class MemoryStoreService implements MemoryStoreContract {
     );
   }
 
-  private unseal<T>(table: string, id: string, revision: number, value: string): T {
+  private unseal<T>(table: string, id: string, revision: number, value: string, parse: (raw: unknown) => T): T {
     const plain = unsealMemoryEnvelope(
       this.encryptionKey,
       CURRENT_KEY_VERSION,
       `infinite:memory:v${CURRENT_KEY_VERSION}:${table}:${id}:${revision}`,
       value,
     );
-    return JSON.parse(plain) as T;
+    let raw: unknown;
+    try {
+      raw = JSON.parse(plain);
+    } catch {
+      throw new Error("Corrupt encrypted memory row");
+    }
+    return parse(raw);
   }
 
   private digestTerms(collectionId: string, term: string): string {
@@ -606,7 +592,7 @@ export class MemoryStoreService implements MemoryStoreContract {
   private workspaceIdFromKey(workspaceKey: string): string {
     const workspace = this.one("SELECT revision,encrypted_binding FROM memory_workspaces WHERE workspace_key=?", workspaceKey);
     if (!workspace) throw memoryError("not_found", "The memory workspace is unavailable.");
-    const stored = this.unseal<StoredWorkspaceBinding>("memory_workspaces", workspaceKey, numberColumn(workspace, "revision"), textColumn(workspace, "encrypted_binding"));
+    const stored = this.unseal("memory_workspaces", workspaceKey, numberColumn(workspace, "revision"), textColumn(workspace, "encrypted_binding"), parseStoredWorkspaceBinding);
     return stored.workspaceId;
   }
 
@@ -623,7 +609,7 @@ export class MemoryStoreService implements MemoryStoreContract {
   private workspaceView(workspaceId: string, workspace: SqlRow, current: MemoryCurrentWorkspaceBinding): MemoryWorkspace {
     const key = textColumn(workspace, "workspace_key");
     const revision = numberColumn(workspace, "revision");
-    const stored = this.unseal<StoredWorkspaceBinding>("memory_workspaces", key, revision, textColumn(workspace, "encrypted_binding"));
+    const stored = this.unseal("memory_workspaces", key, revision, textColumn(workspace, "encrypted_binding"), parseStoredWorkspaceBinding);
     const bindingMatches = numberColumn(workspace, "binding_epoch") === current.bindingEpoch && stored.bindingDigest === current.bindingDigest;
     const status = textColumn(workspace, "state") === "retired" || current.state === "retired"
       ? "retired"
@@ -644,7 +630,7 @@ export class MemoryStoreService implements MemoryStoreContract {
     const binding = this.one("SELECT * FROM memory_owner_bindings WHERE workspace_key=? AND device_key=? AND state='active'", workspaceKey, this.deviceKey(principal.deviceId));
     if (!binding) return undefined;
     const epoch = numberColumn(binding, "grant_epoch");
-    return this.unseal<StoredOwnerBinding>("memory_owner_bindings", `${workspaceKey}:${textColumn(binding, "device_key")}`, epoch, textColumn(binding, "encrypted_binding"));
+    return this.unseal("memory_owner_bindings", `${workspaceKey}:${textColumn(binding, "device_key")}`, epoch, textColumn(binding, "encrypted_binding"), parseStoredOwnerBinding);
   }
 
   private requireOwnerBinding(workspaceKey: string, principal: MemoryPrincipalSnapshot, capability: MemoryCapability): StoredOwnerBinding {
@@ -802,7 +788,9 @@ export class MemoryStoreService implements MemoryStoreContract {
   }
 
   private replayMutation(rowValue: SqlRow): StoredMutation {
-    return this.unseal<StoredMutation>("memory_receipts", textColumn(rowValue, "request_id"), numberColumn(rowValue, "resulting_revision"), textColumn(rowValue, "encrypted_response"));
+    const stored = this.unseal("memory_receipts", textColumn(rowValue, "request_id"), numberColumn(rowValue, "resulting_revision"), textColumn(rowValue, "encrypted_response"), parseStoredMutation);
+    if (stored.state !== rowValue.state) throw new Error("Corrupt encrypted memory row");
+    return stored;
   }
 
   mutate(input: { actor: MemoryPrincipalSelector; workspaceId: string; request: MemoryMutation }): Promise<AuthorizedRead<MemoryMutationResult | MemoryMutationStatusResult>> {
@@ -926,7 +914,7 @@ export class MemoryStoreService implements MemoryStoreContract {
             revision = numberColumn(prior, "revision") + 1;
             grantEpoch = numberColumn(prior, "grant_epoch") + 1;
             grantObjectKey = textColumn(prior, "object_key");
-            const oldPayload = this.unseal<StoredGrantPayload>("memory_grants", grantId, revision - 1, textColumn(prior, "encrypted_payload"));
+            const oldPayload = this.unseal("memory_grants", grantId, revision - 1, textColumn(prior, "encrypted_payload"), parseStoredGrantPayload);
             this.run("UPDATE memory_grants SET capabilities=?,revision=?,grant_epoch=?,encrypted_payload=? WHERE grant_id=?",
               JSON.stringify(capabilities), revision, grantEpoch, this.seal("memory_grants", grantId, revision, oldPayload), grantId);
           } else {
@@ -956,7 +944,7 @@ export class MemoryStoreService implements MemoryStoreContract {
           const revision = currentRevision + 1;
           const grantEpoch = numberColumn(grant, "grant_epoch") + 1;
           const grantObjectKey = textColumn(grant, "object_key");
-          const payload = this.unseal<StoredGrantPayload>("memory_grants", grantId, currentRevision, textColumn(grant, "encrypted_payload"));
+          const payload = this.unseal("memory_grants", grantId, currentRevision, textColumn(grant, "encrypted_payload"), parseStoredGrantPayload);
           this.run("UPDATE memory_grants SET state='revoked',revision=?,grant_epoch=?,encrypted_payload=? WHERE grant_id=?", revision, grantEpoch,
             this.seal("memory_grants", grantId, revision, payload), grantId);
           this.run("UPDATE memory_collections SET revision=revision+1,updated_at=? WHERE collection_id=?", timestamp, collectionId);
@@ -1007,7 +995,7 @@ export class MemoryStoreService implements MemoryStoreContract {
           const oldRevision = numberColumn(source, "revision");
           const revision = oldRevision + 1;
           const sourceObjectKey = textColumn(source, "object_key");
-          const storedSource = this.unseal<StoredSourcePayload>("memory_source_enrollments", sourceId, oldRevision, textColumn(source, "encrypted_payload"));
+          const storedSource = this.unseal("memory_source_enrollments", sourceId, oldRevision, textColumn(source, "encrypted_payload"), parseStoredSourcePayload);
           const isRevoke = operation.type === "source_revoke";
           this.run("UPDATE memory_source_enrollments SET status=?,revision=?,source_epoch=source_epoch+1,encrypted_payload=?,updated_at=? WHERE source_id=?",
             isRevoke ? "revoked" : "paused", revision, this.seal("memory_source_enrollments", sourceId, revision, storedSource), timestamp, sourceId);
@@ -1035,7 +1023,7 @@ export class MemoryStoreService implements MemoryStoreContract {
           const recordKey = textColumn(target, "record_key");
           const oldPayload = target.encrypted_payload;
           if (typeof oldPayload !== "string") throw memoryError("not_found", "The memory record is unavailable.");
-          const storedRecord = this.unseal<StoredRecordPayload>("memory_records", recordId, currentRevision, oldPayload);
+          const storedRecord = this.unseal("memory_records", recordId, currentRevision, oldPayload, parseStoredRecordPayload);
           const isErase = operation.type === "record_erase";
           this.run("UPDATE memory_records SET revision=?,lifecycle=?,encrypted_payload=?,updated_at=? WHERE record_id=?",
             revision, isErase ? "erased" : "archived", this.seal("memory_records", recordId, revision, storedRecord), timestamp, recordId);
@@ -1049,7 +1037,7 @@ export class MemoryStoreService implements MemoryStoreContract {
         }
         case "workspace_review_binding": {
           this.assertExpectedRevision(request.expectedRevision, numberColumn(workspace, "revision"));
-          const currentStored = this.unseal<StoredWorkspaceBinding>("memory_workspaces", access.workspaceKey, numberColumn(workspace, "revision"), textColumn(workspace, "encrypted_binding"));
+          const currentStored = this.unseal("memory_workspaces", access.workspaceKey, numberColumn(workspace, "revision"), textColumn(workspace, "encrypted_binding"), parseStoredWorkspaceBinding);
           const retiredBindingKey = this.opaque("binding", `${input.workspaceId}:${numberColumn(workspace, "binding_epoch")}`);
           objectKey = retiredBindingKey;
           recoveryAction = "binding-retire";
@@ -1123,7 +1111,7 @@ export class MemoryStoreService implements MemoryStoreContract {
   ): void {
     if (expectedBindingEpoch !== binding.bindingEpoch) throw memoryError("stale_binding_epoch", "Workspace binding changed before the mutation.");
     const revision = numberColumn(workspace, "revision");
-    const stored = this.unseal<StoredWorkspaceBinding>("memory_workspaces", textColumn(workspace, "workspace_key"), revision, textColumn(workspace, "encrypted_binding"));
+    const stored = this.unseal("memory_workspaces", textColumn(workspace, "workspace_key"), revision, textColumn(workspace, "encrypted_binding"), parseStoredWorkspaceBinding);
     const matches = numberColumn(workspace, "binding_epoch") === binding.bindingEpoch && stored.bindingDigest === binding.bindingDigest;
     if (operation.type === "workspace_review_binding") {
       if (operation.repositoryBindingsDigest !== binding.bindingDigest || binding.state !== "active") throw memoryError("stale_binding_epoch", "The current repository binding does not match the review request.");
@@ -1146,7 +1134,7 @@ export class MemoryStoreService implements MemoryStoreContract {
     const workspaceKey = textColumn(workspace, "workspace_key");
     const oldRevision = numberColumn(workspace, "revision");
     const nextRevision = oldRevision + 1;
-    const old = this.unseal<StoredWorkspaceBinding>("memory_workspaces", workspaceKey, oldRevision, textColumn(workspace, "encrypted_binding"));
+    const old = this.unseal("memory_workspaces", workspaceKey, oldRevision, textColumn(workspace, "encrypted_binding"), parseStoredWorkspaceBinding);
     const next: StoredWorkspaceBinding = {
       workspaceId: old.workspaceId,
       repositoryBindings: structuredClone(binding.repositoryBindings),
@@ -1295,7 +1283,7 @@ export class MemoryStoreService implements MemoryStoreContract {
               const grantId = textColumn(grant, "grant_id");
               const revision = numberColumn(grant, "revision");
               const nextRevision = revision + 1;
-              const payload = this.unseal<StoredGrantPayload>("memory_grants", grantId, revision, textColumn(grant, "encrypted_payload"));
+              const payload = this.unseal("memory_grants", grantId, revision, textColumn(grant, "encrypted_payload"), parseStoredGrantPayload);
               this.run("UPDATE memory_grants SET state='revoked',revision=?,grant_epoch=grant_epoch+1,encrypted_payload=? WHERE grant_id=?",
                 nextRevision, this.seal("memory_grants", grantId, nextRevision, payload), grantId);
             }
@@ -1305,7 +1293,7 @@ export class MemoryStoreService implements MemoryStoreContract {
               const sourceId = textColumn(source, "source_id");
               const revision = numberColumn(source, "revision");
               const nextRevision = revision + 1;
-              const payload = this.unseal<StoredSourcePayload>("memory_source_enrollments", sourceId, revision, textColumn(source, "encrypted_payload"));
+              const payload = this.unseal("memory_source_enrollments", sourceId, revision, textColumn(source, "encrypted_payload"), parseStoredSourcePayload);
               this.run("UPDATE memory_source_enrollments SET status='revoked',revision=?,source_epoch=source_epoch+1,encrypted_payload=?,updated_at=? WHERE source_id=?",
                 nextRevision, this.seal("memory_source_enrollments", sourceId, nextRevision, payload), delta.timestamp, sourceId);
             }
@@ -1322,7 +1310,7 @@ export class MemoryStoreService implements MemoryStoreContract {
             if (delta.objectKey === textColumn(workspace, "object_key")) this.run("UPDATE memory_workspaces SET state='retired' WHERE workspace_key=?", delta.workspaceKey);
           } else if (delta.action === "binding-retire") {
             const revision = numberColumn(workspace, "revision");
-            const stored = this.unseal<StoredWorkspaceBinding>("memory_workspaces", delta.workspaceKey, revision, textColumn(workspace, "encrypted_binding"));
+            const stored = this.unseal("memory_workspaces", delta.workspaceKey, revision, textColumn(workspace, "encrypted_binding"), parseStoredWorkspaceBinding);
             const oldEpoch = numberColumn(workspace, "binding_epoch");
             const expectedObjectKey = this.opaque("binding", `${stored.workspaceId}:${oldEpoch}`);
             if (expectedObjectKey === delta.objectKey) {
@@ -1349,7 +1337,7 @@ export class MemoryStoreService implements MemoryStoreContract {
     for (const owner of ownerRows) {
       const deviceKey = textColumn(owner, "device_key");
       const oldEpoch = numberColumn(owner, "grant_epoch");
-      const ownerBinding = this.unseal<StoredOwnerBinding>("memory_owner_bindings", `${workspaceKey}:${deviceKey}`, oldEpoch, textColumn(owner, "encrypted_binding"));
+      const ownerBinding = this.unseal("memory_owner_bindings", `${workspaceKey}:${deviceKey}`, oldEpoch, textColumn(owner, "encrypted_binding"), parseStoredOwnerBinding);
       const next: StoredOwnerBinding = { ...ownerBinding, bindingEpoch: current.bindingEpoch, grantEpoch: oldEpoch + 1 };
       this.run("UPDATE memory_owner_bindings SET grant_epoch=?,encrypted_binding=? WHERE workspace_key=? AND device_key=?",
         next.grantEpoch, this.seal("memory_owner_bindings", `${workspaceKey}:${deviceKey}`, next.grantEpoch, next), workspaceKey, deviceKey);
@@ -1369,14 +1357,17 @@ export class MemoryStoreService implements MemoryStoreContract {
       const pending = this.one("SELECT * FROM memory_pending_witness WHERE event_id=?", eventId);
       const mutationReceipt = this.one("SELECT * FROM memory_receipts WHERE event_id=?", eventId);
       if (!pending || !mutationReceipt) throw memoryError("recovery_required", "Pending mutation receipt is unavailable.");
-      const context = this.unseal<{ operation: MemoryMutation["op"]; workspaceId: string; expectedBindingEpoch: number; resourceId: string }>(
-        "memory_pending_witness", eventId, 1, textColumn(pending, "encrypted_context"),
+      const context = this.unseal(
+        "memory_pending_witness", eventId, 1, textColumn(pending, "encrypted_context"), parseStoredRebindContext,
       );
       const workspaceId = context.workspaceId;
-      const operation = textColumn(mutationReceipt, "operation");
+      const operation = context.operation.type;
+      if (operation !== mutationReceipt.operation || this.workspaceKey(workspaceId) !== pending.workspace_key
+        || (operation === "record_erase" && this.recordKey(context.resourceId) !== pending.object_key)) {
+        throw new Error("Corrupt encrypted memory row");
+      }
       let reviewFailure: MemoryStoreError | undefined;
-      if (operation === "workspace_review_binding") {
-        if (context.operation.type !== "workspace_review_binding") throw memoryError("recovery_required", "Workspace review receipt context is invalid.");
+      if (context.operation.type === "workspace_review_binding") {
         try {
           this.finalizeBindingReview(workspaceId, context.operation.repositoryBindingsDigest, context.expectedBindingEpoch);
         } catch (error) {
@@ -1394,16 +1385,15 @@ export class MemoryStoreService implements MemoryStoreContract {
         this.run("DELETE FROM memory_exact_content WHERE record_id=?", recordId);
       }
       if (operation === "record_erase" || operation === "record_archive") this.purgeRecordOutboxPayloads(textColumn(pending, "object_key"));
-      const stored = this.unseal<StoredMutation>("memory_receipts", textColumn(mutationReceipt, "request_id"), numberColumn(mutationReceipt, "resulting_revision"), textColumn(mutationReceipt, "encrypted_response"));
-      const pendingResult = stored.response as MemoryMutationStatusResult;
+      const stored = this.replayMutation(mutationReceipt);
       const committedAt = receipt.acceptedAt;
       if (reviewFailure) {
         const failed: MemoryMutationStatusResult = {
-          binding: pendingResult.binding,
+          binding: stored.response.binding,
           status: {
             requestId: textColumn(mutationReceipt, "request_id"),
             payloadDigest: textColumn(mutationReceipt, "payload_digest"),
-            operation: operation as MemoryMutation["op"]["type"],
+            operation,
             state: "failed",
             receipt: null,
             error: { error: reviewFailure.error, message: reviewFailure.message, retryable: false, requestId: textColumn(mutationReceipt, "request_id") },
@@ -1420,13 +1410,13 @@ export class MemoryStoreService implements MemoryStoreContract {
       const successReceipt: MemoryMutationReceipt = {
         requestId: textColumn(mutationReceipt, "request_id"),
         payloadDigest: textColumn(mutationReceipt, "payload_digest"),
-        operation: operation as MemoryMutation["op"]["type"],
+        operation,
         outcome: "committed",
         resourceId: context.resourceId,
         resultingRevision: numberColumn(mutationReceipt, "resulting_revision"),
         committedAt,
       };
-      const committed: MemoryMutationResult = { binding: pendingResult.binding, receipt: successReceipt };
+      const committed: MemoryMutationResult = { binding: stored.response.binding, receipt: successReceipt };
       const final: StoredMutation = { ...stored, state: "committed", response: committed };
       this.run("UPDATE memory_receipts SET state='committed',committed_at=?,encrypted_response=? WHERE event_id=? AND state='pending'",
         committedAt, this.seal("memory_receipts", successReceipt.requestId, successReceipt.resultingRevision, final), eventId);
@@ -1641,7 +1631,7 @@ export class MemoryStoreService implements MemoryStoreContract {
     const revision = numberColumn(rowValue, "revision");
     const encryptedPayload = rowValue.encrypted_payload;
     if (typeof encryptedPayload !== "string") throw memoryError("not_found", "The memory record is unavailable.");
-    const stored = this.unseal<StoredRecordPayload>("memory_records", recordId, revision, encryptedPayload);
+    const stored = this.unseal("memory_records", recordId, revision, encryptedPayload, parseStoredRecordPayload);
     return {
       ...stored.payload,
       id: recordId,
@@ -1921,7 +1911,7 @@ export class MemoryStoreService implements MemoryStoreContract {
         const grantId = textColumn(item, "grant_id");
         const revision = numberColumn(item, "revision");
         if (this.one("SELECT 1 FROM memory_tombstones WHERE object_key=?", textColumn(item, "object_key"))) continue;
-        const stored = this.unseal<StoredGrantPayload>("memory_grants", grantId, revision, textColumn(item, "encrypted_payload"));
+        const stored = this.unseal("memory_grants", grantId, revision, textColumn(item, "encrypted_payload"), parseStoredGrantPayload);
         grants.push({
           id: grantId,
           collectionId: textColumn(item, "collection_id"),
@@ -1974,7 +1964,7 @@ export class MemoryStoreService implements MemoryStoreContract {
     const items = found.slice(0, page.limit).map(item => {
       const id = textColumn(item, "source_id");
       const revision = numberColumn(item, "revision");
-      const stored = this.unseal<StoredSourcePayload>("memory_source_enrollments", id, revision, textColumn(item, "encrypted_payload"));
+      const stored = this.unseal("memory_source_enrollments", id, revision, textColumn(item, "encrypted_payload"), parseStoredSourcePayload);
       return {
         ...stored,
         id,
@@ -2019,27 +2009,15 @@ export class MemoryStoreService implements MemoryStoreContract {
     } else {
       this.requireOwnerBinding(access.workspaceKey, principal, "administer");
     }
-    const receiptState = textColumn(receipt, "state");
-    const storedResponse = receiptState === "failed" ? this.replayMutation(receipt).response as MemoryMutationStatusResult : undefined;
-    const status: MemoryMutationStatus = receiptState === "committed"
-      ? {
-          requestId,
-          payloadDigest: textColumn(receipt, "payload_digest"),
-          operation: operation as MemoryMutation["op"]["type"],
-          state: "committed",
-          receipt: (this.replayMutation(receipt).response as MemoryMutationResult).receipt,
-          error: null,
-        }
-      : receiptState === "failed" && storedResponse
-        ? storedResponse.status
-        : {
-          requestId,
-          payloadDigest: textColumn(receipt, "payload_digest"),
-          operation: operation as MemoryMutation["op"]["type"],
-          state: "pending",
-          receipt: null,
-          error: { error: "unavailable", message: "The mutation is waiting for recovery acknowledgement.", retryable: true, requestId },
-        };
+    const response = this.replayMutation(receipt).response;
+    const status: MemoryMutationStatus = "status" in response ? response.status : {
+      requestId,
+      payloadDigest: response.receipt.payloadDigest,
+      operation: response.receipt.operation,
+      state: "committed",
+      receipt: response.receipt,
+      error: null,
+    };
     const collectionIds = targetCollectionId ? [targetCollectionId] : [];
     const result: MemoryMutationStatusResult = {
       binding: this.responseBinding(principal, workspaceId, access.binding.bindingEpoch, collectionIds, requestId),
@@ -2102,6 +2080,7 @@ export class MemoryStoreService implements MemoryStoreContract {
     this.assertRecovery();
     const principal = this.currentPrincipal(intent.actor);
     if (principal.kind !== "device" || principal.deviceRole !== "owner" || principal.deviceId !== intent.actor.deviceId) throw memoryError("not_found", "The memory workspace is unavailable.");
+    validateIdentifier(intent.workspaceId, "workspaceId");
     const binding = this.currentBinding(intent.workspaceId);
     if (binding.state !== "active" || binding.bindingEpoch !== intent.expectedBindingEpoch || binding.bindingDigest !== intent.bindingDigest) throw memoryError("stale_binding_epoch", "Workspace binding changed before memory enablement.");
     validateIdentifier(intent.intentEventId, "intentEventId");

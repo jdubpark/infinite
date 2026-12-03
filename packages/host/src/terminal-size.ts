@@ -1,7 +1,7 @@
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
 import { dirname } from "node:path";
 import { replyDeadline } from "./deadline.js";
-import { seal, unseal } from "./vault.js";
+import { seal, unsealWith } from "./vault.js";
 import type { Event, TerminalSize } from "./types.js";
 
 export const DEFAULT_TERMINAL_SIZE: TerminalSize = { cols: 120, rows: 32 };
@@ -41,6 +41,17 @@ export function terminalSizeFromEvent(event: Event): TerminalSize | undefined {
   return terminalSizeOf(event.data) ?? terminalSizeOf(event.data.terminalSize);
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function parseTerminalSizeEntry(value: unknown): TerminalSizeEntry | undefined {
+  if (!isRecord(value)) return undefined;
+  const size = terminalSizeOf(value);
+  if (!size || typeof value.seq !== "number" || !Number.isSafeInteger(value.seq)) return undefined;
+  return { seq: value.seq, cols: size.cols, rows: size.rows };
+}
+
 export function readTerminalSizeIndex(file: string, key: Buffer, sessionId: string): TerminalSizeIndexRead {
   if (!existsSync(file)) return { entries: [], intact: false };
   let raw: string;
@@ -53,30 +64,33 @@ export function readTerminalSizeIndex(file: string, key: Buffer, sessionId: stri
   const hasTrailingNewline = raw.endsWith("\n");
   const end = raw.lastIndexOf("\n");
   if (end < 0) return { entries: [], intact: false };
-  const lines = raw.slice(0, end).split("\n");
   const entries: TerminalSizeEntry[] = [];
   let lastSeq = 0;
   let intact = hasTrailingNewline;
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
+  let pos = 0;
+  let i = 0;
+  while (pos < end) {
+    const nl = raw.indexOf("\n", pos);
+    const lineEnd = nl === -1 || nl > end ? end : nl;
+    const line = raw.slice(pos, lineEnd);
+    pos = lineEnd + 1;
     if (!line) {
       intact = false;
       break;
     }
     try {
-      const parsed = unseal<unknown>(key, `${sessionId}:terminal-size:${i}`, line);
-      const size = terminalSizeOf(parsed);
-      const seq = (parsed as { seq?: unknown }).seq;
-      if (!size || typeof seq !== "number" || !Number.isSafeInteger(seq) || seq <= lastSeq) {
+      const entry = unsealWith(key, `${sessionId}:terminal-size:${i}`, line, parseTerminalSizeEntry);
+      if (!entry || entry.seq <= lastSeq) {
         intact = false;
         break;
       }
-      entries.push({ seq, cols: size.cols, rows: size.rows });
-      lastSeq = seq;
+      entries.push(entry);
+      lastSeq = entry.seq;
     } catch {
       intact = false;
       break;
     }
+    i += 1;
   }
   return { entries, intact: intact && entries.length > 0 };
 }

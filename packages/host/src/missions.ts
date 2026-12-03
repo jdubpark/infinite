@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative } from "node:path";
-import { writeSealed, unseal } from "./vault.js";
+import { writeSealed, unsealWith } from "./vault.js";
+import { parseStoredMission } from "./mission-record-parser.js";
 import type { ConnectorSource } from "./mcp-types.js";
 import { TeamService, TeamError, providerInputReason } from "./teams.js";
 import { HALT_CENSUS_MS } from "./team-command-fence.js";
@@ -144,8 +145,7 @@ export class MissionService {
     mkdirSync(this.directory, { recursive: true, mode: 0o700 });
     for (const file of readdirSync(this.directory).filter(name => /^[a-f0-9-]{36}\.sealed$/.test(name))) {
       const id = file.slice(0, -7);
-      const stored = unseal<Stored>(key, `mission:${id}`, readFileSync(join(this.directory, file), "utf8"));
-      if (stored.mission.id !== id) throw new TeamError(409, "invalid-mission-record", "A mission record cannot be authenticated.");
+      const stored = unsealWith(key, `mission:${id}`, readFileSync(join(this.directory, file), "utf8"), parseStoredMission<Stored>(id));
       this.records.set(id, stored);
       this.saved.set(id, digest(stored));
       let capacityChanged = false;

@@ -18,7 +18,7 @@ import {
   readEvents,
   seal,
   SEGMENT_SIZE,
-  unseal,
+  unsealWith,
   writeSealed,
   type JournalAppendMeta,
 } from "./vault.js";
@@ -203,8 +203,7 @@ function unsealSegmentLine(
 ): Event | undefined {
   if (!line) return undefined;
   try {
-    const parsed = unseal<unknown>(key, signalAad(sessionId, segment.index, segment.startSeq, lineIndex), line);
-    const event = parseSignalEvent(parsed, minExclusiveSeq);
+    const event = unsealWith(key, signalAad(sessionId, segment.index, segment.startSeq, lineIndex), line, value => parseSignalEvent(value, minExclusiveSeq));
     if (!event) return undefined;
     if (lineIndex === 0 && event.seq !== segment.startSeq) return undefined;
     return event;
@@ -275,6 +274,51 @@ export function readSignalIndex(signalsDir: string, key: Buffer, sessionId: stri
   return { entries, lineBytes, intact, exists: true, segments: listed.segments };
 }
 
+function parseSignalIndexState(parsed: unknown): SignalIndexState | undefined {
+  if (!isRecord(parsed) || parsed.v !== 1) return undefined;
+  if (parsed.disabled === true) return { disabled: true };
+  if (
+    typeof parsed.coveredSeq !== "number" ||
+    !Number.isSafeInteger(parsed.coveredSeq) ||
+    parsed.coveredSeq < 0 ||
+    typeof parsed.count !== "number" ||
+    !Number.isSafeInteger(parsed.count) ||
+    parsed.count < 0 ||
+    typeof parsed.segmentCount !== "number" ||
+    !Number.isSafeInteger(parsed.segmentCount) ||
+    parsed.segmentCount < 0 ||
+    typeof parsed.lastSegmentLines !== "number" ||
+    !Number.isSafeInteger(parsed.lastSegmentLines) ||
+    parsed.lastSegmentLines < 0 ||
+    parsed.lastSegmentLines > SIGNAL_SEGMENT_SIZE ||
+    typeof parsed.lastSignalSeq !== "number" ||
+    !Number.isSafeInteger(parsed.lastSignalSeq) ||
+    parsed.lastSignalSeq < 0 ||
+    (parsed.lastSegment !== undefined &&
+      (typeof parsed.lastSegment !== "string" || !SEGMENT_FILE_RE.test(parsed.lastSegment))) ||
+    (parsed.tipSegment !== undefined &&
+      (typeof parsed.tipSegment !== "string" ||
+        !/^\d{10}\.journal$/.test(parsed.tipSegment) ||
+        parsed.coveredSeq <= 0 ||
+        Number(parsed.tipSegment.slice(0, 10)) !== Math.floor((parsed.coveredSeq - 1) / SEGMENT_SIZE))) ||
+    (parsed.tipBytes !== undefined &&
+      (typeof parsed.tipBytes !== "number" || !Number.isSafeInteger(parsed.tipBytes) || parsed.tipBytes < 0))
+  ) {
+    return undefined;
+  }
+  return {
+    coveredSeq: parsed.coveredSeq,
+    count: parsed.count,
+    segmentCount: parsed.segmentCount,
+    ...(parsed.lastSegment !== undefined ? { lastSegment: parsed.lastSegment } : {}),
+    lastSegmentLines: parsed.lastSegmentLines,
+    lastSignalSeq: parsed.lastSignalSeq,
+    ...(parsed.tipSegment !== undefined && parsed.tipBytes !== undefined
+      ? { tipSegment: parsed.tipSegment, tipBytes: parsed.tipBytes }
+      : {}),
+  };
+}
+
 export function readSignalIndexState(
   file: string,
   key: Buffer,
@@ -282,49 +326,7 @@ export function readSignalIndexState(
 ): SignalIndexState | undefined {
   if (!existsSync(file)) return undefined;
   try {
-    const parsed = unseal<unknown>(key, `${sessionId}:signal-index-state`, readFileSync(file, "utf8"));
-    if (!isRecord(parsed) || parsed.v !== 1) return undefined;
-    if (parsed.disabled === true) return { disabled: true };
-    if (
-      typeof parsed.coveredSeq !== "number" ||
-      !Number.isSafeInteger(parsed.coveredSeq) ||
-      parsed.coveredSeq < 0 ||
-      typeof parsed.count !== "number" ||
-      !Number.isSafeInteger(parsed.count) ||
-      parsed.count < 0 ||
-      typeof parsed.segmentCount !== "number" ||
-      !Number.isSafeInteger(parsed.segmentCount) ||
-      parsed.segmentCount < 0 ||
-      typeof parsed.lastSegmentLines !== "number" ||
-      !Number.isSafeInteger(parsed.lastSegmentLines) ||
-      parsed.lastSegmentLines < 0 ||
-      parsed.lastSegmentLines > SIGNAL_SEGMENT_SIZE ||
-      typeof parsed.lastSignalSeq !== "number" ||
-      !Number.isSafeInteger(parsed.lastSignalSeq) ||
-      parsed.lastSignalSeq < 0 ||
-      (parsed.lastSegment !== undefined &&
-        (typeof parsed.lastSegment !== "string" || !SEGMENT_FILE_RE.test(parsed.lastSegment))) ||
-      (parsed.tipSegment !== undefined &&
-        (typeof parsed.tipSegment !== "string" ||
-          !/^\d{10}\.journal$/.test(parsed.tipSegment) ||
-          parsed.coveredSeq <= 0 ||
-          Number(parsed.tipSegment.slice(0, 10)) !== Math.floor((parsed.coveredSeq - 1) / SEGMENT_SIZE))) ||
-      (parsed.tipBytes !== undefined &&
-        (typeof parsed.tipBytes !== "number" || !Number.isSafeInteger(parsed.tipBytes) || parsed.tipBytes < 0))
-    ) {
-      return undefined;
-    }
-    return {
-      coveredSeq: parsed.coveredSeq,
-      count: parsed.count,
-      segmentCount: parsed.segmentCount,
-      ...(parsed.lastSegment !== undefined ? { lastSegment: parsed.lastSegment } : {}),
-      lastSegmentLines: parsed.lastSegmentLines,
-      lastSignalSeq: parsed.lastSignalSeq,
-      ...(parsed.tipSegment !== undefined && parsed.tipBytes !== undefined
-        ? { tipSegment: parsed.tipSegment, tipBytes: parsed.tipBytes }
-        : {}),
-    };
+    return unsealWith(key, `${sessionId}:signal-index-state`, readFileSync(file, "utf8"), parseSignalIndexState);
   } catch {
     return undefined;
   }

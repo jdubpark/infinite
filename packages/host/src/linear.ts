@@ -8,7 +8,7 @@ import type { Config } from "./types.js";
 import type { ProductGoal } from "./goal-types.js";
 import type { TeamRun, TeamView } from "./team-types.js";
 import type { LinearBridgeStatus, LinearIssueView, LinearLimitView, LinearTrackingView } from "./linear-types.js";
-import { unseal, writeSealed } from "./vault.js";
+import { unsealWith, writeSealed } from "./vault.js";
 import { recommendationLine } from "./question-recommendation.js";
 
 const endpoint = "https://api.linear.app/graphql";
@@ -49,6 +49,61 @@ type Stored = {
 };
 type Freshness = { requested: number; verified: number; queued: Set<string>; readRequested: boolean };
 const keyOf = (kind: Stored["kind"], id: string) => `${kind}:${id}`;
+const isRecord = (value: unknown): value is Record<string, unknown> => {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+};
+function fail(): never {
+  throw new Error("A Linear tracking record cannot be authenticated.");
+}
+function parseStoredLinear(expectedRecordKey: string): (raw: unknown) => Stored {
+  return (raw: unknown): Stored => {
+    if (!isRecord(raw) || (raw.kind !== "goal" && raw.kind !== "team") || typeof raw.id !== "string") fail();
+    if (keyOf(raw.kind, raw.id) !== expectedRecordKey) fail();
+    if (
+      typeof raw.projectId !== "string"
+      || typeof raw.teamId !== "string"
+      || typeof raw.endpoint !== "string"
+      || typeof raw.lookup !== "string"
+      || typeof raw.existing !== "boolean"
+      || !isRecord(raw.create)
+      || typeof raw.create.id !== "string"
+      || typeof raw.create.title !== "string"
+      || typeof raw.create.description !== "string"
+      || typeof raw.create.teamId !== "string"
+      || (raw.create.projectId !== undefined && typeof raw.create.projectId !== "string")
+      || (raw.create.parentId !== undefined && typeof raw.create.parentId !== "string")
+      || typeof raw.attempted !== "boolean"
+      || typeof raw.failures !== "number" || !Number.isSafeInteger(raw.failures) || raw.failures < 0
+      || typeof raw.retryAt !== "number" || !Number.isFinite(raw.retryAt) || raw.retryAt < 0
+      || typeof raw.terminal !== "boolean"
+      || !isRecord(raw.comments)
+      || !Object.values(raw.comments).every(c => isRecord(c) && typeof c.id === "string" && typeof c.body === "string" && typeof c.attempted === "boolean" && typeof c.delivered === "boolean")
+    ) fail();
+    if (
+      (raw.linearProjectId !== undefined && typeof raw.linearProjectId !== "string")
+      || (raw.parentKey !== undefined && typeof raw.parentKey !== "string")
+      || (raw.issue !== undefined && !isRecord(raw.issue))
+      || (raw.baseline !== undefined && typeof raw.baseline !== "string")
+      || (raw.checkedAt !== undefined && typeof raw.checkedAt !== "string")
+      || (raw.blocked !== undefined && typeof raw.blocked !== "string")
+      || (raw.error !== undefined && typeof raw.error !== "string")
+      || (raw.deliveredComments !== undefined && (!Array.isArray(raw.deliveredComments) || !raw.deliveredComments.every(x => typeof x === "string")))
+      || (raw.label !== undefined && raw.label !== "add" && raw.label !== "added" && raw.label !== "remove")
+      || (raw.labelVersion !== undefined && (typeof raw.labelVersion !== "number" || !Number.isSafeInteger(raw.labelVersion) || raw.labelVersion < 0))
+      || (raw.labelFailures !== undefined && (typeof raw.labelFailures !== "number" || !Number.isSafeInteger(raw.labelFailures) || raw.labelFailures < 0))
+      || (raw.labelRetryAt !== undefined && (typeof raw.labelRetryAt !== "number" || !Number.isFinite(raw.labelRetryAt) || raw.labelRetryAt < 0))
+      || (raw.labelProviderRetryAt !== undefined && (typeof raw.labelProviderRetryAt !== "number" || !Number.isFinite(raw.labelProviderRetryAt) || raw.labelProviderRetryAt < 0))
+      || (raw.retitle !== undefined && typeof raw.retitle !== "string")
+      || (raw.retitleFailures !== undefined && (typeof raw.retitleFailures !== "number" || !Number.isSafeInteger(raw.retitleFailures) || raw.retitleFailures < 0))
+      || (raw.retitleRetryAt !== undefined && (typeof raw.retitleRetryAt !== "number" || !Number.isFinite(raw.retitleRetryAt) || raw.retitleRetryAt < 0))
+      || (raw.retitleWanted !== undefined && typeof raw.retitleWanted !== "string")
+      || (raw.retitleSent !== undefined && (!Array.isArray(raw.retitleSent) || !raw.retitleSent.every(x => isRecord(x) && typeof x.id === "string" && typeof x.title === "string")))
+    ) fail();
+    return raw as unknown as Stored;
+  };
+}
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const terminalStatuses = new Set(["ready-for-review", "merged", "no-change", "no-opportunity", "blocked", "cancelled", "limit-reached", "achieved"]);
 const evidenceStatuses = new Set([...terminalStatuses, "needs-input", "paused"]);
@@ -111,8 +166,7 @@ export class LinearService {
     mkdirSync(this.directory, { recursive: true, mode: 0o700 });
     for (const file of readdirSync(this.directory).filter(name => /^(goal|team)-[a-f0-9-]{36}\.sealed$/.test(name))) {
       const recordKey = file.slice(0, -7).replace("-", ":");
-      const stored = unseal<Stored>(key, `linear:${recordKey}`, readFileSync(join(this.directory, file), "utf8"));
-      if (keyOf(stored.kind, stored.id) !== recordKey) throw new Error("A Linear tracking record cannot be authenticated.");
+      const stored = unsealWith(key, `linear:${recordKey}`, readFileSync(join(this.directory, file), "utf8"), parseStoredLinear(recordKey));
       this.records.set(recordKey, stored); this.saved.set(recordKey, hash(stored));
       this.fresh.set(recordKey, { requested: 1, verified: 0, queued: new Set(), readRequested: false });
     }

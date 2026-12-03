@@ -20,10 +20,12 @@ const inSuite = process.env.INFINITE_SUDO_SUITE === "1";
 const notInSuite = !inSuite && "the test needs the private process table and sudo of the --team-check-stop suite";
 const CHECK = [
   "const { appendFileSync, existsSync } = require('node:fs');",
-  "const [log, release] = process.argv.slice(2);",
+  "const { spawn } = require('node:child_process');",
+  "const [log, release, role] = process.argv.slice(2);",
   "const note = word => appendFileSync(log, `${Date.now()} ${word} ${process.pid}\\n`);",
-  "note('start');",
+  "note(role === 'survivor' ? 'survivor' : 'start');",
   "process.on('SIGTERM', () => note('term'));",
+  "if (role !== 'survivor') spawn(process.execPath, [__filename, log, release, 'survivor'], { detached: true, stdio: 'ignore' }).unref();",
   "setInterval(() => { if (existsSync(release)) { note('end'); process.exit(0); } }, 50);",
   "setTimeout(() => process.exit(3), 300000);",
 ].join("\n");
@@ -42,25 +44,34 @@ function noted(log: string, word: string) {
   return lines.map(line => line.split(" ")).filter(([, text]) => text === word).map(([, , pid]) => Number(pid));
 }
 
-test("a command that ignores SIGTERM and outlives a host killed between the stop's SIGTERM and SIGKILL still holds its run's directories, by the operation record the dead host left, against the owner's delete and retention while it runs", {
+function signalKill(pid: number) {
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch {
+    return;
+  }
+}
+
+test("a detached process a check started outlives a host killed between the stop's SIGTERM and SIGKILL and still holds its run's directories, by the operation record the dead host left, against the owner's delete and retention while it runs", {
   timeout: 240_000, skip: notInSuite,
 }, async () => {
   execFileSync("sudo", ["-n", "-u", SELF, "--", process.execPath, "-e", ""], { stdio: "ignore", timeout: 10_000 });
   const dir = mkdtempSync("/tmp/team-survivor-");
-  chmodSync(dir, 0o777);
   const script = join(dir, "check.cjs"), log = join(dir, "check.log"), release = join(dir, "release");
-  writeFileSync(script, CHECK);
-  const launcher = join(dir, "team-run");
-  writeFileSync(launcher, [
-    "#!/bin/sh",
-    `export PATH=${quote(process.env.PATH ?? "/usr/bin:/bin")} HOME=${quote(homedir())} GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0`,
-    "exec \"$@\"",
-    "",
-  ].join("\n"), { mode: 0o755 });
-  writeFileSync(join(dir, CENSUS_WRAPPER), `#!/bin/sh\nexec ${[process.execPath, "--import", import.meta.resolve("tsx"), CENSUS_FILE].map(quote).join(" ")}\n`, { mode: 0o755 });
-  const commandPrefix = { command: "sudo", args: ["-n", "-u", SELF, "--", launcher] };
-  const f = await fixture("lifecycle", undefined, { teams: { checkMinutes: 5, commandPrefix, retention: { ...DEFAULT_TEAM_RETENTION, cancelledMinutes: 0 } } });
+  let f: Awaited<ReturnType<typeof fixture>> | undefined;
   try {
+    chmodSync(dir, 0o777);
+    writeFileSync(script, CHECK);
+    const launcher = join(dir, "team-run");
+    writeFileSync(launcher, [
+      "#!/bin/sh",
+      `export PATH=${quote(process.env.PATH ?? "/usr/bin:/bin")} HOME=${quote(homedir())} GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0`,
+      "exec \"$@\"",
+      "",
+    ].join("\n"), { mode: 0o755 });
+    writeFileSync(join(dir, CENSUS_WRAPPER), `#!/bin/sh\nexec ${[process.execPath, "--import", import.meta.resolve("tsx"), CENSUS_FILE].map(quote).join(" ")}\n`, { mode: 0o755 });
+    const commandPrefix = { command: "sudo", args: ["-n", "-u", SELF, "--", launcher] };
+    f = await fixture("lifecycle", undefined, { teams: { checkMinutes: 5, commandPrefix, retention: { ...DEFAULT_TEAM_RETENTION, cancelledMinutes: 0 } } });
     f.host.config.projects[0]!.team!.checks = [{ command: process.execPath, args: [script, log, release] }];
     await f.host.stopApi();
     writeFileSync(join(f.host.root, "config.json"), JSON.stringify(f.host.config));
@@ -68,20 +79,23 @@ test("a command that ignores SIGTERM and outlives a host killed between the stop
     const created = await f.host.fetchApi("/teams", "owner", f.create());
     assert.ok([200, 201].includes(created.status), JSON.stringify(created.body));
     const id = created.body.id as string;
-    await waitFor(async () => noted(log, "start"), pids => pids.length > 0, 60_000);
-    const [survivor] = noted(log, "start");
+    await waitFor(async () => noted(log, "survivor"), pids => pids.length > 0, 60_000);
+    const [checker] = noted(log, "start");
+    const [survivor] = noted(log, "survivor");
+    assert.ok(checker && survivor && checker !== survivor, "the check started and detached a survivor outside its process group");
+    const file = join(f.host.config.stateDir, "teams", `${id}.sealed`);
+    const onDisk = () => unseal<{ run: { status: string }; pending?: { kind: string; failure?: unknown; witness?: { sessions?: number[]; groups?: number[] }; recording?: boolean }; leftover?: unknown }>(readFileSync(f!.host.config.keyFile), `team:${id}`, readFileSync(file, "utf8"));
+    await waitFor(async () => onDisk().pending?.witness, witness => Boolean(witness?.sessions?.includes(survivor) || witness?.groups?.includes(survivor)), 45_000);
     const running = await f.get(id);
     const cancelled = await f.host.fetchApi(`/teams/${id}/cancel`, "owner", { requestId: randomUUID(), revision: running.revision });
     assert.equal(cancelled.body?.status, "cancelled", JSON.stringify(cancelled.body));
-    await waitFor(async () => noted(log, "term"), pids => pids.includes(survivor!), 20_000);
+    await waitFor(async () => noted(log, "term"), pids => pids.includes(checker), 20_000);
     const runDirectory = dirname(running.workspace);
-    const file = join(f.host.config.stateDir, "teams", `${id}.sealed`);
-    const onDisk = () => unseal<{ run: { status: string }; pending?: { kind: string; failure?: unknown; witness?: unknown; recording?: boolean }; leftover?: unknown }>(readFileSync(f.host.config.keyFile), `team:${id}`, readFileSync(file, "utf8"));
-    await waitFor(async () => onDisk().pending?.recording, recording => !recording, 3_000);
+    await waitFor(async () => onDisk().pending, pending => Boolean(pending && !pending.recording), 3_000);
     await f.host.stopApi();
-    assert.equal(alive(survivor!), true, "the command outlived the host's SIGKILL, which fell before the stop's own");
+    assert.equal(alive(survivor), true, "the detached process outlived the host, which died before the stop's SIGKILL");
     await f.host.start();
-    const held = await waitFor(() => f.get(id), run => run.pendingOperation?.processes === "running", 30_000);
+    const held = await waitFor(() => f!.get(id), run => run.pendingOperation?.processes === "running", 30_000);
     assert.equal(held.status, "cancelled");
     assert.equal(held.leftoverProcesses, undefined, "the restarted host holds the run by its operation record, which it kept, not by a leftover record");
     assert.ok(held.events.some(event => /The host still sees \d+ process\(es\) that match its record of the interrupted check operation\./.test(event.text)), "the view says the record still matches processes");
@@ -92,19 +106,22 @@ test("a command that ignores SIGTERM and outlives a host killed between the stop
     assert.equal(refused.status, 409, JSON.stringify(refused.body));
     assert.equal(refused.body?.code, "team-operation-running", JSON.stringify(refused.body));
     assert.equal(existsSync(runDirectory), true, "the refused delete leaves the directories");
-    assert.equal(alive(survivor!), true);
+    assert.equal(alive(survivor), true);
     writeFileSync(release, "done");
-    await waitFor(async () => noted(log, "end"), pids => pids.includes(survivor!), 10_000);
+    await waitFor(async () => noted(log, "end"), pids => pids.includes(survivor), 10_000);
     let last: { status: number; body?: unknown } | undefined;
     await waitFor(async () => {
-      if (existsSync(runDirectory)) last = await f.host.fetchApi(`/teams/${id}`, "owner", undefined, {}, "DELETE");
+      if (existsSync(runDirectory)) last = await f!.host.fetchApi(`/teams/${id}`, "owner", undefined, {}, "DELETE");
       return existsSync(runDirectory);
     }, present => !present, 60_000).catch(() => {});
     assert.equal(existsSync(runDirectory), false, `the directories are removed once the survivor ended: ${JSON.stringify(last)}`);
   } finally {
-    writeFileSync(release, "done");
-    for (const pid of noted(log, "start")) if (alive(pid)) process.kill(pid, "SIGKILL");
-    await f.close();
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      writeFileSync(release, "done");
+      for (const pid of [...noted(log, "start"), ...noted(log, "survivor")]) if (alive(pid)) signalKill(pid);
+      await f?.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 });

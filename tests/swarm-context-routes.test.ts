@@ -15,6 +15,7 @@ test("swarm context endpoints answer every role and refuse unknown projects, ses
       codex: { observesToolInputs: true },
       grok: { observesToolInputs: false },
       opencode: { observesToolInputs: false },
+      antigravity: { observesToolInputs: false },
       demo: { observesToolInputs: false },
     });
 

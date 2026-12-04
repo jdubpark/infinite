@@ -7,7 +7,7 @@ import { activeStageForRole, clearStopRefusedReason, STOP_REFUSED_REASON, type L
 import { SESSION_SLOT_REASON } from "./team-wait-reasons.js";
 import { autoPinned, decisionAnswerLabel, hostProfilesFor, recordedTeamReportEnvelopeSchema, resolveLimitFallback, selectLineupRoleProfile, switchFallback, type TeamCommand, type TeamMember, type TeamModelProfile, type TeamPermissionRecoveryView, type TeamRun, type TeamScout, type TeamTask } from "./team-types.js";
 import { memberConfiguration, type MemberConfiguration } from "./config-identity.js";
-import { appendBuiltPrompt, appendStoredMemberPrompt, attachMemberScratchPrompt, builtPromptForMember, commitMemberPromptStore, deliveryPromptStale, getMemberPromptSections, pullRequestBranch, refreshBuiltPrompt, refreshMemberPromptForLaunch, setMemberPromptSections, setStoredMemberPrompt, steeringTemplateVersion, takeMemberPromptStore, TEAM_PROMPT_LIMIT_BYTES, teamContext, teamDeliveryBranch, teamPromptSpec, type BuiltPrompt, type TeamPromptSection } from "./team-prompts.js";
+import { appendBuiltPrompt, appendStoredMemberPrompt, attachMemberScratchPrompt, builtPromptForMember, commitMemberPromptStore, deliveryPromptStale, getMemberPromptSections, pullRequestBranch, refreshBuiltPrompt, refreshMemberPromptForLaunch, setMemberPromptSections, setStoredMemberPrompt, takeMemberPromptStore, TEAM_PROMPT_LIMIT_BYTES, teamContext, teamDeliveryBranch, teamPromptSpec, type BuiltPrompt, type TeamPromptSection } from "./team-prompts.js";
 import { memberCodeModeExpected } from "./launch.js";
 import { workLaunch } from "./fuse/rules.js";
 import type { FuseAdmission, FuseCheck, FuseGate } from "./fuse/types.js";
@@ -428,12 +428,9 @@ export class TeamLauncher {
         ...profileIdentity(member.modelProfile, member.provider ?? run.provider),
         ...(result.status === "unavailable" ? { unavailable: true } : {}), ...(replaces ? { replaces } : {}),
       }));
-    const provider = member.provider ?? run.provider;
-    const hasCurrentSteering = steeringTemplateVersion(provider, member.modelProfile?.model) === "default-v1"
-      || getMemberPromptSections(stored, member)?.some(section => section.kind === "steering");
-    if (member.role !== "permission-coordinator" && hasCurrentSteering) {
+    if (member.role !== "permission-coordinator") {
       const captured = { memberId: member.memberId, taskId: member.taskId, revision: member.revision, workspace: stored.run.workspace,
-        baseCommit: member.baseCommit, role: member.role, provider, profile: member.modelProfile,
+        baseCommit: member.baseCommit, role: member.role, provider: member.provider ?? run.provider, profile: member.modelProfile,
         publishHeads: this.host.publishHeadsEnabled(), prefix: this.host.prefixFor(run), entryTools: Boolean(member.entryTools), objectiveDigest: objectivePromptOf(stored.run), routing: routingComponent(stored.run), shape: run.replay ? "trial" as const : "team" as const, codeMode: result.codeMode === true };
       this.host.enrich(stored, async signal => {
         const data = await memberConfiguration(captured, signal);

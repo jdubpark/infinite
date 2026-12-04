@@ -16,17 +16,27 @@ export function evaluatorProfiles(lineup: TeamLineup): TeamModelProfile[] {
   return derived;
 }
 
+function independentCheckers(lineup: TeamLineup | undefined, author: TeamModelProfile | undefined): TeamModelProfile[] {
+  if (!lineup || !author) return [];
+  const coordinatorFamily = familyOf(lineup.coordinator);
+  const authorFamily = familyOf(author);
+  if (!coordinatorFamily || !authorFamily) return [];
+  return evaluatorProfiles(lineup).filter(profile => {
+    const family = familyOf(profile);
+    return family !== undefined && family !== coordinatorFamily && family !== authorFamily;
+  });
+}
+
+export function hasIndependentEvaluator(lineup: TeamLineup, author: TeamModelProfile): boolean {
+  return independentCheckers(lineup, author).length > 0;
+}
+
 export type NotReady = "no-lineup" | "no-eligible-evaluator";
 export type AutonomyReadiness = { ready: true } | { ready: false; reason: NotReady };
 
 export function autonomyReady(lineup: TeamLineup | undefined): AutonomyReadiness {
   if (!lineup) return { ready: false, reason: "no-lineup" };
-  const coordinatorFamily = familyOf(lineup.coordinator);
-  const ready = coordinatorFamily !== undefined && evaluatorProfiles(lineup).some(profile => {
-    const family = familyOf(profile);
-    return family !== undefined && family !== coordinatorFamily;
-  });
-  return ready ? { ready: true } : { ready: false, reason: "no-eligible-evaluator" };
+  return hasIndependentEvaluator(lineup, lineup.coordinator) ? { ready: true } : { ready: false, reason: "no-eligible-evaluator" };
 }
 
 export function startMode(project: { autonomy?: unknown } | undefined, lineup: TeamLineup | undefined): { mode: AutonomyMode; reason?: NotReady } {
@@ -51,15 +61,9 @@ export function intentCheckPin(input: { autonomy: AutonomyMode; setting?: "on" |
 
 export type CheckerChoice = { profile: TeamModelProfile } | { skipped: "no-eligible-profile" };
 
-export function chooseIntentChecker(lineup: TeamLineup | undefined, planAuthor: TeamModelProfile | undefined, limited: ReadonlySet<Provider>): CheckerChoice {
-  if (!lineup) return { skipped: "no-eligible-profile" };
-  const coordinatorFamily = familyOf(lineup.coordinator);
-  const authorFamily = planAuthor ? familyOf(planAuthor) : undefined;
-  if (coordinatorFamily === undefined || authorFamily === undefined) return { skipped: "no-eligible-profile" };
-  const profile = evaluatorProfiles(lineup).find(candidate => {
-    const family = familyOf(candidate);
-    return family !== undefined && family !== coordinatorFamily && family !== authorFamily && !limited.has(candidate.provider);
-  });
+export function chooseIntentChecker(lineup: TeamLineup | undefined, planAuthor: TeamModelProfile | undefined, limited: ReadonlySet<Provider>, waitForLimited = false): CheckerChoice {
+  const eligible = independentCheckers(lineup, planAuthor);
+  const profile = eligible.find(candidate => !limited.has(candidate.provider)) ?? (waitForLimited ? eligible[0] : undefined);
   return profile ? { profile } : { skipped: "no-eligible-profile" };
 }
 

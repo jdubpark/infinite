@@ -91,6 +91,8 @@ test("each interrupt class routes a concrete request through a class rule, and n
     assert.deepEqual(classify(request, CLASSES, facts), { interruptClass: "global-or-account-settings", rule });
   owner(bash("npm install", { shape: { persistentOnly: true } }), "class:persistent-only");
   owner(tool("Write", { file_path: "/etc/sudoers.d/dev", content: "x" }), "class:host-configuration");
+  owner(tool("Write", { file_path: "/opt/infinite-reviewer/v1/bin/claude", content: "x" }), "class:host-configuration");
+  owner(tool("Write", { file_path: "/usr/local/lib/infinite-reviewer/v1/bin/opencode", content: "x" }), "class:host-configuration");
   owner(bash("echo 'alias ll=ls' >> /home/dev/.zshrc"), "class:settings-outside-root");
   const state = tool("Write", { file_path: "/srv/agent-host/state/policy.json", content: "{}" });
   assert.equal(classify(state, CLASSES), undefined);

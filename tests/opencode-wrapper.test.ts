@@ -1,9 +1,33 @@
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
+import { createCliTurnLauncher } from "../packages/host/src/permission-reviewer.js";
+
+function mockManagedPolicy(t: TestContext) {
+  const original = Object.getOwnPropertyDescriptor(process, "platform")!;
+  Object.defineProperty(process, "platform", { ...original, value: "linux" });
+  const system = "/etc/opencode";
+  const policy = join(system, "opencode.json");
+  const source = resolve("deploy/ubuntu/opencode.json");
+  const stat = fs.lstatSync, read = fs.readFileSync, list = fs.readdirSync;
+  t.mock.method(fs, "lstatSync", (path: fs.PathLike, options?: fs.StatOptions) => {
+    if (path === system || path === "/etc") return stat("/", options);
+    if (path === policy) return Object.assign(stat(source, options)!, { uid: 0, mode: 0o100644 });
+    return stat(path, options);
+  });
+  t.mock.method(fs, "readdirSync", (...args: Parameters<typeof list>) => args[0] === system ? ["opencode.json"] : list(...args));
+  t.mock.method(fs, "readFileSync", (path: fs.PathOrFileDescriptor, options?: BufferEncoding) => read(path === policy ? source : path, options));
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    Object.defineProperty(process, "platform", original);
+  });
+}
 
 function install() {
   const root = mkdtempSync(join(tmpdir(), "opencode-wrapper-"));
@@ -13,6 +37,7 @@ function install() {
   mkdirSync(bin, { recursive: true });
   copyFileSync(resolve("deploy/ubuntu/agent-env.sh"), join(libexec, "agent-env.sh"));
   const source = readFileSync(resolve("deploy/ubuntu/agent-wrapper.sh"), "utf8")
+    .replaceAll("/opt/infinite-reviewer/v1", join(root, "reviewer"))
     .replaceAll("/usr/local/libexec/infinite", libexec).replaceAll("/opt/infinite-agents/v1", join(root, "opt")).replaceAll("/srv/infinite-data", join(root, "srv"));
   const wrapper = join(libexec, "opencode");
   writeFileSync(wrapper, source, { mode: 0o755 });
@@ -27,8 +52,38 @@ function install() {
     const env = new Map(readFileSync(out, "utf8").split("\n").filter(line => line.includes("=")).map(line => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)] as const));
     return { env, libexec };
   };
-  return { root, launch };
+  return { root, launch, wrapper, libexec, out };
 }
+
+test("OpenCode selects the reviewer binary for the version, isolation and tool checks, and the turn", async t => {
+  mockManagedPolicy(t);
+  const { root, wrapper, libexec, out } = install();
+  try {
+    const fixture = resolve("tests/fixtures/permission-reviewer.mjs");
+    const bin = join(root, "reviewer", "bin");
+    const log = join(root, "reviewer-calls");
+    mkdirSync(bin, { recursive: true });
+    const installed = readFileSync(wrapper, "utf8");
+    writeFileSync(wrapper, installed.replace(`OPENCODE_CONFIG_DIR=${libexec}/opencode-config`, 'OPENCODE_CONFIG_DIR="$PWD/opencode-config"'));
+    writeFileSync(join(libexec, "agent-env.sh"), `touch '${join(root, "loader-read")}'\ninfinite_load_env() { :; }\n`);
+    writeFileSync(join(bin, "opencode"), `#!/bin/sh
+printf '%s %s %s\\n' "$INFINITE_REVIEWER" "$1" "$2" >> '${log}'
+PERMISSION_FIXTURE_VERSION=2.0.0 exec '${process.execPath}' '${fixture}' "$@"
+`, { mode: 0o755 });
+    const launcher = createCliTurnLauncher({
+      agents: { opencode: { command: wrapper, args: [] } },
+      env: { HOME: root, INFINITE_REVIEWER: "0" }, workRoot: root,
+    });
+    const outcome = await launcher.run({
+      purpose: "review", tier: "strong", profile: { id: "review", label: "Review", provider: "opencode", model: "example/review" },
+      timeoutMs: 20_000, prompt: "Check the request.", schema: {}, system: "Review the request.",
+    });
+    assert.equal(existsSync(out), false, "no subprocess used the member binary");
+    assert.equal(existsSync(join(root, "loader-read")), false, "no subprocess sourced the loader");
+    assert.deepEqual(readFileSync(log, "utf8").trimEnd().split("\n"), ["1 --version ", "1 debug config", "1 debug agents", "1 run --standalone"]);
+    assert.ok(outcome.ok, JSON.stringify(outcome));
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
 
 test("the wrapper isolates every version 2 launch from the agent account and from environment files", () => {
   const { root, launch } = install();

@@ -10,7 +10,7 @@ script_dir=$(CDPATH= cd "$(dirname "$0")" && pwd)
 loader=$script_dir/agent-env.sh
 . "$script_dir/agent-anchor.sh"
 target=/usr/local/libexec/infinite
-hook_line='[ -r /usr/local/libexec/infinite/agent-env.sh ] && . /usr/local/libexec/infinite/agent-env.sh && infinite_load_env /usr/local/libexec/infinite "${INFINITE_PROJECT_ID:-}"'
+legacy_hook='[ -r /usr/local/libexec/infinite/agent-env.sh ] && . /usr/local/libexec/infinite/agent-env.sh && infinite_load_env /usr/local/libexec/infinite "${INFINITE_PROJECT_ID:-}"'
 
 if [ ! -r "$loader" ]; then
   printf '%s\n' 'Missing deploy/ubuntu/agent-env.sh beside installer.' >&2
@@ -43,6 +43,13 @@ for provider in claude codex codex-app-server grok opencode agy; do
       exit 1 ;;
   esac
 
+  hook_number=$((anchor_line + 1))
+  hook_line=$(sed -n "${hook_number}p" "$reference")
+  resume_at=$hook_number
+  if [ "$(sed -n "${hook_number}p" "$wrapper")" = "$legacy_hook" ]; then
+    resume_at=$((hook_number + 1))
+  fi
+
   timestamp=$(date +%Y%m%d%H%M%S)
   backup=$wrapper.before-agent-env-$timestamp
   temporary=$(mktemp "$wrapper.agent-env.XXXXXX")
@@ -50,7 +57,7 @@ for provider in claude codex codex-app-server grok opencode agy; do
   {
     head -n "$anchor_line" "$wrapper"
     printf '%s\n' "$hook_line"
-    tail -n +"$((anchor_line + 1))" "$wrapper"
+    tail -n +"$resume_at" "$wrapper"
   } >"$temporary"
   chown --reference="$wrapper" "$temporary"
   chmod --reference="$wrapper" "$temporary"

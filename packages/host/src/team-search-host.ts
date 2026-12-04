@@ -25,6 +25,7 @@ export interface TeamSearchServiceAdapter {
   nowMs(): number;
   currentDate(): Date;
   limited(): ReadonlySet<Provider>;
+  startCandidateIds(run: TeamRun, task: TeamTask): readonly string[];
   requiredChecks(run: TeamRun): readonly TeamCommand[] | undefined;
   prefixFor(run: TeamRun): TeamCommand | undefined;
   freeSessionSlots(): number;
@@ -125,6 +126,7 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
     get config() { return adapter.config; },
     now: () => new Date(adapter.nowMs()).toISOString(),
     limited: () => adapter.limited(),
+    startCandidateIds: (run, task) => adapter.startCandidateIds(run, task),
     requiredChecks: run => adapter.requiredChecks(run),
     freeSessionSlots: () => adapter.freeSessionSlots(),
     activeWorkerCount: run => adapter.activeWorkerCount(run),
@@ -273,10 +275,16 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
               return;
             }
             const challengers: { memberId: string; profileId: string }[] = [];
+            const allowed = adapter.runtime().challengerProfiles(run, task);
             for (const item of prepared) {
+              const profile = allowed.find(profile => profile.id === item.profile.id);
+              if (!profile) {
+                if (!run.replay) void rm(item.cwd, { recursive: true, force: true }).catch(() => {});
+                continue;
+              }
               try {
                 if (!run.replay) adapter.assertRunPath(holder, item.cwd);
-                const member = adapter.newMember(run, "implementer", item.cwd, baseCommit, task.id, undefined, item.profile);
+                const member = adapter.newMember(run, "implementer", item.cwd, baseCommit, task.id, undefined, profile);
                 run.members.push(member);
                 challengers.push({ memberId: member.memberId, profileId: item.profile.id });
               } catch {

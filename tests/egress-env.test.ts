@@ -211,7 +211,7 @@ test("permission reviewer processes get configured egress with the host identity
   await withStaleProxy(async () => {
     installHostEgress({}, {});
     const plain = reviewerEnvironment({ PATH: "/usr/bin", HOME: "/home/dev", INFINITE_TEST_SECRET: "do-not-pass", HTTPS_PROXY: "http://stale.invalid" });
-    assert.deepEqual(plain, { PATH: "/usr/bin", HOME: "/home/dev" });
+    assert.deepEqual(plain, { PATH: "/usr/bin", HOME: "/home/dev", INFINITE_REVIEWER: "1" });
 
     installHostEgress({ autonomy: { boundary: { egress } } }, {});
     const routed = reviewerEnvironment({ PATH: "/usr/bin", INFINITE_TEST_SECRET: "do-not-pass" });

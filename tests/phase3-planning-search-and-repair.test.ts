@@ -5,10 +5,12 @@ import { mkdtempSync, mkdirSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EvidenceStore, evidenceDatabasePath } from "../packages/host/src/evidence/store.js";
-import { advanceGoalDigest, buildCrossingDigest, formatPreviousWork } from "../packages/host/src/goal-cycle-digest.js";
+import { configurationModule } from "../packages/host/src/configuration-store.js";
+import { outcomeModule } from "../packages/host/src/outcome-store.js";
+import { RoutingRecorder } from "../packages/host/src/routing-recorder.js";
+import { routingModule } from "../packages/host/src/routing-store.js";
 import { wakeObjective } from "../packages/host/src/goal-standing.js";
-import { goalStandingSchema, type GoalCycle, type ProductGoal } from "../packages/host/src/goal-types.js";
-import { GOAL_DIGEST_LIMIT_BYTES, goalDigestSchema } from "../packages/host/src/goal-digest.js";
+import { goalStandingSchema } from "../packages/host/src/goal-types.js";
 import { commandDigest } from "../packages/host/src/objective-input.js";
 import type { Criterion } from "../packages/host/src/objective-types.js";
 import { SignalService } from "../packages/host/src/signals/service.js";
@@ -35,7 +37,7 @@ const LINEUP: TeamLineup = {
   implementers: [
     { id: "imp-codex", label: "Codex Light", provider: "codex", model: "gpt-6-luna", effort: "high", tier: "light" },
     { id: "imp-claude", label: "Claude Light", provider: "claude", model: "claude-sonnet-5", effort: "high", tier: "light" },
-    { id: "imp-gemini", label: "Gemini Light", provider: "gemini", model: "gemini-3-flash", effort: "high", tier: "light" },
+    { id: "imp-gemini", label: "Gemini Light", provider: "antigravity", model: "gemini-4-hydrogen", effort: "high", tier: "light" },
   ],
   integrator: { id: "integ", label: "Integrator", provider: "claude", model: "claude-opus-5-5", effort: "high", tier: "strong" },
   reviewer: { id: "rev", label: "Reviewer", provider: "claude", model: "claude-opus-5-5", effort: "high", tier: "strong" },
@@ -56,7 +58,7 @@ function baseConfig(projectOverrides: Partial<Config["projects"][number]["team"]
     agents: {
       claude: { command: "echo", args: [] },
       codex: { command: "echo", args: [] },
-      gemini: { command: "echo", args: [] },
+      antigravity: { command: "echo", args: [] },
     },
     teams: {
       workspaceDir: "/home/dev/teams",
@@ -75,34 +77,6 @@ function baseConfig(projectOverrides: Partial<Config["projects"][number]["team"]
       },
     ],
   } as unknown as Config;
-}
-
-function baseGoal(cycles: GoalCycle[] = []): ProductGoal {
-  return {
-    id: randomUUID(),
-    projectId: "alpha",
-    revision: 1,
-    status: "running",
-    title: "Multi-cycle improvement",
-    objective: "Ship checked changes across cycles",
-    successCriteria: "Checks pass and criteria are met",
-    nonGoals: [],
-    allowedPaths: ["src"],
-    evidence: [],
-    maxRuns: 4,
-    maxMinutes: 60,
-    maxMembers: 24,
-    parallelism: 2,
-    createdAt: NOW,
-    updatedAt: NOW,
-    deadlineAt: "2026-11-28T12:00:00.000Z",
-    lineup: LINEUP,
-    cycles,
-    memberCount: 0,
-    steering: [],
-    events: [],
-    outcomes: [],
-  };
 }
 
 function baseRun(overrides: Partial<TeamRun> = {}): TeamRun {
@@ -132,117 +106,6 @@ function baseRun(overrides: Partial<TeamRun> = {}): TeamRun {
     ...overrides,
   };
 }
-
-test("goal-cycle-digest advances CrossingDigest -> GoalDigest and bounds previousWork without leaking scores", () => {
-  const goal = baseGoal();
-  const team1Id = randomUUID();
-  const cycle1: GoalCycle = {
-    teamId: team1Id,
-    cycle: 1,
-    goalRevision: 1,
-    status: "ready-for-review",
-    startedAt: NOW,
-    finishedAt: NOW,
-    headCommit: COMMIT_B,
-    brief: {
-      title: "Feature 1",
-      problem: "Missing cache",
-      evidence: [{ source: "src/cache.ts", observation: "No cache layer" }],
-      dataShape: "Map<string, string>",
-      acceptance: ["Cache stores values"],
-      expectedOutcome: "Cache speeds up repeated lookups",
-      uiChanges: false,
-    },
-    assessment: {
-      verdictId: randomUUID(),
-      revision: 1,
-      head: COMMIT_B,
-      kind: "reviewed",
-      result: "not-met",
-      counts: { met: 0, notMet: 1, inconclusive: 0, pendingOwner: 0 },
-      criteria: [{ id: "c1", state: "not-met" }],
-      at: NOW,
-      progress: 42,
-    },
-    memberCount: 3,
-    class: "reviewed",
-    settledAt: NOW,
-  };
-  goal.cycles.push(cycle1);
-  const team1 = {
-    status: "ready-for-review",
-    revision: 1,
-    headCommit: COMMIT_B,
-    checks: [{ command: TEST_CHECK, status: "passed", startedAt: NOW, finishedAt: NOW, exitCode: 0, output: "", revision: 1 }],
-    changes: { headCommit: COMMIT_B, recordedAt: NOW, files: [{ path: "src/cache.ts", status: "added", added: 30, removed: 0 }], truncated: false },
-    tasks: [],
-    decisions: [{ id: "d1", memberId: "m1", revision: 1, question: "Keep TTL?", options: ["Yes", "No"], answer: "Yes, 60s", createdAt: NOW }],
-  } as unknown as TeamView;
-
-  const d1 = advanceGoalDigest(goal, cycle1, team1);
-  assert.ok(d1);
-  assert.equal(goalDigestSchema.safeParse(d1).success, true);
-  assert.ok(Buffer.byteLength(JSON.stringify(d1), "utf8") <= GOAL_DIGEST_LIMIT_BYTES);
-  goal.digest = d1;
-
-  const team2Id = randomUUID();
-  const cycle2: GoalCycle = {
-    teamId: team2Id,
-    cycle: 2,
-    goalRevision: 1,
-    status: "blocked",
-    startedAt: NOW,
-    finishedAt: NOW,
-    reason: "Tests failed on edge case",
-    memberCount: 2,
-    class: "failed",
-    settledAt: NOW,
-  };
-  goal.cycles.push(cycle2);
-  const team2 = {
-    status: "blocked",
-    revision: 1,
-    blockCode: "check-failed",
-    reason: "Tests failed on edge case",
-    checks: [{ command: TEST_CHECK, status: "failed", startedAt: NOW, finishedAt: NOW, exitCode: 1, output: "fail", revision: 1 }],
-    changes: { headCommit: COMMIT_B, recordedAt: NOW, files: [{ path: "src/edge.ts", status: "modified", added: 5, removed: 2 }], truncated: false },
-    tasks: [],
-    decisions: [{ id: "d2", memberId: "m2", revision: 1, question: "Handle empty input?", intentQuestions: [2], options: ["Throw", "Return null"], createdAt: NOW }],
-    review: { verdict: "changes-requested", summary: "Fix empty input", revision: 1 },
-  } as unknown as TeamView;
-
-  const crossing2 = buildCrossingDigest(cycle2, team2);
-  assert.equal(crossing2.outcome, "failed");
-  assert.ok(crossing2.failures.some(item => item.by === "receipt" && item.class === "check"));
-  assert.ok(crossing2.open.some(item => item.includes("intent check's questions 2")));
-
-  const punctuationBlockTeam = { ...team2, blockCode: "---" } as unknown as TeamView;
-  assert.ok(advanceGoalDigest(goal, { ...cycle2, brief: undefined }, punctuationBlockTeam));
-
-  const d2 = advanceGoalDigest(goal, cycle2, team2);
-  assert.ok(d2);
-  assert.equal(goalDigestSchema.safeParse(d2).success, true);
-  assert.ok(d2.failures.length > 0, "unresolved blocked cycle keeps failure receipts");
-  assert.ok(d2.touched.some(item => item.path === "src/cache.ts"));
-  assert.ok(d2.touched.some(item => item.path === "src/edge.ts"));
-  goal.digest = d2;
-
-  const previous = formatPreviousWork(goal);
-  assert.ok(previous.length >= 2 && previous.length <= 16);
-  assert.ok(previous[0]!.startsWith("Feature 1:"));
-  const carry = previous.at(-1)!;
-  assert.ok(carry.length <= 2000);
-  assert.match(carry, /src\/cache\.ts/);
-  assert.match(carry, /src\/edge\.ts/);
-  assert.match(carry, /Unresolved failures:/);
-  assert.ok(!carry.includes("Criteria:"), "evaluator criteria section must never leak into prompt previousWork");
-  assert.ok(!carry.includes("not-met"), "evaluator criterion verdicts must never leak into prompt previousWork");
-  assert.ok(!carry.includes("c1:"), "evaluator criterion ids must never leak into prompt previousWork");
-  assert.ok(!carry.includes("42"), "assessment progress/scores must never leak into prompt previousWork");
-
-  const legacyGoal = baseGoal([cycle1]);
-  assert.deepEqual(formatPreviousWork(legacyGoal), ["Feature 1: Cache speeds up repeated lookups"]);
-});
 
 test("team-warm-repair opts in for single-implementer round 1 check/review failures and falls back cleanly otherwise", () => {
   const implementerProfile: TeamModelProfile = LINEUP.implementers[0]!;
@@ -350,6 +213,7 @@ test("team-search-runtime validates project config, gates on mode, and drives li
       config,
       now: () => NOW,
       limited: () => new Set(),
+      startCandidateIds: () => ["imp-codex", "imp-claude", "imp-gemini"],
       requiredChecks: () => [TEST_CHECK],
       freeSessionSlots: () => 4,
       activeWorkerCount: () => 1,
@@ -479,7 +343,7 @@ test("team-search-runtime validates project config, gates on mode, and drives li
     {
       ...liveCase.member,
       memberId: chal2Id,
-      provider: "gemini",
+      provider: "antigravity",
       modelProfile: LINEUP.implementers[2],
     },
   );
@@ -694,6 +558,7 @@ test("TeamConsumer ignores losing search contestant late results and handles rea
     config,
     now: () => NOW,
     limited: () => new Set(),
+    startCandidateIds: () => [],
     requiredChecks: () => [TEST_CHECK],
     freeSessionSlots: () => 4,
     activeWorkerCount: () => 1,
@@ -824,4 +689,73 @@ test("ci-failure wake signals record safely, coalesce per (checkName, commit), a
     store.close();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("live and resumed searches keep the recorded start removals and recheck a queued challenger", t => {
+  const root = mkdtempSync(join(tmpdir(), "infinite-search-start-"));
+  const store = new EvidenceStore({ databasePath: evidenceDatabasePath(root), vaultKey: randomBytes(32) });
+  t.after(() => { store.close(); rmSync(root, { recursive: true, force: true }); });
+  store.register(configurationModule());
+  store.register(outcomeModule({ now: () => NOW }));
+  store.register(routingModule());
+  const recorder = new RoutingRecorder({ store, now: () => NOW, clock: () => 0 });
+  const lineup: TeamLineup = {
+    ...LINEUP,
+    implementers: [...LINEUP.implementers, { id: "contributor", label: "Contributor", provider: "opencode",
+      model: "meta/muse-spark", variant: "high", tier: "light", dataUse: "contributor" }],
+  };
+  const criterion: Criterion = {
+    id: "c1", origin: "owner", statement: "All tests pass", check: { kind: "command", command: commandDigest(TEST_CHECK) },
+    producer: "host", threshold: { kind: "pass" }, pinned: [{ path: "tests/a.test.ts", blob: "e".repeat(40) }], state: "active",
+  };
+  const launches: string[][] = [], limited = new Set<"claude" | "antigravity">(["claude"]);
+  const runtime = new TeamSearchRuntime({
+    config: baseConfig({ search: { mode: "live", start: "after-fail", share: 0.25, attempts: 3 } }),
+    now: () => NOW, limited: () => limited, startCandidateIds: (run, task) => recorder.startCandidateIds(run, task),
+    requiredChecks: () => [TEST_CHECK], freeSessionSlots: () => 4, activeWorkerCount: () => 1,
+    save: () => {}, event: () => {}, runCheckCommand: () => {}, captureCandidate: () => {},
+    startChallengers: (_h, _s, _t, _launch, profiles) => { launches.push(profiles.map(profile => profile.id)); },
+    cancelChallengerLaunch: () => {}, stopMember: () => {}, stopOperations: () => {}, integrateWinner: () => {}, releaseChampion: () => {}, pauseForBrake: () => {},
+  });
+  const champId = randomUUID();
+  const run = baseRun({
+    lineup,
+    routing: {
+      mode: "auto", requested: "auto", source: "saved", knobs: { ...ROUTING_DEFAULTS, points: ["start"] }, defaults: [],
+      algorithmVersion: COST_HEADROOM_ALGORITHM_VERSION, rewardVersion: REWARD_VERSION, digest: "e".repeat(64), periodEndedAt: NOW,
+    },
+    goal: {
+      id: randomUUID(), revision: 1, cycle: 1, successCriteria: "Pass tests", nonGoals: [], allowedPaths: ["src"], evidence: [], previousWork: [],
+      deadlineAt: "2026-11-28T20:00:00.000Z", maxMembers: 20,
+      record: { version: 1, criteria: [{ id: "c1", statement: "All tests pass", check: "command:npm test", producer: "host" }] },
+    },
+    tasks: [{ id: "t1", title: "Fix module", instructions: "Fix module", paths: ["src/mod.ts"], dependsOn: [], status: "running", memberId: champId,
+      criterionRefs: { objectiveVersion: 1, criteria: ["c1"] } }],
+    members: [{ runId: "r", memberId: champId, revision: 1, role: "implementer", provider: "codex", modelProfile: lineup.implementers[0], taskId: "t1",
+      sessionId: randomUUID(), title: "implementer: t1", status: "running", cwd: "/tmp/w1", baseCommit: COMMIT_A, prompt: "p", cursor: 0, stopRequestId: randomUUID() }],
+  });
+  const holder = { run };
+  const member = run.members[0]!, task = run.tasks[0]!;
+  const chosen = recorder.applyStart({ run, task, limited, featureMap: undefined, publishHeads: false, entryTools: false, objectiveDigest: false, codeMode: false });
+  assert.equal(chosen?.id, member.modelProfile?.id);
+  limited.clear();
+  for (let i = 0; i < 3; i++) runtime.admitTaskSearch(holder, member, task, { criterion, pinnedAtBase: true });
+  assert.equal(runtime.admitTaskSearch(holder, member, task, { criterion, pinnedAtBase: true })?.admitted, true);
+  const searchId = run.searches![0]!.id;
+  runtime.onGateCompleted(holder, searchId, { outcome: "fail", ms: 200, failures: 1 });
+  runtime.onMemberResult(holder, member);
+  runtime.onMemberCaptured(holder, searchId, { memberId: champId, commit: COMMIT_B, tree: TREE_B, scope: "ok", empty: false });
+  runtime.onGateCompleted(holder, searchId, { outcome: "fail", ms: 150, failures: 1, memberId: champId });
+  assert.deepEqual(launches, [["imp-gemini"]]);
+  const search = run.searches![0]!;
+  search.pending = ["contributor", "imp-claude", "imp-gemini"];
+  runtime.dispatchEvent(holder, searchId, { kind: "resume" });
+  assert.deepEqual(launches[1], ["imp-gemini"]);
+  const challenger = { ...member, memberId: randomUUID(), provider: "antigravity" as const, modelProfile: lineup.implementers[2], status: "queued" as const };
+  run.members.push(challenger);
+  runtime.dispatchEvent(holder, searchId, { kind: "started", launch: search.launches!, challengers: [{ memberId: challenger.memberId, profileId: "imp-gemini" }] });
+  assert.equal(runtime.refuseChallengerLaunch(holder, challenger), false);
+  limited.add("antigravity");
+  assert.equal(runtime.refuseChallengerLaunch(holder, challenger), true);
+  assert.equal(run.searches![0]!.contestants[1]?.left, "blocked");
 });

@@ -5,9 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { advanceEpoch, configurationModule } from "../packages/host/src/configuration-store.js";
 import { ComparisonPass } from "../packages/host/src/eval-comparison.js";
-import { readHoldoutPriorsForProfile } from "../packages/host/src/eval-priors.js";
+import { readHoldoutPriorsForProfile, readPriors } from "../packages/host/src/eval-priors.js";
 import { evalCorpusModule } from "../packages/host/src/eval-store.js";
-import { EVAL_TRIALS_MODULE, evalTrialsModule, SCHEMA_TRIALS_V1, SCHEMA_TRIALS_V2 } from "../packages/host/src/eval-trial-store.js";
+import { EVAL_TRIALS_MODULE, EVAL_TRIALS_VERSION, evalTrialsModule, SCHEMA_TRIALS_V1, SCHEMA_TRIALS_V2 } from "../packages/host/src/eval-trial-store.js";
 import { trialProfileKey } from "../packages/host/src/eval-trial-rules.js";
 import { EvidenceStore, evidenceDatabasePath } from "../packages/host/src/evidence/store.js";
 import { outcomeModule } from "../packages/host/src/outcome-store.js";
@@ -25,6 +25,43 @@ import { smallRun } from "./fixtures/team-prompt-run.js";
 import { mixedLineup } from "./team-fixture.js";
 
 const ago = (days: number) => new Date(Date.parse(NOW) - days * 86_400_000).toISOString();
+
+test("comparison keeps UI and coding trials in separate start cells for replay and holdout routing", t => {
+  const root = mkdtempSync(join(tmpdir(), "infinite-prior-tracks-"));
+  const store = new EvidenceStore({ databasePath: evidenceDatabasePath(root), vaultKey: Buffer.alloc(32, 2) });
+  t.after(() => { store.close(); rmSync(root, { recursive: true, force: true }); });
+  store.register(evalCorpusModule(store, () => NOW));
+  store.register(evalTrialsModule(store, () => NOW));
+  const tasks = seedTasks({ store }, 4, false);
+  const tracks = ["track4-product-ui", "track3-spec-coding"] as const;
+  store.write(tx => tasks.forEach((id, i) => {
+    const features = { role: "implementer", area: "core", kind: "bugfix", track: tracks[i % 2], risk: "normal", featureVersion: 1 };
+    tx.run("UPDATE eval_tasks SET payload = ? WHERE task_id = ?", tx.seal("eval_tasks", id, { features }), id);
+    if (i >= 2) tx.run("UPDATE eval_groups SET holdout = 1, set_at = ? WHERE group_id = ?", NOW, groupId(i));
+  }));
+  const pass = new ComparisonPass({ store, now: () => NOW, config: { projects: [] } });
+  for (const [kind, ids] of [["compare", tasks.slice(0, 2)], ["confirm", tasks.slice(2)]] as const) {
+    seedJob({ store }, { jobId: kind, kind, tasks: ids });
+    seedTrials({ store }, kind, ids, [[0, 3], [3, 0]]);
+    assert.equal(pass.step(), "reported");
+  }
+  store.read(db => {
+    const project = { id: PROJECT, team: { features: { areas: [{ id: "core" }] } } };
+    const target: RoutingTarget = { projectRef: db.index("project", PROJECT), projectId: PROJECT, areaRef: db.index("area", "core"),
+      area: "core", kind: "bugfix", track: tracks[1], featureMapRef: "fm", featureVersion: 1, point: "start" };
+    const replay = readPriors(db, project, "dev").filter(prior => prior.profileId === PROFILE_A.id);
+    const rows = readHoldoutPriorsForProfile(db, target.projectRef, identityOf(PROFILE_A), NOW);
+    const current = { epoch: 1, promptVersion: "live" };
+    assert.equal(replay.length, 2);
+    assert.equal(rows.length, 2);
+    for (const priors of [replay, { rows, expectedPromptVersion: rows[0]!.promptVersion }]) {
+      const reward = posterior([], target, current, NOW, 1, undefined, priors).reward;
+      assert.deepEqual(reward.map(record => record.posterior), [{ a: 1, b: 1 }, { a: 1, b: 4 }, { a: 4, b: 4 }]);
+      const escalation: RoutingTarget = { ...target, point: "escalation" };
+      assert.deepEqual(posterior([], escalation, current, NOW, 1, undefined, priors), posterior([], escalation, current, NOW, 1));
+    }
+  });
+});
 
 test("reward blends one decayed holdout budget across project and cell, then live failures dominate", () => {
   const target: RoutingTarget = { projectRef: "p", areaRef: "core", kind: "fix", featureMapRef: "fm", featureVersion: 1, point: "start" };
@@ -75,13 +112,13 @@ test("opening a v2 trial store preserves old priors as dev and keeps them out of
   try {
     migrated.register(evalTrialsModule(migrated, () => NOW));
     assert.equal(migrated.status().modules[EVAL_TRIALS_MODULE], "ready");
-    const row = migrated.read(db => db.get("SELECT prior_id, set_kind, trials, resolved FROM eval_priors"));
-    assert.deepEqual({ ...row }, { prior_id: "old", set_kind: "dev", trials: 4, resolved: 3 });
+    const row = migrated.read(db => db.get("SELECT prior_id, set_kind, track, trials, resolved FROM eval_priors"));
+    assert.deepEqual({ ...row }, { prior_id: "old", set_kind: "dev", track: null, trials: 4, resolved: 3 });
     const holdout = () => migrated.read(db => readHoldoutPriorsForProfile(db, "project", identityOf(PROFILE_A), NOW));
     assert.deepEqual(holdout(), []);
     migrated.write(tx => tx.run("UPDATE eval_priors SET set_kind = 'holdout' WHERE prior_id = 'old'"));
     assert.equal(holdout().length, 1);
-    migrated.write(tx => tx.run("UPDATE schema_modules SET version = 4, read_version = 4 WHERE name = ?", EVAL_TRIALS_MODULE));
+    migrated.write(tx => tx.run("UPDATE schema_modules SET version = ?, read_version = ? WHERE name = ?", EVAL_TRIALS_VERSION + 1, EVAL_TRIALS_VERSION + 1, EVAL_TRIALS_MODULE));
     assert.deepEqual(holdout(), []);
   } finally {
     migrated.close();
@@ -138,6 +175,9 @@ test("decision and status agree before eval is installed, after compare and conf
       assert.deepEqual(score(), { ...neutral, decision: legacyDecision, status: confirmed.status });
       run.routing = currentPin;
     }
+    const escalation = store.read(db => evaluateImplementer(db, input, startFrame(input), { taskKey: "task", key: "escalation" }, NOW,
+      false, { point: "escalation", named: null }))!;
+    assert.deepEqual(escalation.payload.candidates.map(candidate => candidate.thetaMean), [0.5, 0.5]);
     assert.deepEqual(store.read(db => db.all("SELECT job_id, set_kind, count(*) AS n FROM eval_priors GROUP BY job_id, set_kind ORDER BY job_id"))
       .map(row => ({ ...row })), [{ job_id: "compare", set_kind: "dev", n: 2 }, { job_id: "confirm", set_kind: "holdout", n: 2 }]);
 

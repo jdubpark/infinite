@@ -103,15 +103,19 @@ The owner installs root-owned provider ceilings with `deploy/ubuntu/install-ceil
 
 ## Session environment files
 
-The provider wrappers load owner-managed files from `/usr/local/libexec/infinite`: sorted `secrets/*.env` files first, then `android.env`, then `projects/PROJECT_ID.env` for a safe project ID. Later values override earlier values. The host sets `INFINITE_PROJECT_ID` from the session's project; the wrapper uses it only to select that project's file. Create `secrets/` and `projects/` as `root:infinite-agent` mode `0750`, and keep files `root:infinite-agent` mode `0640` so the agent can read them without changing them.
+For member launches the provider wrappers load owner-managed files from `/usr/local/libexec/infinite`: sorted `secrets/*.env` files first, then `android.env`, then `projects/PROJECT_ID.env` for a safe project ID. Later values override earlier values. The host sets `INFINITE_PROJECT_ID` from the session's project; the wrapper uses it only to select that project's file. Create `secrets/` and `projects/` as `root:infinite-agent` mode `0750`, and keep files `root:infinite-agent` mode `0640` so the agent can read them without changing them.
 
 Each non-comment line is `KEY=value`. Values are literal text after the first `=`: the loader does not expand variables, process quotes, or evaluate shell syntax. `PATH_APPEND` appends its value to the wrapper's `PATH`. The loader skips unreadable files silently and skips non-regular files, files not owned by root or the agent, and world-writable files with a one-line warning. It never accepts `PATH`, `HOME`, `SHELL`, `TMPDIR`, `LD_*`, `XDG_*`, `INFINITE_*`, `SUDO_*`, wrapper-owned variables, `OPENCODE_SERVER_*`, `OPENCODE_CONFIG_CONTENT`, any key starting with `_`, any variable the host already set in the session (files are additive), or shell-interpreted names (`IFS`, `OPTIND`, `PS1`..`PS4`, `PWD`, `ENV`, `BASH_ENV`, `CDPATH`, locale variables) from files; a trailing carriage return is stripped. Any assignment a shell would reject (readonly or arithmetic names) is probed in a subshell first and skipped with a warning, so no file line can abort a launch. The installer never executes or parses a wrapper to decide where the hook goes: it patches a wrapper only when its first lines, through `export SHELL=/bin/bash`, are byte-identical to the shipped `deploy/ubuntu/agent-wrapper.sh` (`deploy/ubuntu/agent-anchor.sh`), and inserts the hook right after that known straight-line prefix. Drift after the anchor is allowed; a wrapper that differs before the anchor is refused with a message to reconcile it by hand. The patched copy is re-verified the same way before it replaces the original, and owner, group and mode are preserved.
 
-After updating the release checkout, install the loader and patch installed provider wrappers with `sudo sh deploy/ubuntu/install-agent-env.sh`. The script is offline and idempotent; it makes a `.before-agent-env-TIMESTAMP` copy before each wrapper patch. To patch an installed wrapper manually, insert this line immediately after `export SHELL=/bin/bash`:
+The loader rejects runtime startup and code-loading settings in all three file locations, including root-owned files. The following names are denied.
 
-```sh
-[ -r /usr/local/libexec/infinite/agent-env.sh ] && . /usr/local/libexec/infinite/agent-env.sh && infinite_load_env /usr/local/libexec/infinite "${INFINITE_PROJECT_ID:-}"
-```
+- Node and OpenCode — `NODE_OPTIONS`, `NODE_PATH`, `NODE_REPL_*`, `OPENCODE_BIN_PATH`.
+- Python, Ruby and Perl — `PYTHONSTARTUP`, `PYTHONPATH`, `PYTHONHOME`, `PYTHONUSERBASE`, `PYTHONBREAKPOINT`, `RUBYOPT`, `RUBYLIB`, `PERL5OPT`, `PERL5LIB`, `PERLLIB`, `PERL5DB`.
+- Java and .NET — `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`, `DOTNET_STARTUP_HOOKS`, `DOTNET_ADDITIONAL_DEPS`, `CORECLR_PROFILER*`, `COR_PROFILER*`.
+- Toolchains and native libraries — `GOFLAGS`, `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, `OPENSSL_CONF`, `OPENSSL_ENGINES`, `OPENSSL_MODULES`, `LD_*`, `DYLD_*`.
+- Git — `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_ASKPASS`, `GIT_PROXY_COMMAND`, `GIT_EXTERNAL_DIFF`, `GIT_EXEC_PATH`, `GIT_TEMPLATE_DIR`, `GIT_CONFIG`, `GIT_CONFIG_*`.
+
+After updating the release checkout, run `sudo sh deploy/ubuntu/install-agent-env.sh`. It installs the loader and patches member wrappers offline. It replaces the previous loader hook, keeps a timestamped backup, and leaves a current hook in place on subsequent runs. Reviewer turns skip the loader entirely. Reinstall the complete shipped wrappers and sudoers policy to enable them. [Permission reviewer CLIs](#permission-reviewer-clis)
 
 Add `INFINITE_PROJECT_ID` to sudoers `env_keep`, validate the policy with `visudo -cf`, and restart the host service for new sessions to receive the ID. Existing sessions retain their original environment until recreated.
 
@@ -159,15 +163,60 @@ sudo install -o root -g root -m 0755 deploy/ubuntu/agent-wrapper.sh \
   /usr/local/libexec/infinite/codex-app-server
 ```
 
-OpenCode 2 needs the isolation in the same wrapper. Install `agent-wrapper.sh` as the `opencode` launcher and create the empty configuration directory it points at; the wrapper activates only for launches that carry `--standalone`, and OpenCode 1 launches are unchanged. The sudoers file does not change.
+OpenCode 2 needs both the isolation in the same wrapper and the host-wide managed policy in `/etc/opencode/opencode.json` (`/usr/bin/python3` must also be present so the host can verify `/etc/opencode` has no extended access ACLs). Install `agent-wrapper.sh` as the `opencode` launcher, create the empty configuration directory it points at, and install `deploy/ubuntu/opencode.json` as the sole file in `/etc/opencode`; the wrapper activates only for launches that carry `--standalone`, and OpenCode 1 launches are unchanged.
 
 ```sh
 sudo install -o root -g root -m 0755 deploy/ubuntu/agent-wrapper.sh \
   /usr/local/libexec/infinite/opencode
 sudo install -d -o root -g root -m 0555 /usr/local/libexec/infinite/opencode-config
+sudo install -d -o root -g root -m 0755 /etc/opencode
+sudo install -o root -g root -m 0644 deploy/ubuntu/opencode.json /etc/opencode/opencode.json
 ```
 
-Until both exist the host refuses OpenCode 2 members and reviewer turns, because its `opencode debug config --standalone` check finds the agent account's own configuration directory.
+Keep `/etc/opencode` free of symlinks, extra files, and extended access ACLs. Until the wrapper, empty configuration directory, and `/etc/opencode/opencode.json` are all in place, the host refuses OpenCode 2 members and reviewer turns before `opencode debug config --standalone` runs.
+
+### Permission reviewer CLIs
+
+Reviewer turns use a shared, administrator-installed CLI tree under `/opt/infinite-reviewer/v1/bin`. This includes OpenCode's version probe, configuration check, tool check, and final run. With `INFINITE_REVIEWER=1` the wrapper loads zero environment files and skips workspace trust registration.
+
+Build the approved provider versions as the unprivileged build user in a fresh staging directory.
+
+```sh
+STAGING=$(mktemp -d)
+npm install -g --prefix "$STAGING" "@anthropic-ai/claude-code@${CLAUDE_VERSION:?}" "opencode-ai@${OPENCODE_VERSION:?}"
+```
+
+Publish the entire prefix, including the packages that the executable links resolve into. Keep provider releases under `/usr/local/lib/infinite-reviewer` so they survive application upgrades. Use a staging directory under the administrator's control during the copy.
+
+```sh
+set -e
+reviewer_store=/usr/local/lib/infinite-reviewer
+sudo install -d -o root -g root -m 0755 "$reviewer_store"
+release=$(sudo mktemp -d "$reviewer_store/release.XXXXXXXX")
+sudo cp -RP "${STAGING:?}/." "$release/"
+sudo chown -hR root:root "$release"
+sudo chmod -R a+rX,go-w "$release"
+sudo ln -s "$release" "$release.next"
+sudo mv -Tf "$release.next" "$reviewer_store/v1"
+
+runtime_root=/opt/infinite-reviewer
+if [ ! -e "$runtime_root" ] && [ ! -L "$runtime_root" ]; then
+  sudo ln -sT "$reviewer_store" "$runtime_root"
+fi
+if [ "$(readlink -f "$runtime_root")" != "$reviewer_store" ] && [ "$(readlink "$runtime_root/v1")" != "$reviewer_store/v1" ]; then
+  sudo ln -sT "$reviewer_store/v1" "$runtime_root/v1"
+fi
+
+for provider in claude opencode; do
+  sudo install -o root -g root -m 0755 deploy/ubuntu/agent-wrapper.sh "/usr/local/libexec/infinite/$provider"
+done
+sudo visudo -cf deploy/ubuntu/infinite.sudoers &&
+  sudo install -o root -g root -m 0440 deploy/ubuntu/infinite.sudoers /etc/sudoers.d/infinite
+```
+
+The instance renderer reserves the name `reviewer`, because that instance's release pointer would be `/opt/infinite-reviewer`. [Instance names](instances.md)
+
+For a named instance install its rendered wrapper and sudoers policy in their instance-specific destinations. All instances use the same reviewer CLI prefix. A change to the shipped wrapper also requires updating the default and rendered wrapper fingerprints in `packages/host/src/reviewer-isolation.ts`. The host requests the reviewer marker explicitly through sudo, so the installed policy must allow `INFINITE_REVIEWER` in `env_keep`. Before each sudo reviewer turn the host checks the installed wrapper and both executable paths, including intermediate symlinks. A failed check returns `unsupported` and logs the deployment step. The CLI still reads provider credentials and other account state from the agent's writable `$HOME`. [Permission reviewer security](../../docs/security.md)
 
 Run initialization as the control user, using the actual tailnet name and an already-created project directory:
 

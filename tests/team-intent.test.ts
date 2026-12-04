@@ -449,8 +449,24 @@ test("waiting meets answers", () => {
   }
 });
 
+test("autonomous plans retain an independent checker through a provider limit and block if the recorded author leaves none", () => {
+  const { intent, host } = hostAndIntent();
+  host.limitedSet.add(ASTRA.provider);
+  const holder = holderOf();
+  assert.equal(intent.hold(holder, planOf(holder)), true);
+  assert.equal(intent.step(holder), true);
+  assert.equal(host.prepared[0]?.prebuilt?.profile.id, ASTRA.id);
+
+  const legacy = holderOf();
+  const plan = planOf(legacy);
+  plan.modelProfile = ASTRA;
+  assert.equal(intent.hold(legacy, plan), true);
+  assert.equal(host.blocks.length, 1);
+  assert.equal(host.consumed.length, 0);
+});
+
 test("a skip never loses the plan", () => {
-  const noProfile = holderOf(runOf({ lineup: SAME_FAMILY_LINEUP }));
+  const noProfile = holderOf(runOf({ lineup: SAME_FAMILY_LINEUP, autonomy: "supervised" }));
   const noProfileHost = hostAndIntent();
   assert.equal(noProfileHost.intent.hold(noProfile, planOf(noProfile)), false);
   assert.equal(stateOf(noProfile).reason, "no-eligible-profile");

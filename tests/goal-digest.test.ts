@@ -1,10 +1,23 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
+import { randomBytes, randomUUID } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import * as goal from "../packages/host/src/goal-digest.js";
 import * as crossing from "../packages/host/src/crossing-digest.js";
 import type { CriterionInput, EndedCycle, GoalDigest, HistoryLineInput } from "../packages/host/src/goal-digest.js";
 import type { ClaimInput, CrossingDigest, HostInput } from "../packages/host/src/crossing-digest.js";
+import { formatPreviousWork } from "../packages/host/src/goal-cycle-digest.js";
+import { keptCycles } from "../packages/host/src/goal-standing.js";
+import type { GoalCycle, ProductGoal } from "../packages/host/src/goal-types.js";
+import { GoalService } from "../packages/host/src/goals.js";
+import { TeamError, type TeamService } from "../packages/host/src/teams.js";
+import type { CreateTeam, TeamGoalContext, TeamLineup, TeamView } from "../packages/host/src/team-types.js";
+import { emptyRollup } from "../packages/host/src/team-usage.js";
+import type { Config } from "../packages/host/src/types.js";
+import { unseal, writeSealed } from "../packages/host/src/vault.js";
 
 const { goalDigestSchema } = goal;
 const { OMITTED_MAX } = crossing;
@@ -538,4 +551,429 @@ test("pin: a criterion and its check label are normalized by the text rule", () 
   const expected = ["a", escape(0x200e), "b", char(0x0a), "c", escape(0x202e), "d"].join("");
   const digest = valid(goal.nextGoalDigest(undefined, { ...richCycle(1), criteria: [{ criterion: raw, status: "met", check: raw }] }));
   assert.deepEqual(digest.criteria, [{ criterion: expected, status: "met", check: expected }]);
+});
+
+test("pin: fitGoalDigest clears failures when reviewedHead is present and drops claim failures only when claimsUnavailable is true", () => {
+  const withClaimFailure = {
+    ...stored({ history: 4, claims: 4, paths: 4 }),
+    handles: { runId: runId(40) },
+    omitted: { cycles: 24, touched: 0, failures: 2, decisions: 1, open: 1, criteria: 0 },
+  };
+  const kept = valid(goal.fitGoalDigest(withClaimFailure), "claim failure kept without claimsUnavailable");
+  assert.equal(kept.failures.some(row => row.by === "claim"), true);
+  assert.equal(kept.omitted.failures, 2);
+
+  const unavailable = valid(goal.fitGoalDigest({ ...withClaimFailure, claimsUnavailable: true }), "claimsUnavailable drops claim rows");
+  assert.equal(unavailable.claimsUnavailable, true);
+  assert.equal(unavailable.failures.every(row => row.by === "receipt"), true);
+  assert.equal(unavailable.failures.length, 2);
+  assert.deepEqual([unavailable.decisions, unavailable.open], [[], []]);
+  assert.equal(unavailable.omitted.decisions, 0);
+  assert.equal(unavailable.omitted.open, 0);
+
+  const reviewed = valid(goal.fitGoalDigest({ ...withClaimFailure, handles: { runId: runId(40), reviewedHead: sha(40) } }), "reviewedHead clears failures");
+  assert.deepEqual(reviewed.failures, []);
+  assert.equal(reviewed.omitted.failures, 0);
+});
+
+test("GoalService restore normalizes digests, preserves reopened finite cycles, uses rollback-safe tombstones, and keeps rejected digests hidden across production fold", async () => {
+  const NOW = "2026-11-28T10:00:00.000Z";
+  const FUTURE = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+  const lineup: TeamLineup = {
+    coordinator: { id: "coord", label: "Coordinator", provider: "claude", model: "claude-opus-5-5", effort: "high", tier: "strong" },
+    implementers: [{ id: "imp", label: "Imp", provider: "codex", model: "gpt-6-luna", effort: "high", tier: "light" }],
+    integrator: { id: "integ", label: "Integrator", provider: "claude", model: "claude-opus-5-5", effort: "high", tier: "strong" },
+    reviewer: { id: "rev", label: "Reviewer", provider: "claude", model: "claude-opus-5-5", effort: "high", tier: "strong" },
+    evaluators: [{ id: "eval", label: "Eval", provider: "codex", model: "gpt-6-astra", effort: "high", tier: "strong" }],
+  };
+  const makeGoal = (id: string, cycles: GoalCycle[], extra: Partial<ProductGoal> = {}): ProductGoal => ({
+    id,
+    projectId: "alpha",
+    revision: 1,
+    status: "running",
+    title: "Restore digest test",
+    objective: "Verify persisted digest boundaries",
+    successCriteria: "Checks pass",
+    nonGoals: [],
+    allowedPaths: ["src"],
+    evidence: [],
+    maxMinutes: 60,
+    maxMembers: 24,
+    parallelism: 2,
+    createdAt: NOW,
+    updatedAt: NOW,
+    deadlineAt: FUTURE,
+    lineup,
+    cycles,
+    memberCount: cycles.length,
+    steering: [],
+    events: [],
+    outcomes: [],
+    ...extra,
+  });
+  const baseRun = must(crossing.hostDigest({
+    outcome: "failed",
+    changed: [{ path: "src/cache.ts", op: "changed" }],
+    failures: [{ signal: "exit 1", where: "npm test", class: "check" }],
+  }));
+  const team1Id = randomUUID();
+  const team2Id = randomUUID();
+  const cycle1: GoalCycle = { teamId: team1Id, cycle: 1, goalRevision: 1, status: "ready-for-review", startedAt: NOW, finishedAt: NOW, headCommit: sha(1), memberCount: 1 };
+  const cycle2: GoalCycle = { teamId: team2Id, cycle: 2, goalRevision: 1, status: "blocked", startedAt: NOW, finishedAt: NOW, memberCount: 1 };
+  const activeCycle2: GoalCycle = { teamId: team2Id, cycle: 2, goalRevision: 1, status: "implementing", startedAt: NOW, memberCount: 1 };
+  const reopenedCycle2: GoalCycle = { teamId: team2Id, cycle: 2, goalRevision: 1, status: "planning", startedAt: NOW, finishedAt: NOW, memberCount: 1 };
+  const d1 = valid(goal.nextGoalDigest(undefined, ended(1, baseRun, { status: "ready-for-review", handles: { runId: team1Id, reviewedHead: sha(1) } })));
+  const d2 = valid(goal.nextGoalDigest(d1, ended(2, baseRun, { handles: { runId: team2Id } })));
+
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "inf-goal-digest-service-")));
+  const key = randomBytes(32);
+  try {
+    const restoreDir = join(root, "restore");
+    const restoreGoals = join(restoreDir, "goals");
+    mkdirSync(restoreGoals, { recursive: true, mode: 0o700 });
+    const bloatedId = randomUUID();
+    const malformedId = randomUUID();
+    const prematureId = randomUUID();
+    const reopenedId = randomUUID();
+    const recoveredId = randomUUID();
+    const evictedRecoveredId = randomUUID();
+    const upgradeBlockedId = randomUUID();
+    const upgradeRecoveredId = randomUUID();
+    const malformedEndedAsId = randomUUID();
+    const reviewedStaleEndedAsId = randomUUID();
+    const foldedContradictionId = randomUUID();
+    const foldedEvictedContradictionId = randomUUID();
+    const missingHeadId = randomUUID();
+    const contradictoryOriginId = randomUUID();
+    const unsupportedHeadId = randomUUID();
+    const bloatedFile = join(restoreGoals, `${bloatedId}.sealed`);
+    const malformedFile = join(restoreGoals, `${malformedId}.sealed`);
+    const prematureFile = join(restoreGoals, `${prematureId}.sealed`);
+    const reopenedFile = join(restoreGoals, `${reopenedId}.sealed`);
+    const recoveredFile = join(restoreGoals, `${recoveredId}.sealed`);
+    const evictedRecoveredFile = join(restoreGoals, `${evictedRecoveredId}.sealed`);
+    const upgradeBlockedFile = join(restoreGoals, `${upgradeBlockedId}.sealed`);
+    const upgradeRecoveredFile = join(restoreGoals, `${upgradeRecoveredId}.sealed`);
+    const malformedEndedAsFile = join(restoreGoals, `${malformedEndedAsId}.sealed`);
+    const reviewedStaleEndedAsFile = join(restoreGoals, `${reviewedStaleEndedAsId}.sealed`);
+    const foldedContradictionFile = join(restoreGoals, `${foldedContradictionId}.sealed`);
+    const foldedEvictedContradictionFile = join(restoreGoals, `${foldedEvictedContradictionId}.sealed`);
+    const missingHeadFile = join(restoreGoals, `${missingHeadId}.sealed`);
+    const contradictoryOriginFile = join(restoreGoals, `${contradictoryOriginId}.sealed`);
+    const unsupportedHeadFile = join(restoreGoals, `${unsupportedHeadId}.sealed`);
+    const evictedBlocked = valid(goal.fitGoalDigest({
+      ...stored({ history: 200, claims: 220, paths: 4 }),
+      cycle: 2,
+      history: [{ cycle: 2, status: "blocked", line: `blocked ${'"'.repeat(200)}` }],
+      handles: { runId: team2Id },
+    }), "evicted blocked digest");
+    assert.deepEqual(evictedBlocked.history, []);
+    assert.equal(evictedBlocked.omitted.cycles, 2);
+    const evictedReviewed = valid(goal.fitGoalDigest({
+      ...stored({ history: 200, claims: 220, paths: 4 }),
+      cycle: 1,
+      history: [{ cycle: 1, status: "ready-for-review", line: `reviewed ${'"'.repeat(200)}` }],
+      handles: { runId: team1Id, reviewedHead: sha(1) },
+    }), "evicted reviewed digest");
+    assert.deepEqual(evictedReviewed.history, []);
+    const oversizedFoldedContradiction = {
+      ...stored({ history: 200, claims: 220, paths: 4 }),
+      cycle: 1,
+      history: [{ cycle: 1, status: "ready-for-review", line: `reviewed ${'"'.repeat(200)}` }],
+      handles: { runId: team1Id },
+    };
+    assert.deepEqual(valid(goal.fitGoalDigest(oversizedFoldedContradiction), "oversized folded raw").history, []);
+
+    writeSealed(bloatedFile, key, `goal:${bloatedId}`, {
+      goal: makeGoal(bloatedId, [cycle1, cycle2], { digest: { ...d2, open: Array.from({ length: 10 }, (_, index) => `restored-open-${index}-${"y".repeat(200)}`) } as unknown as GoalDigest }),
+      fingerprint: "fp-bloated",
+      receipts: {},
+    });
+    writeSealed(malformedFile, key, `goal:${malformedId}`, {
+      goal: makeGoal(malformedId, [cycle1, cycle2], { digest: { v: 1, cycle: 5, handles: { runId: "not-a-uuid" }, outsideContent: "bad" } as unknown as GoalDigest }),
+      fingerprint: "fp-malformed",
+      receipts: {},
+    });
+    writeSealed(prematureFile, key, `goal:${prematureId}`, {
+      goal: makeGoal(prematureId, [cycle1, activeCycle2], { digest: d2 }),
+      fingerprint: "fp-premature",
+      receipts: {},
+    });
+    writeSealed(reopenedFile, key, `goal:${reopenedId}`, {
+      goal: makeGoal(reopenedId, [cycle1, reopenedCycle2], { digest: d2 }),
+      fingerprint: "fp-reopened",
+      receipts: {},
+    });
+    writeSealed(recoveredFile, key, `goal:${recoveredId}`, {
+      goal: makeGoal(recoveredId, [cycle1, { ...cycle2, status: "ready-for-review", headCommit: sha(2) }], { digest: d2 }),
+      fingerprint: "fp-recovered",
+      receipts: {},
+    });
+    writeSealed(evictedRecoveredFile, key, `goal:${evictedRecoveredId}`, {
+      goal: makeGoal(evictedRecoveredId, [cycle1, { ...cycle2, status: "ready-for-review", headCommit: sha(2) }], { digest: evictedBlocked }),
+      digestOrigin: { cycle: 2, status: "blocked" },
+      fingerprint: "fp-evicted-recovered",
+      receipts: {},
+    });
+    writeSealed(upgradeBlockedFile, key, `goal:${upgradeBlockedId}`, {
+      goal: makeGoal(upgradeBlockedId, [cycle1, cycle2], { digest: evictedBlocked }),
+      endedAs: { teamId: team2Id, status: "blocked" },
+      fingerprint: "fp-upgrade-blocked",
+      receipts: {},
+    });
+    writeSealed(upgradeRecoveredFile, key, `goal:${upgradeRecoveredId}`, {
+      goal: makeGoal(upgradeRecoveredId, [cycle1, { ...cycle2, status: "ready-for-review", headCommit: sha(2) }], { digest: evictedBlocked }),
+      endedAs: { teamId: team2Id, status: "blocked" },
+      fingerprint: "fp-upgrade-recovered",
+      receipts: {},
+    });
+    writeSealed(malformedEndedAsFile, key, `goal:${malformedEndedAsId}`, {
+      goal: makeGoal(malformedEndedAsId, [cycle1, cycle2], { digest: evictedBlocked }),
+      endedAs: { teamId: team2Id, status: 42 },
+      fingerprint: "fp-malformed-ended-as",
+      receipts: {},
+    });
+    writeSealed(reviewedStaleEndedAsFile, key, `goal:${reviewedStaleEndedAsId}`, {
+      goal: makeGoal(reviewedStaleEndedAsId, [cycle1], { digest: evictedReviewed }),
+      endedAs: { teamId: team1Id, status: "blocked" },
+      fingerprint: "fp-reviewed-stale-ended-as",
+      receipts: {},
+    });
+    writeSealed(foldedContradictionFile, key, `goal:${foldedContradictionId}`, {
+      goal: makeGoal(foldedContradictionId, [], { cycleTotals: { reviewed: 1, "no-change": 0, failed: 0, excluded: 0 }, digest: d1 }),
+      digestOrigin: { cycle: 1, status: "blocked" },
+      fingerprint: "fp-folded-contradiction",
+      receipts: {},
+    });
+    writeSealed(foldedEvictedContradictionFile, key, `goal:${foldedEvictedContradictionId}`, {
+      goal: makeGoal(foldedEvictedContradictionId, [], { cycleTotals: { reviewed: 1, "no-change": 0, failed: 0, excluded: 0 }, digest: oversizedFoldedContradiction as unknown as GoalDigest }),
+      digestOrigin: { cycle: 1, status: "blocked" },
+      fingerprint: "fp-folded-evicted-contradiction",
+      receipts: {},
+    });
+    writeSealed(missingHeadFile, key, `goal:${missingHeadId}`, {
+      goal: makeGoal(missingHeadId, [cycle1], { digest: { ...d1, handles: { runId: team1Id }, failures: d2.failures } as unknown as GoalDigest }),
+      fingerprint: "fp-missing-head",
+      receipts: {},
+    });
+    writeSealed(contradictoryOriginFile, key, `goal:${contradictoryOriginId}`, {
+      goal: makeGoal(contradictoryOriginId, [cycle1], { digest: { ...d1, handles: { runId: team1Id }, failures: d2.failures } as unknown as GoalDigest }),
+      digestOrigin: { cycle: 1, status: "blocked" },
+      fingerprint: "fp-contradictory-origin",
+      receipts: {},
+    });
+    writeSealed(unsupportedHeadFile, key, `goal:${unsupportedHeadId}`, {
+      goal: makeGoal(unsupportedHeadId, [{ ...cycle1, headCommit: undefined }], { digest: { ...d1, failures: d2.failures } as unknown as GoalDigest }),
+      fingerprint: "fp-unsupported-head",
+      receipts: {},
+    });
+
+    const missingTeams = { get() { throw new TeamError(404, "team-not-found", "missing"); } } as unknown as TeamService;
+    const restoreConfig = { stateDir: restoreDir, projects: [], teams: { workspaceDir: join(restoreDir, "teams"), lineup } } as unknown as Config;
+
+    const service = new GoalService(restoreConfig, key, missingTeams);
+    const loadedBloated = service.get(bloatedId);
+    assert.ok(loadedBloated.digest);
+    valid(loadedBloated.digest, "restored bloated");
+    assert.deepEqual(unseal<{ goal: ProductGoal }>(key, `goal:${bloatedId}`, readFileSync(bloatedFile, "utf8")).goal.digest, loadedBloated.digest);
+    assert.deepEqual(service.get(reopenedId).digest, d2);
+    assert.deepEqual(service.get(recoveredId).digest, d2);
+    assert.deepEqual(service.get(evictedRecoveredId).digest, evictedBlocked);
+    assert.deepEqual(service.get(upgradeBlockedId).digest, evictedBlocked);
+    assert.deepEqual(service.get(upgradeRecoveredId).digest, evictedBlocked);
+    assert.deepEqual(service.get(malformedEndedAsId).digest, evictedBlocked);
+    assert.deepEqual(service.get(reviewedStaleEndedAsId).digest, evictedReviewed);
+    const upgradedRecord = unseal<{ goal: ProductGoal; digestOrigin?: { cycle: number; status: string }; endedAs?: unknown }>(key, `goal:${upgradeBlockedId}`, readFileSync(upgradeBlockedFile, "utf8"));
+    assert.deepEqual(upgradedRecord.digestOrigin, { cycle: 2, status: "blocked" });
+    assert.deepEqual(unseal<{ digestOrigin?: { cycle: number; status: string } }>(key, `goal:${upgradeRecoveredId}`, readFileSync(upgradeRecoveredFile, "utf8")).digestOrigin, { cycle: 2, status: "blocked" });
+    assert.deepEqual(unseal<{ digestOrigin?: { cycle: number; status: string } }>(key, `goal:${reviewedStaleEndedAsId}`, readFileSync(reviewedStaleEndedAsFile, "utf8")).digestOrigin, { cycle: 1, status: "ready-for-review" });
+    assert.equal("digest" in service.get(foldedContradictionId), false);
+    assert.equal("digest" in service.get(foldedEvictedContradictionId), false);
+    assert.equal("digest" in service.get(missingHeadId), false);
+    assert.equal("digest" in service.get(contradictoryOriginId), false);
+    assert.equal("digest" in service.get(unsupportedHeadId), false);
+    assert.equal("digest" in service.get(prematureId), false);
+    assert.equal((unseal<{ goal: ProductGoal }>(key, `goal:${unsupportedHeadId}`, readFileSync(unsupportedHeadFile, "utf8")).goal.digest as unknown as Record<string, unknown>).v, 0);
+    assert.equal((unseal<{ goal: ProductGoal }>(key, `goal:${contradictoryOriginId}`, readFileSync(contradictoryOriginFile, "utf8")).goal.digest as unknown as Record<string, unknown>).v, 0);
+    assert.equal((unseal<{ goal: ProductGoal }>(key, `goal:${foldedContradictionId}`, readFileSync(foldedContradictionFile, "utf8")).goal.digest as unknown as Record<string, unknown>).v, 0);
+    assert.equal((unseal<{ goal: ProductGoal }>(key, `goal:${foldedEvictedContradictionId}`, readFileSync(foldedEvictedContradictionFile, "utf8")).goal.digest as unknown as Record<string, unknown>).v, 0);
+
+    const tombstone = unseal<{ goal: ProductGoal }>(key, `goal:${prematureId}`, readFileSync(prematureFile, "utf8")).goal.digest as unknown as Record<string, unknown>;
+    assert.equal(tombstone.v, 0);
+    assert.deepEqual(tombstone.history, []);
+    assert.deepEqual(tombstone.touched, []);
+    assert.deepEqual(tombstone.failures, []);
+    assert.deepEqual(tombstone.decisions, []);
+    assert.deepEqual(tombstone.open, []);
+    assert.equal(goal.fitGoalDigest(tombstone), undefined);
+    assert.equal(goal.nextGoalDigest(tombstone as unknown as GoalDigest, ended(2, baseRun, { handles: { runId: team2Id } })), undefined);
+    assert.deepEqual(formatPreviousWork(makeGoal(prematureId, [cycle1], { digest: tombstone as unknown as GoalDigest })), ["Feature 1: Reviewed change"]);
+
+    const stableFiles = [bloatedFile, prematureFile, reopenedFile, recoveredFile, evictedRecoveredFile, upgradeBlockedFile, upgradeRecoveredFile, reviewedStaleEndedAsFile];
+    const statsBefore = stableFiles.map(file => statSync(file, { bigint: true }));
+    const restarted = new GoalService(restoreConfig, key, missingTeams);
+    assert.deepEqual(restarted.get(bloatedId).digest, loadedBloated.digest);
+    assert.deepEqual(restarted.get(reopenedId).digest, d2);
+    assert.deepEqual(restarted.get(recoveredId).digest, d2);
+    assert.deepEqual(restarted.get(evictedRecoveredId).digest, evictedBlocked);
+    assert.deepEqual(restarted.get(upgradeBlockedId).digest, evictedBlocked);
+    assert.deepEqual(restarted.get(upgradeRecoveredId).digest, evictedBlocked);
+    assert.deepEqual(restarted.get(reviewedStaleEndedAsId).digest, evictedReviewed);
+    assert.equal("digest" in restarted.get(foldedContradictionId), false);
+    assert.equal("digest" in restarted.get(foldedEvictedContradictionId), false);
+    assert.equal("digest" in restarted.get(unsupportedHeadId), false);
+    assert.equal("digest" in restarted.get(contradictoryOriginId), false);
+    for (const [index, file] of stableFiles.entries()) {
+      assert.equal(statSync(file, { bigint: true }).ino, statsBefore[index]!.ino);
+      assert.equal(statSync(file, { bigint: true }).mtimeNs, statsBefore[index]!.mtimeNs);
+    }
+
+    delete upgradedRecord.endedAs;
+    upgradedRecord.goal.cycles[1] = { ...cycle2, status: "ready-for-review", headCommit: sha(2) };
+    writeSealed(upgradeBlockedFile, key, `goal:${upgradeBlockedId}`, upgradedRecord);
+    const postRecoveryRestart = new GoalService(restoreConfig, key, missingTeams);
+    assert.deepEqual(postRecoveryRestart.get(upgradeBlockedId).digest, evictedBlocked);
+
+    const loadedMalformed = restarted.get(malformedId);
+    assert.equal("digest" in loadedMalformed, false);
+    assert.equal("digest" in restarted.understandingRecords().find(item => item.id === malformedId)!, false);
+    const steerReq = { requestId: randomUUID(), revision: loadedMalformed.revision, text: "Keep going" };
+    const steered = await restarted.steer(malformedId, steerReq);
+    assert.equal("digest" in steered, false);
+    assert.equal("digest" in await restarted.steer(malformedId, steerReq), false);
+    const paused = await restarted.pause(malformedId, { requestId: randomUUID(), revision: steered.revision });
+    assert.equal("digest" in paused, false);
+    const persistedMalformed = unseal<{ goal: ProductGoal }>(key, `goal:${malformedId}`, readFileSync(malformedFile, "utf8"));
+    assert.ok(persistedMalformed.goal.digest);
+
+    const standingDir = join(root, "standing");
+    const standingGoals = join(standingDir, "goals");
+    mkdirSync(standingGoals, { recursive: true, mode: 0o700 });
+    const makeSettledStandingCycles = (): GoalCycle[] =>
+      Array.from({ length: keptCycles }, (_, index) => ({
+        teamId: randomUUID(),
+        cycle: index + 1,
+        goalRevision: 1,
+        status: index === 0 ? "blocked" : "no-change",
+        startedAt: NOW,
+        finishedAt: NOW,
+        settledAt: NOW,
+        class: index === 0 ? "failed" : "no-change",
+        memberCount: 1,
+      }));
+    const wrongFoldId = randomUUID();
+    const validFoldId = randomUUID();
+    const wrongCycles = makeSettledStandingCycles();
+    const validCycles = makeSettledStandingCycles();
+    const wrongDigest = valid(goal.nextGoalDigest(undefined, ended(1, must(crossing.hostDigest({
+      outcome: "failed",
+      changed: [{ path: "src/wrong-team-leak.ts", op: "changed" }],
+    })), { handles: { runId: randomUUID() } })));
+    const validDigest = valid(goal.nextGoalDigest(undefined, ended(keptCycles, must(crossing.hostDigest({
+      outcome: "complete",
+      changed: [{ path: "src/valid-cycle50.ts", op: "changed" }],
+    })), { status: "no-change", handles: { runId: validCycles[keptCycles - 1]!.teamId } })));
+
+    writeSealed(join(standingGoals, `${wrongFoldId}.sealed`), key, `goal:${wrongFoldId}`, {
+      goal: makeGoal(wrongFoldId, wrongCycles, { standing: { shape: "objective", cadenceMinutes: 30 }, failedCycles: 0, digest: wrongDigest }),
+      fingerprint: "fp-wrong-fold",
+      receipts: {},
+    });
+    writeSealed(join(standingGoals, `${validFoldId}.sealed`), key, `goal:${validFoldId}`, {
+      goal: makeGoal(validFoldId, validCycles, { standing: { shape: "objective", cadenceMinutes: 30 }, failedCycles: 0, digest: validDigest }),
+      fingerprint: "fp-valid-fold",
+      receipts: {},
+    });
+
+    const createdTeams = new Map<string, TeamView>();
+    const capturedPreviousWork = new Map<string, string[]>();
+    const standingTeams = {
+      get(id: string) {
+        const found = createdTeams.get(id);
+        if (!found) throw new TeamError(404, "team-not-found", "missing");
+        return found;
+      },
+      goalIdOf() { return undefined; },
+      async createForGoal(request: CreateTeam, context: TeamGoalContext) {
+        capturedPreviousWork.set(context.id, context.previousWork);
+        const created = {
+          id: request.requestId,
+          projectId: request.projectId,
+          status: "planning",
+          revision: 1,
+          createdAt: new Date().toISOString(),
+          members: [],
+          tasks: [],
+          usage: emptyRollup(1),
+        } as unknown as TeamView;
+        createdTeams.set(created.id, created);
+        return created;
+      },
+    } as unknown as TeamService;
+    const standingConfig = {
+      stateDir: standingDir,
+      projects: [{ id: "alpha", name: "Alpha", path: "/home/dev/projects/alpha", autonomy: "autonomous", team: { checks: [{ command: "npm", args: ["test"] }] } }],
+      teams: { workspaceDir: join(standingDir, "teams"), lineup },
+    } as unknown as Config;
+
+    const standingService = new GoalService(standingConfig, key, standingTeams);
+    standingService.start();
+    await standingService.idle();
+    await standingService.close();
+
+    const wrongAfterFold = standingService.get(wrongFoldId);
+    assert.equal(wrongAfterFold.cycles.length, keptCycles);
+    assert.equal(wrongAfterFold.cycles.some(item => item.cycle === 1), false);
+    assert.equal(wrongAfterFold.cycles.some(item => item.cycle === keptCycles + 1), true);
+    assert.equal(wrongAfterFold.cycleTotals?.failed, 1);
+    assert.equal("digest" in wrongAfterFold, false);
+    assert.equal((capturedPreviousWork.get(wrongFoldId) ?? []).join("\n").includes("wrong-team-leak.ts"), false);
+
+    const validAfterFold = standingService.get(validFoldId);
+    assert.equal(validAfterFold.cycles.length, keptCycles);
+    assert.equal(validAfterFold.cycles.some(item => item.cycle === 1), false);
+    assert.equal(validAfterFold.cycleTotals?.failed, 1);
+    assert.equal(validAfterFold.digest?.cycle, keptCycles);
+    assert.equal((capturedPreviousWork.get(validFoldId) ?? []).join("\n").includes("valid-cycle50.ts"), true);
+
+    const standingRestarted = new GoalService(standingConfig, key, standingTeams);
+    assert.equal("digest" in standingRestarted.get(wrongFoldId), false);
+    assert.equal(standingRestarted.get(validFoldId).digest?.cycle, keptCycles);
+
+    const launchDir = join(root, "pending-launch");
+    const launchGoals = join(launchDir, "goals");
+    mkdirSync(launchGoals, { recursive: true, mode: 0o700 });
+    const uncreatedGoalId = randomUUID(), createdGoalId = randomUUID(), malformedLaunchId = randomUUID();
+    const uncreatedReqId = randomUUID(), createdReqId = randomUUID();
+    const stalePrev = ["Feature 1: Reviewed change", "Carry-forward digest (cycle 1):\nTouched files: src/wrong-team-leak.ts (changed)"];
+    const makeLaunch = (goalId: string, requestId: string) => ({
+      request: { requestId, projectId: "alpha", provider: "claude", useConfiguredLineup: true, title: "Launch · 2", objective: "Verify launch", parallelism: 2 },
+      context: { id: goalId, revision: 1, cycle: 2, successCriteria: "Checks pass", nonGoals: [], allowedPaths: ["src"], evidence: [], previousWork: [...stalePrev], deadlineAt: FUTURE, maxMembers: 20, extendMinutes: 0, ceilingAt: FUTURE },
+    });
+    writeSealed(join(launchGoals, `${uncreatedGoalId}.sealed`), key, `goal:${uncreatedGoalId}`, { goal: makeGoal(uncreatedGoalId, [cycle1], { maxRuns: 4, digest: wrongDigest }), launch: makeLaunch(uncreatedGoalId, uncreatedReqId), fingerprint: "fp-uncreated-launch", receipts: {} });
+    writeSealed(join(launchGoals, `${createdGoalId}.sealed`), key, `goal:${createdGoalId}`, { goal: makeGoal(createdGoalId, [cycle1], { maxRuns: 4, digest: wrongDigest }), launch: makeLaunch(createdGoalId, createdReqId), fingerprint: "fp-created-launch", receipts: {} });
+    writeSealed(join(launchGoals, `${malformedLaunchId}.sealed`), key, `goal:${malformedLaunchId}`, { goal: makeGoal(malformedLaunchId, [cycle1], { maxRuns: 4 }), launch: {}, fingerprint: "fp-malformed-launch", receipts: {} });
+    const launchCaptured = new Map<string, string[]>();
+    const launchTeamsMap = new Map<string, TeamView>();
+    const launchTeams = {
+      get(id: string) { const found = launchTeamsMap.get(id); if (!found) throw new TeamError(404, "team-not-found", "missing"); return found; },
+      goalIdOf(id: string) { return id === createdReqId ? createdGoalId : undefined; },
+      async createForGoal(request: CreateTeam, context: TeamGoalContext) {
+        launchCaptured.set(context.id, context.previousWork);
+        const created = { id: request.requestId, projectId: request.projectId, status: "planning", revision: 1, createdAt: new Date().toISOString(), members: [], tasks: [], usage: emptyRollup(1) } as unknown as TeamView;
+        launchTeamsMap.set(created.id, created);
+        return created;
+      },
+    } as unknown as TeamService;
+    const launchConfig = { stateDir: launchDir, projects: [{ id: "alpha", name: "Alpha", path: "/home/dev/projects/alpha", team: { checks: [{ command: "npm", args: ["test"] }] } }], teams: { workspaceDir: join(launchDir, "teams"), lineup } } as unknown as Config;
+    const launchService = new GoalService(launchConfig, key, launchTeams);
+    launchService.start();
+    await launchService.idle();
+    await launchService.close();
+    assert.deepEqual(launchCaptured.get(uncreatedGoalId), ["Feature 1: Reviewed change"]);
+    assert.deepEqual(launchCaptured.get(createdGoalId), stalePrev);
+    assert.equal(launchService.get(malformedLaunchId).status, "blocked");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

@@ -304,7 +304,7 @@ export function headlessLaunch(provider: Provider, profile: AgentProfile, team =
     else if (flag === "--permission-mode") mode = equals < 0 ? args[++index] : arg.slice(equals + 1);
     else if (flag === "--allowedTools" || flag === "--allowed-tools") {
       if (equals >= 0) allowlist.push(...(arg.slice(equals + 1).match(/(?:[^\s,(]+(?:\([^)]*\))?)+/g) ?? []));
-      else while (index + 1 < args.length && !args[index + 1].startsWith("-")) allowlist.push(args[++index]);
+      else while (index + 1 < args.length && !args[index + 1].startsWith("-")) { const entry = args[++index]; if (entry.length > 0) allowlist.push(entry); }
     } else if (conflicts.has(flag)) conflict ??= flag;
   }
   if (!headless) return { headless: false, allowlist };

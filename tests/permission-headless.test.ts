@@ -581,7 +581,14 @@ test("an owner's allow whose resume check returns after the resumed provider exi
   try {
     const id = randomUUID(), dir = join(r.config.stateDir, "sessions", id);
     mkdirSync(dir, { recursive: true });
-    writeSealed(join(dir, "meta.sealed"), r.key, `${id}:meta`, { session: { id, provider: "claude", projectId: "rehearsal", title: "Headless", cwd: r.workspace, headless: { channel: true } } });
+    writeSealed(join(dir, "meta.sealed"), r.key, `${id}:meta`, {
+      session: {
+        id, provider: "claude", projectId: "rehearsal", title: "Headless", cwd: r.workspace,
+        createdAt: "2026-11-26T00:00:00.000Z", status: "exited", contextVersion: 0, context: "", initialPrompt: "",
+        headless: { channel: true },
+      },
+      fingerprint: "fixture",
+    });
     const journal = new Journal(join(dir, "events"), r.key, id);
     for (const data of w.records) journal.append("lifecycle", { permissionChannel: data });
     assert.equal(deferredCallOpen((after, limit) => r.manager.events(id, after, limit)), true);

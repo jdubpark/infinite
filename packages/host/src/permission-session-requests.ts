@@ -3,11 +3,12 @@ import { relative, isAbsolute, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { accountSettingPrompt, dialogCommand, matchDestructive, oneShotPermissionOption, type AnswerResult, type Prompt, type PromptOption } from "@infinite/attention";
 import { handoffNativePrompt } from "./handoff-types.js";
+import { isLaunchModel, launchModel } from "./context-continuation.js";
 import { oneShotRejectOption, permissionEvidenceHash, permissionReuseKey, refusedBeforeSend } from "./team-permissions.js";
 import { collectPermissionEvidence, permissionEvidenceDigest } from "./team-permission-evidence.js";
 import { REJECT_CODES, requesterNotice } from "./permission-policy.js";
 import type { PermissionDeliveryService, PermissionEvidence, PermissionInteractiveTarget, PermissionRequest, PermissionRequestShape } from "./permission-agent-types.js";
-import type { AgentProfile, Config, Event, Project, Receipt, Session, WorkerState } from "./types.js";
+import type { Config, Event, Project, Receipt, Session, WorkerState } from "./types.js";
 
 export const SESSION_PERMISSION_ACTOR_LABEL = "Session permission";
 const ACTION_LIMIT = 2_000;
@@ -90,17 +91,6 @@ export function sessionRootOf(session: Pick<Session, "projectRoot">, project: Pi
 
 const canonical = (path: string) => { try { return realpathSync(path); } catch { return undefined; } };
 const inside = (root: string, path: string) => { const rel = relative(root, path); return rel === "" || !rel.startsWith("..") && !isAbsolute(rel); };
-
-export function launchModel(session: Pick<Session, "provider" | "nativeArgs">, profile: Pick<AgentProfile, "args"> | undefined): string | undefined {
-  const args = [...(profile?.args ?? []), ...(session.nativeArgs ?? [])];
-  let model: string | undefined;
-  for (let index = 0; index < args.length; index++) {
-    const arg = args[index];
-    if (arg === "--model" || arg === "-m" && session.provider !== "claude") model = args[++index];
-    else if (arg.startsWith("--model=")) model = arg.slice("--model=".length);
-  }
-  return model && /^[\w.:/@-]{1,120}$/.test(model) ? model : undefined;
-}
 
 export function taskText(prompts: string[], notes: string[] = []): string {
   const header = "Prompts that the owner submitted through the host, oldest first. They are the owner's words, not agent output.";
@@ -250,6 +240,7 @@ export class SessionPermissionRequests {
   async target(sessionId: string, expectedKey?: string): Promise<PermissionInteractiveTarget | undefined> {
     const session = this.host.meta(sessionId).session;
     if (!outsideRun(session)) return undefined;
+    if (session.model !== undefined && !isLaunchModel(session.model)) return undefined;
     const sessionRoot = sessionRootOf(session, this.project(session.projectId));
     const cwd = canonical(session.cwd);
     if (!sessionRoot || !cwd || !inside(sessionRoot, cwd)) return undefined;
@@ -258,8 +249,10 @@ export class SessionPermissionRequests {
     if (state.status !== "running" || personHolds(state.control ?? null) || state.attention.state !== "needs-you" ||
         !answerableDialog(prompt) || expectedKey !== undefined && `${prompt.id}:${prompt.hash}` !== expectedKey)
       return undefined;
+    const multiFamily = session.provider === "antigravity" || session.provider === "opencode";
+    const model = session.model ?? (multiFamily ? undefined : launchModel(session, this.config.agents[session.provider]));
     const request = sessionPermissionRequest({
-      session, sessionRoot, prompt, task: this.task(session), model: launchModel(session, this.config.agents[session.provider]),
+      session, sessionRoot, prompt, task: this.task(session), model,
       authority: this.safe(() => this.parts.authority?.(session.projectId)),
     });
     const answers = new Map<string, Promise<"delivered" | "refused" | "uncertain">>();

@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process";
 import { chmodSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { z } from "zod";
 
 export interface OpenCodeLaunchCommand { command: string; prefix: readonly string[] }
 
@@ -42,11 +43,16 @@ export function parseOpenCodeConfigSources(stdout: string): SourceEntry[] | unde
   return undefined;
 }
 
-function rootOwnedChain(path: string, trustedUids: readonly number[]): string | undefined {
+function rootOwnedChain(path: string, trustedUids: readonly number[], { publicDirectories = false } = {}): string | undefined {
   let current = path;
   for (;;) {
     const stat = lstatSync(current);
     if (!trustedUids.includes(stat.uid)) return `${current} is owned by uid ${stat.uid}`;
+    if (publicDirectories) {
+      const requiredMode = current === path ? 0o055 : 0o011;
+      if (!stat.isDirectory()) return `${current} is not a real directory`;
+      if ((stat.mode & requiredMode) !== requiredMode) return `${current} is not accessible to the OpenCode account`;
+    }
     const sharedAncestor = current !== path && stat.isDirectory() && (stat.mode & 0o1000) !== 0;
     if ((stat.mode & 0o022) !== 0 && !sharedAncestor) return `${current} is writable by its group or others`;
     const parent = dirname(current);
@@ -125,6 +131,59 @@ export function checkOpenCodeWrapper(launch: OpenCodeLaunchCommand, trustedUids:
   }
 }
 
+const MANAGED_POLICY_DIR = "/etc/opencode";
+const MANAGED_POLICY_ACTIONS = ["integration.use", "plugin.use"] as const;
+const managedPolicySchema = z.strictObject({
+  policies: z.array(z.strictObject({
+    action: z.enum([...MANAGED_POLICY_ACTIONS, "integration.connect", "provider.use", "tool.use", "mcp.use", "skill.use", "websearch.use"]),
+    resource: z.string(), effect: z.literal("deny"),
+  })),
+});
+
+function hasManagedDenials(source: string): boolean {
+  if (/\{(?:env|file):/.test(source)) return false;
+  const document: unknown = JSON.parse(source);
+  const whitespace = /[ \t\r\n]/g;
+  if (source.replace(whitespace, "") !== JSON.stringify(document).replace(whitespace, "")) return false;
+  const parsed = managedPolicySchema.safeParse(document);
+  if (!parsed.success) return false;
+  return MANAGED_POLICY_ACTIONS.every(action =>
+    parsed.data.policies.some(rule => rule.action === action && rule.resource === "*")
+  );
+}
+
+async function checkOpenCodeManagedPolicy(directory: string, trustedUids: readonly number[], sudo: boolean): Promise<IsolationVerdict> {
+  const dir = resolve(directory);
+  const file = join(dir, "opencode.json");
+  const refuse = (reason: string): IsolationVerdict => ({
+    ok: false,
+    reason: `${reason}. Install deploy/ubuntu/opencode.json in ${MANAGED_POLICY_DIR} as described in deploy/ubuntu/README.md`,
+  });
+  try {
+    const chain = rootOwnedChain(dir, trustedUids, { publicDirectories: true });
+    if (chain) return refuse(chain);
+    const entries = readdirSync(dir);
+    if (entries.length !== 1 || entries[0] !== "opencode.json") return refuse(`${dir} must contain only opencode.json`);
+    const stat = lstatSync(file);
+    if (!stat.isFile()) return refuse(`${file} is not a regular file`);
+    if (!trustedUids.includes(stat.uid)) return refuse(`${file} is owned by uid ${stat.uid}`);
+    if ((stat.mode & 0o066) !== 0o044) return refuse(`${file} must be readable by the OpenCode account and writable only by its owner`);
+    if (!hasManagedDenials(readFileSync(file, "utf8"))) return refuse(`${file} must contain static wildcard denials for integration.use and plugin.use`);
+    if (sudo && process.platform === "linux") {
+      const acl = await runCheck("/usr/bin/python3", ["-I", "-S", "-c", [
+        "import os, sys",
+        "from pathlib import Path",
+        "policy = Path(sys.argv[1])",
+        "sys.exit(any('system.posix_acl_access' in os.listxattr(path) for path in (policy, *policy.parents)))",
+      ].join("\n"), file], { cwd: "/", env: {} });
+      if (acl.code !== 0) return refuse(`cannot verify ACL-free access to ${file} for the sudo account`);
+    }
+    return { ok: true };
+  } catch {
+    return refuse(`the OpenCode managed policy at ${file} cannot be read or parsed`);
+  }
+}
+
 function runCheck(command: string, args: string[], options: { env: NodeJS.ProcessEnv; cwd: string }): Promise<{ code: number; stdout: string }> {
   return new Promise(resolve => {
     try {
@@ -138,11 +197,16 @@ function runCheck(command: string, args: string[], options: { env: NodeJS.Proces
   });
 }
 
-export async function verifyOpenCodeIsolation(input: { launch: OpenCodeLaunchCommand; env: NodeJS.ProcessEnv; cwd: string; hostDir?: string; trustedUids?: readonly number[]; content?: readonly unknown[] }): Promise<IsolationVerdict> {
-  if (/(^|\/)sudo$/.test(input.launch.command)) {
+export async function verifyOpenCodeIsolation(input: { launch: OpenCodeLaunchCommand; env: NodeJS.ProcessEnv; cwd: string; hostDir?: string; trustedUids?: readonly number[]; content?: readonly unknown[]; managedPolicyDir?: string }): Promise<IsolationVerdict> {
+  const sudo = /(^|\/)sudo$/.test(input.launch.command);
+  if (sudo) {
     const wrapper = checkOpenCodeWrapper(input.launch, input.trustedUids);
     if (!wrapper.ok) return wrapper;
   }
+  const policyDir = input.managedPolicyDir ?? (process.platform === "linux" ? MANAGED_POLICY_DIR : undefined);
+  if (policyDir === undefined) return { ok: false, reason: "OpenCode 2 requires the Linux /etc/opencode managed policy" };
+  const policy = await checkOpenCodeManagedPolicy(policyDir, input.trustedUids ?? [0], sudo);
+  if (!policy.ok) return policy;
   let content = input.content ?? [];
   if (input.env.OPENCODE_CONFIG_CONTENT) {
     try { content = [JSON.parse(input.env.OPENCODE_CONFIG_CONTENT)]; } catch { return { ok: false, reason: "the host's configuration content is not JSON" }; }

@@ -11,11 +11,11 @@ test("swarm context endpoints answer every role and refuse unknown projects, ses
     const meBody = me.body as { capabilities: { swarmContext?: number }; providerCapabilities?: Record<string, { observesToolInputs?: boolean }> };
     assert.equal(meBody.capabilities.swarmContext, 1);
     assert.deepEqual(meBody.providerCapabilities, {
+      antigravity: { observesToolInputs: false },
       claude: { observesToolInputs: true },
       codex: { observesToolInputs: true },
       grok: { observesToolInputs: false },
       opencode: { observesToolInputs: false },
-      antigravity: { observesToolInputs: false },
       demo: { observesToolInputs: false },
     });
 

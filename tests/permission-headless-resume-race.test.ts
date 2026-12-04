@@ -15,7 +15,14 @@ test("a deferral recorded while resume reads the session state still refuses the
     const key = readFileSync(host.config.keyFile);
     const id = randomUUID(), dir = join(host.config.stateDir, "sessions", id);
     mkdirSync(dir, { recursive: true });
-    writeSealed(join(dir, "meta.sealed"), key, `${id}:meta`, { session: { id, provider: "claude", projectId: "rehearsal", title: "Headless", cwd: host.config.projects[0]!.path, headless: { channel: true } } });
+    writeSealed(join(dir, "meta.sealed"), key, `${id}:meta`, {
+      session: {
+        id, provider: "claude", projectId: "rehearsal", title: "Headless", cwd: host.config.projects[0]!.path,
+        createdAt: "2026-11-26T00:00:00.000Z", status: "exited", contextVersion: 0, context: "", initialPrompt: "",
+        headless: { channel: true },
+      },
+      fingerprint: "fixture",
+    });
     const journal = new Journal(join(dir, "events"), key, id);
     worker.on("connection", socket => socket.once("data", chunk => {
       assert.equal(JSON.parse(String(chunk)).op, "state");

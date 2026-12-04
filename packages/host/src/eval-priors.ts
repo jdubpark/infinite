@@ -5,13 +5,14 @@ import { configRef, trialProfileKey } from "./eval-trial-rules.js";
 import { EVAL_TRIALS_MODULE, EVAL_TRIALS_VERSION, REPORT_KEEP_DAYS, type JobTrialRow } from "./eval-trial-store.js";
 import { VOID_ENDINGS, type EvalSet, type PromptOrigin, type ReplayPrior, type TrialConfiguration } from "./eval-types.js";
 import type { EvalPriorInput } from "./routing-types.js";
+import type { CapabilityTrack } from "./task-features.js";
 
 export const PRIOR_KEEP_DAYS = REPORT_KEEP_DAYS, PRIORS_MAX = 500;
 const PROJECT_PRIORS = "SELECT * FROM eval_priors WHERE project_ref = ?";
 const NEWEST_PRIORS = " ORDER BY generated_at DESC, prior_id LIMIT 500";
 export const PRIORS_SQL = PROJECT_PRIORS + NEWEST_PRIORS;
 const SET_PRIORS_SQL = PROJECT_PRIORS + " AND set_kind = ?" + NEWEST_PRIORS;
-const HOLDOUT_PRIORS_SQL = "SELECT area_ref AS areaRef, kind, profile_epoch AS profileEpoch, prompt_version AS promptVersion, "
+const HOLDOUT_PRIORS_SQL = "SELECT area_ref AS areaRef, kind, track, profile_epoch AS profileEpoch, prompt_version AS promptVersion, "
   + "trials, resolved, generated_at AS generatedAt "
   + "FROM eval_priors WHERE project_ref = ? AND provider = ? AND model IS ? AND effort IS ? AND set_kind = 'holdout' "
   + "AND expires_at >= ? ORDER BY generated_at DESC, prior_id";
@@ -21,21 +22,21 @@ const OTHER_AREA = "other";
 const BUILT_IN_AREAS = ["mixed", "root"] as const;
 type PriorProject = { id: string; team?: { features?: { areas?: readonly { id: string }[] } } };
 
-export type PriorTask = { areaRef: string | null; kind: string | null; promptOrigin: PromptOrigin | null };
+export type PriorTask = { areaRef: string | null; kind: string | null; track?: CapabilityTrack; promptOrigin: PromptOrigin | null };
 export type PriorCell = {
   configuration: number; profileId: string; provider: string; model: string | null; effort: string | null;
-  areaRef: string | null; kind: string | null; promptOrigin: PromptOrigin; profileEpoch: number; promptVersion: string;
+  areaRef: string | null; kind: string | null; track: CapabilityTrack | null; promptOrigin: PromptOrigin; profileEpoch: number; promptVersion: string;
   tasks: number; trials: number; resolved: number;
 };
 
 type PriorRow = {
   prior_id: string; job_id: string; project_ref: string; configuration: number; profile_id: string; provider: string;
   model: string | null; effort: string | null; profile_epoch: number; prompt_version: string; area_ref: string | null;
-  kind: string | null; prompt_origin: PromptOrigin; tasks: number; trials: number; resolved: number; generated_at: string; set_kind: EvalSet;
+  kind: string | null; track: CapabilityTrack | null; prompt_origin: PromptOrigin; tasks: number; trials: number; resolved: number; generated_at: string; set_kind: EvalSet;
 };
 
-const keyOf = (cell: Pick<PriorCell, "configuration" | "areaRef" | "kind" | "promptOrigin" | "profileEpoch" | "promptVersion">) =>
-  JSON.stringify([cell.configuration, cell.areaRef, cell.kind, cell.promptOrigin, cell.profileEpoch, cell.promptVersion]);
+const keyOf = (cell: Pick<PriorCell, "configuration" | "areaRef" | "kind" | "track" | "promptOrigin" | "profileEpoch" | "promptVersion">) =>
+  JSON.stringify([cell.configuration, cell.areaRef, cell.kind, cell.promptOrigin, cell.profileEpoch, cell.promptVersion, ...(cell.track ? [cell.track] : [])]);
 
 export function priorCells(configurations: readonly TrialConfiguration[], rows: readonly JobTrialRow[], tasks: ReadonlyMap<string, PriorTask>): PriorCell[] {
   const indexOf = new Map(configurations.map((configuration, index) => [configRef(configuration), index]));
@@ -47,7 +48,7 @@ export function priorCells(configurations: readonly TrialConfiguration[], rows: 
     const index = indexOf.get(row.configRef);
     const task = tasks.get(row.taskId);
     if (index === undefined || task === undefined || task.promptOrigin === null) continue;
-    const base = { configuration: index, areaRef: task.areaRef, kind: task.kind, promptOrigin: task.promptOrigin,
+    const base = { configuration: index, areaRef: task.areaRef, kind: task.kind, track: task.track ?? null, promptOrigin: task.promptOrigin,
       profileEpoch: row.profileEpoch, promptVersion: row.promptVersion };
     const key = keyOf(base);
     let cell = cells.get(key);
@@ -74,9 +75,9 @@ export function writePriors(tx: EvidenceTx, input: { jobId: string; projectId: s
     const priorId = createHash("sha256").update(`${input.jobId}\n${keyOf(cell)}`, "utf8").digest("hex");
     const result = tx.run(
       "INSERT OR IGNORE INTO eval_priors (prior_id, job_id, project_ref, configuration, profile_id, provider, model, effort, profile_epoch, "
-      + "prompt_version, area_ref, kind, prompt_origin, tasks, trials, resolved, generated_at, expires_at, set_kind) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+      + "prompt_version, area_ref, kind, track, prompt_origin, tasks, trials, resolved, generated_at, expires_at, set_kind) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
       priorId, input.jobId, project, cell.configuration, cell.profileId, cell.provider, cell.model, cell.effort, cell.profileEpoch,
-      cell.promptVersion, cell.areaRef, cell.kind, cell.promptOrigin, cell.tasks, cell.trials, cell.resolved, input.at, expires, setKind);
+      cell.promptVersion, cell.areaRef, cell.kind, cell.track, cell.promptOrigin, cell.tasks, cell.trials, cell.resolved, input.at, expires, setKind);
     written += result.changes;
   }
   return written;
@@ -95,6 +96,7 @@ export function readPriors(db: EvidenceDb, project: PriorProject, set?: EvalSet)
     role: "implementer",
     area: (row.area_ref === null ? undefined : names.get(row.area_ref)) ?? OTHER_AREA,
     kind: row.kind,
+    ...(row.track ? { track: row.track } : {}),
     tasks: row.tasks,
     trials: row.trials,
     resolved: row.resolved,
@@ -107,7 +109,7 @@ export function readPriors(db: EvidenceDb, project: PriorProject, set?: EvalSet)
 }
 
 export function readHoldoutPriorsForProfile(db: EvidenceDb, projectRef: string, identity: ProfileKey, nowIso: string): EvalPriorInput[] {
-  if (!db.get("SELECT 1 FROM pragma_table_info('eval_priors') WHERE name = 'set_kind'")) return [];
+  if (!db.get("SELECT 1 FROM pragma_table_info('eval_priors') WHERE name = 'track'")) return [];
   if (db.get("SELECT 1 FROM schema_modules WHERE name = ? AND version > ?", EVAL_TRIALS_MODULE, EVAL_TRIALS_VERSION)) return [];
   return db.all<EvalPriorInput>(HOLDOUT_PRIORS_SQL, projectRef, identity.provider, identity.model, identity.effort, nowIso);
 }

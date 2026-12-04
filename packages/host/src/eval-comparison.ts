@@ -5,15 +5,16 @@ import { comparisonStats, type StatTask, type StatTrial } from "./eval-stats.js"
 import { EVAL_TRIALS_MODULE, jobRows, REPORT_KEEP_DAYS, type JobTrialRow } from "./eval-trial-store.js";
 import {
   EVAL_MODULE,
-  type ComparisonPin, type ComparisonReport, type EvalJobReason, type EvalRefusal, type PromptOrigin, type TrialJobPayload,
+  type CapturedPayload, type ComparisonPin, type ComparisonReport, type EvalJobReason, type EvalRefusal, type PromptOrigin, type TrialJobPayload,
 } from "./eval-types.js";
+import { capabilityTrackSchema, type CapabilityTrack } from "./task-features.js";
 import type { Config } from "./types.js";
 
 export const REPORT_CANDIDATES = 20, REPORT_SESSION_WAIT_MS = 86_400_000;
 export const REPORT_DUE_SQL = "SELECT job_id, project_ref, kind, status, reason, finished_at, payload FROM eval_jobs WHERE reported_at IS NULL "
   + "AND kind != 'validate' AND finished_at IS NOT NULL ORDER BY finished_at, job_id LIMIT 20";
 export const SESSIONS_HELD_SQL = "SELECT 1 AS held FROM eval_trials WHERE job_id = ? AND session_id IS NOT NULL LIMIT 1";
-export const REPORT_TASKS_SQL = "SELECT t.task_id, t.area_ref, t.prompt_origin, t.kind, COALESCE(r.holdout, 0) AS holdout FROM eval_tasks t "
+export const REPORT_TASKS_SQL = "SELECT t.task_id, t.area_ref, t.prompt_origin, t.kind, t.payload, COALESCE(r.holdout, 0) AS holdout FROM eval_tasks t "
   + "LEFT JOIN eval_groups g ON g.group_id = t.group_id LEFT JOIN eval_groups r ON r.group_id = g.root_id WHERE t.task_id IN (…)";
 
 const DAY_MS = 86_400_000;
@@ -25,7 +26,7 @@ const UNREADABLE_LOG = "Eval report unreadable.";
 type Project = Config["projects"][number];
 type DueRow = { job_id: string; project_ref: string; kind: "baseline" | "compare" | "confirm"; status: ComparisonReport["status"];
   reason: EvalJobReason | null; finished_at: string; payload: string };
-type TaskSqlRow = { task_id: string; area_ref: string | null; prompt_origin: PromptOrigin | null; kind: string | null; holdout: number };
+type TaskSqlRow = { task_id: string; area_ref: string | null; prompt_origin: PromptOrigin | null; kind: string | null; payload: string; holdout: number };
 
 let unreadableLogged = false;
 
@@ -136,11 +137,20 @@ function writeReport(tx: EvidenceTx, due: DueRow, report: ComparisonReport | und
     tx.seal("eval_reports", due.job_id, report ?? {}));
 }
 
-function priorTasks(known: ReadonlyMap<string, TaskSqlRow>, holdout: boolean): Map<string, PriorTask> {
+function priorTrack(db: EvidenceDb, row: TaskSqlRow): CapabilityTrack | undefined {
+  try {
+    const payload = db.open<Pick<CapturedPayload, "features">>("eval_tasks", row.task_id, row.payload);
+    return capabilityTrackSchema.safeParse(payload.features?.track).data;
+  } catch {
+    return undefined;
+  }
+}
+
+function priorTasks(db: EvidenceDb, known: ReadonlyMap<string, TaskSqlRow>, holdout: boolean): Map<string, PriorTask> {
   const tasks = new Map<string, PriorTask>();
   for (const [id, row] of known) {
     if (holdout && row.holdout !== 1) continue;
-    tasks.set(id, { areaRef: row.area_ref, kind: row.kind, promptOrigin: row.prompt_origin });
+    tasks.set(id, { areaRef: row.area_ref, kind: row.kind, track: priorTrack(db, row), promptOrigin: row.prompt_origin });
   }
   return tasks;
 }
@@ -219,7 +229,7 @@ export class ComparisonPass {
       const rows = jobRows(db, due.job_id).filter(row => !row.reused && (pins === null || matchesPin(row, pins.get(row.configRef))));
       const ids = payload.tasks ?? [...new Set(rows.map(row => row.taskId))].sort().slice(0, TASKS_MAX);
       const known = taskRows(db, ids);
-      return priorCells(payload.request.configurations, rows, priorTasks(known, confirm));
+      return priorCells(payload.request.configurations, rows, priorTasks(db, known, confirm));
     } catch {
       return undefined;
     }

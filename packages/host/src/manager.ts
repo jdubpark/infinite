@@ -1,6 +1,6 @@
 import { ProjectContexts } from "./project-context.js";
 import { prepareAntigravityMissionMcp } from "./antigravity-launch.js";
-import { assertFreshAntigravityProfile, assertFreshNativeContext, nativeResumeArgs } from "./context-continuation.js";
+import { assertFreshAntigravityProfile, assertFreshNativeContext, launchModel, nativeResumeArgs } from "./context-continuation.js";
 import { handoffNativePrompt, handoffPathsOverlap } from "./handoff-types.js";
 import { spawn } from "node:child_process";
 import { readFileSync, mkdirSync, readdirSync, existsSync, rmSync, realpathSync, statSync } from "node:fs";
@@ -8,10 +8,10 @@ import { isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
 import { applyLifecycle, initialAttention, type Attention } from "@infinite/attention";
-import { unseal, writeSealed } from "./vault.js";
+import { unseal, unsealWith, writeSealed } from "./vault.js";
 import { readIndexedEvents } from "./signal-index.js";
 import { canonicalOrResolved, collectLivePermissionSockets, ensureSocketDir, existingWorkerSocket, readRecordedSocketPath, removeWorkerSockets, trustedWorkerSocket, workerCall, workerCallAt, type SocketTarget } from "./ipc.js";
-import { SealedFileCache, listedSavedState, listedSession, savedState, unavailableState, type ListedSession, type SavedStatus } from "./session-listing.js";
+import { SealedFileCache, collectUnreadableActiveStates, isWorkerStateLive, listedSavedState, listedSession, parseStoredSession, savedState, unavailableState, type ListedSession, type SavedStatus, type StoredSession } from "./session-listing.js";
 import { assertRunnerDeployment } from "./deployment.js";
 import { DEFAULT_HOOKS } from "./config.js";
 import { codeModeEnabled, memberLaunchPrompt } from "./code-mode.js";
@@ -60,10 +60,6 @@ export interface CreateSession {
   continuation?: NativeContinuation;
 }
 type ManagedCreateSession = CreateSession & { recordedCodeMode?: true };
-interface StoredSession {
-  session: Session;
-  fingerprint: string;
-}
 interface StoredTeamRetirement {
   state: "stopping" | "retired";
   requestId: string;
@@ -159,7 +155,7 @@ export class Manager {
   private readonly staticSocketTarget: Exclude<SocketTarget, string>;
   private readonly handoffProjects = new Map<string, string>();
   private fuse?: FuseGate;
-  private readonly listedMeta = new SealedFileCache<ListedSession>((id, raw) => listedSession(unseal<StoredSession>(this.key, `${id}:meta`, raw).session));
+  private readonly listedMeta = new SealedFileCache<ListedSession>((id, raw) => listedSession(unsealWith(this.key, `${id}:meta`, raw, parseStoredSession(id)).session));
   private readonly savedStatus = new SealedFileCache<SavedStatus>((id, raw, mtimeMs) => { const state = unseal<WorkerState>(this.key, `${id}:status`, raw); return { state, savedAt: new Date(mtimeMs).toISOString(), ...(state.socketPath ? { socketPath: state.socketPath } : {}), ...(state.permissionSocketPath ? { permissionSocketPath: state.permissionSocketPath } : {}) }; });
   useFuse(fuse: FuseGate) { this.fuse = fuse; }
   private headlessChannel?: Pick<HeadlessPermissionChannel, "admit">;
@@ -173,9 +169,9 @@ export class Manager {
   async assertHandoffAlone(sessionId: string) {
     const source = this.meta(sessionId).session;
     for (const id of readdirSync(join(this.config.stateDir, "sessions")).filter(id => /^[a-f0-9-]{36}$/i.test(id))) {
-      if (id.toLowerCase() === sessionId.toLowerCase()) continue;
-      const other = this.meta(id).session;
+      if (id.toLowerCase() === sessionId.toLowerCase() || existsSync(this.deletedReceiptPath(id))) continue;
       if ((await this.state(id)).status === "exited") continue;
+      const other = this.meta(id).session;
       const otherPath = realpathSync(other.cwd);
       const overlappingPath = handoffPathsOverlap(realpathSync(source.cwd), otherPath);
       if (other.projectId === source.projectId || overlappingPath)
@@ -244,7 +240,7 @@ export class Manager {
   }
   meta(id: string): StoredSession {
     if (existsSync(this.deletedReceiptPath(id))) throw Object.assign(new Error("Session not found"), { code: "ENOENT" });
-    return unseal(this.key, `${id}:meta`, readFileSync(join(this.config.stateDir, "sessions", id, "meta.sealed"), "utf8"));
+    return unsealWith(this.key, `${id}:meta`, readFileSync(join(this.config.stateDir, "sessions", id, "meta.sealed"), "utf8"), parseStoredSession(id));
   }
   private serializeKeyed<T>(queues: Map<string, Promise<unknown>>, key: string, fn: () => Promise<T>): Promise<T> {
     const prev = queues.get(key) ?? Promise.resolve();
@@ -261,8 +257,8 @@ export class Manager {
     const key = id.toLowerCase();
     const operation = this.createAdmission.then(async () => {
       const pendingBeforeList = new Set(this.pendingCreates);
-      const listed = await this.list();
-      const active = new Set([...listed.filter(s => s.status === "running" || s.status === "starting").map(s => s.id.toLowerCase()), ...pendingBeforeList, ...this.pendingCreates]);
+      const listed = await this.list(), unreadable = await this.unreadableActiveStates();
+      const active = new Set([...listed.filter(s => s.status === "running" || s.status === "starting").map(s => s.id.toLowerCase()), ...unreadable.filter(s => isWorkerStateLive(s.state)).map(s => s.id.toLowerCase()), ...pendingBeforeList, ...this.pendingCreates]);
       if (active.size >= (permissionCoordinator && this.config.maxSessions > 0 ? this.config.maxSessions + 1 : this.config.maxSessions))
         throw new Error("The configured session limit has been reached");
       this.pendingCreates.add(key);
@@ -326,6 +322,7 @@ export class Manager {
     if (recorded) try { return withDefaultAttention(await workerCallAt(recorded, { op: "state", screen: false })); } catch {}
     return saved === undefined ? unavailableState(createdAt) : listedSavedState(saved);
   }
+  unreadableActiveStates() { return collectUnreadableActiveStates(join(this.config.stateDir, "sessions"), id => existsSync(this.deletedReceiptPath(id)), (id, file, now) => this.listedMeta.read(id, file, now), (id, cache) => this.listedState(id, "", cache)); }
   async list(options: { includeFullMessage?: boolean } = {}) {
     const now = Date.now(), dirTrustCache = new Map<string, boolean>();
     const ids = readdirSync(join(this.config.stateDir, "sessions")).filter(
@@ -946,10 +943,11 @@ export class Manager {
     if (!request.resumedFrom && request.nativeArgs) assertFreshNativeContext(request.provider, request.nativeArgs);
     if (request.workspace && (request.provider !== "codex" || !request.localUi))
       throw new Error("Laptop execution requires the Codex native interface");
+    let nativeOpenCode: ReturnType<typeof validateNativeOpenCodeArgs> | undefined;
     if (request.localUi) {
       if (!["codex", "opencode"].includes(request.provider)) throw new Error("Local native UI is available for Codex and OpenCode");
       if (request.provider === "codex") validateNativeCodexArgs(request.nativeArgs ?? [], request.nativeArgs === undefined ? request.prompt : "", Boolean(request.workspace));
-      else validateNativeOpenCodeArgs(request.nativeArgs ?? [], request.nativeArgs === undefined ? request.prompt : "");
+      else nativeOpenCode = validateNativeOpenCodeArgs(request.nativeArgs ?? [], request.nativeArgs === undefined ? request.prompt : "");
     }
     const id = request.requestId;
     const fingerprint = sessionRequestFingerprint(request, id);
@@ -1020,6 +1018,7 @@ export class Manager {
         executionLocation: request.workspace ? "laptop" : "cloud",
         ...(request.resumedFrom ? { resumedFrom: request.resumedFrom, resumeNativeSession: request.resumeNativeSession } : {}),
         provider: request.provider,
+        model: nativeOpenCode ? nativeOpenCode.model : launchModel(request, profile),
         title: request.title,
         ...(request.generatedTitle ? { generatedTitle: true as const } : {}),
         projectId: request.projectId,
@@ -1074,10 +1073,7 @@ export class Manager {
         .join("\n\n");
       if (request.team?.role === "mission-coordinator" && request.provider === "antigravity") prepareAntigravityMissionMcp(session.cwd, scope?.missionReadPaths);
       mkdirSync(dir, { recursive: true, mode: 0o700 });
-      writeSealed(join(dir, "meta.sealed"), this.key, `${id}:meta`, {
-        session,
-        fingerprint,
-      });
+      writeSealed(join(dir, "meta.sealed"), this.key, `${id}:meta`, { session, fingerprint });
       if (request.team) try { this.fuse?.started(id); } catch {}
       const worker = fileURLToPath(
         new URL(

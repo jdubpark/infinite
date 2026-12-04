@@ -1,13 +1,14 @@
-import { emptyDigest, hostDigest, withClaims, type ClaimInput, type CrossingDigest } from "./crossing-digest.js";
-import { nextGoalDigest, type CriterionInput, type GoalDigest, type HistoryLineInput } from "./goal-digest.js";
-import { isReviewed, maxPreviousWork } from "./goal-standing.js";
+import { emptyDigest, field, hostDigest, listOf, withClaims, type ClaimInput, type CrossingDigest } from "./crossing-digest.js";
+import { fitGoalDigest, nextGoalDigest, type CriterionInput, type GoalDigest, type HistoryLineInput } from "./goal-digest.js";
+import { foldedCycles, isReviewed, maxPreviousWork } from "./goal-standing.js";
 import type { GoalCycle, ProductGoal } from "./goal-types.js";
-import { emptyRollup, type StoredRollup } from "./team-usage.js";
 import { decisionAuthorityQuestion, type TeamView } from "./team-types.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const HEAD_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const CODE_RE = /^[a-z][a-z0-9-]{0,63}$/;
 const MAX_PREVIOUS_WORK_CHARS = 2000;
+const ENDED_CYCLE_STATUSES = new Set(["ready-for-review", "merged", "no-change", "blocked", "cancelled"]);
 
 function safeCodePointTruncate(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
@@ -45,17 +46,127 @@ function fitCarryForwardSections(header: string, groups: { prefix: string; items
   return lines.length > 1 ? lines.join("\n") : safeCodePointTruncate(header, MAX_PREVIOUS_WORK_CHARS);
 }
 
-export function snapshotRollup(cycle: GoalCycle): StoredRollup {
-  const snapshot = cycle.usage;
-  if (snapshot?.total && snapshot.byProfile && snapshot.byProvider && Number.isInteger(snapshot.unmeasuredMembers))
-    return { total: snapshot.total, byProfile: snapshot.byProfile, byProvider: snapshot.byProvider, unmeasuredMembers: snapshot.unmeasuredMembers };
-  const rollup = emptyRollup(cycle.memberCount);
-  if (snapshot) rollup.total = { cost: snapshot.cost, tokens: snapshot.tokens, messages: snapshot.messages, pricing: { ...snapshot.pricing, catalog: snapshot.pricing.catalog ?? 0 } };
-  return rollup;
+export type GoalDigestOrigin = { cycle: number; status: string };
+
+function rejectedGoalDigest(): GoalDigest {
+  return {
+    v: 0,
+    cycle: 0,
+    history: [],
+    touched: [],
+    failures: [],
+    decisions: [],
+    open: [],
+    handles: { runId: "" },
+    outsideContent: false,
+    omitted: { cycles: 0, touched: 0, failures: 0, decisions: 0, open: 0, criteria: 0 },
+  } as unknown as GoalDigest;
 }
 
-function normalizeCode(raw: string | undefined): string {
-  const cleaned = (raw ?? "").toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "");
+function isDigestEligibleCycle(goal: ProductGoal, cycle: GoalCycle): boolean {
+  if (goal.standing) return cycle.class !== undefined && cycle.settledAt !== undefined;
+  return cycle.finishedAt !== undefined || ENDED_CYCLE_STATUSES.has(cycle.status);
+}
+
+function persistedCycleStatus(raw: unknown, targetCycle: number): string | undefined {
+  let bound = targetCycle;
+  for (const row of listOf(field(raw, "history"))) {
+    const cycle = field(row, "cycle");
+    const status = field(row, "status");
+    const line = field(row, "line");
+    if (typeof cycle !== "number" || !Number.isSafeInteger(cycle) || cycle < 1 || cycle > bound) continue;
+    if (typeof status !== "string" || !CODE_RE.test(status) || typeof line !== "string") continue;
+    if (cycle === targetCycle) return status;
+    bound = cycle - 1;
+  }
+  return undefined;
+}
+
+function digestMatchesGoal(goal: ProductGoal, digest: GoalDigest, rawDigest: unknown, origin?: GoalDigestOrigin): boolean {
+  const endedCycles = goal.cycles.filter(item => isDigestEligibleCycle(goal, item));
+  const maxCycle = Math.max(foldedCycles(goal), ...endedCycles.map(item => item.cycle));
+  if (digest.cycle > maxCycle) return false;
+  const validOrigin = origin && origin.cycle === digest.cycle && typeof origin.status === "string" && CODE_RE.test(origin.status) ? origin.status : undefined;
+  if (origin && origin.cycle === digest.cycle && validOrigin === undefined) return false;
+  const settledRowStatus = persistedCycleStatus(rawDigest, digest.cycle) ?? digest.history.find(row => row.cycle === digest.cycle)?.status;
+  if (validOrigin !== undefined && settledRowStatus !== undefined && validOrigin !== settledRowStatus) return false;
+  const settledStatus = validOrigin ?? settledRowStatus;
+  const settledReviewed = settledStatus ? isReviewed({ status: settledStatus }) : undefined;
+  if (digest.handles.reviewedHead !== undefined && settledReviewed === false) return false;
+  const retained = goal.cycles.find(item => item.cycle === digest.cycle);
+  if (retained) {
+    if (!isDigestEligibleCycle(goal, retained) || retained.teamId !== digest.handles.runId) return false;
+    const expectedHead = isReviewed(retained) && retained.headCommit && HEAD_RE.test(retained.headCommit) ? retained.headCommit : undefined;
+    if (digest.handles.reviewedHead !== undefined) {
+      if (expectedHead === undefined || digest.handles.reviewedHead !== expectedHead) return false;
+    } else if (expectedHead !== undefined && (goal.standing || settledStatus !== "blocked")) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function readGoalDigest(goal: ProductGoal, origin?: GoalDigestOrigin): GoalDigest | undefined {
+  if (goal.digest === undefined) return undefined;
+  const fitted = fitGoalDigest(goal.digest);
+  return fitted && digestMatchesGoal(goal, fitted, goal.digest, origin) ? fitted : undefined;
+}
+
+function inferLegacyOrigin(
+  stored: { goal: ProductGoal; endedAs?: { teamId?: unknown; status?: unknown; headCommit?: unknown } },
+  fitted: GoalDigest,
+): GoalDigestOrigin | undefined {
+  const rowStatus = persistedCycleStatus(stored.goal.digest, fitted.cycle) ?? fitted.history.find(item => item.cycle === fitted.cycle)?.status;
+  if (rowStatus !== undefined) return { cycle: fitted.cycle, status: rowStatus };
+  const retained = stored.goal.cycles.find(item => item.cycle === fitted.cycle);
+  if (!retained || retained.teamId !== fitted.handles.runId) return undefined;
+  const rawEndedAs = stored.endedAs?.teamId === retained.teamId && typeof stored.endedAs.status === "string" && ENDED_CYCLE_STATUSES.has(stored.endedAs.status)
+    ? stored.endedAs.status
+    : undefined;
+  const rawRetained = typeof retained.status === "string" && ENDED_CYCLE_STATUSES.has(retained.status)
+    ? retained.status
+    : undefined;
+  const compatible = (status: string | undefined): GoalDigestOrigin | undefined => {
+    if (!status) return undefined;
+    const reviewed = isReviewed({ status });
+    if (fitted.handles.reviewedHead !== undefined && !reviewed) return undefined;
+    if (fitted.handles.reviewedHead === undefined && reviewed) return undefined;
+    const candidate = { cycle: fitted.cycle, status };
+    return digestMatchesGoal(stored.goal, fitted, stored.goal.digest, candidate) ? candidate : undefined;
+  };
+  return compatible(rawEndedAs) ?? compatible(rawRetained);
+}
+
+export function normalizeStoredGoalDigest(stored: {
+  goal: ProductGoal;
+  digestOrigin?: GoalDigestOrigin;
+  endedAs?: { teamId: string; status: string; headCommit?: string };
+}): void {
+  if (stored.goal.digest === undefined) return;
+  const fitted = fitGoalDigest(stored.goal.digest);
+  if (!fitted) return;
+  const hasOrigin = stored.digestOrigin?.cycle === fitted.cycle;
+  const candidate = hasOrigin ? stored.digestOrigin : inferLegacyOrigin(stored, fitted);
+  if (digestMatchesGoal(stored.goal, fitted, stored.goal.digest, candidate)) {
+    stored.goal.digest = fitted;
+    if (!hasOrigin && candidate) stored.digestOrigin = candidate;
+  } else {
+    stored.goal.digest = rejectedGoalDigest();
+  }
+}
+
+export function withValidGoalDigest(goal: ProductGoal, origin?: GoalDigestOrigin): ProductGoal {
+  const copy = structuredClone(goal);
+  if (copy.digest === undefined) return copy;
+  const fitted = readGoalDigest(copy, origin);
+  if (fitted) copy.digest = fitted;
+  else delete copy.digest;
+  return copy;
+}
+
+function normalizeCode(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  const cleaned = raw.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "");
   if (!cleaned) return "";
   return (/^[a-z]/.test(cleaned) ? cleaned : `s-${cleaned}`).slice(0, 64);
 }
@@ -121,7 +232,7 @@ export function buildCrossingDigest(cycle: GoalCycle, team?: TeamView): Crossing
   return withClaims(base, claims) ?? base;
 }
 
-export function advanceGoalDigest(goal: ProductGoal, cycle: GoalCycle, team?: TeamView): GoalDigest | undefined {
+export function advanceGoalDigest(goal: ProductGoal, cycle: GoalCycle, team?: TeamView, origin?: GoalDigestOrigin): GoalDigest | undefined {
   if (!UUID_RE.test(cycle.teamId)) return undefined;
   const run = buildCrossingDigest(cycle, team);
   const reviewed = isReviewed(cycle);
@@ -139,7 +250,12 @@ export function advanceGoalDigest(goal: ProductGoal, cycle: GoalCycle, team?: Te
   const criteria: CriterionInput[] | undefined = cycle.assessment
     ? cycle.assessment.criteria.map(item => ({ criterion: item.id, status: item.state }))
     : undefined;
-  return nextGoalDigest(goal.digest, {
+  let previous: GoalDigest | undefined;
+  if (goal.digest !== undefined) {
+    previous = readGoalDigest(goal, origin);
+    if (!previous) return undefined;
+  }
+  return nextGoalDigest(previous, {
     cycle: cycle.cycle,
     status,
     line,
@@ -153,12 +269,26 @@ export function advanceGoalDigest(goal: ProductGoal, cycle: GoalCycle, team?: Te
   });
 }
 
-export function formatPreviousWork(goal: ProductGoal): string[] {
+export function recordGoalDigest(stored: { goal: ProductGoal; digestOrigin?: GoalDigestOrigin }, cycle: GoalCycle, team?: TeamView): GoalDigest | undefined {
+  const prior = readGoalDigest(stored.goal, stored.digestOrigin);
+  const next = advanceGoalDigest(stored.goal, cycle, team, stored.digestOrigin);
+  if (!next) return undefined;
+  stored.goal.digest = next;
+  if (!prior || next.cycle > prior.cycle) {
+    stored.digestOrigin = { cycle: next.cycle, status: normalizeCode(team?.status ?? cycle.status) || "settled" };
+  } else if (stored.digestOrigin?.cycle !== next.cycle) {
+    const row = next.history.find(item => item.cycle === next.cycle);
+    if (row) stored.digestOrigin = { cycle: next.cycle, status: row.status };
+  }
+  return next;
+}
+
+export function formatPreviousWork(goal: ProductGoal, origin?: GoalDigestOrigin): string[] {
   const reviewedCycles = goal.cycles.filter(isReviewed).slice(-maxPreviousWork);
   const reviewedEntries = reviewedCycles.map(value =>
     safeCodePointTruncate(`${value.brief?.title ?? `Feature ${value.cycle}`}: ${value.brief?.expectedOutcome ?? "Reviewed change"}`, MAX_PREVIOUS_WORK_CHARS),
   );
-  const digest = goal.digest;
+  const digest = readGoalDigest(goal, origin);
   if (!digest) return reviewedEntries;
 
   const reviewedNums = new Set(reviewedCycles.map(cycle => cycle.cycle));

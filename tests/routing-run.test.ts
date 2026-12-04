@@ -148,7 +148,7 @@ test("a goal cycle with owner criteria records the digest prompt version, with t
   const { f, store, teams, limitedSeen } = await mixedRun("autonomous");
   try {
     writeFileSync(join(f.receipts, "plan-brief"), "1");
-    const created = await teams.createForGoal(f.create(), goalWithRecord(), mixedLineup, false, "autonomous");
+    const created = await teams.createForGoal(f.create(), goalWithRecord(), f.host.config.teams!.lineup!, false, "autonomous");
     const settled = await settleAnswering(teams, created.id);
     await membersClosed(teams, created.id);
     assert.equal(settled.status, "ready-for-review", JSON.stringify(settled.events.slice(-5)));

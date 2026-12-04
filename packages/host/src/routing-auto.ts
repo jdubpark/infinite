@@ -126,7 +126,8 @@ export function evaluateImplementer(db: EvidenceDb, input: RouterStart, frame: S
     : input.headroomCache ? input.headroomCache.read(db, providers, input.limited, input.limitHistory ?? [], input.prices, now)
     : readProviderHeadrooms(db, providers, input.limited, input.limitHistory ?? [], input.prices, now);
   const useHoldoutPriors = routing.algorithmVersion >= EVAL_PRIOR_ALGORITHM_VERSION;
-  const projectPriors = !useHoldoutPriors && at.point === "start" && input.evalPriorsReady !== false && hasEvalPriorsTable(db)
+  const readStartPriors = at.point === "start" && input.evalPriorsReady !== false;
+  const projectPriors = readStartPriors && !useHoldoutPriors && hasEvalPriorsTable(db)
     ? readPriors(db, { id: run.projectId, team: input.featureMap ? { features: input.featureMap } : undefined }, "dev")
     : undefined;
   const scored = new Map<string, Scored>();
@@ -137,7 +138,7 @@ export function evaluateImplementer(db: EvidenceDb, input: RouterStart, frame: S
     const found: CurrentConfig = { epoch: epochAt(db, identity, now), promptVersion: version };
     const profileKey = identityOf(profile);
     const rows = selectRoutingEvidence(db, profileKey, at.point, since);
-    const holdout = useHoldoutPriors && input.evalPriorsReady !== false
+    const holdout = readStartPriors && useHoldoutPriors
       ? readHoldoutPriorsForProfile(db, target.projectRef, profileKey, now) : [];
     const applied = appliedOutcomeIds(db, identity, since, at.point);
     const profilePriors = holdout.length

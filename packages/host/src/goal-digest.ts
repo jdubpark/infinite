@@ -138,7 +138,7 @@ export function nextGoalDigest(previous: GoalDigest | undefined, ended: EndedCyc
   }));
 }
 
-export function fitGoalDigest(digest: GoalDigest): GoalDigest | undefined {
+export function fitGoalDigest(digest: unknown): GoalDigest | undefined {
   const stored = readStored(digest);
   return stored === undefined ? undefined : checked("fitGoalDigest", assemble(storedParts(digest, stored)));
 }
@@ -167,14 +167,21 @@ function readFixed(source: unknown): Fixed | undefined {
 function storedParts(digest: unknown, fixed: Fixed): Parts {
   const omitted = zeroCounts();
   const received = field(digest, "omitted");
-  for (const key of LISTS) omitted[key] = sanitize(field(received, key));
+  const unavailable = field(digest, "claimsUnavailable") === true;
+  const unresolved = fixed.handles.reviewedHead === undefined;
+  for (const key of LISTS) {
+    if (key === "failures" && !unresolved) continue;
+    if (unavailable && (key === "decisions" || key === "open")) continue;
+    omitted[key] = sanitize(field(received, key));
+  }
+  const failures = unresolved ? readRows(field(digest, "failures"), readFailure, omitted, "failures") : [];
   return {
     fixed,
-    claimsUnavailable: field(digest, "claimsUnavailable") === true,
+    claimsUnavailable: unavailable,
     history: readHistory(field(digest, "history"), fixed.cycle),
     touched: unionTouched(readRows(field(digest, "touched"), readReceipt, omitted, "touched")),
-    failures: foldFailures(readRows(field(digest, "failures"), readFailure, omitted, "failures")),
-    ...claimLists(digest, field(digest, "criteria"), omitted),
+    failures: foldFailures(unavailable ? failures.filter(row => row.by === "receipt") : failures),
+    ...claimLists(unavailable ? undefined : digest, field(digest, "criteria"), omitted),
     omitted,
   };
 }

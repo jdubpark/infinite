@@ -612,14 +612,13 @@ result stale.
 Without `light`, the host uses `teams.lineup.permissionReviewer`. The light
 tier can allow a request or refer it to the strong tier; it never rejects one.
 A strong turn runs on a profile from a model family other than the requester's,
-so the host is ready only with strong profiles from at least two families. A
-reviewer turn runs only through Claude Code or OpenCode 1, each launched with no
+so the host is ready only with strong profiles from at least two families. A reviewer turn runs only through Claude Code or OpenCode, each launched with no
 tools, no MCP servers, no hooks and no project settings, in an empty directory.
-OpenCode 2 cannot serve as the reviewer because it has no equivalent of `--pure`
-and would load plugins from the agent account's OpenCode configuration; an
-OpenCode 2 reviewer turn fails as `unsupported` before launching any process
-other than the version probe. Codex has no launch that the host can verify as
-tool-less, so a Codex profile is not counted.
+OpenCode 1 uses `--pure`; OpenCode 2 uses `--standalone` and requires both
+configuration isolation and the root-owned `/etc/opencode/opencode.json` managed
+policy on Linux before any turn runs, failing as `unsupported` if either check
+refuses. Codex has no launch that the host can verify as tool-less, so a Codex
+profile is not counted.
 
 `status` prints `Permission agent: ready` or `not ready` with each reason, and
 the latest replay result for the current policy and profiles. Any change to the

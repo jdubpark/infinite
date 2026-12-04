@@ -1,5 +1,6 @@
 import { ContentError } from "./session-content.js";
-import type { Provider } from "./types.js";
+import { sudoShape } from "./sudo-profile.js";
+import type { AgentProfile, Provider } from "./types.js";
 
 const historyError = () => new ContentError(
   "Native conversation selection can reuse history from another project. Use infinite resume SESSION_ID to continue a recorded session.",
@@ -7,6 +8,10 @@ const historyError = () => new ContentError(
 );
 
 const optionValues: Partial<Record<Provider, ReadonlySet<string>>> = {
+  antigravity: new Set([
+    "--conversation", "-r", "--resume", "--model", "--effort", "--mode", "--project", "--settings",
+    "--output-format", "--input-format", "--json-schema", "--log-file", "--add-dir", "--agent", "--print-timeout",
+  ]),
   claude: new Set([
     "--add-dir", "--agent", "--agents", "--allowedTools", "--allowed-tools", "--append-system-prompt",
     "--autocompact", "--betas", "--debug", "--debug-file", "--effort", "--environment", "--fallback-model",
@@ -42,6 +47,7 @@ const shortValues: Partial<Record<Provider, ReadonlySet<string>>> = {
 
 const historyFlags: Partial<Record<Provider, ReadonlySet<string>>> = {
   claude: new Set(["-c", "--continue", "-r", "--resume", "--fork-session", "--from-pr", "--teleport", "--cloud"]),
+  antigravity: new Set(["-c", "--continue", "-r", "--resume", "--conversation"]),
   codex: new Set([]),
   grok: new Set(["-c", "--continue", "-r", "--resume", "--fork-session"]),
   opencode: new Set(["-c", "--continue", "-s", "--session", "--fork"]),
@@ -64,9 +70,12 @@ export function assertFreshNativeContext(provider: Provider, args: string[]): vo
     if (argument === "--") return;
 
     const equals = argument.indexOf("=");
-    const flag = equals > 0 ? argument.slice(0, equals) : argument;
+    let flag = equals > 0 ? argument.slice(0, equals) : argument;
+    if (provider === "antigravity" && /^-[a-z][a-z-]+$/.test(flag)) flag = "-" + flag;
     if (flags?.has(flag)) throw historyError();
-    if (!argument.startsWith("--") && argument.startsWith("-")) {
+    if (provider === "antigravity" && /^-[cr]/.test(argument) && !["--remote-agent", "--remote-control"].includes(flag))
+      throw historyError();
+    if (provider !== "antigravity" && !argument.startsWith("--") && argument.startsWith("-")) {
       const valued = shortValues[provider];
       const history = flags;
       for (const shortFlag of argument.slice(1)) {
@@ -81,5 +90,22 @@ export function assertFreshNativeContext(provider: Provider, args: string[]): vo
     }
 
     if (commands?.has(argument)) throw historyError();
+  }
+}
+
+export function assertFreshAntigravityProfile(profile: AgentProfile): void {
+  if (!/(^|\/)sudo$/.test(profile.command)) return assertFreshNativeContext("antigravity", profile.args);
+  const shape = sudoShape(profile.args);
+  if (!shape.ok) throw new ContentError("Antigravity sudo profiles require an explicit -- executable boundary.");
+  assertFreshNativeContext("antigravity", shape.providerArgs);
+}
+
+export function nativeResumeArgs(provider: Provider, id: string): string[] | undefined {
+  if (!/^[A-Za-z0-9_-]{1,200}$/.test(id)) return undefined;
+  switch (provider) {
+    case "claude": return ["--resume", id];
+    case "codex": return ["resume", id];
+    case "opencode": return ["--session", id];
+    case "antigravity": return ["--conversation", id];
   }
 }

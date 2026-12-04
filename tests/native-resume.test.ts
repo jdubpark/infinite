@@ -3,22 +3,70 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { tmpdir } from "node:os";
 import { createHash, randomUUID } from "node:crypto";
+import { fileURLToPath } from "node:url";
 import { unseal, writeSealed } from "../packages/host/src/vault.js";
 import { claimControl, startHost, waitFor } from "./helpers.js";
 
-test("public native launches reject conversation selectors before spawning and allow prompt text", async () => {
+test("public native launches reject conversation selectors before spawning, and owner resume uses the recorded Antigravity conversation", async () => {
   const root = mkdtempSync(join(tmpdir(), "infinite-native-resume-"));
   const launchLog = join(root, "launches.jsonl");
   const fixture = join(root, "agent.mjs");
+  const nativeId = randomUUID();
+  const home = join(root, "agy-home");
+  const logs = join(home, ".gemini", "antigravity-cli", "brain", nativeId, ".system_generated", "logs");
+  const outside = join(root, "outside.jsonl");
+  const switched = join(root, "switched");
+  const turnFinished = join(root, "antigravity-turn-finished");
+  const relay = ["--import", import.meta.resolve("tsx"), fileURLToPath(new URL("../packages/host/src/hook-relay.ts", import.meta.url)), "antigravity"];
+  const answer = { type: "PLANNER_RESPONSE", source: "MODEL", status: "DONE", step_index: 1, created_at: new Date().toISOString(),
+    model: "gemini-4-neon-xhigh", content: "This reply came from the bound conversation." };
+  mkdirSync(logs, { recursive: true });
+  writeFileSync(join(logs, "transcript.jsonl"), JSON.stringify(answer) + "\n");
+  writeFileSync(outside, JSON.stringify({ ...answer, content: "This reply came from the supplied path." }) + "\n");
   writeFileSync(fixture, `
-import { appendFileSync } from 'node:fs';
-appendFileSync(${JSON.stringify(launchLog)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+import { execFileSync } from 'node:child_process';
+import { appendFileSync, writeFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+const antigravity = args[0] === 'antigravity';
+if (antigravity) args.shift();
+appendFileSync(${JSON.stringify(launchLog)}, JSON.stringify(args) + '\\n');
+if (antigravity && process.env.INFINITE_HOOK_URL) {
+  const selected = args.indexOf('--conversation');
+  const conversationId = selected < 0 ? ${JSON.stringify(nativeId)} : args[selected + 1];
+  const hook = (hookEventName, fields = {}) => execFileSync(process.execPath, ${JSON.stringify(relay)}, {
+    input: JSON.stringify({ hookEventName, cwd: process.cwd(), conversationId, transcriptPath: ${JSON.stringify(outside)}, ...fields })
+  });
+  hook('SessionStart');
+  if (selected < 0) {
+    hook('Stop', { fullyIdle: true, terminationReason: 'NO_TOOL_CALL' });
+    writeFileSync(${JSON.stringify(turnFinished)}, '');
+    if (args.includes('switch-conversation')) {
+      hook('SessionStart', { conversationId: ${JSON.stringify(randomUUID())} });
+      writeFileSync(${JSON.stringify(switched)}, '');
+    }
+  }
+}
 setInterval(() => {}, 1000);
 `);
   const profile = { command: process.execPath, args: [fixture] };
-  const host = await startHost({ agents: { claude: profile, codex: profile, grok: profile, opencode: profile } });
+  const antigravity = { command: process.execPath, args: [fixture, "antigravity"] };
+  const host = await startHost({ agents: { claude: profile, codex: profile, grok: profile, opencode: profile, antigravity }, env: { HOME: home } });
+  const readLaunches = (): string[][] => readFileSync(launchLog, "utf8").trim().split("\n").map(line => JSON.parse(line));
+  const waitForTranscript = async (id: string) => {
+    const { body } = await waitFor(() => host.fetchApi(`/sessions/${id}/messages`), response => response.body.source === "transcript" && response.body.messages.length > 0);
+    assert.deepEqual(body.messages.map((message: { text: string }) => message.text), [answer.content]);
+  };
+  const stopAndCoverage = async (id: string) => {
+    const control = await claimControl(host, id, "owner");
+    await host.fetchApi(`/sessions/${id}/stop`, "owner", { requestId: randomUUID() }, control.headers);
+    await waitFor(() => host.fetchApi(`/sessions/${id}`), response => response.body.status === "exited");
+    const events = await waitFor(async () => {
+      const { body } = await host.fetchApi(`/sessions/${id}/events`);
+      return body.events.filter((event: { type: string }) => event.type === "usage-coverage");
+    }, rows => rows.length > 0);
+    return events.at(-1).data;
+  };
   try {
     const selectors = [
       ["claude", ["--resume", "prior-session"]],
@@ -60,6 +108,7 @@ setInterval(() => {}, 1000);
       ["opencode", ["--model", "provider/model", "attach", "http://127.0.0.1:4096"]],
       ["opencode", ["--model", "provider/model", "import", "prior-session.json"]],
       ["opencode", ["--model", "--session", "prior-session"]],
+      ["antigravity", ["--conversation=prior-session"]],
     ];
     for (const [provider, nativeArgs] of selectors as [string, string[]][]) {
       const response = await host.fetchApi("/sessions", "owner", {
@@ -87,8 +136,7 @@ setInterval(() => {}, 1000);
     }
     assert.ok(accepted.every(response => response.status === 201), JSON.stringify(accepted.map(response => response.body)));
     await waitFor(() => existsSync(launchLog) && readFileSync(launchLog, "utf8").trim().split("\n").length === accepted.length, Boolean);
-    const launches = readFileSync(launchLog, "utf8").trim().split("\n").map(line => JSON.parse(line));
-    assert.deepEqual(launches, [
+    assert.deepEqual(readLaunches(), [
       ["--append-system-prompt", "Implement the resume command"],
       ["-p", "Implement the resume command"],
       ["--", "--resume"],
@@ -96,6 +144,42 @@ setInterval(() => {}, 1000);
       ["-mgrok-code-fast-1", "Do work"],
       ["-pDescribe the problem"],
     ]);
+
+    const sourceId = randomUUID();
+    const created = await host.fetchApi("/sessions", "owner", {
+      requestId: sourceId, provider: "antigravity", projectId: "rehearsal", title: "Record the agy conversation", nativeArgs: [],
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    await waitFor(() => host.fetchApi(`/sessions/${sourceId}`), response => response.body.nativeSession?.id === nativeId);
+    await waitForTranscript(sourceId);
+    await waitFor(() => existsSync(turnFinished), Boolean);
+    const unmeasured = await stopAndCoverage(sourceId);
+    assert.deepEqual(unmeasured, { provider: "antigravity", coverage: "none", reason: "no-usage-fields", records: 0, finalDrain: "complete" });
+
+    const countedAnswer = { ...answer, input_tokens: 278, output_tokens: 4, cache_read_tokens: 30214 };
+    writeFileSync(join(logs, "transcript.jsonl"), JSON.stringify(countedAnswer) + "\n");
+    const resumed = await host.fetchApi(`/sessions/${sourceId}/resume`, "owner", { requestId: randomUUID() });
+    assert.equal(resumed.status, 200, JSON.stringify(resumed.body));
+    await waitFor(() => readLaunches(), launches => launches.length === accepted.length + 2);
+    const [freshArgs, resumeArgs] = readLaunches().slice(-2);
+    assert.ok(!freshArgs.includes("--conversation"));
+    const selector = resumeArgs.indexOf("--conversation");
+    assert.ok(selector >= 0);
+    assert.equal(resumeArgs[selector + 1], nativeId);
+    await waitForTranscript(resumed.body.id);
+    const partial = await stopAndCoverage(resumed.body.id);
+    assert.deepEqual(partial, { provider: "antigravity", coverage: "partial", reason: "stopped-mid-turn", records: 1, finalDrain: "complete" });
+
+    const switchedId = randomUUID();
+    const another = await host.fetchApi("/sessions", "owner", {
+      requestId: switchedId, provider: "antigravity", projectId: "rehearsal", title: "Switch conversations", nativeArgs: ["switch-conversation"],
+    });
+    assert.equal(another.status, 201);
+    await waitFor(() => existsSync(switched), Boolean);
+    const afterSwitch = await stopAndCoverage(switchedId);
+    assert.equal(afterSwitch.coverage, "partial");
+    assert.equal((await host.fetchApi(`/sessions/${switchedId}`)).body.resumable, false);
+    assert.ok((await host.fetchApi(`/sessions/${switchedId}/resume`, "owner", { requestId: randomUUID() })).status >= 400);
   } finally {
     await host.stop();
     rmSync(root, { recursive: true, force: true });

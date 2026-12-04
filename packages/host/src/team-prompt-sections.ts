@@ -92,7 +92,7 @@ export function entryInstructions(provider: Provider, command = entryCommand()) 
 export function reportingInstructions(provider: Provider, command = reportCommand()) {
   if (provider === "claude") return `You MUST explicitly submit exactly one final structured report by calling mcp__infinite_team__report with {"report": <the report object matching the above schema>}. Wait for its durable success receipt. If that tool is unavailable or permission is denied, stop and request user attention. Never use Bash, a shell command, direct HTTP, or another tool as a reporting workaround. After a successful report, stop work and wait; the host will stop this member process.`;
   if (provider === "codex") return `You MUST explicitly submit exactly one final structured report by calling the report tool of the infinite_team MCP server with {"report": <the report object matching the above schema>}. Wait for its success receipt. If the tool is unavailable or permission is denied, stop and request user attention. Never use a shell command, direct HTTP, or another tool as a reporting workaround. After a successful report, stop work and wait; the host will stop this member process.`;
-  return `You MUST explicitly submit exactly one final structured report. Pipe a JSON object matching the above schema to this command: ${command}. The helper adds the assignment identity and authenticates it. Wait for its success receipt. Do not infer successful reporting from terminal text. If a provider denies the helper or another required tool, stop and request user intervention; do not bypass the denial. OpenCode run mode may reject permission requests without an interactive prompt. After a successful report, stop work and wait; the host will stop this member process.`;
+  return `You MUST explicitly submit exactly one final structured report. Pipe a JSON object matching the above schema to this command: ${command}. The helper adds the assignment identity and authenticates it. Wait for its success receipt. Do not infer successful reporting from terminal text. If a provider denies the helper or another required tool, stop and request user intervention; do not bypass the denial. ${provider === "antigravity" ? "Antigravity print mode" : "OpenCode run mode"} may reject permission requests without an interactive prompt. After a successful report, stop work and wait; the host will stop this member process.`;
 }
 
 const HOST_ESCALATION = `If this task exceeds your reasoning capacity or the approach is failing, you may request one explicit escalation. The host selects the stronger profile. Report {"kind":"escalate","reason":"What failed or requires deeper reasoning; identify partial edits and remaining work"}. The host checks your partial edits, stops you, and continues in the same working copy. If this task already records an escalation, ask a material user question or report blocked; do not switch models yourself.`;
@@ -463,6 +463,7 @@ export function refreshMemberPromptForLaunch(
 }
 
 const [reportCommandHead, reportCommandTail] = reportingInstructions("opencode", "\0").split("\0");
+const [, antigravityReportTail] = reportingInstructions("antigravity", "\0").split("\0");
 const [entryCommandHead, entryCommandTail] = entryInstructions("opencode", "\0").split("\0");
 const REPORT_PARAGRAPHS = [reportingInstructions("claude"), reportingInstructions("codex")];
 const ENTRY_PARAGRAPHS = [entryInstructions("claude"), entryInstructions("codex")];
@@ -502,7 +503,7 @@ function isRecognizedLegacyCodexRule(text: string): boolean {
 
 function paragraphKind(text: string | undefined): PromptParagraphKind | undefined {
   if (text === undefined) return undefined;
-  if (REPORT_PARAGRAPHS.includes(text) || commandParagraph(text, reportCommandHead!, reportCommandTail!)) return "report";
+  if (REPORT_PARAGRAPHS.includes(text) || commandParagraph(text, reportCommandHead!, reportCommandTail!) || commandParagraph(text, reportCommandHead!, antigravityReportTail!)) return "report";
   if (ENTRY_PARAGRAPHS.includes(text) || commandParagraph(text, entryCommandHead!, entryCommandTail!)) return "entry";
   if (text === CONTEXT_PARAGRAPH) return "context";
   if (text === codexSandboxInstructions) return "sandbox";

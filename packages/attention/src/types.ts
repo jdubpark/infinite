@@ -1,4 +1,4 @@
-export type Provider = "claude" | "codex" | "grok" | "opencode" | "demo";
+export type Provider = "claude" | "codex" | "grok" | "opencode" | "antigravity" | "demo";
 export type SignalSource = "hook" | "osc" | "screen" | "host" | "protocol";
 export type PromptSource = "hook" | "osc" | "screen" | "protocol";
 export type PromptKind = "permission" | "question" | "elicitation" | "yes-no" | "menu";
@@ -90,5 +90,5 @@ export const LOUD_TOOLS = new Set([
   "AskUserQuestion", "Agent", "Workflow", "ExitPlanMode", "apply_patch",
 ]);
 export const PROVIDER_NAMES: Record<Provider, string> = {
-  claude: "Claude Code", codex: "Codex", grok: "Grok Build", opencode: "OpenCode", demo: "Rehearsal",
+  claude: "Claude Code", codex: "Codex", grok: "Grok Build", opencode: "OpenCode", antigravity: "Antigravity", demo: "Rehearsal",
 };

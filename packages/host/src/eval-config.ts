@@ -12,7 +12,7 @@ export const TRIALS_PER_DAY_MAX = 50;
 export const EVAL_BUDGET_USD_MAX = 100_000;
 export const EVAL_BUDGET_PERIODS = ["day", "week", "month"] as const;
 export type EvalBudgetPeriod = typeof EVAL_BUDGET_PERIODS[number];
-export const EVAL_PROVIDERS = ["claude", "codex", "opencode"] as const;
+export const EVAL_PROVIDERS = ["claude", "codex", "opencode", "antigravity"] as const satisfies readonly Provider[];
 export type EvalProvider = typeof EVAL_PROVIDERS[number];
 export const TRIAL_MINUTES_DEFAULT = 45;
 export const TRIAL_MINUTES_MIN = 10;
@@ -105,7 +105,7 @@ export const evalAgentSchema = z.strictObject(agentProfileSchema.shape).superRef
 const evalMemberSchema = z.object({
   prefix: teamCommandSchema,
   root: absolutePath,
-  agents: z.object({ claude: evalAgentSchema.optional(), codex: evalAgentSchema.optional(), opencode: evalAgentSchema.optional() }).strict(),
+  agents: z.partialRecord(z.enum(EVAL_PROVIDERS), evalAgentSchema),
   canaries: z.array(absolutePath).max(MEMBER_CANARIES_MAX).optional(),
 }).strict();
 
@@ -160,7 +160,7 @@ export type TrialSettings = ValidationSettings & {
 type TrialProject = { source?: { mode: string }; team?: { eval?: EvalProjectSettings & { candidateProfiles?: TeamModelProfile[] }; checks?: { command: string; args: string[] }[]; setup?: { command: string; args: string[] } } } | undefined;
 
 export function isEvalProvider(provider: string): provider is EvalProvider {
-  return provider === "claude" || provider === "codex" || provider === "opencode";
+  return EVAL_PROVIDERS.some(candidate => candidate === provider);
 }
 
 export function providerBudgetConstraints(

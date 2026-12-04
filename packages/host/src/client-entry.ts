@@ -6,7 +6,7 @@ if (!((process.argv[2] === "--laptop-service" || process.argv[2] === "--sync-ser
 
 infinite pair https://HOST --token-file FILE
 infinite cmux [native workspace/terminal commands]
-infinite claude|codex|grok|opencode [native flags and prompt]
+infinite claude|codex|grok|opencode|antigravity [native flags and prompt]
 infinite --project ID --title "Task" codex [native flags]
 infinite --detach codex [native flags]
 infinite --laptop [--include DIR] codex ["Initial prompt"]

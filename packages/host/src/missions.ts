@@ -12,7 +12,7 @@ import { DEFAULT_TEAM_RETENTION, hostClosedBlockedReason, inputSourceLabel, type
 import type { ProductGoal } from "./goal-types.js";
 import type { ProjectGroup } from "./project-group-types.js";
 import { createMissionSchema, missionActionSchema, missionExtendSchema, missionLineupSchema, missionReportEnvelopeSchema, missionTextSchema, type Board, type BoardColumn, type BoardItem, type CreateMission, type Mission, type MissionFollowUp, type MissionInputSource, type MissionOrigin, type MissionReport, type MissionSubtaskPlan, type RecordedMissionFollowUp } from "./mission-types.js";
-import { askedRecommendation, isDirectionMessage, missionFollowUpPromptWithMessageCount, missionPromptWithMessageCount, subteamReport, type MissionCoordinatorNote, type MissionMessage, type MissionOpenChildDecision, type MissionPromptRepo } from "./team-prompts.js";
+import { askedRecommendation, isDirectionMessage, missionFollowUpPromptWithMessageCount, missionPromptWithMessageCount, subteamReport, upgradeQueuedAntigravityMissionPrompt, type MissionCoordinatorNote, type MissionMessage, type MissionOpenChildDecision, type MissionPromptRepo } from "./team-prompts.js";
 import { questionProblem, recommendationOutcome } from "./question-recommendation.js";
 import { autonomyOf, type AutonomyMode } from "./autonomy.js";
 import { evaluateAutonomousQuestion } from "./autonomous-questions.js";
@@ -296,9 +296,9 @@ export class MissionService {
       const fingerprint = digest(request);
       const configured = this.config.teams?.lineup, parsedLineup = configured ? missionLineupSchema.safeParse(structuredClone(configured)) : undefined;
       if (!parsedLineup?.success) {
-        if (configured?.coordinator.tier === "strong" && configured.reviewer.tier === "strong" && configured.coordinator.provider !== "claude")
-          throw new TeamError(409, "mission-coordinator-unsupported", parsedLineup?.error.issues[0]?.message ?? "Mission coordinators require Claude Code.");
-        throw new TeamError(409, "missions-not-configured", "Configure a team lineup with a strong Claude Code coordinator and strong reviewer before starting a mission.");
+        if (configured?.coordinator.tier === "strong" && configured.reviewer.tier === "strong" && !["claude", "antigravity"].includes(configured.coordinator.provider))
+          throw new TeamError(409, "mission-coordinator-unsupported", parsedLineup?.error.issues[0]?.message ?? "Mission coordinators require Claude Code or Antigravity.");
+        throw new TeamError(409, "missions-not-configured", "Configure a team lineup with a strong Claude Code or Antigravity coordinator and a strong reviewer before starting a mission.");
       }
       const lineup = parsedLineup.data, group = this.groups.get(request.groupId);
       const checkoutIds = new Set(group.repos.flatMap(repo => repo.checkouts.map(checkout => checkout.projectId)));
@@ -317,7 +317,7 @@ export class MissionService {
       if (!repos.some(repo => repo.teamReady)) throw new TeamError(409, "mission-project-not-configured", "Configure required checks, or authorize a team to establish them, in at least one repository of this project.");
       const profile = this.config.agents[lineup.coordinator.provider];
       if (!profile) throw new TeamError(409, "provider-not-configured", "The coordinator provider must be configured and available on this host.");
-      try { missionCoordinatorLaunch(lineup.coordinator.provider, profile); }
+      try { missionCoordinatorLaunch(lineup.coordinator.provider, profile, repos.map(repo => repo.path)); }
       catch (error) { throw new TeamError(409, "mission-coordinator-profile", `The coordinator profile cannot run as a read-only mission coordinator: ${(error as Error).message}`); }
       try { teamModelLaunch(profile, lineup.coordinator); }
       catch { throw new TeamError(409, "team-model-profile-conflict", "Move model, effort, and fallback-model arguments from provider profiles into the team lineup before starting a mission."); }
@@ -986,6 +986,8 @@ export class MissionService {
     const mission = stored.mission;
     try {
       if (!this.launched(attempt)) {
+        const upgraded = mission.lineup.coordinator.provider === "antigravity" && upgradeQueuedAntigravityMissionPrompt(attempt.prompt);
+        if (upgraded) { attempt.prompt = upgraded; this.save(stored); }
         const projectId = mission.repoProjectIds[0];
         const halted = this.fuse?.held?.(mission.repoProjectIds); if (halted && this.fuseWait(stored, halted)) return;
         if (this.fuse && this.fuseWait(stored, this.fuse.check({ projectId }))) return;
@@ -996,7 +998,7 @@ export class MissionService {
       }
       const session = await this.manager.createTeamSession({ requestId: attempt.sessionId, provider: mission.lineup.coordinator.provider, projectId: mission.repoProjectIds[0],
         title: `Mission coordinator: ${mission.title}`.slice(0, 100), prompt: attempt.prompt, ...(attempt.continuation ? { continuation: attempt.continuation } : {}) }, this.assignment(stored, attempt), stored.folder, mission.lineup.coordinator,
-      this.config.teams?.workspaceDir, this.config.teams?.trustWorkspaces === true, { haltScope: mission.repoProjectIds });
+      this.config.teams?.workspaceDir, this.config.teams?.trustWorkspaces === true, { haltScope: mission.repoProjectIds, missionReadPaths: stored.repos.map(repo => repo.path) });
       if (this.closed) return;
       attempt.status = "running"; attempt.startedAt ??= now();
       if (mission.reason?.startsWith(HOST_LOAD_REASON_PREFIX)) mission.reason = undefined;

@@ -57,8 +57,8 @@ export const USAGE_RECONCILE_STALE_MS = 15_000;
 type Row = Pick<LedgerState, "exited" | "cursor" | "seen" | "refused" | "journaled"> & { lastActiveAt?: string };
 type UsageServiceOptions = { now?: () => number; reconcileStaleMs?: number };
 
-const PROVIDERS: Provider[] = ["claude", "codex", "grok", "opencode", "demo"];
-const COVERED: ReadonlySet<Provider> = new Set<Provider>(["claude", "codex", "demo"]);
+const PROVIDERS: Provider[] = ["claude", "codex", "grok", "opencode", "antigravity", "demo"];
+const COVERED: ReadonlySet<Provider> = new Set<Provider>(["claude", "codex", "antigravity", "demo"]);
 const PAGE = 200;
 const MAX_PAGES = 20;
 const EXIT_GRACE_MS = 60_000;

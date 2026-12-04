@@ -638,8 +638,7 @@ export class TrialJobs {
     const lineup = this.config.teams?.lineup;
     const pool = new Set([...(lineup ? lineupProfiles(lineup) : []), ...candidates].map(profile => canonicalJson(profile)));
     for (const { profile } of configurations) {
-      const provider: string = profile.provider;
-      if (provider !== "claude" && provider !== "codex" && provider !== "opencode") return refusal(409, "profile-not-approved");
+      if (!isEvalProvider(profile.provider)) return refusal(409, "profile-not-approved");
       if (!pool.has(canonicalJson(profile))) return refusal(409, "profile-not-approved");
       if (profile.dataUse === "contributor" && project.team?.routing?.allowContributor !== true) return refusal(409, "profile-not-approved");
     }

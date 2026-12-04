@@ -2,7 +2,7 @@ import { isAbsolute } from "node:path";
 import type { Attention } from "@infinite/attention";
 import { z } from "zod";
 export type Role = "owner" | "controller" | "viewer";
-export type Provider = "claude" | "codex" | "grok" | "opencode" | "demo";
+export type Provider = "claude" | "codex" | "grok" | "opencode" | "antigravity" | "demo";
 export type Status =
   | "starting"
   | "running"
@@ -382,6 +382,11 @@ export interface Receipt {
   state: "delivered" | "uncertain";
   seq: number;
 }
+export interface TeamLaunchScope {
+  haltScope?: readonly string[];
+  missionReadPaths?: readonly string[];
+}
+
 export interface WorkerState {
   handoffQuiescence?: { requestId: string; verifiedAt: string; scope: "process-group-and-observed-descendants" };
   status: Status;

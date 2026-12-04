@@ -181,6 +181,7 @@ function initialize() {
             codex: { command: "codex", args: [] },
             grok: { command: "grok", args: [] },
             opencode: { command: "opencode", args: [] },
+            antigravity: { command: "agy", args: [] },
           }
         : {}),
       ...(dev || rehearsalOnly
@@ -304,7 +305,7 @@ if (command === "help")
   console.log(`Infinite — persistent agent sessions
 
 infinite pair https://HOST --token-file FILE  Pair this laptop
-infinite claude|codex|grok|opencode [FLAGS]    Launch the native CLI on the cloud
+infinite claude|codex|grok|opencode|antigravity [FLAGS]    Launch the native CLI on the cloud
 infinite --project ID --title "Task" codex [FLAGS]
 infinite list [--json]                      List cloud sessions
 infinite resume [SESSION_ID]                Reattach to a live process

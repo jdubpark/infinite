@@ -130,7 +130,7 @@ test("the trial settings parse with their limits", () => {
   accepted({ trialsPerDay: 1, trialMinutes: 10 });
   accepted({ trialsPerDay: 50, trialMinutes: 240 });
   accepted({ providerBudgets: { opencode: { usd: 5 } } });
-  accepted({ providerBudgets: { opencode: { usd: 0, period: "day" }, claude: { usd: 25, period: "week" }, codex: { usd: EVAL_BUDGET_USD_MAX, period: "month" } } });
+  accepted({ providerBudgets: { opencode: { usd: 0, period: "day" }, claude: { usd: 25, period: "week" }, codex: { usd: EVAL_BUDGET_USD_MAX, period: "month" }, antigravity: { usd: 10 } } });
   refused({ providerBudgets: {} });
   refused({ providerBudgets: { opencode: { usd: -0.01 } } });
   refused({ providerBudgets: { opencode: { usd: EVAL_BUDGET_USD_MAX + 1 } } });

@@ -1,6 +1,6 @@
 import type { ConnectorSource } from "./mcp-types.js";
 import { z } from "zod";
-import { blockerEvidenceSchema, claudeTeamModelProfileSchema, storedUsageRollupSchema, teamLineupSchema, type GithubReviewSource, type TeamLineup, type TeamModelProfile, type TeamStatus } from "./team-types.js";
+import { antigravityTeamModelProfileSchema, blockerEvidenceSchema, claudeTeamModelProfileSchema, storedUsageRollupSchema, teamLineupSchema, type GithubReviewSource, type TeamLineup, type TeamModelProfile, type TeamStatus } from "./team-types.js";
 import type { Provider } from "./types.js";
 import type { StoredRollup, UsageRollup } from "./team-usage.js";
 import { projectGroupIdSchema } from "./project-group-types.js";
@@ -8,28 +8,30 @@ import { questionRecommendationSchema, refineQuestion, requiredQuestionRecommend
 import { questionInterruptSchema, type QuestionInterruptKind } from "./autonomous-questions.js";
 import type { AutonomyMode } from "./autonomy.js";
 
-export const missionCoordinatorProviderSchema = z.literal("claude");
+export const missionCoordinatorProviderSchema = z.enum(["claude", "antigravity"]);
 export type MissionCoordinatorProvider = z.infer<typeof missionCoordinatorProviderSchema>;
 export function parseMissionCoordinatorProvider(provider: Provider): MissionCoordinatorProvider {
-  if (provider !== "claude") throw new Error("Mission coordinators require Claude Code.");
-  return provider;
+  const parsed = missionCoordinatorProviderSchema.safeParse(provider);
+  if (!parsed.success) throw new Error("Mission coordinators require Claude Code or Antigravity.");
+  return parsed.data;
 }
-export const missionCoordinatorProfileSchema = claudeTeamModelProfileSchema.extend({
-  tier: z.literal("strong"),
-}).strict();
+export const missionCoordinatorProfileSchema = z.discriminatedUnion("provider", [
+  claudeTeamModelProfileSchema.extend({ tier: z.literal("strong") }),
+  antigravityTeamModelProfileSchema.extend({ tier: z.literal("strong") }),
+]);
 export type MissionCoordinatorProfile = z.infer<typeof missionCoordinatorProfileSchema>;
 export type MissionLineup = Omit<TeamLineup, "coordinator" | "reviewer"> & {
   coordinator: MissionCoordinatorProfile;
   reviewer: TeamModelProfile & { tier: "strong" };
 };
 export const missionLineupSchema: z.ZodType<MissionLineup> = teamLineupSchema.superRefine((lineup, context) => {
-  if (lineup.coordinator.provider !== "claude") {
+  if (!missionCoordinatorProviderSchema.safeParse(lineup.coordinator.provider).success) {
     context.addIssue({
       code: "custom",
       path: ["coordinator", "provider"],
       message: lineup.coordinator.provider === "codex"
-        ? "Mission coordinators require Claude Code; Codex merges inherited MCP server tables and cannot be restricted to reading and reporting."
-        : "Mission coordinators require Claude Code.",
+        ? "Mission coordinators require Claude Code or Antigravity. Codex merges inherited MCP server tables and cannot be restricted to reading and reporting."
+        : "Mission coordinators require Claude Code or Antigravity.",
     });
   }
   if (lineup.coordinator.tier !== "strong")

@@ -43,7 +43,7 @@ const totalUsageRow = (usage: Record<string, number>) => line({
 const sessionMetaRow = line({ timestamp: STAMP, type: "session_meta", payload: { id: "thread_watch_01" } });
 
 const watchFor = (provider: string, usage: UsageRecord[] = []) => new TranscriptWatch({ provider, onUsage: record => usage.push(record) });
-const turnFor = (path = PATH, provider: TranscriptProvider = "claude", turnEnd = true): WatchHook => ({
+const turnFor = (path = PATH, provider: Exclude<TranscriptProvider, "antigravity"> = "claude", turnEnd = true): WatchHook => ({
   subagent: false, turnEnd, transcript: { path, provider },
 });
 const mark = (watch: TranscriptWatch, path: string, offset: number, drain: number) => watch.post({ path, offset, end: true, drain });

@@ -23,7 +23,7 @@ export const verdictEventDataSchema = z.strictObject({
   recordVersion: z.number().int().min(1),
   rubricVersion: z.number().int().min(1),
   profileId: z.string().regex(ID_RE).optional(),
-  provider: z.enum(["claude", "codex", "opencode"]).optional(),
+  provider: z.enum(["claude", "codex", "opencode", "antigravity"]).optional(),
   model: z.string().max(180).regex(/^[A-Za-z0-9][A-Za-z0-9._:/-]*$/).optional(),
   family: z.string().regex(ID_RE).optional(),
   sharedFamily: z.boolean(),

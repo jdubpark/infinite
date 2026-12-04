@@ -8,7 +8,7 @@ import type { ProviderSpendUnmeasurableReason } from "./usage.js";
 export const evalTaskIdSchema = z.string().regex(/^(captured|mined):[A-Za-z0-9:._-]{1,200}$/);
 
 export const evalConfigurationSchema = z.object({
-  profile: z.object({ provider: z.enum(["claude", "codex", "grok", "opencode", "demo"]) }).passthrough(),
+  profile: z.object({ provider: z.enum(["claude", "codex", "grok", "opencode", "antigravity", "demo"]) }).passthrough(),
   guidance: z.literal("as-of-base"),
   knowledge: z.literal("none"),
 }).strict();

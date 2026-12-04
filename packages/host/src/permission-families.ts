@@ -42,6 +42,6 @@ export function familyOf(profile: { provider: string; model?: string }): string 
   const fromProvider = PROVIDER_FAMILY[profile.provider];
   const fromModel = familyFromModel(profile.model);
   if (fromProvider) return fromModel === undefined || fromModel === fromProvider ? fromProvider : undefined;
-  if (profile.provider === "opencode") return fromModel;
+  if (profile.provider === "antigravity" || profile.provider === "opencode") return fromModel;
   return undefined;
 }

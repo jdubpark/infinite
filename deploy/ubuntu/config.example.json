@@ -28,6 +28,7 @@
       "sharedWorkspace": true
     },
     "grok": {"command": "/usr/bin/sudo", "args": ["-n", "-H", "-u", "infinite-agent", "--", "/usr/local/libexec/infinite/grok"]},
+    "antigravity": {"command": "/usr/bin/sudo", "args": ["-n", "-H", "-u", "infinite-agent", "--", "/usr/local/libexec/infinite/agy"]},
     "opencode": {"command": "/usr/bin/sudo", "args": ["-n", "-H", "-u", "infinite-agent", "--", "/usr/local/libexec/infinite/opencode"]}
   }
 }

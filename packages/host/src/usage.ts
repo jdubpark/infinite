@@ -1,5 +1,8 @@
 import type { UsageConfig } from "./config.js";
 import { PRICE_CATALOG, type CatalogPrice } from "./price-catalog.js";
+import type { Provider } from "./types.js";
+
+export const USAGE_RECORD_PROVIDERS = ["opencode", "claude", "codex", "antigravity"] as const satisfies readonly Provider[];
 
 export type UsagePeriod = "day" | "week" | "month";
 export type ProviderSpendUnmeasurableReason =
@@ -17,7 +20,7 @@ export type ProviderSpendUnmeasurableReason =
 export type ProviderSpendSnapshot =
   | {
       measured: true;
-      provider: "claude" | "codex" | "grok" | "opencode" | "demo";
+      provider: Provider;
       projectId?: string;
       period: { kind: UsagePeriod; start: string; end: string };
       usd: number;
@@ -29,7 +32,7 @@ export type ProviderSpendSnapshot =
     }
   | {
       measured: false;
-      provider: "claude" | "codex" | "grok" | "opencode" | "demo";
+      provider: Provider;
       projectId?: string;
       period: { kind: UsagePeriod; start: string; end: string };
       reason: ProviderSpendUnmeasurableReason;
@@ -43,7 +46,7 @@ export type ProviderSpendSnapshot =
 
 export interface UsageTokens { input: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number }
 export interface UsageRecord {
-  provider: "opencode" | "claude" | "codex";
+  provider: typeof USAGE_RECORD_PROVIDERS[number];
   providerId: string;
   modelId: string;
   messageId: string;

@@ -55,6 +55,7 @@ const providerUsageMapSchema = z.object({
   codex: usageTotalsSchema.optional(),
   grok: usageTotalsSchema.optional(),
   opencode: usageTotalsSchema.optional(),
+  antigravity: usageTotalsSchema.optional(),
   demo: usageTotalsSchema.optional(),
 }).strict();
 export const usageRollupSchema: z.ZodType<UsageRollup> = z.object({

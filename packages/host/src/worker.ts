@@ -1,3 +1,4 @@
+import { WorkerProviderTelemetry } from "./worker-provider-telemetry.js";
 import { stopHandoffProcesses } from "./handoff-processes.js";
 import { handoffEnvelopeSchema, handoffObjective } from "./handoff-types.js";
 import { cleanTeamCheckpoint } from "./team-workspace.js";
@@ -64,7 +65,7 @@ import { SignalIndex } from "./signal-index.js";
 import { CODEX_ENVIRONMENT_STATE_FILE, nativeCodexObserverArgs, prepareCodexWorkerExecution, startNativeCodex } from "./native-codex.js";
 import { startNativeOpenCode, validateNativeOpenCodeArgs } from "./native-opencode.js";
 import { createExecutorTunnel, type ExecutorTunnel } from "./executor-tunnel.js";
-import { JsonLineAssembler, nestedToolsFromRunLine, toolFromRunLine, usageFromRunLine } from "./opencode-usage.js";
+import { assertAntigravityMissionHome } from "./antigravity-mission-home.js";
 import { workerLifecycle, type WorkerLifecycleStatus } from "./state-machine.js";
 import { createHybridWorkspace } from "./hybrid-workspace.js";
 import { WorkerLimitWatch, WorkerScreenActivity } from "./worker-screen-activity.js";
@@ -154,7 +155,6 @@ for (const [code, map] of [[9, mapCodexOsc], [777, mapCodexOsc777]] as const) {
   });
 }
 let pending = "";
-const usageLines = provider === "opencode" && session.team ? new JsonLineAssembler() : undefined;
 let flushTimer: ReturnType<typeof setTimeout> | undefined;
 const terminalBarrier = new TerminalBarrier();
 let lastPersistedCoverage = 0;
@@ -294,7 +294,6 @@ function blockShown(open: Prompt) {
   return current !== null && hashOf(current.fingerprint) === open.hash;
 }
 
-let hooksReady = false;
 let drainOpen = false;
 let teamReportReceipt: { requestId: string; digest: string } | undefined;
 const issuedCredentials = new Set<string>();
@@ -399,6 +398,7 @@ async function onHook(route: HookRoute, body: unknown, run?: string): Promise<Ho
   if (route === "drain") { const started = drainOpen ? transcriptWatch.drainFinal() : undefined; return started ? { transcript: started } : undefined; }
   if (route === "transcript") return state.status === "running" || (drainOpen && state.status !== "recording-error") ? onTranscript(body) : undefined;
   if (state.status !== "running") return;
+  if (route === "antigravity") return telemetry.antigravityHook(body);
   const signals = route === "claude" ? claudeTurnSignals(mapClaudeHook(body), () => permissionChannel?.takeContinue() === true) : route === "codex" ? mapCodexHook(body) : mapCodexNotify(body);
   const linkOnly = route === "codex-notify" && !config.attention.hooks.codex;
   const agent = route === "claude" ? claudeAgent(body) : undefined;
@@ -435,10 +435,7 @@ async function onHook(route: HookRoute, body: unknown, run?: string): Promise<Ho
     ...(transcriptPath !== undefined ? { transcript: { path: transcriptPath, provider: route === "claude" ? "claude" : "codex" } } : {}),
   });
   let reply: HookReply | void = started ? { transcript: started } : undefined;
-  if (!hooksReady) {
-    hooksReady = true;
-    if (!linkOnly) record({ kind: "hooks-ready", event: event.slice(0, 60) }, "hook");
-  }
+  telemetry.ready(event, linkOnly);
   for (const signal of linkOnly ? [] : signals) {
     if (signal.kind === "prompt-closed") {
       const open = attention.prompt;
@@ -459,6 +456,7 @@ async function onHook(route: HookRoute, body: unknown, run?: string): Promise<Ho
 
 const screenActivity = new WorkerScreenActivity(config.attention.idleAfterMs);
 const limitTracker = new WorkerLimitWatch(provider, config.attention.limitConfirmMs, (signal, source, agent) => record(signal, source, agent));
+const telemetry = new WorkerProviderTelemetry({ session, state: () => state, transcriptWatch, limitTracker, persist, append, record });
 let missCount = 0;
 let answering: number | undefined;
 
@@ -1365,7 +1363,7 @@ const permissionChannel = config.permissionChannel && session.headless?.channel 
     })
   : undefined;
 if (permissionChannel) setInterval(() => { try { permissionChannel.tick(); } catch { recordingFailure(); } }, 60_000).unref();
-const wantsHooks =
+const wantsHooks = provider === "antigravity" ||
   !session.runtime?.nativeUi &&
   (Boolean(session.handoff?.policy) || session.nativeArgs === undefined) &&
   (Boolean(session.handoff?.policy) || Boolean(session.team) || provider === "demo" || Boolean(permissionChannel) ||
@@ -1432,6 +1430,7 @@ server.listen(workerSocket, async () => {
       if (!hookServer) throw new Error("Team report channel could not start");
       const { verificationRefused: _refused, entryTools: _entryTools, hostProfiles: _hostProfiles, ...binding } = session.team;
       env.INFINITE_TEAM_ASSIGNMENT = JSON.stringify(binding);
+      if (provider === "antigravity" && session.team.entryTools && session.team.role !== "mission-coordinator") env.INFINITE_TEAM_ENTRY_TOOLS = "1";
       if (session.team.role === "mission-coordinator")
         env.INFINITE_MISSION_ASSIGNMENT = JSON.stringify({ missionId: session.team.runId, memberId: session.team.memberId, revision: session.team.revision });
       if (session.workspaceTrusted) {
@@ -1573,6 +1572,8 @@ server.listen(workerSocket, async () => {
         throw new Error(message, { cause: error });
       }
     };
+    if (provider === "antigravity" && session.team?.role === "mission-coordinator" && !/(^|\/)sudo$/.test(profile.command))
+      assertAntigravityMissionHome(env);
     for (const credential of sessionCredentials(env)) issuedCredentials.add(credential);
     child = spawnPty(launch.command, launch.args, {
       cwd: session.cwd,
@@ -1590,19 +1591,7 @@ server.listen(workerSocket, async () => {
       const arrivedAt = Date.now();
       pending += data;
       try {
-        if (usageLines) for (const event of usageLines.push(data)) {
-          const usage = session.teamModelProfile ? usageFromRunLine(event, session.teamModelProfile.model) : undefined;
-          if (usage) append("usage", { ...usage });
-          const tool = toolFromRunLine(event);
-          if (tool) {
-            record({ kind: "tool-start", tool: tool.tool, ...(tool.toolUseId ? { toolUseId: tool.toolUseId } : {}), input: {}, quiet: true }, "protocol");
-            record({ kind: "tool-end", ...tool }, "protocol");
-          }
-          for (const nested of nestedToolsFromRunLine(event)) {
-            record({ kind: "tool-start", tool: nested.tool, ...(nested.toolUseId ? { toolUseId: nested.toolUseId } : {}), input: {}, quiet: true }, "protocol");
-            record({ kind: "tool-end", ...nested }, "protocol");
-          }
-        }
+        telemetry.output(data);
         snapshots.observe(data);
         terminal.write(data, () => {
           if (state.status === "running") screenActivity.noteRenderedOutput(screen().split("\n"), provider, arrivedAt);
@@ -1664,7 +1653,7 @@ server.listen(workerSocket, async () => {
       void (async () => {
         await finalDrain();
         try {
-          if (provider !== "opencode") append("usage-coverage", { ...transcriptWatch.finish(hooksReady, true) });
+          telemetry.finish();
           signalIndex?.checkpoint(journal.seq);
           persist();
         } catch {}

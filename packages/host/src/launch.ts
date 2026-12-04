@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { antigravityMissionLaunch } from "./antigravity-launch.js";
 import { HANDOFF_INSTRUCTIONS } from "./handoff-types.js";
 import { sessionExecutionIdentity, type AgentProfile, type Config, type ExecutionIdentity, type Provider, type SessionPurpose } from "./types.js";
 import { dirname, join } from "node:path";
@@ -46,7 +47,7 @@ export function matchesSessionRequestFingerprint(
 export function sessionAgentProfile(config: Pick<Config, "agents" | "eval">, provider: Provider, executionIdentity: ExecutionIdentity = "production"): AgentProfile | undefined {
   if (executionIdentity !== "eval") return config.agents[provider];
   const agents = config.eval?.member?.agents;
-  const profile = agents && (provider === "claude" || provider === "codex" || provider === "opencode") ? agents[provider] : undefined;
+  const profile = agents && (provider === "claude" || provider === "codex" || provider === "opencode" || provider === "antigravity") ? agents[provider] : undefined;
   if (!profile) throw new TeamError(409, "eval-identity-missing", "The eval identity has no launch profile for this provider.");
   return profile;
 }
@@ -83,6 +84,8 @@ export function teamModelLaunch(profile: AgentProfile, input: TeamModelProfile, 
       : arg.startsWith("--config=") ? arg.slice(9) : arg.startsWith("-c") ? arg.slice(2) : undefined;
     return override !== undefined && /^\s*["']?(?:model|model_reasoning_effort)["']?\s*=/.test(override);
   });
+  if (selection.provider === "antigravity" && providerArgs.some(arg => /^-{1,2}(?:mode|model|effort)(?:=|$)/.test(arg)))
+    throw new Error("Antigravity team profiles cannot configure model, effort, or mode; choose the model and effort in the team lineup.");
   if (conflict) throw new Error("Move model and effort settings from the provider profile into the team lineup. Remove fallback-model arguments before starting a mixed-model team.");
   if (selection.provider === "opencode") {
     const switches = new Set(["--pure", "--print-logs", "--thinking", "--auto", "--no-auto"]);
@@ -106,7 +109,7 @@ export function teamModelLaunch(profile: AgentProfile, input: TeamModelProfile, 
     ] };
   }
   return { ...profile, args: [...profile.args, "--model", selection.model,
-    ...(selection.provider === "claude" ? ["--effort", selection.effort] : ["-c", `model_reasoning_effort=${JSON.stringify(selection.effort)}`]),
+    ...(selection.provider === "codex" ? ["-c", `model_reasoning_effort=${JSON.stringify(selection.effort)}`] : ["--effort", selection.effort]),
   ] };
 }
 
@@ -196,8 +199,9 @@ export function permissionCoordinatorLaunch(provider: Provider, profile: AgentPr
   return { ...profile, args: merged };
 }
 
-export function missionCoordinatorLaunch(provider: MissionCoordinatorProvider, profile: AgentProfile): AgentProfile {
-  if (provider !== "claude") throw new Error("Mission coordinators require Claude Code.");
+export function missionCoordinatorLaunch(provider: MissionCoordinatorProvider, profile: AgentProfile, readPaths: readonly string[] = [], missionCwd?: string): AgentProfile {
+  if (provider === "antigravity") return antigravityMissionLaunch(profile, readPaths, missionCwd);
+  if (provider !== "claude") throw new Error("Mission coordinators require Claude Code or Antigravity.");
   const args: string[] = [];
   const valueFlags = new Set(["--permission-mode", "--settings", "--agents", "--plugin-dir", "--permission-prompt-tool"]);
   const listFlags = new Set(["--allowedTools", "--allowed-tools", "--disallowedTools", "--disallowed-tools", "--tools", "--mcp-config"]);
@@ -274,7 +278,7 @@ export interface HeadlessLaunch {
   allowlist: string[];
 }
 
-export function headlessLaunch(provider: Provider, profile: AgentProfile): HeadlessLaunch {
+export function headlessLaunch(provider: Provider, profile: AgentProfile, team = false): HeadlessLaunch {
   let args = profile.args;
   if (/(^|\/)sudo$/.test(profile.command)) {
     const shape = sudoShape(profile.args);
@@ -285,6 +289,9 @@ export function headlessLaunch(provider: Provider, profile: AgentProfile): Headl
     const headless = provider === "opencode" ? args.includes("run") : args.includes("exec");
     return headless ? { headless, allowlist: [], unservable: `${provider === "opencode" ? "OpenCode" : "Codex"} has no verified headless permission channel.` } : { headless: false, allowlist: [] };
   }
+  if (provider === "antigravity" && (team || args.some((arg, index) => /^-{1,2}(?:p|print|prompt)(?:=|$)/.test(arg) ||
+    /^-{1,2}input-format=stream-json$/.test(arg) || (/^-{1,2}input-format$/.test(arg) && args[index + 1] === "stream-json"))))
+    return { headless: true, allowlist: [], unservable: "Antigravity has no verified headless permission channel." };
   if (provider !== "claude") return { headless: false, allowlist: [] };
   const allowlist: string[] = [];
   let headless = false, mode: string | undefined, conflict: string | undefined;
@@ -441,7 +448,14 @@ export function buildLaunch(
     }
   }
   if (trustedCwd && provider === "codex") args.push(...codexTrustArgs(trustedCwd));
-  if (prompt)
+  if (provider === "antigravity" && team) {
+    if (!hooks) throw new Error("Antigravity team reporting requires its authenticated report channel");
+    if (!prompt) throw new Error("An Antigravity team launch requires its assignment prompt");
+    args.push("--output-format", "stream-json", "--print", prompt);
+  } else if (provider === "antigravity" && prompt) {
+    if (!/^-{1,2}(?:i|prompt-interactive|p|print|prompt)$/.test(args.at(-1) ?? "")) args.push("--prompt-interactive");
+    args.push(prompt);
+  } else if (prompt)
     args.push(...(provider === "opencode"
       ? [team && teamModelProfile?.provider === "opencode" ? "--" : "--prompt", prompt]
       : [prompt]));

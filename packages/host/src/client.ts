@@ -43,8 +43,8 @@ import { handleUsageInterruptedCommand, handleUsageRepairsCommand } from "./repa
 import { formatFuseLines } from "./fuse/format.js";
 
 type Me = { role: string; capabilities?: { workspaceMirror?: number; mirrorForget?: number }; machine?: { label?: string }; nativeUi?: string[]; execution?: { laptop: boolean; cloudHandoff: boolean }; terminal?: { stream: boolean; raw: boolean; duplex?: boolean; snapshot?: boolean; control?: boolean }; projects: { id: string; name: string }[] };
-const providers = new Set(["claude", "codex", "grok", "opencode"]);
-const providerNames: Record<string, string> = { claude: "Claude Code", codex: "Codex", grok: "Grok", opencode: "OpenCode" };
+const providers = new Set(["claude", "codex", "grok", "opencode", "antigravity"]);
+const providerNames: Record<string, string> = { claude: "Claude Code", codex: "Codex", grok: "Grok", opencode: "OpenCode", antigravity: "Antigravity" };
 const PROJECT_ID = /^[a-z0-9-]{1,80}$/;
 const clean = (value: string) => value.replace(/[\x00-\x1f\x7f-\x9f]/g, " ");
 function startupProgress() {
@@ -185,7 +185,7 @@ async function selectSession(sessions: Session[], requested: string | undefined,
     return matches[0];
   }
   const candidates = sessions.filter(s => monitor || s.status === "running" || s.status === "starting").sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  if (!candidates.length) throw new Error("No matching sessions. Launch one with infinite claude, codex, grok, or opencode");
+  if (!candidates.length) throw new Error("No matching sessions. Launch one with infinite claude, codex, grok, opencode, or antigravity");
   if (candidates.length === 1) return candidates[0];
   if (!process.stdin.isTTY) throw new Error("Provide a session ID. Use infinite list to see available sessions");
   candidates.forEach((s, i) => console.error(`${i + 1}. ${s.id.slice(0, 8)}  ${s.provider}  ${s.status}  ${clean(s.title)}`));

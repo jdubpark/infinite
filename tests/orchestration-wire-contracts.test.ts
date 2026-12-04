@@ -605,7 +605,7 @@ test("PassedTeamCheck, sync/blob hashes, and checkpoint timestamps match host st
   }).success, false);
 });
 
-test("mission coordinator schemas, MissionLineup type, and MissionService reject Codex and non-Claude coordinators before launch", async () => {
+test("mission coordination rejects unsupported providers and requires strong coordinators", async () => {
   const claudeStrong = { id: "lead", label: "Lead", provider: "claude" as const, model: "claude-opus-5-5", effort: "xhigh" as const, tier: "strong" as const };
   const codexStrong = { id: "codex-lead", label: "Codex lead", provider: "codex" as const, model: "gpt-6-astra", effort: "xhigh" as const, tier: "strong" as const };
   const opencodeStrong = { id: "oc-lead", label: "OpenCode lead", provider: "opencode" as const, model: "vendor/strong", variant: "high", tier: "strong" as const };

@@ -58,7 +58,7 @@ export type LauncherHost = Pick<TeamKernel, "records" | "manager" | "config" | "
   readonly intentChecks: Pick<TeamIntent, "screen" | "failed" | "context">;
   readonly verdicts: Pick<TeamVerdicts, "screen" | "failed" | "context">;
   readonly readPool: TeamReadPool;
-  readonly searchRuntime: Pick<TeamSearchRuntime, "admitTaskSearch">;
+  readonly searchRuntime: Pick<TeamSearchRuntime, "admitTaskSearch" | "refuseChallengerLaunch">;
   readonly reviewFeedback: Pick<TeamReviewFeedback, "ensureLegacyPullRequestBranch">;
   readonly entryQueue: Pick<EntryIngestQueue, "add">;
   readonly startInProject: StartInProject;
@@ -102,8 +102,8 @@ export class TeamLauncher {
     if (role === "delivery") return run.lineup.coordinator;
     if (role === "integrator") return run.lineup.integrator;
     if (role === "project-manager" || role === "reviewer") {
-      const { track, families, requireStrong } = roleRoutingOptions(run, role, this.host.records.get(run.id)?.deliveryReviewLineage);
-      const profile = selectLineupRoleProfile(run.lineup, role === "project-manager" ? "coordinator" : "reviewer", track, families, requireStrong);
+      const { track, allowed, families, requireStrong } = roleRoutingOptions(run, role, this.host.records.get(run.id)?.deliveryReviewLineage);
+      const profile = selectLineupRoleProfile(run.lineup, role === "project-manager" ? "coordinator" : "reviewer", track, families, requireStrong, allowed);
       if (!profile) throw new TeamError(409, "routing-no-eligible-profile", `No eligible ${role} profile in the configured lineup.`);
       return profile;
     }
@@ -355,6 +355,7 @@ export class TeamLauncher {
     if (this.host.fuse && !this.host.hasLaunch(member) && this.host.fuseWait(stored, this.host.fuse.check({ projectId: stored.run.projectId, role: member.role }))) return;
     let pendingSwitch: Extract<ReturnType<typeof evaluateLaunchAdmission>, { proceed: true }>["pendingSwitch"];
     if (!this.host.hasLaunch(member)) {
+      if (this.host.searchRuntime.refuseChallengerLaunch(stored, member)) return;
       const now = this.host.currentDate(), activeLimits = this.host.limits.active(now), hostLoadReason = this.host.manager.hostLoad.held();
       if (run.replay && this.host.replays.launchBlocked(stored, member, activeLimits, this.host.options?.replayLaunchGate)) return;
       const workerCapacityFull = (member.role === "scout" || member.role === "implementer") && run.members.filter(other => other !== member && holdsWorkerSlot(other, run.revision) && (isDeferredWorkerMember(member) || other.status !== "queued")).length >= run.parallelism;
@@ -396,6 +397,7 @@ export class TeamLauncher {
       const launchSeq = this.host.options?.entries?.launchMark(stored.run.id);
       const digest = intentContext ? undefined : this.host.options?.entries?.memberDigest(stored.run, member, launchSeq);
       const contextBytes = await writeTeamContext(member.cwd, { ...(intentContext ?? teamContext(stored.run, member.contextFeedback, configuredProject, member.role, this.host.permissionRecoveryHistory(stored.run), member.role === "project-manager" ? plannerMemoryForRun(this.host.options?.memory, stored.run) : undefined)), ...(digest ? { entries: digest } : {}), ...(member.role === "judge" ? {} : { assignment: assignment(member, true) }), memberBaseCommit: member.baseCommit, scratchDirectory: member.scratchDirectory }, this.host.prefixFor(run));
+      if (this.host.searchRuntime.refuseChallengerLaunch(stored, member)) return;
       this.host.options?.entries?.recordLaunch(stored.run, member, { launchSeq, promptBytes: Buffer.byteLength(member.prompt, "utf8"), contextBytes, digestBytes: digest ? Buffer.byteLength(canonicalJson(digest), "utf8") : 0 });
     }
     if (this.host.fuse && !this.host.hasLaunch(member) && this.host.fuseWait(stored, this.host.fuse.admit(workLaunch({ launchId: member.sessionId, projectId: stored.run.projectId,

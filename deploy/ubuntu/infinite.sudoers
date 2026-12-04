@@ -7,6 +7,8 @@ Defaults:infinite-host env_keep += "INFINITE_NATIVE_TOKEN OPENCODE_SERVER_PASSWO
 Defaults:infinite-host env_keep += "INFINITE_HOOK_URL INFINITE_HOOK_TOKEN INFINITE_TEAM_ASSIGNMENT INFINITE_TEAM_ENTRY_TOOLS INFINITE_PROJECT_ID INFINITE_MISSION_ASSIGNMENT"
 # The member folder under an owner-trusted team root (teams.trustWorkspaces), for the Claude wrapper.
 Defaults:infinite-host env_keep += "INFINITE_TRUSTED_WORKSPACE"
+# Marks a permission reviewer turn: the wrapper then loads no environment files and runs only /opt/infinite-reviewer/v1/bin.
+Defaults:infinite-host env_keep += "INFINITE_REVIEWER"
 # Optional egress proxy (deploy/ubuntu/egress.md): a loopback proxy URL holding a per-session
 # attribution credential. The Node flag makes supported Node clients honor it. The proxy key is never in the environment.
 Defaults:infinite-host env_keep += "HTTPS_PROXY HTTP_PROXY https_proxy http_proxy NO_PROXY no_proxy NODE_USE_ENV_PROXY"

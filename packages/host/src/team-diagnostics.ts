@@ -1,6 +1,6 @@
 import { PROVIDER_NAMES } from "@infinite/attention";
 import { entryToolsFor } from "./entry-roles.js";
-import { evaluatorProfiles } from "./evaluator-profiles.js";
+import { evaluatorProfiles, hasIndependentEvaluator } from "./evaluator-profiles.js";
 import { HOST_LOAD_REASON_PREFIX } from "./host-load.js";
 import type { DeliveryReviewLineage } from "./delivery-review.js";
 import { familyOf } from "./permission-families.js";
@@ -401,7 +401,10 @@ export function roleRoutingOptions(run: TeamRun, role: "project-manager" | "revi
   const families = role === "reviewer" && run.lineup?.reviewers && lineage && lineage.headCommit === run.headCommit
     ? new Set(lineage.families) : undefined;
   const primary = role === "reviewer" ? run.lineup?.reviewer : run.lineup?.coordinator;
-  return { track: role === "reviewer" ? run.brief?.track : undefined, families, requireStrong: primary?.tier === "strong" && Boolean(run.goal || run.delivery || run.handoff || run.missionId) };
+  const lineup = run.lineup;
+  const allowed = role === "project-manager" && run.autonomy === "autonomous" && lineup
+    ? (profile: TeamModelProfile) => hasIndependentEvaluator(lineup, profile) : undefined;
+  return { track: role === "reviewer" ? run.brief?.track : undefined, allowed, families, requireStrong: primary?.tier === "strong" && Boolean(run.goal || run.delivery || run.handoff || run.missionId) };
 }
 
 export function limitFallbackEligibility(
@@ -429,8 +432,9 @@ export function limitFallbackEligibility(
     };
   }
   if (role === "project-manager" || role === "reviewer") {
-    const { track, families, requireStrong } = roleRoutingOptions(run, role, lineage);
+    const { track, allowed, families, requireStrong } = roleRoutingOptions(run, role, lineage);
     return profile => {
+      if (allowed && !allowed(profile)) return false;
       if (roleProfileEligible(profile, track, families, requireStrong)) return true;
       if (role === "reviewer" && families?.size && roleProfileEligible(profile, track, undefined, requireStrong)) return "last-resort";
       return false;

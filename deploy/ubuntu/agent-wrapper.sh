@@ -12,9 +12,17 @@ export XDG_STATE_HOME="$HOME/.local/state"
 export XDG_CACHE_HOME="$HOME/.cache"
 export PATH=/usr/local/bin:/usr/bin:/bin
 export SHELL=/bin/bash
-[ -r /usr/local/libexec/infinite/agent-env.sh ] && . /usr/local/libexec/infinite/agent-env.sh && infinite_load_env /usr/local/libexec/infinite "${INFINITE_PROJECT_ID:-}"
+[ "${INFINITE_REVIEWER:-}" = "1" ] || [ ! -r /usr/local/libexec/infinite/agent-env.sh ] || { . /usr/local/libexec/infinite/agent-env.sh && infinite_load_env /usr/local/libexec/infinite "${INFINITE_PROJECT_ID:-}"; }
+if [ "${INFINITE_REVIEWER:-}" = "1" ]; then
+  case ${0##*/} in claude|opencode) ;; *) exit 64 ;; esac
+  PATH=/usr/local/bin:/usr/bin:/bin
+  unset INFINITE_TRUSTED_WORKSPACE
+  _infinite_bin=/opt/infinite-reviewer/v1/bin
+else
+  _infinite_bin=/opt/infinite-agents/v1/bin
+fi
 
-provider=$(basename "$0")
+provider=${0##*/}
 case "$provider" in
   claude)
     if [ -n "${INFINITE_TRUSTED_WORKSPACE:-}" ]; then
@@ -64,4 +72,4 @@ case "$provider" in
     ;;
   *) printf 'Unknown agent launcher\n' >&2; exit 64 ;;
 esac
-exec "/opt/infinite-agents/v1/bin/$provider" "$@"
+exec "$_infinite_bin/$provider" "$@"

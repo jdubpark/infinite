@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { modelName } from "./permission-families.js";
+import { familyFromModel, modelName } from "./permission-families.js";
 import type { CapabilityTrack } from "./task-features.js";
 import { outputSchemas } from "./team-mcp-results.js";
 import { escalationPool, hostSelects, type TeamMember, type TeamModelProfile, type TeamRun } from "./team-types.js";
@@ -45,16 +45,18 @@ const VISUAL_STEERING = {
   "track6b-visual-qa": "Reproduce the visual scenario in a real browser and capture a screenshot in an authorized location to support your verdict. Report any part you could not verify.",
 };
 
-type SteeringProvider = Provider | "antigravity";
-
-export function steeringTemplateVersion(provider: SteeringProvider, model?: string): keyof typeof STEERING {
+export function steeringTemplateVersion(provider: Provider, model?: string): keyof typeof STEERING {
   if (provider === "claude") return "claude52-v1";
   if (provider === "codex") return "codex62-v1";
-  if (provider === "antigravity" || (provider === "opencode" && /^(?:antigravity-)?gemini(?:$|-)/.test(modelName(model) ?? ""))) return "gem4-v1";
+  if (provider === "antigravity") {
+    const family = familyFromModel(model);
+    return family === "claude" ? "claude52-v1" : family === "gpt" ? "codex62-v1" : "gem4-v1";
+  }
+  if (provider === "opencode" && /^(?:antigravity-)?gemini(?:$|-)/.test(modelName(model) ?? "")) return "gem4-v1";
   return "default-v1";
 }
 
-export function steeringInstructions(provider: SteeringProvider, model?: string, track?: CapabilityTrack): string {
+export function steeringInstructions(provider: Provider, model?: string, track?: CapabilityTrack): string {
   const version = steeringTemplateVersion(provider, model);
   const text = STEERING[version];
   if (version === "claude52-v1" && (track === "track4-product-ui" || track === "track6b-visual-qa")) {

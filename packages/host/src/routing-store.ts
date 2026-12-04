@@ -63,12 +63,20 @@ function toDecision(row: DecisionSql): DecisionRow {
   };
 }
 
-function openPayload(db: EvidenceDb, row: SealedSql): RoutingPayload | null {
+function openPayload(db: EvidenceDb, row: Pick<SealedSql, "key" | "encrypted_payload">): RoutingPayload | null {
   try {
     return db.open<RoutingPayload>(TABLE, row.key, row.encrypted_payload);
   } catch {
     return null;
   }
+}
+
+export function startCandidateIds(db: EvidenceDb, runId: string, revision: number, taskId: string): string[] {
+  const key = decisionKey(runId, revision, db.index("task", taskId), "start", 1);
+  const row = db.get<Pick<SealedSql, "key" | "encrypted_payload">>(`SELECT key, encrypted_payload FROM ${TABLE} WHERE key=? AND mode='auto' AND explore=0`, key);
+  if (!row) return [];
+  return openPayload(db, row)?.candidates.filter(candidate => candidate.removed === undefined)
+    .sort((a, b) => (b.greedyUtility ?? 0) - (a.greedyUtility ?? 0)).map(candidate => candidate.profileId) ?? [];
 }
 
 export function routingModule(): EvidenceModule {

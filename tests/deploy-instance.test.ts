@@ -225,7 +225,7 @@ test("every wrapper path derives from the instance name", () => {
   const wrapper = file("agent-wrapper.sh");
   for (const part of ["TMPDIR=/srv/infinite-data/instances/work/tmp/agent", "COREPACK_HOME=/srv/infinite-data/instances/work/agent-home/.cache/corepack",
     "npm_config_store_dir=/srv/infinite-data/instances/work/agent-home/.pnpm-store", "infinite_load_env /usr/local/libexec/infinite-work ",
-    "/opt/infinite-work/packages/host/dist/workspace-trust.js", "/srv/infinite-data/instances/work/agents/v1/bin/$provider",
+    "/opt/infinite-work/packages/host/dist/workspace-trust.js", "_infinite_bin=/srv/infinite-data/instances/work/agents/v1/bin\n", "_infinite_bin=/opt/infinite-reviewer/v1/bin\n",
     "PATH=/usr/local/libexec/infinite-work/bin:"])
     assert.ok(wrapper.includes(part), part);
 });
@@ -280,7 +280,7 @@ test("the instance GitHub wrapper uses instance identity and config but shared r
 });
 
 test("bad and reserved names are refused", () => {
-  for (const name of ["Work", "1work", "", "a-name-longer-than-16", "work/../x", "agent", "agents", "host", "key", "github", "github-auth", "relay", "workspace", "data", "build", "brain", "backup"]) {
+  for (const name of ["Work", "1work", "", "a-name-longer-than-16", "work/../x", "agent", "agents", "host", "key", "github", "github-auth", "relay", "workspace", "data", "build", "brain", "backup", "reviewer"]) {
     const result = spawnSync(process.execPath, [renderer, "--out", tmp(), "--instance", name], { encoding: "utf8" });
     assert.equal(result.status, 64, `${name}: ${result.stderr || result.stdout}`);
     assert.equal(`${result.stderr}${result.stdout}`.trim().split("\n").length, 1, name);

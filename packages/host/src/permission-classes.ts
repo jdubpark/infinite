@@ -86,7 +86,7 @@ export const PERMISSION_CLASS_LISTS = {
     "api.razorpay.com", "cloudbilling.googleapis.com", "billingbudgets.googleapis.com", "budgets.amazonaws.com",
   ],
   hostProtectedPaths: [
-    "/etc", "/opt/infinite", "/opt/infinite-releases", "/opt/infinite-agents", "/usr/local/libexec/infinite",
+    "/etc", "/opt/infinite", "/opt/infinite-releases", "/opt/infinite-agents", "/opt/infinite-reviewer", "/usr/local/lib/infinite-reviewer", "/usr/local/libexec/infinite",
     "/Library/LaunchDaemons", "/Library/LaunchAgents", "/Library/Preferences",
   ],
   settingsPaths: [

@@ -231,6 +231,7 @@ export interface Session {
   context: string;
   initialPrompt: string;
   nativeArgs?: string[];
+  model?: string;
   runtime?: SessionRuntime;
   workspace?: LaptopWorkspace;
   headless?: SessionHeadless;

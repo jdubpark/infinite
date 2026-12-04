@@ -13,7 +13,7 @@ import {
 import { effectiveRouting, pinRouting, POINTS_ALGORITHM_VERSION, type TeamRouting } from "./routing-policy.js";
 import { decideAutoEscalation, decideAutoScout, evaluateScout, type RouterEscalation, type RouterScout } from "./routing-points.js";
 import { escalationFallback, fallbackProfile, PROFILE_MESSAGES, scoutFallback } from "./routing-rules.js";
-import { decisionKey, insertDecision, PAYLOAD_LIMIT_BYTES, readDecision } from "./routing-store.js";
+import { decisionKey, insertDecision, PAYLOAD_LIMIT_BYTES, readDecision, startCandidateIds } from "./routing-store.js";
 import type { RoutingPoint, TeamRunRouting } from "./routing-types.js";
 import { coversPoint, fixedRuleFailure, profileSupportsTrack, scoutCandidates, type TeamLineup, type TeamModelProfile, type TeamRun, type TeamScout, type TeamTask } from "./team-types.js";
 import type { EvidenceStore } from "./evidence/store.js";
@@ -106,6 +106,15 @@ export class RoutingRecorder {
       return this.store.read(db => readDecision(db, decisionKey(run.id, run.revision, db.index("task", task.id), "start", 1))?.explore === true);
     } catch {
       return false;
+    }
+  }
+
+  startCandidateIds(run: TeamRun, task: TeamTask): string[] {
+    if (task.routing?.by !== "router") return [];
+    try {
+      return this.store.read(db => startCandidateIds(db, run.id, run.revision, task.id));
+    } catch {
+      return [];
     }
   }
 

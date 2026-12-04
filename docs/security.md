@@ -161,6 +161,13 @@ are denied outright.
 This keeps owner-supplied build credentials from changing the execution
 identity, launcher paths, or host-to-worker control channel.
 
+For every member launch the loader rejects runtime code-loading settings from
+root-owned and agent-owned files alike. These include `NODE_OPTIONS`, `NODE_PATH`,
+`NODE_REPL_*`, the Python, Ruby, Perl, Java and .NET startup settings, Go and
+Rust wrappers, OpenSSL configuration, Git configuration and executable overrides,
+and `LD_*` and `DYLD_*`. The deployment guide lists the exact names and patterns.
+[Session environment files](../deploy/ubuntu/README.md#session-environment-files)
+
 Optional Linear tracking sends configured goal and feature details to Linear.
 Its API credential stays in a private host file outside runtime and project
 roots and is never passed into agent environments. Clients receive issue
@@ -766,16 +773,15 @@ empty. A failure names the deploy step. The result is never cached. A launch
 that fails the check is `unsupported`: no agents listing and no turn run. OpenCode 2 members get the same wrapper
 isolation and check, and a host without the sudo wrapper refuses them. The
 agent account's OpenCode data directory (database, `auth.json`) and its
-`~/.agents` skills stay readable; the agent-owned CLI tree under
-`/opt/infinite-agents/v1` is a separate boundary that this isolation does not
-cover. The check detects a well-known source but is not a
-boundary against a hostile agent account: a plugin that such a source names can
-run during the check itself and can forge its result. The boundary is a
-root-owned managed policy in `/etc/opencode` (a fixed path on Linux) that denies
-`integration.use` and `plugin.use`. That policy must be in place before any
-OpenCode 2 rollout of members or reviewer turns; it is tracked separately. A
-source added while a member runs can also still load through a configuration
-reload. A failed turn is no
+`~/.agents` skills stay readable. Before `opencode debug config --standalone`
+runs, the host also checks the root-owned `/etc/opencode/opencode.json` managed
+policy on Linux (regular file, sole entry in `/etc/opencode`, `0644`, root-owned
+ancestor chain with no symlinks or POSIX access ACLs, static wildcard `deny`
+rules for `integration.use` and `plugin.use`). OpenCode 2 enforces that managed
+policy host-wide — blocking plugins and well-known integration documents during
+`debug config`, `debug agents`, `run`, and configuration reloads — and a host
+without Linux `/etc/opencode/opencode.json` refuses OpenCode 2 launches before
+spawning `debug config`. A failed turn is no
 verdict: after a failed light turn the request goes to the strong tier, and
 when no strong turn reports, the result is a reject with `unavailable`. The task
 text, the request and the collected source are passed as marked untrusted
@@ -785,6 +791,30 @@ limits of the team evidence collector, and an answer is sent only if a second
 collection gives the same content. For a session outside a team run the
 collector reads only inside the session's own directory and does not search
 upward for a repository root.
+
+For a sudo reviewer turn, the host first verifies the wrapper and the provider
+executable under `/opt/infinite-reviewer/v1/bin`. It checks the shipped wrapper
+or its named-instance rendering and checks ownership and permissions along both
+paths, including symlink hops. The executables and directories must be root-owned
+and free of group or other write permissions. A failed check returns
+`unsupported` before spawning even a version probe, and the host logs the
+deployment step. Direct launches run as the host account and rely on the
+operator's configured executable.
+
+The host marks every reviewer subprocess with `INFINITE_REVIEWER=1` and
+requests that assignment explicitly through sudo. With the installed
+`env_keep` policy, the wrapper skips `agent-env.sh`, loads zero environment
+files, and skips workspace trust registration. OpenCode's `--version`,
+`debug config`, tool listing and final turn all use the reviewer tree.
+The member CLI tree under `/opt/infinite-agents/v1` can still be updated by the
+agent account. [Reviewer installation](../deploy/ubuntu/README.md#permission-reviewer-clis)
+
+Reviewers run as the agent account to reuse its provider login. Claude Code's
+`~/.claude` and OpenCode's data directory remain writable by other sessions
+under that account. Changes to credentials, cached provider state or endpoints
+that a CLI reads there can affect the account or service that produces a
+verdict. Installing root-owned executables leaves this shared-home boundary in
+place.
 
 The requesting agent receives one option key and, for a reject, a notice that
 the host builds from the reason code. The model's note goes to the journal for

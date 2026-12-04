@@ -1,0 +1,6 @@
+{
+  "policies": [
+    { "action": "integration.use", "resource": "*", "effect": "deny" },
+    { "action": "plugin.use", "resource": "*", "effect": "deny" }
+  ]
+}

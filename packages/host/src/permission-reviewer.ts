@@ -11,8 +11,9 @@ import type { AgentProfile, Provider } from "./types.js";
 import { sudoShape } from "./sudo-profile.js";
 import { hostEgressEnvironment } from "./egress.js";
 import { usageFromRunLine } from "./opencode-usage.js";
-import { openCodeModelArg, readOpenCodeVersion, type OpenCodeMajor } from "./opencode-version.js";
+import { openCodeModelArg, parseOpenCodeVersion, type OpenCodeMajor } from "./opencode-version.js";
 import { createOpenCodeConfigDir, openCodeIsolationEnv, openCodeSecondArgs, verifyOpenCodeIsolation } from "./opencode-isolation.js";
+import { checkReviewerWrapper, isSudoLaunch } from "./reviewer-isolation.js";
 import type { UsageTokens } from "./usage.js";
 
 export type PermissionTierName = "light" | "strong";
@@ -213,11 +214,12 @@ export interface PermissionTurnLauncher {
 
 const ENV_NAMES = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"];
 const REVIEW_AGENT = "infinite-permission-review";
+const REVIEWER_MARK = { INFINITE_REVIEWER: "1" };
 
 export function reviewerEnvironment(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const name of ENV_NAMES) if (source[name]) env[name] = source[name];
-  return { ...env, ...hostEgressEnvironment() };
+  return { ...env, ...hostEgressEnvironment(), ...REVIEWER_MARK };
 }
 
 const BINARY: Partial<Record<Provider, string>> = { claude: "claude", opencode: "opencode" };
@@ -226,7 +228,7 @@ export function reviewerCommand(provider: Provider, profile: AgentProfile | unde
   const binary = BINARY[provider];
   if (!binary || !profile) return undefined;
   const named = (command: string) => posix.basename(command) === binary;
-  if (/(^|\/)sudo$/.test(profile.command)) {
+  if (isSudoLaunch(profile.command)) {
     const shape = sudoShape(profile.args);
     if (!shape.ok || !named(shape.executable)) return undefined;
     return { command: profile.command, prefix: [...shape.options, "--", shape.executable] };
@@ -348,11 +350,29 @@ export function createCliTurnLauncher(options: CliTurnLauncherOptions): Permissi
       };
       if (await held()) return { ok: false, failure: "held" };
       if (turn.signal?.aborted) return { ok: false, failure: "aborted" };
-      const major = turn.profile.provider === "opencode" ? (await readOpenCodeVersion(launch)).major : 1;
+      if (isSudoLaunch(launch.command)) {
+        const wrapper = checkReviewerWrapper(launch.prefix.at(-1));
+        if (!wrapper.ok) {
+          process.stderr.write(`[Infinite] Permission reviewer refused: ${wrapper.reason}\n`);
+          return { ok: false, failure: "unsupported" };
+        }
+        launch.prefix.splice(launch.prefix.indexOf("--"), 0, "INFINITE_REVIEWER=1");
+      }
       const cwd = mkdtempSync(join(options.workRoot ?? tmpdir(), "infinite-permission-turn-"));
       try {
         chmodSync(cwd, 0o755);
-        const env = { ...(options.env ?? reviewerEnvironment()) };
+        const env: NodeJS.ProcessEnv = { ...(options.env ?? reviewerEnvironment()), ...REVIEWER_MARK };
+        let major: OpenCodeMajor = 1;
+        if (turn.profile.provider === "opencode") {
+          const probe = await run(launch.command, [...launch.prefix, "--version"], { env, cwd, timeoutMs: 5_000, maxOutput: 4096, signal: turn.signal });
+          if (probe.stopped === "aborted") return { ok: false, failure: "aborted" };
+          const version = probe.code === 0 && !probe.stopped ? parseOpenCodeVersion(probe.stdout) : undefined;
+          if (version?.major === 2) major = 2;
+          else if (version?.major !== 1 && isSudoLaunch(launch.command)) {
+            process.stderr.write("[Infinite] Permission reviewer refused: verify the sudoers policy and the OpenCode installation under /opt/infinite-reviewer/v1/bin (deploy/ubuntu/README.md)\n");
+            return { ok: false, failure: "unsupported" };
+          }
+        }
         if (major === 2) {
           Object.assign(env, openCodeIsolationEnv(createOpenCodeConfigDir(cwd)));
           const isolation = await verifyOpenCodeIsolation({ launch, env: { ...env, ...OPENCODE_ENV, OPENCODE_CONFIG_CONTENT: openCodeReviewerConfig("Verification.", 2) }, cwd, hostDir: env.OPENCODE_CONFIG_DIR });

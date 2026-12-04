@@ -63,7 +63,7 @@ import { TeamService, TeamError } from "./teams.js";
 import { readDecisionQueue } from "./decision-queue-read.js";
 import { objectiveRoutes } from "./objective-routes.js";
 import { sendSessionList } from "./session-list.js";
-import { withoutCodeMode } from "./session-listing.js";
+import { isWorkerStateLive, withoutCodeMode } from "./session-listing.js";
 import { parseGoalCreateBody } from "./objective-input.js";
 import { routingRoutes } from "./routing-routes.js";
 import { spawnTeamBundle } from "./team-workspace.js";
@@ -480,6 +480,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     session: sessionDetail,
     events: (sessionId, after) => sessionEvents(sessionId, after),
   });
+  const hasUnreadableLiveSession = async () => (await manager.unreadableActiveStates()).some(({ state }) => isWorkerStateLive(state));
   async function sessionRunningInProject(projectId: string) {
     if (startsInFlight.has(projectId) || projectFileChanges.has(projectId) || projectConfigChanges.has(projectId)) return true;
     const project = config.projects.find(p => p.id === projectId);
@@ -492,7 +493,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
       return target === tree || target.startsWith(tree.endsWith(sep) ? tree : `${tree}${sep}`);
     };
     let sessions: Awaited<ReturnType<typeof listSessions>>;
-    try { sessions = await listSessions(); } catch { return true; }
+    try { if (await hasUnreadableLiveSession()) return true; sessions = await listSessions(); } catch { return true; }
     return sessions.some(s => s.projectId === projectId && s.executionLocation !== "laptop" && insideTree((s as { cwd?: unknown }).cwd) &&
       (["running", "starting"].includes(s.status) ||
         (["unavailable", "recording-error"].includes(s.status) && (alive(s.pid) || alive((s as { workerPid?: unknown }).workerPid)))));
@@ -501,7 +502,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     if (!ignoreConfigChange && projectConfigChanges.has(projectId)) return true;
     if (startsInFlight.has(projectId) || handoffs.activeForProject(projectId) || teams.activeForProject(projectId) || goals.activeForProject(projectId)) return true;
     let sessions: Awaited<ReturnType<typeof listSessions>>;
-    try { sessions = await listSessions(); } catch { return true; }
+    try { if (await hasUnreadableLiveSession()) return true; sessions = await listSessions(); } catch { return true; }
     return sessions.some(s => s.projectId === projectId && s.executionLocation !== "laptop" &&
       (["running", "starting"].includes(s.status) ||
         (["unavailable", "recording-error"].includes(s.status) && (alive(s.pid) || alive((s as { workerPid?: unknown }).workerPid)))));

@@ -19,9 +19,11 @@ import time
 os.umask(0o022)
 allowed = {"worker.py", "project.py", "npm-shell.sh", "toolchain.json", "snapshot.json", "source.pack", "working-tree.tar"}
 interrupted = 0
+reading_frame = False
 capacity_socket = None
 BUSY_LINE = "INFINITE-CHECK-BUSY-v1"
 READY_LINE = "INFINITE-CHECK-READY-v3"
+DEFAULT_FRAME_READ_TIMEOUT = 120.0
 def admit_workspace():
     if len(sys.argv) != 2:
         raise RuntimeError("missing workspace selection")
@@ -58,13 +60,55 @@ def reserve_capacity(expected):
 def on_signal(number, _frame):
     global interrupted
     interrupted = number
+    if reading_frame:
+        raise InterruptedError("interrupted verification frame")
 for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
     signal.signal(number, on_signal)
+def parse_frame_timeout():
+    raw = os.environ.get("INFINITE_CHECK_FRAME_TIMEOUT")
+    if not raw:
+        return DEFAULT_FRAME_READ_TIMEOUT
+    try:
+        value = float(raw)
+    except ValueError as error:
+        raise RuntimeError("invalid verification frame timeout") from error
+    if not (value > 0) or value == float("inf"):
+        raise RuntimeError("invalid verification frame timeout")
+    return value
+def read_frame_bytes(count, timeout_sec):
+    global reading_frame
+    fd = sys.stdin.buffer.fileno()
+    deadline = time.monotonic() + timeout_sec
+    chunks = bytearray()
+    try:
+        reading_frame = True
+        while len(chunks) < count:
+            if interrupted:
+                raise EOFError("interrupted verification frame")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise EOFError("timed out waiting for verification frame")
+            readable, _, _ = select.select([fd], [], [], min(1.0, remaining))
+            if interrupted:
+                raise EOFError("interrupted verification frame")
+            if not readable:
+                continue
+            chunk = os.read(fd, count - len(chunks))
+            if not chunk:
+                break
+            chunks.extend(chunk)
+            deadline = time.monotonic() + timeout_sec
+    except InterruptedError:
+        raise EOFError("interrupted verification frame")
+    finally:
+        reading_frame = False
+    return bytes(chunks)
 def disconnected():
-    readable, _, _ = select.select([sys.stdin.buffer], [], [], 0)
+    fd = sys.stdin.buffer.fileno()
+    readable, _, _ = select.select([fd], [], [], 0)
     if not readable:
         return False
-    extra = sys.stdin.buffer.read(1)
+    extra = os.read(fd, 1)
     if extra:
         raise RuntimeError("unexpected bytes after verification frame")
     return True
@@ -190,6 +234,7 @@ def launch_systemd(base, env, token, systemd):
         time.sleep(0.1)
     return child.returncode, False
 try:
+    FRAME_READ_TIMEOUT = parse_frame_timeout()
     admit_workspace()
     capacity_socket = reserve_capacity(sys.argv[1])
     if capacity_socket is None:
@@ -198,7 +243,7 @@ try:
     if interrupted:
         raise SystemExit(128 + interrupted)
     print(READY_LINE, flush=True)
-    header = sys.stdin.buffer.read(8)
+    header = read_frame_bytes(8, FRAME_READ_TIMEOUT)
     if len(header) != 8:
         raise EOFError("missing verification frame")
     size = int.from_bytes(header, "big")
@@ -213,11 +258,13 @@ try:
         with payload_path.open("wb") as output:
             remaining = size
             while remaining:
-                chunk = sys.stdin.buffer.read(min(1024 * 1024, remaining))
+                chunk = read_frame_bytes(min(1024 * 1024, remaining), FRAME_READ_TIMEOUT)
                 if not chunk:
                     raise EOFError("incomplete verification frame")
                 output.write(chunk)
                 remaining -= len(chunk)
+        if interrupted:
+            raise SystemExit(128 + interrupted)
         seen = set()
         with tarfile.open(payload_path, mode="r|*") as archive:
             for member in archive:

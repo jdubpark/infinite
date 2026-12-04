@@ -86,7 +86,8 @@ function evalMass(priors: EvalPriors, target: RoutingTarget, epoch: number, now:
     const age = ageDays(row.generatedAt, now);
     if (!Number.isFinite(age) || age > MAX_AGE_DAYS) continue;
     const weight = 0.5 ** (age / HALF_LIFE_DAYS);
-    const bucket = row.areaRef === target.areaRef && (row.kind ?? null) === target.kind ? mass.cell : mass.project;
+    const inCell = row.areaRef === target.areaRef && (row.kind ?? null) === target.kind && (target.track == null || row.track === target.track);
+    const bucket = inCell ? mass.cell : mass.project;
     bucket.a += weight * row.resolved;
     bucket.b += weight * (row.trials - row.resolved);
   }
@@ -148,7 +149,6 @@ function applyReplayPriors(
   target: RoutingTarget,
   now: string,
 ): number {
-  if (target.point !== "start" || replayPriors.length === 0) return 0;
   const replay = {
     project: { success: 0, failure: 0, rows: 0 },
     cell: { success: 0, failure: 0, rows: 0 },
@@ -166,7 +166,8 @@ function applyReplayPriors(
     const age = ageDays(prior.generatedAt, now);
     if (!Number.isFinite(age) || age > MAX_AGE_DAYS) continue;
     const decay = 0.5 ** (age / HALF_LIFE_DAYS);
-    const level = target.track == null && prior.area === targetArea && prior.kind === target.kind ? "cell" : "project";
+    const inCell = prior.area === targetArea && prior.kind === target.kind && (target.track == null || prior.track === target.track);
+    const level = inCell ? "cell" : "project";
     replay[level].success += decay * prior.resolved;
     replay[level].failure += decay * (prior.trials - prior.resolved);
     replay[level].rows += prior.trials;
@@ -228,7 +229,7 @@ export function posterior(
     }
   }
   let holdoutMass: EvalMass | undefined;
-  if (priors !== undefined) {
+  if (target.point === "start" && priors !== undefined) {
     if ("rows" in priors) holdoutMass = evalMass(priors, target, current.epoch, now);
     else earlierRows += applyReplayPriors(reward, priors, target, now);
   }

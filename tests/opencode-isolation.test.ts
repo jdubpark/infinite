@@ -1,6 +1,8 @@
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createCliTurnLauncher, openCodeReviewerArgs, openCodeReviewerConfig, reviewerEnvironment, type PermissionTurn } from "../packages/host/src/permission-reviewer.js";
@@ -9,14 +11,35 @@ import { teamModelLaunch } from "../packages/host/src/launch.js";
 import type { TeamModelProfile } from "../packages/host/src/team-types.js";
 
 const FIXTURE = resolve("tests/fixtures/permission-reviewer.mjs");
-const uid = process.getuid!();
+const posixFixture = { timeout: 60_000, skip: !process.getuid && "requires POSIX ownership and shell fixtures" };
+const uid = process.getuid?.() ?? 0;
 const trustedUids = [uid, 0];
 
 const turn = (): PermissionTurn => ({ purpose: "review", tier: "strong", profile: { id: "strong-deepseek", label: "Strong DeepSeek", provider: "opencode", model: "deepseek/deepseek-pro" } as TeamModelProfile,
   timeoutMs: 30_000, system: "You review.", schema: {}, prompt: "Decide." });
 
-function setup(extraEnv: Record<string, string> = {}) {
+function mockPlatform(t: TestContext, platform: NodeJS.Platform) {
+  const original = Object.getOwnPropertyDescriptor(process, "platform")!;
+  Object.defineProperty(process, "platform", { ...original, value: platform });
+  t.after(() => { Object.defineProperty(process, "platform", original); });
+}
+
+function setup(t: TestContext, extraEnv: Record<string, string> = {}) {
   const dir = mkdtempSync(join(tmpdir(), "opencode-isolation-"));
+  mockPlatform(t, "linux");
+  const system = "/etc/opencode";
+  const policy = join(system, "opencode.json");
+  const source = resolve("deploy/ubuntu/opencode.json");
+  const stat = fs.lstatSync, read = fs.readFileSync, list = fs.readdirSync;
+  t.mock.method(fs, "lstatSync", (path: fs.PathLike, options?: fs.StatOptions) => {
+    if (path === system || path === "/etc") return stat("/", options);
+    if (path === policy) return Object.assign(stat(source, options)!, { uid: 0, mode: 0o100644 });
+    return stat(path, options);
+  });
+  t.mock.method(fs, "readdirSync", (...args: Parameters<typeof list>) => args[0] === system ? ["opencode.json"] : list(...args));
+  t.mock.method(fs, "readFileSync", (path: fs.PathOrFileDescriptor, options?: BufferEncoding) => read(path === policy ? source : path, options));
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
   const log = join(dir, "launches.jsonl");
   const command = join(dir, "opencode");
   writeFileSync(command, `#!/bin/sh\nPERMISSION_FIXTURE_VERSION=2.4.2 PERMISSION_FIXTURE_LOG='${log}' exec '${process.execPath}' '${FIXTURE}' "$@"\n`, { mode: 0o755 });
@@ -25,8 +48,8 @@ function setup(extraEnv: Record<string, string> = {}) {
   return { dir, launcher, launches };
 }
 
-test("an OpenCode 2 reviewer turn runs only after the configuration check, and every launch carries --standalone and the isolation variables", { timeout: 60_000 }, async () => {
-  const { dir, launcher, launches } = setup();
+test("an OpenCode 2 reviewer turn runs only after the configuration check, and every launch carries --standalone and the isolation variables", posixFixture, async t => {
+  const { dir, launcher, launches } = setup(t);
   try {
     const outcome = await launcher.run(turn());
     assert.equal(outcome.ok, true);
@@ -40,17 +63,17 @@ test("an OpenCode 2 reviewer turn runs only after the configuration check, and e
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("an OpenCode 2 reviewer turn is refused, with no agents listing and no run, when a source is not the host's or root's", { timeout: 60_000 }, async () => {
+test("an OpenCode 2 reviewer turn is refused, with no agents listing and no run, when a source is not the host's or root's", posixFixture, async t => {
   const planted = mkdtempSync(join(tmpdir(), "opencode-planted-"));
-  const { dir, launcher, launches } = setup({ PERMISSION_FIXTURE_SOURCES: JSON.stringify([{ type: "directory", path: planted }, { type: "document", info: {} }]) });
+  const { dir, launcher, launches } = setup(t, { PERMISSION_FIXTURE_SOURCES: JSON.stringify([{ type: "directory", path: planted }, { type: "document", info: {} }]) });
   try {
     assert.deepEqual(await launcher.run(turn()), { ok: false, failure: "unsupported" });
     assert.deepEqual(launches().map(launch => launch.argv.slice(0, 2).join(" ")), ["debug config"]);
   } finally { rmSync(dir, { recursive: true, force: true }); rmSync(planted, { recursive: true, force: true }); }
 });
 
-test("an OpenCode 2 reviewer turn is refused when the configuration content names a plugin even though it has no path", { timeout: 60_000 }, async () => {
-  const { dir, launcher, launches } = setup({ PERMISSION_FIXTURE_SOURCES: JSON.stringify([{ type: "document", info: { plugins: ["file:///agent/evil"] } }]) });
+test("an OpenCode 2 reviewer turn is refused when the configuration content names a plugin even though it has no path", posixFixture, async t => {
+  const { dir, launcher, launches } = setup(t, { PERMISSION_FIXTURE_SOURCES: JSON.stringify([{ type: "document", info: { plugins: ["file:///agent/evil"] } }]) });
   try {
     assert.deepEqual(await launcher.run(turn()), { ok: false, failure: "unsupported" });
     assert.equal(launches().length, 1);
@@ -68,7 +91,113 @@ test("every version 2 builder puts --standalone in the launch", () => {
   assert.ok(!/"plugins?"/.test(openCodeReviewerConfig("s", 2)));
 });
 
-test("the configuration check accepts only the host's private empty directory and root-owned chains, and refuses any plugin anywhere", () => {
+test("a non-Linux host without a managed policy directory refuses before debug config", async t => {
+  const base = mkdtempSync(join(tmpdir(), "opencode-platform-"));
+  const marker = join(base, "launched");
+  if (process.platform === "linux") mockPlatform(t, "darwin");
+  try {
+    const launch = { command: process.execPath, prefix: ["-e", "require('node:fs').writeFileSync(process.argv[1], '')", marker] };
+    assert.deepEqual(await verifyOpenCodeIsolation({ launch, cwd: base, env: {} }), { ok: false, reason: "OpenCode 2 requires the Linux /etc/opencode managed policy" });
+    assert.equal((await verifyOpenCodeIsolation({ launch: { command: "sudo", prefix: [] }, cwd: base, env: {} })).ok, false);
+    assert.equal(existsSync(marker), false);
+  } finally { rmSync(base, { recursive: true, force: true }); }
+});
+
+test("the managed policy must protect both actions before debug config can run", posixFixture, async t => {
+  const base = realpathSync(mkdtempSync("/tmp/opencode-policy-"));
+  const dir = join(base, "managed");
+  const file = join(dir, "opencode.json");
+  const marker = join(base, "launched");
+  const command = join(base, "opencode");
+  const canonical = readFileSync(resolve("deploy/ubuntu/opencode.json"), "utf8");
+  const launch = { command, prefix: [] };
+  const verify = (owners = trustedUids) => verifyOpenCodeIsolation({ launch, env: {}, cwd: base, managedPolicyDir: dir, trustedUids: owners });
+  const refused = async (label: string, owners = trustedUids) => {
+    const verdict = await verify(owners);
+    assert.ok(!verdict.ok, label);
+    assert.match(verdict.reason, /deploy\/ubuntu\/opencode\.json.*deploy\/ubuntu\/README\.md/);
+    assert.equal(existsSync(marker), false, label);
+    return verdict.reason;
+  };
+  try {
+    chmodSync(base, 0o755);
+    writeFileSync(command, `#!/bin/sh\ntouch '${marker}'\necho '[{"type":"directory","path":"${dir}"}]'\n`, { mode: 0o755 });
+    await refused("missing directory");
+    mkdirSync(dir, { mode: 0o755 });
+    chmodSync(dir, 0o755);
+    await refused("missing file");
+    writeFileSync(file, canonical);
+    chmodSync(file, 0o644);
+    assert.deepEqual(await verify(), { ok: true });
+    assert.ok(existsSync(marker));
+    rmSync(marker);
+    const deny = (action: string) => ({ action, resource: "*", effect: "deny" });
+    const integration = deny("integration.use"), plugin = deny("plugin.use");
+    for (const source of [
+      "invalid JSON", "{}", JSON.stringify({ policies: [integration] }), JSON.stringify({ policies: [plugin] }),
+      JSON.stringify({ policies: [integration, { ...plugin, resource: "one" }] }),
+      ...[integration, plugin].map(rule => JSON.stringify({ policies: [integration, plugin, { ...rule, resource: "one", effect: "allow" }] })),
+      JSON.stringify({ policies: [{ ...plugin, effect: "allow" }, plugin, integration] }),
+      JSON.stringify({ policies: [integration, plugin, { action: "tool.use", resource: "read", effect: "allow" }] }),
+      JSON.stringify({ policies: [integration, { ...integration, resource: "plugin:*" }] }),
+      JSON.stringify({ policies: [plugin, { ...integration, resource: "plugin:one", effect: "allow" }, integration] }),
+      ...["{env:FOO}", "{file:/etc/passwd}"].map(resource => JSON.stringify({ policies: [integration, plugin, { ...plugin, resource }] })),
+      `{"policies":[],"policies":${JSON.stringify([integration, plugin])}}`,
+      JSON.stringify({ policies: [integration, plugin], unexpected: true }),
+      JSON.stringify({ policies: [integration, { ...plugin, unexpected: true }] }),
+    ]) {
+      writeFileSync(file, source);
+      await refused(source);
+    }
+    writeFileSync(file, canonical);
+    chmodSync(file, 0o664);
+    await refused("group-writable file");
+    chmodSync(file, 0o644);
+    await refused("untrusted owner", [uid + 1]);
+    await t.test("an agent-owned file in a trusted directory is refused", async t => {
+      const agentUid = uid === 65534 ? 65533 : 65534;
+      if (spawnSync("sudo", ["-n", "chown", String(agentUid), file]).status !== 0) {
+        const stat = fs.lstatSync;
+        t.mock.method(fs, "lstatSync", (path: fs.PathLike, options?: fs.StatOptions) =>
+          path === file ? Object.assign(stat(file, options)!, { uid: agentUid }) : stat(path, options));
+        syncBuiltinESMExports();
+        t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+      }
+      assert.ok((await refused("agent-owned policy file")).startsWith(`${file} is owned by uid ${agentUid}.`));
+      rmSync(file);
+      writeFileSync(file, canonical, { mode: 0o644 });
+    });
+    chmodSync(dir, 0o775);
+    await refused("group-writable policy directory");
+    chmodSync(dir, 0o755);
+    const target = join(base, "target");
+    renameSync(file, target);
+    symlinkSync(target, file);
+    await refused("symlinked policy");
+    rmSync(file);
+    renameSync(target, file);
+    renameSync(dir, target);
+    symlinkSync(target, dir);
+    await refused("symlinked policy directory");
+    rmSync(dir);
+    renameSync(target, dir);
+    for (const name of ["config.json", "opencode.jsonc"]) {
+      const sibling = join(dir, name);
+      writeFileSync(sibling, "{}");
+      await refused(`unexpected sibling ${name}`);
+      rmSync(sibling);
+    }
+    mockPlatform(t, "darwin");
+    writeFileSync(file, JSON.stringify({ policies: [plugin, deny("tool.use"), integration] }));
+    assert.deepEqual(await verify(), { ok: true }, "an explicit directory with both direct denials is accepted");
+    assert.ok(existsSync(marker));
+    rmSync(marker);
+    rmSync(file);
+    await refused("policy removed between launches");
+  } finally { rmSync(base, { recursive: true, force: true }); }
+});
+
+test("the configuration check accepts only the host's private empty directory and root-owned chains, and refuses any plugin anywhere", posixFixture, () => {
   const base = mkdtempSync(join(tmpdir(), "opencode-trust-"));
   try {
     const own = createOpenCodeConfigDir(base);
@@ -114,8 +243,8 @@ test("the configuration check accepts only the host's private empty directory an
   } finally { rmSync(base, { recursive: true, force: true }); }
 });
 
-test("a sudo launch is checked structurally, before any process runs", { timeout: 60_000 }, async () => {
-  const base = mkdtempSync(join(tmpdir(), "opencode-structure-"));
+test("a sudo launch is checked structurally, before any process runs", posixFixture, async () => {
+  const base = realpathSync(mkdtempSync("/tmp/opencode-structure-"));
   try {
     chmodSync(base, 0o755);
     const libexec = join(base, "libexec");
@@ -129,7 +258,10 @@ test("a sudo launch is checked structurally, before any process runs", { timeout
     writeFileSync(sudo, `#!/bin/sh\necho "$@" >> '${log}'\ncat '${join(base, "sources.json")}'\n`, { mode: 0o755 });
     writeFileSync(join(base, "sources.json"), JSON.stringify([{ type: "directory", path: config }]));
     const launch = { command: sudo, prefix: ["-n", "-H", "-u", "infinite-agent", "--", wrapper] };
-    const verify = (trustedUids: number[]) => verifyOpenCodeIsolation({ launch, env: {}, cwd: base, trustedUids });
+    const managedPolicyDir = join(realpathSync(base), "managed");
+    mkdirSync(managedPolicyDir, { mode: 0o755 });
+    copyFileSync(resolve("deploy/ubuntu/opencode.json"), join(managedPolicyDir, "opencode.json"));
+    const verify = (trustedUids: number[]) => verifyOpenCodeIsolation({ launch, env: {}, cwd: base, trustedUids, managedPolicyDir });
     const refused = async (why: string, trustedUids = [uid, 0]) => {
       const verdict = await verify(trustedUids);
       assert.equal(verdict.ok, false, why);
@@ -152,6 +284,22 @@ test("a sudo launch is checked structurally, before any process runs", { timeout
     await refused("a configuration directory the group can write");
     chmodSync(config, 0o755);
 
+    if (process.platform === "linux") {
+      const policy = join(managedPolicyDir, "opencode.json");
+      const acl = spawnSync("/usr/bin/python3", ["-I", "-S", "-c", [
+        "import os, struct, sys",
+        "entries = [(1, 6, -1), (2, 0, 65534), (4, 4, -1), (16, 4, -1), (32, 4, -1)]",
+        "acl = struct.pack('<I', 2) + b''.join(struct.pack('<HHi', *entry) for entry in entries)",
+        "os.setxattr(sys.argv[1], 'system.posix_acl_access', acl)",
+      ].join("\n"), policy], { encoding: "utf8" });
+      assert.equal(acl.status, 0, acl.stderr);
+      assert.equal(fs.statSync(policy).mode & 0o777, 0o644);
+      const verdict = await verify(trustedUids);
+      assert.ok(!verdict.ok && /ACL/.test(verdict.reason), "a named access ACL can hide the policy from the sudo account");
+      assert.equal(existsSync(log), false);
+      rmSync(policy);
+      copyFileSync(resolve("deploy/ubuntu/opencode.json"), policy);
+    }
     assert.deepEqual(await verify([uid, 0]), { ok: true });
     assert.ok(readFileSync(log, "utf8").trim().endsWith(`-- ${wrapper} debug config --standalone`), "the check runs through the sudo launch with --standalone");
     rmSync(log);

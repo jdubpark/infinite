@@ -14,6 +14,7 @@ import type { Config, ControlLease, Event, Project, Session, WorkerRequest, Work
 import { Manager } from "../packages/host/src/manager.js";
 import { socketPath } from "../packages/host/src/ipc.js";
 import { writeSealed } from "../packages/host/src/vault.js";
+import { demoProfile, startHost } from "./helpers.js";
 
 const HASH = "a".repeat(64);
 const permissionPrompt = (id: number, overrides: Partial<Prompt> = {}): Prompt => ({
@@ -50,7 +51,11 @@ function harness(parts: { delivery?: PermissionDeliveryService | undefined; serv
   const checkout = join(root, "checkout"), other = join(root, "other"), moved = join(root, "moved");
   for (const directory of [checkout, other, moved]) mkdirSync(directory);
   const projects: Project[] = [{ id: "covered", name: "Covered", path: checkout }, { id: "plain", name: "Plain", path: other }];
-  const config = { projects, agents: { claude: { command: "claude", args: ["--model", "claude-model-x"] } } };
+  const config = { projects, agents: {
+    claude: { command: "claude", args: ["--model", "claude-model-x"] },
+    antigravity: { command: "agy", args: ["--model", "gemini-4-neon"] },
+    opencode: { command: "opencode", args: ["--model", "openai/gpt-6"] },
+  } };
   const sessions = new Map<string, Fixture>();
   const answered: SessionPermissionAnswer[] = [];
   const ended: string[] = [];
@@ -490,4 +495,42 @@ test("the manager answers only a host session outside a run, under its own lease
     await new Promise<void>(resolve => server.close(() => resolve()));
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("standalone permission requests use the recorded model and leave legacy multi-family sessions unresolved", async () => {
+  const h = harness({ serves: () => true });
+  try {
+    for (const provider of ["antigravity", "opencode"] as const) {
+      const legacy = h.add(provider, "covered", { provider, nativeArgs: ["--model", "claude-opus-5"] });
+      const read = async () => (await h.service.target(legacy.session.id))!.request.requester.model;
+      assert.equal(await read(), undefined);
+      legacy.session.model = "claude-opus-5";
+      assert.equal(await read(), "claude-opus-5");
+      Object.assign(legacy.session, { model: 42 });
+      assert.equal(await h.service.target(legacy.session.id), undefined);
+    }
+  } finally { h.close(); }
+});
+
+test("the host seals the explicit launch model and can list the session after reopening its record", { timeout: 30_000 }, async () => {
+  const profile = demoProfile();
+  profile.args.push("--model=openai/gpt-6");
+  const host = await startHost({ agents: { opencode: profile, codex: demoProfile() } });
+  try {
+    const model = "anthropic/claude-opus-5#high";
+    for (const [provider, nativeArgs, expected] of [
+      ["opencode", [`-m=${model}`, "--", "--model=ignored"], model],
+      ["codex", ["-c", 'model="openai/auto"'], "openai/auto"],
+    ] as const) {
+      const id = randomUUID();
+      const response = await host.fetchApi("/sessions", "owner", {
+        requestId: id, provider, nativeArgs, title: "Standalone", projectId: "rehearsal",
+      });
+      assert.equal(response.status, 201);
+      assert.equal((await host.fetchApi(`/sessions/${id}`)).body.model, expected);
+      const listed = (await host.fetchApi("/sessions")).body.sessions.find((row: Session) => row.id === id);
+      assert.ok(listed);
+      assert.equal(Object.hasOwn(listed, "model"), false);
+    }
+  } finally { await host.stop(); }
 });

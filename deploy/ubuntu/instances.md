@@ -53,6 +53,7 @@ identifiers:
 | `relay` | Relay service |
 | `workspace`, `data` | Workspace and storage paths |
 | `build`, `brain`, `backup` | Host service components |
+| `reviewer` | Its release pointer would be `/opt/infinite-reviewer`, the shared permission reviewer CLI prefix |
 
 The renderer refuses invalid and reserved names with exit status 64. Keep the
 same name for the accounts, service, generated files, config, and private DNS

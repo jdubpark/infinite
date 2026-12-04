@@ -11,7 +11,7 @@ export type TeamRunRoutingAuto = Omit<TeamRunRoutingShadow, "mode" | "requested"
 export type TeamRunRouting = TeamRunRoutingShadow | TeamRunRoutingAuto;
 export type Identity = { provider: string; model: string; effort: string | null };
 export type EvalPriorInput = {
-  areaRef: string | null; kind: string | null; profileEpoch: number; promptVersion: string;
+  areaRef: string | null; kind: string | null; track?: CapabilityTrack | null; profileEpoch: number; promptVersion: string;
   trials: number; resolved: number; generatedAt: string;
 };
 export type RoutingEvidenceRow = Pick<OutcomeRow, "outcomeId" | "source" | "projectRef" | "areaRef" | "provider" | "model"

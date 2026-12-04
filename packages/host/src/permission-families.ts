@@ -19,15 +19,16 @@ const MODEL_FAMILIES: ReadonlyArray<readonly [family: string, pattern: RegExp]> 
   ["minimax", /^minimax\b/i],
 ];
 
-export function familyFromModel(model: string | undefined): string | undefined {
-  if (!model) return undefined;
+export function familyFromModel(model: string | undefined, defaultFamily?: string): string | undefined {
+  if (!model) return defaultFamily;
   const segments = model.split("/").filter(Boolean);
-  const last = (segments.at(-1) ?? "").replace(/@.*$/, "");
+  const last = (segments.at(-1) ?? "").replace(/[@:#].*$/, "");
+  if (last.toLowerCase() === "auto") return undefined;
   for (const candidate of [last, ...segments.slice(0, -1).reverse()]) {
     const match = MODEL_FAMILIES.find(([, pattern]) => pattern.test(candidate));
     if (match) return match[0];
   }
-  return undefined;
+  return defaultFamily;
 }
 
 export const modelName = (model: string | undefined) => model === undefined ? undefined
@@ -40,8 +41,8 @@ export function sameModel(a: { provider: string; model?: string }, b: { provider
 
 export function familyOf(profile: { provider: string; model?: string }): string | undefined {
   const fromProvider = PROVIDER_FAMILY[profile.provider];
-  const fromModel = familyFromModel(profile.model);
-  if (fromProvider) return fromModel === undefined || fromModel === fromProvider ? fromProvider : undefined;
+  const fromModel = familyFromModel(profile.model, fromProvider);
+  if (fromProvider) return fromModel === fromProvider ? fromProvider : undefined;
   if (profile.provider === "antigravity" || profile.provider === "opencode") return fromModel;
   return undefined;
 }

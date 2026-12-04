@@ -2258,9 +2258,10 @@ The enrollment view reports `autonomyReady` and, when it is `false`,
 prints both.
 
 A pin already taken never moves. A goal cycle copies its goal's pin, and a
-resumed or restarted run keeps its own. If the lineup later loses its evaluator,
-the next cycle of an `autonomous` goal stays `autonomous`, and its checks skip
-with `no-eligible-profile`.
+resumed or restarted run keeps its own. Autonomous manager selection and provider
+fallbacks require an evaluator from a family independent of both the canonical
+coordinator and the actual plan author. If a later goal cycle loses every
+independent evaluator, it stays autonomous and blocks.
 
 **Evaluators.** The lineup's `evaluators` slot lists at most 4 strong profiles
 that may check a plan. The same list supplies the evaluator of a verdict (see [Verdicts](#verdicts)). Without the slot, the list is derived when the lineup is
@@ -2269,8 +2270,9 @@ id wins, at most 4. The derived list is never written back to the configuration.
 
 **Choosing the checker.** The host takes the first evaluator whose model family
 is known, differs from the coordinator's family and the plan author's family,
-and runs on a provider that is not limited. If none qualifies, the check is
-skipped with `no-eligible-profile`. The checker's prompt is fixed text and holds
+and runs on an available provider. An autonomous run queues an independent
+checker when every eligible provider is limited. A supervised check skips with
+`no-eligible-profile` if none is available. The checker's prompt is fixed text and holds
 no run data. The checker is a counted member: the fuse counts its launch, and in
 a goal cycle it uses one member of the goal's member budget, as do a replacement
 checker and a corrected project manager.
@@ -3497,47 +3499,43 @@ model, effort, and variant selections into the lineup, and remove fallback-model
 flags. Conflicting arguments are refused. Infinite does not silently substitute a
 model when a requested selection is unavailable.
 
-Claude launches receive `--model` and `--effort`; Codex receives `--model` and
-`-c model_reasoning_effort=...`; OpenCode launches in headless `run` mode with
+Claude launches receive `--model` and `--effort`. Codex receives `--model` and
+`-c model_reasoning_effort=...`. OpenCode 1 launches use headless `run` with
 `--model` and optional `--variant`.
-On OpenCode 2 the host launches `run --standalone` with the variant inside the
-model string (`provider/model#variant`) and no `--variant`. Version 2 has no
-`--pure`, so the argument is dropped and the root-owned agent wrapper isolates
-the launch instead: when the arguments contain `--standalone` it removes every
-`OPENCODE_*` variable except `OPENCODE_CONFIG_CONTENT`, `OPENCODE_SERVER_PASSWORD`
-and `OPENCODE_SERVER_USERNAME`, then sets `OPENCODE_CONFIG_DIR` to an empty
-root-owned directory, `OPENCODE_DISABLE_PROJECT_CONFIG=1` and
-`OPENCODE_DISABLE_CLAUDE_CODE=1`. Nothing in the agent account's configuration
-directory, in a project `.opencode` directory or in an environment file reaches
-a member. Before a member starts, the host runs `opencode debug config
---standalone` through the same launch and refuses the member unless every
-configuration source with a path is root-owned and not writable by others, and at most
-one source has no path, which must equal the host's own content or the
-wrapper's instructions document (a well-known document is refused). The wrapper
-is checked first, and nothing is cached. The check detects a
-well-known source but is not a boundary against a hostile agent account: a
-plugin that such a source names can run during the check itself and can forge
-its result. The boundary is a root-owned managed policy in `/etc/opencode` (a
-fixed path on Linux) that denies `integration.use` and `plugin.use`; it must be
-in place before any OpenCode 2 rollout of members or reviewer turns, and is
-tracked separately. A source added while a member runs can also still load
-through a configuration reload. A host that launches OpenCode without the sudo wrapper refuses
-OpenCode 2 members. Members lose the project `.opencode` directory and
-`~/.config/opencode`; the wrapper passes the workspace's `AGENTS.md` and
-`CLAUDE.md`, when present, as text in `OPENCODE_CONFIG_CONTENT` (an
-`instructions` list, no plugin entry). Provider definitions that live in the
-agent account's global `opencode.json` are no longer read on version 2:
-built-in providers, `auth.json` and environment-file keys still work, and a
-custom provider must come through the host's configuration. The host reads the
-version by running `opencode --version` as
-the agent account (5 s timeout, 4 KiB of output), caches it for 10 s, and reads
-it again when the executable changes. An unreadable version is retried at the
-next launch and uses the OpenCode 1 form meanwhile. Local native OpenCode
-sessions need version 1 and are refused on version 2. The real-binary check of this isolation downloads the pinned release and is not part of the default suite: `npx tsx --test tests/opencode2-isolation.real.ts`. These are requested settings, not evidence
-of the backend model that served a turn. Provider account access and
-organization restrictions still apply. A provider failure leaves the assignment
-unresolved. The configuration example does not establish model availability on
-a particular account.
+
+OpenCode 2 launches use `run --standalone` with the variant inside the model
+string (`provider/model#variant`). OpenCode 2 members and reviewers require a
+Linux host. Before running `debug config --standalone`, the host checks the
+root-owned `/etc/opencode/opencode.json` and its directory chain. The agent
+account must be able to read the file.
+The directory must contain only `opencode.json`. The host refuses group or
+other write access, symlinks, and extended access ACLs on the sudo policy path.
+Every rule in the static `policies` list must deny access. Both
+`integration.use` and `plugin.use` require a direct rule with resource `*`. The policy
+applies host-wide to OpenCode 2, including configuration reloads. The owner
+installs it before rolling out OpenCode 2 members or permission reviewer turns.
+The host refuses the launch and reports the deployment step if the policy check
+fails. See the [Ubuntu deployment guide](../deploy/ubuntu/README.md).
+
+OpenCode 2 members require the root-owned sudo wrapper. For `--standalone`
+launches, the wrapper filters `OPENCODE_*` variables, selects an empty
+root-owned configuration directory, and disables project and Claude Code
+configuration. It passes paths to the workspace's `AGENTS.md` and `CLAUDE.md`,
+when present, as an `instructions` list in `OPENCODE_CONFIG_CONTENT`. The
+managed policy also withholds providers and models supplied by integrations.
+Custom provider definitions must come from trusted configuration. The host
+checks the wrapper and the sources reported by `debug config` before starting a
+member. It accepts root-owned protected paths and at most one pathless source
+that matches the host's supplied configuration or the wrapper's instructions.
+
+The host reads `opencode --version` through the configured launcher with a five
+second timeout and a 4 KiB output limit. A successful read is cached for up to
+ten seconds and invalidated when the executable signature changes. An unreadable
+version uses the OpenCode 1 launch form and is retried at the next launch. Local
+native OpenCode sessions require version 1. Model availability depends on the
+configured provider account. A provider failure leaves the assignment unresolved.
+Run the [real-binary isolation test](../tests/opencode2-isolation.real.ts) on an isolated Linux x64 runner.
+It temporarily replaces the system policy directory, runs the pinned release, and restores the original entry.
 
 A goal snapshots its lineup at creation, and every cycle uses that snapshot.
 Standalone teams also snapshot their lineup. Each member records its provider
@@ -3577,13 +3575,26 @@ The permission agent serves a project when both conditions hold:
   owner's first `infinite repo init` of that project without
   `--permissions off`. See
   [workspace permission delegation](cli.md#workspace-permission-delegation).
-- The host is ready: a light profile, strong profiles from at least two model
-  families, and a current replay result under the owner's miss-rate threshold.
-  See [readiness and replay](cli.md#permission-agent-readiness-and-replay).
+- The host is ready when it has a supported launch configured for its light
+  profile and for strong profiles from at least two model families, plus a
+  matching replay result that meets the owner's case count and miss-rate
+  thresholds. See [readiness and replay](cli.md#permission-agent-readiness-and-replay).
 
 `infinite permissions status` shows both. A project that is not served is
 handled as before; for a team run that means the coordinator review in
 [the next section](#coordinator-review-for-runs-the-permission-agent-does-not-serve).
+
+Readiness checks the configured launch form and stored replay. The host reads
+the installed OpenCode version when it starts a reviewer turn. OpenCode 1
+reviewers use `--pure`. OpenCode 2 reviewers use `--standalone` and require the
+managed policy and configuration isolation checks above. Both require a
+successful check that tools are disabled. If no qualifying strong turn
+returns a valid verdict, the request is rejected as `unavailable`. An
+OpenCode-only lineup with a qualifying replay can therefore still show as
+ready after an upgrade while its turns are refused. After installing the
+managed policy or upgrading OpenCode, run `infinite permissions replay --set FILE`
+with cases that exercise the configured OpenCode tiers. Check the per-tier
+outcomes and the wrongful reject rate to confirm the turns are working.
 
 Each request passes these steps in order:
 

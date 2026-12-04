@@ -100,6 +100,41 @@ export function assertFreshAntigravityProfile(profile: AgentProfile): void {
   assertFreshNativeContext("antigravity", shape.providerArgs);
 }
 
+export const isLaunchModel = (value: unknown): value is string =>
+  typeof value === "string" && /^[\w][\w.:/@#-]{0,179}$/.test(value);
+
+export function launchModel(session: { provider: Provider; nativeArgs?: string[] }, profile: AgentProfile | undefined): string | undefined {
+  const { provider } = session;
+  let configured = profile?.args ?? [];
+  if (profile && /(^|\/)sudo$/.test(profile.command)) {
+    const shape = sudoShape(configured);
+    if (!shape.ok) return undefined;
+    configured = shape.providerArgs;
+  }
+  const args = [...configured, ...(session.nativeArgs ?? [])];
+  const shortModel = shortValues[provider]?.has("m");
+  let model: string | undefined, configModel: string | undefined;
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index];
+    if (arg === "--") break;
+    const [rawFlag, inline] = arg.split(/=(.*)/s, 2);
+    const flag = provider === "antigravity" && /^-[a-z][a-z-]+$/.test(rawFlag) ? "-" + rawFlag : rawFlag;
+    if (flag === "--model" || (shortModel && flag === "-m")) {
+      model = inline ?? args[++index];
+    } else if (shortModel && flag.startsWith("-m")) {
+      model = arg.slice(2);
+    } else if (provider === "codex" && (flag === "--config" || flag.startsWith("-c"))) {
+      const override = flag === "--config" || flag === "-c" ? inline ?? args[++index] : arg.slice(2);
+      const value = /^\s*(?:"model"|'model'|model)\s*=\s*(.*?)\s*$/.exec(override ?? "")?.[1];
+      if (value !== undefined) configModel = value.replace(/^(["'])(.*)\1$/, "$2");
+    } else if (inline === undefined && optionValues[provider]?.has(flag)) {
+      index++;
+    }
+  }
+  const selected = model ?? configModel;
+  return isLaunchModel(selected) ? selected : undefined;
+}
+
 export function nativeResumeArgs(provider: Provider, id: string): string[] | undefined {
   if (!/^[A-Za-z0-9_-]{1,200}$/.test(id)) return undefined;
   switch (provider) {

@@ -22,7 +22,7 @@ import {
   type SearchState,
   type TeamSearch,
 } from "./search-engine.js";
-import { coversPoint, memberLimit, profileSupportsTrack, type TeamCommand, type TeamMember, type TeamModelProfile, type TeamRun, type TeamTask } from "./team-types.js";
+import { coversPoint, eligibleImplementers, memberLimit, profileSupportsTrack, type TeamCommand, type TeamMember, type TeamModelProfile, type TeamRun, type TeamTask } from "./team-types.js";
 import { teamPathAllowed } from "./team-workspace.js";
 import type { Config, Provider } from "./types.js";
 
@@ -39,6 +39,7 @@ export interface SearchHost {
   readonly config: Config;
   now(): string;
   limited(): ReadonlySet<Provider>;
+  startCandidateIds(run: TeamRun, task: TeamTask): readonly string[];
   requiredChecks(run: TeamRun): readonly TeamCommand[] | undefined;
   freeSessionSlots(): number;
   activeWorkerCount(run: TeamRun): number;
@@ -316,17 +317,37 @@ export class TeamSearchRuntime {
     return result.search;
   }
 
+  challengerProfiles(run: TeamRun, task: TeamTask): TeamModelProfile[] {
+    if (run.routingRevokedAt !== undefined || !coversPoint(run, "start", undefined, task.track)) return [];
+    const limited = this.host.limited();
+    const eligible = eligibleImplementers(run).filter(profile => profileSupportsTrack(profile, task.track) && !limited.has(profile.provider));
+    return this.host.startCandidateIds(run, task).flatMap(id => eligible.filter(profile => profile.id === id));
+  }
+
+  refuseChallengerLaunch(holder: SearchHolder, member: TeamMember): boolean {
+    const { run } = holder;
+    const search = this.findMemberSearch(run, member.memberId, "live");
+    const contestant = search?.contestants.slice(1).find(item => item.memberId === member.memberId);
+    if (!search || !contestant) return false;
+    const task = run.tasks.find(item => item.id === search.decisionKey);
+    if (isOpen(search) && !contestant.left && !contestant.resultAt) {
+      if (task && member.modelProfile?.id === contestant.profileId &&
+          this.challengerProfiles(run, task).some(profile => profile.id === contestant.profileId)) return false;
+      this.dispatchEvent(holder, search.id, { kind: "left", memberId: member.memberId, reason: "blocked" });
+    } else {
+      this.host.stopMember(holder, member, "Search challenger is no longer active.");
+    }
+    return true;
+  }
+
   private buildRunView(run: TeamRun, current: SearchState, task: TeamTask | undefined): RunView {
     const policy = this.policyFor(run);
     const championId = current.contestants[0]?.memberId;
     const champion = run.members.find(item => item.memberId === championId);
     const championFamily = champion?.modelProfile ? familyOf(champion.modelProfile) : undefined;
-    const limited = this.host.limited();
-    const candidates = (run.lineup?.implementers ?? []).filter(profile => profileSupportsTrack(profile, task?.track)).map(profile => ({
-      profileId: profile.id,
-      ...(familyOf(profile) ? { family: familyOf(profile) } : {}),
-      limited: limited.has(profile.provider),
-    }));
+    const candidates = () => task ? this.challengerProfiles(run, task).map(profile => ({
+      profileId: profile.id, family: familyOf(profile), limited: false,
+    })) : [];
     const activeWorkers = this.host.activeWorkerCount(run);
     const spareWorkerSlots = Math.max(0, run.parallelism - activeWorkers);
     const spareAttempts = Math.max(0, memberLimit(run) - run.members.length);
@@ -338,7 +359,7 @@ export class TeamSearchRuntime {
       ...(run.goal?.deadlineAt ? { deadline: run.goal.deadlineAt } : {}),
       otherSearchWide: (run.searches ?? []).some(other => other.id !== current.id && itemIsOpenWide(other)),
       ...(championFamily ? { championFamily } : {}),
-      candidates,
+      get candidates() { return candidates(); },
       spareWorkerSlots,
       freeSessionSlots: Math.max(0, this.host.freeSessionSlots()),
       spareAttempts,
@@ -359,9 +380,7 @@ export class TeamSearchRuntime {
         const command = searchCommandFor(run, search, this.host.requiredChecks(run));
         if (command) this.host.runCheckCommand(holder, search, command, decision.commit, decision.memberId);
       } else if (decision.kind === "start-challengers") {
-        const profiles = decision.profileIds
-          .map(id => run.lineup?.implementers.find(profile => profile.id === id && profileSupportsTrack(profile, task.track)))
-          .filter((profile): profile is TeamModelProfile => profile !== undefined);
+        const profiles = this.challengerProfiles(run, task).filter(profile => decision.profileIds.includes(profile.id));
         this.host.startChallengers(holder, search, task, decision.launch, profiles, decision.baseCommit);
       } else if (decision.kind === "stop") {
         for (const memberId of decision.memberIds) {

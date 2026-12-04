@@ -212,6 +212,15 @@ export class TeamIntent {
     }
   }
 
+  private checker(holder: IntentHolder, author: TeamMember | undefined) {
+    const autonomous = holder.run.autonomy === "autonomous";
+    const choice = chooseIntentChecker(holder.run.lineup, author?.modelProfile, this.host.limited(), autonomous);
+    if (autonomous && "skipped" in choice) {
+      this.host.block(holder, new TeamError(409, "no-independent-evaluator", "The autonomous plan requires an evaluator independent of its coordinator and author."));
+    }
+    return choice;
+  }
+
   private holdNew(holder: IntentHolder, member: TeamMember): boolean {
     const run = holder.run;
     if (!run.goal) {
@@ -220,8 +229,8 @@ export class TeamIntent {
     }
     const record = this.readyRecord(holder);
     if (!record) return this.skipAtHold(holder, member, "record-unavailable");
-    if ("skipped" in chooseIntentChecker(run.lineup, member.modelProfile, this.host.limited())) {
-      return this.skipAtHold(holder, member, "no-eligible-profile");
+    if ("skipped" in this.checker(holder, member)) {
+      return run.autonomy === "autonomous" || this.skipAtHold(holder, member, "no-eligible-profile");
     }
     const room = this.probeRoom(holder, record);
     if (room) return this.skipAtHold(holder, member, room);
@@ -277,9 +286,9 @@ export class TeamIntent {
 
   private launch(holder: IntentHolder, state: IntentCheckState): boolean {
     const plan = holder.run.members.find(member => member.memberId === state.planMemberId);
-    const choice = chooseIntentChecker(holder.run.lineup, plan?.modelProfile, this.host.limited());
+    const choice = this.checker(holder, plan);
     if ("skipped" in choice) {
-      this.lateSkip(holder, state, "no-eligible-profile");
+      if (holder.run.autonomy !== "autonomous") this.lateSkip(holder, state, "no-eligible-profile");
       return true;
     }
     state.status = "checking";

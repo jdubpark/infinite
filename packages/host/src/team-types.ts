@@ -342,9 +342,10 @@ export function roleProfileEligible(profile: TeamModelProfile, track?: Capabilit
   const family = familyOf(profile);
   return family !== undefined && !excludeFamilies.has(family);
 }
-export function selectLineupRoleProfile(lineup: TeamLineup, role: "coordinator" | "reviewer", track?: CapabilityTrack, excludeFamilies?: ReadonlySet<string>, requireStrong = false): TeamModelProfile | undefined {
+export function selectLineupRoleProfile(lineup: TeamLineup, role: "coordinator" | "reviewer", track?: CapabilityTrack, excludeFamilies?: ReadonlySet<string>, requireStrong = false, allowed?: (profile: TeamModelProfile) => boolean): TeamModelProfile | undefined {
   const pool = role === "coordinator" ? lineup.coordinators : lineup.reviewers;
-  const profiles = [...(pool ?? []), lineup[role]];
+  const configured = [...(pool ?? []), lineup[role]];
+  const profiles = allowed ? configured.filter(allowed) : configured;
   const choose = (families?: ReadonlySet<string>) => {
     const eligible = profiles.filter(profile => roleProfileEligible(profile, track, families, requireStrong));
     return eligible.find(profile => track === undefined ? profile.tracks === undefined : profile.tracks?.includes(track)) ?? eligible[0];

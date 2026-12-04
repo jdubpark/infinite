@@ -4,7 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const reserved = new Set(["agent", "agents", "host", "key", "github", "github-auth", "relay", "workspace", "data", "build", "brain", "backup"]);
+const reserved = new Set(["agent", "agents", "host", "key", "github", "github-auth", "relay", "workspace", "data", "build", "brain", "backup", "reviewer"]);
 const templates = [
   ["infinite.service", name => name ? `infinite-${name}.service` : "infinite.service"],
   ["infinite.sudoers", name => name ? `infinite-${name}.sudoers` : "infinite.sudoers"],

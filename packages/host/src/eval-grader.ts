@@ -5,6 +5,12 @@ import type { EvalGraderConfig } from "./eval-config.js";
 import type { GraderState } from "./eval-types.js";
 import { inventoryRuntimeProcesses, type RuntimeProcess } from "./team-retirement.js";
 
+export {
+  gradePlanReplay, gradeReviewDefects, gradeVisualAssertions,
+  type PlanGateSummary, type ReviewDefectGrade, type ReviewFinding, type SeededDefect,
+  type VisualGateSummary, type VisualSide, type VisualSideArtifact,
+} from "./eval-duel-graders.js";
+
 export const PROBE_SECONDS = 30, STOP_ROUNDS = 3, STOP_PAUSE_MS = 1_000, GRADER_GRACE_MS = 30_000, PROBE_FRESH_MS = 600_000,
   GRADER_OUTPUT_MAX = 65_536, GRADER_FREE_BYTES_MIN = 10_737_418_240, GRADER_FREE_INODES_MIN = 200_000;
 export const GRADER_ROUNDS = ["round-1", "round-2", "round-3", "round-4", "round-5", "round-6"] as const;

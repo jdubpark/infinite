@@ -1,7 +1,8 @@
 import { profileIdentityKey, promptVersion, type ObjectivePrompt } from "./config-identity.js";
 import type { UsageConfig } from "./config.js";
 import { CONFIGURATIONS_MODULE, epochAt } from "./configuration-store.js";
-import { readPriors } from "./eval-priors.js";
+import { readHoldoutPriorsForProfile, readPriors } from "./eval-priors.js";
+import { trialPromptVersion } from "./eval-trial-rules.js";
 import { EVAL_TRIALS_MODULE } from "./eval-trial-store.js";
 import type { EvidenceStore } from "./evidence/store.js";
 import type { EvidenceDb } from "./evidence/types.js";
@@ -11,7 +12,7 @@ import { profileIdentity } from "./run-events.js";
 import { choose, expectedCost, RESCUE_USD, screen, TIER_COSTS, tierCost, type Choice, type Screened, type Scored } from "./routing-choice.js";
 import { guardExploration } from "./routing-guards.js";
 import { overlayLimitedHeadrooms, readProviderHeadrooms, type ProviderHeadroomCache } from "./routing-headroom.js";
-import { COST_HEADROOM_ALGORITHM_VERSION } from "./routing-policy.js";
+import { COST_HEADROOM_ALGORITHM_VERSION, EVAL_PRIOR_ALGORITHM_VERSION } from "./routing-policy.js";
 import { CHOSEN_WEIGHT, MAX_AGE_DAYS, observedCost, posterior, type CurrentConfig, type RoutingTarget } from "./routing-posterior.js";
 import { decisionSeed } from "./routing-sample.js";
 import { fallbackProfile, spareAttempts } from "./routing-rules.js";
@@ -124,8 +125,9 @@ export function evaluateImplementer(db: EvidenceDb, input: RouterStart, frame: S
     : input.headrooms ? overlayLimitedHeadrooms(providers, input.headrooms, input.limited)
     : input.headroomCache ? input.headroomCache.read(db, providers, input.limited, input.limitHistory ?? [], input.prices, now)
     : readProviderHeadrooms(db, providers, input.limited, input.limitHistory ?? [], input.prices, now);
-  const projectPriors = at.point === "start" && input.evalPriorsReady !== false && hasEvalPriorsTable(db)
-    ? readPriors(db, { id: run.projectId, team: input.featureMap ? { features: input.featureMap } : undefined })
+  const useHoldoutPriors = routing.algorithmVersion >= EVAL_PRIOR_ALGORITHM_VERSION;
+  const projectPriors = !useHoldoutPriors && at.point === "start" && input.evalPriorsReady !== false && hasEvalPriorsTable(db)
+    ? readPriors(db, { id: run.projectId, team: input.featureMap ? { features: input.featureMap } : undefined }, "dev")
     : undefined;
   const scored = new Map<string, Scored>();
   const current: { identity: string; epoch: number; promptVersion: string }[] = [];
@@ -133,9 +135,14 @@ export function evaluateImplementer(db: EvidenceDb, input: RouterStart, frame: S
   let defaultCount = 0;
   for (const [identity, { profile, version }] of frame.versions) {
     const found: CurrentConfig = { epoch: epochAt(db, identity, now), promptVersion: version };
-    const rows = selectRoutingEvidence(db, identityOf(profile), at.point, since);
+    const profileKey = identityOf(profile);
+    const rows = selectRoutingEvidence(db, profileKey, at.point, since);
+    const holdout = useHoldoutPriors && input.evalPriorsReady !== false
+      ? readHoldoutPriorsForProfile(db, target.projectRef, profileKey, now) : [];
     const applied = appliedOutcomeIds(db, identity, since, at.point);
-    const profilePriors = projectPriors?.filter(prior => profileIdentityKey(prior.profile) === identity);
+    const profilePriors = holdout.length
+      ? { rows: holdout, expectedPromptVersion: trialPromptVersion(profile) }
+      : projectPriors?.filter(prior => profileIdentityKey(prior.profile) === identity);
     const cost = useCostHeadroom
       ? expectedCost(profile, observedCost(rows, target, found.epoch, now).listUsd)
       : { costUsd: tierCost(profile), basis: "tier-default" as const };

@@ -1,10 +1,11 @@
 import type { ReplayPrior } from "./eval-types.js";
 import { rowUse } from "./outcome-cells.js";
-import type { Beta, LevelName, LevelRecord, ProfilePosterior, RoutingEvidenceRow, RoutingPoint } from "./routing-types.js";
+import type { Beta, EvalPriorInput, LevelName, LevelRecord, ProfilePosterior, RoutingEvidenceRow, RoutingPoint } from "./routing-types.js";
 import type { CapabilityTrack } from "./task-features.js";
 
 export const HALF_LIFE_DAYS = 30, MAX_AGE_DAYS = 180, LEVEL_STRENGTH = 20, EARLIER_MASS = 10, REPLAY_PRIOR_MASS = 4, MIN_COST_ROWS = 5;
 export const CHOSEN_WEIGHT = 0.5;
+export const EVAL_PRIOR_MAX_MASS = 6;
 
 export type RoutingTarget = {
   projectRef: string;
@@ -18,6 +19,7 @@ export type RoutingTarget = {
   area?: string;
 };
 export type CurrentConfig = { epoch: number; promptVersion: string };
+export type EvalPriors = { rows: readonly EvalPriorInput[]; expectedPromptVersion: string };
 export type Observation = { reward?: { r: number; w: number }; rescue?: { x: 0 | 1; w: number } };
 export type ObservedCost = { listUsd: number | null; level: LevelName | "none"; rows: number };
 
@@ -73,7 +75,33 @@ function levelOf(row: RoutingEvidenceRow, target: RoutingTarget): LevelName {
   return inCell ? "cell" : "project";
 }
 
-function chain(tally: Tally): LevelRecord[] {
+type EvalMass = Record<"project" | "cell", Beta>;
+
+function evalMass(priors: EvalPriors, target: RoutingTarget, epoch: number, now: string): EvalMass {
+  const mass: EvalMass = { project: { a: 0, b: 0 }, cell: { a: 0, b: 0 } };
+  for (const row of priors.rows) {
+    if (row.profileEpoch !== epoch || row.promptVersion !== priors.expectedPromptVersion) continue;
+    if (!Number.isSafeInteger(row.trials) || !Number.isSafeInteger(row.resolved)
+      || row.trials <= 0 || row.resolved < 0 || row.resolved > row.trials) continue;
+    const age = ageDays(row.generatedAt, now);
+    if (!Number.isFinite(age) || age > MAX_AGE_DAYS) continue;
+    const weight = 0.5 ** (age / HALF_LIFE_DAYS);
+    const bucket = row.areaRef === target.areaRef && (row.kind ?? null) === target.kind ? mass.cell : mass.project;
+    bucket.a += weight * row.resolved;
+    bucket.b += weight * (row.trials - row.resolved);
+  }
+  const total = mass.project.a + mass.project.b + mass.cell.a + mass.cell.b;
+  if (total > EVAL_PRIOR_MAX_MASS) {
+    const scale = EVAL_PRIOR_MAX_MASS / total;
+    for (const bucket of Object.values(mass)) {
+      bucket.a *= scale;
+      bucket.b *= scale;
+    }
+  }
+  return mass;
+}
+
+function chain(tally: Tally, evalPrior?: EvalMass): LevelRecord[] {
   const records: LevelRecord[] = [];
   let parent: Beta | undefined;
   for (const level of LEVELS) {
@@ -91,6 +119,12 @@ function chain(tally: Tally): LevelRecord[] {
       strength = Math.min(LEVEL_STRENGTH, mass);
       baseA = (strength * parent.a) / mass;
       baseB = (strength * parent.b) / mass;
+    }
+    if (evalPrior && level !== "tenant") {
+      const { a, b } = evalPrior[level];
+      baseA += a;
+      baseB += b;
+      strength += a + b;
     }
     const posterior: Beta = {
       a: baseA + priorSuccess + observed.success,
@@ -158,7 +192,7 @@ export function posterior(
   now: string,
   chosenWeight: number = CHOSEN_WEIGHT,
   routerChosen?: ReadonlySet<string>,
-  replayPriors?: readonly ReplayPrior[],
+  priors?: readonly ReplayPrior[] | EvalPriors,
 ): ProfilePosterior {
   const reward = emptyTally(), rescue = emptyTally();
   const counts = { production: 0, duel: 0 };
@@ -193,8 +227,13 @@ export function posterior(
       sums.rows++;
     }
   }
-  if (replayPriors !== undefined) earlierRows += applyReplayPriors(reward, replayPriors, target, now);
-  const rewardRecords = chain(reward), rescueRecords = chain(rescue);
+  let holdoutMass: EvalMass | undefined;
+  if (priors !== undefined) {
+    if ("rows" in priors) holdoutMass = evalMass(priors, target, current.epoch, now);
+    else earlierRows += applyReplayPriors(reward, priors, target, now);
+  }
+  const rewardRecords = chain(reward, holdoutMass);
+  const rescueRecords = chain(rescue);
   const level: LevelName | "none" = reward.cell.observed.rows > 0 ? "cell"
     : reward.project.observed.rows > 0 ? "project"
     : reward.tenant.observed.rows > 0 ? "tenant"

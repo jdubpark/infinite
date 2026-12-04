@@ -13,7 +13,6 @@ import {
   finishTrial,
   insertCopy,
   insertTrial,
-  openTrialCounts,
   startTrial,
 } from "../packages/host/src/eval-trial-store.js";
 import { configRef, TRIAL_HARNESS_VERSION, trialPromptVersion } from "../packages/host/src/eval-trial-rules.js";
@@ -24,27 +23,15 @@ import {
   reportFor,
 } from "../packages/host/src/eval-comparison.js";
 import type {
-  ComparisonPin,
   ComparisonReport,
   EvalRefusal,
-  TrialConfiguration,
   TrialGrade,
-  TrialJobPayload,
 } from "../packages/host/src/eval-types.js";
-import type { TeamModelProfile } from "../packages/host/src/team-types.js";
 import type { Config } from "../packages/host/src/types.js";
 
-const NOW = "2026-11-14T12:00:00.000Z";
+import { CONFIG_A, CONFIG_B, groupId, NOW, PROFILE_A, PROFILE_B, PROJECT, seedJob, seedTasks, seedTrials } from "./fixtures/eval-comparison.js";
+
 const HOUR_MS = 3_600_000;
-const PROJECT = "project-report-1";
-
-const profile = (id: string, model: string) => ({ id, label: id, provider: "claude", model, effort: "high", tier: "strong" }) as TeamModelProfile;
-const PROFILE_A = profile("profile-a", "model-a");
-const PROFILE_B = profile("profile-b", "model-b");
-const configuration = (item: TeamModelProfile): TrialConfiguration => ({ profile: item, guidance: "as-of-base", knowledge: "none" });
-const CONFIG_A = configuration(PROFILE_A);
-const CONFIG_B = configuration(PROFILE_B);
-
 const CONFIG = { projects: [{ id: PROJECT, team: { features: { areas: [{ id: "core" }] } } }] } as unknown as Pick<Config, "projects">;
 
 const P0 = [1, 0, 2, 3, 1, 2, 0, 1, 3, 2, 1, 0];
@@ -67,82 +54,6 @@ function ready(): Fixture {
       rmSync(root, { recursive: true, force: true });
     },
   };
-}
-
-const taskId = (n: number) => `captured:t${String(n).padStart(3, "0")}`;
-const groupId = (n: number) => `group-alpha-${String(n).padStart(2, "0")}`;
-
-function seedTasks(f: Fixture, count: number, holdout: boolean): string[] {
-  const ids: string[] = [];
-  f.store.write(tx => {
-    const ref = tx.index("project", PROJECT);
-    for (let i = 0; i < count; i += 1) {
-      tx.run(
-        "INSERT INTO eval_groups (group_id, kind, project_ref, root_id, created_at, holdout, set_at) VALUES (?, 'run', ?, ?, ?, ?, ?)",
-        groupId(i), ref, groupId(i), NOW, holdout ? 1 : 0, holdout ? NOW : null,
-      );
-      tx.run(
-        "INSERT INTO eval_tasks (task_id, origin, run_id, member_id, project_ref, state, material, base, captured_at, checked_at, payload, "
-        + "group_id, prompt_origin, area_ref, kind) VALUES (?, 'captured', 'run', 'member', ?, 'valid', 'stored', 'proven', ?, ?, '{}', ?, "
-        + "'assignment', ?, 'bugfix')",
-        taskId(i), ref, NOW, NOW, groupId(i), tx.index("area", "core"),
-      );
-      ids.push(taskId(i));
-    }
-  });
-  return ids;
-}
-
-const pinsFor = (configs: TrialConfiguration[]): ComparisonPin[] =>
-  configs.map(item => ({ configRef: configRef(item), profileEpoch: 1, promptVersion: trialPromptVersion(item.profile) }));
-
-type JobSeed = { jobId: string; kind: "baseline" | "compare" | "confirm"; tasks: string[]; configs?: TrialConfiguration[];
-  finishedAt?: string | null; status?: string; rawPayload?: string; sealedPayload?: unknown };
-
-function seedJob(f: Fixture, seed: JobSeed): void {
-  const configs = seed.configs ?? [CONFIG_A, CONFIG_B];
-  const comparison = seed.kind !== "baseline";
-  const finishedAt = seed.finishedAt === undefined ? NOW : seed.finishedAt;
-  f.store.write(tx => {
-    const payload: TrialJobPayload = {
-      projectId: PROJECT,
-      request: comparison
-        ? { kind: seed.kind as "compare" | "confirm", configurations: configs, trialsPerTask: 3, limits: { maxTrials: 1000, maxWallMinutes: 600 } }
-        : { kind: "baseline", configurations: configs, trialsPerTask: 3, limits: { maxTrials: 1000, maxWallMinutes: 600 } },
-      requestDigest: "digest",
-      jobDigest: "digest",
-      ...(comparison ? { tasks: seed.tasks, pins: pinsFor(configs) } : {}),
-    };
-    tx.run(
-      "INSERT INTO eval_jobs (job_id, project_ref, kind, status, reason, request_id, created_at, expires_at, finished_at, updated_at, payload) "
-      + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-      seed.jobId, tx.index("project", PROJECT), seed.kind, seed.status ?? "completed", finishedAt === null ? null : "done", seed.jobId,
-      NOW, NOW, finishedAt, NOW, seed.rawPayload ?? tx.seal("eval_jobs", seed.jobId, seed.sealedPayload ?? payload),
-    );
-    openTrialCounts(tx, seed.jobId, { tasks: seed.tasks.length, trials: 0 });
-  });
-}
-
-function seedTrials(f: Fixture, jobId: string, tasks: string[], rows: number[][], options: { configs?: TrialConfiguration[]; session?: string } = {}): string[] {
-  const configs = options.configs ?? [CONFIG_A, CONFIG_B];
-  const trialIds: string[] = [];
-  f.store.write(tx => {
-    tasks.forEach((task, i) => {
-      configs.forEach((item, c) => {
-        for (let slot = 0; slot < 3; slot += 1) {
-          const trialId = `trial-${jobId}-${i}-${c}-${slot}`;
-          trialIds.push(trialId);
-          const grade: TrialGrade = { ending: "graded", expectedPassed: 1, expectedTotal: 1, guardPassed: true,
-            resolved: slot < (rows[c]?.[i] ?? 0), overwritten: 0, diff: null, isolation: "isolated" };
-          insertTrial(tx, { trialId, jobId, taskId: task, configRef: configRef(item), harness: TRIAL_HARNESS_VERSION, slot, attempt: 0,
-            projectId: PROJECT, configuration: item, keepDays: 365 }, NOW);
-          startTrial(tx, trialId, NOW);
-          finishTrial(tx, trialId, { grade, configId: "config-id", profileEpoch: 1, sessionId: options.session ?? null, patchKeepDays: 90 }, NOW);
-        }
-      });
-    });
-  });
-  return trialIds;
 }
 
 const pass = (f: Fixture, now = NOW) => new ComparisonPass({ store: f.store, config: CONFIG, now: () => now });
@@ -285,12 +196,16 @@ test("a report waits for the trial sessions, at most a day", () => {
   }
 });
 
-test("a confirm report counts only tasks still in holdout", () => {
+test("a confirm report and its holdout priors use pinned trials from tasks still in holdout", () => {
   const f = ready();
   try {
     const tasks = fixtureP(f, "job-confirm", "confirm", true);
     f.store.write(tx => {
       tx.run("UPDATE eval_groups SET exposed = 1, holdout = 0 WHERE group_id = ?", groupId(11));
+      tx.run("UPDATE eval_trials SET profile_epoch = 2 WHERE job_id = ? AND task_id = ? AND config_ref = ? AND slot = 0",
+        "job-confirm", tasks[0]!, configRef(CONFIG_A));
+      tx.run("UPDATE eval_trials SET prompt_version = 'changed' WHERE job_id = ? AND task_id = ? AND config_ref = ? AND slot = 0",
+        "job-confirm", tasks[1]!, configRef(CONFIG_B));
     });
     assert.equal(tasks.length, 12);
     assert.equal(pass(f).step(), "reported");
@@ -298,10 +213,20 @@ test("a confirm report counts only tasks still in holdout", () => {
     assert.equal(report.kind, "confirm");
     assert.equal(report.set, "holdout");
     assert.equal(report.tasks.leftHoldout, 1);
-    assert.equal(report.tasks.analysed, 11);
+    assert.equal(report.tasks.analysed, 9);
     assert.equal(report.tasks.planned, 12);
     assert.equal(report.pairs.length, 1);
-    assert.equal(report.pairs[0]?.n, 11);
+    assert.equal(report.pairs[0]?.n, 9);
+    assert.deepEqual(report.attrition.map(row => row.changed), [1, 1]);
+    const priors = f.store.read(db => db.all("SELECT configuration, profile_epoch, prompt_version, tasks, trials, resolved FROM eval_priors "
+      + "WHERE set_kind = 'holdout' ORDER BY configuration"));
+    assert.deepEqual(priors.map(row => ({ ...row })), [
+      { configuration: 0, profile_epoch: 1, prompt_version: trialPromptVersion(PROFILE_A), tasks: 11, trials: 32, resolved: 15 },
+      { configuration: 1, profile_epoch: 1, prompt_version: trialPromptVersion(PROFILE_B), tasks: 11, trials: 32, resolved: 21 },
+    ]);
+    assert.equal(count(f, "SELECT count(*) AS n FROM eval_priors WHERE set_kind = 'dev'"), 0);
+    assert.equal(pass(f).step(), "idle");
+    assert.equal(count(f, "SELECT count(*) AS n FROM eval_priors"), 2);
   } finally {
     f.close();
   }
@@ -331,7 +256,7 @@ test("the report holds no task material", () => {
   }
 });
 
-test("a baseline job gets prior rows and no report", () => {
+test("a baseline job gets dev prior rows and no report", () => {
   const f = ready();
   try {
     const tasks = seedTasks(f, 4, false);
@@ -340,9 +265,10 @@ test("a baseline job gets prior rows and no report", () => {
     assert.equal(pass(f).step(), "reported");
     assert.equal(count(f, "SELECT count(*) AS n FROM eval_reports"), 0);
     assert.equal(count(f, "SELECT count(*) AS n FROM eval_jobs WHERE reported_at IS NOT NULL"), 1);
-    const rows = f.store.read(db => db.all<{ configuration: number; tasks: number; trials: number; resolved: number }>(
-      "SELECT configuration, tasks, trials, resolved FROM eval_priors ORDER BY configuration"));
+    const rows = f.store.read(db => db.all<{ configuration: number; set_kind: string; tasks: number; trials: number; resolved: number }>(
+      "SELECT configuration, set_kind, tasks, trials, resolved FROM eval_priors ORDER BY configuration"));
     assert.equal(rows.length, 2);
+    assert.deepEqual(rows.map(row => row.set_kind), ["dev", "dev"]);
     assert.equal(rows[0]?.trials, 12);
     assert.equal(rows[0]?.tasks, 4);
     assert.equal(rows[0]?.resolved, 6);
@@ -351,17 +277,6 @@ test("a baseline job gets prior rows and no report", () => {
     assert.equal(count(f, "SELECT count(*) AS n FROM eval_priors"), 2);
   } finally {
     f.close();
-  }
-  const g = ready();
-  try {
-    const tasks = seedTasks(g, 4, true);
-    seedJob(g, { jobId: "job-confirm", kind: "confirm", tasks });
-    seedTrials(g, "job-confirm", tasks, [[1, 2, 3, 0], [3, 3, 0, 1]]);
-    assert.equal(pass(g).step(), "reported");
-    assert.equal(count(g, "SELECT count(*) AS n FROM eval_reports"), 1);
-    assert.equal(count(g, "SELECT count(*) AS n FROM eval_priors"), 0);
-  } finally {
-    g.close();
   }
 });
 
@@ -412,7 +327,7 @@ test("the hot statements read through an index", () => {
   }
 });
 
-test("the prior export leaves out copies", () => {
+test("the compare prior export writes dev priors and leaves out copies", () => {
   const f = ready();
   try {
     const tasks = seedTasks(f, 1, false);
@@ -435,7 +350,7 @@ test("the prior export leaves out copies", () => {
     assert.equal(count(f, "SELECT count(*) AS n FROM eval_trials WHERE reused_from IS NOT NULL"), 1);
     assert.equal(pass(f).step(), "reported");
     assert.equal(count(f, "SELECT count(*) AS n FROM eval_priors"), 2);
-    assert.equal(count(f, "SELECT sum(trials) AS n FROM eval_priors"), 2);
+    assert.equal(count(f, "SELECT sum(trials) AS n FROM eval_priors WHERE set_kind = 'dev'"), 2);
   } finally {
     f.close();
   }

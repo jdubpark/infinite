@@ -308,7 +308,7 @@ export type ComparisonReport = ComparisonStats & {
 export type ReplayPrior = {
   projectId: string; profileId: string; profile: { provider: string; model: string | null; effort: string | null };
   profileEpoch: number; promptVersion: string; role: "implementer"; area: string; kind: string | null;
-  tasks: number; trials: number; resolved: number; source: "replay"; promptOrigin: PromptOrigin; generatedAt: string; jobId: string;
+  tasks: number; trials: number; resolved: number; source: "replay"; set: EvalSet; promptOrigin: PromptOrigin; generatedAt: string; jobId: string;
 };
 export type ValidateJobRequest = {
   kind: "validate";

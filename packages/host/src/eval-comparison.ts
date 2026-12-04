@@ -50,13 +50,17 @@ function minutesOf(row: JobTrialRow): number | null {
   return Number.isFinite(minutes) && minutes >= 0 ? minutes : null;
 }
 
+function matchesPin(row: JobTrialRow, pin: ComparisonPin | undefined): boolean {
+  return pin !== undefined && row.profileEpoch === pin.profileEpoch && row.promptVersion === pin.promptVersion;
+}
+
 function statTrial(row: JobTrialRow, pin: ComparisonPin, configuration: number): StatTrial {
   return {
     configuration,
     slot: row.slot,
     ending: row.ending as NonNullable<JobTrialRow["ending"]>,
     resolved: row.resolved === true,
-    matches: row.profileEpoch === pin.profileEpoch && row.promptVersion === pin.promptVersion,
+    matches: matchesPin(row, pin),
     tokens: row.tokens,
     spentUsd: row.spentUsd,
     cost: row.cost,
@@ -132,9 +136,12 @@ function writeReport(tx: EvidenceTx, due: DueRow, report: ComparisonReport | und
     tx.seal("eval_reports", due.job_id, report ?? {}));
 }
 
-function priorTasks(known: ReadonlyMap<string, TaskSqlRow>): Map<string, PriorTask> {
+function priorTasks(known: ReadonlyMap<string, TaskSqlRow>, holdout: boolean): Map<string, PriorTask> {
   const tasks = new Map<string, PriorTask>();
-  for (const [id, row] of known) tasks.set(id, { areaRef: row.area_ref, kind: row.kind, promptOrigin: row.prompt_origin });
+  for (const [id, row] of known) {
+    if (holdout && row.holdout !== 1) continue;
+    tasks.set(id, { areaRef: row.area_ref, kind: row.kind, promptOrigin: row.prompt_origin });
+  }
   return tasks;
 }
 
@@ -176,7 +183,7 @@ export class ComparisonPass {
       if (tx.run("UPDATE eval_jobs SET reported_at = ? WHERE job_id = ? AND reported_at IS NULL", at, due.job_id).changes === 0) return false;
       if (prepared.report !== undefined) writeReport(tx, due, prepared.report === "unreadable" ? undefined : prepared.report.report, at);
       if (prepared.unreadable) logUnreadable();
-      if (prepared.priors !== undefined) writePriors(tx, { ...prepared.priors, at });
+      if (prepared.priors !== undefined) writePriors(tx, { ...prepared.priors, at }, due.kind === "confirm" ? "holdout" : "dev");
       return true;
     });
   }
@@ -200,7 +207,6 @@ export class ComparisonPass {
       }
       if (report === "unreadable") return { report, unreadable: true };
     }
-    if (due.kind === "confirm") return { report, unreadable: false };
     const cells = this.priors(db, due, payload);
     if (cells === undefined) return { report, unreadable: true };
     return { report, unreadable: false, priors: { jobId: due.job_id, projectId: payload.projectId, cells } };
@@ -208,10 +214,12 @@ export class ComparisonPass {
 
   private priors(db: EvidenceDb, due: DueRow, payload: TrialJobPayload): ReturnType<typeof priorCells> | undefined {
     try {
-      const rows = jobRows(db, due.job_id).filter(row => !row.reused);
+      const confirm = due.kind === "confirm";
+      const pins = confirm ? new Map(payload.pins?.map(pin => [pin.configRef, pin])) : null;
+      const rows = jobRows(db, due.job_id).filter(row => !row.reused && (pins === null || matchesPin(row, pins.get(row.configRef))));
       const ids = payload.tasks ?? [...new Set(rows.map(row => row.taskId))].sort().slice(0, TASKS_MAX);
       const known = taskRows(db, ids);
-      return priorCells(payload.request.configurations, rows, priorTasks(known));
+      return priorCells(payload.request.configurations, rows, priorTasks(known, confirm));
     } catch {
       return undefined;
     }

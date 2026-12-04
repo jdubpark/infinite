@@ -76,7 +76,8 @@ export class RoutingRecorder {
   }
 
   pin(saved: TeamRouting | undefined, autonomy: AutonomyMode, lineup: TeamLineup | undefined, projectId: string): TeamRunRouting | undefined {
-    const shadowPin = () => pinRouting(saved, autonomy, lineup);
+    const evalPriorsReady = this.store.status().modules[EVAL_TRIALS_MODULE] === "ready";
+    const shadowPin = () => pinRouting(saved, autonomy, lineup, undefined, evalPriorsReady);
     const effective = effectiveRouting(saved, autonomy);
     const auto = saved?.mode === "auto" || (saved?.mode === undefined && autonomy === "autonomous");
     if (effective.mode !== "shadow" || !effective.knobs.points.includes("start") || lineup === undefined || !auto) return shadowPin();
@@ -90,7 +91,7 @@ export class RoutingRecorder {
     }
     if (end === undefined) return shadowPin();
 
-    const pin = pinRouting(saved, autonomy, lineup, end);
+    const pin = pinRouting(saved, autonomy, lineup, end, evalPriorsReady);
     if (pin?.mode === "auto" && !screen(lineup, pin.knobs, new Set()).some(item => item.removed === undefined)) {
       if (saved?.mode === "auto") throw new TeamError(409, "routing-no-eligible-profile", PROFILE_MESSAGES.noEligible);
       this.autoOnce("uncovered");
@@ -145,8 +146,9 @@ export class RoutingRecorder {
     if (routing !== undefined && lineup !== undefined && shadowsAt(routing, "escalation")) {
       this.recordShadow(() => {
         const frame = frameOf(cached, screenEscalations(lineup, routing.knobs, cached.limited, ownProfileId, task.track));
+        const evalPriorsReady = this.store.status().modules[EVAL_TRIALS_MODULE] === "ready";
         this.shadowAt(run, task.id, "escalation", (db, keys) =>
-          evaluateImplementer(db, cached, frame, keys, this.now(), false, { point: "escalation", named: namedProfileId ?? null }));
+          evaluateImplementer(db, { ...cached, evalPriorsReady }, frame, keys, this.now(), false, { point: "escalation", named: namedProfileId ?? null }));
       });
       return undefined;
     }

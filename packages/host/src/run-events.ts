@@ -34,6 +34,7 @@ export function planDigest(tasks: readonly TeamTaskPlan[]): string {
   const tuples = tasks.map(task => [
     task.id, task.title, task.instructions, task.agentProfileId ?? null, task.paths, task.dependsOn, task.kind ?? null, task.risk ?? null,
     ...(task.criterionRefs ? [[task.criterionRefs.objectiveVersion, task.criterionRefs.criteria]] : []),
+    ...(task.track ? [task.track] : []),
   ]);
   return createHash("sha256").update(JSON.stringify(tuples)).digest("hex");
 }

@@ -19,9 +19,9 @@ import {
   appliedOutcomeIds, computedPeriodEnd, decisionKey, insertDecision, markPeriodEnded, PAYLOAD_LIMIT_BYTES, readDecision,
   readProjectState, releaseStalePending, ROUTING_MODULE, shareWindow,
 } from "./routing-store.js";
-import { taskFeatures, type FeatureMap, type TaskFeatures } from "./task-features.js";
+import { taskFeatures, type CapabilityTrack, type FeatureMap, type TaskFeatures } from "./task-features.js";
 import type { Basis, CostsBasis, DecisionRow, ExploreGuards, ProviderHeadroom, RoutingKnobs, RoutingPayload } from "./routing-types.js";
-import type { TeamModelProfile, TeamRun, TeamTask } from "./team-types.js";
+import { profileSupportsTrack, type TeamModelProfile, type TeamRun, type TeamTask } from "./team-types.js";
 import type { Provider } from "./types.js";
 
 export const DECISION_BUDGET_MS = 250;
@@ -66,7 +66,7 @@ export type StartFrame = { features: TaskFeatures; screened: Screened[]; version
 
 export function frameOf(input: RouterStart, screened: Screened[]): StartFrame {
   const { task } = input;
-  const features = taskFeatures({ role: "implementer", paths: task.paths, kind: task.kind, risk: task.risk }, input.featureMap);
+  const features = taskFeatures({ role: "implementer", paths: task.paths, kind: task.kind, risk: task.risk, track: task.track }, input.featureMap);
   const versions = new Map<string, { profile: TeamModelProfile; version: string }>();
   for (const item of screened) {
     if (item.removed !== undefined && item.removed !== "limited") continue;
@@ -81,7 +81,7 @@ export function startFrame(input: RouterStart): StartFrame {
   const { run } = input;
   const { routing, lineup } = run;
   if (routing === undefined || lineup === undefined) throw new Error("A routed start needs a routing pin and a lineup.");
-  return frameOf(input, screen(lineup, routing.knobs, input.limited));
+  return frameOf(input, screen(lineup, routing.knobs, input.limited, input.task.track));
 }
 
 export type Evaluated = { row: DecisionRow; payload: RoutingPayload };
@@ -110,6 +110,7 @@ export function evaluateImplementer(db: EvidenceDb, input: RouterStart, frame: S
     projectRef: db.index("project", run.projectId),
     areaRef: db.index("area", features.area),
     kind: features.kind,
+    ...(features.track === undefined ? {} : { track: features.track }),
     featureVersion: features.featureVersion,
     featureMapRef: db.index("feature-map", features.featureMap),
     point: at.point,
@@ -192,6 +193,7 @@ export function evaluateImplementer(db: EvidenceDb, input: RouterStart, frame: S
     taskId: task.id,
     area: features.area,
     featureMap: features.featureMap,
+    ...(features.track === undefined ? {} : { track: features.track }),
     coordinatorProfileId: row.coordinatorProfileId,
     knobs,
     costs: { lightUsd: TIER_COSTS.light, strongUsd: TIER_COSTS.strong, rescueUsd: RESCUE_USD, basis: costsBasis },
@@ -210,9 +212,9 @@ export function evaluateStart(db: EvidenceDb, input: RouterStart, frame: StartFr
   return evaluateImplementer(db, input, frame, keys, now, auto, { point: "start", named: input.task.agentProfileId ?? null });
 }
 
-function profileNamed(run: TeamRun, profileId: string): TeamModelProfile {
-  const profile = run.lineup?.implementers.find(item => item.id === profileId);
-  if (profile === undefined) throw new Error("A routing decision names a profile outside the lineup.");
+function profileNamed(run: TeamRun, profileId: string, track?: CapabilityTrack | null): TeamModelProfile {
+  const profile = run.lineup?.implementers.find(item => item.id === profileId && profileSupportsTrack(item, track));
+  if (profile === undefined) throw new Error("A routing decision names an ineligible implementer profile.");
   return profile;
 }
 
@@ -234,7 +236,7 @@ export function decideAutoStart(store: EvidenceStore, input: RouterStart, now: (
       return evaluateStart(db, { ...input, evalPriorsReady }, frame, { taskKey, key }, at, true);
     });
     if (decided === undefined) return fallback("failed");
-    if ("existing" in decided) return { profile: profileNamed(run, decided.existing.chosenProfileId), by: "router" };
+    if ("existing" in decided) return { profile: profileNamed(run, decided.existing.chosenProfileId, task.track), by: "router" };
 
     const elapsed = clock() - started;
     if (elapsed > DECISION_BUDGET_MS) return fallback("budget");
@@ -280,7 +282,7 @@ export function decideAutoStart(store: EvidenceStore, input: RouterStart, now: (
     });
     if (holder.tooLarge) return fallback("tooLarge");
     if (!written) return fallback("write");
-    return { profile: profileNamed(run, (holder.stored ?? finalRow).chosenProfileId), by: "router" };
+    return { profile: profileNamed(run, (holder.stored ?? finalRow).chosenProfileId, task.track), by: "router" };
   } catch {
     return fallback("failed");
   }

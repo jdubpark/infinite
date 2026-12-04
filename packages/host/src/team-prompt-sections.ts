@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { modelName } from "./permission-families.js";
+import type { CapabilityTrack } from "./task-features.js";
 import { outputSchemas } from "./team-mcp-results.js";
 import { escalationPool, hostSelects, type TeamMember, type TeamModelProfile, type TeamRun } from "./team-types.js";
 import { TeamError } from "./team-workspace.js";
@@ -31,6 +33,35 @@ export const codexMemberToolInstructions = (entryTools: boolean) => {
 
 export const permissionRejectInstructions = "A rejected permission request is final for that request. Do not reach the same effect with another tool, command, or route.";
 export const readOnlyWorkspaceInstructions = "Read-only roles must leave every tracked and untracked repository file unchanged. Do not run commands, scripts, or options that auto-fix, format in place, generate tracked or untracked repository outputs, or write reports or temporary files inside the repository (for example, lint --fix or format --write). Inspect a script before running it and skip it if its behavior or outputs are unclear. Use an external scratch directory only when you already have permission to use it; if a needed check requires repository writes or no permitted scratch is available, report that check as unavailable. Read-only Git metadata operations, including fetches used for inspection, remain allowed; this file-output rule does not prohibit separately approved delivery Git operations.";
+
+const STEERING = {
+  "claude52-v1": "Take ownership of your assignment in this codebase. Follow its existing patterns and persist through recoverable failures within your scope. Verify the result and submit the required report with your evidence and any blockers.",
+  "codex62-v1": "Work as a colleague. Follow the objective and pinned constraints. Run the required verification gate before claiming completion. Report the result, observed evidence, and blockers.",
+  "gem4-v1": "Ground your work in the objective and supplied evidence. Halt and report missing data when a material decision or check depends on it. Prove relevant edge cases with observed evidence.",
+  "default-v1": "",
+};
+const VISUAL_STEERING = {
+  "track4-product-ui": "Exercise the changed flow in a real browser and capture a screenshot in an authorized location. Report any part you could not verify.",
+  "track6b-visual-qa": "Reproduce the visual scenario in a real browser and capture a screenshot in an authorized location to support your verdict. Report any part you could not verify.",
+};
+
+type SteeringProvider = Provider | "antigravity";
+
+export function steeringTemplateVersion(provider: SteeringProvider, model?: string): keyof typeof STEERING {
+  if (provider === "claude") return "claude52-v1";
+  if (provider === "codex") return "codex62-v1";
+  if (provider === "antigravity" || (provider === "opencode" && /^(?:antigravity-)?gemini(?:$|-)/.test(modelName(model) ?? ""))) return "gem4-v1";
+  return "default-v1";
+}
+
+export function steeringInstructions(provider: SteeringProvider, model?: string, track?: CapabilityTrack): string {
+  const version = steeringTemplateVersion(provider, model);
+  const text = STEERING[version];
+  if (version === "claude52-v1" && (track === "track4-product-ui" || track === "track6b-visual-qa")) {
+    return `${text} ${VISUAL_STEERING[track]}`;
+  }
+  return text;
+}
 
 export function contextAccessInstructions() {
   return `Full prompt evidence is stored at ${TEAM_CONTEXT_PATH}, relative to this repository root. The host creates it in Git metadata before launch, outside tracked and untracked project files; do not modify it. Inline task reports, brief, feedback, discovery, and check excerpts are bounded orientation only; they cannot replace requirements or establish a passing check. Reviewers and integrators MUST read the full applicable current and historical task records, brief, feedback, and check outputs there before deciding or repairing. Project managers MUST read full continuation task and review history there before replanning to avoid duplicate work, inspect prior structured blocker evidence before recovery, and read full discovery evidence before planning when discovery is present. Read the full objective, owner steering, and owner answers there before making scope decisions, even when their complete inline text is present.`;
@@ -74,9 +105,12 @@ export type PromptEscalation =
   | { mode: "host" }
   | { mode: "pool"; pool: TeamModelProfile[] };
 
+type SteeringSection = { kind: "steering"; track?: CapabilityTrack };
+
 export type TeamPromptSection =
   | { kind: "text"; text: string }
   | { kind: "profile" }
+  | SteeringSection
   | { kind: "escalation"; escalation?: PromptEscalation }
   | { kind: "codex" }
   | { kind: "context" }
@@ -93,17 +127,15 @@ export interface PromptRenderTarget {
   profile?: TeamModelProfile;
   role: TeamMember["role"];
   entryTools: boolean;
+  track?: CapabilityTrack;
 }
 
 export type PromptEscalationUpdate =
   | { spec: PromptEscalation | undefined; candidates?: readonly string[]; next?: string | undefined }
   | { candidates: readonly string[]; next: string | undefined; spec?: PromptEscalation | undefined };
 
-export interface PromptRetargetTarget {
-  provider: Provider;
+export interface PromptRetargetTarget extends PromptRenderTarget {
   profile: TeamModelProfile;
-  role: TeamMember["role"];
-  entryTools: boolean;
   escalation?: PromptEscalationUpdate;
 }
 
@@ -112,18 +144,18 @@ export function renderEscalation(spec: PromptEscalation | undefined): string | u
   return spec.mode === "host" ? HOST_ESCALATION : poolEscalationInstructions(spec.pool);
 }
 
-export function escalationSpec(run: Pick<TeamRun, "routing" | "routingRevokedAt" | "lineup">, ownProfileId?: string): PromptEscalation | undefined {
-  if (hostSelects(run, "escalation", ownProfileId)) return { mode: "host" };
-  const pool = escalationPool(run).filter(profile => profile.id !== ownProfileId);
+export function escalationSpec(run: Pick<TeamRun, "routing" | "routingRevokedAt" | "lineup">, ownProfileId?: string, track?: CapabilityTrack): PromptEscalation | undefined {
+  if (hostSelects(run, "escalation", ownProfileId, track)) return { mode: "host" };
+  const pool = escalationPool(run, track).filter(profile => profile.id !== ownProfileId);
   return pool.length ? { mode: "pool", pool: structuredClone(pool) } : undefined;
 }
 
-export function escalationInstructions(run: Pick<TeamRun, "routing" | "routingRevokedAt" | "lineup">, ownProfileId?: string): string | undefined {
-  return renderEscalation(escalationSpec(run, ownProfileId));
+export function escalationInstructions(run: Pick<TeamRun, "routing" | "routingRevokedAt" | "lineup">, ownProfileId?: string, track?: CapabilityTrack): string | undefined {
+  return renderEscalation(escalationSpec(run, ownProfileId, track));
 }
 
-export function escalationRetarget(run: Pick<TeamRun, "routing" | "routingRevokedAt" | "lineup">, fromProfileId?: string, toProfileId?: string): { candidates: string[]; next: string | undefined; spec: PromptEscalation | undefined } {
-  const fullPool = escalationPool(run);
+export function escalationRetarget(run: Pick<TeamRun, "routing" | "routingRevokedAt" | "lineup">, fromProfileId?: string, toProfileId?: string, track?: CapabilityTrack): { candidates: string[]; next: string | undefined; spec: PromptEscalation | undefined } {
+  const fullPool = escalationPool(run, track);
   const fromPool = fullPool.filter(profile => profile.id !== fromProfileId);
   const toPool = fullPool.filter(profile => profile.id !== toProfileId);
   const candidates = [HOST_ESCALATION];
@@ -132,7 +164,7 @@ export function escalationRetarget(run: Pick<TeamRun, "routing" | "routingRevoke
     const text = poolEscalationInstructions(pool);
     if (!candidates.includes(text)) candidates.push(text);
   }
-  const spec = escalationSpec(run, toProfileId);
+  const spec = escalationSpec(run, toProfileId, track);
   return { candidates, next: renderEscalation(spec), spec };
 }
 
@@ -141,6 +173,14 @@ function cloneSection(section: TeamPromptSection): TeamPromptSection {
     return { kind: "escalation", escalation: structuredClone(section.escalation) };
   }
   return { ...section };
+}
+
+function withSteeringSection(sections: TeamPromptSection[], { role, track }: PromptRenderTarget): TeamPromptSection[] {
+  if (role === "permission-coordinator" || sections.some(section => section.kind === "steering")) return sections;
+  const profile = sections.findIndex(section => section.kind === "profile");
+  const index = profile >= 0 ? profile + 1 : sections.findIndex(section => section.kind === "report");
+  if (index >= 0) sections.splice(index, 0, { kind: "steering", ...(track ? { track } : {}) });
+  return sections;
 }
 
 export function renderPromptSections(sections: readonly TeamPromptSection[], target: PromptRenderTarget): string {
@@ -153,6 +193,12 @@ export function renderPromptSections(sections: readonly TeamPromptSection[], tar
       case "profile":
         if (target.profile) paragraphs.push(profileInstructions(target.profile));
         break;
+      case "steering": {
+        if (target.role === "permission-coordinator") break;
+        const text = steeringInstructions(target.provider, target.profile?.model, section.track);
+        if (text) paragraphs.push(text);
+        break;
+      }
       case "escalation": {
         const text = renderEscalation(section.escalation);
         if (text) paragraphs.push(text);
@@ -178,7 +224,7 @@ export function renderPromptSections(sections: readonly TeamPromptSection[], tar
 }
 
 export function buildPrompt(sections: readonly TeamPromptSection[], target: PromptRenderTarget): { prompt: string; promptSections: TeamPromptSection[] } {
-  const promptSections = sections.map(cloneSection);
+  const promptSections = withSteeringSection(sections.map(cloneSection), target);
   return { prompt: renderPromptSections(promptSections, target), promptSections };
 }
 
@@ -191,7 +237,7 @@ function resolveEscalationSpec(update: PromptEscalationUpdate): { ok: true; spec
 
 export function retargetPromptSections(sections: readonly TeamPromptSection[], to: PromptRetargetTarget): { prompt: string; promptSections: TeamPromptSection[] } | undefined {
   if (!sections.some(section => section.kind === "profile") || !sections.some(section => section.kind === "report")) return undefined;
-  const nextSections = sections.map(cloneSection);
+  const nextSections = withSteeringSection(sections.map(cloneSection), to);
   if (to.escalation !== undefined) {
     const resolved = resolveEscalationSpec(to.escalation);
     if (!resolved.ok) return undefined;
@@ -384,23 +430,35 @@ export function refreshMemberPromptForLaunch(
   store: MemberPromptSectionStore | undefined,
   member: Pick<TeamMember, "memberId" | "prompt" | "provider" | "modelProfile" | "role" | "entryTools">,
   fallbackProvider: Provider,
+  track?: CapabilityTrack,
 ): boolean {
   const hadRawEntry = Boolean(store?.memberPromptSections?.[member.memberId]);
   const sections = getMemberPromptSections(store, member);
-  if (!sections) {
-    if (hadRawEntry) setMemberPromptSections(store, member.memberId, undefined);
-    assertPromptWithinLimit(member.prompt);
-    return hadRawEntry;
-  }
-  const rendered = renderPromptSections(sections, {
+  const target = {
     provider: member.provider ?? fallbackProvider,
     profile: member.modelProfile,
     role: member.role,
     entryTools: member.entryTools === true,
-  });
-  assertPromptWithinLimit(rendered);
-  if (rendered === member.prompt) return false;
-  setStoredMemberPrompt(store, member, { prompt: rendered, promptSections: sections });
+    track,
+  };
+  if (!sections) {
+    const profile = target.profile;
+    if (!hadRawEntry && store && profile && target.role !== "permission-coordinator" && steeringInstructions(target.provider, profile.model)) {
+      const upgraded = retargetLegacyPrompt(member.prompt, { ...target, profile });
+      if (upgraded?.promptSections) {
+        assertPromptWithinLimit(upgraded.prompt);
+        setStoredMemberPrompt(store, member, upgraded);
+        return true;
+      }
+    }
+    if (hadRawEntry) setMemberPromptSections(store, member.memberId, undefined);
+    assertPromptWithinLimit(member.prompt);
+    return hadRawEntry;
+  }
+  const refreshed = refreshBuiltPrompt({ prompt: member.prompt, promptSections: sections }, target);
+  assertPromptWithinLimit(refreshed.prompt);
+  if (refreshed.prompt === member.prompt) return false;
+  setStoredMemberPrompt(store, member, refreshed);
   return true;
 }
 
@@ -410,6 +468,15 @@ const REPORT_PARAGRAPHS = [reportingInstructions("claude"), reportingInstruction
 const ENTRY_PARAGRAPHS = [entryInstructions("claude"), entryInstructions("codex")];
 const CONTEXT_PARAGRAPH = contextAccessInstructions();
 const RULE_PARAGRAPHS = [codexMemberToolInstructions(false), codexMemberToolInstructions(true)];
+const STEERING_PARAGRAPHS = new Map<string, SteeringSection>([
+  [STEERING["claude52-v1"], { kind: "steering" }],
+  [STEERING["codex62-v1"], { kind: "steering" }],
+  [STEERING["gem4-v1"], { kind: "steering" }],
+  ...Object.entries(VISUAL_STEERING).map(([track, text]): [string, SteeringSection] => [
+    `${STEERING["claude52-v1"]} ${text}`,
+    { kind: "steering", track: track as keyof typeof VISUAL_STEERING },
+  ]),
+]);
 const LEGACY_CODEX_RULE_HASHES: ReadonlySet<string> = new Set([
   "77d618fea6ee839cec3d9641f560e0ce2749985fc0330a1463b38c75470833b5",
   "7595d799220ed280b9f93aacd694e6362570b107e7bb19ac814a8c431ae4ac10",
@@ -417,7 +484,7 @@ const LEGACY_CODEX_RULE_HASHES: ReadonlySet<string> = new Set([
   "6896da1485bc8ccbafa98bc08d6a3f27eaf54884f17acdb68c4e725ff0845bab",
 ]);
 
-type PromptParagraphKind = "report" | "entry" | "context" | "sandbox" | "rule" | "profile" | "readonly";
+type PromptParagraphKind = "report" | "entry" | "context" | "sandbox" | "rule" | "profile" | "readonly" | "steering";
 type PromptLayoutRole = TeamMember["role"];
 type PromptLayout = { report: number; entry?: number; context?: number; profile?: number };
 
@@ -441,6 +508,7 @@ function paragraphKind(text: string | undefined): PromptParagraphKind | undefine
   if (text === codexSandboxInstructions) return "sandbox";
   if (isRecognizedLegacyCodexRule(text)) return "rule";
   if (text === readOnlyWorkspaceInstructions) return "readonly";
+  if (STEERING_PARAGRAPHS.has(text)) return "steering";
   const profilePrefix = "Requested runtime profile: ";
   if (text.startsWith(profilePrefix) && text.endsWith(profileSuffix)) {
     try { JSON.parse(text.slice(profilePrefix.length, -profileSuffix.length)); return "profile"; }
@@ -453,14 +521,13 @@ function promptLayout(paragraphs: string[], role: PromptLayoutRole): PromptLayou
   const kinds = paragraphs.map(paragraphKind);
   const at = (index: number) => index >= 0 ? kinds[index] : undefined;
   const reports = kinds.flatMap((kind, index) => kind === "report" ? [index] : []);
-  if (role === "intent-checker") {
+  if (role === "intent-checker" || role === "evaluator") {
     const contexts = kinds.filter(kind => kind === "context").length;
     if (contexts > 1) return undefined;
     const blocks = reports.flatMap(report => {
-      const profile = at(report - 1) === "profile" ? report - 1
-        : contexts === 0 && at(report - 1) === "rule" && at(report - 2) === "sandbox" && at(report - 3) === "profile" ? report - 3
-          : -1;
-      if (profile < 0) return [];
+      const beforeReport = contexts === 0 && at(report - 1) === "rule" && at(report - 2) === "sandbox" ? report - 3 : report - 1;
+      const profile = at(beforeReport) === "steering" ? beforeReport - 1 : beforeReport;
+      if (at(profile) !== "profile") return [];
       const priorShape = at(profile - 1) === "readonly"
         || (at(profile - 1) === "sandbox" && at(profile - 2) === "readonly");
       return priorShape ? [{ report, profile }] : [];
@@ -580,6 +647,10 @@ function retargetLegacyPrompt(prompt: string, to: PromptRetargetTarget): BuiltPr
   if (!layout || layout.profile === undefined) return undefined;
 
   const codexAnchor = to.role !== "permission-coordinator" ? (layout.context ?? layout.report) : undefined;
+  const steeringIndex = layout.profile + 1;
+  const previousSteering = STEERING_PARAGRAPHS.get(paragraphs[steeringIndex] ?? "");
+  const track = to.track ?? previousSteering?.track;
+  const steering: SteeringSection | undefined = to.role === "permission-coordinator" ? undefined : { kind: "steering", ...(track ? { track } : {}) };
   let sections: TeamPromptSection[] | undefined;
   if (escalationUpgradeable) {
     let resolvedEscIndex = escalationIndex;
@@ -603,7 +674,10 @@ function retargetLegacyPrompt(prompt: string, to: PromptRetargetTarget): BuiltPr
         if (codexAnchor !== undefined && index === codexAnchor) built.push({ kind: "codex" });
         if (index === layout.profile) {
           built.push({ kind: "profile" });
+          if (steering) built.push({ ...steering });
           if (to.role === "implementer" && resolvedEscIndex === undefined) built.push({ kind: "escalation" });
+        } else if (steering && previousSteering && index === steeringIndex) {
+          continue;
         } else if (!escalationRemoved && resolvedEscIndex !== undefined && index === resolvedEscIndex) {
           built.push(resolvedEscSpec ? { kind: "escalation", escalation: resolvedEscSpec } : { kind: "escalation" });
         } else if (layout.context !== undefined && index === layout.context) {
@@ -621,8 +695,14 @@ function retargetLegacyPrompt(prompt: string, to: PromptRetargetTarget): BuiltPr
     }
   }
 
-  if (to.provider === "codex" && to.role !== "permission-coordinator") {
-    paragraphs.splice(codexAnchor!, 0, codexSandboxInstructions, codexMemberToolInstructions(to.entryTools));
+  const addCodex = to.provider === "codex" && codexAnchor !== undefined;
+  if (addCodex) {
+    paragraphs.splice(codexAnchor, 0, codexSandboxInstructions, codexMemberToolInstructions(to.entryTools));
+  }
+  if (steering) {
+    const text = steeringInstructions(to.provider, to.profile.model, steering.track);
+    const index = addCodex && codexAnchor < steeringIndex ? steeringIndex + 2 : steeringIndex;
+    paragraphs.splice(index, previousSteering ? 1 : 0, ...(text ? [text] : []));
   }
   const rendered = paragraphs.join("\n\n");
   if (sections && renderPromptSections(sections, to) === rendered) {
@@ -642,7 +722,8 @@ export function retargetBuiltPrompt(built: BuiltPrompt, to: PromptRetargetTarget
 
 export function refreshBuiltPrompt(built: BuiltPrompt, target: PromptRenderTarget): BuiltPrompt {
   if (built.promptSections) {
-    return { prompt: renderPromptSections(built.promptSections, target), promptSections: built.promptSections };
+    const promptSections = withSteeringSection([...built.promptSections], target);
+    return { prompt: renderPromptSections(promptSections, target), promptSections };
   }
   return { prompt: refreshReportingInstructions(built.prompt, target.provider, target.role) };
 }

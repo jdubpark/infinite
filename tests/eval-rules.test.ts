@@ -183,8 +183,10 @@ test("promotion follows the ledger's decision rule", () => {
   assert.deepEqual(promotion(promotionFacts({ base: "not-proven" }), row()), { kind: "reject", reason: "base-not-proven" });
 
   assert.deepEqual(promotion(promotionFacts(), row({ risk: "unknown" })), { kind: "reject", reason: "features-unknown" });
-  assert.deepEqual(promotion(promotionFacts(), row()), {
-    kind: "candidate",
-    features: { role: "implementer", area: "host", kind: "feature", risk: "normal", featureVersion: 1 },
-  });
+  for (const track of [undefined, "track3-spec-coding"] as const) {
+    assert.deepEqual(promotion(promotionFacts(), row({ track })), {
+      kind: "candidate",
+      features: { role: "implementer", area: "host", kind: "feature", risk: "normal", featureVersion: 1, ...(track ? { track } : {}) },
+    });
+  }
 });

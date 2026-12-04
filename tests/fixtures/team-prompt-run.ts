@@ -1,4 +1,7 @@
-import type { TeamModelProfile, TeamRun } from "../../packages/host/src/team-types.js";
+import assert from "node:assert/strict";
+import { steeringInstructions } from "../../packages/host/src/team-prompts.js";
+import type { TeamMember, TeamModelProfile, TeamRun } from "../../packages/host/src/team-types.js";
+import type { Provider } from "../../packages/host/src/types.js";
 
 export const ENTRY_PROVIDERS = ["claude", "codex", "opencode"] as const;
 export const ENTRY_PROFILE: TeamModelProfile = {
@@ -8,6 +11,17 @@ export const ENTRY_PROFILE: TeamModelProfile = {
   model: "fixture-model",
   effort: "high",
 };
+
+export function beforeFamilySteering(prompt: string, role: TeamMember["role"], provider: Provider, profile?: TeamModelProfile): string {
+  if (role === "permission-coordinator") return prompt;
+  const expected = steeringInstructions(provider, profile?.model);
+  if (!expected) return prompt;
+  const paragraphs = prompt.split("\n\n");
+  const index = profile ? 2 : 1;
+  assert.equal(paragraphs[index], expected, `${role} ${provider} steering slot`);
+  paragraphs.splice(index, 1);
+  return paragraphs.join("\n\n");
+}
 
 export function smallRun(extra: Partial<TeamRun> = {}): TeamRun {
   return {

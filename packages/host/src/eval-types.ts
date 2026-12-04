@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { EvalBudgetPeriod, EvalProvider } from "./eval-config.js";
+import type { CapabilityTrack } from "./task-features.js";
 import type { TeamBrief, TeamGoalContext, TeamModelProfile } from "./team-types.js";
 import type { RoutineStatus } from "./routine-types.js";
 import type { ProviderSpendUnmeasurableReason } from "./usage.js";
@@ -79,7 +80,7 @@ export type MaterialState = "pending" | "stored" | "partial" | "none";
 export type ApprovalState = "pending" | "read" | "unknown";
 export type BaseState = "pending" | "proven" | "not-proven" | "none";
 
-export type EvalFeatures = { role: "implementer"; area: string; kind: string | null; risk: "normal" | "elevated"; featureVersion: number };
+export type EvalFeatures = { role: "implementer"; area: string; kind: string | null; track?: CapabilityTrack; risk: "normal" | "elevated"; featureVersion: number };
 
 export type CapturedPayload = {
   projectId: string;

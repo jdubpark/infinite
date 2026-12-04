@@ -136,6 +136,6 @@ export function promotion(task: PromotionFacts, row: OutcomeRow | undefined): Pr
 
   return {
     kind: "candidate",
-    features: { role: "implementer", area: row.payload.area, kind: row.kind, risk, featureVersion: row.featureVersion },
+    features: { role: "implementer", area: row.payload.area, kind: row.kind, ...(row.track ? { track: row.track } : {}), risk, featureVersion: row.featureVersion },
   };
 }

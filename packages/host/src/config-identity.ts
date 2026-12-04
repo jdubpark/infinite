@@ -3,11 +3,11 @@ import { basename } from "node:path";
 import { canonicalJson } from "./evidence/crypto.js";
 import { intentCheckerPrompt } from "./intent-prompt.js";
 import { evaluatorPrompt } from "./verdict-prompt.js";
-import { judgePrompt } from "./judge-prompt.js";
+import { judgePromptSpec } from "./judge-prompt.js";
 import type { CriteriaRow } from "./verdict-types.js";
 import type { ObjectivePrompt } from "./objective-digest.js";
 import { profileIdentity } from "./run-events.js";
-import { entryCommand, reportCommand, teamPrompt } from "./team-prompts.js";
+import { entryCommand, renderPromptSections, reportCommand, steeringTemplateVersion, teamPrompt } from "./team-prompts.js";
 import { memberLaunchPrompt } from "./code-mode.js";
 import { teamCommand, teamGitArgs } from "./team-workspace.js";
 import type { RecordDigest, RegisterDigest, TeamCommand, TeamMember, TeamModelProfile, TeamRun, TeamScout, TeamTask } from "./team-types.js";
@@ -136,13 +136,25 @@ export function renderedPrompts(role: TeamMember["role"], provider: Provider, pr
   const command = reportCommand();
   if (role === "intent-checker") return [memberLaunchPrompt(intentCheckerPrompt(provider, profile), provider, codeMode).split(command).join("<report-command>")];
   if (role === "evaluator") return [memberLaunchPrompt(evaluatorPrompt(provider, profile), provider, codeMode).split(command).join("<report-command>")];
-  if (role === "judge") return [memberLaunchPrompt(judgePrompt(provider), provider, codeMode).split(command).join("<report-command>")];
+  if (role === "judge") {
+    const prompt = renderPromptSections(judgePromptSpec(provider).promptSections, { provider, profile, role, entryTools: false });
+    return [memberLaunchPrompt(prompt, provider, codeMode).split(command).join("<report-command>")];
+  }
   const entry = entryCommand();
-  return FIXTURES.map(({ run: plain, work }) => {
+  const render = (plain: TeamRun, work: TeamTask | TeamScout) => {
     const run = objectiveFixture(plain, objectiveDigest);
     return memberLaunchPrompt(teamPrompt(entryTools ? { ...run, blackboard: { tools: true } } : run, role, work, undefined, provider, profile, { checks: FIXTURE_CHECKS }, [], publishHeads), provider, codeMode)
       .split(command).join("<report-command>").split(entry).join("<entry-command>");
-  });
+  };
+  const fixtures = FIXTURES.map(({ run, work }) => render(run, work));
+  if (role !== "permission-coordinator" && steeringTemplateVersion(provider, profile?.model) === "claude52-v1") {
+    const { run } = FIXTURES[0]!;
+    fixtures.push(
+      render(run, { ...FIXTURE_TASK, track: "track4-product-ui" }),
+      render(run, { ...FIXTURE_TASK, track: "track6b-visual-qa" }),
+    );
+  }
+  return fixtures;
 }
 
 export function promptVersion(role: TeamMember["role"], provider: Provider, profile: TeamModelProfile | undefined, publishHeads: boolean, entryTools = false, objectiveDigest: ObjectivePrompt = false, codeMode = false): string {
@@ -155,8 +167,8 @@ export function promptVersion(role: TeamMember["role"], provider: Provider, prof
   return version;
 }
 
-export function judgePromptVersion(provider: Provider): string {
-  return promptVersion("judge", provider, undefined, false);
+export function judgePromptVersion(provider: Provider, profile?: TeamModelProfile): string {
+  return promptVersion("judge", provider, profile, false);
 }
 
 export function parseGuidanceTree(stdout: string): { path: string; object: string }[] {

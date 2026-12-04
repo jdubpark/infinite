@@ -209,7 +209,7 @@ export class TeamConsumer {
         member.status = "stopped"; this.host.save(stored); return;
       }
       const task = run.tasks.find(item => item.id === member.taskId && item.memberId === member.memberId);
-      const named = escalationPool(run).find(item => item.id === report.agentProfileId && item.id !== member.modelProfile?.id);
+      const named = escalationPool(run, task?.track).find(item => item.id === report.agentProfileId && item.id !== member.modelProfile?.id);
       const profile = !task || task.escalation || (report.agentProfileId !== undefined && !named) || !run.routing || !this.host.router ? named
         : this.host.router.routeEscalation({ ...this.host.routerInput(run), run, task, ownProfileId: member.modelProfile?.id, namedProfileId: named?.id }) ?? named;
       if (!task || task.escalation || !profile || profile.id === member.modelProfile?.id)
@@ -272,7 +272,7 @@ export class TeamConsumer {
           profileId: task.agentProfileId,
           ...(task.criterionRefs && { criterionRefs: task.criterionRefs }),
           ...pathField(task.paths),
-          features: taskFeatures({ role: "implementer", paths: task.paths, kind: task.kind, risk: task.risk }, map),
+          features: taskFeatures({ role: "implementer", paths: task.paths, kind: task.kind, risk: task.risk, track: task.track }, map),
         }));
       }, member); return;
     }

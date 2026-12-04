@@ -62,7 +62,7 @@ export function backfillRun(run: TeamRun, context: BackfillContext): { rows: Out
     const features = member.role === "scout"
       ? taskFeatures({ role: "scout", paths: [] }, context.map)
       : task
-        ? taskFeatures({ role: "implementer", paths: task.paths, kind: task.kind, risk: task.risk }, context.map)
+        ? taskFeatures({ role: "implementer", paths: task.paths, kind: task.kind, risk: task.risk, track: task.track }, context.map)
         : undefined;
     const sentinel = features === undefined;
     const area = features?.area ?? UNKNOWN;
@@ -119,6 +119,7 @@ export function backfillRun(run: TeamRun, context: BackfillContext): { rows: Out
       configId: null,
       experimentRef: null,
       kind: features?.kind ?? null,
+      ...(features?.track === undefined ? {} : { track: features.track }),
       risk: features?.risk ?? "unknown",
       featureVersion: features?.featureVersion ?? 0,
       disposition,

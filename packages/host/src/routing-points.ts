@@ -11,9 +11,9 @@ import { CHOSEN_WEIGHT, MAX_AGE_DAYS, observedCost, type RoutingTarget } from ".
 import { decisionSeed } from "./routing-sample.js";
 import { escalationFallback, scoutFallback } from "./routing-rules.js";
 import { decisionKey, insertDecision, PAYLOAD_LIMIT_BYTES, readDecision, ROUTING_MODULE } from "./routing-store.js";
-import { taskFeatures, type FeatureMap } from "./task-features.js";
+import { taskFeatures, type CapabilityTrack, type FeatureMap } from "./task-features.js";
 import type { CostBasis, CostsBasis, DecisionRow, RoutingPayload } from "./routing-types.js";
-import type { TeamModelProfile, TeamRun, TeamScout } from "./team-types.js";
+import { profileSupportsTrack, type TeamModelProfile, type TeamRun, type TeamScout } from "./team-types.js";
 import type { Provider } from "./types.js";
 
 const DAY_MS = 86_400_000;
@@ -104,9 +104,9 @@ export function evaluateScout(db: EvidenceDb, input: RouterScout, keys: { taskKe
   return { row, payload };
 }
 
-function poolNamed(pool: readonly TeamModelProfile[] | undefined, profileId: string): TeamModelProfile {
-  const profile = pool?.find(item => item.id === profileId);
-  if (profile === undefined) throw new Error("A routing decision names a profile outside its pool.");
+function poolNamed(pool: readonly TeamModelProfile[] | undefined, profileId: string, track?: CapabilityTrack | null): TeamModelProfile {
+  const profile = pool?.find(item => item.id === profileId && profileSupportsTrack(item, track));
+  if (profile === undefined) throw new Error("A routing decision names an ineligible profile.");
   return profile;
 }
 
@@ -125,13 +125,13 @@ function settle(store: EvidenceStore, row: DecisionRow, payload: RoutingPayload,
 export function decideAutoEscalation(store: EvidenceStore, input: RouterEscalation, now: () => string, clock: () => number): AutoDecision | undefined {
   const { run, task, ownProfileId, namedProfileId } = input;
   const { lineup, routing } = run;
-  const fallbackProfile = escalationFallback(run, ownProfileId, namedProfileId);
+  const fallbackProfile = escalationFallback(run, ownProfileId, namedProfileId, task.track);
   if (fallbackProfile === undefined || lineup === undefined || routing === undefined) return undefined;
   const fallback = (reason: AutoFailure): AutoDecision => ({ profile: fallbackProfile, by: "fallback", reason });
   try {
     const modules = store.status().modules;
     if (REQUIRED_MODULES.some(name => modules[name] !== "ready")) return fallback("unavailable");
-    const frame = frameOf(input, screenEscalations(lineup, routing.knobs, input.limited, ownProfileId));
+    const frame = frameOf(input, screenEscalations(lineup, routing.knobs, input.limited, ownProfileId, task.track));
     const at = now();
     const started = clock();
     const decided = store.read(db => {
@@ -142,10 +142,10 @@ export function decideAutoEscalation(store: EvidenceStore, input: RouterEscalati
       return evaluateImplementer(db, input, frame, { taskKey, key }, at, true, { point: "escalation", named: namedProfileId ?? null });
     });
     if (decided === undefined) return fallback("failed");
-    if ("existing" in decided) return { profile: poolNamed(lineup.escalations, decided.existing.chosenProfileId), by: "router" };
+    if ("existing" in decided) return { profile: poolNamed(lineup.escalations, decided.existing.chosenProfileId, task.track), by: "router" };
     const stored = settle(store, decided.row, decided.payload, clock() - started);
     if (typeof stored === "string") return fallback(stored);
-    return { profile: poolNamed(lineup.escalations, stored.chosenProfileId), by: "router" };
+    return { profile: poolNamed(lineup.escalations, stored.chosenProfileId, task.track), by: "router" };
   } catch {
     return fallback("failed");
   }

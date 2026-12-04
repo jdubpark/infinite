@@ -18,7 +18,7 @@ const autoPin = (over: Partial<RoutingKnobs> = {}): TeamRunRouting => ({
 const shadowPin = (requested: "shadow" | "auto" = "shadow"): TeamRunRouting => ({
   mode: "shadow", requested, source: "saved", knobs: knobs(), defaults: [], algorithmVersion: 1, rewardVersion: 1, digest: "shadow-digest",
 });
-const refuses = (run: TeamRun, tasks: { agentProfileId?: string }[], use: "plan" | "scouts", message: string) =>
+const refuses = (run: TeamRun, tasks: Parameters<typeof assertTaskProfiles>[1], use: "plan" | "scouts", message: string) =>
   assert.throws(() => assertTaskProfiles(run, tasks, use), (error: unknown) => error instanceof TeamError && error.status === 409
     && error.code === "invalid-agent-profile" && error.message === message);
 const contributor = (id: string, model: string): TeamModelProfile => ({ id, label: id, provider: "opencode", model: `contrib/${model}`, variant: "high", tier: "light", dataUse: "contributor" });
@@ -50,6 +50,17 @@ test("off and shadow plan checks refuse as main does", () => {
   }
 });
 
+test("a manual plan requires a track-compatible profile while auto can replace the suggestion", () => {
+  const restricted = { ...codex("restricted", "gpt-restricted"), tracks: ["track4-product-ui"] } satisfies TeamModelProfile;
+  const lineup = { ...mixedLineup, implementers: [restricted, mixedLineup.implementers[1]!] };
+  const task = { agentProfileId: restricted.id, track: "track3-spec-coding" } as const;
+  const off = runWith({ lineup });
+  const shadow = runWith({ lineup, routing: shadowPin() });
+  for (const run of [off, shadow]) refuses(run, [task], "plan", PROFILE_MESSAGES.track);
+  assert.doesNotThrow(() => assertTaskProfiles(runWith({ lineup, routing: autoPin() }), [task], "plan"));
+  assert.doesNotThrow(() => assertTaskProfiles(runWith({ lineup, replay: { purpose: "duel" } }), [task], "plan"));
+});
+
 test("auto plans may omit profiles, and scouts and escalations pass rule 1", () => {
   const strong: TeamModelProfile = codex("strong-esc", "gpt-6-astra");
   const lineup: TeamLineup = { ...mixedLineup, escalations: [contributor("contrib-esc", "esc"), strong] };
@@ -71,7 +82,7 @@ test("auto plans may omit profiles, and scouts and escalations pass rule 1", () 
 
 test("auto fallbacks skip a target that fails a fixed rule; off and shadow keep main's chain", () => {
   const a = { id: "a-claude", label: "A", provider: "claude", model: "claude-x", effort: "high", tier: "light", limitFallback: "c-contrib" } as TeamModelProfile;
-  const c = { ...contributor("c-contrib", "c"), limitFallback: "d-codex" } as TeamModelProfile;
+  const c = { ...contributor("c-contrib", "c"), limitFallback: "d-codex", tracks: ["track4-product-ui"] } satisfies TeamModelProfile;
   const d = codex("d-codex", "gpt-x");
   const lineup: TeamLineup = { ...mixedLineup, reviewer: { ...mixedLineup.reviewer, model: "claude-reviewer" }, implementers: [a, c], fallbacks: [d] };
   const limited = new Set<Provider>(["claude"]);
@@ -93,6 +104,8 @@ test("auto fallbacks skip a target that fails a fixed rule; off and shadow keep 
   assert.equal(fallbackRule(shadowRun, "implementer"), undefined);
   assert.equal(fallbackRule(shadowRun, "scout"), undefined);
   assert.equal(resolveLimitFallback(lineup, "a-claude", limited, fallbackRule(offRun, "implementer"))?.id, "c-contrib");
+  assert.equal(resolveLimitFallback(lineup, "a-claude", limited, fallbackRule(offRun, "implementer", "track3-spec-coding"))?.id, "d-codex");
+  assert.equal(resolveLimitFallback(lineup, "a-claude", limited, fallbackRule(shadowRun, "implementer", "track4-product-ui"))?.id, "c-contrib");
   assert.equal(fallbackRule(auto, "scout")!(d), true);
   assert.equal(fallbackRule(auto, "implementer")!(c), false);
 });

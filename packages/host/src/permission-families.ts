@@ -10,7 +10,7 @@ const MODEL_FAMILIES: ReadonlyArray<readonly [family: string, pattern: RegExp]> 
   ["deepseek", /^deepseek\b/i],
   ["muse", /^muse\b/i],
   ["grok", /^(?:grok|xai)\b/i],
-  ["gemini", /^(?:gemini|gemma)\b/i],
+  ["gemini", /^(?:(?:antigravity-)?gemini|gemma)\b/i],
   ["qwen", /^(?:qwen|qwq)\b/i],
   ["llama", /^llama\b/i],
   ["mistral", /^(?:mistral|codestral|devstral|magistral|ministral|pixtral)\b/i],

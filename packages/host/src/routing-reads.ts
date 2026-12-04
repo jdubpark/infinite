@@ -12,13 +12,13 @@ import { choose, expectedCost, RESCUE_USD, screen, TIER_COSTS, type Screened, ty
 import { overlayLimitedHeadrooms, readProviderHeadrooms, type ProviderHeadroomCache } from "./routing-headroom.js";
 import { effectiveRouting, type TeamRouting } from "./routing-policy.js";
 import {
-  betaMean, betaSd, CHOSEN_WEIGHT, MAX_AGE_DAYS, observedCost, posterior, type CurrentConfig, type RoutingTarget,
+  betaMean, betaSd, CHOSEN_WEIGHT, MAX_AGE_DAYS, observedCost, posterior, type RoutingTarget,
 } from "./routing-posterior.js";
 import {
   appliedOutcomeIds, computedPeriodEnd, projectCells, projectDecisions, readProjectState, ROUTING_MODULE, shadowProgress, shareWindow, taskDecisions,
 } from "./routing-store.js";
 import type {
-  CostsBasis, DecisionRow, ExplainedDecision, Identity, ProfilePosterior, ProviderHeadroom, RoutingEvidenceRow, RoutingExplain, RoutingKnobs, RoutingMode, RoutingStatus, StatusCell,
+  CostsBasis, DecisionRow, ExplainedDecision, Identity, ProviderHeadroom, RoutingEvidenceRow, RoutingExplain, RoutingKnobs, RoutingMode, RoutingStatus, StatusCell,
   StatusProfile,
 } from "./routing-types.js";
 import type { TeamLineup, TeamModelProfile } from "./team-types.js";
@@ -63,27 +63,20 @@ function identityOf(profile: TeamModelProfile): Identity {
   return { provider: identity.provider, model: identity.model ?? profile.model, effort: identity.effort ?? null };
 }
 
-type Evidence = { representative: Map<string, TeamModelProfile>; rows: Map<string, RoutingEvidenceRow[]>; current: Map<string, CurrentConfig>;
-  applied: Map<string, Set<string>> };
+type Evidence = Map<string, { rows: RoutingEvidenceRow[]; epoch: number; applied: Set<string> }>;
 
-function readEvidence(db: EvidenceDb, screened: readonly Screened[], publishHeads: boolean, entryTools: boolean, objectiveDigest: ObjectivePrompt, codeMode: boolean, now: string): Evidence {
+function readEvidence(db: EvidenceDb, screened: readonly Screened[], now: string): Evidence {
   const since = daysBefore(now, MAX_AGE_DAYS);
-  const representative = new Map<string, TeamModelProfile>();
-  for (const item of [...screened.filter(item => item.removed === undefined), ...screened.filter(item => item.removed !== undefined)]) {
-    if (!representative.has(item.identity)) representative.set(item.identity, item.profile);
-  }
-  const rows = new Map<string, RoutingEvidenceRow[]>();
-  const current = new Map<string, CurrentConfig>();
-  const applied = new Map<string, Set<string>>();
-  for (const [identity, profile] of representative) {
-    current.set(identity, {
+  const evidence: Evidence = new Map();
+  for (const { identity, profile } of screened) {
+    if (evidence.has(identity)) continue;
+    evidence.set(identity, {
+      rows: selectRoutingEvidence(db, identityOf(profile), "start", since),
       epoch: epochAt(db, identity, now),
-      promptVersion: promptVersion("implementer", profile.provider, profile, publishHeads, entryTools, objectiveDigest, codeMode),
+      applied: appliedOutcomeIds(db, identity, since),
     });
-    rows.set(identity, selectRoutingEvidence(db, identityOf(profile), "start", since));
-    applied.set(identity, appliedOutcomeIds(db, identity, since));
   }
-  return { representative, rows, current, applied };
+  return evidence;
 }
 
 function scoreAt(
@@ -91,23 +84,24 @@ function scoreAt(
   evidence: Evidence,
   target: RoutingTarget,
   knobs: RoutingKnobs,
-  now: string,
+  input: RoutingStatusInput,
   headrooms: ReadonlyMap<Provider, ProviderHeadroom>,
 ): StatusProfile[] {
-  const posteriors = new Map<string, ProfilePosterior>();
+  const { now, publishHeads, entryTools, objectiveDigest, codeMode } = input;
   const scored = new Map<string, Scored>();
-  for (const [identity, profile] of evidence.representative) {
-    const rows = evidence.rows.get(identity) ?? [];
-    const current = evidence.current.get(identity)!;
-    const found = posterior(rows, target, current, now, CHOSEN_WEIGHT, evidence.applied.get(identity));
-    const cost = expectedCost(profile, observedCost(rows, target, current.epoch, now).listUsd);
-    posteriors.set(identity, found);
+  const ordered = [...screened.filter(item => item.removed === undefined), ...screened.filter(item => item.removed !== undefined)];
+  for (const { identity, profile } of ordered) {
+    if (scored.has(identity)) continue;
+    const { rows, epoch, applied } = evidence.get(identity)!;
+    const version = promptVersion("implementer", profile.provider, profile, publishHeads, entryTools, objectiveDigest, codeMode);
+    const found = posterior(rows, target, { epoch, promptVersion: version }, now, CHOSEN_WEIGHT, applied);
+    const cost = expectedCost(profile, observedCost(rows, target, epoch, now).listUsd);
     scored.set(identity, { profile, identity, posterior: found, costUsd: cost.costUsd, costBasis: cost.basis, headroom: headrooms.get(profile.provider) });
   }
   const choice = choose(screened, scored, knobs, STATUS_RISK, "status");
   return screened.map(item => {
-    const found = posteriors.get(item.identity)!;
     const entry = scored.get(item.identity)!;
+    const found = entry.posterior;
     const theta = found.theta, mean = betaMean(theta), sd = betaSd(theta);
     const earlier = found.reward.reduce((sum, level) => {
       const raw = level.earlier.success + level.earlier.failure;
@@ -115,7 +109,7 @@ function scoreAt(
     }, { rows: 0, mass: 0, appliedMass: 0 });
     return {
       profileId: item.profile.id,
-      ...(item.removed === "contributor" || item.removed === "reviewer-model" ? { removed: item.removed } : {}),
+      ...(item.removed === undefined || item.removed === "limited" ? {} : { removed: item.removed }),
       rows: found.rows,
       earlier: { rows: earlier.rows, mass: round3(earlier.mass), appliedMass: round3(earlier.appliedMass) },
       mean: round3(mean),
@@ -133,7 +127,8 @@ export function routingStatus(store: EvidenceStore, input: RoutingStatusInput): 
   requireReady(store, REQUIRED_MODULES);
   const effective = effectiveRouting(input.saved, input.autonomy);
   const knobs = effective.mode === "shadow" ? effective.knobs : null;
-  const screened = input.lineup && knobs ? screen(input.lineup, knobs, new Set()) : [];
+  const noLimits = new Set<Provider>();
+  const screened = input.lineup && knobs ? screen(input.lineup, knobs, noLimits) : [];
   const eligible = screened.some(item => item.removed === undefined);
   const reason: RoutingStatus["covers"]["reason"] = effective.mode === "off" ? "off"
     : !input.lineup ? "no-lineup"
@@ -169,7 +164,7 @@ export function routingStatus(store: EvidenceStore, input: RoutingStatusInput): 
     let cells: { cell: StatusCell; profiles: StatusProfile[] }[] = [];
     let cellsCapped = false, unreadableCells = 0;
     if (knobs && reason === null && input.lineup) {
-      const evidence = readEvidence(db, screened, input.publishHeads, input.entryTools, input.objectiveDigest, input.codeMode, input.now);
+      const evidence = readEvidence(db, screened, input.now);
       const projectRef = db.index("project", input.projectId);
       const found = projectCells(db, input.projectId, since, STATUS_CELL_LIMIT);
       cellsCapped = found.capped;
@@ -178,19 +173,21 @@ export function routingStatus(store: EvidenceStore, input: RoutingStatusInput): 
           unreadableCells++;
           continue;
         }
+        const track = cell.payload.track == null ? {} : { track: cell.payload.track };
         const target: RoutingTarget = {
           projectRef, areaRef: cell.areaRef ?? "", kind: cell.kind, featureVersion: cell.featureVersion,
-          featureMapRef: cell.featureMapRef, point: "start",
+          featureMapRef: cell.featureMapRef, point: "start", ...track,
         };
+        const candidates = cell.payload.track == null ? screened : screen(input.lineup, knobs, noLimits, cell.payload.track);
         cells.push({
-          cell: { scope: "cell", area: cell.payload.area, taskKind: cell.kind, featureVersion: cell.featureVersion, featureMap: cell.payload.featureMap },
-          profiles: scoreAt(screened, evidence, target, knobs, input.now, headrooms),
+          cell: { scope: "cell", area: cell.payload.area, taskKind: cell.kind, featureVersion: cell.featureVersion, featureMap: cell.payload.featureMap, ...track },
+          profiles: scoreAt(candidates, evidence, target, knobs, input, headrooms),
         });
       }
       const newTask: RoutingTarget = {
         projectRef, areaRef: db.index("area", NEW_TASK_AREA), kind: null, featureVersion: 0, featureMapRef: "", point: "start",
       };
-      cells.push({ cell: { scope: "new-task" }, profiles: scoreAt(screened, evidence, newTask, knobs, input.now, headrooms) });
+      cells.push({ cell: { scope: "new-task" }, profiles: scoreAt(screened, evidence, newTask, knobs, input, headrooms) });
     }
     const bases = cells.flatMap(entry => entry.profiles.filter(profile => profile.removed === undefined).map(profile => profile.costBasis ?? "tier-default"));
     const observedBases = bases.filter(basis => basis === "observed").length;

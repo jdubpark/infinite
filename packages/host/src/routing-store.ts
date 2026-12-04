@@ -3,6 +3,7 @@ import type { EvidenceStore } from "./evidence/store.js";
 import type { EvidenceDb, EvidenceModule, EvidenceTx } from "./evidence/types.js";
 import type { EventOutbox, EventProjector } from "./evidence/outbox.js";
 import type { DecisionRow, ProjectRoutingState, RoutingPayload, RoutingPoint } from "./routing-types.js";
+import type { CapabilityTrack } from "./task-features.js";
 
 export const ROUTING_MODULE = "routing";
 export const ROUTING_RETENTION_DAYS = 180, TASK_DECISION_LIMIT = 20, PROJECT_DECISION_LIMIT = 500, PAYLOAD_LIMIT_BYTES = 32 * 1024;
@@ -33,7 +34,7 @@ const SCHEMA_V2 = [
 const COLUMNS = ["key", "run_id", "revision", "task_key", "point", "ordinal", "project_ref", "role", "area_ref", "kind", "risk",
   "feature_version", "feature_map_ref", "mode", "algorithm_version", "reward_version", "policy_digest", "seed", "basis",
   "chosen_profile_id", "chosen_identity", "greedy_profile_id", "coordinator_profile_id", "explore", "state", "member_id",
-  "decided_at", "encrypted_payload"] as const;
+  "decided_at", "encrypted_payload", "track"] as const;
 const INSERT = `INSERT INTO ${TABLE} (${COLUMNS.join(", ")}) VALUES (${COLUMNS.map(() => "?").join(", ")}) ON CONFLICT(key) DO NOTHING`;
 
 const PLAIN = "key, run_id, revision, task_key, point, ordinal, project_ref, role, area_ref, kind, risk, feature_version, "
@@ -48,6 +49,7 @@ type DecisionSql = {
   coordinator_profile_id: string | null; explore: number; state: DecisionRow["state"]; member_id: string | null; decided_at: string;
 };
 type SealedSql = DecisionSql & { encrypted_payload: string };
+type ProjectDecisionSql = SealedSql & { track: CapabilityTrack | null };
 
 function toDecision(row: DecisionSql): DecisionRow {
   return {
@@ -72,11 +74,12 @@ function openPayload(db: EvidenceDb, row: SealedSql): RoutingPayload | null {
 export function routingModule(): EvidenceModule {
   return {
     name: ROUTING_MODULE,
-    version: 2,
+    version: 3,
     readVersion: 1,
     migrate(tx, from) {
       if (from === 0) for (const statement of SCHEMA) tx.exec(statement);
       if (from < 2) for (const statement of SCHEMA_V2) tx.exec(statement);
+      if (from < 3) tx.exec("ALTER TABLE routing_decisions ADD COLUMN track TEXT");
     },
     counts(db) {
       return {
@@ -106,7 +109,7 @@ export function insertDecision(tx: EvidenceTx, row: DecisionRow, payload: Routin
     row.key, row.runId, row.revision, row.taskKey, row.point, row.ordinal, row.projectRef, row.role, row.areaRef, row.kind,
     row.risk, row.featureVersion, row.featureMapRef, row.mode, row.algorithmVersion, row.rewardVersion, row.policyDigest,
     row.seed, row.basis, row.chosenProfileId, row.chosenIdentity, row.greedyProfileId, row.coordinatorProfileId,
-    row.explore ? 1 : 0, row.state, row.memberId, row.decidedAt, sealed,
+    row.explore ? 1 : 0, row.state, row.memberId, row.decidedAt, sealed, payload.track ?? null,
   );
   return result.changes === 1;
 }
@@ -124,10 +127,10 @@ export function taskDecisions(db: EvidenceDb, runId: string, taskId: string): { 
   };
 }
 
-function projectRows(db: EvidenceDb, projectId: string, since: string): { rows: SealedSql[]; capped: boolean } {
+function projectRows(db: EvidenceDb, projectId: string, since: string): { rows: ProjectDecisionSql[]; capped: boolean } {
   const projectRef = db.index("project", projectId);
-  const found = db.all<SealedSql>(
-    `SELECT ${PLAIN}, encrypted_payload FROM ${TABLE} WHERE project_ref=? AND point='start' AND decided_at>=? `
+  const found = db.all<ProjectDecisionSql>(
+    `SELECT ${PLAIN}, encrypted_payload, track FROM ${TABLE} WHERE project_ref=? AND point='start' AND decided_at>=? `
     + "ORDER BY decided_at DESC, key DESC LIMIT ?",
     projectRef, since, PROJECT_DECISION_LIMIT + 1,
   );
@@ -148,7 +151,7 @@ export function projectCells(db: EvidenceDb, projectId: string, since: string, l
   const cells: { areaRef: string | null; kind: string | null; featureVersion: number; featureMapRef: string; payload: RoutingPayload | null }[] = [];
   let capped = rowsCapped;
   for (const row of rows) {
-    const cell = JSON.stringify([row.area_ref, row.kind, row.feature_version, row.feature_map_ref]);
+    const cell = JSON.stringify([row.area_ref, row.kind, row.feature_version, row.feature_map_ref, row.track]);
     if (seen.has(cell)) continue;
     if (cells.length === limit) {
       capped = true;

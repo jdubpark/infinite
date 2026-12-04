@@ -4,7 +4,8 @@ import { limitPressure } from "./routing-headroom.js";
 import { betaMean, betaSd } from "./routing-posterior.js";
 import { betaSample, candidateSeed } from "./routing-sample.js";
 import type { Basis, CandidateRecord, CostBasis, ProfilePosterior, ProviderHeadroom, RoutingKnobs, RoutingPoint, RuleRemoval } from "./routing-types.js";
-import { fixedRuleFailure, type TeamLineup, type TeamModelProfile } from "./team-types.js";
+import type { CapabilityTrack } from "./task-features.js";
+import { fixedRuleFailure, profileSupportsTrack, type TeamLineup, type TeamModelProfile } from "./team-types.js";
 import type { Provider } from "./types.js";
 
 export const TIER_COSTS = { light: 0.40, strong: 2.20 } as const;
@@ -28,9 +29,10 @@ function identityOf(profile: TeamModelProfile): string {
 }
 
 export function screenProfiles(profiles: readonly TeamModelProfile[], lineup: Pick<TeamLineup, "reviewer">, knobs: RoutingKnobs,
-  limited: ReadonlySet<Provider>): Screened[] {
+  limited: ReadonlySet<Provider>, track?: CapabilityTrack | null): Screened[] {
   return profiles.map(profile => {
     const identity = identityOf(profile);
+    if (!profileSupportsTrack(profile, track)) return { profile, identity, removed: "track-mismatch" };
     const fixed = fixedRuleFailure(lineup, knobs, profile);
     if (fixed) return { profile, identity, removed: fixed };
     if (limited.has(profile.provider)) return { profile, identity, removed: "limited" };
@@ -38,12 +40,13 @@ export function screenProfiles(profiles: readonly TeamModelProfile[], lineup: Pi
   });
 }
 
-export function screen(lineup: TeamLineup, knobs: RoutingKnobs, limited: ReadonlySet<Provider>): Screened[] {
-  return screenProfiles(lineup.implementers, lineup, knobs, limited);
+export function screen(lineup: TeamLineup, knobs: RoutingKnobs, limited: ReadonlySet<Provider>, track?: CapabilityTrack | null): Screened[] {
+  return screenProfiles(lineup.implementers, lineup, knobs, limited, track);
 }
 
-export function screenEscalations(lineup: TeamLineup, knobs: RoutingKnobs, limited: ReadonlySet<Provider>, ownProfileId: string | undefined): Screened[] {
-  return screenProfiles((lineup.escalations ?? []).filter(profile => profile.id !== ownProfileId), lineup, knobs, limited);
+export function screenEscalations(lineup: TeamLineup, knobs: RoutingKnobs, limited: ReadonlySet<Provider>, ownProfileId: string | undefined,
+  track?: CapabilityTrack | null): Screened[] {
+  return screenProfiles((lineup.escalations ?? []).filter(profile => profile.id !== ownProfileId), lineup, knobs, limited, track);
 }
 
 export function screenScouts(lineup: TeamLineup, knobs: RoutingKnobs, limited: ReadonlySet<Provider>): Screened[] {

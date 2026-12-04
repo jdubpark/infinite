@@ -94,16 +94,25 @@ function withoutUpdatedAt(stored: DeliveryStored) {
 }
 
 test("owner-authorized delivery waits for exact-head checks and review, survives API restart, and records one merge claim", { timeout: 90000 }, async () => {
-  const f = await fixture("delivery-hold", independentDeliveryLineup);
+  const independent = { id: "gemini-reviewer", label: "Gemini reviewer", provider: "opencode", model: "google/antigravity-gemini-4-neon", tier: "strong" } as const;
+  const planner = { ...limitLineup.coordinator, id: "pool-planner" };
+  const f = await fixture("delivery-hold", {
+    ...limitLineup,
+    coordinators: [planner],
+    reviewers: [limitLineup.reviewer, { id: "claude-reviewer", label: "Claude reviewer", provider: "claude", model: "opus", effort: "high", tier: "strong" }, independent],
+  });
   try {
     const created = await f.host.fetchApi("/teams", "owner", f.create());
     assert.equal(created.status, 200, JSON.stringify(created.body));
     const delivering = await waitFor(() => f.get(created.body.id), run => run.status === "delivering" && existsSync(join(f.receipts, "delivery-started.json")), 40000);
     assert.equal(delivering.review?.verdict, "approved");
+    assert.equal(delivering.members.find(member => member.role === "project-manager")?.modelProfile?.id, planner.id);
+    assert.equal(delivering.members.find(member => member.role === "reviewer")?.modelProfile?.id, independent.id);
     assert.ok(delivering.checks.length && delivering.checks.every(check => check.status === "passed"));
     const actor = delivering.members.find(member => member.role === "delivery")!;
     assert.equal(actor.baseCommit, delivering.headCommit);
     assert.equal(actor.modelProfile?.tier, "strong");
+    assert.equal(actor.modelProfile?.id, limitLineup.coordinator.id);
     assert.notEqual(actor.memberId, delivering.members.find(member => member.role === "reviewer")?.memberId);
     await f.host.stopApi(); await f.host.start();
     assert.equal((await f.get(delivering.id)).status, "delivering");

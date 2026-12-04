@@ -88,6 +88,31 @@ const effortOf = (profile: TeamModelProfile) => ("effort" in profile ? profile.e
 const identityOf = (profile: TeamModelProfile) => profileIdentityKey({ provider: profile.provider, model: profile.model, effort: effortOf(profile) });
 const versionOf = (profile: TeamModelProfile) => promptVersion("implementer", profile.provider, profile, false, false);
 
+test("an incompatible profile cannot return through an all-limited or revoked routing fallback", () => withStore(store => {
+  const track = "track3-spec-coding";
+  const unsupported: TeamModelProfile = { ...mixedLineup.implementers[0]!, tracks: ["track4-product-ui"] };
+  const wildcard = mixedLineup.implementers[1]!;
+  const lineup = { ...mixedLineup, implementers: [unsupported, wildcard] };
+  const routing = pinRouting({ mode: "auto", allowContributor: true }, "supervised", lineup, ENDED)!;
+  const run = runOf(lineup, routing);
+  const limited = new Set([unsupported.provider, wildcard.provider]);
+  const rec = recorder(store, [], () => 0);
+  const task = taskOf("limited", { track, agentProfileId: unsupported.id });
+  assert.equal(rec.applyStart(startOf(run, task, { limited }))?.id, wildcard.id);
+  const decision = rowsOf(store, run.id, task.id)[0]!;
+  assert.equal(decision.basis, "default-all-limited");
+  assert.equal(decision.payload?.track, track);
+  assert.deepEqual(decision.payload?.candidates.map(candidate => [candidate.profileId, candidate.removed]), [
+    [unsupported.id, "track-mismatch"], [wildcard.id, "limited"],
+  ]);
+
+  run.routingRevokedAt = NOW;
+  const revoked = taskOf("revoked", { track, agentProfileId: unsupported.id });
+  assert.equal(rec.applyStart(startOf(run, revoked))?.id, wildcard.id);
+  assert.deepEqual(revoked.routing, { profileId: wildcard.id, by: "fallback" });
+  assert.deepEqual(rowsOf(store, run.id, revoked.id), []);
+}));
+
 function countReads(store: EvidenceStore, fn: () => void): number {
   const original = store.read.bind(store) as EvidenceStore["read"];
   let reads = 0;

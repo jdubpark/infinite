@@ -15,7 +15,7 @@ import { decideAutoEscalation, decideAutoScout, evaluateScout, type RouterEscala
 import { escalationFallback, fallbackProfile, PROFILE_MESSAGES, scoutFallback } from "./routing-rules.js";
 import { decisionKey, insertDecision, PAYLOAD_LIMIT_BYTES, readDecision } from "./routing-store.js";
 import type { RoutingPoint, TeamRunRouting } from "./routing-types.js";
-import { coversPoint, fixedRuleFailure, scoutCandidates, type TeamLineup, type TeamModelProfile, type TeamRun, type TeamScout, type TeamTask } from "./team-types.js";
+import { coversPoint, fixedRuleFailure, profileSupportsTrack, scoutCandidates, type TeamLineup, type TeamModelProfile, type TeamRun, type TeamScout, type TeamTask } from "./team-types.js";
 import type { EvidenceStore } from "./evidence/store.js";
 import { TeamError } from "./team-workspace.js";
 
@@ -127,7 +127,7 @@ export class RoutingRecorder {
       return profile;
     }
     const kept = task.routing === undefined ? undefined : lineup.implementers.find(profile => profile.id === task.routing?.profileId);
-    if (kept !== undefined && fixedRuleFailure(lineup, routing.knobs, kept) === undefined) return kept;
+    if (kept !== undefined && fixedRuleFailure(lineup, routing.knobs, kept) === undefined && profileSupportsTrack(kept, task.track)) return kept;
 
     const decision = decideAutoStart(this.store, this.withCache(input), this.now, this.clock);
     task.routing = { profileId: decision.profile.id, by: decision.by };
@@ -144,16 +144,16 @@ export class RoutingRecorder {
     const { routing, lineup } = run;
     if (routing !== undefined && lineup !== undefined && shadowsAt(routing, "escalation")) {
       this.recordShadow(() => {
-        const frame = frameOf(cached, screenEscalations(lineup, routing.knobs, cached.limited, ownProfileId));
+        const frame = frameOf(cached, screenEscalations(lineup, routing.knobs, cached.limited, ownProfileId, task.track));
         this.shadowAt(run, task.id, "escalation", (db, keys) =>
           evaluateImplementer(db, cached, frame, keys, this.now(), false, { point: "escalation", named: namedProfileId ?? null }));
       });
       return undefined;
     }
     try {
-      if (routing === undefined || lineup === undefined || !coversPoint(run, "escalation", ownProfileId)) return undefined;
+      if (routing === undefined || lineup === undefined || !coversPoint(run, "escalation", ownProfileId, task.track)) return undefined;
       if (run.routingRevokedAt !== undefined) {
-        return namedProfileId === undefined ? escalationFallback(run, ownProfileId, undefined) : undefined;
+        return namedProfileId === undefined ? escalationFallback(run, ownProfileId, undefined, task.track) : undefined;
       }
       const decision = decideAutoEscalation(this.store, cached, this.now, this.clock);
       if (decision === undefined) return undefined;
@@ -164,7 +164,7 @@ export class RoutingRecorder {
       return decision.profile;
     } catch {
       this.autoOnce("failed");
-      return escalationFallback(run, ownProfileId, namedProfileId);
+      return escalationFallback(run, ownProfileId, namedProfileId, task.track);
     }
   }
 

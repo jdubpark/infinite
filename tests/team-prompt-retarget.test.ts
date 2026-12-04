@@ -23,6 +23,7 @@ import {
   retargetBuiltPrompt,
   retargetPrompt,
   retargetPromptSections,
+  steeringInstructions,
   storedPromptSectionsEntry,
   teamPrompt,
   teamPromptSpec,
@@ -61,21 +62,23 @@ test("refreshes a profile-less permission-coordinator prompt's reporting helper"
 });
 
 test("retargeting round trips no-context member and intent prompts", () => {
-  const codexProfile = { ...ENTRY_PROFILE, provider: "codex" as const };
+  const claudeProfile = { ...ENTRY_PROFILE, model: "claude-sonnet-5-2" };
+  const codexProfile = { ...ENTRY_PROFILE, provider: "codex" as const, model: "gpt-6.2-sol" };
   const roundTrip = (prompt: string, role: TeamMember["role"], entryTools: boolean) => {
     const codex = retargetPrompt(prompt, { provider: "codex", profile: codexProfile, role, entryTools });
     assert.ok(codex);
-    return retargetPrompt(codex, { provider: "claude", profile: ENTRY_PROFILE, role, entryTools });
+    assert.match(codex, /Work as a colleague/);
+    return retargetPrompt(codex, { provider: "claude", profile: claudeProfile, role, entryTools });
   };
-  const member = teamPrompt(smallRun({ blackboard: { tools: true } }), "implementer", undefined, undefined, "claude", ENTRY_PROFILE)
+  const member = teamPrompt(smallRun({ blackboard: { tools: true } }), "implementer", undefined, undefined, "claude", claudeProfile)
     .replace(contextAccessInstructions() + "\n\n", "");
   assert.equal(roundTrip(member, "implementer", true), member);
   assert.equal(retargetPrompt(member + "\n\n" + reportingInstructions("claude"), { provider: "codex", profile: codexProfile, role: "implementer", entryTools: true }), undefined);
-  const checker = intentCheckerPrompt("claude", ENTRY_PROFILE).replace(contextAccessInstructions() + "\n\n", "");
+  const checker = intentCheckerPrompt("claude", claudeProfile).replace(contextAccessInstructions() + "\n\n", "");
   assert.equal(roundTrip(checker, "intent-checker", false), checker);
   const legacy = checker.replace(
-    readOnlyWorkspaceInstructions + "\n\n" + profileInstructions(ENTRY_PROFILE),
-    readOnlyWorkspaceInstructions + "\n\n" + codexSandboxInstructions + "\n\n" + profileInstructions(ENTRY_PROFILE),
+    readOnlyWorkspaceInstructions + "\n\n" + profileInstructions(claudeProfile),
+    readOnlyWorkspaceInstructions + "\n\n" + codexSandboxInstructions + "\n\n" + profileInstructions(claudeProfile),
   );
   assert.equal(roundTrip(legacy, "intent-checker", false), checker);
 });
@@ -111,7 +114,8 @@ test("retargeting preserves quoted owner answers and provider paragraphs in feed
     .replace(
       codexSandboxInstructions + "\n\n" + codexMemberToolInstructions(true) + "\n\n" + contextAccessInstructions(),
       contextAccessInstructions(),
-    );
+    )
+    .replace(steeringInstructions("codex"), steeringInstructions("claude"));
   assert.equal(refreshReportingInstructions(prompt, "codex", "implementer"), refreshedExpected);
   assert.equal(retargetPrompt(prompt, { provider: "codex", profile: targetProfile, role: "implementer", entryTools: true }), expected);
 });
@@ -505,6 +509,7 @@ test("structured retargeting switches providers, profiles, and escalation modes 
     [
       "Completely revised intro wording from a future release.",
       profileInstructions(codexProfile),
+      steeringInstructions("codex"),
       "Completely revised body wording that never existed before.",
       codexSandboxInstructions,
       codexMemberToolInstructions(false),

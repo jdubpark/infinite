@@ -19,7 +19,7 @@ export type Correction = { requestId: string; version: number; ops: CorrectionOp
 export type CriterionKind = "judgement" | "command" | "artifact" | "metric";
 export type Direction = "at-most" | "at-least" | "between";
 export type CriterionDraft = { kind: CriterionKind | "other"; statement: string; rubric: string; check: string; artifactPath: string; artifactCount: string; countMin: string; countMax: string;
-  metricName: string; direction: Direction; target: string; low: string; unit: string; pins: string };
+  metricName: string; direction: Direction; target: string; low: string; unit: string; pins: string; repin: boolean };
 type Result<T> = { value: T; error?: undefined } | { value?: undefined; error: string };
 
 export const CRITERIA_LIMITS = { statementBytes: 1000, pins: 8, pathChars: 300, creationCriteria: 7, activeCriteria: 8, totalCriteria: 64, countMax: 1_000_000, boundMax: 1e15 } as const;
@@ -29,7 +29,7 @@ const UNIT_RE = /^[A-Za-z0-9%/_.-]{1,16}$/;
 const POINTER_RE = /^(?:\/[^/\x00-\x1f]{1,64}){1,8}$/;
 
 export const kindLabels: Record<CriterionKind, string> = { judgement: "Judged by the evaluator", command: "A configured check passes", artifact: "A file exists", metric: "A reported number stays within a bound" };
-export const emptyDraft = (kind: CriterionKind = "judgement"): CriterionDraft => ({ kind, statement: "", rubric: "owner-text", check: "", artifactPath: "", artifactCount: "", countMin: "", countMax: "", metricName: "", direction: "at-most", target: "", low: "", unit: "", pins: "" });
+export const emptyDraft = (kind: CriterionKind = "judgement"): CriterionDraft => ({ kind, statement: "", rubric: "owner-text", check: "", artifactPath: "", artifactCount: "", countMin: "", countMax: "", metricName: "", direction: "at-most", target: "", low: "", unit: "", pins: "", repin: false });
 export const commandText = (run: TeamCommand) => [run.command, ...run.args].join(" ");
 export const pinLines = (text: string) => text.split("\n").map(line => line.replace(/\r$/, "")).filter(line => line !== "");
 const bytes = (value: string) => new TextEncoder().encode(value).length;
@@ -189,7 +189,7 @@ export function editOp(criterion: RecordCriterion, draft: CriterionDraft, checks
   }
   const pins = pinsOf(draft, current.kind === "metric");
   if (pins.error !== undefined) return fail(pins.error);
-  if (canonical(pins.value) !== canonical((criterion.pinned ?? []).map(pin => pin.path))) op.pins = pins.value;
+  if ((draft.repin && pins.value.length > 0) || canonical(pins.value) !== canonical((criterion.pinned ?? []).map(pin => pin.path))) op.pins = pins.value;
   if (Object.keys(op).length === 2) return fail("Change at least one field before saving.");
   return ok(op);
 }

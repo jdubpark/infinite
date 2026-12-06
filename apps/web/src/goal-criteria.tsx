@@ -35,6 +35,7 @@ export function CriterionFields({ id, draft, checks, editing, change }: { id: st
         <div><label htmlFor={id + "-max"}>Maximum count</label><input id={id + "-max"} type="number" min={0} max={CRITERIA_LIMITS.countMax} step={1} value={draft.countMax} onChange={event => set({ countMax: event.target.value })} /></div></div>}
     </>}
     <label htmlFor={id + "-pins"}>Pinned files <span className="quiet">{draft.kind === "metric" ? "(at least one)" : "(optional)"}</span></label><textarea id={id + "-pins"} rows={2} value={draft.pins} onChange={event => set({ pins: event.target.value })} placeholder="bench/cold-start.ts" aria-describedby={id + "-pins-help"} /><p id={id + "-pins-help"} className="form-note">{PIN_NOTE}{editing && " Clear every line to remove all pins."}</p>
+    {editing && pinLines(draft.pins).length > 0 && <label htmlFor={id + "-repin"} className="goal-criterion-check"><input id={id + "-repin"} type="checkbox" checked={draft.repin} onChange={event => set({ repin: event.target.checked })} /> Re-pin these files at the current tip of the base branch</label>}
   </div>;
 }
 
@@ -131,7 +132,7 @@ export function GoalCriteriaPanel({ goalId, stamp, checks, canEdit }: { goalId: 
   }
   const active = view?.record.criteria.filter(item => item.state === "active").length ?? 0, total = view?.record.criteria.length ?? 0;
   const pins = pinLines(draft.pins);
-  const needsPromote = view?.record.schemaVersion === 1 && (mode?.kind === "add" ? draftNeedsPromotion([draft]) : mode?.kind === "edit" && pins.length > 0 && pins.join("\n") !== (mode.criterion.pinned ?? []).map(pin => pin.path).join("\n"));
+  const needsPromote = view?.record.schemaVersion === 1 && (mode?.kind === "add" ? draftNeedsPromotion([draft]) : mode?.kind === "edit" && pins.length > 0 && (draft.repin || pins.join("\n") !== (mode.criterion.pinned ?? []).map(pin => pin.path).join("\n")));
   const message = error || request.message;
   return <section className="team-section goal-criteria-panel" aria-label="Objective criteria">
     <div className="team-section-heading"><h2>Objective criteria</h2><span className="quiet">{view ? `${active} active · record version ${view.version}` : ""}</span><button type="button" className="text-button" disabled={loading} aria-busy={loading} onClick={() => void load()}><RefreshCw className={loading ? "is-refreshing" : ""} size={14} />Reload</button></div>
@@ -144,7 +145,7 @@ export function GoalCriteriaPanel({ goalId, stamp, checks, canEdit }: { goalId: 
       {needsPromote && <PromoteToggle id="goal-record-promote" checked={promote} change={setPromote} />}
     </fieldset><div className="team-actions"><button className="primary" disabled={busy || Boolean(pending)}>{mode.kind === "add" ? "Add criterion" : "Save changes"}</button><button type="button" className="text-button" disabled={busy} onClick={() => { setMode(null); setError(""); }}>Cancel</button></div></form>}
     {!busy && message && <p className={request.result && !error ? "quiet" : "error"} role={request.result && !error ? "status" : "alert"}>{message}</p>}
-    {pending && !busy && <div className="team-pending" role="status"><span>Unconfirmed change to the criteria</span><button type="button" className="text-button" disabled={!canEdit} onClick={() => void send(pending)}>Retry same request</button><button type="button" className="text-button" onClick={() => { corrections.clear(key); setError(""); void load(); }}>Discard and reload</button></div>}
+    {pending && !busy && <div className="team-pending" role="status"><span>Unconfirmed change to the criteria</span><button type="button" className="text-button" disabled={!canEdit} onClick={() => void send(pending)}>Retry same request</button><button type="button" className="text-button" onClick={() => { corrections.clear(key); setMode(null); setError(""); void load(); }}>Discard and reload</button></div>}
     {!canEdit && view && <p className="form-note">An owner can add, edit and retire criteria while the host is reachable.</p>}
   </section>;
 }

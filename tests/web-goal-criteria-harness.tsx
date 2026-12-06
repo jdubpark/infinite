@@ -25,6 +25,7 @@ const host = (async (path: string, body?: unknown) => {
   if (path === "/goals/goal-1/record" && body === undefined) return view();
   if (path === "/goals/goal-1/record") {
     if (scenario === "stale") { version += 1; throw new ApiError("The record changed since it was read.", 409, "objective-version-stale"); }
+    if (scenario === "lost") throw new Error("The host did not respond.");
     if (scenario === "laptop") throw new ApiError("Metric criteria and pinned files need a GitHub project.", 409, "objective-pins-unavailable");
     version += 1;
     return view();

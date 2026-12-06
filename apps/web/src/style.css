@@ -1543,7 +1543,8 @@ small,
 .goal-criterion-bound { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
 .goal-criterion-promote { margin: 18px 0; padding: 12px 14px; border-left: 2px solid #c7a25f; }
 .goal-criterion-promote label { display: flex; align-items: center; gap: 8px; font-size: 13px; }
-.goal-criterion-promote input { width: auto; min-height: 0; }
+.goal-criterion-promote input, .goal-criterion-check input { width: auto; min-height: 0; }
+.goal-criterion-check { display: flex; align-items: center; gap: 8px; margin-top: 12px; font-size: 13px; }
 .goal-criteria { margin: 10px 0 18px; padding: 0; list-style: none; }
 .goal-criterion { padding: 14px 0; border-top: 1px solid var(--rule); overflow-wrap: anywhere; }
 .goal-criterion p { margin: 6px 0 0; }

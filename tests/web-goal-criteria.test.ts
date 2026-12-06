@@ -57,6 +57,8 @@ test("starting a goal sends promote only with a metric or pin, and only when the
 
 test("an edit sends only the changed fields, and an empty pin list clears pins", () => {
   assert.deepEqual(editOp(c1, { ...draftOf(c1), pins: "" }, checks).value, { op: "criterion.edit", id: "c1", pins: [] });
+  assert.deepEqual(editOp(c1, { ...draftOf(c1), repin: true }, checks).value, { op: "criterion.edit", id: "c1", pins: ["bench/cold.ts"] });
+  assert.deepEqual(editOp(c1, { ...draftOf(c1), statement: "Bench", repin: false }, checks).value, { op: "criterion.edit", id: "c1", statement: "Bench" });
   assert.deepEqual(editOp(c1, { ...draftOf(c1), statement: "Bench is fast" }, checks).value, { op: "criterion.edit", id: "c1", statement: "Bench is fast" });
   assert.match(editOp(c1, draftOf(c1), checks).error ?? "", /Change at least one field/);
   const m: RecordCriterion = { id: "c2", origin: "owner", statement: "Fast", check: { kind: "metric", command: "f".repeat(64), name: "cold_ms" }, producer: "host", threshold: { kind: "bound", atMost: 900 }, pinned: c1.pinned, state: "active" };
@@ -180,6 +182,30 @@ describe("owner criteria inputs in a browser", { skip: skipBrowser }, () => {
       assert.deepEqual(posts(await sent()).map(item => item.body?.ops), [[{ op: "criterion.edit", id: "c1", pins: [] }], [{ op: "criterion.retire", id: "c1" }]]);
       assert.deepEqual(errors, []);
     } finally { await page.close(); }
+  });
+
+  test("re-pinning sends the same paths, and discarding a lost correction closes the editor and reloads", async () => {
+    const { page, errors, sent } = await open("v2");
+    try {
+      await page.getByRole("button", { name: "Edit" }).click();
+      await page.check("#goal-record-criterion-repin");
+      await page.getByRole("button", { name: "Save changes" }).click();
+      await page.getByText("Criterion c1 updated.", { exact: false }).waitFor();
+      assert.deepEqual(posts(await sent()).map(item => item.body?.ops), [[{ op: "criterion.edit", id: "c1", pins: ["bench/cold.ts"] }]]);
+      assert.deepEqual(errors, []);
+    } finally { await page.close(); }
+    const lost = await open("lost");
+    try {
+      await lost.page.getByRole("button", { name: "Edit" }).click();
+      await lost.page.fill("#goal-record-criterion-statement", "Bench is fast");
+      await lost.page.getByRole("button", { name: "Save changes" }).click();
+      await lost.page.getByRole("button", { name: "Discard and reload" }).click();
+      await lost.page.getByRole("button", { name: "Add a criterion" }).waitFor();
+      assert.equal(await lost.page.locator(".goal-criterion-editor").count(), 0);
+      assert.equal(await lost.page.getByRole("button", { name: "Retry same request" }).count(), 0);
+      assert.equal((await lost.sent()).filter(item => item.body === undefined).length, 2);
+      assert.deepEqual(lost.errors, []);
+    } finally { await lost.page.close(); }
   });
 
   test("a stale edit closes the editor and reloads instead of overwriting the newer record", async () => {

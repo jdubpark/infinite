@@ -19,7 +19,7 @@ import { HostLoadGate, LaunchHeldError, readHostLoad, type HostLoadProbe } from 
 import { validateNativeCodexArgs } from "./native-codex.js";
 import { validateNativeOpenCodeArgs } from "./native-opencode.js";
 import { readOpenCodeVersion } from "./opencode-version.js";
-import { openCodeCheckEnv, openCodeMemberContent, verifyOpenCodeIsolation } from "./opencode-isolation.js";
+import { prepareOpenCodeMemberIsolation, removeAbandonedOpenCodePreflights, removeOpenCodeMemberConfig, type OpenCodeMemberBootstrap } from "./opencode-isolation.js";
 import { reviewerCommand } from "./permission-reviewer.js";
 import { ContentError } from "./session-content.js";
 import { fuseReason, workLaunch } from "./fuse/rules.js";
@@ -37,7 +37,7 @@ import { prepareMemberTrace } from "./member-traces.js";
 import { projectGithubRepository, sessionGithubGrant, sessionGithubScopeFor, type GithubGrantScope, type SessionGithubOrigin } from "./github-grants.js";
 import {
   isEvalSession, resolveLaunchExecutionIdentity, sessionExecutionIdentity,
-  type Bootstrap, type Config, type ControlLease, type ExecutionIdentity, type LaptopWorkspace, type Provider,
+  type Config, type ControlLease, type ExecutionIdentity, type LaptopWorkspace, type Provider,
   type Receipt, type Session, type SessionPurpose, type TeamLaunchScope, type TeamMemberAssignment, type TeamPermissionExpansionExpectation,
   type WorkerRequest, type WorkerState,
 } from "./types.js";
@@ -205,6 +205,7 @@ export class Manager {
     this.socketTarget = { ...this.staticSocketTarget, recordedSocket: id => readRecordedSocketPath(this.config.stateDir, this.key, id) };
     this.hostLoad = new HostLoadGate(config.hostLoad, hostProbe);
     mkdirSync(join(config.stateDir, "sessions"), { recursive: true, mode: 0o700 });
+    removeAbandonedOpenCodePreflights(join(config.stateDir, "sessions"));
     const deletedDir = join(config.stateDir, "deleted-sessions");
     mkdirSync(deletedDir, { recursive: true, mode: 0o700 });
     for (const name of readdirSync(deletedDir).filter(name => /^[a-f0-9-]{36}\.sealed$/i.test(name))) {
@@ -975,6 +976,7 @@ export class Manager {
     const assertHostLoad = () => { const hold = request.team ? this.hostLoad.held() : undefined; if (hold) throw new LaunchHeldError(hold); };
     assertHostLoad();
     await this.reserveCreateSlot(id, request.team?.role === "permission-coordinator");
+    let openCodeMemberEnv: OpenCodeMemberBootstrap["openCodeMemberEnv"];
     try {
       assertHostLoad();
       if (request.team && this.fuse) {
@@ -992,15 +994,10 @@ export class Manager {
       if (!configuredProfile) throw new Error("Provider is not configured on this host");
       if (request.provider === "antigravity") assertFreshAntigravityProfile(configuredProfile);
       const openCodeLaunch = reviewerCommand("opencode", configuredProfile);
-      const openCode = request.provider === "opencode" && (request.localUi || request.teamModelProfile) ? await readOpenCodeVersion(openCodeLaunch) : undefined;
+      const openCode = request.provider === "opencode" && (request.localUi || request.team || request.teamModelProfile) ? await readOpenCodeVersion(openCodeLaunch) : undefined;
       if (request.localUi && openCode?.major === 2) throw new ContentError("Local native OpenCode sessions need OpenCode 1; the installed OpenCode is version 2. Use terminal mode or a team member.");
-      if (openCode?.major === 2 && openCodeLaunch) {
-        if (!/(^|\/)sudo$/.test(configuredProfile.command)) throw new ContentError("OpenCode 2 members start only through the root-owned sudo wrapper, which isolates the agent account's OpenCode configuration; this host launches OpenCode directly.");
-        const memberCwd = request.teamCwd ?? projectCwd(project.path, request.cwd);
-        const isolation = await verifyOpenCodeIsolation({ launch: openCodeLaunch, env: openCodeCheckEnv(), cwd: memberCwd, content: openCodeMemberContent(memberCwd) });
-        if (!isolation.ok) throw new ContentError(`OpenCode 2 member refused: ${isolation.reason}`);
-      }
-      let profile = request.teamModelProfile ? teamModelLaunch(configuredProfile, request.teamModelProfile, openCode?.major) : configuredProfile;
+      const cwd = request.teamCwd ?? projectCwd(project.path, request.cwd);
+      let profile = teamModelLaunch(configuredProfile, request.teamModelProfile, openCode?.major);
       if (request.team?.role === "permission-coordinator") profile = permissionCoordinatorLaunch(request.provider, profile);
       if (request.team?.role === "mission-coordinator") profile = missionCoordinatorLaunch(parseMissionCoordinatorProvider(request.provider), profile, scope?.missionReadPaths, request.teamCwd);
       if (request.continuation) profile = withNativeContinuation(profile, request.continuation);
@@ -1022,7 +1019,7 @@ export class Manager {
         title: request.title,
         ...(request.generatedTitle ? { generatedTitle: true as const } : {}),
         projectId: request.projectId,
-        cwd: request.teamCwd ?? projectCwd(project.path, request.cwd),
+        cwd,
         createdAt: new Date().toISOString(),
         status: "starting",
         projectRoot: context.root,
@@ -1072,6 +1069,8 @@ export class Manager {
         .filter(Boolean)
         .join("\n\n");
       if (request.team?.role === "mission-coordinator" && request.provider === "antigravity") prepareAntigravityMissionMcp(session.cwd, scope?.missionReadPaths);
+      if (openCode?.major === 2 && openCodeLaunch)
+        openCodeMemberEnv = await prepareOpenCodeMemberIsolation(openCodeLaunch, cwd, dir);
       mkdirSync(dir, { recursive: true, mode: 0o700 });
       writeSealed(join(dir, "meta.sealed"), this.key, `${id}:meta`, { session, fingerprint });
       if (request.team) try { this.fuse?.started(id); } catch {}
@@ -1098,6 +1097,7 @@ export class Manager {
           session,
           executionIdentity,
           profile: launchProfile,
+          openCodeMemberEnv,
           stateDir: this.config.stateDir,
           runDir: this.config.runDir, ...(this.socketDir !== this.config.runDir ? { socketDir: this.socketDir } : {}),
           key: this.key.toString("base64"),
@@ -1113,8 +1113,10 @@ export class Manager {
             idleAfterMs: this.config.attention?.idleAfterMs ?? 20000,
             limitConfirmMs: this.config.attention?.limitConfirmMs ?? 30000,
           },
-        } satisfies Bootstrap),
+        } satisfies OpenCodeMemberBootstrap),
       );
+      if (openCodeMemberEnv) child.once("close", removeOpenCodeMemberConfig.bind(null, openCodeMemberEnv));
+      openCodeMemberEnv = undefined;
       child.unref();
       for (let attempt = 0; attempt < 80; attempt++) {
         const state = await this.state(id);
@@ -1125,6 +1127,7 @@ export class Manager {
       return { ...session, ...(await this.state(id)) };
     } finally {
       this.pendingCreates.delete(id.toLowerCase());
+      removeOpenCodeMemberConfig(openCodeMemberEnv);
     }
   }
   handoffRequest(id: string) {

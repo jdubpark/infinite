@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
-import { openCodeConfigIsolation, openCodeIsolationEnv, openCodeMemberContent, openCodeSecondArgs, parseOpenCodeConfigSources, verifyOpenCodeIsolation, createOpenCodeConfigDir } from "../packages/host/src/opencode-isolation.js";
+import { openCodeConfigIsolation, openCodeIsolationEnv, openCodeMemberContent, openCodeSecondArgs, parseOpenCodeConfigSources, prepareOpenCodeMemberIsolation, removeOpenCodeMemberConfig, verifyOpenCodeIsolation, createOpenCodeConfigDir } from "../packages/host/src/opencode-isolation.js";
 import { openCodeReviewerConfig } from "../packages/host/src/permission-reviewer.js";
 
 const RELEASE = { version: "2.4.2", sha256: "452912288f934d1771bd5bd0d8611ba3a6adc3db3ac3333c37facf373770ba66", url: "https://github.com/anomalyco/opencode/releases/download/v2.4.2/opencode-linux-x64.tar.gz" };
@@ -96,6 +96,22 @@ test("planted plugins load into a bare OpenCode 2 and into none of the host's is
     const instructions = join(work, "AGENTS.md"), claude = join(work, "CLAUDE.md");
     writeFileSync(instructions, "rules");
     writeFileSync(claude, "rules");
+    const memberParent = join(root, "member");
+    mkdirSync(memberParent, { mode: 0o700 });
+    const prepareMember = () => prepareOpenCodeMemberIsolation({ command: opencode, prefix: [] }, work, memberParent, {
+      ...base, OPENCODE_CONFIG_CONTENT: JSON.stringify({ username: "inherited" }),
+    });
+    const memberEnv = await prepareMember();
+    assert.ok(memberEnv);
+    try {
+      const direct = run(opencode, openCodeSecondArgs(["debug", "config"]), memberEnv);
+      assert.equal(direct.status, 0, direct.stderr);
+      const entries = parseOpenCodeConfigSources(direct.stdout);
+      assert.ok(entries, direct.stdout);
+      assert.deepEqual(entries.filter(entry => entry.path === undefined).map(entry => entry.info), [{ instructions: [instructions, claude] }]);
+      assert.deepEqual(loaded(), [], "no global or project plugin ran in the direct member's check or launch");
+    } finally { removeOpenCodeMemberConfig(memberEnv); }
+    assert.deepEqual(readdirSync(memberParent), []);
     const both = run("/bin/sh", [wrapper, ...openCodeSecondArgs(["debug", "config"])], base);
     assert.equal(both.status, 0, both.stderr);
     assert.deepEqual(openCodeConfigIsolation(both.stdout, { trustedUids: [uid, 0], content: openCodeMemberContent(work) }), { ok: true }, "the wrapper's instructions document as the binary prints it");
@@ -159,6 +175,9 @@ test("planted plugins load into a bare OpenCode 2 and into none of the host's is
     assert.equal(verdict.ok, false, "the check refuses it");
     assert.match(verdict.ok ? "" : verdict.reason, /without a path/);
     assert.equal((await verifyOpenCodeIsolation({ launch: { command: opencode, prefix: [] }, env, cwd: work, hostDir })).ok, false, "the host's own launch refuses it too");
+    await assert.rejects(prepareMember(), /without a path/);
+    assert.deepEqual(loaded(), [], "the managed policy blocked the registered plugin during the direct member's preflight");
+    assert.deepEqual(readdirSync(memberParent), [], "the refused direct launch released its configuration directory");
   } finally {
     try {
       if (backupDir) {

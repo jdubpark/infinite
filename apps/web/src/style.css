@@ -1535,6 +1535,28 @@ small,
 .goal-outcome-form { margin-top: 20px; }
 .goal-outcome-form form { padding: 8px 0; }
 .goal-outcome-form .form-note { margin-top: 16px; font-size: 12px; }
+.goal-criteria-create { margin-top: 10px; }
+.goal-criterion-draft, .goal-criterion-editor fieldset { position: relative; margin: 18px 0; padding: 14px 16px 18px; border: 1px solid var(--rule); border-radius: 8px; background: #fff; }
+.goal-criterion-draft legend, .goal-criterion-editor legend { padding: 0 6px; font-size: 13px; font-weight: 600; }
+.goal-criterion-remove { position: absolute; top: 4px; right: 8px; }
+.goal-criterion-fields .form-note { margin-top: 8px; font-size: 12px; }
+.goal-criterion-bound { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+.goal-criterion-promote { margin: 18px 0; padding: 12px 14px; border-left: 2px solid #c7a25f; }
+.goal-criterion-promote label { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.goal-criterion-promote input { width: auto; min-height: 0; }
+.goal-criteria { margin: 10px 0 18px; padding: 0; list-style: none; }
+.goal-criterion { padding: 14px 0; border-top: 1px solid var(--rule); overflow-wrap: anywhere; }
+.goal-criterion p { margin: 6px 0 0; }
+.goal-criterion .quiet { font-size: 12px; }
+.goal-criterion code + code { margin-left: 8px; }
+.goal-criterion-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; }
+.goal-criterion-actions { display: inline-flex; gap: 6px; margin-left: auto; }
+.goal-criteria-retired summary { min-height: 44px; padding: 12px 0; color: var(--green); font-size: 13px; cursor: pointer; }
+.goal-criteria-panel .team-pending { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-top: 12px; font-size: 12px; }
+@media (max-width: 700px) {
+  .goal-criterion-bound { grid-template-columns: 1fr; gap: 0; }
+  .goal-criterion-editor .primary { width: 100%; }
+}
 @media (max-width: 700px) {
   .goal-list-page .team-run-row > .goal-status { flex: 1; }
   .goal-limits-grid { gap: 18px 16px; }

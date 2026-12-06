@@ -63,8 +63,9 @@ export function withoutSharedContext<T extends { text: string; sources: readonly
   return executionIdentity === "eval" ? { ...context, text: "", sources: [] } : context;
 }
 
-export function teamModelLaunch(profile: AgentProfile, input: TeamModelProfile, openCodeMajor: OpenCodeMajor = 1): AgentProfile {
-  const selection = teamModelProfileSchema.parse(input);
+export function teamModelLaunch(profile: AgentProfile, input: TeamModelProfile | undefined, openCodeMajor: OpenCodeMajor = 1): AgentProfile {
+  if (!input && openCodeMajor !== 2) return profile;
+  const selection = input && teamModelProfileSchema.parse(input);
   let providerArgs = profile.args;
   if (/(^|\/)sudo$/.test(profile.command)) {
     const shape = sudoShape(profile.args);
@@ -75,7 +76,7 @@ export function teamModelLaunch(profile: AgentProfile, input: TeamModelProfile, 
     }
     providerArgs = shape.providerArgs;
   }
-  const conflict = providerArgs.some((arg, index, args) => {
+  const conflict = selection && providerArgs.some((arg, index, args) => {
     if (arg === "--" || /^--(?:model|effort|fallback-model)(?:=|$)/.test(arg)) return true;
     if (selection.provider === "opencode") return /^--variant(?:=|$)/.test(arg) || /^-m/.test(arg);
     if (selection.provider !== "codex") return false;
@@ -84,15 +85,18 @@ export function teamModelLaunch(profile: AgentProfile, input: TeamModelProfile, 
       : arg.startsWith("--config=") ? arg.slice(9) : arg.startsWith("-c") ? arg.slice(2) : undefined;
     return override !== undefined && /^\s*["']?(?:model|model_reasoning_effort)["']?\s*=/.test(override);
   });
-  if (selection.provider === "antigravity" && providerArgs.some(arg => /^-{1,2}(?:mode|model|effort)(?:=|$)/.test(arg)))
+  if (selection?.provider === "antigravity" && providerArgs.some(arg => /^-{1,2}(?:mode|model|effort)(?:=|$)/.test(arg)))
     throw new Error("Antigravity team profiles cannot configure model, effort, or mode; choose the model and effort in the team lineup.");
   if (conflict) throw new Error("Move model and effort settings from the provider profile into the team lineup. Remove fallback-model arguments before starting a mixed-model team.");
-  if (selection.provider === "opencode") {
+  if (!selection || selection.provider === "opencode") {
+    const wrapper = profile.args.slice(0, profile.args.length - providerArgs.length);
+    if (!selection && providerArgs[0] === "run") providerArgs = providerArgs.slice(1);
     const switches = new Set(["--pure", "--print-logs", "--thinking", "--auto", "--no-auto"]);
-    const values = new Set(["--agent", "--format", "--title", "--log-level"]);
+    const values = new Set(["--agent", "--format", "--title", "--log-level", ...(!selection ? ["--model", "-m"] : [])]);
     for (let index = 0; index < providerArgs.length; index++) {
       const arg = providerArgs[index], separator = arg.indexOf("=");
       const flag = separator < 0 ? arg : arg.slice(0, separator);
+      if (!selection && arg === "--standalone") continue;
       if (switches.has(flag) && (separator < 0 || ["true", "false"].includes(arg.slice(separator + 1)))) continue;
       if (values.has(flag)) {
         const value = separator < 0 ? providerArgs[++index] : arg.slice(separator + 1);
@@ -100,12 +104,11 @@ export function teamModelLaunch(profile: AgentProfile, input: TeamModelProfile, 
       }
       throw new Error("OpenCode team profiles support only --agent, --pure, --print-logs, --log-level, --format, --title, --thinking, and explicitly configured --auto; remove positional arguments, alternate commands, and session or directory overrides.");
     }
-    const wrapper = profile.args.slice(0, profile.args.length - providerArgs.length);
     const second = openCodeMajor === 2;
     return { ...profile, args: [...wrapper, ...(second ? openCodeSecondArgs(["run"], providerArgs.filter(arg => arg !== "--pure" && !arg.startsWith("--pure="))) : ["run", ...providerArgs]),
       ...(providerArgs.some(arg => arg === "--format" || arg.startsWith("--format=")) ? [] : ["--format", "json"]),
-      "--model", openCodeModelArg(selection.model, selection.variant, openCodeMajor),
-      ...(selection.variant && !second ? ["--variant", selection.variant] : []),
+      ...(selection ? ["--model", openCodeModelArg(selection.model, selection.variant, openCodeMajor)] : []),
+      ...(selection?.variant && !second ? ["--variant", selection.variant] : []),
     ] };
   }
   return { ...profile, args: [...profile.args, "--model", selection.model,
@@ -457,7 +460,7 @@ export function buildLaunch(
     args.push(prompt);
   } else if (prompt)
     args.push(...(provider === "opencode"
-      ? [team && teamModelProfile?.provider === "opencode" ? "--" : "--prompt", prompt]
+      ? [team && (teamModelProfile?.provider === "opencode" || profile.args.includes("--standalone")) ? "--" : "--prompt", prompt]
       : [prompt]));
   return { command: profile.command, args };
 }

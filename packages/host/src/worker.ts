@@ -64,13 +64,13 @@ import { describePtySpawnError } from "./pty-preflight.js";
 import { SignalIndex } from "./signal-index.js";
 import { CODEX_ENVIRONMENT_STATE_FILE, nativeCodexObserverArgs, prepareCodexWorkerExecution, startNativeCodex } from "./native-codex.js";
 import { startNativeOpenCode, validateNativeOpenCodeArgs } from "./native-opencode.js";
+import { removeOpenCodeMemberConfig, type OpenCodeMemberBootstrap } from "./opencode-isolation.js";
 import { createExecutorTunnel, type ExecutorTunnel } from "./executor-tunnel.js";
 import { assertAntigravityMissionHome } from "./antigravity-mission-home.js";
 import { workerLifecycle, type WorkerLifecycleStatus } from "./state-machine.js";
 import { createHybridWorkspace } from "./hybrid-workspace.js";
 import { WorkerLimitWatch, WorkerScreenActivity } from "./worker-screen-activity.js";
 import { normalizeWorkerControlRequest, resolveBootstrapExecutionIdentity, teamAnswerWorkerRequestSchema, workerControlRequestSchema, workerWorkspaceExportRequestSchema,
-  type Bootstrap,
   type ControlActor,
   type ControlLease,
   type Event,
@@ -87,7 +87,8 @@ for await (const chunk of process.stdin) {
   bootstrap += chunk;
   if (bootstrap.length > 256 * 1024) throw new Error("Invalid bootstrap");
 }
-const config = JSON.parse(bootstrap) as Bootstrap;
+const config = JSON.parse(bootstrap) as OpenCodeMemberBootstrap;
+if (config.openCodeMemberEnv) process.once("exit", () => removeOpenCodeMemberConfig(config.openCodeMemberEnv));
 bootstrap = "";
 const { session, profile, stateDir, runDir, socketDir } = config; const executionIdentity = resolveBootstrapExecutionIdentity(config);
 const workerSocket = socketPath({ runDir, socketDir: ensureSocketDir(socketDir ?? runDir, socketDir !== undefined ? "socketDir" : "runDir") }, session.id);
@@ -1402,21 +1403,12 @@ server.listen(workerSocket, async () => {
       contextVersion: session.contextVersion,
     });
     persist();
-    const env: Record<string, string> = {};
-    for (const name of [
-      "PATH",
-      "HOME",
-      "USER",
-      "LOGNAME",
-      "SHELL",
-      "LANG",
-      "LC_ALL",
-      "TMPDIR",
-      "XDG_CONFIG_HOME",
-      "XDG_DATA_HOME",
-      "XDG_STATE_HOME",
-    ]) {
-      if (process.env[name]) env[name] = process.env[name]!;
+    const env: Record<string, string> = { ...config.openCodeMemberEnv };
+    if (!config.openCodeMemberEnv) {
+      for (const name of ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"]) {
+        const value = process.env[name];
+        if (value) env[name] = value;
+      }
     }
     env.TERM = "xterm-256color";
     addProjectIdToLaunchEnv(env, session.projectId);

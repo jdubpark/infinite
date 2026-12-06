@@ -1,12 +1,13 @@
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import fs, { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createCliTurnLauncher, openCodeReviewerArgs, openCodeReviewerConfig, reviewerEnvironment, type PermissionTurn } from "../packages/host/src/permission-reviewer.js";
-import { createOpenCodeConfigDir, openCodeConfigIsolation, openCodeIsolationEnv, openCodeMemberContent, openCodeSecondArgs, verifyOpenCodeIsolation } from "../packages/host/src/opencode-isolation.js";
+import { createOpenCodeConfigDir, openCodeConfigIsolation, openCodeIsolationEnv, openCodeMemberContent, openCodeSecondArgs, prepareOpenCodeMemberIsolation, removeAbandonedOpenCodePreflights, removeOpenCodeMemberConfig, verifyOpenCodeIsolation } from "../packages/host/src/opencode-isolation.js";
 import { teamModelLaunch } from "../packages/host/src/launch.js";
 import type { TeamModelProfile } from "../packages/host/src/team-types.js";
 
@@ -24,7 +25,7 @@ function mockPlatform(t: TestContext, platform: NodeJS.Platform) {
   t.after(() => { Object.defineProperty(process, "platform", original); });
 }
 
-function setup(t: TestContext, extraEnv: Record<string, string> = {}) {
+function setup(t: TestContext, extraEnv: Record<string, string> = {}, policyUid = 0) {
   const dir = mkdtempSync(join(tmpdir(), "opencode-isolation-"));
   mockPlatform(t, "linux");
   const system = "/etc/opencode";
@@ -33,7 +34,7 @@ function setup(t: TestContext, extraEnv: Record<string, string> = {}) {
   const stat = fs.lstatSync, read = fs.readFileSync, list = fs.readdirSync;
   t.mock.method(fs, "lstatSync", (path: fs.PathLike, options?: fs.StatOptions) => {
     if (path === system || path === "/etc") return stat("/", options);
-    if (path === policy) return Object.assign(stat(source, options)!, { uid: 0, mode: 0o100644 });
+    if (path === policy) return Object.assign(stat(source, options)!, { uid: policyUid, mode: 0o100644 });
     return stat(path, options);
   });
   t.mock.method(fs, "readdirSync", (...args: Parameters<typeof list>) => args[0] === system ? ["opencode.json"] : list(...args));
@@ -45,7 +46,7 @@ function setup(t: TestContext, extraEnv: Record<string, string> = {}) {
   writeFileSync(command, `#!/bin/sh\nPERMISSION_FIXTURE_VERSION=2.4.2 PERMISSION_FIXTURE_LOG='${log}' exec '${process.execPath}' '${FIXTURE}' "$@"\n`, { mode: 0o755 });
   const launcher = createCliTurnLauncher({ agents: { opencode: { command, args: [] } }, env: { ...reviewerEnvironment({ ...process.env }), ...extraEnv }, workRoot: dir });
   const launches = () => { try { return readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as { argv: string[]; env: string[]; configDir: string | null }); } catch { return []; } };
-  return { dir, launcher, launches };
+  return { dir, command, launcher, launches };
 }
 
 test("an OpenCode 2 reviewer turn runs only after the configuration check, and every launch carries --standalone and the isolation variables", posixFixture, async t => {
@@ -98,9 +99,73 @@ test("a non-Linux host without a managed policy directory refuses before debug c
   try {
     const launch = { command: process.execPath, prefix: ["-e", "require('node:fs').writeFileSync(process.argv[1], '')", marker] };
     assert.deepEqual(await verifyOpenCodeIsolation({ launch, cwd: base, env: {} }), { ok: false, reason: "OpenCode 2 requires the Linux /etc/opencode managed policy" });
+    await assert.rejects(prepareOpenCodeMemberIsolation(launch, base, base), /requires the Linux .* managed policy/);
+    assert.deepEqual(fs.readdirSync(base), []);
     assert.equal((await verifyOpenCodeIsolation({ launch: { command: "sudo", prefix: [] }, cwd: base, env: {} })).ok, false);
     assert.equal(existsSync(marker), false);
   } finally { rmSync(base, { recursive: true, force: true }); }
+});
+
+test("direct members accept only safe workspace instruction files and reject other host-owned sources", posixFixture, async t => {
+  const { dir, command } = setup(t);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cwd = join(dir, "workspace");
+  mkdirSync(cwd);
+  const agents = join(cwd, "AGENTS.md");
+  writeFileSync(agents, "Rules");
+  symlinkSync(agents, join(cwd, "CLAUDE.md"));
+  const launch = { command, prefix: [] };
+  const checked = await prepareOpenCodeMemberIsolation(launch, cwd, dir);
+  assert.ok(checked);
+  try {
+    assert.deepEqual(JSON.parse(checked.OPENCODE_CONFIG_CONTENT), { instructions: [realpathSync(agents)] });
+    const other = await prepareOpenCodeMemberIsolation(launch, cwd, dir);
+    assert.ok(other);
+    try { assert.notEqual(other.OPENCODE_CONFIG_DIR, checked.OPENCODE_CONFIG_DIR); }
+    finally { removeOpenCodeMemberConfig(other); }
+    assert.ok(existsSync(checked.OPENCODE_CONFIG_DIR));
+  } finally { removeOpenCodeMemberConfig(checked); }
+  const outside = { type: "directory", path: realpathSync(cwd) };
+  writeFileSync(command, `#!/bin/sh\nprintf '%s\\n' '${JSON.stringify([outside])}'\n`, { mode: 0o755 });
+  await assert.rejects(prepareOpenCodeMemberIsolation(launch, cwd, dir), /unexpected configuration source/);
+});
+
+test("a direct member requires root ownership of the managed policy before debug config", posixFixture, async t => {
+  const { dir, command, launches } = setup(t, {}, uid || 65534);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const session = join(dir, "session");
+  await assert.rejects(prepareOpenCodeMemberIsolation({ command, prefix: [] }, dir, session), /opencode\.json is owned by uid/);
+  assert.deepEqual(launches(), []);
+  assert.equal(existsSync(session), false);
+});
+
+test("a writable ancestor of the private member config refuses before debug config", posixFixture, async t => {
+  const { dir, command, launches } = setup(t);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const parent = join(dir, "shared");
+  mkdirSync(parent);
+  chmodSync(parent, 0o775);
+  await assert.rejects(prepareOpenCodeMemberIsolation({ command, prefix: [] }, dir, parent), /writable by its group or others/);
+  assert.deepEqual(launches(), []);
+  assert.deepEqual(fs.readdirSync(parent), []);
+});
+
+test("startup reclaims preflight directories from dead managers while preserving live and recorded sessions", posixFixture, t => {
+  const sessions = mkdtempSync(join(tmpdir(), "opencode-recovery-"));
+  t.after(() => rmSync(sessions, { recursive: true, force: true }));
+  const stopped = spawnSync(process.execPath, ["--version"]);
+  assert.equal(stopped.status, 0);
+  const preflight = (pid: number, recorded = false) => {
+    const session = join(sessions, randomUUID());
+    mkdirSync(session);
+    if (recorded) writeFileSync(join(session, "meta.sealed"), "");
+    return mkdtempSync(join(session, `opencode-config-${pid}-`));
+  };
+  const orphan = preflight(stopped.pid), recorded = preflight(stopped.pid, true), active = preflight(process.pid);
+  removeAbandonedOpenCodePreflights(sessions);
+  assert.equal(existsSync(orphan), false);
+  assert.equal(fs.readdirSync(sessions).length, 2);
+  assert.ok(existsSync(recorded) && existsSync(active));
 });
 
 test("the managed policy must protect both actions before debug config can run", posixFixture, async t => {
@@ -221,6 +286,7 @@ test("the configuration check accepts only the host's private empty directory an
 
     writeFileSync(join(own, "late.js"), "");
     assert.equal(check(sources({ type: "directory", path: own }), { hostDir: own }).ok, false, "the host directory is not empty");
+    assert.equal(check(sources({ type: "directory", path: rootLike }), { hostDir: own, trustedUids }).ok, false, "the private directory must still be empty if the binary omits it");
     rmSync(join(own, "late.js"));
     chmodSync(own, 0o755);
     assert.equal(check(sources({ type: "directory", path: own }), { hostDir: own }).ok, false, "the host directory is readable by others");

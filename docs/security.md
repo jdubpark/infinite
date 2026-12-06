@@ -762,17 +762,23 @@ every turn the host runs `opencode debug config --standalone` through the same
 launch and accepts it only when every source with a path is root-owned with
 no group or other write bit on it or its ancestors (or is that private empty
 directory), and at most one source has no path and that one equals, key for
-key, the `OPENCODE_CONFIG_CONTENT` the host passed (for a member, the
-wrapper's instructions-only document naming the workspace's `AGENTS.md` and
-`CLAUDE.md`). A well-known (integration) document has no path and lives in the
-agent-owned data directory, so the allowlist refuses it. Behind sudo the host
+key, the `OPENCODE_CONFIG_CONTENT` the host passed. A well-known integration
+document has no path and lives in the agent-owned data directory, so the
+allowlist refuses it. Behind sudo the host
 first checks the wrapper itself, before running anything: the executable and
 its ancestors are root-owned and not writable by others, it holds the
 isolation `export` line, and the directory that line names is root-owned and
 empty. A failure names the deploy step. The result is never cached. A launch
-that fails the check is `unsupported`: no agents listing and no turn run. OpenCode 2 members get the same wrapper
-isolation and check, and a host without the sudo wrapper refuses them. The
-agent account's OpenCode data directory (database, `auth.json`) and its
+that fails the check is `unsupported`: no agents listing and no turn run.
+
+For a direct OpenCode 2 member, the host creates a private, empty configuration
+directory for the launch. It filters inherited `OPENCODE_*` variables and
+passes eligible workspace `AGENTS.md` and `CLAUDE.md` paths in an
+instructions-only document. The member uses the same isolation settings as
+the configuration check. The host removes the directory on exit or launch
+failure. Behind sudo, members require the root-owned isolating wrapper.
+
+The agent account's OpenCode data directory (database, `auth.json`) and its
 `~/.agents` skills stay readable. Before `opencode debug config --standalone`
 runs, the host also checks the root-owned `/etc/opencode/opencode.json` managed
 policy on Linux (regular file, sole entry in `/etc/opencode`, `0644`, root-owned

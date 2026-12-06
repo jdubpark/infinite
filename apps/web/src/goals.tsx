@@ -9,6 +9,8 @@ import { requestStore } from "./requests";
 import { LinearTracking } from "./linear";
 import { DictationNotice, MicButton, useDictation } from "./dictation";
 import { GoalMetricsPanel } from "./goal-metrics";
+import { CreateCriteria, GoalCriteriaPanel, clearCriteriaRequests } from "./goal-criteria";
+import { creationCriteria, draftOfInput, objectiveRefusal, type CriterionDraft, type CriterionInput } from "./goal-criteria-model";
 import { EvidenceSource, Lineup, TeamBriefView, workerStatus, type TeamListItem } from "./teams";
 
 type GoalStatus = "running" | "needs-input" | "paused" | "blocked" | "ready-for-review" | "no-opportunity" | "limit-reached" | "cancelled" | "achieved";
@@ -24,12 +26,12 @@ export type ProductGoal = Omit<GoalInput, "maxRuns"> & {
   steering: { text: string; revision: number; at: string }[]; events: { at: string; text: string }[];
   outcomes: { result: GoalResult; summary: string; evidence: string; at: string; revision: number; verdictId?: string }[];
 };
-type CreateRequest = Omit<GoalInput, "parallelism"> & { requestId: string };
+type CreateRequest = Omit<GoalInput, "parallelism"> & { requestId: string; criteria?: CriterionInput[]; promote?: true };
 type GoalRequest = { requestId: string; revision: number; action: "pause" | "resume" | "cancel" | "steer" | "outcome" | "extend"; text?: string; result?: GoalResult; summary?: string; evidence?: string; minutes?: number; verdictId?: string; continue?: true };
 const creations = requestStore<CreateRequest, { id: string }>();
 const mutations = requestStore<GoalRequest, { id: string }>();
 const inFlight = new Set<string>();
-export function clearGoalRequests(machine: string) { creations.clearMachine(machine); mutations.clearMachine(machine); }
+export function clearGoalRequests(machine: string) { creations.clearMachine(machine); mutations.clearMachine(machine); clearCriteriaRequests(machine); }
 const rejected = (error: unknown) => error instanceof ApiError && error.status >= 400 && error.status < 500;
 const labels: Record<GoalStatus, string> = { running: "Working", "needs-input": "Needs your input", paused: "Paused", blocked: "Blocked", "ready-for-review": "Ready for your review", "no-opportunity": "No opportunity found", "limit-reached": "Limit reached", cancelled: "Cancelled", achieved: "Outcome recorded: achieved" };
 const outcomeLabels: Record<GoalResult, string> = { achieved: "Achieved", "not-achieved": "Not achieved", inconclusive: "Inconclusive" };
@@ -84,6 +86,7 @@ export function GoalCreate({ me, connected, done }: { me: Me; connected: boolean
   const [evidence, setEvidence] = useState(pending?.evidence.join("\n") ?? "");
   const [limits, setLimits] = useState({ maxRuns: pending?.maxRuns ?? 3, maxMinutes: pending?.maxMinutes ?? 60, maxTotalMinutes: pending?.maxTotalMinutes ?? pending?.maxMinutes ?? 60, extendMinutes: pending?.extendMinutes ?? 0, maxMembers: pending?.maxMembers ?? 24 });
   const [busy, setBusy] = useState(false), [error, setError] = useState("");
+  const [criteria, setCriteria] = useState<CriterionDraft[]>(() => pending?.criteria?.map(draftOfInput) ?? []), [promote, setPromote] = useState(pending?.promote === true);
   const objectiveDictation = useDictation({ me, value: objective, onChange: setObjective, maxLength: 12000, disabled: busy || Boolean(pending) || me.role !== "owner" });
   const project = me.projects.find(value => value.id === projectId);
   const configured = Boolean(me.goals?.enabled && me.teams?.lineup && (project?.team?.checks.length || project?.team?.establishChecks));
@@ -94,11 +97,13 @@ export function GoalCreate({ me, connected, done }: { me: Me; connected: boolean
     setError("");
     const nonGoalEntries = entries(nonGoals), pathEntries = entries(allowedPaths), evidenceEntries = entries(evidence);
     if (!pending && (nonGoalEntries.length > 20 || evidenceEntries.length > 20 || pathEntries.length > 32 || nonGoalEntries.some(value => value.length > 1000) || pathEntries.some(value => value.length > 300) || evidenceEntries.some(value => value.length > 2000))) { setError("Use up to 20 non-goals (1,000 characters each), 20 evidence entries (2,000 each), and 32 paths (300 each)."); return; }
-    const request = pending ?? creations.begin(machine, { requestId: crypto.randomUUID(), projectId, title: title.trim() || objective.trim().split("\n")[0].slice(0, 100), ...(project?.linear?.enabled && linearIssueId.trim() ? { linearIssueId: linearIssueId.trim() } : {}), objective: objective.trim(), successCriteria: successCriteria.trim(), nonGoals: nonGoalEntries, allowedPaths: pathEntries, evidence: evidenceEntries, ...limits });
+    const objectiveCriteria = creationCriteria(pending ? [] : criteria, project?.team?.checks ?? [], promote);
+    if (objectiveCriteria.error !== undefined) { setError(objectiveCriteria.error); return; }
+    const request = pending ?? creations.begin(machine, { requestId: crypto.randomUUID(), projectId, title: title.trim() || objective.trim().split("\n")[0].slice(0, 100), ...(project?.linear?.enabled && linearIssueId.trim() ? { linearIssueId: linearIssueId.trim() } : {}), objective: objective.trim(), successCriteria: successCriteria.trim(), nonGoals: nonGoalEntries, allowedPaths: pathEntries, evidence: evidenceEntries, ...limits, ...objectiveCriteria.value });
     if (inFlight.has(request.requestId)) return;
     inFlight.add(request.requestId); setBusy(true);
     try { const goal = await api<ProductGoal>("/goals", request); if (creations.complete(machine, request.requestId, { id: goal.id }) && mounted.current) done(goal.id); }
-    catch (failure) { creations.fail(machine, request.requestId, (failure as Error).message, rejected(failure)); }
+    catch (failure) { creations.fail(machine, request.requestId, objectiveRefusal(failure), rejected(failure)); }
     finally { inFlight.delete(request.requestId); if (mounted.current) setBusy(false); }
   }
   return <div className="team-page team-create goal-create"><p className="team-eyebrow">New product goal</p><h1>What should improve?</h1><p className="quiet">Give the team an outcome and the evidence it should use. Starting a goal authorizes work within the scope and limits below.</p><GoalSetup me={me} />{me.role !== "owner" && <p className="team-notice">An owner key is required to start a goal.</p>}{creation.result && <p role="status">Goal started. <button className="text-button" onClick={() => done(creation.result!.id)}>Open goal</button></p>}<form onSubmit={submit}><fieldset disabled={busy || Boolean(pending) || me.role !== "owner"}>
@@ -111,6 +116,7 @@ export function GoalCreate({ me, connected, done }: { me: Me; connected: boolean
     <label htmlFor="goal-paths">Allowed files and folders</label><textarea id="goal-paths" rows={3} required value={allowedPaths} onChange={event => setAllowedPaths(event.target.value)} aria-describedby="goal-paths-help" /><p id="goal-paths-help" className="form-note">One repository-relative path per line. A single dot (.) allows changes across the entire project.</p>
     <label htmlFor="goal-non-goals">Non-goals <span className="quiet">(optional)</span></label><textarea id="goal-non-goals" rows={3} value={nonGoals} onChange={event => setNonGoals(event.target.value)} placeholder="What should the team leave out? One item per line." />
     <label htmlFor="goal-evidence">Evidence and context <span className="quiet">(optional)</span></label><textarea id="goal-evidence" rows={4} value={evidence} onChange={event => setEvidence(event.target.value)} placeholder="One link, repository reference, or observation per line." />
+    <CreateCriteria drafts={criteria} checks={project?.team?.checks ?? []} promote={promote} pending={pending} change={setCriteria} changePromote={setPromote} />
     <h2 className="goal-form-heading">Work limits</h2><div className="goal-limits-grid">{([
       { key: "maxRuns", label: "Maximum cycles", min: 1, max: 10 },
       { key: "maxMinutes", label: "Time limit (minutes)", min: 5, max: 1440 },
@@ -188,6 +194,7 @@ export function GoalDetail({ id, me, connected, teams, teamsStale, refreshGoals,
       {goal.reason && !provisional && <p className="team-notice" role="status">{goal.reason}</p>}
       <LinearTracking tracking={goal.linear} stale={view.stale} />
       <section className="team-section"><h2>Desired outcome</h2><p className="team-prose">{goal.objective}</p><h3 className="goal-subheading">Success criteria</h3><p className="team-prose">{goal.successCriteria}</p><p className="goal-honesty">Reviewed code and passing checks are implementation evidence. Only a recorded human assessment establishes the product outcome here.</p></section>
+      <GoalCriteriaPanel goalId={id} stamp={goal.updatedAt} checks={me.projects.find(project => project.id === goal.projectId)?.team?.checks ?? []} canEdit={fresh && me.role === "owner"} />
       <section className="team-section"><h2>Work limits</h2><dl className="goal-budget"><div><dt>Cycles started</dt><dd>{goal.maxRuns !== undefined ? `${goal.cycles.length} / ${goal.maxRuns}` : `${goal.cycles.length} (standing)`}</dd></div><div><dt>Agent members</dt><dd>{goal.memberCount} / {goal.maxMembers}</dd></div><div><dt>Workers</dt><dd>{workerStatus(goal.parallelism, active?.workers)}<small>The PM and coordinator adjust workers as work changes.</small></dd></div><div><dt>{goal.standing ? "Cadence" : "Deadline"}</dt><dd>{goal.standing ? <>Every {goal.standing.cadenceMinutes} minutes<small>Standing goal · no goal-level deadline</small></> : <>{date(goal.deadlineAt)}<small>{goal.maxMinutes} minutes from creation{goal.ceilingAt && <> · ceiling {date(goal.ceilingAt)}</>}</small></>}</dd></div>{usageEnabled(me) && goal.usage && <div><dt>Agent spend</dt><dd><UsageFigure usage={goal.usage.total.messages || goal.usage.unmeasuredMembers === 0 ? goal.usage.total : undefined} />{goal.usage.unmeasuredMembers > 0 && <small>{goal.usage.unmeasuredMembers} {goal.usage.unmeasuredMembers === 1 ? "member" : "members"} unmeasured and excluded</small>}</dd></div>}</dl></section>
       {usageEnabled(me) && goal.tasks && goal.tasks.length > 0 && <section className="team-section"><div className="team-section-heading"><h2>Tasks</h2><span className="quiet">{goal.tasks.length} across {goal.cycles.length} {goal.cycles.length === 1 ? "cycle" : "cycles"}</span></div><ul className="cost-goal-tasks">{goal.tasks.map(task => { const cycle = teams.find(team => team.id === task.teamId); const teamTask = cycle?.tasks.find(value => value.id === task.taskId); return <li key={task.teamId + "/" + task.taskId}><div className="cost-goal-task-head"><strong>{task.title}</strong><button className="text-button" onClick={() => openTeam(task.teamId)}>Cycle {goal.cycles.find(value => value.teamId === task.teamId)?.cycle ?? "?"} <ArrowUpRight size={14} /></button></div><TaskCostRow teamId={task.teamId} taskId={task.taskId} usage={task.usage} rating={teamTask?.ownerRating} canRate={canControl && me.role === "owner" && teamTask?.status !== "pending"} /></li>; })}</ul></section>}
       {goal.activeTeamId && <section className="team-section goal-active-cycle"><div className="team-section-heading"><h2>Active cycle</h2><button className="text-button" onClick={() => openTeam(goal.activeTeamId!)}>Open team <ArrowUpRight size={16} /></button><span className="team-freshness" role="status">{teamsStale ? active ? "Team details may be out of date. Open the team for its current state." : "Can’t reach the host. Team details haven’t loaded." : ""}</span></div><p><strong>{active?.title ?? "Team cycle"}</strong></p>{active && <p className="quiet">{active.status.replaceAll("-", " ")}</p>}{openDecisions.length > 0 && <div className="team-notice"><strong>{openDecisions.length} {openDecisions.length === 1 ? "decision needs" : "decisions need"} your input.</strong>{openDecisions.map(decision => <p key={decision.id}>{decision.question}</p>)}<button className="text-button" onClick={() => openTeam(goal.activeTeamId!)}>Answer in the team <ArrowUpRight size={15} /></button></div>}<LinearTracking tracking={active?.linear} stale={teamsStale} compact />{activeBrief && <TeamBriefView brief={activeBrief} />}</section>}

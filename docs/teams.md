@@ -1146,7 +1146,7 @@ The project's `eval` block takes these fields. They are read only for a `github`
 
 | Field | Limit | Default | Meaning |
 |---|---|---|---|
-| `providerBudgets` | `claude`, `codex`, `opencode`: `{ usd: 0..100000, period: "day" \| "week" \| "month" }` | off (`period` defaults to `"day"`) | Per-provider USD spend caps enforced fail-closed from `UsageService` alongside host `usage.budgets`. |
+| `providerBudgets` | `claude`, `codex`, `opencode`, `antigravity`: `{ usd: 0..100000, period: "day" \| "week" \| "month" }` | off (`period` defaults to `"day"`) | Per-provider USD spend caps enforced fail-closed from `UsageService` alongside host `usage.budgets`. |
 | `trialsPerDay` | 1 to 50 | off | Optional secondary safety cap on trials per UTC day, kept for backwards compatibility and providers without USD metering. |
 | `trialMinutes` | 10 to 240 | 45 | Minutes a trial's member may run before it ends `timeout`. |
 | `candidateProfiles` | up to 8 model profiles | none | Profiles that the lineup does not have. A baseline job may use them, and no prompt shows them. |
@@ -1157,7 +1157,7 @@ The host configuration has one new block, `eval.member`, beside `eval.grader`:
 |---|---|---|
 | `prefix` | a command and its arguments | The eval launcher. The host runs `prefix` with the operation and `--` after its arguments. |
 | `root` | an absolute path | The launcher's root. Trials live in `root/trials`. |
-| `agents` | `claude`, `codex`, and `opencode` | The launch of each provider as the eval account. Grok and Demo have no eval launch. |
+| `agents` | `claude`, `codex`, `opencode`, and `antigravity` | The launch of each provider as the eval account. Grok and Demo have no eval launch. |
 | `canaries` | up to 32 absolute paths | Files that the eval account must not read. |
 
 #### Baseline jobs
@@ -1173,7 +1173,7 @@ A baseline request has these fields. The schema is strict.
 | `limits.maxWallMinutes` | 10 to 43,200 | none, required |
 | `windows`, `expiresAt` | as for a validate job; `expiresAt` up to 30 days ahead | any hour; 30 days |
 
-A profile must belong to a provider that has an eval launch (`claude`, `codex`, or `opencode`). It must be in the project's lineup pools or in `candidateProfiles`. A `contributor` profile also needs the project's `routing.allowContributor`. Any other profile is `409` `profile-not-approved`. Pinned guidance, forced knowledge, and prompt overrides are not in this slice.
+A profile must belong to a provider that has an eval launch (`claude`, `codex`, `opencode`, or `antigravity`). It must be in the project's lineup pools or in `candidateProfiles`. A `contributor` profile also needs the project's `routing.allowContributor`. Any other profile is `409` `profile-not-approved`. Pinned guidance, forced knowledge, and prompt overrides are not in this slice.
 
 **Create.** A request id with the same body returns the same job. The same id with another body is `409` `request-conflict`. A project whose baseline job is `scheduled`, `running`, `paused`, or `blocked` gets `409` `job-active`. A validate job does not count. A baseline job reads the dev set only and skips holdout tasks (see [Eval comparisons](#eval-comparisons)). At creation the job fixes its plan: `planned.tasks` is the number of valid dev-set tasks the filter selects, at most `maxTasks`, and `planned.trials` is the smaller of `limits.maxTrials` and tasks times configurations times `trialsPerTask`.
 

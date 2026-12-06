@@ -69,6 +69,7 @@ export const PERMISSION_CLASS_LISTS = {
     ".ssh", ".aws", ".azure", ".config/gcloud", ".config/gh", ".config/hub", ".docker/config.json", ".npmrc", ".netrc",
     ".git-credentials", ".gnupg", ".kube", ".pypirc", ".gem/credentials", ".cargo/credentials", ".cargo/credentials.toml",
     ".password-store", "Library/Keychains", ".codex/auth.json", ".claude/.credentials.json", ".local/share/opencode/auth.json",
+    ".gemini/antigravity-cli/antigravity-oauth-token",
     ".config/op", ".terraform.d/credentials.tfrc.json", ".vault-token", ".config/infinite", "etc/ssl/private", "etc/shadow",
   ],
   paymentCommands: [

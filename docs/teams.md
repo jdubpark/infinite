@@ -3517,16 +3517,21 @@ installs it before rolling out OpenCode 2 members or permission reviewer turns.
 The host refuses the launch and reports the deployment step if the policy check
 fails. See the [Ubuntu deployment guide](../deploy/ubuntu/README.md).
 
-OpenCode 2 members require the root-owned sudo wrapper. For `--standalone`
-launches, the wrapper filters `OPENCODE_*` variables, selects an empty
-root-owned configuration directory, and disables project and Claude Code
-configuration. It passes paths to the workspace's `AGENTS.md` and `CLAUDE.md`,
-when present, as an `instructions` list in `OPENCODE_CONFIG_CONTENT`. The
-managed policy also withholds providers and models supplied by integrations.
-Custom provider definitions must come from trusted configuration. The host
-checks the wrapper and the sources reported by `debug config` before starting a
-member. It accepts root-owned protected paths and at most one pathless source
-that matches the host's supplied configuration or the wrapper's instructions.
+For a direct OpenCode 2 member, the host creates a private, empty configuration
+directory for that launch and removes it when the member exits or the launch
+fails. The directory and its ancestors must belong to root or the host account.
+Group or other write access is allowed only on sticky ancestor directories such
+as `/tmp`. A sudo member requires the root-owned wrapper and its empty root-owned
+configuration directory. Both launchers filter `OPENCODE_*` variables, disable
+project and Claude Code configuration, and pass eligible `AGENTS.md` and
+`CLAUDE.md` files from the workspace as an `instructions` list in
+`OPENCODE_CONFIG_CONTENT`. Direct launches accept regular files in workspaces
+whose paths use only letters, digits, underscores, periods, slashes and
+hyphens. They skip symlinked instruction files. The host runs `debug config`
+and starts the member with the same isolation settings. A
+pathless document must match the supplied instructions. The managed policy
+also withholds providers and models supplied by integrations. Custom provider
+definitions must come from trusted configuration.
 
 The host reads `opencode --version` through the configured launcher with a five
 second timeout and a 4 KiB output limit. A successful read is cached for up to

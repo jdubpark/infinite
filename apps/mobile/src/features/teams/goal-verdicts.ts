@@ -16,5 +16,11 @@ export const resultText = (assessment: Pick<GoalAssessment, "result" | "evaluato
 export const criterionState = (state: ComposedState) => state === "pending-owner" ? "Waiting for you" : ASSESSED_LABELS[state];
 export const newestVerdictId = (cycles: { assessment?: GoalAssessment }[]) => [...cycles].reverse().find(cycle => cycle.assessment)?.assessment?.verdictId;
 export const ownerOutcomeLabel = (outcome: { verdictId?: string }, label: string) => outcome.verdictId ? `Your assessment: ${label}` : label;
+export type OutcomePart = "reason" | "provisional-stop" | "outcome-form" | "wait-note";
+export function outcomeParts(input: { provisional: boolean; stopped: boolean; role?: string; reason?: string }): OutcomePart[] {
+  if (!input.role) return [];
+  if (input.role === "viewer") return input.provisional && input.reason ? ["reason"] : [];
+  return [...(input.provisional ? ["provisional-stop" as const] : []), input.provisional || input.stopped ? "outcome-form" : "wait-note"];
+}
 export const awaitsProvisionalAnswer = (goal: Pick<AssessedGoal, "stopReason" | "status" | "cycles">) =>
   goal.stopReason === "provisional-met" && goal.status !== "achieved" && newestVerdictId(goal.cycles) !== undefined;

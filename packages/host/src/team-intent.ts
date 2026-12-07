@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { chooseIntentChecker } from "./evaluator-profiles.js";
+import { blobReader } from "./git-stream.js";
+import { passReads, passSubjects, receiptsFor, type BlobResult } from "./objective-receipts.js";
 import { correctionFeedback, intentCheckerPromptSpec, intentContext } from "./intent-prompt.js";
 import type { TeamPromptSection } from "./team-prompt-sections.js";
 import type { IntentContext } from "./intent-prompt.js";
@@ -10,8 +12,11 @@ import {
   criteriaDue,
   intentApplied,
   intentDecision,
+  intentScouts,
   releaseIntentQuestions,
+  scoutReceiptHandle,
   screenIntentReport,
+  settleIntentScouts,
   skipIntentCheck,
 } from "./objective-intent.js";
 import type {
@@ -25,9 +30,11 @@ import type {
   IntentStatement,
 } from "./objective-intent.js";
 import { heldRecordState, writeHeldRecord } from "./objective-holder.js";
-import type { ObjectiveState, ObjectiveUnavailable } from "./objective-record.js";
+import { REGISTER_OPS, objectiveError, type ObjectiveState, type ObjectiveUnavailable } from "./objective-record.js";
 import { planRunObjective, runObjectiveNote } from "./objective-runs.js";
 import type { ObjectiveRecord } from "./objective-types.js";
+import type { ReadRequest } from "./read-request.js";
+import type { ReadStepFinding, ReadStepSpec, TeamReadPool } from "./team-read-pool.js";
 import type { Project, Provider } from "./types.js";
 import type { TeamCommand, TeamDecision, TeamMember, TeamModelProfile, TeamReport, TeamRun } from "./team-types.js";
 import { TeamError, assertMemberReadOnly } from "./team-workspace.js";
@@ -40,8 +47,10 @@ export type IntentCheckState = {
   failures: 0 | 1 | 2; checkerMemberId?: string; decisionId?: string; correctedMemberId?: string; reason?: IntentSkipReason;
   screened?: Partial<Record<IntentScreenDrop, number>>;
 };
-export type IntentHolder = { run: TeamRun; intentCheck?: IntentCheckState; objectiveRecord?: unknown; objectiveNotice?: ObjectiveUnavailable };
+export type IntentHolder = { run: TeamRun; intentCheck?: IntentCheckState; objectiveRecord?: unknown; objectiveNotice?: ObjectiveUnavailable;
+  readSpecs?: Record<string, Record<string, ReadStepSpec>>; readFindings?: Record<string, ReadStepFinding> };
 export type IntentHost = {
+  readPool: TeamReadPool;
   prepare(holder: IntentHolder, role: "project-manager" | "intent-checker", feedback: string | undefined,
     onPrepared: (member: TeamMember) => void, prebuilt?: { prompt: string; promptSections?: TeamPromptSection[]; profile: TeamModelProfile }): void;
   consume(holder: IntentHolder, member: TeamMember): void;
@@ -100,6 +109,7 @@ function statementOf(record: ObjectiveRecord): IntentStatement {
 
 export class TeamIntent {
   goals?: GoalRecordPort;
+  private readonly reader = blobReader(() => this.host.prefix());
 
   constructor(private readonly host: IntentHost) {}
 
@@ -131,6 +141,41 @@ export class TeamIntent {
       case "correcting": return state.correctedMemberId === undefined ? this.correct(holder, state) : false;
       case "accepting": return this.consumeHeld(holder, state);
       default: return false;
+    }
+  }
+
+  async settleReads(holder: IntentHolder): Promise<void> {
+    const { run, intentCheck: state } = holder;
+    if (!state || state.revision !== run.revision || (state.status !== "correcting" && state.status !== "waiting") || state.correctedMemberId) return;
+    const request = run.reads?.requests.find(item => item.id === state.checkerMemberId && item.revision === state.revision);
+    if (!request || request.status === "running") return;
+    try {
+      const record = this.readyRecord(holder);
+      if (!record) throw objectiveError("objective-record-invalid");
+      const handle = scoutReceiptHandle(request.id);
+      if (record.log.some(entry => entry.op === REGISTER_OPS.tested && entry.handle === handle)) return;
+      const steps = request.phases.flatMap(phase => phase.steps);
+      if (run.register === "on" && run.blackboard?.tools) {
+        const completed = new Set(steps.filter(step => step.status === "complete").flatMap(step => step.memberIds));
+        if (run.members.some(member => completed.has(member.memberId) && member.entryTools && member.report && (member.entryCursor ?? 0) < member.cursor)) return;
+      }
+      const ids = new Set(steps.map(step => step.id));
+      const subjects = passSubjects(record, "reviewed").filter(item => item.subject === "assumption" && ids.has(item.id));
+      const head = run.baseCommit;
+      const blobs = new Map<string, BlobResult>();
+      const signal = AbortSignal.timeout(30_000);
+      await Promise.all(passReads(subjects, head).filter(target => target.commit === head).map(async ({ commit, path }) => {
+        blobs.set(`${commit}:${path}`, await this.reader.read(run.workspace, commit, path, signal));
+      }));
+      const at = now();
+      const receipts = receiptsFor(subjects, { runId: run.id, revision: state.revision, kind: "reviewed", checks: run.checks,
+        configured: this.configured(run), at, head, blobs });
+      const current = this.readyRecord(holder);
+      if (!current) throw objectiveError("objective-record-invalid");
+      this.writeRecord(holder, current, settleIntentScouts(current, request, receipts, run.id, at));
+      this.host.save(holder);
+    } catch (error) {
+      this.host.block(holder, error);
     }
   }
 
@@ -204,6 +249,7 @@ export class TeamIntent {
         return true;
       case "accepting":
       case "correcting":
+        if (state.status === "correcting" && (!state.correctedMemberId || member.memberId === state.planMemberId)) return true;
         state.status = state.reason ? "skipped" : "done";
         this.host.save(holder);
         return false;
@@ -350,7 +396,10 @@ export class TeamIntent {
       this.lateSkip(holder, state, "record-unavailable");
       return true;
     }
-    const feedback = correctionFeedback(record, applied, decision ?? holder.run.decisions.find(item => item.id === state.decisionId));
+    const request = holder.run.reads?.requests.find(item => item.id === state.checkerMemberId && item.revision === state.revision);
+    if (request && (request.status === "running" || !record.log.some(entry => entry.op === REGISTER_OPS.tested && entry.handle === scoutReceiptHandle(request.id)))) return true;
+    const findings = request && this.host.readPool.formatFindingsFeedback(holder, state.revision, request.id);
+    const feedback = correctionFeedback(record, applied, decision ?? holder.run.decisions.find(item => item.id === state.decisionId), findings);
     state.status = "correcting";
     this.host.prepare(holder, "project-manager", feedback, member => {
       state.correctedMemberId = member.memberId;
@@ -415,10 +464,23 @@ export class TeamIntent {
       current = applied.record;
       waitingId = applied.decision ? decisionId : undefined;
     }
+    const applied = existing ?? intentApplied(current, checker)!;
+    const scouts = intentScouts(applied);
+    if (scouts.length && !holder.run.reads?.requests.some(item => item.id === checker)) {
+      const agentProfileId = this.host.readPool.defaultProfile(holder.run);
+      const steps: ReadRequest["phases"][number]["steps"] = scouts.map(({ id, item }) => {
+        const source = report.items[item]!;
+        return { id, title: `Check assumption ${id}`, output: "findings", ...(agentProfileId ? { agentProfileId } : {}),
+          instructions: `${source.scout}\nAssumption: ${source.assumption.statement}\nIt would be refuted by: ${source.assumption.refutedBy}` };
+      });
+      const admitted = this.host.readPool.admit(holder, { requestId: checker, requester: { role: "project-manager", memberId: state.planMemberId },
+        request: { kind: "read", summary: "Check the plan's assumptions before the project manager corrects it.", phases: [{ id: "intent", steps }] } });
+      if (!admitted.ok) this.host.event(holder, `The intent scout request was refused. Its assumptions remain unchecked. ${admitted.message}`);
+    }
     const decision = waitingId !== undefined ? intentDecision(current, waitingId) : undefined;
     if (waitingId === undefined || decision === undefined) {
-      state.status = "accepting";
-      this.host.event(holder, INTENT_EVENTS.accepted);
+      state.status = scouts.length ? "correcting" : "accepting";
+      if (!scouts.length) this.host.event(holder, INTENT_EVENTS.accepted);
       this.host.save(holder);
       return;
     }

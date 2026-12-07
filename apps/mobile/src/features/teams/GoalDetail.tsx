@@ -22,7 +22,7 @@ import { useRunRequest } from "./useRunRequest";
 import { buildCurves, NO_NUMBERS_NOTE, omittedText } from "./goal-curve";
 import { CurveRow } from "./GoalCurves";
 import { CostLine, MoneyText } from "../cost/parts";
-import { ASSESSMENT_LABEL, awaitsProvisionalAnswer, countsText, newestVerdictId, ownerOutcomeLabel, REMOTE_CRITERIA_NOTE, resultText, type AssessedGoal } from "./goal-verdicts";
+import { ASSESSMENT_LABEL, awaitsProvisionalAnswer, countsText, newestVerdictId, outcomeParts, ownerOutcomeLabel, REMOTE_CRITERIA_NOTE, resultText, type AssessedGoal } from "./goal-verdicts";
 
 export function GoalDetail({ connection, id }: { connection: Connection; id: string }) {
   const router = useRouter();
@@ -178,12 +178,11 @@ export function GoalDetail({ connection, id }: { connection: Connection; id: str
           <Clamp text={outcome.evidence} lines={3} />
         </View>) : <Text style={t.note}>Not assessed yet.</Text>}
         {provisional ? <Text style={t.note}>{ASSESSMENT_LABEL}. Only your assessment can record the goal as achieved.</Text> : null}
-        {provisional && me?.role === "viewer" && goal.reason ? <Text style={t.warning}>{goal.reason}</Text> : null}
-        {provisional && me && me.role !== "viewer" && verdictId ? <ProvisionalStop key={goal.outcomes.length} reason={goal.reason ?? ""} disabled={!controls.outcome || locked} busy={request.busy}
-          onSubmit={value => send("outcome", "Your outcome assessment", { ...value, verdictId })} /> : null}
-        {me && me.role !== "viewer" ? provisional || goalStopped(goal)
-          ? <OutcomeForm key={goal.outcomes.length} disabled={!controls.outcome || locked} busy={request.busy} onSubmit={value => send("outcome", "Your outcome assessment", provisional && verdictId ? { ...value, verdictId } : value)} />
-          : <Text style={t.note}>Assess once the goal stops.</Text> : null}
+        {outcomeParts({ provisional, stopped: goalStopped(goal), role: me?.role, reason: goal.reason }).map(part => part === "reason" ? <Text key={part} style={t.warning}>{goal.reason}</Text>
+          : part === "provisional-stop" ? <ProvisionalStop key={`${part}-${goal.outcomes.length}`} reason={goal.reason ?? ""} disabled={!controls.outcome || locked} busy={request.busy}
+            onSubmit={value => send("outcome", "Your outcome assessment", verdictId ? { ...value, verdictId } : value)} />
+          : part === "outcome-form" ? <OutcomeForm key={`${part}-${goal.outcomes.length}`} disabled={!controls.outcome || locked} busy={request.busy} onSubmit={value => send("outcome", "Your outcome assessment", provisional && verdictId ? { ...value, verdictId } : value)} />
+          : <Text key={part} style={t.note}>Assess once the goal stops.</Text>)}
       </Section>
 
       {goal.steering.length ? <Section title="Your directions">

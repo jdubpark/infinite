@@ -1,12 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { INTENT_EVENTS, TeamIntent, intentCheckDue } from "../packages/host/src/team-intent.js";
+import { TeamReadPool } from "../packages/host/src/team-read-pool.js";
 import type { IntentHolder, IntentHost, IntentCheckState } from "../packages/host/src/team-intent.js";
-import { goalRecord, runRecord } from "../packages/host/src/objective-record.js";
+import { goalRecord, rebuildVersion, runRecord } from "../packages/host/src/objective-record.js";
+import { applyProposals } from "../packages/host/src/objective-proposals.js";
 import type { GoalRecordPort } from "../packages/host/src/objective-intent.js";
 import { INTENT_DEFAULTS_ANSWER, intentApplied, skipIntentCheck } from "../packages/host/src/objective-intent.js";
 import type { IntentCheckReport, IntentItem } from "../packages/host/src/intent-report.js";
@@ -50,7 +53,7 @@ let sequence = 0;
 function memberOf(run: TeamRun, role: TeamRole, extra: Partial<TeamMember> = {}): TeamMember {
   sequence += 1;
   return {
-    runId: run.id, memberId: `${role}-${sequence}`, role, revision: run.revision, title: role, status: "queued", cwd: "/unused",
+    runId: run.id, memberId: `00000000-0000-4000-8000-${sequence.toString(16).padStart(12, "0")}`, role, revision: run.revision, title: role, status: "queued", cwd: "/unused",
     baseCommit: BASE, prompt: "", sessionId: `session-${sequence}`, stopRequestId: "", cursor: 0,
     modelProfile: role === "intent-checker" ? ASTRA : CLAUDE, ...extra,
   } as unknown as TeamMember;
@@ -66,6 +69,7 @@ type Pending = { perform: (signal: AbortSignal) => Promise<boolean | undefined>;
 type Prepared = { role: string; feedback?: string; prebuilt?: { prompt: string; profile: TeamModelProfile }; member: TeamMember };
 
 class FakeHost implements IntentHost {
+  readonly readPool = new TeamReadPool();
   readonly events: string[] = [];
   readonly prepared: Prepared[] = [];
   readonly consumed: string[] = [];
@@ -295,6 +299,59 @@ test("a report applies once", () => {
   assert.equal(unsaved.run.decisions.length, 1, "the decision is pushed once, from the entry");
   assert.equal(holder.run.decisions.length, 1, "and the first run kept its one decision");
   assert.ok(intentApplied(holder.objectiveRecord as ObjectiveRecord, checker.memberId));
+});
+
+test("a scout-only check holds the plan through partial, failed and contradictory findings across restarts", async () => {
+  for (let seed = 1; seed <= 12; seed++) {
+    const random = mulberry32(seed);
+    const lineup = { ...LINEUP, implementers: [SONNET] };
+    const f = checkingFixture({ lineup, baseCommit: BASE });
+    const items = ["scope", "layout", "format"].map((name): IntentItem => ({
+      ...assumeItem(name), disposition: "scout", scout: `Inspect the repository for the ${name}.`,
+    }));
+    reportChecker(f.intent, f.holder, f.checker, checkReport(items));
+    settle(f.host);
+    let holder = f.holder;
+    let { host, intent } = f;
+    const initial = holder.objectiveRecord as ObjectiveRecord;
+    const requestId = holder.run.reads!.requests[0]!.id;
+    assert.equal(holder.run.reads!.requests.length, 1);
+    const remaining = ["a1", "a2", "a3"];
+    while (remaining.length) {
+      assert.equal(intent.hold(holder, f.pm), true, `seed ${seed}: a replayed held plan waits for the scouts`);
+      await intent.settleReads(holder);
+      intent.step(holder);
+      assert.equal(holder.intentCheck?.correctedMemberId, undefined, `seed ${seed}: a read still waits`);
+      const stepId = remaining.splice(Math.floor(random() * remaining.length), 1)[0]!;
+      const scout = memberOf(holder.run, "scout");
+      holder.run.members.push(scout);
+      assert.equal(host.readPool.markStarted(holder, requestId, stepId, scout.memberId).ok, true);
+      if (stepId === "a2") {
+        const proposal = applyProposals(holder.objectiveRecord as ObjectiveRecord, [{ entryId: randomUUID(), memberId: scout.memberId,
+          revision: 1, authorRole: "scout", summary: "The layout differs.", assumption: { id: stepId, stance: "contradicts" } }],
+        { runId: RUN_ID, configured: [], at: AT });
+        assert.equal(proposal.attached, 1);
+        holder.objectiveRecord = proposal.record;
+      }
+      if (stepId === "a3" && seed % 2 === 0) {
+        assert.equal(host.readPool.failMemberStep(holder, scout.memberId, "Workspace unavailable."), true);
+      } else {
+        assert.equal(host.readPool.settleResult(holder, scout.memberId, { kind: "read-result", output: "findings",
+          partial: stepId === "a3", summary: `Observed ${stepId}.`, evidence: [{ source: "README.md", observation: "The file lists both formats." }] }, randomUUID()).ok, true);
+      }
+      holder = clone(holder);
+      ({ host, intent } = hostAndIntent());
+    }
+    await intent.settleReads(holder);
+    const settled = holder.objectiveRecord as ObjectiveRecord;
+    assert.deepEqual(settled.assumptions.map(item => item.status), ["assumed", "unchecked", "unchecked"], `seed ${seed}`);
+    assert.deepEqual(rebuildVersion(settled, initial.version), initial);
+    await intent.settleReads(holder);
+    assert.equal((holder.objectiveRecord as ObjectiveRecord).version, settled.version);
+    intent.step(holder);
+    assert.match(host.prepared[0]!.feedback ?? "", /Observed a1/);
+    assert.equal(intent.step(holder), false);
+  }
 });
 
 test("the checker cannot block, ask, or post", () => {

@@ -145,6 +145,32 @@ test("a drained journal is not read again while its limit lasts, and its cursor 
   } finally { s.close(); }
 });
 
+test("a renewed provider limit preserves the partial recovery scan of another session", async () => {
+  const s = store();
+  try {
+    const limits = s.open();
+    limits.observe({ provider: "claude", detectedAt: at("10:00"), sessionId: "renewed", confidence: "corroborated" });
+    const manager = sessions({
+      recovering: [
+        { at: at("10:18"), data: claudeStop },
+        { at: at("10:19"), data: { ...claudeStop, failed: true } },
+      ],
+      renewed: [{ at: at("10:17"), data: claudeLimit }],
+    }, 1);
+    const rows: LimitRow[] = [
+      { id: "recovering", provider: "claude", attention: {} },
+      { id: "renewed", provider: "claude", attention: {} },
+    ];
+
+    const now = new Date(at("10:20"));
+    await limits.reconcile(manager, rows, now);
+    assert.deepEqual(limits.active(now).map(limit => limit.detectedAt), [at("10:17")]);
+
+    await limits.reconcile(manager, rows, now);
+    assert.deepEqual(limits.active(now), [], "reading the last page makes the pending recovery eligible to clear the renewed limit");
+  } finally { s.close(); }
+});
+
 test("a Codex terminal turn end does not clear an entry; a native turn end does", async () => {
   const s = store();
   try {

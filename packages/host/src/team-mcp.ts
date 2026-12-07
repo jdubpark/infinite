@@ -18,7 +18,7 @@ const COMPATIBLE_VERSIONS = new Set([PROTOCOL_VERSION, "2025-06-18", "2025-03-26
 const argumentsSchema = z.object({ report: teamReportSchema }).strict();
 const tool = {
   name: "report",
-  description: "Record this assigned team member's final structured report. Wait for the durable success receipt, then stop work. A refusal requires user attention; never bypass it through a shell command or another tool.",
+  description: "Record this assigned team member's final structured report. Wait for the durable success receipt, then stop work. Correct read request validation errors in this tool. A permission denial requires user attention.",
   inputSchema: z.toJSONSchema(argumentsSchema, { target: "draft-7" }),
   outputSchema: outputSchemas.report,
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },

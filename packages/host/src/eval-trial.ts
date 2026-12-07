@@ -345,7 +345,7 @@ async function diffOf(ctx: ValidateContext): Promise<GradeFacts["diff"]> {
 async function numstat(ctx: ValidateContext, to: string): Promise<{ added: number; removed: number } | undefined> {
   const run = await exec(ctx, {
     dir: "task", seconds: PREPARE_SECONDS, keepStdout: true,
-    argv: ["git", "diff", "--numstat", "--no-renames", "--no-ext-diff", "--no-textconv", "-z", "eval-base", to, "--"],
+    argv: ["git", "diff", "--numstat", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "-z", "eval-base", to, "--"],
   });
   if (run.failed) fail("grader-failed");
   if (run.truncated) return undefined;

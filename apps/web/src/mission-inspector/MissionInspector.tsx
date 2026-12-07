@@ -15,6 +15,7 @@ import {
   type ResolvedMissionChild,
 } from "./progress-store";
 import type { MissionStatus } from "../mission-model";
+import { inspectorRoleLabel } from "../team-inspector/model";
 
 export type MissionSubtaskView = {
   id: string;
@@ -742,7 +743,7 @@ function ChildBlackboardPanel({ teamId, formatDate }: { teamId: string; formatDa
                   <strong>blackboard #{entry.seq}</strong>
                   <span>{entry.kind}</span>
                   <span>{authorityLabel(entry.authority)}</span>
-                  <span>{entry.authorRole ?? entry.author}</span>
+                  <span>{entry.authorRole ? inspectorRoleLabel(entry.authorRole) : entry.author}</span>
                   {entry.taskId && <span>task {entry.taskId}</span>}
                   {entry.state !== "active" && <span>{entry.state}</span>}
                   <span>{formatDate(entry.at)}</span>
@@ -774,7 +775,7 @@ function ChildBlackboardPanel({ teamId, formatDate }: { teamId: string; formatDa
                 <strong>blackboard #{detail.head.seq}</strong>
                 <span>{detail.head.kind}</span>
                 <span>{authorityLabel(detail.head.authority)}</span>
-                <span>{detail.head.authorRole ?? detail.head.author}</span>
+                <span>{detail.head.authorRole ? inspectorRoleLabel(detail.head.authorRole) : detail.head.author}</span>
                 <span>r{detail.head.revision}</span>
                 <span>{detail.head.state}</span>
               </div>

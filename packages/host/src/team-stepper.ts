@@ -19,11 +19,11 @@ import { expireQueuedPermissionReview, isBenignFenceError, isBenignStopError, ty
 import type { TeamReviewFeedback } from "./team-review-feedback.js";
 import { recoverableOperationFailure, recoverableUnattributedResult } from "./team-recovery.js";
 import { runtimeUnavailableReason } from "./team-mutations.js";
-import { holdsWorkerSlot, type LimitSwitch, type TeamLauncher } from "./team-launcher.js";
+import { holdsReadSlot, holdsWorkerSlot, type LimitSwitch, type TeamLauncher } from "./team-launcher.js";
 import type { TeamIntent } from "./team-intent.js";
 import type { TeamReplay } from "./team-replay.js";
 import type { TeamVerdicts } from "./team-verdicts.js";
-import { readStepToScout, type TeamReadPool } from "./team-read-pool.js";
+import { READ_POOL_LIMITS, readStepToScout, type TeamReadPool } from "./team-read-pool.js";
 import type { TeamSearchRuntime } from "./team-search-runtime.js";
 import { memberStateReasons, type Stored } from "./teams.js";
 
@@ -32,7 +32,7 @@ export type StepperHost = Pick<TeamKernel, "records" | "manager" | "config" | "c
   readonly limits: Pick<ProviderLimits, "active">;
   readonly linear: Pick<LinearService, "updateTeam"> | undefined;
   readonly replays: Pick<TeamReplay, "judgeStep" | "step" | "end">;
-  readonly intentChecks: Pick<TeamIntent, "failed" | "step">;
+  readonly intentChecks: Pick<TeamIntent, "failed" | "step" | "settleReads">;
   readonly verdicts: Pick<TeamVerdicts, "recover" | "failed" | "step" | "reviewed">;
   readonly readPool: TeamReadPool;
   readonly searchRuntime: Pick<TeamSearchRuntime, "onTick">;
@@ -43,6 +43,7 @@ export type StepperHost = Pick<TeamKernel, "records" | "manager" | "config" | "c
   startPublication(stored: Stored): boolean;
   currentDate(): Date;
   hasLaunch(member: TeamMember): boolean;
+  stopCappedRead(stored: Stored, member: TeamMember): Promise<boolean>;
   stopped(member: TeamMember): Promise<WorkerState | undefined>;
   readMemberJournal(stored: Stored, member: TeamMember, exited?: boolean, singlePage?: boolean): ReturnType<TeamLauncher["readMemberJournal"]>;
   memberStopped(stored: Stored, member: TeamMember, reason: MemberStopReason, detail?: MemberStopDetail): boolean;
@@ -266,6 +267,10 @@ export class TeamStepper {
             continue;
           }
           const { page, limit } = this.host.readMemberJournal(stored, member);
+          if (member.role === "scout" && !member.report && await this.host.stopCappedRead(stored, member)) {
+            if (stored.pending) return;
+            continue;
+          }
           if (!member.report && limit) {
             await this.host.switchLimitedMember(stored, member, limit);
             if (stored.pending || run.status === "blocked") return;
@@ -323,7 +328,19 @@ export class TeamStepper {
               }
               member.status = "stopped";
               if (this.host.memberStopped(stored, member, "no-report")) { this.host.save(stored); continue; }
-              if (member.role === "scout" && this.host.readPool.failMemberStep(stored, member.memberId, "Scout exited without a report.")) { this.host.event(stored, `${member.title} exited without a report; its read step was marked failed.`); this.host.save(stored); continue; }
+              const read = member.role === "scout" && this.host.readPool.findMemberStep(run, member.memberId);
+              if (read) {
+                const task = member.taskId && this.host.readPool.findScoutTask(stored, member.taskId);
+                if (task && this.host.readPool.canRetry(stored, member.memberId)) {
+                  this.host.prepareMember(stored, "scout", task, "The previous scout exited without a report.", next => {
+                    const started = this.host.readPool.markStarted(stored, read.request.id, read.step.id, next.memberId);
+                    if (!started.ok) throw new TeamError(409, "invalid-discovery", started.message);
+                  });
+                  return;
+                }
+                this.host.readPool.failMemberStep(stored, member.memberId, "Scout exited without a report.");
+                this.host.save(stored); continue;
+              }
               if (this.host.intentChecks.failed(stored, member) || this.host.verdicts.failed(stored, member)) return;
               this.host.block(stored, new TeamError(409, "missing-agent-report", "An agent exited without a valid structured report. Its task is unresolved."), member); return;
             }
@@ -367,7 +384,8 @@ export class TeamStepper {
         const prior = run.members.find(member => member.memberId === decision.memberId);
         if (prior === undefined && !run.replay) throw new TeamError(409, "decision-member-missing", "A team decision names a member its run does not hold.");
         if (prior?.status !== "waiting") continue;
-        if ((prior.role === "scout" || prior.role === "implementer") && run.members.filter(member => holdsWorkerSlot(member, run.revision)).length >= run.parallelism) continue;
+        if (prior.role === "implementer" && run.members.filter(member => holdsWorkerSlot(member, run.revision)).length >= run.parallelism) continue;
+        if (prior.role === "scout" && run.members.filter(member => holdsReadSlot(member, run.revision)).length >= run.parallelism) continue;
         const answeredBy = decisionAnswerLabel(decision);
         const next = this.host.newMember(run, prior.role, prior.cwd, prior.baseCommit, prior.taskId, appendBuiltPrompt(builtPromptForMember(stored, prior), `${answeredBy} answered: ${decision.answer}`), prior.modelProfile);
         next.contextFeedback = answerFeedback(prior, decision);
@@ -383,7 +401,7 @@ export class TeamStepper {
       }
       if (run.discovery && !run.discovery.completedAt && run.discovery.revision === run.revision) {
         const scouts = run.discovery.tasks;
-        const active = run.members.filter(member => member.role === "scout" && holdsWorkerSlot(member, run.revision)).length;
+        const active = run.members.filter(member => holdsReadSlot(member, run.revision)).length;
         const next = scouts.find(scout => scout.status === "pending");
         if (next && active < run.parallelism) { this.host.prepareMember(stored, "scout", next); return; }
         if (scouts.every(scout => scout.status === "complete")) {
@@ -394,16 +412,22 @@ export class TeamStepper {
           this.host.save(stored); return;
         }
       }
-      const readyRead = this.host.readPool.nextReadySteps(stored)[0];
-      if (readyRead && run.members.filter(member => holdsWorkerSlot(member, run.revision)).length < run.parallelism) {
-        this.host.prepareMember(stored, "scout", readStepToScout(readyRead), undefined, member => this.host.readPool.markStarted(stored, readyRead.requestId, readyRead.step.id, member.memberId));
+      const readyRead = this.host.readPool.nextLeadResume(stored) ?? this.host.readPool.nextReadySteps(stored)[0];
+      if (readyRead && run.members.filter(member => holdsReadSlot(member, run.revision)).length < READ_POOL_LIMITS.runConcurrency) {
+        this.host.prepareMember(stored, "scout", readStepToScout(readyRead), undefined, member => {
+          const started = this.host.readPool.markStarted(stored, readyRead.requestId, readyRead.step.id, member.memberId);
+          if (!started.ok) throw new TeamError(409, "invalid-discovery", started.message);
+        });
         return;
       }
+      if (run.reads?.requests.some(request => request.revision === run.revision && request.status === "running")) return;
       if (run.members.some(member => member.revision === run.revision && activeMember(member) && member.role !== "implementer" && member.role !== "permission-coordinator")) return;
       if (run.members.some(member => member.revision === run.revision && member.status === "waiting" && member.role !== "implementer" && member.role !== "permission-coordinator")) { run.status = "needs-input"; this.host.save(stored); return; }
       const reconciledBaseline = run.deliveryRecovery?.status === "replanning" && run.deliveryRecovery.revision === run.revision &&
         Boolean(run.deliveryRecovery.integratedHeadCommit) && run.deliveryRecovery.integratedHeadCommit === run.headCommit;
       if (!run.tasks.length && !reconciledBaseline) {
+        await this.host.intentChecks.settleReads(stored);
+        if (stored.halt || run.status === "blocked") return;
         if (this.host.intentChecks.step(stored) || this.host.verdicts.step(stored) || this.host.replays.judgeStep(stored)) return;
         if (run.members.some(member => member.revision === run.revision && member.role === "project-manager" && member.status === "waiting")) { run.status = "needs-input"; this.host.save(stored); return; }
         this.host.prepareMember(stored, "project-manager", undefined, this.host.readPool.formatFindingsFeedback(stored)); return;

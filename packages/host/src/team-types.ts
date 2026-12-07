@@ -29,6 +29,8 @@ import type { UsageRollup } from "./team-usage.js";
 import type { ProviderLimit } from "./provider-limits.js";
 import type { AutonomyMode } from "./autonomy.js";
 import { teamSearchSchema, type SearchState } from "./search-engine.js";
+import { teamEvidenceSchema } from "./team-mcp-results.js";
+import { readRequestSchema, readResultSchema, type ReadOutput } from "./read-request.js";
 import type { ReadsState } from "./read-phases.js";
 import {
   commitHashSchema,
@@ -404,15 +406,29 @@ export function hostProfilesFor(run: Pick<TeamRun, "routing" | "lineup">, role: 
 }
 export const PLAN_VERIFICATION_REFUSAL = "Plan rejected: this run uses the project's configured checks. Remove verification and submit a corrected plan. If the checks seem insufficient, explain that in the summary and assign tasks to run additional commands themselves and report results.";
 export const PROFILE_REQUIRED_REFUSAL = "Report rejected: name an approved agentProfileId for the escalation and for every scout, then submit the corrected report.";
+export const READ_CORRECTIONS = 2;
+export function plannerReadsClosed(run: Pick<TeamRun, "members" | "revision">) {
+  return (run.members ?? []).filter(member => member.role === "project-manager" && member.revision === run.revision && member.readRefused).length >= READ_CORRECTIONS;
+}
 export function reportRefusal(team: TeamAssignment, report: TeamReport): string | undefined {
   if (team.role === "project-manager" && report.kind === "plan" && report.verification && team.verificationRefused) return PLAN_VERIFICATION_REFUSAL;
+  if (report.kind === "read" && team.role !== "project-manager" && team.role !== "scout")
+    return "not-granted: Only a project manager or an assigned scout lead can request readers.";
+  if (report.kind === "read-result" && team.role !== "scout")
+    return "not-granted: Only the scout assigned to a read step can return its result.";
+  if (team.role === "scout" && !["read", "read-result", "findings", "blocked", "question"].includes(report.kind))
+    return "Report rejected: A scout reports evidence for its assigned read-only step.";
   const missingProfile = (report.kind === "escalate" && report.agentProfileId === undefined)
     || (report.kind === "explore" && report.tasks.some(task => task.agentProfileId === undefined));
   if (team.hostProfiles !== true && missingProfile) return PROFILE_REQUIRED_REFUSAL;
   return undefined;
 }
-export function memberLimit(run: Pick<TeamRun, "goal" | "handoff">): number {
-  return (run.goal ?? run.handoff)?.maxMembers ?? 60;
+export function readMemberAttempts(run: Pick<TeamRun, "reads">): number {
+  return run.reads?.requests.reduce((sum, req) =>
+    sum + req.phases.reduce((count, phase) => count + phase.steps.reduce((n, step) => n + step.memberIds.length, 0), 0), 0) ?? 0;
+}
+export function memberLimit(run: Pick<TeamRun, "goal" | "handoff" | "reads">): number {
+  return ((run.goal ?? run.handoff)?.maxMembers ?? 60) + readMemberAttempts(run);
 }
 export type LimitFallbackEligibility = (profile: TeamModelProfile) => boolean | "last-resort";
 export function resolveLimitFallback(lineup: LineupShape, profileId: string, limited: Set<Provider>, eligible?: LimitFallbackEligibility): TeamModelProfile | undefined {
@@ -466,8 +482,7 @@ export const teamTaskRatingSchema = z.object({ requestId: z.uuid(), score: z.num
 export const teamParallelismSchema = z.object({ requestId: z.uuid(), revision: z.number().int().min(1), parallelism: z.number().int().min(1).max(4) }).strict();
 export type TeamParallelism = z.infer<typeof teamParallelismSchema>;
 const taskId = idSchema;
-export const taskIdSchema = taskId;
-export { ownedPathSchema };
+export { idSchema as taskIdSchema, ownedPathSchema, teamEvidenceSchema };
 export const RECORD_DIGEST_BYTES = 6 * 1024;
 export const RECORD_REGISTER_BYTES = 6 * 1024;
 export const registerDigestSchema = z.strictObject({
@@ -539,7 +554,6 @@ export function withoutCriteria(goal: TeamGoalContext): TeamGoalContext {
   const { criteria: _criteria, ...rest } = goal;
   return rest;
 }
-export const teamEvidenceSchema = z.object({ source: z.string().trim().min(1).max(1000), observation: z.string().trim().min(1).max(2000) }).strict();
 export type TeamEvidence = z.infer<typeof teamEvidenceSchema>;
 export const teamBriefSchema = z.object({
   title: z.string().trim().min(1).max(100), problem: z.string().trim().min(1).max(3000),
@@ -613,15 +627,18 @@ const sharedTeamReportVariants = [
   verdictReportSchema,
   judgementReportSchema,
 ] as const;
-const liveTeamReportSchema = z.discriminatedUnion("kind", [...sharedTeamReportVariants,
+const liveTeamReportSchema = z.lazy(() => z.discriminatedUnion("kind", [...sharedTeamReportVariants, readRequestSchema, readResultSchema,
   strictDeliveryReconciliationReportSchema,
-  z.object({ ...questionReportShape, recommendation: questionRecommendationSchema.optional() }).strict().superRefine(refineQuestion)]);
-export const teamReportSchema = z.discriminatedUnion("kind", [...sharedTeamReportVariants,
+  z.object({ ...questionReportShape, recommendation: questionRecommendationSchema.optional() }).strict().superRefine(refineQuestion)]));
+const publishedReports = () => z.discriminatedUnion("kind", [...sharedTeamReportVariants, readRequestSchema, readResultSchema,
   strictDeliveryReconciliationReportSchema,
   z.object({ ...questionReportShape, recommendation: requiredQuestionRecommendationSchema }).strict().superRefine(refineQuestion)]);
-export const recordedTeamReportSchema = z.discriminatedUnion("kind", [...sharedTeamReportVariants,
+const publishedReportSchema = z.lazy(publishedReports);
+export const teamReportSchema = Object.defineProperty(publishedReportSchema, "options", { get: () => publishedReportSchema.unwrap().options }) as
+  typeof publishedReportSchema & Pick<ReturnType<typeof publishedReports>, "options">;
+export const recordedTeamReportSchema = z.lazy(() => z.discriminatedUnion("kind", [...sharedTeamReportVariants, readRequestSchema, readResultSchema,
   recordedDeliveryReconciliationReportSchema,
-  z.object({ ...questionReportShape, recommendation: questionRecommendationSchema.optional() }).strict().superRefine(refineQuestion)]);
+  z.object({ ...questionReportShape, recommendation: questionRecommendationSchema.optional() }).strict().superRefine(refineQuestion)]));
 export type LiveTeamReport =
   | Exclude<z.infer<typeof liveTeamReportSchema>, { kind: "delivery-reconciliation" | "permission-decision" }>
   | DeliveryReconciliationReport
@@ -640,6 +657,8 @@ export type RecordedTeamReportEnvelope = z.infer<typeof recordedTeamReportEnvelo
 export type TeamAssignment = { runId: string; memberId: string; revision: number; role: TeamRole | "mission-coordinator"; taskId?: string; verificationRefused?: true; entryTools?: true; hostProfiles?: true };
 export type TeamStatus = "planning" | "discovering" | "implementing" | "integrating" | "verifying" | "reviewing" | "delivering" | "merged" | "needs-input" | "paused" | "blocked" | "ready-for-review" | "no-change" | "cancelled";
 export interface TeamMember extends TeamAssignment {
+  readProgress?: { turns: number; evidence: TeamEvidence[]; entryId?: string };
+  readRefused?: true;
   goalCriteriaPlan?: TeamGoalCriteriaPlanPin;
   role: TeamRole;
   provider?: Provider;
@@ -706,6 +725,8 @@ export interface TeamContinuation {
   brief?: TeamBrief;
 }
 export interface TeamScout extends TeamScoutPlan {
+  readOutput?: ReadOutput;
+  readLead?: boolean;
   status: "pending" | "running" | "waiting" | "complete";
   routing?: TaskRouting;
   memberId?: string;

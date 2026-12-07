@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { dirname, relative } from "node:path";
-import { escalationPool, type TeamCommand, type TeamMember, type TeamModelProfile, type TeamReport, type TeamRun, type TeamScout, type TeamTask } from "./team-types.js";
+import { escalationPool, READ_CORRECTIONS, type TeamCommand, type TeamMember, type TeamModelProfile, type TeamReport, type TeamRun, type TeamScout, type TeamTask } from "./team-types.js";
 import { setStoredMemberPrompt, teamDeliveryBranch, teamPromptSpec, type BuiltPrompt } from "./team-prompts.js";
 import { reviewEvidenceProblems } from "./team-acceptance.js";
 import { CheckOutputScanner, checkFeedback } from "./team-check-output.js";
@@ -27,7 +27,9 @@ import type { TeamReplay } from "./team-replay.js";
 import { sameModel } from "./permission-families.js";
 import type { TeamIntent } from "./team-intent.js";
 import type { TeamVerdicts } from "./team-verdicts.js";
-import type { TeamReadPool } from "./team-read-pool.js";
+import type { ReadPoolAdmitResult, TeamReadPool } from "./team-read-pool.js";
+import type { ReadRequest, ReadResult } from "./read-request.js";
+import { hostEntryId } from "./evidence/host-entries.js";
 import type { TeamSearchRuntime } from "./team-search-runtime.js";
 import { selectWarmRepairTarget, warmRepairFeedback } from "./team-warm-repair.js";
 import type { Provider } from "./types.js";
@@ -81,12 +83,12 @@ export async function collectIntegrationData(
 ) {
   const { hasTask, needTree, prefix, signal, at } = options;
   if (!commit) return { commit, head };
-  const diff = await teamCommand({ command: "git", args: teamGitArgs(run.workspace, ["diff", "--no-ext-diff", "--no-textconv", "--numstat", "--no-renames", "-z", member.baseCommit, commit, "--"]) }, run.workspace, signal, 30000, prefix).catch(() => undefined);
+  const diff = await teamCommand({ command: "git", args: teamGitArgs(run.workspace, ["diff", "--no-ext-diff", "--no-textconv", "--numstat", "--no-renames", "--ignore-submodules=none", "-z", member.baseCommit, commit, "--"]) }, run.workspace, signal, 30000, prefix).then(result => result.interrupted || result.truncated ? undefined : result, () => undefined);
   const gitRead = (args: string[]) => teamCommand({ command: "git", args: teamGitArgs(run.workspace, args) }, run.workspace, signal, 30000, prefix)
     .then(result => result.exitCode === 0 && !result.interrupted && !result.truncated ? result.stdout : undefined, () => undefined);
-  const nameStatus = await gitRead(["diff", "--no-ext-diff", "--no-textconv", "--name-status", "-M", "-z", run.baseCommit, head, "--"]);
-  const numstat = await gitRead(["diff", "--no-ext-diff", "--no-textconv", "--numstat", "-M", "-z", run.baseCommit, head, "--"]);
-  const taskPaths = hasTask ? await gitRead(["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", member.baseCommit, commit, "--"]) : undefined;
+  const nameStatus = await gitRead(["diff", "--no-ext-diff", "--no-textconv", "--name-status", "-M", "--ignore-submodules=none", "-z", run.baseCommit, head, "--"]);
+  const numstat = await gitRead(["diff", "--no-ext-diff", "--no-textconv", "--numstat", "-M", "--ignore-submodules=none", "-z", run.baseCommit, head, "--"]);
+  const taskPaths = hasTask ? await gitRead(["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", member.baseCommit, commit, "--"]) : undefined;
   const tree = needTree ? await gitRead(["rev-parse", "--verify", `${commit}^{tree}`]) : undefined;
   return {
     commit,
@@ -101,6 +103,66 @@ export async function collectIntegrationData(
 export class TeamConsumer {
   private enrichments = 0;
   constructor(private readonly host: ConsumerHost) {}
+  private checkReadWorkspace(stored: Stored, member: TeamMember, signal: AbortSignal) {
+    return assertMemberReadOnly(member.cwd, member.baseCommit, this.host.prefixFor(stored.run), signal).then(() => true, (error: unknown) => {
+      if (member.role === "scout" && error instanceof TeamError && error.code === "read-only-role-changed-files") return false;
+      throw error;
+    });
+  }
+  private consumeReadRequest(stored: Stored, member: TeamMember, report: ReadRequest, pool: TeamReadPool) {
+    this.host.operation(stored, "result", signal => this.checkReadWorkspace(stored, member, signal), clean => {
+      if (!clean) {
+        pool.failMemberStep(stored, member.memberId, "The scout changed its read-only working copy.");
+        this.host.event(stored, `${member.title} changed its read-only working copy. Its read step failed.`); return;
+      }
+      const admission = pool.admit(stored, { requestId: member.memberId,
+        requester: { role: member.role === "project-manager" ? "project-manager" : "scout-lead", memberId: member.memberId }, request: report });
+      if (!admission.ok) {
+        this.correctReadRequest(stored, member, pool, admission); return;
+      }
+      stored.run.status = "discovering";
+      this.host.event(stored, `${member.title} requested ${report.phases.length} read phases.`);
+    }, member);
+  }
+  private correctReadRequest(stored: Stored, member: TeamMember, pool: TeamReadPool, refused: Extract<ReadPoolAdmitResult, { ok: false }>) {
+    const { run } = stored;
+    member.readRefused = true;
+    const detail = refused.code === "invalid-request" && refused.errors?.length
+      ? refused.errors.map(error => `${error.code} at ${error.path}: ${error.message} ${error.fix}`).join("\n").slice(0, 2000)
+      : `${refused.code}: ${refused.message.slice(0, 1600)}`;
+    this.host.event(stored, `Read request refused. ${detail}`);
+    this.host.emit(stored, "read.refused", [member.memberId], { memberId: member.memberId, revision: member.revision }, { code: refused.code });
+    if (member.role === "project-manager") {
+      const attempts = run.members.filter(item => item.revision === member.revision && item.role === member.role && item.readRefused).length;
+      if (attempts > READ_CORRECTIONS) {
+        this.host.block(stored, new TeamError(409, "read-corrections-exhausted", `The project manager returned another read request after its final planning assignment. ${detail}`), member); return;
+      }
+      const feedback = attempts === READ_CORRECTIONS ? `Plan using the evidence already available. ${detail}` : `Correct your read request or plan with the available evidence. ${detail}`;
+      this.host.prepareMember(stored, "project-manager", undefined, feedback);
+      return;
+    }
+    const match = pool.findMemberStep(run, member.memberId);
+    const task = member.taskId && pool.findScoutTask(stored, member.taskId);
+    if (match && task && pool.canRetry(stored, member.memberId)) {
+      this.host.prepareMember(stored, "scout", task, detail, next => {
+        const started = pool.markStarted(stored, match.request.id, match.step.id, next.memberId);
+        if (!started.ok) throw new TeamError(409, "read-step-not-startable", started.message);
+      }, member.modelProfile);
+    } else pool.failMemberStep(stored, member.memberId, detail);
+  }
+  private consumeReadResult(stored: Stored, member: TeamMember, result: ReadResult, pool: TeamReadPool) {
+    this.host.operation(stored, "result", signal => this.checkReadWorkspace(stored, member, signal), clean => {
+      const output = hostEntryId(stored.run.id, "report", `report:${member.memberId}`);
+      const settled = clean ? pool.settleResult(stored, member.memberId, result, output) : undefined;
+      if (!settled?.ok) {
+        const reason = settled?.message ?? "The scout changed its read-only working copy.";
+        pool.failMemberStep(stored, member.memberId, reason);
+        this.host.event(stored, `${member.title}'s read step failed. ${reason}`); return;
+      }
+      this.host.event(stored, `${member.title} returned ${result.partial ? "partial" : "complete"} ${result.output} for its read step.`);
+      this.host.emitWith(stored, "scout.completed", [member.revision, member.memberId], { memberId: member.memberId, taskId: member.taskId, revision: member.revision }, () => ({}));
+    }, member);
+  }
   consume(stored: Stored, member: TeamMember) {
     const run = stored.run, report = member.report!;
     if (stored.run.replay && this.host.replays.consume(stored, member)) return;
@@ -150,6 +212,20 @@ export class TeamConsumer {
       const task = member.role === "scout" ? run.discovery?.tasks.find(item => item.id === member.taskId) : run.tasks.find(item => item.id === member.taskId); if (task) task.status = "waiting";
       run.status = "needs-input"; this.host.event(stored, `${member.title} requested a user decision.`); this.host.save(stored); return;
     }
+    const pool = this.host.readPool;
+    if (report.kind === "read" && pool && (member.role === "project-manager" || member.role === "scout" && pool.findMemberStep(run, member.memberId))) {
+      this.consumeReadRequest(stored, member, report, pool); return;
+    }
+    if (member.role === "scout" && pool?.findMemberStep(run, member.memberId)) {
+      if (report.kind === "read-result" || report.kind === "findings" && pool.expectedOutput(stored, member.memberId) === "findings") {
+        const result: ReadResult = report.kind === "findings" ? { ...report, kind: "read-result", output: "findings", partial: false } : report;
+        this.consumeReadResult(stored, member, result, pool);
+      } else {
+        pool.failMemberStep(stored, member.memberId, "The scout returned a report outside its assigned read step.");
+        this.host.save(stored);
+      }
+      return;
+    }
     const expected = member.role === "project-manager" ? ["plan", "explore", "no-change"] : member.role === "scout" ? ["findings"] : member.role === "reviewer" ? ["review"] : member.role === "delivery" ? ["delivery", "delivery-repair", "delivery-reconciliation", "pull-request"] : member.role === "implementer" ? ["result", "escalate"] : ["result"];
     if (!expected.includes(report.kind)) { this.host.block(stored, new TeamError(409, "wrong-agent-report", "An agent's report does not match its assigned role."), member); return; }
     if (report.kind === "no-change") {
@@ -186,16 +262,6 @@ export class TeamConsumer {
       }, member); return;
     }
     if (report.kind === "findings") {
-      const poolMatch = this.host.readPool?.findMemberStep(run, member.memberId);
-      if (poolMatch && this.host.readPool) {
-        this.host.operation(stored, "result", signal => assertMemberReadOnly(member.cwd, member.baseCommit, this.host.prefixFor(run), signal), () => {
-          const items = poolMatch.step.list ? Math.min(report.evidence.length, 32) : undefined;
-          const settled = this.host.readPool!.settleStep(stored, poolMatch.request.id, poolMatch.step.id, "complete", randomUUID(), items, { summary: report.summary, evidence: report.evidence });
-          if (!settled.ok) throw new TeamError(409, "invalid-discovery", settled.message);
-          this.host.event(stored, `${member.title} returned evidence for read step ${poolMatch.step.id} without changing its working copy.`);
-          this.host.emitWith(stored, "scout.completed", [member.revision, poolMatch.step.id], { memberId: member.memberId, taskId: poolMatch.step.id, revision: member.revision }, () => ({}));
-        }, member); return;
-      }
       const scout = run.discovery?.tasks.find(task => task.id === member.taskId && task.memberId === member.memberId);
       if (!scout || run.discovery?.revision !== run.revision) throw new TeamError(409, "invalid-discovery", "The scout does not belong to the current discovery batch.");
       this.host.operation(stored, "result", signal => assertMemberReadOnly(member.cwd, member.baseCommit, this.host.prefixFor(run), signal), () => {
@@ -552,9 +618,9 @@ export class TeamConsumer {
       }));
       const repaired = { revision: member.revision, memberId: member.memberId, round: run.round, base: member.baseCommit, workspace: run.workspace };
       if (commit) this.enrich(stored, async signal => {
-        const result = await teamCommand({ command: "git", args: teamGitArgs(repaired.workspace, ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", repaired.base, commit, "--"]) },
+        const result = await teamCommand({ command: "git", args: teamGitArgs(repaired.workspace, ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", repaired.base, commit, "--"]) },
           repaired.workspace, signal, 30000, this.host.prefixFor(run)).catch(() => undefined);
-        const list = result && result.exitCode === 0 && !result.interrupted ? changedPathList(result.stdout) : undefined;
+        const list = result && result.exitCode === 0 && !result.interrupted && !result.truncated ? changedPathList(result.stdout) : undefined;
         return () => this.host.emitWith(stored, "repair.paths", [repaired.revision, repaired.round], { memberId: repaired.memberId, revision: repaired.revision }, () => ({
           round: repaired.round, commit, ...(list && !list.truncated ? pathField(list.paths) : { pathsOmitted: true }),
         }));

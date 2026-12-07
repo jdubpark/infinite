@@ -169,6 +169,8 @@ export type ExactCases = [
   Check<NoExplicitUndefined<SampleLooseObjectSchema>>,
 ];
 
+export const teamEvidenceSchema = z.object({ source: z.string().trim().min(1).max(1000), observation: z.string().trim().min(1).max(2000) }).strict();
+
 const TEAM_ROLES = ["permission-coordinator", "project-manager", "scout", "implementer", "integrator", "reviewer", "delivery", "intent-checker"] as const satisfies readonly TeamRole[];
 const uuid = z.uuid();
 const revision = z.number().int().min(1);

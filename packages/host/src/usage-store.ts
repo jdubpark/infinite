@@ -42,6 +42,7 @@ export interface StoredSession extends LedgerState {
   projectId: string;
   createdAt: string;
   lastActiveAt?: string;
+  latestRecordAt?: string;
   runId?: string;
   memberId?: string;
   revision?: number;
@@ -79,6 +80,10 @@ function upsert(table: string, columns: readonly string[], key: string): string 
   return `INSERT INTO ${table} (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")}) ON CONFLICT(${key}) DO UPDATE SET ${update}`;
 }
 
+function utcSortKey(column: string): string {
+  return `printf('%07d%s', 1000000 + CAST(${column} AS INTEGER), substr(${column}, -20))`;
+}
+
 const SCHEMA = [
   "CREATE TABLE usage_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
   "CREATE TABLE usage_projects (project_ref TEXT PRIMARY KEY, encrypted_project TEXT NOT NULL)",
@@ -106,18 +111,25 @@ const SCHEMA = [
     model_ref INTEGER REFERENCES usage_models(model_ref), model_source TEXT,
     input INTEGER, output INTEGER, reasoning INTEGER, cache_read INTEGER, cache_write INTEGER, reported_cost REAL
   )`,
-  "CREATE INDEX usage_records_by_session ON usage_records (session_id)",
-  "CREATE INDEX usage_records_by_time ON usage_records (completed_at)",
   "CREATE INDEX usage_sessions_by_member ON usage_sessions (run_id, member_id)",
   "CREATE INDEX usage_sessions_by_project ON usage_sessions (project_ref)",
 ];
 
 export const usageModule: EvidenceModule = {
   name: "usage",
-  version: 1,
+  version: 2,
   readVersion: 1,
-  migrate(tx) {
-    for (const sql of SCHEMA) tx.exec(sql);
+  migrate(tx, from) {
+    if (from === 0) for (const sql of SCHEMA) tx.exec(sql);
+    if (from === 1) tx.exec("DROP INDEX usage_records_by_session; DROP INDEX usage_records_by_time");
+    tx.exec(`CREATE INDEX usage_records_by_session_time ON usage_records (session_id, ${utcSortKey("completed_at")}, completed_at)`);
+    tx.exec(`CREATE INDEX usage_records_by_time ON usage_records (${utcSortKey("completed_at")}, completed_at)`);
+    tx.exec("CREATE INDEX usage_records_by_model ON usage_records (model_ref)");
+    tx.exec("CREATE INDEX usage_briefings_by_model ON usage_briefings (model_ref)");
+    tx.exec(`CREATE INDEX usage_briefings_by_time ON usage_briefings (${utcSortKey("at")}, at)`);
+    tx.exec(`CREATE INDEX usage_briefings_by_project_time ON usage_briefings (project_ref, ${utcSortKey("at")}, at)`);
+    tx.exec("CREATE INDEX usage_sessions_by_provider ON usage_sessions (provider)");
+    tx.exec("CREATE INDEX usage_sessions_by_task ON usage_sessions (run_id, task_key, revision)");
   },
   counts(db) {
     const row = db.get<{ sessions: number; records: number; briefings: number }>(
@@ -168,8 +180,16 @@ export function ledgerRecord(value: unknown): UsageRecord | undefined {
   };
 }
 
+export function legacyOpenCodeKey(record: UsageRecord, sessionId: string): string {
+  return `opencode:${sessionId}/${record.messageId}/${record.partId}`;
+}
+
 export function ledgerKey(record: UsageRecord, sessionId: string): string {
-  return record.provider === "opencode" ? `opencode:${sessionId}/${record.messageId}/${record.partId}` : usageRecordKey(record);
+  if (record.provider !== "opencode") return usageRecordKey(record);
+  if (record.messageId.includes("/") || record.partId.includes("/")) {
+    return `opencode-tuple:${JSON.stringify([sessionId, record.messageId, record.partId])}`;
+  }
+  return legacyOpenCodeKey(record, sessionId);
 }
 
 function ensureProject(tx: EvidenceTx, projectId: string): string {
@@ -240,30 +260,70 @@ export function closeMissingSession(tx: EvidenceTx, sessionId: string, lastActiv
   ).changes === 1;
 }
 
-type Stored = { session_id?: string; input: number; output: number; reasoning: number; cache_read: number; cache_write: number; cache_write_1h: number };
-const total = (row: Stored) => row.input + row.output + row.reasoning + row.cache_read + row.cache_write;
+type StoredTokens = { input: number; output: number; reasoning: number; cache_read: number; cache_write: number; cache_write_1h: number };
+type StoredRecord = Record<(typeof RECORD_COLUMNS)[number], string | number> & StoredTokens & { session_id: string };
+const total = (row: StoredTokens) => row.input + row.output + row.reasoning + row.cache_read + row.cache_write;
 
-export function writeRecordWithOwner(tx: EvidenceTx, sessionId: string, record: UsageRecord): { status: "inserted" | "replaced" | "kept"; ownerSessionId: string } {
+function recordFields(record: UsageRecord) {
+  return {
+    provider: record.provider, completed_at: record.completedAt, model_source: record.modelSource,
+    input: record.tokens.input, output: record.tokens.output, reasoning: record.tokens.reasoning,
+    cache_read: record.tokens.cacheRead, cache_write: record.tokens.cacheWrite, cache_write_1h: record.cacheWrite1h ?? 0,
+    reported_cost: record.reportedCost, secondary: record.secondary ? 1 : 0,
+  };
+}
+
+export class LegacyUsageIdentityError extends Error {}
+
+function recoverLegacyKey(tx: EvidenceTx, legacy: string, stored: StoredRecord, sessionId: string, resolveLegacyOwner?: () => UsageRecord | undefined) {
+  const historical = ledgerRecord(resolveLegacyOwner?.());
+  if (historical?.provider === "opencode" && tx.index("usage-record", legacyOpenCodeKey(historical, sessionId)) === legacy) {
+    const model = modelNames(tx, stored.model_ref as number, new Map());
+    const expected: StoredRecord = { ...recordFields(historical), session_id: sessionId, record_key: legacy, model_ref: stored.model_ref };
+    if (model.providerId === historical.providerId && model.modelId === historical.modelId
+      && RECORD_COLUMNS.every(column => expected[column] === stored[column])) {
+      const key = tx.index("usage-record", ledgerKey(historical, sessionId));
+      tx.run("UPDATE usage_records SET record_key=? WHERE record_key=?", key, legacy);
+      return key;
+    }
+  }
+  throw new LegacyUsageIdentityError("The historical OpenCode usage record is required to identify the legacy row");
+}
+
+export function writeRecordWithOwner(tx: EvidenceTx, sessionId: string, record: UsageRecord, resolveLegacyOwner?: () => UsageRecord | undefined): { status: "inserted" | "replaced" | "kept"; ownerSessionId: string } {
   const checked = ledgerRecord(record);
   if (!checked) throw new TypeError("A usage record must pass ledgerRecord before it is stored.");
   if (!tx.get("SELECT 1 AS found FROM usage_sessions WHERE session_id=?", sessionId)) throw new Error("The usage session row must exist before its records");
-  const key = tx.index("usage-record", ledgerKey(checked, sessionId));
-  const prior = tx.get<Stored>("SELECT session_id, input, output, reasoning, cache_read, cache_write, cache_write_1h FROM usage_records WHERE record_key=?", key);
-  const next: Stored = {
-    input: checked.tokens.input, output: checked.tokens.output, reasoning: checked.tokens.reasoning,
-    cache_read: checked.tokens.cacheRead, cache_write: checked.tokens.cacheWrite, cache_write_1h: checked.cacheWrite1h ?? 0,
-  };
-  const owner = prior && checked.provider !== "opencode" ? prior.session_id as string : sessionId;
+  const identity = ledgerKey(checked, sessionId);
+  const key = tx.index("usage-record", identity);
+  const selectPrior = `SELECT ${RECORD_COLUMNS.join(", ")} FROM usage_records WHERE record_key=?`;
+  let prior = tx.get<StoredRecord>(selectPrior, key);
+  if (!prior && identity.startsWith("opencode-tuple:")) {
+    const legacy = tx.index("usage-record", legacyOpenCodeKey(checked, sessionId));
+    const stored = tx.get<StoredRecord>(selectPrior, legacy);
+    if (stored) {
+      const recovered = recoverLegacyKey(tx, legacy, stored, sessionId, resolveLegacyOwner);
+      if (recovered === key) prior = { ...stored, record_key: key };
+    }
+  }
+  const fields = recordFields(checked);
+  const owner = prior && checked.provider !== "opencode" ? prior.session_id : sessionId;
   if (prior && checked.provider !== "opencode") {
-    const larger = total(next) !== total(prior) ? total(next) > total(prior)
-      : next.reasoning !== prior.reasoning ? next.reasoning > prior.reasoning
-        : next.cache_write_1h > prior.cache_write_1h;
+    const larger = total(fields) !== total(prior) ? total(fields) > total(prior)
+      : fields.reasoning !== prior.reasoning ? fields.reasoning > prior.reasoning
+        : fields.cache_write_1h > prior.cache_write_1h;
     if (!larger) return { status: "kept", ownerSessionId: owner };
   }
-  const modelRef = ensureModel(tx, checked.providerId, checked.modelId);
-  tx.run(upsert("usage_records", RECORD_COLUMNS, "record_key"), key, checked.provider, owner, checked.completedAt, modelRef,
-    checked.modelSource, next.input, next.output, next.reasoning, next.cache_read, next.cache_write, next.cache_write_1h,
-    checked.reportedCost, checked.secondary ? 1 : 0);
+  const next: StoredRecord = {
+    record_key: key,
+    session_id: owner,
+    model_ref: ensureModel(tx, checked.providerId, checked.modelId),
+    ...fields,
+  };
+  if (prior && checked.provider === "opencode" && RECORD_COLUMNS.every(column => prior[column] === next[column])) {
+    return { status: "kept", ownerSessionId: owner };
+  }
+  tx.run(upsert("usage_records", RECORD_COLUMNS, "record_key"), ...RECORD_COLUMNS.map(column => next[column]));
   tx.run(
     "INSERT INTO usage_meta (key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value=CAST(CAST(value AS INTEGER) + 1 AS TEXT)",
     `headroom_rev:${checked.provider}`,
@@ -302,19 +362,70 @@ function modelNames(db: EvidenceDb, ref: number, cache: Map<number, { providerId
   return names;
 }
 
-export function readSessions(db: EvidenceDb): StoredSession[] {
-  const rows = db.all<Record<string, unknown> & { encrypted_project: string }>(
-    "SELECT s.*, p.encrypted_project FROM usage_sessions s JOIN usage_projects p ON p.project_ref = s.project_ref ORDER BY s.session_id",
+type StoredProject = { project_ref: string; encrypted_project: string };
+
+function projectName(db: EvidenceDb, row: StoredProject, cache: Map<string, string>): string {
+  const hit = cache.get(row.project_ref);
+  if (hit !== undefined) return hit;
+  const project = db.open<string>("usage_projects", row.project_ref, row.encrypted_project);
+  cache.set(row.project_ref, project);
+  return project;
+}
+
+export function validateUsageDimensions(db: EvidenceDb): void {
+  const projects = db.all<StoredProject>(`SELECT project_ref, encrypted_project FROM usage_projects p
+    WHERE EXISTS (SELECT 1 FROM usage_sessions s WHERE s.project_ref=p.project_ref)
+       OR EXISTS (SELECT 1 FROM usage_briefings b WHERE b.project_ref=p.project_ref)`);
+  for (const row of projects) db.open("usage_projects", row.project_ref, row.encrypted_project);
+  const models = db.all<{ model_key: string; encrypted_model: string }>(`SELECT model_key, encrypted_model FROM usage_models m
+    WHERE EXISTS (SELECT 1 FROM usage_records r WHERE r.model_ref=m.model_ref)
+       OR EXISTS (SELECT 1 FROM usage_briefings b WHERE b.model_ref=m.model_ref)`);
+  for (const row of models) db.open("usage_models", row.model_key, row.encrypted_model);
+}
+
+type Condition = [string, SQLInputValue | SQLInputValue[] | undefined];
+
+function whereDefined(conditions: Condition[]) {
+  const predicates: string[] = [], params: SQLInputValue[] = [];
+  for (const [predicate, value] of conditions) {
+    if (value === undefined) continue;
+    predicates.push(predicate);
+    if (Array.isArray(value)) params.push(...value);
+    else params.push(value);
+  }
+  return { sql: predicates.length ? ` WHERE ${predicates.join(" AND ")}` : "", params };
+}
+
+type SessionFilter = {
+  sessionIds?: readonly string[]; projectId?: string; runId?: string; memberId?: string; provider?: Provider;
+  taskId?: string; revision?: number; latestRecordAt?: boolean;
+};
+
+export function readSessions(db: EvidenceDb, filter: SessionFilter = {}): StoredSession[] {
+  const where = whereDefined([
+    ["s.session_id IN (SELECT value FROM json_each(?))", JSON.stringify(filter.sessionIds)],
+    ["s.project_ref=?", filter.projectId === undefined ? undefined : db.index("project", filter.projectId)],
+    ["s.run_id=?", filter.runId], ["s.member_id=?", filter.memberId], ["s.provider=?", filter.provider],
+    ["s.task_key=?", filter.taskId === undefined ? undefined : db.index("task", filter.taskId)],
+    ["s.revision=?", filter.revision],
+  ]);
+  const latest = filter.latestRecordAt ? `, CASE WHEN s.coverage != 'none' THEN
+    (SELECT r.completed_at FROM usage_records r WHERE r.session_id=s.session_id ORDER BY ${utcSortKey("r.completed_at")} DESC LIMIT 1)
+    END AS latest_record_at` : "";
+  const rows = db.all<Record<string, unknown> & StoredProject>(
+    `SELECT s.*, p.encrypted_project${latest} FROM usage_sessions s JOIN usage_projects p ON p.project_ref=s.project_ref${where.sql} ORDER BY s.session_id`,
+    ...where.params,
   );
+  const projects = new Map<string, string>();
   return rows.map((row) => {
-    const projectId = db.open<string>("usage_projects", row.project_ref as string, row.encrypted_project);
     const optional = <K extends string>(key: K, value: unknown) => value === null || value === undefined ? {} : { [key]: value };
     return {
       sessionId: row.session_id as string,
       provider: row.provider as Provider,
-      projectId,
+      projectId: projectName(db, row, projects),
       createdAt: row.created_at as string,
       ...optional("lastActiveAt", row.last_active_at),
+      ...optional("latestRecordAt", row.latest_record_at),
       coverage: row.coverage as UsageCoverage,
       ...optional("reason", row.coverage_reason),
       cursor: row.journal_cursor as number,
@@ -338,36 +449,54 @@ export function readSessions(db: EvidenceDb): StoredSession[] {
   });
 }
 
-export function readRecords(db: EvidenceDb, filter: { sessionIds?: string[]; providers?: readonly Provider[]; from?: string; to?: string } = {}): { sessionId: string; record: UsageRecord }[] {
-  const where: string[] = [];
-  const params: SQLInputValue[] = [];
-  if (filter.sessionIds) {
-    if (filter.sessionIds.length === 0) return [];
-    where.push(`session_id IN (${filter.sessionIds.map(() => "?").join(", ")})`);
-    params.push(...filter.sessionIds);
+export function readRunTaskKeys(db: EvidenceDb, runIds: readonly string[]): { runId: string; taskKey: string }[] {
+  if (!runIds.length) return [];
+  return db.all(`SELECT DISTINCT run_id AS runId, task_key AS taskKey FROM usage_sessions
+    WHERE run_id IN (SELECT value FROM json_each(?)) AND task_key IS NOT NULL`, JSON.stringify(runIds));
+}
+
+type TimeFilter = { from?: string; to?: string };
+
+function timeCondition(column: string, operator: ">=" | "<", value?: string): Condition {
+  const predicate = `${utcSortKey(column)} ${operator} ${utcSortKey("?")}`;
+  if (value === undefined) return [predicate, undefined];
+  const time = isoTime(value);
+  if (!time) throw new TypeError("A usage time filter must be a valid time");
+  return [predicate, [time, time]];
+}
+
+export function hasUsageBefore(db: EvidenceDb, iso: string): boolean {
+  const before = (table: string, column: string) => {
+    const where = whereDefined([timeCondition(column, "<", iso)]);
+    return db.get(`SELECT 1 AS found FROM ${table}${where.sql} LIMIT 1`, ...where.params) !== undefined;
+  };
+  return before("usage_records", "completed_at") || before("usage_briefings", "at");
+}
+
+export function firstUsageAtOrAfter(db: EvidenceDb, iso: string): string | undefined {
+  function first(table: string, column: string) {
+    const where = whereDefined([timeCondition(column, ">=", iso)]);
+    return db.get<{ at: string }>(`SELECT ${column} AS at FROM ${table}${where.sql} ORDER BY ${utcSortKey(column)} LIMIT 1`, ...where.params)?.at;
   }
-  if (filter.providers) {
-    if (filter.providers.length === 0) return [];
-    where.push(`provider IN (${filter.providers.map(() => "?").join(", ")})`);
-    params.push(...filter.providers);
-  }
-  if (filter.from !== undefined) {
-    const from = isoTime(filter.from);
-    if (!from) throw new TypeError("A usage time filter must be a valid time");
-    where.push("completed_at >= ?");
-    params.push(from);
-  }
-  if (filter.to !== undefined) {
-    const to = isoTime(filter.to);
-    if (!to) throw new TypeError("A usage time filter must be a valid time");
-    where.push("completed_at < ?");
-    params.push(to);
-  }
+  const record = first("usage_records", "completed_at"), briefing = first("usage_briefings", "at");
+  if (record === undefined) return briefing;
+  if (briefing === undefined) return record;
+  return Date.parse(record) <= Date.parse(briefing) ? record : briefing;
+}
+
+export function readRecords(db: EvidenceDb, filter: TimeFilter & { sessionIds?: readonly string[]; providers?: readonly Provider[]; measuredOnly?: boolean } = {}): { sessionId: string; record: UsageRecord }[] {
+  if (filter.sessionIds?.length === 0 || filter.providers?.length === 0) return [];
+  const where = whereDefined([
+    ["session_id IN (SELECT value FROM json_each(?))", JSON.stringify(filter.sessionIds)],
+    ["provider IN (SELECT value FROM json_each(?))", JSON.stringify(filter.providers)],
+    ["EXISTS (SELECT 1 FROM usage_sessions s WHERE s.session_id=usage_records.session_id AND s.coverage != ?)", filter.measuredOnly ? "none" : undefined],
+    timeCondition("completed_at", ">=", filter.from), timeCondition("completed_at", "<", filter.to),
+  ]);
   const rows = db.all<Record<string, unknown>>(
     `SELECT session_id, provider, completed_at, model_ref, model_source, input, output, reasoning, cache_read, cache_write,
-      cache_write_1h, reported_cost, secondary FROM usage_records${where.length ? ` WHERE ${where.join(" AND ")}` : ""}
+      cache_write_1h, reported_cost, secondary FROM usage_records${where.sql}
       ORDER BY completed_at, record_key`,
-    ...params,
+    ...where.params,
   );
   const cache = new Map<number, { providerId: string; modelId: string }>();
   return rows.map((row) => {
@@ -396,13 +525,19 @@ export function readRecords(db: EvidenceDb, filter: { sessionIds?: string[]; pro
   });
 }
 
-export function readBriefings(db: EvidenceDb): { projectId: string; at: string; record?: UsageRecord }[] {
-  const rows = db.all<Record<string, unknown> & { encrypted_project: string }>(
-    "SELECT b.*, p.encrypted_project FROM usage_briefings b JOIN usage_projects p ON p.project_ref = b.project_ref ORDER BY b.at, b.briefing_key",
+export function readBriefings(db: EvidenceDb, filter: TimeFilter & { projectId?: string } = {}): { projectId: string; at: string; record?: UsageRecord }[] {
+  const where = whereDefined([
+    ["b.project_ref=?", filter.projectId === undefined ? undefined : db.index("project", filter.projectId)],
+    timeCondition("b.at", ">=", filter.from), timeCondition("b.at", "<", filter.to),
+  ]);
+  const rows = db.all<Record<string, unknown> & StoredProject>(
+    `SELECT b.*, p.encrypted_project FROM usage_briefings b JOIN usage_projects p ON p.project_ref=b.project_ref${where.sql} ORDER BY b.at, b.briefing_key`,
+    ...where.params,
   );
+  const projects = new Map<string, string>();
   const cache = new Map<number, { providerId: string; modelId: string }>();
   return rows.map((row) => {
-    const projectId = db.open<string>("usage_projects", row.project_ref as string, row.encrypted_project);
+    const projectId = projectName(db, row, projects);
     const at = row.at as string;
     if (row.model_ref === null) return { projectId, at };
     const names = modelNames(db, row.model_ref as number, cache);
@@ -476,5 +611,18 @@ export function importLedger(tx: EvidenceTx, ledger: SealedLedger | undefined, o
   }
   tx.run("INSERT INTO usage_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", SEALED_IMPORT, outcome);
   return counts;
+}
+
+export function readUsageModelNames(db: EvidenceDb, projectId?: string) {
+  const project = projectId === undefined ? [] : [db.index("project", projectId)];
+  const models = db.all<{ model_key: string; encrypted_model: string }>(
+    `SELECT m.model_key, m.encrypted_model FROM usage_models m
+     WHERE EXISTS (SELECT 1 FROM usage_records r JOIN usage_sessions s ON s.session_id=r.session_id
+                   WHERE r.model_ref=m.model_ref AND s.coverage != 'none'${project.length ? " AND s.project_ref=?" : ""})
+        OR EXISTS (SELECT 1 FROM usage_briefings b
+                   WHERE b.model_ref=m.model_ref${project.length ? " AND b.project_ref=?" : ""})`,
+    ...project, ...project,
+  );
+  return models.map(row => db.open<{ providerId: string; modelId: string }>("usage_models", row.model_key, row.encrypted_model));
 }
 

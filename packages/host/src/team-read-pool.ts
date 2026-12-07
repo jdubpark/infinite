@@ -1,32 +1,46 @@
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import {
-  applyReadEvent,
-  emptyReadsState,
-  type ReadRequestState,
-  type ReadStepState,
-  type ReadTransition,
-  type ReadsState,
+  applyReadEvent, emptyReadsState,
+  type ReadRequestState, type ReadStepState, type ReadTransition, type ReadsState,
 } from "./read-phases.js";
 import {
-  expandedTotal,
-  readRequestSchema,
-  stepKey,
-  validateReadRequest,
-  type ReadGrant,
-  type ReadRequest,
-  type ReadRequestError,
-  type ReadStep,
+  expandedTotal, readRequestSchema, readResultSchema, stepKey, validateReadRequest,
+  type ReadGrant, type ReadOutput, type ReadRequest, type ReadRequestError, type ReadResult, type ReadStep,
 } from "./read-request.js";
-import { assertTaskProfiles } from "./routing-rules.js";
-import { autoPinned, coversPoint, scoutPool, type TeamEvidence, type TeamRun, type TeamScout } from "./team-types.js";
-import { TeamError } from "./team-workspace.js";
+import { autoPinned, coversPoint, plannerReadsClosed, READ_CORRECTIONS, scoutPool, type TeamAssignment, type TeamEvidence, type TeamReport, type TeamRun, type TeamScout } from "./team-types.js";
+import { unseal } from "./vault.js";
 
-export type ReadStepSpec = ReadStep;
+export const READ_POOL_LIMITS = {
+  concurrency: 3, listConcurrency: 8, runConcurrency: 8, hostConcurrency: 12, runAttempts: 40, requestAttempts: 40,
+} as const;
+
+export function readEffortCaps(effort: ReadStep["effort"] = "standard") {
+  const caps = { small: [12, 8], standard: [25, 15], large: [50, 30] } as const;
+  const [turns, minutes] = caps[effort];
+  return { turns, minutes, attempts: 2 };
+}
+
+export type ReadStepSpec = ReadStep & { requestConcurrency?: number };
+
+type ReadHolder = {
+  run: TeamRun;
+  prepared?: boolean;
+  readSpecs?: Record<string, Record<string, ReadStepSpec>>;
+  readFindings?: Record<string, ReadStepFinding>;
+};
+
+type ListItem = Extract<ReadResult, { output: "list" }>["items"][number];
 
 export interface ReadyReadStep {
   requestId: string;
   phaseId: string;
   step: ReadStepState;
-  spec?: ReadStep;
+  spec: ReadStepSpec;
+  item?: ListItem | TeamEvidence;
+  childFeedback?: string;
 }
 
 export interface ReadPoolAdmitInput {
@@ -37,15 +51,13 @@ export interface ReadPoolAdmitInput {
   grant?: ReadGrant;
 }
 
-export type ReadPoolAdmitResult =
-  | (ReadTransition & { ok: true })
-  | (ReadTransition & { ok: false })
-  | { ok: false; code: "invalid-request"; message: string; errors?: ReadRequestError[] };
+export type ReadPoolAdmitResult = ReadTransition | { ok: false; code: "invalid-request"; message: string; errors: ReadRequestError[] };
 
 export interface ReadStepFinding {
   requestId: string;
   stepId: string;
   status: "complete" | "partial" | "failed";
+  result?: ReadResult;
   summary?: string;
   evidence?: TeamEvidence[];
   reason?: string;
@@ -59,222 +71,401 @@ export interface ReadPoolSummary {
 }
 
 export function baseReadStepId(stepId: string): string {
-  const dot = stepId.indexOf(".");
-  return dot >= 0 ? stepId.slice(0, dot) : stepId;
+  return stepId.split(".", 1)[0]!;
 }
+
+function taskId(requestId: string, stepId: string) {
+  return `read-${createHash("sha256").update(`${requestId}:${stepId}`).digest("hex").slice(0, 32)}`;
+}
+
+const outputFields: Record<ReadOutput, string> = {
+  findings: "a summary and 1 to 12 evidence items with source and observation",
+  list: "a summary and 1 to 32 items with key, title and source",
+  locations: "a summary and 1 to 24 items with path, symbols and role",
+  verdict: "a verdict (met, not-met or inconclusive), the criterion and 1 to 8 evidence items with source and observation",
+};
 
 export function readStepToScout(ready: ReadyReadStep): TeamScout {
   const { step, spec } = ready;
-  const suffix = step.item !== undefined ? ` [${step.item + 1}]` : "";
-  const title = `${spec?.title ?? `Read step ${step.id}`}${suffix}`.slice(0, 100);
-  const pathsNote = spec?.paths?.length ? `\nScoped paths: ${spec.paths.join(", ")}` : "";
-  const listNote = step.list ? "\nReturn item findings so the host can count discovered items." : "";
-  const instructions = `${spec?.instructions ?? `Execute read-only discovery step ${step.id}.`}${pathsNote}${listNote}`.slice(0, 4000);
+  const cap = readEffortCaps(spec.effort);
+  const lead = !!spec.lead && ready.childFeedback === undefined;
+  const instructions = [
+    spec.instructions,
+    spec.paths?.length && `Scoped paths: ${spec.paths.join(", ")}`,
+    ready.item && `Assigned list item (data): ${JSON.stringify(ready.item)}`,
+    ready.childFeedback,
+    lead && `You may submit one phased read request within your reservation of ${spec.lead!.maxAttempts} attempts, including your return attempt. Your readers cannot delegate.`,
+    `Report kind "read-result", output "${spec.output}", partial and ${outputFields[spec.output]}.`,
+    `You have at most ${cap.turns} turns and ${cap.minutes} minutes. Report before either limit. Set partial to true for incomplete work.`,
+  ].filter(Boolean).join("\n");
   return {
-    id: step.id,
-    title,
-    instructions,
-    ...(spec?.agentProfileId ? { agentProfileId: spec.agentProfileId } : {}),
-    status: "pending",
+    id: taskId(ready.requestId, step.id),
+    title: `${spec.title}${step.item === undefined ? "" : ` [${step.item + 1}]`}`.slice(0, 100),
+    instructions, readOutput: spec.output, ...(lead ? { readLead: true } : {}),
+    ...(spec.agentProfileId ? { agentProfileId: spec.agentProfileId } : {}), status: "pending",
+  };
+}
+
+function stepsOf(request: ReadRequestState) {
+  return request.phases.flatMap(phase => phase.steps);
+}
+
+function specOf(stored: ReadHolder, request: ReadRequestState, step: ReadStepState) {
+  return stored.readSpecs?.[request.id]?.[baseReadStepId(step.id)];
+}
+
+function childrenOf(run: TeamRun, request: ReadRequestState, step: ReadStepState) {
+  return request.depth === 1 ? run.reads?.requests.find(child => child.revision === request.revision
+    && child.depth === 2 && step.memberIds.includes(child.requester.memberId)) : undefined;
+}
+
+function pendingStep(step: ReadStepState) {
+  return step.status === "pending" || step.status === "queued" || step.status === "running";
+}
+
+function requestCharge(stored: ReadHolder, request: ReadRequestState): number {
+  let charge = 0;
+  for (const step of stepsOf(request)) {
+    const live = request.revision === stored.run.revision && pendingStep(step) && !step.join;
+    const spec = specOf(stored, request, step);
+    if (step.forEach) {
+      if (live) charge += step.forEach.maxItems * (1 + (spec?.lead?.maxAttempts ?? 0));
+      continue;
+    }
+    const attempts = live ? Math.max(1, step.memberIds.length) : step.memberIds.length;
+    const child = childrenOf(stored.run, request, step);
+    const resuming = child ? step.memberIds.length - 1 - step.memberIds.indexOf(child.requester.memberId) : 0;
+    const childCost = child ? requestCharge(stored, child) : 0;
+    const reserve = live ? spec?.lead?.maxAttempts ?? 0 : 0;
+    charge += attempts + Math.max(childCost, reserve - resuming);
+  }
+  return charge;
+}
+
+function allowanceLeft(stored: ReadHolder) {
+  const requests = stored.run.reads?.requests ?? [];
+  const committed = requests.filter(request => request.depth === 1).reduce((sum, request) => sum + requestCharge(stored, request), 0);
+  return Math.max(0, READ_POOL_LIMITS.runAttempts - committed);
+}
+
+function activeSteps(run: TeamRun): ReadGrant["activeSteps"] {
+  const keys = new Map<string, string>();
+  for (const request of run.reads?.requests ?? []) {
+    if (request.revision !== run.revision) continue;
+    for (const step of stepsOf(request)) {
+      if (["pending", "queued", "running", "complete", "partial"].includes(step.status)) keys.set(step.key, baseReadStepId(step.id));
+    }
+  }
+  if (run.discovery?.revision === run.revision) {
+    for (const task of run.discovery.tasks) {
+      if (task.status === "running" || task.status === "complete") {
+        keys.set(stepKey({ ...task, output: "findings" }), task.id);
+      }
+    }
+  }
+  return [...keys].map(([key, stepId]) => ({ key, stepId }));
+}
+
+function refusal(errors: ReadRequestError[]): ReadPoolAdmitResult {
+  return { ok: false, code: "invalid-request", errors: errors.slice(0, 32), message: errors[0]!.message };
+}
+
+function denied(path: string, message: string, fix: string) {
+  return refusal([{ code: "not-granted", path, message, fix }]);
+}
+
+function requestInput(input: ReadHolder | TeamRun): ReadHolder {
+  return "run" in input ? input : { run: input };
+}
+
+function checkPoolRequest(request: ReadRequest, grant: ReadGrant) {
+  const checked = validateReadRequest(request, grant);
+  if (checked.ok && request.phases.some(phase => phase.steps.some(step => step.verify))) {
+    const errors: ReadRequestError[] = [{ code: "not-granted", path: "verify", message: "An artifact-only verifier is unavailable for this run.", fix: "Remove verify and request an ordinary repository read." }];
+    return { ok: false as const, errors };
+  }
+  return checked;
+}
+
+function readAssignment(stateDir: string, key: Buffer, team: TeamAssignment | undefined, sessionId: string) {
+  if (!team || (team.role !== "project-manager" && team.role !== "scout") || !/^[a-f0-9-]{36}$/i.test(team.runId)) return;
+  try {
+    const stored = unseal<ReadHolder>(key, `team:${team.runId}`, readFileSync(join(stateDir, "teams", `${team.runId}.sealed`), "utf8"));
+    if (stored.run.id !== team.runId || stored.run.revision !== team.revision || !stored.run.members.some(member =>
+      member.runId === team.runId && member.revision === team.revision && member.memberId === team.memberId &&
+      member.sessionId === sessionId && member.role === team.role && member.taskId === team.taskId)) return;
+    const pool = new TeamReadPool();
+    return { grant: pool.grantFor(stored, team.memberId), output: pool.expectedOutput(stored, team.memberId) };
+  } catch { return; }
+}
+
+export function workerReadReportGuard(stateDir: string, key: Buffer, team: TeamAssignment | undefined, sessionId: string) {
+  const assignment = readAssignment(stateDir, key, team, sessionId);
+  let corrections = 0;
+  return (report: TeamReport): string | undefined => {
+    if (report.kind === "read") {
+      if (!assignment) return "The host could not confirm this member's read grant. Report the blocker or continue with the available evidence.";
+      if (corrections < READ_CORRECTIONS) {
+        const checked = checkPoolRequest(report, assignment.grant);
+        if (!checked.ok) {
+          corrections++;
+          return ("Correct your read request and resubmit it here.\n" + checked.errors.map(error =>
+            `${error.code} at ${error.path}: ${error.message} ${error.fix}`).join("\n")).slice(0, 2000);
+        }
+      }
+    } else if (report.kind === "read-result" || report.kind === "findings" && assignment?.output) {
+      if (!assignment?.output) return "Only a scout assigned to a read step can return its result.";
+      if ((report.kind === "findings" ? "findings" : report.output) !== assignment.output)
+        return `Return the output assigned to this scout: ${assignment.output}.`;
+    }
   };
 }
 
 export class TeamReadPool {
-  private readonly specs = new Map<string, Map<string, ReadStep>>();
-  private readonly findings = new Map<string, Map<string, ReadStepFinding>>();
+  defaultProfile(run: TeamRun): string | undefined {
+    if (autoPinned(run) && coversPoint(run, "scout")) return undefined;
+    const profiles = scoutPool(run);
+    return (profiles.find(profile => profile.tier === "light") ?? profiles[0])?.id;
+  }
 
-  admit(stored: { run: TeamRun; readSpecs?: Record<string, Record<string, ReadStep>> }, input: ReadPoolAdmitInput): ReadPoolAdmitResult {
-    const parsedRequest = readRequestSchema.safeParse(input.request);
-    if (!parsedRequest.success) {
-      return { ok: false, code: "invalid-request", message: "The read request does not match the read request schema." };
-    }
-    const request = structuredClone(parsedRequest.data);
-    if (input.grant) {
-      const checked = validateReadRequest(request, input.grant);
-      if (!checked.ok) {
-        return {
-          ok: false,
-          code: "invalid-request",
-          message: checked.errors[0]?.message ?? "The read request was refused by the active read grant.",
-          errors: checked.errors,
-        };
-      }
-    }
-    const defaultScout = stored.run.lineup && !(autoPinned(stored.run) && coversPoint(stored.run, "scout"))
-      ? (scoutPool(stored.run).find(profile => profile.tier === "light") ?? scoutPool(stored.run)[0])
-      : undefined;
-    for (const phase of request.phases) {
-      for (const step of phase.steps) {
-        if (step.agentProfileId === undefined && defaultScout) step.agentProfileId = defaultScout.id;
-      }
-    }
-    try {
-      assertTaskProfiles(stored.run, request.phases.flatMap(phase => phase.steps), "scouts");
-    } catch (error) {
-      return {
-        ok: false,
-        code: "invalid-request",
-        message: error instanceof TeamError ? error.message : "A read step specifies an invalid agent profile.",
-      };
-    }
-    const totals = expandedTotal(request);
-    const keys: Record<string, string> = {};
-    const stepMap = new Map<string, ReadStep>();
-    for (const phase of request.phases) {
-      for (const step of phase.steps) {
-        keys[step.id] = stepKey(step);
-        stepMap.set(step.id, step);
-      }
-    }
+  grantFor(stored: ReadHolder, memberId: string): ReadGrant {
+    const { run } = stored;
+    const member = run.members.find(member => member.memberId === memberId && member.runId === run.id && member.revision === run.revision);
+    const parent = member?.role === "scout" ? this.findMemberStep(run, memberId) : undefined;
+    const reservation = parent?.request.depth === 1 ? specOf(stored, parent.request, parent.step)?.lead?.maxAttempts : undefined;
+    const requester = member?.role === "project-manager" ? "project-manager" : reservation ? "scout-lead" : "reader";
+    const requests = run.reads?.requests.filter(request => request.revision === run.revision) ?? [];
+    const requestsSent = requests.filter(request => requester === "project-manager" ? request.depth === 1
+      : parent?.step.memberIds.includes(request.requester.memberId)).length;
+    return {
+      requester, poolOn: !run.replay && stored.prepared !== false && !(requester === "project-manager" && plannerReadsClosed(run)),
+      profiles: scoutPool(run).map(profile => profile.id),
+      routerCoversScout: !run.lineup || (autoPinned(run) && coversPoint(run, "scout")),
+      limits: { concurrency: READ_POOL_LIMITS.concurrency, listConcurrency: READ_POOL_LIMITS.listConcurrency,
+        requestAttempts: READ_POOL_LIMITS.requestAttempts, outside: false },
+      outsideProfiles: [], allowanceLeft: allowanceLeft(stored), reservation, requestsSent,
+      activeSteps: activeSteps(run),
+    };
+  }
+
+  admit(stored: ReadHolder, input: ReadPoolAdmitInput): ReadPoolAdmitResult {
+    const grant = this.grantFor(stored, input.requester.memberId);
     const current = stored.run.reads ?? emptyReadsState();
-    const allowanceLeft = input.allowanceLeft ?? input.grant?.allowanceLeft ?? totals.total;
+    const existing = current.requests.find(request => request.id === input.requestId);
+    if (existing && existing.revision === stored.run.revision && existing.requester.memberId === input.requester.memberId
+        && existing.requester.role === input.requester.role && stored.run.members.some(member => member.memberId === input.requester.memberId
+          && member.runId === stored.run.id && member.revision === existing.revision && member.role === (existing.depth === 1 ? "project-manager" : "scout"))) {
+      const parsed = readRequestSchema.safeParse(input.request);
+      if (!parsed.success) return denied("request", "The request differs from its recorded admission.", "Use the original request.");
+      const steps = parsed.data.phases.flatMap(phase => phase.steps);
+      return applyReadEvent(current, { type: "admit", requestId: input.requestId, revision: existing.revision,
+        requester: input.requester, request: parsed.data, keys: Object.fromEntries(steps.map(step => [step.id, stepKey(step)])),
+        phaseTotals: expandedTotal(parsed.data).phases, allowanceLeft: 0 });
+    }
+    if (grant.requester !== input.requester.role) {
+      return denied("requester", "Only the assigned project manager or scout lead may request these reads.", "Report from the assigned requester.");
+    }
+    const checked = checkPoolRequest(input.request, grant);
+    if (!checked.ok) return refusal(checked.errors);
+    const request = readRequestSchema.parse(input.request);
+    const steps = request.phases.flatMap(phase => phase.steps);
     const transition = applyReadEvent(current, {
-      type: "admit",
-      requestId: input.requestId,
-      revision: stored.run.revision,
-      requester: input.requester,
-      request,
-      keys,
-      phaseTotals: totals.phases,
-      allowanceLeft,
+      type: "admit", requestId: input.requestId, revision: stored.run.revision, requester: input.requester,
+      request, keys: checked.keys, phaseTotals: checked.phases, allowanceLeft: checked.total,
     });
-    if (transition.ok) {
-      this.specs.set(input.requestId, stepMap);
-      (stored.readSpecs ??= {})[input.requestId] = Object.fromEntries(stepMap);
-      if (transition.changed || !stored.run.reads) stored.run.reads = transition.state;
+    if (transition.ok && transition.changed) {
+      (stored.readSpecs ??= {})[input.requestId] = Object.fromEntries(steps.map(step => [step.id,
+        request.concurrency === undefined ? step : { ...step, requestConcurrency: request.concurrency }]));
+      stored.run.reads = transition.state;
     }
     return transition;
   }
 
-  private stepSpec(input: { run: TeamRun; readSpecs?: Record<string, Record<string, ReadStep>> } | TeamRun, requestId: string, stepId: string): ReadStep | undefined {
-    const baseId = baseReadStepId(stepId);
-    const inMemory = this.specs.get(requestId)?.get(baseId);
-    if (inMemory) return inMemory;
-    return "run" in input ? input.readSpecs?.[requestId]?.[baseId] : undefined;
+  private ready(stored: ReadHolder, request: ReadRequestState, phaseId: string, step: ReadStepState): ReadyReadStep | undefined {
+    const spec = specOf(stored, request, step);
+    if (!spec) return undefined;
+    const source = spec.forEach && stepsOf(request).find(candidate => candidate.id === spec.forEach?.step);
+    const target = source && (source.join ?? { requestId: request.id, stepId: source.id });
+    const prior = target && stored.readFindings?.[`${target.requestId}:${target.stepId}`];
+    const item = step.item === undefined ? undefined : prior?.result?.output === "list"
+      ? prior.result.items[step.item] : prior?.evidence?.[step.item];
+    const child = childrenOf(stored.run, request, step);
+    return { requestId: request.id, phaseId, step, spec, item,
+      ...(child ? { childFeedback: this.feedback(stored, [child], "Your readers have finished. Report the assigned read result.") } : {}) };
   }
 
-  nextReadySteps(input: { run: TeamRun; readSpecs?: Record<string, Record<string, ReadStep>> } | TeamRun, revision?: number): ReadyReadStep[] {
-    const run = "run" in input ? input.run : input;
-    const rev = revision ?? run.revision;
-    const requests = run.reads?.requests ?? [];
+  private dispatchable(input: ReadHolder | TeamRun, revision?: number): ReadyReadStep[] {
+    const stored = requestInput(input);
+    const rev = revision ?? stored.run.revision;
+    const requests = stored.run.reads?.requests.filter(request => request.revision === rev && request.status === "running") ?? [];
+    const active = new Map<string, number>();
+    const owner = (request: ReadRequestState) => request.depth === 1 ? "project-manager" : request.requester.memberId;
+    let slots = READ_POOL_LIMITS.runConcurrency as number;
+    for (const request of requests) {
+      for (const step of stepsOf(request)) {
+        if (step.status !== "running") continue;
+        if (childrenOf(stored.run, request, step)?.requester.memberId === step.memberIds.at(-1)) continue;
+        active.set(owner(request), (active.get(owner(request)) ?? 0) + 1);
+        slots--;
+      }
+    }
     const ready: ReadyReadStep[] = [];
     for (const request of requests) {
-      if (request.revision !== rev || request.status !== "running") continue;
-      for (const phase of request.phases) {
-        if (phase.status !== "started") continue;
+      for (const phase of request.phases.filter(phase => phase.status === "started")) {
+        const ceiling = phase.steps.some(step => step.forEach) ? READ_POOL_LIMITS.listConcurrency : READ_POOL_LIMITS.concurrency;
         for (const step of phase.steps) {
-          if (step.status !== "queued") continue;
-          ready.push({
-            requestId: request.id,
-            phaseId: phase.id,
-            step,
-            spec: this.stepSpec(input, request.id, step.id),
-          });
+          if (slots <= 0) return ready;
+          const child = childrenOf(stored.run, request, step);
+          const resume = step.status === "running" && child && child.status !== "running" && child.requester.memberId === step.memberIds.at(-1);
+          if (step.status !== "queued" && !resume) continue;
+          const next = this.ready(stored, request, phase.id, step);
+          if (!next) continue;
+          const count = active.get(owner(request)) ?? 0;
+          if (count >= Math.min(next.spec.requestConcurrency ?? ceiling, ceiling)) continue;
+          ready.push(next);
+          active.set(owner(request), count + 1);
+          slots--;
         }
       }
     }
     return ready;
   }
 
-  markStarted(stored: { run: TeamRun }, requestId: string, stepId: string, memberId: string): ReadTransition {
+  nextReadySteps(input: ReadHolder | TeamRun, revision?: number): ReadyReadStep[] {
+    return this.dispatchable(input, revision).filter(step => step.step.status === "queued");
+  }
+
+  nextLeadResume(stored: ReadHolder): ReadyReadStep | undefined {
+    return this.dispatchable(stored).find(step => step.step.status === "running");
+  }
+
+  canRetry(stored: ReadHolder, memberId: string): boolean {
+    const match = this.findMemberStep(stored.run, memberId);
+    if (!match) return false;
+    const { request, step } = match;
+    const child = childrenOf(stored.run, request, step);
+    if (child) {
+      const resumed = step.memberIds.length - 1 - step.memberIds.indexOf(child.requester.memberId);
+      const reservation = specOf(stored, request, step)?.lead?.maxAttempts ?? 0;
+      return child.status !== "running" && resumed > 0 && resumed < 2 && requestCharge(stored, child) + resumed < reservation;
+    }
+    if (step.memberIds.length >= 2) return false;
+    if (request.depth === 1) return allowanceLeft(stored) > 0;
+    const parent = this.findMemberStep(stored.run, request.requester.memberId);
+    const reserve = parent && specOf(stored, parent.request, parent.step)?.lead?.maxAttempts;
+    return reserve !== undefined && requestCharge(stored, request) + 1 < reserve;
+  }
+
+  markStarted(stored: ReadHolder, requestId: string, stepId: string, memberId: string): ReadTransition {
     const current = stored.run.reads ?? emptyReadsState();
+    const request = current.requests.find(candidate => candidate.id === requestId);
+    const step = request && stepsOf(request).find(candidate => candidate.id === stepId);
+    if (step?.memberIds.includes(memberId)) return { ok: true, changed: false, state: current };
+    const prior = step?.memberIds.at(-1);
+    const eligible = this.dispatchable(stored).some(next => next.requestId === requestId && next.step.id === stepId)
+      || (prior && this.canRetry(stored, prior));
+    if (!eligible || current.requests.some(candidate => stepsOf(candidate).some(other => other.memberIds.includes(memberId)))) {
+      return { ok: false, code: "not-startable", message: "No read slot or funded attempt is available for this step." };
+    }
     const transition = applyReadEvent(current, { type: "start", requestId, stepId, memberId });
     if (transition.ok && transition.changed) stored.run.reads = transition.state;
     return transition;
   }
 
-  settleStep(
-    stored: { run: TeamRun; readFindings?: Record<string, ReadStepFinding> },
-    requestId: string,
-    stepId: string,
-    status: "complete" | "partial" | "failed",
-    output?: string,
-    items?: number,
-    detail?: { summary?: string; evidence?: TeamEvidence[]; reason?: string },
-  ): ReadTransition {
+  expectedOutput(stored: ReadHolder, memberId: string): ReadOutput | undefined {
+    const match = this.findMemberStep(stored.run, memberId);
+    return match && specOf(stored, match.request, match.step)?.output;
+  }
+
+  memberCaps(stored: ReadHolder, memberId: string) {
+    const match = this.findMemberStep(stored.run, memberId);
+    return match && readEffortCaps(specOf(stored, match.request, match.step)?.effort);
+  }
+
+  settleResult(stored: ReadHolder, memberId: string, resultInput: ReadResult, output: string): ReadTransition {
+    const parsed = readResultSchema.safeParse(resultInput);
+    const match = this.findMemberStep(stored.run, memberId, stored.run.revision, true);
+    if (!parsed.success || !match || specOf(stored, match.request, match.step)?.output !== parsed.data.output) {
+      return { ok: false, code: "invalid-result", message: "The read result must match the output assigned to this member." };
+    }
+    const child = childrenOf(stored.run, match.request, match.step);
+    if (child?.requester.memberId === memberId) {
+      return { ok: false, code: "not-running", message: "The requesting scout lead must wait for its return attempt." };
+    }
+    const result = parsed.data;
+    const saved = stored.readFindings?.[`${match.request.id}:${match.step.id}`]?.result;
+    if (saved && !isDeepStrictEqual(saved, result)) {
+      return { ok: false, code: "conflicting-settle", message: "This read already recorded a different result." };
+    }
+    const summary = result.output === "verdict" ? `${result.verdict}: ${result.criterion}` : result.summary;
+    return this.settleStep(stored, match.request.id, match.step.id, result.partial ? "partial" : "complete",
+      output, result.output === "list" ? result.items.length : undefined,
+      { summary, ...("evidence" in result ? { evidence: result.evidence } : {}), result });
+  }
+
+  settleStep(stored: ReadHolder, requestId: string, stepId: string, status: ReadStepFinding["status"], output?: string, items?: number,
+    detail?: Pick<ReadStepFinding, "summary" | "evidence" | "reason" | "result">): ReadTransition {
     const current = stored.run.reads ?? emptyReadsState();
-    const transition = applyReadEvent(current, {
-      type: "settle",
-      requestId,
-      stepId,
-      status,
-      ...(output !== undefined ? { output } : {}),
-      ...(items !== undefined ? { items } : {}),
-    });
-    if (!transition.ok) return transition;
-    if (transition.changed) stored.run.reads = transition.state;
-    if (detail) {
-      const finding: ReadStepFinding = {
-        requestId,
-        stepId,
-        status,
-        ...(detail.summary !== undefined ? { summary: detail.summary } : {}),
-        ...(detail.evidence !== undefined ? { evidence: detail.evidence } : {}),
-        ...(detail.reason !== undefined ? { reason: detail.reason } : {}),
-      };
-      const key = `${requestId}:${stepId}`;
-      let runFindings = this.findings.get(stored.run.id);
-      if (!runFindings) {
-        runFindings = new Map();
-        this.findings.set(stored.run.id, runFindings);
-      }
-      runFindings.set(key, finding);
-      (stored.readFindings ??= {})[key] = finding;
+    const transition = applyReadEvent(current, { type: "settle", requestId, stepId, status, output, items });
+    if (transition.ok && transition.changed) {
+      stored.run.reads = transition.state;
+      if (detail) (stored.readFindings ??= {})[`${requestId}:${stepId}`] = { requestId, stepId, status, ...detail };
     }
     return transition;
   }
 
-  failMemberStep(stored: { run: TeamRun; readFindings?: Record<string, ReadStepFinding> }, memberId: string, reason: string): boolean {
+  failMemberStep(stored: ReadHolder, memberId: string, reason: string): boolean {
     const match = this.findMemberStep(stored.run, memberId);
-    if (!match) return false;
-    const settled = this.settleStep(stored, match.request.id, match.step.id, "failed", undefined, undefined, { reason });
-    return settled.ok;
+    return !!match && this.settleStep(stored, match.request.id, match.step.id, "failed", undefined, undefined, { reason }).ok;
   }
 
-  findingsFor(stored: { run: TeamRun; readFindings?: Record<string, ReadStepFinding> }, revision = stored.run.revision): ReadStepFinding[] {
-    const requestIds = new Set((stored.run.reads?.requests ?? []).filter(req => req.revision === revision).map(req => req.id));
-    if (!requestIds.size) return [];
-    const combined = new Map<string, ReadStepFinding>(this.findings.get(stored.run.id));
-    for (const [key, value] of Object.entries(stored.readFindings ?? {})) combined.set(key, value);
-    return [...combined.values()].filter(item => requestIds.has(item.requestId));
+  findingsFor(stored: ReadHolder, revision = stored.run.revision): ReadStepFinding[] {
+    const ids = new Set(stored.run.reads?.requests.filter(request => request.revision === revision).map(request => request.id));
+    return Object.values(stored.readFindings ?? {}).filter(item => ids.has(item.requestId));
   }
 
-  formatFindingsFeedback(stored: { run: TeamRun; readFindings?: Record<string, ReadStepFinding> }, revision = stored.run.revision): string | undefined {
-    const list = this.findingsFor(stored, revision);
-    if (!list.length) return undefined;
-    const lines = list.map(item => {
-      if (item.status === "failed") return `- ${item.stepId} (failed): ${item.reason ?? "No findings recorded."}`;
-      const ev = (item.evidence ?? []).slice(0, 4).map(e => `${e.source}: ${e.observation}`).join("; ");
-      return `- ${item.stepId} (${item.status}): ${item.summary ?? ""}${ev ? ` [${ev}]` : ""}`;
-    });
-    return `Read-only discovery pool findings (revision ${revision}):\n${lines.join("\n")}`;
+  private feedback(stored: ReadHolder, requests: ReadRequestState[], heading: string): string {
+    const lines = [heading];
+    for (const request of requests) {
+      for (const step of stepsOf(request)) {
+        const source = step.join ?? { requestId: request.id, stepId: step.id };
+        const finding = stored.readFindings?.[`${source.requestId}:${source.stepId}`];
+        if (!finding) continue;
+        const full = finding.result ? JSON.stringify(finding.result) : [finding.summary, finding.reason,
+          ...(finding.evidence ?? []).map(entry => `${entry.source}: ${entry.observation}`)].filter(Boolean).join(" ");
+        lines.push(`${step.id} (${finding.status}): ${full.slice(0, 1000)}`);
+      }
+    }
+    return lines.join("\n").slice(0, 4096);
   }
 
-  findMemberStep(run: TeamRun, memberId: string, revision = run.revision): { request: ReadRequestState; phaseId: string; step: ReadStepState } | undefined {
+  formatFindingsFeedback(stored: ReadHolder, revision = stored.run.revision, requestId?: string): string | undefined {
+    const requests = stored.run.reads?.requests.filter(request => request.revision === revision
+      && (requestId === undefined ? request.depth === 1 : request.id === requestId)) ?? [];
+    return requests.length ? this.feedback(stored, requests, `Read-only discovery pool findings (revision ${revision}):`) : undefined;
+  }
+
+  findMemberStep(run: TeamRun, memberId: string, revision = run.revision, includeSettled = false) {
     for (const request of run.reads?.requests ?? []) {
       if (request.revision !== revision) continue;
       for (const phase of request.phases) {
-        const step = phase.steps.find(candidate => candidate.status === "running" && candidate.memberIds.includes(memberId));
+        const step = phase.steps.find(candidate => candidate.memberIds.at(-1) === memberId && (includeSettled || candidate.status === "running"));
         if (step) return { request, phaseId: phase.id, step };
       }
     }
     return undefined;
   }
 
-  findScoutTask(input: { run: TeamRun; readSpecs?: Record<string, Record<string, ReadStep>> } | TeamRun, stepId: string, revision?: number): TeamScout | undefined {
-    const run = "run" in input ? input.run : input;
-    const rev = revision ?? run.revision;
-    for (const request of run.reads?.requests ?? []) {
-      if (request.revision !== rev) continue;
+  findScoutTask(input: ReadHolder | TeamRun, id: string, revision?: number): TeamScout | undefined {
+    const stored = requestInput(input);
+    const requests = stored.run.reads?.requests.filter(request => request.revision === (revision ?? stored.run.revision)) ?? [];
+    for (const request of requests) {
       for (const phase of request.phases) {
-        const step = phase.steps.find(candidate => candidate.id === stepId);
+        const step = phase.steps.find(candidate => taskId(request.id, candidate.id) === id
+          || (candidate.id === id && candidate.memberIds.some(memberId => stored.run.members.some(member => member.memberId === memberId && member.taskId === id))));
         if (step) {
-          return readStepToScout({
-            requestId: request.id,
-            phaseId: phase.id,
-            step,
-            spec: this.stepSpec(input, request.id, step.id),
-          });
+          const ready = this.ready(stored, request, phase.id, step);
+          if (ready) return readStepToScout(ready);
         }
       }
     }

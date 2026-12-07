@@ -7,11 +7,12 @@ import { join } from "node:path";
 import { detectLimit } from "@infinite/attention";
 import { AntigravityStreamUsage } from "../packages/host/src/antigravity-usage.js";
 import { EvidenceStore, evidenceDatabasePath } from "../packages/host/src/evidence/store.js";
+import type { EvidenceDb } from "../packages/host/src/evidence/types.js";
 import { TranscriptWatch } from "../packages/host/src/transcript-watch.js";
 import type { UsageRecord, UsageTokens } from "../packages/host/src/usage.js";
 import {
-  importLedger, importState, ledgerRecord, readBriefings, readRecords, readSessions, usageModule, writeBriefing,
-  writeRecord, writeSession, type LedgerHeader, type LedgerState, type SealedLedger,
+  firstUsageAtOrAfter, importLedger, importState, ledgerRecord, providerUsageRevision, readBriefings, readRecords, readSessions, usageModule, writeBriefing,
+  writeRecord, writeRecordWithOwner, writeSession, type LedgerHeader, type LedgerState, type SealedLedger,
 } from "../packages/host/src/usage-store.js";
 
 type Fixture = { root: string; path: string; key: Buffer; close: () => void };
@@ -47,6 +48,19 @@ const LIVE: LedgerState = { coverage: "partial", reason: "running", cursor: 0, s
 
 function rows(store: EvidenceStore, table: string): string {
   return store.read(db => JSON.stringify(db.all(`SELECT * FROM ${table} ORDER BY 1`)));
+}
+
+function queryPlans(db: EvidenceDb, query: (reader: EvidenceDb) => void): string[] {
+  const plans: string[] = [];
+  const explain = ([sql, ...params]: Parameters<EvidenceDb["all"]>) => {
+    plans.push(...db.all<{ detail: string }>(`EXPLAIN QUERY PLAN ${sql}`, ...params).map(row => row.detail));
+  };
+  query({
+    ...db,
+    all: <T>(...args: Parameters<EvidenceDb["all"]>) => { explain(args); return db.all<T>(...args); },
+    get: <T>(...args: Parameters<EvidenceDb["get"]>) => { explain(args); return db.get<T>(...args); },
+  });
+  return plans;
 }
 
 test("the usage module creates its tables once", () => {
@@ -255,6 +269,63 @@ test("an OpenCode key is scoped to its session and its last copy wins", () => {
   }
 });
 
+test("the usage migration preserves v1 rows and separates OpenCode tuples on replay", () => {
+  const f = fixture();
+  let store = open(f);
+  try {
+    const first = opencode("a/b", "c", { input: 15 });
+    const second = opencode("a", "b/c", { input: 25 });
+    const unchanged = opencode("x/y", "z", { input: 11 });
+    store.write(tx => {
+      writeSession(tx, header("session-a", { provider: "opencode" }), LIVE);
+      writeRecord(tx, "session-a", first);
+      tx.run("UPDATE usage_records SET record_key=?", tx.index("usage-record", "opencode:session-a/a/b/c"));
+      writeRecord(tx, "session-a", unchanged);
+      tx.run("UPDATE usage_records SET record_key=? WHERE input=11", tx.index("usage-record", "opencode:session-a/x/y/z"));
+      writeRecord(tx, "session-a", opencode("other", "step", { input: 3 }));
+      assert.ok(tx.get("SELECT 1 FROM usage_records WHERE record_key=?", tx.index("usage-record", "opencode:session-a/other/step")));
+      const indexes = tx.all<{ name: string }>(`SELECT name FROM sqlite_master WHERE type='index' AND name GLOB 'usage_*'
+        AND name NOT IN ('usage_sessions_by_member', 'usage_sessions_by_project')`);
+      for (const { name } of indexes) tx.exec(`DROP INDEX ${name}`);
+      tx.exec("CREATE INDEX usage_records_by_session ON usage_records (session_id)");
+      tx.exec("CREATE INDEX usage_records_by_time ON usage_records (completed_at)");
+      tx.run("UPDATE schema_modules SET version=1, read_version=1 WHERE name='usage'");
+    });
+    store.close();
+    store = open(f);
+    assert.equal(store.status().modules.usage, "ready");
+    const inputs = () => store.read(db => readRecords(db)).map(row => row.record.tokens.input).sort((a, b) => a - b);
+    const revision = () => store.read(db => providerUsageRevision(db, "opencode"));
+    const replay = (record: UsageRecord, resolve?: () => UsageRecord | undefined) =>
+      store.write(tx => writeRecordWithOwner(tx, "session-a", record, resolve)).status;
+    assert.deepEqual(inputs(), [3, 11, 15]);
+    const before = rows(store, "usage_records");
+    for (const resolve of [undefined, () => undefined, () => second, () => unchanged]) {
+      assert.throws(() => replay(second, resolve), /historical OpenCode usage record/);
+      assert.equal(rows(store, "usage_records"), before);
+      assert.equal(revision(), "3");
+    }
+    assert.equal(replay(unchanged, () => unchanged), "kept");
+    assert.equal(replay(opencode("other", "step", { input: 3 })), "kept");
+    assert.equal(revision(), "3");
+    assert.equal(replay(second, () => first), "inserted");
+    assert.deepEqual(inputs(), [3, 11, 15, 25]);
+    assert.equal(replay(first), "kept");
+    assert.equal(replay(second), "kept");
+    assert.equal(revision(), "4");
+    assert.equal(replay({ ...first, tokens: tokens({ input: 5 }) }), "replaced");
+    assert.equal(replay({ ...second, tokens: tokens({ input: 7 }) }), "replaced");
+    assert.equal(revision(), "6");
+    assert.deepEqual(inputs(), [3, 5, 7, 11]);
+    const plan = store.read(db => queryPlans(db, reader => readSessions(reader, { latestRecordAt: true }))).join("\n");
+    assert.match(plan, /SEARCH r USING COVERING INDEX .+ \(session_id=\?\)/);
+    assert.doesNotMatch(plan, /SCAN r\b|TEMP B-TREE/);
+  } finally {
+    store.close();
+    f.close();
+  }
+});
+
 test("a stored record keeps only usage fields", () => {
   const f = fixture();
   const store = open(f);
@@ -411,8 +482,58 @@ test("records are read by session and time", () => {
     assert.deepEqual(inputs({ from: "2026-10-02T00:00:00.000Z" }), [2, 3]);
     assert.deepEqual(inputs({ to: "2026-10-02T00:00:00.000Z" }), [1]);
     assert.deepEqual(inputs({ sessionIds: ["session-b"], from: "2026-10-01T00:00:00.000Z", to: "2026-10-04T00:00:00.000Z" }), [3]);
-    store.write(tx => writeBriefing(tx, "session-a/2026-10-21T00:00:00Z", "demo", "2026-10-21T00:00:00Z"));
-    assert.equal(store.read(db => readBriefings(db)).length, 1);
+    const ids = Array.from({ length: 33_000 }, (_, index) => `missing-${index}`).concat("session-a");
+    assert.deepEqual(inputs({ sessionIds: ids }), [1, 2]);
+    assert.deepEqual(store.read(db => readSessions(db, { sessionIds: ids })).map(row => row.sessionId), ["session-a"]);
+    const latest = () => store.read(db => readSessions(db, { sessionIds: ["session-a"], latestRecordAt: true }))[0].latestRecordAt;
+    assert.equal(latest(), "2026-10-02T00:00:00.000Z");
+    store.write(tx => writeRecord(tx, "session-b", claude("m2", { input: 20 }, { completedAt: "2026-09-30T19:00:00-04:00" })));
+    assert.equal(latest(), "2026-10-01T00:00:00.000Z");
+    store.write(tx => {
+      writeBriefing(tx, "brief-a", "demo", "2026-10-01T00:00:00Z");
+      writeBriefing(tx, "brief-b", "demo", "2026-10-02T00:00:00Z");
+      writeBriefing(tx, "brief-c", "other", "2026-10-01T00:00:00Z");
+    });
+    assert.deepEqual(store.read(db => readBriefings(db, {
+      projectId: "demo", from: "2026-10-01T02:00:00+02:00", to: "2026-10-02T00:00:00Z",
+    })), [{ at: "2026-10-01T00:00:00.000Z", projectId: "demo" }]);
+  } finally {
+    store.close();
+    f.close();
+  }
+});
+
+test("signed UTC years bound usage windows, session overlap, and the next cache change", () => {
+  const f = fixture(), store = open(f);
+  try {
+    const past = "-000002-01-01T00:00:00.000Z", start = "-000001-01-01T00:00:00.000Z";
+    const current = "9999-12-31T23:59:59.999Z", future = "+010000-01-01T00:00:00.000Z";
+    const next = "+010000-01-01T00:00:00.001Z";
+    store.write(tx => {
+      writeSession(tx, header("long-session", { createdAt: past }), LIVE);
+      for (const completedAt of [past, start, future]) writeRecord(tx, "long-session", claude(completedAt, {}, { completedAt }));
+      for (const at of [past, current, next]) writeBriefing(tx, at, "demo", at);
+    });
+    store.read(db => {
+      const range = { from: start, to: next };
+      assert.deepEqual(readRecords(db, range).map(row => row.record.completedAt), [future, start]);
+      assert.deepEqual(readBriefings(db, range).map(row => row.at), [current]);
+      assert.equal(readSessions(db, { latestRecordAt: true })[0].latestRecordAt, future);
+      assert.equal(firstUsageAtOrAfter(db, "-000001-01-02T00:00:00Z"), current);
+      assert.equal(firstUsageAtOrAfter(db, future), future);
+      assert.equal(firstUsageAtOrAfter(db, next), next);
+      assert.equal(firstUsageAtOrAfter(db, "+010001-01-01T00:00:00Z"), undefined);
+      const rangePlan = queryPlans(db, reader => {
+        readRecords(reader, { ...range, measuredOnly: true });
+        readBriefings(reader, range);
+      }).join("\n");
+      assert.match(rangePlan, /SEARCH usage_records USING .*usage_records_by_time \(<expr>>\? AND <expr><\?\)/);
+      assert.match(rangePlan, /SEARCH b USING .*usage_briefings_by_time \(<expr>>\? AND <expr><\?\)/);
+      const watermark = queryPlans(db, reader => firstUsageAtOrAfter(reader, current)).join("\n");
+      assert.match(watermark, /SEARCH usage_records USING .*usage_records_by_time \(<expr>>\?\)/);
+      assert.match(watermark, /SEARCH usage_briefings USING .*usage_briefings_by_time \(<expr>>\?\)/);
+      assert.doesNotMatch(watermark, /SCAN|TEMP B-TREE/);
+    });
   } finally {
     store.close();
     f.close();

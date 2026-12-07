@@ -10,6 +10,8 @@ import { unseal, writeSealed } from "../packages/host/src/vault.js";
 import { fixture, mixedLineup } from "./team-fixture.js";
 import { LEDGER_KEEP_MS, UsageService, type UsageSessionRow, type UsageSummary } from "../packages/host/src/usage-service.js";
 import { EvidenceStore, evidenceDatabasePath } from "../packages/host/src/evidence/store.js";
+import type { EvidenceDb } from "../packages/host/src/evidence/types.js";
+import { writeRecord, writeSession } from "../packages/host/src/usage-store.js";
 import type { Config } from "../packages/host/src/types.js";
 import type { Manager } from "../packages/host/src/manager.js";
 import type { UsageRecord } from "../packages/host/src/usage.js";
@@ -19,7 +21,42 @@ const storeFor = (dir: string, key: Buffer) => new EvidenceStore({ databasePath:
 const step = (partId: string): UsageRecord => ({ provider: "opencode", providerId: "deepseek", modelId: "deepseek-flash", messageId: "m1", partId, modelSource: "reported",
   completedAt: new Date().toISOString(), tokens: { input: 10, output: 5, reasoning: 2, cacheRead: 3, cacheWrite: 4 }, reportedCost: 0.01 });
 
-test("a tick reads the listing it is given, and skips an exited session whose journal it has read to the end", async () => {
+function observeUsageReads(store: EvidenceStore) {
+  const sessions: string[] = [];
+  const records: [sessionId: string, completedAt: string][] = [];
+  const briefings: string[] = [];
+  const projects: string[] = [];
+  const observe = (value: unknown) => {
+    const row = value as Record<string, unknown> | undefined;
+    if (typeof row?.session_id === "string") {
+      if (Object.hasOwn(row, "journal_cursor")) sessions.push(row.session_id);
+      if (typeof row.completed_at === "string" && Object.hasOwn(row, "reported_cost")) records.push([row.session_id, row.completed_at]);
+    }
+    if (typeof row?.briefing_key === "string" && typeof row.at === "string") briefings.push(row.at);
+  };
+  const read = store.read.bind(store);
+  store.read = <T>(fn: (db: EvidenceDb) => T): T => read(db => fn({
+    ...db,
+    all: <Row>(...args: Parameters<EvidenceDb["all"]>) => {
+      const rows = db.all<Row>(...args);
+      rows.forEach(observe);
+      return rows;
+    },
+    get: <Row>(...args: Parameters<EvidenceDb["get"]>) => {
+      const row = db.get<Row>(...args);
+      observe(row);
+      return row;
+    },
+    open: <Value>(...args: Parameters<EvidenceDb["open"]>) => {
+      const [table, rowId] = args;
+      if (table === "usage_projects") projects.push(rowId);
+      return db.open<Value>(...args);
+    },
+  }));
+  return { sessions, records, briefings, projects };
+}
+
+test("a tick uses its listing and skips a fully drained exited session after restart", async () => {
   const dir = mkdtempSync(join(tmpdir(), "inf-usage-"));
   try {
     const reads: number[] = [];
@@ -32,63 +69,102 @@ test("a tick reads the listing it is given, and skips an exited session whose jo
       },
     } as unknown as Manager;
     const key = randomBytes(32);
-    const usage = new UsageService({ stateDir: dir } as Config, key, manager, storeFor(dir, key));
     const row = { id: "native", provider: "opencode", projectId: "rehearsal", createdAt: new Date().toISOString(), status: "exited", runtime: { nativeUi: "opencode" } } as unknown as UsageSessionRow;
-    await usage.tick([row]);
-    assert.deepEqual(reads, [0, 1], "Two pages read the journal to its end");
-    assert.equal((usage.session("native") as { messages: number }).messages, 2);
-    await usage.tick([row]);
-    assert.deepEqual(reads, [0, 1], "An exited session read to its end is not read again");
-    assert.equal((usage.session("native") as { messages: number }).messages, 2);
+    const store = storeFor(dir, key);
+    try {
+      const usage = new UsageService({ stateDir: dir } as Config, key, manager, store);
+      await usage.tick([row]);
+      assert.deepEqual(reads, [0, 1], "Two pages read the journal to its end");
+      assert.equal((usage.session("native") as { messages: number }).messages, 2);
+      await usage.tick([row]);
+      assert.deepEqual(reads, [0, 1]);
+    } finally { store.close(); }
+
+    const reopened = storeFor(dir, key);
+    try {
+      const resumed = new UsageService({ stateDir: dir } as Config, key, manager, reopened);
+      reads.length = 0;
+      await resumed.tick([row]);
+      assert.deepEqual(reads, [], "An exited session read to its end needs no journal reads after restart");
+      assert.equal((resumed.session("native") as { messages: number }).messages, 2);
+    } finally { reopened.close(); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("lookups read the store once until the ledger changes, and one row that does not open makes it unavailable", async t => {
+test("cold lookups read scoped records, reuse them until a correction, and fail closed on a corrupt dimension", async t => {
   const dir = mkdtempSync(join(tmpdir(), "inf-usage-"));
+  const key = randomBytes(32), runId = randomUUID();
+  let store = storeFor(dir, key);
   try {
-    const key = randomBytes(32), store = storeFor(dir, key), runId = randomUUID();
+    const completedAt = "2026-10-19T12:00:00.000Z";
+    t.mock.timers.enable({ apis: ["Date"], now: new Date(completedAt) });
     const ids = Array.from({ length: 40 }, (_, index) => `session-${String(index).padStart(2, "0")}`);
-    const second = new Set<string>();
+    const record = { ...step("p1"), completedAt, modelId: "unlisted", reportedCost: 1 };
+    const correction = { ...record, reportedCost: 2 };
+    let corrected = false;
     const manager = {
       list: () => { throw new Error("The tick must use the listing it was given"); },
       events: (id: string, after: number) => {
-        const all = [step("p1"), ...(second.has(id) ? [step("p2")] : [])].map((data, index) => ({ seq: index + 1, at: data.completedAt, type: "usage", data: { ...data, messageId: id } }));
+        const all = [record, ...(corrected && id === "session-00" ? [correction] : [])]
+          .map((data, index) => ({ seq: index + 1, at: data.completedAt, type: "usage", data }));
         return { events: all.filter(event => event.seq > after), cursor: Math.max(after, all.length), more: false };
       },
     } as unknown as Manager;
-    const usage = new UsageService({ stateDir: dir } as Config, key, manager, store);
     const rows = ids.map((id, index) => ({ id, provider: "opencode", projectId: `project-${index % 4}`, createdAt: new Date(Date.UTC(2026, 0, 1, 0, index)).toISOString(),
-      status: index === 0 ? "running" : "exited", team: { runId, memberId: `member-${index === 13 ? 12 : index}`, revision: 1, role: "implementer" },
+      status: index === 0 ? "running" : "exited", team: { runId, memberId: `member-${index === 13 ? 12 : index}`,
+        taskId: index >= 20 && index <= 22 ? "edit" : "other", revision: index === 22 ? 2 : 1, role: "implementer" },
       teamModelProfile: { id: "light", provider: "opencode" } }) as unknown as UsageSessionRow);
-    for (let pass = 0; pass < 4; pass++) await usage.tick(rows);
-    usage.recordBriefing("briefing-project", "briefing-session", new Date().toISOString(),
-      { providerId: "deepseek", modelId: "deepseek-flash", tokens: { input: 1, output: 1, reasoning: 0, cacheRead: 0, cacheWrite: 0 }, reportedCost: 0.001 });
-    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
-    let reads = 0;
-    const read = store.read.bind(store);
-    store.read = (fn => { reads++; return read(fn); }) as typeof store.read;
+    const config = { stateDir: dir } as Config;
+    const initial = new UsageService(config, key, manager, store);
+    await initial.tick(rows);
+    initial.recordBriefing("briefing-project", "briefing-session", completedAt, record);
+    store.close();
 
-    for (const id of ids) assert.deepEqual([usage.session(id).measured, (usage.session(id) as { messages: number }).messages], [true, 1], id);
-    for (let index = 0; index < 40; index++) if (index !== 13) assert.equal(usage.member(runId, `member-${index}`).measured, true, `member-${index}`);
-    assert.equal((usage.member(runId, "member-12") as { messages: number }).messages, 2, "A member's usage covers every session it ran");
+    store = storeFor(dir, key);
+    const observed = observeUsageReads(store);
+    const usage = new UsageService(config, key, manager, store);
+    const assertScope = (...sessionIds: string[]) => {
+      assert.deepEqual(observed.sessions.splice(0).sort(), sessionIds);
+      assert.deepEqual(observed.records.splice(0).sort(), sessionIds.map(id => [id, completedAt]));
+      assert.deepEqual(observed.briefings, []);
+    };
+    assertScope();
+    const session = usage.session("session-00");
+    assert.ok(session.measured);
+    assert.equal(session.cost, 1);
+    assertScope("session-00");
+    const member = usage.member(runId, "member-12");
+    assert.ok(member.measured);
+    assert.equal(member.messages, 2, "A member's usage covers every session it ran");
+    assertScope("session-12", "session-13");
+    assert.deepEqual(usage.taskUsage(runId, "edit", 1), { usd: 2, unpriced: 0, tokens: 48, attempts: 2, profiles: ["light"], coverage: "complete" });
+    assertScope("session-20", "session-21");
     assert.equal(usage.sessions(["session-01", "session-02", "no-such-session"]).messages, 2);
+    assertScope("session-01", "session-02");
     assert.deepEqual(usage.session("no-such-session"), { measured: false, coverage: "none" });
     assert.deepEqual(usage.member(runId, "no-such-member"), { measured: false, coverage: "none" });
-    assert.equal(reads, 1, "Every lookup after the first is answered from the one read the service kept");
+    assert.deepEqual(usage.session("session-00"), session);
+    assert.deepEqual(usage.member(runId, "member-12"), member);
+    assertScope();
 
     const asked: string[] = [];
     usage.useResolvers({ goalOfRun: id => { asked.push(id); return { id: "goal-1", title: "Goal" }; }, runTitle: () => "Run", projectName: id => id, sessionTitle: () => undefined });
     assert.equal(usage.project("project-0")?.id, "project-0");
     assert.deepEqual(asked, [runId]);
+    observed.records.length = 0;
+    observed.briefings.length = 0;
 
-    second.add("session-00");
+    corrected = true;
     await usage.tick(rows);
-    reads = 0;
-    assert.equal((usage.session("session-00") as { messages: number }).messages, 2);
-    assert.equal((usage.session("session-01") as { messages: number }).messages, 1);
-    assert.equal(reads, 1);
+    observed.sessions.length = 0;
+    const updated = usage.session("session-00");
+    assert.ok(updated.measured);
+    assert.equal(updated.cost, 2);
+    assert.equal(updated.messages, 1, "The correction replaces the existing record");
+    assertScope("session-00");
 
     assert.equal(usage.session("session-01").measured, true);
+    const projectRef = store.read(db => db.index("project", "briefing-project"));
     const raw = new DatabaseSync(evidenceDatabasePath(dir));
     try { assert.equal(raw.prepare("UPDATE usage_projects SET encrypted_project = ? WHERE project_ref IN (SELECT project_ref FROM usage_briefings)").run("not-sealed").changes, 1); }
     finally { raw.close(); }
@@ -99,15 +175,81 @@ test("lookups read the store once until the ledger changes, and one row that doe
     assert.equal(writes, 0, "This tick writes nothing, so no write drops the kept read");
     assert.equal(usage.session("session-01").measured, true, "Within the tick period the kept read still answers");
     t.mock.timers.tick(LEDGER_KEEP_MS);
-    reads = 0;
+    observed.projects.length = 0;
     assert.deepEqual(usage.session("session-01"), { measured: false, coverage: "none", unavailable: true });
     assert.deepEqual(usage.member(runId, "member-2"), { measured: false, coverage: "none", unavailable: true });
     for (const id of ids) assert.equal(usage.session(id).measured, false, id);
-    assert.equal(reads, 1, "An unreadable ledger is read once, not once for each lookup");
+    const attempts = () => observed.projects.filter(ref => ref === projectRef).length;
+    assert.equal(attempts(), 1, "An unreadable dimension has one authentication attempt per tick");
     t.mock.timers.tick(LEDGER_KEEP_MS);
     assert.deepEqual(usage.session("session-01"), { measured: false, coverage: "none", unavailable: true });
-    assert.equal(reads, 2, "After the same time, the ledger is tried again");
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+    assert.equal(attempts(), 2, "The service retries the authentication after one tick");
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a cold summary loads only its two UTC month windows and admits future spend as the clock advances", t => {
+  const dir = mkdtempSync(join(tmpdir(), "inf-usage-")), key = randomBytes(32);
+  const store = storeFor(dir, key);
+  try {
+    const config = { stateDir: dir } as Config;
+    const usage = new UsageService(config, key, {} as Manager, store);
+    const before = "2026-08-31T23:59:59.999Z";
+    const previousStart = "2026-09-01T00:00:00.000Z";
+    const previousEnd = "2026-09-30T23:59:59.999Z";
+    const currentStart = "2026-10-01T00:00:00.000Z";
+    const now = "2026-10-03T12:00:00.000Z";
+    const after = "2026-10-03T12:00:00.002Z";
+    const nextBriefing = "2026-10-04T00:00:00.000Z";
+    const nextRecord = "2026-10-05T00:00:00.000Z";
+    const later = "2026-11-03T12:00:00.000Z";
+    t.mock.timers.enable({ apis: ["Date"], now: new Date(now) });
+    const record = (completedAt: string, reportedCost: number) => ({
+      ...step(completedAt), completedAt, providerId: completedAt === before ? "historical" : "deepseek", modelId: "unlisted", reportedCost,
+    });
+    store.write(tx => {
+      const header = { provider: "opencode" as const, projectId: "demo", createdAt: before, lastActiveAt: before };
+      const state = { cursor: 1, seen: 1, refused: 0, exited: true };
+      assert.ok(writeSession(tx, { ...header, sessionId: "daily" }, { ...state, coverage: "complete" }));
+      assert.ok(writeSession(tx, { ...header, sessionId: "spanning" }, { ...state, coverage: "partial", reason: "drain-incomplete" }));
+      for (const [at, usd] of [[before, 8], [previousStart, 1], [previousEnd, 2], [currentStart, 3], [now, 4], [after, 9], [nextRecord, 2]] as const) {
+        assert.equal(writeRecord(tx, "daily", record(at, usd)), "inserted");
+      }
+      assert.equal(writeRecord(tx, "spanning", record(later, 10)), "inserted");
+    });
+    for (const [at, usd] of [[before, 8], [previousEnd, 6], [now, 5], [after, 9], [nextBriefing, 1]] as const) {
+      usage.recordBriefing("demo", "briefing", at, record(at, usd));
+    }
+
+    const observed = observeUsageReads(store);
+    const summary = usage.summary(new Date(now));
+    assert.deepEqual(observed.records.sort(), [["daily", previousStart], ["daily", previousEnd], ["daily", currentStart], ["daily", now]]);
+    assert.deepEqual(observed.briefings.sort(), [previousEnd, now]);
+    assert.deepEqual(summary.month.spent, { usd: 12, unpriced: 0 });
+    assert.deepEqual(summary.month.previous, { usd: 9, unpriced: 0 });
+    assert.equal(summary.providers.opencode.spent?.messages, 3);
+    assert.equal(summary.providers.opencode.spent?.cost, 12);
+    assert.equal(summary.providers.opencode.previous?.messages, 3);
+    assert.equal(summary.providers.opencode.previous?.cost, 9);
+    assert.equal(summary.providers.opencode.partialSessions, 1, "A later record establishes that the partial session overlaps the current window");
+    assert.equal(summary.month.partialSessions, 0, "The month activity count uses stored session activity");
+    observed.records.length = 0;
+    observed.briefings.length = 0;
+    const daily = usage.daily({ days: 1, projectId: "demo", now: new Date(now) });
+    assert.deepEqual(daily.accounts, ["deepseek", "historical"], "past accounts remain discoverable without loading their old steps");
+    assert.deepEqual(daily.days, [{ date: "2026-10-03", usd: 27, byAccount: { deepseek: 27 } }]);
+    assert.deepEqual(observed.records, [["daily", now], ["daily", after]]);
+    assert.deepEqual(observed.briefings, [now, after]);
+    observed.records.length = 0;
+    observed.briefings.length = 0;
+    t.mock.timers.tick(1);
+    assert.equal(usage.summary().month.spent.usd, 12);
+    assert.deepEqual(observed.records, [], "Advancing the cutoff over an empty interval keeps the loaded records");
+    assert.deepEqual(observed.briefings, []);
+    t.mock.timers.tick(1);
+    assert.equal(usage.summary().month.spent.usd, 30, "Both events at the current millisecond are visible");
+    assert.equal(usage.summary(new Date(nextBriefing)).month.spent.usd, 31);
+    assert.equal(usage.summary(new Date(nextRecord)).month.spent.usd, 33);
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("an unreadable or misshapen ledger is discarded with a warning and the service starts empty", () => {

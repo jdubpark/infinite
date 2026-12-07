@@ -45,6 +45,7 @@ import { BLACKBOARD_READ_VERSION } from "./evidence/blackboard.js";
 import { createEntryRoute, ENTRY_REFUSALS } from "./team-entry-route.js";
 import { sessionCredentials } from "./evidence/secret-scan.js";
 import { reportRefusal, teamReportEnvelopeSchema, type TeamAssignment } from "./team-types.js";
+import { workerReadReportGuard } from "./team-read-pool.js";
 import { missionReportEnvelopeSchema } from "./mission-types.js";
 import { agentAcceptOption, isCollapsedPermissionPrompt, oneShotRejectOption, permissionEvidenceHash, oneShotPermissionOption } from "./team-permissions.js";
 import { SESSION_PERMISSION_ACTOR_LABEL, isRequesterNotice, permissionChoices, rejectTakesText } from "./permission-session-requests.js";
@@ -297,6 +298,7 @@ function blockShown(open: Prompt) {
 
 let drainOpen = false;
 let teamReportReceipt: { requestId: string; digest: string } | undefined;
+const readReportRefusal = workerReadReportGuard(stateDir, key, session.team, session.id);
 const issuedCredentials = new Set<string>();
 let evidenceReader: EvidenceReader | undefined;
 const entryRoute = session.team?.entryTools
@@ -374,7 +376,7 @@ async function onHook(route: HookRoute, body: unknown, run?: string): Promise<Ho
       return;
     }
     if (state.status !== "running") throw new HookPayloadError(409);
-    const refusal = reportRefusal(session.team, report.report);
+    const refusal = reportRefusal(session.team, report.report) ?? readReportRefusal(report.report);
     if (refusal) throw new HookPayloadError(409, refusal);
     append("team-report", report);
     teamReportReceipt = { requestId: report.requestId, digest };

@@ -109,7 +109,7 @@ export function schedulerFixture() {
       assert.ok(currentJournal, "The report session was not launched by this fixture");
       return currentJournal.append("team-report", envelope);
     },
-    post: (session: string, type: "team-entry" | "team-entry-read", data: object) => {
+    post: (session: string, type: "team-entry" | "team-entry-read" | "signal", data: object) => {
       const currentJournal = journals.get(session);
       assert.ok(currentJournal, "The post session was not launched by this fixture");
       return currentJournal.append(type, data);

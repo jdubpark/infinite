@@ -102,6 +102,7 @@ export type RetentionState = { status: TeamRun["status"]; statusAt: string; inte
   evidenceHeldAt?: string };
 const REVIEW_QUIET_WINDOW_MS = 5 * 60_000;
 export type PendingOperation = { id: string; kind: "prepare" | "member" | "result" | "check"; revision: number;
+  readClone?: { memberId: string; taskId: string };
   source?: { memberId: string; role: TeamMember["role"]; cwd: string; baseCommit: string; headCommit: string; workspace: "member" | "integration" };
   failure?: { code?: string; reason: string; at: string };
   witness?: ProcessWitness;
@@ -216,10 +217,10 @@ export class TeamService {
   private readonly replays = new TeamReplay({ config: () => this.config, emit: (s, k, keys, ids, data) => this.emit(s as Stored, k, keys, ids, data), save: s => this.save(s as Stored), cancel: s => this.enqueue((s as Stored).run.id, () => this.stopRun(s as Stored, "cancel")), sessionStatus: async id => (await this.manager.state(id).catch(() => undefined))?.status, activeMember,
     prepare: (s, o, p) => this.prepareMember(s as Stored, "judge", undefined, undefined, o, p),
     operation: (s, p, c, m) => this.operation(s as Stored, "result", p, c, m) });
-  private readonly intentChecks = new TeamIntent({ prepare: (s, r, f, o, p) => this.prepareMember(s as Stored, r, undefined, f, o, p), consume: (s, m) => this.consume(s as Stored, m), operation: (s, p, c, m) => this.operation(s as Stored, "result", p, c, m), save: s => this.save(s as Stored), event: (s, t) => this.event(s as Stored, t), block: (s, e, m) => this.block(s as Stored, e, m), project: run => this.config.projects.find(project => project.id === run.projectId), limited: () => this.limits.limited(this.currentDate()), prefix: () => this.config.teams?.commandPrefix });
+  readonly readPool = new TeamReadPool();
+  private readonly intentChecks = new TeamIntent({ readPool: this.readPool, prepare: (s, r, f, o, p) => this.prepareMember(s as Stored, r, undefined, f, o, p), consume: (s, m) => this.consume(s as Stored, m), operation: (s, p, c, m) => this.operation(s as Stored, "result", p, c, m), save: s => this.save(s as Stored), event: (s, t) => this.event(s as Stored, t), block: (s, e, m) => this.block(s as Stored, e, m), project: run => this.config.projects.find(project => project.id === run.projectId), limited: () => this.limits.limited(this.currentDate()), prefix: () => this.config.teams?.commandPrefix });
   private readonly objectiveTests = new TeamRegister({ holder: id => this.records.get(id), configured: run => this.config.projects.find(project => project.id === run.projectId)?.team?.checks ?? [], workspace: s => { try { this.assertRunPath(s as Stored, s.run.workspace); return s.run.workspace; } catch { return undefined; } }, enqueue: (runId, work) => this.enqueue(runId, work), save: s => this.save(s as Stored), event: (s, text) => this.event(s as Stored, text), prefix: () => this.config.teams?.commandPrefix, now: timestamp });
   readonly verdicts = new TeamVerdicts({ holder: id => this.records.get(id), prepare: (s, o, p, f) => this.prepareMember(s as Stored, "evaluator", undefined, undefined, o, p, f), consume: (s, m) => this.consume(s as Stored, m), operation: (s, p, c, m) => this.operation(s as Stored, "result", p, c, m), save: s => this.save(s as Stored), delivery: (runId, head, since) => this.options?.delivery?.(runId, head, since), event: (s, t) => this.event(s as Stored, t), emit: (s, d) => this.emitWith(s as Stored, "verdict.recorded", [d.verdictId], { revision: s.verdict?.revision ?? s.run.revision }, () => d), configured: run => this.config.projects.find(project => project.id === run.projectId)?.team?.checks ?? [], limited: () => this.limits.limited(this.currentDate()), prefix: () => this.config.teams?.commandPrefix, register: this.objectiveTests, now: timestamp, uuid: randomUUID });
-  readonly readPool = new TeamReadPool();
   readonly searchRuntime: TeamSearchRuntime = ((service: TeamService): TeamSearchRuntime => new TeamSearchRuntime(createTeamSearchHost({ get config() { return service.config; }, get manager() { return service.manager; }, get closed() { return service.closed; }, nowMs: () => service.options?.now?.() ?? Date.now(), currentDate: () => service.currentDate(), limited: () => service.limits.limited(service.currentDate()), requiredChecks: run => service.requiredChecks(run), prefixFor: run => service.prefixFor(run),
     freeSessionSlots: () => { const max = service.config.maxSessions ?? 4, live = service.reconciledAt > 0 ? service.activeSessionCount : [...service.records.values()].reduce((n, r) => n + r.run.members.filter(m => m.revision === r.run.revision && (m.status === "running" || m.status === "queued")).length, 0); return Number.isFinite(max) ? Math.max(0, max - live) : 0; },
     activeWorkerCount: run => run.members.filter(m => holdsWorkerSlot(m, run.revision)).length, enqueue: (id, fn) => service.enqueue(id, fn), save: h => service.save(h as Stored), event: (h, t) => service.event(h as Stored, t), block: (h, e, m) => service.block(h as Stored, e, m), stopped: m => service.stopped(m), assertRunPath: (h, p) => service.assertRunPath(h as Stored, p), isPending: h => Boolean((h as Stored).pending), isHalted: h => Boolean((h as Stored).halt || ["paused", "cancelled", "blocked"].includes(h.run.status)),
@@ -813,6 +814,7 @@ export class TeamService {
       get intentChecks() { return service.intentChecks; }, get verdicts() { return service.verdicts; }, get readPool() { return service.readPool; }, get searchRuntime() { return service.searchRuntime; },
       get reviewFeedback() { return service.reviewFeedback; }, get stopBackoff() { return service.stopBackoff; },
       get agentSwitched() { return service.agentSwitched; },
+      stopCappedRead: (stored, member) => service.launcher.stopCappedRead(stored, member),
       retire: stored => service.retire(stored),
       startPublication: stored => service.startPublication(stored),
       currentDate: () => service.currentDate(),
@@ -846,7 +848,10 @@ export class TeamService {
     };
   }
   private stopObsoletePermissionCoordinators(...args: Parameters<TeamStepper["stopObsoletePermissionCoordinators"]>) { return this.stepper.stopObsoletePermissionCoordinators(...args); }
-  private step(...args: Parameters<TeamStepper["step"]>) { return this.stepper.step(...args); }
+  private async step(stored: Stored) {
+    if (stored.pending && !this.commands.has(stored.run.id)) await this.restore.resumeReadWorkspace(stored, this.prefixFor(stored.run));
+    if (!this.closed) await this.stepper.step(stored);
+  }
 
   private permissionHost(): PermissionHost {
     const service = this;
@@ -955,7 +960,7 @@ export class TeamService {
       assertBudget: (run, addingMember) => service.assertBudget(run, addingMember),
       block: (stored, error, sourceMember) => service.block(stored, error, sourceMember),
       get options() { return service.options; }, get diag() { return service.diag; }, get router() { return service.router; },
-      get replays() { return service.replays; }, get intentChecks() { return service.intentChecks; }, get verdicts() { return service.verdicts; },
+      get replays() { return service.replays; }, get intentChecks() { return service.intentChecks; }, get verdicts() { return service.verdicts; }, get readPool() { return service.readPool; },
       get startInProject() { return service.startInProject; },
       consumePermissionCoordinator: (stored, member) => service.consumePermissionCoordinator(stored, member),
       prefixFor: run => service.prefixFor(run),

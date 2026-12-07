@@ -7,7 +7,7 @@ import { fixture, mixedLineup } from "./team-fixture.js";
 import { schedulerFixture } from "./fixtures/team-scheduler.js";
 import { waitFor } from "./helpers.js";
 import { INTENT_EVENTS } from "../packages/host/src/team-intent.js";
-import { INTENT_OPS, runRecord } from "../packages/host/src/objective-record.js";
+import { INTENT_OPS, REGISTER_OPS, rebuildVersion, runRecord } from "../packages/host/src/objective-record.js";
 import { applyIntentReport } from "../packages/host/src/objective-intent.js";
 import type { IntentCheckReport } from "../packages/host/src/intent-report.js";
 import { unseal, writeSealed } from "../packages/host/src/vault.js";
@@ -53,13 +53,15 @@ const until = (teams: Teams, id: string, ready: (view: TeamView) => boolean, tim
 const answerWith = (teams: Teams, id: string, decisionId: string, revision: number, text: string) =>
   teams.answer(id, decisionId, { requestId: randomUUID(), revision, text });
 
-const askReport = () => ({
+const askReport = (scout = false) => ({
   kind: "intent-check", summary: "One outcome needs the owner.", items: [
     { dimension: "outcome", why: "The success check depends on the owner's naming choice.", criticality: "outcome", disposition: "ask",
       assumption: { statement: "The owner chooses the output name.", refutedBy: "The owner names the output another way.", test: { kind: "owner" } },
       question: { text: "Which output name should the files use?", options: ["alpha", "beta"], interrupt: "definition" } },
-    { dimension: "layout", why: "A scout can read the existing layout.", criticality: "detail", disposition: "scout",
-      assumption: { statement: "The layout already exists.", refutedBy: "The layout is missing.", test: { kind: "owner" } }, scout: "Read the existing layout." },
+    ...(scout ? [{ dimension: "layout", why: "A scout can check the source description.", criticality: "plan", disposition: "scout",
+      assumption: { statement: "The source describes the unchanged project.", refutedBy: "The source describes a different project.",
+        test: { kind: "citation", source: "original.txt", quote: "The configured project remains unchanged.", refutesOn: "absent" } },
+      scout: "Read the source description in original.txt." }] : []),
   ],
 });
 
@@ -147,29 +149,44 @@ test("a check with nothing to ask accepts the plan once", { timeout: 900000 }, a
   } finally { await f.close(); }
 });
 
-test("acceptance 3: an outcome ask waits for the owner and the corrected plan is not checked again", { timeout: 900000 }, async () => {
+test("an outcome ask and scout give the corrected planner the owner's answer, base receipt and scout findings", { timeout: 900000 }, async () => {
   const { f, teams } = await start("autonomous");
   try {
-    reportFile(f, askReport());
+    reportFile(f, askReport(true));
     const created = await teams.create(f.create());
     const waiting = await until(teams, created.id, view => view.status === "needs-input");
     assert.equal(checkers(waiting).length, 1);
     const decision = waiting.decisions.find(item => item.answeredBy === undefined)!;
     assert.equal(decision.memberId, checkers(waiting)[0].memberId);
     assert.ok(decision.question.includes("Which output name"), decision.question);
-    const record = recordOf(teams, created.id)!;
+    const current = recordOf(teams, created.id)!;
+    const record = rebuildVersion(current, logOps(current, INTENT_OPS.applied)[0]!.version);
     assert.equal(record.assumptions.find(item => item.id === "a1")?.status, "unchecked");
     assert.equal(record.questions.find(item => item.id === "q1")?.waits, true);
-    assert.equal(record.assumptions.find(item => item.id === "a2")?.status, "assumed");
+    assert.equal(record.assumptions.find(item => item.id === "a2")?.status, "unchecked");
 
     await answerWith(teams, created.id, decision.id, waiting.revision, "alpha");
     const settled = await settle(teams, created.id);
     assert.equal(settled.status, "ready-for-review", JSON.stringify(settled.events.slice(-5)));
     assert.equal(checkers(settled).length, 1, "the corrected plan started a second checker");
     assert.ok(texts(settled).some(text => text.includes(INTENT_EVENTS.answered)), "the answer's event is missing");
-    const corrected = stored(teams, created.id).run.members.filter(member => member.role === "project-manager" && member.contextFeedback?.includes("alpha"));
+    const run = stored(teams, created.id).run;
+    const corrected = run.members.filter(member => member.role === "project-manager" && member.contextFeedback?.includes("alpha"));
     assert.equal(corrected.length, 1, "the corrected project manager does not carry the answer");
+    const [request] = run.reads!.requests;
+    assert.equal(run.reads!.requests.length, 1);
+    assert.equal(request!.requester.memberId, run.members.find(member => member.role === "project-manager")!.memberId);
+    assert.equal(request!.status, "ended");
+    const [step] = request!.phases[0]!.steps;
+    const scouts = run.members.filter(member => member.role === "scout");
+    assert.equal(scouts.length, 1);
+    assert.deepEqual(step!.memberIds, [scouts[0]!.memberId]);
+    assert.equal(step!.status, "complete");
+    assert.match(corrected[0]!.contextFeedback!, /The module exports one function/);
+    assert.match(corrected[0]!.contextFeedback!, /a2 \[plan, verified\]/);
     const after = recordOf(teams, created.id);
+    assert.equal(after?.assumptions.find(item => item.id === "a2")?.status, "verified");
+    assert.equal(logOps(after, REGISTER_OPS.tested).length, 1);
     assert.equal(logOps(after, INTENT_OPS.applied).length, 1);
     assert.equal(logOps(after, INTENT_OPS.answered).length, 1);
   } finally { await f.close(); }
@@ -215,9 +232,9 @@ test("the check survives a restart in every state", { timeout: 2400000 }, async 
   {
     const { f, teams } = await start("autonomous");
     try {
-      reportFile(f, askReport());
+      reportFile(f, askReport(true));
       const created = await teams.create(f.create());
-      await until(teams, created.id, view => view.status === "needs-input");
+      await until(teams, created.id, view => view.status === "needs-input" && recordOf(teams, created.id)?.assumptions[1]?.status === "verified");
       const restarted = await restartWith(f, teams, created.id);
       const waiting = await until(restarted, created.id, view => view.status === "needs-input");
       const decision = waiting.decisions.find(item => item.answeredBy === undefined)!;
@@ -226,6 +243,10 @@ test("the check survives a restart in every state", { timeout: 2400000 }, async 
       const settled = await settle(restarted, created.id);
       assertPlanAcceptedOnce(f, restarted, created.id, settled, 1);
       assert.equal(logOps(recordOf(restarted, created.id), INTENT_OPS.answered).length, 1);
+      assert.equal(logOps(recordOf(restarted, created.id), REGISTER_OPS.tested).length, 1);
+      assert.equal(settled.members.filter(member => member.role === "scout").length, 1);
+      const corrected = stored(restarted, created.id).run.members.find(member => member.role === "project-manager" && member.contextFeedback?.includes("beta"));
+      assert.match(corrected?.contextFeedback ?? "", /The module exports one function/);
     } finally { await f.close(); }
   }
   {

@@ -23,7 +23,7 @@ export function accountPalette(ids: string[]): Record<string, string> {
 }
 const accountName = (id: string) => names[id] ?? ({ deepseek: "DeepSeek", meta: "Meta", openai: "OpenAI", anthropic: "Anthropic" } as Record<string, string>)[id] ?? id.charAt(0).toUpperCase() + id.slice(1);
 const roles = ["implementer", "integrator", "reviewer", "scout", "project-manager", "delivery"];
-const roleLabel: Record<string, string> = { implementer: "Implementers", integrator: "Integrator", reviewer: "Reviewer", scout: "Scouts", "project-manager": "Coordinator", delivery: "Delivery" };
+const roleLabel: Record<string, string> = { implementer: "Implementers", integrator: "Integrator", reviewer: "Reviewer", evaluator: "Evaluator", scout: "Scouts", "project-manager": "Coordinator", "intent-checker": "Intent checker", delivery: "Delivery" };
 
 export function usd(value: number, currency = "USD"): string {
   const sign = value < 0 ? "−" : "", abs = Math.abs(value);

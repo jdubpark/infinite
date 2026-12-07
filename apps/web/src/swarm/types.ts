@@ -68,9 +68,9 @@ export const STAGES = ["plan", "scout", "build", "integrate", "check", "review",
 export type Stage = typeof STAGES[number];
 export const STAGE_LABEL: Record<Stage, string> = { plan: "plan", scout: "scout", build: "build", integrate: "integ", check: "check", review: "review", ship: "ship" };
 
-export type RoleCode = "PM" | "SC" | "IM" | "IN" | "RV" | "EV" | "DL" | "PR" | "MC" | "SO";
+export type RoleCode = "PM" | "IC" | "SC" | "IM" | "IN" | "RV" | "EV" | "DL" | "PR" | "MC" | "SO";
 export const ROLE_NAME: Record<RoleCode, string> = {
-  PM: "Project manager", SC: "Scout", IM: "Implementer", IN: "Integrator", RV: "Reviewer", EV: "Evaluator", DL: "Delivery",
+  PM: "Project manager", IC: "Intent checker", SC: "Scout", IM: "Implementer", IN: "Integrator", RV: "Reviewer", EV: "Evaluator", DL: "Delivery",
   PR: "Permission reviewer", MC: "Mission coordinator", SO: "Solo session",
 };
 

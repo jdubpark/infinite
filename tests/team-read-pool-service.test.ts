@@ -8,10 +8,13 @@ import type { TeamMember, TeamReport } from "../packages/host/src/team-types.js"
 import type { Stored, TeamServiceOptions } from "../packages/host/src/teams.js";
 import type { ReadRequest } from "../packages/host/src/read-request.js";
 import { memberEntryId, memberEntryPostSchema } from "../packages/host/src/evidence/member-entry.js";
+import { TeamStopRefused } from "../packages/host/src/manager.js";
+import { STOP_REFUSED_REASON, STOP_REFUSAL_BACKOFF_MS } from "../packages/host/src/stall-recovery.js";
 import { schedulerFixture } from "./fixtures/team-scheduler.js";
 import { waitFor } from "./helpers.js";
+import { limitLineup } from "./team-fixture.js";
 
-function openPool(otherReaders: readonly number[] = []) {
+function openPool(otherReaders: readonly number[] = [], options?: TeamServiceOptions) {
   const f = schedulerFixture();
   f.config.projects[0]!.team = { checks: [] };
   f.config.teams!.stallMinutes = 60;
@@ -31,7 +34,7 @@ function openPool(otherReaders: readonly number[] = []) {
   });
   if (neighbors.length) f.config.maxSessions = 24;
   f.writeTeam();
-  const teams = f.openTeam();
+  const teams = f.openTeam(options);
   const scheduler = teams as unknown as { record(id: string): Stored; step(stored: Stored): Promise<void> };
   const stored = scheduler.record(f.run.id);
   const tick = async () => {
@@ -58,6 +61,14 @@ const readFiles: ReadRequest = { kind: "read", summary: "Check the candidate fil
 const smallRead: ReadRequest = { kind: "read", summary: "Inspect the source", phases: [
   { id: "inspect", steps: [{ id: "one", title: "Read source", instructions: "Inspect the source file.", output: "findings", effort: "small" }] },
 ] };
+
+function readModules(ids: string[], concurrency: number): ReadRequest {
+  return { ...smallRead, concurrency, phases: [{ id: "inspect", steps: ids.map(id => ({
+    id, title: id, instructions: `Inspect module ${id}.`, output: "findings", effort: "small",
+  })) }] };
+}
+
+const findings: TeamReport = { kind: "findings", summary: "Checked the module.", evidence: [{ source: "source", observation: "The module exports a function." }] };
 
 test("the service executes forty reads through the fuse with a one-writer limit and two coordinator attempts", { timeout: 180000 }, async () => {
   const { f, teams, stored, report, nextReader, tick, close } = openPool();
@@ -213,3 +224,91 @@ test("a small scout stops at its cap and returns findings from its journal after
     await restarted.close(); await restarted.idle();
   } finally { await close(); }
 });
+
+for (const stop of ["pending", "refused"] as const) {
+  test(`a capped reader with a ${stop} stop allows sibling reports and dispatch`, async () => {
+    let now = Date.now();
+    const { f, stored, report, tick, close } = openPool([], { now: () => now });
+    try {
+      report(stored.run.members[0]!, readModules(["one", "two", "three"], 2));
+      const readers = await waitFor(async () => {
+        await tick();
+        return stored.run.members.filter(member => member.role === "scout" && member.status === "running");
+      }, members => members.length === 2);
+      const capped = readers[0]!, sibling = readers[1]!;
+      capped.startedAt = new Date(now - 11 * 60000).toISOString();
+      let held = true, attempts = 0;
+      const stopSession = f.manager.stopTeamSession;
+      f.manager.stopTeamSession = async sessionId => {
+        if (sessionId === capped.sessionId && held) {
+          attempts++;
+          if (stop === "refused") throw new TeamStopRefused("The owner controls this session.");
+          return f.manager.state(sessionId);
+        }
+        return stopSession(sessionId);
+      };
+      report(sibling, findings);
+      const steps = () => stored.run.reads!.requests[0]!.phases[0]!.steps;
+      await tick();
+      assert.equal(steps()[1]!.status, "complete");
+      if (stop === "refused") {
+        assert.equal(capped.status, "unavailable");
+        assert.equal(stored.run.reason, STOP_REFUSED_REASON);
+      }
+      const third = await waitFor(async () => {
+        await tick();
+        return stored.run.members.find(member => member.memberId === steps()[2]!.memberIds[0] && member.status === "running");
+      }, Boolean);
+      assert.ok(third);
+      assert.equal(steps()[0]!.status, "running");
+      if (stop === "refused") assert.equal(attempts, 1);
+      else assert.ok(attempts > 0);
+      held = false;
+      now += STOP_REFUSAL_BACKOFF_MS;
+      await tick();
+      assert.equal((await f.manager.state(capped.sessionId)).status, "exited");
+      assert.equal(steps()[0]!.status, "failed");
+      assert.notEqual(stored.run.reason, STOP_REFUSED_REASON);
+      report(third, findings);
+      await tick();
+      assert.equal(steps()[2]!.status, "complete");
+    } finally { await close(); }
+  });
+}
+
+for (const retry of ["stall", "provider limit"] as const) {
+  test(`a dirty read scout fails only its step during a ${retry} retry`, async () => {
+    const { f, stored, report, nextReader, tick, close } = openPool();
+    try {
+      const request = readModules(["one", "two"], 1);
+      if (retry === "provider limit") {
+        stored.run.lineup = structuredClone(limitLineup);
+        request.phases[0]!.steps[0]!.agentProfileId = "haiku";
+        request.phases[0]!.steps[1]!.agentProfileId = "codex-light";
+      }
+      report(stored.run.members[0]!, request);
+      const dirty = await nextReader();
+      assert.ok(dirty);
+      writeFileSync(join(dirty.cwd, "unexpected.txt"), "A scout edit");
+      if (retry === "stall") f.config.teams!.stallMinutes = 5;
+      else f.post(dirty.sessionId, "signal", { kind: "provider-limit", limit: "usage", confidence: "corroborated", provider: "claude", source: "hook", message: "Usage exhausted" });
+      await tick();
+      const failed = stored.run.reads!.requests[0]!.phases[0]!.steps[0]!;
+      assert.equal(failed.status, "failed");
+      const finding = Object.values(stored.readFindings ?? {}).find(item => item.stepId === failed.id);
+      assert.match(finding?.reason ?? "", /read-only/i);
+      assert.deepEqual(failed.memberIds, [dirty.memberId]);
+      assert.equal(dirty.status, "stopped");
+      f.config.teams!.stallMinutes = 60;
+      const sibling = await nextReader();
+      assert.ok(sibling);
+      assert.notEqual(sibling.taskId, dirty.taskId);
+      report(sibling, findings);
+      await tick();
+      const settled = stored.run.reads!.requests[0]!;
+      assert.equal(settled.status, "ended");
+      assert.equal(settled.phases[0]!.steps[1]!.status, "complete");
+      assert.deepEqual(stored.run.members.filter(member => member.taskId === dirty.taskId).map(member => member.memberId), [dirty.memberId]);
+    } finally { await close(); }
+  });
+}

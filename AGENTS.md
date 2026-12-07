@@ -55,6 +55,26 @@ If you find existing private information while working, remove or replace it and
 - To drive the running product and capture evidence, follow `.agents/skills/verify-infinite/SKILL.md`.
 - Do not weaken the honesty rules in `PRODUCT.md`: the host never infers task completion or approves a provider permission on its own. A separate permission agent may decide current one-shot requests only under the owner's recorded workspace delegation, with guarded delivery; it never decides its own request, and the owner's five interrupt classes always need the owner's own answer. Until the earlier repository-level delegation is removed, a strong coordinator may decide current one-shot requests of a team run that the permission agent does not serve, only under explicit owner delegation, with recorded scope and guarded delivery.
 
+## Writing
+
+These rules apply to the prose every agent writes for this repository: docs, decision records, plans, specs, skills, commit and pull request text, Linear updates, and summaries for the owner. They remove the patterns that mark text as machine-written.
+
+- Lead with the outcome, finding, or decision. Name the file, command, number, or date that supports it.
+- Write whole sentences with their articles and verbs. Put one idea in each sentence. Use active voice and name the actor.
+- Use the plain word: "use", not "leverage" or "utilize". Replace an adverb with a number or a mechanism. Hedge a claim once at most, and only when the uncertainty is real.
+- Use one name for one thing and repeat it. Do not rotate synonyms.
+- Cut a sentence that could appear unchanged in another project's documents. Replace it with a fact specific to Infinite, or delete it.
+- Do not write "not X, but Y" contrasts, trailing "-ing" commentary such as "highlighting..." or "ensuring...", groups of three chosen for rhythm, or a colon before a dramatic reveal.
+- Do not use metaphors, aphorisms, or figurative nouns such as "flywheel" and "north star". Write the literal phrase.
+- Do not attribute a claim to unnamed experts or studies. Name the source or cut the claim.
+- Do not open with praise or agreement. Do not close with a recap or an offer such as "Let me know if". End on the last concrete point or the next action.
+- Use no em dashes, en dashes, or hyphens as sentence punctuation. Use a period or a comma.
+- Use sentence case headings and straight quotes. Use bold and emoji only where they carry meaning. Use a list only for parallel or sequential items.
+
+When you edit text a person wrote, keep that person's meaning and voice. Fix errors and the patterns above, and leave strong sentences alone.
+
+Read your own prose against this list before finishing any change.
+
 ## Repository summaries and architecture review
 
 Use Jevcode's headless repository briefing agent for human-facing change summaries, substantial handoffs, and architecture review. The coordinator owns the brief; workers supply scoped evidence. Never invoke another briefing agent from within a briefing run.

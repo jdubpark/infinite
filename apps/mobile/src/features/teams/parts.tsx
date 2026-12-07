@@ -9,7 +9,7 @@ import type { StatusKind } from "../../status";
 import { theme } from "../../theme";
 import { MicButton } from "../../dictation/DictationControls";
 import type { Dictation } from "../../dictation/useDictation";
-import { profileSetting, type LinearTracking, type ModelProfile, type TeamLineup, type Tone } from "./model";
+import { evaluatorOverlapText, profileSetting, type LinearTracking, type ModelProfile, type TeamLineup, type Tone } from "./model";
 import type { RunRequestControl } from "./useRunRequest";
 
 export const providerName = (provider: string) => PROVIDER_NAMES[provider as Provider] ?? provider;
@@ -59,6 +59,10 @@ export function ProfileLine({ profile }: { profile: ModelProfile }) {
     {profile.label}{profile.tier ? ` · ${profile.tier}` : ""} · {providerName(profile.provider)} <Text style={t.mono}>{profile.model}</Text> · {profileSetting(profile)}
     {profile.dataUse === "contributor" ? " · contributor data use" : ""}
   </Text>;
+}
+
+export function EvaluatorOverlapNotice({ ids }: { ids?: string[] }) {
+  return ids?.length ? <Text style={t.warning}>{evaluatorOverlapText(ids)}</Text> : null;
 }
 
 export function LineupView({ lineup }: { lineup: TeamLineup }) {

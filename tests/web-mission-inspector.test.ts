@@ -192,6 +192,8 @@ describe("web mission inspector Playwright E2E", { skip: skipBrowser }, () => {
       assert.match(entriesText ?? "", /host receipt/);
       assert.match(entriesText ?? "", /blackboard #102/);
       assert.match(entriesText ?? "", /agent claim/);
+      assert.match(entriesText ?? "", /Integrator/, "An entry author role shows its label");
+      assert.doesNotMatch(entriesText ?? "", /\bintegrator\b/, "An entry author role never shows its raw id");
       assert.match(entriesText ?? "", /blackboard #103/);
       assert.match(entriesText ?? "", /owner direction/);
 

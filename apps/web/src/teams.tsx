@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ArrowUpRight, Check, ChevronRight, GitBranch, Plus, RefreshCw, Send, Users, X } from "lucide-react";
-import { ApiError, ago, clock, isMissionManaged, missionManagedLine, names, postDecisionAnswer, useApi, type LimitSwitch, type LogEvent, type ProviderLimit, type Me, type OwnerRating, type Rubric, type Session, type TaskUsage, type TeamLineup, type TeamModelProfile, type TeamBrief, type TeamEvidence, type LinearTrackingView, type TeamUsage, type UsageTotals } from "./api";
+import { ApiError, ago, clock, evaluatorOverlapText, isMissionManaged, missionManagedLine, names, postDecisionAnswer, useApi, type LimitSwitch, type LogEvent, type ProviderLimit, type Me, type OwnerRating, type Rubric, type Session, type TaskUsage, type TeamLineup, type TeamModelProfile, type TeamBrief, type TeamEvidence, type LinearTrackingView, type TeamUsage, type UsageTotals } from "./api";
 import { UsageFigure, UsageRollup, usageEnabled } from "./usage";
 import { SpendGlance, TaskCostRow } from "./cost";
 import { briefText, chooseBrief, monitorMembers, summarySessionId, type BriefingView } from "./team-monitor";
@@ -16,7 +16,7 @@ import { buildTeamEntryHash, parseTeamEntryHash } from "./team-inspector/model";
 import type { TeamAcceptanceEvidence, TeamCriterionRefs, TeamGoalRecord, TeamRunAssessment, TeamWaitReason } from "./team-inspector/types";
 
 type TeamStatus = "planning" | "discovering" | "implementing" | "integrating" | "verifying" | "reviewing" | "delivering" | "merged" | "needs-input" | "paused" | "blocked" | "ready-for-review" | "no-change" | "cancelled";
-type TeamRole = "project-manager" | "intent-checker" | "scout" | "implementer" | "integrator" | "reviewer" | "delivery" | "evaluator";
+type TeamRole = "project-manager" | "intent-checker" | "permission-coordinator" | "scout" | "implementer" | "integrator" | "reviewer" | "delivery" | "evaluator" | "judge";
 type TeamCommand = { command: string; args: string[] };
 export type TeamTask = { id: string; title: string; instructions: string; paths: string[]; dependsOn: string[]; status: "pending" | "running" | "waiting" | "integrated" | "blocked"; revision?: number; memberId?: string; commit?: string; summary?: string; limitations?: string[]; agentProfileId?: string; criterionRefs?: TeamCriterionRefs; changedPaths?: { paths: string[]; truncated: boolean }; reviewRounds?: number; escalation?: { fromProfileId?: string; toProfileId: string; reason: string; memberId: string; at: string }; limitSwitches?: LimitSwitch[]; usage?: TaskUsage; ownerRating?: OwnerRating; rubric?: Rubric };
 type TeamContinuation = { revision: number; requestId: string; at: string; reason: string; baseCommit?: string; headCommit: string; tasks: TeamTask[]; review?: TeamView["review"]; brief?: TeamBrief };
@@ -90,6 +90,8 @@ const roles: Record<TeamRole, { name: string; description: string }> = {
   delivery: { name: "Delivery", description: "Publishes and merges reviewed changes under the repository policy." },
   reviewer: { name: "Reviewer", description: "Reviews the result against your request." },
   evaluator: { name: "Evaluator", description: "Reads the finished work and reports a provisional verdict against the objective." },
+  judge: { name: "Judge", description: "Compares two anonymous submissions for the same task from a read-only copy." },
+  "permission-coordinator": { name: "Permission coordinator", description: "Answers provider permission prompts within the delegation you configured." },
 };
 const date = (value: string) => new Date(value).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 function askedBy(team: TeamView, decision: TeamDecision) {
@@ -98,7 +100,7 @@ function askedBy(team: TeamView, decision: TeamDecision) {
 }
 const statusClass = (status: TeamStatus) => ["needs-input", "blocked", "paused"].includes(status) ? "waiting" : ["ready-for-review", "merged"].includes(status) ? "ready" : ["cancelled", "no-change"].includes(status) ? "inactive" : "";
 function Status({ status }: { status: TeamStatus }) { return <span className={"team-status " + statusClass(status)}><span className="dot" />{labels[status]}</span>; }
-function RoleGuide() { return <div className="team-roles" aria-label="Team responsibilities">{Object.entries(roles).map(([id, role]) => <div key={id}><strong>{role.name}</strong><p>{role.description}</p></div>)}</div>; }
+function RoleGuide() { return <div className="team-roles" aria-label="Team responsibilities">{Object.entries(roles).filter(([id]) => id !== "judge" && id !== "permission-coordinator").map(([id, role]) => <div key={id}><strong>{role.name}</strong><p>{role.description}</p></div>)}</div>; }
 const leadLabel = (team: Pick<TeamListItem, "lineup" | "provider">) => team.lineup ? "Coordinator: " + team.lineup.coordinator.label : names[team.provider] ?? team.provider;
 export function workerStatus(parallelism: number, workers?: NonNullable<TeamView["workers"]>) {
   if (!workers) return `Up to ${parallelism} workers`;
@@ -116,6 +118,9 @@ export function ProviderLimitNotice({ limits }: { limits?: ProviderLimit[] }) {
     const provider = names[limit.provider] ?? limit.provider;
     return <p key={limit.provider}>{provider} limited since {clock(limit.detectedAt)} · {limit.resetsAt ? <>resets {clock(limit.resetsAt)} <span className="quiet">(provider’s stated time)</span></> : <>until {clock(limit.expiresAt)}</>} · new {provider} members launch on their fallback</p>;
   })}</div>;
+}
+export function EvaluatorOverlapNotice({ ids }: { ids?: string[] }) {
+  return ids?.length ? <p className="team-notice" role="note">{evaluatorOverlapText(ids)}</p> : null;
 }
 export function Lineup({ lineup }: { lineup: TeamLineup }) {
   return <dl className="team-lineup">
@@ -261,7 +266,7 @@ export function TeamCreate({ me, connected, done }: { me: Me; connected: boolean
           <div>{lineup || useConfiguredLineup ? <><label htmlFor="team-agent-setup">Agent setup</label><select id="team-agent-setup" value={useConfiguredLineup ? "configured" : "single"} onChange={event => setUseConfiguredLineup(event.target.value === "configured")}><option value="configured" disabled={!lineup}>Configured lineup</option><option value="single">Single provider</option></select></> : <><label htmlFor="team-provider">Agent provider</label><select id="team-provider" value={provider} onChange={event => setProvider(event.target.value)}>{providers.map(value => <option key={value} value={value}>{names[value] ?? value}</option>)}</select></>}</div>
         </div>
         {lineup && !useConfiguredLineup && <><label htmlFor="team-provider">Agent provider</label><select id="team-provider" value={provider} onChange={event => setProvider(event.target.value)}>{providers.map(value => <option key={value} value={value}>{names[value] ?? value}</option>)}</select><p className="form-note">All roles use this provider with its host settings.</p></>}
-        {useConfiguredLineup && <div className="team-lineup-preview"><h2>Configured lineup</h2><p className="quiet">The coordinator assigns each task to a profile from this implementer pool. These are requested model settings; provider policy may override them.</p>{lineup ? <Lineup lineup={lineup} /> : <p className="team-notice">The host’s current lineup is unavailable. Retrying will preserve the original creation request.</p>}</div>}
+        {useConfiguredLineup && <div className="team-lineup-preview"><h2>Configured lineup</h2><p className="quiet">The coordinator assigns each task to a profile from this implementer pool. These are requested model settings; provider policy may override them.</p>{lineup ? <><EvaluatorOverlapNotice ids={me.teams?.evaluatorOverlaps} /><Lineup lineup={lineup} /></> : <p className="team-notice">The host’s current lineup is unavailable. Retrying will preserve the original creation request.</p>}</div>}
       </fieldset>
       {me.teams?.enabled && !(project?.team?.checks.length || project?.team?.establishChecks) && <p className="team-notice">This workspace needs required team checks in the host configuration.</p>}
       {project?.linear?.enabled && <p className="form-note">This workspace tracks team work in Linear. Starting the team creates an issue; its workflow state remains under your control.</p>}

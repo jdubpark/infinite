@@ -25,6 +25,7 @@ const TERMINAL_BY_STATUS: Partial<Record<TeamStatus, Terminal>> = {
 };
 const ROLES = new Map<string, { code: RoleCode; stage?: Stage }>([
   ["project-manager", { code: "PM", stage: "plan" }],
+  ["intent-checker", { code: "IC", stage: "plan" }],
   ["scout", { code: "SC", stage: "scout" }],
   ["implementer", { code: "IM", stage: "build" }],
   ["integrator", { code: "IN", stage: "integrate" }],

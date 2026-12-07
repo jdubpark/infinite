@@ -52,6 +52,7 @@ export type LogEvent = {
 };
 type TeamProfileDetails = { id: string; label: string; model: string; tier?: "light" | "strong"; dataUse?: "standard" | "contributor"; limitFallback?: string };
 export type TeamModelProfile = TeamProfileDetails & ({ provider: "claude" | "codex" | "antigravity"; effort: string } | { provider: "opencode"; variant?: string });
+export const evaluatorOverlapText = (ids: string[]) => `${ids.length === 1 ? "The evaluator profile" : "The evaluator profiles"} ${ids.join(", ")} ${ids.length === 1 ? "uses a model" : "use models"} that an implementer or an escalation also uses. Such a profile never assesses a cycle with that model’s work, so a verdict can end without an independent evaluator.`;
 export type TeamLineup = { coordinator: TeamModelProfile; implementers: TeamModelProfile[]; integrator: TeamModelProfile; reviewer: TeamModelProfile; escalations?: TeamModelProfile[]; fallbacks?: TeamModelProfile[] };
 export type TeamEvidence = { source: string; observation: string };
 export type TeamBrief = { title: string; problem: string; evidence: TeamEvidence[]; dataShape: string; acceptance: string[]; expectedOutcome: string; uiChanges: boolean };
@@ -111,7 +112,7 @@ export type Me = {
   providers: string[];
   providerCapabilities?: Record<string, ProviderCapabilities>;
   projects: { id: string; name: string; linear?: { enabled: boolean }; team?: { establishChecks?: true; checks: { command: string; args: string[] }[]; setup?: { command: string; args: string[] } } }[];
-  teams?: { enabled: boolean; lineup?: TeamLineup };
+  teams?: { enabled: boolean; lineup?: TeamLineup; evaluatorOverlaps?: string[] };
   goals?: { enabled: boolean };
   missions?: { enabled: boolean };
   providerLimits?: ProviderLimit[];

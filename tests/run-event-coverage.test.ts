@@ -10,6 +10,7 @@ import { teamReportSchema, type TeamReport } from "../packages/host/src/team-typ
 import { schedulerFixture } from "./fixtures/team-scheduler.js";
 
 const spec = readFileSync(fileURLToPath(new URL("../docs/superpowers/specs/2026-11-12-outcome-ledger-design.md", import.meta.url)), "utf8");
+const readPoolSpec = readFileSync(new URL("../docs/superpowers/specs/2026-11-13-read-pools-and-context-crossings-design.md", import.meta.url), "utf8");
 const teamsSource = ["teams.ts", "team-outbox.ts", "team-retention.ts", "team-recovery.ts", "team-consumer.ts", "team-creator.ts", "team-mutations.ts", "team-launcher.ts", "team-operations.ts", "team-lifecycle.ts", "team-stepper.ts"]
   .map(file => readFileSync(fileURLToPath(new URL(`../packages/host/src/${file}`, import.meta.url)), "utf8")).join("\n");
 
@@ -32,6 +33,8 @@ test("every spec event kind has an emission site, and every emitted kind is in t
   const declared = specKinds();
   assert.equal(new Set(declared).size, declared.length, "no kind is listed twice");
   assert.equal(declared.length, 26, "the part 1 table lists 26 kinds");
+  assert.ok(readPoolSpec.includes("`read.refused`"), "the read pool defines its refusal event");
+  declared.push("read.refused");
   const sourceKinds = new Set(emitted);
   assert.deepEqual({
     emittedButNotInSpec: [...sourceKinds].filter(kind => !declared.includes(kind)),
@@ -59,6 +62,10 @@ const REPORT_SAMPLES: Record<TeamReport["kind"], TeamReport> = {
   "permission-decision": { kind: "permission-decision", decisionId: randomUUID(), verdict: "approve-once", summary: "The check needs the file." },
   plan: { kind: "plan", summary: "One task", tasks: [{ id: "a", title: "Write a", instructions: "Write a.txt", paths: ["a.txt"], dependsOn: [] }] },
   explore: { kind: "explore", summary: "One scout", tasks: [{ id: "scout", title: "Survey", instructions: "Read the module", agentProfileId: "scout-profile" }] },
+  read: { kind: "read", summary: "Locate callers", phases: [{ id: "survey", steps: [{ id: "callers",
+    title: "Find callers", instructions: "List the callers of the exported function.", output: "locations" }] }] },
+  "read-result": { kind: "read-result", output: "locations", partial: false, summary: "Found the caller",
+    items: [{ path: "src/api.ts", symbols: ["handle"], role: "Calls the exported function" }] },
   findings: { kind: "findings", summary: "Found it", evidence: [{ source: "src/a.ts", observation: "Exports a" }] },
   "no-change": { kind: "no-change", summary: "Already done", evidence: [{ source: "src/a.ts", observation: "Exports a" }] },
   escalate: { kind: "escalate", agentProfileId: "stronger-agent", reason: "Needs more capability" },

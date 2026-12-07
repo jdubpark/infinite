@@ -181,14 +181,15 @@ test("acceptance 4: an autonomous detail ask is assumed and logged", () => {
   assert.equal(inline(entry, "after").converted, 1);
 });
 
-test("acceptance 3, record side: an outcome ask waits and a scout is assumed", () => {
+test("an outcome ask waits and a scout assumption starts unchecked", () => {
   const items = [askItem("outcome-x", { criticality: "outcome", interrupt: true }), scoutItem("reading")];
   const autonomous = apply(v1(), report(items));
   const [first, second] = autonomous.record.assumptions;
   assert.equal(first!.status, "unchecked");
   assert.equal(first!.question, "q1");
-  assert.equal(second!.status, "assumed");
-  assert.equal(autonomous.converted, 1, "the scout is converted");
+  assert.equal(second!.status, "unchecked");
+  assert.equal(autonomous.converted, 0);
+  assert.deepEqual(inline(lastEntry(autonomous.record), "after").scouts, [{ id: second!.id, item: 1 }]);
   const [question] = autonomous.record.questions;
   assert.equal(question!.id, "q1");
   assert.equal(question!.waits, true);

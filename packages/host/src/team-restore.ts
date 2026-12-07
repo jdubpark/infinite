@@ -1,13 +1,16 @@
 import { lstatSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { unsealWith, writeSealed } from "./vault.js";
-import type { TeamMember, TeamPermissionDecision, TeamPermissionRecoveryOutcome, TeamPermissionRecoveryRequest, TeamPermissionRecoveryStep, TeamRun } from "./team-types.js";
+import type { TeamCommand, TeamMember, TeamPermissionDecision, TeamPermissionRecoveryOutcome, TeamPermissionRecoveryRequest, TeamPermissionRecoveryStep, TeamRun } from "./team-types.js";
 import { pruneMemberPromptSections } from "./team-prompts.js";
 import { TEAM_ROLE_VALUES } from "./team-role.js";
 import type { EntryIngestQueue } from "./team-entry-ingest.js";
 import type { TeamSaveTracker } from "./team-activity.js";
 import { LEGACY_READ_ONLY_ROLE_CHANGED_FILES_REASON, TeamError } from "./team-workspace.js";
 import { stopFenced } from "./team-command-fence.js";
+import { censusCounts } from "./team-leftover.js";
+import { bootId, hostProcesses } from "./process-census.js";
+import { TeamReadPool } from "./team-read-pool.js";
 import { activeTeamRun, automaticRecoveryLimit, commitId, deliveredAtRevision, livePermissionRecoveryStatuses, terminalPermissionCoordinator, timestamp, type TeamKernel } from "./team-kernel.js";
 import type { TeamDiagnostics } from "./team-diagnostics.js";
 import { automaticOperationRecoveryCodes, interruptedOperationReason, recoverableOperationFailure, recoverableUnattributedResult } from "./team-recovery.js";
@@ -22,12 +25,44 @@ export const missingAgentReportReason = "An agent exited without a valid structu
 const wrongAgentReportReason = "An agent's report does not match its assigned role.";
 function roleAcceptsReport(role: TeamMember["role"], kind: NonNullable<TeamMember["report"]>["kind"]) {
   const expected: Record<TeamMember["role"], string[]> = {
-    "permission-coordinator": ["permission-decision"], "project-manager": ["plan", "explore", "no-change"], scout: ["findings"],
+    "permission-coordinator": ["permission-decision"], "project-manager": ["plan", "explore", "read", "no-change"], scout: ["findings", "read", "read-result"],
     implementer: ["result", "escalate"], integrator: ["result"], reviewer: ["review"], delivery: ["delivery", "delivery-repair", "delivery-reconciliation", "pull-request"], "intent-checker": ["intent-check"], evaluator: ["verdict"], judge: ["judgement"],
   };
   return Object.hasOwn(expected, role) && (kind === "question" || kind === "blocked" || expected[role].includes(kind));
 }
 export const verificationRecoveryReason = "A read-only verification command changed its workspace. Inspect the check evidence before resuming from the recorded integration commit.";
+function readWorkspaceRecovery(stored: Stored, pending: PendingOperation) {
+  const { run } = stored, { source } = pending;
+  if (!stored.prepared || stored.halt || pending.failure || !pending.witness || !source || source.workspace !== "member" ||
+      pending.revision !== run.revision || source.headCommit !== run.headCommit || run.stopReason || run.replay ||
+      run.permissionsRevokedAt || !["planning", "discovering", "needs-input"].includes(run.status)) return;
+  const pool = new TeamReadPool();
+  const member = run.members.find(item => item.memberId === source.memberId);
+  if (member && (member.runId !== run.id || member.revision !== run.revision || member.role !== source.role ||
+      member.cwd !== source.cwd || member.baseCommit !== source.baseCommit || member.status !== "stopped")) return;
+  const step = member?.role === "scout" && pool.findMemberStep(run, member.memberId);
+  let status: TeamMember["status"] | undefined, directory = source.cwd;
+  if (pending.kind === "result") {
+    if (!member) return;
+    const kind = member.report?.kind;
+    if (kind === "read" && (member.role === "project-manager" || step) ||
+        step && (kind === "read-result" || kind === "findings")) status = "reported";
+    else if (step && !kind) status = "unavailable";
+    else return;
+  } else if (pending.kind === "member" && source.role === "scout") {
+    const clone = pending.readClone;
+    if (clone) {
+      if (!pool.findScoutTask(stored, clone.taskId) || (member ? member.taskId !== clone.taskId : source.memberId !== clone.memberId)) return;
+      directory = join(run.workspace, "..", "members", clone.memberId);
+    }
+    if (member) {
+      if (!step) return;
+      if (pool.nextLeadResume(stored)?.step.memberIds.at(-1) !== member.memberId) status = member.report ? "reported" : "unavailable";
+    } else if (source.baseCommit !== run.headCommit || source.cwd !== join(run.workspace, "..", "members", source.memberId) ||
+        !pool.nextReadySteps(stored).length) return;
+  } else return;
+  return { directory, witness: pending.witness, member, status };
+}
 function obsoletePermissionResult(stored: Stored, pending: PendingOperation) {
   const { run } = stored;
   if (run.status === "paused" || run.status === "cancelled" || stored.halt === "pause" || stored.halt === "cancel" || pending.kind !== "result" || pending.revision !== run.revision) return undefined;
@@ -107,6 +142,8 @@ function isValidPending(value: unknown): boolean {
     && typeof value.id === "string" && value.id.length > 0
     && typeof value.kind === "string" && Object.hasOwn(pendingKinds, value.kind)
     && isValidRevision(value.revision)
+    && (value.readClone === undefined || (value.kind === "member" && isRecord(value.readClone) &&
+      typeof value.readClone.memberId === "string" && /^[0-9a-f-]{36}$/i.test(value.readClone.memberId) && typeof value.readClone.taskId === "string"))
     && (value.source === undefined || (isRecord(value.source) && typeof value.source.memberId === "string"))
     && (value.failure === undefined || (isRecord(value.failure) && typeof value.failure.reason === "string" && typeof value.failure.at === "string"));
 }
@@ -170,6 +207,28 @@ function parseStoredTeam(expectedId: string): (raw: unknown) => Stored {
 
 export class TeamRestore {
   constructor(private readonly host: RestoreHost) {}
+  async resumeReadWorkspace(stored: Stored, prefix: TeamCommand | undefined) {
+    const pending = stored.pending, recovery = pending && readWorkspaceRecovery(stored, pending);
+    if (!pending || !recovery) return;
+    const census = await (this.host.options?.processes ?? hostProcesses).census(recovery.witness, recovery.directory, prefix);
+    if (stored.pending !== pending || !readWorkspaceRecovery(stored, pending)) return;
+    const found = censusCounts(census);
+    const counts = found.state === "ended" && prefix && pending.recording && recovery.witness.boot === bootId()
+      ? { state: "unknown" as const, detail: "The host restarted while starting a wrapped command, before all its processes were recorded." } : found;
+    if (counts.state !== "ended" && !(counts.state === "unknown" && pending.processesEnded)) {
+      if (stored.census?.pendingId !== pending.id || stored.census.state !== counts.state) {
+        stored.census = { pendingId: pending.id, at: timestamp(), ...counts };
+        this.host.event(stored, "The host is waiting for the interrupted read-only workspace operation to end.");
+        this.host.save(stored);
+      }
+      return;
+    }
+    if (recovery.member && recovery.status) recovery.member.status = recovery.status;
+    stored.pending = undefined;
+    if (stored.census?.pendingId === pending.id) delete stored.census;
+    this.host.event(stored, pending.kind === "member" ? "The host will prepare a fresh isolated scout workspace." : "The host will check the read-only workspace again before continuing the assignment.");
+    this.host.save(stored);
+  }
   restore() {
     const retiredPath = join(this.host.directory, "retired.sealed");
     try {
@@ -231,6 +290,8 @@ export class TeamRestore {
           run.status = "blocked";
           stored.halt = "block";
           this.host.event(stored, "The host restarted while a configured command it had stopped may still run. The run keeps its reason and its record of that operation's processes.");
+        } else if (readWorkspaceRecovery(stored, pending)) {
+          this.host.event(stored, "The host will check for remaining processes before resuming the read-only workspace operation.");
         } else if (obsoletePermissionResult(stored, pending)) {
           stored.pending = undefined;
           stored.halt = undefined;

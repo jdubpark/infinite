@@ -9,7 +9,7 @@ import { deliverControl, holdForStoppedCommand, supersedeWaiting } from "./goal-
 import { goalActionSchema, goalExtendSchema, goalOutcomeSchema, goalParallelismSchema, goalSteerSchema, parseCreateGoal, type CreateGoal, type CycleClass, type GoalCycle, type GoalOutcomeInput, type GoalReasonCode, type ProductGoal } from "./goal-types.js";
 import { SHARED_INPUT_LIMITS } from "./schema-primitives.js";
 import type { Config } from "./types.js";
-import { DEFAULT_TEAM_RETENTION, hostClosedBlockedReason, type CreateTeam, type TeamGoalContext, type TeamView } from "./team-types.js";
+import { DEFAULT_TEAM_RETENTION, hostClosedBlockedReason, readMemberAttempts, type CreateTeam, type TeamGoalContext, type TeamView } from "./team-types.js";
 import { addRollups, type StoredRollup } from "./team-usage.js";
 import { ceilingOf, cycleUsageSnapshot, snapshotRollup } from "./goal-cycle-usage.js";
 import { formatPreviousWork, normalizeStoredGoalDigest, recordGoalDigest, withValidGoalDigest, type GoalDigestOrigin } from "./goal-cycle-digest.js";
@@ -54,6 +54,7 @@ type Stored = {
 };
 const now = () => new Date().toISOString();
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+const needsUsageSnapshot = (team: TeamView, cycle: GoalCycle) => team.usage.total.messages > 0 || team.usage.unmeasuredMembers === 0 || team.members.length !== cycle.memberCount;
 
 export class GoalService {
   private readonly records = new Map<string, Stored>();
@@ -164,7 +165,7 @@ export class GoalService {
       try {
         const team = this.teams.get(cycle.teamId), { usage } = team;
         for (const task of team.tasks) tasks.push({ teamId: cycle.teamId, taskId: task.id, title: task.title, ...((task as typeof task & { usage?: import("./usage-api.js").TaskUsage }).usage ? { usage: (task as typeof task & { usage?: import("./usage-api.js").TaskUsage }).usage } : {}) });
-        if (usage.total.messages > 0 || usage.unmeasuredMembers === 0) cycle.usage = cycleUsageSnapshot(usage);
+        if (needsUsageSnapshot(team, cycle)) cycle.usage = cycleUsageSnapshot(usage);
         else delete cycle.usage;
         return usage;
       } catch (error) {
@@ -570,9 +571,9 @@ export class GoalService {
   private refresh(stored: Stored, team: TeamView) {
     const cycle = stored.goal.cycles.find(value => value.teamId === team.id)!;
     const late = refreshCycleVerdict(stored.goal, cycle, team);
-    Object.assign(cycle, { status: team.status, memberCount: team.members.length, baseCommit: team.baseCommit, headCommit: team.headCommit, branch: team.branch, workspace: team.workspace, brief: team.brief, reason: team.reason });
+    Object.assign(cycle, { status: team.status, memberCount: team.members.length - readMemberAttempts(team), baseCommit: team.baseCommit, headCommit: team.headCommit, branch: team.branch, workspace: team.workspace, brief: team.brief, reason: team.reason });
     if (late) this.event(stored, LATE_RECEIPT_EVENT);
-    if (team.usage.total.messages > 0 || team.usage.unmeasuredMembers === 0) cycle.usage = cycleUsageSnapshot(team.usage);
+    if (needsUsageSnapshot(team, cycle)) cycle.usage = cycleUsageSnapshot(team.usage);
     else delete cycle.usage;
     if (["ready-for-review", "merged", "no-change", "blocked", "cancelled"].includes(team.status)) cycle.finishedAt ??= now();
     stored.goal.memberCount = stored.goal.cycles.reduce((sum, value) => sum + value.memberCount, 0) + (stored.goal.foldedMembers ?? 0);
@@ -972,7 +973,7 @@ export class GoalService {
     return state;
   }
   private cycleEntry(goal: ProductGoal, team: TeamView, pending: PendingLaunch): GoalCycle {
-    return { teamId: team.id, cycle: pending.context.cycle, goalRevision: pending.context.revision, status: team.status, startedAt: team.createdAt, memberCount: team.members.length, autonomy: autonomyOf(pending),
+    return { teamId: team.id, cycle: pending.context.cycle, goalRevision: pending.context.revision, status: team.status, startedAt: team.createdAt, memberCount: team.members.length - readMemberAttempts(team), autonomy: autonomyOf(pending),
       ...(goal.standing ? { lineup: structuredClone(goal.lineup) } : {}), ...(pending.wake ? { wake: cycleWakeOf(pending.wake) } : {}) };
   }
   private fold(goal: ProductGoal) {

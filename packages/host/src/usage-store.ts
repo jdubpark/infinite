@@ -465,6 +465,14 @@ function timeCondition(column: string, operator: ">=" | "<", value?: string): Co
   return [predicate, [time, time]];
 }
 
+export function hasUsageBefore(db: EvidenceDb, iso: string): boolean {
+  const before = (table: string, column: string) => {
+    const where = whereDefined([timeCondition(column, "<", iso)]);
+    return db.get(`SELECT 1 AS found FROM ${table}${where.sql} LIMIT 1`, ...where.params) !== undefined;
+  };
+  return before("usage_records", "completed_at") || before("usage_briefings", "at");
+}
+
 export function firstUsageAtOrAfter(db: EvidenceDb, iso: string): string | undefined {
   function first(table: string, column: string) {
     const where = whereDefined([timeCondition(column, ">=", iso)]);

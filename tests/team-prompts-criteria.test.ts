@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import { teamContext, teamPrompt } from "../packages/host/src/team-prompts.js";
 import type { TeamRun } from "../packages/host/src/team-types.js";
-import { beforeFamilySteering, ENTRY_PROFILE, smallRun } from "./fixtures/team-prompt-run.js";
+import { ENTRY_PROFILE, READ_POOL_INSTRUCTION_LEAD, beforeFamilySteering, smallRun, withoutReadPoolInstructions } from "./fixtures/team-prompt-run.js";
 
 const GOAL_ROLES = ["permission-coordinator", "project-manager", "scout", "implementer", "integrator", "reviewer", "delivery", "intent-checker", "evaluator"] as const;
 const GOAL_BASE = { id: "00000000-0000-4000-8000-000000000021", revision: 1, cycle: 2, successCriteria: "Fixture success criteria.", nonGoals: [], allowedPaths: ["."], evidence: [], previousWork: [],
@@ -75,9 +75,13 @@ test("without criteria rows the prompts are byte for byte", () => {
     for (const role of GOAL_ROLES) {
       const rendered = renderFor(variant.run(), role);
       const shouldAutonomousQuestion = variant.name === "record" && role === "project-manager";
+      const shouldRequestReaders = role === "project-manager";
       assert.equal(rendered.prompt.includes(autonomousQuestionInstruction), shouldAutonomousQuestion, `${variant.name}/${role}/autonomous-question`);
+      assert.equal(rendered.prompt.includes(READ_POOL_INSTRUCTION_LEAD), shouldRequestReaders, `${variant.name}/${role}/read-pool`);
+      let normalized = shouldAutonomousQuestion ? withoutAutonomousQuestionInstruction(rendered.prompt) : rendered.prompt;
+      if (shouldRequestReaders) normalized = withoutReadPoolInstructions(normalized);
       const prompt = beforeFamilySteering(
-        shouldAutonomousQuestion ? withoutAutonomousQuestionInstruction(rendered.prompt) : rendered.prompt,
+        normalized,
         role,
         "claude",
         ENTRY_PROFILE,

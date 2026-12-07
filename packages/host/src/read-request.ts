@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { Buffer } from "node:buffer";
 import { z } from "zod";
-import { ownedPathSchema, taskIdSchema, teamEvidenceSchema } from "./team-types.js";
+import { idSchema as taskIdSchema, ownedPathSchema } from "./schema-primitives.js";
+import { teamEvidenceSchema } from "./team-mcp-results.js";
 
 const NOTE_BYTES = 240;
 

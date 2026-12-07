@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readRequestSchema } from "../../packages/host/src/read-request.js";
 import { steeringInstructions } from "../../packages/host/src/team-prompts.js";
 import type { TeamMember, TeamModelProfile, TeamRun } from "../../packages/host/src/team-types.js";
 import type { Provider } from "../../packages/host/src/types.js";
@@ -11,6 +12,20 @@ export const ENTRY_PROFILE: TeamModelProfile = {
   model: "fixture-model",
   effort: "high",
 };
+
+export const READ_POOL_INSTRUCTION_LEAD = "When a repository read would change your decision, send a phased request through the report tool. Example: ";
+const READ_POOL_EXAMPLE_TAIL = ". Read readGrant in ";
+
+export function withoutReadPoolInstructions(prompt: string): string {
+  const paragraphs = prompt.split("\n\n");
+  const matches = paragraphs.filter(paragraph => paragraph.startsWith(READ_POOL_INSTRUCTION_LEAD));
+  assert.equal(matches.length, 1, "expected exactly one phased read-pool instruction paragraph");
+  const paragraph = matches[0]!;
+  const tailIndex = paragraph.indexOf(READ_POOL_EXAMPLE_TAIL, READ_POOL_INSTRUCTION_LEAD.length);
+  assert.ok(tailIndex > READ_POOL_INSTRUCTION_LEAD.length, "expected read-pool JSON example before readGrant sentence");
+  readRequestSchema.parse(JSON.parse(paragraph.slice(READ_POOL_INSTRUCTION_LEAD.length, tailIndex)));
+  return paragraphs.filter(item => item !== paragraph).join("\n\n");
+}
 
 export function beforeFamilySteering(prompt: string, role: TeamMember["role"], provider: Provider, profile?: TeamModelProfile): string {
   if (role === "permission-coordinator") return prompt;

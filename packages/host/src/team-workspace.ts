@@ -357,7 +357,7 @@ export async function prepareTeamWorkspace(source: string, root: string, directo
   try { canonical = realpathSync(source); top = await git(canonical, ["rev-parse", "--show-toplevel"], prefix, 30000, signal); }
   catch { throw new TeamError(409, "project-not-git-root", "The configured team project must be an accessible Git repository with a committed HEAD."); }
   if (realpathSync(top) !== canonical) throw new TeamError(409, "project-not-git-root", "The configured team project must be a Git repository root.");
-  if (await git(canonical, ["status", "--porcelain=v1", "--untracked-files=all"], prefix, 30000, signal))
+  if (await git(canonical, ["status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"], prefix, 30000, signal))
     throw new TeamError(409, "project-dirty", "Commit or separately preserve the configured project's changes before starting a team.");
   const sourceHead = await git(canonical, ["rev-parse", "HEAD"], prefix, 30000, signal);
   const baseCommit = startCommit ?? sourceHead;
@@ -379,7 +379,7 @@ export async function prepareTeamWorkspace(source: string, root: string, directo
   await git(workspace, ["remote", "remove", "origin"], prefix, 30000, signal);
   if (startCommit) await git(workspace, ["fetch", "--no-tags", "--", canonical, startCommit], prefix, 30000, signal);
   await git(workspace, ["checkout", "-b", branch, baseCommit], prefix, 30000, signal);
-  if (await git(canonical, ["rev-parse", "HEAD"], prefix, 30000, signal) !== sourceHead || await git(canonical, ["status", "--porcelain=v1", "--untracked-files=all"], prefix, 30000, signal))
+  if (await git(canonical, ["rev-parse", "HEAD"], prefix, 30000, signal) !== sourceHead || await git(canonical, ["status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"], prefix, 30000, signal))
     throw new TeamError(409, "project-changed", "The source project changed during capture. The team remains blocked with its isolated copy preserved.");
   return { workspace, branch, baseCommit };
 }
@@ -581,7 +581,7 @@ function readOnlyDiagnostic(context: ReadOnlyWorkspaceContext, base: string, hea
 export async function assertMemberReadOnly(cwd: string, base: string, prefix?: TeamCommand, signal?: AbortSignal, context: ReadOnlyWorkspaceContext = "member") {
   const head = await teamHead(cwd, prefix, signal);
   const repositoryRoot = await git(cwd, ["rev-parse", "--show-toplevel"], prefix, 30000, signal);
-  const status = await git(repositoryRoot, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], prefix, 30000, signal);
+  const status = await git(repositoryRoot, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"], prefix, 30000, signal);
   const changed = changedPathsFromStatus(status);
   if (head !== base || changed.length)
     throw new TeamError(409, readOnlyContextCode[context], readOnlyDiagnostic(context, base, head, changed));
@@ -647,7 +647,7 @@ async function preparePinnedWorkspaceClone(workspace: string, kind: SiblingWorks
     await git(destination, ["check-ref-format", "--branch", branch], prefix, 30000, signal);
     await git(destination, ["checkout", "-B", branch, baseCommit], prefix, 30000, signal);
   } else await git(destination, ["checkout", "--detach", baseCommit], prefix, 30000, signal);
-  if (await teamHead(destination, prefix, signal) !== baseCommit || await git(destination, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], prefix, 30000, signal))
+  if (await teamHead(destination, prefix, signal) !== baseCommit || await git(destination, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"], prefix, 30000, signal))
     throw new TeamError(409, "workspace-copy-changed", `The ${kind} workspace did not match its requested clean baseline. The copy was preserved for inspection.`);
   return { workspace: realpathSync(destination), ...(branch ? { branch } : {}), baseCommit };
 }
@@ -670,7 +670,7 @@ export async function prepareRecoveryWorkspaceFromSource(workspace: string, sour
     await git(destination, ["check-ref-format", "--branch", branch], prefix, 30000, signal);
     await git(destination, ["checkout", "-B", branch, baseCommit], prefix, 30000, signal);
   } else await git(destination, ["checkout", "--detach", baseCommit], prefix, 30000, signal);
-  if (await teamHead(destination, prefix, signal) !== baseCommit || await git(destination, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], prefix, 30000, signal))
+  if (await teamHead(destination, prefix, signal) !== baseCommit || await git(destination, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"], prefix, 30000, signal))
     throw new TeamError(409, "workspace-copy-changed", "The source recovery workspace did not match its requested clean baseline. The copy was preserved for inspection.");
   return { workspace: realpathSync(destination), ...(branch ? { branch } : {}), baseCommit };
 }
@@ -678,15 +678,15 @@ export function teamPathAllowed(path: string, allowed: string[]) { return allowe
 export async function memberChangedPaths(cwd: string, base: string, prefix?: TeamCommand, signal?: AbortSignal) {
   if (prefix) {
     const changed = [
-      ...lines(await git(cwd, ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", base, "--"], prefix, 30000, signal)),
-      ...lines(await git(cwd, ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", base, "--"], prefix, 30000, signal)),
+      ...lines(await git(cwd, ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", base, "--"], prefix, 30000, signal)),
+      ...lines(await git(cwd, ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", base, "--"], prefix, 30000, signal)),
       ...lines(await git(cwd, ["ls-files", "--others", "--exclude-standard", "-z"], prefix, 30000, signal)),
     ];
     return [...new Set(changed)].sort();
   }
   const [unstaged, staged, untracked] = await Promise.all([
-    git(cwd, ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", base, "--"], undefined, 30000, signal),
-    git(cwd, ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", base, "--"], undefined, 30000, signal),
+    git(cwd, ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", base, "--"], undefined, 30000, signal),
+    git(cwd, ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", base, "--"], undefined, 30000, signal),
     git(cwd, ["ls-files", "--others", "--exclude-standard", "-z"], undefined, 30000, signal),
   ]);
   return [...new Set([...lines(unstaged), ...lines(staged), ...lines(untracked)])].sort();
@@ -701,7 +701,7 @@ export async function captureMemberResult(cwd: string, base: string, paths?: str
   await assertMemberScope(cwd, base, paths, prefix, signal);
   await git(cwd, ["add", "-A", "--", "."], prefix, 30000, signal);
   const tree = await git(cwd, ["write-tree"], prefix, 30000, signal);
-  const staged = lines(await git(cwd, ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", base, tree, "--"], prefix, 30000, signal));
+  const staged = lines(await git(cwd, ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", base, tree, "--"], prefix, 30000, signal));
   if (paths && staged.some(path => !teamPathAllowed(path, paths))) throw new TeamError(409, "task-scope-violation", "The staged task result contains changes outside its assigned paths.");
   const baseTree = await git(cwd, ["rev-parse", `${base}^{tree}`], prefix, 30000, signal);
   if (tree === baseTree) return undefined;
@@ -730,7 +730,7 @@ export async function snapshotMemberWork(cwd: string, base: string, options: { s
   const baseTree = await runGit(["rev-parse", `${base}^{tree}`]);
   let nestedRepository = hasNestedSubmoduleWork(await runGit(["status", "--porcelain=v2", "--ignore-submodules=none"]));
   if (tree !== baseTree)
-    nestedRepository ||= hasChangedGitlink(await runGit(["diff-tree", "--no-commit-id", "--raw", "-r", "--no-renames", baseTree, tree]));
+    nestedRepository ||= hasChangedGitlink(await runGit(["diff-tree", "--no-commit-id", "--raw", "-r", "--no-renames", "--ignore-submodules=none", baseTree, tree]));
   if (tree === baseTree && !nestedRepository) return undefined;
   if (options.skipIfResultTree) {
     const resultRefs = lines(await runGit(["for-each-ref", "--format=%(refname)", "refs/heads/infinite-result"]));

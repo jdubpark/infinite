@@ -28,6 +28,7 @@ import { ProjectSourceError, ProjectSourceService } from "./project-source.js";
 import { pinReaderOf } from "./pin-reader.js";
 import { MirroredProjects } from "./mirrored-projects.js";
 import { RepoEnrollmentService, autonomyChangeSchema, repoEnrollmentRequestSchema } from "./repo-enrollment.js";
+import { evaluatorOverlaps } from "./evaluator-profiles.js";
 import { onboardingPermissions } from "./permission-onboarding.js";
 import { HandoffService } from "./handoffs.js";
 import { handoffPathsOverlap } from "./handoff-types.js";
@@ -778,7 +779,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
         (p) => p !== "demo" || config.enableDemo,
       ),
       providerCapabilities: hostProviderCapabilities(config.enableDemo),
-      teams: { enabled: Boolean(config.teams), repoEnrollment: 1, permissionDelegation: 1, establishChecks: 1, sessionHandoff: 1, projectSource: 1, autonomyMode: 1, routing: 1, routingAuto: 1, routingPoints: 1, maxParallelism: 4, ...(config.teams?.lineup ? { lineup: config.teams.lineup } : {}) },
+      teams: { enabled: Boolean(config.teams), repoEnrollment: 1, permissionDelegation: 1, establishChecks: 1, sessionHandoff: 1, projectSource: 1, autonomyMode: 1, routing: 1, routingAuto: 1, routingPoints: 1, maxParallelism: 4, ...(config.teams?.lineup ? { lineup: config.teams.lineup, evaluatorOverlaps: evaluatorOverlaps(config.teams.lineup) } : {}) },
       permissions: { workspaceDelegation: 1, decisionLog: 1, onboardingCoverage: 1 },
       goals: { enabled: goals.enabled() },
       missions: { enabled: missions.enabled() },

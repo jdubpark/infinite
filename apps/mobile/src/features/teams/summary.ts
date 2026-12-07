@@ -29,7 +29,7 @@ export type TeamBriefView = {
   };
 };
 
-const roleRank = ["project-manager", "scout", "implementer", "integrator", "reviewer", "delivery"];
+const roleRank = ["project-manager", "intent-checker", "scout", "implementer", "integrator", "reviewer", "evaluator", "judge", "delivery"];
 
 export function orderedMembers<T extends Pick<TeamPerson, "memberId" | "role" | "revision" | "title" | "status">>(members: T[], revision: number): T[] {
   return [...members].sort((left, right) => {

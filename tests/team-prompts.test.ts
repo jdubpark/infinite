@@ -13,7 +13,7 @@ import { outputSchemas } from "../packages/host/src/team-mcp-results.js";
 import { schemaType, toolSignature } from "../packages/host/src/tool-signature.js";
 import { recordedTeamReportSchema, teamReportSchema, type TeamBrief, type TeamMember, type TeamModelProfile, type TeamRun, type TeamScout, type TeamTask } from "../packages/host/src/team-types.js";
 import type { TeamRunRouting, TeamRunRoutingAuto } from "../packages/host/src/routing-types.js";
-import { ENTRY_PROFILE, ENTRY_PROVIDERS, beforeFamilySteering, smallRun } from "./fixtures/team-prompt-run.js";
+import { ENTRY_PROFILE, ENTRY_PROVIDERS, READ_POOL_INSTRUCTION_LEAD, beforeFamilySteering, smallRun, withoutReadPoolInstructions } from "./fixtures/team-prompt-run.js";
 
 const { z } = createRequire(new URL("../packages/host/package.json", import.meta.url))("zod") as typeof import("zod");
 
@@ -701,7 +701,10 @@ function pinnedPrompts() {
   const entryRun = { ...run, blackboard: { tools: true } } as TeamRun;
   return [run, entryRun].flatMap(item => PIN_ROLES.flatMap(role => ENTRY_PROVIDERS.map(provider => {
     const prompt = teamPrompt(item, role, undefined, undefined, provider, ENTRY_PROFILE, { checks: PIN_CHECKS }, [], true);
-    return placeholdered(beforeFamilySteering(prompt, role, provider, ENTRY_PROFILE));
+    const shouldRequestReaders = role === "project-manager";
+    assert.equal(prompt.includes(READ_POOL_INSTRUCTION_LEAD), shouldRequestReaders, `${role} ${provider} read-pool`);
+    const normalized = shouldRequestReaders ? withoutReadPoolInstructions(prompt) : prompt;
+    return placeholdered(beforeFamilySteering(normalized, role, provider, ENTRY_PROFILE));
   })));
 }
 function pinnedContexts() {

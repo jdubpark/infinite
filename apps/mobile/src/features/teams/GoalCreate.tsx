@@ -14,7 +14,7 @@ import { theme } from "../../theme";
 import { DictationNotice, MicButton } from "../../dictation/DictationControls";
 import { useDictation, type Dictation } from "../../dictation/useDictation";
 import { lines, teamReady, type ProductGoal } from "./model";
-import { Choices, Disclosure, LineupView, t } from "./parts";
+import { Choices, Disclosure, EvaluatorOverlapNotice, LineupView, t } from "./parts";
 
 const inFlight = new Set<string>();
 const LIMITS = [
@@ -139,6 +139,7 @@ export function GoalCreate({ connection }: { connection: Connection }) {
       </View>)}
       <Text style={t.note}>Limits cover the whole goal. The deadline starts when the host accepts it; pausing does not extend it.</Text>
       <Text style={t.note}>The PM and coordinator adjust workers as work changes.</Text>
+      {me?.teams?.lineup ? <EvaluatorOverlapNotice ids={me.teams.evaluatorOverlaps} /> : null}
       {me?.teams?.lineup ? <Disclosure title="Configured agents and data use">
         <Text style={t.note}>The host records these requested settings when the goal starts. Provider policy may override them.</Text>
         <LineupView lineup={me.teams.lineup} />

@@ -2,7 +2,7 @@ import type { StatusKind } from "../../status";
 import type { OwnerRating, Rubric, TaskUsage } from "../cost/model";
 
 export type TeamStatus = "planning" | "discovering" | "implementing" | "integrating" | "verifying" | "reviewing" | "delivering" | "merged" | "needs-input" | "paused" | "blocked" | "ready-for-review" | "no-change" | "cancelled";
-export type TeamRole = "project-manager" | "intent-checker" | "permission-coordinator" | "scout" | "implementer" | "integrator" | "reviewer" | "delivery" | "evaluator";
+export type TeamRole = "project-manager" | "intent-checker" | "permission-coordinator" | "scout" | "implementer" | "integrator" | "reviewer" | "delivery" | "evaluator" | "judge";
 export type TeamCommand = { command: string; args: string[] };
 export type ModelProfile = { id: string; label: string; provider: string; model: string; effort?: string; variant?: string; tier?: "light" | "strong"; dataUse?: "standard" | "contributor" };
 export type TeamLineup = { coordinator: ModelProfile; integrator: ModelProfile; reviewer: ModelProfile; implementers: ModelProfile[]; escalations?: ModelProfile[]; fallbacks?: ModelProfile[] };
@@ -170,7 +170,8 @@ export const GOAL_LABELS: Record<GoalStatus, string> = {
   cancelled: "Cancelled", achieved: "Outcome recorded: achieved",
 };
 export const OUTCOME_LABELS: Record<GoalResult, string> = { achieved: "Achieved", "not-achieved": "Not achieved", inconclusive: "Inconclusive" };
-export const ROLE_NAMES: Record<TeamRole, string> = { "project-manager": "Coordinator", "intent-checker": "Intent checker", "permission-coordinator": "Permission coordinator", scout: "Scout", implementer: "Implementer", integrator: "Integrator", reviewer: "Reviewer", delivery: "Delivery", evaluator: "Evaluator" };
+export const evaluatorOverlapText = (ids: string[]) => `${ids.length === 1 ? "The evaluator profile" : "The evaluator profiles"} ${ids.join(", ")} ${ids.length === 1 ? "uses a model" : "use models"} that an implementer or an escalation also uses. Such a profile never assesses a cycle with that model’s work, so a verdict can end without an independent evaluator.`;
+export const ROLE_NAMES: Record<TeamRole, string> = { "project-manager": "Coordinator", "intent-checker": "Intent checker", "permission-coordinator": "Permission coordinator", scout: "Scout", implementer: "Implementer", integrator: "Integrator", reviewer: "Reviewer", delivery: "Delivery", evaluator: "Evaluator", judge: "Judge" };
 
 export type Tone = "amber" | "forest" | "muted" | "error";
 export function teamTone(status: TeamStatus): Tone {

@@ -379,28 +379,36 @@ test("team-search-runtime validates project config, gates on mode, and drives li
   assert.ok(measureCase.run.searches![0]!.holdUntil !== undefined);
 });
 
+function readPoolRun(parallelism: number) {
+  const run = baseRun({ parallelism, status: "planning" });
+  const pmId = randomUUID();
+  run.members.push({ runId: run.id, memberId: pmId, revision: run.revision, role: "project-manager", provider: run.provider,
+    sessionId: randomUUID(), title: "Project manager", status: "reported", cwd: run.workspace, baseCommit: COMMIT_A,
+    prompt: "Plan the repository read.", cursor: 0, stopRequestId: randomUUID() });
+  return { stored: { run, prepared: true } as Stored, requester: { role: "project-manager" as const, memberId: pmId } };
+}
+
 test("team-read-pool admits multi-phase requests, dispatches scouts, expands forEach phases, and settles steps", () => {
   const pool = new TeamReadPool();
-  const stored = { run: baseRun({ parallelism: 3 }) } as Stored;
+  const { stored, requester } = readPoolRun(3);
   const req1Id = randomUUID();
   const req2Id = randomUUID();
-  const pmId = randomUUID();
+  const agentProfileId = LINEUP.implementers[0]!.id;
 
   const admitted = pool.admit(stored, {
     requestId: req1Id,
-    requester: { role: "project-manager", memberId: pmId },
-    allowanceLeft: 10,
+    requester,
     request: {
       kind: "read",
       summary: "List files then inspect each",
       phases: [
         {
           id: "list-phase",
-          steps: [{ id: "find-modules", title: "Find modules", instructions: "List candidate modules", output: "list", paths: ["src"] }],
+          steps: [{ id: "find-modules", title: "Find modules", instructions: "List candidate modules", output: "list", paths: ["src"], agentProfileId }],
         },
         {
           id: "read-phase",
-          steps: [{ id: "inspect-module", title: "Inspect module", instructions: "Read module behavior", output: "findings", forEach: { step: "find-modules", maxItems: 4 } }],
+          steps: [{ id: "inspect-module", title: "Inspect module", instructions: "Read module behavior", output: "findings", forEach: { step: "find-modules", maxItems: 4 }, agentProfileId }],
         },
       ],
     },
@@ -408,42 +416,44 @@ test("team-read-pool admits multi-phase requests, dispatches scouts, expands for
   assert.equal(admitted.ok, true);
   assert.equal(readsStateSchema.safeParse(stored.run.reads).success, true);
 
-  const ready1 = pool.nextReadySteps(stored.run);
+  const ready1 = pool.nextReadySteps(stored);
   assert.equal(ready1.length, 1);
   assert.equal(ready1[0]!.step.id, "find-modules");
   const scoutTask = readStepToScout(ready1[0]!);
-  assert.equal(scoutTask.id, "find-modules");
   assert.match(scoutTask.instructions, /Scoped paths: src/);
 
   const scout1Id = randomUUID();
   assert.equal(pool.markStarted(stored, req1Id, "find-modules", scout1Id).ok, true);
   assert.equal(pool.findMemberStep(stored.run, scout1Id)?.step.id, "find-modules");
-  assert.equal(pool.findScoutTask(stored.run, "find-modules")?.title, "Find modules");
+  assert.equal(pool.findScoutTask(stored, scoutTask.id)?.title, "Find modules");
 
-  const settled1 = pool.settleStep(stored, req1Id, "find-modules", "complete", randomUUID(), 2);
+  const items = ["parser", "router"].map(key => ({ key, title: key, source: `src/${key}.ts` }));
+  const settled1 = pool.settleResult(stored, scout1Id, { kind: "read-result", output: "list", partial: false,
+    summary: "Found two modules", items }, randomUUID());
   assert.equal(settled1.ok, true);
   assert.equal(pool.findMemberStep(stored.run, scout1Id), undefined);
 
-  const ready2 = pool.nextReadySteps(stored.run);
+  const ready2 = pool.nextReadySteps(stored);
   assert.deepEqual(ready2.map(item => item.step.id), ["inspect-module.0", "inspect-module.1"]);
   assert.equal(readStepToScout(ready2[0]!).title, "Inspect module [1]");
+  assert.deepEqual(ready2.map(child => child.item), items);
 
-  const joinAdmit = pool.admit(stored, {
+  const duplicate = pool.admit(stored, {
     requestId: req2Id,
-    requester: { role: "project-manager", memberId: pmId },
-    allowanceLeft: 4,
+    requester,
     request: {
       kind: "read",
       summary: "Reuse cached module list",
       phases: [
         {
           id: "reuse-phase",
-          steps: [{ id: "find-modules-again", title: "Find modules", instructions: "List candidate modules", output: "list", paths: ["src"] }],
+          steps: [{ id: "find-modules-again", title: "Find modules", instructions: "List candidate modules", output: "list", paths: ["src"], agentProfileId }],
         },
       ],
     },
   });
-  assert.equal(joinAdmit.ok, true);
+  assert.ok(!duplicate.ok && duplicate.code === "invalid-request" && duplicate.errors?.some(error =>
+    error.code === "duplicate-running" && error.duplicateOf === "find-modules"));
 
   for (const step of ready2) {
     const mId = randomUUID();
@@ -452,14 +462,14 @@ test("team-read-pool admits multi-phase requests, dispatches scouts, expands for
   }
 
   const summary = pool.summary(stored.run.reads, 1);
-  assert.equal(summary.requests.total, 2);
-  assert.equal(summary.requests.ended, 2);
-  assert.equal(summary.steps.complete, 4);
+  assert.equal(summary.requests.total, 1);
+  assert.equal(summary.requests.ended, 1);
+  assert.equal(summary.steps.complete, 3);
   assert.equal(summary.steps.expanded, 1);
 
   const invalidProfile = pool.admit(stored, {
     requestId: randomUUID(),
-    requester: { role: "project-manager", memberId: pmId },
+    requester,
     request: {
       kind: "read",
       summary: "Bad profile",
@@ -469,19 +479,18 @@ test("team-read-pool admits multi-phase requests, dispatches scouts, expands for
   assert.equal(invalidProfile.ok, false);
 
   const req3Id = randomUUID();
-  const failStored = { run: baseRun({ parallelism: 2 }) } as Stored;
+  const { stored: failStored, requester: secondRequester } = readPoolRun(2);
   assert.equal(pool.admit(failStored, {
     requestId: req3Id,
-    requester: { role: "project-manager", memberId: pmId },
-    allowanceLeft: 5,
+    requester: secondRequester,
     request: {
       kind: "read",
       summary: "Read and settle with findings",
       phases: [{
         id: "p1",
         steps: [
-          { id: "ok-step", title: "OK step", instructions: "Inspect ok", output: "findings" },
-          { id: "bad-step", title: "Bad step", instructions: "Inspect bad", output: "findings" },
+          { id: "ok-step", title: "OK step", instructions: "Inspect ok", output: "findings", agentProfileId },
+          { id: "bad-step", title: "Bad step", instructions: "Inspect bad", output: "findings", agentProfileId },
         ],
       }],
     },
@@ -502,7 +511,7 @@ test("team-read-pool admits multi-phase requests, dispatches scouts, expands for
   assert.match(findingsFeedback, /bad-step \(failed\): Scout timed out/);
 
   const restartedPool = new TeamReadPool();
-  const persistedTask = restartedPool.findScoutTask(stored, "find-modules");
+  const persistedTask = restartedPool.findScoutTask(stored, scoutTask.id);
   assert.equal(persistedTask?.title, "Find modules");
   assert.match(persistedTask?.instructions ?? "", /Scoped paths: src/);
   assert.equal(persistedTask?.agentProfileId, "imp-codex");
@@ -629,20 +638,20 @@ test("TeamConsumer ignores losing search contestant late results and handles rea
   } as Stored;
   assert.equal(searchRuntime.onMemberLeft(abandonedStored, { ...searchRun.members[0]!, memberId: abandonedChampId, status: "stopped" }, "no-report"), false);
 
-  const readStored = { run: baseRun({ parallelism: 2 }) } as Stored;
+  const { stored: readStored, requester } = readPoolRun(2);
   const reqId = randomUUID();
-  const pmId = randomUUID();
   const scoutMemberId = randomUUID();
   assert.equal(pool.admit(readStored, {
     requestId: reqId,
-    requester: { role: "project-manager", memberId: pmId },
-    allowanceLeft: 4,
-    request: { kind: "read", summary: "Read", phases: [{ id: "p1", steps: [{ id: "step-q", title: "Step Q", instructions: "Inspect", output: "findings" }] }] },
+    requester,
+    request: { kind: "read", summary: "Read", phases: [{ id: "p1", steps: [{ id: "step-q", title: "Step Q", instructions: "Inspect",
+      output: "findings", agentProfileId: LINEUP.implementers[0]!.id }] }] },
   }).ok, true);
+  const scoutTask = readStepToScout(pool.nextReadySteps(readStored)[0]!);
   assert.equal(pool.markStarted(readStored, reqId, "step-q", scoutMemberId).ok, true);
   const scoutMember = {
     runId: readStored.run.id, memberId: scoutMemberId, revision: 1, role: "scout" as const, provider: "codex" as const,
-    modelProfile: LINEUP.implementers[0], taskId: "step-q", sessionId: randomUUID(), title: "scout: step-q",
+    modelProfile: LINEUP.implementers[0], taskId: scoutTask.id, sessionId: randomUUID(), title: scoutTask.title,
     status: "reported" as const, cwd: "/tmp/w-scout", baseCommit: COMMIT_A, prompt: "p", cursor: 0,
     stopRequestId: randomUUID(), report: { kind: "question" as const, question: "Need guidance", options: ["A", "B"] },
   };

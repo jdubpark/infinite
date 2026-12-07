@@ -9,17 +9,18 @@ import {
 } from "./usage.js";
 import { usagePlanSchema, type AccountView, type Balance, type BriefingUsage, type Money, type TaskUsage, type UsageResolvers } from "./usage-api.js";
 import type { FuseSpendSample } from "./fuse/types.js";
-import { EvidenceError } from "./evidence/types.js";
+import { UsageQueries, type UsageSnapshot as Snapshot } from "./usage-query.js";
 import type { EvidenceStore } from "./evidence/store.js";
 import type { EvidenceTx } from "./evidence/types.js";
 import { OUTCOMES_MODULE } from "./outcome-store.js";
 import { refreshOutcomeCostsForSessions } from "./outcome-cost.js";
 import {
-  SESSION_PURPOSES, closeMissingSession, combineCoverage, importLedger, importState, ledgerRecord, readBriefings, readRecords, readSessions, usageModule, writeBriefing, writeRecordWithOwner, writeSession,
+  LegacyUsageIdentityError, SESSION_PURPOSES, closeMissingSession, combineCoverage, importLedger, importState, ledgerRecord, legacyOpenCodeKey, readSessions, usageModule, writeBriefing, writeRecordWithOwner, writeSession,
   type LedgerCoverage, type LedgerCoverageReason, type LedgerHeader, type LedgerState, type SealedLedger, type StoredSession,
 } from "./usage-store.js";
 
 export { combineCoverage };
+export { LEDGER_KEEP_MS } from "./usage-query.js";
 
 type Period = UsagePeriod;
 export interface SessionUsage extends UsageTotals { measured: true; coverage: "partial" | "complete"; coverageReason?: LedgerCoverageReason; list?: Money }
@@ -31,28 +32,6 @@ export type UsageSummary = {
   accounts: AccountView[];
 };
 export type UsageSessionRow = Awaited<ReturnType<Manager["list"]>>[number];
-type Snapshot = {
-  sessions: StoredSession[];
-  bySession: Map<string, UsageRecord[]>;
-  briefings: { projectId: string; at: string; record?: UsageRecord }[];
-  byProject: ReadonlyMap<string, readonly StoredSession[]>;
-  byRun: ReadonlyMap<string, readonly StoredSession[]>;
-  briefingsByProject: ReadonlyMap<string, readonly { projectId: string; at: string; record?: UsageRecord }[]>;
-  taskKey?: string;
-};
-type Ledger = {
-  sessions: readonly StoredSession[];
-  byId: ReadonlyMap<string, StoredSession>;
-  byMember: ReadonlyMap<string, readonly StoredSession[]>;
-  byProject: ReadonlyMap<string, readonly StoredSession[]>;
-  byRun: ReadonlyMap<string, readonly StoredSession[]>;
-  bySession: Map<string, UsageRecord[]>;
-  order: ReadonlyMap<UsageRecord, number>;
-  briefings: Snapshot["briefings"];
-  briefingsByProject: ReadonlyMap<string, Snapshot["briefings"]>;
-};
-const memberKey = (runId: string, memberId: string) => `${runId}\u0000${memberId}`;
-export const LEDGER_KEEP_MS = 2_000;
 export const USAGE_RECONCILE_STALE_MS = 15_000;
 type Row = Pick<LedgerState, "exited" | "cursor" | "seen" | "refused" | "journaled"> & { lastActiveAt?: string };
 type UsageServiceOptions = { now?: () => number; reconcileStaleMs?: number };
@@ -80,15 +59,9 @@ const maxIso = (...values: (string | undefined)[]): string | undefined => {
   }
   return result;
 };
-const sessionOverlaps = (session: StoredSession, records: readonly UsageRecord[] | undefined, startMs: number, endMs: number): boolean => {
+const sessionOverlaps = (session: StoredSession, startMs: number, endMs: number): boolean => {
   const sStart = Date.parse(session.createdAt);
-  let sEnd = Math.max(sStart, session.lastActiveAt ? Date.parse(session.lastActiveAt) : sStart);
-  if (records) {
-    for (const record of records) {
-      const at = Date.parse(record.completedAt);
-      if (at > sEnd) sEnd = at;
-    }
-  }
+  const sEnd = Math.max(sStart, Date.parse(session.lastActiveAt ?? session.createdAt), Date.parse(session.latestRecordAt ?? session.createdAt));
   if (!Number.isFinite(sStart) || !Number.isFinite(sEnd)) return true;
   return sStart < endMs && sEnd >= startMs;
 };
@@ -139,9 +112,9 @@ export class UsageService {
   private readonly failed = new Set<string>();
   private readonly ingestionGaps = new Map<string, { provider: Provider; projectId: string; reason: "read-failed" | "ingestion-incomplete" }>();
   private readonly exitedAt = new Map<string, number>();
-  private kept?: Ledger;
-  private keptAt = 0;
-  private failedAt?: number;
+  private readonly queries: UsageQueries;
+  private readonly sessionTotals = new WeakMap<UsageRecord[], { prices: string; totals: UsageTotals & { list: Money } }>();
+  private readonly summaries = new WeakMap<Snapshot, { day: number; config: string; value: UsageSummary }>();
   private readonly dateFormatters = new Map<string, Intl.DateTimeFormat>();
   private readonly planFile: string;
   private planOverrides: Record<string, number> = Object.create(null) as Record<string, number>;
@@ -149,6 +122,7 @@ export class UsageService {
   private onWritten?: () => void;
   private resolvers: UsageResolvers = { goalOfRun: () => undefined, runTitle: () => undefined, projectName: id => id, sessionTitle: () => undefined };
   constructor(private readonly config: Config, private readonly key: Buffer, private readonly manager: Manager, private readonly store: EvidenceStore, options: UsageServiceOptions = {}) {
+    this.queries = new UsageQueries(store, () => this.available());
     this.clock = options.now ?? (() => Date.now());
     this.reconcileStaleMs = options.reconcileStaleMs ?? USAGE_RECONCILE_STALE_MS;
     this.planFile = join(config.stateDir, "usage-plans.sealed");
@@ -181,7 +155,13 @@ export class UsageService {
     try { this.store.read(db => importState(db)); return true; } catch { return false; }
   }
   private write<T>(fn: (tx: EvidenceTx) => T): T {
-    try { return this.store.write(fn); } finally { this.kept = undefined; this.failedAt = undefined; }
+    try { return this.store.write(fn); } finally { this.queries.invalidate(); }
+  }
+  private writeUsagePage(fn: (tx: EvidenceTx) => "changed" | "unchanged" | "refused") {
+    try { return this.write(fn); } catch (error) {
+      if (error instanceof LegacyUsageIdentityError) return "missing-history";
+      throw error;
+    }
   }
   private storeReady(): boolean { return this.imported && this.store.status().modules[usageModule.name] === "ready"; }
 
@@ -313,17 +293,18 @@ export class UsageService {
                 : current.lastActiveAt;
             const next: Row = { exited: closes(drained, journaled), lastActiveAt: stepLastActiveAt, cursor: page.cursor,
               seen: current.seen + seen, refused: current.refused + refused, ...(journaled ? { journaled } : {}) };
-            const key = keyed(next, drained);
-            if (key !== saved || records.length > 0) {
-              const written = this.write(tx => {
+            if (page.events.length > 0 && (records.length > 0 || keyed(next, drained) !== saved)) {
+              const written = this.writeUsagePage(tx => {
                 const header = headerOf(next.lastActiveAt);
-                if (!writeSession(tx, header, stateOf(next, drained))) return false;
+                if (!writeSession(tx, header, stateOf(next, drained))) return "refused";
+                let changed = false;
                 const owners = new Set<string>([session.id]);
                 for (const record of records) {
-                  const res = writeRecordWithOwner(tx, session.id, record);
+                  const res = writeRecordWithOwner(tx, session.id, record,
+                    () => this.legacyOwner(session.id, record, current.cursor));
                   if (res.status !== "kept") {
                     owners.add(res.ownerSessionId);
-                    wroteRecords = true;
+                    changed = true;
                   }
                 }
                 if (this.store.status().modules[OUTCOMES_MODULE] === "ready") {
@@ -345,13 +326,21 @@ export class UsageService {
                   }
                   refreshOutcomeCostsForSessions(tx, targets, this.config.usage?.prices);
                 }
-                return true;
+                return changed ? "changed" : "unchanged";
               });
-              if (!written) {
+              if (written === "missing-history") {
+                readFailed = true;
+                if (this.ingestionGaps.get(session.id)?.reason !== "read-failed") {
+                  console.warn(`[Infinite] Usage for session ${session.id} needs its historical journal to identify a legacy step.`);
+                }
+                break;
+              }
+              if (written === "refused") {
                 console.warn(`[Infinite] Usage for session ${session.id} cannot be stored and is read again next tick.`);
                 break;
               }
-              saved = key;
+              wroteRecords ||= written === "changed";
+              saved = keyed(next, drained);
             }
             current = next;
             if (drained) { complete = true; break; }
@@ -391,6 +380,24 @@ export class UsageService {
     } finally { this.ticking = false; }
   }
 
+  private legacyOwner(sessionId: string, record: UsageRecord, through: number): UsageRecord | undefined {
+    const legacyKey = legacyOpenCodeKey(record, sessionId);
+    const types = new Set(["usage"]);
+    let owner: UsageRecord | undefined;
+    for (let after = 0; after < through;) {
+      let page: ReturnType<Manager["events"]>;
+      try { page = this.manager.events(sessionId, after, PAGE, types); } catch { return undefined; }
+      if (page.cursor <= after || (!page.more && page.cursor < through)) return undefined;
+      for (const event of page.events) {
+        if (event.seq > through) break;
+        const candidate = ledgerRecord(event.data);
+        if (candidate?.provider === "opencode" && legacyOpenCodeKey(candidate, sessionId) === legacyKey) owner = candidate;
+      }
+      after = page.cursor;
+    }
+    return owner;
+  }
+
   private importOnce(): boolean {
     if (this.store.status().modules[usageModule.name] !== "ready") return false;
     try {
@@ -422,71 +429,6 @@ export class UsageService {
     }
   }
 
-  private ledger(): Ledger {
-    if (!this.available()) throw new EvidenceError("unavailable", "The usage ledger is unavailable.");
-    const now = Date.now();
-    if (this.kept && now >= this.keptAt && now - this.keptAt < LEDGER_KEEP_MS) return this.kept;
-    this.kept = undefined;
-    if (this.failedAt !== undefined && now >= this.failedAt && now - this.failedAt < LEDGER_KEEP_MS) throw new EvidenceError("unavailable", "The usage ledger is unavailable.");
-    let data: { sessions: StoredSession[]; records: { sessionId: string; record: UsageRecord }[]; briefings: Snapshot["briefings"] };
-    try {
-      data = this.store.read(db => ({ sessions: readSessions(db), records: readRecords(db), briefings: readBriefings(db) }));
-    } catch {
-      this.failedAt = now;
-      throw new EvidenceError("unavailable", "The usage ledger is unavailable.");
-    }
-    this.failedAt = undefined;
-    const byId = new Map<string, StoredSession>(), members = new Map<string, StoredSession[]>();
-    const byProject = new Map<string, StoredSession[]>(), byRun = new Map<string, StoredSession[]>();
-    const briefingsByProject = new Map<string, Snapshot["briefings"]>();
-    for (const session of data.sessions) {
-      Object.freeze(session);
-      byId.set(session.sessionId, session);
-      (byProject.get(session.projectId) ?? byProject.set(session.projectId, []).get(session.projectId)!).push(session);
-      if (session.runId !== undefined) {
-        (byRun.get(session.runId) ?? byRun.set(session.runId, []).get(session.runId)!).push(session);
-      }
-      if (session.runId === undefined || session.memberId === undefined) continue;
-      const key = memberKey(session.runId, session.memberId);
-      (members.get(key) ?? members.set(key, []).get(key)!).push(session);
-    }
-    for (const row of data.briefings) {
-      (briefingsByProject.get(row.projectId) ?? briefingsByProject.set(row.projectId, []).get(row.projectId)!).push(row);
-    }
-    const bySession = new Map<string, UsageRecord[]>(), order = new Map<UsageRecord, number>();
-    data.records.forEach(({ sessionId, record }, index) => {
-      const session = byId.get(sessionId);
-      if (!session || !measured(session)) return;
-      order.set(record, index);
-      (bySession.get(sessionId) ?? bySession.set(sessionId, []).get(sessionId)!).push(record);
-    });
-    for (const list of members.values()) Object.freeze(list);
-    for (const list of byProject.values()) Object.freeze(list);
-    for (const list of byRun.values()) Object.freeze(list);
-    for (const list of briefingsByProject.values()) Object.freeze(list);
-    for (const list of bySession.values()) Object.freeze(list);
-    this.kept = { sessions: Object.freeze(data.sessions), byId, byMember: members, byProject, byRun, bySession, order, briefings: Object.freeze(data.briefings) as Snapshot["briefings"], briefingsByProject };
-    this.keptAt = now;
-    return this.kept;
-  }
-  private snapshot(options: { taskId?: string } = {}): Snapshot {
-    const ledger = this.ledger();
-    let taskKey: string | undefined;
-    if (options.taskId !== undefined) {
-      const taskId = options.taskId;
-      try { taskKey = this.store.read(db => db.index("task", taskId)); }
-      catch { throw new EvidenceError("unavailable", "The usage ledger is unavailable."); }
-    }
-    return {
-      sessions: ledger.sessions as StoredSession[],
-      bySession: ledger.bySession,
-      briefings: ledger.briefings,
-      byProject: ledger.byProject,
-      byRun: ledger.byRun,
-      briefingsByProject: ledger.briefingsByProject,
-      ...(taskKey === undefined ? {} : { taskKey }),
-    };
-  }
   private price(record: UsageRecord): { cost: number; pricing: Pricing } {
     return record.provider === "opencode" ? priceUsage(record, this.config.usage?.prices) : { cost: 0, pricing: "unknown" };
   }
@@ -495,6 +437,15 @@ export class UsageService {
   }
   private priced(records: UsageRecord[]) {
     return records.map(record => ({ ...this.price(record), tokens: record.tokens }));
+  }
+  private totalsWithList(records: UsageRecord[]) {
+    const prices = JSON.stringify(this.config.usage?.prices ?? {});
+    let entry = this.sessionTotals.get(records);
+    if (!entry || entry.prices !== prices) {
+      entry = { prices, totals: { ...sumUsage(this.priced(records)), list: this.listMoney(records) } };
+      this.sessionTotals.set(records, entry);
+    }
+    return structuredClone(entry.totals);
   }
   private measuredRecords(data: Snapshot, projectId?: string) {
     const sessions = projectId === undefined ? data.sessions : (data.byProject.get(projectId) ?? []);
@@ -533,24 +484,34 @@ export class UsageService {
   }
   daily({ days, tz = "UTC", projectId, now = new Date() }: { days: number; tz?: string; projectId?: string; now?: Date }) {
     if (!Number.isInteger(days) || days < 1 || days > 366) throw new RangeError("days must be between 1 and 366");
-    this.dateKey(now.toISOString(), tz);
-    return this.dailyFrom(this.snapshot(), { days, tz, projectId, now });
+    const dates = this.dayKeys(days, tz, now);
+    const dayMs = 86_400_000, zoneMargin = tz === "UTC" ? 0 : dayMs;
+    const from = new Date(Date.parse(dates[0]!) - zoneMargin).toISOString();
+    const to = new Date(Date.parse(dates[dates.length - 1]!) + dayMs + zoneMargin).toISOString();
+    const data = this.queries.snapshot({ projectId, from, to, includeModels: true });
+    return this.dailyFrom(data, dates, tz, projectId);
   }
-  private dailyFrom(data: Snapshot, { days, tz, projectId, now }: { days: number; tz: string; projectId?: string; now: Date }, precomputed?: ReturnType<UsageService["allMeasuredRecords"]>) {
-    const last = this.dateKey(now.toISOString(), tz), [year, month, day] = last.split("-").map(Number), date = new Date(Date.UTC(year, month - 1, day));
-    const dates = Array.from({ length: days }, (_, index) => { const d = new Date(date.getTime() - (days - index - 1) * 86_400_000); return d.toISOString().slice(0, 10); });
-    const accounts = new Set<string>(Object.keys(this.config.usage?.accounts ?? {})), map = new Map(dates.map(key => [key, {} as Record<string, number>]));
+  private dayKeys(days: number, tz: string, now: Date) {
+    const last = this.dateKey(now.toISOString(), tz);
+    const [year, month, day] = last.split("-").map(Number);
+    return Array.from({ length: days }, (_, index) => new Date(Date.UTC(year, month - 1, day - days + 1 + index)).toISOString().slice(0, 10));
+  }
+  private dailyFrom(data: Snapshot, dates: string[], tz: string, projectId?: string, precomputed?: ReturnType<UsageService["allMeasuredRecords"]>) {
+    const accountConfig = this.config.usage?.accounts ?? {};
+    const accounts = new Set(Object.keys(accountConfig));
+    for (const model of data.models) accounts.add(accountOf(model.providerId, model.modelId, accountConfig));
+    const map = new Map(dates.map(key => [key, {} as Record<string, number>]));
     const rows = precomputed ?? this.allMeasuredRecords(data, projectId);
     for (const row of rows) {
       if (projectId && row.projectId !== projectId) continue;
-      const key = this.dateKey(row.record.completedAt, tz), account = accountOf(row.record.providerId, row.record.modelId, this.config.usage?.accounts ?? {});
+      const key = this.dateKey(row.record.completedAt, tz), account = accountOf(row.record.providerId, row.record.modelId, accountConfig);
       accounts.add(account); if (map.has(key)) map.get(key)![account] = (map.get(key)![account] ?? 0) + row.cost;
     }
     return { tz, accounts: [...accounts].sort(), days: dates.map(date => { const byAccount = map.get(date)!; const rounded = Object.fromEntries(Object.entries(byAccount).map(([id, usd]) => [id, Math.round(usd * 1_000_000) / 1_000_000])); return { date, usd: Math.round(Object.values(rounded).reduce((a, b) => a + b, 0) * 1_000_000) / 1_000_000, byAccount: rounded }; }) };
   }
   projects({ tz = "UTC", now = new Date() }: { tz?: string; now?: Date }) {
-    this.dateKey(now.toISOString(), tz);
-    const data = this.snapshot();
+    const sparkDates = this.dayKeys(30, tz, now);
+    const data = this.queries.snapshot();
     const ids = new Set([...data.sessions.map(s => s.projectId), ...data.briefings.map(b => b.projectId)]);
     const byProject = new Map<string, ReturnType<UsageService["allMeasuredRecords"]>>();
     for (const row of this.allMeasuredRecords(data)) {
@@ -561,7 +522,7 @@ export class UsageService {
     return { projects: [...ids].map(id => {
       const projectRecords = byProject.get(id) ?? [];
       const rows = projectRecords.map(row => ({ ...row, at: row.record.completedAt }));
-      const recent = this.dailyFrom(data, { days: 30, tz, projectId: id, now }, projectRecords);
+      const recent = this.dailyFrom(data, sparkDates, tz, id, projectRecords);
       return { id, name: this.resolvers.projectName(id) ?? id, total: this.money(rows), month: { ...this.money(rows.filter(row => { const at = Date.parse(row.at); return at >= monthStartMs && at <= nowMs; })), unmeasured: this.projectUnmeasured(data, id, monthStart, now), partial: this.projectPartial(data, id, monthStart, now) }, unmeasured: this.projectUnmeasured(data, id), partial: this.projectPartial(data, id), spark: recent.days.map(day => day.usd) };
     }).sort((a, b) => b.total.usd - a.total.usd) };
   }
@@ -589,7 +550,7 @@ export class UsageService {
   }
   project(id: string, { tz = "UTC", now = new Date() }: { tz?: string; now?: Date } = {}) {
     this.dateKey(now.toISOString(), tz);
-    const data = this.snapshot();
+    const data = this.queries.snapshot({ projectId: id, runTasks: true });
     const sessions = data.byProject.get(id) ?? [], briefings = data.briefingsByProject.get(id) ?? [];
     if (!sessions.length && !briefings.length) return undefined;
     const total = this.money(this.projectRows(data, id)), unmeasured = this.projectUnmeasured(data, id), partialCount = this.projectPartial(data, id), grouped = { goals: [] as any[], teams: [] as any[], sessions: [] as any[], briefings: [] as any[] };
@@ -613,7 +574,7 @@ export class UsageService {
     for (const row of grouped.teams.filter(item => item.goalId)) {
       const goal = goalOfRun(row.id)!; const current = goals.get(goal.id) ?? { id: goal.id, title: goal.title, total: { usd: 0, unpriced: 0 }, tasks: 0 };
       current.total.usd = Math.round((current.total.usd + row.total.usd) * 1_000_000) / 1_000_000; current.total.unpriced += row.total.unpriced; goals.set(goal.id, current);
-      const ids = goalTasks.get(goal.id) ?? new Set<string>(); for (const session of data.byRun.get(row.id) ?? []) { if (!session.taskKey) continue; ids.add(`${row.id}/${session.taskKey}`); } goalTasks.set(goal.id, ids);
+      const ids = goalTasks.get(goal.id) ?? new Set<string>(); for (const task of data.tasksByRun.get(row.id) ?? []) ids.add(`${row.id}/${task.taskKey}`); goalTasks.set(goal.id, ids);
     }
     for (const [goalId, row] of goals) row.tasks = goalTasks.get(goalId)?.size ?? 0;
     const briefingMoney = this.money(grouped.briefings.flatMap(({ cost }) => cost ? [cost] : []));
@@ -621,8 +582,8 @@ export class UsageService {
   }
   taskUsage(runId: string, taskId: string, revision: number): TaskUsage | undefined {
     let data: Snapshot;
-    try { data = this.snapshot({ taskId }); } catch { return undefined; }
-    const sessions = (data.byRun.get(runId) ?? []).filter(session => session.taskKey === data.taskKey && session.revision === revision);
+    try { data = this.queries.snapshot({ runId, taskId, revision }); } catch { return undefined; }
+    const sessions = data.sessions;
     if (!sessions.length) return undefined;
     const rows = sessions.flatMap(session => data.bySession.get(session.sessionId) ?? []), totals = this.priced(rows), sum = sumUsage(totals);
     if (!rows.length) return undefined;
@@ -644,27 +605,26 @@ export class UsageService {
   }
 
   session(sessionId: string): SessionUsage | UnmeasuredUsage {
-    let data: Ledger;
-    try { data = this.ledger(); } catch { return { measured: false, coverage: "none", unavailable: true }; }
-    const session = data.byId.get(sessionId);
+    let evidence;
+    try { evidence = this.queries.sessions([sessionId])[0]; } catch { return { measured: false, coverage: "none", unavailable: true }; }
+    const { session, records: rows } = evidence;
     if (!session || !measured(session)) return { measured: false, coverage: "none", ...(session?.reason ? { coverageReason: session.reason } : {}) };
-    const rows = data.bySession.get(sessionId) ?? [];
-    return { ...sumUsage(this.priced(rows)), measured: true, coverage: session.coverage as "partial" | "complete", list: this.listMoney(rows), ...(session.reason ? { coverageReason: session.reason } : {}) };
+    return { ...this.totalsWithList(rows), measured: true, coverage: session.coverage as "partial" | "complete", ...(session.reason ? { coverageReason: session.reason } : {}) };
   }
   member(runId: string, memberId: string): SessionUsage | UnmeasuredUsage {
-    let data: Ledger;
-    try { data = this.ledger(); } catch { return { measured: false, coverage: "none", unavailable: true }; }
-    const sessions = data.byMember.get(memberKey(runId, memberId)) ?? [];
+    let data: Snapshot;
+    try { data = this.queries.snapshot({ runId, memberId }); } catch { return { measured: false, coverage: "none", unavailable: true }; }
+    const sessions = data.sessions;
     const ordered = [...sessions].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.sessionId.localeCompare(b.sessionId));
     const coverage = combineCoverage(ordered.map(session => ({ coverage: session.coverage, coverageReason: session.reason })));
     if (coverage.coverage === "none") return { measured: false, coverage: "none" };
-    const rows = sessions.flatMap(session => data.bySession.get(session.sessionId) ?? []).sort((a, b) => data.order.get(a)! - data.order.get(b)!);
-    return { ...sumUsage(this.priced(rows)), measured: true, coverage: coverage.coverage as "partial" | "complete", list: this.listMoney(rows), ...(coverage.reason ? { coverageReason: coverage.reason } : {}) };
+    const rows = data.ordered;
+    return { ...this.totalsWithList(rows), measured: true, coverage: coverage.coverage as "partial" | "complete", ...(coverage.reason ? { coverageReason: coverage.reason } : {}) };
   }
   memberFinal(runId: string, memberId: string): SessionUsage | UnmeasuredUsage {
-    let data: Ledger;
-    try { data = this.ledger(); } catch { return { measured: false, coverage: "none", unavailable: true }; }
-    const sessions = data.byMember.get(memberKey(runId, memberId)) ?? [];
+    let data: Snapshot;
+    try { data = this.queries.snapshot({ runId, memberId }); } catch { return { measured: false, coverage: "none", unavailable: true }; }
+    const sessions = data.sessions;
     if (!sessions.length) return { measured: false, coverage: "none" };
     const ordered = [...sessions].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.sessionId.localeCompare(b.sessionId));
     if (ordered.some(session => !session.exited)) return { measured: false, coverage: "none", coverageReason: "running" };
@@ -674,7 +634,7 @@ export class UsageService {
     }
     const incomplete = ordered.find(session => session.coverage !== "complete" && session.reason)
       ?? ordered.find(session => session.coverage !== "complete");
-    const rows = ordered.flatMap(session => data.bySession.get(session.sessionId) ?? []).sort((a, b) => data.order.get(a)! - data.order.get(b)!);
+    const rows = data.ordered;
     if (incomplete) {
       return {
         ...sumUsage(this.priced(rows)),
@@ -686,9 +646,9 @@ export class UsageService {
     return { ...sumUsage(this.priced(rows)), measured: true, coverage: "complete" };
   }
   sessions(ids: string[]): UsageTotals {
-    let data: Ledger;
-    try { data = this.ledger(); } catch { return sumUsage([]); }
-    return sumUsage(this.priced(ids.flatMap(id => data.bySession.get(id) ?? [])));
+    let evidence;
+    try { evidence = this.queries.sessions(ids); } catch { return sumUsage([]); }
+    return sumUsage(this.priced(evidence.flatMap(row => row.records)));
   }
 
   private ingestionGap(provider: Provider, projectId?: string): "read-failed" | "ingestion-incomplete" | undefined {
@@ -718,7 +678,7 @@ export class UsageService {
     for (const s of baseSessions) {
       if (s.provider !== provider) continue;
       if (measured(s)) measuredSessions.push(s);
-      const overlaps = sessionOverlaps(s, data.bySession.get(s.sessionId), startMs, endMs);
+      const overlaps = sessionOverlaps(s, startMs, endMs);
       if (!overlaps) continue;
       if (!measured(s)) unmeasuredSessions++;
       if (partial(s)) partialSessions++;
@@ -757,7 +717,7 @@ export class UsageService {
     const scoped = projectId === undefined ? {} : { projectId };
     let data: Snapshot;
     try {
-      data = this.snapshot();
+      data = this.queries.snapshot({ provider, projectId, from: start.toISOString(), to: new Date(now.getTime() + 1).toISOString() });
     } catch {
       return { measured: false, provider, ...scoped, period: window, reason: "ledger-unavailable" };
     }
@@ -785,7 +745,7 @@ export class UsageService {
     const endMs = end.getTime();
     const undrainedStored = baseSessions.some(session => session.provider === provider
       && !session.exited && session.coverage === "partial" && session.reason === "drain-incomplete"
-      && sessionOverlaps(session, data.bySession.get(session.sessionId), startMs, endMs));
+      && sessionOverlaps(session, startMs, endMs));
     const gap = reconciliation !== undefined ? reconciliation
       : ingestion !== undefined ? ingestion
       : undrainedStored ? "ingestion-incomplete" as const
@@ -824,8 +784,22 @@ export class UsageService {
   }
 
   summary(now = new Date()): UsageSummary {
-    const data = this.snapshot();
     const monthStart = periodStart("month", now);
+    const previousStart = periodStart("month", new Date(monthStart.getTime() - 1));
+    const data = this.queries.snapshot({ from: previousStart.toISOString(), to: new Date(now.getTime() + 1).toISOString() });
+    const day = Math.floor(now.getTime() / 86_400_000);
+    const config = JSON.stringify([this.config.usage, this.planOverrides]);
+    let entry = this.summaries.get(data);
+    if (!entry || entry.day !== day || entry.config !== config) {
+      entry = { day, config, value: this.summarize(data, monthStart, previousStart, now) };
+      this.summaries.set(data, entry);
+    }
+    const summary = structuredClone(entry.value);
+    for (const account of summary.accounts) account.balance = this.balances?.get(account.id) ?? null;
+    return summary;
+  }
+
+  private summarize(data: Snapshot, monthStart: Date, previousStart: Date, now: Date): UsageSummary {
     const providers = {} as UsageSummary["providers"];
     for (const provider of PROVIDERS) {
       const budget = this.config.usage?.budgets[provider];
@@ -843,7 +817,7 @@ export class UsageService {
     }
     const end = periodEnd("month", monthStart);
     const monthStartMs = monthStart.getTime(), endMs = end.getTime(), nowPlus1Ms = now.getTime() + 1;
-    const previousStartMs = periodStart("month", new Date(monthStartMs - 1)).getTime();
+    const previousStartMs = previousStart.getTime();
     const records = this.allMeasuredRecords(data);
     const currentMonthRows: typeof records = [];
     const previousMonthRows: typeof records = [];
@@ -865,7 +839,7 @@ export class UsageService {
       const planSource = account.kind === "subscription" ? overridden ? "owner" as const : account.planUsd !== undefined ? "config" as const : undefined : undefined;
       return { id, kind: account.kind, ...(account.kind === "metered" ? { month: this.money(monthRows) } : {}),
         ...(planUsd !== undefined ? { planUsd } : {}), ...(planSource ? { planSource } : {}),
-        balance: this.balances?.get(id) ?? null };
+        balance: null };
     });
     let unmeasuredSessions = 0, partialSessions = 0;
     for (const session of data.sessions) {
@@ -886,12 +860,14 @@ export class UsageService {
 
   spendWindow(input: { scope: "host" | "project"; projectId?: string; sinceMs: number; now: number }): FuseSpendSample {
     if (!this.available()) return { tokens: 0, listUsd: 0, spentUsd: 0, unmeasuredSessions: 0, available: false };
-    let data: Snapshot;
-    try { data = this.snapshot(); } catch { return { tokens: 0, listUsd: 0, spentUsd: 0, unmeasuredSessions: 0, available: false }; }
     const { scope, projectId, sinceMs, now } = input;
+    let data: Snapshot;
+    try {
+      const selection = scope === "host" ? {} : projectId === undefined ? { sessionIds: [] } : { projectId };
+      data = this.queries.snapshot({ ...selection, from: new Date(sinceMs).toISOString(), to: new Date(now + 1).toISOString() });
+    } catch { return { tokens: 0, listUsd: 0, spentUsd: 0, unmeasuredSessions: 0, available: false }; }
     if (sinceMs > now) return { tokens: 0, listUsd: 0, spentUsd: 0, unmeasuredSessions: 0, available: true };
-    const sessions = data.sessions.filter(s => scope === "host" || s.projectId === projectId);
-    const briefings = data.briefings.filter(b => scope === "host" || b.projectId === projectId);
+    const { sessions, briefings } = data;
     let tokens = 0, listUsd = 0, spentUsd = 0;
     let unmeasuredSessions = 0, unmeasuredListSessions = 0, unmeasuredSpentSessions = 0;
     const add = (record: UsageRecord): { listUnknown: boolean; spentUnknown: boolean } | undefined => {
@@ -912,7 +888,7 @@ export class UsageService {
     for (const s of sessions) {
       seen.add(s.sessionId);
       const records = data.bySession.get(s.sessionId);
-      if (!sessionOverlaps(s, records, sinceMs, now + 1)) continue;
+      if (!sessionOverlaps(s, sinceMs, now + 1)) continue;
       const sessionUnmeasured = !measured(s) || partial(s) || this.ingestionGaps.has(s.sessionId);
       if (sessionUnmeasured) unmeasuredSessions++;
       if (!measured(s) || !records) continue;

@@ -13,7 +13,7 @@ import { theme } from "../../theme";
 import { DictationNotice, MicButton } from "../../dictation/DictationControls";
 import { useDictation } from "../../dictation/useDictation";
 import { teamReady, type TeamView } from "./model";
-import { Choices, Disclosure, LineupView, providerName, t } from "./parts";
+import { Choices, Disclosure, EvaluatorOverlapNotice, LineupView, providerName, t } from "./parts";
 
 const inFlight = new Set<string>();
 
@@ -97,6 +97,7 @@ export function TeamCreate({ connection }: { connection: Connection }) {
       <Text style={t.label}>Agents</Text>
       {lineup ? <Choices values={["lineup", "single"] as const} selected={lineupSelected ? "lineup" : "single"} disabled={locked}
         label={value => value === "lineup" ? "Configured lineup" : "Single provider"} onSelect={value => setUseLineup(value === "lineup")} /> : null}
+      {lineupSelected && lineup ? <EvaluatorOverlapNotice ids={me?.teams?.evaluatorOverlaps} /> : null}
       {lineupSelected ? lineup ? <Disclosure title="Configured lineup">
         <Text style={t.note}>The coordinator assigns each task to a profile from the implementer pool. These are requested model settings; provider policy may override them.</Text>
         <LineupView lineup={lineup} />

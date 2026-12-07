@@ -5,8 +5,10 @@ import { findSecret } from "./evidence/secret-scan.js";
 import { recordDigestFor } from "./objective-digest.js";
 import { commandDigest, intentCriterionSchema } from "./objective-input.js";
 import type { IntentCriterionInput } from "./objective-input.js";
-import { CORRECTION_LOG, criterionFromInput, nextCriterionId } from "./objective-ops.js";
-import { INTENT_OPS, logValue, objectiveError } from "./objective-record.js";
+import { CORRECTION_LOG, criterionFromInput, nextCriterionId, withHandle } from "./objective-ops.js";
+import { INTENT_OPS, REGISTER_OPS, logValue, objectiveError } from "./objective-record.js";
+import type { ObjectiveReceipt } from "./objective-receipts.js";
+import type { ReadRequestState } from "./read-phases.js";
 import { assertLogRoom, nextRecordId, nextSeq, sealRecord } from "./objective-write.js";
 import type { ObjectiveState } from "./objective-record.js";
 import type { IntentCheckReport, IntentItem } from "./intent-report.js";
@@ -46,6 +48,7 @@ export type GoalRecordPort = {
 
 type SavedQuestion = { id: string; state: Question["state"]; waits: boolean; decisionId?: string };
 type Added = { assumptions: string[]; questions: string[]; criteria: string[] };
+type IntentScout = { id: string; item: number };
 type Verdict<T, D extends IntentDrop = IntentScreenDrop> = { ok: true; value: T } | { ok: false; drop: D };
 const SCREEN_DROPS = ["shape", "secret", "quote", "command"] as const satisfies readonly IntentScreenDrop[];
 
@@ -192,6 +195,10 @@ export function intentApplied(record: ObjectiveRecord, checkerMemberId: string):
   return record.log.find(entry => entry.op === INTENT_OPS.applied && entry.handle === checkerMemberId);
 }
 
+export function intentScouts(applied: LogEntry): IntentScout[] {
+  return applied.after && "inline" in applied.after ? (applied.after.inline as { scouts?: IntentScout[] }).scouts ?? [] : [];
+}
+
 export function criteriaDue(record: ObjectiveRecord): boolean {
   for (let index = record.log.length - 1; index >= 0; index -= 1) {
     const entry = record.log[index]!;
@@ -222,8 +229,7 @@ function addItem(draft: Draft, item: IntentItem, env: Env): Step {
   if (!verdict.ok) return { ok: false, drop: verdict.drop };
   const test = verdict.value;
   const ask = item.disposition === "ask";
-  const convert = item.disposition === "scout"
-    || (ask && env.mode === "autonomous" && !(item.criticality === "outcome" && test.kind === "owner"));
+  const convert = ask && env.mode === "autonomous" && !(item.criticality === "outcome" && test.kind === "owner");
   const question = ask && !convert ? item.question : undefined;
   if (draft.assumptions.length >= L.assumptions) return { ok: false, drop: "cap" };
   if (question !== undefined && draft.questions.length >= L.questions) return { ok: false, drop: "cap" };
@@ -258,7 +264,7 @@ function addItem(draft: Draft, item: IntentItem, env: Env): Step {
   const assumption: Assumption = {
     id: assumptionId,
     statement: item.assumption.statement,
-    status: question === undefined || question.default !== undefined ? "assumed" : "unchecked",
+    status: item.disposition === "scout" || (question !== undefined && question.default === undefined) ? "unchecked" : "assumed",
     origin: "intent-check",
     criticality: item.criticality,
     refutedBy: item.assumption.refutedBy,
@@ -309,6 +315,7 @@ export function applyIntentReport(record: ObjectiveRecord, report: IntentCheckRe
   };
   const closed: string[] = [];
   const added: Added = { assumptions: [], questions: [], criteria: [] };
+  const scouts: IntentScout[] = [];
   const ignored = { criteria: 0, outOfScope: screened.kept.outOfScope?.length ?? 0 };
   let converted = 0;
   const note = (effect: Effect): void => {
@@ -332,6 +339,9 @@ export function applyIntentReport(record: ObjectiveRecord, report: IntentCheckRe
     }
     draft = step.draft;
     note(step.effect);
+    if (item.disposition === "scout" && step.effect.added.assumptions) {
+      scouts.push({ id: step.effect.added.assumptions, item: report.items.indexOf(item) });
+    }
   }
   if (due) {
     for (const raw of screened.kept.criteria ?? []) {
@@ -366,6 +376,7 @@ export function applyIntentReport(record: ObjectiveRecord, report: IntentCheckRe
     released,
     closed,
     waiting,
+    ...(scouts.length ? { scouts } : {}),
     ...(waiting.length > 0 ? { decision: context.decisionId } : {}),
     converted,
     dropped,
@@ -387,6 +398,46 @@ export function applyIntentReport(record: ObjectiveRecord, report: IntentCheckRe
   assertLogRoom(record, [entry]);
   const next = sealRecord(record, { assumptions: draft.assumptions, questions: draft.questions, criteria: draft.criteria }, [entry]);
   return { record: next, decision: decisionFrom(next, context.decisionId), added, dropped, converted, ignored };
+}
+
+export function scoutReceiptHandle(requestId: string): string {
+  return `scout:${requestId}`;
+}
+
+export function settleIntentScouts(record: ObjectiveRecord, request: ReadRequestState, receipts: readonly ObjectiveReceipt[], runId: string, at: string): ObjectiveRecord {
+  const handle = scoutReceiptHandle(request.id);
+  const steps = request.phases.flatMap(phase => phase.steps);
+  const assumptions = [...record.assumptions];
+  const before: { id: string; status: Assumption["status"]; replaced?: { handle: string; at: number } }[] = [];
+  const changed: { id: string; status: Assumption["status"] }[] = [];
+  const results = steps.map(step => {
+    const index = assumptions.findIndex(item => item.id === step.id && item.origin === "intent-check");
+    if (index < 0) throw objectiveError("objective-op-target");
+    const current = assumptions[index]!;
+    const receipt = receipts.find(item => item.subject === "assumption" && item.id === current.id && item.kind === current.test.kind);
+    const contradictions = new Set(current.proposals.filter(item => item.stance === "contradicts").map(item => item.entryId));
+    const contradicted = contradictions.size > 0 && record.log.some(entry => entry.op === REGISTER_OPS.proposed && entry.handle === runId
+      && step.memberIds.includes(entry.target) && entry.after && "inline" in entry.after
+      && (entry.after.inline as { attached?: { id: string; entryId: string }[] }).attached?.some(item => item.id === current.id && contradictions.has(item.entryId)));
+    let status = current.status;
+    if (!current.ownerPinned) {
+      if (receipt?.outcome === "pass") status = "verified";
+      else if (receipt?.outcome === "fail") status = "refuted";
+      else if (current.status === "unchecked" && step.status === "complete" && !contradicted) status = "assumed";
+    }
+    const next = withHandle(current.evidence, "scout:", `${handle}:${current.id}`);
+    assumptions[index] = { ...current, status, evidence: next.evidence };
+    before.push({ id: current.id, status: current.status, ...(next.replaced ? { replaced: next.replaced } : {}) });
+    changed.push({ id: current.id, status });
+    return { id: current.id, step: step.status, ...(step.output ? { output: step.output } : {}),
+      ...(receipt ? { test: { commit: receipt.commit, outcome: receipt.outcome, detail: receipt.detail } } : {}) };
+  });
+  const entry: LogEntry = {
+    seq: nextSeq(record), at, version: record.version + 1, actor: "host", authority: "receipt", op: REGISTER_OPS.tested, target: runId, handle,
+    before: { inline: { assumptions: before } }, after: { inline: { revision: request.revision, kind: "intent-scout", changed, results } },
+  };
+  assertLogRoom(record, [entry]);
+  return sealRecord(record, { assumptions }, [entry]);
 }
 
 export function answerIntentQuestions(record: ObjectiveRecord, answer: { decisionId: string; runId: string; text: string; at: string }): ObjectiveRecord | undefined {

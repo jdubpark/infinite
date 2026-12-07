@@ -22,7 +22,7 @@ import { intentCheckerPrompt } from "../packages/host/src/intent-prompt.js";
 import { judgePromptSpec } from "../packages/host/src/judge-prompt.js";
 import { refreshBuiltPrompt, reportCommand } from "../packages/host/src/team-prompts.js";
 import type { TeamModelProfile } from "../packages/host/src/team-types.js";
-import { beforeFamilySteering } from "./fixtures/team-prompt-run.js";
+import { READ_POOL_INSTRUCTION_LEAD, beforeFamilySteering, withoutReadPoolInstructions } from "./fixtures/team-prompt-run.js";
 
 const HEX64 = /^[0-9a-f]{64}$/;
 
@@ -411,12 +411,15 @@ const PIN_NON_CODEX_VERSIONS_SHA256 = "804d29fbd0d0bc826c7ef1cbcceff6b985ac61ed8
 test("family steering changes only the expected legacy prompt versions", () => {
   const previousVersion = (role: typeof PIN_ROLES[number], provider: typeof PIN_PROVIDERS[number]) => {
     const fixtures = renderedPrompts(role, provider, undefined, true);
-    const original = fixtures.slice(0, 2).map(prompt => beforeFamilySteering(prompt, role, provider));
-    const previous = createHash("sha256").update(JSON.stringify(original)).digest("hex");
+    const withoutSteering = fixtures.slice(0, 2).map(prompt => beforeFamilySteering(prompt, role, provider));
+    const withoutSteeringVersion = createHash("sha256").update(JSON.stringify(withoutSteering)).digest("hex");
     const current = promptVersion(role, provider, undefined, true);
     assert.equal(current, createHash("sha256").update(JSON.stringify(fixtures)).digest("hex"));
-    assert.equal(current === previous, provider === "opencode" || role === "permission-coordinator", `${role} ${provider}`);
-    return previous;
+    assert.equal(current === withoutSteeringVersion, provider === "opencode" || role === "permission-coordinator", `${role} ${provider}`);
+    assert.equal(withoutSteering[0]!.includes(READ_POOL_INSTRUCTION_LEAD), false, `${role} ${provider} planned fixture`);
+    assert.equal(withoutSteering[1]!.includes(READ_POOL_INSTRUCTION_LEAD), role === "project-manager", `${role} ${provider} planning fixture`);
+    const legacy = withoutSteering.map((prompt, index) => index === 1 && role === "project-manager" ? withoutReadPoolInstructions(prompt) : prompt);
+    return createHash("sha256").update(JSON.stringify(legacy)).digest("hex");
   };
   const versions = PIN_ROLES.flatMap(role => PIN_PROVIDERS.map(provider => previousVersion(role, provider)));
   assert.equal(createHash("sha256").update(JSON.stringify(versions)).digest("hex"), PIN_VERSIONS_SHA256);

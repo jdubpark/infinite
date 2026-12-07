@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { ASK_SENTENCE, PROPOSE_SENTENCE, REGISTER_LEAD, registerText, scopeSentence } from "../packages/host/src/register-prompt.js";
 import { entryCommand, reportCommand, teamPrompt } from "../packages/host/src/team-prompts.js";
 import type { RegisterDigest, TeamMember, TeamModelProfile, TeamRun } from "../packages/host/src/team-types.js";
-import { beforeFamilySteering } from "./fixtures/team-prompt-run.js";
+import { READ_POOL_INSTRUCTION_LEAD, beforeFamilySteering, withoutReadPoolInstructions } from "./fixtures/team-prompt-run.js";
 
 const PROFILE: TeamModelProfile = { id: "fixture-profile", label: "Fixture profile", provider: "claude", model: "fixture-model", effort: "high" };
 const CHECKS = [{ command: "npm", args: ["test"] }];
@@ -60,10 +60,13 @@ test("without the register the goal section is byte for byte", () => {
             const hasGoalRecord = record !== undefined;
             const shouldMapCriteria = hasGoalRecord && role === "project-manager";
             const shouldAutonomousQuestion = autonomy === "autonomous" && role === "project-manager";
+            const shouldRequestReaders = role === "project-manager";
             assert.equal(prompt.includes(goalPlanInstruction), shouldMapCriteria, `${role}, record=${hasGoalRecord}, ${autonomy}, entry=${entry}, ${provider}`);
             assert.equal(prompt.includes(autonomousQuestionInstruction), shouldAutonomousQuestion, `${role}, record=${hasGoalRecord}, ${autonomy}, entry=${entry}, ${provider}`);
+            assert.equal(prompt.includes(READ_POOL_INSTRUCTION_LEAD), shouldRequestReaders, `${role}, record=${hasGoalRecord}, ${autonomy}, entry=${entry}, ${provider}`);
             let normalized = shouldMapCriteria ? withoutGoalPlanInstruction(prompt) : prompt;
             if (shouldAutonomousQuestion) normalized = withoutAutonomousQuestionInstruction(normalized);
+            if (shouldRequestReaders) normalized = withoutReadPoolInstructions(normalized);
             prompts.push(placeholdered(beforeFamilySteering(normalized, role, provider, PROFILE)));
           }
         }

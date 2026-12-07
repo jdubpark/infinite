@@ -7,11 +7,13 @@ import { join } from "node:path";
 import { UsageService, combineCoverage, ledgerCoverage, type UsageSessionRow } from "../packages/host/src/usage-service.js";
 import { EvidenceError } from "../packages/host/src/evidence/types.js";
 import { EvidenceStore, evidenceDatabasePath } from "../packages/host/src/evidence/store.js";
+import { providerUsageRevision } from "../packages/host/src/usage-store.js";
 import { writeSealed } from "../packages/host/src/vault.js";
 import type { Config } from "../packages/host/src/types.js";
 import type { Manager } from "../packages/host/src/manager.js";
 import type { UsageRecord } from "../packages/host/src/usage.js";
 import { teamUsage } from "../packages/host/src/team-usage.js";
+import { rand } from "./outcome-sim-script.js";
 
 const NOW = new Date("2026-10-21T12:00:00.000Z");
 const usageRow = (completedAt: string, modelId: string, providerId: string, partId: string, extra: Partial<UsageRecord> = {}): UsageRecord => ({
@@ -73,6 +75,19 @@ function fixtureService(dir: string, key: Buffer): { usage: UsageService; store:
   const store = new EvidenceStore({ databasePath: evidenceDatabasePath(dir), vaultKey: key });
   const usage = new UsageService(fixtureConfig(dir), key, {} as Manager, store);
   return { usage, store };
+}
+
+function trackUsageRecordWrites(store: EvidenceStore) {
+  store.write(tx => {
+    tx.exec("CREATE TABLE usage_record_writes (session_id TEXT NOT NULL)");
+    for (const operation of ["INSERT", "UPDATE", "DELETE"]) {
+      const row = operation === "DELETE" ? "OLD" : "NEW";
+      tx.exec(`CREATE TRIGGER track_usage_record_${operation} AFTER ${operation} ON usage_records
+        BEGIN INSERT INTO usage_record_writes VALUES (${row}.session_id); END;`);
+    }
+  });
+  return () => store.read(db => db.all<{ session_id: string }>("SELECT session_id FROM usage_record_writes ORDER BY rowid")
+    .map(row => row.session_id));
 }
 
 test("the store gives the bodies of the sealed ledger it imports", () => {
@@ -152,7 +167,9 @@ test("the sealed ledger is imported once and never written again", async () => {
     const first = JSON.stringify(service.summary(NOW));
     store.close();
 
-    writeSealed(file, key, "usage", { cursors: {}, sessions: {}, rows: {}, briefings: {} });
+    const replacement = fixtureLedger();
+    replacement.rows["local/msg-p5/p5"].tokens.input = 9000;
+    writeSealed(file, key, "usage", replacement);
     const restarted = new EvidenceStore({ databasePath: evidenceDatabasePath(dir), vaultKey: key });
     try {
       const again = new UsageService(fixtureConfig(dir), key, manager, restarted);
@@ -165,12 +182,13 @@ test("a page and its cursor commit together", async () => {
   const dir = mkdtempSync(join(tmpdir(), "inf-ledger-")), key = randomBytes(32);
   const store = new EvidenceStore({ databasePath: evidenceDatabasePath(dir), vaultKey: key });
   try {
-    const pages = [1, 2, 3].map(index => ({ index, record: usageRow(`2026-10-21T0${index}:00:00.000Z`, "deepseek-flash", "deepseek", `j${index}`) }));
+    const pages = [1, 4, 5].map(index => ({ index, record: usageRow(`2026-10-21T0${index}:00:00.000Z`, "deepseek-flash", "deepseek", `j${index}`) }));
     const afters: number[] = [];
     const manager = { events: (_id: string, after: number) => {
       afters.push(after);
       const page = pages.find(item => item.index === after + 1);
-      return page ? { events: [{ seq: page.index, at: page.record.completedAt, type: "usage", data: page.record }], cursor: page.index, more: page.index < pages.length } : { events: [], cursor: after, more: false };
+      const cursor = Math.min(after + 1, 5);
+      return { events: page ? [{ seq: page.index, at: page.record.completedAt, type: "usage", data: page.record }] : [], cursor, more: cursor < 5 };
     } } as unknown as Manager;
     let writes = 0, armed = false;
     const flaky = { register: (module: Parameters<EvidenceStore["register"]>[0]) => store.register(module), status: () => store.status(),
@@ -185,9 +203,9 @@ test("a page and its cursor commit together", async () => {
     const row = { id: "journal", provider: "opencode", projectId: "demo", createdAt: "2026-10-21T10:00:00.000Z", status: "running", runtime: { nativeUi: "opencode" } } as unknown as UsageSessionRow;
     await usage.tick([row]);
     assert.equal(store.read(db => db.get<{ journal_cursor: number }>("SELECT journal_cursor FROM usage_sessions WHERE session_id=?", "journal"))!.journal_cursor, 1);
-    assert.equal(store.read(db => db.all("SELECT record_key FROM usage_records")).length, 1, "page 2 stores nothing");
+    assert.equal(store.read(db => db.all("SELECT record_key FROM usage_records")).length, 1, "the failed transaction stores neither the usage row nor the pending cursor");
     await usage.tick([row]);
-    assert.deepEqual(afters, [0, 1, 1, 2], "the next tick asks for events after the stored cursor");
+    assert.deepEqual(afters, [0, 1, 2, 3, 1, 2, 3, 4], "the next tick replays the empty pages and the failed usage page");
     assert.equal((usage.session("journal") as { messages: number }).messages, 3);
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 });
@@ -278,11 +296,15 @@ test("a ledger whose reads fail is not readable, although it still reports ready
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("a new service resumes from the stored cursors", async () => {
+test("a batch of non-usage pages commits one cursor and the next service resumes from it", async t => {
   const dir = mkdtempSync(join(tmpdir(), "inf-ledger-")), key = randomBytes(32);
+  let cursorOnlyPagesAvailable = false;
   const journal = (calls: number[]) => ({ events: (_id: string, after: number) => {
     calls.push(after);
-    if (after >= 3) return { events: [], cursor: after, more: false };
+    if (after >= 3) {
+      const cursor = cursorOnlyPagesAvailable ? Math.min(after + 1, 6) : after;
+      return { events: [], cursor, more: cursor < 6 && cursorOnlyPagesAvailable };
+    }
     const index = after + 1, record = usageRow(`2026-10-21T0${index}:00:00.000Z`, "deepseek-flash", "deepseek", `r${index}`);
     return { events: [{ seq: index, at: record.completedAt, type: "usage", data: record }], cursor: index, more: index < 3 };
   } }) as unknown as Manager;
@@ -290,17 +312,24 @@ test("a new service resumes from the stored cursors", async () => {
   try {
     const first = new EvidenceStore({ databasePath: evidenceDatabasePath(dir), vaultKey: key });
     const firstCalls: number[] = [];
-    const usage = new UsageService(fixtureConfig(dir), key, journal(firstCalls), first);
-    await usage.tick([row]);
-    first.close();
-    await usage.tick([row]);
+    try {
+      const usage = new UsageService(fixtureConfig(dir), key, journal(firstCalls), first, { now: () => NOW.getTime() });
+      await usage.tick([row]);
+      const writes = trackUsageRecordWrites(first);
+      const commits = t.mock.method(first, "write");
+      cursorOnlyPagesAvailable = true;
+      await usage.tick([row]);
+      assert.deepEqual(firstCalls, [0, 1, 2, 3, 4, 5]);
+      assert.equal(commits.mock.callCount(), 1, "three cursor-only pages share one transaction");
+      assert.deepEqual(writes(), [], "non-usage pages leave stored usage records untouched");
+    } finally { first.close(); }
     const second = new EvidenceStore({ databasePath: evidenceDatabasePath(dir), vaultKey: key });
     try {
       const calls: number[] = [];
       const resumed = new UsageService(fixtureConfig(dir), key, journal(calls), second);
       await resumed.tick([row]);
-      assert.deepEqual(calls, [3], "the resumed service asks only for events after the stored cursor");
-      assert.equal((resumed.session("resume") as { messages: number }).messages, 3, "no total doubles");
+      assert.deepEqual(calls, [6], "the resumed service starts after the non-usage pages");
+      subset(resumed.session("resume"), { messages: 3, cost: 0.006, tokens: { input: 3000, output: 1500 } });
     } finally { second.close(); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -329,6 +358,184 @@ function journalService(dir: string, key: Buffer, journals: Record<string, Journ
 }
 const rawSession = (store: EvidenceStore, id: string) => store.read(db => db.get<{ exited: number; journaled_coverage: string | null; final_drain: string | null }>(
   "SELECT exited, journaled_coverage, final_drain FROM usage_sessions WHERE session_id=?", id))!;
+
+test("an OpenCode correction moves spend across UTC months and an identical replay leaves it unchanged", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "inf-ledger-")), key = randomBytes(32);
+  const september = "2026-09-30T23:59:59.999Z";
+  const october = "2026-10-01T00:00:00.000Z";
+  const original = usageRow(september, "deepseek-flash", "deepseek", "corrected");
+  const corrected = { ...original, completedAt: october, tokens: { ...original.tokens, input: 500 } };
+  const sessions = ["corrected-session", "other-session"].map(id => ({
+    id, provider: "opencode", projectId: "demo", createdAt: september, status: "running", runtime: { nativeUi: "opencode" },
+  })) as unknown as UsageSessionRow[];
+  const journals: Record<string, JournalEvent[]> = {
+    "corrected-session": [{ type: "usage", data: original }],
+    "other-session": [{ type: "usage", data: usageRow(september, "deepseek-flash", "deepseek", "unchanged") }],
+  };
+  const { usage, store } = journalService(dir, key, journals);
+  try {
+    await usage.tick(sessions);
+    const writes = trackUsageRecordWrites(store);
+    const month = () => usage.summary(NOW).month;
+    const revision = () => store.read(db => providerUsageRevision(db, "opencode"));
+    const records = () => store.read(db => db.all<{ session_id: string; completed_at: string; input: number }>(
+      "SELECT session_id, completed_at, input FROM usage_records ORDER BY session_id",
+    ).map(row => [row.session_id, row.completed_at, row.input]));
+    subset(month(), { spent: { usd: 0, unpriced: 0 }, previous: { usd: 0.004, unpriced: 0 } });
+    const before = revision();
+
+    journals["corrected-session"]!.push({ type: "usage", data: corrected });
+    await usage.tick(sessions);
+    const totals = { spent: { usd: 0.0015, unpriced: 0 }, previous: { usd: 0.002, unpriced: 0 } };
+    const expectedRecords = [["corrected-session", october, 500], ["other-session", september, 1000]];
+    subset(month(), totals);
+    subset(usage.session("corrected-session"), { messages: 1, cost: 0.0015, tokens: { input: 500, output: 500 } });
+    assert.deepEqual(records(), expectedRecords);
+    assert.deepEqual(writes(), ["corrected-session"]);
+    const after = revision();
+    assert.notEqual(after, before);
+
+    journals["corrected-session"]!.push({ type: "usage", data: { ...corrected } });
+    await usage.tick(sessions);
+    subset(month(), totals);
+    assert.deepEqual(records(), expectedRecords);
+    assert.deepEqual(writes(), ["corrected-session"], "the identical replay writes no usage record");
+    assert.equal(revision(), after, "the identical replay keeps the provider revision");
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("seeded journal replay preserves the durable cursor and latest spend by UTC month", async t => {
+  const seed = Number(process.env.USAGE_SIM_SEED ?? 40);
+  assert.ok(Number.isSafeInteger(seed));
+  t.diagnostic(`usage replay seed ${seed}`);
+  const random = rand(seed);
+  const dir = mkdtempSync(join(tmpdir(), "inf-ledger-")), key = randomBytes(32);
+  const dates = ["2026-09-30T23:59:59.999Z", "2026-10-01T00:00:00.000Z"] as const;
+  const tuples = [["a/b", "c"], ["a", "b/c"], ["a", "c"]] as const;
+  const journal: (UsageRecord | undefined)[] = [];
+  let failAt: number | undefined;
+  const manager = { events: (_id: string, after: number) => {
+    if (after === failAt) throw new Error("journal read interrupted");
+    const data = journal[after], cursor = Math.min(after + 1, journal.length);
+    return { events: data ? [{ seq: cursor, at: data.completedAt, type: "usage", data }] : [], cursor, more: cursor < journal.length };
+  } } as unknown as Manager;
+  const row = { id: "replay", provider: "opencode", projectId: "demo", createdAt: dates[0],
+    status: "running", runtime: { nativeUi: "opencode" } } as unknown as UsageSessionRow;
+  const open = () => new EvidenceStore({ databasePath: evidenceDatabasePath(dir), vaultKey: key });
+  let store = open();
+  const start = () => new UsageService(fixtureConfig(dir), key, manager, store, { now: () => NOW.getTime() });
+  let usage = start(), consumed = 0;
+  const restart = () => { usage.close(); store.close(); store = open(); usage = start(); };
+  const check = () => {
+    const cursor = store.read(db => db.get<{ journal_cursor: number }>("SELECT journal_cursor FROM usage_sessions WHERE session_id='replay'"));
+    assert.equal(cursor?.journal_cursor, consumed, "cursor must equal the readable journal prefix");
+    const latest = new Map<string, UsageRecord>();
+    for (const record of journal.slice(0, consumed)) {
+      if (record) latest.set(JSON.stringify([record.messageId, record.partId]), record);
+    }
+    const spend = dates.map(at => [...latest.values()].filter(r => r.completedAt === at).reduce((sum, r) => sum + r.reportedCost, 0));
+    const session = usage.session(row.id);
+    const { month } = usage.summary(NOW);
+    assert.deepEqual([session.measured && session.messages, month.previous.usd, month.spent.usd],
+      [latest.size, ...spend], "spend must follow the last write to each tuple");
+  };
+  try {
+    for (let step = 0; step < 30; step++) {
+      const count = random.int(1, 4);
+      for (let i = 0; i < count; i++) {
+        const [messageId, partId] = random.pick(tuples);
+        const record = usageRow(random.pick(dates), "unlisted", "unlisted", partId, { messageId, reportedCost: random.int(1, 8) });
+        journal.push(step > 0 && random.chance(0.35) ? undefined : record);
+      }
+      if (random.chance(0.25)) restart();
+      failAt = random.chance(0.4) ? random.int(consumed, journal.length - 1) : undefined;
+      consumed = failAt ?? journal.length;
+      await usage.tick([row]);
+      check();
+      failAt = undefined;
+      consumed = journal.length;
+      await usage.tick([row]);
+      check();
+    }
+    store.write(tx => tx.run("UPDATE usage_sessions SET journal_cursor=journal_cursor+1"));
+    assert.throws(check, /cursor must equal/);
+    store.write(tx => {
+      tx.run("UPDATE usage_sessions SET journal_cursor=?", consumed);
+      tx.run("UPDATE usage_records SET reported_cost=reported_cost+1");
+    });
+    restart();
+    assert.throws(check, /spend must follow/);
+  } finally { usage.close(); store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a v1 step keeps its original tuple when a different tuple with the same old key arrives first", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "inf-ledger-")), key = randomBytes(32);
+  const first = usageRow(NOW.toISOString(), "deepseek-flash", "deepseek", "c", { messageId: "a/b" });
+  const second = { ...first, messageId: "a", partId: "b/c", tokens: { ...first.tokens, input: 25 } };
+  const journals = { legacy: [{ type: "usage", data: first }], healthy: [{ type: "usage", data: first }] };
+  const row = { id: "legacy", provider: "opencode", projectId: "demo", status: "running",
+    createdAt: NOW.toISOString(), runtime: { nativeUi: "opencode" } } as unknown as UsageSessionRow;
+  let store = new EvidenceStore({ databasePath: evidenceDatabasePath(dir), vaultKey: key });
+  try {
+    const original = new UsageService(fixtureConfig(dir), key, journalManager(journals), store);
+    await original.tick([row]);
+    store.write(tx => tx.run("UPDATE usage_records SET record_key=?", tx.index("usage-record", "opencode:legacy/a/b/c")));
+    store.close();
+    store = new EvidenceStore({ databasePath: evidenceDatabasePath(dir), vaultKey: key });
+    let historyAvailable = false;
+    const manager = journalManager(journals);
+    const events = manager.events;
+    manager.events = (id, after, limit, types) => {
+      if (id === "legacy" && after === 0 && !historyAvailable) throw new Error("historical journal unavailable");
+      return events(id, after, limit, types);
+    };
+    const restored = new UsageService(fixtureConfig(dir), key, manager, store);
+    journals.legacy.push({ type: "usage", data: second });
+    const cursor = () => store.read(db => db.get<{ journal_cursor: number }>(
+      "SELECT journal_cursor FROM usage_sessions WHERE session_id='legacy'")!.journal_cursor);
+    const updates = mock.fn();
+    restored.onUpdated(updates);
+    await restored.tick([row]);
+    assert.equal(updates.mock.callCount(), 0);
+    assert.equal(cursor(), 1);
+    await restored.tick([row, { ...row, id: "healthy" }]);
+    assert.equal(restored.available(), true);
+    subset(restored.session("healthy"), { measured: true, messages: 1 });
+    subset(restored.session("legacy"), { measured: true, coverage: "partial", messages: 1, tokens: { input: 1000 } });
+    assert.equal(updates.mock.callCount(), 1);
+    assert.equal(cursor(), 1);
+    historyAvailable = true;
+    await restored.tick([row]);
+    assert.equal(cursor(), 2);
+    subset(restored.session("legacy"), { measured: true, messages: 2, tokens: { input: 1025, output: 1000 } });
+    journals.legacy.push({ type: "usage", data: { ...first, tokens: { ...first.tokens, input: 15 } } });
+    await restored.tick([row]);
+    subset(restored.session("legacy"), { measured: true, messages: 2, tokens: { input: 40, output: 1000 } });
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("sealed imports preserve step tuples even when only the journal after the checkpoint remains", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "inf-ledger-")), key = randomBytes(32);
+  const first = usageRow(NOW.toISOString(), "deepseek-flash", "deepseek", "c", { messageId: "a/b" });
+  const second = { ...first, messageId: "a", partId: "b/c" };
+  const header = { provider: "opencode", projectId: "demo", createdAt: NOW.toISOString(), measured: true };
+  const file = join(dir, "usage.sealed");
+  writeSealed(file, key, "usage", { sessions: { legacy: header }, cursors: { legacy: 7 },
+    rows: { "legacy/a/b/c": first }, briefings: {} });
+  const store = new EvidenceStore({ databasePath: evidenceDatabasePath(dir), vaultKey: key });
+  try {
+    const manager = { events: (_id: string, after: number) => {
+      if (after < 7) throw new Error("old journal unavailable");
+      return { events: after === 7 ? [{ seq: 8, type: "usage", data: second }] : [], cursor: 8, more: false };
+    } } as unknown as Manager;
+    const usage = new UsageService(fixtureConfig(dir), key, manager, store);
+    writeSealed(file, key, "usage", { sessions: { legacy: header }, cursors: { legacy: 7 },
+      rows: { "legacy/a/b/c": second }, briefings: {} });
+    const row = { id: "legacy", ...header, status: "running", runtime: { nativeUi: "opencode" } } as unknown as UsageSessionRow;
+    await usage.tick([row]);
+    subset(usage.session("legacy"), { measured: true, messages: 2, tokens: { input: 2000 } });
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
 
 test("ledger coverage follows the rule table", async t => {
   const open = { provider: "claude" as const, measuredLaunch: false, closed: false, valid: 1, refused: 0 };

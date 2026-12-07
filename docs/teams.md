@@ -2299,7 +2299,11 @@ kind is stored as fixed text and counts as a failure.
 **What the host records.**
 
 - `assume` adds an assumption with status `assumed`.
-- `scout` is converted to `assume` and logged until the scout step is built.
+- `scout` adds an unchecked assumption. The host submits the accepted scout
+  questions as one phase of a read request on the project manager's behalf.
+  Each step names its assumption and returns findings. The request uses the
+  project manager's read rounds and the run's read allowance. A refused
+  request leaves the assumptions unchecked for the corrected plan.
 - `ask` in supervised mode always waits. In autonomous mode it is converted to
   `assume`, unless it is an outcome question with an owner test. That question
   stays open, and it waits only when it carries an `interrupt`.
@@ -2324,7 +2328,17 @@ prompts, permission reviews, the blackboard, and Linear, print the decision as
 - A delegate's answer records nothing. It releases the questions, and the record
   keeps them open.
 
-The project manager then corrects its plan once, with the items and the answer.
+When the scout request ends, the host checks its assumptions against recorded
+commands or repository artifacts and citations at the run's base commit. A
+passing or failing test marks the assumption verified or refuted. Without a
+conclusive test, a completed step makes the assumption assumed unless its
+scout attached a contradictory proposal. A partial, failed, or contradicted
+step leaves the assumption unchecked. The host records the result and its
+evidence handle in the objective record.
+
+The project manager corrects its plan once both the requested reads and any
+owner decision have settled. It receives the findings, assumption statuses
+and answer, and must plan around unchecked or refuted assumptions.
 The corrected plan is accepted without a second check.
 
 **Failures and skips.** A checker that stops without a usable report, or fails
@@ -2621,7 +2635,7 @@ What a late receipt does:
 - The ledger undercounts: a `record-unavailable` verdict writes no row, because a row needs a record version.
 - After a crash between the goal record's write and the run's save, the record holds one `verdict.recorded` entry for a verdict that has no assessment on the run and no ledger row. The run is fenced, and nothing is written twice.
 - For a no-change verdict, the run can be saved as released one step before the service saves the no-change result.
-- The lineup warning reaches the enrollment view (`evaluatorOverlaps`, the ids of evaluator profiles whose model an implementer or an escalation also uses) and `infinite repo init`, which prints one warning line on the error stream. Such a profile never assesses a cycle with that model's work. The web, phone, and Mac clients do not render the warning yet.
+- The lineup warning (`evaluatorOverlaps`, the ids of evaluator profiles whose model an implementer or an escalation also uses) reaches the enrollment view, `infinite repo init`, which prints one warning line on the error stream, and `GET /api/me` as `teams.evaluatorOverlaps` next to `teams.lineup`, so relay devices receive it too. The web new team and new goal forms and the phone's new team and new goal screens show it above the configured lineup. Such a profile never assesses a cycle with that model's work. The Mac app does not render the warning yet.
 - Agreement statistics wait. The verdicts read shows whether the owner agreed, but the ledger row has no agreement column and there is no per-profile agreement cell.
 - Not built: `until-met` standing goals, the goal digest's other fields, citation handles, and a goal roll-up of the latest assessment in the outcome ledger.
 - A verdict delays delivery by one read-only member.
@@ -4022,6 +4036,36 @@ infinite team revoke-routing TEAM_ID [--request-id UUID] [--json]
 ```
 
 The command reads the run's current revision and stops host routing for the run's new tasks. Each starts on the coordinator's pick when it passes the fixed rules, else on the first implementer in lineup order that passes them; no run line is written per task. It is refused with 409 `routing-not-enabled` for a run that was not pinned `auto`, and it is owner-only.
+
+### Read pool
+
+A project manager can request up to three rounds of repository reads per run revision. The run has 40 read attempts. These attempts count toward usage and leave the ordinary member budget available across goal cycles. Up to three readers can run concurrently in an ordinary phase and eight in a list phase. The host allows at most eight readers per run and twelve across runs, subject to its session capacity.
+
+The session worker checks each request against the grant it received at launch. It returns up to two corrections with field paths so the requester can resubmit in the same session. After those corrections, the next report goes to the host for a final check. The host checks the current grant before it launches any reader.
+
+For example, a manager with host-selected scout profiles can ask one reader to list candidate files, then ask another reader to inspect each of the first six.
+
+```json
+{
+  "kind": "read",
+  "summary": "Identify the entry points affected by the proposed change.",
+  "concurrency": 3,
+  "phases": [
+    { "id": "inventory", "steps": [
+      { "id": "files", "title": "List candidates", "instructions": "List repository files that register the entry points.", "output": "list" }
+    ] },
+    { "id": "inspect", "steps": [
+      { "id": "trace", "title": "Trace a candidate", "instructions": "Trace the assigned file and identify its callers.", "output": "locations", "forEach": { "step": "files", "maxItems": 6 } }
+    ] }
+  ]
+}
+```
+
+Each request has one to four ordered phases and one to six steps per phase. A step can request findings with evidence, a list of items, source locations, or a verdict on a criterion. Only a list from an earlier phase can supply items to `forEach`. A fixed lineup requires an approved `agentProfileId` on each step when the host does not select scout profiles.
+
+A manager can set `lead.maxAttempts` on a step to reserve attempts for a scout lead. The lead may request one round of readers and returns for its own report when they finish. Each reader works in an isolated read-only copy and reports `read-result` with its assigned output and a `partial` flag. The host checks that copy before accepting the result. The requester receives the recorded results and failures before it continues.
+
+A small brief allows 12 turns or 8 minutes, a standard brief 25 turns or 15 minutes, and a large brief 50 turns or 30 minutes. The host counts reported turn boundaries and allows a two-minute grace period on wall time. When it stops a reader at the cap, it returns any recorded findings as partial output. A reader with no findings at the cap leaves a failed step.
 
 ### Escalations and scouts
 

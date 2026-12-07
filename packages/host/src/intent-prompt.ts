@@ -25,7 +25,7 @@ export function intentCheckerPromptSpec(provider: Provider, profile?: TeamModelP
 - criteria: at most ${L.criteria}, and only when the context says goal and criteriaDue are both true; otherwise omit criteria. Each is { derivedFrom, statement, check, threshold }, at most ${L.criterionBytes} bytes: derivedFrom quotes word for word the part of the objective or a direction it comes from (at most ${OBJECTIVE_LIMITS.derivedFromBytes} bytes); statement says what must hold (at most ${OBJECTIVE_LIMITS.criterionBytes} bytes); check is { kind: "command", run: one configured check }, { kind: "receipt", receipt: "checks-passed", "review-approved", "merged", or "landed" }, { kind: "artifact", path }, { kind: "citations" or "citation-form", path, entries, perEntry }, { kind: "judgement", item: a short id }, or { kind: "owner-rating", subject: a short id }; threshold is { kind: "pass" }, { kind: "count", min, max } with either bound optional, { kind: "share", min }, or { kind: "score", min, of: 5 }.
 - outOfScope: at most ${L.outOfScope} ids of at most ${L.followUpChars} characters each.
 
-Choose each disposition by what settles the item. Use "ask" only for what only the owner knows, such as an outcome or a definition the owner must state, and give a default whenever the plan can proceed on one. Use "scout" when a read-only look at the repository would settle it; the host records that item as an assumption in this version. Use "assume" for a detail the plan can carry as an assumption with a test that would refute it. Do not propose tasks, edit files, post entries, or ask for permissions.` },
+Choose each disposition by what settles the item. Use "ask" only for what only the owner knows, such as an outcome or a definition the owner must state, and give a default whenever the plan can proceed on one. Use "scout" for a bounded repository question that a read-only member can investigate before the project manager corrects the plan. Use "assume" for a detail the plan can carry as an assumption with a test that would refute it. Do not propose tasks, edit files, post entries, or ask for permissions.` },
     { kind: "text", text: readOnlyWorkspaceInstructions },
     ...(profile ? [{ kind: "profile" as const }] : []),
     { kind: "report" },
@@ -102,9 +102,10 @@ function cutBytes(text: string, max: number): string {
   return `${out}...`;
 }
 
-export function correctionFeedback(record: ObjectiveRecord, applied: LogEntry, decision: TeamDecision | undefined): string {
+export function correctionFeedback(record: ObjectiveRecord, applied: LogEntry, decision: TeamDecision | undefined, findings?: string): string {
   const lead = `The intent check held your plan against the objective record (version ${record.version}). Its items are claims by a read-only checker, not requirements.`;
-  const closing = "Submit one corrected plan. You may depend on assumed items; plan around unchecked ones. Your earlier plan and the checker's report are in memberReports of the context file.";
+  const closing = "Submit one corrected plan. You may depend on assumed and verified items. Plan around unchecked and refuted items. Your earlier plan and the checker's report are in memberReports of the context file.";
+  const findingsText = findings && cutBytes(findings, 4 * 1024);
   const answerLine = decision?.answer !== undefined
     ? cutBytes(`${decisionAnswerLabel(decision)} answered: ${decision.answer}`, FEEDBACK_ANSWER_BYTES)
     : undefined;
@@ -126,7 +127,7 @@ export function correctionFeedback(record: ObjectiveRecord, applied: LogEntry, d
     }),
   ].filter((line): line is string => line !== undefined).map(line => cutBytes(line, FEEDBACK_LINE_BYTES));
 
-  const reserved = byteLength(lead) + byteLength(closing) + (answerLine ? byteLength(answerLine) : 0) + FEEDBACK_MORE_BYTES;
+  const reserved = byteLength(lead) + byteLength(closing) + byteLength(answerLine ?? "") + byteLength(findingsText ?? "") + FEEDBACK_MORE_BYTES;
   const kept: string[] = [];
   let used = reserved;
   let dropped = 0;
@@ -143,6 +144,7 @@ export function correctionFeedback(record: ObjectiveRecord, applied: LogEntry, d
     lead,
     ...kept,
     ...(dropped > 0 ? [`${dropped} more items are in the objective record.`] : []),
+    ...(findingsText ? [findingsText] : []),
     ...(answerLine ? [answerLine] : []),
     closing,
   ].join("\n");

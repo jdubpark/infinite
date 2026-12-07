@@ -394,6 +394,15 @@ test("an evaluator member is drawn with its code in the review stage", () => {
   assert.equal(agent?.stage, "review");
 });
 
+test("an intent checker member is drawn with its code in the plan stage", () => {
+  const model = buildSwarm(input({
+    teams: [team("checkout-v2", { status: "planning", members: [member("m-intent", { role: "intent-checker" })] })],
+  }));
+  const agent = findAgent(model, "m-intent");
+  assert.equal(agent?.role, "IC");
+  assert.equal(agent?.stage, "plan");
+});
+
 test("tool-input observability follows host providerCapabilities with safe legacy default", () => {
   const capabilities = {
     claude: { observesToolInputs: false },

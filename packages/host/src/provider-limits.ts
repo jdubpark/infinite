@@ -354,8 +354,18 @@ export class ProviderLimits {
     }
     if (observedNew) this.scanOpenProviders(sessions, rows, now, scanned, undrained);
     const listed = new Set(rows.map(row => row.id)), limited = this.limited(now);
-    for (const [sessionId, seen] of this.sessions) if (!listed.has(sessionId) || !limited.has(seen.provider)) this.sessions.delete(sessionId);
-    for (const [sessionId, seen] of this.recovery) if (!listed.has(sessionId) || !this.state.episodes?.[seen.provider] || limited.has(seen.provider)) this.recovery.delete(sessionId);
+    for (const cursors of [this.sessions, this.recovery]) {
+      for (const [sessionId, seen] of cursors) {
+        if (!listed.has(sessionId)) {
+          cursors.delete(sessionId);
+          continue;
+        }
+        const destination = limited.has(seen.provider) ? this.sessions : this.state.episodes?.[seen.provider] ? this.recovery : undefined;
+        if (destination === cursors) continue;
+        cursors.delete(sessionId);
+        destination?.set(sessionId, seen);
+      }
+    }
   }
   private save() { writeSealed(this.file, this.key, SCOPE, this.state); try { this.listener?.(); } catch {} }
 }

@@ -242,27 +242,40 @@ async function attach(config: ClientConfig, configFile: string, me: Me, session:
   const stop = () => { restoreTerminal(); process.exit(0); };
   const owner = me.role === "owner" && me.terminal.raw;
   const RESIZE_RETRY_MS = [250, 500, 1000];
-  let resizeRetry: ReturnType<typeof setTimeout> | undefined, resizeAttempts = 0;
-  const sendSize = () => {
-    if (!interactive || !online || !process.stdout.isTTY) return;
-    const cols = Math.max(20, Math.min(240, process.stdout.columns || 120)), rows = Math.max(5, Math.min(100, process.stdout.rows || 32));
-    if (duplex) { try { duplex.resize(cols, rows); } catch {} }
-    else void api.json(`/sessions/${session.id}/resize`, { cols, rows }).catch(refusedResize);
+  let resizeRetry: ReturnType<typeof setTimeout> | undefined, resizeAttempts = 0, resizeSeq = 0, resizeDeferred = false;
+  let confirmedSize: { cols: number; rows: number } | undefined;
+  const localSize = () => process.stdout.isTTY ? { cols: Math.max(20, Math.min(240, process.stdout.columns || 120)), rows: Math.max(5, Math.min(100, process.stdout.rows || 32)) } : undefined;
+  const sameSize = (a?: { cols: number; rows: number }, b?: { cols: number; rows: number }) => Boolean(a && b && a.cols === b.cols && a.rows === b.rows);
+  const stopResizeRetry = () => { clearTimeout(resizeRetry); resizeRetry = undefined; };
+  const deferResize = () => { const pending = Boolean(resizeRetry), size = localSize(); stopResizeRetry(); resizeSeq++; if (pending || (size && !sameSize(confirmedSize, size))) { resizeDeferred = true; resizeAttempts = 0; } };
+  const noteSize = (value?: { cols?: unknown; rows?: unknown }): value is { cols: number; rows: number } => {
+    if (typeof value?.cols !== "number" || typeof value?.rows !== "number") return false;
+    confirmedSize = { cols: value.cols, rows: value.rows }; return true;
   };
-  const refusedResize = () => {
-    if (resizeRetry || resizeAttempts >= RESIZE_RETRY_MS.length || abort.signal.aborted) return;
-    resizeRetry = setTimeout(() => { resizeRetry = undefined; sendSize(); }, RESIZE_RETRY_MS[resizeAttempts++]);
+  const sendSize = () => {
+    const size = localSize(); if (!size || abort.signal.aborted) return;
+    if (!interactive || !online) { resizeDeferred = true; return; }
+    resizeDeferred = false; const seq = ++resizeSeq;
+    if (duplex) { try { duplex.resize(size.cols, size.rows); } catch { refusedResize(seq); } }
+    else void api.json(`/sessions/${session.id}/resize`, size).then(() => { if (seq === resizeSeq) { confirmedSize = size; stopResizeRetry(); resizeAttempts = 0; resizeDeferred = false; } }, error => { if (seq === resizeSeq && (!(error instanceof HttpError) || error.status >= 500 || error.status === 408 || error.status === 429)) refusedResize(seq); });
+  };
+  const refusedResize = (seq = resizeSeq) => {
+    if (seq !== resizeSeq || abort.signal.aborted) return;
+    if (!interactive || !online) { deferResize(); return; }
+    if (resizeRetry || resizeAttempts >= RESIZE_RETRY_MS.length) return;
+    const attempt = resizeAttempts++;
+    resizeRetry = setTimeout(() => { resizeRetry = undefined; if (!interactive || !online) { resizeDeferred = true; resizeAttempts = attempt; return; } sendSize(); }, RESIZE_RETRY_MS[attempt]);
     resizeRetry.unref();
   };
   const resize = () => {
-    if (!interactive || !online || !process.stdout.isTTY) return;
-    clearTimeout(resizeRetry); resizeRetry = undefined; resizeAttempts = 0;
-    screen.resize(Math.max(20, Math.min(240, process.stdout.columns || 120)), Math.max(5, Math.min(100, process.stdout.rows || 32)));
-    sendSize();
+    const size = localSize(); if (!size) return;
+    stopResizeRetry(); resizeSeq++; resizeAttempts = 0;
+    if (!interactive || !online) { resizeDeferred = true; return; }
+    screen.resize(size.cols, size.rows); sendSize();
   };
   const loseControl = (message: string) => {
     clearInterval(renewal); renewal = undefined;
-    queued = ""; interactive = false;
+    queued = ""; interactive = false; deferResize();
     if (screen.pause()) notice("Unsent draft kept locally. Take control, then Ctrl+E to restore it.");
     notice(message);
   };
@@ -271,7 +284,7 @@ async function attach(config: ClientConfig, configFile: string, me: Me, session:
     controlPending = true;
     try {
       if (leasesSupported) {
-        interactive = false;
+        interactive = false; deferResize();
         notice(takeover ? "Taking control…" : "Requesting control…");
         await duplex!.control("claim", takeover);
         clearInterval(renewal);
@@ -291,7 +304,7 @@ async function attach(config: ClientConfig, configFile: string, me: Me, session:
   };
   const monitor = () => {
     clearInterval(renewal); renewal = undefined;
-    interactive = false; queued = "";
+    interactive = false; queued = ""; deferResize();
     if (screen.active) screen.pause();
     if (leasesSupported && duplex?.lease && !controlPending) {
       controlPending = true;
@@ -396,7 +409,7 @@ async function attach(config: ClientConfig, configFile: string, me: Me, session:
     }
     if (data.includes("\x07")) { monitor(); return; }
     if (!online) return;
-    if (queued.length + data.length > 65536) { queued = ""; interactive = false; notice("Input buffer limit reached. Check the terminal before continuing."); return; }
+    if (queued.length + data.length > 65536) { queued = ""; interactive = false; deferResize(); notice("Input buffer limit reached. Check the terminal before continuing."); return; }
     queued += data; if (!sending) inputDelivered = send();
   };
   notice(`${clean(session.title)} · ${session.id} · ${config.origin}\n${interactive ? "Interactive. Ctrl+E drafts locally; Ctrl+G monitors; Ctrl+] detaches; Ctrl+C interrupts the agent." : "Monitoring. Enter enables interaction; Ctrl+] detaches."}`);
@@ -434,24 +447,15 @@ async function attach(config: ClientConfig, configFile: string, me: Me, session:
             if (page.resizeRefusal) refusedResize();
             else if (page.refusal) loseControl(new TerminalControlError(page.refusal.code).message);
             if (page.snapshot) {
-              render = terminalRenderer();
-              await screen.snapshot(render(page.snapshot.ansi), page.snapshot.cols, page.snapshot.rows);
-              progress.stop();
-            } else if (!interactive && typeof page.open?.cols === "number" && typeof page.open?.rows === "number") {
-              screen.resize(page.open.cols, page.open.rows);
-            }
+              render = terminalRenderer(); noteSize(page.snapshot);
+              await screen.snapshot(render(page.snapshot.ansi), page.snapshot.cols, page.snapshot.rows); progress.stop();
+            } else if (noteSize(page.open) && !interactive) screen.resize(page.open.cols, page.open.rows);
             for (const event of page.events ?? []) {
-              if (!interactive && event.type === "lifecycle" && typeof event.data.cols === "number" && typeof event.data.rows === "number") {
-                screen.resize(event.data.cols, event.data.rows);
-              }
-              if (event.type === "output") {
-                const text = render(String(event.data.text));
-                if (text) progress.stop();
-                if (text) await screen.output(text);
-              }
+              if (event.type === "lifecycle" && noteSize(event.data) && !interactive) screen.resize(event.data.cols, event.data.rows);
+              if (event.type === "output") { const text = render(String(event.data.text)); if (text) { progress.stop(); await screen.output(text); } }
             }
             if (page.cursor !== undefined) cursor = page.cursor;
-            if (page.state) { lastStatus = page.state.status; if (page.state.exitCode !== undefined) process.exitCode = page.state.exitCode; }
+            if (page.state) { lastStatus = page.state.status; if (page.state.exitCode !== undefined) process.exitCode = page.state.exitCode; noteSize(page.state.terminalSize); }
             if (page.state?.outputTailIncomplete) tailIncomplete = true;
             if (!online && page.state) {
               progress.stop(); online = true;
@@ -464,6 +468,7 @@ async function attach(config: ClientConfig, configFile: string, me: Me, session:
               }
               initialControl = false; warned = false;
             }
+            if (interactive && online && resizeDeferred && !resizeRetry) resize();
         }
         if (["exited", "unavailable"].includes(lastStatus)) { notice(`Session ${lastStatus}. The recording remains on the host${tailIncomplete ? ", but may be missing the session's last output" : ""}.`); break; }
         throw new Error("Stream ended");
@@ -471,7 +476,7 @@ async function attach(config: ClientConfig, configFile: string, me: Me, session:
         if (abort.signal.aborted) break;
         if (error instanceof TerminalAccessError || (error instanceof HttpError && [400, 401, 403, 404].includes(error.status))) throw error;
         progress.stop();
-        online = false; interactive = false; queued = "";
+        online = false; interactive = false; queued = ""; deferResize();
         initialControl = false; clearInterval(renewal); renewal = undefined;
         if (screen.pause()) notice("Unsent draft kept locally. After reconnecting, press Enter to interact, then Ctrl+E to restore it.");
         if (!warned) notice("Connection lost. Cloud execution continues. Reconnecting; input is disabled and will not be replayed.");
@@ -481,7 +486,7 @@ async function attach(config: ClientConfig, configFile: string, me: Me, session:
     }
   } finally { restoreTerminal(); }
   function restoreTerminal() {
-    progress.stop(); clearInterval(renewal); clearTimeout(handoffTimer); abort.abort(); queued = ""; screen.dispose();
+    progress.stop(); clearInterval(renewal); clearTimeout(handoffTimer); stopResizeRetry(); abort.abort(); queued = ""; screen.dispose();
     process.stdin.off("data", input); process.stdin.pause();
     if (process.stdin.isTTY) process.stdin.setRawMode(false);
     process.stdout.off("resize", resize);

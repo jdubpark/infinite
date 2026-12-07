@@ -5,7 +5,7 @@ import path from "node:path";
 
 const TRIAL_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const OBJECT_RE = /^([0-9a-f]{40}|[0-9a-f]{64})$/;
-const LOGIN_PATHS = [".claude/.credentials.json", ".codex/auth.json", ".local/share/opencode/auth.json"];
+const LOGIN_PATHS = [".claude/.credentials.json", ".codex/auth.json", ".local/share/opencode/auth.json", ".gemini/antigravity-cli/antigravity-oauth-token"];
 const CAP = 10_000;
 const GIT_ENV = { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", GIT_NO_REPLACE_OBJECTS: "1" };
 

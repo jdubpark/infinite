@@ -82,7 +82,7 @@ Undo: `sudo rm -rf /usr/local/libexec/infinite/eval`. No trial starts while the 
 Check:
 
 ```sh
-ls -l /usr/local/libexec/infinite/eval/     # five files, each root root with mode -rwxr-xr-x
+ls -l /usr/local/libexec/infinite/eval/     # six files, each root root with mode -rwxr-xr-x
 test -x /opt/infinite-agents/v1/bin/claude && echo provider present
 ```
 
@@ -96,7 +96,7 @@ sudo install -o root -g root -m 0440 deploy/ubuntu/eval.sudoers /etc/sudoers.d/i
 sudo visudo -c
 ```
 
-The file holds one `Defaults` line and three rules. The `Defaults` line removes every environment variable of the host from the launcher, so the launcher receives none. The rules let the host account run the launcher, the four provider wrappers, and the transcript drain as the eval account, with no password. The file does not change `/etc/sudoers.d/infinite`. Install it only after steps 1 to 3 exist.
+The file holds one `Defaults` line and three rules. The `Defaults` line removes every environment variable of the host from the launcher, so the launcher receives none. The rules let the host account run the launcher, the five provider wrappers, and the transcript drain as the eval account, with no password. The file does not change `/etc/sudoers.d/infinite`. Install it only after steps 1 to 3 exist.
 
 Undo: `sudo rm -f /etc/sudoers.d/infinite-eval`, then `sudo visudo -c`. With the rule gone, no trial can start.
 
@@ -146,7 +146,7 @@ The eval account reaches the network only through the egress proxy, with the ide
 }
 ```
 
-- `_eval` lists the provider API hosts of the eval logins, and nothing else. Take the host names from the provider's documentation for its command-line tool, and keep only those.
+- `_eval` lists the provider API and OAuth token-exchange or refresh hosts of the eval logins, and nothing else. Take the host names from the provider's documentation for its command-line tool, and keep only those.
 - `_eval-setup` lists the package registries that the project's `setup` command needs. Do not list a registry that serves the project's own later releases: the setup credential lasts 15 minutes, and a process that setup leaves running can use it.
 - The probe's proxied fetch of the repository uses a 60-second `_eval` credential. In enforce mode the proxy refuses that host for `_eval`, because the repository is not on the list. In observe mode the proxy lets `_eval` reach any public host, so the fetch succeeds and every trial is labelled `none`. Set `"mode": "enforce"` as step 5 of [egress](egress.md#5-enforce) describes. The proxy switch applies to every project, so read the observe results of all projects first.
 
@@ -169,15 +169,32 @@ Log in each provider as the eval account, with the provider's own login command,
 sudo -H -u infinite-eval -- /usr/local/libexec/infinite/eval/claude    # then /login inside the session
 sudo -H -u infinite-eval -- /usr/local/libexec/infinite/eval/codex login
 sudo -H -u infinite-eval -- /usr/local/libexec/infinite/eval/opencode auth login
+sudo -H -u infinite-eval -- /usr/local/libexec/infinite/eval/agy
 ```
 
-Turn off the provider's history and memory where the provider offers that. Use these logins for nothing else (owner decision 2 in the design). The launcher keeps only three login files when it resets the home, and nothing else of the home survives a trial:
+When `infinite-eval-firewall.service` is already active (step 5), direct outbound connections from `infinite-eval` are rejected, and owner `sudo` strips proxy variables by default. Mint a short-lived `_eval` proxy URL from `/etc/infinite-egress/key` (with the provider's OAuth and API hosts listed in `projects._eval.allow` in step 6) and preserve the proxy variables through owner `sudo` without putting the credential on a command line:
+
+```sh
+PROXY_URL=$(sudo /usr/local/bin/node -e '
+  const { readEgressKey, egressCredential } = await import("/opt/infinite/packages/host/dist/egress.js");
+  const { username, password } = egressCredential(readEgressKey("/etc/infinite-egress/key"), "_eval", "login", Math.floor(Date.now() / 1000) + 600);
+  process.stdout.write(`http://${username}:${password}@127.0.0.1:4785`);
+' --input-type=module)
+HTTPS_PROXY="$PROXY_URL" HTTP_PROXY="$PROXY_URL" https_proxy="$PROXY_URL" http_proxy="$PROXY_URL" \
+  NO_PROXY=localhost,127.0.0.1,::1 no_proxy=localhost,127.0.0.1,::1 NODE_USE_ENV_PROXY=1 \
+  sudo --preserve-env=HTTPS_PROXY,HTTP_PROXY,https_proxy,http_proxy,NO_PROXY,no_proxy,NODE_USE_ENV_PROXY \
+  -H -u infinite-eval -- /usr/local/libexec/infinite/eval/agy
+unset PROXY_URL
+```
+
+Use the same `--preserve-env=...` wrapper for any other provider login run while `infinite-eval-firewall.service` is loaded, substituting the host's configured egress proxy address if it differs from `127.0.0.1:4785` and the active release's `egress.js` path.
+
+Turn off the provider's history and memory where the provider offers that. Use these logins for nothing else (owner decision 2 in the design). The launcher keeps only four login files when it resets the home, and nothing else of the home survives a trial:
 
 - `.claude/.credentials.json`
 - `.codex/auth.json`
 - `.local/share/opencode/auth.json`
-
-Configure an `antigravity` eval member only when its dedicated `agy` wrapper supplies eval-only authentication after every reset.
+- `.gemini/antigravity-cli/antigravity-oauth-token`
 
 If a provider keeps its login anywhere else, the reset removes that login, and no trial can log in again. Report it rather than editing the launcher's list.
 
@@ -200,11 +217,11 @@ sudo find /usr/local/share/infinite-eval/home -type f -exec chmod 0640 {} +
 
 Use one `install -D` for each file. Examples of such files are `.claude.json` (without its `projects` map), `.claude/settings.json`, and `.codex/config.toml`. The last three commands set the template's directories to `0750` and its files to `0640`, owned `root:infinite-eval`, so the account can read them and nothing else can. `install -D` creates the parent directories with the default mode, so the `find` commands are needed.
 
-The template must hold no login. Check that none of the three login paths of step 7 exists in it, and that the modes are right:
+The template must hold no login. Check that none of the four login paths of step 7 exists in it, and that the modes are right:
 
 ```sh
-for p in .claude/.credentials.json .codex/auth.json .local/share/opencode/auth.json; do
-  sudo test -e "/usr/local/share/infinite-eval/home/$p" && echo "login in template: $p"
+for p in .claude/.credentials.json .codex/auth.json .local/share/opencode/auth.json .gemini/antigravity-cli/antigravity-oauth-token; do
+  sudo sh -c 'test -e "$1" || test -L "$1"' sh "/usr/local/share/infinite-eval/home/$p" && echo "login in template: $p"
 done
 sudo find /usr/local/share/infinite-eval/home -printf '%M %u:%g %p\n'   # dirs 0750 and files 0640 under root:infinite-eval
 ```
@@ -238,9 +255,9 @@ Host configuration. Add the `member` block beside `grader` in the `eval` block o
 }
 ```
 
-Put in `canaries` the secret paths of [GitHub App renewal](github-app.md), [the GitHub proxy](github-proxy.md), the egress key of [egress](egress.md), and the relay key of [public relay](public-relay.md), and a canary file in the agent account's home. The probe reads each canary as the eval account. A canary it can read gives `exposed`, and no trial starts. The list holds at most 32 entries. Add `codex` and `opencode` under `agents` only for the providers whose logins you made in step 7. If the `agents.codex` entry sets `workspaceDir`, that directory must be owned by the eval account.
+Put in `canaries` the secret paths of [GitHub App renewal](github-app.md), [the GitHub proxy](github-proxy.md), the egress key of [egress](egress.md), and the relay key of [public relay](public-relay.md), and a canary file in the agent account's home. The probe reads each canary as the eval account. A canary it can read gives `exposed`, and no trial starts. The list holds at most 32 entries. Add `codex`, `opencode`, and `antigravity` under `agents` only for the providers whose logins you made in step 7. If the `agents.codex` entry sets `workspaceDir`, that directory must be owned by the eval account.
 
-Grader canaries. Add the three login paths of step 7 under the eval home to `eval.grader.canaries`: `/var/lib/infinite-eval/home/.claude/.credentials.json`, `/var/lib/infinite-eval/home/.codex/auth.json`, and `/var/lib/infinite-eval/home/.local/share/opencode/auth.json`. The grader runs untrusted tests, and these files are what it must never read. The reset keeps them, and the probe only checks whether the grader can read each path, never its content. A separate canary file in the eval home would not work: the reset of step 8 removes every file there that is not a login, and the eval probe counts it as a leftover until then.
+Grader canaries. Add the four login paths of step 7 under the eval home to `eval.grader.canaries`: `/var/lib/infinite-eval/home/.claude/.credentials.json`, `/var/lib/infinite-eval/home/.codex/auth.json`, `/var/lib/infinite-eval/home/.local/share/opencode/auth.json`, and `/var/lib/infinite-eval/home/.gemini/antigravity-cli/antigravity-oauth-token`. The grader runs untrusted tests, and these files are what it must never read. The reset keeps them, and the probe only checks whether the grader can read each path, never its content. A separate canary file in the eval home would not work: the reset of step 8 removes every file there that is not a login, and the eval probe counts it as a leftover until then.
 
 Project configuration. A project needs its validation settings, which [the grader install](grader.md#6-configuration) and [teams](../../docs/teams.md#eval-mining-and-validation) describe, and either `providerBudgets` (or host `usage.budgets` covering the requested providers) or the optional `trialsPerDay` safety cap. Without a budget covering the requested providers and without `trialsPerDay`, no trial starts. Set project eval settings as the owner through `PUT /api/projects/PROJECT_ID/team`, for example `{ "team": { "eval": { "providerBudgets": { "opencode": { "usd": 10, "period": "day" } }, "trialsPerDay": 6 } } }`. The default is off. `candidateProfiles` in the same block adds up to 8 profiles that the lineup does not have. No prompt shows them, and they serve only baseline jobs.
 
@@ -254,7 +271,7 @@ Run every check after steps 1 to 10. A failed check means a trial could reach so
 sudo -l -U infinite-host                 # exactly the eval rules of step 4, and no others
 ```
 
-The output shows the `Defaults` line of step 4 and these three rules, all for `infinite-eval`: the launcher, the four wrappers, and the transcript drain.
+The output shows the `Defaults` line of step 4 and these three rules, all for `infinite-eval`: the launcher, the five wrappers, and the transcript drain.
 
 Environment. Create a work directory for one trial by hand, then run `/usr/bin/env` through the launcher from it. The output holds only the fixed list.
 

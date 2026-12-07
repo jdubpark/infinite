@@ -1,8 +1,11 @@
 import { execFile } from "node:child_process";
-import { chmodSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmdirSync, rmSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { dirname, join, resolve } from "node:path";
 import { z } from "zod";
+import { isSudoLaunch } from "./reviewer-isolation.js";
+import { ContentError } from "./session-content.js";
+import type { Bootstrap } from "./types.js";
 
 export interface OpenCodeLaunchCommand { command: string; prefix: readonly string[] }
 
@@ -12,7 +15,7 @@ export function openCodeSecondArgs(command: readonly string[], rest: readonly st
   return [...command, "--standalone", ...rest.filter(arg => arg !== "--standalone")];
 }
 
-export function openCodeIsolationEnv(configDir: string): Record<string, string> {
+export function openCodeIsolationEnv(configDir: string) {
   return { OPENCODE_CONFIG_DIR: configDir, OPENCODE_DISABLE_PROJECT_CONFIG: "1", OPENCODE_DISABLE_CLAUDE_CODE: "1" };
 }
 
@@ -25,9 +28,9 @@ export function createOpenCodeConfigDir(parent: string): string {
 
 const CHECK_ENV_NAMES = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"];
 
-export function openCodeCheckEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {};
-  for (const name of CHECK_ENV_NAMES) if (source[name]) env[name] = source[name];
+export function openCodeCheckEnv(source: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const name of CHECK_ENV_NAMES) if (source[name]) env[name] = source[name]!;
   return env;
 }
 
@@ -61,17 +64,13 @@ function rootOwnedChain(path: string, trustedUids: readonly number[], { publicDi
   }
 }
 
-function judgeEntry(entry: SourceEntry, hostDir: string | undefined, trustedUids: readonly number[], hostUid: number | undefined): string | undefined {
+function judgeEntry(entry: SourceEntry, hostDir: string | undefined, trustedUids: readonly number[]): string | undefined {
   if (entry.type !== "document" && entry.type !== "directory") return `an entry of unknown type ${JSON.stringify(entry.type)}`;
   if (entry.path === undefined) return undefined;
   if (typeof entry.path !== "string") return "an entry has a path that is not text";
   try {
     const real = realpathSync(entry.path);
-    if (hostDir !== undefined && real === realpathSync(hostDir)) {
-      const stat = lstatSync(real);
-      if (!stat.isDirectory() || stat.uid !== hostUid || (stat.mode & 0o077) !== 0) return "the host's configuration directory is not private to the host";
-      return readdirSync(real).length === 0 ? undefined : "the host's configuration directory is not empty";
-    }
+    if (hostDir !== undefined && real === realpathSync(hostDir)) return undefined;
     const problem = rootOwnedChain(real, trustedUids);
     return problem ? `${entry.path}: ${problem}` : undefined;
   } catch {
@@ -79,16 +78,31 @@ function judgeEntry(entry: SourceEntry, hostDir: string | undefined, trustedUids
   }
 }
 
-export interface IsolationOptions { hostDir?: string; trustedUids?: readonly number[]; hostUid?: number; content?: readonly unknown[] }
+export interface IsolationOptions { hostDir?: string; trustedUids?: readonly number[]; hostUid?: number; content?: readonly unknown[]; memberPolicyDir?: string }
+
+function privateDirectoryProblem(directory: string, owner: number | undefined, ancestorOwners?: readonly number[]) {
+  try {
+    const stat = lstatSync(directory);
+    if (!stat.isDirectory() || stat.uid !== owner || (stat.mode & 0o777) !== 0o700) return "the host's configuration directory is not private to the host";
+    if (readdirSync(directory).length) return "the host's configuration directory is not empty";
+    return ancestorOwners && rootOwnedChain(directory, ancestorOwners);
+  } catch { return "the host's configuration directory cannot be inspected"; }
+}
 
 export function openCodeConfigIsolation(stdout: string, options: IsolationOptions = {}): IsolationVerdict {
   const entries = parseOpenCodeConfigSources(stdout);
   if (!entries || entries.length === 0) return { ok: false, reason: "the configuration sources could not be read" };
   const trusted = options.trustedUids ?? [0];
-  const hostUid = options.hostUid ?? process.getuid?.();
+  if (options.hostDir) {
+    const problem = privateDirectoryProblem(options.hostDir, options.hostUid ?? process.getuid?.(), options.memberPolicyDir ? trusted : undefined);
+    if (problem) return { ok: false, reason: problem };
+  }
   let pathless = 0;
   for (const entry of entries) {
-    const problem = judgeEntry(entry, options.hostDir, trusted, hostUid);
+    if (options.memberPolicyDir && typeof entry.path === "string" && entry.path !== options.hostDir &&
+      entry.path !== options.memberPolicyDir && entry.path !== join(options.memberPolicyDir, "opencode.json"))
+      return { ok: false, reason: `unexpected configuration source ${entry.path}` };
+    const problem = judgeEntry(entry, options.hostDir, options.memberPolicyDir ? [0] : trusted);
     if (problem) return { ok: false, reason: problem };
     if (entry.path !== undefined) continue;
     pathless += 1;
@@ -197,8 +211,8 @@ function runCheck(command: string, args: string[], options: { env: NodeJS.Proces
   });
 }
 
-export async function verifyOpenCodeIsolation(input: { launch: OpenCodeLaunchCommand; env: NodeJS.ProcessEnv; cwd: string; hostDir?: string; trustedUids?: readonly number[]; content?: readonly unknown[]; managedPolicyDir?: string }): Promise<IsolationVerdict> {
-  const sudo = /(^|\/)sudo$/.test(input.launch.command);
+export async function verifyOpenCodeIsolation(input: { launch: OpenCodeLaunchCommand; env: NodeJS.ProcessEnv; cwd: string; hostDir?: string; trustedUids?: readonly number[]; content?: readonly unknown[]; managedPolicyDir?: string; directMember?: boolean }): Promise<IsolationVerdict> {
+  const sudo = isSudoLaunch(input.launch.command);
   if (sudo) {
     const wrapper = checkOpenCodeWrapper(input.launch, input.trustedUids);
     if (!wrapper.ok) return wrapper;
@@ -211,6 +225,75 @@ export async function verifyOpenCodeIsolation(input: { launch: OpenCodeLaunchCom
   if (input.env.OPENCODE_CONFIG_CONTENT) {
     try { content = [JSON.parse(input.env.OPENCODE_CONFIG_CONTENT)]; } catch { return { ok: false, reason: "the host's configuration content is not JSON" }; }
   }
+  const direct = input.directMember && !sudo && input.hostDir;
+  const trustedUids = direct ? [0, process.getuid!()] : input.trustedUids;
+  if (direct) {
+    const problem = privateDirectoryProblem(direct, process.getuid?.(), trustedUids);
+    if (problem) return { ok: false, reason: problem };
+  }
   const result = await runCheck(input.launch.command, [...input.launch.prefix, ...openCodeSecondArgs(["debug", "config"])], { env: input.env, cwd: input.cwd });
-  return result.code === 0 ? openCodeConfigIsolation(result.stdout, { hostDir: input.hostDir, trustedUids: input.trustedUids, content }) : { ok: false, reason: "the configuration check did not run" };
+  if (result.code !== 0) return { ok: false, reason: "the configuration check did not run" };
+  return openCodeConfigIsolation(result.stdout, {
+    hostDir: input.hostDir, trustedUids, content,
+    ...(direct ? { memberPolicyDir: policyDir } : {}),
+  });
+}
+
+export type OpenCodeMemberEnv = Record<string, string> & { OPENCODE_CONFIG_DIR: string };
+export type OpenCodeMemberBootstrap = Bootstrap & { openCodeMemberEnv?: OpenCodeMemberEnv };
+
+export function removeOpenCodeMemberConfig(env?: OpenCodeMemberEnv) {
+  if (!env) return;
+  try { rmSync(env.OPENCODE_CONFIG_DIR, { recursive: true, force: true }); }
+  catch (error) { process.emitWarning(`Could not remove the OpenCode member configuration directory: ${error}`); }
+}
+
+export function removeAbandonedOpenCodePreflights(sessions: string) {
+  for (const session of readdirSync(sessions, { withFileTypes: true })) {
+    if (!session.isDirectory() || !/^[a-f0-9-]{36}$/i.test(session.name)) continue;
+    const parent = join(sessions, session.name);
+    if (existsSync(join(parent, "meta.sealed"))) continue;
+    try {
+      for (const entry of readdirSync(parent, { withFileTypes: true })) {
+        const pid = /^opencode-config-([1-9]\d{0,8})-[A-Za-z0-9]{6}$/.exec(entry.name)?.[1];
+        if (!entry.isDirectory() || !pid) continue;
+        try { process.kill(Number(pid), 0); }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ESRCH" || existsSync(join(parent, "meta.sealed"))) continue;
+          try { rmdirSync(join(parent, entry.name)); rmdirSync(parent); } catch {}
+        }
+      }
+    } catch {}
+  }
+}
+
+export async function prepareOpenCodeMemberIsolation(launch: OpenCodeLaunchCommand, cwd: string, parent: string, source = process.env): Promise<OpenCodeMemberEnv | undefined> {
+  const base = openCodeCheckEnv(source);
+  if (isSudoLaunch(launch.command)) {
+    const verdict = await verifyOpenCodeIsolation({ launch, cwd, env: base, content: openCodeMemberContent(cwd) });
+    if (!verdict.ok) throw new ContentError(`OpenCode 2 member refused: ${verdict.reason}`);
+    return undefined;
+  }
+  const workspace = realpathSync(cwd);
+  const instructions = /^[A-Za-z0-9_./-]+$/.test(workspace)
+    ? ["AGENTS.md", "CLAUDE.md"].map(name => join(workspace, name)).filter(path => lstatSync(path, { throwIfNoEntry: false })?.isFile())
+    : [];
+  const created = mkdirSync(parent, { recursive: true, mode: 0o700 });
+  let env: OpenCodeMemberEnv | undefined;
+  try {
+    const hostDir = mkdtempSync(join(realpathSync(parent), `opencode-config-${process.pid}-`));
+    env = { ...base, ...openCodeIsolationEnv(hostDir),
+      ...(instructions.length ? { OPENCODE_CONFIG_CONTENT: JSON.stringify({ instructions }) } : {}),
+    };
+    chmodSync(hostDir, 0o700);
+    const verdict = await verifyOpenCodeIsolation({ launch, cwd, env, hostDir, directMember: true });
+    if (!verdict.ok) throw new ContentError(`OpenCode 2 member refused: ${verdict.reason}`);
+    return env;
+  } catch (error) {
+    removeOpenCodeMemberConfig(env);
+    if (created) {
+      try { rmdirSync(parent); } catch {}
+    }
+    throw error;
+  }
 }

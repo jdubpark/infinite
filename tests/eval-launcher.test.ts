@@ -338,26 +338,38 @@ test("scrub resets the home to the template", { skip: SKIP }, () => {
   const sb = sandbox();
   try {
     const login = "login" + "-credentials\n";
+    const agyLogin = "agy-oauth-credentials\n";
     writeTree(sb.template, { ".claude/settings.json": '{"owner":"original"}\n' });
-    writeTree(sb.home, { ".claude/.credentials.json": login, ".claude/settings.json": '{"owner":"original"}\n' });
+    writeTree(sb.home, {
+      ".claude/.credentials.json": login,
+      ".claude/settings.json": '{"owner":"original"}\n',
+      ".gemini/antigravity-cli/antigravity-oauth-token": agyLogin,
+    });
     assert.equal(leftovers(sb), 0);
+
+    writeTree(sb.home, { ".gemini/antigravity-cli/settings.json": '{"edited":true}\n' });
+    assert.equal(leftovers(sb), 1);
 
     writeFileSync(join(sb.home, "planted.txt"), "x");
     writeFileSync(join(sb.template, ".claude", "settings.json"), '{"owner":"changed"}\n');
-    assert.equal(leftovers(sb), 2);
+    assert.equal(leftovers(sb), 3);
 
     writeTree(sb.home, {
       ".claude/skills/x/SKILL.md": "skill\n",
       ".claude/projects/p/1.jsonl": "{}\n",
       ".claude/settings.json": '{"owner":"edited"}\n',
+      ".gemini/antigravity-cli/brain/1/log.jsonl": "{}\n",
     });
     const scrubbed = run(sb, ["scrub"]);
     assert.equal(scrubbed.status, 0, scrubbed.stderr.toString("utf8"));
     assert.equal(readFileSync(join(sb.home, ".claude", ".credentials.json"), "utf8"), login);
+    assert.equal(readFileSync(join(sb.home, ".gemini", "antigravity-cli", "antigravity-oauth-token"), "utf8"), agyLogin);
     assert.equal(readFileSync(join(sb.home, ".claude", "settings.json"), "utf8"), '{"owner":"changed"}\n');
     assert.equal(existsSync(join(sb.home, "planted.txt")), false);
     assert.equal(existsSync(join(sb.home, ".claude", "skills")), false);
     assert.equal(existsSync(join(sb.home, ".claude", "projects")), false);
+    assert.equal(existsSync(join(sb.home, ".gemini", "antigravity-cli", "brain")), false);
+    assert.equal(existsSync(join(sb.home, ".gemini", "antigravity-cli", "settings.json")), false);
     assert.equal(leftovers(sb), 0);
   } finally {
     cleanup(sb);

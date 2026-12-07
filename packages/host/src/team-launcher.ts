@@ -40,6 +40,17 @@ import type { StartInProject, Stored, TeamServiceOptions } from "./teams.js";
 import { plannerMemoryForRun } from "./memory/planner-context.js";
 
 export type LimitSwitch = LimitObservation & { at: string; seq: number };
+const stopRefused = (error: unknown) => error instanceof TeamStopRefused ||
+  (error instanceof Error && ["control-busy", "control-lost"].includes((error as WorkerError).code ?? ""));
+
+async function checkReadWorkspace(member: TeamMember, prefix: TeamCommand | undefined, signal: AbortSignal, poolRead: boolean) {
+  try { await assertMemberReadOnly(member.cwd, member.baseCommit, prefix, signal); }
+  catch (error) {
+    if (poolRead && error instanceof TeamError && error.code === "read-only-role-changed-files") return "The scout changed its read-only workspace.";
+    throw error;
+  }
+}
+
 const occupiesSlot = (member: TeamMember) =>
   (!isDeferredWorkerMember(member) && ["queued", "running", "unavailable"].includes(member.status)) ||
   (member.status === "reported" && !member.exitConfirmedAt);
@@ -68,7 +79,7 @@ export type LauncherHost = Pick<TeamKernel, "records" | "manager" | "config" | "
   readonly reviewFeedback: Pick<TeamReviewFeedback, "ensureLegacyPullRequestBranch">;
   readonly entryQueue: Pick<EntryIngestQueue, "add">;
   readonly startInProject: StartInProject;
-  readonly stopBackoff: Pick<StopRefusalBackoff, "clear" | "record">;
+  readonly stopBackoff: Pick<StopRefusalBackoff, "clear" | "record" | "isActive">;
   assertDelivery(stored: Stored): void;
   currentDate(): Date;
   emitWith(stored: Stored, kind: string, keyParts: readonly (string | number)[], ids: { memberId?: string; taskId?: string; revision?: number }, build: () => Record<string, unknown>): void;
@@ -200,24 +211,31 @@ export class TeamLauncher {
     const pool = this.host.readPool, caps = pool.memberCaps(stored, member.memberId);
     if (!caps || !member.startedAt || member.report) return false;
     const deadline = Date.parse(member.startedAt) + (caps.minutes + 2) * 60000;
-    if (this.host.currentDate().getTime() < deadline && (member.readProgress?.turns ?? 0) < caps.turns) return false;
+    const now = this.host.currentDate().getTime();
+    if (now < deadline && (member.readProgress?.turns ?? 0) < caps.turns) return false;
     const match = pool.findMemberStep(stored.run, member.memberId);
     if (!match) return false;
+    if (this.host.stopBackoff.isActive(member.memberId, now)) return true;
     try { if (!await this.host.stopped(member)) return true; }
-    catch { member.status = "unavailable"; this.host.save(stored); return true; }
+    catch (error) {
+      if (stopRefused(error)) {
+        this.host.stopBackoff.record(member.memberId, this.host.currentDate().getTime());
+        stored.run.reason = STOP_REFUSED_REASON;
+      }
+      member.status = "unavailable"; this.host.save(stored); return true;
+    }
+    this.host.stopBackoff.clear(member.memberId);
+    clearStopRefusedReason(stored.run, member);
     this.readMemberJournal(stored, member, true);
     if (member.report) { this.host.save(stored); return true; }
     const { evidence, entryId } = member.readProgress ?? { evidence: [] };
     const reason = "The scout reached its static effort cap.";
     member.stoppedReason = reason;
-    this.host.operation(stored, "result", async signal => {
-      try { await assertMemberReadOnly(member.cwd, member.baseCommit, this.host.prefixFor(stored.run), signal); return true; }
-      catch (error) { if (error instanceof TeamError && error.code === "read-only-role-changed-files") return false; throw error; }
-    }, unchanged => {
-      if (unchanged && entryId && evidence.length) {
+    this.host.operation(stored, "result", signal => checkReadWorkspace(member, this.host.prefixFor(stored.run), signal, true), violation => {
+      if (!violation && entryId && evidence.length) {
         const settled = pool.settleStep(stored, match.request.id, match.step.id, "partial", entryId, match.step.list ? 0 : undefined, { summary: reason, evidence });
         if (!settled.ok) throw new TeamError(409, "invalid-discovery", settled.message);
-      } else pool.failMemberStep(stored, member.memberId, unchanged ? reason : "The scout changed its read-only workspace.");
+      } else pool.failMemberStep(stored, member.memberId, violation ?? reason);
       this.host.event(stored, reason);
     }, member);
     return true;
@@ -243,8 +261,7 @@ export class TeamLauncher {
     let exited;
     try { exited = await this.host.stopped(member); if (!exited) { this.host.save(stored); return; } this.host.stopBackoff.clear(member.memberId); clearStopRefusedReason(run, member); }
     catch (error) {
-      const refused = error instanceof TeamStopRefused || error instanceof Error && ["control-busy", "control-lost"].includes((error as WorkerError).code ?? "");
-      if (refused && !earlierStop) { member.stalledAt = undefined; if (member.stoppedReason?.startsWith("No activity for ")) member.stoppedReason = undefined; this.host.stopBackoff.record(member.memberId, this.host.currentDate().getTime()); }
+      if (stopRefused(error) && !earlierStop) { member.stalledAt = undefined; if (member.stoppedReason?.startsWith("No activity for ")) member.stoppedReason = undefined; this.host.stopBackoff.record(member.memberId, this.host.currentDate().getTime()); }
       member.status = "unavailable"; run.reason = STOP_REFUSED_REASON; this.host.save(stored); return;
     }
     const { page, limit } = this.readMemberJournal(stored, member, true);
@@ -269,7 +286,9 @@ export class TeamLauncher {
     const task = member.role === "implementer" ? run.tasks.find(item => item.id === member.taskId && item.memberId === member.memberId) : undefined;
     const scout = member.role === "scout" ? (run.discovery?.tasks.find(item => item.id === member.taskId && item.memberId === member.memberId) ?? (member.taskId ? this.host.readPool.findScoutTask(stored, member.taskId) : undefined)) : undefined;
     const prefix = this.host.config.teams?.commandPrefix, editing = decision.editing, note = `The previous ${member.role} stalled with no activity for ${minutes} minutes before reporting. Its workspace was preserved. ${editing ? "Its partial edits are present in this working copy and have passed the host's path-scope check. Inspect them before continuing." : "Its working copy was checked unchanged; complete the same assignment."}`;
-    this.host.operation(stored, "result", signal => editing ? assertMemberScope(member.cwd, member.baseCommit, task ? task.paths : run.goal?.allowedPaths, prefix, signal) : assertMemberReadOnly(member.cwd, member.baseCommit, prefix, signal), () => {
+    this.host.operation(stored, "result", async signal => editing ? assertMemberScope(member.cwd, member.baseCommit, task ? task.paths : run.goal?.allowedPaths, prefix, signal)
+      : checkReadWorkspace(member, prefix, signal, Boolean(poolMatch)), violation => {
+      if (violation) { this.host.readPool.failMemberStep(stored, member.memberId, violation); return; }
       if (run.members.some(item => item !== member && item.stalledSourceMemberId === member.memberId)) return;
       const next = this.newMember(run, member.role, member.cwd, member.baseCommit, member.taskId, appendBuiltPrompt(builtPromptForMember(stored, member), note), member.modelProfile);
       if (poolMatch && !this.bindReadReplacement(stored, poolMatch, member, next)) return;
@@ -324,8 +343,10 @@ export class TeamLauncher {
     if (poolMatch) member.cursor = limit.seq - 1;
     const note = editing ? `The previous ${member.role} stopped at a ${name} ${kind}. Its partial edits are present in this working copy and have passed the host's path-scope check. Inspect them before continuing.`
       : `The previous ${member.role} stopped at a ${name} ${kind} before reporting. Its working copy was checked unchanged; complete the same assignment.`;
-    this.host.operation(stored, "result", signal => editing ? assertMemberScope(member.cwd, member.baseCommit, task ? task.paths : run.goal?.allowedPaths, prefix, signal) : assertMemberReadOnly(member.cwd, member.baseCommit, prefix, signal), () => {
+    this.host.operation(stored, "result", async signal => editing ? assertMemberScope(member.cwd, member.baseCommit, task ? task.paths : run.goal?.allowedPaths, prefix, signal)
+      : checkReadWorkspace(member, prefix, signal, Boolean(poolMatch)), violation => {
       if (poolMatch) member.cursor = consumedCursor;
+      if (violation) { this.host.readPool.failMemberStep(stored, member.memberId, violation); return; }
       const configuredProject = this.host.config.projects.find(project => project.id === run.projectId)?.team;
       const carried = retargetForFallback(run, member.role, builtPromptForMember(stored, member), from.id, fallback, member.hostProfiles === true, task?.track) ?? appendBuiltPrompt(teamPromptSpec(run, member.role, task ?? scout, undefined, fallback.provider, fallback, configuredProject, this.host.permissionRecoveryHistory(run), this.host.publishHeadsEnabled()), run.decisions.filter(decision => decision.answer && run.members.some(prior => prior.memberId === decision.memberId && prior.role === member.role && prior.taskId === member.taskId && prior.revision === member.revision)).map(decision => `${decisionAnswerLabel(decision)} answered: ${decision.answer}`));
       const next = this.newMember(run, member.role, member.cwd, member.baseCommit, member.taskId, appendBuiltPrompt(carried, note), fallback);

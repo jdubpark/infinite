@@ -267,7 +267,10 @@ export class TeamStepper {
             continue;
           }
           const { page, limit } = this.host.readMemberJournal(stored, member);
-          if (member.role === "scout" && !member.report && await this.host.stopCappedRead(stored, member)) return;
+          if (member.role === "scout" && !member.report && await this.host.stopCappedRead(stored, member)) {
+            if (stored.pending) return;
+            continue;
+          }
           if (!member.report && limit) {
             await this.host.switchLimitedMember(stored, member, limit);
             if (stored.pending || run.status === "blocked") return;

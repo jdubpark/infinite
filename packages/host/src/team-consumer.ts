@@ -83,12 +83,12 @@ export async function collectIntegrationData(
 ) {
   const { hasTask, needTree, prefix, signal, at } = options;
   if (!commit) return { commit, head };
-  const diff = await teamCommand({ command: "git", args: teamGitArgs(run.workspace, ["diff", "--no-ext-diff", "--no-textconv", "--numstat", "--no-renames", "-z", member.baseCommit, commit, "--"]) }, run.workspace, signal, 30000, prefix).catch(() => undefined);
+  const diff = await teamCommand({ command: "git", args: teamGitArgs(run.workspace, ["diff", "--no-ext-diff", "--no-textconv", "--numstat", "--no-renames", "--ignore-submodules=none", "-z", member.baseCommit, commit, "--"]) }, run.workspace, signal, 30000, prefix).then(result => result.interrupted || result.truncated ? undefined : result, () => undefined);
   const gitRead = (args: string[]) => teamCommand({ command: "git", args: teamGitArgs(run.workspace, args) }, run.workspace, signal, 30000, prefix)
     .then(result => result.exitCode === 0 && !result.interrupted && !result.truncated ? result.stdout : undefined, () => undefined);
-  const nameStatus = await gitRead(["diff", "--no-ext-diff", "--no-textconv", "--name-status", "-M", "-z", run.baseCommit, head, "--"]);
-  const numstat = await gitRead(["diff", "--no-ext-diff", "--no-textconv", "--numstat", "-M", "-z", run.baseCommit, head, "--"]);
-  const taskPaths = hasTask ? await gitRead(["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", member.baseCommit, commit, "--"]) : undefined;
+  const nameStatus = await gitRead(["diff", "--no-ext-diff", "--no-textconv", "--name-status", "-M", "--ignore-submodules=none", "-z", run.baseCommit, head, "--"]);
+  const numstat = await gitRead(["diff", "--no-ext-diff", "--no-textconv", "--numstat", "-M", "--ignore-submodules=none", "-z", run.baseCommit, head, "--"]);
+  const taskPaths = hasTask ? await gitRead(["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", member.baseCommit, commit, "--"]) : undefined;
   const tree = needTree ? await gitRead(["rev-parse", "--verify", `${commit}^{tree}`]) : undefined;
   return {
     commit,
@@ -618,9 +618,9 @@ export class TeamConsumer {
       }));
       const repaired = { revision: member.revision, memberId: member.memberId, round: run.round, base: member.baseCommit, workspace: run.workspace };
       if (commit) this.enrich(stored, async signal => {
-        const result = await teamCommand({ command: "git", args: teamGitArgs(repaired.workspace, ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", repaired.base, commit, "--"]) },
+        const result = await teamCommand({ command: "git", args: teamGitArgs(repaired.workspace, ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", repaired.base, commit, "--"]) },
           repaired.workspace, signal, 30000, this.host.prefixFor(run)).catch(() => undefined);
-        const list = result && result.exitCode === 0 && !result.interrupted ? changedPathList(result.stdout) : undefined;
+        const list = result && result.exitCode === 0 && !result.interrupted && !result.truncated ? changedPathList(result.stdout) : undefined;
         return () => this.host.emitWith(stored, "repair.paths", [repaired.revision, repaired.round], { memberId: repaired.memberId, revision: repaired.revision }, () => ({
           round: repaired.round, commit, ...(list && !list.truncated ? pathField(list.paths) : { pathsOmitted: true }),
         }));

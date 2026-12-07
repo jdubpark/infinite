@@ -873,3 +873,27 @@ test("Claude trust pins lock fd to prevent inode reuse, aborts commit, and leave
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("Codex team launches disable hooks when Codex hooks are off while keeping notify intact (INF-87)", () => {
+  const off = { claude: true, codex: false };
+  const teamLaunch = buildLaunch("codex", { command: "codex", args: ["-a", "on-request"] }, "Implement task", hooks, relay, off, true);
+  const disableIndex = teamLaunch.args.indexOf("--disable");
+  assert.ok(disableIndex >= 0 && teamLaunch.args[disableIndex + 1] === "hooks", teamLaunch.args.join(" "));
+  assert.ok(teamLaunch.args.includes('notify=["node","/opt/infinite/packages/host/dist/hook-relay.js","codex-notify"]'));
+  assert.ok(!teamLaunch.args.includes("--dangerously-bypass-hook-trust"));
+  assert.ok(!teamLaunch.args.some(arg => arg.startsWith("hooks.")));
+  assert.ok(!teamLaunch.args.some(arg => arg.startsWith("tui.notification")));
+  assert.equal(teamLaunch.args.at(-1), "Implement task");
+
+  const profileEnabled = buildLaunch("codex", { command: "codex", args: ["--enable", "hooks", "-c", "features.hooks=true"] }, "Implement task", hooks, relay, off, true);
+  const lastDisable = profileEnabled.args.lastIndexOf("--disable");
+  assert.ok(lastDisable > profileEnabled.args.indexOf("--enable") && profileEnabled.args[lastDisable + 1] === "hooks");
+
+  const ordinaryLaunch = buildLaunch("codex", { command: "codex", args: ["-a", "on-request"] }, "Chat", hooks, relay, off, false);
+  assert.ok(!ordinaryLaunch.args.includes("--disable"), "ordinary Codex sessions keep the user's hook feature setting");
+
+  const teamHooksOn = buildLaunch("codex", { command: "codex", args: [] }, "Implement task", hooks, relay, enabled, true);
+  assert.ok(!teamHooksOn.args.includes("--disable"), "team launch with Codex hooks enabled must keep Infinite's relay hooks active");
+  assert.ok(teamHooksOn.args.includes("--dangerously-bypass-hook-trust"));
+  assert.ok(teamHooksOn.args.some(arg => arg.startsWith("hooks.PermissionRequest=")));
+});

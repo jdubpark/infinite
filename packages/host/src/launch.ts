@@ -448,6 +448,8 @@ export function buildLaunch(
       );
       args.push("-c", `tui.notification_method="osc9"`);
       args.push("-c", `tui.notification_condition="always"`);
+    } else if (team) {
+      args.push("--disable", "hooks");
     }
   }
   if (trustedCwd && provider === "codex") args.push(...codexTrustArgs(trustedCwd));

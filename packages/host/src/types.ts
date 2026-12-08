@@ -313,8 +313,142 @@ export const agentProfileSchema = z.object({
   appServerArgs: z.array(z.string()).optional(),
   workspaceDir: z.string().refine(isAbsolute, "Workspace directory must be absolute").optional(),
   sharedWorkspace: z.boolean().optional(),
+  splitIdentity: z.boolean().optional(),
 });
 export type AgentProfile = z.infer<typeof agentProfileSchema>;
+const SPLIT_IDENTITY_LAUNCHERS = new Set(["sudo", "doas", "su", "pkexec", "run0"]);
+const ENV_LONG_NO_VALUE = new Set(["--ignore-environment", "--null", "--debug", "--list-signal-handling", "--block-signal", "--default-signal", "--ignore-signal"]);
+const ENV_LONG_VALUE = new Set(["--unset", "--chdir", "--argv0"]);
+const ENV_LONG_PREFIX = ["--unset=", "--chdir=", "--argv0=", "--block-signal=", "--default-signal=", "--ignore-signal="];
+function commandBasename(command: string): string {
+  const slash = Math.max(command.lastIndexOf("/"), command.lastIndexOf("\\"));
+  return (slash >= 0 ? command.slice(slash + 1) : command).toLowerCase();
+}
+function parseEnvSplitString(value: string): string[] | undefined {
+  const tokens: string[] = [];
+  let current = "";
+  let inToken = false;
+  let quote: "'" | '"' | undefined;
+  for (let index = 0; index < value.length; index++) {
+    const ch = value[index]!;
+    if (quote === "'") {
+      if (ch === "'") quote = undefined;
+      else current += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') { quote = undefined; continue; }
+      if (ch === "\\") {
+        if (index + 1 >= value.length) return undefined;
+        const next = value[++index]!;
+        if (next === "c") return undefined;
+        current += next === "_" ? " " : next === "t" ? "\t" : next === "n" ? "\n" : next === "r" ? "\r" : next;
+        continue;
+      }
+      if (ch === "$") return undefined;
+      current += ch;
+      continue;
+    }
+    if (ch === " " || ch === "\t") {
+      if (inToken) { tokens.push(current); current = ""; inToken = false; }
+      continue;
+    }
+    if (/\s/.test(ch)) return undefined;
+    if (ch === "#" && !inToken) break;
+    if (ch === "'" || ch === '"') { quote = ch; inToken = true; continue; }
+    if (ch === "$") return undefined;
+    if (ch === "\\") {
+      if (index + 1 >= value.length) return undefined;
+      const next = value[++index]!;
+      if (next === "_") {
+        if (inToken) { tokens.push(current); current = ""; inToken = false; }
+        continue;
+      }
+      if (next === "c") break;
+      current += next;
+      inToken = true;
+      continue;
+    }
+    current += ch;
+    inToken = true;
+  }
+  if (quote !== undefined) return undefined;
+  if (inToken) tokens.push(current);
+  return tokens;
+}
+function isSplitIdentityEnvArgs(args: readonly string[], depth: number): boolean {
+  if (depth > 4) return true;
+  let optionsEnded = false;
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index]!;
+    if (!optionsEnded && arg.startsWith("-")) {
+      if (arg === "--") { optionsEnded = true; continue; }
+      if (arg === "-") continue;
+      if (arg.startsWith("--")) {
+        if (arg === "--split-string" || arg.startsWith("--split-string=")) {
+          const value = arg.startsWith("--split-string=") ? arg.slice("--split-string=".length) : args[++index];
+          if (value === undefined) return true;
+          const parsed = parseEnvSplitString(value);
+          return parsed === undefined ? true : isSplitIdentityEnvArgs([...parsed, ...args.slice(index + 1)], depth + 1);
+        }
+        if (ENV_LONG_NO_VALUE.has(arg) || ENV_LONG_PREFIX.some(prefix => arg.startsWith(prefix))) continue;
+        if (ENV_LONG_VALUE.has(arg)) { index++; continue; }
+        return true;
+      }
+      let handled = false;
+      for (let pos = 1; pos < arg.length; pos++) {
+        const flag = arg[pos]!;
+        if (flag === "i" || flag === "0" || flag === "v") continue;
+        if (flag === "u" || flag === "C" || flag === "a" || flag === "P") {
+          if (pos + 1 >= arg.length) index++;
+          handled = true;
+          break;
+        }
+        if (flag === "S") {
+          const value = pos + 1 < arg.length ? arg.slice(pos + 1) : args[++index];
+          if (value === undefined) return true;
+          const parsed = parseEnvSplitString(value);
+          return parsed === undefined ? true : isSplitIdentityEnvArgs([...parsed, ...args.slice(index + 1)], depth + 1);
+        }
+        return true;
+      }
+      if (handled || arg.length > 1) continue;
+    }
+    if (arg.includes("=")) continue;
+    return isSplitIdentityCommand(arg, args.slice(index + 1), depth + 1);
+  }
+  return false;
+}
+function isSplitIdentityCommand(command: string, args: readonly string[] = [], depth = 0): boolean {
+  const base = commandBasename(command);
+  if (SPLIT_IDENTITY_LAUNCHERS.has(base)) return true;
+  return base === "env" && isSplitIdentityEnvArgs(args, depth);
+}
+export function profileUsesSplitIdentity(
+  profile: Pick<AgentProfile, "command" | "args" | "appServerCommand" | "appServerArgs" | "splitIdentity"> | undefined,
+): boolean {
+  if (!profile) return false;
+  if (profile.splitIdentity === true) return true;
+  if (isSplitIdentityCommand(profile.command, profile.args)) return true;
+  return profile.appServerCommand !== undefined && isSplitIdentityCommand(profile.appServerCommand, profile.appServerArgs);
+}
+export function hostUsesSplitIdentity(
+  config: Pick<Config, "agents" | "teams">,
+  providers?: Iterable<Provider>,
+): boolean {
+  if (config.teams?.splitIdentity === true) return true;
+  const profiles = providers
+    ? [...providers].map(provider => config.agents[provider])
+    : Object.values(config.agents);
+  return profiles.some(profile => profileUsesSplitIdentity(profile));
+}
+export function missingTeamExecutionIdentity(
+  config: Pick<Config, "agents" | "teams">,
+  providers?: Iterable<Provider>,
+  commandPrefix = config.teams?.commandPrefix,
+): boolean {
+  return !commandPrefix && hostUsesSplitIdentity(config, providers);
+}
 export interface Config {
   linear?: { apiKeyFile: string; endpoint?: string; reportName?: string };
   hostLoad?: { minAvailableMemoryGiB: number; maxLoadPerCpu: number };
@@ -324,6 +458,7 @@ export interface Config {
   teams?: {
     workspaceDir: string;
     commandPrefix?: import("./team-types.js").TeamCommand;
+    splitIdentity?: boolean;
     lineup?: import("./team-types.js").TeamLineup;
     trustWorkspaces?: boolean;
     stallMinutes?: number;

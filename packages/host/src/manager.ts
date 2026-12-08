@@ -26,7 +26,7 @@ import { fuseReason, workLaunch } from "./fuse/rules.js";
 import type { FuseGate } from "./fuse/types.js";
 import { haltReason } from "./halt/rules.js";
 import { agentAcceptOption, isCollapsedPermissionPrompt, oneShotRejectOption, permissionEvidenceHash, oneShotPermissionOption } from "./team-permissions.js";
-import { nativeContinuationSchema, teamModelProfileSchema, type NativeContinuation, type TeamAssignment, type TeamModelProfile, type TeamPermissionDecision } from "./team-types.js";
+import { lineupProfiles, nativeContinuationSchema, teamModelProfileSchema, type NativeContinuation, type TeamAssignment, type TeamModelProfile, type TeamPermissionDecision } from "./team-types.js";
 import { hasHostLaunchFields, headlessLaunch, matchesSessionRequestFingerprint, missionCoordinatorLaunch, parseMissionCoordinatorProvider, permissionCoordinatorLaunch, sessionAgentProfile, sessionRequestFingerprint, stripHostLaunchFields, teamModelLaunch, withoutSharedContext } from "./launch.js";
 import { withNativeContinuation } from "./native-continuation.js";
 import { SESSION_PERMISSION_ACTOR_LABEL, isRequesterNotice, sessionPermissionRequestId, type SessionPermissionAnswer } from "./permission-session-requests.js";
@@ -36,7 +36,7 @@ import { TeamError } from "./team-workspace.js";
 import { prepareMemberTrace } from "./member-traces.js";
 import { projectGithubRepository, sessionGithubGrant, sessionGithubScopeFor, type GithubGrantScope, type SessionGithubOrigin } from "./github-grants.js";
 import {
-  isEvalSession, resolveLaunchExecutionIdentity, sessionExecutionIdentity,
+  isEvalSession, missingTeamExecutionIdentity, resolveLaunchExecutionIdentity, sessionExecutionIdentity,
   type Config, type ControlLease, type ExecutionIdentity, type LaptopWorkspace, type Provider,
   type Receipt, type Session, type SessionPurpose, type TeamLaunchScope, type TeamMemberAssignment, type TeamPermissionExpansionExpectation,
   type WorkerRequest, type WorkerState,
@@ -1039,14 +1039,10 @@ export class Manager {
           reason = "Handoff requires a new Claude or Codex PTY session at the project root, a supported prompt up to 12000 characters, and only supported model flags.";
           if (!request.localUi && !request.workspace && !request.resumedFrom && ["claude", "codex"].includes(request.provider) && userRequest !== undefined && userRequest.length <= 12000 && session.cwd === realpathSync(project.path)) {
             reason = "Handoff requires configured checks or authorization to establish them, and a reviewed model lineup.";
-            if (this.config.teams?.lineup && (project.team.checks.length || project.team.establishChecks)) session.handoff = { policy: structuredClone({
-              sourceSessionId: id, projectId: project.id, path: session.cwd, userRequest,
-              lineup: this.config.teams.lineup, project: project.team, linear: project.linear,
-              commandPrefix: this.config.teams.commandPrefix, workspaceDir: this.config.teams.workspaceDir,
-              maxMinutes: project.team.handoffMinutes ?? 60, maxMembers: 16, parallelism: 2,
-              ...(project.team.handoffExtendMinutes ? { extendMinutes: project.team.handoffExtendMinutes } : {}),
-              ...(project.team.handoffMaxTotalMinutes ? { maxTotalMinutes: project.team.handoffMaxTotalMinutes } : {}),
-            }) };
+            if (this.config.teams?.lineup && (project.team.checks.length || project.team.establishChecks)) {
+              if (missingTeamExecutionIdentity(this.config, [request.provider, ...lineupProfiles(this.config.teams.lineup).map(item => item.provider)])) reason = "Configure a team command prefix using the provider's execution identity before enabling handoff.";
+              else session.handoff = { policy: structuredClone({ sourceSessionId: id, projectId: project.id, path: session.cwd, userRequest, lineup: this.config.teams.lineup, project: project.team, linear: project.linear, commandPrefix: this.config.teams.commandPrefix, workspaceDir: this.config.teams.workspaceDir, maxMinutes: project.team.handoffMinutes ?? 60, maxMembers: 16, parallelism: 2, ...(project.team.handoffExtendMinutes ? { extendMinutes: project.team.handoffExtendMinutes } : {}), ...(project.team.handoffMaxTotalMinutes ? { maxTotalMinutes: project.team.handoffMaxTotalMinutes } : {}) }) };
+            }
           }
         }
         session.handoff ??= { reason };

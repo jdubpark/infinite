@@ -9,7 +9,7 @@ import { CheckOutputScanner, unrecognisedTail } from "./team-check-output.js";
 import { DEFAULT_STORAGE_FLOOR, type TeamCommand, type TeamProject } from "./team-types.js";
 import { teamAnchored } from "./group-supervisor.js";
 import { commandScope, STOP_GRACE_MS, TeamError, type CommandResult, type CommandScope } from "./team-workspace.js";
-import type { Config, Project } from "./types.js";
+import { missingTeamExecutionIdentity, type Config, type Project } from "./types.js";
 
 export type { CheckSummary, MainCheckRecord, MainCheckResult, MainCheckView, MainCheckWaiting } from "./main-check-state.js";
 export type { MainCheckPorts } from "./main-check-ports.js";
@@ -330,6 +330,7 @@ export class MainCheckService {
   }
 
   private async retireEntry(projectId: string, entry: Retiring): Promise<"processes" | "cleanup" | undefined> {
+    if (this.identityMissing()) return "processes";
     const directory = join(entry.root, entry.directory);
     const prefix = this.config.teams?.commandPrefix;
     let result: CensusResult;
@@ -401,7 +402,7 @@ export class MainCheckService {
   }
 
   private identityMissing() {
-    return !this.config.teams?.commandPrefix && Object.values(this.config.agents).some(profile => profile !== undefined && /(^|\/)sudo$/.test(profile.command));
+    return missingTeamExecutionIdentity(this.config);
   }
 
   private async gateCensus(project: Project): Promise<{ boot: string; result: CensusResult } | undefined> {

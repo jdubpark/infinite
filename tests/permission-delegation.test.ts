@@ -35,6 +35,10 @@ function makeGroup(id: string, name: string, ids: string[]): ProjectGroup {
   };
 }
 
+function makeImplicitGroup(id: string, name: string): ProjectGroup {
+  return { ...makeGroup(id, name, [id]), kind: "implicit", implicit: true };
+}
+
 class FakeGroups {
   private readonly moves = new Map<string, number>();
   constructor(private groups: ProjectGroup[]) {}
@@ -46,7 +50,9 @@ class FakeGroups {
     for (const id of ids) if (before.get(id) !== this.containing(id)?.id) this.moves.set(id, (this.moves.get(id) ?? 0) + 1);
   }
   ownerMoveMark(projectId: string): string { return `fake-moves:${this.moves.get(projectId) ?? 0}`; }
-  storedHolder(projectId: string): string | undefined { return this.containing(projectId)?.id; }
+  storedHolder(projectId: string): string | undefined {
+    return this.groups.find(value => !value.implicit && value.repos.some(repo => repo.checkouts.some(checkout => checkout.projectId === projectId)))?.id;
+  }
   list(): ProjectGroupList { return { groups: this.groups, suggestions: [] }; }
   containing(projectId: string): { id: string; name: string } | undefined {
     const group = this.groups.find(value => value.repos.some(repo => repo.checkouts.some(checkout => checkout.projectId === projectId)));
@@ -584,11 +590,11 @@ test("with the real group service, coverage ends when the owner removes a projec
   } finally { f.cleanup(); }
 });
 
-test("with the real group service, an id shared by a stored and an implicit workspace is revoked whole and refused for one delegation", () => {
+test("an id shared by a stored and an implicit workspace is revoked whole and refused for one delegation", () => {
   const f = fixture();
   try {
-    const { groups, service } = realGroups(f);
-    groups.update("alpha", { requestId: randomUUID(), revision: 1, repos: ["beta"] });
+    f.groups.set([makeGroup("alpha", "Alpha", ["beta"]), makeImplicitGroup("alpha", "alpha project")]);
+    const service = f.service();
     assert.deepEqual(service.status().map(view => view.workspaceId), ["alpha", "alpha"], "the stored project that holds beta and the implicit project of alpha");
 
     assert.throws(() => service.delegate("alpha", request(), actor), failsWith(409, "permission-workspace-ambiguous"));
@@ -678,26 +684,34 @@ test("with the real group service, the id of a project that left the host still 
   } finally { f.cleanup(); }
 });
 
-test("with the real group service, an owner act by an id also ends the entry of the absent project that carries that id", () => {
+test("an owner act by an id also ends the entry of the absent project that carries that id", () => {
   const f = fixture();
   try {
-    const { config, groups, service } = realGroups(f);
-    const leave = () => config.projects.splice(config.projects.findIndex(project => project.id === "alpha"), 1)[0]!;
+    const storedAlpha = makeGroup("alpha", "Alpha", ["beta"]);
+    const implicitAlpha = makeImplicitGroup("alpha", "alpha project");
+    f.groups.set([storedAlpha, implicitAlpha]);
+    const service = f.service();
+    const leave = () => {
+      const removed = f.config.projects.splice(f.config.projects.findIndex(project => project.id === "alpha"), 1)[0]!;
+      f.groups.set([storedAlpha]);
+      return removed;
+    };
     const notCovered = { covered: false, projectId: "alpha", reason: "not-covered" };
-    groups.update("alpha", { requestId: randomUUID(), revision: 1, repos: ["beta"] });
 
     service.delegateAll({ ...request(), direction: "Wide." }, actor);
     let away = leave();
     assert.equal(service.revoke("alpha", request(), actor).state, "not-delegated");
-    config.projects.push(away);
-    const restarted = new PermissionDelegationService(config, f.key, new ProjectGroupService(config, f.key, undefined, { git: () => undefined }));
+    f.config.projects.push(away);
+    f.groups.set([storedAlpha, implicitAlpha]);
+    const restarted = f.service();
     assert.deepEqual(restarted.coverage("alpha"), notCovered);
     assert.equal(restarted.coverage("beta").covered, false);
 
     service.delegateAll({ ...request(), direction: "Wide." }, actor);
     away = leave();
     assert.equal(service.delegate("alpha", { ...request(), direction: "Narrow." }, actor).view.direction, "Narrow.");
-    config.projects.push(away);
+    f.config.projects.push(away);
+    f.groups.set([storedAlpha, implicitAlpha]);
     assert.deepEqual(service.coverage("alpha"), notCovered);
     const beta = service.coverage("beta");
     assert.equal(beta.covered && beta.coverage.direction, "Narrow.");
@@ -748,27 +762,104 @@ test("after a failed write the stored state is read again, so a published change
   } finally { f.cleanup(); }
 });
 
-test("with the real group service, an owner act on a workspace leaves the absent project of the same id that another workspace holds", () => {
+test("an owner act on a workspace leaves the absent project of the same id that another workspace holds", () => {
   const f = fixture(["alpha", "beta", "gamma"]);
   try {
-    const { config, groups, service } = realGroups(f);
-    groups.update("alpha", { requestId: randomUUID(), revision: 1, repos: ["beta"] });
-    const other = groups.create({ requestId: randomUUID(), name: "Other", repos: ["alpha", "gamma"] }).id;
+    const other = "other";
+    f.groups.set([makeGroup("alpha", "Alpha", ["beta"]), makeGroup(other, "Other", ["alpha", "gamma"])]);
+    const service = f.service();
     service.delegate(other, { ...request(), direction: "Other direction." }, actor);
-    const away = config.projects.splice(config.projects.findIndex(project => project.id === "alpha"), 1)[0]!;
+    const away = f.config.projects.splice(f.config.projects.findIndex(project => project.id === "alpha"), 1)[0]!;
 
     assert.equal(service.delegate("alpha", { ...request(), direction: "Alpha direction." }, actor).view.workspaceId, "alpha");
     assert.equal(service.revoke("alpha", request(), actor).state, "not-delegated");
-    config.projects.push(away);
+    f.config.projects.push(away);
     const returned = service.coverage("alpha");
     assert.equal(returned.covered && returned.workspaceId, other);
     assert.equal(returned.covered && returned.coverage.direction, "Other direction.");
     assert.equal(service.coverage("beta").covered, false);
 
-    config.projects.splice(config.projects.indexOf(away), 1);
+    f.config.projects.splice(f.config.projects.indexOf(away), 1);
     assert.equal(service.revoke(other, request(), actor).state, "not-delegated");
-    config.projects.push(away);
+    f.config.projects.push(away);
     assert.deepEqual(service.coverage("alpha"), { covered: false, projectId: "alpha", reason: "not-covered" });
   } finally { f.cleanup(); }
+});
+
+test("with the real group service, re-keying a namesake group keeps unique workspace ids and preserves remaining coverage", () => {
+  const f = fixture();
+  try {
+    const { config, groups, service } = realGroups(f);
+    const stored = groups.update("alpha", { requestId: randomUUID(), revision: 1, name: "Alpha Space" });
+    const joined = groups.update("alpha", { requestId: randomUUID(), revision: stored.revision, repos: ["alpha", "beta"] });
+    service.delegate("alpha", { ...request(), direction: "Keep narrow." }, actor);
+
+    const rekeyed = groups.update("alpha", { requestId: randomUUID(), revision: joined.revision, repos: ["beta"] });
+    assert.notEqual(rekeyed.id, "alpha");
+    const ids = service.status().map(view => view.workspaceId);
+    assert.equal(new Set(ids).size, ids.length);
+    assert.deepEqual([...ids].sort(), ["alpha", rekeyed.id].sort());
+    assert.deepEqual(service.coverage("alpha"), { covered: false, projectId: "alpha", reason: "not-covered" });
+
+    const betaCoverage = service.coverage("beta");
+    assert.equal(betaCoverage.covered, true);
+    if (betaCoverage.covered) {
+      assert.equal(betaCoverage.workspaceId, rekeyed.id);
+      assert.equal(betaCoverage.coverage.direction, "Keep narrow.");
+    }
+    const alphaDelegated = service.delegate("alpha", { ...request(), direction: "Alpha only." }, actor);
+    assert.equal(alphaDelegated.view.workspaceId, "alpha");
+    assert.equal(alphaDelegated.view.state, "delegated");
+    const renamedAlpha = groups.update("alpha", { requestId: randomUUID(), revision: 1, name: "Alpha Solo" });
+    assert.notEqual(renamedAlpha.id, "alpha");
+    const alphaAfterRename = service.coverage("alpha");
+    assert.equal(alphaAfterRename.covered, true, "renaming an implicit checkout after its namesake id was tombstoned keeps coverage");
+    if (alphaAfterRename.covered) {
+      assert.equal(alphaAfterRename.workspaceId, renamedAlpha.id);
+      assert.equal(alphaAfterRename.coverage.direction, "Alpha only.");
+    }
+
+    const restarted = new PermissionDelegationService(config, f.key, new ProjectGroupService(config, f.key, undefined, { git: () => undefined }));
+    const restartedBeta = restarted.coverage("beta");
+    assert.equal(restartedBeta.covered, true);
+    if (restartedBeta.covered) {
+      assert.equal(restartedBeta.workspaceId, rekeyed.id);
+      assert.equal(restartedBeta.coverage.direction, "Keep narrow.");
+    }
+    const restartedAlpha = restarted.coverage("alpha");
+    assert.equal(restartedAlpha.covered, true);
+    if (restartedAlpha.covered) {
+      assert.equal(restartedAlpha.workspaceId, renamedAlpha.id);
+      assert.equal(restartedAlpha.coverage.direction, "Alpha only.");
+    }
+  } finally { f.cleanup(); }
+
+  const fDirect = fixture();
+  try {
+    const { config, groups, service } = realGroups(fDirect);
+    const direct = groups.update("alpha", { requestId: randomUUID(), revision: 1, repos: ["beta"] });
+    assert.notEqual(direct.id, "alpha");
+    const directIds = service.status().map(view => view.workspaceId);
+    assert.equal(new Set(directIds).size, directIds.length);
+    assert.equal(service.delegate("alpha", request(), actor).view.workspaceId, "alpha");
+    assert.equal(service.coverage("beta").covered, false);
+
+    groups.remove(direct.id, { requestId: randomUUID(), revision: direct.revision });
+    service.delegate("alpha", { ...request(), direction: "Before leaving." }, actor);
+    const away = config.projects.splice(config.projects.findIndex(project => project.id === "alpha"), 1)[0]!;
+    const createdAway = groups.create({ requestId: randomUUID(), name: "Alpha", repos: ["beta"] });
+    assert.equal(createdAway.id, "alpha");
+    service.delegate("alpha", { ...request(), direction: "While away." }, actor);
+    config.projects.push(away);
+    const afterReturnIds = service.status().map(view => view.workspaceId);
+    assert.equal(new Set(afterReturnIds).size, afterReturnIds.length);
+    assert.deepEqual(service.coverage("alpha"), { covered: false, projectId: "alpha", reason: "not-covered" });
+    const betaAfterReturn = service.coverage("beta");
+    assert.equal(betaAfterReturn.covered, true);
+    if (betaAfterReturn.covered) {
+      assert.notEqual(betaAfterReturn.workspaceId, "alpha");
+      assert.equal(betaAfterReturn.coverage.direction, "While away.");
+    }
+  } finally { fDirect.cleanup(); }
 });
 

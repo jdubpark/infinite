@@ -1,6 +1,8 @@
-import { bootId, hostProcesses, type CensusResult, type EarlierProcesses, type ProcessWitness } from "./process-census.js";
+import { bootId, hostProcesses, WITNESS_LIMIT, type CensusResult, type EarlierProcesses, type ProcessWitness } from "./process-census.js";
+import { captureWitnessDescendants, stopHostWitness, witnessStopCommand } from "./host-processes.js";
+import type { TeamCommand } from "./team-types.js";
 import { filesystemEntryExists, teamRunDirectory, type TeamKernel } from "./team-kernel.js";
-import { COMMAND_STOP_UNCONFIRMED_REASON, STOP_GRACE_MS, TeamError } from "./team-workspace.js";
+import { COMMAND_STOP_UNCONFIRMED_REASON, STOP_GRACE_MS, TeamError, teamCommand } from "./team-workspace.js";
 import { CENSUS_TTL_MS, censusCounts, countsKey, directoryLeftover, leftoverCensusEvent, leftoverStatementEvent, type StoredLeftover } from "./team-leftover.js";
 import type { PendingOperation, Stored, TeamServiceOptions } from "./teams.js";
 
@@ -12,7 +14,7 @@ export const ANCHOR_RETRY_MS = 1_000;
 export const ANCHOR_RETRIES = 8;
 
 export type OwnerStatement = { requestId: string; at: string; detail: string };
-export type TakenCensus = { at: string; operation?: { pendingId: string; result: CensusResult }; leftover?: { record: StoredLeftover; result: CensusResult } };
+export type TakenCensus = { at: string; operation?: { pendingId: string; epoch: number; result: CensusResult }; leftover?: { record: StoredLeftover; result: CensusResult } };
 export type FenceHost = Pick<TeamKernel, "records" | "commands" | "config" | "save" | "event" | "enqueue"> & { readonly options: TeamServiceOptions | undefined };
 type OperationCensus = NonNullable<Stored["census"]>;
 type CensusState = OperationCensus["state"];
@@ -53,6 +55,110 @@ function operationCensusEvent(kind: PendingOperation["kind"], census: Omit<Opera
   return `The host cannot tell whether the interrupted ${kind} operation left processes: ${census.detail}.`;
 }
 
+type RestoreFenceHost = Pick<FenceHost, "records" | "options" | "event" | "save">;
+const restoredAttempts = new WeakMap<PendingOperation, { next: number; settleAt: number; remaining: number; kill: boolean }>();
+const censusEpochs = new WeakMap<PendingOperation, number>();
+
+function censusFailure(error: unknown): CensusResult {
+  return { ok: false, problem: error instanceof Error ? error.message : "The census failed." };
+}
+
+function applyOperationCensus(host: RestoreFenceHost, stored: Stored, at: string, counts: ReturnType<typeof censusCounts>, recorder?: { inFlight: number }): CensusState {
+  const { run } = stored, pending = stored.pending!;
+  const previous = stored.census?.pendingId === pending.id ? stored.census : undefined;
+  const incomplete = pending.recording && !recorder && pending.witness?.boot === bootId();
+  const census: Omit<OperationCensus, "at" | "pendingId"> = counts.state !== "ended" ? counts
+    : incomplete ? { state: "unknown", detail: "the host stopped while the operation was starting a command, so its record of the operation's processes may be incomplete" }
+      : recorder && recorder.inFlight > 0 ? { state: "unknown", detail: "a command of the operation is still starting" }
+        : counts;
+  stored.census = { pendingId: pending.id, at, ...census };
+  const changed = previous?.state !== census.state || previous.recorded !== census.recorded || previous.using !== census.using || previous.detail !== census.detail;
+  const reason = stopFenced(stored) && commandStopReasons.has(run.reason ?? "") ? (census.state === "unknown" ? COMMAND_STOP_STATEMENT_REASON : COMMAND_STOP_UNCONFIRMED_REASON) : run.reason;
+  if (changed) host.event(stored, operationCensusEvent(pending.kind, census));
+  if (changed || reason !== run.reason) {
+    run.reason = reason;
+    host.save(stored);
+  }
+  return census.state;
+}
+
+export class RestoredCommandStops {
+  constructor(private readonly now: () => number) {}
+  remember(pending: PendingOperation, waitForAnchor: boolean, kill = true) {
+    const now = this.now(), failedAt = !kill && pending.failure?.at ? Date.parse(pending.failure.at) : Number.NaN;
+    const settleAt = !waitForAnchor ? 0 : Number.isFinite(failedAt) ? Math.min(now + ANCHOR_SETTLE_MS, Math.max(0, failedAt + ANCHOR_SETTLE_MS)) : now + ANCHOR_SETTLE_MS;
+    restoredAttempts.set(pending, { next: 0, settleAt, remaining: kill ? ANCHOR_RETRIES : waitForAnchor ? 1 + ANCHOR_RETRIES : 1, kill });
+  }
+  async settle(stored: Stored, prefix: TeamCommand | undefined, host: RestoreFenceHost): Promise<boolean> {
+    const pending = stored.pending, witness = pending?.witness;
+    if (!pending || !witness) return false;
+    const attempt = restoredAttempts.get(pending);
+    const now = this.now();
+    if (!attempt || now < attempt.next) return false;
+    if (attempt.kill && (process.platform !== "linux" || witness.boot !== bootId() || witness.boot === "unsupported")) {
+      restoredAttempts.delete(pending);
+      return false;
+    }
+    const stopping = now >= attempt.settleAt;
+    if (!attempt.kill && !stopping) {
+      attempt.next = attempt.settleAt;
+      return false;
+    }
+    attempt.next = stopping ? now + ANCHOR_RETRY_MS : Math.min(attempt.settleAt, now + ANCHOR_RETRY_MS);
+    if (stopping) attempt.remaining--;
+    let state: CensusState | undefined;
+    try {
+      state = await this.sample(stored, pending, witness, prefix, host, stopping, attempt.kill);
+      return state !== undefined;
+    } finally {
+      if (attempt.kill ? (state === "ended" || state === "in-use" || attempt.remaining <= 0) : ((state !== undefined && state !== "running") || attempt.remaining <= 0)) {
+        restoredAttempts.delete(pending);
+      }
+    }
+  }
+  private async sample(stored: Stored, pending: PendingOperation, witness: ProcessWitness, prefix: TeamCommand | undefined, host: RestoreFenceHost, stopping: boolean, kill: boolean) {
+    const directory = teamRunDirectory(stored.run.workspace);
+    const processes = host.options?.processes ?? hostProcesses;
+    const current = () => host.records.get(stored.run.id) === stored && stored.pending === pending;
+    if (kill) {
+      let table, captured;
+      try {
+        table = await processes.table();
+        if (!current() || table.boot !== witness.boot) return;
+        captured = await captureWitnessDescendants(witness, table, pid => processes.start(pid), WITNESS_LIMIT);
+      } catch { return; }
+      if (!current()) return;
+      if (captured) host.save(stored);
+      if (!stopping) return;
+      const starts = new Map(table.rows.map(row => [row.pid, row.start]));
+      const targets = witness.processes.filter(({ pid, start }) => pid > 1 && pid !== process.pid && starts.get(pid) === start);
+      if (targets.length) {
+        const input = JSON.stringify({ boot: witness.boot, processes: targets });
+        let sent = await stopHostWitness(input);
+        if (current() && prefix && sent < targets.length) {
+          const result = await teamCommand(witnessStopCommand, directory, undefined, 5000, prefix, input, undefined, 6000).catch(() => undefined);
+          if (result?.exitCode === 0 && !result.interrupted && !result.truncated && /^\d+$/.test(result.stdout.trim())) sent += Number(result.stdout.trim());
+        }
+        if (!current()) return;
+        if (sent) {
+          host.event(stored, `The restarted host sent SIGKILL to ${sent} verified process(es) of the interrupted ${pending.kind} operation.`);
+          host.save(stored);
+        }
+      }
+    }
+    const at = new Date(this.now()).toISOString();
+    let result: CensusResult;
+    if (pending.prefixed && !prefix) result = { ok: false, problem: "prefix-removed" };
+    else {
+      try { result = await processes.census(witness, directory, prefix); }
+      catch (error) { result = censusFailure(error); }
+    }
+    if (!current()) return;
+    censusEpochs.set(pending, (censusEpochs.get(pending) ?? 0) + 1);
+    return applyOperationCensus(host, stored, at, censusCounts(result));
+  }
+}
+
 export class CommandFence {
   private readonly flights = new Map<string, Promise<CensusResult>>();
   constructor(private readonly host: FenceHost, private readonly recorderOf: (stored: Stored, pending: PendingOperation) => { inFlight: number } | undefined) {}
@@ -61,7 +167,7 @@ export class CommandFence {
     const flight = this.flights.get(key);
     if (flight) return flight;
     const taken = Promise.resolve().then(census)
-      .catch((error): CensusResult => ({ ok: false, problem: error instanceof Error ? error.message : "The census failed." }))
+      .catch(censusFailure)
       .finally(() => { this.flights.delete(key); });
     this.flights.set(key, taken);
     return taken;
@@ -72,15 +178,18 @@ export class CommandFence {
     const pending = stored.pending?.witness && (anyOperation || stopFenced(stored)) ? stored.pending : undefined, held = withLeftover ? stored.leftover : undefined;
     const witness = pending?.witness;
     if (!witness && !held && !withDirectory) return undefined;
+    const epoch = pending ? (censusEpochs.get(pending) ?? 0) : 0;
     const at = new Date(this.now()).toISOString();
     const looking = !witness && !held && filesystemEntryExists(teamRunDirectory(stored.run.workspace));
     const probe = looking ? directoryLeftover(at) : undefined, record = held ?? probe;
     const [operation, leftover] = await Promise.all([
-      pending && witness ? this.census(stored, `operation:${pending.id}`, witness) : undefined,
+      pending && witness ? (pending.prefixed && !this.host.config.teams?.commandPrefix
+        ? Promise.resolve<CensusResult>({ ok: false, problem: "prefix-removed" })
+        : this.census(stored, `operation:${pending.id}:${epoch}`, witness)) : undefined,
       record ? this.census(stored, probe ? "directory" : "leftover", record.witness, "all") : undefined,
     ]);
     const found = record && leftover && !(probe && !leftover.ok) ? { record, result: leftover } : undefined;
-    return { at, ...(pending && operation ? { operation: { pendingId: pending.id, result: operation } } : {}), ...(found ? { leftover: found } : {}) };
+    return { at, ...(pending && operation ? { operation: { pendingId: pending.id, epoch, result: operation } } : {}), ...(found ? { leftover: found } : {}) };
   }
   private census(stored: Stored, kind: string, witness: ProcessWitness, earlier?: EarlierProcesses): Promise<CensusResult> {
     const recorded = structuredClone(witness), processes = this.host.options?.processes ?? hostProcesses;
@@ -90,7 +199,12 @@ export class CommandFence {
     const { run } = stored, pending = stored.pending?.witness ? stored.pending : undefined, leftover = withLeftover ? stored.leftover : undefined;
     if ((!pending && !leftover) || this.host.commands.has(run.id)) return undefined;
     const previous = pending && stored.census?.pendingId === pending.id ? stored.census : undefined;
-    if (!force && !leftover && stopFenced(stored) && this.host.config.teams?.commandPrefix && pending?.failure?.at && this.now() - Date.parse(pending.failure.at) < ANCHOR_SETTLE_MS) return previous?.state;
+    const attempt = pending && restoredAttempts.get(pending);
+    if (attempt && this.now() < attempt.settleAt) {
+      if (!force) return previous?.state;
+      if (withLeftover) return undefined;
+    }
+    if (!force && !leftover && stopFenced(stored) && (pending?.prefixed ?? Boolean(this.host.config.teams?.commandPrefix)) && pending?.failure?.at && this.now() - Date.parse(pending.failure.at) < ANCHOR_SETTLE_MS) return previous?.state;
     if (!force && !leftover && previous && this.now() - Date.parse(previous.at) < CENSUS_TTL_MS) return previous.state;
     const taken = await this.take(run.id, true, withLeftover);
     return taken && this.apply(stored, taken);
@@ -105,7 +219,17 @@ export class CommandFence {
       else stored.leftover = leftover.record;
     }
     if (leftover && stored.leftover?.witness !== leftover.record.witness) return undefined;
-    const state = operation ? this.applyOperation(stored, taken.at, censusCounts(operation.result)) : "ended";
+    let state: CensusState = "ended";
+    if (operation && pending) {
+      const previous = stored.census?.pendingId === pending.id ? stored.census : undefined;
+      const superseded = operation.epoch !== (censusEpochs.get(pending) ?? 0) || (previous && Date.parse(previous.at) > Date.parse(taken.at));
+      if (superseded) {
+        if (!previous) return undefined;
+        state = previous.state;
+      } else {
+        state = applyOperationCensus(this.host, stored, taken.at, censusCounts(operation.result), this.recorderOf(stored, pending));
+      }
+    }
     const left = leftover ? this.applyLeftover(stored, taken.at, censusCounts(leftover.result)) : "ended";
     return SEVERITY.indexOf(left) > SEVERITY.indexOf(state) ? left : state;
   }
@@ -124,26 +248,6 @@ export class CommandFence {
     }
     return counts.state;
   }
-  private applyOperation(stored: Stored, at: string, counts: ReturnType<typeof censusCounts>): CensusState {
-    const { run } = stored, pending = stored.pending!;
-    const previous = stored.census?.pendingId === pending.id ? stored.census : undefined;
-    if (previous && Date.parse(previous.at) > Date.parse(at)) return previous.state;
-    const recorder = this.recorderOf(stored, pending);
-    const incomplete = pending.recording && !recorder && pending.witness?.boot === bootId();
-    const census: Omit<OperationCensus, "at" | "pendingId"> = counts.state !== "ended" ? counts
-      : incomplete ? { state: "unknown", detail: "the host stopped while the operation was starting a command, so its record of the operation's processes may be incomplete" }
-        : recorder && recorder.inFlight > 0 ? { state: "unknown", detail: "a command of the operation is still starting" }
-          : counts;
-    stored.census = { pendingId: pending.id, at, ...census };
-    const changed = previous?.state !== census.state || previous.recorded !== census.recorded || previous.using !== census.using || previous.detail !== census.detail;
-    const reason = stopFenced(stored) && commandStopReasons.has(run.reason ?? "") ? (census.state === "unknown" ? COMMAND_STOP_STATEMENT_REASON : COMMAND_STOP_UNCONFIRMED_REASON) : run.reason;
-    if (changed) this.host.event(stored, operationCensusEvent(pending.kind, census));
-    if (changed || reason !== run.reason) {
-      run.reason = reason;
-      this.host.save(stored);
-    }
-    return census.state;
-  }
   state(stored: Stored, requestId: string) {
     const pending = stored.pending, census = stored.census, leftover = stored.leftover;
     if (pending?.witness && census?.pendingId === pending.id && census.state === "unknown") {
@@ -157,7 +261,7 @@ export class CommandFence {
   }
   watch(stored: Stored) {
     if (!stopFenced(stored)) return;
-    const prefixed = Boolean(this.host.config.teams?.commandPrefix);
+    const prefixed = stored.pending?.prefixed ?? Boolean(this.host.config.teams?.commandPrefix);
     const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms).unref());
     const takeSettled = async () => {
       let taken = await this.take(stored.run.id);

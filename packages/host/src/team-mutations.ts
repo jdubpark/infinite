@@ -12,6 +12,7 @@ import type { TeamIntent } from "./team-intent.js";
 import type { TeamSearchRuntime } from "./team-search-runtime.js";
 import { capacityCeiling } from "./team-planning.js";
 import { recommendationOutcome } from "./question-recommendation.js";
+import { assertTeamExecutionIdentity } from "./team-creator.js";
 import type { Action, Mutation, Stored } from "./teams.js";
 
 export const heldWaiting = (stored: Stored) => heldStage(stored) !== undefined;
@@ -43,6 +44,7 @@ export class TeamMutations {
     return this.host.fence.recent(id, censusReuseMs).then(taken => this.host.enqueue(id, async () => {
       const stored = this.host.record(id);
       if (this.host.replay(stored, "steer", body)) return this.host.view(stored);
+      assertTeamExecutionIdentity(this.host.config, stored.run);
       if (stored.deliveryAttempt || stored.run.deliveryReceipt) throw new TeamError(409, "delivery-reconciliation-required", "Inspect the recorded pull request before starting another run; steering cannot replay a started delivery.");
       this.host.fence.check(stored, taken);
       const pending = stopFenceLifted(stored) ? undefined : stored.pending;
@@ -94,6 +96,7 @@ export class TeamMutations {
           member.baseCommit !== stored.checkHead || stored.pending || this.host.commands.has(id) || stored.deliveryAttempt || run.deliveryReceipt ||
           deliveredAtRevision(run) || run.stopReason || (run.permissionDecisions ?? []).some(decision => decision.targetSessionId === body.sessionId &&
             ["pending", "reviewing", "approved", "answering", "uncertain"].includes(decision.status))) throw unavailable();
+      assertTeamExecutionIdentity(this.host.config, run, member.provider);
       this.host.assertBudget(run, true);
       const revision = run.revision, sessionId = member.sessionId, baseCommit = member.baseCommit;
       const retired = await this.host.manager.retireTeamRuntime(sessionId, body.requestId, assignment(member), body.identity);
@@ -151,6 +154,7 @@ export class TeamMutations {
       if (!decision) throw new TeamError(404, "decision-not-found", "This decision is no longer current.");
       if (stored.receipts[body.requestId]) { this.host.mutation(stored, `answer:${decisionId}`, body); return this.host.view(stored); }
       if (decision.answer) throw new TeamError(409, "decision-answered", "This decision already has an answer.");
+      assertTeamExecutionIdentity(this.host.config, run);
       const held = heldWaiting(stored), mark = stored.ownerHalt;
       if (!held && (stored.halt || run.status === "paused")) throw new TeamError(409, "team-paused", "Resume the team before answering its decision.");
       if (!this.host.mutation(stored, `answer:${decisionId}`, body)) return this.host.view(stored);

@@ -6,12 +6,12 @@ import { pruneMemberPromptSections } from "./team-prompts.js";
 import { TEAM_ROLE_VALUES } from "./team-role.js";
 import type { EntryIngestQueue } from "./team-entry-ingest.js";
 import type { TeamSaveTracker } from "./team-activity.js";
-import { LEGACY_READ_ONLY_ROLE_CHANGED_FILES_REASON, TeamError } from "./team-workspace.js";
-import { stopFenced } from "./team-command-fence.js";
+import { COMMAND_STOP_UNCONFIRMED_REASON, LEGACY_READ_ONLY_ROLE_CHANGED_FILES_REASON, TeamError } from "./team-workspace.js";
+import { processesCleared, RestoredCommandStops, stopFenced } from "./team-command-fence.js";
 import { censusCounts } from "./team-leftover.js";
-import { bootId, hostProcesses } from "./process-census.js";
+import { bootId, hostProcesses, type CensusResult } from "./process-census.js";
 import { TeamReadPool } from "./team-read-pool.js";
-import { activeTeamRun, automaticRecoveryLimit, commitId, deliveredAtRevision, livePermissionRecoveryStatuses, terminalPermissionCoordinator, timestamp, type TeamKernel } from "./team-kernel.js";
+import { activeTeamRun, automaticRecoveryLimit, commitId, deliveredAtRevision, livePermissionRecoveryStatuses, teamRunDirectory, terminalPermissionCoordinator, timestamp, type TeamKernel } from "./team-kernel.js";
 import type { TeamDiagnostics } from "./team-diagnostics.js";
 import { automaticOperationRecoveryCodes, interruptedOperationReason, recoverableOperationFailure, recoverableUnattributedResult } from "./team-recovery.js";
 import { agentQuestionReason, invalidNoChangeReason } from "./team-consumer.js";
@@ -142,6 +142,7 @@ function isValidPending(value: unknown): boolean {
     && typeof value.id === "string" && value.id.length > 0
     && typeof value.kind === "string" && Object.hasOwn(pendingKinds, value.kind)
     && isValidRevision(value.revision)
+    && (value.prefixed === undefined || typeof value.prefixed === "boolean")
     && (value.readClone === undefined || (value.kind === "member" && isRecord(value.readClone) &&
       typeof value.readClone.memberId === "string" && /^[0-9a-f-]{36}$/i.test(value.readClone.memberId) && typeof value.readClone.taskId === "string"))
     && (value.source === undefined || (isRecord(value.source) && typeof value.source.memberId === "string"))
@@ -206,14 +207,62 @@ function parseStoredTeam(expectedId: string): (raw: unknown) => Stored {
 }
 
 export class TeamRestore {
+  private readonly stops = new RestoredCommandStops(() => this.host.options?.now?.() ?? Date.now());
+  private readonly restoredReads = new WeakSet<PendingOperation>();
   constructor(private readonly host: RestoreHost) {}
+  private dispositionObsoletePermissionResult(stored: Stored) {
+    stored.pending = undefined;
+    stored.halt = undefined;
+    stored.run.status = "planning"; stored.run.reason = undefined; stored.run.blockCode = undefined;
+    delete stored.census;
+    this.host.event(stored, "A retained permission-review result was dispositioned because its one-shot decision is already terminal. Its report and unavailable session record remain in history; no permission answer or report was replayed.");
+    this.host.save(stored);
+  }
   async resumeReadWorkspace(stored: Stored, prefix: TeamCommand | undefined) {
-    const pending = stored.pending, recovery = pending && readWorkspaceRecovery(stored, pending);
+    if (stored.pending?.witness && this.restoredReads.has(stored.pending) && !readWorkspaceRecovery(stored, stored.pending)) {
+      this.restoredReads.delete(stored.pending);
+      this.stops.remember(stored.pending, stored.pending.prefixed ?? true);
+    }
+    const settledThisTick = await this.stops.settle(stored, prefix, this.host);
+    const pending = stored.pending;
+    if (pending && obsoletePermissionResult(stored, pending)) {
+      if (!pending.witness || processesCleared(stored)) {
+        this.dispositionObsoletePermissionResult(stored);
+        return;
+      }
+      if (settledThisTick) return;
+      let census: CensusResult;
+      if (pending.prefixed && !prefix) census = { ok: false, problem: "prefix-removed" };
+      else {
+        try { census = await (this.host.options?.processes ?? hostProcesses).census(pending.witness, teamRunDirectory(stored.run.workspace), prefix); }
+        catch (error) { this.host.diag.warnUnexpected("obsolete-permission-census", error); return; }
+      }
+      if (stored.pending !== pending || !obsoletePermissionResult(stored, pending)) return;
+      const found = censusCounts(census);
+      const counts = found.state === "ended" && (pending.prefixed ?? Boolean(prefix)) && pending.recording && pending.witness.boot === bootId()
+        ? { state: "unknown" as const, detail: "The host restarted while starting a wrapped command, before all its processes were recorded." } : found;
+      if (counts.state !== "ended" && !(counts.state === "unknown" && pending.processesEnded)) {
+        if (stored.census?.pendingId !== pending.id || stored.census.state !== counts.state) {
+          stored.census = { pendingId: pending.id, at: timestamp(), ...counts };
+          this.host.event(stored, "The host is waiting for the interrupted permission-review workspace operation to end.");
+          this.host.save(stored);
+        }
+        return;
+      }
+      this.dispositionObsoletePermissionResult(stored);
+      return;
+    }
+    const recovery = pending && readWorkspaceRecovery(stored, pending);
     if (!pending || !recovery) return;
-    const census = await (this.host.options?.processes ?? hostProcesses).census(recovery.witness, recovery.directory, prefix);
+    let census: CensusResult;
+    if (pending.prefixed && !prefix) census = { ok: false, problem: "prefix-removed" };
+    else {
+      try { census = await (this.host.options?.processes ?? hostProcesses).census(recovery.witness, recovery.directory, prefix); }
+      catch (error) { this.host.diag.warnUnexpected("read-workspace-census", error); return; }
+    }
     if (stored.pending !== pending || !readWorkspaceRecovery(stored, pending)) return;
     const found = censusCounts(census);
-    const counts = found.state === "ended" && prefix && pending.recording && recovery.witness.boot === bootId()
+    const counts = found.state === "ended" && (pending.prefixed ?? Boolean(prefix)) && pending.recording && recovery.witness.boot === bootId()
       ? { state: "unknown" as const, detail: "The host restarted while starting a wrapped command, before all its processes were recorded." } : found;
     if (counts.state !== "ended" && !(counts.state === "unknown" && pending.processesEnded)) {
       if (stored.census?.pendingId !== pending.id || stored.census.state !== counts.state) {
@@ -274,7 +323,8 @@ export class TeamRestore {
       }
       if (stored.pending) {
         stored.run.checks = stored.run.checks.map(check => check.status === "running" ? { ...check, status: "interrupted", finishedAt: timestamp() } : check);
-        const pending = stored.pending, run = stored.run;
+        const pending = stored.pending, run = stored.run, interruptedInFlight = !pending.failure;
+        const resumingRead = Boolean(readWorkspaceRecovery(stored, pending));
         const recoverableMarker = validVerificationRecovery(stored);
         const legacyGuardFailure = run.reason === LEGACY_READ_ONLY_ROLE_CHANGED_FILES_REASON;
         const legacyCompletedCheck = run.status === "blocked" && legacyGuardFailure && pending.kind === "check" &&
@@ -289,15 +339,18 @@ export class TeamRestore {
         } else if (stopFenced(stored)) {
           run.status = "blocked";
           stored.halt = "block";
+          run.reason ??= COMMAND_STOP_UNCONFIRMED_REASON;
           this.host.event(stored, "The host restarted while a configured command it had stopped may still run. The run keeps its reason and its record of that operation's processes.");
-        } else if (readWorkspaceRecovery(stored, pending)) {
+        } else if (resumingRead) {
           this.host.event(stored, "The host will check for remaining processes before resuming the read-only workspace operation.");
         } else if (obsoletePermissionResult(stored, pending)) {
-          stored.pending = undefined;
-          stored.halt = undefined;
-          run.status = "planning"; run.reason = undefined; run.blockCode = undefined;
-          this.host.event(stored, "A retained permission-review result was dispositioned because its one-shot decision is already terminal. Its report and unavailable session record remain in history; no permission answer or report was replayed.");
-          this.host.save(stored);
+          if (!pending.witness || processesCleared(stored)) {
+            this.dispositionObsoletePermissionResult(stored);
+          } else {
+            stored.halt = undefined;
+            run.status = "planning"; run.reason = undefined; run.blockCode = undefined;
+            this.host.event(stored, "The host will check for remaining processes before dispositioning the terminal permission-review result.");
+          }
         } else if (recoverableOperationFailure(stored, pending) || recoverableUnattributedResult(stored, pending)) {
           const sourceMember = recoverableOperationFailure(stored, pending);
           if (!pending.failure) pending.failure = {
@@ -337,6 +390,14 @@ export class TeamRestore {
           stored.run.blockCode = undefined;
           delete stored.verificationRecovery;
           this.host.event(stored, stored.run.reason);
+        }
+        if (stored.pending === pending && pending.witness) {
+          if (interruptedInFlight) {
+            if (resumingRead) this.restoredReads.add(pending);
+            else this.stops.remember(pending, ["paused", "blocked", "cancelled"].includes(run.status) && (pending.prefixed ?? true));
+          } else if (stopFenced(stored) && !processesCleared(stored)) {
+            this.stops.remember(pending, pending.prefixed ?? true, false);
+          }
         }
         this.host.save(stored); this.host.trackBlocked(stored);
       }

@@ -4201,7 +4201,7 @@ For a command that did not pass, the record keeps the failure lines that the out
 
 One main check runs at a time on the whole host. The host looks for work when the mirror reports a head and every 30 seconds. It checks only the newest head: a head that main has already left is never started. Before a check starts, the host asks the gates below in this order, and the owner's read shows the first one that holds as `waiting`:
 
-- `execution-identity`: a provider profile runs through sudo and the host has no `teams.commandPrefix`. Team creation is refused in the same configuration.
+- `execution-identity`: `teams.splitIdentity` is true or a configured provider profile uses a separate Unix identity (`splitIdentity: true` or a `sudo`, `doas`, `su`, `pkexec`, or `run0` launcher), and the host has no `teams.commandPrefix`. Team start, handoff, resume, continue, steer, answer, restart stepping, and repository enrollment are refused in the same configuration.
 - `census-unavailable`: the host cannot list the processes of a run under this command prefix.
 - `halt`: a halt covers the project or the host.
 - `host-load`: the host holds new launches while it is under load.
@@ -4313,7 +4313,7 @@ commands execute as the provider's unprivileged identity. For example, a
 root-owned, constrained launcher can run commands under that account. The prefix
 is an executable/argument array like the other commands. Do not run
 agent-controlled repository scripts or Git filters as the privileged API
-account. A sudo provider profile without a command prefix is refused.
+account. Set `splitIdentity: true` on any custom agent profile (`agents.<provider>.splitIdentity`) whose launcher switches to another Unix account without calling `sudo`, `doas`, `su`, `pkexec`, or `run0` directly (including through `env`), or set `teams.splitIdentity: true` to require `teams.commandPrefix` for every team on the host. Without one of those flags, the host treats an opaque wrapper executable as running under the API account. Setting `splitIdentity: false` does not disable detection for `sudo`, `doas`, `su`, `pkexec`, or `run0`. When split-identity execution is active without `teams.commandPrefix`, the host refuses team creation, handoffs, resumes, continuations, steering, decision answers, bundle pulls, restarted run stepping, repository enrollment, and main checks with `team-execution-identity-required` (or `execution-identity` on main checks), and defers background head publication, retention cleanup, restored objective checks, and main-check retirement until `teams.commandPrefix` is configured. A prepared run blocked on restart solely for `team-execution-identity-required` can be resumed once `teams.commandPrefix` is restored.
 
 A constrained launcher must allow what the host runs through the prefix:
 Git clones, checkouts and integration inside each run directory under the team

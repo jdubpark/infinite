@@ -25,6 +25,7 @@ import type { TeamReplay } from "./team-replay.js";
 import type { TeamVerdicts } from "./team-verdicts.js";
 import { READ_POOL_LIMITS, readStepToScout, type TeamReadPool } from "./team-read-pool.js";
 import type { TeamSearchRuntime } from "./team-search-runtime.js";
+import { assertTeamExecutionIdentity, missingRunExecutionIdentity } from "./team-creator.js";
 import { memberStateReasons, type Stored } from "./teams.js";
 
 export type StepperHost = Pick<TeamKernel, "records" | "manager" | "config" | "closed" | "save" | "event" | "assertRunPath" | "assertBudget" | "block"> & {
@@ -156,7 +157,7 @@ export class TeamStepper {
     const run = stored.run;
     await this.host.retire(stored);
     if (!this.host.records.has(run.id)) return;
-    this.host.startPublication(stored);
+    if (!missingRunExecutionIdentity(this.host.config, run)) this.host.startPublication(stored);
     try {
       const tracking = this.host.linear?.updateTeam(run, run.linearTracking === true) ?? run.linear;
       if (JSON.stringify(run.linear) !== JSON.stringify(tracking)) { run.linear = tracking; this.host.save(stored); }
@@ -173,7 +174,10 @@ export class TeamStepper {
         }
         this.host.save(stored);
       }
-      if (!stored.halt && !["paused", "cancelled", "blocked", "ready-for-review", "merged", "no-change"].includes(run.status)) this.host.assertBudget(run);
+      if (!stored.halt && !["paused", "cancelled", "blocked", "ready-for-review", "merged", "no-change"].includes(run.status)) {
+        assertTeamExecutionIdentity(this.host.config, run);
+        this.host.assertBudget(run);
+      }
       if (stored.halt) {
         let all = true;
         const drainRevision = stored.halt === "block" && run.recovery?.status === "stopping" ? run.recovery.source.revision
@@ -456,6 +460,7 @@ export class TeamStepper {
       }
       if (run.review.verdict === "approved") {
         if (this.host.verdicts.reviewed(stored)) return;
+        assertTeamExecutionIdentity(this.host.config, run);
         await assertMemberReadOnly(run.workspace, run.headCommit!, this.host.config.teams?.commandPrefix, undefined, "integration");
         this.host.assertBudget(run);
         if (run.delivery) {

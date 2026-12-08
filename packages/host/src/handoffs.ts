@@ -166,7 +166,7 @@ export class HandoffService {
       await this.assertProjectAlone?.(record.sessionId, record.projectId);
       if (this.teams.activeForProject(record.projectId)) throw new Error("Another team is active in this project.");
       if (realpathSync(record.policy.path) !== record.policy.path) throw new Error("The source repository path changed.");
-      this.teams.assertHandoffPolicy(record.policy);
+      this.teams.assertHandoffPolicy(record.policy, source.provider);
       const objective = handoffObjective(record.policy, record.request);
       await cleanTeamCheckpoint(record.policy.path, record.request.checkpointHead, record.policy.commandPrefix);
       if (!this.running) return;

@@ -1,3 +1,4 @@
+import { missingTeamExecutionIdentity, type Config, type Provider } from "./types.js";
 import type { ConnectorSource } from "./mcp-types.js";
 import { withoutMainCheck, type HandoffPolicy, type TeamHandoffContext } from "./handoff-types.js";
 import { existsSync, realpathSync } from "node:fs";
@@ -37,6 +38,39 @@ export type CreatorHost = Pick<TeamKernel, "records" | "config" | "closed" | "sa
   noteLeftover(stored: Stored, result: CommandResult): Promise<void>;
 };
 
+export const teamExecutionIdentityRequiredReason = "Configure a team command prefix using the provider's execution identity before running this team.";
+
+export function teamRunProviders(
+  run: Pick<TeamRun, "provider" | "lineup" | "members">,
+  extraProvider?: Provider,
+): Provider[] {
+  const providers = new Set<Provider>([run.provider]);
+  if (run.lineup) {
+    for (const profile of lineupProfiles(run.lineup)) providers.add(profile.provider);
+  }
+  for (const member of run.members) if (member.provider) providers.add(member.provider);
+  if (extraProvider) providers.add(extraProvider);
+  return [...providers];
+}
+
+export function missingRunExecutionIdentity(
+  config: Pick<Config, "agents" | "teams">,
+  run: Pick<TeamRun, "provider" | "lineup" | "members" | "replay">,
+  extraProvider?: Provider,
+): boolean {
+  if (run.replay) return false;
+  return missingTeamExecutionIdentity(config, teamRunProviders(run, extraProvider));
+}
+
+export function assertTeamExecutionIdentity(
+  config: Pick<Config, "agents" | "teams">,
+  run: Pick<TeamRun, "provider" | "lineup" | "members" | "replay">,
+  extraProvider?: Provider,
+): void {
+  if (missingRunExecutionIdentity(config, run, extraProvider))
+    throw new TeamError(409, "team-execution-identity-required", teamExecutionIdentityRequiredReason);
+}
+
 export class TeamCreator {
   constructor(private readonly host: CreatorHost) {}
   create(request: CreateTeam): Promise<TeamView> {
@@ -51,15 +85,19 @@ export class TeamCreator {
     const project = this.host.config.projects.find(item => item.id === parsed.projectId);
     return this.createRun(parsed, { missionId, ...(options.requestSource ? { requestSource: structuredClone(options.requestSource) } : {}), ...(options.baseRunId ? { baseRunId: options.baseRunId } : {}), parallelismCeiling: options.parallelismCeiling ?? 4, lineup: teamLineupSchema.parse(lineup) }, options.linearTracking ?? Boolean(project?.linear));
   }
-  assertHandoffPolicy(policy: HandoffPolicy) {
+  assertHandoffPolicy(policy: HandoffPolicy, sourceProvider?: Provider) {
     const project = this.host.config.projects.find(item => item.id === policy.projectId);
     if (!project || JSON.stringify(withoutMainCheck(project.team)) !== JSON.stringify(withoutMainCheck(policy.project)) || JSON.stringify(project.linear) !== JSON.stringify(policy.linear) || realpathSync(project.path) !== policy.path || this.host.config.teams?.workspaceDir !== policy.workspaceDir || JSON.stringify(this.host.config.teams?.commandPrefix) !== JSON.stringify(policy.commandPrefix))
       throw new TeamError(409, "handoff-policy-changed", "Project authority changed after the source session started; inspect the checkpoint before creating a new team.");
-    for (const selection of lineupProfiles(policy.lineup)) {
+    const selections = lineupProfiles(policy.lineup);
+    for (const selection of selections) {
       const profile = this.host.config.agents[selection.provider];
-      if (!profile || (/(^|\/)sudo$/.test(profile.command) && !policy.commandPrefix)) throw new TeamError(409, "handoff-provider-unavailable", "A snapshotted provider execution profile is unavailable.");
+      if (!profile) throw new TeamError(409, "handoff-provider-unavailable", "A snapshotted provider execution profile is unavailable.");
       teamModelLaunch(profile, selection);
     }
+    const providers = [...selections.map(selection => selection.provider), ...(sourceProvider ? [sourceProvider] : [])];
+    if (missingTeamExecutionIdentity(this.host.config, providers, policy.commandPrefix))
+      throw new TeamError(409, "team-execution-identity-required", "Configure a team command prefix using the provider's execution identity before starting this team.");
   }
   createForHandoff(request: CreateTeam, handoff: TeamHandoffContext, policy: HandoffPolicy): Promise<TeamView> {
     const parsed = createTeamSchema.parse(request);
@@ -98,9 +136,9 @@ export class TeamCreator {
         for (const provider of providers) {
           const profile = this.host.config.agents[provider];
           if (!profile || (provider === "demo" && !this.host.config.enableDemo)) throw new TeamError(409, "provider-not-configured", "Every selected team provider must be configured and available on this host.");
-          if (/(^|\/)sudo$/.test(profile.command) && !this.host.config.teams.commandPrefix)
-            throw new TeamError(409, "team-execution-identity-required", "Configure a team command prefix using the provider's execution identity before starting this team.");
         }
+        if (missingTeamExecutionIdentity(this.host.config, providers))
+          throw new TeamError(409, "team-execution-identity-required", "Configure a team command prefix using the provider's execution identity before starting this team.");
         for (const selection of profiles) {
           try { teamModelLaunch(this.host.config.agents[selection.provider]!, selection); }
           catch { throw new TeamError(409, "team-model-profile-conflict", "Move model, effort, and fallback-model arguments from provider profiles into the team lineup before starting this team."); }

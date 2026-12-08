@@ -10,6 +10,7 @@ import { heldWaiting } from "./team-mutations.js";
 import { completedChecks } from "./team-operations.js";
 import type { TeamIntent } from "./team-intent.js";
 import type { TeamSearchRuntime } from "./team-search-runtime.js";
+import { missingRunExecutionIdentity, teamExecutionIdentityRequiredReason } from "./team-creator.js";
 import type { Action, Stored } from "./teams.js";
 
 export const receiptDigest = <T extends object>(value: T & { source?: SteeringSource | string; by?: string }) => {
@@ -28,7 +29,7 @@ export function validVerificationRecovery(stored: Stored) {
     (verificationRecovery.failure === "legacy-completed-check" || verificationRecovery.failure === "setup-changed-files" || verificationRecovery.failure === "verification-changed-files"));
 }
 
-export type LifecycleHost = Pick<TeamKernel, "records" | "commands" | "save" | "event" | "record" | "enqueue"> & {
+export type LifecycleHost = Pick<TeamKernel, "records" | "commands" | "config" | "save" | "event" | "record" | "enqueue"> & {
   readonly fence: Pick<CommandFence, "apply" | "busy" | "check" | "forHalt" | "lift" | "recent" | "refusal" | "state" | "take">;
   readonly linear: Pick<LinearService, "getTeam"> | undefined;
   readonly intentChecks: Pick<TeamIntent, "release">;
@@ -57,13 +58,19 @@ export class TeamLifecycle {
   cancel(id: string, input: Action, source?: ConnectorSource) { return this.action(id, "cancel", { ...teamActionSchema.parse(input), ...(source ? { source } : {}) }); }
   processesEnded(id: string, input: TeamProcessesEnded) {
     const body = teamProcessesEndedSchema.parse(input), fingerprint = receiptDigest({ operation: "processes-ended", ...body });
-    const replayed = this.host.records.get(id)?.receipts[body.requestId] === fingerprint;
+    const existing = this.host.records.get(id), priorBefore = existing?.receipts[body.requestId];
+    if (priorBefore && priorBefore !== fingerprint) return Promise.reject(new TeamError(409, "request-conflict", "This request ID belongs to a different team action."));
+    if (!priorBefore && existing && missingRunExecutionIdentity(this.host.config, existing.run))
+      return Promise.reject(new TeamError(409, "team-execution-identity-required", teamExecutionIdentityRequiredReason));
+    const replayed = priorBefore === fingerprint;
     return (replayed ? Promise.resolve(undefined) : this.host.fence.take(id, true, true)).then(taken => this.host.enqueue(id, async () => {
       const stored = this.host.record(id), pending = stored.pending, prior = stored.receipts[body.requestId];
       if (prior) {
         if (prior !== fingerprint) throw new TeamError(409, "request-conflict", "This request ID belongs to a different team action.");
         return this.host.view(stored);
       }
+      if (missingRunExecutionIdentity(this.host.config, stored.run))
+        throw new TeamError(409, "team-execution-identity-required", teamExecutionIdentityRequiredReason);
       if (!pending?.witness && !stored.leftover) throw new TeamError(409, "team-no-process-record", "This run holds no record of an operation's processes, or of processes an earlier command left behind, for the owner to state as ended.");
       const state = taken && this.host.fence.apply(stored, taken);
       if (state === undefined) throw new TeamError(409, "team-operation-running", "The run's operation is running, or changed during the host's census. Retry the statement after it settles.");
@@ -117,6 +124,8 @@ export class TeamLifecycle {
   }
   resumeRefusal(stored: Stored, verificationRecovery: Stored["verificationRecovery"]): TeamError | undefined {
     const run = stored.run;
+    if (missingRunExecutionIdentity(this.host.config, run))
+      return new TeamError(409, "team-execution-identity-required", teamExecutionIdentityRequiredReason);
     if (heldWaiting(stored)) {
       if (run.workspaceRemovedAt) return new TeamError(409, "team-workspace-removed", "This run's workspaces were removed under the retention policy; start a new run.");
       if (stored.pending || !stored.prepared)

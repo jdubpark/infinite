@@ -36,6 +36,7 @@ import { automaticMergeReviewReason } from "./delivery-review.js";
 import type { TeamVerdicts } from "./team-verdicts.js";
 import { READ_POOL_LIMITS, type TeamReadPool } from "./team-read-pool.js";
 import type { TeamSearchRuntime } from "./team-search-runtime.js";
+import { assertTeamExecutionIdentity } from "./team-creator.js";
 import type { StartInProject, Stored, TeamServiceOptions } from "./teams.js";
 import { plannerMemoryForRun } from "./memory/planner-context.js";
 
@@ -231,6 +232,7 @@ export class TeamLauncher {
     const { evidence, entryId } = member.readProgress ?? { evidence: [] };
     const reason = "The scout reached its static effort cap.";
     member.stoppedReason = reason;
+    assertTeamExecutionIdentity(this.host.config, stored.run, member.provider);
     this.host.operation(stored, "result", signal => checkReadWorkspace(member, this.host.prefixFor(stored.run), signal, true), violation => {
       if (!violation && entryId && evidence.length) {
         const settled = pool.settleStep(stored, match.request.id, match.step.id, "partial", entryId, match.step.list ? 0 : undefined, { summary: reason, evidence });
@@ -286,6 +288,7 @@ export class TeamLauncher {
     const task = member.role === "implementer" ? run.tasks.find(item => item.id === member.taskId && item.memberId === member.memberId) : undefined;
     const scout = member.role === "scout" ? (run.discovery?.tasks.find(item => item.id === member.taskId && item.memberId === member.memberId) ?? (member.taskId ? this.host.readPool.findScoutTask(stored, member.taskId) : undefined)) : undefined;
     const prefix = this.host.config.teams?.commandPrefix, editing = decision.editing, note = `The previous ${member.role} stalled with no activity for ${minutes} minutes before reporting. Its workspace was preserved. ${editing ? "Its partial edits are present in this working copy and have passed the host's path-scope check. Inspect them before continuing." : "Its working copy was checked unchanged; complete the same assignment."}`;
+    assertTeamExecutionIdentity(this.host.config, run, member.provider);
     this.host.operation(stored, "result", async signal => editing ? assertMemberScope(member.cwd, member.baseCommit, task ? task.paths : run.goal?.allowedPaths, prefix, signal)
       : checkReadWorkspace(member, prefix, signal, Boolean(poolMatch)), violation => {
       if (violation) { this.host.readPool.failMemberStep(stored, member.memberId, violation); return; }
@@ -343,6 +346,7 @@ export class TeamLauncher {
     if (poolMatch) member.cursor = limit.seq - 1;
     const note = editing ? `The previous ${member.role} stopped at a ${name} ${kind}. Its partial edits are present in this working copy and have passed the host's path-scope check. Inspect them before continuing.`
       : `The previous ${member.role} stopped at a ${name} ${kind} before reporting. Its working copy was checked unchanged; complete the same assignment.`;
+    assertTeamExecutionIdentity(this.host.config, run, fallback.provider);
     this.host.operation(stored, "result", async signal => editing ? assertMemberScope(member.cwd, member.baseCommit, task ? task.paths : run.goal?.allowedPaths, prefix, signal)
       : checkReadWorkspace(member, prefix, signal, Boolean(poolMatch)), violation => {
       if (poolMatch) member.cursor = consumedCursor;
@@ -370,10 +374,12 @@ export class TeamLauncher {
     }, poolMatch ? member : undefined);
   }
   prepareMember(stored: Stored, role: TeamMember["role"], task?: TeamTask | TeamScout, feedback?: string, onPrepared?: (member: TeamMember) => void, prebuilt?: { prompt: string; promptSections?: TeamPromptSection[]; profile: TeamModelProfile }, onFailed?: () => void, pinnedProfile?: TeamModelProfile) {
+    assertTeamExecutionIdentity(this.host.config, stored.run, prebuilt?.profile.provider ?? pinnedProfile?.provider);
     if (this.host.publicationGate(stored, role)) return;
     const run = stored.run, routed = task && run.routing && this.host.router && (role === "implementer" || role === "scout") ? this.routerInput(run) : undefined;
     const start = routed && role === "implementer" ? { ...routed, run, task: task as TeamTask } : undefined, scout = routed && role === "scout" ? { run, scout: task as TeamScout, limited: routed.limited, featureMap: routed.featureMap } : undefined;
     const member = this.newMember(run, role, "", run.headCommit!, task?.id, prebuilt, prebuilt?.profile ?? pinnedProfile ?? (start && autoPinned(run) ? this.host.router!.applyStart(start) : scout ? this.host.router!.routeScout(scout) : undefined), stored.intentCheck?.planMemberId, task); const promptDraft = takeMemberPromptStore(stored, member);
+    assertTeamExecutionIdentity(this.host.config, run, member.provider);
     if (role === "project-manager" && run.goal?.record) member.goalCriteriaPlan = { objectiveVersion: run.goal.record.version };
     if (start) this.host.router!.recordStart(start);
     const continuationHead = role === "project-manager" && stored.continuationHead?.revision === run.revision
@@ -460,6 +466,7 @@ export class TeamLauncher {
     finally { this.startingReaders.delete(member.memberId); }
   }
   private async launchMember(stored: Stored, member: TeamMember) {
+    assertTeamExecutionIdentity(this.host.config, stored.run, member.provider);
     if (member.entryTools === true) this.host.entryQueue.add(stored.run.id, member.memberId);
     if (this.host.publicationGate(stored, member.role)) return;
     const run = stored.run;
@@ -504,6 +511,7 @@ export class TeamLauncher {
       this.host.save(stored);
     }
     const undoSwitch = pendingSwitch ? commitProviderLimitSwitch(run, member, pendingSwitch, text => this.host.event(stored, text), stored) : () => false;
+    assertTeamExecutionIdentity(this.host.config, run, member.provider);
     if (!this.host.hasLaunch(member) && !pendingSwitch) {
       const taskTrack = member.role === "implementer" ? run.tasks.find(task => task.id === member.taskId)?.track : undefined;
       if (refreshMemberPromptForLaunch(stored, member, run.provider, taskTrack ?? run.brief?.track)) this.host.save(stored);

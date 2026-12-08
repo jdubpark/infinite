@@ -4,7 +4,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { homedir } from "node:os";
 import { z } from "zod";
 import { validateLinearConfig } from "./config.js";
-import type { Config, Project } from "./types.js";
+import { missingTeamExecutionIdentity, type Config, type Project } from "./types.js";
 import { projectSourceSchema, teamProjectSchema, type ProjectSource, type TeamCommand } from "./team-types.js";
 import { TeamError, teamCommand } from "./team-workspace.js";
 import { unsealWith, writeSealed } from "./vault.js";
@@ -263,7 +263,7 @@ export class RepoEnrollmentService {
     const revision = current?.revision ?? 0;
     if (request.revision !== revision) throw new TeamError(409, "stale-enrollment-revision", "The repository enrollment changed. Refresh it before saving.");
     if (!this.config.teams) throw new TeamError(409, "teams-not-configured", "Configure the host team workspace before enrolling a repository.");
-    if (!this.config.teams.commandPrefix && Object.values(this.config.agents).some(agent => agent && /(^|\/)sudo$/.test(agent.command)))
+    if (missingTeamExecutionIdentity(this.config))
       throw new TeamError(409, "team-execution-identity-required", "Configure a team command prefix for the provider execution identity before enrolling this repository.");
     if (await this.options.isBusy?.(projectId)) throw new TeamError(409, "project-busy", "Repository enrollment cannot change while a team run or project synchronization is active.");
 
@@ -375,7 +375,7 @@ export class RepoEnrollmentService {
   private view(project: Project, revision: number, saved?: StoredEnrollment): RepoEnrollmentView {
     const missing: string[] = [];
     if (!this.config.teams?.workspaceDir) missing.push("teams.workspaceDir");
-    if (!this.config.teams?.commandPrefix && Object.values(this.config.agents).some(agent => agent && /(^|\/)sudo$/.test(agent.command)))
+    if (missingTeamExecutionIdentity(this.config))
       missing.push("teams.commandPrefix");
     return {
       id: project.id,

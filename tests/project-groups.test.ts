@@ -579,14 +579,17 @@ test("a checkout removed from the stored project that carries its own id has mov
 
     const joined = service.update("home-one", { requestId: randomUUID(), revision: stored.revision, repos: ["home-one", "home-two"] });
     assert.equal(service.ownerMoveMark("home-one"), initial.one);
-    assert.notEqual(service.ownerMoveMark("home-two"), initial.two, "joining a stored project from an implicit one is a move");
+    const twoAfterJoin = service.ownerMoveMark("home-two");
+    assert.notEqual(twoAfterJoin, initial.two, "joining a stored project from an implicit one is a move");
 
     const left = service.update("home-one", { requestId: randomUUID(), revision: joined.revision, repos: ["home-two"] });
+    assert.notEqual(left.id, "home-one", "removing the namesake checkout re-keys the stored project");
     const removed = service.ownerMoveMark("home-one");
     assert.notEqual(removed, initial.one, "removal is a move although the implicit id is the same");
+    assert.equal(service.ownerMoveMark("home-two"), twoAfterJoin, "re-keying the stored project does not move its remaining checkout");
 
-    service.update("home-one", { requestId: randomUUID(), revision: left.revision, repos: ["home-two", "home-one"] });
-    assert.notEqual(service.ownerMoveMark("home-one"), removed, "joining a stored project that already existed is a move although it carries the checkout's id");
+    service.update(left.id, { requestId: randomUUID(), revision: left.revision, repos: ["home-two", "home-one"] });
+    assert.notEqual(service.ownerMoveMark("home-one"), removed, "rejoining the stored project is a move");
   } finally { rmSync(f.root, { recursive: true, force: true }); }
 });
 
@@ -679,6 +682,209 @@ test("a GitHub-tracked project takes its identity from the source record without
     assert.equal(tracked?.identityFrom, "source");
     assert.equal(tracked?.primary, true, "a source-tracked checkout is the default primary");
     assert.equal(f.calls.get(join(f.root, "apps", "tracked")), undefined, "no git command ran in the tracked checkout");
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+function assertUniqueAndConsistent(service: ProjectGroupService, projects: Project[]) {
+  const ids = service.list().groups.map(group => group.id);
+  assert.equal(new Set(ids).size, ids.length, `duplicate group ids in list(): ${JSON.stringify(ids)}`);
+  const snapshot = service.membershipSnapshot();
+  for (const project of projects) {
+    const resolved = service.get(project.id);
+    const holder = service.containing(project.id);
+    assert.ok(holder, `containing(${project.id}) must resolve`);
+    assert.equal(resolved.id, holder.id, `get(${project.id}) and containing(${project.id}) must agree`);
+    assert.deepEqual(snapshot.get(project.id), holder, `membershipSnapshot(${project.id}) must match containing`);
+    assert.ok(
+      resolved.repos.some(repo => repo.checkouts.some(checkout => checkout.projectId === project.id)),
+      `get(${project.id}) must contain checkout ${project.id}`,
+    );
+  }
+}
+
+test("removing a namesake checkout or replacing it in one update re-keys the stored group, tombstones retired ids, and preserves replay", () => {
+  const f = fixture();
+  try {
+    const service = f.service();
+    const stored = service.update("home-one", { requestId: randomUUID(), revision: 1, name: "Home One" });
+    assert.equal(stored.id, "home-one");
+    const joined = service.update("home-one", { requestId: randomUUID(), revision: stored.revision, repos: ["home-one", "home-two"] });
+    const twoMark = service.ownerMoveMark("home-two");
+    const removeRequest = { requestId: randomUUID(), revision: joined.revision, repos: ["home-two"] };
+    const rekeyed = service.update("home-one", removeRequest);
+
+    assert.equal(rekeyed.id, "home-one-2");
+    assert.deepEqual(service.update("home-one", removeRequest), rekeyed, "replayed request returns the re-keyed group");
+    assert.equal(service.ownerMoveMark("home-two"), twoMark);
+    assert.equal(service.storedHolder("home-two"), "home-one-2");
+    assert.equal(service.storedHolder("home-one"), undefined);
+    assert.equal(service.get("home-one").implicit, true);
+    assertUniqueAndConsistent(service, f.projects);
+
+    assert.throws(
+      () => service.update("home-one", { requestId: randomUUID(), revision: joined.revision, name: "Stale" }),
+      failWith(409, "stale-project-group-revision"),
+    );
+    const implicitOneMark = service.ownerMoveMark("home-one");
+    const rematerialized = service.update("home-one", { requestId: randomUUID(), revision: 1, hidden: true });
+    assert.equal(rematerialized.id, "home-one-3", "tombstoned stored id is never reused");
+    assert.equal(service.ownerMoveMark("home-one"), implicitOneMark, "storing an implicit checkout under a fresh id does not move it");
+    assert.throws(
+      () => service.update("home-one", { requestId: randomUUID(), revision: rematerialized.revision, name: "Stale alias" }),
+      failWith(404, "project-group-not-found"),
+    );
+
+    const directRequest = { requestId: randomUUID(), revision: 1, repos: ["shop-api"] };
+    const direct = service.update("shop-web", directRequest);
+    assert.equal(direct.id, "shop-web-2");
+    assert.deepEqual(service.update("shop-web", directRequest), direct);
+    assert.equal(service.storedHolder("shop-api"), "shop-web-2");
+    assert.equal(service.storedHolder("shop-web"), undefined);
+    const promotedAfterDirect = service.update("shop-web", { requestId: randomUUID(), revision: 1, name: "Shop Web Solo" });
+    assert.equal(promotedAfterDirect.id, "shop-web", "a single-step replacement never persisted or tombstoned the implicit id");
+    assertUniqueAndConsistent(service, f.projects);
+
+    const restarted = f.service();
+    assertUniqueAndConsistent(restarted, f.projects);
+    assert.equal(restarted.storedHolder("home-two"), "home-one-2");
+    assert.equal(restarted.storedHolder("shop-api"), "shop-web-2");
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test("persisted legacy collisions migrate deterministically without data loss or moving remaining checkouts", () => {
+  const f = fixture();
+  try {
+    const ownerMoves = { id: randomUUID(), counts: { "home-two": 3 } };
+    const createdAt = "2026-01-01T00:00:00.000Z";
+    const updatedAt = "2026-01-02T00:00:00.000Z";
+    writeSealed(join(f.config.stateDir, "project-groups", "state.sealed"), f.key, "project-groups", {
+      groups: {
+        "home-one": {
+          id: "home-one", name: "Home One", kind: "owner", hidden: true,
+          members: ["home-two"], detached: ["home-one"], primary: { "project:home-two": "home-two" },
+          revision: 5, createdAt, updatedAt,
+        },
+        "home-two": {
+          id: "home-two", name: "Home Two", kind: "owner", hidden: false,
+          members: ["home-one"], detached: ["home-two"], primary: {},
+          revision: 2, createdAt, updatedAt,
+        },
+        "shop-web": {
+          id: "shop-web", name: "Shop Web", kind: "owner", hidden: false,
+          members: ["shop-api"], detached: [], primary: {},
+          revision: 3, createdAt, updatedAt,
+        },
+      },
+      receipts: {},
+      tombstones: [],
+      ownerMoves,
+    });
+
+    const service = f.service();
+    assertUniqueAndConsistent(service, f.projects);
+    const migratedTwo = service.get("home-two");
+    assert.equal(migratedTwo.id, "home-one-2");
+    assert.equal(migratedTwo.name, "Home One");
+    assert.equal(migratedTwo.hidden, true);
+    assert.equal(migratedTwo.revision, 5);
+    assert.equal(migratedTwo.createdAt, createdAt);
+    assert.equal(migratedTwo.updatedAt, updatedAt);
+    assert.equal(service.get("home-one").id, "home-two-2");
+    assert.equal(service.get("shop-api").id, "shop-web-2");
+    assert.equal(service.get("shop-web").implicit, true);
+    assert.equal(service.ownerMoveMark("home-two"), `${ownerMoves.id}:3`, "migration preserves ownerMoveMark");
+
+    const restarted = f.service();
+    assertUniqueAndConsistent(restarted, f.projects);
+    assert.equal(restarted.storedHolder("home-two"), "home-one-2");
+    assert.equal(restarted.storedHolder("home-one"), "home-two-2");
+    assert.equal(restarted.storedHolder("shop-api"), "shop-web-2");
+    assert.equal(restarted.storedHolder("shop-web"), undefined);
+
+    writeSealed(join(f.config.stateDir, "project-groups", "state.sealed"), f.key, "project-groups", {
+      groups: {
+        legacy: {
+          id: "home-one", name: "Studio", kind: "owner", hidden: false,
+          members: ["home-two"], detached: [], primary: {},
+          revision: 2, createdAt, updatedAt,
+        },
+        "home-one": {
+          id: "studio", name: "Existing Studio", kind: "owner", hidden: false,
+          members: ["broad-one"], detached: [], primary: {},
+          revision: 1, createdAt, updatedAt,
+        },
+      },
+      receipts: {},
+      tombstones: [],
+      ownerMoves,
+    });
+    const normalized = f.service();
+    assertUniqueAndConsistent(normalized, f.projects);
+    assert.equal(normalized.storedHolder("broad-one"), "studio");
+    assert.equal(normalized.storedHolder("home-two"), "studio-2");
+    assert.equal(normalized.get("home-one").implicit, true);
+    const normalizedRestarted = f.service();
+    assertUniqueAndConsistent(normalizedRestarted, f.projects);
+    assert.equal(normalizedRestarted.storedHolder("broad-one"), "studio");
+    assert.equal(normalizedRestarted.storedHolder("home-two"), "studio-2");
+
+    writeSealed(join(f.config.stateDir, "project-groups", "state.sealed"), f.key, "project-groups", {
+      groups: {
+        first: { id: "dup", name: "First", kind: "owner", hidden: false, members: ["home-two"], detached: [], primary: {}, revision: 1, createdAt, updatedAt },
+        second: { id: "dup", name: "Second", kind: "owner", hidden: false, members: ["broad-one"], detached: [], primary: {}, revision: 1, createdAt, updatedAt },
+      },
+      receipts: {},
+      tombstones: [],
+      ownerMoves,
+    });
+    assert.throws(() => f.service(), /Invalid project-group state/);
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test("late checkout enrollment, repository fold splits via create, and unenrolled members never produce colliding ids", () => {
+  const f = fixture();
+  try {
+    const service = f.service();
+    const shop = service.create({ requestId: randomUUID(), name: "Late Collision", repos: ["home-two"] });
+    assert.equal(shop.id, "late-collision");
+    const markBefore = service.ownerMoveMark("home-two");
+    f.config.projects.push({ id: "late-collision", name: "Late Collision Checkout", path: join(f.root, "late-collision") });
+    assertUniqueAndConsistent(service, f.projects);
+    assert.equal(service.storedHolder("home-two"), "late-collision-2");
+    assert.equal(service.storedHolder("late-collision"), undefined);
+    assert.equal(service.ownerMoveMark("home-two"), markBefore);
+
+    const alphaRepoBefore = service.get("rehearsal");
+    assert.equal(alphaRepoBefore.id, "alpha");
+    const rehearsalMark = service.ownerMoveMark("rehearsal");
+    const alphaCheckout: Project = { id: "alpha", name: "Alpha Direct", path: join(f.root, "apps", "alpha-direct") };
+    f.config.projects.push(alphaCheckout);
+    const gitWithAlpha: GitReader = (cwd, args) => cwd === alphaCheckout.path
+      ? (args[0] === "config" ? "git@github.com:example/alpha.git" : undefined)
+      : f.git(cwd, args);
+    const withAlpha = f.service(undefined, { git: gitWithAlpha });
+    assert.equal(withAlpha.get("alpha").id, "alpha", "folding alpha into repository group alpha keeps its id while alpha is a member");
+    const split = withAlpha.create({ requestId: randomUUID(), name: "Solo Alpha", repos: ["alpha"] });
+    assert.equal(split.id, "solo-alpha");
+    assertUniqueAndConsistent(withAlpha, f.projects);
+    assert.equal(withAlpha.storedHolder("alpha"), "solo-alpha");
+    assert.equal(withAlpha.storedHolder("rehearsal"), "alpha-2");
+    assert.equal(withAlpha.ownerMoveMark("rehearsal"), rehearsalMark, "re-keying repository group alpha does not move remaining checkouts");
+
+    const holdingAway = withAlpha.create({ requestId: randomUUID(), name: "Away Holder", repos: ["broad-one", "home-one"] });
+    assert.equal(holdingAway.id, "away-holder");
+    const awayIndex = f.config.projects.findIndex(project => project.id === "home-one");
+    const away = f.config.projects.splice(awayIndex, 1)[0]!;
+    const createdWhileAway = withAlpha.create({ requestId: randomUUID(), name: "Home One", repos: ["shop-web"] });
+    assert.equal(createdWhileAway.id, "home-one-2", "slug excludes unenrolled members already held by another stored group");
+    f.config.projects.push(away);
+    assertUniqueAndConsistent(withAlpha, f.projects);
   } finally {
     rmSync(f.root, { recursive: true, force: true });
   }

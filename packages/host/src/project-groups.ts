@@ -99,8 +99,12 @@ export class ProjectGroupService {
         || !stored.receipts || typeof stored.receipts !== "object" || Array.isArray(stored.receipts)) throw new Error("Invalid project-group state");
       const groups: Record<string, StoredGroup> = {};
       for (const [id, group] of Object.entries(stored.groups)) {
+        if (!group || typeof group !== "object" || Array.isArray(group) || typeof group.id !== "string" || !projectGroupIdSchema.safeParse(group.id).success)
+          throw new Error("Invalid project-group state");
+        if (Object.hasOwn(groups, group.id)) throw new Error("Invalid project-group state");
+        if (group.id !== id) this.needsMigration = true;
         if (Array.isArray(group.members)) {
-          groups[id] = {
+          groups[group.id] = {
             ...group,
             kind: group.kind ?? "owner",
             hidden: group.hidden ?? false,
@@ -110,7 +114,7 @@ export class ProjectGroupService {
           } as StoredGroup;
         } else {
           const members = Array.isArray(group.repos) ? group.repos.map(repo => repo.projectId) : [];
-          groups[id] = {
+          groups[group.id] = {
             id: group.id,
             name: group.name,
             kind: "owner",
@@ -235,7 +239,10 @@ export class ProjectGroupService {
       for (const memberId of group.members) assigned.add(memberId);
     }
     const hasUnassignedWithIdentity = this.config.projects.some(project => Boolean(own(this.identities, project.id)) && !assigned.has(project.id));
-    if (!this.needsMigration && !hasUnassignedWithIdentity) return;
+    const reserved = new Set(assigned);
+    for (const project of this.config.projects) reserved.add(project.id);
+    const hasCollision = Object.values(this.state.groups).some(group => this.groupCollides(group, reserved));
+    if (!this.needsMigration && !hasUnassignedWithIdentity && !hasCollision) return;
 
     const candidate = structuredClone(this.state);
     let changed = this.needsMigration;
@@ -270,15 +277,51 @@ export class ProjectGroupService {
       }
       changed = true;
     }
+    if (this.rekeyCollidingGroups(candidate).size > 0) changed = true;
     if (changed) {
       this.persist(candidate);
       this.needsMigration = false;
     }
   }
 
+  private reservedCheckoutIds(state: CurrentStored): Set<string> {
+    const reserved = new Set<string>();
+    for (const project of this.config.projects) reserved.add(project.id);
+    for (const group of Object.values(state.groups)) {
+      for (const memberId of group.members) reserved.add(memberId);
+    }
+    return reserved;
+  }
+
+  private groupCollides(group: StoredGroup, reserved: ReadonlySet<string>): boolean {
+    return reserved.has(group.id) && !group.members.includes(group.id);
+  }
+
+  private rekeyCollidingGroups(candidate: CurrentStored): Map<string, string> {
+    const reserved = this.reservedCheckoutIds(candidate);
+    const rekeyed = new Map<string, string>();
+    for (const oldId of Object.keys(candidate.groups).sort()) {
+      const group = own(candidate.groups, oldId);
+      if (!group || !this.groupCollides(group, reserved)) continue;
+      delete candidate.groups[oldId];
+      const persisted = own(this.state.groups, oldId) !== undefined;
+      if (persisted) candidate.tombstones = [...new Set([...candidate.tombstones, oldId])];
+      const nextId = this.slug(group.name, candidate);
+      group.id = nextId;
+      candidate.groups[nextId] = group;
+      if (persisted) rekeyed.set(nextId, oldId);
+    }
+    return rekeyed;
+  }
+
   private slug(name: string, state = this.state) {
     const base = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 80).replace(/-+$/g, "") || "project";
-    const used = new Set([...Object.keys(state.groups), ...state.tombstones, ...this.config.projects.map(project => project.id)]);
+    const used = new Set([
+      ...Object.keys(state.groups),
+      ...Object.values(state.groups).map(group => group.id),
+      ...state.tombstones,
+      ...this.reservedCheckoutIds(state),
+    ]);
     if (!used.has(base)) return projectGroupIdSchema.parse(base);
     for (let suffix = 2; ; suffix++) {
       const tail = `-${suffix}`;
@@ -400,16 +443,26 @@ export class ProjectGroupService {
     return structuredClone(receipt.result);
   }
 
-  private record(candidate: CurrentStored, requestId: string, fingerprint: string, result: ProjectGroup) {
+  private record(
+    candidate: CurrentStored,
+    requestId: string,
+    fingerprint: string,
+    result: ProjectGroup,
+    rekeyed: ReadonlyMap<string, string> = new Map(),
+    promoted?: { projectId: string; group: StoredGroup },
+  ) {
     const ids = new Set([
       ...this.config.projects.map(project => project.id),
       ...[this.state, candidate].flatMap(state => Object.values(state.groups).flatMap(group => group.members)),
     ]);
     for (const id of ids) {
       const before = this.findContaining(this.state, id), after = this.findContaining(candidate, id);
+      const sameGroup = before !== undefined && after !== undefined
+        && (after.id === before.id || rekeyed.get(after.id) === before.id);
+      const promotedSelf = promoted !== undefined && promoted.projectId === id && after?.id === promoted.group.id;
       const moved = before !== undefined
-        ? after?.id !== before.id
-        : after !== undefined && (after.id !== id || own(this.state.groups, after.id) !== undefined);
+        ? !sameGroup
+        : after !== undefined && !promotedSelf && (after.id !== id || own(this.state.groups, after.id) !== undefined);
       if (moved) candidate.ownerMoves.counts[id] = (own(candidate.ownerMoves.counts, id) ?? 0) + 1;
     }
     candidate.receipts[requestId] = { fingerprint, result: structuredClone(result) };
@@ -462,9 +515,13 @@ export class ProjectGroupService {
     this.reconcile();
     const projectsById = new Map(this.config.projects.map(project => [project.id, project]));
     const groups = Object.values(this.state.groups).map(group => this.storedGroup(group, projectsById));
+    const seen = new Set(groups.map(group => group.id));
     const grouped = new Set(Object.values(this.state.groups).flatMap(group => group.members));
-    for (const project of this.config.projects)
-      if (!grouped.has(project.id) && !own(this.identities, project.id)) groups.push(this.implicit(project));
+    for (const project of this.config.projects) {
+      if (grouped.has(project.id) || own(this.identities, project.id) || seen.has(project.id)) continue;
+      seen.add(project.id);
+      groups.push(this.implicit(project));
+    }
     groups.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
     return { groups, suggestions: this.suggestions(groups, projectsById) };
   }
@@ -512,6 +569,7 @@ export class ProjectGroupService {
 
     const candidate = structuredClone(this.state);
     this.moveInto(candidate, request.repos);
+    const rekeyed = this.rekeyCollidingGroups(candidate);
     const createdAt = this.timestamp();
     const group: StoredGroup = {
       id: this.slug(request.name, candidate),
@@ -526,7 +584,7 @@ export class ProjectGroupService {
       updatedAt: createdAt,
     };
     candidate.groups[group.id] = group;
-    return this.record(candidate, request.requestId, fingerprint, this.storedGroup(group));
+    return this.record(candidate, request.requestId, fingerprint, this.storedGroup(group), rekeyed);
   }
 
   update(id: string, input: UpdateProjectGroup): ProjectGroup {
@@ -540,6 +598,7 @@ export class ProjectGroupService {
 
     const candidate = structuredClone(this.state);
     let current: StoredGroup | undefined = own(candidate.groups, id);
+    let promoted: { projectId: string; group: StoredGroup } | undefined;
     if (!current) {
       const project = this.config.projects.find(value => value.id === id);
       if (!project) throw notFound();
@@ -560,6 +619,7 @@ export class ProjectGroupService {
           updatedAt: this.timestamp(),
         };
         candidate.groups[groupId] = current;
+        promoted = { projectId: project.id, group: current };
       }
     }
     if (request.revision !== current.revision) throw new TeamError(409, "stale-project-group-revision", "The project group changed. Refresh it before sending this update.");
@@ -597,7 +657,8 @@ export class ProjectGroupService {
     if (request.hidden !== undefined) current.hidden = request.hidden;
     current.revision++;
     current.updatedAt = this.timestamp();
-    return this.record(candidate, request.requestId, fingerprint, this.storedGroup(current));
+    const rekeyed = this.rekeyCollidingGroups(candidate);
+    return this.record(candidate, request.requestId, fingerprint, this.storedGroup(current), rekeyed, promoted);
   }
 
   remove(id: string, input: { requestId: string; revision: number }): ProjectGroup {

@@ -87,7 +87,7 @@ export class RestoredCommandStops {
   remember(pending: PendingOperation, waitForAnchor: boolean, kill = true) {
     const now = this.now(), failedAt = !kill && pending.failure?.at ? Date.parse(pending.failure.at) : Number.NaN;
     const settleAt = !waitForAnchor ? 0 : Number.isFinite(failedAt) ? Math.min(now + ANCHOR_SETTLE_MS, Math.max(0, failedAt + ANCHOR_SETTLE_MS)) : now + ANCHOR_SETTLE_MS;
-    restoredAttempts.set(pending, { next: 0, settleAt, remaining: kill || waitForAnchor ? ANCHOR_RETRIES : 1, kill });
+    restoredAttempts.set(pending, { next: 0, settleAt, remaining: kill ? ANCHOR_RETRIES : waitForAnchor ? 1 + ANCHOR_RETRIES : 1, kill });
   }
   async settle(stored: Stored, prefix: TeamCommand | undefined, host: RestoreFenceHost): Promise<boolean> {
     const pending = stored.pending, witness = pending?.witness;

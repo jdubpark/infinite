@@ -111,6 +111,7 @@ for (const prefixed of [true, false]) test(prefixed
     const stored = onDisk();
     assert.equal(stored.run.status, "cancelled");
     assert.equal(stored.pending?.kind, "check");
+    assert.equal(stored.pending?.prefixed, prefixed);
     assert.ok(stored.pending?.witness);
     assert.equal(stored.leftover, undefined);
     if (prefixed) assert.notEqual(stored.census?.pendingId, stored.pending.id, "the host died before it checked the stopped command");
@@ -244,7 +245,7 @@ for (const olderClockOffset of [0, 60_000]) test(`a stale owner census cannot re
   }
 });
 
-test("a restart after an early Resume on a prefixed command-stop-unconfirmed failure refreshes canResume without signaling", {
+test("a restart after an early Resume on a prefixed command-stop-unconfirmed failure refreshes resumable through the eighth retry without signaling", {
   skip: notInSuite, timeout: 15_000,
 }, async t => {
   const f = schedulerFixture();
@@ -275,17 +276,19 @@ test("a restart after an early Resume on a prefixed command-stop-unconfirmed fai
   try {
     teams.start();
     await teams.idle();
-    assert.equal(teams.get(id).canResume, false);
-    await tick(failedAt + ANCHOR_SETTLE_MS);
-    assert.equal(child.exitCode, null);
-    assert.equal(child.signalCode, null);
-    assert.equal(teams.get(id).canResume, false);
+    assert.equal(teams.get(id).resumable, false);
+    for (let retry = 0; retry < ANCHOR_RETRIES; retry++) {
+      await tick(failedAt + ANCHOR_SETTLE_MS + retry * ANCHOR_RETRY_MS);
+      assert.equal(child.exitCode, null);
+      assert.equal(child.signalCode, null);
+      assert.equal(teams.get(id).resumable, false);
+    }
     running = false;
-    await tick(failedAt + ANCHOR_SETTLE_MS + ANCHOR_RETRY_MS);
+    await tick(failedAt + ANCHOR_SETTLE_MS + ANCHOR_RETRIES * ANCHOR_RETRY_MS);
     assert.equal(child.exitCode, null);
     assert.equal(child.signalCode, null);
     assert.equal(teams.get(id).pendingOperation?.processes, "ended");
-    assert.equal(teams.get(id).canResume, true);
+    assert.equal(teams.get(id).resumable, true);
   } finally {
     child.kill("SIGKILL");
     await teams.close();
@@ -306,11 +309,12 @@ test("removing an optional commandPrefix before restart retains the anchor settl
   witness.processes.push({ pid: child.pid!, start: start! });
   f.writeTeam({ pending: { id: randomUUID(), revision: f.run.revision, kind: "check", prefixed: true, witness } });
   const restoredAt = Date.now(), due = restoredAt + ANCHOR_SETTLE_MS;
-  let now = restoredAt;
+  let now = restoredAt, childExited = false;
+  child.once("exit", () => { childExited = true; });
   const processes: HostProcesses = {
     table: readProcessTable,
     start: processStart,
-    census: async () => (child.exitCode === null && child.signalCode === null)
+    census: async () => (!childExited && await processStart(child.pid!) === start)
       ? { ok: true, findings: [{ pid: child.pid!, reason: "recorded-process" }] }
       : { ok: true, findings: [] },
   };
@@ -326,6 +330,7 @@ test("removing an optional commandPrefix before restart retains the anchor settl
     const exited = once(child, "exit");
     await tick(due);
     await exited;
+    if (teams.get(id).pendingOperation?.processes !== "ended") await tick(due + ANCHOR_RETRY_MS);
     assert.equal(child.signalCode, "SIGKILL");
     assert.equal(teams.get(id).pendingOperation?.processes, "ended");
   } finally {

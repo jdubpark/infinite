@@ -1,127 +1,244 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { setTimeout as delay } from "node:timers/promises";
-import { CENSUS_WRAPPER } from "../packages/host/src/process-census.js";
+import type { Manager } from "../packages/host/src/manager.js";
+import { CENSUS_WRAPPER, newWitness, processStart, type HostProcesses } from "../packages/host/src/process-census.js";
+import { ANCHOR_RETRIES, ANCHOR_RETRY_MS, ANCHOR_SETTLE_MS } from "../packages/host/src/team-command-fence.js";
 import { DEFAULT_TEAM_RETENTION } from "../packages/host/src/team-types.js";
-import { unseal } from "../packages/host/src/vault.js";
+import { TeamService, type Stored } from "../packages/host/src/teams.js";
+import { unseal, writeSealed } from "../packages/host/src/vault.js";
+import { schedulerFixture } from "./fixtures/team-scheduler.js";
 import { waitFor } from "./helpers.js";
 import { fixture } from "./team-fixture.js";
 
-const SELF = userInfo().username;
 const CENSUS_FILE = fileURLToPath(new URL("../packages/host/src/process-census.ts", import.meta.url));
 const quote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
-const inSuite = process.env.INFINITE_SUDO_SUITE === "1";
-const notInSuite = !inSuite && "the test needs the private process table and sudo of the --team-check-stop suite";
+const notInSuite = process.env.INFINITE_SUDO_SUITE !== "1" && "the test needs the private process table of the --team-check-stop suite";
 const CHECK = [
   "const { appendFileSync, existsSync } = require('node:fs');",
   "const { spawn } = require('node:child_process');",
   "const [log, release, role] = process.argv.slice(2);",
-  "const note = word => appendFileSync(log, `${Date.now()} ${word} ${process.pid}\\n`);",
-  "note(role === 'survivor' ? 'survivor' : 'start');",
+  "const note = word => appendFileSync(log, `${word} ${process.pid}\\n`);",
   "process.on('SIGTERM', () => note('term'));",
-  "if (role !== 'survivor') spawn(process.execPath, [__filename, log, release, 'survivor'], { detached: true, stdio: 'ignore' }).unref();",
+  "if (role === 'survivor') process.chdir(require('node:path').dirname(log));",
+  "note(role === 'survivor' ? 'survivor' : 'start');",
+  "if (role !== 'survivor') spawn(process.execPath, [__filename, log, release, 'survivor'], { detached: true, stdio: ['ignore', role === 'hold-output' ? 'inherit' : 'ignore', 'ignore'] }).unref();",
   "setInterval(() => { if (existsSync(release)) { note('end'); process.exit(0); } }, 50);",
   "setTimeout(() => process.exit(3), 300000);",
 ].join("\n");
 
-function alive(pid: number) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== "ESRCH";
-  }
-}
-
 function noted(log: string, word: string) {
-  const lines = existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean) : [];
-  return lines.map(line => line.split(" ")).filter(([, text]) => text === word).map(([, , pid]) => Number(pid));
+  const lines = existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
+  return lines.map(line => line.split(" ")).filter(([text]) => text === word).map(([, pid]) => Number(pid));
 }
 
-function signalKill(pid: number) {
-  try {
-    process.kill(pid, "SIGKILL");
-  } catch {
-    return;
-  }
+function sudoPrefix(dir: string, script: string, workspaceDir: string, attempts: string) {
+  const launcher = join(dir, "team-run");
+  const asCommandUser = 'sudo -n -u nobody -- "$@"';
+  writeFileSync(launcher, [
+    "#!/bin/sh",
+    "set -eu",
+    `export PATH=${quote(process.env.PATH ?? "/usr/bin:/bin")} HOME=${quote(homedir())} GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0`,
+    'if [ "$1" = /usr/bin/python3 ]; then',
+    `  status=0; ${asCommandUser} || status=$?`,
+    `  stat -c '%a' . >> ${quote(attempts)}`,
+    '  exit "$status"',
+    "fi",
+    'for arg in "$@"; do',
+    `  if [ "$arg" = ${quote(script)} ]; then`,
+    `    test ../../.. -ef ${quote(workspaceDir)}`,
+    "    chmod o+x . .. ../..",
+    `    exec ${asCommandUser}`,
+    "  fi",
+    "done",
+    'exec "$@"',
+    "",
+  ].join("\n"), { mode: 0o755 });
+  writeFileSync(join(dir, CENSUS_WRAPPER), `#!/bin/sh\nexec ${[process.execPath, "--import", import.meta.resolve("tsx"), CENSUS_FILE].map(quote).join(" ")}\n`, { mode: 0o755 });
+  return { command: "sudo", args: ["-n", "-u", userInfo().username, "--", launcher] };
 }
 
-test("a detached process a check started outlives a host killed between the stop's SIGTERM and SIGKILL and still holds its run's directories, by the operation record the dead host left, against the owner's delete and retention while it runs", {
+for (const prefixed of [true, false]) test(prefixed
+  ? "a restarted host refuses a world-writable run, then ends the sudo account's detached survivor in the 02770 run directory"
+  : "a restarted host ends the unprefixed survivor and leaves a reused PID alone until its owner releases the directory", {
   timeout: 240_000, skip: notInSuite,
 }, async () => {
-  execFileSync("sudo", ["-n", "-u", SELF, "--", process.execPath, "-e", ""], { stdio: "ignore", timeout: 10_000 });
   const dir = mkdtempSync("/tmp/team-survivor-");
-  const script = join(dir, "check.cjs"), log = join(dir, "check.log"), release = join(dir, "release");
-  let f: Awaited<ReturnType<typeof fixture>> | undefined;
+  const script = join(dir, "check.cjs"), log = join(dir, "check.log"), release = join(dir, "release"), attempts = join(dir, "attempts");
+  let f: Awaited<ReturnType<typeof fixture>> | undefined, unrelated: ChildProcess | undefined;
+  let unrelatedExit: Promise<unknown[]> | undefined;
   try {
-    chmodSync(dir, 0o777);
+    chmodSync(dir, 0o755);
     writeFileSync(script, CHECK);
-    const launcher = join(dir, "team-run");
-    writeFileSync(launcher, [
-      "#!/bin/sh",
-      `export PATH=${quote(process.env.PATH ?? "/usr/bin:/bin")} HOME=${quote(homedir())} GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0`,
-      "exec \"$@\"",
-      "",
-    ].join("\n"), { mode: 0o755 });
-    writeFileSync(join(dir, CENSUS_WRAPPER), `#!/bin/sh\nexec ${[process.execPath, "--import", import.meta.resolve("tsx"), CENSUS_FILE].map(quote).join(" ")}\n`, { mode: 0o755 });
-    const commandPrefix = { command: "sudo", args: ["-n", "-u", SELF, "--", launcher] };
-    f = await fixture("lifecycle", undefined, { teams: { checkMinutes: 5, commandPrefix, retention: { ...DEFAULT_TEAM_RETENTION, cancelledMinutes: 0 } } });
-    f.host.config.projects[0]!.team!.checks = [{ command: process.execPath, args: [script, log, release] }];
+    chmodSync(script, 0o644);
+    writeFileSync(log, "");
+    chmodSync(log, 0o666);
+    const workspaceDir = join(dir, "teams");
+    mkdirSync(workspaceDir);
+    chmodSync(workspaceDir, 0o755);
+    const commandPrefix = prefixed ? sudoPrefix(dir, script, workspaceDir, attempts) : undefined;
+    f = await fixture("lifecycle", undefined, { teams: { workspaceDir, checkMinutes: 5, commandPrefix, retention: { ...DEFAULT_TEAM_RETENTION, cancelledMinutes: prefixed ? 0 : 600 } } });
+    f.host.config.projects[0]!.team!.checks = [{ command: process.execPath, args: [script, log, release, prefixed ? "detach" : "hold-output"] }];
     await f.host.stopApi();
     writeFileSync(join(f.host.root, "config.json"), JSON.stringify(f.host.config));
     await f.host.start();
     const created = await f.host.fetchApi("/teams", "owner", f.create());
     assert.ok([200, 201].includes(created.status), JSON.stringify(created.body));
     const id = created.body.id as string;
-    await waitFor(async () => noted(log, "survivor"), pids => pids.length > 0, 60_000);
+    const [survivor] = await waitFor(async () => noted(log, "survivor"), pids => pids.length > 0, 60_000);
     const [checker] = noted(log, "start");
-    const [survivor] = noted(log, "survivor");
-    assert.ok(checker && survivor && checker !== survivor, "the check started and detached a survivor outside its process group");
-    const file = join(f.host.config.stateDir, "teams", `${id}.sealed`);
-    const onDisk = () => unseal<{ run: { status: string }; pending?: { kind: string; failure?: unknown; witness?: { sessions?: number[]; groups?: number[] }; recording?: boolean }; leftover?: unknown }>(readFileSync(f!.host.config.keyFile), `team:${id}`, readFileSync(file, "utf8"));
-    await waitFor(async () => onDisk().pending?.witness, witness => Boolean(witness?.sessions?.includes(survivor) || witness?.groups?.includes(survivor)), 45_000);
-    const running = await f.get(id);
+    assert.ok(checker && survivor && checker !== survivor);
+    const start = await processStart(survivor);
+    assert.ok(start);
+    if (prefixed) assert.throws(() => process.kill(survivor, 0), { code: "EPERM" });
+    const file = join(f.host.config.stateDir, "teams", `${id}.sealed`), key = readFileSync(f.host.config.keyFile), scope = `team:${id}`;
+    const onDisk = () => unseal<Stored>(key, scope, readFileSync(file, "utf8"));
+    await waitFor(async () => onDisk().pending, pending => Boolean(pending && !pending.recording &&
+      pending.witness?.processes.some(row => row.pid === survivor && row.start === start)), 45_000);
+    const running = await f.get(id), runDirectory = dirname(running.workspace);
     const cancelled = await f.host.fetchApi(`/teams/${id}/cancel`, "owner", { requestId: randomUUID(), revision: running.revision });
     assert.equal(cancelled.body?.status, "cancelled", JSON.stringify(cancelled.body));
-    await waitFor(async () => noted(log, "term"), pids => pids.includes(checker), 20_000);
-    const runDirectory = dirname(running.workspace);
-    await waitFor(async () => onDisk().pending, pending => Boolean(pending && !pending.recording), 3_000);
+    if (prefixed) await waitFor(async () => noted(log, "term"), pids => pids.includes(checker), 3_000);
     await f.host.stopApi();
-    assert.equal(alive(survivor), true, "the detached process outlived the host, which died before the stop's SIGKILL");
+    assert.equal(await processStart(survivor), start, "the detached command outlived the SIGKILL of the host");
+    const stored = onDisk();
+    assert.equal(stored.run.status, "cancelled");
+    assert.equal(stored.pending?.kind, "check");
+    assert.ok(stored.pending?.witness);
+    assert.equal(stored.leftover, undefined);
+    if (prefixed) assert.notEqual(stored.census?.pendingId, stored.pending.id, "the host died before it checked the stopped command");
+    else {
+      stored.census = { pendingId: stored.pending.id, state: "running", recorded: 1, at: new Date().toISOString() };
+      unrelated = spawn(process.execPath, ["-e", "process.stdin.resume()"], { cwd: runDirectory, detached: true, stdio: ["pipe", "ignore", "ignore"] });
+      await once(unrelated, "spawn");
+      unrelatedExit = once(unrelated, "exit");
+      const pid = unrelated.pid!;
+      const actual = await processStart(pid);
+      assert.ok(actual);
+      stored.pending.witness.processes.push({ pid, start: String(BigInt(actual) - 1n) });
+      stored.pending.witness.groups.push(pid);
+      stored.pending.witness.sessions.push(pid);
+    }
+    writeSealed(file, key, scope, stored);
+    const mode = statSync(runDirectory).mode & 0o7777;
+    if (prefixed) {
+      assert.equal(mode & 0o022, 0o020);
+      chmodSync(runDirectory, mode | 0o002);
+    }
     await f.host.start();
-    const held = await waitFor(() => f!.get(id), run => run.pendingOperation?.processes === "running", 30_000);
-    assert.equal(held.status, "cancelled");
-    assert.equal(held.leftoverProcesses, undefined, "the restarted host holds the run by its operation record, which it kept, not by a leftover record");
-    assert.ok(held.events.some(event => /The host still sees \d+ process\(es\) that match its record of the interrupted check operation\./.test(event.text)), "the view says the record still matches processes");
-    await delay(3_000);
-    assert.equal(existsSync(runDirectory), true, "retention keeps the directories while the survivor runs");
-    assert.equal((await f.get(id)).workspaceRemovedAt, undefined);
-    const refused = await f.host.fetchApi(`/teams/${id}`, "owner", undefined, {}, "DELETE");
-    assert.equal(refused.status, 409, JSON.stringify(refused.body));
-    assert.equal(refused.body?.code, "team-operation-running", JSON.stringify(refused.body));
-    assert.equal(existsSync(runDirectory), true, "the refused delete leaves the directories");
-    assert.equal(alive(survivor), true);
-    writeFileSync(release, "done");
-    await waitFor(async () => noted(log, "end"), pids => pids.includes(survivor), 10_000);
-    let last: { status: number; body?: unknown } | undefined;
-    await waitFor(async () => {
-      if (existsSync(runDirectory)) last = await f!.host.fetchApi(`/teams/${id}`, "owner", undefined, {}, "DELETE");
-      return existsSync(runDirectory);
-    }, present => !present, 60_000).catch(() => {});
-    assert.equal(existsSync(runDirectory), false, `the directories are removed once the survivor ended: ${JSON.stringify(last)}`);
+    if (prefixed) {
+      await waitFor(async () => existsSync(attempts) && readFileSync(attempts, "utf8").split("\n").includes((mode | 0o002).toString(8)), Boolean, 30_000);
+      assert.equal(await processStart(survivor), start, "the prefix refused to signal from the world-writable run");
+      chmodSync(runDirectory, mode);
+      assert.equal(statSync(runDirectory).mode & 0o022, 0o020);
+    }
+    await waitFor(() => processStart(survivor), current => current !== start, 45_000);
+    assert.deepEqual(noted(log, "end"), [], "the survivor received no release");
+    if (unrelated) {
+      assert.equal(unrelated.exitCode, null);
+      assert.equal(unrelated.signalCode, null);
+      const refused = await f.host.fetchApi(`/teams/${id}`, "owner", undefined, {}, "DELETE");
+      assert.equal(refused.status, 409);
+      assert.equal(refused.body?.code, "team-operation-running", JSON.stringify(refused.body));
+      assert.equal(existsSync(runDirectory), true);
+      unrelated.stdin!.end();
+      assert.deepEqual(await unrelatedExit, [0, null], "the process at the reused PID exited normally");
+      const removed = await f.host.fetchApi(`/teams/${id}`, "owner", undefined, {}, "DELETE");
+      assert.equal(removed.status, 200, JSON.stringify(removed.body));
+      assert.equal(removed.body.pendingOperation?.processes, "ended");
+    }
+    await waitFor(async () => existsSync(runDirectory), present => !present, 60_000);
+    await waitFor(async () => existsSync(file), present => !present, 30_000);
   } finally {
     try {
+      unrelated?.stdin?.end();
       writeFileSync(release, "done");
-      for (const pid of [...noted(log, "start"), ...noted(log, "survivor")]) if (alive(pid)) signalKill(pid);
       await f?.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  }
+});
+
+for (const olderClockOffset of [0, 60_000]) test(`a stale owner census cannot restore a running hold after recovery when its timestamp is ${olderClockOffset ? "later" : "equal"}`, {
+  skip: notInSuite, timeout: 15_000,
+}, async t => {
+  const f = schedulerFixture();
+  f.run.status = "cancelled";
+  f.run.members.forEach(member => { member.status = "stopped"; });
+  const id = f.run.id, witness = newWitness();
+  witness.processes.push({ pid: 101, start: "123" });
+  f.writeTeam({ pending: { id: randomUUID(), revision: f.run.revision, kind: "check", witness } });
+  f.config.teams!.commandPrefix = { command: "/bin/false", args: [] };
+  f.config.teams!.retention = { ...DEFAULT_TEAM_RETENTION, cancelledMinutes: 0 };
+  const restoredAt = Date.now(), due = restoredAt + ANCHOR_SETTLE_MS;
+  const finalAttempt = due + (ANCHOR_RETRIES - 1) * ANCHOR_RETRY_MS;
+  let now = restoredAt, holdOwner = false, censusFails = false, tableFails = false;
+  let release!: () => void, started!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const requested = new Promise<void>(resolve => { started = resolve; });
+  const processes: HostProcesses = {
+    table: async () => {
+      if (tableFails) throw new Error("process table temporarily unavailable");
+      return { boot: witness.boot, rows: [] };
+    },
+    start: async () => undefined,
+    census: async () => {
+      const wasRunning = holdOwner || now < due;
+      if (holdOwner) {
+        holdOwner = false;
+        started();
+        await held;
+      }
+      if (wasRunning) return { ok: true, findings: [{ pid: 101, reason: "recorded-process" }] };
+      if (censusFails) throw new Error("census temporarily unavailable");
+      return { ok: true, findings: [] };
+    },
+  };
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const teams = new TeamService(f.config, f.key, f.manager as unknown as Manager, (_project, start) => start(), undefined, undefined, { processes, now: () => now });
+  const state = () => teams.get(id).pendingOperation?.processes;
+  const tick = async (at: number) => { now = at; t.mock.timers.tick(500); await teams.idle(); };
+  try {
+    teams.start();
+    await teams.idle();
+    assert.equal(state(), undefined);
+    await tick(due - 1);
+    assert.equal(state(), undefined, "retention waits for the prefixed stop to settle");
+    assert.ok(existsSync(f.run.workspace));
+    f.config.teams!.retention!.cancelledMinutes = 600;
+    now = finalAttempt + olderClockOffset;
+    holdOwner = true;
+    const owner = teams.processesEnded(id, { requestId: randomUUID() }).then(view => view.pendingOperation?.processes, (error: Error) => error.message);
+    await requested;
+    censusFails = true;
+    await tick(due);
+    assert.equal(state(), "unknown");
+    censusFails = false;
+    tableFails = true;
+    for (let attempt = 1; attempt < ANCHOR_RETRIES - 1; attempt++) {
+      await tick(due + attempt * ANCHOR_RETRY_MS);
+      assert.equal(state(), "unknown", "a failed process-table read preserves the hold");
+    }
+    tableFails = false;
+    await tick(finalAttempt - 1);
+    assert.equal(state(), "unknown", "the injected clock controls the retry");
+    await tick(finalAttempt);
+    assert.equal(state(), "ended");
+    release();
+    assert.equal(await owner, "ended");
+    assert.equal(state(), "ended");
+    assert.equal(f.readRecord<Stored>("team", id).census?.state, "ended");
+    assert.ok(!teams.get(id).events.some(event => /still sees .*interrupted check operation/.test(event.text)));
+  } finally {
+    release();
+    await teams.close();
+    f.close();
   }
 });

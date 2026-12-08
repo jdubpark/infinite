@@ -207,6 +207,7 @@ function parseStoredTeam(expectedId: string): (raw: unknown) => Stored {
 
 export class TeamRestore {
   private readonly stops = new RestoredCommandStops(() => this.host.options?.now?.() ?? Date.now());
+  private readonly restoredReads = new WeakSet<PendingOperation>();
   constructor(private readonly host: RestoreHost) {}
   private dispositionObsoletePermissionResult(stored: Stored) {
     stored.pending = undefined;
@@ -217,6 +218,10 @@ export class TeamRestore {
     this.host.save(stored);
   }
   async resumeReadWorkspace(stored: Stored, prefix: TeamCommand | undefined) {
+    if (stored.pending?.witness && this.restoredReads.has(stored.pending) && !readWorkspaceRecovery(stored, stored.pending)) {
+      this.restoredReads.delete(stored.pending);
+      this.stops.remember(stored.pending, false);
+    }
     await this.stops.settle(stored, prefix, this.host);
     const pending = stored.pending;
     if (pending && obsoletePermissionResult(stored, pending)) {
@@ -224,8 +229,9 @@ export class TeamRestore {
         this.dispositionObsoletePermissionResult(stored);
         return;
       }
+      if (process.platform === "linux" && pending.witness.boot === bootId() && pending.witness.boot !== "unsupported" && stored.census?.pendingId === pending.id) return;
       let census;
-      try { census = await (this.host.options?.processes ?? hostProcesses).census(pending.witness, pending.source?.cwd ?? teamRunDirectory(stored.run.workspace), prefix); }
+      try { census = await (this.host.options?.processes ?? hostProcesses).census(pending.witness, teamRunDirectory(stored.run.workspace), prefix); }
       catch (error) { this.host.diag.warnUnexpected("obsolete-permission-census", error); return; }
       if (stored.pending !== pending || !obsoletePermissionResult(stored, pending)) return;
       const found = censusCounts(census);
@@ -377,7 +383,10 @@ export class TeamRestore {
           delete stored.verificationRecovery;
           this.host.event(stored, stored.run.reason);
         }
-        if (stored.pending === pending && pending.witness && !resumingRead) this.stops.remember(pending, ["paused", "blocked", "cancelled"].includes(run.status));
+        if (stored.pending === pending && pending.witness) {
+          if (resumingRead) this.restoredReads.add(pending);
+          else this.stops.remember(pending, ["paused", "blocked", "cancelled"].includes(run.status));
+        }
         this.host.save(stored); this.host.trackBlocked(stored);
       }
       if (!stored.answersMarked) {

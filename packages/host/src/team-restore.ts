@@ -7,7 +7,7 @@ import { TEAM_ROLE_VALUES } from "./team-role.js";
 import type { EntryIngestQueue } from "./team-entry-ingest.js";
 import type { TeamSaveTracker } from "./team-activity.js";
 import { LEGACY_READ_ONLY_ROLE_CHANGED_FILES_REASON, TeamError } from "./team-workspace.js";
-import { stopFenced } from "./team-command-fence.js";
+import { RestoredCommandStops, stopFenced } from "./team-command-fence.js";
 import { censusCounts } from "./team-leftover.js";
 import { bootId, hostProcesses } from "./process-census.js";
 import { TeamReadPool } from "./team-read-pool.js";
@@ -206,11 +206,15 @@ function parseStoredTeam(expectedId: string): (raw: unknown) => Stored {
 }
 
 export class TeamRestore {
+  private readonly stops = new RestoredCommandStops(() => this.host.options?.now?.() ?? Date.now());
   constructor(private readonly host: RestoreHost) {}
   async resumeReadWorkspace(stored: Stored, prefix: TeamCommand | undefined) {
+    await this.stops.settle(stored, prefix, this.host);
     const pending = stored.pending, recovery = pending && readWorkspaceRecovery(stored, pending);
     if (!pending || !recovery) return;
-    const census = await (this.host.options?.processes ?? hostProcesses).census(recovery.witness, recovery.directory, prefix);
+    let census;
+    try { census = await (this.host.options?.processes ?? hostProcesses).census(recovery.witness, recovery.directory, prefix); }
+    catch (error) { this.host.diag.warnUnexpected("read-workspace-census", error); return; }
     if (stored.pending !== pending || !readWorkspaceRecovery(stored, pending)) return;
     const found = censusCounts(census);
     const counts = found.state === "ended" && prefix && pending.recording && recovery.witness.boot === bootId()
@@ -338,6 +342,7 @@ export class TeamRestore {
           delete stored.verificationRecovery;
           this.host.event(stored, stored.run.reason);
         }
+        if (stored.pending === pending && pending.witness) this.stops.remember(pending, ["paused", "blocked", "cancelled"].includes(run.status));
         this.host.save(stored); this.host.trackBlocked(stored);
       }
       if (!stored.answersMarked) {

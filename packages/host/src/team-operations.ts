@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { extendWitness, hostProcesses, liveWitness, newWitness, recordCommand } from "./process-census.js";
+import { captureWitnessDescendants } from "./host-processes.js";
+import { extendWitness, hostProcesses, liveWitness, newWitness, recordCommand, WITNESS_LIMIT } from "./process-census.js";
 import { commandStillRunningEvent, notedLeftover, settledLeftover } from "./team-leftover.js";
 import type { TeamMember, TeamPermissionRecoveryOutcome, TeamPermissionRecoveryRequest, TeamPermissionRecoveryStep, TeamRun } from "./team-types.js";
 import type { LinearService } from "./linear.js";
@@ -117,10 +118,12 @@ export class TeamOperations {
       this.host.sampleTimers.delete(timer);
       if (this.host.closed || !this.intent(stored, id) || !this.host.commands.has(stored.run.id)) return;
       const processes = this.host.options?.processes ?? hostProcesses;
-      void Promise.resolve().then(() => processes.table()).then(table => this.host.enqueue(stored.run.id, () => {
+      void Promise.resolve().then(() => processes.table()).then(table => this.host.enqueue(stored.run.id, async () => {
         const witness = this.intent(stored, id)?.witness;
-        if (this.host.closed || !witness) return;
-        if (extendWitness(witness, table)) this.host.save(stored);
+        if (this.host.closed || !witness || !this.host.commands.has(stored.run.id)) return;
+        const captured = await captureWitnessDescendants(witness, table, pid => processes.start(pid), WITNESS_LIMIT);
+        if (this.host.closed || this.intent(stored, id)?.witness !== witness) return;
+        if (extendWitness(witness, table) || captured) this.host.save(stored);
       })).catch(() => {}).finally(() => this.sampleWitness(stored, id, delays.slice(1)));
     }, delay);
     timer.unref();

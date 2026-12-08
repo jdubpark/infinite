@@ -148,8 +148,11 @@ export class RestoredCommandStops {
     }
     const at = new Date(this.now()).toISOString();
     let result: CensusResult;
-    try { result = await processes.census(witness, directory, prefix); }
-    catch (error) { result = censusFailure(error); }
+    if (pending.prefixed && !prefix) result = { ok: false, problem: "prefix-removed" };
+    else {
+      try { result = await processes.census(witness, directory, prefix); }
+      catch (error) { result = censusFailure(error); }
+    }
     if (!current()) return;
     censusEpochs.set(pending, (censusEpochs.get(pending) ?? 0) + 1);
     return applyOperationCensus(host, stored, at, censusCounts(result));
@@ -180,7 +183,9 @@ export class CommandFence {
     const looking = !witness && !held && filesystemEntryExists(teamRunDirectory(stored.run.workspace));
     const probe = looking ? directoryLeftover(at) : undefined, record = held ?? probe;
     const [operation, leftover] = await Promise.all([
-      pending && witness ? this.census(stored, `operation:${pending.id}:${epoch}`, witness) : undefined,
+      pending && witness ? (pending.prefixed && !this.host.config.teams?.commandPrefix
+        ? Promise.resolve<CensusResult>({ ok: false, problem: "prefix-removed" })
+        : this.census(stored, `operation:${pending.id}:${epoch}`, witness)) : undefined,
       record ? this.census(stored, probe ? "directory" : "leftover", record.witness, "all") : undefined,
     ]);
     const found = record && leftover && !(probe && !leftover.ok) ? { record, result: leftover } : undefined;

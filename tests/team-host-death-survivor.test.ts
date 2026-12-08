@@ -249,8 +249,8 @@ test("a restart after an early Resume on a prefixed command-stop-unconfirmed fai
   skip: notInSuite, timeout: 15_000,
 }, async t => {
   const f = schedulerFixture();
-  f.run.status = "blocked";
-  f.run.reason = COMMAND_STOP_UNCONFIRMED_REASON;
+  f.run.status = "planning";
+  delete f.run.reason;
   f.run.members.forEach(member => { member.status = "stopped"; });
   f.config.teams!.commandPrefix = { command: "/bin/false", args: [] };
   const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
@@ -276,6 +276,7 @@ test("a restart after an early Resume on a prefixed command-stop-unconfirmed fai
   try {
     teams.start();
     await teams.idle();
+    assert.equal(teams.get(id).reason, COMMAND_STOP_UNCONFIRMED_REASON);
     assert.equal(teams.get(id).resumable, false);
     for (let retry = 0; retry < ANCHOR_RETRIES; retry++) {
       await tick(failedAt + ANCHOR_SETTLE_MS + retry * ANCHOR_RETRY_MS);
@@ -296,7 +297,7 @@ test("a restart after an early Resume on a prefixed command-stop-unconfirmed fai
   }
 });
 
-test("removing an optional commandPrefix before restart retains the anchor settle window for prefixed operations", {
+test("removing an optional commandPrefix before restart retains the anchor settle window and marks the unprefixed census unknown", {
   skip: notInSuite, timeout: 15_000,
 }, async t => {
   const f = schedulerFixture();
@@ -309,14 +310,11 @@ test("removing an optional commandPrefix before restart retains the anchor settl
   witness.processes.push({ pid: child.pid!, start: start! });
   f.writeTeam({ pending: { id: randomUUID(), revision: f.run.revision, kind: "check", prefixed: true, witness } });
   const restoredAt = Date.now(), due = restoredAt + ANCHOR_SETTLE_MS;
-  let now = restoredAt, childExited = false;
-  child.once("exit", () => { childExited = true; });
+  let now = restoredAt, unprefixedCensusCalls = 0;
   const processes: HostProcesses = {
     table: readProcessTable,
     start: processStart,
-    census: async () => (!childExited && await processStart(child.pid!) === start)
-      ? { ok: true, findings: [{ pid: child.pid!, reason: "recorded-process" }] }
-      : { ok: true, findings: [] },
+    census: async () => { unprefixedCensusCalls++; return { ok: true, findings: [] }; },
   };
   t.mock.timers.enable({ apis: ["setInterval"] });
   const teams = new TeamService(f.config, f.key, f.manager as unknown as Manager, (_project, startRun) => startRun(), undefined, undefined, { processes, now: () => now });
@@ -330,9 +328,12 @@ test("removing an optional commandPrefix before restart retains the anchor settl
     const exited = once(child, "exit");
     await tick(due);
     await exited;
-    if (teams.get(id).pendingOperation?.processes !== "ended") await tick(due + ANCHOR_RETRY_MS);
     assert.equal(child.signalCode, "SIGKILL");
-    assert.equal(teams.get(id).pendingOperation?.processes, "ended");
+    assert.equal(unprefixedCensusCalls, 0);
+    assert.equal(teams.get(id).pendingOperation?.processes, "unknown");
+    const stated = await teams.processesEnded(id, { requestId: randomUUID() });
+    assert.equal(stated.pendingOperation?.processes, "unknown");
+    assert.ok(f.readRecord<Stored>("team", id).pending?.processesEnded);
   } finally {
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     await teams.close();

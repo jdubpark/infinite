@@ -6,10 +6,10 @@ import { pruneMemberPromptSections } from "./team-prompts.js";
 import { TEAM_ROLE_VALUES } from "./team-role.js";
 import type { EntryIngestQueue } from "./team-entry-ingest.js";
 import type { TeamSaveTracker } from "./team-activity.js";
-import { LEGACY_READ_ONLY_ROLE_CHANGED_FILES_REASON, TeamError } from "./team-workspace.js";
+import { COMMAND_STOP_UNCONFIRMED_REASON, LEGACY_READ_ONLY_ROLE_CHANGED_FILES_REASON, TeamError } from "./team-workspace.js";
 import { processesCleared, RestoredCommandStops, stopFenced } from "./team-command-fence.js";
 import { censusCounts } from "./team-leftover.js";
-import { bootId, hostProcesses } from "./process-census.js";
+import { bootId, hostProcesses, type CensusResult } from "./process-census.js";
 import { TeamReadPool } from "./team-read-pool.js";
 import { activeTeamRun, automaticRecoveryLimit, commitId, deliveredAtRevision, livePermissionRecoveryStatuses, teamRunDirectory, terminalPermissionCoordinator, timestamp, type TeamKernel } from "./team-kernel.js";
 import type { TeamDiagnostics } from "./team-diagnostics.js";
@@ -231,9 +231,12 @@ export class TeamRestore {
         return;
       }
       if (settledThisTick) return;
-      let census;
-      try { census = await (this.host.options?.processes ?? hostProcesses).census(pending.witness, teamRunDirectory(stored.run.workspace), prefix); }
-      catch (error) { this.host.diag.warnUnexpected("obsolete-permission-census", error); return; }
+      let census: CensusResult;
+      if (pending.prefixed && !prefix) census = { ok: false, problem: "prefix-removed" };
+      else {
+        try { census = await (this.host.options?.processes ?? hostProcesses).census(pending.witness, teamRunDirectory(stored.run.workspace), prefix); }
+        catch (error) { this.host.diag.warnUnexpected("obsolete-permission-census", error); return; }
+      }
       if (stored.pending !== pending || !obsoletePermissionResult(stored, pending)) return;
       const found = censusCounts(census);
       const counts = found.state === "ended" && (pending.prefixed ?? Boolean(prefix)) && pending.recording && pending.witness.boot === bootId()
@@ -251,9 +254,12 @@ export class TeamRestore {
     }
     const recovery = pending && readWorkspaceRecovery(stored, pending);
     if (!pending || !recovery) return;
-    let census;
-    try { census = await (this.host.options?.processes ?? hostProcesses).census(recovery.witness, recovery.directory, prefix); }
-    catch (error) { this.host.diag.warnUnexpected("read-workspace-census", error); return; }
+    let census: CensusResult;
+    if (pending.prefixed && !prefix) census = { ok: false, problem: "prefix-removed" };
+    else {
+      try { census = await (this.host.options?.processes ?? hostProcesses).census(recovery.witness, recovery.directory, prefix); }
+      catch (error) { this.host.diag.warnUnexpected("read-workspace-census", error); return; }
+    }
     if (stored.pending !== pending || !readWorkspaceRecovery(stored, pending)) return;
     const found = censusCounts(census);
     const counts = found.state === "ended" && (pending.prefixed ?? Boolean(prefix)) && pending.recording && recovery.witness.boot === bootId()
@@ -333,6 +339,7 @@ export class TeamRestore {
         } else if (stopFenced(stored)) {
           run.status = "blocked";
           stored.halt = "block";
+          run.reason ??= COMMAND_STOP_UNCONFIRMED_REASON;
           this.host.event(stored, "The host restarted while a configured command it had stopped may still run. The run keeps its reason and its record of that operation's processes.");
         } else if (resumingRead) {
           this.host.event(stored, "The host will check for remaining processes before resuming the read-only workspace operation.");

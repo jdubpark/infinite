@@ -9,7 +9,7 @@ import { hostUsesSplitIdentity, missingTeamExecutionIdentity, profileUsesSplitId
 import { MainCheckService } from "../packages/host/src/main-check.js";
 import { emptyRecord, type MainCheckRecord } from "../packages/host/src/main-check-state.js";
 import { Manager } from "../packages/host/src/manager.js";
-import { hostProcesses } from "../packages/host/src/process-census.js";
+import { bootId, hostProcesses } from "../packages/host/src/process-census.js";
 import { RepoEnrollmentService } from "../packages/host/src/repo-enrollment.js";
 import { missingRunExecutionIdentity } from "../packages/host/src/team-creator.js";
 import type { Stored } from "../packages/host/src/teams.js";
@@ -567,4 +567,94 @@ test("main-check waits on execution-identity for non-sudo split-identity launche
   assert.equal(after.retiring?.length, 1, "retiring workspace is preserved while split-identity commandPrefix is missing");
   assert.equal(censusCalls, 0, "main-check retirement skips incomplete unprefixed census");
   assert.equal(removeCalls, 0, "main-check retirement does not remove workspace as API account");
+});
+
+test("witnessed obsolete permission-review result keeps its witness across missing-prefix restarts until prefixed census clears it", async t => {
+  const f = schedulerFixture();
+  t.after(() => f.close());
+  const receipts = join(f.config.stateDir, "..", "perm-prefix-receipts");
+  mkdirSync(receipts, { mode: 0o700 });
+  f.config.agents.codex = { command: "/usr/local/bin/doas", args: ["-u", "agent", "codex"] };
+  f.run.provider = "codex";
+  f.run.members[0]!.provider = "codex";
+  f.run.headCommit = f.run.baseCommit;
+  const coordinatorId = randomUUID(), coordinatorSession = randomUUID(), decisionId = randomUUID(), pendingId = randomUUID();
+  f.run.members.push({
+    ...f.run.members[0]!,
+    memberId: coordinatorId,
+    role: "permission-coordinator",
+    title: "Permission coordinator",
+    sessionId: coordinatorSession,
+    status: "stopped",
+    report: { kind: "permission-decision", decisionId, verdict: "approve-once", summary: "Safe." },
+  });
+  f.run.permissionDecisions = [{
+    id: decisionId,
+    revision: 1,
+    policyHash: "policy-1",
+    targetMemberId: f.run.members[0]!.memberId,
+    targetSessionId: f.run.members[0]!.sessionId,
+    targetCwd: f.run.workspace,
+    promptId: 1,
+    promptHash: "ph-1",
+    evidenceHash: "eh-1",
+    authorityHash: "auth-1",
+    prompt: { id: 1, kind: "permission", title: "Allow tool?", options: [{ index: 1, label: "Allow" }], acceptsText: false, source: "hook" },
+    option: 1,
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    coordinatorMemberId: coordinatorId,
+    coordinatorSessionId: coordinatorSession,
+    answerRequestId: randomUUID(),
+    status: "reviewing",
+  }];
+  f.writeTeam({
+    pending: {
+      id: pendingId,
+      revision: 1,
+      kind: "result",
+      source: { memberId: coordinatorId, role: "permission-coordinator", workspace: "integration", cwd: f.run.workspace, baseCommit: f.run.baseCommit, headCommit: f.run.headCommit },
+      witness: { boot: bootId(), processes: [{ pid: 999999, start: "1" }], groups: [], sessions: [] },
+    },
+  });
+  delete f.config.teams!.commandPrefix;
+
+  let unprefixedCensus = 0;
+  const firstRestart = f.openTeam({
+    processes: { ...hostProcesses, census: async () => { unprefixedCensus += 1; return { ok: true, findings: [] }; } },
+  });
+  const firstHost = firstRestart as unknown as { record(id: string): Stored; step(stored: Stored): Promise<void> };
+  await firstHost.step(firstHost.record(f.run.id));
+  await firstRestart.close();
+  assert.equal(unprefixedCensus, 0);
+  const afterFirst = f.readRecord<Stored>("team", f.run.id);
+  assert.equal(afterFirst.run.permissionDecisions?.[0]?.status, "stale");
+  assert.equal(afterFirst.pending?.id, pendingId);
+
+  f.config.teams!.commandPrefix = prefixCommand(receipts);
+  let live = true;
+  let prefixedCensus = 0;
+  const secondRestart = f.openTeam({
+    processes: {
+      ...hostProcesses,
+      table: async () => ({ boot: bootId(), rows: [] }),
+      census: async (_witness, _dir, prefix) => {
+        assert.ok(prefix);
+        prefixedCensus += 1;
+        return live ? { ok: true, findings: [{ pid: 999999, reason: "recorded-process" }] } : { ok: true, findings: [] };
+      },
+    },
+  });
+  const secondHost = secondRestart as unknown as { record(id: string): Stored; step(stored: Stored): Promise<void> };
+  assert.equal(secondHost.record(f.run.id).pending?.id, pendingId, "second restart retains pending witness until prefixed census clears it");
+  await secondHost.step(secondHost.record(f.run.id));
+  assert.equal(secondHost.record(f.run.id).pending?.id, pendingId, "live process keeps pending witness fenced");
+  live = false;
+  await waitFor(async () => {
+    await secondHost.step(secondHost.record(f.run.id));
+    return secondHost.record(f.run.id).pending === undefined;
+  }, Boolean, 5_000);
+  assert.equal(secondHost.record(f.run.id).run.status, "planning");
+  assert.ok(prefixedCensus >= 2);
+  await secondRestart.close();
+  await secondRestart.idle();
 });

@@ -7,11 +7,11 @@ import { TEAM_ROLE_VALUES } from "./team-role.js";
 import type { EntryIngestQueue } from "./team-entry-ingest.js";
 import type { TeamSaveTracker } from "./team-activity.js";
 import { LEGACY_READ_ONLY_ROLE_CHANGED_FILES_REASON, TeamError } from "./team-workspace.js";
-import { RestoredCommandStops, stopFenced } from "./team-command-fence.js";
+import { processesCleared, RestoredCommandStops, stopFenced } from "./team-command-fence.js";
 import { censusCounts } from "./team-leftover.js";
 import { bootId, hostProcesses } from "./process-census.js";
 import { TeamReadPool } from "./team-read-pool.js";
-import { activeTeamRun, automaticRecoveryLimit, commitId, deliveredAtRevision, livePermissionRecoveryStatuses, terminalPermissionCoordinator, timestamp, type TeamKernel } from "./team-kernel.js";
+import { activeTeamRun, automaticRecoveryLimit, commitId, deliveredAtRevision, livePermissionRecoveryStatuses, teamRunDirectory, terminalPermissionCoordinator, timestamp, type TeamKernel } from "./team-kernel.js";
 import type { TeamDiagnostics } from "./team-diagnostics.js";
 import { automaticOperationRecoveryCodes, interruptedOperationReason, recoverableOperationFailure, recoverableUnattributedResult } from "./team-recovery.js";
 import { agentQuestionReason, invalidNoChangeReason } from "./team-consumer.js";
@@ -208,9 +208,41 @@ function parseStoredTeam(expectedId: string): (raw: unknown) => Stored {
 export class TeamRestore {
   private readonly stops = new RestoredCommandStops(() => this.host.options?.now?.() ?? Date.now());
   constructor(private readonly host: RestoreHost) {}
+  private dispositionObsoletePermissionResult(stored: Stored) {
+    stored.pending = undefined;
+    stored.halt = undefined;
+    stored.run.status = "planning"; stored.run.reason = undefined; stored.run.blockCode = undefined;
+    delete stored.census;
+    this.host.event(stored, "A retained permission-review result was dispositioned because its one-shot decision is already terminal. Its report and unavailable session record remain in history; no permission answer or report was replayed.");
+    this.host.save(stored);
+  }
   async resumeReadWorkspace(stored: Stored, prefix: TeamCommand | undefined) {
     await this.stops.settle(stored, prefix, this.host);
-    const pending = stored.pending, recovery = pending && readWorkspaceRecovery(stored, pending);
+    const pending = stored.pending;
+    if (pending && obsoletePermissionResult(stored, pending)) {
+      if (!pending.witness || processesCleared(stored)) {
+        this.dispositionObsoletePermissionResult(stored);
+        return;
+      }
+      let census;
+      try { census = await (this.host.options?.processes ?? hostProcesses).census(pending.witness, pending.source?.cwd ?? teamRunDirectory(stored.run.workspace), prefix); }
+      catch (error) { this.host.diag.warnUnexpected("obsolete-permission-census", error); return; }
+      if (stored.pending !== pending || !obsoletePermissionResult(stored, pending)) return;
+      const found = censusCounts(census);
+      const counts = found.state === "ended" && prefix && pending.recording && pending.witness.boot === bootId()
+        ? { state: "unknown" as const, detail: "The host restarted while starting a wrapped command, before all its processes were recorded." } : found;
+      if (counts.state !== "ended" && !(counts.state === "unknown" && pending.processesEnded)) {
+        if (stored.census?.pendingId !== pending.id || stored.census.state !== counts.state) {
+          stored.census = { pendingId: pending.id, at: timestamp(), ...counts };
+          this.host.event(stored, "The host is waiting for the interrupted permission-review workspace operation to end.");
+          this.host.save(stored);
+        }
+        return;
+      }
+      this.dispositionObsoletePermissionResult(stored);
+      return;
+    }
+    const recovery = pending && readWorkspaceRecovery(stored, pending);
     if (!pending || !recovery) return;
     let census;
     try { census = await (this.host.options?.processes ?? hostProcesses).census(recovery.witness, recovery.directory, prefix); }
@@ -279,6 +311,7 @@ export class TeamRestore {
       if (stored.pending) {
         stored.run.checks = stored.run.checks.map(check => check.status === "running" ? { ...check, status: "interrupted", finishedAt: timestamp() } : check);
         const pending = stored.pending, run = stored.run;
+        const resumingRead = Boolean(readWorkspaceRecovery(stored, pending));
         const recoverableMarker = validVerificationRecovery(stored);
         const legacyGuardFailure = run.reason === LEGACY_READ_ONLY_ROLE_CHANGED_FILES_REASON;
         const legacyCompletedCheck = run.status === "blocked" && legacyGuardFailure && pending.kind === "check" &&
@@ -294,14 +327,16 @@ export class TeamRestore {
           run.status = "blocked";
           stored.halt = "block";
           this.host.event(stored, "The host restarted while a configured command it had stopped may still run. The run keeps its reason and its record of that operation's processes.");
-        } else if (readWorkspaceRecovery(stored, pending)) {
+        } else if (resumingRead) {
           this.host.event(stored, "The host will check for remaining processes before resuming the read-only workspace operation.");
         } else if (obsoletePermissionResult(stored, pending)) {
-          stored.pending = undefined;
-          stored.halt = undefined;
-          run.status = "planning"; run.reason = undefined; run.blockCode = undefined;
-          this.host.event(stored, "A retained permission-review result was dispositioned because its one-shot decision is already terminal. Its report and unavailable session record remain in history; no permission answer or report was replayed.");
-          this.host.save(stored);
+          if (!pending.witness || processesCleared(stored)) {
+            this.dispositionObsoletePermissionResult(stored);
+          } else {
+            stored.halt = undefined;
+            run.status = "planning"; run.reason = undefined; run.blockCode = undefined;
+            this.host.event(stored, "The host will check for remaining processes before dispositioning the terminal permission-review result.");
+          }
         } else if (recoverableOperationFailure(stored, pending) || recoverableUnattributedResult(stored, pending)) {
           const sourceMember = recoverableOperationFailure(stored, pending);
           if (!pending.failure) pending.failure = {
@@ -342,7 +377,7 @@ export class TeamRestore {
           delete stored.verificationRecovery;
           this.host.event(stored, stored.run.reason);
         }
-        if (stored.pending === pending && pending.witness) this.stops.remember(pending, ["paused", "blocked", "cancelled"].includes(run.status));
+        if (stored.pending === pending && pending.witness && !resumingRead) this.stops.remember(pending, ["paused", "blocked", "cancelled"].includes(run.status));
         this.host.save(stored); this.host.trackBlocked(stored);
       }
       if (!stored.answersMarked) {

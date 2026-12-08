@@ -775,3 +775,213 @@ test("an intent decision's Linear comments hold no checker text", { timeout: 450
     assert.deepEqual(linear.violations, []);
   } finally { service.close(); await linear.close(); rmSync(root, { recursive: true, force: true }); }
 });
+
+test("Linear Markdown normalization on poll, lost create, retitle, and legacy baseline stays synced while real and code edits block permanently", { timeout: 90000 }, async () => {
+  const linear = await startLinearServer();
+  const root = mkdtempSync(join(tmpdir(), "infinite-linear-md-norm-")), key = randomBytes(32);
+  const config = { stateDir: join(root, "state"), linear: { apiKeyFile: join(root, "linear-key"), endpoint: linear.endpoint },
+    projects: [{ id: "norm", name: "Norm", path: root, linear: { teamId: linear.teamId } }] } as unknown as Config;
+  writeFileSync(config.linear!.apiKeyFile, linear.apiKey, { mode: 0o600 });
+  let service = new LinearService(config, key);
+  const makeRun = (objective: string, title = "Normalize requirements") => ({ id: randomUUID(), projectId: "norm", title, objective, status: "implementing",
+    revision: 1, members: [], checks: [], steering: [], decisions: [] } as unknown as TeamRun);
+  const poll = async (run: TeamRun, title = run.title) => {
+    const before = linear.calls.filter(call => call.operation === "InfiniteLinearIssues").length;
+    service.updateTeam({ ...run, title, members: [{ memberId: randomUUID(), status: "queued" }] } as unknown as TeamRun, true);
+    service.getTeam(run.id, true);
+    await waitFor(async () => linear.calls.filter(call => call.operation === "InfiniteLinearIssues").length, count => count > before, 15000);
+    return waitFor(async () => service.getTeam(run.id), value => value?.status === "synced" || value?.status === "blocked", 15000);
+  };
+  const rawObjective = "Overview   \t\n\n\nKeep [local path omitted] and foo_bar and https://example.com/a_b and https://example.com/c\n- First item  \n  - Nested item\t\nSee [docs](https://example.com/a) and [guide](guide) and <https://example.com/b\\_c>\n\n   \n\t\n```ts\nconst x = 1;  \n    ```\n+ inside\n\n\nconst y = 2;\n```\n\n\n~~~ts\n* keep = 1;\n\n\nconst q = 2;\n~~~\n\n> ```ts\n> + qkeep\n>\n>\n> const z = 1;  \n> ```\n\n    + ind\n\n\n    const k = 1;  \n\nMatch `first\na\\.b` and ``c\\.d`` and ```e\\.f``` only";
+  const normalizedObjective = "Overview\n\nKeep \\[local path omitted\\] and foo\\_bar and [https://example.com/a\\_b](<https://example.com/a_b>) and <https://example.com/c>\n* First item\n  + Nested item\nSee [docs](https://example.com/a) and [guide](guide) and <https://example.com/b\\_c>\n\n```ts\nconst x = 1;  \n    ```\n+ inside\n\n\nconst y = 2;\n```\n\n~~~ts\n* keep = 1;\n\n\nconst q = 2;\n~~~\n\n> ```ts\n> + qkeep\n>\n>\n> const z = 1;  \n> ```\n\n    + ind\n\n\n    const k = 1;  \n\nMatch `first\na\\.b` and ``c\\.d`` and ```e\\.f``` only";
+  try {
+    service.start();
+    const run = makeRun(rawObjective);
+    service.updateTeam(run, true);
+    assert.equal(await waitFor(async () => service.getTeam(run.id)?.status, status => status === "synced" || status === "blocked", 15000), "synced");
+    const issueId = service.getTeam(run.id)!.issue!.id, originalDescription = linear.issues.get(issueId)!.description;
+
+    linear.editIssue(issueId, { description: normalizedObjective });
+    const afterNormPoll = await poll(run);
+    assert.equal(afterNormPoll.status, "synced", afterNormPoll.reason);
+    assert.equal(afterNormPoll.issue?.description, normalizedObjective);
+
+    linear.editOnNextTitleUpdate({ description: rawObjective });
+    service.updateTeam({ ...run, title: "Normalized retitle" }, true);
+    const afterRetitle = await waitFor(async () => service.getTeam(run.id),
+      value => value?.status === "blocked" || (value?.status === "synced" && value.issue?.title === "Normalized retitle"), 15000);
+    assert.equal(afterRetitle.status, "synced", afterRetitle.reason);
+
+    linear.editIssue(issueId, { description: normalizedObjective.replace("Overview", "Changed overview") });
+    const blockedProse = await poll(run, "Normalized retitle");
+    assert.equal(blockedProse.status, "blocked");
+    assert.match(blockedProse.reason!, /requirements or parent changed/);
+
+    linear.editIssue(issueId, { description: originalDescription });
+    const afterRevert = await poll(run, "Normalized retitle");
+    assert.equal(afterRevert.status, "blocked", "A genuinely blocked run must never unblock on revert");
+    assert.equal(afterRevert.issue?.description, originalDescription);
+
+    linear.dropNextResponse("InfiniteLinearIssueCreate");
+    const recovered = makeRun(rawObjective, "Recovered markdown");
+    service.updateTeam(recovered, true);
+    await waitFor(async () => linear.lostResponses.length, count => count === 1, 15000);
+    linear.editIssue(linear.lostResponses[0].id, { description: normalizedObjective });
+    linear.restore();
+    const recoveredStatus = await waitFor(async () => service.getTeam(recovered.id), value => value?.status === "synced" || value?.status === "blocked", 20000);
+    assert.equal(recoveredStatus.status, "synced", recoveredStatus.reason);
+
+    for (const [label, mutated] of [
+      ["fenced blank line collapse", normalizedObjective.replace("+ inside\n\n\nconst y = 2;", "+ inside\n\nconst y = 2;")],
+      ["fenced trailing space strip", normalizedObjective.replace("const x = 1;  ", "const x = 1;")],
+      ["four-space closer inside fence", normalizedObjective.replace("+ inside", "- inside")],
+      ["tilde fenced blank line collapse", normalizedObjective.replace("* keep = 1;\n\n\nconst q = 2;", "* keep = 1;\n\nconst q = 2;")],
+      ["tilde fenced bullet marker edit", normalizedObjective.replace("* keep = 1;", "- keep = 1;")],
+      ["quoted fence marker edit", normalizedObjective.replace("> + qkeep", "> - qkeep")],
+      ["quoted fence blank collapse", normalizedObjective.replace("> + qkeep\n>\n>\n> const z", "> + qkeep\n>\n> const z")],
+      ["indented code marker edit", normalizedObjective.replace("    + ind", "    - ind")],
+      ["indented code blank collapse", normalizedObjective.replace("    + ind\n\n\n    const k", "    + ind\n\n    const k")],
+      ["multiline inline code edit", normalizedObjective.replace("`first\na\\.b`", "`first\na.b`")],
+      ["double-backtick inline edit", normalizedObjective.replace("``c\\.d``", "``c.d``")],
+      ["triple-backtick inline edit", normalizedObjective.replace("```e\\.f```", "```e.f```")],
+      ["escaped inline code edit", normalizedObjective.replace("``c\\.d``", "\\`\\`c\\.d\\`\\`")],
+      ["real link target edit", normalizedObjective.replace("https://example.com/a)", "https://example.com/b)")],
+      ["escaped active link edit", normalizedObjective.replace("[docs](https://example.com/a)", "\\[docs\\](https://example.com/a)")],
+      ["relative link fold edit", normalizedObjective.replace("[guide](guide)", "guide")],
+      ["angle autolink backslash edit", normalizedObjective.replace("<https://example.com/b\\_c>", "<https://example.com/b_c>")],
+    ] as const) {
+      const target = makeRun(rawObjective, `Check ${label}`);
+      service.updateTeam(target, true);
+      assert.equal(await waitFor(async () => service.getTeam(target.id)?.status, status => status === "synced" || status === "blocked", 15000), "synced");
+      linear.editIssue(service.getTeam(target.id)!.issue!.id, { description: mutated });
+      const checked = await poll(target);
+      assert.equal(checked.status, "blocked", `Expected block for ${label}`);
+      assert.match(checked.reason!, /requirements or parent changed/);
+    }
+
+    linear.dropNextResponse("InfiniteLinearIssueCreate");
+    const unclosed = makeRun("```ts\nconst e = 1;  \n\n", "Unclosed fence check");
+    service.updateTeam(unclosed, true);
+    await waitFor(async () => linear.lostResponses.length, count => count === 2, 15000);
+    linear.editIssue(linear.lostResponses[1].id, { description: "```ts\nconst e = 1;\n" });
+    linear.restore();
+    const unclosedStatus = await waitFor(async () => service.getTeam(unclosed.id), value => value?.status === "synced" || value?.status === "blocked", 20000);
+    assert.equal(unclosedStatus.status, "blocked", "Trimming an unclosed fence must block");
+    assert.match(unclosedStatus.reason!, /no longer matches the saved requirements/);
+
+    const legacy = makeRun(rawObjective, "Legacy markdown baseline");
+    const legacyAttack = makeRun("[https://example.com/x](https://example.com/x)", "Legacy first-poll attack");
+    service.updateTeam(legacy, true); service.updateTeam(legacyAttack, true);
+    assert.equal(await waitFor(async () => service.getTeam(legacy.id)?.status, status => status === "synced", 15000), "synced");
+    assert.equal(await waitFor(async () => service.getTeam(legacyAttack.id)?.status, status => status === "synced", 15000), "synced");
+    const legacyHash = (iss: { title: string; description: string; team: { id: string }; parent: { id: string } | null }) =>
+      createHash("sha256").update(JSON.stringify({ title: iss.title, description: (iss.description ?? "").replace(/\r\n/g, "\n").trim(), teamId: iss.team.id, parentId: iss.parent?.id ?? null })).digest("hex");
+    const legacyId = service.getTeam(legacy.id)!.issue!.id, attackId = service.getTeam(legacyAttack.id)!.issue!.id;
+    service.close();
+    for (const [runId, issId] of [[legacy.id, legacyId], [legacyAttack.id, attackId]] as const) {
+      const rp = join(config.stateDir, "linear", `team-${runId}.sealed`), rk = `linear:team:${runId}`;
+      const st = unseal<{ baseline?: string } & Record<string, unknown>>(key, rk, readFileSync(rp, "utf8"));
+      st.baseline = legacyHash(linear.issues.get(issId)!); writeSealed(rp, key, rk, st);
+    }
+    linear.editIssue(legacyId, { description: normalizedObjective });
+    linear.editIssue(attackId, { description: "\\[https://example.com/x\\](https://example.com/x)" });
+    service = new LinearService(config, key);
+    service.start();
+    const upgraded = await poll(legacy);
+    assert.equal(upgraded.status, "synced", upgraded.reason);
+    const attackPolled = await poll(legacyAttack);
+    assert.equal(attackPolled.status, "blocked", "First poll after legacy upgrade must block unauthorized escaped-link edit");
+    assert.match(attackPolled.reason!, /requirements or parent changed/);
+    linear.editIssue(legacyId, { description: normalizedObjective.replace("Overview", "Edited after upgrade") });
+    const afterUpgradeEdit = await poll(legacy);
+    assert.equal(afterUpgradeEdit.status, "blocked");
+    assert.match(afterUpgradeEdit.reason!, /requirements or parent changed/);
+    assert.deepEqual(linear.violations, []);
+  } finally { service.close(); await linear.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("Linear evidence comments accept Markdown normalization on create and retry while rejecting content edits", { timeout: 60000 }, async () => {
+  const linear = await startLinearServer();
+  const root = mkdtempSync(join(tmpdir(), "infinite-linear-comment-norm-"));
+  const config = { stateDir: join(root, "state"), linear: { apiKeyFile: join(root, "linear-key"), endpoint: linear.endpoint },
+    projects: [{ id: "comment-norm", name: "Comment Norm", path: root, linear: { teamId: linear.teamId } }] } as unknown as Config;
+  writeFileSync(config.linear!.apiKeyFile, linear.apiKey, { mode: 0o600 });
+  const service = new LinearService(config, randomBytes(32));
+  const run = { id: randomUUID(), projectId: "comment-norm", title: "Evidence check", objective: "Verify evidence comments", status: "implementing",
+    revision: 1, members: [], checks: [], steering: [], decisions: [] } as unknown as TeamRun;
+  const normalizeBody = (body: string) => body.replace(/\[local path omitted\]/g, "\\[local path omitted\\]").replace(/\n{3,}/g, "\n\n")
+    .replace(/[ \t]+$/gm, "").replace(/^([ \t]*)- /gm, "$1* ").replace(/(?<![\[(<])https?:\/\/[^\s)>]+/g, url => `[${url}](<${url}>)`);
+  try {
+    service.start();
+    service.updateTeam(run, true);
+    assert.equal(await waitFor(async () => service.getTeam(run.id)?.status, status => status === "synced" || status === "blocked", 15000), "synced");
+    const issueId = service.getTeam(run.id)!.issue!.id;
+
+    linear.dropNextResponse("InfiniteLinearCommentCreate", "User direction for feature revision 2");
+    const directionText = "Check [local path omitted]   \n\n\n- Keep https://example.com/spec\n\n```ts\nconst a = 1;\n\n\nconst b = 2;\n```\n\nMatch `a\\.b`";
+    service.updateTeam({ ...run, steering: [{ revision: 2, text: directionText, createdAt: new Date().toISOString() }] } as unknown as TeamRun, true);
+    await waitFor(async () => linear.lostResponses.length, count => count === 1, 15000);
+    const lost = linear.lostResponses[0], storedComment = linear.comments.get(lost.id)!;
+    const [head, codeAndTail] = storedComment.body.split("```ts\n");
+    storedComment.body = `${normalizeBody(head)}\`\`\`ts\n${codeAndTail}`;
+    linear.restore();
+
+    const reconciled = await waitFor(async () => service.getTeam(run.id),
+      value => value?.status === "blocked" || (value?.status === "synced" && linear.calls.some(call => call.operation === "InfiniteLinearComment" && call.variables.filter?.id?.eq === lost.id)), 20000);
+    assert.equal(reconciled.status, "synced", reconciled.reason);
+    assert.equal(linear.calls.filter(call => call.operation === "InfiniteLinearCommentCreate" && call.variables.input?.id === lost.id).length, 1);
+
+    const directCalls: string[] = [];
+    const directServer = createServer(async (request, response) => {
+      let body = ""; for await (const chunk of request) body += chunk;
+      const parsed = JSON.parse(body), op = parsed.operationName;
+      directCalls.push(op);
+      const reply = (data: unknown) => response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ data }));
+      if (op === "InfiniteLinearIssueCreate") {
+        const input = parsed.variables.input;
+        reply({ issueCreate: { success: true, issue: { id: input.id, identifier: "NORM-1", url: "https://linear.app/example/issue/NORM-1",
+          title: input.title, description: input.description, updatedAt: new Date().toISOString(), archivedAt: null,
+          team: { id: linear.teamId }, project: null, parent: null, state: { id: randomUUID(), name: "Todo", type: "unstarted" } } } });
+        return;
+      }
+      if (op === "InfiniteLinearCommentCreate") {
+        const input = parsed.variables.input;
+        reply({ commentCreate: { success: true, comment: { id: input.id, issue: { id: input.issueId }, body: normalizeBody(input.body) } } });
+        return;
+      }
+      reply({ issues: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } });
+    });
+    await new Promise<void>((resolve, reject) => { directServer.once("error", reject); directServer.listen(0, "127.0.0.1", resolve); });
+    const addr = directServer.address() as { port: number }, directRoot = mkdtempSync(join(tmpdir(), "infinite-linear-direct-comment-"));
+    const directKeyFile = join(directRoot, "linear-key"); writeFileSync(directKeyFile, linear.apiKey, { mode: 0o600 });
+    const directService = new LinearService({ stateDir: join(directRoot, "state"), linear: { apiKeyFile: directKeyFile, endpoint: `http://127.0.0.1:${addr.port}/graphql` },
+      projects: [{ id: "direct", name: "Direct", path: directRoot, linear: { teamId: linear.teamId } }] } as unknown as Config, randomBytes(32));
+    try {
+      const directRun = { id: randomUUID(), projectId: "direct", title: "Direct comment", objective: "Test direct create", status: "implementing",
+        revision: 1, members: [], checks: [], steering: [{ revision: 2, text: "Use [local path omitted]   \n\n\n- item", createdAt: new Date().toISOString() }], decisions: [] } as unknown as TeamRun;
+      directService.start(); directService.updateTeam(directRun, true);
+      const directSynced = await waitFor(async () => directService.getTeam(directRun.id),
+        value => value?.status === "blocked" || (value?.status === "synced" && directCalls.includes("InfiniteLinearCommentCreate")), 15000);
+      assert.equal(directSynced.status, "synced", directSynced.reason);
+    } finally {
+      directService.close(); directServer.closeAllConnections();
+      await new Promise<void>(resolve => directServer.close(() => resolve()));
+      rmSync(directRoot, { recursive: true, force: true });
+    }
+
+    linear.dropNextResponse("InfiniteLinearCommentCreate", "User direction for feature revision 3");
+    service.updateTeam({ ...run, steering: [
+      { revision: 2, text: directionText, createdAt: new Date().toISOString() },
+      { revision: 3, text: "Keep `first\na\\.b` intact", createdAt: new Date().toISOString() },
+    ] } as unknown as TeamRun, true);
+    await waitFor(async () => linear.lostResponses.length, count => count === 2, 15000);
+    const altered = linear.comments.get(linear.lostResponses[1].id)!;
+    altered.body = altered.body.replace("`first\na\\.b`", "`first\na.b`");
+    linear.restore();
+
+    const conflicted = await waitFor(async () => service.getTeam(run.id), value => value?.status === "blocked", 20000);
+    assert.match(conflicted.reason!, /evidence receipt conflicts/);
+    assert.equal(linear.issues.get(issueId)!.id, issueId);
+    assert.deepEqual(linear.violations, []);
+  } finally { service.close(); await linear.close(); rmSync(root, { recursive: true, force: true }); }
+});

@@ -10,6 +10,7 @@ import type { TeamRun, TeamView } from "./team-types.js";
 import type { LinearBridgeStatus, LinearIssueView, LinearLimitView, LinearTrackingView } from "./linear-types.js";
 import { unsealWith, writeSealed } from "./vault.js";
 import { recommendationLine } from "./question-recommendation.js";
+import { markdownNormalized, normalized } from "./linear-markdown.js";
 
 const endpoint = "https://api.linear.app/graphql";
 const freshnessMs = 30000;
@@ -109,18 +110,12 @@ const terminalStatuses = new Set(["ready-for-review", "merged", "no-change", "no
 const evidenceStatuses = new Set([...terminalStatuses, "needs-input", "paused"]);
 const RETITLE_SENT_LIMIT = 16;
 const MAX_DELIVERED_KEYS = 4096;
-const normalized = (value: string | null) => (value ?? "").replace(/\r\n/g, "\n").trim();
-const createMatchNormalized = (value: string | null) => {
-  let fenced = false;
-  return normalized(value).split("\n").map(line => {
-    if (/^[ \t]*(?:```|~~~)/.test(line)) { fenced = !fenced; return line; }
-    if (fenced) return line;
-    return line.replace(/^([ \t]*)[-*+](?= )/, "$1-").split(/(`[^`]*`)/).map((part, index) => index % 2 ? part
-      : part.replace(/\[([^\]]+)\]\(<\1>\)/g, "$1").replace(/\[([^\]]+)\]\(\1\)/g, "$1").replace(/\\([!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~])/g, "$1")).join("");
-  }).join("\n");
-};
-const scopeHash = (issue: Issue, linearProjectId?: string) => hash({ title: issue.title, description: normalized(issue.description), teamId: issue.team.id,
+const legacyScopeHash = (issue: Issue, linearProjectId?: string) => hash({ title: issue.title, description: normalized(issue.description), teamId: issue.team.id,
   ...(linearProjectId !== undefined ? { projectId: issue.project?.id ?? null } : {}), parentId: issue.parent?.id ?? null });
+const scopeHash = (issue: Issue, linearProjectId?: string) => hash({ format: "markdown-v1", title: issue.title, description: markdownNormalized(issue.description), teamId: issue.team.id,
+  ...(linearProjectId !== undefined ? { projectId: issue.project?.id ?? null } : {}), parentId: issue.parent?.id ?? null });
+const baselineMatches = (baseline: string, issue: Issue, linearProjectId?: string) =>
+  baseline === scopeHash(issue, linearProjectId) || baseline === legacyScopeHash(issue, linearProjectId);
 
 export function sharedText(value: string) {
   return value.replace(/(?:\/(?:Users|home|tmp|private\/tmp|private\/var|var\/folders)\/|~\/|[A-Za-z]:\\)[^\s<>"'`]+/g, "[local path omitted]");
@@ -394,7 +389,7 @@ export class LinearService {
     if (issue.team.id !== stored.teamId || (stored.linearProjectId !== undefined && issue.project?.id !== stored.linearProjectId)
       || (!stored.existing && (issue.id !== stored.create.id || (issue.parent?.id ?? undefined) !== stored.create.parentId)))
       stored.blocked ??= "The Linear issue belongs to a different team, project, or parent. Its execution binding cannot be used.";
-    if (!created && !stored.baseline && !stored.existing && (issue.title !== stored.create.title || createMatchNormalized(issue.description) !== createMatchNormalized(stored.create.description)))
+    if (!created && !stored.baseline && !stored.existing && (issue.title !== stored.create.title || markdownNormalized(issue.description) !== markdownNormalized(stored.create.description)))
       stored.blocked ??= "The created Linear issue no longer matches the saved requirements. Start a newly approved run.";
     if (issue.archivedAt || !["triage", "backlog", "unstarted", "started"].includes(issue.state.type))
       stored.blocked ??= "The Linear issue is closed, archived, or uses an unsupported workflow state. Further execution is stopped.";
@@ -403,7 +398,7 @@ export class LinearService {
       const sent = Boolean(stored.retitleSent?.some(value => value.title === issue.title)) && issue.title !== prior?.title;
       if ((stored.retitle || stored.retitleSent?.length || sent) && prior && (issue.project?.id ?? null) !== (prior.project?.id ?? null))
         stored.blocked ??= "The Linear issue requirements or parent changed. Review the updated issue and start a newly approved run.";
-      if (!stored.blocked && sent && stored.baseline && prior && stored.baseline === scopeHash(prior, stored.linearProjectId)
+      if (!stored.blocked && sent && stored.baseline && prior && baselineMatches(stored.baseline, prior, stored.linearProjectId)
         && scopeHash(issue, stored.linearProjectId) === scopeHash({ ...prior, title: issue.title }, stored.linearProjectId)) {
         stored.baseline = scopeHash(issue, stored.linearProjectId);
         stored.retitleFailures = 0; stored.retitleRetryAt = 0;
@@ -413,7 +408,14 @@ export class LinearService {
         stored.retitle = undefined; stored.retitleFailures = 0; stored.retitleRetryAt = 0;
       }
     }
-    if (stored.baseline && stored.baseline !== scopeHash(issue, stored.linearProjectId)) stored.blocked ??= "The Linear issue requirements or parent changed. Review the updated issue and start a newly approved run.";
+    if (stored.baseline) {
+      const current = scopeHash(issue, stored.linearProjectId);
+      if (stored.baseline !== current) {
+        if (!stored.blocked && prior && stored.baseline === legacyScopeHash(prior, stored.linearProjectId)
+          && current === scopeHash(prior, stored.linearProjectId)) stored.baseline = current;
+        else stored.blocked ??= "The Linear issue requirements or parent changed. Review the updated issue and start a newly approved run.";
+      }
+    }
     stored.issue = issue; stored.baseline ??= scopeHash(issue, stored.linearProjectId); stored.checkedAt = new Date().toISOString();
     this.clock(stored).verified = generation; this.clock(stored).readRequested = false; this.success(stored);
   }
@@ -603,7 +605,7 @@ export class LinearService {
   private async deliver(stored: Stored, comment: Comment) {
     const verify = (value: unknown) => {
       const received = commentSchema.parse(value);
-      if (received.id !== comment.id || received.issue.id !== stored.issue!.id || normalized(received.body) !== normalized(comment.body)) {
+      if (received.id !== comment.id || received.issue.id !== stored.issue!.id || markdownNormalized(received.body) !== markdownNormalized(comment.body)) {
         stored.blocked = "A Linear evidence receipt conflicts with its saved issue or content."; this.save(stored); return false;
       }
       comment.delivered = true; this.save(stored); return true;

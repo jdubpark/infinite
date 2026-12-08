@@ -97,7 +97,7 @@ export class RestoredCommandStops {
       restoredAttempts.delete(pending);
       return false;
     }
-    const stopping = now >= attempt.settleAt;
+    const stopping = !prefix || now >= attempt.settleAt;
     attempt.next = stopping ? now + ANCHOR_RETRY_MS : Math.min(attempt.settleAt, now + ANCHOR_RETRY_MS);
     if (stopping) attempt.remaining--;
     let state: CensusState | undefined;
@@ -185,7 +185,7 @@ export class CommandFence {
     if ((!pending && !leftover) || this.host.commands.has(run.id)) return undefined;
     const previous = pending && stored.census?.pendingId === pending.id ? stored.census : undefined;
     const attempt = pending && restoredAttempts.get(pending);
-    if (attempt && this.now() < attempt.settleAt) {
+    if (this.host.config.teams?.commandPrefix && attempt && this.now() < attempt.settleAt) {
       if (!force) return previous?.state;
       if (withLeftover) return undefined;
     }

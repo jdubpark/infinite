@@ -316,7 +316,7 @@ export class TeamRestore {
       }
       if (stored.pending) {
         stored.run.checks = stored.run.checks.map(check => check.status === "running" ? { ...check, status: "interrupted", finishedAt: timestamp() } : check);
-        const pending = stored.pending, run = stored.run;
+        const pending = stored.pending, run = stored.run, interruptedInFlight = !pending.failure;
         const resumingRead = Boolean(readWorkspaceRecovery(stored, pending));
         const recoverableMarker = validVerificationRecovery(stored);
         const legacyGuardFailure = run.reason === LEGACY_READ_ONLY_ROLE_CHANGED_FILES_REASON;
@@ -383,7 +383,7 @@ export class TeamRestore {
           delete stored.verificationRecovery;
           this.host.event(stored, stored.run.reason);
         }
-        if (stored.pending === pending && pending.witness) {
+        if (stored.pending === pending && pending.witness && interruptedInFlight) {
           if (resumingRead) this.restoredReads.add(pending);
           else this.stops.remember(pending, ["paused", "blocked", "cancelled"].includes(run.status));
         }

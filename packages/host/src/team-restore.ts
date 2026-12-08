@@ -222,14 +222,14 @@ export class TeamRestore {
       this.restoredReads.delete(stored.pending);
       this.stops.remember(stored.pending, false);
     }
-    await this.stops.settle(stored, prefix, this.host);
+    const settledThisTick = await this.stops.settle(stored, prefix, this.host);
     const pending = stored.pending;
     if (pending && obsoletePermissionResult(stored, pending)) {
       if (!pending.witness || processesCleared(stored)) {
         this.dispositionObsoletePermissionResult(stored);
         return;
       }
-      if (process.platform === "linux" && pending.witness.boot === bootId() && pending.witness.boot !== "unsupported" && stored.census?.pendingId === pending.id) return;
+      if (settledThisTick) return;
       let census;
       try { census = await (this.host.options?.processes ?? hostProcesses).census(pending.witness, teamRunDirectory(stored.run.workspace), prefix); }
       catch (error) { this.host.diag.warnUnexpected("obsolete-permission-census", error); return; }

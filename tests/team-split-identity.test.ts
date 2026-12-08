@@ -631,7 +631,7 @@ test("witnessed obsolete permission-review result keeps its witness across missi
   assert.equal(afterFirst.pending?.id, pendingId);
 
   f.config.teams!.commandPrefix = prefixCommand(receipts);
-  let live = true;
+  let phase: "running" | "in-use" | "ended" = "running";
   let prefixedCensus = 0;
   const secondRestart = f.openTeam({
     processes: {
@@ -640,7 +640,9 @@ test("witnessed obsolete permission-review result keeps its witness across missi
       census: async (_witness, _dir, prefix) => {
         assert.ok(prefix);
         prefixedCensus += 1;
-        return live ? { ok: true, findings: [{ pid: 999999, reason: "recorded-process" }] } : { ok: true, findings: [] };
+        if (phase === "running") return { ok: true, findings: [{ pid: 999999, reason: "recorded-process" }] };
+        if (phase === "in-use") return { ok: true, findings: [{ pid: 999998, reason: "working-directory" }] };
+        return { ok: true, findings: [] };
       },
     },
   });
@@ -648,13 +650,19 @@ test("witnessed obsolete permission-review result keeps its witness across missi
   assert.equal(secondHost.record(f.run.id).pending?.id, pendingId, "second restart retains pending witness until prefixed census clears it");
   await secondHost.step(secondHost.record(f.run.id));
   assert.equal(secondHost.record(f.run.id).pending?.id, pendingId, "live process keeps pending witness fenced");
-  live = false;
+  phase = "in-use";
+  await waitFor(async () => {
+    await secondHost.step(secondHost.record(f.run.id));
+    return secondHost.record(f.run.id).census?.state === "in-use";
+  }, Boolean, 5_000);
+  assert.equal(secondHost.record(f.run.id).pending?.id, pendingId, "in-use checkout keeps pending witness fenced");
+  phase = "ended";
   await waitFor(async () => {
     await secondHost.step(secondHost.record(f.run.id));
     return secondHost.record(f.run.id).pending === undefined;
   }, Boolean, 5_000);
   assert.equal(secondHost.record(f.run.id).run.status, "planning");
-  assert.ok(prefixedCensus >= 2);
+  assert.ok(prefixedCensus >= 3);
   await secondRestart.close();
   await secondRestart.idle();
 });

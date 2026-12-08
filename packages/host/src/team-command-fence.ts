@@ -87,15 +87,15 @@ export class RestoredCommandStops {
   remember(pending: PendingOperation, waitForStop: boolean) {
     restoredAttempts.set(pending, { next: 0, settleAt: waitForStop ? this.now() + ANCHOR_SETTLE_MS : 0, remaining: ANCHOR_RETRIES });
   }
-  async settle(stored: Stored, prefix: TeamCommand | undefined, host: RestoreFenceHost) {
+  async settle(stored: Stored, prefix: TeamCommand | undefined, host: RestoreFenceHost): Promise<boolean> {
     const pending = stored.pending, witness = pending?.witness;
-    if (!pending || !witness) return;
+    if (!pending || !witness) return false;
     const attempt = restoredAttempts.get(pending);
     const now = this.now();
-    if (!attempt || now < attempt.next) return;
+    if (!attempt || now < attempt.next) return false;
     if (process.platform !== "linux" || witness.boot !== bootId() || witness.boot === "unsupported") {
       restoredAttempts.delete(pending);
-      return;
+      return false;
     }
     const stopping = now >= attempt.settleAt;
     attempt.next = stopping ? now + ANCHOR_RETRY_MS : Math.min(attempt.settleAt, now + ANCHOR_RETRY_MS);
@@ -103,6 +103,7 @@ export class RestoredCommandStops {
     let state: CensusState | undefined;
     try {
       state = await this.sample(stored, pending, witness, prefix, host, stopping);
+      return state !== undefined;
     } finally {
       if (state === "ended" || state === "in-use" || attempt.remaining <= 0) restoredAttempts.delete(pending);
     }

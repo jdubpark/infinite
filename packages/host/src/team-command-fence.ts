@@ -56,7 +56,7 @@ function operationCensusEvent(kind: PendingOperation["kind"], census: Omit<Opera
 }
 
 type RestoreFenceHost = Pick<FenceHost, "records" | "options" | "event" | "save">;
-const restoredAttempts = new WeakMap<PendingOperation, { next: number; settleAt: number; remaining: number }>();
+const restoredAttempts = new WeakMap<PendingOperation, { next: number; settleAt: number; remaining: number; kill: boolean }>();
 const censusEpochs = new WeakMap<PendingOperation, number>();
 
 function censusFailure(error: unknown): CensusResult {
@@ -84,8 +84,10 @@ function applyOperationCensus(host: RestoreFenceHost, stored: Stored, at: string
 
 export class RestoredCommandStops {
   constructor(private readonly now: () => number) {}
-  remember(pending: PendingOperation, waitForStop: boolean) {
-    restoredAttempts.set(pending, { next: 0, settleAt: waitForStop ? this.now() + ANCHOR_SETTLE_MS : 0, remaining: ANCHOR_RETRIES });
+  remember(pending: PendingOperation, waitForAnchor: boolean, kill = true) {
+    const now = this.now(), failedAt = !kill && pending.failure?.at ? Date.parse(pending.failure.at) : Number.NaN;
+    const settleAt = !waitForAnchor ? 0 : Number.isFinite(failedAt) ? Math.min(now + ANCHOR_SETTLE_MS, Math.max(0, failedAt + ANCHOR_SETTLE_MS)) : now + ANCHOR_SETTLE_MS;
+    restoredAttempts.set(pending, { next: 0, settleAt, remaining: kill || waitForAnchor ? ANCHOR_RETRIES : 1, kill });
   }
   async settle(stored: Stored, prefix: TeamCommand | undefined, host: RestoreFenceHost): Promise<boolean> {
     const pending = stored.pending, witness = pending?.witness;
@@ -93,47 +95,55 @@ export class RestoredCommandStops {
     const attempt = restoredAttempts.get(pending);
     const now = this.now();
     if (!attempt || now < attempt.next) return false;
-    if (process.platform !== "linux" || witness.boot !== bootId() || witness.boot === "unsupported") {
+    if (attempt.kill && (process.platform !== "linux" || witness.boot !== bootId() || witness.boot === "unsupported")) {
       restoredAttempts.delete(pending);
       return false;
     }
-    const stopping = !prefix || now >= attempt.settleAt;
+    const stopping = now >= attempt.settleAt;
+    if (!attempt.kill && !stopping) {
+      attempt.next = attempt.settleAt;
+      return false;
+    }
     attempt.next = stopping ? now + ANCHOR_RETRY_MS : Math.min(attempt.settleAt, now + ANCHOR_RETRY_MS);
     if (stopping) attempt.remaining--;
     let state: CensusState | undefined;
     try {
-      state = await this.sample(stored, pending, witness, prefix, host, stopping);
+      state = await this.sample(stored, pending, witness, prefix, host, stopping, attempt.kill);
       return state !== undefined;
     } finally {
-      if (state === "ended" || state === "in-use" || attempt.remaining <= 0) restoredAttempts.delete(pending);
+      if (attempt.kill ? (state === "ended" || state === "in-use" || attempt.remaining <= 0) : ((state !== undefined && state !== "running") || attempt.remaining <= 0)) {
+        restoredAttempts.delete(pending);
+      }
     }
   }
-  private async sample(stored: Stored, pending: PendingOperation, witness: ProcessWitness, prefix: TeamCommand | undefined, host: RestoreFenceHost, stopping: boolean) {
+  private async sample(stored: Stored, pending: PendingOperation, witness: ProcessWitness, prefix: TeamCommand | undefined, host: RestoreFenceHost, stopping: boolean, kill: boolean) {
     const directory = teamRunDirectory(stored.run.workspace);
     const processes = host.options?.processes ?? hostProcesses;
     const current = () => host.records.get(stored.run.id) === stored && stored.pending === pending;
-    let table, captured;
-    try {
-      table = await processes.table();
-      if (!current() || table.boot !== witness.boot) return;
-      captured = await captureWitnessDescendants(witness, table, pid => processes.start(pid), WITNESS_LIMIT);
-    } catch { return; }
-    if (!current()) return;
-    if (captured) host.save(stored);
-    if (!stopping) return;
-    const starts = new Map(table.rows.map(row => [row.pid, row.start]));
-    const targets = witness.processes.filter(({ pid, start }) => pid > 1 && pid !== process.pid && starts.get(pid) === start);
-    if (targets.length) {
-      const input = JSON.stringify({ boot: witness.boot, processes: targets });
-      let sent = await stopHostWitness(input);
-      if (current() && prefix && sent < targets.length) {
-        const result = await teamCommand(witnessStopCommand, directory, undefined, 5000, prefix, input, undefined, 6000).catch(() => undefined);
-        if (result?.exitCode === 0 && !result.interrupted && !result.truncated && /^\d+$/.test(result.stdout.trim())) sent += Number(result.stdout.trim());
-      }
+    if (kill) {
+      let table, captured;
+      try {
+        table = await processes.table();
+        if (!current() || table.boot !== witness.boot) return;
+        captured = await captureWitnessDescendants(witness, table, pid => processes.start(pid), WITNESS_LIMIT);
+      } catch { return; }
       if (!current()) return;
-      if (sent) {
-        host.event(stored, `The restarted host sent SIGKILL to ${sent} verified process(es) of the interrupted ${pending.kind} operation.`);
-        host.save(stored);
+      if (captured) host.save(stored);
+      if (!stopping) return;
+      const starts = new Map(table.rows.map(row => [row.pid, row.start]));
+      const targets = witness.processes.filter(({ pid, start }) => pid > 1 && pid !== process.pid && starts.get(pid) === start);
+      if (targets.length) {
+        const input = JSON.stringify({ boot: witness.boot, processes: targets });
+        let sent = await stopHostWitness(input);
+        if (current() && prefix && sent < targets.length) {
+          const result = await teamCommand(witnessStopCommand, directory, undefined, 5000, prefix, input, undefined, 6000).catch(() => undefined);
+          if (result?.exitCode === 0 && !result.interrupted && !result.truncated && /^\d+$/.test(result.stdout.trim())) sent += Number(result.stdout.trim());
+        }
+        if (!current()) return;
+        if (sent) {
+          host.event(stored, `The restarted host sent SIGKILL to ${sent} verified process(es) of the interrupted ${pending.kind} operation.`);
+          host.save(stored);
+        }
       }
     }
     const at = new Date(this.now()).toISOString();
@@ -185,11 +195,11 @@ export class CommandFence {
     if ((!pending && !leftover) || this.host.commands.has(run.id)) return undefined;
     const previous = pending && stored.census?.pendingId === pending.id ? stored.census : undefined;
     const attempt = pending && restoredAttempts.get(pending);
-    if (this.host.config.teams?.commandPrefix && attempt && this.now() < attempt.settleAt) {
+    if (attempt && this.now() < attempt.settleAt) {
       if (!force) return previous?.state;
       if (withLeftover) return undefined;
     }
-    if (!force && !leftover && stopFenced(stored) && this.host.config.teams?.commandPrefix && pending?.failure?.at && this.now() - Date.parse(pending.failure.at) < ANCHOR_SETTLE_MS) return previous?.state;
+    if (!force && !leftover && stopFenced(stored) && (pending?.prefixed ?? Boolean(this.host.config.teams?.commandPrefix)) && pending?.failure?.at && this.now() - Date.parse(pending.failure.at) < ANCHOR_SETTLE_MS) return previous?.state;
     if (!force && !leftover && previous && this.now() - Date.parse(previous.at) < CENSUS_TTL_MS) return previous.state;
     const taken = await this.take(run.id, true, withLeftover);
     return taken && this.apply(stored, taken);
@@ -246,7 +256,7 @@ export class CommandFence {
   }
   watch(stored: Stored) {
     if (!stopFenced(stored)) return;
-    const prefixed = Boolean(this.host.config.teams?.commandPrefix);
+    const prefixed = stored.pending?.prefixed ?? Boolean(this.host.config.teams?.commandPrefix);
     const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms).unref());
     const takeSettled = async () => {
       let taken = await this.take(stored.run.id);

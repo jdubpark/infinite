@@ -101,7 +101,7 @@ export type TeamServiceOptions = {
 export type RetentionState = { status: TeamRun["status"]; statusAt: string; integratedAt: Record<string, string>; removalErrors: Record<string, string[]>; retryAt?: Record<string, string>;
   evidenceHeldAt?: string };
 const REVIEW_QUIET_WINDOW_MS = 5 * 60_000;
-export type PendingOperation = { id: string; kind: "prepare" | "member" | "result" | "check"; revision: number;
+export type PendingOperation = { id: string; kind: "prepare" | "member" | "result" | "check"; revision: number; prefixed?: boolean;
   readClone?: { memberId: string; taskId: string };
   source?: { memberId: string; role: TeamMember["role"]; cwd: string; baseCommit: string; headCommit: string; workspace: "member" | "integration" };
   failure?: { code?: string; reason: string; at: string };
@@ -778,7 +778,7 @@ export class TeamService {
       enqueue: (runId, task) => service.enqueue(runId, task),
       assertBudget: (run, addingMember) => service.assertBudget(run, addingMember),
       get options() { return service.options; }, get recorders() { return service.recorders; },
-      get sampleTimers() { return service.sampleTimers; }, get fence() { return service.fence; },
+      get sampleTimers() { return service.sampleTimers; }, get fence() { return service.fence; }, prefixFor: run => service.prefixFor(run),
       get replays() { return service.replays; }, get linear() { return service.linear; }, get searchRuntime() { return service.searchRuntime; },
       canResume: stored => service.canResume(stored),
       queueAutomaticDeliveryRecovery: (stored, member, reason) => service.queueAutomaticDeliveryRecovery(stored, member, reason),

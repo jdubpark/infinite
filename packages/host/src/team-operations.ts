@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { captureWitnessDescendants } from "./host-processes.js";
 import { extendWitness, hostProcesses, liveWitness, newWitness, recordCommand, WITNESS_LIMIT } from "./process-census.js";
 import { commandStillRunningEvent, notedLeftover, settledLeftover } from "./team-leftover.js";
-import type { TeamMember, TeamPermissionRecoveryOutcome, TeamPermissionRecoveryRequest, TeamPermissionRecoveryStep, TeamRun } from "./team-types.js";
+import type { TeamCommand, TeamMember, TeamPermissionRecoveryOutcome, TeamPermissionRecoveryRequest, TeamPermissionRecoveryStep, TeamRun } from "./team-types.js";
 import type { LinearService } from "./linear.js";
 import { CommandStopUnconfirmed, TeamError, commandScope, type CommandScope } from "./team-workspace.js";
 import type { CommandFence } from "./team-command-fence.js";
@@ -25,6 +25,7 @@ export type OperationsHost = Pick<TeamKernel, "commands" | "closed" | "save" | "
   readonly recorders: Map<string, OperationRecorder>;
   readonly sampleTimers: Set<NodeJS.Timeout>;
   readonly fence: Pick<CommandFence, "watch">;
+  prefixFor(run: TeamRun): TeamCommand | undefined;
   readonly replays: Pick<TeamReplay, "blocked">;
   readonly linear: Pick<LinearService, "updateTeam"> | undefined;
   readonly searchRuntime: Pick<TeamSearchRuntime, "onHalt">;
@@ -141,7 +142,7 @@ export class TeamOperations {
   operation<T>(stored: Stored, kind: NonNullable<Stored["pending"]>["kind"], perform: (signal: AbortSignal) => Promise<T>, complete: (value: T) => void,
     sourceMember?: TeamMember, sourceWorkspace: "member" | "integration" = "member") {
     if (stored.pending) throw new TeamError(409, "team-operation-running", "A team workspace operation is already running.");
-    const pending: PendingOperation = { id: randomUUID(), kind, revision: stored.run.revision, witness: newWitness(), recording: true,
+    const pending: PendingOperation = { id: randomUUID(), kind, revision: stored.run.revision, prefixed: Boolean(this.host.prefixFor(stored.run)), witness: newWitness(), recording: true,
       ...(sourceMember ? { source: { memberId: sourceMember.memberId, role: sourceMember.role, cwd: sourceMember.cwd, baseCommit: sourceMember.baseCommit,
         headCommit: stored.run.headCommit ?? sourceMember.baseCommit, workspace: sourceWorkspace } } : {}) };
     const controller = new AbortController(); this.host.commands.set(stored.run.id, controller);

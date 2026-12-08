@@ -8,9 +8,10 @@ import { homedir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Manager } from "../packages/host/src/manager.js";
-import { CENSUS_WRAPPER, newWitness, processStart, type HostProcesses } from "../packages/host/src/process-census.js";
+import { CENSUS_WRAPPER, newWitness, processStart, readProcessTable, type HostProcesses } from "../packages/host/src/process-census.js";
 import { ANCHOR_RETRIES, ANCHOR_RETRY_MS, ANCHOR_SETTLE_MS } from "../packages/host/src/team-command-fence.js";
 import { DEFAULT_TEAM_RETENTION } from "../packages/host/src/team-types.js";
+import { COMMAND_STOP_UNCONFIRMED_REASON } from "../packages/host/src/team-workspace.js";
 import { TeamService, type Stored } from "../packages/host/src/teams.js";
 import { unseal, writeSealed } from "../packages/host/src/vault.js";
 import { schedulerFixture } from "./fixtures/team-scheduler.js";
@@ -238,6 +239,97 @@ for (const olderClockOffset of [0, 60_000]) test(`a stale owner census cannot re
     assert.ok(!teams.get(id).events.some(event => /still sees .*interrupted check operation/.test(event.text)));
   } finally {
     release();
+    await teams.close();
+    f.close();
+  }
+});
+
+test("a restart after an early Resume on a prefixed command-stop-unconfirmed failure refreshes canResume without signaling", {
+  skip: notInSuite, timeout: 15_000,
+}, async t => {
+  const f = schedulerFixture();
+  f.run.status = "blocked";
+  f.run.reason = COMMAND_STOP_UNCONFIRMED_REASON;
+  f.run.members.forEach(member => { member.status = "stopped"; });
+  f.config.teams!.commandPrefix = { command: "/bin/false", args: [] };
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  const start = await waitFor(() => processStart(child.pid!), Boolean, 5_000);
+  const id = f.run.id, pendingId = randomUUID(), failedAt = Date.now() - 2_000, witness = newWitness();
+  witness.processes.push({ pid: child.pid!, start: start! });
+  f.writeTeam({
+    pending: {
+      id: pendingId, revision: f.run.revision, kind: "check", prefixed: true, witness,
+      failure: { code: "command-stop-unconfirmed", reason: COMMAND_STOP_UNCONFIRMED_REASON, at: new Date(failedAt).toISOString() },
+    },
+    census: { pendingId, at: new Date(failedAt + 1_000).toISOString(), state: "running", recorded: 1 },
+  });
+  let now = failedAt + 2_000, running = true;
+  const processes: HostProcesses = {
+    table: readProcessTable,
+    start: processStart,
+    census: async () => running ? { ok: true, findings: [{ pid: child.pid!, reason: "recorded-process" }] } : { ok: true, findings: [] },
+  };
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const teams = new TeamService(f.config, f.key, f.manager as unknown as Manager, (_project, startRun) => startRun(), undefined, undefined, { processes, now: () => now });
+  const tick = async (at: number) => { now = at; t.mock.timers.tick(500); await teams.idle(); };
+  try {
+    teams.start();
+    await teams.idle();
+    assert.equal(teams.get(id).canResume, false);
+    await tick(failedAt + ANCHOR_SETTLE_MS);
+    assert.equal(child.exitCode, null);
+    assert.equal(child.signalCode, null);
+    assert.equal(teams.get(id).canResume, false);
+    running = false;
+    await tick(failedAt + ANCHOR_SETTLE_MS + ANCHOR_RETRY_MS);
+    assert.equal(child.exitCode, null);
+    assert.equal(child.signalCode, null);
+    assert.equal(teams.get(id).pendingOperation?.processes, "ended");
+    assert.equal(teams.get(id).canResume, true);
+  } finally {
+    child.kill("SIGKILL");
+    await teams.close();
+    f.close();
+  }
+});
+
+test("removing an optional commandPrefix before restart retains the anchor settle window for prefixed operations", {
+  skip: notInSuite, timeout: 15_000,
+}, async t => {
+  const f = schedulerFixture();
+  f.run.status = "cancelled";
+  f.run.members.forEach(member => { member.status = "stopped"; });
+  delete f.config.teams!.commandPrefix;
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  const start = await waitFor(() => processStart(child.pid!), Boolean, 5_000);
+  const id = f.run.id, witness = newWitness();
+  witness.processes.push({ pid: child.pid!, start: start! });
+  f.writeTeam({ pending: { id: randomUUID(), revision: f.run.revision, kind: "check", prefixed: true, witness } });
+  const restoredAt = Date.now(), due = restoredAt + ANCHOR_SETTLE_MS;
+  let now = restoredAt;
+  const processes: HostProcesses = {
+    table: readProcessTable,
+    start: processStart,
+    census: async () => (child.exitCode === null && child.signalCode === null)
+      ? { ok: true, findings: [{ pid: child.pid!, reason: "recorded-process" }] }
+      : { ok: true, findings: [] },
+  };
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const teams = new TeamService(f.config, f.key, f.manager as unknown as Manager, (_project, startRun) => startRun(), undefined, undefined, { processes, now: () => now });
+  const tick = async (at: number) => { now = at; t.mock.timers.tick(500); await teams.idle(); };
+  try {
+    teams.start();
+    await teams.idle();
+    await tick(due - 1);
+    assert.equal(child.exitCode, null);
+    assert.equal(child.signalCode, null);
+    const exited = once(child, "exit");
+    await tick(due);
+    await exited;
+    assert.equal(child.signalCode, "SIGKILL");
+    assert.equal(teams.get(id).pendingOperation?.processes, "ended");
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     await teams.close();
     f.close();
   }

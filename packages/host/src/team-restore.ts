@@ -142,6 +142,7 @@ function isValidPending(value: unknown): boolean {
     && typeof value.id === "string" && value.id.length > 0
     && typeof value.kind === "string" && Object.hasOwn(pendingKinds, value.kind)
     && isValidRevision(value.revision)
+    && (value.prefixed === undefined || typeof value.prefixed === "boolean")
     && (value.readClone === undefined || (value.kind === "member" && isRecord(value.readClone) &&
       typeof value.readClone.memberId === "string" && /^[0-9a-f-]{36}$/i.test(value.readClone.memberId) && typeof value.readClone.taskId === "string"))
     && (value.source === undefined || (isRecord(value.source) && typeof value.source.memberId === "string"))
@@ -220,7 +221,7 @@ export class TeamRestore {
   async resumeReadWorkspace(stored: Stored, prefix: TeamCommand | undefined) {
     if (stored.pending?.witness && this.restoredReads.has(stored.pending) && !readWorkspaceRecovery(stored, stored.pending)) {
       this.restoredReads.delete(stored.pending);
-      this.stops.remember(stored.pending, false);
+      this.stops.remember(stored.pending, stored.pending.prefixed ?? true);
     }
     const settledThisTick = await this.stops.settle(stored, prefix, this.host);
     const pending = stored.pending;
@@ -235,7 +236,7 @@ export class TeamRestore {
       catch (error) { this.host.diag.warnUnexpected("obsolete-permission-census", error); return; }
       if (stored.pending !== pending || !obsoletePermissionResult(stored, pending)) return;
       const found = censusCounts(census);
-      const counts = found.state === "ended" && prefix && pending.recording && pending.witness.boot === bootId()
+      const counts = found.state === "ended" && (pending.prefixed ?? Boolean(prefix)) && pending.recording && pending.witness.boot === bootId()
         ? { state: "unknown" as const, detail: "The host restarted while starting a wrapped command, before all its processes were recorded." } : found;
       if (counts.state !== "ended" && !(counts.state === "unknown" && pending.processesEnded)) {
         if (stored.census?.pendingId !== pending.id || stored.census.state !== counts.state) {
@@ -255,7 +256,7 @@ export class TeamRestore {
     catch (error) { this.host.diag.warnUnexpected("read-workspace-census", error); return; }
     if (stored.pending !== pending || !readWorkspaceRecovery(stored, pending)) return;
     const found = censusCounts(census);
-    const counts = found.state === "ended" && prefix && pending.recording && recovery.witness.boot === bootId()
+    const counts = found.state === "ended" && (pending.prefixed ?? Boolean(prefix)) && pending.recording && recovery.witness.boot === bootId()
       ? { state: "unknown" as const, detail: "The host restarted while starting a wrapped command, before all its processes were recorded." } : found;
     if (counts.state !== "ended" && !(counts.state === "unknown" && pending.processesEnded)) {
       if (stored.census?.pendingId !== pending.id || stored.census.state !== counts.state) {
@@ -383,9 +384,13 @@ export class TeamRestore {
           delete stored.verificationRecovery;
           this.host.event(stored, stored.run.reason);
         }
-        if (stored.pending === pending && pending.witness && interruptedInFlight) {
-          if (resumingRead) this.restoredReads.add(pending);
-          else this.stops.remember(pending, ["paused", "blocked", "cancelled"].includes(run.status));
+        if (stored.pending === pending && pending.witness) {
+          if (interruptedInFlight) {
+            if (resumingRead) this.restoredReads.add(pending);
+            else this.stops.remember(pending, ["paused", "blocked", "cancelled"].includes(run.status) && (pending.prefixed ?? true));
+          } else if (stopFenced(stored) && !processesCleared(stored)) {
+            this.stops.remember(pending, pending.prefixed ?? true, false);
+          }
         }
         this.host.save(stored); this.host.trackBlocked(stored);
       }

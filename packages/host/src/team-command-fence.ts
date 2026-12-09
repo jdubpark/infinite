@@ -1,4 +1,4 @@
-import { bootId, hostProcesses, WITNESS_LIMIT, type CensusResult, type EarlierProcesses, type ProcessWitness } from "./process-census.js";
+import { bootId, hostProcesses, sameOrUnverifiedBoot, WITNESS_LIMIT, type CensusResult, type EarlierProcesses, type ProcessWitness } from "./process-census.js";
 import { captureWitnessDescendants, stopHostWitness, witnessStopCommand } from "./host-processes.js";
 import type { TeamCommand } from "./team-types.js";
 import { filesystemEntryExists, teamRunDirectory, type TeamKernel } from "./team-kernel.js";
@@ -66,7 +66,7 @@ function censusFailure(error: unknown): CensusResult {
 function applyOperationCensus(host: RestoreFenceHost, stored: Stored, at: string, counts: ReturnType<typeof censusCounts>, recorder?: { inFlight: number }): CensusState {
   const { run } = stored, pending = stored.pending!;
   const previous = stored.census?.pendingId === pending.id ? stored.census : undefined;
-  const incomplete = pending.recording && !recorder && pending.witness?.boot === bootId();
+  const incomplete = pending.recording && !recorder && sameOrUnverifiedBoot(pending.witness?.boot);
   const census: Omit<OperationCensus, "at" | "pendingId"> = counts.state !== "ended" ? counts
     : incomplete ? { state: "unknown", detail: "the host stopped while the operation was starting a command, so its record of the operation's processes may be incomplete" }
       : recorder && recorder.inFlight > 0 ? { state: "unknown", detail: "a command of the operation is still starting" }

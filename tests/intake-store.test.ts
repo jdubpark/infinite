@@ -7,6 +7,12 @@ import { join } from "node:path";
 import type { Config } from "../packages/host/src/types.js";
 import type { IntakeRecord, IntakeThread } from "../packages/host/src/intake-types.js";
 import { IntakeStore } from "../packages/host/src/intake-store.js";
+import { writeSealed } from "../packages/host/src/vault.js";
+import type { MissionService } from "../packages/host/src/missions.js";
+import type { TeamService } from "../packages/host/src/teams.js";
+import { waitFor } from "./helpers.js";
+import { scriptedMissionHarness } from "./mission-harness.js";
+import { BINDING, BOT, OWNER, TEST_AUDIENCE_ID, surfaceFor } from "./fixtures/intake-slack-surface.js";
 
 const A = "11111111-1111-4111-8111-111111111111";
 const B = "22222222-2222-4222-8222-222222222222";
@@ -288,4 +294,154 @@ test("create notifies listeners after the write, and a throwing listener loses n
     assert.equal(h.open().get(A)!.state, "queued", "A listener's change to its copy is not stored");
     assert.equal(store.get(A)!.state, "queued");
   } finally { h.close(); }
+});
+
+test("trimming preserves a bounded ring of up to 2000 evicted handled inbound IDs across reopen and validates loaded records", () => {
+  const h = setup();
+  try {
+    const store = h.open();
+    store.create(record(A));
+    store.update(A, r => {
+      r.inbound = [
+        inbound("unhandled-0", false),
+        ...Array.from({ length: 205 }, (_, i) => inbound(`event-${i}`, true)),
+      ];
+    });
+    const saved = store.get(A)!;
+    assert.equal(saved.inbound.length, 200);
+    assert.deepEqual(saved.handledInboundIds, ["event-0", "event-1", "event-2", "event-3", "event-4", "event-5"]);
+    assert.equal(saved.handledInboundIds?.includes("unhandled-0"), false);
+
+    store.update(A, r => {
+      r.inbound.push(...Array.from({ length: 2050 }, (_, i) => inbound(`batch-${i}`, true)));
+    });
+    const reopened = h.open().get(A)!;
+    assert.equal(reopened.inbound.length, 200);
+    assert.equal(reopened.handledInboundIds?.length, 2000);
+    assert.equal(reopened.handledInboundIds?.includes("event-0"), false, "IDs older than the 2000-entry cap roll off");
+    assert.equal(reopened.handledInboundIds?.at(-1), "batch-1850");
+
+    const legacyStore = h.open();
+    const legacyRecord = record(B);
+    writeSealed(
+      join(h.root, "state", "intake", "records", `${B}.sealed`),
+      (legacyStore as unknown as { key: Buffer }).key,
+      `intake-record:${B}`,
+      legacyRecord,
+    );
+    const oversizedRecord = {
+      ...record(STARTED),
+      handledInboundIds: Array.from({ length: 2001 }, (_, i) => `over-${i}`),
+    };
+    writeSealed(
+      join(h.root, "state", "intake", "records", `${STARTED}.sealed`),
+      (legacyStore as unknown as { key: Buffer }).key,
+      `intake-record:${STARTED}`,
+      oversizedRecord,
+    );
+    const reloaded = h.open();
+    assert.equal(reloaded.get(B)?.issueId, B, "legacy sealed records without handledInboundIds remain readable");
+    assert.equal(reloaded.get(STARTED), undefined, "sealed records with oversized handledInboundIds are rejected on load");
+
+    reloaded.update(B, r => {
+      r.messages = [
+        message("reply:thread-status:1700000400.000001", "reply"),
+        ...Array.from({ length: 400 }, (_, i) => message(`reply:other-${i}`, "reply")),
+      ];
+    });
+    assert.equal(reloaded.get(B)!.handledInboundTs?.includes("1700000400.000001"), true, "evicted legacy status reply preserves its timestamp in handledInboundTs");
+  } finally { h.close(); }
+});
+
+test("Slack inbound redelivery is recognized as already handled after more than 200 handled replies are trimmed", { timeout: 60000 }, async () => {
+  const sh = scriptedMissionHarness();
+  const stateRoot = mkdtempSync(join(tmpdir(), "intake-trim-replay-"));
+  const s = await surfaceFor({ missions: sh.missions as unknown as MissionService, teams: sh.teams as unknown as TeamService }, stateRoot);
+  try {
+    const created = await sh.missions.create({
+      requestId: A,
+      groupId: "shop",
+      objective: "Preserve inbound dedup past trim",
+      maxSubtasks: 8,
+      maxMinutes: 30,
+    });
+    const firstTs = "1700000100.000001";
+    const secondTs = "1700000100.000002";
+    s.store.create({
+      ...record(A, "2026-01-01T00:00:00.000Z", "started", BINDING),
+      slackAudienceId: TEST_AUDIENCE_ID,
+      missionId: created.id,
+      inbound: [
+        { eventId: "EvTrimmed0", ts: firstTs, text: "steer zero", receivedAt: "2026-01-01T00:00:00.000Z", handledAt: "2026-01-01T00:00:01.000Z", outcome: "steered" },
+        { eventId: "EvTrimmed1", ts: secondTs, text: "steer one", receivedAt: "2026-01-01T00:00:00.000Z", handledAt: "2026-01-01T00:00:01.000Z", outcome: "steered" },
+        ...Array.from({ length: 203 }, (_, i) => ({
+          eventId: `EvKept-${i}`,
+          ts: `1700000200.${String(i + 1).padStart(6, "0")}`,
+          text: `steer ${i}`,
+          receivedAt: "2026-01-01T00:00:00.000Z",
+          handledAt: "2026-01-01T00:00:01.000Z",
+          outcome: "steered",
+        })),
+      ],
+    });
+    assert.equal(s.store.get(A)!.inbound.length, 200);
+    assert.equal(s.store.get(A)!.inbound.some(item => item.eventId === "EvTrimmed0"), false);
+
+    await s.surface.start();
+    await s.connected();
+    const revisionBefore = sh.get(created.id).revision;
+
+    await s.slack.emit({ type: "app_mention", user: OWNER, channel: BINDING.channelId, ts: "1700000999.000001", thread_ts: BINDING.threadTs, text: `<@${BOT}> replay by eventId` }, { eventId: "EvTrimmed0" });
+    await s.slack.emit({ type: "app_mention", user: OWNER, channel: BINDING.channelId, ts: secondTs, thread_ts: BINDING.threadTs, text: `<@${BOT}> replay by ts` }, { eventId: "EvDifferentId" });
+    await s.slack.emit({ type: "app_mention", user: OWNER, channel: BINDING.channelId, ts: "1700000999.000002", thread_ts: BINDING.threadTs, text: `<@${BOT}> genuine new steer` }, { eventId: "EvFresh" });
+
+    await waitFor(async () => s.store.get(A)!.inbound.find(item => item.eventId === "EvFresh")?.outcome, outcome => outcome === "steered", 20000);
+    const after = s.store.get(A)!;
+    assert.equal(after.inbound.some(item => item.eventId === "EvTrimmed0"), false, "redelivered trimmed eventId must not be re-accepted");
+    assert.equal(after.inbound.some(item => item.eventId === "EvDifferentId"), false, "redelivered trimmed ts must not be re-accepted");
+    assert.equal(sh.get(created.id).revision, revisionBefore + 1, "only the genuine new steer should mutate the mission");
+  } finally {
+    await s.close();
+    rmSync(stateRoot, { recursive: true, force: true });
+    sh.close();
+  }
+});
+
+test("redelivering a Slack binding mention does not execute a mission command", { timeout: 60000 }, async () => {
+  const sh = scriptedMissionHarness();
+  const stateRoot = mkdtempSync(join(tmpdir(), "intake-bind-replay-"));
+  const s = await surfaceFor({ missions: sh.missions as unknown as MissionService, teams: sh.teams as unknown as TeamService }, stateRoot, { bindByMention: true });
+  try {
+    const created = await sh.missions.create({
+      requestId: A,
+      groupId: "shop",
+      objective: "Ensure bind mention replay is ignored",
+      maxSubtasks: 8,
+      maxMinutes: 30,
+    });
+    s.store.create({
+      ...record(A, "2026-01-01T00:00:00.000Z", "started"),
+      identifier: "TEST-1",
+      slackAudienceId: TEST_AUDIENCE_ID,
+      missionId: created.id,
+    });
+    await s.surface.start();
+    await s.connected();
+    const threadTs = "1700000300.000001";
+    const bindEvent = { type: "app_mention", user: OWNER, channel: BINDING.channelId, ts: threadTs, text: `<@${BOT}> TEST-1 pause` };
+    const envelope = await s.slack.emit(bindEvent, { eventId: "EvBind1" });
+    await waitFor(async () => s.store.get(A)!.thread, thread => thread?.threadTs === threadTs, 15000);
+    assert.equal(s.store.get(A)!.inbound.length, 0);
+
+    await s.slack.redeliver(envelope);
+    await s.slack.emit(bindEvent, { eventId: "EvBind1OtherId" });
+    await s.slack.emit({ type: "app_mention", user: OWNER, channel: BINDING.channelId, ts: "1700000300.000002", thread_ts: threadTs, text: `<@${BOT}> follow-up steer` }, { eventId: "EvAfterBind" });
+    await waitFor(async () => s.store.get(A)!.inbound.find(item => item.eventId === "EvAfterBind")?.outcome, outcome => outcome === "steered", 20000);
+    assert.equal(sh.get(created.id).status, "planning", "replayed bind mention must not pause the mission");
+    assert.equal(s.store.get(A)!.inbound.some(item => item.eventId === "EvBind1" || item.eventId === "EvBind1OtherId"), false);
+  } finally {
+    await s.close();
+    rmSync(stateRoot, { recursive: true, force: true });
+    sh.close();
+  }
 });

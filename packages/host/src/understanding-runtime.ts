@@ -3,14 +3,14 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
-import type { Diagram, DiagramGraph, KnowledgeCatalog, KnowledgeComponent, KnowledgeDelivery, KnowledgeMaintenance, KnowledgePlan, KnowledgeRelationship, KnowledgeRepositoryBrief, KnowledgeSource, UnderstandingBrief, WorkspaceKnowledge } from "@infinite/remote";
+import type { Diagram, KnowledgeCatalog, KnowledgeComponent, KnowledgeDelivery, KnowledgeMaintenance, KnowledgePlan, KnowledgeRelationship, KnowledgeRepositoryBrief, KnowledgeSource, UnderstandingBrief, WorkspaceKnowledge } from "@infinite/remote";
 import type { Config } from "./types.js";
 import type { ProjectGroup, ProjectGroupList, ProjectGroupRepo } from "./project-group-types.js";
 import { expectedIdentity, readGit } from "./checkout-identity.js";
 import { agentModelClientEnvironment } from "./egress.js";
 import { failureReason } from "./failure-reason.js";
 import { spawnGroup, terminateGroup, watchLeader } from "./process-group.js";
-import { componentGraph, diagramFromMermaid, diagramGraphSchema, linkDiagramNodes } from "./understanding-diagrams.js";
+import { compactDiagram, componentGraph, diagramFromMermaid, hydrateDiagram, linkDiagramNodes, restoreWorkspaceDiagram, storedDiagramSchema, workspaceDiagramDetails, workspaceDiagramDetailsSchema, type StoredDiagram } from "./understanding-diagrams.js";
 import { seal, unseal, writeSealed } from "./vault.js";
 import { CatalogError, understandingCatalogLimits } from "./understanding-catalog.js";
 
@@ -57,7 +57,7 @@ export interface UnderstandingSynthesisInput {
 }
 export interface RepositoryBriefOutput {
   head: string | null; base: string | null; generatedAt: string; brief: UnderstandingBrief;
-  diagrams: { title: string; kind: "system" | "change"; mermaid: string }[];
+  diagrams: { title: string; kind: "system" | "change"; mermaid: string; citations?: { source: string; line: number }[] }[];
   evidence: { source: string; line: number; text: string }[]; coverage: string[];
 }
 export interface UnderstandingAdapter {
@@ -103,9 +103,9 @@ type StoredRepository = {
   context: RepoContext; components: KnowledgeComponent[]; relationships: KnowledgeRelationship[]; delivery: KnowledgeDelivery;
   synthesisCoverage: string[]; completedPlanRevisions: Record<string, string>; history: Record<string, { snapshotId: string; at: string; summary: string }[]>;
   completedSourceFingerprints: Record<string, string>;
-  brief: StoredBrief | null; briefFingerprint: string | null; briefFailure: string | null; componentDiagram: DiagramGraph | null;
+  brief: StoredBrief | null; briefFingerprint: string | null; briefFailure: string | null; componentDiagram: StoredDiagram | null;
 };
-type StoredBrief = Omit<KnowledgeRepositoryBrief, "state" | "repositoryId">;
+type StoredBrief = Omit<KnowledgeRepositoryBrief, "state" | "repositoryId" | "diagrams"> & { diagrams: StoredDiagram[] };
 type RuntimeState = {
   version: 1; day: string; workspaces: Record<string, { jobsToday: number; failureCount: number; synthesisCursor: string | null; repositories: Record<string, StoredRepository>; maintenance: KnowledgeMaintenance; updatedAt: string | null }>;
 };
@@ -141,7 +141,7 @@ const briefSchema = z.object({ summary: z.string().min(1).max(600), architecture
   guidance: z.array(z.object({ text: z.string().max(900), basis: z.enum(["documented", "proposed"]), citations: z.array(citationSchema).max(6) }).strict()).max(4), unknowns: z.array(z.string().max(900)).max(8) }).strict();
 const storedBriefSchema = z.object({
   head: z.string().nullable(), base: z.string().nullable(), generatedAt: z.string().datetime({ offset: true }), observedAt: z.string().datetime({ offset: true }),
-  brief: briefSchema, diagrams: z.array(diagramGraphSchema).max(2),
+  brief: briefSchema, diagrams: z.array(storedDiagramSchema).max(2),
   evidence: z.array(z.object({ source: z.string().max(1024), line: z.number().int().positive(), text: z.string().max(MAX_EVIDENCE_TEXT) }).strict()).max(MAX_EVIDENCE),
   coverage: z.array(z.string().max(1000)).max(100),
 }).strict();
@@ -160,14 +160,33 @@ const knowledgeComponentStateSchema = z.object({
 }).strict();
 const storedRepositorySchema = z.object({
   repositoryKey: z.string().min(1).max(500), repositoryIds: z.array(z.string()).max(64), rootIdentity: z.string().regex(/^[a-f0-9]{64}$/), observedAt: z.string().datetime({ offset: true }), fingerprint: z.string().regex(/^[a-f0-9]{64}$/), head: z.string().nullable(),
-  context: repoContextSchema, components: z.array(knowledgeComponentStateSchema).max(MAX_COMPONENTS), relationships: z.array(relationshipSchema).max(MAX_EDGES), delivery: deliverySchema,
+  context: repoContextSchema.extend({ diagramDetails: z.array(workspaceDiagramDetailsSchema).max(3).optional() }),
+  components: z.array(knowledgeComponentStateSchema).max(MAX_COMPONENTS), relationships: z.array(relationshipSchema).max(MAX_EDGES), delivery: deliverySchema,
   synthesisCoverage: z.array(z.string().max(1000)).max(100), completedPlanRevisions: record, completedSourceFingerprints: record, history: z.record(z.string(), z.array(z.object({ snapshotId: z.string(), at: z.string().datetime({ offset: true }), summary: z.string().max(4000) }).strict()).max(MAX_HISTORY)),
-  brief: storedBriefSchema.nullable().default(null), briefFingerprint: z.string().nullable().default(null), briefFailure: z.string().max(400).nullable().default(null), componentDiagram: diagramGraphSchema.nullable().default(null),
+  brief: storedBriefSchema.nullable().default(null), briefFingerprint: z.string().nullable().default(null), briefFailure: z.string().max(400).nullable().default(null), componentDiagram: storedDiagramSchema.nullable().default(null),
   previousHead: z.string().nullable().optional(),
 }).strict().superRefine((value, context) => {
   for (const [key, revision] of Object.entries(value.completedPlanRevisions)) if (typeof revision !== "string") context.addIssue({ code: "custom", path: ["completedPlanRevisions", key], message: "invalid plan watermark" });
   for (const [key, fingerprint] of Object.entries(value.completedSourceFingerprints)) if (typeof fingerprint !== "string") context.addIssue({ code: "custom", path: ["completedSourceFingerprints", key], message: "invalid source watermark" });
+}).transform(repo => {
+  const { diagramDetails = [], ...context } = repo.context;
+  return {
+    ...repo, context,
+    componentDiagram: repo.componentDiagram && restoreWorkspaceDiagram(repo.componentDiagram, diagramDetails),
+    brief: repo.brief && { ...repo.brief, diagrams: repo.brief.diagrams.map(diagram => restoreWorkspaceDiagram(diagram, diagramDetails)) },
+  };
 });
+
+function serializeRepository(repo: StoredRepository) {
+  const diagrams = [...(repo.brief?.diagrams ?? []), ...(repo.componentDiagram ? [repo.componentDiagram] : [])];
+  const diagramDetails = diagrams.flatMap(workspaceDiagramDetails);
+  return {
+    ...repo,
+    context: diagramDetails.length ? { ...repo.context, diagramDetails } : repo.context,
+    componentDiagram: repo.componentDiagram && compactDiagram(repo.componentDiagram),
+    brief: repo.brief && { ...repo.brief, diagrams: repo.brief.diagrams.map(compactDiagram) },
+  };
+}
 const workspaceStateSchema = z.object({
   jobsToday: z.number().int().nonnegative().max(1_000_000), failureCount: z.number().int().nonnegative().max(20), synthesisCursor: z.string().max(400).nullable(), repositories: z.record(z.string(), storedRepositorySchema), maintenance: z.object({ state: z.enum(["disabled", "idle", "queued", "running", "failed", "budget-limited", "unavailable"]), lastObservedAt: z.string().nullable(), lastPublishedAt: z.string().nullable(), nextAttemptAt: z.string().nullable(), jobsToday: z.number().int().nonnegative(), dailyJobLimit: z.number().int().nonnegative(), message: z.string().nullable(), lastFailure: z.object({ at: z.string(), reason: z.string().max(400) }).strict().nullable().optional() }).strict(), updatedAt: z.string().datetime({ offset: true }).nullable(),
 }).strict();
@@ -305,8 +324,13 @@ export class UnderstandingRuntime {
       if (maintenance.state === "budget-limited" && maintenance.jobsToday < maintenance.dailyJobLimit) maintenance = { ...maintenance, state: "idle", message: null };
       if (!this.hasConfiguredContext) maintenance = { ...maintenance, state: "unavailable", message: NO_WRITER };
       if (this.loadFailed) maintenance = { ...maintenance, state: "unavailable", message: "Encrypted maintenance state failed validation; the host will not overwrite it or start jobs until explicit recovery." };
-      const briefs: KnowledgeRepositoryBrief[] = entries.flatMap(({ projectId, stored, currentHead }) => stored.brief ? [{ repositoryId: projectId, ...stored.brief, state: currentHead && currentHead === stored.brief.head ? "ready" as const : "stale" as const }] : []);
-      const diagrams = [...repos.flatMap(repo => repo.componentDiagram ? [repo.componentDiagram] : []), ...briefs.flatMap(brief => brief.diagrams)];
+      const briefs: KnowledgeRepositoryBrief[] = entries.flatMap(({ projectId, stored, currentHead }) => stored.brief ? [{
+        repositoryId: projectId,
+        ...stored.brief,
+        diagrams: stored.brief.diagrams.map(hydrateDiagram),
+        state: currentHead && currentHead === stored.brief.head ? "ready" as const : "stale" as const,
+      }] : []);
+      const diagrams = [...repos.flatMap(repo => repo.componentDiagram ? [hydrateDiagram(repo.componentDiagram)] : []), ...briefs.flatMap(brief => brief.diagrams)];
       return { knowledge: { components, relationships, delivery, maintenance, coverage, briefs, diagrams }, contexts };
     } catch {
       return { knowledge: { components: [], relationships: [], delivery: [], maintenance: { ...emptyMaintenance({ enabled: false, synthesis: false, delivery: false, intervalMinutes: 60, dailyJobLimit: 0 }), state: "unavailable", message: "Workspace sources are unavailable or changed." }, coverage: ["Workspace source or catalog could not be read safely."] }, contexts: {} };
@@ -359,9 +383,10 @@ export class UnderstandingRuntime {
         const raw = JSON.stringify(workspace);
         if (this.written.get(id) === raw) continue;
         if (!WORKSPACE_FILE_ID.test(id)) throw new Error("workspace-id-unsafe");
-        workspaceStateSchema.parse(workspace);
-        if (Buffer.byteLength(raw) > MAX_WORKSPACE_STORE_BYTES) throw new Error("store-too-large");
-        const value = { version: 1, day: this.state.day, workspace };
+        const repositories = Object.fromEntries(Object.entries(workspace.repositories).map(([key, repo]) => [key, serializeRepository(repo)]));
+        const value = { version: 1, day: this.state.day, workspace: { ...workspace, repositories } };
+        workspaceStateSchema.parse(value.workspace);
+        if (Buffer.byteLength(JSON.stringify(value.workspace)) > MAX_WORKSPACE_STORE_BYTES) throw new Error("store-too-large");
         if (Buffer.byteLength(seal(this.options.key, `${STATE_SCOPE}:${id}`, value)) > MAX_WORKSPACE_STORE_BYTES) throw new Error("sealed-store-too-large");
         mkdirSync(this.stateDir, { recursive: true, mode: 0o700 });
         writeSealed(join(this.stateDir, `${id}.sealed`), this.options.key, `${STATE_SCOPE}:${id}`, value);
@@ -628,7 +653,7 @@ export class UnderstandingRuntime {
         const observedAt = new Date().toISOString();
         const stored = storedBriefSchema.parse({
           head: result.head, base: result.base, generatedAt: result.generatedAt, observedAt, brief: result.brief,
-          diagrams: result.diagrams.map((diagram, index) => linkDiagramNodes(diagramFromMermaid({ id: `${binding.repo.projectId}:${index}`, title: diagram.title, kind: diagram.kind, mermaid: diagram.mermaid, repositoryId: binding.repo.projectId, head: result.head, observedAt }), components)),
+          diagrams: result.diagrams.map((diagram, index) => linkDiagramNodes(diagramFromMermaid({ id: `${binding.repo.projectId}:${index}`, title: diagram.title, kind: diagram.kind, mermaid: diagram.mermaid, repositoryId: binding.repo.projectId, head: result.head, observedAt, citations: diagram.citations }), components)),
           evidence: result.evidence.slice(0, MAX_EVIDENCE).map(item => ({ ...item, text: item.text.slice(0, MAX_EVIDENCE_TEXT) })), coverage: result.coverage,
         });
         observation.brief = stored; observation.briefFingerprint = observation.fingerprint; observation.briefFailure = null;

@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, realpathSync, symlinkSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { captureWorkspace, encodeChunkBatch } from "../packages/host/src/workspace-checkpoint.js";
 import { uploadMissingChunks, type ChunkTransport } from "../packages/host/src/chunk-upload.js";
 import { unseal, writeSealed } from "../packages/host/src/vault.js";
@@ -499,4 +500,71 @@ test("GitHub project status is exposed and laptop sync is refused", async () => 
     assert.deepEqual([refresh.status, refresh.body.code], [409, "not-github"]);
     assert.equal((await host.fetchApi("/me")).body.teams.projectSource, 1);
   } finally { await host.stop(); }
+});
+
+test("HTTP 409 sync-failed logs diagnostics on the host and releases the upload lease, while active conflicts report retry seconds", async t => {
+  const host = await inProcessHost();
+  const fsp = createRequire(import.meta.url)("node:fs/promises") as typeof import("node:fs/promises");
+  const originalOpen = fsp.open;
+  const warnings: string[] = [];
+  const warnMock = t.mock.method(console, "warn", (...args: unknown[]) => { warnings.push(args.map(String).join(" ")); });
+  try {
+    const first = randomUUID();
+    const second = randomUUID();
+    const begun = await host.fetchApi("/projects/rehearsal/sync/begin", "owner", {}, { "X-Infinite-Sync-Publisher": first });
+    assert.equal(begun.status, 200);
+    const generation = begun.body.generation as string;
+
+    const busy = await host.fetchApi("/projects/rehearsal/sync/begin", "owner", {}, { "X-Infinite-Sync-Publisher": second });
+    assert.equal(busy.status, 409);
+    assert.equal(busy.body.code, "sync-in-progress");
+    assert.ok(Number(busy.headers.get("retry-after")) > 0);
+    assert.equal(busy.body.retryAfterSeconds, Number(busy.headers.get("retry-after")));
+    assert.match(String(busy.body.error), new RegExp(`${busy.body.retryAfterSeconds} seconds`));
+
+    const chunk = Buffer.from("fail-upload\n");
+    const hash = createHash("sha256").update(chunk).digest("hex");
+    fsp.open = (async (...args: Parameters<typeof fsp.open>) => {
+      if (String(args[0]).includes("workspace-pool")) throw Object.assign(new Error("EACCES: injected host sync error"), { code: "EACCES" });
+      return originalOpen(...args);
+    }) as typeof fsp.open;
+    syncBuiltinESMExports();
+    const failed = await putChunk(host, hash, chunk, first, generation);
+    fsp.open = originalOpen;
+    syncBuiltinESMExports();
+
+    assert.equal(failed.status, 409);
+    const body = await failed.json() as { code?: string; category?: string; error?: string; message?: string };
+    assert.equal(body.code, "sync-failed");
+    assert.equal(body.category, "permission");
+    assert.ok(body.error && body.error === body.message && !body.error.includes(host.root));
+    assert.equal(warnings.some(line => line.includes("/sync/blob/") && line.includes("category=permission") && line.includes("EACCES")), true, warnings.join("\n"));
+
+    const recovered = await host.fetchApi("/projects/rehearsal/sync/begin", "owner", {}, { "X-Infinite-Sync-Publisher": second });
+    assert.equal(recovered.status, 200, "the failed upload must release its lease so another publisher can begin immediately");
+    assert.notEqual(recovered.body.generation, generation);
+
+    const malformedRequest = await fetch(`${host.origin}/api/projects/rehearsal/sync/begin`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${host.tokens.owner}`, "Content-Type": "application/json", "X-Infinite-Sync-Publisher": second },
+      body: "{",
+    });
+    assert.equal(malformedRequest.status, 400);
+    assert.equal((await malformedRequest.json()).error, "Invalid JSON");
+
+    const pendingPath = join(host.config.stateDir, "projects", "rehearsal", "sync", "pending.json");
+    writeFileSync(pendingPath, "{corrupt");
+    const corruptStatus = await host.fetchApi("/projects/rehearsal/sync/begin", "owner", { expectEmpty: true }, { "X-Infinite-Sync-Publisher": second });
+    assert.equal(corruptStatus.status, 409, "stored JSON SyntaxError must report sync-failed, not 400 Invalid JSON");
+    assert.equal(corruptStatus.body.code, "sync-failed");
+    rmSync(pendingPath, { force: true });
+    const third = randomUUID();
+    const afterCorrupt = await host.fetchApi("/projects/rehearsal/sync/begin", "owner", {}, { "X-Infinite-Sync-Publisher": third });
+    assert.equal(afterCorrupt.status, 200, "resumed expectEmpty storage failure must release the active lease");
+  } finally {
+    warnMock.mock.restore();
+    fsp.open = originalOpen;
+    syncBuiltinESMExports();
+    await host.stop();
+  }
 });

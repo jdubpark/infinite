@@ -9,8 +9,8 @@ import type { EvidenceIndexClass } from "../packages/host/src/evidence/crypto.js
 import { EvidenceStore, evidenceDatabasePath } from "../packages/host/src/evidence/store.js";
 import { EventOutbox } from "../packages/host/src/evidence/outbox.js";
 import { backfillRun, backfillTick, outcomeBackfill } from "../packages/host/src/outcome-backfill.js";
-import { type OutcomeRow, type RunSummaryRow, outcomeModule, readOutcome, readSummary, writeOutcome, writeSummary } from "../packages/host/src/outcome-store.js";
-import { ownerSignal } from "../packages/host/src/outcome-signals.js";
+import { type OutcomeRow, type RunSummaryRow, outcomeModule, readOutcome, readSignal, readSummary, runSignals, writeOutcome, writeSummary } from "../packages/host/src/outcome-store.js";
+import { ownerSignal, ratingSignalId } from "../packages/host/src/outcome-signals.js";
 import { runEventKey } from "../packages/host/src/run-events.js";
 import type { TeamContinuation, TeamMember, TeamRun, TeamTask } from "../packages/host/src/team-types.js";
 
@@ -195,6 +195,67 @@ function openStore(withConfigurations = true): { store: EvidenceStore; close: ()
   if (withConfigurations) store.register(configurationModule());
   return { store, close: () => { store.close(); rmSync(dir, { recursive: true, force: true }); } };
 }
+
+test("startup repairs missing scout rows and rating signals on a marked eventless run", () => {
+  const { store, close } = openStore();
+  try {
+    const source = approvedRun("eventless");
+    const scout = member("discovery-member", "inspect", { role: "scout" });
+    const reader = member("read-member", "read-step", { role: "scout" });
+    source.members.push(scout, reader);
+    source.discovery = { revision: 1, summary: "Discovery", tasks: [{ id: "inspect", title: "Inspect", instructions: "Read", status: "complete", memberId: scout.memberId }] };
+    const runs = () => [source];
+    const options = { mapOf: () => undefined, now: () => AT };
+    assert.equal(backfillTick(store, runs, options).written, 1);
+    assert.equal(store.read(db => readOutcome(db, "eventless:read-member")), undefined);
+    store.write(tx => {
+      const projected = readOutcome(tx, "eventless:discovery-member")!;
+      projected.flags = [];
+      projected.payload.finding = { cited: 1, citations: 2, checked: 2, failed: 0, used: null };
+      writeOutcome(tx, projected);
+    });
+    const projected = store.read(db => readOutcome(db, "eventless:discovery-member"))!;
+    const implementer = store.read(db => readOutcome(db, "eventless:m1"));
+    source.tasks[0]!.ownerRating = { score: 1, at: AT };
+    source.reads = { v: 1, requests: [{
+      id: "read-request", revision: 1, requester: { role: "project-manager", memberId: "manager" }, depth: 1,
+      digest: "a".repeat(64), status: "ended", phases: [{ id: "phase", status: "settled", steps: [
+        { id: "inspect", key: "a".repeat(64), status: "complete", memberIds: [reader.memberId] },
+      ] }],
+    }] };
+    const rating = { score: 5 as const, at: AT };
+    const readRating = { score: 4 as const, at: AT };
+    const storedOf = () => ({
+      readFindings: { "read-request:inspect": { requestId: "read-request", stepId: "inspect", status: "complete" as const, ownerRating: readRating } },
+      ratings: {
+        discovery: { result: rating, target: { kind: "scout" as const, taskId: "inspect", revision: 1, memberId: scout.memberId } },
+        read: { result: readRating, target: { kind: "read" as const, taskId: "read-step", revision: 1, memberId: reader.memberId } },
+      },
+    });
+    for (const stored of [storedOf, () => ({ readFindings: storedOf().readFindings })]) {
+      const drive = outcomeBackfill(store, runs, { ...options, storedOf: stored });
+      drive();
+      assert.deepEqual(store.read(db => readOutcome(db, projected.outcomeId)), { ...projected, payload: { ...projected.payload, ownerRating: rating } });
+      assert.deepEqual(store.read(db => readOutcome(db, "eventless:m1")), implementer);
+      const read = store.read(db => readOutcome(db, "eventless:read-member"));
+      assert.equal(read?.disposition, "completed");
+      assert.deepEqual(read?.payload.ownerRating, readRating);
+      assert.equal(store.read(db => runSignals(db, source.id)).length, 2);
+      for (const [requestId, memberId, score] of [["discovery", scout.memberId, 5], ["read", reader.memberId, 4]] as const) {
+        const signal = store.read(db => readSignal(db, ratingSignalId(runEventKey("rating.recorded", source.id, [requestId]))));
+        assert.equal(signal?.outcomeId, `eventless:${memberId}`);
+        assert.deepEqual(signal?.payload, { kind: "rating", score });
+      }
+    }
+    delete source.discovery;
+    source.members = source.members.filter(item => item.memberId !== scout.memberId);
+    store.write(tx => tx.run("DELETE FROM outcome_signals WHERE outcome_id=?", projected.outcomeId));
+    outcomeBackfill(store, runs, options)();
+    const restored = store.read(db => runSignals(db, source.id)).filter(signal => signal.outcomeId === projected.outcomeId);
+    assert.equal(restored.length, 1);
+    assert.deepEqual(restored[0]?.payload, { kind: "rating", score: 5 });
+  } finally { close(); }
+});
 
 test("unknown rounds are stored as links", () => {
   const { store, close } = openStore();

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   acquireGcLease, HASH, inside, inspectProcessIdentity, isPrivateDirectoryStats,
-  isPrivateRegularFileStats, parseScopeRegistration, readPrivateJson, releaseGcLease,
+  isPrivateRegularFileStats, parsePoolProcessIdentity, parseScopeRegistration, readPrivateJson, releaseGcLease,
   scanPoolLeases, SHARD, syncDirectory, updateGcLease, verifyPrivateDirectory,
   WORKSPACE_POOL_GC_DEFAULTS, type ScopeRegistration,
 } from "./workspace-pool-leases.js";
@@ -144,13 +144,9 @@ export async function pruneHybridSessionRefs(options: {
       continue;
     }
     try {
-      const marker = await readPrivateJson(join(workspaceDir, HYBRID_POOL_LEASE_MARKER)) as { pid?: unknown; bootId?: unknown; processStart?: unknown };
-      if (!marker || typeof marker !== "object" || !Number.isInteger(marker.pid) || (marker.pid as number) <= 0) continue;
-      const state = await inspectProcessIdentity({
-        pid: marker.pid as number,
-        ...(typeof marker.bootId === "string" ? { bootId: marker.bootId } : {}),
-        ...(typeof marker.processStart === "string" ? { processStart: marker.processStart } : {}),
-      });
+      const marker = parsePoolProcessIdentity(await readPrivateJson(join(workspaceDir, HYBRID_POOL_LEASE_MARKER)));
+      if (!marker) continue;
+      const state = await inspectProcessIdentity(marker);
       if (state !== "dead") continue;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") continue;

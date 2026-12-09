@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { CensusResult, EarlierProcesses, ProcessIdentity } from "./process-census.js";
+import { isBootUuid, type CensusResult, type EarlierProcesses, type ProcessIdentity } from "./process-census.js";
 
 export const MAX_ANCHORED = 256;
 export type MainCheckAnchor = { version: 1; boot: string; processes: ProcessIdentity[] };
@@ -37,6 +37,8 @@ export function readAnchor(anchors: MainCheckAnchors, projectId: string, directo
 }
 
 export function earlierFor(entryBoot: string, currentBoot: string, platform: NodeJS.Platform, anchor: MainCheckAnchor | undefined): EarlierProcesses | undefined {
-  if (entryBoot !== currentBoot) return platform === "linux" ? "all" : undefined;
-  return anchor?.boot === entryBoot ? anchor.processes : undefined;
+  if (entryBoot === "unsupported" || currentBoot === "unsupported") return undefined;
+  if (entryBoot === currentBoot) return anchor?.boot === entryBoot ? anchor.processes : undefined;
+  if (platform === "linux" || (platform === "darwin" && isBootUuid(entryBoot) && isBootUuid(currentBoot))) return "all";
+  return undefined;
 }

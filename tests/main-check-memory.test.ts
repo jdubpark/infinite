@@ -270,15 +270,50 @@ test("an anchor keeps the first 256 hidden processes; the rest hold the copy unt
   assert.equal(retiringOf(host), 0);
 });
 
-test("after a boot change a hidden process holds no copy on Linux, and on macOS the copy waits as before (INF-403)", async () => {
-  const outcomes: [NodeJS.Platform, number][] = [["linux", 0], ["darwin", 1]];
-  for (const [platform, left] of outcomes) {
+test("a hidden process holds a copy across a legacy Darwin upgrade and releases it after a confirmed reboot", async () => {
+  const current = "01234567-89ab-4def-8123-456789abcdef";
+  const outcomes: [NodeJS.Platform, string, number][] = [
+    ["linux", "boot-0", 0],
+    ["darwin", "1790000000", 1],
+    ["darwin", "fedcba98-7654-4321-8fed-cba987654321", 0],
+  ];
+  for (const [platform, boot, left] of outcomes) {
     const host = new Host();
+    host.world.boot = current;
     host.world.hide();
-    await host.start({ ...emptyRecord(), retiring: [{ directory: "alpha-2026-11-20-main-check-0000b007", root: ANCHOR_ROOT, witness: { boot: "boot-0", processes: [], sessions: [], groups: [] } }] }, { platform });
+    await host.start({ ...emptyRecord(), retiring: [{ directory: "alpha-2026-11-20-main-check-0000b007", root: ANCHOR_ROOT, witness: { boot, processes: [], sessions: [], groups: [] } }] }, { platform });
     await host.advance(PASS_MS);
-    assert.equal(retiringOf(host), left, platform);
+    assert.equal(retiringOf(host), left, `${platform} ${boot}`);
   }
+});
+
+test("Darwin pins legacy running and retiring recordings to the first upgraded boot and releases them after reboot", async () => {
+  const host = new Host();
+  const currentBoot = "01234567-89ab-4def-8123-456789abcdef";
+  const nextBoot = "fedcba98-7654-4321-8fed-cba987654321";
+  const ports = { platform: "darwin" } as const;
+  const entry = (directory: string, boot: string, recording?: true): Retiring => ({
+    directory, root: ANCHOR_ROOT, witness: { boot, processes: [], sessions: [], groups: [] }, ...(recording ? { recording } : {}),
+  });
+  const retiring = entry("retiring-copy", "1790000000", true);
+  const running = entry("running-copy", "1790000000", true);
+  host.world.boot = currentBoot;
+  await host.start({
+    ...emptyRecord(),
+    retiring: [retiring, entry("finished-copy", "1790000000"), entry("older-boot-copy", "fedcba98-7654-4321-8fed-cba987654320", true)],
+    running: { ...running, head: HEAD, checks: "c".repeat(64), startedAt: new Date(T0).toISOString() },
+  }, ports);
+  const pinned = [retiring, running].map(item => ({ ...item, witness: { ...item.witness, boot: currentBoot } }));
+  assert.deepEqual(host.record()?.retiring, pinned);
+  await host.service.close();
+  await host.open(ports);
+  await host.advance(PASS_MS);
+  assert.deepEqual(host.record()?.retiring, pinned, "a service restart on the same boot holds both copies");
+  await host.service.close();
+  host.world.boot = nextBoot;
+  await host.open(ports);
+  await host.advance(PASS_MS);
+  assert.equal(retiringOf(host), 0, "the next boot releases both copies");
 });
 
 async function finishedWithUnreadTokens(early: number) {

@@ -115,6 +115,12 @@ test("understand reports an unparsed diagram instead of edges", async () => {
   assert.match(await runUnderstand(api, { "--workspace": "w" }), /Diagram Broken \(0 nodes, 0 edges\)\n\s*diagram not parsed: unexpected token/);
 });
 
+test("understand prints diagram coverage notices for partial diagrams", async () => {
+  const partial = { ...diagram("Partial", [["a", "b"]]), coverage: ["Ignored 1 line as unparsed (10.0% of nonempty body lines)."] };
+  const api = fakeApi({ [root]: withBriefs([briefWith(partial)]), [`${root}/planned?repository=repo`]: { items: [], next: null } });
+  assert.match(await runUnderstand(api, { "--workspace": "w" }), /Diagram Partial \(2 nodes, 1 edges\)\n\s*a -> b\n\s*Coverage: Ignored 1 line as unparsed/);
+});
+
 test("a repeating planned cursor stops paging and is reported as unavailable", async () => {
   const api = fakeApi({ [root]: withBriefs([]), [`${root}/planned?repository=repo`]: { items: [], next: "c" }, [`${root}/planned?repository=repo&cursor=c`]: { items: [], next: "c" } });
   assert.match(await runUnderstand(api, { "--workspace": "w" }), /Planned requests unavailable: The host returned a repeating page cursor/);

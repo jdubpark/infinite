@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import type { BehaviorCheckResult, BehaviorDefinition, BehaviorList, BehaviorModel, BehaviorSuite, KnowledgeBehavior, KnowledgeCatalog, KnowledgeClaim, KnowledgeComponent, KnowledgeMaintenance, KnowledgeRelationship, WorkspaceKnowledge } from "@infinite/remote";
 import type { ProjectGroupList } from "./project-group-types.js";
-import type { DiagramGraph, GeneratedCatalogPage, KnowledgeRepositoryBrief, WorkspaceUnderstanding, UnderstandingArtifact, UnderstandingPlan, UnderstandingWork } from "@infinite/remote";
+import type { Diagram, GeneratedCatalogPage, KnowledgeRepositoryBrief, WorkspaceUnderstanding, UnderstandingArtifact, UnderstandingPlan, UnderstandingWork } from "@infinite/remote";
 import { behaviorDefinitionHash, validateBehaviorDefinition, checkBehaviorModel } from "./behavior-checker.js";
 
 type Options = Record<string, string | boolean>;
@@ -76,10 +76,14 @@ async function fetchGenerated(api: Api, workspace: string): Promise<GeneratedCat
   });
   return result;
 }
-function diagramLines(diagram: DiagramGraph): string[] {
-  const lines = [`    Diagram ${diagram.title} (${diagram.nodes.length} nodes, ${diagram.edges.length} edges)`];
+function diagramLines(diagram: Diagram): string[] {
+  const count = diagram.sequence?.participants.length ?? diagram.nodes.length;
+  const edgeCount = diagram.sequence?.messages.length ?? diagram.edges.length;
+  const lines = [`    Diagram ${diagram.title} (${count} nodes, ${edgeCount} edges)`];
   if (diagram.parseError) lines.push(`      diagram not parsed: ${diagram.parseError}`);
+  else if (diagram.sequence) for (const message of diagram.sequence.messages) lines.push(`      ${message.from} -> ${message.to}${message.text ? ` (${message.text})` : ""}`);
   else for (const edge of diagram.edges) lines.push(`      ${edge.from} -> ${edge.to}${edge.label ? ` (${edge.label})` : ""}`);
+  for (const coverage of diagram.coverage ?? []) lines.push(`      Coverage: ${coverage}`);
   return lines;
 }
 function briefLines(entry: KnowledgeRepositoryBrief): string[] {

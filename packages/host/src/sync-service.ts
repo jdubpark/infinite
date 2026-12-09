@@ -7,9 +7,10 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { captureWorkspace, type WorkspaceManifest, type WorkspaceStoreTarget } from "./workspace-checkpoint.js";
 import {
-  collectSharedPool, currentBootId, currentProcessStart, discoverClientWorkspaceScopes,
+  collectSharedPool, discoverClientWorkspaceScopes,
   hasLegacyClientWriters, manifestChunkHashes, pruneScopeRefs,
 } from "./workspace-pool-gc.js";
+import { currentPoolProcessIdentity, parsePoolProcessIdentity, type PoolProcessIdentity } from "./workspace-pool-leases.js";
 import { uploadMissingChunks } from "./chunk-upload.js";
 import { shouldCaptureWorkspace, watchWorkspaceChanges } from "./workspace-changes.js";
 
@@ -19,10 +20,10 @@ export interface SyncServiceOptions {
   publisherId?: string;
   startupInactivityMs?: number;
 }
-export interface SyncState {
-  pid: number; projectId: string; root: string; origin: string; startedAt: string;
+export interface SyncState extends PoolProcessIdentity {
+  projectId: string; root: string; origin: string; startedAt: string;
   publisherId?: string; lastCommitAt?: string; lastManifest?: string; problem?: string; skipped?: number;
-  poolLeases?: true; bootId?: string; processStart?: string;
+  poolLeases?: true;
 }
 export interface SyncStart { skipped: { count: number; paths: string[] } }
 
@@ -82,32 +83,27 @@ export function readSyncState(stateFile: string): SyncState | undefined {
     throw new Error("Invalid sync service state");
   }
   const {
-    pid, projectId, root, origin, startedAt,
-    publisherId, lastCommitAt, lastManifest, problem, skipped, poolLeases, bootId, processStart,
+    projectId, root, origin, startedAt, publisherId, lastCommitAt, lastManifest, problem, skipped, poolLeases,
   } = parsed as Record<string, unknown>;
-  if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0 ||
-      typeof projectId !== "string" || typeof root !== "string" || typeof origin !== "string" ||
+  const identity = parsePoolProcessIdentity(parsed);
+  if (!identity || typeof projectId !== "string" || typeof root !== "string" || typeof origin !== "string" ||
       typeof startedAt !== "string" || !Number.isFinite(Date.parse(startedAt)) ||
       (publisherId !== undefined && typeof publisherId !== "string") ||
       (lastCommitAt !== undefined && (typeof lastCommitAt !== "string" || !Number.isFinite(Date.parse(lastCommitAt)))) ||
       (lastManifest !== undefined && typeof lastManifest !== "string") ||
       (problem !== undefined && typeof problem !== "string") ||
       (skipped !== undefined && (typeof skipped !== "number" || !Number.isSafeInteger(skipped) || skipped < 0)) ||
-      (poolLeases !== undefined && poolLeases !== true) ||
-      (bootId !== undefined && typeof bootId !== "string") ||
-      (processStart !== undefined && typeof processStart !== "string")) {
+      (poolLeases !== undefined && poolLeases !== true)) {
     throw new Error("Invalid sync service state");
   }
   return {
-    pid, projectId, root, origin, startedAt,
+    ...identity, projectId, root, origin, startedAt,
     ...(publisherId === undefined ? {} : { publisherId }),
     ...(lastCommitAt === undefined ? {} : { lastCommitAt }),
     ...(lastManifest === undefined ? {} : { lastManifest }),
     ...(problem === undefined ? {} : { problem }),
     ...(skipped === undefined ? {} : { skipped }),
     ...(poolLeases === undefined ? {} : { poolLeases }),
-    ...(bootId === undefined ? {} : { bootId }),
-    ...(processStart === undefined ? {} : { processStart }),
   };
 }
 function publisherFile(stateFile: string) { return `${stateFile}.publisher`; }
@@ -232,11 +228,24 @@ const BATCH_TIMEOUT = 120000;
 const BACKOFF_LIMIT = 5 * 60 * 1000;
 const LASTING = new Set(["permission", "cross-device", "special-file", "missing-path"]);
 async function refusal(response: Response): Promise<never> {
-  const reply = await response.json().catch(() => ({})) as { error?: unknown; code?: unknown; category?: unknown };
-  const reason = typeof reply.error === "string" ? reply.error : `HTTP ${response.status}`;
-  if (response.status === 404 && (reply.code === undefined || reply.code === "route-not-found")) throw new MissingRouteError(`Host refused sync (${response.status}): ${reason}`);
+  const reply = await response.json().catch(() => ({})) as { error?: unknown; message?: unknown; code?: unknown; category?: unknown; retryAfterSeconds?: unknown };
+  const code = typeof reply.code === "string" ? reply.code : undefined;
+  const category = typeof reply.category === "string" ? reply.category : undefined;
+  const rawReason = typeof reply.message === "string" ? reply.message : typeof reply.error === "string" ? reply.error : `HTTP ${response.status}`;
+  const retryHeader = response.headers.get("retry-after")?.trim();
+  const retrySeconds = retryHeader && /^\d+$/.test(retryHeader) && Number(retryHeader) > 0
+    ? Number(retryHeader)
+    : typeof reply.retryAfterSeconds === "number" && Number.isSafeInteger(reply.retryAfterSeconds) && reply.retryAfterSeconds > 0
+      ? reply.retryAfterSeconds
+      : undefined;
+  const reason = code === "sync-failed" && category
+    ? `${code} (${category}): ${rawReason}`
+    : code === "sync-in-progress" && retrySeconds !== undefined && !/\b\d+\s*seconds?\b/i.test(rawReason)
+      ? `${rawReason} Retry in about ${retrySeconds} seconds.`
+      : rawReason;
+  if (response.status === 404 && (code === undefined || code === "route-not-found")) throw new MissingRouteError(`Host refused sync (${response.status}): ${reason}`);
   if ([401, 403, 404, 413].includes(response.status)) throw new FatalSyncError(`Host refused sync (${response.status}): ${reason}`);
-  throw new SyncRequestError(reason, response.status, typeof reply.code === "string" ? reply.code : undefined, typeof reply.category === "string" ? reply.category : undefined);
+  throw new SyncRequestError(reason, response.status, code, category);
 }
 async function api<T>(options: SyncServiceOptions, path: string, signal: AbortSignal, body: unknown, raw?: Buffer, timeout = 60000, generation?: string): Promise<T> {
   const headers = {
@@ -304,13 +313,9 @@ async function runSyncService(): Promise<void> {
     if (config.startupInactivityMs) { inactivity = config.startupInactivityMs; clearTimeout(startup); startup = setTimeout(stop, inactivity); }
     const storeDir: WorkspaceStoreTarget = config.sharedPoolDirectory
       ? { directory: config.storeDir, sharedPoolDirectory: config.sharedPoolDirectory } : config.storeDir;
-    const hostBoot = currentBootId();
-    const procStart = await currentProcessStart();
     const state: SyncState = {
-      pid: process.pid, projectId: config.projectId, root: config.root, origin: config.origin,
+      ...await currentPoolProcessIdentity(), projectId: config.projectId, root: config.root, origin: config.origin,
       startedAt: new Date().toISOString(), publisherId: config.publisherId, poolLeases: true,
-      ...(hostBoot !== "unsupported" ? { bootId: hostBoot } : {}),
-      ...(procStart !== undefined ? { processStart: procStart } : {}),
     };
     writeState(config.stateFile, state);
     const record = () => { if (!abort.signal.aborted && readSyncState(config.stateFile)?.pid === process.pid) writeState(config.stateFile, state); };

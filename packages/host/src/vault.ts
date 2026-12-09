@@ -104,6 +104,16 @@ export function unsealWith<T>(
   return parse(unseal<unknown>(key, scope, raw));
 }
 
+export class SealedDirectorySyncError extends Error {
+  readonly published = true;
+  constructor(readonly cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause));
+    this.name = "SealedDirectorySyncError";
+    const code = (cause as NodeJS.ErrnoException | undefined)?.code;
+    if (typeof code === "string") (this as NodeJS.ErrnoException).code = code;
+  }
+}
+
 export function writeSealed(
   file: string,
   key: Buffer,
@@ -127,11 +137,15 @@ export function writeSealed(
     try { rmSync(temporary, { force: true }); } catch {}
     throw error;
   }
-  const dir = openSync(dirname(file), "r");
   try {
-    fsyncSync(dir);
-  } finally {
-    closeSync(dir);
+    const dir = openSync(dirname(file), "r");
+    try {
+      fsyncSync(dir);
+    } finally {
+      closeSync(dir);
+    }
+  } catch (error) {
+    throw new SealedDirectorySyncError(error);
   }
 }
 

@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { chmodSync, chownSync, mkdtempSync, mkdirSync, readFileSync, renameSync, writeFileSync, existsSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { join, dirname, basename } from "node:path";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { execFileSync } from "node:child_process";
 import { createServer, type Server } from "node:net";
@@ -361,6 +361,41 @@ test("an upload lease survives API state reconstruction for the same identified 
   } finally { rmSync(f.root, { recursive: true, force: true }); }
 });
 
+test("begin waits for the expired lease unlink to become durable before publishing its replacement", async () => {
+  const f = fixture();
+  const fsModule = createRequire(import.meta.url)("node:fs") as typeof import("node:fs");
+  const originalOpen = fsModule.openSync;
+  const realNow = Date.now;
+  const dir = join(f.config.stateDir, "projects", "example", "sync");
+  const file = join(dir, "upload-lease.sealed");
+  try {
+    const first = await f.sync.begin("example", testWriter);
+    Date.now = () => realNow() + 6 * 60 * 1000;
+    fsModule.openSync = (...args) => {
+      if (args[0] === dir && args[1] === "r" && !existsSync(file)) {
+        throw Object.assign(new Error("Directory sync failed after unlink"), { code: "EIO" });
+      }
+      return originalOpen(...args);
+    };
+    syncBuiltinESMExports();
+    const nextWriter = { ...testWriter, publisherId: randomUUID() };
+    await assert.rejects(f.sync.begin("example", nextWriter), { code: "EIO" });
+    assert.equal(existsSync(file), false);
+    fsModule.openSync = originalOpen;
+    syncBuiltinESMExports();
+    const replacement = await f.sync.begin("example", nextWriter);
+    assert.notEqual(replacement.generation, first.generation);
+    assert.deepEqual(await f.sync.begin("example", nextWriter), replacement);
+    const restarted = new ProjectSync(f.config, f.key);
+    assert.deepEqual(await restarted.begin("example", nextWriter), replacement);
+  } finally {
+    fsModule.openSync = originalOpen;
+    syncBuiltinESMExports();
+    Date.now = realNow;
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
 test("a queued commit fences its lease until it finishes, even after the idle timeout", async () => {
   const f = fixture();
   const realNow = Date.now;
@@ -525,4 +560,236 @@ test("a failed apply keeps the newest generation pending with a sanitized catego
     assert.equal(applied.pendingGeneration, undefined);
     assert.equal(readFileSync(join(f.cloud, "a.txt"), "utf8"), "3\n");
   } finally { chmodSync(f.root, 0o700); rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test("storage failures during upload or commit release the active lease immediately and active conflicts report remaining retry seconds", async () => {
+  const f = fixture();
+  const fsp = createRequire(import.meta.url)("node:fs/promises") as typeof import("node:fs/promises");
+  const originalOpen = fsp.open;
+  try {
+    const first: SyncWriter = { deviceId: "paired-owner", publisherId: randomUUID() };
+    const second: SyncWriter = { deviceId: "paired-owner", publisherId: randomUUID() };
+    const third: SyncWriter = { deviceId: "paired-owner", publisherId: randomUUID() };
+    const payload = Buffer.from("chunk-payload\n");
+    const hash = createHash("sha256").update(payload).digest("hex");
+    const batch = encodeChunkBatch([{ hash, bytes: payload }]);
+
+    const firstGen = (await f.sync.begin("example", first)).generation;
+    await assert.rejects(
+      f.sync.begin("example", second),
+      (error: ProjectSyncError) => error.code === "sync-in-progress"
+        && (error.retryAfterSeconds ?? 0) > 0
+        && new RegExp(`${error.retryAfterSeconds} seconds`).test(error.message),
+    );
+
+    const poolDir = join(f.config.stateDir, "workspace-pool");
+    mkdirSync(poolDir, { recursive: true, mode: 0o700 });
+    fsp.open = (async (...args: Parameters<typeof fsp.open>) => {
+      if (String(args[0]).includes("workspace-pool")) throw Object.assign(new Error("EACCES: injected pool failure"), { code: "EACCES" });
+      return originalOpen(...args);
+    }) as typeof fsp.open;
+    syncBuiltinESMExports();
+    await assert.rejects(f.sync.putBlob("example", hash, payload, first, firstGen), (error: NodeJS.ErrnoException) => error.code === "EACCES");
+    fsp.open = originalOpen;
+    syncBuiltinESMExports();
+
+    const secondGen = (await f.sync.begin("example", second)).generation;
+    assert.notEqual(secondGen, firstGen, "a failed putBlob must release the active upload lease immediately");
+
+    fsp.open = (async (...args: Parameters<typeof fsp.open>) => {
+      if (String(args[0]).includes("workspace-pool")) throw Object.assign(new Error("EACCES: injected batch failure"), { code: "EACCES" });
+      return originalOpen(...args);
+    }) as typeof fsp.open;
+    syncBuiltinESMExports();
+    await assert.rejects(f.sync.putBlobs("example", batch, second, secondGen), (error: NodeJS.ErrnoException) => error.code === "EACCES");
+    fsp.open = originalOpen;
+    syncBuiltinESMExports();
+
+    const thirdGen = (await f.sync.begin("example", third)).generation;
+    assert.notEqual(thirdGen, secondGen, "a failed putBlobs must release the active upload lease immediately");
+
+    fsp.open = (async (...args: Parameters<typeof fsp.open>) => {
+      if (String(args[0]).includes("workspace-pool")) throw Object.assign(new Error("EACCES: injected missing failure"), { code: "EACCES" });
+      return originalOpen(...args);
+    }) as typeof fsp.open;
+    syncBuiltinESMExports();
+    await assert.rejects(f.sync.missing("example", [hash], third, thirdGen), (error: NodeJS.ErrnoException) => error.code === "EACCES");
+    fsp.open = originalOpen;
+    syncBuiltinESMExports();
+
+    writeFileSync(join(f.laptop, "a.txt"), "commit-check\n");
+    const uploaded = await upload(f, first);
+    fsp.open = (async (...args: Parameters<typeof fsp.open>) => {
+      if (String(args[0]).includes("workspace-pool")) throw Object.assign(new Error("EACCES: injected commit check failure"), { code: "EACCES" });
+      return originalOpen(...args);
+    }) as typeof fsp.open;
+    syncBuiltinESMExports();
+    await assert.rejects(f.sync.commit("example", uploaded.generation, uploaded.manifest, idle, first), (error: NodeJS.ErrnoException) => error.code === "EACCES");
+    fsp.open = originalOpen;
+    syncBuiltinESMExports();
+
+    const afterCommitFailure = await f.sync.begin("example", second);
+    assert.notEqual(afterCommitFailure.generation, uploaded.generation, "a failed commit storage check must release the lease immediately");
+
+    let atApply!: () => void;
+    let releaseApply!: (running: boolean) => void;
+    const entered = new Promise<void>(resolve => { atApply = resolve; });
+    const committingUpload = await upload(f, second);
+    const inFlight = f.sync.commit("example", committingUpload.generation, committingUpload.manifest, () => {
+      atApply();
+      return new Promise<boolean>(resolve => { releaseApply = resolve; });
+    }, second);
+    await entered;
+    await assert.rejects(
+      f.sync.begin("example", third),
+      (error: ProjectSyncError) => error.code === "sync-in-progress"
+        && error.retryAfterSeconds === 5
+        && /5 seconds/.test(error.message),
+    );
+    releaseApply(false);
+    await inFlight;
+  } finally {
+    fsp.open = originalOpen;
+    syncBuiltinESMExports();
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test("late upload failure cannot break an active commit fence, while 500 config, renewal, and begin dir-sync failures release the lease", async () => {
+  const fsp = createRequire(import.meta.url)("node:fs/promises") as typeof import("node:fs/promises");
+  const fsModule = createRequire(import.meta.url)("node:fs") as typeof import("node:fs");
+  const originalOpen = fsp.open;
+  const originalOpenSync = fsModule.openSync;
+  const realNow = Date.now;
+
+  const owner: SyncWriter = { deviceId: "paired-owner", publisherId: randomUUID() };
+  const competitor: SyncWriter = { deviceId: "paired-owner", publisherId: randomUUID() };
+
+  const f1 = fixture();
+  try {
+    writeFileSync(join(f1.laptop, "a.txt"), "commit-fence\n");
+    const uploaded = await upload(f1, owner);
+    const latePayload = Buffer.from("late-chunk\n");
+    const lateHash = createHash("sha256").update(latePayload).digest("hex");
+
+    let enterLateFail!: () => void;
+    let releaseLateFail!: () => void;
+    const lateEntered = new Promise<void>(resolve => { enterLateFail = resolve; });
+    const allowLateFail = new Promise<void>(resolve => { releaseLateFail = resolve; });
+    let interceptedLate = false;
+    fsp.open = (async (...args: Parameters<typeof fsp.open>) => {
+      if (!interceptedLate && String(args[0]).includes(lateHash)) {
+        interceptedLate = true;
+        enterLateFail();
+        await allowLateFail;
+        throw Object.assign(new Error("EACCES: late chunk failure"), { code: "EACCES" });
+      }
+      return originalOpen(...args);
+    }) as typeof fsp.open;
+    syncBuiltinESMExports();
+
+    const latePut = f1.sync.putBlob("example", lateHash, latePayload, owner, uploaded.generation);
+    await lateEntered;
+    fsp.open = originalOpen;
+    syncBuiltinESMExports();
+
+    let enterCommit!: () => void;
+    let releaseCommit!: (running: boolean) => void;
+    const atCommit = new Promise<void>(resolve => { enterCommit = resolve; });
+    const committing = f1.sync.commit("example", uploaded.generation, uploaded.manifest, () => {
+      enterCommit();
+      return new Promise<boolean>(resolve => { releaseCommit = resolve; });
+    }, owner);
+    await atCommit;
+
+    releaseLateFail();
+    await assert.rejects(latePut, (error: NodeJS.ErrnoException) => error.code === "EACCES");
+    await assert.rejects(f1.sync.begin("example", competitor), (error: ProjectSyncError) => error.code === "sync-in-progress");
+    releaseCommit(false);
+    await committing;
+  } finally {
+    fsp.open = originalOpen;
+    syncBuiltinESMExports();
+    rmSync(f1.root, { recursive: true, force: true });
+  }
+
+  const f2 = fixture();
+  try {
+    writeFileSync(join(f2.laptop, "a.txt"), "misconfigured-host\n");
+    const badRootSync = new ProjectSync({ ...f2.config, projects: [{ id: "example", name: "Example", path: f2.root }] }, f2.key);
+    const misconfigured = await upload({ ...f2, sync: badRootSync }, owner);
+    await assert.rejects(
+      badRootSync.commit("example", misconfigured.generation, misconfigured.manifest, idle, owner),
+      (error: ProjectSyncError) => error.code === "invalid-manifest" && error.status === 500,
+    );
+    const afterHostError = await badRootSync.begin("example", competitor);
+    assert.notEqual(afterHostError.generation, misconfigured.generation, "500 invalid-manifest host misconfiguration must release the lease");
+  } finally {
+    rmSync(f2.root, { recursive: true, force: true });
+  }
+
+  const f3 = fixture();
+  let now = realNow();
+  const syncDir3 = join(f3.config.stateDir, "projects", "example", "sync");
+  try {
+    Date.now = () => now;
+    const { generation: renewGen } = await f3.sync.begin("example", owner);
+    now += 31 * 1000;
+    chmodSync(syncDir3, 0o500);
+    await assert.rejects(f3.sync.missing("example", [], owner, renewGen));
+    await assert.rejects(f3.sync.begin("example", competitor), (error: NodeJS.ErrnoException) => error.code === "EACCES");
+    chmodSync(syncDir3, 0o700);
+    const afterRenewFailure = await f3.sync.begin("example", competitor);
+    assert.notEqual(afterRenewFailure.generation, renewGen, "failed lease renewal persistence must release the lease once storage recovers");
+  } finally {
+    Date.now = realNow;
+    if (existsSync(syncDir3)) chmodSync(syncDir3, 0o700);
+    rmSync(f3.root, { recursive: true, force: true });
+  }
+
+  const f4 = fixture();
+  const syncDir4 = join(f4.config.stateDir, "projects", "example", "sync");
+  try {
+    let injectedBeginDirSync = false;
+    fsModule.openSync = ((...args: Parameters<typeof fsModule.openSync>) => {
+      if (!injectedBeginDirSync && String(args[0]) === syncDir4 && args[1] === "r") {
+        injectedBeginDirSync = true;
+        throw Object.assign(new Error("EIO: injected begin dir sync failure"), { code: "EIO" });
+      }
+      return originalOpenSync(...args);
+    }) as typeof fsModule.openSync;
+    syncBuiltinESMExports();
+    await assert.rejects(f4.sync.begin("example", owner), (error: NodeJS.ErrnoException) => error.code === "EIO");
+    fsModule.openSync = originalOpenSync;
+    syncBuiltinESMExports();
+    assert.equal(existsSync(join(syncDir4, "upload-lease.sealed")), false, "failed fresh begin must not leave an unreturned lease on disk");
+    const restarted = new ProjectSync(f4.config, f4.key);
+    const { generation: restoreGen } = await restarted.begin("example", competitor);
+    assert.match(restoreGen, /^[0-9a-f-]{36}$/);
+
+    const missingManifest = await captureWorkspace({ roots: [f4.laptop], cwd: f4.laptop, storeDir: join(f4.root, "missing-store") });
+    writeFileSync(join(f4.laptop, "missing.txt"), "not uploaded\n");
+    const withMissing = await captureWorkspace({ roots: [f4.laptop], cwd: f4.laptop, storeDir: join(f4.root, "missing-store") });
+    assert.ok(missingManifest.id !== withMissing.id);
+    let failRestoreWrite = false;
+    fsModule.openSync = ((...args: Parameters<typeof fsModule.openSync>) => {
+      if (failRestoreWrite && String(args[0]).includes("upload-lease.sealed.")) {
+        throw Object.assign(new Error("ENOSPC: injected restore failure"), { code: "ENOSPC" });
+      }
+      return originalOpenSync(...args);
+    }) as typeof fsModule.openSync;
+    syncBuiltinESMExports();
+    const commitPromise = restarted.commit("example", restoreGen, withMissing, idle, competitor);
+    failRestoreWrite = true;
+    await assert.rejects(commitPromise, (error: NodeJS.ErrnoException) => error.code === "ENOSPC", "failed idle-lease restoration must surface the storage failure");
+    failRestoreWrite = false;
+    fsModule.openSync = originalOpenSync;
+    syncBuiltinESMExports();
+    const afterRestoreFail = await restarted.begin("example", owner);
+    assert.notEqual(afterRestoreFail.generation, restoreGen);
+  } finally {
+    fsModule.openSync = originalOpenSync;
+    syncBuiltinESMExports();
+    rmSync(f4.root, { recursive: true, force: true });
+  }
 });

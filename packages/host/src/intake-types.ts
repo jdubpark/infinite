@@ -127,6 +127,8 @@ interface IntakeRecordBase {
   messages: IntakeMessage[];
   questions: { decisionId: string; n: number }[];
   inbound: IntakeInbound[];
+  handledInboundIds?: string[];
+  handledInboundTs?: string[];
   createdAt: string;
   updatedAt: string;
 }

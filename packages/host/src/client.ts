@@ -1204,7 +1204,7 @@ export async function handleClientCommand(argv: string[]): Promise<boolean> {
       if (!PROJECT_ID.test(projectId) || (!mapped && !me.projects.some(p => p.id === projectId))) throw new Error("Unknown project. Use infinite projects");
       if (options["--apply"]) {
         const applied = await api.json<ProjectDetail["sync"]>(`/projects/${projectId}/sync/apply`, options["--force"] ? { force: true } : {}, undefined, undefined, undefined, 300000).catch(async (error: unknown) => {
-          if (!(error instanceof HttpError) || error.status !== 409) throw error;
+          if (!(error instanceof HttpError) || error.status !== 409 || error.code === "sync-failed") throw error;
           throw new Error(`Not applied. ${describeSync((await api.json<ProjectDetail>(`/projects/${projectId}`)).sync)}`);
         });
         console.log(describeSync(applied)); return true;

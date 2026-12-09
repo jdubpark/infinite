@@ -47,7 +47,7 @@ export const OUTCOME_KINDS: readonly string[] = [
 
 export type MemberResultDisposition = "open" | "reported" | "stalled" | "no-report" | "limit" | "owner-stop" | "host-stop";
 
-export type OutcomePayload = import("./outcome-gauges.js").GaugePayload & {
+export type OutcomePayload = import("./outcome-gauges.js").GaugePayload & import("./outcome-findings.js").FindingPayload & {
   projectId: string;
   taskId: string;
   area: string;

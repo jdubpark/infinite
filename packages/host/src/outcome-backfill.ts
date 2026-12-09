@@ -6,10 +6,11 @@ import type { EvidenceStore } from "./evidence/store.js";
 import type { EvidenceTx } from "./evidence/types.js";
 import { applyOutcomeCost } from "./outcome-cost.js";
 import { type Disposition, type Flag, type LinkState, exclusionOf, levels, replaces, reportDisposition, roundCounts } from "./outcome-rules.js";
-import { recomputeRun } from "./outcome-signals.js";
-import { OUTCOMES_MODULE, type OutcomePayload, type OutcomeRow, type RunSummaryPayload, type RunSummaryRow, readOutcome, readSummary, writeOutcome, writeSummary } from "./outcome-store.js";
+import { ratingSignalId, recomputeRun, saveOutcomeRow } from "./outcome-signals.js";
+import { OUTCOMES_MODULE, type OutcomePayload, type OutcomeRow, type RunSummaryPayload, type RunSummaryRow, readOutcome, readSummary, runSignals, writeOutcome, writeSignal, writeSummary } from "./outcome-store.js";
 import { type FeatureMap, taskFeatures } from "./task-features.js";
 import { profileIdentity, runEventKey, runSummaryCounts } from "./run-events.js";
+import type { ReadStepFinding } from "./team-read-pool.js";
 import type { TeamMember, TeamRun, TeamTask } from "./team-types.js";
 import { usageModule } from "./usage-store.js";
 
@@ -25,8 +26,15 @@ class StoreFailure extends Error {}
 let loggedUnreadable = false;
 let loggedFailure = false;
 
+type StoredRatingEntry = {
+  result?: TeamTask["ownerRating"];
+  target?: { kind: "task" | "scout" | "read"; revision: number; taskId: string; memberId?: string; findingKey?: string };
+};
+
 type BackfillContext = {
   map?: FeatureMap;
+  readFindings?: Record<string, ReadStepFinding>;
+  ratings?: Record<string, StoredRatingEntry>;
   epoch: (identity: string, at: string) => number;
   index: (cls: EvidenceIndexClass, value: string) => string;
 };
@@ -50,6 +58,11 @@ export function backfillRun(run: TeamRun, context: BackfillContext): { rows: Out
     }
     const snapshot = member.role === "implementer" ? snapshotOf(snapshots, member) : undefined;
     const task = snapshot?.tasks.find(item => item.id === member.taskId);
+    const readStep = member.role === "scout" ? readStepForMember(run, member) : undefined;
+    const findingRating = readStep ? context.readFindings?.[`${readStep.requestId}:${readStep.stepId}`]?.ownerRating : undefined;
+    const scoutRating = member.role === "scout"
+      ? scoutRatingForMember(context.ratings, member.memberId, findingRating)
+      : undefined;
     const disposition = endingOf(run, member, task);
     if (disposition === undefined) {
       skipped++;
@@ -89,6 +102,7 @@ export function backfillRun(run: TeamRun, context: BackfillContext): { rows: Out
       rounds: counts,
       ...(integrated && task?.rubric ? { rubric: rubricOf(task.rubric) } : {}),
       ...(integrated && task?.ownerRating ? { ownerRating: { score: task.ownerRating.score, at: task.ownerRating.at } } : {}),
+      ...(disposition === "completed" && scoutRating ? { ownerRating: { score: scoutRating.score, at: scoutRating.at } } : {}),
       ...(integrated && task?.diffStat ? { diff: { ...task.diffStat } } : {}),
       limitEvents: (task?.limitSwitches ?? []).filter(item => item.memberId === member.memberId).length,
       costCoverage: "none",
@@ -166,17 +180,30 @@ export function backfillRun(run: TeamRun, context: BackfillContext): { rows: Out
   return { rows, summary, skipped, rounds };
 }
 
-export function backfillTick(store: EvidenceStore, runs: () => TeamRun[], options: { mapOf: (projectId: string) => FeatureMap | undefined; limit?: number; now: () => string; prices?: UsageConfig["prices"] }): { written: number; remaining: number } {
+type StoredBackfillExtras = Pick<BackfillContext, "readFindings" | "ratings">;
+type BackfillOptions = { mapOf: (projectId: string) => FeatureMap | undefined; storedOf?: (runId: string) => StoredBackfillExtras | undefined; limit?: number; now: () => string; prices?: UsageConfig["prices"] };
+
+export function backfillTick(store: EvidenceStore, runs: () => TeamRun[], options: BackfillOptions, reconciled?: Set<string>): { written: number; remaining: number } {
   try {
     if (!ready(store)) return { written: 0, remaining: 0 };
     const limit = options.limit !== undefined && Number.isFinite(options.limit) ? Math.max(1, Math.floor(options.limit)) : DEFAULT_LIMIT;
-    const pending = runs().filter(run => !store.hasEvent(runEventKey("run.created", run.id)) && !hasBackfillRow(store, run.id));
-    const ordered = [...pending.filter(run => !SETTLED.has(run.status)), ...pending.filter(run => SETTLED.has(run.status)).slice(0, limit)];
+    const pending = runs().flatMap(run => {
+      if (reconciled?.has(run.id) || store.hasEvent(runEventKey("run.created", run.id))) return [];
+      const marked = hasBackfillRow(store, run.id);
+      if (marked) {
+        if (!reconciled) return [];
+        const hasScout = Array.isArray(run.members) && run.members.some(member => member?.role === "scout");
+        if (!hasScout && !store.read(db => db.get("SELECT 1 FROM outcomes WHERE run_id=? AND role='scout' LIMIT 1", run.id))) return [];
+      }
+      return [{ run, marked }];
+    });
+    const ordered = [...pending.filter(({ run }) => !SETTLED.has(run.status)), ...pending.filter(({ run }) => SETTLED.has(run.status)).slice(0, limit)];
     let written = 0;
-    for (const run of ordered) {
+    for (const { run, marked } of ordered) {
       const seen: { outcome?: WriteOutcome } = {};
-      const done = store.tryWrite(tx => { seen.outcome = writeRun(store, tx, run, options); });
+      const done = store.tryWrite(tx => { seen.outcome = writeRun(store, tx, run, options, marked); });
       if (!done) continue;
+      reconciled?.add(run.id);
       written++;
       if (seen.outcome === "unreadable" && !loggedUnreadable) {
         loggedUnreadable = true;
@@ -193,15 +220,16 @@ export function backfillTick(store: EvidenceStore, runs: () => TeamRun[], option
   }
 }
 
-export function outcomeBackfill(store: EvidenceStore, runs: () => TeamRun[], options: { mapOf: (projectId: string) => FeatureMap | undefined; limit?: number; now: () => string; prices?: UsageConfig["prices"] }): () => void {
+export function outcomeBackfill(store: EvidenceStore, runs: () => TeamRun[], options: BackfillOptions): () => void {
   let done = false;
   let first = true;
+  const reconciled = new Set<string>();
   return () => {
     if (done) return;
-    const tick = backfillTick(store, runs, first ? { ...options, limit: Number.MAX_SAFE_INTEGER } : options);
-    if (first && tick.written > 0) console.log(`Outcome backfill wrote ${tick.written} run(s) at start; ${tick.remaining} remain.`);
+    const tick = backfillTick(store, runs, first ? { ...options, limit: Number.MAX_SAFE_INTEGER } : options, reconciled);
+    if (first && tick.written > 0) console.log(`Outcome backfill processed ${tick.written} run(s) at startup. ${tick.remaining} remain.`);
     first = false;
-    if (tick.remaining === 0) done = true;
+    if (tick.remaining === 0) { done = true; reconciled.clear(); }
   };
 }
 
@@ -210,12 +238,15 @@ function ready(store: EvidenceStore): boolean {
   return status.state === "ready" && status.modules[OUTCOMES_MODULE] === "ready" && status.modules[CONFIGURATIONS_MODULE] === "ready";
 }
 
-function writeRun(store: EvidenceStore, tx: EvidenceTx, run: TeamRun, options: { mapOf: (projectId: string) => FeatureMap | undefined; now: () => string; prices?: UsageConfig["prices"] }): WriteOutcome {
+function writeRun(store: EvidenceStore, tx: EvidenceTx, run: TeamRun, options: BackfillOptions, scoutsOnly: boolean): WriteOutcome {
   const map = options.mapOf(run.projectId);
+  const extras = options.storedOf?.(run.id);
   let result: ReturnType<typeof backfillRun>;
   try {
     result = backfillRun(run, {
       map,
+      ...(extras?.readFindings ? { readFindings: extras.readFindings } : {}),
+      ...(extras?.ratings ? { ratings: extras.ratings } : {}),
       epoch: (identity, at) => { const since = text(at); return storeCall(() => epochAt(tx, identity, since)); },
       index: (cls, value) => { const plain = text(value); return storeCall(() => tx.index(cls, plain)); },
     });
@@ -226,18 +257,21 @@ function writeRun(store: EvidenceStore, tx: EvidenceTx, run: TeamRun, options: {
     return "unreadable";
   }
   const usageReady = store.status().modules[usageModule.name] === "ready";
-  const inserted: string[] = [];
+  const inserted: OutcomeRow[] = [];
   for (const row of result.rows) {
+    if (scoutsOnly && row.role !== "scout") continue;
     if (readOutcome(tx, row.outcomeId) !== undefined) continue;
     if (usageReady) {
       try { applyOutcomeCost(tx, row, options.prices); } catch {}
     }
     writeOutcome(tx, row);
-    inserted.push(row.outcomeId);
+    inserted.push(row);
   }
+  restoreScoutRatings(tx, run.id, result.rows, extras?.ratings);
+  if (scoutsOnly && inserted.length === 0) return "written";
   const existing = readSummary(tx, run.id);
   if (existing === undefined) writeSummary(tx, result.summary);
-  else if (existing.payload.projectId === EVENT_UNKNOWN_PROJECT) {
+  else if (!scoutsOnly && existing.payload.projectId === EVENT_UNKNOWN_PROJECT) {
     existing.payload.projectId = result.summary.payload.projectId;
     if (result.summary.payload.goal) existing.payload.goal = result.summary.payload.goal;
     if (result.summary.payload.missionId) existing.payload.missionId = result.summary.payload.missionId;
@@ -256,7 +290,7 @@ function writeRun(store: EvidenceStore, tx: EvidenceTx, run: TeamRun, options: {
       round,
       run.createdAt,
     );
-    for (const outcomeId of inserted) {
+    for (const { outcomeId } of inserted) {
       tx.run(
         "INSERT OR IGNORE INTO outcome_round_links (outcome_id, run_id, revision, round, state) VALUES (?, ?, 0, ?, 'unknown')",
         outcomeId,
@@ -272,8 +306,49 @@ function writeRun(store: EvidenceStore, tx: EvidenceTx, run: TeamRun, options: {
     inserted.length,
     result.skipped,
   );
-  if (tx.get("SELECT 1 AS found FROM outcome_signals WHERE run_id=? LIMIT 1", run.id) !== undefined) recomputeRun(tx, run.id);
+  if (tx.get("SELECT 1 AS found FROM outcome_signals WHERE run_id=? AND kind!='rating' LIMIT 1", run.id) !== undefined) {
+    if (scoutsOnly) {
+      for (const row of inserted) saveOutcomeRow(tx, row);
+    } else recomputeRun(tx, run.id);
+  }
   return "written";
+}
+
+function restoreScoutRatings(tx: EvidenceTx, runId: string, generated: OutcomeRow[], ratings: StoredBackfillExtras["ratings"]) {
+  const scouts = new Map<string, OutcomeRow>();
+  for (const { outcome_id } of tx.all<{ outcome_id: string }>("SELECT outcome_id FROM outcomes WHERE run_id=? AND role='scout' AND disposition='completed'", runId)) {
+    const row = readOutcome(tx, outcome_id)!;
+    scouts.set(row.memberId, row);
+  }
+  if (!scouts.size) return;
+  const snapshots = new Map(generated.filter(row => row.role === "scout").map(row => [row.memberId, row.payload.ownerRating]));
+  const writeMissing = (eventKey: string, row: OutcomeRow, rating: NonNullable<OutcomePayload["ownerRating"]>) => {
+    const signalId = ratingSignalId(eventKey);
+    if (tx.get("SELECT 1 AS found FROM outcome_signals WHERE signal_id=?", signalId)) return;
+    writeSignal(tx, {
+      signalId, runId, outcomeId: row.outcomeId, kind: "rating", author: "owner", authority: "claim", state: "active",
+      at: rating.at, payload: { kind: "rating", score: rating.score },
+    });
+  };
+  for (const [requestId, { target, result }] of Object.entries(ratings ?? {})) {
+    if (!result || !target?.memberId || (target.kind !== "scout" && target.kind !== "read")) continue;
+    const row = scouts.get(target.memberId);
+    if (!row || row.revision !== target.revision) continue;
+    writeMissing(runEventKey("rating.recorded", runId, [requestId]), row, result);
+    const latest = snapshots.get(row.memberId);
+    if (!latest || latest.at <= result.at) snapshots.set(row.memberId, { score: result.score, at: result.at });
+  }
+  const signals = runSignals(tx, runId);
+  for (const row of scouts.values()) {
+    const snapshot = snapshots.get(row.memberId);
+    if (!row.payload.ownerRating && snapshot) {
+      row.payload.ownerRating = snapshot;
+      writeOutcome(tx, row);
+    }
+    const rating = row.payload.ownerRating;
+    if (!rating || signals.some(signal => signal.outcomeId === row.outcomeId && signal.payload.kind === "rating" && signal.payload.score === rating.score)) continue;
+    writeMissing(runEventKey("rating.backfilled", runId, [row.memberId, rating.at]), row, rating);
+  }
 }
 
 function text(value: unknown): string {
@@ -310,12 +385,41 @@ function snapshotOf(snapshots: readonly Snapshot[], member: TeamMember): Snapsho
     && snapshot.tasks.some(item => item.id === member.taskId));
 }
 
+function scoutRatingForMember(
+  ratings: Record<string, StoredRatingEntry> | undefined,
+  memberId: string,
+  findingRating: TeamTask["ownerRating"],
+): TeamTask["ownerRating"] {
+  let latest = findingRating;
+  for (const entry of Object.values(ratings ?? {})) {
+    if ((entry.target?.kind !== "scout" && entry.target?.kind !== "read") || entry.target.memberId !== memberId || !entry.result) continue;
+    if (!latest || entry.result.at >= latest.at) latest = entry.result;
+  }
+  return latest;
+}
+
+function readStepForMember(run: TeamRun, member: TeamMember): { requestId: string; stepId: string; status: string } | undefined {
+  for (const request of run.reads?.requests ?? []) {
+    if (request.revision !== member.revision) continue;
+    for (const phase of request.phases) {
+      for (const step of phase.steps) {
+        if (!step.join && step.memberIds.at(-1) === member.memberId) {
+          return { requestId: request.id, stepId: step.id, status: step.status };
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
 function endingOf(run: TeamRun, member: TeamMember, task: TeamTask | undefined): Disposition | undefined {
   const candidates: (Disposition | undefined)[] = [];
   if (member.role === "scout") {
     const discovery = run.discovery;
-    const done = discovery?.revision === member.revision && discovery.tasks.some(item => item.memberId === member.memberId && item.status === "complete");
-    candidates.push(done ? "completed" : undefined);
+    const discoveryDone = discovery?.revision === member.revision && discovery.tasks.some(item => item.memberId === member.memberId && item.status === "complete");
+    const readStep = readStepForMember(run, member);
+    const readDone = readStep !== undefined && (readStep.status === "complete" || readStep.status === "partial");
+    candidates.push(discoveryDone || readDone ? "completed" : undefined);
   } else {
     candidates.push(task?.status === "integrated" && task.memberId === member.memberId ? "integrated" : undefined);
     candidates.push(task?.escalation?.memberId === member.memberId ? "escalated" : undefined);

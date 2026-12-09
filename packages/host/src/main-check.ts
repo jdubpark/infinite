@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { anchorOf, earlierFor, readAnchor, type MainCheckAnchor } from "./main-check-anchors.js";
 import { defaultMainCheckPorts, type MainCheckHalt, type MainCheckHostLoad, type MainCheckPorts, type MainCheckTimer } from "./main-check-ports.js";
 import { accept, admit, candidate, checksDigest, emptyRecord, entryOf, finish, hostStart, isCommit, MAX_FAILURES, mainCheckRecordSchema, mainCheckRunnable, mainCheckSetting, noticeDue, observe, PROJECT_ID, retire, setWaiting, settle, viewOf, withWitness, type CheckSummary, type MainCheckCommand, type MainCheckErrorReason, type MainCheckInterruptReason, type MainCheckRecord, type MainCheckResult, type MainCheckView, type MainCheckWaiting, type Retiring } from "./main-check-state.js";
-import { extendWitness, recordCommand, type CensusResult, type ProcessWitness } from "./process-census.js";
+import { extendWitness, recordCommand, sameOrUnverifiedBoot, unverifiedDarwinBoot, type CensusResult, type ProcessWitness } from "./process-census.js";
 import type { MirrorFetch } from "./project-source.js";
 import { storageShortfall } from "./storage.js";
 import { CheckOutputScanner, unrecognisedTail } from "./team-check-output.js";
@@ -215,7 +215,21 @@ export class MainCheckService {
       return;
     }
     const record = parsed.data;
-    for (const entry of [...(record.retiring ?? []), ...(record.running ? [record.running] : [])]) this.earlier.add(entryKey(projectId, entry.directory));
+    const currentBoot = this.ports.bootId();
+    let upgraded = false;
+    for (const entry of [...(record.retiring ?? []), ...(record.running ? [record.running] : [])]) {
+      this.earlier.add(entryKey(projectId, entry.directory));
+      if (unverifiedDarwinBoot(entry.witness.boot, currentBoot, this.ports.platform)) {
+        entry.witness.boot = currentBoot;
+        upgraded = true;
+      }
+    }
+    if (upgraded) {
+      try { this.ports.records.write(projectId, record); } catch {
+        this.slots.set(projectId, { unreadable: true });
+        return;
+      }
+    }
     this.slots.set(projectId, { record });
     this.recoverRunning(projectId);
   }
@@ -358,7 +372,7 @@ export class MainCheckService {
   private removable(projectId: string, entry: Retiring, result: CensusResult): boolean {
     if (!result.ok || result.findings.length > 0) return false;
     const key = entryKey(projectId, entry.directory);
-    if (entry.recording && this.earlier.has(key) && entry.witness.boot === this.ports.bootId()) return false;
+    if (entry.recording && this.earlier.has(key) && sameOrUnverifiedBoot(entry.witness.boot, this.ports.bootId(), this.ports.platform)) return false;
     return !this.tails.has(key);
   }
 

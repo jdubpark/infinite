@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { claimControl, startHost, waitFor } from "./helpers.js";
 import { retainedDiagrams, UnderstandingService } from "../packages/host/src/understanding.js";
-import { writeSealed } from "../packages/host/src/vault.js";
+import { unseal, writeSealed } from "../packages/host/src/vault.js";
 import { createRemoteClient, type GeneratedCatalogPage, type WorkspaceUnderstanding } from "@infinite/remote";
 import { MAX_RESPONSE_BYTES } from "@infinite/remote/protocol";
 import { createGoalSchema, type ProductGoal } from "../packages/host/src/goal-types.js";
@@ -300,6 +300,20 @@ test("Understanding is a read-only scoped API and its source-bound brief survive
     assert.equal(repo.current.length, 1);
     assert.match(repo.current[0].brief.summary, /Fixture repository brief/);
     const artifactId = repo.current[0].id;
+    const sealed = readFileSync(join(host.config.stateDir, "understanding", "artifacts", `${artifactId}.sealed`), "utf8");
+    const retained = unseal<{ artifact: { brief: { diagrams: Record<string, unknown>[] } } }>(readFileSync(host.config.keyFile), "understanding-artifact", sealed);
+    const [flowchart, fallback] = retained.artifact.brief.diagrams;
+    assert.deepEqual(flowchart, {
+      id: `${artifactId}:0`, title: "Request path", kind: "system", basis: "model", direction: "LR",
+      nodes: [{ id: "API", label: "API", shape: "box" }, { id: "Policy", label: "Policy", shape: "box" }],
+      edges: [{ from: "API", to: "Policy", style: "solid" }], groups: [], citations: [], coverage: [],
+    });
+    assert.ok(fallback && typeof fallback.parseError === "string" && fallback.parseError.length > 0);
+    assert.deepEqual(fallback, {
+      id: `${artifactId}:1`, title: "Broken", kind: "change", basis: "model", direction: "LR",
+      nodes: [], edges: [], groups: [], citations: [], coverage: [],
+      sourceText: "flowchart LR\n  A --> B\n  style A fill:#f00", parseError: fallback.parseError,
+    });
     const beforeReads = readFileSync(receipt, "utf8").trim().split("\n").length;
     for (let i = 0; i < 3; i++) assert.equal((await host.fetchApi(path, "viewer")).body.repositories[0].current[0].id, artifactId);
     assert.equal(readFileSync(receipt, "utf8").trim().split("\n").length, beforeReads, "read requests never schedule a model job");

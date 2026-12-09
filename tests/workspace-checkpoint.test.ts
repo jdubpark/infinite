@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { constants, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, constants, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -245,4 +245,88 @@ test("capture rejects a shared pool inside an external Git directory before crea
     assert.equal(existsSync(target.directory), false);
     assert.equal(existsSync(target.sharedPoolDirectory), false);
   } finally { f.close(); }
+});
+
+test("shared publication stops syncing ancestor directories at an unreadable execute-only ancestor", async () => {
+  const f = fixture(), bytes = randomBytes(1_024), hash = digest(bytes);
+  const restrictedParent = join(f.root, "instances");
+  const instanceRoot = join(restrictedParent, "app");
+  const target = { directory: join(instanceRoot, "scope"), sharedPoolDirectory: join(instanceRoot, "shared-pool") };
+  mkdirSync(instanceRoot, { recursive: true, mode: 0o700 });
+  chmodSync(restrictedParent, 0o111);
+  try {
+    await putWorkspaceBlob(target, hash, bytes.toString("base64"));
+    assert.equal(Buffer.from(await readWorkspaceBlob(target, hash), "base64").compare(bytes), 0);
+  } finally {
+    chmodSync(restrictedParent, 0o700);
+    f.close();
+  }
+});
+
+test("syncDirectoryChain stops cleanly on unsyncable ancestor codes but still fails on start directory or I/O errors", async () => {
+  for (const code of ["EACCES", "EPERM", "EINVAL", "EBADF"] as const) {
+    const f = fixture(), bytes = randomBytes(512), hash = digest(bytes);
+    const parentDir = join(f.root, "restricted");
+    const appDir = join(parentDir, "app");
+    const target = { directory: join(appDir, "scope"), sharedPoolDirectory: join(appDir, "shared-pool") };
+    mkdirSync(target.directory, { recursive: true, mode: 0o700 });
+    mkdirSync(target.sharedPoolDirectory, { recursive: true, mode: 0o700 });
+    const canonicalParent = realpathSync(parentDir);
+    const canonicalRoot = realpathSync(f.root);
+    const canonicalPool = realpathSync(target.sharedPoolDirectory);
+    const openedAncestors: string[] = [];
+    const fsp = createRequire(import.meta.url)("node:fs/promises") as typeof import("node:fs/promises");
+    const originalOpen = fsp.open;
+    fsp.open = (async (...args: Parameters<typeof fsp.open>) => {
+      const [path, flags] = args;
+      if (typeof flags === "number" && (flags & constants.O_DIRECTORY)) {
+        const canonical = realpathSync(String(path));
+        openedAncestors.push(canonical);
+        if (canonical === canonicalParent) throw Object.assign(new Error(`ancestor ${code}`), { code });
+      }
+      return originalOpen(...args);
+    }) as typeof fsp.open;
+    syncBuiltinESMExports();
+    try {
+      await putWorkspaceBlob(target, hash, bytes.toString("base64"));
+      assert.equal(openedAncestors.includes(canonicalPool), true, `${code}: starting directory must still be synced`);
+      assert.equal(openedAncestors.includes(canonicalParent), true, `${code}: blocked ancestor was encountered`);
+      assert.equal(openedAncestors.includes(canonicalRoot), false, `${code}: chain must stop at blocked ancestor`);
+    } finally {
+      fsp.open = originalOpen;
+      syncBuiltinESMExports();
+      f.close();
+    }
+  }
+
+  for (const scenario of ["start-eacces", "ancestor-eio"] as const) {
+    const f = fixture(), bytes = randomBytes(512), hash = digest(bytes);
+    const target = f.target(`fail-${scenario}`);
+    mkdirSync(target.directory, { recursive: true, mode: 0o700 });
+    mkdirSync(target.sharedPoolDirectory, { recursive: true, mode: 0o700 });
+    const canonicalPool = realpathSync(target.sharedPoolDirectory);
+    const canonicalRoot = realpathSync(f.root);
+    const fsp = createRequire(import.meta.url)("node:fs/promises") as typeof import("node:fs/promises");
+    const originalOpen = fsp.open;
+    fsp.open = (async (...args: Parameters<typeof fsp.open>) => {
+      const [path, flags] = args;
+      if (typeof flags === "number" && (flags & constants.O_DIRECTORY)) {
+        const canonical = realpathSync(String(path));
+        if (scenario === "start-eacces" && canonical === canonicalPool) throw Object.assign(new Error("start EACCES"), { code: "EACCES" });
+        if (scenario === "ancestor-eio" && canonical === canonicalRoot) throw Object.assign(new Error("ancestor EIO"), { code: "EIO" });
+      }
+      return originalOpen(...args);
+    }) as typeof fsp.open;
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(
+        putWorkspaceBlob(target, hash, bytes.toString("base64")),
+        isCode(scenario === "start-eacces" ? "EACCES" : "EIO"),
+      );
+    } finally {
+      fsp.open = originalOpen;
+      syncBuiltinESMExports();
+      f.close();
+    }
+  }
 });

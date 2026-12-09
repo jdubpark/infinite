@@ -305,7 +305,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   const router = new RoutingRecorder({ store: evidence }); teams.useRouter(router);
   const backfillOutcomes = outcomeBackfill(evidence, () => teams.understandingRecords(), {
     mapOf: projectId => config.projects.find(project => project.id === projectId)?.team?.features,
-    now: () => new Date().toISOString(), prices: config.usage?.prices,
+    now: () => new Date().toISOString(), prices: config.usage?.prices, storedOf: id => teams.outcomeBackfillContext(id),
   });
   backfillOutcomes();
   const usage = new UsageService(config, key, manager, evidence); const syncCosts = outcomeCostSync(evidence, config.usage?.prices); syncCosts();

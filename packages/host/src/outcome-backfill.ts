@@ -179,7 +179,9 @@ export function backfillRun(run: TeamRun, context: BackfillContext): { rows: Out
   return { rows, summary, skipped, rounds };
 }
 
-export function backfillTick(store: EvidenceStore, runs: () => TeamRun[], options: { mapOf: (projectId: string) => FeatureMap | undefined; limit?: number; now: () => string; prices?: UsageConfig["prices"] }): { written: number; remaining: number } {
+type StoredBackfillExtras = Pick<BackfillContext, "readFindings" | "ratings">;
+
+export function backfillTick(store: EvidenceStore, runs: () => TeamRun[], options: { mapOf: (projectId: string) => FeatureMap | undefined; storedOf?: (runId: string) => StoredBackfillExtras | undefined; limit?: number; now: () => string; prices?: UsageConfig["prices"] }): { written: number; remaining: number } {
   try {
     if (!ready(store)) return { written: 0, remaining: 0 };
     const limit = options.limit !== undefined && Number.isFinite(options.limit) ? Math.max(1, Math.floor(options.limit)) : DEFAULT_LIMIT;
@@ -206,7 +208,7 @@ export function backfillTick(store: EvidenceStore, runs: () => TeamRun[], option
   }
 }
 
-export function outcomeBackfill(store: EvidenceStore, runs: () => TeamRun[], options: { mapOf: (projectId: string) => FeatureMap | undefined; limit?: number; now: () => string; prices?: UsageConfig["prices"] }): () => void {
+export function outcomeBackfill(store: EvidenceStore, runs: () => TeamRun[], options: { mapOf: (projectId: string) => FeatureMap | undefined; storedOf?: (runId: string) => StoredBackfillExtras | undefined; limit?: number; now: () => string; prices?: UsageConfig["prices"] }): () => void {
   let done = false;
   let first = true;
   return () => {
@@ -223,12 +225,15 @@ function ready(store: EvidenceStore): boolean {
   return status.state === "ready" && status.modules[OUTCOMES_MODULE] === "ready" && status.modules[CONFIGURATIONS_MODULE] === "ready";
 }
 
-function writeRun(store: EvidenceStore, tx: EvidenceTx, run: TeamRun, options: { mapOf: (projectId: string) => FeatureMap | undefined; now: () => string; prices?: UsageConfig["prices"] }): WriteOutcome {
+function writeRun(store: EvidenceStore, tx: EvidenceTx, run: TeamRun, options: { mapOf: (projectId: string) => FeatureMap | undefined; storedOf?: (runId: string) => StoredBackfillExtras | undefined; now: () => string; prices?: UsageConfig["prices"] }): WriteOutcome {
   const map = options.mapOf(run.projectId);
+  const extras = options.storedOf?.(run.id);
   let result: ReturnType<typeof backfillRun>;
   try {
     result = backfillRun(run, {
       map,
+      ...(extras?.readFindings ? { readFindings: extras.readFindings } : {}),
+      ...(extras?.ratings ? { ratings: extras.ratings } : {}),
       epoch: (identity, at) => { const since = text(at); return storeCall(() => epochAt(tx, identity, since)); },
       index: (cls, value) => { const plain = text(value); return storeCall(() => tx.index(cls, plain)); },
     });

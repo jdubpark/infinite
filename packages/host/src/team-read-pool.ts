@@ -61,7 +61,20 @@ export interface ReadStepFinding {
   summary?: string;
   evidence?: TeamEvidence[];
   reason?: string;
+  ownerRating?: { score: 1 | 2 | 3 | 4 | 5; note?: string; at: string };
 }
+
+export interface RateableReadStep {
+  requestId: string;
+  stepId: string;
+  revision: number;
+  taskId: string;
+  memberId?: string;
+  status: ReadStepState["status"];
+  findingKey: string;
+}
+
+export type RateableReadLookup = { kind: "found"; step: RateableReadStep } | { kind: "ambiguous" } | undefined;
 
 export interface ReadPoolSummary {
   revision?: number;
@@ -74,7 +87,7 @@ export function baseReadStepId(stepId: string): string {
   return stepId.split(".", 1)[0]!;
 }
 
-function taskId(requestId: string, stepId: string) {
+export function readStepTaskId(requestId: string, stepId: string): string {
   return `read-${createHash("sha256").update(`${requestId}:${stepId}`).digest("hex").slice(0, 32)}`;
 }
 
@@ -99,7 +112,7 @@ export function readStepToScout(ready: ReadyReadStep): TeamScout {
     `You have at most ${cap.turns} turns and ${cap.minutes} minutes. Report before either limit. Set partial to true for incomplete work.`,
   ].filter(Boolean).join("\n");
   return {
-    id: taskId(ready.requestId, step.id),
+    id: readStepTaskId(ready.requestId, step.id),
     title: `${spec.title}${step.item === undefined ? "" : ` [${step.item + 1}]`}`.slice(0, 100),
     instructions, readOutput: spec.output, ...(lead ? { readLead: true } : {}),
     ...(spec.agentProfileId ? { agentProfileId: spec.agentProfileId } : {}), status: "pending",
@@ -461,7 +474,7 @@ export class TeamReadPool {
     const requests = stored.run.reads?.requests.filter(request => request.revision === (revision ?? stored.run.revision)) ?? [];
     for (const request of requests) {
       for (const phase of request.phases) {
-        const step = phase.steps.find(candidate => taskId(request.id, candidate.id) === id
+        const step = phase.steps.find(candidate => readStepTaskId(request.id, candidate.id) === id
           || (candidate.id === id && candidate.memberIds.some(memberId => stored.run.members.some(member => member.memberId === memberId && member.taskId === id))));
         if (step) {
           const ready = this.ready(stored, request, phase.id, step);
@@ -470,6 +483,42 @@ export class TeamReadPool {
       }
     }
     return undefined;
+  }
+
+  findRateableStep(stored: ReadHolder, id: string): RateableReadLookup {
+    const requests = stored.run.reads?.requests ?? [];
+    const current = requests.filter(request => request.revision === stored.run.revision);
+    const resolve = (request: ReadRequestState, step: ReadStepState): RateableReadStep => {
+      const targetReq = step.join ? requests.find(candidate => candidate.id === step.join!.requestId) ?? request : request;
+      const targetStep = step.join ? stepsOf(targetReq).find(candidate => candidate.id === step.join!.stepId) ?? step : step;
+      return {
+        requestId: targetReq.id,
+        stepId: targetStep.id,
+        revision: targetReq.revision,
+        taskId: readStepTaskId(targetReq.id, targetStep.id),
+        memberId: targetStep.memberIds.at(-1),
+        status: targetStep.status,
+        findingKey: `${targetReq.id}:${targetStep.id}`,
+      };
+    };
+    for (const request of current) {
+      for (const step of stepsOf(request)) {
+        if (readStepTaskId(request.id, step.id) === id || `${request.id}:${step.id}` === id) {
+          return { kind: "found", step: resolve(request, step) };
+        }
+      }
+    }
+    const matches = new Map<string, RateableReadStep>();
+    for (const request of current) {
+      for (const step of stepsOf(request)) {
+        if (step.id !== id) continue;
+        const resolved = resolve(request, step);
+        matches.set(resolved.findingKey, resolved);
+      }
+    }
+    if (matches.size > 1) return { kind: "ambiguous" };
+    const only = matches.values().next().value;
+    return only ? { kind: "found", step: only } : undefined;
   }
 
   summary(state: ReadsState | undefined, revision?: number): ReadPoolSummary {

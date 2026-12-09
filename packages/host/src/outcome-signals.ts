@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { canonicalJson } from "./evidence/crypto.js";
 import type { EvidenceStore } from "./evidence/store.js";
 import { EvidenceError, type EvidenceDb, type EvidenceTx } from "./evidence/types.js";
+import { reconcileRunFindingUses } from "./outcome-findings.js";
 import {
   type Coverage,
   type Flag,
@@ -162,6 +163,7 @@ function everySignal(db: EvidenceDb, runId: string): SignalRow[] {
 
 export function recomputeRun(tx: EvidenceTx, runId: string): void {
   for (const row of runOutcomes(tx, runId)) saveOutcomeRow(tx, row);
+  reconcileRunFindingUses(tx, runId, saveOutcomeRow);
 }
 
 export function ownerSignal(store: EvidenceStore, input: OwnerSignalInput, now: string): { signal: SignalRow; repeated: boolean } {

@@ -579,6 +579,12 @@ export const teamTaskCriterionRefsSchema = z.strictObject({
 });
 export type TeamTaskCriterionRefs = z.infer<typeof teamTaskCriterionRefsSchema>;
 export type TeamGoalCriteriaPlanPin = { objectiveVersion: number };
+export const FINDING_REF_RE = /^[A-Za-z0-9][A-Za-z0-9.:_-]{0,127}$/;
+export const MAX_TASK_FINDING_USES = 4;
+export const taskFindingUsesSchema = z.array(z.string().regex(FINDING_REF_RE)).max(MAX_TASK_FINDING_USES).superRefine((uses, context) => {
+  if (new Set(uses).size !== uses.length)
+    context.addIssue({ code: "custom", message: "A task may name each finding only once." });
+});
 export const teamTaskPlanSchema = z.object({
   id: taskId,
   title: z.string().trim().min(1).max(100),
@@ -587,6 +593,7 @@ export const teamTaskPlanSchema = z.object({
   paths: z.array(ownedPathSchema).min(1).max(SHARED_INPUT_LIMITS.allowedPaths),
   dependsOn: z.array(taskId).max(12),
   criterionRefs: teamTaskCriterionRefsSchema.optional(),
+  uses: taskFindingUsesSchema.optional(),
   kind: z.enum(TASK_KINDS).optional(),
   risk: z.literal("elevated").optional(),
   track: capabilityTrackSchema.optional(),

@@ -136,7 +136,7 @@ export type Stored = {
   source?: { path: string; head?: string; startCommit?: string };
   handoffPolicy?: HandoffPolicy;
   goalExtensions?: Record<string, { deadlineAt: string; ceilingAt: string }>;
-  ratings?: Record<string, { fingerprint: string; result: TeamTask["ownerRating"] }>;
+  ratings?: Record<string, { fingerprint: string; result: TeamTask["ownerRating"]; target?: { kind: "task" | "scout" | "read"; revision: number; taskId: string; memberId?: string; findingKey?: string } }>;
   ledgerReplaces?: Record<string, { memberId: string; cause: ReplacementCause }>;
   objectiveRecord?: unknown; objectiveNotice?: ObjectiveUnavailable; intentCheck?: IntentCheckState; register?: RegisterState;
   verdict?: VerdictState; reviewIntake?: ReviewIntake; memberPromptSections?: Record<string, StoredMemberPromptSections>; readFindings?: Record<string, ReadStepFinding>; readSpecs?: Record<string, Record<string, ReadStepSpec>>;
@@ -486,23 +486,7 @@ export class TeamService {
     };
   }
   private persistRetiredRunId(...args: Parameters<TeamRestore["persistRetiredRunId"]>) { return this.restore.persistRetiredRunId(...args); }
-  rateTask(id: string, taskId: string, input: { requestId: string; score: number; note?: string }) {
-    if (this.retention.deletingRuns.has(id)) throw new TeamError(404, "team-not-found", "This team does not exist.");
-    const stored = this.visible(id), task = stored.run.tasks.find(item => item.id === taskId);
-    if (!task) throw new TeamError(404, "task-not-found", "The team task was not found.");
-    const fingerprint = digest({ taskId, score: input.score, ...(input.note ? { note: input.note } : {}) });
-    const prior = stored.ratings?.[input.requestId];
-    if (prior) {
-      if (prior.fingerprint !== fingerprint) throw new TeamError(409, "request-id-reused", "This request ID was already used for a different task rating.");
-      return task;
-    }
-    const rating = { score: input.score as 1 | 2 | 3 | 4 | 5, ...(input.note ? { note: input.note } : {}), at: timestamp() };
-    task.ownerRating = rating;
-    (stored.ratings ??= {})[input.requestId] = { fingerprint, result: rating };
-    this.emitWith(stored, "rating.recorded", [input.requestId], { taskId, memberId: task.memberId, revision: task.revision }, () => ({ score: input.score }));
-    this.event(stored, `The owner rated task ${taskId}.`); this.save(stored);
-    return task;
-  }
+  rateTask(id: string, taskId: string, input: { requestId: string; score: number; note?: string }) { return this.mutations.rateTask(id, taskId, input); }
   async bundle(id: string) { assertTeamExecutionIdentity(this.config, this.visible(id).run); return this.views.bundle(id); }
   activeForProject(projectId: string) { return [...this.records.values()].some(({ run }) => !run.replay && run.projectId === projectId && activeTeamRun(run.status)); }
   projectHolders(projectId: string): Pick<TeamView, "id" | "projectId" | "status" | "reason" | "missionId">[] { return [...this.records.values()].flatMap(({ run }) => !run.replay && run.projectId === projectId && activeTeamRun(run.status) ? [{ id: run.id, projectId: run.projectId, status: run.status, ...(run.reason ? { reason: run.reason } : {}), ...(run.missionId ? { missionId: run.missionId } : {}) }] : []); }
@@ -604,8 +588,10 @@ export class TeamService {
       block: (stored, error, sourceMember) => service.block(stored, error, sourceMember),
       get diag() { return service.diag; }, get fence() { return service.fence; },
       get reviewFeedback() { return service.reviewFeedback; }, get intentChecks() { return service.intentChecks; }, get searchRuntime() { return service.searchRuntime; },
+      get deletingRuns() { return service.retention.deletingRuns; }, get readPool() { return service.readPool; },
       visible: id => service.visible(id), view: stored => service.view(stored),
       emit: (stored, kind, keyParts, ids, data) => service.emit(stored, kind, keyParts, ids, data),
+      emitWith: (stored, kind, keyParts, ids, build) => service.emitWith(stored, kind, keyParts, ids, build),
       replay: (stored, operation, body) => service.replay(stored, operation, body),
       mutation: (stored, operation, body) => service.mutation(stored, operation, body),
       admit: (stored, operation, body) => service.admit(stored, operation, body),

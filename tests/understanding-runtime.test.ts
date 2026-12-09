@@ -811,3 +811,64 @@ test("a split that stopped halfway is redone from the old store on the next star
     assert.deepEqual(unseal<{ workspace: Record<string, unknown> }>(key, "understanding-runtime:workspace", readFileSync(join(dir, "workspace.sealed"), "utf8")).workspace.repositories !== undefined, true);
   } finally { await resumed.close(); }
 });
+
+test("a legacy sealed workspace with compact DiagramGraph nodes reloads, hydrates for readers, and persists refresh without diagram bloat", { timeout: 120000 }, async t => {
+  const s = setup(t, { adapter: { context: async root => sampleContext(root) } });
+  s.runtime.refresh("workspace");
+  await waitUntil(() => s.runtime.read("workspace").components.length === 2 && s.runtime.read("workspace").maintenance.state === "idle");
+  await s.runtime.close();
+
+  const file = join(s.stateDir, "understanding", "runtime", "workspace.sealed"), key = Buffer.alloc(32, 7);
+  const state = unseal<{ version: 1; day: string; workspace: { repositories: Record<string, Record<string, unknown>> } }>(key, "understanding-runtime:workspace", readFileSync(file, "utf8"));
+  const repo = state.workspace.repositories.repo!;
+  repo.componentDiagram = {
+    id: "components:repo",
+    title: "Component map",
+    kind: "components",
+    direction: "TB",
+    nodes: Array.from({ length: 1000 }, (_, i) => ({ id: `cmp_${i}`, label: `C${i}`, group: "src", componentId: `cmp_${i}` })),
+    groups: [{ id: "src", label: "src" }],
+    edges: Array.from({ length: 500 }, (_, i) => ({ from: `cmp_${i}`, to: `cmp_${i + 1}`, label: null })),
+    source: "components",
+    sourceText: null,
+    parseError: null,
+    repositoryId: "repo",
+    head: (repo.head as string | null) ?? null,
+    observedAt: "2026-10-25T00:00:00.000Z",
+  };
+  writeSealed(file, key, "understanding-runtime:workspace", state);
+  const beforeBytes = readFileSync(file).byteLength;
+
+  let release: (() => void) | undefined;
+  const resumed = new UnderstandingRuntime({
+    config: s.config,
+    key,
+    groups: { list: () => ({ groups: [s.group], suggestions: [] }), get: () => s.group },
+    catalog: { read: () => catalog() },
+    adapter: { context: async root => { await new Promise<void>(resolvePromise => { release = resolvePromise; }); return sampleContext(root); } },
+  });
+  try {
+    const beforeRefresh = resumed.read("workspace");
+    const hydrated = beforeRefresh.diagrams?.find(diagram => diagram.id === "components:repo");
+    assert.ok(hydrated);
+    assert.equal(hydrated.basis, "source");
+    assert.equal(hydrated.direction, "TB");
+    assert.equal(hydrated.nodes[0]?.shape, "box");
+    assert.equal(hydrated.edges[0]?.style, "solid");
+
+    resumed.refresh("workspace");
+    await waitUntil(() => Boolean(release));
+    const duringRefreshBytes = readFileSync(file).byteLength;
+    assert.ok(duringRefreshBytes - beforeBytes <= 512, `expected compact legacy diagram on persist without hydration bloat, grew by ${duringRefreshBytes - beforeBytes} bytes`);
+
+    release!();
+    await waitUntil(() => resumed.read("workspace").maintenance.state === "idle", 20000);
+    assert.equal(resumed.read("workspace").maintenance.jobsToday, 2);
+    const persisted = unseal<{ workspace: { repositories: Record<string, { componentDiagram: { nodes: Record<string, unknown>[]; edges: Record<string, unknown>[] } }> } }>(key, "understanding-runtime:workspace", readFileSync(file, "utf8"));
+    assert.equal("shape" in persisted.workspace.repositories.repo!.componentDiagram.nodes[0]!, false);
+    assert.equal("style" in persisted.workspace.repositories.repo!.componentDiagram.edges[0]!, false);
+  } finally {
+    release?.();
+    await resumed.close();
+  }
+});

@@ -9,6 +9,7 @@ type GestureState = {
   x: number;
   y: number;
   scale: number;
+  scaleChanged: boolean;
   panStart: Point;
   panOrigin: Point;
   pinchStart: Point;
@@ -23,6 +24,7 @@ class GestureStateStore {
     x: 0,
     y: 0,
     scale: 1,
+    scaleChanged: false,
     panStart: { x: 0, y: 0 },
     panOrigin: { x: 0, y: 0 },
     pinchStart: { x: 0, y: 0 },
@@ -40,11 +42,12 @@ class GestureStateStore {
 
 const MIN_SCALE = 0.5;
 const MAX_SCALE = 3;
+const ZOOM_STOPS = [0.5, 0.75, 1, 1.5, 2, 3];
 const MOVE_THRESHOLD = 5;
 const ORIGIN = { x: 0, y: 0 };
 
-function clampScale(value: number): number {
-  return Math.max(MIN_SCALE, Math.min(MAX_SCALE, value));
+function clampScale(value: number, minScale: number): number {
+  return Math.max(minScale, Math.min(MAX_SCALE, value));
 }
 
 function touchPoints(event: GestureResponderEvent): TouchPoint[] {
@@ -78,15 +81,28 @@ export function useCanvasGestures({ contentWidth, contentHeight, frameWidth, fra
   panHandlers: GestureResponderHandlers;
   transform: Animated.AnimatedProps<ViewStyle>["transform"];
   scale: Animated.Value;
+  zoomPercent: number;
+  canZoomIn: boolean;
+  canZoomOut: boolean;
+  zoomIn(): void;
+  zoomOut(): void;
   reset(): void;
 } {
   const [translateX] = useState(() => new Animated.Value(0));
   const [translateY] = useState(() => new Animated.Value(0));
   const [scale] = useState(() => new Animated.Value(1));
   const [state] = useState(() => new GestureStateStore());
+  const sizeKey = `${contentWidth}x${contentHeight}@${frameWidth}x${frameHeight}`;
+  const [zoomState, setZoomState] = useState<{ sizeKey: string; value: number | null }>({ sizeKey, value: null });
+  if (zoomState.sizeKey !== sizeKey) {
+    setZoomState({ sizeKey, value: null });
+  }
+
+  const initialScale = contentWidth > 0 && frameWidth > 0 ? Math.min(1, frameWidth / contentWidth) : 1;
+  const minScale = Math.min(MIN_SCALE, initialScale);
+  const currentDisplayScale = zoomState.sizeKey === sizeKey && zoomState.value !== null ? zoomState.value : initialScale;
 
   const fit = useCallback(() => {
-    const initialScale = contentWidth > 0 && frameWidth > 0 ? Math.min(1, frameWidth / contentWidth) : 1;
     const fittedWidth = contentWidth * initialScale;
     const fittedHeight = contentHeight * initialScale;
     return {
@@ -94,7 +110,7 @@ export function useCanvasGestures({ contentWidth, contentHeight, frameWidth, fra
       y: (frameHeight - fittedHeight) / 2,
       scale: initialScale,
     };
-  }, [contentHeight, contentWidth, frameHeight, frameWidth]);
+  }, [contentHeight, contentWidth, frameHeight, frameWidth, initialScale]);
 
   const setTransform = useCallback((x: number, y: number, nextScale: number) => {
     state.update({ x, y, scale: nextScale });
@@ -103,13 +119,44 @@ export function useCanvasGestures({ contentWidth, contentHeight, frameWidth, fra
     scale.setValue(nextScale);
   }, [scale, state, translateX, translateY]);
 
-  const reset = useCallback(() => {
+  const applyInitial = useCallback(() => {
     const initial = fit();
-    state.update({ mode: null });
+    state.update({ mode: null, scaleChanged: false });
     setTransform(initial.x, initial.y, initial.scale);
   }, [fit, setTransform, state]);
 
-  useEffect(() => reset(), [reset]);
+  useEffect(() => applyInitial(), [applyInitial]);
+
+  const reset = useCallback(() => {
+    applyInitial();
+    setZoomState({ sizeKey, value: null });
+  }, [applyInitial, sizeKey]);
+
+  const zoomTo = useCallback((targetScale: number) => {
+    const current = state.read();
+    const nextScale = clampScale(targetScale, minScale);
+    if (Math.abs(nextScale - current.scale) < 0.001) return;
+    const centerX = frameWidth / 2;
+    const centerY = frameHeight / 2;
+    const anchorX = (centerX - current.x) / current.scale;
+    const anchorY = (centerY - current.y) / current.scale;
+    setTransform(centerX - anchorX * nextScale, centerY - anchorY * nextScale, nextScale);
+    setZoomState({ sizeKey, value: nextScale });
+  }, [frameHeight, frameWidth, minScale, setTransform, sizeKey, state]);
+
+  const zoomIn = useCallback(() => {
+    const current = state.read().scale;
+    const next = ZOOM_STOPS.find(stop => stop > current + 0.02) ?? MAX_SCALE;
+    zoomTo(next);
+  }, [state, zoomTo]);
+
+  const zoomOut = useCallback(() => {
+    const current = state.read().scale;
+    const candidates = [...(minScale < ZOOM_STOPS[0]! ? [minScale] : []), ...ZOOM_STOPS];
+    let next = minScale;
+    for (const stop of candidates) if (stop < current - 0.02) next = stop;
+    zoomTo(next);
+  }, [minScale, state, zoomTo]);
 
   const panHandlers = useMemo(() => {
     const startPan = (points: TouchPoint[], initialPoint?: Point) => {
@@ -140,9 +187,10 @@ export function useCanvasGestures({ contentWidth, contentHeight, frameWidth, fra
         if (state.read().mode !== "pinch") startPinch(points);
         const center = localPoint(midpoint(points), frameOrigin);
         const current = state.read();
-        const nextScale = clampScale(current.pinchScale * distance(points) / current.pinchDistance);
+        const nextScale = clampScale(current.pinchScale * distance(points) / current.pinchDistance, minScale);
         const anchorX = (current.pinchStart.x - current.pinchOrigin.x) / current.pinchScale;
         const anchorY = (current.pinchStart.y - current.pinchOrigin.y) / current.pinchScale;
+        state.update({ scaleChanged: true });
         setTransform(center.x - anchorX * nextScale, center.y - anchorY * nextScale, nextScale);
         return;
       }
@@ -159,6 +207,14 @@ export function useCanvasGestures({ contentWidth, contentHeight, frameWidth, fra
       }
     };
 
+    const finishGesture = () => {
+      const current = state.read();
+      const shouldPublish = current.scaleChanged;
+      const endedScale = current.scale;
+      state.update({ mode: null, scaleChanged: false });
+      if (shouldPublish) setZoomState({ sizeKey, value: endedScale });
+    };
+
     const shouldMove = (event: GestureResponderEvent, gesture: { dx: number; dy: number }) =>
       event.nativeEvent.touches.length > 1 || Math.abs(gesture.dx) > MOVE_THRESHOLD || Math.abs(gesture.dy) > MOVE_THRESHOLD;
 
@@ -172,11 +228,11 @@ export function useCanvasGestures({ contentWidth, contentHeight, frameWidth, fra
         else startPan(points, { x: gesture.x0, y: gesture.y0 });
       },
       onPanResponderMove: move,
-      onPanResponderRelease: () => { state.update({ mode: null }); },
-      onPanResponderTerminate: () => { state.update({ mode: null }); },
+      onPanResponderRelease: finishGesture,
+      onPanResponderTerminate: finishGesture,
       onPanResponderTerminationRequest: () => false,
     }).panHandlers;
-  }, [frameOrigin, setTransform, state]);
+  }, [frameOrigin, minScale, setTransform, sizeKey, state]);
 
   const transform = useMemo<Animated.AnimatedProps<ViewStyle>["transform"]>(() => [
     { translateX },
@@ -184,5 +240,15 @@ export function useCanvasGestures({ contentWidth, contentHeight, frameWidth, fra
     { scale },
   ], [scale, translateX, translateY]);
 
-  return { panHandlers, transform, scale, reset };
+  return {
+    panHandlers,
+    transform,
+    scale,
+    zoomPercent: Math.round(currentDisplayScale * 100),
+    canZoomIn: currentDisplayScale < MAX_SCALE - 0.02,
+    canZoomOut: currentDisplayScale > minScale + 0.02,
+    zoomIn,
+    zoomOut,
+    reset,
+  };
 }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { LAYER_GAP, NODE_H, NODE_W, describeDiagram, layoutDiagram, normalizeDiagram, relatedDiagramGroups } from "../packages/remote/src/work-diagram-layout.js";
+import { COLLAPSED_GROUP_PREFIX, LAYER_GAP, NODE_H, NODE_W, collapseDiagram, describeDiagram, groupLabelHeadroom, layoutDiagram, normalizeDiagram, relatedDiagramGroups } from "../packages/remote/src/work-diagram-layout.js";
 import type { Diagram } from "../packages/remote/src/understanding-work.js";
 
 function flow(direction: Diagram["direction"], ids: string[], pairs: [string, string][]): Pick<Diagram, "direction" | "nodes" | "edges" | "groups" | "sequence"> {
@@ -204,4 +204,96 @@ test("describeDiagram, normalizeDiagram, and relatedDiagramGroups agree on first
     { id: "A", label: "API" },
     { id: "B", label: "Worker" },
   ]);
+});
+
+test("collapseDiagram summarizes collapsed groups, rewires edges, and preserves TB layout and label headroom", () => {
+  const source: Pick<Diagram, "direction" | "nodes" | "edges" | "groups" | "sequence"> = {
+    direction: "TB",
+    groups: [{ id: "api", label: "API" }, { id: "db", label: "DB" }],
+    nodes: [
+      { id: "a1", label: "Auth", shape: "box", group: "api", componentId: "cmp_a1" },
+      { id: "a2", label: "Sessions", shape: "round", group: "api", componentId: "cmp_a2" },
+      { id: "d1", label: "Store", shape: "cylinder", group: "db", componentId: "cmp_d1" },
+    ],
+    edges: [
+      { from: "a1", to: "a2", style: "solid" },
+      { from: "a1", to: "d1", label: "reads", style: "solid" },
+      { from: "a2", to: "d1", label: "reads", style: "solid" },
+      { from: "d1", to: "d1", style: "dashed" },
+    ],
+  };
+
+  const fullLayout = layoutDiagram(source);
+  const apiBox = fullLayout.groups.find(group => group.id === "api")!;
+  const apiMembers = fullLayout.nodes.filter(node => node.id === "a1" || node.id === "a2");
+  assert.ok(Math.min(...apiMembers.map(node => node.y)) - apiBox.y >= groupLabelHeadroom);
+  assert.ok(fullLayout.nodes.find(node => node.id === "a1")!.y < fullLayout.nodes.find(node => node.id === "d1")!.y);
+
+  const collapsed = collapseDiagram(source, new Set(["api"]));
+  assert.deepEqual(collapsed.groups, [{ id: "db", label: "DB" }]);
+  assert.deepEqual(collapsed.nodes.map(node => [node.id, node.label]), [
+    ["d1", "Store"],
+    [`${COLLAPSED_GROUP_PREFIX}api`, "API · 2"],
+  ]);
+  assert.deepEqual(collapsed.edges.map(edge => [edge.from, edge.to, edge.label ?? null]), [
+    [`${COLLAPSED_GROUP_PREFIX}api`, "d1", "reads"],
+    ["d1", "d1", null],
+  ]);
+});
+
+test("layoutDiagram applies the same honest group-box policy as System layout on surrounded foreign nodes", () => {
+  const layout = layoutDiagram({
+    direction: "LR",
+    groups: [{ id: "a", label: "A" }, { id: "b", label: "B" }],
+    nodes: [
+      { id: "a1", label: "a1", shape: "box", group: "a" },
+      { id: "x", label: "x", shape: "box", group: "b" },
+      { id: "a2", label: "a2", shape: "box", group: "a" },
+    ],
+    edges: [
+      { from: "a1", to: "x", style: "solid" },
+      { from: "x", to: "a2", style: "solid" },
+    ],
+  });
+  assert.deepEqual(layout.groups.map(group => group.id), ["b"]);
+});
+
+test("layoutDiagram handles a 2000-node component graph cleanly and deterministically", () => {
+  const nodes = Array.from({ length: 2000 }, (_, i) => ({ id: `cmp_${i}`, label: `Component ${i}`, shape: "box" as const }));
+  const edges = Array.from({ length: 500 }, (_, i) => ({ from: `cmp_${i}`, to: `cmp_${i + 1}`, style: "solid" as const }));
+  const layout = layoutDiagram({ direction: "LR", nodes, edges, groups: [] });
+  assert.equal(layout.nodes.length, 2000);
+  assert.equal(layout.edges.length, 500);
+  assert.ok(layout.width > 0 && layout.height > 0);
+});
+
+test("legacy older-host System wire diagrams without coverage, shape, or edge style normalize and lay out safely", () => {
+  const legacyWire = {
+    id: "components:repo",
+    title: "Component map",
+    kind: "components",
+    direction: "TB",
+    nodes: [
+      { id: "a", label: "Auth", group: "src", componentId: "cmp_a" },
+      { id: "b", label: "Store", group: "src", componentId: "cmp_b" },
+    ],
+    groups: [{ id: "src", label: "src" }],
+    edges: [{ from: "a", to: "b", label: null }],
+    source: "components",
+    sourceText: null,
+    parseError: null,
+    repositoryId: "repo",
+    head: null,
+    observedAt: "2026-10-25T00:00:00.000Z",
+  } as unknown as Diagram;
+
+  const normalized = normalizeDiagram(legacyWire);
+  assert.equal(normalized.nodes[0]?.shape, "box");
+  assert.equal(normalized.edges[0]?.style, "solid");
+  assert.deepEqual(normalized.coverage ?? [], []);
+  const collapsed = collapseDiagram(normalized, new Set(["src"]));
+  const layout = layoutDiagram(collapsed);
+  assert.equal(layout.nodes.length, 1);
+  assert.equal(describeDiagram(normalized), "Component map: 2 components, 0 modified, 0 added, 0 removed; 1 relationships");
+  assert.deepEqual([...relatedDiagramGroups(normalized, "a")], ["src"]);
 });

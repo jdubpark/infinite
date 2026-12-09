@@ -1,5 +1,21 @@
 import type { UnderstandingCitation, UnderstandingWorkKind } from "./understanding.js";
-import type { KnowledgeRelationship } from "./understanding-knowledge.js";
+import type { Diagram } from "./understanding-diagrams.js";
+
+export type {
+  Diagram,
+  DiagramDirection,
+  DiagramEdge,
+  DiagramEdgeStyle,
+  DiagramGraph,
+  DiagramGroup,
+  DiagramKind,
+  DiagramNode,
+  DiagramNodeShape,
+  DiagramSequence,
+  DiagramSequenceMessage,
+  DiagramSequenceParticipant,
+  DiagramSource,
+} from "./understanding-diagrams.js";
 
 export interface WorkBrief {
   schemaVersion: 1;
@@ -103,23 +119,4 @@ export interface DecisionSummary {
   source?: { kind: "connector"; id: string; name: string };
   answeredAt: string | null;
   createdAt: string;
-}
-
-export type DiagramNodeShape = "box" | "round" | "diamond" | "cylinder" | "pill";
-export type DiagramEdgeStyle = "solid" | "dashed" | "thick";
-
-export interface Diagram {
-  id: string;
-  title: string;
-  kind: "change-map" | "system" | "change" | "sequence";
-  basis: Basis;
-  direction: "LR" | "TD";
-  nodes: { id: string; label: string; shape: DiagramNodeShape; change?: ChangeKind; componentId?: string; group?: string }[];
-  edges: { from: string; to: string; label?: string; style: DiagramEdgeStyle; kind?: KnowledgeRelationship["kind"] }[];
-  groups: { id: string; label: string }[];
-  sequence?: { participants: { id: string; label: string }[]; messages: { from: string; to: string; text: string; style: "solid" | "dashed" }[] };
-  sourceText?: string;
-  parseError?: string;
-  citations: UnderstandingCitation[];
-  coverage: string[];
 }

@@ -48,6 +48,74 @@ test("flowchart shapes, labels, chains, fan-out and subgraphs", () => {
   assert.ok(mixedDuplicateChain.ok);
   assert.deepEqual(mixedDuplicateChain.diagram.edges.slice(0, 2).map(e => [e.from, e.to]), [["A", "B"], ["B", "C"]]);
   assert.deepEqual(mixedDuplicateChain.coverage, []);
+
+  const unifiedConstructs = parseMermaid(
+    "%% leading comment\nflowchart TD\n%% body comment\nsubgraph api [API]\n  a[\"Auth &amp; tokens\"]\n  b(Store)\nend\nsubgraph \"Worker Pool\"\n  c[[Worker]]\n  d>Flag]\nend\na -->|verifies| b --> c\nc -. retry .-> a\nc == fast ==> d",
+  );
+  assert.ok(unifiedConstructs.ok);
+  assert.equal(unifiedConstructs.diagram.direction, "TD");
+  assert.deepEqual(unifiedConstructs.diagram.groups, [{ id: "api", label: "API" }, { id: "Worker-Pool", label: "Worker Pool" }]);
+  assert.deepEqual(
+    unifiedConstructs.diagram.nodes.map(n => [n.id, n.label, n.shape, n.group ?? null]),
+    [
+      ["a", "Auth & tokens", "box", "api"],
+      ["b", "Store", "round", "api"],
+      ["c", "Worker", "box", "Worker-Pool"],
+      ["d", "Flag", "box", "Worker-Pool"],
+    ],
+  );
+  assert.deepEqual(
+    unifiedConstructs.diagram.edges.map(e => [e.from, e.to, e.label ?? null, e.style]),
+    [
+      ["a", "b", "verifies", "solid"],
+      ["b", "c", null, "solid"],
+      ["c", "a", "retry", "dashed"],
+      ["c", "d", "fast", "thick"],
+    ],
+  );
+});
+
+test("embedded diagram keywords inside a flowchart body are rejected", () => {
+  const embedded = parseMermaid("flowchart LR\n  a --> b\n  sequenceDiagram");
+  assert.equal(embedded.ok, false);
+});
+
+test("distinct quoted subgraphs allocate distinct group ids instead of merging silently", () => {
+  const result = parseMermaid("flowchart LR\n  subgraph \"API v1\"\n    a[Auth]\n  end\n  subgraph \"API/v1\"\n    b[Billing]\n  end\n  a --> b");
+  assert.ok(result.ok);
+  assert.equal(result.diagram.groups.length, 2);
+  assert.notEqual(result.diagram.groups[0]!.id, result.diagram.groups[1]!.id);
+  assert.deepEqual(result.diagram.groups.map(group => group.label), ["API v1", "API/v1"]);
+  assert.equal(result.diagram.nodes.find(node => node.id === "a")?.group, result.diagram.groups[0]!.id);
+  assert.equal(result.diagram.nodes.find(node => node.id === "b")?.group, result.diagram.groups[1]!.id);
+
+  const quotedBeforeExplicit = parseMermaid("flowchart LR\n  subgraph \"API v1\"\n    a[Auth]\n  end\n  subgraph API-v1[Other]\n    b[Billing]\n  end\n  a --> b");
+  assert.ok(quotedBeforeExplicit.ok);
+  assert.equal(quotedBeforeExplicit.diagram.groups.length, 2);
+  assert.notEqual(quotedBeforeExplicit.diagram.groups[0]!.id, quotedBeforeExplicit.diagram.groups[1]!.id);
+  assert.deepEqual(quotedBeforeExplicit.diagram.groups.map(group => group.label), ["API v1", "Other"]);
+  assert.equal(quotedBeforeExplicit.diagram.nodes.find(node => node.id === "b")?.group, "API-v1");
+});
+
+test("pipe labels containing arrow tokens parse as one edge and double-labeled edges fail", () => {
+  const quotedArrow = parseMermaid("flowchart LR\n  A -->|\"x --> y\"| B");
+  assert.ok(quotedArrow.ok);
+  assert.deepEqual(quotedArrow.diagram.edges, [{ from: "A", to: "B", label: "x --> y", style: "solid" }]);
+
+  const doubleLabeled = parseMermaid("flowchart LR\n  A -- inline -->|pipe| B");
+  assert.equal(doubleLabeled.ok, false);
+});
+
+test("caller limits and inert presentation directives support System diagrams while keeping executable directives blocked", () => {
+  const large = `flowchart LR\n${Array.from({ length: 60 }, (_, i) => `  N${i}`).join("\n")}\n  classDef muted fill:#eee\n  class N0 muted`;
+  assert.equal(parseMermaid(large).ok, false);
+  const systemParsed = parseMermaid(large, { maxNodes: 200, maxEdges: 400, maxGroups: 50, ignorePresentationDirectives: true });
+  assert.ok(systemParsed.ok);
+  assert.equal(systemParsed.diagram.nodes.length, 60);
+  assert.deepEqual(systemParsed.coverage, []);
+
+  const withClick = "flowchart LR\n  A --> B\n  click A \"https://example.invalid\"";
+  assert.equal(parseMermaid(withClick, { maxNodes: 200, ignorePresentationDirectives: true }).ok, false);
 });
 
 test("flowchart header suffixes are rejected for source fallback", () => {

@@ -1,5 +1,5 @@
 import type { WorkspaceKnowledge } from "./understanding-knowledge.js";
-import type { Diagram } from "./understanding-work.js";
+import type { Diagram } from "./understanding-diagrams.js";
 
 export interface UnderstandingCitation { source: string; line: number }
 export interface UnderstandingClaim { text: string; citations: UnderstandingCitation[] }

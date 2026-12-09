@@ -10,6 +10,7 @@ import { recomputeRun } from "./outcome-signals.js";
 import { OUTCOMES_MODULE, type OutcomePayload, type OutcomeRow, type RunSummaryPayload, type RunSummaryRow, readOutcome, readSummary, writeOutcome, writeSummary } from "./outcome-store.js";
 import { type FeatureMap, taskFeatures } from "./task-features.js";
 import { profileIdentity, runEventKey, runSummaryCounts } from "./run-events.js";
+import type { ReadStepFinding } from "./team-read-pool.js";
 import type { TeamMember, TeamRun, TeamTask } from "./team-types.js";
 import { usageModule } from "./usage-store.js";
 
@@ -25,8 +26,15 @@ class StoreFailure extends Error {}
 let loggedUnreadable = false;
 let loggedFailure = false;
 
+type StoredRatingEntry = {
+  result?: TeamTask["ownerRating"];
+  target?: { kind: "task" | "scout" | "read"; revision: number; taskId: string; memberId?: string; findingKey?: string };
+};
+
 type BackfillContext = {
   map?: FeatureMap;
+  readFindings?: Record<string, ReadStepFinding>;
+  ratings?: Record<string, StoredRatingEntry>;
   epoch: (identity: string, at: string) => number;
   index: (cls: EvidenceIndexClass, value: string) => string;
 };
@@ -50,6 +58,10 @@ export function backfillRun(run: TeamRun, context: BackfillContext): { rows: Out
     }
     const snapshot = member.role === "implementer" ? snapshotOf(snapshots, member) : undefined;
     const task = snapshot?.tasks.find(item => item.id === member.taskId);
+    const readStep = member.role === "scout" ? readStepForMember(run, member) : undefined;
+    const scoutRating = member.role === "scout"
+      ? scoutRatingForMember(context.ratings, member.memberId) ?? (readStep ? context.readFindings?.[`${readStep.requestId}:${readStep.stepId}`]?.ownerRating : undefined)
+      : undefined;
     const disposition = endingOf(run, member, task);
     if (disposition === undefined) {
       skipped++;
@@ -89,6 +101,7 @@ export function backfillRun(run: TeamRun, context: BackfillContext): { rows: Out
       rounds: counts,
       ...(integrated && task?.rubric ? { rubric: rubricOf(task.rubric) } : {}),
       ...(integrated && task?.ownerRating ? { ownerRating: { score: task.ownerRating.score, at: task.ownerRating.at } } : {}),
+      ...(disposition === "completed" && scoutRating ? { ownerRating: { score: scoutRating.score, at: scoutRating.at } } : {}),
       ...(integrated && task?.diffStat ? { diff: { ...task.diffStat } } : {}),
       limitEvents: (task?.limitSwitches ?? []).filter(item => item.memberId === member.memberId).length,
       costCoverage: "none",
@@ -310,12 +323,40 @@ function snapshotOf(snapshots: readonly Snapshot[], member: TeamMember): Snapsho
     && snapshot.tasks.some(item => item.id === member.taskId));
 }
 
+function scoutRatingForMember(
+  ratings: Record<string, StoredRatingEntry> | undefined,
+  memberId: string,
+): TeamTask["ownerRating"] {
+  let latest: TeamTask["ownerRating"];
+  for (const entry of Object.values(ratings ?? {})) {
+    if (entry.target?.kind !== "scout" || entry.target.memberId !== memberId || !entry.result) continue;
+    if (!latest || entry.result.at >= latest.at) latest = entry.result;
+  }
+  return latest;
+}
+
+function readStepForMember(run: TeamRun, member: TeamMember): { requestId: string; stepId: string; status: string } | undefined {
+  for (const request of run.reads?.requests ?? []) {
+    if (request.revision !== member.revision) continue;
+    for (const phase of request.phases) {
+      for (const step of phase.steps) {
+        if (!step.join && step.memberIds.at(-1) === member.memberId) {
+          return { requestId: request.id, stepId: step.id, status: step.status };
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
 function endingOf(run: TeamRun, member: TeamMember, task: TeamTask | undefined): Disposition | undefined {
   const candidates: (Disposition | undefined)[] = [];
   if (member.role === "scout") {
     const discovery = run.discovery;
-    const done = discovery?.revision === member.revision && discovery.tasks.some(item => item.memberId === member.memberId && item.status === "complete");
-    candidates.push(done ? "completed" : undefined);
+    const discoveryDone = discovery?.revision === member.revision && discovery.tasks.some(item => item.memberId === member.memberId && item.status === "complete");
+    const readStep = readStepForMember(run, member);
+    const readDone = readStep !== undefined && (readStep.status === "complete" || readStep.status === "partial");
+    candidates.push(discoveryDone || readDone ? "completed" : undefined);
   } else {
     candidates.push(task?.status === "integrated" && task.memberId === member.memberId ? "integrated" : undefined);
     candidates.push(task?.escalation?.memberId === member.memberId ? "escalated" : undefined);

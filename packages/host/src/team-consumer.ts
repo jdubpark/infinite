@@ -23,11 +23,12 @@ import { recommendationLine } from "./question-recommendation.js";
 import { autonomyOf } from "./autonomy.js";
 import { evaluateAutonomousQuestion } from "./autonomous-questions.js";
 import { integrationGauge } from "./outcome-gauges.js";
+import { extractFindingCitations, resolveTaskFindingRefs, verifyFindingCitations } from "./outcome-findings.js";
 import type { TeamReplay } from "./team-replay.js";
 import { sameModel } from "./permission-families.js";
 import type { TeamIntent } from "./team-intent.js";
 import type { TeamVerdicts } from "./team-verdicts.js";
-import type { ReadPoolAdmitResult, TeamReadPool } from "./team-read-pool.js";
+import { readStepTaskId, type ReadPoolAdmitResult, type TeamReadPool } from "./team-read-pool.js";
 import type { ReadRequest, ReadResult } from "./read-request.js";
 import { hostEntryId } from "./evidence/host-entries.js";
 import type { TeamSearchRuntime } from "./team-search-runtime.js";
@@ -122,6 +123,25 @@ export class TeamConsumer {
       }
       stored.run.status = "discovering";
       this.host.event(stored, `${member.title} requested ${report.phases.length} read phases.`);
+      const map = (stored.run.handoff?.project ?? this.host.config.projects.find(project => project.id === stored.run.projectId)?.team)?.features;
+      const scoutFeatures = taskFeatures({ role: "scout", paths: [] }, map);
+      const admitted = stored.run.reads?.requests.find(request => request.id === member.memberId && request.revision === member.revision);
+      const readTaskIds: string[] = [];
+      for (const step of admitted?.phases.flatMap(phase => phase.steps) ?? []) {
+        if (step.forEach) {
+          for (let index = 0; index < step.forEach.maxItems; index++) {
+            readTaskIds.push(readStepTaskId(member.memberId, `${step.id}.${index}`));
+          }
+        } else {
+          readTaskIds.push(readStepTaskId(member.memberId, step.id));
+        }
+      }
+      this.host.emitWith(stored, "discovery.accepted", [member.revision, member.memberId], { memberId: member.memberId, revision: member.revision }, () => ({
+        parallelism: stored.run.parallelism,
+        readRequestId: member.memberId,
+        features: scoutFeatures,
+        readTaskIds,
+      }));
     }, member);
   }
   private correctReadRequest(stored: Stored, member: TeamMember, pool: TeamReadPool, refused: Extract<ReadPoolAdmitResult, { ok: false }>) {
@@ -151,7 +171,19 @@ export class TeamConsumer {
     } else pool.failMemberStep(stored, member.memberId, detail);
   }
   private consumeReadResult(stored: Stored, member: TeamMember, result: ReadResult, pool: TeamReadPool) {
-    this.host.operation(stored, "result", signal => this.checkReadWorkspace(stored, member, signal), clean => {
+    this.host.operation(stored, "result", async signal => {
+      const clean = await this.checkReadWorkspace(stored, member, signal);
+      if (!clean) return { clean: false as const, finding: undefined };
+      const finding = await verifyFindingCitations({
+        cwd: stored.run.workspace,
+        baseCommit: member.baseCommit,
+        sources: extractFindingCitations(result),
+        ownerEvidence: stored.run.goal?.evidence ?? [],
+        prefix: this.host.prefixFor(stored.run),
+        signal,
+      });
+      return { clean: true as const, finding };
+    }, ({ clean, finding }) => {
       const output = hostEntryId(stored.run.id, "report", `report:${member.memberId}`);
       const settled = clean ? pool.settleResult(stored, member.memberId, result, output) : undefined;
       if (!settled?.ok) {
@@ -160,7 +192,7 @@ export class TeamConsumer {
         this.host.event(stored, `${member.title}'s read step failed. ${reason}`); return;
       }
       this.host.event(stored, `${member.title} returned ${result.partial ? "partial" : "complete"} ${result.output} for its read step.`);
-      this.host.emitWith(stored, "scout.completed", [member.revision, member.memberId], { memberId: member.memberId, taskId: member.taskId, revision: member.revision }, () => ({}));
+      this.host.emitWith(stored, "scout.completed", [member.revision, member.memberId], { memberId: member.memberId, taskId: member.taskId, revision: member.revision }, () => (finding ? { finding } : {}));
     }, member);
   }
   consume(stored: Stored, member: TeamMember) {
@@ -264,10 +296,20 @@ export class TeamConsumer {
     if (report.kind === "findings") {
       const scout = run.discovery?.tasks.find(task => task.id === member.taskId && task.memberId === member.memberId);
       if (!scout || run.discovery?.revision !== run.revision) throw new TeamError(409, "invalid-discovery", "The scout does not belong to the current discovery batch.");
-      this.host.operation(stored, "result", signal => assertMemberReadOnly(member.cwd, member.baseCommit, this.host.prefixFor(run), signal), () => {
+      this.host.operation(stored, "result", async signal => {
+        await assertMemberReadOnly(member.cwd, member.baseCommit, this.host.prefixFor(run), signal);
+        return verifyFindingCitations({
+          cwd: run.workspace,
+          baseCommit: member.baseCommit,
+          sources: extractFindingCitations(report),
+          ownerEvidence: run.goal?.evidence ?? [],
+          prefix: this.host.prefixFor(run),
+          signal,
+        });
+      }, finding => {
         scout.status = "complete"; scout.summary = report.summary; scout.evidence = report.evidence;
         this.host.event(stored, `${member.title} returned evidence without changing its working copy.`);
-        this.host.emitWith(stored, "scout.completed", [member.revision, scout.id], { memberId: member.memberId, taskId: scout.id, revision: member.revision }, () => ({}));
+        this.host.emitWith(stored, "scout.completed", [member.revision, scout.id], { memberId: member.memberId, taskId: scout.id, revision: member.revision }, () => (finding ? { finding } : {}));
       }, member); return;
     }
     if (report.kind === "escalate") {
@@ -334,12 +376,16 @@ export class TeamConsumer {
         this.host.emitWith(stored, "plan.accepted", [member.revision], { memberId: member.memberId, revision: member.revision }, () => ({
           taskCount: run.tasks.length, planDigest: planDigest(run.tasks), parallelism: run.parallelism,
         }));
-        for (const task of run.tasks) this.host.emitWith(stored, "task.planned", [member.revision, task.id], { taskId: task.id, revision: member.revision }, () => ({
-          profileId: task.agentProfileId,
-          ...(task.criterionRefs && { criterionRefs: task.criterionRefs }),
-          ...pathField(task.paths),
-          features: taskFeatures({ role: "implementer", paths: task.paths, kind: task.kind, risk: task.risk, track: task.track }, map),
-        }));
+        for (const task of run.tasks) {
+          const uses = resolveTaskFindingRefs(run, task.uses);
+          this.host.emitWith(stored, "task.planned", [member.revision, task.id], { taskId: task.id, revision: member.revision }, () => ({
+            profileId: task.agentProfileId,
+            ...(task.criterionRefs && { criterionRefs: task.criterionRefs }),
+            ...(uses.length ? { uses } : {}),
+            ...pathField(task.paths),
+            features: taskFeatures({ role: "implementer", paths: task.paths, kind: task.kind, risk: task.risk, track: task.track }, map),
+          }));
+        }
       }, member); return;
     }
     if (report.kind === "delivery-reconciliation") {
@@ -605,8 +651,10 @@ export class TeamConsumer {
       task.limitations = report ? recordedTaskLimitations(report) : [];
       task.diffStat = diffStat(diff);
       if (changedPaths) task.changedPaths = changedPaths; else delete task.changedPaths;
+      const uses = resolveTaskFindingRefs(run, task.uses);
       this.host.emitWith(stored, "task.integrated", [member.revision, task.id], { memberId: member.memberId, taskId: task.id, revision: member.revision }, () => ({
         commit, headCommit: head, baseCommit: run.baseCommit, memberBaseCommit: member.baseCommit, diff: task.diffStat,
+        ...(uses.length ? { uses } : {}),
         integration: integrationGauge({ tasks: run.tasks, taskId: task.id, memberBase: member.baseCommit, headBefore, changedPaths: task.changedPaths ?? (commit ? undefined : { paths: [], truncated: false }) }),
       }));
       if (commit && member.role === "implementer" && !run.replay) this.host.captureIntegrated(stored, member, task, commit, head);

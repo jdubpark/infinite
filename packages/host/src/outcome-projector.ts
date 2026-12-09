@@ -5,6 +5,7 @@ import type { EventProjector } from "./evidence/outbox.js";
 import type { EvidenceStore } from "./evidence/store.js";
 import type { EvidenceDb, EvidenceTx, RunEvent } from "./evidence/types.js";
 import { applyOutcomeCost } from "./outcome-cost.js";
+import { applyScoutCompletedFinding, closeUnusedFindingWindows, reconcileRunFindingUses, taskUsesFor } from "./outcome-findings.js";
 import { modelName } from "./permission-families.js";
 import { integrationOf } from "./outcome-gauges.js";
 import { usageModule } from "./usage-store.js";
@@ -293,6 +294,9 @@ function taskIntegrated(ctx: Ctx): void {
   const gauge = integrationOf(data.integration);
   if (gauge) row.payload.integration = gauge;
   else delete row.payload.integration;
+  const uses = taskUsesFor(row.payload.taskId, row.revision, memberId, eventsOf(ctx, ["task.planned"]), [event]);
+  if (uses.length > 0) row.payload.usedFindings = uses;
+  else delete row.payload.usedFindings;
   if (str(data.commit) === undefined) row.flags = withFlag(row.flags, "empty-result");
   saveWithCost(ctx, row);
   const summary = ensureSummary(tx, event);
@@ -309,6 +313,7 @@ function scoutCompleted(ctx: Ctx): void {
     row.disposition = "completed";
     row.endedAt = event.at;
   }
+  applyScoutCompletedFinding(tx, row, readSummary(tx, event.runId), event, eventsOf(ctx, ["task.planned"]), eventsOf(ctx, ["task.integrated"]));
   saveWithCost(ctx, row);
 }
 
@@ -343,6 +348,7 @@ function reviewRecorded(ctx: Ctx): void {
   const reviewerProfile = str(reviewer?.profileId) ?? UNKNOWN;
   const reviewerModel = str(reviewer?.model);
   const rubric = arrayOf(data.rubric).map(obj).filter((entry): entry is Data => entry !== undefined);
+  const approved: OutcomeRow[] = [];
   for (const row of runOutcomes(tx, event.runId)) {
     if (row.disposition !== "integrated" || row.frozenAt !== null || row.payload.baseCommit !== base) continue;
     row.payload.lastReview = verdict;
@@ -354,6 +360,10 @@ function reviewRecorded(ctx: Ctx): void {
       if (kept) row.payload.rubric = kept;
     }
     saveOutcomeRow(tx, row);
+    if (verdict === "approved" && row.role === "implementer") approved.push(row);
+  }
+  if (approved.length > 0) {
+    reconcileRunFindingUses(tx, event.runId, saveOutcomeRow, eventsOf(ctx, ["task.planned"]), eventsOf(ctx, ["task.integrated"]));
   }
 }
 
@@ -535,6 +545,7 @@ function runSettled(ctx: Ctx): void {
     }
     saveWithCost(ctx, row);
   }
+  closeUnusedFindingWindows(tx, summary, event.at, saveOutcomeRow);
   const rows = runOutcomes(tx, event.runId);
   summary.payload.attempts = attemptsOf(rows);
   summary.payload.rounds = roundTotals(tx, event.runId);
@@ -722,6 +733,10 @@ function startFeatures(ctx: Ctx, role: RowRole): Features | undefined {
       if (accepted.revision !== event.revision) continue;
       for (const scout of arrayOf(accepted.data.scouts).map(obj)) {
         if (scout?.taskId === event.taskId) found = featuresOf(scout.features) ?? found;
+      }
+      const readTaskIds = arrayOf(accepted.data.readTaskIds);
+      if (readTaskIds.includes(event.taskId)) {
+        found = featuresOf(accepted.data.features) ?? found;
       }
     }
     return found;

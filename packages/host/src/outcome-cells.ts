@@ -14,6 +14,7 @@ export type CellQuery = {
   days?: number;
 };
 export type LevelCount = { yes: number; no: number; unknown: number; rate: number | null; interval: [number, number] | null };
+export type ScoutFindingsCell = { cited: LevelCount; used: LevelCount; rating: { mean: number; n: number } | null };
 export type Spread = { n: number; median: number; iqr: [number, number] };
 export type ExclusionCounts = { limit: number; owner: number; host: number; duel: number };
 export type Cell = {
@@ -23,6 +24,7 @@ export type Cell = {
   flagged: { backfilled: number; gap: number; "empty-result": number; "same-model-review": number; "scan-gap": number };
   levels: { integrated: LevelCount; accepted: LevelCount; firstPass: LevelCount; held: LevelCount };
   completed?: LevelCount;
+  findings?: ScoutFindingsCell;
   tokens: Spread | null; spentUsd: Spread | null; listUsd: Spread | null; minutes: Spread | null;
   ownerRating: { mean: number; n: number } | null; enough: boolean;
 };
@@ -214,7 +216,16 @@ function summarize(key: Record<string, string>, rows: readonly OutcomeRow[], que
     ownerRating: ratings.length ? { mean: ratings.reduce((sum, value) => sum + value, 0) / ratings.length, n: ratings.length } : null,
     enough: counted.length >= MIN_COUNTED_ROWS,
   };
-  if (scout) cell.completed = levelCount(counted.map(item => (item.completed ? 1 : 0)));
+  if (scout) {
+    cell.completed = levelCount(counted.map(item => (item.completed ? 1 : 0)));
+    cell.findings = {
+      cited: levelCount(counted.map(({ row }) => row.payload.finding?.cited ?? null)),
+      used: query.use === "decision"
+        ? levelCount(counted.map(() => null))
+        : levelCount(counted.map(({ row }) => row.payload.finding?.used ?? null)),
+      rating: cell.ownerRating,
+    };
+  }
   return cell;
 }
 

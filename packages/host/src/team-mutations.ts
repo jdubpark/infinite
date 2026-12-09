@@ -1,14 +1,15 @@
 import type { ConnectorSource } from "./mcp-types.js";
-import { coversPoint, decisionAnswerLabel, inputSourceLabel, teamActionSchema, teamMemberRetireSchema, teamMutationSchema, teamParallelismSchema, type SteeringSource, type TeamMember, type TeamMemberRetire, type TeamParallelism, type TeamPermissionDecision, type TeamView } from "./team-types.js";
+import { coversPoint, decisionAnswerLabel, inputSourceLabel, teamActionSchema, teamMemberRetireSchema, teamMutationSchema, teamParallelismSchema, type SteeringSource, type TeamMember, type TeamMemberRetire, type TeamParallelism, type TeamPermissionDecision, type TeamScout, type TeamTask, type TeamView } from "./team-types.js";
 import { pullRequestBranch } from "./team-prompts.js";
 import type { MemberStopDetail, MemberStopReason } from "./run-events.js";
 import { TeamError, assertMemberReadOnly } from "./team-workspace.js";
 import { stopFenceLifted, type CommandFence } from "./team-command-fence.js";
-import { assignment, deliveredAtRevision, heldStage, recoveriesUsed, timestamp, type TeamKernel } from "./team-kernel.js";
+import { assignment, deliveredAtRevision, digest, heldStage, recoveriesUsed, timestamp, type TeamKernel } from "./team-kernel.js";
 import { isBenignFenceError, type TeamDiagnostics } from "./team-diagnostics.js";
 import type { TeamReviewFeedback } from "./team-review-feedback.js";
 import { runObjectiveNote, steerRunObjective } from "./objective-runs.js";
 import type { TeamIntent } from "./team-intent.js";
+import type { ReadStepFinding, TeamReadPool } from "./team-read-pool.js";
 import type { TeamSearchRuntime } from "./team-search-runtime.js";
 import { capacityCeiling } from "./team-planning.js";
 import { recommendationOutcome } from "./question-recommendation.js";
@@ -24,9 +25,12 @@ export type MutationsHost = Pick<TeamKernel, "commands" | "manager" | "config" |
   readonly reviewFeedback: Pick<TeamReviewFeedback, "resolveLegacyPullRequestBranch">;
   readonly intentChecks: Pick<TeamIntent, "answerNote">;
   readonly searchRuntime: Pick<TeamSearchRuntime, "onHalt">;
+  readonly deletingRuns: ReadonlySet<string>;
+  readonly readPool: Pick<TeamReadPool, "findRateableStep">;
   visible(id: string): Stored;
   view(stored: Stored): TeamView;
   emit(stored: Stored, kind: string, keyParts: readonly (string | number)[], ids: { memberId?: string; taskId?: string; revision?: number }, data: Record<string, unknown>): void;
+  emitWith(stored: Stored, kind: string, keyParts: readonly (string | number)[], ids: { memberId?: string; taskId?: string; revision?: number }, build: () => Record<string, unknown>): void;
   replay(stored: Stored, operation: string, body: Action | Mutation | TeamParallelism): boolean;
   mutation(stored: Stored, operation: string, body: Action | Mutation | TeamParallelism): boolean;
   admit(stored: Stored, operation: string, body: Action | Mutation | TeamParallelism): string | undefined;
@@ -248,5 +252,96 @@ export class TeamMutations {
   settleAnswerMark(stored: Stored, decisionId: string) {
     const left = (stored.unfencedAnswers ?? []).filter(id => id !== decisionId);
     if (left.length) stored.unfencedAnswers = left; else delete stored.unfencedAnswers;
+  }
+  rateTask(id: string, taskId: string, input: { requestId: string; score: number; note?: string }): TeamTask | (TeamScout & { ownerRating: NonNullable<TeamTask["ownerRating"]> }) | ReadStepFinding | {
+    id: string;
+    revision?: number;
+    memberId?: string;
+    ownerRating: TeamTask["ownerRating"];
+  } {
+    if (this.host.deletingRuns.has(id)) throw new TeamError(404, "team-not-found", "This team does not exist.");
+    const stored = this.host.visible(id);
+    const run = stored.run;
+    const fingerprint = digest({ taskId, score: input.score, ...(input.note ? { note: input.note } : {}) });
+    const prior = stored.ratings?.[input.requestId];
+    if (prior) {
+      if (prior.fingerprint !== fingerprint) throw new TeamError(409, "request-id-reused", "This request ID was already used for a different task rating.");
+      const target = prior.target;
+      if (target?.kind === "task") {
+        const matched = run.tasks.find(item => item.id === target.taskId && item.revision === target.revision)
+          ?? (run.continuations ?? []).find(item => item.revision === target.revision)?.tasks.find(item => item.id === target.taskId);
+        return matched && prior.result
+          ? { ...matched, ownerRating: prior.result }
+          : { id: target.taskId, revision: target.revision, ...(target.memberId ? { memberId: target.memberId } : {}), ownerRating: prior.result };
+      }
+      if (target?.kind === "scout") {
+        const matched = run.discovery?.revision === target.revision
+          ? run.discovery.tasks.find(item => item.id === target.taskId && item.memberId === target.memberId)
+          : undefined;
+        return matched && prior.result
+          ? { ...matched, ownerRating: prior.result }
+          : { id: target.taskId, revision: target.revision, ...(target.memberId ? { memberId: target.memberId } : {}), ownerRating: prior.result };
+      }
+      if (target?.kind === "read") {
+        const existing = target.findingKey ? stored.readFindings?.[target.findingKey] : undefined;
+        return existing && prior.result
+          ? { ...existing, ownerRating: prior.result }
+          : { id: target.taskId, revision: target.revision, ...(target.memberId ? { memberId: target.memberId } : {}), ownerRating: prior.result };
+      }
+      return run.tasks.find(item => item.id === taskId) ?? { id: taskId, ownerRating: prior.result };
+    }
+    const discoveryTasks = run.discovery?.revision === run.revision ? run.discovery.tasks : [];
+    const explicitScoutId = taskId.startsWith("scout:") ? taskId.slice(6) : taskId.startsWith("scout-") ? taskId.slice(6) : undefined;
+    const task = run.tasks.find(item => item.id === taskId);
+    const scout = !task
+      ? discoveryTasks.find(item => item.id === taskId || (explicitScoutId !== undefined && item.id === explicitScoutId))
+      : undefined;
+    const readLookup = !task && !scout ? this.host.readPool.findRateableStep(stored, taskId) : undefined;
+    if (readLookup?.kind === "ambiguous") {
+      throw new TeamError(409, "ambiguous-read-step", "Multiple read steps share this name; rate using the canonical read task ID.");
+    }
+    const readStep = readLookup?.kind === "found" ? readLookup.step : undefined;
+    if (!task && !scout && !readStep) throw new TeamError(404, "task-not-found", "The team task was not found.");
+    if (scout && (scout.status !== "complete" || !scout.memberId)) {
+      throw new TeamError(409, "finding-not-settled", "The scout finding must complete before it can be rated.");
+    }
+    const readFinding = readStep ? stored.readFindings?.[readStep.findingKey] : undefined;
+    if (readStep && (!readStep.memberId || (readStep.status !== "complete" && readStep.status !== "partial") || !readFinding)) {
+      throw new TeamError(409, "finding-not-settled", "The read finding must settle before it can be rated.");
+    }
+    const rating = { score: input.score as 1 | 2 | 3 | 4 | 5, ...(input.note ? { note: input.note } : {}), at: timestamp() };
+    if (task) {
+      task.ownerRating = rating;
+      (stored.ratings ??= {})[input.requestId] = {
+        fingerprint,
+        result: rating,
+        target: { kind: "task", revision: task.revision, taskId: task.id, ...(task.memberId ? { memberId: task.memberId } : {}) },
+      };
+      this.host.emitWith(stored, "rating.recorded", [input.requestId], { taskId, memberId: task.memberId, revision: task.revision }, () => ({ score: input.score }));
+      this.host.event(stored, `The owner rated task ${taskId}.`);
+      this.host.save(stored);
+      return task;
+    }
+    if (scout) {
+      (stored.ratings ??= {})[input.requestId] = {
+        fingerprint,
+        result: rating,
+        target: { kind: "scout", revision: run.discovery!.revision, taskId: scout.id, memberId: scout.memberId },
+      };
+      this.host.emitWith(stored, "rating.recorded", [input.requestId], { taskId: scout.id, memberId: scout.memberId, revision: run.discovery!.revision }, () => ({ score: input.score }));
+      this.host.event(stored, `The owner rated scout ${scout.id}.`);
+      this.host.save(stored);
+      return { ...scout, ownerRating: rating };
+    }
+    readFinding!.ownerRating = rating;
+    (stored.ratings ??= {})[input.requestId] = {
+      fingerprint,
+      result: rating,
+      target: { kind: "read", revision: readStep!.revision, taskId: readStep!.taskId, memberId: readStep!.memberId, findingKey: readStep!.findingKey },
+    };
+    this.host.emitWith(stored, "rating.recorded", [input.requestId], { taskId: readStep!.taskId, memberId: readStep!.memberId, revision: readStep!.revision }, () => ({ score: input.score }));
+    this.host.event(stored, `The owner rated read step ${readStep!.stepId}.`);
+    this.host.save(stored);
+    return readFinding!;
   }
 }

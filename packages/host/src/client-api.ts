@@ -5,8 +5,24 @@ export type ClientConfig = { origin: string; token: string; projectId?: string }
 export const DEFAULT_API_TIMEOUT_MS = 15000;
 const MAX_API_TIMEOUT_MS = 2_147_483_647;
 
+const cleanDetail = (value: unknown): string | undefined => {
+  if (typeof value !== "string") return undefined;
+  const cleaned = value.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").trim().slice(0, 300);
+  return cleaned || undefined;
+};
+const positiveSeconds = (value: unknown): number | undefined => {
+  const parsed = typeof value === "number" ? value : typeof value === "string" && /^\d+$/.test(value.trim()) ? Number(value.trim()) : NaN;
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+};
+
 export class HttpError extends Error {
-  constructor(readonly status: number, message: string, readonly code?: string) {
+  constructor(
+    readonly status: number,
+    message: string,
+    readonly code?: string,
+    readonly category?: string,
+    readonly retryAfterSeconds?: number,
+  ) {
     super(message);
   }
 }
@@ -31,11 +47,33 @@ export function createClientApi(config: ClientConfig, clientId = randomUUID()): 
       signal: signal ?? AbortSignal.timeout(DEFAULT_API_TIMEOUT_MS),
     });
     if (!response.ok) {
-      const detail = await response.json().catch(() => ({})) as { code?: unknown };
+      const detail = await response.json().catch(() => ({})) as { code?: unknown; category?: unknown; message?: unknown; error?: unknown; retryAfterSeconds?: unknown };
       const code = typeof detail.code === "string" && /^[a-z0-9-]{1,80}$/.test(detail.code) ? detail.code : undefined;
-      const guidance = code === "stale-enrollment-revision" ? "The repository enrollment changed; refresh its status and submit a new request ID." :
-        response.status === 401 ? "Pair a current device key." : response.status === 403 ? "This device is not permitted to perform that action." : "Inspect the current state before retrying a mutation.";
-      throw new HttpError(response.status, `Host returned HTTP ${response.status}${code ? ` (${code})` : ""}. ${guidance}`, code);
+      const category = typeof detail.category === "string" && /^[a-z0-9-]{1,40}$/.test(detail.category) ? detail.category : undefined;
+      const retryAfterSeconds = positiveSeconds(response.headers.get("retry-after")) ?? positiveSeconds(detail.retryAfterSeconds);
+      const detailMessage = cleanDetail(detail.message) ?? cleanDetail(detail.error);
+      let guidance: string;
+      if (code === "sync-failed" || code === "apply-failed") {
+        guidance = detailMessage ?? "Inspect the cloud project sync status before retrying.";
+      } else if (code === "sync-in-progress") {
+        guidance = detailMessage
+          ? (retryAfterSeconds !== undefined && !/\b\d+\s*seconds?\b/i.test(detailMessage)
+            ? `${detailMessage} Retry in about ${retryAfterSeconds} seconds.`
+            : detailMessage)
+          : retryAfterSeconds !== undefined
+            ? `Another workspace upload is in progress. Retry in about ${retryAfterSeconds} seconds.`
+            : "Another workspace upload is in progress. Retry shortly.";
+      } else if (code === "stale-enrollment-revision") {
+        guidance = "The repository enrollment changed; refresh its status and submit a new request ID.";
+      } else if (response.status === 401) {
+        guidance = "Pair a current device key.";
+      } else if (response.status === 403) {
+        guidance = "This device is not permitted to perform that action.";
+      } else {
+        guidance = "Inspect the current state before retrying a mutation.";
+      }
+      const tag = code ? ` (${code}${category ? `: ${category}` : ""})` : "";
+      throw new HttpError(response.status, `Host returned HTTP ${response.status}${tag}. ${guidance}`, code, category, retryAfterSeconds);
     }
     return response;
   };

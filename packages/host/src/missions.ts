@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative } from "node:path";
-import { writeSealed, unsealWith } from "./vault.js";
+import { SealedDirectorySyncError, writeSealed, unsealWith } from "./vault.js";
 import { parseStoredMission } from "./mission-record-parser.js";
 import type { ConnectorSource } from "./mcp-types.js";
 import { TeamService, TeamError, providerInputReason } from "./teams.js";
@@ -176,7 +176,7 @@ export class MissionService {
   useUsage(service: UsageService) { this.usage = service; }
   useFuse(fuse: FuseGate) { this.fuse = fuse; }
   hasRecordFile(id: string) {
-    if (!/^[a-f0-9-]{36}$/.test(id)) return false;
+    if (!/^[a-f0-9-]{36}$/i.test(id)) return false;
     try { lstatSync(join(this.directory, `${id}.sealed`)); return true; }
     catch (error) { const code = (error as NodeJS.ErrnoException).code; if (code === "ENOENT" || code === "ENOTDIR") return false; throw error; }
   }
@@ -261,7 +261,7 @@ export class MissionService {
     const fingerprint = digest(request);
     if (prior.fingerprint !== fingerprint && !prior.requestFingerprints?.includes(fingerprint))
       throw new TeamError(409, "request-conflict", "This request ID belongs to a different mission.");
-    return this.view(prior);
+    if (!this.saved.has(prior.mission.id)) this.save(prior); return this.view(prior);
   }
   private chosenCheckouts(group: ProjectGroup, requestedCheckouts?: readonly string[]) {
     return group.repos.map(repo => {
@@ -335,7 +335,8 @@ export class MissionService {
         ? `Mission started by intake from ${origin.identifier}: ${origin.rule}. The coordinator will inspect the repositories and dispatch subtasks.`
         : "Mission approved. The coordinator will inspect the repositories and dispatch subtasks.");
       for (const text of checkoutEvents) this.event(stored, text);
-      this.records.set(stored.mission.id, stored); this.save(stored);
+      this.records.set(stored.mission.id, stored);
+      try { this.save(stored); } catch (error) { if (!(error instanceof SealedDirectorySyncError)) { this.records.delete(stored.mission.id); this.saved.delete(stored.mission.id); } throw error; }
       return this.view(stored);
     }));
   }

@@ -232,11 +232,24 @@ const BATCH_TIMEOUT = 120000;
 const BACKOFF_LIMIT = 5 * 60 * 1000;
 const LASTING = new Set(["permission", "cross-device", "special-file", "missing-path"]);
 async function refusal(response: Response): Promise<never> {
-  const reply = await response.json().catch(() => ({})) as { error?: unknown; code?: unknown; category?: unknown };
-  const reason = typeof reply.error === "string" ? reply.error : `HTTP ${response.status}`;
-  if (response.status === 404 && (reply.code === undefined || reply.code === "route-not-found")) throw new MissingRouteError(`Host refused sync (${response.status}): ${reason}`);
+  const reply = await response.json().catch(() => ({})) as { error?: unknown; message?: unknown; code?: unknown; category?: unknown; retryAfterSeconds?: unknown };
+  const code = typeof reply.code === "string" ? reply.code : undefined;
+  const category = typeof reply.category === "string" ? reply.category : undefined;
+  const rawReason = typeof reply.message === "string" ? reply.message : typeof reply.error === "string" ? reply.error : `HTTP ${response.status}`;
+  const retryHeader = response.headers.get("retry-after")?.trim();
+  const retrySeconds = retryHeader && /^\d+$/.test(retryHeader) && Number(retryHeader) > 0
+    ? Number(retryHeader)
+    : typeof reply.retryAfterSeconds === "number" && Number.isSafeInteger(reply.retryAfterSeconds) && reply.retryAfterSeconds > 0
+      ? reply.retryAfterSeconds
+      : undefined;
+  const reason = code === "sync-failed" && category
+    ? `${code} (${category}): ${rawReason}`
+    : code === "sync-in-progress" && retrySeconds !== undefined && !/\b\d+\s*seconds?\b/i.test(rawReason)
+      ? `${rawReason} Retry in about ${retrySeconds} seconds.`
+      : rawReason;
+  if (response.status === 404 && (code === undefined || code === "route-not-found")) throw new MissingRouteError(`Host refused sync (${response.status}): ${reason}`);
   if ([401, 403, 404, 413].includes(response.status)) throw new FatalSyncError(`Host refused sync (${response.status}): ${reason}`);
-  throw new SyncRequestError(reason, response.status, typeof reply.code === "string" ? reply.code : undefined, typeof reply.category === "string" ? reply.category : undefined);
+  throw new SyncRequestError(reason, response.status, code, category);
 }
 async function api<T>(options: SyncServiceOptions, path: string, signal: AbortSignal, body: unknown, raw?: Buffer, timeout = 60000, generation?: string): Promise<T> {
   const headers = {

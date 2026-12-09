@@ -23,7 +23,7 @@ import { CmuxSessions } from "./cmux/index.js";
 import { CmuxError } from "./cmux/client.js";
 import { ContentError, recordedMessages, sessionFile } from "./session-content.js";
 import { connectRemoteAccess } from "./remote-access.js";
-import { parseSyncGeneration, parseSyncPublisherId, ProjectSync, ProjectSyncError, syncFailure } from "./project-sync.js";
+import { formatSyncFailureLog, parseSyncGeneration, parseSyncPublisherId, ProjectSync, ProjectSyncError, syncFailure } from "./project-sync.js";
 import { ProjectSourceError, ProjectSourceService } from "./project-source.js";
 import { pinReaderOf } from "./pin-reader.js";
 import { MirroredProjects } from "./mirrored-projects.js";
@@ -2052,7 +2052,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
       if (error instanceof BehaviorError) return res.status(error.statusCode).json({ code: "understanding-behavior", error: error.message });
       if (error instanceof ProjectSyncError) {
         if (error.retryAfterSeconds !== undefined) res.setHeader("Retry-After", String(error.retryAfterSeconds));
-        return res.status(error.status).json({ code: error.code, error: error.message, ...(error.category ? { category: error.category, message: error.message } : {}) });
+        return res.status(error.status).json({ code: error.code, error: error.message, ...(error.category ? { category: error.category, message: error.message } : {}), ...(error.retryAfterSeconds !== undefined ? { retryAfterSeconds: error.retryAfterSeconds } : {}) });
       }
       if (error instanceof ProjectSourceError) return res.status(error.status).json({ error: error.message, code: error.code });
       if (error instanceof ContentError) return res.status(error.status).json({ error: error.message });
@@ -2067,7 +2067,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
         });
       if ((error as { type?: string }).type === "entity.too.large")
         return res.status(413).json({ error: "Request body is too large" });
-      if (error instanceof SyntaxError)
+      if (error instanceof SyntaxError && (error as { type?: string }).type === "entity.parse.failed")
         return res.status(400).json({ error: "Invalid JSON" });
       if (/^\/api\/projects\/[^/]+\/(?:files?|uploads|directories)(?:\/|$)/.test(req.path)) {
         const code = (error as NodeJS.ErrnoException).code;
@@ -2076,6 +2076,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
       }
       if (/^\/api\/projects\/[^/]+\/sync\//.test(req.path)) {
         const failure = syncFailure(error);
+        console.warn(formatSyncFailureLog(req.method, req.path, failure.category, error));
         return res.status(409).json({ code: "sync-failed", category: failure.category, error: failure.message, message: failure.message });
       }
       if ((error as NodeJS.ErrnoException).code === "ENOENT")

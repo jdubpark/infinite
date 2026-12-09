@@ -44,13 +44,26 @@ const LOOK_AGAIN_MS = 100;
 const WRAPPER_OUTPUT_BYTES = 4 * 1024 * 1024;
 const MAX_WRAPPER_FINDINGS = 10_000;
 const MAX_INPUT_BYTES = 4096;
+const BOOT_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isBootUuid(id: string): boolean {
+  return BOOT_UUID.test(id);
+}
+
+export function readDarwinBootId(read = (key: string) => execFileSync("/usr/sbin/sysctl", ["-n", key], { encoding: "utf8", timeout: 5000 })): string {
+  try {
+    const id = read("kern.bootsessionuuid").trim();
+    if (isBootUuid(id)) return id.toLowerCase();
+  } catch {}
+  return "unsupported";
+}
 
 let boot: string | undefined;
 export function bootId(): string {
   if (boot !== undefined) return boot;
   try {
     if (process.platform === "linux") boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
-    else if (process.platform === "darwin") boot = /sec = (\d+)/.exec(execFileSync("/usr/sbin/sysctl", ["-n", "kern.boottime"], { encoding: "utf8", timeout: 5000 }))?.[1];
+    else if (process.platform === "darwin") boot = readDarwinBootId();
   } catch {}
   return boot ||= "unsupported";
 }
@@ -98,8 +111,15 @@ export function extendWitness(witness: ProcessWitness, table: ProcessTable): boo
   return changed;
 }
 export function mergeWitness(base: ProcessWitness, extra: ProcessWitness): ProcessWitness {
-  if (base.boot !== extra.boot) return structuredClone(extra.boot === bootId() ? extra : base);
-  const merged = structuredClone(base);
+  let mergedBoot = base.boot;
+  if (base.boot !== extra.boot) {
+    const current = bootId();
+    const preferred = extra.boot === current ? extra : base;
+    const other = preferred === extra ? base : extra;
+    if (preferred.boot !== current || !unverifiedDarwinBoot(other.boot, current)) return structuredClone(preferred);
+    mergedBoot = current;
+  }
+  const merged = structuredClone({ ...base, boot: mergedBoot });
   for (const recorded of extra.processes) {
     if (merged.processes.some(known => known.pid === recorded.pid && known.start === recorded.start)) continue;
     if (merged.processes.length >= WITNESS_LIMIT) markOverflow(merged);
@@ -110,8 +130,17 @@ export function mergeWitness(base: ProcessWitness, extra: ProcessWitness): Proce
   if (extra.overflow) markOverflow(merged);
   return merged;
 }
+export function unverifiedDarwinBoot(recorded: string, current: string, platform: NodeJS.Platform = process.platform): boolean {
+  return platform === "darwin" && (recorded === "unsupported" || /^\d+$/.test(recorded)) && isBootUuid(current);
+}
+
+export function sameOrUnverifiedBoot(recorded: string | undefined, current = bootId(), platform: NodeJS.Platform = process.platform): boolean {
+  if (!recorded) return false;
+  return recorded === current || unverifiedDarwinBoot(recorded, current, platform);
+}
+
 export function witnessFindings(witness: ProcessWitness, table: ProcessTable): CensusFinding[] {
-  if (table.boot !== witness.boot) return [];
+  if (table.boot !== witness.boot && !unverifiedDarwinBoot(witness.boot, table.boot)) return [];
   const findings: CensusFinding[] = [];
   for (const row of table.rows) {
     if (row.pid === process.pid) continue;
@@ -121,8 +150,8 @@ export function witnessFindings(witness: ProcessWitness, table: ProcessTable): C
   return findings;
 }
 export function liveWitness(witness: ProcessWitness, table: ProcessTable): { witness: ProcessWitness; count: number } | undefined {
-  if (table.boot !== witness.boot) return undefined;
-  const live: ProcessWitness = { boot: witness.boot, processes: [], sessions: [], groups: [] };
+  if (table.boot !== witness.boot && !unverifiedDarwinBoot(witness.boot, table.boot)) return undefined;
+  const live: ProcessWitness = { boot: table.boot, processes: [], sessions: [], groups: [] };
   let count = 0;
   for (const row of table.rows) {
     if (row.pid === process.pid) continue;

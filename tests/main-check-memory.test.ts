@@ -270,14 +270,39 @@ test("an anchor keeps the first 256 hidden processes; the rest hold the copy unt
   assert.equal(retiringOf(host), 0);
 });
 
-test("after a boot change a hidden process holds no copy on Linux, and on macOS the copy waits as before (INF-403)", async () => {
-  const outcomes: [NodeJS.Platform, number][] = [["linux", 0], ["darwin", 1]];
-  for (const [platform, left] of outcomes) {
+test("a hidden process holds a copy across a legacy Darwin upgrade and releases it after a confirmed reboot", async () => {
+  const current = "01234567-89ab-4def-8123-456789abcdef";
+  const outcomes: [NodeJS.Platform, string, number][] = [
+    ["linux", "boot-0", 0],
+    ["darwin", "1790000000", 1],
+    ["darwin", "fedcba98-7654-4321-8fed-cba987654321", 0],
+  ];
+  for (const [platform, boot, left] of outcomes) {
     const host = new Host();
+    host.world.boot = current;
     host.world.hide();
-    await host.start({ ...emptyRecord(), retiring: [{ directory: "alpha-2026-11-20-main-check-0000b007", root: ANCHOR_ROOT, witness: { boot: "boot-0", processes: [], sessions: [], groups: [] } }] }, { platform });
+    await host.start({ ...emptyRecord(), retiring: [{ directory: "alpha-2026-11-20-main-check-0000b007", root: ANCHOR_ROOT, witness: { boot, processes: [], sessions: [], groups: [] } }] }, { platform });
     await host.advance(PASS_MS);
-    assert.equal(retiringOf(host), left, platform);
+    assert.equal(retiringOf(host), left, `${platform} ${boot}`);
+  }
+});
+
+test("a recording copy waits across a legacy Darwin boot upgrade, while a finished legacy copy or confirmed Darwin reboot retires", async () => {
+  const current = "01234567-89ab-4def-8123-456789abcdef";
+  const cases: [string, boolean | undefined, number][] = [
+    ["1790000000", true, 1],
+    ["1790000000", undefined, 0],
+    ["fedcba98-7654-4321-8fed-cba987654321", true, 0],
+  ];
+  for (const [boot, recording, left] of cases) {
+    const host = new Host();
+    host.world.boot = current;
+    await host.start({
+      ...emptyRecord(),
+      retiring: [{ directory: "alpha-2026-11-20-main-check-0000b008", root: ANCHOR_ROOT, ...(recording ? { recording } : {}), witness: { boot, processes: [], sessions: [], groups: [] } }],
+    }, { platform: "darwin" });
+    await host.advance(PASS_MS);
+    assert.equal(retiringOf(host), left, `${boot} recording=${String(recording)}`);
   }
 });
 

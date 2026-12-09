@@ -9,7 +9,7 @@ import type { TeamSaveTracker } from "./team-activity.js";
 import { COMMAND_STOP_UNCONFIRMED_REASON, LEGACY_READ_ONLY_ROLE_CHANGED_FILES_REASON, TeamError } from "./team-workspace.js";
 import { processesCleared, RestoredCommandStops, stopFenced } from "./team-command-fence.js";
 import { censusCounts } from "./team-leftover.js";
-import { bootId, hostProcesses, type CensusResult } from "./process-census.js";
+import { hostProcesses, sameOrUnverifiedBoot, type CensusResult } from "./process-census.js";
 import { TeamReadPool } from "./team-read-pool.js";
 import { activeTeamRun, automaticRecoveryLimit, commitId, deliveredAtRevision, livePermissionRecoveryStatuses, teamRunDirectory, terminalPermissionCoordinator, timestamp, type TeamKernel } from "./team-kernel.js";
 import type { TeamDiagnostics } from "./team-diagnostics.js";
@@ -239,7 +239,7 @@ export class TeamRestore {
       }
       if (stored.pending !== pending || !obsoletePermissionResult(stored, pending)) return;
       const found = censusCounts(census);
-      const counts = found.state === "ended" && (pending.prefixed ?? Boolean(prefix)) && pending.recording && pending.witness.boot === bootId()
+      const counts = found.state === "ended" && (pending.prefixed ?? Boolean(prefix)) && pending.recording && sameOrUnverifiedBoot(pending.witness.boot)
         ? { state: "unknown" as const, detail: "The host restarted while starting a wrapped command, before all its processes were recorded." } : found;
       if (counts.state !== "ended" && !(counts.state === "unknown" && pending.processesEnded)) {
         if (stored.census?.pendingId !== pending.id || stored.census.state !== counts.state) {
@@ -262,7 +262,7 @@ export class TeamRestore {
     }
     if (stored.pending !== pending || !readWorkspaceRecovery(stored, pending)) return;
     const found = censusCounts(census);
-    const counts = found.state === "ended" && (pending.prefixed ?? Boolean(prefix)) && pending.recording && recovery.witness.boot === bootId()
+    const counts = found.state === "ended" && (pending.prefixed ?? Boolean(prefix)) && pending.recording && sameOrUnverifiedBoot(recovery.witness.boot)
       ? { state: "unknown" as const, detail: "The host restarted while starting a wrapped command, before all its processes were recorded." } : found;
     if (counts.state !== "ended" && !(counts.state === "unknown" && pending.processesEnded)) {
       if (stored.census?.pendingId !== pending.id || stored.census.state !== counts.state) {

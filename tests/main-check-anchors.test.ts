@@ -81,7 +81,7 @@ test("an anchor takes the start token of each process the census could not inspe
   assert.equal(mainCheckAnchorSchema.safeParse(cut).success, true);
 });
 
-test("an anchor excuses only on the boot it was taken; after a boot change Linux excuses every unreadable process and macOS none (INF-403)", () => {
+test("an anchor excuses its recorded processes on the same boot and all unreadable processes after a confirmed reboot", () => {
   const positive = { entry: "boot-1", current: "boot-1", platform: "linux" as NodeJS.Platform, anchor: ANCHOR as MainCheckAnchor | undefined };
   const decide = (fixture: typeof positive) => earlierFor(fixture.entry, fixture.current, fixture.platform, fixture.anchor);
   assert.deepEqual(decide(positive), ANCHOR.processes);
@@ -89,5 +89,14 @@ test("an anchor excuses only on the boot it was taken; after a boot change Linux
   assert.equal(decide({ ...positive, anchor: undefined }), undefined, "no anchor");
   assert.equal(decide({ ...positive, anchor: { ...ANCHOR, boot: "boot-0" } }), undefined, "an anchor of another boot");
   assert.equal(decide({ ...positive, current: "boot-2" }), "all", "the host booted again since the entry was recorded (Linux)");
-  assert.equal(decide({ ...positive, current: "boot-2", platform: "darwin" }), undefined, "a changed boot id on macOS keeps waiting");
+  const first = "01234567-89ab-4def-8123-456789abcdef";
+  const next = "fedcba98-7654-4321-8fed-cba987654321";
+  assert.equal(earlierFor(first, next, "darwin", undefined), "all");
+  assert.deepEqual(earlierFor(first, first, "darwin", { ...ANCHOR, boot: first }), ANCHOR.processes);
+  for (const unknown of ["1790000000", "unsupported", "boot-2"]) {
+    assert.equal(earlierFor(unknown, next, "darwin", { ...ANCHOR, boot: unknown }), undefined);
+    assert.equal(earlierFor(first, unknown, "darwin", { ...ANCHOR, boot: first }), undefined);
+  }
+  assert.equal(earlierFor("unsupported", first, "linux", undefined), undefined);
+  assert.equal(earlierFor(first, "unsupported", "linux", undefined), undefined);
 });

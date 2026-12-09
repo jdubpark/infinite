@@ -6,7 +6,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
-import { bootId, processStart } from "./process-census.js";
+import { bootId, processStart, sameOrUnverifiedBoot } from "./process-census.js";
 
 export const HASH = /^[a-f0-9]{64}$/;
 export const SHARD = /^[a-f0-9]{2}$/;
@@ -202,7 +202,7 @@ export function isPidSignallable(pid: unknown): boolean {
 export async function inspectProcessIdentity(identity: { pid: number; bootId?: string; processStart?: string }): Promise<ProcessLiveness> {
   if (!Number.isInteger(identity.pid) || identity.pid <= 0) return "dead";
   const hostBoot = currentBootId();
-  if (identity.bootId && hostBoot !== "unsupported" && identity.bootId !== hostBoot) return "dead";
+  if (identity.bootId && identity.bootId !== "unsupported" && hostBoot !== "unsupported" && !sameOrUnverifiedBoot(identity.bootId, hostBoot)) return "dead";
   if (!isPidSignallable(identity.pid)) return "dead";
   if (identity.processStart !== undefined) {
     let observed: string | undefined;
@@ -334,7 +334,7 @@ export async function inspectLeaseState(
   nowMs: number,
 ): Promise<ProcessLiveness> {
   const hostBoot = currentBootId();
-  if (lease.bootId && hostBoot !== "unsupported" && lease.bootId !== hostBoot) return "dead";
+  if (lease.bootId && lease.bootId !== "unsupported" && hostBoot !== "unsupported" && !sameOrUnverifiedBoot(lease.bootId, hostBoot)) return "dead";
   if (lease.pid === process.pid) {
     if (activeInProcessLeases.has(lease.id)) return "alive";
     if (lease.processStart !== undefined) {

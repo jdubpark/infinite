@@ -34,25 +34,26 @@ export class SharedPoolLeaseLostError extends Error {
 
 export type PoolLeaseKind = "write" | "read";
 
-export interface PoolLeaseRecord {
+export interface PoolProcessIdentity {
+  pid: number;
+  bootId?: string;
+  bootSessionId?: string;
+  processStart?: string;
+}
+
+export interface PoolLeaseRecord extends PoolProcessIdentity {
   version: 1;
   id: string;
   kind: PoolLeaseKind;
-  pid: number;
-  bootId?: string;
-  processStart?: string;
   scope?: string;
   startedAt: number;
   updatedAt: number;
   expiresAt: number;
 }
 
-export interface PoolGcLeaseRecord {
+export interface PoolGcLeaseRecord extends PoolProcessIdentity {
   version: 1;
   id: string;
-  pid: number;
-  bootId?: string;
-  processStart?: string;
   phase: "mark" | "sweep";
   sweepState?: "closing";
   startedAt: number;
@@ -95,6 +96,18 @@ export function currentProcessStart(): Promise<string | undefined> {
     cachedSelfStart = processStart(process.pid).catch(() => undefined);
   }
   return cachedSelfStart;
+}
+
+export async function currentPoolProcessIdentity(): Promise<PoolProcessIdentity> {
+  const boot = currentBootId();
+  const start = await currentProcessStart();
+  const identity: PoolProcessIdentity = { pid: process.pid };
+  if (boot !== "unsupported") {
+    if (process.platform === "darwin") identity.bootSessionId = boot;
+    else identity.bootId = boot;
+  }
+  if (start !== undefined) identity.processStart = start;
+  return identity;
 }
 
 export function sha(value: string) {
@@ -199,10 +212,14 @@ export function isPidSignallable(pid: unknown): boolean {
   }
 }
 
-export async function inspectProcessIdentity(identity: { pid: number; bootId?: string; processStart?: string }): Promise<ProcessLiveness> {
-  if (!Number.isInteger(identity.pid) || identity.pid <= 0) return "dead";
+function fromAnotherBoot(identity: PoolProcessIdentity): boolean {
   const hostBoot = currentBootId();
-  if (identity.bootId && identity.bootId !== "unsupported" && hostBoot !== "unsupported" && !sameOrUnverifiedBoot(identity.bootId, hostBoot)) return "dead";
+  const recorded = identity.bootSessionId ?? identity.bootId;
+  return !!recorded && recorded !== "unsupported" && hostBoot !== "unsupported" && !sameOrUnverifiedBoot(recorded, hostBoot);
+}
+
+export async function inspectProcessIdentity(identity: PoolProcessIdentity): Promise<ProcessLiveness> {
+  if (!Number.isInteger(identity.pid) || identity.pid <= 0 || fromAnotherBoot(identity)) return "dead";
   if (!isPidSignallable(identity.pid)) return "dead";
   if (identity.processStart !== undefined) {
     let observed: string | undefined;
@@ -219,7 +236,7 @@ export async function inspectProcessIdentity(identity: { pid: number; bootId?: s
   return "alive";
 }
 
-export async function isProcessIdentityAlive(identity: { pid: number; bootId?: string; processStart?: string }): Promise<boolean> {
+export async function isProcessIdentityAlive(identity: PoolProcessIdentity): Promise<boolean> {
   return (await inspectProcessIdentity(identity)) === "alive";
 }
 
@@ -268,12 +285,23 @@ export async function listOwnClientServicePids(): Promise<{ pid: number; command
   throw new Error(`unsupported platform: ${process.platform}`);
 }
 
-function parsePoolLease(value: unknown): PoolLeaseRecord | undefined {
-  if (!isRecord(value) || value.version !== 1 || typeof value.id !== "string" || !value.id ||
-      (value.kind !== "write" && value.kind !== "read") ||
-      !Number.isInteger(value.pid) || (value.pid as number) <= 0 ||
+export function parsePoolProcessIdentity(value: unknown): PoolProcessIdentity | undefined {
+  if (!isRecord(value) || typeof value.pid !== "number" || !Number.isSafeInteger(value.pid) || value.pid <= 0 ||
       (value.bootId !== undefined && typeof value.bootId !== "string") ||
-      (value.processStart !== undefined && typeof value.processStart !== "string") ||
+      (value.bootSessionId !== undefined && typeof value.bootSessionId !== "string") ||
+      (value.processStart !== undefined && typeof value.processStart !== "string")) return undefined;
+  return {
+    pid: value.pid,
+    ...(value.bootId !== undefined ? { bootId: value.bootId } : {}),
+    ...(value.bootSessionId !== undefined ? { bootSessionId: value.bootSessionId } : {}),
+    ...(value.processStart !== undefined ? { processStart: value.processStart } : {}),
+  };
+}
+
+function parsePoolLease(value: unknown): PoolLeaseRecord | undefined {
+  const identity = parsePoolProcessIdentity(value);
+  if (!identity || !isRecord(value) || value.version !== 1 || typeof value.id !== "string" || !value.id ||
+      (value.kind !== "write" && value.kind !== "read") ||
       (value.scope !== undefined && (typeof value.scope !== "string" || !value.scope || value.scope.includes("\0"))) ||
       typeof value.startedAt !== "number" || !Number.isFinite(value.startedAt) ||
       typeof value.updatedAt !== "number" || !Number.isFinite(value.updatedAt) ||
@@ -284,9 +312,7 @@ function parsePoolLease(value: unknown): PoolLeaseRecord | undefined {
     version: 1,
     id: value.id,
     kind: value.kind,
-    pid: value.pid as number,
-    ...(value.bootId !== undefined ? { bootId: value.bootId } : {}),
-    ...(value.processStart !== undefined ? { processStart: value.processStart } : {}),
+    ...identity,
     ...(value.scope !== undefined ? { scope: value.scope } : {}),
     startedAt: value.startedAt,
     updatedAt: value.updatedAt,
@@ -295,11 +321,9 @@ function parsePoolLease(value: unknown): PoolLeaseRecord | undefined {
 }
 
 function parseGcLease(value: unknown): PoolGcLeaseRecord | undefined {
-  if (!isRecord(value) || value.version !== 1 || typeof value.id !== "string" || !value.id ||
+  const identity = parsePoolProcessIdentity(value);
+  if (!identity || !isRecord(value) || value.version !== 1 || typeof value.id !== "string" || !value.id ||
       (value.phase !== "mark" && value.phase !== "sweep") ||
-      !Number.isInteger(value.pid) || (value.pid as number) <= 0 ||
-      (value.bootId !== undefined && typeof value.bootId !== "string") ||
-      (value.processStart !== undefined && typeof value.processStart !== "string") ||
       typeof value.startedAt !== "number" || !Number.isFinite(value.startedAt) ||
       typeof value.updatedAt !== "number" || !Number.isFinite(value.updatedAt) ||
       typeof value.expiresAt !== "number" || !Number.isFinite(value.expiresAt)) {
@@ -308,9 +332,7 @@ function parseGcLease(value: unknown): PoolGcLeaseRecord | undefined {
   return {
     version: 1,
     id: value.id,
-    pid: value.pid as number,
-    ...(value.bootId !== undefined ? { bootId: value.bootId } : {}),
-    ...(value.processStart !== undefined ? { processStart: value.processStart } : {}),
+    ...identity,
     phase: value.phase,
     ...(value.phase === "sweep" && value.sweepState === "closing" ? { sweepState: "closing" as const } : {}),
     startedAt: value.startedAt,
@@ -330,11 +352,10 @@ export function parseScopeRegistration(value: unknown, expectedId: string): Scop
 }
 
 export async function inspectLeaseState(
-  lease: { id: string; pid: number; bootId?: string; processStart?: string; expiresAt: number },
+  lease: PoolProcessIdentity & { id: string; expiresAt: number },
   nowMs: number,
 ): Promise<ProcessLiveness> {
-  const hostBoot = currentBootId();
-  if (lease.bootId && lease.bootId !== "unsupported" && hostBoot !== "unsupported" && !sameOrUnverifiedBoot(lease.bootId, hostBoot)) return "dead";
+  if (fromAnotherBoot(lease)) return "dead";
   if (lease.pid === process.pid) {
     if (activeInProcessLeases.has(lease.id)) return "alive";
     if (lease.processStart !== undefined) {
@@ -351,7 +372,7 @@ export async function inspectLeaseState(
 }
 
 export async function isLeaseLive(
-  lease: { id: string; pid: number; bootId?: string; processStart?: string; expiresAt: number },
+  lease: PoolProcessIdentity & { id: string; expiresAt: number },
   nowMs: number,
 ): Promise<boolean> {
   return (await inspectLeaseState(lease, nowMs)) !== "dead";
@@ -419,8 +440,7 @@ export async function acquireSharedPoolLease(
   const id = randomUUID();
   const leasePath = join(leasesDir, `${id}.lease`);
   const waitDeadline = Date.now() + maxWaitMs;
-  const hostBoot = currentBootId();
-  const procStart = await currentProcessStart();
+  const identity = await currentPoolProcessIdentity();
   let startedAt = now();
   let lastRefreshedAt = startedAt;
 
@@ -432,9 +452,7 @@ export async function acquireSharedPoolLease(
       version: 1,
       id,
       kind,
-      pid: process.pid,
-      ...(hostBoot !== "unsupported" ? { bootId: hostBoot } : {}),
-      ...(procStart !== undefined ? { processStart: procStart } : {}),
+      ...identity,
       ...(scope !== undefined ? { scope } : {}),
       startedAt,
       updatedAt: startedAt,
@@ -467,7 +485,7 @@ export async function acquireSharedPoolLease(
       parsed = undefined;
     }
     if (!parsed || parsed.id !== id || parsed.pid !== process.pid ||
-        (procStart !== undefined && parsed.processStart !== procStart)) {
+        (identity.processStart !== undefined && parsed.processStart !== identity.processStart)) {
       lost = true;
       activeInProcessLeases.delete(id);
       throw new SharedPoolLeaseLostError();
@@ -499,9 +517,7 @@ export async function acquireSharedPoolLease(
           version: 1,
           id,
           kind,
-          pid: process.pid,
-          ...(hostBoot !== "unsupported" ? { bootId: hostBoot } : {}),
-          ...(procStart !== undefined ? { processStart: procStart } : {}),
+          ...identity,
           ...(scope !== undefined ? { scope } : {}),
           startedAt,
           updatedAt: current,
@@ -620,16 +636,13 @@ export async function acquireGcLease(
   now: () => number,
 ): Promise<{ acquired: boolean; startedAt: number }> {
   const gcLeasePath = join(sharedRoot, "gc.lease");
-  const hostBoot = currentBootId();
-  const procStart = await currentProcessStart();
+  const identity = await currentPoolProcessIdentity();
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const startedAt = now();
     const record: PoolGcLeaseRecord = {
       version: 1,
       id: gcId,
-      pid: process.pid,
-      ...(hostBoot !== "unsupported" ? { bootId: hostBoot } : {}),
-      ...(procStart !== undefined ? { processStart: procStart } : {}),
+      ...identity,
       phase: "mark",
       startedAt,
       updatedAt: startedAt,
@@ -685,15 +698,12 @@ export async function updateGcLease(
 ): Promise<boolean> {
   const existing = await readGcLease(sharedRoot);
   if (existing.record?.id !== gcId) return false;
-  const hostBoot = currentBootId();
-  const procStart = await currentProcessStart();
+  const identity = await currentPoolProcessIdentity();
   const current = now();
   const record: PoolGcLeaseRecord = {
     version: 1,
     id: gcId,
-    pid: process.pid,
-    ...(hostBoot !== "unsupported" ? { bootId: hostBoot } : {}),
-    ...(procStart !== undefined ? { processStart: procStart } : {}),
+    ...identity,
     phase,
     ...(phase === "sweep" && sweepState !== undefined ? { sweepState } : {}),
     startedAt,

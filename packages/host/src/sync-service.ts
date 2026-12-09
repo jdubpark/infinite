@@ -7,9 +7,10 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { captureWorkspace, type WorkspaceManifest, type WorkspaceStoreTarget } from "./workspace-checkpoint.js";
 import {
-  collectSharedPool, currentBootId, currentProcessStart, discoverClientWorkspaceScopes,
+  collectSharedPool, discoverClientWorkspaceScopes,
   hasLegacyClientWriters, manifestChunkHashes, pruneScopeRefs,
 } from "./workspace-pool-gc.js";
+import { currentPoolProcessIdentity, parsePoolProcessIdentity, type PoolProcessIdentity } from "./workspace-pool-leases.js";
 import { uploadMissingChunks } from "./chunk-upload.js";
 import { shouldCaptureWorkspace, watchWorkspaceChanges } from "./workspace-changes.js";
 
@@ -19,10 +20,10 @@ export interface SyncServiceOptions {
   publisherId?: string;
   startupInactivityMs?: number;
 }
-export interface SyncState {
-  pid: number; projectId: string; root: string; origin: string; startedAt: string;
+export interface SyncState extends PoolProcessIdentity {
+  projectId: string; root: string; origin: string; startedAt: string;
   publisherId?: string; lastCommitAt?: string; lastManifest?: string; problem?: string; skipped?: number;
-  poolLeases?: true; bootId?: string; processStart?: string;
+  poolLeases?: true;
 }
 export interface SyncStart { skipped: { count: number; paths: string[] } }
 
@@ -82,32 +83,27 @@ export function readSyncState(stateFile: string): SyncState | undefined {
     throw new Error("Invalid sync service state");
   }
   const {
-    pid, projectId, root, origin, startedAt,
-    publisherId, lastCommitAt, lastManifest, problem, skipped, poolLeases, bootId, processStart,
+    projectId, root, origin, startedAt, publisherId, lastCommitAt, lastManifest, problem, skipped, poolLeases,
   } = parsed as Record<string, unknown>;
-  if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0 ||
-      typeof projectId !== "string" || typeof root !== "string" || typeof origin !== "string" ||
+  const identity = parsePoolProcessIdentity(parsed);
+  if (!identity || typeof projectId !== "string" || typeof root !== "string" || typeof origin !== "string" ||
       typeof startedAt !== "string" || !Number.isFinite(Date.parse(startedAt)) ||
       (publisherId !== undefined && typeof publisherId !== "string") ||
       (lastCommitAt !== undefined && (typeof lastCommitAt !== "string" || !Number.isFinite(Date.parse(lastCommitAt)))) ||
       (lastManifest !== undefined && typeof lastManifest !== "string") ||
       (problem !== undefined && typeof problem !== "string") ||
       (skipped !== undefined && (typeof skipped !== "number" || !Number.isSafeInteger(skipped) || skipped < 0)) ||
-      (poolLeases !== undefined && poolLeases !== true) ||
-      (bootId !== undefined && typeof bootId !== "string") ||
-      (processStart !== undefined && typeof processStart !== "string")) {
+      (poolLeases !== undefined && poolLeases !== true)) {
     throw new Error("Invalid sync service state");
   }
   return {
-    pid, projectId, root, origin, startedAt,
+    ...identity, projectId, root, origin, startedAt,
     ...(publisherId === undefined ? {} : { publisherId }),
     ...(lastCommitAt === undefined ? {} : { lastCommitAt }),
     ...(lastManifest === undefined ? {} : { lastManifest }),
     ...(problem === undefined ? {} : { problem }),
     ...(skipped === undefined ? {} : { skipped }),
     ...(poolLeases === undefined ? {} : { poolLeases }),
-    ...(bootId === undefined ? {} : { bootId }),
-    ...(processStart === undefined ? {} : { processStart }),
   };
 }
 function publisherFile(stateFile: string) { return `${stateFile}.publisher`; }
@@ -317,13 +313,9 @@ async function runSyncService(): Promise<void> {
     if (config.startupInactivityMs) { inactivity = config.startupInactivityMs; clearTimeout(startup); startup = setTimeout(stop, inactivity); }
     const storeDir: WorkspaceStoreTarget = config.sharedPoolDirectory
       ? { directory: config.storeDir, sharedPoolDirectory: config.sharedPoolDirectory } : config.storeDir;
-    const hostBoot = currentBootId();
-    const procStart = await currentProcessStart();
     const state: SyncState = {
-      pid: process.pid, projectId: config.projectId, root: config.root, origin: config.origin,
+      ...await currentPoolProcessIdentity(), projectId: config.projectId, root: config.root, origin: config.origin,
       startedAt: new Date().toISOString(), publisherId: config.publisherId, poolLeases: true,
-      ...(hostBoot !== "unsupported" ? { bootId: hostBoot } : {}),
-      ...(procStart !== undefined ? { processStart: procStart } : {}),
     };
     writeState(config.stateFile, state);
     const record = () => { if (!abort.signal.aborted && readSyncState(config.stateFile)?.pid === process.pid) writeState(config.stateFile, state); };

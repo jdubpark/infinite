@@ -98,7 +98,9 @@ export function useCanvasGestures({ contentWidth, contentHeight, frameWidth, fra
     setZoomState({ sizeKey, value: null });
   }
 
-  const initialScale = contentWidth > 0 && frameWidth > 0 ? Math.min(1, frameWidth / contentWidth) : 1;
+  const initialScale = contentWidth > 0 && contentHeight > 0 && frameWidth > 0 && frameHeight > 0
+    ? Math.min(1, frameWidth / contentWidth, frameHeight / contentHeight)
+    : 1;
   const minScale = Math.min(MIN_SCALE, initialScale);
   const currentDisplayScale = zoomState.sizeKey === sizeKey && zoomState.value !== null ? zoomState.value : initialScale;
 

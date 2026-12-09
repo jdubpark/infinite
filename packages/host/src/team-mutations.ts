@@ -15,6 +15,7 @@ import { capacityCeiling } from "./team-planning.js";
 import { recommendationOutcome } from "./question-recommendation.js";
 import { assertTeamExecutionIdentity } from "./team-creator.js";
 import type { Action, Mutation, Stored } from "./teams.js";
+import { SealedDirectorySyncError } from "./vault.js";
 
 export const heldWaiting = (stored: Stored) => heldStage(stored) !== undefined;
 export const runtimeUnavailableReason = "An agent runtime is unavailable; the team is waiting for confirmed state.";
@@ -42,6 +43,7 @@ export type MutationsHost = Pick<TeamKernel, "commands" | "manager" | "config" |
 };
 
 export class TeamMutations {
+  private readonly pendingRatingSync = new WeakSet<Stored>();
   constructor(private readonly host: MutationsHost) {}
   steer(id: string, input: Mutation, source?: SteeringSource, censusReuseMs = 0) {
     const body = { ...teamMutationSchema.parse(input), ...(source === undefined ? {} : { source }) };
@@ -266,6 +268,10 @@ export class TeamMutations {
     const prior = stored.ratings?.[input.requestId];
     if (prior) {
       if (prior.fingerprint !== fingerprint) throw new TeamError(409, "request-id-reused", "This request ID was already used for a different task rating.");
+      if (this.pendingRatingSync.has(stored)) {
+        this.host.save(stored);
+        this.pendingRatingSync.delete(stored);
+      }
       const target = prior.target;
       if (target?.kind === "task") {
         const matched = run.tasks.find(item => item.id === target.taskId && item.revision === target.revision)
@@ -291,12 +297,11 @@ export class TeamMutations {
       return run.tasks.find(item => item.id === taskId) ?? { id: taskId, ownerRating: prior.result };
     }
     const discoveryTasks = run.discovery?.revision === run.revision ? run.discovery.tasks : [];
-    const explicitScoutId = taskId.startsWith("scout:") ? taskId.slice(6) : taskId.startsWith("scout-") ? taskId.slice(6) : undefined;
-    const task = run.tasks.find(item => item.id === taskId);
-    const scout = !task
-      ? discoveryTasks.find(item => item.id === taskId || (explicitScoutId !== undefined && item.id === explicitScoutId))
-      : undefined;
-    const readLookup = !task && !scout ? this.host.readPool.findRateableStep(stored, taskId) : undefined;
+    const scoutOnly = taskId.startsWith("scout:");
+    const task = scoutOnly ? undefined : run.tasks.find(item => item.id === taskId);
+    const scout = scoutOnly ? discoveryTasks.find(item => item.id === taskId.slice(6))
+      : !task ? discoveryTasks.find(item => item.id === taskId || `scout-${item.id}` === taskId) : undefined;
+    const readLookup = !scoutOnly && !task && !scout ? this.host.readPool.findRateableStep(stored, taskId) : undefined;
     if (readLookup?.kind === "ambiguous") {
       throw new TeamError(409, "ambiguous-read-step", "Multiple read steps share this name; rate using the canonical read task ID.");
     }
@@ -310,38 +315,40 @@ export class TeamMutations {
       throw new TeamError(409, "finding-not-settled", "The read finding must settle before it can be rated.");
     }
     const rating = { score: input.score as 1 | 2 | 3 | 4 | 5, ...(input.note ? { note: input.note } : {}), at: timestamp() };
-    if (task) {
-      task.ownerRating = rating;
-      (stored.ratings ??= {})[input.requestId] = {
-        fingerprint,
-        result: rating,
-        target: { kind: "task", revision: task.revision, taskId: task.id, ...(task.memberId ? { memberId: task.memberId } : {}) },
-      };
-      this.host.emitWith(stored, "rating.recorded", [input.requestId], { taskId, memberId: task.memberId, revision: task.revision }, () => ({ score: input.score }));
-      this.host.event(stored, `The owner rated task ${taskId}.`);
-      this.host.save(stored);
-      return task;
-    }
-    if (scout) {
-      (stored.ratings ??= {})[input.requestId] = {
-        fingerprint,
-        result: rating,
-        target: { kind: "scout", revision: run.discovery!.revision, taskId: scout.id, memberId: scout.memberId },
-      };
-      this.host.emitWith(stored, "rating.recorded", [input.requestId], { taskId: scout.id, memberId: scout.memberId, revision: run.discovery!.revision }, () => ({ score: input.score }));
-      this.host.event(stored, `The owner rated scout ${scout.id}.`);
-      this.host.save(stored);
-      return { ...scout, ownerRating: rating };
-    }
-    readFinding!.ownerRating = rating;
-    (stored.ratings ??= {})[input.requestId] = {
-      fingerprint,
-      result: rating,
-      target: { kind: "read", revision: readStep!.revision, taskId: readStep!.taskId, memberId: readStep!.memberId, findingKey: readStep!.findingKey },
+    const target = task ? { kind: "task" as const, revision: task.revision, taskId: task.id, memberId: task.memberId }
+      : scout ? { kind: "scout" as const, revision: run.revision, taskId: scout.id, memberId: scout.memberId }
+      : { kind: "read" as const, revision: readStep!.revision, taskId: readStep!.taskId, memberId: readStep!.memberId, findingKey: readStep!.findingKey };
+    const rated = task ?? readFinding;
+    const previousRating = rated?.ownerRating;
+    const previous = {
+      events: [...run.events], ratings: stored.ratings, outbox: stored.outbox?.slice(),
+      ledgerGap: stored.ledgerGap, ledgerStatus: stored.ledgerStatus, ledgerBlockSource: stored.ledgerBlockSource,
     };
-    this.host.emitWith(stored, "rating.recorded", [input.requestId], { taskId: readStep!.taskId, memberId: readStep!.memberId, revision: readStep!.revision }, () => ({ score: input.score }));
-    this.host.event(stored, `The owner rated read step ${readStep!.stepId}.`);
-    this.host.save(stored);
-    return readFinding!;
+    if (rated) rated.ownerRating = rating;
+    (stored.ratings ??= {})[input.requestId] = { fingerprint, result: rating, target };
+    this.host.emitWith(stored, "rating.recorded", [input.requestId], target, () => ({ score: input.score }));
+    this.host.event(stored, `The owner rated ${readStep ? `read step ${readStep.stepId}` : `${target.kind} ${target.taskId}`}.`);
+    try {
+      this.host.save(stored);
+      this.pendingRatingSync.delete(stored);
+    } catch (error) {
+      if (error instanceof SealedDirectorySyncError) {
+        this.pendingRatingSync.add(stored);
+      } else {
+        if (rated) {
+          if (previousRating) rated.ownerRating = previousRating;
+          else delete rated.ownerRating;
+        }
+        delete stored.ratings[input.requestId];
+        stored.ratings = previous.ratings;
+        run.events = previous.events;
+        stored.outbox = previous.outbox;
+        stored.ledgerGap = previous.ledgerGap;
+        stored.ledgerStatus = previous.ledgerStatus;
+        stored.ledgerBlockSource = previous.ledgerBlockSource;
+      }
+      throw error;
+    }
+    return scout ? { ...scout, ownerRating: rating } : rated!;
   }
 }

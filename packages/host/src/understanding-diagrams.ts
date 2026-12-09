@@ -64,6 +64,19 @@ export interface StoredDiagram {
 
 const text = (max: number) => z.string().min(1).max(max);
 const citationSchema = z.object({ source: z.string().min(1).max(1024), line: z.number().int().positive() }).strict();
+const relationshipKind = z.enum(["imports", "calls", "publishes", "consumes", "stores", "implements"]);
+const nodeShape = z.enum(["box", "round", "diamond", "cylinder", "pill"]);
+const edgeStyle = z.enum(["solid", "dashed", "thick"]);
+const SYSTEM_SEQUENCE_FALLBACK = "The System view shows sequence diagrams as Mermaid source.";
+
+export const workspaceDiagramDetailsSchema = z.object({
+  id: text(200),
+  shapes: z.array(nodeShape).max(SCHEMA_MAX_NODES).optional(),
+  styles: z.array(edgeStyle).max(SCHEMA_MAX_EDGES).optional(),
+  citations: z.array(citationSchema).max(24).optional(),
+  coverage: z.array(z.string().max(500)).max(100).optional(),
+}).strict();
+type WorkspaceDiagramDetails = z.infer<typeof workspaceDiagramDetailsSchema>;
 
 function defaultBasisFor(diagram: Pick<StoredDiagram, "source" | "kind">): Diagram["basis"] {
   return diagram.source === "components" || diagram.kind === "components" || diagram.kind === "change-map" ? "source" : "model";
@@ -74,30 +87,48 @@ export function hydrateDiagram(stored: StoredDiagram): Diagram {
     ...stored,
     basis: stored.basis ?? defaultBasisFor(stored),
     nodes: stored.nodes.map(node => ({ ...node, shape: node.shape ?? "box" })),
-    edges: stored.edges.map(edge => ({ ...edge, style: edge.style ?? "solid" })),
+    edges: stored.edges.map(edge => {
+      const kind = stored.kind === "components" && !edge.kind ? relationshipKind.safeParse(edge.label ?? "imports").data : edge.kind;
+      return { ...edge, style: edge.style ?? "solid", ...(kind ? { kind } : {}) };
+    }),
     citations: stored.citations ?? [],
     coverage: stored.coverage ?? [],
   };
 }
 
-export function compactDiagram(diagram: Diagram): StoredDiagram {
-  const defaultBasis = defaultBasisFor(diagram);
-  const nodes: StoredDiagramNode[] = diagram.nodes.map(node => {
-    const { shape, ...rest } = node;
-    return shape === "box" ? rest : node;
-  });
-  const edges: StoredDiagramEdge[] = diagram.edges.map(edge => {
-    const { style, ...rest } = edge;
-    return style === "solid" ? rest : edge;
-  });
-  const { basis, citations, coverage, ...rest } = diagram;
+export function compactDiagram(diagram: StoredDiagram): StoredDiagram {
+  const { id, title, groups, repositoryId, head, observedAt } = diagram;
   return {
-    ...rest,
-    ...(basis !== defaultBasis ? { basis } : {}),
-    nodes,
-    edges,
-    ...(citations.length ? { citations } : {}),
-    ...(coverage.length ? { coverage } : {}),
+    id, title, groups, repositoryId, head, observedAt,
+    kind: diagram.kind === "components" || diagram.kind === "change" ? diagram.kind : "system",
+    direction: diagram.direction === "LR" ? "LR" : "TB",
+    nodes: diagram.nodes.map(({ id, label, group, componentId }) => ({ id, label, group: group ?? null, componentId: componentId ?? null })),
+    edges: diagram.edges.map(({ from, to, label }) => ({ from, to, label: label || null })),
+    source: diagram.source ?? (diagram.kind === "components" ? "components" : "mermaid"),
+    sourceText: diagram.sourceText ?? null,
+    parseError: diagram.sequence ? SYSTEM_SEQUENCE_FALLBACK : diagram.parseError?.slice(0, 300) ?? null,
+  };
+}
+
+export function workspaceDiagramDetails(diagram: StoredDiagram): WorkspaceDiagramDetails[] {
+  const details: WorkspaceDiagramDetails = { id: diagram.id };
+  if (diagram.nodes.some(node => node.shape && node.shape !== "box")) details.shapes = diagram.nodes.map(node => node.shape ?? "box");
+  if (diagram.edges.some(edge => edge.style && edge.style !== "solid")) details.styles = diagram.edges.map(edge => edge.style ?? "solid");
+  if (diagram.citations?.length) details.citations = diagram.citations;
+  if (diagram.coverage?.length) details.coverage = diagram.coverage;
+  return details.shapes || details.styles || details.citations || details.coverage ? [details] : [];
+}
+
+export function restoreWorkspaceDiagram(diagram: StoredDiagram, details: WorkspaceDiagramDetails[]): StoredDiagram {
+  const extra = details.find(value => value.id === diagram.id);
+  if (diagram.sequence) diagram = { ...compactDiagram(diagram), citations: diagram.citations, coverage: diagram.coverage };
+  if (!extra) return diagram;
+  return {
+    ...diagram,
+    ...(extra.shapes ? { nodes: diagram.nodes.map((node, index) => ({ ...node, shape: extra.shapes![index] })) } : {}),
+    ...(extra.styles ? { edges: diagram.edges.map((edge, index) => ({ ...edge, style: extra.styles![index] })) } : {}),
+    ...(extra.citations ? { citations: extra.citations } : {}),
+    ...(extra.coverage ? { coverage: extra.coverage } : {}),
   };
 }
 
@@ -113,7 +144,7 @@ export function createStoredDiagramSchema(limits: DiagramSchemaLimits): z.ZodTyp
   const nodeSchema = z.object({
     id: text(maxId),
     label: limits.allowEmptyNodeLabel ? z.string().max(maxLabel) : text(maxLabel),
-    shape: z.enum(["box", "round", "diamond", "cylinder", "pill"]).optional(),
+    shape: nodeShape.optional(),
     change: z.enum(["added", "modified", "removed"]).optional(),
     componentId: text(200).nullable().optional(),
     group: text(200).nullable().optional(),
@@ -128,8 +159,8 @@ export function createStoredDiagramSchema(limits: DiagramSchemaLimits): z.ZodTyp
     from: text(maxId),
     to: text(maxId),
     label: z.string().max(maxLabel).nullable().optional(),
-    style: z.enum(["solid", "dashed", "thick"]).optional(),
-    kind: z.enum(["imports", "calls", "publishes", "consumes", "stores", "implements"]).optional(),
+    style: edgeStyle.optional(),
+    kind: relationshipKind.optional(),
   }).strict();
 
   const sequenceSchema = z.object({
@@ -184,7 +215,7 @@ export function diagramFromMermaid(input: {
   const base = {
     id: input.id,
     title: input.title,
-    kind: input.kind,
+    kind: input.kind === "sequence" ? "system" as const : input.kind,
     basis: "model" as const,
     source: "mermaid" as const,
     sourceText: input.mermaid.slice(0, MAX_SOURCE),
@@ -200,14 +231,14 @@ export function diagramFromMermaid(input: {
     ignorePresentationDirectives: true,
     allowDuplicateEdges: true,
   });
-  if (!parsed.ok) {
+  if (!parsed.ok || parsed.kind === "sequence") {
     return {
       ...base,
       direction: "LR",
       nodes: [],
       groups: [],
       edges: [],
-      parseError: parsed.error.slice(0, MAX_PARSE_ERROR),
+      parseError: parsed.ok ? SYSTEM_SEQUENCE_FALLBACK : parsed.error.slice(0, 300),
       coverage: [],
     };
   }
@@ -227,7 +258,6 @@ export function diagramFromMermaid(input: {
     nodes,
     groups: parsed.diagram.groups,
     edges,
-    ...(parsed.diagram.sequence ? { sequence: parsed.diagram.sequence } : {}),
     parseError: null,
     coverage: parsed.coverage,
   };

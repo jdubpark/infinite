@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { compactDiagram, componentGraph, diagramFromMermaid, diagramGraphSchema, hydrateDiagram, linkDiagramNodes, storedDiagramSchema } from "../packages/host/src/understanding-diagrams.js";
+import { retainedDiagrams } from "../packages/host/src/understanding.js";
 
 test("diagramFromMermaid parses System flowcharts with TB wire direction, groups, shapes, entities, labeled edges and inert presentation directives", () => {
   const graph = diagramFromMermaid({
@@ -71,16 +72,30 @@ test("diagramFromMermaid allows up to 200 System nodes and rejects embedded head
   assert.equal(diagramGraphSchema.safeParse(longLabel).success, true);
 });
 
+test("System shows sequence diagrams as source while Work retains the participants and messages", () => {
+  const input = { title: "Request", kind: "system" as const, mermaid: "sequenceDiagram\nClient->>Server: request", citations: [] };
+  const system = diagramFromMermaid({ ...input, id: "d", repositoryId: "repo", head: null, observedAt: "2026-10-25T00:00:00.000Z" });
+  assert.match(system.parseError ?? "", /sequence diagram/i);
+  assert.equal(system.sourceText, input.mermaid);
+  assert.equal(system.sequence, undefined);
+  const work = retainedDiagrams("artifact", [input]).diagrams[0];
+  assert.deepEqual(work?.sequence?.participants.map(p => p.id), ["Client", "Server"]);
+  assert.deepEqual(work?.sequence?.messages, [{ from: "Client", to: "Server", text: "request", style: "solid" }]);
+});
+
 test("builds a component graph grouped by top-level directory with deduplicated edges", () => {
   const { graph, coverage } = componentGraph({ repositoryId: "repo", head: "a".repeat(40), observedAt: "2026-10-25T00:00:00.000Z",
     components: [{ id: "cmp_a", name: "A", paths: [{ repositoryId: "repo", path: "src/a" }], retired: false }, { id: "cmp_b", name: "B", paths: [{ repositoryId: "repo", path: "src/b" }], retired: false }, { id: "cmp_r", name: "R", paths: [{ repositoryId: "repo", path: "README.md" }], retired: false }, { id: "cmp_old", name: "Old", paths: [], retired: true }],
-    relationships: [{ from: "cmp_a", to: "cmp_b", kind: "imports" }, { from: "cmp_a", to: "cmp_b", kind: "imports" }, { from: "cmp_b", to: "cmp_old", kind: "calls" }] });
+    relationships: [{ from: "cmp_a", to: "cmp_b", kind: "imports" }, { from: "cmp_a", to: "cmp_b", kind: "imports" }, { from: "cmp_b", to: "cmp_r", kind: "calls" }, { from: "cmp_b", to: "cmp_old", kind: "calls" }] });
   assert.equal(graph.id, "components:repo");
   assert.equal(graph.basis, "source");
   assert.equal(graph.source, "components");
   assert.deepEqual(graph.nodes.map(n => [n.id, n.shape, n.group, n.componentId]), [["cmp_a", "box", "src", "cmp_a"], ["cmp_b", "box", "src", "cmp_b"], ["cmp_r", "box", "root", "cmp_r"]]);
   assert.deepEqual(graph.groups.map(g => g.id), ["src", "root"]);
-  assert.deepEqual(graph.edges, [{ from: "cmp_a", to: "cmp_b", label: null, style: "solid", kind: "imports" }]);
+  const stored = compactDiagram(graph);
+  assert.deepEqual(stored.edges, [{ from: "cmp_a", to: "cmp_b", label: null }, { from: "cmp_b", to: "cmp_r", label: "calls" }]);
+  assert.deepEqual(graph.edges.map(edge => edge.kind), ["imports", "calls"]);
+  assert.deepEqual(hydrateDiagram(stored).edges, graph.edges);
   assert.deepEqual(coverage, []);
 });
 

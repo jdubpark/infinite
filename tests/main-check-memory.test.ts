@@ -287,23 +287,33 @@ test("a hidden process holds a copy across a legacy Darwin upgrade and releases 
   }
 });
 
-test("a recording copy waits across a legacy Darwin boot upgrade, while a finished legacy copy or confirmed Darwin reboot retires", async () => {
-  const current = "01234567-89ab-4def-8123-456789abcdef";
-  const cases: [string, boolean | undefined, number][] = [
-    ["1790000000", true, 1],
-    ["1790000000", undefined, 0],
-    ["fedcba98-7654-4321-8fed-cba987654321", true, 0],
-  ];
-  for (const [boot, recording, left] of cases) {
-    const host = new Host();
-    host.world.boot = current;
-    await host.start({
-      ...emptyRecord(),
-      retiring: [{ directory: "alpha-2026-11-20-main-check-0000b008", root: ANCHOR_ROOT, ...(recording ? { recording } : {}), witness: { boot, processes: [], sessions: [], groups: [] } }],
-    }, { platform: "darwin" });
-    await host.advance(PASS_MS);
-    assert.equal(retiringOf(host), left, `${boot} recording=${String(recording)}`);
-  }
+test("Darwin pins legacy running and retiring recordings to the first upgraded boot and releases them after reboot", async () => {
+  const host = new Host();
+  const currentBoot = "01234567-89ab-4def-8123-456789abcdef";
+  const nextBoot = "fedcba98-7654-4321-8fed-cba987654321";
+  const ports = { platform: "darwin" } as const;
+  const entry = (directory: string, boot: string, recording?: true): Retiring => ({
+    directory, root: ANCHOR_ROOT, witness: { boot, processes: [], sessions: [], groups: [] }, ...(recording ? { recording } : {}),
+  });
+  const retiring = entry("retiring-copy", "1790000000", true);
+  const running = entry("running-copy", "1790000000", true);
+  host.world.boot = currentBoot;
+  await host.start({
+    ...emptyRecord(),
+    retiring: [retiring, entry("finished-copy", "1790000000"), entry("older-boot-copy", "fedcba98-7654-4321-8fed-cba987654320", true)],
+    running: { ...running, head: HEAD, checks: "c".repeat(64), startedAt: new Date(T0).toISOString() },
+  }, ports);
+  const pinned = [retiring, running].map(item => ({ ...item, witness: { ...item.witness, boot: currentBoot } }));
+  assert.deepEqual(host.record()?.retiring, pinned);
+  await host.service.close();
+  await host.open(ports);
+  await host.advance(PASS_MS);
+  assert.deepEqual(host.record()?.retiring, pinned, "a service restart on the same boot holds both copies");
+  await host.service.close();
+  host.world.boot = nextBoot;
+  await host.open(ports);
+  await host.advance(PASS_MS);
+  assert.equal(retiringOf(host), 0, "the next boot releases both copies");
 });
 
 async function finishedWithUnreadTokens(early: number) {

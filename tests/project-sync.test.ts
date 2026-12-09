@@ -361,6 +361,41 @@ test("an upload lease survives API state reconstruction for the same identified 
   } finally { rmSync(f.root, { recursive: true, force: true }); }
 });
 
+test("begin waits for the expired lease unlink to become durable before publishing its replacement", async () => {
+  const f = fixture();
+  const fsModule = createRequire(import.meta.url)("node:fs") as typeof import("node:fs");
+  const originalOpen = fsModule.openSync;
+  const realNow = Date.now;
+  const dir = join(f.config.stateDir, "projects", "example", "sync");
+  const file = join(dir, "upload-lease.sealed");
+  try {
+    const first = await f.sync.begin("example", testWriter);
+    Date.now = () => realNow() + 6 * 60 * 1000;
+    fsModule.openSync = (...args) => {
+      if (args[0] === dir && args[1] === "r" && !existsSync(file)) {
+        throw Object.assign(new Error("Directory sync failed after unlink"), { code: "EIO" });
+      }
+      return originalOpen(...args);
+    };
+    syncBuiltinESMExports();
+    const nextWriter = { ...testWriter, publisherId: randomUUID() };
+    await assert.rejects(f.sync.begin("example", nextWriter), { code: "EIO" });
+    assert.equal(existsSync(file), false);
+    fsModule.openSync = originalOpen;
+    syncBuiltinESMExports();
+    const replacement = await f.sync.begin("example", nextWriter);
+    assert.notEqual(replacement.generation, first.generation);
+    assert.deepEqual(await f.sync.begin("example", nextWriter), replacement);
+    const restarted = new ProjectSync(f.config, f.key);
+    assert.deepEqual(await restarted.begin("example", nextWriter), replacement);
+  } finally {
+    fsModule.openSync = originalOpen;
+    syncBuiltinESMExports();
+    Date.now = realNow;
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
 test("a queued commit fences its lease until it finishes, even after the idle timeout", async () => {
   const f = fixture();
   const realNow = Date.now;

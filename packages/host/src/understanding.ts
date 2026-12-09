@@ -545,7 +545,7 @@ export class UnderstandingService {
 export function retainedDiagrams(artifactId: string, sources: { title: string; kind: "system" | "change"; mermaid: string; citations: { source: string; line: number }[] }[]): { diagrams: Diagram[]; coverage: string[] } {
   const diagrams: Diagram[] = [], coverage: string[] = [];
   sources.forEach((source, index) => {
-    const base = { id: `${artifactId}:${index}`, title: source.title, kind: source.kind, basis: "model" as const, source: "mermaid" as const, citations: source.citations };
+    const base = { id: `${artifactId}:${index}`, title: source.title, kind: source.kind, basis: "model" as const, citations: source.citations };
     const parsed = parseMermaid(source.mermaid);
     const candidate = parsed.ok && parsed.diagram.nodes.length <= MAX_DIAGRAM_NODES && parsed.diagram.edges.length <= MAX_DIAGRAM_EDGES
       ? { ...base, direction: parsed.diagram.direction, nodes: parsed.diagram.nodes, edges: parsed.diagram.edges, groups: parsed.diagram.groups,

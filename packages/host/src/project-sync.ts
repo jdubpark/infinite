@@ -375,11 +375,8 @@ export class ProjectSync {
   private flushPendingLeaseClear(projectId: string) {
     if (!this.pendingLeaseClear.has(projectId)) return;
     const dir = this.dir(projectId);
-    const file = join(dir, "upload-lease.sealed");
-    if (existsSync(file)) {
-      rmSync(file, { force: true });
-      syncDirectorySync(dir);
-    }
+    rmSync(join(dir, "upload-lease.sealed"), { force: true });
+    syncDirectorySync(dir);
     this.pendingLeaseClear.delete(projectId);
   }
   private releaseUploadLease(projectId: string, generation: string) {
@@ -509,8 +506,8 @@ export class ProjectSync {
     await this.ready(projectId);
     this.project(projectId);
     return this.withProjectAccess(projectId, async () => {
-      this.flushPendingLeaseClear(projectId);
       const now = Date.now(), active = this.expireLease(projectId, now);
+      this.flushPendingLeaseClear(projectId);
       if (active && (active.value.committing || !this.sameWriter(active.value.writer, verifiedWriter))) this.conflict(active, now);
       if (options.expectEmpty) {
         if (this.changing.has(projectId))

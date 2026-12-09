@@ -2,8 +2,8 @@ import { constants } from "node:fs";
 import { lstat, open, readdir, realpath, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
-  currentBootId, currentProcessStart, ensurePrivateDirectory, HASH, inspectProcessIdentity,
-  isPidSignallable, isPrivateRegularFileStats, listOwnClientServicePids, readPrivateJson,
+  currentPoolProcessIdentity, ensurePrivateDirectory, HASH, inspectProcessIdentity,
+  isPidSignallable, isPrivateRegularFileStats, listOwnClientServicePids, parsePoolProcessIdentity, readPrivateJson,
   verifyPrivateDirectory, writeAtomicJson,
 } from "./workspace-pool-leases.js";
 
@@ -49,27 +49,19 @@ export function manifestChunkHashes(manifests: readonly ({ entries: readonly { c
 }
 
 export async function recordHybridPoolLeaseCapability(workspaceDirectory: string): Promise<void> {
-  const hostBoot = currentBootId();
-  const procStart = await currentProcessStart();
   await writeAtomicJson(join(workspaceDirectory, HYBRID_POOL_LEASE_MARKER), {
     version: 1,
-    pid: process.pid,
-    ...(hostBoot !== "unsupported" ? { bootId: hostBoot } : {}),
-    ...(procStart !== undefined ? { processStart: procStart } : {}),
+    ...await currentPoolProcessIdentity(),
     recordedAt: new Date().toISOString(),
   }, true);
 }
 
 export async function recordClientLaptopState(workspaceDirectory: string, sessionId: string): Promise<void> {
-  const hostBoot = currentBootId();
-  const procStart = await currentProcessStart();
   await writeAtomicJson(join(workspaceDirectory, CLIENT_LAPTOP_STATE_FILE), {
     version: 1,
-    pid: process.pid,
+    ...await currentPoolProcessIdentity(),
     sessionId,
     poolLeases: true,
-    ...(hostBoot !== "unsupported" ? { bootId: hostBoot } : {}),
-    ...(procStart !== undefined ? { processStart: procStart } : {}),
     startedAt: new Date().toISOString(),
   }, true);
 }
@@ -124,20 +116,16 @@ export async function inspectHybridSessions(
       legacyActive = true;
       continue;
     }
-    const record = marker as { version?: unknown; pid?: unknown; bootId?: unknown; processStart?: unknown };
-    if (record.version !== 1 || !Number.isInteger(record.pid) || (record.pid as number) <= 0) {
+    const identity = parsePoolProcessIdentity(marker);
+    if ((marker as { version?: unknown }).version !== 1 || !identity) {
       legacyActive = true;
       continue;
     }
-    if (Number.isInteger(session.workerPid) && (session.workerPid as number) > 0 && record.pid !== session.workerPid) {
+    if (Number.isInteger(session.workerPid) && (session.workerPid as number) > 0 && identity.pid !== session.workerPid) {
       legacyActive = true;
       continue;
     }
-    const liveness = await inspectProcessIdentity({
-      pid: record.pid as number,
-      ...(typeof record.bootId === "string" ? { bootId: record.bootId } : {}),
-      ...(typeof record.processStart === "string" ? { processStart: record.processStart } : {}),
-    });
+    const liveness = await inspectProcessIdentity(identity);
     if (liveness !== "alive") legacyActive = true;
   }
   return { legacyActive, liveSessionIds };
@@ -209,19 +197,14 @@ export async function hasLegacyClientWriters(cacheRoot: string, currentPid = pro
       return true;
     }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return true;
-    const record = parsed as { pid?: unknown; poolLeases?: unknown; bootId?: unknown; processStart?: unknown };
-    if (!Number.isInteger(record.pid) || (record.pid as number) <= 0) return true;
-    const pid = record.pid as number;
-    if (pid === currentPid) continue;
-    const liveness = await inspectProcessIdentity({
-      pid,
-      ...(typeof record.bootId === "string" ? { bootId: record.bootId } : {}),
-      ...(typeof record.processStart === "string" ? { processStart: record.processStart } : {}),
-    });
+    const identity = parsePoolProcessIdentity(parsed);
+    if (!identity) return true;
+    if (identity.pid === currentPid) continue;
+    const liveness = await inspectProcessIdentity(identity);
     if (liveness === "dead") continue;
     if (liveness === "unknown") return true;
-    if (record.poolLeases !== true) return true;
-    verifiedPids.add(pid);
+    if ((parsed as { poolLeases?: unknown }).poolLeases !== true) return true;
+    verifiedPids.add(identity.pid);
   }
 
   let running: { pid: number; command: string }[];

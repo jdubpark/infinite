@@ -17,7 +17,7 @@ import { readOutcome, readSummary, runOutcomes, type OutcomeRow, type RunSummary
 import type { ReadResult } from "./read-request.js";
 import { readStepTaskId } from "./team-read-pool.js";
 import { FINDING_REF_RE, MAX_TASK_FINDING_USES, type TeamCommand, type TeamRun } from "./team-types.js";
-import { teamGitArgs } from "./team-workspace.js";
+import { CommandStopUnconfirmed, teamGitArgs } from "./team-workspace.js";
 
 export const MAX_FINDING_CITATIONS = 32;
 const MAX_STORED_CITATIONS = 1000;
@@ -190,13 +190,7 @@ function runGitStream(
     }
     return ended;
   };
-  return new Promise(resolveRead => {
-    let answered = false;
-    const answer = (read: GitStreamRead) => {
-      if (answered) return;
-      answered = true;
-      resolveRead(read);
-    };
+  return new Promise((resolveRead, reject) => {
     readGitStream({
       cwd,
       args,
@@ -208,8 +202,11 @@ function runGitStream(
       releaseMs: BLOB_RELEASE_MS,
       env: { GIT_NO_LAZY_FETCH: "1" },
       ...(missingRefs === undefined ? {} : { missingRefs }),
-      decided: answer,
-    }).then(answer, () => answer({ state: "failed" }));
+      decided: (read, stopped) => {
+        if (stopped) resolveRead(read);
+        else reject(new CommandStopUnconfirmed(""));
+      },
+    }).then(resolveRead, reject);
   });
 }
 

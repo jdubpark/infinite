@@ -1285,7 +1285,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     return res.json(await teams.removeRun(teamId));
   });
   app.post("/api/teams/:id/tasks/:taskId/rating", requireRole(["owner"]), (req, res) =>
-    res.json(teams.rateTask(id.parse(req.params.id), z.string().regex(/^[a-z][a-z0-9-]{0,39}$/).parse(req.params.taskId), teamTaskRatingSchema.parse(req.body))));
+    res.json(teams.rateTask(id.parse(req.params.id), z.string().regex(/^(?:scout:)?[a-z][a-z0-9-]{0,39}$/).parse(req.params.taskId), teamTaskRatingSchema.parse(req.body))));
   app.post("/api/teams/:id/permissions/revoke", requireRole(["owner"]), async (req, res) => res.json(await teams.revokePermissions(id.parse(req.params.id), teamActionSchema.parse(req.body))));
   app.get("/api/teams/:id/bundle", requireRole(["owner"]), requireOwnerCli, async (req, res) => {
     let finished = false, child: ReturnType<typeof spawnTeamBundle> | undefined;

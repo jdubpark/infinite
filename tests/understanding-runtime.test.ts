@@ -5,6 +5,7 @@ import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { z } from "zod";
 import { UnderstandingRuntime, type RepoContext, type UnderstandingAdapter } from "../packages/host/src/understanding-runtime.js";
 import { unseal, writeSealed } from "../packages/host/src/vault.js";
 import { CatalogError, UnderstandingCatalog } from "../packages/host/src/understanding-catalog.js";
@@ -594,6 +595,49 @@ test("a brief that runs out of time keeps the source map and component diagram, 
 
 const quickBrief: NonNullable<UnderstandingAdapter["brief"]> = async input => ({ head: input.context.head, base: null, generatedAt: new Date().toISOString(),
   brief: { summary: "Fast brief.", architecture: [], changes: [], checks: [], review: [], guidance: [], unknowns: [] }, diagrams: [], evidence: [], coverage: [] });
+
+test("sealed workspace diagrams satisfy the strict v1 reader and restore styles, citations and relationship kinds after restart", async t => {
+  const citations = [{ source: "src/a.ts", line: 1 }];
+  const s = setup(t, { adapter: {
+    context: async root => sampleContext(root),
+    brief: async (input, options) => ({
+      ...await quickBrief(input, options),
+      diagrams: [{ title: "Requests", kind: "system", mermaid: "flowchart TB\nA(Request) -.-> B", citations }],
+    }),
+  } });
+  s.setCatalog({ ...catalog(), policy: { ...catalog().policy, enabled: true, synthesis: true } });
+  s.runtime.refresh("workspace");
+  await waitUntil(() => s.runtime.read("workspace").briefs?.length === 1);
+  await s.runtime.close();
+
+  const text = z.string().min(1).max(200);
+  const v1Diagram = z.object({
+    id: text, title: z.string().min(1).max(120), kind: z.enum(["system", "change", "components"]), direction: z.enum(["LR", "TB"]),
+    nodes: z.array(z.object({ id: text, label: text, group: text.nullable(), componentId: text.nullable() }).strict()).max(2000),
+    groups: z.array(z.object({ id: text, label: text }).strict()).max(200),
+    edges: z.array(z.object({ from: text, to: text, label: text.nullable() }).strict()).max(4000),
+    source: z.enum(["mermaid", "components"]), sourceText: z.string().max(3000).nullable(), parseError: z.string().max(300).nullable(),
+    repositoryId: text, head: z.string().max(80).nullable(), observedAt: z.string().max(64),
+  }).strict();
+  const key = Buffer.alloc(32, 7);
+  const file = join(s.stateDir, "understanding", "runtime", "workspace.sealed");
+  const disk = unseal<{ workspace: { repositories: { repo: { componentDiagram: unknown; brief: { diagrams: unknown[] } } } } }>(key, "understanding-runtime:workspace", readFileSync(file, "utf8"));
+  const { brief, componentDiagram } = disk.workspace.repositories.repo;
+  assert.equal(v1Diagram.parse(componentDiagram).edges.length, 1);
+  assert.deepEqual(v1Diagram.parse(brief.diagrams[0]).edges, [{ from: "A", to: "B", label: null }]);
+
+  const resumed = new UnderstandingRuntime({ config: s.config, key, groups: { list: () => ({ groups: [s.group], suggestions: [] }), get: () => s.group }, catalog: { read: catalog } });
+  try {
+    const { knowledge, contexts } = resumed.readWithContexts("workspace");
+    assert.equal("diagramDetails" in contexts.repo!, false);
+    const diagram = knowledge.briefs?.[0]?.diagrams[0];
+    assert.equal(diagram?.nodes[0]?.shape, "round");
+    assert.equal(diagram?.edges[0]?.style, "dashed");
+    assert.deepEqual(diagram?.citations, citations);
+    assert.equal(knowledge.diagrams?.find(graph => graph.kind === "components")?.edges[0]?.kind, "imports");
+  } finally { await resumed.close(); }
+});
+
 const untilAborted = <T>(options: { signal: AbortSignal }) => new Promise<T>((_, reject) => options.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true }));
 const freezeClock = (t: test.TestContext) => { const now = Date.now(); t.mock.method(Date, "now", () => now); };
 

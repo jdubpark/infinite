@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { configurationModule, configurationProjector } from "../packages/host/src/configuration-store.js";
@@ -18,10 +19,11 @@ import { runEventKey } from "../packages/host/src/run-events.js";
 import { teamPromptSpec } from "../packages/host/src/team-prompts.js";
 import { readStepTaskId } from "../packages/host/src/team-read-pool.js";
 import { teamTaskPlanSchema, type TeamMember, type TeamRun } from "../packages/host/src/team-types.js";
-import { prepareMemberWorkspace } from "../packages/host/src/team-workspace.js";
+import { CommandStopUnconfirmed, commandScope, prepareMemberWorkspace } from "../packages/host/src/team-workspace.js";
 import type { Stored, TeamService } from "../packages/host/src/teams.js";
+import { SealedDirectorySyncError, writeSealed } from "../packages/host/src/vault.js";
 import { schedulerFixture } from "./fixtures/team-scheduler.js";
-import { waitFor } from "./helpers.js";
+import { inProcessHost, waitFor } from "./helpers.js";
 import { git, mixedLineup } from "./team-fixture.js";
 
 const RUN = "run-1";
@@ -239,6 +241,47 @@ test("citation verifier handles empty files, directories, tree or blob oids, bin
   } finally {
     ctx.close();
   }
+});
+
+test("a citation read records its child and reports an unconfirmed stop to the operation", { skip: process.platform === "win32" }, async t => {
+  const controller = new AbortController();
+  const kill = process.kill.bind(process);
+  let recorded: number | undefined;
+  let admitted = false;
+  t.mock.method(process, "kill", (pid: number, signal?: NodeJS.Signals | number) => {
+    if (recorded && pid === -recorded && signal === "SIGKILL") throw Object.assign(new Error("Stop refused"), { code: "EPERM" });
+    return kill(pid, signal);
+  });
+  const scope = {
+    starting: () => Promise.resolve().then(() => { admitted = true; }),
+    started: (pid: number | undefined) => {
+      recorded = pid;
+      assert.equal(admitted, true);
+      controller.abort();
+    },
+  };
+  try {
+    const check = commandScope.run(scope, () => verifyFindingCitations({
+      cwd: process.cwd(), baseCommit: BASE, sources: ["a.ts"], signal: controller.signal,
+      prefix: { command: process.execPath, args: ["-e", "setTimeout(() => {}, 1000)", "--"] },
+    }));
+    await assert.rejects(check, CommandStopUnconfirmed);
+    assert.ok(recorded && kill(recorded, 0), "the refused child is still alive under its recorded PID");
+  } finally {
+    if (recorded) {
+      try { kill(recorded, "SIGKILL"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+    }
+  }
+});
+
+test("a citation spawn that throws closes the command recorder without a PID", async () => {
+  const starts: (number | undefined)[] = [];
+  const result = await commandScope.run({ starting: () => undefined, started: pid => { starts.push(pid); } }, () => verifyFindingCitations({
+    cwd: process.cwd(), baseCommit: BASE, sources: [`a.ts@${BASE}`], signal: new AbortController().signal,
+    prefix: { command: "", args: [] },
+  }));
+  assert.deepEqual(starts, [undefined]);
+  assert.deepEqual(result, { cited: null, citations: 1, checked: 0, failed: 0 });
 });
 
 test("read-pool scouts verify citations, record owner ratings, and link to later accepted tasks without gap flags", async () => {
@@ -580,6 +623,84 @@ test("owner rating on discovery scouts maps onto scout outcome rows, cells, and 
     await teams?.close();
     await teams?.idle();
     ctx.close();
+  }
+});
+
+test("rating retries follow publication of the sealed run and emit one owner event", async () => {
+  const ctx = openTeamHarness();
+  const { f } = ctx;
+  f.run.status = "ready-for-review";
+  f.run.tasks = [{ id: "work", title: "Work", instructions: "Edit", paths: ["a.ts"], dependsOn: [], revision: 1, reviewRounds: 0, status: "integrated" }];
+  const { teams, scheduler } = ctx.open();
+  const stored = scheduler.record(f.run.id);
+  const request = { requestId: randomUUID(), score: 4 };
+  const rate = () => teams.rateTask(f.run.id, "work", request);
+  const eventKey = runEventKey("rating.recorded", f.run.id, [request.requestId]);
+  const teamDir = join(f.config.stateDir, "teams");
+  const originalOpen = fs.openSync;
+  try {
+    const before = structuredClone(stored.run.events);
+    const restore = f.blockRecordWrites("team", f.run.id);
+    try {
+      assert.throws(rate);
+      assert.equal(teams.get(f.run.id).tasks[0]!.ownerRating, undefined);
+      assert.equal(stored.ratings?.[request.requestId], undefined);
+      assert.deepEqual(stored.run.events, before);
+      assert.ok(!stored.outbox?.some(event => event.key === eventKey));
+    } finally { restore(); }
+    assert.equal(f.readRecord<Stored>("team", f.run.id).ratings?.[request.requestId], undefined);
+    fs.openSync = (...args) => {
+      if (String(args[0]) === teamDir && args[1] === "r") throw new Error("Injected team directory sync failure");
+      return originalOpen(...args);
+    };
+    syncBuiltinESMExports();
+    assert.throws(rate, SealedDirectorySyncError);
+    const published = f.readRecord<Stored>("team", f.run.id).ratings?.[request.requestId]?.result;
+    assert.equal(published?.score, 4);
+    assert.throws(rate, SealedDirectorySyncError);
+    assert.equal(ctx.store.hasEvent(eventKey), false);
+    fs.openSync = originalOpen;
+    syncBuiltinESMExports();
+    assert.deepEqual(rate().ownerRating, published);
+    assert.equal(ctx.store.hasEvent(eventKey), true);
+    const sealed = f.readRecord<Stored>("team", f.run.id);
+    assert.deepEqual(sealed.run.tasks[0]!.ownerRating, published);
+    assert.equal(sealed.run.events.filter(event => event.text === "The owner rated task work.").length, 1);
+  } finally {
+    fs.openSync = originalOpen;
+    syncBuiltinESMExports();
+    await teams.close();
+    await teams.idle();
+    ctx.close();
+  }
+});
+
+test("the owner rating route resolves an explicit scout handle through task name collisions", async () => {
+  const f = schedulerFixture();
+  const scoutId = randomUUID();
+  f.run.status = "ready-for-review";
+  f.run.members[0]!.status = "stopped";
+  f.run.tasks = ["shared", "scout-shared"].map(id => ({
+    id, title: id, instructions: "Edit", paths: ["a.ts"], dependsOn: [], revision: 1, reviewRounds: 0, status: "integrated",
+  }));
+  f.run.discovery = { revision: 1, summary: "Discovery", tasks: [{ id: "shared", title: "Scout", instructions: "Read", status: "complete", memberId: scoutId }] };
+  const host = await inProcessHost({ configure(config) {
+    config.projects = f.config.projects;
+    config.teams = f.config.teams;
+    writeSealed(join(config.stateDir, "teams", `${f.run.id}.sealed`), readFileSync(config.keyFile), `team:${f.run.id}`, { run: f.run, prepared: true, fingerprint: "fixture", receipts: {} });
+  } });
+  try {
+    const rate = (handle: string) => host.fetchApi(`/teams/${f.run.id}/tasks/${encodeURIComponent(handle)}/rating`, "owner", { requestId: randomUUID(), score: 4 });
+    const result = await rate("scout:shared");
+    assert.equal(result.status, 200);
+    assert.equal(result.body.memberId, scoutId);
+    assert.equal(result.body.ownerRating.score, 4);
+    assert.deepEqual(host.teams.get(f.run.id).tasks.map(task => task.ownerRating), [undefined, undefined]);
+    assert.equal((await rate("scout:scout-shared")).status, 404);
+    assert.equal((await rate("scout-shared")).body.id, "scout-shared");
+  } finally {
+    await host.stop();
+    f.close();
   }
 });
 

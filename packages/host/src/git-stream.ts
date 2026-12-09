@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { COMMIT_ID } from "./outcome-hold.js";
 import { isScopedPath } from "./goal-types.js";
 import type { TeamCommand } from "./team-types.js";
-import { teamGitArgs, teamGitEnvironment } from "./team-workspace.js";
+import { commandScope, teamGitArgs, teamGitEnvironment } from "./team-workspace.js";
 import { leaderExited, signalGroup, watchLeader } from "./process-group.js";
 
 export type StreamRead = { state: "read"; bytes: Buffer } | { state: "too-large" } | { state: "failed" };
@@ -36,20 +36,29 @@ export function stopGroup(child: ChildProcess): boolean {
 export type GitStreamInput = {
   cwd: string; args: readonly string[]; prefix: TeamCommand | undefined; maxBytes: number; timeoutMs: number; signal: AbortSignal;
   stop: (child: ChildProcess) => boolean; releaseMs: number; env?: Record<string, string>;
-  decided?: (read: GitStreamRead) => void;
+  decided?: (read: GitStreamRead, stopped: boolean) => void;
   missingRefs?: readonly string[];
 };
 
-export function readGitStream(input: GitStreamInput): Promise<GitStreamRead> {
+export async function readGitStream(input: GitStreamInput): Promise<GitStreamRead> {
   const { cwd, args, prefix, maxBytes, timeoutMs, signal, stop, releaseMs, env, decided: report, missingRefs } = input;
-  if (signal.aborted) return Promise.resolve({ state: "failed" });
+  if (signal.aborted) return { state: "failed" };
+  const scope = commandScope.getStore();
+  const ready = scope?.starting();
+  if (ready) await ready;
   return new Promise(resolveRead => {
-    let child: ChildProcess;
+    let child: ChildProcess | undefined;
     try {
+      if (signal.aborted) {
+        resolveRead({ state: "failed" });
+        return;
+      }
       child = spawn(prefix?.command ?? "git", prefix ? [...prefix.args, "git", ...args] : args, { cwd, env: teamGitEnvironment(env), stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32" });
     } catch {
       resolveRead({ state: "failed" });
       return;
+    } finally {
+      scope?.started(child?.pid);
     }
     const leader = watchLeader(child);
     const chunks: Buffer[] = [];
@@ -70,11 +79,12 @@ export function readGitStream(input: GitStreamInput): Promise<GitStreamRead> {
       clear();
       child.stdout?.destroy();
       child.stderr?.destroy();
-      report?.(read);
-      if (!leaderExited(child) && !stop(child)) {
+      const stopped = leaderExited(child) || stop(child);
+      if (!stopped) {
         release = setTimeout(() => child.unref(), releaseMs);
         release.unref();
       }
+      report?.(read, stopped);
     };
     const onAbort = () => decide({ state: "failed" });
     timer = setTimeout(() => decide({ state: "failed" }), timeoutMs);
@@ -119,6 +129,7 @@ export function readGitStream(input: GitStreamInput): Promise<GitStreamRead> {
       const stderr = stderrTail.toString("utf8");
       finish(exitCode === 128 && closeSignal === null && isMissingRefStderr(stderr, missingRefs) ? { state: "missing" } : { state: "failed" });
     });
+    if (signal.aborted) onAbort();
   });
 }
 

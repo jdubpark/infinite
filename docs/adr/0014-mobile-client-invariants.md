@@ -48,13 +48,13 @@ The Expo/React Native mobile client (`apps/mobile/`) manages encrypted remote ch
 - **Composer and dock measurement (`Composer.tsx`, `Brief.tsx`, `Terminal.tsx`)**: `Composer` latches multiline wrapping above `ONE_LINE = 32` and unwraps only below `SHORT_TEXT = 24` to prevent oscillation when switching to full-width layout, keeps drafts editable without control, and keeps `TextInput` in one tree position across row/column layouts so focus is never lost. `Brief` and `Terminal` measure one outer dock container for `FloatingNotice` offset.
 - **Pure render timestamps (`Inbox.tsx`, `TeamSummary.tsx`, `useClock.ts`)**: Poll results record `at: Date.now()` (supplemented by `useClock`) so ages advance without calling `Date.now()` during render.
 - **Pure Node-testable domain modules (`status.ts`, `halt/model.ts`, `cost/model.ts`, `teams/model.ts`, `teams/summary.ts`, `teams/goal-verdicts.ts`)**: Keep zero React Native imports so domain rules run directly under `node --test`.
-- **SVG charts, diagrams, and screen boxes (`charts.tsx`, `DiagramView.tsx`, `diagram/DiagramView.tsx`, `diagram/shapes.tsx`, `diagram/useCanvasGestures.ts`, `TeamSummary.tsx`)**:
+- **SVG charts, diagrams, and screen boxes (`charts.tsx`, `diagram/DiagramView.tsx`, `diagram/shapes.tsx`, `diagram/useCanvasGestures.ts`, `TeamSummary.tsx`)**:
   - `charts.tsx` renders labels with native `<Text>` so system font scaling applies.
-  - Diagrams render parsed `DiagramGraph` / `Diagram` data with native SVG and never interpret Mermaid source as HTML/SVG markup.
+  - Diagrams render parsed `Diagram` data with native SVG and never interpret Mermaid source as HTML/SVG markup.
   - `diagram/DiagramView.tsx` keys `<Svg>` on a FNV-1a content hash plus `selectedId` because `react-native-svg` 15 does not reliably apply prop updates to mounted nodes; `shapes.tsx` applies `opacity` per primitive shape because group opacity is unreliable across renderers.
   - `useCanvasGestures.ts` returns `false` from `onStartShouldSetPanResponder` and activates only past `MOVE_THRESHOLD = 5` or multi-touch so short taps reach SVG node `onPress` handlers.
   - `TeamSummary.tsx` caps `SCREEN_LINES = 14` to fit the 260 px screen box without clipping bottom prompts; `plainScreen` (`summary.ts`) strips trailing blank lines before slicing `maxLines`.
-- **Hooks dependency exemptions**: `DiagramView.tsx` and `KnowledgePanel.tsx` keep bare `// eslint-disable-next-line react-hooks/exhaustive-deps` — `DiagramView` memoizes `layoutGraph` on graph identity/counts/collapsed set, and `KnowledgePanel` runs `openComponentId` navigation only when `openComponentId` or `openComponentNonce` change so repeat taps re-open without firing on unrelated state updates.
+- **Hooks dependency exemptions**: `KnowledgePanel.tsx` keeps a bare `// eslint-disable-next-line react-hooks/exhaustive-deps` so `openComponentId` navigation runs only when `openComponentId` or `openComponentNonce` change and repeat taps re-open without firing on unrelated state updates.
 
 ### 5. Domain honesty, halt, cost, teams/goals, and understanding contracts
 - **Halt precedence and monotonic store (`halt/model.ts`, `HaltBanner.tsx`)**: Unreadable halt state (`!readable`) fails closed across every screen; host halts override project halts; `workspaceHaltScope` includes cached repository IDs so offline views retain halt scope. `createHaltStore` uses monotonic tickets and equality checks to prevent stale polls from restoring released halts or causing redundant redraws; halts are informational only in mobile UI.
@@ -74,5 +74,5 @@ The Expo/React Native mobile client (`apps/mobile/`) manages encrypted remote ch
 
 ## Consequences
 
-- Every tracked source file in `apps/mobile/` now carries 0 prose comments under `scripts/check-comments.mjs` (retaining only the four bare `eslint-disable-next-line` directives — `useLive.ts` and `usePoll.ts` from ADR-0005, plus `DiagramView.tsx` and `KnowledgePanel.tsx` — and the line-1 `/// <reference types="node" />` in `app.config.ts`).
+- Every tracked source file in `apps/mobile/` now carries 0 prose comments under `scripts/check-comments.mjs` (retaining only the three bare `eslint-disable-next-line` directives in `useLive.ts`, `usePoll.ts` from ADR-0005, and `KnowledgePanel.tsx`, plus the line-1 `/// <reference types="node" />` in `app.config.ts`).
 - Mobile platform quirks, security boundaries, concurrency tickets, and honesty rules remain documented here rather than drifting out of date inline.

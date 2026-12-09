@@ -305,11 +305,19 @@ async function flushFilesystem(path: string) {
   }
   await execute("sync", [], { timeout: 600000 });
 }
+const UNSYNCABLE_ANCESTOR_ERRORS = new Set(["EACCES", "EPERM", "EINVAL", "EBADF"]);
 async function syncDirectory(path: string) { const handle = await open(path, constants.O_RDONLY | constants.O_DIRECTORY); try { await handle.sync(); } finally { await handle.close(); } }
 async function syncDirectoryChain(path: string) {
-  let current = resolve(path);
-  for (;;) {
-    await syncDirectory(current);
+  const start = resolve(path);
+  await syncDirectory(start);
+  let current = dirname(start);
+  while (current !== start) {
+    try {
+      await syncDirectory(current);
+    } catch (error) {
+      if (UNSYNCABLE_ANCESTOR_ERRORS.has((error as NodeJS.ErrnoException).code ?? "")) return;
+      throw error;
+    }
     const parent = dirname(current);
     if (parent === current) return;
     current = parent;

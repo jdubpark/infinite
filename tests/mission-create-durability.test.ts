@@ -1,0 +1,109 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire, syncBuiltinESMExports } from "node:module";
+import { join } from "node:path";
+import { missionHarness } from "./mission-harness.js";
+import type { MissionOrigin } from "../packages/host/src/mission-types.js";
+import { TeamError } from "../packages/host/src/teams.js";
+import { SealedDirectorySyncError } from "../packages/host/src/vault.js";
+
+test("mission create rolls back in-memory state and replay entries when save fails before rename", { timeout: 60000 }, async () => {
+  const h = missionHarness();
+  const { missions } = h.open();
+  const missionsDir = join(h.state, "missions");
+  const request = h.create("Verify create rollback when persistence fails");
+  const original = { ...request, groupId: "original-group" };
+  const origin: MissionOrigin = {
+    kind: "intake",
+    issueId: request.requestId,
+    identifier: "TEST-1",
+    url: "https://example.invalid/issues/TEST-1",
+    rule: "label intake",
+  };
+  let notifications = 0;
+  missions.onChange(() => { notifications += 1; });
+  try {
+    chmodSync(missionsDir, 0o000);
+    await assert.rejects(() => missions.create(request, original, origin));
+    assert.equal(missions.peek(request.requestId), undefined, "failed create on an inaccessible directory must not leave an in-memory mission");
+    assert.equal(missions.replayCreate(request), undefined, "failed create on an inaccessible directory must not register replay state");
+    assert.equal(missions.replayCreate(original), undefined);
+    assert.equal(notifications, 0);
+    chmodSync(missionsDir, 0o700);
+
+    rmSync(missionsDir, { recursive: true, force: true });
+    writeFileSync(missionsDir, "temporary filesystem blocker");
+
+    await assert.rejects(() => missions.create(request, original, origin));
+
+    assert.equal(missions.peek(request.requestId), undefined, "failed create must not leave an in-memory mission");
+    assert.deepEqual(missions.list().map(item => item.id), [], "failed create must not appear in mission listings");
+    assert.equal(missions.replayCreate(request), undefined, "failed create must not register request replay state");
+    assert.equal(missions.replayCreate(original), undefined, "failed create must not register original-input replay state");
+    assert.equal(notifications, 0, "failed create must not notify listeners");
+
+    rmSync(missionsDir, { force: true });
+    mkdirSync(missionsDir, { recursive: true, mode: 0o700 });
+
+    const created = await missions.create(request, original, origin);
+    assert.equal(created.id, request.requestId);
+    assert.equal(existsSync(join(missionsDir, `${request.requestId}.sealed`)), true, "retry after storage recovery must write the sealed mission");
+    assert.equal(missions.replayCreate(request)?.id, request.requestId);
+    assert.equal(missions.replayCreate(original)?.id, request.requestId);
+    assert.ok(notifications >= 1);
+
+    h.shut();
+    const reopened = h.open();
+    assert.equal(reopened.missions.peek(request.requestId)?.id, request.requestId);
+  } finally {
+    if (existsSync(missionsDir)) {
+      try { chmodSync(missionsDir, 0o700); } catch {}
+    }
+    rmSync(missionsDir, { recursive: true, force: true });
+    mkdirSync(missionsDir, { recursive: true, mode: 0o700 });
+    await h.close();
+  }
+});
+
+test("mission create retains published request identity if parent directory sync fails after rename", { timeout: 60000 }, async () => {
+  const h = missionHarness();
+  const { missions } = h.open();
+  const missionsDir = join(h.state, "missions");
+  const request = h.create("Original objective published before dir sync");
+  const fsModule = createRequire(import.meta.url)("node:fs") as typeof import("node:fs");
+  const originalOpenSync = fsModule.openSync;
+  let failDirSync = true;
+  fsModule.openSync = ((...args: Parameters<typeof fsModule.openSync>) => {
+    if (failDirSync && String(args[0]) === missionsDir && args[1] === "r") {
+      throw Object.assign(new Error("EIO: injected post-rename dir sync failure"), { code: "EIO" });
+    }
+    return originalOpenSync(...args);
+  }) as typeof fsModule.openSync;
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(
+      () => missions.create(request),
+      (error: unknown) => error instanceof SealedDirectorySyncError && (error as NodeJS.ErrnoException).code === "EIO",
+    );
+    assert.equal(existsSync(join(missionsDir, `${request.requestId}.sealed`)), true, "the renamed sealed mission exists on disk");
+    await assert.rejects(
+      () => missions.create(request),
+      (error: unknown) => error instanceof SealedDirectorySyncError && (error as NodeJS.ErrnoException).code === "EIO",
+      "matching retry must not acknowledge while directory sync still fails",
+    );
+    await assert.rejects(
+      () => missions.create({ ...request, objective: "Conflicting objective reusing the request ID" }),
+      (error: unknown) => error instanceof TeamError && error.status === 409 && error.code === "request-conflict",
+    );
+    failDirSync = false;
+    const recovered = await missions.create(request);
+    assert.equal(recovered.objective, request.objective);
+    assert.equal(missions.replayCreate(request)?.objective, request.objective);
+  } finally {
+    failDirSync = false;
+    fsModule.openSync = originalOpenSync;
+    syncBuiltinESMExports();
+    await h.close();
+  }
+});

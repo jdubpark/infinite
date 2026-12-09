@@ -13,6 +13,27 @@ const oldestIssueFirst = (a: IntakeRecord, b: IntakeRecord) =>
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 const intakeStates = new Set<string>(["queued", "started", "finished", "skipped"]);
+const MAX_INBOUND = 200;
+const MAX_HANDLED_INBOUND_IDS = 2000;
+const validIdRing = (value: unknown): value is string[] | undefined =>
+  value === undefined
+  || (Array.isArray(value) && value.length <= MAX_HANDLED_INBOUND_IDS && value.every(item => typeof item === "string" && item.length > 0));
+
+export function isDuplicateInbound(record: IntakeRecord, eventId: string, ts?: string): boolean {
+  if (record.inbound.some(item => item.eventId === eventId || (ts !== undefined && item.ts === ts))) return true;
+  if (record.handledInboundIds?.includes(eventId)) return true;
+  return ts !== undefined && Boolean(record.handledInboundTs?.includes(ts));
+}
+
+export function isDuplicateInteraction(record: IntakeRecord, interactionId: string, eventId: string): boolean {
+  return record.inbound.some(item => item.interactionId === interactionId || item.eventId === eventId)
+    || Boolean(record.handledInboundIds?.includes(eventId));
+}
+
+export function rememberHandledInbound(record: IntakeRecord, eventId: string, ts?: string): void {
+  if (eventId) record.handledInboundIds = [...(record.handledInboundIds ?? []), eventId];
+  if (ts) record.handledInboundTs = [...(record.handledInboundTs ?? []), ts];
+}
 
 function parseIntakeRecord(expectedIssueId: string) {
   return (raw: unknown): IntakeRecord => {
@@ -33,6 +54,8 @@ function parseIntakeRecord(expectedIssueId: string) {
       || !Array.isArray(raw.messages)
       || !Array.isArray(raw.questions)
       || !Array.isArray(raw.inbound)
+      || !validIdRing(raw.handledInboundIds)
+      || !validIdRing(raw.handledInboundTs)
       || (raw.slackAudienceId !== undefined && typeof raw.slackAudienceId !== "string")
     ) {
       throw new Error("Invalid intake record");
@@ -158,19 +181,46 @@ export class IntakeStore {
     }
   }
 
+  private appendRing(existing: string[] | undefined, added: string[]): string[] | undefined {
+    if (!existing?.length && !added.length) return undefined;
+    const combined = [...(existing ?? []), ...added].filter(id => id.length > 0);
+    const unique: string[] = [];
+    const seen = new Set<string>();
+    for (let index = combined.length - 1; index >= 0; index -= 1) {
+      const id = combined[index]!;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      unique.push(id);
+      if (unique.length === MAX_HANDLED_INBOUND_IDS) break;
+    }
+    unique.reverse();
+    return unique.length ? unique : undefined;
+  }
+
   private trim(record: IntakeRecord) {
-    let inboundExcess = record.inbound.length - 200;
+    const evictedIds: string[] = [];
+    const evictedTs: string[] = [];
+    let inboundExcess = record.inbound.length - MAX_INBOUND;
     if (inboundExcess > 0) record.inbound = record.inbound.filter(entry => {
       if (inboundExcess === 0 || !entry.handledAt) return true;
       inboundExcess -= 1;
+      evictedIds.push(entry.eventId);
+      if (!entry.interactionId && entry.ts) evictedTs.push(entry.ts);
       return false;
     });
+    const handledInboundIds = this.appendRing(record.handledInboundIds, evictedIds);
+    if (handledInboundIds) record.handledInboundIds = handledInboundIds;
+    else delete record.handledInboundIds;
     let excess = record.messages.length - 400;
-    if (excess <= 0) return;
-    record.messages = record.messages.filter(message => {
+    if (excess > 0) record.messages = record.messages.filter(message => {
       if (excess === 0 || !message.key.startsWith("reply:") || message.status === "pending") return true;
       excess -= 1;
+      const statusMatch = /^reply:thread-status:([^#]+)/.exec(message.key);
+      if (statusMatch?.[1]) evictedTs.push(statusMatch[1]);
       return false;
     });
+    const handledInboundTs = this.appendRing(record.handledInboundTs, evictedTs);
+    if (handledInboundTs) record.handledInboundTs = handledInboundTs;
+    else delete record.handledInboundTs;
   }
 }

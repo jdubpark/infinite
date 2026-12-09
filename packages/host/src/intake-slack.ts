@@ -1,6 +1,6 @@
 import { deterministicUuid, type IntakeConfig, type IntakeInbound, type IntakeMessage, type IntakeMessageKind, type IntakeRecord, type IntakeThread, type SlackThreadMessage } from "./intake-types.js";
 import { KeyedQueue } from "./keyed-queue.js";
-import type { IntakeStore } from "./intake-store.js";
+import { isDuplicateInbound, isDuplicateInteraction, rememberHandledInbound, type IntakeStore } from "./intake-store.js";
 import type { Mission, MissionDecision } from "./mission-types.js";
 import type { MissionService } from "./missions.js";
 import type { Config } from "./types.js";
@@ -587,7 +587,7 @@ export class IntakeSlackSurface {
     if (channelMessage && (!text || addressedToSomeoneElse(text))) { this.droppedCount += 1; return; }
     const eventId = envelope.eventId ?? envelope.envelopeId;
     if (mapped && inThread && text.toLowerCase() === "status") {
-      await this.postThreadStatus(this.store.boundTo(thread).filter(record => this.recordAudienceAllowed(record)), ts, owner, thread);
+      await this.postThreadStatus(this.store.boundTo(thread).filter(record => this.recordAudienceAllowed(record)), ts, eventId, owner, thread);
       return;
     }
     if (!owner) {
@@ -607,7 +607,7 @@ export class IntakeSlackSurface {
     const bound = this.store.boundTo(thread).filter(record => this.recordAudienceAllowed(record));
     if (bound.some(record => record.direct && (record.direct.eventId === eventId || record.direct.ts === ts))) return;
     if (bound.length === 0) {
-      if (mention && slack.bindByMention && await this.bind(thread, text)) return;
+      if (mention && slack.bindByMention && await this.bind(thread, text, eventId, ts)) return;
       if (mapped && isChannelControl(text)) return;
       const explicit = explicitRoute(text);
       const channelRequest = explicit ? Boolean(explicit.text) && (explicit.route === "work" || slack.answerQuestions)
@@ -617,7 +617,7 @@ export class IntakeSlackSurface {
       } else { this.droppedCount += 1; }
       return;
     }
-    const duplicate = (record: IntakeRecord) => record.inbound.some(item => item.eventId === eventId || item.ts === ts);
+    const duplicate = (record: IntakeRecord) => isDuplicateInbound(record, eventId, ts);
     const holders = bound.filter(duplicate);
     if (holders.length) {
       for (const record of holders) if (record.inbound.some(item => !item.handledAt)) void this.drain(record.issueId);
@@ -630,7 +630,9 @@ export class IntakeSlackSurface {
     const target = this.target(bound, text);
     if (channelMessage && !afterThreadBinding(target.record, ts)) return;
     if (!await this.organizationChannelAllowed(event.channel)) { this.droppedCount += 1; return; }
+    let acceptedEntry = false;
     this.store.update(target.record.issueId, draft => {
+      if (isDuplicateInbound(draft, eventId, ts)) return;
       const accepted: IntakeInbound = { eventId, ts, text: target.text, receivedAt: now(), ...(channelMessage ? { entrypoint: "channel-message" } : {}) };
       if (target.reply) {
         accepted.handledAt = now();
@@ -638,22 +640,27 @@ export class IntakeSlackSurface {
         addParts(this.config, draft, `reply:${eventId}`, "reply", target.reply, now());
       }
       draft.inbound.push(accepted);
+      acceptedEntry = true;
     });
-    void this.drain(target.record.issueId);
+    if (acceptedEntry) void this.drain(target.record.issueId);
   }
 
-  private async postThreadStatus(bound: IntakeRecord[], ts: string, owner: boolean, thread: IntakeThread): Promise<void> {
+  private async postThreadStatus(bound: IntakeRecord[], ts: string, eventId: string, owner: boolean, thread: IntakeThread): Promise<void> {
     bound = bound.filter(record => this.recordAudienceAllowed(record));
     if (!bound.length) return;
     if (!await this.organizationChannelAllowed(thread.channelId)) return;
     const key = `reply:thread-status:${ts}`;
-    if (bound.some(record => record.messages.some(message => message.key === key || message.key.startsWith(`${key}#`)))) return;
+    if (bound.some(record => isDuplicateInbound(record, eventId, ts) || record.messages.some(message => message.key === key || message.key.startsWith(`${key}#`)))) return;
     const visible = bound.filter(record => afterThreadBinding(record, ts));
     if (!visible.length) return;
     const active = visible.filter(record => record.state !== "finished");
     const records = active.length ? active : visible.slice(-1);
     const text = records.map(record => formatThreadStatus(record, record.missionId ? this.missions.peek(record.missionId) : undefined, owner)).join("\n\n");
-    this.store.update(records.at(-1)!.issueId, draft => addParts(this.config, draft, key, "reply", text, now()));
+    this.store.update(records.at(-1)!.issueId, draft => {
+      if (isDuplicateInbound(draft, eventId, ts)) return;
+      rememberHandledInbound(draft, eventId, ts);
+      addParts(this.config, draft, key, "reply", text, now());
+    });
   }
 
   private async receiveInteraction(envelope: SlackEnvelope): Promise<void> {
@@ -694,6 +701,7 @@ export class IntakeSlackSurface {
     const entryId = `interactive:${identity}`;
     const duplicate = persisted.inbound.find(item => item.interactionId === identity || item.eventId === entryId);
     if (duplicate) { if (!duplicate.handledAt) void this.drain(issueId); return; }
+    if (isDuplicateInteraction(persisted, identity, entryId)) return;
     const mission = persisted.missionId ? this.missions.peek(persisted.missionId) : undefined;
     const decision = mission?.decisions.find(item => item.id === decisionId);
     const question = persisted.questions.find(item => item.decisionId === decisionId);
@@ -726,7 +734,7 @@ export class IntakeSlackSurface {
     const text = reply ?? `Q${question.n} ${answerText}`;
     if (!await this.organizationChannelAllowed(interaction.channelId)) { this.droppedCount += 1; return; }
     this.store.update(issueId, draft => {
-      if (draft.inbound.some(item => item.interactionId === identity)) return;
+      if (isDuplicateInteraction(draft, identity, entryId)) return;
       const entry: IntakeInbound = { eventId: entryId, interactionId: identity, ts: interaction.messageTs, text, receivedAt: now(),
         ...(answerText !== undefined ? { call: { action: "answer", decisionId, text: answerText, revision: mission.revision } } : {}) };
       if (reply) { entry.handledAt = now(); entry.outcome = "alternative-requested"; addParts(this.config, draft, `reply:${entryId}`, "reply", reply, now()); }
@@ -782,13 +790,18 @@ export class IntakeSlackSurface {
     return text.replace(new RegExp(`<@${escapeRegExp(botUserId)}(?:\\|[^>]*)?>`, "g"), "").trim();
   }
 
-  private async bind(thread: IntakeThread, text: string): Promise<boolean> {
+  private async bind(thread: IntakeThread, text: string, eventId: string, ts: string): Promise<boolean> {
     if (!await this.organizationChannelAllowed(thread.channelId)) return false;
     const matches = this.store.list().filter(record =>
       this.recordAudienceAllowed(record) && !record.thread && (record.state === "started" || record.state === "queued")
       && mentionsIdentifier(text, record.identifier));
     if (matches.length !== 1) return false;
-    this.store.update(matches[0].issueId, draft => { if (draft.state !== "skipped") draft.thread = thread; });
+    this.store.update(matches[0].issueId, draft => {
+      if (draft.state !== "skipped") {
+        draft.thread = thread;
+        rememberHandledInbound(draft, eventId, ts);
+      }
+    });
     return true;
   }
 

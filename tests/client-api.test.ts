@@ -247,3 +247,62 @@ test("unknown API routes return structured route-not-found 404s distinct from do
     await host.stop();
   }
 });
+
+test("ClientApi includes sync-failed category and detail and sync-in-progress retry seconds in HttpError", async () => {
+  await withServer((req, res) => {
+    if (req.url === "/api/sync-failed") {
+      res.writeHead(409, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        code: "sync-failed",
+        category: "permission",
+        error: "The host account cannot read\x1b[31m part of the cloud project.",
+        message: "The host account cannot read\x1b[31m part of the cloud project.",
+      }));
+      return;
+    }
+    if (req.url === "/api/sync-in-progress-message") {
+      res.writeHead(409, { "Content-Type": "application/json", "Retry-After": "142" });
+      res.end(JSON.stringify({
+        code: "sync-in-progress",
+        error: "Another workspace publisher is uploading this project. Retry in about 142 seconds.",
+        retryAfterSeconds: 142,
+      }));
+      return;
+    }
+    if (req.url === "/api/sync-in-progress-header") {
+      res.writeHead(409, { "Content-Type": "application/json", "Retry-After": "37" });
+      res.end(JSON.stringify({ code: "sync-in-progress" }));
+      return;
+    }
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ code: "route-not-found" }));
+  }, async origin => {
+    const api = createClientApi({ origin, token: "fixture-token" });
+    await assert.rejects(
+      api.json("/sync-failed", {}),
+      (error: unknown) => error instanceof HttpError
+        && error.status === 409
+        && error.code === "sync-failed"
+        && error.category === "permission"
+        && /sync-failed: permission/.test(error.message)
+        && /The host account cannot read/.test(error.message)
+        && !/\x1b/.test(error.message),
+    );
+    await assert.rejects(
+      api.json("/sync-in-progress-message", {}),
+      (error: unknown) => error instanceof HttpError
+        && error.status === 409
+        && error.code === "sync-in-progress"
+        && error.retryAfterSeconds === 142
+        && /142 seconds/.test(error.message),
+    );
+    await assert.rejects(
+      api.json("/sync-in-progress-header", {}),
+      (error: unknown) => error instanceof HttpError
+        && error.status === 409
+        && error.code === "sync-in-progress"
+        && error.retryAfterSeconds === 37
+        && /37 seconds/.test(error.message),
+    );
+  });
+});

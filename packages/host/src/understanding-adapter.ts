@@ -202,7 +202,7 @@ export function createUnderstandingAdapter(config: Config): UnderstandingAdapter
       sources.forEach((source, index) => {
         const citations = source.citations.filter(citation => relativePath(citation.source) && Boolean(context.files[citation.source]) && citation.line <= context.files[citation.source]!.lines);
         droppedDiagramCitations += source.citations.length - citations.length;
-        const base = { id: `narrative:${index}`, title: source.title, kind: source.kind, basis: "model" as const, citations };
+        const base = { id: `narrative:${index}`, title: source.title, kind: source.kind, basis: "model" as const, source: "mermaid" as const, citations };
         const result = parseMermaid(source.mermaid);
         if (result.ok && result.diagram.nodes.length <= 48 && result.diagram.edges.length <= 120) {
           diagrams.push({ ...base, direction: result.diagram.direction, nodes: result.diagram.nodes, edges: result.diagram.edges, groups: result.diagram.groups, ...(result.diagram.sequence ? { sequence: result.diagram.sequence } : {}), coverage: result.coverage });
@@ -243,10 +243,20 @@ export function createUnderstandingAdapter(config: Config): UnderstandingAdapter
       const raw = await run(briefConfig.command, args, { ...options, cwd: input.root, timeoutMs: options.timeoutMs, maxBytes: Math.min(options.maxBytes, MAX_STDOUT) });
       const parsed = validateBrief(JSON.parse(raw), input.root, input.context);
       const { diagrams = [], ...brief } = parsed.brief;
+      let droppedDiagramCitations = 0;
+      const retainedDiagrams = diagrams.map(({ title, kind, mermaid, citations }) => {
+        const supported = citations.filter(citation => relativePath(citation.source) && Boolean(input.context.files[citation.source]) && citation.line <= input.context.files[citation.source]!.lines);
+        droppedDiagramCitations += citations.length - supported.length;
+        return { title, kind, mermaid, ...(supported.length ? { citations: supported } : {}) };
+      });
+      const coverage = [
+        ...parsed.coverage,
+        ...(droppedDiagramCitations ? [`Omitted ${droppedDiagramCitations} diagram citation${droppedDiagramCitations === 1 ? "" : "s"} without a matching in-bounds source reference.`] : []),
+      ].slice(-100);
       const output: RepositoryBriefOutput = {
         head: parsed.head, base: parsed.base, generatedAt: parsed.generatedAt, brief: brief satisfies UnderstandingBrief,
-        diagrams: diagrams.map(({ title, kind, mermaid }) => ({ title, kind, mermaid })),
-        evidence: parsed.evidence.map(({ source, line, text }) => ({ source, line, text })), coverage: parsed.coverage,
+        diagrams: retainedDiagrams,
+        evidence: parsed.evidence.map(({ source, line, text }) => ({ source, line, text })), coverage,
       };
       return output;
     } } : {}),

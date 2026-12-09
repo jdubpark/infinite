@@ -1,10 +1,10 @@
 import { useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { api, type Connection } from "../../api/client";
-import type { DiagramGraph, KnowledgeRepositoryBrief, UnderstandingArtifact, UnderstandingCitation, UnderstandingPlan, UnderstandingRepository, WorkspaceUnderstanding } from "@infinite/remote";
+import type { Diagram, KnowledgeRepositoryBrief, UnderstandingArtifact, UnderstandingCitation, UnderstandingPlan, UnderstandingRepository, WorkspaceUnderstanding } from "@infinite/remote";
 import { theme } from "../../theme";
 import { Disclosure } from "../teams/parts";
-import { DiagramView } from "./DiagramView";
+import { DiagramView } from "./diagram/DiagramView";
 
 type Page<T> = { items: T[]; next: string | null };
 const MAX_PLANNED_PAGES = 20;
@@ -29,7 +29,7 @@ export function SystemOverview({ connection, workspaceId, data, offline, onOpenC
 }
 
 function RepositorySections({ connection, workspaceId, repo, brief, componentMap, componentTotal, showName, offline, onOpenComponent }: {
-  connection: Connection; workspaceId: string; repo: UnderstandingRepository; brief: KnowledgeRepositoryBrief | undefined; componentMap: DiagramGraph | undefined;
+  connection: Connection; workspaceId: string; repo: UnderstandingRepository; brief: KnowledgeRepositoryBrief | undefined; componentMap: Diagram | undefined;
   componentTotal: number; showName: boolean; offline: boolean; onOpenComponent: (componentId: string) => void;
 }) {
   const base = `/project-groups/${encodeURIComponent(workspaceId)}/understanding`;
@@ -51,13 +51,13 @@ function RepositorySections({ connection, workspaceId, repo, brief, componentMap
     {brief?.state === "stale" ? <Text style={s.note}>Explanation is from an earlier commit; a refresh will update it.</Text> : null}
 
     <Section title="Architecture" evidence={briefEvidence ?? NOT_OBSERVED}>
-      {systemMap ? <DiagramView graph={systemMap} onOpenComponent={onOpenComponent} /> : null}
+      {systemMap ? <DiagramView diagram={systemMap} onOpenComponent={onOpenComponent} nodeTapAction="open-component" /> : null}
       {brief?.brief.architecture.map((claim, index) => <Claim key={`architecture-${index}`} text={claim.text} citations={claim.citations} />)}
       {!systemMap && !brief?.brief.architecture.length ? <Text style={s.note}>The map appears after the first successful brief.</Text> : null}
     </Section>
 
     {showComponentMap && componentMap ? <Section title="Components" evidence={briefEvidence ?? NOT_OBSERVED}>
-      <DiagramView graph={componentMap} onOpenComponent={onOpenComponent} />
+      <DiagramView diagram={componentMap} onOpenComponent={onOpenComponent} nodeTapAction="open-component" />
     </Section> : null}
 
     <Changes base={base} connection={connection} repo={repo} brief={brief} artifacts={artifacts} offline={offline} evidence={briefEvidence ?? (fallback ? evidenceLabel(fallback.head, fallback.generatedAt) : NOT_OBSERVED)} />

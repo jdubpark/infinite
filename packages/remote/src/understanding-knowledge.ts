@@ -1,4 +1,4 @@
-import type { DiagramGraph } from "./understanding-diagrams.js";
+import type { Diagram } from "./understanding-diagrams.js";
 import type { UnderstandingBrief, UnderstandingWork } from "./understanding.js";
 
 export interface KnowledgeSource {
@@ -80,13 +80,13 @@ export interface KnowledgeMaintenance {
 }
 export interface KnowledgeRepositoryBrief {
   repositoryId: string; head: string | null; base: string | null; generatedAt: string; observedAt: string;
-  state: "ready" | "stale"; brief: UnderstandingBrief; diagrams: DiagramGraph[];
+  state: "ready" | "stale"; brief: UnderstandingBrief; diagrams: Diagram[];
   evidence: { source: string; line: number; text: string }[]; coverage: string[];
 }
 export interface WorkspaceKnowledge {
   schemaVersion: 1; catalog: KnowledgeCatalog; components: KnowledgeComponent[];
   relationships: KnowledgeRelationship[]; delivery: KnowledgeDelivery[]; maintenance: KnowledgeMaintenance; coverage: string[];
-  briefs?: KnowledgeRepositoryBrief[]; diagrams?: DiagramGraph[];
+  briefs?: KnowledgeRepositoryBrief[]; diagrams?: Diagram[];
 }
 
 export interface KnowledgeMutation { requestId: string; revision: number }

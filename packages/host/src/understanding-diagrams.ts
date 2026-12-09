@@ -1,199 +1,247 @@
 import { z } from "zod";
-import type { DiagramEdge, DiagramGraph, DiagramGroup, DiagramNode, KnowledgeComponent, KnowledgeRelationship } from "@infinite/remote";
+import { parseMermaid, type Diagram, type DiagramEdge, type DiagramGroup, type DiagramNode, type KnowledgeComponent, type KnowledgeRelationship, type UnderstandingCitation } from "@infinite/remote";
 
-export type ParsedFlowchart = {
-  direction: "LR" | "TB";
-  nodes: { id: string; label: string; group: string | null }[];
-  groups: { id: string; label: string }[];
-  edges: { from: string; to: string; label: string | null }[];
-};
-
-const MAX_NODES = 200;
-const MAX_GROUPS = 50;
-const MAX_EDGES = 400;
+const SYSTEM_MAX_NODES = 200;
+const SYSTEM_MAX_GROUPS = 50;
+const SYSTEM_MAX_EDGES = 400;
 const MAX_LABEL = 200;
 const MAX_SOURCE = 3000;
-const MAX_ERROR_LINE = 120;
+const MAX_PARSE_ERROR = 500;
 const SCHEMA_MAX_NODES = 2000;
 const SCHEMA_MAX_GROUPS = 200;
 const SCHEMA_MAX_EDGES = 4000;
-const ID = /^[A-Za-z0-9_.-]+$/;
-const NODE_ID = /^[A-Za-z0-9_.-]+/;
-const SHAPES: [string, string][] = [["((", "))"], ["[[", "]]"], ["[", "]"], ["(", ")"], ["{", "}"], [">", "]"]];
-const LABELED_ARROW = /^(?:--\s+(.+?)\s+-->|-\.\s+(.+?)\s+\.->)/;
-const PLAIN_ARROW = /^(?:-->|---|-\.->|==>)/;
-const PIPE_LABEL = /^\|([^|]*)\|/;
-const HEADER = /^(?:flowchart|graph)\s+(LR|RL|TB|TD)$/;
-const IGNORED = /^(?:classDef|class|style|linkStyle|click)(?:\s|$)/;
-const DIAGRAM_KEYWORDS = new Set(["flowchart", "graph", "sequenceDiagram", "classDiagram", "stateDiagram", "stateDiagram-v2", "erDiagram", "journey", "gantt", "pie", "gitGraph", "mindmap", "timeline", "quadrantChart", "requirementDiagram"]);
-const ENTITIES: Record<string, string> = { "&quot;": "\"", "#quot;": "\"", "&amp;": "&", "&lt;": "<", "&gt;": ">" };
 
-type Statement = { refs: { id: string; label: string | null }[]; arrows: (string | null)[] };
-
-function decodeLabel(raw: string): string {
-  let text = raw.trim();
-  if (text.length >= 2 && text.startsWith("\"") && text.endsWith("\"")) text = text.slice(1, -1).trim();
-  return text.replace(/&quot;|#quot;|&amp;|&lt;|&gt;/g, entity => ENTITIES[entity] ?? entity);
+export interface DiagramSchemaLimits {
+  maxNodes: number;
+  maxGroups: number;
+  maxEdges: number;
+  maxId?: number;
+  maxLabel?: number;
+  maxSource?: number;
+  maxParseError?: number;
+  maxCitations?: number;
+  maxCoverage?: number;
+  maxCoverageLine?: number;
+  allowEmptyNodeLabel?: boolean;
 }
 
-function parseStatement(line: string): Statement | null {
-  let pos = 0;
-  const refs: Statement["refs"] = [];
-  const arrows: Statement["arrows"] = [];
-  const skip = () => { while (pos < line.length && /\s/.test(line.charAt(pos))) pos += 1; };
-  const ref = (): boolean => {
-    const match = NODE_ID.exec(line.slice(pos));
-    const id = match?.[0].replace(/[-.]+$/, "") ?? "";
-    if (!id) return false;
-    pos += id.length;
-    let label: string | null = null;
-    for (const [open, close] of SHAPES) {
-      if (!line.startsWith(open, pos)) continue;
-      const start = pos + open.length;
-      let closeAt: number;
-      let raw: string;
-      if (line.charAt(start) === "\"") {
-        const endQuote = line.indexOf("\"", start + 1);
-        if (endQuote < 0) return false;
-        closeAt = endQuote + 1;
-        raw = line.slice(start, closeAt);
-      } else {
-        closeAt = line.indexOf(close, start);
-        if (closeAt < 0) return false;
-        raw = line.slice(start, closeAt);
-      }
-      if (!line.startsWith(close, closeAt)) return false;
-      label = decodeLabel(raw);
-      if (!label || label.length > MAX_LABEL) return false;
-      pos = closeAt + close.length;
-      break;
-    }
-    refs.push({ id, label });
-    return true;
-  };
-
-  if (!ref()) return null;
-  skip();
-  if (pos === line.length && refs.length === 1 && DIAGRAM_KEYWORDS.has(refs[0].id) && refs[0].label === null) return null;
-  while (pos < line.length) {
-    const rest = line.slice(pos);
-    const labeled = LABELED_ARROW.exec(rest);
-    const arrow = labeled ?? PLAIN_ARROW.exec(rest);
-    if (!arrow) return null;
-    pos += arrow[0].length;
-    const inline = labeled ? (labeled[1] ?? labeled[2]) : undefined;
-    skip();
-    const pipe = PIPE_LABEL.exec(line.slice(pos));
-    if (pipe) {
-      if (inline !== undefined) return null;
-      pos += pipe[0].length;
-      skip();
-    }
-    const text = pipe?.[1] ?? inline ?? "";
-    const label = decodeLabel(text);
-    if (label.length > MAX_LABEL) return null;
-    arrows.push(label || null);
-    if (!ref()) return null;
-    skip();
-  }
-  return { refs, arrows };
+export interface StoredDiagramNode {
+  id: string;
+  label: string;
+  shape?: DiagramNode["shape"];
+  change?: DiagramNode["change"];
+  componentId?: string | null;
+  group?: string | null;
 }
 
-function unsupported(index: number, line: string): { ok: false; error: string } {
-  return { ok: false, error: `line ${index + 1}: ${line.slice(0, MAX_ERROR_LINE)}` };
+export interface StoredDiagramEdge {
+  from: string;
+  to: string;
+  label?: string | null;
+  style?: DiagramEdge["style"];
+  kind?: DiagramEdge["kind"];
 }
 
-function parseSubgraph(rest: string): DiagramGroup | null {
-  const text = rest.trim();
-  const bracket = /^([A-Za-z0-9_.-]+)\s*\[(.*)\]$/.exec(text);
-  if (bracket?.[1] && bracket[2] !== undefined) {
-    const label = decodeLabel(bracket[2]);
-    return ID.test(bracket[1]) && label && label.length <= MAX_LABEL ? { id: bracket[1], label } : null;
-  }
-  if (text.startsWith("\"")) {
-    const label = decodeLabel(text);
-    const id = label.replace(/[^A-Za-z0-9_.-]+/g, "-").replace(/^-+|-+$/g, "");
-    return id && label.length <= MAX_LABEL ? { id, label } : null;
-  }
-  return ID.test(text) ? { id: text, label: text } : null;
+export interface StoredDiagram {
+  id: string;
+  title: string;
+  kind: Diagram["kind"];
+  basis?: Diagram["basis"];
+  direction: Diagram["direction"];
+  nodes: StoredDiagramNode[];
+  groups: DiagramGroup[];
+  edges: StoredDiagramEdge[];
+  sequence?: Diagram["sequence"];
+  source?: Diagram["source"];
+  sourceText?: string | null;
+  parseError?: string | null;
+  citations?: UnderstandingCitation[];
+  coverage?: string[];
+  repositoryId?: string;
+  head?: string | null;
+  observedAt?: string;
 }
 
-export function parseMermaidFlowchart(text: string): { ok: true; graph: ParsedFlowchart } | { ok: false; error: string } {
-  if (text.length > MAX_SOURCE) return { ok: false, error: `diagram source exceeds ${MAX_SOURCE} characters` };
-  const lines = text.split(/\r?\n/);
-  const nodes = new Map<string, { id: string; label: string; group: string | null; explicit: boolean }>();
-  const groups: DiagramGroup[] = [];
-  const edges: ParsedFlowchart["edges"] = [];
-  let direction: "LR" | "TB" | null = null;
-  let current: string | null = null;
+const text = (max: number) => z.string().min(1).max(max);
+const citationSchema = z.object({ source: z.string().min(1).max(1024), line: z.number().int().positive() }).strict();
 
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = (lines[index] ?? "").trim();
-    if (!line || line.startsWith("%%")) continue;
-    if (direction === null) {
-      const header = HEADER.exec(line);
-      if (!header?.[1]) return unsupported(index, line);
-      direction = header[1] === "LR" || header[1] === "RL" ? "LR" : "TB";
-      continue;
-    }
-    if (IGNORED.test(line)) continue;
-    const sub = /^subgraph(?:\s+(.*))?$/.exec(line);
-    if (sub) {
-      const group: DiagramGroup | null = current === null ? parseSubgraph(sub[1] ?? "") : null;
-      if (!group || groups.some(g => g.id === group.id)) return unsupported(index, line);
-      if (groups.length >= MAX_GROUPS) return { ok: false, error: `more than ${MAX_GROUPS} groups` };
-      groups.push(group);
-      current = group.id;
-      continue;
-    }
-    if (line === "end") {
-      if (current === null) return unsupported(index, line);
-      current = null;
-      continue;
-    }
-    const statement = parseStatement(line);
-    if (!statement) return unsupported(index, line);
-    for (const ref of statement.refs) {
-      const existing = nodes.get(ref.id);
-      if (!existing) {
-        if (nodes.size >= MAX_NODES) return { ok: false, error: `more than ${MAX_NODES} nodes` };
-        nodes.set(ref.id, { id: ref.id, label: ref.label ?? ref.id, group: current, explicit: ref.label !== null });
-      } else if (ref.label !== null && !existing.explicit) {
-        existing.label = ref.label;
-        existing.explicit = true;
-      }
-    }
-    for (const [i, label] of statement.arrows.entries()) {
-      if (edges.length >= MAX_EDGES) return { ok: false, error: `more than ${MAX_EDGES} edges` };
-      const from = statement.refs[i]?.id;
-      const to = statement.refs[i + 1]?.id;
-      if (from && to) edges.push({ from, to, label });
-    }
-  }
-  if (direction === null) return { ok: false, error: "missing flowchart header" };
-  if (current !== null) return { ok: false, error: "subgraph is not closed with end" };
+function defaultBasisFor(diagram: Pick<StoredDiagram, "source" | "kind">): Diagram["basis"] {
+  return diagram.source === "components" || diagram.kind === "components" || diagram.kind === "change-map" ? "source" : "model";
+}
+
+export function hydrateDiagram(stored: StoredDiagram): Diagram {
   return {
-    ok: true,
-    graph: {
-      direction,
-      nodes: [...nodes.values()].map(({ id, label, group }) => ({ id, label, group })),
-      groups,
-      edges,
-    },
+    ...stored,
+    basis: stored.basis ?? defaultBasisFor(stored),
+    nodes: stored.nodes.map(node => ({ ...node, shape: node.shape ?? "box" })),
+    edges: stored.edges.map(edge => ({ ...edge, style: edge.style ?? "solid" })),
+    citations: stored.citations ?? [],
+    coverage: stored.coverage ?? [],
   };
 }
+
+export function compactDiagram(diagram: Diagram): StoredDiagram {
+  const defaultBasis = defaultBasisFor(diagram);
+  const nodes: StoredDiagramNode[] = diagram.nodes.map(node => {
+    const { shape, ...rest } = node;
+    return shape === "box" ? rest : node;
+  });
+  const edges: StoredDiagramEdge[] = diagram.edges.map(edge => {
+    const { style, ...rest } = edge;
+    return style === "solid" ? rest : edge;
+  });
+  const { basis, citations, coverage, ...rest } = diagram;
+  return {
+    ...rest,
+    ...(basis !== defaultBasis ? { basis } : {}),
+    nodes,
+    edges,
+    ...(citations.length ? { citations } : {}),
+    ...(coverage.length ? { coverage } : {}),
+  };
+}
+
+export function createStoredDiagramSchema(limits: DiagramSchemaLimits): z.ZodType<StoredDiagram> {
+  const maxId = limits.maxId ?? 200;
+  const maxLabel = limits.maxLabel ?? MAX_LABEL;
+  const maxSource = limits.maxSource ?? MAX_SOURCE;
+  const maxParseError = limits.maxParseError ?? MAX_PARSE_ERROR;
+  const maxCitations = limits.maxCitations ?? 24;
+  const maxCoverage = limits.maxCoverage ?? 100;
+  const maxCoverageLine = limits.maxCoverageLine ?? 500;
+
+  const nodeSchema = z.object({
+    id: text(maxId),
+    label: limits.allowEmptyNodeLabel ? z.string().max(maxLabel) : text(maxLabel),
+    shape: z.enum(["box", "round", "diamond", "cylinder", "pill"]).optional(),
+    change: z.enum(["added", "modified", "removed"]).optional(),
+    componentId: text(200).nullable().optional(),
+    group: text(200).nullable().optional(),
+  }).strict();
+
+  const groupSchema = z.object({
+    id: text(maxId),
+    label: z.string().max(maxLabel),
+  }).strict();
+
+  const edgeSchema = z.object({
+    from: text(maxId),
+    to: text(maxId),
+    label: z.string().max(maxLabel).nullable().optional(),
+    style: z.enum(["solid", "dashed", "thick"]).optional(),
+    kind: z.enum(["imports", "calls", "publishes", "consumes", "stores", "implements"]).optional(),
+  }).strict();
+
+  const sequenceSchema = z.object({
+    participants: z.array(z.object({ id: text(maxId), label: z.string().max(maxLabel) }).strict()).max(limits.maxNodes),
+    messages: z.array(z.object({ from: text(maxId), to: text(maxId), text: z.string().max(300), style: z.enum(["solid", "dashed"]) }).strict()).max(limits.maxEdges),
+  }).strict();
+
+  return z.object({
+    id: text(maxId),
+    title: text(120),
+    kind: z.enum(["change-map", "system", "change", "sequence", "components"]),
+    basis: z.enum(["source", "agent", "owner", "model", "host"]).optional(),
+    direction: z.enum(["LR", "TD", "TB"]),
+    nodes: z.array(nodeSchema).max(limits.maxNodes),
+    groups: z.array(groupSchema).max(limits.maxGroups),
+    edges: z.array(edgeSchema).max(limits.maxEdges),
+    sequence: sequenceSchema.optional(),
+    source: z.enum(["mermaid", "components"]).optional(),
+    sourceText: z.string().max(maxSource).nullable().optional(),
+    parseError: z.string().max(maxParseError).nullable().optional(),
+    citations: z.array(citationSchema).max(maxCitations).optional(),
+    coverage: z.array(z.string().max(maxCoverageLine)).max(maxCoverage).optional(),
+    repositoryId: text(200).optional(),
+    head: z.string().max(80).nullable().optional(),
+    observedAt: z.string().max(64).optional(),
+  }).strict() as z.ZodType<StoredDiagram>;
+}
+
+export function createDiagramSchema(limits: DiagramSchemaLimits): z.ZodType<Diagram> {
+  return createStoredDiagramSchema(limits).transform(hydrateDiagram) as z.ZodType<Diagram>;
+}
+
+export const storedDiagramSchema: z.ZodType<StoredDiagram> = createStoredDiagramSchema({
+  maxNodes: SCHEMA_MAX_NODES,
+  maxGroups: SCHEMA_MAX_GROUPS,
+  maxEdges: SCHEMA_MAX_EDGES,
+  maxId: 200,
+});
+
+export const diagramGraphSchema: z.ZodType<Diagram> = storedDiagramSchema.transform(hydrateDiagram) as z.ZodType<Diagram>;
 
 export function diagramFromMermaid(input: {
-  id: string; title: string; kind: "system" | "change"; mermaid: string; repositoryId: string; head: string | null; observedAt: string;
-}): DiagramGraph {
+  id: string;
+  title: string;
+  kind: "system" | "change" | "sequence";
+  mermaid: string;
+  repositoryId: string;
+  head: string | null;
+  observedAt: string;
+  citations?: UnderstandingCitation[];
+}): Diagram {
   const base = {
-    id: input.id, title: input.title, kind: input.kind, source: "mermaid" as const,
-    sourceText: input.mermaid.slice(0, MAX_SOURCE), repositoryId: input.repositoryId, head: input.head, observedAt: input.observedAt,
+    id: input.id,
+    title: input.title,
+    kind: input.kind,
+    basis: "model" as const,
+    source: "mermaid" as const,
+    sourceText: input.mermaid.slice(0, MAX_SOURCE),
+    citations: input.citations ?? [],
+    repositoryId: input.repositoryId,
+    head: input.head,
+    observedAt: input.observedAt,
   };
-  const parsed = parseMermaidFlowchart(input.mermaid);
-  if (!parsed.ok) return { ...base, direction: "LR", nodes: [], groups: [], edges: [], parseError: parsed.error };
-  const nodes: DiagramNode[] = parsed.graph.nodes.map(node => ({ ...node, componentId: null }));
-  return { ...base, direction: parsed.graph.direction, nodes, groups: parsed.graph.groups, edges: parsed.graph.edges, parseError: null };
+  const parsed = parseMermaid(input.mermaid, {
+    maxNodes: SYSTEM_MAX_NODES,
+    maxEdges: SYSTEM_MAX_EDGES,
+    maxGroups: SYSTEM_MAX_GROUPS,
+    ignorePresentationDirectives: true,
+    allowDuplicateEdges: true,
+  });
+  if (!parsed.ok) {
+    return {
+      ...base,
+      direction: "LR",
+      nodes: [],
+      groups: [],
+      edges: [],
+      parseError: parsed.error.slice(0, MAX_PARSE_ERROR),
+      coverage: [],
+    };
+  }
+  const nodes: DiagramNode[] = parsed.diagram.nodes.map(node => ({
+    ...node,
+    group: node.group ?? null,
+    componentId: node.componentId ?? null,
+  }));
+  const edges: DiagramEdge[] = parsed.diagram.edges.map(edge => ({
+    ...edge,
+    label: edge.label ?? null,
+  }));
+  const direction: Diagram["direction"] = parsed.diagram.direction === "TD" ? "TB" : parsed.diagram.direction;
+  const candidate: Diagram = {
+    ...base,
+    direction,
+    nodes,
+    groups: parsed.diagram.groups,
+    edges,
+    ...(parsed.diagram.sequence ? { sequence: parsed.diagram.sequence } : {}),
+    parseError: null,
+    coverage: parsed.coverage,
+  };
+  const validated = diagramGraphSchema.safeParse(candidate);
+  if (validated.success) return validated.data;
+  return {
+    ...base,
+    direction: "LR",
+    nodes: [],
+    groups: [],
+    edges: [],
+    parseError: "The parsed diagram exceeds the retained schema limits.",
+    coverage: [],
+  };
 }
 
 function groupOf(path: string | undefined): string {
@@ -203,17 +251,25 @@ function groupOf(path: string | undefined): string {
 }
 
 export function componentGraph(input: {
-  repositoryId: string; head: string | null; observedAt: string;
+  repositoryId: string;
+  head: string | null;
+  observedAt: string;
   components: Pick<KnowledgeComponent, "id" | "name" | "paths" | "retired">[];
   relationships: Pick<KnowledgeRelationship, "from" | "to" | "kind">[];
-}): { graph: DiagramGraph; coverage: string[] } {
+}): { graph: Diagram; coverage: string[] } {
   const live = input.components.filter(c => !c.retired);
   const groupIds = new Set<string>();
   const groups: DiagramGroup[] = [];
   const nodes: DiagramNode[] = live.slice(0, SCHEMA_MAX_NODES).map(c => {
     const group = groupOf(c.paths[0]?.path).slice(0, MAX_LABEL);
     if (!groupIds.has(group) && groups.length < SCHEMA_MAX_GROUPS) { groupIds.add(group); groups.push({ id: group, label: group }); }
-    return { id: c.id, label: (c.name || c.id).slice(0, MAX_LABEL), group: groupIds.has(group) ? group : null, componentId: c.id };
+    return {
+      id: c.id,
+      label: (c.name || c.id).slice(0, MAX_LABEL),
+      shape: "box",
+      group: groupIds.has(group) ? group : null,
+      componentId: c.id,
+    };
   });
   const ids = new Set(nodes.map(node => node.id));
   const seen = new Set<string>();
@@ -225,7 +281,15 @@ export function componentGraph(input: {
     if (seen.has(key)) continue;
     seen.add(key);
     connections += 1;
-    if (edges.length < SCHEMA_MAX_EDGES) edges.push({ from: relationship.from, to: relationship.to, label: relationship.kind === "imports" ? null : relationship.kind });
+    if (edges.length < SCHEMA_MAX_EDGES) {
+      edges.push({
+        from: relationship.from,
+        to: relationship.to,
+        label: relationship.kind === "imports" ? null : relationship.kind,
+        style: "solid",
+        kind: relationship.kind,
+      });
+    }
   }
   const coverage = [
     ...(nodes.length < live.length ? [`Component map: ${nodes.length} of ${live.length} components drawn; the rest are listed under Components.`] : []),
@@ -233,15 +297,28 @@ export function componentGraph(input: {
   ];
   return {
     graph: {
-      id: `components:${input.repositoryId}`, title: "Component map", kind: "components", direction: "LR",
-      nodes, groups, edges, source: "components", sourceText: null, parseError: null,
-      repositoryId: input.repositoryId, head: input.head, observedAt: input.observedAt,
+      id: `components:${input.repositoryId}`,
+      title: "Component map",
+      kind: "components",
+      basis: "source",
+      direction: "LR",
+      nodes,
+      groups,
+      edges,
+      source: "components",
+      sourceText: null,
+      parseError: null,
+      citations: [],
+      coverage,
+      repositoryId: input.repositoryId,
+      head: input.head,
+      observedAt: input.observedAt,
     },
     coverage,
   };
 }
 
-export function linkDiagramNodes(graph: DiagramGraph, components: Pick<KnowledgeComponent, "id" | "name">[]): DiagramGraph {
+export function linkDiagramNodes(graph: Diagram, components: Pick<KnowledgeComponent, "id" | "name">[]): Diagram {
   const ids = new Set(components.map(component => component.id));
   const byName = new Map<string, string[]>();
   for (const component of components) {
@@ -258,16 +335,3 @@ export function linkDiagramNodes(graph: DiagramGraph, components: Pick<Knowledge
     }),
   };
 }
-
-const text = (max: number) => z.string().min(1).max(max);
-const nodeSchema = z.object({ id: text(200), label: text(MAX_LABEL), group: text(200).nullable(), componentId: text(200).nullable() }).strict();
-const groupSchema = z.object({ id: text(200), label: text(MAX_LABEL) }).strict();
-const edgeSchema = z.object({ from: text(200), to: text(200), label: text(MAX_LABEL).nullable() }).strict();
-
-export const diagramGraphSchema: z.ZodType<DiagramGraph> = z.object({
-  id: text(200), title: text(120), kind: z.enum(["system", "change", "components"]), direction: z.enum(["LR", "TB"]),
-  nodes: z.array(nodeSchema).max(SCHEMA_MAX_NODES), groups: z.array(groupSchema).max(SCHEMA_MAX_GROUPS), edges: z.array(edgeSchema).max(SCHEMA_MAX_EDGES),
-  source: z.enum(["mermaid", "components"]), sourceText: z.string().max(MAX_SOURCE).nullable(),
-  parseError: z.string().max(300).nullable(), repositoryId: text(200), head: z.string().max(80).nullable(),
-  observedAt: z.string().max(64),
-}).strict();

@@ -7,6 +7,7 @@ import { parseMermaid } from "@infinite/remote";
 import type { Diagram, GeneratedCatalogPage, GeneratedPlan, GeneratedProject, UnderstandingArtifact, UnderstandingLink, UnderstandingPlan, UnderstandingRepository, UnderstandingWork, WorkspaceUnderstanding, WorkspaceKnowledge } from "@infinite/remote";
 import { MAX_RESPONSE_BYTES } from "@infinite/remote/protocol";
 import { expectedIdentityAsync, readGitAsync } from "./checkout-identity.js";
+import { createDiagramSchema } from "./understanding-diagrams.js";
 import type { RepositorySummary, RepositoryBriefings } from "./repository-briefings.js";
 import type { Manager } from "./manager.js";
 import type { Project, Session, Config } from "./types.js";
@@ -46,22 +47,14 @@ const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(va
 const citationSchema = z.object({ source: z.string().min(1).max(1024), line: z.number().int().positive() }).strict();
 const claimSchema = z.object({ text: z.string().min(1).max(900), citations: z.array(citationSchema).max(6) }).strict();
 const MAX_DIAGRAM_NODES = 48, MAX_DIAGRAM_EDGES = 120;
-const idText = z.string().min(1).max(120);
-const diagramSchema = z.object({
-  id: idText, title: z.string().min(1).max(120), kind: z.enum(["change-map", "system", "change", "sequence"]),
-  basis: z.enum(["source", "agent", "owner", "model", "host"]), direction: z.enum(["LR", "TD"]),
-  nodes: z.array(z.object({ id: idText, label: z.string().max(200), shape: z.enum(["box", "round", "diamond", "cylinder", "pill"]),
-    change: z.enum(["added", "modified", "removed"]).optional(), componentId: z.string().max(200).optional(), group: z.string().max(200).optional() }).strict()).max(MAX_DIAGRAM_NODES),
-  edges: z.array(z.object({ from: idText, to: idText, label: z.string().max(200).optional(), style: z.enum(["solid", "dashed", "thick"]),
-    kind: z.enum(["imports", "calls", "publishes", "consumes", "stores", "implements"]).optional() }).strict()).max(MAX_DIAGRAM_EDGES),
-  groups: z.array(z.object({ id: idText, label: z.string().max(200) }).strict()).max(MAX_DIAGRAM_NODES),
-  sequence: z.object({
-    participants: z.array(z.object({ id: idText, label: z.string().max(200) }).strict()).max(MAX_DIAGRAM_NODES),
-    messages: z.array(z.object({ from: idText, to: idText, text: z.string().max(300), style: z.enum(["solid", "dashed"]) }).strict()).max(MAX_DIAGRAM_EDGES),
-  }).strict().optional(),
-  sourceText: z.string().max(3000).optional(), parseError: z.string().max(500).optional(),
-  citations: z.array(citationSchema).max(24), coverage: z.array(z.string().max(500)).max(20),
-}).strict();
+const diagramSchema = createDiagramSchema({
+  maxNodes: MAX_DIAGRAM_NODES,
+  maxGroups: MAX_DIAGRAM_NODES,
+  maxEdges: MAX_DIAGRAM_EDGES,
+  maxId: 120,
+  maxCoverage: 20,
+  allowEmptyNodeLabel: true,
+});
 const briefSchema = z.object({
   summary: z.string().min(1).max(600), architecture: z.array(claimSchema).max(6), changes: z.array(claimSchema).max(6), checks: z.array(claimSchema).max(4),
   review: z.array(z.object({ priority: z.enum(["high", "medium"]), area: z.string().min(1).max(150), why: z.string().min(1).max(900), question: z.string().min(1).max(900), citations: z.array(citationSchema).max(6) }).strict()).max(5),
@@ -552,7 +545,7 @@ export class UnderstandingService {
 export function retainedDiagrams(artifactId: string, sources: { title: string; kind: "system" | "change"; mermaid: string; citations: { source: string; line: number }[] }[]): { diagrams: Diagram[]; coverage: string[] } {
   const diagrams: Diagram[] = [], coverage: string[] = [];
   sources.forEach((source, index) => {
-    const base = { id: `${artifactId}:${index}`, title: source.title, kind: source.kind, basis: "model" as const, citations: source.citations };
+    const base = { id: `${artifactId}:${index}`, title: source.title, kind: source.kind, basis: "model" as const, source: "mermaid" as const, citations: source.citations };
     const parsed = parseMermaid(source.mermaid);
     const candidate = parsed.ok && parsed.diagram.nodes.length <= MAX_DIAGRAM_NODES && parsed.diagram.edges.length <= MAX_DIAGRAM_EDGES
       ? { ...base, direction: parsed.diagram.direction, nodes: parsed.diagram.nodes, edges: parsed.diagram.edges, groups: parsed.diagram.groups,

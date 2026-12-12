@@ -58,8 +58,7 @@ export const OPEN_CALL_KEYS = 4096;
 
 function failedToConnect(error: unknown): boolean {
   const failure = error as NodeJS.ErrnoException | undefined;
-  return (failure?.code === "ENOENT" || failure?.code === "ECONNREFUSED") &&
-    (failure.syscall === undefined || failure.syscall === "connect");
+  return (failure?.code === "ENOENT" || failure?.code === "ECONNREFUSED") && failure.syscall === "connect";
 }
 
 function readCall(body: unknown): (ChannelCall & { nativeSessionId?: string }) | undefined {
@@ -106,25 +105,26 @@ export class HeadlessChannelWorker {
     const message: ChannelRequest = { v: 1, sessionId: this.host.sessionId, token: this.host.token, ...request };
     const call = this.host.call ?? channelCall, sleep = this.host.sleep ?? delay;
     const now = this.host.now ?? (() => performance.now());
-    const start = now(), deadline = start + timeoutMs, retryUntil = start + Math.min(8_000, timeoutMs);
+    const start = now(), deadline = start + timeoutMs, retryUntil = start + Math.min(message.op === "decide" ? 4_000 : 8_000, timeoutMs);
     const run = String(this.run);
     let timer: NodeJS.Timeout | undefined;
     const expired = new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(new Error("The permission channel did not answer in time")), timeoutMs);
     });
     try {
-      let at = start;
-      for (let backoff = 100; at < retryUntil; backoff = Math.min(1_000, backoff * 2)) {
+      for (let backoff = 100; ; backoff = Math.min(1_000, backoff * 2)) {
+        const at = now();
+        if (at >= deadline) break;
         try {
           const reply = await Promise.race([call(this.host.socket, message, deadline - at), expired]);
-          if (now() >= deadline) break;
-          return reply;
+          if (now() < deadline) return reply;
+          if ("decisionId" in reply) this.delivery(reply, "refusal", "Headless: the verdict arrived after the call's deadline; the call was denied as unavailable.");
+          break;
         } catch (error) {
           const remaining = retryUntil - now();
           if (!failedToConnect(error) || remaining <= 0) throw error;
           await Promise.race([sleep(Math.min(backoff, remaining)), expired]);
           if (message.op !== "delivery" && this.stale(run)) throw error;
-          at = now();
         }
       }
       throw new Error("The permission channel is unavailable");

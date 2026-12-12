@@ -693,7 +693,7 @@ test("a decision requested while the channel is down reaches the restarted host 
   } finally { h.channel.close(); h.done(); }
 });
 
-test("a refused connection consumes at most eight seconds of the decision deadline", async () => {
+test("a refused connection consumes at most four seconds of the decision deadline and tries once more at the end", async () => {
   let elapsed = 0;
   const attempts: Array<{ at: number; timeout: number }> = [];
   const w = workerRig([], {
@@ -705,11 +705,23 @@ test("a refused connection consumes at most eight seconds of the decision deadli
     },
   });
   assert.deepEqual(await raise(w, "make safe-build"), { decision: "deny", reason: requesterNotice("unavailable") });
-  assert.equal(elapsed, 8_000);
-  assert.ok(attempts.length > 1);
+  assert.equal(attempts.at(-1)!.at, 4_000);
+  assert.equal(elapsed, 4_010);
+  assert.ok(attempts.length > 2);
   for (const { at, timeout } of attempts) {
-    assert.ok(at < 8_000);
+    assert.ok(at <= 4_000);
     assert.equal(timeout, DECIDE_MS - at);
+  }
+});
+
+test("a reset after the server read the request, or a missing socket error without a connect syscall, is never retried", async () => {
+  for (const failure of [
+    Object.assign(new Error("reset"), { code: "ECONNRESET", syscall: "read" }),
+    Object.assign(new Error("missing"), { code: "ENOENT" }),
+  ]) {
+    const w = workerRig([failure], { sleep: async () => {} });
+    assert.deepEqual(await raise(w, "make safe-build"), { decision: "deny", reason: requesterNotice("unavailable") });
+    assert.equal(decides(w).length, 1);
   }
 });
 

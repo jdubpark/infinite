@@ -2,6 +2,8 @@ import { PROVIDER_NAMES, type Attention, type Prompt, type Provider } from "@inf
 import { publicAttention, type Manager } from "./manager.js";
 import type { PushSender, PushStore } from "./push.js";
 import type { FuseService, FuseInterrupt } from "./fuse/service.js";
+import type { SpriteBudget } from "./sprites/budget.js";
+import type { SpriteHoldAlert } from "./sprites/types.js";
 import type { MainCheckNotice, MainCheckService } from "./main-check.js";
 import type { PermissionDeliveryService } from "./permission-agent-types.js";
 import { INTERRUPT_CLASSES, type InterruptClass } from "./permission-policy.js";
@@ -87,8 +89,10 @@ export class Notifier {
     private readonly fuse?: Pick<FuseService, "interrupts" | "markAnnounced">,
     private readonly permissions?: Pick<PermissionDeliveryService, "holder" | "ownerClass">,
     private readonly mainCheck?: Pick<MainCheckService, "notices" | "accepted">,
+    private readonly sprites?: Pick<SpriteBudget, "alerts" | "status">,
   ) {}
   private fuseRetryAt = 0;
+  private spriteRetryAt?: number;
   private monotonic = () => performance.now();
   start() { this.teamEvents(); this.goalEvents(); this.timer = setInterval(() => void this.tick().catch(() => {}), this.options.intervalMs); this.timer.unref(); }
   stop() { clearInterval(this.timer); }
@@ -126,10 +130,12 @@ export class Notifier {
     const storageDue = await this.storageEvents(Date.now());
     const fuseDue = this.fuseEvents();
     const mainCheckDue = this.mainCheckEvents();
-    if (!due.length && !lifecycle.length && !storageDue.length && !fuseDue.length && !mainCheckDue.length) return;
+    const spriteDue = this.spriteEvents();
+    if (!due.length && !lifecycle.length && !storageDue.length && !fuseDue.length && !mainCheckDue.length && !spriteDue.length) return;
     const devices = this.store.list();
     if (!devices.length) return;
     const messages = [
+      ...spriteDue.flatMap((item) => devices.map((d) => this.spriteMessage(item, d.token))),
       ...due.flatMap((row) => devices.map((d) => this.message(row, d.token))),
       ...lifecycle.flatMap((item) => devices.map((d) => this.lifecycleMessage(item, d.token))),
       ...storageDue.flatMap((item) => devices.map((d) => this.storageMessage(item, d.token))),
@@ -144,6 +150,7 @@ export class Notifier {
       console.warn(`push: sender failed (${(error as Error).name})`);
       return;
     }
+    if (spriteDue.length && devices.some((_device, index) => tickets[index]?.status === "ok")) this.spriteRetryAt = undefined;
     mainCheckDue.forEach((item, index) => {
       const reached = devices.some((_device, device) => tickets[mainFirst + index * devices.length + device]?.status === "ok");
       if (reached) this.mainCheck?.accepted(item.projectId, item.notice, item.outcome);
@@ -210,6 +217,21 @@ export class Notifier {
       this.storageStatus.set(volume.label, { previous: volume.fullness, warningArmed, criticalArmed });
     }
     return due;
+  }
+  private spriteEvents(): SpriteHoldAlert[] {
+    if (!this.sprites || !this.enabled("sprites-hold")) return [];
+    const [alert] = this.sprites.alerts();
+    if (!alert && (this.spriteRetryAt === undefined || this.monotonic() < this.spriteRetryAt)) return [];
+    const hold = alert ?? this.sprites.status().hold;
+    this.spriteRetryAt = hold ? this.monotonic() + 60_000 : undefined;
+    return hold ? [hold] : [];
+  }
+  private spriteMessage(item: SpriteHoldAlert, to: string) {
+    return {
+      to, title: "Sprite launches paused", body: `${item.detail} Running Sprites keep running.`,
+      data: { url: "/teams", ...(this.options.machineId ? { machineId: this.options.machineId } : {}) }, channelId: "attention" as const,
+      priority: "high" as const, collapseId: "sprites-hold",
+    };
   }
   private fuseEvents(): FuseInterrupt[] {
     if (!this.fuse || !this.enabled("autonomy-interrupt") || this.monotonic() < this.fuseRetryAt) return [];

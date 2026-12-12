@@ -1,0 +1,216 @@
+import { z } from "zod";
+import type { SpritesConfig } from "./config.js";
+import type { SpritesApi, SpriteCreateInput, SpriteForkInput, SpriteSummary, SpriteUsageReport } from "./types.js";
+
+const REQUEST_TIMEOUT_MS = 300_000;
+const MAX_LIST_PAGES = 1_000;
+const nonempty = z.string().min(1);
+const timestamp = z.iso.datetime({ offset: true });
+const sprite = z.object({
+  name: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/),
+  status: nonempty,
+  labels: z.array(z.string()),
+  created_at: timestamp.nullish(),
+});
+const spritePage = z.object({
+  sprites: z.array(sprite),
+  has_more: z.boolean(),
+  next_continuation_token: nonempty.nullable(),
+});
+const streamEvent = z.object({
+  type: nonempty, data: z.unknown().optional(), sprite_name: nonempty.optional(), sprite: z.unknown().optional(),
+});
+const forkedSprite = sprite.partial({ status: true, labels: true });
+const connectorResponse = z.object({ connection: z.object({ id: nonempty }) });
+const quantity = z.number().nonnegative();
+const usageResponse = z.object({
+  start: timestamp,
+  end: timestamp,
+  partial: z.boolean(),
+  usage: z.array(z.object({
+    sprite_ref: nonempty.optional(),
+    cpu_time_sec: quantity,
+    reserved_memory_byte_sec: quantity,
+    hot_storage_byte_sec: quantity,
+    storage_byte_sec: quantity,
+    image_storage_byte_sec: quantity.optional(),
+  })),
+});
+
+function summarize(value: z.infer<typeof sprite>, expectedName?: string): SpriteSummary {
+  if (expectedName !== undefined && value.name !== expectedName.toLowerCase()) throw new Error("Unexpected Sprite name in API response");
+  return {
+    name: value.name,
+    status: value.status,
+    labels: value.labels,
+    ...(value.created_at == null ? {} : { createdAt: value.created_at }),
+  };
+}
+
+function segment(value: string): string {
+  if (value === "" || value === "." || value === "..") throw new Error("Invalid Sprites API resource identifier");
+  return encodeURIComponent(value);
+}
+
+function parse<T>(schema: z.ZodType<T>, value: unknown, operation: string): T {
+  const result = schema.safeParse(value);
+  if (!result.success) throw new Error(`Invalid Sprites API response for ${operation}`);
+  return result.data;
+}
+
+async function readJson<T>(response: Response, schema: z.ZodType<T>, operation: string): Promise<T> {
+  const value: unknown = await response.json().catch(() => {
+    throw new Error(`Invalid Sprites API response for ${operation}`);
+  });
+  return parse(schema, value, operation);
+}
+
+async function readTerminalEvent(response: Response, operation: string): Promise<z.infer<typeof streamEvent>> {
+  const body = await response.text().catch(() => {
+    throw new Error(`Could not read Sprites API stream for ${operation}`);
+  });
+  let terminal: z.infer<typeof streamEvent> | undefined;
+  for (const line of body.split("\n")) {
+    if (!line.trim()) continue;
+    let value: unknown;
+    try {
+      value = JSON.parse(line);
+    } catch {
+      throw new Error(`Invalid Sprites API stream for ${operation}`);
+    }
+    terminal = parse(streamEvent, value, operation);
+    if (terminal.type === "error") throw new Error(`Sprites API ${operation} failed in its response stream`);
+  }
+  if (!terminal) throw new Error(`Missing Sprites API terminal event for ${operation}`);
+  return terminal;
+}
+
+export class HttpSpritesApi implements SpritesApi {
+  constructor(
+    private readonly config: Pick<SpritesConfig, "apiUrl" | "apiVersion">,
+    private readonly token: string | (() => string),
+  ) {}
+
+  private async request(operation: string, path: string, options: {
+    method?: "POST" | "PUT" | "DELETE";
+    body?: object;
+    ndjson?: boolean;
+    status?: number;
+    allowNotFound?: boolean;
+  } = {}): Promise<Response> {
+    let response: Response;
+    try {
+      const token = typeof this.token === "function" ? this.token() : this.token;
+      response = await fetch(new URL(path, this.config.apiUrl), {
+        method: options.method ?? "GET",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Sprites-Api-Beta": this.config.apiVersion,
+          Accept: options.ndjson ? "application/x-ndjson" : "application/json",
+          ...(options.body === undefined ? {} : { "Content-Type": "application/json" }),
+        },
+        body: options.body === undefined ? undefined : JSON.stringify(options.body),
+        redirect: "error",
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+    } catch {
+      throw new Error(`Could not send Sprites API request for ${operation}`);
+    }
+    if (response.status === (options.status ?? 200)) return response;
+    await response.body?.cancel().catch(() => undefined);
+    if (response.status === 404 && options.allowNotFound) return response;
+    throw new Error(`Sprites API ${operation} returned HTTP ${response.status}`);
+  }
+
+  async listSprites(prefix: string): Promise<SpriteSummary[]> {
+    const sprites: SpriteSummary[] = [];
+    const query = new URLSearchParams({ prefix, max_results: "500" });
+    const seen = new Set<string>();
+    for (let page = 0; page < MAX_LIST_PAGES; page++) {
+      const response = await this.request("list", `/v1/sprites?${query}`);
+      const result = await readJson(response, spritePage, "list");
+      for (const value of result.sprites) {
+        if (value.name.startsWith(prefix)) sprites.push(summarize(value));
+      }
+      if (!result.has_more) return sprites;
+      const next = result.next_continuation_token;
+      if (next === null || seen.has(next)) throw new Error("Invalid Sprites API pagination cursor");
+      seen.add(next);
+      query.set("continuation_token", next);
+    }
+    throw new Error("Sprites API list exceeded its page limit");
+  }
+
+  async getSprite(name: string): Promise<SpriteSummary | undefined> {
+    const response = await this.request("get", `/v1/sprites/${segment(name)}`, { allowNotFound: true });
+    if (response.status === 404) return undefined;
+    return summarize(await readJson(response, sprite, "get"), name);
+  }
+
+  async createSprite(input: SpriteCreateInput): Promise<SpriteSummary> {
+    const { name, labels, imageUrl, autoIdle } = input;
+    const config = imageUrl === undefined && autoIdle === undefined ? undefined : { image_url: imageUrl, auto_idle: autoIdle };
+    const response = await this.request("create", "/v1/sprites", { method: "POST", body: { name, labels, config }, status: 201 });
+    return summarize(await readJson(response, sprite, "create"), name);
+  }
+
+  async forkSprite(source: string, checkpointId: string, input: SpriteForkInput): Promise<SpriteSummary> {
+    const response = await this.request("fork", `/v1/sprites/${segment(source)}/fork`, {
+      method: "POST", body: { id: checkpointId, new_sprite_name: input.name, labels: input.labels }, ndjson: true,
+    });
+    const event = await readTerminalEvent(response, "fork");
+    if (event.type !== "fork") throw new Error("Missing Sprites API fork result");
+    const name = input.name.toLowerCase();
+    const result = event.sprite === undefined ? undefined : parse(forkedSprite, event.sprite, "fork");
+    if ((event.sprite_name && event.sprite_name !== name) || (result && result.name !== name))
+      throw new Error("Unexpected Sprite name in fork response");
+    if (result?.status && result.labels) return summarize({ ...result, status: result.status, labels: result.labels });
+    const confirmed = await this.getSprite(name);
+    if (!confirmed) throw new Error("Could not confirm the forked Sprite");
+    return confirmed;
+  }
+
+  async checkpoint(name: string, id: string, comment?: string): Promise<void> {
+    const response = await this.request("checkpoint", `/v1/sprites/${segment(name)}/checkpoint`, {
+      method: "POST", body: { id, comment }, ndjson: true,
+    });
+    const event = await readTerminalEvent(response, "checkpoint");
+    if (event.type !== "info" || event.data !== `  ID: ${id}`) throw new Error("Missing Sprites API checkpoint result");
+  }
+
+  async deleteSprite(name: string): Promise<void> {
+    await this.request("delete", `/v1/sprites/${segment(name)}`, { method: "DELETE", status: 204, allowNotFound: true });
+  }
+
+  async setConnectorToken(connectorId: string, accessToken: string): Promise<void> {
+    if (!accessToken.trim()) throw new Error("A Sprites connector credential must be nonempty");
+    const response = await this.request("update connector", `/v1/oauth/connections/custom_api/${segment(connectorId)}`, {
+      method: "PUT", body: { access_token: accessToken },
+    });
+    const result = await readJson(response, connectorResponse, "update connector");
+    if (result.connection.id !== connectorId) throw new Error("Unexpected Sprites connector in update response");
+  }
+
+  async usage(input: { start: string; end?: string; groupBySprite?: boolean }): Promise<SpriteUsageReport> {
+    const query = new URLSearchParams({ start: input.start });
+    if (input.end !== undefined) query.set("end", input.end);
+    if (input.groupBySprite) query.set("group_by", "sprite");
+    const response = await this.request("usage", `/v1/usage?${query}`);
+    const result = await readJson(response, usageResponse, "usage");
+    if (Date.parse(result.start) !== Date.parse(input.start) || (input.end !== undefined && Date.parse(result.end) !== Date.parse(input.end)))
+      throw new Error("Unexpected period in Sprites usage response");
+    return {
+      start: result.start,
+      end: result.end,
+      partial: result.partial,
+      buckets: result.usage.map((bucket) => ({
+        cpuTimeSec: bucket.cpu_time_sec,
+        reservedMemoryByteSec: bucket.reserved_memory_byte_sec,
+        hotStorageByteSec: bucket.hot_storage_byte_sec,
+        storageByteSec: bucket.storage_byte_sec,
+        ...(bucket.sprite_ref === undefined ? {} : { spriteRef: bucket.sprite_ref }),
+        ...(bucket.image_storage_byte_sec === undefined ? {} : { imageStorageByteSec: bucket.image_storage_byte_sec }),
+      })),
+    };
+  }
+}

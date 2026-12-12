@@ -1,6 +1,6 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { realpathSync, statSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -157,7 +157,10 @@ export async function startLaptopService(options: LaptopServiceOptions): Promise
   let validated: LaptopServiceOptions;
   try { validated = validateOptions(options); }
   catch { throw new Error("The laptop workspace or execution pairing is invalid. No executor was started."); }
-  const file = fileURLToPath(import.meta.url);
+  const built = import.meta.url.endsWith(".ts") && process.env.INFINITE_PRECOMPILED_HOST === "1"
+    ? fileURLToPath(new URL("../dist/laptop-service.js", import.meta.url))
+    : undefined;
+  const file = built && existsSync(built) ? built : fileURLToPath(import.meta.url);
   const child = spawn(process.execPath, [...(file.endsWith(".ts") ? ["--import", import.meta.resolve("tsx")] : []), file, "--laptop-service"], {
     cwd: validated.cwd, detached: true, stdio: ["ignore", "ignore", "ignore", "ipc"],
   });

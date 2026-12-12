@@ -9,7 +9,8 @@ import re
 import stat
 import sys
 import time
-from contextlib import contextmanager
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Callable, NamedTuple
 from urllib.error import HTTPError, URLError
@@ -58,22 +59,38 @@ def parse_closed_entry(value: object) -> dict | None:
 
 
 @contextmanager
-def heads_lock(state: Path, mode: int = fcntl.LOCK_EX, *, error_cls: type[Exception] = RuntimeError):
+def private_lock(path: Path, mode: int, *, error_cls: type[Exception], heal_mode: bool = False):
     try:
-        fd = os.open(state / "heads.lock", os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
     except OSError as error:
-        raise error_cls("heads lock cannot be opened safely") from error
+        raise error_cls(f"{path.name} cannot be opened safely") from error
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
-            raise error_cls("heads lock has unsafe permissions")
-        with os.fdopen(fd, "r+b") as stream:
-            fd = -1
-            fcntl.flock(stream, mode)
-            yield stream
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+            raise error_cls(f"{path.name} has unsafe ownership or type")
+        if info.st_mode & 0o077:
+            if not heal_mode:
+                raise error_cls(f"{path.name} has unsafe permissions")
+            os.fchmod(fd, 0o600)
+        try:
+            fcntl.flock(fd, mode)
+        except BlockingIOError:
+            if not mode & fcntl.LOCK_NB:
+                raise
+        else:
+            yield True
+            return
     finally:
-        if fd != -1:
-            os.close(fd)
+        os.close(fd)
+    yield False
+
+
+def heads_lock(state: Path, mode: int = fcntl.LOCK_EX, *, error_cls: type[Exception] = RuntimeError):
+    return private_lock(state / "heads.lock", mode, error_cls=error_cls)
+
+
+def try_lease(path: Path, *, error_cls: type[Exception], heal_mode: bool = False):
+    return private_lock(path, fcntl.LOCK_EX | fcntl.LOCK_NB, error_cls=error_cls, heal_mode=heal_mode)
 
 
 def prune_closed_pulls(closed: dict[str, object], now: int) -> dict[str, dict]:
@@ -330,80 +347,132 @@ def apply_superseded(config: dict, job_path: Path, job: dict, api: str, *, deps:
             pass
 
 
-def mark_superseded(config: dict, state: Path, job_path: Path, api: str, *, deps: HeadsDeps) -> bool:
-    with job_path.with_suffix(".worker.lock").open("a+b") as worker_lock, job_path.with_suffix(".queue.lock").open("a+b") as queue_lock:
-        fcntl.flock(worker_lock, fcntl.LOCK_EX)
-        fcntl.flock(queue_lock, fcntl.LOCK_EX)
-        job = json.loads(job_path.read_text(encoding="utf-8"))
-        digest = deps.config_digest(config)
-        if job.get("configDigest") != digest:
-            raise deps.error_cls("queued event belongs to a different enrollment")
-        if job.get("result") in {"success", "failure", "error"} or (not job.get("superseded") and not is_superseded(job, load_heads(config, state, deps=deps), digest)):
-            return False
-        apply_superseded(config, job_path, job, api, deps=deps)
-        return True
+class AttemptKey(NamedTuple):
+    path: Path
+    received_ns: int | None
+    received_at: int | None
+    preemptions: int | None
 
 
-def attempt_key(job_path: Path, job: dict | None) -> tuple[Path, int | None, int | None, int | None]:
-    if not isinstance(job, dict):
-        return (job_path, None, None, None)
+def attempt_key(job_path: Path, job: dict) -> AttemptKey:
     sec = job.get("receivedAt") if type(job.get("receivedAt")) is int else None
     ns = job.get("receivedAtNs") if type(job.get("receivedAtNs")) is int else None
     pre = job.get("preemptions") if type(job.get("preemptions")) is int else None
-    return (job_path, ns, sec, pre)
+    return AttemptKey(job_path, ns, sec, pre)
 
 
-def run_pending(config: dict, state: Path, api: str, *, run_job: Callable[[dict, Path, Path, str], None],
+def run_pending(config: dict, state: Path, api: str, *,
+                run_job: Callable[[dict, Path, Path, str, str | None, ExitStack], None],
                 is_capacity_wait_recoverable: Callable[[Path, dict, dict], bool], deps: HeadsDeps) -> int:
-    failures, attempted = 0, set()
+    failures, active = 0, {}
+    attempted, status_attempts = set(), set()
+    settled: dict[Path, tuple[int, int]] = {}
     digest = deps.config_digest(config)
+    runners = config["runners"]
 
-    def record_failure(key: tuple[Path, int | None, int | None, int | None], error: Exception) -> None:
+    def record_failure(error: Exception) -> None:
         nonlocal failures
-        attempted.add(key)
         failures += 1
         print(f"cloud-revision: job failed: {type(error).__name__}: {error}", file=sys.stderr)
 
-    def invoke(fn, job_path: Path, key: tuple[Path, int | None, int | None, int | None]) -> None:
-        attempted.add(key)
-        try:
-            fn(config, state, job_path, api)
-        except Exception as error:
-            record_failure(key, error)
-
-    def mark(cfg: dict, st: Path, jp: Path, url: str) -> None:
-        mark_superseded(cfg, st, jp, url, deps=deps)
-
-    while True:
-        heads, runnable = load_heads(config, state, deps=deps), []
+    def scan():
+        heads = load_heads(config, state, deps=deps)
+        runnable, statuses = [], []
         for job_path in sorted((state / "jobs").glob("*.json")):
-            bad_key = (job_path, None, None, None)
-            if bad_key in attempted:
+            try:
+                st = job_path.stat()
+            except OSError:
+                continue
+            sig = (st.st_mtime_ns, st.st_size)
+            if settled.get(job_path) == sig:
                 continue
             try:
                 job = json.loads(job_path.read_text(encoding="utf-8"))
                 if not isinstance(job, dict) or job.get("configDigest") != digest:
                     raise deps.error_cls("queued event belongs to a different enrollment")
+                key = attempt_key(job_path, job)
+                result = job.get("result")
+                if result in {"success", "failure", "error"}:
+                    if job.get("publishedResult") != result:
+                        if key not in attempted and key not in status_attempts:
+                            statuses.append(key)
+                        continue
+                    if result != "error":
+                        settled[job_path] = sig
+                        continue
+                    if not is_capacity_wait_recoverable(job_path, job, config) or sha_superseded(job, heads, digest):
+                        settled[job_path] = sig
+                        continue
+                elif job.get("superseded") is True:
+                    if job.get("pendingPublished") and not job.get("supersededPublished"):
+                        if key not in status_attempts:
+                            statuses.append(key)
+                    else:
+                        settled[job_path] = sig
+                    continue
+                elif is_superseded(job, heads, digest):
+                    if key not in status_attempts:
+                        statuses.append(key)
+                    continue
+                if key not in attempted:
+                    runnable.append((job_priority(job_path, job, heads, digest), key))
             except Exception as error:
-                record_failure(bad_key, error)
-                continue
-            key = attempt_key(job_path, job)
-            if key in attempted:
-                continue
-            result = job.get("result")
-            if result in {"success", "failure", "error"}:
-                if job.get("publishedResult") != result:
-                    invoke(run_job, job_path, key)
-                elif is_capacity_wait_recoverable(job_path, job, config) and not sha_superseded(job, heads, digest):
-                    runnable.append((job_priority(job_path, job, heads, digest), job_path, key))
-            elif job.get("superseded") is True:
-                if job.get("pendingPublished") and not job.get("supersededPublished"):
-                    invoke(mark, job_path, key)
-            elif is_superseded(job, heads, digest):
-                invoke(mark, job_path, key)
-            else:
-                runnable.append((job_priority(job_path, job, heads, digest), job_path, key))
-        if not runnable:
-            return failures
-        _, chosen_path, chosen_key = min(runnable, key=lambda item: item[0])
-        invoke(run_job, chosen_path, chosen_key)
+                settled[job_path] = sig
+                record_failure(error)
+        return sorted(runnable), statuses
+
+    def dispatch(key: AttemptKey, *, verify: bool) -> bool:
+        job_path = key.path
+        try:
+            with ExitStack() as locks:
+                if not locks.enter_context(try_lease(job_path.with_suffix(".worker.lock"), error_cls=deps.error_cls, heal_mode=True)):
+                    return False
+                runner = None
+                if verify:
+                    for name in runners:
+                        path = state / "runners" / f"{name}.lock"
+                        if locks.enter_context(try_lease(path, error_cls=deps.error_cls)):
+                            runner = name
+                            break
+                    if runner is None:
+                        return False
+                leases = locks.pop_all()
+                try:
+                    future = pool.submit(run_job, config, state, job_path, api, runner, leases)
+                except BaseException:
+                    leases.close()
+                    raise
+                if verify:
+                    attempted.add(key)
+                else:
+                    status_attempts.add(key)
+                active[future] = (key, verify)
+                return True
+        except Exception as error:
+            attempted.add(key)
+            record_failure(error)
+            return False
+
+    with ThreadPoolExecutor(max_workers=len(runners) + 1) as pool:
+        while True:
+            runnable, statuses = scan()
+            verifying = sum(verify for _, verify in active.values())
+            for _, key in runnable:
+                if verifying == len(runners):
+                    break
+                if dispatch(key, verify=True):
+                    verifying += 1
+            if len(active) == verifying:
+                for key in statuses:
+                    if key not in status_attempts and dispatch(key, verify=False):
+                        break
+            if not active:
+                return failures
+            done, _ = wait(active, timeout=0.2, return_when=FIRST_COMPLETED)
+            for future in done:
+                key, _ = active.pop(future)
+                try:
+                    future.result()
+                except Exception as error:
+                    attempted.add(key)
+                    record_failure(error)

@@ -46,6 +46,8 @@ if (!/^iv-[0-9a-f]{32}$/.test(runId ?? "") || basename(checkout) !== "t" ||
   throw new Error("Tests require the verified cloud checkout. Dispatch with infinite-check -- npm test.");
 }
 process.env.NODE_COMPILE_CACHE ??= join(jobDirectory, "compile-cache");
+process.env.INFINITE_PRECOMPILED_HOST ??=
+  lstatSync(join(checkout, "packages/host/dist/cli.js"), { throwIfNoEntry: false })?.isFile() ? "1" : "0";
 
 const tsx = fileURLToPath(import.meta.resolve("tsx/cli"));
 
@@ -88,7 +90,8 @@ exec node --import tsx --test --test-concurrency=1 tests/${file}`;
     "--mount", `type=bind,src=${checkout},dst=/checkout,readonly`,
     "--mount", `type=bind,src=${nodePath},dst=/usr/local/bin/node,readonly`,
     "--workdir", "/checkout",
-    "--env", "HOME=/tmp/home", "--env", "TMPDIR=/tmp", "--env", "NODE_COMPILE_CACHE=/tmp/compile-cache", "--env", "TZ=UTC",
+    "--env", "HOME=/tmp/home", "--env", "TMPDIR=/tmp", "--env", "NODE_COMPILE_CACHE=/tmp/compile-cache",
+    "--env", `INFINITE_PRECOMPILED_HOST=${process.env.INFINITE_PRECOMPILED_HOST}`, "--env", "TZ=UTC",
     "--env", "LANG=C.UTF-8", "--env", "CI=1", "--env", "GIT_CONFIG_NOSYSTEM=1",
     "--env", "GIT_CONFIG_GLOBAL=/dev/null", "--env", `EXPECTED_NODE=${expectedNode}`,
     "--env", `EXPECTED_GIT=${expectedGit}`, "--env", `PROCESS_IMAGE=${processIsolationImage}`,
@@ -142,6 +145,8 @@ async function runTeamCheckStop(files) {
     "GIT_CONFIG_GLOBAL=/dev/null",
     "GIT_TERMINAL_PROMPT=0",
     "GIT_OPTIONAL_LOCKS=0",
+    ...(process.env.NODE_COMPILE_CACHE ? [`NODE_COMPILE_CACHE=${process.env.NODE_COMPILE_CACHE}`] : []),
+    ...(process.env.INFINITE_PRECOMPILED_HOST ? [`INFINITE_PRECOMPILED_HOST=${process.env.INFINITE_PRECOMPILED_HOST}`] : []),
     ...(process.env.INFINITE_TEST_STAGING_ROOT ? [`INFINITE_TEST_STAGING_ROOT=${process.env.INFINITE_TEST_STAGING_ROOT}`] : []),
     ...(process.env.XDG_RUNTIME_DIR ? [`XDG_RUNTIME_DIR=${process.env.XDG_RUNTIME_DIR}`] : []),
   ];
@@ -240,20 +245,46 @@ async function runSingleTestFile(file, buffered, failed) {
   if (code !== 0) throw new Error(`${file} (${signal ?? code})`);
 }
 
+const isHeavyClusterSuite = (file) =>
+  /^(?:teams(?:-|\.)|missions(?:-|\.)|team-delivery|intake(?:-|\.)|goals\.|halt\.|verdict-|continuity\.|remote-sessions\.)/.test(file);
+
 async function run(files, fileConcurrency) {
   const slots = Math.min(fileConcurrency, files.length);
+  const heavyLimit = Math.max(2, Math.ceil(slots / 2));
   const buffered = slots > 1;
   const failed = [];
   const failedFiles = [];
-  let nextIndex = 0;
+  const remaining = [...files];
+  let activeHeavy = 0;
+  const waiters = [];
+  const wakeWaiters = () => {
+    while (waiters.length) waiters.shift()();
+  };
+  const nextFile = async () => {
+    while (remaining.length > 0) {
+      const idx = activeHeavy < heavyLimit ? 0 : remaining.findIndex((candidate) => !isHeavyClusterSuite(candidate));
+      if (idx >= 0) {
+        const [picked] = remaining.splice(idx, 1);
+        if (isHeavyClusterSuite(picked)) activeHeavy += 1;
+        return picked;
+      }
+      await new Promise((resolve) => waiters.push(resolve));
+    }
+    return undefined;
+  };
   const workers = Array.from({ length: slots }, async () => {
-    while (nextIndex < files.length) {
-      const file = files[nextIndex];
-      nextIndex += 1;
+    for (;;) {
+      const file = await nextFile();
+      if (file === undefined) break;
       try {
         await runSingleTestFile(file, buffered, failed);
       } catch (error) {
         failedFiles.push(error instanceof Error ? error.message : `${file} (${String(error)})`);
+      } finally {
+        if (isHeavyClusterSuite(file)) {
+          activeHeavy -= 1;
+          wakeWaiters();
+        }
       }
     }
   });

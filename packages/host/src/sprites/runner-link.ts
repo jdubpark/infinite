@@ -1,13 +1,14 @@
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { chmodSync, lstatSync, realpathSync, unlinkSync } from "node:fs";
-import { createConnection, createServer, type Socket } from "node:net";
+import { createConnection, createServer } from "node:net";
 import { join } from "node:path";
 import {
-  encodeLine, helloSchema, hostFrameSchema, JsonLines, type HostFrame, type OutRecord, type RunnerFrame,
+  encodeLine, helloSchema, hostFrameSchema, JsonLines, pingSchema,
+  type Hello, type HostFrame, type OutRecord, type RunnerFrame,
 } from "./link-protocol.js";
 import type { serveHooks } from "./runner-hooks.js";
-import type { RunnerStore } from "./runner-store.js";
+import type { RunnerActions, RunnerStore } from "./runner-store.js";
 
 export async function claimRunner(dir: string) {
   const path = join(dir, "attach.sock");
@@ -35,79 +36,133 @@ export async function claimRunner(dir: string) {
   return path;
 }
 
-export function serveLink(path: string, store: RunnerStore, hooks: Awaited<ReturnType<typeof serveHooks>>, apply: (frame: HostFrame) => void) {
-  let current: Socket | undefined;
-  let live: ((record: OutRecord) => void) | undefined;
+interface Attachment {
+  close(): void;
+  live(record: OutRecord): void;
+}
 
-  function disconnect(socket: Socket) {
-    if (current !== socket) return;
-    current = undefined;
-    live = undefined;
-    hooks.detach();
-    socket.destroy();
-  }
+interface Rejection {
+  code: string;
+  message: string;
+}
+
+const malformed = { code: "frame", message: "Invalid Sprite link frame" };
+
+export function serveLink(
+  path: string,
+  store: RunnerStore,
+  hooks: Awaited<ReturnType<typeof serveHooks>>,
+  actions: RunnerActions,
+  silenceMs: number,
+) {
+  let current: Attachment | undefined;
+  let queue = Promise.resolve();
+  const publish = (record: OutRecord) => current?.live(record);
 
   const server = createServer(socket => {
-    if (current) disconnect(current);
-    current = socket;
     const lines = new JsonLines();
     let replay: Generator<OutRecord> | undefined;
-    let ready = false;
+    let needsHello = true;
+    let closed = false;
+    let rejecting = false;
+    const idle = setTimeout(() => close(), silenceMs);
+
+    function close(error?: Rejection) {
+      if (closed) return;
+      closed = true;
+      clearTimeout(idle);
+      if (current === attachment) {
+        current = undefined;
+        hooks.detach();
+      }
+      if (error && socket.writable) {
+        socket.end(encodeLine({ e: error }), () => socket.destroy());
+      } else socket.destroy();
+    }
 
     const send = (frame: RunnerFrame) => {
-      if (current === socket) socket.write(encodeLine(frame));
+      if (current === attachment) socket.write(encodeLine(frame));
     };
     const pump = () => {
-      while (current === socket && replay && !socket.writableNeedDrain) {
+      while (current === attachment && replay && !socket.writableNeedDrain) {
         const next = replay.next();
         if (next.done) replay = undefined;
         else send(next.value);
       }
     };
-    const start = (value: unknown) => {
-      const { hello } = helloSchema.parse(value);
-      if (hello.outFrom > store.lastOut) throw new Error("Sprite log cursor ahead of runner");
-      if (hello.inNext > store.lastApplied + 1) throw new Error("Sprite input cursor ahead of runner");
-      const pending = hooks.attach(send);
-      socket.write(encodeLine({ hello: { lastApplied: store.lastApplied, pending } }));
-      ready = true;
-      replay = store.after(hello.outFrom);
-      pump();
-      live = record => {
+    const attachment: Attachment = {
+      close,
+      live(record) {
         if (replay) return;
         if (socket.writableNeedDrain) replay = store.after(record.n - 1);
         else send(record);
-      };
+      },
     };
+    function welcome(hello: Hello["hello"]) {
+      if (hello.outFrom > store.lastOut || hello.inNext > store.lastApplied + 1) {
+        return close({ code: "cursor", message: "Sprite cursor ahead of runner" });
+      }
+      if (!store.acceptEpoch(hello.epoch)) {
+        return close({ code: "epoch", message: "Stale Sprite client epoch" });
+      }
+      current?.close();
+      current = attachment;
+      const pending = hooks.attach(send);
+      socket.write(encodeLine({ hello: { lastApplied: store.lastApplied, pending } }));
+      replay = store.after(hello.outFrom);
+      pump();
+    }
 
     socket.on("drain", pump);
-    socket.on("error", () => disconnect(socket));
-    socket.on("close", () => disconnect(socket));
-    socket.on("end", () => disconnect(socket));
+    socket.on("error", () => close());
+    socket.on("close", () => close());
+    socket.on("end", () => {
+      try { lines.finish(); } catch { return close(malformed); }
+      close();
+    });
     socket.on("data", (chunk: Buffer) => {
-      if (current !== socket) return;
-      const incoming = lines.push(chunk);
-      while (current === socket) {
-        let frame: HostFrame;
-        try {
-          const next = incoming.next();
-          if (next.done) return;
-          if (!ready) {
-            start(next.value);
-            continue;
-          }
-          frame = hostFrameSchema.parse(next.value);
-        } catch {
-          disconnect(socket);
-          return;
+      if (closed || rejecting) return;
+      idle.refresh();
+      let hello: Hello["hello"] | undefined;
+      let error: Rejection | undefined;
+      const frames: HostFrame[] = [];
+      const pings: number[] = [];
+      try {
+        for (const value of lines.push(chunk)) {
+          if (needsHello) {
+            const result = helloSchema.safeParse(value);
+            if (!result.success) {
+              error = result.error.issues.some(issue => issue.path.at(-1) === "v")
+                ? { code: "version", message: "Expected Sprite link version 1" }
+                : malformed;
+              break;
+            }
+            hello = result.data.hello;
+            needsHello = false;
+          } else if (value && typeof value === "object" && "p" in value) {
+            const { p } = pingSchema.parse(value);
+            if (current === attachment) send({ q: p });
+            else pings.push(p);
+          } else frames.push(hostFrameSchema.parse(value));
         }
-        const ack = store.accept(frame, apply);
-        send({ ack });
-      }
+      } catch { error = malformed; }
+      if (error) rejecting = true;
+      if (!hello && !frames.length && !pings.length && !error) return;
+      queue = queue.then(async () => {
+        if (closed) return;
+        if (hello) welcome(hello);
+        if (current === attachment) {
+          for (const q of pings) send({ q });
+          if (frames.length) send({ ack: await store.accept(frames, actions, publish) });
+        }
+        if (error) close(error);
+      });
     });
   });
-  server.listen(path, () => chmodSync(path, 0o600));
-  return (record: OutRecord) => live?.(record);
+  const mask = process.umask(0o077);
+  try { server.listen(path, () => chmodSync(path, 0o600)); }
+  finally { process.umask(mask); }
+  return publish;
 }
 
 export function attach(path: string): void {

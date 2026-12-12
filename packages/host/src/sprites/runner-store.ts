@@ -1,14 +1,25 @@
 import { randomUUID } from "node:crypto";
 import {
   closeSync, constants, fdatasyncSync, fstatSync, fsyncSync, ftruncateSync, openSync,
-  readFileSync, readSync, renameSync, writeFileSync,
+  readdirSync, readFileSync, readSync, renameSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import { encodeLine, JsonLines, outRecordSchema, type HostFrame, type OutEvent, type OutRecord } from "./link-protocol.js";
+import { encodeLine, JsonLines, outRecordSchema, terminalSize, type HostFrame, type OutEvent, type OutRecord } from "./link-protocol.js";
 
-const checkpoint = z.strictObject({ lastApplied: z.int().nonnegative(), relaunchAfter: z.int().nonnegative().optional() });
+const checkpoint = z.strictObject({
+  lastApplied: z.int().nonnegative(),
+  epoch: z.int().nonnegative().default(0),
+  size: z.strictObject(terminalSize).optional(),
+  relaunchAfter: z.int().nonnegative().optional(),
+});
+const temporaryId = z.uuid();
 const page = 256;
+
+export interface RunnerActions {
+  start(argv: string[]): Promise<Extract<OutEvent, { k: "started" }>>;
+  apply(frame: Exclude<HostFrame, { k: "relaunch" }>): void;
+}
 
 export function replacePrivateFile(file: string, data: string): void {
   const temporary = file + "." + randomUUID();
@@ -45,20 +56,27 @@ export class RunnerStore {
   private length: number;
   private sequence = 0;
   private applied = 0;
+  private epoch = 0;
+  private size?: { cols: number; rows: number };
+  private running = false;
 
   constructor(private readonly dir: string) {
     this.input = join(dir, "in.json");
+    for (const file of readdirSync(dir, { withFileTypes: true })) {
+      if (file.isFile() && file.name.startsWith("in.json.") && temporaryId.safeParse(file.name.slice("in.json.".length)).success) {
+        unlinkSync(join(dir, file.name));
+      }
+    }
     this.fd = openSync(join(dir, "out.jsonl"), constants.O_APPEND | constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
     try {
       this.length = truncatePartial(this.fd);
-      let running = false;
       for (const { record, offset } of this.read(0)) {
-        if (record.n !== this.sequence + 1 || (record.k === "started") === running) throw new Error("Invalid Sprite log order");
-        this.index(offset);
-        running = record.k !== "x";
+        const requiresProvider = record.k === "o" || (record.k === "x" && !record.failed);
+        if (record.n !== this.sequence + 1 || requiresProvider !== this.running) throw new Error("Invalid Sprite log order");
+        this.index(offset, record);
       }
       this.recoverInput();
-      if (running) this.append({ k: "x", code: null, signal: null, lost: true, tailComplete: false, drain: "skipped" });
+      if (this.running) this.append({ k: "x", code: null, signal: null, lost: true, tailComplete: false, drain: "skipped" });
     } catch (error) {
       this.close();
       throw error;
@@ -67,12 +85,14 @@ export class RunnerStore {
 
   get lastApplied() { return this.applied; }
   get lastOut() { return this.sequence; }
+  get lastSize() { return this.size; }
 
   close(): void { closeSync(this.fd); }
 
-  private index(offset: number): void {
+  private index(offset: number, record: OutRecord): void {
     if (this.sequence % page === 0) this.offsets.push(offset);
     this.sequence++;
+    this.running = record.k !== "x";
   }
 
   private *read(start: number) {
@@ -105,7 +125,7 @@ export class RunnerStore {
     const line = encodeLine(record);
     writeFileSync(this.fd, line);
     fdatasyncSync(this.fd);
-    this.index(this.length);
+    this.index(this.length, record);
     this.length += Buffer.byteLength(line);
     return record;
   }
@@ -117,23 +137,50 @@ export class RunnerStore {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
       throw error;
     }
-    const { lastApplied, relaunchAfter } = checkpoint.parse(JSON.parse(contents));
+    const { lastApplied, relaunchAfter, epoch, size } = checkpoint.parse(JSON.parse(contents));
     this.applied = lastApplied;
+    this.epoch = epoch;
+    this.size = size;
     if (relaunchAfter !== undefined) this.save(this.sequence > relaunchAfter ? lastApplied + 1 : lastApplied);
   }
 
-  private save(lastApplied: number, relaunchAfter?: number): void {
-    replacePrivateFile(this.input, JSON.stringify({ lastApplied, relaunchAfter }));
+  private save(lastApplied: number, relaunchAfter?: number, epoch = this.epoch): void {
+    replacePrivateFile(this.input, JSON.stringify({ lastApplied, relaunchAfter, epoch, size: this.size }));
     const dir = openSync(this.dir, "r");
     try { fsyncSync(dir); } finally { closeSync(dir); }
     this.applied = lastApplied;
+    this.epoch = epoch;
   }
 
-  accept(frame: HostFrame, apply: (frame: HostFrame) => void): number {
-    if (frame.n !== this.applied + 1) return this.applied;
-    if (frame.k === "relaunch") this.save(this.applied, this.sequence);
-    apply(frame);
-    this.save(frame.n);
+  acceptEpoch(epoch: number): boolean {
+    if (epoch < this.epoch) return false;
+    if (epoch > this.epoch) this.save(this.applied, undefined, epoch);
+    return true;
+  }
+
+  async accept(frames: readonly HostFrame[], actions: RunnerActions, publish: (record: OutRecord) => void): Promise<number> {
+    let last = this.applied;
+    for (const frame of frames) {
+      if (frame.n !== last + 1) continue;
+      if (frame.k !== "relaunch") {
+        if (frame.k === "z") this.size = { cols: frame.cols, rows: frame.rows };
+        try { actions.apply(frame); } catch {}
+      } else if (!this.running) {
+        this.save(last, this.sequence);
+        let event: OutEvent;
+        try {
+          event = await actions.start(frame.argv);
+        } catch {
+          event = {
+            k: "x", code: null, signal: null, lost: false, tailComplete: false, drain: "skipped",
+            failed: "start", error: "Provider start failed",
+          };
+        }
+        publish(this.append(event));
+      }
+      last = frame.n;
+    }
+    if (last !== this.applied) this.save(last);
     return this.applied;
   }
 }

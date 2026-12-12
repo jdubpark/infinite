@@ -1,28 +1,32 @@
 import type { Duplex } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import {
-  encodeLine, helloSchema, hookReplySchema, hostFrameSchema, JsonLines, MAX_LINE_BYTES, runnerFrameSchema, welcomeSchema,
+  encodeLine, errorSchema, helloSchema, hookReplySchema, hostFrameSchema, JsonLines, MAX_LINE_BYTES, runnerFrameSchema,
+  signalSchema, SILENCE_MS, welcomeSchema,
   type HookReply, type HookRequest, type HostCommand, type HostFrame, type OutRecord, type Welcome,
 } from "./link-protocol.js";
+
+export type SpriteLinkState =
+  | { state: "up" }
+  | { state: "down"; error?: unknown }
+  | { state: "error" | "failed"; code: string; message: string };
 
 export interface SpriteLinkOptions {
   open: (signal: AbortSignal) => Duplex | Promise<Duplex>;
   outFrom: number;
+  epoch: number;
+  pingMs?: number;
+  silenceMs?: number;
   onRecord: (record: OutRecord) => void | Promise<void>;
   onHook: (request: HookRequest, signal: AbortSignal) => Promise<HookReply>;
-  onState?: (state: "up" | "down", error?: unknown) => void;
-}
-
-interface CachedReply {
-  reply: HookReply;
-  sent?: number;
+  onState?: (event: SpriteLinkState) => void;
 }
 
 export class SpriteLinkClient {
   private readonly stop = new AbortController();
   private readonly jobs = new Map<string, AbortController>();
-  private readonly replies = new Map<string, CachedReply | null>();
-  private readonly queue = new Map<number, HostFrame>();
+  private readonly replies = new Map<string, HookReply | "queued">();
+  private queue = new Map<number, HostFrame>();
   private delivered = Promise.resolve();
   private stream?: Duplex;
   private online = false;
@@ -30,9 +34,13 @@ export class SpriteLinkClient {
   private acknowledged = 0;
   private sent = 0;
   private cursor: number;
+  private readonly epoch: number;
+  private rejected?: { frame: number | "hello" | "ping"; count: number };
 
   constructor(private readonly options: SpriteLinkOptions) {
-    this.cursor = helloSchema.parse({ hello: { outFrom: options.outFrom, inNext: 1 } }).hello.outFrom;
+    const { epoch, outFrom } = helloSchema.shape.hello.shape;
+    this.epoch = epoch.parse(options.epoch);
+    this.cursor = outFrom.parse(options.outFrom);
     void this.connect();
   }
 
@@ -45,7 +53,7 @@ export class SpriteLinkClient {
   }
 
   resize(cols: number, rows: number): void { this.enqueue({ k: "z", cols, rows }); }
-  signal(signal: string): void { this.enqueue({ k: "s", signal }); }
+  signal(signal: string): void { this.enqueue({ k: "s", signal: signalSchema.shape.signal.parse(signal) }); }
   relaunch(argv: string[]): void { this.enqueue({ k: "relaunch", argv }); }
 
   close(): void {
@@ -57,14 +65,13 @@ export class SpriteLinkClient {
     this.queue.clear();
   }
 
-  private enqueue(command: HostCommand): number {
+  private enqueue(command: HostCommand): void {
     if (this.stop.signal.aborted) throw new Error("Sprite link closed");
     const n = this.acknowledged + this.queue.size + 1;
     const frame = hostFrameSchema.parse({ ...command, n });
     encodeLine(frame);
     this.queue.set(n, frame);
     this.flush();
-    return n;
   }
 
   private flush() {
@@ -79,50 +86,67 @@ export class SpriteLinkClient {
 
   private acknowledge(n: number) {
     if (n < this.acknowledged || n > this.sent) throw new Error("Invalid Sprite input acknowledgment");
-    while (this.acknowledged < n) this.queue.delete(++this.acknowledged);
+    while (this.acknowledged < n) {
+      const frame = this.queue.get(++this.acknowledged);
+      if (frame?.k === "hr") this.replies.delete(frame.id);
+      this.queue.delete(this.acknowledged);
+    }
   }
 
   private welcome({ hello: { lastApplied, pending } }: Welcome) {
-    if (!this.initialized) {
-      const unsent = [...this.queue.values()];
-      this.queue.clear();
-      this.acknowledged = lastApplied;
-      for (const frame of unsent) this.enqueue(frame);
-      this.initialized = true;
-    } else this.acknowledge(lastApplied);
+    if (this.initialized) this.acknowledge(lastApplied);
+    else this.acknowledged = lastApplied;
+    this.initialized = true;
+    if (this.rejected?.frame === "hello") this.rejected = undefined;
     this.sent = lastApplied;
     const waiting = new Set(pending.map(frame => frame.id));
     for (const id of this.jobs.keys()) if (!waiting.has(id)) this.cancel(id);
-    for (const id of this.replies.keys()) if (!waiting.has(id)) this.replies.set(id, null);
+    for (const id of this.replies.keys()) if (!waiting.has(id)) this.replies.delete(id);
+    const unsent = this.queue;
+    this.queue = new Map();
+    for (const frame of unsent.values()) {
+      if (frame.k === "hr" && !waiting.has(frame.id)) {
+        if (this.rejected?.frame === frame.n) this.rejected = undefined;
+        continue;
+      }
+      frame.n = lastApplied + this.queue.size + 1;
+      this.queue.set(frame.n, frame);
+    }
     this.online = true;
     this.flush();
     for (const frame of pending) this.hook(frame);
-    this.options.onState?.("up");
+    this.options.onState?.({ state: "up" });
   }
 
   private cancel(id: string) {
     this.jobs.get(id)?.abort();
     this.jobs.delete(id);
-    this.replies.set(id, null);
+    this.replies.delete(id);
   }
 
-  private answer(id: string, cached: CachedReply) {
-    if (!this.online || (cached.sent !== undefined && cached.sent > this.acknowledged)) return;
-    cached.sent = this.enqueue({ k: "hr", id, ...cached.reply });
+  private answer(id: string, reply: HookReply) {
+    this.jobs.delete(id);
+    if (!this.online || this.stream?.destroyed) {
+      this.replies.set(id, reply);
+      return;
+    }
+    this.replies.set(id, "queued");
+    this.enqueue({ k: "hr", id, ...reply });
   }
 
   private hook(frame: HookRequest) {
-    if (this.jobs.has(frame.id)) return;
-    const sent = this.replies.get(frame.id)?.sent;
-    if (sent !== undefined && sent > this.acknowledged) return;
-    const stream = this.stream;
+    const { id } = frame;
+    const cached = this.replies.get(id);
+    if (cached === "queued" || this.jobs.has(id)) return;
+    const job = new AbortController();
+    this.jobs.set(id, job);
     setImmediate(() => {
-      if (!this.online || stream !== this.stream || stream?.destroyed || this.jobs.has(frame.id)) return;
-      const cached = this.replies.get(frame.id);
-      if (cached === null) return;
-      if (cached) return this.answer(frame.id, cached);
-      const job = new AbortController();
-      this.jobs.set(frame.id, job);
+      if (job.signal.aborted) return;
+      if (!this.online || this.stream?.destroyed) {
+        this.jobs.delete(id);
+        return;
+      }
+      if (cached) return this.answer(id, cached);
       void this.handle(frame, job);
     });
   }
@@ -137,27 +161,59 @@ export class SpriteLinkClient {
       reply = { status: 500, type: "", body: "" };
     }
     if (job.signal.aborted) return;
-    this.jobs.delete(id);
-    const cached = { reply };
-    this.replies.set(id, cached);
-    this.answer(id, cached);
+    this.answer(id, reply);
+  }
+
+  private reject(error: { code: string; message: string }) {
+    const input = this.sent > this.acknowledged ? this.acknowledged + 1 : "ping";
+    const frame = this.online ? input : "hello";
+    const count = this.rejected?.frame === frame ? this.rejected.count + 1 : 1;
+    this.rejected = { frame, count };
+    this.options.onState?.({ state: "error", ...error });
+    if (count >= 3) {
+      this.close();
+      this.options.onState?.({ state: "failed", ...error });
+    }
   }
 
   private async receive(stream: Duplex) {
+    const silence = setTimeout(() => {
+      if (stream.readableLength) silence.refresh();
+      else stream.destroy(new Error("Sprite link timed out"));
+    }, this.options.silenceMs ?? SILENCE_MS);
+    const ping = setInterval(() => {
+      if (this.online && !stream.destroyed && !stream.writableNeedDrain) stream.write(encodeLine({ p: Date.now() }));
+    }, this.options.pingMs ?? 5000);
+    const clear = () => { clearTimeout(silence); clearInterval(ping); };
+    stream.once("close", clear);
+    try {
+      await this.read(stream, silence);
+    } finally {
+      clear();
+    }
+  }
+
+  private async read(stream: Duplex, silence: NodeJS.Timeout) {
     const lines = new JsonLines();
     let next = this.cursor + 1;
     let buffered = 0;
     stream.on("drain", () => this.flush());
-    stream.write(encodeLine({ hello: { outFrom: this.cursor, inNext: this.acknowledged + 1 } }));
+    stream.write(encodeLine({ hello: { v: 1, epoch: this.epoch, outFrom: this.cursor, inNext: this.acknowledged + 1 } }));
     for await (const bytes of stream) {
+      silence.refresh();
       for (const value of lines.push(Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes))) {
         if (this.stop.signal.aborted || stream.destroyed) return;
         if (!this.online) {
-          this.welcome(welcomeSchema.parse(value));
+          const welcome = welcomeSchema.safeParse(value);
+          if (!welcome.success) return this.reject(errorSchema.parse(value).e);
+          this.welcome(welcome.data);
           continue;
         }
         const frame = runnerFrameSchema.parse(value);
-        if ("ack" in frame) this.acknowledge(frame.ack);
+        if ("e" in frame) return this.reject(frame.e);
+        if ("q" in frame) {
+          if (this.rejected?.frame === "ping") this.rejected = undefined;
+        } else if ("ack" in frame) this.acknowledge(frame.ack);
         else if (frame.k === "h") this.hook(frame);
         else if (frame.k === "hc") this.cancel(frame.id);
         else if (frame.n >= next) {
@@ -193,7 +249,7 @@ export class SpriteLinkClient {
         this.online = false;
         this.stream?.destroy();
         this.stream = undefined;
-        if (!signal.aborted) this.options.onState?.("down", failure);
+        if (!signal.aborted) this.options.onState?.({ state: "down", error: failure });
       }
       if (signal.aborted) return;
       await this.delivered;

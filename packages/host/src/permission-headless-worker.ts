@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import type { Prompt, Signal } from "@infinite/attention";
 import { channelCall, CLASS_CHECK_MS, DECIDE_MS, type ChannelCall, type ChannelReply, type ChannelRequest, type IssuedDecision } from "./permission-headless.js";
 import { requesterNotice, type RejectCode } from "./permission-policy.js";
@@ -29,6 +30,7 @@ export interface ChannelWorkerHost {
   refusal(code: ChannelRefusalCode): Error;
   call?: typeof channelCall;
   now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
 }
 
 interface Deferred {
@@ -53,6 +55,12 @@ const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(valu
 const clean = (text: string, limit: number) => text.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, " ").trim().slice(0, limit);
 const callKey = (call: ChannelCall, inputHash: string) => `${call.agentId ?? ""}\n${call.toolName}\n${inputHash}`;
 export const OPEN_CALL_KEYS = 4096;
+
+function failedToConnect(error: unknown): boolean {
+  const failure = error as NodeJS.ErrnoException | undefined;
+  return (failure?.code === "ENOENT" || failure?.code === "ECONNREFUSED") &&
+    (failure.syscall === undefined || failure.syscall === "connect");
+}
 
 function readCall(body: unknown): (ChannelCall & { nativeSessionId?: string }) | undefined {
   if (!body || typeof body !== "object" || Array.isArray(body)) return undefined;
@@ -94,8 +102,33 @@ export class HeadlessChannelWorker {
 
   private stale(run: string | undefined) { return !this.running || run !== String(this.runs); }
 
-  private ask(request: ChannelRequest extends infer R ? R extends ChannelRequest ? Omit<R, "v" | "sessionId" | "token"> : never : never, timeoutMs: number): Promise<ChannelReply> {
-    return (this.host.call ?? channelCall)(this.host.socket, { v: 1, sessionId: this.host.sessionId, token: this.host.token, ...request } as ChannelRequest, timeoutMs);
+  private async ask(request: ChannelRequest extends infer R ? R extends ChannelRequest ? Omit<R, "v" | "sessionId" | "token"> : never : never, timeoutMs: number): Promise<ChannelReply> {
+    const message: ChannelRequest = { v: 1, sessionId: this.host.sessionId, token: this.host.token, ...request };
+    const call = this.host.call ?? channelCall, sleep = this.host.sleep ?? delay;
+    const now = this.host.now ?? (() => performance.now());
+    const start = now(), deadline = start + timeoutMs, retryUntil = start + Math.min(8_000, timeoutMs);
+    const run = String(this.run);
+    let timer: NodeJS.Timeout | undefined;
+    const expired = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("The permission channel did not answer in time")), timeoutMs);
+    });
+    try {
+      let at = start;
+      for (let backoff = 100; at < retryUntil; backoff = Math.min(1_000, backoff * 2)) {
+        try {
+          const reply = await Promise.race([call(this.host.socket, message, deadline - at), expired]);
+          if (now() >= deadline) break;
+          return reply;
+        } catch (error) {
+          const remaining = retryUntil - now();
+          if (!failedToConnect(error) || remaining <= 0) throw error;
+          await Promise.race([sleep(Math.min(backoff, remaining)), expired]);
+          if (message.op !== "delivery" && this.stale(run)) throw error;
+          at = now();
+        }
+      }
+      throw new Error("The permission channel is unavailable");
+    } finally { clearTimeout(timer); }
   }
 
   private delivery(issued: Partial<IssuedDecision> | undefined, kind: PermissionDelivery["kind"], detail: string) {

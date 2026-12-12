@@ -81,6 +81,11 @@ export class TeamPermissionAgent {
     this.removeAgentSource?.();
     const delivery = services.delivery as { addSource?(source: PermissionDeliverySource): () => void } | undefined;
     this.removeAgentSource = delivery?.addSource?.({ claims: (sessionId, promptId) => this.agentClaims(sessionId, promptId) });
+    this.agentSwitched.clear();
+    for (const stored of this.host.records.values()) {
+      if (this.agentEligible(stored) && !this.coordinatorReviewsLive(stored) && !stored.unfencedAnswers?.length)
+        this.agentSwitched.add(stored.run.id);
+    }
   }
   agentEligible(stored: Stored): boolean {
     const services = this.permissionAgent, run = stored.run;

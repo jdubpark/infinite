@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -30,6 +31,8 @@ CONTEXT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./-]{0,99}\Z", re.ASCII)
 MAX_BODY = 1_000_000
 MAX_ATTEMPTS = 2
 MAX_CAPACITY_OUTPUT = 1024 * 1024
+PREEMPT_POLL_SECONDS = 0.5
+LAUNCHER_TIMEOUT_SECONDS = 24 * 60 * 60
 
 
 class RevisionError(RuntimeError):
@@ -471,7 +474,102 @@ def preserve_terminal_evidence(job_path: Path, job: dict) -> dict:
 
 
 def verification_attempts(job: dict) -> int:
-    return max(0, int(job.get("attempts", 0)) - int(job.get("admissionWaits", 0)))
+    return max(0, int(job.get("attempts", 0)) - int(job.get("admissionWaits", 0)) - int(job.get("preemptions", 0)))
+
+
+def wait_without_reaping(proc: subprocess.Popen):
+    return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+
+
+def exit_code_from_waitid(status) -> int:
+    return int(status.si_status) if status.si_code == os.CLD_EXITED else -int(status.si_status)
+
+
+def stop_unreaped_group(proc: subprocess.Popen, *, grace_seconds: float) -> int:
+    status = wait_without_reaping(proc)
+    if status is None:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            proc.terminate()
+        deadline = time.monotonic() + grace_seconds
+        status = wait_without_reaping(proc)
+        while status is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+            status = wait_without_reaping(proc)
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+    time.sleep(0.1)
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        if status is None:
+            proc.kill()
+    reaped = proc.wait()
+    if status is not None:
+        return exit_code_from_waitid(status)
+    return int(reaped if reaped is not None else 0)
+
+
+def job_superseded_in_flight(config: dict, state: Path, job_path: Path, queue_lock_path: Path, digest: str) -> bool:
+    with queue_lock_path.open("a+b") as queue_lock:
+        fcntl.flock(queue_lock, fcntl.LOCK_EX)
+        current = json.loads(job_path.read_text(encoding="utf-8"))
+        heads = load_heads(config, state)
+        return current.get("superseded") is True or HEADS.is_superseded(current, heads, digest)
+
+
+def execute_launcher(launcher_args: list[str], snapshot: Path, config: dict, state: Path,
+                     job_path: Path, queue_lock_path: Path, job: dict, digest: str) -> tuple[int, bytes, bool]:
+    if not hasattr(os, "waitid") or not hasattr(os, "WNOWAIT"):
+        raise RevisionError("safe launcher group supervision requires waitid(WNOWAIT)")
+    with tempfile.NamedTemporaryFile(dir=state, prefix=job_path.stem + ".active-") as output:
+        proc = subprocess.Popen(
+            launcher_args,
+            cwd=snapshot,
+            env=verifier_env(config),
+            stdout=output,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        preempted = False
+        timed_out = False
+        exit_code = 0
+        deadline = time.monotonic() + LAUNCHER_TIMEOUT_SECONDS
+        next_check = time.monotonic() + PREEMPT_POLL_SECONDS
+        try:
+            while True:
+                status = wait_without_reaping(proc)
+                if status is not None:
+                    exit_code = stop_unreaped_group(proc, grace_seconds=0.2)
+                    break
+                now = time.monotonic()
+                if now >= deadline:
+                    timed_out = True
+                    exit_code = stop_unreaped_group(proc, grace_seconds=2.0)
+                    break
+                if now >= next_check:
+                    if job_superseded_in_flight(config, state, job_path, queue_lock_path, digest):
+                        preempted = True
+                        exit_code = stop_unreaped_group(proc, grace_seconds=2.0)
+                        break
+                    next_check = time.monotonic() + PREEMPT_POLL_SECONDS
+                time.sleep(min(0.05, max(0.0, min(deadline, next_check) - time.monotonic())))
+        except BaseException:
+            if proc.returncode is None:
+                stop_unreaped_group(proc, grace_seconds=1.0)
+            raise
+        output_bytes = record_output(output, job_path, job)
+        if timed_out:
+            raise subprocess.TimeoutExpired(launcher_args, LAUNCHER_TIMEOUT_SECONDS)
+        return exit_code, output_bytes, preempted
 
 
 def is_capacity_wait_recoverable(job_path: Path, job: dict, config: dict) -> bool:
@@ -530,6 +628,7 @@ def run_job(config: dict, state: Path, job_path: Path, api: str) -> None:
             job["attempts"] = int(job.get("attempts", 0)) + 1
             job["startedAt"] = int(time.time())
             atomic_json(job_path, job)
+        preempted = False
         validated_capacity_wait = False
         try:
             if launcher_digest(Path(config["launcher"])) != config["launcherSha256"]:
@@ -542,41 +641,57 @@ def run_job(config: dict, state: Path, job_path: Path, api: str) -> None:
             receipt_dir = effective_state_home() / config["workspace"] / "cloud-check/receipts"
             prior_receipts = {path.name for path in receipt_dir.iterdir()} if receipt_dir.is_dir() else set()
             try:
-                with tempfile.NamedTemporaryFile(dir=state, prefix=job_path.stem + ".active-") as output:
-                    completed = subprocess.run(launcher_args, cwd=snapshot, env=verifier_env(config), stdout=output, stderr=subprocess.STDOUT, check=False, timeout=24 * 60 * 60)
-                    output_bytes = record_output(output, job_path, job)
+                exit_code, output_bytes, preempted = execute_launcher(
+                    launcher_args, snapshot, config, state, job_path, queue_lock_path, job, digest,
+                )
             finally:
                 shutil.rmtree(snapshot, ignore_errors=True)
-            exit_code = completed.returncode
-            job["launcherExit"] = exit_code
-            job["runner"] = config["runner"]
-            job["profileSha256"] = config["profileSha256"]
-            job["commandSha256"] = hashlib.sha256(json.dumps(check, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
-            current_receipts = {path.name for path in receipt_dir.iterdir()} if receipt_dir.is_dir() else set()
-            candidate_receipts = {name for name in current_receipts - prior_receipts if name.endswith(".json")}
-            if confirmed_capacity_wait(job_path, job, config, candidate_receipts):
-                validated_capacity_wait = True
-            else:
-                record = verify_receipt(config, sha, exit_code, output_bytes, check, mode, prior_receipts)
-                job["result"] = "success" if exit_code == 0 else "failure"
-                job["description"] = "Cloud verification passed" if exit_code == 0 else "Cloud verification failed"
-                job["receiptSha256"] = hashlib.sha256(json.dumps(record, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            if not preempted:
+                job["launcherExit"] = exit_code
+                job["runner"] = config["runner"]
+                job["profileSha256"] = config["profileSha256"]
+                job["commandSha256"] = hashlib.sha256(json.dumps(check, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
+                current_receipts = {path.name for path in receipt_dir.iterdir()} if receipt_dir.is_dir() else set()
+                candidate_receipts = {name for name in current_receipts - prior_receipts if name.endswith(".json")}
+                if confirmed_capacity_wait(job_path, job, config, candidate_receipts):
+                    validated_capacity_wait = True
+                else:
+                    record = verify_receipt(config, sha, exit_code, output_bytes, check, mode, prior_receipts)
+                    job["result"] = "success" if exit_code == 0 else "failure"
+                    job["description"] = "Cloud verification passed" if exit_code == 0 else "Cloud verification failed"
+                    job["receiptSha256"] = hashlib.sha256(json.dumps(record, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         except Exception as error:
+            preempted = False
             job["result"] = "error"
             job["runner"] = config["runner"]
             job["profileSha256"] = config["profileSha256"]
             job["description"] = "Cloud verification could not complete"
             job["error"] = f"{type(error).__name__}: {str(error)[:500]}"
-        if validated_capacity_wait:
-            job["admissionWaits"] = int(job.get("admissionWaits", 0)) + 1
-            job["lastAdmissionWaitAt"] = int(time.time())
-            for key in ("result", "description", "error", "completedAt", "publishedResult"):
-                job.pop(key, None)
-        else:
-            job["completedAt"] = int(time.time())
         with queue_lock_path.open("a+b") as queue_lock:
             fcntl.flock(queue_lock, fcntl.LOCK_EX)
             current = json.loads(job_path.read_text(encoding="utf-8"))
+            heads = load_heads(config, state)
+            superseded_now = current.get("superseded") is True or HEADS.is_superseded(current, heads, digest)
+            if preempted or superseded_now:
+                for key in ("attempts", "startedAt", "outputSha256", "outputBytes"):
+                    if key in job:
+                        current[key] = job[key]
+                current["preemptions"] = int(current.get("preemptions", 0)) + 1
+                current["lastPreemptedAt"] = int(time.time())
+                for key in ("result", "description", "error", "completedAt", "publishedResult"):
+                    current.pop(key, None)
+                if superseded_now:
+                    apply_superseded(config, job_path, current, api)
+                else:
+                    atomic_json(job_path, current)
+                return
+            if validated_capacity_wait:
+                job["admissionWaits"] = int(job.get("admissionWaits", 0)) + 1
+                job["lastAdmissionWaitAt"] = int(time.time())
+                for key in ("result", "description", "error", "completedAt", "publishedResult"):
+                    job.pop(key, None)
+            else:
+                job["completedAt"] = int(time.time())
             for key, value in job.items():
                 if key != "deliveries":
                     current[key] = value

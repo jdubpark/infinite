@@ -112,7 +112,7 @@ async function main() {
     if (scenario === "bootstrap-goal" && progress.completed === 0)
       await until(() => existsSync(join(receipts, "release-first-implementation")));
     const model = process.argv[process.argv.indexOf("--model") + 1];
-    if (cycleScenario && progress.completed === 0 && model !== "gpt-6-astra") {
+    if (cycleScenario && progress.completed === 0 && !/^gpt-6(?:\.[0-9]+)?-astra$/.test(model ?? "")) {
       writeFileSync("features/progress.json", JSON.stringify({ completed: 0, draft: "Step prepared by the light worker" }) + "\n");
       await report({ kind: "escalate", agentProfileId: "strong", reason: "The partial step needs stronger reasoning; inspect the existing draft" });
       return;

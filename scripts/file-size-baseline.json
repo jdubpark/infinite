@@ -20,9 +20,7 @@
     "tests/halt.test.ts": 1211,
     "tests/intake-slack.test.ts": 1644,
     "tests/intake.test.ts": 1535,
-    "tests/missions.test.ts": 2576,
     "tests/outcome-store.test.ts": 1612,
-    "tests/team-events.test.ts": 1779,
-    "tests/teams.test.ts": 3434
+    "tests/team-events.test.ts": 1779
   }
 }

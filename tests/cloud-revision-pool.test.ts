@@ -1,0 +1,476 @@
+import assert from "node:assert/strict";
+import { execFile, execFileSync, spawn } from "node:child_process";
+import { createHash, createHmac } from "node:crypto";
+import {
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
+} from "node:fs";
+import { createServer, type Server } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+
+const controller = fileURLToPath(new URL("../scripts/cloud-revision.py", import.meta.url));
+const primary = "fixture-runner";
+const secondary = "fixture-runner-2";
+const runners = [primary, secondary];
+const loopback = "127.0.0.1";
+const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
+const readJson = (path: string) => JSON.parse(readFileSync(path, "utf8"));
+
+const launcherSource = `#!/usr/bin/env python3
+import hashlib, json, os, signal, subprocess, sys, tempfile, time
+from pathlib import Path
+
+root = Path(os.environ["XDG_STATE_HOME"])
+sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+origin = subprocess.check_output(["git", "remote", "get-url", "origin"], text=True).strip()
+runner = sys.argv[sys.argv.index("--runner") + 1]
+other = "${primary}" if runner == "${secondary}" else "${secondary}"
+mode = (root / sha).read_text()
+with (root / "calls").open("a") as calls:
+    print(sha, runner, file=calls)
+
+def wait_for(path):
+    deadline = time.monotonic() + 30
+    while not path.exists():
+        if time.monotonic() >= deadline:
+            raise SystemExit("missing " + path.name)
+        time.sleep(0.02)
+
+def stopped(signum, frame):
+    (root / (sha + ".stopped")).touch()
+    raise SystemExit(143)
+
+if mode.startswith("barrier"):
+    ready = root / (runner + ".ready")
+    ready.touch(exist_ok=False)
+    try:
+        wait_for(root / (other + ".ready"))
+        (root / (runner + ".seen")).touch()
+        wait_for(root / (other + ".seen"))
+    finally:
+        ready.unlink()
+elif mode == "hold":
+    signal.signal(signal.SIGTERM, stopped)
+    (root / (sha + ".running")).touch()
+    wait_for(root / (sha + ".release"))
+
+receipts = root / "fixture-workspace" / "cloud-check" / "receipts"
+receipts.mkdir(mode=0o700, parents=True, exist_ok=True)
+command = json.dumps(["npm", "run", "check"], separators=(",", ":"))
+guest = {"base": sha, "snapshot": sha, "envelope": sha, "exit": 0, "mode": "npm",
+         "commandSha256": hashlib.sha256(command.encode()).hexdigest(), "profile": {},
+         "machine": "fixture-machine", "engine": "fixture-engine"}
+reported = other if mode in ("barrier-wrong", "barrier-busy", "busy") else runner
+receipt = {"version": 1, "current": True, "base": sha, "workspace": "fixture-workspace",
+           "project": hashlib.sha256(origin.encode()).hexdigest(), "exit": 0, "worktreeChanges": 0,
+           "envelope": sha, "runs": [{"runner": reported, "receipt": guest}]}
+with tempfile.NamedTemporaryFile(mode="w", dir=receipts, delete=False) as temp:
+    json.dump(receipt, temp)
+prefix = "other-check." if mode in ("barrier-busy", "busy") else ""
+path = receipts / (prefix + sha + "." + reported + ".json")
+os.replace(temp.name, path)
+if mode in ("barrier-busy", "busy"):
+    print("Dispatch to " + runner + " (archive SHA-256 " + "a" * 64 + ")")
+    print("Runner " + runner + " is busy; checkout not sent")
+    print("cloud-check: workspace runner pool remained busy until the capacity wait expired")
+    raise SystemExit(2)
+print("RECEIPT " + str(path))
+`;
+
+function enrollment(t: TestContext) {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "cloud-revision-pool-")));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const stateDirectory = join(dir, "state");
+  const launcher = join(dir, "scripts", "launcher");
+  const configPath = join(dir, "config.json");
+  mkdirSync(join(dir, "scripts", "cloud-check"), { recursive: true });
+  writeFileSync(join(dir, "scripts", "cloud-check", "linux-runner.json"), "{}");
+  writeFileSync(launcher, launcherSource, { mode: 0o700 });
+  const config = {
+    repository: "fixture/project", workspace: "fixture-workspace", origin: join(dir, "origin.git"),
+    runner: primary, refs: ["refs/heads/main"], mode: "npm", command: ["npm", "run", "check"],
+    context: "cloud/check", profileSha256: sha256("{}"), snapshotRoot: dir, stateDirectory, launcher,
+    webhookSecretFile: join(dir, "secret"), githubTokenFile: join(dir, "token"),
+  };
+  writeFileSync(config.webhookSecretFile, "fixture-secret", { mode: 0o600 });
+  writeFileSync(config.githubTokenFile, "fixture-token", { mode: 0o600 });
+  const configure = (pool?: unknown) => writeFileSync(configPath, JSON.stringify({ ...config, runners: pool }), { mode: 0o600 });
+  const args = [controller, "--config", configPath];
+  const env = { ...process.env, XDG_STATE_HOME: dir, NO_PROXY: loopback, no_proxy: loopback };
+  const once = (api?: string) => new Promise<{ code: number | string; stderr: string }>(resolve => {
+    execFile("python3", [...args, "--once", ...(api ? ["--api", api] : [])],
+      { env, encoding: "utf8", timeout: 45000 }, (error, _stdout, stderr) => {
+        resolve({ code: error ? error.code ?? 1 : 0, stderr });
+      });
+  });
+  return { dir, config, configure, args, env, once };
+}
+
+test("one runner keeps the original enrollment pin and invalid pools fail before scheduling", async t => {
+  const { config, configure, once } = enrollment(t);
+  configure();
+  assert.deepEqual(await once(), { code: 0, stderr: "" });
+  const pin = join(config.stateDirectory, "enrollment.json");
+  const launcherSha256 = sha256(JSON.stringify([sha256(launcherSource), null, null, null, null, null, null, null, config.profileSha256]));
+  const keys = ["command", "context", "launcherSha256", "mode", "origin", "profileSha256", "refs", "repository", "runner", "workspace"];
+  const legacyDigest = sha256(JSON.stringify({ ...config, launcherSha256 }, keys));
+  assert.equal(readJson(pin).digest, legacyDigest);
+  configure([primary]);
+  assert.deepEqual(await once(), { code: 0, stderr: "" });
+  assert.equal(readJson(pin).digest, legacyDigest);
+  for (const invalid of [null, primary, {}, [], [secondary, primary], [primary, primary], [primary, 1], [primary, []],
+    [primary, ""], [primary, "../runner"], [primary, "a".repeat(101)]]) {
+    configure(invalid);
+    const result = await once();
+    assert.equal(result.code, 2, JSON.stringify(invalid));
+    assert.match(result.stderr, /runners must/);
+  }
+  configure(runners);
+  const changed = await once();
+  assert.equal(changed.code, 2);
+  assert.match(changed.stderr, /enrollment changed/);
+});
+
+async function waitFor(label: string, ready: () => boolean | Promise<boolean>) {
+  const deadline = Date.now() + 20000;
+  while (!(await ready())) {
+    assert.ok(Date.now() < deadline, `Timed out waiting for ${label}`);
+    await delay(25);
+  }
+}
+
+async function listen(server: Server) {
+  await new Promise<void>(resolve => server.listen(0, loopback, resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  return address.port;
+}
+
+async function poolHarness(t: TestContext) {
+  const { dir, config, configure, args, env, once } = enrollment(t);
+  configure(runners);
+  execFileSync("git", ["init", "--bare", "--quiet", "--template=", config.origin]);
+  const git = (...args: string[]) => execFileSync("git", ["-C", config.origin, "-c", "user.name=Fixture",
+    "-c", "user.email=fixture@example.invalid", ...args], { encoding: "utf8", input: "" }).trim();
+  const tree = git("mktree");
+  let sequence = 0;
+  function revision(mode: "barrier" | "hold" | "pass" | "barrier-wrong" | "barrier-busy" | "busy") {
+    const label = `revision-${++sequence}`;
+    const sha = git("commit-tree", tree, "-m", label);
+    git("update-ref", `refs/heads/${label}`, sha);
+    writeFileSync(join(dir, sha), mode);
+    return sha;
+  }
+
+  const published: Array<{ sha: string; state: string }> = [];
+  let failNextPublishes = 0;
+  const api = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const sha = req.url?.match(/^\/repos\/fixture\/project\/statuses\/([0-9a-f]+)$/)?.[1];
+    if (!sha) return res.writeHead(404).end();
+    if (failNextPublishes > 0) {
+      failNextPublishes -= 1;
+      return res.writeHead(503).end("temporarily unavailable");
+    }
+    published.push({ sha, state: JSON.parse(body).state });
+    res.writeHead(201).end("{}");
+  });
+  const url = `http://${loopback}:${await listen(api)}`;
+  t.after(() => { api.close(); });
+  let port = 0;
+  let server: ReturnType<typeof spawn> | undefined;
+  let stderr = "";
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const reservation = createServer();
+    port = await listen(reservation);
+    await new Promise<void>(resolve => reservation.close(() => resolve()));
+    stderr = "";
+    const candidate = spawn("python3", [...args, "--serve", "--port", String(port), "--api", url], { env });
+    candidate.stderr.on("data", chunk => { stderr += chunk; });
+    const candidateUrl = `http://${loopback}:${port}/github-webhook`;
+    let bound = false;
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline && candidate.exitCode === null) {
+      bound = await fetch(candidateUrl, { method: "POST", body: "" }).then(res => res.status === 401, () => false);
+      if (bound) break;
+      await delay(25);
+    }
+    if (bound) {
+      server = candidate;
+      break;
+    }
+    if (candidate.exitCode === null) candidate.kill("SIGTERM");
+  }
+  assert.ok(server, stderr || "webhook receiver failed to bind");
+  const activeServer = server;
+  t.after(async () => {
+    if (activeServer.exitCode !== null || activeServer.signalCode !== null) return;
+    const exited = new Promise<void>(resolve => activeServer.once("exit", () => resolve()));
+    activeServer.kill("SIGTERM");
+    await exited;
+  });
+  const webhook = `http://${loopback}:${port}/github-webhook`;
+  const repo = { full_name: config.repository };
+  let delivery = 0;
+  async function send(sha: string, action?: "opened" | "synchronize" | "closed", ref = "feature") {
+    const body = JSON.stringify(action ? {
+      repository: repo, action, pull_request: { base: { ref: "main", repo }, head: { ref, sha, repo } },
+    } : { repository: repo, ref: "refs/heads/main", after: sha });
+    const response = await fetch(webhook, {
+      method: "POST", body, headers: {
+        "x-github-event": action ? "pull_request" : "push", "x-github-delivery": `delivery-${++delivery}`,
+        "x-hub-signature-256": "sha256=" + createHmac("sha256", "fixture-secret").update(body).digest("hex"),
+      },
+    });
+    assert.equal(response.status, 202, await response.text());
+  }
+  const jobs = join(config.stateDirectory, "jobs");
+  const job = (sha: string) => readdirSync(jobs).filter(name => name.endsWith(".json"))
+    .map(name => readJson(join(jobs, name))).find(entry => entry.sha === sha);
+  const statuses = (sha: string) => published.filter(row => row.sha === sha).map(row => row.state);
+  const calls = () => readFileSync(join(dir, "calls"), "utf8").trim().split("\n");
+  const running = (sha: string) => waitFor(`launcher for ${sha}`, () => existsSync(join(dir, sha + ".running")));
+  const release = (sha: string) => writeFileSync(join(dir, sha + ".release"), "");
+  const setMode = (sha: string, mode: "pass" | "busy") => writeFileSync(join(dir, sha), mode);
+  const failPublishes = (count: number) => { failNextPublishes = count; };
+  const spawnOnce = () => spawn("python3", [...args, "--once", "--api", url], { env });
+  const success = (sha: string, runner: string) => {
+    const result = job(sha);
+    assert.equal(result.runner, runner);
+    assert.equal(result.publishedResult, "success", result.error);
+    assert.match(result.receiptSha256, /^[0-9a-f]{64}$/);
+    const receipt = readJson(join(dir, config.workspace, "cloud-check", "receipts", `${sha}.${runner}.json`));
+    assert.equal(receipt.runs[0].runner, runner);
+    assert.deepEqual(statuses(sha), ["pending", "success"]);
+  };
+  return {
+    dir, state: config.stateDirectory, revision, setMode, failPublishes, send, job, statuses,
+    calls, running, release, success, once: () => once(url), spawnOnce,
+  };
+}
+
+test("queued PR and branch launchers rendezvous on distinct guests in priority order", async t => {
+  const h = await poolHarness(t);
+  const main = h.revision("barrier");
+  const pr = h.revision("barrier");
+  await h.send(main);
+  await h.send(pr, "opened");
+  assert.deepEqual(await h.once(), { code: 0, stderr: "" });
+  assert.deepEqual(h.calls().sort(), [`${pr} ${primary}`, `${main} ${secondary}`].sort());
+  h.success(pr, primary);
+  h.success(main, secondary);
+});
+
+test("a PR arriving during main uses the idle guest and its replacement preempts it before main finishes", async t => {
+  const h = await poolHarness(t);
+  const main = h.revision("hold");
+  const old = h.revision("hold");
+  const next = h.revision("pass");
+  await h.send(main);
+  const worker = h.once();
+  try {
+    await h.running(main);
+    await h.send(old, "opened");
+    await h.running(old);
+    await h.send(next, "synchronize");
+    await waitFor("replacement status", () => h.statuses(next).includes("success"));
+    assert.deepEqual(h.statuses(main), ["pending"]);
+    assert.ok(existsSync(join(h.dir, old + ".stopped")));
+    assert.equal(h.job(old).preemptions, 1);
+    assert.equal(h.job(old).supersededPublished, true);
+    assert.deepEqual(h.statuses(old), ["pending", "error"]);
+    assert.deepEqual(h.calls(), [`${main} ${primary}`, `${old} ${secondary}`, `${next} ${secondary}`]);
+  } finally {
+    h.release(main);
+    h.release(old);
+    await worker;
+  }
+  assert.deepEqual(await worker, { code: 0, stderr: "" });
+  h.success(main, primary);
+  h.success(next, secondary);
+});
+
+test("overlapping timer invocations skip leased jobs and busy guests without waiting for release", async t => {
+  const h = await poolHarness(t);
+  const main = h.revision("hold");
+  const first = h.revision("hold");
+  const stale = h.revision("pass");
+  const queued = h.revision("pass");
+  await h.send(main);
+  const worker = h.once();
+  try {
+    await h.running(main);
+    assert.deepEqual(await h.once(), { code: 0, stderr: "" });
+    assert.deepEqual(h.calls(), [`${main} ${primary}`]);
+    await h.send(first, "opened");
+    await h.running(first);
+    await h.send(stale, "opened", "another-feature");
+    await h.send(queued, "synchronize", "another-feature");
+    assert.deepEqual(await h.once(), { code: 0, stderr: "" });
+    await waitFor("superseded status with no idle guest", () => h.job(stale).supersededPublished);
+    assert.deepEqual(h.statuses(stale), ["pending", "error"]);
+    assert.deepEqual(h.calls(), [`${main} ${primary}`, `${first} ${secondary}`]);
+    assert.equal(h.job(queued).attempts, 0);
+    h.release(first);
+    await waitFor("queued status", () => h.statuses(queued).includes("success"));
+    assert.deepEqual(h.statuses(main), ["pending"]);
+  } finally {
+    h.release(first);
+    h.release(main);
+    await worker;
+  }
+  assert.deepEqual(await worker, { code: 0, stderr: "" });
+  h.success(main, primary);
+  h.success(first, secondary);
+  h.success(queued, secondary);
+});
+
+test("legacy same-owner job locks tighten to 0600 while unsafe runner or symlink locks fail closed", async t => {
+  const h = await poolHarness(t);
+  const legacy = h.revision("pass");
+  await h.send(legacy);
+  const jobs = join(h.state, "jobs");
+  const legacyFile = readdirSync(jobs).find(name => name.endsWith(".json"));
+  assert.ok(legacyFile);
+  const worker = join(jobs, legacyFile.replace(/\.json$/, ".worker.lock"));
+  const queue = join(jobs, legacyFile.replace(/\.json$/, ".queue.lock"));
+  chmodSync(worker, 0o644);
+  chmodSync(queue, 0o644);
+  assert.deepEqual(await h.once(), { code: 0, stderr: "" });
+  assert.equal(statSync(worker).mode & 0o077, 0);
+  assert.equal(statSync(queue).mode & 0o077, 0);
+  h.success(legacy, primary);
+
+  const main = h.revision("pass");
+  await h.send(main);
+  const runner = join(h.state, "runners", primary + ".lock");
+  chmodSync(runner, 0o644);
+  const unsafe = await h.once();
+  assert.equal(unsafe.code, 1);
+  assert.match(unsafe.stderr, /unsafe permissions/);
+  assert.equal(h.job(main).attempts, 0);
+  unlinkSync(runner);
+  symlinkSync(join(h.state, "enrollment.json"), runner);
+  const linked = await h.once();
+  assert.equal(linked.code, 1);
+  assert.match(linked.stderr, /cannot be opened safely/);
+  assert.equal(h.job(main).attempts, 0);
+});
+
+test("a secondary guest capacity wait can retry on the primary and a different guest's receipt never passes", async t => {
+  const h = await poolHarness(t);
+  const main = h.revision("barrier-busy");
+  const pr = h.revision("barrier-wrong");
+  await h.send(main);
+  await h.send(pr, "opened");
+  assert.deepEqual(await h.once(), { code: 0, stderr: "" });
+  assert.equal(h.job(pr).runner, primary);
+  assert.match(h.job(pr).error, /receipt does not identify the enrolled guest/);
+  assert.deepEqual(h.statuses(pr), ["pending", "error"]);
+  assert.equal(h.job(main).runner, secondary);
+  assert.equal(h.job(main).admissionWaits, 1);
+  assert.equal(h.job(main).attempts, 1);
+  assert.deepEqual(h.statuses(main), ["pending"]);
+  writeFileSync(join(h.dir, main), "pass");
+  assert.deepEqual(await h.once(), { code: 0, stderr: "" });
+  assert.equal(h.job(main).attempts, 2);
+  h.success(main, primary);
+});
+
+test("seeded two-guest pool simulation preserves head invariants across supersessions, capacity waits, publish faults, and killed workers", async t => {
+  for (const seed of [17, 42, 99]) {
+    let rng = seed;
+    const nextInt = (limit: number) => {
+      rng = (rng * 1664525 + 1013904223) >>> 0;
+      return rng % limit;
+    };
+    const h = await poolHarness(t);
+    let mainTip: string | undefined;
+    const openPrs = new Map<string, string>();
+    const superseded = new Set<string>();
+    const busyShas = new Set<string>();
+    const refs = ["pr-alpha", "pr-beta", "pr-gamma"];
+
+    for (let step = 0; step < 10; step += 1) {
+      const op = nextInt(5);
+      if (op === 0 || (!mainTip && openPrs.size === 0)) {
+        const mode = nextInt(3) === 0 ? "busy" : "pass";
+        const sha = h.revision(mode);
+        if (mode === "busy") busyShas.add(sha);
+        if (mainTip) superseded.add(mainTip);
+        mainTip = sha;
+        await h.send(sha);
+      } else if (op === 1 || op === 2) {
+        const ref = refs[nextInt(refs.length)];
+        const prev = openPrs.get(ref);
+        const mode = nextInt(3) === 0 ? "busy" : "pass";
+        const sha = h.revision(mode);
+        if (mode === "busy") busyShas.add(sha);
+        if (prev) superseded.add(prev);
+        openPrs.set(ref, sha);
+        await h.send(sha, prev ? "synchronize" : "opened", ref);
+      } else if (op === 3 && openPrs.size > 0) {
+        const entries = [...openPrs.entries()];
+        const [ref, sha] = entries[nextInt(entries.length)];
+        openPrs.delete(ref);
+        superseded.add(sha);
+        await h.send(sha, "closed", ref);
+      } else {
+        if (nextInt(3) === 0) h.failPublishes(1);
+        if (nextInt(4) === 0) {
+          const crashSha = h.revision("hold");
+          const prev = openPrs.get("pr-crash");
+          if (prev) superseded.add(prev);
+          openPrs.set("pr-crash", crashSha);
+          await h.send(crashSha, prev ? "synchronize" : "opened", "pr-crash");
+          const proc = h.spawnOnce();
+          await h.running(crashSha);
+          proc.kill("SIGKILL");
+          await new Promise<void>(resolve => proc.once("exit", () => resolve()));
+          h.setMode(crashSha, "pass");
+          h.release(crashSha);
+        } else {
+          await h.once();
+        }
+      }
+    }
+
+    for (const sha of busyShas) h.setMode(sha, "pass");
+    h.failPublishes(0);
+    for (let drain = 0; drain < 4; drain += 1) {
+      const res = await h.once();
+      assert.equal(res.code, 0, `seed ${seed} drain ${drain}: ${res.stderr}`);
+    }
+
+    const activeHeads = new Set<string>([
+      ...(mainTip ? [mainTip] : []),
+      ...openPrs.values(),
+    ]);
+    for (const sha of activeHeads) {
+      const record = h.job(sha);
+      assert.ok(record, `seed ${seed} missing job for active head ${sha}`);
+      assert.ok(runners.includes(record.runner), `seed ${seed} invalid runner ${record.runner}`);
+      assert.equal(record.result, "success", `seed ${seed} active head ${sha} failed: ${record.error}`);
+      assert.equal(record.publishedResult, "success", `seed ${seed} active head ${sha} unpublished`);
+      assert.equal(h.statuses(sha).at(-1), "success", `seed ${seed} final status for ${sha}`);
+    }
+    for (const sha of superseded) {
+      if (activeHeads.has(sha)) continue;
+      const record = h.job(sha);
+      if (!record) continue;
+      if (record.result === "success") {
+        assert.ok(runners.includes(record.runner));
+      } else {
+        assert.equal(record.superseded, true, `seed ${seed} unverified superseded head ${sha}`);
+        if (record.pendingPublished) {
+          assert.equal(record.supersededPublished, true, `seed ${seed} superseded status unpublished for ${sha}`);
+          assert.equal(h.statuses(sha).at(-1), "error", `seed ${seed} superseded final status for ${sha}`);
+        }
+      }
+    }
+  }
+});

@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -169,7 +169,10 @@ export async function startSyncService(options: SyncServiceOptions): Promise<Syn
   const publisherId = existingPublisher ?? randomUUID();
   if (!existingPublisher) writePublisherId(validated.stateFile, publisherId);
   const serviceOptions = { ...validated, publisherId };
-  const file = fileURLToPath(import.meta.url);
+  const built = import.meta.url.endsWith(".ts") && process.env.INFINITE_PRECOMPILED_HOST === "1"
+    ? fileURLToPath(new URL("../dist/sync-service.js", import.meta.url))
+    : undefined;
+  const file = built && existsSync(built) ? built : fileURLToPath(import.meta.url);
   const child = spawn(process.execPath, [...(file.endsWith(".ts") ? ["--import", import.meta.resolve("tsx")] : []), file, "--sync-service"], {
     cwd: validated.root, detached: true, stdio: ["ignore", "ignore", "ignore", "ipc"],
   });

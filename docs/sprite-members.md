@@ -1,0 +1,175 @@
+# Team members in Sprites
+
+This design runs background team members in Fly Sprites 2 virtual machines. The host stays the control plane: it keeps every journal, makes every permission decision, integrates every result, and holds every provider login. A Sprite runs only the provider process and its tools.
+
+[Sprites](sprites.md) covers the host's Sprites API client, ledger, budget gate and sweep. [Sprite subscriptions](sprites-subscriptions.md) covers how a member reaches its model without a login in the Sprite.
+
+## Scope
+
+Phase 1 runs Claude Code and Antigravity members entirely inside a Sprite. It covers scouts, project managers, implementers, reviewers and integrators. Three kinds of session stay on the host:
+
+- delivery, because it publishes through the host's GitHub proxy;
+- permission coordinators and mission coordinators, because they decide for other sessions;
+- interactive sessions.
+
+Phase 2 moves Codex members. Codex keeps its conversation and ChatGPT login in an app-server on the host and runs tools in the Sprite through `codex exec-server`, using the host's existing Codex executor path. Phase 3 reattaches running members after the worker process or the host machine dies.
+
+## Placement
+
+A member's placement is `host` or `sprite`. It is decided once, when the member is created, from configuration alone:
+
+- the host has Sprites configured;
+- the project allows Sprite placement;
+- the role and provider are in scope.
+
+The budget gate does not change placement. A gate hold keeps a Sprite member `queued` with the hold's reason, the way the spend fuse holds launches today. It never switches a member to a paid API key.
+
+The session keeps `executionLocation: "cloud"`, so clients see no new value. Its `runtime.transport` becomes `sprite`, and the session records the Sprite name and the Sprite-side working directory.
+
+## Golden image
+
+Each member Sprite is forked from a golden checkpoint. The checkpoint is keyed by:
+
+- the host build commit;
+- the repository's lockfile hash;
+- the provider CLI versions.
+
+The checkpoint contains:
+
+- Node and the provider CLIs, installed for the Sprite's runtime user (`sprite`);
+- the host's built `packages/host/dist`;
+- the repository with dependencies installed.
+
+Its Sprite config sets `auto_idle` to `false` before the checkpoint, because forks copy the source's config. Without that, a member Sprite warm-stops 30 seconds after the host's last connection and loses its processes. Every command the host runs in a Sprite runs as `sprite`. Files written through `fs/write` are root-owned, so the host uses that API only for files it immediately `install`s as `sprite`.
+
+## Launch
+
+The team launcher in the API process owns the launch, behind a durable operation:
+
+1. It reserves a Sprite name on the member record and writes a `creating` ledger record. Only then does it ask the gate and fork. A retry after an API restart finds the reserved name and reuses the Sprite if it exists, so it never forks twice.
+2. It streams the repository to the Sprite over exec standard input into `git fetch` from a bundle. The bundle runs from the golden commit to the member's base commit, plus any uncommitted state the member's host workspace carries for a replacement member. Streaming has no 16 MiB limit.
+3. It writes the team context file and `launch.json` as `sprite`. `launch.json` holds:
+   - the provider argv from a Sprite launch builder. The builder removes the sudo shape, names the Sprite's Node and dist paths in place of `process.execPath` and the relay path, and leaves out host-only paths such as the repository graph;
+   - the Sprite working directory and scratch directory;
+   - a Sprite-only environment from an explicit allowlist. It carries the gateway variables from [Sprite subscriptions](sprites-subscriptions.md) and never the host's `HOME`, `PATH`, egress proxy, GitHub grant or GitHub proxy;
+   - the terminal size;
+   - a Sprite-local hook token.
+4. It registers the runner as a Sprites service with `restart: always`, waits for the runner's `started` record, and only then creates the host session. The manager's 4-second startup wait therefore never covers Sprite setup. A setup failure is recorded as a launch failure, not as a member that exited without a report.
+5. The worker receives the Sprite name and a Sprites token attenuated to that one Sprite through its bootstrap. It never sees the organization token.
+
+## Runner
+
+`dist/sprites/runner.js` runs inside the Sprite as `sprite`. It imports only Node built-ins and the `node-pty` installed with the host build.
+
+`runner serve --dir D` is the service. It does these things:
+
+- Starts the provider under a pseudo-terminal and records Claude workspace trust inside the Sprite first.
+- Serves `http://127.0.0.1:PORT/hook` for the provider's hooks and report tools.
+- Is the only writer of `D/out.jsonl`.
+- Accepts host attachments on a Unix socket `D/attach.sock`. A new attachment closes the previous one before it is accepted, so only one host link exists at a time.
+- On provider exit, drains the transcript tail inside the Sprite with `hook-relay.js drain` and waits for the terminal output tail. Then it records the exit.
+- After a restart, truncates a partial last line of `out.jsonl` and recovers the last sequence. If the provider had started and no exit was recorded, it records a lost exit and does not relaunch.
+
+`runner attach --dir D` runs in a Sprites exec session opened by the host. It only relays bytes between that session and `attach.sock`. An exec session dies about 30 seconds after its client disconnects. The service and `out.jsonl` survive, so nothing durable is lost.
+
+### Link protocol
+
+The host link carries newline-delimited JSON frames in both directions.
+
+**Handshake.** The host sends `{"hello": {"outFrom": N, "inNext": M}}`. The runner answers with:
+
+- the last host frame it applied;
+- the hook requests still waiting for an answer;
+- then every `out.jsonl` record after `N`, after which it keeps streaming new records.
+
+**Durable records** (`out.jsonl`, numbered from 1 by the runner, each with a timestamp `t`):
+
+| `k` | Fields | Meaning |
+| --- | --- | --- |
+| `started` | `pid`, `cols`, `rows` | The provider started. `pid` is the Sprite process ID; the host stores it apart from host process IDs. |
+| `o` | `d` (base64) | Terminal output. |
+| `x` | `code`, `signal`, `lost`, `tailComplete`, `drain` | The provider exited, or was lost with the runner. |
+
+**Host frames** carry a sequence number `n`. The runner applies a frame only when `n` is one more than the last applied frame. It acknowledges with `ack` in its next frame. A resent frame is ignored.
+
+| `k` | Fields | Meaning |
+| --- | --- | --- |
+| `i` | `d` (base64) | Terminal input. |
+| `z` | `cols`, `rows` | Resize. |
+| `s` | `signal` | Signal the provider. |
+| `relaunch` | `argv` | Start the provider again, for a headless permission resume. |
+| `hr` | `id`, `status`, `type`, `body` | The answer to hook request `id`. |
+
+**Hook requests are not durable.** A request travels as a live frame `{"k": "h", "id", "path", "body"}`, outside the `out.jsonl` sequence. It keeps:
+
+- the full path, including `permission-check/<run>` and `permission-request/<run>`;
+- the body;
+- and, when answered, the HTTP status and content type, such as `204` with no body or a `text/plain` refusal.
+
+The runner holds the provider's HTTP request open while a host link exists. When no link exists, it waits up to 5 seconds for one, then answers 503. When the provider's HTTP client gives up, the runner sends `{"k": "hc", "id"}` and drops the request.
+
+On reconnect the host receives only the requests whose callers are still waiting. The host answers each `id` at most once: it caches the reply and resends it rather than calling the hook handler again. A stale request never reaches the permission channel, the transcript watcher or a report handler.
+
+Hook clients in Sprite sessions get deadlines that allow for the round trip: `hook-relay` uses 5 seconds per request and 15 seconds in total.
+
+## Host side
+
+A Sprite member's worker uses a `sprite` session runtime. It does not disguise a remote process as a local one.
+
+- **Process state:** `state.pid` stays unset and the remote process ID is stored separately. The process census, `confirmDeadTeamRuntime`, `inspectTeamRuntime` and the live checks ask the ledger and the Sprites API, not `ps`. Until the Sprite is confirmed gone they answer "unknown", and the member stays unavailable rather than exited.
+- **Output and exit:** the `out.jsonl` records drive the same recording, screen tracking and journal paths as local output. The runner already reports output-tail completeness and the transcript drain, so the host skips its own `ptyTails` and its host-side final drain.
+- **Hooks:** each hook frame is posted to the worker's own loopback hook server with the worker's real hook token, and the reply goes back as an `hr` frame. The Sprite never sees the worker's hook token.
+- **Permission scope:** headless permission requests use the Sprite working directory and Sprite scratch directory as the session root and scratch roots. While a member runs, permission evidence that reads changed files fetches them from the Sprite.
+- **Cursors:** the worker stores `spriteOutSeq` in its sealed status only after the journal segment holding that output is flushed. Reconnects, and phase 3 resumes, start from durable coverage.
+- **Reconnect versus loss:** a lossless reconnect journals `{"spriteLink": {"from", "to", "lost": false}}`. Real loss, such as a lost exit or a truncated record, journals `lost: true` and marks the output tail incomplete. While the link is down, stall detection pauses its quiet-time clock.
+
+## Results
+
+The host runs a collect step in the Sprite on every path that reads a member's work:
+
+- report and normal consume;
+- stop, cancel and block, before `snapshotMemberWork` saves `infinite-wip`;
+- stall, provider-limit switch and escalation, before a replacement launches;
+- capped reads and search capture.
+
+Collect returns a small manifest: `head`, `baseIsAncestor`, `treeChanged`, `untrackedNested`. When `head` moved or the tree changed, it also streams a bundle of `base..refs/infinite/collect` over exec standard output.
+
+The host applies the result in the member's host workspace through the team command prefix, as the workspace's owner:
+
+1. It fetches the bundle.
+2. It mirrors `HEAD` the way the member left it.
+3. It updates the working tree with `git read-tree --reset -u`, so deletions apply.
+
+`assertMemberReadOnly`, `assertMemberScope`, `captureMemberResult`, `snapshotMemberWork` and integration then run unchanged against a workspace that matches the Sprite. Nested repositories with uncommitted work are reported in the manifest and refused the same way the host refuses them today.
+
+After the final collect, the host checkpoints the Sprite and retires it in the ledger. The sweep deletes it after the retention period.
+
+## Recovery
+
+| Event | Behaviour |
+| --- | --- |
+| Host API restart | Workers are detached processes, so they keep their links. The headless permission client retries a closed or missing channel socket for up to 8 seconds within its existing deadlines, so a restart does not deny a waiting tool call. Restore rebuilds the permission agent's switched-member set before the channel listens. |
+| Network loss | The worker reconnects from `spriteOutSeq`. The provider keeps running. Hook calls wait up to 5 seconds, then fail the way an unreachable host fails today. |
+| Mid-launch API restart | The launch operation resumes from the reserved Sprite name. |
+| Worker process death (phase 1) | The member is unavailable. The Sprite keeps running, its ledger record stays live, and the owner or the run settles it. |
+| Worker process death (phase 3) | The host starts a worker in resume mode from `spriteOutSeq` and the journal's sequence. |
+| Sprite lost | The attach fails and the API reports the Sprite missing. The host records a lost exit and treats it like any other member exit. |
+
+## Security
+
+- **Logins:** no provider login, host token or GitHub credential enters a Sprite, because the Sprite environment is built from an allowlist. Gateway connectors hold the subscription credentials, and their access policy admits only the host's Sprite name prefix.
+- **Sprite token:** the worker's Sprites token is attenuated to its one Sprite.
+- **Hook token:** the Sprite-local hook token authorizes only the runner's loopback server inside that Sprite.
+- **Egress:** the host's egress proxy does not cover Sprite traffic. Network policy for member Sprites is follow-up work.
+- **Spend:** the budget gate and the sweep bound spend when the host is down. A member Sprite with `auto_idle` off keeps running without the host until the sweep or the owner stops it.
+
+## Delivery order
+
+1. Host fixes that also help host members today:
+   - headless permission channel retry across an API restart;
+   - restoring the switched-member set before the channel listens;
+   - the `sprite` session transport in stored-session validation.
+2. The runner and its link protocol, tested in isolation with a fake provider.
+3. The launch builder, Sprite environment allowlist, launch operation, and collect, with a team run of two implementers on real Sprites.
+4. Codex through the host app-server and a Sprite exec-server (phase 2).
+5. Worker resume after the worker process or the host dies (phase 3).

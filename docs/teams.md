@@ -2510,7 +2510,7 @@ A blocked, paused, or cancelled run gets no verdict. A standalone run gets one a
 
 **Choosing the evaluator.** The host picks a profile from the lineup's `evaluators` (see [Intent check](#intent-check) for how that list is derived) by three rules:
 
-1. The profile's model family is known and differs from the family of the lineup's coordinator and of every project manager member of the run, and the profile's model never authored work in the run. Two profiles name the same model when the last segment of their model ids matches, whatever the provider, ignoring case, a `:` tag, and the difference between `.` and `-`: `openai/gpt-6-astra` through OpenCode is `gpt-6-astra` through Codex, and `anthropic/claude-opus-5.5` is `claude-opus-5-5`. A bare alias such as `opus` does not match a full id such as `claude-opus-5-5`. A project manager can run on a fallback profile of another family after a provider limit. For a no-change assessment, the members of the parent run, which made the head, count as well; when that run is gone the result is `no-independent-evaluator`. A cycle's parent is always the goal's latest reviewed cycle, so a no-change cycle is never a parent. A manager of unknown family gives `no-independent-evaluator`. An author is any implementer or integrator member of the run, in any revision and whatever it reported. An implementer that escalated, or that stopped at a limit without a report, may have left edits that its replacement kept, and work integrated before a steer or a resume still counts. A second profile of the same model cannot pass. Counting too many authors only gives `no-independent-evaluator`.
+1. The profile's model family is known and differs from the family of the lineup's coordinator and of every project manager member of the run, and the profile's model never authored work in the run. Two profiles name the same model when the last segment of their model ids matches, whatever the provider, ignoring case, a `:` tag, and the difference between `.` and `-`: `openai/gpt-6.3-astra` through OpenCode is `gpt-6.3-astra` through Codex, and `anthropic/claude-opus-5.5` is `claude-opus-5-5`. A bare alias such as `opus` does not match a full id such as `claude-opus-5-5`. A project manager can run on a fallback profile of another family after a provider limit. For a no-change assessment, the members of the parent run, which made the head, count as well; when that run is gone the result is `no-independent-evaluator`. A cycle's parent is always the goal's latest reviewed cycle, so a no-change cycle is never a parent. A manager of unknown family gives `no-independent-evaluator`. An author is any implementer or integrator member of the run, in any revision and whatever it reported. An implementer that escalated, or that stopped at a limit without a report, may have left edits that its replacement kept, and work integrated before a steer or a resume still counts. A second profile of the same model cannot pass. Counting too many authors only gives `no-independent-evaluator`.
 2. Among the profiles that pass, the host prefers the first whose family neither authored nor reviewed in the run, then the first whose family authored nothing, then the first.
 3. The assessment records `sharedFamily` (the evaluator's family authored integrated work) and `alsoReviewed` (its model reviewed a change in the run). Having reviewed does not exclude a profile, because the evaluator never sees its own review.
 
@@ -3396,11 +3396,20 @@ configured lineup by default; a user can instead select one configured provider
 for all roles. Goals always use a recorded lineup and require both coordinator
 and reviewer profiles to have `tier: "strong"`.
 
-This example uses Opus 5.5 at `xhigh` for coordination and repair, Astra 6 at
-`high` for review, and Haiku 5.5 and GPT-6 Luna at `high` for ordinary worker
-tasks. Opus 5.5 `xhigh` and Astra 6 `xhigh` are available through the explicit
-escalation pool. Model IDs live in host configuration, rather than application
-routing code.
+This example uses Opus 5.5 at `xhigh` for coordination and repair, Astra 6.3
+(`gpt-6.3-astra`) at `xhigh` for independent review and evaluation, and Haiku
+5.5 and GPT-6 Luna at `high` for ordinary worker tasks. Opus 5.5 `xhigh` and
+Astra 6.3 `xhigh` are available through the explicit escalation pool. To route
+spec-driven coding and scripted browser QA tasks directly to Astra 6.3, add a
+track-scoped implementer (`"id": "astra-spec"`, `"tracks":
+["track3-spec-coding", "track6a-browser-qa"]`) and list a cross-family strong
+reviewer in `reviewers` so Astra-authored changes still receive independent
+cross-family review. Under `auto` routing, set the singular `reviewer` to that
+cross-family strong profile (keeping `astra-xhigh` first in `reviewers` for
+non-GPT authors) because `auto` start and escalation checks exclude the
+singular `reviewer` model, and list a second independent family in `evaluators`
+for Astra-authored goal cycles. Model IDs live in host configuration, rather
+than application routing code.
 
 `permissionReviewer` is an optional Claude Code profile for read-only review of
 member permission prompts. When omitted, the coordinator is the fallback
@@ -3436,8 +3445,8 @@ the deployment's host configuration to use it.
       "tier": "strong", "dataUse": "standard"
     },
     "reviewer": {
-      "id": "astra-high", "label": "Astra 6 high",
-      "provider": "codex", "model": "gpt-6-astra", "effort": "high",
+      "id": "astra-xhigh", "label": "Astra 6.3 xhigh",
+      "provider": "codex", "model": "gpt-6.3-astra", "effort": "xhigh",
       "tier": "strong", "dataUse": "standard"
     },
     "escalations": [
@@ -3447,8 +3456,8 @@ the deployment's host configuration to use it.
         "tier": "strong", "dataUse": "standard"
       },
       {
-        "id": "astra-xhigh", "label": "Astra 6 xhigh",
-        "provider": "codex", "model": "gpt-6-astra", "effort": "xhigh",
+        "id": "astra-xhigh", "label": "Astra 6.3 xhigh",
+        "provider": "codex", "model": "gpt-6.3-astra", "effort": "xhigh",
         "tier": "strong", "dataUse": "standard"
       }
     ],
@@ -3459,8 +3468,8 @@ the deployment's host configuration to use it.
     },
     "evaluators": [
       {
-        "id": "astra-high", "label": "Astra 6 high",
-        "provider": "codex", "model": "gpt-6-astra", "effort": "high",
+        "id": "astra-xhigh", "label": "Astra 6.3 xhigh",
+        "provider": "codex", "model": "gpt-6.3-astra", "effort": "xhigh",
         "tier": "strong", "dataUse": "standard"
       }
     ]

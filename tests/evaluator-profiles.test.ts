@@ -26,6 +26,9 @@ const documentedLineup: TeamLineup = {
     { id: "astra-xhigh", label: "Astra 6.3 xhigh", provider: "codex", model: "gpt-6.3-astra", effort: "xhigh", tier: "strong", dataUse: "standard" },
   ],
   permissionReviewer: { id: "haiku-permission-reviewer", label: "Haiku 5.5 high", provider: "claude", model: "claude-haiku-5-5", effort: "high", tier: "light", dataUse: "standard" },
+  evaluators: [
+    { id: "astra-xhigh", label: "Astra 6.3 xhigh", provider: "codex", model: "gpt-6.3-astra", effort: "xhigh", tier: "strong", dataUse: "standard" },
+  ],
 };
 
 const lineupWith = (extra: Partial<TeamLineup>): TeamLineup => ({ ...mixedLineup, ...extra });
@@ -81,8 +84,11 @@ test("the checker differs in family from the coordinator and the plan's author",
 
 test("the documented lineup is ready and derives Astra", () => {
   const before = structuredClone(documentedLineup);
-  assert.deepEqual(evaluatorProfiles(documentedLineup).map(profile => profile.id), ["astra-xhigh", "opus-xhigh"]);
+  assert.deepEqual(evaluatorProfiles(documentedLineup).map(profile => profile.id), ["astra-xhigh"]);
+  const { evaluators: _explicit, ...derivedLineup } = documentedLineup;
+  assert.deepEqual(evaluatorProfiles(derivedLineup).map(profile => profile.id), ["astra-xhigh", "opus-xhigh"]);
   assert.deepEqual(autonomyReady(documentedLineup), { ready: true });
+  assert.deepEqual(autonomyReady(derivedLineup), { ready: true });
   assert.deepEqual(chooseIntentChecker(documentedLineup, documentedLineup.coordinator, new Set()), { profile: documentedLineup.reviewer });
   assert.deepEqual(chooseIntentChecker(documentedLineup, documentedLineup.coordinator, new Set<"codex">(["codex"])), { skipped: "no-eligible-profile" });
   assert.deepEqual(documentedLineup, before);

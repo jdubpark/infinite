@@ -3404,8 +3404,12 @@ spec-driven coding and scripted browser QA tasks directly to Astra 6.3, add a
 track-scoped implementer (`"id": "astra-spec"`, `"tracks":
 ["track3-spec-coding", "track6a-browser-qa"]`) and list a cross-family strong
 reviewer in `reviewers` so Astra-authored changes still receive independent
-cross-family review. Model IDs live in host configuration, rather than
-application routing code.
+cross-family review. Under `auto` routing, set the singular `reviewer` to that
+cross-family strong profile (keeping `astra-xhigh` first in `reviewers` for
+non-GPT authors) because `auto` start and escalation checks exclude the
+singular `reviewer` model, and list a second independent family in `evaluators`
+for Astra-authored goal cycles. Model IDs live in host configuration, rather
+than application routing code.
 
 `permissionReviewer` is an optional Claude Code profile for read-only review of
 member permission prompts. When omitted, the coordinator is the fallback

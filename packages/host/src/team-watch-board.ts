@@ -470,11 +470,15 @@ export async function runTeamWatch({
 }: {
   subcommand: "status" | "watch";
   id: string | undefined;
-  options: { json: boolean; logs: boolean; board: boolean; pollIntervalMs?: number; onOut?: (chunk: string) => void };
+  options: { json: boolean; logs: boolean; board: boolean; pollIntervalMs?: number; onOut?: (chunk: string) => void; signal?: AbortSignal };
   api: WatchApi;
 }): Promise<boolean> {
   const writeOut = options.onOut ?? ((chunk: string) => { process.stdout.write(chunk); });
   const abort = new AbortController(), stop = () => abort.abort();
+  if (options.signal) {
+    if (options.signal.aborted) abort.abort();
+    else options.signal.addEventListener("abort", stop, { once: true });
+  }
   const { json, logs, board } = options;
   const tty = subcommand === "watch" && Boolean(process.stdout.isTTY) && !json;
   const interactive = tty && Boolean(process.stdin.isTTY && process.stdin.setRawMode);
@@ -676,6 +680,7 @@ export async function runTeamWatch({
       writeOut("\x1b[?25h\x1b[?1049l");
     }
     process.off("SIGINT", stop);
+    options.signal?.removeEventListener("abort", stop);
   }
   return true;
 }

@@ -4,6 +4,8 @@ import { handleClientCommand } from "./client.js";
 if (!((process.argv[2] === "--laptop-service" || process.argv[2] === "--sync-service") && process.send) && !await handleClientCommand(process.argv.slice(2))) {
   console.log(`Infinite — cloud sessions in your native terminal
 
+infinite [--project ID]                     Open the interactive task workspace
+infinite tui [--project ID] [PROMPT]        Open the interactive task workspace (or run one prompt)
 infinite pair https://HOST --token-file FILE
 infinite cmux [native workspace/terminal commands]
 infinite claude|codex|grok|opencode|antigravity [native flags and prompt]

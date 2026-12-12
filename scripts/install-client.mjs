@@ -7,7 +7,17 @@ import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 
 const repository = dirname(dirname(fileURLToPath(import.meta.url)));
-const bundle = await build({ entryPoints: [join(repository, 'packages/host/dist/client-entry.js')], bundle: true, write: false, platform: 'node', format: 'esm', target: 'node22', banner: { js: 'import { createRequire as bundleRequire } from "node:module"; const require = bundleRequire(import.meta.url);' } });
+const distEntry = join(repository, 'packages/host/dist/client-entry.js');
+const entryPoint = existsSync(distEntry) ? distEntry : join(repository, 'packages/host/src/client-entry.ts');
+const attentionDist = join(repository, 'packages/attention/dist/index.js');
+const remoteDist = join(repository, 'packages/remote/dist/index.js');
+const remoteProtocolDist = join(repository, 'packages/remote/dist/protocol.js');
+const alias = {
+  ...(existsSync(attentionDist) ? {} : { '@infinite/attention': join(repository, 'packages/attention/src/index.ts') }),
+  ...(existsSync(remoteDist) ? {} : { '@infinite/remote': join(repository, 'packages/remote/src/index.ts') }),
+  ...(existsSync(remoteProtocolDist) ? {} : { '@infinite/remote/protocol': join(repository, 'packages/remote/src/protocol.ts') }),
+};
+const bundle = await build({ entryPoints: [entryPoint], alias, bundle: true, write: false, platform: 'node', format: 'esm', target: 'node22', banner: { js: 'import { createRequire as bundleRequire } from "node:module"; const require = bundleRequire(import.meta.url);' } });
 const files = [
   { name: 'client-entry.js', contents: Buffer.from(bundle.outputFiles[0].contents) },
   { name: 'workspace-watch.c', contents: readFileSync(join(repository, 'scripts/native/workspace-watch.c')) },

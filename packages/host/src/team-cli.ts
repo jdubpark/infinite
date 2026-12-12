@@ -1,10 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { chmodSync, createWriteStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { Readable } from "node:stream";
-import { pipeline } from "node:stream/promises";
 import { z } from "zod";
 import { createTeamSchema, gitBranchSchema, githubRepositorySchema, teamDeliverySchema, teamDeliveryReconcileSchema, teamPermissionsSchema, type ProjectSource, type TeamDelivery, DEFAULT_PERMISSION_LIMIT, DEFAULT_PERMISSION_SCOPE} from "./team-types.js";
 import { describeSource } from "./client.js";
@@ -21,7 +19,8 @@ import { localProjectPath } from "./mirrored-projects.js";
 import { readSyncState, stopSyncService, syncServiceRunning } from "./sync-service.js";
 import { openQuestionLines } from "./team-watch.js";
 import { askForBrief, runTeamWatch } from "./team-watch-board.js";
-export { askForBrief };
+import { pullTeamBranch } from "./team-pull.js";
+export { askForBrief, pullTeamBranch };
 
 type Options = Record<string, string | boolean>;
 const commandSchema = z.object({ command: z.string().min(1).max(4096).refine(value => !value.includes("\0")), args: z.array(z.string().max(4096).refine(value => !value.includes("\0"))).max(64).default([]) }).strict();
@@ -67,10 +66,6 @@ function isolatedGitEnv(overrides: NodeJS.ProcessEnv = {}) {
 }
 function git(cwd: string, args: string[], timeout = 10000) {
   return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", timeout, stdio: ["ignore", "pipe", "ignore"], env: gitEnv({ GIT_OPTIONAL_LOCKS: "0" }) }).trim();
-}
-function gitStatus(cwd: string, args: string[]) {
-  try { execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", timeout: 10000, stdio: ["ignore", "pipe", "pipe"], env: isolatedGitEnv({ LC_ALL: "C", GIT_OPTIONAL_LOCKS: "0" }) }); return 0; }
-  catch (error) { return (error as NodeJS.ErrnoException & { status?: number }).status ?? 128; }
 }
 function inferGitHubRepository(root: string): string {
   let remote: string;
@@ -860,63 +855,16 @@ export async function handleTeamClientCommand(command: "repo" | "team", position
   }
   if (subcommand === "pull") {
     if (!id || rest.length) throw new Error("Usage: infinite team pull TEAM_ID [--json]");
-    const team = await api.json<any>(`/teams/${id}`);
-    if (team.status !== "ready-for-review") throw new Error("This team is not ready to pull.");
-    const localProject = boundTeamProject(config, configPath);
-    if (localProject !== team.projectId)
-      throw new Error(`This repository is bound to project ${localProject ?? "<unbound>"}, but team ${id} belongs to project ${clean(team.projectId)}.`);
-    const root = canonicalRoot(process.cwd());
-    const branch = String(team.branch ?? ""), teamHead = String(team.headCommit ?? "");
-    if (!branch || !teamHead || !/^[a-f0-9]{40,64}$/.test(teamHead)) throw new Error("This team has no recorded result to pull.");
-    const ref = `refs/heads/${branch}`;
-    try { execFileSync("git", ["-C", root, "check-ref-format", ref], { stdio: "ignore", timeout: 10000, env: isolatedGitEnv() }); }
-    catch { throw new Error("The team reported an invalid integration branch."); }
-    if (gitStatus(root, ["show-ref", "--verify", "--quiet", ref]) === 0
-      && gitStatus(root, ["cat-file", "-e", `${teamHead}^{commit}`]) === 0
-      && gitStatus(root, ["merge-base", "--is-ancestor", teamHead, ref]) === 0) {
-      const result = { teamId: id, branch, head: teamHead, upToDate: true };
-      if (options["--json"]) console.log(JSON.stringify(result));
-      else { console.log(`${branch} already contains team result ${teamHead}`); console.log(`Switch with: git switch ${branch}`); }
-      return true;
+    const result = await pullTeamBranch(api, config, configPath, id, process.cwd());
+    if (options["--json"]) console.log(JSON.stringify(result));
+    else if (result.upToDate) {
+      console.log(`${result.branch} already contains team result ${result.head}`);
+      console.log(`Switch with: git switch ${result.branch}`);
+    } else {
+      console.log(`Pulled ${result.branch} at ${result.head}`);
+      console.log(`Switch with: git switch ${result.branch}`);
     }
-
-    const response = await api.request(`/teams/${id}/bundle`);
-    if (!response.ok) {
-      const body = await response.json().catch(() => ({})) as { error?: string; code?: string };
-      throw new Error(body.error ?? `Could not download team result (${response.status}).`);
-    }
-    const headerBranch = response.headers.get("X-Infinite-Branch"), headerHead = response.headers.get("X-Infinite-Head");
-    if (headerBranch !== branch || headerHead !== teamHead) {
-      await response.body?.cancel();
-      throw new Error("The team result changed while it was being prepared. Refresh team status and retry.");
-    }
-    const tempRoot = join(stateDir, "pull-");
-    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-    const temporary = mkdtempSync(tempRoot); chmodSync(temporary, 0o700);
-    const bundlePath = join(temporary, "team.bundle");
-    try {
-      if (!response.body) throw new Error("The host returned an empty team bundle.");
-      await pipeline(Readable.fromWeb(response.body as import("node:stream/web").ReadableStream), createWriteStream(bundlePath, { flags: "wx", mode: 0o600 }));
-      try { execFileSync("git", ["-C", root, "bundle", "verify", bundlePath], { encoding: "utf8", timeout: 30000, stdio: ["ignore", "pipe", "pipe"], env: isolatedGitEnv({ LC_ALL: "C" }) }); }
-      catch (error) { throw new Error(`The downloaded team bundle failed verification: ${clean(String((error as NodeJS.ErrnoException & { stderr?: Buffer | string }).stderr ?? (error as Error).message))}.`); }
-      let heads = "";
-      try { heads = execFileSync("git", ["-C", root, "bundle", "list-heads", bundlePath, ref], { encoding: "utf8", timeout: 30000, stdio: ["ignore", "pipe", "pipe"], env: isolatedGitEnv({ LC_ALL: "C" }) }); }
-      catch { throw new Error("The team result changed while it was being prepared. Refresh team status and retry."); }
-      if (heads.trim().split(/\r?\n/).length !== 1 || heads.trim() !== `${teamHead} ${ref}`)
-        throw new Error("The team result changed while it was being prepared. Refresh team status and retry.");
-      try {
-        execFileSync("git", ["-C", root, "fetch", "--no-tags", "--no-write-fetch-head", bundlePath, `${ref}:${ref}`], { encoding: "utf8", timeout: 120000, stdio: ["ignore", "pipe", "pipe"], env: isolatedGitEnv({ LC_ALL: "C" }) });
-      } catch (error) {
-        const detail = clean(String((error as NodeJS.ErrnoException & { stderr?: Buffer | string }).stderr ?? (error as Error).message));
-        throw new Error(`Git refused to update ${branch}; it may be checked out or have diverged. The local branch was left unchanged. ${detail}`);
-      }
-      const localHead = git(root, ["rev-parse", "--verify", `${ref}^{commit}`]);
-      if (localHead !== headerHead || localHead !== teamHead) throw new Error("The fetched branch did not resolve to the recorded team result.");
-      const result = { teamId: id, branch, head: teamHead };
-      if (options["--json"]) console.log(JSON.stringify(result));
-      else { console.log(`Pulled ${branch} at ${teamHead}`); console.log(`Switch with: git switch ${branch}`); }
-      return true;
-    } finally { rmSync(temporary, { recursive: true, force: true }); }
+    return true;
   }
   if (subcommand === "retire-member") {
     const [memberId, ...textParts] = rest, text = textParts.join(" ").trim();

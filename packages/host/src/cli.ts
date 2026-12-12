@@ -304,6 +304,8 @@ async function attach(manager: Manager, sessionId: string) {
 if (command === "help")
   console.log(`Infinite — persistent agent sessions
 
+infinite [--project ID]                       Open the interactive task workspace
+infinite tui [--project ID] [PROMPT]          Open the interactive task workspace
 infinite pair https://HOST --token-file FILE  Pair this laptop
 infinite claude|codex|grok|opencode|antigravity [FLAGS]    Launch the native CLI on the cloud
 infinite --project ID --title "Task" codex [FLAGS]

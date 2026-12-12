@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { setTimeout as delay } from "node:timers/promises";
-import type { ControlLease, Receipt, Session, Status, WorkerState } from "./types.js";
+import type { Receipt, Session, Status, WorkerState } from "./types.js";
 import { createClientApi, HttpError, type ClientApi, type ClientConfig } from "./client-api.js";
 import { terminalConnection, TerminalAccessError, TerminalControlError, type TerminalPage } from "./client-transport.js";
 import { draftTerminal } from "./client-draft.js";
@@ -41,6 +41,9 @@ import { LEGACY_BATCH_MAX, parseLegacyFile, type LegacyLineOutcome } from "./out
 import type { LegacyImportResult } from "./outcome-import.js";
 import { handleUsageInterruptedCommand, handleUsageRepairsCommand } from "./repair-metrics-cli.js";
 import { formatFuseLines } from "./fuse/format.js";
+import { resources } from "./client-resources.js";
+import { acquireSessionControl, releaseSessionControl, validateSessionDeliveryReceipt } from "./session-control-client.js";
+import { runInteractiveTui } from "./tui-cli.js";
 
 type Me = { role: string; capabilities?: { workspaceMirror?: number; mirrorForget?: number }; machine?: { label?: string }; nativeUi?: string[]; execution?: { laptop: boolean; cloudHandoff: boolean }; terminal?: { stream: boolean; raw: boolean; duplex?: boolean; snapshot?: boolean; control?: boolean }; projects: { id: string; name: string }[] };
 const providers = new Set(["claude", "codex", "grok", "opencode", "antigravity"]);
@@ -91,58 +94,6 @@ function printSessions(sessions: (Session & Partial<WorkerState>)[], machine: st
   }
 }
 
-type ResourceSnapshot = {
-  capturedAt: string; sampleIntervalMs: number | null; uptimeSeconds: number;
-  cpu: { logicalCount: number; usagePercent: number | null; loadAverage: number[] | null };
-  memory: { totalBytes: number; availableBytes: number; availableKind: string };
-  swap: { totalBytes: number | null; usedBytes: number | null };
-  network: { receivedBytes: number | null; sentBytes: number | null; receiveBytesPerSecond: number | null; sendBytesPerSecond: number | null };
-  disks: { projectId: string; totalBytes: number | null; availableBytes: number | null; totalInodes?: number | null; availableInodes?: number | null }[];
-  volumes?: { label: "state" | "workspaces"; path: string; totalBytes: number | null; availableBytes: number | null; totalInodes: number | null; availableInodes: number | null; fullness: number | null }[];
-  sessions: { sessionId: string; pid: number | null; cpuPercent: number | null; rssBytes: number | null }[];
-  unavailable: { field: string; reason: string }[];
-};
-function printResources(value: ResourceSnapshot) {
-  const bytes = (n: number | null) => n === null ? "unavailable" : `${(n / 1048576).toFixed(1)} MiB`;
-  const gigabytes = (n: number | null) => n === null ? "unavailable" : `${(n / 1024 ** 3).toFixed(1)} GB`;
-  const count = (n: number | null | undefined) => n == null ? "unavailable" : n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1).replace(/\.0$/, "")}M` : n >= 1_000 ? `${(n / 1_000).toFixed(1).replace(/\.0$/, "")}K` : String(Math.round(n));
-  const percent = (n: number | null) => n === null ? "unavailable" : `${n.toFixed(1)}%`;
-  const rate = (n: number | null) => n === null ? "unavailable" : `${bytes(n)}/s`;
-  console.log(`Captured ${clean(value.capturedAt)} · uptime ${(value.uptimeSeconds / 3600).toFixed(1)} h · interval ${value.sampleIntervalMs === null ? "first sample" : `${value.sampleIntervalMs} ms`}`);
-  console.log(`CPU ${percent(value.cpu.usagePercent)} · ${value.cpu.logicalCount} logical CPUs · load ${value.cpu.loadAverage?.map(n => n.toFixed(2)).join(" / ") ?? "unavailable"}`);
-  console.log(`Memory ${bytes(value.memory.availableBytes)} ${clean(value.memory.availableKind)} / ${bytes(value.memory.totalBytes)} total · swap ${bytes(value.swap.usedBytes)} used / ${bytes(value.swap.totalBytes)} total`);
-  console.log(`Network received ${bytes(value.network.receivedBytes)} (${rate(value.network.receiveBytesPerSecond)}) · sent ${bytes(value.network.sentBytes)} (${rate(value.network.sendBytesPerSecond)})`);
-  for (const disk of value.disks) console.log(`Disk ${clean(disk.projectId)} · ${gigabytes(disk.availableBytes)} available / ${gigabytes(disk.totalBytes)} total · ${count(disk.availableInodes)} of ${count(disk.totalInodes)} inodes free`);
-  for (const volume of value.volumes ?? []) {
-    if (volume.fullness === null || volume.totalBytes === null || volume.availableBytes === null || volume.totalInodes === null || volume.availableInodes === null) {
-      console.log(`Storage ${clean(volume.label)} · unavailable`); continue;
-    }
-    const bytesFull = volume.totalBytes > 0 ? 1 - volume.availableBytes / volume.totalBytes : 0;
-    const inodesFull = volume.totalInodes > 0 ? 1 - volume.availableInodes / volume.totalInodes : 0;
-    const scarcer = inodesFull >= bytesFull ? "inodes" : "bytes";
-    console.log(`Storage ${clean(volume.label)} · ${Math.round(volume.fullness * 100)}% full (${scarcer}) · ${count(volume.availableInodes)} inodes free · ${Math.round(volume.availableBytes / 1024 ** 3)} GB free`);
-  }
-  for (const session of value.sessions) console.log(`Session ${clean(session.sessionId)} · PID ${session.pid ?? "unavailable"} · CPU ${percent(session.cpuPercent)} · RSS ${bytes(session.rssBytes)} (provider process)`);
-  for (const item of value.unavailable) console.log(`Unavailable ${clean(item.field)}: ${clean(item.reason)}`);
-}
-async function resources(api: ClientApi, options: Record<string, string | boolean>) {
-  const abort = new AbortController(), stop = () => abort.abort();
-  process.on("SIGINT", stop); process.on("SIGTERM", stop);
-  try {
-    do {
-      const value = await api.json<ResourceSnapshot>("/machine/resources", undefined, abort.signal);
-      if (options["--json"]) console.log(JSON.stringify(value, null, options["--watch"] ? undefined : 2));
-      else {
-        if (options["--watch"] && process.stdout.isTTY) process.stdout.write("\x1b[2J\x1b[H");
-        printResources(value);
-      }
-      if (!options["--watch"]) return;
-      await delay(2000, undefined, { signal: abort.signal });
-    } while (!abort.signal.aborted);
-  } catch (error) { if (!abort.signal.aborted) throw error; }
-  finally { process.off("SIGINT", stop); process.off("SIGTERM", stop); }
-}
-
 async function closeSession(api: ClientApi, me: Me, selected: Session, options: Record<string, string | boolean>) {
   if (me.role !== "owner") throw new Error("Closing a session requires an owner device key");
   const session = await api.json<Session & WorkerState>(`/sessions/${selected.id}`);
@@ -155,27 +106,26 @@ async function closeSession(api: ClientApi, me: Me, selected: Session, options: 
       if (!/^(y|yes)$/i.test(answer.trim())) { console.error("[Infinite] Close cancelled. The session keeps running."); return; }
     } finally { input.close(); }
   }
-  let lease: ControlLease | undefined;
-  if (session.capabilities?.inputControl) {
-    try { lease = (await api.json<{ control: ControlLease }>(`/sessions/${session.id}/control`, { action: "claim", ...(options["--takeover"] ? { takeover: true } : {}) })).control; }
-    catch (error) {
-      if (error instanceof HttpError && error.status === 409) throw new Error("Session control is held by another client or changed. Release it there, or use close --takeover to replace its control explicitly. No close was sent.");
-      throw error;
-    }
-  }
+  const acquired = await acquireSessionControl(api, selected.id, {
+    takeover: Boolean(options["--takeover"]),
+    requireRunning: true,
+    conflictMessage: "Session control is held by another client or changed. Release it there, or use close --takeover to replace its control explicitly. No close was sent.",
+  });
+  if (!acquired.ok) throw new Error(acquired.message);
+  const { lease } = acquired;
   const headers = lease ? { "X-Infinite-Control": lease.id } : undefined;
   const requestId = randomUUID();
   console.error(`[Infinite] Close ${requestId} · session ${session.id}`);
   try {
     const receipt = await api.json<Receipt>(`/sessions/${session.id}/stop`, { requestId }, undefined, headers);
-    if (receipt.requestId !== requestId || receipt.state !== "delivered") throw new Error("Unconfirmed close receipt");
+    if (validateSessionDeliveryReceipt(receipt, requestId) !== "delivered") throw new Error("Unconfirmed close receipt");
     if (options["--json"]) console.log(JSON.stringify({ sessionId: session.id, ...receipt }, null, 2));
     else console.log(`Close delivered for ${session.id}. Use infinite list to check process status.`);
   } catch (error) {
     if (error instanceof HttpError && [401, 403, 409].includes(error.status)) throw error;
     throw new Error(`Close delivery is unconfirmed for ${session.id} (request ${requestId}). Nothing was retried. Inspect infinite list or monitor before taking further action.`);
   } finally {
-    if (lease) await api.json(`/sessions/${session.id}/control`, { action: "release", leaseId: lease.id }).catch(() => {});
+    await releaseSessionControl(api, session.id, lease);
   }
 }
 async function selectSession(sessions: Session[], requested: string | undefined, monitor: boolean) {
@@ -222,7 +172,7 @@ function terminalRenderer() {
     return rendered;
   };
 }
-async function attach(config: ClientConfig, configFile: string, me: Me, session: Session, watch: boolean, launched = false) {
+async function attach(config: ClientConfig, configFile: string, me: Me, session: Session, watch: boolean, launched = false, returnOnDetach = false, externalSignal?: AbortSignal) {
   if (!me.terminal?.stream) throw new Error("Upgrade the host to a version with native CLI streaming support");
   if (!watch && !launched && !["running", "starting"].includes(session.status)) throw new Error("This process is no longer running. Use infinite monitor ID to replay its recording. A server reboot requires explicit provider-native recovery");
   const clientId = randomUUID(), api = createClientApi(config, clientId), abort = new AbortController();
@@ -239,7 +189,12 @@ async function attach(config: ClientConfig, configFile: string, me: Me, session:
   let renewal: ReturnType<typeof setInterval> | undefined;
   let lastStatus: Status = session.status;
   let tailIncomplete = false;
-  const stop = () => { restoreTerminal(); process.exit(0); };
+  let restored = false;
+  const stop = () => { restoreTerminal(); if (!returnOnDetach) process.exit(0); };
+  if (externalSignal) {
+    if (externalSignal.aborted) { abort.abort(); return; }
+    externalSignal.addEventListener("abort", stop, { once: true });
+  }
   const owner = me.role === "owner" && me.terminal.raw;
   const RESIZE_RETRY_MS = [250, 500, 1000];
   let resizeRetry: ReturnType<typeof setTimeout> | undefined, resizeAttempts = 0, resizeSeq = 0, resizeDeferred = false;
@@ -486,16 +441,19 @@ async function attach(config: ClientConfig, configFile: string, me: Me, session:
     }
   } finally { restoreTerminal(); }
   function restoreTerminal() {
+    if (restored) return;
+    restored = true;
     progress.stop(); clearInterval(renewal); clearTimeout(handoffTimer); stopResizeRetry(); abort.abort(); queued = ""; screen.dispose();
     process.stdin.off("data", input); process.stdin.pause();
     if (process.stdin.isTTY) process.stdin.setRawMode(false);
     process.stdout.off("resize", resize);
     process.off("SIGTERM", stop); process.off("SIGINT", stop); process.off("SIGHUP", stop);
+    externalSignal?.removeEventListener("abort", stop);
     if (process.stdout.isTTY) process.stdout.write("\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1049l\x1b[?25h\x1b[0m\r\n");
   }
 }
 
-const CLIENT_COMMANDS = new Set(["pair", "resume", "monitor", "recover", "projects", "start", "mission", "board", "understand", "list", "usage", "cost", "evidence", "fuse", "resources", "close", "sync", "pull", "team", "repo", "routine", "autonomy", "routing", "signal", "halt", "egress", "permissions", "goal", "eval", "duels"]);
+const CLIENT_COMMANDS = new Set(["tui", "pair", "resume", "monitor", "recover", "projects", "start", "mission", "board", "understand", "list", "usage", "cost", "evidence", "fuse", "resources", "close", "sync", "pull", "team", "repo", "routine", "autonomy", "routing", "signal", "halt", "egress", "permissions", "goal", "eval", "duels"]);
 export interface ParsedClientArgs { command: string; args: string[]; options: Record<string, string | boolean>; includes: string[] }
 const CLIENT_STRING_OPTIONS = new Set(["--client-config", "--project", "--workspace", "--title", "--token-file", "--output", "--prd", "--provider", "--setup-json", "--check-json", "--linear-team", "--linear-project", "--handoff", "--request-id", "--pending", "--head", "--processes-stopped", "--identity", "--revision", "--file", "--relationship", "--delivery", "--source", "--repository", "--base-branch", "--merge-method", "--teamwork", "--permissions", "--permission-scope", "--permission-limit", "--role", "--autonomy", "--profile", "--run", "--by", "--sources", "--days", "--judge", "--pairs", "--judge-minutes", "--member", "--issue", "--commit", "--at", "--reason", "--withdraw", "--goal", "--mission", "--kind", "--task", "--since", "--direction", "--note", "--set", "--limit", "--before", "--after", "--version", "--routing", "--routing-value", "--routing-contributor", "--routing-points"]);
 const CLIENT_BOOLEAN_OPTIONS = new Set(["--detach", "--host", "--json", "--local-ui", "--takeover", "--laptop", "--cloud", "--stop", "--status", "--apply", "--force", "--watch", "--yes", "--logs", "--board", "--dry-run", "--all", "--clear-direction", "--wrong", "--rejected", "--raised", "--keep-paused"]);
@@ -523,7 +481,18 @@ export function parseClientArgs(argv: string[]): ParsedClientArgs {
   while (args[0]?.startsWith("--")) option();
   const command = args.shift() ?? "";
   const positional: string[] = [];
-  if (CLIENT_COMMANDS.has(command)) while (args.length) { if (args[0].startsWith("--")) option(); else positional.push(args.shift()!); }
+  if (command === "tui") {
+    const tuiBool = new Set(["--json"]);
+    const tuiString = new Set(["--client-config", "--project"]);
+    while (args.length) {
+      const head = args[0]!;
+      if (head === "--") { args.shift(); positional.push(...args.splice(0)); break; }
+      if (tuiBool.has(head)) { options[args.shift()!] = true; continue; }
+      if (tuiString.has(head) && args.length >= 2) { const flag = args.shift()!; options[flag] = args.shift()!; continue; }
+      if (head.startsWith("--")) throw new Error(`Unknown or incomplete Infinite tui option: ${head}`);
+      positional.push(...args.splice(0));
+    }
+  } else if (CLIENT_COMMANDS.has(command)) while (args.length) { if (args[0].startsWith("--")) option(); else positional.push(args.shift()!); }
   if (options["--cloud"] && options["--laptop"]) throw new Error("Choose either cloud execution or --laptop");
   if (options["--laptop"]) {
     if (command !== "codex") throw new Error("--laptop starts a Codex session in this directory. Resume existing sessions with infinite resume ID.");
@@ -805,6 +774,24 @@ function usageAccountLine(account: import("./usage-api.js").AccountView) {
   return `${account.id}  ${account.kind === "subscription" ? `plan $${formatUsd(account.planUsd ?? 0)}` : money(account.month ?? { usd: 0, unpriced: 0 })} · balance ${account.balance ? `${account.balance.currency} ${account.balance.amount.toFixed(2)}${account.balance.stale ? " stale" : ""} as of ${account.balance.asOf}` : "—"}`;
 }
 
+export function implicitInteractiveTuiArgs(args: readonly string[], isTty = Boolean(process.stdin.isTTY && process.stdout.isTTY)): string[] | undefined {
+  if (!isTty) return undefined;
+  let clientConfig: string | undefined;
+  for (let index = 0; index < args.length;) {
+    const token = args[index]!;
+    if (token === "--json") return undefined;
+    if (CLIENT_BOOLEAN_OPTIONS.has(token)) { index += 1; continue; }
+    if (CLIENT_STRING_OPTIONS.has(token) && index + 1 < args.length) {
+      if (token === "--client-config") clientConfig = args[index + 1];
+      index += 2;
+      continue;
+    }
+    return undefined;
+  }
+  const configPath = resolve(String(clientConfig ?? process.env.INFINITE_CLIENT_CONFIG ?? join(homedir(), ".config/infinite/client.json")));
+  return existsSync(configPath) ? [...args, "tui"] : undefined;
+}
+
 export async function handleClientCommand(argv: string[]): Promise<boolean> {
   if (argv[0] === "cmux") {
     try {
@@ -817,7 +804,8 @@ export async function handleClientCommand(argv: string[]): Promise<boolean> {
     return true;
   }
   const progress = startupProgress();
-  const args = [...argv];
+  const implicitArgs = clientCommandCandidate(argv) ? undefined : implicitInteractiveTuiArgs(argv);
+  const args = implicitArgs ?? [...argv];
   const candidate = clientCommandCandidate(args);
   if (!candidate || (candidate === "list" && args.includes("--config"))) return false;
   try {
@@ -847,6 +835,15 @@ export async function handleClientCommand(argv: string[]): Promise<boolean> {
     }
     if (command === "list" && !existsSync(path) && !options["--client-config"] && !process.env.INFINITE_CLIENT_CONFIG) return false;
     const config = loadConfig(path), api = createClientApi(config);
+    if (command === "tui") {
+      return await runInteractiveTui(api, config, path, options, positional, {
+        attachSession: async (sessionId, monitorOnly, signal) => {
+          const currentMe = await api.json<Me>("/me", undefined, signal);
+          const targetSession = await api.json<Session>(`/sessions/${encodeURIComponent(sessionId)}`, undefined, signal);
+          await attach(config, path, currentMe, targetSession, monitorOnly, false, true, signal);
+        },
+      });
+    }
     if (command === "understand") return await handleUnderstandingCommand(positional, options, api);
     if (command === "routine") return await handleRoutineClientCommand(positional, options, api);
     if (command === "autonomy") return await handleAutonomyClientCommand(positional, options, api);

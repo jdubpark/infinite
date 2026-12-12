@@ -305,10 +305,10 @@ async function answerSelected(
   throw new Error("Goals cannot be answered from this board.");
 }
 
-async function openItem(item: BoardItem, api: Api, config: ClientConfig, configPath: string) {
+async function openItem(item: BoardItem, api: Api, _config: ClientConfig, _configPath: string, signal?: AbortSignal) {
   if (item.kind === "mission") {
     if (process.stdout.isTTY && process.stdin.isTTY) {
-      await runMissionWatch(api, item.id);
+      await runMissionWatch(api, item.id, { signal });
       return;
     }
     const mission = await api.json<Mission>(`/missions/${item.id}`);
@@ -331,8 +331,8 @@ async function openItem(item: BoardItem, api: Api, config: ClientConfig, configP
     return;
   }
   if (item.kind === "team") {
-    const { handleTeamClientCommand } = await import("./team-cli.js");
-    await handleTeamClientCommand("team", ["watch", item.id], {}, config, api, configPath, ["team", "watch", item.id]);
+    const { runTeamWatch } = await import("./team-watch-board.js");
+    await runTeamWatch({ subcommand: "watch", id: item.id, options: { json: false, logs: false, board: false, signal }, api });
   } else {
     console.log(`${item.title}  ${item.id}\n${item.status}  · ${item.projectName}\n${item.detail}`);
   }
@@ -459,7 +459,7 @@ export async function runBoard(
   config: ClientConfig,
   configPath: string,
   options: Options,
-  runtime?: { pollIntervalMs?: number; write?: (chunk: string) => void },
+  runtime?: { pollIntervalMs?: number; write?: (chunk: string) => void; signal?: AbortSignal },
 ) {
   const writeOut = runtime?.write ?? ((chunk: string) => { process.stdout.write(chunk); });
   const abort = new AbortController();
@@ -471,12 +471,24 @@ export async function runBoard(
   const reviewNotice = "The selected decision changed. Review the latest state before answering.";
   let openAfterBoard: BoardItem | undefined;
   let previous: string | null = null;
-  const initial = await api.json<ProjectGroupList>("/project-groups", undefined, abort.signal);
-  const projects = initial.groups;
-  if (!projects.length) throw new Error("No projects are available. Enroll a repository with infinite repo init first.");
-  const requested = options["--project"] === undefined ? undefined : String(options["--project"]);
-  projectIndex = requested ? projects.findIndex(project => project.id === requested || groupHoldsCheckout(project, requested)) : 0;
-  if (requested && projectIndex < 0) throw new Error(`Unknown project ID: ${requested}`);
+  const onExternalAbort = () => { active = false; abort.abort(); };
+  if (runtime?.signal) {
+    if (runtime.signal.aborted) abort.abort();
+    else runtime.signal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+  let initial: ProjectGroupList;
+  let projects: ProjectGroupList["groups"];
+  try {
+    initial = await api.json<ProjectGroupList>("/project-groups", undefined, abort.signal);
+    projects = initial.groups;
+    if (!projects.length) throw new Error("No projects are available. Enroll a repository with infinite repo init first.");
+    const requested = options["--project"] === undefined ? undefined : String(options["--project"]);
+    projectIndex = requested ? projects.findIndex(project => project.id === requested || groupHoldsCheckout(project, requested)) : 0;
+    if (requested && projectIndex < 0) throw new Error(`Unknown project ID: ${requested}`);
+  } catch (error) {
+    runtime?.signal?.removeEventListener("abort", onExternalAbort);
+    throw error;
+  }
   const target = () => projects[projectIndex]!.id;
   const visibleBoard = () => options["--project"]
     ? { ...board, items: board.items.filter(item => item.groupId === target()) }
@@ -685,14 +697,17 @@ export async function runBoard(
     } while (active && !abort.signal.aborted);
   } finally {
     process.off("SIGINT", onSigint);
+    runtime?.signal?.removeEventListener("abort", onExternalAbort);
     if (tty) {
       process.stdin.off("data", onData); process.stdout.off("resize", onResize);
       process.stdin.setRawMode(false); process.stdin.pause();
       writeOut("\x1b[?25h\x1b[?1049l\x1b[?2004l");
     }
   }
-  if (openAfterBoard) {
-    await openItem(openAfterBoard, api, config, configPath);
-    await runBoard(api, config, configPath, options, runtime);
+  if (openAfterBoard && !runtime?.signal?.aborted) {
+    await openItem(openAfterBoard, api, config, configPath, runtime?.signal);
+    if (!runtime?.signal?.aborted) {
+      await runBoard(api, config, configPath, options, runtime);
+    }
   }
 }

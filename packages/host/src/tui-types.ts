@@ -1,0 +1,302 @@
+import type { OptionRole } from "@infinite/attention";
+import type { QueueDecision } from "./decision-queue.js";
+import type { EntryHead } from "./evidence/entry-types.js";
+import type { ProductGoal } from "./goal-types.js";
+import type { MissionProgressPage } from "./mission-progress.js";
+import type { Board, Mission } from "./mission-types.js";
+import type { DecisionRecommendation } from "./question-recommendation.js";
+import type { TeamRun } from "./team-types.js";
+import type { TeamBriefStatus } from "./team-watch.js";
+import type { Session, WorkerState } from "./types.js";
+import type { GoalVerdictView } from "./verdict-view.js";
+
+export type TuiLaunchMode = "mission" | "ask" | "team" | "goal" | "session";
+export type TuiProvider = "claude" | "codex" | "antigravity" | "opencode" | "grok" | "demo";
+export type TuiTaskKind = "mission" | "team" | "goal" | "session";
+export type TuiTaskFilter = "all" | "needs-input" | "working" | "review" | "sessions" | "ended";
+
+export interface TuiProjectChoice {
+  key: string;
+  groupId: string;
+  groupName: string;
+  repoProjectId: string;
+  repoName: string;
+  checkoutId?: string;
+  checkoutName?: string;
+  boundToCwd?: boolean;
+  primary?: boolean;
+  teamReady?: boolean;
+  sourceSummary?: string;
+}
+
+export interface TuiTaskFocus {
+  kind: TuiTaskKind;
+  id: string;
+  title: string;
+  projectLabel: string;
+}
+
+export interface TuiTaskItem {
+  identity: string;
+  kind: TuiTaskKind;
+  id: string;
+  title: string;
+  projectLabel: string;
+  groupId?: string;
+  projectId?: string;
+  bucket: "needs-input" | "working" | "review" | "sessions" | "ended";
+  status: string;
+  detail: string;
+  progress?: string;
+  updatedAt: string;
+  needsInput?: boolean;
+}
+
+export interface TuiSessionOption {
+  index: number;
+  label: string;
+  role: OptionRole;
+}
+
+export type TuiOpenPrompt =
+  | {
+      kind: "mission";
+      key: string;
+      missionId: string;
+      decisionId: string;
+      revision: number;
+      title: string;
+      question: string;
+      options: string[];
+      answerMode?: "approval" | "single" | "multiple";
+      recommendation?: DecisionRecommendation;
+    }
+  | {
+      kind: "team";
+      key: string;
+      teamId: string;
+      decisionId: string;
+      revision: number;
+      title: string;
+      question: string;
+      options: string[];
+      answerMode?: "approval" | "single" | "multiple";
+      recommendation?: DecisionRecommendation;
+      held?: boolean;
+    }
+  | {
+      kind: "session";
+      key: string;
+      sessionId: string;
+      promptId: number;
+      title: string;
+      question: string;
+      detail?: string;
+      options: TuiSessionOption[];
+      acceptsText: boolean;
+      terminalOnly: boolean;
+      destructivePattern?: string;
+    };
+
+export type TuiAuthorityKind =
+  | "owner-input"
+  | "host-receipt"
+  | "agent-claim"
+  | "evaluator-assessment"
+  | "decision-needed"
+  | "system-notice"
+  | "error";
+
+export interface TuiTranscriptCell {
+  id: string;
+  at: string;
+  authority: TuiAuthorityKind;
+  headline: string;
+  lines: string[];
+  taskIdentity?: string;
+}
+
+export interface TuiPendingMutation {
+  requestId: string;
+  label: string;
+  endpoint: string;
+  method: "POST" | "PUT" | "DELETE";
+  body?: unknown;
+  headers?: Record<string, string>;
+  onSuccessFocus?: { kind: TuiTaskKind; projectLabel: string };
+  sessionAction?: { sessionId: string; kind: "input" | "answer" | "stop" };
+  haltFormat?: "engage" | "release";
+  attempted?: boolean;
+  phase?: "submitting" | "uncertain";
+  restoreDraftOnRefusal?: string;
+}
+
+export interface TuiCommandSpec {
+  name: string;
+  aliases?: readonly string[];
+  usage: string;
+  summary: string;
+  takesArg: "none" | "optional" | "required";
+}
+
+export type TuiOverlayState =
+  | { kind: "none" }
+  | { kind: "slash"; selectedIndex: number }
+  | { kind: "mention"; query: string; tokenStart: number; tokenEnd: number; selectedIndex: number }
+  | { kind: "tasks"; filter: TuiTaskFilter; selectedIndex: number }
+  | { kind: "inbox"; selectedIndex: number }
+  | { kind: "projects"; selectedIndex: number }
+  | { kind: "modes"; selectedIndex: number }
+  | { kind: "confirm-cancel"; target: TuiTaskFocus };
+
+export interface TuiDraftPin {
+  focus: TuiTaskFocus | null;
+  openPrompt: TuiOpenPrompt | null;
+}
+
+export interface TuiStashedDraft {
+  text: string;
+  cursor: number;
+  pinnedContext: TuiDraftPin | null;
+}
+
+export interface TuiComposerState {
+  text: string;
+  cursor: number;
+  history: string[];
+  historyIndex: number | null;
+  savedDraft: string;
+  pinnedContext?: TuiDraftPin | null;
+  stashedDraft?: TuiStashedDraft | null;
+}
+
+export type TuiFocusedDetail =
+  | { kind: "mission"; mission: Mission; progress: MissionProgressPage | null }
+  | { kind: "team"; team: TeamRun; entries: EntryHead[]; brief?: TeamBriefStatus }
+  | { kind: "goal"; goal: ProductGoal; verdicts: GoalVerdictView[] }
+  | { kind: "session"; session: Session & Partial<WorkerState> };
+
+export interface TuiHostSnapshot {
+  machineLabel: string;
+  origin: string;
+  role: string;
+  defaultTeamProvider?: TuiProvider;
+  projects: TuiProjectChoice[];
+  board: Board;
+  sessions: (Session & Partial<WorkerState>)[];
+  tasks: TuiTaskItem[];
+  decisionQueue: QueueDecision[];
+  halted?: { host: boolean; projectIds: string[] };
+  fuseOpen?: { host: boolean; projectIds: string[] };
+  focusedDetail?: TuiFocusedDetail;
+  lastPolledAt?: string;
+  pollError?: string;
+}
+
+export interface TuiObserverMemory {
+  initialized: boolean;
+  seenDecisionKeys: Set<string>;
+  seenReviewTaskIds: Set<string>;
+  focusedIdentity?: string;
+  missionFingerprints: Map<string, string>;
+  teamFingerprints: Map<string, string>;
+  goalFingerprints: Map<string, string>;
+  sessionFingerprints: Map<string, string>;
+}
+
+export interface TuiState {
+  launchMode: TuiLaunchMode;
+  sessionProvider: TuiProvider;
+  teamProvider?: TuiProvider;
+  selectedProjectKey: string;
+  focus: TuiTaskFocus | null;
+  openPrompt: TuiOpenPrompt | null;
+  pendingMutation: TuiPendingMutation | null;
+  busyLabel: string | null;
+  statusNotice: string;
+  composer: TuiComposerState;
+  overlay: TuiOverlayState;
+  transcript: TuiTranscriptCell[];
+  scrollLinesFromBottom: number;
+  snapshot: TuiHostSnapshot;
+}
+
+export type TuiKeyName =
+  | "enter"
+  | "newline"
+  | "tab"
+  | "shift-tab"
+  | "escape"
+  | "backspace"
+  | "delete"
+  | "left"
+  | "right"
+  | "up"
+  | "down"
+  | "word-left"
+  | "word-right"
+  | "home"
+  | "end"
+  | "page-up"
+  | "page-down"
+  | "ctrl-c"
+  | "ctrl-d"
+  | "ctrl-n"
+  | "ctrl-t"
+  | "ctrl-i"
+  | "ctrl-p"
+  | "ctrl-l"
+  | "ctrl-u"
+  | "ctrl-k"
+  | "ctrl-w"
+  | "ctrl-r";
+
+export type TuiInputToken =
+  | { type: "text"; text: string; pasted: boolean }
+  | { type: "key"; key: TuiKeyName };
+
+export type TuiEffect =
+  | { kind: "submit"; rawText: string; pinnedPrompt?: TuiOpenPrompt | null; pinnedFocus?: TuiTaskFocus | null }
+  | {
+      kind: "run-command";
+      name: string;
+      arg: string;
+      rawCommand?: string;
+      pinnedPrompt?: TuiOpenPrompt | null;
+      pinnedFocus?: TuiTaskFocus | null;
+    }
+  | { kind: "focus-task"; task: TuiTaskFocus }
+  | { kind: "focus-decision"; decision: QueueDecision }
+  | { kind: "select-project"; project: TuiProjectChoice }
+  | { kind: "retry-pending" }
+  | { kind: "discard-pending" }
+  | { kind: "confirm-cancel-task"; target: TuiTaskFocus }
+  | { kind: "open-watch"; target: TuiTaskFocus; mode: "watch" | "logs" | "board" }
+  | { kind: "open-board" }
+  | { kind: "open-attach"; sessionId: string; monitorOnly?: boolean }
+  | { kind: "refresh" }
+  | { kind: "quit" };
+
+export interface TuiOverlayItem {
+  id: string;
+  label: string;
+  badge?: string;
+  detail?: string;
+  selected: boolean;
+}
+
+export interface TuiOverlayView {
+  title: string;
+  hint: string;
+  tabs?: { label: string; active: boolean }[];
+  items: TuiOverlayItem[];
+  emptyText: string;
+}
+
+export interface TuiRenderedFrame {
+  ansi: string;
+  plainLines: string[];
+  cursorRow: number;
+  cursorCol: number;
+  maxScrollLines: number;
+}

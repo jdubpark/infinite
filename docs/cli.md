@@ -9,6 +9,10 @@ Launch and attach report their current stage immediately, with elapsed time duri
 Updated clients and hosts use one authenticated WebSocket for ordered input, delivery receipts, and terminal output. Keystrokes do not wait for previous acknowledgments. Journal changes wake the output stream immediately, with a periodic lifecycle check. Older hosts retain the HTTPS streaming fallback. Native remote echo still includes network latency; this transport is not a locally running provider UI. See [native interaction and continuity](native-continuity.md) for the Herdr review and provider adapter requirements.
 
 ```sh
+infinite                               # interactive task workspace (paired TTY)
+infinite tui [--project PROJECT_ID] [PROMPT]
+infinite tui [--project PROJECT_ID] --json
+
 infinite claude
 infinite codex --model MODEL
 infinite grok
@@ -55,6 +59,27 @@ infinite close SESSION_ID  # confirm before ending its provider process
 `evidence status` prints the state of the host's evidence store, the reason when it is unavailable, each module's state, the file and WAL sizes, and the event count. `--json` prints the host's full status. Any paired device can read it. See [Evidence store](architecture.md#evidence-store).
 
 `egress` prints what the optional [egress proxy](../deploy/ubuntu/egress.md) recorded: its mode, the age of its summary, a failed policy reload if any, and each project's hosts with would-deny counts first. `--project` narrows it to one project and `--json` prints the host's full view. It needs an owner key, and it reports `not configured` on a host without `autonomy.boundary.egress`.
+
+## Interactive task workspace
+
+Running `infinite` with no subcommand in an interactive paired terminal, or running `infinite tui [--project PROJECT_ID] [--] [PROMPT]`, opens the persistent terminal workspace for starting and steering Infinite work. Non-interactive invocations and unpaired laptops keep the standard command help output; `infinite tui --json` prints the live workspace snapshot (or executes a supplied prompt or slash command and prints the resulting transcript and snapshot). Flags after `--` or after the first prompt token pass through verbatim to slash commands such as `/halt off --keep-paused` and `/cancel ID --yes`.
+
+The workspace combines four terminal regions:
+
+1. **Header and mode bar.** Shows the paired host, device role, active project or checkout (defaulting to the current Git root's enrolled checkout when bound), active halt or spend-fuse warnings, pending decision count, and either the new-task launch mode (`mission`, `ask`, `team`, `goal`, `session`) or the focused task's live status.
+2. **Activity stream.** Appends deduplicated host and agent updates while polling the host. Each entry carries its explicit authority tag (`[host receipt]`, `[agent claim]`, `[provisional assessment]`, `[needs your input]`, or `❯` for owner input). The workspace never infers task completion from an idle session or approves a provider permission automatically.
+3. **Inline palettes and drawers.** Typing `/` opens the slash-command autocomplete menu; typing `@` matches missions, teams, goals, and sessions by ID, title, project, or status (`Enter` on a standalone `@target` focuses that task directly; `Tab` inserts its ID). `Ctrl+T` opens the filterable task drawer (`←`/`→` switches `all`, `needs-input`, `working`, `review`, `sessions`, `ended`; `w` jumps into watch or attach), `Alt+I` opens the decision inbox (`/api/decision-queue`), and `Ctrl+P` opens the project and checkout switcher.
+4. **Multiline composer.** `Enter` submits, `\` before `Enter` or `Alt+Enter` (and CSI-u `Shift+Enter`) inserts a newline, and bracketed paste preserves multiline text without submitting early. `Up`/`Down` moves across composer lines or recalls command history at the top and bottom lines.
+
+Plain-text submission adapts to what is on screen:
+
+- **New-task mode (`Esc`, `Ctrl+N`, or `/new`).** Starts a `mission` (default), read-only `ask` mission (`mode: "answer"`), `team`, `goal`, or cloud `session` in the selected project and focuses the created record. `Tab` and `Shift+Tab` cycle the launch mode when the composer is empty.
+- **Open decision or prompt.** When the focused task has an open mission decision, team decision, or answerable session prompt, typing an option number (`1`..`N`) or text answers that pinned prompt after checking that the prompt is still open on the host. Terminal-only session prompts direct the user to `/attach`.
+- **Focused live task.** When the focused mission, standalone team, goal, or unmanaged running session has no open prompt, submitting text steers that task (or sends session input).
+
+Slash commands cover direct launch and lifecycle actions: `/new`, `/mission`, `/ask`, `/team`, `/goal`, `/session`, `/tasks`, `/inbox`, `/project`, `/mode`, `/provider`, `/focus`, `/status`, `/answer`, `/steer`, `/pause`, `/resume`, `/cancel` (with interactive confirmation or `--yes`), `/continue`, `/extend`, `/watch`, `/logs`, `/board`, `/attach`, `/pull`, `/signal`, `/halt`, `/digest`, `/usage`, `/retry`, `/discard`, `/clear`, `/help`, and `/quit` (`Ctrl+D` on an empty composer). `/watch`, `/logs`, `/board`, and `/attach` suspend the workspace to open the full-screen mission watch, team watch, owner board, or live session terminal, and return to the workspace when you detach (`q` or `Ctrl+]`).
+
+If a mutating request fails with an uncertain network or `5xx` error, the workspace retains the exact `requestId` and payload and locks the composer against accidental duplicate submission. Pressing `Enter` or `/retry` resends that exact request; pressing `Esc` or `/discard` clears the local lock after inspecting `/status`. Exiting the workspace leaves all cloud tasks running.
 
 ## Workspace Understanding
 

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Maximize2, Minimize2 } from "lucide-react";
-import { useApi, type Me } from "../api";
+import { providerAccounts, useApi, type Me, type QuotaSnapshot } from "../api";
 import { useLiveRefresh } from "../live-refresh";
 import { Graph } from "./Graph";
 import { Lanes, agentTitle, holdGlyph, stateWords, terminalGlyph } from "./Lanes";
@@ -39,12 +39,32 @@ const VITALS: AgentState[] = ["needs-you", "in-review", "working", "waiting", "q
 const isEditable = (target: EventTarget | null) =>
   target instanceof HTMLElement && (target.matches("input, textarea, select") || target.isContentEditable);
 
+function poolPeakUsed(pool: QuotaSnapshot): number | null {
+  if (!pool.windows.length) return null;
+  return pool.windows.reduce((max, window) => Math.max(max, window.usedPercent), 0);
+}
+
+function poolTooltip(pool: QuotaSnapshot): string {
+  const details = pool.windows.map(window => `${window.label}: ${Math.round(window.usedPercent)}% used`);
+  return [
+    `${pool.label} (${pool.provider})`,
+    pool.status,
+    pool.source,
+    ...details,
+  ].join(" · ");
+}
+
+function shortPoolName(label: string): string {
+  return label.length > 14 ? `${label.slice(0, 13)}…` : label;
+}
+
 export function SwarmView(props: SwarmViewProps) {
   const { me, sessions, teams, stale, seen, view, setView, openSession, openTeam, openMission, onCreate, focus, setFocus } = props;
   const api = useApi();
   const root = useRef<HTMLDivElement>(null);
   const [missions, setMissions] = useState<SwarmMission[]>([]);
   const [resources, setResources] = useState<Resources>();
+  const [quotaPools, setQuotaPools] = useState<QuotaSnapshot[]>([]);
   const [selection, setSelection] = useState<Selection>(null);
   const [activity] = useState(createActivity);
 
@@ -56,6 +76,14 @@ export function SwarmView(props: SwarmViewProps) {
     const data = await api<Resources>("/machine/resources");
     if (current()) setResources(data);
   }, 5000, me);
+  useLiveRefresh(async current => {
+    try {
+      const data = await providerAccounts(api);
+      if (current()) setQuotaPools(data.quotaPools);
+    } catch {
+      if (current()) setQuotaPools([]);
+    }
+  }, 15000, me);
 
   const { model, now } = useMemo(() => {
     const now = Date.now();
@@ -90,6 +118,13 @@ export function SwarmView(props: SwarmViewProps) {
   const memoryPercent = memory && memory.availableBytes !== null && memory.totalBytes > 0 ? 100 * (1 - memory.availableBytes / memory.totalBytes) : null;
   const cpuPercent = resources?.cpu?.usagePercent ?? null;
   const limits = (me.providerLimits ?? []).filter(limit => Date.parse(limit.expiresAt) > now);
+  const alertPools = quotaPools.filter(pool => {
+    const peak = poolPeakUsed(pool);
+    return pool.status === "limited" || (peak !== null && peak >= 80);
+  });
+  const normalPools = quotaPools.filter(pool => !alertPools.includes(pool));
+  const shownNormalPools = normalPools.slice(0, 3);
+  const hiddenNormalPools = normalPools.slice(3);
 
   const viewProps: ViewProps = { model, selection, onSelect: setSelection, openSession, openTeam, openMission, activity, now };
 
@@ -131,6 +166,21 @@ export function SwarmView(props: SwarmViewProps) {
         <Meter label="cpu" value={cpuPercent} />
         <Meter label="mem" value={memoryPercent} />
         {limits.map(limit => <span key={limit.provider} className="sw-flag">lim {limit.provider}</span>)}
+        {alertPools.map(pool => {
+          const peak = poolPeakUsed(pool);
+          const text = pool.status === "limited"
+            ? `lim ${shortPoolName(pool.label)}`
+            : `${shortPoolName(pool.label)} ${Math.round(peak ?? 0)}%`;
+          return <span key={pool.quotaPoolId} className="sw-flag" title={poolTooltip(pool)}>{text}</span>;
+        })}
+        {shownNormalPools.map(pool => {
+          const peak = poolPeakUsed(pool);
+          const text = peak === null ? shortPoolName(pool.label) : `${shortPoolName(pool.label)} ${Math.round(peak)}%`;
+          return <span key={pool.quotaPoolId} className="sw-tag" title={poolTooltip(pool)}>{text}</span>;
+        })}
+        {hiddenNormalPools.length > 0 && (
+          <span className="sw-tag" title={hiddenNormalPools.map(poolTooltip).join("\n")}>+{hiddenNormalPools.length} pools</span>
+        )}
         <span className="sw-spacer" />
         <span className="sw-status-slot">{stale ? `STALE ${seen ? clockTime(seen) : ""}` : seen ? clockTime(seen) : ""}</span>
       </div>

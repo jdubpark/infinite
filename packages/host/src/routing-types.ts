@@ -21,8 +21,8 @@ export type RoutingEvidenceRow = Pick<OutcomeRow, "outcomeId" | "source" | "proj
 export type RuleRemoval = "contributor" | "reviewer-model" | "track-mismatch" | "limited";
 export type CostBasis = "tier-default" | "observed";
 export type CostsBasis = "tier-default" | "observed" | "mixed";
-export type HeadroomBasis = "limited" | "estimated" | "unestimated";
-export type ProviderHeadroom = { headroom: number | null; basis: HeadroomBasis; pressure: number; near: boolean; unit?: "usd" | "tokens" };
+export type HeadroomBasis = "limited" | "provider" | "observed" | "estimated" | "unestimated";
+export type ProviderHeadroom = { headroom: number | null; basis: HeadroomBasis; pressure: number; near: boolean; unit?: "usd" | "tokens" | "percent" };
 export type Basis = "sampled" | "greedy-risk" | "greedy-paused" | "greedy-budget" | "greedy-headroom" | "greedy-share" | "greedy-point"
   | "single-candidate" | "default-all-limited";
 export type ExploreGuards = { pausedAt: string | null; spareAttempts: number; share: { exploratory: number; of: number }; nearLimit?: boolean };
@@ -59,7 +59,7 @@ export type RoutingStatus = {
   knobs: RoutingKnobs | null; defaults: (keyof RoutingKnobs)[];
   covers: { start: boolean; reason: "off" | "no-lineup" | "no-start-point" | "no-eligible-profile" | null };
   costs: { lightUsd: number; strongUsd: number; rescueUsd: number; basis: CostsBasis };
-  headroom: "not-modelled" | "modelled"; providers?: Record<string, ProviderHeadroom>; interval: "normal-approx-90"; chosenWeight: number; limits: "not-applied";
+  headroom: "not-modelled" | "modelled"; providers?: Record<string, ProviderHeadroom>; quotaPools?: Record<string, ProviderHeadroom>; interval: "normal-approx-90"; chosenWeight: number; limits: "not-applied";
   shadow: { windowDays: 30; decisions: number; withCoordinator: number; agreements: number; greedyAgreements: number; capped: boolean };
   explore: { exploratory: number; of: number; guards: "risk-only" | "applied"; pausedAt: string | null };
   period: { decisions: number; capped: boolean; firstAt: string | null; endsAt: string | null; endedAt: string | null; stored: boolean;

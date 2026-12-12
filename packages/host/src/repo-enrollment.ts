@@ -11,6 +11,7 @@ import { unsealWith, writeSealed } from "./vault.js";
 import { homeRelativePath } from "./mirrored-projects.js";
 import { autonomyReady, evaluatorOverlaps, type NotReady } from "./evaluator-profiles.js";
 import { autonomyModeSchema, autonomyOf, enrollmentAutonomy, type AutonomyMode, type AutonomySource } from "./autonomy.js";
+import { ACCOUNT_ID_REGEX } from "./wave-p0-types.js";
 
 const enrollmentTeamSchema = teamProjectSchema;
 const enrollmentLinearSchema = z.object({ teamId: z.uuid(), projectId: z.uuid().optional() }).strict();
@@ -22,6 +23,7 @@ export const repoEnrollmentRequestSchema = z.object({
   teamwork: z.union([z.string().refine(homeRelativePath), z.null()]).optional(),
   source: projectSourceSchema.optional(),
   autonomy: autonomyModeSchema.optional(),
+  authorizedAccounts: z.union([z.array(z.string().regex(ACCOUNT_ID_REGEX)).max(64), z.null()]).optional(),
   permissionOptOut: z.literal(true).optional(),
 }).strict().refine(request => !(request.permissionOptOut && request.team.permissions), {
   path: ["permissionOptOut"], message: "An opt-out cannot carry a permission policy.",
@@ -40,6 +42,7 @@ export interface RepoEnrollmentView {
   linear?: z.infer<typeof enrollmentLinearSchema>;
   teamwork?: string | null;
   source?: ProjectSource;
+  authorizedAccounts?: string[];
   revision: number;
   execution: "cloud" | "local";
   hostSetup: { ready: boolean; missing: string[] };
@@ -56,6 +59,7 @@ interface StoredEnrollment {
   teamwork?: string | null;
   source?: ProjectSource;
   autonomy?: AutonomyMode;
+  authorizedAccounts?: string[] | null;
   revision: number;
 }
 interface Receipt { fingerprint: string; projectId: string; path: string; response: RepoEnrollmentView; created?: true }
@@ -83,6 +87,7 @@ function parseEnrollmentStore(value: unknown): EnrollmentStore {
       || entry.revision < 0
       || (entry.linear !== undefined && entry.linear !== null && (!isPlainRecord(entry.linear) || typeof entry.linear.teamId !== "string" || (entry.linear.projectId !== undefined && typeof entry.linear.projectId !== "string")))
       || (entry.source !== undefined && !isPlainRecord(entry.source))
+      || (entry.authorizedAccounts !== undefined && entry.authorizedAccounts !== null && (!Array.isArray(entry.authorizedAccounts) || entry.authorizedAccounts.some(item => typeof item !== "string")))
     ) {
       throw new Error("Unsupported repository enrollment store");
     }
@@ -95,6 +100,7 @@ function parseEnrollmentStore(value: unknown): EnrollmentStore {
     if (Object.hasOwn(entry, "teamwork")) stored.teamwork = entry.teamwork as StoredEnrollment["teamwork"];
     if (Object.hasOwn(entry, "source")) stored.source = entry.source as StoredEnrollment["source"];
     if (Object.hasOwn(entry, "autonomy")) stored.autonomy = entry.autonomy as StoredEnrollment["autonomy"];
+    if (Object.hasOwn(entry, "authorizedAccounts")) stored.authorizedAccounts = entry.authorizedAccounts as StoredEnrollment["authorizedAccounts"];
     projects[id] = stored;
   }
   const requests: Record<string, Receipt> = {};
@@ -282,6 +288,7 @@ export class RepoEnrollmentService {
       ...(request.teamwork !== undefined ? { teamwork: request.teamwork === null ? null : this.relativeTeamworkPath(teamworkPath!) } : current?.teamwork !== undefined ? { teamwork: current.teamwork } : project.teamworkDir ? { teamwork: this.relativeTeamworkPath(teamworkPath!) } : {}),
       ...(request.source ? { source: structuredClone(request.source) } : current?.source ? { source: current.source } : {}),
       ...(request.autonomy !== undefined ? { autonomy: request.autonomy } : current?.autonomy !== undefined ? { autonomy: current.autonomy } : {}),
+      ...(request.authorizedAccounts !== undefined ? { authorizedAccounts: request.authorizedAccounts === null ? null : [...request.authorizedAccounts] } : current?.authorizedAccounts !== undefined ? { authorizedAccounts: current.authorizedAccounts } : {}),
       revision: nextRevision,
     };
     const applied = enrollmentAutonomy(entry, this.config).mode;
@@ -299,6 +306,8 @@ export class RepoEnrollmentService {
     else delete responseProject.teamworkDir;
     if (entry.linear) responseProject.linear = entry.linear;
     else delete responseProject.linear;
+    if (entry.authorizedAccounts === null) delete responseProject.authorizedAccounts;
+    else if (entry.authorizedAccounts) responseProject.authorizedAccounts = [...entry.authorizedAccounts];
     const response = this.view(responseProject, nextRevision, entry);
     this.persistUpdate(
       projectId,
@@ -314,6 +323,8 @@ export class RepoEnrollmentService {
     else delete project.teamworkDir;
     if (entry.linear === null) delete project.linear;
     else if (entry.linear) project.linear = entry.linear;
+    if (entry.authorizedAccounts === null) delete project.authorizedAccounts;
+    else if (entry.authorizedAccounts) project.authorizedAccounts = [...entry.authorizedAccounts];
     return { view: structuredClone(response), first: nextRevision === 1 };
   }
 
@@ -385,6 +396,7 @@ export class RepoEnrollmentService {
       ...(project.linear ? { linear: { ...project.linear } } : {}),
       ...(saved && Object.hasOwn(saved, "teamwork") ? { teamwork: saved.teamwork ?? null } : Object.hasOwn(project, "teamworkDir") ? { teamwork: project.teamworkDir ? this.relativeTeamworkPath(project.teamworkDir) : null } : {}),
       ...(project.source ? { source: structuredClone(project.source) } : {}),
+      ...(project.authorizedAccounts ? { authorizedAccounts: [...project.authorizedAccounts] } : {}),
       revision,
       execution: this.config.environment === "cloud" ? "cloud" : "local",
       hostSetup: { ready: missing.length === 0, missing },
@@ -415,6 +427,10 @@ export class RepoEnrollmentService {
     if (Object.hasOwn(enrollment, "linear")) {
       if (enrollment.linear) project.linear = enrollment.linear;
       else delete project.linear;
+    }
+    if (Object.hasOwn(enrollment, "authorizedAccounts")) {
+      if (enrollment.authorizedAccounts) project.authorizedAccounts = [...enrollment.authorizedAccounts];
+      else delete project.authorizedAccounts;
     }
   }
 

@@ -214,6 +214,11 @@ export interface Session {
   resumedFrom?: string;
   resumeNativeSession?: { id: string; source: "hook" | "protocol" };
   provider: Provider;
+  accountId?: string;
+  providerInstanceId?: string;
+  continuationId?: string;
+  quotaPoolId?: string;
+  accountBindingVersion?: number;
   title: string;
   generatedTitle?: true;
   projectId: string;
@@ -300,6 +305,7 @@ export interface Project {
   id: string;
   name: string;
   path: string;
+  authorizedAccounts?: string[];
   team?: import("./team-types.js").TeamProject;
   linear?: { teamId: string; projectId?: string };
   teamworkDir?: string;
@@ -476,6 +482,7 @@ export interface Config {
   cmux?: { enabled: boolean; command?: string; hooksDir?: string };
   remote?: { enabled: boolean; relay?: { url: string; tokenFile: string } };
   usage?: import("./config.js").UsageConfig;
+  providerAccounts?: import("./wave-p0-types.js").ProviderAccountsConfig;
   deployment?: import("./deployment.js").Deployment;
   sync?: { sharedGroup?: boolean; homeDir?: string };
   source?: { mirrorDir?: string; refreshMinutes?: number; remoteOverrides?: Record<string, string> };
@@ -794,6 +801,7 @@ export interface Bootstrap {
   permissionChannel?: { socket: string };
   github?: { proxy: string; grant: string };
   codexTraceRoot?: string;
+  providerAccountEnv?: Record<string, string>;
   attention: {
     hooks: { claude: boolean; codex: boolean };
     idleAfterMs: number;

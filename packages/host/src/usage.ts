@@ -49,6 +49,9 @@ export interface UsageRecord {
   provider: typeof USAGE_RECORD_PROVIDERS[number];
   providerId: string;
   modelId: string;
+  accountId?: string;
+  quotaPoolId?: string;
+  providerInstanceId?: string;
   messageId: string;
   partId: string;
   nativeId?: string;
@@ -91,10 +94,37 @@ export function priceUsage(record: UsageRecord, prices: UsageConfig["prices"] | 
 const MAX_GLOB_CACHE = 512;
 const globCache = new Map<string, RegExp>();
 
-export function accountOf(providerId: string, modelId: string, accounts: UsageConfig["accounts"]): string {
+export function accountOf(providerId: string, modelId: string, accounts: UsageConfig["accounts"], explicitAccountId?: string): string {
+  if (explicitAccountId && explicitAccountId.length > 0) return explicitAccountId;
   const value = `${providerId}/${modelId}`;
   for (const [id, account] of Object.entries(accounts)) if (account.match.some(pattern => glob(pattern, value))) return id;
   return providerId;
+}
+export function resolveBillingAccount(
+  providerId: string,
+  modelId: string,
+  usageAccounts: UsageConfig["accounts"] | undefined,
+  providerSubscriptionIds: ReadonlySet<string> | undefined,
+  explicitAccountId?: string,
+): { accountId: string; kind: "metered" | "subscription" } {
+  if (explicitAccountId && explicitAccountId.length > 0) {
+    if (usageAccounts && Object.hasOwn(usageAccounts, explicitAccountId)) {
+      return { accountId: explicitAccountId, kind: usageAccounts[explicitAccountId]!.kind };
+    }
+    if (providerSubscriptionIds?.has(explicitAccountId)) {
+      return { accountId: explicitAccountId, kind: "subscription" };
+    }
+    return { accountId: explicitAccountId, kind: "metered" };
+  }
+  const value = `${providerId}/${modelId}`;
+  for (const [id, account] of Object.entries(usageAccounts ?? {})) {
+    if (account.match.some(pattern => glob(pattern, value))) return { accountId: id, kind: account.kind };
+  }
+  const fallback = usageAccounts && Object.hasOwn(usageAccounts, providerId) ? usageAccounts[providerId]! : undefined;
+  return {
+    accountId: providerId,
+    kind: fallback && fallback.match.length === 0 ? fallback.kind : "metered",
+  };
 }
 function glob(pattern: string, value: string) {
   let compiled = globCache.get(pattern);

@@ -1,11 +1,26 @@
 import { z } from "zod";
+import type { Provider } from "./types.js";
 import type { UsageTokens } from "./usage.js";
 import type { LedgerCoverageReason } from "./usage-store.js";
+import type { QuotaSnapshot } from "./wave-p0-types.js";
 
 export type Money = { usd: number; unpriced: number };
 export type Balance = { amount: number; currency: string; asOf: string; stale: boolean } | null;
 export type PlanSource = "owner" | "config";
-export type AccountView = { id: string; kind: "metered" | "subscription"; month?: Money; planUsd?: number; planSource?: PlanSource; balance: Balance };
+export type AccountView = {
+  id: string;
+  label?: string;
+  provider?: Provider;
+  kind: "metered" | "subscription";
+  quotaPoolId?: string;
+  continuationId?: string;
+  bindingVersion?: number;
+  quota?: QuotaSnapshot;
+  month?: Money;
+  planUsd?: number;
+  planSource?: PlanSource;
+  balance: Balance;
+};
 const planUsdSchema = z.number().finite().min(0).max(100_000).refine(value => {
   const [mantissa, exponent = "0"] = value.toString().toLowerCase().split("e");
   return Math.max(0, (mantissa.split(".")[1]?.length ?? 0) - Number(exponent)) <= 2;

@@ -4,13 +4,12 @@ import { evaluatorProfiles, hasIndependentEvaluator } from "./evaluator-profiles
 import { HOST_LOAD_REASON_PREFIX } from "./host-load.js";
 import type { DeliveryReviewLineage } from "./delivery-review.js";
 import { familyOf } from "./permission-families.js";
-import type { ProviderLimit } from "./provider-limits.js";
+import { limitScopeKey, type ProviderLimit } from "./provider-limits.js";
 import { fallbackRule } from "./routing-rules.js";
 import { escalationInstructions, escalationRetarget, getMemberPromptSections, retargetBuiltPrompt, setMemberPromptSections, TEAM_PROMPT_LIMIT_BYTES, type BuiltPrompt, type MemberPromptSectionStore, type PromptEscalationUpdate, type TeamPromptSection } from "./team-prompts.js";
-import { hostProfilesFor, resolveLimitFallback, roleProfileEligible, type CapabilityTrack, type LimitFallbackEligibility, type TeamMember, type TeamModelProfile, type TeamRun } from "./team-types.js";
+import { hostProfilesFor, matchingMemberLimit, resolveLimitFallback, roleProfileEligible, type CapabilityTrack, type LimitFallbackEligibility, type TeamMember, type TeamModelProfile, type TeamRun } from "./team-types.js";
 import { TeamError } from "./team-workspace.js";
 import { TeamStopRefused } from "./manager.js";
-import type { Provider } from "./types.js";
 
 export const ENRICH_LIMIT = 16;
 export const ENRICH_WARN_INTERVAL_MS = 60_000;
@@ -487,18 +486,20 @@ export function providerLimitHoldReason(
   activeLimits: readonly ProviderLimit[],
   extraLimit?: ProviderLimit,
 ): string | undefined {
-  const byProvider = new Map<Provider, ProviderLimit>();
+  const byScope = new Map<string, ProviderLimit>();
   for (const item of run.members) {
     if (item.revision !== run.revision || !isProviderDeferredMember(item)) continue;
     const provider = item.provider ?? run.provider;
-    const active = activeLimits.find(limit => limit.provider === provider);
-    if (active) byProvider.set(provider, active);
+    const active = matchingMemberLimit(activeLimits, provider, item.modelProfile);
+    if (active) byScope.set(limitScopeKey(active.provider, active.quotaPoolId, active.accountId), active);
   }
-  if (extraLimit) byProvider.set(extraLimit.provider, extraLimit);
-  if (byProvider.size === 0) return undefined;
-  const parts = [...byProvider.values()]
-    .sort((a, b) => a.provider.localeCompare(b.provider))
-    .map(limit => `${PROVIDER_NAMES[limit.provider]} is limited until ${clockUtc(limit.expiresAt)}`);
+  if (extraLimit) byScope.set(limitScopeKey(extraLimit.provider, extraLimit.quotaPoolId, extraLimit.accountId), extraLimit);
+  if (byScope.size === 0) return undefined;
+  const parts = [...new Set(
+    [...byScope.values()]
+      .sort((a, b) => a.provider.localeCompare(b.provider) || (a.quotaPoolId ?? "").localeCompare(b.quotaPoolId ?? ""))
+      .map(limit => `${PROVIDER_NAMES[limit.provider]} is limited until ${clockUtc(limit.expiresAt)}`),
+  )];
   return `${PROVIDER_LIMIT_HOLD_PREFIX}${parts.join("; ")}.`;
 }
 
@@ -511,13 +512,13 @@ export function resolveProviderLimitLaunch(
   run: TeamRun,
   member: TeamMember,
   activeLimits: readonly ProviderLimit[],
-  limitedProviders: Set<Provider>,
+  limitedProviders: ReadonlySet<string>,
   planMemberId?: string,
   promptSections?: readonly TeamPromptSection[],
   lineage?: DeliveryReviewLineage,
 ): ProviderLimitLaunchAction {
   const provider = member.provider ?? run.provider;
-  const limit = activeLimits.find(item => item.provider === provider);
+  const limit = matchingMemberLimit(activeLimits, provider, member.modelProfile);
   if (!limit) return { kind: "proceed" };
   const selected = member.modelProfile;
   const track = member.role === "implementer" ? run.tasks.find(task => task.id === member.taskId)?.track : undefined;
@@ -646,7 +647,7 @@ export function evaluateLaunchAdmission(
   run: TeamRun,
   member: TeamMember,
   activeLimits: readonly ProviderLimit[],
-  limitedProviders: Set<Provider>,
+  limitedProviders: ReadonlySet<string>,
   sessionSlotReason: string,
   appendEvent: (text: string) => void,
   options: { planMemberId?: string; lineage?: DeliveryReviewLineage; workerCapacityFull?: boolean; hostLoadReason?: string; sessionSlotFull?: boolean; promptSections?: readonly TeamPromptSection[] } = {},
@@ -659,7 +660,7 @@ export async function evaluateLaunchAdmissionAsync(
   run: TeamRun,
   member: TeamMember,
   activeLimits: readonly ProviderLimit[],
-  limitedProviders: Set<Provider>,
+  limitedProviders: ReadonlySet<string>,
   sessionSlotReason: string,
   appendEvent: (text: string) => void,
   options: { planMemberId?: string; lineage?: DeliveryReviewLineage; workerCapacityFull?: boolean; hostLoadReason?: string; checkSessionSlotFull: () => Promise<boolean>; promptSections?: readonly TeamPromptSection[] },
@@ -718,7 +719,7 @@ export function applyProviderLimitGate(
   run: TeamRun,
   member: TeamMember,
   activeLimits: readonly ProviderLimit[],
-  limitedProviders: Set<Provider>,
+  limitedProviders: ReadonlySet<string>,
   sessionSlotReason: string,
   appendEvent: (text: string) => void,
   options: { planMemberId?: string; lineage?: DeliveryReviewLineage; workerCapacityFull?: boolean; hostLoadReason?: string; sessionSlotFull?: boolean; promptSections?: readonly TeamPromptSection[]; promptStore?: MemberPromptSectionStore } = {},

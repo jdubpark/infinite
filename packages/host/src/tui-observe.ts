@@ -14,6 +14,8 @@ type Detail<K extends TuiFocusedDetail["kind"]> = Extract<TuiFocusedDetail, { ki
 type QueuedSession = Extract<QueueDecision, { kind: "session" }>;
 type Observation = Pick<TuiTranscriptCell, "authority" | "headline" | "lines"> & { key: string };
 
+const MAX_FINGERPRINTS = 512;
+
 const clean = (text: string) => text.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, " ");
 const shortId = (id: string) => clean(id).slice(0, 8);
 const parts = (...values: (string | undefined)[]) => values.filter(Boolean).join(" · ");
@@ -295,11 +297,14 @@ function goalObservations({ goal, verdicts }: Detail<"goal">): Observation[] {
   return items;
 }
 
-function sessionObservations({ session }: Detail<"session">): Observation[] {
+function sessionObservations({ session, conversationSnapshot }: Detail<"session">): Observation[] {
   const location = session.execution?.location ?? session.executionLocation ?? session.runtime?.location ?? (session.workspace ? "laptop" : "unspecified");
   const items = [observation("status", "host-receipt",
     parts(`Session ${shortId(session.id)} "${session.title}"`, session.status, session.provider),
-    parts(`Execution: ${location}`, session.execution?.state, session.runtime?.transport, session.projectId),
+    parts(`Execution: ${location}`, session.execution?.state, session.runtime?.transport, session.projectId,
+      session.accountId && `account ${session.accountId}`,
+      session.providerInstanceId && `instance ${session.providerInstanceId}`,
+      session.quotaPoolId && `pool ${session.quotaPoolId}`),
     session.execution?.reason, session.exitCode !== undefined ? `Process exit code ${session.exitCode}` : undefined,
     session.outputTailIncomplete ? "The recorded output tail is incomplete." : undefined)];
   const attention = session.attention;
@@ -308,7 +313,39 @@ function sessionObservations({ session }: Detail<"session">): Observation[] {
       attention.spinnerOnlySince && `Spinner-only since ${attention.spinnerOnlySince}`));
     if (attention.lastTool) items.push(observation(`tool:${attention.lastTool.at}`, "agent-claim",
       `Tool · ${attention.lastTool.tool}`, attention.lastTool.summary));
-    if (attention.lastMessage) items.push(observation("message", "agent-claim", "Agent message", attention.lastMessage));
+    if (attention.lastMessage && !conversationSnapshot?.messages.length) {
+      items.push(observation("message", "agent-claim", "Agent message", attention.lastMessage));
+    }
+  }
+  if (conversationSnapshot) {
+    if (conversationSnapshot.activeTurn?.working) {
+      const turn = conversationSnapshot.activeTurn;
+      items.push(observation("turn", "agent-claim", parts("Active turn", turn.state, turn.lastTool?.tool), turn.lastTool?.summary));
+    }
+    const cmd = conversationSnapshot.commandOutput;
+    if (cmd && (cmd.frameCount > 0 || cmd.bufferedBytes > 0)) {
+      items.push(observation("command-output", "host-receipt",
+        parts("Command output buffer", `${cmd.frameCount} frames`, `${cmd.bufferedBytes} B`, cmd.truncated ? "truncated" : undefined),
+        cmd.updatedAt ? `Latest frame #${cmd.latestFrameSeq} at ${cmd.updatedAt}` : undefined));
+    }
+    for (const req of conversationSnapshot.pendingRequests) {
+      items.push(observation(`pending:${req.promptId}`, "decision-needed",
+        parts(`Pending ${req.kind}`, req.title),
+        req.detail,
+        req.tool ? `Tool: ${req.tool}` : undefined,
+        req.destructive ? "Destructive action confirmation" : undefined,
+        ...req.options.map((opt, idx) => `${idx + 1}. ${opt.label}`),
+        req.acceptsText ? "Accepts text reply" : undefined));
+    }
+    for (const msg of conversationSnapshot.messages.slice(-20)) {
+      const authority: TuiAuthorityKind = msg.role === "user" ? "owner-input" : "agent-claim";
+      const headline = msg.role === "user"
+        ? "Owner input"
+        : msg.role === "tool"
+          ? parts("Tool", msg.toolName ?? "tool")
+          : "Assistant";
+      items.push(observation(`msg:${msg.id}`, authority, headline, msg.text));
+    }
   }
   return items;
 }
@@ -349,7 +386,11 @@ export function formatFocusedStatusCells(detail: TuiFocusedDetail, nowIso = new 
       goal.allowedPaths?.length ? `Allowed paths: ${goal.allowedPaths.join(", ")}` : undefined));
   } else {
     const prompt = focusedPrompt(detail);
-    if (prompt) items.push(promptObservation(prompt));
+    if (prompt) {
+      const idx = prompt.kind === "session" ? items.findIndex(item => item.key === `pending:${prompt.promptId}`) : -1;
+      if (idx >= 0) items.splice(idx, 1);
+      items.push(promptObservation(prompt));
+    }
   }
   items.push(observation("shortcuts", "system-notice", statusHints[detail.kind]));
   return items.map(item => cell(item, identity, nowIso));
@@ -401,15 +442,37 @@ export function observeHostSnapshot(
   const fingerprints = new Map<string, string>(JSON.parse(stored.get(focus.id) ?? "[]") as [string, string][]);
   const items = detailObservations(detail);
   const prompt = deriveOpenPrompt(snapshot, focus, preferredPrompt);
-  if (prompt) items.push(promptObservation(prompt));
-  else fingerprints.delete("open-prompt");
+  if (prompt) {
+    if (prompt.kind === "session") {
+      const idx = items.findIndex(item => item.key === `pending:${prompt.promptId}`);
+      if (idx >= 0) items.splice(idx, 1);
+    }
+    items.push(promptObservation(prompt));
+  } else fingerprints.delete("open-prompt");
   if (!items.some(item => item.key === "wait")) fingerprints.delete("wait");
+  for (const existingKey of [...fingerprints.keys()]) {
+    if (existingKey.startsWith("pending:") && !items.some(item => item.key === existingKey)) {
+      fingerprints.delete(existingKey);
+    }
+  }
   for (const item of items) {
-    const key = item.authority === "decision-needed" ? "open-prompt" : item.key;
+    const key = item.authority === "decision-needed" && !item.key.startsWith("pending:") ? "open-prompt" : item.key;
     const fingerprint = JSON.stringify(item);
-    if (fingerprints.get(key) === fingerprint) continue;
+    if (fingerprints.get(key) === fingerprint) {
+      fingerprints.delete(key);
+      fingerprints.set(key, fingerprint);
+      continue;
+    }
     cells.push(cell(item, identity, nowIso));
+    fingerprints.delete(key);
     fingerprints.set(key, fingerprint);
+  }
+  if (fingerprints.size > MAX_FINGERPRINTS) {
+    for (const existingKey of fingerprints.keys()) {
+      if (fingerprints.size <= MAX_FINGERPRINTS) break;
+      if (existingKey.startsWith("pending:")) continue;
+      fingerprints.delete(existingKey);
+    }
   }
   stored.set(focus.id, JSON.stringify([...fingerprints]));
   return cells;

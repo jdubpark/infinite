@@ -5,7 +5,7 @@ import type { EvidenceDb } from "./evidence/types.js";
 import type { ProviderLimitEvent } from "./provider-limits.js";
 import { appendRunEvent } from "./run-events.js";
 import { screen, screenEscalations } from "./routing-choice.js";
-import { ProviderHeadroomCache } from "./routing-headroom.js";
+import { poolTargetsFor, ProviderHeadroomCache, quotaSnapshotHeadroom } from "./routing-headroom.js";
 import {
   AUTO_LOG, DECISION_BUDGET_MS, decideAutoStart, evaluateImplementer, evaluateStart, frameOf, periodEnd, REQUIRED_MODULES,
   startFrame, type AutoFailure, type Evaluated, type RouterStart,
@@ -14,10 +14,11 @@ import { effectiveRouting, pinRouting, POINTS_ALGORITHM_VERSION, type TeamRoutin
 import { decideAutoEscalation, decideAutoScout, evaluateScout, type RouterEscalation, type RouterScout } from "./routing-points.js";
 import { escalationFallback, fallbackProfile, PROFILE_MESSAGES, scoutFallback } from "./routing-rules.js";
 import { decisionKey, insertDecision, PAYLOAD_LIMIT_BYTES, readDecision, startCandidateIds } from "./routing-store.js";
-import type { RoutingPoint, TeamRunRouting } from "./routing-types.js";
+import type { ProviderHeadroom, RoutingPoint, TeamRunRouting } from "./routing-types.js";
 import { coversPoint, fixedRuleFailure, profileSupportsTrack, scoutCandidates, type TeamLineup, type TeamModelProfile, type TeamRun, type TeamScout, type TeamTask } from "./team-types.js";
 import type { EvidenceStore } from "./evidence/store.js";
 import { TeamError } from "./team-workspace.js";
+import type { QuotaSnapshot } from "./wave-p0-types.js";
 
 export { DECISION_BUDGET_MS } from "./routing-auto.js";
 export type { RouterStart } from "./routing-auto.js";
@@ -44,6 +45,8 @@ function fallbackScout(run: TeamRun, scout: TeamScout): TeamModelProfile | undef
 
 export class RoutingRecorder {
   readonly headroomCache = new ProviderHeadroomCache();
+  quotaPools: Record<string, ProviderHeadroom> = {};
+  private cachedSnapshots: QuotaSnapshot[] = [];
   private readonly store: EvidenceStore;
   private readonly now: () => string;
   private readonly clock: () => number;
@@ -62,17 +65,54 @@ export class RoutingRecorder {
     lineup: TeamLineup | undefined,
     limitHistory: readonly ProviderLimitEvent[],
     prices: UsageConfig["prices"] | undefined,
+    quotaSnapshots?: readonly QuotaSnapshot[],
   ): void {
-    if (lineup === undefined) return;
-    const providers = [...lineup.implementers, ...(lineup.escalations ?? [])].map(profile => profile.provider);
-    if (providers.length === 0) return;
+    this.cachedSnapshots = quotaSnapshots ? [...quotaSnapshots] : [];
+    const profiles = lineup ? [...lineup.implementers, ...(lineup.escalations ?? [])] : [];
+    const providers = [...new Set([...profiles.map(profile => profile.provider), ...(quotaSnapshots ?? []).map(snapshot => snapshot.provider)])];
+    const now = this.now();
+    const nowMs = Date.parse(now);
+    const nextPools: Record<string, ProviderHeadroom> = {};
+    if (quotaSnapshots) {
+      for (const snapshot of quotaSnapshots) {
+        const headroom = quotaSnapshotHeadroom(snapshot, nowMs);
+        if (headroom !== undefined) nextPools[snapshot.quotaPoolId] = headroom;
+      }
+    }
+    const targets = poolTargetsFor(profiles, quotaSnapshots);
+    if (providers.length === 0 && targets.length === 0) {
+      this.quotaPools = nextPools;
+      return;
+    }
     try {
-      this.store.read(db => this.headroomCache.refresh(db, providers, limitHistory, prices, this.now()));
+      const snapshotMap = quotaSnapshots && quotaSnapshots.length > 0
+        ? new Map(quotaSnapshots.map(snapshot => [snapshot.quotaPoolId, snapshot]))
+        : undefined;
+      this.store.read(db => {
+        if (providers.length > 0) this.headroomCache.refresh(db, providers, limitHistory, prices, now);
+        if (targets.length > 0) {
+          const map = this.headroomCache.readQuotaPools(
+            db,
+            targets,
+            new Set(),
+            limitHistory,
+            prices,
+            now,
+            snapshotMap ? { quotaSnapshots: snapshotMap } : undefined,
+          );
+          for (const [poolId, headroom] of map) nextPools[poolId] = headroom;
+        }
+      });
     } catch {}
+    this.quotaPools = nextPools;
   }
 
   private withCache<T extends RouterStart>(input: T): T {
-    return input.headrooms || input.headroomCache ? input : { ...input, headroomCache: this.headroomCache };
+    return {
+      ...input,
+      ...(!input.headrooms && !input.headroomCache ? { headroomCache: this.headroomCache } : {}),
+      ...(!input.quotaSnapshots && this.cachedSnapshots.length > 0 ? { quotaSnapshots: this.cachedSnapshots } : {}),
+    };
   }
 
   pin(saved: TeamRouting | undefined, autonomy: AutonomyMode, lineup: TeamLineup | undefined, projectId: string): TeamRunRouting | undefined {
@@ -154,10 +194,11 @@ export class RoutingRecorder {
     const { routing, lineup } = run;
     if (routing !== undefined && lineup !== undefined && shadowsAt(routing, "escalation")) {
       this.recordShadow(() => {
-        const frame = frameOf(cached, screenEscalations(lineup, routing.knobs, cached.limited, ownProfileId, task.track));
+        const at = this.now();
+        const frame = frameOf(cached, screenEscalations(lineup, routing.knobs, cached.limited, ownProfileId, task.track), Date.parse(at));
         const evalPriorsReady = this.store.status().modules[EVAL_TRIALS_MODULE] === "ready";
         this.shadowAt(run, task.id, "escalation", (db, keys) =>
-          evaluateImplementer(db, { ...cached, evalPriorsReady }, frame, keys, this.now(), false, { point: "escalation", named: namedProfileId ?? null }));
+          evaluateImplementer(db, { ...cached, evalPriorsReady }, frame, keys, at, false, { point: "escalation", named: namedProfileId ?? null }));
       });
       return undefined;
     }
@@ -231,9 +272,10 @@ export class RoutingRecorder {
     const { run, task } = cached;
     const routing = run.routing;
     if (routing === undefined || routing.mode === "auto" || run.lineup === undefined || !routing.knobs.points.includes("start")) return;
-    const frame = startFrame(cached);
+    const at = this.now();
+    const frame = startFrame(cached, Date.parse(at));
     const evalPriorsReady = this.store.status().modules[EVAL_TRIALS_MODULE] === "ready";
-    this.shadowAt(run, task.id, "start", (db, keys) => evaluateStart(db, { ...cached, evalPriorsReady }, frame, keys, this.now(), false));
+    this.shadowAt(run, task.id, "start", (db, keys) => evaluateStart(db, { ...cached, evalPriorsReady }, frame, keys, at, false));
   }
 
   private shadowAt(run: TeamRun, id: string, point: RoutingPoint, evaluate: (db: EvidenceDb, keys: { taskKey: string; key: string }) => Evaluated | undefined): void {

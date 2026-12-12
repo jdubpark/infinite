@@ -58,7 +58,9 @@ import { profileKeyOf } from "./config-identity.js";
 import { lineupProfiles } from "./team-types.js";
 import { Blackboard } from "./evidence/blackboard.js";
 import { ENTRY_KINDS } from "./evidence/entry-types.js";
-import { usagePlanSchema } from "./usage-api.js";
+import { ProviderAccountError, assertAccountAuthorizedForProject } from "./provider-accounts.js";
+import { createWaveP0Runtime, registerWaveP0SessionRoutes, registerWaveP0UsageAndAccountRoutes } from "./server-wave-p0.js";
+import { ACCOUNT_ID_REGEX } from "./wave-p0-types.js";
 import { registerInterruptedTaskMetricsRoute, registerRepairMetricsRoute } from "./repair-metrics-routes.js";
 import { TeamService, TeamError } from "./teams.js";
 import { readDecisionQueue } from "./decision-queue-read.js";
@@ -162,6 +164,8 @@ const createSchema = z
     requestId: id,
     backend: z.enum(["infinite", "cmux"]).optional(),
     provider: z.enum(["claude", "codex", "grok", "opencode", "antigravity", "demo"]),
+    accountId: z.string().regex(ACCOUNT_ID_REGEX).optional(),
+    providerInstanceId: z.string().regex(ACCOUNT_ID_REGEX).optional(),
     projectId: z.string().max(80),
     title: z.string().trim().min(1).max(100),
     generatedTitle: z.literal(true).optional(),
@@ -275,7 +279,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
       lateReceipts();
     },
   });
-  outbox.registerProjector(outcomeProjector(evidence, { prices: config.usage?.prices }));
+  const outcomeBilling = { usageAccounts: config.usage?.accounts, providerSubscriptionIds: new Set((config.providerAccounts?.accounts ?? []).map(account => account.id)) }; outbox.registerProjector(outcomeProjector(evidence, { prices: config.usage?.prices, billing: outcomeBilling }));
   const evalHost: EvalHost = new EvalHost({ config, store: evidence, source: projectSource, hostLoad: manager.hostLoad, halt: () => halt, runs: () => teams.understandingRecords(), teams: () => teams, sessions: manager, cost: sessionId => sessionCostOf(usage.session(sessionId)), usage: () => usage, fuse: () => gate });
   const fuse = new FuseService({ config, key, store: evidence, spend: createFuseSpendReader(() => usage), sessionExists: id => {
     try { manager.meta(id); return true; } catch (error) { return (error as NodeJS.ErrnoException).code !== "ENOENT"; }
@@ -308,10 +312,10 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     now: () => new Date().toISOString(), prices: config.usage?.prices, storedOf: id => teams.outcomeBackfillContext(id),
   });
   backfillOutcomes();
-  const usage = new UsageService(config, key, manager, evidence); const syncCosts = outcomeCostSync(evidence, config.usage?.prices); syncCosts();
+  const usage = new UsageService(config, key, manager, evidence); const syncCosts = outcomeCostSync(evidence, config.usage?.prices, { billing: outcomeBilling }); syncCosts();
   const balances = new BalanceService(config.usage?.accounts ?? {});
   usage.useBalances(balances);
-  teams.useUsage(usage); const refreshHeadrooms = () => router.refreshHeadrooms(config.teams?.lineup, teams.providerLimitHistory(), config.usage?.prices); refreshHeadrooms(); usage.onUpdated(refreshHeadrooms); teams.onLimitsChanged(refreshHeadrooms);
+  teams.useUsage(usage); const waveP0 = createWaveP0Runtime({ config, key, manager, teams, usage }); const refreshHeadrooms = () => router.refreshHeadrooms(config.teams?.lineup, teams.providerLimitHistory(), config.usage?.prices, waveP0.quotaPools.list()); refreshHeadrooms(); usage.onUpdated(refreshHeadrooms); teams.onLimitsChanged(refreshHeadrooms); waveP0.onQuotasUpdated(refreshHeadrooms);
   const goals = new GoalService(config, key, teams, linear);
   goals.usePinReader(pinReaderOf(projectSource, () => config.teams?.commandPrefix));
   lateReceipts = () => { void teams.settleReceipts().then(() => goals.syncReceipts()).catch(() => {}); };
@@ -785,7 +789,8 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
       missions: { enabled: missions.enabled() },
       usage: { enabled: Boolean(config.usage), budgets: config.usage?.budgets ?? {} },
       providerLimits: teams.providerLimits(),
-      projects: config.projects.map(({ id, name, path, team, linear }) => ({ id, name, path, ...(team ? { team } : {}), ...(linear ? { linear: { enabled: true } } : {}) })),
+      ...waveP0.meExtras(),
+      projects: config.projects.map(({ id, name, path, authorizedAccounts, team, linear }) => ({ id, name, path, ...(authorizedAccounts ? { authorizedAccounts } : {}), ...(team ? { team } : {}), ...(linear ? { linear: { enabled: true } } : {}) })),
       capabilities: {
         ...(mirroredProjects ? { workspaceMirror: 1, mirrorForget: 1 } : {}),
         signals: true,
@@ -883,22 +888,8 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
       throw error;
     }
   });
-  app.get("/api/usage/daily", (req, res, next) => { try { const query = z.object({ days: z.coerce.number().int().min(1).max(366).default(30), tz: z.string().default("UTC"), project: z.string().optional() }).strict().parse(req.query); return void res.json(usage.daily({ days: query.days, tz: query.tz, projectId: query.project })); } catch (error) { if (error instanceof RangeError) return void res.status(400).json({ error: "Invalid timezone or day range" }); return next(error); } });
-  app.get("/api/usage/projects", (req, res, next) => { try { const query = z.object({ tz: z.string().default("UTC") }).strict().parse(req.query); return void res.json(usage.projects({ tz: query.tz })); } catch (error) { if (error instanceof RangeError) return void res.status(400).json({ error: "Invalid timezone" }); return next(error); } });
-  app.get("/api/usage/projects/:id", (req, res, next) => { try { const query = z.object({ tz: z.string().default("UTC") }).strict().parse(req.query), result = usage.project(String(req.params.id), { tz: query.tz }); if (!result) return void res.status(404).json({ error: "Project usage not found" }); return void res.json(result); } catch (error) { if (error instanceof RangeError) return void res.status(400).json({ error: "Invalid timezone" }); return next(error); } });
+  registerWaveP0UsageAndAccountRoutes(app, { config, usage, balances, waveP0, requireRole, requireLedger });
   registerRepairMetricsRoute(app, { runs: filter => teams.repairMetricsRuns(filter), memberUsage: (runId, memberId) => usage.memberFinal(runId, memberId), evidence, readable: () => usage.readable() });
-  app.put("/api/usage/accounts/:id/plan", requireRole(["owner"]), (req, res) => {
-    const accounts = config.usage?.accounts, accountId = String(req.params.id);
-    const account = accounts && Object.hasOwn(accounts, accountId) ? accounts[accountId] : undefined;
-    if (!account) return void res.status(404).json({ error: "Usage account not found" });
-    if (account.kind !== "subscription") return void res.status(400).json({ error: "Only subscription plans can be updated" });
-    const body = usagePlanSchema.safeParse(req.body);
-    if (!body.success) return void res.status(400).json({ error: "Invalid usage plan" });
-    requireLedger();
-    usage.setPlan(accountId, body.data.planUsd);
-    return void res.json({ accounts: usage.summary().accounts });
-  });
-  app.post("/api/usage/balances/refresh", requireRole(["owner"]), async (_req, res) => { requireLedger(); await balances.refresh(true); return res.json({ accounts: usage.summary().accounts }); });
   app.use("/api/usage", (error: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => ledgerUnavailable(error) ? void res.status(503).json(usageUnavailable) : next(error));
   const outcomeCellsQuery = z.object({
     project: z.string().regex(/^[a-z0-9-]{1,80}$/).optional(),
@@ -1546,7 +1537,9 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
       return void res.status(403).json({ error: "Laptop execution requires an owner device key and a single-tenant host" });
     if (request.backend === "cmux") {
       if (!cmux) return void res.status(409).json({ error: "cmux is not enabled on this machine" });
-      if (request.nativeArgs || request.workspace || request.localUi) return void res.status(400).json({ error: "Choose a configured project and agent for cmux" });
+      if (request.nativeArgs || request.workspace || request.localUi || request.providerInstanceId) return void res.status(400).json({ code: "invalid-create", error: "Choose a configured project and agent for cmux" });
+      const cmuxProject = config.projects.find(item => item.id === request.projectId);
+      if (cmuxProject) assertAccountAuthorizedForProject(cmuxProject, request.accountId);
       scheduleGraphForSession(request.projectId);
       return void res.status(201).json(await startInProject(request.projectId, () => cmux.create(request)));
     }
@@ -1554,6 +1547,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     scheduleGraphForSession(request.projectId);
     res.status(201).json(withoutCodeMode(await startInProject(request.projectId, () => manager.create(nativeRequest, "owner"))));
   });
+  registerWaveP0SessionRoutes(app, { config, manager, cmux, waveP0 });
   app.use("/api/sessions/:id", async (req, res, next) => {
     if (!cmux) return next();
     const sessionId = id.parse(req.params.id);
@@ -2047,6 +2041,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     serveWeb(req, res, next);
   });
   app.use((error: unknown, req: express.Request, res: express.Response, _next: express.NextFunction) => {
+      if (error instanceof ProviderAccountError) return res.status(error.status).json({ code: error.code, error: error.message });
       if (error instanceof TeamError) return res.status(error.status).json({ code: error.code, error: error.message });
       if (error instanceof CatalogError) return res.status(error.statusCode).json({ code: "understanding-catalog", error: error.message });
       if (error instanceof BehaviorError) return res.status(error.statusCode).json({ code: "understanding-behavior", error: error.message });
@@ -2132,6 +2127,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     headlessChannel.close();
     void mcp?.close();
     teams.close();
+    waveP0.close();
     usage.close();
     balances.close();
     goals.close();
@@ -2155,7 +2151,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   const closeTerminals = connectTerminals(server, manager, authenticate, missionManagedSession);
   const closeNative = connectNativeFrontends(server, manager, authenticate, missionManagedSession);
   const closeRemote = connectRemoteAccess(server, config);
-  const closeConnections = () => { const mainCheckClosed = mainCheck?.close() ?? Promise.resolve(); routines.close(); live.close(); handoffs.close(); missions.close(); intake?.close(); intakeSlack?.close(); readings.stop(); goals.close(); const teamsClosed = teams.close(); halt.stop(); closeEvidence(); usage.close(); balances.close(); linear.close(); repositoryGraphs?.close(); const briefingClosed = Promise.allSettled([teamsClosed, mainCheckClosed, projectSync.close(), mcp?.close(), repositoryBriefings?.close(), understandingRuntime.close(), understandingBehaviors.close(), workNarratives.close()]).then(results => { const failed = results.find(result => result.status === "rejected"); if (failed) throw failed.reason; }); closeTerminals(); closeNative(); closeRemote(); desktopFiles.close(); cmux?.close(); server.closeAllConnections(); return briefingClosed; };
+  const closeConnections = () => { const mainCheckClosed = mainCheck?.close() ?? Promise.resolve(); routines.close(); live.close(); handoffs.close(); missions.close(); intake?.close(); intakeSlack?.close(); readings.stop(); goals.close(); const teamsClosed = teams.close(); waveP0.close(); halt.stop(); closeEvidence(); usage.close(); balances.close(); linear.close(); repositoryGraphs?.close(); const briefingClosed = Promise.allSettled([teamsClosed, mainCheckClosed, projectSync.close(), mcp?.close(), repositoryBriefings?.close(), understandingRuntime.close(), understandingBehaviors.close(), workNarratives.close()]).then(results => { const failed = results.find(result => result.status === "rejected"); if (failed) throw failed.reason; }); closeTerminals(); closeNative(); closeRemote(); desktopFiles.close(); cmux?.close(); server.closeAllConnections(); return briefingClosed; };
   return { app, manager, projectSync, teams, goals, routines, missions, readings, sessions: { list: listSessions }, pushStore, server, mcpServer: mcp?.server, closeConnections, fuse, halt, mainCheck,
     permissions: { holder: (sessionId: string, promptId: number) => sessionPermissions.holder(sessionId, promptId),
       ownerClass: (sessionId: string, promptId: number) => permissionDelivery.ownerClass(sessionId, promptId) }, permissionAgent };

@@ -1,6 +1,6 @@
 import { createContext, useContext } from "react";
 import { createRemoteClient, RemoteError, sessionListReader } from "@infinite/remote";
-import type { Attention, Prompt } from "@infinite/attention";
+import type { Attention, AttentionState, Prompt, PromptKind, PromptOption, Provider } from "@infinite/attention";
 export type Connection = { id: string; label: string; url: string; token: string; relay?: { machineId: string } };
 export type ControlLease = { id: string; label: string; expiresAt: number };
 export type Session = {
@@ -11,6 +11,11 @@ export type Session = {
   resumable?: boolean;
   title: string;
   provider: string;
+  accountId?: string;
+  providerInstanceId?: string;
+  continuationId?: string;
+  quotaPoolId?: string;
+  accountBindingVersion?: number;
   projectId: string;
   status: string;
   createdAt: string;
@@ -67,12 +72,100 @@ export type TeamUsage = { total: UsageTotals; byProfile: Record<string, UsageTot
 export type UsageBudget = { usd: number; period: "day" | "week" | "month" };
 export type Money = { usd: number; unpriced: number };
 export type Balance = { amount: number; currency: string; asOf: string; stale: boolean } | null;
-export type AccountView = { id: string; kind: "metered" | "subscription"; month?: Money; planUsd?: number; planSource?: "config" | "owner"; balance: Balance };
+export type CodexHomeMode = "isolated" | "shadow";
+export type QuotaWindowKind = "session" | "weekly" | "monthly" | "other";
+export type QuotaSourceKind = "provider" | "observed" | "estimated";
+export type QuotaSnapshotStatus = "available" | "limited" | "stale" | "unknown" | "unsupported";
+export type AccountProvider = Provider | "antigravity";
+export type QuotaWindow = {
+  id: string;
+  kind: QuotaWindowKind;
+  label: string;
+  usedPercent: number;
+  remainingPercent: number;
+  resetsAt?: string;
+  unit?: "percent" | "requests" | "tokens" | "credits";
+  used?: number;
+  limit?: number;
+};
+export type QuotaSnapshot = {
+  quotaPoolId: string;
+  provider: AccountProvider;
+  label: string;
+  accountIds: string[];
+  status: QuotaSnapshotStatus;
+  source: QuotaSourceKind;
+  windows: QuotaWindow[];
+  fetchedAt: string | null;
+  staleAfterMs: number;
+  bindingVersion?: number;
+  lastError?: string;
+};
+export type PublicContinuationDomain = {
+  id: string;
+  provider: AccountProvider;
+  label: string;
+  codexHomeMode?: CodexHomeMode;
+  sharedInstanceIds: string[];
+};
+export type PublicSubscriptionAccount = {
+  id: string;
+  provider: AccountProvider;
+  label: string;
+  kind: "subscription";
+  quotaPoolId: string;
+  continuationId: string;
+  bindingVersion: number;
+  enabled: boolean;
+  codexHomeMode?: CodexHomeMode;
+  planUsd?: number;
+};
+export type PublicProviderInstance = {
+  id: string;
+  provider: AccountProvider;
+  label: string;
+  accountId: string;
+  continuationId: string;
+  quotaPoolId: string;
+  enabled: boolean;
+  default: boolean;
+  models?: string[];
+};
+export type ProviderAccountsResponse = {
+  accounts: PublicSubscriptionAccount[];
+  instances: PublicProviderInstance[];
+  continuations: PublicContinuationDomain[];
+  quotaPools: QuotaSnapshot[];
+};
+export type AccountView = {
+  id: string;
+  kind: "metered" | "subscription";
+  month?: Money;
+  planUsd?: number;
+  planSource?: "config" | "owner";
+  balance: Balance;
+  label?: string;
+  provider?: AccountProvider;
+  quotaPoolId?: string;
+  continuationId?: string;
+  quota?: QuotaSnapshot;
+};
 export type UsageSummary = {
   period: { start: string; end: string };
   providers: Record<string, { measured: boolean; period: { start: string; end: string }; spent?: UsageTotals; previous?: UsageTotals; budget?: UsageBudget; unmeasuredSessions: number }>;
   month: { start: string; end: string; spent: Money; previous: Money; plansUsd: number; unmeasuredSessions: number };
   accounts: AccountView[];
+  quotaPools?: QuotaSnapshot[];
+};
+export type CreateSessionInput = {
+  requestId: string;
+  backend?: "infinite" | "cmux";
+  provider: string;
+  projectId: string;
+  title: string;
+  prompt: string;
+  accountId?: string;
+  providerInstanceId?: string;
 };
 export type UsageDaily = { tz: string; accounts: string[]; days: { date: string; usd: number; byAccount: Record<string, number> }[] };
 export type UsageProjectRow = { id: string; name: string; total: Money; month: Money; spark: number[]; unmeasured?: number };
@@ -111,7 +204,7 @@ export type Me = {
   capabilities?: { signals: boolean; answer: boolean; push: boolean; dictation?: { model: string }; swarmContext?: 1 };
   providers: string[];
   providerCapabilities?: Record<string, ProviderCapabilities>;
-  projects: { id: string; name: string; linear?: { enabled: boolean }; team?: { establishChecks?: true; checks: { command: string; args: string[] }[]; setup?: { command: string; args: string[] } } }[];
+  projects: { id: string; name: string; authorizedAccounts?: string[]; linear?: { enabled: boolean }; team?: { establishChecks?: true; checks: { command: string; args: string[] }[]; setup?: { command: string; args: string[] } } }[];
   teams?: { enabled: boolean; lineup?: TeamLineup; evaluatorOverlaps?: string[] };
   goals?: { enabled: boolean };
   missions?: { enabled: boolean };
@@ -205,6 +298,58 @@ export function connectApi(connection: Connection): { api: Api; close: () => voi
 }
 export type ChatMessage = { id: string; role: string; text: string; toolName?: string; ts?: string };
 export type MessagesPage = { messages: ChatMessage[]; cursor: string | number; more?: boolean; source?: string; available?: boolean };
+export type PendingConversationRequest = {
+  promptId: number;
+  kind: PromptKind;
+  title: string;
+  detail?: string;
+  options: PromptOption[];
+  acceptsText: boolean;
+  destructive?: boolean;
+  tool?: string;
+  since: string;
+};
+export type ActiveConversationTurn = {
+  working: boolean;
+  state: AttentionState;
+  since: string;
+  now: string;
+  lastActivityAt: string;
+  lastTool?: { tool: string; summary: string; at: string };
+};
+export type CommandOutputSummary = {
+  latestFrameSeq: number;
+  bufferedBytes: number;
+  frameCount: number;
+  truncated: boolean;
+  updatedAt: string | null;
+};
+export type ConversationSnapshot = {
+  sessionId: string;
+  runtimeId?: string;
+  snapshotSequence: number;
+  mode: "snapshot" | "delta";
+  synchronized: boolean;
+  messages: ChatMessage[];
+  activeTurn: ActiveConversationTurn | null;
+  pendingRequests: PendingConversationRequest[];
+  historyCursor: string | null;
+  source: "transcript" | "recording";
+  available: boolean;
+  commandOutput?: CommandOutputSummary;
+};
+export function conversationSnapshot(id: string, afterSequence = 0, limit = 100, request: Api = api): Promise<ConversationSnapshot> {
+  return request<ConversationSnapshot>(`/sessions/${encodeURIComponent(id)}/conversation-snapshot?afterSequence=${afterSequence}&limit=${limit}`);
+}
+export function providerAccounts(request: Api = api): Promise<ProviderAccountsResponse> {
+  return request<ProviderAccountsResponse>("/provider-accounts");
+}
+export function refreshQuotaPools(request: Api = api): Promise<{ quotaPools: QuotaSnapshot[] }> {
+  return request<{ quotaPools: QuotaSnapshot[] }>("/quota-pools/refresh", {});
+}
+export function createSession(input: CreateSessionInput, request: Api = api): Promise<Session> {
+  return request<Session>("/sessions", input);
+}
 export type ProjectFile = { path: string; name: string; text?: string; mimeType: string; size: number; modifiedAt: string; base64?: string };
 export type PendingGeneration = { id: string; capturedAt: string; receivedAt: string; reason: "session-running" | "cloud-changed" | "apply-failed" | "awaiting-apply"; category?: string; message?: string };
 export type ProjectSyncStatus = { projectId: string; lastSyncedAt?: string; appliedAt?: string; appliedManifest?: string; pendingGeneration?: PendingGeneration };

@@ -9,6 +9,7 @@ import type { TeamRun } from "./team-types.js";
 import type { TeamBriefStatus } from "./team-watch.js";
 import type { Session, WorkerState } from "./types.js";
 import type { GoalVerdictView } from "./verdict-view.js";
+import type { ConversationSnapshot, ProviderAccountsResponse, QuotaSnapshot } from "./wave-p0-types.js";
 
 export type TuiLaunchMode = "mission" | "ask" | "team" | "goal" | "session";
 export type TuiProvider = "claude" | "codex" | "antigravity" | "opencode" | "grok" | "demo";
@@ -174,7 +175,7 @@ export type TuiFocusedDetail =
   | { kind: "mission"; mission: Mission; progress: MissionProgressPage | null }
   | { kind: "team"; team: TeamRun; entries: EntryHead[]; brief?: TeamBriefStatus }
   | { kind: "goal"; goal: ProductGoal; verdicts: GoalVerdictView[] }
-  | { kind: "session"; session: Session & Partial<WorkerState> };
+  | { kind: "session"; session: Session & Partial<WorkerState>; conversationSnapshot?: ConversationSnapshot };
 
 export interface TuiHostSnapshot {
   machineLabel: string;
@@ -188,6 +189,8 @@ export interface TuiHostSnapshot {
   decisionQueue: QueueDecision[];
   halted?: { host: boolean; projectIds: string[] };
   fuseOpen?: { host: boolean; projectIds: string[] };
+  providerAccounts?: ProviderAccountsResponse;
+  quotaPools?: QuotaSnapshot[];
   focusedDetail?: TuiFocusedDetail;
   lastPolledAt?: string;
   pollError?: string;
@@ -208,6 +211,8 @@ export interface TuiState {
   launchMode: TuiLaunchMode;
   sessionProvider: TuiProvider;
   teamProvider?: TuiProvider;
+  sessionAccountId?: string;
+  sessionInstanceId?: string;
   selectedProjectKey: string;
   focus: TuiTaskFocus | null;
   openPrompt: TuiOpenPrompt | null;

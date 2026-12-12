@@ -12,7 +12,11 @@ import { OUTCOMES_MODULE, selectRoutingEvidence } from "./outcome-store.js";
 import type { ProviderLimitEvent } from "./provider-limits.js";
 import { profileIdentity } from "./run-events.js";
 import { choose, expectedCost, RESCUE_USD, screen, TIER_COSTS, type Screened, type Scored } from "./routing-choice.js";
-import { overlayLimitedHeadrooms, readProviderHeadrooms, type ProviderHeadroomCache } from "./routing-headroom.js";
+import {
+  overlayLimitedHeadrooms, overlayQuotaPoolHeadrooms, poolTargetsFor, readProviderHeadrooms, readQuotaPoolHeadrooms,
+  type HeadroomLookupOptions, type ProviderHeadroomCache,
+} from "./routing-headroom.js";
+import type { PoolHeadroomsInput } from "./routing-auto.js";
 import { effectiveRouting, type TeamRouting } from "./routing-policy.js";
 import {
   betaMean, betaSd, CHOSEN_WEIGHT, MAX_AGE_DAYS, observedCost, posterior, type EvalPriors, type RoutingTarget,
@@ -26,6 +30,7 @@ import type {
 } from "./routing-types.js";
 import type { TeamLineup, TeamModelProfile } from "./team-types.js";
 import type { Provider } from "./types.js";
+import type { QuotaSnapshot } from "./wave-p0-types.js";
 
 export const STATUS_CELL_LIMIT = 50, SHADOW_WINDOW_DAYS = 30;
 const Z_90 = 1.645;
@@ -46,9 +51,12 @@ export type RoutingStatusInput = {
   codeMode: boolean;
   now: string;
   limited?: ReadonlySet<Provider>;
+  limitedScopes?: ReadonlySet<string>;
   limitHistory?: readonly ProviderLimitEvent[];
   prices?: UsageConfig["prices"];
   headrooms?: ReadonlyMap<Provider, ProviderHeadroom>;
+  poolHeadrooms?: PoolHeadroomsInput;
+  quotaSnapshots?: readonly QuotaSnapshot[];
   headroomCache?: ProviderHeadroomCache;
 };
 
@@ -91,6 +99,7 @@ function scoreAt(
   knobs: RoutingKnobs,
   input: RoutingStatusInput,
   headrooms: ReadonlyMap<Provider, ProviderHeadroom>,
+  poolHeadrooms: ReadonlyMap<string, ProviderHeadroom>,
 ): StatusProfile[] {
   const { now, publishHeads, entryTools, objectiveDigest, codeMode } = input;
   const scored = new Map<string, Scored>();
@@ -102,9 +111,14 @@ function scoreAt(
     const evalPriors: EvalPriors | undefined = holdout.length ? { rows: holdout, expectedPromptVersion: trialPromptVersion(profile) } : undefined;
     const found = posterior(rows, target, { epoch, promptVersion: version }, now, CHOSEN_WEIGHT, applied, evalPriors);
     const cost = expectedCost(profile, observedCost(rows, target, epoch, now).listUsd);
-    scored.set(identity, { profile, identity, posterior: found, costUsd: cost.costUsd, costBasis: cost.basis, headroom: headrooms.get(profile.provider) });
+    const headroom = (profile.quotaPoolId ? poolHeadrooms.get(profile.quotaPoolId) : undefined) ?? headrooms.get(profile.provider);
+    scored.set(identity, { profile, identity, posterior: found, costUsd: cost.costUsd, costBasis: cost.basis, headroom });
   }
-  const choice = choose(screened, scored, knobs, STATUS_RISK, "status");
+  const candidates: Screened[] = screened.map(item => ({
+    ...item,
+    headroom: (item.profile.quotaPoolId ? poolHeadrooms.get(item.profile.quotaPoolId) : undefined) ?? headrooms.get(item.profile.provider),
+  }));
+  const choice = choose(candidates, scored, knobs, STATUS_RISK, "status");
   return screened.map(item => {
     const entry = scored.get(item.identity)!;
     const found = entry.posterior;
@@ -163,10 +177,28 @@ export function routingStatus(store: EvidenceStore, input: RoutingStatusInput): 
       ]
       : [];
     const limited = input.limited ?? new Set<Provider>();
+    const snapshotMap = input.quotaSnapshots?.length ? new Map(input.quotaSnapshots.map(s => [s.quotaPoolId, s])) : undefined;
+    const headroomOpts: HeadroomLookupOptions | undefined = snapshotMap || input.limitedScopes?.size
+      ? { ...(snapshotMap ? { quotaSnapshots: snapshotMap } : {}), ...(input.limitedScopes?.size ? { activePoolLimits: input.limitedScopes } : {}) }
+      : undefined;
     const headrooms = headroomProviders.length === 0 ? new Map<Provider, ProviderHeadroom>()
-      : input.headrooms ? overlayLimitedHeadrooms(headroomProviders, input.headrooms, limited)
-      : input.headroomCache ? input.headroomCache.read(db, headroomProviders, limited, input.limitHistory ?? [], input.prices, input.now)
-      : readProviderHeadrooms(db, headroomProviders, limited, input.limitHistory ?? [], input.prices, input.now);
+      : input.headrooms ? overlayLimitedHeadrooms(headroomProviders, input.headrooms, limited, headroomOpts ? { ...headroomOpts, now: input.now } : { now: input.now })
+      : input.headroomCache ? input.headroomCache.read(db, headroomProviders, limited, input.limitHistory ?? [], input.prices, input.now, headroomOpts)
+      : readProviderHeadrooms(db, headroomProviders, limited, input.limitHistory ?? [], input.prices, input.now, headroomOpts);
+    const poolProfiles = input.lineup
+      ? [...input.lineup.implementers, ...(knobs?.points.includes("escalation") ? (input.lineup.escalations ?? []) : [])]
+      : [];
+    const poolTargets = poolTargetsFor(poolProfiles, input.quotaSnapshots);
+    const providedPoolHeadrooms = input.poolHeadrooms instanceof Map
+      ? input.poolHeadrooms
+      : input.poolHeadrooms ? new Map(Object.entries(input.poolHeadrooms)) : undefined;
+    const poolHeadrooms = poolTargets.length === 0
+      ? (providedPoolHeadrooms ?? new Map<string, ProviderHeadroom>())
+      : providedPoolHeadrooms
+        ? overlayQuotaPoolHeadrooms(poolTargets, providedPoolHeadrooms, limited, headroomOpts ? { ...headroomOpts, now: input.now } : { now: input.now })
+        : input.headroomCache
+          ? input.headroomCache.readQuotaPools(db, poolTargets, limited, input.limitHistory ?? [], input.prices, input.now, headroomOpts)
+          : readQuotaPoolHeadrooms(db, poolTargets, limited, input.limitHistory ?? [], input.prices, input.now, headroomOpts);
     let cells: { cell: StatusCell; profiles: StatusProfile[] }[] = [];
     let cellsCapped = false, unreadableCells = 0;
     if (knobs && reason === null && input.lineup) {
@@ -187,13 +219,13 @@ export function routingStatus(store: EvidenceStore, input: RoutingStatusInput): 
         const candidates = cell.payload.track == null ? screened : screen(input.lineup, knobs, noLimits, cell.payload.track);
         cells.push({
           cell: { scope: "cell", area: cell.payload.area, taskKind: cell.kind, featureVersion: cell.featureVersion, featureMap: cell.payload.featureMap, ...track },
-          profiles: scoreAt(candidates, evidence, target, knobs, input, headrooms),
+          profiles: scoreAt(candidates, evidence, target, knobs, input, headrooms, poolHeadrooms),
         });
       }
       const newTask: RoutingTarget = {
         projectRef, areaRef: db.index("area", NEW_TASK_AREA), kind: null, featureVersion: 0, featureMapRef: "", point: "start",
       };
-      cells.push({ cell: { scope: "new-task" }, profiles: scoreAt(screened, evidence, newTask, knobs, input, headrooms) });
+      cells.push({ cell: { scope: "new-task" }, profiles: scoreAt(screened, evidence, newTask, knobs, input, headrooms, poolHeadrooms) });
     }
     const bases = cells.flatMap(entry => entry.profiles.filter(profile => profile.removed === undefined).map(profile => profile.costBasis ?? "tier-default"));
     const observedBases = bases.filter(basis => basis === "observed").length;
@@ -216,6 +248,7 @@ export function routingStatus(store: EvidenceStore, input: RoutingStatusInput): 
       costs: { lightUsd: TIER_COSTS.light, strongUsd: TIER_COSTS.strong, rescueUsd: RESCUE_USD, basis: costsBasis },
       headroom: "modelled",
       ...(headrooms.size > 0 ? { providers: Object.fromEntries(headrooms) } : {}),
+      ...(poolHeadrooms.size > 0 ? { quotaPools: Object.fromEntries(poolHeadrooms) } : {}),
       interval: "normal-approx-90",
       chosenWeight: CHOSEN_WEIGHT,
       limits: "not-applied",

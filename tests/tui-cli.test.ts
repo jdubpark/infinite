@@ -12,16 +12,11 @@ import { runBoard } from "../packages/host/src/board-cli.js";
 import { createClientApi } from "../packages/host/src/client-api.js";
 import { handleClientCommand, implicitInteractiveTuiArgs, parseClientArgs } from "../packages/host/src/client.js";
 import {
-  executePendingMutation,
-  parseExtendMinutes,
-  prepareHaltCommand,
-  prepareLaunchMutation,
-  preparePromptAnswerMutation,
-  prepareSteerMutation,
-  resolveDefaultProjectKey,
-  runDigestQuery,
-  selectedProjectOf,
+  executePendingMutation, fetchTuiHostSnapshot, parseExtendMinutes, parseSessionLaunchArgs, prepareHaltCommand,
+  prepareLaunchMutation, preparePromptAnswerMutation, prepareSteerMutation, resolveDefaultProjectKey,
+  runAccountsQuery, runDigestQuery, runUsageQuery, selectedProjectOf,
 } from "../packages/host/src/tui-actions.js";
+import { fetchProviderAccountsOptional, fetchSessionConversationSnapshot } from "../packages/host/src/tui-accounts.js";
 import { validatePinnedSubmission } from "../packages/host/src/tui-helpers.js";
 import { sameProjectTarget } from "../packages/host/src/tui-project-helpers.js";
 import { createTuiInputParser } from "../packages/host/src/tui-input.js";
@@ -463,6 +458,12 @@ test("renderer clamps narrow Unicode lines and observer separates agent reasons 
   assert.ok(colored.ansi.startsWith("\x1b[?2026h\x1b[H"));
   assert.ok(colored.ansi.endsWith("\x1b[?2026l"));
   assert.ok(colored.plainLines.some(line => line.includes("[provisional assessment]")));
+
+  const boundMem = createObserverMemory(), boundFocus = { kind: "session" as const, id: "s-bound", title: "Long", projectLabel: "Core" };
+  const mkBound = (off: number): TuiHostSnapshot => { const s = { id: "s-bound", status: "running" as const, provider: "claude" as const, title: "Long", projectId: "core-repo", cwd: "/srv/projects/example", createdAt: "2026-12-12T00:00:00.000Z" }; return { ...sampleSnapshot(), sessions: [s], focusedDetail: { kind: "session", session: s, conversationSnapshot: { sessionId: "s-bound", snapshotSequence: off + 1, mode: "snapshot", synchronized: true, messages: Array.from({ length: 20 }, (_, i) => ({ id: `m-${off + i}`, role: "assistant" as const, text: `line ${off + i}` })), activeTurn: null, pendingRequests: [{ promptId: 99, kind: "permission", title: "Allow?", options: [{ index: 1, label: "Allow", role: "accept" }], acceptsText: false, since: "2026-12-12T00:00:00.000Z" }], historyCursor: null, source: "transcript", available: true } } }; };
+  observeHostSnapshot(boundMem, mkBound(0), null); for (let b = 0; b <= 600; b += 20) observeHostSnapshot(boundMem, mkBound(b), boundFocus);
+  const fp = JSON.parse(boundMem.sessionFingerprints.get("s-bound") ?? "[]") as [string, string][];
+  assert.ok(fp.length <= 512 && fp.some(([k]) => k === "status") && fp.some(([k]) => k === "pending:99") && observeHostSnapshot(boundMem, mkBound(600), boundFocus).length === 0);
 });
 
 test("mutations validate session answer receipts, preserve requestId across retry lease conflicts, pin decision revisions, and tag digest items", async () => {
@@ -477,6 +478,7 @@ test("mutations validate session answer receipts, preserve requestId across retr
   let answerResultMode: "closed" | "changed" = "changed";
   let leaseConflict = false;
   let failStopWith502 = true;
+  let remoteDenied = false;
   let unauthorizedMissions = false;
   let sessionIsTeamMember = false;
   let boardGroupsMode: "empty" | "one" | "swap-checkout" = "empty";
@@ -638,6 +640,19 @@ test("mutations validate session answer receipts, preserve requestId across retr
       );
       return;
     }
+    if (req.url === "/api/provider-accounts" || req.url === "/api/quota-pools/refresh") {
+      if (remoteDenied) { res.statusCode = 403; res.end(JSON.stringify({ code: "remote-endpoint-denied", error: "This action is not available remotely" })); return; }
+      const pool = { quotaPoolId: "codex-work", provider: "codex", label: "Codex Work", accountIds: ["work-codex"], status: req.method === "POST" ? "limited" : "available", source: "provider", windows: [{ id: "5h", kind: "session", label: "5h", usedPercent: 88, remainingPercent: 12, resetsAt: "2026-12-12T05:00:00.000Z" }], fetchedAt: "2026-12-12T00:00:00.000Z", staleAfterMs: 60000 };
+      res.end(JSON.stringify({ accounts: [{ id: "work-codex", provider: "codex", label: "Work", kind: "subscription", quotaPoolId: "codex-work", continuationId: "cont-1", bindingVersion: 2, enabled: true, codexHomeMode: "shadow" }], instances: [{ id: "codex-main", provider: "codex", label: "Main", accountId: "work-codex", continuationId: "cont-1", quotaPoolId: "codex-work", enabled: true, default: true, models: ["gpt-5.4"] }], continuations: [{ id: "cont-1", provider: "codex", label: "Work Home", codexHomeMode: "shadow", sharedInstanceIds: ["codex-main"] }], quotaPools: [pool] })); return;
+    }
+    if (req.url === "/api/usage") {
+      res.end(JSON.stringify({ period: { start: "2026-12-01", end: "2027-01-01" }, providers: {}, month: { start: "2026-12-01", end: "2027-01-01", spent: { usd: 0, unpriced: 0 }, previous: { usd: 0, unpriced: 0 }, plansUsd: 200, unmeasuredSessions: 0, partialSessions: 0 }, accounts: [{ id: "work-codex", label: "Work", provider: "codex", kind: "subscription", quotaPoolId: "codex-work", planUsd: 200, balance: null, quota: { quotaPoolId: "codex-work", provider: "codex", label: "Codex Work", accountIds: ["work-codex"], status: "available", source: "observed", windows: [{ id: "wk", kind: "weekly", label: "7d", usedPercent: 88, remainingPercent: 12 }], fetchedAt: "2026-12-12T00:00:00.000Z", staleAfterMs: 60000 } }] })); return;
+    }
+    if (req.url?.startsWith(`/api/sessions/${sessionId}/conversation-snapshot`)) {
+      if (remoteDenied) { res.statusCode = 403; res.end(JSON.stringify({ code: "remote-endpoint-denied", error: "This action is not available remotely" })); return; }
+      const after = Number(new URL(req.url, "http://127.0.0.1").searchParams.get("afterSequence") ?? "0");
+      res.end(JSON.stringify(after >= 5 ? { sessionId, snapshotSequence: 6, mode: "delta", synchronized: true, messages: [{ id: "m2", role: "user", text: "Ship it", ts: "2026-12-12T00:02:00.000Z" }], activeTurn: null, pendingRequests: [], historyCursor: null, source: "transcript", available: true } : { sessionId, snapshotSequence: 5, mode: "snapshot", synchronized: true, messages: [{ id: "m1", role: "assistant", text: "Patch ready", ts: "2026-12-12T00:01:00.000Z" }], activeTurn: null, pendingRequests: [{ promptId: 9, kind: "permission", title: "Allow write?", options: [{ index: 1, label: "Allow", role: "accept" }], acceptsText: false, tool: "Bash", since: "2026-12-12T00:01:00.000Z" }], historyCursor: null, source: "transcript", available: true, commandOutput: { latestFrameSeq: 4, bufferedBytes: 512, frameCount: 3, truncated: false, updatedAt: "2026-12-12T00:01:00.000Z" } })); return;
+    }
     res.statusCode = 404;
     res.end(JSON.stringify({ code: "route-not-found" }));
   });
@@ -742,6 +757,23 @@ test("mutations validate session answer receipts, preserve requestId across retr
     assert.equal(digestCells[1]?.authority, "host-receipt");
     assert.equal(digestCells[2]?.authority, "agent-claim");
     assert.equal(digestCells[3]?.authority, "owner-input");
+    const acctView = await runAccountsQuery(api), acctRefresh = await runAccountsQuery(api, "refresh"), usageCell = await runUsageQuery(api);
+    assert.ok(acctView.cell.lines.some(l => l.includes("work-codex") && l.includes("codexHome shadow")) && acctView.cell.lines.some(l => l.includes("88% used / 12% left") && l.includes("[provider]")));
+    assert.equal(acctRefresh.providerAccounts.quotaPools[0]?.status, "limited");
+    assert.ok(usageCell.lines.some(l => l.includes("work-codex")) && usageCell.lines.some(l => l.includes("88% used / 12% left") && l.includes("[observed]")));
+    const tuiCfg = { origin: `http://127.0.0.1:${address.port}`, token: "t".repeat(40) }, sessFocus = { kind: "session" as const, id: sessionId, title: "Session", projectLabel: "core-repo" };
+    const snap1 = await fetchTuiHostSnapshot(api, tuiCfg, join(tmpdir(), "client.json"), sessFocus);
+    const obs1 = observeHostSnapshot(createObserverMemory(), snap1, sessFocus);
+    assert.ok(obs1.some(c => c.authority === "decision-needed" && c.headline.includes("Allow write?")) && obs1.some(c => c.lines.includes("Patch ready")) && obs1.some(c => c.headline.includes("3 frames")));
+    const snap2 = await fetchTuiHostSnapshot(api, tuiCfg, join(tmpdir(), "client.json"), sessFocus, snap1);
+    assert.equal(snap2.focusedDetail?.kind === "session" ? snap2.focusedDetail.conversationSnapshot?.messages.map(m => m.id).join(",") : "", "m1,m2");
+    assert.equal(await fetchSessionConversationSnapshot(api, "missing-session"), undefined);
+    remoteDenied = true; assert.equal(await fetchSessionConversationSnapshot(api, sessionId, snap2.focusedDetail?.kind === "session" ? snap2.focusedDetail.conversationSnapshot : undefined), undefined);
+    assert.equal(await fetchProviderAccountsOptional(api, acctView.providerAccounts), undefined); remoteDenied = false;
+    const headerLine = renderTuiFrame({ ...createInitialTuiState(snap2), snapshot: { ...snap2, quotaPools: [acctRefresh.providerAccounts.quotaPools[0]!, { ...acctRefresh.providerAccounts.quotaPools[0]!, quotaPoolId: "claude-max", status: "available" }] } }, null, { columns: 140, rows: 20, color: false }).plainLines[0] ?? "";
+    assert.ok(headerLine.includes("pool:codex-work LIMITED") && headerLine.includes("pool:claude-max 88%"));
+    const parsedSess = parseSessionLaunchArgs("codex --account work-codex --instance codex-main Fix bug"), sessMut = await prepareLaunchMutation(api, createInitialTuiState(sampleSnapshot()), parsedSess.prompt, { mode: "session", ...parsedSess });
+    assert.ok((sessMut.body as Record<string, unknown>).accountId === "work-codex" && (sessMut.body as Record<string, unknown>).providerInstanceId === "codex-main");
 
     const terminalOnlyPrompt: TuiOpenPrompt = { ...sessionPrompt, terminalOnly: true };
     await assert.rejects(() => preparePromptAnswerMutation(api, terminalOnlyPrompt, "1"), /\/attach/);

@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import type { WorkerState } from "./types.js";
+import type { Provider, WorkerState } from "./types.js";
 import { TeamStopRefused, type Manager } from "./manager.js";
 import type { WorkerError } from "./ipc.js";
 import { PROVIDER_NAMES, recoveryTurnEnd, type AttentionState, type SignalData } from "@infinite/attention";
 import { activeStageForRole, clearStopRefusedReason, STOP_REFUSED_REASON, type LivePromptRef, type StallRecoveryDecision, type StopRefusalBackoff } from "./stall-recovery.js";
 import { SESSION_SLOT_REASON } from "./team-wait-reasons.js";
-import { autoPinned, decisionAnswerLabel, hostProfilesFor, recordedTeamReportEnvelopeSchema, resolveLimitFallback, selectLineupRoleProfile, switchFallback, type TeamCommand, type TeamMember, type TeamModelProfile, type TeamPermissionRecoveryView, type TeamRun, type TeamScout, type TeamTask } from "./team-types.js";
+import { autoPinned, decisionAnswerLabel, hostProfilesFor, matchingMemberLimit, recordedTeamReportEnvelopeSchema, resolveLimitFallback, selectLineupRoleProfile, switchFallback, type TeamCommand, type TeamMember, type TeamModelProfile, type TeamPermissionRecoveryView, type TeamRun, type TeamScout, type TeamTask } from "./team-types.js";
 import { memberConfiguration, type MemberConfiguration } from "./config-identity.js";
 import { appendBuiltPrompt, appendStoredMemberPrompt, attachMemberScratchPrompt, builtPromptForMember, commitMemberPromptStore, deliveryPromptStale, getMemberPromptSections, pullRequestBranch, refreshBuiltPrompt, refreshMemberPromptForLaunch, setMemberPromptSections, setStoredMemberPrompt, takeMemberPromptStore, TEAM_PROMPT_LIMIT_BYTES, teamContext, teamDeliveryBranch, teamPromptSpec, type BuiltPrompt, type TeamPromptSection } from "./team-prompts.js";
 import { memberCodeModeExpected } from "./launch.js";
@@ -19,7 +19,7 @@ import type { RoutingRecorder } from "./routing-recorder.js";
 import { assertTaskProfiles, fallbackProfile, routingComponent } from "./routing-rules.js";
 import type { EntryIngestQueue } from "./team-entry-ingest.js";
 import { appendRunEvent as runEvent, profileIdentity, type MemberStopDetail, type MemberStopReason, type ReplacementCause } from "./run-events.js";
-import { switchesMember, type LimitObservation, type ProviderLimits } from "./provider-limits.js";
+import { switchesMember, type LimitObservation, type ProviderLimit, type ProviderLimits } from "./provider-limits.js";
 import type { LinearService } from "./linear.js";
 import { projectGithubRepository, sessionGithubScope } from "./github-grants.js";
 import type { RepositoryGraphResult } from "./repository-graphs.js";
@@ -39,6 +39,7 @@ import type { TeamSearchRuntime } from "./team-search-runtime.js";
 import { assertTeamExecutionIdentity } from "./team-creator.js";
 import type { StartInProject, Stored, TeamServiceOptions } from "./teams.js";
 import { plannerMemoryForRun } from "./memory/planner-context.js";
+import { resolveConfiguredProfileScope } from "./provider-accounts.js";
 
 export type LimitSwitch = LimitObservation & { at: string; seq: number };
 const stopRefused = (error: unknown) => error instanceof TeamStopRefused ||
@@ -68,7 +69,7 @@ const configuredData = (data: MemberConfiguration) => ({
 
 export type LauncherHost = Pick<TeamKernel, "records" | "manager" | "config" | "save" | "event" | "operation" | "assertRunPath" | "assertBudget" | "block"> & {
   readonly options: TeamServiceOptions | undefined;
-  readonly limits: Pick<ProviderLimits, "active" | "limited" | "history" | "observe">;
+  readonly limits: Pick<ProviderLimits, "active" | "limited" | "history" | "observe"> & Partial<Pick<ProviderLimits, "activePoolLimits" | "limitedScopes">>;
   readonly linear: Pick<LinearService, "updateTeam"> | undefined;
   readonly fuse: Pick<FuseGate, "check" | "admit" | "release"> | undefined;
   readonly router: Pick<RoutingRecorder, "applyStart" | "routeScout" | "recordStart"> | undefined;
@@ -102,6 +103,61 @@ export type LauncherHost = Pick<TeamKernel, "records" | "manager" | "config" | "
 export class TeamLauncher {
   private readonly startingReaders = new Set<string>();
   constructor(private readonly host: LauncherHost) {}
+  private activeLimitsFor(now: Date): ProviderLimit[] {
+    const scoped = this.host.limits.activePoolLimits?.(now);
+    if (!scoped) return this.host.limits.active(now);
+    return [...scoped, ...this.host.limits.active(now)];
+  }
+  private limitedScopesFor(now: Date): Set<string> {
+    const scopes = new Set(this.host.limits.limitedScopes?.(now) ?? this.host.limits.limited(now));
+    const configured = this.host.config.providerAccounts;
+    if (configured?.accounts.length) {
+      const poolsByAccount = new Map<string, Set<string>>();
+      for (const account of configured.accounts) {
+        const accountInstances = configured.instances.filter(inst => inst.accountId === account.id && inst.enabled);
+        const poolSet = new Set<string>(
+          accountInstances.length > 0
+            ? accountInstances.map(inst => inst.quotaPoolId ?? account.quotaPoolId)
+            : [account.quotaPoolId],
+        );
+        poolsByAccount.set(account.id, poolSet);
+      }
+      for (const account of configured.accounts) {
+        const pools = poolsByAccount.get(account.id);
+        if (pools && pools.size > 0 && [...pools].every(poolId => scopes.has(`${account.provider}:${poolId}`))) {
+          scopes.add(`${account.provider}:acct:${account.id}`);
+        }
+      }
+    }
+    return scopes;
+  }
+  private resolvedProfileScope(
+    run: Pick<TeamRun, "projectId">,
+    provider: Provider,
+    profile?: Pick<TeamModelProfile, "accountId" | "providerInstanceId" | "quotaPoolId">,
+  ): { accountId?: string; providerInstanceId?: string; quotaPoolId?: string } {
+    const managerReader = (this.host.manager as { resolveProfileScope?: Manager["resolveProfileScope"] }).resolveProfileScope;
+    if (typeof managerReader === "function") return managerReader.call(this.host.manager, provider, run.projectId, profile);
+    return resolveConfiguredProfileScope(this.host.config, run.projectId, provider, profile);
+  }
+  private applyResolvedScope(run: Pick<TeamRun, "projectId">, profile: TeamModelProfile | undefined): boolean {
+    if (!profile) return false;
+    const resolved = this.resolvedProfileScope(run, profile.provider, profile);
+    let changed = false;
+    if (profile.accountId === undefined && resolved.accountId !== undefined) { profile.accountId = resolved.accountId; changed = true; }
+    if (profile.providerInstanceId === undefined && resolved.providerInstanceId !== undefined) { profile.providerInstanceId = resolved.providerInstanceId; changed = true; }
+    if (profile.quotaPoolId === undefined && resolved.quotaPoolId !== undefined) { profile.quotaPoolId = resolved.quotaPoolId; changed = true; }
+    return changed;
+  }
+  private admissionLimitsFor(run: Pick<TeamRun, "projectId" | "provider" | "lineup">, member: Pick<TeamMember, "provider" | "modelProfile">, activeLimits: ProviderLimit[]): ProviderLimit[] {
+    if (member.modelProfile !== undefined || run.lineup !== undefined) return activeLimits;
+    const provider = member.provider ?? run.provider;
+    const scope = this.resolvedProfileScope(run, provider);
+    if (!scope.accountId && !scope.quotaPoolId) return activeLimits;
+    const matched = matchingMemberLimit(activeLimits, provider, scope);
+    if (!matched || (!matched.quotaPoolId && !matched.accountId)) return activeLimits;
+    return [...activeLimits, { ...matched, quotaPoolId: undefined, accountId: undefined }];
+  }
   holdAutomaticMerge(stored: Stored, queued?: TeamMember): boolean {
     const { run } = stored;
     if (run.delivery?.mode !== "merge") return false;
@@ -142,8 +198,16 @@ export class TeamLauncher {
     const taskTrack = role === "implementer" && task && "track" in task ? task.track : undefined;
     let selected = pinnedProfile ?? this.memberProfile(run, role, task);
     const now = this.host.currentDate(), targetProvider = selected?.provider ?? run.provider;
-    const limit = this.host.limits.active(now).find(item => item.provider === targetProvider);
-    const fallback = !run.replay && selected && limit && run.lineup ? resolveLimitFallback(run.lineup, selected.id, this.host.limits.limited(now), limitFallbackEligibility(run, role, planMemberId, taskTrack, this.host.records.get(run.id)?.deliveryReviewLineage)) : undefined;
+    const selectedScope = this.resolvedProfileScope(run, targetProvider, selected);
+    const scopeFilter = selected || selectedScope.accountId !== undefined || selectedScope.quotaPoolId !== undefined
+      ? {
+          ...(selected?.accountId ?? selectedScope.accountId ? { accountId: selected?.accountId ?? selectedScope.accountId } : {}),
+          ...(selected?.quotaPoolId ?? selectedScope.quotaPoolId ? { quotaPoolId: selected?.quotaPoolId ?? selectedScope.quotaPoolId } : {}),
+        }
+      : undefined;
+    const limit = matchingMemberLimit(this.activeLimitsFor(now), targetProvider, scopeFilter);
+    const resolveScope = (profile: TeamModelProfile) => this.resolvedProfileScope(run, profile.provider, profile);
+    const fallback = !run.replay && selected && limit && run.lineup ? resolveLimitFallback(run.lineup, selected.id, this.limitedScopesFor(now), limitFallbackEligibility(run, role, planMemberId, taskTrack, this.host.records.get(run.id)?.deliveryReviewLineage), resolveScope) : undefined;
     let carried: BuiltPrompt | undefined = typeof promptInput === "string" ? { prompt: promptInput } : promptInput;
     const retargetedRaw = fallback && carried !== undefined ? retargetForFallback(run, role, carried, selected?.id, fallback, undefined, taskTrack) : undefined;
     const retargeted = retargetedRaw !== undefined && Buffer.byteLength(retargetedRaw.prompt, "utf8") <= TEAM_PROMPT_LIMIT_BYTES ? retargetedRaw : undefined;
@@ -153,6 +217,7 @@ export class TeamLauncher {
       carried = retargeted; selected = fallback;
     }
     const modelProfile = selected ? structuredClone(selected) : undefined;
+    this.applyResolvedScope(run, modelProfile);
     const provider = modelProfile?.provider ?? run.provider;
     const configuredProject = this.host.config.projects.find(project => project.id === run.projectId)?.team;
     const permissionRecoveryHistory = this.host.permissionRecoveryHistory(run), advisoryMemory = role === "project-manager" ? plannerMemoryForRun(this.host.options?.memory, run) : undefined;
@@ -306,7 +371,17 @@ export class TeamLauncher {
     if (stored.run.replay) return void this.host.replays.end(stored, "void-limit", limit.resetsAt);
     const run = stored.run, provider = member.provider ?? run.provider, name = PROVIDER_NAMES[provider];
     const kind = limit.limit === "credits" ? "credit limit" : "usage limit", resets = limit.resetsAt ? clock(limit.resetsAt) : undefined;
-    if (limit.confidence === "corroborated") this.host.limits.observe({ provider, limit: limit.limit, detectedAt: limit.at, ...(limit.resetsAt ? { resetsAt: limit.resetsAt } : {}), sessionId: member.sessionId, runId: run.id, confidence: "corroborated" });
+    let resolvedSession: { accountId?: string; quotaPoolId?: string } | undefined;
+    const metaReader = (this.host.manager as { meta?: (id: string) => { session?: { accountId?: string; quotaPoolId?: string } } }).meta;
+    if (typeof metaReader === "function") {
+      try { resolvedSession = metaReader.call(this.host.manager, member.sessionId).session; } catch {}
+    }
+    const fallbackScope = !resolvedSession?.accountId || !resolvedSession?.quotaPoolId
+      ? this.resolvedProfileScope(run, provider, member.modelProfile)
+      : undefined;
+    const accountId = resolvedSession?.accountId ?? member.modelProfile?.accountId ?? fallbackScope?.accountId;
+    const quotaPoolId = resolvedSession?.quotaPoolId ?? member.modelProfile?.quotaPoolId ?? fallbackScope?.quotaPoolId;
+    if (limit.confidence === "corroborated") this.host.limits.observe({ provider, limit: limit.limit, detectedAt: limit.at, ...(limit.resetsAt ? { resetsAt: limit.resetsAt } : {}), sessionId: member.sessionId, runId: run.id, ...(accountId ? { accountId } : {}), ...(quotaPoolId ? { quotaPoolId } : {}), confidence: "corroborated" });
     try { if (!await this.host.stopped(member)) { member.cursor = limit.seq - 1; this.host.save(stored); return; } this.host.stopBackoff.clear(member.memberId); clearStopRefusedReason(run, member); }
     catch { member.cursor = limit.seq - 1; member.status = "unavailable"; run.reason = STOP_REFUSED_REASON; this.host.save(stored); return; }
     member.stoppedReason = `${name} ${kind}${resets ? `, resets ${resets}` : ""}`;
@@ -329,7 +404,7 @@ export class TeamLauncher {
     }
     const poolMatch = member.role === "scout" ? this.host.readPool.findMemberStep(run, member.memberId) : undefined;
     const task = member.role === "implementer" ? run.tasks.find(item => item.id === member.taskId && item.memberId === member.memberId) : undefined;
-    const from = member.modelProfile, selected = from && run.lineup ? switchFallback(run.lineup, from.id, provider, this.host.limits.limited(this.host.currentDate()), limitFallbackEligibility(run, member.role, stored.intentCheck?.planMemberId, task?.track, stored.deliveryReviewLineage)) : undefined;
+    const from = member.modelProfile, selected = from && run.lineup ? switchFallback(run.lineup, from.id, provider, this.limitedScopesFor(this.host.currentDate()), limitFallbackEligibility(run, member.role, stored.intentCheck?.planMemberId, task?.track, stored.deliveryReviewLineage), { accountId, quotaPoolId }, profile => this.resolvedProfileScope(run, profile.provider, profile)) : undefined;
     const fallback = selected;
     if (poolMatch && (!fallback || !this.host.readPool.canRetry(stored, member.memberId))) {
       this.host.readPool.failMemberStep(stored, member.memberId, member.stoppedReason);
@@ -441,8 +516,9 @@ export class TeamLauncher {
     }, readSource);
   }
   routerInput(run: TeamRun, now = this.host.currentDate()) {
+    const scopes = this.limitedScopesFor(now);
     return { publishHeads: this.host.publishHeadsEnabled(), entryTools: entryToolsFor(run, "implementer"), objectiveDigest: objectivePromptOf(run), codeMode: memberCodeModeExpected(this.host.config),
-      limited: this.host.limits.limited(now), limitHistory: this.host.limits.history(now), prices: this.host.config.usage?.prices, featureMap: (run.handoff?.project ?? this.host.config.projects.find(project => project.id === run.projectId)?.team)?.features };
+      limited: scopes as unknown as ReadonlySet<Provider>, limitedScopes: scopes, limitHistory: this.host.limits.history(now), prices: this.host.config.usage?.prices, featureMap: (run.handoff?.project ?? this.host.config.projects.find(project => project.id === run.projectId)?.team)?.features };
   }
   rebuildDeliveryPrompts(stored: Stored, target?: TeamMember): () => void {
     const run = stored.run, members = target ? [target] : run.members.filter(m => m.role === "delivery" && m.revision === run.revision && m.status === "queued");
@@ -484,12 +560,18 @@ export class TeamLauncher {
     let pendingSwitch: Extract<ReturnType<typeof evaluateLaunchAdmission>, { proceed: true }>["pendingSwitch"];
     if (!this.host.hasLaunch(member)) {
       if (this.host.searchRuntime.refuseChallengerLaunch(stored, member)) return;
-      const now = this.host.currentDate(), activeLimits = this.host.limits.active(now), hostLoadReason = this.host.manager.hostLoad.held();
-      if (run.replay && this.host.replays.launchBlocked(stored, member, activeLimits, this.host.options?.replayLaunchGate)) return;
+      let scopeStamped = this.applyResolvedScope(run, member.modelProfile);
+      for (const item of run.members) {
+        if (item !== member && item.revision === run.revision && item.status === "queued" && item.pendingLimit === true) {
+          if (this.applyResolvedScope(run, item.modelProfile)) scopeStamped = true;
+        }
+      }
+      const now = this.host.currentDate(), activeLimits = this.admissionLimitsFor(run, member, this.activeLimitsFor(now)), hostLoadReason = this.host.manager.hostLoad.held();
+      if (run.replay && this.host.replays.launchBlocked(stored, member, this.host.limits.active(now), this.host.options?.replayLaunchGate)) return;
       const workerCapacityFull = member.role === "implementer" && run.members.filter(other => other !== member && holdsWorkerSlot(other, run.revision) && (isDeferredWorkerMember(member) || other.status !== "queued")).length >= run.parallelism;
       const checkSessionSlotFull = async () => (await this.host.manager.list()).filter(session => session.status === "running" || session.status === "starting").length >= (member.role === "permission-coordinator" && this.host.config.maxSessions > 0 ? this.host.config.maxSessions + 1 : this.host.config.maxSessions);
-      const gate = await evaluateLaunchAdmissionAsync(run, member, activeLimits, this.host.limits.limited(now), SESSION_SLOT_REASON, text => this.host.event(stored, text), { planMemberId: stored.intentCheck?.planMemberId, lineage: stored.deliveryReviewLineage, workerCapacityFull, hostLoadReason, checkSessionSlotFull, promptSections: getMemberPromptSections(stored, member) });
-      if (gate.changed) this.host.save(stored);
+      const gate = await evaluateLaunchAdmissionAsync(run, member, activeLimits, this.limitedScopesFor(now), SESSION_SLOT_REASON, text => this.host.event(stored, text), { planMemberId: stored.intentCheck?.planMemberId, lineage: stored.deliveryReviewLineage, workerCapacityFull, hostLoadReason, checkSessionSlotFull, promptSections: getMemberPromptSections(stored, member) });
+      if (gate.changed || scopeStamped) this.host.save(stored);
       if (!gate.proceed) return;
       pendingSwitch = gate.pendingSwitch;
     }
@@ -511,6 +593,7 @@ export class TeamLauncher {
       this.host.save(stored);
     }
     const undoSwitch = pendingSwitch ? commitProviderLimitSwitch(run, member, pendingSwitch, text => this.host.event(stored, text), stored) : () => false;
+    if (pendingSwitch && this.applyResolvedScope(run, member.modelProfile)) this.host.save(stored);
     assertTeamExecutionIdentity(this.host.config, run, member.provider);
     if (!this.host.hasLaunch(member) && !pendingSwitch) {
       const taskTrack = member.role === "implementer" ? run.tasks.find(task => task.id === member.taskId)?.track : undefined;
@@ -546,11 +629,11 @@ export class TeamLauncher {
     catch (error) {
       this.host.fuse?.release(member.sessionId);
       if (error instanceof LaunchHeldError) { const rolled = undoSwitch(); if (applyLaunchHoldReason(stored.run, error.reason, SESSION_SLOT_REASON) || rolled) this.host.save(stored); return; }
-      if (error instanceof Error && /configured session limit/.test(error.message)) { const rolled = undoSwitch(); if (applyLaunchHoldReason(stored.run, resolveLaunchHoldReason(stored.run, this.host.limits.active(this.host.currentDate()), SESSION_SLOT_REASON, { sessionSlotFull: true }), SESSION_SLOT_REASON) || rolled) this.host.save(stored); return; }
+      if (error instanceof Error && /configured session limit/.test(error.message)) { const rolled = undoSwitch(); if (applyLaunchHoldReason(stored.run, resolveLaunchHoldReason(stored.run, this.admissionLimitsFor(stored.run, member, this.activeLimitsFor(this.host.currentDate())), SESSION_SLOT_REASON, { sessionSlotFull: true }), SESSION_SLOT_REASON) || rolled) this.host.save(stored); return; }
       if (error instanceof TeamError && (error.code === "fuse-open" || error.code === "halted")) { const rolled = undoSwitch(); if (stored.run.reason !== error.message) { stored.run.reason = error.message; this.host.save(stored); } else if (rolled) this.host.save(stored); return; }
       throw error;
     }
-    applyLaunchHoldReason(stored.run, resolveLaunchHoldReason(stored.run, this.host.limits.active(this.host.currentDate()), SESSION_SLOT_REASON), SESSION_SLOT_REASON);
+    applyLaunchHoldReason(stored.run, resolveLaunchHoldReason(stored.run, this.admissionLimitsFor(stored.run, member, this.activeLimitsFor(this.host.currentDate())), SESSION_SLOT_REASON), SESSION_SLOT_REASON);
     member.status = result.status === "unavailable" ? "unavailable" : "running";
     member.startedAt ??= timestamp();
     const turn = member.turns?.at(-1);

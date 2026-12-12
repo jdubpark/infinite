@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Pressable, StyleSheet, Text, TextInput, View, type StyleProp, type TextStyle } from "react-native";
-import { ago } from "../../api/client";
+import { ago, type CodexHomeMode, type QuotaSnapshot, type QuotaWindow } from "../../api/client";
 import { Avatar } from "../../components/Avatar";
 import { Button } from "../../components/Button";
 import { Card, Chip } from "../../components/Glass";
@@ -52,11 +52,82 @@ export function DayCaption({ day, days, accounts, colors }: { day?: DailyPoint; 
 
 export type PlanControl = { onSave: (planUsd: number | null) => Promise<void> };
 
-export function AccountCard({ account, color, spark, plan }: { account: AccountView; color?: string; spark?: number[]; plan?: PlanControl }) {
+function formatQuotaReset(iso?: string): string {
+  if (!iso) return "";
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return "";
+  const diffMs = ts - Date.now();
+  const clockText = new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+  if (diffMs <= 0) return `due (${clockText})`;
+  const totalMinutes = Math.round(diffMs / 60000);
+  if (totalMinutes < 60) return `in ${totalMinutes}m (${clockText})`;
+  const hours = Math.floor(totalMinutes / 60);
+  const mins = totalMinutes % 60;
+  if (hours < 24) return `in ${hours}h${mins ? ` ${mins}m` : ""} (${clockText})`;
+  return new Date(ts).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
+}
+
+export function QuotaWindowRow({ window, limited }: { window: QuotaWindow; limited: boolean }) {
+  const used = Math.max(0, Math.min(100, window.usedPercent));
+  const remaining = Math.max(0, Math.min(100, window.remainingPercent));
+  const fillColor = limited || used >= 95 ? theme.colors.error : used >= 80 ? theme.colors.warningInk : theme.colors.forest;
+  const resetText = formatQuotaReset(window.resetsAt);
+  const countText = window.used !== undefined && window.limit !== undefined
+    ? ` · ${window.used.toLocaleString()}/${window.limit.toLocaleString()}${window.unit && window.unit !== "percent" ? ` ${window.unit}` : ""}`
+    : "";
+  return <View style={s.quotaWindow}>
+    <View style={s.quotaWindowHead}>
+      <Text style={s.quotaLabel} numberOfLines={1}>{window.label}</Text>
+      <Text style={s.quotaPct}>{Math.round(remaining)}% left · {Math.round(used)}% used{countText}</Text>
+    </View>
+    <View style={s.quotaTrack} accessible accessibilityRole="progressbar" accessibilityLabel={`${window.label}: ${Math.round(used)}% used`} accessibilityValue={{ min: 0, max: 100, now: Math.round(used) }}>
+      <View style={[s.quotaFill, { width: `${used}%`, backgroundColor: fillColor }]} />
+    </View>
+    {resetText ? <Text style={s.quotaReset} numberOfLines={1}>Resets {resetText}</Text> : null}
+  </View>;
+}
+
+export function QuotaPoolCard({ pool, accountLabels }: { pool: QuotaSnapshot; accountLabels?: string[] }) {
+  const limited = pool.status === "limited";
+  return <Card style={s.quotaCard}>
+    <View style={s.accountHead}>
+      <Text style={s.accountName} numberOfLines={1}>{pool.label}</Text>
+      <Chip label={pool.status} tone={limited ? "error" : pool.status === "stale" ? "attention" : undefined} />
+      <Chip label={pool.source} />
+    </View>
+    {accountLabels?.length ? <Text style={s.muted} numberOfLines={1}>{accountLabels.join(" · ")}</Text> : null}
+    {pool.windows.length ? <View style={s.quotaList}>
+      {pool.windows.map(window => <QuotaWindowRow key={window.id} window={window} limited={limited} />)}
+    </View> : <Text style={s.muted}>No quota windows reported yet.</Text>}
+    {pool.lastError ? <Text accessibilityRole="alert" style={t.error}>{pool.lastError}</Text> : null}
+    <Text style={s.muted}>{pool.fetchedAt ? `Checked ${ago(pool.fetchedAt)}` : "Not checked yet"}</Text>
+  </Card>;
+}
+
+export function AccountCard({
+  account,
+  color,
+  spark,
+  plan,
+  quota,
+  label: accountLabel,
+  codexHomeMode,
+}: {
+  account: AccountView & { label?: string; quotaPoolId?: string; quota?: QuotaSnapshot };
+  color?: string;
+  spark?: number[];
+  plan?: PlanControl;
+  quota?: QuotaSnapshot;
+  label?: string;
+  codexHomeMode?: CodexHomeMode;
+}) {
   const balance = account.balance;
-  const name = accountName(account.id);
+  const pool = quota ?? account.quota;
+  const name = accountLabel ?? account.label ?? accountName(account.id);
   const value = balance ? `${usd(balance.amount)}${balance.currency.toUpperCase() !== "USD" ? ` ${balance.currency.toUpperCase()}` : ""}` : account.kind === "subscription" ? usd(account.planUsd ?? 0) : "—";
-  const meta = account.kind === "subscription" ? "per month · plan" : balance ? `balance · ${ago(balance.asOf)}` : "no balance";
+  const meta = account.kind === "subscription"
+    ? `per month · plan${codexHomeMode ? ` · ${codexHomeMode}` : ""}`
+    : balance ? `balance · ${ago(balance.asOf)}` : "no balance";
   const label = `${name}: ${account.kind === "subscription" ? `${value} per month plan` : balance ? `balance ${value} as of ${ago(balance.asOf)}${balance.stale ? ", stale" : ""}` : "no balance"}${account.month ? `, ${money(account.month).atLeast ? "at least " : ""}${usd(account.month.usd)} this month` : ""}`;
   const editable = Boolean(plan) && account.kind === "subscription";
   const [editing, setEditing] = useState(false);
@@ -78,7 +149,12 @@ export function AccountCard({ account, color, spark, plan }: { account: AccountV
   }
   return <Card style={s.account}>
     <View accessible={!editing} accessibilityLabel={label} style={s.accountBody}>
-      <View style={s.accountHead}>{color ? <View style={[s.dot, { backgroundColor: color }]} /> : null}<Text style={s.accountName} numberOfLines={1}>{name}</Text>{balance?.stale ? <Chip label="stale" tone="attention" /> : null}</View>
+      <View style={s.accountHead}>
+        {color ? <View style={[s.dot, { backgroundColor: color }]} /> : null}
+        <Text style={s.accountName} numberOfLines={1}>{name}</Text>
+        {balance?.stale ? <Chip label="stale" tone="attention" /> : null}
+        {pool?.status === "limited" ? <Chip label="limited" tone="error" /> : pool?.status === "stale" ? <Chip label="stale" tone="attention" /> : null}
+      </View>
       {editing ? <View style={s.planField}>
         <Text style={s.planPrefix}>$</Text>
         <TextInput accessibilityLabel={`${name} plan fee per month`} value={draft} onChangeText={setDraft} editable={!busy} autoFocus selectTextOnFocus
@@ -98,6 +174,13 @@ export function AccountCard({ account, color, spark, plan }: { account: AccountV
         <Text style={s.planLink}>Reset to default</Text>
       </Pressable> : null}
       {editing && error ? <Text accessibilityRole="alert" style={t.error}>{error}</Text> : null}
+      {pool ? <View style={s.quotaList}>
+        <Text style={s.quotaProvenance} numberOfLines={1}>
+          {pool.label} · {pool.source}{pool.fetchedAt ? ` · ${ago(pool.fetchedAt)}` : ""}
+        </Text>
+        {pool.windows.map(window => <QuotaWindowRow key={window.id} window={window} limited={pool.status === "limited"} />)}
+        {pool.lastError ? <Text accessibilityRole="alert" style={t.error}>{pool.lastError}</Text> : null}
+      </View> : null}
       {account.month ? <Text style={s.accountMonth} numberOfLines={1}><MoneyText value={account.month} /> this month</Text> : null}
     </View>
   </Card>;
@@ -211,4 +294,14 @@ const s = StyleSheet.create({
   modelHead: { flexDirection: "row", alignItems: "center", gap: 8 },
   modelRate: { flexDirection: "row", alignItems: "center", gap: 8 },
   rate: { fontSize: 13, fontWeight: "600", color: theme.colors.ink, fontVariant: ["tabular-nums"] },
+  quotaCard: { padding: 12, gap: 6 },
+  quotaList: { gap: 6, marginTop: 6 },
+  quotaProvenance: { fontSize: 11, lineHeight: 15, color: theme.colors.mutedInk },
+  quotaWindow: { gap: 3 },
+  quotaWindowHead: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 },
+  quotaLabel: { fontSize: 12, fontWeight: "600", color: theme.colors.ink, flexShrink: 1 },
+  quotaPct: { fontSize: 11, color: theme.colors.mutedInk, fontVariant: ["tabular-nums"] },
+  quotaTrack: { height: 5, borderRadius: 3, backgroundColor: theme.colors.rule, overflow: "hidden" },
+  quotaFill: { height: 5, borderRadius: 3, backgroundColor: theme.colors.forest },
+  quotaReset: { fontSize: 11, color: theme.colors.mutedInk },
 });

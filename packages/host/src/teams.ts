@@ -31,7 +31,7 @@ import { ENTRY_INGEST_MS, EntryIngestQueue } from "./team-entry-ingest.js";
 import { appendRunEvent as runEvent, type ReplacementCause } from "./run-events.js";
 import { teamListItem, type TeamListItem } from "./team-list.js";
 import { TeamSaveTracker } from "./team-activity.js";
-import { ProviderLimits } from "./provider-limits.js";
+import { limitRowFromSession, ProviderLimits } from "./provider-limits.js";
 import type { LinearService } from "./linear.js";
 import type { Readings } from "./readings.js";
 import type { ProjectSourceService } from "./project-source.js";
@@ -236,6 +236,7 @@ export class TeamService {
     this.restore.restore();
   }
   useUsage(service: UsageService) { this.usage = service; }
+  useConfiguredQuotaPools(pools: import("./provider-limits.js").ConfiguredPoolsByProvider) { this.limits.setConfiguredPools(pools); }
   useMissionReservations(lookup: MissionReservationLookup) { this.missionReservations = lookup; }
   useMissionReviews(destination: Parameters<TeamReviewFeedback["useMissions"]>[0]) { return this.reviewFeedback.useMissions(destination); }
   useEvidence(store: EvidenceStore) { this.evidence = store; }
@@ -662,7 +663,7 @@ export class TeamService {
             if (rows) {
               this.activeSessionCount = rows.filter(session => session.status === "running" || session.status === "starting").length;
               await this.usage?.tick(rows).catch(() => {});
-              await this.limits.reconcile(this.manager, rows.filter(row => !isEvalSession(row)), this.currentDate()).catch(() => {});
+              await this.limits.reconcile(this.manager, rows.filter(row => !isEvalSession(row)).map(limitRowFromSession), this.currentDate()).catch(() => {});
             } else this.usage?.markReconciliationFailed();
           }
           await mapConcurrent([...this.records.keys()], 16, id => this.enqueue(id, async () => {

@@ -66,6 +66,7 @@ import { SignalIndex } from "./signal-index.js";
 import { CODEX_ENVIRONMENT_STATE_FILE, nativeCodexObserverArgs, prepareCodexWorkerExecution, startNativeCodex } from "./native-codex.js";
 import { startNativeOpenCode, validateNativeOpenCodeArgs } from "./native-opencode.js";
 import { removeOpenCodeMemberConfig, type OpenCodeMemberBootstrap } from "./opencode-isolation.js";
+import { buildWorkerLaunchEnv } from "./credential-bindings.js";
 import { createExecutorTunnel, type ExecutorTunnel } from "./executor-tunnel.js";
 import { assertAntigravityMissionHome } from "./antigravity-mission-home.js";
 import { workerLifecycle, type WorkerLifecycleStatus } from "./state-machine.js";
@@ -1405,13 +1406,7 @@ server.listen(workerSocket, async () => {
       contextVersion: session.contextVersion,
     });
     persist();
-    const env: Record<string, string> = { ...config.openCodeMemberEnv };
-    if (!config.openCodeMemberEnv) {
-      for (const name of ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"]) {
-        const value = process.env[name];
-        if (value) env[name] = value;
-      }
-    }
+    const env = buildWorkerLaunchEnv({ baseEnv: process.env, openCodeMemberEnv: config.openCodeMemberEnv, providerAccountEnv: config.providerAccountEnv });
     env.TERM = "xterm-256color";
     addProjectIdToLaunchEnv(env, session.projectId);
     addClaudeCodeModeToLaunchEnv(env, config.codeMode && !session.headless?.channel);
@@ -1430,7 +1425,7 @@ server.listen(workerSocket, async () => {
       if (session.workspaceTrusted) {
         env.INFINITE_TRUSTED_WORKSPACE = session.cwd;
         if (provider === "claude" && env.HOME && !/(^|\/)sudo$/.test(profile.command))
-          try { await recordClaudeTrustAsync(claudeConfigPath(env.HOME), session.cwd); }
+          try { await recordClaudeTrustAsync(claudeConfigPath(env.HOME, env.CLAUDE_CONFIG_DIR), session.cwd); }
           catch (error) { journal.append("lifecycle", { workspaceTrust: "unrecorded", reason: error instanceof Error ? error.message : String(error) }); }
       }
     }

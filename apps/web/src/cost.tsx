@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowDown, ArrowLeft, ArrowUp, ArrowUpRight, ChevronRight, Minus, Pencil, RefreshCw, Star } from "lucide-react";
-import { ago, isMissionManaged, names, useApi, type AccountView, type Me, type Money, type ModelRow, type OwnerRating, type Scorecard, type TaskUsage, type UsageDaily, type UsageProject, type UsageProjectRow, type UsageSummary } from "./api";
+import { ago, clock, isMissionManaged, names, providerAccounts, refreshQuotaPools, useApi, type AccountView, type Me, type Money, type ModelRow, type OwnerRating, type ProviderAccountsResponse, type PublicSubscriptionAccount, type QuotaSnapshot, type QuotaWindow, type Scorecard, type TaskUsage, type UsageDaily, type UsageProject, type UsageProjectRow, type UsageSummary } from "./api";
 import { useMachines } from "./machines";
 import { useLiveRefresh } from "./live-refresh";
 import { RepairMetricsPanel } from "./repair-metrics-panel";
@@ -36,6 +36,58 @@ const tokens = (value: number) => value >= 1e6 ? `${(value / 1e6).toFixed(value 
 const minutes = (value: number) => value >= 90 ? `${(value / 60).toFixed(1)} h` : `${Math.round(value)} min`;
 const dayLabel = (date: string) => { const [y, m, d] = date.split("-").map(Number); return new Date(y, m - 1, d).toLocaleDateString([], { month: "short", day: "numeric" }); };
 const monthName = (iso: string, style: "long" | "short" = "long") => new Date(iso).toLocaleDateString([], { month: style, timeZone: "UTC" });
+function formatResetAt(iso?: string): string {
+  if (!iso) return "";
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return "";
+  const diffMs = ts - Date.now();
+  if (diffMs <= 0) return `due (${clock(iso)})`;
+  const totalMinutes = Math.round(diffMs / 60000);
+  if (totalMinutes < 60) return `in ${totalMinutes}m (${clock(iso)})`;
+  const hours = Math.floor(totalMinutes / 60);
+  const mins = totalMinutes % 60;
+  if (hours < 24) return `in ${hours}h${mins ? ` ${mins}m` : ""} (${clock(iso)})`;
+  return new Date(ts).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
+}
+function QuotaWindowBar({ window, limited }: { window: QuotaWindow; limited: boolean }) {
+  const used = Math.max(0, Math.min(100, window.usedPercent));
+  const remaining = Math.max(0, Math.min(100, window.remainingPercent));
+  const fill = limited || used >= 95 ? "#9d382a" : used >= 80 ? "#724314" : "#23654e";
+  const resetText = formatResetAt(window.resetsAt);
+  const countText = window.used !== undefined && window.limit !== undefined
+    ? ` · ${window.used.toLocaleString()}/${window.limit.toLocaleString()}${window.unit && window.unit !== "percent" ? ` ${window.unit}` : ""}`
+    : "";
+  return <div style={{ display: "grid", gap: 4, marginTop: 6 }}>
+    <div style={{ display: "flex", justifyContent: "space-between", gap: 8, fontSize: 12 }}>
+      <span>{window.label}</span>
+      <span className="quiet">{Math.round(remaining)}% left ({Math.round(used)}% used{countText})</span>
+    </div>
+    <div style={{ height: 5, borderRadius: 999, background: "#e3e6de", overflow: "hidden" }} role="progressbar" aria-label={window.label} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(used)}>
+      <div style={{ width: `${used}%`, height: "100%", borderRadius: 999, background: fill }} />
+    </div>
+    {resetText && <span className="quiet" style={{ fontSize: 11 }}>Resets {resetText}</span>}
+  </div>;
+}
+function QuotaPoolCard({ pool, accounts }: { pool: QuotaSnapshot; accounts: PublicSubscriptionAccount[] }) {
+  const linked = accounts.filter(account => account.quotaPoolId === pool.quotaPoolId || pool.accountIds.includes(account.id));
+  const limited = pool.status === "limited";
+  return <li className="cost-account">
+    <span className="cost-account-name">
+      {pool.label}
+      <span className="quiet">{names[pool.provider] ?? pool.provider}</span>
+      <span className="cost-badge" style={limited ? { background: "#fbe7e4", color: "#9d382a" } : pool.status === "available" ? { background: "#edf0e7", color: "#35533c" } : undefined}>{pool.status}</span>
+      <span className="cost-badge" style={{ background: "#f0f2eb", color: "#59645e" }}>{pool.source}</span>
+    </span>
+    {linked.length > 0 && <span className="cost-account-sub">
+      {linked.map(item => `${item.label}${item.codexHomeMode ? ` (${item.codexHomeMode})` : ""}`).join(" · ")}
+    </span>}
+    {pool.windows.length > 0
+      ? pool.windows.map(window => <QuotaWindowBar key={window.id} window={window} limited={limited} />)
+      : <span className="cost-account-sub">No quota windows reported yet</span>}
+    {pool.lastError && <small className="error" role="alert">{pool.lastError}</small>}
+    <span className="cost-account-sub">{pool.fetchedAt ? `checked ${ago(pool.fetchedAt)}` : "not checked yet"}</span>
+  </li>;
+}
 
 export function Amount({ money, value, currency, unmeasured = 0 }: { money?: Money; value?: number; currency?: string; unmeasured?: number }) {
   const amount = money ? money.usd : value ?? 0;
@@ -235,15 +287,41 @@ function PlanFee({ account, owner, onChanged }: { account: AccountView; owner: b
   </form>;
 }
 
+function isEndpointUnsupported(error: unknown): boolean {
+  if (error instanceof Error && error.message.startsWith("Unexpected request:")) return true;
+  if (!error || typeof error !== "object") return false;
+  const record = error as { status?: unknown; code?: unknown; message?: unknown };
+  if (record.status === 404) return true;
+  if (record.status !== 403) return false;
+  const message = typeof record.message === "string" ? record.message : "";
+  return record.code === "remote-endpoint-denied"
+    || /not available remotely|remote-endpoint-denied|unavailable through remote/i.test(message);
+}
+
 function Overview({ me }: { me: Me }) {
   const api = useApi();
   const [summary, setSummary] = useState<UsageSummary | null>(null);
   const [daily, setDaily] = useState<UsageDaily | null>(null);
+  const [providerData, setProviderData] = useState<ProviderAccountsResponse | null>(null);
   const [refreshingBalances, setRefreshingBalances] = useState(false);
   const [balanceError, setBalanceError] = useState("");
+  const [refreshingQuotas, setRefreshingQuotas] = useState(false);
+  const [quotaError, setQuotaError] = useState("");
+  const providerAccountsSeqRef = useRef(0);
   const view = useLiveRefresh(async current => {
-    const [nextSummary, nextDaily] = await Promise.all([api<UsageSummary>("/usage"), api<UsageDaily>(`/usage/daily?days=30&tz=${zone}`)]);
-    if (current()) { setSummary(nextSummary); setDaily(nextDaily); }
+    const seq = ++providerAccountsSeqRef.current;
+    const [nextSummary, nextDaily, nextProviders] = await Promise.all([
+      api<UsageSummary>("/usage"),
+      api<UsageDaily>(`/usage/daily?days=30&tz=${zone}`),
+      providerAccounts(api).catch(error => (isEndpointUnsupported(error) ? null : Promise.reject(error))),
+    ]);
+    if (current()) {
+      setSummary(nextSummary);
+      setDaily(nextDaily);
+      if (seq === providerAccountsSeqRef.current) {
+        setProviderData(nextProviders);
+      }
+    }
     return 30000;
   }, 30000, "overview");
   async function refreshBalances() {
@@ -252,11 +330,28 @@ function Overview({ me }: { me: Me }) {
     catch (error) { setBalanceError((error as Error).message); }
     finally { setRefreshingBalances(false); }
   }
+  async function refreshQuotas() {
+    ++providerAccountsSeqRef.current;
+    setRefreshingQuotas(true); setQuotaError("");
+    try {
+      const result = await refreshQuotaPools(api);
+      ++providerAccountsSeqRef.current;
+      setProviderData(previous => previous
+        ? { ...previous, quotaPools: result.quotaPools }
+        : { accounts: [], instances: [], continuations: [], quotaPools: result.quotaPools });
+    }
+    catch (error) { setQuotaError((error as Error).message); }
+    finally { setRefreshingQuotas(false); }
+  }
   if (!summary) return view.failed ? <Failure message="Cost data could not be loaded." retry={view.refresh} /> : <p className="quiet" role="status">Loading cost…</p>;
   const { month } = summary;
   const previousMonth = monthName(new Date(Date.parse(month.start) - 86400000).toISOString(), "short");
   const byAccount = (id: string) => daily?.days.map(day => day.byAccount[id] ?? 0) ?? [];
-  const colors = accountPalette([...summary.accounts.map(account => account.id), ...(daily?.accounts ?? [])]);
+  const subAccounts = providerData?.accounts ?? [];
+  const quotaPools = providerData?.quotaPools ?? summary.quotaPools ?? [];
+  const poolById = new Map(quotaPools.map(pool => [pool.quotaPoolId, pool]));
+  const extraSubAccounts = subAccounts.filter(sub => !summary.accounts.some(account => account.id === sub.id));
+  const colors = accountPalette([...summary.accounts.map(account => account.id), ...extraSubAccounts.map(account => account.id), ...(daily?.accounts ?? [])]);
   return <>
     <section className="cost-hero">
       <p className="cost-hero-value"><Amount money={month.spent} /></p>
@@ -269,17 +364,61 @@ function Overview({ me }: { me: Me }) {
     <section className="cost-section">
       <div className="cost-section-heading"><h2>Accounts</h2>{me.role === "owner" && summary.accounts.some(account => account.kind === "metered") && <button className="text-button" disabled={refreshingBalances} onClick={() => void refreshBalances()}><RefreshCw size={14} />{refreshingBalances ? "Asking providers…" : "Refresh balances"}</button>}</div>
       {balanceError && <p className="error" role="alert">{balanceError}</p>}
-      {summary.accounts.length ? <ul className="cost-accounts">{summary.accounts.map(account => {
+      {summary.accounts.length || extraSubAccounts.length ? <ul className="cost-accounts">{summary.accounts.map(account => {
         const series = byAccount(account.id);
+        const sub = subAccounts.find(item => item.id === account.id);
+        const quotaPoolId = account.quotaPoolId ?? sub?.quotaPoolId ?? account.quota?.quotaPoolId;
+        const pool = (quotaPoolId ? poolById.get(quotaPoolId) : undefined)
+          ?? quotaPools.find(item => item.accountIds.includes(account.id))
+          ?? account.quota;
         return <li key={account.id} className="cost-account">
-          <span className="cost-account-name"><i className="cost-swatch" style={{ background: colors[account.id] }} />{accountName(account.id)}<span className="quiet">{account.kind === "metered" ? "metered" : "subscription"}</span></span>
+          <span className="cost-account-name">
+            <i className="cost-swatch" style={{ background: colors[account.id] }} />
+            {account.label ?? sub?.label ?? accountName(account.id)}
+            <span className="quiet">{account.kind === "metered" ? "metered" : "subscription"}{sub?.codexHomeMode ? ` · ${sub.codexHomeMode}` : ""}</span>
+          </span>
           {account.kind === "subscription" ? <PlanFee account={account} owner={me.role === "owner"} onChanged={accounts => { setSummary(previous => previous ? { ...previous, accounts } : previous); view.refresh(); }} />
             : account.balance ? <><strong className="cost-account-figure">{usd(account.balance.amount, account.balance.currency)}</strong><span className="cost-account-sub">balance · as of {ago(account.balance.asOf)}{account.balance.stale && <em> · stale</em>}</span></>
             : <><strong className="cost-account-figure cost-dash">—</strong><span className="cost-account-sub">no balance from the provider</span></>}
+          {pool && <>
+            <span className="cost-account-sub">
+              {pool.label} · {pool.status} · <span className="cost-badge" style={{ background: "#f0f2eb", color: "#59645e" }}>{pool.source}</span>
+              {pool.fetchedAt ? ` · ${ago(pool.fetchedAt)}` : ""}
+            </span>
+            {pool.windows.map(window => <QuotaWindowBar key={window.id} window={window} limited={pool.status === "limited"} />)}
+            {pool.lastError && <small className="error" role="alert">{pool.lastError}</small>}
+          </>}
           <span className="cost-account-foot"><span>{account.month ? <><Amount money={account.month} /> this month</> : <span className="quiet">no metered spend</span>}</span>{series.some(value => value > 0) && <Sparkline values={series} color={colors[account.id]} width={88} height={26} />}</span>
+        </li>;
+      })}
+      {extraSubAccounts.map(sub => {
+        const pool = quotaPools.find(item => item.quotaPoolId === sub.quotaPoolId || item.accountIds.includes(sub.id));
+        return <li key={sub.id} className="cost-account">
+          <span className="cost-account-name">
+            <i className="cost-swatch" style={{ background: colors[sub.id] }} />
+            {sub.label}
+            <span className="quiet">subscription{sub.codexHomeMode ? ` · ${sub.codexHomeMode}` : ""}{!sub.enabled ? " · disabled" : ""}</span>
+          </span>
+          <strong className="cost-account-figure">{sub.planUsd !== undefined ? <>{usd(sub.planUsd)}<small>/mo</small></> : <span className="cost-dash">—</span>}</strong>
+          <span className="cost-account-sub">{names[sub.provider] ?? sub.provider} · pool {sub.quotaPoolId}</span>
+          {pool && <>
+            <span className="cost-account-sub">
+              {pool.status} · <span className="cost-badge" style={{ background: "#f0f2eb", color: "#59645e" }}>{pool.source}</span>
+              {pool.fetchedAt ? ` · ${ago(pool.fetchedAt)}` : ""}
+            </span>
+            {pool.windows.map(window => <QuotaWindowBar key={window.id} window={window} limited={pool.status === "limited"} />)}
+          </>}
         </li>;
       })}</ul> : <p className="quiet">No accounts are configured on this host.</p>}
     </section>
+    {(quotaPools.length > 0 || subAccounts.length > 0) && <section className="cost-section">
+      <div className="cost-section-heading">
+        <h2>Subscription quotas</h2>
+        {me.role === "owner" && <button className="text-button" disabled={refreshingQuotas} onClick={() => void refreshQuotas()}><RefreshCw size={14} />{refreshingQuotas ? "Refreshing…" : "Refresh quotas"}</button>}
+      </div>
+      {quotaError && <p className="error" role="alert">{quotaError}</p>}
+      {quotaPools.length ? <ul className="cost-accounts">{quotaPools.map(pool => <QuotaPoolCard key={pool.quotaPoolId} pool={pool} accounts={subAccounts} />)}</ul> : <p className="quiet">No quota pools reported yet.</p>}
+    </section>}
     <RepairMetricsPanel />
   </>;
 }

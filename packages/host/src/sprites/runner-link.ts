@@ -1,6 +1,5 @@
-import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { chmodSync, lstatSync, realpathSync, unlinkSync } from "node:fs";
+import { chmodSync, lstatSync, unlinkSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
 import { join } from "node:path";
 import {
@@ -10,29 +9,36 @@ import {
 import type { serveHooks } from "./runner-hooks.js";
 import type { RunnerActions, RunnerStore } from "./runner-store.js";
 
+async function clearSocket(path: string) {
+  const previous = lstatSync(path, { throwIfNoEntry: false });
+  if (!previous) return;
+  if (!previous.isSocket()) throw new Error("Expected a Sprite socket");
+  const probe = createConnection(path);
+  try {
+    await once(probe, "connect");
+    throw new Error("Sprite runner already active");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ECONNREFUSED") throw error;
+  } finally { probe.destroy(); }
+  const current = lstatSync(path);
+  if (current.dev !== previous.dev || current.ino !== previous.ino) throw new Error("Sprite socket changed");
+  unlinkSync(path);
+}
+
+function listen(server: ReturnType<typeof createServer>, path: string) {
+  const mask = process.umask(0o077);
+  try { server.listen(path, () => chmodSync(path, 0o600)); }
+  finally { process.umask(mask); }
+}
+
 export async function claimRunner(dir: string) {
   const path = join(dir, "attach.sock");
-  if (process.platform === "linux") {
-    const key = createHash("sha256").update(realpathSync(dir)).digest("hex");
-    const lock = createServer(socket => socket.destroy());
-    lock.listen("\0infinite-sprite-" + key);
-    await once(lock, "listening");
-  }
-  try {
-    if (!lstatSync(path).isSocket()) throw new Error("Expected a Sprite socket");
-    if (process.platform !== "linux") {
-      const probe = createConnection(path);
-      try {
-        await once(probe, "connect");
-        throw new Error("Sprite runner already active");
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ECONNREFUSED") throw error;
-      } finally { probe.destroy(); }
-    }
-    unlinkSync(path);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
+  const lockPath = join(dir, "lock.sock");
+  await clearSocket(lockPath);
+  const lock = createServer(socket => socket.destroy());
+  listen(lock, lockPath);
+  await once(lock, "listening");
+  await clearSocket(path);
   return path;
 }
 
@@ -102,7 +108,7 @@ export function serveLink(
       if (hello.outFrom > store.lastOut || hello.inNext > store.lastApplied + 1) {
         return close({ code: "cursor", message: "Sprite cursor ahead of runner" });
       }
-      if (!store.acceptEpoch(hello.epoch)) {
+      if (!store.acceptEpoch(hello.epoch, hello.instance)) {
         return close({ code: "epoch", message: "Stale Sprite client epoch" });
       }
       current?.close();
@@ -126,7 +132,6 @@ export function serveLink(
       let hello: Hello["hello"] | undefined;
       let error: Rejection | undefined;
       const frames: HostFrame[] = [];
-      const pings: number[] = [];
       try {
         for (const value of lines.push(chunk)) {
           if (needsHello) {
@@ -141,27 +146,26 @@ export function serveLink(
             needsHello = false;
           } else if (value && typeof value === "object" && "p" in value) {
             const { p } = pingSchema.parse(value);
-            if (current === attachment) send({ q: p });
-            else pings.push(p);
+            socket.write(encodeLine({ q: p }));
           } else frames.push(hostFrameSchema.parse(value));
         }
       } catch { error = malformed; }
       if (error) rejecting = true;
-      if (!hello && !frames.length && !pings.length && !error) return;
+      if (!hello && !frames.length && !error) return;
       queue = queue.then(async () => {
         if (closed) return;
         if (hello) welcome(hello);
         if (current === attachment) {
-          for (const q of pings) send({ q });
           if (frames.length) send({ ack: await store.accept(frames, actions, publish) });
         }
         if (error) close(error);
+      }).catch(() => {
+        console.error("Sprite runner command failed");
+        process.exit(1);
       });
     });
   });
-  const mask = process.umask(0o077);
-  try { server.listen(path, () => chmodSync(path, 0o600)); }
-  finally { process.umask(mask); }
+  listen(server, path);
   return publish;
 }
 

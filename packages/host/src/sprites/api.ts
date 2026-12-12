@@ -1,12 +1,16 @@
 import { Readable } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import type { SpritesConfig } from "./config.js";
 import { collectExec, openExecSocket } from "./exec-socket.js";
 import { readLogTail } from "./service-logs.js";
+import { SpritesHttpError } from "./types.js";
 import type {
   SpritesApi, SpriteCommand, SpriteCreateInput, SpriteExecInput, SpriteExecResult, SpriteExecSession,
   SpriteForkInput, SpriteServiceDefinition, SpriteSummary, SpriteUpdate, SpriteUsageReport,
 } from "./types.js";
+
+export { SpritesHttpError };
 
 const REQUEST_TIMEOUT_MS = 300_000;
 const MAX_LIST_PAGES = 1_000;
@@ -16,6 +20,7 @@ const sprite = z.object({
   name: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/),
   status: nonempty,
   labels: z.array(z.string()),
+  config: z.object({ auto_idle: z.union([z.boolean(), z.enum(["warm", "suspend"])]).optional() }).optional(),
   created_at: timestamp.nullish(),
 });
 const spritePage = z.object({
@@ -54,6 +59,7 @@ function summarize(value: z.infer<typeof sprite>, expectedName?: string): Sprite
     name: value.name,
     status: value.status,
     labels: value.labels,
+    ...(value.config?.auto_idle === undefined ? {} : { autoIdle: value.config.auto_idle !== false }),
     ...(value.created_at == null ? {} : { createdAt: value.created_at }),
   };
 }
@@ -96,9 +102,15 @@ async function readTerminalEvent(response: Response, operation: string): Promise
   return terminal;
 }
 
-export class SpritesHttpError extends Error {
-  constructor(operation: string, readonly status: number) {
-    super(`Sprites API ${operation} returned HTTP ${status}`);
+export async function retrySprite<T>(operation: () => Promise<T>, includeConflict = false): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (attempt >= 2 || !(error instanceof SpritesHttpError) ||
+        !(error.status === 429 || error.status === 503 || (includeConflict && error.status === 409))) throw error;
+      await delay(250 * 2 ** attempt);
+    }
   }
 }
 
@@ -125,6 +137,7 @@ export class HttpSpritesApi implements SpritesApi {
   } = {}): Promise<Response> {
     let response: Response;
     try {
+      const deadline = AbortSignal.timeout(options.timeoutMs ?? REQUEST_TIMEOUT_MS);
       response = await fetch(new URL(path, this.config.apiUrl), {
         method: options.method ?? "GET",
         headers: {
@@ -134,7 +147,7 @@ export class HttpSpritesApi implements SpritesApi {
         },
         body: options.body === undefined ? undefined : JSON.stringify(options.body),
         redirect: "error",
-        signal: options.signal ?? AbortSignal.timeout(options.timeoutMs ?? REQUEST_TIMEOUT_MS),
+        signal: options.signal ? AbortSignal.any([deadline, options.signal]) : deadline,
       });
     } catch {
       throw new Error(`Could not send Sprites API request for ${operation}`);
@@ -292,6 +305,13 @@ export class HttpSpritesApi implements SpritesApi {
     });
     const event = await readTerminalEvent(response, "checkpoint");
     if (event.type !== "info" || event.data !== `  ID: ${id}`) throw new Error("Missing Sprites API checkpoint result");
+  }
+
+  async stopSprite(name: string): Promise<void> {
+    const response = await this.request("stop", `/v1/sprites/${segment(name)}/stop`, { method: "POST", body: {}, ndjson: true });
+    const event = await readTerminalEvent(response, "stop");
+    if (event.type !== "sprite_stopped" || typeof event.status !== "string" || !["warm_stopped", "stopped", "suspended"].includes(event.status))
+      throw new Error("Missing Sprites API stop result");
   }
 
   async deleteSprite(name: string): Promise<void> {

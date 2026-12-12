@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 export const MAX_LINE_BYTES = 4 * 1024 * 1024;
+export const PING_MS = 5000;
 export const SILENCE_MS = 15_000;
 export const SIGNALS = [
   "SIGHUP", "SIGINT", "SIGQUIT", "SIGKILL", "SIGTERM", "SIGUSR1", "SIGUSR2",
@@ -44,7 +45,7 @@ export const hostFrameSchema = z.discriminatedUnion("k", [
 ]);
 
 export const helloSchema = z.strictObject({
-  hello: z.strictObject({ v: z.literal(1), epoch: sequence, outFrom: cursor, inNext: sequence }),
+  hello: z.strictObject({ v: z.literal(1), epoch: sequence, instance: z.uuid(), outFrom: cursor, inNext: sequence }),
 });
 export const welcomeSchema = z.strictObject({
   hello: z.strictObject({ lastApplied: cursor, pending: z.array(hookRequestSchema) }),

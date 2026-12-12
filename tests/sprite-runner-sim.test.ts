@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { appendFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Duplex } from "node:stream";
@@ -9,13 +10,35 @@ import { SpriteLinkClient, type SpriteLinkState } from "../packages/host/src/spr
 import {
   encodeLine, hostFrameSchema, JsonLines, MAX_LINE_BYTES, runnerFrameSchema, type HostFrame, type OutEvent,
 } from "../packages/host/src/sprites/link-protocol.js";
+import { bootProvider, privateDirectory, providerAccount, providerCommand, readLaunch } from "../packages/host/src/sprites/runner-account.js";
 import { RunnerStore, type RunnerActions } from "../packages/host/src/sprites/runner-store.js";
 
-type Invariant = "ordered-input" | "durable-replay" | "epoch-fence" | "terminal-size";
 const start = { k: "started", pid: 12, cols: 80, rows: 25 } as const;
 const lost = { k: "x", code: null, signal: null, lost: true, tailComplete: false, drain: "skipped" } as const;
+const instance = (n: number) => "00000000-0000-4000-8000-" + n.toString(16).padStart(12, "0");
+type Batch = Parameters<RunnerStore["accept"]>;
 
-async function simulate(seed: number, mutant?: Invariant) {
+const mutations = {
+  "ordered-input": class extends RunnerStore {
+    override accept([first]: Batch[0], actions: Batch[1], publish: Batch[2]) {
+      return super.accept([first], actions, publish);
+    }
+  },
+  "durable-replay": class extends RunnerStore {
+    override *after(n: number) { yield* super.after(Math.min(n + 1, this.lastOut)); }
+  },
+  "epoch-fence": class extends RunnerStore {
+    override acceptEpoch(epoch: number) { return super.acceptEpoch(epoch, instance(0)); }
+  },
+  "terminal-size": class extends RunnerStore {
+    override accept(frames: Batch[0], actions: Batch[1], publish: Batch[2]) {
+      return super.accept(frames.map(frame => frame.k === "z"
+        ? { k: "i", d: "", n: frame.n } : frame), actions, publish);
+    }
+  },
+};
+
+async function simulate(seed: number, Store: typeof RunnerStore = RunnerStore) {
   let state = seed;
   const random = (bound: number) => {
     state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
@@ -23,70 +46,77 @@ async function simulate(seed: number, mutant?: Invariant) {
   };
   const dir = mkdtempSync(join(tmpdir(), "sprite-sim-"));
   const log = join(dir, "out.jsonl");
-  const checkpoint = join(dir, "in.json");
   const expected: OutEvent[] = [];
-  const received: number[] = [];
+  const applied: HostFrame[] = [];
+  const received: HostFrame[] = [];
   let last = 0;
   let active = false;
-  let store = new RunnerStore(dir);
+  let store = new Store(dir);
   let epoch = 2;
   let size: { cols: number; rows: number } | undefined;
-  store.acceptEpoch(epoch);
+  store.acceptEpoch(epoch, instance(epoch));
   const append = (event: OutEvent) => {
     store.append(event);
     expected.push(event);
     active = event.k !== "x";
   };
-  const restart = () => {
-    store.close();
-    appendFileSync(log, '{"k":"o","n":' + (expected.length + 1));
-    store = new RunnerStore(dir);
-    if (active) expected.push(lost);
-    active = false;
+  const actions: RunnerActions = {
+    apply(frame) { received.push(frame); },
+    async start(argv) {
+      if (argv[0] === "missing") throw new Error("could not execute provider");
+      return start;
+    },
   };
-  const apply = (frame: HostFrame) => { received.push(frame.n); };
-  const actions = { apply, start: async () => start };
-
   try {
     for (let step = 0; step < 350; step++) {
-      const operation = step < 2 ? step : random(8);
-      if (operation === 0 || operation === 6) {
-        const n = last + 1;
-        if (operation === 6 || step === 0) {
-          size = { cols: 1 + random(65535), rows: 1 + random(65535) };
-          await store.accept([{ k: "z", n, ...size }], actions, () => {});
-        } else await store.accept([{ k: "i", n, d: "YQ==" }], actions, () => {});
-        last = n;
-      } else if (operation === 1 || operation === 2) {
-        const n = operation === 1 ? last : last + 2 + random(6);
-        const frame = { k: "i", n, d: "Yg==" } as const;
-        await store.accept([frame], actions, () => {});
-        if (mutant === "ordered-input" && n === last) apply(frame);
-      } else if (operation === 3) restart();
-      else if (operation === 4 && active) {
-        append({ k: "x", code: random(8), signal: null, lost: false, tailComplete: true, drain: "skipped" });
-      } else if (operation === 5) {
-        epoch += 1 + random(5);
-        assert.ok(store.acceptEpoch(epoch), "epoch-fence");
-      }
-      if (!active) append(start);
-      const text = Buffer.from(String(random(65536))).toString("base64");
-      append({ k: "o", d: text });
-      if (step === 1) {
-        if (mutant === "durable-replay") {
-          const data = readFileSync(log, "utf8").replace(/"d":"[^"]+"/, '"d":"YQ=="');
-          writeFileSync(log, data);
-        }
-        if (mutant === "epoch-fence") writeFileSync(checkpoint, JSON.stringify({ lastApplied: last, size }));
-        if (mutant === "terminal-size") writeFileSync(checkpoint, JSON.stringify({ lastApplied: last, epoch }));
-        restart();
-      }
       const context = " seed=" + seed + " step=" + step;
-      assert.equal(store.acceptEpoch(epoch - 1), false, "epoch-fence" + context);
-      assert.equal(store.acceptEpoch(epoch), true, "epoch-fence" + context);
-      assert.deepEqual(store.lastSize, size, "terminal-size" + context);
+      const operation = step === 1 ? 0 : random(6);
+      if (operation === 0) {
+        store.close();
+        appendFileSync(log, '{"k":"o","n":' + (expected.length + 1));
+        store = new Store(dir);
+        if (active) expected.push(lost);
+        active = false;
+      } else if (operation === 1 && active) {
+        append({ k: "x", code: random(8), signal: null, lost: false, tailComplete: true, drain: "skipped" });
+      } else if (operation === 2) {
+        epoch += 1 + random(5);
+        assert.ok(store.acceptEpoch(epoch, instance(epoch)), "epoch-fence" + context);
+      }
+      const batch: HostFrame[] = [];
+      const length = step === 0 ? 4 : 1 + random(5);
+      for (let i = 0; i < length; i++) {
+        if (last && !random(3)) batch.push({ k: "i", n: last, d: "YQ==" });
+        if (!random(4)) batch.push({ k: "i", n: last + 2 + random(5), d: "Yg==" });
+        const n = ++last;
+        const kind = step === 0 ? i : random(6);
+        let frame: HostFrame;
+        if (kind === 0) {
+          size = { cols: 1 + random(65535), rows: 1 + random(65535) };
+          frame = { k: "z", n, ...size };
+        } else if (kind === 1) {
+          frame = { k: "hr", n, id: String(n), status: 204, type: "", body: "" };
+        } else if (kind === 2) {
+          const fail = step !== 0 && random(3) === 0;
+          frame = { k: "relaunch", n, argv: [fail ? "missing" : "provider"] };
+          if (!active) {
+            expected.push(fail ? { ...lost, lost: false, failed: "start", error: "Provider start failed" } : start);
+            active = !fail;
+          }
+        } else if (kind === 3) frame = { k: "s", n, signal: "SIGWINCH" };
+        else frame = { k: "i", n, d: "YQ==" };
+        batch.push(frame);
+        if (frame.k !== "relaunch") applied.push(frame);
+      }
+      const ack = await store.accept(batch, actions, () => {});
+      if (active) append({ k: "o", d: Buffer.from(String(random(65536))).toString("base64") });
+      assert.equal(store.acceptEpoch(epoch - 1, instance(epoch - 1)), false, "epoch-fence" + context);
+      assert.equal(store.acceptEpoch(epoch, instance(epoch + 1)), false, "epoch-fence" + context);
+      assert.equal(store.acceptEpoch(epoch, instance(epoch)), true, "epoch-fence" + context);
+      assert.equal(ack, last, "ordered-input" + context);
       assert.equal(store.lastApplied, last, "ordered-input" + context);
-      assert.deepEqual(received, Array.from({ length: last }, (_, i) => i + 1), "ordered-input" + context);
+      assert.deepEqual(store.lastSize, size, "terminal-size" + context);
+      assert.deepEqual(received, applied, "ordered-input" + context);
       assert.equal(store.lastOut, expected.length, "durable-replay" + context);
       const from = step <= 1 || step === 349 ? 0 : random(expected.length + 1);
       const replay = [...store.after(from)].map(({ t, ...record }) => {
@@ -106,16 +136,73 @@ test("Sprite input order, epoch and durable output survive replays, gaps, torn w
   t.diagnostic("SPRITE_RUNNER_SEED=" + seed);
   assert.ok(Number.isSafeInteger(seed));
   await simulate(seed);
-  for (const invariant of ["ordered-input", "durable-replay", "epoch-fence", "terminal-size"] as const) {
-    await assert.rejects(simulate(seed, invariant), new RegExp(invariant));
+  for (const [invariant, mutant] of Object.entries(mutations)) {
+    await assert.rejects(simulate(seed, mutant), new RegExp(invariant + " seed="));
   }
+});
+
+test("root requires the agent account, checks both paths above the leaf and leaves the workspace change to the child", t => {
+  const cwd = mkdtempSync(join(tmpdir(), "sprite work-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const user = { uid: 123, gid: 456, name: "agent", home: cwd };
+  for (const launch of [{}, { testOwnAccount: true }, { testOwnAccount: true, user }] as const) {
+    assert.throws(() => providerAccount(0, launch), /requires a separate Sprite provider account/);
+  }
+  assert.throws(() => privateDirectory(join(cwd, "runner"), 0), /root-controlled/);
+  assert.throws(() => readLaunch(join(cwd, "config.json"), 0), /root-controlled/);
+  const command = providerCommand(providerAccount(0, { user }), cwd, [
+    process.execPath, "-e", "console.log(JSON.stringify([process.cwd(), ...process.argv.slice(1)]))", "two words", "$0",
+  ]);
+  assert.deepEqual(command.options, { cwd: "/", uid: user.uid, gid: user.gid });
+  const child = spawnSync(command.file, command.args, { cwd: command.options.cwd, encoding: "utf8" });
+  assert.equal(child.status, 0, child.stderr);
+  assert.deepEqual(JSON.parse(child.stdout), [cwd, "two words", "$0"]);
+});
+
+test("lockdown gates the first launch, a restart with history and every retry under one start deadline", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "sprite-boot-"));
+  const user = providerAccount(0, { user: { uid: 123, gid: 456, name: "agent", home: dir } });
+  let store = new RunnerStore(dir);
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const attempts: { identity: unknown; remaining: number; deadline: number }[] = [];
+  const starts: number[] = [];
+  let deny = true;
+  const boot = () => bootProvider(store, ["provider"], user, async (identity, deadline) => {
+    attempts.push({ identity, remaining: deadline - performance.now(), deadline });
+    if (deny) throw new Error("private diagnostics");
+  }, async (_argv, deadline) => {
+    starts.push(deadline);
+    return start;
+  });
+  const first = await boot();
+  const retry = (n: number, start: RunnerActions["start"]) => store.accept(
+    [{ k: "relaunch", n, argv: ["provider"] }], { start, apply() {} }, () => {},
+  );
+  assert.equal(await retry(1, first), 1);
+  store.close();
+  store = new RunnerStore(dir);
+  const resumed = await boot();
+  assert.deepEqual(starts, []);
+  assert.deepEqual([...store.after(0)].map(({ n, t, ...event }) => event), Array(3).fill({
+    k: "x", code: null, signal: null, lost: false, tailComplete: false, drain: "skipped",
+    failed: "start", error: "Sandbox lockdown failed",
+  }));
+  deny = false;
+  assert.equal(await retry(2, resumed), 2);
+  assert.equal(attempts.length, 4);
+  assert.deepEqual(starts, [attempts[3].deadline]);
+  for (const attempt of attempts) {
+    assert.deepEqual(attempt.identity, { uid: 123, gid: 456 });
+    assert.ok(attempt.remaining > 0 && attempt.remaining <= 10000);
+  }
+  assert.deepEqual([...store.after(3)].map(record => record.k), ["started"]);
 });
 
 test("a premature relaunch leaves no intent or intermediate checkpoint in a batch", async t => {
   const dir = mkdtempSync(join(tmpdir(), "sprite-batch-"));
   const store = new RunnerStore(dir);
   t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
-  store.acceptEpoch(2);
+  store.acceptEpoch(2, instance(2));
   store.append(start);
   const readCheckpoint = () => JSON.parse(readFileSync(join(dir, "in.json"), "utf8"));
   const during: unknown[] = [];
@@ -127,8 +214,8 @@ test("a premature relaunch leaves no intent or intermediate checkpoint in a batc
     start: async () => start,
     apply() { during.push(readCheckpoint()); },
   }, () => assert.fail("A running provider cannot relaunch"));
-  assert.deepEqual(during, [{ epoch: 2, lastApplied: 0 }, { epoch: 2, lastApplied: 0 }]);
-  assert.deepEqual(readCheckpoint(), { epoch: 2, lastApplied: 3 });
+  assert.deepEqual(during, [{ epoch: 2, instance: instance(2), lastApplied: 0 }, { epoch: 2, instance: instance(2), lastApplied: 0 }]);
+  assert.deepEqual(readCheckpoint(), { epoch: 2, instance: instance(2), lastApplied: 3 });
   assert.equal(ack, 3);
 });
 
@@ -221,30 +308,39 @@ test("a buffered cancellation wins before hook dispatch even at the output backp
   let started!: () => void;
   const blocked = new Promise<void>(resolve => { release = resolve; });
   const receiving = new Promise<void>(resolve => { started = resolve; });
-  let calls = 0;
+  const calls: string[] = [];
+  let dispatched!: () => void;
+  const sent = new Promise<void>(resolve => { dispatched = resolve; });
   const client = new SpriteLinkClient({
     outFrom: 0, epoch: 1, open: () => stream,
     async onRecord() { started(); await blocked; },
-    async onHook() { calls++; return { status: 204, type: "", body: "" }; },
+    async onHook({ id }) { calls.push(id); dispatched(); return { status: 204, type: "", body: "" }; },
   });
   t.after(() => { release(); client.close(); });
   stream.push(Buffer.from(
     encodeLine({ hello: { lastApplied: 0, pending: [] } }) +
     encodeLine({ ...start, n: 1, t: 1 }) +
     encodeLine({ k: "h", id: "cancel", path: "/hook/permission-check/1", body: "{}" }) +
-    Array.from({ length: 64 }, (_, i) => encodeLine({ k: "o", n: i + 2, t: 2, d: "AAAA".repeat(MAX_LINE_BYTES / 256) })).join("") +
-    encodeLine({ k: "hc", id: "cancel" }),
+    Array.from({ length: 64 }, (_, i) => encodeLine({ k: "o", n: i + 2, t: 2, d: "AAAA".repeat(MAX_LINE_BYTES / 256) })).join(""),
   ));
   await receiving;
+  stream.push(Buffer.from(
+    encodeLine({ k: "hc", id: "cancel" }) +
+    encodeLine({ k: "h", id: "live", path: "/hook/team-report", body: "{}" }),
+  ));
   await nextTurn();
-  assert.equal(calls, 0);
+  assert.deepEqual(calls, []);
+  release();
+  await sent;
+  await nextTurn();
+  assert.deepEqual(calls, ["live"]);
 });
 
 test("three rejections of one hello or input stop the client, and a new input has its own budget", { timeout: 10000 }, async t => {
   for (const rejectHello of [true, false]) {
     const events: SpriteLinkState[] = [];
     const attempts: number[] = [];
-    const hello: unknown[] = [];
+    const hello: { instance: string }[] = [];
     let firstAccepted = false;
     let done!: () => void;
     const failed = new Promise<void>(resolve => { done = resolve; });
@@ -284,7 +380,9 @@ test("three rejections of one hello or input stop the client, and a new input ha
     client.write("one");
     client.write("two");
     await failed;
-    assert.deepEqual(hello[0], { v: 1, epoch: 4, outFrom: 0, inNext: 1 });
+    assert.match(hello[0].instance, /^[0-9a-f-]{36}$/);
+    assert.deepEqual(hello[0], { v: 1, epoch: 4, instance: hello[0].instance, outFrom: 0, inNext: 1 });
+    for (const frame of hello) assert.equal(frame.instance, hello[0].instance);
     assert.deepEqual(attempts, rejectHello ? [0, 0, 0] : [1, 1, 2, 2, 2]);
     assert.deepEqual(events, [...attempts.map(() => ({ state: "error", ...error })), { state: "failed", ...error }]);
     assert.throws(() => client.write("closed"), /closed/);

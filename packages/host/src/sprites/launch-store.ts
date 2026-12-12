@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
-import { lstatSync, readFileSync, readdirSync } from "node:fs";
+import { lstatSync, readFileSync, readdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import { unsealWith, writeSealed } from "../vault.js";
+import { unseal, writeSealed } from "../vault.js";
 import { spriteLaunchSpecSchema, spriteStartedSchema } from "./launch-spec.js";
+import type { SpriteLedger } from "./ledger.js";
 import { commitId, seedSchema } from "./seed.js";
 
 const owner = z.strictObject({
@@ -26,6 +27,8 @@ const failed = z.strictObject({
 });
 const operation = z.discriminatedUnion("phase", [pending, started, failed]);
 const envelope = z.strictObject({ version: z.literal(1), operation });
+const legacy = envelope.extend({ operation: pending.extend({ spec: z.json() }) });
+const retentionMs = 40 * 24 * 60 * 60_000;
 export type LaunchRequest = z.infer<typeof launchRequestSchema>;
 export type PendingLaunch = z.infer<typeof pending>;
 export type LaunchOperation = z.infer<typeof operation>;
@@ -59,6 +62,22 @@ export class SpriteLaunchStore {
     });
   }
 
+  recoverable(ledger: SpriteLedger): LaunchOperation[] {
+    const cutoff = Date.now() - retentionMs;
+    return this.all().filter(op => {
+      if (op.phase !== "started" && !(op.phase === "failed" && op.cleanup === "none")) return true;
+      const record = ledger.get(op.name);
+      if (record && (!record.deletedAt || Date.parse(record.deletedAt) >= cutoff)) return false;
+      const path = join(this.dir, launchId(op.owner) + ".sealed");
+      try {
+        if (lstatSync(path).mtimeMs < cutoff) unlinkSync(path);
+      } catch {
+        console.warn("The host could not prune an old Sprite launch record.");
+      }
+      return false;
+    });
+  }
+
   save(value: LaunchOperation): void {
     const id = launchId(value.owner);
     const checked = envelope.safeParse({ version: 1, operation: value });
@@ -69,13 +88,25 @@ export class SpriteLaunchStore {
   private read(id: string): LaunchOperation | undefined {
     const file = join(this.dir, id + ".sealed");
     try {
-      const info = lstatSync(file);
+      const info = lstatSync(file, { throwIfNoEntry: false });
+      if (!info) return undefined;
       if (!info.isFile() || (info.mode & 0o077) !== 0) throw new Error();
-      const value = unsealWith(this.key, "sprite-launch:" + id, readFileSync(file, "utf8"), data => envelope.parse(data));
-      if (launchId(value.operation.owner) !== id) throw new Error();
-      return value.operation;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      const data = unseal<unknown>(this.key, "sprite-launch:" + id, readFileSync(file, "utf8"));
+      const value = envelope.safeParse(data);
+      if (value.success) {
+        if (launchId(value.data.operation.owner) !== id) throw new Error();
+        return value.data.operation;
+      }
+      const { operation } = legacy.parse(data);
+      if (launchId(operation.owner) !== id) throw new Error();
+      const failure: LaunchOperation = {
+        phase: "failed", owner: operation.owner, name: operation.name,
+        reason: "The saved Sprite launch spec is no longer supported",
+        cleanup: operation.phase === "written" ? "service" : "retire",
+      };
+      this.save(failure);
+      return failure;
+    } catch {
       throw new Error("Unreadable Sprite launch record");
     }
   }

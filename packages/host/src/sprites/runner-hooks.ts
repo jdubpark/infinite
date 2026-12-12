@@ -1,6 +1,8 @@
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
-import { createServer, type ServerResponse } from "node:http";
+import { createServer, type Agent, type ServerResponse } from "node:http";
+import { forwardGateway } from "./gateway.js";
+import type { SpriteGateway } from "./launch-spec.js";
 import { encodeLine, hookRequestSchema, MAX_LINE_BYTES, type HookCancel, type HookReply, type HookRequest } from "./link-protocol.js";
 
 interface Pending {
@@ -12,7 +14,8 @@ interface Pending {
 
 type SendHook = (frame: HookRequest | HookCancel) => void;
 
-export async function serveHooks(token: string, waitMs: number) {
+export async function serveHooks(token: string, waitMs: number, gateways: readonly SpriteGateway[] = [], agent?: Agent) {
+  const allowed = new Set(gateways.map(entry => entry.connector));
   const expected = Buffer.from("Bearer " + token);
   const pending = new Map<string, Pending>();
   let bytes = 0;
@@ -33,10 +36,15 @@ export async function serveHooks(token: string, waitMs: number) {
     }, waitMs);
   }
 
-  const server = createServer((req, res) => {
+  const server = createServer({ requestTimeout: 0 }, (req, res) => {
     req.on("error", () => res.destroy());
     res.on("error", () => res.destroy());
     const path = req.url ?? "";
+    if (path.startsWith("/gateway/")) {
+      forwardGateway(req, res, allowed, agent);
+      return;
+    }
+    req.setTimeout(300_000, () => req.destroy());
     if (req.method !== "POST" || !hookRequestSchema.shape.path.safeParse(path).success) {
       res.writeHead(404).end();
       return;
@@ -59,6 +67,7 @@ export async function serveHooks(token: string, waitMs: number) {
       chunks.push(chunk);
     });
     req.on("end", () => {
+      req.socket.setTimeout(0);
       if (res.writableEnded || res.destroyed) return;
       const id = randomUUID();
       const frame: HookRequest = { k: "h", id, path, body: Buffer.concat(chunks).toString("utf8") };
@@ -81,8 +90,16 @@ export async function serveHooks(token: string, waitMs: number) {
   await once(server, "listening");
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("Missing hook port");
+  const origin = "http://127.0.0.1:" + address.port;
+  const gatewayEnv: Record<string, string> = {};
+  for (const entry of gateways) {
+    const suffix = "suffix" in entry ? entry.suffix : "";
+    gatewayEnv[entry.env] = origin + "/gateway/" + entry.connector + suffix;
+  }
   return {
-    url: "http://127.0.0.1:" + address.port + "/hook",
+    url: origin + "/hook",
+    gatewayEnv,
+    close() { server.close(); server.closeAllConnections(); },
     attach(write: SendHook): HookRequest[] {
       send = write;
       const frames: HookRequest[] = [];

@@ -25,6 +25,7 @@ export interface SpriteSummary {
   name: string;
   status: string;
   labels: string[];
+  autoIdle?: boolean;
   createdAt?: string;
 }
 
@@ -99,6 +100,18 @@ export interface SpriteUsageReport {
   buckets: SpriteUsageBucket[];
 }
 
+export class SpritesHttpError extends Error {
+  constructor(operation: string, readonly status: number) {
+    super(`Sprites API ${operation} returned HTTP ${status}`);
+  }
+}
+
+export class SpriteExecError extends Error {
+  constructor(step: string, readonly exitStatus: number) {
+    super(`Sprite ${step} failed with exit status ${exitStatus}`);
+  }
+}
+
 export interface SpritesApi {
   exec(name: string, input: SpriteExecInput): Promise<SpriteExecResult>;
   openExec(name: string, input: SpriteCommand & { tty?: boolean; signal?: AbortSignal }): Promise<SpriteExecSession>;
@@ -115,6 +128,7 @@ export interface SpritesApi {
   createSprite(input: SpriteCreateInput): Promise<SpriteSummary>;
   forkSprite(source: string, checkpointId: string, input: SpriteForkInput): Promise<SpriteSummary>;
   checkpoint(name: string, id: string, comment?: string): Promise<void>;
+  stopSprite(name: string): Promise<void>;
   deleteSprite(name: string): Promise<void>;
   setConnectorToken(connectorId: string, accessToken: string): Promise<void>;
   usage(input: { start: string; end?: string; groupBySprite?: boolean }): Promise<SpriteUsageReport>;

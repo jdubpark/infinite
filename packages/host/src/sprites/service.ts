@@ -11,7 +11,7 @@ import { SpriteSweep } from "./sweep.js";
 import { readSpritesToken } from "./token.js";
 import type { SpritesApi } from "./types.js";
 
-export type SpriteHost = Pick<SpritesService, "api" | "ledger" | "gate" | "ownerLabel" | "launches">;
+export type SpriteHost = Pick<SpritesService, "api" | "ledger" | "gate" | "ownerLabel" | "launches" | "smoke">;
 
 export class SpritesService {
   readonly api: SpritesApi;
@@ -20,12 +20,14 @@ export class SpritesService {
   readonly agy?: AgyTokenRefresher;
   readonly feed: SpriteAlertFeed;
   readonly ownerLabel: string;
+  readonly smoke?: true;
   readonly launches = { recovered: false, active: new Set<string>() };
   readonly golden: GoldenSprites;
   readonly operations: SpriteLaunches;
   private readonly sweep: SpriteSweep;
 
   constructor(config: SpritesConfig, stateDir: string, key: Buffer, options?: LaunchOptions) {
+    this.smoke = options?.smoke;
     this.api = new HttpSpritesApi(config, readSpritesToken(config.tokenPath));
     this.ledger = new SpriteLedger(stateDir, key, config.namePrefix);
     this.ownerLabel = spriteOwnerLabel(key);
@@ -43,12 +45,13 @@ export class SpritesService {
 
   start() {
     this.gate.start();
-    void this.operations.recover().catch(() => console.warn("Sprite launch recovery incomplete. Pending reservations remain protected."));
+    this.operations.start();
     this.sweep.start();
     this.agy?.start();
   }
 
   async close(): Promise<void> {
+    this.operations.close();
     this.gate.close();
     this.sweep.close();
     await this.agy?.close();

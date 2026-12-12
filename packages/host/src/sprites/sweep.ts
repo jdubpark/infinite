@@ -1,6 +1,18 @@
 import type { SpritesConfig } from "./config.js";
 import { isGeneratedSpriteName, type SpriteLedger } from "./ledger.js";
-import type { SpritesApi } from "./types.js";
+import type { SpritesApi, SpriteSummary } from "./types.js";
+
+export class SpriteOwnershipError extends Error {
+  constructor() {
+    super("The Sprite is missing the host owner label");
+  }
+}
+
+export function assertSpriteOwner(sprite: SpriteSummary, ownerLabel: string): void {
+  if (sprite.labels.includes(ownerLabel)) return;
+  console.warn("The Sprite %s has lost its owner label. The host will leave it untouched.", sprite.name);
+  throw new SpriteOwnershipError();
+}
 
 export class SpriteSweep {
   private timer?: NodeJS.Timeout;
@@ -71,9 +83,15 @@ export class SpriteSweep {
       for (const name of remove) {
         if (this.closed) return;
         try {
-          await this.api.deleteSprite(name);
+          const sprite = await this.api.getSprite(name);
+          if (this.closed) return;
+          if (sprite) {
+            assertSpriteOwner(sprite, this.ownerLabel);
+            await this.api.deleteSprite(name);
+          }
           if (!this.closed && this.ledger.get(name)?.state === "retiring") this.ledger.markDeleted(name);
-        } catch {
+        } catch (error) {
+          if (error instanceof SpriteOwnershipError) continue;
           console.warn("The host could not confirm a Sprite deletion. It will retry at the next sweep.");
         }
       }

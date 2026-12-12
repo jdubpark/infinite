@@ -1,12 +1,16 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { SpritesHttpError } from "./api.js";
-import { SPRITE_WORK, spriteStartedSchema, type SpriteStarted } from "./launch-spec.js";
+import { retrySprite, SpritesHttpError } from "./api.js";
+import { SPRITE_WORK, type SpriteStarted } from "./launch-spec.js";
 import type { PendingLaunch } from "./launch-store.js";
+import { outRecordSchema } from "./link-protocol.js";
 import type { SpriteHost } from "./service.js";
+import { assertSpriteOwner } from "./sweep.js";
 import type { SpriteExecInput, SpritesApi } from "./types.js";
 
 export const MEMBER_SERVICE = "member-runner";
 export const RUNNER = "/opt/infinite/packages/host/dist/sprites/runner.js";
+
+export class SpriteSetupError extends Error {}
 
 export function runnerDirectory(memberId: string): string {
   return "/var/lib/infinite-runner/" + memberId;
@@ -15,41 +19,40 @@ export function runnerDirectory(memberId: string): string {
 export async function forkMember(host: SpriteHost, op: PendingLaunch): Promise<void> {
   const { api, ledger, ownerLabel } = host;
   const { name, source, checkpoint } = op;
-  const reservation = ledger.get(name);
   const labels = [ownerLabel, "infinite-member"];
-  let sprite = await api.getSprite(name);
-  let created = false;
-  if (!sprite) {
-    if (reservation?.state !== "creating") throw new Error("Missing Sprite reservation");
-    try {
-      sprite = await api.forkSprite(source, checkpoint, { name, labels });
-      created = true;
-    } catch (error) {
-      sprite = await api.getSprite(name);
-      if (!sprite) {
-        if (!(error instanceof SpritesHttpError) || error.status !== 403) throw error;
-        await api.forkSprite(source, checkpoint, { name });
-        await api.updateSprite(name, { labels });
-        return;
+  if (host.smoke) labels.push("infinite-smoke");
+  let inherit = false;
+  const sprite = await retrySprite(async () => {
+    const existing = await api.getSprite(name);
+    if (existing) return existing;
+    for (;;) {
+      const golden = await api.getSprite(source);
+      if (!golden) throw new SpriteSetupError("Missing golden Sprite");
+      assertSpriteOwner(golden, ownerLabel);
+      if (golden.autoIdle === true) throw new SpriteSetupError("The golden Sprite has auto idle enabled");
+      if (ledger.get(name)?.state !== "creating") throw new SpriteSetupError("Missing Sprite reservation");
+      try {
+        return await api.forkSprite(source, checkpoint, inherit ? { name } : { name, labels });
+      } catch (error) {
+        const created = await api.getSprite(name);
+        if (created) return created;
+        if (inherit || !(error instanceof SpritesHttpError) || error.status !== 403) throw error;
+        inherit = true;
       }
     }
-  }
-  if (!created && !sprite.labels.includes(ownerLabel)) {
-    ledger.markDeleted(name);
-    throw new Error("Unexpected Sprite owner");
-  }
-  const current = sprite.labels;
-  if (labels.some(label => !current.includes(label))) await api.updateSprite(name, { labels });
+  }, true);
+  assertSpriteOwner(sprite, ownerLabel);
+  if (sprite.autoIdle === true) throw new SpriteSetupError("The member Sprite has auto idle enabled");
 }
 
 export async function writeLaunch(api: SpritesApi, op: PendingLaunch): Promise<void> {
   const dir = runnerDirectory(op.owner.memberId);
   async function run(input: SpriteExecInput) {
-    const result = await api.exec(op.name, input);
-    if (result.exitStatus !== 0) throw new Error("Could not write Sprite launch files");
+    const result = await retrySprite(() => api.exec(op.name, input));
+    if (result.exitStatus !== 0) throw new SpriteSetupError("Could not write Sprite launch files");
   }
   await run({ user: "root", argv: ["install", "-d", "-m", "0700", dir] });
-  await run({ user: "agent", argv: ["install", "-d", "-m", "0700", op.spec.scratch] });
+  await run({ user: "agent", cwd: SPRITE_WORK, argv: ["install", "-d", "-m", "0700", op.spec.scratch] });
   await run({
     user: "agent", cwd: SPRITE_WORK, argv: ["install", "-o", "agent", "-m", "0600", "/dev/stdin", ".git/infinite-team-context.json"],
     stdin: JSON.stringify(op.context) + "\n",
@@ -60,37 +63,52 @@ export async function writeLaunch(api: SpritesApi, op: PendingLaunch): Promise<v
   });
 }
 
-function readStarted(text: string): SpriteStarted | undefined {
+type StartResult = SpriteStarted | { k: "failed"; reason: string };
+
+function readStarted(text: string): StartResult | undefined {
   for (const line of text.split("\n").slice(0, -1)) {
     if (!line.trim()) continue;
-    const record = spriteStartedSchema.safeParse(JSON.parse(line));
-    if (record.success) return record.data;
+    let value: unknown;
+    try { value = JSON.parse(line); } catch { continue; }
+    const record = outRecordSchema.safeParse(value);
+    if (!record.success) continue;
+    if (record.data.k === "started") return record.data;
+    if (record.data.k === "x" && record.data.failed === "start") {
+      const reason = record.data.error === "Sandbox lockdown failed" ? record.data.error : "Provider start failed";
+      return { k: "failed", reason };
+    }
   }
   return undefined;
 }
 
-export async function startMember(api: SpritesApi, op: PendingLaunch, timeoutMs: number): Promise<SpriteStarted | undefined> {
+export async function startMember(api: SpritesApi, op: PendingLaunch, timeoutMs: number): Promise<StartResult | undefined> {
   const dir = runnerDirectory(op.owner.memberId);
-  if (!await api.getService(op.name, MEMBER_SERVICE)) {
-    await api.putService(op.name, MEMBER_SERVICE, {
-      process: { argv: ["/usr/local/bin/node", RUNNER, "serve", "--dir", dir] },
-      restart: "always",
-    });
-  }
+  await retrySprite(async () => {
+    if (await api.getService(op.name, MEMBER_SERVICE)) return;
+    try {
+      await api.putService(op.name, MEMBER_SERVICE, {
+        process: { argv: ["/usr/bin/sudo", "-n", "/usr/local/bin/node", RUNNER, "serve", "--dir", dir] },
+        restart: "always",
+      });
+    } catch (error) {
+      if (!await api.getService(op.name, MEMBER_SERVICE)) throw error;
+    }
+  });
   const deadline = performance.now() + timeoutMs;
   const signal = AbortSignal.timeout(timeoutMs);
   while (performance.now() < deadline) {
     try {
-      const result = await api.exec(op.name, {
+      const result = await retrySprite(() => api.exec(op.name, {
         user: "root", argv: ["head", "-c", "65536", dir + "/out.jsonl"],
         maxOutputBytes: 65536, timeoutMs: Math.max(1, Math.min(5000, Math.ceil(deadline - performance.now()))), signal,
-      });
+      }));
       if (!result.exitStatus) {
         const started = readStarted(result.stdout);
         if (started) return started;
       }
-    } catch {
+    } catch (error) {
       if (signal.aborted) break;
+      if (error instanceof SpritesHttpError) throw error;
     }
     await delay(Math.max(0, Math.min(250, deadline - performance.now())));
   }

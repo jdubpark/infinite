@@ -41,13 +41,13 @@ export function request(source: string, memberId = "member"): LaunchRequest {
 
 type Command = { user: string; argv: string[]; cwd?: string; env?: Record<string, string>; max_output_bytes?: number };
 type Wire = { method: string; url: string; body?: unknown };
-type Sprite = { name: string; status: string; labels: string[] };
+type Sprite = { name: string; status: string; labels: string[]; config?: { auto_idle?: boolean } };
 export function publicOnly(value: unknown) {
   const text = JSON.stringify(value);
   for (const secret of [token, hookToken, providerInput, teamInput]) assert.ok(!text.includes(secret), "private value in public output");
 }
 
-export async function fixture(t: TestContext) {
+export async function fixture(t: TestContext, smoke?: true) {
   const dir = mkdtempSync(join(tmpdir(), "sprite-launch-"));
   const key = randomBytes(32);
   const config = spritesConfigSchema.parse({
@@ -63,7 +63,10 @@ export async function fixture(t: TestContext) {
   const checkpoints = new Map<string, string>();
   const state = {
     out: JSON.stringify(started) + "\n", logs: "ENOENT " + [token, hookToken, providerInput, teamInput].join(" "),
-    denyLabels: false, loseForkReply: false, refuseService: false, onFork: (_name: string) => {},
+    denyLabels: false, loseForkReply: false, refuseService: false, hasBase: false, denyDelete: false,
+    forkErrors: [] as number[], beforeFork: async (_name: string) => {}, onFork: (_name: string) => {},
+    stopErrors: [] as number[], stopEvent: undefined as Record<string, unknown> | undefined,
+    execExit: (_command: Command) => 0,
   };
   const server = createServer(async (req, res) => {
     try {
@@ -87,30 +90,43 @@ export async function fixture(t: TestContext) {
       if (!name && method === "GET") {
         reply({ sprites: [...sprites.values()], has_more: false, next_continuation_token: null });
       } else if (!name && method === "POST") {
-        const { name: created, labels } = body as Sprite;
-        const source = { name: created, status: "running", labels };
+        const { name: created, labels, config } = body as Sprite;
+        const source = { name: created, status: "running", labels, config };
         sprites.set(created, source);
         reply(source, 201);
       } else if (!sprite) {
         reply({ error: token }, 404);
       } else if (!action && method === "GET") reply(sprite);
       else if (!action && method === "PUT") {
-        sprite.labels = (body as Sprite).labels ?? sprite.labels;
+        const { labels, config } = body as Sprite;
+        if (labels && state.denyLabels) { reply({ error: token }, 403); return; }
+        if (labels) sprite.labels = labels;
+        if (config) sprite.config = { ...sprite.config, ...config };
         ok();
       } else if (!action && method === "DELETE") {
+        if (state.denyDelete) { reply({ error: token }, 503); return; }
         sprites.delete(name);
         empty();
+      } else if (action === "stop" && method === "POST") {
+        const status = state.stopErrors.shift();
+        if (status) { reply({ error: token }, status); return; }
+        sprite.status = "warm_stopped";
+        reply(state.stopEvent ?? { type: "sprite_stopped", status: sprite.status });
       } else if (action === "exec") {
         const command = body as Command;
         commands.push(command);
         const [file, arg] = command.argv;
         const stdout = file === "id" ? (arg === "-u" ? "1201\n" : "1202\n") : file === "head" ? state.out : "";
-        reply({ type: "exec", exit_status: 0, stdout, stderr: "", truncated: false });
+        const status = command.argv.includes("seed-probe") && !state.hasBase ? 44 : state.execExit(command);
+        reply({ type: "exec", exit_status: status, stdout, stderr: status ? token : "", truncated: false });
       } else if (action === "fork") {
         const { new_sprite_name: target, labels } = body as { new_sprite_name: string; labels?: string[] };
         if (labels && state.denyLabels) { reply({ error: token }, 403); return; }
+        const status = state.forkErrors.shift();
+        if (status) { reply({ error: token }, status); return; }
         assert.ok(!sprites.has(target), "duplicate fork");
-        const member = { ...sprite, name: target, labels: labels ?? sprite.labels };
+        await state.beforeFork(target);
+        const member = { ...sprite, name: target, status: "running", labels: labels ?? [...sprite.labels] };
         sprites.set(target, member);
         state.onFork(target);
         if (state.loseForkReply) res.destroy();
@@ -187,7 +203,7 @@ export async function fixture(t: TestContext) {
   const api = new HttpSpritesApi({ apiUrl: "http://127.0.0.1:" + address.port, apiVersion: config.apiVersion }, token);
   const reopen = (): SpriteHost => {
     const ledger = new SpriteLedger(dir, key, config.namePrefix);
-    return { api, ledger, gate: new SpriteBudget(config, ledger, api), ownerLabel: spriteOwnerLabel(key), launches: { recovered: false, active: new Set() } };
+    return { api, ledger, smoke, gate: new SpriteBudget(config, ledger, api), ownerLabel: spriteOwnerLabel(key), launches: { recovered: false, active: new Set() } };
   };
   const host = reopen();
   async function build() {

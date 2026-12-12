@@ -1,4 +1,5 @@
-import { forkMember, MEMBER_SERVICE, runnerFailure, startMember, writeLaunch } from "./launch-guest.js";
+import { retrySprite, SpritesHttpError } from "./api.js";
+import { forkMember, MEMBER_SERVICE, runnerFailure, SpriteSetupError, startMember, writeLaunch } from "./launch-guest.js";
 import { SPRITE_PATH, SPRITE_SCRIPT_SHELL, type SpriteStarted } from "./launch-spec.js";
 import {
   launchId, launchRequestSchema, type LaunchOperation, type LaunchOwner, type LaunchRequest, type PendingLaunch,
@@ -6,12 +7,14 @@ import {
 } from "./launch-store.js";
 import { seedRepository, type OpenSeed } from "./seed.js";
 import type { SpriteHost } from "./service.js";
-import type { SpriteHoldCause } from "./types.js";
+import { assertSpriteOwner, SpriteOwnershipError } from "./sweep.js";
+import { SpriteExecError, type SpriteHoldCause } from "./types.js";
 
 export interface LaunchOptions {
   openSeed?: OpenSeed;
   onReserved?: (owner: LaunchOwner, name: string) => Promise<void>;
   startedTimeoutMs?: number;
+  smoke?: true;
 }
 
 export type LaunchResult =
@@ -27,12 +30,25 @@ function failed({ owner, name }: PendingLaunch, reason: string, cleanup: Failure
 export class SpriteLaunches {
   private readonly running = new Map<string, Promise<LaunchResult>>();
   private recovery?: Promise<void>;
+  private retry?: NodeJS.Timeout;
+  private monitoring = false;
 
   constructor(
     private readonly host: SpriteHost,
     readonly store: SpriteLaunchStore,
     private readonly options: LaunchOptions = {},
   ) {}
+
+  start() {
+    if (this.monitoring) return;
+    this.monitoring = true;
+    void this.recover().catch(() => {});
+  }
+
+  close() {
+    this.monitoring = false;
+    clearTimeout(this.retry);
+  }
 
   async launch(input: LaunchRequest): Promise<LaunchResult> {
     const request = launchRequestSchema.safeParse(input);
@@ -57,14 +73,22 @@ export class SpriteLaunches {
 
   recover(): Promise<void> {
     if (this.recovery) return this.recovery;
+    clearTimeout(this.retry);
     this.host.launches.recovered = false;
-    this.recovery = this.restore().finally(() => { this.recovery = undefined; });
+    this.recovery = this.restore().catch(error => {
+      if (this.monitoring) {
+        console.warn("Sprite launch recovery incomplete. The host will retry in ten seconds.");
+        this.retry = setTimeout(() => void this.recover().catch(() => {}), 10_000);
+        this.retry.unref?.();
+      }
+      throw error;
+    }).finally(() => { this.recovery = undefined; });
     return this.recovery;
   }
 
   private async restore() {
     const { ledger, launches } = this.host;
-    const operations = this.store.all();
+    const operations = this.store.recoverable(ledger);
     const names = new Set(operations.map(op => op.name));
     for (const record of ledger.records()) {
       if (record.state === "creating" && record.owner.kind !== "check" && !names.has(record.name) && !launches.active.has(record.name))
@@ -94,10 +118,13 @@ export class SpriteLaunches {
         const current: PendingLaunch = operation;
         try {
           operation = await this.advance(current);
-        } catch {
-          operation = current.phase === "written"
-            ? failed(current, await runnerFailure(this.host.api, name), "service")
-            : failed(current, "Sprite launch failed during " + current.phase, "retire");
+        } catch (error) {
+          const service = current.phase === "written";
+          const safe = error instanceof SpritesHttpError || error instanceof SpriteOwnershipError
+            || error instanceof SpriteSetupError || error instanceof SpriteExecError;
+          const reason = safe ? error.message : service ? await runnerFailure(this.host.api, name)
+            : "Sprite launch failed during " + current.phase;
+          operation = failed(current, reason, service ? "service" : "retire");
         }
         this.store.save(operation);
       }
@@ -116,9 +143,24 @@ export class SpriteLaunches {
     if (record?.source !== op.source || record.owner.kind !== "team-member" || launchId(record.owner) !== launchId(owner)
       || (record.state !== "live" && !(phase === "reserved" && record.state === "creating")))
       return failed(op, "Sprite reservation no longer active", "none");
+    if (phase !== "reserved") {
+      const member = await retrySprite(() => api.getSprite(name));
+      if (!member) return failed(op, "Missing member Sprite", "retire");
+      assertSpriteOwner(member, this.host.ownerLabel);
+      if (member.autoIdle === true) throw new SpriteSetupError("The member Sprite has auto idle enabled");
+    }
     switch (phase) {
       case "reserved":
-        await this.options.onReserved?.(owner, name);
+        if (this.options.onReserved) {
+          let timer: NodeJS.Timeout | undefined;
+          try {
+            await Promise.race([this.options.onReserved(owner, name), new Promise<never>((_, reject) => {
+              timer = setTimeout(() => reject(new SpriteSetupError("Sprite reservation callback timed out")), 30_000);
+            })]);
+          } finally {
+            clearTimeout(timer);
+          }
+        }
         await forkMember(this.host, op);
         try { ledger.markLive(name); } catch {
           return failed(op, "Sprite reservation could not be marked live", "delete");
@@ -133,6 +175,7 @@ export class SpriteLaunches {
       case "written": {
         const started = await startMember(api, op, this.options.startedTimeoutMs ?? 60_000);
         if (!started) return failed(op, await runnerFailure(api, name), "service");
+        if (started.k === "failed") return failed(op, started.reason, "service");
         return { phase: "started", owner, name, record: started };
       }
     }
@@ -142,13 +185,23 @@ export class SpriteLaunches {
     const { name, cleanup } = operation;
     if (cleanup === "none") return;
     const { ledger, api } = this.host;
+    const record = ledger.get(name);
+    if (record && (record.owner.kind !== "team-member" || launchId(record.owner) !== launchId(operation.owner)))
+      throw new Error("Sprite cleanup owner mismatch");
     ledger.retire(name, new Date().toISOString());
-    if (cleanup === "delete") {
-      await api.deleteSprite(name);
-      ledger.markDeleted(name);
-    }
-    if (cleanup === "service" && ledger.get(name)?.state === "retiring") {
-      try { await api.deleteService(name, MEMBER_SERVICE); } catch { return; }
+    if (cleanup === "delete" || cleanup === "service") {
+      try {
+        const sprite = await api.getSprite(name);
+        if (sprite) {
+          assertSpriteOwner(sprite, this.host.ownerLabel);
+          if (cleanup === "delete") await api.deleteSprite(name);
+          else await api.deleteService(name, MEMBER_SERVICE);
+        }
+      } catch (error) {
+        if (!(error instanceof SpriteOwnershipError)) console.warn("Sprite launch cleanup is pending. The sweep will retry.");
+        return;
+      }
+      if (cleanup === "delete") ledger.markDeleted(name);
     }
     this.store.save({ ...operation, cleanup: "none" });
   }

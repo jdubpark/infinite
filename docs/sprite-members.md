@@ -1,6 +1,6 @@
 # Team members in Sprites
 
-This design runs background team members in Fly Sprites 2 virtual machines. The host stays the control plane: it keeps every journal, makes every permission decision, integrates every result, and holds every provider login. A Sprite runs only the provider process and its tools.
+This design runs background team members in Fly Sprites 2 virtual machines. The host stays the control plane: it keeps every journal, makes every permission decision, integrates every result, and holds every provider login. A Sprite runs the member runner, the provider and its tools. The runner and launch operation are implemented in isolation. Placement, worker attachment, collection and team integration below describe the target behavior.
 
 [Sprites](sprites.md) covers the host's Sprites API client, ledger, budget gate and sweep. [Sprite subscriptions](sprites-subscriptions.md) covers how a member reaches its model without a login in the Sprite.
 
@@ -28,74 +28,72 @@ The session keeps `executionLocation: "cloud"`, so clients see no new value. Its
 
 ## Golden image
 
-Each member Sprite is forked from a golden checkpoint. The checkpoint is keyed by:
+Each member Sprite forks a [golden checkpoint](sprite-launch.md#prepare-a-golden). The key covers the caller's build commit, repository lockfile hash, toolchain inputs and recipe version. The image includes nftables, Node, the provider CLIs and the repository with dependencies installed. Root owns the runner's copy of the host dist, Zod and node-pty under `/opt/infinite`. The agent owns its home, workspace and scratch directory and has no sudo.
 
-- the host build commit;
-- the repository's lockfile hash;
-- the provider CLI versions.
-
-The checkpoint contains:
-
-- Node, the provider CLIs and the project toolchain, installed for use by the agent account;
-- the host's built `packages/host/dist`;
-- the repository with dependencies installed.
-
-Its Sprite config sets `auto_idle` to `false` before the checkpoint, because forks copy the source's config. Without that, a member Sprite warm-stops 30 seconds after the host's last connection and loses its processes. The image creates an agent account without sudo. The agent owns its home, workspace and scratch directory. Root owns the runner service, its installed code and its private state. The host installs files from `fs/write` under the account that needs them.
+The golden build runs the same lockdown and agent probes as the runner before checkpointing. It sets `auto_idle: false` and stops the source after checkpointing. Forks copy the source's current config. With automatic idle stops disabled, members keep running while the host is disconnected.
 
 ## Launch
 
-The team launcher in the API process owns the launch, behind a durable operation:
+The API process owns a [durable launch operation](sprite-launch.md#start-a-member). The planned team launcher uses it as follows.
 
-1. It calls `SpriteBudget.reserve`, which asks the gate and writes the `creating` ledger record in one synchronous step, so the reservation never counts against its own admission. It stores the reserved name on the member record, then forks. While the operation runs, it adds the name to `SpritesService.launches.active`, so the sweep never settles a reservation that is still being created. Startup sets `launches.recovered` only after the operation has resumed or abandoned every reservation it finds. Until then, the sweep settles no pending record. Every create and fork carries `SpritesService.ownerLabel`, without which the sweep never deletes an orphan. A retry after an API restart finds the reserved name and reuses the Sprite if it exists, so it never forks twice. `markLive` refuses a reservation the sweep already settled, and the operation then deletes the Sprite it created.
-2. It streams the repository to the Sprite over exec standard input into `git fetch` from a bundle. The bundle runs from the golden commit to the member's base commit, plus any uncommitted state the member's host workspace carries for a replacement member. Streaming has no 16 MiB limit.
+1. It calls `SpriteBudget.reserve`, which asks the gate and writes the `creating` ledger record in one synchronous step, so the reservation never counts against its own admission. The caller's replayable reservation callback has 30 seconds to store the name on the member record before the fork. While the operation runs, it adds the name to `SpritesService.launches.active`, so the sweep never settles a reservation that is still being created. Startup sets `launches.recovered` only after the operation has resumed or abandoned every reservation it finds. Until then, the sweep settles no pending record. The host requires `SpritesService.ownerLabel` on creates and forks. A fork can inherit that label from the golden when an override is denied. The sweep checks ownership before deletion. A retry after an API restart finds the reserved name and reuses the Sprite if it exists, so it never forks twice. `markLive` refuses a reservation the sweep already settled, and the operation then deletes the Sprite it created.
+2. It checks out the member's base commit. Only a missing commit needs a Git bundle over exec stdin. A replacement member can also receive a working tree overlay.
 3. It installs the team context for the agent and writes a private `launch.json` for the runner. The launcher supplies these fields.
-   - the provider argv from a Sprite launch builder. The builder removes the sudo shape, names the Sprite's Node and dist paths in place of `process.execPath` and the relay path, and leaves out host-only paths such as the repository graph;
-   - the Sprite working directory and scratch directory;
-   - a Sprite-only environment from an explicit allowlist. It carries the gateway variables from [Sprite subscriptions](sprites-subscriptions.md) and never the host's `HOME`, `PATH`, egress proxy, GitHub grant or GitHub proxy;
-   - the terminal size, the agent account and a Sprite-local hook token.
-4. It registers the runner as a Sprites service with `restart: always`, waits for the runner's `started` record, and only then creates the host session. The manager's 4-second startup wait therefore never covers Sprite setup. A setup failure is recorded as a launch failure, not as a member that exited without a report.
+   - The provider argv uses the Sprite's Node and dist paths. The builder omits sudo and host-only paths such as the repository graph.
+   - The working directory and scratch directory belong to the agent.
+   - The environment allowlist excludes the host's `HOME`, `PATH`, egress proxy, GitHub grant and GitHub proxy. Separate [gateway bindings](sprites-subscriptions.md) select the connector for each provider URL.
+   - The launcher sets the terminal size, the agent account and a Sprite-local hook token.
+4. It registers `member-runner` with `restart: always`. Sprites starts services as `sprite`, so the service uses `/usr/bin/sudo -n /usr/local/bin/node /opt/infinite/packages/host/dist/sprites/runner.js serve --dir D`. The caller waits for the runner's `started` record before creating the host session. The manager's 4-second startup wait therefore never covers Sprite setup. The operation records a setup failure as a launch failure.
 5. The worker receives the Sprite name and a Sprites token attenuated to that one Sprite through its bootstrap. It never sees the organization token.
 
 ## Runner
 
-`dist/sprites/runner.js` runs inside the Sprite as root. The runner uses Node, `node-pty` for the terminal and Zod for the launch and link formats. Before spawning it runs a fixed `/bin/sh` check as the provider account. The shell receives the candidate paths as arguments and checks for a regular file with execute access. Only the PTY starts the provider.
+`runner serve --dir D` reads `D/launch.json`. Pass `--argv-file F` to read another private file. The runner checks the directory and opens the launch file without following symlinks. Both must belong to its effective UID and exclude group and other access. Production uses mode `0700` for D and `0600` for the file. Root requires every ancestor of both paths to be a real directory owned by root without group or other write bits. Attach checks D and its parents too.
 
-`runner serve --dir D` reads `D/launch.json`. Pass `--argv-file F` to read the same JSON object from another file. The launcher supplies a private directory under a runner-controlled parent and writes the file with mode `0600`. Before it reads that file, the runner verifies that `D` is a real directory owned by its effective uid. It refuses a symlink or any group or other permission bits.
+The platform recreates its management socket and routing at boot. Firewall rules do not survive a reboot or checkpoint. On every runner start, even with existing history, and before each relaunch, root clears supplementary groups and applies the following lockdown.
+
+1. Set `/.sprite/api.sock` to `root:sprite` mode `0660`. Read the current TCP dial port from the platform's `ip s2dial` table.
+2. Use `/usr/sbin/nft` to replace `inet infinite` in one transaction. Its output filter at priority 10 rejects the agent UID's connections whose original IPv4 destination is `198.18.0.0/15` and TCP connections from that UID to the loopback dial port.
+3. Run a child with the agent UID and GID. Require explicit connection failures at `198.18.0.1:80` and the loopback dial port and a permission denial for write access to the management socket. An inconclusive check fails startup.
+
+The runner uses an absolute command path and a fixed environment for the lockdown. A lockdown failure writes `Sandbox lockdown failed` as a durable failed start and leaves the link available. The provider never runs on that attempt.
 
 | Field | Value |
 | --- | --- |
 | `argv` | A nonempty array of strings. The first string names the executable. |
 | `cwd`, `env` | An absolute Sprite working directory and a map of environment names to strings. The launcher builds the allowlist. The runner adds `TERM`, `INFINITE_HOOK_URL` and `INFINITE_HOOK_TOKEN`. For Claude it also sets `INFINITE_TRUSTED_WORKSPACE` to `cwd`. |
-| `user` | Production launches supply `{uid, gid, home, name}`. The numeric IDs are positive, `home` is absolute and `name` is the agent account name. The runner requires root and sets `HOME`, `USER` and `LOGNAME` from this object. Omitting it runs the provider as the runner account. That mode is for tests only and is unsafe in production. |
+| `user` | Production launches supply `{uid, gid, home, name}`. The numeric IDs are positive, `home` is absolute and `name` is the agent account name. The runner requires root and sets `HOME`, `USER` and `LOGNAME` from this object. Root refuses a launch without this field. |
+| `testOwnAccount` | A non-root runner requires the literal `true` and no `user` to run a test provider in its own account. Root and the host launch schema reject this field. |
+| `gateways` | Optional array of `{env, connector, suffix?}` bindings. The runner sets each variable to the [loopback gateway URL](sprites-subscriptions.md) before spawning. |
 | `cols`, `rows` | Initial terminal dimensions, each an integer from 1 through 65535. |
 | `provider` | Set this to `claude` or `antigravity` for a member. Claude needs a Sprite `HOME` for the workspace trust CLI. A test provider can omit this field. |
 | `scratch` | An optional absolute Sprite directory for `TMPDIR`. |
 | `hookToken` | An optional Sprite bearer token of at least 32 URL-safe characters. The runner generates a random token when omitted and writes the token to `D/hook.token` with mode `0600`. |
 | `hookWaitMs` | An optional offline wait of 1 through 5000 milliseconds. The default is 5000. |
-| `silenceMs` | An optional attachment silence timeout in milliseconds. The default is 15000. |
+| `silenceMs` | An optional attachment silence timeout in milliseconds. The minimum is 10000, twice the 5000 millisecond ping interval. The default is 15000. |
 
-`runner serve --dir D` is the service. It does these things:
+The runner owns the PTY, the local HTTP server and the durable logs.
 
-- Starts the provider under a pseudo-terminal with the configured uid and gid. Claude workspace trust runs first under the same account with a 10 second timeout. The runner passes the same child process settings to the exit step.
-- Serves `http://127.0.0.1:PORT/hook` for the provider's hooks and report tools.
-- Is the only writer of `D/out.jsonl`.
-- Accepts host attachments on a Unix socket `D/attach.sock`. The runner binds under umask `0077` and sets the socket mode to `0600`. Only a valid handshake can replace the current attachment.
-- Runs the exit step before it records an exit. The current step skips the transcript drain. The integration step will run `hook-relay.js drain` and wait for the terminal output tail.
-- At startup, removes leftover `in.json.<uuid>` temporary files, truncates a partial last line of `out.jsonl` and recovers the last sequence. If the provider had started and no exit was recorded, it records a lost exit and does not relaunch.
+- A single 10 second start budget covers lockdown, executable access, Claude workspace trust and the check before PTY spawn. Children start in `/` with the configured UID and GID. A fixed shell command changes into the workspace under that identity and executes the supplied argv. The executable check and trust step run under the same identity as the provider.
+- The HTTP server listens on loopback. It sends `/hook/...` requests over the host link and streams `/gateway/...` requests directly to allowlisted connectors. Gateway requests never enter the hook queue or the host link.
+- The runner holds `D/lock.sock` and is the only writer of `D/out.jsonl`. It checks for a live listener before removing a stale socket.
+- The runner accepts host attachments on a Unix socket `D/attach.sock`. The runner binds under umask `0077` and sets the socket mode to `0600`. Only a valid handshake can replace the current attachment.
+- The runner runs the exit step before it records an exit. The current step skips the transcript drain. The integration step will run `hook-relay.js drain` and wait for the terminal output tail.
+- At startup, the runner removes leftover `in.json.<uuid>` temporary files, truncates a partial last line of `out.jsonl` and recovers the last sequence. If the provider had started and no exit was recorded, it records a lost exit and does not relaunch.
 
-`runner attach --dir D` runs as the runner account in a Sprites exec session opened by the host. It only relays bytes between that session and `attach.sock`. An exec session dies about 30 seconds after its client disconnects. The service and `out.jsonl` survive, so nothing durable is lost.
+`runner attach --dir D` runs as root in a new non-TTY Sprites exec session for each connection. Reattaching to an old exec would replay its previous stdout. It only relays bytes between that session and `attach.sock`. An exec session dies about 30 seconds after its client disconnects. The service and `out.jsonl` survive, so nothing durable is lost.
 
 ### Link protocol
 
 The host link carries newline-delimited UTF-8 JSON frames in both directions. Each line can hold up to 4 MiB before its newline. The runner returns HTTP 413 for hook bodies over 256 KiB and 503 if another pending request would exceed the handshake limit.
 
-**Handshake.** The host sends `{"hello":{"v":1,"epoch":1,"outFrom":0,"inNext":1}}`. The caller persists and increments a positive `epoch` for each new client instance. Reconnects reuse that value. The runner rejects missing or unknown versions, cursors ahead of its durable history and epochs below the highest accepted epoch. It saves a higher epoch in `D/in.json` before accepting the host. The previous attachment stays active until the new handshake passes these checks.
+**Handshake.** The host sends `{"hello":{"v":1,"epoch":1,"instance":"00000000-0000-4000-8000-000000000001","outFrom":0,"inNext":1}}`. The caller persists and increments a positive `epoch` for each new client instance. The client generates a random UUID for `instance`. Reconnects reuse both values. The runner rejects missing or unknown versions, cursors ahead of its durable history and epochs below the highest accepted epoch. At the current epoch a different instance gets an `epoch` rejection. A legacy checkpoint without an instance needs a higher epoch. The runner saves a higher epoch and its instance in `D/in.json` before accepting the host. The previous attachment stays active until the new handshake passes these checks.
 
 `inNext` is the first host sequence without an acknowledgment. The reply has the shape `{"hello":{"lastApplied":0,"pending":[]}}`. Each pending item is an `h` frame for a caller still waiting for an answer. The runner then replays every record after `outFrom` and streams new records. The host uses `lastApplied` to resume the input sequence even when the previous acknowledgment was lost.
 
 **Errors.** The runner sends `{"e":{"code":"frame","message":"Invalid Sprite link frame"}}` before closing a rejected attachment. Codes are `frame`, `version`, `epoch` and `cursor`. The client reports `{state: "error", code, message}` through `onState`. Three consecutive rejections of the same frame stop retries and produce `{state: "failed", code, message}`. Normal transitions report `{state: "up"}` or `{state: "down", error?}`.
 
-**Liveness.** While attached, the host sends `{"p":T}` every 5 seconds, where `T` is a Unix timestamp in milliseconds. The runner immediately echoes `{"q":T}`. Neither heartbeats nor errors consume sequence numbers. After 15 seconds without inbound data the client reconnects or the runner detaches, whichever side detects the silence. Tests can set client `pingMs` and `silenceMs` and launch `silenceMs`.
+**Liveness.** After hello, including while the runner queues a welcome behind a slow start, the host sends `{"p":T}` every 5 seconds, where `T` is a Unix timestamp in milliseconds. The runner immediately echoes `{"q":T}`. Neither heartbeats nor errors consume sequence numbers. After 15 seconds without inbound data the client reconnects or the runner detaches, whichever side detects the silence. The client requires `silenceMs` of at least twice its `pingMs`. The runner exits if a queued checkpoint operation fails so that a restart can recover from disk.
 
 **Durable records** (`out.jsonl`, numbered from 1 by the runner, each with a timestamp `t` in Unix milliseconds):
 
@@ -103,13 +101,13 @@ The host link carries newline-delimited UTF-8 JSON frames in both directions. Ea
 | --- | --- | --- |
 | `started` | `pid`, `cols`, `rows` | The provider started. `pid` is the Sprite process ID; the host stores it apart from host process IDs. |
 | `o` | `d` (base64) | Terminal output. |
-| `x` | `code`, `signal`, `lost`, `tailComplete`, `drain` and optional `failed`, `error` | The provider exited, was lost with the runner, or failed to start on relaunch. |
+| `x` | `code`, `signal`, `lost`, `tailComplete`, `drain` and optional `failed`, `error` | The provider exited, was lost with the runner, or failed to start. |
 
 The exit signal is a number or `null`. A lost exit has a null code and signal and sets `tailComplete` to false. The exit step reports `drain` as `complete`, `failed` or `skipped`. The isolated runner uses a placeholder that returns `tailComplete: true` and `drain: "skipped"` for a normal exit. It cannot certify the terminal tail until the drain step is connected.
 
-A failed relaunch adds one `x` without a preceding `started`. It has `failed: "start"`, a fixed error message of at most 200 characters, null code and signal, `lost: false`, `tailComplete: false` and `drain: "skipped"`. The runner never copies child stderr, argv or exception text into the message. It acknowledges the attempt so later frames can proceed.
+A failed first launch or relaunch adds one `x` without a preceding `started`. It has `failed: "start"`, a fixed error message of at most 200 characters, null code and signal, `lost: false`, `tailComplete: false` and `drain: "skipped"`. The runner never copies child stderr, argv or exception text into the message. It serves the link after a failed first attempt. On restart the record prevents another automatic start. A failed relaunch still receives an acknowledgment.
 
-**Host commands** carry a sequence number `n`. The runner applies only the next number. It skips duplicates and gaps. For each parsed chunk of commands it saves the last applied number once and sends one cumulative `{"ack":N}`. A chunk with only duplicates or gaps gets the current acknowledgment. The checkpoint holds `lastApplied`, `epoch` and the latest applied resize as `size: {cols, rows}` when present. The runner writes `D/in.json` through a private temporary file, flushes it, renames it and syncs the directory before it acknowledges the batch.
+**Host commands** carry a sequence number `n`. The runner applies only the next number. It skips duplicates and gaps. For each parsed chunk of commands it saves the last applied number once and sends one cumulative `{"ack":N}`. A chunk with only duplicates or gaps gets the current acknowledgment. The checkpoint holds `lastApplied`, `epoch`, `instance` and the latest applied resize as `size: {cols, rows}` when present. The runner writes `D/in.json` through a private temporary file, flushes it, renames it and syncs the directory before it acknowledges the batch.
 
 A relaunch after exit first saves the preceding input number and the current output sequence as `relaunchAfter`. The runner queues later commands and handshakes while it awaits Claude trust. Heartbeats, HTTP requests and output can still flow. A relaunch during a running provider or its exit step consumes its input number without writing an intent. Terminal operations that encounter a closing PTY also consume their input numbers.
 
@@ -127,7 +125,7 @@ A relaunch after exit first saves the preceding input number and the current out
 - the body;
 - and, when answered, the HTTP status and content type, such as `204` with no body or a `text/plain` refusal.
 
-The wire path starts with `/hook/`. Both bodies are UTF-8 strings. An empty `type` omits the response content type. The runner holds the provider's HTTP request open while a host link exists. When no link exists, it waits up to 5 seconds for one, then answers 503. When the provider's HTTP client gives up, the runner sends `{"k": "hc", "id"}` and drops the request.
+The wire path starts with `/hook/`. Both bodies are UTF-8 strings. An empty `type` omits the response content type. The runner holds the provider's HTTP request open while a host link exists. After detachment the runner waits up to `hookWaitMs` for a link, then answers 503. A half-open connection can first take `silenceMs` to detach. The combined default wait is up to 20 seconds. When the provider's HTTP client gives up, the runner sends `{"k": "hc", "id"}` and drops the request.
 
 On reconnect the host receives only the requests whose callers are still waiting. The host runs the handler once per pending `id` and caches its reply until acknowledgment. At welcome it aborts jobs and drops replies for IDs absent from `pending`. It numbers the remaining unacknowledged commands from `lastApplied + 1`. A buffered cancellation can stop dispatch before the handler starts.
 
@@ -135,11 +133,11 @@ The planned Sprite integration gives `hook-relay` 5 seconds per request and 15 s
 
 ## Host side
 
-A Sprite member's worker uses a `sprite` session runtime. It does not disguise a remote process as a local one.
+The following worker behavior is planned. A Sprite member's worker uses a `sprite` session runtime. It does not disguise a remote process as a local one.
 
 - **Process state:** `state.pid` stays unset and the remote process ID is stored separately. The process census, `confirmDeadTeamRuntime`, `inspectTeamRuntime` and the live checks ask the ledger and the Sprites API, not `ps`. Until the Sprite is confirmed gone they answer "unknown", and the member stays unavailable rather than exited.
 - **Output and exit:** the `out.jsonl` records drive the same recording, screen tracking and journal paths as local output. The runner already reports output-tail completeness and the transcript drain, so the host skips its own `ptyTails` and its host-side final drain.
-- **Hooks:** each hook frame is posted to the worker's own loopback hook server with the worker's real hook token, and the reply goes back as an `hr` frame. The Sprite never sees the worker's hook token.
+- The worker must verify that the hook belongs to this member's run before forwarding it to the worker's loopback hook server. It supplies its own hook token and returns the reply in an `hr` frame. The Sprite never sees the worker's hook token.
 - **Permission scope:** headless permission requests use the Sprite working directory and Sprite scratch directory as the session root and scratch roots. While a member runs, permission evidence that reads changed files fetches them from the Sprite.
 - **Cursors:** the worker stores `spriteOutSeq` in its sealed status only after the journal segment holding that output is flushed. Reconnects, and phase 3 resumes, start from durable coverage.
 - **Reconnect versus loss:** a lossless reconnect journals `{"spriteLink": {"from", "to", "lost": false}}`. Real loss, such as a lost exit or a truncated record, journals `lost: true` and marks the output tail incomplete. While the link is down, stall detection pauses its quiet-time clock.
@@ -170,7 +168,7 @@ After the final collect, the host checkpoints the Sprite and retires it in the l
 | Event | Behaviour |
 | --- | --- |
 | Host API restart | Workers are detached processes, so they keep their links. The headless permission client retries a closed or missing channel socket for up to 8 seconds within its existing deadlines, so a restart does not deny a waiting tool call. Restore rebuilds the permission agent's switched-member set before the channel listens. |
-| Network loss | The worker reconnects from `spriteOutSeq` with the same epoch. The provider keeps running. Detachment starts the 5 second offline wait for hooks. |
+| Network loss | The worker reconnects from `spriteOutSeq` with the same epoch and instance. The provider keeps running. Detachment starts the 5 second offline wait for hooks. |
 | Runner restart during relaunch | If the log has advanced past `relaunchAfter`, a start or start failure reached disk and the runner counts that input as applied. Otherwise the host retries it. The runner resolves the intent before it adds a lost exit for an unmatched start. |
 | Mid-launch API restart | The launch operation resumes from the reserved Sprite name. |
 | Worker process death (phase 1) | The member is unavailable. The Sprite keeps running, its ledger record stays live, and the owner or the run settles it. |
@@ -183,7 +181,7 @@ After the final collect, the host checkpoints the Sprite and retires it in the l
 - Docker checks run in separate check Sprites. The member account has no Docker access.
 - **Logins:** no provider login, host token or GitHub credential enters a Sprite, because the Sprite environment is built from an allowlist. Gateway connectors hold the subscription credentials, and their access policy admits only the host's Sprite name prefix.
 - **Sprite token:** the worker's Sprites token is attenuated to its one Sprite.
-- The Sprite-local hook token authorizes only the runner's loopback server inside that Sprite. The provider receives it only through its environment. The launch file and `D/hook.token` stay private to the runner.
+- The Sprite-local hook token authorizes only the runner's loopback server inside that Sprite. The provider receives it through its environment. The launch file and `D/hook.token` stay private to the runner.
 - **Egress:** the host's egress proxy does not cover Sprite traffic. Network policy for member Sprites is follow-up work.
 - **Spend:** the budget gate is an estimated launch limit, and both it and the sweep need a running host. While the host is down, nothing stops a member Sprite with `auto_idle` off, and it keeps accruing charges until the host returns and settles it or the owner stops it.
 

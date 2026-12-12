@@ -1,7 +1,8 @@
 import { Readable } from "node:stream";
 import { z } from "zod";
+import { retrySprite } from "./api.js";
 import { SPRITE_WORK } from "./launch-spec.js";
-import type { SpriteOwner, SpritesApi } from "./types.js";
+import { SpriteExecError, type SpriteOwner, type SpritesApi } from "./types.js";
 
 export const commitId = z.string().regex(/^[0-9a-f]{40}$/);
 export const seedSchema = z.strictObject({
@@ -29,19 +30,22 @@ const fetch = [
   'git checkout --force --detach "$1"',
 ].join("\n");
 
-async function stream(api: SpritesApi, name: string, argv: string[], stdin: Readable): Promise<void> {
+type Guest = Pick<SpritesApi, "exec">;
+
+async function execute(api: Guest, name: string, argv: string[], stdin?: Readable, signal?: AbortSignal) {
   try {
-    const result = await api.exec(name, {
-      user: "agent", cwd: SPRITE_WORK, argv: ["flock", ".git/infinite-seed.lock", ...argv], stdin, timeoutMs: 600_000,
-    });
-    if (result.exitStatus !== 0) throw new Error("Sprite repository seed failed");
+    const result = await retrySprite(() => api.exec(name, {
+      user: "agent", cwd: SPRITE_WORK, argv: ["flock", ".git/infinite-seed.lock", ...argv], stdin, signal, timeoutMs: 600_000,
+    }));
+    return result.exitStatus;
   } finally {
-    stdin.destroy();
+    stdin?.destroy();
   }
 }
 
-export async function fetchBundle(api: SpritesApi, name: string, commit: string, bundle: Readable): Promise<void> {
-  await stream(api, name, ["/bin/sh", "-eu", "-c", fetch, "seed", commitId.parse(commit)], bundle);
+export async function fetchBundle(api: Guest, name: string, commit: string, bundle: Readable, signal?: AbortSignal): Promise<void> {
+  const status = await execute(api, name, ["/bin/sh", "-eu", "-c", fetch, "seed", commitId.parse(commit)], bundle, signal);
+  if (status !== 0) throw new SpriteExecError("repository fetch", status);
 }
 
 const overlay = [
@@ -71,24 +75,31 @@ const overlay = [
 ].join("\n");
 
 export async function seedRepository(
-  api: SpritesApi, name: string, owner: Extract<SpriteOwner, { kind: "team-member" }>,
+  api: Guest, name: string, owner: Extract<SpriteOwner, { kind: "team-member" }>,
   goldenCommit: string, seed: SpriteSeed, open?: OpenSeed,
 ): Promise<void> {
   const { baseCommit, changes } = seed;
-  if (goldenCommit === baseCommit && !changes) return;
-  if (!open) throw new Error("Sprite repository source unavailable");
   if (goldenCommit !== baseCommit) {
-    const bundle = Readable.from((async function* () {
-      yield* await open({ owner, goldenCommit, baseCommit });
-    })());
-    await fetchBundle(api, name, baseCommit, bundle);
+    const status = await execute(api, name, [
+      "/bin/sh", "-eu", "-c", 'git cat-file -e "$1^{commit}" || exit 44; git checkout --force --detach "$1"',
+      "seed-probe", commitId.parse(baseCommit),
+    ]);
+    if (status === 44) {
+      if (!open) throw new Error("Sprite repository source unavailable");
+      const bundle = Readable.from((async function* () {
+        yield* await open({ owner, goldenCommit, baseCommit });
+      })());
+      await fetchBundle(api, name, baseCommit, bundle);
+    } else if (status !== 0) throw new SpriteExecError("repository checkout", status);
   }
   if (changes) {
+    if (!open) throw new Error("Sprite repository source unavailable");
     const { snapshot, deleted } = changes;
     const input = Readable.from((async function* () {
       yield JSON.stringify(deleted) + "\n";
       yield* await open({ owner, goldenCommit, baseCommit, snapshot });
     })());
-    await stream(api, name, ["python3", "-c", overlay], input);
+    const status = await execute(api, name, ["python3", "-I", "-c", overlay], input);
+    if (status !== 0) throw new SpriteExecError("repository overlay", status);
   }
 }

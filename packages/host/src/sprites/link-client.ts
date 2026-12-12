@@ -1,8 +1,9 @@
+import { randomUUID } from "node:crypto";
 import type { Duplex } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   encodeLine, errorSchema, helloSchema, hookReplySchema, hostFrameSchema, JsonLines, MAX_LINE_BYTES, runnerFrameSchema,
-  signalSchema, SILENCE_MS, welcomeSchema,
+  PING_MS, pongSchema, signalSchema, SILENCE_MS, welcomeSchema,
   type HookReply, type HookRequest, type HostCommand, type HostFrame, type OutRecord, type Welcome,
 } from "./link-protocol.js";
 
@@ -35,12 +36,18 @@ export class SpriteLinkClient {
   private sent = 0;
   private cursor: number;
   private readonly epoch: number;
+  private readonly instance = randomUUID();
   private rejected?: { frame: number | "hello" | "ping"; count: number };
 
   constructor(private readonly options: SpriteLinkOptions) {
     const { epoch, outFrom } = helloSchema.shape.hello.shape;
     this.epoch = epoch.parse(options.epoch);
     this.cursor = outFrom.parse(options.outFrom);
+    const ping = options.pingMs ?? PING_MS;
+    const silence = options.silenceMs ?? SILENCE_MS;
+    if (!Number.isSafeInteger(ping) || ping < 1 || !Number.isSafeInteger(silence) || silence < 2 * ping || silence > 0x7fffffff) {
+      throw new Error("Invalid Sprite heartbeat interval");
+    }
     void this.connect();
   }
 
@@ -114,7 +121,6 @@ export class SpriteLinkClient {
     }
     this.online = true;
     this.flush();
-    for (const frame of pending) this.hook(frame);
     this.options.onState?.({ state: "up" });
   }
 
@@ -182,8 +188,8 @@ export class SpriteLinkClient {
       else stream.destroy(new Error("Sprite link timed out"));
     }, this.options.silenceMs ?? SILENCE_MS);
     const ping = setInterval(() => {
-      if (this.online && !stream.destroyed && !stream.writableNeedDrain) stream.write(encodeLine({ p: Date.now() }));
-    }, this.options.pingMs ?? 5000);
+      if (!stream.destroyed && !stream.writableNeedDrain) stream.write(encodeLine({ p: Date.now() }));
+    }, this.options.pingMs ?? PING_MS);
     const clear = () => { clearTimeout(silence); clearInterval(ping); };
     stream.once("close", clear);
     try {
@@ -198,15 +204,20 @@ export class SpriteLinkClient {
     let next = this.cursor + 1;
     let buffered = 0;
     stream.on("drain", () => this.flush());
-    stream.write(encodeLine({ hello: { v: 1, epoch: this.epoch, outFrom: this.cursor, inNext: this.acknowledged + 1 } }));
+    stream.write(encodeLine({ hello: {
+      v: 1, epoch: this.epoch, instance: this.instance, outFrom: this.cursor, inNext: this.acknowledged + 1,
+    } }));
     for await (const bytes of stream) {
       silence.refresh();
+      const requests = new Map<string, HookRequest>();
       for (const value of lines.push(Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes))) {
         if (this.stop.signal.aborted || stream.destroyed) return;
         if (!this.online) {
+          if (pongSchema.safeParse(value).success) continue;
           const welcome = welcomeSchema.safeParse(value);
           if (!welcome.success) return this.reject(errorSchema.parse(value).e);
           this.welcome(welcome.data);
+          for (const frame of welcome.data.hello.pending) requests.set(frame.id, frame);
           continue;
         }
         const frame = runnerFrameSchema.parse(value);
@@ -214,8 +225,11 @@ export class SpriteLinkClient {
         if ("q" in frame) {
           if (this.rejected?.frame === "ping") this.rejected = undefined;
         } else if ("ack" in frame) this.acknowledge(frame.ack);
-        else if (frame.k === "h") this.hook(frame);
-        else if (frame.k === "hc") this.cancel(frame.id);
+        else if (frame.k === "h") requests.set(frame.id, frame);
+        else if (frame.k === "hc") {
+          requests.delete(frame.id);
+          this.cancel(frame.id);
+        }
         else if (frame.n >= next) {
           if (frame.n !== next) throw new Error("Gap in Sprite output");
           const n = next++;
@@ -230,6 +244,9 @@ export class SpriteLinkClient {
         }
       }
       if (buffered >= MAX_LINE_BYTES) await this.delivered;
+      if (!stream.destroyed && !this.stop.signal.aborted) {
+        for (const frame of requests.values()) this.hook(frame);
+      }
     }
     lines.finish();
   }

@@ -1,7 +1,7 @@
 import { isAbsolute } from "node:path";
 import { z } from "zod";
 
-const connectorId = z.string().regex(/^[A-Za-z0-9_-]{8,64}$/, "sprites connector IDs are the IDs the Sprites API returned");
+export const connectorId = z.string().regex(/^[A-Za-z0-9_-]{8,64}$/, "sprites connector IDs are the IDs the Sprites API returned");
 const rate = z.number().finite().nonnegative();
 const version = z.string().regex(/^\d+\.\d+\.\d+$/);
 export const goldenToolchainSchema = z.strictObject({

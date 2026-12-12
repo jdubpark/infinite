@@ -3,6 +3,7 @@ import { finished, pipeline } from "node:stream/promises";
 import { StringDecoder } from "node:string_decoder";
 import { WebSocket } from "ws";
 import { z } from "zod";
+import { SpritesHttpError } from "./types.js";
 import type { SpriteCommand, SpriteExecInput, SpriteExecResult, SpriteExecSession, SpriteSignal } from "./types.js";
 
 const sessionInfo = z.object({ type: z.literal("session_info"), session_id: z.string().min(1), tty: z.boolean().default(false) });
@@ -99,7 +100,7 @@ export function openExecSocket(
     socket.on("close", disconnect);
     socket.on("unexpected-response", (_request, response) => {
       response.resume();
-      finish(new Error(`Sprites API open exec returned HTTP ${response.statusCode}`));
+      finish(new SpritesHttpError("open exec", response.statusCode ?? 0));
     });
     stdin.on("error", disconnect);
     stdin.on("close", () => { if (!stdin.writableFinished) disconnect(); });

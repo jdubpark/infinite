@@ -10,14 +10,22 @@ import { encodeLine, JsonLines, outRecordSchema, terminalSize, type HostFrame, t
 const checkpoint = z.strictObject({
   lastApplied: z.int().nonnegative(),
   epoch: z.int().nonnegative().default(0),
+  instance: z.uuid().optional(),
   size: z.strictObject(terminalSize).optional(),
   relaunchAfter: z.int().nonnegative().optional(),
 });
 const temporaryId = z.uuid();
 const page = 256;
 
+export function failedStart(error: "Provider start failed" | "Sandbox lockdown failed") {
+  return {
+    k: "x", code: null, signal: null, lost: false, tailComplete: false, drain: "skipped",
+    failed: "start", error,
+  } as const;
+}
+
 export interface RunnerActions {
-  start(argv: string[]): Promise<Extract<OutEvent, { k: "started" }>>;
+  start(argv: string[]): Promise<Extract<OutEvent, { k: "started" }> | ReturnType<typeof failedStart>>;
   apply(frame: Exclude<HostFrame, { k: "relaunch" }>): void;
 }
 
@@ -57,6 +65,7 @@ export class RunnerStore {
   private sequence = 0;
   private applied = 0;
   private epoch = 0;
+  private instance?: string;
   private size?: { cols: number; rows: number };
   private running = false;
 
@@ -137,25 +146,35 @@ export class RunnerStore {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
       throw error;
     }
-    const { lastApplied, relaunchAfter, epoch, size } = checkpoint.parse(JSON.parse(contents));
+    const { lastApplied, relaunchAfter, epoch, instance, size } = checkpoint.parse(JSON.parse(contents));
     this.applied = lastApplied;
     this.epoch = epoch;
+    this.instance = instance;
     this.size = size;
     if (relaunchAfter !== undefined) this.save(this.sequence > relaunchAfter ? lastApplied + 1 : lastApplied);
   }
 
-  private save(lastApplied: number, relaunchAfter?: number, epoch = this.epoch): void {
-    replacePrivateFile(this.input, JSON.stringify({ lastApplied, relaunchAfter, epoch, size: this.size }));
+  private save(lastApplied: number, relaunchAfter?: number, epoch = this.epoch, instance = this.instance): void {
+    replacePrivateFile(this.input, JSON.stringify({ lastApplied, relaunchAfter, epoch, instance, size: this.size }));
     const dir = openSync(this.dir, "r");
     try { fsyncSync(dir); } finally { closeSync(dir); }
     this.applied = lastApplied;
     this.epoch = epoch;
+    this.instance = instance;
   }
 
-  acceptEpoch(epoch: number): boolean {
+  acceptEpoch(epoch: number, instance: string): boolean {
     if (epoch < this.epoch) return false;
-    if (epoch > this.epoch) this.save(this.applied, undefined, epoch);
+    if (epoch === this.epoch) return instance === this.instance;
+    this.save(this.applied, undefined, epoch, instance);
     return true;
+  }
+
+  async start(argv: string[], start: RunnerActions["start"]): Promise<OutRecord> {
+    let event: OutEvent;
+    try { event = await start(argv); }
+    catch { event = failedStart("Provider start failed"); }
+    return this.append(event);
   }
 
   async accept(frames: readonly HostFrame[], actions: RunnerActions, publish: (record: OutRecord) => void): Promise<number> {
@@ -167,16 +186,7 @@ export class RunnerStore {
         try { actions.apply(frame); } catch {}
       } else if (!this.running) {
         this.save(last, this.sequence);
-        let event: OutEvent;
-        try {
-          event = await actions.start(frame.argv);
-        } catch {
-          event = {
-            k: "x", code: null, signal: null, lost: false, tailComplete: false, drain: "skipped",
-            failed: "start", error: "Provider start failed",
-          };
-        }
-        publish(this.append(event));
+        publish(await this.start(frame.argv, actions.start));
       }
       last = frame.n;
     }

@@ -2,11 +2,12 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { createServer, type IncomingMessage } from "node:http";
-import { PassThrough } from "node:stream";
+import { PassThrough, Readable } from "node:stream";
 import { buffer, json } from "node:stream/consumers";
 import test, { type TestContext } from "node:test";
 import { WebSocketServer, type WebSocket } from "ws";
 import { HttpSpritesApi } from "../packages/host/src/sprites/api.js";
+import { fetchBundle } from "../packages/host/src/sprites/seed.js";
 
 const token = randomBytes(24).toString("hex");
 const secret = randomBytes(24).toString("hex");
@@ -25,13 +26,20 @@ function safeFailure(pattern: RegExp) {
   };
 }
 
-async function serve(t: TestContext, killStatus = 204) {
+async function serve(t: TestContext, killStatus = 204, refusals: number[] = []) {
   const requests: { req: IncomingMessage; body: unknown }[] = [];
   const server = createServer(async (req, res) => {
     requests.push({ req, body: await json(req) });
     res.writeHead(killStatus).end(killStatus === 204 ? undefined : `${secret} ${token}`);
   });
-  const sockets = new WebSocketServer({ server });
+  const sockets = new WebSocketServer({
+    server,
+    verifyClient(_info, accept) {
+      const status = refusals.shift();
+      if (status) accept(false, status, secret);
+      else accept(true);
+    },
+  });
   const connected = new Promise<{ peer: WebSocket; req: IncomingMessage }>(resolve => {
     sockets.once("connection", (peer, req) => resolve({ peer, req }));
   });
@@ -202,6 +210,20 @@ test("a failing bundle during the handshake closes the socket and hides the sour
   stdin.destroy(new Error(secret));
   await assert.rejects(result, safeFailure(/exec aborted/));
   await closed;
+});
+
+test("a rate-limited opening handshake retries before sending the bundle exactly once", limits, async t => {
+  const { api, connected } = await serve(t, 204, [429]);
+  const result = fetchBundle(api, "worker", "a".repeat(40), Readable.from(["bundle"]));
+  const { peer } = await connected;
+  const frames: Buffer[] = [];
+  peer.on("message", (frame: Buffer) => {
+    frames.push(frame);
+    if (frame[0] === 4) peer.send(Buffer.from([3, 0]));
+  });
+  peer.send(info());
+  await result;
+  assert.deepEqual(frames, [Buffer.from("\0bundle"), Buffer.from([4])]);
 });
 
 test("openExec refuses a server error before session_info without forwarding its contents", limits, async t => {

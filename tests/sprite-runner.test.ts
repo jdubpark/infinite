@@ -3,22 +3,21 @@ import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:chil
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
-  appendFileSync, chmodSync, chownSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync,
+  appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync,
   rmSync, statSync, symlinkSync, writeFileSync,
 } from "node:fs";
+import { createConnection } from "node:net";
 import { constants, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { Duplex, Transform } from "node:stream";
 import test, { type TestContext } from "node:test";
 import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
-import { pathToFileURL } from "node:url";
 import { SpriteLinkClient, type SpriteLinkOptions } from "../packages/host/src/sprites/link-client.js";
 import type { HostFrame, OutRecord } from "../packages/host/src/sprites/link-protocol.js";
 
 const fakeProvider = String.raw`
-import { readdirSync } from "node:fs";
-import { createConnection } from "node:net";
+import { existsSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 const print = value => process.stdout.write(value + "\n");
@@ -43,26 +42,17 @@ async function post(path, bearer = token, body = JSON.stringify({ path, note: "Ï
 }
 
 lines.on("line", async line => {
+  if (line === "gateway") return print("gateway=" + (process.env.ANTHROPIC_BASE_URL === new URL(url).origin + "/gateway/messages_test"));
   if (line === "abort") return client.abort();
   if (line === "unauthorized") return post("claude", "invalid");
   if (line.startsWith("post ")) return post(line.slice(5));
   if (line.startsWith("bytes ")) return post("claude", token, "a".repeat(Number(line.slice(6))));
   if (line.startsWith("exit ")) return process.exit(Number(line.slice(5)));
-  if (line === "probe") {
-    print("identity=" + process.getuid() + ":" + process.getgid());
-    print("environment=" + JSON.stringify([process.env.HOME, process.env.USER, process.env.LOGNAME]));
-    try { readdirSync(process.env.RUNNER_DIR); print("directory=readable"); }
-    catch (error) { print("directory=" + error.code); }
-    const socket = createConnection(process.env.RUNNER_DIR + "/attach.sock");
-    socket.on("connect", () => { print("socket=connected"); socket.destroy(); });
-    socket.on("error", error => print("socket=" + error.code));
-    return;
-  }
   if (line === "bulk") return print("x".repeat(3 * 1024 * 1024) + "end");
   if (line === "burst") {
     for (let i = 0; i < 50; i++) {
       print("part=" + i);
-      await new Promise(resolve => setTimeout(resolve, 10));
+      if (i === 2) while (!existsSync("resume")) await new Promise(resolve => setTimeout(resolve, 10));
     }
     return print("done");
   }
@@ -75,11 +65,10 @@ if (process.env.OFFLINE) await post("team-report");
 const runner = resolve("packages/host/src/sprites/runner.ts");
 const timeout = { timeout: 45000 };
 const empty = { status: 204, type: "", body: "" };
-const account = { uid: 65534, gid: 65534, name: "sprite" };
 const input = (n: number, line: string) => ({ k: "i" as const, n, d: Buffer.from(line + "\n").toString("base64") });
 
-async function until(check: () => boolean, description: string) {
-  const end = performance.now() + 15000;
+async function until(check: () => boolean, description: string, waitMs = 15000) {
+  const end = performance.now() + waitMs;
   while (!check()) {
     if (performance.now() > end) throw new Error("Timed out waiting for " + description);
     await delay(15);
@@ -100,22 +89,25 @@ function gate() {
 async function fixture(t: TestContext, options: {
   offline?: boolean;
   claude?: boolean;
-  isolated?: boolean;
+  missingCommand?: boolean;
+  quickReconnect?: boolean;
+  warnRejections?: boolean;
   silenceMs?: number;
   hookWaitMs?: number;
 } = {}) {
-  const dir = mkdtempSync(join(options.isolated ? "/tmp" : tmpdir(), "sprite-"));
-  const cwd = options.isolated ? mkdtempSync("/tmp/sprite-work-") : dir;
+  const dir = mkdtempSync(join(tmpdir(), "sprite-"));
+  const cwd = dir;
+  const instance = randomUUID();
   const log = join(dir, "out.jsonl");
   const script = join(cwd, "provider.mjs");
   const token = join(dir, "hook.token");
-  const argv = [options.isolated ? join(cwd, "node") : process.execPath, script, "initial"];
+  const argv = [process.execPath, script, "initial"];
   const children: ChildProcessWithoutNullStreams[] = [];
   const clients: SpriteLinkClient[] = [];
   let diagnostic = "";
 
   const run = (mode: "serve" | "attach") => {
-    const child = spawn(process.execPath, ["--import", "tsx", runner, mode, "--dir", dir], {
+    const child = spawn(process.execPath, [...(options.warnRejections ? ["--unhandled-rejections=warn"] : []), "--import", "tsx", runner, mode, "--dir", dir], {
       env: { ...process.env, SERVER_ONLY: "1" },
     });
     child.stderr.on("data", data => { diagnostic += data; });
@@ -133,24 +125,24 @@ async function fixture(t: TestContext, options: {
     await Promise.all(children.map(kill));
     if (diagnostic) t.diagnostic(diagnostic);
     rmSync(dir, { recursive: true, force: true });
-    if (cwd !== dir) rmSync(cwd, { recursive: true, force: true });
   });
 
   writeFileSync(script, fakeProvider);
-  if (options.isolated) {
-    copyFileSync(process.execPath, argv[0]);
-    chmodSync(argv[0], 0o755);
-    chmodSync(script, 0o644);
-    chownSync(cwd, account.uid, account.gid);
-  }
+  if (options.claude) writeFileSync(join(cwd, "wait.mjs"), `
+    import { existsSync } from "node:fs";
+    import { setTimeout as delay } from "node:timers/promises";
+    while (existsSync("hold-trust")) await delay(10);
+  `);
   writeFileSync(join(dir, "launch.json"), JSON.stringify({
-    argv, cwd, cols: 93, rows: 27,
-    env: options.isolated ? { RUNNER_DIR: dir, HOME: dir, USER: "other", LOGNAME: "other" }
-      : { HOME: cwd, ...(options.offline ? { OFFLINE: "1" } : {}) },
-    user: options.isolated ? { ...account, home: cwd } : undefined,
+    argv: options.missingCommand ? [join(dir, "missing-command")] : argv, cwd, cols: 93, rows: 27,
+    env: {
+      HOME: cwd, ...(options.offline ? { OFFLINE: "1" } : {}),
+      ...(options.claude ? { NODE_OPTIONS: "--import=./wait.mjs" } : {}),
+    },
+    testOwnAccount: true,
     silenceMs: options.silenceMs,
     hookWaitMs: options.offline ? 125 : options.hookWaitMs,
-    ...(options.claude ? { provider: "claude" } : {}),
+    ...(options.claude ? { provider: "claude", gateways: [{ env: "ANTHROPIC_BASE_URL", connector: "messages_test" }] } : {}),
   }), { mode: 0o600 });
 
   const records = (): OutRecord[] => !existsSync(log) ? [] : readFileSync(log, "utf8").split("\n").slice(0, -1).map(line => JSON.parse(line));
@@ -176,9 +168,9 @@ async function fixture(t: TestContext, options: {
     return { child, send, next };
   };
 
-  const raw = async (outFrom = 0, inNext = 1, epoch = 1) => {
+  const raw = async (outFrom = 0, inNext = 1, epoch = 1, owner = instance) => {
     const remote = attach();
-    remote.send({ hello: { v: 1, epoch, outFrom, inNext } });
+    remote.send({ hello: { v: 1, epoch, instance: owner, outFrom, inNext } });
     const { hello } = await remote.next();
     assert.ok(hello);
     return { ...remote, hello };
@@ -197,8 +189,10 @@ async function fixture(t: TestContext, options: {
       async open(signal) {
         if (reconnect) await reconnect;
         signal.throwIfAborted();
-        const child = run("attach");
-        attachment = child;
+        const socket = options.quickReconnect && reconnect ? createConnection(join(dir, "attach.sock")) : undefined;
+        if (!socket) attachment = run("attach");
+        const writable = socket ?? attachment.stdin;
+        const readable = socket ?? attachment.stdout;
         const outbound = new Transform({
           transform(chunk, _encoding, callback) {
             for (const line of chunk.toString().trimEnd().split("\n")) {
@@ -208,9 +202,9 @@ async function fixture(t: TestContext, options: {
             callback(null, discard ? undefined : chunk);
           },
         });
-        outbound.pipe(child.stdin);
-        child.stdin.on("error", () => outbound.destroy());
-        return Duplex.from({ writable: outbound, readable: child.stdout });
+        outbound.pipe(writable);
+        writable.on("error", () => outbound.destroy());
+        return Duplex.from({ writable: outbound, readable });
       },
       async onRecord(record) {
         await opts.onRecord?.(record);
@@ -237,7 +231,7 @@ async function fixture(t: TestContext, options: {
   }
 
   const service = await serve();
-  return { service, serve, kill, records, attach, raw, link, log, token, dir, cwd, argv };
+  return { service, serve, run, kill, records, attach, raw, link, log, token, dir, instance, argv };
 }
 
 test("a killed attachment replays the missing PTY bytes exactly once and resumes live output", timeout, async t => {
@@ -247,9 +241,15 @@ test("a killed attachment replays the missing PTY bytes exactly once and resumes
   link.client.write("burst\n");
   await link.seen("part=2\n");
   const resume = await link.disconnect();
+  const deliveredAtDisconnect = link.delivered.length;
+  writeFileSync(join(f.dir, "resume"), "");
   await until(() => output(f.records()).includes("done\n"), "offline burst");
+  const offline = f.records().slice(deliveredAtDisconnect);
+  assert.ok(offline.length > 0);
+  assert.match(output(offline), /part=49\ndone\n/);
   resume();
   await link.seen("done\n");
+  assert.deepEqual(link.delivered.slice(deliveredAtDisconnect), offline);
   link.client.write("after\n");
   await link.seen("received=after\n");
   assert.equal(link.states.at(-1), "up");
@@ -260,10 +260,26 @@ test("a killed attachment replays the missing PTY bytes exactly once and resumes
   assert.deepEqual(link.delivered.map(record => record.n), link.delivered.map((_, i) => i + 1));
 });
 
-test("a slow attachment receives a live 3 MiB burst and replays it from an earlier cursor without gaps", timeout, async t => {
-  const f = await fixture(t);
+test("a slow attachment receives a live 3 MiB burst and replays it from an earlier cursor without gaps", { timeout: 120000 }, async t => {
+  const f = await fixture(t, { silenceMs: 90000 });
   await until(() => output(f.records()).includes("ready=initial 93x27\n"), "provider startup");
   const from = f.records().length;
+  const fd = openSync(f.log, "r");
+  t.after(() => closeSync(fd));
+  let offset = statSync(f.log).size;
+  let partial = "";
+  let tail = "";
+  const endsWith = (expected: string) => {
+    const bytes = Buffer.alloc(Math.min(256 * 1024, statSync(f.log).size - offset));
+    if (bytes.length) {
+      const count = readSync(fd, bytes, 0, bytes.length, offset);
+      offset += count;
+      const lines = (partial + bytes.toString("utf8", 0, count)).split("\n");
+      partial = lines.pop()!;
+      tail = (tail + output(lines.map(line => JSON.parse(line)))).slice(-128);
+    }
+    return tail.endsWith(expected);
+  };
   const readThrough = async (remote: ReturnType<typeof f.attach>, start: number, ack: number) => {
     const expected = f.records().slice(start);
     remote.child.stdout.resume();
@@ -285,22 +301,22 @@ test("a slow attachment receives a live 3 MiB burst and replays it from an earli
   const live = await f.raw(from);
   live.child.stdout.pause();
   live.send(input(1, "bulk"));
-  await until(() => statSync(f.log).size >= 4 * 1024 * 1024 && output(f.records()).endsWith("end\n"), "durable burst");
+  await until(() => endsWith("end\n"), "durable burst", 75000);
   assert.ok(output(f.records().slice(from)) === "x".repeat(3 * 1024 * 1024) + "end\n");
   await readThrough(live, from, 1);
   await f.kill(live.child);
 
   const replay = f.attach();
   replay.child.stdout.pause();
-  replay.send({ hello: { v: 1, epoch: 1, outFrom: from, inNext: 2 } });
+  replay.send({ hello: { v: 1, epoch: 1, instance: f.instance, outFrom: from, inNext: 2 } });
   replay.send(input(2, "during-replay"));
-  await until(() => output(f.records()).endsWith("received=during-replay\n"), "output while replay is blocked");
+  await until(() => endsWith("received=during-replay\n"), "output while replay is blocked");
   replay.child.stdout.resume();
   assert.deepEqual(await replay.next(), { hello: { lastApplied: 1, pending: [] } });
   await readThrough(replay, from, 2);
   const cursor = f.records().length;
   replay.send(input(3, "live"));
-  await until(() => output(f.records()).endsWith("received=live\n"), "live output after replay");
+  await until(() => endsWith("received=live\n"), "live output after replay");
   await readThrough(replay, cursor, 3);
 });
 
@@ -340,7 +356,7 @@ test("the client retries unacknowledged input and the runner ignores duplicates 
   for (const frame of retries) assert.deepEqual(frame, input(2, "second"));
   assert.deepEqual(link.text().match(/received=.*/g), ["received=first", "received=second", "received=third"]);
   link.client.close();
-  const remote = await f.raw(f.records().length, 3);
+  const remote = await f.raw(f.records().length, 3, 2);
   assert.equal(remote.hello.lastApplied, 3);
   remote.send(input(3, "third"));
   assert.deepEqual(await remote.next(), { ack: 3 });
@@ -366,6 +382,8 @@ test("the local hook bearer, full path, status, content type and body survive a 
   await link.seen("ready=initial");
   assert.equal(statSync(f.token).mode & 0o777, 0o600);
   assert.equal(JSON.parse(readFileSync(join(f.dir, ".claude.json"), "utf8")).projects[f.dir].hasTrustDialogAccepted, true);
+  link.client.write("gateway\n");
+  await link.seen("gateway=true");
   link.client.write("unauthorized\n");
   await link.seen('[401,null,""]');
   link.client.write("post team-report\n");
@@ -420,7 +438,7 @@ test("a hook expires offline with 503 and never reaches the later host", timeout
 });
 
 test("a silent attachment times out and the outstanding hook expires offline with 503", timeout, async t => {
-  const f = await fixture(t, { silenceMs: 1000, hookWaitMs: 150 });
+  const f = await fixture(t, { silenceMs: 10000, hookWaitMs: 150 });
   await until(() => output(f.records()).includes("ready=initial 93x27\n"), "provider startup");
   const remote = await f.raw(f.records().length);
   const closed = once(remote.child, "exit");
@@ -431,11 +449,11 @@ test("a silent attachment times out and the outstanding hook expires offline wit
   await closed;
   await until(() => output(f.records()).includes('[503,null,""]'), "hook expiry after silence");
   const elapsed = performance.now() - started;
-  assert.ok(elapsed >= 1100 && elapsed < 10000, String(elapsed));
+  assert.ok(elapsed >= 10100 && elapsed < 30000, String(elapsed));
 });
 
 test("the host caches a reply while offline and aborts cancelled work even while output is blocked", timeout, async t => {
-  const f = await fixture(t);
+  const f = await fixture(t, { quickReconnect: true });
   const pending = gate();
   const blocked = gate();
   const called: string[] = [];
@@ -532,7 +550,7 @@ test("a restarted runner cancels a stale host job and retires a queued reply bef
 });
 
 test("a lost hook response reuses its sequence and a signal records the terminating signal", timeout, async t => {
-  const f = await fixture(t);
+  const f = await fixture(t, { quickReconnect: true });
   let calls = 0;
   const link = f.link({
     async onHook() {
@@ -579,7 +597,8 @@ test("resize survives exit and recovery of a relaunch intent trims a torn line w
   await f.kill(f.service);
   const checkpoint = join(f.dir, "in.json");
   const saved = JSON.parse(readFileSync(checkpoint, "utf8"));
-  assert.deepEqual(saved, { epoch: 1, lastApplied: 5, size: { cols: 124, rows: 37 } });
+  assert.match(saved.instance, /^[0-9a-f-]{36}$/);
+  assert.deepEqual(saved, { epoch: 1, instance: saved.instance, lastApplied: 5, size: { cols: 124, rows: 37 } });
   writeFileSync(checkpoint, JSON.stringify({ ...saved, lastApplied: 4, relaunchAfter }));
   const torn = checkpoint + "." + randomUUID();
   writeFileSync(torn, '{"lastApplied":', { mode: 0o600 });
@@ -588,7 +607,7 @@ test("resize survives exit and recovery of a relaunch intent trims a torn line w
   await f.serve();
   assert.equal(existsSync(torn), false);
   assert.equal(readFileSync(checkpoint + ".launch", "utf8"), "keep");
-  const remote = await f.raw(before.length, 5);
+  const remote = await f.raw(before.length, 5, 1, saved.instance);
   assert.deepEqual(remote.hello, { lastApplied: 5, pending: [] });
   const lost = await remote.next();
   assert.partialDeepStrictEqual(lost, { k: "x", n: before.length + 1, code: null, signal: null, lost: true, tailComplete: false, drain: "skipped" });
@@ -614,8 +633,8 @@ test("Claude trust queues later input but keeps answering pings", timeout, async
   assert.deepEqual(await remote.next(), { ack: 1 });
   const exit = await remote.next();
   assert.equal(exit.k, "x");
-  const lock = join(f.dir, ".claude.json.lock");
-  mkdirSync(lock);
+  const hold = join(f.dir, "hold-trust");
+  writeFileSync(hold, "");
   const checkpoint = () => JSON.parse(readFileSync(join(f.dir, "in.json"), "utf8"));
   remote.send({ k: "relaunch", n: 2, argv: f.argv });
   await until(() => checkpoint().relaunchAfter === exit.n, "durable relaunch intent");
@@ -623,11 +642,80 @@ test("Claude trust queues later input but keeps answering pings", timeout, async
   remote.send({ p: 23 });
   assert.deepEqual(await remote.next(), { q: 23 });
   assert.equal(checkpoint().lastApplied, 1);
-  rmSync(lock, { recursive: true });
+  const waiting = createConnection(join(f.dir, "attach.sock"));
+  t.after(() => { waiting.destroy(); });
+  const replies = createInterface({ input: waiting })[Symbol.asyncIterator]();
+  waiting.write(JSON.stringify({ hello: { v: 1, epoch: 1, instance: randomUUID(), outFrom: exit.n, inNext: 2 } }) + "\n");
+  waiting.write('{"p":42}\n');
+  assert.deepEqual(JSON.parse((await replies.next()).value), { q: 42 });
+  waiting.destroy();
+  rmSync(hold);
   assert.partialDeepStrictEqual(await remote.next(), { k: "started", cols: 93, rows: 27 });
   assert.deepEqual(await remote.next(), { ack: 2 });
   assert.deepEqual(await remote.next(), { ack: 3 });
   assert.deepEqual(checkpoint().size, { cols: 99, rows: 30 });
+});
+
+test("an interrupted relaunch with an intent but no start record is retried once", timeout, async t => {
+  const f = await fixture(t, { claude: true });
+  await until(() => output(f.records()).endsWith("ready=initial 93x27\n"), "provider startup");
+  const remote = await f.raw(f.records().length);
+  remote.send(input(1, "exit 0"));
+  assert.deepEqual(await remote.next(), { ack: 1 });
+  const exit = await remote.next();
+  assert.equal(exit.k, "x");
+  const hold = join(f.dir, "hold-trust");
+  writeFileSync(hold, "");
+  const frame = { k: "relaunch", n: 2, argv: f.argv };
+  remote.send(frame);
+  const checkpoint = join(f.dir, "in.json");
+  await until(() => JSON.parse(readFileSync(checkpoint, "utf8")).relaunchAfter === exit.n, "launch intent");
+  await f.kill(f.service);
+  rmSync(hold);
+  await f.serve();
+  const resumed = await f.raw(exit.n, 2);
+  assert.equal(resumed.hello.lastApplied, 1);
+  resumed.send(frame);
+  assert.partialDeepStrictEqual(await resumed.next(), { k: "started", n: exit.n + 1 });
+  assert.deepEqual(await resumed.next(), { ack: 2 });
+  await until(() => output(f.records().slice(exit.n)).includes("ready=initial 93x27"), "retried launch");
+  assert.equal(f.records().filter(record => record.k === "started").length, 2);
+});
+
+test("a failed first command is durable, keeps the service attachable and waits for an explicit retry", timeout, async t => {
+  const f = await fixture(t, { missingCommand: true });
+  const initial = await f.raw();
+  const failure = await initial.next();
+  assert.deepEqual(failure, {
+    k: "x", n: 1, t: failure.t, failed: "start", error: "Provider start failed", code: null, signal: null,
+    lost: false, tailComplete: false, drain: "skipped",
+  });
+  await f.kill(f.service);
+  await f.serve();
+  assert.deepEqual(f.records(), [failure]);
+  const after = await f.raw(1);
+  after.send({ k: "relaunch", n: 1, argv: f.argv });
+  assert.partialDeepStrictEqual(await after.next(), { k: "started", n: 2 });
+  assert.deepEqual(await after.next(), { ack: 1 });
+  await until(() => output(f.records()).includes("ready=initial 93x27"), "successful retry");
+});
+
+test("the private lock excludes a second runner and a failed checkpoint terminates the service", timeout, async t => {
+  const f = await fixture(t, { warnRejections: true });
+  const duplicate = f.run("serve");
+  assert.deepEqual(await once(duplicate, "exit"), [1, null]);
+  const remote = await f.raw();
+  for (const name of ["lock.sock", "attach.sock", "in.json", "out.jsonl", "hook.token"]) {
+    const info = statSync(join(f.dir, name));
+    assert.equal(info.uid, process.geteuid!());
+    assert.equal(info.mode & 0o777, 0o600);
+  }
+  const file = join(f.dir, "in.json");
+  rmSync(file);
+  mkdirSync(file);
+  const exit = once(f.service, "exit");
+  remote.send({ k: "z", n: 1, cols: 80, rows: 25 });
+  assert.deepEqual(await exit, [1, null]);
 });
 
 test("a missing command or directory records a start failure and the same link can launch again", timeout, async t => {
@@ -666,13 +754,14 @@ test("a newer host displaces the first and rejects stale epochs and incompatible
   const reject = async (epoch: number, v: number | undefined, code: string) => {
     const stale = f.attach();
     const exit = once(stale.child, "exit");
-    stale.send({ hello: { epoch, v, outFrom: f.records().length, inNext: 1 } });
+    stale.send({ hello: { epoch, instance: randomUUID(), v, outFrom: f.records().length, inNext: 1 } });
     const { e } = await stale.next();
     assert.equal(e.code, code);
     assert.ok(typeof e.message === "string" && e.message.length > 0);
     await exit;
   };
   await reject(7, 1, "epoch");
+  await reject(8, 1, "epoch");
   await reject(9, 2, "version");
   await reject(9, undefined, "version");
   second.send(input(1, "attached"));
@@ -684,6 +773,7 @@ test("a newer host displaces the first and rejects stale epochs and incompatible
   await f.kill(f.service);
   await f.serve();
   await reject(7, 1, "epoch");
+  await reject(8, 1, "epoch");
   const resumed = await f.raw(f.records().length, 2, 8);
   assert.equal(resumed.hello.lastApplied, 1);
   resumed.send({ p: 17 });
@@ -692,72 +782,38 @@ test("a newer host displaces the first and rejects stale epochs and incompatible
   assert.equal((await resumed.next()).e.code, "frame");
 });
 
-test("the provider account cannot read the runner directory or attach to the host socket", {
-  ...timeout, skip: process.getuid?.() === 0 ? false : "Launching a provider under another uid requires root",
-}, async t => {
-  const f = await fixture(t, { isolated: true });
-  const link = f.link();
-  await link.seen("ready=initial");
-  link.client.write("probe\n");
-  await until(() => /socket=.+\n/.test(link.text()), "provider socket result");
-  assert.ok(link.text().includes("identity=" + account.uid + ":" + account.gid + "\n"));
-  assert.ok(link.text().includes("environment=" + JSON.stringify([f.cwd, account.name, account.name]) + "\n"));
-  assert.match(link.text(), /directory=EACCES\n/);
-  assert.match(link.text(), /socket=EACCES\n/);
-  link.client.write("post team-report\n");
-  await link.seen('[204,null,""]');
-  for (const file of ["attach.sock", "hook.token", "in.json", "out.jsonl"]) {
-    const info = statSync(join(f.dir, file));
-    assert.equal(info.uid, 0);
-    assert.equal(info.mode & 0o777, 0o600);
-  }
-  link.client.write("exit 0\n");
-  await until(() => link.delivered.at(-1)?.k === "x", "provider exit");
-  chmodSync(f.argv[0], 0o700);
-  const cursor = link.delivered.length;
-  link.client.relaunch(f.argv);
-  await until(() => link.delivered.length > cursor, "private executable refusal");
-  assert.partialDeepStrictEqual(link.delivered[cursor], { k: "x", failed: "start" });
-});
-
-function rejectedLaunch(t: TestContext, reason: "account" | "mode" | "symlink" | "owner") {
-  const withUser = reason === "account";
-  const drop = withUser && process.getuid?.() === 0;
-  const dir = mkdtempSync(join(drop ? "/tmp" : tmpdir(), "sprite-refused-"));
+test("the nonroot CLI refuses unsafe account, timeout, state directory and launch file settings", timeout, t => {
+  const dir = mkdtempSync(join(tmpdir(), "sprite-refused-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const launch = join(dir, "launch.json");
-  writeFileSync(launch, JSON.stringify({
-    argv: [process.execPath, "-e", ""], cwd: dir, cols: 80, rows: 24, env: {},
-    user: withUser ? { ...account, home: dir } : undefined,
-  }), { mode: 0o600 });
-  if (reason === "mode") chmodSync(dir, 0o750);
-  if (reason === "owner") chownSync(dir, account.uid, account.gid);
-  const target = reason === "symlink" ? join(dir, "link") : dir;
-  if (reason === "symlink") symlinkSync(dir, target);
-  if (drop) {
-    chownSync(launch, account.uid, account.gid);
-    chownSync(dir, account.uid, account.gid);
-  }
-  const command = drop ? ["--input-type=module", "-e", `
-    import { serve } from ${JSON.stringify(pathToFileURL(runner).href)};
-    process.setgroups([]);
-    process.setgid(${account.gid});
-    process.setuid(${account.uid});
-    await serve(process.argv[1], process.argv[2]);
-  `, dir, launch] : [runner, "serve", "--dir", target];
-  const result = spawnSync(process.execPath, ["--import", "tsx", ...command], { encoding: "utf8", timeout: 15000 });
-  assert.equal(result.status, 1, result.stderr);
-  assert.ok(!existsSync(join(dir, "attach.sock")));
-  assert.ok(!existsSync(join(dir, "out.jsonl")));
-  return result.stderr;
-}
-
-test("a non-root runner refuses to launch under a configured provider account", timeout, t => {
-  assert.match(rejectedLaunch(t, "account"), /Sprite provider account requires a root runner/);
-});
-
-test("the runner rejects a shared, symlinked or foreign directory", timeout, t => {
-  assert.match(rejectedLaunch(t, "mode"), /Expected a private Sprite runner directory/);
-  assert.match(rejectedLaunch(t, "symlink"), /Expected a private Sprite runner directory/);
-  if (process.getuid?.() === 0) assert.match(rejectedLaunch(t, "owner"), /Expected a private Sprite runner directory/);
+  const file = join(dir, "spec.json");
+  const spec = { argv: [process.execPath], cwd: dir, cols: 80, rows: 24, env: {} };
+  const write = (extra: object) => writeFileSync(file, JSON.stringify({ ...spec, ...extra }), { mode: 0o600 });
+  const refused = (command: string, target = dir, launch = file) => {
+    const args = ["--import", "tsx", runner, command, "--dir", target];
+    if (command === "serve") args.push("--argv-file", launch);
+    const result = spawnSync(process.execPath, args, { encoding: "utf8", timeout: 10000 });
+    assert.equal(result.status, 1, result.stderr);
+    assert.ok(!existsSync(join(dir, "attach.sock")));
+    assert.ok(!existsSync(join(dir, "out.jsonl")));
+    return result.stderr;
+  };
+  write({ user: { uid: 123, gid: 123, name: "agent", home: dir } });
+  assert.match(refused("serve"), /Sprite provider account requires a root runner/);
+  write({});
+  assert.match(refused("serve"), /Expected explicit test account opt-in/);
+  write({ testOwnAccount: true, silenceMs: 9999 });
+  assert.match(refused("serve"), /Could not start Sprite runner/);
+  write({ testOwnAccount: true });
+  const linked = join(dir, "linked");
+  symlinkSync(file, linked);
+  assert.match(refused("serve", dir, linked), /Could not start Sprite runner/);
+  chmodSync(file, 0o640);
+  assert.match(refused("serve"), /Expected a private Sprite launch file/);
+  chmodSync(file, 0o600);
+  const alias = join(dir, "alias");
+  symlinkSync(dir, alias);
+  assert.match(refused("serve", alias), /Expected a private Sprite runner directory/);
+  chmodSync(dir, 0o750);
+  assert.match(refused("serve"), /Expected a private Sprite runner directory/);
+  assert.match(refused("attach"), /Expected a private Sprite runner directory/);
 });

@@ -1,7 +1,7 @@
 import test, { afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { inspect } from "node:util";
@@ -84,6 +84,20 @@ test("the helper refreshes a private copy of the agy login and prints only the n
   }
 });
 
+test("the helper removes a login copy that a killed run left behind and keeps a recent one", () => {
+  const agent = agentHome("refresh");
+  const stale = join(agent.temp, "agy-token.stale0001"), recent = join(agent.temp, "agy-token.recent01");
+  for (const directory of [stale, recent]) {
+    mkdirSync(join(directory, ".gemini", "antigravity-cli"), { recursive: true });
+    writeFileSync(join(directory, ".gemini", "antigravity-cli", legacy), JSON.stringify(login()));
+  }
+  const old = new Date(Date.now() - 10 * 60_000);
+  utimesSync(stale, old, old);
+  const run = runHelper(agent.env);
+  assert.equal(run.status, 0, run.stderr);
+  assert.deepEqual(readdirSync(agent.temp), ["agy-token.recent01"]);
+});
+
 test("the helper exits 3 for a missing or refused login and 4 for other failures, leaving no copy behind", () => {
   const cases = [
     { name: "refused refresh", mode: "revoked", status: 3, ran: true },
@@ -135,7 +149,7 @@ test("the refresher pushes the helper's token to every connector and reports a r
     assert.deepEqual(refresher.alerts().map(alert => alert.cause), ["sign-in"]);
     assert.deepEqual(readdirSync(agent.temp), []);
   } finally {
-    refresher.close();
+    await refresher.close();
   }
 });
 
@@ -204,6 +218,42 @@ test("the refresher refreshes before expiry, backs off on failure, and alerts on
   assert.equal(refresher.ready(), false);
   assert.deepEqual(refresher.alerts().map(alert => alert.cause), ["refresh"]);
   assert.equal(refresher.failing(), true);
+});
+
+test("the refresher alerts as soon as the token expires during a failing streak, without waiting for a retry", async () => {
+  const minute = 60_000;
+  let now = Date.parse("2026-12-13T00:00:00Z");
+  const helperFake = fakeHelper();
+  const expiresAt = now + 60 * minute;
+  helperFake.respond(`${JSON.stringify({ access_token: "token-1", expiry: new Date(expiresAt).toISOString() })}\n`);
+  const { api } = recorder();
+  const refresher = new AgyTokenRefresher({ command: helperFake.command, api, connectorIds: ["cloudcode-connector", "userinfo-connector"], now: () => now });
+  await refresher.refreshIfDue();
+  helperFake.respond("", 4);
+  now = expiresAt - 30_000;
+  const firstFailure = new Date(now).toISOString();
+  await refresher.refreshIfDue();
+  assert.equal(helperFake.calls(), 2);
+  assert.deepEqual(refresher.alerts(), []);
+  now = expiresAt + 1_000;
+  await refresher.refreshIfDue();
+  assert.equal(helperFake.calls(), 2);
+  assert.deepEqual(refresher.alerts().map(alert => [alert.cause, alert.since]), [["refresh", firstFailure]]);
+  await refresher.close();
+});
+
+test("closing the refresher stops a running helper and publishes nothing", async () => {
+  const { pushes, api } = recorder();
+  const refresher = new AgyTokenRefresher({ command: ["/bin/sh", "-c", "exec sleep 30"], api, connectorIds: ["cloudcode-connector", "userinfo-connector"] });
+  const started = Date.now();
+  const running = refresher.refresh();
+  await new Promise(resolve => setTimeout(resolve, 200));
+  await refresher.close();
+  await assert.rejects(running);
+  assert.ok(Date.now() - started < 10_000);
+  assert.deepEqual(pushes, []);
+  assert.equal(refresher.ready(), false);
+  assert.deepEqual(refresher.alerts(), []);
 });
 
 test("no refresher error carries the access token", async () => {

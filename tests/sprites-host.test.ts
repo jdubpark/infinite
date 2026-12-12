@@ -146,7 +146,7 @@ const usageBucket = {
 
 test("the gate counts outstanding owners, charges organization totals, and fails closed on stale or missing usage", async t => {
   const { config, ledger, clock, now } = fixture(t);
-  let mode: "unavailable" | "low" | "limit" | "malformed" | "wrong-period" = "wrong-period";
+  let mode: "unavailable" | "low" | "limit" | "malformed" | "wrong-period" | "empty" = "wrong-period";
   const api = await serve(t, (req, res, url) => {
     assert.equal(req.method, "GET");
     assert.equal(url.pathname, "/v1/usage");
@@ -159,9 +159,9 @@ test("the gate counts outstanding owners, charges organization totals, and fails
     }
     const bucket = { ...usageBucket, start, end, cpu_time_sec: mode === "malformed" ? null : mode === "limit" ? 1800 : 0 };
     res.end(JSON.stringify({ start, end: mode === "wrong-period" ? iso(clock.at - 60_000) : end,
-      interval: null, partial: mode === "limit", usage: [bucket] }));
+      interval: null, partial: mode === "limit" || mode === "empty", usage: mode === "empty" ? [] : [bucket] }));
   });
-  const gate = new SpriteBudget(config, ledger, api, now);
+  let gate = new SpriteBudget(config, ledger, api, now);
   const open = () => {
     assert.deepEqual(gate.admit(owner), { admitted: true });
     assert.deepEqual(gate.alerts(), []);
@@ -177,6 +177,9 @@ test("the gate counts outstanding owners, charges organization totals, and fails
   await gate.refresh();
   held("unmeasured");
   assert.equal(gate.status().monthToDateUsd, null);
+  mode = "empty";
+  await gate.refresh();
+  assert.equal(gate.status().hold?.cause, "unmeasured");
   mode = "low";
   await gate.refresh();
   open();
@@ -206,8 +209,24 @@ test("the gate counts outstanding owners, charges organization totals, and fails
   mode = "wrong-period";
   await gate.refresh();
   assert.equal(gate.status().hold?.cause, "budget");
+  mode = "empty";
+  await gate.refresh();
+  assert.equal(gate.status().hold?.cause, "budget");
   mode = "low";
   await gate.refresh();
+  assert.equal(gate.status().hold?.cause, "budget");
+  assert.equal(gate.status().monthToDateUsd, 12);
+  assert.deepEqual(gate.alerts(), []);
+  gate = new SpriteBudget(config, ledger, api, now);
+  await gate.refresh();
+  open();
+  const reserved = gate.reserve(owner);
+  assert.ok(reserved.admitted);
+  assert.equal(ledger.get(reserved.record.name)?.state, "creating");
+  assert.deepEqual(gate.reserve(owner), { admitted: false, cause: "count", detail: "The host reached its Sprite limit." });
+  assert.equal(ledger.records().filter(record => record.state === "creating").length, 1);
+  ledger.markDeleted(reserved.record.name);
+  gate.alerts();
   open();
   mode = "unavailable";
   clock.at += 29 * 60_000;
@@ -258,13 +277,16 @@ test("a partial Sprite breakdown preserves bucket identities and a new budget ho
   assert.match(messages[0].body, /monthly Sprite budget.*Running Sprites keep running/);
 });
 
-test("the Antigravity token command needs an absolute path and both Antigravity connectors", () => {
+test("the Antigravity token command needs an absolute path and both Antigravity connectors, and connectors stay distinct", () => {
   const base = { tokenPath: "/etc/sprites/token", pricing: { cpuPerHour: 0, ramPerGibHour: 0, hotStoragePerGibHour: 0, coldStoragePerGibHour: 0 } };
   const connectors = { agyCloudCode: "connector-cloud-code", agyUserInfo: "connector-user-info" };
   assert.ok(spritesConfigSchema.safeParse({ ...base, connectors, agyTokenCommand: ["/usr/bin/sudo", "-n"] }).success);
   assert.ok(!spritesConfigSchema.safeParse({ ...base, connectors, agyTokenCommand: ["sudo"] }).success);
   assert.ok(!spritesConfigSchema.safeParse({ ...base, connectors: { agyCloudCode: connectors.agyCloudCode }, agyTokenCommand: ["/usr/bin/sudo"] }).success);
   assert.ok(spritesConfigSchema.safeParse({ ...base, connectors: { agyCloudCode: connectors.agyCloudCode } }).success);
+  assert.ok(!spritesConfigSchema.safeParse({ ...base, connectors: { agyCloudCode: connectors.agyCloudCode, agyUserInfo: connectors.agyCloudCode } }).success);
+  assert.ok(!spritesConfigSchema.safeParse({ ...base, connectors: { ...connectors, claude: connectors.agyUserInfo } }).success);
+  assert.ok(spritesConfigSchema.safeParse({ ...base, connectors: { ...connectors, claude: "connector-claude-code" } }).success);
 });
 
 test("an Antigravity alert retries an undelivered push and is dropped once the refresh recovers", async t => {
@@ -308,16 +330,42 @@ test("an Antigravity alert retries an undelivered push and is dropped once the r
   assert.equal(sent.length, 3);
 });
 
-test("the sweep finishes pagination before reconciling ownership and retries failed deletes without touching other names", async t => {
+test("a Sprite push that one alert delivered leaves the other alert from the same tick queued for retry", async t => {
+  const { root, key } = fixture(t);
+  const store = new PushStore(root, key);
+  store.add("device", randomBytes(12).toString("hex"), "ios");
+  const holdAlert = { cause: "budget" as const, detail: "The organization reached its monthly Sprite budget.", since: iso(initial) };
+  let holds = [holdAlert];
+  let agyAlerts = [{ cause: "refresh" as const, detail: "Refreshing the Antigravity access token for Sprites is failing.", since: iso(initial) }];
+  const gate = { alerts: () => { const next = holds; holds = []; return next; }, status: () => ({ hold: holdAlert }) } as unknown as SpriteBudget;
+  const agy = { alerts: () => { const next = agyAlerts; agyAlerts = []; return next; }, failing: () => true };
+  const sent: PushMessage[][] = [];
+  const notifier = new Notifier({ list: async () => [] }, store, async batch => {
+    sent.push(batch);
+    return batch.map(message => message.collapseId === "sprites-hold" ? { status: "ok" as const, id: "x" } : { status: "error" as const, message: "network" });
+  }, { events: ["sprites-hold"], detail: "minimal", intervalMs: 2000 }, undefined, undefined, undefined, undefined, undefined, undefined,
+  new SpriteAlertFeed(gate, agy));
+  const clock = notifier as unknown as { monotonic: () => number };
+  clock.monotonic = () => 1_000_000;
+  await notifier.tick();
+  assert.deepEqual(sent.map(batch => batch.map(message => message.collapseId)), [["sprites-hold", "sprites-agy"]]);
+  clock.monotonic = () => 1_061_000;
+  await notifier.tick();
+  assert.deepEqual(sent.map(batch => batch.map(message => message.collapseId)), [["sprites-hold", "sprites-agy"], ["sprites-agy"]]);
+});
+
+test("the sweep finishes pagination, deletes only generated names it owns, and settles records under an earlier prefix", async t => {
   const { config, clock, now, reopen } = fixture(t);
   const other = reopen("other-");
   const outside = other.begin(owner).name;
   other.retire(outside, iso(initial));
+  const foreignCreating = other.begin(owner).name;
   const ledger = reopen();
   const live = ledger.begin(owner).name;
   ledger.markLive(live);
   const creating = ledger.begin(owner).name;
   const missing = ledger.begin(owner).name;
+  const resuming = ledger.begin(owner).name;
   const deleted = ledger.begin(owner).name;
   ledger.markDeleted(deleted);
   const due = ledger.begin(owner).name;
@@ -328,13 +376,23 @@ test("the sweep finishes pagination before reconciling ownership and retries fai
   for (const name of [fails, due, alreadyGone]) ledger.retire(name, iso(clock.at));
   ledger.retire(later, iso(clock.at + 60_000));
   const recent = ledger.begin(owner).name;
-  const remote = new Map([outside, live, deleted, due, fails, later, "test-orphan", "test-young", "other-old", creating]
-    .map(name => [name, sprite(name, name === "test-young" ? clock.at : initial)]));
+  const orphan = `test-m-${"a".repeat(32)}`, young = `test-c-${"b".repeat(32)}`, overlapping = `test-west-m-${"c".repeat(32)}`;
+  const remote = new Map([outside, live, deleted, due, fails, later, orphan, young, "test-manual", overlapping, `test-x-${"d".repeat(32)}`, "other-old", creating]
+    .map(name => [name, sprite(name, name === young ? clock.at : initial)]));
   const deletes: string[] = [];
+  const lookups: string[] = [];
   let secondPage = false;
   let complete = false;
   const cursor = "next+/=";
   const api = await serve(t, (req, res, url) => {
+    if (req.method === "GET" && url.pathname.startsWith("/v1/sprites/")) {
+      const name = url.pathname.slice("/v1/sprites/".length);
+      lookups.push(name);
+      const found = remote.get(name);
+      if (found) res.end(JSON.stringify(found));
+      else res.writeHead(404).end();
+      return;
+    }
     if (req.method === "GET") {
       assert.equal(url.pathname, "/v1/sprites");
       assert.equal(url.searchParams.get("prefix"), "test-");
@@ -357,20 +415,22 @@ test("the sweep finishes pagination before reconciling ownership and retries fai
     if (name === fails && deletes.filter(n => n === fails).length === 1) res.writeHead(500).end();
     else res.writeHead(remote.delete(name) ? 204 : 404).end();
   });
-  const sweep = new SpriteSweep(config, ledger, api, now);
+  const sweep = new SpriteSweep(config, ledger, api, now, name => name === resuming);
   await assert.rejects(sweep.sweep(), /503/);
   assert.equal(reopen().get(missing)?.state, "creating");
   assert.deepEqual(deletes, []);
   complete = true;
   await sweep.sweep();
-  assert.deepEqual(deletes.sort(), [fails, due, alreadyGone, deleted, "test-orphan"].sort());
-  assert.deepEqual([...remote.keys()].sort(), [outside, live, fails, later, creating, "other-old", "test-young"].sort());
+  assert.deepEqual(deletes.sort(), [fails, due, alreadyGone, deleted, orphan, outside].sort());
+  assert.deepEqual(lookups, [foreignCreating]);
+  assert.deepEqual([...remote.keys()].sort(),
+    [live, fails, later, creating, "other-old", young, "test-manual", overlapping, `test-x-${"d".repeat(32)}`].sort());
   const saved = reopen();
-  assert.deepEqual([due, alreadyGone, missing, deleted].map(name => saved.get(name)?.state), Array(4).fill("deleted"));
-  assert.deepEqual([fails, later, outside].map(name => saved.get(name)?.state), Array(3).fill("retiring"));
+  assert.deepEqual([due, alreadyGone, missing, deleted, outside, foreignCreating].map(name => saved.get(name)?.state), Array(6).fill("deleted"));
+  assert.deepEqual([fails, later].map(name => saved.get(name)?.state), Array(2).fill("retiring"));
   assert.equal(saved.get(live)?.state, "live");
-  assert.equal(saved.get(recent)?.state, "creating");
-  assert.equal(saved.get(creating)?.state, "creating");
+  assert.deepEqual([recent, creating, resuming].map(name => saved.get(name)?.state), Array(3).fill("creating"));
+  assert.throws(() => saved.markLive(missing), /no longer pending/);
   const before = deletes.length;
   await sweep.sweep();
   assert.deepEqual(deletes.slice(before), [fails]);

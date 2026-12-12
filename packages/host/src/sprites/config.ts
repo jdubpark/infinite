@@ -27,6 +27,9 @@ export const spritesConfigSchema = z.object({
 }).strict().refine(
   config => config.agyTokenCommand === undefined || (config.connectors.agyCloudCode !== undefined && config.connectors.agyUserInfo !== undefined),
   { message: "sprites.agyTokenCommand needs both sprites.connectors.agyCloudCode and sprites.connectors.agyUserInfo", path: ["agyTokenCommand"] },
-);
+).refine(config => {
+  const ids = Object.values(config.connectors).filter(id => id !== undefined);
+  return new Set(ids).size === ids.length;
+}, { message: "sprites.connectors must name a different connector for each provider", path: ["connectors"] });
 
 export type SpritesConfig = z.infer<typeof spritesConfigSchema>;

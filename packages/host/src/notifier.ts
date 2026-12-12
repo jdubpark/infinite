@@ -150,7 +150,8 @@ export class Notifier {
       console.warn(`push: sender failed (${(error as Error).name})`);
       return;
     }
-    if (tickets.slice(0, spriteDue.length * devices.length).some(ticket => ticket?.status === "ok")) this.spritePending = [];
+    const spriteDelivered = spriteDue.filter((_alert, index) => tickets.slice(index * devices.length, (index + 1) * devices.length).some(ticket => ticket?.status === "ok"));
+    if (spriteDelivered.length) this.spritePending = this.spritePending.filter(alert => !spriteDelivered.includes(alert));
     mainCheckDue.forEach((item, index) => {
       const reached = devices.some((_device, device) => tickets[mainFirst + index * devices.length + device]?.status === "ok");
       if (reached) this.mainCheck?.accepted(item.projectId, item.notice, item.outcome);

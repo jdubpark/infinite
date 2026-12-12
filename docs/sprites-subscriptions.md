@@ -40,10 +40,10 @@ Both connectors need a current Google access token, which expires after about an
 
 `deploy/ubuntu/agy-access-token.sh` is installed as `/usr/local/libexec/infinite/agy-access-token`. The host runs it as the agent account with `sudo -n -H -u infinite-agent -- /usr/local/libexec/infinite/agy-access-token`. The helper takes no arguments and does the following:
 
-1. It creates a private temporary home (mode `0700`) under the agent's temporary directory.
+1. It creates a private temporary home (mode `0700`) in `/dev/shm`, which is memory and empty after a reboot. If `/dev/shm` is not writable, it uses the agent's temporary directory. Before that, it removes any `agy-token.*` home of its own account older than two minutes, which only a killed helper leaves behind.
 2. It copies the agent's agy login there with the access token's expiry set in the past. agy 1.5 writes the login as `antigravity-oauth-token-unified`, and a fresh home reads `antigravity-oauth-token`, so the helper writes the newest login under both names.
 3. It runs `agy login --status` with that home. agy sees an expired token, refreshes it through its own OAuth client, and saves the new token in the copy.
-4. It prints one JSON line, `{"access_token":"...","expiry":"<RFC 3339>"}`, and removes the temporary home on every exit path.
+4. It prints one JSON line, `{"access_token":"...","expiry":"<RFC 3339>"}`, and removes the temporary home on every exit path it controls. A helper killed with `SIGKILL` leaves its copy until the next run, about 40 minutes later, or until a reboot.
 
 The helper never writes the agent's real login file and never prints the refresh token. It discards agy's output. It exits 0 on success. It exits 3 when no login is saved or agy reports that it is signed out, which includes a refused refresh. It exits 4 on any other failure, including a missing fresh token after agy exits 0.
 

@@ -34,10 +34,10 @@ export class SpritesService {
     this.agy?.start();
   }
 
-  close() {
+  async close(): Promise<void> {
     this.gate.close();
     this.sweep.close();
-    this.agy?.close();
+    await this.agy?.close();
   }
 
   status() {

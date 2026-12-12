@@ -10,7 +10,12 @@ fi
 export PATH=/usr/local/bin:/usr/bin:/bin
 unset DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME
 agy=${INFINITE_AGY_BIN:-/opt/infinite-agents/v1/bin/agy}
-work=$(mktemp -d "${TMPDIR:-/srv/infinite-data/tmp/agent}/agy-token.XXXXXXXX") || exit 4
+base=${TMPDIR:-}
+if [ -z "$base" ]; then
+  if [ -d /dev/shm ] && [ -w /dev/shm ]; then base=/dev/shm; else base=/srv/infinite-data/tmp/agent; fi
+fi
+find "$base" -maxdepth 1 -name 'agy-token.*' -type d -user "$(id -u)" -mmin +2 -exec rm -rf {} + 2>/dev/null || true
+work=$(mktemp -d "$base/agy-token.XXXXXXXX") || exit 4
 trap 'rm -rf "$work"' EXIT
 trap 'exit 4' HUP INT TERM
 mkdir -p "$work/.gemini/antigravity-cli" || exit 4

@@ -1,5 +1,5 @@
 import type { SpritesConfig } from "./config.js";
-import type { SpriteLedger } from "./ledger.js";
+import { isGeneratedSpriteName, type SpriteLedger } from "./ledger.js";
 import type { SpritesApi } from "./types.js";
 
 export class SpriteSweep {
@@ -12,6 +12,7 @@ export class SpriteSweep {
     private readonly ledger: SpriteLedger,
     private readonly api: SpritesApi,
     private readonly now: () => number = Date.now,
+    private readonly inFlight: (name: string) => boolean = () => false,
   ) {}
 
   start() {
@@ -39,15 +40,16 @@ export class SpriteSweep {
       const present = new Set(sprites.map(sprite => sprite.name));
       const remove = new Set<string>();
       for (const record of this.ledger.records()) {
-        if (!record.name.startsWith(namePrefix)) continue;
         if (record.state === "retiring" && record.retireAfter && Date.parse(record.retireAfter) <= now) {
           remove.add(record.name);
-        } else if (record.state === "creating" && Date.parse(record.createdAt) < cutoff && !present.has(record.name)) {
-          this.ledger.markDeleted(record.name);
+        } else if (record.state === "creating" && Date.parse(record.createdAt) < cutoff && !this.inFlight(record.name)) {
+          const exists = record.name.startsWith(namePrefix) ? present.has(record.name) : await this.api.getSprite(record.name) !== undefined;
+          if (this.closed) return;
+          if (!exists && !this.inFlight(record.name) && this.ledger.get(record.name)?.state === "creating") this.ledger.markDeleted(record.name);
         }
       }
       for (const { name, createdAt } of sprites) {
-        if (!name.startsWith(namePrefix) || !createdAt || !(Date.parse(createdAt) < cutoff)) continue;
+        if (!isGeneratedSpriteName(namePrefix, name) || !createdAt || !(Date.parse(createdAt) < cutoff)) continue;
         const record = this.ledger.get(name);
         if (!record || record.state === "deleted") remove.add(name);
       }

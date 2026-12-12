@@ -11,6 +11,11 @@ const MAX_FILE_BYTES = 4 * Math.ceil(MAX_PAYLOAD_BYTES / 3) + 1024;
 const DELETED_RETENTION_MS = 40 * 24 * 60 * 60 * 1000;
 const TRANSITION_BYTES = 64;
 const kindShort = { "team-member": "m", check: "c", golden: "g" } satisfies Record<SpriteOwner["kind"], string>;
+const generatedSuffix = /^[mcg]-[0-9a-f]{32}$/;
+
+export function isGeneratedSpriteName(prefix: string, name: string): boolean {
+  return name.startsWith(prefix) && generatedSuffix.test(name.slice(prefix.length));
+}
 
 const ownerSchema: z.ZodType<SpriteOwner> = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("team-member"), runId: z.string(), memberId: z.string() }),
@@ -63,7 +68,11 @@ export class SpriteLedger {
   markLive(name: string): void {
     const record = this.entries.get(name);
     const now = this.now();
-    this.commit(now, record?.state === "creating" ? { ...record, state: "live", updatedAt: new Date(now).toISOString() } : undefined);
+    if (record?.state !== "creating" && record?.state !== "live") {
+      this.commit(now);
+      throw new Error("The Sprite reservation is no longer pending");
+    }
+    this.commit(now, record.state === "creating" ? { ...record, state: "live", updatedAt: new Date(now).toISOString() } : undefined);
   }
 
   retire(name: string, retireAfter: string): void {

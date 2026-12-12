@@ -1,6 +1,6 @@
 import type { SpritesConfig } from "./config.js";
 import type { SpriteLedger } from "./ledger.js";
-import type { SpriteAdmission, SpriteGate, SpriteHoldAlert, SpriteOwner, SpritesApi } from "./types.js";
+import type { SpriteAdmission, SpriteGate, SpriteHoldAlert, SpriteOwner, SpriteRecord, SpritesApi } from "./types.js";
 
 const refreshMs = 10 * 60_000;
 const staleMs = 30 * 60_000;
@@ -48,7 +48,10 @@ export class SpriteBudget implements SpriteGate {
           + bucket.hotStorageByteSec * rates.hotStoragePerGibHour
           + bucket.storageByteSec * rates.coldStoragePerGibHour) / gibHour, 0);
       if (this.measured && this.measured.at > at) return;
-      this.measured = { at, usd, partial: report.partial };
+      if (!(report.partial && report.buckets.length === 0)) {
+        const earlier = this.measured && this.measured.at >= monthStart(at) ? this.measured.usd : 0;
+        this.measured = { at, usd: Math.max(earlier, usd), partial: report.partial };
+      }
     } catch {}
     this.status();
   }
@@ -82,6 +85,11 @@ export class SpriteBudget implements SpriteGate {
   admit(_owner: SpriteOwner): SpriteAdmission {
     const { hold } = this.status();
     return hold ? { admitted: false, cause: hold.cause, detail: hold.detail } : { admitted: true };
+  }
+
+  reserve(owner: SpriteOwner): { admitted: true; record: SpriteRecord } | Extract<SpriteAdmission, { admitted: false }> {
+    const admission = this.admit(owner);
+    return admission.admitted ? { admitted: true, record: this.ledger.begin(owner) } : admission;
   }
 
   alerts(): SpriteHoldAlert[] {

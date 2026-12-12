@@ -66,8 +66,12 @@ function simulate(t: TestContext, seed: number, mutant?: Invariant): void {
     const retireAfter = new Date(now + DAY).toISOString();
     switch (operation) {
       case "live":
-        ledger.markLive(name);
-        if (old?.state === "creating") expected.set(name, { ...old, state: "live", updatedAt: at() });
+        if (old?.state === "creating" || old?.state === "live") {
+          ledger.markLive(name);
+          if (old.state === "creating") expected.set(name, { ...old, state: "live", updatedAt: at() });
+        } else {
+          assert.throws(() => ledger.markLive(name), /no longer pending/, context("durable-lifecycle"));
+        }
         break;
       case "retire":
         ledger.retire(name, retireAfter);

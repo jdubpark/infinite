@@ -198,6 +198,10 @@ test("the gate counts outstanding owners, charges organization totals, and fails
   const { hold, ...status } = gate.status();
   assert.equal(hold?.cause, "budget");
   assert.deepEqual(status, { liveCount: 0, maxSprites: 1, monthToDateUsd: 12, monthlyBudgetUsd: 12, partial: true, lastRefresh: iso(initial) });
+  const crowding = ledger.begin(owner);
+  held("count");
+  ledger.markDeleted(crowding.name);
+  held("budget");
   mode = "wrong-period";
   await gate.refresh();
   assert.equal(gate.status().hold?.cause, "budget");

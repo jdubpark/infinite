@@ -70,6 +70,7 @@ export class SpriteBudget implements SpriteGate {
         : cause === "budget" ? "The organization reached its monthly Sprite budget."
         : "The host has no recent Sprite usage figures.";
       this.hold = { cause, detail, since: new Date(now).toISOString() };
+      this.announced = false;
     }
     return {
       liveCount, maxSprites, monthToDateUsd: current?.usd ?? null, monthlyBudgetUsd,

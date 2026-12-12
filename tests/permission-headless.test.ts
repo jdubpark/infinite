@@ -1,26 +1,22 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
+import { mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import { Manager } from "../packages/host/src/manager.js";
 import { workerCall } from "../packages/host/src/ipc.js";
 import { headlessChannelArgs } from "../packages/host/src/launch.js";
-import { InteractivePermissionDelivery } from "../packages/host/src/permission-delivery.js";
-import { CLASS_CHECK_MS, DECIDE_MS, HeadlessPermissionChannel, channelCall, channelToken, deferredCallOpen, deliveryKey, type ChannelReply, type ChannelRequest } from "../packages/host/src/permission-headless.js";
-import { claudeTurnSignals, DEFERRAL_RETENTION_MS, HeadlessChannelWorker, OPEN_CALL_KEYS, OWNER_DENIED, PENDING_NOTICE, type ChannelWorkerHost } from "../packages/host/src/permission-headless-worker.js";
+import { HeadlessPermissionChannel, channelToken, deferredCallOpen, deliveryKey, type ChannelReply } from "../packages/host/src/permission-headless.js";
+import { claudeTurnSignals, DEFERRAL_RETENTION_MS, OPEN_CALL_KEYS, OWNER_DENIED, PENDING_NOTICE } from "../packages/host/src/permission-headless-worker.js";
 import { ask, hookOutput, type ChannelPost } from "../packages/host/src/permission-hook.js";
 import { requesterNotice } from "../packages/host/src/permission-policy.js";
 import { assignment } from "../packages/host/src/team-kernel.js";
-import { permissionAuthorityHash } from "../packages/host/src/team-permissions.js";
 import { Journal, writeSealed } from "../packages/host/src/vault.js";
 import type { PermissionPipeline, PermissionRequest } from "../packages/host/src/permission-agent-types.js";
 import type { Event, Session } from "../packages/host/src/types.js";
 import { waitFor } from "./helpers.js";
 import { fakePipeline, live, rig } from "./headless-rig.js";
-import { schedulerFixture } from "./fixtures/team-scheduler.js";
+import { workerRig, decides, raise, hostRig, bash } from "./headless-channel-rig.js";
 
 test("a class call waits for the owner, and the owner's allow runs that one call once in the same session", { timeout: 90_000 }, async () => {
   const r = await rig();
@@ -172,45 +168,6 @@ test("a session the pipeline does not serve launches exactly as before", { timeo
   } finally { await r.stop(); }
 });
 
-function workerRig(replies: Array<ChannelReply | Error | Promise<ChannelReply>>, overrides: Partial<ChannelWorkerHost> = {}) {
-  const records: Array<Record<string, unknown>> = [];
-  const requests: unknown[] = [];
-  const prompts: number[] = [];
-  const closed: Array<[number, string]> = [];
-  let now = Date.parse("2026-11-14T10:00:00.000Z");
-  let ended = 0, resumed = 0, resumeFails = false;
-  let resumeReply: ChannelReply | Error | Promise<ChannelReply> = { result: "ok" };
-  const host: ChannelWorkerHost = {
-    sessionId: randomUUID(), token: "0".repeat(64), socket: "/nonexistent",
-    record: data => { records.push(data); return records.length; },
-    openPrompt: () => { prompts.push(100 + prompts.length); return prompts.at(-1)!; },
-    closePrompt: (id, label) => { closed.push([id, label]); },
-    publish: () => {},
-    resume: () => { resumed++; if (resumeFails) throw new Error("spawn failed"); },
-    end: () => { ended++; },
-    refusal: code => Object.assign(new Error(code), { code }),
-    call: async (_socket, request) => {
-      requests.push(request);
-      if (request.op === "delivery") return { result: "recorded" };
-      const reply = request.op === "resume" ? resumeReply : replies.shift() ?? { result: "none" };
-      if (reply instanceof Error) throw reply;
-      return reply;
-    },
-    now: () => now,
-    ...overrides,
-  };
-  const channel = new HeadlessChannelWorker(host);
-  const check = (body: unknown, run = String(channel.run)) => channel.check(body, run);
-  const request = (body: unknown, run = String(channel.run)) => channel.request(body, run);
-  const pre = (command: string, id: string, extra: Record<string, unknown> = {}, run = String(channel.run)) =>
-    check({ hook_event_name: "PreToolUse", session_id: "native-1", tool_name: "Bash", tool_input: { command }, tool_use_id: id, ...extra }, run);
-  return {
-    channel, records, requests, prompts, closed, check, request, pre,
-    get ended() { return ended; }, get resumed() { return resumed; },
-    failResume() { resumeFails = true; }, advance(ms: number) { now += ms; },
-    answerResume(reply: ChannelReply | Error | Promise<ChannelReply>) { resumeReply = reply; },
-  };
-}
 const owner: ChannelReply = { result: "owner", interruptClass: "production-or-staging", rule: "production-deploy", sessionRoot: "/workspace", decisionId: randomUUID(), deliveryKey: "d".repeat(64) };
 
 const claudeModeHooks = (name: string) => readFileSync(new URL(`./fixtures/claude-code-mode/${name}`, import.meta.url), "utf8")
@@ -377,10 +334,6 @@ test("a PermissionRequest carries the call id of its PreToolUse and only host te
   assert.match(decide.requestId, /:toolu_7$/);
 });
 
-const decides = (w: ReturnType<typeof workerRig>) =>
-  w.requests.filter(request => (request as { op?: string }).op === "decide") as Array<{ requestId: string; call: { toolUseId?: string } }>;
-const raise = (w: ReturnType<typeof workerRig>, command: string, extra: Record<string, unknown> = {}, run?: string) =>
-  w.request({ hook_event_name: "PermissionRequest", tool_name: "Bash", tool_input: { command }, ...extra }, run);
 const ownOrNone = (id: string | undefined, own: string) => assert.ok(id === undefined || id === own, `the request took ${id}, and its call is ${own}`);
 async function resumeAfterDeferral(w: ReturnType<typeof workerRig>) {
   assert.equal((await w.pre("deploy production", "toolu_owner")).decision, "defer");
@@ -657,163 +610,6 @@ test("a run that passed its bound leaves the next run's call ids intact after a 
   assert.deepEqual(decides(w).map(decide => decide.call.toolUseId), ["toolu_b"]);
 });
 
-function hostRig(pipeline: PermissionPipeline, headless: Session["headless"] = { channel: true },
-  extra: { team?: Session["team"]; teamLive?: (session: Session) => boolean } = {}) {
-  const root = realpathSync(mkdtempSync("/tmp/inf-headless-host-"));
-  const key = randomBytes(32);
-  const session = { id: randomUUID(), projectId: "rehearsal", provider: "claude", cwd: root, title: "T", initialPrompt: "do it", headless, ...(extra.team ? { team: extra.team } : {}) } as Session;
-  const channel = new HeadlessPermissionChannel({
-    key, runDir: root, services: { pipeline },
-    sessions: { meta: () => ({ session }), list: async () => [{ id: session.id, status: "running", headless }] },
-    ...(extra.teamLive ? { teamLive: extra.teamLive } : {}),
-    ...(extra.team ? { teamTask: () => ({ title: "Team task", text: "Run objective" }) } : {}),
-  });
-  const ask = (request: Record<string, unknown>) => channel.handle({ v: 1, sessionId: session.id, token: channelToken(key, session.id), ...request });
-  return { channel, session, key, ask, done: () => rmSync(root, { recursive: true, force: true }) };
-}
-const bash = (command: string, toolUseId = "toolu_1") => ({ toolName: "Bash", toolInput: { command }, toolUseId });
-
-test("a decision requested while the channel is down reaches the restarted host once", async () => {
-  const fake = fakePipeline(), h = hostRig(fake.pipeline);
-  const attempts: ChannelRequest[] = [];
-  const w = workerRig([], {
-    sessionId: h.session.id, token: channelToken(h.key, h.session.id), socket: h.channel.primarySocketPath(), now: Date.now,
-    call: (socket, request, ms) => { attempts.push(request); return channelCall(socket, request, ms); },
-  });
-  try {
-    await h.channel.listen();
-    h.channel.close();
-    const answer = raise(w, "make safe-build", { tool_use_id: "toolu_restart" });
-    await delay(250);
-    await h.channel.listen();
-    assert.deepEqual(await answer, { decision: "allow" });
-    assert.ok(attempts.length > 1);
-    assert.ok(attempts.every(request => request === attempts[0]));
-    assert.deepEqual(fake.decided.map(request => request.id), [`headless:${h.session.id}:toolu_restart`]);
-  } finally { h.channel.close(); h.done(); }
-});
-
-test("a refused connection consumes at most four seconds of the decision deadline and tries once more at the end", async () => {
-  let elapsed = 0;
-  const attempts: Array<{ at: number; timeout: number }> = [];
-  const w = workerRig([], {
-    now: () => elapsed, sleep: async ms => { elapsed += ms; },
-    call: async (_socket, _request, timeout) => {
-      attempts.push({ at: elapsed, timeout });
-      elapsed += 10;
-      throw Object.assign(new Error("refused"), { code: "ECONNREFUSED", syscall: "connect" });
-    },
-  });
-  assert.deepEqual(await raise(w, "make safe-build"), { decision: "deny", reason: requesterNotice("unavailable") });
-  assert.equal(attempts.at(-1)!.at, 4_000);
-  assert.equal(elapsed, 4_010);
-  assert.ok(attempts.length > 2);
-  for (const { at, timeout } of attempts) {
-    assert.ok(at <= 4_000);
-    assert.equal(timeout, DECIDE_MS - at);
-  }
-});
-
-test("a reset after the server read the request, or a missing socket error without a connect syscall, is never retried", async () => {
-  for (const failure of [
-    Object.assign(new Error("reset"), { code: "ECONNRESET", syscall: "read" }),
-    Object.assign(new Error("missing"), { code: "ENOENT" }),
-  ]) {
-    const w = workerRig([failure], { sleep: async () => {} });
-    assert.deepEqual(await raise(w, "make safe-build"), { decision: "deny", reason: requesterNotice("unavailable") });
-    assert.equal(decides(w).length, 1);
-  }
-});
-
-test("a class reply after the original deadline cannot succeed on the final attempt", async () => {
-  let elapsed = 0;
-  const attempts: Array<{ at: number; timeout: number }> = [];
-  const w = workerRig([], {
-    now: () => elapsed, sleep: async ms => { elapsed += ms; },
-    call: async (_socket, _request, timeout) => {
-      attempts.push({ at: elapsed, timeout });
-      if (attempts.length === 1) {
-        elapsed += 6_500;
-        throw Object.assign(new Error("missing"), { code: "ENOENT", syscall: "connect" });
-      }
-      elapsed = CLASS_CHECK_MS + 1;
-      return { result: "none" };
-    },
-  });
-  assert.deepEqual(await w.pre("make safe-build", "toolu_1"), { decision: "deny", reason: requesterNotice("unavailable") });
-  assert.equal(attempts.length, 2);
-  assert.ok(attempts[1]!.at > 6_500);
-  assert.equal(attempts[1]!.timeout, CLASS_CHECK_MS - attempts[1]!.at);
-});
-
-test("a provider exit during backoff cancels the pending decision", async () => {
-  const missing = Object.assign(new Error("missing"), { code: "ENOENT", syscall: "connect" });
-  const w = workerRig([missing], { sleep: async () => { w.channel.exited(0); } });
-  assert.deepEqual(await raise(w, "make safe-build"), { decision: "deny", reason: requesterNotice("unavailable") });
-  assert.equal(decides(w).length, 1);
-});
-
-test("the worker never repeats a decision when the server reads the request and closes without a valid reply", async () => {
-  const h = hostRig(fakePipeline().pipeline), socket = h.channel.primarySocketPath();
-  let received = 0, reply = "";
-  const server = createServer(peer => peer.once("data", () => { received++; peer.end(reply); }));
-  try {
-    await new Promise<void>((resolve, reject) => server.once("error", reject).listen(socket, resolve));
-    const w = workerRig([], { socket, call: channelCall, now: Date.now });
-    assert.deepEqual(await raise(w, "make safe-build"), { decision: "deny", reason: requesterNotice("unavailable") });
-    assert.equal(received, 1);
-    reply = "invalid\n";
-    assert.deepEqual(await raise(w, "make safe-build"), { decision: "deny", reason: requesterNotice("unavailable") });
-    assert.equal(received, 2);
-  } finally { server.close(); h.done(); }
-});
-
-test("the first headless decision after team restore serves only runs clear of coordinator reviews", async () => {
-  const f = schedulerFixture();
-  const member = f.run.members[0]!;
-  const session: Session = {
-    id: member.sessionId, team: assignment(member), projectId: f.run.projectId, provider: "claude", cwd: member.cwd,
-    title: member.title, createdAt: f.run.createdAt, status: "running", contextVersion: 0, context: "", initialPrompt: member.prompt, headless: { channel: true },
-  };
-  const { pipeline, decided } = fakePipeline();
-  const services = { pipeline, delivery: new InteractivePermissionDelivery({ pipeline: () => pipeline, ledger: new Map() }) };
-  try {
-    f.writeTeam();
-    const before = f.openTeam();
-    before.usePermissionAgent(services);
-    await before.permissionAuthorityChanged();
-    assert.equal(before.permissionAgentLive(session), true);
-    await before.close();
-    for (const status of [undefined, "pending", "reviewing", "approved", "answering"] as const) {
-      if (status) {
-        f.run.permissions = { mode: "coordinator", scope: "Run checks", maxDecisions: 2 };
-        f.run.permissionDecisions = [{
-          id: randomUUID(), revision: member.revision, targetMemberId: member.memberId, targetSessionId: session.id, targetCwd: session.cwd,
-          policyHash: "a".repeat(64), authorityHash: permissionAuthorityHash(f.run.permissions, []), promptId: 1, promptHash: "b".repeat(64),
-          evidenceHash: "c".repeat(64), option: 0, expiresAt: new Date(Date.now() + 60_000).toISOString(), answerRequestId: randomUUID(), status,
-          prompt: { id: 1, kind: "permission", source: "screen", title: "Run checks?", acceptsText: false, options: [{ index: 0, label: "Yes", role: "accept" }] },
-        }];
-        f.writeTeam();
-      }
-      const teams = f.openTeam();
-      teams.usePermissionAgent(services);
-      const channel = new HeadlessPermissionChannel({
-        key: f.key, runDir: f.config.stateDir, services, sessions: { meta: () => ({ session }), list: async () => [] },
-        teamLive: s => teams.permissionAgentLive(s), teamTask: s => teams.permissionAgentTask(s),
-      });
-      try {
-        await channel.listen();
-        const reply = await channelCall(channel.primarySocketPath(), {
-          v: 1, op: "decide", sessionId: session.id, token: channelToken(f.key, session.id),
-          call: bash("make safe-build"), requestId: `headless:${session.id}:toolu_1`,
-        }, CLASS_CHECK_MS);
-        assert.equal(reply.result, status ? "not-served" : "allow", status);
-        assert.equal(decided.length, 1);
-        assert.equal(teams.get(f.run.id).permissionDecisions?.[0]?.status, status === "answering" ? "uncertain" : status);
-      } finally { channel.close(); await teams.close(); }
-    }
-  } finally { f.close(); }
-});
 
 test("the channel answers only the session its key was made for", async () => {
   const fake = fakePipeline();

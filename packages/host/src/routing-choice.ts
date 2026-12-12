@@ -11,7 +11,7 @@ import type { Provider } from "./types.js";
 export const TIER_COSTS = { light: 0.40, strong: 2.20 } as const;
 export const RESCUE_USD = 1.50;
 
-export type Screened = { profile: TeamModelProfile; identity: string; removed?: RuleRemoval };
+export type Screened = { profile: TeamModelProfile; identity: string; removed?: RuleRemoval; headroom?: ProviderHeadroom };
 export type Scored = {
   profile: TeamModelProfile;
   identity: string;
@@ -107,7 +107,8 @@ export function choose(screened: readonly Screened[], scored: ReadonlyMap<string
     const hasObserved = typeof found.listUsd === "number" && Number.isFinite(found.listUsd) && found.listUsd >= 0;
     const costUsd = hasObserved ? found.listUsd! : found.costUsd;
     const costBasis: CostBasis | undefined = hasObserved ? "observed" : found.costBasis;
-    const pressure = found.headroom?.pressure ?? 0;
+    const headroom = item.headroom ?? found.headroom;
+    const pressure = headroom?.pressure ?? 0;
     const thetaMean = betaMean(found.posterior.theta);
     const thetaSd = betaSd(found.posterior.theta);
     const phiMean = betaMean(found.posterior.phi);
@@ -116,10 +117,10 @@ export function choose(screened: readonly Screened[], scored: ReadonlyMap<string
     record.posterior = found.posterior;
     record.costUsd = costUsd;
     if (costBasis !== undefined) record.costBasis = costBasis;
-    if (found.headroom !== undefined) {
-      record.headroom = found.headroom.headroom;
-      record.headroomBasis = found.headroom.basis;
-      record.pressure = found.headroom.pressure;
+    if (headroom !== undefined) {
+      record.headroom = headroom.headroom;
+      record.headroomBasis = headroom.basis;
+      record.pressure = headroom.pressure;
     }
     record.thetaMean = thetaMean;
     record.thetaSd = thetaSd;

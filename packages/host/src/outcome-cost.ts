@@ -4,7 +4,7 @@ import { EvidenceError, type EvidenceDb, type EvidenceTx } from "./evidence/type
 import { isMetered, type SessionCost } from "./outcome-cells.js";
 import { OUTCOMES_MODULE, readOutcome, writeOutcome, type OutcomeRow } from "./outcome-store.js";
 import type { UsageCoverage } from "./transcript-usage.js";
-import { listPriceUsage, priceUsage, sumUsage } from "./usage.js";
+import { listPriceUsage, priceUsage, resolveBillingAccount, sumUsage, type Pricing, type UsageRecord } from "./usage.js";
 import type { SessionUsage, UnmeasuredUsage } from "./usage-service.js";
 import { readRecords, usageModule, type LedgerCoverageReason } from "./usage-store.js";
 
@@ -23,12 +23,18 @@ export type CostSyncResult = {
   done: boolean;
 };
 
+export type OutcomeBillingConfig = {
+  usageAccounts?: UsageConfig["accounts"];
+  providerSubscriptionIds?: ReadonlySet<string>;
+};
+
 type UsageSessionMeta = {
   session_id: string;
   created_at: string;
   coverage: UsageCoverage;
   coverage_reason: LedgerCoverageReason | null;
   exited: number;
+  account_id?: string | null;
 };
 
 export function sessionCostOf(found: SessionUsage | UnmeasuredUsage): SessionCost | undefined {
@@ -48,24 +54,65 @@ export function sessionCostOf(found: SessionUsage | UnmeasuredUsage): SessionCos
   };
 }
 
+function hasAccountIdColumn(db: EvidenceDb): boolean {
+  const row = db.get<{ sql: string }>("SELECT sql FROM sqlite_master WHERE type='table' AND name='usage_sessions'");
+  return row !== undefined && /\baccount_id\b/.test(row.sql);
+}
+
 function usageSessionsFor(db: EvidenceDb, row: Pick<OutcomeRow, "runId" | "memberId" | "sessionId">): UsageSessionMeta[] {
+  const cols = hasAccountIdColumn(db)
+    ? "session_id, created_at, coverage, coverage_reason, exited, account_id"
+    : "session_id, created_at, coverage, coverage_reason, exited";
   const byMember = db.all<UsageSessionMeta>(
-    "SELECT session_id, created_at, coverage, coverage_reason, exited FROM usage_sessions WHERE run_id=? AND member_id=? ORDER BY created_at, session_id",
+    `SELECT ${cols} FROM usage_sessions WHERE run_id=? AND member_id=? ORDER BY created_at, session_id`,
     row.runId,
     row.memberId,
   );
   if (byMember.length > 0) return byMember;
   if (row.sessionId === null) return [];
   return db.all<UsageSessionMeta>(
-    "SELECT session_id, created_at, coverage, coverage_reason, exited FROM usage_sessions WHERE session_id=?",
+    `SELECT ${cols} FROM usage_sessions WHERE session_id=?`,
     row.sessionId,
   );
+}
+
+function priceMeteredRecord(
+  record: UsageRecord,
+  sessionAccountId: string | null | undefined,
+  prices: UsageConfig["prices"] | undefined,
+  billing: OutcomeBillingConfig | undefined,
+): { cost: number; pricing: Pricing; tokens: UsageRecord["tokens"] } {
+  const explicitAccountId = sessionAccountId ?? record.accountId;
+  if (billing?.providerSubscriptionIds !== undefined) {
+    const resolved = resolveBillingAccount(
+      record.providerId,
+      record.modelId,
+      billing.usageAccounts,
+      billing.providerSubscriptionIds,
+      explicitAccountId,
+    );
+    if (resolved.kind === "subscription") return { cost: 0, pricing: "configured", tokens: record.tokens };
+    return { ...priceUsage(record, prices), tokens: record.tokens };
+  }
+  if (explicitAccountId && explicitAccountId.length > 0) {
+    const configured = billing?.usageAccounts && Object.hasOwn(billing.usageAccounts, explicitAccountId)
+      ? billing.usageAccounts[explicitAccountId]!
+      : undefined;
+    if (!configured || configured.kind === "subscription") {
+      return { cost: 0, pricing: "configured", tokens: record.tokens };
+    }
+    return { ...priceUsage(record, prices), tokens: record.tokens };
+  }
+  const resolved = resolveBillingAccount(record.providerId, record.modelId, billing?.usageAccounts, undefined, undefined);
+  if (resolved.kind === "subscription") return { cost: 0, pricing: "configured", tokens: record.tokens };
+  return { ...priceUsage(record, prices), tokens: record.tokens };
 }
 
 export function computeOutcomeCost(
   db: EvidenceDb,
   row: Pick<OutcomeRow, "runId" | "memberId" | "sessionId" | "provider">,
   prices?: UsageConfig["prices"],
+  billing?: OutcomeBillingConfig,
 ): ObservedOutcomeCost {
   const sessions = usageSessionsFor(db, row);
   if (sessions.length === 0 || sessions.every(session => session.coverage === "none")) return { costCoverage: "none" };
@@ -74,8 +121,9 @@ export function computeOutcomeCost(
   if (records.length === 0) return { costCoverage: "none" };
   const listed = sumUsage(records.map(({ record }) => ({ ...listPriceUsage(record, prices), tokens: record.tokens })));
   const totalTokens = listed.tokens.input + listed.tokens.output + listed.tokens.reasoning + listed.tokens.cacheRead + listed.tokens.cacheWrite;
+  const accountBySession = new Map(sessions.map(session => [session.session_id, session.account_id]));
   const metered = isMetered(row.provider)
-    ? sumUsage(records.map(({ record }) => ({ ...priceUsage(record, prices), tokens: record.tokens })))
+    ? sumUsage(records.map(({ sessionId, record }) => priceMeteredRecord(record, accountBySession.get(sessionId), prices, billing)))
     : undefined;
   const spent = metered !== undefined && metered.pricing.unknown === 0 ? metered.cost : undefined;
   if (listed.pricing.unknown > 0) {
@@ -89,9 +137,9 @@ export function computeOutcomeCost(
   };
 }
 
-export function applyOutcomeCost(tx: EvidenceTx, row: OutcomeRow, prices?: UsageConfig["prices"]): boolean {
+export function applyOutcomeCost(tx: EvidenceTx, row: OutcomeRow, prices?: UsageConfig["prices"], billing?: OutcomeBillingConfig): boolean {
   if (row.source === "legacy") return false;
-  const observed = computeOutcomeCost(tx, row, prices);
+  const observed = computeOutcomeCost(tx, row, prices, billing);
   const same = row.payload.costCoverage === observed.costCoverage
     && row.payload.tokens === observed.tokens
     && row.payload.listUsd === observed.listUsd
@@ -111,6 +159,7 @@ export function refreshOutcomeCostsForSessions(
   tx: EvidenceTx,
   targets: readonly { sessionId: string; runId?: string; memberId?: string; exited?: boolean }[],
   prices?: UsageConfig["prices"],
+  billing?: OutcomeBillingConfig,
 ): number {
   const seen = new Map<string, boolean>();
   for (const target of targets) {
@@ -128,7 +177,7 @@ export function refreshOutcomeCostsForSessions(
       const row = readOutcome(tx, id);
       if (!row || row.source === "legacy") continue;
       if (row.disposition === "open" && !exited) continue;
-      if (applyOutcomeCost(tx, row, prices)) {
+      if (applyOutcomeCost(tx, row, prices, billing)) {
         writeOutcome(tx, row);
         updated++;
       }
@@ -142,7 +191,7 @@ export function refreshOutcomeCostsForSessions(
 export function syncOutcomeCosts(
   store: EvidenceStore,
   prices?: UsageConfig["prices"],
-  options?: { limit?: number; reset?: boolean },
+  options?: { limit?: number; reset?: boolean; billing?: OutcomeBillingConfig },
 ): CostSyncResult {
   const modules = store.status().modules;
   if (modules[OUTCOMES_MODULE] !== "ready" || modules[usageModule.name] !== "ready") {
@@ -165,7 +214,7 @@ export function syncOutcomeCosts(
       try {
         const row = readOutcome(tx, id);
         if (!row || row.source === "legacy") continue;
-        if (applyOutcomeCost(tx, row, prices)) {
+        if (applyOutcomeCost(tx, row, prices, options?.billing)) {
           writeOutcome(tx, row);
           updated++;
         }
@@ -188,7 +237,7 @@ export function syncOutcomeCosts(
 export function outcomeCostSync(
   store: EvidenceStore,
   prices?: UsageConfig["prices"],
-  options?: { limit?: number },
+  options?: { limit?: number; billing?: OutcomeBillingConfig },
 ): () => void {
   let done = false;
   return () => {

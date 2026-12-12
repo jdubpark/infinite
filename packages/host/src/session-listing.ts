@@ -4,6 +4,7 @@ import { applyLifecycle, initialAttention } from "@infinite/attention";
 import { TEAM_ROLE_VALUES } from "./team-role.js";
 import { teamCommandSchema, teamLineupSchema, teamModelProfileSchema, teamProjectSchema } from "./team-types.js";
 import { EXECUTION_IDENTITIES, SESSION_PURPOSES, sessionHeadlessSchema, sessionRuntimeSchema, type Session, type WorkerState } from "./types.js";
+import { ACCOUNT_ID_REGEX } from "./wave-p0-types.js";
 
 export interface StoredSession {
   session: Session;
@@ -176,6 +177,11 @@ function isValidSession(session: Record<string, unknown>, expectedId: string): b
     || (session.contextLinksVersion !== undefined && !isNonNegInt(session.contextLinksVersion))
     || (session.nativeArgs !== undefined && !isStringArray(session.nativeArgs))
     || (session.model !== undefined && !isNonEmptyString(session.model))
+    || (session.accountId !== undefined && (typeof session.accountId !== "string" || !ACCOUNT_ID_REGEX.test(session.accountId)))
+    || (session.providerInstanceId !== undefined && (typeof session.providerInstanceId !== "string" || !ACCOUNT_ID_REGEX.test(session.providerInstanceId)))
+    || (session.continuationId !== undefined && (typeof session.continuationId !== "string" || !ACCOUNT_ID_REGEX.test(session.continuationId)))
+    || (session.quotaPoolId !== undefined && (typeof session.quotaPoolId !== "string" || !ACCOUNT_ID_REGEX.test(session.quotaPoolId)))
+    || (session.accountBindingVersion !== undefined && (typeof session.accountBindingVersion !== "number" || !Number.isSafeInteger(session.accountBindingVersion) || session.accountBindingVersion < 1))
     || (session.runtime !== undefined && !sessionRuntimeSchema.safeParse(session.runtime).success)
     || (session.workspace !== undefined && (!isRecord(session.workspace) || typeof session.workspace.cwd !== "string" || !isStringArray(session.workspace.roots)))
   ) {

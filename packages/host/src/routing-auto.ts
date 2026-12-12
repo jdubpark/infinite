@@ -11,7 +11,10 @@ import type { ProviderLimitEvent } from "./provider-limits.js";
 import { profileIdentity } from "./run-events.js";
 import { choose, expectedCost, RESCUE_USD, screen, TIER_COSTS, tierCost, type Choice, type Screened, type Scored } from "./routing-choice.js";
 import { guardExploration } from "./routing-guards.js";
-import { overlayLimitedHeadrooms, readProviderHeadrooms, type ProviderHeadroomCache } from "./routing-headroom.js";
+import {
+  overlayLimitedHeadrooms, overlayQuotaPoolHeadrooms, poolTargetsFor, quotaSnapshotHeadroom, readProviderHeadrooms, readQuotaPoolHeadrooms,
+  type HeadroomLookupOptions, type ProviderHeadroomCache,
+} from "./routing-headroom.js";
 import { COST_HEADROOM_ALGORITHM_VERSION, EVAL_PRIOR_ALGORITHM_VERSION } from "./routing-policy.js";
 import { CHOSEN_WEIGHT, MAX_AGE_DAYS, observedCost, posterior, type CurrentConfig, type RoutingTarget } from "./routing-posterior.js";
 import { decisionSeed } from "./routing-sample.js";
@@ -24,10 +27,13 @@ import { taskFeatures, type CapabilityTrack, type FeatureMap, type TaskFeatures 
 import type { Basis, CostsBasis, DecisionRow, ExploreGuards, ProviderHeadroom, RoutingKnobs, RoutingPayload } from "./routing-types.js";
 import { profileSupportsTrack, type TeamModelProfile, type TeamRun, type TeamTask } from "./team-types.js";
 import type { Provider } from "./types.js";
+import type { QuotaSnapshot } from "./wave-p0-types.js";
 
 export const DECISION_BUDGET_MS = 250;
 const DAY_MS = 86_400_000;
 export const REQUIRED_MODULES = [OUTCOMES_MODULE, CONFIGURATIONS_MODULE, ROUTING_MODULE] as const;
+
+export type PoolHeadroomsInput = ReadonlyMap<string, ProviderHeadroom> | Readonly<Record<string, ProviderHeadroom>>;
 
 export type RouterStart = {
   run: TeamRun;
@@ -38,12 +44,72 @@ export type RouterStart = {
   codeMode: boolean;
   featureMap: FeatureMap | undefined;
   limited: ReadonlySet<Provider>;
+  limitedScopes?: ReadonlySet<string>;
   limitHistory?: readonly ProviderLimitEvent[];
   prices?: UsageConfig["prices"];
   headrooms?: ReadonlyMap<Provider, ProviderHeadroom>;
+  poolHeadrooms?: PoolHeadroomsInput;
+  quotaSnapshots?: readonly QuotaSnapshot[];
   headroomCache?: ProviderHeadroomCache;
   evalPriorsReady?: boolean;
 };
+
+function toPoolHeadroomMap(input?: PoolHeadroomsInput): ReadonlyMap<string, ProviderHeadroom> | undefined {
+  if (input === undefined) return undefined;
+  return input instanceof Map ? input : new Map(Object.entries(input));
+}
+
+function toSnapshotMap(snapshots?: readonly QuotaSnapshot[]): ReadonlyMap<string, QuotaSnapshot> | undefined {
+  if (!snapshots || snapshots.length === 0) return undefined;
+  return new Map(snapshots.map(snapshot => [snapshot.quotaPoolId, snapshot]));
+}
+
+function activeScopeSet(input: Pick<RouterStart, "limited" | "limitedScopes">): ReadonlySet<string> {
+  const scopes = new Set<string>();
+  for (const item of input.limited) scopes.add(item);
+  if (input.limitedScopes) {
+    for (const item of input.limitedScopes) scopes.add(item);
+  }
+  return scopes;
+}
+
+function isProfileScopeLimited(
+  profile: TeamModelProfile,
+  scopes: ReadonlySet<string>,
+  poolHeadrooms: ReadonlyMap<string, ProviderHeadroom> | undefined,
+  snapshotMap: ReadonlyMap<string, QuotaSnapshot> | undefined,
+  headroomCache: ProviderHeadroomCache | undefined,
+  nowMs: number | undefined,
+): boolean {
+  if (scopes.has(profile.provider)) return true;
+  if (profile.quotaPoolId !== undefined) {
+    if (scopes.has(`${profile.provider}:${profile.quotaPoolId}`)) return true;
+    if (poolHeadrooms?.get(profile.quotaPoolId)?.basis === "limited") return true;
+    if (nowMs !== undefined) {
+      if (quotaSnapshotHeadroom(snapshotMap?.get(profile.quotaPoolId), nowMs)?.basis === "limited") return true;
+      if (headroomCache?.peekPoolHeadroom(profile.quotaPoolId, nowMs)?.basis === "limited") return true;
+    }
+  }
+  if (profile.accountId !== undefined && scopes.has(`${profile.provider}:acct:${profile.accountId}`)) return true;
+  return false;
+}
+
+export function applyPoolLimitScreening(
+  screened: readonly Screened[],
+  input: Pick<RouterStart, "limited" | "limitedScopes" | "poolHeadrooms" | "quotaSnapshots" | "headroomCache">,
+  resolvedPoolHeadrooms?: ReadonlyMap<string, ProviderHeadroom>,
+  nowMs?: number,
+): Screened[] {
+  const poolHeadrooms = resolvedPoolHeadrooms ?? toPoolHeadroomMap(input.poolHeadrooms);
+  const scopes = activeScopeSet(input);
+  const snapshotMap = toSnapshotMap(input.quotaSnapshots);
+  return screened.map(item => {
+    if (item.removed !== undefined) return item;
+    return isProfileScopeLimited(item.profile, scopes, poolHeadrooms, snapshotMap, input.headroomCache, nowMs)
+      ? { ...item, removed: "limited" as const }
+      : item;
+  });
+}
 
 export type AutoFailure = "unavailable" | "budget" | "tooLarge" | "write" | "failed";
 export type AutoDecision = { profile: TeamModelProfile; by: "router" } | { profile: TeamModelProfile; by: "fallback"; reason: AutoFailure };
@@ -65,24 +131,28 @@ export function identityOf(profile: TeamModelProfile): { provider: string; model
 
 export type StartFrame = { features: TaskFeatures; screened: Screened[]; versions: Map<string, { profile: TeamModelProfile; version: string }> };
 
-export function frameOf(input: RouterStart, screened: Screened[]): StartFrame {
+export function frameOf(input: RouterStart, rawScreened: Screened[], nowMs?: number): StartFrame {
   const { task } = input;
+  const screened = applyPoolLimitScreening(rawScreened, input, undefined, nowMs);
   const features = taskFeatures({ role: "implementer", paths: task.paths, kind: task.kind, risk: task.risk, track: task.track }, input.featureMap);
   const versions = new Map<string, { profile: TeamModelProfile; version: string }>();
+  const removedByIdentity = new Map<string, Screened["removed"]>();
   for (const item of screened) {
     if (item.removed !== undefined && item.removed !== "limited") continue;
-    if (versions.has(item.identity)) continue;
+    const prev = removedByIdentity.get(item.identity);
+    if (versions.has(item.identity) && (prev === undefined || item.removed !== undefined)) continue;
     const version = promptVersion("implementer", item.profile.provider, item.profile, input.publishHeads, input.entryTools, input.objectiveDigest, input.codeMode);
     versions.set(item.identity, { profile: item.profile, version });
+    removedByIdentity.set(item.identity, item.removed);
   }
   return { features, screened, versions };
 }
 
-export function startFrame(input: RouterStart): StartFrame {
+export function startFrame(input: RouterStart, nowMs?: number): StartFrame {
   const { run } = input;
   const { routing, lineup } = run;
   if (routing === undefined || lineup === undefined) throw new Error("A routed start needs a routing pin and a lineup.");
-  return frameOf(input, screen(lineup, routing.knobs, input.limited, input.task.track));
+  return frameOf(input, screen(lineup, routing.knobs, input.limited, input.task.track), nowMs);
 }
 
 export type Evaluated = { row: DecisionRow; payload: RoutingPayload };
@@ -118,13 +188,43 @@ export function evaluateImplementer(db: EvidenceDb, input: RouterStart, frame: S
     projectId: run.projectId,
     area: features.area,
   };
-  const since = new Date(Date.parse(now) - MAX_AGE_DAYS * DAY_MS).toISOString();
+  const nowMs = Date.parse(now);
+  const since = new Date(nowMs - MAX_AGE_DAYS * DAY_MS).toISOString();
   const useCostHeadroom = routing.algorithmVersion >= COST_HEADROOM_ALGORITHM_VERSION;
   const providers = [...new Set(frame.screened.map(item => item.profile.provider))];
+  const snapshotMap = toSnapshotMap(input.quotaSnapshots);
+  const activeScopes = activeScopeSet(input);
+  const headroomOpts: HeadroomLookupOptions | undefined = snapshotMap || activeScopes.size > 0
+    ? {
+        ...(snapshotMap ? { quotaSnapshots: snapshotMap } : {}),
+        ...(activeScopes.size > 0 ? { activePoolLimits: activeScopes } : {}),
+      }
+    : undefined;
   const headrooms = !useCostHeadroom ? undefined
-    : input.headrooms ? overlayLimitedHeadrooms(providers, input.headrooms, input.limited)
-    : input.headroomCache ? input.headroomCache.read(db, providers, input.limited, input.limitHistory ?? [], input.prices, now)
-    : readProviderHeadrooms(db, providers, input.limited, input.limitHistory ?? [], input.prices, now);
+    : input.headrooms ? overlayLimitedHeadrooms(providers, input.headrooms, input.limited, headroomOpts ? { ...headroomOpts, now } : { now })
+    : input.headroomCache ? input.headroomCache.read(db, providers, input.limited, input.limitHistory ?? [], input.prices, now, headroomOpts)
+    : readProviderHeadrooms(db, providers, input.limited, input.limitHistory ?? [], input.prices, now, headroomOpts);
+  const poolTargets = useCostHeadroom
+    ? poolTargetsFor(frame.screened.map(item => item.profile), input.quotaSnapshots)
+    : [];
+  const providedPoolHeadrooms = toPoolHeadroomMap(input.poolHeadrooms);
+  const poolHeadrooms = !useCostHeadroom || poolTargets.length === 0 ? providedPoolHeadrooms
+    : providedPoolHeadrooms ? overlayQuotaPoolHeadrooms(poolTargets, providedPoolHeadrooms, input.limited, headroomOpts ? { ...headroomOpts, now } : { now })
+    : input.headroomCache ? input.headroomCache.readQuotaPools(db, poolTargets, input.limited, input.limitHistory ?? [], input.prices, now, headroomOpts)
+    : readQuotaPoolHeadrooms(db, poolTargets, input.limited, input.limitHistory ?? [], input.prices, now, headroomOpts);
+  const screened = applyPoolLimitScreening(frame.screened, input, poolHeadrooms, Number.isFinite(nowMs) ? nowMs : undefined);
+  const poolForProfile = (profile: Pick<TeamModelProfile, "provider" | "quotaPoolId" | "accountId">) =>
+    profile.quotaPoolId
+    ?? (profile.accountId
+      ? input.quotaSnapshots?.find(snapshot => snapshot.provider === profile.provider && snapshot.accountIds.includes(profile.accountId!))?.quotaPoolId
+      : undefined);
+  const candidateHeadroomOf = (profile: Pick<TeamModelProfile, "provider" | "quotaPoolId" | "accountId">) => {
+    const poolId = poolForProfile(profile);
+    return (poolId ? poolHeadrooms?.get(poolId) : undefined) ?? headrooms?.get(profile.provider);
+  };
+  const candidates: Screened[] = useCostHeadroom
+    ? screened.map(item => ({ ...item, headroom: candidateHeadroomOf(item.profile) }))
+    : screened;
   const useHoldoutPriors = routing.algorithmVersion >= EVAL_PRIOR_ALGORITHM_VERSION;
   const readStartPriors = at.point === "start" && input.evalPriorsReady !== false;
   const projectPriors = readStartPriors && !useHoldoutPriors && hasEvalPriorsTable(db)
@@ -135,33 +235,38 @@ export function evaluateImplementer(db: EvidenceDb, input: RouterStart, frame: S
   let observedCount = 0;
   let defaultCount = 0;
   for (const [identity, { profile, version }] of frame.versions) {
+    const effectiveProfile = (screened.find(item => item.identity === identity && item.removed === undefined)
+      ?? screened.find(item => item.identity === identity))?.profile ?? profile;
     const found: CurrentConfig = { epoch: epochAt(db, identity, now), promptVersion: version };
-    const profileKey = identityOf(profile);
+    const profileKey = identityOf(effectiveProfile);
     const rows = selectRoutingEvidence(db, profileKey, at.point, since);
     const holdout = readStartPriors && useHoldoutPriors
       ? readHoldoutPriorsForProfile(db, target.projectRef, profileKey, now) : [];
     const applied = appliedOutcomeIds(db, identity, since, at.point);
     const profilePriors = holdout.length
-      ? { rows: holdout, expectedPromptVersion: trialPromptVersion(profile) }
+      ? { rows: holdout, expectedPromptVersion: trialPromptVersion(effectiveProfile) }
       : projectPriors?.filter(prior => profileIdentityKey(prior.profile) === identity);
     const cost = useCostHeadroom
-      ? expectedCost(profile, observedCost(rows, target, found.epoch, now).listUsd)
-      : { costUsd: tierCost(profile), basis: "tier-default" as const };
+      ? expectedCost(effectiveProfile, observedCost(rows, target, found.epoch, now).listUsd)
+      : { costUsd: tierCost(effectiveProfile), basis: "tier-default" as const };
     if (cost.basis === "observed") observedCount++;
     else defaultCount++;
+    const resolvedHeadroom = (effectiveProfile.quotaPoolId ? poolHeadrooms?.get(effectiveProfile.quotaPoolId) : undefined)
+      ?? headrooms?.get(effectiveProfile.provider);
     scored.set(identity, {
-      profile, identity, posterior: posterior(rows, target, found, now, CHOSEN_WEIGHT, applied, profilePriors),
+      profile: effectiveProfile, identity, posterior: posterior(rows, target, found, now, CHOSEN_WEIGHT, applied, profilePriors),
       costUsd: cost.costUsd,
-      ...(useCostHeadroom ? { costBasis: cost.basis, headroom: headrooms?.get(profile.provider) } : {}),
+      ...(useCostHeadroom ? { costBasis: cost.basis, headroom: resolvedHeadroom } : {}),
     });
     current.push({ identity, ...found });
   }
   const costsBasis: CostsBasis = !useCostHeadroom || observedCount === 0 ? "tier-default" : defaultCount === 0 ? "observed" : "mixed";
   const seed = decisionSeed(routing.digest, run.id, run.revision, keys.taskKey, at.point, 1);
-  const raw = choose(frame.screened, scored, knobs, features.risk, seed, at.point);
+  const raw = choose(candidates, scored, knobs, features.risk, seed, at.point);
   if (raw === undefined) return undefined;
-  const chosenProvider = frame.screened.find(item => item.profile.id === raw.chosen)?.profile.provider;
-  const nearLimit = useCostHeadroom && raw.explore && chosenProvider !== undefined && Boolean(headrooms?.get(chosenProvider)?.near);
+  const chosenCandidate = candidates.find(item => item.profile.id === raw.chosen);
+  const chosenHeadroom = chosenCandidate?.headroom ?? (chosenCandidate ? candidateHeadroomOf(chosenCandidate.profile) : undefined);
+  const nearLimit = useCostHeadroom && raw.explore && Boolean(chosenHeadroom?.near);
   const guards = auto && at.point === "start"
     ? { ...guardsAt(db, run, knobs, now), ...(nearLimit ? { nearLimit: true } : {}) }
     : undefined;
@@ -233,8 +338,8 @@ export function decideAutoStart(store: EvidenceStore, input: RouterStart, now: (
     const modules = store.status().modules;
     if (REQUIRED_MODULES.some(name => modules[name] !== "ready")) return fallback("unavailable");
     const evalPriorsReady = modules[EVAL_TRIALS_MODULE] === "ready";
-    const frame = startFrame(input);
     const at = now();
+    const frame = startFrame(input, Date.parse(at));
     const started = clock();
     const decided = store.read(db => {
       const taskKey = db.index("task", task.id);

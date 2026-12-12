@@ -1,28 +1,58 @@
 import { useEffect, useRef, useState } from "react";
 import { terminalOnlyPrompt, type Prompt } from "@infinite/attention";
 import { RefreshCw } from "lucide-react";
-import { ApiError, isControlRefusal, isMissionManaged, useApi, type ChatMessage, type MessagesPage, type ProjectFile, type Session } from "./api";
+import { ApiError, conversationSnapshot, isControlRefusal, isMissionManaged, useApi, type ChatMessage, type MessagesPage, type PendingConversationRequest, type ProjectFile, type Session } from "./api";
 import { useMachines } from "./machines";
 import { lifecycles } from "./requests";
+
+function pendingRequestKindLabel(req: PendingConversationRequest): string {
+  if (req.destructive) return "Destructive request";
+  if (req.kind === "permission") return "Approval needed";
+  if (req.kind === "question") return "Question";
+  if (req.kind === "elicitation") return "Input needed";
+  if (req.kind === "yes-no") return "Confirmation";
+  return "Decision needed";
+}
+
+function isSnapshotUnsupported(error: unknown): boolean {
+  if (error instanceof Error && error.message.startsWith("Unexpected request:")) return true;
+  if (!error || typeof error !== "object") return false;
+  const record = error as { status?: unknown; code?: unknown; message?: unknown };
+  if (record.status === 404) return true;
+  if (record.status !== 403) return false;
+  const message = typeof record.message === "string" ? record.message : "";
+  return record.code === "remote-endpoint-denied"
+    || /not available remotely|remote-endpoint-denied|unavailable through remote/i.test(message);
+}
 
 export function Conversation({ id }: { id: string }) {
   const api = useApi();
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [pendingRequests, setPendingRequests] = useState<PendingConversationRequest[]>([]);
   const [note, setNote] = useState("Loading conversation…");
   const [source, setSource] = useState("");
   const [stale, setStale] = useState(false);
   const [loaded, setLoaded] = useState(false);
   useEffect(() => {
-    let active = true, cursor: string | number = "";
+    let active = true, afterSequence = 0, cursor: string | number = "", legacyMessages = false;
     let timer: ReturnType<typeof setTimeout>;
     let staleTimer: ReturnType<typeof setTimeout> | undefined;
     setMessages([]);
+    setPendingRequests([]);
     setSource("");
     setNote("Loading conversation…");
     setStale(false);
     setLoaded(false);
     const collected = new Map<string, ChatMessage>();
     let generation = 0, inFlight: number | undefined;
+    const applyMessages = (incoming: ChatMessage[], replace: boolean) => {
+      if (replace) collected.clear();
+      if (replace || incoming.length) {
+        for (const message of incoming) collected.set(message.id, message);
+        while (collected.size > 500) collected.delete(collected.keys().next().value!);
+        setMessages([...collected.values()]);
+      }
+    };
     async function poll() {
       clearTimeout(timer);
       if (!active || inFlight === generation || document.visibilityState === "hidden") return;
@@ -30,17 +60,35 @@ export function Conversation({ id }: { id: string }) {
       const current = () => active && started === generation;
       inFlight = started;
       try {
+        if (!legacyMessages) {
+          try {
+            const snapshot = await conversationSnapshot(id, afterSequence, 120, api);
+            if (!current()) return;
+            setLoaded(true);
+            clearTimeout(staleTimer);
+            staleTimer = undefined;
+            setStale(false);
+            applyMessages(snapshot.messages, snapshot.mode === "snapshot");
+            afterSequence = snapshot.mode === "snapshot" ? snapshot.snapshotSequence : Math.max(afterSequence, snapshot.snapshotSequence);
+            if (snapshot.historyCursor !== null) cursor = snapshot.historyCursor;
+            setPendingRequests(snapshot.pendingRequests);
+            setSource(snapshot.source);
+            setNote(collected.size ? "" : "No structured messages are available yet. Open Terminal for the session output.");
+            timer = setTimeout(poll, snapshot.synchronized === false ? 40 : 1500);
+            return;
+          } catch (error) {
+            if (!current()) return;
+            if (!isSnapshotUnsupported(error)) throw error;
+            legacyMessages = true;
+          }
+        }
         const page = await api<MessagesPage>(`/sessions/${id}/messages?limit=100${cursor === "" ? "" : `&after=${encodeURIComponent(cursor)}`}`);
         if (!current()) return;
         setLoaded(true);
         clearTimeout(staleTimer);
         staleTimer = undefined;
         setStale(false);
-        if (page.messages.length) {
-          for (const message of page.messages) collected.set(message.id, message);
-          while (collected.size > 500) collected.delete(collected.keys().next().value!);
-          setMessages([...collected.values()]);
-        }
+        applyMessages(page.messages, false);
         cursor = page.cursor; setSource(page.source ?? "");
         setNote(collected.size ? "" : "No structured messages are available yet. Open Terminal for the session output.");
         timer = setTimeout(poll, page.more ? 0 : 1500);
@@ -74,6 +122,18 @@ export function Conversation({ id }: { id: string }) {
   }, [api, id]);
   return <div className="conversation">
     <p className="quiet">{source === "recording" ? "Recorded messages and signals. Open Terminal for complete output." : "Provider conversation"}</p>
+    {pendingRequests.length > 0 && <div className="conversation-pending" role="region" aria-label="Open requests">
+      {pendingRequests.map(req => <section className="prompt-decision" key={req.promptId}>
+        <div className="chat-meta">
+          <strong>{pendingRequestKindLabel(req)}{req.tool ? ` · ${req.tool}` : ""}</strong>
+          <time>{new Date(req.since).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>
+        </div>
+        <strong>{req.title}</strong>
+        {req.detail && <pre>{req.detail}</pre>}
+        {req.options.length > 0 && <p className="quiet">Options: {req.options.map(option => option.label).join(" · ")}</p>}
+        {req.acceptsText && <p className="quiet">Accepts text reply</p>}
+      </section>)}
+    </div>}
     {messages.map(message => <article className={`chat-message ${message.role === "user" ? "from-user" : ""}`} key={message.id}>
       <div className="chat-meta"><strong>{message.toolName || (message.role === "assistant" ? "Agent" : message.role === "user" ? "You" : message.role)}</strong>{message.ts && <time>{new Date(message.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>}</div>
       <div className="chat-text">{message.text}</div>

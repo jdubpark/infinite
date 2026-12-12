@@ -5,9 +5,11 @@ import type { ProductGoal } from "./goal-types.js";
 import { runMissionWatch } from "./mission-watch.js";
 import { pullTeamBranch } from "./team-pull.js";
 import { runTeamWatch, type BoardEntryCache } from "./team-watch-board.js";
+import { applyAccountSlashCommand } from "./tui-accounts.js";
 import {
   executePendingMutation,
   fetchTuiHostSnapshot,
+  parseSessionLaunchArgs,
   prepareHaltCommand,
   prepareLaunchMutation,
   prepareLifecycleMutation,
@@ -15,6 +17,7 @@ import {
   prepareSignalMutation,
   prepareSteerMutation,
   resolveDefaultProjectKey,
+  runAccountsQuery,
   runDigestQuery,
   runUsageQuery,
   selectedProjectOf,
@@ -29,7 +32,6 @@ import {
   focusKeyOf,
   focusedTaskIsSteerable,
   inboxSummaryCell,
-  isProvider,
   promptFromQueueDecision,
   resolveAttachSessionTarget,
   resolveExactOrPrefixTaskLookup,
@@ -415,13 +417,12 @@ export async function runInteractiveTui(
       }
       case "session": {
         state = appendTuiCells(state, [tuiCell("owner-input", commandLabel)]);
-        const tokens = trimmedArg ? trimmedArg.split(/\s+/) : [];
-        const first = tokens[0]?.toLowerCase() ?? "";
-        const explicitProvider = first && isProvider(first) ? first : undefined;
-        const promptText = explicitProvider ? trimmedArg.slice(tokens[0]!.length).trim() : trimmedArg;
-        const mutation = await prepareLaunchMutation(api, state, promptText, {
+        const parsed = parseSessionLaunchArgs(trimmedArg);
+        const mutation = await prepareLaunchMutation(api, state, parsed.prompt, {
           mode: "session",
-          ...(explicitProvider ? { provider: explicitProvider } : {}),
+          ...(parsed.provider ? { provider: parsed.provider } : {}),
+          ...(parsed.accountId ? { accountId: parsed.accountId } : {}),
+          ...(parsed.instanceId ? { instanceId: parsed.instanceId } : {}),
           restoreDraft: commandLabel,
         });
         await runMutation(mutation);
@@ -594,8 +595,30 @@ export async function runInteractiveTui(
       }
       case "usage": {
         state = appendTuiCells(state, [tuiCell("owner-input", commandLabel)]);
-        const usageCell = await runUsageQuery(api);
+        const usageCell = await runUsageQuery(api, state.snapshot.providerAccounts);
         state = appendTuiCells(state, [usageCell]);
+        paint();
+        return;
+      }
+      case "accounts": {
+        state = appendTuiCells(state, [tuiCell("owner-input", commandLabel)]);
+        const accountsResult = await runAccountsQuery(api, trimmedArg);
+        state = appendTuiCells(
+          {
+            ...state,
+            snapshot: {
+              ...state.snapshot,
+              providerAccounts: accountsResult.providerAccounts,
+              quotaPools: accountsResult.providerAccounts.quotaPools,
+            },
+          },
+          [accountsResult.cell],
+        );
+        paint();
+        return;
+      }
+      case "account": {
+        state = applyAccountSlashCommand(state, trimmedArg, commandLabel);
         paint();
         return;
       }

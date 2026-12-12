@@ -1,11 +1,13 @@
 import type { UsageConfig } from "./config.js";
 import type { EvidenceDb } from "./evidence/types.js";
 import { median } from "./outcome-cells.js";
-import type { ProviderLimitEvent } from "./provider-limits.js";
+import { limitScopeKey, type ProviderLimitEvent } from "./provider-limits.js";
 import type { ProviderHeadroom } from "./routing-types.js";
+import type { TeamModelProfile } from "./team-types.js";
 import type { Provider } from "./types.js";
 import { listPriceUsage } from "./usage.js";
-import { providerUsageRevision, readRecords } from "./usage-store.js";
+import { providerUsageRevision, quotaPoolUsageRevision, readRecords } from "./usage-store.js";
+import type { QuotaSnapshot } from "./wave-p0-types.js";
 
 export const SHORT_WINDOW_MS = 5 * 3_600_000;
 export const LONG_WINDOW_MS = 7 * 86_400_000;
@@ -20,6 +22,20 @@ export type HeadroomUsagePoint = {
   completedAt: string;
   listUsd: number | null;
   tokens: number;
+  quotaPoolId?: string;
+  accountId?: string;
+};
+
+export type QuotaPoolHeadroomTarget = {
+  quotaPoolId: string;
+  provider: Provider;
+  accountId?: string;
+  accountIds?: readonly string[];
+};
+
+export type HeadroomLookupOptions = {
+  quotaSnapshots?: ReadonlyMap<string, QuotaSnapshot>;
+  activePoolLimits?: ReadonlySet<string>;
 };
 
 type ParsedPoint = { at: number; microUsd: number | null; tokens: number };
@@ -100,23 +116,43 @@ function classHeadroom(
   return { headroom, near, unit: useUsd ? "usd" : "tokens" };
 }
 
-export function providerHeadroom(input: {
-  provider: Provider;
-  limited: ReadonlySet<Provider>;
-  events: readonly Pick<ProviderLimitEvent, "provider" | "limit" | "detectedAt" | "resetsAt">[];
-  usage: readonly HeadroomUsagePoint[];
-  now: string;
-}): ProviderHeadroom {
-  if (input.limited.has(input.provider)) {
-    return { headroom: 0, basis: "limited", pressure: 1, near: true };
+export function quotaSnapshotHeadroom(snapshot: QuotaSnapshot | undefined, nowMs = Date.now()): ProviderHeadroom | undefined {
+  if (!snapshot || snapshot.status === "unknown" || snapshot.status === "unsupported" || !snapshot.windows.length) {
+    return undefined;
   }
-  const nowMs = Date.parse(input.now);
-  if (!Number.isFinite(nowMs)) return { headroom: null, basis: "unestimated", pressure: 0, near: false };
+  if (snapshot.status === "stale") return undefined;
+  if (snapshot.fetchedAt) {
+    const fetchedMs = Date.parse(snapshot.fetchedAt);
+    if (!Number.isFinite(nowMs) || !Number.isFinite(fetchedMs) || nowMs - fetchedMs > snapshot.staleAfterMs) {
+      return undefined;
+    }
+  }
+  const rawMax = Math.max(...snapshot.windows.map(window => window.usedPercent));
+  if (!Number.isFinite(rawMax)) return undefined;
+  const maxUsedPercent = Math.max(0, Math.min(100, rawMax));
+  if (snapshot.status === "limited" || maxUsedPercent >= 100) {
+    return { headroom: 0, basis: "limited", pressure: 1, near: true, unit: "percent" };
+  }
+  const rem = Math.max(0, Math.min(1, (100 - maxUsedPercent) / 100));
+  return {
+    headroom: rem,
+    basis: snapshot.source === "provider" ? "provider" : "observed",
+    pressure: limitPressure(rem),
+    near: isNearLimit(rem),
+    unit: "percent",
+  };
+}
+
+function estimateStatisticalHeadroom(
+  events: readonly Pick<ProviderLimitEvent, "limit" | "detectedAt" | "resetsAt">[],
+  usage: readonly HeadroomUsagePoint[],
+  nowMs: number,
+): ProviderHeadroom {
   const cutoff = nowMs - LIMIT_LOOKBACK_MS;
   const shortTimes: number[] = [];
   const longTimes: number[] = [];
-  for (const event of input.events) {
-    if (event.provider !== input.provider || event.limit !== "usage") continue;
+  for (const event of events) {
+    if (event.limit !== "usage") continue;
     const at = Date.parse(event.detectedAt);
     if (!Number.isFinite(at) || at < cutoff || at > nowMs) continue;
     if (windowClass(at, event.resetsAt) === "short") shortTimes.push(at);
@@ -126,7 +162,7 @@ export function providerHeadroom(input: {
     return { headroom: null, basis: "unestimated", pressure: 0, near: false };
   }
   const points: ParsedPoint[] = [];
-  for (const item of input.usage) {
+  for (const item of usage) {
     const at = Date.parse(item.completedAt);
     if (!Number.isFinite(at)) continue;
     const microUsd = item.listUsd !== null && Number.isFinite(item.listUsd) && item.listUsd >= 0
@@ -152,17 +188,143 @@ export function providerHeadroom(input: {
   };
 }
 
+function targetAccountIds(target: Pick<QuotaPoolHeadroomTarget, "accountId" | "accountIds">): string[] {
+  const out = new Set<string>(target.accountIds ?? []);
+  if (target.accountId) out.add(target.accountId);
+  return [...out];
+}
+
+function poolIsLimited(
+  provider: Provider,
+  quotaPoolId: string,
+  accountIds: readonly string[],
+  limited?: ReadonlySet<Provider>,
+  activePoolLimits?: ReadonlySet<string>,
+): boolean {
+  if (limited?.has(provider)) return true;
+  if (!activePoolLimits || activePoolLimits.size === 0) return false;
+  if (activePoolLimits.has(provider)) return true;
+  if (activePoolLimits.has(limitScopeKey(provider, quotaPoolId)) || activePoolLimits.has(quotaPoolId)) return true;
+  return accountIds.some(acct => activePoolLimits.has(limitScopeKey(provider, undefined, acct)) || activePoolLimits.has(acct));
+}
+
+function eventMatchesPool(
+  event: Pick<ProviderLimitEvent, "provider" | "quotaPoolId" | "accountId">,
+  provider: Provider,
+  quotaPoolId: string,
+  accountIds: readonly string[],
+): boolean {
+  if (event.provider !== provider) return false;
+  if (event.quotaPoolId !== undefined) return event.quotaPoolId === quotaPoolId;
+  if (event.accountId !== undefined) return accountIds.includes(event.accountId);
+  return false;
+}
+
+export function providerHeadroom(input: {
+  provider: Provider;
+  limited: ReadonlySet<Provider>;
+  events: readonly Pick<ProviderLimitEvent, "provider" | "limit" | "detectedAt" | "resetsAt">[];
+  usage: readonly HeadroomUsagePoint[];
+  now: string;
+  quotaSnapshot?: QuotaSnapshot;
+}): ProviderHeadroom {
+  if (input.limited.has(input.provider)) {
+    return { headroom: 0, basis: "limited", pressure: 1, near: true };
+  }
+  const nowMs = Date.parse(input.now);
+  const authoritative = quotaSnapshotHeadroom(input.quotaSnapshot, nowMs);
+  if (authoritative !== undefined) return authoritative;
+  if (!Number.isFinite(nowMs)) return { headroom: null, basis: "unestimated", pressure: 0, near: false };
+  return estimateStatisticalHeadroom(
+    input.events.filter(event => event.provider === input.provider),
+    input.usage,
+    nowMs,
+  );
+}
+
+export function quotaPoolHeadroom(input: {
+  quotaPoolId: string;
+  provider: Provider;
+  accountId?: string;
+  accountIds?: readonly string[];
+  limited?: ReadonlySet<Provider>;
+  activePoolLimits?: ReadonlySet<string>;
+  quotaSnapshots?: ReadonlyMap<string, QuotaSnapshot>;
+  quotaSnapshot?: QuotaSnapshot;
+  events: readonly Pick<ProviderLimitEvent, "provider" | "limit" | "detectedAt" | "resetsAt" | "quotaPoolId" | "accountId">[];
+  usage: readonly HeadroomUsagePoint[];
+  now: string;
+}): ProviderHeadroom {
+  const accountIds = targetAccountIds(input);
+  if (poolIsLimited(input.provider, input.quotaPoolId, accountIds, input.limited, input.activePoolLimits)) {
+    return { headroom: 0, basis: "limited", pressure: 1, near: true };
+  }
+  const nowMs = Date.parse(input.now);
+  const snapshot = input.quotaSnapshot ?? input.quotaSnapshots?.get(input.quotaPoolId);
+  const authoritative = quotaSnapshotHeadroom(snapshot, nowMs);
+  if (authoritative !== undefined) return authoritative;
+  if (!Number.isFinite(nowMs)) return { headroom: null, basis: "unestimated", pressure: 0, near: false };
+  const poolEvents = input.events.filter(event => eventMatchesPool(event, input.provider, input.quotaPoolId, accountIds));
+  const hasScopedUsage = input.usage.some(point => point.quotaPoolId !== undefined || point.accountId !== undefined);
+  const poolUsage = hasScopedUsage
+    ? input.usage.filter(point => (
+        point.quotaPoolId !== undefined
+          ? point.quotaPoolId === input.quotaPoolId
+          : point.accountId !== undefined
+            ? accountIds.includes(point.accountId)
+            : false
+      ))
+    : input.usage;
+  const poolEstimate = estimateStatisticalHeadroom(poolEvents, poolUsage, nowMs);
+  if (poolEstimate.basis !== "unestimated") return poolEstimate;
+  const unscopedEvents = input.events.filter(
+    event => event.provider === input.provider && event.quotaPoolId === undefined && event.accountId === undefined,
+  );
+  if (unscopedEvents.length < MIN_LIMIT_EVENTS) {
+    return { headroom: null, basis: "unestimated", pressure: 0, near: false };
+  }
+  return estimateStatisticalHeadroom(unscopedEvents, input.usage, nowMs);
+}
+
 const UNESTIMATED: ProviderHeadroom = { headroom: null, basis: "unestimated", pressure: 0, near: false };
 const LIMITED: ProviderHeadroom = { headroom: 0, basis: "limited", pressure: 1, near: true };
 
-function hasUsageRecords(db: EvidenceDb): boolean {
-  return db.get("SELECT 1 AS found FROM sqlite_master WHERE type='table' AND name='usage_records'") !== undefined;
+function hasUsageTables(db: EvidenceDb): boolean {
+  return (db.get<{ n: number }>(
+    "SELECT count(*) AS n FROM sqlite_master WHERE type='table' AND name IN ('usage_records', 'usage_sessions')",
+  )?.n ?? 0) === 2;
 }
 
-function providerEventsKey(provider: Provider, events: readonly ProviderLimitEvent[]): string {
+export function poolTargetsFor(
+  profiles: readonly Pick<TeamModelProfile, "provider" | "accountId" | "quotaPoolId">[],
+  quotaSnapshots?: readonly QuotaSnapshot[],
+): QuotaPoolHeadroomTarget[] {
+  const byPool = new Map<string, { provider: Provider; accounts: Set<string> }>();
+  const add = (quotaPoolId: string, provider: Provider, accountIds: readonly (string | undefined)[]) => {
+    let entry = byPool.get(quotaPoolId);
+    if (!entry) {
+      entry = { provider, accounts: new Set() };
+      byPool.set(quotaPoolId, entry);
+    }
+    for (const id of accountIds) if (id) entry.accounts.add(id);
+  };
+  for (const profile of profiles) {
+    if (profile.quotaPoolId) add(profile.quotaPoolId, profile.provider, [profile.accountId]);
+  }
+  for (const snapshot of quotaSnapshots ?? []) {
+    add(snapshot.quotaPoolId, snapshot.provider, snapshot.accountIds);
+  }
+  return [...byPool.entries()].map(([quotaPoolId, { provider, accounts }]) => ({
+    quotaPoolId,
+    provider,
+    ...(accounts.size > 0 ? { accountIds: [...accounts] } : {}),
+  }));
+}
+
+function eventsKeyFor(events: readonly ProviderLimitEvent[]): string {
   return events
-    .filter(event => event.provider === provider && event.limit === "usage")
-    .map(event => `${event.detectedAt}|${event.resetsAt ?? ""}`)
+    .filter(event => event.limit === "usage")
+    .map(event => `${event.detectedAt}|${event.resetsAt ?? ""}|${event.quotaPoolId ?? ""}|${event.accountId ?? ""}`)
     .sort()
     .join("\n");
 }
@@ -179,7 +341,7 @@ type ProviderWindowPlan = {
   validUntilMs: number;
 };
 
-function windowPlanFor(provider: Provider, events: readonly ProviderLimitEvent[], nowMs: number): ProviderWindowPlan {
+function windowPlanForEvents(events: readonly ProviderLimitEvent[], nowMs: number): ProviderWindowPlan {
   if (!Number.isFinite(nowMs)) {
     return { qualifies: false, shortQualifies: false, longQualifies: false, earliest: Number.POSITIVE_INFINITY, validUntilMs: Number.POSITIVE_INFINITY };
   }
@@ -188,7 +350,7 @@ function windowPlanFor(provider: Provider, events: readonly ProviderLimitEvent[]
   const longTimes: number[] = [];
   let validUntilMs = Number.POSITIVE_INFINITY;
   for (const event of events) {
-    if (event.provider !== provider || event.limit !== "usage") continue;
+    if (event.limit !== "usage") continue;
     const at = Date.parse(event.detectedAt);
     if (!Number.isFinite(at)) continue;
     if (at > nowMs) {
@@ -208,12 +370,11 @@ function windowPlanFor(provider: Provider, events: readonly ProviderLimitEvent[]
   return { qualifies: shortQualifies || longQualifies, shortQualifies, longQualifies, earliest, validUntilMs };
 }
 
-function computeProviderHeadroom(
+function computeScopedHeadroom(
   db: EvidenceDb,
-  provider: Provider,
+  filter: { providers: [Provider]; quotaPoolId?: string; accountIds?: readonly string[] },
   events: readonly ProviderLimitEvent[],
   prices: UsageConfig["prices"] | undefined,
-  now: string,
   nowMs: number,
   plan: ProviderWindowPlan,
 ): { headroom: ProviderHeadroom; validUntilMs: number } {
@@ -223,7 +384,7 @@ function computeProviderHeadroom(
   let records: ReturnType<typeof readRecords>;
   try {
     records = readRecords(db, {
-      providers: [provider],
+      ...filter,
       from: new Date(plan.earliest).toISOString(),
     });
   } catch {
@@ -253,19 +414,70 @@ function computeProviderHeadroom(
     });
   }
   return {
-    headroom: providerHeadroom({ provider, limited: new Set(), events, usage: points, now }),
+    headroom: estimateStatisticalHeadroom(events, points, nowMs),
     validUntilMs,
   };
+}
+
+function providerSnapshotHeadroom(
+  provider: Provider,
+  nowMs: number,
+  options?: HeadroomLookupOptions,
+): ProviderHeadroom | undefined {
+  if (!options?.quotaSnapshots || options.quotaSnapshots.size === 0) return undefined;
+  const matching: QuotaSnapshot[] = [];
+  for (const snapshot of options.quotaSnapshots.values()) {
+    if (snapshot.provider === provider) matching.push(snapshot);
+  }
+  if (matching.length === 0) return undefined;
+  const resolved: ProviderHeadroom[] = [];
+  for (const snapshot of matching) {
+    if (poolIsLimited(provider, snapshot.quotaPoolId, snapshot.accountIds, undefined, options.activePoolLimits)) {
+      resolved.push({ headroom: 0, basis: "limited", pressure: 1, near: true, unit: "percent" });
+      continue;
+    }
+    const item = quotaSnapshotHeadroom(snapshot, nowMs);
+    if (item === undefined) return undefined;
+    resolved.push(item);
+  }
+  return resolved.reduce((best, item) => ((item.headroom ?? -1) > (best.headroom ?? -1) ? item : best));
 }
 
 export function overlayLimitedHeadrooms(
   providers: readonly Provider[],
   cached: ReadonlyMap<Provider, ProviderHeadroom>,
   limited: ReadonlySet<Provider>,
+  options?: HeadroomLookupOptions & { now?: string },
 ): Map<Provider, ProviderHeadroom> {
+  const nowMs = options?.now ? Date.parse(options.now) : Date.now();
   const result = new Map<Provider, ProviderHeadroom>();
   for (const provider of new Set(providers)) {
-    result.set(provider, limited.has(provider) ? LIMITED : (cached.get(provider) ?? UNESTIMATED));
+    if (limited.has(provider)) {
+      result.set(provider, LIMITED);
+      continue;
+    }
+    const snapshot = providerSnapshotHeadroom(provider, nowMs, options);
+    result.set(provider, snapshot ?? cached.get(provider) ?? UNESTIMATED);
+  }
+  return result;
+}
+
+export function overlayQuotaPoolHeadrooms(
+  targets: readonly QuotaPoolHeadroomTarget[],
+  cached: ReadonlyMap<string, ProviderHeadroom>,
+  limited: ReadonlySet<Provider>,
+  options?: HeadroomLookupOptions & { now?: string },
+): Map<string, ProviderHeadroom> {
+  const nowMs = options?.now ? Date.parse(options.now) : Date.now();
+  const result = new Map<string, ProviderHeadroom>();
+  for (const target of targets) {
+    const accountIds = targetAccountIds(target);
+    if (poolIsLimited(target.provider, target.quotaPoolId, accountIds, limited, options?.activePoolLimits)) {
+      result.set(target.quotaPoolId, LIMITED);
+      continue;
+    }
+    const snapshot = quotaSnapshotHeadroom(options?.quotaSnapshots?.get(target.quotaPoolId), nowMs);
+    result.set(target.quotaPoolId, snapshot ?? cached.get(target.quotaPoolId) ?? UNESTIMATED);
   }
   return result;
 }
@@ -280,10 +492,67 @@ type CachedEntry = {
 };
 
 export class ProviderHeadroomCache {
-  private readonly entries = new Map<Provider, CachedEntry>();
+  private readonly entries = new Map<string, CachedEntry>();
+  private readonly poolEntries = new Map<string, CachedEntry>();
 
   clear(): void {
     this.entries.clear();
+    this.poolEntries.clear();
+  }
+
+  peekPoolHeadroom(quotaPoolId: string, nowMs: number): ProviderHeadroom | undefined {
+    const existing = this.poolEntries.get(`pool:${quotaPoolId}`);
+    if (existing && nowMs >= existing.computedAtMs && nowMs < existing.validUntilMs) {
+      return existing.headroom;
+    }
+    return undefined;
+  }
+
+  private readCachedOrCompute(
+    cache: Map<string, CachedEntry>,
+    cacheKey: string,
+    db: EvidenceDb,
+    filter: { providers: [Provider]; quotaPoolId?: string; accountIds?: readonly string[] },
+    events: readonly ProviderLimitEvent[],
+    getUsageRev: () => string,
+    prices: UsageConfig["prices"] | undefined,
+    pricesKey: string,
+    nowMs: number,
+    tableReadyRef: { value: boolean | undefined },
+  ): ProviderHeadroom {
+    const plan = windowPlanForEvents(events, nowMs);
+    if (!plan.qualifies) {
+      cache.delete(cacheKey);
+      return UNESTIMATED;
+    }
+    if (tableReadyRef.value === undefined) tableReadyRef.value = hasUsageTables(db);
+    if (!tableReadyRef.value) {
+      cache.delete(cacheKey);
+      return UNESTIMATED;
+    }
+    const usageRev = getUsageRev();
+    const eventsKey = eventsKeyFor(events);
+    const existing = cache.get(cacheKey);
+    if (
+      existing !== undefined
+      && existing.eventsKey === eventsKey
+      && existing.pricesKey === pricesKey
+      && existing.usageRev === usageRev
+      && nowMs >= existing.computedAtMs
+      && nowMs < existing.validUntilMs
+    ) {
+      return existing.headroom;
+    }
+    const computed = computeScopedHeadroom(db, filter, events, prices, nowMs, plan);
+    cache.set(cacheKey, {
+      eventsKey,
+      pricesKey,
+      usageRev,
+      computedAtMs: nowMs,
+      validUntilMs: computed.validUntilMs,
+      headroom: computed.headroom,
+    });
+    return computed.headroom;
   }
 
   refresh(
@@ -296,40 +565,65 @@ export class ProviderHeadroomCache {
     const unique = [...new Set(providers)];
     const nowMs = Date.parse(now);
     const pricesKey = pricesKeyOf(prices);
-    let tableReady: boolean | undefined;
+    const tableReadyRef: { value: boolean | undefined } = { value: undefined };
     for (const provider of unique) {
-      const plan = windowPlanFor(provider, events, nowMs);
-      if (!plan.qualifies) {
-        this.entries.delete(provider);
-        continue;
-      }
-      if (tableReady === undefined) tableReady = hasUsageRecords(db);
-      if (!tableReady) {
-        this.entries.delete(provider);
-        continue;
-      }
-      const eventsKey = providerEventsKey(provider, events);
-      const usageRev = providerUsageRevision(db, provider);
-      const existing = this.entries.get(provider);
-      if (
-        existing !== undefined
-        && existing.eventsKey === eventsKey
-        && existing.pricesKey === pricesKey
-        && existing.usageRev === usageRev
-        && nowMs >= existing.computedAtMs
-        && nowMs < existing.validUntilMs
-      ) {
-        continue;
-      }
-      const computed = computeProviderHeadroom(db, provider, events, prices, now, nowMs, plan);
-      this.entries.set(provider, {
-        eventsKey,
+      const providerEvents = events.filter(event => event.provider === provider);
+      this.readCachedOrCompute(
+        this.entries,
+        provider,
+        db,
+        { providers: [provider] },
+        providerEvents,
+        () => providerUsageRevision(db, provider),
+        prices,
         pricesKey,
-        usageRev,
-        computedAtMs: nowMs,
-        validUntilMs: computed.validUntilMs,
-        headroom: computed.headroom,
-      });
+        nowMs,
+        tableReadyRef,
+      );
+    }
+  }
+
+  refreshPools(
+    db: EvidenceDb,
+    targets: readonly QuotaPoolHeadroomTarget[],
+    events: readonly ProviderLimitEvent[],
+    prices: UsageConfig["prices"] | undefined,
+    now: string,
+  ): void {
+    const nowMs = Date.parse(now);
+    const pricesKey = pricesKeyOf(prices);
+    const tableReadyRef: { value: boolean | undefined } = { value: undefined };
+    for (const target of targets) {
+      const accountIds = targetAccountIds(target);
+      const poolEvents = events.filter(event => eventMatchesPool(event, target.provider, target.quotaPoolId, accountIds));
+      const poolHeadroom = this.readCachedOrCompute(
+        this.poolEntries,
+        `pool:${target.quotaPoolId}`,
+        db,
+        { providers: [target.provider], quotaPoolId: target.quotaPoolId, accountIds },
+        poolEvents,
+        () => quotaPoolUsageRevision(db, target.quotaPoolId, accountIds),
+        prices,
+        pricesKey,
+        nowMs,
+        tableReadyRef,
+      );
+      if (poolHeadroom.basis !== "unestimated") continue;
+      const unscopedEvents = events.filter(
+        event => event.provider === target.provider && event.quotaPoolId === undefined && event.accountId === undefined,
+      );
+      this.readCachedOrCompute(
+        this.poolEntries,
+        `unscoped:${target.provider}`,
+        db,
+        { providers: [target.provider] },
+        unscopedEvents,
+        () => providerUsageRevision(db, target.provider),
+        prices,
+        pricesKey,
+        nowMs,
+        tableReadyRef,
+      );
     }
   }
 
@@ -340,51 +634,96 @@ export class ProviderHeadroomCache {
     events: readonly ProviderLimitEvent[],
     prices: UsageConfig["prices"] | undefined,
     now: string,
+    options?: HeadroomLookupOptions,
   ): Map<Provider, ProviderHeadroom> {
     const unique = [...new Set(providers)];
     const result = new Map<Provider, ProviderHeadroom>();
     const nowMs = Date.parse(now);
     const pricesKey = pricesKeyOf(prices);
-    let tableReady: boolean | undefined;
+    const tableReadyRef: { value: boolean | undefined } = { value: undefined };
     for (const provider of unique) {
       if (limited.has(provider)) {
         result.set(provider, LIMITED);
         continue;
       }
-      const plan = windowPlanFor(provider, events, nowMs);
-      if (!plan.qualifies) {
-        result.set(provider, UNESTIMATED);
+      const snapshot = providerSnapshotHeadroom(provider, nowMs, options);
+      if (snapshot !== undefined) {
+        result.set(provider, snapshot);
         continue;
       }
-      if (tableReady === undefined) tableReady = hasUsageRecords(db);
-      if (!tableReady) {
-        result.set(provider, UNESTIMATED);
-        continue;
-      }
-      const eventsKey = providerEventsKey(provider, events);
-      const usageRev = providerUsageRevision(db, provider);
-      const existing = this.entries.get(provider);
-      if (
-        existing !== undefined
-        && existing.eventsKey === eventsKey
-        && existing.pricesKey === pricesKey
-        && existing.usageRev === usageRev
-        && nowMs >= existing.computedAtMs
-        && nowMs < existing.validUntilMs
-      ) {
-        result.set(provider, existing.headroom);
-        continue;
-      }
-      const computed = computeProviderHeadroom(db, provider, events, prices, now, nowMs, plan);
-      this.entries.set(provider, {
-        eventsKey,
+      const providerEvents = events.filter(event => event.provider === provider);
+      result.set(provider, this.readCachedOrCompute(
+        this.entries,
+        provider,
+        db,
+        { providers: [provider] },
+        providerEvents,
+        () => providerUsageRevision(db, provider),
+        prices,
         pricesKey,
-        usageRev,
-        computedAtMs: nowMs,
-        validUntilMs: computed.validUntilMs,
-        headroom: computed.headroom,
-      });
-      result.set(provider, computed.headroom);
+        nowMs,
+        tableReadyRef,
+      ));
+    }
+    return result;
+  }
+
+  readQuotaPools(
+    db: EvidenceDb,
+    targets: readonly QuotaPoolHeadroomTarget[],
+    limited: ReadonlySet<Provider>,
+    events: readonly ProviderLimitEvent[],
+    prices: UsageConfig["prices"] | undefined,
+    now: string,
+    options?: HeadroomLookupOptions,
+  ): Map<string, ProviderHeadroom> {
+    const result = new Map<string, ProviderHeadroom>();
+    const nowMs = Date.parse(now);
+    const pricesKey = pricesKeyOf(prices);
+    const tableReadyRef: { value: boolean | undefined } = { value: undefined };
+    for (const target of targets) {
+      const accountIds = targetAccountIds(target);
+      if (poolIsLimited(target.provider, target.quotaPoolId, accountIds, limited, options?.activePoolLimits)) {
+        result.set(target.quotaPoolId, LIMITED);
+        continue;
+      }
+      const snapshot = quotaSnapshotHeadroom(options?.quotaSnapshots?.get(target.quotaPoolId), nowMs);
+      if (snapshot !== undefined) {
+        result.set(target.quotaPoolId, snapshot);
+        continue;
+      }
+      const poolEvents = events.filter(event => eventMatchesPool(event, target.provider, target.quotaPoolId, accountIds));
+      const poolEstimate = this.readCachedOrCompute(
+        this.poolEntries,
+        `pool:${target.quotaPoolId}`,
+        db,
+        { providers: [target.provider], quotaPoolId: target.quotaPoolId, accountIds },
+        poolEvents,
+        () => quotaPoolUsageRevision(db, target.quotaPoolId, accountIds),
+        prices,
+        pricesKey,
+        nowMs,
+        tableReadyRef,
+      );
+      if (poolEstimate.basis !== "unestimated") {
+        result.set(target.quotaPoolId, poolEstimate);
+        continue;
+      }
+      const unscopedEvents = events.filter(
+        event => event.provider === target.provider && event.quotaPoolId === undefined && event.accountId === undefined,
+      );
+      result.set(target.quotaPoolId, this.readCachedOrCompute(
+        this.poolEntries,
+        `unscoped:${target.provider}`,
+        db,
+        { providers: [target.provider] },
+        unscopedEvents,
+        () => providerUsageRevision(db, target.provider),
+        prices,
+        pricesKey,
+        nowMs,
+        tableReadyRef,
+      ));
     }
     return result;
   }
@@ -397,6 +736,7 @@ export function readProviderHeadrooms(
   events: readonly ProviderLimitEvent[],
   prices: UsageConfig["prices"] | undefined,
   now: string,
+  options?: HeadroomLookupOptions,
 ): Map<Provider, ProviderHeadroom> {
   const unique = [...new Set(providers)];
   const result = new Map<Provider, ProviderHeadroom>();
@@ -407,17 +747,83 @@ export function readProviderHeadrooms(
       result.set(provider, LIMITED);
       continue;
     }
-    const plan = windowPlanFor(provider, events, nowMs);
+    const snapshot = providerSnapshotHeadroom(provider, nowMs, options);
+    if (snapshot !== undefined) {
+      result.set(provider, snapshot);
+      continue;
+    }
+    const providerEvents = events.filter(event => event.provider === provider);
+    const plan = windowPlanForEvents(providerEvents, nowMs);
     if (!plan.qualifies) {
       result.set(provider, UNESTIMATED);
       continue;
     }
-    if (tableReady === undefined) tableReady = hasUsageRecords(db);
+    if (tableReady === undefined) tableReady = hasUsageTables(db);
     if (!tableReady) {
       result.set(provider, UNESTIMATED);
       continue;
     }
-    result.set(provider, computeProviderHeadroom(db, provider, events, prices, now, nowMs, plan).headroom);
+    result.set(provider, computeScopedHeadroom(db, { providers: [provider] }, providerEvents, prices, nowMs, plan).headroom);
+  }
+  return result;
+}
+
+export function readQuotaPoolHeadrooms(
+  db: EvidenceDb,
+  targets: readonly QuotaPoolHeadroomTarget[],
+  limited: ReadonlySet<Provider>,
+  events: readonly ProviderLimitEvent[],
+  prices: UsageConfig["prices"] | undefined,
+  now: string,
+  options?: HeadroomLookupOptions,
+): Map<string, ProviderHeadroom> {
+  const result = new Map<string, ProviderHeadroom>();
+  const nowMs = Date.parse(now);
+  let tableReady: boolean | undefined;
+  for (const target of targets) {
+    const accountIds = targetAccountIds(target);
+    if (poolIsLimited(target.provider, target.quotaPoolId, accountIds, limited, options?.activePoolLimits)) {
+      result.set(target.quotaPoolId, LIMITED);
+      continue;
+    }
+    const snapshot = quotaSnapshotHeadroom(options?.quotaSnapshots?.get(target.quotaPoolId), nowMs);
+    if (snapshot !== undefined) {
+      result.set(target.quotaPoolId, snapshot);
+      continue;
+    }
+    const poolEvents = events.filter(event => eventMatchesPool(event, target.provider, target.quotaPoolId, accountIds));
+    const poolPlan = windowPlanForEvents(poolEvents, nowMs);
+    if (poolPlan.qualifies) {
+      if (tableReady === undefined) tableReady = hasUsageTables(db);
+      if (tableReady) {
+        const computed = computeScopedHeadroom(
+          db,
+          { providers: [target.provider], quotaPoolId: target.quotaPoolId, accountIds },
+          poolEvents,
+          prices,
+          nowMs,
+          poolPlan,
+        );
+        if (computed.headroom.basis !== "unestimated") {
+          result.set(target.quotaPoolId, computed.headroom);
+          continue;
+        }
+      }
+    }
+    const unscopedEvents = events.filter(
+      event => event.provider === target.provider && event.quotaPoolId === undefined && event.accountId === undefined,
+    );
+    const unscopedPlan = windowPlanForEvents(unscopedEvents, nowMs);
+    if (!unscopedPlan.qualifies) {
+      result.set(target.quotaPoolId, UNESTIMATED);
+      continue;
+    }
+    if (tableReady === undefined) tableReady = hasUsageTables(db);
+    if (!tableReady) {
+      result.set(target.quotaPoolId, UNESTIMATED);
+      continue;
+    }
+    result.set(target.quotaPoolId, computeScopedHeadroom(db, { providers: [target.provider] }, unscopedEvents, prices, nowMs, unscopedPlan).headroom);
   }
   return result;
 }

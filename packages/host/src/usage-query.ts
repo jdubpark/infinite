@@ -10,6 +10,8 @@ type Scope = {
   sessionIds?: string[];
   projectId?: string;
   provider?: Provider;
+  accountId?: string;
+  quotaPoolId?: string;
   runId?: string;
   memberId?: string;
   taskId?: string;
@@ -31,10 +33,10 @@ function grouped<T>(rows: T[], key: (row: T) => string) {
 }
 
 function loadSnapshot(db: EvidenceDb, scope: Scope) {
-  const { projectId, provider, from, to, runTasks, includeModels, ...identity } = scope;
-  const sessions = readSessions(db, { ...identity, projectId, provider, latestRecordAt: from !== undefined });
+  const { projectId, provider, accountId, quotaPoolId, from, to, runTasks, includeModels, ...identity } = scope;
+  const sessions = readSessions(db, { ...identity, projectId, provider, accountId, quotaPoolId, latestRecordAt: from !== undefined });
   const specificSessions = identity.sessionIds !== undefined || identity.runId !== undefined;
-  const scoped = specificSessions || projectId !== undefined || provider !== undefined;
+  const scoped = specificSessions || projectId !== undefined || provider !== undefined || accountId !== undefined || quotaPoolId !== undefined;
   const sessionIds = scoped ? sessions.filter(s => s.coverage !== "none").map(s => s.sessionId) : undefined;
   const records = readRecords(db, { sessionIds, measuredOnly: !scoped, from, to });
   const bySession = new Map<string, UsageRecord[]>();
@@ -43,7 +45,7 @@ function loadSnapshot(db: EvidenceDb, scope: Scope) {
     if (existing) existing.push(record);
     else bySession.set(sessionId, [record]);
   }
-  const briefings = specificSessions || (provider !== undefined && provider !== "opencode")
+  const briefings = specificSessions || accountId !== undefined || quotaPoolId !== undefined || (provider !== undefined && provider !== "opencode")
     ? [] : readBriefings(db, { projectId, from, to });
   const runIds = runTasks ? [...new Set(sessions.flatMap(s => s.runId !== undefined && s.coverage !== "none" ? [s.runId] : []))] : [];
   return {
@@ -77,6 +79,7 @@ type Cache = {
 
 function isUnscoped(scope: Scope): boolean {
   return scope.sessionIds === undefined && scope.projectId === undefined && scope.provider === undefined
+    && scope.accountId === undefined && scope.quotaPoolId === undefined
     && scope.runId === undefined && scope.memberId === undefined && scope.taskId === undefined && scope.revision === undefined;
 }
 
@@ -142,12 +145,13 @@ function deriveFromUnscoped(prior: CachedSnapshot, scope: Scope): UsageSnapshot 
   const allHistory = effFromMs === -Infinity && effToMs === Infinity;
   const wantModels = Boolean(scope.includeModels);
   const wantLatest = scope.from !== undefined;
-  if (wantModels && !allHistory && !(scope.projectId === undefined && prior.includeModels)) return undefined;
+  if (wantModels && !allHistory && !(scope.projectId === undefined && scope.accountId === undefined && scope.quotaPoolId === undefined && prior.includeModels)) return undefined;
   if (wantLatest && !prior.latestRecordAt && !allHistory) return undefined;
   const loadedFromMs = prior.from === undefined ? -Infinity : Date.parse(prior.from);
   const loadedToMs = prior.to === undefined ? Infinity : Date.parse(prior.to);
   const needTimeFilter = !(reqFromMs <= loadedFromMs && reqToMs >= loadedToMs);
-  if (!needTimeFilter && scope.projectId === undefined && scope.provider === undefined && !scope.runTasks
+  if (!needTimeFilter && scope.projectId === undefined && scope.provider === undefined
+    && scope.accountId === undefined && scope.quotaPoolId === undefined && !scope.runTasks
     && wantModels === prior.includeModels && wantLatest === prior.latestRecordAt) {
     return prior.data;
   }
@@ -164,12 +168,15 @@ function deriveFromUnscoped(prior: CachedSnapshot, scope: Scope): UsageSnapshot 
           return rest;
         })
       : prior.data.sessions;
-  const sessions = scope.projectId === undefined && scope.provider === undefined
+  const hasSessionFilter = scope.projectId !== undefined || scope.provider !== undefined || scope.accountId !== undefined || scope.quotaPoolId !== undefined;
+  const sessions = !hasSessionFilter
     ? baseSessions
     : baseSessions.filter(session => (scope.projectId === undefined || session.projectId === scope.projectId)
-      && (scope.provider === undefined || session.provider === scope.provider));
+      && (scope.provider === undefined || session.provider === scope.provider)
+      && (scope.accountId === undefined || session.accountId === scope.accountId)
+      && (scope.quotaPoolId === undefined || session.quotaPoolId === scope.quotaPoolId));
   let bySession: Map<string, UsageRecord[]>;
-  if (!needTimeFilter && scope.projectId === undefined && scope.provider === undefined) {
+  if (!needTimeFilter && !hasSessionFilter) {
     bySession = prior.data.bySession;
   } else {
     bySession = new Map();
@@ -188,7 +195,7 @@ function deriveFromUnscoped(prior: CachedSnapshot, scope: Scope): UsageSnapshot 
       if (filtered.length) bySession.set(session.sessionId, filtered.length === records.length ? records : filtered);
     }
   }
-  const briefings = scope.provider !== undefined && scope.provider !== "opencode"
+  const briefings = scope.accountId !== undefined || scope.quotaPoolId !== undefined || (scope.provider !== undefined && scope.provider !== "opencode")
     ? []
     : !needTimeFilter && scope.projectId === undefined
       ? prior.data.briefings
@@ -196,22 +203,27 @@ function deriveFromUnscoped(prior: CachedSnapshot, scope: Scope): UsageSnapshot 
         && (!needTimeFilter || (Date.parse(row.at) >= reqFromMs && Date.parse(row.at) < reqToMs)));
   let models: { providerId: string; modelId: string }[] = [];
   if (wantModels) {
-    if (scope.projectId === undefined && prior.includeModels) {
+    if (scope.projectId === undefined && scope.accountId === undefined && scope.quotaPoolId === undefined && prior.includeModels) {
       models = prior.data.models;
     } else {
       const seen = new Map<string, { providerId: string; modelId: string }>();
       for (const session of prior.data.sessions) {
-        if (session.coverage === "none" || (scope.projectId !== undefined && session.projectId !== scope.projectId)) continue;
+        if (session.coverage === "none"
+          || (scope.projectId !== undefined && session.projectId !== scope.projectId)
+          || (scope.accountId !== undefined && session.accountId !== scope.accountId)
+          || (scope.quotaPoolId !== undefined && session.quotaPoolId !== scope.quotaPoolId)) continue;
         for (const record of prior.data.bySession.get(session.sessionId) ?? []) {
           seen.set(`${record.providerId}\u0000${record.modelId}`, { providerId: record.providerId, modelId: record.modelId });
         }
       }
-      for (const briefing of prior.data.briefings) {
-        if (!briefing.record || (scope.projectId !== undefined && briefing.projectId !== scope.projectId)) continue;
-        seen.set(`${briefing.record.providerId}\u0000${briefing.record.modelId}`, {
-          providerId: briefing.record.providerId,
-          modelId: briefing.record.modelId,
-        });
+      if (scope.accountId === undefined && scope.quotaPoolId === undefined) {
+        for (const briefing of prior.data.briefings) {
+          if (!briefing.record || (scope.projectId !== undefined && briefing.projectId !== scope.projectId)) continue;
+          seen.set(`${briefing.record.providerId}\u0000${briefing.record.modelId}`, {
+            providerId: briefing.record.providerId,
+            modelId: briefing.record.modelId,
+          });
+        }
       }
       models = [...seen.values()];
     }

@@ -4,7 +4,7 @@ import { CONFIGURATIONS_MODULE, epochAt } from "./configuration-store.js";
 import type { EventProjector } from "./evidence/outbox.js";
 import type { EvidenceStore } from "./evidence/store.js";
 import type { EvidenceDb, EvidenceTx, RunEvent } from "./evidence/types.js";
-import { applyOutcomeCost } from "./outcome-cost.js";
+import { applyOutcomeCost, type OutcomeBillingConfig } from "./outcome-cost.js";
 import { applyScoutCompletedFinding, closeUnusedFindingWindows, reconcileRunFindingUses, taskUsesFor } from "./outcome-findings.js";
 import { modelName } from "./permission-families.js";
 import { integrationOf } from "./outcome-gauges.js";
@@ -62,18 +62,19 @@ type RowRole = RowState["role"];
 type Data = Record<string, unknown>;
 type Facts = { projectId: string; goal?: OutcomePayload["goal"]; missionId?: string; gap: boolean; source: "production" | "replay"; experimentRef: string | null };
 type Features = { area: string; kind: string | null; track?: CapabilityTrack | null; risk: string; featureVersion: number; featureMap: string };
-type Ctx = { tx: EvidenceTx; store: EvidenceStore; event: RunEvent; log: (line: string) => void; prices?: UsageConfig["prices"]; usageReady: boolean };
+type Ctx = { tx: EvidenceTx; store: EvidenceStore; event: RunEvent; log: (line: string) => void; prices?: UsageConfig["prices"]; billing?: OutcomeBillingConfig; usageReady: boolean };
 
 function saveWithCost(ctx: Ctx, row: OutcomeRow): void {
   if (ctx.usageReady && row.disposition !== "open") {
-    try { applyOutcomeCost(ctx.tx, row, ctx.prices); } catch {}
+    try { applyOutcomeCost(ctx.tx, row, ctx.prices, ctx.billing); } catch {}
   }
   saveOutcomeRow(ctx.tx, row);
 }
 
-export function outcomeProjector(store: EvidenceStore, options?: { log?: (line: string) => void; prices?: UsageConfig["prices"] }): EventProjector {
+export function outcomeProjector(store: EvidenceStore, options?: { log?: (line: string) => void; prices?: UsageConfig["prices"]; billing?: OutcomeBillingConfig }): EventProjector {
   const log = options?.log ?? ((line: string) => console.warn(line));
   const prices = options?.prices;
+  const billing = options?.billing;
   return {
     name: "outcomes",
     module: OUTCOMES_MODULE,
@@ -83,7 +84,7 @@ export function outcomeProjector(store: EvidenceStore, options?: { log?: (line: 
       if (modules[CONFIGURATIONS_MODULE] !== "ready") {
         throw new Error("The configurations module is unavailable.");
       }
-      apply({ tx, store, event, log, prices, usageReady: modules[usageModule.name] === "ready" });
+      apply({ tx, store, event, log, prices, billing, usageReady: modules[usageModule.name] === "ready" });
       if (ATTEMPT_KINDS.has(event.kind)) refreshAttempts(tx, event.runId);
       tx.run(
         "INSERT INTO outcome_state (key, value) VALUES ('last_seq', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",

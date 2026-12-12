@@ -35,6 +35,8 @@ import { agentBoundary, confirmDeadTeamRuntime, inventoryRuntimeProcesses, runti
 import { TeamError } from "./team-workspace.js";
 import { prepareMemberTrace } from "./member-traces.js";
 import { projectGithubRepository, sessionGithubGrant, sessionGithubScopeFor, type GithubGrantScope, type SessionGithubOrigin } from "./github-grants.js";
+import { materializeSessionAccountProfile, mergeRecordedRuntimeTree, resolveManagerProfileScope, resolveSessionAccountGate } from "./manager-accounts.js";
+import type { ProviderAccountRegistry } from "./provider-accounts.js";
 import {
   isEvalSession, missingTeamExecutionIdentity, resolveLaunchExecutionIdentity, sessionExecutionIdentity,
   type Config, type ControlLease, type ExecutionIdentity, type LaptopWorkspace, type Provider,
@@ -47,6 +49,8 @@ export class TeamStopRefused extends ContentError {}
 export interface CreateSession {
   requestId: string;
   provider: Provider;
+  accountId?: string;
+  providerInstanceId?: string;
   projectId: string;
   title: string;
   generatedTitle?: true;
@@ -83,30 +87,6 @@ interface TeamPermissionExpansionLedger {
   version: 1;
   requests: Record<string, StoredTeamPermissionExpansion>;
   prompts: Record<string, string>;
-}
-function mergeRecordedRuntimeTree(known: RuntimeProcess[], current: RuntimeProcess[]): RuntimeProcess[] {
-  const prior = new Map(known.map(row => [row.pid, row]));
-  const observed = new Map(current.map(row => [row.pid, row]));
-  for (const row of known) {
-    const now = observed.get(row.pid);
-    if (now && now.born !== row.born) throw new TeamError(409, "runtime-identity-changed", "A recorded process ID now belongs to a different process.");
-  }
-  const roots = new Set(known.filter(row => {
-    const now = observed.get(row.pid);
-    return now?.born === row.born && !now.state.startsWith("Z");
-  }).map(row => row.pid));
-  for (;;) {
-    const before = roots.size;
-    for (const row of current) if (roots.has(row.parent)) roots.add(row.pid);
-    if (roots.size === before) break;
-  }
-  for (const row of current) if (roots.has(row.pid)) {
-    if (row.pid <= 1 || row.pid === process.pid) throw new TeamError(409, "runtime-identity-changed", "The runtime tree contains an unsafe process identity.");
-    const old = prior.get(row.pid);
-    if (old && old.born !== row.born) throw new TeamError(409, "runtime-identity-changed", "A discovered process ID now belongs to a different process.");
-    prior.set(row.pid, row);
-  }
-  return [...prior.values()];
 }
 interface DeletedSessionReceipt {
   id: string;
@@ -155,6 +135,11 @@ export class Manager {
   private readonly staticSocketTarget: Exclude<SocketTarget, string>;
   private readonly handoffProjects = new Map<string, string>();
   private fuse?: FuseGate;
+  private providerAccounts?: ProviderAccountRegistry;
+  useProviderAccounts(registry: ProviderAccountRegistry) { this.providerAccounts = registry; }
+  resolveProfileScope(provider: Provider, projectId: string, profile?: Pick<TeamModelProfile, "accountId" | "providerInstanceId" | "quotaPoolId">) {
+    return resolveManagerProfileScope(this.config, this.providerAccounts, provider, projectId, profile);
+  }
   private readonly listedMeta = new SealedFileCache<ListedSession>((id, raw) => listedSession(unsealWith(this.key, `${id}:meta`, raw, parseStoredSession(id)).session));
   private readonly savedStatus = new SealedFileCache<SavedStatus>((id, raw, mtimeMs) => { const state = unseal<WorkerState>(this.key, `${id}:status`, raw); return { state, savedAt: new Date(mtimeMs).toISOString(), ...(state.socketPath ? { socketPath: state.socketPath } : {}), ...(state.permissionSocketPath ? { permissionSocketPath: state.permissionSocketPath } : {}) }; });
   useFuse(fuse: FuseGate) { this.fuse = fuse; }
@@ -900,12 +885,13 @@ export class Manager {
     if (!native || !args) throw new ContentError("This recording has no supported native conversation to resume");
     if (session.workspace) throw new ContentError("Recover this hybrid workspace with the laptop CLI before starting a new runtime");
     const request: ManagedCreateSession = { requestId, provider: session.provider, projectId: session.projectId,
+      ...(session.accountId ? { accountId: session.accountId } : {}), ...(session.providerInstanceId ? { providerInstanceId: session.providerInstanceId } : {}),
       title: session.title, prompt: "", nativeArgs: args, resumedFrom: sessionId, resumeNativeSession: native, ...(session.codeMode === true ? { recordedCodeMode: true as const } : {}) };
     if (project) {
       const cwd = relative(realpathSync(project.path), session.cwd);
       if (cwd) request.cwd = cwd;
     }
-    return this.serializeConversation(`${session.provider}:${native.id}`, async () => {
+    return this.serializeConversation(`${session.provider}:${session.continuationId ?? "default"}:${native.id}`, async () => {
       const existingTarget = this.sessionDirEntry(requestId);
       if (existingTarget && existsSync(join(this.config.stateDir, "sessions", existingTarget, "meta.sealed")))
         return remember(await this.createOnce(request, false, github));
@@ -973,6 +959,8 @@ export class Manager {
     if (!project) throw new Error("Unknown project");
     if (request.provider === "demo" && !this.config.enableDemo)
       throw new Error("Demo is disabled");
+    const accountGate = resolveSessionAccountGate(this.config, this.key, this.providerAccounts, { provider: request.provider, project, accountId: request.accountId, providerInstanceId: request.providerInstanceId, teamModelProfile: request.teamModelProfile });
+    if (accountGate.registry) this.providerAccounts = accountGate.registry;
     const assertHostLoad = () => { const hold = request.team ? this.hostLoad.held() : undefined; if (hold) throw new LaunchHeldError(hold); };
     assertHostLoad();
     await this.reserveCreateSlot(id, request.team?.role === "permission-coordinator");
@@ -990,8 +978,9 @@ export class Manager {
         if (!admission.ok) throw new TeamError(409, "fuse-open", fuseReason("open" in admission ? admission.open : "write-failed"));
       }
       if (!request.team && [...this.handoffProjects.values()].some(path => handoffPathsOverlap(path, realpathSync(project.path)))) throw new ContentError("This project is capturing an accepted team handoff");
-      const configuredProfile = sessionAgentProfile(this.config, request.provider, executionIdentity);
-      if (!configuredProfile) throw new Error("Provider is not configured on this host");
+      const rawProfile = sessionAgentProfile(this.config, request.provider, executionIdentity);
+      if (!rawProfile) throw new Error("Provider is not configured on this host");
+      const { profile: configuredProfile, providerAccountEnv } = materializeSessionAccountProfile(this.config, rawProfile, accountGate.selection);
       if (request.provider === "antigravity") assertFreshAntigravityProfile(configuredProfile);
       const openCodeLaunch = reviewerCommand("opencode", configuredProfile);
       const openCode = request.provider === "opencode" && (request.localUi || request.team || request.teamModelProfile) ? await readOpenCodeVersion(openCodeLaunch) : undefined;
@@ -1015,6 +1004,9 @@ export class Manager {
         executionLocation: request.workspace ? "laptop" : "cloud",
         ...(request.resumedFrom ? { resumedFrom: request.resumedFrom, resumeNativeSession: request.resumeNativeSession } : {}),
         provider: request.provider,
+        ...(accountGate.selection
+          ? { accountId: accountGate.selection.accountId, providerInstanceId: accountGate.selection.providerInstanceId, continuationId: accountGate.selection.continuationId, quotaPoolId: accountGate.selection.quotaPoolId, accountBindingVersion: accountGate.selection.bindingVersion }
+          : { ...(request.teamModelProfile?.accountId ? { accountId: request.teamModelProfile.accountId } : {}), ...(request.teamModelProfile?.providerInstanceId ? { providerInstanceId: request.teamModelProfile.providerInstanceId } : {}), ...(request.teamModelProfile?.quotaPoolId ? { quotaPoolId: request.teamModelProfile.quotaPoolId } : {}) }),
         model: nativeOpenCode ? nativeOpenCode.model : launchModel(request, profile),
         title: request.title,
         ...(request.generatedTitle ? { generatedTitle: true as const } : {}),
@@ -1094,6 +1086,7 @@ export class Manager {
           executionIdentity,
           profile: launchProfile,
           openCodeMemberEnv,
+          ...(providerAccountEnv ? { providerAccountEnv } : {}),
           stateDir: this.config.stateDir,
           runDir: this.config.runDir, ...(this.socketDir !== this.config.runDir ? { socketDir: this.socketDir } : {}),
           key: this.key.toString("base64"),

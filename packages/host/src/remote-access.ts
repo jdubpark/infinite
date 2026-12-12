@@ -61,7 +61,8 @@ function allowedPath(method: RemoteMethod, path: string): boolean {
   if (method === "POST" && rawPathname === "/api/permissions/marks") return true;
   if (method === "GET" && rawPathname === "/api/halt") return true;
   if (method === "GET" && rawPathname === "/api/fuse") return true;
-  if (method === "GET" && ["/api/usage", "/api/usage/daily", "/api/usage/models", "/api/usage/projects", "/api/usage/repair-loops", "/api/usage/interrupted-tasks"].includes(rawPathname)) return true;
+  if (method === "GET" && ["/api/usage", "/api/usage/daily", "/api/usage/models", "/api/usage/projects", "/api/usage/repair-loops", "/api/usage/interrupted-tasks", "/api/provider-accounts", "/api/quota-pools"].includes(rawPathname)) return true;
+  if (method === "POST" && rawPathname === "/api/quota-pools/refresh") return true;
   if (method === "GET" && raw.length === 4 && raw[1] === "usage" && raw[2] === "projects" && PROJECT_ID.test(decoded[3])) return true;
   if (method === "POST" && rawPathname === "/api/usage/balances/refresh") return true;
   if (method === "PUT" && raw.length === 5 && raw[1] === "usage" && raw[2] === "accounts" && raw[4] === "plan") return true;
@@ -122,7 +123,7 @@ function allowedPath(method: RemoteMethod, path: string): boolean {
   }
   if (raw[1] === "sessions" && raw.length >= 3 && raw.length <= 4 && UUID.test(decoded[2])) {
     if (raw.length === 3) return method === "GET" || method === "DELETE";
-    return method === "GET" ? ["events", "messages", "summary", "file", "handoff", "context"].includes(raw[3])
+    return method === "GET" ? ["events", "messages", "conversation-snapshot", "command-output", "summary", "file", "handoff", "context"].includes(raw[3])
       : method === "POST" && ["control", "input", "answer", "key", "stop", "resize", "resume", "archive"].includes(raw[3]);
   }
   return false;

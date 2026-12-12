@@ -3,16 +3,19 @@ import type { ClientApi } from "./client-api.js";
 import type { DailyDigest, DigestItemKind } from "./daily-digest.js";
 import { haltLines } from "./halt-cli.js";
 import type { HaltView } from "./halt/service.js";
+import { fetchProviderAccountsOptional, formatQuotaWindowLines } from "./tui-accounts.js";
 import type { TuiAuthorityKind, TuiPendingMutation, TuiTranscriptCell } from "./tui-types.js";
 import { formatUsd } from "./usage.js";
 import type { UsageSummary } from "./usage-service.js";
+import type { ProviderAccountsResponse, QuotaSnapshot } from "./wave-p0-types.js";
 
 const clean = (value: unknown) => String(value ?? "").replace(/[\x00-\x1f\x7f-\x9f]/g, " ").trim();
 
-function makeCell(
+export function makeCell(
   authority: TuiAuthorityKind,
   headline: string,
   lines: string[] = [],
+  taskIdentity?: string,
   at = new Date().toISOString(),
 ): TuiTranscriptCell {
   return {
@@ -21,6 +24,7 @@ function makeCell(
     authority,
     headline: clean(headline),
     lines: lines.map(line => clean(line)).filter(Boolean),
+    ...(taskIdentity ? { taskIdentity } : {}),
   };
 }
 
@@ -106,13 +110,17 @@ export async function runDigestQuery(api: ClientApi, windowHours = 24): Promise<
   }
   const cells: TuiTranscriptCell[] = [makeCell("system-notice", summary)];
   for (const item of digest.items.slice(0, 15)) {
-    cells.push(makeCell(authorityForDigestKind(item.kind), item.title, [item.summary], item.at));
+    cells.push(makeCell(authorityForDigestKind(item.kind), item.title, [item.summary], undefined, item.at));
   }
   return cells;
 }
 
-export async function runUsageQuery(api: ClientApi): Promise<TuiTranscriptCell> {
-  const summary = await api.json<UsageSummary>("/usage");
+type EnrichedUsageSummary = UsageSummary & { quotaPools?: QuotaSnapshot[] };
+
+export function formatUsageCell(
+  summary: EnrichedUsageSummary,
+  providerAccounts?: ProviderAccountsResponse,
+): TuiTranscriptCell {
   const money = (value: { usd: number; unpriced: number }) => `${value.unpriced ? "≥ " : ""}$${formatUsd(value.usd)}`;
   const headline = `Usage · month ${money(summary.month.spent)} · previous ${money(summary.month.previous)} · plans $${formatUsd(summary.month.plansUsd)}`;
   const lines: string[] = [`Unmeasured sessions: ${summary.month.unmeasuredSessions}`];
@@ -123,7 +131,50 @@ export async function runUsageQuery(api: ClientApi): Promise<TuiTranscriptCell> 
       lines.push(`${provider}: $${formatUsd(entry.spent.cost)} across ${entry.spent.messages} steps`);
     }
   }
+  const poolById = new Map<string, QuotaSnapshot>();
+  for (const pool of providerAccounts?.quotaPools ?? []) {
+    poolById.set(pool.quotaPoolId, pool);
+  }
+  for (const pool of summary.quotaPools ?? []) {
+    poolById.set(pool.quotaPoolId, pool);
+  }
+  const shownPools = new Set<string>();
+  for (const account of summary.accounts ?? []) {
+    const quota = account.quota ?? (account.quotaPoolId ? poolById.get(account.quotaPoolId) : undefined);
+    if (account.kind !== "subscription" && !quota) continue;
+    const accountLine = [
+      `account ${clean(account.id)}${account.label ? ` (${clean(account.label)})` : ""}`,
+      account.provider ? clean(account.provider) : "",
+      account.kind,
+      account.quotaPoolId ? `pool ${clean(account.quotaPoolId)}` : "",
+      account.planUsd !== undefined ? `$${formatUsd(account.planUsd)}` : "",
+      account.month ? `month ${money(account.month)}` : "",
+    ].filter(Boolean).join(" · ");
+    lines.push(accountLine);
+    if (quota) {
+      shownPools.add(quota.quotaPoolId);
+      for (const line of formatQuotaWindowLines(quota)) {
+        lines.push(`  ${line}`);
+      }
+    }
+  }
+  for (const pool of poolById.values()) {
+    if (shownPools.has(pool.quotaPoolId)) continue;
+    lines.push(...formatQuotaWindowLines(pool));
+  }
   return makeCell("host-receipt", headline, lines);
+}
+
+export async function runUsageQuery(
+  api: ClientApi,
+  providerAccounts?: ProviderAccountsResponse,
+): Promise<TuiTranscriptCell> {
+  const summary = await api.json<EnrichedUsageSummary>("/usage");
+  const hasInlineQuota = Boolean(summary.quotaPools?.length || summary.accounts?.some(account => account.quota));
+  const fallbackAccounts = !hasInlineQuota && providerAccounts === undefined
+    ? await fetchProviderAccountsOptional(api)
+    : undefined;
+  return formatUsageCell(summary, providerAccounts ?? fallbackAccounts);
 }
 
 export function prepareSignalMutation(projectId: string, rawText: string, restoreDraft?: string): TuiPendingMutation {

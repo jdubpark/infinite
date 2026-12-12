@@ -15,6 +15,7 @@ import { mcpConfigSchema } from "./mcp-types.js";
 import { egressConfigSchema } from "./egress.js";
 import { MirroredProjects } from "./mirrored-projects.js";
 import { memberTraceSettingsSchema } from "./member-traces.js";
+import { ACCOUNT_ID_REGEX, providerAccountsConfigSchema } from "./wave-p0-types.js";
 
 export { hostUsesSplitIdentity, missingTeamExecutionIdentity, profileUsesSplitIdentity };
 export const DEFAULT_HOOKS = { claude: true, codex: false } as const;
@@ -90,6 +91,7 @@ const schema = z
     remote: z.object({ enabled: z.boolean(), relay: z.object({ url: z.url(), tokenFile: z.string().refine(isAbsolute) }).strict().optional() }).strict().optional(),
     deployment: z.unknown().optional(),
     usage: usageConfigSchema.optional(),
+    providerAccounts: providerAccountsConfigSchema.optional(),
     sync: z.object({ sharedGroup: z.boolean().optional(), homeDir: z.string().refine(isAbsolute).optional() }).strict().optional(),
     source: z.object({ mirrorDir: z.string().refine(isAbsolute).optional(), refreshMinutes: z.number().int().min(1).max(1440).optional(), remoteOverrides: z.record(z.string(), z.string()).optional() }).strict().optional(),
     github: z.object({ reviewFeedback: reviewFeedbackConfigSchema.optional() }).strict().optional(),
@@ -156,6 +158,7 @@ const schema = z
           id: z.string().regex(/^[a-z0-9-]+$/),
           name: z.string(),
           path: z.string(),
+          authorizedAccounts: z.array(z.string().regex(ACCOUNT_ID_REGEX)).max(64).optional(),
           team: teamProjectSchema.optional(),
           linear: z.object({ teamId: z.uuid(), projectId: z.uuid().optional() }).strict().optional(),
           source: projectSourceSchema.optional(),

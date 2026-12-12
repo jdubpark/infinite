@@ -119,10 +119,30 @@ function gateActive(gate: TuiHostSnapshot["halted"], project: TuiProjectChoice |
     id === project.groupId || id === project.repoProjectId || id === project.checkoutId)));
 }
 
+function quotaPills(snapshot: TuiHostSnapshot): Row {
+  const pools = snapshot.quotaPools ?? snapshot.providerAccounts?.quotaPools ?? [];
+  const pills: Row = [];
+  for (const pool of pools) {
+    if (pool.status === "limited") {
+      pills.push(span(` [pool:${pool.quotaPoolId} LIMITED]`, "danger"));
+      continue;
+    }
+    const maxUsed = pool.windows.reduce(
+      (max, win) => (Number.isFinite(win.usedPercent) ? Math.max(max, win.usedPercent) : max),
+      0,
+    );
+    if (maxUsed >= 80) {
+      pills.push(span(` [pool:${pool.quotaPoolId} ${Math.round(maxUsed)}%]`, "amber"));
+    }
+  }
+  return pills.slice(0, 2);
+}
+
 function hostHeader(snapshot: TuiHostSnapshot, project: TuiProjectChoice | undefined, columns: number): Row {
   const gate: Row = [];
   if (gateActive(snapshot.halted, project)) gate.push(span(" [HALTED]", "danger"));
   if (gateActive(snapshot.fuseOpen, project)) gate.push(span(" [FUSE OPEN]", "danger"));
+  gate.push(...quotaPills(snapshot));
   const count = snapshot.decisionQueue.length;
   const inbox = span(count ? `● ${count} needs input` : "0 waiting", count ? "amber" : "muted");
   const brand = span("◆ Infinite", "accent");

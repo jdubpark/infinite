@@ -23,6 +23,7 @@ import { questionInterruptSchema } from "./autonomous-questions.js";
 import type { RoutingKnobs, RoutingPoint, TeamRunRouting } from "./routing-types.js";
 import type { Prompt, AnswerResult } from "@infinite/attention";
 import type { Receipt, Provider } from "./types.js";
+import { ACCOUNT_ID_REGEX } from "./wave-p0-types.js";
 import type { LinearTrackingView } from "./linear-types.js";
 import type { UsageTotals } from "./usage.js";
 import type { UsageRollup } from "./team-usage.js";
@@ -248,6 +249,7 @@ export const teamVerificationSchema = z.object({
   checks: z.array(teamCommandSchema).min(1).max(8),
 }).strict();
 export type TeamVerification = z.infer<typeof teamVerificationSchema>;
+const accountBindingId = z.string().regex(ACCOUNT_ID_REGEX);
 const modelProfileFields = {
   id: z.string().regex(ID_RE),
   label: z.string().trim().min(1).max(100),
@@ -256,18 +258,33 @@ const modelProfileFields = {
   dataUse: z.enum(["standard", "contributor"]).optional(),
   limitFallback: z.string().regex(ID_RE).optional(),
   tracks: z.array(capabilityTrackSchema).min(1).max(9).optional(),
+  accountId: accountBindingId.optional(),
+  providerInstanceId: accountBindingId.optional(),
+  quotaPoolId: accountBindingId.optional(),
 };
 const effort = z.enum(["low", "medium", "high", "xhigh", "max"]);
-export const claudeTeamModelProfileSchema = z.object({ id: modelProfileFields.id, label: modelProfileFields.label, provider: z.literal("claude"), model: modelProfileFields.model, effort, tier: modelProfileFields.tier, dataUse: modelProfileFields.dataUse, limitFallback: modelProfileFields.limitFallback, tracks: modelProfileFields.tracks }).strict();
+export const claudeTeamModelProfileSchema = z.object({ id: modelProfileFields.id, label: modelProfileFields.label, provider: z.literal("claude"), model: modelProfileFields.model, effort, tier: modelProfileFields.tier, dataUse: modelProfileFields.dataUse, limitFallback: modelProfileFields.limitFallback, tracks: modelProfileFields.tracks, accountId: modelProfileFields.accountId, providerInstanceId: modelProfileFields.providerInstanceId, quotaPoolId: modelProfileFields.quotaPoolId }).strict();
 export type ClaudeTeamModelProfile = z.infer<typeof claudeTeamModelProfileSchema>;
 export const antigravityTeamModelProfileSchema = claudeTeamModelProfileSchema.extend({ provider: z.literal("antigravity") });
 export const teamModelProfileSchema = z.discriminatedUnion("provider", [
   claudeTeamModelProfileSchema,
   antigravityTeamModelProfileSchema,
-  z.object({ id: modelProfileFields.id, label: modelProfileFields.label, provider: z.literal("codex"), model: modelProfileFields.model, effort, tier: modelProfileFields.tier, dataUse: modelProfileFields.dataUse, limitFallback: modelProfileFields.limitFallback, tracks: modelProfileFields.tracks }).strict(),
-  z.object({ id: modelProfileFields.id, label: modelProfileFields.label, provider: z.literal("opencode"), model: z.string().max(180).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$/), variant: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/).optional(), tier: modelProfileFields.tier, dataUse: modelProfileFields.dataUse, limitFallback: modelProfileFields.limitFallback, tracks: modelProfileFields.tracks }).strict(),
+  z.object({ id: modelProfileFields.id, label: modelProfileFields.label, provider: z.literal("codex"), model: modelProfileFields.model, effort, tier: modelProfileFields.tier, dataUse: modelProfileFields.dataUse, limitFallback: modelProfileFields.limitFallback, tracks: modelProfileFields.tracks, accountId: modelProfileFields.accountId, providerInstanceId: modelProfileFields.providerInstanceId, quotaPoolId: modelProfileFields.quotaPoolId }).strict(),
+  z.object({ id: modelProfileFields.id, label: modelProfileFields.label, provider: z.literal("opencode"), model: z.string().max(180).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$/), variant: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/).optional(), tier: modelProfileFields.tier, dataUse: modelProfileFields.dataUse, limitFallback: modelProfileFields.limitFallback, tracks: modelProfileFields.tracks, accountId: modelProfileFields.accountId, providerInstanceId: modelProfileFields.providerInstanceId, quotaPoolId: modelProfileFields.quotaPoolId }).strict(),
 ]);
 export type TeamModelProfile = z.infer<typeof teamModelProfileSchema>;
+export function sameQuotaScope(
+  a: Pick<TeamModelProfile, "provider" | "accountId" | "quotaPoolId">,
+  b: Pick<TeamModelProfile, "provider" | "accountId" | "quotaPoolId">,
+): boolean {
+  if (a.provider !== b.provider) return false;
+  if (a.quotaPoolId && b.quotaPoolId && a.quotaPoolId !== b.quotaPoolId) return false;
+  if (a.accountId && b.accountId && a.accountId !== b.accountId) return false;
+  const aScope = a.quotaPoolId ? `pool:${a.quotaPoolId}` : a.accountId ? `acct:${a.accountId}` : undefined;
+  const bScope = b.quotaPoolId ? `pool:${b.quotaPoolId}` : b.accountId ? `acct:${b.accountId}` : undefined;
+  if (aScope && bScope && aScope !== bScope) return false;
+  return true;
+}
 export const teamLineupSchema = z.object({
   coordinator: teamModelProfileSchema,
   integrator: teamModelProfileSchema,
@@ -297,7 +314,7 @@ export const teamLineupSchema = z.object({
   const identities = new Map<string, string>();
   const profiles = lineupProfiles(lineup);
   for (const profile of [...profiles, ...(lineup.judge ? [lineup.judge] : [])]) {
-    const identity = JSON.stringify([profile.provider, profile.model, profile.provider === "opencode" ? profile.variant : profile.effort, profile.tier, profile.dataUse ?? "standard", profile.limitFallback ?? null, profile.tracks ?? null]);
+    const identity = JSON.stringify([profile.provider, profile.model, profile.provider === "opencode" ? profile.variant : profile.effort, profile.tier, profile.dataUse ?? "standard", profile.limitFallback ?? null, profile.tracks ?? null, profile.accountId ?? null, profile.providerInstanceId ?? null, profile.quotaPoolId ?? null]);
     if (identities.has(profile.id) && identities.get(profile.id) !== identity)
       context.addIssue({ code: "custom", message: "A profile ID must identify the same provider, model, and effort throughout a lineup" });
     identities.set(profile.id, identity);
@@ -321,7 +338,7 @@ export const teamLineupSchema = z.object({
       if (!target) { context.addIssue({ code: "custom", message: `Limit fallback "${current.limitFallback}" of "${current.id}" is not a profile in this lineup` }); break; }
       if (permissionReviewerChain && target.provider !== "claude")
         context.addIssue({ code: "custom", message: "A permission reviewer limit fallback must use Claude Code." });
-      if (target.provider === current.provider) { context.addIssue({ code: "custom", message: `Limit fallback "${target.id}" of "${current.id}" must use a different provider` }); break; }
+      if (sameQuotaScope(target, current)) { context.addIssue({ code: "custom", message: `Limit fallback "${target.id}" of "${current.id}" must use a different provider` }); break; }
       if (current.tier === "strong" && target.tier !== "strong") { context.addIssue({ code: "custom", message: `Strong profile "${current.id}" must fall back to a strong profile` }); break; }
       if (seen.has(target.id)) { context.addIssue({ code: "custom", message: `Limit fallback chain from "${profile.id}" revisits "${target.id}"` }); break; }
       if (hop >= 2 && target.limitFallback) { context.addIssue({ code: "custom", message: `Limit fallback chain from "${profile.id}" is longer than two hops` }); break; }
@@ -431,13 +448,60 @@ export function memberLimit(run: Pick<TeamRun, "goal" | "handoff" | "reads">): n
   return ((run.goal ?? run.handoff)?.maxMembers ?? 60) + readMemberAttempts(run);
 }
 export type LimitFallbackEligibility = (profile: TeamModelProfile) => boolean | "last-resort";
-export function resolveLimitFallback(lineup: LineupShape, profileId: string, limited: Set<Provider>, eligible?: LimitFallbackEligibility): TeamModelProfile | undefined {
+export type ProfileScopeResolver = (profile: TeamModelProfile) => Pick<TeamModelProfile, "accountId" | "providerInstanceId" | "quotaPoolId"> | undefined;
+function withProfileScope(profile: TeamModelProfile, resolveScope?: ProfileScopeResolver): TeamModelProfile {
+  const resolved = resolveScope?.(profile);
+  if (!resolved) return profile;
+  const accountId = profile.accountId ?? resolved.accountId;
+  const quotaPoolId = profile.quotaPoolId ?? resolved.quotaPoolId;
+  if (accountId === profile.accountId && quotaPoolId === profile.quotaPoolId) return profile;
+  return {
+    ...profile,
+    ...(accountId !== undefined ? { accountId } : {}),
+    ...(quotaPoolId !== undefined ? { quotaPoolId } : {}),
+  };
+}
+function isProfileLimited(profile: TeamModelProfile, limited: ReadonlySet<string>, resolveScope?: ProfileScopeResolver): boolean {
+  const scoped = withProfileScope(profile, resolveScope);
+  if (limited.has(scoped.provider)) return true;
+  if (scoped.quotaPoolId && limited.has(`${scoped.provider}:${scoped.quotaPoolId}`)) return true;
+  if (scoped.accountId && limited.has(`${scoped.provider}:acct:${scoped.accountId}`)) return true;
+  return false;
+}
+export function limitMatchesMember(
+  limit: { provider: Provider; quotaPoolId?: string; accountId?: string },
+  memberProvider: Provider,
+  profile?: Pick<TeamModelProfile, "quotaPoolId" | "accountId">,
+): boolean {
+  if (limit.provider !== memberProvider) return false;
+  if (limit.quotaPoolId !== undefined) return profile?.quotaPoolId === limit.quotaPoolId;
+  if (limit.accountId !== undefined) return profile?.accountId === limit.accountId;
+  return true;
+}
+export function matchingMemberLimit<T extends { provider: Provider; quotaPoolId?: string; accountId?: string }>(
+  limits: readonly T[],
+  memberProvider: Provider,
+  profile?: Pick<TeamModelProfile, "quotaPoolId" | "accountId">,
+): T | undefined {
+  return limits.find(limit => limit.provider === memberProvider && (
+    (limit.quotaPoolId !== undefined && profile?.quotaPoolId === limit.quotaPoolId)
+    || (limit.quotaPoolId === undefined && limit.accountId !== undefined && profile?.accountId === limit.accountId)
+  )) ?? limits.find(limit => limit.provider === memberProvider && limit.quotaPoolId === undefined && limit.accountId === undefined);
+}
+function resolveFallbackWith(
+  lineup: LineupShape,
+  profileId: string,
+  limited: ReadonlySet<string>,
+  eligible?: LimitFallbackEligibility,
+  blocked?: (profile: TeamModelProfile) => boolean,
+  resolveScope?: ProfileScopeResolver,
+): TeamModelProfile | undefined {
   const profiles = lineupProfiles(lineup);
   let current = profiles.find(profile => profile.id === profileId);
   let lastResort: TeamModelProfile | undefined;
   for (let hop = 0; hop < 2 && current?.limitFallback; hop++) {
     const next = profiles.find(profile => profile.id === current!.limitFallback);
-    if (next && !limited.has(next.provider)) {
+    if (next && !isProfileLimited(next, limited, resolveScope) && !blocked?.(next)) {
       const match = eligible?.(next) ?? true;
       if (match === true) return next;
       if (match === "last-resort") lastResort ??= next;
@@ -446,8 +510,41 @@ export function resolveLimitFallback(lineup: LineupShape, profileId: string, lim
   }
   return lastResort;
 }
-export function switchFallback(lineup: TeamLineup, profileId: string, provider: Provider, limited: Set<Provider>, eligible?: LimitFallbackEligibility): TeamModelProfile | undefined {
-  return resolveLimitFallback(lineup, profileId, new Set([...limited, provider]), eligible);
+export function resolveLimitFallback(
+  lineup: LineupShape,
+  profileId: string,
+  limited: ReadonlySet<string>,
+  eligible?: LimitFallbackEligibility,
+  resolveScope?: ProfileScopeResolver,
+): TeamModelProfile | undefined {
+  return resolveFallbackWith(lineup, profileId, limited, eligible, undefined, resolveScope);
+}
+export function switchFallback(
+  lineup: TeamLineup,
+  profileId: string,
+  provider: Provider,
+  limited: ReadonlySet<string>,
+  eligible?: LimitFallbackEligibility,
+  originScope?: Pick<TeamModelProfile, "accountId" | "quotaPoolId">,
+  resolveScope?: ProfileScopeResolver,
+): TeamModelProfile | undefined {
+  const origin = lineupProfiles(lineup).find(profile => profile.id === profileId);
+  const originScoped = origin ? withProfileScope(origin, resolveScope) : undefined;
+  const effectiveOrigin = originScoped
+    ? {
+        ...originScoped,
+        ...(originScope?.accountId !== undefined ? { accountId: originScope.accountId } : {}),
+        ...(originScope?.quotaPoolId !== undefined ? { quotaPoolId: originScope.quotaPoolId } : {}),
+      }
+    : undefined;
+  return resolveFallbackWith(
+    lineup,
+    profileId,
+    limited,
+    eligible,
+    candidate => effectiveOrigin ? sameQuotaScope(effectiveOrigin, withProfileScope(candidate, resolveScope)) : candidate.provider === provider,
+    resolveScope,
+  );
 }
 export const createTeamSchema = z.object({
   requestId: z.uuid(),

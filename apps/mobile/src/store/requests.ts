@@ -1,6 +1,6 @@
 import { useCallback, useSyncExternalStore } from "react";
 
-export type CreationRequest = { requestId: string; backend: "infinite" | "cmux"; provider: string; projectId: string; title: string; prompt: string };
+export type CreationRequest = { requestId: string; backend: "infinite" | "cmux"; provider: string; projectId: string; title: string; prompt: string; accountId?: string; providerInstanceId?: string };
 export type LifecycleRequest = { requestId: string; action: "stop" | "resume" };
 export type TeamCreationRequest = { requestId: string; projectId: string; provider: string; useConfiguredLineup?: boolean; title: string; objective: string };
 export type GoalCreationRequest = {

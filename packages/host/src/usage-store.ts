@@ -28,6 +28,8 @@ export interface LedgerHeader {
   profileId?: string;
   purpose?: SessionPurpose;
   configId?: string;
+  accountId?: string;
+  quotaPoolId?: string;
 }
 export interface LedgerState extends LedgerCoverage {
   cursor: number;
@@ -51,8 +53,10 @@ export interface StoredSession extends LedgerState {
   profileId?: string;
   purpose?: SessionPurpose;
   configId?: string;
+  accountId?: string;
+  quotaPoolId?: string;
 }
-export type SealedSession = { provider: Provider; projectId: string; createdAt: string; lastActiveAt?: string; measured: boolean; team?: TeamAssignment; profileId?: string; exited?: true };
+export type SealedSession = { provider: Provider; projectId: string; createdAt: string; lastActiveAt?: string; measured: boolean; team?: TeamAssignment; profileId?: string; accountId?: string; quotaPoolId?: string; exited?: true };
 export type SealedLedger = { cursors: Record<string, number>; sessions: Record<string, SealedSession>; rows: Record<string, UsageRecord>; briefings: Record<string, { projectId: string; at: string; record?: UsageRecord }> };
 
 const OPAQUE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
@@ -69,7 +73,7 @@ const TOKEN_CLASSES = ["input", "output", "reasoning", "cacheRead", "cacheWrite"
 
 const SESSION_COLUMNS = ["session_id", "provider", "project_ref", "created_at", "last_active_at", "coverage", "coverage_reason",
   "journaled_coverage", "journaled_reason", "final_drain", "run_id", "member_id", "revision", "role", "task_key", "profile_id",
-  "purpose", "config_id", "journal_cursor", "records_seen", "records_refused", "exited"] as const;
+  "purpose", "config_id", "account_id", "quota_pool_id", "journal_cursor", "records_seen", "records_refused", "exited"] as const;
 const RECORD_COLUMNS = ["record_key", "provider", "session_id", "completed_at", "model_ref", "model_source", "input", "output",
   "reasoning", "cache_read", "cache_write", "cache_write_1h", "reported_cost", "secondary"] as const;
 const BRIEFING_COLUMNS = ["briefing_key", "project_ref", "at", "model_ref", "model_source", "input", "output", "reasoning",
@@ -94,7 +98,7 @@ const SCHEMA = [
     created_at TEXT NOT NULL, last_active_at TEXT,
     coverage TEXT NOT NULL, coverage_reason TEXT, journaled_coverage TEXT, journaled_reason TEXT, final_drain TEXT,
     run_id TEXT, member_id TEXT, revision INTEGER, role TEXT, task_key TEXT,
-    profile_id TEXT, purpose TEXT, config_id TEXT,
+    profile_id TEXT, purpose TEXT, config_id TEXT, account_id TEXT, quota_pool_id TEXT,
     journal_cursor INTEGER NOT NULL DEFAULT 0, records_seen INTEGER NOT NULL DEFAULT 0,
     records_refused INTEGER NOT NULL DEFAULT 0, exited INTEGER NOT NULL DEFAULT 0
   )`,
@@ -117,19 +121,26 @@ const SCHEMA = [
 
 export const usageModule: EvidenceModule = {
   name: "usage",
-  version: 2,
+  version: 3,
   readVersion: 1,
   migrate(tx, from) {
     if (from === 0) for (const sql of SCHEMA) tx.exec(sql);
     if (from === 1) tx.exec("DROP INDEX usage_records_by_session; DROP INDEX usage_records_by_time");
-    tx.exec(`CREATE INDEX usage_records_by_session_time ON usage_records (session_id, ${utcSortKey("completed_at")}, completed_at)`);
-    tx.exec(`CREATE INDEX usage_records_by_time ON usage_records (${utcSortKey("completed_at")}, completed_at)`);
-    tx.exec("CREATE INDEX usage_records_by_model ON usage_records (model_ref)");
-    tx.exec("CREATE INDEX usage_briefings_by_model ON usage_briefings (model_ref)");
-    tx.exec(`CREATE INDEX usage_briefings_by_time ON usage_briefings (${utcSortKey("at")}, at)`);
-    tx.exec(`CREATE INDEX usage_briefings_by_project_time ON usage_briefings (project_ref, ${utcSortKey("at")}, at)`);
-    tx.exec("CREATE INDEX usage_sessions_by_provider ON usage_sessions (provider)");
-    tx.exec("CREATE INDEX usage_sessions_by_task ON usage_sessions (run_id, task_key, revision)");
+    if (from > 0 && from < 3) {
+      const sessionSql = tx.get<{ sql: string }>("SELECT sql FROM sqlite_master WHERE type='table' AND name='usage_sessions'")?.sql ?? "";
+      if (!/\baccount_id\b/.test(sessionSql)) tx.exec("ALTER TABLE usage_sessions ADD COLUMN account_id TEXT");
+      if (!/\bquota_pool_id\b/.test(sessionSql)) tx.exec("ALTER TABLE usage_sessions ADD COLUMN quota_pool_id TEXT");
+    }
+    tx.exec(`CREATE INDEX IF NOT EXISTS usage_records_by_session_time ON usage_records (session_id, ${utcSortKey("completed_at")}, completed_at)`);
+    tx.exec(`CREATE INDEX IF NOT EXISTS usage_records_by_time ON usage_records (${utcSortKey("completed_at")}, completed_at)`);
+    tx.exec("CREATE INDEX IF NOT EXISTS usage_records_by_model ON usage_records (model_ref)");
+    tx.exec("CREATE INDEX IF NOT EXISTS usage_briefings_by_model ON usage_briefings (model_ref)");
+    tx.exec(`CREATE INDEX IF NOT EXISTS usage_briefings_by_time ON usage_briefings (${utcSortKey("at")}, at)`);
+    tx.exec(`CREATE INDEX IF NOT EXISTS usage_briefings_by_project_time ON usage_briefings (project_ref, ${utcSortKey("at")}, at)`);
+    tx.exec("CREATE INDEX IF NOT EXISTS usage_sessions_by_provider ON usage_sessions (provider)");
+    tx.exec("CREATE INDEX IF NOT EXISTS usage_sessions_by_task ON usage_sessions (run_id, task_key, revision)");
+    tx.exec("CREATE INDEX IF NOT EXISTS usage_sessions_by_account ON usage_sessions (account_id)");
+    tx.exec("CREATE INDEX IF NOT EXISTS usage_sessions_by_quota_pool ON usage_sessions (quota_pool_id)");
   },
   counts(db) {
     const row = db.get<{ sessions: number; records: number; briefings: number }>(
@@ -216,6 +227,8 @@ export function writeSession(tx: EvidenceTx, header: LedgerHeader, state: Ledger
   if (typeof header.projectId !== "string" || !createdAt || lastActiveAt === undefined) return false;
   if (team && (!opaque(team.runId) || !opaque(team.memberId) || !isCount(team.revision))) return false;
   if (header.profileId !== undefined && !opaque(header.profileId)) return false;
+  if (header.accountId !== undefined && !opaque(header.accountId)) return false;
+  if (header.quotaPoolId !== undefined && !opaque(header.quotaPoolId)) return false;
   if (header.purpose !== undefined && !SESSION_PURPOSES.includes(header.purpose)) return false;
   if (!COVERAGES.includes(state.coverage) || !isCount(state.cursor) || !isCount(state.seen) || !isCount(state.refused)) return false;
   if (state.reason !== undefined && !REASON.test(state.reason) && state.reason !== "running") return false;
@@ -223,6 +236,9 @@ export function writeSession(tx: EvidenceTx, header: LedgerHeader, state: Ledger
   if (journaled && (!COVERAGES.includes(journaled.coverage) || (journaled.reason !== undefined && !REASON.test(journaled.reason))
     || (journaled.finalDrain !== undefined && !FINAL_DRAINS.includes(journaled.finalDrain)))) return false;
   const projectRef = ensureProject(tx, header.projectId);
+  const priorScope = header.accountId !== undefined || header.quotaPoolId !== undefined
+    ? tx.get<{ account_id: string | null; quota_pool_id: string | null }>("SELECT account_id, quota_pool_id FROM usage_sessions WHERE session_id=?", header.sessionId)
+    : undefined;
   const values = [
     header.sessionId,
     header.provider,
@@ -242,12 +258,20 @@ export function writeSession(tx: EvidenceTx, header: LedgerHeader, state: Ledger
     header.profileId ?? null,
     header.purpose ?? (team ? "work" : null),
     header.configId !== undefined && CONFIG_ID.test(header.configId) ? header.configId : null,
+    header.accountId ?? null,
+    header.quotaPoolId ?? null,
     state.cursor,
     state.seen,
     state.refused,
     state.exited ? 1 : 0,
   ];
   tx.run(upsert("usage_sessions", SESSION_COLUMNS, "session_id"), ...values);
+  if (priorScope && header.quotaPoolId && priorScope.quota_pool_id !== header.quotaPoolId) {
+    bumpUsageMeta(tx, `headroom_rev:pool:${header.quotaPoolId}`);
+  }
+  if (priorScope && header.accountId && priorScope.account_id !== header.accountId) {
+    bumpUsageMeta(tx, `headroom_rev:acct:${header.accountId}`);
+  }
   return true;
 }
 
@@ -290,10 +314,21 @@ function recoverLegacyKey(tx: EvidenceTx, legacy: string, stored: StoredRecord, 
   throw new LegacyUsageIdentityError("The historical OpenCode usage record is required to identify the legacy row");
 }
 
+function bumpUsageMeta(tx: EvidenceTx, key: string): void {
+  tx.run(
+    "INSERT INTO usage_meta (key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value=CAST(CAST(value AS INTEGER) + 1 AS TEXT)",
+    key,
+  );
+}
+
 export function writeRecordWithOwner(tx: EvidenceTx, sessionId: string, record: UsageRecord, resolveLegacyOwner?: () => UsageRecord | undefined): { status: "inserted" | "replaced" | "kept"; ownerSessionId: string } {
   const checked = ledgerRecord(record);
   if (!checked) throw new TypeError("A usage record must pass ledgerRecord before it is stored.");
-  if (!tx.get("SELECT 1 AS found FROM usage_sessions WHERE session_id=?", sessionId)) throw new Error("The usage session row must exist before its records");
+  const sessionRow = tx.get<{ account_id: string | null; quota_pool_id: string | null }>(
+    "SELECT account_id, quota_pool_id FROM usage_sessions WHERE session_id=?",
+    sessionId,
+  );
+  if (!sessionRow) throw new Error("The usage session row must exist before its records");
   const identity = ledgerKey(checked, sessionId);
   const key = tx.index("usage-record", identity);
   const selectPrior = `SELECT ${RECORD_COLUMNS.join(", ")} FROM usage_records WHERE record_key=?`;
@@ -324,15 +359,33 @@ export function writeRecordWithOwner(tx: EvidenceTx, sessionId: string, record: 
     return { status: "kept", ownerSessionId: owner };
   }
   tx.run(upsert("usage_records", RECORD_COLUMNS, "record_key"), ...RECORD_COLUMNS.map(column => next[column]));
-  tx.run(
-    "INSERT INTO usage_meta (key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value=CAST(CAST(value AS INTEGER) + 1 AS TEXT)",
-    `headroom_rev:${checked.provider}`,
-  );
+  bumpUsageMeta(tx, `headroom_rev:${checked.provider}`);
+  const ownerScope = owner === sessionId
+    ? sessionRow
+    : tx.get<{ account_id: string | null; quota_pool_id: string | null }>("SELECT account_id, quota_pool_id FROM usage_sessions WHERE session_id=?", owner);
+  if (ownerScope?.quota_pool_id) bumpUsageMeta(tx, `headroom_rev:pool:${ownerScope.quota_pool_id}`);
+  if (ownerScope?.account_id) bumpUsageMeta(tx, `headroom_rev:acct:${ownerScope.account_id}`);
   return { status: prior ? "replaced" : "inserted", ownerSessionId: owner };
 }
 
+function hasUsageMeta(db: EvidenceDb): boolean {
+  return db.get("SELECT 1 AS found FROM sqlite_master WHERE type='table' AND name='usage_meta'") !== undefined;
+}
+
 export function providerUsageRevision(db: EvidenceDb, provider: Provider): string {
+  if (!hasUsageMeta(db)) return "0";
   return db.get<{ value: string }>("SELECT value FROM usage_meta WHERE key=?", `headroom_rev:${provider}`)?.value ?? "0";
+}
+
+export function quotaPoolUsageRevision(db: EvidenceDb, quotaPoolId: string, accountIds: readonly string[] = []): string {
+  const keys = [`headroom_rev:pool:${quotaPoolId}`, ...accountIds.map(id => `headroom_rev:acct:${id}`)];
+  if (!hasUsageMeta(db)) return keys.map(() => "0").join(",");
+  const rows = db.all<{ key: string; value: string }>(
+    "SELECT key, value FROM usage_meta WHERE key IN (SELECT value FROM json_each(?))",
+    JSON.stringify(keys),
+  );
+  const byKey = new Map(rows.map(row => [row.key, row.value]));
+  return keys.map(key => byKey.get(key) ?? "0").join(",");
 }
 
 export function writeRecord(tx: EvidenceTx, sessionId: string, record: UsageRecord): "inserted" | "replaced" | "kept" {
@@ -398,7 +451,7 @@ function whereDefined(conditions: Condition[]) {
 
 type SessionFilter = {
   sessionIds?: readonly string[]; projectId?: string; runId?: string; memberId?: string; provider?: Provider;
-  taskId?: string; revision?: number; latestRecordAt?: boolean;
+  taskId?: string; revision?: number; accountId?: string; quotaPoolId?: string; latestRecordAt?: boolean;
 };
 
 export function readSessions(db: EvidenceDb, filter: SessionFilter = {}): StoredSession[] {
@@ -408,6 +461,8 @@ export function readSessions(db: EvidenceDb, filter: SessionFilter = {}): Stored
     ["s.run_id=?", filter.runId], ["s.member_id=?", filter.memberId], ["s.provider=?", filter.provider],
     ["s.task_key=?", filter.taskId === undefined ? undefined : db.index("task", filter.taskId)],
     ["s.revision=?", filter.revision],
+    ["s.account_id=?", filter.accountId],
+    ["s.quota_pool_id=?", filter.quotaPoolId],
   ]);
   const latest = filter.latestRecordAt ? `, CASE WHEN s.coverage != 'none' THEN
     (SELECT r.completed_at FROM usage_records r WHERE r.session_id=s.session_id ORDER BY ${utcSortKey("r.completed_at")} DESC LIMIT 1)
@@ -445,6 +500,8 @@ export function readSessions(db: EvidenceDb, filter: SessionFilter = {}): Stored
       ...optional("profileId", row.profile_id),
       ...optional("purpose", row.purpose),
       ...optional("configId", row.config_id),
+      ...optional("accountId", row.account_id),
+      ...optional("quotaPoolId", row.quota_pool_id),
     };
   });
 }
@@ -484,12 +541,32 @@ export function firstUsageAtOrAfter(db: EvidenceDb, iso: string): string | undef
   return Date.parse(record) <= Date.parse(briefing) ? record : briefing;
 }
 
-export function readRecords(db: EvidenceDb, filter: TimeFilter & { sessionIds?: readonly string[]; providers?: readonly Provider[]; measuredOnly?: boolean } = {}): { sessionId: string; record: UsageRecord }[] {
+export function readRecords(
+  db: EvidenceDb,
+  filter: TimeFilter & {
+    sessionIds?: readonly string[];
+    providers?: readonly Provider[];
+    measuredOnly?: boolean;
+    quotaPoolId?: string;
+    accountId?: string;
+    accountIds?: readonly string[];
+  } = {},
+): { sessionId: string; record: UsageRecord }[] {
+  const accountList = filter.accountIds ?? (filter.accountId !== undefined ? [filter.accountId] : undefined);
   if (filter.sessionIds?.length === 0 || filter.providers?.length === 0) return [];
+  if (filter.quotaPoolId === undefined && accountList?.length === 0) return [];
+  const scopeCondition: Condition = filter.quotaPoolId !== undefined && accountList && accountList.length > 0
+    ? ["EXISTS (SELECT 1 FROM usage_sessions s WHERE s.session_id=usage_records.session_id AND (s.quota_pool_id=? OR (s.quota_pool_id IS NULL AND s.account_id IN (SELECT value FROM json_each(?)))))", [filter.quotaPoolId, JSON.stringify(accountList)]]
+    : filter.quotaPoolId !== undefined
+      ? ["EXISTS (SELECT 1 FROM usage_sessions s WHERE s.session_id=usage_records.session_id AND s.quota_pool_id=?)", filter.quotaPoolId]
+      : accountList && accountList.length > 0
+        ? ["EXISTS (SELECT 1 FROM usage_sessions s WHERE s.session_id=usage_records.session_id AND s.account_id IN (SELECT value FROM json_each(?)))", JSON.stringify(accountList)]
+        : ["", undefined];
   const where = whereDefined([
     ["session_id IN (SELECT value FROM json_each(?))", JSON.stringify(filter.sessionIds)],
     ["provider IN (SELECT value FROM json_each(?))", JSON.stringify(filter.providers)],
     ["EXISTS (SELECT 1 FROM usage_sessions s WHERE s.session_id=usage_records.session_id AND s.coverage != ?)", filter.measuredOnly ? "none" : undefined],
+    scopeCondition,
     timeCondition("completed_at", ">=", filter.from), timeCondition("completed_at", "<", filter.to),
   ]);
   const rows = db.all<Record<string, unknown>>(
@@ -583,6 +660,8 @@ export function importLedger(tx: EvidenceTx, ledger: SealedLedger | undefined, o
         ...(session.lastActiveAt === undefined ? {} : { lastActiveAt: session.lastActiveAt }),
         ...(session.team === undefined ? {} : { team: session.team }),
         ...(session.profileId === undefined ? {} : { profileId: session.profileId }),
+        ...(session.accountId === undefined ? {} : { accountId: session.accountId }),
+        ...(session.quotaPoolId === undefined ? {} : { quotaPoolId: session.quotaPoolId }),
       };
       if (writeSession(tx, header, state)) {
         imported.add(sessionId);

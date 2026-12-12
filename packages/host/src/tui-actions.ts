@@ -18,13 +18,26 @@ import { createTeamSchema, type TeamRun } from "./team-types.js";
 import { summaryMember, type TeamBriefStatus } from "./team-watch.js";
 import { syncBoardEntryCache, type BoardEntryCache } from "./team-watch-board.js";
 import {
+  buildSessionCreateBody,
+  fetchProviderAccountsOptional,
+  fetchSessionDetailWithSnapshot,
+  parseSessionLaunchArgs,
+  runAccountsQuery,
+} from "./tui-accounts.js";
+import {
   boundTeamProject,
   describeSourceFromProject,
   resolveDefaultProjectKey,
   selectedProjectOf,
 } from "./tui-project-helpers.js";
+import {
+  makeCell,
+  prepareHaltCommand,
+  prepareSignalMutation,
+  runDigestQuery,
+  runUsageQuery,
+} from "./tui-queries.js";
 import type {
-  TuiAuthorityKind,
   TuiFocusedDetail,
   TuiHostSnapshot,
   TuiLaunchMode,
@@ -40,7 +53,8 @@ import type {
 import type { ControlLease, Session, WorkerState } from "./types.js";
 import type { GoalVerdictView } from "./verdict-view.js";
 
-export { prepareHaltCommand, prepareSignalMutation, runDigestQuery, runUsageQuery } from "./tui-queries.js";
+export { prepareHaltCommand, prepareSignalMutation, runDigestQuery, runUsageQuery };
+export { parseSessionLaunchArgs, runAccountsQuery };
 export { resolveDefaultProjectKey, selectedProjectOf };
 
 type MeSummary = {
@@ -56,23 +70,6 @@ const shortId = (id: string) => clean(id).slice(0, 8);
 
 function isProvider(value: unknown): value is TuiProvider {
   return typeof value === "string" && VALID_PROVIDERS.has(value as TuiProvider);
-}
-
-function makeCell(
-  authority: TuiAuthorityKind,
-  headline: string,
-  lines: string[] = [],
-  taskIdentity?: string,
-  at = new Date().toISOString(),
-): TuiTranscriptCell {
-  return {
-    id: randomUUID(),
-    at,
-    authority,
-    headline: clean(headline),
-    lines: lines.map(line => clean(line)).filter(Boolean),
-    ...(taskIdentity ? { taskIdentity } : {}),
-  };
 }
 
 function focusedDetailMatches(detail: TuiFocusedDetail | undefined, focus: TuiTaskFocus): boolean {
@@ -263,6 +260,7 @@ async function fetchFocusedDetail(
   focus: TuiTaskFocus,
   signal?: AbortSignal,
   teamEntryCaches?: Map<string, BoardEntryCache>,
+  previousDetail?: TuiFocusedDetail,
 ): Promise<TuiFocusedDetail | undefined> {
   if (focus.kind === "mission") {
     const [mission, progress] = await Promise.all([
@@ -304,8 +302,7 @@ async function fetchFocusedDetail(
     ]);
     return { kind: "goal", goal, verdicts: verdictReply.verdicts };
   }
-  const session = await api.json<Session & Partial<WorkerState>>(`/sessions/${encodeURIComponent(focus.id)}`, undefined, signal);
-  return { kind: "session", session };
+  return fetchSessionDetailWithSnapshot(api, focus.id, previousDetail, signal);
 }
 
 export async function fetchTuiHostSnapshot(
@@ -318,7 +315,7 @@ export async function fetchTuiHostSnapshot(
   cwd = process.cwd(),
   teamEntryCaches?: Map<string, BoardEntryCache>,
 ): Promise<TuiHostSnapshot> {
-  const [me, groupsResult, board, sessionsReply, queueReply, haltView, fuseView] = await Promise.all([
+  const [me, groupsResult, board, sessionsReply, queueReply, haltView, fuseView, providerAccounts] = await Promise.all([
     api.json<MeSummary>("/me", undefined, signal),
     api.json<ProjectGroupList>("/project-groups", undefined, signal).catch((error: unknown) => {
       if (error instanceof HttpError && error.status === 404) return null;
@@ -334,6 +331,7 @@ export async function fetchTuiHostSnapshot(
     api.json<DecisionQueue>("/decision-queue", undefined, signal).catch(() => ({ decisions: [] as QueueDecision[] })),
     api.json<HaltView>("/halt", undefined, signal).catch(() => null),
     api.json<FuseView>("/fuse", undefined, signal).catch(() => null),
+    fetchProviderAccountsOptional(api, previous?.providerAccounts, signal),
   ]);
 
   const boundProjectId = boundTeamProject(config, configPath, cwd);
@@ -365,7 +363,7 @@ export async function fetchTuiHostSnapshot(
   let pollError: string | undefined;
   if (focus) {
     try {
-      focusedDetail = await fetchFocusedDetail(api, focus, signal, teamEntryCaches);
+      focusedDetail = await fetchFocusedDetail(api, focus, signal, teamEntryCaches, previous?.focusedDetail);
     } catch (error) {
       if (signal?.aborted) throw error;
       if (error instanceof HttpError && error.status === 404) {
@@ -407,6 +405,7 @@ export async function fetchTuiHostSnapshot(
     decisionQueue: queueReply.decisions,
     ...(halted ? { halted } : {}),
     ...(fuseOpen ? { fuseOpen } : {}),
+    ...(providerAccounts ? { providerAccounts, quotaPools: providerAccounts.quotaPools } : {}),
     ...(focusedDetail ? { focusedDetail } : {}),
     lastPolledAt: new Date().toISOString(),
     ...(pollError ? { pollError } : {}),
@@ -445,7 +444,7 @@ export async function prepareLaunchMutation(
   api: ClientApi,
   state: TuiState,
   rawInput: string,
-  overrides?: { mode?: TuiLaunchMode; provider?: TuiProvider; restoreDraft?: string },
+  overrides?: { mode?: TuiLaunchMode; provider?: TuiProvider; accountId?: string; instanceId?: string; restoreDraft?: string },
 ): Promise<TuiPendingMutation> {
   if (state.snapshot.role !== "owner") {
     throw new Error("Starting a task requires a paired owner device.");
@@ -551,21 +550,13 @@ export async function prepareLaunchMutation(
     };
   }
 
-  const provider = overrides?.provider ?? state.sessionProvider;
-  const title = trimmed ? (trimmed.split("\n")[0] ?? "").trim().slice(0, 100) : `${provider} session`;
+  const sessionPayload = buildSessionCreateBody(state, requestId, repoProjectId, trimmed, overrides);
   return {
     requestId,
-    label: `start ${provider} session in ${repoLabel}`,
+    label: `start ${sessionPayload.provider} session in ${repoLabel}`,
     endpoint: "/sessions",
     method: "POST",
-    body: {
-      requestId,
-      provider,
-      projectId: repoProjectId,
-      title,
-      ...(trimmed ? {} : { generatedTitle: true }),
-      prompt: trimmed,
-    },
+    body: sessionPayload.body,
     onSuccessFocus: { kind: "session", projectLabel: repoLabel },
     ...(restoreDraft ? { restoreDraftOnRefusal: restoreDraft } : {}),
   };

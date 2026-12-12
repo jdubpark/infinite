@@ -59,7 +59,19 @@ The team launcher in the API process owns the launch, behind a durable operation
 
 ## Runner
 
-`dist/sprites/runner.js` runs inside the Sprite as `sprite`. It imports only Node built-ins and the `node-pty` installed with the host build.
+`dist/sprites/runner.js` runs inside the Sprite as `sprite`. The runner uses Node built-ins, `node-pty` for the terminal and Zod for the launch and link formats.
+
+`runner serve --dir D` reads `D/launch.json`. Pass `--argv-file F` to read the same JSON object from another file. The launcher supplies a private directory and writes the file with mode `0600`.
+
+| Field | Value |
+| --- | --- |
+| `argv` | A nonempty array of strings. The first string names the executable. |
+| `cwd`, `env` | An absolute Sprite working directory and a map of environment names to strings. The launcher builds the allowlist. The runner adds `TERM`, `INFINITE_HOOK_URL` and `INFINITE_HOOK_TOKEN`. |
+| `cols`, `rows` | Initial terminal dimensions, each an integer from 1 through 65535. |
+| `provider` | Set this to `claude` or `antigravity` for a member. Claude needs a Sprite `HOME` for the workspace trust CLI. A test provider can omit this field. |
+| `scratch` | An optional absolute Sprite directory for `TMPDIR`. |
+| `hookToken` | An optional Sprite bearer token of at least 32 URL-safe characters. The runner generates a random token when omitted and writes the token to `D/hook.token` with mode `0600`. |
+| `hookWaitMs` | An optional offline wait of 1 through 5000 milliseconds. The default is 5000. |
 
 `runner serve --dir D` is the service. It does these things:
 
@@ -74,7 +86,7 @@ The team launcher in the API process owns the launch, behind a durable operation
 
 ### Link protocol
 
-The host link carries newline-delimited JSON frames in both directions.
+The host link carries newline-delimited UTF-8 JSON frames in both directions. Each line can hold up to 4 MiB before its newline. A malformed frame closes that attachment. The runner accepts hook bodies up to 256 KiB. It returns 503 if another pending request would exceed the handshake limit.
 
 **Handshake.** The host sends `{"hello": {"outFrom": N, "inNext": M}}`. The runner answers with:
 
@@ -82,7 +94,9 @@ The host link carries newline-delimited JSON frames in both directions.
 - the hook requests still waiting for an answer;
 - then every `out.jsonl` record after `N`, after which it keeps streaming new records.
 
-**Durable records** (`out.jsonl`, numbered from 1 by the runner, each with a timestamp `t`):
+`inNext` is the first host sequence without an acknowledgment. The reply has the shape `{"hello":{"lastApplied":0,"pending":[]}}`. Each pending item is an `h` frame. The host uses `lastApplied` to resume the input sequence even when the previous acknowledgment was lost.
+
+**Durable records** (`out.jsonl`, numbered from 1 by the runner, each with a timestamp `t` in Unix milliseconds):
 
 | `k` | Fields | Meaning |
 | --- | --- | --- |
@@ -90,7 +104,9 @@ The host link carries newline-delimited JSON frames in both directions.
 | `o` | `d` (base64) | Terminal output. |
 | `x` | `code`, `signal`, `lost`, `tailComplete`, `drain` | The provider exited, or was lost with the runner. |
 
-**Host frames** carry a sequence number `n`. The runner applies a frame only when `n` is one more than the last applied frame. It acknowledges with `ack` in its next frame. A resent frame is ignored.
+The exit signal is a number or `null`. A lost exit has a null code and signal and sets `tailComplete` to false. The exit step reports `drain` as `complete`, `failed` or `skipped`. The isolated runner uses a placeholder that returns `tailComplete: true` and `drain: "skipped"` for a normal exit. It cannot certify the terminal tail until the drain step is connected.
+
+**Host frames** carry a sequence number `n`. The runner applies a frame only when `n` is one more than the last applied frame. It saves the last applied number in `D/in.json` before it sends the next frame, `{"ack":N}`. A duplicate or gap gets the current acknowledgment without any effect.
 
 | `k` | Fields | Meaning |
 | --- | --- | --- |
@@ -106,7 +122,7 @@ The host link carries newline-delimited JSON frames in both directions.
 - the body;
 - and, when answered, the HTTP status and content type, such as `204` with no body or a `text/plain` refusal.
 
-The runner holds the provider's HTTP request open while a host link exists. When no link exists, it waits up to 5 seconds for one, then answers 503. When the provider's HTTP client gives up, the runner sends `{"k": "hc", "id"}` and drops the request.
+The wire path starts with `/hook/`. Both bodies are UTF-8 strings. An empty `type` omits the response content type. The runner holds the provider's HTTP request open while a host link exists. When no link exists, it waits up to 5 seconds for one, then answers 503. When the provider's HTTP client gives up, the runner sends `{"k": "hc", "id"}` and drops the request.
 
 On reconnect the host receives only the requests whose callers are still waiting. The host answers each `id` at most once: it caches the reply and resends it rather than calling the hook handler again. A stale request never reaches the permission channel, the transcript watcher or a report handler.
 

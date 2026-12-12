@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { familyFromModel, modelName } from "./permission-families.js";
 import type { CapabilityTrack } from "./task-features.js";
@@ -69,13 +70,21 @@ export function contextAccessInstructions() {
   return `Full prompt evidence is stored at ${TEAM_CONTEXT_PATH}, relative to this repository root. The host creates it in Git metadata before launch, outside tracked and untracked project files; do not modify it. Inline task reports, brief, feedback, discovery, and check excerpts are bounded orientation only; they cannot replace requirements or establish a passing check. Reviewers and integrators MUST read the full applicable current and historical task records, brief, feedback, and check outputs there before deciding or repairing. Project managers MUST read full continuation task and review history there before replanning to avoid duplicate work, inspect prior structured blocker evidence before recovery, and read full discovery evidence before planning when discovery is present. Read the full objective, owner steering, and owner answers there before making scope decisions, even when their complete inline text is present.`;
 }
 
+function hostHelperPath(stem: string) {
+  if (import.meta.url.endsWith(".ts") && process.env.INFINITE_PRECOMPILED_HOST === "1") {
+    const built = fileURLToPath(new URL(`../dist/${stem}.js`, import.meta.url));
+    if (existsSync(built)) return built;
+  }
+  return fileURLToPath(new URL(`./${stem}.${import.meta.url.endsWith(".ts") ? "ts" : "js"}`, import.meta.url));
+}
+
 export function reportCommand() {
-  const reporter = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "./team-report.ts" : "./team-report.js", import.meta.url));
+  const reporter = hostHelperPath("team-report");
   return [process.execPath, ...(reporter.endsWith(".ts") ? ["--import", import.meta.resolve("tsx")] : []), reporter].map(quote).join(" ");
 }
 
 export function entryCommand() {
-  const helper = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "./team-entry.ts" : "./team-entry.js", import.meta.url));
+  const helper = hostHelperPath("team-entry");
   return [process.execPath, ...(helper.endsWith(".ts") ? ["--import", import.meta.resolve("tsx")] : []), helper].map(quote).join(" ");
 }
 

@@ -8,8 +8,8 @@ import type { Provider } from "../packages/host/src/types.js";
 import { mixedLineup } from "./team-fixture.js";
 
 const claudeStrong: TeamModelProfile = { id: "opus-xhigh", label: "Opus 5.5 xhigh", provider: "claude", model: "claude-opus-5-5", effort: "xhigh", tier: "strong", dataUse: "standard" };
-const codexStrong: TeamModelProfile = { id: "astra-high", label: "Astra 6 high", provider: "codex", model: "gpt-6-astra", effort: "high", tier: "strong", dataUse: "standard" };
-const codexStrongXhigh: TeamModelProfile = { id: "astra-strong-xhigh", label: "Astra 6 xhigh", provider: "codex", model: "gpt-6-astra", effort: "xhigh", tier: "strong", dataUse: "standard" };
+const codexStrong: TeamModelProfile = { id: "astra-high", label: "Astra 6.3 high", provider: "codex", model: "gpt-6.3-astra", effort: "high", tier: "strong", dataUse: "standard" };
+const codexStrongXhigh: TeamModelProfile = { id: "astra-strong-xhigh", label: "Astra 6.3 xhigh", provider: "codex", model: "gpt-6.3-astra", effort: "xhigh", tier: "strong", dataUse: "standard" };
 const unknownStrong: TeamModelProfile = { id: "vendor-strong", label: "Unknown strong", provider: "opencode", model: "vendor/unknown-model", variant: "high", tier: "strong", dataUse: "standard" };
 const claudeLight: TeamModelProfile = { id: "haiku-high", label: "Haiku 5.5 high", provider: "claude", model: "claude-haiku-5-5", effort: "high", tier: "light", dataUse: "standard" };
 
@@ -20,10 +20,10 @@ const documentedLineup: TeamLineup = {
     { id: "luna-high", label: "Luna 6 high", provider: "codex", model: "gpt-6-luna", effort: "high", tier: "light", dataUse: "standard" },
   ],
   integrator: { id: "opus-xhigh", label: "Opus 5.5 xhigh", provider: "claude", model: "claude-opus-5-5", effort: "xhigh", tier: "strong", dataUse: "standard" },
-  reviewer: { id: "astra-high", label: "Astra 6 high", provider: "codex", model: "gpt-6-astra", effort: "high", tier: "strong", dataUse: "standard" },
+  reviewer: { id: "astra-xhigh", label: "Astra 6.3 xhigh", provider: "codex", model: "gpt-6.3-astra", effort: "xhigh", tier: "strong", dataUse: "standard" },
   escalations: [
     { id: "opus-xhigh", label: "Opus 5.5 xhigh", provider: "claude", model: "claude-opus-5-5", effort: "xhigh", tier: "strong", dataUse: "standard" },
-    { id: "astra-xhigh", label: "Astra 6 xhigh", provider: "codex", model: "gpt-6-astra", effort: "xhigh", tier: "strong", dataUse: "standard" },
+    { id: "astra-xhigh", label: "Astra 6.3 xhigh", provider: "codex", model: "gpt-6.3-astra", effort: "xhigh", tier: "strong", dataUse: "standard" },
   ],
   permissionReviewer: { id: "haiku-permission-reviewer", label: "Haiku 5.5 high", provider: "claude", model: "claude-haiku-5-5", effort: "high", tier: "light", dataUse: "standard" },
 };
@@ -81,7 +81,7 @@ test("the checker differs in family from the coordinator and the plan's author",
 
 test("the documented lineup is ready and derives Astra", () => {
   const before = structuredClone(documentedLineup);
-  assert.deepEqual(evaluatorProfiles(documentedLineup).map(profile => profile.id), ["astra-high", "opus-xhigh", "astra-xhigh"]);
+  assert.deepEqual(evaluatorProfiles(documentedLineup).map(profile => profile.id), ["astra-xhigh", "opus-xhigh"]);
   assert.deepEqual(autonomyReady(documentedLineup), { ready: true });
   assert.deepEqual(chooseIntentChecker(documentedLineup, documentedLineup.coordinator, new Set()), { profile: documentedLineup.reviewer });
   assert.deepEqual(chooseIntentChecker(documentedLineup, documentedLineup.coordinator, new Set<"codex">(["codex"])), { skipped: "no-eligible-profile" });
@@ -174,6 +174,9 @@ test("one model reached through two providers is one model", () => {
   assert.deepEqual(evaluatorOverlaps({ ...acceptance11([routed]), implementers: [gptReviewer] }), ["evaluator-gpt-routed"], "The lineup warning names it");
   const tagged: TeamModelProfile = { ...routed, id: "evaluator-claude-routed", model: "anthropic/claude-opus-5.5:thinking" };
   assert.deepEqual(evaluatorOverlaps({ ...acceptance11([tagged]), implementers: [claudeStrong] }), ["evaluator-claude-routed"], "A tag and a dot in the version do not make another model");
+  const routed63: TeamModelProfile = { ...routed, id: "evaluator-astra-6-3", model: "openai/GPT-6-3-Astra:latest" };
+  assert.deepEqual(evaluatorOverlaps({ ...acceptance11([routed63]), implementers: [codexStrongXhigh] }), ["evaluator-astra-6-3"], "Astra 6.3 matches across provider prefix, dot-vs-hyphen, case, and tag");
+  assert.deepEqual(evaluatorOverlaps({ ...acceptance11([routed63]), implementers: [gptReviewer] }), [], "Astra 6.3 and legacy Astra 6 remain distinct models");
 });
 
 test("the evaluator rule prefers a family that authored nothing over one that authored", () => {

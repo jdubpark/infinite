@@ -1,4 +1,7 @@
 
+import type { Readable, Writable } from "node:stream";
+import type { SpriteUser } from "./launch-spec.js";
+
 export type SpriteOwner =
   | { kind: "team-member"; runId: string; memberId: string }
   | { kind: "check"; checkId: string; runId?: string }
@@ -14,6 +17,8 @@ export interface SpriteRecord {
   updatedAt: string;
   retireAfter?: string;
   deletedAt?: string;
+  golden?: { commit: string; checkpoint: string; user: SpriteUser; superseded?: boolean };
+  source?: string;
 }
 
 export interface SpriteSummary {
@@ -35,6 +40,49 @@ export interface SpriteForkInput {
   labels?: string[];
 }
 
+export interface SpriteCommand {
+  argv: string[];
+  cwd?: string;
+  env?: Record<string, string>;
+  user?: string;
+}
+
+export interface SpriteExecInput extends SpriteCommand {
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  maxOutputBytes?: number;
+  stdin?: Readable | Uint8Array | string;
+}
+
+export interface SpriteExecResult {
+  exitStatus: number;
+  stdout: string;
+  stderr: string;
+  truncated: boolean;
+}
+
+export type SpriteSignal = "HUP" | "INT" | "QUIT" | "KILL" | "TERM";
+
+export interface SpriteExecSession {
+  stdin: Writable;
+  stdout: Readable;
+  stderr: Readable;
+  sessionId: string;
+  exit: Promise<number>;
+  end(): void;
+  kill(signal: SpriteSignal): Promise<void>;
+}
+
+export interface SpriteServiceDefinition {
+  process: Pick<SpriteCommand, "argv" | "cwd" | "env">;
+  restart: "always" | "on-failure" | "never";
+}
+
+export interface SpriteUpdate {
+  labels?: string[];
+  config?: { auto_idle?: boolean | "warm" | "suspend"; idle_timeout_ms?: number; max_cpus?: number; max_ram_gb?: number; max_disk_gb?: number };
+}
+
 export interface SpriteUsageBucket {
   spriteRef?: string;
   cpuTimeSec: number;
@@ -52,6 +100,16 @@ export interface SpriteUsageReport {
 }
 
 export interface SpritesApi {
+  exec(name: string, input: SpriteExecInput): Promise<SpriteExecResult>;
+  openExec(name: string, input: SpriteCommand & { tty?: boolean; signal?: AbortSignal }): Promise<SpriteExecSession>;
+  putService(name: string, service: string, definition: SpriteServiceDefinition): Promise<void>;
+  getService(name: string, service: string): Promise<Record<string, unknown> | undefined>;
+  deleteService(name: string, service: string): Promise<void>;
+  serviceLogs(name: string, service: string, options: { tailBytes: number }): Promise<string>;
+  listCheckpoints(name: string): Promise<{ id: string }[]>;
+  deleteCheckpoint(name: string, id: string): Promise<void>;
+  updateSprite(name: string, update: SpriteUpdate): Promise<void>;
+  setKeepAwake(name: string, durationMs: number | null): Promise<void>;
   listSprites(prefix: string): Promise<SpriteSummary[]>;
   getSprite(name: string): Promise<SpriteSummary | undefined>;
   createSprite(input: SpriteCreateInput): Promise<SpriteSummary>;

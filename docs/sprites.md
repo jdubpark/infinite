@@ -2,6 +2,8 @@
 
 The optional `sprites` section lets the host manage Fly Sprites 2 VMs for background work. It records each name and owner in `sprites.sealed` under `stateDir` before a create or fork request. Enabling this section starts usage monitoring and cleanup. It does not move existing sessions.
 
+[Sprite launch](sprite-launch.md) covers the golden toolchain, member startup, restart recovery and the host smoke script.
+
 ## Set up the token
 
 Use a Sprites 2 organization token that can read usage and manage the host's Sprites. Give only the host service group read access. For example, replace `HOST_GROUP` with that group and run these commands once.

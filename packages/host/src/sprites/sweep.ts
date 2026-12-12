@@ -40,8 +40,16 @@ export class SpriteSweep {
       if (this.closed) return;
       const present = new Set(sprites.map(sprite => sprite.name));
       const remove = new Set<string>();
-      for (const record of this.ledger.records()) {
-        if (record.state === "retiring" && record.retireAfter && Date.parse(record.retireAfter) <= now) {
+      const records = this.ledger.records();
+      const inUse = new Set(records.filter(record => record.state !== "deleted").map(record => record.source));
+      for (const record of records) {
+        if (record.state === "live" && record.golden?.superseded && !inUse.has(record.name) && !this.held(record.name)) {
+          this.ledger.retire(record.name, new Date(now).toISOString());
+          remove.add(record.name);
+        }
+      }
+      for (const record of records) {
+        if (record.state === "retiring" && record.retireAfter && Date.parse(record.retireAfter) <= now && !inUse.has(record.name)) {
           remove.add(record.name);
         } else if (record.state === "creating" && Date.parse(record.createdAt) < cutoff && !this.held(record.name)) {
           let exists: boolean;

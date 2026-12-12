@@ -2,8 +2,7 @@ import { PROVIDER_NAMES, type Attention, type Prompt, type Provider } from "@inf
 import { publicAttention, type Manager } from "./manager.js";
 import type { PushSender, PushStore } from "./push.js";
 import type { FuseService, FuseInterrupt } from "./fuse/service.js";
-import type { SpriteBudget } from "./sprites/budget.js";
-import type { SpriteHoldAlert } from "./sprites/types.js";
+import type { SpriteAlert, SpriteAlertFeed } from "./sprites/alerts.js";
 import type { MainCheckNotice, MainCheckService } from "./main-check.js";
 import type { PermissionDeliveryService } from "./permission-agent-types.js";
 import { INTERRUPT_CLASSES, type InterruptClass } from "./permission-policy.js";
@@ -89,10 +88,11 @@ export class Notifier {
     private readonly fuse?: Pick<FuseService, "interrupts" | "markAnnounced">,
     private readonly permissions?: Pick<PermissionDeliveryService, "holder" | "ownerClass">,
     private readonly mainCheck?: Pick<MainCheckService, "notices" | "accepted">,
-    private readonly sprites?: Pick<SpriteBudget, "alerts" | "status">,
+    private readonly sprites?: Pick<SpriteAlertFeed, "alerts" | "active">,
   ) {}
   private fuseRetryAt = 0;
-  private spriteRetryAt?: number;
+  private spritePending: SpriteAlert[] = [];
+  private spriteRetryAt = 0;
   private monotonic = () => performance.now();
   start() { this.teamEvents(); this.goalEvents(); this.timer = setInterval(() => void this.tick().catch(() => {}), this.options.intervalMs); this.timer.unref(); }
   stop() { clearInterval(this.timer); }
@@ -150,7 +150,7 @@ export class Notifier {
       console.warn(`push: sender failed (${(error as Error).name})`);
       return;
     }
-    if (spriteDue.length && devices.some((_device, index) => tickets[index]?.status === "ok")) this.spriteRetryAt = undefined;
+    if (tickets.slice(0, spriteDue.length * devices.length).some(ticket => ticket?.status === "ok")) this.spritePending = [];
     mainCheckDue.forEach((item, index) => {
       const reached = devices.some((_device, device) => tickets[mainFirst + index * devices.length + device]?.status === "ok");
       if (reached) this.mainCheck?.accepted(item.projectId, item.notice, item.outcome);
@@ -218,20 +218,21 @@ export class Notifier {
     }
     return due;
   }
-  private spriteEvents(): SpriteHoldAlert[] {
-    if (!this.sprites || !this.enabled("sprites-hold")) return [];
-    const [alert] = this.sprites.alerts();
-    if (!alert && (this.spriteRetryAt === undefined || this.monotonic() < this.spriteRetryAt)) return [];
-    const hold = alert ?? this.sprites.status().hold;
-    this.spriteRetryAt = hold ? this.monotonic() + 60_000 : undefined;
-    return hold ? [hold] : [];
+  private spriteEvents(): SpriteAlert[] {
+    const sprites = this.sprites;
+    if (!sprites || !this.enabled("sprites-hold")) return [];
+    const fresh = sprites.alerts();
+    this.spritePending = [...this.spritePending.filter(alert => !fresh.some(next => next.kind === alert.kind) && sprites.active(alert)), ...fresh];
+    if (!this.spritePending.length || (!fresh.length && this.monotonic() < this.spriteRetryAt)) return [];
+    this.spriteRetryAt = this.monotonic() + 60_000;
+    return [...this.spritePending];
   }
-  private spriteMessage(item: SpriteHoldAlert, to: string) {
-    return {
-      to, title: "Sprite launches paused", body: `${item.detail} Running Sprites keep running.`,
-      data: { url: "/teams", ...(this.options.machineId ? { machineId: this.options.machineId } : {}) }, channelId: "attention" as const,
-      priority: "high" as const, collapseId: "sprites-hold",
-    };
+  private spriteMessage(item: SpriteAlert, to: string) {
+    const machine = this.options.machineId ? { machineId: this.options.machineId } : {};
+    const text = item.kind === "hold"
+      ? { title: "Sprite launches paused", body: `${item.detail} Running Sprites keep running.`, collapseId: "sprites-hold" }
+      : { title: item.cause === "sign-in" ? "Antigravity sign-in needed" : "Antigravity token refresh failing", body: item.detail, collapseId: "sprites-agy" };
+    return { to, ...text, data: { url: "/teams", ...machine }, channelId: "attention" as const, priority: "high" as const };
   }
   private fuseEvents(): FuseInterrupt[] {
     if (!this.fuse || !this.enabled("autonomy-interrupt") || this.monotonic() < this.fuseRetryAt) return [];

@@ -59,7 +59,7 @@ The helper never writes the agent's real login file and never prints the refresh
 
 The refresher's `ready()` is true only while the last token it pushed is unexpired. While it is false, the host does not launch Antigravity members in Sprites. Members that are already running keep the token the connectors hold until it expires.
 
-The first failure in a row raises one alert, and the owner gets a push notification. A success clears it, and the next failure raises a new one. The alert names one of two causes:
+A failing streak raises one alert, and the owner gets a push notification under the `sprites-hold` event. The alert waits for the third failure in a row, about seven minutes, so a short network error does not notify anyone. It fires at once when no unexpired token is left. A success ends the streak, and the next streak can raise a new alert. The alert names one of two causes:
 
 - **sign-in**: the helper exited 3. The saved login is missing or Google refused the refresh, and the owner must sign in to agy on the server again.
 - **refresh**: any other failure, such as a network error, a timeout, a helper that is not installed, or a connector update that failed. The refresher keeps retrying.

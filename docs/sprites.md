@@ -36,6 +36,7 @@ The remaining keys are optional.
 | `apiUrl` | Fly's HTTPS API | Set the service endpoint. |
 | `apiVersion` | `2026-12-01` | Select the Sprites API beta version. |
 | `connectors` | Empty | Set the connector IDs for `claude`, `agyCloudCode` and `agyUserInfo` as needed. |
+| `agyTokenCommand` | Unset | The command that prints a fresh Antigravity access token, as an array starting with an absolute path. Setting it needs both Antigravity connectors, and starts the refresher described in [subscriptions in Sprites](sprites-subscriptions.md). |
 
 Every ten minutes the host checks the prefix. It deletes retired Sprites whose deadline has passed. After the grace period, it deletes prefixed Sprites with missing or deleted ownership records and clears pending records for Sprites that never appeared. Keep the ledger and vault key with the host. A second host using the same prefix could delete the first host's Sprites.
 

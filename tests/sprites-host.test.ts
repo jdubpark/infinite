@@ -9,6 +9,7 @@ import { json } from "node:stream/consumers";
 import test, { type TestContext } from "node:test";
 import { Notifier } from "../packages/host/src/notifier.js";
 import { PushStore, type PushMessage } from "../packages/host/src/push.js";
+import { SpriteAlertFeed } from "../packages/host/src/sprites/alerts.js";
 import { HttpSpritesApi } from "../packages/host/src/sprites/api.js";
 import { SpriteBudget } from "../packages/host/src/sprites/budget.js";
 import { spritesConfigSchema } from "../packages/host/src/sprites/config.js";
@@ -246,7 +247,7 @@ test("a partial Sprite breakdown preserves bucket identities and a new budget ho
   const notifier = (events: string[]) => new Notifier({ list: async () => [] }, store, async batch => {
     messages.push(...batch);
     return batch.map(() => ({ status: "ok" }));
-  }, { events, detail: "minimal", intervalMs: 2000 }, undefined, undefined, undefined, undefined, undefined, undefined, gate);
+  }, { events, detail: "minimal", intervalMs: 2000 }, undefined, undefined, undefined, undefined, undefined, undefined, new SpriteAlertFeed(gate));
   await notifier([]).tick();
   assert.equal(messages.length, 0);
   const enabled = notifier(["sprites-hold"]);
@@ -255,6 +256,56 @@ test("a partial Sprite breakdown preserves bucket identities and a new budget ho
   assert.equal(messages.length, 1);
   assert.equal(messages[0].title, "Sprite launches paused");
   assert.match(messages[0].body, /monthly Sprite budget.*Running Sprites keep running/);
+});
+
+test("the Antigravity token command needs an absolute path and both Antigravity connectors", () => {
+  const base = { tokenPath: "/etc/sprites/token", pricing: { cpuPerHour: 0, ramPerGibHour: 0, hotStoragePerGibHour: 0, coldStoragePerGibHour: 0 } };
+  const connectors = { agyCloudCode: "connector-cloud-code", agyUserInfo: "connector-user-info" };
+  assert.ok(spritesConfigSchema.safeParse({ ...base, connectors, agyTokenCommand: ["/usr/bin/sudo", "-n"] }).success);
+  assert.ok(!spritesConfigSchema.safeParse({ ...base, connectors, agyTokenCommand: ["sudo"] }).success);
+  assert.ok(!spritesConfigSchema.safeParse({ ...base, connectors: { agyCloudCode: connectors.agyCloudCode }, agyTokenCommand: ["/usr/bin/sudo"] }).success);
+  assert.ok(spritesConfigSchema.safeParse({ ...base, connectors: { agyCloudCode: connectors.agyCloudCode } }).success);
+});
+
+test("an Antigravity alert retries an undelivered push and is dropped once the refresh recovers", async t => {
+  const { root, key } = fixture(t);
+  const store = new PushStore(root, key);
+  store.add("device", randomBytes(12).toString("hex"), "ios");
+  let fresh = [{ cause: "sign-in" as const, detail: "Antigravity needs a new sign-in on the host.", since: iso(initial) }];
+  let failing = true;
+  let deliver = false;
+  const sent: PushMessage[][] = [];
+  const gate = { alerts: () => [], status: () => ({ hold: null }) } as unknown as SpriteBudget;
+  const agy = { alerts: () => { const next = fresh; fresh = []; return next; }, failing: () => failing };
+  const notifier = new Notifier({ list: async () => [] }, store, async batch => {
+    sent.push(batch);
+    return batch.map(() => deliver ? { status: "ok" as const, id: "x" } : { status: "error" as const, message: "network" });
+  }, { events: ["sprites-hold"], detail: "minimal", intervalMs: 2000 }, undefined, undefined, undefined, undefined, undefined, undefined,
+  new SpriteAlertFeed(gate, agy));
+  const clock = notifier as unknown as { monotonic: () => number };
+  clock.monotonic = () => 1_000_000;
+  await notifier.tick();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0][0].title, "Antigravity sign-in needed");
+  assert.equal(sent[0][0].collapseId, "sprites-agy");
+  await notifier.tick();
+  assert.equal(sent.length, 1);
+  deliver = true;
+  clock.monotonic = () => 1_061_000;
+  await notifier.tick();
+  assert.equal(sent.length, 2);
+  clock.monotonic = () => 1_200_000;
+  await notifier.tick();
+  assert.equal(sent.length, 2);
+  deliver = false;
+  fresh = [{ cause: "refresh" as const, detail: "Refreshing the Antigravity access token for Sprites is failing.", since: iso(initial) }];
+  await notifier.tick();
+  assert.equal(sent.length, 3);
+  assert.equal(sent[2][0].title, "Antigravity token refresh failing");
+  failing = false;
+  clock.monotonic = () => 1_400_000;
+  await notifier.tick();
+  assert.equal(sent.length, 3);
 });
 
 test("the sweep finishes pagination before reconciling ownership and retries failed deletes without touching other names", async t => {

@@ -128,6 +128,10 @@ test("the refresher pushes the helper's token to every connector and reports a r
     assert.deepEqual(refresher.alerts(), []);
     agent.setMode("revoked");
     await assert.rejects(refresher.refresh(), { failure: "sign-in" });
+    assert.equal(refresher.failing(), true);
+    assert.deepEqual(refresher.alerts(), []);
+    await assert.rejects(refresher.refresh(), { failure: "sign-in" });
+    await assert.rejects(refresher.refresh(), { failure: "sign-in" });
     assert.deepEqual(refresher.alerts().map(alert => alert.cause), ["sign-in"]);
     assert.deepEqual(readdirSync(agent.temp), []);
   } finally {
@@ -174,11 +178,14 @@ test("the refresher refreshes before expiry, backs off on failure, and alerts on
   now = token2Expiry - 19 * minute;
   await tick(0);
   assert.equal(refresher.ready(), true);
-  assert.deepEqual(refresher.alerts().map(alert => [alert.cause, alert.since]), [["sign-in", new Date(now).toISOString()]]);
+  assert.deepEqual(refresher.alerts(), []);
+  const firstFailure = new Date(now).toISOString();
   await tick(1);
   await tick(1);
+  assert.deepEqual(refresher.alerts(), []);
   await tick(1);
   assert.equal(helperFake.calls(), 2 + 3);
+  assert.deepEqual(refresher.alerts().map(alert => [alert.cause, alert.since]), [["sign-in", firstFailure]]);
   assert.deepEqual(refresher.alerts(), []);
   now = token2Expiry;
   assert.equal(refresher.ready(), false);
@@ -191,8 +198,12 @@ test("the refresher refreshes before expiry, backs off on failure, and alerts on
 
   helperFake.respond("", 4);
   await tick(45);
-  assert.deepEqual(refresher.alerts().map(alert => alert.cause), ["refresh"]);
   assert.equal(refresher.ready(), true);
+  assert.deepEqual(refresher.alerts(), []);
+  await tick(16);
+  assert.equal(refresher.ready(), false);
+  assert.deepEqual(refresher.alerts().map(alert => alert.cause), ["refresh"]);
+  assert.equal(refresher.failing(), true);
 });
 
 test("no refresher error carries the access token", async () => {

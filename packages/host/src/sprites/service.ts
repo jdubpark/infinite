@@ -1,7 +1,9 @@
+import { SpriteAlertFeed } from "./alerts.js";
 import { HttpSpritesApi } from "./api.js";
 import { SpriteBudget } from "./budget.js";
 import type { SpritesConfig } from "./config.js";
 import { SpriteLedger } from "./ledger.js";
+import { AgyTokenRefresher } from "./provider-tokens.js";
 import { SpriteSweep } from "./sweep.js";
 import { readSpritesToken } from "./token.js";
 import type { SpritesApi } from "./types.js";
@@ -10,6 +12,8 @@ export class SpritesService {
   readonly api: SpritesApi;
   readonly ledger: SpriteLedger;
   readonly gate: SpriteBudget;
+  readonly agy?: AgyTokenRefresher;
+  readonly feed: SpriteAlertFeed;
   private readonly sweep: SpriteSweep;
 
   constructor(config: SpritesConfig, stateDir: string, key: Buffer) {
@@ -17,19 +21,26 @@ export class SpritesService {
     this.ledger = new SpriteLedger(stateDir, key, config.namePrefix);
     this.gate = new SpriteBudget(config, this.ledger, this.api);
     this.sweep = new SpriteSweep(config, this.ledger, this.api);
+    const { agyCloudCode, agyUserInfo } = config.connectors;
+    if (config.agyTokenCommand && agyCloudCode && agyUserInfo) {
+      this.agy = new AgyTokenRefresher({ command: config.agyTokenCommand, api: this.api, connectorIds: [agyCloudCode, agyUserInfo] });
+    }
+    this.feed = new SpriteAlertFeed(this.gate, this.agy);
   }
 
   start() {
     this.gate.start();
     this.sweep.start();
+    this.agy?.start();
   }
 
   close() {
     this.gate.close();
     this.sweep.close();
+    this.agy?.close();
   }
 
   status() {
-    return this.gate.status();
+    return { ...this.gate.status(), agyReady: this.agy ? this.agy.ready() : null };
   }
 }

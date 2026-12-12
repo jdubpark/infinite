@@ -481,7 +481,7 @@ else if (command === "plan-fleet") {
         fuse,
         permissions,
         mainCheck,
-        host.sprites?.gate,
+        host.sprites?.feed,
       ).start();
       console.log(`Push notifications: enabled (${config.push.detail} bodies)`);
       if (!config.push.events.includes("autonomy-interrupt")) console.warn("Push is on, but push.events has no autonomy-interrupt: an open spend fuse will send no notification.");

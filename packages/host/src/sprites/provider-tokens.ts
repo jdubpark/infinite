@@ -17,7 +17,7 @@ export interface AgyTokenRefresherOptions {
   now?: () => number;
 }
 
-const checkMs = 60_000, refreshBeforeMs = 20 * 60_000, maxBackoffMs = 15 * 60_000, commandTimeoutMs = 60_000, maxOutputBytes = 16 * 1024;
+const alertAfterFailures = 3, checkMs = 60_000, refreshBeforeMs = 20 * 60_000, maxBackoffMs = 15 * 60_000, commandTimeoutMs = 60_000, maxOutputBytes = 16 * 1024;
 const helperOutput = z.object({ access_token: z.string().min(1), expiry: z.iso.datetime({ offset: true }) }).strict();
 const alertDetail: Record<AgyTokenFailure, string> = {
   "sign-in": "Antigravity needs a new sign-in on the host: its saved login is missing or Google refused the refresh. Antigravity members do not start in Sprites until the owner signs in to agy on the server again.",
@@ -51,6 +51,10 @@ export class AgyTokenRefresher {
 
   ready(): boolean {
     return this.expiresAt !== undefined && this.now() < this.expiresAt;
+  }
+
+  failing(): boolean {
+    return this.failingSince !== undefined;
   }
 
   alerts(): AgyTokenAlert[] {
@@ -100,7 +104,7 @@ export class AgyTokenRefresher {
       this.failures += 1;
       this.retryAt = at + Math.min(checkMs * 2 ** (this.failures - 1), maxBackoffMs);
       this.failingSince ??= at;
-      if (!this.alerted) {
+      if (!this.alerted && (this.failures >= alertAfterFailures || !this.ready())) {
         this.alerted = true;
         this.pending = { cause: failure.failure, detail: alertDetail[failure.failure], since: new Date(this.failingSince).toISOString() };
       }

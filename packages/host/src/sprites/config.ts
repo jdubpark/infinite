@@ -23,6 +23,10 @@ export const spritesConfigSchema = z.object({
     agyCloudCode: connectorId.optional(),
     agyUserInfo: connectorId.optional(),
   }).strict().default({}),
-}).strict();
+  agyTokenCommand: z.array(z.string().min(1)).min(1).refine(command => isAbsolute(command[0]), "sprites.agyTokenCommand must start with an absolute path").optional(),
+}).strict().refine(
+  config => config.agyTokenCommand === undefined || (config.connectors.agyCloudCode !== undefined && config.connectors.agyUserInfo !== undefined),
+  { message: "sprites.agyTokenCommand needs both sprites.connectors.agyCloudCode and sprites.connectors.agyUserInfo", path: ["agyTokenCommand"] },
+);
 
 export type SpritesConfig = z.infer<typeof spritesConfigSchema>;

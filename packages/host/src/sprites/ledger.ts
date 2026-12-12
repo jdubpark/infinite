@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
@@ -12,6 +12,10 @@ const DELETED_RETENTION_MS = 40 * 24 * 60 * 60 * 1000;
 const TRANSITION_BYTES = 64;
 const kindShort = { "team-member": "m", check: "c", golden: "g" } satisfies Record<SpriteOwner["kind"], string>;
 const generatedSuffix = /^[mcg]-[0-9a-f]{32}$/;
+
+export function spriteOwnerLabel(key: Buffer): string {
+  return `infinite-owner-${createHmac("sha256", key).update("sprites-owner-label").digest("hex").slice(0, 24)}`;
+}
 
 export function isGeneratedSpriteName(prefix: string, name: string): boolean {
   return name.startsWith(prefix) && generatedSuffix.test(name.slice(prefix.length));

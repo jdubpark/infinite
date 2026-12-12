@@ -11,7 +11,7 @@ import { Notifier } from "../packages/host/src/notifier.js";
 import { PushStore, type PushMessage } from "../packages/host/src/push.js";
 import { SpriteAlertFeed } from "../packages/host/src/sprites/alerts.js";
 import { HttpSpritesApi } from "../packages/host/src/sprites/api.js";
-import { SpriteBudget } from "../packages/host/src/sprites/budget.js";
+import { SpriteBudget, sealedSpendFloor } from "../packages/host/src/sprites/budget.js";
 import { spritesConfigSchema } from "../packages/host/src/sprites/config.js";
 import { SpriteLedger } from "../packages/host/src/sprites/ledger.js";
 import { SpriteSweep } from "../packages/host/src/sprites/sweep.js";
@@ -20,9 +20,10 @@ import type { SpriteHoldCause, SpriteOwner } from "../packages/host/src/sprites/
 const initial = Date.UTC(2026, 10, 14, 12);
 const iso = (at: number) => new Date(at).toISOString();
 const owner: SpriteOwner = { kind: "team-member", runId: "run", memberId: "member" };
-const sprite = (name: string, createdAt = initial) => ({
-  name, status: "running", created_at: iso(createdAt), labels: ["worker"], id: `id-${name}`, services: [],
+const sprite = (name: string, createdAt = initial, labels = ["worker"]) => ({
+  name, status: "running", created_at: iso(createdAt), labels, id: `id-${name}`, services: [],
 });
+const ownerLabel = "infinite-owner-test";
 
 function fixture(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), "sprites-host-"));
@@ -249,6 +250,32 @@ test("the gate counts outstanding owners, charges organization totals, and fails
   open();
 });
 
+test("the monthly spend floor survives a host restart and usage replies apply in request order when the clock moves back", async t => {
+  const { root, key, config, ledger, clock, now } = fixture(t);
+  let cpu = 1800;
+  const api = await serve(t, (_req, res, url) => {
+    const { start, end } = Object.fromEntries(url.searchParams);
+    res.end(JSON.stringify({ start, end, interval: null, partial: true, usage: [{ ...usageBucket, start, end, cpu_time_sec: cpu }] }));
+  });
+  const first = new SpriteBudget(config, ledger, api, now, sealedSpendFloor(root, key));
+  await first.refresh();
+  assert.equal(first.admit(owner).admitted, false);
+  assert.equal(first.status().monthToDateUsd, 12);
+  cpu = 0;
+  const restarted = new SpriteBudget(config, ledger, api, now, sealedSpendFloor(root, key));
+  await restarted.refresh();
+  assert.equal(restarted.status().monthToDateUsd, 12);
+  assert.equal(restarted.status().hold?.cause, "budget");
+  clock.at = Date.UTC(2026, 11, 3);
+  await restarted.refresh();
+  assert.equal(restarted.status().monthToDateUsd, 11);
+  assert.equal(restarted.admit(owner).admitted, true);
+  clock.at -= 60 * 60_000;
+  await restarted.refresh();
+  assert.equal(restarted.status().lastRefresh, iso(clock.at));
+  assert.equal(restarted.admit(owner).admitted, true);
+});
+
 test("a partial Sprite breakdown preserves bucket identities and a new budget hold sends one push", async t => {
   const { root, key, config, ledger, now } = fixture(t);
   const api = await serve(t, (_req, res, url) => {
@@ -354,12 +381,13 @@ test("a Sprite push that one alert delivered leaves the other alert from the sam
   assert.deepEqual(sent.map(batch => batch.map(message => message.collapseId)), [["sprites-hold", "sprites-agy"], ["sprites-agy"]]);
 });
 
-test("the sweep finishes pagination, deletes only generated names it owns, and settles records under an earlier prefix", async t => {
+test("the sweep finishes pagination, deletes only labeled generated names it owns, and settles records under an earlier prefix", async t => {
   const { config, clock, now, reopen } = fixture(t);
   const other = reopen("other-");
   const outside = other.begin(owner).name;
   other.retire(outside, iso(initial));
   const foreignCreating = other.begin(owner).name;
+  const foreignFlaky = other.begin(owner).name;
   const ledger = reopen();
   const live = ledger.begin(owner).name;
   ledger.markLive(live);
@@ -377,8 +405,9 @@ test("the sweep finishes pagination, deletes only generated names it owns, and s
   ledger.retire(later, iso(clock.at + 60_000));
   const recent = ledger.begin(owner).name;
   const orphan = `test-m-${"a".repeat(32)}`, young = `test-c-${"b".repeat(32)}`, overlapping = `test-west-m-${"c".repeat(32)}`;
-  const remote = new Map([outside, live, deleted, due, fails, later, orphan, young, "test-manual", overlapping, `test-x-${"d".repeat(32)}`, "other-old", creating]
-    .map(name => [name, sprite(name, name === young ? clock.at : initial)]));
+  const unlabeled = `test-g-${"e".repeat(32)}`;
+  const remote = new Map([outside, live, deleted, due, fails, later, orphan, young, unlabeled, "test-manual", overlapping, `test-x-${"d".repeat(32)}`, "other-old", creating]
+    .map(name => [name, sprite(name, name === young ? clock.at : initial, name === unlabeled ? ["worker"] : [ownerLabel, "worker"])]));
   const deletes: string[] = [];
   const lookups: string[] = [];
   let secondPage = false;
@@ -388,6 +417,7 @@ test("the sweep finishes pagination, deletes only generated names it owns, and s
     if (req.method === "GET" && url.pathname.startsWith("/v1/sprites/")) {
       const name = url.pathname.slice("/v1/sprites/".length);
       lookups.push(name);
+      if (name === foreignFlaky) return void res.writeHead(503).end();
       const found = remote.get(name);
       if (found) res.end(JSON.stringify(found));
       else res.writeHead(404).end();
@@ -415,21 +445,21 @@ test("the sweep finishes pagination, deletes only generated names it owns, and s
     if (name === fails && deletes.filter(n => n === fails).length === 1) res.writeHead(500).end();
     else res.writeHead(remote.delete(name) ? 204 : 404).end();
   });
-  const sweep = new SpriteSweep(config, ledger, api, now, name => name === resuming);
+  const sweep = new SpriteSweep(config, ledger, api, ownerLabel, now, name => name === resuming);
   await assert.rejects(sweep.sweep(), /503/);
   assert.equal(reopen().get(missing)?.state, "creating");
   assert.deepEqual(deletes, []);
   complete = true;
   await sweep.sweep();
   assert.deepEqual(deletes.sort(), [fails, due, alreadyGone, deleted, orphan, outside].sort());
-  assert.deepEqual(lookups, [foreignCreating]);
+  assert.deepEqual(lookups.sort(), [foreignCreating, foreignFlaky].sort());
   assert.deepEqual([...remote.keys()].sort(),
-    [live, fails, later, creating, "other-old", young, "test-manual", overlapping, `test-x-${"d".repeat(32)}`].sort());
+    [live, fails, later, creating, "other-old", young, unlabeled, "test-manual", overlapping, `test-x-${"d".repeat(32)}`].sort());
   const saved = reopen();
   assert.deepEqual([due, alreadyGone, missing, deleted, outside, foreignCreating].map(name => saved.get(name)?.state), Array(6).fill("deleted"));
   assert.deepEqual([fails, later].map(name => saved.get(name)?.state), Array(2).fill("retiring"));
   assert.equal(saved.get(live)?.state, "live");
-  assert.deepEqual([recent, creating, resuming].map(name => saved.get(name)?.state), Array(3).fill("creating"));
+  assert.deepEqual([recent, creating, resuming, foreignFlaky].map(name => saved.get(name)?.state), Array(4).fill("creating"));
   assert.throws(() => saved.markLive(missing), /no longer pending/);
   const before = deletes.length;
   await sweep.sweep();

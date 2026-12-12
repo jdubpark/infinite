@@ -11,8 +11,9 @@ export class SpriteSweep {
     private readonly config: SpritesConfig,
     private readonly ledger: SpriteLedger,
     private readonly api: SpritesApi,
+    private readonly ownerLabel: string,
     private readonly now: () => number = Date.now,
-    private readonly inFlight: (name: string) => boolean = () => false,
+    private readonly held: (name: string) => boolean = () => false,
   ) {}
 
   start() {
@@ -42,14 +43,20 @@ export class SpriteSweep {
       for (const record of this.ledger.records()) {
         if (record.state === "retiring" && record.retireAfter && Date.parse(record.retireAfter) <= now) {
           remove.add(record.name);
-        } else if (record.state === "creating" && Date.parse(record.createdAt) < cutoff && !this.inFlight(record.name)) {
-          const exists = record.name.startsWith(namePrefix) ? present.has(record.name) : await this.api.getSprite(record.name) !== undefined;
+        } else if (record.state === "creating" && Date.parse(record.createdAt) < cutoff && !this.held(record.name)) {
+          let exists: boolean;
+          try {
+            exists = record.name.startsWith(namePrefix) ? present.has(record.name) : await this.api.getSprite(record.name) !== undefined;
+          } catch {
+            console.warn("The host could not confirm a pending Sprite. It will retry at the next sweep.");
+            continue;
+          }
           if (this.closed) return;
-          if (!exists && !this.inFlight(record.name) && this.ledger.get(record.name)?.state === "creating") this.ledger.markDeleted(record.name);
+          if (!exists && !this.held(record.name) && this.ledger.get(record.name)?.state === "creating") this.ledger.markDeleted(record.name);
         }
       }
-      for (const { name, createdAt } of sprites) {
-        if (!isGeneratedSpriteName(namePrefix, name) || !createdAt || !(Date.parse(createdAt) < cutoff)) continue;
+      for (const { name, createdAt, labels } of sprites) {
+        if (!isGeneratedSpriteName(namePrefix, name) || !labels.includes(this.ownerLabel) || !createdAt || !(Date.parse(createdAt) < cutoff)) continue;
         const record = this.ledger.get(name);
         if (!record || record.state === "deleted") remove.add(name);
       }

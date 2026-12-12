@@ -91,8 +91,7 @@ export class Notifier {
     private readonly sprites?: Pick<SpriteAlertFeed, "alerts" | "active">,
   ) {}
   private fuseRetryAt = 0;
-  private spritePending: SpriteAlert[] = [];
-  private spriteRetryAt = 0;
+  private spritePending: { alert: SpriteAlert; retryAt: number }[] = [];
   private monotonic = () => performance.now();
   start() { this.teamEvents(); this.goalEvents(); this.timer = setInterval(() => void this.tick().catch(() => {}), this.options.intervalMs); this.timer.unref(); }
   stop() { clearInterval(this.timer); }
@@ -135,7 +134,7 @@ export class Notifier {
     const devices = this.store.list();
     if (!devices.length) return;
     const messages = [
-      ...spriteDue.flatMap((item) => devices.map((d) => this.spriteMessage(item, d.token))),
+      ...spriteDue.flatMap((item) => devices.map((d) => this.spriteMessage(item.alert, d.token))),
       ...due.flatMap((row) => devices.map((d) => this.message(row, d.token))),
       ...lifecycle.flatMap((item) => devices.map((d) => this.lifecycleMessage(item, d.token))),
       ...storageDue.flatMap((item) => devices.map((d) => this.storageMessage(item, d.token))),
@@ -150,8 +149,8 @@ export class Notifier {
       console.warn(`push: sender failed (${(error as Error).name})`);
       return;
     }
-    const spriteDelivered = spriteDue.filter((_alert, index) => tickets.slice(index * devices.length, (index + 1) * devices.length).some(ticket => ticket?.status === "ok"));
-    if (spriteDelivered.length) this.spritePending = this.spritePending.filter(alert => !spriteDelivered.includes(alert));
+    const spriteDelivered = spriteDue.filter((_entry, index) => tickets.slice(index * devices.length, (index + 1) * devices.length).some(ticket => ticket?.status === "ok"));
+    if (spriteDelivered.length) this.spritePending = this.spritePending.filter(entry => !spriteDelivered.includes(entry));
     mainCheckDue.forEach((item, index) => {
       const reached = devices.some((_device, device) => tickets[mainFirst + index * devices.length + device]?.status === "ok");
       if (reached) this.mainCheck?.accepted(item.projectId, item.notice, item.outcome);
@@ -219,14 +218,18 @@ export class Notifier {
     }
     return due;
   }
-  private spriteEvents(): SpriteAlert[] {
+  private spriteEvents(): { alert: SpriteAlert; retryAt: number }[] {
     const sprites = this.sprites;
     if (!sprites || !this.enabled("sprites-hold")) return [];
     const fresh = sprites.alerts();
-    this.spritePending = [...this.spritePending.filter(alert => !fresh.some(next => next.kind === alert.kind) && sprites.active(alert)), ...fresh];
-    if (!this.spritePending.length || (!fresh.length && this.monotonic() < this.spriteRetryAt)) return [];
-    this.spriteRetryAt = this.monotonic() + 60_000;
-    return [...this.spritePending];
+    this.spritePending = [
+      ...this.spritePending.filter(entry => !fresh.some(next => next.kind === entry.alert.kind) && sprites.active(entry.alert)),
+      ...fresh.map(alert => ({ alert, retryAt: 0 })),
+    ];
+    const now = this.monotonic();
+    const due = this.spritePending.filter(entry => now >= entry.retryAt);
+    for (const entry of due) entry.retryAt = now + 60_000;
+    return due;
   }
   private spriteMessage(item: SpriteAlert, to: string) {
     const machine = this.options.machineId ? { machineId: this.options.machineId } : {};

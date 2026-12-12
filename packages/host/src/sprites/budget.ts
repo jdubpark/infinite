@@ -1,3 +1,7 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { z } from "zod";
+import { unsealWith, writeSealed } from "../vault.js";
 import type { SpritesConfig } from "./config.js";
 import type { SpriteLedger } from "./ledger.js";
 import type { SpriteAdmission, SpriteGate, SpriteHoldAlert, SpriteOwner, SpriteRecord, SpritesApi } from "./types.js";
@@ -11,18 +15,58 @@ function monthStart(now: number) {
   return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1);
 }
 
+export interface SpendFloor {
+  month: number;
+  usd: number;
+}
+
+export interface SpendFloorStore {
+  load(): SpendFloor | undefined;
+  save(floor: SpendFloor): void;
+}
+
+const floorSchema = z.strictObject({ month: z.number().int().nonnegative(), usd: z.number().finite().nonnegative() });
+
+export function sealedSpendFloor(stateDir: string, key: Buffer): SpendFloorStore {
+  const file = join(stateDir, "sprites-spend.sealed");
+  return {
+    load() {
+      let raw: string;
+      try { raw = readFileSync(file, "utf8"); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+        throw new Error("Sprite spend record is unreadable", { cause: error });
+      }
+      try { return unsealWith(key, "sprites-spend", raw, value => floorSchema.parse(value)); } catch (error) {
+        throw new Error("Sprite spend record is unreadable", { cause: error });
+      }
+    },
+    save(floor) { writeSealed(file, key, "sprites-spend", floor); },
+  };
+}
+
+export function memorySpendFloor(): SpendFloorStore {
+  let floor: SpendFloor | undefined;
+  return { load: () => floor, save: next => { floor = { ...next }; } };
+}
+
 export class SpriteBudget implements SpriteGate {
   private timer?: NodeJS.Timeout;
   private measured?: { at: number; usd: number; partial: boolean };
   private hold?: SpriteHoldAlert;
   private announced = false;
+  private requested = 0;
+  private applied = 0;
+  private floor?: SpendFloor;
 
   constructor(
     private readonly config: SpritesConfig,
     private readonly ledger: SpriteLedger,
     private readonly api: SpritesApi,
     private readonly now: () => number = Date.now,
-  ) {}
+    private readonly floors: SpendFloorStore = memorySpendFloor(),
+  ) {
+    this.floor = floors.load();
+  }
 
   start() {
     if (this.timer) return;
@@ -40,6 +84,7 @@ export class SpriteBudget implements SpriteGate {
     const at = this.now();
     const start = new Date(monthStart(at)).toISOString();
     const end = new Date(at).toISOString();
+    const request = ++this.requested;
     try {
       const report = await this.api.usage({ start, end });
       const rates = this.config.pricing;
@@ -47,10 +92,17 @@ export class SpriteBudget implements SpriteGate {
         + (bucket.reservedMemoryByteSec * rates.ramPerGibHour
           + bucket.hotStorageByteSec * rates.hotStoragePerGibHour
           + bucket.storageByteSec * rates.coldStoragePerGibHour) / gibHour, 0);
-      if (this.measured && this.measured.at > at) return;
+      if (request < this.applied) return;
+      this.applied = request;
       if (!(report.partial && report.buckets.length === 0)) {
-        const earlier = this.measured && this.measured.at >= monthStart(at) ? this.measured.usd : 0;
-        this.measured = { at, usd: Math.max(earlier, usd), partial: report.partial };
+        const month = monthStart(at);
+        const earlier = this.floor?.month === month ? this.floor.usd : 0;
+        const spent = Math.max(earlier, usd);
+        if (spent > earlier || this.floor?.month !== month) {
+          this.floor = { month, usd: spent };
+          try { this.floors.save(this.floor); } catch { console.warn("The host could not save the Sprite spend record."); }
+        }
+        this.measured = { at, usd: spent, partial: report.partial };
       }
     } catch {}
     this.status();

@@ -14,10 +14,28 @@ base=${TMPDIR:-}
 if [ -z "$base" ]; then
   if [ -d /dev/shm ] && [ -w /dev/shm ]; then base=/dev/shm; else base=/srv/infinite-data/tmp/agent; fi
 fi
-find "$base" -maxdepth 1 -name 'agy-token.*' -type d -user "$(id -u)" -mmin +2 -exec rm -rf {} + 2>/dev/null || true
-work=$(mktemp -d "$base/agy-token.XXXXXXXX") || exit 4
-trap 'rm -rf "$work"' EXIT
+root="$base/infinite-agy-token-$(id -u)"
+mkdir -m 700 "$root" 2>/dev/null || true
+[ -d "$root" ] && [ ! -L "$root" ] && [ -O "$root" ] || exit 4
+chmod 700 "$root" || exit 4
+for old in "$root"/agy-token.*; do
+  case ${old##*/} in agy-token.????????) ;; *) continue ;; esac
+  [ -d "$old" ] && [ ! -L "$old" ] || continue
+  if [ -f "$old.lock" ] && [ ! -L "$old.lock" ]; then
+    ( flock -n 8 || exit 0; rm -rf "$old" "$old.lock" ) 8<"$old.lock"
+  elif [ -n "$(find "$old" -maxdepth 0 -mmin +2)" ]; then
+    rm -rf "$old"
+  fi
+done
+for lock in "$root"/agy-token.????????.lock; do
+  [ -f "$lock" ] && [ ! -L "$lock" ] && [ ! -e "${lock%.lock}" ] || continue
+  ( flock -n 8 || exit 0; rm -f "$lock" ) 8<"$lock"
+done
+work=$(mktemp -d "$root/agy-token.XXXXXXXX") || exit 4
+trap 'rm -rf "$work" "$work.lock"' EXIT
 trap 'exit 4' HUP INT TERM
+exec 9>"$work.lock" || exit 4
+flock -n 9 || exit 4
 mkdir -p "$work/.gemini/antigravity-cli" || exit 4
 
 logins='
@@ -75,4 +93,7 @@ case $status in
   1) exit 3 ;;
   *) printf 'agy login --status failed (%s)\n' "$status" >&2; exit 4 ;;
 esac
-python3 -I -c "$logins" result "$work/.gemini/antigravity-cli" || exit 4
+result=$(python3 -I -c "$logins" result "$work/.gemini/antigravity-cli") || exit 4
+rm -rf "$work"
+[ ! -e "$work" ] || exit 4
+printf '%s\n' "$result"

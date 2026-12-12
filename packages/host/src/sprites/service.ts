@@ -1,8 +1,8 @@
 import { SpriteAlertFeed } from "./alerts.js";
 import { HttpSpritesApi } from "./api.js";
-import { SpriteBudget } from "./budget.js";
+import { SpriteBudget, sealedSpendFloor } from "./budget.js";
 import type { SpritesConfig } from "./config.js";
-import { SpriteLedger } from "./ledger.js";
+import { SpriteLedger, spriteOwnerLabel } from "./ledger.js";
 import { AgyTokenRefresher } from "./provider-tokens.js";
 import { SpriteSweep } from "./sweep.js";
 import { readSpritesToken } from "./token.js";
@@ -14,13 +14,17 @@ export class SpritesService {
   readonly gate: SpriteBudget;
   readonly agy?: AgyTokenRefresher;
   readonly feed: SpriteAlertFeed;
+  readonly ownerLabel: string;
+  readonly launches = { recovered: false, active: new Set<string>() };
   private readonly sweep: SpriteSweep;
 
   constructor(config: SpritesConfig, stateDir: string, key: Buffer) {
     this.api = new HttpSpritesApi(config, readSpritesToken(config.tokenPath));
     this.ledger = new SpriteLedger(stateDir, key, config.namePrefix);
-    this.gate = new SpriteBudget(config, this.ledger, this.api);
-    this.sweep = new SpriteSweep(config, this.ledger, this.api);
+    this.ownerLabel = spriteOwnerLabel(key);
+    this.gate = new SpriteBudget(config, this.ledger, this.api, Date.now, sealedSpendFloor(stateDir, key));
+    this.sweep = new SpriteSweep(config, this.ledger, this.api, this.ownerLabel, Date.now,
+      name => !this.launches.recovered || this.launches.active.has(name));
     const { agyCloudCode, agyUserInfo } = config.connectors;
     if (config.agyTokenCommand && agyCloudCode && agyUserInfo) {
       this.agy = new AgyTokenRefresher({ command: config.agyTokenCommand, api: this.api, connectorIds: [agyCloudCode, agyUserInfo] });

@@ -1,4 +1,5 @@
 import { execFile, type ChildProcess } from "node:child_process";
+import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import type { SpritesApi } from "./types.js";
 
@@ -17,7 +18,7 @@ export interface AgyTokenRefresherOptions {
   now?: () => number;
 }
 
-const alertAfterFailures = 3, checkMs = 60_000, refreshBeforeMs = 20 * 60_000, maxBackoffMs = 15 * 60_000, commandTimeoutMs = 60_000, maxOutputBytes = 16 * 1024;
+const killGraceMs = 5_000, closeWaitMs = 8_000, alertAfterFailures = 3, checkMs = 60_000, refreshBeforeMs = 20 * 60_000, maxBackoffMs = 15 * 60_000, commandTimeoutMs = 60_000, maxOutputBytes = 16 * 1024;
 const helperOutput = z.object({ access_token: z.string().min(1), expiry: z.iso.datetime({ offset: true }) }).strict();
 const alertDetail: Record<AgyTokenFailure, string> = {
   "sign-in": "Antigravity needs a new sign-in on the host: its saved login is missing or Google refused the refresh. Antigravity members do not start in Sprites until the owner signs in to agy on the server again.",
@@ -60,6 +61,7 @@ export class AgyTokenRefresher {
   }
 
   alerts(): AgyTokenAlert[] {
+    if (!this.closed && this.failingSince !== undefined && !this.alerted && !this.ready()) this.raise(this.lastFailure);
     const alert = this.pending;
     this.pending = undefined;
     return alert ? [alert] : [];
@@ -91,8 +93,9 @@ export class AgyTokenRefresher {
     this.closed = true;
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
-    this.helper?.kill("SIGTERM");
-    await this.running?.catch(() => undefined);
+    if (this.helper) stop(this.helper);
+    const running = this.running?.catch(() => undefined);
+    if (running) await Promise.race([running, delay(closeWaitMs, undefined, { ref: false })]);
   }
 
   private raise(cause: AgyTokenFailure) {
@@ -142,16 +145,26 @@ export class AgyTokenRefresher {
   private runHelper(): Promise<string> {
     const [file, ...args] = this.options.command;
     return new Promise((resolve, reject) => {
-      const child = execFile(file, args, { timeout: commandTimeoutMs, maxBuffer: maxOutputBytes, encoding: "utf8", windowsHide: true }, (error, stdout) => {
+      let timedOut = false;
+      const child = execFile(file, args, { maxBuffer: maxOutputBytes, encoding: "utf8", windowsHide: true }, (error, stdout) => {
+        clearTimeout(timer);
         if (this.helper === child) this.helper = undefined;
-        if (!error) return resolve(stdout);
-        if (error.code === 3) return reject(new AgyTokenError("sign-in", "agy-access-token reports that Antigravity needs a new sign-in"));
-        const why = error.killed ? "timed out or printed too much" : `failed (${error.code ?? error.signal ?? "unknown"})`;
+        if (!error && !timedOut) return resolve(stdout);
+        if (error?.code === 3 && !timedOut) return reject(new AgyTokenError("sign-in", "agy-access-token reports that Antigravity needs a new sign-in"));
+        const why = timedOut ? "timed out" : error?.killed ? "printed too much or was stopped" : `failed (${error?.code ?? error?.signal ?? "unknown"})`;
         reject(new AgyTokenError("refresh", `agy-access-token ${why}`));
       });
+      const timer = setTimeout(() => { timedOut = true; stop(child); }, commandTimeoutMs);
+      timer.unref();
       this.helper = child;
     });
   }
+}
+
+function stop(child: ChildProcess) {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  child.kill("SIGTERM");
+  setTimeout(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); }, killGraceMs).unref();
 }
 
 function parseHelperOutput(stdout: string) {

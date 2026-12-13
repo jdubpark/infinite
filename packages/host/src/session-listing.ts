@@ -5,6 +5,7 @@ import { TEAM_ROLE_VALUES } from "./team-role.js";
 import { teamCommandSchema, teamLineupSchema, teamModelProfileSchema, teamProjectSchema } from "./team-types.js";
 import { EXECUTION_IDENTITIES, SESSION_PURPOSES, sessionHeadlessSchema, sessionRuntimeSchema, type Session, type WorkerState } from "./types.js";
 import { ACCOUNT_ID_REGEX } from "./wave-p0-types.js";
+import { EFFORT_LEVELS } from "./wave-p1-types.js";
 
 export interface StoredSession {
   session: Session;
@@ -16,7 +17,8 @@ const STATUSES = new Set<string>(["starting", "running", "exited", "unavailable"
 const PURPOSES = new Set<string>(SESSION_PURPOSES);
 const IDENTITIES = new Set<string>(EXECUTION_IDENTITIES);
 const BACKENDS = new Set<string>(["infinite", "cmux"]);
-const EXECUTION_LOCATIONS = new Set<string>(["cloud", "laptop"]);
+const EXECUTION_LOCATIONS = new Set<string>(["cloud", "laptop", "sprite"]);
+const EFFORTS = new Set<string>(EFFORT_LEVELS);
 const RESUME_SOURCES = new Set<string>(["hook", "protocol"]);
 const TEAM_ROLES = new Set<string>([...TEAM_ROLE_VALUES, "mission-coordinator"]);
 const PROTO_KEYS = new Set<string>(["__proto__", "constructor", "prototype"]);
@@ -160,6 +162,11 @@ function isValidSession(session: Record<string, unknown>, expectedId: string): b
     || (session.backend !== undefined && (typeof session.backend !== "string" || !BACKENDS.has(session.backend)))
     || (session.machineId !== undefined && typeof session.machineId !== "string")
     || (session.executionLocation !== undefined && (typeof session.executionLocation !== "string" || !EXECUTION_LOCATIONS.has(session.executionLocation)))
+    || (session.threadId !== undefined && !isNonEmptyString(session.threadId))
+    || (session.effort !== undefined && (typeof session.effort !== "string" || !EFFORTS.has(session.effort)))
+    || (session.spriteName !== undefined && !isNonEmptyString(session.spriteName))
+    || (session.spritePreviewUrl !== undefined && !isNonEmptyString(session.spritePreviewUrl))
+    || (session.departing !== undefined && session.departing !== true)
     || (session.resumedFrom !== undefined && !isNonEmptyString(session.resumedFrom))
     || (session.resumeNativeSession !== undefined && (
       !isRecord(session.resumeNativeSession)

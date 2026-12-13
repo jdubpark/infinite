@@ -16,6 +16,7 @@ import { egressConfigSchema } from "./egress.js";
 import { MirroredProjects } from "./mirrored-projects.js";
 import { memberTraceSettingsSchema } from "./member-traces.js";
 import { ACCOUNT_ID_REGEX, providerAccountsConfigSchema } from "./wave-p0-types.js";
+import { soloSpritesConfigSchema } from "./wave-p1-types.js";
 
 export { hostUsesSplitIdentity, missingTeamExecutionIdentity, profileUsesSplitIdentity };
 export const DEFAULT_HOOKS = { claude: true, codex: false } as const;
@@ -92,6 +93,7 @@ const schema = z
     deployment: z.unknown().optional(),
     usage: usageConfigSchema.optional(),
     providerAccounts: providerAccountsConfigSchema.optional(),
+    soloSprites: soloSpritesConfigSchema.optional(),
     sync: z.object({ sharedGroup: z.boolean().optional(), homeDir: z.string().refine(isAbsolute).optional() }).strict().optional(),
     source: z.object({ mirrorDir: z.string().refine(isAbsolute).optional(), refreshMinutes: z.number().int().min(1).max(1440).optional(), remoteOverrides: z.record(z.string(), z.string()).optional() }).strict().optional(),
     github: z.object({ reviewFeedback: reviewFeedbackConfigSchema.optional() }).strict().optional(),
@@ -190,8 +192,8 @@ const schema = z
         endpoint: z.url().default("https://exp.host/--/api/v2/push/send"),
         detail: z.enum(["minimal", "full"]).default("minimal"),
         events: z
-          .array(z.enum(["needs-you", "turn-finished", "exited", "recording-error", "goal-started", "goal-finished", "goal-stuck", "goal-cancelled", "team-started", "team-finished", "team-stuck", "team-cancelled", "team-blocked", "host-storage", "autonomy-interrupt", "main-check"]))
-          .default(["needs-you", "recording-error", "goal-started", "goal-finished", "goal-stuck", "goal-cancelled", "team-started", "team-finished", "team-stuck", "team-cancelled", "host-storage", "autonomy-interrupt", "main-check"]),
+          .array(z.enum(["needs-you", "turn-finished", "exited", "recording-error", "goal-started", "goal-finished", "goal-stuck", "goal-cancelled", "team-started", "team-finished", "team-stuck", "team-cancelled", "team-blocked", "host-storage", "autonomy-interrupt", "main-check", "sprites-hold"]))
+          .default(["needs-you", "recording-error", "goal-started", "goal-finished", "goal-stuck", "goal-cancelled", "team-started", "team-finished", "team-stuck", "team-cancelled", "host-storage", "autonomy-interrupt", "main-check", "sprites-hold"]),
         quietAutonomous: z.boolean().optional(),
       })
       .strict()
@@ -333,6 +335,13 @@ export function readConfig(file: string): { config: Config; key: Buffer } {
       const rel = relative(base, actual);
       if (rel !== ".." && !rel.startsWith("../") && !isAbsolute(rel)) throw new Error(message);
     }
+  }
+  if (config.soloSprites?.apiTokenFile) {
+    assertPrivateCredentialFile(
+      config,
+      config.soloSprites.apiTokenFile,
+      "Solo Sprites API token file must be a nonempty private 0600 file outside runtime state and project workspaces",
+    );
   }
   const key = readFileSync(config.keyFile);
   if (key.length !== 32)

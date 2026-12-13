@@ -19,7 +19,7 @@ export * from "./diagram-layout.js";
 export { sessionListReader } from "./session-list.js";
 
 export interface RemoteAccessToken { clientId: string; clientSecret: string }
-export interface RemoteConnection { url: string; token: string; relay?: { machineId: string }; access?: RemoteAccessToken }
+export interface RemoteConnection { url: string; token: string; machineId?: string; relay?: { machineId: string }; access?: RemoteAccessToken }
 export interface RemoteRequestOptions {
   method?: RemoteMethod; body?: unknown; headers?: Record<string, string>; signal?: AbortSignal;
 }
@@ -69,9 +69,10 @@ type ClientConnection =
 export function createRemoteClient(connection: RemoteConnection, options: RemoteClientOptions = {}): RemoteClient {
   const random = options.randomBytes ?? systemRandomBytes;
   const key = tokenKey(connection.token), token = connection.token;
-  const machineId = connection.relay?.machineId ?? "";
+  const relayMachineId = connection.relay?.machineId ?? "";
+  const machineId = relayMachineId || connection.machineId || "";
   if (machineId && !UUID.test(machineId)) throw new Error("Invalid machine identifier");
-  const endpoint = remoteSocketUrl(connection.url, connection.relay ? `/relay/clients/${machineId}` : "/api/remote");
+  const endpoint = remoteSocketUrl(connection.url, connection.relay ? `/relay/clients/${relayMachineId}` : "/api/remote");
   const access = connection.access;
   if (access && ![access.clientId, access.clientSecret].every(value => /^[\x21-\x7e]{8,200}$/.test(value))) throw new Error("Invalid access token");
   const headers = access ? { "CF-Access-Client-Id": access.clientId, "CF-Access-Client-Secret": access.clientSecret } : undefined;
@@ -332,3 +333,16 @@ export function createRemoteClient(connection: RemoteConnection, options: Remote
 }
 export { parseMarkdown } from "./markdown.js";
 export { parseMermaid, type ParseMermaidOptions, type ParsedMermaid } from "./mermaid.js";
+export {
+  createMultiRouteSupervisor,
+  matchesServerHello,
+  sortMachinesForStartup,
+  sortRouteCandidates,
+  verifyServerHello,
+  type MachineEndpointDescriptor,
+  type MachineRouteCandidate,
+  type MultiRouteState,
+  type MultiRouteSupervisor,
+  type MultiRouteSupervisorOptions,
+  type RouteKind,
+} from "./supervisor.js";

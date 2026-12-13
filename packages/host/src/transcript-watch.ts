@@ -22,6 +22,7 @@ export interface WatchOptions {
   provider: string;
   requestedModel?: string;
   onUsage: (record: UsageRecord) => void;
+  onQuotaObservation?: (payload: unknown) => void;
 }
 
 type TranscriptBinding = { path: string } & (
@@ -308,7 +309,7 @@ export class TranscriptWatch {
   private switchTo(next: TranscriptBinding): Current {
     if (this.current) this.retire(this.current);
     this.evidence = undefined;
-    const usage = new UsageTail({ ...next, requestedModel: this.options.requestedModel });
+    const usage = new UsageTail({ ...next, requestedModel: this.options.requestedModel, onQuotaObservation: this.options.onQuotaObservation });
     const tail = new TranscriptTail(next.provider, 4096, row => this.emit(usage.push(row)));
     this.current = { binding: next, tail, usage, readers: new Map(), cut: false, subagentHook: this.pendingSubagent, listedAny: false };
     this.pendingSubagent = false;

@@ -47,16 +47,52 @@ public struct AccountView: Codable, Equatable, Sendable, Identifiable {
     public var id: String
     public var billing: AccountKind
     public var balance: Balance?
+    public var label: String?
+    public var provider: String?
+    public var quotaPoolId: String?
+    public var continuationId: String?
+    public var quota: QuotaSnapshot?
 
-    public init(id: String, billing: AccountKind, balance: Balance? = nil) {
+    public init(
+        id: String,
+        billing: AccountKind,
+        balance: Balance? = nil,
+        label: String? = nil,
+        provider: String? = nil,
+        quotaPoolId: String? = nil,
+        continuationId: String? = nil,
+        quota: QuotaSnapshot? = nil
+    ) {
         self.id = id
         self.billing = billing
         self.balance = balance
+        self.label = label
+        self.provider = provider
+        self.quotaPoolId = quotaPoolId
+        self.continuationId = continuationId
+        self.quota = quota
     }
 
-    public init(id: String, kind: String, month: Money? = nil, planUsd: Double? = nil, planSource: String? = nil, balance: Balance? = nil) {
+    public init(
+        id: String,
+        kind: String,
+        month: Money? = nil,
+        planUsd: Double? = nil,
+        planSource: String? = nil,
+        balance: Balance? = nil,
+        label: String? = nil,
+        provider: String? = nil,
+        quotaPoolId: String? = nil,
+        continuationId: String? = nil,
+        quota: QuotaSnapshot? = nil
+    ) {
         self.id = id
         self.balance = balance
+        self.label = label
+        self.provider = provider
+        self.quotaPoolId = quotaPoolId
+        self.continuationId = continuationId
+        self.quota = quota
         switch kind {
         case "metered":
             self.billing = .metered(month: month)
@@ -113,7 +149,7 @@ public struct AccountView: Codable, Equatable, Sendable, Identifiable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, kind, month, planUsd, planSource, balance
+        case id, kind, month, planUsd, planSource, balance, label, provider, quotaPoolId, continuationId, quota
     }
 
     public init(from decoder: Decoder) throws {
@@ -124,7 +160,24 @@ public struct AccountView: Codable, Equatable, Sendable, Identifiable {
         let planUsd = try container.decodeIfPresent(Double.self, forKey: .planUsd)
         let planSource = try container.decodeIfPresent(String.self, forKey: .planSource)
         let balance = try container.decodeIfPresent(Balance.self, forKey: .balance)
-        self.init(id: id, kind: kind, month: month, planUsd: planUsd, planSource: planSource, balance: balance)
+        let label = try container.decodeIfPresent(String.self, forKey: .label)
+        let provider = try container.decodeIfPresent(String.self, forKey: .provider)
+        let quotaPoolId = try container.decodeIfPresent(String.self, forKey: .quotaPoolId)
+        let continuationId = try container.decodeIfPresent(String.self, forKey: .continuationId)
+        let quota = try container.decodeIfPresent(QuotaSnapshot.self, forKey: .quota)
+        self.init(
+            id: id,
+            kind: kind,
+            month: month,
+            planUsd: planUsd,
+            planSource: planSource,
+            balance: balance,
+            label: label,
+            provider: provider,
+            quotaPoolId: quotaPoolId,
+            continuationId: continuationId,
+            quota: quota
+        )
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -135,6 +188,11 @@ public struct AccountView: Codable, Equatable, Sendable, Identifiable {
         try container.encodeIfPresent(planUsd, forKey: .planUsd)
         try container.encodeIfPresent(planSource, forKey: .planSource)
         try container.encodeIfPresent(balance, forKey: .balance)
+        try container.encodeIfPresent(label, forKey: .label)
+        try container.encodeIfPresent(provider, forKey: .provider)
+        try container.encodeIfPresent(quotaPoolId, forKey: .quotaPoolId)
+        try container.encodeIfPresent(continuationId, forKey: .continuationId)
+        try container.encodeIfPresent(quota, forKey: .quota)
     }
 }
 
@@ -173,7 +231,10 @@ public struct UsageOverview: Codable, Equatable, Sendable {
     }
     public var month: Month
     public var accounts: [AccountView]
-    public init(month: Month, accounts: [AccountView]) { self.month = month; self.accounts = accounts }
+    public var quotaPools: [QuotaSnapshot]?
+    public init(month: Month, accounts: [AccountView], quotaPools: [QuotaSnapshot]? = nil) {
+        self.month = month; self.accounts = accounts; self.quotaPools = quotaPools
+    }
     public var withPlansUsd: Double { month.spent.usd + month.plansUsd }
 }
 
@@ -407,10 +468,10 @@ extension JSON {
 }
 
 extension RemoteClient {
-    private static func query(_ items: [(String, String?)]) -> String {
+    static func query(_ items: [(String, String?)]) -> String {
         let pairs = items.compactMap { key, value -> String? in
             guard let value, !value.isEmpty else { return nil }
-            return key + "=" + (value.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? value)
+            return key + "=" + (value.addingPercentEncoding(withAllowedCharacters: pathSegmentAllowed) ?? value)
         }
         return pairs.isEmpty ? "" : "?" + pairs.joined(separator: "&")
     }
@@ -442,5 +503,15 @@ extension RemoteClient {
         var body: [String: JSON] = ["requestId": .string(requestID), "score": .number(Double(score))]
         if let note, !note.isEmpty { body["note"] = .string(note) }
         return try await request("/teams/\(team)/tasks/\(task)/rating", body: .object(body))
+    }
+    public func providerAccounts() async throws -> ProviderAccountsResponse {
+        try await request("/provider-accounts").decoded()
+    }
+    public func refreshQuotaPools(quotaPoolId: String? = nil, force: Bool? = nil) async throws -> [QuotaSnapshot] {
+        struct Reply: Decodable { var quotaPools: [QuotaSnapshot] }
+        var body: [String: JSON] = [:]
+        if let quotaPoolId, !quotaPoolId.isEmpty { body["quotaPoolId"] = .string(quotaPoolId) }
+        if let force { body["force"] = .bool(force) }
+        return try await request("/quota-pools/refresh", body: .object(body), method: "POST").decoded(Reply.self).quotaPools
     }
 }

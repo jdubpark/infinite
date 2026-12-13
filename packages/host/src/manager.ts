@@ -3,11 +3,10 @@ import { prepareAntigravityMissionMcp } from "./antigravity-launch.js";
 import { assertFreshAntigravityProfile, assertFreshNativeContext, launchModel, nativeResumeArgs } from "./context-continuation.js";
 import { handoffNativePrompt, handoffPathsOverlap } from "./handoff-types.js";
 import { spawn } from "node:child_process";
-import { readFileSync, mkdirSync, readdirSync, existsSync, rmSync, realpathSync, statSync } from "node:fs";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { readFileSync, mkdirSync, readdirSync, existsSync, rmSync, realpathSync } from "node:fs";
+import { isAbsolute, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
-import { applyLifecycle, initialAttention, type Attention } from "@infinite/attention";
 import { unseal, unsealWith, writeSealed } from "./vault.js";
 import { readIndexedEvents } from "./signal-index.js";
 import { canonicalOrResolved, collectLivePermissionSockets, ensureSocketDir, existingWorkerSocket, readRecordedSocketPath, removeWorkerSockets, trustedWorkerSocket, workerCall, workerCallAt, type SocketTarget } from "./ipc.js";
@@ -25,7 +24,7 @@ import { ContentError } from "./session-content.js";
 import { fuseReason, workLaunch } from "./fuse/rules.js";
 import type { FuseGate } from "./fuse/types.js";
 import { haltReason } from "./halt/rules.js";
-import { agentAcceptOption, isCollapsedPermissionPrompt, oneShotRejectOption, permissionEvidenceHash, oneShotPermissionOption } from "./team-permissions.js";
+import { agentAcceptOption, oneShotRejectOption, permissionEvidenceHash, oneShotPermissionOption } from "./team-permissions.js";
 import { lineupProfiles, nativeContinuationSchema, teamModelProfileSchema, type NativeContinuation, type TeamAssignment, type TeamModelProfile, type TeamPermissionDecision } from "./team-types.js";
 import { hasHostLaunchFields, headlessLaunch, matchesSessionRequestFingerprint, missionCoordinatorLaunch, parseMissionCoordinatorProvider, permissionCoordinatorLaunch, sessionAgentProfile, sessionRequestFingerprint, stripHostLaunchFields, teamModelLaunch, withoutSharedContext } from "./launch.js";
 import { withNativeContinuation } from "./native-continuation.js";
@@ -35,8 +34,13 @@ import { agentBoundary, confirmDeadTeamRuntime, inventoryRuntimeProcesses, runti
 import { TeamError } from "./team-workspace.js";
 import { prepareMemberTrace } from "./member-traces.js";
 import { projectGithubRepository, sessionGithubGrant, sessionGithubScopeFor, type GithubGrantScope, type SessionGithubOrigin } from "./github-grants.js";
-import { materializeSessionAccountProfile, mergeRecordedRuntimeTree, resolveManagerProfileScope, resolveSessionAccountGate } from "./manager-accounts.js";
+import {
+  deliverWorkerThreadInput, expandTeamPermissionOnceHelper, materializeSessionAccountProfile, mergeRecordedRuntimeTree, projectCwd, publicAttention,
+  resolveManagerProfileScope, resolveSessionAccountGate, stopWorkerForThread, withDefaultAttention,
+} from "./manager-accounts.js";
 import type { ProviderAccountRegistry } from "./provider-accounts.js";
+import type { SoloSpriteRecord, SoloSpritesConfig, EffortLevel } from "./wave-p1-types.js";
+export { projectCwd, publicAttention, withDefaultAttention };
 import {
   isEvalSession, missingTeamExecutionIdentity, resolveLaunchExecutionIdentity, sessionExecutionIdentity,
   type Config, type ControlLease, type ExecutionIdentity, type LaptopWorkspace, type Provider,
@@ -51,6 +55,12 @@ export interface CreateSession {
   provider: Provider;
   accountId?: string;
   providerInstanceId?: string;
+  executionLocation?: "cloud" | "laptop" | "sprite";
+  threadId?: string;
+  model?: string;
+  effort?: EffortLevel;
+  spriteName?: string;
+  spritePreviewUrl?: string;
   projectId: string;
   title: string;
   generatedTitle?: true;
@@ -77,51 +87,17 @@ interface StoredTeamRetirement {
   processes?: RuntimeProcess[];
   unsignalable?: number[];
 }
-interface StoredTeamPermissionExpansion {
-  digest: string;
-  promptKey: string;
-  receipt: Receipt;
-  at: string;
-}
-interface TeamPermissionExpansionLedger {
-  version: 1;
-  requests: Record<string, StoredTeamPermissionExpansion>;
-  prompts: Record<string, string>;
-}
 interface DeletedSessionReceipt {
   id: string;
   fingerprint: string;
 }
-export function projectCwd(projectPath: string, cwd?: string): string {
-  const root = realpathSync(projectPath);
-  if (cwd === undefined || cwd === "") return root;
-  if (isAbsolute(cwd) || cwd.includes("\\") || cwd.split("/").some(part => !part || part === "." || part === "..") || /[\x00-\x1f\x7f]/.test(cwd))
-    throw new ContentError("The session directory must be inside its project", 400);
-  const directory = realpathSync(resolve(root, cwd));
-  const child = relative(root, directory);
-  if (isAbsolute(child) || child === ".." || child.startsWith("../") || !statSync(directory).isDirectory()) throw new ContentError("The session directory must be inside its project", 400);
-  return directory;
-}
-export function publicAttention(att: Attention): Attention {
-  const lastMessage = att.lastMessage?.slice(0, 280);
-  const limit = att.limit ? { ...att.limit, message: att.limit.message.slice(0, 300) } : undefined;
-  if (att.state !== "needs-you" || !att.prompt) return { ...att, lastMessage, ...(limit ? { limit } : {}) };
-  const { tool, ...prompt } = att.prompt;
-  return {
-    ...att,
-    ...(limit ? { limit } : {}),
-    prompt: {
-      ...prompt,
-      ...(tool ? { tool: { name: tool.name, input: {} } } : {}),
-      ...(oneShotPermissionOption(att.prompt) !== undefined ? { delegable: true } : {}),
-    },
-    lastMessage,
-  };
-}
-export function withDefaultAttention(state: Omit<WorkerState, "attention"> & { attention?: Attention }, now = new Date().toISOString()): WorkerState {
-  if (state.attention) return state as WorkerState;
-  const status = state.status === "exited" || state.status === "recording-error" ? state.status : "unavailable";
-  return { ...state, attention: applyLifecycle(initialAttention(now, false), status, now) };
+export interface SoloSpriteLaunchContext {
+  record: SoloSpriteRecord;
+  soloSprites: SoloSpritesConfig;
+  spriteEnv: Record<string, string>;
+  extraArgs: string[];
+  controlSocketPath?: string;
+  controlToken?: string;
 }
 export class Manager {
   private contexts?: ProjectContexts;
@@ -136,7 +112,9 @@ export class Manager {
   private readonly handoffProjects = new Map<string, string>();
   private fuse?: FuseGate;
   private providerAccounts?: ProviderAccountRegistry;
+  private soloSpritesLauncher?: (session: Session, project: Config["projects"][number]) => Promise<SoloSpriteLaunchContext>;
   useProviderAccounts(registry: ProviderAccountRegistry) { this.providerAccounts = registry; }
+  useSoloSprites(launcher: (session: Session, project: Config["projects"][number]) => Promise<SoloSpriteLaunchContext>) { this.soloSpritesLauncher = launcher; }
   resolveProfileScope(provider: Provider, projectId: string, profile?: Pick<TeamModelProfile, "accountId" | "providerInstanceId" | "quotaPoolId">) {
     return resolveManagerProfileScope(this.config, this.providerAccounts, provider, projectId, profile);
   }
@@ -266,6 +244,28 @@ export class Manager {
       writeSealed(join(this.config.stateDir, "sessions", id, "meta.sealed"), this.key, `${id}:meta`, { session, fingerprint: stored.fingerprint });
       return session;
     });
+  }
+  setSessionDeparting(id: string, departing: boolean): Promise<StoredSession["session"]> {
+    return this.serializeSession(id, async () => {
+      const stored = this.meta(id);
+      const { departing: _departing, ...rest } = stored.session;
+      const session = departing ? { ...rest, departing: true as const } : rest;
+      writeSealed(join(this.config.stateDir, "sessions", id, "meta.sealed"), this.key, `${id}:meta`, { session, fingerprint: stored.fingerprint });
+      return session;
+    });
+  }
+  stopSessionForSwitch(id: string, requestId: string): Promise<WorkerState> {
+    return stopWorkerForThread(this.socketTarget, sessionId => this.state(sessionId), id, requestId);
+  }
+  deliverThreadInput(id: string, requestId: string, text: string, submit = true): Promise<Receipt> {
+    return deliverWorkerThreadInput(this.socketTarget, sessionId => this.state(sessionId), id, requestId, text, submit);
+  }
+  createInVerifiedCwd(request: CreateSession, verifiedCwd: string, startedBy?: "owner"): Promise<Session & WorkerState> {
+    const canonical = realpathSync(verifiedCwd);
+    const { cwd: _cwd, ...rest } = stripHostLaunchFields(request);
+    return this.serializeSession(request.requestId, () =>
+      this.createOnce({ ...rest, teamCwd: canonical }, false, startedBy === "owner" ? "owner-started" : undefined),
+    );
   }
   remove(id: string): Promise<void> {
     return this.serializeSession(id, async () => {
@@ -506,138 +506,19 @@ export class Manager {
     team: TeamAssignment,
     expected: TeamPermissionExpansionExpectation,
   ): Promise<Receipt> {
-    return this.serializeSession(sessionId, () => this.expandTeamPermissionOnce(sessionId, requestId, team, expected));
-  }
-  private async expandTeamPermissionOnce(
-    sessionId: string,
-    requestId: string,
-    team: TeamAssignment,
-    expected: TeamPermissionExpansionExpectation,
-  ): Promise<Receipt> {
-    const session = this.meta(sessionId).session;
-    const stored = session.team;
-    const validAssignment = (value: unknown): value is TeamAssignment => {
-      if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-      const candidate = value as Partial<TeamAssignment>;
-      return typeof candidate.runId === "string" && typeof candidate.memberId === "string" &&
-        Number.isInteger(candidate.revision) &&
-        ["permission-coordinator", "project-manager", "scout", "implementer", "integrator", "reviewer", "delivery", "intent-checker", "evaluator", "judge"].includes(candidate.role ?? "") &&
-        (candidate.taskId === undefined || typeof candidate.taskId === "string");
-    };
-    const sameAssignment = (left: TeamAssignment | undefined, right: TeamAssignment) =>
-      Boolean(left && left.runId === right.runId && left.memberId === right.memberId &&
-        left.revision === right.revision && left.role === right.role && left.taskId === right.taskId);
-    if (!validAssignment(team) || !/^[a-f0-9-]{36}$/i.test(requestId) || !expected ||
-        !Number.isInteger(expected.promptId) || expected.promptId < 1 ||
-        !/^[a-f0-9]{64}$/i.test(expected.promptHash) || !/^[a-f0-9]{64}$/i.test(expected.evidenceHash) ||
-        typeof expected.targetCwd !== "string" || expected.targetCwd.length < 1 || expected.targetCwd.length > 4096 ||
-        typeof expected.expiresAt !== "string" || !Number.isFinite(Date.parse(expected.expiresAt)))
-      throw new ContentError("The collapsed permission expansion request is incomplete or does not match the team assignment", 403);
-
-    const requestIdentity = {
-      sessionId,
-      requestId,
-      assignment: { runId: team.runId, memberId: team.memberId, revision: team.revision, role: team.role, taskId: team.taskId ?? null },
-      expected: {
-        promptId: expected.promptId, promptHash: expected.promptHash, evidenceHash: expected.evidenceHash,
-        targetCwd: expected.targetCwd, expiresAt: expected.expiresAt,
-      },
-    };
-    const digest = createHash("sha256").update(JSON.stringify(requestIdentity)).digest("hex");
-    const promptKey = createHash("sha256").update(JSON.stringify({
-      promptId: expected.promptId, promptHash: expected.promptHash, evidenceHash: expected.evidenceHash,
-    })).digest("hex");
-    const file = join(this.config.stateDir, "sessions", sessionId, "team-permission-expansions.sealed");
-    const scope = `${sessionId}:team-permission-expansions`;
-    let ledger: TeamPermissionExpansionLedger = { version: 1, requests: {}, prompts: {} };
-    if (existsSync(file)) {
-      try {
-        const saved = unseal<TeamPermissionExpansionLedger>(this.key, scope, readFileSync(file, "utf8"));
-        if (!saved || saved.version !== 1 || !saved.requests || typeof saved.requests !== "object" ||
-            Array.isArray(saved.requests) || !saved.prompts || typeof saved.prompts !== "object" || Array.isArray(saved.prompts))
-          throw new Error("Invalid expansion ledger");
-        ledger = saved;
-      } catch {
-        throw new ContentError("The existing permission expansion receipt cannot be authenticated", 409);
-      }
-    }
-    const previous = ledger.requests[requestId];
-    if (previous) {
-      if (previous.digest !== digest || previous.promptKey !== promptKey)
-        throw new ContentError("Request ID already belongs to different permission expansion arguments", 409);
-      return { ...previous.receipt };
-    }
-    const promptOwner = ledger.prompts[promptKey];
-    if (promptOwner) throw new ContentError("This collapsed prompt already has a permission expansion request", 409);
-    if (!stored || !sameAssignment(stored, team))
-      throw new ContentError("The permission expansion does not match the current team assignment", 403);
-
-    const assertEligible = (state: WorkerState, leaseId?: string) => {
-      if (Date.parse(expected.expiresAt) <= Date.now())
-        throw new ContentError("The permission expansion request expired");
-      if (session.provider !== "codex" || session.runtime?.transport !== "pty" || session.runtime.nativeUi ||
-          state.status !== "running" || state.runtime?.transport !== "pty" || state.runtime.nativeUi)
-        throw new ContentError("The assigned team member has no running managed Codex terminal");
-      if (state.control && (!leaseId || state.control.id !== leaseId))
-        throw new ContentError("A person currently controls this session", 409);
-      const prompt = state.attention.prompt;
-      if (state.attention.state !== "needs-you" || !prompt || prompt.id !== expected.promptId ||
-          prompt.hash !== expected.promptHash || permissionEvidenceHash(prompt) !== expected.evidenceHash ||
-          !isCollapsedPermissionPrompt(prompt))
-        throw new ContentError("The assigned Codex prompt is no longer the expected collapsed command", 409);
-    };
-
-    let canonicalCwd: string;
-    try { canonicalCwd = realpathSync(session.cwd); }
-    catch { throw new ContentError("The assigned team working directory is unavailable"); }
-    if (expected.targetCwd !== canonicalCwd)
-      throw new ContentError("The permission expansion targets a different working directory", 403);
-    assertEligible(await this.state(sessionId));
-
-    const actor = { id: `team-permission-expand:${requestId}`, label: "Team permission display expansion" };
-    let lease: ControlLease | undefined;
-    try {
-      lease = await workerCall<ControlLease>(this.socketTarget, sessionId, {
-        op: "control", action: "claim", actor,
-      });
-      const controlled = await this.state(sessionId);
-      if (!lease?.id || controlled.control?.id !== lease.id)
-        throw new ContentError("The team member control lease changed before display expansion", 409);
-      assertEligible(controlled, lease.id);
-
-      const receipt: Receipt = { requestId, state: "uncertain", seq: controlled.seq };
-      ledger.requests[requestId] = { digest, promptKey, receipt, at: new Date().toISOString() };
-      ledger.prompts[promptKey] = requestId;
-      writeSealed(file, this.key, scope, ledger);
-
-      try {
-        const result = await workerCall<Receipt>(this.socketTarget, sessionId, {
-          op: "team-permission-expand", requestId, targetSessionId: sessionId, assignment: stored,
-          expected: requestIdentity.expected, actor, leaseId: lease.id,
-        }, 12000);
-        if (result?.requestId === requestId && (result.state === "delivered" || result.state === "uncertain") &&
-            Number.isSafeInteger(result.seq) && result.seq >= 0) {
-          ledger.requests[requestId].receipt = { ...result };
-          writeSealed(file, this.key, scope, ledger);
-          return { ...result };
-        }
-        return { ...receipt };
-      } catch (error) {
-        const code = (error as { code?: unknown }).code;
-        if (typeof code === "string" && ["unsupported", "prompt-changed", "control-busy", "control-lost"].includes(code)) {
-          delete ledger.requests[requestId];
-          if (ledger.prompts[promptKey] === requestId) delete ledger.prompts[promptKey];
-          writeSealed(file, this.key, scope, ledger);
-          throw error;
-        }
-        return { ...receipt };
-      }
-    } finally {
-      if (lease) {
-        try { await workerCall(this.socketTarget, sessionId, { op: "control", action: "release", actor, leaseId: lease.id }); }
-        catch { }
-      }
-    }
+    return this.serializeSession(sessionId, () =>
+      expandTeamPermissionOnceHelper({
+        config: this.config,
+        key: this.key,
+        socketTarget: this.socketTarget,
+        session: this.meta(sessionId).session,
+        readState: id => this.state(id),
+        sessionId,
+        requestId,
+        team,
+        expected,
+      }),
+    );
   }
   async answerTeamPermission(
     sessionId: string, requestId: string, team: TeamAssignment,
@@ -991,6 +872,9 @@ export class Manager {
       if (request.team?.role === "mission-coordinator") profile = missionCoordinatorLaunch(parseMissionCoordinatorProvider(request.provider), profile, scope?.missionReadPaths, request.teamCwd);
       if (request.continuation) profile = withNativeContinuation(profile, request.continuation);
       const context = withoutSharedContext(this.projectContexts.snapshot(request.projectId), executionIdentity);
+      const resolvedLocation: "cloud" | "laptop" | "sprite" = request.workspace ? "laptop" : (request.executionLocation === "sprite" ? "sprite" : "cloud");
+      if (resolvedLocation === "sprite" && (request.team || request.localUi || request.workspace))
+        throw new ContentError("Solo Sprite execution is only supported for interactive PTY sessions", 400);
       const session: Session = {
         id,
         ...(request.team ? { team: request.team } : {}),
@@ -1001,13 +885,17 @@ export class Manager {
         ...(request.team && workspaceTrusted ? { workspaceTrusted: true as const } : {}),
         backend: "infinite",
         machineId: this.config.machine?.id,
-        executionLocation: request.workspace ? "laptop" : "cloud",
+        executionLocation: resolvedLocation,
+        ...(request.threadId ? { threadId: request.threadId } : {}),
+        ...(request.effort ? { effort: request.effort } : {}),
+        ...(request.spriteName ? { spriteName: request.spriteName } : {}),
+        ...(request.spritePreviewUrl ? { spritePreviewUrl: request.spritePreviewUrl } : {}),
         ...(request.resumedFrom ? { resumedFrom: request.resumedFrom, resumeNativeSession: request.resumeNativeSession } : {}),
         provider: request.provider,
         ...(accountGate.selection
           ? { accountId: accountGate.selection.accountId, providerInstanceId: accountGate.selection.providerInstanceId, continuationId: accountGate.selection.continuationId, quotaPoolId: accountGate.selection.quotaPoolId, accountBindingVersion: accountGate.selection.bindingVersion }
           : { ...(request.teamModelProfile?.accountId ? { accountId: request.teamModelProfile.accountId } : {}), ...(request.teamModelProfile?.providerInstanceId ? { providerInstanceId: request.teamModelProfile.providerInstanceId } : {}), ...(request.teamModelProfile?.quotaPoolId ? { quotaPoolId: request.teamModelProfile.quotaPoolId } : {}) }),
-        model: nativeOpenCode ? nativeOpenCode.model : launchModel(request, profile),
+        model: nativeOpenCode ? nativeOpenCode.model : (request.model ?? launchModel(request, profile)),
         title: request.title,
         ...(request.generatedTitle ? { generatedTitle: true as const } : {}),
         projectId: request.projectId,
@@ -1020,7 +908,7 @@ export class Manager {
         contextVersion: context.version,
         context: context.text,
         initialPrompt: request.prompt,
-        runtime: { id: randomUUID(), location: this.config.environment, transport: "pty", ...(request.localUi ? { nativeUi: request.provider as "codex" | "opencode" } : {}) },
+        runtime: { id: randomUUID(), location: resolvedLocation === "sprite" ? "sprite" : this.config.environment, transport: "pty", ...(request.localUi ? { nativeUi: request.provider as "codex" | "opencode" } : {}) },
         ...(request.nativeArgs !== undefined ? { nativeArgs: request.nativeArgs } : {}),
         ...(request.workspace ? { workspace: { cwd: request.workspace.cwd, roots: request.workspace.roots } } : {}),
       };
@@ -1039,7 +927,15 @@ export class Manager {
         }
         session.handoff ??= { reason };
       }
-      const launchProfile = request.nativeArgs === undefined || request.localUi ? profile : { ...profile, args: [...profile.args, ...request.nativeArgs] };
+      let soloSpriteLaunch: SoloSpriteLaunchContext | undefined;
+      if (resolvedLocation === "sprite") {
+        if (!this.soloSpritesLauncher) throw new ContentError("Solo Sprite sandboxes are not enabled on this host", 409);
+        soloSpriteLaunch = await this.soloSpritesLauncher(session, project);
+        session.spriteName = soloSpriteLaunch.record.spriteName;
+        if (soloSpriteLaunch.record.previewUrl) session.spritePreviewUrl = soloSpriteLaunch.record.previewUrl;
+      }
+      const baseLaunchProfile = request.nativeArgs === undefined || request.localUi ? profile : { ...profile, args: [...profile.args, ...request.nativeArgs] };
+      const launchProfile = soloSpriteLaunch?.extraArgs.length ? { ...baseLaunchProfile, args: [...baseLaunchProfile.args, ...soloSpriteLaunch.extraArgs] } : baseLaunchProfile;
       const headless = this.headlessChannel?.admit({ provider: request.provider, profile: launchProfile, session, hooks: request.nativeArgs === undefined && !request.localUi });
       if (headless) session.headless = headless.record;
       const coordinator = request.team?.role === "permission-coordinator" || request.team?.role === "mission-coordinator";
@@ -1048,7 +944,8 @@ export class Manager {
       session.codeMode = codeModeEnabled(this.config.codeMode?.claude, request.provider, facts, recorded, executionIdentity);
       if (request.recordedCodeMode && !session.codeMode)
         throw new ContentError("The host asked for Code Mode when this conversation started. Claude Code resumes a Code Mode conversation only with Code Mode on, and a headless resume on this host cannot ask for it. Start a new session instead of resuming it.", 409);
-      const prompt = request.nativeArgs !== undefined ? "" : [
+      const allowInjectedThreadPrompt = request.resumedFrom === undefined && request.threadId !== undefined;
+      const prompt = request.nativeArgs !== undefined && !allowInjectedThreadPrompt ? "" : [
         context.text
           ? `Shared project context (version ${context.version}, provided by the owner):\n${context.text}`
           : "",
@@ -1064,7 +961,9 @@ export class Manager {
       if (request.team) try { this.fuse?.started(id); } catch {}
       const worker = fileURLToPath(
         new URL(
-          import.meta.url.endsWith(".ts") ? "./worker.ts" : "./worker.js",
+          resolvedLocation === "sprite"
+            ? (import.meta.url.endsWith(".ts") ? "./solo-sprites/solo-sprite-worker.ts" : "./solo-sprites/solo-sprite-worker.js")
+            : (import.meta.url.endsWith(".ts") ? "./worker.ts" : "./worker.js"),
           import.meta.url,
         ),
       );
@@ -1086,7 +985,15 @@ export class Manager {
           executionIdentity,
           profile: launchProfile,
           openCodeMemberEnv,
-          ...(providerAccountEnv ? { providerAccountEnv } : {}),
+          ...(soloSpriteLaunch
+            ? {
+                soloSprites: soloSpriteLaunch.soloSprites,
+                spriteRecord: soloSpriteLaunch.record,
+                spriteEnv: soloSpriteLaunch.spriteEnv,
+                ...(soloSpriteLaunch.controlSocketPath ? { controlSocketPath: soloSpriteLaunch.controlSocketPath } : {}),
+                ...(soloSpriteLaunch.controlToken ? { controlToken: soloSpriteLaunch.controlToken } : {}),
+              }
+            : { ...(providerAccountEnv ? { providerAccountEnv } : {}) }),
           stateDir: this.config.stateDir,
           runDir: this.config.runDir, ...(this.socketDir !== this.config.runDir ? { socketDir: this.socketDir } : {}),
           key: this.key.toString("base64"),

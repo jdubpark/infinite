@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
-import { once } from "node:events";
-import { lstatSync, realpathSync, readdirSync } from "node:fs";
+import { lstatSync, realpathSync, readdirSync, statSync } from "node:fs";
+import { availableParallelism } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -19,31 +19,43 @@ const privateFiles = new Set([...privateSuites.values()].flat());
 const requested = [...privateSuites.keys()].filter(flag => process.argv.includes(flag));
 if (requested.length > 1) throw new Error("Choose one focused suite at a time.");
 const serialFiles = new Set(["client-cli.test.ts"]);
-const testFiles = readdirSync(new URL("../tests/", import.meta.url))
+const checkout = realpathSync(fileURLToPath(new URL("../", import.meta.url)));
+const testsDirectory = join(checkout, "tests");
+const testFiles = readdirSync(testsDirectory)
   .filter((name) => name.endsWith(".test.ts"))
   .sort();
+const fileSizes = new Map(testFiles.map((name) => [name, statSync(join(testsDirectory, name)).size]));
 const selectedFiles = requested.length ? privateSuites.get(requested[0]) : testFiles;
-const parallelFiles = selectedFiles.filter(name => !privateFiles.has(name) && !serialFiles.has(name));
+const parallelFiles = selectedFiles
+  .filter(name => !privateFiles.has(name) && !serialFiles.has(name))
+  .sort((a, b) => (fileSizes.get(b) ?? 0) - (fileSizes.get(a) ?? 0) || a.localeCompare(b));
 const serial = selectedFiles.filter((name) => serialFiles.has(name));
+const defaultConcurrency = Math.min(8, Math.max(4, availableParallelism()));
 const requestedConcurrency = process.argv.find((arg) => arg.startsWith("--concurrency="))?.split("=", 2)[1]
   ?? process.env.INFINITE_TEST_CONCURRENCY;
-const concurrency = requestedConcurrency === undefined ? 4 : Number(requestedConcurrency);
+const concurrency = requestedConcurrency === undefined ? defaultConcurrency : Number(requestedConcurrency);
 
 if (!Number.isInteger(concurrency) || concurrency < 1) {
   throw new Error("Test concurrency must be a positive integer. Set --concurrency or INFINITE_TEST_CONCURRENCY.");
 }
 const runId = process.env.INFINITE_CHECK_RUN_ID;
-const checkout = realpathSync(fileURLToPath(new URL("../", import.meta.url)));
 const jobDirectory = dirname(checkout);
 if (!/^iv-[0-9a-f]{32}$/.test(runId ?? "") || basename(checkout) !== "t" ||
     process.env.TMPDIR !== join(jobDirectory, "x") ||
     !lstatSync(join(jobDirectory, "..", "snapshot.json"), { throwIfNoEntry: false })?.isFile()) {
   throw new Error("Tests require the verified cloud checkout. Dispatch with infinite-check -- npm test.");
 }
+process.env.NODE_COMPILE_CACHE ??= join(jobDirectory, "compile-cache");
 
 const tsx = fileURLToPath(import.meta.resolve("tsx/cli"));
 
-async function runInPrivateLinuxContainer(file) {
+function writeStream(stream, data) {
+  return new Promise((resolve) => {
+    stream.write(data, () => resolve());
+  });
+}
+
+async function runInPrivateLinuxContainer(file, buffered = false) {
   if (process.platform !== "linux") return run([file], 1);
 
   const runnerUid = process.getuid?.() ?? -1;
@@ -76,18 +88,28 @@ exec node --import tsx --test --test-concurrency=1 tests/${file}`;
     "--mount", `type=bind,src=${checkout},dst=/checkout,readonly`,
     "--mount", `type=bind,src=${nodePath},dst=/usr/local/bin/node,readonly`,
     "--workdir", "/checkout",
-    "--env", "HOME=/tmp/home", "--env", "TMPDIR=/tmp", "--env", "TZ=UTC",
+    "--env", "HOME=/tmp/home", "--env", "TMPDIR=/tmp", "--env", "NODE_COMPILE_CACHE=/tmp/compile-cache", "--env", "TZ=UTC",
     "--env", "LANG=C.UTF-8", "--env", "CI=1", "--env", "GIT_CONFIG_NOSYSTEM=1",
     "--env", "GIT_CONFIG_GLOBAL=/dev/null", "--env", `EXPECTED_NODE=${expectedNode}`,
     "--env", `EXPECTED_GIT=${expectedGit}`, "--env", `PROCESS_IMAGE=${processIsolationImage}`,
     processIsolationImage, "/bin/sh", "-c", shell,
   ];
   await new Promise((resolve, reject) => {
-    const child = spawn("docker", args, { stdio: "inherit" });
+    const child = spawn("docker", args, { stdio: buffered ? ["ignore", "pipe", "pipe"] : "inherit" });
+    const out = [];
+    const err = [];
+    if (buffered) {
+      child.stdout.on("data", chunk => out.push(chunk));
+      child.stderr.on("data", chunk => err.push(chunk));
+    }
     child.once("error", reject);
     child.once("close", (code, signal) => {
-      if (code === 0) resolve();
-      else reject(new Error(`Private process-table container failed (${signal ?? code})`));
+      void (async () => {
+        if (out.length) await writeStream(process.stdout, Buffer.concat(out));
+        if (err.length) await writeStream(process.stderr, Buffer.concat(err));
+        if (code === 0) resolve();
+        else reject(new Error(`Private process-table container failed (${signal ?? code})`));
+      })();
     });
   });
 }
@@ -138,32 +160,136 @@ async function runTeamCheckStop(files) {
   });
 }
 
-async function run(files, fileConcurrency) {
-  const report = !process.stdout.isTTY;
-  const child = spawn(process.execPath, [tsx, "--test", `--test-concurrency=${fileConcurrency}`, ...files.map((file) => `tests/${file}`)], {
-    stdio: ["inherit", report ? "pipe" : "inherit", "inherit"],
-  });
-  const failed = [];
-  const finished = [once(child, "close")];
-  if (report) {
-    const lines = createInterface({ input: child.stdout });
-    lines.on("line", (line) => {
-      process.stdout.write(`${line}\n`);
-      const name = /^\s*not ok \d+ - (.*)$/.exec(line)?.[1];
-      if (name !== undefined && !/ # (?:SKIP|TODO)\b/i.test(name)) failed.push(name);
-    });
-    finished.push(once(lines, "close"));
+function collectTapFailures(text, failed) {
+  for (const line of text.split("\n")) {
+    const name = /^\s*not ok \d+ - (.*)$/.exec(line)?.[1];
+    if (name !== undefined && !/ # (?:SKIP|TODO)\b/i.test(name)) failed.push(name);
   }
-  const [[code, signal]] = await Promise.all(finished);
-  if (failed.length) process.stdout.write(`# failed tests (${failed.length}):\n${failed.map((name) => `#   ${name}`).join("\n")}\n`);
-  if (code !== 0) throw new Error(`Test process failed (${signal ?? code})`);
 }
 
-if (selectedFiles.includes(teamOperationFailureFile)) await runInPrivateLinuxContainer(teamOperationFailureFile);
+async function runSingleTestFile(file, buffered, failed) {
+  if (!buffered) {
+    const report = !process.stdout.isTTY;
+    const child = spawn(process.execPath, [tsx, "--test", "--test-concurrency=1", `tests/${file}`], {
+      stdio: ["inherit", report ? "pipe" : "inherit", "inherit"],
+    });
+    const exited = new Promise((resolve, reject) => {
+      child.once("error", reject);
+      child.once("exit", (code, signal) => resolve([code, signal]));
+    });
+    let lines;
+    let linesClosed;
+    if (report) {
+      child.stdout.on("error", () => {});
+      lines = createInterface({ input: child.stdout });
+      lines.on("line", (line) => {
+        process.stdout.write(`${line}\n`);
+        const name = /^\s*not ok \d+ - (.*)$/.exec(line)?.[1];
+        if (name !== undefined && !/ # (?:SKIP|TODO)\b/i.test(name)) failed.push(name);
+      });
+      linesClosed = new Promise((resolve) => {
+        lines.once("close", resolve);
+        lines.once("error", resolve);
+      });
+    }
+    const [code, signal] = await exited;
+    if (linesClosed) {
+      const drainTimer = setTimeout(() => {
+        lines.close();
+        child.stdout.destroy();
+      }, 500);
+      drainTimer.unref();
+      await linesClosed;
+      clearTimeout(drainTimer);
+    }
+    if (code !== 0) throw new Error(`${file} (${signal ?? code})`);
+    return;
+  }
+
+  const child = spawn(process.execPath, [tsx, "--test", "--test-concurrency=1", `tests/${file}`], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const out = [];
+  const err = [];
+  child.stdout.on("error", () => {});
+  child.stderr.on("error", () => {});
+  child.stdout.on("data", (chunk) => out.push(chunk));
+  child.stderr.on("data", (chunk) => err.push(chunk));
+  const streamDone = (stream) => new Promise((resolve) => {
+    stream.once("close", resolve);
+    stream.once("error", resolve);
+  });
+  const pipesClosed = Promise.all([streamDone(child.stdout), streamDone(child.stderr)]);
+  const [code, signal] = await new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.once("exit", (exitCode, exitSignal) => resolve([exitCode, exitSignal]));
+  });
+  const drainTimer = setTimeout(() => {
+    child.stdout.destroy();
+    child.stderr.destroy();
+  }, 500);
+  drainTimer.unref();
+  await pipesClosed;
+  clearTimeout(drainTimer);
+  if (out.length) {
+    const text = Buffer.concat(out).toString("utf8");
+    await writeStream(process.stdout, text.endsWith("\n") ? text : `${text}\n`);
+    collectTapFailures(text, failed);
+  }
+  if (err.length) await writeStream(process.stderr, Buffer.concat(err));
+  if (code !== 0) throw new Error(`${file} (${signal ?? code})`);
+}
+
+async function run(files, fileConcurrency) {
+  const slots = Math.min(fileConcurrency, files.length);
+  const buffered = slots > 1;
+  const failed = [];
+  const failedFiles = [];
+  let nextIndex = 0;
+  const workers = Array.from({ length: slots }, async () => {
+    while (nextIndex < files.length) {
+      const file = files[nextIndex];
+      nextIndex += 1;
+      try {
+        await runSingleTestFile(file, buffered, failed);
+      } catch (error) {
+        failedFiles.push(error instanceof Error ? error.message : `${file} (${String(error)})`);
+      }
+    }
+  });
+  await Promise.all(workers);
+  if (failed.length) await writeStream(process.stdout, `# failed tests (${failed.length}):\n${failed.map((name) => `#   ${name}`).join("\n")}\n`);
+  if (failedFiles.length) throw new Error(`Test process failed (${failedFiles.join(", ")})`);
+}
+
+async function runContainerPool(files, maxConcurrency) {
+  const slots = process.platform === "linux" ? Math.min(maxConcurrency, files.length) : 1;
+  const buffered = slots > 1;
+  const failures = [];
+  let nextIndex = 0;
+  const workers = Array.from({ length: slots }, async () => {
+    while (nextIndex < files.length) {
+      const file = files[nextIndex];
+      nextIndex += 1;
+      try {
+        await runInPrivateLinuxContainer(file, buffered);
+      } catch (error) {
+        failures.push(`${file}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  });
+  await Promise.all(workers);
+  if (failures.length) throw new Error(`Private process-table container failed (${failures.join("; ")})`);
+}
+
 const stopFiles = selectedFiles.filter(file => teamCheckStopFiles.includes(file));
-if (stopFiles.length) await runTeamCheckStop(stopFiles);
-if (parallelFiles.length) await run(parallelFiles, concurrency);
-if (serial.length) await run(serial, 1);
-for (const file of selectedFiles) {
-  if (file !== teamOperationFailureFile && !teamCheckStopFiles.includes(file) && privateFiles.has(file)) await runInPrivateLinuxContainer(file);
+const containerFiles = selectedFiles.filter(file => !teamCheckStopFiles.includes(file) && privateFiles.has(file));
+try {
+  if (stopFiles.length) await runTeamCheckStop(stopFiles);
+  if (parallelFiles.length) await run(parallelFiles, concurrency);
+  if (serial.length) await run(serial, 1);
+  if (containerFiles.length) await runContainerPool(containerFiles, concurrency);
+} catch (error) {
+  await writeStream(process.stderr, `${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
+  process.exitCode = 1;
 }

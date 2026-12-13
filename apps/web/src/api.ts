@@ -1,12 +1,42 @@
 import { createContext, useContext } from "react";
-import { createRemoteClient, RemoteError, sessionListReader } from "@infinite/remote";
+import {
+  createMultiRouteSupervisor,
+  createRemoteClient,
+  RemoteError,
+  sessionListReader,
+  sortMachinesForStartup,
+  type MachineRouteCandidate,
+  type RemoteClient,
+} from "@infinite/remote";
 import type { Attention, AttentionState, Prompt, PromptKind, PromptOption, Provider } from "@infinite/attention";
-export type Connection = { id: string; label: string; url: string; token: string; relay?: { machineId: string } };
+export { sortMachinesForStartup, type MachineRouteCandidate };
+export type ExecutionLocation = "cloud" | "laptop" | "sprite";
+export type EffortLevel = "low" | "medium" | "high" | "xhigh";
+export type ExecutionState =
+  | { location: "cloud" | "laptop"; state: "connecting" | "online" | "offline" | "preparing" | "paused"; cloudReady: boolean; checkpoint?: { id: string; capturedAt: string }; reason?: string; reconciliation?: "available" }
+  | { location: "sprite"; state: "forking" | "online" | "warm" | "cold" | "paused" | "held"; cloudReady: boolean; spriteName?: string; previewUrl?: string; idleCostPerHourUsd?: 0; checkpoint?: { id: string; capturedAt: string }; reason?: string; reconciliation?: "available" };
+export type Connection = {
+  id: string;
+  machineId?: string;
+  label: string;
+  url: string;
+  token: string;
+  alwaysOn?: boolean;
+  lastConnectedAt?: number;
+  environment?: "local" | "cloud";
+  routes?: MachineRouteCandidate[];
+  relay?: { machineId: string };
+};
 export type ControlLease = { id: string; label: string; expiresAt: number };
 export type Session = {
   id: string;
   machineId?: string;
-  executionLocation?: "cloud" | "laptop";
+  executionLocation?: ExecutionLocation;
+  threadId?: string;
+  effort?: EffortLevel;
+  spriteName?: string;
+  spritePreviewUrl?: string;
+  departing?: true;
   backend?: "infinite" | "cmux";
   resumable?: boolean;
   title: string;
@@ -31,9 +61,10 @@ export type Session = {
   control?: ControlLease | null;
   runtime?: { id: string; location: string; transport: "pty" | "cmux" };
   terminalSize?: { cols: number; rows: number };
-  execution?: { location: "laptop" | "cloud"; state: "connecting" | "online" | "offline" | "preparing" | "paused"; cloudReady: boolean; checkpoint?: { id: string; capturedAt: string }; reason?: string; reconciliation?: "available" };
+  execution?: ExecutionState;
   attention?: Attention;
   usage?: UsageTotals;
+  team?: { runId: string; memberId: string; role: string };
   managedBy?: { kind: "mission"; missionId: string; teamId?: string };
 };
 export type DecisionRecommendation = { answers: string[]; reason: string; outcome?: "matched" | "different" | "other" };
@@ -166,6 +197,107 @@ export type CreateSessionInput = {
   prompt: string;
   accountId?: string;
   providerInstanceId?: string;
+  effort?: EffortLevel;
+  executionLocation?: ExecutionLocation;
+};
+export type SoloSpriteLifecycleState = "forking" | "online" | "warm" | "cold" | "paused" | "held" | "destroyed";
+export type SoloSpriteBudgetStatus = {
+  monthlyCapUsd: number; currentMonthSpendUsd: number; remainingBudgetUsd: number; maxConcurrentActive: number;
+  activeSprites: number; sleepingSprites: number; heldRequests: number; admissionAllowed: boolean; holdReason?: string;
+};
+export type SoloSpriteRecord = {
+  id: string; spriteName: string; sessionId: string; threadId: string; projectId: string; provider: string;
+  state: SoloSpriteLifecycleState; previewUrl?: string; previewPort: number; keepAwakeActive: boolean;
+  idleCostPerHourUsd: 0; estimatedActiveSpendUsd: number; createdAt: string; updatedAt: string; lastActiveAt: string;
+  sleptAt?: string; destroyedAt?: string; holdReason?: string;
+};
+export type ThreadSelection = {
+  provider: string; accountId?: string; providerInstanceId?: string; continuationId?: string; quotaPoolId?: string;
+  accountBindingVersion?: number; model?: string; effort?: EffortLevel; executionLocation?: ExecutionLocation; spriteName?: string;
+};
+export type MoveMilestone = "workspace-installed" | "conversation-imported" | "continuation-dispatched" | "continuation-observed";
+export type ThreadReceiptKind =
+  | "thread-created" | "provider-switched" | "account-rotated" | "handoff-injected" | "thread-moved"
+  | "sprite-attached" | "sprite-slept" | "sprite-woke" | MoveMilestone;
+export type ThreadTimelineReceipt = {
+  id: string; kind: ThreadReceiptKind; at: string; summary: string;
+  from?: Partial<ThreadSelection> & { machineId?: string; sessionId?: string };
+  to?: Partial<ThreadSelection> & { machineId?: string; sessionId?: string };
+  reason?: string; resumedMode?: "native" | "context-handoff" | "delta-handoff"; milestone?: MoveMilestone; transferKey?: string;
+};
+export type ThreadTurn = {
+  turnIndex: number; id: string; sessionId: string; provider: string; accountId?: string; providerInstanceId?: string;
+  continuationId?: string; model?: string; effort?: EffortLevel; role: "user" | "assistant" | "system"; text: string;
+  at: string; seq?: number; interrupted?: boolean; requestId?: string;
+};
+export type Thread = {
+  id: string; projectId: string; title: string; cwd: string; createdAt: string; updatedAt: string; archivedAt?: string;
+  departing?: { transferId: string; targetMachineId?: string; targetLocation?: ExecutionLocation; frozenAt: string };
+  activeSessionId: string; sessionIds: string[]; currentSelection: ThreadSelection; turns: ThreadTurn[];
+  receipts: ThreadTimelineReceipt[]; autoRotateEnabled: boolean;
+};
+export type ThreadSwitchRequest = {
+  requestId: string; provider?: string; accountId?: string; providerInstanceId?: string; model?: string;
+  effort?: EffortLevel; executionLocation?: ExecutionLocation; prompt?: string; reason?: string;
+};
+export type ThreadSwitchResponse = {
+  thread: Thread; previousSessionId: string; activeSessionId: string;
+  resumedMode: "native" | "context-handoff" | "delta-handoff"; receipt: ThreadTimelineReceipt;
+};
+export type FollowUpMode = "queue" | "steer";
+export type FollowUpItem = {
+  id: string; requestId: string; revision: number; threadId: string; sessionId: string; text: string;
+  mode: FollowUpMode; status: "queued" | "dispatched" | "cancelled"; createdAt: string; updatedAt: string;
+  dispatchedAt?: string; dispatchedSessionId?: string;
+};
+export type FollowUpQueueState = {
+  threadId: string; sessionId: string; paused: boolean;
+  pauseReason?: "owner-halt" | "spend-fuse" | "needs-you" | "departing"; items: FollowUpItem[];
+};
+export type MovePhase = "complete" | "prepare" | "accept";
+export type WorkspaceGitBundlePayload = {
+  baseBranch?: string;
+  headRef?: string;
+  headCommit: string;
+  stagedCommit?: string;
+  worktreeCommit?: string;
+  untrackedPaths: string[];
+  deletedPaths: string[];
+  bundleBase64: string;
+  bundleSha256: string;
+  casChunks?: { path: string; sha256: string; mode: number; size: number }[];
+};
+export type ThreadMovePackage = {
+  transferId: string;
+  transferKey: string;
+  sourceMachineId: string;
+  sourceThreadId: string;
+  sourceSessionId: string;
+  projectId: string;
+  targetLocation: ExecutionLocation;
+  targetMachineId?: string;
+  selection: ThreadSelection;
+  threadSnapshot: Thread;
+  gitPayload?: WorkspaceGitBundlePayload;
+  casBlobs?: Record<string, string>;
+  resumePrompt?: string;
+  createdAt: string;
+};
+export type MoveSessionRequest = {
+  requestId: string;
+  phase?: MovePhase;
+  targetLocation: ExecutionLocation;
+  targetMachineId?: string;
+  resumePrompt?: string;
+  preferDetachedWorktree?: boolean;
+  gitPayload?: WorkspaceGitBundlePayload;
+  casBlobs?: Record<string, string>;
+  package?: ThreadMovePackage;
+};
+export type ThreadMoveReceipt = {
+  transferKey: string; transferId: string; sourceMachineId: string; sourceThreadId: string; targetThreadId: string;
+  targetSessionId: string; targetCwd: string; detachedWorktree: boolean;
+  milestones: { milestone: MoveMilestone; at: string }[]; completed: boolean;
 };
 export type UsageDaily = { tz: string; accounts: string[]; days: { date: string; usd: number; byAccount: Record<string, number> }[] };
 export type UsageProjectRow = { id: string; name: string; total: Money; month: Money; spark: number[]; unmeasured?: number };
@@ -198,9 +330,11 @@ export type ProviderCapabilities = { observesToolInputs?: boolean };
 export type Me = {
   role: "owner" | "controller" | "viewer";
   environment: "cloud" | "local";
-  machine?: { id: string; label: string; environment: string };
+  machine?: { id: string; label: string; environment: string; alwaysOn?: boolean };
   backends?: ("infinite" | "cmux")[];
   backendProviders?: { infinite: string[]; cmux?: string[] };
+  execution?: { laptop?: boolean; cloudHandoff?: boolean; sprite?: boolean; default?: ExecutionLocation };
+  soloSprites?: { enabled: boolean; monthlyCapUsd?: number; activeHourlyRateUsd?: number; previewPort?: number; budget?: SoloSpriteBudgetStatus };
   capabilities?: { signals: boolean; answer: boolean; push: boolean; dictation?: { model: string }; swarmContext?: 1 };
   providers: string[];
   providerCapabilities?: Record<string, ProviderCapabilities>;
@@ -282,19 +416,52 @@ export function readSessions(api: Api): Promise<Session[]> {
   return read(path => api(path));
 }
 export function connectApi(connection: Connection): { api: Api; close: () => void } {
-  const client = createRemoteClient(connection);
-  return { close: () => client.close(), api: async <T>(path: string, body?: unknown, method?: string, controlId?: string): Promise<T> => {
-    try {
-      return await client.request<T>(path, { method: (method ?? (body ? "POST" : "GET")) as "GET" | "POST" | "PUT" | "DELETE", body,
-        headers: { "X-Infinite-Client": clientId, ...(controlId ? { "X-Infinite-Control": controlId } : {}) } });
-    } catch (error) {
-      if (error instanceof RemoteError) {
-        const value = error.body as { error?: string; code?: string; control?: ControlLease } | undefined;
-        throw new ApiError(error.message, error.status, value?.code ?? value?.error ?? error.code, value?.control);
-      }
-      throw error;
+  const machineId = connection.machineId ?? connection.relay?.machineId;
+  const supervisor = connection.routes && connection.routes.length > 1 && machineId
+    ? createMultiRouteSupervisor({
+        machine: {
+          machineId,
+          label: connection.label,
+          alwaysOn: connection.alwaysOn,
+          routes: connection.routes,
+        },
+        token: connection.token,
+      })
+    : undefined;
+  const client: RemoteClient = supervisor ?? createRemoteClient(connection);
+  const wake = () => {
+    if (supervisor && (typeof document === "undefined" || document.visibilityState === "visible")) {
+      void supervisor.onWake().catch(() => {});
     }
-  } };
+  };
+  if (supervisor && typeof window !== "undefined") {
+    window.addEventListener("online", wake);
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", wake);
+  }
+  return {
+    close: () => {
+      if (supervisor && typeof window !== "undefined") {
+        window.removeEventListener("online", wake);
+        if (typeof document !== "undefined") document.removeEventListener("visibilitychange", wake);
+      }
+      client.close();
+    },
+    api: async <T>(path: string, body?: unknown, method?: string, controlId?: string): Promise<T> => {
+      try {
+        return await client.request<T>(path, {
+          method: (method ?? (body ? "POST" : "GET")) as "GET" | "POST" | "PUT" | "DELETE",
+          body,
+          headers: { "X-Infinite-Client": clientId, ...(controlId ? { "X-Infinite-Control": controlId } : {}) },
+        });
+      } catch (error) {
+        if (error instanceof RemoteError) {
+          const value = error.body as { error?: string; code?: string; control?: ControlLease } | undefined;
+          throw new ApiError(error.message, error.status, value?.code ?? value?.error ?? error.code, value?.control);
+        }
+        throw error;
+      }
+    },
+  };
 }
 export type ChatMessage = { id: string; role: string; text: string; toolName?: string; ts?: string };
 export type MessagesPage = { messages: ChatMessage[]; cursor: string | number; more?: boolean; source?: string; available?: boolean };
@@ -349,6 +516,61 @@ export function refreshQuotaPools(request: Api = api): Promise<{ quotaPools: Quo
 }
 export function createSession(input: CreateSessionInput, request: Api = api): Promise<Session> {
   return request<Session>("/sessions", input);
+}
+export function getThread(threadId: string, request: Api = api): Promise<Thread> {
+  return request<Thread>(`/threads/${encodeURIComponent(threadId)}`);
+}
+export function switchThread(threadId: string, body: ThreadSwitchRequest, request: Api = api): Promise<ThreadSwitchResponse> {
+  return request<ThreadSwitchResponse>(`/threads/${encodeURIComponent(threadId)}/switch`, body);
+}
+async function unwrapFollowUpQueue(
+  sessionId: string,
+  res: unknown,
+  reload: () => Promise<FollowUpQueueState>,
+): Promise<FollowUpQueueState> {
+  if (res && typeof res === "object") {
+    const record = res as { queue?: FollowUpQueueState; items?: FollowUpItem[] };
+    if (record.queue && Array.isArray(record.queue.items)) return record.queue;
+    if (Array.isArray(record.items)) return res as FollowUpQueueState;
+  }
+  return reload().catch(() => ({ threadId: "", sessionId, paused: false, items: [] }));
+}
+export function listFollowUps(sessionId: string, request: Api = api): Promise<FollowUpQueueState> {
+  return request<FollowUpQueueState>(`/sessions/${encodeURIComponent(sessionId)}/followups`);
+}
+export async function createFollowUp(sessionId: string, body: { requestId: string; revision?: number; text: string; mode: FollowUpMode }, request: Api = api): Promise<FollowUpQueueState> {
+  const res = await request<unknown>(`/sessions/${encodeURIComponent(sessionId)}/followups`, body);
+  return unwrapFollowUpQueue(sessionId, res, () => listFollowUps(sessionId, request));
+}
+export async function updateFollowUp(sessionId: string, itemId: string, body: { revision: number; text?: string; mode?: FollowUpMode; position?: number }, request: Api = api): Promise<FollowUpQueueState> {
+  const res = await request<unknown>(`/sessions/${encodeURIComponent(sessionId)}/followups/${encodeURIComponent(itemId)}`, body, "PUT");
+  return unwrapFollowUpQueue(sessionId, res, () => listFollowUps(sessionId, request));
+}
+export async function deleteFollowUp(sessionId: string, itemId: string, request: Api = api): Promise<FollowUpQueueState> {
+  const res = await request<unknown>(`/sessions/${encodeURIComponent(sessionId)}/followups/${encodeURIComponent(itemId)}`, undefined, "DELETE");
+  return unwrapFollowUpQueue(sessionId, res, () => listFollowUps(sessionId, request));
+}
+export function moveSession(sessionId: string, body: MoveSessionRequest & { phase: "prepare" }, request?: Api): Promise<ThreadMovePackage>;
+export function moveSession(sessionId: string, body: MoveSessionRequest, request?: Api): Promise<ThreadMoveReceipt>;
+export function moveSession(sessionId: string, body: MoveSessionRequest, request: Api = api): Promise<ThreadMoveReceipt | ThreadMovePackage> {
+  return request<ThreadMoveReceipt | ThreadMovePackage>(`/sessions/${encodeURIComponent(sessionId)}/move`, body);
+}
+export function moveThread(threadId: string, body: MoveSessionRequest & { phase: "prepare" }, request?: Api): Promise<ThreadMovePackage>;
+export function moveThread(threadId: string, body: MoveSessionRequest, request?: Api): Promise<ThreadMoveReceipt>;
+export function moveThread(threadId: string, body: MoveSessionRequest, request: Api = api): Promise<ThreadMoveReceipt | ThreadMovePackage> {
+  return request<ThreadMoveReceipt | ThreadMovePackage>(`/threads/${encodeURIComponent(threadId)}/move`, body);
+}
+export function soloSpritesStatus(request: Api = api): Promise<SoloSpriteBudgetStatus> {
+  return request<SoloSpriteBudgetStatus>("/solo-sprites/status");
+}
+export function listSoloSprites(request: Api = api): Promise<{ sprites: SoloSpriteRecord[]; budget?: SoloSpriteBudgetStatus }> {
+  return request<{ sprites: SoloSpriteRecord[]; budget?: SoloSpriteBudgetStatus }>("/solo-sprites");
+}
+export function wakeSprite(spriteName: string, request: Api = api): Promise<SoloSpriteRecord> {
+  return request<SoloSpriteRecord>(`/solo-sprites/${encodeURIComponent(spriteName)}/wake`, {});
+}
+export function sleepSprite(spriteName: string, request: Api = api): Promise<SoloSpriteRecord> {
+  return request<SoloSpriteRecord>(`/solo-sprites/${encodeURIComponent(spriteName)}/sleep`, {});
 }
 export type ProjectFile = { path: string; name: string; text?: string; mimeType: string; size: number; modifiedAt: string; base64?: string };
 export type PendingGeneration = { id: string; capturedAt: string; receivedAt: string; reason: "session-running" | "cloud-changed" | "apply-failed" | "awaiting-apply"; category?: string; message?: string };

@@ -516,30 +516,54 @@ async function createRevisionHarness(t: TestContext) {
   const command = ["npm", "run", "check"];
   const projectHash = createHash("sha256").update(origin).digest("hex");
   const launcherSource = `#!/usr/bin/env python3
-import hashlib, hmac, json, os, subprocess, sys
+import hashlib, hmac, json, os, signal, subprocess, sys, tempfile, time
 from pathlib import Path
 from urllib.request import ProxyHandler, Request, build_opener
 head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
 with open(${JSON.stringify(launcherCalls)}, "a", encoding="utf-8") as calls:
     calls.write(head + "\\n")
+def send_deliveries(url, deliveries):
+    opener = build_opener(ProxyHandler({}))
+    for item in deliveries:
+        data = json.dumps(item["payload"]).encode("utf-8")
+        sig = "sha256=" + hmac.new(b"webhook-secret-value", data, hashlib.sha256).hexdigest()
+        req = Request(url, data=data, method="POST", headers={
+            "Content-Type": "application/json",
+            "X-GitHub-Event": item["event"],
+            "X-GitHub-Delivery": item["delivery"],
+            "X-Hub-Signature-256": sig,
+        })
+        with opener.open(req, timeout=20) as resp:
+            if resp.status != 202:
+                raise SystemExit(33)
 trigger = Path(${JSON.stringify(triggerPath)})
 if trigger.exists():
     spec = json.loads(trigger.read_text(encoding="utf-8"))
     if spec.get("onSha") == head:
-        trigger.unlink()
-        opener = build_opener(ProxyHandler({}))
-        for item in spec["deliveries"]:
-            data = json.dumps(item["payload"]).encode("utf-8")
-            sig = "sha256=" + hmac.new(b"webhook-secret-value", data, hashlib.sha256).hexdigest()
-            req = Request(spec["url"], data=data, method="POST", headers={
-                "Content-Type": "application/json",
-                "X-GitHub-Event": item["event"],
-                "X-GitHub-Delivery": item["delivery"],
-                "X-Hub-Signature-256": sig,
-            })
-            with opener.open(req, timeout=20) as resp:
-                if resp.status != 202:
-                    raise SystemExit(33)
+        if spec.get("nextTrigger"):
+            trigger.write_text(json.dumps(spec["nextTrigger"]), encoding="utf-8")
+        else:
+            trigger.unlink()
+        if spec.get("onSigtermDeliveries"):
+            def handle_sigterm(_signum, _frame):
+                send_deliveries(spec["url"], spec["onSigtermDeliveries"])
+                raise SystemExit(143)
+            signal.signal(signal.SIGTERM, handle_sigterm)
+        if spec.get("childPidFile"):
+            ready_file = Path(spec["childPidFile"] + ".ready")
+            child = subprocess.Popen([
+                sys.executable,
+                "-c",
+                "import pathlib, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); pathlib.Path(sys.argv[1]).write_text('1'); time.sleep(30)",
+                str(ready_file),
+            ])
+            Path(spec["childPidFile"]).write_text(str(child.pid), encoding="utf-8")
+            deadline = time.monotonic() + 5.0
+            while not ready_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+        send_deliveries(spec["url"], spec["deliveries"])
+        if spec.get("sleepSeconds"):
+            time.sleep(float(spec["sleepSeconds"]))
 root = Path(os.environ["XDG_STATE_HOME"]) / "fixture-workspace" / "cloud-check" / "receipts"
 for directory in (root.parent.parent, root.parent, root):
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -547,9 +571,12 @@ for directory in (root.parent.parent, root.parent, root):
 envelope = "fixture-envelope-" + head
 guest = {"base": head, "snapshot": "fixture-snapshot", "envelope": envelope, "exit": 0, "mode": "npm", "commandSha256": hashlib.sha256(json.dumps(${JSON.stringify(command)}, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest(), "profile": ${JSON.stringify(profileValue)}, "machine": "fixture-machine", "engine": "fixture-engine"}
 receipt = {"version": 1, "workspace": "fixture-workspace", "project": ${JSON.stringify(projectHash)}, "base": head, "archive": "fixture-archive", "envelope": envelope, "requiredTip": None, "current": True, "worktreeChanges": 0, "comparison": None, "runs": [{"runner": "fixture-runner", "exit": 0, "receipt": guest}], "exit": 0}
-path = root / (head + ".json")
-path.write_text(json.dumps(receipt), encoding="utf-8")
-path.chmod(0o600)
+with tempfile.NamedTemporaryFile(mode="w", dir=root, prefix=".run-", suffix=".tmp", delete=False, encoding="utf-8") as temp:
+    json.dump(receipt, temp, sort_keys=True)
+    temp.write("\\n")
+path = root / (Path(temp.name).stem.lstrip(".") + ".json")
+os.chmod(temp.name, 0o600)
+os.replace(temp.name, path)
 print("RECEIPT " + str(path), flush=True)
 raise SystemExit(0)
 `;
@@ -783,4 +810,101 @@ test("dynamic rescan schedules newly arrived Tier-0 PRs FIFO before older behind
   const res = await h.runOnce();
   assert.equal(res.status, 0, res.stderr);
   assert.deepEqual(h.ranShas(), [mainTip, freshA, freshB, behindSha]);
+});
+
+test("in-flight superseded PR launcher is preempted immediately, runs newer head, and preserves retry budget on reactivation", async t => {
+  const h = await createRevisionHarness(t);
+  const prOld = h.commitOn("feat-preempt", "preempt-old");
+  const prNew = h.commitOn("feat-preempt", "preempt-new");
+  const prThird = h.commitOn("feat-preempt", "preempt-third");
+  const childPidFile = join(h.state, "preempted-child.pid");
+  const syncDelivery = (targetSha: string, delivery: string) => ({
+    event: "pull_request",
+    delivery,
+    payload: {
+      action: "synchronize",
+      repository: { full_name: "fixture/project" },
+      pull_request: {
+        base: { ref: "main", repo: { full_name: "fixture/project" } },
+        head: { ref: "feat-preempt", sha: targetSha, repo: { full_name: "fixture/project", fork: false } },
+      },
+    },
+  });
+
+  assert.equal((await h.pullRequest("opened", "feat-preempt", prOld)).status, 202);
+  writeFileSync(h.triggerPath, JSON.stringify({
+    onSha: prOld,
+    url: h.webhookUrl,
+    childPidFile,
+    sleepSeconds: 20,
+    deliveries: [syncDelivery(prNew, "midrun-preempt-1")],
+  }));
+  const startedAt = Date.now();
+  const first = await h.runOnce();
+  const elapsedMs = Date.now() - startedAt;
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(elapsedMs < 10000, true, `expected preemption before 20s sleep, took ${elapsedMs}ms`);
+  assert.deepEqual(h.ranShas(), [prOld, prNew]);
+
+  const childPid = Number(readFileSync(childPidFile, "utf8").trim());
+  assert.equal(Number.isInteger(childPid) && childPid > 0, true);
+  const processGone = () => {
+    try {
+      if (process.platform === "linux") {
+        return readFileSync(`/proc/${childPid}/stat`, "utf8").split(" ")[2] === "Z";
+      }
+      globalThis.process.kill(childPid, 0);
+      return false;
+    } catch {
+      return true;
+    }
+  };
+  let childTerminated = false;
+  for (let i = 0; i < 40; i++) {
+    if (processGone()) {
+      childTerminated = true;
+      break;
+    }
+    await delay(50);
+  }
+  assert.equal(childTerminated, true, `expected SIGTERM-ignoring launcher child ${childPid} to be terminated`);
+
+  const preemptedJob = h.jobForSha(prOld);
+  assert.equal(preemptedJob.superseded, true);
+  assert.equal(preemptedJob.supersededPublished, true);
+  assert.equal(preemptedJob.result, undefined);
+  assert.equal(h.published.some(row => row.sha === prOld && row.state === "error" && row.description === "Cloud verification superseded by newer revision"), true);
+  assert.equal(h.published.some(row => row.sha === prOld && row.state === "success"), false);
+  assert.equal(h.jobForSha(prNew).result, "success");
+  assert.equal(h.published.some(row => row.sha === prNew && row.state === "success"), true);
+
+  assert.equal((await h.pullRequest("synchronize", "feat-preempt", prOld)).status, 202);
+  writeFileSync(h.triggerPath, JSON.stringify({
+    onSha: prOld,
+    url: h.webhookUrl,
+    sleepSeconds: 0,
+    deliveries: [syncDelivery(prThird, "midrun-preempt-exit-race")],
+    nextTrigger: {
+      onSha: prThird,
+      url: h.webhookUrl,
+      sleepSeconds: 20,
+      deliveries: [syncDelivery(prNew, "midrun-preempt-sigterm-window")],
+      onSigtermDeliveries: [syncDelivery(prThird, "midrun-reactivate-during-sigterm")],
+    },
+  }));
+  const second = await h.runOnce();
+  assert.equal(second.status, 0, second.stderr);
+  assert.equal(h.jobForSha(prOld).superseded, true);
+  assert.equal(h.jobForSha(prOld).result, undefined);
+  assert.equal(h.published.some(row => row.sha === prOld && row.state === "success"), false);
+  assert.equal(h.jobForSha(prThird).superseded, undefined);
+  assert.equal(h.jobForSha(prThird).result, "success");
+  assert.equal(h.published.filter(row => row.sha === prThird && row.state === "success").length, 1);
+
+  assert.equal((await h.pullRequest("synchronize", "feat-preempt", prOld)).status, 202);
+  const third = await h.runOnce();
+  assert.equal(third.status, 0, third.stderr);
+  assert.equal(h.jobForSha(prOld).superseded, undefined);
+  assert.equal(h.jobForSha(prOld).result, "success");
+  assert.equal(h.published.filter(row => row.sha === prOld && row.state === "success").length, 1);
 });

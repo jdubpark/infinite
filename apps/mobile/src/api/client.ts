@@ -1,13 +1,44 @@
 import type { Attention, AttentionState, PromptKind, PromptOption, Provider } from "@infinite/attention";
-import { createRemoteClient, RemoteError, sessionListReader, type RemoteAccessToken, type RemoteEvents, type RemoteRequestOptions } from "@infinite/remote";
+import {
+  createMultiRouteSupervisor,
+  createRemoteClient,
+  RemoteError,
+  sessionListReader,
+  sortMachinesForStartup,
+  type MachineRouteCandidate,
+  type MultiRouteSupervisor,
+  type RemoteAccessToken,
+  type RemoteClient,
+  type RemoteEvents,
+  type RemoteRequestOptions,
+} from "@infinite/remote";
 import * as Crypto from "expo-crypto";
 import { loadClientId } from "../store/connection";
 import type { TeamLineup, TeamProject, TeamRole, TeamStatus } from "../features/teams/model";
 import { APP_BACKGROUND_GRACE_MS, inForeground, onForegroundChange } from "./foreground";
 
-export type Connection = { id?: string; machineId?: string; label?: string; url: string; token: string; relay?: { machineId: string }; access?: RemoteAccessToken };
+export { sortMachinesForStartup, type MachineRouteCandidate };
+export type Connection = {
+  id?: string;
+  machineId?: string;
+  label?: string;
+  url: string;
+  token: string;
+  alwaysOn?: boolean;
+  lastConnectedAt?: number;
+  environment?: "local" | "cloud";
+  routes?: MachineRouteCandidate[];
+  relay?: { machineId: string };
+  access?: RemoteAccessToken;
+};
 export const connectionKey = (connection: Pick<Connection, "id" | "url" | "relay">) => connection.id ?? `${connection.url}/${connection.relay?.machineId ?? "direct"}`;
-type Remote = { secrets: string; client: ReturnType<typeof createRemoteClient>; calls: number };
+type Remote = {
+  secrets: string;
+  client: RemoteClient;
+  supervisor?: MultiRouteSupervisor;
+  calls: number;
+  retired?: boolean;
+};
 const remotes = new Map<string, Remote>();
 const sessionReaders = new Map<string, ReturnType<typeof sessionListReader<SessionRow>>>();
 const remoteKey = (connection: Connection) => `${connectionKey(connection)}/${connection.url}/${connection.relay?.machineId ?? "direct"}`;
@@ -19,20 +50,63 @@ export function closeConnection(connection: Connection) {
 function remote(connection: Connection) {
   const key = remoteKey(connection);
   let saved = remotes.get(key);
-  const secrets = JSON.stringify([connection.token, connection.access?.clientId, connection.access?.clientSecret]);
+  const secrets = JSON.stringify([
+    connection.token,
+    connection.access?.clientId,
+    connection.access?.clientSecret,
+    connection.routes,
+    connection.machineId,
+  ]);
   if (!saved || saved.secrets !== secrets) {
     saved?.client.close();
-    saved = { secrets, client: createRemoteClient(connection, { randomBytes: Crypto.getRandomBytes }), calls: 0 };
+    const targetMachineId = connection.machineId ?? connection.relay?.machineId;
+    if (connection.routes?.length && targetMachineId) {
+      const supervisor = createMultiRouteSupervisor({
+        machine: {
+          machineId: targetMachineId,
+          label: connection.label,
+          alwaysOn: connection.alwaysOn,
+          routes: connection.routes,
+        },
+        token: connection.token,
+        access: connection.access,
+        randomBytes: Crypto.getRandomBytes,
+      });
+      saved = { secrets, client: supervisor, supervisor, calls: 0 };
+    } else {
+      saved = { secrets, client: createRemoteClient(connection, { randomBytes: Crypto.getRandomBytes }), calls: 0 };
+    }
     remotes.set(key, saved);
   }
   return saved;
 }
 function drop(key: string, entry: Remote) {
   if (remotes.get(key) === entry) remotes.delete(key);
+  entry.retired = true;
   entry.client.close();
 }
 let backgroundedAt = 0;
 let backgroundResetTimer: ReturnType<typeof setTimeout> | undefined;
+let wakeVersion = 0;
+const wakeListeners = new Set<() => void>();
+
+export function wakeConnections(forceDropIdle = true) {
+  wakeVersion += 1;
+  for (const [key, entry] of [...remotes]) {
+    if (entry.supervisor) {
+      void entry.supervisor.onWake().catch(() => {});
+      continue;
+    }
+    if (entry.calls === 0) {
+      if (forceDropIdle) drop(key, entry);
+    } else {
+      entry.retired = true;
+      if (remotes.get(key) === entry) remotes.delete(key);
+    }
+  }
+  for (const listener of [...wakeListeners]) listener();
+}
+
 onForegroundChange((foreground) => {
   if (!foreground) {
     backgroundedAt = Date.now();
@@ -45,8 +119,9 @@ onForegroundChange((foreground) => {
     return;
   }
   clearTimeout(backgroundResetTimer); backgroundResetTimer = undefined;
-  if (Date.now() - backgroundedAt < APP_BACKGROUND_GRACE_MS) return;
-  for (const [key, entry] of remotes) if (entry.calls === 0) drop(key, entry);
+  const longSleep = Date.now() - backgroundedAt >= APP_BACKGROUND_GRACE_MS;
+  backgroundedAt = 0;
+  wakeConnections(longSleep);
 });
 async function call<T>(entry: Remote, path: string, options: RemoteRequestOptions): Promise<T> {
   entry.calls++;
@@ -54,6 +129,9 @@ async function call<T>(entry: Remote, path: string, options: RemoteRequestOption
     return await entry.client.request<T>(path, options);
   } finally {
     entry.calls--;
+    if (entry.retired && entry.calls === 0) {
+      try { entry.client.close(); } catch {}
+    }
   }
 }
 
@@ -78,6 +156,13 @@ export class ControlRefusal extends ApiError {
   }
 }
 
+type MachineMeListener = (connection: Connection, me: Me) => void;
+const machineMeListeners = new Set<MachineMeListener>();
+export function subscribeMachineMe(listener: MachineMeListener): () => void {
+  machineMeListeners.add(listener);
+  return () => machineMeListeners.delete(listener);
+}
+
 export async function api<T>(
   connection: Connection,
   path: string,
@@ -100,12 +185,48 @@ export async function api<T>(
     };
     const request = { ...options, headers, signal: controller.signal };
     saved = remote(connection);
+    const startWake = wakeVersion;
+    const raceWakeRead = async (): Promise<T> => {
+      if (!read) return call<T>(saved!, path, request);
+      const WAKE_SENTINEL = Symbol("wake");
+      let listener: (() => void) | undefined;
+      const onWakeSignal = new Promise<typeof WAKE_SENTINEL>(resolve => {
+        listener = () => {
+          if (wakeVersion > startWake) resolve(WAKE_SENTINEL);
+        };
+        wakeListeners.add(listener);
+        if (wakeVersion > startWake) resolve(WAKE_SENTINEL);
+      });
+      try {
+        const outcome = await Promise.race([call<T>(saved!, path, request), onWakeSignal]);
+        if (outcome === WAKE_SENTINEL && !controller.signal.aborted) {
+          saved = remote(connection);
+          return await call<T>(saved, path, request);
+        }
+        return outcome as T;
+      } finally {
+        if (listener) wakeListeners.delete(listener);
+      }
+    };
     try {
       try {
-        return await call<T>(saved, path, request);
+        const result = await raceWakeRead();
+        if (read && path === "/me" && result && typeof result === "object") {
+          for (const listener of [...machineMeListeners]) {
+            try { listener(connection, result as unknown as Me); } catch {}
+          }
+        }
+        return result;
       } catch (error) {
         if (!read || !(error instanceof RemoteError) || error.code !== "disconnected" || !inForeground()) throw error;
-        return await call<T>(saved, path, request);
+        saved = remote(connection);
+        const retried = await call<T>(saved, path, request);
+        if (path === "/me" && retried && typeof retried === "object") {
+          for (const listener of [...machineMeListeners]) {
+            try { listener(connection, retried as unknown as Me); } catch {}
+          }
+        }
+        return retried;
       }
     } catch (error) {
       if (error instanceof RemoteError) {
@@ -145,11 +266,22 @@ export function openEvents(connection: Connection, options: {
   return remote(connection).client.openEvents(options);
 }
 
+export type ExecutionLocation = "cloud" | "laptop" | "sprite";
+export type EffortLevel = "low" | "medium" | "high" | "xhigh";
+export type ExecutionState =
+  | { location: "cloud" | "laptop"; state: "connecting" | "online" | "offline" | "preparing" | "paused"; cloudReady: boolean; checkpoint?: { id: string; capturedAt: string }; reason?: string; reconciliation?: "available" }
+  | { location: "sprite"; state: "forking" | "online" | "warm" | "cold" | "paused" | "held"; cloudReady: boolean; spriteName?: string; previewUrl?: string; idleCostPerHourUsd?: 0; checkpoint?: { id: string; capturedAt: string }; reason?: string; reconciliation?: "available" };
+
 export type ControlLease = { id: string; label: string; expiresAt: number };
 export type SessionRow = {
   id: string;
   machineId?: string;
-  executionLocation?: "cloud" | "laptop";
+  executionLocation?: ExecutionLocation;
+  threadId?: string;
+  effort?: EffortLevel;
+  spriteName?: string;
+  spritePreviewUrl?: string;
+  departing?: true;
   backend?: "infinite" | "cmux";
   projectId?: string;
   team?: { runId: string; memberId: string; revision: number; role: TeamRole; taskId?: string };
@@ -177,27 +309,30 @@ export type SessionRow = {
   attention: Attention;
   capabilities?: { terminalSnapshot?: 1; inputControl?: 1 };
   control?: ControlLease | null;
-  execution?: { location: "laptop" | "cloud"; state: "connecting" | "online" | "offline" | "preparing" | "paused"; cloudReady: boolean; checkpoint?: { id: string; capturedAt: string }; reason?: string; reconciliation?: "available" };
+  execution?: ExecutionState;
 };
-export type SessionDetail = SessionRow & {
-  screen?: string;
-  context: string;
-  contextVersion: number;
-  initialPrompt: string;
+export type SessionDetail = SessionRow & { screen?: string; context: string; contextVersion: number; initialPrompt: string };
+export type AnswerReceipt = { requestId: string; state: "delivered" | "uncertain"; seq: number; result: "closed" | "still-open" | "changed" };
+export type SoloSpriteLifecycleState = "forking" | "online" | "warm" | "cold" | "paused" | "held" | "destroyed";
+export type SoloSpriteBudgetStatus = {
+  monthlyCapUsd: number; currentMonthSpendUsd: number; remainingBudgetUsd: number; maxConcurrentActive: number;
+  activeSprites: number; sleepingSprites: number; heldRequests: number; admissionAllowed: boolean; holdReason?: string;
 };
-export type AnswerReceipt = {
-  requestId: string;
-  state: "delivered" | "uncertain";
-  seq: number;
-  result: "closed" | "still-open" | "changed";
+export type SoloSpriteRecord = {
+  id: string; spriteName: string; sessionId: string; threadId: string; projectId: string; provider: Provider;
+  state: SoloSpriteLifecycleState; previewUrl?: string; previewPort: number; keepAwakeActive: boolean;
+  idleCostPerHourUsd: 0; estimatedActiveSpendUsd: number; createdAt: string; updatedAt: string; lastActiveAt: string;
+  sleptAt?: string; destroyedAt?: string; holdReason?: string;
 };
 export type Me = {
   role: "owner" | "controller" | "viewer";
   environment: string;
-  machine?: { id: string; label: string; environment: string };
+  machine?: { id: string; label: string; environment: string; alwaysOn?: boolean };
   backends?: ("infinite" | "cmux")[];
   providers?: Provider[];
   backendProviders?: { infinite: Provider[]; cmux?: Provider[] };
+  execution?: { laptop?: boolean; cloudHandoff?: boolean; sprite?: boolean; default?: ExecutionLocation };
+  soloSprites?: { enabled: boolean; monthlyCapUsd?: number; activeHourlyRateUsd?: number; previewPort?: number; budget?: SoloSpriteBudgetStatus };
   projects?: (TeamProject & { authorizedAccounts?: string[] })[];
   capabilities?: { signals: boolean; answer: boolean; push: boolean; dictation?: { model: string } };
   teams?: { enabled: boolean; lineup?: TeamLineup; evaluatorOverlaps?: string[] };
@@ -395,14 +530,67 @@ export type UsageSummary = {
   quotaPools?: QuotaSnapshot[];
 };
 export type CreateSessionInput = {
-  requestId: string;
-  backend?: "infinite" | "cmux";
-  provider: string;
-  projectId: string;
-  title: string;
-  prompt: string;
-  accountId?: string;
-  providerInstanceId?: string;
+  requestId: string; backend?: "infinite" | "cmux"; provider: string; projectId: string; title: string; prompt: string;
+  accountId?: string; providerInstanceId?: string; effort?: EffortLevel; executionLocation?: ExecutionLocation;
+};
+export type ThreadSelection = {
+  provider: Provider; accountId?: string; providerInstanceId?: string; continuationId?: string; quotaPoolId?: string;
+  accountBindingVersion?: number; model?: string; effort?: EffortLevel; executionLocation?: ExecutionLocation; spriteName?: string;
+};
+export type MoveMilestone = "workspace-installed" | "conversation-imported" | "continuation-dispatched" | "continuation-observed";
+export type ThreadReceiptKind =
+  | "thread-created" | "provider-switched" | "account-rotated" | "handoff-injected" | "thread-moved"
+  | "sprite-attached" | "sprite-slept" | "sprite-woke" | MoveMilestone;
+export type ThreadTimelineReceipt = {
+  id: string; kind: ThreadReceiptKind; at: string; summary: string;
+  from?: Partial<ThreadSelection> & { machineId?: string; sessionId?: string };
+  to?: Partial<ThreadSelection> & { machineId?: string; sessionId?: string };
+  reason?: string; resumedMode?: "native" | "context-handoff" | "delta-handoff"; milestone?: MoveMilestone; transferKey?: string;
+};
+export type Thread = {
+  id: string; projectId: string; title: string; cwd: string; createdAt: string; updatedAt: string; archivedAt?: string;
+  departing?: { transferId: string; targetMachineId?: string; targetLocation?: ExecutionLocation; frozenAt: string };
+  activeSessionId: string; sessionIds: string[]; currentSelection: ThreadSelection; receipts: ThreadTimelineReceipt[]; autoRotateEnabled: boolean;
+};
+export type ThreadSwitchRequest = {
+  requestId: string; provider?: Provider; accountId?: string; providerInstanceId?: string; model?: string;
+  effort?: EffortLevel; executionLocation?: ExecutionLocation; prompt?: string; reason?: string;
+};
+export type ThreadSwitchResponse = {
+  thread: Thread; previousSessionId: string; activeSessionId: string;
+  resumedMode: "native" | "context-handoff" | "delta-handoff"; receipt: ThreadTimelineReceipt;
+};
+export type FollowUpMode = "queue" | "steer";
+export type FollowUpItem = {
+  id: string; requestId: string; revision: number; threadId: string; sessionId: string; text: string;
+  mode: FollowUpMode; status: "queued" | "dispatched" | "cancelled"; createdAt: string; updatedAt: string;
+  dispatchedAt?: string; dispatchedSessionId?: string;
+};
+export type FollowUpQueueState = {
+  threadId: string; sessionId: string; paused: boolean;
+  pauseReason?: "owner-halt" | "spend-fuse" | "needs-you" | "departing"; items: FollowUpItem[];
+};
+export type MovePhase = "complete" | "prepare" | "accept";
+export type WorkspaceGitBundlePayload = {
+  baseBranch?: string; headRef?: string; headCommit: string; stagedCommit?: string; worktreeCommit?: string;
+  untrackedPaths: string[]; deletedPaths: string[]; bundleBase64: string; bundleSha256: string;
+  casChunks?: { path: string; sha256: string; mode: number; size: number }[];
+};
+export type ThreadMovePackage = {
+  transferId: string; transferKey: string; sourceMachineId: string; sourceThreadId: string; sourceSessionId: string;
+  projectId: string; targetLocation: ExecutionLocation; targetMachineId?: string; selection: ThreadSelection;
+  threadSnapshot: Thread; gitPayload?: WorkspaceGitBundlePayload; casBlobs?: Record<string, string>;
+  resumePrompt?: string; createdAt: string;
+};
+export type MoveSessionRequest = {
+  requestId: string; phase?: MovePhase; targetLocation: ExecutionLocation; targetMachineId?: string;
+  resumePrompt?: string; preferDetachedWorktree?: boolean; gitPayload?: WorkspaceGitBundlePayload;
+  casBlobs?: Record<string, string>; package?: ThreadMovePackage;
+};
+export type ThreadMoveReceipt = {
+  transferKey: string; transferId: string; sourceMachineId: string; sourceThreadId: string; targetThreadId: string;
+  targetSessionId: string; targetCwd: string; detachedWorktree: boolean;
+  milestones: { milestone: MoveMilestone; at: string }[]; completed: boolean;
 };
 export type ProjectFile = { path: string; name: string; text?: string; mimeType: string; size: number; modifiedAt: string; base64?: string };
 export type PendingGeneration = { id: string; capturedAt: string; receivedAt: string; reason: "session-running" | "cloud-changed" | "apply-failed" | "awaiting-apply"; category?: string; message?: string };
@@ -599,4 +787,105 @@ export function refreshQuotaPools(connection: Connection): Promise<{ quotaPools:
 
 export function createSession(connection: Connection, input: CreateSessionInput): Promise<SessionRow> {
   return api<SessionRow>(connection, "/sessions", { method: "POST", body: input });
+}
+
+export function getThread(connection: Connection, threadId: string): Promise<Thread> {
+  return api<Thread>(connection, `/threads/${encodeURIComponent(threadId)}`);
+}
+
+export function switchThread(
+  connection: Connection,
+  threadId: string,
+  body: ThreadSwitchRequest,
+): Promise<ThreadSwitchResponse> {
+  return api<ThreadSwitchResponse>(connection, `/threads/${encodeURIComponent(threadId)}/switch`, {
+    method: "POST",
+    body,
+  });
+}
+
+async function unwrapFollowUpQueue(
+  sessionId: string,
+  response: unknown,
+  reload: () => Promise<FollowUpQueueState>,
+): Promise<FollowUpQueueState> {
+  if (response && typeof response === "object") {
+    const record = response as { queue?: FollowUpQueueState; items?: FollowUpItem[] };
+    if (record.queue && Array.isArray(record.queue.items)) return record.queue;
+    if (Array.isArray(record.items)) return response as FollowUpQueueState;
+  }
+  return reload().catch(() => ({ threadId: "", sessionId, paused: false, items: [] }));
+}
+
+export function listFollowUps(connection: Connection, sessionId: string): Promise<FollowUpQueueState> {
+  return api<FollowUpQueueState>(connection, `/sessions/${encodeURIComponent(sessionId)}/followups`);
+}
+
+export async function createFollowUp(
+  connection: Connection,
+  sessionId: string,
+  body: { requestId: string; revision?: number; text: string; mode: FollowUpMode },
+): Promise<FollowUpQueueState> {
+  const res = await api<unknown>(
+    connection,
+    `/sessions/${encodeURIComponent(sessionId)}/followups`,
+    { method: "POST", body },
+  );
+  return unwrapFollowUpQueue(sessionId, res, () => listFollowUps(connection, sessionId));
+}
+
+export async function updateFollowUp(
+  connection: Connection,
+  sessionId: string,
+  itemId: string,
+  body: { revision: number; text?: string; mode?: FollowUpMode; position?: number },
+): Promise<FollowUpQueueState> {
+  const res = await api<unknown>(
+    connection,
+    `/sessions/${encodeURIComponent(sessionId)}/followups/${encodeURIComponent(itemId)}`,
+    { method: "PUT", body },
+  );
+  return unwrapFollowUpQueue(sessionId, res, () => listFollowUps(connection, sessionId));
+}
+
+export async function deleteFollowUp(
+  connection: Connection,
+  sessionId: string,
+  itemId: string,
+): Promise<FollowUpQueueState> {
+  const res = await api<unknown>(
+    connection,
+    `/sessions/${encodeURIComponent(sessionId)}/followups/${encodeURIComponent(itemId)}`,
+    { method: "DELETE" },
+  );
+  return unwrapFollowUpQueue(sessionId, res, () => listFollowUps(connection, sessionId));
+}
+
+export function moveSession(connection: Connection, sessionId: string, body: MoveSessionRequest & { phase: "prepare" }): Promise<ThreadMovePackage>;
+export function moveSession(connection: Connection, sessionId: string, body: MoveSessionRequest): Promise<ThreadMoveReceipt>;
+export function moveSession(connection: Connection, sessionId: string, body: MoveSessionRequest): Promise<ThreadMoveReceipt | ThreadMovePackage> {
+  return api<ThreadMoveReceipt | ThreadMovePackage>(connection, `/sessions/${encodeURIComponent(sessionId)}/move`, { method: "POST", body, timeoutMs: 120_000 });
+}
+export function moveThread(connection: Connection, threadId: string, body: MoveSessionRequest & { phase: "prepare" }): Promise<ThreadMovePackage>;
+export function moveThread(connection: Connection, threadId: string, body: MoveSessionRequest): Promise<ThreadMoveReceipt>;
+export function moveThread(connection: Connection, threadId: string, body: MoveSessionRequest): Promise<ThreadMoveReceipt | ThreadMovePackage> {
+  return api<ThreadMoveReceipt | ThreadMovePackage>(connection, `/threads/${encodeURIComponent(threadId)}/move`, { method: "POST", body, timeoutMs: 120_000 });
+}
+
+export function soloSpritesStatus(connection: Connection): Promise<SoloSpriteBudgetStatus> {
+  return api<SoloSpriteBudgetStatus>(connection, "/solo-sprites/status");
+}
+
+export function wakeSprite(connection: Connection, spriteName: string): Promise<SoloSpriteRecord> {
+  return api<SoloSpriteRecord>(connection, `/solo-sprites/${encodeURIComponent(spriteName)}/wake`, {
+    method: "POST",
+    body: {},
+  });
+}
+
+export function sleepSprite(connection: Connection, spriteName: string): Promise<SoloSpriteRecord> {
+  return api<SoloSpriteRecord>(connection, `/solo-sprites/${encodeURIComponent(spriteName)}/sleep`, {
+    method: "POST",
+    body: {},
+  });
 }

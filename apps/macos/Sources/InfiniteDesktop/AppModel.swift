@@ -13,6 +13,12 @@ struct AgentSession: Identifiable, Equatable {
     var attention: String { value["attention"]["state"].string }
     var now: String { value["attention"]["now"].string }
     var backend: String { value["backend"].string }
+    var accountId: String? { let v = value["accountId"].string; return v.isEmpty ? nil : v }
+    var providerInstanceId: String? { let v = value["providerInstanceId"].string; return v.isEmpty ? nil : v }
+    var quotaPoolId: String? { let v = value["quotaPoolId"].string; return v.isEmpty ? nil : v }
+    var executionLocation: String? { let v = value["executionLocation"].string; return v.isEmpty ? nil : v }
+    var threadId: String? { let v = value["threadId"].string; return v.isEmpty ? nil : v }
+    var spritePreviewUrl: String? { let v = value["spritePreviewUrl"].string; return v.isEmpty ? nil : v }
     var managedBy: SessionManagement? { try? value["managedBy"].decoded() }
     var managed: Bool { managedBy != nil }
     var terminalOpen: Bool { !managed || needsYou }
@@ -33,19 +39,6 @@ struct AgentSession: Identifiable, Equatable {
 }
 extension String { var capitalizedFirst: String { prefix(1).uppercased() + dropFirst() } }
 
-struct ChatMessage: Identifiable, Equatable {
-    let id: String
-    let role: String
-    let text: String
-    let toolName: String?
-    let ts: Date?
-    let seq: Int
-    init(_ value: JSON) {
-        id = value["id"].string; role = value["role"].string; text = value["text"].string; seq = value["seq"].int
-        toolName = value["toolName"].string.isEmpty ? nil : value["toolName"].string
-        ts = ISO8601DateFormatter.flexible.date(from: value["ts"].string)
-    }
-}
 struct ChatSummary: Equatable {
     let model: String
     let text: String
@@ -148,6 +141,8 @@ enum HostConnectionState: Equatable {
     @Published private(set) var boardError = ""
     @Published private(set) var halt = HaltView.clear
     private var haltRetryAt = Date.distantPast
+    @Published private(set) var providerAccounts: ProviderAccountsResponse?
+    private var providerAccountsUnsupported = false
     @Published var pendingMissionCreation = DraftRecord()
     var missionModels: [String: MissionModel] = [:]
     @Published var showingCreateTeam = false
@@ -193,6 +188,14 @@ enum HostConnectionState: Equatable {
 
     var active: HostProfile? { profiles.first { $0.id == activeID } }
     var projects: [JSON] { me["projects"].array }
+    var projectSummaries: [ProjectSummary] {
+        projects.map { item in
+            let auth = item["authorizedAccounts"] == .null ? nil : item["authorizedAccounts"].array.map(\.string).filter { !$0.isEmpty }
+            let path = item["path"].string
+            return ProjectSummary(id: item["id"].string, name: item["name"].string, path: path.isEmpty ? nil : path, authorizedAccounts: auth)
+        }
+    }
+    func projectSummary(_ id: String) -> ProjectSummary? { projectSummaries.first { $0.id == id } }
     var isOwner: Bool { me["role"].string == "owner" }
     var summaryModel: String? { let model = me["capabilities"]["summaries"]["model"].string; return model.isEmpty ? nil : model }
     var teamsEnabled: Bool { me["teams"]["enabled"].bool }
@@ -200,7 +203,8 @@ enum HostConnectionState: Equatable {
     func costModel() -> CostModel? {
         if let cost { return cost }
         guard let client else { return nil }
-        let model = CostModel(client: client, owner: isOwner)
+        let canRefreshQuotas = isOwner || me["role"].string == "controller"
+        let model = CostModel(client: client, owner: isOwner, canRefreshQuotas: canRefreshQuotas)
         model.setDisplayVisible(displayVisible)
         cost = model; return model
     }
@@ -300,6 +304,7 @@ enum HostConnectionState: Equatable {
         teams = []; projectFilter = nil; route = .home; teamModels.removeAll(); teamResumeFailures = [:]; teamsFresh = false
         projectGroups = .empty; board = .empty; boardFresh = false; boardError = ""; missionModels.removeAll(); cost = nil
         halt = .clear; haltRetryAt = .distantPast
+        providerAccounts = nil; providerAccountsUnsupported = false
         understandingWorkspaceID = nil
         sessionsLoaded = false; teamsLoaded = false
         sessionFreshness.recovered(); teamFreshness.recovered()
@@ -384,6 +389,10 @@ enum HostConnectionState: Equatable {
             guard generation == connectionGeneration, visibility == displayGeneration, displayVisible else { return }
             await refreshBoard(generation, visibility)
             guard generation == connectionGeneration, visibility == displayGeneration, displayVisible else { return }
+            if includeResources || providerAccounts == nil {
+                await refreshProviderAccounts(generation: generation)
+                guard generation == connectionGeneration, visibility == displayGeneration, displayVisible else { return }
+            }
             if includeResources {
                 guard visibility == displayGeneration, displayVisible else { return }
                 do {
@@ -461,6 +470,22 @@ enum HostConnectionState: Equatable {
             if boardFresh { boardFresh = false }
             let text = (error as? DesktopError)?.status == 404 ? "This server has no project board yet. Update the host to use projects and missions." : error.localizedDescription
             if text != boardError { boardError = text }
+        }
+    }
+    func refreshProviderAccounts() async {
+        await refreshProviderAccounts(generation: connectionGeneration)
+    }
+    private func refreshProviderAccounts(generation: UUID) async {
+        guard !providerAccountsUnsupported, generation == connectionGeneration, let client, connectedProfileID == activeID else { return }
+        do {
+            let next = try await client.providerAccounts()
+            guard generation == connectionGeneration else { return }
+            if providerAccounts != next { providerAccounts = next }
+        } catch let error as DesktopError where error.isEndpointUnsupported {
+            guard generation == connectionGeneration else { return }
+            providerAccountsUnsupported = true
+            providerAccounts = nil
+        } catch {
         }
     }
     func showHome(project: String? = nil) {
@@ -625,11 +650,15 @@ enum HostConnectionState: Equatable {
         let model = SessionModel(session: session, client: client, profileID: activeID, role: me["role"].string, supportsStream: me["capabilities"]["remoteTerminal"].int == 1, summaryModel: summaryModel)
         model.setDisplayVisible(displayVisible); terminals[id] = model; return model
     }
-    func create(provider: String, project: String, title: String) async throws {
+    func create(provider: String, project: String, title: String, accountId: String? = nil, providerInstanceId: String? = nil) async throws {
         let generation = connectionGeneration
+        let trimmedAccount = accountId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedInstance = providerInstanceId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let result = try await submitPendingCreate(kind: "create", path: "/sessions", current: pendingCreation, currentID: { $0.pendingCreation.pending?.id }, setPending: { pendingCreation = $0 }) { requestID in
             var fields: [String: JSON] = ["requestId": .string(requestID), "provider": .string(provider), "projectId": .string(project), "title": .string(title.isEmpty ? "\(provider.capitalized) session" : title), "prompt": .string("")]
             if title.isEmpty { fields["generatedTitle"] = .bool(true) }
+            if let trimmedAccount, !trimmedAccount.isEmpty { fields["accountId"] = .string(trimmedAccount) }
+            if let trimmedInstance, !trimmedInstance.isEmpty { fields["providerInstanceId"] = .string(trimmedInstance) }
             return .object(fields)
         }
         guard generation == connectionGeneration else { return }

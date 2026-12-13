@@ -1,7 +1,14 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { terminalOnlyPrompt, type Prompt } from "@infinite/attention";
 import { RefreshCw } from "lucide-react";
-import { ApiError, conversationSnapshot, isControlRefusal, isMissionManaged, useApi, type ChatMessage, type MessagesPage, type PendingConversationRequest, type ProjectFile, type Session } from "./api";
+import {
+  ApiError, conversationSnapshot, createFollowUp, deleteFollowUp, getThread, isControlRefusal,
+  isMissionManaged, listFollowUps, moveSession, moveThread, names, providerAccounts, sleepSprite, switchThread,
+  updateFollowUp, useApi, wakeSprite, type ChatMessage, type EffortLevel, type ExecutionLocation,
+  type FollowUpItem, type FollowUpMode, type FollowUpQueueState, type Me, type MessagesPage,
+  type PendingConversationRequest, type ProjectFile, type ProviderAccountsResponse, type Session,
+  type Thread, type ThreadMovePackage, type ThreadMoveReceipt,
+} from "./api";
 import { useMachines } from "./machines";
 import { lifecycles } from "./requests";
 
@@ -23,6 +30,504 @@ function isSnapshotUnsupported(error: unknown): boolean {
   const message = typeof record.message === "string" ? record.message : "";
   return record.code === "remote-endpoint-denied"
     || /not available remotely|remote-endpoint-denied|unavailable through remote/i.test(message);
+}
+
+const pillStyle = {
+  display: "inline-flex",
+  alignItems: "center",
+  gap: 6,
+  padding: "4px 9px",
+  borderRadius: 999,
+  border: "1px solid var(--rule)",
+  background: "var(--paper)",
+  fontSize: 11,
+  lineHeight: 1.4,
+} as const;
+
+const compactFieldStyle = {
+  width: "auto",
+  minHeight: 34,
+  padding: "5px 10px",
+  fontSize: 12,
+} as const;
+
+const compactBtnStyle = {
+  minHeight: 32,
+  padding: "4px 10px",
+  border: "1px solid var(--rule)",
+  borderRadius: 8,
+  background: "var(--paper)",
+  fontSize: 12,
+} as const;
+
+function ThreadControlsStrip({ sessionId }: { sessionId: string }) {
+  const api = useApi();
+  const machines = useMachines();
+  const [session, setSession] = useState<Session | null>(null);
+  const [me, setMe] = useState<Me | null>(null);
+  const [thread, setThread] = useState<Thread | null>(null);
+  const [accountsData, setAccountsData] = useState<ProviderAccountsResponse | null>(null);
+  const [followUpQueue, setFollowUpQueue] = useState<FollowUpQueueState | null>(null);
+  const [followUpSupported, setFollowUpSupported] = useState(false);
+  const [drawer, setDrawer] = useState<"none" | "switch" | "move" | "followups">("none");
+  const [switchProvider, setSwitchProvider] = useState("");
+  const [switchAccountId, setSwitchAccountId] = useState("");
+  const [switchInstanceId, setSwitchInstanceId] = useState("");
+  const [switchModel, setSwitchModel] = useState("");
+  const [switchEffort, setSwitchEffort] = useState<EffortLevel | "">("");
+  const [switchBusy, setSwitchBusy] = useState(false);
+  const [switchStatus, setSwitchStatus] = useState("");
+  const [moveLocation, setMoveLocation] = useState<ExecutionLocation>("cloud");
+  const [moveMachineId, setMoveMachineId] = useState("");
+  const [movePrompt, setMovePrompt] = useState("");
+  const [moveConfirmArmed, setMoveConfirmArmed] = useState(false);
+  const [moveBusy, setMoveBusy] = useState(false);
+  const [moveReceipt, setMoveReceipt] = useState<{ receipt: ThreadMoveReceipt; targetMachineId?: string; targetLabel?: string } | null>(null);
+  const [moveError, setMoveError] = useState("");
+  const pendingMoveRef = useRef<{ sessionId: string; targetLocation: ExecutionLocation; targetMachineKey: string; requestId: string; pkg?: ThreadMovePackage } | null>(null);
+  const [followUpText, setFollowUpText] = useState("");
+  const [followUpBusy, setFollowUpBusy] = useState(false);
+  const [followUpError, setFollowUpError] = useState("");
+  const [editingItem, setEditingItem] = useState<{ id: string; text: string; revision: number } | null>(null);
+  const [spriteBusy, setSpriteBusy] = useState(false);
+
+  const activeSessionRef = useRef(sessionId);
+  activeSessionRef.current = sessionId;
+
+  const loadAll = useCallback(async () => {
+    const targetId = sessionId;
+    let loadedSession: Session | null = null;
+    try {
+      loadedSession = await api<Session>(`/sessions/${encodeURIComponent(targetId)}`);
+      if (activeSessionRef.current !== targetId) return;
+      setSession(loadedSession);
+    } catch {
+      return;
+    }
+    api<Me>("/me").then(value => { if (activeSessionRef.current === targetId) setMe(value); }).catch(() => {});
+    if (loadedSession.threadId) {
+      getThread(loadedSession.threadId, api).then(value => { if (activeSessionRef.current === targetId) setThread(value); }).catch(() => {});
+    } else {
+      setThread(null);
+    }
+    if (!loadedSession.managedBy && loadedSession.backend !== "cmux") {
+      providerAccounts(api)
+        .then(value => { if (activeSessionRef.current === targetId) setAccountsData(value); })
+        .catch(error => { if (activeSessionRef.current === targetId && isSnapshotUnsupported(error)) setAccountsData(null); });
+      listFollowUps(targetId, api)
+        .then(queue => {
+          if (activeSessionRef.current !== targetId) return;
+          setFollowUpQueue(queue);
+          setFollowUpSupported(true);
+        })
+        .catch(error => {
+          if (activeSessionRef.current === targetId && isSnapshotUnsupported(error)) setFollowUpSupported(false);
+        });
+    }
+  }, [api, sessionId]);
+
+  useEffect(() => {
+    setSession(null);
+    setThread(null);
+    setFollowUpQueue(null);
+    setFollowUpSupported(false);
+    setSwitchStatus("");
+    setMoveReceipt(null);
+    setMoveError("");
+    setMoveConfirmArmed(false);
+    void loadAll();
+    const timer = setInterval(() => {
+      if (document.visibilityState !== "hidden") void loadAll();
+    }, 4000);
+    return () => clearInterval(timer);
+  }, [loadAll]);
+
+  if (!session || session.managedBy || session.backend === "cmux") return null;
+
+  const isOwner = me?.role === "owner";
+  const canEditFollowUps = Boolean(me && me.role !== "viewer");
+  const isSprite = (session.execution?.location ?? session.executionLocation) === "sprite";
+  const spriteExec = session.execution?.location === "sprite" ? session.execution : undefined;
+  const spriteState = spriteExec?.state ?? "online";
+  const spriteSleeping = spriteState === "warm" || spriteState === "cold" || spriteExec?.idleCostPerHourUsd === 0;
+  const spriteName = spriteExec?.spriteName ?? session.spriteName;
+  const rawPreview = spriteExec?.previewUrl ?? session.spritePreviewUrl;
+  const previewUrl = rawPreview && /^https?:\/\//i.test(rawPreview) ? rawPreview : undefined;
+
+  const project = me?.projects.find(item => item.id === session.projectId);
+  const authorizedAccounts = project?.authorizedAccounts;
+  const availableProviders = me?.backendProviders?.infinite ?? me?.providers ?? [session.provider];
+  const activeProvider = switchProvider || session.provider;
+  const eligibleAccounts = (accountsData?.accounts ?? []).filter(
+    account => account.enabled && account.provider === activeProvider && (!authorizedAccounts || authorizedAccounts.includes(account.id)),
+  );
+  const eligibleInstances = (accountsData?.instances ?? []).filter(
+    inst => inst.enabled && inst.provider === activeProvider && (!authorizedAccounts || authorizedAccounts.includes(inst.accountId)),
+  );
+  const selectedInstance = eligibleInstances.find(inst => inst.id === switchInstanceId) ?? eligibleInstances[0];
+  const selectedAccount = eligibleAccounts.find(acc => acc.id === (selectedInstance?.accountId ?? switchAccountId)) ?? eligibleAccounts[0];
+  const otherMachines = machines.profiles.filter(profile => profile.id !== machines.active.id && profile.id !== "direct" && profile.connection);
+  const selectedMoveMachine = moveMachineId ? otherMachines.find(item => item.id === moveMachineId) : undefined;
+  const targetEnvironment = selectedMoveMachine ? (selectedMoveMachine.environment ?? selectedMoveMachine.connection?.environment) : me?.environment;
+  const targetAlwaysOn = selectedMoveMachine ? (selectedMoveMachine.alwaysOn !== undefined ? selectedMoveMachine.alwaysOn : selectedMoveMachine.connection?.alwaysOn) : me?.machine?.alwaysOn;
+  const canMoveToLaptop = selectedMoveMachine
+    ? (targetEnvironment === "local" || targetAlwaysOn === false)
+    : me?.environment === "local";
+  useEffect(() => {
+    if (moveLocation === "laptop" && !canMoveToLaptop) {
+      setMoveLocation("cloud");
+      setMoveConfirmArmed(false);
+    }
+  }, [canMoveToLaptop, moveLocation]);
+  const queuedItems = (followUpQueue?.items ?? []).filter(item => item.status === "queued");
+  const receipts = thread?.receipts ?? [];
+  const machinePrefix = machines.active.id === "direct" ? "" : `/machines/${machines.active.id}`;
+
+  async function toggleSpriteSleep() {
+    if (!spriteName || !isOwner || spriteBusy) return;
+    setSpriteBusy(true);
+    try {
+      if (spriteState === "warm" || spriteState === "cold") await wakeSprite(spriteName, api);
+      else await sleepSprite(spriteName, api);
+      await loadAll();
+    } catch {}
+    finally { setSpriteBusy(false); }
+  }
+
+  async function handleSwitch(event: React.FormEvent) {
+    event.preventDefault();
+    if (!session?.threadId || !isOwner || switchBusy) return;
+    setSwitchBusy(true);
+    setSwitchStatus("");
+    try {
+      const response = await switchThread(session.threadId, {
+        requestId: crypto.randomUUID(),
+        provider: activeProvider,
+        ...(selectedAccount ? { accountId: selectedAccount.id } : {}),
+        ...(selectedInstance ? { providerInstanceId: selectedInstance.id } : {}),
+        ...(switchModel.trim() ? { model: switchModel.trim() } : {}),
+        ...(switchEffort ? { effort: switchEffort } : {}),
+      }, api);
+      setThread(response.thread);
+      setSwitchStatus(`${response.receipt.summary} (${response.resumedMode})`);
+      if (response.activeSessionId && response.activeSessionId !== sessionId) {
+        window.location.hash = `${machinePrefix}/sessions/${response.activeSessionId}/chat`;
+      } else {
+        await loadAll();
+      }
+    } catch (error) {
+      setSwitchStatus((error as Error).message);
+    } finally {
+      setSwitchBusy(false);
+    }
+  }
+
+  async function handleMove() {
+    if (!isOwner || moveBusy) return;
+    const effectiveLocation: ExecutionLocation = moveLocation === "laptop" && !canMoveToLaptop ? "cloud" : moveLocation;
+    if (moveLocation === "laptop" && !canMoveToLaptop) {
+      setMoveError("Select a paired laptop machine to move to laptop.");
+      return;
+    }
+    setMoveBusy(true);
+    setMoveError("");
+    const targetMachine = moveMachineId ? otherMachines.find(item => item.id === moveMachineId) : undefined;
+    const targetMachineKey = targetMachine?.id ?? "";
+    const resumePrompt = movePrompt.trim() || undefined;
+    try {
+      if (!targetMachine) {
+        const existingPending = pendingMoveRef.current?.sessionId === sessionId
+          && pendingMoveRef.current.targetLocation === effectiveLocation
+          && pendingMoveRef.current.targetMachineKey === ""
+          ? pendingMoveRef.current
+          : undefined;
+        const departingRequestId = thread?.departing
+          && thread.departing.targetLocation === effectiveLocation
+          && !thread.departing.targetMachineId
+          ? thread.departing.transferId
+          : undefined;
+        const requestId = existingPending?.requestId ?? departingRequestId ?? crypto.randomUUID();
+        pendingMoveRef.current = { sessionId, targetLocation: effectiveLocation, targetMachineKey: "", requestId };
+        const receipt = await moveSession(sessionId, {
+          requestId,
+          targetLocation: effectiveLocation,
+          ...(resumePrompt ? { resumePrompt } : {}),
+        }, api);
+        pendingMoveRef.current = null;
+        setMoveReceipt({ receipt });
+        setMoveConfirmArmed(false);
+        await loadAll();
+        return;
+      }
+
+      const destMachineId =
+        targetMachine.machineId
+        ?? targetMachine.connection?.machineId
+        ?? targetMachine.connection?.relay?.machineId
+        ?? (!targetMachine.unidentified && targetMachine.id !== "direct" ? targetMachine.id : undefined);
+      const existingPending = pendingMoveRef.current?.sessionId === sessionId
+        && pendingMoveRef.current.targetLocation === effectiveLocation
+        && pendingMoveRef.current.targetMachineKey === targetMachineKey
+        ? pendingMoveRef.current
+        : undefined;
+      const departingRequestId = thread?.departing
+        && thread.departing.targetLocation === effectiveLocation
+        && (thread.departing.targetMachineId ?? "") === (destMachineId ?? "")
+        ? thread.departing.transferId
+        : undefined;
+      const requestId = existingPending?.requestId ?? departingRequestId ?? crypto.randomUUID();
+      const attempt = existingPending ?? { sessionId, targetLocation: effectiveLocation, targetMachineKey, requestId };
+      pendingMoveRef.current = attempt;
+      if (!attempt.pkg) {
+        attempt.pkg = await moveSession(sessionId, {
+          requestId,
+          phase: "prepare",
+          targetLocation: effectiveLocation,
+          ...(destMachineId ? { targetMachineId: destMachineId } : {}),
+          ...(resumePrompt ? { resumePrompt } : {}),
+        }, api);
+      }
+      const receipt = await moveThread(attempt.pkg.sourceThreadId, {
+        requestId,
+        phase: "accept",
+        targetLocation: effectiveLocation,
+        package: attempt.pkg,
+      }, targetMachine.api);
+      pendingMoveRef.current = null;
+      setMoveReceipt({ receipt, targetMachineId: targetMachine.id, targetLabel: targetMachine.label });
+      setMoveConfirmArmed(false);
+      await loadAll();
+    } catch (error) {
+      setMoveError((error as Error).message);
+    } finally {
+      setMoveBusy(false);
+    }
+  }
+
+  async function addFollowUp(mode: FollowUpMode) {
+    const trimmed = followUpText.trim();
+    if (!trimmed || followUpBusy || !canEditFollowUps) return;
+    setFollowUpBusy(true);
+    setFollowUpError("");
+    try {
+      const next = await createFollowUp(sessionId, {
+        requestId: crypto.randomUUID(),
+        revision: 1,
+        text: trimmed,
+        mode,
+      }, api);
+      setFollowUpQueue(next);
+      setFollowUpText("");
+    } catch (error) {
+      setFollowUpError((error as Error).message);
+    } finally {
+      setFollowUpBusy(false);
+    }
+  }
+
+  async function patchItem(item: FollowUpItem, patch: { text?: string; mode?: FollowUpMode; position?: number }) {
+    if (followUpBusy || !canEditFollowUps) return;
+    setFollowUpBusy(true);
+    setFollowUpError("");
+    try {
+      const next = await updateFollowUp(sessionId, item.id, { revision: item.revision + 1, ...patch }, api);
+      setFollowUpQueue(next);
+      if (patch.text !== undefined) setEditingItem(null);
+    } catch (error) {
+      setFollowUpError((error as Error).message);
+    } finally {
+      setFollowUpBusy(false);
+    }
+  }
+
+  async function removeItem(itemId: string) {
+    if (followUpBusy || !canEditFollowUps) return;
+    setFollowUpBusy(true);
+    setFollowUpError("");
+    try {
+      setFollowUpQueue(await deleteFollowUp(sessionId, itemId, api));
+    } catch (error) {
+      setFollowUpError((error as Error).message);
+    } finally {
+      setFollowUpBusy(false);
+    }
+  }
+
+  if (!isSprite && !receipts.length && !session.threadId && !followUpSupported && !isOwner && !session.departing && !thread?.departing) {
+    return null;
+  }
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 10, marginBottom: 14, padding: "12px 14px", borderRadius: 12, border: "1px solid var(--rule)", background: "var(--paper)" }}>
+      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+        {isSprite && (
+          <span style={pillStyle}>
+            <strong>Sprite</strong>
+            <span>{spriteState}</span>
+            {spriteSleeping && <span className="quiet">zzz $0/hr</span>}
+            {previewUrl && <a href={previewUrl} target="_blank" rel="noopener noreferrer">:8080 preview</a>}
+            {isOwner && spriteName && (
+              <button type="button" className="text-button" disabled={spriteBusy} onClick={() => void toggleSpriteSleep()}>
+                {spriteState === "warm" || spriteState === "cold" ? "Wake" : "Sleep"}
+              </button>
+            )}
+          </span>
+        )}
+        {session.effort && <span style={pillStyle}>effort: {session.effort}</span>}
+        {(session.departing || thread?.departing) && <span style={{ ...pillStyle, background: "#f7e8ce", color: "#724314" }}>Departing / moved</span>}
+        {followUpSupported && (
+          <button type="button" style={compactBtnStyle} aria-pressed={drawer === "followups"} onClick={() => setDrawer(drawer === "followups" ? "none" : "followups")}>
+            Follow-Up Queue ({queuedItems.length}){followUpQueue?.paused ? ` · paused (${followUpQueue.pauseReason ?? "halted"})` : ""}
+          </button>
+        )}
+        {isOwner && session.threadId && (
+          <button type="button" style={compactBtnStyle} aria-pressed={drawer === "switch"} onClick={() => setDrawer(drawer === "switch" ? "none" : "switch")}>
+            Switch
+          </button>
+        )}
+        {isOwner && (
+          <button type="button" style={compactBtnStyle} aria-pressed={drawer === "move"} onClick={() => setDrawer(drawer === "move" ? "none" : "move")}>
+            Continue on another machine
+          </button>
+        )}
+      </div>
+
+      {receipts.length > 0 && (
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }} aria-label="Thread receipts">
+          {receipts.map(receipt => (
+            <span key={receipt.id} style={pillStyle} title={receipt.summary}>
+              <strong>[host receipt]</strong>
+              <span>{receipt.kind}</span>
+              {receipt.milestone && <span>{receipt.milestone}</span>}
+              {receipt.resumedMode && <span className="quiet">{receipt.resumedMode}</span>}
+              <span className="quiet">{receipt.summary}</span>
+            </span>
+          ))}
+        </div>
+      )}
+
+      {drawer === "switch" && isOwner && session.threadId && (
+        <form onSubmit={handleSwitch} style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, paddingTop: 8, borderTop: "1px solid var(--rule)" }}>
+          <select aria-label="Switch agent" value={activeProvider} onChange={e => { setSwitchProvider(e.target.value); setSwitchAccountId(""); setSwitchInstanceId(""); }} style={compactFieldStyle}>
+            {availableProviders.map(p => <option key={p} value={p}>{names[p] ?? p}</option>)}
+          </select>
+          {(eligibleInstances.length > 0 || eligibleAccounts.length > 0) && (
+            eligibleInstances.length > 0 ? (
+              <select aria-label="Switch subscription account" value={selectedInstance?.id ?? ""} onChange={e => { const inst = eligibleInstances.find(x => x.id === e.target.value); setSwitchInstanceId(inst?.id ?? ""); setSwitchAccountId(inst?.accountId ?? ""); }} style={compactFieldStyle}>
+                {eligibleInstances.map(inst => <option key={inst.id} value={inst.id}>{inst.label}</option>)}
+              </select>
+            ) : (
+              <select aria-label="Switch subscription account" value={selectedAccount?.id ?? ""} onChange={e => { setSwitchAccountId(e.target.value); setSwitchInstanceId(""); }} style={compactFieldStyle}>
+                {eligibleAccounts.map(acc => <option key={acc.id} value={acc.id}>{acc.label}</option>)}
+              </select>
+            )
+          )}
+          <input aria-label="Switch model" value={switchModel} onChange={e => setSwitchModel(e.target.value)} placeholder="Model (optional)" style={compactFieldStyle} />
+          <select aria-label="Switch effort" value={switchEffort} onChange={e => setSwitchEffort((e.target.value || "") as EffortLevel | "")} style={compactFieldStyle}>
+            <option value="">Default effort</option>
+            <option value="low">low</option>
+            <option value="medium">medium</option>
+            <option value="high">high</option>
+            <option value="xhigh">xhigh</option>
+          </select>
+          <button type="submit" style={compactBtnStyle} disabled={switchBusy}>{switchBusy ? "Switching…" : "Apply switch"}</button>
+          {switchStatus && <span className="quiet" role="status">{switchStatus}</span>}
+        </form>
+      )}
+
+      {drawer === "move" && isOwner && (
+        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, paddingTop: 8, borderTop: "1px solid var(--rule)" }}>
+          <select aria-label="Target execution location" value={moveLocation} onChange={e => { setMoveLocation(e.target.value as ExecutionLocation); setMoveConfirmArmed(false); }} style={compactFieldStyle}>
+            <option value="cloud">Cloud</option>
+            <option value="laptop" disabled={!canMoveToLaptop}>Laptop</option>
+            <option value="sprite" disabled={!me?.soloSprites?.enabled}>Sprite sandbox</option>
+          </select>
+          {otherMachines.length > 0 && (
+            <select aria-label="Target machine" value={moveMachineId} onChange={e => { setMoveMachineId(e.target.value); setMoveConfirmArmed(false); }} style={compactFieldStyle}>
+              <option value="">Current paired host</option>
+              {otherMachines.map(machine => <option key={machine.id} value={machine.id}>{machine.label}</option>)}
+            </select>
+          )}
+          <input aria-label="Move continuation prompt" value={movePrompt} onChange={e => setMovePrompt(e.target.value)} placeholder="Continuation note (optional)" style={{ ...compactFieldStyle, flex: "1 1 180px" }} />
+          {!moveConfirmArmed ? (
+            <button type="button" style={compactBtnStyle} disabled={moveBusy} onClick={() => setMoveConfirmArmed(true)}>Prepare move</button>
+          ) : (
+            <>
+              <button type="button" style={{ ...compactBtnStyle, background: "var(--green)", color: "#fff", borderColor: "var(--green)" }} disabled={moveBusy} onClick={() => void handleMove()}>
+                {moveBusy ? "Moving…" : "Confirm move"}
+              </button>
+              <button type="button" style={compactBtnStyle} disabled={moveBusy} onClick={() => setMoveConfirmArmed(false)}>Cancel</button>
+            </>
+          )}
+          {moveError && <span className="error" role="alert">{moveError}</span>}
+          {moveReceipt && (
+            <span className="quiet" role="status">
+              Milestones: {moveReceipt.receipt.milestones.map(m => m.milestone).join(" · ")}
+              {moveReceipt.receipt.targetSessionId && (
+                <> · <a href={moveReceipt.targetMachineId
+                  ? `#/machines/${encodeURIComponent(moveReceipt.targetMachineId)}/sessions/${moveReceipt.receipt.targetSessionId}/chat`
+                  : `#${machinePrefix}/sessions/${moveReceipt.receipt.targetSessionId}/chat`}>
+                  {moveReceipt.targetLabel ? `Open on ${moveReceipt.targetLabel}` : "Open target session"}
+                </a></>
+              )}
+            </span>
+          )}
+        </div>
+      )}
+
+      {drawer === "followups" && followUpSupported && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8, paddingTop: 8, borderTop: "1px solid var(--rule)" }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <strong style={{ fontSize: 12 }}>Follow-Up Queue</strong>
+            {followUpQueue?.paused && (
+              <span style={{ ...pillStyle, background: "#f7e8ce", color: "#724314" }}>
+                Paused · {followUpQueue.pauseReason ?? "owner-halt"}
+              </span>
+            )}
+          </div>
+          {canEditFollowUps && (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+              <input
+                aria-label="Follow-up prompt"
+                value={followUpText}
+                onChange={e => setFollowUpText(e.target.value)}
+                placeholder="Add follow-up (Queue waits for turn; Steer injects in-turn)…"
+                style={{ ...compactFieldStyle, flex: "1 1 260px" }}
+              />
+              <button type="button" style={compactBtnStyle} disabled={followUpBusy || !followUpText.trim()} onClick={() => void addFollowUp("queue")}>Queue</button>
+              <button type="button" style={{ ...compactBtnStyle, background: "var(--green)", color: "#fff", borderColor: "var(--green)" }} disabled={followUpBusy || !followUpText.trim()} onClick={() => void addFollowUp("steer")}>Steer</button>
+            </div>
+          )}
+          {followUpError && <p className="error" role="alert">{followUpError}</p>}
+          {queuedItems.length === 0 ? <p className="quiet" style={{ margin: 0, fontSize: 12 }}>No follow-ups queued.</p> : queuedItems.map((item, index) => (
+            <div key={item.id} style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, padding: "6px 8px", borderRadius: 8, background: "#eef1e9" }}>
+              <span style={pillStyle}>{item.mode === "steer" ? "Steer" : "Queue"}</span>
+              {editingItem?.id === item.id ? (
+                <>
+                  <input value={editingItem.text} onChange={e => setEditingItem({ ...editingItem, text: e.target.value })} style={{ ...compactFieldStyle, flex: "1 1 220px" }} />
+                  <button type="button" style={compactBtnStyle} disabled={followUpBusy || !editingItem.text.trim()} onClick={() => void patchItem(item, { text: editingItem.text.trim() })}>Save</button>
+                  <button type="button" style={compactBtnStyle} onClick={() => setEditingItem(null)}>Cancel</button>
+                </>
+              ) : (
+                <>
+                  <span style={{ flex: "1 1 200px", fontSize: 13 }}>{item.text}</span>
+                  {canEditFollowUps && (
+                    <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                      {index > 0 && <button type="button" style={compactBtnStyle} disabled={followUpBusy} onClick={() => void patchItem(item, { position: index - 1 })}>Up</button>}
+                      {index < queuedItems.length - 1 && <button type="button" style={compactBtnStyle} disabled={followUpBusy} onClick={() => void patchItem(item, { position: index + 1 })}>Down</button>}
+                      {item.mode === "queue" && <button type="button" style={compactBtnStyle} disabled={followUpBusy} onClick={() => void patchItem(item, { mode: "steer" })}>Promote to Steer</button>}
+                      <button type="button" style={compactBtnStyle} disabled={followUpBusy} onClick={() => setEditingItem({ id: item.id, text: item.text, revision: item.revision })}>Edit</button>
+                      <button type="button" style={compactBtnStyle} disabled={followUpBusy} onClick={() => void removeItem(item.id)}>Delete</button>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
 }
 
 export function Conversation({ id }: { id: string }) {
@@ -121,6 +626,7 @@ export function Conversation({ id }: { id: string }) {
     };
   }, [api, id]);
   return <div className="conversation">
+    <ThreadControlsStrip sessionId={id} />
     <p className="quiet">{source === "recording" ? "Recorded messages and signals. Open Terminal for complete output." : "Provider conversation"}</p>
     {pendingRequests.length > 0 && <div className="conversation-pending" role="region" aria-label="Open requests">
       {pendingRequests.map(req => <section className="prompt-decision" key={req.promptId}>

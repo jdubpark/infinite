@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { lstatSync, readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import type {
+  QuotaPoolConfig,
   QuotaProbeSourceConfig,
   QuotaSnapshot,
   QuotaSnapshotStatus,
@@ -34,10 +35,29 @@ export interface QuotaProbeServiceOptions {
   execCommand?: QuotaExecCommand;
   fetchFn?: typeof fetch;
   now?: () => number;
+  estimateWindows?: (pool: QuotaPoolConfig, accountIds: readonly string[], nowMs: number) => QuotaWindow[];
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function firstRecord(...candidates: unknown[]): Record<string, unknown> | undefined {
+  for (const item of candidates) {
+    if (isRecord(item)) return item;
+  }
+  return undefined;
+}
+
+function readDurationMins(entry: Record<string, unknown>): number | undefined {
+  const mins = finiteNumber(
+    entry.windowDurationMins ?? entry.window_duration_mins ?? entry.windowMinutes ?? entry.window_minutes,
+  );
+  if (mins !== undefined) return mins;
+  const secs = finiteNumber(
+    entry.limitWindowSeconds ?? entry.limit_window_seconds ?? entry.windowSeconds ?? entry.window_seconds,
+  );
+  return secs !== undefined ? secs / 60 : undefined;
 }
 
 function clampPercent(value: number): number {
@@ -157,11 +177,7 @@ function normalizeWindowEntry(
   const usedPercent = clampPercent(rawUsedPercent);
   const remainingPercent = clampPercent(100 - usedPercent);
 
-  const durationMins = finiteNumber(entry.windowDurationMins ?? entry.window_duration_mins)
-    ?? (() => {
-      const secs = finiteNumber(entry.limitWindowSeconds ?? entry.limit_window_seconds);
-      return secs !== undefined ? secs / 60 : undefined;
-    })();
+  const durationMins = readDurationMins(entry);
 
   const rawId = entry.id ?? entry.rateLimitType ?? entry.rate_limit_type ?? entry.model ?? entry.bucket ?? entry.name;
   const id = typeof rawId === "string" && rawId.trim() ? rawId.trim() : defaults.id;
@@ -195,29 +211,33 @@ function normalizeWindowEntry(
 function collectCodexBucketWindows(bucket: Record<string, unknown>, bucketKey: string | undefined, nowMs: number): QuotaWindow[] {
   const windows: QuotaWindow[] = [];
   const prefix = bucketKey && bucketKey !== "codex" ? `${bucketKey}:` : "";
-  const labelPrefix = typeof bucket.limitName === "string" && bucket.limitName.trim() && bucketKey !== "codex"
-    ? `${bucket.limitName.trim()} `
+  const rawLimitName = bucket.limitName ?? bucket.limit_name;
+  const labelPrefix = typeof rawLimitName === "string" && rawLimitName.trim() && bucketKey !== "codex"
+    ? `${rawLimitName.trim()} `
     : "";
 
   if (isRecord(bucket.primary)) {
-    const win = normalizeWindowEntry(bucket.primary, {
-      id: `${prefix}session`,
-      kind: "session",
-      label: `${labelPrefix}5h session`,
-      nowMs,
-    });
+    const primaryMins = readDurationMins(bucket.primary);
+    const primaryKind: QuotaWindowKind = primaryMins !== undefined && primaryMins >= 40_000
+      ? "monthly"
+      : primaryMins !== undefined && primaryMins >= 7 * 24 * 60
+        ? "weekly"
+        : "session";
+    const primaryLabel = primaryMins !== undefined && primaryMins !== 300
+      ? primaryKind === "monthly"
+        ? `${labelPrefix}Monthly`
+        : primaryKind === "weekly"
+          ? `${labelPrefix}7d weekly`
+          : `${labelPrefix}${Math.max(1, Math.round(primaryMins / 60))}h session`
+      : `${labelPrefix}5h session`;
+    const win = normalizeWindowEntry(bucket.primary, { id: `${prefix}${primaryKind}`, kind: primaryKind, label: primaryLabel, nowMs });
     if (win) windows.push(win);
   }
   if (isRecord(bucket.secondary)) {
-    const durationMins = finiteNumber(bucket.secondary.windowDurationMins ?? bucket.secondary.window_duration_mins);
+    const durationMins = readDurationMins(bucket.secondary);
     const kind = durationMins !== undefined && durationMins >= 40_000 ? "monthly" : "weekly";
     const defaultLabel = kind === "monthly" ? `${labelPrefix}Monthly` : `${labelPrefix}7d weekly`;
-    const win = normalizeWindowEntry(bucket.secondary, {
-      id: `${prefix}${kind}`,
-      kind,
-      label: defaultLabel,
-      nowMs,
-    });
+    const win = normalizeWindowEntry(bucket.secondary, { id: `${prefix}${kind}`, kind, label: defaultLabel, nowMs });
     if (win) windows.push(win);
   }
   return windows;
@@ -225,42 +245,37 @@ function collectCodexBucketWindows(bucket: Record<string, unknown>, bucketKey: s
 
 export function parseCodexRateLimitSnapshot(payload: unknown, nowMs = Date.now()): QuotaWindow[] {
   if (!isRecord(payload)) return [];
-  const unwrapped = isRecord(payload.result)
-    ? payload.result
-    : isRecord(payload.params)
-      ? payload.params
-      : payload;
-  const root = isRecord(unwrapped.rateLimits)
-    ? unwrapped.rateLimits
-    : isRecord(unwrapped.rate_limits)
-      ? unwrapped.rate_limits
-      : unwrapped;
+  const unwrapped = firstRecord(payload.result, payload.params, payload.payload) ?? payload;
+  const unwrappedInfo = isRecord(unwrapped.info) ? unwrapped.info : undefined;
+  const root = firstRecord(unwrapped.rateLimits, unwrapped.rate_limits, unwrappedInfo?.rateLimits, unwrappedInfo?.rate_limits) ?? unwrapped;
 
   const windows: QuotaWindow[] = [];
   if (Array.isArray(root.windows)) {
     for (let idx = 0; idx < root.windows.length; idx++) {
-      const win = normalizeWindowEntry(root.windows[idx], {
-        id: `window-${idx + 1}`,
-        label: `Window ${idx + 1}`,
-        nowMs,
-      });
+      const win = normalizeWindowEntry(root.windows[idx], { id: `window-${idx + 1}`, label: `Window ${idx + 1}`, nowMs });
       if (win) windows.push(win);
     }
     if (windows.length > 0) return windows;
   }
 
-  const byLimitId = root.rateLimitsByLimitId ?? root.rate_limits_by_limit_id ?? unwrapped.rateLimitsByLimitId ?? unwrapped.rate_limits_by_limit_id;
-  if (isRecord(byLimitId)) {
+  const byLimitId = firstRecord(
+    root.rateLimitsByLimitId,
+    root.rate_limits_by_limit_id,
+    unwrapped.rateLimitsByLimitId,
+    unwrapped.rate_limits_by_limit_id,
+    unwrappedInfo?.rateLimitsByLimitId,
+    unwrappedInfo?.rate_limits_by_limit_id,
+  );
+  if (byLimitId) {
     const entries = Object.entries(byLimitId).sort(([a], [b]) => (a === "codex" ? -1 : b === "codex" ? 1 : a.localeCompare(b)));
     for (const [limitId, bucket] of entries) {
-      if (isRecord(bucket)) {
-        windows.push(...collectCodexBucketWindows(bucket, limitId, nowMs));
-      }
+      if (isRecord(bucket)) windows.push(...collectCodexBucketWindows(bucket, limitId, nowMs));
     }
     if (windows.length > 0) return windows;
   }
 
-  return collectCodexBucketWindows(root, typeof root.limitId === "string" ? root.limitId : undefined, nowMs);
+  const rawLimitId = root.limitId ?? root.limit_id;
+  return collectCodexBucketWindows(root, typeof rawLimitId === "string" ? rawLimitId : undefined, nowMs);
 }
 
 function claudeLabelForType(rateLimitType: string): { id: string; kind: QuotaWindowKind; label: string } {
@@ -295,13 +310,15 @@ function detectPercentScale(records: readonly unknown[]): boolean {
 
 export function parseClaudeRateLimitEvent(payload: unknown, nowMs = Date.now()): QuotaWindow[] {
   if (!isRecord(payload)) return [];
-  const info = isRecord(payload.rate_limit_info)
-    ? payload.rate_limit_info
-    : isRecord(payload.rateLimitInfo)
-      ? payload.rateLimitInfo
-      : isRecord(payload.usage)
-        ? payload.usage
-        : payload;
+  const outer = firstRecord(
+    payload.rate_limit_info,
+    payload.rateLimitInfo,
+    payload.rateLimits,
+    payload.rate_limits,
+    payload.data,
+    payload.usage,
+  ) ?? payload;
+  const info = firstRecord(outer.rateLimits, outer.rate_limits) ?? outer;
 
   const namedKeys: Array<[string, { id: string; kind: QuotaWindowKind; label: string }]> = [
     ["five_hour", { id: "five_hour", kind: "session", label: "5h session" }],
@@ -311,7 +328,9 @@ export function parseClaudeRateLimitEvent(payload: unknown, nowMs = Date.now()):
     ["sevenDay", { id: "seven_day", kind: "weekly", label: "7d weekly" }],
     ["weekly", { id: "seven_day", kind: "weekly", label: "7d weekly" }],
     ["seven_day_opus", { id: "seven_day_opus", kind: "weekly", label: "7d Opus" }],
+    ["sevenDayOpus", { id: "seven_day_opus", kind: "weekly", label: "7d Opus" }],
     ["seven_day_sonnet", { id: "seven_day_sonnet", kind: "weekly", label: "7d Sonnet" }],
+    ["sevenDaySonnet", { id: "seven_day_sonnet", kind: "weekly", label: "7d Sonnet" }],
     ["monthly", { id: "monthly", kind: "monthly", label: "Monthly" }],
     ["month", { id: "monthly", kind: "monthly", label: "Monthly" }],
     ["extra_usage", { id: "extra_usage", kind: "monthly", label: "Monthly extra usage" }],
@@ -350,7 +369,15 @@ export function parseClaudeRateLimitEvent(payload: unknown, nowMs = Date.now()):
   const rawRateLimitType = info.rateLimitType ?? info.rate_limit_type;
   if (
     windows.length === 0
-    && (typeof rawRateLimitType === "string" || info.utilization !== undefined || info.usedPercent !== undefined || info.used_percent !== undefined || info.status === "rejected")
+    && (
+      typeof rawRateLimitType === "string"
+      || info.utilization !== undefined
+      || info.usedPercent !== undefined
+      || info.used_percent !== undefined
+      || info.remainingPercent !== undefined
+      || info.remaining_percent !== undefined
+      || info.status === "rejected"
+    )
   ) {
     const defaults = claudeLabelForType(typeof rawRateLimitType === "string" ? rawRateLimitType : "five_hour");
     const win = normalizeWindowEntry(info, {
@@ -373,11 +400,7 @@ function collectArrayWindows(items: readonly unknown[], nowMs: number): QuotaWin
       : isRecord(item) && typeof item.name === "string"
         ? item.name
         : `window-${idx + 1}`;
-    const win = normalizeWindowEntry(item, {
-      id: fallbackId,
-      label: fallbackId,
-      nowMs,
-    });
+    const win = normalizeWindowEntry(item, { id: fallbackId, label: fallbackId, nowMs });
     if (win) windows.push(win);
   }
   return windows;
@@ -462,21 +485,11 @@ export function parseOpenCodeSubscriptionJson(payload: unknown, nowMs = Date.now
     return collectArrayWindows(value, nowMs);
   }
   if (!isRecord(value)) return [];
-  const root = isRecord(value.subscription)
-    ? value.subscription
-    : isRecord(value.go)
-      ? value.go
-      : isRecord(value.usage)
-        ? value.usage
-        : isRecord(value.quota)
-          ? value.quota
-          : value;
+  const root = firstRecord(value.subscription, value.go, value.usage, value.quota) ?? value;
 
   for (const arrayKey of ["windows", "allowances", "limits", "quotas"] as const) {
     const candidate = root[arrayKey];
-    if (Array.isArray(candidate)) {
-      return collectArrayWindows(candidate, nowMs);
-    }
+    if (Array.isArray(candidate)) return collectArrayWindows(candidate, nowMs);
   }
   const named = collectNamedPeriodWindows(root, nowMs);
   if (named.length > 0) return named;
@@ -623,6 +636,7 @@ export class QuotaProbeService {
   private readonly execCommand: QuotaExecCommand;
   private readonly fetchFn: typeof fetch;
   private readonly now: () => number;
+  private readonly estimateWindows?: QuotaProbeServiceOptions["estimateWindows"];
   private readonly inFlight = new Map<string, Promise<QuotaSnapshot>>();
   private readonly lastAttemptByPool = new Map<string, { at: number; bindingVersion: number }>();
 
@@ -638,9 +652,71 @@ export class QuotaProbeService {
     this.execCommand = options.execCommand ?? defaultExecCommand;
     this.fetchFn = options.fetchFn ?? fetch;
     this.now = options.now ?? (() => Date.now());
+    this.estimateWindows = options.estimateWindows;
     this.registry.onPoolBindingRotated((quotaPoolId, newPoolBindingVersion) => {
       this.store.invalidatePool(quotaPoolId, newPoolBindingVersion);
     });
+  }
+
+  private isLiveSnapshot(snapshot: QuotaSnapshot | undefined): snapshot is QuotaSnapshot {
+    return Boolean(
+      snapshot
+      && (snapshot.source === "provider" || snapshot.source === "observed")
+      && (snapshot.status === "available" || snapshot.status === "limited")
+    );
+  }
+
+  private buildSnapshot(
+    pool: ResolvedQuotaPool,
+    fields: Pick<QuotaSnapshot, "status" | "source" | "windows" | "fetchedAt" | "bindingVersion" | "lastError">,
+  ): QuotaSnapshot {
+    return {
+      quotaPoolId: pool.id,
+      provider: pool.provider,
+      label: pool.label,
+      accountIds: [...pool.accountIds],
+      status: fields.status,
+      source: fields.source,
+      windows: fields.windows.map(win => ({ ...win })),
+      fetchedAt: fields.fetchedAt,
+      staleAfterMs: pool.staleAfterMs,
+      ...(fields.bindingVersion !== undefined ? { bindingVersion: fields.bindingVersion } : {}),
+      ...(fields.lastError !== undefined ? { lastError: fields.lastError } : {}),
+    };
+  }
+
+  private maybeEstimatePoolSnapshot(
+    pool: ResolvedQuotaPool,
+    startBindingVersion: number,
+    nowMs: number,
+    fallbackStatus: QuotaSnapshotStatus,
+  ): QuotaSnapshot {
+    const existing = this.store.get(pool.id, nowMs);
+    if (this.isLiveSnapshot(existing)) return existing;
+    const rawWindows = this.estimateWindows?.(pool, [...pool.accountIds], nowMs) ?? [];
+    if (rawWindows.length === 0) {
+      return existing ?? this.fallbackSnapshot(pool, startBindingVersion, fallbackStatus);
+    }
+    this.registry.syncBindings();
+    const endBindingVersion = this.poolBindingVersion(pool);
+    if (endBindingVersion > startBindingVersion) {
+      return this.store.get(pool.id, nowMs) ?? this.fallbackSnapshot(pool, endBindingVersion, "unknown");
+    }
+    const latest = this.store.get(pool.id, nowMs);
+    if (this.isLiveSnapshot(latest)) return latest;
+    const windows = rawWindows.map(win => {
+      const usedPercent = clampPercent(win.usedPercent);
+      return { ...win, usedPercent, remainingPercent: clampPercent(Math.max(0, 100 - usedPercent)) };
+    });
+    const estimatedSnapshot = this.buildSnapshot(pool, {
+      status: windows.some(w => w.remainingPercent <= 0) ? "limited" : "available",
+      source: "estimated",
+      windows,
+      fetchedAt: new Date(nowMs).toISOString(),
+      bindingVersion: startBindingVersion,
+    });
+    this.store.upsert(estimatedSnapshot, endBindingVersion);
+    return this.store.get(pool.id, nowMs) ?? estimatedSnapshot;
   }
 
   private safeBindingVersion(accountId: string): number {
@@ -661,18 +737,13 @@ export class QuotaProbeService {
   }
 
   private fallbackSnapshot(pool: ResolvedQuotaPool, bindingVersion: number, status: QuotaSnapshotStatus): QuotaSnapshot {
-    return {
-      quotaPoolId: pool.id,
-      provider: pool.provider,
-      label: pool.label,
-      accountIds: [...pool.accountIds],
+    return this.buildSnapshot(pool, {
       status,
       source: pool.probe ? "provider" : "observed",
       windows: [],
       fetchedAt: null,
-      staleAfterMs: pool.staleAfterMs,
       bindingVersion,
-    };
+    });
   }
 
   private buildProbeEnv(pool: ResolvedQuotaPool): Record<string, string> {
@@ -700,74 +771,53 @@ export class QuotaProbeService {
     return buildWorkerLaunchEnv({ baseEnv: process.env, providerAccountEnv: prepared.env });
   }
 
+  private async fetchProbeJson(rawUrl: string, timeoutMs: number, headers: Record<string, string> = {}): Promise<unknown> {
+    const url = assertAllowedQuotaProbeUrl(rawUrl, this.config.environment);
+    const response = await this.fetchFn(url.toString(), {
+      method: "GET",
+      headers: { Accept: "application/json", ...headers },
+      redirect: "error",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!response.ok) {
+      throw new Error(`HTTP quota probe returned status ${response.status}`);
+    }
+    return response.json();
+  }
+
   private async runProbe(pool: ResolvedQuotaPool, source: QuotaProbeSourceConfig): Promise<QuotaWindow[]> {
     const timeoutMs = source.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
     const nowMs = this.now();
 
     if (source.kind === "http-json") {
-      const url = assertAllowedQuotaProbeUrl(source.url, this.config.environment);
       const headers = source.headersFile ? readProbeHeadersFile(source.headersFile) : {};
-      const response = await this.fetchFn(url.toString(), {
-        method: "GET",
-        headers: { Accept: "application/json", ...headers },
-        redirect: "error",
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      if (!response.ok) {
-        throw new Error(`HTTP quota probe returned status ${response.status}`);
-      }
-      const body: unknown = await response.json();
+      const body = await this.fetchProbeJson(source.url, timeoutMs, headers);
       return parseHttpQuotaPayload(body, { quotaPoolId: pool.id, accountIds: pool.accountIds }, nowMs);
     }
 
     if (source.url && (source.kind === "codex-app-server" || source.kind === "claude-events")) {
-      const url = assertAllowedQuotaProbeUrl(source.url, this.config.environment);
-      const response = await this.fetchFn(url.toString(), {
-        method: "GET",
-        headers: { Accept: "application/json" },
-        redirect: "error",
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      if (!response.ok) {
-        throw new Error(`HTTP quota probe returned status ${response.status}`);
-      }
-      const body: unknown = await response.json();
+      const body = await this.fetchProbeJson(source.url, timeoutMs);
       return source.kind === "codex-app-server"
         ? parseCodexRateLimitSnapshot(body, nowMs)
         : parseClaudeRateLimitEvent(body, nowMs);
     }
 
     const env = this.buildProbeEnv(pool);
-    let command: string;
-    let args: string[];
-    if (source.kind === "agy-cli") {
-      command = source.command ?? this.config.agents?.antigravity?.command ?? "agy";
-      args = source.args ? [...source.args] : ["usage", "--json"];
-    } else if (source.kind === "opencode-cli") {
-      command = source.command ?? this.config.agents?.opencode?.command ?? "opencode";
-      args = source.args ? [...source.args] : ["usage", "--json"];
-    } else if (source.kind === "codex-app-server") {
-      command = source.command ?? this.config.agents?.codex?.appServerCommand ?? this.config.agents?.codex?.command ?? "codex";
-      args = source.args ? [...source.args] : ["app-server", "rate-limits", "--json"];
-    } else {
-      command = source.command ?? this.config.agents?.claude?.command ?? "claude";
-      args = source.args ? [...source.args] : ["usage", "--json"];
-    }
-
+    const cliSpec: Record<"agy-cli" | "opencode-cli" | "codex-app-server" | "claude-events", { command: string; args: string[] }> = {
+      "agy-cli": { command: source.command ?? this.config.agents?.antigravity?.command ?? "agy", args: source.args ? [...source.args] : ["usage", "--json"] },
+      "opencode-cli": { command: source.command ?? this.config.agents?.opencode?.command ?? "opencode", args: source.args ? [...source.args] : ["usage", "--json"] },
+      "codex-app-server": { command: source.command ?? this.config.agents?.codex?.appServerCommand ?? this.config.agents?.codex?.command ?? "codex", args: source.args ? [...source.args] : ["app-server", "rate-limits", "--json"] },
+      "claude-events": { command: source.command ?? this.config.agents?.claude?.command ?? "claude", args: source.args ? [...source.args] : ["usage", "--json"] },
+    };
+    const { command, args } = cliSpec[source.kind];
     const result = await this.execCommand({ command, args, env, timeoutMs });
     if (result.exitCode !== 0) {
       throw new Error(result.stderr?.trim() || `Quota probe "${command}" exited with code ${result.exitCode}`);
     }
-    if (source.kind === "agy-cli") {
-      return parseAntigravityUsageJson(result.stdout, nowMs);
-    }
+    if (source.kind === "agy-cli") return parseAntigravityUsageJson(result.stdout, nowMs);
     const parsedJson: unknown = JSON.parse(result.stdout.trim());
-    if (source.kind === "opencode-cli") {
-      return parseOpenCodeSubscriptionJson(parsedJson, nowMs);
-    }
-    if (source.kind === "codex-app-server") {
-      return parseCodexRateLimitSnapshot(parsedJson, nowMs);
-    }
+    if (source.kind === "opencode-cli") return parseOpenCodeSubscriptionJson(parsedJson, nowMs);
+    if (source.kind === "codex-app-server") return parseCodexRateLimitSnapshot(parsedJson, nowMs);
     return parseClaudeRateLimitEvent(parsedJson, nowMs);
   }
 
@@ -791,7 +841,7 @@ export class QuotaProbeService {
     }
     const probe = pool.probe;
     if (!probe) {
-      return this.store.get(quotaPoolId, nowMs) ?? this.fallbackSnapshot(pool, startBindingVersion, "unsupported");
+      return this.maybeEstimatePoolSnapshot(pool, startBindingVersion, nowMs, "unsupported");
     }
 
     if (
@@ -799,18 +849,14 @@ export class QuotaProbeService {
       && !probe.url
       && !probe.command
     ) {
-      return this.store.get(quotaPoolId, nowMs) ?? this.fallbackSnapshot(pool, startBindingVersion, "unknown");
+      return this.maybeEstimatePoolSnapshot(pool, startBindingVersion, nowMs, "unknown");
     }
 
     const lastAttempt = this.lastAttemptByPool.get(quotaPoolId);
     if (lastAttempt && lastAttempt.bindingVersion === startBindingVersion) {
       const elapsed = nowMs - lastAttempt.at;
-      const cooldownMs = probe.cooldownMs ?? this.defaultCooldownMs;
-      if (options.force) {
-        if (elapsed < this.minForceCooldownMs) {
-          return this.store.get(quotaPoolId, nowMs) ?? this.fallbackSnapshot(pool, startBindingVersion, "unknown");
-        }
-      } else if (elapsed < cooldownMs) {
+      const limitMs = options.force ? this.minForceCooldownMs : (probe.cooldownMs ?? this.defaultCooldownMs);
+      if (elapsed < limitMs) {
         return this.store.get(quotaPoolId, nowMs) ?? this.fallbackSnapshot(pool, startBindingVersion, "unknown");
       }
     }
@@ -822,56 +868,40 @@ export class QuotaProbeService {
     this.lastAttemptByPool.set(quotaPoolId, { at: nowMs, bindingVersion: startBindingVersion });
 
     const promise = (async (): Promise<QuotaSnapshot> => {
+      let windows: QuotaWindow[] | undefined;
+      let failure: unknown;
       try {
-        const windows = await this.runProbe(pool, probe);
-        this.registry.syncBindings();
-        const endNow = this.now();
-        const endBindingVersion = this.poolBindingVersion(pool);
-        const rotatedMidFlight = endBindingVersion > startBindingVersion
-          || pool.accountIds.some(id => this.safeBindingVersion(id) !== startAccountVersions.get(id));
-        if (rotatedMidFlight) {
-          return this.store.get(quotaPoolId, endNow) ?? this.fallbackSnapshot(pool, endBindingVersion, "unknown");
-        }
-        const nextSnapshot: QuotaSnapshot = {
-          quotaPoolId: pool.id,
-          provider: pool.provider,
-          label: pool.label,
-          accountIds: [...pool.accountIds],
-          status: statusFromWindows(windows),
-          source: "provider",
-          windows: windows.map(win => ({ ...win })),
-          fetchedAt: new Date(endNow).toISOString(),
-          staleAfterMs: pool.staleAfterMs,
-          bindingVersion: startBindingVersion,
-        };
-        this.store.upsert(nextSnapshot, endBindingVersion);
-        return this.store.get(quotaPoolId, endNow) ?? nextSnapshot;
+        windows = await this.runProbe(pool, probe);
       } catch (error) {
-        this.registry.syncBindings();
-        const endNow = this.now();
-        const endBindingVersion = this.poolBindingVersion(pool);
-        const rotatedMidFlight = endBindingVersion > startBindingVersion
-          || pool.accountIds.some(id => this.safeBindingVersion(id) !== startAccountVersions.get(id));
-        if (rotatedMidFlight) {
-          return this.store.get(quotaPoolId, endNow) ?? this.fallbackSnapshot(pool, endBindingVersion, "unknown");
-        }
-        const previous = this.store.get(quotaPoolId, endNow);
-        const failedSnapshot: QuotaSnapshot = {
-          quotaPoolId: pool.id,
-          provider: pool.provider,
-          label: pool.label,
-          accountIds: [...pool.accountIds],
-          status: "stale",
-          source: previous?.source ?? "provider",
-          windows: previous ? previous.windows.map(win => ({ ...win })) : [],
-          fetchedAt: previous?.fetchedAt ?? null,
-          staleAfterMs: pool.staleAfterMs,
-          bindingVersion: startBindingVersion,
-          lastError: error instanceof Error ? error.message : String(error),
-        };
-        this.store.upsert(failedSnapshot, endBindingVersion);
-        return this.store.get(quotaPoolId, endNow) ?? failedSnapshot;
+        failure = error;
       }
+      this.registry.syncBindings();
+      const endNow = this.now();
+      const endBindingVersion = this.poolBindingVersion(pool);
+      const rotatedMidFlight = endBindingVersion > startBindingVersion
+        || pool.accountIds.some(id => this.safeBindingVersion(id) !== startAccountVersions.get(id));
+      if (rotatedMidFlight) {
+        return this.store.get(quotaPoolId, endNow) ?? this.fallbackSnapshot(pool, endBindingVersion, "unknown");
+      }
+      const previous = windows ? undefined : this.store.get(quotaPoolId, endNow);
+      const snapshot = windows
+        ? this.buildSnapshot(pool, {
+            status: statusFromWindows(windows),
+            source: "provider",
+            windows,
+            fetchedAt: new Date(endNow).toISOString(),
+            bindingVersion: startBindingVersion,
+          })
+        : this.buildSnapshot(pool, {
+            status: "stale",
+            source: previous?.source ?? "provider",
+            windows: previous?.windows ?? [],
+            fetchedAt: previous?.fetchedAt ?? null,
+            bindingVersion: startBindingVersion,
+            lastError: failure instanceof Error ? failure.message : String(failure),
+          });
+      this.store.upsert(snapshot, endBindingVersion);
+      return this.store.get(quotaPoolId, endNow) ?? snapshot;
     })();
 
     this.inFlight.set(quotaPoolId, promise);
@@ -899,28 +929,34 @@ export class QuotaProbeService {
     const pool = this.registry.resolvePool(input.quotaPoolId);
     if (!pool) return false;
     if (input.windows.length === 0) return false;
+    this.registry.syncBindings();
     const currentBindingVersion = this.poolBindingVersion(pool);
     if (input.bindingVersion !== undefined && input.bindingVersion < currentBindingVersion) {
       return false;
     }
     const at = input.nowMs ?? this.now();
+    const effectiveBindingVersion = input.bindingVersion ?? currentBindingVersion;
+    const existing = this.store.get(pool.id, at);
+    if (
+      this.isLiveSnapshot(existing)
+      && (existing.bindingVersion ?? 1) === effectiveBindingVersion
+      && existing.fetchedAt !== null
+      && Date.parse(existing.fetchedAt) > at
+    ) {
+      return false;
+    }
     const windows = input.windows.map(win => ({
       ...win,
       usedPercent: clampPercent(win.usedPercent),
       remainingPercent: clampPercent(100 - clampPercent(win.usedPercent)),
     }));
-    const snapshot: QuotaSnapshot = {
-      quotaPoolId: pool.id,
-      provider: pool.provider,
-      label: pool.label,
-      accountIds: [...pool.accountIds],
+    const snapshot = this.buildSnapshot(pool, {
       status: statusFromWindows(windows),
       source: input.source,
       windows,
       fetchedAt: new Date(at).toISOString(),
-      staleAfterMs: pool.staleAfterMs,
-      bindingVersion: input.bindingVersion ?? currentBindingVersion,
-    };
+      bindingVersion: effectiveBindingVersion,
+    });
     return this.store.upsert(snapshot, currentBindingVersion);
   }
 

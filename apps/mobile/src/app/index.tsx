@@ -5,6 +5,7 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { connectionKey, type Connection } from "../api/client";
 import { Pair } from "../features/pair/Pair";
 import { loadConnections } from "../store/connection";
+import { applyMachineMetadata, loadMachineMetadata, selectStartupMachine } from "../store/machines";
 import { theme } from "../theme";
 
 export default function Home() {
@@ -16,16 +17,20 @@ export default function Home() {
   const [error, setError] = useState("");
   const connection = profiles.find(profile => connectionKey(profile) === active) ?? null;
   async function reload(preferred?: string) {
-    const saved = await loadConnections();
-    setProfiles(saved.profiles);
-    setActive(saved.profiles.some(profile => connectionKey(profile) === preferred) ? preferred! : saved.active);
+    const [saved, metadata] = await Promise.all([loadConnections(), loadMachineMetadata()]);
+    const enriched = applyMachineMetadata(saved.profiles, metadata);
+    setProfiles(enriched);
+    const chosen = selectStartupMachine(enriched, preferred);
+    setActive(chosen ? connectionKey(chosen) : saved.active);
   }
   useEffect(() => {
     let live = true;
-    loadConnections().then(saved => {
+    Promise.all([loadConnections(), loadMachineMetadata()]).then(([saved, metadata]) => {
       if (!live) return;
-      setProfiles(saved.profiles);
-      setActive(saved.profiles.some(profile => connectionKey(profile) === machine) ? machine! : saved.active);
+      const enriched = applyMachineMetadata(saved.profiles, metadata);
+      setProfiles(enriched);
+      const chosen = selectStartupMachine(enriched, machine);
+      setActive(chosen ? connectionKey(chosen) : saved.active);
     }).catch(() => { if (live) setError("Saved machines could not be opened. Pair this device again."); })
       .finally(() => { if (live) setLoaded(true); });
     return () => { live = false; };

@@ -60,7 +60,8 @@ import { Blackboard } from "./evidence/blackboard.js";
 import { ENTRY_KINDS } from "./evidence/entry-types.js";
 import { ProviderAccountError, assertAccountAuthorizedForProject } from "./provider-accounts.js";
 import { createWaveP0Runtime, registerWaveP0SessionRoutes, registerWaveP0UsageAndAccountRoutes } from "./server-wave-p0.js";
-import { ACCOUNT_ID_REGEX } from "./wave-p0-types.js";
+import { ANSWER_REFUSALS, answerSchema, createSchema, createWaveP1Runtime, inputSchema, registerWaveP1Routes } from "./server-wave-p1.js";
+import type { SpritesApiClient } from "./solo-sprites/solo-sprite-types.js";
 import { registerInterruptedTaskMetricsRoute, registerRepairMetricsRoute } from "./repair-metrics-routes.js";
 import { TeamService, TeamError } from "./teams.js";
 import { readDecisionQueue } from "./decision-queue-read.js";
@@ -159,63 +160,7 @@ function alive(pid: unknown) {
   if (!Number.isInteger(pid) || (pid as number) <= 1) return false;
   try { process.kill(pid as number, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
 }
-const createSchema = z
-  .object({
-    requestId: id,
-    backend: z.enum(["infinite", "cmux"]).optional(),
-    provider: z.enum(["claude", "codex", "grok", "opencode", "antigravity", "demo"]),
-    accountId: z.string().regex(ACCOUNT_ID_REGEX).optional(),
-    providerInstanceId: z.string().regex(ACCOUNT_ID_REGEX).optional(),
-    projectId: z.string().max(80),
-    title: z.string().trim().min(1).max(100),
-    generatedTitle: z.literal(true).optional(),
-    prompt: z.string().max(24000).default(""),
-    nativeArgs: z.array(z.string().max(8192).refine((s) => !s.includes("\0")))
-      .max(256).refine((args) => args.join("").length <= 32000).optional(),
-    localUi: z.boolean().optional(),
-    cwd: z.string().max(4096).optional(),
-    workspace: z.object({
-      cwd: z.string().min(1).max(4096).refine(value => value.startsWith("/") && !value.includes("\0")),
-      roots: z.array(z.string().min(1).max(4096).refine(value => value.startsWith("/") && !value.includes("\0"))).min(1).max(16),
-      token: z.string().regex(/^[a-f0-9]{64}$/),
-    }).strict().optional(),
-  })
-  .strict();
-const ANSWER_REFUSALS = new Set([
-  "prompt-changed",
-  "unsupported",
-  "invalid-option",
-  "text-not-accepted",
-]);
-const answerSchema = z
-  .object({
-    requestId: id,
-    promptId: z.number().int().min(1),
-    option: z.number().int().min(0).max(50).optional(),
-    text: z
-      .string()
-      .min(1)
-      .max(32000)
-      .regex(/^[^\x00-\x08\x0b-\x1f\x7f]*$/)
-      .optional(),
-  })
-  .strict()
-  .refine((b) => b.option !== undefined || b.text !== undefined, {
-    message: "option or text is required",
-  });
-const inputSchema = z
-  .object({
-    requestId: id,
-    text: z
-      .string()
-      .min(1)
-      .max(32000)
-      .regex(/^[^\x00-\x08\x0b-\x1f\x7f]*$/),
-    submit: z.boolean().default(true),
-    force: z.boolean().optional(),
-  })
-  .strict();
-export function createApp(config: Config, key: Buffer, options: { configFile?: string; processCensus?: HostProcesses } = {}) {
+export function createApp(config: Config, key: Buffer, options: { configFile?: string; processCensus?: HostProcesses; spritesApi?: SpritesApiClient } = {}) {
   config.machine = machineIdentity(config, key);
   if ((config.cmux?.enabled || config.remote?.enabled) && runtimeSecurity(config.deployment).tenancy !== "single-tenant")
     throw new Error("Machine access and cmux require a single-tenant host");
@@ -315,7 +260,8 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   const usage = new UsageService(config, key, manager, evidence); const syncCosts = outcomeCostSync(evidence, config.usage?.prices, { billing: outcomeBilling }); syncCosts();
   const balances = new BalanceService(config.usage?.accounts ?? {});
   usage.useBalances(balances);
-  teams.useUsage(usage); const waveP0 = createWaveP0Runtime({ config, key, manager, teams, usage }); const refreshHeadrooms = () => router.refreshHeadrooms(config.teams?.lineup, teams.providerLimitHistory(), config.usage?.prices, waveP0.quotaPools.list()); refreshHeadrooms(); usage.onUpdated(refreshHeadrooms); teams.onLimitsChanged(refreshHeadrooms); waveP0.onQuotasUpdated(refreshHeadrooms);
+  teams.useUsage(usage); const waveP0 = createWaveP0Runtime({ config, key, manager, teams, usage, evidence }); const refreshHeadrooms = () => router.refreshHeadrooms(config.teams?.lineup, teams.providerLimitHistory(), config.usage?.prices, waveP0.quotaPools.list()); refreshHeadrooms(); usage.onUpdated(refreshHeadrooms); teams.onLimitsChanged(refreshHeadrooms); waveP0.onQuotasUpdated(refreshHeadrooms);
+  const waveP1 = createWaveP1Runtime({ config, key, manager, waveP0, startInProject, halt: () => halt, fuse: () => fuse, pushStore: () => pushStore, spritesApi: options.spritesApi });
   const goals = new GoalService(config, key, teams, linear);
   goals.usePinReader(pinReaderOf(projectSource, () => config.teams?.commandPrefix));
   lateReceipts = () => { void teams.settleReceipts().then(() => goals.syncReceipts()).catch(() => {}); };
@@ -440,19 +386,19 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   const intakeStore = config.intake ? new IntakeStore(config, key) : undefined;
   const intakeSlackClient = config.intake?.slack ? new SlackClient({ botTokenFile: config.intake.slack.botTokenFile, appTokenFile: config.intake.slack.appTokenFile, endpoint: config.intake.slack.endpoint, teamId: config.intake.slack.teamId, organizationScope: config.intake.slack.organizationScope, workspaceAllowed: intakeAudience.workspacesAllowed }) : undefined;
   const intake = config.intake && intakeStore ? new IntakeService(config, intakeStore, missions, new IntakeLinear(linear), { create: createMission, threads: intakeSlackClient, audience: intakeAudience, ...(config.intake.slack?.classify ? { router: text => readings.requestRoute(text) } : {}) }) : undefined;
-  const mcp = config.mcp && intakeStore && intake ? createMcpServer(config, new McpRequestService(config, intakeStore, intake, missions, projectGroups)) : undefined;
+  const mcp = config.mcp && intakeStore && intake ? createMcpServer(config, new McpRequestService(config, intakeStore, intake, missions, projectGroups), { readThreadHistory: waveP1.threads.readThreadHistory }) : undefined;
   const intakeSlack = intakeStore && intakeSlackClient && intake ? new IntakeSlackSurface(config, intakeStore, missions, teams, intakeSlackClient, { audience: intakeAudience, direct: input => intake.requestFromSlack(input) }) : undefined;
   const resumable = (session: { status: string; provider: string; workspace?: unknown; team?: unknown; nativeSession?: unknown; resumeNativeSession?: unknown }) =>
     session.status === "exited" && !session.workspace && !session.team && Boolean(session.nativeSession || (session.provider !== "antigravity" && session.resumeNativeSession)) && ["claude", "codex", "opencode", "antigravity"].includes(session.provider);
-  const executionLocation = (session: { executionLocation?: "cloud" | "laptop"; workspace?: unknown }): "cloud" | "laptop" =>
+  const executionLocation = (session: { executionLocation?: "cloud" | "laptop" | "sprite"; workspace?: unknown }): "cloud" | "laptop" | "sprite" =>
     session.executionLocation ?? (session.workspace ? "laptop" : "cloud");
   const usageRow = (id: string) => { const row = usage.session(id); return row.measured ? { usage: row } : {}; };
   const listSessions = async (options: { includeFullMessage?: boolean } = {}) => {
     const native = (await manager.list({ includeFullMessage: options.includeFullMessage === true || Boolean(config.jev && config.jev.sessionReadings !== false) })).filter(session => !isEvalSession(session)).map(session => {
       const handoff = handoffs.listedView(session.id);
       const managed = managedBy(session);
-      return { ...session, ...(managed ? { managedBy: managed } : {}), handoff, ...usageRow(session.id), executionLocation: executionLocation(session), backend: "infinite" as const, machineId: config.machine!.id,
-        resumable: resumable(session) && ["unavailable", "available"].includes(handoff.status) };
+      return waveP1.decorateSession({ ...session, ...(managed ? { managedBy: managed } : {}), handoff, ...usageRow(session.id), executionLocation: executionLocation(session), backend: "infinite" as const, machineId: config.machine!.id,
+        resumable: resumable(session) && ["unavailable", "available"].includes(handoff.status) });
     });
     const known = new Set(native.filter(s => s.status === "running" && s.nativeSession && s.pid)
       .map(s => `${s.provider}:${s.nativeSession!.id}:${s.pid}`));
@@ -469,8 +415,8 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     const handoff = handoffs.view(sessionId);
     const managed = managedBy(session);
     const { generatedTitle: _generatedTitle, ...publicSession } = readings.merge([session], false)[0];
-    return { ...publicSession, ...(managed ? { managedBy: managed } : {}), handoff, executionLocation: executionLocation(session), backend: "infinite", machineId: config.machine!.id,
-      resumable: resumable(session) && ["unavailable", "available"].includes(handoff.status) };
+    return waveP1.decorateSession({ ...publicSession, ...(managed ? { managedBy: managed } : {}), handoff, executionLocation: executionLocation(session), backend: "infinite" as const, machineId: config.machine!.id,
+      resumable: resumable(session) && ["unavailable", "available"].includes(handoff.status) });
   };
   const sessionEvents = async (sessionId: string, after: number, limit = 200, types?: Set<string>) => {
     if (cmux && !existsSync(join(config.stateDir, "sessions", sessionId, "meta.sealed"))) {
@@ -621,7 +567,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     next();
   });
   app.use((req, res, next) => /^\/api\/projects\/[^/]+\/sync\/commit$/.test(req.path) || PERMISSION_REPLAY_PATH.test(req.path) ? next()
-    : express.json({ limit: /^\/api\/sessions\/[^/]+\/opencode(?:\/|$)/.test(req.path) ? "8mb" : "96kb" })(req, res, next));
+    : express.json({ limit: /^\/api\/(?:sessions|threads)\/[^/]+\/(?:opencode|move)(?:\/|$)/.test(req.path) ? "8mb" : "96kb" })(req, res, next));
   function authenticate(token: string) {
     const digest = Buffer.from(hashToken(token), "hex");
     return config.tokens.find((t) =>
@@ -771,7 +717,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   app.get("/api/me", (_req, res) =>
     res.json({
       role: res.locals.role,
-      machine: { ...config.machine, environment: config.environment },
+      machine: { ...config.machine, environment: config.environment, alwaysOn: waveP1.uptimeView().alwaysOn },
       backends: ["infinite", ...(cmux ? ["cmux"] : [])],
       backendProviders: { infinite: Object.keys(config.agents).filter(p => p !== "demo" || config.enableDemo), cmux: cmux ? ["claude", "codex"].filter(p => p in config.agents) : [] },
       terminal: { stream: true, duplex: true, snapshot: true, control: true, raw: res.locals.role === "owner" },
@@ -790,6 +736,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
       usage: { enabled: Boolean(config.usage), budgets: config.usage?.budgets ?? {} },
       providerLimits: teams.providerLimits(),
       ...waveP0.meExtras(),
+      ...waveP1.meExtras(),
       projects: config.projects.map(({ id, name, path, authorizedAccounts, team, linear }) => ({ id, name, path, ...(authorizedAccounts ? { authorizedAccounts } : {}), ...(team ? { team } : {}), ...(linear ? { linear: { enabled: true } } : {}) })),
       capabilities: {
         ...(mirroredProjects ? { workspaceMirror: 1, mirrorForget: 1 } : {}),
@@ -1545,9 +1492,12 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     }
     const { backend: _backend, ...nativeRequest } = request;
     scheduleGraphForSession(request.projectId);
-    res.status(201).json(withoutCodeMode(await startInProject(request.projectId, () => manager.create(nativeRequest, "owner"))));
+    const created = await startInProject(request.projectId, () => manager.create(nativeRequest, "owner"));
+    if (!created.team) waveP1.threads.ensureThreadForSession(created);
+    res.status(201).json(withoutCodeMode(waveP1.decorateSession(created)));
   });
   registerWaveP0SessionRoutes(app, { config, manager, cmux, waveP0 });
+  registerWaveP1Routes(app, { config, manager, waveP1, startInProject, assertNoHandoff, requireRole });
   app.use("/api/sessions/:id", async (req, res, next) => {
     if (!cmux) return next();
     const sessionId = id.parse(req.params.id);
@@ -1680,7 +1630,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     try {
       if (manager.meta(sessionId).session.team)
         return void res.status(409).json({ code: "team-session", error: "Team sessions cannot be deleted individually" });
-      await manager.remove(sessionId); projectSync.scheduleGarbageCollection(true);
+      await manager.remove(sessionId); waveP1.purgeDeletedSession(sessionId); projectSync.scheduleGarbageCollection(true);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT")
         return void res.status(404).json({ code: "not-found", error: "Session not found" });
@@ -1747,6 +1697,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
                   "input-result",
                   "signal",
                   "usage",
+                  "quota-observation",
                   "message",
                 ]),
               )
@@ -1803,16 +1754,18 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     requireRole(["owner", "controller"]),
     async (req, res) => {
       const sessionId = id.parse(req.params.id);
-      manager.meta(sessionId);
+      const storedSession = manager.meta(sessionId).session;
+      if (storedSession.departing)
+        return void res.status(409).json({ code: "departing", error: "This session has moved to another location." });
       const body = inputSchema.parse(req.body);
       try {
-        res.json(
-          await workerCall<Receipt>(manager.socketTarget, sessionId, {
-            op: "input",
-            ...body,
-            ...await inputAuthority(sessionId, res),
-          }),
-        );
+        const receipt = await workerCall<Receipt>(manager.socketTarget, sessionId, {
+          op: "input",
+          ...body,
+          ...await inputAuthority(sessionId, res),
+        });
+        if (body.submit) waveP1.recordDirectInput(sessionId, body.requestId, body.text);
+        res.json(receipt);
       } catch (error) {
         if ((error as WorkerError).code === "prompt-open")
           return void res.status(409).json({
@@ -2127,6 +2080,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     headlessChannel.close();
     void mcp?.close();
     teams.close();
+    waveP1.close();
     waveP0.close();
     usage.close();
     balances.close();
@@ -2151,7 +2105,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   const closeTerminals = connectTerminals(server, manager, authenticate, missionManagedSession);
   const closeNative = connectNativeFrontends(server, manager, authenticate, missionManagedSession);
   const closeRemote = connectRemoteAccess(server, config);
-  const closeConnections = () => { const mainCheckClosed = mainCheck?.close() ?? Promise.resolve(); routines.close(); live.close(); handoffs.close(); missions.close(); intake?.close(); intakeSlack?.close(); readings.stop(); goals.close(); const teamsClosed = teams.close(); waveP0.close(); halt.stop(); closeEvidence(); usage.close(); balances.close(); linear.close(); repositoryGraphs?.close(); const briefingClosed = Promise.allSettled([teamsClosed, mainCheckClosed, projectSync.close(), mcp?.close(), repositoryBriefings?.close(), understandingRuntime.close(), understandingBehaviors.close(), workNarratives.close()]).then(results => { const failed = results.find(result => result.status === "rejected"); if (failed) throw failed.reason; }); closeTerminals(); closeNative(); closeRemote(); desktopFiles.close(); cmux?.close(); server.closeAllConnections(); return briefingClosed; };
+  const closeConnections = () => { const mainCheckClosed = mainCheck?.close() ?? Promise.resolve(); routines.close(); live.close(); handoffs.close(); missions.close(); intake?.close(); intakeSlack?.close(); readings.stop(); goals.close(); const teamsClosed = teams.close(); waveP1.close(); waveP0.close(); halt.stop(); closeEvidence(); usage.close(); balances.close(); linear.close(); repositoryGraphs?.close(); const briefingClosed = Promise.allSettled([teamsClosed, mainCheckClosed, projectSync.close(), mcp?.close(), repositoryBriefings?.close(), understandingRuntime.close(), understandingBehaviors.close(), workNarratives.close()]).then(results => { const failed = results.find(result => result.status === "rejected"); if (failed) throw failed.reason; }); closeTerminals(); closeNative(); closeRemote(); desktopFiles.close(); cmux?.close(); server.closeAllConnections(); return briefingClosed; };
   return { app, manager, projectSync, teams, goals, routines, missions, readings, sessions: { list: listSessions }, pushStore, server, mcpServer: mcp?.server, closeConnections, fuse, halt, mainCheck,
     permissions: { holder: (sessionId: string, promptId: number) => sessionPermissions.holder(sessionId, promptId),
       ownerClass: (sessionId: string, promptId: number) => permissionDelivery.ownerClass(sessionId, promptId) }, permissionAgent };

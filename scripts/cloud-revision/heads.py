@@ -344,23 +344,32 @@ def mark_superseded(config: dict, state: Path, job_path: Path, api: str, *, deps
         return True
 
 
+def attempt_key(job_path: Path, job: dict | None) -> tuple[Path, int | None, int | None, int | None]:
+    if not isinstance(job, dict):
+        return (job_path, None, None, None)
+    sec = job.get("receivedAt") if type(job.get("receivedAt")) is int else None
+    ns = job.get("receivedAtNs") if type(job.get("receivedAtNs")) is int else None
+    pre = job.get("preemptions") if type(job.get("preemptions")) is int else None
+    return (job_path, ns, sec, pre)
+
+
 def run_pending(config: dict, state: Path, api: str, *, run_job: Callable[[dict, Path, Path, str], None],
                 is_capacity_wait_recoverable: Callable[[Path, dict, dict], bool], deps: HeadsDeps) -> int:
     failures, attempted = 0, set()
     digest = deps.config_digest(config)
 
-    def record_failure(job_path: Path, error: Exception) -> None:
+    def record_failure(key: tuple[Path, int | None, int | None, int | None], error: Exception) -> None:
         nonlocal failures
-        attempted.add(job_path)
+        attempted.add(key)
         failures += 1
         print(f"cloud-revision: job failed: {type(error).__name__}: {error}", file=sys.stderr)
 
-    def invoke(fn, job_path: Path) -> None:
-        attempted.add(job_path)
+    def invoke(fn, job_path: Path, key: tuple[Path, int | None, int | None, int | None]) -> None:
+        attempted.add(key)
         try:
             fn(config, state, job_path, api)
         except Exception as error:
-            record_failure(job_path, error)
+            record_failure(key, error)
 
     def mark(cfg: dict, st: Path, jp: Path, url: str) -> None:
         mark_superseded(cfg, st, jp, url, deps=deps)
@@ -368,28 +377,33 @@ def run_pending(config: dict, state: Path, api: str, *, run_job: Callable[[dict,
     while True:
         heads, runnable = load_heads(config, state, deps=deps), []
         for job_path in sorted((state / "jobs").glob("*.json")):
-            if job_path in attempted:
+            bad_key = (job_path, None, None, None)
+            if bad_key in attempted:
                 continue
             try:
                 job = json.loads(job_path.read_text(encoding="utf-8"))
-                if job.get("configDigest") != digest:
+                if not isinstance(job, dict) or job.get("configDigest") != digest:
                     raise deps.error_cls("queued event belongs to a different enrollment")
             except Exception as error:
-                record_failure(job_path, error)
+                record_failure(bad_key, error)
+                continue
+            key = attempt_key(job_path, job)
+            if key in attempted:
                 continue
             result = job.get("result")
             if result in {"success", "failure", "error"}:
                 if job.get("publishedResult") != result:
-                    invoke(run_job, job_path)
+                    invoke(run_job, job_path, key)
                 elif is_capacity_wait_recoverable(job_path, job, config) and not sha_superseded(job, heads, digest):
-                    runnable.append((job_priority(job_path, job, heads, digest), job_path))
+                    runnable.append((job_priority(job_path, job, heads, digest), job_path, key))
             elif job.get("superseded") is True:
                 if job.get("pendingPublished") and not job.get("supersededPublished"):
-                    invoke(mark, job_path)
+                    invoke(mark, job_path, key)
             elif is_superseded(job, heads, digest):
-                invoke(mark, job_path)
+                invoke(mark, job_path, key)
             else:
-                runnable.append((job_priority(job_path, job, heads, digest), job_path))
+                runnable.append((job_priority(job_path, job, heads, digest), job_path, key))
         if not runnable:
             return failures
-        invoke(run_job, min(runnable, key=lambda item: item[0])[1])
+        _, chosen_path, chosen_key = min(runnable, key=lambda item: item[0])
+        invoke(run_job, chosen_path, chosen_key)

@@ -48,6 +48,7 @@ import { sameProjectTarget } from "./tui-project-helpers.js";
 import { renderTuiFrame } from "./tui-render.js";
 import { buildOverlayView, createInitialTuiState, reduceTuiInput } from "./tui-state.js";
 import type { TuiEffect, TuiOpenPrompt, TuiPendingMutation, TuiTaskFocus } from "./tui-types.js";
+import { enrichSessionLaunchMutation, handleWaveP1SlashCommand, parseWaveP1SessionArgs, syncWaveP1State } from "./tui-wave-p1.js";
 
 export interface InteractiveTuiRuntime {
   input?: NodeJS.ReadableStream & { isTTY?: boolean; setRawMode?: (mode: boolean) => void };
@@ -100,6 +101,8 @@ export async function runInteractiveTui(
   );
   const selectedProjectKey = resolveDefaultProjectKey(initialSnapshot.projects, explicitProject, config.projectId);
   let state = createInitialTuiState(initialSnapshot, { selectedProjectKey });
+  if (options["--sprite"]) state = { ...state, defaultExecutionLocation: "sprite" };
+  else if (options["--cloud"]) state = { ...state, defaultExecutionLocation: "cloud" };
   const initialObserved = observeHostSnapshot(observerMemory, initialSnapshot, null);
   state = appendTuiCells(state, initialObserved);
 
@@ -202,6 +205,10 @@ export async function runInteractiveTui(
       },
       nextCells,
     );
+    const p1Patch = await syncWaveP1State(api, state, abort.signal).catch(() => ({}));
+    if (myGen === syncGeneration && Object.keys(p1Patch).length > 0) {
+      state = { ...state, ...p1Patch };
+    }
   };
 
   const runMutation = async (mutation: TuiPendingMutation) => {
@@ -224,7 +231,7 @@ export async function runInteractiveTui(
             pendingMutation: null,
             busyLabel: null,
             statusNotice: "",
-            ...(outcome.focus ? { focus: outcome.focus, openPrompt: null } : { openPrompt: null }),
+            ...(outcome.focus ? { focus: outcome.focus, openPrompt: null, ...(outcome.focus.kind === "session" ? { selectedSessionId: outcome.focus.id } : {}) } : { openPrompt: null }),
           },
           [outcome.cell],
         );
@@ -355,8 +362,16 @@ export async function runInteractiveTui(
     const localResult = applyLocalSlashCommand(state, name, trimmedArg, commandLabel, tty);
     if (localResult.handled) {
       if (localResult.resetFocus) syncGeneration += 1;
-      state = localResult.state;
+      state = localResult.resetFocus ? { ...localResult.state, selectedSessionId: undefined, activeThread: null, followUps: undefined, followUpsPausedReason: undefined } : localResult.state;
       paint();
+      return;
+    }
+    const p1Result = await handleWaveP1SlashCommand(api, state, name, trimmedArg, commandLabel, abort.signal);
+    if (p1Result.handled) {
+      syncGeneration += 1;
+      state = p1Result.state;
+      paint();
+      if (p1Result.refreshSnapshot) { await syncSnapshot().catch(() => {}); paint(); }
       return;
     }
 
@@ -382,7 +397,7 @@ export async function runInteractiveTui(
         if (!target) throw new Error(`No task matched "${cleanTuiText(trimmedArg)}".`);
         syncGeneration += 1;
         state = appendTuiCells(
-          { ...state, focus: target, openPrompt: null, statusNotice: `Focused ${target.kind} ${shortTuiId(target.id)}.` },
+          { ...state, focus: target, openPrompt: null, selectedSessionId: target.kind === "session" ? target.id : undefined, statusNotice: `Focused ${target.kind} ${shortTuiId(target.id)}.` },
           [tuiCell("owner-input", commandLabel)],
         );
         await syncSnapshot();
@@ -417,15 +432,16 @@ export async function runInteractiveTui(
       }
       case "session": {
         state = appendTuiCells(state, [tuiCell("owner-input", commandLabel)]);
-        const parsed = parseSessionLaunchArgs(trimmedArg);
-        const mutation = await prepareLaunchMutation(api, state, parsed.prompt, {
+        const p1 = parseWaveP1SessionArgs(trimmedArg);
+        const parsed = parseSessionLaunchArgs(p1.remainingArg);
+        const rawMutation = await prepareLaunchMutation(api, state, parsed.prompt, {
           mode: "session",
           ...(parsed.provider ? { provider: parsed.provider } : {}),
           ...(parsed.accountId ? { accountId: parsed.accountId } : {}),
           ...(parsed.instanceId ? { instanceId: parsed.instanceId } : {}),
           restoreDraft: commandLabel,
         });
-        await runMutation(mutation);
+        await runMutation(enrichSessionLaunchMutation(rawMutation, state, p1));
         return;
       }
       case "answer": {
@@ -666,7 +682,8 @@ export async function runInteractiveTui(
         : (project.checkoutName ?? project.repoName)
       : "workspace";
     state = appendTuiCells(state, [tuiCell("owner-input", `[new ${state.launchMode} · ${targetName}] ${rawText}`)]);
-    const mutation = await prepareLaunchMutation(api, state, rawText);
+    const rawMutation = await prepareLaunchMutation(api, state, rawText);
+    const mutation = state.launchMode === "session" ? enrichSessionLaunchMutation(rawMutation, state) : rawMutation;
     await runMutation(mutation);
   };
 
@@ -730,7 +747,7 @@ export async function runInteractiveTui(
         case "focus-task": {
           syncGeneration += 1;
           state = appendTuiCells(
-            { ...state, focus: effect.task, openPrompt: null, statusNotice: `Focused ${effect.task.kind} ${shortTuiId(effect.task.id)}.` },
+            { ...state, focus: effect.task, openPrompt: null, selectedSessionId: effect.task.kind === "session" ? effect.task.id : undefined, statusNotice: `Focused ${effect.task.kind} ${shortTuiId(effect.task.id)}.` },
             [tuiCell("system-notice", `Focused ${effect.task.kind} ${shortTuiId(effect.task.id)} "${effect.task.title}" (${effect.task.projectLabel}).`)],
           );
           paint();

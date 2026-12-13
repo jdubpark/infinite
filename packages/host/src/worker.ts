@@ -319,6 +319,7 @@ const transcriptWatch = new TranscriptWatch({
   provider,
   requestedModel: session.teamModelProfile?.model,
   onUsage: record => { append("usage", { ...record }); },
+  onQuotaObservation: payload => { append("quota-observation", { payload }); },
 });
 const MESSAGE_FIELDS = new Set(["id", "role", "text", "toolName", "ts"]);
 function recordMessages(messages: readonly TranscriptMessage[]) {
@@ -1523,6 +1524,7 @@ server.listen(workerSocket, async () => {
         onSignal: (signal) => {
           if (signal.kind === "provider-limit") limitTracker.fromProtocol(signal); else record(signal, "protocol");
         },
+        onRateLimits: (payload) => { append("quota-observation", { payload }); },
         onMessage: (message) => { recordMessages([message]); },
         record: (method) => { append("input-intent", { op: "native", method }); },
       });

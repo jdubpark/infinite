@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { ThreadHistoryPage } from "./wave-p1-types.js";
 
 const identifier = z.string().regex(/^[a-z0-9-]{1,80}$/);
 const projectIds = z.array(identifier).min(1).max(128).refine(ids => new Set(ids).size === ids.length, "List each project once.");
@@ -39,9 +40,16 @@ export const mcpControlSchema = z.object({
   runId: z.uuid(), requestId: z.uuid(), revision: z.number().int().min(1),
   action: z.enum(["pause", "resume", "cancel"]),
 }).strict();
+export const mcpThreadHistorySchema = z.object({
+  threadId: z.string().regex(/^[a-zA-Z0-9_-]{1,200}$/),
+  projectId: identifier.optional(),
+  beforeTurnIndex: z.number().int().min(0).refine(Number.isSafeInteger).optional(),
+  limit: z.number().int().min(1).max(100).refine(Number.isSafeInteger).optional(),
+}).strict();
 export type McpStartInput = z.infer<typeof mcpStartSchema>;
 export type McpReplyInput = z.infer<typeof mcpReplySchema>;
 export type McpControlInput = z.infer<typeof mcpControlSchema>;
+export type McpThreadHistoryInput = z.infer<typeof mcpThreadHistorySchema>;
 export interface McpProjectList { projects: { id: string; name: string }[] }
 export interface McpRequestView {
   runId: string;
@@ -56,6 +64,9 @@ export interface McpRequestView {
   availableActions: ("reply" | "pause" | "resume" | "cancel")[];
 }
 type Result<T> = T | Promise<T>;
+export interface McpServerDeps {
+  readThreadHistory?: (input: McpThreadHistoryInput) => Result<(ThreadHistoryPage & { projectId?: string }) | undefined>;
+}
 export interface McpRequestApi {
   listProjects(connectorId: string): Result<McpProjectList>;
   startRequest(connectorId: string, input: McpStartInput): Result<McpRequestView>;

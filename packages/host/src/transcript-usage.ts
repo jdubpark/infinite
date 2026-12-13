@@ -1,12 +1,20 @@
 import { antigravityTranscriptUsage } from "./antigravity-usage.js";
-import type { TranscriptProvider } from "./transcript.js";
+import { extractTranscriptQuotaPayloads, type TranscriptProvider } from "./transcript.js";
 import type { UsageRecord, UsageTokens } from "./usage.js";
 
 export type UsageTranscriptProvider = TranscriptProvider;
 
+export function extractTranscriptQuotaObservations(
+  provider: TranscriptProvider,
+  rawLineOrRow: unknown,
+): unknown[] {
+  return extractTranscriptQuotaPayloads(provider, rawLineOrRow);
+}
+
 export type UsageTailOptions = {
   requestedModel?: string;
   secondary?: boolean;
+  onQuotaObservation?: (payload: unknown) => void;
 } & ({ provider: Exclude<UsageTranscriptProvider, "antigravity"> } | { provider: "antigravity"; nativeId: string });
 
 type ModelOrigin = { providerId: string; modelId: string; modelSource: UsageRecord["modelSource"] };
@@ -84,6 +92,11 @@ export class UsageTail {
           case "claude": records = this.pushClaude(value); break;
           case "codex": records = this.pushCodex(value); break;
           case "antigravity": records = this.pushAntigravity(value, this.options.nativeId); break;
+        }
+        if (this.options.onQuotaObservation) {
+          for (const observation of extractTranscriptQuotaPayloads(this.options.provider, value)) {
+            try { this.options.onQuotaObservation(observation); } catch {}
+          }
         }
       }
     } catch {

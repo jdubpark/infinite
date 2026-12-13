@@ -3,7 +3,7 @@ import { Duplex } from "node:stream";
 import { HttpSpritesApi } from "./api.js";
 import { RUNNER } from "./launch-guest.js";
 import { SpriteLedger } from "./ledger.js";
-import { SpriteLinkClient, type SpriteLinkOptions, type SpriteLinkState } from "./link-client.js";
+import { SpriteLinkClient, type FrameReceipt, type SpriteLinkOptions, type SpriteLinkState } from "./link-client.js";
 import type { HookReply, HookRequest, OutRecord } from "./link-protocol.js";
 
 export interface SpriteBootstrap {
@@ -37,7 +37,8 @@ interface WorkerEvents {
   checkpoint(seq: number): void;
   link(change: { from: number; to: number; lost: boolean }): void;
   connected(up: boolean): void;
-  missing(): void;
+  welcome?(lastApplied: number): void;
+  missing(reason?: "mismatch"): void;
 }
 
 export interface SpriteExit {
@@ -134,6 +135,7 @@ export class SpritePty {
           this.events.missing();
         }
       }),
+      onWelcome: events.welcome,
       onState: event => this.connection(event),
       onRecord: record => this.record(record),
       onHook: async (frame, signal) => {
@@ -146,9 +148,9 @@ export class SpritePty {
 
   onData(handler: (data: string) => void) { this.data = handler; }
   onExit(handler: (exit: SpriteExit) => void) { this.exit = handler; }
-  write(data: string | Uint8Array) { this.client.write(data); }
+  write(data: string | Uint8Array, receipt?: FrameReceipt) { this.client.write(data, receipt); }
   resize(cols: number, rows: number) { this.client.resize(cols, rows); }
-  kill(signal = "SIGHUP") { this.client.signal(signal); }
+  kill(signal = "SIGHUP", receipt?: FrameReceipt) { this.client.signal(signal, receipt); }
   relaunch(argv: string[]) { this.client.relaunch(argv); }
   close() { this.client.close(); this.releaseHooks?.(); }
 
@@ -182,7 +184,7 @@ export class SpritePty {
 
   private mismatch(): never {
     this.close();
-    this.events.missing();
+    this.events.missing("mismatch");
     throw new Error("Sprite replay does not match the journal");
   }
 
@@ -228,6 +230,7 @@ export class SpritePty {
     if (this.partial.length) {
       await this.output(this.partial.toString("utf8"));
       this.partial = Buffer.alloc(0);
+      exit = { ...exit, lost: true, tailComplete: false };
     }
     if (this.replay?.pendingOutput) this.mismatch();
     if (exit.lost) this.events.link({ from: Math.min(this.lastRecord, to), to, lost: true });

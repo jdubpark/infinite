@@ -12,11 +12,10 @@ import { readFileSync, mkdirSync, readdirSync, existsSync, rmSync, realpathSync,
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
-import { applyLifecycle, initialAttention, type Attention } from "@infinite/attention";
 import { unseal, unsealWith, writeSealed } from "./vault.js";
 import { readIndexedEvents } from "./signal-index.js";
 import { canonicalOrResolved, collectLivePermissionSockets, ensureSocketDir, existingWorkerSocket, readRecordedSocketPath, removeWorkerSockets, trustedWorkerSocket, workerCall, workerCallAt, type SocketTarget } from "./ipc.js";
-import { SealedFileCache, collectUnreadableActiveStates, listedSavedState, listedSession, parseStoredSession, savedState, unavailableState, type ListedSession, type SavedStatus, type StoredSession } from "./session-listing.js";
+import { SealedFileCache, collectUnreadableActiveStates, listedSavedState, listedSession, parseStoredSession, publicAttention, savedState, unavailableState, withDefaultAttention, type ListedSession, type SavedStatus, type StoredSession } from "./session-listing.js";
 import { assertRunnerDeployment } from "./deployment.js";
 import { DEFAULT_HOOKS } from "./config.js";
 import { codeModeEnabled } from "./code-mode.js";
@@ -103,27 +102,7 @@ export function projectCwd(projectPath: string, cwd?: string): string {
   if (isAbsolute(child) || child === ".." || child.startsWith("../") || !statSync(directory).isDirectory()) throw new ContentError("The session directory must be inside its project", 400);
   return directory;
 }
-export function publicAttention(att: Attention): Attention {
-  const lastMessage = att.lastMessage?.slice(0, 280);
-  const limit = att.limit ? { ...att.limit, message: att.limit.message.slice(0, 300) } : undefined;
-  if (att.state !== "needs-you" || !att.prompt) return { ...att, lastMessage, ...(limit ? { limit } : {}) };
-  const { tool, ...prompt } = att.prompt;
-  return {
-    ...att,
-    ...(limit ? { limit } : {}),
-    prompt: {
-      ...prompt,
-      ...(tool ? { tool: { name: tool.name, input: {} } } : {}),
-      ...(oneShotPermissionOption(att.prompt) !== undefined ? { delegable: true } : {}),
-    },
-    lastMessage,
-  };
-}
-export function withDefaultAttention(state: Omit<WorkerState, "attention"> & { attention?: Attention }, now = new Date().toISOString()): WorkerState {
-  if (state.attention) return state as WorkerState;
-  const status = state.status === "exited" || state.status === "recording-error" ? state.status : "unavailable";
-  return { ...state, attention: applyLifecycle(initialAttention(now, false), status, now) };
-}
+export { publicAttention, withDefaultAttention };
 export class Manager {
   private contexts?: ProjectContexts;
   get projectContexts() { return this.contexts ??= new ProjectContexts(this.config, this.key); }
@@ -306,8 +285,15 @@ export class Manager {
     catch {
       const now = new Date().toISOString();
       const file = join(this.config.stateDir, "sessions", id, "status.sealed");
-      if (!existsSync(file)) return unavailableState(now);
-      const state = savedState(unseal<WorkerState>(this.key, `${id}:status`, readFileSync(file, "utf8")), now);
+      if (!existsSync(file)) { void this.spriteWorkers?.detect(id); return unavailableState(now); }
+      let state: WorkerState;
+      try { state = savedState(unseal<WorkerState>(this.key, `${id}:status`, readFileSync(file, "utf8")), now); }
+      catch (error) {
+        const runtime = this.spriteWorkers && this.meta(id).session.runtime;
+        if (runtime?.transport !== "sprite") throw error;
+        void this.spriteWorkers?.detect(id);
+        return { ...unavailableState(now), runtime };
+      }
       void this.spriteWorkers?.detect(id, state);
       return state;
     }
@@ -337,7 +323,7 @@ export class Manager {
         const summary = this.listedMeta.read(id, join(this.config.stateDir, "sessions", id, "meta.sealed"), now);
         if (summary === undefined) throw new Error("Session not found");
         const { screen: _screen, ...state } = await this.listedState(id, summary.createdAt, dirTrustCache, recovery).catch(
-          () => unavailableState(summary.createdAt),
+          () => { void recovery?.detect(id); return unavailableState(summary.createdAt); },
         );
         return {
           ...summary,
@@ -857,7 +843,7 @@ export class Manager {
     if (requestId.toLowerCase() === sessionId.toLowerCase()) throw new ContentError("Resumption needs a new request identity", 400);
     const [first, second] = sessionId.toLowerCase() < requestId.toLowerCase() ? [sessionId, requestId] : [requestId, sessionId];
     return this.serializeSession(first, () => this.serializeSession(second, () =>
-      this.resumeOnce(sessionId, requestId, startedBy === "owner" ? "owner-started" : undefined),
+      this.resumeOnce(sessionId, requestId, startedBy),
     )).then(outcome => "aliasedTargetId" in outcome ? this.serializeSession(outcome.aliasedTargetId, async () => {
       const target = this.meta(outcome.aliasedTargetId).session;
       if (target.projectId !== outcome.projectId || (target.projectRoot ?? target.cwd) !== outcome.projectPath)
@@ -865,10 +851,15 @@ export class Manager {
       return { ...target, ...(await this.state(outcome.aliasedTargetId)) };
     }) : outcome);
   }
-  private async resumeOnce(sessionId: string, requestId: string, github?: SessionGithubOrigin): Promise<(Session & WorkerState) | { aliasedTargetId: string; projectId: string; projectPath: string }> {
-    if (this.handoffRequest(sessionId)) throw new ContentError("This session yielded to a team; inspect its handoff instead of resuming it");
-    if (requestId.toLowerCase() === sessionId.toLowerCase()) throw new ContentError("Resumption needs a new request identity", 400);
+  private async resumeOnce(sessionId: string, requestId: string, startedBy?: "owner"): Promise<(Session & WorkerState) | { aliasedTargetId: string; projectId: string; projectPath: string }> {
     const session = this.meta(sessionId).session;
+    if (session.team && session.runtime?.transport === "sprite") {
+      if (!this.spriteWorkers || startedBy !== "owner") throw new ContentError("Only the owner can retry Sprite recovery");
+      await this.spriteWorkers.reset(sessionId, requestId);
+      return { ...session, ...await this.state(sessionId) };
+    }
+    const github: SessionGithubOrigin | undefined = startedBy === "owner" ? "owner-started" : undefined;
+    if (this.handoffRequest(sessionId)) throw new ContentError("This session yielded to a team; inspect its handoff instead of resuming it");
     const project = this.config.projects.find(project => project.id === session.projectId);
     if (!project || (session.projectRoot ? realpathSync(project.path) !== session.projectRoot : session.cwd !== realpathSync(project.path)))
       throw new ContentError("The recorded conversation belongs to a different codebase binding. Start a new session.", 409);

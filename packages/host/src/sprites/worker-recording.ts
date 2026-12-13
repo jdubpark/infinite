@@ -2,15 +2,17 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { initialAttention, type AnswerResult, type Attention } from "@infinite/attention";
+import { initialAttention, type Attention } from "@infinite/attention";
 import type { Terminal } from "@xterm/headless";
 import type { TerminalSnapshots } from "../terminal-snapshot.js";
 import { terminalSizeFromEvent, type TerminalBarrier } from "../terminal-size.js";
-import { sessionRuntimeSchema, type Bootstrap, type Event, type Receipt, type WorkerState } from "../types.js";
+import { sessionRuntimeSchema, type Bootstrap, type Event, type WorkerState } from "../types.js";
 import { readEvents, unseal, type Journal } from "../vault.js";
 import { runnerDirectory } from "./launch-guest.js";
 import { SpritePty } from "./member-pty.js";
 import { SPRITE_MEMBER_PROVIDERS } from "./member-types.js";
+import { SpriteInputs } from "./worker-input.js";
+import { watchSpriteResume } from "./worker-link-watch.js";
 import { SpriteWorkerStarts } from "./worker-resume-state.js";
 import { SpriteWorkerTelemetry } from "./worker-telemetry.js";
 
@@ -36,22 +38,9 @@ function previousStatus({ session, sprite }: Bootstrap, dir: string, journal: Jo
       !Number.isSafeInteger(boundary) || boundary < 0 || boundary > saved.seq)
     throw new Error("The saved Sprite cursors do not match the bootstrap or journal");
   const start = new SpriteWorkerStarts(dir, journal.key, session.id).read();
-  if (!start?.attempts || start.epoch !== sprite.epoch || start.worker?.pid !== process.pid)
+  if (start?.phase !== "starting" || start.epoch !== sprite.epoch || start.worker?.pid !== process.pid)
     throw new Error("The worker does not own this Sprite resume");
   return { saved, boundary };
-}
-
-type InputReceipt = Receipt & { digest: string; result?: AnswerResult };
-
-function restoreInput(receipts: Map<string, InputReceipt>, { type, seq, data }: Event, digest: (data: Event["data"]) => string) {
-  const { requestId } = data;
-  if (typeof requestId !== "string") return;
-  if (type === "input-intent") {
-    receipts.set(requestId, { requestId, seq, state: "uncertain", digest: data.op === "answer" ? "" : digest(data) });
-  } else if (type === "input-result" && data.state === "delivered") {
-    const receipt = receipts.get(requestId);
-    if (receipt) { receipt.seq = seq; receipt.state = "delivered"; }
-  }
 }
 
 export async function restoreSprite(config: Bootstrap, dir: string, journal: Journal, terminal: Terminal,
@@ -65,7 +54,7 @@ export async function restoreSprite(config: Bootstrap, dir: string, journal: Jou
   const telemetry = new SpriteWorkerTelemetry(session);
   const channel = { run: 1, epoch: config.sprite.epoch, consumed: new Set<string>(), view: saved.permissionChannel };
   const deferred = new Set<string>();
-  const receipts = new Map<string, InputReceipt>();
+  const inputs = new SpriteInputs();
   const entries = { posts: new Map<string, unknown>(), readCalls: 0, servedBytes: 0 };
   let report: { requestId: string; digest: string } | undefined;
   let pendingOutput = "", pendingStart: number | undefined;
@@ -122,7 +111,7 @@ export async function restoreSprite(config: Bootstrap, dir: string, journal: Jou
           throw new Error("Invalid Sprite entry read");
         entries.readCalls++;
         entries.servedBytes += data.servedBytes;
-      } else if (type === "input-intent" || type === "input-result") restoreInput(receipts, event, digest);
+      } else if (type === "input-intent" || type === "input-result") inputs.restore(event, digest);
     }
     await drain();
   }
@@ -139,7 +128,7 @@ export async function restoreSprite(config: Bootstrap, dir: string, journal: Jou
     terminalSize: { cols: terminal.cols, rows: terminal.rows }, outputTailIncomplete: saved.outputTailIncomplete,
   };
   return {
-    state, channel, receipts, report, entries, telemetry, boundary, recordedExit, recordedRunning,
+    state, channel, inputs, report, entries, telemetry, boundary, recordedExit, recordedRunning,
     replay: { from: Math.min(Date.now(), lastActivity), pid: state.spritePid, pendingStart, pendingOutput },
   };
 }
@@ -152,6 +141,7 @@ interface RecordingHost {
   hooks: { url: string; token: string };
   channelRun(): number | undefined;
   recovery: Recovery;
+  inputs: SpriteInputs;
   terminal: Terminal;
   terminalBarrier: TerminalBarrier;
   state(): WorkerState;
@@ -173,7 +163,7 @@ export function attachSprite(config: Bootstrap, host: RecordingHost) {
   const key = journal.key;
   let disconnected = recovery?.replay.from ?? Date.now();
   const stop = () => { void host.exit(1); };
-  let deadline = recovery ? setTimeout(stop, 20_000) : undefined;
+  const watch = recovery ? watchSpriteResume(new SpriteWorkerStarts(host.dir, key, session.id), sprite.epoch, stop) : undefined;
   const pty = new SpritePty(sprite, {
     ...host.hooks, teamRunId: session.team.runId, channelRun: host.channelRun,
   }, {
@@ -201,9 +191,11 @@ export function attachSprite(config: Bootstrap, host: RecordingHost) {
       const text = spriteLink.lost ? `Sprite output may be incomplete ${range}.` : `Sprite link disconnected ${range}.`;
       host.append("lifecycle", { spriteLink, text });
     },
-    missing: stop,
+    welcome: lastApplied => host.inputs.welcome(lastApplied, host.append),
+    missing: watch?.failed ?? stop,
     connected: up => {
       if (!up) {
+        watch?.connected(false);
         disconnected = Date.now();
         host.offline(disconnected);
         return;
@@ -213,13 +205,9 @@ export function attachSprite(config: Bootstrap, host: RecordingHost) {
       const { attention } = host.state();
       host.publish({ ...attention, lastActivityAt: shift(attention.lastActivityAt),
         ...(attention.spinnerOnlySince ? { spinnerOnlySince: shift(attention.spinnerOnlySince) } : {}) });
-      if (deadline) {
-        try {
-          host.persist();
-          new SpriteWorkerStarts(host.dir, key, session.id).attached(sprite.epoch);
-        } catch (error) { stop(); throw error; }
-        clearTimeout(deadline);
-        deadline = undefined;
+      if (watch) {
+        try { host.persist(); watch.connected(true); }
+        catch (error) { watch.failed(); throw error; }
       }
       host.offline(undefined);
     },

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -9,18 +10,23 @@ import { agentProfileSchema, type Bootstrap, type WorkerState } from "../types.j
 import { unsealWith, writeSealed } from "../vault.js";
 
 export const RESUME_LIMIT = 3;
+export const STABLE_LINK_MS = 60_000;
 
 const worker = z.strictObject({ pid: z.int().gt(1), boot: z.string(), born: z.string() });
+const failure = z.enum(["deadline", "mismatch", "link"]);
 const record = z.strictObject({
   version: z.literal(1),
   epoch: z.int().positive(),
-  attempts: z.int().min(0).max(RESUME_LIMIT),
-  retryAt: z.int().nonnegative(),
+  attempts: z.int().min(0).max(RESUME_LIMIT).optional(),
+  retryAt: z.int().nonnegative().optional(),
+  phase: z.enum(["reserved", "starting", "attached", "stable"]).optional(),
+  attemptId: z.uuid().optional(),
+  failure: failure.optional(),
   worker: worker.optional(),
   profile: agentProfileSchema,
   hooks: z.strictObject({ claude: z.boolean(), codex: z.boolean() }),
 });
-type StartRecord = z.infer<typeof record>;
+export type StartRecord = z.infer<typeof record>;
 
 export class SpriteWorkerStarts {
   private readonly path: string;
@@ -66,9 +72,9 @@ export class SpriteWorkerStarts {
       if (existsSync(join(this.dir, "meta.sealed"))) throw new Error("The Sprite session is already recorded");
       const { session, profile, hooks, permissionChannel } = input;
       const previous = this.read();
-      if (previous?.worker || previous?.attempts || existsSync(join(this.dir, "events")))
+      if (previous?.worker || previous?.attempts || previous?.phase || existsSync(join(this.dir, "events")))
         throw new Error("The Sprite session already has a worker history");
-      this.save({ version: 1, epoch: 1, attempts: 0, retryAt: 0, profile, hooks });
+      this.save({ version: 1, epoch: 1, profile, hooks });
       writeSealed(join(this.dir, "status.sealed"), this.key, session.id + ":status", {
         status: "starting", runtime: session.runtime, seq: 0, screen: "", attention: initialAttention(session.createdAt, true),
         capabilities: { terminalSnapshot: 1, inputControl: 1 }, permissionSocketPath: permissionChannel?.socket,
@@ -79,8 +85,8 @@ export class SpriteWorkerStarts {
   }
 
   reserve(previous: StartRecord | undefined, epoch: number, plan: Pick<StartRecord, "profile" | "hooks">) {
-    const attempts = (previous?.attempts ?? 0) + 1;
-    this.save({ version: 1, attempts, epoch, retryAt: Date.now() + attempts * 2000, profile: plan.profile, hooks: plan.hooks });
+    if (previous && previous.epoch > epoch) throw new Error("The Sprite resume epoch went backwards");
+    this.save({ version: 1, phase: "reserved", epoch, profile: plan.profile, hooks: plan.hooks });
   }
 
   async starting(pid: number, bootstrap: Pick<Bootstrap, "sprite" | "profile" | "attention">) {
@@ -89,20 +95,35 @@ export class SpriteWorkerStarts {
     const row = (await inventoryRuntimeProcesses()).find(item => item.pid === pid);
     if (!row || row.state.startsWith("Z")) throw new Error("The Sprite worker did not start");
     const prior = this.read();
-    if (!prior || prior.epoch !== sprite.epoch || prior.worker || Boolean(sprite.resume) !== Boolean(prior.attempts))
+    if (!prior || prior.epoch !== sprite.epoch || prior.worker || prior.phase !== (sprite.resume ? "reserved" : undefined))
       throw new Error("The Sprite worker start changed");
     this.save({
       version: 1, epoch: sprite.epoch, profile, hooks: attention.hooks,
-      attempts: prior.attempts, retryAt: prior.retryAt,
+      ...(sprite.resume ? { phase: "starting" as const, attemptId: randomUUID() } : {}),
       worker: { pid, boot: bootId(), born: row.born },
     });
   }
 
-  attached(epoch: number) {
+  private owned(epoch: number) {
     const current = this.read();
-    if (!current || current.epoch !== epoch || current.worker?.pid !== process.pid)
+    if (!current?.attemptId || current.epoch !== epoch || current.worker?.pid !== process.pid)
       throw new Error("The Sprite worker no longer owns this start");
-    if (current.attempts) this.save({ ...current, attempts: 0, retryAt: 0 });
+    return current;
+  }
+
+  attached(epoch: number) {
+    const current = this.owned(epoch);
+    if (current.phase === "starting") this.save({ ...current, phase: "attached" });
+  }
+
+  stable(epoch: number) {
+    const current = this.owned(epoch);
+    if (current.phase === "attached" && !current.failure) this.save({ ...current, phase: "stable" });
+  }
+
+  failed(epoch: number, reason: z.infer<typeof failure>) {
+    const current = this.owned(epoch);
+    if (!current.failure && current.phase !== "stable") this.save({ ...current, failure: reason });
   }
 }
 

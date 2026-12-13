@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { WebSocket } from "ws";
+import { workerCall } from "../packages/host/src/ipc.js";
 import { runnerDirectory } from "../packages/host/src/sprites/launch-guest.js";
 import { SPRITE_WORK } from "../packages/host/src/sprites/launch-spec.js";
 import {
@@ -15,7 +16,7 @@ import { SPRITE_SCRATCH } from "../packages/host/src/sprites/member-types.js";
 import { RunnerStore, type RunnerActions } from "../packages/host/src/sprites/runner-store.js";
 import type { TeamAssignment, TeamMember, TeamRun } from "../packages/host/src/team-types.js";
 import type { Stored } from "../packages/host/src/teams.js";
-import type { Config, Event, WorkerState } from "../packages/host/src/types.js";
+import type { Config, Event, Receipt, WorkerRequest, WorkerState } from "../packages/host/src/types.js";
 import { unseal, writeSealed } from "../packages/host/src/vault.js";
 import { openRecoveryHost, recoveryManager } from "./fixtures/sprite-recovery-host.js";
 import { processes, waitFor, WORKER_ENTRY } from "./helpers.js";
@@ -30,7 +31,8 @@ function runner(directory: string) {
   const waiting = new Map<WebSocket, Hello["hello"]>();
   const pending = new Map<string, HookRequest>();
   const replies: HookResponseFrame[] = [];
-  const signals: string[] = [];
+  const signals: string[] = [], inputs: string[] = [];
+  const drop = { ack: false, input: false, enter: false };
   let active: WebSocket | undefined;
   let held = false;
 
@@ -57,7 +59,8 @@ function runner(directory: string) {
   };
 
   return {
-    started, connections, hellos, pending, replies, signals, publish,
+    started, connections, hellos, pending, replies, signals, publish, inputs, drop,
+    applied: () => store.lastApplied,
     attach(socket: WebSocket) {
       connections.add(socket);
       const lines = new JsonLines();
@@ -85,7 +88,13 @@ function runner(directory: string) {
               assert.equal(socket, active);
               assert.notEqual(frame.k, "relaunch");
               if (frame.k === "s" && signals.push(frame.signal) === 1) continue;
-              void store.accept([frame], actions, record => send(socket, record)).then(ack => send(socket, { ack }));
+              if (frame.k === "i") {
+                inputs.push(Buffer.from(frame.d, "base64").toString("utf8"));
+                if (drop.input || drop.enter && inputs.at(-1) === "\r") continue;
+              }
+              void store.accept([frame], actions, record => send(socket, record)).then(ack => {
+                if (!drop.ack) send(socket, { ack });
+              });
             }
           }
         }
@@ -166,12 +175,33 @@ test("a killed Sprite worker resumes one recording across concurrent detection a
       return page.events;
     };
     const output = (bytes: Buffer | string) => peer.publish({ k: "o", d: (typeof bytes === "string" ? Buffer.from(bytes) : bytes).toString("base64") });
-    const ready = "before worker death\r\n";
+    const send = (request: WorkerRequest) => workerCall<Receipt & { result?: string }>(manager.socketTarget, sessionId, request);
+    const question = "Press y to proceed or n to cancel [Y/n]";
+    output(question);
+    const asking = await waitFor(() => manager.state(sessionId), state => state.attention.prompt?.kind === "yes-no", 20_000);
+    const answer = { op: "answer", requestId: randomUUID(), promptId: asking.attention.prompt!.id, option: 1 } as const;
+    const answered = await send(answer);
+    assert.equal(answered.state, "delivered");
+    assert.equal(answered.result, "still-open");
+    assert.equal("digest" in answered, false);
+    assert.deepEqual(peer.inputs, ["n", "\r"]);
+    const ready = "\x1b[2J\x1b[Hbefore worker death\r\n";
     const checkpoint = output(ready);
     await waitFor(async () => saved().spriteOutSeq, cursor => cursor === checkpoint);
     const character = Buffer.from("漢");
     output(Buffer.concat([Buffer.from("split prefix "), character.subarray(0, 1)]));
     await waitFor(async () => events(), recorded => terminalOutput(recorded).endsWith("split prefix "));
+    peer.drop.ack = true;
+    const applied = { op: "raw", requestId: randomUUID(), text: "received before death" } as const;
+    assert.equal((await send(applied)).state, "uncertain");
+    const lastApplied = peer.applied();
+    peer.drop.input = true;
+    const dropped = { op: "raw", requestId: randomUUID(), text: "dropped before death" } as const;
+    assert.equal((await send(dropped)).state, "uncertain");
+    assert.equal(peer.applied(), lastApplied);
+    const numbers = events().filter(event => event.type === "input-result" && event.data.spriteFrame !== undefined);
+    assert.ok(numbers.some(event => event.data.requestId === applied.requestId && event.data.spriteFrame === lastApplied));
+    assert.ok(numbers.some(event => event.data.requestId === dropped.requestId && event.data.spriteFrame === lastApplied + 1));
     const stop = () => manager.stopTeamSession(sessionId, member.stopRequestId, team);
     await stop();
     await waitFor(async () => peer.signals.length, count => count === 1);
@@ -208,9 +238,10 @@ test("a killed Sprite worker resumes one recording across concurrent detection a
       report: { kind: "result", summary: "The fixture change is complete." } };
     const hookId = randomUUID();
     peer.pending.set(hookId, { k: "h", id: hookId, path: "/hook/team-report", body: JSON.stringify(report) });
+    peer.drop.ack = peer.drop.input = false;
     peer.release();
     const reply = await waitFor(async () => peer.replies[0], value => value !== undefined);
-    assert.deepEqual(reply, { k: "hr", n: resumedHello.inNext, id: hookId, status: 204, type: "", body: "" });
+    assert.deepEqual(reply, { k: "hr", n: lastApplied + 1, id: hookId, status: 204, type: "", body: "" });
     const live = "live output after reconnect\r\n";
     const liveCursor = output(live);
     await waitFor(async () => saved().spriteOutSeq, cursor => cursor === liveCursor);
@@ -226,10 +257,29 @@ test("a killed Sprite worker resumes one recording across concurrent detection a
     assert.equal(f.calls.filter(call => call.method === "WS").length, 2);
     assert.equal(tokenRequests(), 2);
 
+    assert.deepEqual(await send(answer), answered);
+    await assert.rejects(send({ ...answer, option: 0 }), /different input/);
+    assert.equal((await send(applied)).state, "delivered");
+    assert.equal((await send(dropped)).state, "uncertain");
+    assert.deepEqual(peer.inputs, ["n", "\r", applied.text, dropped.text]);
     await stop();
     await stop();
     await waitFor(async () => peer.signals.length, count => count === 2);
     assert.deepEqual(peer.signals, ["SIGTERM", "SIGTERM"]);
+    output(question);
+    const next = await waitFor(() => manager.state(sessionId), state => state.attention.prompt?.kind === "yes-no" &&
+      state.attention.prompt.id !== answer.promptId, 20_000);
+    const lostAnswer = { ...answer, requestId: randomUUID(), promptId: next.attention.prompt!.id };
+    peer.drop.enter = true;
+    const closing = "\x1b[2J\x1b[Hclosed elsewhere";
+    const unconfirmed = send(lostAnswer);
+    await waitFor(async () => peer.inputs.length, count => count === 6);
+    output(closing);
+    const observed = await unconfirmed;
+    assert.equal(observed.state, "uncertain");
+    assert.equal(observed.result, "closed");
+    assert.equal(events().some(event => event.type === "signal" && event.data.promptId === lostAnswer.promptId &&
+      (event.data.kind === "answer" || event.data.reason === "answered-here")), false);
     const finished = peer.publish({ k: "x", code: 0, signal: null, lost: false, tailComplete: true, drain: "skipped" });
     const exited = await waitFor(async () => saved(), state => state.status === "exited" && state.spriteOutSeq === finished);
     assert.equal(exited.exitCode, 0);
@@ -241,7 +291,10 @@ test("a killed Sprite worker resumes one recording across concurrent detection a
     assert.deepEqual(final.map(event => event.seq), final.map((_, index) => index + 1));
     assert.deepEqual(resumed, final.slice(before.length));
     assert.equal(resumed.filter(event => event.type === "input-intent" && event.data.op === "stop").length, 1);
-    assert.equal(terminalOutput(final), ready + "split prefix 漢 after worker death\r\n" + live);
+    assert.ok(resumed.some(event => event.type === "lifecycle" && event.data.requestId === dropped.requestId));
+    assert.equal(final.some(event => event.type === "input-result" && event.data.requestId === dropped.requestId &&
+      event.data.state === "delivered"), false);
+    assert.equal(terminalOutput(final), question + ready + "split prefix 漢 after worker death\r\n" + live + question + closing);
     assert.deepEqual(resumed.filter(event => event.type === "team-report").map(event => event.data), [report]);
     const gaps = resumed.filter(event => event.type === "lifecycle" && event.data.spriteLink);
     assert.equal(gaps.length, 1);

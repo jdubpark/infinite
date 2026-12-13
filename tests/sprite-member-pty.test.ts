@@ -199,7 +199,7 @@ test("a replay mismatch closes the attachment without advancing the cursor or in
   const stopped = new Promise<void>(resolve => { finish = resolve; });
   const changes: string[] = [];
   const pty = new SpritePty({ ...bootstrap, resume: true }, hooks, {
-    ...events, missing: finish, checkpoint() { changes.push("checkpoint"); },
+    ...events, missing(reason) { changes.push(reason ?? "missing"); finish(); }, checkpoint() { changes.push("checkpoint"); },
     connected() { changes.push("connected"); }, link() { changes.push("gap"); },
   }, () => socket.stream, { from: Date.now(), pendingOutput: "expected" });
   t.after(() => pty.close());
@@ -208,7 +208,7 @@ test("a replay mismatch closes the attachment without advancing the cursor or in
   await socket.read();
   socket.send(welcome, { k: "o", n: 1, t: 1, d: Buffer.from("different").toString("base64") });
   await stopped;
-  assert.deepEqual(changes, []);
+  assert.deepEqual(changes, ["mismatch"]);
 });
 
 test("A missing ledger record closes the worker link without reporting a lost exit", { timeout: 5000 }, async t => {
@@ -286,4 +286,43 @@ test("An unreadable ledger and scoped 404s keep the worker reconnecting until th
   ]);
   assert.equal(requests[0].searchParams.get("user"), "root");
   assert.equal(requests[0].searchParams.has("tty"), false);
+});
+
+test("a Sprite exit mid UTF-8 character overrides a complete runner tail", { timeout: 5000 }, async t => {
+  const socket = peer(), losses: boolean[] = [], output: string[] = [];
+  const pty = new SpritePty(bootstrap, hooks, {
+    ...events, link(change) { losses.push(change.lost); },
+  }, () => socket.stream);
+  t.after(() => pty.close());
+  pty.onData(text => output.push(text));
+  const ended = new Promise<SpriteExit>(resolve => pty.onExit(resolve));
+  socket.send(welcome, started, { k: "o", n: 2, t: 2, d: Buffer.from("A漢").subarray(0, 2).toString("base64") }, exit);
+  assert.deepEqual(await ended, { exitCode: 8, lost: true, tailComplete: false });
+  assert.equal(output.join(""), "A\ufffd");
+  assert.deepEqual(losses, [true]);
+});
+
+test("a stale hook reply renumbers pending input and the next welcome confirms its new number", { timeout: 5000 }, async t => {
+  const first = peer(), second = peer(), third = peer();
+  const sockets = [first, second, third];
+  const numbers: number[] = [];
+  let confirmed!: () => void;
+  const applied = new Promise<void>(resolve => { confirmed = resolve; });
+  const pty = new SpritePty(bootstrap, hooks, events, () => sockets.shift()!.stream);
+  t.after(() => pty.close());
+  await first.read();
+  first.send(welcome, { k: "h", id: "stale", path: "/hook/team-entry", body: "{}" });
+  assert.equal((await first.read()).k, "hr");
+  pty.write("key", { numbered(n) { numbers.push(n); }, applied: confirmed });
+  assert.equal((await first.read()).n, 2);
+  first.stream.destroy();
+  await second.read();
+  second.send(welcome);
+  assert.deepEqual(await second.read(), { k: "i", n: 1, d: Buffer.from("key").toString("base64") });
+  assert.deepEqual(numbers, [2, 1]);
+  second.stream.destroy();
+  await third.read();
+  third.send({ hello: { ...welcome.hello, lastApplied: 1 } });
+  await applied;
+  assert.deepEqual(numbers, [2, 1]);
 });

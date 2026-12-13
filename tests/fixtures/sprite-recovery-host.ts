@@ -11,6 +11,7 @@ import { SpriteLaunchStore } from "../../packages/host/src/sprites/launch-store.
 import { SpriteLedger, spriteOwnerLabel } from "../../packages/host/src/sprites/ledger.js";
 import { MemberPlans } from "../../packages/host/src/sprites/member-source.js";
 import { SpritesService, type SpriteHost } from "../../packages/host/src/sprites/service.js";
+import { SpriteWorkerRecovery } from "../../packages/host/src/sprites/worker-resume.js";
 import { TeamService } from "../../packages/host/src/teams.js";
 import type { Config, WorkerState } from "../../packages/host/src/types.js";
 
@@ -34,14 +35,16 @@ export function recoveryManager(config: Config, key: Buffer, token: string) {
   return { manager: new Manager(config, key, undefined, { sprites }), sprites };
 }
 
+type Startup = boolean | "observeStarts";
 type Request =
-  | { op: "open"; config: Config; key: string; token: string; scanOnStart: boolean }
+  | { op: "open"; config: Config; key: string; token: string; startup: Startup }
+  | { op: "contend"; id: string }
   | { op: "detect"; id: string }
   | { op: "state"; id: string };
 
 type Reply = { ok: true; value: unknown } | { ok: false; error: string };
 
-export async function openRecoveryHost(config: Config, key: Buffer, token: string, scanOnStart = false) {
+export async function openRecoveryHost(config: Config, key: Buffer, token: string, startup: Startup = false) {
   const child = fork(entry, [], { execArgv: ["--import", import.meta.resolve("tsx")], stdio: ["ignore", "ignore", "pipe", "ipc"] });
   let diagnostics = "";
   child.stderr?.on("data", data => { diagnostics += data; });
@@ -59,13 +62,14 @@ export async function openRecoveryHost(config: Config, key: Buffer, token: strin
     await ended;
   }
   try {
-    await request({ op: "open", config, key: key.toString("base64"), token, scanOnStart });
+    await request({ op: "open", config, key: key.toString("base64"), token, startup });
   } catch (error) {
     await stop();
     throw error;
   }
   return {
     stop,
+    contend: (id: string) => request<string[]>({ op: "contend", id }),
     detect: (id: string) => request<void>({ op: "detect", id }),
     state: (id: string) => request<WorkerState>({ op: "state", id }),
   };
@@ -73,6 +77,8 @@ export async function openRecoveryHost(config: Config, key: Buffer, token: strin
 
 if (process.send && process.argv[1] && resolve(process.argv[1]) === entry) {
   let manager: Manager;
+  let recovery: SpriteWorkerRecovery | undefined;
+  const starts: string[] = [];
   process.on("message", async (request: Request) => {
     try {
       let value: unknown;
@@ -81,8 +87,17 @@ if (process.send && process.argv[1] && resolve(process.argv[1]) === entry) {
         const key = Buffer.from(request.key, "base64");
         const opened = recoveryManager(config, key, token);
         manager = opened.manager;
+        if (request.startup === "observeStarts") manager.useSpriteWorkers = host => {
+          recovery = new SpriteWorkerRecovery(host, opened.sprites, async ({ session }) => { starts.push(session.id); });
+        };
         new TeamService(config, key, manager, (_project, start) => start(), undefined, undefined, { sprites: opened.sprites });
-        if (request.scanOnStart) await manager.list();
+        if (request.startup === true) await manager.list();
+      } else if (request.op === "contend") {
+        assert.ok(recovery);
+        const attempt = recovery.detect(request.id, await manager.state(request.id));
+        assert.ok(attempt);
+        await attempt;
+        value = starts;
       } else if (request.op === "detect") {
         await Promise.all([manager.state(request.id), manager.list()]);
       } else {

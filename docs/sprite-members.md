@@ -119,6 +119,8 @@ The host link carries newline-delimited UTF-8 JSON frames in both directions. Ea
 
 `inNext` is the first host sequence without an acknowledgment. The reply has the shape `{"hello":{"v":2,"lastApplied":0,"pending":[]}}`. Each pending item is an `h` frame for a caller still waiting for an answer. The runner then replays every record after `outFrom` and streams new records. The host uses `lastApplied` to resume the input sequence even when the previous acknowledgment was lost.
 
+The worker journals the request digest and the frame number for each terminal write or stop signal before transmission. If a reconnect renumbers queued input, the worker records the new number before it resends the frame. A submitted message or answer needs confirmation through its last key. The worker waits up to 750 milliseconds for an acknowledgment after it finishes writing or observing the answer. An unconfirmed receipt stays `uncertain`. A later acknowledgment can confirm it. A `delivered` receipt means the runner consumed the command sequence. It does not establish what the provider did.
+
 **Errors.** The runner sends `{"e":{"code":"frame","message":"Invalid Sprite link frame"}}` before closing a rejected attachment. Codes are `frame`, `version`, `epoch` and `cursor`. The client reports `{state: "error", code, message}` through `onState`. Three consecutive rejections of the same frame stop retries and produce `{state: "failed", code, message}`. Normal transitions report `{state: "up"}` or `{state: "down", error?}`.
 
 **Liveness.** After hello, including while the runner queues a welcome behind a slow start, the host sends `{"p":T}` every 5 seconds, where `T` is a Unix timestamp in milliseconds. The runner immediately echoes `{"q":T}`. Neither heartbeats nor errors consume sequence numbers. After 15 seconds without inbound data the client reconnects or the runner detaches, whichever side detects the silence. The client requires `silenceMs` of at least twice its `pingMs`. The runner exits if a queued checkpoint operation fails so that a restart can recover from disk.
@@ -169,7 +171,7 @@ The worker sends output through the local journal and terminal screen tracker. I
 
 The worker checks the team run ID on reports and entries and the current provider run number on permission paths. It sends accepted requests to its loopback hook server with the worker's token and replies with an `hr` frame. The Sprite never receives the worker's hook token. Headless permission requests use the guest working directory and scratch directory. Reading changed files for permission evidence requires separate Sprite integration.
 
-On reconnect the worker journals `spriteLink` with the disconnect time, reconnect time and a loss flag. Session activity shows both times. A lost exit marks the output tail incomplete. The worker pauses the quiet clock while disconnected. A network reconnect keeps the same epoch and instance.
+On reconnect the worker journals `spriteLink` with the disconnect time, reconnect time and a loss flag. Session activity shows both times. A lost exit or an exit with a partial UTF-8 character marks the output tail incomplete. The worker pauses the quiet clock while disconnected. A network reconnect keeps the same epoch and instance.
 
 ### Worker recovery
 
@@ -181,9 +183,13 @@ The new worker reads the sealed status and rebuilds its terminal from the encryp
 
 The runner sends hook requests whose callers are still waiting. The worker waits until the replay matches the journal before it forwards these requests. It restores report and entry receipts and preserves the member's entry limits. It checks the same assignment and permission channel as on the original link. If the journal shows an outstanding deferred permission that the worker cannot reconstruct, recovery stops without answering it.
 
-The worker never resends ordinary input on recovery. The old worker may have recorded a stop request before the runner saw its signal. If the team retries that request, the replacement worker sends the signal once and waits for the runner to report an exit.
+A replacement worker compares each recorded final frame with the runner's `lastApplied`. It confirms applied input even if the acknowledgment never reached the old worker. It marks other numbered requests uncertain before the link can reuse their numbers. A repeat of an applied answer returns its original receipt. The replacement never resends ordinary input or answer keys. If the team repeats an unconfirmed stop, the worker can send the signal once. It still waits for the runner to report an exit.
 
-The host allows three consecutive recovery attempts across API restarts. A resumed worker has 20 seconds to establish the link and match any replayed prefix. After three failures the host records a run event and leaves the member unavailable in its original slot.
+A replacement has 20 seconds to establish the link and match the recorded prefix. The host counts a failed worker once, after confirming that the process died. It waits 2 seconds after the first failure and 4 after the second. A worker that dies within its first minute of continuous connection still counts. A full minute on the link clears the previous failures for the next recovery.
+
+The host tracks preparation failures separately. These include Sprites API outages, invalid saved state, process census errors and failures to start a worker. The host waits 5, 10, 20 and 40 seconds, then 60 seconds between attempts. Session reads and team updates retry after each delay. Both budgets survive API restarts.
+
+After three failed workers or ten consecutive preparation failures, the host leaves the member unavailable in its original slot. It records one run event with the reason and skips further automatic starts. The owner can send `POST /api/sessions/:id/resume` with a fresh UUID in `requestId` to reset both budgets on an eligible member. The route returns the same session, which can remain unavailable until the worker connects. Repeating a request ID cannot reset a later failure. This action also works for a mission's Sprite member and grants no direct control over it.
 
 ## Results
 
@@ -223,7 +229,7 @@ If a final collect cannot succeed, the owner can discard uncollected work with `
 | Network loss | The worker reconnects from `spriteOutSeq` with the same epoch and instance. The provider keeps running. Detachment starts the 5 second offline wait for hooks. |
 | Runner restart during relaunch | If the log has advanced past `relaunchAfter`, a start or start failure reached disk and the runner counts that input as applied. Otherwise the host retries it. The runner resolves the intent before it adds a lost exit for an unmatched start. |
 | Mid-launch API restart | The launch operation resumes from the reserved Sprite name. |
-| Worker process death or host reboot (phase 3) | The host resumes each eligible worker once in its original session. The runner replays output after `spriteOutSeq` and resends pending hooks. Session activity labels the gap. The run keeps the assignment. After three failed attempts a run event explains why the member remains unavailable. |
+| Worker process death or host reboot (phase 3) | The host resumes each eligible worker once in its original session. The runner replays output after `spriteOutSeq` and resends pending hooks. Session activity labels the gap. The run keeps the assignment. The worker checks input receipts against the runner. After three failed workers or ten preparation failures, one run event gives the reason and the owner retry route. |
 | Scoped token returns 404 | The worker keeps retrying. It checks the matching run and member in the sealed host ledger before reconnecting. A scoped 404 cannot establish loss. |
 | Sprite lost | The host confirms absence with the organization token. The worker observes the deleted ledger entry and reports a lost exit. Explicit host retirement also ends reconnection. |
 
@@ -246,4 +252,4 @@ If a final collect cannot succeed, the owner can discard uncollected work with `
 2. The runner and its link protocol, tested in isolation with a fake provider.
 3. The launch builder, Sprite environment allowlist, launch operation, and collect, with a team run of two implementers on real Sprites.
 4. Codex through the host app-server and a Sprite exec-server (phase 2).
-5. Worker recovery after process death or a host reboot (phase 3). The host reattaches to the same runner, continues the encrypted journal and retains the member's assignment and session slot.
+5. Worker recovery after process death or a host reboot (phase 3). The host reattaches to the same runner, continues the encrypted journal and retains the member's assignment and session slot. It checks input delivery against the runner and tracks preparation failures separately from failed workers.

@@ -56,6 +56,7 @@ import { buildLaunch, headlessResumeProfile, localWorkerEnvironment } from "./la
 import { channelToken } from "./permission-headless.js";
 import { claudeTurnSignals, HeadlessChannelWorker } from "./permission-headless-worker.js";
 import { SpritePty, type SpriteExit } from "./sprites/member-pty.js";
+import { SpriteInputs, type StoredReceipt } from "./sprites/worker-input.js";
 import { attachSprite, restoreSprite } from "./sprites/worker-recording.js";
 import { spriteArgv } from "./sprites/member-spec.js";
 import { TerminalSnapshots } from "./terminal-snapshot.js";
@@ -110,8 +111,8 @@ type TeamAnswerRequest = Extract<WorkerRequest, { op: "team-answer" }>;
 type TeamPermissionExpansionRequest = Extract<WorkerRequest, { op: "team-permission-expand" }>;
 type SessionPermissionAnswerRequest = Extract<WorkerRequest, { op: "session-permission-answer" }>;
 type DeliveryRequest = Extract<WorkerRequest, { op: "input" | "raw" | "key" | "stop" }>;
-type StoredReceipt = Receipt & { digest: string; result?: AnswerResult };
-const receipts = recovery?.receipts ?? new Map<string, StoredReceipt>();
+const inputs = recovery?.inputs ?? new SpriteInputs();
+const receipts = inputs.receipts;
 const invalidatedTeamPermissionDecisions = new Set<string>();
 const invalidatedSessionPermissionDecisions = new Set<string>();
 const publicReceipt = ({ digest: _digest, ...receipt }: StoredReceipt) =>
@@ -610,15 +611,23 @@ function requestDigest(request: DeliveryRequest | AnswerRequest | TeamAnswerRequ
   return createHash("sha256").update(JSON.stringify(input)).digest("hex");
 }
 
-function deliver(
-  request: DeliveryRequest,
-): Receipt {
+function inputWriter(pty: NonNullable<typeof child>, receipt: StoredReceipt, message?: string) {
+  if (!(pty instanceof SpritePty)) return { delivery: undefined, write: (data: string) => pty.write(data), stop: () => pty.kill("SIGTERM") };
+  const delivery = inputs.begin(receipt, append, message);
+  return {
+    delivery,
+    write: (data: string, final = true) => pty.write(data, delivery.frame(final)),
+    stop: () => pty.kill("SIGTERM", delivery.frame(true)),
+  };
+}
+
+async function deliver(request: DeliveryRequest): Promise<Receipt> {
   const digest = requestDigest(request);
   const previous = receipts.get(request.requestId);
   if (previous) {
     if (previous.digest !== digest)
       throw new Error("Request ID already belongs to different input");
-    if (request.op !== "stop" || !recovery || previous.seq > recovery.state.seq) return publicReceipt(previous);
+    if (request.op !== "stop" || !inputs.retryStop(request.requestId)) return publicReceipt(previous);
   }
   checkControl(request);
   if (handoffReceipt && request.op !== "stop") throw new Error("This session yielded to a team; further input is disabled");
@@ -643,50 +652,34 @@ function deliver(
       "This terminal has not enabled multiline paste. Send one line or use native attach.",
     );
   flush();
-  const intent = append("input-intent", { ...request });
-  const receipt: StoredReceipt = {
-    requestId: request.requestId,
-    state: "uncertain",
-    seq: intent.seq,
-    digest,
-  };
+  const pty = child;
+  const intent = append("input-intent", { ...request, ...(pty instanceof SpritePty ? { spriteDigest: digest } : {}) });
+  const receipt: StoredReceipt = { requestId: request.requestId, state: "uncertain", seq: intent.seq, digest };
   receipts.set(request.requestId, receipt);
+  const message = request.op === "input" && request.submit ? request.text : undefined;
+  const { write, stop, delivery } = inputWriter(pty, receipt, message);
   let retireWaiting = false;
   let endFencedNative = false;
   if (request.op === "input") {
-    child.write(
-      terminal.modes.bracketedPasteMode
-        ? `\x1b[200~${request.text}\x1b[201~`
-        : request.text,
-    );
-    if (request.submit) child.write("\r");
-  } else if (request.op === "raw") child.write(request.text);
+    write(terminal.modes.bracketedPasteMode ? `\x1b[200~${request.text}\x1b[201~` : request.text, !request.submit);
+    if (request.submit) write("\r");
+  } else if (request.op === "raw") write(request.text);
   else if (request.op === "key") {
-    child.write(
-      {
-        interrupt: "\x03",
-        enter: "\r",
-        escape: "\x1b",
-        up: "\x1b[A",
-        down: "\x1b[B",
-        tab: "\t",
-      }[request.key],
-    );
+    write({ interrupt: "\x03", enter: "\r", escape: "\x1b", up: "\x1b[A", down: "\x1b[B", tab: "\t" }[request.key]);
   } else if (permissionChannel?.waiting()) retireWaiting = true;
   else if (nativeRestartHold) {
     transcriptWatch.stopRequested();
     endFencedNative = true;
   } else {
     transcriptWatch.stopRequested();
-    child.kill("SIGTERM");
+    stop();
   }
-  const result = append("input-result", {
-    requestId: request.requestId,
-    state: "delivered",
-    ...(request.op === "input" && request.submit ? { message: request.text } : {}),
-  });
-  receipt.state = "delivered";
-  receipt.seq = result.seq;
+  if (delivery) await delivery.finish();
+  else {
+    const result = append("input-result", { requestId: request.requestId, state: "delivered", message });
+    receipt.state = "delivered";
+    receipt.seq = result.seq;
+  }
   refreshControl(request);
   if (retireWaiting) permissionChannel!.retire("stopped");
   if (endFencedNative) endSession?.();
@@ -721,7 +714,7 @@ async function answer(
   const digest = requestDigest(request);
   const previous = receipts.get(request.requestId);
   if (previous) {
-    if (previous.digest !== digest || (previous.result === undefined && !teamRequest))
+    if (previous.digest !== digest || (previous.result === undefined && !teamRequest && session.runtime?.transport !== "sprite"))
       throw new Error("Request ID already belongs to different input");
     return publicReceipt(previous);
   }
@@ -804,6 +797,7 @@ async function answer(
   flush();
   const intent = append("input-intent", {
     op: "answer",
+    ...(pty instanceof SpritePty ? { spriteDigest: digest } : {}),
     requestId: request.requestId,
     promptId: prompt.id,
     option: chosen.index,
@@ -827,9 +821,10 @@ async function answer(
     state: "uncertain",
     seq: intent.seq,
     digest,
-    ...(teamRequest ? {} : { result: "refused" as AnswerResult }),
+    ...(teamRequest || pty instanceof SpritePty ? {} : { result: "refused" as AnswerResult }),
   };
   receipts.set(request.requestId, receipt);
+  const { write, delivery } = inputWriter(pty, receipt);
   const unchanged = () => {
     const now = screenPrompt();
     return now && hashOf(now.fingerprint) === prompt.hash ? now : null;
@@ -852,14 +847,14 @@ async function answer(
     let result: AnswerResult = "still-open";
     if (yesNo) {
       beforeWrite();
-      pty.write(keys[0]);
+      write(keys[0], false);
       await sleep(40);
       beforeWrite();
-      pty.write("\r");
+      write("\r", true);
     } else {
       for (const key of keys.slice(0, -1)) {
         beforeWrite();
-        pty.write(arrow(key as "up" | "down"));
+        write(arrow(key as "up" | "down"), false);
         await sleep(40);
       }
       let onTarget = false;
@@ -874,7 +869,7 @@ async function answer(
         }
         if (Date.now() >= until) break;
       }
-      if (onTarget) { beforeWrite(); pty.write("\r"); }
+      if (onTarget) { beforeWrite(); write("\r", answerText === undefined); }
       else result = "changed";
     }
     if (result !== "changed")
@@ -885,28 +880,27 @@ async function answer(
           break;
         }
       }
-    if (result === "closed") {
+    const closePrompt = () => {
       if (attention.prompt?.id === prompt.id)
-        record(
-          {
-            kind: "prompt-closed",
-            promptId: prompt.id,
-            reason: "answered-here",
-            label: chosen.label,
-          },
-          "host",
-        );
+        record({ kind: "prompt-closed", promptId: prompt.id, reason: "answered-here", label: chosen.label }, "host");
+    };
+    if (result === "closed") {
+      if (!delivery) closePrompt();
       if (answerText !== undefined) {
         await sleep(150);
         beforeWrite(false);
-        pty.write(
-          terminal.modes.bracketedPasteMode
-            ? `\x1b[200~${answerText}\x1b[201~`
-            : answerText,
-        );
+        write(terminal.modes.bracketedPasteMode ? `\x1b[200~${answerText}\x1b[201~` : answerText, false);
         beforeWrite(false);
-        pty.write("\r");
+        write("\r", true);
       }
+    }
+    if (delivery) {
+      await delivery.finish(result);
+      if (receipt.state !== "delivered") {
+        refreshControl(request);
+        return publicReceipt(receipt);
+      }
+      if (result === "closed") closePrompt();
     }
     record(
       {
@@ -919,14 +913,12 @@ async function answer(
       },
       "host",
     );
-    const done = append("input-result", {
-      requestId: request.requestId,
-      state: "delivered",
-      result,
-    });
-    receipt.state = "delivered";
-    receipt.seq = done.seq;
-    receipt.result = result;
+    if (!delivery) {
+      const done = append("input-result", { requestId: request.requestId, state: "delivered", result });
+      receipt.state = "delivered";
+      receipt.seq = done.seq;
+      receipt.result = result;
+    }
     refreshControl(request);
     return publicReceipt(receipt);
   } catch (error) {
@@ -1526,7 +1518,7 @@ server.listen(workerSocket, async () => {
       assertAntigravityMissionHome(env);
     for (const credential of sessionCredentials(env)) issuedCredentials.add(credential);
     const sprite = remote ? attachSprite(config, {
-      dir, journal, hooks: hooks!, channelRun: () => permissionChannel?.run, recovery, terminal, terminalBarrier,
+      dir, journal, inputs, hooks: hooks!, channelRun: () => permissionChannel?.run, recovery, terminal, terminalBarrier,
       state: () => state, append, flush, checkScreen, persist, recordingFailure, publish, exit: exitWorker,
       checkpoint: () => { spriteJournalSeq = journal.seq; },
       offline: at => { spriteOfflineAt = at; if (at === undefined) resumingSprite = false; },

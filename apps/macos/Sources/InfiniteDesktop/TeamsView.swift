@@ -208,7 +208,7 @@ struct TeamDetailView: View {
 
     private func reviewPanel(_ team: TeamRun) -> some View {
         let checks = team.currentChecks
-        let passed = checks.filter { $0["status"].string == "passed" }.count
+        let passed = checks.filter { !$0["stale"].bool && $0["status"].string == "passed" }.count
         let failed = checks.contains { $0["status"].string == "failed" }
         let (done, total) = team.progress
         let verdict = team.currentVerdict
@@ -343,11 +343,11 @@ struct TeamDetailView: View {
                     HStack(spacing: 6) {
                         Text(([check["command"]["command"].string] + check["command"]["args"].array.map(\.string)).joined(separator: " ")).font(.system(size: 11, design: .monospaced)).lineLimit(1).truncationMode(.middle)
                         Spacer()
-                        if let authority = HonestyAuthority.checkRowAuthority(status: check["status"].string) {
+                        if !check["stale"].bool, let authority = HonestyAuthority.checkRowAuthority(status: check["status"].string) {
                             HonestyBadgeView(authority: authority)
                         }
-                        Text("\(check["status"].string) · revision \(check["revision"].int)\(check["exitCode"] == .null ? "" : " · exit \(check["exitCode"].int)")")
-                            .font(.caption).foregroundStyle(check["status"].string == "passed" ? Color.green : check["status"].string == "failed" ? .red : .secondary)
+                        Text("\(check["status"].string)\(check["stale"].bool ? " (stale)" : "") · revision \(check["revision"].int)\(check["exitCode"] == .null ? "" : " · exit \(check["exitCode"].int)")")
+                            .font(.caption).foregroundStyle(!check["stale"].bool && check["status"].string == "passed" ? Color.green : check["status"].string == "failed" ? .red : .secondary)
                     }
                 }
             }

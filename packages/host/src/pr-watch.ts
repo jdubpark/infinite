@@ -69,6 +69,7 @@ export interface PrWatchPollResult {
 interface StoredWatch {
   registration: PrWatchRegistration;
   seenCommentIds: string[];
+  lastAttemptedAt?: string;
 }
 
 interface RequestReceipt {
@@ -116,6 +117,7 @@ function parseStoredWatch(raw: unknown): StoredWatch | undefined {
     || (reg.lastSeenCommentId !== undefined && typeof reg.lastSeenCommentId !== "string")
     || (reg.lastCheckedAt !== undefined && typeof reg.lastCheckedAt !== "string")
     || (reg.exhaustedReason !== undefined && typeof reg.exhaustedReason !== "string")
+    || (raw.lastAttemptedAt !== undefined && typeof raw.lastAttemptedAt !== "string")
   ) {
     return undefined;
   }
@@ -145,7 +147,11 @@ function parseStoredWatch(raw: unknown): StoredWatch | undefined {
     createdAt: reg.createdAt,
     updatedAt: reg.updatedAt,
   };
-  return { registration, seenCommentIds };
+  return {
+    registration,
+    seenCommentIds,
+    ...(raw.lastAttemptedAt !== undefined ? { lastAttemptedAt: raw.lastAttemptedAt } : {}),
+  };
 }
 
 function parseStoredState(raw: unknown): StoredState {
@@ -412,8 +418,9 @@ export class PrWatchService {
       }
       const currentMs = this.now();
       const minInterval = Math.max(PR_WATCH_POLL_INTERVAL_MS, reg.pollIntervalMs);
-      if (reg.lastCheckedAt !== undefined) {
-        const lastMs = Date.parse(reg.lastCheckedAt);
+      const throttleAt = stored.lastAttemptedAt ?? reg.lastCheckedAt;
+      if (throttleAt !== undefined) {
+        const lastMs = Date.parse(throttleAt);
         if (Number.isFinite(lastMs) && currentMs - lastMs < minInterval) {
           return { id, checked: false, skippedReason: "interval-not-elapsed", emitted: 0, exhausted: false, registration: this.view(reg) };
         }
@@ -424,6 +431,7 @@ export class PrWatchService {
       }
       const since = reg.lastCheckedAt;
       const lastSeenCommentId = reg.lastSeenCommentId;
+      const pollStartedMs = this.now();
       let comments: readonly PrComment[];
       try {
         comments = await fetcher({
@@ -436,14 +444,13 @@ export class PrWatchService {
         });
       } catch (error) {
         if (!this.closed) {
-          const checkedAt = new Date(this.now()).toISOString();
-          const prevReg = structuredClone(stored.registration);
-          stored.registration.lastCheckedAt = checkedAt;
-          stored.registration.updatedAt = checkedAt;
+          const attemptedAt = new Date(this.now()).toISOString();
+          const prevAttemptedAt = stored.lastAttemptedAt;
+          stored.lastAttemptedAt = attemptedAt;
           try {
             this.save();
           } catch {
-            stored.registration = prevReg;
+            stored.lastAttemptedAt = prevAttemptedAt;
           }
         }
         throw error;
@@ -452,8 +459,11 @@ export class PrWatchService {
         return { id, checked: false, skippedReason: "closed", emitted: 0, exhausted: !stored.registration.active, registration: this.view(stored.registration) };
       }
       const checkedAt = new Date(this.now()).toISOString();
+      const overlapWatermark = new Date(Math.max(0, pollStartedMs - 2_000)).toISOString();
+      const nextCursor = since !== undefined && since > overlapWatermark ? since : overlapWatermark;
       const seen = new Set(stored.seenCommentIds);
       let emitted = 0;
+      let hadRecordFailure = false;
       for (const comment of comments) {
         if (!comment || typeof comment.id !== "string") continue;
         const commentId = comment.id.trim();
@@ -477,7 +487,6 @@ export class PrWatchService {
         const prevSeen = [...stored.seenCommentIds];
         stored.seenCommentIds = [...prevSeen, commentId].slice(-MAX_SEEN_COMMENTS);
         activeReg.lastSeenCommentId = commentId;
-        activeReg.lastCheckedAt = checkedAt;
         activeReg.updatedAt = checkedAt;
         activeReg.commentWakesEmitted += 1;
         if (activeReg.commentWakesEmitted >= activeReg.maxCommentWakes) {
@@ -520,11 +529,11 @@ export class PrWatchService {
             stored.registration = {
               ...prevReg,
               lastSeenCommentId: commentId,
-              lastCheckedAt: checkedAt,
               updatedAt: checkedAt,
             };
             this.save();
           } else {
+            hadRecordFailure = true;
             stored.registration = prevReg;
             stored.seenCommentIds = prevSeen;
             this.save();
@@ -538,14 +547,18 @@ export class PrWatchService {
           break;
         }
       }
-      if (stored.registration.lastCheckedAt !== checkedAt || stored.registration.updatedAt !== checkedAt) {
+      const desiredCursor = hadRecordFailure ? stored.registration.lastCheckedAt : nextCursor;
+      if (stored.registration.lastCheckedAt !== desiredCursor || stored.registration.updatedAt !== checkedAt || stored.lastAttemptedAt !== checkedAt) {
         const prevFinish = structuredClone(stored.registration);
-        stored.registration.lastCheckedAt = checkedAt;
+        const prevAttempt = stored.lastAttemptedAt;
+        stored.lastAttemptedAt = checkedAt;
+        if (desiredCursor !== undefined) stored.registration.lastCheckedAt = desiredCursor;
         stored.registration.updatedAt = checkedAt;
         try {
           this.save();
         } catch (error) {
           stored.registration = prevFinish;
+          stored.lastAttemptedAt = prevAttempt;
           throw error;
         }
       }

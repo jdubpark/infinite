@@ -14,7 +14,7 @@ import {
 import { QuotaPoolStore } from "./quota-pools.js";
 import { ContentError } from "./session-content.js";
 import { isEvalSession, type Config, type Project, type Receipt, type Session, type WorkerState } from "./types.js";
-import { unseal, writeSealed } from "./vault.js";
+import { SealedDirectorySyncError, unseal, writeSealed } from "./vault.js";
 import {
   threadSwitchRequestSchema, type AccountRotationReceipt, type ContextHandoffObjectiveHeader, type Thread,
   type ThreadHistoryPage, type ThreadSelection, type ThreadSwitchRequest, type ThreadSwitchResponse,
@@ -88,6 +88,8 @@ interface StoredThread {
   completed: Record<string, string>;
   redispatch?: { sessionId: string; requestId: string };
   discardedTurnKeys?: string[];
+  discardedNativeSessionIds?: string[];
+  discardedPhysicalSessions?: string[];
   consumedHandoffEchoes?: Record<string, string[]>;
 }
 
@@ -433,7 +435,12 @@ export class ThreadService {
       thread.archivedAt ??= session.archivedAt;
       const binding = thread.currentSelection.continuationId &&
         thread.nativeBindings[nativeBindingKey(session.provider, thread.currentSelection.continuationId)];
-      const discovered = session.nativeSession && recordNativeBinding(thread, session.nativeSession, now());
+      const allowNative = Boolean(
+        session.nativeSession
+        && !record.discardedPhysicalSessions?.includes(session.id)
+        && !record.discardedNativeSessionIds?.includes(session.nativeSession.id),
+      );
+      const discovered = allowNative ? recordNativeBinding(thread, session.nativeSession!, now()) : undefined;
       if (changed || (discovered && discovered !== binding)) this.save(record);
       return thread;
     }
@@ -485,11 +492,10 @@ export class ThreadService {
     this.save(record);
   }
 
-  rollbackToTurn(threadId: string, toTurnIndex: number, summary?: string): Thread {
+  private applyRollbackToRecord(record: StoredThread, toTurnIndex: number, summary?: string) {
     if (!Number.isSafeInteger(toTurnIndex) || toTurnIndex < 0) {
       throw new ContentError("Invalid rewind turn index.", 400);
     }
-    const record = this.require(threadId);
     if (record.pending) {
       throw new ContentError("Cannot rewind while a provider switch is in progress.", 409);
     }
@@ -517,11 +523,18 @@ export class ThreadService {
         if (!surviving.has(packetId)) delete record.consumedHandoffEchoes[packetId];
       }
     }
+    const blockedNative = new Set(record.discardedNativeSessionIds ?? []);
+    const blockedSessions = new Set(record.discardedPhysicalSessions ?? []);
+    blockedSessions.add(thread.activeSessionId);
+    for (const turn of discardedTurns) blockedSessions.add(turn.sessionId);
     for (const [bindingKey, binding] of Object.entries(thread.nativeBindings)) {
-      if (binding.lastTurnIndex >= toTurnIndex) {
+      if (binding.lastTurnIndex >= toTurnIndex || blockedSessions.has(binding.sessionId)) {
+        blockedNative.add(binding.nativeSessionId);
         delete thread.nativeBindings[bindingKey];
       }
     }
+    record.discardedNativeSessionIds = [...blockedNative];
+    record.discardedPhysicalSessions = [...blockedSessions];
     thread.receipts.push({
       id: randomUUID(),
       kind: "thread-rewound",
@@ -529,52 +542,92 @@ export class ThreadService {
       summary: summary ?? `[host receipt] Rewound thread conversation before turn ${toTurnIndex}.`,
       to: { ...thread.currentSelection, sessionId: thread.activeSessionId },
     });
-    this.save(record);
-    return structuredClone(thread);
   }
 
-  async relaunchAfterRewind(threadId: string, requestId: string, hooks: ThreadExecutionHooks): Promise<Thread> {
+  rollbackToTurn(threadId: string, toTurnIndex: number, summary?: string): Thread {
+    const record = this.require(threadId);
+    this.applyRollbackToRecord(record, toTurnIndex, summary);
+    this.save(record);
+    return structuredClone(record.thread);
+  }
+
+  async rollbackForRewind(threadId: string, toTurnIndex: number, summary: string, options?: { relaunch: boolean; requestId: string; hooks: ThreadExecutionHooks }): Promise<{ thread: Thread; undo: () => Promise<boolean> }> {
     return this.exclusive(threadId, async () => {
-      const record = this.require(threadId);
-      const { thread } = record;
-      const project = await this.project(thread, hooks);
-      const previousSessionId = thread.activeSessionId;
-      await hooks.stopSession(previousSessionId, deterministicUuid("rewind-stop", JSON.stringify([threadId, requestId])));
-      const freshRecord = this.require(threadId);
-      const freshThread = freshRecord.thread;
-      const selection: ThreadSelection = { ...freshThread.currentSelection };
-      const packetId = deterministicUuid("rewind-handoff", JSON.stringify([threadId, requestId]));
-      const packet = freshThread.turns.length > 0
-        ? prepareContextHandoff(freshThread, selection, { resumedMode: "context-handoff", nativeArgs: [] }, packetId, now())
-        : undefined;
-      const rel = relative(project.path, freshThread.cwd);
-      const cwd = !rel ? undefined : (rel.startsWith("..") || isAbsolute(rel) ? freshThread.cwd : rel);
-      const launched = await hooks.launchSession({
-        ...selection,
-        requestId: deterministicUuid("rewind-launch", JSON.stringify([threadId, requestId])),
-        threadId,
-        projectId: freshThread.projectId,
-        title: freshThread.title,
-        ...(cwd ? { cwd } : {}),
-        prompt: packet ? packet.renderedText : "",
-        ...(packet ? { handoffId: packet.id } : {}),
-        previousSessionId,
-      });
-      const updatedRecord = this.require(threadId);
-      updatedRecord.status = launched.status;
-      updatedRecord.thread.sessionIds.push(launched.id);
-      updatedRecord.thread.activeSessionId = launched.id;
-      updatedRecord.thread.currentSelection = { ...selection, ...(launched.executionLocation ? { executionLocation: launched.executionLocation } : {}) };
-      if (packet) {
-        markHandoffDelivered(updatedRecord.thread, packet.id, launched.id, "injected", now());
+      const saveCommitted = (rec: StoredThread) => {
+        try { this.save(rec); } catch (err) { if (!(err instanceof SealedDirectorySyncError)) throw err; }
+      };
+      const prior = structuredClone(this.require(threadId));
+      const working = structuredClone(prior);
+      this.applyRollbackToRecord(working, toTurnIndex, summary);
+      const mergeLatestPolicy = (target: StoredThread) => {
+        const latest = this.load(threadId);
+        if (latest) {
+          target.thread.autoRotateEnabled = latest.thread.autoRotateEnabled;
+          target.thread.objectiveHeader = structuredClone(latest.thread.objectiveHeader);
+        }
+      };
+      if (!options?.relaunch) {
+        saveCommitted(working);
+        return { thread: structuredClone(working.thread), undo: async () => { const restore = structuredClone(prior); mergeLatestPolicy(restore); saveCommitted(restore); return true; } };
       }
-      const lastRewoundReceipt = [...updatedRecord.thread.receipts].reverse().find(item => item.kind === "thread-rewound");
-      if (lastRewoundReceipt) {
-        lastRewoundReceipt.from = { ...selection, sessionId: previousSessionId };
-        lastRewoundReceipt.to = { ...updatedRecord.thread.currentSelection, sessionId: launched.id };
+      const project = await this.project(prior.thread, options.hooks);
+      const previousSessionId = prior.thread.activeSessionId;
+      let stoppedOld = false, launchedSessionId: string | undefined;
+      const stopReplacement = async (): Promise<boolean> => {
+        if (!launchedSessionId) return true;
+        try {
+          const stoppedRep = await options.hooks.stopSession(launchedSessionId, deterministicUuid("rewind-undo-stop", JSON.stringify([threadId, options.requestId])));
+          return stoppedRep === undefined || stoppedRep.status === "exited";
+        } catch { return false; }
+      };
+      try {
+        const stopped = await options.hooks.stopSession(previousSessionId, deterministicUuid("rewind-stop", JSON.stringify([threadId, options.requestId])));
+        if (stopped !== undefined && stopped.status !== "exited") throw new ContentError("The previous session has not confirmed exit.", 409);
+        stoppedOld = true;
+        mergeLatestPolicy(working);
+        const selection: ThreadSelection = { ...working.thread.currentSelection };
+        const packetId = deterministicUuid("rewind-handoff", JSON.stringify([threadId, options.requestId]));
+        const packet = working.thread.turns.length > 0 ? prepareContextHandoff(working.thread, selection, { resumedMode: "context-handoff", nativeArgs: [] }, packetId, now()) : undefined;
+        const rel = relative(project.path, working.thread.cwd);
+        const cwd = !rel ? undefined : (rel.startsWith("..") || isAbsolute(rel) ? working.thread.cwd : rel);
+        const launched = await options.hooks.launchSession({
+          ...selection, requestId: deterministicUuid("rewind-launch", JSON.stringify([threadId, options.requestId])), threadId,
+          projectId: working.thread.projectId, title: working.thread.title, ...(cwd ? { cwd } : {}),
+          prompt: packet ? packet.renderedText : "", ...(packet ? { handoffId: packet.id } : {}), previousSessionId,
+        });
+        launchedSessionId = launched.id;
+        if (launched.status !== "starting" && launched.status !== "running") throw new ContentError("The replacement session failed to start.", 409);
+        mergeLatestPolicy(working);
+        working.status = launched.status;
+        working.thread.sessionIds.push(launched.id);
+        working.thread.activeSessionId = launched.id;
+        working.thread.currentSelection = { ...selection, ...(launched.executionLocation ? { executionLocation: launched.executionLocation } : {}) };
+        if (packet) { packet.toSessionId = launched.id; markHandoffDelivered(working.thread, packet.id, launched.id, "injected", now()); }
+        const lastRewoundReceipt = [...working.thread.receipts].reverse().find(item => item.kind === "thread-rewound");
+        if (lastRewoundReceipt) {
+          lastRewoundReceipt.from = { ...selection, sessionId: previousSessionId };
+          lastRewoundReceipt.to = { ...working.thread.currentSelection, sessionId: launched.id };
+        }
+        saveCommitted(working);
+        return {
+          thread: structuredClone(working.thread),
+          undo: async () => {
+            if (!(await stopReplacement())) return false;
+            const restore = structuredClone(prior);
+            mergeLatestPolicy(restore);
+            if (stoppedOld) restore.status = "exited";
+            saveCommitted(restore);
+            return true;
+          },
+        };
+      } catch (error) {
+        const repStopped = await stopReplacement();
+        if (launchedSessionId && !repStopped && error && typeof error === "object") {
+          (error as { unconfirmedReplacementWorker?: boolean }).unconfirmedReplacementWorker = true;
+        }
+        if (stoppedOld && repStopped) { const restore = structuredClone(prior); mergeLatestPolicy(restore); restore.status = "exited"; saveCommitted(restore); }
+        throw error;
       }
-      this.save(updatedRecord);
-      return structuredClone(updatedRecord.thread);
     });
   }
 
@@ -594,6 +647,7 @@ export class ThreadService {
   recordNativeSession(sessionId: string, nativeSession: NonNullable<WorkerState["nativeSession"]>) {
     const record = this.forSession(sessionId);
     if (record.thread.activeSessionId !== sessionId) return;
+    if (record.discardedPhysicalSessions?.includes(sessionId) || record.discardedNativeSessionIds?.includes(nativeSession.id)) return;
     const { provider, continuationId } = record.thread.currentSelection;
     const previous = continuationId && record.thread.nativeBindings[nativeBindingKey(provider, continuationId)];
     const binding = recordNativeBinding(record.thread, nativeSession, now());

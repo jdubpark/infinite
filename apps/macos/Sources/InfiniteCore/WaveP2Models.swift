@@ -509,11 +509,11 @@ public enum HonestyAuthority: String, Equatable, Sendable {
         }
         let currentChecks = team.checks.filter { $0["revision"].int == team.revision }
         let nonSetupPassed = currentChecks.contains {
-            $0["phase"].string != "setup" && $0["status"].string == "passed"
+            !$0["stale"].bool && $0["phase"].string != "setup" && $0["status"].string == "passed"
         }
         let unsettledOrFailing = currentChecks.contains {
             let status = $0["status"].string
-            return status == "failed" || status == "running" || status == "interrupted"
+            return $0["stale"].bool || status == "failed" || status == "running" || status == "interrupted"
         }
         return nonSetupPassed && !unsettledOrFailing
     }

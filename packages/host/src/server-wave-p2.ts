@@ -5,6 +5,8 @@ import { promisify } from "node:util";
 import type express from "express";
 import { z } from "zod";
 import type { GoalService } from "./goals.js";
+import { hostEntryId } from "./evidence/host-entries.js";
+import { workerCall } from "./ipc.js";
 import type { Manager } from "./manager.js";
 import type { PrComment } from "./pr-watch.js";
 import { PrWatchService, type FetchPrComments } from "./pr-watch.js";
@@ -52,20 +54,22 @@ async function resolveCheckoutRoot(dir: string): Promise<string> {
 }
 
 const defaultGhFetchPrComments: FetchPrComments = async ({ repoSlug, prNumber, since }) => {
-  const query = since ? `?per_page=50&since=${encodeURIComponent(since)}` : "?per_page=50";
-  const endpoints = [
-    `repos/${repoSlug}/issues/${prNumber}/comments${query}`,
-    `repos/${repoSlug}/pulls/${prNumber}/comments${query}`,
+  const basePaths = [
+    `repos/${repoSlug}/issues/${prNumber}/comments`,
+    `repos/${repoSlug}/pulls/${prNumber}/comments`,
   ];
   const collected = new Map<string, PrComment>();
-  for (const endpoint of endpoints) {
-    const out = await execFileAsync("gh", ["api", "-H", "Accept: application/vnd.github+json", endpoint], {
-      timeout: 15_000,
-      maxBuffer: 4 * 1024 * 1024,
-    });
-    const parsed: unknown = JSON.parse(out.stdout || "[]");
-    if (!Array.isArray(parsed)) continue;
-    for (const entry of parsed) {
+  for (const basePath of basePaths) {
+    for (let page = 1; page <= 40 && collected.size < 1000; page += 1) {
+      const sinceParam = since ? `&since=${encodeURIComponent(since)}` : "";
+      const endpoint = `${basePath}?per_page=25&page=${page}${sinceParam}`;
+      const out = await execFileAsync("gh", ["api", "-H", "Accept: application/vnd.github+json", endpoint], {
+        timeout: 15_000,
+        maxBuffer: 16 * 1024 * 1024,
+      });
+      const parsed: unknown = JSON.parse(out.stdout || "[]");
+      if (!Array.isArray(parsed) || parsed.length === 0) break;
+      for (const entry of parsed) {
       if (!entry || typeof entry !== "object") continue;
       const obj = entry as Record<string, unknown>;
       const rawId = obj.node_id ?? obj.id;
@@ -76,13 +80,16 @@ const defaultGhFetchPrComments: FetchPrComments = async ({ repoSlug, prNumber, s
       const author = typeof userObj?.login === "string" ? userObj.login : undefined;
       const commit = typeof obj.commit_id === "string" ? obj.commit_id : undefined;
       const createdAt = typeof obj.created_at === "string" ? obj.created_at : undefined;
-      collected.set(id, {
-        id,
-        body,
-        ...(author ? { author } : {}),
-        ...(commit ? { commit } : {}),
-        ...(createdAt ? { createdAt } : {}),
-      });
+        collected.set(id, {
+          id,
+          body,
+          ...(author ? { author } : {}),
+          ...(commit ? { commit } : {}),
+          ...(createdAt ? { createdAt } : {}),
+        });
+        if (collected.size >= 1000) break;
+      }
+      if (parsed.length < 25) break;
     }
   }
   return [...collected.values()].sort((a, b) => (a.createdAt ?? "").localeCompare(b.createdAt ?? "") || a.id.localeCompare(b.id));
@@ -208,6 +215,185 @@ export function createWaveP2Runtime(input: {
   teams.usePrePushGuard((projectId, branch) => {
     prWatch.assertBranchPushAllowed(projectId, branch);
   });
+
+  const cachedStaleCheckIds = new Set<string>();
+  const cachedStaleEntryIds = new Set<string>();
+  const registerStaleCheckId = (staleId: string) => {
+    cachedStaleCheckIds.add(staleId);
+    const parts = staleId.split(":");
+    if (parts.length === 4 && parts[0] === "team-check" && parts[1] && /^\d+$/.test(parts[3]!)) {
+      cachedStaleEntryIds.add(hostEntryId(parts[1], "check", `check:${parts[3]}`));
+    }
+  };
+  for (const threadId of checkpoints.listThreadIds()) {
+    try {
+      for (const staleId of checkpoints.list(threadId).staleCheckReceiptIds) registerStaleCheckId(staleId);
+    } catch {}
+  }
+  const decorateTeam = <T extends { id: string; checks: readonly { revision: number; status: string }[] }>(run: T): T => {
+    if (cachedStaleCheckIds.size === 0 || run.checks.length === 0) return run;
+    let changed = false;
+    const nextChecks = run.checks.map((chk, idx) => {
+      if (!cachedStaleCheckIds.has(`team-check:${run.id}:${chk.revision}:${idx}`)) return chk;
+      changed = true;
+      return { ...chk, stale: true };
+    });
+    return changed ? { ...run, checks: nextChecks } : run;
+  };
+  const decorateTeamEntry = <T extends { head: { entryId: string; authority: string; state: string } }>(detail: T): T =>
+    cachedStaleEntryIds.size > 0 && cachedStaleEntryIds.has(detail.head.entryId)
+      ? { ...detail, head: { ...detail.head, authority: "claim", state: "superseded" } }
+      : detail;
+  const decorateTeamEntries = <T extends { entries: readonly { entryId: string; authority: string; state: string }[] }>(page: T): T => {
+    if (cachedStaleEntryIds.size === 0 || page.entries.length === 0) return page;
+    let changed = false;
+    const entries = page.entries.map(item => {
+      if (!cachedStaleEntryIds.has(item.entryId)) return item;
+      changed = true;
+      return { ...item, authority: "claim", state: "superseded" };
+    });
+    return changed ? { ...page, entries } : page;
+  };
+
+  type OpenAutoTurn = {
+    turnIndex: number;
+    sessionId: string;
+    cwd: string;
+    sawWorking: boolean;
+    priorAttentionSince?: string;
+    dispatchedSeq?: number;
+    dispatchedAtMs?: number;
+    closing?: Promise<void>;
+  };
+  const idleWindowMs = Math.max(50, config.attention?.idleAfterMs ?? 250);
+  const OUTPUT_OR_MESSAGE_EVENTS = new Set(["output", "message"]);
+  const hasTurnOutputAfter = (sessionId: string, dispatchedSeq: number | undefined): boolean => {
+    if (dispatchedSeq === undefined) return false;
+    try { return manager.events(sessionId, dispatchedSeq, 16, OUTPUT_OR_MESSAGE_EVENTS).events.length > 0; }
+    catch { return false; }
+  };
+  const openAutoTurns = new Map<string, OpenAutoTurn>();
+  const closeOpenAutoTurn = (threadId: string, expectedTurnIndex?: number): Promise<void> => {
+    const open = openAutoTurns.get(threadId);
+    if (!open || (expectedTurnIndex !== undefined && open.turnIndex !== expectedTurnIndex)) return Promise.resolve();
+    if (open.closing) return open.closing;
+    open.closing = checkpoints
+      .capturePostTurn({ threadId, sessionId: open.sessionId, turnIndex: open.turnIndex, cwd: open.cwd })
+      .then(() => {
+        if (openAutoTurns.get(threadId) === open) openAutoTurns.delete(threadId);
+      })
+      .catch(err => {
+        if (err instanceof ContentError && err.status === 404) {
+          if (openAutoTurns.get(threadId) === open) openAutoTurns.delete(threadId);
+        } else {
+          open.closing = undefined;
+        }
+      });
+    return open.closing;
+  };
+  const isTurnCompletionAttention = (attention?: { state?: string; prompt?: unknown }): boolean =>
+    Boolean(attention && !attention.prompt && (attention.state === "turn-finished" || attention.state === "idle"));
+
+  waveP1.useTurnLifecycle?.({
+    beforeUserTurn: async ctx => {
+      await closeOpenAutoTurn(ctx.threadId);
+      const existing = checkpoints.getCheckpoint(ctx.threadId, ctx.turnIndex);
+      if (existing && !existing.stale) return false;
+      const captured = await checkpoints.captureBaseline({
+        threadId: ctx.threadId,
+        sessionId: ctx.sessionId,
+        projectId: ctx.projectId,
+        cwd: ctx.cwd,
+        turnIndex: ctx.turnIndex,
+      }).then(() => true).catch(() => false);
+      if (captured) {
+        openAutoTurns.set(ctx.threadId, {
+          turnIndex: ctx.turnIndex,
+          sessionId: ctx.sessionId,
+          cwd: ctx.cwd,
+          sawWorking: ctx.priorAttentionSince === undefined,
+          ...(ctx.priorAttentionSince !== undefined ? { priorAttentionSince: ctx.priorAttentionSince } : {}),
+        });
+      }
+      return captured;
+    },
+    abortUserTurn: async (threadId, turnIndex) => {
+      const open = openAutoTurns.get(threadId);
+      if (open && open.turnIndex === turnIndex && !open.closing) openAutoTurns.delete(threadId);
+      await checkpoints.discardUnfinishedBaseline(threadId, turnIndex).catch(() => {});
+    },
+    onTurnDispatched: (threadId, dispatchedSeq) => {
+      const open = openAutoTurns.get(threadId);
+      if (open) {
+        open.dispatchedSeq = dispatchedSeq;
+        open.dispatchedAtMs = Date.now();
+      }
+    },
+    afterListingRow: (row, threadId) => {
+      const open = openAutoTurns.get(threadId);
+      if (!open || open.closing || row.id !== open.sessionId) return;
+      if (row.status === "exited" || row.status === "recording-error") {
+        void closeOpenAutoTurn(threadId, open.turnIndex);
+        return;
+      }
+      if (row.status !== "running" || !isTurnCompletionAttention(row.attention)) {
+        if (row.attention?.state === "working") open.sawWorking = true;
+        return;
+      }
+      const quietElapsed = open.dispatchedAtMs !== undefined && Date.now() - open.dispatchedAtMs >= idleWindowMs;
+      const outputProgressed = quietElapsed && open.dispatchedSeq !== undefined && typeof row.seq === "number" && row.seq > open.dispatchedSeq && hasTurnOutputAfter(row.id, open.dispatchedSeq);
+      const sinceProgressed = open.priorAttentionSince !== undefined && row.attention?.since !== undefined && row.attention.since !== open.priorAttentionSince;
+      if (open.sawWorking || outputProgressed || sinceProgressed) void closeOpenAutoTurn(threadId, open.turnIndex);
+    },
+  });
+
+  const flushAutoCheckpoint = async (threadId: string, activeSessionId: string) => {
+    const open = openAutoTurns.get(threadId);
+    if (!open || open.sessionId !== activeSessionId) return;
+    if (open.closing) { await open.closing; return; }
+    try {
+      let live = await manager.state(activeSessionId);
+      if (live.status === "exited" || live.status === "recording-error") {
+        await closeOpenAutoTurn(threadId, open.turnIndex);
+        return;
+      }
+      if (live.status !== "running" || !isTurnCompletionAttention(live.attention)) {
+        if (live.attention.state === "working") open.sawWorking = true;
+        return;
+      }
+      let thread = waveP1.threads.getThread(threadId);
+      let hasAssistant = Boolean(thread?.turns.some(t => t.role === "assistant" && t.turnIndex > open.turnIndex));
+      let sinceProgressed = open.priorAttentionSince !== undefined && live.attention.since !== open.priorAttentionSince;
+      let outputProgressed = hasTurnOutputAfter(activeSessionId, open.dispatchedSeq);
+      if (!open.sawWorking && !hasAssistant && !sinceProgressed && open.dispatchedSeq !== undefined) {
+        if (!outputProgressed) {
+          await workerCall(manager.socketTarget, activeSessionId, { op: "snapshot" }).catch(() => undefined);
+          outputProgressed = hasTurnOutputAfter(activeSessionId, open.dispatchedSeq);
+        }
+        if (outputProgressed && open.dispatchedAtMs !== undefined) {
+          const waitMs = Math.min(400, Math.max(0, idleWindowMs - (Date.now() - open.dispatchedAtMs)));
+          if (waitMs > 0) await new Promise(resolveWait => setTimeout(resolveWait, waitMs));
+        }
+        live = await manager.state(activeSessionId);
+        if (live.status === "exited" || live.status === "recording-error") {
+          await closeOpenAutoTurn(threadId, open.turnIndex);
+          return;
+        }
+        if (live.status !== "running" || !isTurnCompletionAttention(live.attention)) {
+          if (live.attention.state === "working") open.sawWorking = true;
+          return;
+        }
+        thread = waveP1.threads.getThread(threadId);
+        hasAssistant = Boolean(thread?.turns.some(t => t.role === "assistant" && t.turnIndex > open.turnIndex));
+        sinceProgressed = open.priorAttentionSince !== undefined && live.attention.since !== open.priorAttentionSince;
+        outputProgressed = hasTurnOutputAfter(activeSessionId, open.dispatchedSeq)
+          && (open.dispatchedAtMs === undefined || Date.now() - open.dispatchedAtMs >= idleWindowMs);
+      }
+      if (open.sawWorking || hasAssistant || outputProgressed || sinceProgressed) {
+        await closeOpenAutoTurn(threadId, open.turnIndex);
+      }
+    } catch {}
+  };
 
   const buildSwarmTimeline = async () => {
     const rawFrames: Omit<SwarmMilestoneFrame, "seq">[] = [];
@@ -359,11 +545,24 @@ export function createWaveP2Runtime(input: {
     teams,
     goals,
     buildSwarmTimeline,
+    decorateTeam,
+    decorateTeamEntry,
+    decorateTeamEntries,
+    flushAutoCheckpoint,
+    clearAutoCheckpoint(threadId: string, expectedTurnIndex?: number) {
+      const open = openAutoTurns.get(threadId);
+      if (!open) return;
+      if (expectedTurnIndex === undefined || open.turnIndex === expectedTurnIndex) openAutoTurns.delete(threadId);
+    },
+    recordStaleChecks(ids: readonly string[]) {
+      for (const staleId of ids) registerStaleCheckId(staleId);
+    },
     start() {
       prWatch.start();
     },
     purgeDeletedSession(sessionId: string) {
       const threadId = waveP1.threads.threadIdForSession(sessionId);
+      openAutoTurns.delete(threadId);
       void sideChats.removeWorktree(threadId).catch(() => {});
     },
     close() {
@@ -407,6 +606,7 @@ export function registerWaveP2Routes(
       try {
         const targetId = uuidSchema.parse(req.params.id);
         const thread = await waveP1.ensureThreadBySessionOrThreadId(targetId);
+        await waveP2.flushAutoCheckpoint(thread.id, thread.activeSessionId);
         res.json(waveP2.checkpoints.list(thread.id));
       } catch (error) {
         respondWaveP2Error(error, res, next);
@@ -418,6 +618,7 @@ export function registerWaveP2Routes(
         const targetId = uuidSchema.parse(req.params.id);
         const body = checkpointCaptureBodySchema.parse(req.body ?? {});
         const thread = await waveP1.ensureThreadBySessionOrThreadId(targetId);
+        await waveP2.flushAutoCheckpoint(thread.id, thread.activeSessionId);
         const session = manager.meta(thread.activeSessionId).session;
         const record = body.phase === "baseline"
           ? await waveP2.checkpoints.captureBaseline({
@@ -434,6 +635,7 @@ export function registerWaveP2Routes(
               cwd: session.cwd,
               ...(body.externalHeadCommits ? { externalHeadCommits: body.externalHeadCommits } : {}),
             });
+        waveP2.clearAutoCheckpoint(thread.id, body.turnIndex);
         res.status(201).json(record);
       } catch (error) {
         respondWaveP2Error(error, res, next);
@@ -445,6 +647,7 @@ export function registerWaveP2Routes(
         const targetId = uuidSchema.parse(req.params.id);
         const turnIndex = z.coerce.number().int().min(0).max(100_000).parse(req.params.turnIndex);
         const thread = await waveP1.ensureThreadBySessionOrThreadId(targetId);
+        await waveP2.flushAutoCheckpoint(thread.id, thread.activeSessionId);
         const diff = await waveP2.checkpoints.diffTurn(thread.id, turnIndex);
         res.json(diff);
       } catch (error) {
@@ -457,6 +660,7 @@ export function registerWaveP2Routes(
         const targetId = uuidSchema.parse(req.params.id);
         const body = threadRewindRequestSchema.parse(req.body);
         const initialThread = await waveP1.ensureThreadBySessionOrThreadId(targetId);
+        await waveP2.flushAutoCheckpoint(initialThread.id, initialThread.activeSessionId);
         let wasRunningBeforeRollback = false;
 
         const receipt = await waveP2.checkpoints.rewind(initialThread.id, body, {
@@ -466,7 +670,7 @@ export function registerWaveP2Routes(
             const liveSession = manager.meta(latestThread.activeSessionId).session;
             const liveState = await manager.state(latestThread.activeSessionId);
             if (latestThread.departing || latestThread.archivedAt || liveSession.departing) return false;
-            if (liveState.status === "starting") return false;
+            if (liveState.status !== "running" && liveState.status !== "exited") return false;
             if (
               liveState.status === "running"
               && (
@@ -483,11 +687,25 @@ export function registerWaveP2Routes(
           },
           checkCheckoutIsolation: async ({ tId: _ignore, ...iso }: { threadId: string; sessionId: string; projectId: string; cwd: string } & { tId?: never }) => {
             const latestThread = waveP1.threads.getThread(iso.threadId) ?? initialThread;
+            if (iso.projectId !== latestThread.projectId) {
+              return { isolated: false, reason: "Checkpoint belongs to a different project." };
+            }
+            const ownerProject = config.projects.find(item => item.id === latestThread.projectId);
+            if (!ownerProject) {
+              return { isolated: false, reason: "Checkpoint project is unknown." };
+            }
             if (waveP2.teams.activeForProject(iso.projectId) || waveP2.goals.activeForProject(iso.projectId)) {
               return { isolated: false, reason: "An active team or goal holds this project checkout." };
             }
             let targetRoot: string;
-            try { targetRoot = await resolveCheckoutRoot(iso.cwd); } catch { return { isolated: false, reason: "Target checkout directory is unavailable." }; }
+            try {
+              const projectRoot = realpathSync(ownerProject.path);
+              const resolvedTarget = realpathSync(iso.cwd);
+              if (resolvedTarget !== projectRoot && !resolvedTarget.startsWith(projectRoot.endsWith(sep) ? projectRoot : `${projectRoot}${sep}`)) {
+                return { isolated: false, reason: "Checkpoint directory lies outside the thread project." };
+              }
+              targetRoot = await resolveCheckoutRoot(resolvedTarget);
+            } catch { return { isolated: false, reason: "Target checkout directory is unavailable." }; }
             const rows = await manager.list();
             const threadSessionSet = new Set(latestThread.sessionIds);
             for (const other of rows) {
@@ -503,14 +721,14 @@ export function registerWaveP2Routes(
             return { isolated: true };
           },
           rollbackConversation: async (tId, turnIndex) => {
-            waveP1.threads.rollbackToTurn(
+            waveP2.clearAutoCheckpoint(tId);
+            const rolled = await waveP1.threads.rollbackForRewind(
               tId,
               turnIndex,
               `[host receipt] Rewound thread via Edit from here (${body.mode}) before turn ${turnIndex}.`,
+              { relaunch: wasRunningBeforeRollback, requestId: body.requestId, hooks: waveP1.threadHooks },
             );
-            if (wasRunningBeforeRollback) {
-              await waveP1.threads.relaunchAfterRewind(tId, body.requestId, waveP1.threadHooks);
-            }
+            return { undo: rolled.undo };
           },
           invalidateAfterTurn: async (tId, turnIndex) => {
             const latestThread = waveP1.threads.getThread(tId) ?? initialThread;
@@ -531,6 +749,7 @@ export function registerWaveP2Routes(
             return [...new Set([...receiptIds, ...checkIds])];
           },
         });
+        waveP2.recordStaleChecks(receipt.invalidatedCheckReceiptIds);
         const finalThread = waveP1.threads.getThread(initialThread.id);
         res.json(finalThread ? { ...receipt, sessionId: finalThread.activeSessionId } : receipt);
       } catch (error) {
@@ -585,8 +804,13 @@ export function registerWaveP2Routes(
               throw new ContentError("Cannot promote side chat into an archived or departing thread.", 409);
             }
             if (ctx.mode === "input") {
-              await manager.deliverThreadInput(latestThread.activeSessionId, ctx.requestId, ctx.text, true);
-              waveP1.recordDirectInput(latestThread.activeSessionId, ctx.requestId, ctx.text);
+              await waveP1.runCapturedDirectInput(
+                latestThread.activeSessionId,
+                ctx.requestId,
+                ctx.text,
+                true,
+                () => manager.deliverThreadInput(latestThread.activeSessionId, ctx.requestId, ctx.text, true),
+              );
               return;
             }
             waveP1.followUps.enqueue(latestThread.id, latestThread.activeSessionId, {

@@ -150,17 +150,18 @@ function teamChecksSummary(team: TeamRun | TeamListItem) {
   let interrupted = 0;
   const lines: string[] = [];
   for (const c of list) {
-    if (c.status === "passed") {
+    const isStale = Boolean("stale" in c && (c as { stale?: boolean }).stale);
+    if (c.status === "passed" && !isStale) {
       passed += 1;
       if (c.phase !== "setup") nonSetupPassed += 1;
     } else if (c.status === "failed") failed += 1;
     else if (c.status === "running") running += 1;
-    else if (c.status === "interrupted") interrupted += 1;
+    else if (c.status === "interrupted" || isStale) interrupted += 1;
     const cmd = [c.command.command, ...c.command.args].join(" ");
     const exit = "exitCode" in c && c.exitCode != null ? ` exit ${c.exitCode}` : "";
     const commit = "headCommit" in c && c.headCommit ? ` @ ${String(c.headCommit).slice(0, 7)}` : "";
-    const tag = c.status === "running" ? "[agent claim]" : "[host receipt]";
-    lines.push(`${tag} check ${c.status}${exit}${commit}: ${cmd}`);
+    const tag = c.status === "running" || isStale ? "[agent claim]" : "[host receipt]";
+    lines.push(`${tag} check ${isStale ? `${c.status} (stale)` : c.status}${exit}${commit}: ${cmd}`);
   }
   return { passed, nonSetupPassed, failed, running, interrupted, lines };
 }
@@ -472,7 +473,7 @@ export function buildTuiSwarmModel(state: TuiState): TuiSwarmModel {
         unread: entry.seq > lastSeenSeq, needsYou: entry.kind === "blocker" || mentions.some(m => m.toLowerCase() === "@owner"),
         isSprite: Boolean(hab?.isSprite), summary: cleanTuiText(entry.summary),
         editedFiles: [...new Set([...(entry.paths ?? []), ...extracted.files])],
-        checkLines: entry.kind === "check" ? [`[host receipt] ${cleanTuiText(entry.summary)}`, ...checks.lines] : checks.lines,
+        checkLines: entry.kind === "check" ? [`${postAuth === "receipt" ? "[host receipt]" : "[agent claim]"} ${cleanTuiText(entry.summary)}`, ...checks.lines] : checks.lines,
         ...(hab?.previewUrl ? { previewUrl: hab.previewUrl } : {}),
         focusTarget: team ? { kind: "team", id: team.id, title: team.title, projectLabel: team.projectId } : { kind: "team", id: runId, title: `Team ${shortTuiId(runId)}`, projectLabel: "team" },
       });

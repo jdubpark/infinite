@@ -430,7 +430,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   };
   const live = new LiveFeed({
     sessions: async () => ({ sessions: await listSessions() }),
-    teams: () => ({ teams: teams.list() }),
+    teams: () => ({ teams: teams.list().map(run => waveP2.decorateTeam(run)) }),
     session: sessionDetail,
     events: (sessionId, after) => sessionEvents(sessionId, after),
   });
@@ -955,7 +955,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
       throw error;
     }
   });
-  app.get("/api/teams", (req, res) => res.json({ teams: z.enum(["full", "list"]).default("full").parse(req.query.view) === "list" ? teams.listItems() : teams.list() }));
+  app.get("/api/teams", (req, res) => res.json({ teams: (z.enum(["full", "list"]).default("full").parse(req.query.view) === "list" ? teams.listItems() : teams.list()).map(waveP2.decorateTeam) }));
   app.get("/api/goals", (_req, res) => res.json({ goals: goals.list() }));
   app.get("/api/goals/:id", (req, res) => res.json(goals.get(id.parse(req.params.id))));
   objectiveRoutes(app, { goals, teams }, requireRole(["owner", "controller", "viewer"]), requireRole(["owner"]));
@@ -1157,7 +1157,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   });
   app.get("/api/decision-queue", async (_req, res) => res.json(await readDecisionQueue({ manager, cmux, permissions: sessionPermissions, teams, goals, missions })));
   registerDigestRoute(app, { teams, goals, missions, fuse, halt });
-  app.get("/api/teams/:id", (req, res) => res.json(teams.get(id.parse(req.params.id))));
+  app.get("/api/teams/:id", (req, res) => res.json(waveP2.decorateTeam(teams.get(id.parse(req.params.id)))));
   const contextTouches = new ContextTouches({
     read: (sessionId, after) => manager.events(sessionId, after, 200, new Set(["signal"])),
     areas: projectId => repositoryGraphs?.areas(projectId),
@@ -1194,19 +1194,19 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   app.get("/api/teams/:id/entries", (req, res) => {
     const query = entryQuery.parse(req.query);
     const kinds = query.kind === undefined ? undefined : Array.isArray(query.kind) ? query.kind : [query.kind];
-    return entryRead(req, res, runId => blackboard.list(runId, {
+    return entryRead(req, res, runId => waveP2.decorateTeamEntries(blackboard.list(runId, {
       ...(kinds ? { kinds } : {}),
       ...(query.task ? { taskId: query.task } : {}),
       ...(query.since !== undefined ? { since: query.since } : {}),
       ...(query.limit !== undefined ? { limit: query.limit } : {}),
-    }));
+    })));
   });
   app.get("/api/teams/:id/entries/:entryId", (req, res) => {
     const entryId = id.parse(req.params.entryId);
     return entryRead(req, res, runId => {
       const found = blackboard.get(runId, entryId);
       if (!found) throw new TeamError(404, "entry-not-found", "Entry not found.");
-      return found;
+      return waveP2.decorateTeamEntry(found);
     });
   });
   const entryWithdrawBody = z.object({ requestId: z.uuid() }).strict();
@@ -1496,7 +1496,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     }
     const { backend: _backend, ...nativeRequest } = request;
     scheduleGraphForSession(request.projectId);
-    const created = await startInProject(request.projectId, () => manager.create(nativeRequest, "owner"));
+    const created = await startInProject(request.projectId, () => waveP1.runCapturedInitialCreate(nativeRequest, () => manager.create(nativeRequest, "owner")));
     if (!created.team) waveP1.threads.ensureThreadForSession(created);
     res.status(201).json(withoutCodeMode(waveP1.decorateSession(created)));
   });
@@ -1764,12 +1764,8 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
         return void res.status(409).json({ code: "departing", error: "This session has moved to another location." });
       const body = inputSchema.parse(req.body);
       try {
-        const receipt = await workerCall<Receipt>(manager.socketTarget, sessionId, {
-          op: "input",
-          ...body,
-          ...await inputAuthority(sessionId, res),
-        });
-        if (body.submit) waveP1.recordDirectInput(sessionId, body.requestId, body.text);
+        const authority = await inputAuthority(sessionId, res);
+        const receipt = await waveP1.runCapturedDirectInput(sessionId, body.requestId, body.text, Boolean(body.submit), () => workerCall<Receipt>(manager.socketTarget, sessionId, { op: "input", ...body, ...authority }));
         res.json(receipt);
       } catch (error) {
         if ((error as WorkerError).code === "prompt-open")

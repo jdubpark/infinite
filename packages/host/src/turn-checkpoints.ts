@@ -10,7 +10,7 @@ import { z } from "zod";
 import { deterministicUuid } from "./intake-types.js";
 import { KeyedQueue, mapConcurrent } from "./keyed-queue.js";
 import { ContentError } from "./session-content.js";
-import { unsealWith, writeSealed } from "./vault.js";
+import { SealedDirectorySyncError, unsealWith, writeSealed } from "./vault.js";
 import {
   THREAD_REWIND_MODES, TURN_CHECKPOINT_STATUSES, threadRewindRequestSchema,
   type ThreadRewindReceipt, type ThreadRewindRequest, type TurnCheckpointFileEntry,
@@ -84,7 +84,7 @@ export interface TurnRewindHooks {
   sessionId?: string;
   canRollbackConversation(threadId: string, turnIndex: number): MaybePromise<boolean>;
   checkCheckoutIsolation(input: CheckoutIsolationCheck): MaybePromise<CheckoutIsolationResult>;
-  rollbackConversation(threadId: string, turnIndex: number): MaybePromise<void>;
+  rollbackConversation(threadId: string, turnIndex: number): MaybePromise<void | { undo?: () => MaybePromise<boolean | void> }>;
   invalidateAfterTurn?(threadId: string, turnIndex: number): MaybePromise<string[]>;
 }
 export interface TurnCheckpointListView {
@@ -663,6 +663,24 @@ export class TurnCheckpointService {
     });
   }
 
+  discardUnfinishedBaseline(rawThreadId: string, rawTurnIndex: number): Promise<void> {
+    const threadId = assertValidThreadId(rawThreadId);
+    const turnIndex = assertValidTurnIndex(rawTurnIndex);
+    return threadQueue.enqueue(this.file(threadId), async () => {
+      const store = this.load(threadId);
+      const target = store.checkpoints.find(item => item.turnIndex === turnIndex);
+      if (!target || target.postTurnCommit || target.stale) return;
+      if (store.baselineIndexTrees) delete store.baselineIndexTrees[target.id];
+      store.checkpoints = store.checkpoints.filter(item => item.id !== target.id);
+      try { this.save(store); } catch (err) { if (!(err instanceof SealedDirectorySyncError)) throw err; }
+      try {
+        const root = await repositoryRoot(target.cwd);
+        await git(root, ["update-ref", "--no-deref", "-d", baselineRefName(threadId, turnIndex)]).catch(() => {});
+        await git(root, ["update-ref", "--no-deref", "-d", indexRefName(threadId, turnIndex)]).catch(() => {});
+      } catch {}
+    });
+  }
+
   capturePostTurn(input: CapturePostTurnInput): Promise<TurnCheckpointRecord> {
     const threadId = assertValidThreadId(input.threadId);
     const turnIndex = assertValidTurnIndex(input.turnIndex);
@@ -745,6 +763,8 @@ export class TurnCheckpointService {
       }
 
       let restoredCommit: string | undefined;
+      let preRewindRecovery: { root: string; commit: string; indexTree: string } | undefined;
+      let rollbackUndo: (() => MaybePromise<boolean | void>) | undefined;
       const newlyFilesRewoundIds: string[] = [];
       if (request.mode === "conversation-and-files") {
         const root = await repositoryRoot(target!.cwd);
@@ -769,56 +789,77 @@ export class TurnCheckpointService {
             await scopedRewindWorkingTreeAndIndex(
               root, rewoundCheckpoints, preRewind, target!.headCommitBefore, targetBaselineIndexTree,
             );
-            await hooks.rollbackConversation(id, request.turnIndex);
+            const rb = await hooks.rollbackConversation(id, request.turnIndex);
+            rollbackUndo = rb && typeof rb === "object" ? rb.undo : undefined;
             for (const cp of rewoundCheckpoints) newlyFilesRewoundIds.push(cp.id);
+            preRewindRecovery = { root, commit: preRewind.commit, indexTree: preRewind.indexTree };
           } catch (error) {
-            await restoreWorkingTreeAndIndex(root, preRewind.commit, preRewind.indexTree).catch(() => {});
+            if (!(error as { unconfirmedReplacementWorker?: boolean })?.unconfirmedReplacementWorker) {
+              await restoreWorkingTreeAndIndex(root, preRewind.commit, preRewind.indexTree).catch(() => {});
+            }
             throw error;
           }
           restoredCommit = target!.baselineCommit;
         });
       } else {
-        await hooks.rollbackConversation(id, request.turnIndex);
+        const rb = await hooks.rollbackConversation(id, request.turnIndex);
+        rollbackUndo = rb && typeof rb === "object" ? rb.undo : undefined;
       }
 
-      const freshStore = this.load(id);
-      if (newlyFilesRewoundIds.length) {
-        freshStore.filesRewoundCheckpointIds = [
-          ...new Set([...(freshStore.filesRewoundCheckpointIds ?? []), ...newlyFilesRewoundIds]),
-        ];
-      }
-      const staleReason = `Invalidated by rewind to turn ${request.turnIndex} (${request.mode}).`;
-      const invalidatedCheckpointIds: string[] = [];
-      for (const checkpoint of freshStore.checkpoints) {
-        if (checkpoint.turnIndex >= request.turnIndex) {
-          checkpoint.stale = true;
-          checkpoint.staleReason = staleReason;
-          invalidatedCheckpointIds.push(checkpoint.id);
+      try {
+        const freshStore = this.load(id);
+        if (newlyFilesRewoundIds.length) {
+          freshStore.filesRewoundCheckpointIds = [
+            ...new Set([...(freshStore.filesRewoundCheckpointIds ?? []), ...newlyFilesRewoundIds]),
+          ];
         }
+        const staleReason = `Invalidated by rewind to turn ${request.turnIndex} (${request.mode}).`;
+        const invalidatedCheckpointIds: string[] = [];
+        for (const checkpoint of freshStore.checkpoints) {
+          if (checkpoint.turnIndex >= request.turnIndex) {
+            checkpoint.stale = true;
+            checkpoint.staleReason = staleReason;
+            invalidatedCheckpointIds.push(checkpoint.id);
+          }
+        }
+
+        const invalidatedCheckReceiptIds = [...new Set(await hooks.invalidateAfterTurn?.(id, request.turnIndex) ?? [])];
+        freshStore.staleCheckReceiptIds = [...new Set([...freshStore.staleCheckReceiptIds, ...invalidatedCheckReceiptIds])];
+
+        const sessionId = target?.sessionId ?? hooks.sessionId ?? freshStore.checkpoints.at(-1)?.sessionId ?? id;
+        const rewoundAt = now();
+        const summaryParts = [`[host receipt] Rewound thread to turn ${request.turnIndex} (${request.mode})`];
+        if (restoredCommit) summaryParts.push(`restored checkout to ${restoredCommit.slice(0, 12)}`);
+        if (invalidatedCheckReceiptIds.length) {
+          summaryParts.push(`marked ${invalidatedCheckReceiptIds.length} check receipt(s) stale`);
+        }
+
+        const receipt: ThreadRewindReceipt = {
+          id: deterministicUuid("turn-rewind", JSON.stringify([id, request.requestId])),
+          requestId: request.requestId, threadId: id, sessionId, toTurnIndex: request.turnIndex, mode: request.mode,
+          ...(restoredCommit ? { restoredCommit } : {}),
+          invalidatedCheckpointIds, invalidatedCheckReceiptIds, rewoundAt, summary: `${summaryParts.join("; ")}.`,
+        };
+
+        freshStore.rewindReceipts.push(receipt);
+        freshStore.rewindRequests[request.requestId] = { digest, receiptId: receipt.id };
+        try {
+          this.save(freshStore);
+        } catch (err) {
+          if (!(err instanceof SealedDirectorySyncError)) throw err;
+        }
+        return structuredClone(receipt);
+      } catch (error) {
+        const undoOk = rollbackUndo ? await Promise.resolve(rollbackUndo()).catch(() => false) : true;
+        if (undoOk !== false && preRewindRecovery) {
+          await restoreWorkingTreeAndIndex(
+            preRewindRecovery.root,
+            preRewindRecovery.commit,
+            preRewindRecovery.indexTree,
+          ).catch(() => {});
+        }
+        throw error;
       }
-
-      const invalidatedCheckReceiptIds = [...new Set(await hooks.invalidateAfterTurn?.(id, request.turnIndex) ?? [])];
-      freshStore.staleCheckReceiptIds = [...new Set([...freshStore.staleCheckReceiptIds, ...invalidatedCheckReceiptIds])];
-
-      const sessionId = target?.sessionId ?? hooks.sessionId ?? freshStore.checkpoints.at(-1)?.sessionId ?? id;
-      const rewoundAt = now();
-      const summaryParts = [`[host receipt] Rewound thread to turn ${request.turnIndex} (${request.mode})`];
-      if (restoredCommit) summaryParts.push(`restored checkout to ${restoredCommit.slice(0, 12)}`);
-      if (invalidatedCheckReceiptIds.length) {
-        summaryParts.push(`marked ${invalidatedCheckReceiptIds.length} check receipt(s) stale`);
-      }
-
-      const receipt: ThreadRewindReceipt = {
-        id: deterministicUuid("turn-rewind", JSON.stringify([id, request.requestId])),
-        requestId: request.requestId, threadId: id, sessionId, toTurnIndex: request.turnIndex, mode: request.mode,
-        ...(restoredCommit ? { restoredCommit } : {}),
-        invalidatedCheckpointIds, invalidatedCheckReceiptIds, rewoundAt, summary: `${summaryParts.join("; ")}.`,
-      };
-
-      freshStore.rewindReceipts.push(receipt);
-      freshStore.rewindRequests[request.requestId] = { digest, receiptId: receipt.id };
-      this.save(freshStore);
-      return structuredClone(receipt);
     });
   }
 }

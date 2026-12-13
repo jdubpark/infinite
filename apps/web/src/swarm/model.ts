@@ -106,11 +106,11 @@ export function agentHealth(agent: Pick<Agent, "stalled" | "spinnerOnly" | "limi
     .filter((value): value is Health => value !== "");
 }
 
-export type ReceiptCheck = { status: string; phase?: string };
+export type ReceiptCheck = { status: string; phase?: string; stale?: boolean };
 
 export function hostReceipt(reviewApproved: boolean, checks: readonly ReceiptCheck[]): boolean {
-  const blocking = checks.some(check => check.status === "failed" || check.status === "running" || check.status === "interrupted");
-  const passed = checks.some(check => check.status === "passed" && check.phase !== "setup");
+  const blocking = checks.some(check => Boolean(check.stale) || check.status === "failed" || check.status === "running" || check.status === "interrupted");
+  const passed = checks.some(check => !check.stale && check.status === "passed" && check.phase !== "setup");
   return reviewApproved && passed && !blocking;
 }
 
@@ -268,7 +268,7 @@ function buildUnit(args: {
   const hold = HOLD_BY_STATUS[team.status] ?? (waiting > 0 ? "input" : undefined);
   const currentChecks = team.checks.filter(check => check.revision === team.revision);
   const checks = {
-    passed: currentChecks.filter(check => check.status === "passed").length,
+    passed: currentChecks.filter(check => check.status === "passed" && !(check as ReceiptCheck).stale).length,
     failed: currentChecks.filter(check => check.status === "failed").length,
     running: currentChecks.filter(check => check.status === "running").length,
   };

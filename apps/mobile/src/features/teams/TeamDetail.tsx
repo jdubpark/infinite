@@ -105,12 +105,16 @@ function HonestyBadge({ source }: { source: "host" | "agent" }) {
   );
 }
 
+function isStaleTeamCheck(check: { stale?: boolean }): boolean {
+  return Boolean(check.stale);
+}
+
 function isTeamHostVerified(team: TeamView): boolean {
   const reviewApproved = team.review?.verdict === "approved" && team.review.revision === team.revision;
   if (!reviewApproved) return false;
   const currentChecks = team.checks.filter(check => check.revision === team.revision);
-  const nonSetupPassed = currentChecks.some(check => check.phase !== "setup" && check.status === "passed");
-  const anyUnsettledOrFailing = currentChecks.some(check => check.status === "failed" || check.status === "running" || check.status === "interrupted");
+  const nonSetupPassed = currentChecks.some(check => !isStaleTeamCheck(check as { stale?: boolean }) && check.phase !== "setup" && check.status === "passed");
+  const anyUnsettledOrFailing = currentChecks.some(check => isStaleTeamCheck(check as { stale?: boolean }) || check.status === "failed" || check.status === "running" || check.status === "interrupted");
   return nonSetupPassed && !anyUnsettledOrFailing;
 }
 
@@ -352,7 +356,7 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
           <View style={s.stats}>
             <Stat icon={<ProgressBar done={done} total={total} width={34} />} value={total ? `${done}/${total}` : "—"} label={`${done} of ${total} tasks integrated`} />
             <Stat icon={<Glyph name="people" size={14} color={theme.colors.mutedInk} />} value={`${working.length}/${current.length}`} label={`${working.length} of ${current.length} agents working`} onPress={() => setTab("agents")} />
-            {checksNow.length ? <Stat icon={<StatusIcon kind={checksNow.some(check => check.status === "failed") ? "blocked" : "done"} size={13} />} value={`${checksNow.filter(check => check.status === "passed").length}/${checksNow.length}`} label="checks passed" onPress={() => setTab("activity")} /> : null}
+            {checksNow.length ? <Stat icon={<StatusIcon kind={checksNow.some(check => check.status === "failed") ? "blocked" : "done"} size={13} />} value={`${checksNow.filter(check => check.status === "passed" && !isStaleTeamCheck(check as { stale?: boolean })).length}/${checksNow.length}`} label="checks passed" onPress={() => setTab("activity")} /> : null}
             {teamVerified ? <HonestyBadge source="host" /> : (team.review || team.deliveryReceipt || team.pullRequest) ? <HonestyBadge source="agent" /> : null}
             <Text style={s.rev}>rev {team.revision}</Text>
           </View>
@@ -609,7 +613,7 @@ function CheckRow({ check }: { check: TeamCheck }) {
       <View style={s.main}>
         <View style={s.line}>
           <Text style={[t.mono, s.fill]} numberOfLines={open ? undefined : 1}>{[open ? check.command.command : check.command.command.split("/").pop(), ...check.command.args].join(" ")}</Text>
-          {check.status === "passed" || check.status === "failed" || check.status === "interrupted" ? <HonestyBadge source="host" /> : null}
+          {!isStaleTeamCheck(check as { stale?: boolean }) && (check.status === "passed" || check.status === "failed" || check.status === "interrupted") ? <HonestyBadge source="host" /> : null}
         </View>
         <Text style={check.status === "failed" ? t.error : t.note}>{check.phase === "setup" ? "Setup · " : ""}{check.status} · rev {check.revision} · {shortDate(check.startedAt)}{check.exitCode !== undefined ? ` · exit ${String(check.exitCode)}` : ""}</Text>
       </View>

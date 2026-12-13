@@ -6,7 +6,9 @@ import { join } from "node:path";
 import test from "node:test";
 import { hiveClusters } from "../apps/web/src/swarm/Hive.js";
 import { buildFrames, mentionsIn, safeImage, sanitizeRemoteFrame, steerRequestId } from "../apps/web/src/swarm/SwarmTimelineAndBoard.js";
-import { buildSwarm, habitatOf, modelFamily, safePreviewUrl } from "../apps/web/src/swarm/model.js";
+import { buildSwarm, habitatOf, hostReceipt, modelFamily, safePreviewUrl } from "../apps/web/src/swarm/model.js";
+import { ThreadService } from "../packages/host/src/threads.js";
+import { TurnCheckpointService } from "../packages/host/src/turn-checkpoints.js";
 import { renderComposerPromptWithChips, shouldAutoFoldPaste } from "../packages/host/src/wave-p2-types.js";
 import { inProcessHost, waitFor } from "./helpers.js";
 
@@ -243,7 +245,7 @@ test("Wave P2 HTTP integration: turn checkpoints, subdirectory checkout isolatio
     });
     assert.equal(rewindRes.status, 200);
     assert.match(rewindRes.body.summary as string, /^\[host receipt\]/);
-    assert.equal((rewindRes.body.invalidatedCheckpointIds as string[]).length, 1);
+    assert.ok((rewindRes.body.invalidatedCheckpointIds as string[]).length >= 2);
     assert.notEqual(rewindRes.body.sessionId, sessionId);
     assert.equal(readFileSync(join(projectPath, "app.ts"), "utf8"), "export const version = 1;\n");
     assert.equal(existsSync(join(projectPath, "added-in-turn.ts")), false);
@@ -461,4 +463,157 @@ test("Wave P2 Swarm Hive model: non-overlapping axial lattice, Habitat Capsules,
   assert.ok(frames.some(f => f.kind === "sprite-forked"));
   assert.ok(frames.some(f => f.kind === "sprite-slept"));
   assert.ok(frames.some(f => f.kind === "verdict" && f.authority === "agent-claim"));
+  assert.equal(hostReceipt(true, [{ status: "passed", phase: "verify" }]), true);
+  assert.equal(hostReceipt(true, [{ status: "passed", phase: "verify", stale: true }]), false);
+});
+
+test("Wave P2 automatic session turn checkpoints and atomic rewind recovery when worker relaunch fails", { timeout: 60_000 }, async t => {
+  let projectDir = "";
+  let host: Awaited<ReturnType<typeof inProcessHost>>;
+  try {
+    host = await inProcessHost({
+      configure(config) {
+        projectDir = config.projects[0]!.path;
+        const helperDir = join(config.stateDir, "..", "edit-agent-bin");
+        mkdirSync(helperDir, { recursive: true, mode: 0o700 });
+        const scriptPath = join(helperDir, "editing-agent.mjs");
+        writeFileSync(
+          scriptPath,
+          [
+            'import { writeFileSync } from "node:fs";',
+            'import { join } from "node:path";',
+            'const initial = process.argv[2] ?? "";',
+            'let step = 0;',
+            'const applyTurn = text => {',
+            '  step += 1;',
+            '  writeFileSync(join(process.cwd(), "app.ts"), `export const version = ${step + 1};\\n`);',
+            '  writeFileSync(join(process.cwd(), `auto-turn-${step}.txt`), `${text.trim()}\\n`);',
+            '  process.stdout.write(`\\nCompleted turn ${step}\\nReady > `);',
+            '};',
+            'process.stdout.write("\\x1b[?2004h");',
+            'if (initial.trim()) applyTurn(initial); else process.stdout.write("Ready > ");',
+            'process.stdin.setEncoding("utf8");',
+            'let buf = "";',
+            'process.stdin.on("data", chunk => {',
+            '  buf += chunk;',
+            '  if (buf.includes("\\r") || buf.includes("\\n")) {',
+            '    const cleaned = buf.replace(/\\x1b\\[20[01]~/g, "").trim();',
+            '    buf = "";',
+            '    if (cleaned) applyTurn(cleaned);',
+            '  }',
+            '});',
+            'process.on("SIGTERM", () => process.exit(0));',
+            'setInterval(() => {}, 60000);',
+          ].join("\n"),
+          "utf8",
+        );
+        config.agents = { demo: { command: process.execPath, args: [scriptPath, "{prompt}"] } };
+        config.attention = { idleAfterMs: 250, limitConfirmMs: 30_000, hooks: { claude: false, codex: false } };
+        initGitProject(projectDir);
+      },
+    });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EPERM" || code === "EACCES" || code === "EADDRINUSE" || code === "EADDRNOTAVAIL") {
+      t.skip(`loopback listen unavailable (${code})`);
+      return;
+    }
+    throw error;
+  }
+
+  try {
+    const projectId = host.config.projects[0]!.id;
+    const sessionId = randomUUID();
+    const created = await host.fetchApi("/sessions", "owner", {
+      requestId: sessionId,
+      provider: "demo",
+      projectId,
+      title: "Auto Checkpoints Session",
+      prompt: "first automatic edit",
+    });
+    assert.equal(created.status, 201);
+    await waitFor(
+      async () => (await host.fetchApi(`/sessions/${sessionId}`, "owner")).body as { status: string; attention?: { state: string } },
+      s => s.status === "running" && s.attention?.state !== "working" && existsSync(join(projectDir, "auto-turn-1.txt")),
+      15_000,
+    );
+
+    const secondInput = await host.fetchApi(`/sessions/${sessionId}/input`, "owner", {
+      requestId: randomUUID(),
+      text: "second automatic edit",
+      submit: true,
+    });
+    assert.equal(secondInput.status, 200);
+    await waitFor(
+      async () => (await host.fetchApi(`/sessions/${sessionId}`, "owner")).body as { status: string; attention?: { state: string } },
+      s => s.status === "running" && s.attention?.state !== "working" && existsSync(join(projectDir, "auto-turn-2.txt")),
+      15_000,
+    );
+
+    const listed = await host.fetchApi(`/threads/${sessionId}/checkpoints`, "owner");
+    assert.equal(listed.status, 200);
+    const checkpoints = listed.body.checkpoints as { turnIndex: number; postTurnCommit?: string; turnFiles: { path: string; status: string }[] }[];
+    assert.equal(checkpoints.length, 2);
+    assert.ok(checkpoints[0]?.postTurnCommit);
+    assert.ok(checkpoints[1]?.postTurnCommit);
+    assert.ok(checkpoints[1]!.turnFiles.some(file => file.path === "auto-turn-2.txt"));
+
+    const secondTurnIndex = checkpoints[1]!.turnIndex;
+    const diffSecond = await host.fetchApi(`/threads/${sessionId}/checkpoints/${secondTurnIndex}/diff`, "owner");
+    assert.equal(diffSecond.status, 200);
+    assert.ok((diffSecond.body.files as { path: string }[]).some(f => f.path === "auto-turn-2.txt"));
+
+    const rewindSecond = await host.fetchApi(`/threads/${sessionId}/rewind`, "owner", {
+      requestId: randomUUID(),
+      turnIndex: secondTurnIndex,
+      mode: "conversation-and-files",
+    });
+    assert.equal(rewindSecond.status, 200);
+    assert.equal(existsSync(join(projectDir, "auto-turn-2.txt")), false);
+    assert.equal(existsSync(join(projectDir, "auto-turn-1.txt")), true);
+    assert.equal(readFileSync(join(projectDir, "app.ts"), "utf8"), "export const version = 2;\n");
+
+    const rollbackStateDir = join(host.config.stateDir, "..", "atomic-rollback-state");
+    const rollbackProjectDir = join(host.config.stateDir, "..", "atomic-rollback-repo");
+    mkdirSync(rollbackStateDir, { recursive: true });
+    mkdirSync(rollbackProjectDir, { recursive: true });
+    initGitProject(rollbackProjectDir);
+    const key = Buffer.alloc(32, 9);
+    const threads = new ThreadService({ stateDir: rollbackStateDir, projects: [{ id: "p1", name: "P1", path: rollbackProjectDir }] }, key);
+    const cpSvc = new TurnCheckpointService(rollbackStateDir, key);
+    const tid = randomUUID();
+    threads.ensureThreadForSession({
+      id: tid, threadId: tid, provider: "claude", projectId: "p1", title: "Atomic", cwd: rollbackProjectDir,
+      createdAt: "2026-12-13T10:00:00.000Z", status: "running", contextVersion: 0, context: "", initialPrompt: "turn 1",
+    });
+    await cpSvc.captureBaseline({ threadId: tid, sessionId: tid, projectId: "p1", cwd: rollbackProjectDir, turnIndex: 1 });
+    writeFileSync(join(rollbackProjectDir, "app.ts"), "export const version = 99;\n");
+    await cpSvc.capturePostTurn({ threadId: tid, sessionId: tid, turnIndex: 1, cwd: rollbackProjectDir });
+
+    await assert.rejects(
+      () => cpSvc.rewind(tid, { requestId: randomUUID(), turnIndex: 1, mode: "conversation-and-files" }, {
+        sessionId: tid,
+        canRollbackConversation: () => true,
+        checkCheckoutIsolation: () => ({ isolated: true }),
+        rollbackConversation: async (threadId, turnIndex) => {
+          await threads.rollbackForRewind(threadId, turnIndex, "Rewind failed relaunch test", {
+            relaunch: true,
+            requestId: randomUUID(),
+            hooks: {
+              getProject: id => (id === "p1" ? { id: "p1", name: "P1", path: rollbackProjectDir } : undefined),
+              stopSession: async () => {},
+              launchSession: async () => { throw new Error("simulated launch failure"); },
+              deliverInput: async () => {},
+            },
+          });
+        },
+      }),
+      /simulated launch failure/,
+    );
+    assert.equal(readFileSync(join(rollbackProjectDir, "app.ts"), "utf8"), "export const version = 99;\n");
+    assert.equal(threads.getThread(tid)?.turns.length, 1);
+    assert.equal(cpSvc.list(tid).checkpoints[0]?.stale, undefined);
+  } finally {
+    await host.stop();
+  }
 });

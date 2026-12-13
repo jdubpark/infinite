@@ -793,3 +793,57 @@ test("PrWatchService persists 10th wake before signals.record so crash cannot em
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("PrWatchService preserves lastCheckedAt cursor across fetch errors while throttling retries", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "pr-watch-cursor-")));
+  const stateDir = join(root, "state");
+  mkdirSync(stateDir, { recursive: true });
+  let clock = Date.parse("2026-12-13T12:00:00.000Z");
+  const seenSince: (string | undefined)[] = [];
+  let shouldFail = false;
+  let comments: PrComment[] = [{ id: "c-init", author: "alice", body: "Initial review" }];
+  const service = new PrWatchService({
+    stateDir,
+    key: randomBytes(32),
+    fetchComments: async ({ since }) => {
+      seenSince.push(since);
+      if (shouldFail) throw new Error("github 502 bad gateway");
+      return comments;
+    },
+    now: () => clock,
+  });
+  try {
+    const watch = await service.register({
+      requestId: randomUUID(),
+      projectId: "demo",
+      repoSlug: "acme/infinite",
+      branch: "feat/cursor",
+      prNumber: 108,
+    });
+    const first = await service.pollOne(watch.id);
+    assert.equal(first.emitted, 1);
+    const firstSuccessCursor = first.registration.lastCheckedAt;
+    assert.ok(firstSuccessCursor);
+
+    clock += PR_WATCH_POLL_INTERVAL_MS;
+    shouldFail = true;
+    await assert.rejects(() => service.pollOne(watch.id), /502 bad gateway/);
+    assert.equal(service.get(watch.id).lastCheckedAt, firstSuccessCursor);
+
+    clock += 1_000;
+    const throttled = await service.pollOne(watch.id);
+    assert.equal(throttled.checked, false);
+    assert.equal(throttled.skippedReason, "interval-not-elapsed");
+
+    clock += PR_WATCH_POLL_INTERVAL_MS;
+    shouldFail = false;
+    comments = [{ id: "c-outage", author: "bob", body: "Posted during outage" }];
+    const recoveredPoll = await service.pollOne(watch.id);
+    assert.equal(recoveredPoll.emitted, 1);
+    assert.equal(seenSince.at(-1), firstSuccessCursor);
+    assert.notEqual(recoveredPoll.registration.lastCheckedAt, firstSuccessCursor);
+  } finally {
+    await service.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

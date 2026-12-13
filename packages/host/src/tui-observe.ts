@@ -198,8 +198,9 @@ function promptObservation(prompt: TuiOpenPrompt): Observation {
 }
 
 function checkObservation(scope: string, label: string, check: MissionProgressCheck, command?: string): Observation {
-  return observation(`check:${scope}:${check.revision}:${check.startedAt}:${command ?? ""}`, "host-receipt",
-    parts(`${label} check ${check.status}`, `revision ${check.revision}`,
+  const isStale = Boolean((check as { stale?: boolean }).stale);
+  return observation(`check:${scope}:${check.revision}:${check.startedAt}:${command ?? ""}`, isStale ? "agent-claim" : "host-receipt",
+    parts(`${label} check ${isStale ? `${check.status} (stale)` : check.status}`, `revision ${check.revision}`,
       check.round !== undefined ? `round ${check.round}` : undefined,
       check.headCommit && shortId(check.headCommit), check.exitCode != null ? `exit ${check.exitCode}` : undefined), command);
 }

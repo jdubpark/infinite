@@ -4,11 +4,12 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { SPRITE_HOME } from "../packages/host/src/sprites/launch-spec.js";
 import { SpriteLedger } from "../packages/host/src/sprites/ledger.js";
 import type { SpriteOwner, SpriteRecord } from "../packages/host/src/sprites/types.js";
 import { writeSealed } from "../packages/host/src/vault.js";
 
-type Invariant = "durable-lifecycle" | "write-failure-atomic" | "unreadable-fails-closed";
+type Invariant = "durable-lifecycle" | "golden-scope" | "write-failure-atomic" | "unreadable-fails-closed";
 const DAY = 24 * 60 * 60 * 1000;
 const TEST_KEY = Buffer.alloc(32, 9);
 const diskFailure = new Error("injected disk failure");
@@ -158,6 +159,56 @@ function simulate(t: TestContext, seed: number, mutant?: Invariant): void {
       }
     }
 
+    const image = {
+      commit: "a".repeat(40), checkpoint: "golden-" + "0".repeat(16),
+      user: { uid: 1201, gid: 1202, home: SPRITE_HOME, name: "agent" },
+    } as const;
+    const legacy = begin({ kind: "golden", key: "legacy" }, "g");
+    legacy.state = "live";
+    legacy.golden = image;
+    writeSealed(file, TEST_KEY, "sprites", { version: 1, records: [...expected.values()] });
+    ledger = open();
+    verify("golden-scope");
+
+    const reserve = (projectId: string, setup = "a", runtime = "c") => ({
+      record: begin({ kind: "golden", key: "build-" + step }, "g"),
+      identity: { projectId, setupHash: setup.repeat(64), runtimeDigest: runtime.repeat(64), recipeVersion: 5 },
+    });
+    const activate = ({ record, identity }: ReturnType<typeof reserve>, replaced: SpriteRecord[], superseded = false) => {
+      now += pick(60000) + 1;
+      ledger.activateGolden(record.name, { ...image, identity });
+      record.state = "live";
+      record.updatedAt = at();
+      record.golden = { ...image, identity, superseded };
+      for (const older of replaced) {
+        older.updatedAt = at();
+        older.golden = { ...older.golden!, superseded: true };
+      }
+      verify("golden-scope");
+    };
+    const firstProject = reserve("one");
+    activate(firstProject, [legacy]);
+    const otherProject = reserve("two");
+    activate(otherProject, []);
+    if (mutant === "golden-scope") {
+      const records = ledger.records();
+      records.find(row => row.name === firstProject.record.name)!.golden!.superseded = true;
+      writeSealed(file, TEST_KEY, "sprites", { version: 1, records });
+      verify("golden-scope");
+    }
+    const otherSetup = reserve("one", "b");
+    activate(otherSetup, []);
+    const slower = reserve("one");
+    const newer = reserve("one");
+    ledger = open();
+    patchRename(() => { throw diskFailure; }, () =>
+      assert.throws(() => ledger.activateGolden(newer.record.name, { ...image, identity: newer.identity }), error => error === diskFailure));
+    verify("write-failure-atomic");
+    activate(newer, [firstProject.record]);
+    ledger = open();
+    activate(slower, [], true);
+    activate(reserve("three", "a", "d"), [newer.record, otherProject.record, otherSetup.record]);
+
     const good = fs.readFileSync(file);
     const faults = [
       () => fs.writeFileSync(file, "unreadable"),
@@ -193,7 +244,7 @@ test("Sprite ledger simulates persisted lifecycle, interrupted writes and unread
 });
 
 test("Sprite ledger simulator rejects a mutation of each invariant", t => {
-  for (const invariant of ["durable-lifecycle", "write-failure-atomic", "unreadable-fails-closed"] as const) {
+  for (const invariant of ["durable-lifecycle", "golden-scope", "write-failure-atomic", "unreadable-fails-closed"] as const) {
     assert.throws(() => simulate(t, 1, invariant), { name: "AssertionError", message: new RegExp(invariant) });
   }
 });

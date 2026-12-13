@@ -6,10 +6,10 @@ import { z } from "zod";
 import { codeModeEnabled } from "../code-mode.js";
 import { DEFAULT_HOOKS } from "../config.js";
 import { assertFreshAntigravityProfile } from "../context-continuation.js";
-import { findSecret } from "../evidence/secret-scan.js";
 import { assignmentEnvironment, buildLaunch, composeLaunchPrompt, headlessLaunch, sessionAgentProfile, teamModelLaunch } from "../launch.js";
 import type { HeadlessPermissionChannel } from "../permission-headless.js";
 import type { ProjectContexts } from "../project-context.js";
+import { teamCommandSchema } from "../schema-primitives.js";
 import { sudoShape } from "../sudo-profile.js";
 import { entryCommand, reportCommand } from "../team-prompt-sections.js";
 import type { TeamAssignment, TeamMember, TeamRun } from "../team-types.js";
@@ -17,26 +17,13 @@ import { DEFAULT_TERMINAL_SIZE } from "../terminal-size.js";
 import type { AgentProfile, Bootstrap, Config, Provider } from "../types.js";
 import { addProjectIdToLaunchEnv } from "../worker-env.js";
 import type { SpritesConfig } from "./config.js";
-import { SPRITE_HOME, SPRITE_TMP, SPRITE_WORK, spriteLaunchSpecSchema, type SpriteLaunchSpec, type SpriteUser } from "./launch-spec.js";
+import { assertGuestPaths, checkCredentials, pathDelimiter } from "./guest-input.js";
+import { SPRITE_TMP, SPRITE_WORK, spriteLaunchSpecSchema, type SpriteLaunchSpec, type SpriteUser } from "./launch-spec.js";
 import { SPRITE_MEMBER_PROVIDERS, SPRITE_MEMBER_ROLES, SPRITE_SCRATCH } from "./member-types.js";
 
 const node = "/usr/local/bin/node";
 const dist = "/opt/infinite/packages/host/dist/";
-const guestRoots = [SPRITE_HOME, "/opt/infinite", "/usr", "/bin", "/tmp"];
-const pathDelimiter = /[\s"'\x60\\=:;,()\[\]{}<>|&]/;
 type MemberProvider = typeof SPRITE_MEMBER_PROVIDERS[number];
-
-function assertGuestPaths(text: string) {
-  if (!text.includes("/")) return;
-  function check(path: string) {
-    if (path.startsWith("/") && (path.split("/").includes("..") ||
-        !guestRoots.some(root => path === root || path.startsWith(root + "/"))))
-      throw new Error("Sprite launch contains a host path outside the allowed guest directories");
-  }
-  check(text);
-  const local = text.replace(/\b(?:https?|ssh|git|wss?):\/\/[^\s"'\x60\\<>]*/gi, "");
-  for (const word of local.split(pathDelimiter)) check(word.replace(/^-[a-zA-Z](?=\/)/, ""));
-}
 
 function mapRoot(text: string, root: string, guest: string) {
   return text.replaceAll(root, (match, start: number) => {
@@ -84,12 +71,6 @@ function referencesHostPath(config: Config, text: string) {
     }
   }
   return false;
-}
-
-function checkCredentials(visible: object) {
-  const encoded = JSON.stringify(visible);
-  if (findSecret(visible, { token: "", url: "" }) || /fm2_[A-Za-z0-9_-]{16,}/.test(encoded))
-    throw new Error("Sprite launch contains private credentials");
 }
 
 function guestProfile(provider: MemberProvider, profile: AgentProfile): AgentProfile {
@@ -169,9 +150,13 @@ export function spritePlan(
   }
   const guestPrompt = guestText(prompt);
   const hostContext = { ...teamContext, cwd: SPRITE_WORK, scratchDirectory: SPRITE_SCRATCH };
+  const overrides = config.sprites?.members?.setup;
+  const override = overrides && Object.hasOwn(overrides, run.projectId) ? overrides[run.projectId] : undefined;
   const commandFields: string[] = [];
   const visible = [guestPrompt];
-  const guestContext = z.json().parse(JSON.parse(JSON.stringify(hostContext), (key, value) => {
+  const guest = z.object({ context: z.json(), setup: teamCommandSchema.optional() }).parse(JSON.parse(JSON.stringify({
+    context: hostContext, setup: override,
+  }), (key, value) => {
     if (key.includes("/")) visible.push(key);
     if (value && typeof value.command === "string") {
       commandFields.push(value.command);
@@ -183,10 +168,15 @@ export function spritePlan(
     visible.push(text);
     return text;
   }));
-  checkCredentials({ prompt: guestPrompt, context: guestContext });
+  const guestContext = guest.context;
+  checkCredentials({ prompt: guestPrompt, ...guest });
   if (referencesHostPath(config, visible.join("\n"))) return;
   for (const field of commandFields) assertGuestPaths(field);
-  return { provider, profile, context, headless, codeMode, hooks, team, projectId: run.projectId, guestContext, prompt: guestPrompt };
+  const { configuredProject } = z.object({
+    configuredProject: z.object({ setup: teamCommandSchema.optional() }).optional(),
+  }).parse(guestContext);
+  return { provider, profile, context, headless, codeMode, hooks, team, projectId: run.projectId,
+    guestContext, setup: guest.setup ?? configuredProject?.setup, prompt: guestPrompt };
 }
 
 export type SpritePlan = NonNullable<ReturnType<typeof spritePlan>>;

@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { mkdirSync, realpathSync } from "node:fs";
+import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { Manager } from "../packages/host/src/manager.js";
 import { headlessRequest } from "../packages/host/src/permission-headless.js";
@@ -132,8 +134,10 @@ async function launcherFixture(t: TestContext) {
     images: { image: () => state.ready ? { status: "ready", name, user: account } : undefined },
   };
   const member = { ...team, title: "Implement", prompt: "Implement the change", sessionId: "session", cwd, baseCommit: base, status: "queued" } as TeamMember;
+  const hostWorkspace = join(f.dir, "run", "checkout");
+  mkdirSync(hostWorkspace, { recursive: true });
   const stored = { root: workspace, run: {
-    ...run, id: team.runId, title: "Build", objective: "Implement", baseCommit: base, revision: 1, status: "implementing",
+    ...run, workspace: hostWorkspace, id: team.runId, title: "Build", objective: "Implement", baseCommit: base, revision: 1, status: "implementing",
     members: [member], tasks: [], parallelism: 1, checks: [], decisions: [], events: [],
   } } as unknown as Stored;
   const noop = () => undefined;
@@ -159,8 +163,16 @@ async function launcherFixture(t: TestContext) {
       },
     },
   } as unknown as LauncherHost);
-  return { f, state, member, stored, sprites, options, launch: () => launcher.launch(stored, member) };
+  return { f, state, member, stored, sprites, options, hostWorkspace, launch: () => launcher.launch(stored, member) };
 }
+
+test("a Sprite member's scratch directory is a host path under the run, mapped to the guest scratch", async t => {
+  const { member, hostWorkspace, launch } = await launcherFixture(t);
+  await launch();
+  assert.ok(member.sprite?.name);
+  assert.equal(dirname(member.scratchDirectory!), join(dirname(realpathSync(hostWorkspace)), "scratch"));
+  assert.notEqual(member.scratchDirectory, SPRITE_SCRATCH);
+});
 
 test("golden and count holds keep the same queued placement before a reservation", async t => {
   const { f, state, member, stored, launch } = await launcherFixture(t);

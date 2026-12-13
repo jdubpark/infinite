@@ -107,6 +107,97 @@ export function parseTranscriptRow(value: unknown, provider: TranscriptProvider,
 export const MAX_RECORDED_MESSAGE = 16 * 1024;
 const MAX_PARTIAL_LINE = 4 * 1024 * 1024;
 
+const isPlainObject = (value: unknown): value is Json =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+
+export function extractTranscriptQuotaPayloads(provider: TranscriptProvider, rawLineOrRow: unknown): unknown[] {
+  let parsed: unknown = rawLineOrRow;
+  if (typeof rawLineOrRow === "string") {
+    const trimmed = rawLineOrRow.trim();
+    if (!trimmed) return [];
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return [];
+    }
+  }
+  if (!isPlainObject(parsed)) return [];
+  const row = parsed;
+  if (provider === "claude") {
+    if (
+      row.type === "rate_limit_event"
+      || isPlainObject(row.rate_limit_info)
+      || isPlainObject(row.rateLimitInfo)
+      || isPlainObject(row.rateLimits)
+      || isPlainObject(row.rate_limits)
+    ) {
+      return [row];
+    }
+    return [];
+  }
+  if (provider === "codex") {
+    const payload = isPlainObject(row.payload) ? row.payload : undefined;
+    if (row.type === "event_msg" && payload?.type === "token_count") {
+      const info = isPlainObject(payload.info) ? payload.info : undefined;
+      const limits = isPlainObject(payload.rate_limits)
+        ? payload.rate_limits
+        : isPlainObject(payload.rateLimits)
+          ? payload.rateLimits
+          : isPlainObject(info?.rate_limits)
+            ? info.rate_limits
+            : isPlainObject(info?.rateLimits)
+              ? info.rateLimits
+              : isPlainObject(row.rate_limits)
+                ? row.rate_limits
+                : isPlainObject(row.rateLimits)
+                  ? row.rateLimits
+                  : undefined;
+      if (limits) return [{ rate_limits: limits }];
+      const byId = isPlainObject(payload.rateLimitsByLimitId)
+        ? payload.rateLimitsByLimitId
+        : isPlainObject(payload.rate_limits_by_limit_id)
+          ? payload.rate_limits_by_limit_id
+          : isPlainObject(info?.rateLimitsByLimitId)
+            ? info.rateLimitsByLimitId
+            : isPlainObject(info?.rate_limits_by_limit_id)
+              ? info.rate_limits_by_limit_id
+              : undefined;
+      return byId ? [{ rate_limits_by_limit_id: byId }] : [];
+    }
+    if (row.type === "token_count") {
+      const info = isPlainObject(row.info) ? row.info : undefined;
+      const limits = isPlainObject(row.rate_limits)
+        ? row.rate_limits
+        : isPlainObject(row.rateLimits)
+          ? row.rateLimits
+          : isPlainObject(info?.rate_limits)
+            ? info.rate_limits
+            : isPlainObject(info?.rateLimits)
+              ? info.rateLimits
+              : undefined;
+      if (limits) return [{ rate_limits: limits }];
+      const byId = isPlainObject(row.rateLimitsByLimitId)
+        ? row.rateLimitsByLimitId
+        : isPlainObject(row.rate_limits_by_limit_id)
+          ? row.rate_limits_by_limit_id
+          : isPlainObject(info?.rateLimitsByLimitId)
+            ? info.rateLimitsByLimitId
+            : isPlainObject(info?.rate_limits_by_limit_id)
+              ? info.rate_limits_by_limit_id
+              : undefined;
+      return byId ? [{ rate_limits_by_limit_id: byId }] : [];
+    }
+    const directLimits = isPlainObject(row.rate_limits)
+      ? row.rate_limits
+      : isPlainObject(row.rateLimits)
+        ? row.rateLimits
+        : undefined;
+    if (directLimits) return [{ rate_limits: directLimits }];
+    return [];
+  }
+  return [];
+}
+
 export class TranscriptTail {
   offset = 0;
   dropped = false;
@@ -114,7 +205,12 @@ export class TranscriptTail {
   private partial = "";
   private readonly seen = new Set<string>();
   private readonly order: string[] = [];
-  constructor(readonly provider: TranscriptProvider, private readonly remember = 4096, private readonly onRow?: (row: unknown) => void) {}
+  constructor(
+    readonly provider: TranscriptProvider,
+    private readonly remember = 4096,
+    private readonly onRow?: (row: unknown) => void,
+    private readonly onQuotaObservation?: (payload: unknown) => void,
+  ) {}
 
   get pending(): boolean {
     return this.partial.length > 0;
@@ -135,6 +231,11 @@ export class TranscriptTail {
       }
       if (this.onRow) {
         try { this.onRow(row); } catch {}
+      }
+      if (this.onQuotaObservation) {
+        for (const observation of extractTranscriptQuotaPayloads(this.provider, row)) {
+          try { this.onQuotaObservation(observation); } catch {}
+        }
       }
       for (const message of parseTranscriptRow(row, this.provider, this.offset)) {
         if (this.seen.has(message.id)) continue;

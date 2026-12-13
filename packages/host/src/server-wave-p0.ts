@@ -13,11 +13,13 @@ import {
   parseAfterSequence,
   parseSnapshotLimit,
 } from "./conversation-snapshot.js";
+import type { EvidenceStore } from "./evidence/store.js";
 import type { Manager } from "./manager.js";
 import { ProviderAccountRegistry } from "./provider-accounts.js";
 import type { ConfiguredPoolsByProvider } from "./provider-limits.js";
 import { QuotaPoolStore } from "./quota-pools.js";
-import { QuotaProbeService } from "./quota-probes.js";
+import { parseClaudeRateLimitEvent, parseCodexRateLimitSnapshot, QuotaProbeService } from "./quota-probes.js";
+import { estimateQuotaPoolWindows } from "./routing-headroom.js";
 import { ContentError } from "./session-content.js";
 import type { TeamService } from "./teams.js";
 import type { Config, Provider, Role } from "./types.js";
@@ -27,6 +29,7 @@ import { ACCOUNT_ID_REGEX } from "./wave-p0-types.js";
 
 const sessionUuidSchema = z.uuid();
 const OUTPUT_EVENT_TYPES = new Set(["output"]);
+const QUOTA_EVENT_TYPES = new Set(["quota-observation"]);
 const MAX_OUTPUT_SYNC_PAGES = 8;
 const MAX_TRACKED_OUTPUT_CURSORS = 128;
 const MAX_CMUX_DRAIN_PAGES = 64;
@@ -88,14 +91,37 @@ export function createWaveP0Runtime(input: {
   manager: Manager;
   teams: TeamService;
   usage: UsageService;
+  evidence?: EvidenceStore;
 }) {
-  const { config, key, manager, teams, usage } = input;
+  const { config, key, manager, teams, usage, evidence } = input;
   const providerAccounts = new ProviderAccountRegistry(config, key);
   const quotaPools = new QuotaPoolStore(config, key);
-  const quotaProbes = new QuotaProbeService(config, providerAccounts, quotaPools);
+  const quotaProbes = new QuotaProbeService(config, providerAccounts, quotaPools, {
+    ...(evidence
+      ? {
+          estimateWindows: (pool, accountIds, nowMs) => {
+            try {
+              if (evidence.status().modules.usage !== "ready") return [];
+              return evidence.read(db =>
+                estimateQuotaPoolWindows(
+                  db,
+                  { provider: pool.provider, quotaPoolId: pool.id, ...(accountIds[0] ? { accountId: accountIds[0] } : {}) },
+                  teams.providerLimitHistory(),
+                  config.usage?.prices ?? {},
+                  nowMs,
+                ),
+              );
+            } catch {
+              return [];
+            }
+          },
+        }
+      : {}),
+  });
   const commandOutput = new CommandOutputHub();
   const snapshotCache = new ConversationSnapshotCache();
   const outputCursors = new Map<string, number>();
+  const quotaCursors = new Map<string, number>();
 
   manager.useProviderAccounts(providerAccounts);
   teams.useConfiguredQuotaPools(configuredPoolsFromRegistry(providerAccounts));
@@ -104,12 +130,13 @@ export function createWaveP0Runtime(input: {
     return { accounts: view.accounts, quotaPools: view.quotaPools };
   });
 
-  const syncCommandOutput = (sessionId: string, latestSeqHint?: number) => {
+  const syncCommandOutput = (sessionId: string, latestSeqHint?: number): boolean => {
     let cursor = outputCursors.get(sessionId);
     if (cursor === undefined) {
       cursor = latestSeqHint !== undefined && latestSeqHint > 256 ? latestSeqHint - 256 : 0;
     }
     let pages = 0;
+    let exhausted = true;
     for (;;) {
       let page;
       try {
@@ -124,7 +151,11 @@ export function createWaveP0Runtime(input: {
       }
       if (page.cursor <= cursor) break;
       cursor = page.cursor;
-      if (!page.more || ++pages >= MAX_OUTPUT_SYNC_PAGES) break;
+      if (!page.more) break;
+      if (++pages >= MAX_OUTPUT_SYNC_PAGES) {
+        exhausted = false;
+        break;
+      }
     }
     outputCursors.delete(sessionId);
     outputCursors.set(sessionId, cursor);
@@ -133,20 +164,96 @@ export function createWaveP0Runtime(input: {
       if (oldest === undefined) break;
       outputCursors.delete(oldest);
     }
+    return exhausted;
+  };
+
+  const syncQuotaObservations = (
+    sessionId: string,
+    quotaScope: { provider: Provider; quotaPoolId?: string; accountId?: string; bindingVersion?: number },
+  ): { changed: boolean; exhausted: boolean } => {
+    const resolvedPoolId = quotaScope.quotaPoolId ?? (quotaScope.accountId ? providerAccounts.getAccount(quotaScope.accountId)?.quotaPoolId : undefined);
+    if (!resolvedPoolId) return { changed: false, exhausted: true };
+    let cursor = quotaCursors.get(sessionId) ?? 0;
+    let pages = 0;
+    let quotaChanged = false;
+    let exhausted = true;
+    for (;;) {
+      let page;
+      try {
+        page = manager.events(sessionId, cursor, 128, QUOTA_EVENT_TYPES);
+      } catch {
+        break;
+      }
+      for (const event of page.events) {
+        if (event.type !== "quota-observation") continue;
+        const windows = quotaScope.provider === "claude"
+          ? parseClaudeRateLimitEvent(event.data.payload)
+          : quotaScope.provider === "codex"
+            ? parseCodexRateLimitSnapshot(event.data.payload)
+            : [];
+        const eventMs = Date.parse(event.at);
+        if (
+          windows.length > 0 &&
+          quotaProbes.ingestProviderObservation({
+            quotaPoolId: resolvedPoolId,
+            source: "observed",
+            ...(quotaScope.bindingVersion !== undefined ? { bindingVersion: quotaScope.bindingVersion } : {}),
+            ...(Number.isFinite(eventMs) ? { nowMs: eventMs } : {}),
+            windows,
+          })
+        ) {
+          quotaChanged = true;
+        }
+      }
+      if (page.cursor <= cursor) break;
+      cursor = page.cursor;
+      if (!page.more) break;
+      if (++pages >= MAX_OUTPUT_SYNC_PAGES) {
+        exhausted = false;
+        break;
+      }
+    }
+    quotaCursors.delete(sessionId);
+    quotaCursors.set(sessionId, cursor);
+    while (quotaCursors.size > MAX_TRACKED_OUTPUT_CURSORS) {
+      const oldest = quotaCursors.keys().next().value;
+      if (oldest === undefined) break;
+      quotaCursors.delete(oldest);
+    }
+    return { changed: quotaChanged, exhausted };
   };
 
   let quotasListener: (() => void) | undefined;
   const unrotate = providerAccounts.onPoolBindingRotated(() => { quotasListener?.(); });
   const observedLimits = new Map<string, string>();
+  const lastOutputObserved = new Map<string, string>();
+  const lastQuotaObserved = new Map<string, string>();
+  const rememberBounded = (map: Map<string, string>, key: string, value: string, limit: number) => {
+    map.delete(key);
+    map.set(key, value);
+    while (map.size > limit) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  };
   const unobserve = manager.observeListings(rows => {
     let changed = false;
     for (const row of rows) {
-      if (row.status === "running" || row.status === "starting") {
-        syncCommandOutput(row.id, row.seq);
-      }
-      const limit = row.attention?.limit;
       const poolId = row.quotaPoolId ?? row.teamModelProfile?.quotaPoolId;
       const acctId = row.accountId ?? row.teamModelProfile?.accountId;
+      const seqSig = `${row.status}:${row.seq}`;
+      if ((row.status === "running" || row.status === "starting") && lastOutputObserved.get(row.id) !== seqSig) {
+        if (syncCommandOutput(row.id, row.seq)) {
+          rememberBounded(lastOutputObserved, row.id, seqSig, MAX_TRACKED_OUTPUT_CURSORS);
+        }
+      }
+      if ((poolId || acctId) && (row.status === "running" || row.status === "starting" || row.status === "exited") && lastQuotaObserved.get(row.id) !== seqSig) {
+        const synced = syncQuotaObservations(row.id, { provider: row.provider, quotaPoolId: poolId, accountId: acctId, bindingVersion: row.accountBindingVersion });
+        if (synced.changed) changed = true;
+        if (synced.exhausted) rememberBounded(lastQuotaObserved, row.id, seqSig, MAX_TRACKED_OUTPUT_CURSORS);
+      }
+      const limit = row.attention?.limit;
       if (limit?.confidence === "corroborated" && (poolId || acctId)) {
         const key = `${row.id}:${limit.since}`;
         if (observedLimits.get(row.id) !== key) {

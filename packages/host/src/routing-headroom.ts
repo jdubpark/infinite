@@ -7,7 +7,7 @@ import type { TeamModelProfile } from "./team-types.js";
 import type { Provider } from "./types.js";
 import { listPriceUsage } from "./usage.js";
 import { providerUsageRevision, quotaPoolUsageRevision, readRecords } from "./usage-store.js";
-import type { QuotaSnapshot } from "./wave-p0-types.js";
+import type { QuotaSnapshot, QuotaWindow } from "./wave-p0-types.js";
 
 export const SHORT_WINDOW_MS = 5 * 3_600_000;
 export const LONG_WINDOW_MS = 7 * 86_400_000;
@@ -136,7 +136,11 @@ export function quotaSnapshotHeadroom(snapshot: QuotaSnapshot | undefined, nowMs
   const rem = Math.max(0, Math.min(1, (100 - maxUsedPercent) / 100));
   return {
     headroom: rem,
-    basis: snapshot.source === "provider" ? "provider" : "observed",
+    basis: snapshot.source === "provider"
+      ? "provider"
+      : snapshot.source === "estimated"
+        ? "estimated"
+        : "observed",
     pressure: limitPressure(rem),
     near: isNearLimit(rem),
     unit: "percent",
@@ -766,6 +770,121 @@ export function readProviderHeadrooms(
     result.set(provider, computeScopedHeadroom(db, { providers: [provider] }, providerEvents, prices, nowMs, plan).headroom);
   }
   return result;
+}
+
+export type HeadroomTarget = QuotaPoolHeadroomTarget;
+export type LimitSignalRecord = Pick<
+  ProviderLimitEvent,
+  "provider" | "limit" | "detectedAt" | "resetsAt" | "quotaPoolId" | "accountId"
+>;
+export type PriceTable = UsageConfig["prices"] | undefined;
+
+function toEstimatedQuotaWindow(
+  id: string,
+  kind: "session" | "weekly",
+  label: string,
+  headroom: number,
+): QuotaWindow {
+  const usedPercent = Math.max(0, Math.min(100, Math.round((1 - headroom) * 100 * 10_000) / 10_000));
+  const remainingPercent = Math.max(0, Math.min(100, Math.round((100 - usedPercent) * 10_000) / 10_000));
+  return {
+    id,
+    kind,
+    label,
+    usedPercent,
+    remainingPercent,
+    unit: "percent",
+  };
+}
+
+function estimateScopedWindows(
+  db: EvidenceDb,
+  filter: { providers: [Provider]; quotaPoolId?: string; accountIds?: readonly string[] },
+  events: readonly LimitSignalRecord[],
+  prices: PriceTable,
+  nowMs: number,
+): QuotaWindow[] {
+  const cutoff = nowMs - LIMIT_LOOKBACK_MS;
+  const shortTimes: number[] = [];
+  const longTimes: number[] = [];
+  for (const event of events) {
+    if (event.limit !== "usage") continue;
+    const at = Date.parse(event.detectedAt);
+    if (!Number.isFinite(at) || at < cutoff || at > nowMs) continue;
+    if (windowClass(at, event.resetsAt) === "short") shortTimes.push(at);
+    else longTimes.push(at);
+  }
+  const shortQualifies = shortTimes.length >= MIN_LIMIT_EVENTS;
+  const longQualifies = longTimes.length >= MIN_LIMIT_EVENTS;
+  if (!shortQualifies && !longQualifies) return [];
+
+  let earliest = Number.POSITIVE_INFINITY;
+  if (shortQualifies) earliest = Math.min(earliest, ...shortTimes.map(at => at - SHORT_WINDOW_MS), nowMs - SHORT_WINDOW_MS);
+  if (longQualifies) earliest = Math.min(earliest, ...longTimes.map(at => at - LONG_WINDOW_MS), nowMs - LONG_WINDOW_MS);
+  if (!Number.isFinite(earliest)) return [];
+
+  let records: ReturnType<typeof readRecords>;
+  try {
+    records = readRecords(db, {
+      ...filter,
+      from: new Date(earliest).toISOString(),
+    });
+  } catch {
+    return [];
+  }
+
+  const points: ParsedPoint[] = [];
+  for (const { record } of records) {
+    const at = Date.parse(record.completedAt);
+    if (!Number.isFinite(at) || at > nowMs) continue;
+    const priced = listPriceUsage(record, prices);
+    const { input, output, reasoning, cacheRead, cacheWrite } = record.tokens;
+    const listUsd = priced.pricing === "unknown" ? null : priced.cost;
+    const microUsd = listUsd !== null && Number.isFinite(listUsd) && listUsd >= 0
+      ? Math.round(listUsd * MICRO_DOLLARS)
+      : null;
+    points.push({
+      at,
+      microUsd,
+      tokens: input + output + reasoning + cacheRead + cacheWrite,
+    });
+  }
+
+  const index = buildIndex(points);
+  const windows: QuotaWindow[] = [];
+  const shortEstimate = classHeadroom(shortTimes, SHORT_WINDOW_MS, index, nowMs);
+  if (shortEstimate) {
+    windows.push(toEstimatedQuotaWindow("estimated-5h", "session", "5h estimated", shortEstimate.headroom));
+  }
+  const longEstimate = classHeadroom(longTimes, LONG_WINDOW_MS, index, nowMs);
+  if (longEstimate) {
+    windows.push(toEstimatedQuotaWindow("estimated-7d", "weekly", "7d estimated", longEstimate.headroom));
+  }
+  return windows;
+}
+
+export function estimateQuotaPoolWindows(
+  db: EvidenceDb,
+  target: HeadroomTarget,
+  events: readonly LimitSignalRecord[],
+  prices: PriceTable,
+  nowMs = Date.now(),
+): QuotaWindow[] {
+  if (!Number.isFinite(nowMs) || !hasUsageTables(db)) return [];
+  const accountIds = targetAccountIds(target);
+  const poolEvents = events.filter(event => eventMatchesPool(event, target.provider, target.quotaPoolId, accountIds));
+  const poolWindows = estimateScopedWindows(
+    db,
+    { providers: [target.provider], quotaPoolId: target.quotaPoolId, accountIds },
+    poolEvents,
+    prices,
+    nowMs,
+  );
+  if (poolWindows.length > 0) return poolWindows;
+  const unscopedEvents = events.filter(
+    event => event.provider === target.provider && event.quotaPoolId === undefined && event.accountId === undefined,
+  );
+  return estimateScopedWindows(db, { providers: [target.provider] }, unscopedEvents, prices, nowMs);
 }
 
 export function readQuotaPoolHeadrooms(

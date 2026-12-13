@@ -1,36 +1,147 @@
-import { createContext, useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { Plus, X } from "lucide-react";
-import { api, ApiContext, connectApi, type Api, type Connection, type Me } from "./api";
+import { api, ApiContext, connectApi, sortMachinesForStartup, type Api, type Connection, type MachineRouteCandidate, type Me } from "./api";
 
-type Machine = { instance: string; id: string; label: string; api: Api; close?: () => void; connection?: Connection };
+export { sortMachinesForStartup };
+
+export type Machine = {
+  instance: string;
+  id: string;
+  machineId?: string;
+  label: string;
+  alwaysOn?: boolean;
+  lastConnectedAt?: number;
+  environment?: "local" | "cloud";
+  routes?: MachineRouteCandidate[];
+  unidentified?: boolean;
+  api: Api;
+  close?: () => void;
+  connection?: Connection;
+};
 type Machines = { active: Machine; profiles: Machine[]; select: (id: string) => void; add: (machine: Machine) => void; remove: () => void };
 const local: Machine = { instance: "direct", id: "direct", label: "This host", api };
 const MachinesContext = createContext<Machines | null>(null);
 export const useMachines = () => useContext(MachinesContext)!;
 export const useMachineId = () => useContext(MachinesContext)?.active.id ?? "direct";
-const routeMachine = () => window.location.hash.match(/^#\/machines\/([^/]+)/)?.[1] ?? "direct";
+const explicitRouteMachine = () =>
+  typeof window === "undefined" ? undefined : window.location.hash.match(/^#\/machines\/([^/]+)/)?.[1];
+const parseMachineEnvironment = (value?: string): "local" | "cloud" | undefined =>
+  value === "local" || value === "cloud" ? value : undefined;
 
-export function MachineProvider({ children }: { children: ReactNode }) {
-  const [profiles, setProfiles] = useState<Machine[]>([local]);
-  const [activeId, setActiveId] = useState(routeMachine);
-  const active = profiles.find(profile => profile.id === activeId);
+export function selectStartupMachineId(
+  profiles: readonly { id: string; alwaysOn?: boolean; lastConnectedAt?: number }[],
+  explicitMachineId?: string,
+): string {
+  if (explicitMachineId) return explicitMachineId;
+  return sortMachinesForStartup(profiles)[0]?.id ?? "direct";
+}
+
+export function MachineProvider({ children, initialProfiles }: { children: ReactNode; initialProfiles?: Machine[] }) {
+  const [profiles, setProfiles] = useState<Machine[]>(() => sortMachinesForStartup(initialProfiles ?? [local]));
+  const [activeId, setActiveId] = useState(() =>
+    selectStartupMachineId(sortMachinesForStartup(initialProfiles ?? [local]), explicitRouteMachine()),
+  );
+  const profilesRef = useRef(profiles);
+  profilesRef.current = profiles;
+  const wrappedApisRef = useRef(new Map<string, { raw: Api; wrapped: Api }>());
+  const observeMeRef = useRef<(instanceId: string, me: Me) => void>(() => {});
+  observeMeRef.current = (instanceId: string, me: Me) => {
+    const now = Date.now();
+    const nextMachineId = me.machine?.id;
+    const nextAlwaysOn = me.machine?.alwaysOn;
+    const nextEnvironment = parseMachineEnvironment(me.machine?.environment ?? me.environment);
+    setProfiles(previous => {
+      let changed = false;
+      const next = previous.map(profile => {
+        if (profile.instance !== instanceId) return profile;
+        const currentMachineId = profile.machineId ?? profile.connection?.machineId;
+        const currentAlwaysOn = profile.alwaysOn !== undefined ? profile.alwaysOn : profile.connection?.alwaysOn;
+        const currentEnvironment = profile.environment ?? profile.connection?.environment;
+        const sameMachineId = nextMachineId === undefined || (currentMachineId === nextMachineId && !profile.unidentified);
+        const sameAlwaysOn = nextAlwaysOn === undefined || currentAlwaysOn === nextAlwaysOn;
+        const sameEnvironment = nextEnvironment === undefined || currentEnvironment === nextEnvironment;
+        const hadLastConnectedAt = profile.lastConnectedAt !== undefined || profile.connection?.lastConnectedAt !== undefined;
+        if (sameMachineId && sameAlwaysOn && sameEnvironment && hadLastConnectedAt) {
+          return profile;
+        }
+        changed = true;
+        const updatedConnection = profile.connection
+          ? {
+              ...profile.connection,
+              ...(nextMachineId ? { machineId: nextMachineId } : {}),
+              ...(nextAlwaysOn !== undefined ? { alwaysOn: nextAlwaysOn } : {}),
+              ...(nextEnvironment ? { environment: nextEnvironment } : {}),
+              lastConnectedAt: now,
+            }
+          : undefined;
+        return {
+          ...profile,
+          ...(nextMachineId ? { machineId: nextMachineId, unidentified: false } : {}),
+          ...(nextAlwaysOn !== undefined ? { alwaysOn: nextAlwaysOn } : {}),
+          ...(nextEnvironment ? { environment: nextEnvironment } : {}),
+          lastConnectedAt: now,
+          ...(updatedConnection ? { connection: updatedConnection } : {}),
+        };
+      });
+      return changed ? next : previous;
+    });
+  };
+
+  function wrapMachineApi(machine: Machine): Api {
+    const cached = wrappedApisRef.current.get(machine.instance);
+    if (cached && cached.raw === machine.api) return cached.wrapped;
+    const wrapped: Api = async <T,>(
+      path: string,
+      body?: unknown,
+      method?: string,
+      controlId?: string,
+      timeoutMs?: number,
+    ): Promise<T> => {
+      const isMe = path === "/me" && body === undefined && (!method || method.toUpperCase() === "GET");
+      const result = await machine.api<T>(path, body, method, controlId, timeoutMs);
+      if (isMe && result && typeof result === "object") {
+        observeMeRef.current(machine.instance, result as unknown as Me);
+      }
+      return result;
+    };
+    wrappedApisRef.current.set(machine.instance, { raw: machine.api, wrapped });
+    return wrapped;
+  }
+
+  const wrappedProfiles = useMemo(
+    () => profiles.map(profile => {
+      const wrapped = wrapMachineApi(profile);
+      return wrapped === profile.api ? profile : { ...profile, api: wrapped };
+    }),
+    [profiles],
+  );
+  const active = wrappedProfiles.find(profile => profile.id === activeId);
   useEffect(() => {
-    const changed = () => setActiveId(routeMachine());
+    const changed = () => {
+      const explicit = explicitRouteMachine();
+      if (explicit) setActiveId(explicit);
+      else setActiveId(profilesRef.current.some(profile => profile.id === "direct") ? "direct" : selectStartupMachineId(profilesRef.current));
+    };
     window.addEventListener("hashchange", changed);
     return () => window.removeEventListener("hashchange", changed);
   }, []);
   function select(id: string) { setActiveId(id); window.location.hash = id === "direct" ? "/" : `/machines/${id}`; }
   function add(machine: Machine) {
-    profiles.find(profile => profile.id === machine.id)?.close?.();
-    setProfiles(previous => [...previous.filter(profile => profile.id !== machine.id), machine]);
+    const existing = profiles.find(profile => profile.id === machine.id);
+    if (existing) {
+      wrappedApisRef.current.delete(existing.instance);
+      existing.close?.();
+    }
+    setProfiles(previous => sortMachinesForStartup([...previous.filter(profile => profile.id !== machine.id), machine]));
     select(machine.id);
   }
   function remove() {
+    if (active) wrappedApisRef.current.delete(active.instance);
     active?.close?.();
     setProfiles(previous => previous.filter(profile => profile.id !== activeId || profile.id === "direct"));
     select("direct");
   }
-  const value = { active: active ?? { ...local, id: activeId, label: "Unpaired machine" }, profiles, select, add, remove };
+  const value = { active: active ?? { ...local, id: activeId, label: "Unpaired machine" }, profiles: wrappedProfiles, select, add, remove };
   return <MachinesContext.Provider value={value}>
     {active ? <ApiContext.Provider value={active.api}><div className="machine-root" key={active.instance}>{children}</div></ApiContext.Provider> : <main className="login">
       <h1>Connect this machine</h1><p>This link belongs to a machine that is not paired in this browser tab.</p><MachinePicker expanded />
@@ -64,9 +175,26 @@ export function MachinePicker({ expanded = false }: { expanded?: boolean }) {
       connected = connectApi(connection);
       const me = await connected.api<Me>("/me");
       if (!mounted.current) { connected.close(); return; }
-      connection.id = me.machine?.id ?? connection.id;
+      const now = Date.now();
+      const discoveredMachineId = me.machine?.id;
+      const environment = parseMachineEnvironment(me.machine?.environment ?? me.environment);
+      connection.id = discoveredMachineId ?? connection.id;
+      if (discoveredMachineId) connection.machineId = discoveredMachineId;
+      if (me.machine?.alwaysOn !== undefined) connection.alwaysOn = me.machine.alwaysOn;
+      if (environment) connection.environment = environment;
+      connection.lastConnectedAt = now;
       connection.label = label.trim() || me.machine?.label || endpoint.hostname;
-      machines.add({ instance: crypto.randomUUID(), id: connection.id, label: connection.label, connection, ...connected });
+      machines.add({
+        instance: crypto.randomUUID(),
+        id: connection.id,
+        ...(discoveredMachineId ? { machineId: discoveredMachineId } : { unidentified: true }),
+        label: connection.label,
+        ...(me.machine?.alwaysOn !== undefined ? { alwaysOn: me.machine.alwaysOn } : {}),
+        ...(environment ? { environment } : {}),
+        lastConnectedAt: now,
+        connection,
+        ...connected,
+      });
       setToken(""); setOpen(false);
     } catch (error) { connected?.close(); setError((error as Error).message); }
     finally { setBusy(false); }

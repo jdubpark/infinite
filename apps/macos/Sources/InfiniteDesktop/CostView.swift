@@ -12,17 +12,30 @@ import InfiniteCore
     @Published private(set) var project: ProjectUsage?
     @Published private(set) var projectDaily: DailyUsage?
     @Published private(set) var projectID: String?
+    @Published private(set) var providerAccounts: ProviderAccountsResponse?
+    @Published private(set) var refreshingQuotas = false
+    @Published private(set) var quotaError = ""
     @Published var role = "implementer" { didSet { if role != oldValue { Task { await loadModels() } } } }
     @Published private(set) var loading = false
     @Published private(set) var error = ""
     @Published private(set) var loadedAt: Date?
     let client: RemoteClient
     let owner: Bool
+    let canRefreshQuotas: Bool
     private var displayVisible = false
     private var displayGeneration = UUID()
     private var reloadWhenIdle = false
+    private var providerAccountsSeq = 0
+    private var providerAccountsUnsupported = false
     let tz = TimeZone.current.identifier
-    init(client: RemoteClient, owner: Bool) { self.client = client; self.owner = owner }
+    init(client: RemoteClient, owner: Bool, canRefreshQuotas: Bool? = nil) {
+        self.client = client
+        self.owner = owner
+        self.canRefreshQuotas = canRefreshQuotas ?? owner
+    }
+
+    var quotaPools: [QuotaSnapshot] { providerAccounts?.quotaPools ?? overview?.quotaPools ?? [] }
+    var subscriptionAccounts: [PublicSubscriptionAccount] { providerAccounts?.accounts ?? [] }
 
     func setDisplayVisible(_ visible: Bool) {
         guard displayVisible != visible else { return }
@@ -42,10 +55,12 @@ import InfiniteCore
             reloadWhenIdle = false
             if reload { Task { await self.load() } }
         }
+        let accountsSeq = providerAccountsSeq
         async let overview = client.usageOverview()
         async let daily = client.usageDaily(days: 30, tz: tz)
         async let projects = client.usageProjects(tz: tz)
         async let models = client.usageModels(role: role)
+        async let providerAccountsTask = fetchProviderAccountsOptional()
         var failures: [String] = []
         do {
             let value = try await overview
@@ -67,10 +82,50 @@ import InfiniteCore
             guard isCurrent(generation) else { return }
             self.scorecard = value
         } catch { guard isCurrent(generation) else { return }; failures.append(error.localizedDescription) }
+        do {
+            let value = try await providerAccountsTask
+            guard isCurrent(generation) else { return }
+            if accountsSeq == providerAccountsSeq {
+                self.providerAccounts = value
+            }
+        } catch { guard isCurrent(generation) else { return }; failures.append(error.localizedDescription) }
         if let id = projectID { await loadProject(id, generation: generation) }
         guard isCurrent(generation) else { return }
         self.error = failures.first ?? ""
         if failures.isEmpty { loadedAt = Date() }
+    }
+    private func fetchProviderAccountsOptional() async throws -> ProviderAccountsResponse? {
+        if providerAccountsUnsupported { return nil }
+        do {
+            return try await client.providerAccounts()
+        } catch let error as DesktopError where error.isEndpointUnsupported {
+            providerAccountsUnsupported = true
+            return nil
+        }
+    }
+    func refreshQuotas() async {
+        guard displayVisible, canRefreshQuotas, !refreshingQuotas else { return }
+        providerAccountsSeq += 1
+        refreshingQuotas = true
+        quotaError = ""
+        defer { refreshingQuotas = false }
+        do {
+            let pools = try await client.refreshQuotaPools(force: true)
+            guard displayVisible else { return }
+            providerAccountsSeq += 1
+            if var existing = providerAccounts {
+                existing.quotaPools = pools
+                providerAccounts = existing
+            } else if let loaded = try? await fetchProviderAccountsOptional(), displayVisible {
+                var updated = loaded
+                updated.quotaPools = pools
+                providerAccounts = updated
+            } else {
+                providerAccounts = ProviderAccountsResponse(quotaPools: pools)
+            }
+        } catch {
+            if displayVisible { quotaError = error.localizedDescription }
+        }
     }
     private func isCurrent(_ generation: UUID) -> Bool { displayVisible && generation == displayGeneration }
     func loadModels() async {
@@ -139,7 +194,7 @@ struct CostView: View {
             ScrollView {
                 Group {
                     switch model.tab {
-                    case .overview: OverviewSection(model: model)
+                    case .overview: OverviewSection(model: model, connected: app.connected)
                     case .projects: if model.projectID != nil { ProjectDetailSection(model: model) } else { ProjectsSection(model: model) }
                     case .models: ModelsSection(model: model)
                     }
@@ -208,6 +263,7 @@ struct MoneyText: View {
 
 private struct OverviewSection: View {
     @ObservedObject var model: CostModel
+    let connected: Bool
     private var colors: [String: Color] { AccountPalette.colors(for: Set((model.daily?.accounts ?? []) + (model.overview?.accounts.map(\.id) ?? [])).sorted()) }
     var body: some View {
         VStack(alignment: .leading, spacing: 30) {
@@ -222,6 +278,9 @@ private struct OverviewSection: View {
             }
             if let overview = model.overview, !overview.accounts.isEmpty {
                 AccountRow(accounts: overview.accounts, colors: colors, owner: model.owner) { id, usd in try await model.setPlan(account: id, usd: usd) }
+            }
+            if !model.quotaPools.isEmpty || !model.subscriptionAccounts.isEmpty {
+                QuotaPoolsSection(model: model, connected: connected)
             }
             CostLegend()
         }
@@ -447,6 +506,156 @@ private struct CostLegend: View {
     }
     private func item(_ mark: String, _ meaning: String) -> some View {
         HStack(spacing: 5) { Text(mark).foregroundStyle(.secondary).monospacedDigit(); Text(meaning) }
+    }
+}
+
+private struct QuotaPoolsSection: View {
+    @ObservedObject var model: CostModel
+    let connected: Bool
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                Text("Subscription Quota Pools").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                Spacer()
+                if model.canRefreshQuotas {
+                    Button {
+                        Task { await model.refreshQuotas() }
+                    } label: {
+                        HStack(spacing: 5) {
+                            if model.refreshingQuotas { ProgressView().controlSize(.mini) }
+                            else { Image(systemName: "arrow.clockwise").font(.system(size: 11)) }
+                            Text(model.refreshingQuotas ? "Refreshing…" : "Refresh Quotas")
+                        }
+                    }
+                    .buttonStyle(.bordered).controlSize(.small).disabled(model.refreshingQuotas || !connected)
+                }
+            }
+            if !model.quotaError.isEmpty {
+                Text(model.quotaError).font(.caption).foregroundStyle(Palette.error).textSelection(.enabled)
+            }
+            if model.quotaPools.isEmpty {
+                Text("No quota pools reported yet.").font(.callout).foregroundStyle(.secondary)
+            } else {
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(model.quotaPools) { pool in
+                        QuotaPoolCard(pool: pool, accounts: model.subscriptionAccounts)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct QuotaPoolCard: View {
+    let pool: QuotaSnapshot
+    let accounts: [PublicSubscriptionAccount]
+    private var linkedAccounts: [PublicSubscriptionAccount] {
+        accounts.filter { $0.quotaPoolId == pool.quotaPoolId || pool.accountIds.contains($0.id) }
+    }
+    private var statusColor: Color {
+        switch pool.status {
+        case "limited": return Palette.error
+        case "available": return Palette.done
+        case "stale": return Palette.attention
+        default: return .secondary
+        }
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text(pool.label).font(.callout.weight(.semibold))
+                Text(providerName(pool.provider)).font(.caption).foregroundStyle(.secondary)
+                badge(pool.status, tint: statusColor)
+                badge(pool.source, tint: .secondary)
+                Spacer()
+                Text(pool.fetchedAt.map { "checked \(shortAge($0))" } ?? "not checked yet")
+                    .font(.caption).foregroundStyle(.tertiary).monospacedDigit()
+            }
+            if !linkedAccounts.isEmpty {
+                Text(linkedAccounts.map { $0.label + ($0.codexHomeMode.map { " (\($0))" } ?? "") }.joined(separator: " · "))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if pool.windows.isEmpty {
+                Text("No quota windows reported yet.").font(.caption).foregroundStyle(.tertiary)
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(pool.windows) { window in
+                        QuotaWindowRow(window: window, limited: pool.status == "limited")
+                    }
+                }
+            }
+            if let lastError = pool.lastError, !lastError.isEmpty {
+                Text(lastError).font(.caption).foregroundStyle(Palette.error).textSelection(.enabled)
+            }
+        }
+        .padding(12)
+        .background(Palette.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Palette.line))
+    }
+    private func badge(_ text: String, tint: Color) -> some View {
+        Text(text)
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(tint.opacity(0.14), in: Capsule())
+    }
+}
+
+private struct QuotaWindowRow: View {
+    let window: QuotaWindow
+    let limited: Bool
+    private static let resetClock: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .none
+        formatter.timeStyle = .short
+        return formatter
+    }()
+    private static let resetDateTime: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.setLocalizedDateFormatFromTemplate("MMM d HH:mm")
+        return formatter
+    }()
+    private var used: Double { min(100, max(0, window.usedPercent)) }
+    private var remaining: Double { min(100, max(0, window.remainingPercent)) }
+    private var barColor: Color {
+        if limited || used >= 95 { return Palette.error }
+        if used >= 80 { return Palette.attention }
+        return Palette.done
+    }
+    private var countText: String {
+        guard let usedCount = window.used, let limitCount = window.limit else { return "" }
+        let unitText = window.unit.flatMap { $0 == "percent" ? nil : " \($0)" } ?? ""
+        return " · \(Int(usedCount.rounded()))/\(Int(limitCount.rounded()))\(unitText)"
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Text(window.label).font(.caption.weight(.medium))
+                Spacer()
+                Text("\(Int(remaining.rounded()))% left (\(Int(used.rounded()))% used\(countText))")
+                    .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+            }
+            ProgressView(value: used, total: 100)
+                .tint(barColor)
+                .accessibilityLabel(window.label)
+                .accessibilityValue("\(Int(used.rounded())) percent used, \(Int(remaining.rounded())) percent left")
+            if let resetText = formatResetAt(window.resetsAt) {
+                Text("Resets \(resetText)").font(.caption2).foregroundStyle(.tertiary)
+            }
+        }
+    }
+    private func formatResetAt(_ iso: String?) -> String? {
+        guard let date = WaveP0Date.parse(iso) else { return nil }
+        let diff = date.timeIntervalSinceNow
+        let clockText = Self.resetClock.string(from: date)
+        if diff <= 0 { return "due (\(clockText))" }
+        let totalMinutes = Int((diff / 60).rounded())
+        if totalMinutes < 60 { return "in \(totalMinutes)m (\(clockText))" }
+        let hours = totalMinutes / 60
+        let mins = totalMinutes % 60
+        if hours < 24 { return "in \(hours)h\(mins > 0 ? " \(mins)m" : "") (\(clockText))" }
+        return Self.resetDateTime.string(from: date)
     }
 }
 

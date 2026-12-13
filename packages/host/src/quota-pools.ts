@@ -122,18 +122,20 @@ export class QuotaPoolStore {
     const stateDir = typeof configOrStateDir === "string" ? configOrStateDir : configOrStateDir.stateDir;
     this.file = join(stateDir, QUOTA_POOLS_FILE);
     if (existsSync(this.file)) {
-      const stored = unsealWith(
-        this.key,
-        QUOTA_POOLS_SCOPE,
-        readFileSync(this.file, "utf8"),
-        parseStoredQuotaPools,
-      );
-      for (const [poolId, snapshot] of Object.entries(stored.pools)) {
-        this.pools.set(poolId, snapshot);
-      }
-      for (const [poolId, ver] of Object.entries(stored.minBindingVersions ?? {})) {
-        this.minBindingVersions.set(poolId, ver);
-      }
+      try {
+        const stored = unsealWith(
+          this.key,
+          QUOTA_POOLS_SCOPE,
+          readFileSync(this.file, "utf8"),
+          parseStoredQuotaPools,
+        );
+        for (const [poolId, snapshot] of Object.entries(stored.pools)) {
+          this.pools.set(poolId, snapshot);
+        }
+        for (const [poolId, ver] of Object.entries(stored.minBindingVersions ?? {})) {
+          this.minBindingVersions.set(poolId, ver);
+        }
+      } catch {}
     }
   }
 

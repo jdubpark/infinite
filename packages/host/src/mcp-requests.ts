@@ -12,7 +12,7 @@ import { isHaltReason } from "./halt/rules.js";
 import {
   McpRequestError, mcpStartSchema, mcpReplySchema, mcpControlSchema,
   type ConnectorSource, type McpConnector, type McpRequestApi, type McpRequestView,
-  type McpStartInput, type McpReplyInput, type McpControlInput,
+  type McpStartInput, type McpReplyInput, type McpControlInput, type McpServerDeps, type McpThreadHistoryInput,
 } from "./mcp-types.js";
 
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -24,6 +24,7 @@ export const mcpRequestErrorMessages: Readonly<Record<string, string>> = {
   "request-conflict": "This request ID belongs to different content.",
   "request-not-started": "This request has not started. Read it again before sending an action.",
   "request-action-unavailable": "This action is unavailable. Read the request again.",
+  "thread-unavailable": "This thread is unavailable.",
   "stale-mission-revision": "The request changed. Read it again before sending an action.",
   "decision-not-found": "This question is unavailable. Read the request again.",
   "decision-answered": "This question has already been answered. Read the request again.",
@@ -34,6 +35,27 @@ export const mcpRequestErrorMessages: Readonly<Record<string, string>> = {
   "mission-halted": "The owner has halted this request. Only the owner can resume it.",
   "mission-steering-limit": "This request cannot accept more direction.",
 };
+
+export async function readConnectorThreadHistory(
+  config: Config,
+  connectorId: string,
+  credentialHash: unknown,
+  readThreadHistory: NonNullable<McpServerDeps["readThreadHistory"]>,
+  input: McpThreadHistoryInput,
+) {
+  const unavailable = () => new McpRequestError("thread-unavailable", mcpRequestErrorMessages["thread-unavailable"]);
+  const currentConnector = () => config.mcp?.connectors.find(item => item.id === connectorId && item.tokenHash === credentialHash);
+  const connector = currentConnector();
+  if (!connector) throw unavailable();
+  const projectIds = new Set(connector.projectIds);
+  if (input.projectId !== undefined && !projectIds.has(input.projectId)) throw unavailable();
+  const page = await readThreadHistory(input);
+  if (!page || page.threadId !== input.threadId || !Object.hasOwn(page, "projectId")) throw unavailable();
+  const { projectId, ...history } = page;
+  if (typeof projectId !== "string" || (input.projectId !== undefined && input.projectId !== projectId) ||
+    !projectIds.has(projectId) || !currentConnector()?.projectIds.includes(projectId)) throw unavailable();
+  return history;
+}
 
 export class McpRequestService implements McpRequestApi {
   constructor(

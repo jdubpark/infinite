@@ -76,6 +76,10 @@ import InfiniteCore
     @Published private(set) var messageSource = ""
     @Published private(set) var chatNote = "Loading the conversation…"
     @Published private(set) var unread = 0
+    @Published private(set) var activeTurn: ActiveConversationTurn?
+    @Published private(set) var pendingRequests: [PendingConversationRequest] = []
+    @Published private(set) var commandOutputSummary: CommandOutputSummary?
+    @Published private(set) var useLegacyMessagesFallback = false
     @Published private(set) var summary: ChatSummary?
     @Published private(set) var summaryBusy = false
     @Published private(set) var summaryError = ""
@@ -123,6 +127,8 @@ import InfiniteCore
     }
 
     let summaryModel: String?
+    private(set) var lastSnapshotSequence = 0
+    private(set) var lastRuntimeId: String?
     private var messagesCursor = ""
     private var chatTask: Task<Void, Never>?
     private var chatGeneration = UUID()
@@ -201,11 +207,90 @@ import InfiniteCore
         }
     }
     private func stopChat() { chatTask?.cancel(); chatTask = nil; chatGeneration = UUID() }
+    func loadMessages() async {
+        await loadMessages(generation: chatGeneration)
+    }
     private func pollChat(_ generation: UUID) async {
         guard generation == chatGeneration, displayVisible, observing else { return }
+        await loadMessages(generation: generation)
+    }
+    private func loadMessages(generation: UUID) async {
+        guard generation == chatGeneration else { return }
+        if !useLegacyMessagesFallback {
+            var cursor = lastSnapshotSequence
+            var runtime = lastRuntimeId
+            var forcedFull = false
+            var passes = 0
+            while passes < 8 {
+                guard generation == chatGeneration else { return }
+                let sentAfter = cursor > 0 ? cursor : nil
+                let path = RemoteClient.conversationSnapshotPath(
+                    sessionId: session.id,
+                    afterSequence: sentAfter,
+                    runtimeId: runtime,
+                    limit: 120
+                )
+                let snapshot: ConversationSnapshot
+                do {
+                    snapshot = try await deps.sendRequest(client, path, nil, nil).decoded(ConversationSnapshot.self)
+                } catch {
+                    guard generation == chatGeneration else { return }
+                    if let desktopError = error as? DesktopError, desktopError.isEndpointUnsupported {
+                        useLegacyMessagesFallback = true
+                        break
+                    }
+                    if messages.isEmpty { chatNote = error.localizedDescription }
+                    return
+                }
+                guard generation == chatGeneration else { return }
+                let runtimeChanged = snapshot.runtimeId != nil && runtime != nil && snapshot.runtimeId != runtime
+                let sequenceRegressed = snapshot.mode == "delta" && cursor > 0 && snapshot.snapshotSequence < cursor
+                if snapshot.mode == "delta" && (runtimeChanged || sequenceRegressed) && sentAfter != nil && !forcedFull {
+                    forcedFull = true
+                    cursor = 0
+                    lastSnapshotSequence = 0
+                    runtime = snapshot.runtimeId
+                    lastRuntimeId = snapshot.runtimeId
+                    passes += 1
+                    continue
+                }
+                applyConversationSnapshot(snapshot)
+                let cursorBeforePass = sentAfter ?? 0
+                if snapshot.mode == "delta" && !snapshot.synchronized {
+                    passes += 1
+                    if snapshot.snapshotSequence > cursorBeforePass && passes < 8 {
+                        cursor = snapshot.snapshotSequence
+                        runtime = lastRuntimeId
+                        continue
+                    }
+                    if sentAfter != nil {
+                        let fallbackPath = RemoteClient.conversationSnapshotPath(
+                            sessionId: session.id,
+                            afterSequence: nil,
+                            runtimeId: lastRuntimeId,
+                            limit: 120
+                        )
+                        do {
+                            let fullSnapshot = try await deps.sendRequest(client, fallbackPath, nil, nil).decoded(ConversationSnapshot.self)
+                            guard generation == chatGeneration else { return }
+                            applyConversationSnapshot(fullSnapshot)
+                        } catch {
+                            guard generation == chatGeneration else { return }
+                            if let desktopError = error as? DesktopError, desktopError.isEndpointUnsupported {
+                                useLegacyMessagesFallback = true
+                                break
+                            }
+                            if messages.isEmpty { chatNote = error.localizedDescription }
+                        }
+                    }
+                }
+                return
+            }
+            if !useLegacyMessagesFallback { return }
+        }
         var pages = 0, more = false
         repeat {
-            guard generation == chatGeneration, displayVisible, observing else { return }
+            guard generation == chatGeneration else { return }
             let query = messagesCursor.isEmpty ? "" : "&after=\(messagesCursor.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? messagesCursor)"
             let page: JSON
             do { page = try await deps.sendRequest(client, "/sessions/\(session.id)/messages?limit=100\(query)", nil, nil) }
@@ -214,28 +299,92 @@ import InfiniteCore
             let incoming = page["messages"].array.map(ChatMessage.init)
             if !incoming.isEmpty {
                 var next = messages
-                let known = Set(next.map(\.id))
-                for message in incoming where !known.contains(message.id) { next.append(message) }
+                var indexByID: [String: Int] = [:]
+                for (index, item) in next.enumerated() { indexByID[item.id] = index }
+                for message in incoming {
+                    if let existingIndex = indexByID[message.id] {
+                        next[existingIndex] = message
+                    } else {
+                        indexByID[message.id] = next.count
+                        next.append(message)
+                    }
+                }
                 if next.count > 600 { next.removeFirst(next.count - 600) }
                 if next != messages { messages = next }
             }
             messagesCursor = page["cursor"].string
             if messageSource != page["source"].string { messageSource = page["source"].string }
-            let note = messages.isEmpty ? (messageSource == "transcript" ? "No messages yet." : "No chat is recorded for this session yet. Open Screen for its output.") : ""
-            if note != chatNote { chatNote = note }
-            if !readCursor.isEmpty, let read = Int(readCursor) {
-                let count = messages.filter { $0.seq > read }.count
-                if count != unread { unread = count }
-            }
+            refreshConversationStatus()
             pages += 1
             more = page["more"].bool
         } while more && pages < 10
     }
+    private func applyConversationSnapshot(_ snapshot: ConversationSnapshot) {
+        if snapshot.mode == "snapshot" {
+            var next: [ChatMessage] = []
+            var indexByID: [String: Int] = [:]
+            for item in snapshot.messages {
+                if let existingIndex = indexByID[item.id] {
+                    next[existingIndex] = item
+                } else {
+                    indexByID[item.id] = next.count
+                    next.append(item)
+                }
+            }
+            if next.count > 600 { next.removeFirst(next.count - 600) }
+            if next != messages { messages = next }
+            lastSnapshotSequence = snapshot.snapshotSequence
+        } else {
+            if !snapshot.messages.isEmpty {
+                var next = messages
+                var indexByID: [String: Int] = [:]
+                for (index, item) in next.enumerated() { indexByID[item.id] = index }
+                for item in snapshot.messages {
+                    if let existingIndex = indexByID[item.id] {
+                        next[existingIndex] = item
+                    } else {
+                        indexByID[item.id] = next.count
+                        next.append(item)
+                    }
+                }
+                if next.count > 600 { next.removeFirst(next.count - 600) }
+                if next != messages { messages = next }
+            }
+            lastSnapshotSequence = max(lastSnapshotSequence, snapshot.snapshotSequence)
+        }
+        if let runtimeId = snapshot.runtimeId {
+            lastRuntimeId = runtimeId
+        } else if snapshot.mode == "snapshot" {
+            lastRuntimeId = nil
+        }
+        if activeTurn != snapshot.activeTurn { activeTurn = snapshot.activeTurn }
+        if pendingRequests != snapshot.pendingRequests { pendingRequests = snapshot.pendingRequests }
+        if commandOutputSummary != snapshot.commandOutput { commandOutputSummary = snapshot.commandOutput }
+        if messageSource != snapshot.source { messageSource = snapshot.source }
+        if let historyCursor = snapshot.historyCursor { messagesCursor = historyCursor }
+        refreshConversationStatus()
+    }
+    private func refreshConversationStatus() {
+        let note = messages.isEmpty ? (messageSource == "transcript" ? "No messages yet." : "No chat is recorded for this session yet. Open Screen for its output.") : ""
+        if note != chatNote { chatNote = note }
+        if !readCursor.isEmpty, let read = Int(readCursor) {
+            let count = messages.filter { ($0.seq ?? 0) > read }.count
+            if count != unread { unread = count }
+        }
+    }
     func markRead() {
-        guard !messagesCursor.isEmpty else { return }
-        readCursor = messagesCursor; unread = 0; summary = nil
+        let targetCursor: String
+        if useLegacyMessagesFallback {
+            guard !messagesCursor.isEmpty else { return }
+            targetCursor = messagesCursor
+        } else {
+            let maxSeq = max(lastSnapshotSequence, messages.compactMap(\.seq).max() ?? 0)
+            guard maxSeq > 0 else { return }
+            targetCursor = String(maxSeq)
+        }
+        readCursor = targetCursor; unread = 0; summary = nil
         var cursors = (UserDefaults.standard.dictionary(forKey: Self.readCursorsKey) as? [String: String]) ?? [:]
-        cursors["\(profileID):\(session.id)"] = messagesCursor
+        cursors["\(profileID):\(session.id)"] = targetCursor
         if cursors.count > 200 { cursors = Dictionary(uniqueKeysWithValues: Array(cursors).suffix(150)) }
         UserDefaults.standard.set(cursors, forKey: Self.readCursorsKey)
     }
@@ -584,6 +733,8 @@ import InfiniteCore
         guard !observing else { return }
         pipe.clear()
         messages = []; messagesCursor = ""; messageSource = ""; unread = 0; summary = nil
+        lastSnapshotSequence = 0; lastRuntimeId = nil
+        activeTurn = nil; pendingRequests = []; commandOutputSummary = nil; useLegacyMessagesFallback = false
         chatNote = "Loading the conversation…"
     }
 }

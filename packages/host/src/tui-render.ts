@@ -1,4 +1,5 @@
 import { createObserverMemory, evaluateFocusSteering, observeHostSnapshot } from "./tui-observe.js";
+import type { Session, WorkerState } from "./types.js";
 import type {
   TuiAuthorityKind, TuiFocusedDetail, TuiHostSnapshot, TuiLaunchMode, TuiOpenPrompt, TuiOverlayView,
   TuiProjectChoice, TuiRenderedFrame, TuiState, TuiTaskFocus, TuiTranscriptCell,
@@ -138,10 +139,48 @@ function quotaPills(snapshot: TuiHostSnapshot): Row {
   return pills.slice(0, 2);
 }
 
-function hostHeader(snapshot: TuiHostSnapshot, project: TuiProjectChoice | undefined, columns: number): Row {
+function spritePort(previewUrl: string | undefined): string {
+  if (!previewUrl) return "8080";
+  try {
+    const parsed = new URL(previewUrl);
+    return parsed.port || "8080";
+  } catch {
+    const match = /:(\d{2,5})(?:\/|$)/.exec(previewUrl);
+    return match?.[1] ?? "8080";
+  }
+}
+
+function spriteBadgeForSession(session?: Session & Partial<WorkerState>): Span | null {
+  if (!session) return null;
+  const location = session.execution?.location ?? session.executionLocation ?? session.runtime?.location;
+  if (location !== "sprite") return null;
+  const exec = session.execution?.location === "sprite" ? session.execution : undefined;
+  const spriteState = exec?.state ?? "online";
+  if (spriteState === "warm" || spriteState === "cold") {
+    return span(` [sprite:${spriteState} zzz $0/hr]`, "muted");
+  }
+  if (spriteState === "paused" || spriteState === "held") {
+    return span(` [sprite:${spriteState}]`, "amber");
+  }
+  const port = spritePort(exec?.previewUrl ?? session.spritePreviewUrl);
+  return span(` [sprite:${spriteState} :${port}]`, "good");
+}
+
+function hostHeader(
+  snapshot: TuiHostSnapshot,
+  project: TuiProjectChoice | undefined,
+  columns: number,
+  state?: Pick<TuiState, "defaultExecutionLocation" | "followUps" | "followUpsPausedReason" | "focus">,
+): Row {
   const gate: Row = [];
   if (gateActive(snapshot.halted, project)) gate.push(span(" [HALTED]", "danger"));
   if (gateActive(snapshot.fuseOpen, project)) gate.push(span(" [FUSE OPEN]", "danger"));
+  if (state?.defaultExecutionLocation === "sprite" && state.focus?.kind !== "session") {
+    gate.push(span(" [sprite]", "accent"));
+  }
+  const queuedCount = (state?.followUps ?? []).filter(item => item.status === "queued").length;
+  if (queuedCount > 0) gate.push(span(` [queued: ${queuedCount}]`, "accent"));
+  if (state?.followUpsPausedReason) gate.push(span(` [paused: ${state.followUpsPausedReason}]`, "amber"));
   gate.push(...quotaPills(snapshot));
   const count = snapshot.decisionQueue.length;
   const inbox = span(count ? `● ${count} needs input` : "0 waiting", count ? "amber" : "muted");
@@ -153,10 +192,10 @@ function hostHeader(snapshot: TuiHostSnapshot, project: TuiProjectChoice | undef
 }
 
 const modes: TuiLaunchMode[] = ["mission", "ask", "team", "goal", "session"];
-type ModeState = Pick<TuiState, "launchMode" | "sessionProvider" | "teamProvider">;
+type ModeState = Pick<TuiState, "launchMode" | "sessionProvider" | "teamProvider" | "defaultExecutionLocation">;
 
 function modeLabel(mode: TuiLaunchMode, state: ModeState): string {
-  if (mode === "session") return `session:${state.sessionProvider}`;
+  if (mode === "session") return `session:${state.sessionProvider}${state.defaultExecutionLocation === "sprite" ? ":sprite" : ""}`;
   if (mode === "team" && state.teamProvider) return `team:${state.teamProvider}`;
   return mode;
 }
@@ -176,9 +215,25 @@ function focusBar(snapshot: TuiHostSnapshot, focus: TuiTaskFocus): Row {
   const record = focusedRecord(snapshot, focus);
   const task = snapshot.tasks.find(item => item.kind === focus.kind && item.id === focus.id);
   const status = record?.status ?? task?.status ?? "loading";
-  return [span(`[${focus.kind.toUpperCase()} ${shortId(focus.id)} · ${status}]`, status === "needs-input" ? "amber" : "accent"),
-    span(` ${record?.title ?? focus.title}`, "bold"), gap, span(focus.projectLabel, "muted"),
-    gap, span("Esc / /new for new task", "muted")];
+  const detailSession = snapshot.focusedDetail?.kind === "session" && snapshot.focusedDetail.session.id === focus.id
+    ? snapshot.focusedDetail.session
+    : undefined;
+  const focusedSession = focus.kind === "session"
+    ? (detailSession ?? snapshot.sessions.find(item => item.id === focus.id))
+    : undefined;
+  const spriteBadge = spriteBadgeForSession(focusedSession);
+  const row: Row = [
+    span(`[${focus.kind.toUpperCase()} ${shortId(focus.id)} · ${status}]`, status === "needs-input" ? "amber" : "accent"),
+  ];
+  if (spriteBadge) row.push(spriteBadge);
+  row.push(
+    span(` ${record?.title ?? focus.title}`, "bold"),
+    gap,
+    span(focus.projectLabel, "muted"),
+    gap,
+    span("Esc / /new for new task", "muted"),
+  );
+  return row;
 }
 
 function welcome(snapshot: TuiHostSnapshot, project: TuiProjectChoice | undefined, now?: number, height = Infinity): Row[] {
@@ -257,7 +312,10 @@ function cellRows(cell: TuiTranscriptCell, columns: number): Row[] {
   if (cached && cached.columns === columns && cached.authority === cell.authority && cached.headline === cell.headline
     && cached.lines.length === cell.lines.length && cached.lines.every((line, i) => cell.lines[i] === line)) return cached.rows;
   const [tag, tone] = tags[cell.authority];
-  const rows = wrapped(cell.headline, span(tag, tone), columns);
+  const headline = cell.authority === "host-receipt" && cell.headline.toLowerCase().startsWith("[host receipt] ")
+    ? cell.headline.slice("[host receipt] ".length)
+    : cell.headline;
+  const rows = wrapped(headline, span(tag, tone), columns);
   for (const line of cell.lines) {
     for (const part of line.split("\n")) {
       for (const row of wrapped(part, span("  "), columns)) rows.push(row);
@@ -419,7 +477,7 @@ export function renderTuiFrame(
   const scroll = Math.min(maxScrollLines, Math.max(0, Math.floor(state.scrollLinesFromBottom) || 0));
   const end = hasTranscript ? body.length - scroll : viewport;
   const shown = body.slice(Math.max(0, end - viewport + Number(scroll > 0)), end);
-  const rows = [hostHeader(state.snapshot, project, columns), state.focus ? focusBar(state.snapshot, state.focus) : modeBar(state), ...shown];
+  const rows = [hostHeader(state.snapshot, project, columns, state), state.focus ? focusBar(state.snapshot, state.focus) : modeBar(state), ...shown];
   while (rows.length < 2 + viewport - Number(scroll > 0)) rows.push([]);
   if (scroll) rows.push([span(`↓ ${scroll} newer lines below (PgDn or Ctrl+L to follow)`, "amber")]);
   rows.push(...drawer, [span("─".repeat(columns), "muted")]);

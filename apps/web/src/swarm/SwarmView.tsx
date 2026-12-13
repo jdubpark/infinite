@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Maximize2, Minimize2 } from "lucide-react";
-import { providerAccounts, useApi, type Me, type QuotaSnapshot } from "../api";
+import { names, providerAccounts, useApi, type Me, type QuotaSnapshot } from "../api";
 import { useLiveRefresh } from "../live-refresh";
 import { Graph } from "./Graph";
 import { Lanes, agentTitle, holdGlyph, stateWords, terminalGlyph } from "./Lanes";
@@ -92,6 +92,20 @@ export function SwarmView(props: SwarmViewProps) {
     return { model, now };
   }, [sessions, teams, missions, me.providerCapabilities, activity]);
 
+  const spriteSessions = useMemo(
+    () => sessions.filter(
+      session => !session.archivedAt
+        && !session.team
+        && !session.managedBy
+        && (session.executionLocation === "sprite" || session.execution?.location === "sprite")
+        && (session.status === "running"
+          || session.status === "starting"
+          || (session.execution?.location === "sprite"
+            && ["forking", "online", "warm", "cold", "paused", "held"].includes(session.execution.state))),
+    ),
+    [sessions],
+  );
+
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || isEditable(event.target)) return;
@@ -137,10 +151,70 @@ export function SwarmView(props: SwarmViewProps) {
           <div className="sw-held-row-meta"><span className="sw-dim">{missionStateLabel(mission)}</span><button type="button" className="sw-link" aria-label={"Open mission: " + mission.title} onClick={() => openMission(mission.id)}>Open mission</button></div>
         </div>)}
       </section>}
-      {empty ? <div className={`sw-empty${model.held.length > 0 ? " sw-held-empty" : ""}`}>
+      {spriteSessions.length > 0 && <section className="sw-solo-sprites" aria-label="Solo Sprite sandboxes" style={{ marginBottom: 18 }}>
+        <div className="sw-group-label sw-dim" role="heading" aria-level={2}>Solo Sprites</div>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 10 }}>
+          {spriteSessions.map(session => {
+            const spriteExec = session.execution?.location === "sprite" ? session.execution : undefined;
+            const spriteState = spriteExec?.state ?? (session.status === "starting" ? "forking" : "online");
+            const sleeping = spriteState === "warm" || spriteState === "cold" || spriteExec?.idleCostPerHourUsd === 0;
+            const rawPreview = spriteExec?.previewUrl ?? session.spritePreviewUrl;
+            const previewUrl = rawPreview && /^https?:\/\//i.test(rawPreview) ? rawPreview : undefined;
+            const spriteName = spriteExec?.spriteName ?? session.spriteName;
+            const markState: AgentState = session.attention?.state === "needs-you"
+              ? "needs-you"
+              : spriteState === "held" || spriteState === "paused"
+                ? "fault"
+                : spriteState === "forking"
+                  ? "queued"
+                  : spriteState === "warm" || spriteState === "cold"
+                    ? "waiting"
+                    : "working";
+            return (
+              <article
+                key={session.id}
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 6,
+                  minWidth: 230,
+                  maxWidth: 320,
+                  padding: "10px 12px",
+                  borderRadius: 14,
+                  border: "1px solid var(--sw-rule)",
+                  background: "var(--sw-raised)",
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <StateMark state={markState} size={14} pulse={markState === "working"} title={spriteState} />
+                  <span className="sw-title" style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={session.title}>
+                    {session.title}
+                  </span>
+                  <span className="sw-tag">{spriteState}</span>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                  <span className="sw-dim">{names[session.provider] ?? session.provider}</span>
+                  {spriteName && <span className="sw-dim">{spriteName}</span>}
+                  {sleeping && <span className="sw-tag">zzz $0/hr</span>}
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 2 }}>
+                  <button type="button" className="sw-link" onClick={() => openSession(session.id)}>session</button>
+                  {previewUrl && (
+                    <a className="sw-link" href={previewUrl} target="_blank" rel="noopener noreferrer">
+                      :8080 preview
+                    </a>
+                  )}
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      </section>}
+      {empty && spriteSessions.length === 0 ? <div className={`sw-empty${model.held.length > 0 ? " sw-held-empty" : ""}`}>
         <span className="sw-dim">no agents</span>
         {onCreate && <button type="button" className="sw-link" onClick={onCreate}>start a session</button>}
       </div>
+        : empty ? null
         : view === "lanes" ? <Lanes {...viewProps} />
         : view === "wall" ? <Wall {...viewProps} />
         : <Graph {...viewProps} contextAvailable={me.capabilities?.swarmContext === 1} />}

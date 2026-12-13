@@ -66,7 +66,18 @@ function allowedPath(method: RemoteMethod, path: string): boolean {
   if (method === "GET" && raw.length === 4 && raw[1] === "usage" && raw[2] === "projects" && PROJECT_ID.test(decoded[3])) return true;
   if (method === "POST" && rawPathname === "/api/usage/balances/refresh") return true;
   if (method === "PUT" && raw.length === 5 && raw[1] === "usage" && raw[2] === "accounts" && raw[4] === "plan") return true;
-  if (["GET", "POST"].includes(method) && ["/api/sessions", "/api/teams", "/api/goals", "/api/project-groups", "/api/missions"].includes(rawPathname)) return true;
+  if (["GET", "POST"].includes(method) && ["/api/sessions", "/api/threads", "/api/solo-sprites", "/api/teams", "/api/goals", "/api/project-groups", "/api/missions"].includes(rawPathname)) return true;
+  if (method === "GET" && rawPathname === "/api/solo-sprites/status") return true;
+  if (raw[1] === "solo-sprites" && raw.length === 4 && /^[a-z0-9][a-z0-9._-]{0,127}$/i.test(decoded[2])) {
+    return method === "POST" && ["sleep", "wake"].includes(raw[3]);
+  }
+  if (raw[1] === "threads" && raw.length >= 3 && raw.length <= 5 && UUID.test(decoded[2])) {
+    if (raw.length === 3) return method === "GET";
+    if (raw.length === 4 && raw[3] === "history") return method === "GET";
+    if (raw.length === 4 && raw[3] === "followups") return method === "GET" || method === "POST";
+    if (raw.length === 5 && raw[3] === "followups" && UUID.test(decoded[4])) return method === "PUT" || method === "DELETE";
+    return raw.length === 4 && method === "POST" && ["input", "switch", "move"].includes(raw[3]);
+  }
   if (raw[1] === "goals" && raw.length >= 3 && raw.length <= 4 && UUID.test(decoded[2])) {
     if (raw.length === 3) return method === "GET";
     return raw[3] === "metrics" ? method === "GET" : method === "POST" && ["steer", "pause", "resume", "cancel", "outcome"].includes(raw[3]);
@@ -121,10 +132,13 @@ function allowedPath(method: RemoteMethod, path: string): boolean {
     if (raw.length === 5 && raw[3] === "uploads" && UUID.test(decoded[4])) return ["PUT", "DELETE"].includes(method);
     return raw.length === 6 && method === "POST" && raw[3] === "uploads" && UUID.test(decoded[4]) && raw[5] === "commit";
   }
-  if (raw[1] === "sessions" && raw.length >= 3 && raw.length <= 4 && UUID.test(decoded[2])) {
+  if (raw[1] === "sessions" && raw.length >= 3 && raw.length <= 5 && UUID.test(decoded[2])) {
     if (raw.length === 3) return method === "GET" || method === "DELETE";
+    if (raw.length === 4 && raw[3] === "followups") return method === "GET" || method === "POST";
+    if (raw.length === 5 && raw[3] === "followups" && UUID.test(decoded[4])) return method === "PUT" || method === "DELETE";
+    if (raw.length !== 4) return false;
     return method === "GET" ? ["events", "messages", "conversation-snapshot", "command-output", "summary", "file", "handoff", "context"].includes(raw[3])
-      : method === "POST" && ["control", "input", "answer", "key", "stop", "resize", "resume", "archive"].includes(raw[3]);
+      : method === "POST" && ["control", "input", "answer", "key", "stop", "resize", "resume", "archive", "move"].includes(raw[3]);
   }
   return false;
 }

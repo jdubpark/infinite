@@ -554,18 +554,58 @@ struct CreateView: View {
     @State private var provider = "claude"
     @State private var project = ""
     @State private var title = ""
+    @State private var accountID = ""
+    @State private var providerInstanceID = ""
     @State private var busy = false
     @State private var error = ""
     @State private var clearPending = false
     @State private var clearTarget: PendingClearTarget?
+    private var selectedProjectSummary: ProjectSummary? { app.projectSummary(project) }
+    private var selectableAccounts: [PublicSubscriptionAccount] {
+        app.providerAccounts?.selectableAccounts(
+            provider: provider,
+            authorizedAccounts: selectedProjectSummary?.authorizedAccounts
+        ) ?? []
+    }
+    private var selectableInstances: [PublicProviderInstance] {
+        app.providerAccounts?.selectableInstances(
+            provider: provider,
+            authorizedAccounts: selectedProjectSummary?.authorizedAccounts,
+            accountId: accountID.isEmpty ? nil : accountID
+        ) ?? []
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             Text("New session").font(.title2.weight(.semibold))
             Form {
                 Picker("Agent", selection: $provider) { ForEach(app.me["providers"].array.map(\.string), id: \.self) { Text(providerName($0)).tag($0) } }
                 Picker("Project", selection: $project) { ForEach(Array(app.projects.enumerated()), id: \.offset) { _, item in Text(item["name"].string).tag(item["id"].string) } }
+                if !selectableAccounts.isEmpty {
+                    Picker("Account", selection: $accountID) {
+                        Text("Automatic").tag("")
+                        ForEach(selectableAccounts) { account in
+                            Text(account.label).tag(account.id)
+                        }
+                    }
+                }
+                if !selectableInstances.isEmpty {
+                    Picker("Instance", selection: $providerInstanceID) {
+                        Text("Automatic").tag("")
+                        ForEach(selectableInstances) { instance in
+                            Text(instance.isDefault ? "\(instance.label) (default)" : instance.label).tag(instance.id)
+                        }
+                    }
+                }
                 TextField("Name", text: $title, prompt: Text("Optional"))
             }.disabled(app.pendingCreation.pendingID != nil)
+            if selectedProjectSummary?.authorizedAccounts != nil,
+               let allAccounts = app.providerAccounts?.accounts,
+               allAccounts.contains(where: { $0.enabled && $0.provider == provider }),
+               selectableAccounts.isEmpty,
+               selectableInstances.isEmpty {
+                Text("No authorized \(providerName(provider)) account is configured for this project.")
+                    .font(.caption).foregroundStyle(Palette.attention)
+            }
             if app.pendingCreation.pendingID != nil {
                 Text("A creation request is pending. Retry uses its original agent, project, and request identity. Check the session list before starting a different request.").font(.callout).foregroundStyle(.orange)
                 Button("Clear after checking sessions…") {
@@ -578,7 +618,19 @@ struct CreateView: View {
             if !error.isEmpty { Text(error).foregroundStyle(.red).textSelection(.enabled) }
             HStack { Spacer(); Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(busy); Button(busy ? "Starting…" : app.pendingCreation.pendingID == nil ? "Start" : "Retry same creation") {
                 busy = true
-                Task { do { try await app.create(provider: provider, project: project, title: title); dismiss() } catch { self.error = error.localizedDescription }; busy = false }
+                Task {
+                    do {
+                        try await app.create(
+                            provider: provider,
+                            project: project,
+                            title: title,
+                            accountId: accountID.isEmpty ? nil : accountID,
+                            providerInstanceId: providerInstanceID.isEmpty ? nil : providerInstanceID
+                        )
+                        dismiss()
+                    } catch { self.error = error.localizedDescription }
+                    busy = false
+                }
             }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(busy || project.isEmpty) }
         }.padding(26).frame(width: 480)
             .alert("Clear the pending creation?", isPresented: $clearPending) {
@@ -588,7 +640,27 @@ struct CreateView: View {
                     clearTarget = nil
                 }
             } message: { Text("The server may already have created this agent. Clearing does not stop it.") }
-            .onAppear { project = app.projects.first?["id"].string ?? ""; if !app.me["providers"].array.map(\.string).contains(provider) { provider = app.me["providers"].array.first?.string ?? "" } }
+            .onAppear {
+                project = app.projects.first?["id"].string ?? ""
+                if !app.me["providers"].array.map(\.string).contains(provider) { provider = app.me["providers"].array.first?.string ?? "" }
+                syncAccountSelections()
+            }
+            .onChange(of: provider) { _, _ in syncAccountSelections() }
+            .onChange(of: project) { _, _ in syncAccountSelections() }
+            .onChange(of: accountID) { _, _ in syncInstanceSelection() }
+            .onChange(of: app.providerAccounts) { _, _ in syncAccountSelections() }
+            .task { await app.refreshProviderAccounts() }
+    }
+    private func syncAccountSelections() {
+        if !accountID.isEmpty && !selectableAccounts.contains(where: { $0.id == accountID }) {
+            accountID = ""
+        }
+        syncInstanceSelection()
+    }
+    private func syncInstanceSelection() {
+        if !providerInstanceID.isEmpty && !selectableInstances.contains(where: { $0.id == providerInstanceID }) {
+            providerInstanceID = ""
+        }
     }
 }
 

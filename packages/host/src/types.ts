@@ -36,7 +36,7 @@ export interface TerminalSnapshot {
 }
 interface SessionRuntimeBase {
   id: string;
-  location: "local" | "cloud";
+  location: "local" | "cloud" | "sprite";
 }
 export type SessionRuntime =
   | (SessionRuntimeBase & {
@@ -50,13 +50,13 @@ export type SessionRuntime =
 export const sessionRuntimeSchema: z.ZodType<SessionRuntime> = z.discriminatedUnion("transport", [
   z.object({
     id: z.string().min(1),
-    location: z.enum(["local", "cloud"]),
+    location: z.enum(["local", "cloud", "sprite"]),
     transport: z.literal("pty"),
     nativeUi: z.enum(["codex", "opencode"]).optional(),
   }).strict(),
   z.object({
     id: z.string().min(1),
-    location: z.enum(["local", "cloud"]),
+    location: z.enum(["local", "cloud", "sprite"]),
     transport: z.literal("cmux"),
   }).strict(),
 ]);
@@ -92,6 +92,16 @@ export type ExecutionState =
       cloudReady: boolean;
       reason?: string;
       reconciliation?: never;
+    })
+  | (ExecutionStateBase & {
+      location: "sprite";
+      state: "forking" | "online" | "warm" | "cold" | "paused" | "held";
+      cloudReady: boolean;
+      spriteName?: string;
+      previewUrl?: string;
+      idleCostPerHourUsd?: 0;
+      reason?: string;
+      reconciliation?: never;
     });
 const executionCheckpointSchema = z.object({
   id: z.string().min(1),
@@ -117,6 +127,16 @@ export const executionStateSchema: z.ZodType<ExecutionState> = z.union([
     location: z.literal("laptop"),
     state: z.enum(["connecting", "online", "offline", "preparing", "paused"]),
     cloudReady: z.boolean(),
+    checkpoint: executionCheckpointSchema.optional(),
+    reason: z.string().min(1).optional(),
+  }).strict(),
+  z.object({
+    location: z.literal("sprite"),
+    state: z.enum(["forking", "online", "warm", "cold", "paused", "held"]),
+    cloudReady: z.boolean(),
+    spriteName: z.string().min(1).optional(),
+    previewUrl: z.string().min(1).optional(),
+    idleCostPerHourUsd: z.literal(0).optional(),
     checkpoint: executionCheckpointSchema.optional(),
     reason: z.string().min(1).optional(),
   }).strict(),
@@ -210,7 +230,12 @@ export interface Session {
   workspaceTrusted?: true;
   backend?: "infinite" | "cmux";
   machineId?: string;
-  executionLocation?: "cloud" | "laptop";
+  executionLocation?: "cloud" | "laptop" | "sprite";
+  threadId?: string;
+  effort?: import("./wave-p1-types.js").EffortLevel;
+  spriteName?: string;
+  spritePreviewUrl?: string;
+  departing?: true;
   resumedFrom?: string;
   resumeNativeSession?: { id: string; source: "hook" | "protocol" };
   provider: Provider;
@@ -298,7 +323,7 @@ export function projectPermissionChannelView(view: PermissionChannelView): Permi
 export interface Event {
   seq: number;
   at: string;
-  type: "output" | "lifecycle" | "input-intent" | "input-result" | "signal" | "team-report" | "mission-report" | "team-handoff" | "team-entry" | "team-entry-read" | "usage" | "usage-coverage" | "message";
+  type: "output" | "lifecycle" | "input-intent" | "input-result" | "signal" | "team-report" | "mission-report" | "team-handoff" | "team-entry" | "team-entry-read" | "usage" | "usage-coverage" | "quota-observation" | "message";
   data: Record<string, unknown>;
 }
 export interface Project {
@@ -483,6 +508,7 @@ export interface Config {
   remote?: { enabled: boolean; relay?: { url: string; tokenFile: string } };
   usage?: import("./config.js").UsageConfig;
   providerAccounts?: import("./wave-p0-types.js").ProviderAccountsConfig;
+  soloSprites?: import("./wave-p1-types.js").SoloSpritesConfig;
   deployment?: import("./deployment.js").Deployment;
   sync?: { sharedGroup?: boolean; homeDir?: string };
   source?: { mirrorDir?: string; refreshMinutes?: number; remoteOverrides?: Record<string, string> };
@@ -516,7 +542,7 @@ export interface Config {
     accessTokenFile?: string;
     endpoint: string;
     detail: "minimal" | "full";
-    events: ("needs-you" | "turn-finished" | "exited" | "recording-error" | "goal-started" | "goal-finished" | "goal-stuck" | "goal-cancelled" | "team-started" | "team-finished" | "team-stuck" | "team-cancelled" | "team-blocked" | "host-storage" | "autonomy-interrupt" | "main-check")[];
+    events: ("needs-you" | "turn-finished" | "exited" | "recording-error" | "goal-started" | "goal-finished" | "goal-stuck" | "goal-cancelled" | "team-started" | "team-finished" | "team-stuck" | "team-cancelled" | "team-blocked" | "host-storage" | "autonomy-interrupt" | "main-check" | "sprites-hold")[];
     quietAutonomous?: boolean;
   };
 }

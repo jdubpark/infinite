@@ -211,7 +211,12 @@ public actor RemoteClient {
             channel.openingStreams.remove(id)
             channel.earlyEvents.removeValue(forKey: id)
             let body = message["body"]
-            waiter.resume(throwing: DesktopError(body["error"].string.isEmpty ? "The server refused this request." : body["error"].string, code: body["code"].string, status: message["status"].int))
+            let errorMessage = !body["error"].string.isEmpty
+                ? body["error"].string
+                : !body["message"].string.isEmpty
+                    ? body["message"].string
+                    : "The server refused this request."
+            waiter.resume(throwing: DesktopError(errorMessage, code: body["code"].string, status: message["status"].int))
         }
     }
 
@@ -257,6 +262,60 @@ public actor RemoteClient {
         var fields: [String: JSON] = ["type": .string("request"), "method": .string(method ?? (body == nil ? "GET" : "POST")), "path": .string("/api" + path), "headers": .object(headers)]
         if let body { fields["body"] = body }
         return try await exchange(fields)
+    }
+
+    public static func conversationSnapshotPath(
+        sessionId: String,
+        afterSequence: Int? = nil,
+        runtimeId: String? = nil,
+        limit: Int? = nil
+    ) -> String {
+        "/sessions/" + pathSegment(sessionId) + "/conversation-snapshot" + query([
+            ("afterSequence", afterSequence.map { String(max(0, $0)) }),
+            ("runtimeId", runtimeId),
+            ("limit", limit.map { String(max(1, $0)) }),
+        ])
+    }
+
+    public static func commandOutputPath(
+        sessionId: String,
+        afterFrameSeq: Int? = nil,
+        limit: Int? = nil
+    ) -> String {
+        "/sessions/" + pathSegment(sessionId) + "/command-output" + query([
+            ("afterFrame", afterFrameSeq.map { String(max(0, $0)) }),
+            ("limit", limit.map { String(max(1, $0)) }),
+        ])
+    }
+
+    public func conversationSnapshot(
+        sessionId: String,
+        afterSequence: Int? = nil,
+        runtimeId: String? = nil,
+        limit: Int? = nil
+    ) async throws -> ConversationSnapshot {
+        try await request(
+            Self.conversationSnapshotPath(
+                sessionId: sessionId,
+                afterSequence: afterSequence,
+                runtimeId: runtimeId,
+                limit: limit
+            )
+        ).decoded()
+    }
+
+    public func commandOutput(
+        sessionId: String,
+        afterFrameSeq: Int? = nil,
+        limit: Int? = nil
+    ) async throws -> CommandOutputPage {
+        try await request(
+            Self.commandOutputPath(
+                sessionId: sessionId,
+                afterFrameSeq: afterFrameSeq,
+                limit: limit
+            )
+        ).decoded()
     }
 
     public func openTerminal(sessionID: String, after: Int = 0, handler: @escaping @Sendable (JSON) -> Void) async throws -> String {

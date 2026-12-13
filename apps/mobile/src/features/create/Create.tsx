@@ -3,7 +3,11 @@ import { Alert, ScrollView, StyleSheet, Text, TextInput, View } from "react-nati
 import { useRouter } from "expo-router";
 import * as Crypto from "expo-crypto";
 import { PROVIDER_NAMES } from "@infinite/attention";
-import { ago, api, ApiError, connectionKey, createSession, pendingLabel, providerAccounts, sourceLabel, type Connection, type CreateSessionInput, type Me, type ProjectDetail, type ProjectGroupList, type QuotaSnapshot } from "../../api/client";
+import {
+  ago, api, ApiError, connectionKey, createSession, pendingLabel, providerAccounts, sourceLabel,
+  type Connection, type CreateSessionInput, type EffortLevel, type ExecutionLocation, type Me,
+  type ProjectDetail, type ProjectGroupList, type QuotaSnapshot,
+} from "../../api/client";
 import { creations } from "../../store/requests";
 import { usePoll } from "../../api/usePoll";
 import { checkoutsOf, groupContaining, preferredCheckout, visibleGroups } from "../projects/model";
@@ -33,6 +37,8 @@ export function Create({ connection }: { connection: Connection }) {
   const creation = creations.use(machine);
   const request = creation.pending;
   const [backend, setBackend] = useState<"infinite" | "cmux">(request?.backend ?? "infinite");
+  const [executionLocation, setExecutionLocation] = useState<ExecutionLocation>("cloud");
+  const [effort, setEffort] = useState<EffortLevel | "">("");
   const [provider, setProvider] = useState<string | undefined>(request?.provider);
   const [accountId, setAccountId] = useState<string | undefined>(request?.accountId);
   const [providerInstanceId, setProviderInstanceId] = useState<string | undefined>(
@@ -145,6 +151,8 @@ export function Create({ connection }: { connection: Connection }) {
       ? (selectedAccount?.id ?? accountId)
       : (selectedAccount?.id ?? selectedInstance?.accountId ?? accountId);
     const nextInstanceId = isCmux ? undefined : (selectedInstance?.id ?? providerInstanceId);
+    const spriteSupported = Boolean(me?.soloSprites?.enabled || me?.execution?.sprite);
+    const nextLocation: ExecutionLocation = !isCmux && spriteSupported && executionLocation === "sprite" ? "sprite" : "cloud";
     const body = creations.begin(machine, {
       requestId: Crypto.randomUUID(),
       backend,
@@ -164,6 +172,8 @@ export function Create({ connection }: { connection: Connection }) {
       prompt: body.prompt,
       ...(body.accountId ? { accountId: body.accountId } : {}),
       ...(body.backend !== "cmux" && body.providerInstanceId ? { providerInstanceId: body.providerInstanceId } : {}),
+      ...(!isCmux && effort ? { effort } : {}),
+      ...(nextLocation === "sprite" ? { executionLocation: "sprite" } : {}),
     };
     try {
       const session = await createSession(connection, sessionInput);
@@ -184,7 +194,15 @@ export function Create({ connection }: { connection: Connection }) {
       {me && me.role !== "owner" ? <Text style={s.warning}>An owner key is required to create sessions on this machine.</Text> : null}
       {creation.result ? <View style={s.section}><Text style={s.note}>Session created.</Text><Button title="Open created session" onPress={() => router.replace({ pathname: "/session/[id]", params: { id: creation.result!.id, machine } })} /></View> : null}
       <Text style={s.label}>Session host</Text>
-      <View style={s.choices}>{(me?.backends ?? ["infinite"]).map(value => <Button key={value} title={value === "cmux" ? "cmux" : "Infinite"} secondary={backend !== value} disabled={locked} onPress={() => { setBackend(value); setProvider(undefined); setAccountId(undefined); setProviderInstanceId(undefined); }} />)}</View>
+      <View style={s.choices}>{(me?.backends ?? ["infinite"]).map(value => <Button key={value} title={value === "cmux" ? "cmux" : "Infinite"} secondary={backend !== value} disabled={locked} onPress={() => { setBackend(value); setProvider(undefined); setAccountId(undefined); setProviderInstanceId(undefined); if (value === "cmux") { setExecutionLocation("cloud"); setEffort(""); } }} />)}</View>
+      {!isCmux && (me?.soloSprites?.enabled || me?.execution?.sprite) ? <>
+        <Text style={s.label}>Execution environment</Text>
+        <View style={s.choices}>
+          <Button title="Host machine" secondary={executionLocation !== "cloud"} disabled={locked} onPress={() => setExecutionLocation("cloud")} />
+          <Button title="Run in Sprite sandbox" secondary={executionLocation !== "sprite"} disabled={locked} onPress={() => setExecutionLocation("sprite")} />
+        </View>
+        {executionLocation === "sprite" ? <Text style={s.note}>Isolated Sprite sandbox · sleeps at $0/hr idle · :8080 preview when exposed.{me?.soloSprites?.budget && !me.soloSprites.budget.admissionAllowed ? ` Admission held: ${me.soloSprites.budget.holdReason ?? "budget cap reached"}.` : ""}</Text> : null}
+      </> : null}
       <Text style={s.label}>Project</Text>
       {groups ? <>
         <View style={s.choices}>{groups.map(group => <Button key={group.id} title={group.name} secondary={workspaceGroup?.id !== group.id} disabled={locked} onPress={() => { const next = preferredCheckout(group)?.projectId; if (next) { setProject(next); setAccountId(undefined); setProviderInstanceId(undefined); setSyncError(""); setSourceError(""); } }} />)}</View>
@@ -222,6 +240,15 @@ export function Create({ connection }: { connection: Connection }) {
       </> : null}
       {quotaSummaryText ? <Text style={quotaLow ? s.warning : s.note}>{quotaSummaryText}</Text> : null}
       {unauthorizedSubscriptions ? <Text style={s.warning}>No authorized subscription accounts are allowed for this project.</Text> : null}
+      {!isCmux ? <>
+        <Text style={s.label}>Effort (optional)</Text>
+        <View style={s.choices}>
+          <Button compact title="Default" secondary={effort !== ""} disabled={locked} onPress={() => setEffort("")} />
+          {(["low", "medium", "high", "xhigh"] as const).map(level => (
+            <Button key={level} compact title={level} secondary={effort !== level} disabled={locked} onPress={() => setEffort(level)} />
+          ))}
+        </View>
+      </> : null}
       <Text style={s.label}>Session name</Text>
       <TextInput accessibilityLabel="Session name" value={title} onChangeText={setTitle} editable={!locked} style={s.input} placeholder="What are you working on?" placeholderTextColor={theme.colors.placeholder} maxLength={100} />
       <View style={s.labelRow}><Text style={[s.label, s.labelText]}>First request (optional)</Text><MicButton dictation={dictation} size={36} disabled={locked} /></View>

@@ -178,7 +178,44 @@ export function nativeItemMessage(item: unknown): TranscriptMessage | undefined 
   }
 }
 
-export async function startNativeCodex(options: {
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function extractRateLimitsField(container: unknown): unknown | undefined {
+  if (!isPlainRecord(container)) return undefined;
+  if (isPlainRecord(container.rateLimits)) return container.rateLimits;
+  if (isPlainRecord(container.rate_limits)) return container.rate_limits;
+  if (isPlainRecord(container.rateLimitsByLimitId) || isPlainRecord(container.rate_limits_by_limit_id)) {
+    return container;
+  }
+  if (isPlainRecord(container.info)) {
+    const fromInfo = extractRateLimitsField(container.info);
+    if (fromInfo !== undefined) return fromInfo;
+  }
+  if (isPlainRecord(container.turn)) {
+    const fromTurn = extractRateLimitsField(container.turn);
+    if (fromTurn !== undefined) return fromTurn;
+  }
+  return undefined;
+}
+
+function extractNativeCodexRateLimits(message: Message): unknown | undefined {
+  if (message.method === "account/rateLimits/updated") {
+    const params = message.params;
+    if (!isPlainRecord(params)) return undefined;
+    return extractRateLimitsField(params) ?? params;
+  }
+  if (message.method) {
+    return extractRateLimitsField(message.params);
+  }
+  if (!message.error) {
+    return extractRateLimitsField(message.result);
+  }
+  return undefined;
+}
+
+export type NativeCodexOptions = {
   profile: AgentProfile; cwd: string; env: Record<string, string>;
   execution?: Executor;
   resumeThreadId?: string;
@@ -191,9 +228,12 @@ export async function startNativeCodex(options: {
   onExit: () => void;
   onSignal: (signal: Signal) => void;
   onMessage?: (message: TranscriptMessage) => void;
+  onRateLimits?: (rateLimits: unknown) => void;
   noAltScreen: boolean;
   record: (method: string) => void;
-}) {
+};
+
+export async function startNativeCodex(options: NativeCodexOptions) {
   let token = randomBytes(32).toString("hex");
   const observerToken = randomBytes(32).toString("hex");
   const attachments = new Map<string, Attachment>();
@@ -695,6 +735,12 @@ export async function startNativeCodex(options: {
               else startCheckpoint();
             }
             if (observer) environments?.observe(message);
+            if (observer && options.onRateLimits) {
+              const rateLimits = extractNativeCodexRateLimits(message);
+              if (rateLimits !== undefined) {
+                try { options.onRateLimits(rateLimits); } catch {}
+              }
+            }
             if (observer && message.params?.threadId === threadId) {
               if (message.method === "turn/started") { lastMessage = undefined; options.onSignal({ kind: "turn-start" }); }
               if (message.method === "item/completed" && message.params?.item?.type === "agentMessage" && typeof message.params.item.text === "string")

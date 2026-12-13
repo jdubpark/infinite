@@ -46,6 +46,8 @@ export function processes(): { pid: number; parent: number; command: string }[] 
 }
 
 export const WORKER_ENTRY = "/packages/host/src/worker.";
+export const SOLO_SPRITE_WORKER_ENTRY = "/packages/host/src/solo-sprites/solo-sprite-worker.";
+const isWorkerProcessCommand = (command: string) => command.includes(WORKER_ENTRY) || command.includes(SOLO_SPRITE_WORKER_ENTRY);
 
 function hostWorkers(config: Config, workers: readonly { pid: number }[], listed: readonly number[]): number[] {
   const running = new Set(workers.map(row => row.pid));
@@ -139,7 +141,7 @@ export async function endSessionWorkers(config: Config, started?: readonly numbe
   for (;;) {
     await stopSessionWorkers(config);
     const unheard = !started && Date.now() < heardBy && launching(config);
-    const workers = processes().filter(row => row.command.includes(WORKER_ENTRY));
+    const workers = processes().filter(row => isWorkerProcessCommand(row.command));
     const mine = hostWorkers(config, workers, started ?? []);
     const starting = unheard ? workers.filter(row => row.parent === process.pid && !mine.includes(row.pid)) : [];
     if (mine.length + starting.length === 0) return;
@@ -249,7 +251,7 @@ export async function startHost(options: { agents?: Config["agents"]; config?: P
     let started: number[] = [];
     if (api?.pid !== undefined && api.exitCode === null && api.signalCode === null) {
       api.kill("SIGSTOP");
-      try { started = processes().filter(row => row.parent === api.pid && row.command.includes(WORKER_ENTRY)).map(row => row.pid); } catch { }
+      try { started = processes().filter(row => row.parent === api.pid && isWorkerProcessCommand(row.command)).map(row => row.pid); } catch { }
     }
     try {
       await stopApi();

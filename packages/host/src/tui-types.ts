@@ -10,6 +10,7 @@ import type { TeamBriefStatus } from "./team-watch.js";
 import type { Session, WorkerState } from "./types.js";
 import type { GoalVerdictView } from "./verdict-view.js";
 import type { ConversationSnapshot, ProviderAccountsResponse, QuotaSnapshot } from "./wave-p0-types.js";
+import type { ExecutionLocation, FollowUpItem, SoloSpriteBudgetStatus, Thread } from "./wave-p1-types.js";
 
 export type TuiLaunchMode = "mission" | "ask" | "team" | "goal" | "session";
 export type TuiProvider = "claude" | "codex" | "antigravity" | "opencode" | "grok" | "demo";
@@ -207,12 +208,25 @@ export interface TuiObserverMemory {
   sessionFingerprints: Map<string, string>;
 }
 
+export interface TuiOptions {
+  selectedProjectKey?: string;
+  launchMode?: TuiLaunchMode;
+  sessionProvider?: TuiProvider;
+  defaultExecutionLocation?: ExecutionLocation;
+}
+
 export interface TuiState {
   launchMode: TuiLaunchMode;
   sessionProvider: TuiProvider;
   teamProvider?: TuiProvider;
   sessionAccountId?: string;
   sessionInstanceId?: string;
+  selectedSessionId?: string;
+  defaultExecutionLocation?: ExecutionLocation;
+  activeThread?: Thread | null;
+  followUps?: FollowUpItem[];
+  followUpsPausedReason?: string;
+  soloSpriteBudget?: SoloSpriteBudgetStatus | null;
   selectedProjectKey: string;
   focus: TuiTaskFocus | null;
   openPrompt: TuiOpenPrompt | null;

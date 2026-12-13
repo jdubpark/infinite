@@ -54,6 +54,7 @@ async function listeners(table) {
     const port = parseInt(local[2], 16);
     if (table === "tcp" && port === hook && local[1] === "0100007F" && fields[7] === "0") sawHook = true;
     else ports.push(port);
+    console.log(`INFO listener-${table} port=${port} uid=${fields[7]} addr=${local[1]} hook=${port === hook}`);
   }
   const hosts = { ipv4: "127.0.0.1", ipv6: "::1", eth0: eth0.address };
   const results = await Promise.all(ports.flatMap((port, index) => Object.entries(hosts).map(async ([name, host]) => {
@@ -86,6 +87,7 @@ function descriptors() {
     if (pipe && !pipes.delete(target)) pipes.add(target);
     const own = pipe || target === tty || target === "/dev/null" || /^anon_inode:\[(eventpoll|eventfd)\]$/.test(target);
     entries.push(file + (own && (flags & 0o2000000) ? "=node" : "=unexpected"));
+    if (!own || !(flags & 0o2000000)) console.log(`INFO fd ${file} ${target} flags=${flags.toString(8)}`);
   }
   verdict("fds", entries.slice(0, 3).join() === "0,1,2" && !pipes.size && !entries.some(e => e.endsWith("unexpected")), entries.join(","));
 }

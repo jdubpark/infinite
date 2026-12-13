@@ -83,6 +83,9 @@ async function bootId(api, name) {
 
 function providerChecks(prefix, output, user, gateway) {
   const lines = output.replaceAll("\r", "").split("\n").filter(line => /^(PASS|FAIL) /.test(line));
+  for (const line of output.replaceAll("\r", "").split("\n")) {
+    if (line.startsWith("INFO ")) console.log(prefix + line.replace(/[^\x20-\x7e]/g, "?").slice(0, 200));
+  }
   let passed = true;
   function report(label, detailPattern = /^$/, expected = detailPattern) {
     const matches = lines.filter(line => line.split(" ")[1] === label);

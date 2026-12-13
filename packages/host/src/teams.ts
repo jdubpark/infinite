@@ -239,7 +239,10 @@ export class TeamService {
     mkdirSync(this.directory, { recursive: true, mode: 0o700 });
     this.retention.findMemberTraces();
     this.restore.restore();
-    if (options?.sprites) options.sprites.reconcileMember = (name, missing) => this.memberWork.reconcile(name, missing);
+    if (options?.sprites) {
+      manager.useSpriteWorkers?.(this.outboxHost());
+      options.sprites.reconcileMember = (name, missing) => this.memberWork.reconcile(name, missing);
+    }
   }
   useUsage(service: UsageService) { this.usage = service; }
   useMissionReservations(lookup: MissionReservationLookup) { this.missionReservations = lookup; }

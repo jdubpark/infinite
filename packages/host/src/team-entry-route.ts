@@ -49,6 +49,7 @@ const SECRET_CLASSES: Readonly<Record<SecretClass, string>> = {
 
 export type EntryRouteOptions = {
   team: TeamAssignment;
+  history?: { posts: ReadonlyMap<string, unknown>; readCalls: number; servedBytes: number };
   own: () => { token: string; url: string; credentials?: readonly string[] };
   reader: () => Pick<EvidenceReader, "read">;
   running: () => boolean;
@@ -80,8 +81,16 @@ export function createEntryRoute(options: EntryRouteOptions): { handle(body: unk
   const binding = { runId: team.runId, memberId: team.memberId, revision: team.revision };
   const accepted = new Map<string, HookReply>();
   let postBytes = 0;
-  let readCalls = 0;
-  let servedBytes = 0;
+  let readCalls = options.history?.readCalls ?? 0;
+  let servedBytes = options.history?.servedBytes ?? 0;
+  const remember = (requestId: string, size: number) => {
+    postBytes += size;
+    const receipt: PendingEntry = { entryId: requestId, state: "pending" };
+    const answer: HookReply = { entry: receipt };
+    accepted.set(requestId, answer);
+    return answer;
+  };
+  for (const [requestId, body] of options.history?.posts ?? []) remember(requestId, bytesOf(body));
 
   const read = <T>(fn: (db: EvidenceDb, scope: MemberScope) => T): T => {
     try {
@@ -135,11 +144,7 @@ export function createEntryRoute(options: EntryRouteOptions): { handle(body: unk
           if (!supersedeAllowed(target, entry, binding.memberId)) throw refuse(403, ENTRY_REFUSALS["entry-supersede-forbidden"]);
         }
         options.append("team-entry", envelope);
-        postBytes += size;
-        const receipt: PendingEntry = { entryId: requestId, state: "pending" };
-        const answer: HookReply = { entry: receipt };
-        accepted.set(requestId, answer);
-        return answer;
+        return remember(requestId, size);
       }
 
       if (readCalls >= MAX_ATTEMPT_READ_CALLS) throw refuse(429, ENTRY_REFUSALS["entry-read-limit"]);

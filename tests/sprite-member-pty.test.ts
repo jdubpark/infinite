@@ -5,6 +5,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { Duplex, PassThrough } from "node:stream";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import test from "node:test";
 import { HookPayloadError, startHookServer } from "../packages/host/src/hooks.js";
 import { spriteCensus } from "../packages/host/src/process-census.js";
@@ -161,6 +162,53 @@ test("the worker only receives hooks for its team and live permission channel, w
     { route: "team-entry", body: own, run: undefined },
     { route: "permission-check", body: {}, run: "2" },
   ]);
+});
+
+test("pending hooks wait for the recorded prefix and respect cancellation during recovery", { timeout: 5000 }, async t => {
+  const seen: string[] = [];
+  const worker = await startHookServer({
+    token: hooks.token, onError() {},
+    onPayload(route) { seen.push(route); },
+  });
+  const socket = peer();
+  let connected = false;
+  const pty = new SpritePty({ ...bootstrap, resume: true }, { ...hooks, url: worker.url }, {
+    ...events, connected(up) { connected = up; },
+  }, () => socket.stream, { from: Date.now(), pendingOutput: "first" });
+  t.after(() => { pty.close(); worker.close(); });
+  const output: string[] = [];
+  pty.onData(text => output.push(text));
+  await socket.read();
+  const pending = ["/hook/team-entry", "/hook/team-report"].map(path => ({
+    k: "h" as const, path, id: randomUUID(), body: JSON.stringify({ runId: hooks.teamRunId }),
+  }));
+  socket.send({ hello: { ...welcome.hello, pending } });
+  await nextTurn();
+  await nextTurn();
+  assert.equal(connected, false);
+  socket.send({ k: "hc", id: pending[0].id }, { k: "o", n: 1, t: 1, d: Buffer.from("first second").toString("base64") });
+  assert.deepEqual(await socket.read(), { k: "hr", id: pending[1].id, n: 1, status: 204, type: "", body: "" });
+  assert.deepEqual(seen, ["team-report"]);
+  assert.deepEqual(output, [" second"]);
+  assert.equal(connected, true);
+});
+
+test("a replay mismatch closes the attachment without advancing the cursor or inferring an exit", { timeout: 5000 }, async t => {
+  const socket = peer();
+  let finish!: () => void;
+  const stopped = new Promise<void>(resolve => { finish = resolve; });
+  const changes: string[] = [];
+  const pty = new SpritePty({ ...bootstrap, resume: true }, hooks, {
+    ...events, missing: finish, checkpoint() { changes.push("checkpoint"); },
+    connected() { changes.push("connected"); }, link() { changes.push("gap"); },
+  }, () => socket.stream, { from: Date.now(), pendingOutput: "expected" });
+  t.after(() => pty.close());
+  pty.onData(() => changes.push("output"));
+  pty.onExit(() => changes.push("exit"));
+  await socket.read();
+  socket.send(welcome, { k: "o", n: 1, t: 1, d: Buffer.from("different").toString("base64") });
+  await stopped;
+  assert.deepEqual(changes, []);
 });
 
 test("A missing ledger record closes the worker link without reporting a lost exit", { timeout: 5000 }, async t => {

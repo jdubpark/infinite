@@ -108,6 +108,26 @@ export function agentBoundary(prefix: TeamCommand, cwd: string) {
   };
 }
 
+export function mergeRecordedRuntimeTree(known: RuntimeProcess[], current: RuntimeProcess[]): RuntimeProcess[] {
+  const prior = new Map(known.map(row => [row.pid, row]));
+  const observed = new Map(current.map(row => [row.pid, row]));
+  for (const row of known) {
+    const now = observed.get(row.pid);
+    if (now && now.born !== row.born) throw new TeamError(409, "runtime-identity-changed", "A recorded process ID now belongs to a different process.");
+  }
+  const roots = new Set(known.filter(row => {
+    const now = observed.get(row.pid);
+    return now?.born === row.born && !now.state.startsWith("Z");
+  }).map(row => row.pid));
+  for (const row of descendants(current, roots)) {
+    if (row.pid <= 1 || row.pid === process.pid) throw new TeamError(409, "runtime-identity-changed", "The runtime tree contains an unsafe process identity.");
+    const old = prior.get(row.pid);
+    if (old && old.born !== row.born) throw new TeamError(409, "runtime-identity-changed", "A discovered process ID now belongs to a different process.");
+    prior.set(row.pid, row);
+  }
+  return [...prior.values()];
+}
+
 function descendants(rows: RuntimeProcess[], roots: Set<number>): RuntimeProcess[] {
   const selected = new Set(roots);
   for (;;) { const before = selected.size; for (const row of rows) if (selected.has(row.parent)) selected.add(row.pid); if (selected.size === before) break; }

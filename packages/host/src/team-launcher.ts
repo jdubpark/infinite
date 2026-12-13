@@ -592,7 +592,7 @@ export class TeamLauncher {
       const now = this.host.currentDate(), activeLimits = this.host.limits.active(now), hostLoadReason = this.host.manager.hostLoad.held();
       if (run.replay && this.host.replays.launchBlocked(stored, member, activeLimits, this.host.options?.replayLaunchGate)) return;
       const workerCapacityFull = member.role === "implementer" && run.members.filter(other => other !== member && holdsWorkerSlot(other, run.revision) && (isDeferredWorkerMember(member) || other.status !== "queued")).length >= run.parallelism;
-      const checkSessionSlotFull = async () => admissionSessions(await this.host.manager.list(), this.host.options?.sprites, false).length >= (member.role === "permission-coordinator" && this.host.config.maxSessions > 0 ? this.host.config.maxSessions + 1 : this.host.config.maxSessions);
+      const checkSessionSlotFull = async () => admissionSessions(await this.host.manager.list({ admission: true }), this.host.options?.sprites, false).length >= (member.role === "permission-coordinator" && this.host.config.maxSessions > 0 ? this.host.config.maxSessions + 1 : this.host.config.maxSessions);
       const gate = await evaluateLaunchAdmissionAsync(run, member, activeLimits, this.host.limits.limited(now), SESSION_SLOT_REASON, text => this.host.event(stored, text), { planMemberId: stored.intentCheck?.planMemberId, lineage: stored.deliveryReviewLineage, workerCapacityFull, hostLoadReason, checkSessionSlotFull, promptSections: getMemberPromptSections(stored, member) });
       if (gate.changed) this.host.save(stored);
       if (!gate.proceed) return;

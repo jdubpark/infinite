@@ -130,17 +130,20 @@ export function spriteArgv(
   return [result.command, ...result.args];
 }
 
+export function spriteProfile(config: Config, provider: Provider, model?: TeamMember["modelProfile"]) {
+  if (!supported(provider)) throw new Error("Unsupported Sprite provider");
+  const configured = sessionAgentProfile(config, provider);
+  if (!configured) throw new Error("Provider is not configured on this host");
+  if (provider === "antigravity") assertFreshAntigravityProfile(configured);
+  return { provider, profile: guestProfile(provider, teamModelLaunch(configured, model)) };
+}
+
 export function spritePlan(
   config: Config, run: Pick<TeamRun, "provider" | "projectId" | "workspace"> & { members?: Pick<TeamMember, "cwd" | "scratchDirectory">[] },
   member: Pick<TeamMember, "provider" | "modelProfile" | "prompt" | "cwd" | "scratchDirectory">, team: TeamAssignment,
   context: ReturnType<ProjectContexts["snapshot"]>, teamContext: object, channel?: Pick<HeadlessPermissionChannel, "admit">,
 ) {
-  const provider = member.provider ?? run.provider;
-  if (!supported(provider)) throw new Error("Unsupported Sprite provider");
-  const configured = sessionAgentProfile(config, provider);
-  if (!configured) throw new Error("Provider is not configured on this host");
-  if (provider === "antigravity") assertFreshAntigravityProfile(configured);
-  const profile = guestProfile(provider, teamModelLaunch(configured, member.modelProfile));
+  const { provider, profile } = spriteProfile(config, member.provider ?? run.provider, member.modelProfile);
   const headless = channel?.admit({ provider, profile, session: { projectId: run.projectId, team }, hooks: true });
   const codeMode = codeModeEnabled(config.codeMode?.claude, provider, {
     headless: headlessLaunch(provider, profile, true).headless, served: headless?.record.channel === true, excluded: false,

@@ -229,8 +229,8 @@ export const unavailableState = (at: string): WorkerState => ({
   attention: applyLifecycle(initialAttention(at, false), "unavailable", at),
 });
 
-export function savedState(saved: WorkerState, at: string): WorkerState {
-  const { socketPath: _socketPath, permissionSocketPath: _permissionSocketPath, ...visible } = saved;
+export function savedState(saved: WorkerState & { spriteJournalSeq?: number }, at: string): WorkerState {
+  const { socketPath: _socketPath, permissionSocketPath: _permissionSocketPath, spriteJournalSeq: _spriteJournalSeq, ...visible } = saved;
   const status = visible.status === "exited" ? "exited" : "unavailable";
   return {
     ...visible,

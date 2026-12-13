@@ -86,7 +86,16 @@ export class HeadlessChannelWorker {
   private answers = new Map<string, StoredAnswer>();
   private notice?: PermissionChannelView["notice"];
   private requests = 0;
-  constructor(private readonly host: ChannelWorkerHost) {}
+  private requestPrefix = "r";
+  constructor(private readonly host: ChannelWorkerHost, restored?: { run: number; epoch: number; consumed: Set<string>; view?: PermissionChannelView }) {
+    if (restored) {
+      this.runs = restored.run;
+      this.requestPrefix = `e${restored.epoch}:r`;
+      this.consumed = restored.consumed;
+      this.served = restored.view?.served === true;
+      this.notice = restored.view?.notice;
+    }
+  }
 
   private now() { return (this.host.now ?? Date.now)(); }
 
@@ -229,7 +238,7 @@ export class HeadlessChannelWorker {
     const inputHash = hash(call.toolInput);
     const callId = this.callOf(callKey(call, inputHash), call.toolUseId);
     if (this.deferred) return this.pending(call.toolName);
-    const requestId = `headless:${this.host.sessionId}:${callId ?? `r${++this.requests}-${inputHash.slice(0, 24)}`}`;
+    const requestId = `headless:${this.host.sessionId}:${callId ?? `${this.requestPrefix}${++this.requests}-${inputHash.slice(0, 24)}`}`;
     const forwarded: ChannelCall = { toolName: call.toolName, toolInput: call.toolInput, ...(callId ? { toolUseId: callId } : {}), ...(call.agentId ? { agentId: call.agentId } : {}) };
     let reply: ChannelReply;
     try { reply = await this.ask({ op: "decide", call: forwarded, requestId }, DECIDE_MS); }

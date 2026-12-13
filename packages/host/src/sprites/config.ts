@@ -1,5 +1,8 @@
 import { isAbsolute } from "node:path";
 import { z } from "zod";
+import type { SPRITE_MEMBER_ROLES } from "./member-types.js";
+
+const memberRoles = ["project-manager", "scout", "implementer", "integrator", "reviewer"] as const satisfies typeof SPRITE_MEMBER_ROLES;
 
 export const connectorId = z.string().regex(/^[A-Za-z0-9_-]{8,64}$/, "sprites connector IDs are the IDs the Sprites API returned");
 const rate = z.number().finite().nonnegative();
@@ -28,6 +31,10 @@ export const spritesConfigSchema = z.object({
     coldStoragePerGibHour: rate,
   }).strict(),
   golden: goldenToolchainSchema.optional(),
+  members: z.strictObject({
+    projects: z.array(z.string().min(1)),
+    roles: z.array(z.enum(memberRoles)).default(() => [...memberRoles]),
+  }).optional(),
   connectors: z.object({
     claude: connectorId.optional(),
     agyCloudCode: connectorId.optional(),

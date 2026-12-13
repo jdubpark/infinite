@@ -63,7 +63,7 @@ export async function fixture(t: TestContext, smoke?: true) {
   const checkpoints = new Map<string, string>();
   const state = {
     out: JSON.stringify(started) + "\n", logs: "ENOENT " + [token, hookToken, providerInput, teamInput].join(" "),
-    denyLabels: false, loseForkReply: false, refuseService: false, hasBase: false, denyDelete: false,
+    workerToken: randomBytes(24).toString("hex"), denyLabels: false, loseForkReply: false, refuseService: false, hasBase: false, denyDelete: false,
     forkErrors: [] as number[], beforeFork: async (_name: string) => {}, onFork: (_name: string) => {},
     stopErrors: [] as number[], stopEvent: undefined as Record<string, unknown> | undefined,
     execExit: (_command: Command) => 0,
@@ -80,6 +80,10 @@ export async function fixture(t: TestContext, smoke?: true) {
       const reply = (value: unknown, status = 200) => res.writeHead(status).end(JSON.stringify(value) + "\n");
       const ok = () => reply({ type: "info", data: "complete" });
       const empty = () => res.writeHead(204).end();
+      if (url.pathname === "/v1/tokens/attenuate" && method === "POST") {
+        reply({ token: state.workerToken });
+        return;
+      }
       if (url.pathname === "/v1/usage") {
         reply({ ...Object.fromEntries(url.searchParams), partial: false, usage: [] });
         return;

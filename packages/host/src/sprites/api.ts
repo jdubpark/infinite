@@ -270,8 +270,8 @@ export class HttpSpritesApi implements SpritesApi {
     throw new Error("Sprites API list exceeded its page limit");
   }
 
-  async getSprite(name: string): Promise<SpriteSummary | undefined> {
-    const response = await this.request("get", `/v1/sprites/${segment(name)}`, { allowNotFound: true });
+  async getSprite(name: string, signal?: AbortSignal): Promise<SpriteSummary | undefined> {
+    const response = await this.request("get", `/v1/sprites/${segment(name)}`, { allowNotFound: true, signal });
     if (response.status === 404) return undefined;
     return summarize(await readJson(response, sprite, "get"), name);
   }
@@ -317,6 +317,17 @@ export class HttpSpritesApi implements SpritesApi {
 
   async deleteSprite(name: string): Promise<void> {
     await this.request("delete", `/v1/sprites/${segment(name)}`, { method: "DELETE", status: 204, allowNotFound: true });
+  }
+
+  async workerToken(name: string): Promise<string> {
+    const operation = "attenuate token";
+    const response = await this.request(operation, "/v1/tokens/attenuate", {
+      method: "POST", body: { ttl: 7 * 24 * 60 * 60, sprites: { [name]: ["read", "exec"] } },
+    });
+    const { token } = await readJson(response, z.object({ token: nonempty }), operation);
+    if (token === (typeof this.token === "function" ? this.token() : this.token))
+      throw new Error("The Sprites API did not narrow the worker token");
+    return token;
   }
 
   async setConnectorToken(connectorId: string, accessToken: string): Promise<void> {

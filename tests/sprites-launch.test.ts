@@ -93,7 +93,7 @@ test("a pinned golden builds once under separate accounts, caches identity acros
   assert.ok(agent.every(cmd => cmd.user === "agent" && cmd.cwd?.startsWith("/")));
   assert.deepEqual(agent.slice(0, 2).map(cmd => cmd.argv), [["id", "-u", "agent"], ["id", "-g", "agent"]]);
   assert.ok(agent.some(cmd => cmd.argv.includes("@anthropic-ai/claude-code@" + image.claudeVersion)));
-  assert.ok(agent.some(cmd => cmd.argv[0] === "node" && /hasCompletedOnboarding: true/.test(cmd.argv[2] ?? "")));
+  assert.ok(agent.some(cmd => cmd.argv[0] === "node" && /hasCompletedOnboarding: true.*bypassPermissionsModeAccepted: true/.test(cmd.argv[2] ?? "")));
   assert.ok(agent.some(cmd => cmd.argv.join(" ") === "install-agy 1.5.30"));
   assert.ok(agent.some(cmd => cmd.argv.join(" ") === "git init --quiet " + SPRITE_WORK));
   assert.ok(agent.some(cmd => cmd.argv.includes(image.lockHash)));

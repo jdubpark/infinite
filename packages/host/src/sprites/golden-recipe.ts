@@ -107,7 +107,7 @@ const claudeFirstRun = String.raw`const fs = require("node:fs");
 const file = process.env.HOME + "/.claude.json";
 let data = {};
 try { data = JSON.parse(fs.readFileSync(file, "utf8")); } catch (error) { if (error.code !== "ENOENT") throw error; }
-fs.writeFileSync(file, JSON.stringify({ ...data, hasCompletedOnboarding: true, theme: "dark" }), { mode: 0o600 });`;
+fs.writeFileSync(file, JSON.stringify({ ...data, hasCompletedOnboarding: true, theme: "dark", bypassPermissionsModeAccepted: true }), { mode: 0o600 });`;
 
 function shell(script: string, ...args: string[]): string[] {
   return ["/bin/sh", "-eu", "-c", script, "golden", ...args];

@@ -4,7 +4,7 @@ import { execFile, execFileSync, spawn } from "node:child_process";
 import { createServer, request as httpRequest } from "node:http";
 import { WebSocketServer, WebSocket } from "ws";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, readdirSync, statSync, realpathSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { promisify } from "node:util";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { spawn as ptySpawn, type IPty } from "node-pty";
@@ -13,7 +13,7 @@ import { hashToken } from "../packages/host/src/config.js";
 import { workerCall } from "../packages/host/src/ipc.js";
 import type { Config } from "../packages/host/src/types.js";
 import { homedir, tmpdir } from "node:os";
-import { claimControl, startHost, waitFor } from "./helpers.js";
+import { claimControl, hostEntryArgs, startHost, waitFor } from "./helpers.js";
 import { fixture as teamFixture, mixedLineup } from "./team-fixture.js";
 import { DEFAULT_PERMISSION_LIMIT, DEFAULT_PERMISSION_SCOPE } from "../packages/host/src/team-types.js";
 
@@ -26,7 +26,7 @@ const wait = async (predicate: () => boolean | Promise<boolean>, timeout = 10000
 
 test("CLI cmux delegates exact arguments without pairing Infinite and preserves the launcher's exit status", async () => {
   const root = mkdtempSync(join(tmpdir(), "infinite-cmux-cli-"));
-  const cli = ["--import", import.meta.resolve("tsx"), resolve("packages/host/src/client-entry.ts"), "cmux"];
+  const cli = [...hostEntryArgs("client-entry"), "cmux"];
   writeFileSync(join(root, "infinite-cmux"), "#!/usr/bin/env node\nconsole.log(JSON.stringify(process.argv.slice(2))); process.exit(7);\n", { mode: 0o700 });
   try {
     const args = ["--json", "workspace", "run", "--", "literal $HOME; `command`", "two\nlines"];
@@ -41,7 +41,7 @@ test("team CLI starts and reads a real host team, and reports missing host setup
   const run = await teamFixture("success");
   const clientFile = join(run.host.root, "team-client.json");
   writeFileSync(clientFile, JSON.stringify({ origin: run.host.origin, token: run.host.tokens.owner }), { mode: 0o600 });
-  const entry = [process.execPath, "--import", import.meta.resolve("tsx"), resolve("packages/host/src/client-entry.ts")];
+  const entry = [process.execPath, ...hostEntryArgs("client-entry")];
   const cli = [...entry, "--client-config", clientFile];
   try {
     const started = JSON.parse((await exec(cli[0], [...cli.slice(1), "team", "start", "Check the project", "--project", "rehearsal", "--provider", "demo", "--json"])).stdout);
@@ -69,7 +69,7 @@ test("team pull imports an integrated branch without changing the checkout and r
   const checkout = join(localRoot, "checkout"), otherCheckout = join(localRoot, "other-checkout");
   const clientFile = join(run.host.root, "pull-client.json");
   writeFileSync(clientFile, JSON.stringify({ origin: run.host.origin, token: run.host.tokens.owner }), { mode: 0o600 });
-  const entry = [process.execPath, "--import", import.meta.resolve("tsx"), resolve("packages/host/src/client-entry.ts"), "--client-config", clientFile];
+  const entry = [process.execPath, ...hostEntryArgs("client-entry"), "--client-config", clientFile];
   try {
     const created = await run.host.fetchApi("/teams", "owner", run.create());
     const team = await run.settled(created.body.id);
@@ -120,7 +120,7 @@ test("team pull refuses a lifecycle run before review", { timeout: 60000 }, asyn
   const checkout = join(localRoot, "checkout");
   const clientFile = join(run.host.root, "pull-client.json");
   writeFileSync(clientFile, JSON.stringify({ origin: run.host.origin, token: run.host.tokens.owner }), { mode: 0o600 });
-  const entry = [process.execPath, "--import", import.meta.resolve("tsx"), resolve("packages/host/src/client-entry.ts"), "--client-config", clientFile];
+  const entry = [process.execPath, ...hostEntryArgs("client-entry"), "--client-config", clientFile];
   try {
     await exec("git", ["clone", "--no-hardlinks", run.source, checkout]);
     const created = await run.host.fetchApi("/teams", "owner", run.create());
@@ -137,7 +137,7 @@ test("repo init configures an explicit project without resolving or replacing it
   const run = await teamFixture("success", mixedLineup);
   const clientFile = join(run.host.root, "repo-client.json");
   writeFileSync(clientFile, JSON.stringify({ origin: run.host.origin, token: run.host.tokens.owner }), { mode: 0o600 });
-  const entry = [process.execPath, "--import", import.meta.resolve("tsx"), resolve("packages/host/src/client-entry.ts")];
+  const entry = [process.execPath, ...hostEntryArgs("client-entry")];
   const cli = [...entry, "--client-config", clientFile];
   const head = (await exec("git", ["-C", run.source, "rev-parse", "HEAD"])).stdout.trim();
   const checks = JSON.stringify([{ command: "git", args: ["status", "--short"] }]);
@@ -165,7 +165,7 @@ test("projects forget matches the Git root and removes local repository bindings
   const configFile = join(host.root, "forget-client.json");
   const client = { origin: host.origin, token: host.tokens.owner, projectId: "placeholder" };
   writeFileSync(configFile, JSON.stringify(client), { mode: 0o600 });
-  const entry = [process.execPath, "--import", import.meta.resolve("tsx"), resolve("packages/host/src/client-entry.ts"), "--client-config", configFile];
+  const entry = [process.execPath, ...hostEntryArgs("client-entry"), "--client-config", configFile];
   try {
     await exec("git", ["init", "--initial-branch=main"], { cwd: localRoot });
     const mapping = await host.fetchApi("/projects/resolve", "owner", { path: relative(homedir(), localRoot) });
@@ -198,7 +198,7 @@ test("repo init infers the package manager from the lockfile or packageManager f
     const localRoot = mkdtempSync(join(homedir(), "infinite-cli-package-manager-"));
     const clientFile = join(run.host.root, `${item.name}-client.json`);
     writeFileSync(clientFile, JSON.stringify({ origin: run.host.origin, token: run.host.tokens.owner }), { mode: 0o600 });
-    const entry = [process.execPath, "--import", import.meta.resolve("tsx"), resolve("packages/host/src/client-entry.ts"), "--client-config", clientFile];
+    const entry = [process.execPath, ...hostEntryArgs("client-entry"), "--client-config", clientFile];
     try {
       const checkout = join(localRoot, "checkout");
       mkdirSync(checkout);
@@ -226,7 +226,7 @@ test("repo init sends, removes, and omits the teamwork setting as requested", { 
   await exec("git", ["-C", checkout, "-c", "user.name=Example", "-c", "user.email=dev@example.invalid", "-c", "core.hooksPath=/dev/null", "commit", "-m", "Initial fixture"]);
   const clientFile = join(run.host.root, "teamwork-client.json");
   writeFileSync(clientFile, JSON.stringify({ origin: run.host.origin, token: run.host.tokens.owner }), { mode: 0o600 });
-  const entry = [process.execPath, "--import", import.meta.resolve("tsx"), resolve("packages/host/src/client-entry.ts"), "--client-config", clientFile];
+  const entry = [process.execPath, ...hostEntryArgs("client-entry"), "--client-config", clientFile];
   const checks = ["--check-json", JSON.stringify([{ command: "node", args: ["-e", "process.exit(0)"] }])];
   const invoke = (args: string[]) => exec(entry[0], [...entry.slice(1), "repo", "init", checkout, "--project", "rehearsal", ...checks, ...args], { cwd: checkout });
   try {
@@ -246,7 +246,7 @@ test("repo init enrolls an unborn local repository without changing it and uploa
   const run = await teamFixture("success", undefined, { sync: { homeDir: cloudHome } });
   const clientFile = join(run.host.root, "unborn-client.json");
   writeFileSync(clientFile, JSON.stringify({ origin: run.host.origin, token: run.host.tokens.owner }), { mode: 0o600 });
-  const entry = [process.execPath, "--import", import.meta.resolve("tsx"), resolve("packages/host/src/client-entry.ts"), "--client-config", clientFile];
+  const entry = [process.execPath, ...hostEntryArgs("client-entry"), "--client-config", clientFile];
   const invoke = (args: string[], gitEnv: NodeJS.ProcessEnv = {}) => exec(entry[0], [...entry.slice(1), "repo", "init", ...args], { env: { ...process.env, ...gitEnv } });
   const snapshot = (path: string): string => {
     const hash = createHash("sha256");
@@ -318,7 +318,7 @@ test("repo init refuses dirty unborn repositories and damaged Git HEAD metadata"
   const run = await teamFixture("success");
   const clientFile = join(run.host.root, "unborn-refusal-client.json");
   writeFileSync(clientFile, JSON.stringify({ origin: run.host.origin, token: run.host.tokens.owner }), { mode: 0o600 });
-  const entry = [process.execPath, "--import", import.meta.resolve("tsx"), resolve("packages/host/src/client-entry.ts"), "--client-config", clientFile];
+  const entry = [process.execPath, ...hostEntryArgs("client-entry"), "--client-config", clientFile];
   const invoke = (path: string) => exec(entry[0], [...entry.slice(1), "repo", "init", path]);
   try {
     await exec("git", ["init", "--initial-branch=main"], { cwd: dirtyRoot });
@@ -364,7 +364,7 @@ test("repo init keeps directory Linear defaults local, inherits the nearest mapp
   const otherPairingConfig = join(run.host.root, "other-pairing-client.json");
   writeFileSync(ownerConfig, JSON.stringify({ origin: run.host.origin, token: run.host.tokens.owner }), { mode: 0o600 });
   writeFileSync(otherPairingConfig, JSON.stringify({ origin: run.host.origin, token: run.host.tokens.viewer }), { mode: 0o600 });
-  const entry = [process.execPath, "--import", import.meta.resolve("tsx"), resolve("packages/host/src/client-entry.ts")];
+  const entry = [process.execPath, ...hostEntryArgs("client-entry")];
   const invoke = (config: string, args: string[], cwd?: string) => exec(entry[0], [...entry.slice(1), "--client-config", config, "repo", "init", ...args], cwd ? { cwd } : undefined);
   const parent = join(localRoot, "checkout"); mkdirSync(parent);
   const nested = join(parent, "nested"); mkdirSync(nested);
@@ -460,7 +460,7 @@ test("a lost child enrollment receipt preserves concurrent defaults and requires
     await exec("git", ["-C", path, "add", "package.json"]);
     await exec("git", ["-C", path, "-c", "user.name=Example", "-c", "user.email=dev@example.invalid", "-c", "core.hooksPath=/dev/null", "commit", "-m", "Initial fixture"]);
   };
-  const entry = [process.execPath, "--import", import.meta.resolve("tsx"), resolve("packages/host/src/client-entry.ts")];
+  const entry = [process.execPath, ...hostEntryArgs("client-entry")];
   const invoke = (args: string[]) => exec(entry[0], [...entry.slice(1), "--client-config", clientFile, "repo", "init", ...args]);
   let proxyOrigin = "";
   try {
@@ -551,7 +551,7 @@ test("repo init refuses to enroll a source snapshot while its sync generation is
   });
   const clientFile = join(run.host.root, "pending-repo-client.json");
   writeFileSync(clientFile, JSON.stringify({ origin: run.host.origin, token: run.host.tokens.owner }), { mode: 0o600 });
-  const entry = [process.execPath, "--import", import.meta.resolve("tsx"), resolve("packages/host/src/client-entry.ts"), "--client-config", clientFile];
+  const entry = [process.execPath, ...hostEntryArgs("client-entry"), "--client-config", clientFile];
   let sessionId: string | undefined;
   let enrollmentRequestId: string | undefined;
   try {
@@ -599,7 +599,7 @@ test("repo init refuses to enroll a source snapshot while its sync generation is
 test("team request receipts stay bound to the paired host", { timeout: 120000 }, async () => {
   const first = await teamFixture("success"), second = await teamFixture("success");
   const clientFile = join(first.host.root, "shared-client.json"), requestId = randomUUID();
-  const entry = [process.execPath, "--import", import.meta.resolve("tsx"), resolve("packages/host/src/client-entry.ts")];
+  const entry = [process.execPath, ...hostEntryArgs("client-entry")];
   try {
     for (const [host, objective] of [[first.host, "First host objective"], [second.host, "Second host objective"]] as const) {
       writeFileSync(clientFile, JSON.stringify({ origin: host.origin, token: host.tokens.owner }), { mode: 0o600 });
@@ -626,7 +626,7 @@ test("an uncertain team start is resumed under its saved request ID instead of s
   });
   await new Promise<void>(resolve => proxy.listen(0, "127.0.0.1", resolve));
   writeFileSync(clientFile, JSON.stringify({ origin: `http://127.0.0.1:${(proxy.address() as { port: number }).port}`, token: run.host.tokens.owner }), { mode: 0o600 });
-  const entry = [process.execPath, "--import", import.meta.resolve("tsx"), resolve("packages/host/src/client-entry.ts"), "--client-config", clientFile, "team", "start", "Unique retry objective", "--project", "rehearsal", "--provider", "demo"];
+  const entry = [process.execPath, ...hostEntryArgs("client-entry"), "--client-config", clientFile, "team", "start", "Unique retry objective", "--project", "rehearsal", "--provider", "demo"];
   try {
     await assert.rejects(exec(entry[0], entry.slice(1)), () => dropped);
     const retried = await exec(entry[0], entry.slice(1));
@@ -660,7 +660,7 @@ test("CLI continuation releases definitive rejections and preserves uncertain re
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const clientFile = join(root, "client.json");
   writeFileSync(clientFile, JSON.stringify({ origin: `http://127.0.0.1:${(server.address() as { port: number }).port}`, token: randomBytes(32).toString("hex") }), { mode: 0o600 });
-  const entry = ["--import", import.meta.resolve("tsx"), resolve("packages/host/src/client-entry.ts"), "--client-config", clientFile];
+  const entry = [...hostEntryArgs("client-entry"), "--client-config", clientFile];
   const run = (requestId: string) => exec(process.execPath, [...entry, "team", "continue", id, "Preserve the required checks", "--request-id", requestId, "--json"]);
   try {
     await assert.rejects(run(first), error => /409/.test(String(error)));
@@ -716,7 +716,7 @@ for (const action of ["reconcile-verification", "reconcile-delivery", "retire-me
     const args = action === "retire-member" ? [member, text, "--identity", identity]
       : action === "reconcile-delivery" ? ["Check remote state before any write", "--pending", pendingId, "--head", headCommit, "--processes-stopped", text]
         : ["--pending", pendingId, "--head", headCommit, "--processes-stopped", text];
-    const run = (commandArgs = args, identity: string | null = requestId) => exec(process.execPath, ["--import", import.meta.resolve("tsx"), resolve("packages/host/src/client-entry.ts"),
+    const run = (commandArgs = args, identity: string | null = requestId) => exec(process.execPath, [...hostEntryArgs("client-entry"),
       "--client-config", clientFile, "team", action, id, ...commandArgs, ...(identity ? ["--request-id", identity] : []), "--json"]);
     try {
       if (action === "reconcile-delivery") {
@@ -753,7 +753,7 @@ for (const action of ["reconcile-verification", "reconcile-delivery", "retire-me
 test("team CLI answers a decision and steers through the host API", { timeout: 120000 }, async () => {
   const run = await teamFixture("question"), clientFile = join(run.host.root, "question-client.json");
   writeFileSync(clientFile, JSON.stringify({ origin: run.host.origin, token: run.host.tokens.owner }), { mode: 0o600 });
-  const entry = [process.execPath, "--import", import.meta.resolve("tsx"), resolve("packages/host/src/client-entry.ts"), "--client-config", clientFile];
+  const entry = [process.execPath, ...hostEntryArgs("client-entry"), "--client-config", clientFile];
   const created = run.create();
   try {
     const response = await run.host.fetchApi("/teams", "owner", created);
@@ -808,7 +808,7 @@ test("CLI reports each startup wait before the host responds and leaves native o
   const server = createServer((req, res) => { req.resume(); requests.set(req.url!, res); });
   await new Promise<void>(r => server.listen(0, "127.0.0.1", r));
   writeFileSync(config, JSON.stringify({ origin: `http://127.0.0.1:${(server.address() as { port: number }).port}`, token: randomBytes(32).toString("base64url"), projectId: "project" }), { mode: 0o600 });
-  const child = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), resolve("packages/host/src/client-entry.ts"), "--client-config", config, "--project", "project", "grok"], { stdio: "pipe" });
+  const child = spawn(process.execPath, [...hostEntryArgs("client-entry"), "--client-config", config, "--project", "project", "grok"], { stdio: "pipe" });
   let stdout = "", stderr = "", exited = false;
   child.stdout.on("data", s => stdout += s); child.stderr.on("data", s => stderr += s); child.on("exit", () => exited = true);
   const reply = (path: string, body: unknown) => requests.get(path)!.end(JSON.stringify(body));
@@ -840,7 +840,7 @@ test("CLI reports each startup wait before the host responds and leaves native o
 test("CLI resources preserve unavailable measurements and close requires confirmation, owner authority, and session control", { timeout: 45000 }, async () => {
   const host = await startHost();
   const clientFile = join(host.root, "client.json"), viewerFile = join(host.root, "viewer.json");
-  const entry = ["--import", import.meta.resolve("tsx"), resolve("packages/host/src/client-entry.ts")];
+  const entry = [...hostEntryArgs("client-entry")];
   const cli = [...entry, "--client-config", clientFile];
   for (const [file, token] of [[clientFile, host.tokens.owner], [viewerFile, host.tokens.viewer]])
     writeFileSync(file, JSON.stringify({ origin: host.origin, token, projectId: "rehearsal" }), { mode: 0o600 });
@@ -968,7 +968,7 @@ test("native cloud CLI preserves argv, enforces monitor mode, and reconnects wit
   await new Promise<void>(r => proxy.listen(0, "127.0.0.1", r));
   const clientOrigin = `http://127.0.0.1:${(proxy.address() as { port: number }).port}`;
   const clientFile = join(root, "client.json"), tokenFile = join(root, "owner.key"); writeFileSync(tokenFile, tokens.owner, { mode: 0o600 });
-  const cli = ["--import", import.meta.resolve("tsx"), resolve("packages/host/src/cli.ts"), "--client-config", clientFile];
+  const cli = [...hostEntryArgs("cli"), "--client-config", clientFile];
   const clients: IPty[] = [];
   const start = (args: string[]) => { const process = ptySpawn(globalThis.process.execPath, [...cli, ...args], { cols: 110, rows: 30, cwd: root, env: { ...globalThis.process.env } }); clients.push(process); let output = ""; let exited = false; process.onData(s => output += s); process.onExit(() => exited = true); return { process, output: () => output, exited: () => exited }; };
   const call = async (path: string, role: keyof typeof tokens, body?: unknown, cookie?: string) => fetch(config.origin + "/api" + path, { method: body === undefined ? "GET" : "POST", headers: { ...(cookie ? { Cookie: cookie, Origin: config.origin } : { Authorization: `Bearer ${tokens[role]}` }), "Content-Type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
@@ -1260,7 +1260,7 @@ test("usage prints the raw summary with --json and the monthly overview otherwis
   const root = mkdtempSync("/tmp/inf-usage-");
   const clientFile = join(root, "client.json");
   writeFileSync(clientFile, JSON.stringify({ origin: host.origin, token: host.tokens.owner, projectId: "rehearsal" }), { mode: 0o600 });
-  const cli = ["--import", import.meta.resolve("tsx"), resolve("packages/host/src/cli.ts"), "--client-config", clientFile];
+  const cli = [...hostEntryArgs("cli"), "--client-config", clientFile];
   try {
     const summary = JSON.parse((await exec(process.execPath, [...cli, "usage", "--json"])).stdout);
     assert.equal(summary.providers.opencode.budget.usd, 10);
@@ -1278,7 +1278,7 @@ test("repository CLI pins, preserves and removes owner permission delegation", {
   const checkout = join(localRoot, "checkout");
   const configFile = join(localRoot, "client.json");
   writeFileSync(configFile, JSON.stringify({ origin: run.host.origin, token: run.host.tokens.owner }), { mode: 0o600 });
-  const args = ["--import", import.meta.resolve("tsx"), resolve("packages/host/src/client-entry.ts"), "--client-config", configFile,
+  const args = [...hostEntryArgs("client-entry"), "--client-config", configFile,
     "repo", "init", "--project", "rehearsal", "--check-json", JSON.stringify([{ command: process.execPath, args: ["check.mjs", "--prefix"] }])];
   const enroll = (...extra: string[]) => exec(process.execPath, [...args, ...extra], { cwd: checkout });
   try {
@@ -1318,7 +1318,7 @@ test("repo init keeps the team settings it does not own when it runs again", { t
   writeFileSync(configFile, JSON.stringify({ origin: run.host.origin, token: run.host.tokens.owner }), { mode: 0o600 });
   const firstChecks = JSON.stringify([{ command: process.execPath, args: ["check.mjs", "--prefix"] }]);
   const secondChecks = JSON.stringify([{ command: process.execPath, args: ["check.mjs", "--suffix"] }]);
-  const enroll = (checks: string) => exec(process.execPath, ["--import", import.meta.resolve("tsx"), resolve("packages/host/src/client-entry.ts"), "--client-config", configFile,
+  const enroll = (checks: string) => exec(process.execPath, [...hostEntryArgs("client-entry"), "--client-config", configFile,
     "repo", "init", "--project", "rehearsal", "--check-json", checks], { cwd: checkout });
   try {
     await exec("git", ["clone", "--no-hardlinks", run.source, checkout]);

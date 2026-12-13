@@ -19,10 +19,12 @@ export const waitFor = async <T>(
 ): Promise<T> => {
   const until = performance.now() + timeout;
   let last: T | undefined;
+  let pause = 15;
   while (performance.now() < until) {
     last = await fn();
     if (accepts(last)) return last;
-    await new Promise((r) => setTimeout(r, 100));
+    await new Promise((r) => setTimeout(r, pause));
+    pause = Math.min(100, pause * 2);
   }
   throw new Error(`Condition was not reached; last state: ${JSON.stringify(last)}`);
 };
@@ -45,7 +47,18 @@ export function processes(): { pid: number; parent: number; command: string }[] 
   });
 }
 
-export const WORKER_ENTRY = "/packages/host/src/worker.";
+export function hostEntryArgs(stem: string): string[] {
+  const built = resolve(`packages/host/dist/${stem}.js`);
+  if (process.env.INFINITE_PRECOMPILED_HOST === "1" && existsSync(built)) return [built];
+  return ["--import", import.meta.resolve("tsx"), resolve(`packages/host/src/${stem}.ts`)];
+}
+
+export const WORKER_ENTRY = process.env.INFINITE_PRECOMPILED_HOST === "1" && existsSync(resolve("packages/host/dist/worker.js"))
+  ? "/packages/host/dist/worker."
+  : "/packages/host/src/worker.";
+
+const isWorkerProcess = (command: string) =>
+  command.includes(WORKER_ENTRY) || command.includes("/packages/host/src/worker.") || command.includes("/packages/host/dist/worker.");
 
 function hostWorkers(config: Config, workers: readonly { pid: number }[], listed: readonly number[]): number[] {
   const running = new Set(workers.map(row => row.pid));
@@ -76,7 +89,7 @@ export async function freePort() {
 
 export const demoProfile = () => ({
   command: process.execPath,
-  args: ["--import", import.meta.resolve("tsx"), resolve("packages/host/src/demo.ts")],
+  args: hostEntryArgs("demo"),
 });
 
 export interface ApiResponse {
@@ -139,7 +152,7 @@ export async function endSessionWorkers(config: Config, started?: readonly numbe
   for (;;) {
     await stopSessionWorkers(config);
     const unheard = !started && Date.now() < heardBy && launching(config);
-    const workers = processes().filter(row => row.command.includes(WORKER_ENTRY));
+    const workers = processes().filter(row => isWorkerProcess(row.command));
     const mine = hostWorkers(config, workers, started ?? []);
     const starting = unheard ? workers.filter(row => row.parent === process.pid && !mine.includes(row.pid)) : [];
     if (mine.length + starting.length === 0) return;
@@ -202,7 +215,7 @@ export async function startHost(options: { agents?: Config["agents"]; config?: P
     });
   };
   const start = async () => {
-    const api = spawn(process.execPath, ["--import", "tsx", resolve("packages/host/src/cli.ts"), "serve", "--config", configFile], {
+    const api = spawn(process.execPath, [...hostEntryArgs("cli"), "serve", "--config", configFile], {
       stdio: ["ignore", "pipe", "pipe"],
       ...(options.env ? { env: { ...process.env, ...options.env } } : {}),
     });
@@ -249,7 +262,7 @@ export async function startHost(options: { agents?: Config["agents"]; config?: P
     let started: number[] = [];
     if (api?.pid !== undefined && api.exitCode === null && api.signalCode === null) {
       api.kill("SIGSTOP");
-      try { started = processes().filter(row => row.parent === api.pid && row.command.includes(WORKER_ENTRY)).map(row => row.pid); } catch { }
+      try { started = processes().filter(row => row.parent === api.pid && isWorkerProcess(row.command)).map(row => row.pid); } catch { }
     }
     try {
       await stopApi();

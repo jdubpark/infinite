@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import ExitStack
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -58,7 +59,7 @@ def launcher_digest(launcher: Path) -> str:
 def load_config(path: Path) -> dict:
     raw = json.loads(private_file(path))
     required = {"repository", "origin", "workspace", "snapshotRoot", "runner", "refs", "mode", "command", "profileSha256", "context", "stateDirectory", "launcher", "webhookSecretFile", "githubTokenFile"}
-    if not isinstance(raw, dict) or set(raw) != required:
+    if not isinstance(raw, dict) or set(raw) - {"runners"} != required:
         raise RevisionError("config must contain the documented enrollment fields")
     if not isinstance(raw["repository"], str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", raw["repository"]):
         raise RevisionError("invalid enrolled repository")
@@ -67,6 +68,12 @@ def load_config(path: Path) -> dict:
     for field in ("workspace", "runner"):
         if not isinstance(raw[field], str) or not NAME.fullmatch(raw[field]):
             raise RevisionError(f"invalid {field} enrollment")
+    runners = raw.get("runners", [raw["runner"]])
+    if (not isinstance(runners, list) or not runners or runners[0] != raw["runner"]
+            or any(not isinstance(name, str) or not NAME.fullmatch(name) for name in runners)
+            or len(set(runners)) != len(runners)):
+        raise RevisionError("runners must be a non-empty list of unique runner names starting with runner")
+    raw["runners"] = list(runners)
     if not isinstance(raw["refs"], list) or not raw["refs"] or any(not isinstance(x, str) or not x.startswith("refs/heads/") or ".." in x or "\n" in x for x in raw["refs"]):
         raise RevisionError("refs must be a non-empty list of branch refs")
     if len(set(raw["refs"])) != len(raw["refs"]):
@@ -110,8 +117,11 @@ def state_dir(config: dict) -> Path:
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     if path.is_symlink() or str(path.resolve()) != str(path) or path.stat().st_mode & 0o077:
         raise RevisionError("state directory must be private and not a symlink")
-    for name in ("jobs",):
-        (path / name).mkdir(mode=0o700, exist_ok=True)
+    for name in ("jobs", "runners"):
+        directory = path / name
+        directory.mkdir(mode=0o700, exist_ok=True)
+        if directory.is_symlink() or directory.stat().st_mode & 0o077:
+            raise RevisionError(f"{name} directory must be private and not a symlink")
     return path
 
 
@@ -138,7 +148,9 @@ def pin_enrollment(config: dict, state: Path) -> None:
 
 def config_digest(config: dict) -> str:
     identity = {key: config[key] for key in ("repository", "origin", "workspace", "runner", "refs", "mode", "command", "profileSha256", "launcherSha256", "context")}
-    return hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    if len(config["runners"]) > 1:
+        identity["runners"] = config["runners"]
+    return canonical_digest(identity)
 
 
 def canonical_digest(value: object) -> str:
@@ -177,7 +189,8 @@ def receipt_path(config: dict, raw: str) -> Path:
     return path
 
 
-def verify_receipt(config: dict, sha: str, exit_code: int, output: bytes, argv: list[str], mode: str, prior_receipts: set[str]) -> dict:
+def verify_receipt(config: dict, sha: str, exit_code: int, output: bytes, argv: list[str], mode: str,
+                   prior_receipts: set[str], *, runner: str) -> dict:
     lines = output.decode("utf-8", "replace").splitlines()
     receipt_lines = [line.removeprefix("RECEIPT ") for line in lines if line.startswith("RECEIPT ")]
     if not receipt_lines:
@@ -193,7 +206,8 @@ def verify_receipt(config: dict, sha: str, exit_code: int, output: bytes, argv: 
             or record.get("worktreeChanges") != 0 or record.get("exit") != exit_code):
         raise RevisionError("cloud launcher receipt does not match the enrolled source and check")
     runs = record.get("runs")
-    if not isinstance(runs, list) or len(runs) != 1 or runs[0].get("runner") != config["runner"]:
+    if (not isinstance(runs, list) or len(runs) != 1 or not isinstance(runs[0], dict)
+            or runs[0].get("runner") != runner):
         raise RevisionError("cloud launcher receipt does not identify the enrolled guest")
     guest = runs[0].get("receipt")
     if (not isinstance(guest, dict) or guest.get("base") != sha or guest.get("exit") != exit_code
@@ -290,11 +304,11 @@ def publish_current(config: dict, sha: str, state: str, description: str, api: s
 
 
 HEADS_DEPS = HEADS.HeadsDeps(RevisionError, private_file, atomic_json, config_digest, publish_current)
+queue_lock = partial(HEADS.private_lock, mode=fcntl.LOCK_EX, error_cls=RevisionError, heal_mode=True)
 load_heads = partial(HEADS.load_heads, deps=HEADS_DEPS)
 update_heads_for_event = partial(HEADS.update_heads_for_event, deps=HEADS_DEPS)
 record_observed_heads = partial(HEADS.record_observed_heads, deps=HEADS_DEPS)
 apply_superseded = partial(HEADS.apply_superseded, deps=HEADS_DEPS)
-mark_superseded = partial(HEADS.mark_superseded, deps=HEADS_DEPS)
 
 
 def git(root: Path, *args: str, env: dict | None = None) -> str:
@@ -362,7 +376,7 @@ def record_output(stream, job_path: Path, job: dict) -> bytes:
 
 
 def has_relevant_receipt(receipt_dir: Path, sha: str, config: dict, command_digest: str,
-                         candidate_names: set[str] | None) -> bool:
+                         candidate_names: set[str] | None, *, runner: str) -> bool:
     if not receipt_dir.is_dir():
         return False
     names = candidate_names if candidate_names is not None else {path.name for path in receipt_dir.glob("*.json")}
@@ -388,18 +402,17 @@ def has_relevant_receipt(receipt_dir: Path, sha: str, config: dict, command_dige
         runs = record.get("runs")
         if not isinstance(runs, list) or len(runs) != 1 or not isinstance(runs[0], dict):
             return True
-        runner = runs[0].get("runner")
+        recorded_runner = runs[0].get("runner")
         guest = runs[0].get("receipt")
-        if runner is not None and runner != config["runner"]:
+        if not isinstance(recorded_runner, str) or not NAME.fullmatch(recorded_runner):
+            return True
+        if recorded_runner != runner:
             continue
         if not isinstance(guest, dict):
             return True
         recorded_command = guest.get("commandSha256")
         if isinstance(recorded_command, str) and recorded_command != command_digest:
             continue
-        if (project != project_digest or workspace != config["workspace"] or runner != config["runner"]
-                or recorded_command != command_digest):
-            return True
         return True
     return False
 
@@ -410,11 +423,12 @@ def confirmed_capacity_wait(job_path: Path, job: dict, config: dict,
     digest = job.get("outputSha256")
     command, _mode = check_argv(config)
     command_digest = hashlib.sha256(json.dumps(command, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
-    if (job.get("launcherExit") != 2 or job.get("runner") != config["runner"]
+    runner = job.get("runner")
+    if (job.get("launcherExit") != 2 or runner not in config["runners"]
             or job.get("profileSha256") != config["profileSha256"] or job.get("commandSha256") != command_digest
             or not isinstance(job.get("sha"), str) or not SHA.fullmatch(job["sha"])
             or has_relevant_receipt(effective_state_home() / config["workspace"] / "cloud-check/receipts",
-                                    job["sha"], config, command_digest, candidate_receipts)
+                                    job["sha"], config, command_digest, candidate_receipts, runner=runner)
             or type(size) is not int
             or size < 1 or size > MAX_CAPACITY_OUTPUT
             or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
@@ -442,8 +456,7 @@ def confirmed_capacity_wait(job_path: Path, job: dict, config: dict,
         dispatch_match = dispatch.fullmatch(lines[index])
         busy_match = busy.fullmatch(lines[index + 1])
         if (dispatch_match is None or busy_match is None
-                or dispatch_match.group(1) != config["runner"]
-                or busy_match.group(1) != config["runner"]
+                or dispatch_match.group(1) != runner or busy_match.group(1) != runner
                 or archive_digest is not None and dispatch_match.group(2) != archive_digest):
             return False
         archive_digest = dispatch_match.group(2)
@@ -519,8 +532,7 @@ def stop_unreaped_group(proc: subprocess.Popen, *, grace_seconds: float) -> int:
 
 
 def job_superseded_in_flight(config: dict, state: Path, job_path: Path, queue_lock_path: Path, digest: str) -> bool:
-    with queue_lock_path.open("a+b") as queue_lock:
-        fcntl.flock(queue_lock, fcntl.LOCK_EX)
+    with queue_lock(queue_lock_path):
         current = json.loads(job_path.read_text(encoding="utf-8"))
         heads = load_heads(config, state)
         return current.get("superseded") is True or HEADS.is_superseded(current, heads, digest)
@@ -578,20 +590,18 @@ def is_capacity_wait_recoverable(job_path: Path, job: dict, config: dict) -> boo
             and "receiptSha256" not in job and confirmed_capacity_wait(job_path, job, config))
 
 
-def run_job(config: dict, state: Path, job_path: Path, api: str) -> None:
-    worker_lock_path = job_path.with_suffix(".worker.lock")
+def run_job(config: dict, state: Path, job_path: Path, api: str, assigned_runner: str | None, leases: ExitStack) -> None:
     queue_lock_path = job_path.with_suffix(".queue.lock")
-    with worker_lock_path.open("a+b") as worker_lock:
-        fcntl.flock(worker_lock, fcntl.LOCK_EX)
-        with queue_lock_path.open("a+b") as queue_lock:
-            fcntl.flock(queue_lock, fcntl.LOCK_EX)
+    with leases:
+        with queue_lock(queue_lock_path):
             job = json.loads(job_path.read_text(encoding="utf-8"))
             sha = job["sha"]
             digest = config_digest(config)
             if job.get("configDigest") != digest:
                 raise RevisionError("queued event belongs to a different enrollment")
             heads = load_heads(config, state)
-            if is_capacity_wait_recoverable(job_path, job, config) and not HEADS.sha_superseded(job, heads, digest):
+            if (assigned_runner is not None and is_capacity_wait_recoverable(job_path, job, config)
+                    and not HEADS.sha_superseded(job, heads, digest)):
                 evidence = preserve_terminal_evidence(job_path, job)
                 publish_current(config, sha, "pending", "Cloud verification queued", api)
                 job.setdefault("terminalEvidence", evidence)
@@ -608,6 +618,8 @@ def run_job(config: dict, state: Path, job_path: Path, api: str) -> None:
                 return
             if job.get("superseded") is True or HEADS.is_superseded(job, heads, digest):
                 apply_superseded(config, job_path, job, api)
+                return
+            if assigned_runner is None:
                 return
             if verification_attempts(job) >= MAX_ATTEMPTS:
                 job["result"] = "error"
@@ -627,6 +639,7 @@ def run_job(config: dict, state: Path, job_path: Path, api: str) -> None:
                     pass
             job["attempts"] = int(job.get("attempts", 0)) + 1
             job["startedAt"] = int(time.time())
+            job["runner"] = assigned_runner
             atomic_json(job_path, job)
         preempted = False
         validated_capacity_wait = False
@@ -635,7 +648,7 @@ def run_job(config: dict, state: Path, job_path: Path, api: str) -> None:
                 raise RevisionError("installed launcher changed after enrollment")
             snapshot = prepare_snapshot(config, state, sha)
             check, mode = check_argv(config)
-            launcher_args = [config["launcher"], "--runner", config["runner"]]
+            launcher_args = [config["launcher"], "--runner", assigned_runner]
             if mode == "command":
                 launcher_args.extend(["--project-command", "--", *check])
             receipt_dir = effective_state_home() / config["workspace"] / "cloud-check/receipts"
@@ -648,7 +661,6 @@ def run_job(config: dict, state: Path, job_path: Path, api: str) -> None:
                 shutil.rmtree(snapshot, ignore_errors=True)
             if not preempted:
                 job["launcherExit"] = exit_code
-                job["runner"] = config["runner"]
                 job["profileSha256"] = config["profileSha256"]
                 job["commandSha256"] = hashlib.sha256(json.dumps(check, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
                 current_receipts = {path.name for path in receipt_dir.iterdir()} if receipt_dir.is_dir() else set()
@@ -656,19 +668,18 @@ def run_job(config: dict, state: Path, job_path: Path, api: str) -> None:
                 if confirmed_capacity_wait(job_path, job, config, candidate_receipts):
                     validated_capacity_wait = True
                 else:
-                    record = verify_receipt(config, sha, exit_code, output_bytes, check, mode, prior_receipts)
+                    record = verify_receipt(config, sha, exit_code, output_bytes, check, mode, prior_receipts,
+                                            runner=assigned_runner)
                     job["result"] = "success" if exit_code == 0 else "failure"
                     job["description"] = "Cloud verification passed" if exit_code == 0 else "Cloud verification failed"
                     job["receiptSha256"] = hashlib.sha256(json.dumps(record, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         except Exception as error:
             preempted = False
             job["result"] = "error"
-            job["runner"] = config["runner"]
             job["profileSha256"] = config["profileSha256"]
             job["description"] = "Cloud verification could not complete"
             job["error"] = f"{type(error).__name__}: {str(error)[:500]}"
-        with queue_lock_path.open("a+b") as queue_lock:
-            fcntl.flock(queue_lock, fcntl.LOCK_EX)
+        with queue_lock(queue_lock_path):
             current = json.loads(job_path.read_text(encoding="utf-8"))
             heads = load_heads(config, state)
             superseded_now = current.get("superseded") is True or HEADS.is_superseded(current, heads, digest)
@@ -725,8 +736,8 @@ def receive(config: dict, state: Path, body: bytes, headers: dict[str, str], api
             return 202, "closed"
         accepted["delivery"], accepted["configDigest"] = delivery, config_digest(config)
         queue = state / "jobs" / (hashlib.sha256((config_digest(config) + accepted["sha"]).encode()).hexdigest() + ".json")
-        with queue.with_suffix(".queue.lock").open("a+b") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        worker = HEADS.try_lease(queue.with_suffix(".worker.lock"), error_cls=RevisionError, heal_mode=True)
+        with worker as can_republish, queue_lock(queue.with_suffix(".queue.lock")):
             current = json.loads(queue.read_text(encoding="utf-8")) if queue.exists() else None
             delivery_record = {key: accepted[key] for key in ("delivery", "event", "ref", "sha", "receivedAt", "receivedAtNs", "headRef") if key in accepted}
             deliveries = current.setdefault("deliveries", []) if current is not None else []
@@ -737,7 +748,10 @@ def receive(config: dict, state: Path, body: bytes, headers: dict[str, str], api
             if current is None:
                 check, _mode = check_argv(config)
                 command_hash = hashlib.sha256(json.dumps(check, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
-                current = {**accepted, "attempts": 0, "admissionWaits": 0, "runner": config["runner"], "profileSha256": config["profileSha256"], "commandSha256": command_hash, "deliveries": [delivery_record]}
+                current = {**accepted, "attempts": 0, "admissionWaits": 0, "profileSha256": config["profileSha256"],
+                           "commandSha256": command_hash, "deliveries": [delivery_record]}
+                if len(config["runners"]) == 1:
+                    current["runner"] = config["runner"]
             else:
                 reactivate = current.get("superseded") is True and current.get("result") not in {"success", "failure", "error"}
                 if reactivate and update_heads and not is_new_delivery:
@@ -764,7 +778,7 @@ def receive(config: dict, state: Path, body: bytes, headers: dict[str, str], api
                     publish_current(config, accepted["sha"], result, description, api)
                     current["pendingPublished"] = True
                     atomic_json(queue, current)
-                elif result != "pending" and current.get("publishedResult") != result:
+                elif can_republish and result != "pending" and current.get("publishedResult") != result:
                     publish_current(config, accepted["sha"], result, description, api)
                     current["publishedResult"] = result
                     atomic_json(queue, current)

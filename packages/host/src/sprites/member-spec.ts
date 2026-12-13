@@ -38,6 +38,15 @@ export function spritePlacement(
   return provider === "claude" ? Boolean(claude) : Boolean(agyCloudCode && agyUserInfo && agyReady);
 }
 
+export function referencesHostWorkspaces(
+  workspaceDir: string | undefined, member: Pick<TeamMember, "cwd" | "prompt" | "contextFeedback" | "scratchDirectory">,
+): boolean {
+  if (!workspaceDir) return false;
+  let text = [member.prompt, member.contextFeedback].filter(Boolean).join("\n").replaceAll(member.cwd, "");
+  if (member.scratchDirectory) text = text.replaceAll(member.scratchDirectory, "");
+  return text.includes(workspaceDir);
+}
+
 function guestProfile(provider: MemberProvider, profile: AgentProfile): AgentProfile {
   let args = profile.args;
   if (/(^|\/)sudo$/.test(profile.command)) {

@@ -2,7 +2,7 @@ import { runnerDirectory } from "./sprites/launch-guest.js";
 import { SPRITE_WORK } from "./sprites/launch-spec.js";
 import { SPRITE_SCRATCH } from "./sprites/member-types.js";
 import { memberSources, type SpriteWorkerPlan } from "./sprites/member-source.js";
-import { memberSpec, spritePlacement, spritePlan } from "./sprites/member-spec.js";
+import { memberSpec, referencesHostWorkspaces, spritePlacement, spritePlan } from "./sprites/member-spec.js";
 import type { GoldenResult } from "./sprites/golden.js";
 import type { LaunchResult } from "./sprites/launch-operation.js";
 import type { LaunchOwner } from "./sprites/launch-store.js";
@@ -589,7 +589,9 @@ export class TeamLauncher {
     const rollback = pendingSwitch ? commitProviderLimitSwitch(run, member, pendingSwitch, text => this.host.event(stored, text), stored) : () => false;
     const undoSwitch = () => !member.sprite && rollback();
     if (firstLaunch && spritePlacement(this.host.config.sprites, sprites?.agy?.ready() === true, run, member)) {
-      member.sprite = { cwd: SPRITE_WORK, scratch: SPRITE_SCRATCH };
+      if (referencesHostWorkspaces(this.host.config.teams?.workspaceDir, member))
+        this.host.event(stored, `${member.role}: runs on the host because its assignment inspects other members' host workspaces.`);
+      else member.sprite = { cwd: SPRITE_WORK, scratch: SPRITE_SCRATCH };
       this.host.save(stored);
     }
     let image: Image | undefined;

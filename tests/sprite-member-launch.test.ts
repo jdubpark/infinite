@@ -9,7 +9,7 @@ import { SPRITE_WORK } from "../packages/host/src/sprites/launch-spec.js";
 import { SpriteLaunchStore } from "../packages/host/src/sprites/launch-store.js";
 import { SpritesService } from "../packages/host/src/sprites/service.js";
 import { MemberImages, MemberPlans } from "../packages/host/src/sprites/member-source.js";
-import { memberSpec, spritePlacement, spritePlan } from "../packages/host/src/sprites/member-spec.js";
+import { memberSpec, referencesHostWorkspaces, spritePlacement, spritePlan } from "../packages/host/src/sprites/member-spec.js";
 import { SPRITE_MEMBER_ROLES, SPRITE_SCRATCH } from "../packages/host/src/sprites/member-types.js";
 import { TeamLauncher, type LauncherHost } from "../packages/host/src/team-launcher.js";
 import { entryCommand, reportCommand } from "../packages/host/src/team-prompt-sections.js";
@@ -274,4 +274,14 @@ test("one available host slot cannot admit two Sprite forks and a held launch re
   } finally { release(); }
   await assert.rejects(blocked, /held/);
   assert.equal(await manager.withSpriteSlot("second", async () => "started"), "started");
+});
+
+test("A member whose assignment names other members' host workspaces stays on the host", () => {
+  const root = "/fixture/teams";
+  const own = root + "/run/members/b";
+  const scratchDirectory = root + "/run/scratch/b";
+  assert.equal(referencesHostWorkspaces(root, { cwd: own, scratchDirectory, prompt: `Work in ${own}; scratch ${scratchDirectory}` }), false);
+  assert.equal(referencesHostWorkspaces(root, { cwd: own, prompt: "Plan the work.", contextFeedback: `Inspect ${root}/run/members/a read-only.` }), true);
+  assert.equal(referencesHostWorkspaces(root, { cwd: own, prompt: `The original integration workspace is preserved at ${root}/run/integration.` }), true);
+  assert.equal(referencesHostWorkspaces(undefined, { cwd: own, prompt: `Inspect ${root}/run/members/a.` }), false);
 });

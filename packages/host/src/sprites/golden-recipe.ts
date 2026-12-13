@@ -1,8 +1,9 @@
 import type { Readable } from "node:stream";
 import { retrySprite, SpritesHttpError } from "./api.js";
 import type { GoldenBuild } from "./golden.js";
+import { bootRoot as root, homeCommand, lockdownCommand } from "./guest-boot.js";
 import { SPRITE_HOME, SPRITE_PATH, SPRITE_SCRIPT_SHELL, SPRITE_WORK, spriteUserSchema, type SpriteUser } from "./launch-spec.js";
-import { fetchBundle } from "./seed.js";
+import { fetchBundle, syncNpmShell } from "./seed.js";
 import { SpriteExecError, type SpriteCommand, type SpriteExecResult, type SpritesApi } from "./types.js";
 
 const prepare = `
@@ -28,8 +29,15 @@ curl -fsSLO "$base/SHASUMS256.txt"
 awk -v archive="$archive" '$2 == archive' SHASUMS256.txt | sha256sum --check --status
 tar -xzf "$archive" -C /usr/local --strip-components=1 --no-same-owner
 test "$(/usr/local/bin/node --version)" = "v$1"
-useradd --create-home --home-dir "$2" --user-group --shell /bin/bash agent
+mkdir empty
+useradd --create-home --skel "$stage/empty" --home-dir "$2" --user-group --shell /bin/bash agent
 test "$(id -Gn agent)" = agent
+for file in /etc/cron.allow /etc/at.allow; do
+  install -m 0644 /dev/null "$file"
+  echo root > "$file"
+done
+mkdir -p /etc/systemd/system
+ln -s /dev/null "/etc/systemd/system/user@$(id -u agent).service"
 `;
 
 const checkVersion = String.raw`
@@ -114,7 +122,6 @@ export async function buildGolden(
   api: SpritesApi, name: string, input: GoldenBuild, archive: Buffer, openBundle: () => Readable, signal?: AbortSignal,
   beforeLockdown?: (name: string) => Promise<void>,
 ): Promise<SpriteUser> {
-  const root = { user: "root", cwd: "/", env: { PATH: "/usr/sbin:/usr/bin:/sbin:/bin", NODE_OPTIONS: "", NODE_PATH: "" } };
   const agent = { user: "agent", cwd: SPRITE_HOME, env: { HOME: SPRITE_HOME, PATH: SPRITE_PATH } };
   const checkout = { ...agent, cwd: SPRITE_WORK };
   const native = { ...agent, cwd: stage + "/native" };
@@ -154,11 +161,8 @@ export async function buildGolden(
     await run("agy version", agent, shell(checkVersion, "agy", version));
   }
 
-  const lockdown = () => run("management API lockdown", root, [
-    "/usr/local/bin/node", "/opt/infinite/packages/host/dist/sprites/sandbox.js", String(user.uid), String(user.gid),
-  ]);
   await beforeLockdown?.(name);
-  await lockdown();
+  await run("management API lockdown", root, lockdownCommand(user));
   await run("repository init", agent, ["git", "init", "--quiet", SPRITE_WORK]);
   try {
     signal?.throwIfAborted();
@@ -166,23 +170,18 @@ export async function buildGolden(
   } catch (error) {
     throw new GoldenBuildError("repository fetch", error);
   }
-  const script = await run("npm shell", checkout, shell(`
-    path=scripts/cloud-check/npm-shell.sh
-    if [ -f "$path" ] && [ "$(realpath -e "$path")" = "$PWD/$path" ]; then
-      install -Dm700 "$path" "$1"
-      ln -sT "$PWD" "$(dirname "$1")/../t"
-      printf installed
-    fi
-  `, SPRITE_SCRIPT_SHELL));
+  const script = await run("npm shell", checkout, syncNpmShell());
   if (input.setup) {
     const env = script.stdout === "installed" ? { ...agent.env, npm_config_script_shell: SPRITE_SCRIPT_SHELL } : agent.env;
     await run("project setup", { ...checkout, env }, [input.setup.command, ...input.setup.args]);
-    await lockdown();
+    await run("project autostart check", root, homeCommand("check", user));
   }
   await run("project checkout check", checkout, shell(`
     test "$(/usr/bin/git rev-parse --verify HEAD)" = "$1"
     changes=$(/usr/bin/git -c core.fsmonitor=false -c core.excludesFile=/dev/null status --porcelain=v1 --untracked-files=all --ignore-submodules=none)
     test -z "$changes"
   `, input.commit));
+  await run("management API lockdown", root, lockdownCommand(user));
+  await run("checkpoint autostart check", root, homeCommand("seal", user));
   return user;
 }

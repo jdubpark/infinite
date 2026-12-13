@@ -2,9 +2,25 @@
 
 The optional `sprites` section lets the host manage Fly Sprites 2 VMs for background work. It records each name and owner in `sprites.sealed` under `stateDir` before a create or fork request. Enabling this section starts usage monitoring and cleanup. It does not move existing sessions.
 
-[Team members](sprite-members.md#golden-image) fork a golden checkpoint for their project and base commit. The host supplies the compiled runtime from its installation. Keep the built host, its dependencies and the release lockfile together. The host uses Python 3 to pack the runtime and reads Git history only from the enrolled project. Restart the host after replacing its runtime files.
+[Team members](sprite-members.md#golden-image) fork a golden checkpoint for their project. The host uses Python 3 to pack its installed runtime at service startup and reads Git history only from the enrolled project. Keep the built host, its dependencies and the release lockfile together. If the installed runtime changes, the host refuses new forks until you restart it.
 
-Set `sprites.golden` to pin the [golden toolchain](sprite-launch.md#prepare-a-golden). Each project controls its own dependency installation through `team.setup`. Omit setup for a project that needs no installation. Keep credentials and private paths out of the command and the committed project history.
+Set `sprites.golden` to pin the [golden toolchain](sprite-launch.md#prepare-a-golden). The image uses the project's `team.setup` unless you supply an override in `sprites.members.setup`. Omit both for a project that needs no installation. Keep credentials and private paths out of the command and the committed project history.
+
+For an Infinite project with the ID `infinite`, this `sprites.members` value installs dependencies and rebuilds node-pty inside the Sprite. Leave `team.setup` unset if host workspaces need no installation.
+
+```json
+{
+  "projects": ["infinite"],
+  "setup": {
+    "infinite": {
+      "command": "sh",
+      "args": ["-ec", "npm ci --ignore-scripts && npm rebuild node-pty --nodedir=/usr/local"]
+    }
+  }
+}
+```
+
+The command runs once per image. If setup also reads other files, set `sprites.members.setupInputs` to the complete list of tracked paths, including any lockfiles you need. This list replaces the [defaults](sprite-members.md#golden-image) for all enrolled projects. Each project uses only the listed files it contains.
 
 ## Set up the token
 

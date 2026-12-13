@@ -82,7 +82,7 @@ test("a pinned golden builds once under separate accounts, caches identity acros
   ]);
   assert.equal(sprites.get(first.name)?.status, "stopped");
   const root = commands.filter(cmd => cmd.user === "root");
-  assert.equal(root.length, 4);
+  assert.equal(root.length, 6);
   assert.match(root[0].argv.join(" "), /nodejs\.org.*|node-v/);
   assert.match(root[0].argv.join(" "), /useradd.*agent/);
   assert.ok(root[0].argv.includes(image.nodeVersion));
@@ -108,15 +108,19 @@ test("a pinned golden builds once under separate accounts, caches identity acros
   assert.equal(calls.filter(call => call.method === "POST" && call.url === "/v1/sprites").length, 1);
   const pinned = { ...input, runtimeDigest };
   assert.equal(goldenKey(pinned), first.key);
-  for (const change of [{ projectId: "other" }, { commit: base }, { runtimeDigest: "d".repeat(64) }, { claudeVersion: "2.2.0" },
+  assert.equal(goldenKey({ ...pinned, commit: base }), first.key);
+  for (const change of [{ projectId: "other" }, { runtimeDigest: "d".repeat(64) }, { claudeVersion: "2.2.0" },
     { nodeVersion: "22.24.0" }, { agy: { ...input.agy, version: "1.5.31" } }, { agy: { ...input.agy, installer: ["other", "{version}"] } }])
     assert.notEqual(goldenKey({ ...pinned, ...change }), first.key);
   const setup = { command: "npm", args: ["ci", "--ignore-scripts"] };
-  const withSetup = goldenKey({ ...pinned, setup });
+  const setupDigest = "c".repeat(64);
+  const withSetup = goldenKey({ ...pinned, setup, setupDigest });
   assert.notEqual(withSetup, first.key);
-  assert.equal(goldenKey({ ...pinned, setup: { args: [...setup.args], command: setup.command } }), withSetup);
+  assert.equal(goldenKey({ ...pinned, setupDigest, commit: base, setup: { args: [...setup.args], command: setup.command } }), withSetup);
+  assert.notEqual(goldenKey({ ...pinned, setup, setupDigest: "d".repeat(64) }), withSetup);
+  assert.throws(() => goldenKey({ ...pinned, setup }));
   for (const change of [{ command: "other" }, { args: ["ci"] }, { args: ["ci --ignore-scripts"] }])
-    assert.notEqual(goldenKey({ ...pinned, setup: { ...setup, ...change } }), withSetup);
+    assert.notEqual(goldenKey({ ...pinned, setupDigest, setup: { ...setup, ...change } }), withSetup);
   assert.throws(() => goldenKey({ ...pinned, claudeVersion: "latest" }));
   const sweep = new SpriteSweep(config, host.ledger, api, host.ownerLabel,
     () => Date.now() + (config.orphanGraceMinutes + 1) * 60_000,

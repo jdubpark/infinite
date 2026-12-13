@@ -388,12 +388,13 @@ test("concurrent members return immediately and share a pending golden", async t
   const images = new MemberImages(() => { starts++; return build; });
   const service = sprites as unknown as SpritesService;
   const other = { ...member, memberId: "second" };
-  assert.equal(images.image(service, stored.run, member), undefined);
-  assert.equal(images.image(service, stored.run, other), undefined);
+  const check = (path: string) => assert.equal(path, member.cwd);
+  assert.equal(images.image(service, stored.run, member, check), undefined);
+  assert.equal(images.image(service, stored.run, other, check), undefined);
   assert.equal(starts, 1);
   release(ready);
   await build;
-  assert.deepEqual(images.image(service, stored.run, other), ready);
+  assert.deepEqual(images.image(service, stored.run, other, check), ready);
   assert.equal(starts, 1);
 });
 
@@ -439,4 +440,33 @@ test("configured host check and setup commands reach the Sprite as program names
   assert.match(plan.prompt, /Configured checks: node --test scripts\/\*\.test\.mjs\. Setup: npm ci\./);
   const prepared = memberSpec(plan, account, connectors);
   assert.doesNotMatch(JSON.stringify(prepared), /\/fixture\/runtime/);
+});
+
+test("Sprite setup overrides only its project, stays out of host setup and member context, and has guest input checks", () => {
+  const raw = {
+    tokenPath: "/fixture/token", connectors,
+    pricing: { cpuPerHour: 1, ramPerGibHour: 1, hotStoragePerGibHour: 1, coldStoragePerGibHour: 1 },
+    members: { projects: [projectId], setupInputs: ["deps/lock"], setup: {
+      [projectId]: { command: "sh", args: ["-ec", "npm ci --ignore-scripts && npm rebuild node-pty --nodedir=/usr/local"] },
+      other: { command: "make" },
+    } },
+  };
+  const sprites = spritesConfigSchema.parse(raw);
+  assert.deepEqual(sprites.members?.setup?.other.args, []);
+  for (const path of ["/fixture/lock", "../lock", ".git/config", "deps/*"])
+    assert.ok(!spritesConfigSchema.safeParse({ ...raw, members: { ...raw.members, setupInputs: [path] } }).success);
+  const fallback = { command: "make", args: ["host"] };
+  const configuredProject = { setup: fallback };
+  const plan = () => spritePlan({ ...config, sprites }, run, { cwd, prompt: "Work" }, team, context, { configuredProject });
+  const selected = plan();
+  assert.ok(selected);
+  assert.deepEqual(selected.setup, raw.members.setup[projectId]);
+  assert.deepEqual(configuredProject.setup, fallback);
+  assert.doesNotMatch(JSON.stringify(memberSpec(selected, account, connectors)), /ignore-scripts|node-pty/);
+  for (const arg of [token, "--config=/fixture/private"]) {
+    sprites.members!.setup![projectId] = { command: "make", args: [arg] };
+    assert.throws(plan, /private credentials|host path/);
+  }
+  delete sprites.members!.setup![projectId];
+  assert.deepEqual(plan()?.setup, fallback);
 });

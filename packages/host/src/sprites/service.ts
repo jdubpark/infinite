@@ -47,9 +47,9 @@ export class SpritesService {
     this.gate = new SpriteBudget(config, this.ledger, this.api, Date.now, sealedSpendFloor(stateDir, key));
     this.golden = new GoldenSprites(this, fileURLToPath(new URL("../../../../", import.meta.url)), config.golden);
     this.plans = new MemberPlans(stateDir, key);
-    this.launchOptions = { ...options };
+    this.launchOptions = { ...options, assertRuntime: source => this.golden.assertCurrent(source) };
     this.operations = new SpriteLaunches(this, new SpriteLaunchStore(stateDir, key), this.launchOptions);
-    this.sweep = new SpriteSweep(config, this.ledger, this.api, this.ownerLabel, Date.now, name => this.operations.held(name),
+    this.sweep = new SpriteSweep(config, this.ledger, this.api, this.ownerLabel, Date.now, name => this.operations.held(name) || this.images.held(name),
       async (name, missing) => this.reconcileMember?.(name, missing));
     const { agyCloudCode, agyUserInfo } = config.connectors;
     if (config.agyTokenCommand && agyCloudCode && agyUserInfo) {

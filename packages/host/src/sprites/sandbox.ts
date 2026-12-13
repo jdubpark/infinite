@@ -110,9 +110,10 @@ export class Sandbox {
     await this.command(deadline, [process.execPath, "-e", terminate, String(uid), String(gid)], { user: this.user });
   }
 
-  async lockdown(deadline: number): Promise<void> {
+  async lockdown(deadline: number, mode: "normal" | "fork" = "normal"): Promise<void> {
     const { uid, gid } = this.user;
     this.expected = undefined;
+    let canRunAgent = mode === "normal";
     try {
       if (![uid, gid].every(id => Number.isInteger(id) && id > 0 && id <= 0x7fffffff)) throw failure();
       if (!this.identified) {
@@ -122,7 +123,7 @@ export class Sandbox {
         this.identified = true;
       }
       (this.options.process ?? process).setgroups!([]);
-      await this.kill(deadline);
+      if (canRunAgent) await this.kill(deadline);
       const group = await this.command(deadline, ["/usr/bin/getent", "group", "sprite"]);
       const sprite = Number(/^sprite:[^:]*:(\d+):[^\n]*$/.exec(group.trim())?.[1]);
       if (!sprite || sprite === gid) throw failure();
@@ -137,6 +138,10 @@ export class Sandbox {
       const rules = await this.rules(deadline);
       if (!isDeepStrictEqual(routes, rules.routes)) throw failure();
       requireFilter(rules.filter, expected);
+      if (mode === "fork") {
+        canRunAgent = true;
+        await this.kill(deadline);
+      }
       const addresses = Object.values((this.options.interfaces ?? networkInterfaces)()).flat();
       const local = addresses.find(item => item?.family === "IPv4" && !item.internal);
       if (!local) throw failure();
@@ -150,7 +155,7 @@ export class Sandbox {
         || this.now() >= deadline) throw failure();
       this.expected = { rules, socket: info };
     } catch {
-      if (this.identified) await this.kill(this.now() + 2000).catch(() => {});
+      if (this.identified && canRunAgent) await this.kill(this.now() + 2000).catch(() => {});
       throw failure();
     }
   }
@@ -174,8 +179,9 @@ export async function sandboxMain(args: string[], options: SandboxOptions = {}) 
     process.stdout.write("ok");
     return;
   }
-  if ((options.process ?? process).geteuid?.() !== 0 || args.length !== 2) throw failure();
-  await new Sandbox({ uid: Number(first), gid: Number(second) }, options).lockdown(performance.now() + 10_000);
+  const fork = args.length === 3 && third === "fork";
+  if ((options.process ?? process).geteuid?.() !== 0 || (args.length !== 2 && !fork)) throw failure();
+  await new Sandbox({ uid: Number(first), gid: Number(second) }, options).lockdown(performance.now() + 10_000, fork ? "fork" : "normal");
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === self) {

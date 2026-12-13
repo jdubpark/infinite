@@ -147,9 +147,13 @@ export function spritePlan(
   }
   const guestPrompt = guestText(prompt);
   const hostContext = { ...teamContext, cwd: SPRITE_WORK, scratchDirectory: SPRITE_SCRATCH };
+  const overrides = config.sprites?.members?.setup;
+  const override = overrides && Object.hasOwn(overrides, run.projectId) ? overrides[run.projectId] : undefined;
   const commandFields: string[] = [];
   const visible = [guestPrompt];
-  const guestContext = z.json().parse(JSON.parse(JSON.stringify(hostContext), (key, value) => {
+  const guest = z.object({ context: z.json(), setup: teamCommandSchema.optional() }).parse(JSON.parse(JSON.stringify({
+    context: hostContext, setup: override,
+  }), (key, value) => {
     if (key.includes("/")) visible.push(key);
     if (value && typeof value.command === "string") {
       commandFields.push(value.command);
@@ -161,14 +165,15 @@ export function spritePlan(
     visible.push(text);
     return text;
   }));
-  checkCredentials({ prompt: guestPrompt, context: guestContext });
+  const guestContext = guest.context;
+  checkCredentials({ prompt: guestPrompt, ...guest });
   if (referencesHostPath(config, visible.join("\n"))) return;
   for (const field of commandFields) assertGuestPaths(field);
   const { configuredProject } = z.object({
     configuredProject: z.object({ setup: teamCommandSchema.optional() }).optional(),
   }).parse(guestContext);
   return { provider, profile, context, headless, codeMode, hooks, team, projectId: run.projectId,
-    guestContext, setup: configuredProject?.setup, prompt: guestPrompt };
+    guestContext, setup: guest.setup ?? configuredProject?.setup, prompt: guestPrompt };
 }
 
 export type SpritePlan = NonNullable<ReturnType<typeof spritePlan>>;

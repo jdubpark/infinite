@@ -36,11 +36,15 @@ The session keeps `executionLocation: "cloud"`, so clients see no new value. Its
 
 Each member Sprite forks a [golden checkpoint](sprite-launch.md#prepare-a-golden). The host sends its installed runtime and the assigned project's Git history in separate streams. A built checkout or a release directory without Git metadata can supply the runtime. The Sprite verifies the runtime archive's SHA-256 digest and builds node-pty for its own Node installation. Root owns the compiled host, Zod and node-pty under `/opt/infinite`. The image also includes nftables and the provider CLIs. The agent owns its home, workspace and scratch directory and has no sudo.
 
-The first member starts a background build. The stepper leaves members queued with a reason while they wait. Members share the build when the project ID, base commit, setup command and arguments, runtime digest, toolchain and recipe version match.
+The first member starts a background build. The stepper leaves members queued with a reason while they wait. The image key covers the project ID, runtime digest, toolchain and recipe version. When setup runs, the key also covers the command, its arguments and a SHA-256 digest of the tracked setup inputs at the member's base commit.
 
-The host uses the run's command prefix to bundle the member's assigned base commit from its working copy. The agent checks out that commit in `SPRITE_WORK`. Projects can use any lockfile or none. The agent runs the configured `team.setup` command there. If the project omits setup, the agent installs no project dependencies. Projects that include `scripts/cloud-check/npm-shell.sh` use it for setup and member npm scripts. A failed setup stops the build before the checkpoint.
+The default inputs are the root files `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock`, `requirements.txt`, `poetry.lock`, `uv.lock`, `go.sum` and `Cargo.lock`. The host skips missing files. Set `sprites.members.setupInputs` to replace the list with repository-relative file paths. Include nested manifests and setup scripts whose changes require a rebuild. An empty list makes setup independent of file changes.
 
-The golden build runs the same lockdown and agent probes as the runner before checkpointing. It sets `auto_idle: false` and cold stops the source after checkpointing. Forks copy the source's current config. With automatic idle stops disabled, members keep running while the host is disconnected.
+The host checks the member's working copy against the run's workspace root and uses the run's command prefix to bundle the assigned commit. The agent checks out that commit in `SPRITE_WORK`. The agent runs the command for the project ID in [`sprites.members.setup`](sprites.md#sprites-on-the-host), or the project's `team.setup` if there is no override. The override applies only to image builds. Host workspaces keep their own setup rules. Without either command the agent installs no project dependencies. A failed setup stops the build before the checkpoint.
+
+When the next member's base descends from the checkpoint commit and the key matches, the host reuses the image. The fork receives the Git objects between the checkpoint commit and the assigned base. If the host cannot find the image commit in the base's history, it builds a fresh image. The agent installs the project's `scripts/cloud-check/npm-shell.sh` when present and refreshes or removes the copy after a change of base.
+
+Root restricts cron and at to root and masks the agent's systemd user manager. The build refuses scheduled jobs, user units and shell startup files after setup. Root repeats lockdown after the checkout check, audits the image again and makes the agent's home accessible only to root for checkpointing. The host sets `auto_idle: false` and cold stops the source. Forks inherit the source's current config.
 
 ## Launch
 
@@ -73,6 +77,8 @@ The runner trusts the guest kernel, platform services and the root-owned runtime
 - On the default image a warm stop and wake changed the boot ID and reset uptime. The API socket returned on a new inode as `root:root 0666`. The firewall table and IPv4 dial port survived that cycle. A cold stop preserves only files. The runner repeats lockdown at service startup in both cases. A change during a session can expose access until the next watchdog check. The guest has no Yama ptrace setting, so the runner removes surviving agent processes before probing.
 
 ### Lockdown and startup
+
+On a fresh fork the first guest command runs the root-owned lockdown program. Root checks the home and scheduled jobs again before returning the home to the agent. The launcher runs this sequence before seeding and before writing launch files, including on recovery. This order relies on the platform starting only trusted services before the first guest command.
 
 The runner verifies the configured UID and GID against the agent account before its first lockdown. On every service start and host relaunch it clears supplementary groups and kills processes under those IDs. Root then performs the following steps.
 

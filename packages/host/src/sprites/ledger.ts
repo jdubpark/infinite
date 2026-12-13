@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import { SealedDirectorySyncError, unsealWith, writeSealed } from "../vault.js";
 import { spriteUserSchema } from "./launch-spec.js";
-import type { SpriteOwner, SpriteRecord } from "./types.js";
+import type { GoldenIdentity, SpriteOwner, SpriteRecord } from "./types.js";
 
 const SCOPE = "sprites";
 const MAX_PAYLOAD_BYTES = 2 * 1024 * 1024;
@@ -28,6 +28,10 @@ const ownerSchema: z.ZodType<SpriteOwner> = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("golden"), key: z.string() }),
 ]);
 const time = z.iso.datetime({ offset: true });
+const digest = z.string().regex(/^[0-9a-f]{64}$/);
+const goldenIdentity = z.strictObject({
+  projectId: z.string().min(1), setupHash: digest, runtimeDigest: digest, recipeVersion: z.int().positive(),
+});
 const recordSchema: z.ZodType<SpriteRecord> = z.strictObject({
   name: z.string().regex(/^[a-z0-9][a-z0-9-]{0,62}$/),
   owner: ownerSchema,
@@ -37,7 +41,7 @@ const recordSchema: z.ZodType<SpriteRecord> = z.strictObject({
   retireAfter: time.optional(),
   deletedAt: time.optional(),
   golden: z.strictObject({
-    commit: z.string(), checkpoint: z.string(), user: spriteUserSchema, superseded: z.boolean().optional(),
+    commit: z.string(), checkpoint: z.string(), user: spriteUserSchema, identity: goldenIdentity.optional(), superseded: z.boolean().optional(),
   }).optional(),
   source: z.string().optional(),
 }).refine(record => (record.deletedAt !== undefined) === (record.state === "deleted") && (
@@ -84,16 +88,26 @@ export class SpriteLedger {
     this.commit(now, record.state === "creating" ? { ...record, state: "live", updatedAt: new Date(now).toISOString() } : undefined);
   }
 
-  activateGolden(name: string, golden: NonNullable<SpriteRecord["golden"]>): void {
+  activateGolden(name: string, golden: NonNullable<SpriteRecord["golden"]> & { identity: GoldenIdentity }): void {
     const record = this.entries.get(name);
     if (record?.owner.kind !== "golden" || (record.state !== "creating" && record.state !== "live"))
       throw new Error("The golden Sprite reservation is no longer pending");
     const now = this.now();
+    if (record.golden) return this.commit(now);
     const updatedAt = new Date(now).toISOString();
-    const others = [...this.entries.values()].filter(other =>
-      other.name !== name && other.state === "live" && other.golden && !other.golden.superseded);
-    this.commit(now, { ...record, updatedAt, state: "live", golden: { ...structuredClone(golden), superseded: false } },
-      ...others.map(other => ({ ...other, updatedAt, golden: { ...other.golden!, superseded: true } })));
+    const identity = goldenIdentity.parse(golden.identity);
+    const conflicts = (other: SpriteRecord) => {
+      if (other.state !== "live" || !other.golden || other.golden.superseded) return false;
+      const prior = other.golden.identity;
+      return !prior || prior.runtimeDigest !== identity.runtimeDigest || prior.recipeVersion !== identity.recipeVersion ||
+        (prior.projectId === identity.projectId && prior.setupHash === identity.setupHash);
+    };
+    const reservations = [...this.entries.values()];
+    const index = reservations.indexOf(record);
+    const superseded = reservations.slice(index + 1).some(conflicts);
+    const older = superseded ? [] : reservations.slice(0, index).filter(conflicts);
+    this.commit(now, { ...record, updatedAt, state: "live", golden: { ...structuredClone(golden), superseded } },
+      ...older.map(other => ({ ...other, updatedAt, golden: { ...other.golden!, superseded: true } })));
   }
 
   bindSource(name: string, source: string): void {

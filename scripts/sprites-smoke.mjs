@@ -70,6 +70,19 @@ async function writablePaths(api, name, before) {
   return text.replace(/\n$/, "").split("\n").sort().join("\n") === expected;
 }
 
+async function schedulers(api, name) {
+  const tools = ["cron", "crond", "crontab", "at", "atd", "atq"];
+  const result = await rootOutput(api, name, ["/bin/sh", "-eu", "-c", `
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    for tool do
+      if command -v "$tool" >/dev/null; then printf 1; else printf 0; fi
+    done
+  `, "schedulers", ...tools]);
+  if (!/^[01]+$/.test(result) || result.length !== tools.length) return false;
+  console.log("INFO " + tools.map((tool, i) => tool + "=" + (result[i] === "1" ? "present" : "absent")).join(" "));
+  return true;
+}
+
 async function protectedSocket(api, name) {
   const text = await rootOutput(api, name, ["stat", "-c", "%U:%G %a", "/.sprite/api.sock"]);
   return text.trim() === "root:sprite 660";
@@ -246,6 +259,7 @@ async function run(parent, args, config, settings) {
       let inspected = false;
       const result = await host.golden.ensure({ projectId: "smoke", commit }, () => Readable.from(bundle(commit)), stop.signal, async name => {
         await check("writable-before", () => writablePaths(host.api, name, true));
+        await check("schedulers", () => schedulers(host.api, name));
         inspected = true;
       });
       if (result.status !== "ready" || !inspected) throw new Error();

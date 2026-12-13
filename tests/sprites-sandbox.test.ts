@@ -171,6 +171,24 @@ test("lockdown replaces both address families atomically, clears groups and prob
   ]);
 });
 
+test("the first fork command installs and verifies lockdown before starting even a trusted agent helper", async () => {
+  const { calls, options } = guest();
+  const argv = [String(account.uid), String(account.gid), "fork"];
+  await sandboxMain(argv, options);
+  const firstAgent = calls.findIndex(call => call.user !== undefined);
+  assert.ok(firstAgent > 0);
+  assert.ok(calls.slice(0, firstAgent).some(call => call.argv[0].endsWith("chmod")));
+  assert.ok(calls.slice(0, firstAgent).some(call => call.input));
+  assert.deepEqual(calls[firstAgent - 1].argv, [nft, "-j", "list", "ruleset"]);
+  assert.equal(calls[firstAgent].argv[1], "-e");
+  for (const fault of [{ failStat: true }, { failApply: true }, { install: [] }]) {
+    const failed = guest();
+    Object.assign(failed.state, fault);
+    await assert.rejects(sandboxMain(argv, failed.options), failure);
+    assert.ok(failed.calls.every(call => !call.user));
+  }
+});
+
 test("a missing or incorrect installed filter cannot become the watchdog baseline", async () => {
   const encoded = JSON.stringify(installed);
   for (const invalid of [

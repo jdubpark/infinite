@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 
@@ -63,9 +63,16 @@ with gzip.GzipFile(filename="", fileobj=sys.stdout.buffer, mode="wb", mtime=0, c
         put("native/package-lock.json", json.dumps({"lockfileVersion": 3, "packages": packages}).encode())
 `;
 
-export async function goldenRuntime(root: string) {
-  const { stdout } = await execute("/usr/bin/python3", ["-I", "-S", "-c", pack], {
-    cwd: root, env: {}, encoding: "buffer", maxBuffer: 64 * 1024 * 1024, timeout: 60_000,
-  });
-  return { archive: stdout, digest: createHash("sha256").update(stdout).digest("hex") };
+const python = "/usr/bin/python3";
+const args = ["-I", "-S", "-c", pack];
+const options = { env: {}, encoding: "buffer", maxBuffer: 64 * 1024 * 1024, timeout: 60_000 } as const;
+
+export function goldenRuntime(root: string) {
+  const archive = execFileSync(python, args, { ...options, cwd: root, stdio: "pipe" });
+  return { archive, digest: createHash("sha256").update(archive).digest("hex") };
+}
+
+export async function runtimeDigest(root: string) {
+  const { stdout } = await execute(python, args, { ...options, cwd: root });
+  return createHash("sha256").update(stdout).digest("hex");
 }

@@ -68,6 +68,28 @@ test("the Sprite rejects a mismatched digest before unpacking or checkpointing t
   assert.deepEqual(reopen().ledger.records().map(record => record.state), ["retiring"]);
 });
 
+test("a runtime update before first use or after preparation blocks a build or cached fork until restart", async t => {
+  const { host, installation, golden, config, calls, dir, key } = await fixture(t);
+  const file = join(installation, "packages/host/dist/sprites/runner.js");
+  const change = () => writeFileSync(file, readFileSync(file, "utf8") + "\n");
+  await host.gate.refresh();
+  change();
+  await assert.rejects(golden.ensure(image, () => assert.fail()), /restart the host/);
+  assert.equal(host.ledger.records().length, 0);
+  const restarted = new GoldenSprites(host, installation, config.golden);
+  const built = await restarted.ensure(image, () => Readable.from(["bundle"]));
+  assert.equal(built.status, "ready");
+  change();
+  const launches = new SpriteLaunches(host, new SpriteLaunchStore(dir, key), {
+    assertRuntime: source => restarted.assertCurrent(source),
+  });
+  const result = await launches.launch(request(built.name));
+  assert.equal(result.status, "failed");
+  assert.match(result.reason, /restart the host/);
+  assert.ok(!calls.some(call => call.url.endsWith("/fork")));
+  await assert.rejects(new GoldenSprites(host, installation, config.golden).assertCurrent(built.name), /runtime compatibility/);
+});
+
 test("members bundle their assigned project base through the prefix with no lockfile and rerun only configured setup", async t => {
   const { run, member, base } = setup(t);
   const { host, golden, config, dir, commands, state } = await fixture(t);
@@ -100,7 +122,7 @@ test("members bundle their assigned project base through the prefix with no lock
   };
   async function ready(command?: TeamCommand) {
     for (let attempt = 0; attempt < 1000; attempt++) {
-      const result = images.image(service, run, member, prefix, command);
+      const result = images.image(service, run, member, cwd => assert.equal(cwd, member.cwd), prefix, command);
       if (result) {
         assert.equal(result.status, "ready");
         assert.equal(result.commit, base);
@@ -148,7 +170,7 @@ test("the Infinite checkout installs its npm shell and uses it for configured se
     return execFileSync(file, [...args.slice(0, -1), target], { cwd: checkout, encoding: "utf8" });
   };
   await host.gate.refresh();
-  const result = await golden.ensure({ projectId: "infinite", commit: head, setup: { command: "npm", args: ["ci"] } },
+  const result = await golden.ensure({ projectId: "infinite", commit: head, setup: { command: "npm", args: ["ci"] }, setupDigest: "a".repeat(64) },
     () => Readable.from([execFileSync("git", ["bundle", "create", "-", "HEAD"], { cwd: checkout })]));
   assert.equal(result.status, "ready");
   assert.deepEqual(readFileSync(target), readFileSync(join(checkout, script)));
@@ -173,7 +195,7 @@ test("a setup command with a private path or credential never reserves a Sprite"
   await host.gate.refresh();
   const before = calls.length;
   for (const arg of ["--config=/fixture/private", token]) {
-    const input = { ...image, setup: { command: "make", args: [arg] } };
+    const input = { ...image, setup: { command: "make", args: [arg] }, setupDigest: "a".repeat(64) };
     await assert.rejects(golden.ensure(input, () => assert.fail("unexpected bundle")), /host path|private credentials/);
   }
   assert.equal(calls.length, before);
@@ -184,7 +206,7 @@ test("project setup failure reports only the step and exit status and retires th
   const { host, golden, state, calls, reopen } = await fixture(t);
   await host.gate.refresh();
   state.execExit = command => command.argv[0] === "make" ? 18 : 0;
-  const input = { ...image, setup: { command: "make", args: ["prepare"] } };
+  const input = { ...image, setup: { command: "make", args: ["prepare"] }, setupDigest: "a".repeat(64) };
   await assert.rejects(golden.ensure(input, () => Readable.from(["bundle"])), error => {
     assert.ok(error instanceof Error);
     assert.equal(error.message, "Sprite golden project setup failed with exit status 18");

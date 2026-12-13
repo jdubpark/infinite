@@ -9,6 +9,13 @@ export type SpriteOwner =
 
 export type SpriteLedgerState = "creating" | "live" | "retiring" | "deleted";
 
+export interface GoldenIdentity {
+  projectId: string;
+  setupHash: string;
+  runtimeDigest: string;
+  recipeVersion: number;
+}
+
 export interface SpriteRecord {
   name: string;
   owner: SpriteOwner;
@@ -17,7 +24,7 @@ export interface SpriteRecord {
   updatedAt: string;
   retireAfter?: string;
   deletedAt?: string;
-  golden?: { commit: string; checkpoint: string; user: SpriteUser; superseded?: boolean };
+  golden?: { commit: string; checkpoint: string; user: SpriteUser; identity?: GoldenIdentity; superseded?: boolean };
   source?: string;
 }
 

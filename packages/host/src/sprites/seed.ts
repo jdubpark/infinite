@@ -5,13 +5,14 @@ import { SPRITE_WORK } from "./launch-spec.js";
 import { SpriteExecError, type SpriteOwner, type SpritesApi } from "./types.js";
 
 export const commitId = z.string().regex(/^[0-9a-f]{40}$/);
+export const collectRef = "refs/infinite/collect";
 export const seedSchema = z.strictObject({
   baseCommit: commitId,
-  changes: z.strictObject({
+  changes: z.union([z.strictObject({
     snapshot: z.string().min(1),
     deleted: z.array(z.string().refine(path =>
       !path.includes("\0") && path.split("/").every(part => part && part !== "." && part !== ".." && part !== ".git"))),
-  }).optional(),
+  }), z.strictObject({ ref: z.literal(collectRef), snapshot: commitId })]).optional(),
 });
 export type SpriteSeed = z.infer<typeof seedSchema>;
 export type OpenSeed = (input: {
@@ -21,13 +22,26 @@ export type OpenSeed = (input: {
   snapshot?: string;
 }) => Readable | Promise<Readable>;
 
-const fetch = [
+const spool = [
   'bundle=$(mktemp)',
   'trap \'rm -f "$bundle"\' EXIT',
   'cat > "$bundle"',
+];
+const fetch = [
+  ...spool,
   'git fetch --no-tags -- "$bundle" "$1"',
   'test "$(git rev-parse FETCH_HEAD)" = "$1"',
   'git checkout --force --detach "$1"',
+].join("\n");
+
+const restoreCollect = [
+  ...spool,
+  'test "$(git rev-parse HEAD)" = "$1"',
+  'git fetch --no-tags -- "$bundle" "$3"',
+  'test "$(git show -s --format=%P FETCH_HEAD)" = "$1"',
+  'test "$(git rev-parse FETCH_HEAD^{tree})" = "$2"',
+  'git read-tree --reset -u "$2"',
+  'git read-tree --reset "$1"',
 ].join("\n");
 
 type Guest = Pick<SpritesApi, "exec">;
@@ -94,7 +108,16 @@ export async function seedRepository(
   }
   if (changes) {
     if (!open) throw new Error("Sprite repository source unavailable");
-    const { snapshot, deleted } = changes;
+    const { snapshot } = changes;
+    if ("ref" in changes) {
+      const bundle = await open({ owner, goldenCommit, baseCommit, snapshot });
+      const status = await execute(api, name, [
+        "/bin/sh", "-eu", "-c", restoreCollect, "seed", baseCommit, snapshot, collectRef,
+      ], bundle);
+      if (status !== 0) throw new SpriteExecError("repository collect", status);
+      return;
+    }
+    const { deleted } = changes;
     const input = Readable.from((async function* () {
       yield JSON.stringify(deleted) + "\n";
       yield* await open({ owner, goldenCommit, baseCommit, snapshot });

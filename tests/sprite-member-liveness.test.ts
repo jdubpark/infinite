@@ -4,13 +4,16 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { initialAttention } from "@infinite/attention";
+import { Manager } from "../packages/host/src/manager.js";
 import { spriteCensus } from "../packages/host/src/process-census.js";
 import { SPRITE_WORK } from "../packages/host/src/sprites/launch-spec.js";
 import { assertHostRuntime, liveSessions } from "../packages/host/src/sprites/member-liveness.js";
 import { SPRITE_SCRATCH } from "../packages/host/src/sprites/member-types.js";
+import type { SpritesService } from "../packages/host/src/sprites/service.js";
 import { confirmDeadTeamRuntime } from "../packages/host/src/team-retirement.js";
 import type { WorkerState } from "../packages/host/src/types.js";
 import { unseal, writeSealed } from "../packages/host/src/vault.js";
+import { config, launcherFixture, projectId } from "./fixtures/sprite-launcher.js";
 import { fixture } from "./sprite-launch-fake.js";
 
 async function member(t: TestContext) {
@@ -26,6 +29,43 @@ async function member(t: TestContext) {
   };
   return { dir, key, host, team, name, runtime, state };
 }
+
+test("A recovered Sprite holds one slot before its session exists and can claim that slot on attach", async t => {
+  const { f, state, member, launch } = await launcherFixture(t);
+  state.failCreate = true;
+  await assert.rejects(launch(), /API restart/);
+  const sprites = f.reopen() as SpritesService;
+  const owner = { kind: "team-member", runId: member.runId, memberId: member.memberId } as const;
+  const manager = new Manager({ ...config, stateDir: f.dir, runDir: f.dir, maxSessions: 1 }, f.key, undefined, { sprites });
+  await assert.rejects(manager.withSpriteSlot("other", async () => assert.fail("extra fork"),
+    { ...owner, runId: randomUUID() }), /configured session limit/);
+  await manager.withSpriteSlot(member.sessionId, async () => {
+    await assert.rejects(manager.withSpriteSlot("other", async () => assert.fail("extra fork")), /configured session limit/);
+    manager.config.maxSessions = 2;
+    assert.equal(await manager.withSpriteSlot("other", async () => "started"), "started");
+  }, owner);
+});
+
+test("Host session admission counts unavailable Sprites from local state without calling the API", async t => {
+  const { dir, key, host, team, name, runtime, state } = await member(t);
+  host.ledger.markLive(name);
+  const manager = new Manager({ ...config, agents: {}, stateDir: dir, runDir: dir, maxSessions: 1 }, key, undefined,
+    { sprites: host as SpritesService });
+  const id = randomUUID();
+  const session = { id, runtime, team, projectId, cwd: dir, title: "Review", provider: "claude", createdAt: new Date().toISOString(),
+    status: "running", contextVersion: 1, context: "", initialPrompt: "" };
+  writeSealed(join(dir, "sessions", id, "status.sealed"), key, id + ":status", state);
+  let probes = 0;
+  host.api.getSprite = async () => { probes++; throw new Error("offline"); };
+  const create = () => manager.create({ requestId: randomUUID(), projectId, provider: "claude", title: "Session", prompt: "" });
+  await assert.rejects(create(), /configured session limit/);
+  writeSealed(join(dir, "sessions", id, "meta.sealed"), key, id + ":meta", { session, fingerprint: randomUUID() });
+  await assert.rejects(create(), /configured session limit/);
+  assert.equal(probes, 0);
+  host.ledger.markDeleted(name);
+  assert.equal(await manager.withSpriteSlot("new", async () => "admitted"), "admitted");
+  assert.equal(probes, 0);
+});
 
 test("Only a missing Sprite with a matching settled reservation releases its session slot", async t => {
   const { host, team, name, runtime, state } = await member(t);

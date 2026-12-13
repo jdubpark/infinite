@@ -15,32 +15,50 @@ const files = z.array(z.tuple([
     path.split("/").every(part => part && part !== ".." && part !== ".")),
   z.base64(),
 ])).max(maxFiles);
+const scratchCopy = z.strictObject({ entries: files, truncated: z.boolean() });
 
 const readScratch = `
 import base64, json, os, stat, sys
 root = sys.argv[1]
-remaining, count = map(int, sys.argv[2:])
+remaining, count, output = map(int, sys.argv[2:])
+output -= len(json.dumps({"entries": [], "truncated": False})) + 1
 def fail(error):
     raise error
 out = []
+truncated = False
 fd = os.open(root, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
-for parent, _, names, directory in os.fwalk(".", dir_fd=fd, onerror=fail, follow_symlinks=False):
-    for name in names:
+for parent, directories, names, directory in os.fwalk(".", dir_fd=fd, onerror=fail, follow_symlinks=False):
+    directories.sort()
+    for name in sorted(names):
         info = os.stat(name, dir_fd=directory, follow_symlinks=False)
         if not stat.S_ISREG(info.st_mode):
             continue
-        if len(out) >= count or info.st_size > remaining:
-            raise ValueError()
+        if len(out) >= count:
+            truncated = True
+            break
+        if info.st_size > remaining:
+            truncated = True
+            continue
         file = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
         with os.fdopen(file, "rb") as stream:
             if not stat.S_ISREG(os.fstat(file).st_mode):
                 raise ValueError()
             data = stream.read(remaining + 1)
+        if len(data) > remaining:
+            truncated = True
+            continue
+        entry = [os.path.relpath(os.path.join(parent, name)), base64.b64encode(data).decode()]
+        size = len(json.dumps(entry)) + 2
+        if size > output:
+            truncated = True
+            continue
         remaining -= len(data)
-        if remaining < 0:
-            raise ValueError()
-        out.append([os.path.relpath(os.path.join(parent, name)), base64.b64encode(data).decode()])
-print(json.dumps(out))
+        output -= size
+        out.append(entry)
+    else:
+        continue
+    break
+print(json.dumps({"entries": out, "truncated": truncated}))
 `;
 
 const writeScratch = `
@@ -72,11 +90,11 @@ export async function collectScratch(api: Pick<SpritesApi, "exec">, name: string
   const invalid = () => new TeamError(409, "sprite-scratch-invalid", "The host could not safely collect the Sprite scratch directory within its file and size limits.");
   const result = await api.exec(name, {
     user: "agent", cwd: SPRITE_WORK, timeoutMs: 30_000, maxOutputBytes: maxOutput, signal,
-    argv: ["/usr/bin/python3", "-I", "-c", readScratch, SPRITE_SCRATCH, String(maxBytes), String(maxFiles)],
+    argv: ["/usr/bin/python3", "-I", "-c", readScratch, SPRITE_SCRATCH, String(maxBytes), String(maxFiles), String(maxOutput)],
   });
   try {
     if (result.exitStatus || result.truncated || Buffer.byteLength(result.stdout) > maxOutput) throw invalid();
-    const entries = files.parse(JSON.parse(result.stdout));
+    const { entries, truncated } = scratchCopy.parse(JSON.parse(result.stdout));
     if (entries.reduce((sum, [, value]) => sum + Buffer.byteLength(value, "base64"), 0) > maxBytes) throw invalid();
     const root = await lstat(parent);
     const current = await lstat(target).catch(error => {
@@ -109,6 +127,7 @@ export async function collectScratch(api: Pick<SpritesApi, "exec">, name: string
         throw error;
       }
       moved = false;
+      return truncated;
     } finally {
       if (!moved) await rm(staging, { recursive: true, force: true });
     }

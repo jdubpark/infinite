@@ -35,6 +35,7 @@ export class SpritesService {
   readonly plans: MemberPlans;
   private readonly launchOptions: LaunchOptions;
   private readonly sweep: SpriteSweep;
+  reconcileMember?: (name: string, missing: boolean) => Promise<void>;
   private closed = false;
 
   constructor(readonly config: SpritesConfig, stateDir: string, key: Buffer, options?: LaunchOptions) {
@@ -47,7 +48,8 @@ export class SpritesService {
     this.plans = new MemberPlans(stateDir, key);
     this.launchOptions = { ...options };
     this.operations = new SpriteLaunches(this, new SpriteLaunchStore(stateDir, key), this.launchOptions);
-    this.sweep = new SpriteSweep(config, this.ledger, this.api, this.ownerLabel, Date.now, name => this.operations.held(name));
+    this.sweep = new SpriteSweep(config, this.ledger, this.api, this.ownerLabel, Date.now, name => this.operations.held(name),
+      async (name, missing) => this.reconcileMember?.(name, missing));
     const { agyCloudCode, agyUserInfo } = config.connectors;
     if (config.agyTokenCommand && agyCloudCode && agyUserInfo) {
       this.agy = new AgyTokenRefresher({ command: config.agyTokenCommand, api: this.api, connectorIds: [agyCloudCode, agyUserInfo] });
@@ -58,6 +60,10 @@ export class SpritesService {
   bindMembers(sources: Required<Pick<LaunchOptions, "onReserved" | "openSeed">>) {
     this.launchOptions.onReserved ??= sources.onReserved;
     this.launchOptions.openSeed ??= sources.openSeed;
+  }
+
+  async confirmMemberMissing(name: string) {
+    if (!this.closed && !this.operations.held(name)) await this.reconcileMember?.(name, true);
   }
 
   async workerBootstrap(sprite: SpriteSessionPlacement & { dir: string }, team?: TeamAssignment): Promise<SpriteBootstrap> {

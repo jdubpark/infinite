@@ -1,7 +1,8 @@
 import { request } from "node:http";
 import { Duplex } from "node:stream";
-import { HttpSpritesApi, SpritesHttpError } from "./api.js";
+import { HttpSpritesApi } from "./api.js";
 import { RUNNER } from "./launch-guest.js";
+import { SpriteLedger } from "./ledger.js";
 import { SpriteLinkClient, type SpriteLinkOptions, type SpriteLinkState } from "./link-client.js";
 import type { HookReply, HookRequest, OutRecord } from "./link-protocol.js";
 
@@ -69,18 +70,22 @@ async function forward(frame: HookRequest, signal: AbortSignal, hooks: WorkerHoo
   });
 }
 
-function attach(bootstrap: SpriteBootstrap, missing: () => Promise<void>): SpriteLinkOptions["open"] {
+type HostLedger = { stateDir: string; key: Buffer; memberId: string };
+
+function attach(bootstrap: SpriteBootstrap, ledger: HostLedger, runId: string, settled: () => Promise<void>): SpriteLinkOptions["open"] {
   const { name, dir, token } = bootstrap;
   const api = new HttpSpritesApi(bootstrap, token);
   return async signal => {
+    const record = SpriteLedger.lookup(ledger.stateDir, ledger.key, name);
+    if (record?.owner.kind !== "team-member" || record.owner.runId !== runId || record.owner.memberId !== ledger.memberId || record.state === "creating")
+      throw new Error("The Sprite assignment does not match the host ledger");
+    if (record.state === "retiring" || record.state === "deleted") {
+      await Promise.resolve();
+      if (!signal.aborted) await settled();
+      throw new Error("The host has retired the Sprite");
+    }
     const session = await api.openExec(name, {
       signal, tty: false, user: "root", cwd: "/", argv: ["/usr/local/bin/node", RUNNER, "attach", "--dir", dir],
-    }).catch(async error => {
-      if (error instanceof SpritesHttpError && error.status === 404) {
-        const sprite = await api.getSprite(name, AbortSignal.any([signal, AbortSignal.timeout(5000)]));
-        if (!sprite && !signal.aborted) await missing();
-      }
-      throw error;
     });
     session.stderr.resume();
     const stream = Duplex.from({ readable: session.stdout, writable: session.stdin });
@@ -99,10 +104,10 @@ export class SpritePty {
   private partial = Buffer.alloc(0);
   pid = 0;
 
-  constructor(bootstrap: SpriteBootstrap, hooks: WorkerHooks, private readonly events: WorkerEvents, open?: SpriteLinkOptions["open"]) {
+  constructor(bootstrap: SpriteBootstrap, hooks: WorkerHooks, private readonly events: WorkerEvents, source: SpriteLinkOptions["open"] | HostLedger) {
     this.client = new SpriteLinkClient({
       epoch: bootstrap.epoch, outFrom: bootstrap.outFrom ?? 0,
-      open: open ?? attach(bootstrap, async () => {
+      open: typeof source === "function" ? source : attach(bootstrap, source, hooks.teamRunId, async () => {
         this.close();
         await this.finish({ exitCode: 1, lost: true, tailComplete: false }, Date.now());
       }),

@@ -5,7 +5,7 @@ import { readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
-import { teamGitArgs, teamGitEnvironment, teamHead } from "../team-workspace.js";
+import { captureSpriteSeed, teamGitArgs, teamGitEnvironment, teamHead } from "../team-workspace.js";
 import type { TeamCommand, TeamMember, TeamRun } from "../team-types.js";
 import type { LauncherHost } from "../team-launcher.js";
 import type { GoldenResult } from "./golden.js";
@@ -14,7 +14,7 @@ import type { LaunchOptions } from "./launch-operation.js";
 import { launchId, type LaunchOwner } from "./launch-store.js";
 import { unseal, writeSealed } from "../vault.js";
 import type { SpritePlan } from "./member-spec.js";
-import { commitId } from "./seed.js";
+import { collectRef, commitId, type SpriteSeed } from "./seed.js";
 import type { SpritesService } from "./service.js";
 
 const hostRoot = fileURLToPath(new URL("../../../../", import.meta.url));
@@ -38,6 +38,22 @@ async function* bundle(cwd: string, commit: string, prefix?: TeamCommand) {
   yield* git(cwd, ["bundle", "create", "-", "HEAD"], prefix);
 }
 
+async function* snapshotBundle(cwd: string, head: string, tree: string, prefix?: TeamCommand) {
+  let source = "";
+  for await (const bytes of git(cwd, ["show", "-s", "--format=%P %T", collectRef], prefix)) source += bytes.toString("ascii");
+  if (source.trim() !== head + " " + tree) throw new Error("The Sprite snapshot source changed");
+  yield* git(cwd, ["bundle", "create", "--version=2", "-", commitId.parse(head) + ".." + collectRef], prefix);
+}
+
+export async function memberSeed(member: TeamMember, prefix?: TeamCommand): Promise<SpriteSeed> {
+  if (!member.sprite) throw new Error("No Sprite placement for the replacement");
+  const { head, tree, treeChanged } = await captureSpriteSeed(member.cwd, member.baseCommit, prefix);
+  member.sprite.seed = { head, tree };
+  const seed: SpriteSeed = { baseCommit: head };
+  if (treeChanged) seed.changes = { ref: collectRef, snapshot: tree };
+  return seed;
+}
+
 export function memberSources(host: Pick<LauncherHost, "records" | "save" | "assertRunPath" | "prefixFor">): Required<Pick<LaunchOptions, "onReserved" | "openSeed">> {
   function resolve(owner: LaunchOwner) {
     const stored = host.records.get(owner.runId);
@@ -56,9 +72,12 @@ export function memberSources(host: Pick<LauncherHost, "records" | "save" | "ass
       host.save(stored);
     },
     openSeed({ owner, baseCommit, snapshot }) {
-      const { stored, member } = resolve(owner);
-      if (snapshot || member.baseCommit !== baseCommit) throw new Error("Sprite seed mismatch");
-      return Readable.from(bundle(member.cwd, baseCommit, host.prefixFor(stored.run)));
+      const { stored, member, sprite } = resolve(owner);
+      if ((sprite.seed?.head ?? member.baseCommit) !== baseCommit || snapshot !== undefined && snapshot !== sprite.seed?.tree)
+        throw new Error("Sprite seed mismatch");
+      const prefix = host.prefixFor(stored.run);
+      return Readable.from(snapshot === undefined ? bundle(member.cwd, baseCommit, prefix) :
+        snapshotBundle(member.cwd, baseCommit, snapshot, prefix));
     },
   };
 }
@@ -75,8 +94,7 @@ async function prepare(sprites: SpritesService, member: TeamMember, prefix?: Tea
   const projectLock = await lockHash(member.cwd, member.baseCommit, prefix);
   if (await lockHash(hostRoot, commit) !== projectLock)
     throw new Error("The project lockfile does not match the Infinite golden build");
-  const source = () => commit === member.baseCommit ? bundle(member.cwd, commit, prefix) : bundle(hostRoot, commit);
-  return sprites.golden.ensure({ commit, lockHash: projectLock }, () => Readable.from(source()));
+  return sprites.golden.ensure({ commit, lockHash: projectLock }, () => Readable.from(bundle(hostRoot, commit)));
 }
 
 interface Build {

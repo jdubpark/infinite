@@ -9,6 +9,9 @@ export interface SpriteMemberPlacement {
   name?: string;
   cwd: typeof SPRITE_WORK;
   scratch: typeof SPRITE_SCRATCH;
+  seed?: Pick<SpriteCollectManifest, "head" | "tree">;
+  applied?: Pick<SpriteCollectManifest, "head" | "tree">;
+  scratchIssue?: "truncated" | "unavailable";
   collected?: Pick<SpriteCollectManifest, "head" | "tree">;
 }
 

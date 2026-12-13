@@ -60,6 +60,7 @@ import { Blackboard } from "./evidence/blackboard.js";
 import { ENTRY_KINDS } from "./evidence/entry-types.js";
 import { usagePlanSchema } from "./usage-api.js";
 import { registerInterruptedTaskMetricsRoute, registerRepairMetricsRoute } from "./repair-metrics-routes.js";
+import { registerTeamMemberRoutes } from "./team-member-routes.js";
 import { TeamService, TeamError } from "./teams.js";
 import { readDecisionQueue } from "./decision-queue-read.js";
 import { objectiveRoutes } from "./objective-routes.js";
@@ -70,7 +71,7 @@ import { parseGoalCreateBody } from "./objective-input.js";
 import { routingRoutes } from "./routing-routes.js";
 import { spawnTeamBundle } from "./team-workspace.js";
 import { signalGroup, watchLeader } from "./process-group.js";
-import { createTeamSchema, teamContinueSchema, teamMutationSchema, teamDeliveryReconcileSchema, teamVerificationReconcileSchema, teamProcessesEndedSchema, teamMemberRetireSchema, teamActionSchema, teamTaskRatingSchema, teamParallelismSchema } from "./team-types.js";
+import { createTeamSchema, teamContinueSchema, teamMutationSchema, teamDeliveryReconcileSchema, teamVerificationReconcileSchema, teamProcessesEndedSchema, teamActionSchema, teamTaskRatingSchema, teamParallelismSchema } from "./team-types.js";
 import { scorecardFromRows, type ProfileIdentityOf } from "./scorecard.js";
 import { profileIdentity } from "./run-events.js";
 import { CellQueryRefused, type CellQuery, type CostLookup } from "./outcome-cells.js";
@@ -1342,10 +1343,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   app.post("/api/teams/:id/reconcile-verification", requireRole(["owner"]), async (req, res) =>
     res.json(await teams.reconcileVerification(standaloneTeam(req.params.id), teamVerificationReconcileSchema.parse(req.body))));
   app.post("/api/teams/:id/processes-ended", requireRole(["owner"]), async (req, res) => res.json(await teams.processesEnded(id.parse(req.params.id), teamProcessesEndedSchema.parse(req.body))));
-  app.get("/api/teams/:id/members/:memberId/runtime", requireRole(["owner"]), async (req, res) =>
-    res.json(await teams.inspectMemberRuntime(standaloneTeam(req.params.id), id.parse(req.params.memberId))));
-  app.post("/api/teams/:id/members/:memberId/retire", requireRole(["owner"]), async (req, res) =>
-    res.json(await teams.retireMember(standaloneTeam(req.params.id), id.parse(req.params.memberId), teamMemberRetireSchema.parse(req.body))));
+  registerTeamMemberRoutes(app, requireRole(["owner"]), teams, standaloneTeam);
   app.post("/api/teams/:id/parallelism", requireRole(["owner"]), async (req, res) =>
     res.json(await teams.setParallelism(id.parse(req.params.id), teamParallelismSchema.parse(req.body))));
   app.post("/api/teams/:id/decisions/:decisionId/answer", requireRole(["owner", "controller"]), async (req, res) => {

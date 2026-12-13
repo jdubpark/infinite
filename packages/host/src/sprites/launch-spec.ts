@@ -4,6 +4,7 @@ import { PING_MS, startedSchema } from "./link-protocol.js";
 
 export const SPRITE_HOME = "/home/agent";
 export const SPRITE_WORK = SPRITE_HOME + "/work";
+export const SPRITE_TMP = SPRITE_HOME + "/tmp";
 export const SPRITE_SCRIPT_SHELL = SPRITE_HOME + "/.infinite/bin/sh";
 export const SPRITE_PATH = SPRITE_HOME + "/.infinite/bin:" + SPRITE_HOME + "/.local/bin:/usr/local/bin:/usr/bin:/bin";
 

@@ -233,12 +233,13 @@ export class TeamService {
     newMember: (r, role, cwd, base, tid, pi, prof) => service.newMember(r, role, cwd, base, tid, pi as BuiltPrompt | undefined, prof), recordIntegrated: (h, m, task, data) => service.consumer.applyTaskIntegration(h as Stored, m, task, data), onReleaseResult: (h, m) => service.consume(h as Stored, m), runtime: () => service.searchRuntime })))(this);
   private readonly stopBackoff = new StopRefusalBackoff(); private reconciledAt = 0; private activeSessionCount = 0;
   constructor(private readonly config: Config, private readonly key: Buffer, private readonly manager: Manager, private readonly startInProject: StartInProject, private readonly linear?: LinearService, private readonly titler?: Pick<Readings, "requestTitle">, private readonly options?: TeamServiceOptions) {
-    this.memberWork = new SpriteMemberWork(options?.sprites, run => this.prefixFor(run), config.teams?.retention?.memberMinutes, options?.now);
+    this.memberWork = new SpriteMemberWork(options?.sprites, run => this.prefixFor(run), config.teams?.retention?.memberMinutes, options?.now, this.retentionHost());
     this.directory = join(config.stateDir, "teams");
     this.limits = new ProviderLimits(join(config.stateDir, "provider-limits.sealed"), key);
     mkdirSync(this.directory, { recursive: true, mode: 0o700 });
     this.retention.findMemberTraces();
     this.restore.restore();
+    if (options?.sprites) options.sprites.reconcileMember = (name, missing) => this.memberWork.reconcile(name, missing);
   }
   useUsage(service: UsageService) { this.usage = service; }
   useMissionReservations(lookup: MissionReservationLookup) { this.missionReservations = lookup; }
@@ -407,6 +408,7 @@ export class TeamService {
   private retentionHost(): RetentionHost {
     const service = this;
     return {
+      block: (stored, error, member) => service.block(stored, error, member),
       get records() { return service.records; },
       get commands() { return service.commands; },
       get manager() { return service.manager; },
@@ -610,6 +612,7 @@ export class TeamService {
     };
   }
   inspectMemberRuntime(id: string, memberId: string) { return this.mutations.inspectMemberRuntime(id, memberId); }
+  retireSprite(id: string, memberId: string, input: unknown) { return this.retention.retireSprite(id, memberId, input); }
   retireMember(id: string, memberId: string, input: TeamMemberRetire) {
     const stored = this.records.get(id), member = stored?.run.members.find(item => item.memberId === memberId);
     return this.memberWork.withSource(stored, member, () => this.mutations.retireMember(id, memberId, input));

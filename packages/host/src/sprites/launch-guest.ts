@@ -1,6 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { retrySprite, SpritesHttpError } from "./api.js";
-import { SPRITE_WORK, type SpriteStarted } from "./launch-spec.js";
+import { SPRITE_TMP, SPRITE_WORK, type SpriteStarted } from "./launch-spec.js";
+import { SPRITE_SCRATCH } from "./member-types.js";
 import type { PendingLaunch } from "./launch-store.js";
 import { outRecordSchema } from "./link-protocol.js";
 import type { SpriteHost } from "./service.js";
@@ -47,13 +48,14 @@ export async function forkMember(host: SpriteHost, op: PendingLaunch): Promise<v
 
 export async function writeLaunch(api: SpritesApi, op: PendingLaunch): Promise<void> {
   const dir = runnerDirectory(op.owner.memberId);
+  const spec = op.spec.scratch === SPRITE_SCRATCH ? { ...op.spec, scratch: SPRITE_TMP } : op.spec;
   async function run(input: SpriteExecInput) {
     const result = await retrySprite(() => api.exec(op.name, input));
     if (result.exitStatus !== 0) throw new SpriteSetupError("Could not write Sprite launch files");
   }
   await run({ user: "root", argv: ["install", "-d", "-m", "0755", "-o", "root", "-g", "root", "/var/lib/infinite-runner"] });
   await run({ user: "root", argv: ["install", "-d", "-m", "0700", dir] });
-  await run({ user: "agent", cwd: SPRITE_WORK, argv: ["install", "-d", "-m", "0700", op.spec.scratch] });
+  await run({ user: "agent", cwd: SPRITE_WORK, argv: ["install", "-d", "-m", "0700", SPRITE_SCRATCH, spec.scratch] });
   await run({
     user: "agent", cwd: SPRITE_WORK,
     argv: ["/bin/sh", "-c", 'umask 077 && cat > "$1.tmp" && mv -f -- "$1.tmp" "$1"', "sh", ".git/infinite-team-context.json"],
@@ -61,7 +63,7 @@ export async function writeLaunch(api: SpritesApi, op: PendingLaunch): Promise<v
   });
   await run({
     user: "root", argv: ["install", "-m", "0600", "/dev/stdin", dir + "/launch.json"],
-    stdin: JSON.stringify(op.spec) + "\n",
+    stdin: JSON.stringify(spec) + "\n",
   });
 }
 

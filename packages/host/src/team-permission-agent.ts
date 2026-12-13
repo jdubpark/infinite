@@ -10,7 +10,7 @@ import { agentAcceptOption, isCollapsedPermissionPrompt, permissionEvidenceHash 
 import { collectPermissionEvidence, permissionEvidenceDigest } from "./team-permission-evidence.js";
 import type { PermissionAgentServices, PermissionHandled, PermissionRequest } from "./permission-agent-types.js";
 import type { PermissionDeliverySource } from "./permission-delivery.js";
-import { memberTaskOf, teamPermissionRequest, teamPermissionTarget, teamPermissionTask } from "./team-permission-adapter.js";
+import { memberTaskOf, permissionScratch, teamPermissionRequest, teamPermissionTarget, teamPermissionTask } from "./team-permission-adapter.js";
 import { activeMember, activeTeamRun, assignment, livePermissionRecoveryStatuses, permissionPromptKey, type TeamKernel, timestamp } from "./team-kernel.js";
 import type { SpriteMemberWork } from "./sprites/member-work.js";
 import type { Stored } from "./teams.js";
@@ -288,8 +288,16 @@ export class TeamPermissionAgent {
       if (typeof prompt.tool?.input?.command === "string")
         prompt.tool.input.command = this.evidencePath(member, prompt.tool.input.command);
     }
+    const issue = member.sprite?.scratchIssue;
+    const scratch = permissionScratch(member);
     const evidence = collectPermissionEvidence({ prompt, cwd, changedPaths, requestedPaths,
-      approvedScratchRoots: member.scratchDirectory ? [member.scratchDirectory] : [] });
+      approvedScratchRoots: scratch ? [scratch] : [] });
+    if (issue) {
+      evidence.limitations.push(issue === "truncated"
+        ? "Sprite scratch evidence was truncated at the file or byte limit. Some scripts may be missing."
+        : "The host could not refresh Sprite scratch evidence. It excluded the previous copy.");
+      evidence.digest = permissionEvidenceDigest(evidence);
+    }
     return { changedPaths, evidence };
   }
   private async agentHandOff(stored: Stored, member: TeamMember, prompt: Prompt) {
@@ -325,7 +333,7 @@ export class TeamPermissionAgent {
       initialWorkspace,
       task: () => { const current = this.host.record(runId).run; return teamPermissionTask(current, memberTaskOf(current, member.taskId)); },
       collect: async paths => {
-        const normalized = this.normalizeRequestedPermissionPaths(paths.map(path => this.evidencePath(member, path)), sessionRoot, member.scratchDirectory);
+        const normalized = this.normalizeRequestedPermissionPaths(paths.map(path => this.evidencePath(member, path)), sessionRoot, permissionScratch(member));
         if (!normalized) {
           const limitations = ["The requested paths are malformed or outside the member's workspace; nothing was collected."];
           return { files: [], limitations, digest: permissionEvidenceDigest({ files: [], limitations }) };

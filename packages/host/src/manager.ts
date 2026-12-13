@@ -1080,7 +1080,8 @@ export class Manager {
       mkdirSync(dir, { recursive: true, mode: 0o700 });
       writeSealed(join(dir, "meta.sealed"), this.key, `${id}:meta`, { session, fingerprint });
       if (request.team) try { this.fuse?.started(id); } catch {}
-      const worker = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "./worker.ts" : "./worker.js", import.meta.url));
+      const builtWorker = import.meta.url.endsWith(".ts") && process.env.INFINITE_PRECOMPILED_HOST === "1" ? fileURLToPath(new URL("../dist/worker.js", import.meta.url)) : undefined;
+      const worker = builtWorker && existsSync(builtWorker) ? builtWorker : fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "./worker.ts" : "./worker.js", import.meta.url));
       const args = worker.endsWith(".ts") ? ["--import", "tsx", worker] : [worker];
       const child = spawn(process.execPath, args, {
         detached: true, stdio: ["pipe", "ignore", "ignore"], ...(remote ? { env: {} } : {}),
@@ -1112,11 +1113,10 @@ export class Manager {
       if (openCodeMemberEnv) child.once("close", removeOpenCodeMemberConfig.bind(null, openCodeMemberEnv));
       openCodeMemberEnv = undefined;
       child.unref();
-      for (let attempt = 0; attempt < 80; attempt++) {
+      for (let attempt = 0; attempt < 84; attempt++) {
         const state = await this.state(id);
-        if (state.status !== "unavailable" && (request.workspace || state.status !== "starting"))
-          return { ...session, ...state };
-        await new Promise((resolve) => setTimeout(resolve, 50));
+        if (state.status !== "unavailable" && (request.workspace || state.status !== "starting")) return { ...session, ...state };
+        await new Promise((resolve) => setTimeout(resolve, attempt < 2 ? 10 : attempt < 5 ? 25 : 50));
       }
       return { ...session, ...(await this.state(id)) };
     } finally {

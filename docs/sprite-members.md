@@ -1,6 +1,6 @@
 # Team members in Sprites
 
-This design runs background team members in Fly Sprites 2 virtual machines. The host stays the control plane: it keeps every journal, makes every permission decision, integrates every result, and holds every provider login. A Sprite runs the member runner, the provider and its tools. The runner and launch operation are implemented in isolation. Placement, worker attachment, collection and team integration below describe the target behavior.
+Infinite can launch a Claude Code or Antigravity team member in its own Fly Sprite. The host owns the journal, permission decisions and provider logins. The Sprite runs the provider and its tools. This page describes the launch and worker attachment that exist today. Collection and retirement have a separate implementation path.
 
 [Sprites](sprites.md) covers the host's Sprites API client, ledger, budget gate and sweep. [Sprite subscriptions](sprites-subscriptions.md) covers how a member reaches its model without a login in the Sprite.
 
@@ -16,35 +16,41 @@ Phase 2 moves Codex members. Codex keeps its conversation and ChatGPT login in a
 
 ## Placement
 
-A member's placement is `host` or `sprite`. It is decided once, when the member is created, from configuration alone:
+The team launcher chooses placement at the first launch. Omit `sprites.members` to keep every member on the host. Set `sprites.members.projects` to a list of project IDs. The optional `roles` list defaults to `project-manager`, `scout`, `implementer`, `integrator` and `reviewer`.
 
-- the host has Sprites configured;
-- the project allows Sprite placement;
-- the role and provider are in scope.
+The member's provider overrides the run's provider. Claude Code requires `connectors.claude`. Antigravity requires `connectors.agyCloudCode`, `connectors.agyUserInfo` and a ready host token refresher. Replays and Codex members stay on the host.
+
+Before reserving a Sprite the launcher saves the guest working directory and scratch directory on `member.sprite`. The reservation callback adds the name. Retries keep the original placement even when the configuration changes.
 
 The budget gate does not change placement. A gate hold keeps a Sprite member `queued` with the hold's reason, the way the spend fuse holds launches today. It never switches a member to a paid API key.
 
-The session keeps `executionLocation: "cloud"`, so clients see no new value. Its `runtime.transport` becomes `sprite`, and the session records the Sprite name and the Sprite-side working directory.
+The session keeps `executionLocation: "cloud"`, so clients see no new value. Its `runtime.transport` becomes `sprite`, and the runtime records the Sprite name and both guest directories. The session's `cwd` remains the host working copy where the host applies collected work.
 
 ## Golden image
 
 Each member Sprite forks a [golden checkpoint](sprite-launch.md#prepare-a-golden). The key covers the caller's build commit, repository lockfile hash, toolchain inputs and recipe version. The image includes nftables, Node, the provider CLIs and the repository with dependencies installed. Root owns the runner's copy of the host dist, Zod and node-pty under `/opt/infinite`. The agent owns its home, workspace and scratch directory and has no sudo.
 
+The first member starts a background build. The stepper leaves members queued with a reason while they wait. Members at the same project revision share the result. The golden service also shares builds with identical keys across revisions.
+
+The current recipe builds Infinite from the host build commit and verifies its `package-lock.json`. The host reads the member's lockfile at its assigned commit and requires the same hash. Projects with different lockfiles need a separate project dependency step before they can use this recipe. The host streams committed source through Git bundles.
+
 The golden build runs the same lockdown and agent probes as the runner before checkpointing. It sets `auto_idle: false` and cold stops the source after checkpointing. Forks copy the source's current config. With automatic idle stops disabled, members keep running while the host is disconnected.
 
 ## Launch
 
-The API process owns a [durable launch operation](sprite-launch.md#start-a-member). The planned team launcher uses it as follows.
+The API process owns a [durable launch operation](sprite-launch.md#start-a-member). The team launcher composes the prompt from shared project context and the member's instructions before it requests a launch.
 
 1. It calls `SpriteBudget.reserve`, which asks the gate and writes the `creating` ledger record in one synchronous step, so the reservation never counts against its own admission. The caller's replayable reservation callback has 30 seconds to store the name on the member record before the fork. While the operation runs, it adds the name to `SpritesService.launches.active`, so the sweep never settles a reservation that is still being created. Startup sets `launches.recovered` after it handles readable records and isolates unreadable ones. Until then, the sweep holds creating records. After recovery it still holds a creating reservation whose launch record is quarantined. The host requires `SpritesService.ownerLabel` on creates and forks. A fork can inherit that label from the golden when an override is denied. The sweep checks ownership before deletion. A retry after an API restart finds the reserved name and reuses the Sprite if it exists, so it never forks twice. `markLive` refuses a reservation the sweep already settled, and the operation then deletes the Sprite it created.
-2. It checks out the member's base commit. Only a missing commit needs a Git bundle over exec stdin. A replacement member can also receive a working tree overlay.
+2. It checks out the member's base commit. Only a missing commit needs a Git bundle over exec stdin. The seed protocol also supports overlays. This team launcher sends the base commit alone.
 3. It installs the team context for the agent and writes a private `launch.json` for the runner. The launcher supplies these fields.
    - The provider argv uses the Sprite's Node and dist paths. The builder omits sudo and host-only paths such as the repository graph.
    - The working directory and scratch directory belong to the agent.
    - The environment allowlist excludes the host's `HOME`, `PATH`, egress proxy, GitHub grant and GitHub proxy. Separate [gateway bindings](sprites-subscriptions.md) select the connector for each provider URL.
    - The launcher sets the terminal size, the agent account and a Sprite-local hook token.
 4. It registers `member-runner` with `restart: always`. Sprites starts services as `sprite`, so the service uses `/usr/bin/sudo -n /usr/local/bin/node /opt/infinite/packages/host/dist/sprites/runner.js serve --dir D`. The caller waits for the runner's `started` record before creating the host session. The manager's 4-second startup wait therefore never covers Sprite setup. The operation records a setup failure as a launch failure.
-5. The worker receives the Sprite name and a Sprites token attenuated to that one Sprite through its bootstrap. It never sees the organization token.
+5. The manager checks the ledger owner, runner directory and recorded start. It calls `POST /v1/tokens/attenuate` for seven days of `read` and `exec` on this Sprite alone. It passes that token, the name, the runner directory, API connection settings and the link epoch through worker stdin. The organization token stays in the API process.
+
+The launcher reserves a host session slot before starting a new provider. While a launch is pending the host seals the context, provider arguments and permission channel settings beside the operation. After an API restart it uses that snapshot to attach to the recorded start. It discards the snapshot after a hold, failure or successful session handoff.
 
 ## Runner
 
@@ -143,22 +149,23 @@ The wire path starts with `/hook/`. Both bodies are UTF-8 strings. An empty `typ
 
 On reconnect the host receives only the requests whose callers are still waiting. The host runs the handler once per pending `id` and caches its reply until acknowledgment. At welcome it aborts jobs and drops replies for IDs absent from `pending`. It numbers the remaining unacknowledged commands from `lastApplied + 1`. A buffered cancellation can stop dispatch before the handler starts.
 
-The planned Sprite integration gives `hook-relay` 5 seconds per request and 15 seconds in total.
+The current `hook-relay` request timeout is 1.5 seconds. The proposed limits of 5 seconds per request and 15 seconds in total remain follow-up work.
 
 ## Host side
 
-The following worker behavior is planned. A Sprite member's worker uses a `sprite` session runtime. It does not disguise a remote process as a local one.
+The worker attaches as root over a fresh exec WebSocket. It opens a link to the existing member runner. The worker starts no local provider.
 
-- **Process state:** `state.pid` stays unset and the remote process ID is stored separately. The process census, `confirmDeadTeamRuntime`, `inspectTeamRuntime` and the live checks ask the ledger and the Sprites API, not `ps`. Until the Sprite is confirmed gone they answer "unknown", and the member stays unavailable rather than exited.
-- **Output and exit:** the `out.jsonl` records drive the same recording, screen tracking and journal paths as local output. The runner already reports output-tail completeness and the transcript drain, so the host skips its own `ptyTails` and its host-side final drain.
-- The worker must verify that the hook belongs to this member's run before forwarding it to the worker's loopback hook server. It supplies its own hook token and returns the reply in an `hr` frame. The Sprite never sees the worker's hook token.
-- **Permission scope:** headless permission requests use the Sprite working directory and Sprite scratch directory as the session root and scratch roots. While a member runs, permission evidence that reads changed files fetches them from the Sprite.
-- **Cursors:** the worker stores `spriteOutSeq` in its sealed status only after the journal segment holding that output is flushed. Reconnects, and phase 3 resumes, start from durable coverage.
-- **Reconnect versus loss:** a lossless reconnect journals `{"spriteLink": {"from", "to", "lost": false}}`. Real loss, such as a lost exit or a truncated record, journals `lost: true` and marks the output tail incomplete. While the link is down, stall detection pauses its quiet-time clock.
+The worker records the remote PID as `spritePid` and leaves `pid` unset. A missing worker does not prove the member exited. The host requires a matching ledger record and a Sprite lookup that confirms absence. While the result is unknown, the member stays unavailable and retains its session slot. Local process inspection and retirement skip these sessions.
+
+The worker sends output through the local journal and terminal screen tracker. It saves `spriteEpoch` and only advances `spriteOutSeq` in sealed status after it flushes the corresponding output. It records `lost` and `tailComplete` on exit and skips the host PTY tail check and final drain. The runner currently skips the transcript drain.
+
+The worker checks the team run ID on reports and entries and the current provider run number on permission paths. It sends accepted requests to its loopback hook server with the worker's token and replies with an `hr` frame. The Sprite never receives the worker's hook token. Headless permission requests use the guest working directory and scratch directory. Reading changed files for permission evidence requires separate Sprite integration.
+
+On reconnect the worker journals `spriteLink` with the disconnect time, reconnect time and a loss flag. A lost exit marks the output tail incomplete. The worker pauses the quiet clock while disconnected and resumes from the last delivered output on the same link epoch.
 
 ## Results
 
-The host runs a collect step in the Sprite on every path that reads a member's work:
+The collection design calls for a collect step on each path that reads a member's work.
 
 - report and normal consume;
 - stop, cancel and block, before `snapshotMemberWork` saves `infinite-wip`;

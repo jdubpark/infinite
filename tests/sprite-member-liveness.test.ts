@@ -84,3 +84,10 @@ test("An unavailable Sprite member needs proof of loss before the host seals an 
   assert.equal(persisted.outputTailIncomplete, true);
   assert.deepEqual(persisted.runtime, runtime);
 });
+
+test("A checkpoint succeeds on the platform's info-then-complete stream", async t => {
+  const { host, name } = await member(t);
+  await host.api.createSprite({ name, labels: [host.ownerLabel] });
+  await host.api.checkpoint(name, "infinite-final");
+  assert.deepEqual((await host.api.listCheckpoints(name)).map(item => item.id), ["infinite-final"]);
+});

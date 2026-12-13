@@ -139,7 +139,8 @@ export async function fixture(t: TestContext, smoke?: true) {
       } else if (action === "checkpoint") {
         const { id } = body as { id: string };
         checkpoints.set(name, id);
-        reply({ type: "info", data: "  ID: " + id });
+        res.writeHead(200).end([{ data: "  ID: " + id, type: "info" }, { data: "checkpoint created", type: "complete" }]
+          .map(event => JSON.stringify(event) + "\n").join(""));
       } else if (action === "checkpoints" && method === "DELETE") {
         assert.equal(sub, checkpoints.get(name));
         checkpoints.delete(name);

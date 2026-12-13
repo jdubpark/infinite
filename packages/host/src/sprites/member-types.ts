@@ -9,10 +9,12 @@ export interface SpriteMemberPlacement {
   name?: string;
   cwd: typeof SPRITE_WORK;
   scratch: typeof SPRITE_SCRATCH;
+  collected?: Pick<SpriteCollectManifest, "head" | "tree">;
 }
 
 export interface SpriteCollectManifest {
   head: string;
+  tree: string;
   baseIsAncestor: boolean;
   treeChanged: boolean;
   untrackedNested: string[];

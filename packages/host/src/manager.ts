@@ -1,3 +1,5 @@
+import { assertHostRuntime, liveSessions } from "./sprites/member-liveness.js";
+import type { SpritesService } from "./sprites/service.js";
 import { ProjectContexts } from "./project-context.js";
 import { prepareAntigravityMissionMcp } from "./antigravity-launch.js";
 import { assertFreshAntigravityProfile, assertFreshNativeContext, launchModel, nativeResumeArgs } from "./context-continuation.js";
@@ -11,10 +13,10 @@ import { applyLifecycle, initialAttention, type Attention } from "@infinite/atte
 import { unseal, unsealWith, writeSealed } from "./vault.js";
 import { readIndexedEvents } from "./signal-index.js";
 import { canonicalOrResolved, collectLivePermissionSockets, ensureSocketDir, existingWorkerSocket, readRecordedSocketPath, removeWorkerSockets, trustedWorkerSocket, workerCall, workerCallAt, type SocketTarget } from "./ipc.js";
-import { SealedFileCache, collectUnreadableActiveStates, isWorkerStateLive, listedSavedState, listedSession, parseStoredSession, savedState, unavailableState, type ListedSession, type SavedStatus, type StoredSession } from "./session-listing.js";
+import { SealedFileCache, collectUnreadableActiveStates, listedSavedState, listedSession, parseStoredSession, savedState, unavailableState, type ListedSession, type SavedStatus, type StoredSession } from "./session-listing.js";
 import { assertRunnerDeployment } from "./deployment.js";
 import { DEFAULT_HOOKS } from "./config.js";
-import { codeModeEnabled, memberLaunchPrompt } from "./code-mode.js";
+import { codeModeEnabled } from "./code-mode.js";
 import { HostLoadGate, LaunchHeldError, readHostLoad, type HostLoadProbe } from "./host-load.js";
 import { validateNativeCodexArgs } from "./native-codex.js";
 import { validateNativeOpenCodeArgs } from "./native-opencode.js";
@@ -27,7 +29,7 @@ import type { FuseGate } from "./fuse/types.js";
 import { haltReason } from "./halt/rules.js";
 import { agentAcceptOption, isCollapsedPermissionPrompt, oneShotRejectOption, permissionEvidenceHash, oneShotPermissionOption } from "./team-permissions.js";
 import { lineupProfiles, nativeContinuationSchema, teamModelProfileSchema, type NativeContinuation, type TeamAssignment, type TeamModelProfile, type TeamPermissionDecision } from "./team-types.js";
-import { hasHostLaunchFields, headlessLaunch, matchesSessionRequestFingerprint, missionCoordinatorLaunch, parseMissionCoordinatorProvider, permissionCoordinatorLaunch, sessionAgentProfile, sessionRequestFingerprint, stripHostLaunchFields, teamModelLaunch, withoutSharedContext } from "./launch.js";
+import { composeLaunchPrompt, hasHostLaunchFields, headlessLaunch, matchesSessionRequestFingerprint, missionCoordinatorLaunch, parseMissionCoordinatorProvider, permissionCoordinatorLaunch, sessionAgentProfile, sessionRequestFingerprint, stripHostLaunchFields, teamModelLaunch, withoutSharedContext } from "./launch.js";
 import { withNativeContinuation } from "./native-continuation.js";
 import { SESSION_PERMISSION_ACTOR_LABEL, isRequesterNotice, sessionPermissionRequestId, type SessionPermissionAnswer } from "./permission-session-requests.js";
 import { deferredCallOpen, type HeadlessPermissionChannel } from "./permission-headless.js";
@@ -151,6 +153,7 @@ export class Manager {
   private readonly pendingCreates = new Set<string>();
   private createAdmission: Promise<unknown> = Promise.resolve();
   readonly hostLoad: HostLoadGate;
+  readonly sprites?: SpritesService;
   readonly socketDir: string; readonly socketTarget: Exclude<SocketTarget, string>;
   private readonly staticSocketTarget: Exclude<SocketTarget, string>;
   private readonly handoffProjects = new Map<string, string>();
@@ -158,7 +161,7 @@ export class Manager {
   private readonly listedMeta = new SealedFileCache<ListedSession>((id, raw) => listedSession(unsealWith(this.key, `${id}:meta`, raw, parseStoredSession(id)).session));
   private readonly savedStatus = new SealedFileCache<SavedStatus>((id, raw, mtimeMs) => { const state = unseal<WorkerState>(this.key, `${id}:status`, raw); return { state, savedAt: new Date(mtimeMs).toISOString(), ...(state.socketPath ? { socketPath: state.socketPath } : {}), ...(state.permissionSocketPath ? { permissionSocketPath: state.permissionSocketPath } : {}) }; });
   useFuse(fuse: FuseGate) { this.fuse = fuse; }
-  private headlessChannel?: Pick<HeadlessPermissionChannel, "admit">;
+  headlessChannel?: Pick<HeadlessPermissionChannel, "admit"> & Partial<Pick<HeadlessPermissionChannel, "primarySocketPath">>;
   useHeadlessChannel(channel: Pick<HeadlessPermissionChannel, "admit">) { this.headlessChannel = channel; }
   reserveHandoff(projectId: string) {
     const project = this.config.projects.find(project => project.id === projectId);
@@ -194,9 +197,9 @@ export class Manager {
     readonly config: Config,
     readonly key: Buffer,
     hostProbe: HostLoadProbe = readHostLoad,
-    options?: { socketDir?: string; projectContexts?: ProjectContexts },
+    options?: { socketDir?: string; projectContexts?: ProjectContexts; sprites?: SpritesService },
   ) {
-    this.contexts = options?.projectContexts;
+    this.contexts = options?.projectContexts; this.sprites = options?.sprites;
     assertRunnerDeployment(config);
     const configuredSocketDir = options?.socketDir ?? config.socketDir;
     this.socketDir = ensureSocketDir(configuredSocketDir ?? config.runDir, configuredSocketDir !== undefined ? "socketDir" : "runDir");
@@ -259,13 +262,23 @@ export class Manager {
     const operation = this.createAdmission.then(async () => {
       const pendingBeforeList = new Set(this.pendingCreates);
       const listed = await this.list(), unreadable = await this.unreadableActiveStates();
-      const active = new Set([...listed.filter(s => s.status === "running" || s.status === "starting").map(s => s.id.toLowerCase()), ...unreadable.filter(s => isWorkerStateLive(s.state)).map(s => s.id.toLowerCase()), ...pendingBeforeList, ...this.pendingCreates]);
-      if (active.size >= (permissionCoordinator && this.config.maxSessions > 0 ? this.config.maxSessions + 1 : this.config.maxSessions))
+      const live = await liveSessions(listed, this.sprites, false);
+      const uncertain = await liveSessions(unreadable.map(({ id, state }) => ({ id, ...state })), this.sprites);
+      const active = new Set([...live, ...uncertain].map(s => s.id.toLowerCase()).concat([...pendingBeforeList, ...this.pendingCreates]));
+      if (this.pendingCreates.has(key) || active.size >= (permissionCoordinator && this.config.maxSessions > 0 ? this.config.maxSessions + 1 : this.config.maxSessions))
         throw new Error("The configured session limit has been reached");
       this.pendingCreates.add(key);
     });
     this.createAdmission = operation.catch(() => {});
     return operation;
+  }
+  async withSpriteSlot<T>(id: string, launch: () => Promise<T>): Promise<T> {
+    await this.reserveCreateSlot(id);
+    try {
+      const hold = this.hostLoad.held();
+      if (hold) throw new LaunchHeldError(hold);
+      return await launch();
+    } finally { this.pendingCreates.delete(id.toLowerCase()); }
   }
   setArchived(id: string, archived: boolean): Promise<StoredSession["session"]> {
     return this.serializeSession(id, async () => {
@@ -364,9 +377,7 @@ export class Manager {
       throw new ContentError("Native continuation is only available for managed coordinator team sessions", 400);
     if (hasHostLaunchFields(request))
       throw new ContentError("Host-owned launch fields cannot be supplied when creating a session", 400);
-    return this.serializeSession(request.requestId, () =>
-      this.createOnce(stripHostLaunchFields(request), false, startedBy === "owner" ? "owner-started" : undefined),
-    );
+    return this.serializeSession(request.requestId, () => this.createOnce(stripHostLaunchFields(request), false, startedBy === "owner" ? "owner-started" : undefined));
   }
   createTeamSession(request: CreateSession, team: TeamAssignment, cwd: string, modelProfile?: TeamModelProfile, workspaceRoot?: string, workspaceTrusted = false,
     header: TeamLaunchScope & { purpose?: SessionPurpose; executionIdentity?: ExecutionIdentity; configId?: string } = {}, github?: GithubGrantScope): Promise<Session & WorkerState> {
@@ -404,6 +415,7 @@ export class Manager {
     const same = (left: TeamAssignment | undefined) => Boolean(left && left.runId === team.runId && left.memberId === team.memberId &&
       left.revision === team.revision && left.role === team.role && left.taskId === team.taskId);
     if (!same(stored.team)) throw new TeamError(403, "team-assignment-mismatch", "This session does not match the exact team assignment.");
+    await assertHostRuntime(stored, this.sprites);
     const state = await this.state(sessionId);
     if (state.control) throw new TeamError(409, "control-busy", "A person currently controls this session.");
     if (state.status !== "recording-error") throw new TeamError(409, "runtime-not-retirable", "Only a runtime in recording-error can be retired.");
@@ -444,6 +456,7 @@ export class Manager {
     const matches = stored.team && stored.team.runId === team.runId && stored.team.memberId === team.memberId &&
       stored.team.revision === team.revision && stored.team.role === team.role && stored.team.taskId === team.taskId;
     if (!matches) throw new TeamError(403, "team-assignment-mismatch", "This session does not match the exact team assignment.");
+    await assertHostRuntime(stored, this.sprites);
     if (!/^[a-f0-9]{64}$/.test(identity) || !requestId) throw new TeamError(409, "retirement-conflict", "A valid retirement request and inspected identity are required.");
     const file = join(this.config.stateDir, "sessions", sessionId, "retirement.sealed"), scope = `${sessionId}:retirement`;
     let record: StoredTeamRetirement;
@@ -495,11 +508,12 @@ export class Manager {
   }
   async confirmDeadTeamSession(sessionId: string, team: TeamAssignment, state?: WorkerState): Promise<WorkerState | undefined> {
     if (!this.config?.stateDir || !this.key) return undefined;
-    let stored: TeamAssignment | undefined;
-    try { stored = this.meta(sessionId).session.team; } catch { return undefined; }
+    let session: Session;
+    try { session = this.meta(sessionId).session; } catch { return undefined; }
+    const stored = session.team;
     if (!stored || stored.runId !== team.runId || stored.memberId !== team.memberId || stored.revision !== team.revision) return undefined;
     const current = state ?? await this.state(sessionId);
-    return confirmDeadTeamRuntime({ stateDir: this.config.stateDir, key: this.key, socketTarget: this.socketTarget, sessionId, state: current });
+    return confirmDeadTeamRuntime({ stateDir: this.config.stateDir, key: this.key, socketTarget: this.socketTarget, sessionId, session, sprites: this.sprites, state: current });
   }
   async stopTeamSession(sessionId: string, requestId: string, team: TeamAssignment): Promise<WorkerState> {
     const stored = this.meta(sessionId).session.team;
@@ -950,6 +964,7 @@ export class Manager {
       if (request.provider === "codex") validateNativeCodexArgs(request.nativeArgs ?? [], request.nativeArgs === undefined ? request.prompt : "", Boolean(request.workspace));
       else nativeOpenCode = validateNativeOpenCodeArgs(request.nativeArgs ?? [], request.nativeArgs === undefined ? request.prompt : "");
     }
+    const sprite = scope?.sprite, plan = scope?.spritePlan;
     const id = request.requestId;
     const fingerprint = sessionRequestFingerprint(request, id);
     const dir = join(this.config.stateDir, "sessions", id);
@@ -963,19 +978,17 @@ export class Manager {
     const existingId = this.sessionDirEntry(id);
     if (existingId !== undefined && existsSync(join(this.config.stateDir, "sessions", existingId, "meta.sealed"))) {
       const stored = this.meta(existingId);
-      if (!matchesSessionRequestFingerprint(stored.fingerprint, request, existingId, executionIdentity) || sessionExecutionIdentity(stored.session) !== executionIdentity)
+      const savedSprite = stored.session.runtime?.transport === "sprite" ? stored.session.runtime.sprite.name : undefined;
+      if (savedSprite !== sprite?.name || !matchesSessionRequestFingerprint(stored.fingerprint, request, existingId, executionIdentity) || sessionExecutionIdentity(stored.session) !== executionIdentity)
         throw new Error("Request ID already belongs to a different session");
       return { ...stored.session, ...(await this.state(existingId)) };
     }
-    const project = this.config.projects.find(
-      (p) => p.id === request.projectId,
-    );
+    const project = this.config.projects.find(p => p.id === request.projectId);
     if (!project) throw new Error("Unknown project");
-    if (request.provider === "demo" && !this.config.enableDemo)
-      throw new Error("Demo is disabled");
-    const assertHostLoad = () => { const hold = request.team ? this.hostLoad.held() : undefined; if (hold) throw new LaunchHeldError(hold); };
+    if (request.provider === "demo" && !this.config.enableDemo) throw new Error("Demo is disabled");
+    const assertHostLoad = () => { const hold = request.team && !sprite ? this.hostLoad.held() : undefined; if (hold) throw new LaunchHeldError(hold); };
     assertHostLoad();
-    await this.reserveCreateSlot(id, request.team?.role === "permission-coordinator");
+    if (!sprite) await this.reserveCreateSlot(id, request.team?.role === "permission-coordinator");
     let openCodeMemberEnv: OpenCodeMemberBootstrap["openCodeMemberEnv"];
     try {
       assertHostLoad();
@@ -990,18 +1003,20 @@ export class Manager {
         if (!admission.ok) throw new TeamError(409, "fuse-open", fuseReason("open" in admission ? admission.open : "write-failed"));
       }
       if (!request.team && [...this.handoffProjects.values()].some(path => handoffPathsOverlap(path, realpathSync(project.path)))) throw new ContentError("This project is capturing an accepted team handoff");
-      const configuredProfile = sessionAgentProfile(this.config, request.provider, executionIdentity);
+      if (sprite && (!request.team || !plan || !this.sprites || plan.provider !== request.provider || executionIdentity !== "production"))
+        throw new Error("Missing Sprite team launch");
+      const configuredProfile = plan?.profile ?? sessionAgentProfile(this.config, request.provider, executionIdentity);
       if (!configuredProfile) throw new Error("Provider is not configured on this host");
       if (request.provider === "antigravity") assertFreshAntigravityProfile(configuredProfile);
       const openCodeLaunch = reviewerCommand("opencode", configuredProfile);
       const openCode = request.provider === "opencode" && (request.localUi || request.team || request.teamModelProfile) ? await readOpenCodeVersion(openCodeLaunch) : undefined;
       if (request.localUi && openCode?.major === 2) throw new ContentError("Local native OpenCode sessions need OpenCode 1; the installed OpenCode is version 2. Use terminal mode or a team member.");
       const cwd = request.teamCwd ?? projectCwd(project.path, request.cwd);
-      let profile = teamModelLaunch(configuredProfile, request.teamModelProfile, openCode?.major);
+      let profile = plan?.profile ?? teamModelLaunch(configuredProfile, request.teamModelProfile, openCode?.major);
       if (request.team?.role === "permission-coordinator") profile = permissionCoordinatorLaunch(request.provider, profile);
       if (request.team?.role === "mission-coordinator") profile = missionCoordinatorLaunch(parseMissionCoordinatorProvider(request.provider), profile, scope?.missionReadPaths, request.teamCwd);
       if (request.continuation) profile = withNativeContinuation(profile, request.continuation);
-      const context = withoutSharedContext(this.projectContexts.snapshot(request.projectId), executionIdentity);
+      const context = plan?.context ?? withoutSharedContext(this.projectContexts.snapshot(request.projectId), executionIdentity);
       const session: Session = {
         id,
         ...(request.team ? { team: request.team } : {}),
@@ -1028,7 +1043,8 @@ export class Manager {
         contextVersion: context.version,
         context: context.text,
         initialPrompt: request.prompt,
-        runtime: { id: randomUUID(), location: this.config.environment, transport: "pty", ...(request.localUi ? { nativeUi: request.provider as "codex" | "opencode" } : {}) },
+        runtime: sprite ? { id: randomUUID(), location: "cloud", transport: "sprite", sprite: { name: sprite.name, cwd: sprite.cwd, scratch: sprite.scratch } }
+          : { id: randomUUID(), location: this.config.environment, transport: "pty", ...(request.localUi ? { nativeUi: request.provider as "codex" | "opencode" } : {}) },
         ...(request.nativeArgs !== undefined ? { nativeArgs: request.nativeArgs } : {}),
         ...(request.workspace ? { workspace: { cwd: request.workspace.cwd, roots: request.workspace.roots } } : {}),
       };
@@ -1048,64 +1064,46 @@ export class Manager {
         session.handoff ??= { reason };
       }
       const launchProfile = request.nativeArgs === undefined || request.localUi ? profile : { ...profile, args: [...profile.args, ...request.nativeArgs] };
-      const headless = this.headlessChannel?.admit({ provider: request.provider, profile: launchProfile, session, hooks: request.nativeArgs === undefined && !request.localUi });
+      const headless = plan ? plan.headless : this.headlessChannel?.admit({ provider: request.provider, profile: launchProfile, session, hooks: request.nativeArgs === undefined && !request.localUi });
       if (headless) session.headless = headless.record;
       const coordinator = request.team?.role === "permission-coordinator" || request.team?.role === "mission-coordinator";
       const facts = { headless: headlessLaunch(request.provider, launchProfile, Boolean(request.team)).headless, served: session.headless?.channel === true, excluded: coordinator };
       const recorded = request.recordedCodeMode ?? (request.resumedFrom === undefined ? undefined : false);
-      session.codeMode = codeModeEnabled(this.config.codeMode?.claude, request.provider, facts, recorded, executionIdentity);
+      session.codeMode = plan?.codeMode ?? codeModeEnabled(this.config.codeMode?.claude, request.provider, facts, recorded, executionIdentity);
       if (request.recordedCodeMode && !session.codeMode)
         throw new ContentError("The host asked for Code Mode when this conversation started. Claude Code resumes a Code Mode conversation only with Code Mode on, and a headless resume on this host cannot ask for it. Start a new session instead of resuming it.", 409);
-      const prompt = request.nativeArgs !== undefined ? "" : [
-        context.text
-          ? `Shared project context (version ${context.version}, provided by the owner):\n${context.text}`
-          : "",
-        request.team ? memberLaunchPrompt(request.prompt, request.provider, session.codeMode === true) : request.prompt,
-      ]
-        .filter(Boolean)
-        .join("\n\n");
+      const prompt = request.nativeArgs !== undefined ? "" : plan?.prompt ?? composeLaunchPrompt(context, request.prompt, request.provider, Boolean(request.team), session.codeMode);
+      const remote = sprite ? await this.sprites!.workerBootstrap(sprite, request.team) : undefined;
       if (request.team?.role === "mission-coordinator" && request.provider === "antigravity") prepareAntigravityMissionMcp(session.cwd, scope?.missionReadPaths);
       if (openCode?.major === 2 && openCodeLaunch)
         openCodeMemberEnv = await prepareOpenCodeMemberIsolation(openCodeLaunch, cwd, dir);
       mkdirSync(dir, { recursive: true, mode: 0o700 });
       writeSealed(join(dir, "meta.sealed"), this.key, `${id}:meta`, { session, fingerprint });
       if (request.team) try { this.fuse?.started(id); } catch {}
-      const worker = fileURLToPath(
-        new URL(
-          import.meta.url.endsWith(".ts") ? "./worker.ts" : "./worker.js",
-          import.meta.url,
-        ),
-      );
-      const args = worker.endsWith(".ts")
-        ? ["--import", "tsx", worker]
-        : [worker];
+      const worker = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "./worker.ts" : "./worker.js", import.meta.url));
+      const args = worker.endsWith(".ts") ? ["--import", "tsx", worker] : [worker];
       const child = spawn(process.execPath, args, {
-        detached: true,
-        stdio: ["pipe", "ignore", "ignore"],
+        detached: true, stdio: ["pipe", "ignore", "ignore"], ...(remote ? { env: {} } : {}),
         cwd: fileURLToPath(new URL("../../../", import.meta.url)),
       });
       child.on("error", () => {});
       child.stdin.on("error", () => {});
-      const githubScope = sessionGithubScopeFor({ team: Boolean(request.team), origin: github, repository: projectGithubRepository(project), executionIdentity });
-      const githubGrant = sessionGithubGrant(this.config, githubScope, { sessionId: id, projectId: request.projectId }), codexTraceRoot = prepareMemberTrace(this.config, id, request.provider, request.team, launchProfile);
+      const githubScope = remote ? undefined : sessionGithubScopeFor({ team: Boolean(request.team), origin: github, repository: projectGithubRepository(project), executionIdentity });
+      const githubGrant = remote ? undefined : sessionGithubGrant(this.config, githubScope, { sessionId: id, projectId: request.projectId }), codexTraceRoot = remote ? undefined : prepareMemberTrace(this.config, id, request.provider, request.team, launchProfile);
       child.stdin.end(
         JSON.stringify({
-          session,
-          executionIdentity,
-          profile: launchProfile,
+          session, executionIdentity,
+          profile: launchProfile, sprite: remote,
           openCodeMemberEnv,
           stateDir: this.config.stateDir,
           runDir: this.config.runDir, ...(this.socketDir !== this.config.runDir ? { socketDir: this.socketDir } : {}),
           key: this.key.toString("base64"),
-          prompt,
-          codeMode: session.codeMode === true,
+          prompt, codeMode: session.codeMode === true,
           ...(request.workspace ? { executorTokenHash: createHash("sha256").update(request.workspace.token).digest("hex") } : {}),
-          ...(headless?.bootstrap ? { permissionChannel: headless.bootstrap } : {}),
+          ...(headless?.bootstrap ? { permissionChannel: { socket: this.headlessChannel?.primarySocketPath?.() ?? headless.bootstrap.socket } } : {}),
           ...(githubGrant ? { github: githubGrant } : {}), ...(codexTraceRoot ? { codexTraceRoot } : {}),
           attention: {
-            hooks: request.nativeArgs !== undefined
-              ? { claude: false, codex: false }
-              : this.config.attention?.hooks ?? DEFAULT_HOOKS,
+            hooks: plan?.hooks ?? (request.nativeArgs !== undefined ? { claude: false, codex: false } : this.config.attention?.hooks ?? DEFAULT_HOOKS),
             idleAfterMs: this.config.attention?.idleAfterMs ?? 20000,
             limitConfirmMs: this.config.attention?.limitConfirmMs ?? 30000,
           },
@@ -1122,7 +1120,7 @@ export class Manager {
       }
       return { ...session, ...(await this.state(id)) };
     } finally {
-      this.pendingCreates.delete(id.toLowerCase());
+      if (!sprite) this.pendingCreates.delete(id.toLowerCase());
       removeOpenCodeMemberConfig(openCodeMemberEnv);
     }
   }

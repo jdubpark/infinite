@@ -541,6 +541,8 @@ export interface Receipt {
   seq: number;
 }
 export interface TeamLaunchScope {
+  sprite?: SpriteSessionPlacement & { dir: string };
+  spritePlan?: import("./sprites/member-source.js").SpriteWorkerPlan;
   haltScope?: readonly string[];
   missionReadPaths?: readonly string[];
 }
@@ -550,6 +552,9 @@ export interface WorkerState {
   status: Status;
   pid?: number;
   workerPid?: number;
+  spritePid?: number;
+  spriteEpoch?: number;
+  spriteOutSeq?: number;
   socketPath?: string;
   permissionSocketPath?: string;
   exitCode?: number;
@@ -803,6 +808,7 @@ export type WorkerRequest =
   | ({ op: "resize"; cols: number; rows: number } & InputControl)
   | ({ op: "stop"; requestId: string } & InputControl);
 export interface Bootstrap {
+  sprite?: import("./sprites/member-pty.js").SpriteBootstrap;
   session: Session;
   executionIdentity: ExecutionIdentity;
   profile: AgentProfile;

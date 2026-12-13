@@ -113,6 +113,7 @@ export class SpriteExecError extends Error {
 }
 
 export interface SpritesApi {
+  workerToken(name: string): Promise<string>;
   exec(name: string, input: SpriteExecInput): Promise<SpriteExecResult>;
   openExec(name: string, input: SpriteCommand & { tty?: boolean; signal?: AbortSignal }): Promise<SpriteExecSession>;
   putService(name: string, service: string, definition: SpriteServiceDefinition): Promise<void>;

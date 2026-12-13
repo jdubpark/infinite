@@ -52,12 +52,11 @@ import { SESSION_PERMISSION_ACTOR_LABEL, isRequesterNotice, permissionChoices, r
 import type { TranscriptMessage } from "./transcript.js";
 import { TranscriptWatch, closesTurn } from "./transcript-watch.js";
 import { drainLaunch, runFinalDrain } from "./final-drain.js";
-import { buildLaunch, headlessResumeProfile } from "./launch.js";
+import { buildLaunch, headlessResumeProfile, localWorkerEnvironment } from "./launch.js";
 import { channelToken } from "./permission-headless.js";
 import { claudeTurnSignals, HeadlessChannelWorker } from "./permission-headless-worker.js";
-import { addClaudeCodeModeToLaunchEnv, addProjectIdToLaunchEnv } from "./worker-env.js";
-import { clearEgressEnvironment, workerEgressEnvironment } from "./egress.js";
-import { claudeConfigPath, recordClaudeTrustAsync } from "./workspace-trust.js";
+import { SpritePty, type SpriteExit } from "./sprites/member-pty.js";
+import { spriteArgv } from "./sprites/member-spec.js";
 import { TerminalSnapshots } from "./terminal-snapshot.js";
 import { DEFAULT_TERMINAL_SIZE, isPtyTerminalSize, TERMINAL_SIZE_INDEX_FILE, TerminalBarrier, TerminalSizeIndex } from "./terminal-size.js";
 import { ptyTails } from "./pty-tail.js";
@@ -130,7 +129,8 @@ let state: WorkerState & { status: WorkerLifecycleStatus } = {
   ...(session.resumeNativeSession ? { nativeSession: session.resumeNativeSession } : {}),
   ...(session.workspace ? { execution: { location: "laptop", state: "connecting", cloudReady: false } as const } : {}),
 };
-let child: ReturnType<typeof spawn> | undefined;
+let child: ReturnType<typeof spawn> | SpritePty | undefined;
+let spriteOfflineAt = session.runtime?.transport === "sprite" ? Date.now() : undefined;
 let native: Awaited<ReturnType<typeof startNativeCodex>> | Awaited<ReturnType<typeof startNativeOpenCode>> | undefined;
 let nativeRestartHold = false, heldExit: { pty: NonNullable<typeof child>; exitCode: number } | undefined, flushHeldExit: (() => void) | undefined;
 let executor: ExecutorTunnel | undefined;
@@ -398,7 +398,7 @@ async function onHook(route: HookRoute, body: unknown, run?: string): Promise<Ho
     teamReportReceipt = { requestId: report.requestId, digest };
     return;
   }
-  if (route === "drain") { const started = drainOpen ? transcriptWatch.drainFinal() : undefined; return started ? { transcript: started } : undefined; }
+  if (route === "drain") { const started = drainOpen || (session.runtime?.transport === "sprite" && state.status === "running") ? transcriptWatch.drainFinal() : undefined; return started ? { transcript: started } : undefined; }
   if (route === "transcript") return state.status === "running" || (drainOpen && state.status !== "recording-error") ? onTranscript(body) : undefined;
   if (state.status !== "running") return;
   if (route === "antigravity") return telemetry.antigravityHook(body);
@@ -464,7 +464,7 @@ let missCount = 0;
 let answering: number | undefined;
 
 function checkScreen() {
-  if (state.status !== "running" || permissionChannel?.waiting()) return;
+  if (state.status !== "running" || spriteOfflineAt !== undefined || permissionChannel?.waiting()) return;
   try {
     const lines = screen().split("\n");
     const detected = detectPrompt(lines, provider);
@@ -968,7 +968,7 @@ function expandTeamPermission(request: TeamPermissionExpansionRequest): Receipt 
   const sameAssignment = (left: TeamAssignment | undefined) => Boolean(left &&
     left.runId === assigned.runId && left.memberId === assigned.memberId && left.revision === assigned.revision &&
     left.role === assigned.role && left.taskId === assigned.taskId);
-  const assertCurrent = (pty: ReturnType<typeof spawn> | undefined) => {
+  const assertCurrent = (pty: typeof child) => {
     if (state.status !== "running" || !pty || child !== pty || handoffReceipt ||
         provider !== "codex" || session.runtime?.transport !== "pty" || session.runtime.nativeUi ||
         !sameAssignment(session.team) || request.targetSessionId !== session.id)
@@ -1191,6 +1191,7 @@ const server = createServer((socket) => {
         const sizeIndexCoveredSeq = sizeIndex.coveredSeq(journal.seq);
         result = {
           ...state,
+          ...(spriteOfflineAt !== undefined && state.status === "running" ? { status: "unavailable" } : {}),
           ...(sizeIndexCoveredSeq !== undefined ? { sizeIndexCoveredSeq } : {}),
           attention,
           seq: journal.seq,
@@ -1198,7 +1199,7 @@ const server = createServer((socket) => {
         };
       } else if (request.op === "handoff-stop") {
         result = await serialize(async () => {
-          if (!handoffReceipt || !session.handoff?.policy || !child || !/^[a-f0-9-]{36}$/.test(request.requestId)) throw new Refusal("unsupported");
+          if (child instanceof SpritePty || !handoffReceipt || !session.handoff?.policy || !child || !/^[a-f0-9-]{36}$/.test(request.requestId)) throw new Refusal("unsupported");
           checkControl({});
           if (state.handoffQuiescence?.requestId === request.requestId) return state;
           if (state.status !== "running") throw new Error("The source exited without a verified handoff process receipt");
@@ -1381,6 +1382,7 @@ const hookServer = wantsHooks
     }).catch(() => null)
   : null;
 async function exitWorker(code: number) {
+  if (child instanceof SpritePty) child.close();
   native?.stop();
   const workspaceClosing = hybrid?.close();
   executor?.close();
@@ -1405,66 +1407,20 @@ server.listen(workerSocket, async () => {
       contextVersion: session.contextVersion,
     });
     persist();
-    const env: Record<string, string> = { ...config.openCodeMemberEnv };
-    if (!config.openCodeMemberEnv) {
-      for (const name of ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"]) {
-        const value = process.env[name];
-        if (value) env[name] = value;
-      }
-    }
-    env.TERM = "xterm-256color";
-    addProjectIdToLaunchEnv(env, session.projectId);
-    addClaudeCodeModeToLaunchEnv(env, config.codeMode && !session.headless?.channel);
-    if (config.codexTraceRoot) env.CODEX_ROLLOUT_TRACE_ROOT = config.codexTraceRoot;
-    if (config.github) {
-      env.INFINITE_GITHUB_GRANT = config.github.grant;
-      env.INFINITE_GITHUB_PROXY = config.github.proxy;
-    }
-    if (session.team) {
-      if (!hookServer) throw new Error("Team report channel could not start");
-      const { verificationRefused: _refused, entryTools: _entryTools, hostProfiles: _hostProfiles, ...binding } = session.team;
-      env.INFINITE_TEAM_ASSIGNMENT = JSON.stringify(binding);
-      if (provider === "antigravity" && session.team.entryTools && session.team.role !== "mission-coordinator") env.INFINITE_TEAM_ENTRY_TOOLS = "1";
-      if (session.team.role === "mission-coordinator")
-        env.INFINITE_MISSION_ASSIGNMENT = JSON.stringify({ missionId: session.team.runId, memberId: session.team.memberId, revision: session.team.revision });
-      if (session.workspaceTrusted) {
-        env.INFINITE_TRUSTED_WORKSPACE = session.cwd;
-        if (provider === "claude" && env.HOME && !/(^|\/)sudo$/.test(profile.command))
-          try { await recordClaudeTrustAsync(claudeConfigPath(env.HOME), session.cwd); }
-          catch (error) { journal.append("lifecycle", { workspaceTrust: "unrecorded", reason: error instanceof Error ? error.message : String(error) }); }
-      }
-    }
-    if (permissionChannel && !hookServer) throw new Error("The permission channel could not start");
-    if (hookServer) {
-      env.INFINITE_HOOK_URL = hookServer.url;
-      env.INFINITE_HOOK_TOKEN = hookToken;
-    }
-    const egress = workerEgressEnvironment(session.projectId, session.id, process.env, Date.now(), executionIdentity);
-    if (egress.status === "invalid") throw new Error("The egress proxy address this worker inherited is unusable, so the session was not started");
-    clearEgressEnvironment(env); Object.assign(env, egress.env);
-    if (egress.status === "no-key") journal.append("lifecycle", { egress: "no-credential" });
-    const relayPath = fileURLToPath(
-      new URL(
-        import.meta.url.endsWith(".ts") ? "./hook-relay.ts" : "./hook-relay.js",
-        import.meta.url,
-      ),
-    );
-    let launch = buildLaunch(
-      provider,
-      profile,
-      config.prompt,
-      hookServer ? { url: hookServer.url, token: hookToken } : null,
-      relayPath,
-      config.attention.hooks,
-      Boolean(session.team),
-      session.teamModelProfile,
-      session.handoff?.policy ? session.id : undefined,
-      session.workspaceTrusted ? session.cwd : undefined,
-      Boolean(session.team?.entryTools), permissionChannel?.run ?? false,
-      egress.status !== "off",
-      config.codeMode,
+    const hooks = hookServer ? { url: hookServer.url, token: hookToken } : null;
+    const remote = session.runtime?.transport === "sprite";
+    if (remote && (!config.sprite || !session.team || !hooks || session.runtime?.transport !== "sprite" || session.runtime.sprite.name !== config.sprite.name))
+      throw new Error("Missing Sprite bootstrap or member hook channel");
+    const { env, egress } = remote ? { env: {} as Record<string, string>, egress: { status: "off", env: {} } }
+      : await localWorkerEnvironment(config, executionIdentity, hooks, data => append("lifecycle", data));
+    const relayPath = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "./hook-relay.ts" : "./hook-relay.js", import.meta.url));
+    const localLaunch = (selected: typeof profile, prompt: string) => buildLaunch(
+      provider, selected, prompt, hooks, relayPath, config.attention.hooks, Boolean(session.team), session.teamModelProfile,
+      session.handoff?.policy ? session.id : undefined, session.workspaceTrusted ? session.cwd : undefined,
+      Boolean(session.team?.entryTools), permissionChannel?.run ?? false, egress.status !== "off", config.codeMode,
       session.runtime?.nativeUi ? 0 : session.nativeArgs?.length,
     );
+    let launch = remote ? profile : localLaunch(profile, config.prompt);
     let restartNativeObserver: ((restoredThreadId: string) => void) | undefined;
     if (session.runtime?.nativeUi === "codex") {
       let codexRecovery: ReturnType<typeof prepareCodexWorkerExecution> | undefined;
@@ -1569,16 +1525,48 @@ server.listen(workerSocket, async () => {
     if (provider === "antigravity" && session.team?.role === "mission-coordinator" && !/(^|\/)sudo$/.test(profile.command))
       assertAntigravityMissionHome(env);
     for (const credential of sessionCredentials(env)) issuedCredentials.add(credential);
-    child = spawnPty(launch.command, launch.args, {
+    const sprite = remote ? new SpritePty(config.sprite!, {
+      ...hooks!, teamRunId: session.team!.runId, channelRun: () => permissionChannel?.run,
+    }, {
+      started: spritePid => { state.spritePid = spritePid; append("lifecycle", { spritePid }); },
+      flush: () => new Promise<void>((resolve, reject) => terminalBarrier.dispatch(() => {
+        try {
+          if (state.status === "recording-error") throw new Error("Recording failed");
+          flush();
+          terminal.write("", checkScreen);
+          resolve();
+        } catch (error) { recordingFailure(); if (child instanceof SpritePty) child.close(); reject(error); }
+      })),
+      checkpoint: seq => terminalBarrier.dispatch(() => {
+        if (state.status === "recording-error") return;
+        state.spriteOutSeq = seq;
+        try { persist(); } catch { recordingFailure(); }
+      }),
+      link: spriteLink => {
+        if (spriteLink.lost) state.outputTailIncomplete = true;
+        append("lifecycle", { spriteLink });
+      },
+      connected: up => {
+        if (!up) { spriteOfflineAt ??= Date.now(); return; }
+        if (spriteOfflineAt === undefined) return;
+        const since = spriteOfflineAt, now = Date.now();
+        const shift = (at: string) => new Date(Math.min(Date.parse(at), since) + now - since).toISOString();
+        spriteOfflineAt = undefined;
+        publish({ ...attention, lastActivityAt: shift(attention.lastActivityAt),
+          ...(attention.spinnerOnlySince ? { spinnerOnlySince: shift(attention.spinnerOnlySince) } : {}) });
+      },
+    }) : undefined;
+    child = sprite ?? spawnPty(launch.command, launch.args, {
       cwd: session.cwd,
       env,
       cols: terminal.cols,
       rows: terminal.rows,
       name: "xterm-256color",
     });
-    state = { ...state, status: workerLifecycle.transition(state.status, "running"), pid: child.pid, terminalSize: { cols: terminal.cols, rows: terminal.rows } };
+    const identity = sprite ? { spriteEpoch: config.sprite!.epoch, spriteOutSeq: config.sprite!.outFrom ?? 0 } : { pid: child.pid };
+    state = { ...state, status: workerLifecycle.transition(state.status, "running"), ...identity, terminalSize: { cols: terminal.cols, rows: terminal.rows } };
     publish(attention);
-    const runningEvent = journal.append("lifecycle", { status: "running", pid: child.pid, cols: terminal.cols, rows: terminal.rows });
+    const runningEvent = journal.append("lifecycle", { status: "running", ...identity, cols: terminal.cols, rows: terminal.rows });
     sizeIndex.append(runningEvent.seq, { cols: terminal.cols, rows: terminal.rows });
     persist();
     const output = (data: string) => {
@@ -1608,10 +1596,10 @@ server.listen(workerSocket, async () => {
     };
     const onData = (data: string) => terminalBarrier.dispatch(() => output(data), Buffer.byteLength(data, "utf8"));
     child.onData(onData);
-    const tails = ptyTails(child, onData);
+    const tails = child instanceof SpritePty ? undefined : ptyTails(child, onData);
     const finalDrain = async () => {
       try {
-        if (!hookServer || !transcriptWatch.reading) return;
+        if (sprite || !hookServer || !transcriptWatch.reading) return;
         const launch = drainLaunch(profile, relayPath);
         if (!launch) return;
         const drainEnv: Record<string, string> = {};
@@ -1625,17 +1613,18 @@ server.listen(workerSocket, async () => {
         try { await runFinalDrain(launch, drainEnv); } finally { drainOpen = false; }
       } catch {}
     };
-    const exited = (exitCode: number, forced = false) => {
+    const exited = (exitCode: number, forced = false, remoteExit?: SpriteExit) => {
       if (state.status === "exited" || (state.status === "recording-error" && state.exitCode !== undefined) || (state.status !== "recording-error" && permissionChannel?.exited(exitCode))) return;
       native?.stop();
       void hybrid?.close().catch(() => {}); executor?.close();
       try {
         flush();
         controller = null;
-        const tail = tails.marker(forced ? child : undefined);
+        const tail = tails?.marker(forced && !(child instanceof SpritePty) ? child : undefined)
+          ?? (remoteExit?.lost || remoteExit?.tailComplete === false ? { outputTailIncomplete: true as const } : {});
         state = { ...state, status: workerLifecycle.transition(state.status, "exited"), exitCode, control: null, ...tail };
         publish(applyLifecycle(attention, "exited", new Date().toISOString()));
-        append("lifecycle", { status: "exited", exitCode, ...tail });
+        append("lifecycle", { status: "exited", ...tail, ...(remoteExit ?? { exitCode }) });
         signalIndex?.checkpoint(journal.seq);
         persist();
       } catch {
@@ -1661,8 +1650,8 @@ server.listen(workerSocket, async () => {
       if (nativeRestartHold) { heldExit = { pty: pty!, exitCode }; return; }
       terminalBarrier.dispatch(() => exited(exitCode));
     };
-    const initialPty = child;
-    child.onExit(bindExit(initialPty));
+    if (child instanceof SpritePty) child.onExit(exit => terminalBarrier.dispatch(() => exited(exit.exitCode, false, exit)));
+    else child.onExit(bindExit(child));
     restartNativeObserver = restoredThreadId => {
       if (!native) return;
       const nextStatus = workerLifecycle.transition(state.status, "running");
@@ -1677,18 +1666,21 @@ server.listen(workerSocket, async () => {
       sizeIndex.append(restartedEvent.seq, { cols: terminal.cols, rows: terminal.rows });
       persist();
       pty.onData(onData);
-      tails.track(pty);
+      tails?.track(pty);
       pty.onExit(bindExit(pty));
     };
     resumeProvider = nativeSessionId => {
       const nextStatus = workerLifecycle.transition(state.status, "running");
-      const next = buildLaunch(
-        provider, headlessResumeProfile(profile, nativeSessionId), "",
-        hookServer ? { url: hookServer.url, token: hookToken } : null, relayPath, config.attention.hooks,
-        Boolean(session.team), session.teamModelProfile, session.handoff?.policy ? session.id : undefined,
-        session.workspaceTrusted ? session.cwd : undefined, Boolean(session.team?.entryTools), permissionChannel!.run, egress.status !== "off",
-        config.codeMode,
-      );
+      const resume = headlessResumeProfile(profile, nativeSessionId);
+      if (sprite) {
+        sprite.relaunch(spriteArgv(provider, resume, "", session.team!, config.attention.hooks, permissionChannel!.run, config.codeMode));
+        state.status = nextStatus;
+        delete state.spritePid;
+        append("lifecycle", { status: "running", permissionChannel: { event: "resumed" } });
+        persist();
+        return;
+      }
+      const next = localLaunch(resume, "");
       const pty = spawnPty(next.command, next.args, { cwd: session.cwd, env, cols: terminal.cols, rows: terminal.rows, name: "xterm-256color" });
       child = pty; heldExit = undefined;
       state = { ...state, status: nextStatus, pid: pty.pid };
@@ -1696,11 +1688,15 @@ server.listen(workerSocket, async () => {
       sizeIndex.append(resumedEvent.seq, { cols: terminal.cols, rows: terminal.rows });
       persist();
       pty.onData(onData);
-      tails.track(pty);
+      tails?.track(pty);
       pty.onExit(bindExit(pty));
     };
     endSession = () => { nativeRestartHold = false; terminalBarrier.dispatch(() => exited(0, true)); };
   } catch (error) {
+    if (session.runtime?.transport === "sprite") {
+      try { append("lifecycle", { status: "unavailable", error: "Sprite attachment failed" }); persist(); } catch {}
+      return void exitWorker(1);
+    }
     try { child?.kill("SIGTERM"); } catch {}
     if (state.status !== "recording-error" && state.status !== "exited") {
       state = { ...state, status: workerLifecycle.transition(state.status, "exited"), exitCode: 1 };

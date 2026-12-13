@@ -3,16 +3,17 @@ import { antigravityMissionLaunch } from "./antigravity-launch.js";
 import { HANDOFF_INSTRUCTIONS } from "./handoff-types.js";
 import { sessionExecutionIdentity, type AgentProfile, type Config, type ExecutionIdentity, type Provider, type SessionPurpose } from "./types.js";
 import { dirname, join } from "node:path";
-import { teamModelProfileSchema, type TeamModelProfile } from "./team-types.js";
+import { teamModelProfileSchema, type TeamModelProfile, type TeamAssignment } from "./team-types.js";
 import { parseMissionCoordinatorProvider, type MissionCoordinatorProvider } from "./mission-types.js";
 export { parseMissionCoordinatorProvider };
 import { TeamError } from "./team-workspace.js";
-import { codexTrustArgs } from "./workspace-trust.js";
+import { claudeConfigPath, recordClaudeTrustAsync, codexTrustArgs } from "./workspace-trust.js";
 import { sudoShape } from "./sudo-profile.js";
-import { EGRESS_ENVIRONMENT_NAMES } from "./egress.js";
-import { CLAUDE_CODE_MODE_ENV, codeModeEnabled } from "./code-mode.js";
+import { EGRESS_ENVIRONMENT_NAMES, clearEgressEnvironment, workerEgressEnvironment } from "./egress.js";
+import { CLAUDE_CODE_MODE_ENV, codeModeEnabled, memberLaunchPrompt } from "./code-mode.js";
 import { openCodeModelArg, type OpenCodeMajor } from "./opencode-version.js";
-import { openCodeSecondArgs } from "./opencode-isolation.js";
+import { addClaudeCodeModeToLaunchEnv, addProjectIdToLaunchEnv } from "./worker-env.js";
+import { openCodeSecondArgs, type OpenCodeMemberBootstrap } from "./opencode-isolation.js";
 
 const HOST_LAUNCH_FIELDS = ["executionIdentity", "purpose", "configId", "team", "teamCwd", "teamModelProfile", "recordedCodeMode"] as const;
 
@@ -50,6 +51,11 @@ export function sessionAgentProfile(config: Pick<Config, "agents" | "eval">, pro
   const profile = agents && (provider === "claude" || provider === "codex" || provider === "opencode" || provider === "antigravity") ? agents[provider] : undefined;
   if (!profile) throw new TeamError(409, "eval-identity-missing", "The eval identity has no launch profile for this provider.");
   return profile;
+}
+
+export function composeLaunchPrompt(context: { text: string; version: number }, prompt: string, provider: Provider, team: boolean, codeMode: boolean): string {
+  const shared = context.text ? `Shared project context (version ${context.version}, provided by the owner):\n${context.text}` : "";
+  return [shared, team ? memberLaunchPrompt(prompt, provider, codeMode) : prompt].filter(Boolean).join("\n\n");
 }
 
 export function memberCodeModeExpected(config: Pick<Config, "agents" | "codeMode">): boolean {
@@ -256,10 +262,10 @@ const CODEX_EVENTS = [
 export const PERMISSION_CHECK_TIMEOUT_S = 30;
 export const PERMISSION_REQUEST_TIMEOUT_S = 360;
 
-export function headlessChannelArgs(relayPath: string, providerRun: number, signalHooks: boolean, codeMode = false): string[] {
+export function headlessChannelArgs(relayPath: string, providerRun: number, signalHooks: boolean, codeMode = false, node = process.execPath): string[] {
   const development = relayPath.endsWith(".ts");
   const run = (script: string, ...words: string[]) =>
-    [process.execPath, ...(development ? ["--import", import.meta.resolve("tsx")] : []), script, ...words].join(" ");
+    [node, ...(development ? ["--import", import.meta.resolve("tsx")] : []), script, ...words].join(" ");
   const channel = join(dirname(relayPath), development ? "permission-hook.ts" : "permission-hook.js");
   const signal = { type: "command", command: run(relayPath, "claude"), timeout: 10 };
   const check = { type: "command", command: run(channel, "check", String(providerRun)), timeout: PERMISSION_CHECK_TIMEOUT_S };
@@ -346,7 +352,7 @@ export function buildLaunch(
   provider: Provider,
   profile: AgentProfile,
   prompt: string,
-  hooks: { url: string; token: string } | null,
+  hooks: { url: string; token: string } | "runner" | null,
   relayPath: string,
   enabled: { claude: boolean; codex: boolean },
   team = false,
@@ -358,6 +364,7 @@ export function buildLaunch(
   egressConfigured = false,
   codeMode = false,
   nativeArgCount = 0,
+  node?: string,
 ): AgentProfile {
   const args = [...profile.args];
   const hostEgressEnvVars = egressConfigured ? EGRESS_ENVIRONMENT_NAMES : [];
@@ -367,12 +374,12 @@ export function buildLaunch(
     const development = relayPath.endsWith(".ts");
     const serverArgs = [...(development ? ["--import", import.meta.resolve("tsx")] : []), join(dirname(relayPath), development ? "team-mcp.ts" : "team-mcp.js")];
     if (provider === "claude") args.push("--append-system-prompt", HANDOFF_INSTRUCTIONS, "--mcp-config", JSON.stringify({ mcpServers: { infinite_handoff: {
-      type: "stdio", command: process.execPath, args: serverArgs,
+      type: "stdio", command: node ?? process.execPath, args: serverArgs,
       env: { INFINITE_HOOK_URL: "${INFINITE_HOOK_URL}", INFINITE_HOOK_TOKEN: "${INFINITE_HOOK_TOKEN}", INFINITE_HANDOFF_SESSION: handoffSessionId },
     } } }));
     else {
       const envVars = ["INFINITE_HOOK_URL", "INFINITE_HOOK_TOKEN", ...hostEgressEnvVars];
-      for (const [key, value] of Object.entries({ command: process.execPath, args: serverArgs, env_vars: envVars, "env.INFINITE_HANDOFF_SESSION": handoffSessionId }))
+      for (const [key, value] of Object.entries({ command: node ?? process.execPath, args: serverArgs, env_vars: envVars, "env.INFINITE_HANDOFF_SESSION": handoffSessionId }))
         args.push("-c", `mcp_servers.infinite_handoff.${key}=${JSON.stringify(value)}`);
     }
   }
@@ -381,7 +388,7 @@ export function buildLaunch(
     const development = relayPath.endsWith(".ts");
     args.push("--mcp-config", JSON.stringify({ mcpServers: { infinite_team: {
       type: "stdio",
-      command: process.execPath,
+      command: node ?? process.execPath,
       args: [...(development ? ["--import", import.meta.resolve("tsx")] : []), join(dirname(relayPath), development ? "team-mcp.ts" : "team-mcp.js")],
       env: {
         INFINITE_HOOK_URL: "${INFINITE_HOOK_URL}",
@@ -397,7 +404,7 @@ export function buildLaunch(
     const development = relayPath.endsWith(".ts");
     const serverArgs = [...(development ? ["--import", import.meta.resolve("tsx")] : []), join(dirname(relayPath), development ? "team-mcp.ts" : "team-mcp.js")];
     for (const [key, value] of Object.entries({
-      command: process.execPath,
+      command: node ?? process.execPath,
       args: serverArgs,
       env_vars: ["INFINITE_HOOK_URL", "INFINITE_HOOK_TOKEN", "INFINITE_TEAM_ASSIGNMENT", "INFINITE_PROJECT_ID", ...hostEgressEnvVars],
       "tools.report.approval_mode": "approve",
@@ -411,7 +418,7 @@ export function buildLaunch(
   }
   const relay = relayPath.endsWith(".ts")
     ? ["node", "--import", import.meta.resolve("tsx"), relayPath]
-    : ["node", relayPath];
+    : [node ?? "node", relayPath];
   const codeModeRequest = codeMode && provider === "claude" && channel === false ? { env: { [CLAUDE_CODE_MODE_ENV]: "1" } } : undefined;
   if (hooks && provider === "claude" && enabled.claude && channel === false) {
     const handler = { type: "command", command: [...relay, "claude"].join(" "), timeout: 10 };
@@ -426,7 +433,7 @@ export function buildLaunch(
   } else if (codeModeRequest && nativeArgCount <= profile.args.length && !profile.args.some(arg => arg === "--settings" || arg.startsWith("--settings="))) {
     args.splice(profile.args.length - nativeArgCount, 0, "--settings", JSON.stringify(codeModeRequest));
   }
-  if (hooks && provider === "claude" && channel !== false) args.push(...headlessChannelArgs(relayPath, channel, enabled.claude, codeMode));
+  if (hooks && provider === "claude" && channel !== false) args.push(...headlessChannelArgs(relayPath, channel, enabled.claude, codeMode, node));
   if (team && provider === "claude" && channel === false) {
     if (profile.args.some(arg => arg === "--setting-sources" || arg.startsWith("--setting-sources=")))
       throw new Error("A Claude team launch chooses its own setting sources; remove --setting-sources from the profile.");
@@ -465,4 +472,56 @@ export function buildLaunch(
       ? [team && (teamModelProfile?.provider === "opencode" || profile.args.includes("--standalone")) ? "--" : "--prompt", prompt]
       : [prompt]));
   return { command: profile.command, args };
+}
+
+export function assignmentEnvironment(team: TeamAssignment, provider: Provider) {
+  const { verificationRefused: _refused, entryTools, hostProfiles: _hostProfiles, ...binding } = team;
+  return {
+    INFINITE_TEAM_ASSIGNMENT: JSON.stringify(binding),
+    ...(provider === "antigravity" && entryTools && team.role !== "mission-coordinator" ? { INFINITE_TEAM_ENTRY_TOOLS: "1" as const } : {}),
+  };
+}
+
+export async function localWorkerEnvironment(
+  config: OpenCodeMemberBootstrap, executionIdentity: ExecutionIdentity,
+  hooks: { url: string; token: string } | null, lifecycle: (data: Record<string, unknown>) => void,
+) {
+  const { session, profile } = config, { provider } = session;
+  const env: Record<string, string> = { ...config.openCodeMemberEnv };
+  if (!config.openCodeMemberEnv) {
+    for (const name of ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"]) {
+      const value = process.env[name];
+      if (value) env[name] = value;
+    }
+  }
+  env.TERM = "xterm-256color";
+  addProjectIdToLaunchEnv(env, session.projectId);
+  addClaudeCodeModeToLaunchEnv(env, config.codeMode && !session.headless?.channel);
+  if (config.codexTraceRoot) env.CODEX_ROLLOUT_TRACE_ROOT = config.codexTraceRoot;
+  if (config.github) {
+    env.INFINITE_GITHUB_GRANT = config.github.grant;
+    env.INFINITE_GITHUB_PROXY = config.github.proxy;
+  }
+  if (session.team) {
+    if (!hooks) throw new Error("Team report channel could not start");
+    Object.assign(env, assignmentEnvironment(session.team, provider));
+    if (session.team.role === "mission-coordinator")
+      env.INFINITE_MISSION_ASSIGNMENT = JSON.stringify({ missionId: session.team.runId, memberId: session.team.memberId, revision: session.team.revision });
+    if (session.workspaceTrusted) {
+      env.INFINITE_TRUSTED_WORKSPACE = session.cwd;
+      if (provider === "claude" && env.HOME && !/(^|\/)sudo$/.test(profile.command))
+        try { await recordClaudeTrustAsync(claudeConfigPath(env.HOME), session.cwd); }
+        catch (error) { lifecycle({ workspaceTrust: "unrecorded", reason: error instanceof Error ? error.message : String(error) }); }
+    }
+  }
+  if (config.permissionChannel && !hooks) throw new Error("The permission channel could not start");
+  if (hooks) {
+    env.INFINITE_HOOK_URL = hooks.url;
+    env.INFINITE_HOOK_TOKEN = hooks.token;
+  }
+  const egress = workerEgressEnvironment(session.projectId, session.id, process.env, Date.now(), executionIdentity);
+  if (egress.status === "invalid") throw new Error("The egress proxy address this worker inherited is unusable, so the session was not started");
+  clearEgressEnvironment(env); Object.assign(env, egress.env);
+  if (egress.status === "no-key") lifecycle({ egress: "no-credential" });
+  return { env, egress };
 }

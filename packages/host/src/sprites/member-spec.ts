@@ -1,0 +1,151 @@
+import { randomBytes } from "node:crypto";
+import { z } from "zod";
+import { codeModeEnabled } from "../code-mode.js";
+import { DEFAULT_HOOKS } from "../config.js";
+import { assertFreshAntigravityProfile } from "../context-continuation.js";
+import { findSecret } from "../evidence/secret-scan.js";
+import { assignmentEnvironment, buildLaunch, composeLaunchPrompt, headlessLaunch, sessionAgentProfile, teamModelLaunch } from "../launch.js";
+import type { HeadlessPermissionChannel } from "../permission-headless.js";
+import type { ProjectContexts } from "../project-context.js";
+import { sudoShape } from "../sudo-profile.js";
+import { entryCommand, reportCommand } from "../team-prompt-sections.js";
+import type { TeamAssignment, TeamMember, TeamRun } from "../team-types.js";
+import { DEFAULT_TERMINAL_SIZE } from "../terminal-size.js";
+import type { AgentProfile, Bootstrap, Config, Provider } from "../types.js";
+import { addProjectIdToLaunchEnv } from "../worker-env.js";
+import type { SpritesConfig } from "./config.js";
+import { SPRITE_WORK, spriteLaunchSpecSchema, type SpriteLaunchSpec, type SpriteUser } from "./launch-spec.js";
+import { SPRITE_MEMBER_PROVIDERS, SPRITE_MEMBER_ROLES, SPRITE_SCRATCH } from "./member-types.js";
+
+const node = "/usr/local/bin/node";
+const dist = "/opt/infinite/packages/host/dist/";
+type MemberProvider = typeof SPRITE_MEMBER_PROVIDERS[number];
+
+function supported(provider: Provider): provider is MemberProvider {
+  return SPRITE_MEMBER_PROVIDERS.some(value => value === provider);
+}
+
+export function spritePlacement(
+  config: Pick<SpritesConfig, "members" | "connectors"> | undefined, agyReady: boolean,
+  run: Pick<TeamRun, "projectId" | "provider" | "replay">, member: Pick<TeamMember, "provider" | "role">,
+): boolean {
+  if (run.replay || !config?.members?.projects.includes(run.projectId)) return false;
+  if (!(config.members.roles ?? SPRITE_MEMBER_ROLES).some(role => role === member.role)) return false;
+  const provider = member.provider ?? run.provider;
+  if (!supported(provider)) return false;
+  const { claude, agyCloudCode, agyUserInfo } = config.connectors;
+  return provider === "claude" ? Boolean(claude) : Boolean(agyCloudCode && agyUserInfo && agyReady);
+}
+
+function guestProfile(provider: MemberProvider, profile: AgentProfile): AgentProfile {
+  let args = profile.args;
+  if (/(^|\/)sudo$/.test(profile.command)) {
+    const shape = sudoShape(args);
+    if (!shape.ok) throw new Error("Invalid Sprite provider wrapper");
+    args = shape.providerArgs;
+  }
+  const switches = new Set(["--print", "-p", "--verbose", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence", "--debug",
+    "--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--include-partial-messages", "--yolo", "--sandbox"]);
+  const values = new Set(["--model", "--effort", "--max-turns", "--max-budget-usd", "--permission-mode", "--output-format", "--mode"]);
+  const lists = new Set(["--allowedTools", "--allowed-tools", "--disallowedTools", "--disallowed-tools", "--tools"]);
+  const invalid = () => new Error("The provider profile includes an unsupported Sprite argument");
+  for (let i = 0; i < args.length; i++) {
+    const [flag, inline] = args[i].split(/=(.*)/s);
+    if (switches.has(flag) && (inline === undefined || /^(true|false)$/.test(inline))) continue;
+    if (values.has(flag)) {
+      const value = inline ?? args[++i];
+      const grammar = flag === "--model" ? /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$/ : /^[\w][\w.:-]*$/;
+      if (!value || !grammar.test(value)) throw invalid();
+    } else if (lists.has(flag)) {
+      const rules = inline === undefined ? [] : [inline];
+      if (inline === undefined) while (i + 1 < args.length && !args[i + 1].startsWith("-")) rules.push(args[++i]);
+      if (!rules.length || rules.some(rule => !/^[\w ,:*().-]*$/.test(rule))) throw invalid();
+    } else throw invalid();
+  }
+  return { command: provider === "claude" ? "claude" : "agy", args };
+}
+
+export function spriteArgv(
+  provider: Provider, profile: AgentProfile, prompt: string, team: TeamAssignment, hooks: Bootstrap["attention"]["hooks"],
+  channel: number | false, codeMode: boolean,
+): string[] {
+  if (!supported(provider)) throw new Error("Unsupported Sprite provider");
+  const result = buildLaunch(provider, profile, prompt, "runner", dist + "hook-relay.js", hooks, true, undefined,
+    undefined, SPRITE_WORK, team.entryTools, channel, false, codeMode, 0, node);
+  return [result.command, ...result.args];
+}
+
+export function spritePlan(
+  config: Config, run: Pick<TeamRun, "provider" | "projectId" | "workspace">,
+  member: Pick<TeamMember, "provider" | "modelProfile" | "prompt" | "cwd" | "scratchDirectory">, team: TeamAssignment,
+  context: ReturnType<ProjectContexts["snapshot"]>, channel?: Pick<HeadlessPermissionChannel, "admit">,
+) {
+  const provider = member.provider ?? run.provider;
+  if (!supported(provider)) throw new Error("Unsupported Sprite provider");
+  const configured = sessionAgentProfile(config, provider);
+  if (!configured) throw new Error("Provider is not configured on this host");
+  if (provider === "antigravity") assertFreshAntigravityProfile(configured);
+  const profile = guestProfile(provider, teamModelLaunch(configured, member.modelProfile));
+  const headless = channel?.admit({ provider, profile, session: { projectId: run.projectId, team }, hooks: true });
+  const codeMode = codeModeEnabled(config.codeMode?.claude, provider, {
+    headless: headlessLaunch(provider, profile, true).headless, served: headless?.record.channel === true, excluded: false,
+  });
+  const prompt = composeLaunchPrompt(context, member.prompt, provider, true, codeMode);
+  const hooks = config.attention?.hooks ?? DEFAULT_HOOKS;
+  const roots = [member.cwd, run.workspace, context.root, config.projects.find(project => project.id === run.projectId)?.path]
+    .filter((path): path is string => Boolean(path && path !== "/")).sort((a, b) => b.length - a.length);
+  const report = reportCommand(), entry = entryCommand();
+  const privatePaths = [config.stateDir, config.runDir, config.keyFile, config.socketDir, config.teams?.workspaceDir, config.sprites?.tokenPath,
+    ...roots, ...config.projects.map(project => project.path)].filter((path): path is string => Boolean(path && path !== "/" && !SPRITE_WORK.includes(path)));
+  function guestText(text: string) {
+    let value = text.replace(/^Repository graph checkpoint: .*$/gm, "")
+      .replaceAll(report, node + " " + dist + "team-report.js")
+      .replaceAll(entry, node + " " + dist + "team-entry.js");
+    if (member.scratchDirectory) value = value.replaceAll(member.scratchDirectory, SPRITE_SCRATCH);
+    for (const root of roots) if (!SPRITE_WORK.includes(root)) value = value.replaceAll(root, SPRITE_WORK);
+    return value;
+  }
+  return { provider, profile, context, headless, codeMode, hooks, team, projectId: run.projectId, guestText, privatePaths, prompt: guestText(prompt) };
+}
+
+export type SpritePlan = ReturnType<typeof spritePlan>;
+
+export function memberSpec(plan: SpritePlan, user: SpriteUser, connectors: SpritesConfig["connectors"], teamContext: object) {
+  const { provider, profile, hooks, team, codeMode, prompt } = plan;
+  const argv = spriteArgv(provider, profile, prompt, team, hooks, plan.headless?.record.channel ? 1 : false, codeMode);
+  const env: SpriteLaunchSpec["env"] = assignmentEnvironment(team, provider);
+  addProjectIdToLaunchEnv(env, plan.projectId);
+  const gateways: NonNullable<SpriteLaunchSpec["gateways"]> = [];
+  if (provider === "claude") {
+    if (!connectors.claude) throw new Error("Missing Claude Sprite connector");
+    env.CLAUDE_CODE_OAUTH_TOKEN = "placeholder";
+    env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
+    gateways.push({ env: "ANTHROPIC_BASE_URL", connector: connectors.claude });
+  } else {
+    if (!connectors.agyCloudCode || !connectors.agyUserInfo) throw new Error("Missing Antigravity Sprite connectors");
+    env.HTTPS_PROXY = "http://127.0.0.1:9";
+    env.NO_PROXY = "127.0.0.1,localhost";
+    gateways.push({ env: "CLOUD_CODE_URL", connector: connectors.agyCloudCode },
+      { env: "USER_INFO_OVERRIDE_URL", connector: connectors.agyUserInfo, suffix: "/oauth2/v2/userinfo" });
+  }
+  const context = z.json().parse(JSON.parse(JSON.stringify({
+    ...teamContext, cwd: SPRITE_WORK, scratchDirectory: SPRITE_SCRATCH,
+  }, (key, value) => {
+    if (typeof value !== "string") return value;
+    const text = plan.guestText(value);
+    if (key === "command" && text.startsWith("/") && !text.startsWith(SPRITE_WORK + "/"))
+      throw new Error("Sprite command contains a host path");
+    return text;
+  })));
+  const visible = { argv, env, context };
+  const encoded = JSON.stringify(visible);
+  if (findSecret(visible, { token: "", url: "" }) || /fm2_[A-Za-z0-9_-]{16,}/.test(encoded))
+    throw new Error("Sprite launch contains private credentials");
+  if (plan.privatePaths.some(path => encoded.includes(path)) || /\/(?:Users\/|home\/(?!agent(?:\/|"))|private\/var\/folders\/)/.test(encoded))
+    throw new Error("Sprite launch contains a host path");
+  const spec = spriteLaunchSpecSchema.parse({
+    argv, cwd: SPRITE_WORK, scratch: SPRITE_SCRATCH, provider, env, gateways,
+    ...DEFAULT_TERMINAL_SIZE, user, hookToken: randomBytes(32).toString("base64url"),
+  });
+  return { spec, context };
+}

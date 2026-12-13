@@ -46,7 +46,18 @@ export type SessionRuntime =
   | (SessionRuntimeBase & {
       transport: "cmux";
       nativeUi?: never;
+    })
+  | (SessionRuntimeBase & {
+      location: "cloud";
+      transport: "sprite";
+      nativeUi?: never;
+      sprite: SpriteSessionPlacement;
     });
+export interface SpriteSessionPlacement {
+  name: string;
+  cwd: string;
+  scratch: string;
+}
 export const sessionRuntimeSchema: z.ZodType<SessionRuntime> = z.discriminatedUnion("transport", [
   z.object({
     id: z.string().min(1),
@@ -58,6 +69,16 @@ export const sessionRuntimeSchema: z.ZodType<SessionRuntime> = z.discriminatedUn
     id: z.string().min(1),
     location: z.enum(["local", "cloud"]),
     transport: z.literal("cmux"),
+  }).strict(),
+  z.object({
+    id: z.string().min(1),
+    location: z.literal("cloud"),
+    transport: z.literal("sprite"),
+    sprite: z.object({
+      name: z.string().regex(/^[a-z][a-z0-9-]{1,62}$/),
+      cwd: z.string().startsWith("/"),
+      scratch: z.string().startsWith("/"),
+    }).strict(),
   }).strict(),
 ]);
 export interface LaptopWorkspace {

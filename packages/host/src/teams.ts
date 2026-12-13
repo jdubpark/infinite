@@ -74,6 +74,7 @@ export { applyTeamBriefTitle } from "./team-planning.js";
 import { TeamVerdicts, type VerdictState } from "./team-verdicts.js";
 import type { DeliveryFact } from "./verdict-types.js";
 import type { PlannerMemoryOption } from "./memory/planner-context.js";
+import type { SpritesService } from "./sprites/service.js";
 export { TeamError } from "./team-workspace.js";
 export { changeIndex } from "./team-changes.js";
 
@@ -97,6 +98,7 @@ export type TeamServiceOptions = {
   entries?: Blackboard;
   capture?: CaptureSink; memory?: PlannerMemoryOption;
   delivery?: (runId: string, head: string, since: string) => DeliveryFact | undefined; replayLaunchGate?: ReplayLaunchGate;
+  sprites?: SpritesService;
 };
 export type RetentionState = { status: TeamRun["status"]; statusAt: string; integratedAt: Record<string, string>; removalErrors: Record<string, string[]>; retryAt?: Record<string, string>;
   evidenceHeldAt?: string };

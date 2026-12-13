@@ -32,6 +32,7 @@ import { teamSearchSchema, type SearchState } from "./search-engine.js";
 import { teamEvidenceSchema } from "./team-mcp-results.js";
 import { readRequestSchema, readResultSchema, type ReadOutput } from "./read-request.js";
 import type { ReadsState } from "./read-phases.js";
+import type { SpriteMemberPlacement } from "./sprites/member-types.js";
 import {
   commitHashSchema,
   deliveryReconciliationReportSchema,
@@ -679,6 +680,7 @@ export interface TeamMember extends TeamAssignment {
   status: "queued" | "running" | "waiting" | "reported" | "stopped" | "unavailable";
   cwd: string;
   scratchDirectory?: string;
+  sprite?: SpriteMemberPlacement;
   baseCommit: string;
   prompt: string;
   contextFeedback?: string;

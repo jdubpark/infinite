@@ -1,0 +1,19 @@
+import type { TeamRole } from "../team-role.js";
+import { SPRITE_HOME, SPRITE_WORK } from "./launch-spec.js";
+
+export const SPRITE_SCRATCH = SPRITE_HOME + "/scratch";
+export const SPRITE_MEMBER_ROLES = ["project-manager", "scout", "implementer", "integrator", "reviewer"] as const satisfies readonly TeamRole[];
+export const SPRITE_MEMBER_PROVIDERS = ["claude", "antigravity"] as const;
+
+export interface SpriteMemberPlacement {
+  name?: string;
+  cwd: typeof SPRITE_WORK;
+  scratch: typeof SPRITE_SCRATCH;
+}
+
+export interface SpriteCollectManifest {
+  head: string;
+  baseIsAncestor: boolean;
+  treeChanged: boolean;
+  untrackedNested: string[];
+}

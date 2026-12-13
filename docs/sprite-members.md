@@ -165,24 +165,17 @@ On reconnect the worker journals `spriteLink` with the disconnect time, reconnec
 
 ## Results
 
-The collection design calls for a collect step on each path that reads a member's work.
+The host collects a Sprite member's work before it reads the workspace for a report, a capped read, a search result or a permission decision. It also collects before a replacement inherits the workspace after a stall, provider limit, escalation or answer. When the team stops, cancels or blocks, the host collects before saving unfinished work to `infinite-wip`.
 
-- report and normal consume;
-- stop, cancel and block, before `snapshotMemberWork` saves `infinite-wip`;
-- stall, provider-limit switch and escalation, before a replacement launches;
-- capped reads and search capture.
+The guest runs Git as the agent in the Sprite workspace. It stages the working tree in a temporary index outside the repository. It includes untracked files and respects Git ignore rules. It leaves the agent's index and `HEAD` in place.
 
-Collect returns a small manifest: `head`, `baseIsAncestor`, `treeChanged`, `untrackedNested`. When `head` moved or the tree changed, it also streams a bundle of `base..refs/infinite/collect` over exec standard output.
+The host validates the manifest fields `head`, `tree`, `baseIsAncestor`, `treeChanged` and `untrackedNested`. It rejects rewritten history and dirty nested repositories. If the working tree differs from `HEAD`, the guest writes a commit with parent `HEAD` to `refs/infinite/collect`. The guest streams a bundle from the assigned base to that ref, or to `HEAD` for committed work alone. The host skips the transfer for an unchanged base or a repeat of the last applied head and tree. Concurrent readers share one collect. The manifest has a 64 KiB limit and a 60 second deadline. The bundle has a 64 MiB limit and a 120 second deadline.
 
-The host applies the result in the member's host workspace through the team command prefix, as the workspace's owner:
+The host runs Git as the workspace owner through the team command prefix. It fetches the bundle, checks the commit, ancestry and tree, mirrors the member's `HEAD` and applies deletions with `git read-tree --reset -u`. The existing read-only, scope, result and integration checks use this workspace. A failed collect stops the read.
 
-1. It fetches the bundle.
-2. It mirrors `HEAD` the way the member left it.
-3. It updates the working tree with `git read-tree --reset -u`, so deletions apply.
+Permission evidence can include scripts from scratch. Each live collect replaces the member's host scratch directory with regular files from the Sprite. It skips links and devices and limits the copy to 1,024 files and 4 MiB in 30 seconds.
 
-`assertMemberReadOnly`, `assertMemberScope`, `captureMemberResult`, `snapshotMemberWork` and integration then run unchanged against a workspace that matches the Sprite. Nested repositories with uncommitted work are reported in the manifest and refused the same way the host refuses them today.
-
-After the final collect, the host checkpoints the Sprite and retires it in the ledger. The sweep deletes it after the retention period.
+After the provider stops, the host snapshots the work and saves the final head and tree in the team record. Later reads verify the saved snapshot. The host checkpoints the Sprite, stops it cold and marks it retiring in the ledger. After an API restart the host retries pending retirements and reuses an existing final checkpoint. The sweep deletes retired Sprites after the team's member retention period.
 
 ## Recovery
 

@@ -57,7 +57,7 @@ def restore_seed_links():
     seed = "refs/infinite/seed"
     if not read("for-each-ref", "--format=%(refname)", seed):
         return
-    changes = subprocess.check_output([*git, "diff-tree", "-rz", "--no-renames", "--no-abbrev",
+    changes = subprocess.check_output([*git, "diff-tree", "-r", "-z", "--no-renames", "--no-abbrev",
         "--diff-filter=A", head, seed]).split(b"\0")
     links = []
     for meta, path in zip(changes[::2], changes[1::2]):

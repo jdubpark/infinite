@@ -99,7 +99,7 @@ function setup(t: TestContext) {
       counts.stops++;
     },
   };
-  const sprites = { api, ledger, ownerLabel, launches: { active: new Set<string>() } };
+  const sprites = { api, ledger, ownerLabel, launches: { active: new Set<string>() }, bindMembers() {} };
   const work = new SpriteMemberWork(sprites);
   return { f, run, member, name, base, guest, scratch, api, sprites, work, ledger, reopen, counts, faults };
 }

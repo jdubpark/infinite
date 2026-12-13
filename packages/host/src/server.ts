@@ -61,6 +61,9 @@ import { ENTRY_KINDS } from "./evidence/entry-types.js";
 import { ProviderAccountError, assertAccountAuthorizedForProject } from "./provider-accounts.js";
 import { createWaveP0Runtime, registerWaveP0SessionRoutes, registerWaveP0UsageAndAccountRoutes } from "./server-wave-p0.js";
 import { ANSWER_REFUSALS, answerSchema, createSchema, createWaveP1Runtime, inputSchema, registerWaveP1Routes } from "./server-wave-p1.js";
+import { createWaveP2Runtime, registerWaveP2Routes } from "./server-wave-p2.js";
+import type { SideChatResponder } from "./side-chats.js";
+import type { FetchPrComments } from "./pr-watch.js";
 import type { SpritesApiClient } from "./solo-sprites/solo-sprite-types.js";
 import { registerInterruptedTaskMetricsRoute, registerRepairMetricsRoute } from "./repair-metrics-routes.js";
 import { TeamService, TeamError } from "./teams.js";
@@ -160,7 +163,7 @@ function alive(pid: unknown) {
   if (!Number.isInteger(pid) || (pid as number) <= 1) return false;
   try { process.kill(pid as number, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
 }
-export function createApp(config: Config, key: Buffer, options: { configFile?: string; processCensus?: HostProcesses; spritesApi?: SpritesApiClient } = {}) {
+export function createApp(config: Config, key: Buffer, options: { configFile?: string; processCensus?: HostProcesses; spritesApi?: SpritesApiClient; sideResponder?: SideChatResponder; prWatchFetcher?: FetchPrComments } = {}) {
   config.machine = machineIdentity(config, key);
   if ((config.cmux?.enabled || config.remote?.enabled) && runtimeSecurity(config.deployment).tenancy !== "single-tenant")
     throw new Error("Machine access and cmux require a single-tenant host");
@@ -512,6 +515,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     }
   };
   const pushStore = new PushStore(config.stateDir, key);
+  const waveP2 = createWaveP2Runtime({ config, key, manager, waveP1, signals, teams, goals, isProjectBusy: routineProjectBusy, ...(options.sideResponder ? { sideResponder: options.sideResponder } : {}), ...(options.prWatchFetcher ? { prWatchFetcher: options.prWatchFetcher } : {}) });
   const dictationCleaner = config.dictation ? new DictationCleaner(config.dictation) : undefined;
   const repositoryBriefings = config.repositoryBriefings
     ? new RepositoryBriefings(config.repositoryBriefings, manager, config.projects, config.teams?.workspaceDir)
@@ -567,7 +571,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     next();
   });
   app.use((req, res, next) => /^\/api\/projects\/[^/]+\/sync\/commit$/.test(req.path) || PERMISSION_REPLAY_PATH.test(req.path) ? next()
-    : express.json({ limit: /^\/api\/(?:sessions|threads)\/[^/]+\/(?:opencode|move)(?:\/|$)/.test(req.path) ? "8mb" : "96kb" })(req, res, next));
+    : express.json({ limit: /^\/api\/(?:sessions|threads)\/[^/]+\/(?:opencode|move|input|followups)(?:\/|$)/.test(req.path) ? "8mb" : "96kb" })(req, res, next));
   function authenticate(token: string) {
     const digest = Buffer.from(hashToken(token), "hex");
     return config.tokens.find((t) =>
@@ -1498,6 +1502,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   });
   registerWaveP0SessionRoutes(app, { config, manager, cmux, waveP0 });
   registerWaveP1Routes(app, { config, manager, waveP1, startInProject, assertNoHandoff, requireRole });
+  registerWaveP2Routes(app, { config, manager, waveP1, waveP2, requireRole });
   app.use("/api/sessions/:id", async (req, res, next) => {
     if (!cmux) return next();
     const sessionId = id.parse(req.params.id);
@@ -1630,7 +1635,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     try {
       if (manager.meta(sessionId).session.team)
         return void res.status(409).json({ code: "team-session", error: "Team sessions cannot be deleted individually" });
-      await manager.remove(sessionId); waveP1.purgeDeletedSession(sessionId); projectSync.scheduleGarbageCollection(true);
+      await manager.remove(sessionId); waveP1.purgeDeletedSession(sessionId); waveP2.purgeDeletedSession(sessionId); projectSync.scheduleGarbageCollection(true);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT")
         return void res.status(404).json({ code: "not-found", error: "Session not found" });
@@ -2055,6 +2060,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     teams.start();
     goals.start();
     routines.start();
+    waveP2.start();
     missions.start();
     intake?.start();
     void intakeSlack?.start().catch(() => undefined);
@@ -2080,6 +2086,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     headlessChannel.close();
     void mcp?.close();
     teams.close();
+    waveP2.close();
     waveP1.close();
     waveP0.close();
     usage.close();
@@ -2105,7 +2112,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   const closeTerminals = connectTerminals(server, manager, authenticate, missionManagedSession);
   const closeNative = connectNativeFrontends(server, manager, authenticate, missionManagedSession);
   const closeRemote = connectRemoteAccess(server, config);
-  const closeConnections = () => { const mainCheckClosed = mainCheck?.close() ?? Promise.resolve(); routines.close(); live.close(); handoffs.close(); missions.close(); intake?.close(); intakeSlack?.close(); readings.stop(); goals.close(); const teamsClosed = teams.close(); waveP1.close(); waveP0.close(); halt.stop(); closeEvidence(); usage.close(); balances.close(); linear.close(); repositoryGraphs?.close(); const briefingClosed = Promise.allSettled([teamsClosed, mainCheckClosed, projectSync.close(), mcp?.close(), repositoryBriefings?.close(), understandingRuntime.close(), understandingBehaviors.close(), workNarratives.close()]).then(results => { const failed = results.find(result => result.status === "rejected"); if (failed) throw failed.reason; }); closeTerminals(); closeNative(); closeRemote(); desktopFiles.close(); cmux?.close(); server.closeAllConnections(); return briefingClosed; };
+  const closeConnections = () => { const mainCheckClosed = mainCheck?.close() ?? Promise.resolve(); routines.close(); waveP2.close(); live.close(); handoffs.close(); missions.close(); intake?.close(); intakeSlack?.close(); readings.stop(); goals.close(); const teamsClosed = teams.close(); waveP1.close(); waveP0.close(); halt.stop(); closeEvidence(); usage.close(); balances.close(); linear.close(); repositoryGraphs?.close(); const briefingClosed = Promise.allSettled([teamsClosed, mainCheckClosed, projectSync.close(), mcp?.close(), repositoryBriefings?.close(), understandingRuntime.close(), understandingBehaviors.close(), workNarratives.close()]).then(results => { const failed = results.find(result => result.status === "rejected"); if (failed) throw failed.reason; }); closeTerminals(); closeNative(); closeRemote(); desktopFiles.close(); cmux?.close(); server.closeAllConnections(); return briefingClosed; };
   return { app, manager, projectSync, teams, goals, routines, missions, readings, sessions: { list: listSessions }, pushStore, server, mcpServer: mcp?.server, closeConnections, fuse, halt, mainCheck,
     permissions: { holder: (sessionId: string, promptId: number) => sessionPermissions.holder(sessionId, promptId),
       ownerClass: (sessionId: string, promptId: number) => permissionDelivery.ownerClass(sessionId, promptId) }, permissionAgent };

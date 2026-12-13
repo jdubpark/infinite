@@ -15,12 +15,14 @@ const singleKeys = new Map<string, TuiKeyName>([
 
 const altKeys = new Map<string, TuiKeyName>([
   ["\r", "newline"], ["\n", "newline"], ["i", "ctrl-i"], ["b", "word-left"], ["f", "word-right"],
+  ["s", "alt-s"], ["S", "alt-s"], ["j", "alt-j"], ["J", "alt-j"],
 ]);
 
 const sequenceKeys = new Map<string, TuiKeyName>([
   ["[13;2u", "newline"], ["[13;3u", "newline"], ["[13;5u", "newline"],
   ["[27;2;13~", "newline"], ["[27;3;13~", "newline"], ["[27;5;13~", "newline"],
-  ["[Z", "shift-tab"], ["[105;5u", "ctrl-i"], ["[3~", "delete"],
+  ["[Z", "shift-tab"], ["[105;5u", "ctrl-i"], ["[115;3u", "alt-s"], ["[83;3u", "alt-s"],
+  ["[106;3u", "alt-j"], ["[74;3u", "alt-j"], ["[3~", "delete"],
   ["[A", "up"], ["OA", "up"], ["[B", "down"], ["OB", "down"],
   ["[C", "right"], ["OC", "right"], ["[D", "left"], ["OD", "left"],
   ["[1;3D", "word-left"], ["[1;5D", "word-left"], ["[1;3C", "word-right"], ["[1;5C", "word-right"],
@@ -76,6 +78,7 @@ export function createTuiInputParser(): TuiInputParser {
   let inOsc = false;
   let oscEscape = false;
   let inPaste = false;
+  let pasteBuffer = "";
   let pasteEndPrefix = "";
   let afterCr = false;
 
@@ -89,8 +92,12 @@ export function createTuiInputParser(): TuiInputParser {
     const tokens: TuiInputToken[] = [];
     let text = "";
     function flushText() {
-      if (text) tokens.push({ type: "text", text, pasted: inPaste });
+      if (text) tokens.push({ type: "text", text, pasted: false });
       text = "";
+    }
+    function flushPaste() {
+      if (pasteBuffer) tokens.push({ type: "text", text: pasteBuffer, pasted: true });
+      pasteBuffer = "";
     }
     function emitKey(key: TuiKeyName) {
       flushText();
@@ -106,7 +113,7 @@ export function createTuiInputParser(): TuiInputParser {
       if (inPaste) {
         if (char === escape) {
           if (source.startsWith(pasteEnd, i)) {
-            flushText();
+            flushPaste();
             inPaste = false;
             i += pasteEnd.length - 1;
           } else if (source.length - i < pasteEnd.length && pasteEnd.startsWith(source.slice(i))) {
@@ -114,12 +121,15 @@ export function createTuiInputParser(): TuiInputParser {
             break;
           }
         } else if (char === "\r" || char === "\n") {
-          text += "\n";
+          pasteBuffer += "\n";
           afterCr = char === "\r";
         } else if (char === "\t") {
-          text += "  ";
+          pasteBuffer += "  ";
         } else if (char >= " " && (char < "\x7f" || char > "\x9f")) {
-          text += char;
+          pasteBuffer += char;
+        }
+        if (pasteBuffer.length >= 250_000) {
+          flushPaste();
         }
         continue;
       }

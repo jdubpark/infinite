@@ -406,4 +406,141 @@ public actor RemoteClient {
             channel.openingStreams.removeAll()
         }
     }
+
+    public static func threadCheckpointsPath(threadId: String) -> String {
+        "/threads/" + pathSegment(threadId) + "/checkpoints"
+    }
+
+    public static func turnDiffPath(threadId: String, turnIndex: Int) -> String {
+        "/threads/" + pathSegment(threadId) + "/checkpoints/" + String(max(0, turnIndex)) + "/diff"
+    }
+
+    public static func threadRewindPath(threadId: String) -> String {
+        "/threads/" + pathSegment(threadId) + "/rewind"
+    }
+
+    public static func sideChatPath(threadId: String) -> String {
+        "/threads/" + pathSegment(threadId) + "/side"
+    }
+
+    public static func sideChatPromotePath(threadId: String) -> String {
+        "/threads/" + pathSegment(threadId) + "/side/promote"
+    }
+
+    public static func threadInputPath(threadId: String) -> String {
+        "/threads/" + pathSegment(threadId) + "/input"
+    }
+
+    public static func prWatchListPath(projectId: String) -> String {
+        "/pr-watch" + query([("projectId", projectId)])
+    }
+
+    public static func prWatchDeletePath(watchId: String) -> String {
+        "/pr-watch/" + pathSegment(watchId)
+    }
+
+    public func listThreadCheckpoints(threadId: String) async throws -> ThreadCheckpointsResponse {
+        try await request(Self.threadCheckpointsPath(threadId: threadId)).decoded()
+    }
+
+    public func getTurnDiff(threadId: String, turnIndex: Int) async throws -> TurnDiffResult {
+        try await request(Self.turnDiffPath(threadId: threadId, turnIndex: turnIndex)).decoded()
+    }
+
+    public func rewindThread(
+        threadId: String,
+        requestId: String,
+        turnIndex: Int,
+        mode: ThreadRewindMode
+    ) async throws -> ThreadRewindReceipt {
+        let body: JSON = .object([
+            "requestId": .string(requestId),
+            "turnIndex": .number(Double(turnIndex)),
+            "mode": .string(mode.rawValue),
+        ])
+        return try await request(Self.threadRewindPath(threadId: threadId), body: body, method: "POST").decoded()
+    }
+
+    public func getSideChat(threadId: String) async throws -> SideChatGetResponse {
+        try await request(Self.sideChatPath(threadId: threadId)).decoded()
+    }
+
+    public func askSideChat(
+        threadId: String,
+        requestId: String,
+        question: String,
+        provider: String? = nil,
+        model: String? = nil
+    ) async throws -> SideChatAskResponse {
+        var fields: [String: JSON] = [
+            "requestId": .string(requestId),
+            "question": .string(question),
+        ]
+        if let provider, !provider.isEmpty { fields["provider"] = .string(provider) }
+        if let model, !model.isEmpty { fields["model"] = .string(model) }
+        return try await request(Self.sideChatPath(threadId: threadId), body: .object(fields), method: "POST").decoded()
+    }
+
+    public func promoteSideTurn(
+        threadId: String,
+        requestId: String,
+        sideTurnId: String,
+        mode: SideChatPromoteMode,
+        note: String? = nil
+    ) async throws -> SideChatPromoteResponse {
+        var fields: [String: JSON] = [
+            "requestId": .string(requestId),
+            "sideTurnId": .string(sideTurnId),
+            "mode": .string(mode.rawValue),
+        ]
+        if let note, !note.isEmpty { fields["note"] = .string(note) }
+        return try await request(Self.sideChatPromotePath(threadId: threadId), body: .object(fields), method: "POST").decoded()
+    }
+
+    public func sendThreadInput(
+        threadId: String,
+        requestId: String,
+        text: String,
+        submit: Bool = true
+    ) async throws -> ThreadInputReceipt {
+        let body: JSON = .object([
+            "requestId": .string(requestId),
+            "text": .string(text),
+            "submit": .bool(submit),
+        ])
+        return try await request(Self.threadInputPath(threadId: threadId), body: body, method: "POST").decoded()
+    }
+
+    public func listPrWatches(projectId: String) async throws -> PrWatchListResponse {
+        try await request(Self.prWatchListPath(projectId: projectId)).decoded()
+    }
+
+    public func registerPrWatch(
+        requestId: String,
+        projectId: String,
+        threadId: String?,
+        repoSlug: String,
+        branch: String,
+        prNumber: Int,
+        prePushConfirmed: Bool,
+        pollIntervalMs: Int = WaveP2Constants.prWatchPollIntervalMs,
+        maxCommentWakes: Int = WaveP2Constants.prWatchMaxCommentWakes
+    ) async throws -> PrWatchRegistration {
+        var fields: [String: JSON] = [
+            "requestId": .string(requestId),
+            "projectId": .string(projectId),
+            "repoSlug": .string(repoSlug),
+            "branch": .string(branch),
+            "prNumber": .number(Double(prNumber)),
+            "prePushConfirmed": .bool(prePushConfirmed),
+            "pollIntervalMs": .number(Double(pollIntervalMs)),
+            "maxCommentWakes": .number(Double(maxCommentWakes)),
+        ]
+        if let threadId, !threadId.isEmpty { fields["threadId"] = .string(threadId) }
+        return try await request("/pr-watch", body: .object(fields), method: "POST").decoded()
+    }
+
+    public func deletePrWatch(watchId: String) async throws -> Bool {
+        try await request(Self.prWatchDeletePath(watchId: watchId), method: "DELETE")["removed"].bool
+    }
 }

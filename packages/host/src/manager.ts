@@ -861,7 +861,10 @@ export class Manager {
       if (!request.team && [...this.handoffProjects.values()].some(path => handoffPathsOverlap(path, realpathSync(project.path)))) throw new ContentError("This project is capturing an accepted team handoff");
       const rawProfile = sessionAgentProfile(this.config, request.provider, executionIdentity);
       if (!rawProfile) throw new Error("Provider is not configured on this host");
-      const { profile: configuredProfile, providerAccountEnv } = materializeSessionAccountProfile(this.config, rawProfile, accountGate.selection);
+      const postAdmitGate = resolveSessionAccountGate(this.config, this.key, this.providerAccounts, { provider: request.provider, project, accountId: request.accountId, providerInstanceId: request.providerInstanceId, teamModelProfile: request.teamModelProfile });
+      if (postAdmitGate.registry) this.providerAccounts = postAdmitGate.registry;
+      const activeSelection = postAdmitGate.selection;
+      const { profile: configuredProfile, providerAccountEnv } = materializeSessionAccountProfile(this.config, rawProfile, activeSelection);
       if (request.provider === "antigravity") assertFreshAntigravityProfile(configuredProfile);
       const openCodeLaunch = reviewerCommand("opencode", configuredProfile);
       const openCode = request.provider === "opencode" && (request.localUi || request.team || request.teamModelProfile) ? await readOpenCodeVersion(openCodeLaunch) : undefined;
@@ -892,8 +895,8 @@ export class Manager {
         ...(request.spritePreviewUrl ? { spritePreviewUrl: request.spritePreviewUrl } : {}),
         ...(request.resumedFrom ? { resumedFrom: request.resumedFrom, resumeNativeSession: request.resumeNativeSession } : {}),
         provider: request.provider,
-        ...(accountGate.selection
-          ? { accountId: accountGate.selection.accountId, providerInstanceId: accountGate.selection.providerInstanceId, continuationId: accountGate.selection.continuationId, quotaPoolId: accountGate.selection.quotaPoolId, accountBindingVersion: accountGate.selection.bindingVersion }
+        ...(activeSelection
+          ? { accountId: activeSelection.accountId, providerInstanceId: activeSelection.providerInstanceId, continuationId: activeSelection.continuationId, quotaPoolId: activeSelection.quotaPoolId, accountBindingVersion: activeSelection.bindingVersion }
           : { ...(request.teamModelProfile?.accountId ? { accountId: request.teamModelProfile.accountId } : {}), ...(request.teamModelProfile?.providerInstanceId ? { providerInstanceId: request.teamModelProfile.providerInstanceId } : {}), ...(request.teamModelProfile?.quotaPoolId ? { quotaPoolId: request.teamModelProfile.quotaPoolId } : {}) }),
         model: nativeOpenCode ? nativeOpenCode.model : (request.model ?? launchModel(request, profile)),
         title: request.title,

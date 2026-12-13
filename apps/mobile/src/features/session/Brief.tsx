@@ -63,6 +63,7 @@ import { StatePill } from "../../components/StatePill";
 import { theme } from "../../theme";
 import { DictationNotice } from "../../dictation/DictationControls";
 import { useDictation } from "../../dictation/useDictation";
+import { WaveP2Controls, foldPasteChange, sendComposedWithChips, type ComposerQuoteChip } from "./WaveP2Sheet";
 import { ROLE_NAMES } from "../teams/model";
 import { MissionManagedLine } from "../board/MissionManagedLine";
 import { HaltBanner } from "../halt/HaltBanner";
@@ -169,7 +170,8 @@ export function Brief({
     : running && session?.attention.state === "unavailable"
       ? "This session predates the Brief. Use the terminal to type."
       : undefined;
-  const canSend = canSteer && !session?.team && !blocked && !steering.busy && Boolean(steering.text.trim());
+  const [p2, setP2] = useState<{ chips: ComposerQuoteChip[]; busy: boolean; epoch: number }>({ chips: [], busy: false, epoch: 0 });
+  const canSend = canSteer && !session?.team && !blocked && !steering.busy && !p2.busy && Boolean(steering.text.trim() || p2.chips.length);
   const composerShown = me !== null && me.role !== "viewer" && running && !missionId && !session?.team;
   const fieldShown = composerShown && controlled;
   const dictation = useDictation({
@@ -181,7 +183,12 @@ export function Brief({
   });
   function send() {
     if (!canSend) return;
-    void steering.send();
+    if (!p2.chips.length) { void steering.send(); return; }
+    setP2(prev => ({ ...prev, busy: true }));
+    void sendComposedWithChips(connection, thread?.id ?? session?.threadId ?? id, steering.text, p2.chips).then(
+      () => { steering.setText(""); setP2(prev => ({ chips: [], busy: false, epoch: prev.epoch + 1 })); refresh(); },
+      (error) => { setP2(prev => ({ ...prev, busy: false })); Alert.alert("Send failed", (error as Error).message); },
+    );
   }
   const controlGate =
     online && running && !controlled
@@ -667,6 +674,7 @@ export function Brief({
                   />
                 ) : null}
               </View>
+              <WaveP2Controls key={id} connection={connection} session={session} thread={thread} role={me?.role} online={online} chips={p2.chips} onChipsChange={chips => setP2(prev => ({ ...prev, chips }))} onApplyDraft={steering.setText} onRewound={() => { refresh(); setP2(prev => ({ ...prev, epoch: prev.epoch + 1 })); }} />
               {activePanel === "followups" ? <View style={s.panel}>
                 <View style={s.panelHead}>
                   <Text style={s.panelTitle}>Follow-Up Queue</Text>
@@ -800,7 +808,7 @@ export function Brief({
                 </View> : null}
               </View> : null}
             </View> : null}
-            {tab === "chat" ? <Conversation connection={connection} id={id} onStaleChange={setConversationStale} /> : tab === "files" ? <Files connection={connection} id={id} online={online} /> : <>
+            {tab === "chat" ? <Conversation key={p2.epoch} connection={connection} id={id} onStaleChange={setConversationStale} /> : tab === "files" ? <Files connection={connection} id={id} online={online} /> : <>
             {moments.length ? (
               <View>
                 {moments.map((m) => (
@@ -842,10 +850,10 @@ export function Brief({
               blockedPlaceholder={
                 session.attention.prompt ? undefined : "Type in the terminal"
               }
-              busy={steering.busy}
+              busy={steering.busy || p2.busy}
               pending={steering.pending}
               text={steering.text}
-              onChangeText={steering.setText}
+              onChangeText={text => foldPasteChange(steering.text, text, steering.setText, chip => setP2(prev => ({ ...prev, chips: [...prev.chips, chip] })))}
               onSend={send}
               onInterrupt={() => void steering.sendKey("interrupt")}
               dictation={dictation}

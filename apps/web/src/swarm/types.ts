@@ -31,9 +31,10 @@ export type SwarmTeam = {
   goal?: { id: string; cycle: number };
   lineup?: { coordinator: { tier?: "light" | "strong" } };
   members: SwarmMember[]; tasks: SwarmTask[];
-  checks: { status: "running" | "passed" | "failed" | "interrupted"; revision: number }[];
+  checks: { status: "running" | "passed" | "failed" | "interrupted"; revision: number; phase?: string }[];
   decisions: { id: string; revision: number; answer?: string }[];
-  discovery?: { revision: number }; review?: { revision: number }; pullRequest?: unknown; deliveryReceipt?: unknown;
+  objective?: string;
+  discovery?: { revision: number }; review?: { revision: number; verdict?: "approved" | "changes-requested" }; pullRequest?: unknown; deliveryReceipt?: unknown;
   permissions?: { maxDecisions: number }; permissionsRevokedAt?: string;
   permissionDecisions?: { targetSessionId: string; promptId: number; status: string }[];
   usage?: { total: UsageTotals; unmeasuredMembers?: number };
@@ -54,8 +55,48 @@ export type SwarmInput = {
   teams: SwarmTeam[];
   missions: SwarmMission[];
   providerCapabilities?: Record<string, ProviderCapabilities>;
+  host?: SwarmHost;
   now: number;
 };
+export type SwarmHost = { environment?: string; alwaysOn?: boolean };
+
+export const SWARM_VIEWS = ["hive", "lanes", "wall", "graph"] as const;
+export type SwarmViewName = typeof SWARM_VIEWS[number];
+
+export type ModelFamily = "claude" | "codex" | "gemini" | "opencode" | "grok" | "other";
+export const FAMILY_LABEL: Record<ModelFamily, string> = {
+  claude: "Claude", codex: "Codex", gemini: "Gemini", opencode: "OpenCode", grok: "Grok", other: "Other model",
+};
+export type Honesty = "host-receipt" | "agent-claim";
+export const HONESTY_LABEL: Record<Honesty, string> = { "host-receipt": "[host receipt]", "agent-claim": "[agent claim]" };
+export type Health = "stalled" | "spinner-only" | "provider-limit";
+export type SpriteHabitatState = "forking" | "awake" | "asleep" | "held";
+export type Habitat =
+  | { kind: "infinitebox" }
+  | { kind: "sprite"; state: SpriteHabitatState; spriteName?: string; previewUrl?: string }
+  | { kind: "laptop"; online: boolean; alwaysOn: boolean };
+
+export const SWARM_MILESTONE_KINDS = [
+  "brief-posted", "sprite-forked", "mention", "prompt-opened", "account-rotated", "sprite-slept", "check-receipt", "verdict",
+] as const;
+export type SwarmMilestoneKind = typeof SWARM_MILESTONE_KINDS[number];
+export type FrameAuthority = "host-receipt" | "agent-claim" | "owner";
+export interface SwarmMilestoneFrame {
+  id: string;
+  seq: number;
+  at: string;
+  kind: SwarmMilestoneKind;
+  authority: FrameAuthority;
+  swarmId: string;
+  unitId?: string;
+  memberId?: string;
+  sessionId?: string;
+  mentions?: string[];
+  summary: string;
+  previewUrl?: string;
+  screenshotUrl?: string;
+  editedFiles?: string[];
+}
 
 export const AGENT_STATES = ["needs-you", "in-review", "working", "waiting", "queued", "reported", "stopped", "fault"] as const;
 export type AgentState = typeof AGENT_STATES[number];
@@ -100,6 +141,9 @@ export interface Agent {
   lastActivityAt?: string;
   since?: string;
   costUsd?: number;
+  family?: ModelFamily;
+  habitat?: Habitat;
+  honesty?: Honesty;
 }
 
 type UnitBase = {
@@ -125,6 +169,8 @@ type UnitBase = {
   headCommit?: string;
   tasks: SwarmTask[];
   waitReasons: SwarmWaitReason[];
+  objective?: string;
+  receipt?: boolean;
 };
 
 export type LiveUnit = UnitBase & {

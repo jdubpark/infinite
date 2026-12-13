@@ -57,6 +57,7 @@ export type ThreadReceiptKind =
   | "account-rotated"
   | "handoff-injected"
   | "thread-moved"
+  | "thread-rewound"
   | "sprite-attached"
   | "sprite-slept"
   | "sprite-woke";
@@ -72,6 +73,7 @@ export interface ThreadTimelineReceipt {
   resumedMode?: "native" | "context-handoff" | "delta-handoff";
   milestone?: MoveMilestone;
   transferKey?: string;
+  preAuthorized?: boolean;
 }
 
 export type HandoffDeliveryStatus = "pending" | "injected" | "inline";
@@ -343,13 +345,13 @@ export interface FollowUpQueueState {
 export const followUpCreateSchema = z.object({
   requestId: z.string().min(1).max(120),
   revision: z.number().int().min(1).default(1),
-  text: z.string().min(1).max(24000),
+  text: z.string().min(1).max(524288),
   mode: z.enum(["queue", "steer"]).default("queue"),
 }).strict();
 
 export const followUpPatchSchema = z.object({
   revision: z.number().int().min(1),
-  text: z.string().min(1).max(24000).optional(),
+  text: z.string().min(1).max(524288).optional(),
   mode: z.enum(["queue", "steer"]).optional(),
   position: z.number().int().min(0).optional(),
 }).strict();
@@ -362,7 +364,7 @@ export const threadSwitchRequestSchema = z.object({
   model: z.string().min(1).max(120).optional(),
   effort: effortLevelSchema.optional(),
   executionLocation: z.enum(["cloud", "laptop", "sprite"]).optional(),
-  prompt: z.string().max(24000).optional(),
+  prompt: z.string().max(524288).optional(),
   reason: z.string().max(500).optional(),
 }).strict();
 

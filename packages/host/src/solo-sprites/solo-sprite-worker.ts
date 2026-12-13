@@ -585,9 +585,28 @@ export class SoloSpriteSessionRuntime {
   private handleExecExited(exitCode: number): void {
     if (this.state.status === "exited" || this.state.status === "recording-error") return;
     this.stopped = true;
+    this.intentionalDisconnect = true;
+    this.unsubscribeService?.();
+    this.unsubscribeService = undefined;
     this.clearTimers();
     try { this.flushOutputSync(); this.markExited(exitCode); } catch { this.recordingFailure(); }
-    this.onExit?.(exitCode);
+    this.detachExecSocket();
+    const finishExit = () => {
+      void this.closeServerAndExit(exitCode);
+    };
+    if (this.spriteState === "online" && this.onIdleSleep) {
+      void Promise.resolve(this.onIdleSleep(this.session.id))
+        .then(slept => {
+          if (slept) {
+            this.applySpriteRecord(slept);
+            try { this.persist(); } catch {}
+          }
+        })
+        .catch(() => {})
+        .finally(finishExit);
+      return;
+    }
+    finishExit();
   }
 
   private async ensureOnlineAndAttached(): Promise<void> {
@@ -660,7 +679,7 @@ export class SoloSpriteSessionRuntime {
       socket.on("error", () => {});
       socket.on("data", async chunk => {
         data += chunk;
-        if (data.length > 96 * 1024) return socket.destroy();
+        if (data.length > 1024 * 1024) return socket.destroy();
         const end = data.indexOf("\n");
         if (end < 0) return;
         socket.pause();

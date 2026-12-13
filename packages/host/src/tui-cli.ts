@@ -47,8 +47,10 @@ import { createObserverMemory, deriveOpenPrompt, formatFocusedStatusCells, obser
 import { sameProjectTarget } from "./tui-project-helpers.js";
 import { renderTuiFrame } from "./tui-render.js";
 import { buildOverlayView, createInitialTuiState, reduceTuiInput } from "./tui-state.js";
+import { executeSwarmSlashCommand, loadSwarmEntryDetail, syncBackgroundTuiState } from "./tui-swarm.js";
 import type { TuiEffect, TuiOpenPrompt, TuiPendingMutation, TuiTaskFocus } from "./tui-types.js";
-import { enrichSessionLaunchMutation, handleWaveP1SlashCommand, parseWaveP1SessionArgs, syncWaveP1State } from "./tui-wave-p1.js";
+import { enrichSessionLaunchMutation, handleWaveP1SlashCommand, parseWaveP1SessionArgs } from "./tui-wave-p1.js";
+import { handleWaveP2SlashCommand } from "./tui-wave-p2.js";
 
 export interface InteractiveTuiRuntime {
   input?: NodeJS.ReadableStream & { isTTY?: boolean; setRawMode?: (mode: boolean) => void };
@@ -111,6 +113,7 @@ export async function runInteractiveTui(
   let terminalEntered = false;
   let mutationInFlight = false;
   let commandFailed = false;
+  let nonTtySwarmJson: Record<string, unknown> | undefined;
   let syncGeneration = 0;
   let wakePoll = new AbortController();
   let escapeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -205,10 +208,8 @@ export async function runInteractiveTui(
       },
       nextCells,
     );
-    const p1Patch = await syncWaveP1State(api, state, abort.signal).catch(() => ({}));
-    if (myGen === syncGeneration && Object.keys(p1Patch).length > 0) {
-      state = { ...state, ...p1Patch };
-    }
+    const bgPatch = await syncBackgroundTuiState(api, state, teamEntryCaches, abort.signal).catch(() => ({}));
+    if (myGen === syncGeneration && Object.keys(bgPatch).length > 0) state = { ...state, ...bgPatch };
   };
 
   const runMutation = async (mutation: TuiPendingMutation) => {
@@ -366,13 +367,15 @@ export async function runInteractiveTui(
       paint();
       return;
     }
-    const p1Result = await handleWaveP1SlashCommand(api, state, name, trimmedArg, commandLabel, abort.signal);
-    if (p1Result.handled) {
-      syncGeneration += 1;
-      state = p1Result.state;
-      paint();
-      if (p1Result.refreshSnapshot) { await syncSnapshot().catch(() => {}); paint(); }
-      return;
+    for (const waveHandler of [handleWaveP1SlashCommand, handleWaveP2SlashCommand]) {
+      const waveResult = await waveHandler(api, state, name, trimmedArg, commandLabel, abort.signal);
+      if (waveResult.handled) {
+        syncGeneration += 1;
+        state = waveResult.state;
+        paint();
+        if (waveResult.refreshSnapshot) { await syncSnapshot().catch(() => {}); paint(); }
+        return;
+      }
     }
 
     switch (name) {
@@ -525,6 +528,13 @@ export async function runInteractiveTui(
       case "logs": {
         if (!state.focus) throw new Error(`Focus a task first, then run /${name}.`);
         await openWatchSurface(state.focus, name);
+        return;
+      }
+      case "swarm": {
+        const res = await executeSwarmSlashCommand(api, state, trimmedArg, commandLabel, { tty, json }, teamEntryCaches, abort.signal);
+        state = res.state;
+        if (res.jsonSummary) nonTtySwarmJson = res.jsonSummary;
+        paint();
         return;
       }
       case "board": {
@@ -747,7 +757,7 @@ export async function runInteractiveTui(
         case "focus-task": {
           syncGeneration += 1;
           state = appendTuiCells(
-            { ...state, focus: effect.task, openPrompt: null, selectedSessionId: effect.task.kind === "session" ? effect.task.id : undefined, statusNotice: `Focused ${effect.task.kind} ${shortTuiId(effect.task.id)}.` },
+            { ...state, focus: effect.task, openPrompt: null, selectedSessionId: effect.task.kind === "session" ? effect.task.id : undefined, statusNotice: effect.statusNotice ?? `Focused ${effect.task.kind} ${shortTuiId(effect.task.id)}.` },
             [tuiCell("system-notice", `Focused ${effect.task.kind} ${shortTuiId(effect.task.id)} "${effect.task.title}" (${effect.task.projectLabel}).`)],
           );
           paint();
@@ -763,7 +773,8 @@ export async function runInteractiveTui(
               ...state,
               focus: resolved.focus,
               openPrompt: resolved.prompt,
-              statusNotice: "Type an option number or answer and press Enter.",
+              ...(resolved.focus.kind === "session" ? { selectedSessionId: resolved.focus.id } : {}),
+              statusNotice: effect.statusNotice ?? "Type an option number or answer and press Enter.",
             },
             [
               tuiCell(
@@ -777,6 +788,16 @@ export async function runInteractiveTui(
           );
           paint();
           await syncSnapshot();
+          paint();
+          return;
+        }
+        case "swarm-sync": {
+          await syncSnapshot().catch(() => {});
+          paint();
+          return;
+        }
+        case "swarm-load-detail": {
+          state = await loadSwarmEntryDetail(api, state, effect.runId, effect.entryId, abort.signal);
           paint();
           return;
         }
@@ -876,7 +897,7 @@ export async function runInteractiveTui(
     if (initialInput) {
       await applyEffect(effectFromInitialInput(state, initialInput));
     }
-    emitNonTtyTuiOutput(state, selectedProjectOf(state), initialInput, json, commandFailed, writeOut);
+    emitNonTtyTuiOutput(state, selectedProjectOf(state), initialInput, json, commandFailed, writeOut, nonTtySwarmJson);
     return true;
   }
 

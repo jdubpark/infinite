@@ -675,3 +675,258 @@ export type RepairLoopReport = {
   totals: RepairLoopTotals;
   loops: RepairLoopSample[];
 };
+
+export const FOLDED_PASTE_THRESHOLD_BYTES = 32 * 1024;
+export const PR_WATCH_POLL_INTERVAL_MS = 2 * 60_000;
+export const PR_WATCH_MAX_COMMENT_WAKES = 10;
+
+export type TurnCheckpointFileStatus = "added" | "modified" | "deleted" | "renamed";
+export type TurnCheckpointFileEntry = {
+  path: string;
+  previousPath?: string;
+  status: TurnCheckpointFileStatus;
+};
+export type TurnCheckpointRecord = {
+  id: string;
+  threadId: string;
+  sessionId: string;
+  projectId: string;
+  cwd: string;
+  turnIndex: number;
+  baselineRef: string;
+  baselineCommit: string;
+  postTurnRef?: string;
+  postTurnCommit?: string;
+  headCommitBefore: string;
+  headCommitAfter?: string;
+  turnFiles: TurnCheckpointFileEntry[];
+  excludedExternalPaths: string[];
+  createdAt: string;
+  completedAt?: string;
+  stale?: boolean;
+  staleReason?: string;
+};
+export type TurnDiffFilePatch = {
+  path: string;
+  previousPath?: string;
+  status: TurnCheckpointFileStatus;
+  patch: string;
+};
+export type TurnDiffResult = {
+  threadId: string;
+  turnIndex: number;
+  checkpointId: string;
+  baselineCommit: string;
+  postTurnCommit: string;
+  files: TurnDiffFilePatch[];
+  excludedExternalPaths: string[];
+  stale: boolean;
+};
+export type ThreadRewindMode = "conversation-only" | "conversation-and-files";
+export type ThreadRewindRequest = {
+  requestId: string;
+  turnIndex: number;
+  mode: ThreadRewindMode;
+};
+export type ThreadRewindReceipt = {
+  id: string;
+  requestId: string;
+  threadId: string;
+  sessionId: string;
+  toTurnIndex: number;
+  mode: ThreadRewindMode;
+  restoredCommit?: string;
+  invalidatedCheckpointIds: string[];
+  invalidatedCheckReceiptIds: string[];
+  rewoundAt: string;
+  summary: string;
+};
+export type ThreadCheckpointsResponse = {
+  checkpoints: TurnCheckpointRecord[];
+  staleCheckReceiptIds: string[];
+  rewindReceipts: ThreadRewindReceipt[];
+};
+export type SideChatTurn = {
+  id: string;
+  requestId?: string;
+  role: "user" | "assistant";
+  text: string;
+  at: string;
+  promotedAt?: string;
+  promotedRequestId?: string;
+};
+export type SideChatRecord = {
+  id: string;
+  threadId: string;
+  sessionId: string;
+  projectId: string;
+  cwd: string;
+  pinnedBaseCommit: string;
+  provider: string;
+  model?: string;
+  readOnlyVerified: boolean;
+  turns: SideChatTurn[];
+  createdAt: string;
+  updatedAt: string;
+};
+export type SideChatAskRequest = {
+  requestId: string;
+  question: string;
+  provider?: "claude" | "codex" | "grok" | "opencode" | "antigravity" | "demo";
+  model?: string;
+};
+export type SideChatPromoteMode = "queue" | "steer" | "input";
+export type SideChatPromoteRequest = {
+  requestId: string;
+  sideTurnId: string;
+  mode: SideChatPromoteMode;
+  note?: string;
+};
+export type SideChatPromoteResponse = {
+  sideChat: SideChatRecord;
+  promoted: { mode: string; requestId: string };
+};
+export type PrWatchRegisterInput = {
+  requestId: string;
+  projectId: string;
+  threadId?: string;
+  repoSlug: string;
+  branch: string;
+  prNumber: number;
+  prePushConfirmed: boolean;
+  pollIntervalMs?: number;
+  maxCommentWakes?: number;
+};
+export type PrWatchRegistration = {
+  id: string;
+  projectId: string;
+  threadId?: string;
+  repoSlug: string;
+  branch: string;
+  prNumber: number;
+  prePushConfirmed: boolean;
+  pollIntervalMs: number;
+  maxCommentWakes: number;
+  commentWakesEmitted: number;
+  lastSeenCommentId?: string;
+  lastCheckedAt?: string;
+  active: boolean;
+  exhaustedReason?: string;
+  createdAt: string;
+  updatedAt: string;
+};
+export type ComposerChipKind = "diff-quote" | "assistant-cite" | "folded-paste";
+export type ComposerQuoteChip = {
+  id: string;
+  kind: ComposerChipKind;
+  label: string;
+  filePath?: string;
+  startLine?: number;
+  endLine?: number;
+  turnIndex?: number;
+  content: string;
+  byteLength: number;
+};
+
+const utf8Encoder = new TextEncoder();
+
+export function utf8ByteLength(text: string): number {
+  return utf8Encoder.encode(text).length;
+}
+
+export function shouldAutoFoldPaste(text: string): boolean {
+  return utf8ByteLength(text) >= FOLDED_PASTE_THRESHOLD_BYTES;
+}
+
+export function renderComposerPromptWithChips(prompt: string, chips: readonly ComposerQuoteChip[]): string {
+  if (!chips.length) return prompt;
+  const blocks = chips.map(chip => {
+    if (chip.kind === "diff-quote") {
+      const range = chip.startLine !== undefined
+        ? `:${chip.startLine}${chip.endLine && chip.endLine !== chip.startLine ? `-${chip.endLine}` : ""}`
+        : "";
+      const header = `[Quoted diff ${chip.filePath ?? chip.label}${range}]`;
+      return `${header}\n\`\`\`diff\n${chip.content}\n\`\`\``;
+    }
+    if (chip.kind === "assistant-cite") {
+      const turnTag = chip.turnIndex !== undefined ? ` (turn #${chip.turnIndex})` : "";
+      return `[Cited assistant context: ${chip.label}${turnTag}]\n> ${chip.content.split(/\r?\n/).join("\n> ")}`;
+    }
+    return `[Folded paste attachment: ${chip.label} (${chip.byteLength} bytes)]\n\`\`\`text\n${chip.content}\n\`\`\``;
+  });
+  const trimmed = prompt.trim();
+  return trimmed ? `${blocks.join("\n\n")}\n\n${trimmed}` : blocks.join("\n\n");
+}
+
+export function listThreadCheckpoints(threadId: string, request: Api = api): Promise<ThreadCheckpointsResponse> {
+  return request<ThreadCheckpointsResponse>(`/threads/${encodeURIComponent(threadId)}/checkpoints`);
+}
+
+export function getTurnDiff(threadId: string, turnIndex: number, request: Api = api): Promise<TurnDiffResult> {
+  return request<TurnDiffResult>(`/threads/${encodeURIComponent(threadId)}/checkpoints/${turnIndex}/diff`);
+}
+
+export function rewindThread(threadId: string, body: ThreadRewindRequest, request: Api = api): Promise<ThreadRewindReceipt> {
+  return request<ThreadRewindReceipt>(`/threads/${encodeURIComponent(threadId)}/rewind`, body);
+}
+
+export function getSideChat(threadId: string, request: Api = api): Promise<{ sideChat: SideChatRecord | null }> {
+  return request<{ sideChat: SideChatRecord | null }>(`/threads/${encodeURIComponent(threadId)}/side`);
+}
+
+export function askSideChat(
+  threadId: string,
+  body: SideChatAskRequest,
+  request: Api = api,
+): Promise<{ sideChat: SideChatRecord; turn: SideChatTurn }> {
+  return request<{ sideChat: SideChatRecord; turn: SideChatTurn }>(`/threads/${encodeURIComponent(threadId)}/side`, body);
+}
+
+export function promoteSideTurn(
+  threadId: string,
+  body: SideChatPromoteRequest,
+  request: Api = api,
+): Promise<SideChatPromoteResponse> {
+  return request<SideChatPromoteResponse>(`/threads/${encodeURIComponent(threadId)}/side/promote`, body);
+}
+
+export function sendThreadInput(
+  threadId: string,
+  body: { requestId: string; text: string; submit?: boolean },
+  request: Api = api,
+): Promise<{ state: string }> {
+  return request<{ state: string }>(`/threads/${encodeURIComponent(threadId)}/input`, body);
+}
+
+export function listPrWatches(projectId?: string, request: Api = api): Promise<{ watches: PrWatchRegistration[] }> {
+  const query = projectId ? `?projectId=${encodeURIComponent(projectId)}` : "";
+  return request<{ watches: PrWatchRegistration[] }>(`/pr-watch${query}`);
+}
+
+export function registerPrWatch(body: PrWatchRegisterInput, request: Api = api): Promise<PrWatchRegistration> {
+  return request<PrWatchRegistration>("/pr-watch", body);
+}
+
+export function deletePrWatch(watchId: string, request: Api = api): Promise<{ removed: boolean }> {
+  return request<{ removed: boolean }>(`/pr-watch/${encodeURIComponent(watchId)}`, undefined, "DELETE");
+}
+
+export type ThreadObjectiveHeader = {
+  objective: string;
+  acceptedConstraints: string[];
+  activeFiles?: string[];
+  currentBranch?: string;
+};
+
+export type ThreadPolicyUpdateInput = {
+  autoRotateEnabled?: boolean;
+  objectiveHeader?: ThreadObjectiveHeader;
+};
+
+export function updateThreadPolicy(
+  threadId: string,
+  body: ThreadPolicyUpdateInput,
+  request: Api = api,
+): Promise<Thread> {
+  return request<Thread>(`/threads/${encodeURIComponent(threadId)}`, body, "PUT");
+}

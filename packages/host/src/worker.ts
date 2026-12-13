@@ -1180,7 +1180,7 @@ const server = createServer((socket) => {
   socket.on("error", () => {});
   socket.on("data", async (chunk) => {
     data += chunk;
-    if (data.length > 96 * 1024) return socket.destroy();
+    if (data.length > 1024 * 1024) return socket.destroy();
     const end = data.indexOf("\n");
     if (end < 0) return;
     socket.pause();
@@ -1314,7 +1314,7 @@ const server = createServer((socket) => {
         if (
           request.op === "input" &&
           (typeof request.text !== "string" ||
-            request.text.length > 32000 ||
+            request.text.length > 524288 ||
             /[\x00-\x08\x0b-\x1f\x7f]/.test(request.text))
         )
           throw new Error("Input contains terminal control characters");

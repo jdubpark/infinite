@@ -1,9 +1,9 @@
 import { approvalOwner } from "./approval";
 import {
   AGENT_STATES, STAGES,
-  type Agent, type AgentState, type Ghost, type Hold, type MissionSwarm, type QuietUnit, type RoleCode, type Stage,
-  type Swarm, type SwarmInput, type SwarmMember, type SwarmMission, type SwarmModel, type SwarmSession,
-  type SwarmTeam, type SwarmTask, type TeamSwarm, type Terminal, type TeamStatus, type Unit,
+  type Agent, type AgentState, type Ghost, type Habitat, type Health, type Hold, type MissionSwarm, type ModelFamily, type QuietUnit,
+  type RoleCode, type Stage, type Swarm, type SwarmHost, type SwarmInput, type SwarmMember, type SwarmMission, type SwarmModel,
+  type SwarmSession, type SwarmTeam, type SwarmTask, type TeamSwarm, type Terminal, type TeamStatus, type Unit,
 } from "./types";
 
 type Attention = NonNullable<SwarmSession["attention"]>;
@@ -59,6 +59,56 @@ function orderWaitReasons<T extends { kind: string }>(reasons: readonly T[]): T[
 }
 
 const timeOf = (iso: string | undefined) => (iso === undefined ? 0 : Date.parse(iso) || 0);
+
+export function modelFamily(provider: string, model?: string): ModelFamily {
+  const text = `${provider} ${model ?? ""}`.toLowerCase();
+  if (/claude|opus|sonnet|haiku|fable/.test(text)) return "claude";
+  if (/codex|astra|gpt|sol\b|luna/.test(text)) return "codex";
+  if (/gemini|antigravity|neon|hydrogen|carbon/.test(text)) return "gemini";
+  if (/opencode|muse|deepseek/.test(text)) return "opencode";
+  if (/grok/.test(text)) return "grok";
+  return "other";
+}
+
+export function safePreviewUrl(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  try {
+    const url = new URL(raw);
+    return url.protocol === "http:" || url.protocol === "https:" ? raw : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function habitatOf(session: SwarmSession | undefined, host?: SwarmHost): Habitat {
+  const execution = session?.execution;
+  if (execution?.location === "sprite" || session?.executionLocation === "sprite") {
+    const sprite = execution?.location === "sprite" ? execution : undefined;
+    const raw = sprite?.state ?? (session?.status === "starting" ? "forking" : "online");
+    const state = raw === "forking" ? "forking" : raw === "warm" || raw === "cold" ? "asleep" : raw === "online" ? "awake" : "held";
+    return { kind: "sprite", state, spriteName: sprite?.spriteName ?? session?.spriteName,
+      previewUrl: state === "awake" ? safePreviewUrl(sprite?.previewUrl ?? session?.spritePreviewUrl) : undefined };
+  }
+  if (execution?.location === "laptop" || session?.executionLocation === "laptop")
+    return { kind: "laptop", online: execution ? execution.state === "online" : true, alwaysOn: host?.alwaysOn !== false };
+  if (host?.environment === "local") return { kind: "laptop", online: true, alwaysOn: host.alwaysOn === true };
+  return { kind: "infinitebox" };
+}
+
+export function agentHealth(agent: Pick<Agent, "stalled" | "spinnerOnly" | "limited">): Health[] {
+  return [agent.stalled ? "stalled" : "", agent.spinnerOnly ? "spinner-only" : "", agent.limited ? "provider-limit" : ""]
+    .filter((value): value is Health => value !== "");
+}
+
+export type ReceiptCheck = { status: string; phase?: string };
+
+export function hostReceipt(reviewApproved: boolean, checks: readonly ReceiptCheck[]): boolean {
+  const blocking = checks.some(check => check.status === "failed" || check.status === "running" || check.status === "interrupted");
+  const passed = checks.some(check => check.status === "passed" && check.phase !== "setup");
+  return reviewApproved && passed && !blocking;
+}
+
+const RECEIPT_ROLES = new Set<RoleCode>(["IM", "IN"]);
 const isFault = (attention?: Attention) => attention?.state === "recording-error" || attention?.state === "unavailable";
 
 function memberState(status: string, attention: Attention | undefined, owner: Owner): AgentState {
@@ -112,7 +162,7 @@ const stageIndex = (stage: Stage | undefined) => (stage === undefined ? STAGES.l
 function sessionAgent(args: {
   id: string; swarmId: string; unitId?: string; projectId?: string; role: RoleCode; stage?: Stage; state: AgentState; earlier: boolean;
   session?: SwarmSession; title: string; provider: string; providerCapabilities?: SwarmInput["providerCapabilities"];
-  model?: string; tier?: "light" | "strong"; taskId?: string; costUsd?: number;
+  model?: string; tier?: "light" | "strong"; taskId?: string; costUsd?: number; host?: SwarmHost;
 }): Agent {
   const attention = args.session?.attention;
   return {
@@ -138,6 +188,8 @@ function sessionAgent(args: {
     lastActivityAt: attention?.lastActivityAt,
     since: attention?.since,
     costUsd: args.costUsd,
+    family: modelFamily(args.provider, args.model),
+    habitat: habitatOf(args.session, args.host),
   };
 }
 
@@ -148,6 +200,7 @@ function memberAgent(
   swarmId: string,
   sessions: Map<string, SwarmSession>,
   providerCapabilities?: SwarmInput["providerCapabilities"],
+  host?: SwarmHost,
 ): Agent {
   const session = sessions.get(member.sessionId);
   const attention = session?.attention;
@@ -156,7 +209,7 @@ function memberAgent(
     id: member.memberId, swarmId, unitId: team.id, projectId: team.projectId, role: role.code, stage: role.stage,
     state: memberState(member.status, attention, owner), earlier: member.revision !== team.revision, session,
     title: member.title, provider: member.provider ?? team.provider, providerCapabilities, model: member.modelProfile?.label,
-    tier: member.modelProfile?.tier, taskId: member.taskId, costUsd: member.usage?.cost,
+    tier: member.modelProfile?.tier, taskId: member.taskId, costUsd: member.usage?.cost, host,
   });
   return {
     ...agent,
@@ -185,16 +238,16 @@ function reachedStage(team: SwarmTeam, members: SwarmMember[], active: Stage | u
 
 function buildUnit(args: {
   team: SwarmTeam; swarmId: string; sessions: Map<string, SwarmSession>; managed: boolean; dependsOn: string[];
-  providerCapabilities?: SwarmInput["providerCapabilities"];
+  providerCapabilities?: SwarmInput["providerCapabilities"]; host?: SwarmHost;
 }): Unit {
-  const { team, swarmId, sessions, managed, dependsOn, providerCapabilities } = args;
+  const { team, swarmId, sessions, managed, dependsOn, providerCapabilities, host } = args;
   const shown = team.members.filter(member => member.revision === team.revision || member.status === "running" || member.status === "waiting");
   const agents: Agent[] = [];
   const side: Agent[] = [];
   for (const member of shown) {
     const role = ROLES.get(member.role);
     if (!role) continue;
-    const agent = memberAgent(team, member, role, swarmId, sessions, providerCapabilities);
+    const agent = memberAgent(team, member, role, swarmId, sessions, providerCapabilities, host);
     (role.code === "PR" ? side : agents).push(agent);
   }
   const byStage = (a: Agent, b: Agent) => stageIndex(a.stage) - stageIndex(b.stage);
@@ -208,6 +261,13 @@ function buildUnit(args: {
   const waiting = managed ? 0 : openDecisions;
   const hold = HOLD_BY_STATUS[team.status] ?? (waiting > 0 ? "input" : undefined);
   const currentChecks = team.checks.filter(check => check.revision === team.revision);
+  const checks = {
+    passed: currentChecks.filter(check => check.status === "passed").length,
+    failed: currentChecks.filter(check => check.status === "failed").length,
+    running: currentChecks.filter(check => check.status === "running").length,
+  };
+  const receipt = hostReceipt(team.review?.revision === team.revision && team.review?.verdict === "approved", currentChecks);
+  for (const agent of agents) if (agent.state === "reported") agent.honesty = receipt && RECEIPT_ROLES.has(agent.role) ? "host-receipt" : "agent-claim";
 
   const base = {
     id: team.id,
@@ -217,11 +277,7 @@ function buildUnit(args: {
     status: team.status,
     revision: team.revision,
     reached: reachedStage(team, team.members, active),
-    checks: {
-      passed: currentChecks.filter(check => check.status === "passed").length,
-      failed: currentChecks.filter(check => check.status === "failed").length,
-      running: currentChecks.filter(check => check.status === "running").length,
-    },
+    checks,
     workers: team.workers ? { running: team.workers.running, limit: team.workers.limit } : undefined,
     agents: live ? agents : [],
     side: live ? side : [],
@@ -236,6 +292,8 @@ function buildUnit(args: {
     headCommit: team.headCommit,
     tasks: team.tasks,
     waitReasons: orderWaitReasons(team.waitReasons ?? []),
+    objective: team.objective,
+    receipt,
   };
 
   if (live) {
@@ -285,7 +343,7 @@ export function buildSwarm(input: SwarmInput): SwarmModel {
         .filter(subtask => subtask.teamId === team.id)
         .flatMap(subtask => subtask.dependsOn)
         .flatMap(dep => mission.subtasks.find(subtask => subtask.id === dep)?.teamId ?? []);
-      return buildUnit({ team, swarmId: mission.id, sessions, managed: true, dependsOn, providerCapabilities: input.providerCapabilities });
+      return buildUnit({ team, swarmId: mission.id, sessions, managed: true, dependsOn, providerCapabilities: input.providerCapabilities, host: input.host });
     });
     const titles = new Map(mission.subtasks.map(subtask => [subtask.id, subtask.title]));
     const ghosts: Ghost[] = mission.subtasks.flatMap(subtask => {
@@ -302,7 +360,7 @@ export function buildSwarm(input: SwarmInput): SwarmModel {
         provider: coordinatorSession?.provider ?? mission.lineup?.coordinator.provider ?? "",
         providerCapabilities: input.providerCapabilities,
         model: mission.lineup?.coordinator.label, tier: mission.lineup?.coordinator.tier,
-        costUsd: coordinatorSession?.usage?.cost,
+        costUsd: coordinatorSession?.usage?.cost, host: input.host,
       }),
       sessionId: mission.coordinator.sessionId,
     } : undefined;
@@ -320,7 +378,7 @@ export function buildSwarm(input: SwarmInput): SwarmModel {
 
   for (const team of input.teams) {
     if (team.missionId !== undefined && missions.has(team.missionId)) continue;
-    const unit = buildUnit({ team, swarmId: team.id, sessions, managed: false, dependsOn: [], providerCapabilities: input.providerCapabilities });
+    const unit = buildUnit({ team, swarmId: team.id, sessions, managed: false, dependsOn: [], providerCapabilities: input.providerCapabilities, host: input.host });
     const swarm: TeamSwarm = {
       id: team.id, kind: "team", title: team.title, live: unit.live, units: [unit],
       waiting: 0, costUsd: team.usage?.total.cost, createdAt: team.createdAt,
@@ -335,6 +393,7 @@ export function buildSwarm(input: SwarmInput): SwarmModel {
     .map(session => sessionAgent({
       id: session.id, swarmId: "solo", projectId: session.projectId, role: "SO", state: soloState(session), earlier: false, session,
       title: session.title, provider: session.provider, providerCapabilities: input.providerCapabilities, costUsd: session.usage?.cost,
+      host: input.host,
     }));
   if (loose.length > 0) {
     built.push({
@@ -401,6 +460,22 @@ export function allAgents(swarm: Swarm): Agent[] {
     case "solo":
       return swarm.loose;
   }
+}
+
+export function restingSprites(sessions: SwarmSession[], model: SwarmModel, host?: SwarmHost): Agent[] {
+  const shown = new Set(model.live.flatMap(swarm => allAgents(swarm).map(agent => agent.sessionId ?? agent.id)));
+  return sessions
+    .filter(session => !session.archivedAt && !session.team && !session.managedBy && !shown.has(session.id)
+      && session.execution?.location === "sprite" && ["forking", "warm", "cold", "paused", "held"].includes(session.execution.state))
+    .map(session => {
+      const habitat = habitatOf(session, host);
+      const asleep = habitat.kind === "sprite" && habitat.state === "asleep";
+      return sessionAgent({
+        id: session.id, swarmId: "solo", projectId: session.projectId, role: "SO", earlier: false, session,
+        state: session.attention?.state === "needs-you" ? "needs-you" : habitat.kind === "sprite" && habitat.state === "forking" ? "queued" : asleep ? "waiting" : "fault",
+        title: session.title, provider: session.provider, costUsd: session.usage?.cost, host,
+      });
+    });
 }
 
 export function findAgent(model: SwarmModel, id: string): Agent | undefined {

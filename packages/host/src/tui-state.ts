@@ -1,4 +1,6 @@
 import { detectActiveMention, filterTasks, matchMentionTargets, matchSlashCommands, parseSlashInput } from "./tui-commands.js";
+import { createInitialSwarmBoardState, jumpNextApproval, reduceSwarmBoardInput, toggleSwarmBoardState } from "./tui-swarm.js";
+import { expandComposerPrompt, foldComposerPaste, popLastComposerChip } from "./tui-wave-p2.js";
 import type {
   TuiComposerState, TuiEffect, TuiHostSnapshot, TuiInputToken, TuiKeyName, TuiLaunchMode,
   TuiOverlayItem, TuiOverlayView, TuiProvider, TuiStashedDraft, TuiState, TuiTaskFilter, TuiTaskFocus, TuiTaskItem,
@@ -8,7 +10,7 @@ export const TUI_LAUNCH_MODES: readonly TuiLaunchMode[] = ["mission", "ask", "te
 const taskFilters: readonly TuiTaskFilter[] = ["all", "needs-input", "working", "review", "sessions", "ended"];
 
 function emptyComposer(history: string[] = []): TuiComposerState {
-  return { text: "", cursor: 0, history, historyIndex: null, savedDraft: "", pinnedContext: null, stashedDraft: null };
+  return { text: "", cursor: 0, history, historyIndex: null, savedDraft: "", pinnedContext: null, stashedDraft: null, chips: [] };
 }
 
 export function createInitialTuiState(
@@ -29,6 +31,7 @@ export function createInitialTuiState(
     statusNotice: "",
     composer: emptyComposer(),
     overlay: { kind: "none" },
+    swarmBoard: createInitialSwarmBoardState(),
     transcript: [],
     scrollLinesFromBottom: 0,
   };
@@ -124,7 +127,7 @@ function clearDraft(state: TuiState): TuiState {
 }
 
 function changeComposer(state: TuiState, rawComposer: TuiComposerState): TuiState {
-  const hasContent = rawComposer.text.trim().length > 0;
+  const hasContent = rawComposer.text.trim().length > 0 || (rawComposer.chips?.length ?? 0) > 0;
   const pinnedContext = !hasContent
     ? null
     : (rawComposer.pinnedContext ?? state.composer.pinnedContext ?? { focus: state.focus, openPrompt: state.openPrompt });
@@ -187,15 +190,15 @@ function lineEnd(text: string, cursor: number): number {
 }
 
 function moveInHistory(state: TuiState, direction: -1 | 1): TuiState {
-  const { history, historyIndex, text, savedDraft } = state.composer;
+  const { history, historyIndex, text, savedDraft, chips } = state.composer;
   const index = (historyIndex ?? history.length) + direction;
   if (index < 0 || index > history.length) return state;
   if (index === history.length) {
-    return changeComposer(state, { ...emptyComposer(history), text: savedDraft, cursor: savedDraft.length });
+    return changeComposer(state, { ...emptyComposer(history), text: savedDraft, cursor: savedDraft.length, chips: chips ?? [] });
   }
   const entry = history[index];
   return changeComposer(state, {
-    text: entry, cursor: entry.length, history, historyIndex: index, savedDraft: historyIndex === null ? text : savedDraft,
+    text: entry, cursor: entry.length, history, historyIndex: index, savedDraft: historyIndex === null ? text : savedDraft, chips: chips ?? [],
   });
 }
 
@@ -222,27 +225,29 @@ function submit(state: TuiState, raw: string, effect: TuiEffect): InputResult {
 }
 
 function submitDraft(state: TuiState): InputResult {
-  const { text, cursor, pinnedContext } = state.composer;
+  const { text, cursor, pinnedContext, chips = [] } = state.composer;
   const trimmed = text.trim();
-  if (!trimmed) return result(state);
+  if (!trimmed && chips.length === 0) return result(state);
   const pin = pinnedContext ?? { focus: state.focus, openPrompt: state.openPrompt };
   const parsed = parseSlashInput(trimmed);
   if (parsed) {
     const name = parsed.spec?.name ?? parsed.rawName;
+    const arg = chips.length > 0 ? expandComposerPrompt(parsed.arg, chips) : parsed.arg;
     return submit(state, trimmed, {
       kind: "run-command",
       name,
-      arg: parsed.arg,
+      arg,
       ...(name === "answer" ? { pinnedPrompt: pin.openPrompt, pinnedFocus: pin.focus } : {}),
     });
   }
   if (state.overlay.kind === "none" && text[cursor - 1] === "\\") {
     return result(replaceRange(state, cursor - 1, cursor, "\n"));
   }
-  if (trimmed === "?") return submit(state, trimmed, { kind: "run-command", name: "help", arg: "" });
-  return submit(state, trimmed, {
+  if (trimmed === "?" && chips.length === 0) return submit(state, trimmed, { kind: "run-command", name: "help", arg: "" });
+  const rawText = expandComposerPrompt(trimmed, chips);
+  return submit(state, rawText, {
     kind: "submit",
-    rawText: trimmed,
+    rawText,
     pinnedPrompt: pin.openPrompt,
     pinnedFocus: pin.focus,
   });
@@ -324,9 +329,10 @@ function editComposer(state: TuiState, key: TuiKeyName): TuiState {
 
 function globalShortcut(state: TuiState, key: TuiKeyName): InputResult | null {
   const { overlay, composer } = state;
+  const hasDraft = Boolean(composer.text || composer.chips?.length);
   switch (key) {
     case "ctrl-c":
-      if (!composer.text && overlay.kind === "none") return result(state, { kind: "quit" });
+      if (!hasDraft && overlay.kind === "none") return result(state, { kind: "quit" });
       return result({ ...clearDraft(state), statusNotice: "Cleared draft. Press Ctrl+C again or Ctrl+D to exit." });
     case "ctrl-d": return composer.text ? result(editComposer(state, "delete")) : result(state, { kind: "quit" });
     case "ctrl-n": return result(newTask(state, state.launchMode));
@@ -343,6 +349,11 @@ function globalShortcut(state: TuiState, key: TuiKeyName): InputResult | null {
     }
     case "ctrl-r": return result(state, { kind: "refresh" });
     case "ctrl-l": return result({ ...state, scrollLinesFromBottom: 0 });
+    case "alt-s": return toggleSwarmBoardState(state);
+    case "alt-j": {
+      const jumped = jumpNextApproval(state);
+      return { state: jumped.state, effects: jumped.effect ? [jumped.effect] : [] };
+    }
     default: return null;
   }
 }
@@ -374,7 +385,7 @@ const LOCK_ALLOWED_COMMANDS = new Set(["retry", "discard", "status", "help", "cl
 
 function restoreStashedComposer(baseState: TuiState, stashed: TuiStashedDraft | null | undefined): TuiState {
   const closed = closeOverlay(baseState);
-  if (!stashed || !stashed.text) {
+  if (!stashed || (!stashed.text && !(stashed.chips?.length))) {
     return { ...closed, composer: emptyComposer(closed.composer.history) };
   }
   return {
@@ -387,6 +398,7 @@ function restoreStashedComposer(baseState: TuiState, stashed: TuiStashedDraft | 
       savedDraft: "",
       pinnedContext: stashed.pinnedContext,
       stashedDraft: null,
+      chips: stashed.chips ?? [],
     },
   };
 }
@@ -422,6 +434,7 @@ function reduceLockedInput(state: TuiState, token: TuiInputToken): InputResult {
         text: composer.text,
         cursor: composer.cursor,
         pinnedContext: composer.pinnedContext ?? null,
+        chips: composer.chips ?? [],
       };
       return result(
         changeComposer(state, {
@@ -432,6 +445,7 @@ function reduceLockedInput(state: TuiState, token: TuiInputToken): InputResult {
           savedDraft: "",
           pinnedContext: null,
           stashedDraft: nextStash,
+          chips: [],
         }),
       );
     }
@@ -481,12 +495,18 @@ function reduceLockedInput(state: TuiState, token: TuiInputToken): InputResult {
 export function reduceTuiInput(state: TuiState, token: TuiInputToken): InputResult {
   const { overlay, composer } = state;
   const key = token.type === "key" ? token.key : null;
+  if (state.pendingMutation !== null) {
+    if (key === "page-up" || key === "page-down") {
+      const delta = key === "page-up" ? 10 : -10;
+      return result({ ...state, scrollLinesFromBottom: Math.max(0, state.scrollLinesFromBottom + delta) });
+    }
+    return reduceLockedInput(state, token);
+  }
+  const boardResult = reduceSwarmBoardInput(state, token);
+  if (boardResult) return boardResult;
   if (key === "page-up" || key === "page-down") {
     const delta = key === "page-up" ? 10 : -10;
     return result({ ...state, scrollLinesFromBottom: Math.max(0, state.scrollLinesFromBottom + delta) });
-  }
-  if (state.pendingMutation !== null) {
-    return reduceLockedInput(state, token);
   }
   if (key) {
     const shortcut = globalShortcut(state, key);
@@ -500,15 +520,36 @@ export function reduceTuiInput(state: TuiState, token: TuiInputToken): InputResu
   }
   if (key === "escape") {
     if (overlay.kind !== "none") return result(closeOverlay(state));
-    if (composer.text) return result(clearDraft(state));
+    if (composer.text || composer.chips?.length) {
+      const cleared = clearDraft(state);
+      return result(!composer.text && composer.chips?.length ? { ...cleared, statusNotice: "Cleared attachment chips." } : cleared);
+    }
     if (state.focus) return result({ ...state, focus: null, openPrompt: null, statusNotice: "Switched to new-task composer." });
     return result(state);
   }
   const picked = handlePicker(state, token);
   if (picked) return picked;
-  if (token.type === "text") return result(replaceRange(state, composer.cursor, composer.cursor, token.text));
+  if (token.type === "text") {
+    if (token.pasted) {
+      const folded = foldComposerPaste(composer, token.text);
+      if (folded.folded) {
+        return result({
+          ...changeComposer(state, folded.composer),
+          ...(folded.statusNotice ? { statusNotice: folded.statusNotice } : {}),
+        });
+      }
+    }
+    return result(replaceRange(state, composer.cursor, composer.cursor, token.text));
+  }
   if (token.key === "enter") return submitDraft(state);
-  if ((key === "tab" || key === "shift-tab") && !composer.text && overlay.kind === "none") {
+  if (key === "backspace" && !composer.text && (composer.chips?.length ?? 0) > 0 && overlay.kind === "none") {
+    const popped = popLastComposerChip(composer);
+    return result({
+      ...changeComposer(state, popped.composer),
+      ...(popped.removed ? { statusNotice: `Removed attachment chip [${popped.removed.label}].` } : {}),
+    });
+  }
+  if ((key === "tab" || key === "shift-tab") && !composer.text && !(composer.chips?.length) && overlay.kind === "none") {
     return result(newTask(state, cycle(TUI_LAUNCH_MODES, state.launchMode, key === "tab" ? 1 : -1)));
   }
   return result(editComposer(state, token.key));

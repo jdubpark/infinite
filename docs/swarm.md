@@ -1,22 +1,24 @@
 # Swarm view
 
-> **Scope note:** This page documents the read-only **web Swarm visualization** (`#/swarm`, `#/swarm/wall`, `#/swarm/graph`), its links into the **Team Run Inspector** (`#/teams/:id`) and **Mission Inspector** (`#/missions/:id`), and the **Decision Queue** (web `#/decisions` and mobile `/decisions`). For multi-agent orchestration lifecycles, mission-to-subteam scheduling, and the Blackboard, see [System Architecture](architecture.md#orchestration-stack-and-state-machines), [Teams](teams.md#team-runs), [Missions](missions.md), and [Blackboard and member entry tools](teams.md#blackboard-and-member-entry-tools).
+> **Scope note:** This page documents the **web Swarm visualization** (`#/swarm`, `#/swarm/hive`, `#/swarm/wall`, `#/swarm/graph`), its board drawer, its links into the **Team Run Inspector** (`#/teams/:id`) and **Mission Inspector** (`#/missions/:id`), and the **Decision Queue** (web `#/decisions` and mobile `/decisions`). For multi-agent orchestration lifecycles, mission-to-subteam scheduling, and the Blackboard, see [System Architecture](architecture.md#orchestration-stack-and-state-machines), [Teams](teams.md#team-runs), [Missions](missions.md), and [Blackboard and member entry tools](teams.md#blackboard-and-member-entry-tools).
 
 The Swarm view is the web client's landing page. It shows the agents on the
 active machine: how they are organised into teams and missions, what each one
-is doing now, and which parts of the code they are working in. It is
-read-only. Every mark opens the existing session or team page, where steering
-and answers stay.
+is doing now, and which parts of the code they are working in. The canvas is
+read-only. Every mark opens the existing session or team page, where answers
+stay. The board drawer is the one place in the view that sends anything: an
+owner or controller can steer a standalone team run from it.
 
 The phone shows the same host by project and workspace. The Swarm view shows
 it by agent.
 
 ## Views
 
-One model feeds three views. Switching between them does not refetch.
+One model feeds four views. Switching between them does not refetch.
 
 | View | Route | Shows |
 | --- | --- | --- |
+| Hive | `#/swarm/hive` | One hexagonal cluster per swarm: a coordinator or team hex at the centre, its workers around it, and a solo cluster for solo sessions and Sprite 2 threads. |
 | Lanes | `#/swarm` | One row per team run on seven fixed stage columns: plan, scout, build, integrate, check, review, ship. Agents sit on the stage of their role. |
 | Wall | `#/swarm/wall` | One fixed-size tile per agent: role, model, state, activity, tool in flight, cost. |
 | Graph | `#/swarm/graph` | Every live swarm beside the code areas its agents touched, with links between them. |
@@ -26,8 +28,129 @@ run, mission, or the solo group have no usage data, and a dash replaces it when
 no measured usage gives a figure.
 
 Controls float above the canvas as glass: the vitals strip, the view switch,
-the focus toggle, the legend, and the inspector. The `f` key hides the sidebar
-for wallboard use. Escape clears the selection.
+the board toggle, the focus toggle, the legend, and the inspector. The `f` key
+hides the sidebar for wallboard use. Escape clears the selection.
+
+## Hive
+
+The Hive draws each live swarm as a cluster of pointy-top hexagons on an axial
+grid.
+
+- A team run puts its team hex at the centre. The team hex shows the title,
+  status, and current-revision checks as passed/failed/running.
+- A mission puts its coordinator at the centre of the first cluster, with
+  queued or blocked subtasks that have no team yet as dashed hexes around it.
+  Each subteam gets its own cluster on a larger hexagonal lattice around the
+  coordinator cluster, sized so that no two clusters overlap.
+- Solo sessions and Sprite 2 threads share a solo cluster. A Sprite that is
+  asleep or still forking stays in this cluster even when its session is not
+  running.
+
+Workers fill rings around their centre in spiral order. The order depends on
+task, role, and member ID, so workers on one task sit next to each other.
+Positions depend only on topology: a change of state, health, or cost moves
+nothing. Adding or removing a member can move hexes.
+
+Each worker hex carries a mascot keyed by role and model family. The head shape
+names the family: Claude, Codex (including Astra), Gemini (including Neon and
+Hydrogen), OpenCode, Grok, or other. The badge under the head names the role.
+Mascots are flat SVG shapes. They are hidden from assistive technology where
+the hex already carries the role and model as text, and labelled with a
+`<title>` where they stand alone, as in the inspector.
+
+The outer hex stroke encodes authority and health. Its colour follows the
+agent state. Its width follows authority: the mission coordinator is widest,
+then strong-tier members, then light-tier members. Its dash pattern follows
+health, with the same word shown in the hex: long dashes for `stalled`, dots
+for `spinner-only`, and a dash-dot pattern for `provider-limit`.
+
+A hex replays a short settle animation when its state, health, or honesty mark
+changes. The animation uses only `transform` and `opacity`, runs once, and runs
+only under `prefers-reduced-motion: no-preference`. Nothing in the Hive
+animates while the swarm is idle.
+
+### Honesty rings
+
+The Hive separates what an agent says from what the host recorded.
+
+- **`[agent claim]`**: a member reported its work, but the run lacks an
+  approved independent review or a passing check receipt for the current
+  revision. The hex gets a dashed inner ring and the `[agent claim]` tag.
+  Reported delivery, evaluator, and reviewer members always keep this mark.
+- **`[host receipt]`**: the outer perimeter turns solid forest green only when
+  both hold for the current revision. First, the run's review verdict is
+  `approved`. A `ready-for-review` or `merged` status alone does not count.
+  Second, at least one non-setup check passed, and no check failed, is running,
+  or was interrupted. Only reported implementers and integrators get this mark.
+  The team hex of such a run gets the same perimeter and tag.
+
+Neither mark infers completion from an idle terminal. A run that is merely
+quiet gets neither.
+
+### Habitat capsules
+
+A habitat capsule says where an agent runs. Swarm headers show the distinct
+habitats of their agents, and the inspector shows the capsule of the selected
+agent.
+
+| Capsule | When | Shows |
+| --- | --- | --- |
+| InfiniteBox | The session runs on the persistent host. | `InfiniteBox` |
+| Sprite 2 | The session runs in a Sprite. | `forking`, `awake` with a `:8080` preview link, `zzz · $0/hr` when warm or cold, or `held`. |
+| Laptop | The session or host runs on a laptop. | `Laptop`, with a dashed outline when the machine is not always on or the session is offline. |
+
+The preview link appears only for an awake Sprite whose preview URL starts with
+`http://` or `https://`.
+
+## Board drawer
+
+The `board` toggle opens a drawer at the right of the canvas. The drawer polls
+only while it is open, every five seconds, for at most six live team runs.
+
+### Timeline scrubber
+
+A native range input walks the swarm's milestones in time order. Each position
+is one frame: `brief-posted`, `sprite-forked`, `mention`, `prompt-opened`,
+`account-rotated`, `sprite-slept`, `check-receipt`, or `verdict`. Frames come
+from the team list (brief and review verdict), sessions (Sprite forks and
+sleeps, open prompts), and Blackboard entries (`contract` entries, host check
+receipts, reviewer reports, and entries that mention a member). A host that
+serves `GET /api/swarm/timeline` adds its frames, including account rotations.
+An older host that answers `404` or `403` is asked once and then skipped.
+The drawer drops a host frame whose kind or authority it does not know, keeps
+only `http:` and `https:` preview URLs and same-origin screenshot paths, and
+shows every `verdict` frame as `[agent claim]`.
+
+Moving the scrubber selects the frame's agent or team in the inspector and
+limits the drawer to what had happened by that time. The **Live** button
+returns to the newest frame. The input announces the frame kind, time,
+authority, and summary through `aria-valuetext`.
+
+### Overview and board
+
+- **Objective**: the selected run's `objective`, or its title on a host that
+  does not send one.
+- **Edited files**: pills from the run's reported `changedPaths`, files the
+  context endpoint observed being edited, and files named by frames. A pill
+  opens the editing session when it is known, and the team page otherwise.
+- **Screenshots**: awake Sprite previews, and frames that carry a screenshot
+  or preview URL.
+- **Board**: the run's Blackboard entries in sequence order. Each entry shows
+  `[host receipt]`, `[agent claim]`, or `[owner]` from its recorded authority,
+  and highlights `@mentions`. A `New` divider marks the first entry after the
+  last one seen in this browser.
+
+The steering form sends `POST /api/teams/:id/steer` with the run's current
+revision. A worker picked from the mention list is prefixed as `@memberId`;
+the pick resets when that worker leaves the run or another run is selected.
+The request ID is derived from the run, revision, and text. After an
+unconfirmed delivery the drawer keeps that request, so sending the same text
+again replays it even if the run has since moved to a new revision. The host
+refuses a stale revision with `stale-team-revision`, and the drawer then asks
+for a refresh; other refusals show the host's message. The form is disabled
+when the host feed is stale, for viewers, for mission-managed and goal-owned
+runs, for runs with a delivery receipt, and for runs that are merged,
+cancelled, delivering, or ended with no change.
 
 ## Swarms, units, agents
 
@@ -194,6 +317,14 @@ All four are `GET`, open to every paired role, and admitted over the relay.
 | `/api/teams/:id/context` | Touched files per member of a team run. |
 | `/api/sessions/:id/context` | Touched files for one session. |
 
+The board drawer also uses these endpoints while it is open:
+
+| Endpoint | Use |
+| --- | --- |
+| `GET /api/teams/:id/entries?since=&limit=50` | Blackboard entries for the board and timeline, paged by sequence cursor. |
+| `GET /api/swarm/timeline` | Optional milestone frames. A `404` or `403` turns it off for the drawer. |
+| `POST /api/teams/:id/steer` | Owner or controller direction for a standalone run, fenced by revision. |
+
 `/api/me` reports `capabilities.swarmContext` on a host that serves the three
 code-map and context endpoints (`/api/projects/:id/graph/map?lane=`,
 `/api/teams/:id/context`, `/api/sessions/:id/context`) — not
@@ -220,8 +351,9 @@ or its team or session leaves the view.
 ## Limits
 
 - The active machine only.
-- No history or replay.
-- No controls.
+- The timeline covers what the host still reports. It does not replay terminal
+  output.
+- The only control is the board drawer's steering form.
 
 ## Decisions view
 

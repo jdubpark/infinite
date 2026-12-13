@@ -205,20 +205,17 @@ export async function deliverWorkerThreadInput(
         ...(lease ? { actor, leaseId: lease.id } : {}),
       });
     if (!text.includes("\n")) return await callInput(text);
-    for (let attempt = 0; attempt < 6; attempt++) {
+    for (let attempt = 0; attempt < 20; attempt++) {
       try {
         return await callInput(text);
       } catch (error) {
-        if (!/multiline paste/i.test(error instanceof Error ? error.message : String(error))) throw error;
-        await new Promise(done => setTimeout(done, 200));
+        if (!/multiline paste/i.test(error instanceof Error ? error.message : String(error)) || attempt === 19) {
+          throw error;
+        }
+        await new Promise(done => setTimeout(done, 250));
       }
     }
-    try {
-      return await callInput(text);
-    } catch (error) {
-      if (!/multiline paste/i.test(error instanceof Error ? error.message : String(error))) throw error;
-      return await callInput(text.replace(/\r?\n+/g, " "));
-    }
+    return await callInput(text);
   } finally {
     if (lease) {
       await workerCall(socketTarget, sessionId, { op: "control", action: "release", actor, leaseId: lease.id }).catch(() => undefined);

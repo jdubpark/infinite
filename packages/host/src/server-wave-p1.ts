@@ -95,7 +95,7 @@ export const inputSchema = z
     text: z
       .string()
       .min(1)
-      .max(32000)
+      .max(524288)
       .regex(/^[^\x00-\x08\x0b-\x1f\x7f]*$/),
     submit: z.boolean().default(true),
     force: z.boolean().optional(),
@@ -444,6 +444,7 @@ export function createWaveP1Runtime(input: {
     }
   };
   const unobserve = manager.observeListings(rows => {
+    const signatureCap = Math.max(4096, rows.length * 2);
     for (const row of rows) {
       if (row.team || row.teamModelProfile) continue;
       const isLive = row.status === "running" || row.status === "starting";
@@ -454,11 +455,18 @@ export function createWaveP1Runtime(input: {
           try { loadedSession = manager.meta(row.id).session; } catch { continue; }
           if (loadedSession.team) continue;
           if (syncSessionTurns(loadedSession, row.nativeSession)) {
-            rememberBounded(lastTurnObserved, row.id, turnSig, 1024);
+            rememberBounded(lastTurnObserved, row.id, turnSig, signatureCap);
           }
         }
       }
       const mappedThreadId = row.threadId ?? threads.threadIdForSession(row.id);
+      const pendingSwitchThreadId = row.status === "running" ? threads.pendingThreadForSessionInMemory(row.id) : undefined;
+      if (pendingSwitchThreadId && !rotationInFlight.has(pendingSwitchThreadId)) {
+        rotationInFlight.add(pendingSwitchThreadId);
+        void threads.recoverPendingSwitch(pendingSwitchThreadId, threadHooks)
+          .catch(() => {})
+          .finally(() => { rotationInFlight.delete(pendingSwitchThreadId); });
+      }
       if (row.status === "running" && followUps.hasPending(mappedThreadId)) {
         let activeThread;
         try { activeThread = threads.getThread(mappedThreadId); } catch {}
@@ -663,6 +671,18 @@ export function registerWaveP1Routes(
     }
   });
 
+  const threadPolicyUpdateSchema = z.object({
+    autoRotateEnabled: z.boolean().optional(),
+    objectiveHeader: z.object({
+      objective: z.string().trim().min(1).max(4_000),
+      acceptedConstraints: z.array(z.string().trim().min(1).max(1_000)).max(32),
+      activeFiles: z.array(z.string().trim().min(1).max(1_024)).max(64).optional(),
+      currentBranch: z.string().trim().min(1).max(256).optional(),
+    }).strict().optional(),
+  }).strict().refine(body => body.autoRotateEnabled !== undefined || body.objectiveHeader !== undefined, {
+    message: "Provide autoRotateEnabled or objectiveHeader",
+  });
+
   app.get("/api/threads/:id", async (req, res, next) => {
     try {
       const rawId = uuidSchema.parse(req.params.id);
@@ -672,6 +692,26 @@ export function registerWaveP1Routes(
       respondWaveP1Error(error, res, next);
     }
   });
+
+  const handleThreadPolicyUpdate: express.RequestHandler = async (req, res, next) => {
+    try {
+      const rawId = uuidSchema.parse(req.params.id);
+      const body = threadPolicyUpdateSchema.parse(req.body);
+      const thread = await waveP1.ensureThreadBySessionOrThreadId(rawId);
+      if (body.autoRotateEnabled !== undefined) {
+        waveP1.threads.setAutoRotateEnabled(thread.id, body.autoRotateEnabled);
+      }
+      if (body.objectiveHeader !== undefined) {
+        waveP1.threads.setObjectiveHeader(thread.id, body.objectiveHeader);
+      }
+      res.json(waveP1.threads.getThread(thread.id) ?? thread);
+    } catch (error) {
+      respondWaveP1Error(error, res, next);
+    }
+  };
+
+  app.put("/api/threads/:id", requireRole(["owner"]), handleThreadPolicyUpdate);
+  app.patch("/api/threads/:id", requireRole(["owner"]), handleThreadPolicyUpdate);
 
   app.get("/api/threads/:id/history", async (req, res, next) => {
     try {

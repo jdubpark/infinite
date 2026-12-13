@@ -1,12 +1,47 @@
 import SwiftUI
 import InfiniteCore
 
+private enum WaveP2SheetMode: String, Identifiable {
+    case checkpoints
+    case side
+    case compose
+    case prWatch
+    var id: String { rawValue }
+}
+
+private func isTerminalDesktopRefusal(_ error: Error) -> Bool {
+    guard let err = error as? DesktopError else { return false }
+    return (400..<500).contains(err.status) && err.status != 408 && err.status != 429
+}
+
 struct ChatView: View {
     @ObservedObject var model: SessionModel
     @State private var lastVisible = true
+    @State private var activeSheet: WaveP2SheetMode?
+    @State private var chips: [ComposerQuoteChip] = []
+    @State private var expandedChipID: String?
+    @State private var sendingChips = false
+    @State private var chipStatus = ""
+    @State private var pendingDraftSendKey: (signature: String, requestId: String)?
     private static let clock: DateFormatter = { let f = DateFormatter(); f.dateStyle = .none; f.timeStyle = .short; return f }()
+
+    private var isSoloInfinite: Bool {
+        !model.session.managed && model.session.backend != "cmux"
+    }
+
+    private var effectiveThreadID: String {
+        model.session.threadId ?? model.session.id
+    }
+
+    private var canAct: Bool {
+        model.role != "viewer"
+    }
+
     var body: some View {
         VStack(spacing: 0) {
+            if isSoloInfinite {
+                waveP2Toolbar
+            }
             if model.prompt == nil && !model.pendingRequests.isEmpty {
                 pendingRequestsBanner
             }
@@ -33,8 +68,210 @@ struct ChatView: View {
             if let turn = model.activeTurn, turn.working || turn.lastTool != nil {
                 activeTurnStrip(turn)
             }
+            if isSoloInfinite && (!chips.isEmpty || !chipStatus.isEmpty) {
+                chipTray
+            }
+        }
+        .onChange(of: model.session.id) { _, _ in
+            chips = []
+            expandedChipID = nil
+            chipStatus = ""
+            activeSheet = nil
+            pendingDraftSendKey = nil
+        }
+        .onChange(of: model.draft.text) { previous, next in
+            pendingDraftSendKey = nil
+            guard isSoloInfinite, let split = WaveP2Composer.splitAutoFoldedChange(previous: previous, next: next) else { return }
+            let byteCount = WaveP2Composer.utf8ByteCount(split.folded)
+            let index = chips.filter { $0.kind == .foldedPaste }.count + 1
+            chips.append(ComposerQuoteChip(
+                kind: .foldedPaste,
+                label: "Pasted text #\(index)",
+                content: split.folded,
+                byteLength: byteCount
+            ))
+            chipStatus = "Auto-folded \(WaveP2Composer.formatBytes(byteCount)) paste into chip."
+            model.setDraft(split.remaining)
+        }
+        .sheet(item: $activeSheet) { mode in
+            switch mode {
+            case .checkpoints:
+                WaveP2CheckpointsSheet(
+                    client: model.client,
+                    threadId: effectiveThreadID,
+                    canAct: canAct,
+                    onQuoteChip: { chip in
+                        chips.append(chip)
+                        chipStatus = "Quoted \(chip.label)."
+                    },
+                    onRewound: {
+                        Task { await model.loadMessages() }
+                    }
+                )
+            case .side:
+                WaveP2SideSheet(
+                    client: model.client,
+                    threadId: effectiveThreadID,
+                    canAct: canAct,
+                    onPromoted: {
+                        Task { await model.loadMessages() }
+                    }
+                )
+            case .compose:
+                WaveP2ComposeSheet(
+                    client: model.client,
+                    threadId: effectiveThreadID,
+                    canAct: canAct,
+                    chips: $chips,
+                    onInsertDraft: { rendered in
+                        model.setDraft(rendered)
+                        chipStatus = "Copied composed prompt into draft."
+                    },
+                    onSent: {
+                        model.setDraft("")
+                        chipStatus = "Sent prompt with chips."
+                        Task { await model.loadMessages() }
+                    }
+                )
+            case .prWatch:
+                WaveP2PrWatchSheet(
+                    client: model.client,
+                    projectId: model.session.project,
+                    threadId: model.session.threadId,
+                    canAct: canAct
+                )
+            }
         }
     }
+
+    private var waveP2Toolbar: some View {
+        HStack(spacing: 8) {
+            Button { activeSheet = .checkpoints } label: {
+                Label("Checkpoints", systemImage: "clock.arrow.circlepath")
+            }.controlSize(.small)
+            Button { activeSheet = .side } label: {
+                Label("/side", systemImage: "text.bubble")
+            }.controlSize(.small)
+            Button { activeSheet = .compose } label: {
+                Label(chips.isEmpty ? "Compose" : "Compose (\(chips.count))", systemImage: "paperclip")
+            }.controlSize(.small)
+            Button { activeSheet = .prWatch } label: {
+                Label("PR Watch", systemImage: "eye")
+            }.controlSize(.small)
+            Spacer()
+            Text("Pastes >= 32 KiB auto-fold").font(.caption2).foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(Color.primary.opacity(0.03))
+        .overlay(alignment: .bottom) { Divider() }
+    }
+
+    private var chipTray: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !chips.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(chips) { chip in
+                            HStack(spacing: 5) {
+                                Button(chip.displayTitle) {
+                                    expandedChipID = expandedChipID == chip.id ? nil : chip.id
+                                }.buttonStyle(.plain).font(.caption)
+                                Button {
+                                    chips.removeAll { $0.id == chip.id }
+                                    pendingDraftSendKey = nil
+                                    if expandedChipID == chip.id { expandedChipID = nil }
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill").font(.caption2).foregroundStyle(.secondary)
+                                }.buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.accentColor.opacity(0.12), in: Capsule())
+                        }
+                    }
+                }
+            }
+            if let expandedChipID, let activeChip = chips.first(where: { $0.id == expandedChipID }) {
+                ScrollView {
+                    Text(activeChip.content)
+                        .font(.system(size: 11, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 110)
+                .padding(8)
+                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
+            }
+            HStack(spacing: 8) {
+                if !chipStatus.isEmpty {
+                    Text(chipStatus).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                if !chips.isEmpty {
+                    Button("Clear") {
+                        chips.removeAll()
+                        expandedChipID = nil
+                        pendingDraftSendKey = nil
+                    }.controlSize(.small).disabled(sendingChips)
+                    Button(sendingChips ? "Sending…" : "Send with chips") {
+                        Task { await sendDraftWithChips() }
+                    }.buttonStyle(.borderedProminent).controlSize(.small).disabled(!canAct || sendingChips)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(Color.primary.opacity(0.04))
+        .overlay(alignment: .top) { Divider() }
+    }
+
+    private func sendDraftWithChips() async {
+        let rendered = WaveP2Composer.renderPrompt(model.draft.text, chips: chips).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rendered.isEmpty, canAct, !sendingChips else { return }
+        let requestId = pendingDraftSendKey?.signature == rendered ? pendingDraftSendKey!.requestId : UUID().uuidString.lowercased()
+        pendingDraftSendKey = (rendered, requestId)
+        sendingChips = true
+        defer { sendingChips = false }
+        do {
+            let receipt = try await model.client.sendThreadInput(
+                threadId: effectiveThreadID,
+                requestId: requestId,
+                text: rendered,
+                submit: true
+            )
+            guard receipt.state == "delivered" else {
+                chipStatus = "Delivery is uncertain. Check Screen before retrying."
+                return
+            }
+            pendingDraftSendKey = nil
+            chips.removeAll()
+            expandedChipID = nil
+            model.setDraft("")
+            chipStatus = "Delivered prompt with attachments."
+            await model.loadMessages()
+        } catch {
+            if isTerminalDesktopRefusal(error) { pendingDraftSendKey = nil }
+            chipStatus = error.localizedDescription
+        }
+    }
+
+    private func citeAssistantMessage(_ message: ChatMessage) {
+        let trimmed = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let firstLine = trimmed.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? "Agent response"
+        let snippetTitle = firstLine.count > 44 ? String(firstLine.prefix(44)) + "…" : firstLine
+        chips.append(ComposerQuoteChip(
+            kind: .assistantCite,
+            label: "Agent: \(snippetTitle)",
+            messageId: message.id,
+            content: trimmed
+        ))
+        pendingDraftSendKey = nil
+        chipStatus = "Added assistant Cite chip."
+        activeSheet = .compose
+    }
+
     private func pendingRequestKindLabel(_ request: PendingConversationRequest) -> String {
         if request.destructive == true { return "Destructive request" }
         switch request.kind {
@@ -45,6 +282,7 @@ struct ChatView: View {
         default: return "Decision needed"
         }
     }
+
     private var pendingRequestsBanner: some View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach(model.pendingRequests) { req in
@@ -83,6 +321,7 @@ struct ChatView: View {
         .padding(.bottom, 4)
         .frame(maxWidth: 896, alignment: .leading)
     }
+
     private func activeTurnStrip(_ turn: ActiveConversationTurn) -> some View {
         HStack(spacing: 8) {
             if turn.working {
@@ -94,7 +333,7 @@ struct ChatView: View {
                 .font(.caption.weight(.medium))
                 .foregroundStyle(turn.working ? .primary : .secondary)
                 .lineLimit(1)
-            if let tool = turn.lastTool {
+            if let tool = turn.lastTool, !tool.tool.isEmpty {
                 Text("·").font(.caption).foregroundStyle(.tertiary)
                 Text(tool.summary.isEmpty ? tool.tool : "\(tool.tool): \(tool.summary)")
                     .font(.system(size: 11, design: .monospaced))
@@ -103,6 +342,10 @@ struct ChatView: View {
                     .truncationMode(.middle)
             }
             Spacer(minLength: 8)
+            if let output = model.commandOutputSummary, output.frameCount > 0 {
+                Text("\(output.frameCount) frame\(output.frameCount == 1 ? "" : "s")\(output.truncated ? " (trimmed)" : "")")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
             if !turn.lastActivityAt.isEmpty {
                 let age = shortAge(turn.lastActivityAt)
                 if !age.isEmpty {
@@ -117,6 +360,7 @@ struct ChatView: View {
         .padding(.vertical, 6)
         .frame(maxWidth: 896, alignment: .leading)
     }
+
     @ViewBuilder private var catchUp: some View {
         if let summary = model.summary {
             VStack(alignment: .leading, spacing: 8) {
@@ -139,6 +383,7 @@ struct ChatView: View {
             }.padding(.vertical, 2)
         }
     }
+
     @ViewBuilder private func row(_ message: ChatMessage) -> some View {
         switch message.role {
         case "user":
@@ -158,7 +403,12 @@ struct ChatView: View {
         default:
             VStack(alignment: .leading, spacing: 3) {
                 Text(message.text).font(.system(size: 13)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                if let ts = message.tsDate { Text(Self.clock.string(from: ts)).font(.system(size: 10)).foregroundStyle(.tertiary) }
+                HStack(spacing: 8) {
+                    if let ts = message.tsDate { Text(Self.clock.string(from: ts)).font(.system(size: 10)).foregroundStyle(.tertiary) }
+                    if isSoloInfinite && !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button("Cite") { citeAssistantMessage(message) }.buttonStyle(.link).font(.caption2)
+                    }
+                }
             }.padding(.trailing, 60)
         }
     }
@@ -204,5 +454,461 @@ struct PromptCard: View {
             }
             if model.role == "viewer" { Text("View only: this device cannot answer.").font(.caption).foregroundStyle(.secondary) }
         }.padding(12).background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+private struct WaveP2CheckpointsSheet: View {
+    let client: RemoteClient
+    let threadId: String
+    let canAct: Bool
+    let onQuoteChip: (ComposerQuoteChip) -> Void
+    let onRewound: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var data: ThreadCheckpointsResponse?
+    @State private var busy = false
+    @State private var error = ""
+    @State private var selectedDiff: TurnDiffResult?
+    @State private var selectedFile: String?
+    @State private var lineAnchor: Int?
+    @State private var lineFocus: Int?
+    @State private var rewindTurn: Int?
+    @State private var rewindMode: ThreadRewindMode = .conversationOnly
+    @State private var rewindReceipt: ThreadRewindReceipt?
+    @State private var status = ""
+    @State private var pendingRewind: (key: String, requestId: String)?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Checkpoints & Edit from here").font(.headline)
+                Spacer()
+                Button(busy ? "Refreshing…" : "Refresh") { Task { await load() } }.disabled(busy)
+                Button("Close") { dismiss() }
+            }
+            if !error.isEmpty { Text(error).foregroundStyle(.red).font(.caption) }
+            if !status.isEmpty { Text(status).foregroundStyle(.secondary).font(.caption) }
+            if let rewindReceipt {
+                Text("[host receipt] \(rewindReceipt.summary)").font(.caption).padding(8).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.green.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+            }
+            if let staleCount = data?.staleCheckReceiptIds.count, staleCount > 0 {
+                Text("[host receipt] \(staleCount) check receipt(s) invalidated by rewind. Rerun checks.")
+                    .font(.caption).foregroundStyle(.orange).padding(8).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    if let checkpoints = data?.checkpoints, checkpoints.isEmpty, !busy {
+                        Text("No turn checkpoints recorded yet.").font(.callout).foregroundStyle(.secondary)
+                    }
+                    ForEach(data?.checkpoints ?? []) { cp in
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("Turn #\(cp.turnIndex) · \(String(cp.baselineCommit.prefix(8)))").font(.subheadline.weight(.semibold))
+                                if cp.stale == true {
+                                    Text("Stale").font(.caption2.weight(.semibold)).foregroundStyle(.orange)
+                                        .padding(.horizontal, 6).padding(.vertical, 2).background(Color.orange.opacity(0.14), in: Capsule())
+                                }
+                                Spacer()
+                                Button("View diff") { Task { await openDiff(cp.turnIndex) } }.controlSize(.small)
+                                if canAct {
+                                    Button("Edit from here") {
+                                        pendingRewind = nil
+                                        rewindTurn = rewindTurn == cp.turnIndex ? nil : cp.turnIndex
+                                    }.controlSize(.small)
+                                }
+                            }
+                            Text("\(cp.turnFiles.count) changed file(s)" + (cp.excludedExternalPaths.isEmpty ? "" : " · \(cp.excludedExternalPaths.count) external excluded"))
+                                .font(.caption).foregroundStyle(.secondary)
+                            if rewindTurn == cp.turnIndex && canAct {
+                                HStack(spacing: 8) {
+                                    Picker("Rewind mode", selection: $rewindMode) {
+                                        ForEach(ThreadRewindMode.allCases, id: \.self) { mode in
+                                            Text(mode.label).tag(mode)
+                                        }
+                                    }.labelsHidden()
+                                    Button("Confirm rewind") { Task { await executeRewind(turnIndex: cp.turnIndex) } }
+                                        .buttonStyle(.borderedProminent).controlSize(.small).disabled(busy)
+                                }
+                            }
+                        }.padding(10).background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+                    }
+
+                    if let diff = selectedDiff {
+                        Divider()
+                        HStack {
+                            Text("Turn #\(diff.turnIndex) diff · \(String(diff.baselineCommit.prefix(8)))..\(String(diff.postTurnCommit.prefix(8)))")
+                                .font(.subheadline.weight(.semibold))
+                            Spacer()
+                            Button("Close diff") { selectedDiff = nil }.controlSize(.small)
+                        }
+                        if !diff.excludedExternalPaths.isEmpty {
+                            Text("Excluded external pull/merge/rebase paths: \(diff.excludedExternalPaths.joined(separator: ", "))")
+                                .font(.caption).foregroundStyle(.orange)
+                        }
+                        ForEach(diff.files) { file in
+                            let parsed = WaveP2Composer.parseDiffLines(file.patch)
+                            let range: (Int, Int)? = selectedFile == file.path && lineAnchor != nil && lineFocus != nil
+                                ? (min(lineAnchor!, lineFocus!), max(lineAnchor!, lineFocus!))
+                                : nil
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text(file.previousPath.map { "\($0) -> \(file.path)" } ?? file.path).font(.system(size: 12, design: .monospaced))
+                                    Spacer()
+                                    if let range {
+                                        Button("Quote diff lines") {
+                                            quoteRange(filePath: file.path, parsed: parsed, lo: range.0, hi: range.1, turnIndex: diff.turnIndex)
+                                        }.buttonStyle(.borderedProminent).controlSize(.small)
+                                    }
+                                    if !parsed.isEmpty {
+                                        Button("Quote file") {
+                                            quoteRange(filePath: file.path, parsed: parsed, lo: 0, hi: parsed.count - 1, turnIndex: diff.turnIndex)
+                                        }.controlSize(.small)
+                                    }
+                                }
+                                VStack(alignment: .leading, spacing: 1) {
+                                    ForEach(parsed) { line in
+                                        let isSelected = range.map { line.id >= $0.0 && line.id <= $0.1 } ?? false
+                                        HStack(spacing: 6) {
+                                            Text("\(line.lineNumber)").font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary).frame(width: 28, alignment: .trailing)
+                                            Text(line.raw.isEmpty ? " " : line.raw).font(.system(size: 11, design: .monospaced)).frame(maxWidth: .infinity, alignment: .leading)
+                                        }
+                                        .padding(.horizontal, 4)
+                                        .background(isSelected ? Color.accentColor.opacity(0.24) : Color.clear)
+                                        .contentShape(Rectangle())
+                                        .onTapGesture { selectDiffLine(file.path, line) }
+                                    }
+                                }.padding(6).background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
+                            }
+                        }
+                    }
+                }
+            }
+        }.padding(18).frame(width: 680, height: 520).task { await load() }
+    }
+
+    private func selectDiffLine(_ filePath: String, _ line: ParsedDiffLine) {
+        guard line.selectable else { return }
+        if selectedFile != filePath { selectedFile = filePath; lineAnchor = line.id; lineFocus = line.id }
+        else if lineAnchor == lineFocus && lineAnchor == line.id { lineAnchor = nil; lineFocus = nil }
+        else if lineAnchor == lineFocus { lineFocus = line.id }
+        else { lineAnchor = line.id; lineFocus = line.id }
+    }
+
+    private func load() async {
+        busy = true; error = ""; defer { busy = false }
+        do { data = try await client.listThreadCheckpoints(threadId: threadId) }
+        catch { self.error = error.localizedDescription }
+    }
+
+    private func openDiff(_ turnIndex: Int) async {
+        busy = true; error = ""; defer { busy = false }
+        do {
+            selectedDiff = try await client.getTurnDiff(threadId: threadId, turnIndex: turnIndex)
+            selectedFile = nil; lineAnchor = nil; lineFocus = nil
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func executeRewind(turnIndex: Int) async {
+        let key = "\(threadId):\(turnIndex):\(rewindMode.rawValue)"
+        let requestId = pendingRewind?.key == key ? pendingRewind!.requestId : UUID().uuidString.lowercased()
+        pendingRewind = (key, requestId)
+        busy = true; error = ""; defer { busy = false }
+        do {
+            rewindReceipt = try await client.rewindThread(threadId: threadId, requestId: requestId, turnIndex: turnIndex, mode: rewindMode)
+            pendingRewind = nil; rewindTurn = nil; selectedDiff = nil
+            onRewound()
+            data = try await client.listThreadCheckpoints(threadId: threadId)
+        } catch {
+            if isTerminalDesktopRefusal(error) { pendingRewind = nil }
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func quoteRange(filePath: String, parsed: [ParsedDiffLine], lo: Int, hi: Int, turnIndex: Int) {
+        let slice = parsed.filter { $0.id >= lo && $0.id <= hi }
+        let content = slice.map(\.raw).joined(separator: "\n")
+        guard !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let startLine = max(1, slice.first?.lineNumber ?? 1)
+        let endLine = max(startLine, slice.last?.lineNumber ?? startLine)
+        onQuoteChip(ComposerQuoteChip(
+            kind: .diffQuote,
+            label: filePath,
+            filePath: filePath,
+            startLine: startLine,
+            endLine: endLine,
+            turnIndex: turnIndex,
+            content: content
+        ))
+        status = "Added diff quote chip (\(filePath):\(startLine)-\(endLine))."
+    }
+}
+
+private struct WaveP2SideSheet: View {
+    let client: RemoteClient
+    let threadId: String
+    let canAct: Bool
+    let onPromoted: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var sideChat: SideChatRecord?
+    @State private var question = ""
+    @State private var promoteMode: SideChatPromoteMode = .queue
+    @State private var busy = false
+    @State private var error = ""
+    @State private var status = ""
+    @State private var pendingAsk: (question: String, requestId: String)?
+    @State private var pendingPromote: (key: String, requestId: String)?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Read-only /side").font(.headline)
+                Text(sideChat?.readOnlyVerified == true ? "Read-only verified" : "Read-only side thread")
+                    .font(.caption2).padding(.horizontal, 7).padding(.vertical, 2).background(Color.primary.opacity(0.08), in: Capsule())
+                if let commit = sideChat?.pinnedBaseCommit, !commit.isEmpty {
+                    Text("base \(String(commit.prefix(8)))").font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Picker("Add mode", selection: $promoteMode) {
+                    ForEach(SideChatPromoteMode.allCases, id: \.self) { mode in
+                        Text(mode.label).tag(mode)
+                    }
+                }
+                .frame(width: 120)
+                .onChange(of: promoteMode) { _, _ in pendingPromote = nil }
+                Button("Refresh") { Task { await load() } }.disabled(busy)
+                Button("Close") { dismiss() }
+            }
+            if !error.isEmpty { Text(error).foregroundStyle(.red).font(.caption) }
+            if !status.isEmpty { Text(status).foregroundStyle(.secondary).font(.caption) }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    if (sideChat?.turns ?? []).isEmpty {
+                        Text("Ask an ephemeral read-only question without touching files or the main conversation.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                    ForEach(sideChat?.turns ?? []) { turn in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text(turn.role == "user" ? "You (/side)" : "Side answer").font(.caption.weight(.semibold))
+                                if turn.promotedAt != nil {
+                                    Text("Added to chat").font(.caption2).padding(.horizontal, 6).padding(.vertical, 2)
+                                        .background(Color.green.opacity(0.14), in: Capsule())
+                                }
+                                Spacer()
+                                if canAct && turn.role != "user" {
+                                    Button("Add to chat") { Task { await promote(turn.id) } }.controlSize(.small).disabled(busy)
+                                }
+                            }
+                            Text(turn.text).font(.callout).textSelection(.enabled)
+                        }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.primary.opacity(turn.role == "user" ? 0.08 : 0.04), in: RoundedRectangle(cornerRadius: 8))
+                    }
+                }
+            }
+            if canAct {
+                HStack {
+                    TextField("Ask a read-only /side question…", text: $question).textFieldStyle(.roundedBorder)
+                        .onChange(of: question) { _, _ in pendingAsk = nil }
+                    Button(busy ? "Asking…" : "Ask /side") { Task { await ask() } }
+                        .buttonStyle(.borderedProminent).disabled(busy || question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }.padding(18).frame(width: 600, height: 460).task { await load() }
+    }
+
+    private func load() async {
+        busy = true; error = ""; defer { busy = false }
+        do { sideChat = try await client.getSideChat(threadId: threadId).sideChat }
+        catch { self.error = error.localizedDescription }
+    }
+
+    private func ask() async {
+        let q = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty, canAct, !busy else { return }
+        let requestId = pendingAsk?.question == q ? pendingAsk!.requestId : UUID().uuidString.lowercased()
+        pendingAsk = (q, requestId); busy = true; error = ""; status = ""; defer { busy = false }
+        do {
+            let res = try await client.askSideChat(threadId: threadId, requestId: requestId, question: q)
+            pendingAsk = nil; sideChat = res.sideChat; question = ""
+        } catch {
+            if isTerminalDesktopRefusal(error) { pendingAsk = nil }
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func promote(_ sideTurnId: String) async {
+        let key = "\(threadId):\(sideTurnId):\(promoteMode.rawValue)"
+        let requestId = pendingPromote?.key == key ? pendingPromote!.requestId : UUID().uuidString.lowercased()
+        pendingPromote = (key, requestId); busy = true; error = ""; status = ""; defer { busy = false }
+        do {
+            let res = try await client.promoteSideTurn(threadId: threadId, requestId: requestId, sideTurnId: sideTurnId, mode: promoteMode)
+            pendingPromote = nil; sideChat = res.sideChat
+            status = "Added to chat (\(res.promoted.mode))."
+            onPromoted()
+        } catch {
+            if isTerminalDesktopRefusal(error) { pendingPromote = nil }
+            self.error = error.localizedDescription
+        }
+    }
+}
+
+private struct WaveP2ComposeSheet: View {
+    let client: RemoteClient
+    let threadId: String
+    let canAct: Bool
+    @Binding var chips: [ComposerQuoteChip]
+    let onInsertDraft: (String) -> Void
+    let onSent: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var prompt = ""
+    @State private var busy = false
+    @State private var error = ""
+    @State private var pendingSend: (signature: String, requestId: String)?
+    private var rendered: String { WaveP2Composer.renderPrompt(prompt, chips: chips) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Composer & Attachments").font(.headline)
+                Spacer()
+                Text("\(WaveP2Composer.formatBytes(WaveP2Composer.utf8ByteCount(rendered))) · pastes >= 32 KiB auto-fold").font(.caption).foregroundStyle(.secondary)
+                Button("Close") { dismiss() }
+            }
+            if !chips.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(chips) { chip in
+                            HStack(spacing: 4) {
+                                Text(chip.displayTitle).font(.caption)
+                                Button { chips.removeAll { $0.id == chip.id }; pendingSend = nil } label: { Image(systemName: "xmark.circle.fill").font(.caption2) }.buttonStyle(.plain)
+                            }.padding(.horizontal, 8).padding(.vertical, 4).background(Color.accentColor.opacity(0.12), in: Capsule())
+                        }
+                    }
+                }
+            }
+            TextEditor(text: $prompt).font(.system(size: 13)).frame(minHeight: 160)
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.14)))
+                .onChange(of: prompt) { previous, next in
+                    pendingSend = nil
+                    guard let split = WaveP2Composer.splitAutoFoldedChange(previous: previous, next: next) else { return }
+                    let byteCount = WaveP2Composer.utf8ByteCount(split.folded)
+                    let idx = chips.filter { $0.kind == .foldedPaste }.count + 1
+                    chips.append(ComposerQuoteChip(kind: .foldedPaste, label: "Pasted text #\(idx)", content: split.folded, byteLength: byteCount))
+                    prompt = split.remaining
+                }
+            if !error.isEmpty { Text(error).foregroundStyle(.red).font(.caption) }
+            HStack {
+                Button("Copy to draft") {
+                    onInsertDraft(rendered); prompt = ""; chips.removeAll(); pendingSend = nil; dismiss()
+                }.disabled(rendered.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Spacer()
+                Button(busy ? "Sending…" : "Send with chips") { Task { await send() } }
+                    .buttonStyle(.borderedProminent).disabled(!canAct || busy || rendered.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }.padding(18).frame(width: 580, height: 380)
+    }
+
+    private func send() async {
+        let text = rendered.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, canAct, !busy else { return }
+        let requestId = pendingSend?.signature == text ? pendingSend!.requestId : UUID().uuidString.lowercased()
+        pendingSend = (text, requestId); busy = true; error = ""; defer { busy = false }
+        do {
+            let receipt = try await client.sendThreadInput(threadId: threadId, requestId: requestId, text: text, submit: true)
+            guard receipt.state == "delivered" else { error = "Delivery is uncertain. Check Screen before retrying."; return }
+            pendingSend = nil; prompt = ""; chips.removeAll(); onSent(); dismiss()
+        } catch {
+            if isTerminalDesktopRefusal(error) { pendingSend = nil }
+            self.error = error.localizedDescription
+        }
+    }
+}
+
+private struct WaveP2PrWatchSheet: View {
+    let client: RemoteClient
+    let projectId: String
+    let threadId: String?
+    let canAct: Bool
+    @Environment(\.dismiss) private var dismiss
+    @State private var watches: [PrWatchRegistration] = []
+    @State private var repoSlug = ""
+    @State private var branch = ""
+    @State private var prNumber = ""
+    @State private var prePushConfirmed = false
+    @State private var busy = false
+    @State private var error = ""
+    @State private var pendingWatch: (signature: String, requestId: String)?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Bounded PR Watch").font(.headline)
+                Text("min 2m poll · max \(WaveP2Constants.prWatchMaxCommentWakes) wakes").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("Refresh") { Task { await load() } }.disabled(busy)
+                Button("Close") { dismiss() }
+            }
+            if !error.isEmpty { Text(error).foregroundStyle(.red).font(.caption) }
+            if canAct && !projectId.isEmpty {
+                HStack(spacing: 8) {
+                    TextField("owner/repo", text: $repoSlug).textFieldStyle(.roundedBorder).onChange(of: repoSlug) { _, _ in pendingWatch = nil }
+                    TextField("feat/branch", text: $branch).textFieldStyle(.roundedBorder).onChange(of: branch) { _, _ in pendingWatch = nil }
+                    TextField("PR #", text: $prNumber).textFieldStyle(.roundedBorder).frame(width: 72).onChange(of: prNumber) { _, _ in pendingWatch = nil }
+                    Toggle("Pre-push confirmed", isOn: $prePushConfirmed).onChange(of: prePushConfirmed) { _, _ in pendingWatch = nil }
+                    Button("Watch PR") { Task { await register() } }
+                        .buttonStyle(.borderedProminent).disabled(busy || repoSlug.isEmpty || branch.isEmpty || (Int(prNumber) ?? 0) < 1)
+                }
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(watches) { watch in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(watch.repoSlug)#\(watch.prNumber) · \(watch.branch)").font(.subheadline.weight(.medium))
+                                Text("Wakes \(watch.commentWakesEmitted)/\(watch.maxCommentWakes) · \(watch.prePushConfirmed ? "Pre-push confirmed" : "Unconfirmed")")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if canAct { Button("Remove") { Task { await remove(watch.id) } }.controlSize(.small).disabled(busy) }
+                        }.padding(8).background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
+                    }
+                }
+            }
+        }.padding(18).frame(width: 640, height: 400).task { await load() }
+    }
+
+    private func load() async {
+        guard !projectId.isEmpty else { return }
+        busy = true; error = ""; defer { busy = false }
+        do { watches = try await client.listPrWatches(projectId: projectId).watches }
+        catch { self.error = error.localizedDescription }
+    }
+
+    private func register() async {
+        let trimmedRepo = repoSlug.trimmingCharacters(in: .whitespaces)
+        let trimmedBranch = branch.trimmingCharacters(in: .whitespaces)
+        guard let num = Int(prNumber.trimmingCharacters(in: .whitespaces)), num >= 1, !trimmedRepo.isEmpty, !trimmedBranch.isEmpty else { return }
+        let signature = "\(projectId):\(trimmedRepo):\(trimmedBranch):\(num):\(prePushConfirmed)"
+        let requestId = pendingWatch?.signature == signature ? pendingWatch!.requestId : UUID().uuidString.lowercased()
+        pendingWatch = (signature, requestId); busy = true; error = ""; defer { busy = false }
+        do {
+            let reg = try await client.registerPrWatch(
+                requestId: requestId, projectId: projectId, threadId: threadId, repoSlug: trimmedRepo,
+                branch: trimmedBranch, prNumber: num, prePushConfirmed: prePushConfirmed
+            )
+            pendingWatch = nil; watches.insert(reg, at: 0); repoSlug = ""; branch = ""; prNumber = ""; prePushConfirmed = false
+        } catch {
+            if isTerminalDesktopRefusal(error) { pendingWatch = nil }
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func remove(_ id: String) async {
+        busy = true; error = ""; defer { busy = false }
+        do { _ = try await client.deletePrWatch(watchId: id); watches.removeAll { $0.id == id } }
+        catch { self.error = error.localizedDescription }
     }
 }

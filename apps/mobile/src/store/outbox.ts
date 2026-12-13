@@ -316,12 +316,28 @@ export function flushOfflineOutbox(options: FlushOfflineOutboxOptions): Promise<
         ? `/threads/${encodeURIComponent(latest.threadId)}/followups`
         : `/sessions/${encodeURIComponent(latest.sessionId)}/followups`;
       try {
-        await options.send(path, {
+        const response = await options.send(path, {
           requestId: latest.requestId,
           revision: flushedRevision,
           text: latest.text,
           mode: latest.mode,
         });
+        const matched = response && typeof response === "object" && Array.isArray((response as { items?: unknown }).items)
+          ? ((response as { items: { requestId?: string; status?: string; revision?: number; text?: string }[] }).items)
+              .find(entry => entry.requestId === latest.requestId)
+          : undefined;
+        if (
+          matched
+          && matched.status !== "queued"
+          && typeof matched.revision === "number"
+          && flushedRevision > matched.revision
+          && matched.text !== latest.text
+        ) {
+          const conflictMessage = `Follow-up already ${matched.status} at revision ${matched.revision} before offline edit`;
+          await setOfflineFollowUpErrorIfUnchanged(latest.id, flushedRevision, conflictMessage).catch(() => {});
+          failed.push({ item: latest, error: conflictMessage });
+          continue;
+        }
         const removed = await removeOfflineFollowUpIfUnchanged(latest.id, flushedRevision);
         if (removed) sent.push(latest);
       } catch (error) {

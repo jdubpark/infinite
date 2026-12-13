@@ -85,10 +85,11 @@ export async function fixture(t: TestContext, smoke?: true) {
   };
   const server = createServer(async (req, res) => {
     try {
-      assert.ok(req.headers.authorization === "Bearer " + token);
-      assert.equal(req.headers["sprites-api-beta"], config.apiVersion);
       const method = req.method!;
       const url = new URL(req.url!, "http://127.0.0.1");
+      const workerExec = method === "POST" && /^\/v1\/sprites\/[^/]+\/exec$/.test(url.pathname) && sprites.has(url.pathname.split("/")[3]);
+      assert.ok(req.headers.authorization === "Bearer " + token || workerExec && req.headers.authorization === "Bearer " + state.workerToken);
+      assert.equal(req.headers["sprites-api-beta"], config.apiVersion);
       const raw = method === "PUT" || method === "POST" ? await readText(req) : "";
       const body: unknown = raw ? JSON.parse(raw) : undefined;
       calls.push({ method, url: req.url!, body });

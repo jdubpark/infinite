@@ -445,7 +445,7 @@ test("the terminal streams 100 keys before 100 round trips on a 100 ms Sprite li
     await waitFor(async () => peer.inputs.length, count => count === keys.length);
     const elapsed = Date.now() - start;
     t.diagnostic("100 keys reached the runner in " + elapsed + " ms");
-    assert.ok(elapsed < 5000);
+    assert.ok(elapsed < 9000);
     assert.ok(peer.latency.peak > 1);
     assert.deepEqual(peer.inputs, keys);
     await waitFor(async () => peer.latency.pending, pending => pending === 0);

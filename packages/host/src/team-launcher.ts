@@ -608,7 +608,7 @@ export class TeamLauncher {
     }
     if (!operation && !this.host.hasLaunch(member) && member.role !== "permission-coordinator") {
       if (!member.scratchDirectory && !stored.run.replay) {
-        try { attachMemberScratchPrompt(stored, member, () => member.sprite?.scratch ?? prepareMemberScratch(stored.run.workspace, member.memberId)); this.host.save(stored); }
+        try { attachMemberScratchPrompt(stored, member, () => prepareMemberScratch(stored.run.workspace, member.memberId)); this.host.save(stored); }
         catch (error) { if (undoSwitch()) this.host.save(stored); throw error; }
       }
       const configuredProject = stored.run.handoff?.project ?? this.host.config.projects.find(project => project.id === stored.run.projectId)?.team;

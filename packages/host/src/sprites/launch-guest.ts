@@ -55,7 +55,8 @@ export async function writeLaunch(api: SpritesApi, op: PendingLaunch): Promise<v
   await run({ user: "root", argv: ["install", "-d", "-m", "0700", dir] });
   await run({ user: "agent", cwd: SPRITE_WORK, argv: ["install", "-d", "-m", "0700", op.spec.scratch] });
   await run({
-    user: "agent", cwd: SPRITE_WORK, argv: ["install", "-o", "agent", "-m", "0600", "/dev/stdin", ".git/infinite-team-context.json"],
+    user: "agent", cwd: SPRITE_WORK,
+    argv: ["/bin/sh", "-c", 'umask 077 && cat > "$1.tmp" && mv -f -- "$1.tmp" "$1"', "sh", ".git/infinite-team-context.json"],
     stdin: JSON.stringify(op.context) + "\n",
   });
   await run({

@@ -24,7 +24,7 @@ export type Session = {
   contextVersion: number;
   capabilities?: { terminalSnapshot?: 1; inputControl?: 1 };
   control?: ControlLease | null;
-  runtime?: { id: string; location: string; transport: "pty" | "cmux" };
+  runtime?: { id: string; location: string; transport: "pty" | "cmux" | "sprite" };
   terminalSize?: { cols: number; rows: number };
   execution?: { location: "laptop" | "cloud"; state: "connecting" | "online" | "offline" | "preparing" | "paused"; cloudReady: boolean; checkpoint?: { id: string; capturedAt: string }; reason?: string; reconciliation?: "available" };
   attention?: Attention;

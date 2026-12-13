@@ -113,6 +113,7 @@ export class SpriteExecError extends Error {
 }
 
 export interface SpritesApi {
+  workerToken(name: string): Promise<string>;
   exec(name: string, input: SpriteExecInput): Promise<SpriteExecResult>;
   openExec(name: string, input: SpriteCommand & { tty?: boolean; signal?: AbortSignal }): Promise<SpriteExecSession>;
   putService(name: string, service: string, definition: SpriteServiceDefinition): Promise<void>;
@@ -124,7 +125,7 @@ export interface SpritesApi {
   updateSprite(name: string, update: SpriteUpdate): Promise<void>;
   setKeepAwake(name: string, durationMs: number | null): Promise<void>;
   listSprites(prefix: string): Promise<SpriteSummary[]>;
-  getSprite(name: string): Promise<SpriteSummary | undefined>;
+  getSprite(name: string, signal?: AbortSignal): Promise<SpriteSummary | undefined>;
   createSprite(input: SpriteCreateInput): Promise<SpriteSummary>;
   forkSprite(source: string, checkpointId: string, input: SpriteForkInput): Promise<SpriteSummary>;
   checkpoint(name: string, id: string, comment?: string): Promise<void>;

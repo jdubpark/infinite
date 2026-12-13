@@ -103,6 +103,12 @@ export class GoldenBuildError extends Error {
   }
 }
 
+const claudeFirstRun = String.raw`const fs = require("node:fs");
+const file = process.env.HOME + "/.claude.json";
+let data = {};
+try { data = JSON.parse(fs.readFileSync(file, "utf8")); } catch (error) { if (error.code !== "ENOENT") throw error; }
+fs.writeFileSync(file, JSON.stringify({ ...data, hasCompletedOnboarding: true, theme: "dark", bypassPermissionsModeAccepted: true }), { mode: 0o600 });`;
+
 function shell(script: string, ...args: string[]): string[] {
   return ["/bin/sh", "-eu", "-c", script, "golden", ...args];
 }
@@ -137,6 +143,7 @@ export async function buildGolden(
     "npm", "install", "-g", "--prefix", `${SPRITE_HOME}/.local`, `@anthropic-ai/claude-code@${input.claudeVersion}`,
   ]);
   await run("Claude version", agent, shell(checkVersion, "claude", input.claudeVersion));
+  await run("Claude first run", agent, ["node", "-e", claudeFirstRun]);
   if (input.agy) {
     const { installer, version } = input.agy;
     await run("agy install", agent, installer.map(arg => arg.replaceAll("{version}", version)));

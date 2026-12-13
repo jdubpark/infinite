@@ -1,13 +1,21 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { buffer } from "node:stream/consumers";
 import test from "node:test";
-import { fetchBundle, seedRepository } from "../packages/host/src/sprites/seed.js";
+import { collectManifest } from "../packages/host/src/sprites/collect.js";
+import { memberSeed, memberSources } from "../packages/host/src/sprites/member-source.js";
+import { SPRITE_SCRATCH } from "../packages/host/src/sprites/member-types.js";
+import { SpriteMemberWork } from "../packages/host/src/sprites/member-work.js";
+import { fetchBundle, seedRepository, seedSchema } from "../packages/host/src/sprites/seed.js";
 import { SPRITE_WORK } from "../packages/host/src/sprites/launch-spec.js";
 import type { SpritesApi } from "../packages/host/src/sprites/types.js";
+import { applySpriteWork, assertTeamPath, prepareMemberWorkspace, teamGitArgs } from "../packages/host/src/team-workspace.js";
+import type { Stored } from "../packages/host/src/teams.js";
+import { commit, setup } from "./fixtures/sprite-collect.js";
+import { schedulerFixture } from "./fixtures/team-scheduler.js";
 import { fixture, request } from "./sprite-launch-fake.js";
 
 function guest(checkout: string): Pick<SpritesApi, "exec"> {
@@ -24,6 +32,151 @@ function guest(checkout: string): Pick<SpritesApi, "exec"> {
     },
   };
 }
+
+function git(cwd: string, ...args: string[]) {
+  return execFileSync("git", teamGitArgs(cwd, args), { cwd, encoding: "utf8", stdio: "pipe" }).trim();
+}
+
+test("a replacement restores a partially staged host workspace from the saved seed on launch and replay", async t => {
+  const f = schedulerFixture();
+  t.after(() => f.close());
+  const { run } = f;
+  const member = run.members[0]!;
+  member.status = "queued";
+  member.sprite = { cwd: SPRITE_WORK, scratch: SPRITE_SCRATCH };
+  const base = member.baseCommit;
+  const host = member.cwd = await prepareMemberWorkspace(run.workspace, member.memberId, base);
+  const checkout = run.workspace;
+  writeFileSync(join(host, "tracked"), "committed");
+  writeFileSync(join(host, "removed"), "old");
+  writeFileSync(join(host, ".gitignore"), "ignored\n");
+  git(host, "add", ".");
+  git(host, "commit", "-qm", "predecessor");
+  const head = git(host, "rev-parse", "HEAD");
+  writeFileSync(join(host, "tracked"), "staged");
+  git(host, "add", "tracked");
+  const staged = git(host, "write-tree");
+  writeFileSync(join(host, "tracked"), "pending");
+  writeFileSync(join(host, "new"), Buffer.from([0, 255]));
+  writeFileSync(join(host, "ignored"), "ignored");
+  unlinkSync(join(host, "removed"));
+  const seed = seedSchema.parse(await memberSeed(member));
+  assert.equal(member.baseCommit, base);
+  assert.equal(git(host, "write-tree"), member.sprite.seed?.tree);
+  assert.equal(git(host, "rev-parse", "refs/infinite/seed-index"), staged);
+  assert.equal(git(host, "show", ":tracked"), "pending");
+  f.writeTeam();
+  const owner = { kind: "team-member", runId: run.id, memberId: member.memberId } as const;
+  const api = guest(checkout);
+  const reopen = () => {
+    const stored = f.readRecord<Stored>("team", run.id);
+    return memberSources({
+      records: new Map([[run.id, stored]]), prefixFor: () => undefined,
+      assertRunPath: (_, path) => assertTeamPath(join(run.workspace, ".."), path),
+      save: value => f.writeRecord("team", run.id, value),
+    });
+  };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const sources = reopen();
+    await sources.onReserved(owner, "copy");
+    await seedRepository(api, "copy", owner, base, seed, sources.openSeed);
+    assert.equal(git(checkout, "rev-parse", "HEAD"), head);
+    assert.equal(git(checkout, "write-tree"), git(host, "rev-parse", "HEAD^{tree}"));
+    assert.equal(readFileSync(join(checkout, "tracked"), "utf8"), "pending");
+    assert.deepEqual(readFileSync(join(checkout, "new")), Buffer.from([0, 255]));
+    assert.equal(git(checkout, "ls-files", "--others", "--exclude-standard"), "new");
+    for (const name of ["removed", "ignored"]) assert.ok(!existsSync(join(checkout, name)));
+  }
+  const manifest = await collectManifest(api, "copy", base);
+  await applySpriteWork(host, base, manifest, undefined, undefined, undefined, member.sprite, () => f.writeTeam());
+  assert.equal(git(host, "write-tree"), manifest.tree);
+  assert.equal(git(host, "rev-parse", "HEAD"), head);
+  writeFileSync(join(host, "tracked"), "different work");
+  git(host, "add", "-A");
+  await memberSeed(member);
+  await assert.rejects(seedRepository(api, "copy", owner, base, seed, reopen().openSeed), /snapshot source changed/);
+  assert.notEqual(readFileSync(join(checkout, "tracked"), "utf8"), "different work");
+});
+
+test("the first collect in a replacement guest preserves an uncommitted gitlink until its directory is removed", async t => {
+  const { f, run, base, member, guest: original, work } = setup(t);
+  const dependency = join(original, "dependency");
+  mkdirSync(dependency);
+  git(dependency, "init", "-q");
+  writeFileSync(join(dependency, "module"), "clean");
+  commit(dependency);
+  member.status = "stopped";
+  await work.collect({ run }, member);
+  const replacement = { ...member, memberId: "replacement", status: "queued" as const,
+    sprite: { cwd: SPRITE_WORK, scratch: SPRITE_SCRATCH } as const };
+  run.members.push(replacement);
+  const seed = await memberSeed(replacement, undefined, member.sprite);
+  f.writeTeam();
+  const sources = memberSources({
+    records: new Map([[run.id, f.readRecord<Stored>("team", run.id)]]), prefixFor: () => undefined,
+    assertRunPath: (_, path) => assertTeamPath(join(run.workspace, ".."), path),
+    save: value => f.writeRecord("team", run.id, value),
+  });
+  const owner = { kind: "team-member", runId: run.id, memberId: replacement.memberId } as const;
+  const api = guest(run.workspace);
+  await sources.onReserved(owner, "replacement");
+  await seedRepository(api, "replacement", owner, base, seed, sources.openSeed);
+  assert.equal(git(run.workspace, "write-tree"), git(run.workspace, "rev-parse", "HEAD^{tree}"));
+  assert.equal((await collectManifest(api, "replacement", base)).tree, member.sprite?.collected?.tree);
+  rmdirSync(join(run.workspace, "dependency"));
+  assert.equal((await collectManifest(api, "replacement", base)).treeChanged, false);
+});
+
+test("restarted collects accept the seed and last apply and preserve unexpected host trees and commits", async t => {
+  const initial = Number(process.env.SPRITE_SEED_REPLAY ?? 573) >>> 0;
+  t.diagnostic("SPRITE_SEED_REPLAY=" + initial);
+  const simulate = async (mutation?: "seed" | "applied" | "drift") => {
+    let rng = initial;
+    const random = () => rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
+    const { f, sprites, run, member, base, guest: checkout } = setup(t);
+    const cwd = member.cwd, path = join(cwd, "partial");
+    writeFileSync(path, String(random()));
+    await memberSeed(member);
+    const seed = member.sprite!.seed!;
+    f.writeTeam();
+    let expected = { head: base, tree: seed.tree };
+    const pending = ["seed", "applied", "head", "tree"];
+    const steps = ["seed", "applied"];
+    while (pending.length) steps.push(...pending.splice(random() % pending.length, 1));
+    for (const step of steps) {
+      const stored = f.readRecord<Stored>("team", run.id), current = stored.run.members[0]!;
+      if (mutation === "seed" || mutation === "applied") delete current.sprite![mutation];
+      if (step === "seed") git(cwd, "read-tree", "--reset", "-u", seed.tree);
+      writeFileSync(join(checkout, "tracked"), String(random()));
+      if (step === "tree") writeFileSync(path, "owner edit");
+      if (step === "head") git(cwd, "commit", "--allow-empty", "-qm", "unexpected commit");
+      const work = new SpriteMemberWork(sprites, undefined, undefined, undefined, {
+        records: new Map([[run.id, stored]]), closed: false, commands: new Map(), enqueue: async (_, task) => task(),
+        save: value => f.writeRecord("team", run.id, value),
+        block: (_, error) => assert.match(String(error), /host workspace no longer matches/),
+      });
+      const head = git(cwd, "rev-parse", "HEAD");
+      if (step === "tree" || step === "head") {
+        if (mutation === "drift") await memberSeed(current);
+        await assert.rejects(work.collect(stored, current), { code: "sprite-workspace-changed" }, "drift must block collection");
+        assert.equal(git(cwd, "rev-parse", "HEAD"), head);
+        if (step === "tree") {
+          assert.equal(readFileSync(path, "utf8"), "owner edit");
+          unlinkSync(path);
+        } else git(cwd, "update-ref", "--no-deref", "HEAD", base);
+      } else {
+        await assert.doesNotReject(work.collect(stored, current), step + " must allow collection after restart");
+        assert.ok(!existsSync(path));
+        expected = { head: base, tree: git(checkout, "rev-parse", "refs/infinite/collect^{tree}") };
+      }
+      assert.equal(git(cwd, "write-tree"), expected.tree);
+      assert.deepEqual(f.readRecord<Stored>("team", run.id).run.members[0]!.sprite?.applied, expected);
+    }
+  };
+  await simulate();
+  for (const mutation of ["seed", "applied", "drift"] as const)
+    await assert.rejects(simulate(mutation), new RegExp(mutation + " must"));
+});
 
 test("the agent commands received by the Sprite apply a real Git delta and replay both file and directory replacements", async t => {
   const { api, dir, streams, sprites } = await fixture(t);

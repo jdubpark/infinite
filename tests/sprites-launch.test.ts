@@ -6,7 +6,16 @@ import { SpriteLaunches } from "../packages/host/src/sprites/launch-operation.js
 import { SpriteLaunchStore, type LaunchOperation, type LaunchRequest } from "../packages/host/src/sprites/launch-store.js";
 import { SPRITE_WORK } from "../packages/host/src/sprites/launch-spec.js";
 import { SpriteSweep } from "../packages/host/src/sprites/sweep.js";
-import { account, base, fixture, hookToken, image, publicOnly, request, seed, started, teamInput } from "./sprite-launch-fake.js";
+import { account, base, fixture, hookToken, image, publicOnly, request, seed, started, teamInput, token } from "./sprite-launch-fake.js";
+
+test("worker tokens request only seven days of read and exec for one Sprite", async t => {
+  const { api, calls, state } = await fixture(t);
+  assert.equal(await api.workerToken("member"), state.workerToken);
+  assert.deepEqual(calls, [{ method: "POST", url: "/v1/tokens/attenuate",
+    body: { ttl: 604800, sprites: { member: ["read", "exec"] } } }]);
+  state.workerToken = token;
+  await assert.rejects(api.workerToken("member"), /did not narrow/);
+});
 
 test("the HTTP client maps exec options, service streams, bounded logs, config, leases and checkpoint deletion", async t => {
   const { api, calls, sprites, state } = await fixture(t);
@@ -84,6 +93,7 @@ test("a pinned golden builds once under separate accounts, caches identity acros
   assert.ok(agent.every(cmd => cmd.user === "agent" && cmd.cwd?.startsWith("/")));
   assert.deepEqual(agent.slice(0, 2).map(cmd => cmd.argv), [["id", "-u", "agent"], ["id", "-g", "agent"]]);
   assert.ok(agent.some(cmd => cmd.argv.includes("@anthropic-ai/claude-code@" + image.claudeVersion)));
+  assert.ok(agent.some(cmd => cmd.argv[0] === "node" && /hasCompletedOnboarding: true.*bypassPermissionsModeAccepted: true/.test(cmd.argv[2] ?? "")));
   assert.ok(agent.some(cmd => cmd.argv.join(" ") === "install-agy 1.5.30"));
   assert.ok(agent.some(cmd => cmd.argv.join(" ") === "git init --quiet " + SPRITE_WORK));
   assert.ok(agent.some(cmd => cmd.argv.includes(image.lockHash)));

@@ -1,3 +1,4 @@
+import type { SpriteCollectManifest, SpriteMemberPlacement } from "./sprites/member-types.js";
 import { spawn } from "node:child_process";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
@@ -47,12 +48,12 @@ export async function teamOperationCommand(command: TeamCommand, cwd: string, si
   if (prefix && result.interrupted && !result.notStarted) throw new CommandStopUnconfirmed(result.output, result.exitCode);
   return result;
 }
-export function teamCommand(command: TeamCommand, cwd: string, signal?: AbortSignal, timeoutMs = 600000, prefix?: TeamCommand, input?: string, extraEnv?: Record<string, string>, forceSettleAfterMs?: number, onOutput?: (chunk: Buffer, stream: "stdout" | "stderr") => void): Promise<CommandResult> {
+export function teamCommand(command: TeamCommand, cwd: string, signal?: AbortSignal, timeoutMs = 600000, prefix?: TeamCommand, input?: string | Buffer, extraEnv?: Record<string, string>, forceSettleAfterMs?: number, onOutput?: (chunk: Buffer, stream: "stdout" | "stderr") => void): Promise<CommandResult> {
   const scope = commandScope.getStore(), ready = scope?.starting();
   const run = () => runTeamCommand(scope, command, cwd, signal, timeoutMs, prefix, input, extraEnv, forceSettleAfterMs, onOutput);
   return ready ? ready.then(run) : run();
 }
-function runTeamCommand(scope: CommandScope | undefined, command: TeamCommand, cwd: string, signal: AbortSignal | undefined, timeoutMs: number, prefix: TeamCommand | undefined, input: string | undefined, extraEnv: Record<string, string> | undefined, forceSettleAfterMs: number | undefined, onOutput?: (chunk: Buffer, stream: "stdout" | "stderr") => void): Promise<CommandResult> {
+function runTeamCommand(scope: CommandScope | undefined, command: TeamCommand, cwd: string, signal: AbortSignal | undefined, timeoutMs: number, prefix: TeamCommand | undefined, input: string | Buffer | undefined, extraEnv: Record<string, string> | undefined, forceSettleAfterMs: number | undefined, onOutput?: (chunk: Buffer, stream: "stdout" | "stderr") => void): Promise<CommandResult> {
   return new Promise((resolveResult, reject) => {
     if (signal?.aborted) {
       scope?.started(undefined);
@@ -167,7 +168,7 @@ function runTeamCommand(scope: CommandScope | undefined, command: TeamCommand, c
     child.stdout!.on("data", onStdoutData); child.stderr!.on("data", onStderrData);
     if (input !== undefined) {
       child.stdin!.on("error", onInputError);
-      child.stdin!.end(input, "utf8");
+      child.stdin!.end(input);
     }
     const timer = setTimeout(stop, timeoutMs); timer.unref();
     const finish = () => { clearTimeout(timer); if (stopTimer) clearTimeout(stopTimer); if (drainTimer) clearTimeout(drainTimer); signal?.removeEventListener("abort", stop); };
@@ -192,6 +193,7 @@ export function spawnTeamBundle(workspace: string, branch: string, prefix?: Team
   const args = teamGitArgs(workspace, ["bundle", "create", "-", `refs/heads/${branch}`]);
   return spawn(prefix?.command ?? "git", prefix ? [...prefix.args, "git", ...args] : args, { cwd: workspace, env: teamGitEnvironment(), stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32" });
 }
+export const memberRead = new AsyncLocalStorage<{ cwd: string; collect(signal?: AbortSignal): Promise<void> }>();
 async function git(cwd: string, args: string[], prefix?: TeamCommand, timeoutMs = 30000, signal?: AbortSignal, forceSettleAfterMs?: number) {
   const result = await teamCommand({ command: "git", args: teamGitArgs(cwd, args) }, cwd, signal, timeoutMs, prefix, undefined, undefined, forceSettleAfterMs);
   if (result.exitCode !== 0 || result.interrupted || result.truncated) throw new TeamError(409, "workspace-operation-failed", "A team Git operation failed. The isolated workspace was preserved for inspection.");
@@ -533,7 +535,11 @@ export async function captureDeliveryBaseline(workspace: string, memberCwd: stri
     throw new TeamError(409, "delivery-baseline-changed", "The reported merge includes changes beyond the reviewed tree. Its receipt is retained; inspect the merged baseline before another goal cycle.");
   await git(workspace, ["update-ref", "refs/infinite/delivery", mergeCommit], prefix, 30000, signal);
 }
-export async function teamHead(cwd: string, prefix?: TeamCommand, signal?: AbortSignal) { return git(cwd, ["rev-parse", "HEAD"], prefix, 30000, signal); }
+export async function teamHead(cwd: string, prefix?: TeamCommand, signal?: AbortSignal) {
+  const read = memberRead.getStore();
+  if (read?.cwd === cwd) await memberRead.exit(() => read.collect(signal));
+  return git(cwd, ["rev-parse", "HEAD"], prefix, 30000, signal);
+}
 export type ReadOnlyWorkspaceContext = "verification" | "setup" | "integration" | "member";
 export const LEGACY_READ_ONLY_ROLE_CHANGED_FILES_REASON = "A read-only agent changed its working copy. Its report cannot advance the team.";
 const readOnlyContextCode: Record<ReadOnlyWorkspaceContext, string> = {
@@ -691,6 +697,147 @@ export async function memberChangedPaths(cwd: string, base: string, prefix?: Tea
   ]);
   return [...new Set([...lines(unstaged), ...lines(staged), ...lines(untracked)])].sort();
 }
+export function assertSpriteManifest(manifest: SpriteCollectManifest) {
+  if (!manifest.baseIsAncestor)
+    throw new TeamError(409, "workspace-operation-failed", "The Sprite member's HEAD does not descend from its assigned base.");
+  if (manifest.untrackedNested.length)
+    throw new TeamError(409, "nested-repository", "The Sprite has changes inside a nested repository or submodule that the host cannot save.");
+}
+
+const fetchSpriteBundle = `
+bundle=$(mktemp)
+trap 'rm -f "$bundle"' EXIT
+ref=$1
+shift
+cat > "$bundle"
+git "$@" -c fetch.fsckObjects=true fetch --no-tags --no-recurse-submodules --no-auto-maintenance -- "$bundle" "$ref"
+`;
+
+const spriteWorkingTree = `
+tmp=$(mktemp -d)
+trap 'rm -f "$tmp/index" "$tmp/index.lock"; rmdir "$tmp"' EXIT
+export GIT_INDEX_FILE="$tmp/index"
+git "$@" read-tree HEAD
+git "$@" add -A -- .
+git "$@" write-tree
+`;
+
+const spriteGit = ["-c", "core.excludesFile=/dev/null"];
+type SpriteSnapshot = Pick<SpriteCollectManifest, "head" | "tree">;
+const sameSnapshot = (current: SpriteSnapshot, expected?: SpriteSnapshot) =>
+  current.head === expected?.head && current.tree === expected.tree;
+const spriteDrift = () => new TeamError(409, "sprite-workspace-changed", "The host workspace no longer matches the Sprite's seed or its last collect. The host preserved the unexpected changes and stopped collection.");
+const snapshotDrift = () => new TeamError(409, "sprite-snapshot-changed", "The host workspace no longer matches the Sprite's final snapshot.");
+
+async function spriteIndex(cwd: string, prefix?: TeamCommand, signal?: AbortSignal, changed = spriteDrift) {
+  const run = (args: string[]) => git(cwd, [...spriteGit, ...args], prefix, 30_000, signal);
+  const diff = await teamCommand({ command: "git", args: teamGitArgs(cwd, [...spriteGit,
+    "diff", "--quiet", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--"]) }, cwd, signal, 30_000, prefix);
+  if (diff.interrupted || diff.truncated || (diff.exitCode !== 0 && diff.exitCode !== 1))
+    throw new TeamError(409, "sprite-workspace-unreadable", "The host could not inspect the member's working tree. Its files were preserved.");
+  if (diff.exitCode === 1 || await run(["ls-files", "--others", "--exclude-standard", "-z"])) throw changed();
+  return { head: await run(["rev-parse", "HEAD"]), tree: await run(["write-tree"]) };
+}
+
+async function hostSeed(cwd: string, prefix?: TeamCommand) {
+  const result = await teamCommand({ command: "/bin/sh", args: ["-eu", "-c", spriteWorkingTree, "snapshot", ...teamGitArgs(cwd, spriteGit)] },
+    cwd, undefined, 60_000, prefix, undefined, { GIT_NO_REPLACE_OBJECTS: "1" });
+  const tree = result.stdout.trim();
+  if (result.exitCode !== 0 || result.interrupted || result.truncated || !/^[0-9a-f]{40}$/.test(tree))
+    throw new TeamError(409, "sprite-workspace-unreadable", "The host could not inspect the member's working tree. Its files were preserved.");
+  return tree;
+}
+
+export async function captureSpriteSeed(cwd: string, base: string, prefix?: TeamCommand, previous?: SpriteMemberPlacement) {
+  const run = (args: string[]) => git(cwd, [...spriteGit, ...args], prefix);
+  if (realpathSync(cwd) !== cwd || await run(["rev-parse", "--show-toplevel"]) !== cwd)
+    throw new TeamError(409, "invalid-workspace", "The replacement's working copy must be a Git repository root.");
+  const head = await run(["rev-parse", "HEAD"]);
+  await run(["merge-base", "--is-ancestor", base, head]);
+  const headTree = await run(["rev-parse", head + "^{tree}"]);
+  let tree: string;
+  if (previous) {
+    const current = await spriteIndex(cwd, prefix);
+    const expected = previous.collected ?? previous.applied ?? previous.seed ?? { head: base, tree: await run(["rev-parse", base + "^{tree}"]) };
+    if (current.head !== head || !sameSnapshot(current, expected)) throw spriteDrift();
+    tree = current.tree;
+  } else {
+    const index = await run(["write-tree"]);
+    tree = await hostSeed(cwd, prefix);
+    if (index !== tree) {
+      if (index !== headTree) await run(["update-ref", "--no-deref", "refs/infinite/seed-index", index]);
+      await run(["read-tree", "--reset", tree]);
+    }
+  }
+  const treeChanged = headTree !== tree;
+  if (treeChanged) {
+    const commit = await run(["commit-tree", tree, "-p", head, "-m", "Collect team member work"]);
+    await run(["update-ref", "--no-deref", "refs/infinite/collect", commit]);
+  }
+  return { head, tree, treeChanged };
+}
+
+export async function applySpriteWork(cwd: string, base: string, manifest: SpriteCollectManifest, bundle: Buffer | undefined,
+  prefix: TeamCommand | undefined, signal: AbortSignal | undefined, placement: SpriteMemberPlacement, save: () => void) {
+  assertSpriteManifest(manifest);
+  const { head, tree, treeChanged } = manifest;
+  const invalid = () => new TeamError(409, "sprite-collect-invalid", "The Sprite bundle does not match the member's workspace manifest.");
+  const run = (args: string[]) => git(cwd, [...spriteGit, ...args], prefix, 60_000, signal);
+  if (realpathSync(cwd) !== cwd || await run(["rev-parse", "--show-toplevel"]) !== cwd) throw invalid();
+  if (bundle) {
+    const ref = treeChanged ? "refs/infinite/collect" : "HEAD";
+    const result = await teamCommand({ command: "/bin/sh", args: ["-eu", "-c", fetchSpriteBundle, "collect", ref, ...teamGitArgs(cwd, spriteGit)] },
+      cwd, signal, 120_000, prefix, bundle, { GIT_NO_REPLACE_OBJECTS: "1" });
+    if (result.exitCode !== 0 || result.interrupted || result.truncated) throw invalid();
+    const tip = await run(["rev-parse", "--verify", "FETCH_HEAD"]);
+    if (!/^[0-9a-f]{40}$/.test(tip)) throw invalid();
+    if (treeChanged) {
+      if (await run(["rev-list", "--parents", "-1", tip]) !== `${tip} ${head}` || await run(["rev-parse", `${tip}^{tree}`]) !== tree) throw invalid();
+    } else if (tip !== head) throw invalid();
+  }
+  if (await run(["cat-file", "-t", head]) !== "commit" || await run(["cat-file", "-t", tree]) !== "tree") throw invalid();
+  await run(["merge-base", "--is-ancestor", base, head]);
+  const headTree = await run(["rev-parse", `${head}^{tree}`]);
+  if ((tree !== headTree) !== treeChanged) throw invalid();
+  const current = await spriteIndex(cwd, prefix, signal);
+  if (sameSnapshot(current, manifest)) return;
+  const seed = placement.seed ?? { head: base, tree: await run(["rev-parse", base + "^{tree}"]) };
+  const stable = [seed, placement.applied];
+  const pending = placement.applying;
+  const mutate = (args: string[]) => git(cwd, [...spriteGit, ...args], prefix, 60_000);
+  if (!stable.some(state => sameSnapshot(current, state))) {
+    if (pending?.head !== current.head || current.tree !== pending.tree && !stable.some(state => state?.tree === current.tree))
+      throw spriteDrift();
+    if (!sameSnapshot(manifest, pending)) {
+      if (current.tree !== pending.tree) {
+        signal?.throwIfAborted();
+        save();
+        signal?.throwIfAborted();
+        await mutate(["read-tree", "--reset", "-u", pending.tree]);
+        current.tree = pending.tree;
+      }
+      placement.applied = pending;
+    }
+  }
+  signal?.throwIfAborted();
+  placement.applying = { head, tree };
+  try { save(); }
+  catch (error) {
+    if (pending) placement.applying = pending;
+    else delete placement.applying;
+    throw error;
+  }
+  signal?.throwIfAborted();
+  await mutate(["read-tree", "--reset", current.tree]);
+  await mutate(["update-ref", "--no-deref", "HEAD", head, current.head]);
+  await mutate(["read-tree", "--reset", "-u", tree]);
+}
+
+export async function assertSpriteSnapshot(cwd: string, snapshot: SpriteSnapshot, prefix?: TeamCommand, signal?: AbortSignal) {
+  if (realpathSync(cwd) !== cwd || await git(cwd, [...spriteGit, "rev-parse", "--show-toplevel"], prefix, 30_000, signal) !== cwd ||
+      !sameSnapshot(await spriteIndex(cwd, prefix, signal, snapshotDrift), snapshot)) throw snapshotDrift();
+}
+
 export async function assertMemberScope(cwd: string, base: string, paths?: string[], prefix?: TeamCommand, signal?: AbortSignal) {
   await git(cwd, ["merge-base", "--is-ancestor", base, "HEAD"], prefix, 30000, signal);
   const changed = await memberChangedPaths(cwd, base, prefix, signal);
@@ -723,10 +870,11 @@ function hasChangedGitlink(diff: string) {
     return modes?.[1] === "160000" || modes?.[2] === "160000";
   });
 }
-export async function snapshotMemberWork(cwd: string, base: string, options: { skipIfResultTree?: boolean }, prefix?: TeamCommand, signal?: AbortSignal, commandTimeoutMs = 30000, forceSettleAfterMs?: number): Promise<MemberWorkSnapshot | undefined> {
-  const runGit = (args: string[]) => git(cwd, args, prefix, commandTimeoutMs, signal, forceSettleAfterMs);
-  await runGit(["add", "-A", "--", "."]);
+export async function snapshotMemberWork(cwd: string, base: string, options: { skipIfResultTree?: boolean; collectedTree?: string }, prefix?: TeamCommand, signal?: AbortSignal, commandTimeoutMs = 30000, forceSettleAfterMs?: number): Promise<MemberWorkSnapshot | undefined> {
+  const runGit = (args: string[]) => git(cwd, options.collectedTree ? [...spriteGit, ...args] : args, prefix, commandTimeoutMs, signal, forceSettleAfterMs);
+  if (!options.collectedTree) await runGit(["add", "-A", "--", "."]);
   const tree = await runGit(["write-tree"]);
+  if (options.collectedTree && tree !== options.collectedTree) throw snapshotDrift();
   const baseTree = await runGit(["rev-parse", `${base}^{tree}`]);
   let nestedRepository = hasNestedSubmoduleWork(await runGit(["status", "--porcelain=v2", "--ignore-submodules=none"]));
   if (tree !== baseTree)

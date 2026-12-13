@@ -26,6 +26,7 @@ export class SpriteSweep {
     private readonly ownerLabel: string,
     private readonly now: () => number = Date.now,
     private readonly held: (name: string) => boolean = () => false,
+    private readonly reconcileMember?: (name: string, missing: boolean) => Promise<void>,
   ) {}
 
   start() {
@@ -61,7 +62,15 @@ export class SpriteSweep {
         }
       }
       for (const record of records) {
-        if (record.state === "retiring" && record.retireAfter && Date.parse(record.retireAfter) <= now && !inUse.has(record.name)) {
+        if (record.state === "live" && record.owner.kind === "team-member" && this.reconcileMember && !this.held(record.name)) {
+          try {
+            const missing = !present.has(record.name) && await this.api.getSprite(record.name) === undefined;
+            if (this.closed) return;
+            if (!this.held(record.name)) await this.reconcileMember(record.name, missing);
+          } catch {
+            console.warn("The host could not settle a member Sprite. It will retry at the next sweep.");
+          }
+        } else if (record.state === "retiring" && record.retireAfter && Date.parse(record.retireAfter) <= now && !inUse.has(record.name)) {
           remove.add(record.name);
         } else if (record.state === "creating" && Date.parse(record.createdAt) < cutoff && !this.held(record.name)) {
           let exists: boolean;

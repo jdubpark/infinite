@@ -82,11 +82,11 @@ async function readJson<T>(response: Response, schema: z.ZodType<T>, operation: 
   return parse(schema, value, operation);
 }
 
-async function readTerminalEvent(response: Response, operation: string): Promise<z.infer<typeof streamEvent>> {
+async function readStreamEvents(response: Response, operation: string): Promise<z.infer<typeof streamEvent>[]> {
   const body = await response.text().catch(() => {
     throw new Error(`Could not read Sprites API stream for ${operation}`);
   });
-  let terminal: z.infer<typeof streamEvent> | undefined;
+  const events: z.infer<typeof streamEvent>[] = [];
   for (const line of body.split("\n")) {
     if (!line.trim()) continue;
     let value: unknown;
@@ -95,11 +95,16 @@ async function readTerminalEvent(response: Response, operation: string): Promise
     } catch {
       throw new Error(`Invalid Sprites API stream for ${operation}`);
     }
-    terminal = parse(streamEvent, value, operation);
-    if (terminal.type === "error") throw new Error(`Sprites API ${operation} failed in its response stream`);
+    const event = parse(streamEvent, value, operation);
+    if (event.type === "error") throw new Error(`Sprites API ${operation} failed in its response stream`);
+    events.push(event);
   }
-  if (!terminal) throw new Error(`Missing Sprites API terminal event for ${operation}`);
-  return terminal;
+  if (!events.length) throw new Error(`Missing Sprites API terminal event for ${operation}`);
+  return events;
+}
+
+async function readTerminalEvent(response: Response, operation: string): Promise<z.infer<typeof streamEvent>> {
+  return (await readStreamEvents(response, operation)).at(-1)!;
 }
 
 export async function retrySprite<T>(operation: () => Promise<T>, includeConflict = false): Promise<T> {
@@ -270,8 +275,8 @@ export class HttpSpritesApi implements SpritesApi {
     throw new Error("Sprites API list exceeded its page limit");
   }
 
-  async getSprite(name: string): Promise<SpriteSummary | undefined> {
-    const response = await this.request("get", `/v1/sprites/${segment(name)}`, { allowNotFound: true });
+  async getSprite(name: string, signal?: AbortSignal): Promise<SpriteSummary | undefined> {
+    const response = await this.request("get", `/v1/sprites/${segment(name)}`, { allowNotFound: true, signal });
     if (response.status === 404) return undefined;
     return summarize(await readJson(response, sprite, "get"), name);
   }
@@ -303,8 +308,9 @@ export class HttpSpritesApi implements SpritesApi {
     const response = await this.request("checkpoint", `/v1/sprites/${segment(name)}/checkpoint`, {
       method: "POST", body: { id, comment }, ndjson: true,
     });
-    const event = await readTerminalEvent(response, "checkpoint");
-    if (event.type !== "info" || event.data !== `  ID: ${id}`) throw new Error("Missing Sprites API checkpoint result");
+    const events = await readStreamEvents(response, "checkpoint");
+    const created = events.some(event => event.type === "info" && event.data === `  ID: ${id}`);
+    if (!created || !["info", "complete"].includes(events.at(-1)!.type)) throw new Error("Missing Sprites API checkpoint result");
   }
 
   async stopSprite(name: string, options?: { cold: true }): Promise<void> {
@@ -317,6 +323,17 @@ export class HttpSpritesApi implements SpritesApi {
 
   async deleteSprite(name: string): Promise<void> {
     await this.request("delete", `/v1/sprites/${segment(name)}`, { method: "DELETE", status: 204, allowNotFound: true });
+  }
+
+  async workerToken(name: string): Promise<string> {
+    const operation = "attenuate token";
+    const response = await this.request(operation, "/v1/tokens/attenuate", {
+      method: "POST", body: { ttl: 7 * 24 * 60 * 60, sprites: { [name]: ["read", "exec"] } },
+    });
+    const { token } = await readJson(response, z.object({ token: nonempty }), operation);
+    if (token === (typeof this.token === "function" ? this.token() : this.token))
+      throw new Error("The Sprites API did not narrow the worker token");
+    return token;
   }
 
   async setConnectorToken(connectorId: string, accessToken: string): Promise<void> {

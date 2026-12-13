@@ -1,12 +1,13 @@
 import { runnerDirectory } from "./sprites/launch-guest.js";
 import { SPRITE_WORK } from "./sprites/launch-spec.js";
 import { SPRITE_SCRATCH } from "./sprites/member-types.js";
-import { memberSources, type SpriteWorkerPlan } from "./sprites/member-source.js";
+import { memberSeed, memberSources, type SpriteWorkerPlan } from "./sprites/member-source.js";
+import { migrateSpriteScratch } from "./sprites/member-work.js";
 import { memberSpec, referencesHostWorkspaces, spritePlacement, spritePlan } from "./sprites/member-spec.js";
 import type { GoldenResult } from "./sprites/golden.js";
 import type { LaunchResult } from "./sprites/launch-operation.js";
 import type { LaunchOwner } from "./sprites/launch-store.js";
-import { liveSessions } from "./sprites/member-liveness.js";
+import { admissionSessions } from "./sprites/member-liveness.js";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import type { TeamLaunchScope, WorkerState } from "./types.js";
@@ -113,6 +114,13 @@ type Image = Extract<GoldenResult, { status: "ready" }>;
 
 function spriteOwner(member: TeamMember): LaunchOwner {
   return { kind: "team-member", runId: member.runId, memberId: member.memberId };
+}
+
+function predecessor(run: TeamRun, member: TeamMember) {
+  const index = run.members.indexOf(member);
+  if (index < 1) return;
+  return run.members.slice(0, index).reverse().find(other => other.cwd === member.cwd && other.revision === member.revision &&
+    other.role === member.role && other.taskId === member.taskId && other.baseCommit === member.baseCommit);
 }
 
 function spriteLaunchFailure(error: unknown): never {
@@ -521,9 +529,11 @@ export class TeamLauncher {
       if (launch.provider === "antigravity" && !sprites.agy?.ready()) throw new LaunchHeldError("Waiting for the Sprite Antigravity connector.");
       if (!image) throw new Error("The Sprite launch has no golden image");
       const prepared = memberSpec(launch, image.user, sprites.config.connectors, context);
+      const seed = predecessor(run, member) ? await memberSeed(member, this.host.prefixFor(run)) : { baseCommit: member.baseCommit };
+      if (member.sprite.seed) this.host.save(stored);
       sprites.plans.save(owner, member.sessionId, launch);
       plan = launch;
-      result = await sprites.operations.launch({ owner, source: image.name, seed: { baseCommit: member.baseCommit }, ...prepared });
+      result = await sprites.operations.launch({ owner, source: image.name, seed, ...prepared });
     }
     if (result.status !== "started") sprites.plans.remove(owner);
     if (result.status === "held") throw new LaunchHeldError(result.reason);
@@ -544,6 +554,7 @@ export class TeamLauncher {
     if (member.role === "delivery" && !this.host.hasLaunch(member) && deliveryPromptStale(run, member)) { this.rebuildDeliveryPrompts(stored, member); this.host.save(stored); }
     this.host.assertBudget(stored.run);
     this.host.assertRunPath(stored, member.cwd);
+    if (migrateSpriteScratch(run, member)) this.host.save(stored);
     if (!this.host.hasLaunch(member)) {
       const tracking = this.host.linear?.updateTeam(stored.run, stored.run.linearTracking === true) ?? stored.run.linear;
       if (JSON.stringify(stored.run.linear) !== JSON.stringify(tracking)) { stored.run.linear = tracking; this.host.save(stored); }
@@ -557,7 +568,7 @@ export class TeamLauncher {
       const now = this.host.currentDate(), activeLimits = this.host.limits.active(now), hostLoadReason = this.host.manager.hostLoad.held();
       if (run.replay && this.host.replays.launchBlocked(stored, member, activeLimits, this.host.options?.replayLaunchGate)) return;
       const workerCapacityFull = member.role === "implementer" && run.members.filter(other => other !== member && holdsWorkerSlot(other, run.revision) && (isDeferredWorkerMember(member) || other.status !== "queued")).length >= run.parallelism;
-      const checkSessionSlotFull = async () => (await liveSessions(await this.host.manager.list(), this.host.options?.sprites, false)).length >= (member.role === "permission-coordinator" && this.host.config.maxSessions > 0 ? this.host.config.maxSessions + 1 : this.host.config.maxSessions);
+      const checkSessionSlotFull = async () => admissionSessions(await this.host.manager.list(), this.host.options?.sprites, false).length >= (member.role === "permission-coordinator" && this.host.config.maxSessions > 0 ? this.host.config.maxSessions + 1 : this.host.config.maxSessions);
       const gate = await evaluateLaunchAdmissionAsync(run, member, activeLimits, this.host.limits.limited(now), SESSION_SLOT_REASON, text => this.host.event(stored, text), { planMemberId: stored.intentCheck?.planMemberId, lineage: stored.deliveryReviewLineage, workerCapacityFull, hostLoadReason, checkSessionSlotFull, promptSections: getMemberPromptSections(stored, member) });
       if (gate.changed) this.host.save(stored);
       if (!gate.proceed) return;
@@ -588,8 +599,9 @@ export class TeamLauncher {
     const firstLaunch = !member.sprite && !member.scratchDirectory && !member.startedAt && !this.host.hasLaunch(member);
     const rollback = pendingSwitch ? commitProviderLimitSwitch(run, member, pendingSwitch, text => this.host.event(stored, text), stored) : () => false;
     const undoSwitch = () => !member.sprite && rollback();
-    if (firstLaunch && spritePlacement(this.host.config.sprites, sprites?.agy?.ready() === true, run, member)) {
-      if (referencesHostWorkspaces(this.host.config.teams?.workspaceDir, member))
+    const inherited = predecessor(run, member)?.sprite;
+    if (firstLaunch && (inherited || spritePlacement(this.host.config.sprites, sprites?.agy?.ready() === true, run, member))) {
+      if (!inherited && referencesHostWorkspaces(this.host.config.teams?.workspaceDir, member))
         this.host.event(stored, `${member.role}: runs on the host because its assignment inspects other members' host workspaces.`);
       else member.sprite = { cwd: SPRITE_WORK, scratch: SPRITE_SCRATCH };
       this.host.save(stored);
@@ -640,8 +652,8 @@ export class TeamLauncher {
         const header = member.sprite ? await this.spriteLaunch(stored, member, context, image).catch(spriteLaunchFailure) : this.host.replays.header(run);
         return this.host.manager.createTeamSession(request, assignment(member), member.cwd, member.modelProfile, stored.root, this.host.replays.trusted(run), header, github);
       };
-      result = await this.host.startInProject(run.projectId, () => member.sprite && !attaching
-        ? this.host.manager.withSpriteSlot(member.sessionId, start) : start());
+      result = await this.host.startInProject(run.projectId, () => member.sprite && !this.host.hasLaunch(member)
+        ? this.host.manager.withSpriteSlot(member.sessionId, start, spriteOwner(member)) : start());
     } catch (error) {
       this.host.fuse?.release(member.sessionId);
       if (error instanceof LaunchHeldError) {

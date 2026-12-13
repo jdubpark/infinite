@@ -10,6 +10,7 @@ import { isCollapsedPermissionPrompt, oneShotPermissionOption, permissionAuthori
 import { collectPermissionEvidence } from "./team-permission-evidence.js";
 import { activeMember, assignment, boundedRecoveryText, coordinatorPermissionPrompt, digest, livePermissionRecoveryStatuses, permissionCoordinatorDecision, permissionRequestCount, screenPermissionPrompt, timestamp } from "./team-kernel.js";
 import { coordinatorRetiredReason } from "./team-permission-agent.js";
+import { permissionScratch } from "./team-permission-adapter.js";
 import { TeamPermissionRecovery } from "./team-permission-recovery.js";
 import type { Stored } from "./teams.js";
 
@@ -333,7 +334,7 @@ export class TeamPermissionReview extends TeamPermissionRecovery {
     }
     const permissionRecoveryHistory = this.host.permissionRecoveryHistory(run);
     const feedbackBase = { decisionId: decision.id, recoveryRequestId: recovery?.id ?? null, reviewPurpose: decision.purpose,
-      targetAssignment: assignment(target, true), targetCwd: decision.targetCwd, targetScratchDirectory: target.scratchDirectory ?? null, targetTask: task ? withoutRouting(task) : null,
+      targetAssignment: assignment(target, true), targetCwd: decision.targetCwd, targetScratchDirectory: permissionScratch(target) ?? null, targetTask: task ? withoutRouting(task) : null,
       targetChangedPaths: changedPaths.slice(0, 100), targetChangedPathCount: changedPaths.length, acceptedChecks,
       permissionEvidence, deliveryAuthority, prompt: decision.prompt };
     const feedback = (history: TeamPermissionRecoveryView[]) => JSON.stringify({ ...feedbackBase, ...(history.length ? { priorPermissionRecovery: history } : {}) });
@@ -480,7 +481,7 @@ export class TeamPermissionReview extends TeamPermissionRecovery {
       return;
     }
     request.latestDecisionId = decision.id;
-    const normalized = this.normalizeRequestedPermissionPaths(report.requestedPaths.map(path => this.evidencePath(target, path)), request.targetCwd, target.scratchDirectory);
+    const normalized = this.normalizeRequestedPermissionPaths(report.requestedPaths.map(path => this.evidencePath(target, path)), request.targetCwd, permissionScratch(target));
     const previous = request.requestedPaths ?? [];
     const newlyRequested = normalized?.filter(path => !previous.includes(path));
     const requestedPaths = normalized && newlyRequested?.length ? [...previous, ...newlyRequested] : undefined;

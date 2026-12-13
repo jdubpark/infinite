@@ -1555,7 +1555,7 @@ server.listen(workerSocket, async () => {
         publish({ ...attention, lastActivityAt: shift(attention.lastActivityAt),
           ...(attention.spinnerOnlySince ? { spinnerOnlySince: shift(attention.spinnerOnlySince) } : {}) });
       },
-    }) : undefined;
+    }, { stateDir, key, memberId: session.team!.memberId }) : undefined;
     child = sprite ?? spawnPty(launch.command, launch.args, {
       cwd: session.cwd,
       env,

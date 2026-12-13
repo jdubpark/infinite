@@ -5,8 +5,12 @@ import { createServer } from "node:http";
 import { Duplex, PassThrough } from "node:stream";
 import test from "node:test";
 import { HookPayloadError, startHookServer } from "../packages/host/src/hooks.js";
+import { spriteCensus } from "../packages/host/src/process-census.js";
 import { SpritePty, type SpriteBootstrap, type SpriteExit } from "../packages/host/src/sprites/member-pty.js";
 import { encodeLine, type RunnerFrame, type Welcome } from "../packages/host/src/sprites/link-protocol.js";
+import { SPRITE_WORK } from "../packages/host/src/sprites/launch-spec.js";
+import { SPRITE_SCRATCH } from "../packages/host/src/sprites/member-types.js";
+import { fixture } from "./sprite-launch-fake.js";
 
 const bootstrap: SpriteBootstrap = {
   name: "member", dir: "/var/lib/infinite-runner/member", epoch: 7,
@@ -156,27 +160,43 @@ test("the worker only receives hooks for its team and live permission channel, w
   ]);
 });
 
-test("a failed attach requires a confirmed missing Sprite before a lost exit", { timeout: 10000 }, async t => {
+test("Scoped 404s keep the worker reconnecting until the host confirms loss with the organization token", { timeout: 10000 }, async t => {
+  const { dir, key, host } = await fixture(t);
+  const owner = { kind: "team-member", runId: hooks.teamRunId, memberId: randomUUID() } as const;
+  const { name } = host.ledger.begin(owner);
+  await host.api.createSprite({ name, labels: [host.ownerLabel] });
+  host.ledger.markLive(name);
+  const runtime = { id: randomUUID(), location: "cloud", transport: "sprite", sprite: { name, cwd: SPRITE_WORK, scratch: SPRITE_SCRATCH } } as const;
+  const source = { ...host, async confirmMemberMissing(missing: string) { host.ledger.markDeleted(missing); } };
+  let retry!: () => void;
+  const retried = new Promise<void>(resolve => { retry = resolve; });
   const requests: URL[] = [];
   const server = createServer((req, res) => {
     assert.equal(req.headers.authorization, "Bearer " + bootstrap.token);
     requests.push(new URL(req.url!, "http://127.0.0.1"));
-    res.writeHead(requests.length === 2 ? 503 : 404, { Connection: "close" }).end();
+    res.writeHead(404, { Connection: "close" }).end();
   });
   server.on("upgrade", (req, socket) => {
     assert.equal(req.headers.authorization, "Bearer " + bootstrap.token);
     requests.push(new URL(req.url!, "http://127.0.0.1"));
     socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    if (requests.length >= 2) retry();
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   const address = server.address();
   assert.ok(address && typeof address !== "string");
-  const pty = new SpritePty({ ...bootstrap, apiUrl: "http://127.0.0.1:" + address.port }, hooks, events);
+  const pty = new SpritePty({ ...bootstrap, name, apiUrl: "http://127.0.0.1:" + address.port }, hooks, events,
+    { stateDir: dir, key, memberId: owner.memberId });
   t.after(() => { pty.close(); server.close(); });
-  assert.deepEqual(await new Promise<SpriteExit>(resolve => pty.onExit(resolve)), { exitCode: 1, lost: true, tailComplete: false });
-  const path = "/v1/sprites/member";
-  assert.deepEqual(requests.map(url => url.pathname), [path + "/exec", path, path + "/exec", path]);
+  const ended = new Promise<SpriteExit>(resolve => pty.onExit(resolve));
+  assert.equal(await Promise.race([retried, ended]), undefined);
+  assert.equal(await spriteCensus(runtime, source, owner), "unknown");
+  assert.equal(host.ledger.get(name)?.state, "live");
+  await host.api.deleteSprite(name);
+  assert.equal(await spriteCensus(runtime, source, owner), "gone");
+  assert.deepEqual(await ended, { exitCode: 1, lost: true, tailComplete: false });
+  assert.ok(requests.every(url => url.pathname === "/v1/sprites/" + name + "/exec"));
   assert.deepEqual(requests[0].searchParams.getAll("cmd"), [
     "/usr/local/bin/node", "/opt/infinite/packages/host/dist/sprites/runner.js", "attach", "--dir", bootstrap.dir,
   ]);

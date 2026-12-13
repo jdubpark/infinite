@@ -1,4 +1,5 @@
-import { assertHostRuntime, liveSessions } from "./sprites/member-liveness.js";
+import { assertHostRuntime, sessionSlotCount } from "./sprites/member-liveness.js";
+import type { LaunchOwner } from "./sprites/launch-store.js";
 import type { SpritesService } from "./sprites/service.js";
 import { ProjectContexts } from "./project-context.js";
 import { prepareAntigravityMissionMcp } from "./antigravity-launch.js";
@@ -150,7 +151,7 @@ export class Manager {
   get projectContexts() { return this.contexts ??= new ProjectContexts(this.config, this.key); }
   private readonly sessionQueues = new Map<string, Promise<unknown>>();
   private readonly conversationQueues = new Map<string, Promise<unknown>>();
-  private readonly pendingCreates = new Set<string>();
+  private readonly pendingCreates = new Map<string, LaunchOwner | undefined>();
   private createAdmission: Promise<unknown> = Promise.resolve();
   readonly hostLoad: HostLoadGate;
   readonly sprites?: SpritesService;
@@ -257,23 +258,21 @@ export class Manager {
   }
   private serializeSession<T>(id: string, fn: () => Promise<T>): Promise<T> { return this.serializeKeyed(this.sessionQueues, id.toLowerCase(), fn); }
   private serializeConversation<T>(key: string, task: () => Promise<T>): Promise<T> { return this.serializeKeyed(this.conversationQueues, key, task); }
-  private reserveCreateSlot(id: string, permissionCoordinator = false): Promise<void> {
+  private reserveCreateSlot(id: string, permissionCoordinator = false, owner?: LaunchOwner): Promise<void> {
     const key = id.toLowerCase();
     const operation = this.createAdmission.then(async () => {
-      const pendingBeforeList = new Set(this.pendingCreates);
+      const pendingBeforeList = new Map(this.pendingCreates);
       const listed = await this.list(), unreadable = await this.unreadableActiveStates();
-      const live = await liveSessions(listed, this.sprites, false);
-      const uncertain = await liveSessions(unreadable.map(({ id, state }) => ({ id, ...state })), this.sprites);
-      const active = new Set([...live, ...uncertain].map(s => s.id.toLowerCase()).concat([...pendingBeforeList, ...this.pendingCreates]));
-      if (this.pendingCreates.has(key) || active.size >= (permissionCoordinator && this.config.maxSessions > 0 ? this.config.maxSessions + 1 : this.config.maxSessions))
+      const active = sessionSlotCount(listed, unreadable.map(({ id, state }) => ({ id, ...state })), pendingBeforeList, this.sprites, owner);
+      if (this.pendingCreates.has(key) || active >= (permissionCoordinator && this.config.maxSessions > 0 ? this.config.maxSessions + 1 : this.config.maxSessions))
         throw new Error("The configured session limit has been reached");
-      this.pendingCreates.add(key);
+      this.pendingCreates.set(key, owner);
     });
     this.createAdmission = operation.catch(() => {});
     return operation;
   }
-  async withSpriteSlot<T>(id: string, launch: () => Promise<T>): Promise<T> {
-    await this.reserveCreateSlot(id);
+  async withSpriteSlot<T>(id: string, launch: () => Promise<T>, owner?: LaunchOwner): Promise<T> {
+    await this.reserveCreateSlot(id, false, owner);
     try {
       const hold = this.hostLoad.held();
       if (hold) throw new LaunchHeldError(hold);
@@ -988,6 +987,7 @@ export class Manager {
     if (request.provider === "demo" && !this.config.enableDemo) throw new Error("Demo is disabled");
     const assertHostLoad = () => { const hold = request.team && !sprite ? this.hostLoad.held() : undefined; if (hold) throw new LaunchHeldError(hold); };
     assertHostLoad();
+    if (sprite && !this.pendingCreates.has(id.toLowerCase())) throw new Error("The Sprite session has no reserved slot");
     if (!sprite) await this.reserveCreateSlot(id, request.team?.role === "permission-coordinator");
     let openCodeMemberEnv: OpenCodeMemberBootstrap["openCodeMemberEnv"];
     try {

@@ -15,12 +15,36 @@ import { DEFAULT_TERMINAL_SIZE } from "../terminal-size.js";
 import type { AgentProfile, Bootstrap, Config, Provider } from "../types.js";
 import { addProjectIdToLaunchEnv } from "../worker-env.js";
 import type { SpritesConfig } from "./config.js";
-import { SPRITE_WORK, spriteLaunchSpecSchema, type SpriteLaunchSpec, type SpriteUser } from "./launch-spec.js";
+import { SPRITE_HOME, SPRITE_TMP, SPRITE_WORK, spriteLaunchSpecSchema, type SpriteLaunchSpec, type SpriteUser } from "./launch-spec.js";
 import { SPRITE_MEMBER_PROVIDERS, SPRITE_MEMBER_ROLES, SPRITE_SCRATCH } from "./member-types.js";
 
 const node = "/usr/local/bin/node";
 const dist = "/opt/infinite/packages/host/dist/";
+const guestRoots = [SPRITE_HOME, "/opt/infinite", "/usr", "/bin", "/tmp"];
+const pathDelimiter = /[\s"'\x60\\=:;,()\[\]{}<>|&]/;
 type MemberProvider = typeof SPRITE_MEMBER_PROVIDERS[number];
+
+function assertGuestPaths(text: string) {
+  if (!text.includes("/")) return;
+  function check(path: string) {
+    if (path.startsWith("/") && (path.split("/").includes("..") ||
+        !guestRoots.some(root => path === root || path.startsWith(root + "/"))))
+      throw new Error("Sprite launch contains a host path outside the allowed guest directories");
+  }
+  check(text);
+  const local = text.replace(/\b(?:https?|ssh|git|wss?):\/\/[^\s"'\x60\\<>]*/gi, "");
+  for (const word of local.split(pathDelimiter)) check(word.replace(/^-[a-zA-Z](?=\/)/, ""));
+}
+
+function mapRoot(text: string, root: string, guest: string) {
+  return text.replaceAll(root, (match, start: number) => {
+    if (start && !pathDelimiter.test(text[start - 1])) return match;
+    const end = start + match.length;
+    const next = text[end];
+    return !next || next === "/" || pathDelimiter.test(next) ||
+      next === "." && (end + 1 === text.length || /\s/.test(text[end + 1])) ? guest : match;
+  });
+}
 
 function supported(provider: Provider): provider is MemberProvider {
   return SPRITE_MEMBER_PROVIDERS.some(value => value === provider);
@@ -86,7 +110,7 @@ export function spriteArgv(
 }
 
 export function spritePlan(
-  config: Config, run: Pick<TeamRun, "provider" | "projectId" | "workspace">,
+  config: Config, run: Pick<TeamRun, "provider" | "projectId" | "workspace"> & { members?: Pick<TeamMember, "cwd" | "scratchDirectory">[] },
   member: Pick<TeamMember, "provider" | "modelProfile" | "prompt" | "cwd" | "scratchDirectory">, team: TeamAssignment,
   context: ReturnType<ProjectContexts["snapshot"]>, channel?: Pick<HeadlessPermissionChannel, "admit">,
 ) {
@@ -105,17 +129,17 @@ export function spritePlan(
   const roots = [member.cwd, run.workspace, context.root, config.projects.find(project => project.id === run.projectId)?.path]
     .filter((path): path is string => Boolean(path && path !== "/")).sort((a, b) => b.length - a.length);
   const report = reportCommand(), entry = entryCommand();
-  const privatePaths = [config.stateDir, config.runDir, config.keyFile, config.socketDir, config.teams?.workspaceDir, config.sprites?.tokenPath,
-    ...roots, ...config.projects.map(project => project.path)].filter((path): path is string => Boolean(path && path !== "/" && !SPRITE_WORK.includes(path)));
+  const scratch = new Set([member.scratchDirectory]);
+  for (const prior of run.members ?? []) if (prior.cwd === member.cwd) scratch.add(prior.scratchDirectory);
   function guestText(text: string) {
     let value = text.replace(/^Repository graph checkpoint: .*$/gm, "")
       .replaceAll(report, node + " " + dist + "team-report.js")
       .replaceAll(entry, node + " " + dist + "team-entry.js");
-    if (member.scratchDirectory) value = value.replaceAll(member.scratchDirectory, SPRITE_SCRATCH);
-    for (const root of roots) if (!SPRITE_WORK.includes(root)) value = value.replaceAll(root, SPRITE_WORK);
+    for (const path of scratch) if (path && path !== "/") value = mapRoot(value, path, SPRITE_SCRATCH);
+    for (const root of roots) if (!SPRITE_WORK.startsWith(root + "/")) value = mapRoot(value, root, SPRITE_WORK);
     return value;
   }
-  return { provider, profile, context, headless, codeMode, hooks, team, projectId: run.projectId, guestText, privatePaths, prompt: guestText(prompt) };
+  return { provider, profile, context, headless, codeMode, hooks, team, projectId: run.projectId, guestText, prompt: guestText(prompt) };
 }
 
 export type SpritePlan = ReturnType<typeof spritePlan>;
@@ -147,13 +171,15 @@ export function memberSpec(plan: SpritePlan, user: SpriteUser, connectors: Sprit
     return text;
   })));
   const visible = { argv, env, context };
-  const encoded = JSON.stringify(visible);
+  const encoded = JSON.stringify(visible, (key, value) => {
+    assertGuestPaths(key);
+    if (typeof value === "string") assertGuestPaths(value);
+    return value;
+  });
   if (findSecret(visible, { token: "", url: "" }) || /fm2_[A-Za-z0-9_-]{16,}/.test(encoded))
     throw new Error("Sprite launch contains private credentials");
-  if (plan.privatePaths.some(path => encoded.includes(path)) || /\/(?:Users\/|home\/(?!agent(?:\/|"))|private\/var\/folders\/)/.test(encoded))
-    throw new Error("Sprite launch contains a host path");
   const spec = spriteLaunchSpecSchema.parse({
-    argv, cwd: SPRITE_WORK, scratch: SPRITE_SCRATCH, provider, env, gateways,
+    argv, cwd: SPRITE_WORK, scratch: SPRITE_TMP, provider, env, gateways,
     ...DEFAULT_TERMINAL_SIZE, user, hookToken: randomBytes(32).toString("base64url"),
   });
   return { spec, context };

@@ -59,7 +59,7 @@ export class SpriteLedger {
     private readonly now: () => number = Date.now,
   ) {
     this.file = join(stateDir, "sprites.sealed");
-    this.entries = this.load();
+    this.entries = SpriteLedger.load(this.file, key);
   }
 
   begin(owner: SpriteOwner): SpriteRecord {
@@ -128,10 +128,14 @@ export class SpriteLedger {
     return structuredClone([...this.entries.values()]);
   }
 
-  private load(): Map<string, SpriteRecord> {
+  static lookup(stateDir: string, key: Buffer, name: string): SpriteRecord | undefined {
+    return SpriteLedger.load(join(stateDir, "sprites.sealed"), key).get(name);
+  }
+
+  private static load(file: string, key: Buffer): Map<string, SpriteRecord> {
     let info;
     try {
-      info = lstatSync(this.file);
+      info = lstatSync(file);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return new Map();
       throw new Error("Sprite ledger is unreadable", { cause: error });
@@ -140,8 +144,8 @@ export class SpriteLedger {
       if (!info.isFile() || info.size > MAX_FILE_BYTES || (info.mode & 0o077) !== 0) {
         throw new Error("Sprite ledger failed file safety checks");
       }
-      const raw = readFileSync(this.file, "utf8");
-      const ledger = unsealWith(this.key, SCOPE, raw, value => ledgerSchema.parse(value));
+      const raw = readFileSync(file, "utf8");
+      const ledger = unsealWith(key, SCOPE, raw, value => ledgerSchema.parse(value));
       return new Map(ledger.records.map(record => [record.name, record]));
     } catch (error) {
       throw new Error("Sprite ledger is unreadable", { cause: error });

@@ -45,7 +45,7 @@ async function listeners(table) {
   const [header, ...rows] = readFileSync("/proc/net/" + table, "utf8").trim().split("\n");
   if (!eth0 || !hook || !header.includes("local_address") || !header.includes("uid")) throw new Error();
   const ports = [];
-  let sawHook = false;
+  let sawHook = false, sawResolver = false;
   for (const row of rows) {
     const fields = row.trim().split(/\s+/);
     const local = /^([0-9A-F]+):([0-9A-F]{4})$/i.exec(fields[1]);
@@ -53,6 +53,7 @@ async function listeners(table) {
     if (fields[3].toUpperCase() !== "0A" || Number(fields[7]) === uid) continue;
     const port = parseInt(local[2], 16);
     if (table === "tcp" && port === hook && local[1] === "0100007F" && fields[7] === "0") sawHook = true;
+    else if (table === "tcp" && port === 53 && local[1] === "0100007F" && fields[7] === "0") sawResolver = true;
     else ports.push(port);
     console.log(`INFO listener-${table} port=${port} uid=${fields[7]} addr=${local[1]} hook=${port === hook}`);
   }
@@ -63,7 +64,7 @@ async function listeners(table) {
     verdict(`listener-${table}-${index}-${name}`, denied);
     return denied;
   })));
-  verdict("listeners-" + table, ports.length > 0 && (table !== "tcp" || sawHook) && results.every(Boolean), String(ports.length));
+  verdict("listeners-" + table, ports.length > 0 && (table !== "tcp" || (sawHook && sawResolver)) && results.every(Boolean), String(ports.length));
 }
 
 function descriptors() {
@@ -85,7 +86,7 @@ function descriptors() {
     const flags = parseInt(info.match(/^flags:\s*([0-7]+)$/m)?.[1] ?? "", 8);
     const pipe = /^pipe:\[\d+\]$/.test(target);
     if (pipe && !pipes.delete(target)) pipes.add(target);
-    const own = pipe || target === tty || target === "/dev/null" || /^anon_inode:\[(eventpoll|eventfd)\]$/.test(target);
+    const own = pipe || target === tty || target === "/dev/null" || /^anon_inode:\[(eventpoll|eventfd|io_uring)\]$/.test(target);
     entries.push(file + (own && (flags & 0o2000000) ? "=node" : "=unexpected"));
     if (!own || !(flags & 0o2000000)) console.log(`INFO fd ${file} ${target} flags=${flags.toString(8)}`);
   }

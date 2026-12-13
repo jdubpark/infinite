@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { SpriteAlertFeed } from "./alerts.js";
 import { HttpSpritesApi } from "./api.js";
 import { SpriteBudget, sealedSpendFloor } from "./budget.js";
@@ -44,7 +45,7 @@ export class SpritesService {
     this.ledger = new SpriteLedger(stateDir, key, config.namePrefix);
     this.ownerLabel = spriteOwnerLabel(key);
     this.gate = new SpriteBudget(config, this.ledger, this.api, Date.now, sealedSpendFloor(stateDir, key));
-    this.golden = new GoldenSprites(this, config.golden);
+    this.golden = new GoldenSprites(this, fileURLToPath(new URL("../../../../", import.meta.url)), config.golden);
     this.plans = new MemberPlans(stateDir, key);
     this.launchOptions = { ...options };
     this.operations = new SpriteLaunches(this, new SpriteLaunchStore(stateDir, key), this.launchOptions);

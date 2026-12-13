@@ -1,6 +1,6 @@
 import { retrySprite, SpritesHttpError } from "./api.js";
 import { forkMember, MEMBER_SERVICE, runnerFailure, SpriteSetupError, startMember, writeLaunch } from "./launch-guest.js";
-import { SPRITE_PATH, SPRITE_SCRIPT_SHELL, type SpriteStarted } from "./launch-spec.js";
+import { SPRITE_PATH, type SpriteStarted } from "./launch-spec.js";
 import {
   launchId, launchRequestSchema, type LaunchOperation, type LaunchOwner, type LaunchRequest, type PendingLaunch,
   type SpriteLaunchStore,
@@ -73,7 +73,7 @@ export class SpriteLaunches {
     if (!reservation.admitted) return { status: "held", cause: reservation.cause, reason: reservation.detail };
     const { name } = reservation.record;
     ledger.bindSource(name, source);
-    const env = { ...spec.env, PATH: SPRITE_PATH, npm_config_script_shell: SPRITE_SCRIPT_SHELL };
+    const env = { ...spec.env, PATH: SPRITE_PATH };
     return this.run({
       ...request.data, name, spec: { ...spec, env, user }, checkpoint, goldenCommit: commit, phase: "reserved",
     }, true);

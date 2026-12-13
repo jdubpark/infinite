@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -232,8 +232,7 @@ async function run(parent, args, config, settings) {
   if (!settings?.pricing) console.log("Smoke uses an isolated two-Sprite count limit. No pricing configured.");
   const connector = connectorId.optional().parse(process.env.INFINITE_SMOKE_CONNECTOR);
   const commit = git("rev-parse", "HEAD").toString().trim();
-  const lockHash = createHash("sha256").update(git("show", commit + ":package-lock.json")).digest("hex");
-  await check("source", () => git("cat-file", "-e", commit + ":packages/host/src/sprites/sandbox-rules.ts"));
+  await check("source", () => git("cat-file", "-e", commit + ":scripts/cloud-check/npm-shell.sh"));
   const stateDir = mkdtempSync(join(parent, "run-"));
   const key = randomBytes(32);
   writeFileSync(join(stateDir, "key"), key, { mode: 0o600, flag: "wx", flush: true });
@@ -245,7 +244,7 @@ async function run(parent, args, config, settings) {
     });
     const image = await check("golden", async () => {
       let inspected = false;
-      const result = await host.golden.ensure({ commit, lockHash }, () => Readable.from(bundle(commit)), stop.signal, async name => {
+      const result = await host.golden.ensure({ projectId: "smoke", commit }, () => Readable.from(bundle(commit)), stop.signal, async name => {
         await check("writable-before", () => writablePaths(host.api, name, true));
         inspected = true;
       });

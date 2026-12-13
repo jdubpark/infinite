@@ -2,7 +2,9 @@
 
 The optional `sprites` section lets the host manage Fly Sprites 2 VMs for background work. It records each name and owner in `sprites.sealed` under `stateDir` before a create or fork request. Enabling this section starts usage monitoring and cleanup. It does not move existing sessions.
 
-[Sprite launch](sprite-launch.md) covers the golden toolchain, member startup, restart recovery and the host smoke script.
+[Team members](sprite-members.md#golden-image) fork a golden checkpoint for their project and base commit. The host supplies the compiled runtime from its installation. Keep the built host, its dependencies and the release lockfile together. The host uses Python 3 to pack the runtime and reads Git history only from the enrolled project. Restart the host after replacing its runtime files.
+
+Set `sprites.golden` to pin the [golden toolchain](sprite-launch.md#prepare-a-golden). Each project controls its own dependency installation through `team.setup`. Omit setup for a project that needs no installation. Keep credentials and private paths out of the command and the committed project history.
 
 ## Set up the token
 

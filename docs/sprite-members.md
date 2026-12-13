@@ -34,11 +34,11 @@ The session keeps `executionLocation: "cloud"`, so clients see no new value. Its
 
 ## Golden image
 
-Each member Sprite forks a [golden checkpoint](sprite-launch.md#prepare-a-golden). The key covers the caller's build commit, repository lockfile hash, toolchain inputs and recipe version. The image includes nftables, Node, the provider CLIs and the repository with dependencies installed. Root owns the runner's copy of the host dist, Zod and node-pty under `/opt/infinite`. The agent owns its home, workspace and scratch directory and has no sudo.
+Each member Sprite forks a [golden checkpoint](sprite-launch.md#prepare-a-golden). The host sends its installed runtime and the assigned project's Git history in separate streams. A built checkout or a release directory without Git metadata can supply the runtime. The Sprite verifies the runtime archive's SHA-256 digest and builds node-pty for its own Node installation. Root owns the compiled host, Zod and node-pty under `/opt/infinite`. The image also includes nftables and the provider CLIs. The agent owns its home, workspace and scratch directory and has no sudo.
 
-The first member starts a background build. The stepper leaves members queued with a reason while they wait. Members at the same project revision share the result. The golden service also shares builds with identical keys across revisions.
+The first member starts a background build. The stepper leaves members queued with a reason while they wait. Members share the build when the project ID, base commit, setup command and arguments, runtime digest, toolchain and recipe version match.
 
-The current recipe builds Infinite from the host build commit and verifies its `package-lock.json`. The host reads the member's lockfile at its assigned commit and requires the same hash. Projects with different lockfiles need a separate project dependency step before they can use this recipe. The host streams committed source through Git bundles.
+The host uses the run's command prefix to bundle the member's assigned base commit from its working copy. The agent checks out that commit in `SPRITE_WORK`. Projects can use any lockfile or none. The agent runs the configured `team.setup` command there. If the project omits setup, the agent installs no project dependencies. Projects that include `scripts/cloud-check/npm-shell.sh` use it for setup and member npm scripts. A failed setup stops the build before the checkpoint.
 
 The golden build runs the same lockdown and agent probes as the runner before checkpointing. It sets `auto_idle: false` and cold stops the source after checkpointing. Forks copy the source's current config. With automatic idle stops disabled, members keep running while the host is disconnected.
 

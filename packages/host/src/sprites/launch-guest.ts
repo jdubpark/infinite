@@ -1,6 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { retrySprite, SpritesHttpError } from "./api.js";
-import { SPRITE_TMP, SPRITE_WORK, type SpriteStarted } from "./launch-spec.js";
+import { SPRITE_SCRIPT_SHELL, SPRITE_TMP, SPRITE_WORK, type SpriteStarted } from "./launch-spec.js";
 import { SPRITE_SCRATCH } from "./member-types.js";
 import type { PendingLaunch } from "./launch-store.js";
 import { outRecordSchema } from "./link-protocol.js";
@@ -56,6 +56,11 @@ export async function writeLaunch(api: SpritesApi, op: PendingLaunch): Promise<v
   await run({ user: "root", argv: ["install", "-d", "-m", "0755", "-o", "root", "-g", "root", "/var/lib/infinite-runner"] });
   await run({ user: "root", argv: ["install", "-d", "-m", "0700", dir] });
   await run({ user: "agent", cwd: SPRITE_WORK, argv: ["install", "-d", "-m", "0700", SPRITE_SCRATCH, spec.scratch] });
+  const shell = await retrySprite(() => api.exec(op.name, {
+    user: "agent", cwd: SPRITE_WORK, argv: ["/usr/bin/test", "-x", SPRITE_SCRIPT_SHELL],
+  }));
+  if (shell.exitStatus !== 0 && shell.exitStatus !== 1) throw new SpriteSetupError("Could not check the Sprite npm shell");
+  const env = { ...spec.env, npm_config_script_shell: shell.exitStatus === 0 ? SPRITE_SCRIPT_SHELL : undefined };
   await run({
     user: "agent", cwd: SPRITE_WORK,
     argv: ["/bin/sh", "-c", 'umask 077 && cat > "$1.tmp" && mv -f -- "$1.tmp" "$1"', "sh", ".git/infinite-team-context.json"],
@@ -63,7 +68,7 @@ export async function writeLaunch(api: SpritesApi, op: PendingLaunch): Promise<v
   });
   await run({
     user: "root", argv: ["install", "-m", "0600", "/dev/stdin", dir + "/launch.json"],
-    stdin: JSON.stringify(spec) + "\n",
+    stdin: JSON.stringify({ ...spec, env }) + "\n",
   });
 }
 

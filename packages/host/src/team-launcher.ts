@@ -653,7 +653,7 @@ export class TeamLauncher {
       }
       if (original || member.sprite !== previous) this.host.save(stored);
       if (launch && sprites) {
-        const ready = sprites.images.image(sprites, run, member, this.host.prefixFor(run));
+        const ready = sprites.images.image(sprites, run, member, this.host.prefixFor(run), launch.setup);
         if (!ready) return this.spriteHold(stored, member, "Preparing the project's Sprite golden image.");
         if (ready.status === "held") return this.spriteHold(stored, member, ready.reason);
         prepared = { launch, image: ready };

@@ -433,8 +433,9 @@ test("configured host check and setup commands reach the Sprite as program names
     team: { checks: [{ command: runtime, args: ["--test", "scripts/*.test.mjs"] }], setup: { command: setup, args: ["ci"] } } }] } as unknown as typeof config;
   const prompt = `Configured checks: ${runtime} --test scripts/*.test.mjs. Setup: ${setup} ci.`;
   const plan = spritePlan(configured, run, { cwd, scratchDirectory, prompt, provider: "claude" }, team, context,
-    { checks: [{ command: runtime, args: ["--test"] }] });
+    { configuredProject: configured.projects[0].team });
   assert.ok(plan);
+  assert.deepEqual(plan.setup, { command: "npm", args: ["ci"] });
   assert.match(plan.prompt, /Configured checks: node --test scripts\/\*\.test\.mjs\. Setup: npm ci\./);
   const prepared = memberSpec(plan, account, connectors);
   assert.doesNotMatch(JSON.stringify(prepared), /\/fixture\/runtime/);

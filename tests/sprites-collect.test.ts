@@ -22,9 +22,8 @@ import { fixture as spritePlatform } from "./sprite-launch-fake.js";
 
 test("TeamLauncher assigns host scratch and a subsequent collect writes the launched member's evidence there", async t => {
   const s = setup(t);
-  const { launch, stored, member, sprites } = await launcherFixture(t);
+  const { launch, stored, member, sprites } = await launcherFixture(t, s.base);
   git(s.guest, "clone", "-q", "--no-local", "--", s.guest, member.cwd);
-  member.baseCommit = stored.run.baseCommit = s.base;
   await launch();
   assert.equal(member.status, "running");
   const expected = join(dirname(stored.run.workspace), "scratch", member.memberId);
@@ -44,9 +43,8 @@ test("TeamLauncher assigns host scratch and a subsequent collect writes the laun
 
 test("TeamLauncher keeps a replacement in a Sprite and sends both the inherited HEAD and the dirty collect", async t => {
   const s = setup(t);
-  const { f, launch, stored, member } = await launcherFixture(t);
+  const { f, launch, stored, member } = await launcherFixture(t, s.base);
   git(s.guest, "clone", "-q", "--no-local", "--", s.guest, member.cwd);
-  member.baseCommit = stored.run.baseCommit = s.base;
   member.stalledSourceMemberId = "prior";
   const prior = structuredClone(member);
   prior.memberId = "prior";
@@ -66,7 +64,9 @@ test("TeamLauncher keeps a replacement in a Sprite and sends both the inherited 
   assert.equal(member.status, "running");
   assert.equal(member.baseCommit, s.base);
   assert.equal(member.sprite?.seed?.head, head);
-  assert.ok(f.streams.some(({ command, bytes }) => command.argv.at(-1) === head && bytes.includes(head + " HEAD")));
+  const delta = f.streams.find(({ command }) => command.argv.at(-1) === head);
+  assert.ok(delta?.bytes.includes(`\n-${s.base} `));
+  assert.ok(delta.bytes.includes(head + " HEAD"));
   const overlay = f.streams.find(({ command }) => command.argv.at(-1) === "refs/infinite/collect");
   assert.ok(overlay?.bytes.includes(" refs/infinite/collect"));
   assert.deepEqual(overlay?.command.argv.slice(-3), [head, member.sprite?.seed?.tree, "refs/infinite/collect"]);

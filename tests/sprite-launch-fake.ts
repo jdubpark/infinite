@@ -227,9 +227,9 @@ export async function fixture(t: TestContext, smoke?: true) {
   };
   const host = reopen();
   const golden = new GoldenSprites(host, installation, config.golden);
-  async function build() {
+  async function build(commit = image.commit) {
     await host.gate.refresh();
-    const result = await golden.ensure(image, () => Readable.from(["golden-bundle"]));
+    const result = await golden.ensure({ ...image, commit }, () => Readable.from(["golden-bundle"]));
     assert.equal(result.status, "ready");
     return result.name;
   }

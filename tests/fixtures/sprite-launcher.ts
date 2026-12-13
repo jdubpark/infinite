@@ -26,13 +26,14 @@ export const config = {
   attention: { hooks: { claude: true, codex: false } },
 } as unknown as Config;
 
-export async function launcherFixture(t: TestContext) {
+export async function launcherFixture(t: TestContext, projectBase?: string) {
   const f = await fixture(t);
   const root = realpathSync(f.dir);
   const workspace = join(root, "workspace"), cwd = join(root, "members", team.memberId);
   mkdirSync(workspace);
   mkdirSync(cwd, { recursive: true });
-  const name = await f.build();
+  const baseCommit = projectBase ?? base;
+  const name = await f.build(projectBase);
   f.state.hasBase = true;
   const options: LaunchOptions = {};
   f.config.members = { projects: [projectId], roles: ["implementer"] };
@@ -49,9 +50,9 @@ export async function launcherFixture(t: TestContext) {
     bindMembers(sources: LaunchOptions) { Object.assign(options, sources); },
     images: { image: () => state.ready ? { status: "ready", name, user: account } : undefined },
   };
-  const member = { ...team, title: "Implement", prompt: "Implement the change", sessionId: "session", cwd, baseCommit: base, status: "queued" } as TeamMember;
+  const member = { ...team, title: "Implement", prompt: "Implement the change", sessionId: "session", cwd, baseCommit, status: "queued" } as TeamMember;
   const stored = { root, run: {
-    ...run, workspace, id: team.runId, title: "Build", objective: "Implement", baseCommit: base, revision: 1, status: "implementing",
+    ...run, workspace, id: team.runId, title: "Build", objective: "Implement", baseCommit, revision: 1, status: "implementing",
     members: [member], tasks: [], parallelism: 1, checks: [], decisions: [], events: [],
   } } as unknown as Stored;
   const noop = () => undefined;

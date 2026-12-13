@@ -6,6 +6,7 @@ import type { SearchHost, SearchHolder, TeamSearchRuntime } from "./team-search-
 import type { TeamCommand, TeamMember, TeamModelProfile, TeamReport, TeamRun, TeamTask } from "./team-types.js";
 import type { Config, Provider } from "./types.js";
 import type { Manager } from "./manager.js";
+import type { SpriteMemberWork } from "./sprites/member-work.js";
 import { collectIntegrationData } from "./team-consumer.js";
 import {
   assertMemberReadOnly,
@@ -19,6 +20,7 @@ import {
 } from "./team-workspace.js";
 
 export interface TeamSearchServiceAdapter {
+  readonly memberWork: Pick<SpriteMemberWork, "collect">;
   readonly config: Config;
   readonly manager: Manager;
   readonly closed: boolean;
@@ -206,6 +208,13 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
         let tree = "";
         let empty = true;
         try {
+          try { await adapter.memberWork.collect(holder, member, controller.signal); }
+          catch (error) {
+            if (!controller.signal.aborted && !adapter.closed) await adapter.enqueue(run.id, () => {
+              if (!controller.signal.aborted && !adapter.closed) adapter.block(holder, error, member);
+            });
+            return;
+          }
           const captured = await captureMemberResult(member.cwd, member.baseCommit, task.paths, prefix, controller.signal);
           if (captured && !controller.signal.aborted) {
             const rev = await teamCommand({ command: "git", args: teamGitArgs(member.cwd, ["rev-parse", "--verify", `${captured}^{tree}`]) }, member.cwd, controller.signal, 30000, prefix);

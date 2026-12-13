@@ -1,5 +1,6 @@
 import { DEFAULT_TEAM_RETENTION, type TeamMember, type TeamPublicationCategory, type TeamRun, type TeamView } from "./team-types.js";
 import { rm as rmAsync } from "node:fs/promises";
+import { z } from "zod";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { EvidenceStore } from "./evidence/store.js";
 import { runEventKey, runSummaryCounts } from "./run-events.js";
@@ -12,6 +13,9 @@ import type { RetentionState, Stored, TeamServiceOptions } from "./teams.js";
 import { MemberTraces, removeMemberTraces, type TraceSettlementHost } from "./member-traces.js";
 import { CENSUS_TTL_MS } from "./team-leftover.js";
 import { processesCleared, type CommandFence, type TakenCensus } from "./team-command-fence.js";
+import { spriteFinished, type SpriteMemberWork } from "./sprites/member-work.js";
+import type { SpriteMemberPlacement } from "./sprites/member-types.js";
+import { isOpen } from "./search-engine.js";
 import { TrackedTaskSet } from "./team-diagnostics.js";
 
 function retentionEventAt(run: TeamRun) {
@@ -39,9 +43,10 @@ export function teamRetentionState(stored: Stored, now: () => string): Retention
   return stored.retention;
 }
 
-export type RetentionHost = Pick<TeamKernel, "records" | "commands" | "manager" | "config" | "closed" | "save" | "event" | "record" | "enqueue" | "assertRunPath"> & {
+export type RetentionHost = Pick<TeamKernel, "records" | "commands" | "manager" | "config" | "closed" | "save" | "block" | "event" | "record" | "enqueue" | "assertRunPath"> & {
   visible(id: string): Stored;
   readonly options: TeamServiceOptions | undefined;
+  readonly memberWork: Pick<SpriteMemberWork, "collect" | "pause" | "retire">;
   readonly directory: string;
   readonly recorders: Map<string, unknown>;
   readonly entryBacklog: Set<string>;
@@ -63,6 +68,12 @@ export type RetentionHost = Pick<TeamKernel, "records" | "commands" | "manager" 
 };
 
 const REMOVAL_RETRY_MS = 5 * 60_000;
+const SPRITE_REFUSAL_LIMIT = 3;
+const rejectedSpriteWork = new Set(["nested-repository", "sprite-collect-limit", "sprite-collect-invalid", "sprite-workspace-changed",
+  "sprite-workspace-reused", "workspace-operation-failed"]);
+const retireSpriteSchema = z.strictObject({
+  revision: z.int().positive(), sessionId: z.uuid(), discardUncollectedWork: z.literal(true),
+});
 class TraceRemovalError extends TeamError {}
 const EVIDENCE_WAIT_MS = 24 * 3600_000;
 function pathStrictlyInside(root: string, target: string) {
@@ -70,10 +81,24 @@ function pathStrictlyInside(root: string, target: string) {
   return Boolean(rel) && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
+function hostSave(member: TeamMember) {
+  return member.savedWork?.state === "lost" ? member.sprite?.hostSave : member.savedWork;
+}
+
+function setHostSave(member: TeamMember, save: SpriteMemberPlacement["hostSave"]) {
+  if (member.savedWork?.state !== "lost") member.savedWork = save;
+  else {
+    if (!member.sprite) throw new Error("The lost member has no Sprite placement.");
+    member.sprite.hostSave = save;
+  }
+}
+
 export class TeamRetention {
   readonly removingRuns = new Set<string>();
   readonly deletingRuns = new Set<string>();
   readonly removalTasks: Set<Promise<void>>;
+  readonly retiringSprites = new Map<string, Promise<void>>();
+  private readonly spriteRetries = new Map<string, { after: number; refusals: number }>();
   private readonly memberWorkSaveRuns = new Set<string>();
   readonly memberWorkSaveTasks: Set<Promise<void>>;
   readonly memberWorkSaveControllers = new Map<string, AbortController>();
@@ -123,7 +148,7 @@ export class TeamRetention {
       throw new TeamError(409, "team-in-use", "Another run is preparing from this run's workspace; retry removal after preparation settles.");
   }
   private memberWorkDone(run: TeamRun, member: TeamMember) {
-    const saved = member.savedWork;
+    const saved = hostSave(member);
     return saved?.revision === run.revision && ["published", "nothing-to-save", "gave-up"].includes(saved.state);
   }
   private memberWorkGroups(stored: Stored) {
@@ -143,20 +168,20 @@ export class TeamRetention {
   }
   private memberWorkRetryDue(stored: Stored, now: number) {
     return this.memberWorkGroups(stored).some(group => group.members.some(member => {
-      const saved = member.savedWork;
+      const saved = hostSave(member);
       return saved?.state === "retrying" && (saved.revision !== stored.run.revision || Boolean(saved.failure && now >= Date.parse(saved.failure.retryAt)));
     }));
   }
-  private recordMemberWork(stored: Stored, member: TeamMember, savedWork: NonNullable<TeamMember["savedWork"]>, eventText?: string, additionalEventText?: string) {
+  private recordMemberWork(stored: Stored, member: TeamMember, savedWork: NonNullable<SpriteMemberPlacement["hostSave"]>, eventText?: string, additionalEventText?: string) {
     return this.host.enqueue(stored.run.id, () => {
       if (this.host.records.get(stored.run.id) !== stored) return;
-      const previous = member.savedWork, previousEvents = stored.run.events.slice();
-      member.savedWork = savedWork;
+      const previous = hostSave(member), previousEvents = stored.run.events.slice();
+      setHostSave(member, savedWork);
       if (eventText && !stored.run.events.some(event => event.text === eventText)) this.host.event(stored, eventText);
       if (additionalEventText && !stored.run.events.some(event => event.text === additionalEventText)) this.host.event(stored, additionalEventText);
       try { this.host.save(stored); }
       catch (error) {
-        member.savedWork = previous;
+        setHostSave(member, previous);
         stored.run.events = previousEvents;
         throw error;
       }
@@ -167,7 +192,7 @@ export class TeamRetention {
     if (this.host.closed || !target || !this.needsMemberWorkSaved(stored) || this.memberWorkSaveRuns.has(run.id)) return false;
     const now = this.host.options?.now?.() ?? Date.now();
     const groups = this.memberWorkGroups(stored).map(group => ({ ...group, members: group.members.filter(member => {
-      const saved = member.savedWork;
+      const saved = hostSave(member);
       return !saved?.failure || saved.revision !== run.revision || now >= Date.parse(saved.failure.retryAt);
     }) })).filter(group => group.members.length > 0);
     if (!groups.length) return false;
@@ -184,8 +209,14 @@ export class TeamRetention {
         let snapshot: Awaited<ReturnType<typeof snapshotMemberWork>> | undefined;
         let snapshotFailed = false;
         try {
+          const latest = [...run.members].reverse().find(member => member.cwd === group.cwd)!;
+          let collectedTree: string | undefined;
+          if (latest.savedWork?.state !== "lost") {
+            await this.host.memberWork.collect(stored, latest, controller.signal);
+            collectedTree = latest.sprite?.collected?.tree;
+          }
           snapshot = await snapshotMemberWork(group.cwd, representative.baseCommit,
-            { skipIfResultTree: this.memberIntegratedAt(stored, representative) !== undefined }, this.host.config.teams?.commandPrefix, controller.signal,
+            { skipIfResultTree: this.memberIntegratedAt(stored, representative) !== undefined, collectedTree }, this.host.config.teams?.commandPrefix, controller.signal,
             this.host.options?.memberWorkCommandTimeoutMs ?? 30000, this.host.options?.memberWorkCommandStopGraceMs ?? 2000);
         } catch {
           snapshotFailed = true;
@@ -194,7 +225,8 @@ export class TeamRetention {
         for (const member of group.members) {
           if (this.memberWorkDone(run, member)) continue;
           const currentNow = this.host.options?.now?.() ?? Date.now();
-          if (member.savedWork?.failure && member.savedWork.revision === revision && currentNow < Date.parse(member.savedWork.failure.retryAt)) continue;
+          const saved = hostSave(member);
+          if (saved?.failure && saved.revision === revision && currentNow < Date.parse(saved.failure.retryAt)) continue;
           if (snapshotFailed) {
             await this.recordMemberWorkFailure(stored, member, revision, target.repository, `${runBranch}-wip-${member.memberId}`, undefined, "other");
             continue;
@@ -247,8 +279,8 @@ export class TeamRetention {
     return true;
   }
   private recordMemberWorkFailure(stored: Stored, member: TeamMember, revision: number, repository: string, branch: string, commit: string | undefined, category: TeamPublicationCategory, additionalEventText?: string) {
-    const previous = member.savedWork?.revision === revision ? member.savedWork : undefined;
-    const attempts = previous?.failure?.attempts ? previous.failure.attempts + 1 : 1;
+    const previous = hostSave(member);
+    const attempts = previous?.revision === revision && previous.failure ? previous.failure.attempts + 1 : 1;
     const state = attempts >= 5 ? "gave-up" : "retrying";
     const at = this.host.retentionNow();
     const retryAt = new Date(Date.parse(at) + 60_000 * 2 ** (attempts - 1)).toISOString();
@@ -284,7 +316,93 @@ export class TeamRetention {
     this.removalTasks.add(task);
     return true;
   }
+  retireSprite(id: string, memberId: string, input: unknown) {
+    const body = retireSpriteSchema.parse(input);
+    return this.host.enqueue(id, async () => {
+      const stored = this.host.visible(id);
+      const member = stored.run.members.find(item => item.memberId === memberId);
+      if (!member?.sprite?.name || member.sessionId !== body.sessionId || stored.run.revision !== body.revision)
+        throw new TeamError(409, "sprite-retirement-mismatch", "Refresh the team and confirm the member session and run revision before discarding work.");
+      if (!(spriteFinished(member) || member.status === "unavailable") || this.host.commands.has(id) ||
+          this.memberWorkSaveRuns.has(id) || this.host.options?.sprites?.launches.active.has(member.sprite.name))
+        throw new TeamError(409, "sprite-retirement-unavailable", "Stop the member and wait for active team operations to finish before discarding work.");
+      await this.host.memberWork.retire(stored, member, true);
+      return this.host.view(stored);
+    });
+  }
+  private settleSprites(stored: Stored) {
+    const { run } = stored;
+    if (!run.members.some(member => member.sprite?.name)) return false;
+    let pending = false;
+    const latest = new Map(run.members.map(member => [member.cwd, member]));
+    for (const member of run.members) {
+      const name = member.sprite?.name;
+      if (!name) continue;
+      const state = this.host.options?.sprites?.ledger.get(name)?.state;
+      const settled = () => Boolean(member.sprite?.collected || member.savedWork?.state === "lost");
+      if (state === "retiring" || state === "deleted" || !state && settled() && this.host.options?.sprites) {
+        this.spriteRetries.delete(name);
+        continue;
+      }
+      if (!spriteFinished(member)) {
+        if (["blocked", "cancelled", "merged", "no-change", "ready-for-review"].includes(run.status)) pending = true;
+        continue;
+      }
+      pending = true;
+      if (this.retiringSprites.has(name) || this.host.commands.has(run.id) || stored.leftover ||
+          stored.pending?.witness && !processesCleared(stored) || this.memberWorkSaveRuns.has(run.id) ||
+          state === "creating" || this.host.options?.sprites?.launches.active.has(name)) continue;
+      if (run.searches?.some(search => isOpen(search) && search.mode === "live" &&
+          search.contestants.some(item => item.memberId === member.memberId && item.resultAt && !item.captured && !item.left))) continue;
+      const retry = this.spriteRetries.get(name);
+      if (retry && retry.after > (this.host.options?.now?.() ?? Date.now()) && !(retry.refusals && settled())) continue;
+      this.spriteRetries.delete(name);
+      const controller = new AbortController();
+      this.memberWorkSaveControllers.set(name, controller);
+      const task = (async () => {
+        if (!settled()) {
+          if (retry?.refusals === SPRITE_REFUSAL_LIMIT) return true;
+          if (latest.get(member.cwd) !== member)
+            throw new TeamError(409, "sprite-workspace-reused", "A replacement already uses the member's workspace. The host cannot overwrite its work.");
+          this.host.assertRunPath(stored, member.cwd);
+          await this.host.memberWork.collect(stored, member, controller.signal);
+        }
+        const saved = await this.host.enqueue(run.id, () => {
+          if (this.host.closed || this.host.records.get(run.id) !== stored || !spriteFinished(member) || !settled()) return false;
+          this.host.save(stored);
+          return true;
+        });
+        if (saved && !controller.signal.aborted) await this.host.memberWork.retire(stored, member);
+      })().catch(error => this.host.enqueue(run.id, () => {
+        if (this.host.closed || this.host.records.get(run.id) !== stored) return;
+        if (this.host.options?.sprites?.ledger.get(name)?.state === "deleted") return;
+        const reason = error instanceof TeamError ? error.message : "The host could not preserve the member's Sprite.";
+        const refusals = !settled() && error instanceof TeamError && rejectedSpriteWork.has(error.code) ? (retry?.refusals ?? 0) + 1 : 0;
+        const paused = refusals >= SPRITE_REFUSAL_LIMIT;
+        this.spriteRetries.set(name, { after: (this.host.options?.now?.() ?? Date.now()) + 60_000, refusals });
+        const action = paused ? " Automatic collection paused after three refusals. The owner can retire the Sprite and discard uncollected work." : "";
+        const text = `Member ${member.memberId} still has a pending Sprite retirement. ${reason}${action}`;
+        if (!run.events.some(event => event.text === text)) this.host.event(stored, text);
+        this.host.save(stored);
+        return paused;
+      })).then(async paused => {
+        if (!paused || this.host.closed || settled() || !spriteFinished(member)) return;
+        let after = Infinity;
+        try { await this.host.memberWork.pause(stored, member); }
+        catch { after = (this.host.options?.now?.() ?? Date.now()) + 60_000; }
+        this.spriteRetries.set(name, { after, refusals: SPRITE_REFUSAL_LIMIT });
+      }).catch(() => console.warn("Could not record a pending Sprite retirement.")).finally(() => {
+        this.memberWorkSaveControllers.delete(name);
+        this.retiringSprites.delete(name);
+        this.memberWorkSaveTasks.delete(task);
+      });
+      this.retiringSprites.set(name, task);
+      this.memberWorkSaveTasks.add(task);
+    }
+    return pending;
+  }
   async deleteRecord(stored: Stored, waitForEvidence: boolean) {
+    if (this.settleSprites(stored)) throw new TeamError(409, "sprite-retirement-pending", "The host is preserving the member Sprites before removing the team.");
     const id = stored.run.id;
     const wasDeleting = this.deletingRuns.has(id);
     this.deletingRuns.add(id);
@@ -333,6 +451,7 @@ export class TeamRetention {
       if (!(["cancelled", "merged", "no-change"].includes(run.status) && await this.membersSettled(stored)))
         throw new TeamError(409, "team-active", "Only a settled cancelled, merged or no-change run can be removed.");
       if (stored.pending?.witness || stored.leftover || taken?.leftover?.record.directory) this.confirmProcessesEnded(stored, taken);
+      if (this.settleSprites(stored)) throw new TeamError(409, "sprite-retirement-pending", "The host is preserving the member Sprites before removing the team.");
       if (this.needsMemberWorkSaved(stored)) {
         this.startMemberWorkSave(stored);
         throw new TeamError(409, "member-work-not-saved", "Unfinished member work is being saved to GitHub before this run's workspaces are removed. Retry removal shortly.");
@@ -451,10 +570,10 @@ export class TeamRetention {
   async retire(stored: Stored) {
     const traces = this.traces.inUse(this.host.config) ? this.traces.settle(stored.run, this.traceHost()) : undefined;
     if (traces) { this.removalTasks.add(traces); void traces.finally(() => this.removalTasks.delete(traces)); }
-    if (stored.run.replay) return;
     try {
       const { run } = stored, retention = this.host.retentionState(stored), policy = this.host.config.teams?.retention ?? DEFAULT_TEAM_RETENTION;
-      if (run.status === "blocked" || run.status === "paused" || run.status === "cancelled") await this.host.refreshOperationCensus(stored);
+      if (!stored.run.replay && (run.status === "blocked" || run.status === "paused" || run.status === "cancelled")) await this.host.refreshOperationCensus(stored);
+      if (this.settleSprites(stored) || stored.run.replay) return;
       if (this.removingRuns.has(run.id) || this.ownerPreventsRemoval(run) || this.hasPendingPreparationFrom(stored)) return;
       const statusAtStart = run.status;
       const runDirectory = teamRunDirectory(run.workspace);

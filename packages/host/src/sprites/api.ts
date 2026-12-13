@@ -1,6 +1,16 @@
+import { Readable } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import type { SpritesConfig } from "./config.js";
-import type { SpritesApi, SpriteCreateInput, SpriteForkInput, SpriteSummary, SpriteUsageReport } from "./types.js";
+import { collectExec, openExecSocket } from "./exec-socket.js";
+import { readLogTail } from "./service-logs.js";
+import { SpritesHttpError } from "./types.js";
+import type {
+  SpritesApi, SpriteCommand, SpriteCreateInput, SpriteExecInput, SpriteExecResult, SpriteExecSession,
+  SpriteForkInput, SpriteServiceDefinition, SpriteSummary, SpriteUpdate, SpriteUsageReport,
+} from "./types.js";
+
+export { SpritesHttpError };
 
 const REQUEST_TIMEOUT_MS = 300_000;
 const MAX_LIST_PAGES = 1_000;
@@ -10,6 +20,7 @@ const sprite = z.object({
   name: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/),
   status: nonempty,
   labels: z.array(z.string()),
+  config: z.object({ auto_idle: z.union([z.boolean(), z.enum(["warm", "suspend"])]).optional() }).optional(),
   created_at: timestamp.nullish(),
 });
 const spritePage = z.object({
@@ -19,7 +30,12 @@ const spritePage = z.object({
 });
 const streamEvent = z.object({
   type: nonempty, data: z.unknown().optional(), sprite_name: nonempty.optional(), sprite: z.unknown().optional(),
+}).passthrough();
+const execResult = z.object({
+  type: z.literal("exec"), exit_status: z.int(), stdout: z.string().default(""),
+  stderr: z.string().default(""), truncated: z.boolean().default(false),
 });
+const checkpoints = z.array(z.object({ id: nonempty }));
 const forkedSprite = sprite.partial({ status: true, labels: true });
 const connectorResponse = z.object({ connection: z.object({ id: nonempty }) });
 const quantity = z.number().nonnegative();
@@ -43,6 +59,7 @@ function summarize(value: z.infer<typeof sprite>, expectedName?: string): Sprite
     name: value.name,
     status: value.status,
     labels: value.labels,
+    ...(value.config?.auto_idle === undefined ? {} : { autoIdle: value.config.auto_idle !== false }),
     ...(value.created_at == null ? {} : { createdAt: value.created_at }),
   };
 }
@@ -65,11 +82,11 @@ async function readJson<T>(response: Response, schema: z.ZodType<T>, operation: 
   return parse(schema, value, operation);
 }
 
-async function readTerminalEvent(response: Response, operation: string): Promise<z.infer<typeof streamEvent>> {
+async function readStreamEvents(response: Response, operation: string): Promise<z.infer<typeof streamEvent>[]> {
   const body = await response.text().catch(() => {
     throw new Error(`Could not read Sprites API stream for ${operation}`);
   });
-  let terminal: z.infer<typeof streamEvent> | undefined;
+  const events: z.infer<typeof streamEvent>[] = [];
   for (const line of body.split("\n")) {
     if (!line.trim()) continue;
     let value: unknown;
@@ -78,11 +95,28 @@ async function readTerminalEvent(response: Response, operation: string): Promise
     } catch {
       throw new Error(`Invalid Sprites API stream for ${operation}`);
     }
-    terminal = parse(streamEvent, value, operation);
-    if (terminal.type === "error") throw new Error(`Sprites API ${operation} failed in its response stream`);
+    const event = parse(streamEvent, value, operation);
+    if (event.type === "error") throw new Error(`Sprites API ${operation} failed in its response stream`);
+    events.push(event);
   }
-  if (!terminal) throw new Error(`Missing Sprites API terminal event for ${operation}`);
-  return terminal;
+  if (!events.length) throw new Error(`Missing Sprites API terminal event for ${operation}`);
+  return events;
+}
+
+async function readTerminalEvent(response: Response, operation: string): Promise<z.infer<typeof streamEvent>> {
+  return (await readStreamEvents(response, operation)).at(-1)!;
+}
+
+export async function retrySprite<T>(operation: () => Promise<T>, includeConflict = false): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (attempt >= 2 || !(error instanceof SpritesHttpError) ||
+        !(error.status === 429 || error.status === 503 || (includeConflict && error.status === 409))) throw error;
+      await delay(250 * 2 ** attempt);
+    }
+  }
 }
 
 export class HttpSpritesApi implements SpritesApi {
@@ -91,35 +125,135 @@ export class HttpSpritesApi implements SpritesApi {
     private readonly token: string | (() => string),
   ) {}
 
+  private headers() {
+    const token = typeof this.token === "function" ? this.token() : this.token;
+    return { Authorization: `Bearer ${token}`, "Sprites-Api-Beta": this.config.apiVersion };
+  }
+
   private async request(operation: string, path: string, options: {
     method?: "POST" | "PUT" | "DELETE";
     body?: object;
     ndjson?: boolean;
     status?: number;
     allowNotFound?: boolean;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    allowEmpty?: boolean;
   } = {}): Promise<Response> {
     let response: Response;
     try {
-      const token = typeof this.token === "function" ? this.token() : this.token;
+      const deadline = AbortSignal.timeout(options.timeoutMs ?? REQUEST_TIMEOUT_MS);
       response = await fetch(new URL(path, this.config.apiUrl), {
         method: options.method ?? "GET",
         headers: {
-          Authorization: `Bearer ${token}`,
-          "Sprites-Api-Beta": this.config.apiVersion,
+          ...this.headers(),
           Accept: options.ndjson ? "application/x-ndjson" : "application/json",
           ...(options.body === undefined ? {} : { "Content-Type": "application/json" }),
         },
         body: options.body === undefined ? undefined : JSON.stringify(options.body),
         redirect: "error",
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        signal: options.signal ? AbortSignal.any([deadline, options.signal]) : deadline,
       });
     } catch {
       throw new Error(`Could not send Sprites API request for ${operation}`);
     }
     if (response.status === (options.status ?? 200)) return response;
+    if (options.allowEmpty && response.status === 204) return response;
     await response.body?.cancel().catch(() => undefined);
     if (response.status === 404 && options.allowNotFound) return response;
-    throw new Error(`Sprites API ${operation} returned HTTP ${response.status}`);
+    throw new SpritesHttpError(operation, response.status);
+  }
+
+  async exec(name: string, input: SpriteExecInput): Promise<SpriteExecResult> {
+    const { argv, cwd, env, user, timeoutMs, maxOutputBytes } = input;
+    if (timeoutMs !== undefined && (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600_000))
+      throw new Error("Invalid Sprites exec timeout");
+    if (maxOutputBytes !== undefined && (!Number.isInteger(maxOutputBytes) || maxOutputBytes < 1 || maxOutputBytes > 10_485_760))
+      throw new Error("Invalid Sprites exec output limit");
+    if (input.stdin !== undefined) {
+      const source = input.stdin instanceof Readable ? input.stdin : undefined;
+      const failure = new AbortController();
+      const stop = () => failure.abort();
+      const signal = input.signal ? AbortSignal.any([failure.signal, input.signal]) : failure.signal;
+      source?.on("error", stop);
+      try {
+        if (source?.errored) throw new Error("Sprites exec input failed");
+        const session = await this.openExec(name, { argv, cwd, env, user, signal });
+        return collectExec(session, { ...input, signal });
+      } finally {
+        source?.off("error", stop);
+      }
+    }
+    const response = await this.request("exec", `/v1/sprites/${segment(name)}/exec`, {
+      method: "POST", ndjson: true, timeoutMs: (timeoutMs ?? 30_000) + 10_000, signal: input.signal,
+      body: { argv, cwd, env, user, timeout_ms: timeoutMs, max_output_bytes: maxOutputBytes, stream: false },
+    });
+    const result = parse(execResult, await readTerminalEvent(response, "exec"), "exec");
+    return { exitStatus: result.exit_status, stdout: result.stdout, stderr: result.stderr, truncated: result.truncated };
+  }
+
+  async openExec(name: string, input: SpriteCommand & { tty?: boolean; signal?: AbortSignal }): Promise<SpriteExecSession> {
+    const path = `/v1/sprites/${segment(name)}/exec`;
+    try {
+      return openExecSocket(new URL(path, this.config.apiUrl), this.headers(), input, async (id, signal) => {
+        const response = await this.request("kill exec", `${path}/${segment(id)}/kill`, {
+          method: "POST", body: { signal }, allowEmpty: true, timeoutMs: 10_000,
+        });
+        await response.body?.cancel().catch(() => undefined);
+      });
+    } catch {
+      throw new Error("Could not open Sprites exec");
+    }
+  }
+
+  async putService(name: string, service: string, definition: SpriteServiceDefinition): Promise<void> {
+    const response = await this.request("put service", `/v1/sprites/${segment(name)}/services/${segment(service)}`, {
+      method: "PUT", body: definition, ndjson: true,
+    });
+    await readTerminalEvent(response, "put service");
+  }
+
+  async getService(name: string, service: string): Promise<Record<string, unknown> | undefined> {
+    const response = await this.request("get service", `/v1/sprites/${segment(name)}/services/${segment(service)}`, { allowNotFound: true });
+    if (response.status === 404) return undefined;
+    return readJson(response, z.record(z.string(), z.unknown()), "get service");
+  }
+
+  async deleteService(name: string, service: string): Promise<void> {
+    const response = await this.request("delete service", `/v1/sprites/${segment(name)}/services/${segment(service)}`, {
+      method: "DELETE", ndjson: true, allowEmpty: true, allowNotFound: true,
+    });
+    if (response.status === 200) await readTerminalEvent(response, "delete service");
+  }
+
+  async serviceLogs(name: string, service: string, { tailBytes }: { tailBytes: number }): Promise<string> {
+    if (!Number.isSafeInteger(tailBytes) || tailBytes < 1) throw new Error("Invalid Sprites service log limit");
+    const response = await this.request("service logs", `/v1/sprites/${segment(name)}/services/${segment(service)}/logs`, {
+      ndjson: true, timeoutMs: 10_000,
+    });
+    return readLogTail(response, tailBytes);
+  }
+
+  async listCheckpoints(name: string): Promise<{ id: string }[]> {
+    const response = await this.request("list checkpoints", `/v1/sprites/${segment(name)}/checkpoints`);
+    return readJson(response, z.union([checkpoints, z.object({ checkpoints }).transform(value => value.checkpoints)]), "list checkpoints");
+  }
+
+  async deleteCheckpoint(name: string, id: string): Promise<void> {
+    await this.request("delete checkpoint", `/v1/sprites/${segment(name)}/checkpoints/${segment(id)}`, {
+      method: "DELETE", status: 204, allowNotFound: true,
+    });
+  }
+
+  async updateSprite(name: string, update: SpriteUpdate): Promise<void> {
+    const response = await this.request("update", `/v1/sprites/${segment(name)}`, { method: "PUT", ndjson: true, body: update });
+    await readTerminalEvent(response, "update");
+  }
+
+  async setKeepAwake(name: string, durationMs: number | null): Promise<void> {
+    const response = await this.request("keep awake", `/v1/sprites/${segment(name)}/keep-awake`,
+      durationMs === null ? { method: "DELETE" } : { method: "POST", body: { duration_ms: durationMs } });
+    await readJson(response, z.object({ keep_awake_until_ms: z.number().nullable() }), "keep awake");
   }
 
   async listSprites(prefix: string): Promise<SpriteSummary[]> {
@@ -141,8 +275,8 @@ export class HttpSpritesApi implements SpritesApi {
     throw new Error("Sprites API list exceeded its page limit");
   }
 
-  async getSprite(name: string): Promise<SpriteSummary | undefined> {
-    const response = await this.request("get", `/v1/sprites/${segment(name)}`, { allowNotFound: true });
+  async getSprite(name: string, signal?: AbortSignal): Promise<SpriteSummary | undefined> {
+    const response = await this.request("get", `/v1/sprites/${segment(name)}`, { allowNotFound: true, signal });
     if (response.status === 404) return undefined;
     return summarize(await readJson(response, sprite, "get"), name);
   }
@@ -174,12 +308,32 @@ export class HttpSpritesApi implements SpritesApi {
     const response = await this.request("checkpoint", `/v1/sprites/${segment(name)}/checkpoint`, {
       method: "POST", body: { id, comment }, ndjson: true,
     });
-    const event = await readTerminalEvent(response, "checkpoint");
-    if (event.type !== "info" || event.data !== `  ID: ${id}`) throw new Error("Missing Sprites API checkpoint result");
+    const events = await readStreamEvents(response, "checkpoint");
+    const created = events.some(event => event.type === "info" && event.data === `  ID: ${id}`);
+    if (!created || !["info", "complete"].includes(events.at(-1)!.type)) throw new Error("Missing Sprites API checkpoint result");
+  }
+
+  async stopSprite(name: string, options?: { cold: true }): Promise<void> {
+    const response = await this.request("stop", `/v1/sprites/${segment(name)}/stop`, { method: "POST", body: options, ndjson: true });
+    const event = await readTerminalEvent(response, "stop");
+    const expected = options?.cold ? ["stopped", "cold"] : ["warm_stopped", "warm"];
+    if (event.type !== "sprite_stopped" || typeof event.status !== "string" || !expected.includes(event.status))
+      throw new Error("Missing Sprites API stop result");
   }
 
   async deleteSprite(name: string): Promise<void> {
     await this.request("delete", `/v1/sprites/${segment(name)}`, { method: "DELETE", status: 204, allowNotFound: true });
+  }
+
+  async workerToken(name: string): Promise<string> {
+    const operation = "attenuate token";
+    const response = await this.request(operation, "/v1/tokens/attenuate", {
+      method: "POST", body: { ttl: 7 * 24 * 60 * 60, sprites: { [name]: ["read", "exec"] } },
+    });
+    const { token } = await readJson(response, z.object({ token: nonempty }), operation);
+    if (token === (typeof this.token === "function" ? this.token() : this.token))
+      throw new Error("The Sprites API did not narrow the worker token");
+    return token;
   }
 
   async setConnectorToken(connectorId: string, accessToken: string): Promise<void> {

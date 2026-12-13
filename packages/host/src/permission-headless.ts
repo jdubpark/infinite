@@ -93,8 +93,12 @@ function classRequestId(sessionId: string, call: ChannelCall): string {
   return `headless:${sessionId}:${call.toolUseId ?? createHash("sha256").update(JSON.stringify(call)).digest("hex")}`;
 }
 
+function permissionRoot(session: Session): string {
+  return session.runtime?.transport === "sprite" ? session.runtime.sprite.cwd : realpathSync(session.cwd);
+}
+
 export function headlessRequest(session: Session, call: ChannelCall, id: string, task: { title: string; text: string }): PermissionRequest {
-  const sessionRoot = realpathSync(session.cwd);
+  const sessionRoot = permissionRoot(session);
   const input = call.toolInput;
   const action = headlessAction(call.toolName, input);
   const pattern = typeof input.command === "string" ? matchDestructive(input.command) : null;
@@ -110,7 +114,7 @@ export function headlessRequest(session: Session, call: ChannelCall, id: string,
       provider: session.provider,
       ...(session.teamModelProfile?.model ? { model: session.teamModelProfile.model } : {}),
       sessionRoot,
-      scratchRoots: [],
+      scratchRoots: session.runtime?.transport === "sprite" ? [session.runtime.sprite.scratch] : [],
       task,
     },
     tool: call.toolName,
@@ -119,7 +123,7 @@ export function headlessRequest(session: Session, call: ChannelCall, id: string,
     ...(pattern ? { destructive: { pattern } } : {}),
     shape: { completeEvidence: true, oneShotAccept: true, oneShotReject: true, persistentOnly: false, trustPrompt: false },
     evidenceHash: sha256({ v: 1, kind: "headless", sessionId: session.id, sessionRoot, tool: call.toolName, input }),
-    reuseKey: sha256({ v: 1, kind: "headless", projectId: session.projectId, sessionRoot, tool: call.toolName, input }),
+    reuseKey: sha256({ v: 1, kind: "headless", projectId: session.projectId, ...(session.runtime?.transport === "sprite" ? { sprite: session.runtime.sprite.name } : {}), sessionRoot, tool: call.toolName, input }),
   };
 }
 
@@ -188,7 +192,7 @@ export class HeadlessPermissionChannel implements PermissionHeadlessChannel {
     const pipeline = this.pipeline();
     if (!session.headless?.channel || !pipeline) return { result: "withheld", reason: "stale" };
     let root: string | undefined;
-    try { root = realpathSync(session.cwd); } catch { root = undefined; }
+    try { root = permissionRoot(session); } catch { root = undefined; }
     if (root !== request.sessionRoot) return { result: "withheld", reason: "stale" };
     if (!this.teamServed(session)) return { result: "withheld", reason: "stale" };
     let halted: boolean;
@@ -208,7 +212,7 @@ export class HeadlessPermissionChannel implements PermissionHeadlessChannel {
     return { result: "ok" };
   }
 
-  admit(input: { provider: Provider; profile: AgentProfile; session: Session; hooks: boolean }): HeadlessAdmission | undefined {
+  admit(input: { provider: Provider; profile: AgentProfile; session: Pick<Session, "projectId" | "team">; hooks: boolean }): HeadlessAdmission | undefined {
     const shape = headlessLaunch(input.provider, input.profile, Boolean(input.session.team));
     if (!shape.headless) return undefined;
     const refuse = (reason: string): HeadlessAdmission => ({ record: { channel: false, reason, ...(shape.allowlist.length ? { allowlist: shape.allowlist } : {}) } });
@@ -389,7 +393,7 @@ export class HeadlessPermissionChannel implements PermissionHeadlessChannel {
       try {
         const now = this.options.sessions.meta(session.id).session;
         const again = headlessTask(now, this.options.teamTask);
-        return realpathSync(now.cwd) === built.requester.sessionRoot && again?.text === task.text &&
+        return permissionRoot(now) === built.requester.sessionRoot && again?.text === task.text &&
           this.teamServed(session) && pipeline.applicable(outcome.decisionId, built);
       } catch { return false; }
     })();

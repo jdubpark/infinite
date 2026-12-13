@@ -24,6 +24,7 @@ import type { TeamIntent } from "./team-intent.js";
 import type { TeamReplay } from "./team-replay.js";
 import type { TeamVerdicts } from "./team-verdicts.js";
 import { READ_POOL_LIMITS, readStepToScout, type TeamReadPool } from "./team-read-pool.js";
+import type { SpriteMemberWork } from "./sprites/member-work.js";
 import type { TeamSearchRuntime } from "./team-search-runtime.js";
 import { assertTeamExecutionIdentity, missingRunExecutionIdentity } from "./team-creator.js";
 import { memberStateReasons, type Stored } from "./teams.js";
@@ -35,6 +36,7 @@ export type StepperHost = Pick<TeamKernel, "records" | "manager" | "config" | "c
   readonly replays: Pick<TeamReplay, "judgeStep" | "step" | "end">;
   readonly intentChecks: Pick<TeamIntent, "failed" | "step" | "settleReads">;
   readonly verdicts: Pick<TeamVerdicts, "recover" | "failed" | "step" | "reviewed">;
+  readonly memberWork: Pick<SpriteMemberWork, "collect">;
   readonly readPool: TeamReadPool;
   readonly searchRuntime: Pick<TeamSearchRuntime, "onTick">;
   readonly reviewFeedback: Pick<TeamReviewFeedback, "ensureLegacyPullRequestBranch">;
@@ -379,6 +381,7 @@ export class TeamStepper {
           const position = run.tasks.findIndex(task => task.id === member.taskId);
           if (run.tasks.slice(0, position).some(task => task.status !== "integrated")) { member.status = "reported"; member.exitConfirmedAt ??= timestamp(); this.host.save(stored); continue; }
         }
+        if (member.report?.kind === "question" || member.report?.kind === "blocked") await this.host.memberWork.collect(stored, member);
         this.host.consume(stored, member);
         if (stored.pending || stored.halt || run.status === "blocked" || run.status === "no-change") return;
       }
@@ -390,6 +393,7 @@ export class TeamStepper {
         if (prior?.status !== "waiting") continue;
         if (prior.role === "implementer" && run.members.filter(member => holdsWorkerSlot(member, run.revision)).length >= run.parallelism) continue;
         if (prior.role === "scout" && run.members.filter(member => holdsReadSlot(member, run.revision)).length >= run.parallelism) continue;
+        await this.host.memberWork.collect(stored, prior);
         const answeredBy = decisionAnswerLabel(decision);
         const next = this.host.newMember(run, prior.role, prior.cwd, prior.baseCommit, prior.taskId, appendBuiltPrompt(builtPromptForMember(stored, prior), `${answeredBy} answered: ${decision.answer}`), prior.modelProfile);
         next.contextFeedback = answerFeedback(prior, decision);

@@ -5,17 +5,31 @@ Team members that run in Fly Sprites use the owner's provider subscriptions. The
 - a Sprites gateway connector, which holds a credential that the host stored in it;
 - a provider process on the host, which keeps the login there.
 
-A custom API connector forwards the request path, query and headers to its target, and replaces the request's `Authorization` header with the credential it holds. A Sprite reaches connector `ID` at `http://sprite.internal/v1/gateway/custom_api/ID`. The connector's access policy admits only Sprites whose names carry the host's prefix (`sprites.namePrefix`). The host sets a connector's credential with `PUT /v1/oauth/connections/custom_api/ID`. The credential leaves the host only in that request.
+A custom API connector forwards the path, query and headers to its target and replaces `Authorization` with the credential it holds. Its access policy admits only Sprites whose names carry the host's prefix (`sprites.namePrefix`). The host sets a connector's credential with `PUT /v1/oauth/connections/custom_api/ID`.
+
+## Runner gateway
+
+The [runner lockdown](sprite-members.md#runner) blocks the agent's direct access to the platform API, including the gateway. The launcher puts an optional `gateways` array in `launch.json`. Each entry binds one environment name to a connector ID of 8 through 64 letters, digits, underscores or hyphens. Each name may appear once. Only the user information binding takes a suffix, and that suffix is required.
+
+```json
+[
+  {"env":"ANTHROPIC_BASE_URL","connector":"messages_example"},
+  {"env":"CLOUD_CODE_URL","connector":"cloud_example"},
+  {"env":"USER_INFO_OVERRIDE_URL","connector":"identity_example","suffix":"/oauth2/v2/userinfo"}
+]
+```
+
+Select only the entries for the member's provider. The host rejects direct base URLs in `env`. The runner fills in `http://127.0.0.1:PORT/gateway/ID` plus the declared suffix. The suffix sets the initial URL. Each binding allows ordinary HTTP requests on that connector. The runner strips Upgrade and closes CONNECT requests.
+
+The runner forwards the method, remaining path and query to `http://sprite.internal/v1/gateway/custom_api/ID`. The platform routes by `Host`, so the runner always sends `Host: sprite.internal`. It discards the client's `Host`, `Forwarded`, `X-Forwarded-*`, `Fly-*` and `X-Sprite-*` headers. It strips hop-by-hop fields and fields named in `Connection` in both directions. Other end-to-end fields, including the placeholder `Authorization`, pass through.
+
+The runner returns 404 for unknown connectors, absolute targets, dot segments, double slashes, semicolons, backslashes and encoded path separators. It checks repeated encodings and leaves the query intact. Bodies stream both ways. The request limit is 64 MiB and responses have no byte limit. Closing the client stream cancels the upstream request. Before headers go out, an upstream failure returns 502 and ten minutes of inactivity returns 504. Gateway traffic stays outside the hook protocol and the host link.
 
 ## Claude Code
 
 Claude Code runs entirely in the Sprite. The `sprites.connectors.claude` connector targets `https://api.anthropic.com` and holds a token from `claude setup-token`. The token belongs to the owner's subscription and lasts about a year.
 
-The member's environment has three settings:
-
-- `ANTHROPIC_BASE_URL` set to the connector URL;
-- a placeholder `CLAUDE_CODE_OAUTH_TOKEN`;
-- `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`.
+The launcher binds `ANTHROPIC_BASE_URL` to the Claude connector. The runner sets the variable to its loopback URL. The launcher also supplies `CLAUDE_CODE_OAUTH_TOKEN=placeholder` and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`.
 
 Without the last setting, Claude Code also opens direct connections to `api.anthropic.com`. With all three set, every request goes to the connector, and the connector sends it with the real token.
 
@@ -29,10 +43,10 @@ Antigravity (`agy`) runs in the Sprite with a placeholder login: a login file of
 
 | Connector | Target | Member setting |
 | --- | --- | --- |
-| `sprites.connectors.agyCloudCode` | `https://daily-cloudcode-pa.googleapis.com` | `CLOUD_CODE_URL` set to the connector URL |
-| `sprites.connectors.agyUserInfo` | `https://www.googleapis.com` | `USER_INFO_OVERRIDE_URL` set to the connector URL followed by `/oauth2/v2/userinfo` |
+| `sprites.connectors.agyCloudCode` | `https://daily-cloudcode-pa.googleapis.com` | `CLOUD_CODE_URL` set to the runner URL for that connector |
+| `sprites.connectors.agyUserInfo` | `https://www.googleapis.com` | `USER_INFO_OVERRIDE_URL` set to the runner URL for that connector followed by `/oauth2/v2/userinfo` |
 
-The member also gets `HTTPS_PROXY=http://127.0.0.1:9` and `NO_PROXY=sprite.internal`. agy also calls `aicode.googleapis.com` directly. The refused proxy stops that call, so the placeholder never reaches Google. A Google 401 on the placeholder would make agy discard its token and fail every later call.
+The member also gets `HTTPS_PROXY=http://127.0.0.1:9` and `NO_PROXY=127.0.0.1,localhost`. The loopback exception lets agy reach the runner. agy also calls `aicode.googleapis.com` directly. The refused proxy stops that call, so the placeholder never reaches Google. A Google 401 on the placeholder would make agy discard its token and fail every later call.
 
 Both connectors need a current Google access token, which expires after about an hour. Fly connectors cannot refresh Google tokens, so the host refreshes them.
 

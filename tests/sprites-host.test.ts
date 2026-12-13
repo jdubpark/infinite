@@ -398,15 +398,16 @@ test("the sweep finishes pagination, deletes only labeled generated names it own
   ledger.markDeleted(deleted);
   const due = ledger.begin(owner).name;
   const fails = ledger.begin(owner).name;
+  const relabeled = ledger.begin(owner).name;
   const alreadyGone = ledger.begin(owner).name;
   const later = ledger.begin(owner).name;
   clock.at += 6 * 60_000;
-  for (const name of [fails, due, alreadyGone]) ledger.retire(name, iso(clock.at));
+  for (const name of [fails, due, alreadyGone, relabeled]) ledger.retire(name, iso(clock.at));
   ledger.retire(later, iso(clock.at + 60_000));
   const recent = ledger.begin(owner).name;
   const orphan = `test-m-${"a".repeat(32)}`, young = `test-c-${"b".repeat(32)}`, overlapping = `test-west-m-${"c".repeat(32)}`;
   const unlabeled = `test-g-${"e".repeat(32)}`;
-  const remote = new Map([outside, live, deleted, due, fails, later, orphan, young, unlabeled, "test-manual", overlapping, `test-x-${"d".repeat(32)}`, "other-old", creating]
+  const remote = new Map([outside, live, deleted, due, fails, later, relabeled, orphan, young, unlabeled, "test-manual", overlapping, `test-x-${"d".repeat(32)}`, "other-old", creating]
     .map(name => [name, sprite(name, name === young ? clock.at : initial, name === unlabeled ? ["worker"] : [ownerLabel, "worker"])]));
   const deletes: string[] = [];
   const lookups: string[] = [];
@@ -435,6 +436,7 @@ test("the sweep finishes pagination, deletes only labeled generated names it own
       } else {
         const sprites = secondPage ? rows.slice(2) : rows.slice(0, 2);
         res.end(JSON.stringify({ sprites, has_more: !secondPage, next_continuation_token: secondPage ? null : cursor }));
+        if (secondPage) remote.get(relabeled)!.labels = ["another-owner"];
       }
       secondPage = !secondPage;
       return;
@@ -451,13 +453,13 @@ test("the sweep finishes pagination, deletes only labeled generated names it own
   assert.deepEqual(deletes, []);
   complete = true;
   await sweep.sweep();
-  assert.deepEqual(deletes.sort(), [fails, due, alreadyGone, deleted, orphan, outside].sort());
-  assert.deepEqual(lookups.sort(), [foreignCreating, foreignFlaky].sort());
+  assert.deepEqual(deletes.sort(), [fails, due, deleted, orphan, outside].sort());
+  assert.deepEqual(lookups.filter(name => name.startsWith("other-")).sort(), [foreignCreating, foreignFlaky, outside].sort());
   assert.deepEqual([...remote.keys()].sort(),
-    [live, fails, later, creating, "other-old", young, unlabeled, "test-manual", overlapping, `test-x-${"d".repeat(32)}`].sort());
+    [live, fails, later, relabeled, creating, "other-old", young, unlabeled, "test-manual", overlapping, `test-x-${"d".repeat(32)}`].sort());
   const saved = reopen();
   assert.deepEqual([due, alreadyGone, missing, deleted, outside, foreignCreating].map(name => saved.get(name)?.state), Array(6).fill("deleted"));
-  assert.deepEqual([fails, later].map(name => saved.get(name)?.state), Array(2).fill("retiring"));
+  assert.deepEqual([fails, later, relabeled].map(name => saved.get(name)?.state), Array(3).fill("retiring"));
   assert.equal(saved.get(live)?.state, "live");
   assert.deepEqual([recent, creating, resuming, foreignFlaky].map(name => saved.get(name)?.state), Array(4).fill("creating"));
   assert.throws(() => saved.markLive(missing), /no longer pending/);

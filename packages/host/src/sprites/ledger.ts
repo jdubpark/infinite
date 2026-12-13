@@ -3,6 +3,7 @@ import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { SealedDirectorySyncError, unsealWith, writeSealed } from "../vault.js";
+import { spriteUserSchema } from "./launch-spec.js";
 import type { SpriteOwner, SpriteRecord } from "./types.js";
 
 const SCOPE = "sprites";
@@ -35,6 +36,10 @@ const recordSchema: z.ZodType<SpriteRecord> = z.strictObject({
   updatedAt: time,
   retireAfter: time.optional(),
   deletedAt: time.optional(),
+  golden: z.strictObject({
+    commit: z.string(), checkpoint: z.string(), user: spriteUserSchema, superseded: z.boolean().optional(),
+  }).optional(),
+  source: z.string().optional(),
 }).refine(record => (record.deletedAt !== undefined) === (record.state === "deleted") && (
   record.state === "retiring" ? record.retireAfter !== undefined : record.state === "deleted" || record.retireAfter === undefined
 ));
@@ -54,7 +59,7 @@ export class SpriteLedger {
     private readonly now: () => number = Date.now,
   ) {
     this.file = join(stateDir, "sprites.sealed");
-    this.entries = this.load();
+    this.entries = SpriteLedger.load(this.file, key);
   }
 
   begin(owner: SpriteOwner): SpriteRecord {
@@ -77,6 +82,26 @@ export class SpriteLedger {
       throw new Error("The Sprite reservation is no longer pending");
     }
     this.commit(now, record.state === "creating" ? { ...record, state: "live", updatedAt: new Date(now).toISOString() } : undefined);
+  }
+
+  activateGolden(name: string, golden: NonNullable<SpriteRecord["golden"]>): void {
+    const record = this.entries.get(name);
+    if (record?.owner.kind !== "golden" || (record.state !== "creating" && record.state !== "live"))
+      throw new Error("The golden Sprite reservation is no longer pending");
+    const now = this.now();
+    const updatedAt = new Date(now).toISOString();
+    const others = [...this.entries.values()].filter(other =>
+      other.name !== name && other.state === "live" && other.golden && !other.golden.superseded);
+    this.commit(now, { ...record, updatedAt, state: "live", golden: { ...structuredClone(golden), superseded: false } },
+      ...others.map(other => ({ ...other, updatedAt, golden: { ...other.golden!, superseded: true } })));
+  }
+
+  bindSource(name: string, source: string): void {
+    const record = this.entries.get(name);
+    const image = this.entries.get(source);
+    if (record?.owner.kind !== "team-member" || record.state !== "creating" || !image?.golden || image.state !== "live")
+      throw new Error("The Sprite reservation has no live golden source");
+    this.commit(this.now(), { ...record, source });
   }
 
   retire(name: string, retireAfter: string): void {
@@ -103,10 +128,14 @@ export class SpriteLedger {
     return structuredClone([...this.entries.values()]);
   }
 
-  private load(): Map<string, SpriteRecord> {
+  static lookup(stateDir: string, key: Buffer, name: string): SpriteRecord | undefined {
+    return SpriteLedger.load(join(stateDir, "sprites.sealed"), key).get(name);
+  }
+
+  private static load(file: string, key: Buffer): Map<string, SpriteRecord> {
     let info;
     try {
-      info = lstatSync(this.file);
+      info = lstatSync(file);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return new Map();
       throw new Error("Sprite ledger is unreadable", { cause: error });
@@ -115,18 +144,19 @@ export class SpriteLedger {
       if (!info.isFile() || info.size > MAX_FILE_BYTES || (info.mode & 0o077) !== 0) {
         throw new Error("Sprite ledger failed file safety checks");
       }
-      const raw = readFileSync(this.file, "utf8");
-      const ledger = unsealWith(this.key, SCOPE, raw, value => ledgerSchema.parse(value));
+      const raw = readFileSync(file, "utf8");
+      const ledger = unsealWith(key, SCOPE, raw, value => ledgerSchema.parse(value));
       return new Map(ledger.records.map(record => [record.name, record]));
     } catch (error) {
       throw new Error("Sprite ledger is unreadable", { cause: error });
     }
   }
 
-  private commit(now: number, record?: SpriteRecord): void {
+  private commit(now: number, record?: SpriteRecord, ...others: SpriteRecord[]): void {
     const cutoff = now - DELETED_RETENTION_MS;
     const entries = new Map(this.entries);
     if (record) entries.set(record.name, record);
+    for (const entry of others) entries.set(entry.name, entry);
     for (const [name, entry] of entries) {
       if (entry.deletedAt !== undefined && Date.parse(entry.deletedAt) < cutoff) entries.delete(name);
     }

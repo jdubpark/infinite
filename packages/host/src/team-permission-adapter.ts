@@ -16,6 +16,11 @@ export function teamPermissionAssignment(run: Pick<TeamRun, "id">, member: { rol
 
 export type TeamWorkspaceEvidence = { changedPaths: string[]; evidence: PermissionEvidence };
 
+export function permissionScratch(member: TeamMember) {
+  if (member.sprite && (member.sprite.scratchIssue === "unavailable" || member.scratchDirectory === member.sprite.scratch)) return;
+  return member.scratchDirectory;
+}
+
 const workspaceDigest = (workspace: TeamWorkspaceEvidence) => digest({ changedPaths: [...workspace.changedPaths].sort(), evidence: workspace.evidence.digest });
 
 export function memberTaskOf(run: Pick<TeamRun, "tasks" | "discovery">, taskId: string | undefined): TeamTask | TeamScout | undefined {
@@ -41,6 +46,7 @@ export function teamPermissionRequest(input: {
   acceptedChecks: unknown;
 }): PermissionRequest {
   const { run, member, prompt, task } = input;
+  const scratch = permissionScratch(member);
   const promptEvidence = permissionEvidenceHash(prompt);
   const evidenceHash = digest({ prompt: promptEvidence, workspace: workspaceDigest(input.workspace), sessionRoot: input.sessionRoot });
   const destructive = prompt.destructive ? { pattern: prompt.destructive.pattern } : undefined;
@@ -56,7 +62,7 @@ export function teamPermissionRequest(input: {
       provider: member.provider ?? run.provider,
       ...(member.modelProfile?.model ? { model: member.modelProfile.model } : {}),
       sessionRoot: input.sessionRoot,
-      scratchRoots: member.scratchDirectory ? [member.scratchDirectory] : [],
+      scratchRoots: scratch ? [scratch] : [],
       task: teamPermissionTask(run, task),
     },
     tool: prompt.tool?.name ?? "dialog",

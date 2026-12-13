@@ -170,7 +170,7 @@ async function fixture(t: TestContext, options: {
 
   const raw = async (outFrom = 0, inNext = 1, epoch = 1, owner = instance) => {
     const remote = attach();
-    remote.send({ hello: { v: 1, epoch, instance: owner, outFrom, inNext } });
+    remote.send({ hello: { v: 2, epoch, instance: owner, outFrom, inNext } });
     const { hello } = await remote.next();
     assert.ok(hello);
     return { ...remote, hello };
@@ -308,11 +308,11 @@ test("a slow attachment receives a live 3 MiB burst and replays it from an earli
 
   const replay = f.attach();
   replay.child.stdout.pause();
-  replay.send({ hello: { v: 1, epoch: 1, instance: f.instance, outFrom: from, inNext: 2 } });
+  replay.send({ hello: { v: 2, epoch: 1, instance: f.instance, outFrom: from, inNext: 2 } });
   replay.send(input(2, "during-replay"));
   await until(() => endsWith("received=during-replay\n"), "output while replay is blocked");
   replay.child.stdout.resume();
-  assert.deepEqual(await replay.next(), { hello: { lastApplied: 1, pending: [] } });
+  assert.deepEqual(await replay.next(), { hello: { v: 2, lastApplied: 1, pending: [] } });
   await readThrough(replay, from, 2);
   const cursor = f.records().length;
   replay.send(input(3, "live"));
@@ -608,7 +608,7 @@ test("resize survives exit and recovery of a relaunch intent trims a torn line w
   assert.equal(existsSync(torn), false);
   assert.equal(readFileSync(checkpoint + ".launch", "utf8"), "keep");
   const remote = await f.raw(before.length, 5, 1, saved.instance);
-  assert.deepEqual(remote.hello, { lastApplied: 5, pending: [] });
+  assert.deepEqual(remote.hello, { v: 2, lastApplied: 5, pending: [] });
   const lost = await remote.next();
   assert.partialDeepStrictEqual(lost, { k: "x", n: before.length + 1, code: null, signal: null, lost: true, tailComplete: false, drain: "skipped" });
   const recovered = readFileSync(f.log, "utf8");
@@ -645,7 +645,7 @@ test("Claude trust queues later input but keeps answering pings", timeout, async
   const waiting = createConnection(join(f.dir, "attach.sock"));
   t.after(() => { waiting.destroy(); });
   const replies = createInterface({ input: waiting })[Symbol.asyncIterator]();
-  waiting.write(JSON.stringify({ hello: { v: 1, epoch: 1, instance: randomUUID(), outFrom: exit.n, inNext: 2 } }) + "\n");
+  waiting.write(JSON.stringify({ hello: { v: 2, epoch: 1, instance: randomUUID(), outFrom: exit.n, inNext: 2 } }) + "\n");
   waiting.write('{"p":42}\n');
   assert.deepEqual(JSON.parse((await replies.next()).value), { q: 42 });
   waiting.destroy();
@@ -760,9 +760,10 @@ test("a newer host displaces the first and rejects stale epochs and incompatible
     assert.ok(typeof e.message === "string" && e.message.length > 0);
     await exit;
   };
-  await reject(7, 1, "epoch");
-  await reject(8, 1, "epoch");
-  await reject(9, 2, "version");
+  await reject(7, 2, "epoch");
+  await reject(8, 2, "epoch");
+  await reject(9, 1, "version");
+  await reject(9, 3, "version");
   await reject(9, undefined, "version");
   second.send(input(1, "attached"));
   assert.deepEqual(await second.next(), { ack: 1 });
@@ -772,8 +773,8 @@ test("a newer host displaces the first and rejects stale epochs and incompatible
   await ended;
   await f.kill(f.service);
   await f.serve();
-  await reject(7, 1, "epoch");
-  await reject(8, 1, "epoch");
+  await reject(7, 2, "epoch");
+  await reject(8, 2, "epoch");
   const resumed = await f.raw(f.records().length, 2, 8);
   assert.equal(resumed.hello.lastApplied, 1);
   resumed.send({ p: 17 });

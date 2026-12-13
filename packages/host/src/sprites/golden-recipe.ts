@@ -9,7 +9,7 @@ import { SpriteExecError, type SpriteCommand, type SpriteExecResult, type Sprite
 
 const modules = [
   "config", "gateway", "launch-spec", "link-protocol", "runner", "runner-account", "runner-hooks", "runner-link",
-  "runner-store", "sandbox",
+  "runner-store", "sandbox", "sandbox-rules",
 ].map(name => "sprites/" + name).concat("workspace-trust");
 
 export function runnerManifest() {
@@ -109,6 +109,7 @@ function shell(script: string, ...args: string[]): string[] {
 
 export async function buildGolden(
   api: SpritesApi, name: string, input: GoldenBuild, openBundle: () => Readable, signal?: AbortSignal,
+  beforeLockdown?: (name: string) => Promise<void>,
 ): Promise<SpriteUser> {
   const root = { user: "root", cwd: "/", env: { PATH: "/usr/sbin:/usr/bin:/sbin:/bin", NODE_OPTIONS: "", NODE_PATH: "" } };
   const agent = { user: "agent", cwd: SPRITE_HOME, env: { HOME: SPRITE_HOME, PATH: SPRITE_PATH } };
@@ -166,6 +167,7 @@ export async function buildGolden(
   await run("runner dependency probe", { ...agent, cwd: "/opt/infinite/packages/host/dist/sprites", env: root.env }, [
     "/usr/local/bin/node", "--no-global-search-paths", "--input-type=module", "-e", probe,
   ]);
+  await beforeLockdown?.(name);
   await run("management API lockdown", root, [
     "/usr/local/bin/node", "/opt/infinite/packages/host/dist/sprites/sandbox.js", String(user.uid), String(user.gid),
   ]);

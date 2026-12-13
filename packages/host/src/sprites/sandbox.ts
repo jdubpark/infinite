@@ -1,36 +1,42 @@
 import { execFile } from "node:child_process";
-import { constants } from "node:fs";
-import { access } from "node:fs/promises";
+import { constants, type Stats } from "node:fs";
+import { lstat, open } from "node:fs/promises";
 import { createConnection } from "node:net";
+import { networkInterfaces } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
+import { z } from "zod";
+import { parseRuleset, policy, requireFilter } from "./sandbox-rules.js";
 
 type Identity = { uid: number; gid: number };
 type Command = { argv: string[]; timeout: number; user?: Identity; input?: string };
 export type SandboxCommand = (command: Command) => Promise<string>;
+type SocketInfo = Pick<Stats, "uid" | "gid" | "mode" | "dev" | "ino" | "isSocket">;
+type Endpoint = { host: string; port: number };
+interface SandboxOptions {
+  run?: SandboxCommand;
+  stat?: (path: string) => Promise<SocketInfo>;
+  process?: Pick<NodeJS.Process, "setgroups" | "geteuid">;
+  now?: () => number;
+  interfaces?: typeof networkInterfaces;
+}
 
 const nft = "/usr/sbin/nft";
 const socket = "/.sprite/api.sock";
 const self = fileURLToPath(import.meta.url);
 const failure = () => new Error("Sandbox lockdown failed");
+const env = { PATH: "/usr/sbin:/usr/bin:/sbin:/bin", LC_ALL: "C" };
 
-const execute: SandboxCommand = ({ argv: [file, ...args], timeout, user, input }) => new Promise((accept, reject) => {
+export const execute: SandboxCommand = ({ argv: [file, ...args], timeout, user, input }) => new Promise((accept, reject) => {
   const child = execFile(file, args, {
-    cwd: "/", ...user, timeout, killSignal: "SIGKILL", encoding: "utf8",
-    env: { PATH: "/usr/sbin:/usr/bin:/sbin:/bin", LC_ALL: "C" },
+    cwd: "/", ...user, timeout, killSignal: "SIGKILL", encoding: "utf8", env,
   }, (error, stdout) => error ? reject(failure()) : accept(stdout));
   child.stdin?.on("error", () => reject(failure()));
   child.stdin?.end(input);
 });
 
-function dialPort(table: string): number {
-  const routes = [...table.matchAll(/\bip daddr 198\.18\.0\.0\/15\s+meta l4proto tcp\s+dnat (?:ip )?to 127\.0\.0\.1:(\d+)(?=\s|$)/g)];
-  const port = Number(routes[0]?.[1]);
-  if (routes.length !== 1 || !(port >= 1 && port <= 65535)) throw failure();
-  return port;
-}
-
-function refused(host: string, port: number): Promise<boolean> {
+function refused({ host, port }: Endpoint): Promise<boolean> {
   return new Promise((accept, reject) => {
     const connection = createConnection({ host, port });
     connection.setTimeout(2000, () => { connection.destroy(); reject(failure()); });
@@ -42,52 +48,138 @@ function refused(host: string, port: number): Promise<boolean> {
   });
 }
 
-async function probe(port: number, uid: number, gid: number) {
-  if (process.geteuid?.() !== uid || process.getegid?.() !== gid || !uid || !gid) throw failure();
-  const checks = await Promise.all([
-    refused("198.18.0.1", 80),
-    refused("127.0.0.1", port),
-    access(socket, constants.W_OK).then(() => false, (error: NodeJS.ErrnoException) => error.code === "EACCES"),
-  ]);
-  process.stdout.write(JSON.stringify(checks));
-}
-
-export async function lockdown({ uid, gid }: Identity, deadline: number, run: SandboxCommand = execute): Promise<void> {
-  const command = (argv: string[], extra: Pick<Command, "input" | "user"> = {}) => {
-    const timeout = Math.ceil(deadline - performance.now());
-    if (!(timeout > 0)) throw failure();
-    return run({ argv, timeout, ...extra });
-  };
+async function writeDenied(path: string) {
   try {
-    if (![uid, gid].every(id => Number.isInteger(id) && id > 0 && id <= 0x7fffffff)) throw failure();
-    await command(["/usr/bin/chown", "root:sprite", socket]);
-    await command(["/usr/bin/chmod", "0660", socket]);
-    const port = dialPort(await command([nft, "list", "table", "ip", "s2dial"]));
-    const tables = await command([nft, "list", "tables"]);
-    const rules = [
-      ...(/^table inet infinite\s*$/m.test(tables) ? ["delete table inet infinite"] : []),
-      "add table inet infinite",
-      "add chain inet infinite out { type filter hook output priority 10; policy accept; }",
-      `add rule inet infinite out meta skuid ${uid} ct original ip daddr 198.18.0.0/15 reject`,
-      `add rule inet infinite out meta skuid ${uid} ip daddr 127.0.0.1 tcp dport ${port} reject`,
-    ];
-    await command([nft, "-f", "-"], { input: rules.join("\n") + "\n" });
-    const result = await command([process.execPath, self, "probe", String(port), String(uid), String(gid)], { user: { uid, gid } });
-    if (result !== "[true,true,true]" || performance.now() >= deadline) throw failure();
-  } catch {
-    throw failure();
+    const file = await open(path, constants.O_WRONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    await file.close();
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EACCES";
   }
 }
 
-async function main() {
-  const [first, second, third, fourth] = process.argv.slice(2);
-  if (first === "probe") return probe(Number(second), Number(third), Number(fourth));
-  if (process.geteuid?.() !== 0 || process.argv.length !== 4) throw failure();
-  await lockdown({ uid: Number(first), gid: Number(second) }, performance.now() + 10_000);
+function sudoDenied(file: string): Promise<boolean> {
+  return new Promise(resolve => {
+    const child = execFile(file, ["-n", "true"], { cwd: "/", env, timeout: 2000, killSignal: "SIGKILL" },
+      error => resolve(typeof error?.code === "number" && error.code !== 0 && !error.killed));
+    child.stdin?.end();
+  });
+}
+
+export async function probe({ uid, gid }: Identity, endpoints: Endpoint[], path = socket, sudo = "/usr/bin/sudo") {
+  if (process.geteuid?.() !== uid || process.getegid?.() !== gid || !uid || !gid || !endpoints.length) throw failure();
+  const checks = await Promise.all([...endpoints.map(refused), writeDenied(path), sudoDenied(sudo)]);
+  if (!checks.every(Boolean)) throw failure();
+}
+
+const terminate = `
+if (!process.geteuid() || process.geteuid() !== Number(process.argv[1]) || process.getegid() !== Number(process.argv[2])) process.exit(1);
+try { process.kill(-1, "SIGKILL"); } catch (error) { if (error.code !== "ESRCH") throw error; }
+`;
+
+export class Sandbox {
+  private readonly user: Identity;
+  private readonly now: () => number;
+  private identified = false;
+  private expected?: { rules: ReturnType<typeof parseRuleset>; socket: Pick<SocketInfo, "gid" | "dev" | "ino"> };
+
+  constructor({ uid, gid }: Identity, private readonly options: SandboxOptions = {}) {
+    this.user = { uid, gid };
+    this.now = options.now ?? (() => performance.now());
+  }
+
+  private command(deadline: number, argv: string[], extra: Pick<Command, "input" | "user"> = {}) {
+    const timeout = Math.ceil(deadline - this.now());
+    if (!(timeout > 0)) throw failure();
+    return (this.options.run ?? execute)({ argv, timeout, ...extra });
+  }
+
+  private async socketInfo() {
+    const { stat = lstat } = this.options;
+    const info = await stat(socket);
+    if (!info.isSocket() || info.uid !== 0 || (info.mode & 0o7777) !== 0o660) throw failure();
+    return { gid: info.gid, dev: info.dev, ino: info.ino };
+  }
+
+  private async rules(deadline: number) {
+    return parseRuleset(await this.command(deadline, [nft, "-j", "list", "ruleset"]));
+  }
+
+  private async kill(deadline: number) {
+    const { uid, gid } = this.user;
+    await this.command(deadline, [process.execPath, "-e", terminate, String(uid), String(gid)], { user: this.user });
+  }
+
+  async lockdown(deadline: number): Promise<void> {
+    const { uid, gid } = this.user;
+    this.expected = undefined;
+    try {
+      if (![uid, gid].every(id => Number.isInteger(id) && id > 0 && id <= 0x7fffffff)) throw failure();
+      if (!this.identified) {
+        for (const [flag, id] of [["-u", uid], ["-g", gid]] as const) {
+          if ((await this.command(deadline, ["/usr/bin/id", flag, "agent"])).trim() !== String(id)) throw failure();
+        }
+        this.identified = true;
+      }
+      (this.options.process ?? process).setgroups!([]);
+      await this.kill(deadline);
+      const group = await this.command(deadline, ["/usr/bin/getent", "group", "sprite"]);
+      const sprite = Number(/^sprite:[^:]*:(\d+):[^\n]*$/.exec(group.trim())?.[1]);
+      if (!sprite || sprite === gid) throw failure();
+      await this.command(deadline, ["/usr/bin/chown", "root:sprite", socket]);
+      await this.command(deadline, ["/usr/bin/chmod", "0660", socket]);
+      const info = await this.socketInfo();
+      if (info.gid !== sprite) throw failure();
+      const { routes } = await this.rules(deadline);
+      const expected = policy(routes, uid);
+      const { probes, ports } = expected;
+      await this.command(deadline, [nft, "-f", "-"], { input: expected.input });
+      const rules = await this.rules(deadline);
+      if (!isDeepStrictEqual(routes, rules.routes)) throw failure();
+      requireFilter(rules.filter, expected);
+      const addresses = Object.values((this.options.interfaces ?? networkInterfaces)()).flat();
+      const local = addresses.find(item => item?.family === "IPv4" && !item.internal);
+      if (!local) throw failure();
+      for (const port of ports) {
+        for (const host of ["127.0.0.1", "::1", local.address]) probes.push({ host, port });
+      }
+      const result = await this.command(deadline, [
+        process.execPath, self, "probe", String(uid), String(gid), JSON.stringify(probes),
+      ], { user: this.user });
+      if (result !== "ok" || !isDeepStrictEqual(info, await this.socketInfo()) || !isDeepStrictEqual(rules, await this.rules(deadline))
+        || this.now() >= deadline) throw failure();
+      this.expected = { rules, socket: info };
+    } catch {
+      if (this.identified) await this.kill(this.now() + 2000).catch(() => {});
+      throw failure();
+    }
+  }
+
+  async intact(): Promise<boolean | undefined> {
+    if (!this.expected) return undefined;
+    try {
+      return isDeepStrictEqual(this.expected.socket, await this.socketInfo())
+        && isDeepStrictEqual(this.expected.rules, await this.rules(this.now() + 2000));
+    } catch {
+      return false;
+    }
+  }
+}
+
+export async function sandboxMain(args: string[], options: SandboxOptions = {}) {
+  const [first, second, third, fourth] = args;
+  if (first === "probe") {
+    const endpoints = z.array(z.strictObject({ host: z.string(), port: z.int().min(1).max(65535) })).parse(JSON.parse(fourth));
+    await probe({ uid: Number(second), gid: Number(third) }, endpoints);
+    process.stdout.write("ok");
+    return;
+  }
+  if ((options.process ?? process).geteuid?.() !== 0 || args.length !== 2) throw failure();
+  await new Sandbox({ uid: Number(first), gid: Number(second) }, options).lockdown(performance.now() + 10_000);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === self) {
-  main().catch(() => {
+  sandboxMain(process.argv.slice(2)).catch(() => {
     console.error("Sandbox lockdown failed");
     process.exitCode = 1;
   });

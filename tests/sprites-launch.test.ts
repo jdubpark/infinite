@@ -37,6 +37,9 @@ test("the HTTP client maps exec options, service streams, bounded logs, config, 
   ]);
   assert.deepEqual(calls[6].body, { labels: ["a"], config: { auto_idle: false } });
   assert.deepEqual(calls[7].body, { duration_ms: 2000 });
+  await api.stopSprite(name);
+  assert.deepEqual(calls.at(-1), { method: "POST", url: "/v1/sprites/member/stop", body: undefined });
+  assert.equal(sprites.get(name)?.status, "warm_stopped");
   state.refuseService = true;
   state.logs = hookToken;
   await assert.rejects(api.putService(name, "job", definition), error => {
@@ -66,9 +69,9 @@ test("a pinned golden builds once under separate accounts, caches identity acros
   assert.deepEqual(calls.filter(call => call.method !== "GET").slice(-3).map(call => [call.method, call.url, call.body]), [
     ["PUT", "/v1/sprites/" + first.name, { config: { auto_idle: false } }],
     ["POST", "/v1/sprites/" + first.name + "/checkpoint", { id: first.checkpoint }],
-    ["POST", "/v1/sprites/" + first.name + "/stop", {}],
+    ["POST", "/v1/sprites/" + first.name + "/stop", { cold: true }],
   ]);
-  assert.equal(sprites.get(first.name)?.status, "warm_stopped");
+  assert.equal(sprites.get(first.name)?.status, "stopped");
   const root = commands.filter(cmd => cmd.user === "root");
   assert.equal(root.length, 3);
   assert.match(root[0].argv.join(" "), /nodejs\.org.*|node-v/);
@@ -104,7 +107,7 @@ test("a pinned golden builds once under separate accounts, caches identity acros
   assert.throws(() => goldenKey({ ...input, claudeVersion: "latest" }));
   const sweep = new SpriteSweep(config, host.ledger, api, host.ownerLabel,
     () => Date.now() + (config.orphanGraceMinutes + 1) * 60_000,
-    name => !host.launches.recovered || host.launches.active.has(name));
+    name => launch.held(name));
   const launch = new SpriteLaunches(host, new SpriteLaunchStore(dir, key), {
     openSeed: seed,
     async onReserved(_owner, name) {
@@ -185,7 +188,10 @@ test("a member publishes each sealed phase, the delta and overlay, private files
   assert.equal(context.command.argv.at(-1), ".git/infinite-team-context.json");
   assert.deepEqual(JSON.parse(context.bytes.toString()), { brief: teamInput });
   const dirName = "/var/lib/infinite-runner/member";
-  assert.ok(commands.some(cmd => cmd.user === "root" && cmd.argv.join(" ") === "install -d -m 0700 " + dirName));
+  const memberDir = commands.findIndex(cmd => cmd.user === "root" && cmd.argv.join(" ") === "install -d -m 0700 " + dirName);
+  assert.ok(memberDir > 0);
+  assert.equal(commands[memberDir - 1].user, "root");
+  assert.deepEqual(commands[memberDir - 1].argv, ["install", "-d", "-m", "0755", "-o", "root", "-g", "root", "/var/lib/infinite-runner"]);
   assert.equal(launch.command.user, "root");
   assert.deepEqual(launch.command.argv, ["install", "-m", "0600", "/dev/stdin", dirName + "/launch.json"]);
   const written = JSON.parse(launch.bytes.toString());

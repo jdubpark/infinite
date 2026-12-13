@@ -235,6 +235,8 @@ export class Notifier {
     const machine = this.options.machineId ? { machineId: this.options.machineId } : {};
     const text = item.kind === "hold"
       ? { title: "Sprite launches paused", body: `${item.detail} Running Sprites keep running.`, collapseId: "sprites-hold" }
+      : item.kind === "quarantine"
+      ? { title: "Sprite launch record quarantined", body: "Check the private Sprite launch directory for unreadable records.", collapseId: "sprites-quarantine" }
       : { title: item.cause === "sign-in" ? "Antigravity sign-in needed" : "Antigravity token refresh failing", body: item.detail, collapseId: "sprites-agy" };
     return { to, ...text, data: { url: "/teams", ...machine }, channelId: "attention" as const, priority: "high" as const };
   }

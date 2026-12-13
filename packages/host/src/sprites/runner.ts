@@ -8,12 +8,12 @@ import { z } from "zod";
 import { gatewaysSchema } from "./launch-spec.js";
 import { argvSchema, PING_MS, SILENCE_MS, terminalSize, type ExitRecord } from "./link-protocol.js";
 import {
-  bootProvider, LaunchError, privateDirectory, providerAccount, providerCommand, readLaunch, remaining,
+  bootProvider, LaunchError, privateDirectory, providerAccount, providerCommand, providerEvents, readLaunch, remaining, watchSandbox,
 } from "./runner-account.js";
 import { serveHooks } from "./runner-hooks.js";
 import { attach, claimRunner, serveLink } from "./runner-link.js";
 import { replacePrivateFile, RunnerStore, type RunnerActions } from "./runner-store.js";
-import { lockdown } from "./sandbox.js";
+import { Sandbox } from "./sandbox.js";
 
 const folder = z.string().refine(path => isAbsolute(path) && !path.includes("\0"));
 const accountId = z.int().positive().max(0x7fffffff);
@@ -80,6 +80,8 @@ export async function serve(directory: string, file: string, finish: Finish = sk
   };
   let provider: IPty | undefined;
   let finishing = false;
+  const sandbox = user && new Sandbox(user);
+  const events = providerEvents(store);
 
   async function spawnProvider(argv: string[], deadline: number) {
     const run = childRunner(deadline);
@@ -92,24 +94,25 @@ export async function serve(directory: string, file: string, finish: Finish = sk
       name: "xterm-256color", ...child.options, env, cols, rows, encoding: null,
     });
     provider = pty;
-    const output = pty.onData(data => publish(store.append({ k: "o", d: Buffer.from(data).toString("base64") })));
+    const output = pty.onData(data => {
+      if (provider === pty) events.emit({ k: "o", d: Buffer.from(data).toString("base64") });
+    });
     pty.onExit(async ({ exitCode, signal }) => {
+      if (provider !== pty) return output.dispose();
       finishing = true;
       const tail = await finish(pty, env, childRunner(performance.now() + 15_000))
         .catch(() => ({ tailComplete: false, drain: "failed" as const }));
       output.dispose();
+      if (provider !== pty) return;
       provider = undefined;
       finishing = false;
-      publish(store.append({ k: "x", code: exitCode, signal: signal || null, lost: false, ...tail }));
+      events.emit({ k: "x", code: exitCode, signal: signal || null, lost: false, ...tail });
     });
     return { k: "started" as const, pid: pty.pid, cols, rows };
   }
 
   const actions: RunnerActions = {
-    start: await bootProvider(store, launch.argv, user, async (account, deadline) => {
-      process.setgroups!([]);
-      await lockdown(account, deadline);
-    }, spawnProvider),
+    start: await bootProvider(store, launch.argv, sandbox, spawnProvider),
     apply(frame) {
       if (frame.k === "hr") return hooks.reply(frame);
       if (!provider || finishing) return;
@@ -121,7 +124,12 @@ export async function serve(directory: string, file: string, finish: Finish = sk
     },
   };
 
-  const publish = serveLink(path, store, hooks, actions, launch.silenceMs);
+  const link = serveLink(path, store, hooks, actions, launch.silenceMs);
+  events.bind(link.publish);
+  if (sandbox) watchSandbox(sandbox, link.enqueue, () => {
+    provider = undefined;
+    finishing = false;
+  }, events.emit);
 }
 
 async function main() {

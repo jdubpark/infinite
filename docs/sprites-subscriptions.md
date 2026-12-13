@@ -19,9 +19,11 @@ The [runner lockdown](sprite-members.md#runner) blocks the agent's direct access
 ]
 ```
 
-Select only the entries for the member's provider. The host rejects direct base URLs in `env`. The runner fills in `http://127.0.0.1:PORT/gateway/ID` plus the declared suffix. The suffix sets the initial URL. Each binding permits every HTTP method and path on that connector.
+Select only the entries for the member's provider. The host rejects direct base URLs in `env`. The runner fills in `http://127.0.0.1:PORT/gateway/ID` plus the declared suffix. The suffix sets the initial URL. Each binding allows ordinary HTTP requests on that connector. The runner strips Upgrade and closes CONNECT requests.
 
-The runner sends HTTP requests directly to `http://sprite.internal/v1/gateway/custom_api/ID` with the method, remaining path and query. It strips hop-by-hop fields and fields named in `Connection` in both directions. It keeps other headers, including the provider's placeholder `Authorization`. Bodies stream both ways. The request limit is 64 MiB and responses have no byte limit. The idle timeout is 10 minutes. The proxy returns 404 for unlisted connectors and paths that could leave the selected connector. These requests never enter the hook protocol or reach the host.
+The runner forwards the method, remaining path and query to `http://sprite.internal/v1/gateway/custom_api/ID`. The platform routes by `Host`, so the runner always sends `Host: sprite.internal`. It discards the client's `Host`, `Forwarded`, `X-Forwarded-*`, `Fly-*` and `X-Sprite-*` headers. It strips hop-by-hop fields and fields named in `Connection` in both directions. Other end-to-end fields, including the placeholder `Authorization`, pass through.
+
+The runner returns 404 for unknown connectors, absolute targets, dot segments, double slashes, semicolons, backslashes and encoded path separators. It checks repeated encodings and leaves the query intact. Bodies stream both ways. The request limit is 64 MiB and responses have no byte limit. Closing the client stream cancels the upstream request. Before headers go out, an upstream failure returns 502 and ten minutes of inactivity returns 504. Gateway traffic stays outside the hook protocol and the host link.
 
 ## Claude Code
 

@@ -3,7 +3,7 @@ import type { Duplex } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   encodeLine, errorSchema, helloSchema, hookReplySchema, hostFrameSchema, JsonLines, MAX_LINE_BYTES, runnerFrameSchema,
-  PING_MS, pongSchema, signalSchema, SILENCE_MS, welcomeSchema,
+  LINK_VERSION, PING_MS, pongSchema, signalSchema, SILENCE_MS, versionError, welcomeSchema,
   type HookReply, type HookRequest, type HostCommand, type HostFrame, type OutRecord, type Welcome,
 } from "./link-protocol.js";
 
@@ -205,7 +205,7 @@ export class SpriteLinkClient {
     let buffered = 0;
     stream.on("drain", () => this.flush());
     stream.write(encodeLine({ hello: {
-      v: 1, epoch: this.epoch, instance: this.instance, outFrom: this.cursor, inNext: this.acknowledged + 1,
+      v: LINK_VERSION, epoch: this.epoch, instance: this.instance, outFrom: this.cursor, inNext: this.acknowledged + 1,
     } }));
     for await (const bytes of stream) {
       silence.refresh();
@@ -215,7 +215,10 @@ export class SpriteLinkClient {
         if (!this.online) {
           if (pongSchema.safeParse(value).success) continue;
           const welcome = welcomeSchema.safeParse(value);
-          if (!welcome.success) return this.reject(errorSchema.parse(value).e);
+          if (!welcome.success) {
+            if (welcome.error.issues.some(issue => issue.path.at(-1) === "v")) return this.reject(versionError);
+            return this.reject(errorSchema.parse(value).e);
+          }
           this.welcome(welcome.data);
           for (const frame of welcome.data.hello.pending) requests.set(frame.id, frame);
           continue;

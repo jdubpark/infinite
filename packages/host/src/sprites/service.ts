@@ -34,13 +34,12 @@ export class SpritesService {
     this.gate = new SpriteBudget(config, this.ledger, this.api, Date.now, sealedSpendFloor(stateDir, key));
     this.golden = new GoldenSprites(this, config.golden);
     this.operations = new SpriteLaunches(this, new SpriteLaunchStore(stateDir, key), options);
-    this.sweep = new SpriteSweep(config, this.ledger, this.api, this.ownerLabel, Date.now,
-      name => !this.launches.recovered || this.launches.active.has(name));
+    this.sweep = new SpriteSweep(config, this.ledger, this.api, this.ownerLabel, Date.now, name => this.operations.held(name));
     const { agyCloudCode, agyUserInfo } = config.connectors;
     if (config.agyTokenCommand && agyCloudCode && agyUserInfo) {
       this.agy = new AgyTokenRefresher({ command: config.agyTokenCommand, api: this.api, connectorIds: [agyCloudCode, agyUserInfo] });
     }
-    this.feed = new SpriteAlertFeed(this.gate, this.agy);
+    this.feed = new SpriteAlertFeed(this.gate, this.agy, this.operations.store);
   }
 
   start() {

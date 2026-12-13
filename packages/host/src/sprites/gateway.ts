@@ -3,19 +3,21 @@ import { Transform } from "node:stream";
 
 const maxRequest = 64 * 1024 * 1024;
 const idleMs = 10 * 60_000;
+const platform = "sprite.internal";
 const hopHeaders = [
   "connection", "keep-alive", "proxy-connection", "proxy-authenticate", "proxy-authorization",
   "te", "trailer", "transfer-encoding", "upgrade",
 ];
 
-function headers(message: IncomingMessage) {
+function headers(message: IncomingMessage, toPlatform = false) {
   const skip = new Set(hopHeaders);
   for (const value of message.headersDistinct.connection ?? []) {
     for (const field of value.split(",")) skip.add(field.trim().toLowerCase());
   }
-  const result: string[] = [];
+  const result: string[] = toPlatform ? ["Host", platform] : [];
   for (let i = 0; i < message.rawHeaders.length; i += 2) {
     const name = message.rawHeaders[i];
+    if (toPlatform && /^(?:host$|forwarded$|x-forwarded-|fly-|x-sprite-)/i.test(name)) continue;
     if (!skip.has(name.toLowerCase())) result.push(name, message.rawHeaders[i + 1]);
   }
   return result;
@@ -27,10 +29,10 @@ function gatewayPath(url: string, allowed: ReadonlySet<string>) {
   const rest = match[2] ?? "";
   let segments = rest;
   for (let pass = 0; /%[\da-f]{2}/i.test(segments); pass++) {
-    if (pass === 4) return;
+    if (pass === 4 || /%(?:2f|5c)/i.test(segments)) return;
     segments = segments.replace(/%([\da-f]{2})/gi, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)));
   }
-  if (segments.includes("\\") || segments.split("/").some(part => part === "." || part === "..")) return;
+  if (segments.includes("//") || /[;\\]/.test(segments) || segments.split("/").some(part => part === "." || part === "..")) return;
   return "/v1/gateway/custom_api/" + match[1] + rest + (match[3] ?? "");
 }
 
@@ -64,16 +66,20 @@ export function forwardGateway(req: IncomingMessage, res: ServerResponse, allowe
   }
 
   try {
-    const fields = headers(req);
+    const fields = headers(req, true);
     if (req.headers["transfer-encoding"] || (length && !fields.some((value, i) => i % 2 === 0 && value.toLowerCase() === "content-length"))) {
       fields.push("Transfer-Encoding", "chunked");
     }
-    upstream = request({ hostname: "sprite.internal", method: req.method, path, headers: fields, agent }, incoming => {
-      if (closed) return incoming.destroy();
-      response = incoming;
-      incoming.once("error", () => stop(502));
-      res.writeHead(incoming.statusCode ?? 502, headers(incoming));
-      incoming.pipe(res);
+    upstream = request({ hostname: platform, method: req.method, path, headers: fields, agent }, incoming => {
+      try {
+        if (closed) return incoming.destroy();
+        response = incoming;
+        incoming.once("error", () => stop(502));
+        res.writeHead(incoming.statusCode ?? 502, headers(incoming));
+        incoming.pipe(res);
+      } catch {
+        stop(502);
+      }
     });
     upstream.on("error", () => stop(502));
     upstream.setTimeout(idleMs, () => stop(504));

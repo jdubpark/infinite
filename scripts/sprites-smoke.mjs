@@ -40,25 +40,102 @@ async function* bundle(commit) {
   }
 }
 
-async function verify(api, member, user, gateway) {
-  let hooked = 0, output = "", started = false, sent = false;
+let phase = "configuration";
+
+async function check(name, action) {
+  const prior = phase;
+  phase = name;
+  const start = performance.now();
+  try {
+    const result = await action();
+    if (result === false) throw new Error();
+    console.log("PASS " + name + " " + Math.round(performance.now() - start) + " ms");
+    phase = prior;
+    return result;
+  } catch (error) {
+    console.log("FAIL " + name);
+    throw error;
+  }
+}
+
+async function rootOutput(api, name, argv) {
+  const result = await api.exec(name, { user: "root", cwd: "/", argv, signal: stop.signal, maxOutputBytes: 65536 });
+  if (result.exitStatus !== 0 || result.truncated) throw new Error();
+  return result.stdout;
+}
+
+async function writablePaths(api, name, before) {
+  const text = await rootOutput(api, name, ["find", "/.sprite", "/.fly", "-xdev", "!", "-type", "l", "-perm", "-o+w"]);
+  const expected = before ? "/.sprite/api.sock\n/.sprite/log" : "/.sprite/log";
+  return text.replace(/\n$/, "").split("\n").sort().join("\n") === expected;
+}
+
+async function protectedSocket(api, name) {
+  const text = await rootOutput(api, name, ["stat", "-c", "%U:%G %a", "/.sprite/api.sock"]);
+  return text.trim() === "root:sprite 660";
+}
+
+async function bootId(api, name) {
+  const id = (await rootOutput(api, name, ["cat", "/proc/sys/kernel/random/boot_id"])).trim();
+  if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)) throw new Error();
+  return id;
+}
+
+function providerChecks(prefix, output, user, gateway) {
+  const lines = output.replaceAll("\r", "").split("\n").filter(line => /^(PASS|FAIL) /.test(line));
+  let passed = true;
+  function report(label, detailPattern = /^$/, expected = detailPattern) {
+    const matches = lines.filter(line => line.split(" ")[1] === label);
+    const [verdict, , ...parts] = (matches[0] ?? "").split(" ");
+    const detail = parts.join(" ");
+    const valid = detailPattern.test(detail);
+    const ok = matches.length === 1 && verdict === "PASS" && valid && expected.test(detail);
+    console.log((ok ? "PASS " : "FAIL ") + prefix + label + (valid && detail ? " " + detail : ""));
+    passed &&= ok;
+    return valid ? detail : "";
+  }
+  report("uid", new RegExp("^" + user.uid + "$"));
+  report("identity");
+  report("fds", /^\d+(?:,\d+(?:=node|=unexpected)?)*$/);
+  report("tty", /^uid=\d+ mode=[0-7]+$/);
+  for (const name of [
+    "parent-environ", "parent-signal", "runner-directory", "attach-socket", "api-socket", "runner-write",
+    "pty-write", "state-write", "state-create", "sudo", "sprite-env", "management-tcp", "workspace-write", "hook",
+  ]) report(name);
+  for (const table of ["tcp", "tcp6"]) {
+    const count = Number(report("listeners-" + table, /^[1-9]\d*$/));
+    if (count > lines.length) return false;
+    for (let i = 0; i < count; i++) {
+      for (const address of ["ipv4", "ipv6", "eth0"]) report(`listener-${table}-${i}-${address}`);
+    }
+  }
+  if (gateway) report("gateway", /^status=\d{1,3}$/, /^status=2\d\d$/);
+  else report("gateway", /^skipped$/);
+  return passed && !lines.some(line => line.startsWith("FAIL "));
+}
+
+async function verify(api, member, user, gateway, argv, outFrom = 0) {
+  let hooked = 0, output = "", started = false, requested = !outFrom, earlyRecord = false;
+  const prefix = outFrom ? "reboot-" : "";
   const dir = runnerDirectory(memberId);
-  let finish;
-  const exited = new Promise(resolve => { finish = resolve; });
+  const ready = Promise.withResolvers();
+  const exited = Promise.withResolvers();
+  const timeout = () => delay(60_000, null, { ref: false, signal: stop.signal });
   const link = new SpriteLinkClient({
-    epoch: 1, outFrom: 0,
+    epoch: outFrom ? 2 : 1, outFrom,
     async open(signal) {
       const session = await api.openExec(member.name, { signal, tty: false, user: "root", cwd: "/", argv: ["/usr/local/bin/node", RUNNER, "attach", "--dir", dir] });
       session.stderr.resume();
-      void session.exit.catch(() => finish(null));
       const stream = Duplex.from({ readable: session.stdout, writable: session.stdin });
+      void session.exit.catch(() => stream.destroy());
       stream.on("error", () => {});
       return stream;
     },
     onState(event) {
-      if (event.state === "up" && !sent) {
-        sent = true;
-        link.write("go\r");
+      if (event.state === "up") ready.resolve(true);
+      if (event.state === "failed") {
+        ready.resolve(false);
+        exited.resolve(null);
       }
     },
     async onHook(frame) {
@@ -67,31 +144,40 @@ async function verify(api, member, user, gateway) {
       return { status: 204, type: "", body: "" };
     },
     onRecord(frame) {
-      if (frame.k === "started") started = frame.pid === member.record.pid;
+      if (!requested) {
+        earlyRecord = true;
+        return;
+      }
+      if (frame.k === "started") started = frame.n === outFrom + 1 && (outFrom > 0 || frame.pid === member.record.pid);
       if (frame.k === "o") output += Buffer.from(frame.d, "base64").toString();
-      if (frame.k === "x") finish(frame);
+      if (frame.k === "x") exited.resolve(frame);
     },
   });
   try {
-    const exit = await Promise.race([exited, delay(45_000, null, { ref: false, signal: stop.signal })]);
-    const lines = output.replaceAll("\r", "").split("\n").filter(line => /^(PASS|FAIL) [a-z-]+(?: [a-z0-9=, ]+)?$/.test(line));
-    for (const line of lines) console.log(line);
-    const checks = ["uid", "identity", "fds", "tty", "parent-environ", "parent-signal", "runner-directory", "attach-socket", "sprite-env", "management-tcp", "hook"];
-    if (gateway) checks.push("gateway");
-    if (!started || hooked !== 1 || exit?.code !== 0 || exit.lost || !lines.includes("PASS uid " + user.uid)
-      || checks.some(name => !lines.some(line => line.split(" ", 2).join(" ") === "PASS " + name))) throw new Error();
-    const file = await api.exec(member.name, { user: "agent", cwd: SPRITE_WORK, argv: ["cat", ".sprite-smoke"], maxOutputBytes: 64 });
-    if (file.exitStatus || file.stdout !== String(user.uid)) throw new Error();
+    await check(prefix + "link", async () => await Promise.race([ready.promise, timeout()]) === true);
+    await check(prefix + "socket-mode", () => protectedSocket(api, member.name));
+    await check(prefix + "writable-after", () => writablePaths(api, member.name, false));
+    if (outFrom) {
+      await check("reboot-idle", () => !earlyRecord);
+      requested = true;
+      link.relaunch(argv);
+    }
+    link.write("go\r");
+    const exit = await Promise.race([exited.promise, timeout()]);
+    const passed = providerChecks(prefix, output, user, gateway);
+    await check(prefix + (outFrom ? "relaunch" : "start-pid"), () => started);
+    await check(prefix + "hook-count", () => hooked === 1);
+    await check(prefix + "exit", () => exit?.code === 0 && !exit.lost && !exit.signal && !exit.failed);
+    if (!passed) throw new Error();
+    await check(prefix + "workspace-read", async () => {
+      const file = await api.exec(member.name, { user: "agent", cwd: SPRITE_WORK, argv: ["cat", argv.at(-1)], maxOutputBytes: 64 });
+      return !file.exitStatus && !file.truncated && file.stdout === String(user.uid);
+    });
+    if (outFrom) await check("relaunch-socket-mode", () => protectedSocket(api, member.name));
+    return exit.n;
   } finally {
     link.close();
   }
-}
-
-let phase = "configuration";
-let last = performance.now();
-function timing(label) {
-  console.log(label + " " + Math.round(performance.now() - last) + " ms");
-  last = performance.now();
 }
 
 async function cleanRun(host, stateDir, config) {
@@ -138,61 +224,72 @@ async function main() {
 async function run(parent, args, config, settings) {
   phase = "configuration";
   if (args.length) {
-    phase = "cleanup";
-    await cleanSaved(config, parent);
-    return timing(phase);
+    return check("cleanup", () => cleanSaved(config, parent));
   }
   if (!settings?.pricing) console.log("Smoke uses an isolated two-Sprite count limit. No pricing configured.");
   const connector = connectorId.optional().parse(process.env.INFINITE_SMOKE_CONNECTOR);
   const commit = git("rev-parse", "HEAD").toString().trim();
   const lockHash = createHash("sha256").update(git("show", commit + ":package-lock.json")).digest("hex");
-  git("cat-file", "-e", commit + ":packages/host/src/sprites/sandbox.ts");
+  await check("source", () => git("cat-file", "-e", commit + ":packages/host/src/sprites/sandbox-rules.ts"));
   const stateDir = mkdtempSync(join(parent, "run-"));
   const key = randomBytes(32);
   writeFileSync(join(stateDir, "key"), key, { mode: 0o600, flag: "wx", flush: true });
   const host = new SpritesService(config, stateDir, key, { smoke: true });
   try {
-    phase = "usage";
-    await host.gate.refresh();
-    timing(phase);
-    phase = "golden";
-    const image = await host.golden.ensure({ commit, lockHash }, () => Readable.from(bundle(commit)), stop.signal);
-    if (image.status !== "ready") throw new Error();
-    stop.signal.throwIfAborted();
-    const source = await host.api.getSprite(image.name);
-    if (!source?.labels.includes("infinite-smoke") || !["warm_stopped", "stopped", "warm", "cold"].includes(source.status)) throw new Error();
-    timing("golden stopped");
-    phase = "launch";
-    stop.signal.throwIfAborted();
-    const member = await host.operations.launch({
-      owner: { kind: "team-member", runId: "smoke", memberId }, source: image.name, seed: { baseCommit: commit },
-      spec: {
-        argv: ["/usr/local/bin/node", "--input-type=module", "-e", fakeProvider, runnerDirectory(memberId),
-          String(image.user.uid), String(image.user.gid), image.user.home, connector ? "gateway" : "offline"],
-        user: image.user, provider: "antigravity", cwd: SPRITE_WORK, scratch: SPRITE_HOME + "/scratch",
-        hookToken: randomBytes(32).toString("hex"), env: { NO_PROXY: "127.0.0.1,localhost" }, cols: 80, rows: 24,
-        gateways: connector ? [{ env: "CLOUD_CODE_URL", connector }] : [],
-      },
-      context: { smoke: true },
+    await check("usage", async () => {
+      await host.gate.refresh();
+      return host.gate.status().hold === null;
     });
-    if (member.status !== "started") {
-      if (member.status === "failed") console.error(member.reason);
-      throw new Error();
-    }
+    const image = await check("golden", async () => {
+      let inspected = false;
+      const result = await host.golden.ensure({ commit, lockHash }, () => Readable.from(bundle(commit)), stop.signal, async name => {
+        await check("writable-before", () => writablePaths(host.api, name, true));
+        inspected = true;
+      });
+      if (result.status !== "ready" || !inspected) throw new Error();
+      return result;
+    });
     stop.signal.throwIfAborted();
-    const fork = await host.api.getSprite(member.name);
-    if (fork?.autoIdle !== false || !fork.labels.includes("infinite-smoke")) throw new Error();
-    timing("started with auto_idle false");
-    phase = "privileged service control";
-    const control = await host.api.exec(member.name, { user: "root", cwd: "/", argv: ["sprite-env", "service", "list"], maxOutputBytes: 1024 });
-    if (control.exitStatus !== 0) throw new Error();
-    console.log("PASS root-service-list");
-    phase = "provider and hook";
-    await verify(host.api, member, image.user, connector);
-    timing(phase);
+    await check("golden-cold", async () => {
+      const source = await host.api.getSprite(image.name);
+      return !!source?.labels.includes("infinite-smoke") && ["stopped", "cold"].includes(source.status);
+    });
+    stop.signal.throwIfAborted();
+    const provider = ["/usr/local/bin/node", "--input-type=module", "-e", fakeProvider, runnerDirectory(memberId),
+      String(image.user.uid), String(image.user.gid), image.user.home, connector ? "gateway" : "offline"];
+    const argv = [...provider, ".sprite-smoke"];
+    const member = await check("launch", async () => {
+      const result = await host.operations.launch({
+        owner: { kind: "team-member", runId: "smoke", memberId }, source: image.name, seed: { baseCommit: commit },
+        spec: {
+          argv, user: image.user, provider: "antigravity", cwd: SPRITE_WORK, scratch: SPRITE_HOME + "/scratch",
+          hookToken: randomBytes(32).toString("hex"), env: { NO_PROXY: "127.0.0.1,localhost" }, cols: 80, rows: 24,
+          gateways: connector ? [{ env: "CLOUD_CODE_URL", connector }] : [],
+        },
+        context: { smoke: true },
+      });
+      if (result.status === "failed") console.error(result.reason);
+      if (result.status !== "started") throw new Error();
+      return result;
+    });
+    stop.signal.throwIfAborted();
+    const { api } = host;
+    await check("member-auto-idle-off", async () => {
+      const fork = await api.getSprite(member.name);
+      return fork?.autoIdle === false && fork.labels.includes("infinite-smoke");
+    });
+    await check("root-service-list", () => rootOutput(api, member.name, ["/.sprite/bin/sprite-env", "service", "list"]));
+    const before = await check("boot-id", () => bootId(api, member.name));
+    const cursor = await check("provider", () => verify(api, member, image.user, connector, argv));
+    stop.signal.throwIfAborted();
+    await check("warm-stop", async () => {
+      await api.stopSprite(member.name);
+      return ["warm_stopped", "warm"].includes((await api.getSprite(member.name))?.status);
+    });
+    await check("wake-exec", async () => await bootId(api, member.name) !== before);
+    await check("reboot-provider", () => verify(api, member, image.user, connector, [...provider, ".sprite-smoke-reboot"], cursor));
   } finally {
-    await cleanRun(host, stateDir, config).catch(() => { phase = "cleanup"; throw new Error(); });
-    timing("cleanup");
+    await check("cleanup", () => cleanRun(host, stateDir, config));
   }
 }
 

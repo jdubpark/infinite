@@ -50,6 +50,14 @@ export class SpriteLaunches {
     clearTimeout(this.retry);
   }
 
+  held(name: string): boolean {
+    const { ledger, launches } = this.host;
+    if (launches.active.has(name)) return true;
+    const record = ledger.get(name);
+    return record?.state === "creating" && (!launches.recovered ||
+      (record.owner.kind === "team-member" && this.store.quarantined(record.owner)));
+  }
+
   async launch(input: LaunchRequest): Promise<LaunchResult> {
     const request = launchRequestSchema.safeParse(input);
     if (!request.success) throw new Error("Invalid Sprite launch request");
@@ -91,7 +99,8 @@ export class SpriteLaunches {
     const operations = this.store.recoverable(ledger);
     const names = new Set(operations.map(op => op.name));
     for (const record of ledger.records()) {
-      if (record.state === "creating" && record.owner.kind !== "check" && !names.has(record.name) && !launches.active.has(record.name))
+      if (record.state === "creating" && record.owner.kind !== "check" && !names.has(record.name) && !launches.active.has(record.name)
+        && !(record.owner.kind === "team-member" && this.store.quarantined(record.owner)))
         ledger.retire(record.name, new Date().toISOString());
     }
     const results = await Promise.allSettled(operations.map(op => this.run(op)));

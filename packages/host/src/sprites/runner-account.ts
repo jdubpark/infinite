@@ -1,7 +1,8 @@
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, type Stats } from "node:fs";
 import { dirname, resolve } from "node:path";
+import type { OutEvent, OutRecord } from "./link-protocol.js";
 import { failedStart, type RunnerActions, type RunnerStore } from "./runner-store.js";
-import type { lockdown } from "./sandbox.js";
+import type { Sandbox } from "./sandbox.js";
 
 interface Account {
   uid: number;
@@ -22,7 +23,13 @@ export function providerAccount(uid: number, launch: { user?: Account; testOwnAc
   return undefined;
 }
 
-function checkParents(path: string, uid: number) {
+interface LaunchStats {
+  lstat(path: string): Pick<Stats, "uid" | "mode" | "isDirectory">;
+  fstat(fd: number): Pick<Stats, "uid" | "mode" | "isFile">;
+}
+const stats: LaunchStats = { lstat: lstatSync, fstat: fstatSync };
+
+function checkParents(path: string, uid: number, fs: LaunchStats) {
   if (uid !== 0) return;
   const parents: string[] = [];
   for (let parent = dirname(path); ; parent = dirname(parent)) {
@@ -30,30 +37,30 @@ function checkParents(path: string, uid: number) {
     if (parent === dirname(parent)) break;
   }
   for (const parent of parents.reverse()) {
-    const info = lstatSync(parent);
+    const info = fs.lstat(parent);
     if (!info.isDirectory() || info.uid !== 0 || (info.mode & 0o022)) {
       throw new LaunchError("Expected root-controlled Sprite runner parents");
     }
   }
 }
 
-export function privateDirectory(path: string, uid: number, create = false) {
+export function privateDirectory(path: string, uid: number, create = false, fs = stats) {
   const dir = resolve(path);
-  checkParents(dir, uid);
+  checkParents(dir, uid, fs);
   if (create && !lstatSync(dir, { throwIfNoEntry: false })) mkdirSync(dir, { mode: 0o700 });
-  const info = lstatSync(dir);
+  const info = fs.lstat(dir);
   if (!info.isDirectory() || info.uid !== uid || (info.mode & 0o077)) {
     throw new LaunchError("Expected a private Sprite runner directory");
   }
   return dir;
 }
 
-export function readLaunch(path: string, uid: number): unknown {
+export function readLaunch(path: string, uid: number, fs = stats): unknown {
   const file = resolve(path);
-  checkParents(file, uid);
+  checkParents(file, uid, fs);
   const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
-    const info = fstatSync(fd);
+    const info = fs.fstat(fd);
     if (!info.isFile() || info.uid !== uid || (info.mode & 0o077)) {
       throw new LaunchError("Expected a private Sprite launch file");
     }
@@ -75,13 +82,13 @@ export function remaining(deadline: number) {
 }
 
 export async function bootProvider(
-  store: RunnerStore, argv: string[], user: Account | undefined, secure: typeof lockdown,
+  store: RunnerStore, argv: string[], sandbox: Pick<Sandbox, "lockdown"> | undefined,
   spawn: (argv: string[], deadline: number) => ReturnType<RunnerActions["start"]>,
 ): Promise<RunnerActions["start"]> {
   const protect = async (deadline: number) => {
-    if (!user) return true;
+    if (!sandbox) return true;
     try {
-      await secure({ uid: user.uid, gid: user.gid }, deadline);
+      await sandbox.lockdown(deadline);
       remaining(deadline);
       return true;
     } catch { return false; }
@@ -94,4 +101,46 @@ export async function bootProvider(
   if (!store.lastOut) await store.start(argv, start);
   else if (!await protect(performance.now() + 10_000)) store.append(failedStart("Sandbox lockdown failed"));
   return start;
+}
+
+export function providerEvents(store: RunnerStore) {
+  const pending: OutEvent[] = [];
+  let send: ((record: OutRecord) => void) | undefined;
+  return {
+    emit(event: OutEvent) {
+      if (send) send(store.append(event));
+      else pending.push(event);
+    },
+    bind(publish: (record: OutRecord) => void) {
+      send = publish;
+      for (const event of pending) publish(store.append(event));
+      pending.length = 0;
+    },
+  };
+}
+
+export function watchSandbox(
+  sandbox: Pick<Sandbox, "intact" | "lockdown">,
+  enqueue: (work: () => Promise<void>) => Promise<void>,
+  detach: () => void,
+  emit: (event: OutEvent) => void,
+  intervalMs = 5000,
+) {
+  let pending = false;
+  const check = async () => {
+    const intact = await sandbox.intact().catch(() => false);
+    if (intact) return;
+    detach();
+    await sandbox.lockdown(performance.now() + 10_000).catch(() => {});
+    if (intact === false) emit(failedStart("Sandbox changed"));
+  };
+  const timer = setInterval(() => {
+    if (pending) return;
+    pending = true;
+    void Promise.resolve().then(() => enqueue(check)).catch(() => {
+      console.error("Sprite sandbox watchdog failed");
+    }).finally(() => { pending = false; });
+  }, intervalMs);
+  timer.unref?.();
+  return timer;
 }

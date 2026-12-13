@@ -1,6 +1,8 @@
 import { z } from "zod";
 
 export const MAX_LINE_BYTES = 4 * 1024 * 1024;
+export const LINK_VERSION = 2;
+export const versionError = { code: "version", message: "Expected Sprite link version " + LINK_VERSION };
 export const PING_MS = 5000;
 export const SILENCE_MS = 15_000;
 export const SIGNALS = [
@@ -45,10 +47,10 @@ export const hostFrameSchema = z.discriminatedUnion("k", [
 ]);
 
 export const helloSchema = z.strictObject({
-  hello: z.strictObject({ v: z.literal(1), epoch: sequence, instance: z.uuid(), outFrom: cursor, inNext: sequence }),
+  hello: z.strictObject({ v: z.literal(LINK_VERSION), epoch: sequence, instance: z.uuid(), outFrom: cursor, inNext: sequence }),
 });
 export const welcomeSchema = z.strictObject({
-  hello: z.strictObject({ lastApplied: cursor, pending: z.array(hookRequestSchema) }),
+  hello: z.strictObject({ v: z.literal(LINK_VERSION), lastApplied: cursor, pending: z.array(hookRequestSchema) }),
 });
 export const ackSchema = z.strictObject({ ack: cursor });
 export const pingSchema = z.strictObject({ p: cursor });

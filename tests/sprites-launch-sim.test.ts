@@ -1,15 +1,19 @@
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { chmodSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { Notifier } from "../packages/host/src/notifier.js";
+import { PushStore, type PushMessage } from "../packages/host/src/push.js";
+import { SpriteAlertFeed } from "../packages/host/src/sprites/alerts.js";
 import { SpriteLaunches } from "../packages/host/src/sprites/launch-operation.js";
 import { launchId, SpriteLaunchStore, type LaunchOperation, type LaunchOwner } from "../packages/host/src/sprites/launch-store.js";
 import type { SpriteLedger } from "../packages/host/src/sprites/ledger.js";
 import { SpriteSweep } from "../packages/host/src/sprites/sweep.js";
 import { writeSealed } from "../packages/host/src/vault.js";
-import { fixture, publicOnly, request, seed } from "./sprite-launch-fake.js";
+import { fixture, publicOnly, request, seed, token } from "./sprite-launch-fake.js";
 
-type Invariant = "one-fork" | "durable-phase" | "recovery-barrier";
+type Invariant = "one-fork" | "durable-phase" | "recovery-barrier" | "quarantine-hold";
 const phases = ["reserved", "forked", "seeded", "written", "started", "failed"] as const;
 const crash = new Error("power loss");
 
@@ -79,6 +83,16 @@ async function simulate(t: TestContext, initial: number, mutation?: Invariant) {
     });
     verify(false);
   }
+  const blocked = request(source, "blocked");
+  const reservation = host.gate.reserve(blocked.owner);
+  assert.ok(reservation.admitted);
+  const blockedName = reservation.record.name;
+  host.ledger.bindSource(blockedName, source);
+  const golden = host.ledger.get(source)!.golden!;
+  disk.save({ ...blocked, phase: "reserved", name: blockedName, goldenCommit: golden.commit, checkpoint: golden.checkpoint });
+  const prefix = join(f.dir, "sprite-launches", launchId(blocked.owner));
+  const sealed = readFileSync(prefix + ".sealed");
+  chmodSync(prefix + ".sealed", 0o640);
   for (const file of readdirSync(join(f.dir, "sprite-launches"))) {
     publicOnly(readFileSync(join(f.dir, "sprite-launches", file), "utf8"));
   }
@@ -94,6 +108,9 @@ async function simulate(t: TestContext, initial: number, mutation?: Invariant) {
     override get(owner: LaunchOwner) {
       return mutation === "one-fork" ? undefined : super.get(owner);
     }
+    override quarantined(owner: LaunchOwner) {
+      return mutation !== "quarantine-hold" && super.quarantined(owner);
+    }
   }
   const operations = new SpriteLaunches(host, new Restore(f.dir, f.key), {
     openSeed: seed,
@@ -108,9 +125,15 @@ async function simulate(t: TestContext, initial: number, mutation?: Invariant) {
   assert.equal(host.launches.recovered, false, "recovery-barrier");
   release();
   await recovery;
+  assert.equal(host.ledger.get(blockedName)?.state, "creating", "quarantine-hold");
+  assert.deepEqual(readFileSync(prefix + ".quarantined"), sealed);
+  assert.ok(operations.held(blockedName), "quarantine-hold");
+  assert.ok(!operations.held(source), "quarantine-hold");
   verify(true);
   const count = f.calls.length;
-  await new SpriteLaunches(host, new SpriteLaunchStore(f.dir, f.key)).recover();
+  const restarted = new SpriteLaunches(host, new SpriteLaunchStore(f.dir, f.key));
+  await restarted.recover();
+  await assert.rejects(restarted.launch(blocked), /quarantined/);
   verify(true);
   assert.equal(f.calls.length, count);
   await host.gate.refresh();
@@ -118,7 +141,9 @@ async function simulate(t: TestContext, initial: number, mutation?: Invariant) {
   await operations.launch(request(source, previous.owner.memberId));
   verify(true);
   assert.equal(f.calls.filter(call => call.method === "PUT" && call.url.endsWith("/services/member-runner")).length, members.size);
-  await new SpriteSweep(f.config, host.ledger, host.api, host.ownerLabel).sweep();
+  await new SpriteSweep(f.config, host.ledger, host.api, host.ownerLabel,
+    () => Date.now() + (f.config.orphanGraceMinutes + 1) * 60_000, name => restarted.held(name)).sweep();
+  assert.equal(f.reopen().ledger.get(blockedName)?.state, "creating", "quarantine-hold");
   for (const name of abandoned) {
     assert.equal(f.reopen().ledger.get(name)?.state, "deleted");
     assert.ok(!f.sprites.has(name));
@@ -127,29 +152,68 @@ async function simulate(t: TestContext, initial: number, mutation?: Invariant) {
 
 test("restarts at every phase and on either side of fork and service acknowledgement preserve one launch", { timeout: 30000 },
   async t => simulate(t, 573));
-for (const mutation of ["one-fork", "durable-phase", "recovery-barrier"] as const) {
+for (const mutation of ["one-fork", "durable-phase", "recovery-barrier", "quarantine-hold"] as const) {
   test("the seeded launch simulator detects " + mutation, async t => {
     await assert.rejects(simulate(t, 573, mutation), new RegExp(mutation));
   });
 }
 
-test("a corrupt seal prevents another fork and recovery retries after the seal is repaired", async t => {
+test("a corrupt seal raises one private push and prevents another fork until repaired", async t => {
   const f = await fixture(t);
   const input = request(await f.build());
   const launches = new SpriteLaunches(f.host, new SpriteLaunchStore(f.dir, f.key), { openSeed: seed });
   assert.equal((await launches.launch(input)).status, "started");
   const dir = join(f.dir, "sprite-launches");
-  const path = join(dir, readdirSync(dir)[0]);
+  const path = join(dir, launchId(input.owner) + ".sealed");
+  const quarantine = join(dir, launchId(input.owner) + ".quarantined");
   const original = readFileSync(path);
-  writeFileSync(path, "broken");
+  writeFileSync(path, token);
+  const host = f.reopen();
+  await host.gate.refresh();
+  const next = new SpriteLaunches(host, new SpriteLaunchStore(f.dir, f.key));
+  const devices = new PushStore(f.dir, f.key);
+  devices.add("device", randomBytes(12).toString("hex"), "ios");
+  const messages: PushMessage[] = [];
+  const notifier = new Notifier({ list: async () => [] }, devices, async batch => {
+    messages.push(...batch);
+    return batch.map(() => ({ status: "ok" }));
+  }, { events: ["sprites-hold"], detail: "minimal", intervalMs: 2000 }, undefined, undefined, undefined, undefined, undefined, undefined,
+  new SpriteAlertFeed(host.gate, undefined, next.store));
+  await next.recover();
+  assert.equal(host.launches.recovered, true);
+  assert.deepEqual(readdirSync(dir), [launchId(input.owner) + ".quarantined"]);
+  assert.equal(readFileSync(quarantine, "utf8"), token);
+  await notifier.tick();
+  await assert.rejects(next.launch(input), /quarantined/);
+  await next.recover();
+  await notifier.tick();
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].collapseId, "sprites-quarantine");
+  publicOnly(messages);
+  assert.ok(!JSON.stringify(messages).includes(launchId(input.owner)));
+  writeFileSync(quarantine, original);
+  renameSync(quarantine, path);
+  await next.recover();
+  assert.equal((await next.launch(input)).status, "started");
+  assert.equal(f.calls.filter(call => call.url.endsWith("/fork")).length, 1);
+});
+
+test("recovery retries a directory failure after the private mode is restored", async t => {
+  const f = await fixture(t);
+  const input = request(await f.build());
+  const launches = new SpriteLaunches(f.host, new SpriteLaunchStore(f.dir, f.key), { openSeed: seed });
+  assert.equal((await launches.launch(input)).status, "started");
+  const dir = join(f.dir, "sprite-launches");
+  chmodSync(dir, 0o755);
   const host = f.reopen();
   const next = new SpriteLaunches(host, new SpriteLaunchStore(f.dir, f.key));
   t.mock.timers.enable({ apis: ["setTimeout"] });
   next.start();
-  await assert.rejects(next.recover(), /Unreadable/);
+  await assert.rejects(next.recover(), /private Sprite launch directory/);
   assert.equal(host.launches.recovered, false);
-  await assert.rejects(next.launch(input), /Unreadable/);
-  writeFileSync(path, original);
+  assert.equal(next.held(input.source), false);
+  await assert.rejects(next.launch(input), /private Sprite launch directory/);
+  chmodSync(dir, 0o700);
   t.mock.timers.tick(10_000);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(host.launches.recovered, true);

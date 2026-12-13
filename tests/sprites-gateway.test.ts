@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { Agent, createServer, request, type IncomingMessage, type RequestListener, type RequestOptions } from "node:http";
-import { createConnection } from "node:net";
+import { Agent, createServer, request, ServerResponse, type IncomingMessage, type RequestListener, type RequestOptions } from "node:http";
+import { createConnection, type Socket } from "node:net";
 import { text } from "node:stream/consumers";
 import test, { type TestContext } from "node:test";
 import { gatewaysSchema, spriteLaunchSpecSchema } from "../packages/host/src/sprites/launch-spec.js";
@@ -29,7 +29,7 @@ test("the launch allowlist accepts connector bindings and refuses raw base URLs 
   assert.equal(spriteLaunchSpecSchema.safeParse({ ...spec, silenceMs: 9999 }).success, false);
 });
 
-async function fixture(t: TestContext, handler: RequestListener) {
+async function fixture(t: TestContext, handler: RequestListener, onSocket?: (socket: Socket) => void) {
   const server = createServer(handler);
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -38,7 +38,9 @@ async function fixture(t: TestContext, handler: RequestListener) {
   const agent = new Agent();
   agent.createConnection = options => {
     assert.equal(options.host, "sprite.internal");
-    return createConnection({ host: "127.0.0.1", port: address.port });
+    const socket = createConnection({ host: "127.0.0.1", port: address.port });
+    onSocket?.(socket);
+    return socket;
   };
   const hooks = await serveHooks("local", 1000, gateways, agent);
   const frames: unknown[] = [];
@@ -70,6 +72,11 @@ test("the gateway streams a PATCH both ways before EOF and preserves end-to-end 
   const open = await fixture(t, (req, res) => {
     assert.equal(req.url, "/v1/gateway/custom_api/messages_A/v1/a%20b?x=1&x=%2F+2");
     assert.equal(req.method, "PATCH");
+    assert.equal(req.headers.host, "sprite.internal");
+    assert.deepEqual(req.headersDistinct.host, ["sprite.internal"]);
+    for (const field of ["forwarded", "x-forwarded-host", "x-forwarded-custom", "fly-region", "fly-custom", "x-sprite-name", "x-sprite-custom"]) {
+      assert.equal(req.headers[field], undefined);
+    }
     assert.equal(req.headers.authorization, "Bearer placeholder");
     assert.equal(req.headers["x-keep"], "model");
     assert.equal(req.headers["x-remove"], undefined);
@@ -85,6 +92,8 @@ test("the gateway streams a PATCH both ways before EOF and preserves end-to-end 
   });
   const { req, response } = open("/gateway/messages_A/v1/a%20b?x=1&x=%2F+2", {
     method: "PATCH", headers: {
+      hOsT: "127.0.0.1:9", FoRwArDeD: "for=unknown", "X-Forwarded-Host": "drop", "X-foRwaRded-Custom": "drop",
+      "Fly-Region": "drop", "fLy-Custom": "drop", "X-Sprite-Name": "drop", "x-SpRiTe-Custom": "drop",
       Authorization: "Bearer placeholder", "X-Keep": "model", Connection: "keep-alive, X-Remove",
       "X-Remove": "private", "Proxy-Authorization": "drop",
     },
@@ -114,7 +123,9 @@ test("the gateway refuses unknown connectors and path escapes before forwarding 
   });
   for (const path of ["/gateway/unlisted", "/gateway/identity1", "/gateway/identity/../unlisted",
     "/gateway/identity/%2e%2E%2funlisted", "/gateway/identity/%252e%252e/services", "/gateway/identity%2fother",
-    "/gateway/identity/%25%32%65%25%32%65/services"]) {
+    "/gateway/identity/%25%32%65%25%32%65/services", "/gateway/identity//service", "/gateway/identity/a//b",
+    "/gateway/identity/..;/x", "/gateway/identity/a%3Bb", "/gateway/identity/a%2Fb", "/gateway/identity/a%5cb",
+    "/gateway/identity/a%252fb", "/gateway/identity/a%25%35%43b"]) {
     const { req, response } = open(path);
     req.end();
     const incoming = await response;
@@ -127,6 +138,93 @@ test("the gateway refuses unknown connectors and path escapes before forwarding 
   req.end();
   assert.equal((await response).statusCode, 307);
   assert.equal(calls, 1);
+});
+
+test("the gateway forwards Upgrade as ordinary HTTP and refuses CONNECT and absolute targets", { timeout: 10000 }, async t => {
+  let calls = 0;
+  const open = await fixture(t, (req, res) => {
+    calls++;
+    assert.equal(req.method, "GET");
+    assert.equal(req.headers.upgrade, undefined);
+    assert.doesNotMatch(req.headers.connection ?? "", /upgrade/i);
+    res.writeHead(204).end();
+  });
+  const upgrade = open("/gateway/cloud-code", { headers: { Connection: "Upgrade", Upgrade: "websocket" } });
+  upgrade.req.end();
+  assert.equal((await upgrade.response).statusCode, 204);
+  const absolute = open("http://127.0.0.1/gateway/cloud-code");
+  absolute.req.end();
+  assert.equal((await absolute.response).statusCode, 404);
+  const tunnel = open("127.0.0.1:80", { method: "CONNECT" });
+  tunnel.req.end();
+  await assert.rejects(tunnel.response, { code: "ECONNRESET" });
+  assert.equal(calls, 1);
+});
+
+test("the gateway reframes streamed bodies when it strips Transfer-Encoding or a nominated Content-Length", { timeout: 10000 }, async t => {
+  const open = await fixture(t, (req, res) => {
+    assert.equal(req.headers["content-length"], undefined);
+    assert.equal(req.headers["transfer-encoding"], "chunked");
+    req.pipe(res);
+  });
+  for (const method of ["POST", "DELETE"]) {
+    for (const headers of [{ "Transfer-Encoding": "chunked" }, { "Content-Length": "9", Connection: "content-length" }]) {
+      const { req, response } = open("/gateway/cloud-code", { method, headers });
+      req.write("part-");
+      req.end("last");
+      assert.equal(await text(await response), "part-last");
+    }
+  }
+});
+
+test("closing the provider response cancels an open upstream stream", { timeout: 10000 }, async t => {
+  let closed!: () => void;
+  const canceled = new Promise<void>(resolve => { closed = resolve; });
+  const open = await fixture(t, (_req, res) => {
+    res.once("close", closed);
+    res.write("first");
+  });
+  const { req, response } = open("/gateway/cloud-code");
+  req.end();
+  const incoming = await response;
+  await once(incoming, "data");
+  incoming.destroy();
+  await canceled;
+});
+
+test("the gateway returns 504 when the ten minute upstream idle timeout fires", { timeout: 10000 }, async t => {
+  let upstream: Socket | undefined;
+  const open = await fixture(t, () => {
+    assert.ok(upstream);
+    assert.equal(upstream.timeout, 600_000);
+    upstream.emit("timeout");
+  }, socket => { upstream = socket; });
+  const { req, response } = open("/gateway/cloud-code");
+  req.end();
+  const incoming = await response;
+  assert.equal(incoming.statusCode, 504);
+  assert.equal(await text(incoming), "");
+});
+
+test("a throw while writing upstream headers returns 502 and leaves the gateway serving", { timeout: 10000 }, async t => {
+  const open = await fixture(t, (_req, res) => res.writeHead(202).end("model"));
+  const writeHead = ServerResponse.prototype.writeHead;
+  let injected = false;
+  t.mock.method(ServerResponse.prototype, "writeHead", function (this: ServerResponse, ...args: Parameters<typeof writeHead>) {
+    if (!injected && this.req.url === "/gateway/cloud-code" && args[0] === 202) {
+      injected = true;
+      throw new Error("Could not write upstream headers");
+    }
+    return Reflect.apply(writeHead, this, args);
+  });
+  for (const status of [502, 202]) {
+    const { req, response } = open("/gateway/cloud-code");
+    req.end();
+    const incoming = await response;
+    assert.equal(incoming.statusCode, status);
+    assert.equal(await text(incoming), status === 502 ? "" : "model");
+  }
+  assert.equal(injected, true);
 });
 
 test("the gateway caps declared and streamed requests at 64 MiB and permits larger responses", { timeout: 60000 }, async t => {

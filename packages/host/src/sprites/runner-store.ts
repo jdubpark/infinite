@@ -17,7 +17,7 @@ const checkpoint = z.strictObject({
 const temporaryId = z.uuid();
 const page = 256;
 
-export function failedStart(error: "Provider start failed" | "Sandbox lockdown failed") {
+export function failedStart(error: "Provider start failed" | "Sandbox lockdown failed" | "Sandbox changed") {
   return {
     k: "x", code: null, signal: null, lost: false, tailComplete: false, drain: "skipped",
     failed: "start", error,
@@ -81,7 +81,8 @@ export class RunnerStore {
       this.length = truncatePartial(this.fd);
       for (const { record, offset } of this.read(0)) {
         const requiresProvider = record.k === "o" || (record.k === "x" && !record.failed);
-        if (record.n !== this.sequence + 1 || requiresProvider !== this.running) throw new Error("Invalid Sprite log order");
+        const changed = record.k === "x" && record.failed === "start" && record.error === "Sandbox changed";
+        if (record.n !== this.sequence + 1 || (!changed && requiresProvider !== this.running)) throw new Error("Invalid Sprite log order");
         this.index(offset, record);
       }
       this.recoverInput();

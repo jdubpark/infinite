@@ -307,10 +307,11 @@ export class HttpSpritesApi implements SpritesApi {
     if (event.type !== "info" || event.data !== `  ID: ${id}`) throw new Error("Missing Sprites API checkpoint result");
   }
 
-  async stopSprite(name: string): Promise<void> {
-    const response = await this.request("stop", `/v1/sprites/${segment(name)}/stop`, { method: "POST", body: {}, ndjson: true });
+  async stopSprite(name: string, options?: { cold: true }): Promise<void> {
+    const response = await this.request("stop", `/v1/sprites/${segment(name)}/stop`, { method: "POST", body: options, ndjson: true });
     const event = await readTerminalEvent(response, "stop");
-    if (event.type !== "sprite_stopped" || typeof event.status !== "string" || !["warm_stopped", "stopped", "suspended"].includes(event.status))
+    const expected = options?.cold ? ["stopped", "cold"] : ["warm_stopped", "warm"];
+    if (event.type !== "sprite_stopped" || typeof event.status !== "string" || !expected.includes(event.status))
       throw new Error("Missing Sprites API stop result");
   }
 

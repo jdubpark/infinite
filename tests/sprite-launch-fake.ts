@@ -6,7 +6,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
-import { json } from "node:stream/consumers";
+import { text as readText } from "node:stream/consumers";
 import type { TestContext } from "node:test";
 import { WebSocketServer } from "ws";
 import { HttpSpritesApi } from "../packages/host/src/sprites/api.js";
@@ -74,7 +74,8 @@ export async function fixture(t: TestContext, smoke?: true) {
       assert.equal(req.headers["sprites-api-beta"], config.apiVersion);
       const method = req.method!;
       const url = new URL(req.url!, "http://127.0.0.1");
-      const body = method === "PUT" || method === "POST" ? await json(req) : undefined;
+      const raw = method === "PUT" || method === "POST" ? await readText(req) : "";
+      const body: unknown = raw ? JSON.parse(raw) : undefined;
       calls.push({ method, url: req.url!, body });
       const reply = (value: unknown, status = 200) => res.writeHead(status).end(JSON.stringify(value) + "\n");
       const ok = () => reply({ type: "info", data: "complete" });
@@ -110,7 +111,7 @@ export async function fixture(t: TestContext, smoke?: true) {
       } else if (action === "stop" && method === "POST") {
         const status = state.stopErrors.shift();
         if (status) { reply({ error: token }, status); return; }
-        sprite.status = "warm_stopped";
+        sprite.status = (body as { cold?: boolean } | undefined)?.cold ? "stopped" : "warm_stopped";
         reply(state.stopEvent ?? { type: "sprite_stopped", status: sprite.status });
       } else if (action === "exec") {
         const command = body as Command;

@@ -3,7 +3,7 @@ import { chmodSync, lstatSync, unlinkSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
 import { join } from "node:path";
 import {
-  encodeLine, helloSchema, hostFrameSchema, JsonLines, pingSchema,
+  encodeLine, helloSchema, hostFrameSchema, JsonLines, LINK_VERSION, pingSchema, versionError,
   type Hello, type HostFrame, type OutRecord, type RunnerFrame,
 } from "./link-protocol.js";
 import type { serveHooks } from "./runner-hooks.js";
@@ -64,6 +64,13 @@ export function serveLink(
   let current: Attachment | undefined;
   let queue = Promise.resolve();
   const publish = (record: OutRecord) => current?.live(record);
+  function enqueue(work: () => Promise<void>) {
+    queue = queue.then(work).catch(() => {
+      console.error("Sprite runner command failed");
+      process.exit(1);
+    });
+    return queue;
+  }
 
   const server = createServer(socket => {
     const lines = new JsonLines();
@@ -114,7 +121,7 @@ export function serveLink(
       current?.close();
       current = attachment;
       const pending = hooks.attach(send);
-      socket.write(encodeLine({ hello: { lastApplied: store.lastApplied, pending } }));
+      socket.write(encodeLine({ hello: { v: LINK_VERSION, lastApplied: store.lastApplied, pending } }));
       replay = store.after(hello.outFrom);
       pump();
     }
@@ -138,7 +145,7 @@ export function serveLink(
             const result = helloSchema.safeParse(value);
             if (!result.success) {
               error = result.error.issues.some(issue => issue.path.at(-1) === "v")
-                ? { code: "version", message: "Expected Sprite link version 1" }
+                ? versionError
                 : malformed;
               break;
             }
@@ -152,21 +159,18 @@ export function serveLink(
       } catch { error = malformed; }
       if (error) rejecting = true;
       if (!hello && !frames.length && !error) return;
-      queue = queue.then(async () => {
+      void enqueue(async () => {
         if (closed) return;
         if (hello) welcome(hello);
         if (current === attachment) {
           if (frames.length) send({ ack: await store.accept(frames, actions, publish) });
         }
         if (error) close(error);
-      }).catch(() => {
-        console.error("Sprite runner command failed");
-        process.exit(1);
       });
     });
   });
   listen(server, path);
-  return publish;
+  return { publish, enqueue };
 }
 
 export function attach(path: string): void {

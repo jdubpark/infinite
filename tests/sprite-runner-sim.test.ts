@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { appendFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, fstatSync, lstatSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Duplex } from "node:stream";
 import test from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
@@ -10,7 +10,7 @@ import { SpriteLinkClient, type SpriteLinkState } from "../packages/host/src/spr
 import {
   encodeLine, hostFrameSchema, JsonLines, MAX_LINE_BYTES, runnerFrameSchema, type HostFrame, type OutEvent,
 } from "../packages/host/src/sprites/link-protocol.js";
-import { bootProvider, privateDirectory, providerAccount, providerCommand, readLaunch } from "../packages/host/src/sprites/runner-account.js";
+import { bootProvider, privateDirectory, providerAccount, providerCommand, providerEvents, readLaunch } from "../packages/host/src/sprites/runner-account.js";
 import { RunnerStore, type RunnerActions } from "../packages/host/src/sprites/runner-store.js";
 
 const start = { k: "started", pid: 12, cols: 80, rows: 25 } as const;
@@ -82,6 +82,8 @@ async function simulate(seed: number, Store: typeof RunnerStore = RunnerStore) {
       } else if (operation === 2) {
         epoch += 1 + random(5);
         assert.ok(store.acceptEpoch(epoch, instance(epoch)), "epoch-fence" + context);
+      } else if (operation === 3) {
+        append({ ...lost, lost: false, failed: "start", error: "Sandbox changed" });
       }
       const batch: HostFrame[] = [];
       const length = step === 0 ? 4 : 1 + random(5);
@@ -159,17 +161,74 @@ test("root requires the agent account, checks both paths above the leaf and leav
   assert.deepEqual(JSON.parse(child.stdout), [cwd, "two words", "$0"]);
 });
 
-test("lockdown gates the first launch, a restart with history and every retry under one start deadline", async t => {
-  const dir = mkdtempSync(join(tmpdir(), "sprite-boot-"));
-  const user = providerAccount(0, { user: { uid: 123, gid: 456, name: "agent", home: dir } });
+test("a compliant root chain admits private files and a single unsafe ancestor blocks both reads and attachment", t => {
+  const dir = mkdtempSync(join(tmpdir(), "sprite-path-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "launch.json");
+  writeFileSync(file, "{}", { mode: 0o600 });
+  const alias = join(dir, "link");
+  symlinkSync(dir, alias);
+  const link = lstatSync(alias);
+  assert.ok(link.isSymbolicLink());
+  const safe = { uid: 0, mode: 0o755, isDirectory: () => true };
+  let parent = safe;
+  let leaf = { uid: 0, mode: 0o600, isFile: () => true };
+  const fs = {
+    lstat(path: string) {
+      if (path === dir) return { ...safe, mode: 0o700 };
+      return path === dirname(dir) ? parent : safe;
+    },
+    fstat(fd: number) {
+      assert.ok(fstatSync(fd).isFile());
+      return leaf;
+    },
+  };
+  assert.equal(privateDirectory(dir, 0, false, fs), dir);
+  assert.deepEqual(readLaunch(file, 0, fs), {});
+  for (const change of [{ uid: 1 }, { mode: 0o775 }, { mode: 0o757 }, { isDirectory: () => link.isDirectory() }]) {
+    parent = { ...safe, ...change };
+    assert.throws(() => privateDirectory(dir, 0, false, fs), /root-controlled/);
+    assert.throws(() => readLaunch(file, 0, fs), /root-controlled/);
+  }
+  parent = safe;
+  for (const change of [{ uid: 1 }, { mode: 0o640 }, { isFile: () => false }]) {
+    leaf = { uid: 0, mode: 0o600, isFile: () => true, ...change };
+    assert.throws(() => readLaunch(file, 0, fs), /private Sprite launch file/);
+  }
+});
+
+test("provider output before boot returns follows started in both the live stream and replay", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "sprite-early-"));
   let store = new RunnerStore(dir);
   t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
-  const attempts: { identity: unknown; remaining: number; deadline: number }[] = [];
+  const events = providerEvents(store);
+  const output = { k: "o" as const, d: "YWJj" };
+  await bootProvider(store, ["provider"], undefined, async () => {
+    events.emit(output);
+    await nextTurn();
+    return start;
+  });
+  const live: number[] = [];
+  events.bind(record => live.push(record.n));
+  events.emit(lost);
+  assert.deepEqual(live, [2, 3]);
+  store.close();
+  store = new RunnerStore(dir);
+  assert.deepEqual([...store.after(0)].map(({ n, t, ...event }) => event), [start, output, lost]);
+});
+
+test("lockdown gates the first launch, a restart with history and every retry under one start deadline", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "sprite-boot-"));
+  let store = new RunnerStore(dir);
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const attempts: { remaining: number; deadline: number }[] = [];
   const starts: number[] = [];
   let deny = true;
-  const boot = () => bootProvider(store, ["provider"], user, async (identity, deadline) => {
-    attempts.push({ identity, remaining: deadline - performance.now(), deadline });
-    if (deny) throw new Error("private diagnostics");
+  const boot = () => bootProvider(store, ["provider"], {
+    async lockdown(deadline) {
+      attempts.push({ remaining: deadline - performance.now(), deadline });
+      if (deny) throw new Error("private diagnostics");
+    },
   }, async (_argv, deadline) => {
     starts.push(deadline);
     return start;
@@ -192,7 +251,6 @@ test("lockdown gates the first launch, a restart with history and every retry un
   assert.equal(attempts.length, 4);
   assert.deepEqual(starts, [attempts[3].deadline]);
   for (const attempt of attempts) {
-    assert.deepEqual(attempt.identity, { uid: 123, gid: 456 });
     assert.ok(attempt.remaining > 0 && attempt.remaining <= 10000);
   }
   assert.deepEqual([...store.after(3)].map(record => record.k), ["started"]);
@@ -318,7 +376,7 @@ test("a buffered cancellation wins before hook dispatch even at the output backp
   });
   t.after(() => { release(); client.close(); });
   stream.push(Buffer.from(
-    encodeLine({ hello: { lastApplied: 0, pending: [] } }) +
+    encodeLine({ hello: { v: 2, lastApplied: 0, pending: [] } }) +
     encodeLine({ ...start, n: 1, t: 1 }) +
     encodeLine({ k: "h", id: "cancel", path: "/hook/permission-check/1", body: "{}" }) +
     Array.from({ length: 64 }, (_, i) => encodeLine({ k: "o", n: i + 2, t: 2, d: "AAAA".repeat(MAX_LINE_BYTES / 256) })).join(""),
@@ -355,7 +413,7 @@ test("three rejections of one hello or input stop the client, and a new input ha
             const frame = JSON.parse(chunk.toString());
             if (frame.hello) hello.push(frame.hello);
             if (!rejected && !rejectHello && frame.hello) {
-              stream.push(encodeLine({ hello: { lastApplied: firstAccepted ? 1 : 0, pending: [] } }));
+              stream.push(encodeLine({ hello: { v: 2, lastApplied: firstAccepted ? 1 : 0, pending: [] } }));
             } else if (!rejected && frame.n === 1 && attempts.length === 2) {
               firstAccepted = true;
               stream.push(encodeLine({ ack: 1 }));
@@ -381,12 +439,44 @@ test("three rejections of one hello or input stop the client, and a new input ha
     client.write("two");
     await failed;
     assert.match(hello[0].instance, /^[0-9a-f-]{36}$/);
-    assert.deepEqual(hello[0], { v: 1, epoch: 4, instance: hello[0].instance, outFrom: 0, inNext: 1 });
+    assert.deepEqual(hello[0], { v: 2, epoch: 4, instance: hello[0].instance, outFrom: 0, inNext: 1 });
     for (const frame of hello) assert.equal(frame.instance, hello[0].instance);
     assert.deepEqual(attempts, rejectHello ? [0, 0, 0] : [1, 1, 2, 2, 2]);
     assert.deepEqual(events, [...attempts.map(() => ({ state: "error", ...error })), { state: "failed", ...error }]);
     assert.throws(() => client.write("closed"), /closed/);
   }
+});
+
+test("missing and incompatible welcome versions reject the link before any queued input or hooks", { timeout: 10000 }, async t => {
+  const events: string[] = [];
+  const versions = [undefined, 1, 3];
+  let done!: () => void;
+  const failed = new Promise<void>(resolve => { done = resolve; });
+  const client = new SpriteLinkClient({
+    epoch: 1, outFrom: 0,
+    open() {
+      return new Duplex({
+        read() {},
+        write(chunk, _encoding, callback) {
+          assert.equal(JSON.parse(chunk.toString()).hello.v, 2);
+          this.push(JSON.stringify({ hello: { v: versions.shift(), lastApplied: 0, pending: [] } }) + "\n");
+          callback();
+        },
+      });
+    },
+    onRecord() { assert.fail("unexpected output"); },
+    async onHook() { throw new Error("unexpected hook"); },
+    onState(event) {
+      assert.notEqual(event.state, "up");
+      if (event.state === "error" || event.state === "failed") events.push(event.code);
+      if (event.state === "failed") done();
+    },
+  });
+  t.after(() => client.close());
+  client.write("queued");
+  await failed;
+  assert.deepEqual(events, Array(4).fill("version"));
+  assert.deepEqual(versions, []);
 });
 
 test("the client pings a quiet link and reconnects after inbound silence", { timeout: 10000 }, async t => {
@@ -401,7 +491,7 @@ test("the client pings a quiet link and reconnects after inbound silence", { tim
         read() {},
         write(chunk, _encoding, callback) {
           const frame = JSON.parse(chunk.toString());
-          if (frame.hello) stream.push(encodeLine({ hello: { lastApplied: 0, pending: [] } }));
+          if (frame.hello) stream.push(encodeLine({ hello: { v: 2, lastApplied: 0, pending: [] } }));
           else if (frame.p) pings.push(frame.p);
           callback();
         },

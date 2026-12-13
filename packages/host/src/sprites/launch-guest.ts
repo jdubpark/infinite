@@ -51,6 +51,7 @@ export async function writeLaunch(api: SpritesApi, op: PendingLaunch): Promise<v
     const result = await retrySprite(() => api.exec(op.name, input));
     if (result.exitStatus !== 0) throw new SpriteSetupError("Could not write Sprite launch files");
   }
+  await run({ user: "root", argv: ["install", "-d", "-m", "0755", "-o", "root", "-g", "root", "/var/lib/infinite-runner"] });
   await run({ user: "root", argv: ["install", "-d", "-m", "0700", dir] });
   await run({ user: "agent", cwd: SPRITE_WORK, argv: ["install", "-d", "-m", "0700", op.spec.scratch] });
   await run({

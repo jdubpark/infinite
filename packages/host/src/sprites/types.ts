@@ -128,7 +128,7 @@ export interface SpritesApi {
   createSprite(input: SpriteCreateInput): Promise<SpriteSummary>;
   forkSprite(source: string, checkpointId: string, input: SpriteForkInput): Promise<SpriteSummary>;
   checkpoint(name: string, id: string, comment?: string): Promise<void>;
-  stopSprite(name: string): Promise<void>;
+  stopSprite(name: string, options?: { cold: true }): Promise<void>;
   deleteSprite(name: string): Promise<void>;
   setConnectorToken(connectorId: string, accessToken: string): Promise<void>;
   usage(input: { start: string; end?: string; groupBySprite?: boolean }): Promise<SpriteUsageReport>;

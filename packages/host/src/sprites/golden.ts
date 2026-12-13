@@ -10,7 +10,7 @@ import type { SpriteHost } from "./service.js";
 import { assertSpriteOwner, SpriteOwnershipError } from "./sweep.js";
 import type { SpriteHoldCause } from "./types.js";
 
-const recipeVersion = 2;
+const recipeVersion = 3;
 const image = goldenToolchainSchema.extend({
   commit: commitId,
   lockHash: z.string().regex(/^[0-9a-f]{64}$/),
@@ -35,18 +35,22 @@ export class GoldenSprites {
 
   async ensure(
     input: GoldenInput | Pick<GoldenInput, "commit" | "lockHash">, openBundle: () => Readable, signal?: AbortSignal,
+    beforeLockdown?: (name: string) => Promise<void>,
   ): Promise<GoldenResult> {
     signal?.throwIfAborted();
     const spec = image.parse({ ...this.toolchain, ...input });
     const key = goldenKey(spec);
     const pending = this.building.get(key);
     if (pending) return pending;
-    const work = this.prepare(spec, key, openBundle, signal).finally(() => this.building.delete(key));
+    const work = this.prepare(spec, key, openBundle, signal, beforeLockdown).finally(() => this.building.delete(key));
     this.building.set(key, work);
     return work;
   }
 
-  private async prepare(spec: GoldenBuild, key: string, openBundle: () => Readable, signal?: AbortSignal): Promise<GoldenResult> {
+  private async prepare(
+    spec: GoldenBuild, key: string, openBundle: () => Readable, signal?: AbortSignal,
+    beforeLockdown?: (name: string) => Promise<void>,
+  ): Promise<GoldenResult> {
     const { ledger, gate, api, ownerLabel, launches } = this.host;
     const checkpoint = "golden-" + key.slice(0, 16);
     const { commit } = spec;
@@ -63,7 +67,7 @@ export class GoldenSprites {
           assertSpriteOwner(source, ownerLabel);
           if (await retrySprite(() => present(name))) {
             if (source.autoIdle) await retrySprite(() => api.updateSprite(name, { config: { auto_idle: false } }));
-            if (source.status === "running") await retrySprite(() => api.stopSprite(name), true);
+            if (!["stopped", "cold"].includes(source.status)) await retrySprite(() => api.stopSprite(name, { cold: true }), true);
             if (ledger.get(name)?.golden?.superseded) ledger.activateGolden(name, golden);
             return { status: "ready", name, key, checkpoint, commit, user: golden.user };
           }
@@ -94,7 +98,7 @@ export class GoldenSprites {
       });
       assertSpriteOwner(source, ownerLabel);
       step = "build";
-      const user = await buildGolden(api, name, spec, openBundle, signal);
+      const user = await buildGolden(api, name, spec, openBundle, signal, this.host.smoke ? beforeLockdown : undefined);
       signal?.throwIfAborted();
       step = "idle config";
       await retrySprite(() => api.updateSprite(name, { config: { auto_idle: false } }));
@@ -107,7 +111,7 @@ export class GoldenSprites {
         }
       }, true);
       step = "stop";
-      await retrySprite(() => api.stopSprite(name), true);
+      await retrySprite(() => api.stopSprite(name, { cold: true }), true);
       step = "activation";
       ledger.activateGolden(name, { commit, checkpoint, user: { ...user } });
       return { status: "ready", name, key, checkpoint, commit, user };

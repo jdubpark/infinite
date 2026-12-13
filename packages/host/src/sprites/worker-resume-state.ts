@@ -21,6 +21,7 @@ const record = z.strictObject({
   retryAt: z.int().nonnegative().optional(),
   phase: z.enum(["reserved", "starting", "attached", "stable"]).optional(),
   attemptId: z.uuid().optional(),
+  startedAt: z.int().nonnegative().optional(),
   failure: failure.optional(),
   worker: worker.optional(),
   profile: agentProfileSchema,
@@ -99,7 +100,7 @@ export class SpriteWorkerStarts {
       throw new Error("The Sprite worker start changed");
     this.save({
       version: 1, epoch: sprite.epoch, profile, hooks: attention.hooks,
-      ...(sprite.resume ? { phase: "starting" as const, attemptId: randomUUID() } : {}),
+      ...(sprite.resume ? { phase: "starting" as const, attemptId: randomUUID(), startedAt: Date.now() } : {}),
       worker: { pid, boot: bootId(), born: row.born },
     });
   }

@@ -56,7 +56,7 @@ import { buildLaunch, headlessResumeProfile, localWorkerEnvironment } from "./la
 import { channelToken } from "./permission-headless.js";
 import { claudeTurnSignals, HeadlessChannelWorker } from "./permission-headless-worker.js";
 import { SpritePty, type SpriteExit } from "./sprites/member-pty.js";
-import { SpriteInputs, type StoredReceipt } from "./sprites/worker-input.js";
+import { spriteKeyEcho, SpriteInputs, type StoredReceipt } from "./sprites/worker-input.js";
 import { attachSprite, restoreSprite } from "./sprites/worker-recording.js";
 import { spriteArgv } from "./sprites/member-spec.js";
 import { TerminalSnapshots } from "./terminal-snapshot.js";
@@ -613,15 +613,21 @@ function requestDigest(request: DeliveryRequest | AnswerRequest | TeamAnswerRequ
 
 function inputWriter(pty: NonNullable<typeof child>, receipt: StoredReceipt, message?: string) {
   if (!(pty instanceof SpritePty)) return { delivery: undefined, write: (data: string) => pty.write(data), stop: () => pty.kill("SIGTERM") };
-  const delivery = inputs.begin(receipt, append, message);
+  const delivery = inputs.begin(receipt, append, message, pty.screenCursor);
   return {
     delivery,
-    write: (data: string, final = true) => pty.write(data, delivery.frame(final)),
+    write: (data: string, final = true) => { if (data) pty.write(data, delivery.frame(final)); },
     stop: () => pty.kill("SIGTERM", delivery.frame(true)),
   };
 }
 
-async function deliver(request: DeliveryRequest): Promise<Receipt> {
+type InputReply = Receipt | (() => Promise<Receipt>);
+async function serializeInput(enqueue: () => InputReply | Promise<InputReply>) {
+  const reply = await serialize(enqueue);
+  return typeof reply === "function" ? reply() : reply;
+}
+
+function deliver(request: DeliveryRequest, generation?: number): InputReply {
   const digest = requestDigest(request);
   const previous = receipts.get(request.requestId);
   if (previous) {
@@ -635,22 +641,12 @@ async function deliver(request: DeliveryRequest): Promise<Receipt> {
   if (nativeRestartHold && request.op !== "stop") throw new Refusal("unsupported");
   if (state.status !== "running" || !child)
     throw new Error("Session is not running");
-  if (
-    request.op === "input" &&
-    request.force !== true &&
-    attention.state === "needs-you" &&
-    attention.prompt &&
-    blockShown(attention.prompt)
-  )
+  if (child instanceof SpritePty && request.op !== "stop" && (generation === undefined || child.inputGeneration !== generation))
+    throw new Refusal("unsupported", "The Sprite terminal has not caught up. Check the screen before sending input.");
+  if (request.op === "input" && !request.force && attention.state === "needs-you" && attention.prompt && blockShown(attention.prompt))
     throw new Refusal("prompt-open");
-  if (
-    request.op === "input" &&
-    request.text.includes("\n") &&
-    !terminal.modes.bracketedPasteMode
-  )
-    throw new Error(
-      "This terminal has not enabled multiline paste. Send one line or use native attach.",
-    );
+  if (request.op === "input" && request.text.includes("\n") && !terminal.modes.bracketedPasteMode)
+    throw new Error("This terminal has not enabled multiline paste. Send one line or use native attach.");
   flush();
   const pty = child;
   const intent = append("input-intent", { ...request, ...(pty instanceof SpritePty ? { spriteDigest: digest } : {}) });
@@ -674,8 +670,7 @@ async function deliver(request: DeliveryRequest): Promise<Receipt> {
     transcriptWatch.stopRequested();
     stop();
   }
-  if (delivery) await delivery.finish();
-  else {
+  if (!delivery) {
     const result = append("input-result", { requestId: request.requestId, state: "delivered", message });
     receipt.state = "delivered";
     receipt.seq = result.seq;
@@ -683,7 +678,14 @@ async function deliver(request: DeliveryRequest): Promise<Receipt> {
   refreshControl(request);
   if (retireWaiting) permissionChannel!.retire("stopped");
   if (endFencedNative) endSession?.();
-  return publicReceipt(receipt);
+  if (!delivery) return publicReceipt(receipt);
+  return async () => {
+    const online = () => pty instanceof SpritePty && pty.online;
+    const wait = online() && (request.op === "stop" || request.op === "input");
+    await delivery.finish(undefined, wait);
+    const queued = (!wait || !online()) && receipt.state === "uncertain";
+    return queued ? { ...publicReceipt(receipt), accepted: true as const } : publicReceipt(receipt);
+  };
 }
 
 type RefusalCode =
@@ -706,9 +708,7 @@ const arrow = (key: "up" | "down") =>
   (terminal.modes.applicationCursorKeysMode ? "\x1bO" : "\x1b[") +
   (key === "up" ? "A" : "B");
 
-async function answer(
-  request: AnswerRequest | TeamAnswerRequest,
-): Promise<Receipt & { result?: AnswerResult }> {
+async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<InputReply> {
   const teamRequest = request.op === "team-answer" ? request : undefined;
   const answerText = request.op === "answer" ? request.text : teamRequest?.choice === "reject" ? teamRequest.text : undefined;
   const digest = requestDigest(request);
@@ -743,6 +743,7 @@ async function answer(
   const pty = child;
   if (state.status !== "running" || !pty)
     throw new Error("Session is not running");
+  const generation = pty instanceof SpritePty ? pty.answerGeneration : undefined;
   const prompt = attention.prompt;
   if (
     attention.state !== "needs-you" ||
@@ -829,7 +830,7 @@ async function answer(
     const now = screenPrompt();
     return now && hashOf(now.fingerprint) === prompt.hash ? now : null;
   };
-  const beforeWrite = (reviewedScreen = true) => {
+  const beforeWrite = (reviewedScreen = true, beforeEcho?: string) => {
     if (teamRequest && invalidatedTeamPermissionDecisions.has(teamRequest.decisionId)) throw new Refusal("control-lost");
     if (teamRequest && Date.parse(teamRequest.expiresAt) <= Date.now()) throw new Refusal("prompt-changed");
     if (teamRequest) checkControl(teamRequest);
@@ -839,6 +840,11 @@ async function answer(
         session.team.memberId !== teamRequest.assignment.memberId || session.team.revision !== teamRequest.assignment.revision ||
         session.team.role !== teamRequest.assignment.role || session.team.taskId !== teamRequest.assignment.taskId))
       throw new Refusal("unsupported");
+    if (pty instanceof SpritePty) {
+      if (generation === undefined || generation !== pty.answerGeneration) throw new Refusal("prompt-changed");
+      const echoed = beforeEcho && spriteKeyEcho(beforeEcho, screen(), keys[0]);
+      if (reviewedScreen ? !unchanged() && !echoed : screenPrompt()) throw new Refusal("prompt-changed");
+    }
     if (teamRequest && reviewedScreen && !showsReviewed(screenPrompt())) throw new Refusal("prompt-changed");
     if (teamRequest && !reviewedScreen && screenPrompt()) throw new Refusal("prompt-changed");
   };
@@ -847,9 +853,10 @@ async function answer(
     let result: AnswerResult = "still-open";
     if (yesNo) {
       beforeWrite();
+      const beforeEcho = delivery ? screen() : undefined;
       write(keys[0], false);
       await sleep(40);
-      beforeWrite();
+      beforeWrite(true, beforeEcho);
       write("\r", true);
     } else {
       for (const key of keys.slice(0, -1)) {
@@ -894,33 +901,28 @@ async function answer(
         write("\r", true);
       }
     }
-    if (delivery) {
-      await delivery.finish(result);
-      if (receipt.state !== "delivered") {
-        refreshControl(request);
-        return publicReceipt(receipt);
+    const complete = () => {
+      if (receipt.state === "delivered" || !delivery) {
+        if (delivery && result === "closed") closePrompt();
+        record({
+          kind: "answer", promptId: prompt.id, requestId: request.requestId,
+          option: { index: chosen.index, label: chosen.label }, text: answerText !== undefined, result,
+        }, "host");
       }
-      if (result === "closed") closePrompt();
-    }
-    record(
-      {
-        kind: "answer",
-        promptId: prompt.id,
-        requestId: request.requestId,
-        option: { index: chosen.index, label: chosen.label },
-        text: answerText !== undefined,
-        result,
-      },
-      "host",
-    );
-    if (!delivery) {
-      const done = append("input-result", { requestId: request.requestId, state: "delivered", result });
-      receipt.state = "delivered";
-      receipt.seq = done.seq;
-      receipt.result = result;
-    }
-    refreshControl(request);
-    return publicReceipt(receipt);
+      if (!delivery) {
+        const done = append("input-result", { requestId: request.requestId, state: "delivered", result });
+        receipt.state = "delivered";
+        receipt.seq = done.seq;
+        receipt.result = result;
+      }
+      refreshControl(request);
+      return publicReceipt(receipt);
+    };
+    if (!delivery) return complete();
+    return async () => {
+      await delivery.finish(result, pty instanceof SpritePty && pty.online);
+      return complete();
+    };
   } catch (error) {
     if (teamRequest) return publicReceipt(receipt);
     throw error;
@@ -1279,15 +1281,18 @@ const server = createServer((socket) => {
         });
       } else if (request.op === "answer") {
         if (!validAnswer(request)) throw new Error("Invalid answer request");
-        result = await serialize(() => {
+        const generation = child instanceof SpritePty ? child.answerGeneration : undefined;
+        result = await serializeInput(() => {
           if (state.status === "recording-error") throw new Error("Recording failed");
+          if (child instanceof SpritePty && (generation === undefined || child.answerGeneration !== generation))
+            throw new Refusal("prompt-changed");
           if (!permissionChannel?.owns(request.promptId, request.requestId)) return answer(request);
           if (!request.missionManaged) checkControl(request);
           return permissionChannel.answer(request);
         });
       } else if (request.op === "team-answer") {
         if (!validTeamAnswer(request)) throw new Error("Invalid delegated answer request");
-        result = await serialize(() => answer(request));
+        result = await serializeInput(() => answer(request));
       } else if (request.op === "team-permission-expand") {
         if (!validTeamPermissionExpansion(request)) throw new Error("Invalid collapsed permission expansion request");
         result = await serialize(() => expandTeamPermission(request));
@@ -1313,20 +1318,13 @@ const server = createServer((socket) => {
             /[\x00-\x08\x0b-\x1f\x7f]/.test(request.text))
         )
           throw new Error("Input contains terminal control characters");
-        if (
-          request.op === "input" &&
-          request.force !== undefined &&
-          typeof request.force !== "boolean"
-        )
+        if (request.op === "input" && request.force !== undefined && typeof request.force !== "boolean")
           throw new Error("Invalid input request");
-        if (
-          request.op === "key" &&
-          !["interrupt", "enter", "escape", "up", "down", "tab"].includes(
-            request.key,
-          )
-        )
+        if (request.op === "key" && !["interrupt", "enter", "escape", "up", "down", "tab"].includes(request.key))
           throw new Error("Invalid key");
-        result = await serialize(() => deliver(request));
+        const generation = child instanceof SpritePty && request.op !== "stop"
+          ? await child.prepareInput(() => screenPrompt()?.fingerprint) : undefined;
+        result = await serializeInput(() => deliver(request, generation));
       }
       socket.end(JSON.stringify({ result }) + "\n");
     } catch (error) {

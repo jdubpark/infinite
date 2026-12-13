@@ -8,7 +8,7 @@ import { SpriteWorkerStarts, workerGone, type StartRecord } from "../packages/ho
 import { SpriteWorkerRetry } from "../packages/host/src/sprites/worker-retry.js";
 
 const seed = 594;
-const mutations = ["budget", "ownership", "scope", "integrity", "admission", "backoff", "stable", "reset", "notice"] as const;
+const mutations = ["budget", "ownership", "scope", "integrity", "admission", "backoff", "stable", "reset", "notice", "hourly"] as const;
 const plan = { profile: { command: "claude", args: ["--print"] }, hooks: { claude: true, codex: false } };
 
 async function simulate(mutation?: typeof mutations[number]) {
@@ -18,6 +18,7 @@ async function simulate(mutation?: typeof mutations[number]) {
   const retries = (id = "session") => new SpriteWorkerRetry(dir, key, id);
   let state = seed, attempts = 0, epoch = 1, infrastructure = 0, reported = false;
   const resets: string[] = [];
+  const starts: number[] = [];
   const next = () => state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
   function verifyFile(file: string, read: (id?: string) => unknown) {
     assert.throws(() => read(mutation === "scope" ? "session" : "other"), "scope");
@@ -38,6 +39,7 @@ async function simulate(mutation?: typeof mutations[number]) {
     assert.equal(Boolean(budget.exhaustion), attempts === 3, "budget");
     assert.equal(Boolean(budget.exhaustion?.reported), reported, "notice");
     assert.deepEqual(budget.resets, resets, "reset");
+    assert.deepEqual(budget.starts, starts, "hourly");
     verifyFile(join(dir, "sprite-worker.sealed"), id => open(id).read());
     verifyFile(join(dir, "sprite-retry.sealed"), id => retries(id).read());
   }
@@ -58,11 +60,14 @@ async function simulate(mutation?: typeof mutations[number]) {
         const sprite = { name: "member", dir: "runner", apiUrl: "unused", apiVersion: "v1",
           epoch, token: randomBytes(24).toString("hex"), resume: true as const };
         await open().starting(process.pid, { sprite, profile: plan.profile, attention: { hooks: plan.hooks, idleAfterMs: 20000, limitConfirmMs: 30000 } });
-        retries().started(retries().read());
-        infrastructure = 0;
+        const apiDiedAfterClaim = cycle % 2 === 1 && retry === 0;
+        if (!apiDiedAfterClaim) {
+          retries().started(retries().read());
+          infrastructure = 0;
+        }
         check("starting");
         const saved = open().read();
-        assert.ok(saved?.worker && saved.attemptId);
+        assert.ok(saved?.worker && saved.attemptId && saved.startedAt !== undefined);
         assert.equal(await workerGone(saved, undefined), false);
         assert.equal(await workerGone({ ...saved, worker: { ...saved.worker, born: "previous process" } }, process.pid), true);
         if (saved.worker.boot !== "unsupported")
@@ -80,7 +85,12 @@ async function simulate(mutation?: typeof mutations[number]) {
         const phase = stable ? "stable" : attached ? "attached" : "starting";
         check(phase);
         attempts = stable ? 0 : attempts + 1;
-        if (mutation !== "budget") retries().workerGone(retries().read(), open().read());
+        infrastructure = 0;
+        starts.push(saved.startedAt);
+        const prior = open().read();
+        assert.ok(prior);
+        if (mutation === "hourly") prior.startedAt = 0;
+        if (mutation !== "budget") retries().workerGone(retries().read(), prior);
         check(phase);
         retries().workerGone(retries().read(), open().read());
         check(phase);
@@ -91,6 +101,7 @@ async function simulate(mutation?: typeof mutations[number]) {
           const requestId = randomUUID();
           if (mutation !== "reset") retries().reset(retries().read(), requestId);
           resets.push(requestId);
+          starts.length = 0;
           attempts = 0;
           reported = false;
           assert.deepEqual(retries().read().resets, resets, "reset");

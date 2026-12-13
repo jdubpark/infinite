@@ -326,3 +326,29 @@ test("a stale hook reply renumbers pending input and the next welcome confirms i
   await applied;
   assert.deepEqual(numbers, [2, 1]);
 });
+
+test("a live prompt change must finish rendering before the worker can admit new input", { timeout: 5000 }, async t => {
+  const socket = peer();
+  let finish!: () => void, rendering!: () => void;
+  const flush = new Promise<void>(resolve => { finish = resolve; });
+  const startedRender = new Promise<void>(resolve => { rendering = resolve; });
+  let prompt = "A";
+  const pty = new SpritePty(bootstrap, hooks, {
+    ...events,
+    async flush() { rendering(); await flush; prompt = "B"; },
+  }, () => socket.stream);
+  t.after(() => { finish(); pty.close(); });
+  pty.onData(() => {});
+  await socket.read();
+  socket.send({ hello: { ...welcome.hello, lastOut: 0 } }, { k: "o", t: 1, n: 1, d: Buffer.from("B").toString("base64") });
+  await startedRender;
+  assert.equal(pty.answerGeneration, undefined);
+  assert.equal(pty.inputGeneration, undefined);
+  const queued = pty.prepareInput(() => prompt);
+  finish();
+  assert.equal(await queued, undefined);
+  assert.equal(pty.screenCursor, 1);
+  assert.equal(typeof pty.answerGeneration, "number");
+  assert.equal(typeof pty.inputGeneration, "number");
+  assert.equal(await pty.prepareInput(() => prompt), pty.inputGeneration);
+});

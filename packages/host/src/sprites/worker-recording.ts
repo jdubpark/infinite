@@ -175,8 +175,7 @@ export function attachSprite(config: Bootstrap, host: RecordingHost) {
       try {
         if (host.state().status === "recording-error") throw new Error("Recording failed");
         host.flush();
-        host.terminal.write("", host.checkScreen);
-        resolve();
+        host.terminal.write("", () => { host.checkScreen(); resolve(); });
       } catch (error) { host.recordingFailure(); pty.close(); reject(error); }
     })),
     checkpoint: seq => terminalBarrier.dispatch(() => {
@@ -195,6 +194,7 @@ export function attachSprite(config: Bootstrap, host: RecordingHost) {
     missing: watch?.failed ?? stop,
     connected: up => {
       if (!up) {
+        host.inputs.offline();
         watch?.connected(false);
         disconnected = Date.now();
         host.offline(disconnected);

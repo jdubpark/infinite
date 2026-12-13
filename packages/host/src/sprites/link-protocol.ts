@@ -50,7 +50,7 @@ export const helloSchema = z.strictObject({
   hello: z.strictObject({ v: z.literal(LINK_VERSION), epoch: sequence, instance: z.uuid(), outFrom: cursor, inNext: sequence }),
 });
 export const welcomeSchema = z.strictObject({
-  hello: z.strictObject({ v: z.literal(LINK_VERSION), lastApplied: cursor, pending: z.array(hookRequestSchema) }),
+  hello: z.strictObject({ v: z.literal(LINK_VERSION), lastApplied: cursor, lastOut: cursor.optional(), pending: z.array(hookRequestSchema) }),
 });
 export const ackSchema = z.strictObject({ ack: cursor });
 export const pingSchema = z.strictObject({ p: cursor });

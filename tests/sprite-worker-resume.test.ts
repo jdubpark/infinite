@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { WebSocket } from "ws";
+import { terminalConnection } from "../packages/host/src/client-transport.js";
+import { hashToken } from "../packages/host/src/config.js";
+import { connectTerminals } from "../packages/host/src/terminal-stream.js";
 import { workerCall } from "../packages/host/src/ipc.js";
 import { runnerDirectory } from "../packages/host/src/sprites/launch-guest.js";
 import { SPRITE_WORK } from "../packages/host/src/sprites/launch-spec.js";
@@ -32,7 +36,9 @@ function runner(directory: string) {
   const pending = new Map<string, HookRequest>();
   const replies: HookResponseFrame[] = [];
   const signals: string[] = [], inputs: string[] = [];
-  const drop = { ack: false, input: false, enter: false };
+  const drop = { ack: false, input: false, enter: false, tail: false, lastOut: false, signal: false };
+  const latency = { ms: 0, pending: 0, peak: 0 };
+  let releaseTail: (() => void) | undefined;
   let active: WebSocket | undefined;
   let held = false;
 
@@ -43,8 +49,13 @@ function runner(directory: string) {
     assert.ok(store.acceptEpoch(hello.epoch, hello.instance));
     assert.ok(hello.outFrom <= store.lastOut);
     active = socket;
-    send(socket, { hello: { v: 2, lastApplied: store.lastApplied, pending: [...pending.values()] } });
-    for (const record of store.after(hello.outFrom)) send(socket, record);
+    send(socket, { hello: {
+      v: 2, lastApplied: store.lastApplied, pending: [...pending.values()], ...(drop.lastOut ? {} : { lastOut: store.lastOut }),
+    } });
+    for (const record of store.after(hello.outFrom)) {
+      if (drop.tail && record.n === store.lastOut) releaseTail = () => send(socket, record);
+      else send(socket, record);
+    }
   }
   function publish(event: OutEvent) {
     const record = store.append(event);
@@ -59,7 +70,7 @@ function runner(directory: string) {
   };
 
   return {
-    started, connections, hellos, pending, replies, signals, publish, inputs, drop,
+    started, connections, hellos, pending, replies, signals, publish, inputs, drop, latency,
     applied: () => store.lastApplied,
     attach(socket: WebSocket) {
       connections.add(socket);
@@ -87,18 +98,30 @@ function runner(directory: string) {
               const frame = hostFrameSchema.parse(value);
               assert.equal(socket, active);
               assert.notEqual(frame.k, "relaunch");
-              if (frame.k === "s" && signals.push(frame.signal) === 1) continue;
+              if (frame.k === "s") {
+                signals.push(frame.signal);
+                if (drop.signal) continue;
+              }
               if (frame.k === "i") {
                 inputs.push(Buffer.from(frame.d, "base64").toString("utf8"));
                 if (drop.input || drop.enter && inputs.at(-1) === "\r") continue;
               }
               void store.accept([frame], actions, record => send(socket, record)).then(ack => {
-                if (!drop.ack) send(socket, { ack });
+                if (drop.ack) return;
+                if (!latency.ms) return send(socket, { ack });
+                latency.peak = Math.max(latency.peak, ++latency.pending);
+                setTimeout(() => { latency.pending--; send(socket, { ack }); }, latency.ms);
               });
             }
           }
         }
       });
+    },
+    releaseTail() {
+      assert.ok(releaseTail);
+      releaseTail();
+      releaseTail = undefined;
+      drop.tail = false;
     },
     hold() { held = true; },
     release() {
@@ -117,13 +140,68 @@ function terminalOutput(events: Event[]) {
   return events.filter(event => event.type === "output").map(event => event.data.text).join("");
 }
 
-test("a killed Sprite worker resumes one recording across concurrent detection and an API restart", { timeout: 105_000 }, async t => {
+async function startMember(f: Awaited<ReturnType<typeof fixture>>, peer: ReturnType<typeof runner>, sessionId: string) {
+  const stateDir = join(f.dir, "state");
+  const project = join(f.dir, "project"), workspaceDir = join(f.dir, "teams-workspaces");
+  const team = { runId: randomUUID(), memberId: randomUUID(), revision: 1, role: "implementer", taskId: "work" } as const satisfies TeamAssignment;
+  const owner = { kind: "team-member", runId: team.runId, memberId: team.memberId } as const;
+  const workspace = join(workspaceDir, team.runId, "integration"), cwd = join(workspace, "..", "members", team.memberId);
+  for (const dir of [project, workspace, cwd]) mkdirSync(dir, { mode: 0o700, recursive: true });
+  const config: Config = {
+    stateDir, runDir: join(f.dir, "run"), keyFile: join(f.dir, "key"), agents: { claude: { command: "claude", args: [] } },
+    port: 0, origin: f.apiUrl, tokens: [], environment: "cloud", enableDemo: false, maxSessions: 1,
+    projects: [{ id: "fixture", name: "Fixture", path: project }], teams: { workspaceDir }, sprites: { ...f.config, apiUrl: f.apiUrl },
+  };
+  const { manager, sprites } = recoveryManager(config, f.key, token);
+  const { name } = sprites.ledger.begin(owner);
+  await f.api.createSprite({ name, labels: [sprites.ownerLabel] });
+  sprites.ledger.markLive(name);
+  sprites.operations.store.save({ phase: "started", owner, name, record: peer.started });
+  const sprite = { name, cwd: SPRITE_WORK, scratch: SPRITE_SCRATCH, dir: runnerDirectory(team.memberId) };
+  const at = new Date().toISOString();
+  const member: TeamMember = {
+    ...team, provider: "claude", sessionId, title: "Implement", prompt: "Implement the fixture change", cwd, baseCommit: base,
+    sprite: { name, cwd: SPRITE_WORK, scratch: SPRITE_SCRATCH }, status: "running", cursor: 0, startedAt: at, stopRequestId: randomUUID(),
+  };
+  const run: TeamRun = {
+    id: team.runId, projectId: "fixture", provider: "claude", title: "Resume a Sprite member", objective: "Finish the fixture change",
+    status: "implementing", revision: 1, parallelism: 1, parallelismCeiling: 1, createdAt: at, updatedAt: at, branch: "main",
+    workspace, baseCommit: base, members: [member], tasks: [{ id: "work", title: "Work", instructions: member.prompt,
+      paths: ["fixture.txt"], dependsOn: [], memberId: team.memberId, revision: 1, status: "running" }],
+    checks: [], decisions: [], events: [], steering: [], round: 0,
+  };
+  const stored: Stored = { run, prepared: true, fingerprint: "fixture", receipts: {} };
+  writeSealed(join(config.stateDir, "teams", run.id + ".sealed"), f.key, "team:" + run.id, stored);
+  const plan = spritePlan(config, run, member, team, manager.projectContexts.snapshot(run.projectId), {});
+  assert.ok(plan);
+  const original = await manager.withSpriteSlot(sessionId, () => manager.createTeamSession({
+    requestId: sessionId, provider: "claude", projectId: run.projectId, title: member.title, prompt: member.prompt,
+  }, team, cwd, undefined, workspaceDir, false, { sprite, spritePlan: plan }), owner);
+  await waitFor(async () => peer.hellos.length, count => count === 1, 20_000);
+  await waitFor(() => manager.state(sessionId), state => state.status === "running");
+
+  const events = (after = 0) => {
+    const page = manager.events(sessionId, after, 200);
+    assert.equal(page.more, false);
+    return page.events;
+  };
+  const output = (bytes: Buffer | string) => peer.publish({ k: "o", d: (typeof bytes === "string" ? Buffer.from(bytes) : bytes).toString("base64") });
+  const send = (request: WorkerRequest) => workerCall<Receipt & { result?: string }>(manager.socketTarget, sessionId, request);
+  return { manager, team, member, config, original, events, output, send };
+}
+
+type Member = Awaited<ReturnType<typeof startMember>> & {
+  peer: ReturnType<typeof runner>;
+  f: Awaited<ReturnType<typeof fixture>>;
+  sessionId: string;
+  saved(): WorkerState;
+  openApi(): ReturnType<typeof openRecoveryHost>;
+};
+
+async function withMember(t: TestContext, exercise: (member: Member) => Promise<void>) {
   const f = await fixture(t);
   const peer = runner(f.dir);
   f.state.workerExec = peer.attach;
-  let releaseToken!: () => void;
-  const tokenGate = new Promise<void>(resolve => { releaseToken = resolve; });
-  const tokenRequests = () => f.calls.filter(call => call.url === "/v1/tokens/attenuate").length;
   let api: Awaited<ReturnType<typeof openRecoveryHost>> | undefined;
   const sessionId = randomUUID();
   const stateDir = join(f.dir, "state");
@@ -131,51 +209,29 @@ test("a killed Sprite worker resumes one recording across concurrent detection a
   const statusFile = join(sessionDir, "status.sealed");
   const saved = () => unseal<WorkerState>(f.key, sessionId + ":status", readFileSync(statusFile, "utf8"));
   try {
-    const project = join(f.dir, "project"), workspaceDir = join(f.dir, "teams-workspaces");
-    const team = { runId: randomUUID(), memberId: randomUUID(), revision: 1, role: "implementer", taskId: "work" } as const satisfies TeamAssignment;
-    const owner = { kind: "team-member", runId: team.runId, memberId: team.memberId } as const;
-    const workspace = join(workspaceDir, team.runId, "integration"), cwd = join(workspace, "..", "members", team.memberId);
-    for (const dir of [project, workspace, cwd]) mkdirSync(dir, { mode: 0o700, recursive: true });
-    const config: Config = {
-      stateDir, runDir: join(f.dir, "run"), keyFile: join(f.dir, "key"), agents: { claude: { command: "claude", args: [] } },
-      port: 0, origin: f.apiUrl, tokens: [], environment: "cloud", enableDemo: false, maxSessions: 1,
-      projects: [{ id: "fixture", name: "Fixture", path: project }], teams: { workspaceDir }, sprites: { ...f.config, apiUrl: f.apiUrl },
-    };
-    const { manager, sprites } = recoveryManager(config, f.key, token);
-    const { name } = sprites.ledger.begin(owner);
-    await f.api.createSprite({ name, labels: [sprites.ownerLabel] });
-    sprites.ledger.markLive(name);
-    sprites.operations.store.save({ phase: "started", owner, name, record: peer.started });
-    const sprite = { name, cwd: SPRITE_WORK, scratch: SPRITE_SCRATCH, dir: runnerDirectory(team.memberId) };
-    const at = new Date().toISOString();
-    const member: TeamMember = {
-      ...team, provider: "claude", sessionId, title: "Implement", prompt: "Implement the fixture change", cwd, baseCommit: base,
-      sprite: { name, cwd: SPRITE_WORK, scratch: SPRITE_SCRATCH }, status: "running", cursor: 0, startedAt: at, stopRequestId: randomUUID(),
-    };
-    const run: TeamRun = {
-      id: team.runId, projectId: "fixture", provider: "claude", title: "Resume a Sprite member", objective: "Finish the fixture change",
-      status: "implementing", revision: 1, parallelism: 1, parallelismCeiling: 1, createdAt: at, updatedAt: at, branch: "main",
-      workspace, baseCommit: base, members: [member], tasks: [{ id: "work", title: "Work", instructions: member.prompt,
-        paths: ["fixture.txt"], dependsOn: [], memberId: team.memberId, revision: 1, status: "running" }],
-      checks: [], decisions: [], events: [], steering: [], round: 0,
-    };
-    const stored: Stored = { run, prepared: true, fingerprint: "fixture", receipts: {} };
-    writeSealed(join(config.stateDir, "teams", run.id + ".sealed"), f.key, "team:" + run.id, stored);
-    const plan = spritePlan(config, run, member, team, manager.projectContexts.snapshot(run.projectId), {});
-    assert.ok(plan);
-    const original = await manager.withSpriteSlot(sessionId, () => manager.createTeamSession({
-      requestId: sessionId, provider: "claude", projectId: run.projectId, title: member.title, prompt: member.prompt,
-    }, team, cwd, undefined, workspaceDir, false, { sprite, spritePlan: plan }), owner);
-    await waitFor(async () => peer.hellos.length, count => count === 1, 20_000);
-    await waitFor(() => manager.state(sessionId), state => state.status === "running");
+    const member = await startMember(f, peer, sessionId);
+    const openApi = async () => api = await openRecoveryHost(member.config, f.key, token, true);
+    await exercise({ ...member, saved, f, peer, sessionId, openApi });
+  } finally {
+    try { await api?.stop(); } finally {
+      try {
+        if (existsSync(statusFile)) {
+          const pid = saved().workerPid;
+          if (pid && processes().some(row => row.pid === pid && row.command.includes(WORKER_ENTRY))) try { process.kill(pid, "SIGKILL"); } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+          }
+        }
+      } finally { peer.close(); }
+    }
+  }
+}
 
-    const events = (after = 0) => {
-      const page = manager.events(sessionId, after, 200);
-      assert.equal(page.more, false);
-      return page.events;
-    };
-    const output = (bytes: Buffer | string) => peer.publish({ k: "o", d: (typeof bytes === "string" ? Buffer.from(bytes) : bytes).toString("base64") });
-    const send = (request: WorkerRequest) => workerCall<Receipt & { result?: string }>(manager.socketTarget, sessionId, request);
+test("a killed Sprite worker resumes one recording across concurrent detection and an API restart", { timeout: 105_000 }, t => withMember(t, async env => {
+  const { manager, team, member, original, events, output, send, peer, f, sessionId, saved, openApi } = env;
+  let releaseToken!: () => void;
+  const tokenGate = new Promise<void>(resolve => { releaseToken = resolve; });
+  const tokenRequests = () => f.calls.filter(call => call.url === "/v1/tokens/attenuate").length;
+  try {
     const question = "Press y to proceed or n to cancel [Y/n]";
     output(question);
     const asking = await waitFor(() => manager.state(sessionId), state => state.attention.prompt?.kind === "yes-no", 20_000);
@@ -194,14 +250,17 @@ test("a killed Sprite worker resumes one recording across concurrent detection a
     peer.drop.ack = true;
     const applied = { op: "raw", requestId: randomUUID(), text: "received before death" } as const;
     assert.equal((await send(applied)).state, "uncertain");
+    await waitFor(async () => peer.inputs.length, count => count === 3);
     const lastApplied = peer.applied();
     peer.drop.input = true;
     const dropped = { op: "raw", requestId: randomUUID(), text: "dropped before death" } as const;
     assert.equal((await send(dropped)).state, "uncertain");
+    await waitFor(async () => peer.inputs.length, count => count === 4);
     assert.equal(peer.applied(), lastApplied);
     const numbers = events().filter(event => event.type === "input-result" && event.data.spriteFrame !== undefined);
     assert.ok(numbers.some(event => event.data.requestId === applied.requestId && event.data.spriteFrame === lastApplied));
     assert.ok(numbers.some(event => event.data.requestId === dropped.requestId && event.data.spriteFrame === lastApplied + 1));
+    peer.drop.signal = true;
     const stop = () => manager.stopTeamSession(sessionId, member.stopRequestId, team);
     await stop();
     await waitFor(async () => peer.signals.length, count => count === 1);
@@ -220,7 +279,7 @@ test("a killed Sprite worker resumes one recording across concurrent detection a
 
     f.state.workerToken = randomUUID();
     f.state.beforeWorkerToken = () => tokenGate;
-    api = await openRecoveryHost(config, f.key, token, true);
+    const api = await openApi();
     await waitFor(async () => tokenRequests(), count => count === 2);
     await api.detect(sessionId);
     releaseToken();
@@ -233,12 +292,12 @@ test("a killed Sprite worker resumes one recording across concurrent detection a
     assert.ok(resumedPid && resumedPid !== first.workerPid);
 
     await api.stop();
-    const restarted = api = await openRecoveryHost(config, f.key, token, true);
+    const restarted = await openApi();
     const report = { requestId: randomUUID(), runId: team.runId, memberId: team.memberId, revision: team.revision,
       report: { kind: "result", summary: "The fixture change is complete." } };
     const hookId = randomUUID();
     peer.pending.set(hookId, { k: "h", id: hookId, path: "/hook/team-report", body: JSON.stringify(report) });
-    peer.drop.ack = peer.drop.input = false;
+    peer.drop.ack = peer.drop.input = peer.drop.signal = false;
     peer.release();
     const reply = await waitFor(async () => peer.replies[0], value => value !== undefined);
     assert.deepEqual(reply, { k: "hr", n: lastApplied + 1, id: hookId, status: 204, type: "", body: "" });
@@ -304,17 +363,156 @@ test("a killed Sprite worker resumes one recording across concurrent detection a
     assert.ok(gap.to >= gap.from);
     assert.match(String(gaps[0].data.text), /^Sprite link disconnected from /);
     await waitFor(async () => peer.connections.size, count => count === 0);
+  } finally { releaseToken(); }
+}));
+
+test("a replacement refuses a fresh answer to A while the runner withholds prompt B", { timeout: 75_000 }, t => withMember(t, async env => {
+  const { output, manager, sessionId, send, saved, peer, openApi } = env;
+  const first = "Prompt A. Press y to proceed or n to cancel [Y/n]";
+  const second = "Prompt B. Press y to proceed or n to cancel [Y/n]";
+  output(first);
+  const asking = await waitFor(() => manager.state(sessionId), state => state.attention.prompt?.kind === "yes-no", 20_000);
+  const answer = { op: "answer", requestId: randomUUID(), promptId: asking.attention.prompt!.id, option: 1 } as const;
+  const receipt = await send(answer);
+  assert.equal(receipt.state, "delivered");
+  assert.deepEqual(peer.inputs, ["n", "\r"]);
+  const before = saved();
+  assert.equal(before.attention.prompt?.id, answer.promptId);
+  assert.ok(before.workerPid);
+  process.kill(before.workerPid, "SIGKILL");
+  await waitFor(async () => peer.connections.size, count => count === 0);
+  const intermediate = output("\x1b[0m");
+  const last = output("\x1b[2J\x1b[H" + second);
+  peer.drop.tail = true;
+  const api = await openApi();
+  await waitFor(async () => saved().spriteOutSeq, cursor => cursor === intermediate, 25_000);
+  const stale = await api.state(sessionId);
+  assert.equal(stale.status, "running");
+  assert.equal(stale.attention.prompt?.id, answer.promptId);
+  assert.ok(stale.screen.includes(first));
+  const fresh = () => send({ ...answer, requestId: randomUUID(), option: 0 });
+  await assert.rejects(fresh(), { code: "prompt-changed" });
+  await assert.rejects(send({ op: "raw", text: "y", requestId: randomUUID() }), { code: "unsupported" });
+  await assert.rejects(send({ op: "key", key: "enter", requestId: randomUUID() }), { code: "unsupported" });
+  await assert.rejects(send({ op: "input", text: "yes", submit: true, force: true, requestId: randomUUID() }), { code: "unsupported" });
+  peer.releaseTail();
+  await waitFor(async () => saved().spriteOutSeq, cursor => cursor === last);
+  assert.ok((await api.state(sessionId)).screen.includes(second));
+  await assert.rejects(fresh(), { code: "prompt-changed" });
+  assert.deepEqual(await send(answer), receipt);
+  assert.deepEqual(peer.inputs, ["n", "\r"]);
+  const next = await waitFor(() => api.state(sessionId), state => state.attention.prompt?.title === second);
+  const current = { ...answer, requestId: randomUUID(), promptId: next.attention.prompt!.id };
+  peer.hold();
+  for (const socket of peer.connections) socket.terminate();
+  await waitFor(() => api.state(sessionId), state => state.status === "unavailable");
+  await assert.rejects(send(current), { code: "prompt-changed" });
+  peer.drop.lastOut = true;
+  peer.release();
+  await waitFor(() => api.state(sessionId), state => state.status === "running");
+  const legacy = output("\x1b[0m");
+  await waitFor(async () => saved().spriteOutSeq, cursor => cursor === legacy);
+  await assert.rejects(send({ ...current, requestId: randomUUID() }), { code: "prompt-changed" });
+  assert.deepEqual(peer.inputs, ["n", "\r"]);
+}));
+
+test("the terminal streams 100 keys before 100 round trips on a 100 ms Sprite link", { timeout: 45_000 }, t => withMember(t, async env => {
+  const { peer, sessionId, config, f, saved } = env;
+  await waitFor(async () => saved().spriteOutSeq, cursor => cursor === peer.started.n);
+  const server = createServer();
+  const origin = new URL(config.origin);
+  await new Promise<void>(resolve => server.listen(0, origin.hostname, resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  origin.port = String(address.port);
+  const { manager } = recoveryManager({ ...config, origin: origin.origin, port: address.port }, f.key, token);
+  const credential = randomUUID();
+  const device = { id: randomUUID(), label: "Owner", role: "owner" as const, hash: hashToken(credential) };
+  const close = connectTerminals(server, manager, value => value === credential ? device : undefined);
+  const terminal = terminalConnection(origin.origin, credential, sessionId, 0, new AbortController().signal, { control: true });
+  try {
+    const pages = terminal.pages();
+    assert.ok((await pages.next()).value?.open);
+    assert.ok(await terminal.control("claim"));
+    peer.latency.ms = 100;
+    const keys = Array.from({ length: 100 }, (_, i) => String(i % 10));
+    const start = Date.now();
+    for (const key of keys) await terminal.raw(key);
+    await waitFor(async () => peer.inputs.length, count => count === keys.length);
+    const elapsed = Date.now() - start;
+    t.diagnostic("100 keys reached the runner in " + elapsed + " ms");
+    assert.ok(elapsed < 5000);
+    assert.ok(peer.latency.peak > 1);
+    assert.deepEqual(peer.inputs, keys);
+    await waitFor(async () => peer.latency.pending, pending => pending === 0);
+    await terminal.control("release");
   } finally {
-    releaseToken();
-    try { await api?.stop(); } finally {
-      try {
-        if (existsSync(statusFile)) {
-          const pid = saved().workerPid;
-          if (pid && processes().some(row => row.pid === pid && row.command.includes(WORKER_ENTRY))) try { process.kill(pid, "SIGKILL"); } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-          }
-        }
-      } finally { peer.close(); }
-    }
+    terminal.close();
+    close();
+    await new Promise<void>(resolve => server.close(() => resolve()));
   }
-});
+}));
+
+test("pending confirmations do not serialize writes and empty input is delivered without a frame", { timeout: 45_000 }, t => withMember(t, async env => {
+  const { peer, saved, send } = env;
+  await waitFor(async () => saved().spriteOutSeq, cursor => cursor === peer.started.n);
+  const empty = { op: "raw", text: "", requestId: randomUUID() } as const;
+  const local = await send(empty);
+  assert.equal(local.state, "delivered");
+  assert.deepEqual(await send(empty), local);
+  assert.equal(peer.inputs.length, 0);
+  peer.drop.ack = true;
+  const submit = { op: "input", requestId: randomUUID(), text: "message", submit: true } as const;
+  const pending = send(submit);
+  await waitFor(async () => peer.inputs.length, count => count === 2);
+  const key = { op: "key", key: "tab", requestId: randomUUID() } as const;
+  const first = await Promise.race([pending, send(key)]);
+  assert.equal(first.requestId, key.requestId);
+  assert.equal(first.accepted, true);
+  assert.equal(first.state, "uncertain");
+  assert.equal((await pending).state, "uncertain");
+  peer.drop.ack = false;
+  await send({ op: "raw", requestId: randomUUID(), text: "x" });
+  await waitFor(() => send(key), receipt => receipt.state === "delivered");
+  assert.equal((await send(submit)).state, "delivered");
+  assert.deepEqual(peer.inputs, ["message", "\r", "\t", "x"]);
+}));
+
+test("a stop returns during an outage and stale keys cannot follow it onto a different screen", { timeout: 45_000 }, t => withMember(t, async env => {
+  const { manager, peer, sessionId, saved, output, send } = env;
+  const seen = output("original screen");
+  await waitFor(async () => saved().spriteOutSeq, cursor => cursor === seen);
+  peer.hold();
+  for (const socket of peer.connections) socket.terminate();
+  await waitFor(() => manager.state(sessionId), state => state.status === "unavailable");
+  const allowed = { op: "key", key: "tab", requestId: randomUUID() } as const;
+  const queued = await send(allowed);
+  assert.equal(queued.accepted, true);
+  assert.equal(queued.state, "uncertain");
+  peer.release();
+  await waitFor(() => send(allowed), receipt => receipt.state === "delivered");
+  assert.deepEqual(peer.inputs, ["\t"]);
+  peer.hold();
+  for (const socket of peer.connections) socket.terminate();
+  await waitFor(() => manager.state(sessionId), state => state.status === "unavailable");
+  const unseen = output("\x1b[2J\x1b[Hanother screen");
+  const keys = Array.from({ length: 12 }, () => ({ op: "key", key: "enter", requestId: randomUUID() } as const));
+  const submit = { op: "input", requestId: randomUUID(), text: "offline", submit: true } as const;
+  const stop = { op: "stop", requestId: randomUUID() } as const;
+  const start = Date.now();
+  const pending = [...keys, submit].map(send);
+  const responses = await Promise.all([...pending, send(stop)]);
+  assert.ok(Date.now() - start < 3000);
+  for (const receipt of responses) {
+    assert.equal(receipt.accepted, true);
+    assert.equal(receipt.state, "uncertain");
+  }
+  peer.release();
+  await waitFor(async () => saved().spriteOutSeq, cursor => cursor === unseen);
+  await waitFor(async () => peer.signals.length, count => count === 1);
+  assert.equal(peer.signals[0], "SIGTERM");
+  await waitFor(() => send(stop), receipt => receipt.state === "delivered");
+  assert.deepEqual(peer.inputs, ["\t"]);
+  assert.equal((await send(keys[0])).state, "uncertain");
+  assert.equal((await send(submit)).state, "uncertain");
+}));

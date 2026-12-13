@@ -146,6 +146,12 @@ export class SpritePty {
     });
   }
 
+  get online() { return this.client.connected; }
+  get screenCursor() { return this.replay ? undefined : this.client.screenCursor; }
+  get inputGeneration() { return this.replay ? undefined : this.client.inputGeneration; }
+  get answerGeneration() { return this.replay || this.partial.length ? undefined : this.client.answerGeneration; }
+  prepareInput(prompt: () => string | undefined) { return this.replay ? undefined : this.client.prepareInput(prompt); }
+
   onData(handler: (data: string) => void) { this.data = handler; }
   onExit(handler: (exit: SpriteExit) => void) { this.exit = handler; }
   write(data: string | Uint8Array, receipt?: FrameReceipt) { this.client.write(data, receipt); }

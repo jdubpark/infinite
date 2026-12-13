@@ -364,7 +364,7 @@ async function attach(config: ClientConfig, configFile: string, me: Me, session:
         const text = queued.slice(0, 8192); queued = queued.slice(text.length);
         if (duplex) { void duplex.raw(text).catch(uncertain); continue; }
         const receipt = await api.json<Receipt>(`/sessions/${session.id}/raw`, { requestId: randomUUID(), text }, abort.signal);
-        if (receipt.state !== "delivered") throw new Error("Uncertain input");
+        if (receipt.state !== "delivered" && !(receipt.state === "uncertain" && receipt.accepted === true)) throw new Error("Uncertain input");
       }
     } catch { uncertain(); } finally { sending = false; }
   };

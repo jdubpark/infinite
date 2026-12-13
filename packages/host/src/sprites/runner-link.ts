@@ -121,7 +121,7 @@ export function serveLink(
       current?.close();
       current = attachment;
       const pending = hooks.attach(send);
-      socket.write(encodeLine({ hello: { v: LINK_VERSION, lastApplied: store.lastApplied, pending } }));
+      socket.write(encodeLine({ hello: { v: LINK_VERSION, lastApplied: store.lastApplied, lastOut: store.lastOut, pending } }));
       replay = store.after(hello.outFrom);
       pump();
     }

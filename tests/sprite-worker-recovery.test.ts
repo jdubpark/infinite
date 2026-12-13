@@ -193,8 +193,56 @@ test("a stable link clears earlier failures before the next worker dies", async 
   assert.equal(starts.length, 4);
 });
 
+test("ten replacements in a rolling hour stop a stable crash loop across API restarts until the owner resets it", async t => {
+  const { id, detect, worker, starts, tokens, host, retry, reopen } = await unavailable(t);
+  const advance = clock(t);
+  worker.outcome = "stable";
+  for (let count = 1; count <= 10; count++) {
+    await detect();
+    assert.equal(starts.length, count);
+    advance(61_000);
+  }
+  await Promise.all([detect(), detect()]);
+  advance(3_600_000);
+  await detect();
+  assert.equal(starts.length, 10);
+  assert.equal(tokens(), 10);
+  assert.equal(retry.read().attempts, 0);
+  assert.equal(retry.read().reason, "hourly");
+  assert.equal(retry.read().exhaustion?.reported, true);
+  const events = host.sealedRun(team.runId)!.events.filter(event => event.text.includes("could not reconnect"));
+  assert.equal(events.length, 1);
+  assert.match(events[0].text, /10 replacement workers.*past hour/);
+  worker.outcome = "running";
+  const recovery = reopen();
+  await recovery.reset(id, randomUUID());
+  await recovery.detect(id);
+  assert.equal(starts.length, 11);
+  assert.equal(retry.read().exhaustion, undefined);
+  assert.deepEqual(retry.read().starts, []);
+});
+
+test("older retry records keep their failures and a replacement ages out one hour after its start", async t => {
+  const { id, dir, host, worker, retry, starts, detect } = await unavailable(t);
+  const advance = clock(t);
+  writeSealed(join(dir, "sprite-retry.sealed"), host.manager.key, id + ":sprite-retry", {
+    version: 1, attempts: 1, infrastructure: 0, retryAt: 0, reason: "early", resets: [],
+  });
+  worker.outcome = "stable";
+  await detect();
+  assert.equal(retry.read().attempts, 1);
+  const second = Date.now() + 61_000;
+  advance(61_000);
+  await detect();
+  assert.equal(retry.read().starts.length, 1);
+  advance(3_600_000 - 61_000);
+  await detect();
+  assert.equal(starts.length, 3);
+  assert.deepEqual(retry.read().starts, [second]);
+});
+
 test("a multi-minute Sprites outage backs off across API restarts and preserves all three worker attempts", async t => {
-  const { sprites, starts, detect, worker, retry, tokens, claim } = await unavailable(t);
+  const { id, sprites, starts, detect, worker, retry, tokens, claim, reopen } = await unavailable(t);
   const advance = clock(t);
   const get = sprites.api.getSprite.bind(sprites.api);
   const issue = sprites.api.workerToken.bind(sprites.api);
@@ -210,6 +258,11 @@ test("a multi-minute Sprites outage backs off across API restarts and preserves 
     assert.equal(retry.read().attempts, 0);
     assert.equal(retry.read().infrastructure, index + 1);
     assert.equal(claim.read(), undefined);
+    if (seconds === 60) {
+      const budget = retry.read();
+      await assert.rejects(reopen().reset(id, randomUUID()), /has not exhausted/);
+      assert.deepEqual(retry.read(), budget);
+    }
     advance(seconds * 1000 - 1);
     await detect();
     assert.equal(lookups, index + 1);
@@ -274,6 +327,7 @@ for (const [cause, detail] of [
       assert.equal(budget.reason, cause);
       assert.equal(budget.infrastructure, index + 1);
       assert.equal(budget.attempts, 0);
+      assert.deepEqual(budget.starts, []);
       if (index < 9) assert.equal(budget.exhaustion, undefined);
       advance(60_000);
     }

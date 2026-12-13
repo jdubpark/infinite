@@ -22,10 +22,19 @@ function record(append: Append, { receipt, frame, final, message }: Delivery, st
   receipt.state = state;
 }
 
+export function spriteKeyEcho(before: string, after: string, key: string) {
+  return after.endsWith(key) && after.slice(0, -key.length).trimEnd() === before;
+}
+
 export class SpriteInputs {
   readonly receipts = new Map<string, StoredReceipt>();
   private readonly restored = new Map<string, Delivery>();
   private readonly stops = new Set<string>();
+  private readonly waiting = new Set<() => void>();
+
+  offline() {
+    for (const release of this.waiting) release();
+  }
 
   restore({ type, data, seq }: Event, digest: (data: Event["data"]) => string) {
     const { requestId, spriteFrame, result } = data;
@@ -47,6 +56,12 @@ export class SpriteInputs {
     if (result === "closed" || result === "changed" || result === "refused" || result === "still-open")
       receipt.result = result;
     receipt.seq = seq;
+    if (data.spriteLocal === true && data.state === "delivered" && pending.frame === undefined) {
+      receipt.state = "delivered";
+      this.stops.delete(requestId);
+      this.restored.delete(requestId);
+      return;
+    }
     if (data.spriteRetired === true) {
       receipt.state = "uncertain";
       this.restored.delete(requestId);
@@ -75,38 +90,62 @@ export class SpriteInputs {
 
   retryStop(id: string) { return this.stops.has(id); }
 
-  begin(receipt: StoredReceipt, append: Append, message?: string) {
+  begin(receipt: StoredReceipt, append: Append, message?: string, screenCursor?: number) {
     this.stops.delete(receipt.requestId);
+    const waiting = this.waiting;
     const pending: Delivery = { receipt, message };
-    let applied = false, finished = false;
+    let issued = false, applied = false, finished = false, retired = false;
     let notify: (() => void) | undefined;
     function confirm() {
-      if (!finished || !applied) return;
+      if (!finished || !applied || retired) return;
       record(append, pending, "delivered");
       notify?.();
     }
     return {
       frame(final: boolean): FrameReceipt {
+        issued = true;
         return {
           numbered(n) {
             pending.frame = n;
             pending.final = final;
             record(append, pending, "uncertain");
           },
+          replay(lastOut) {
+            if (!retired && screenCursor !== undefined && screenCursor === lastOut) return true;
+            if (!retired) {
+              retired = true;
+              record(append, pending, "uncertain", true);
+              notify?.();
+            }
+            return false;
+          },
           applied() {
             if (final) { applied = true; confirm(); }
           },
         };
       },
-      async finish(result?: AnswerResult) {
+      async finish(result?: AnswerResult, wait = true) {
+        if (!issued && result === undefined) {
+          receipt.seq = append("input-result", { requestId: receipt.requestId, state: "delivered", spriteLocal: true }).seq;
+          receipt.state = "delivered";
+          return;
+        }
         finished = true;
         if (result !== undefined) receipt.result = result;
+        if (retired) return;
         if (applied) return confirm();
         if (result !== undefined) record(append, pending, "uncertain");
-        if (!pending.final) return;
+        if (!wait || !pending.final) return;
         await new Promise<void>(resolve => {
-          const timer = setTimeout(resolve, 750);
-          notify = () => { clearTimeout(timer); resolve(); };
+          const release = () => {
+            waiting.delete(release);
+            clearTimeout(timer);
+            notify = undefined;
+            resolve();
+          };
+          const timer = setTimeout(release, 750);
+          notify = release;
+          waiting.add(release);
         });
       },
     };

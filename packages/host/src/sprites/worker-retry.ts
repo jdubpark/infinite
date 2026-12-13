@@ -6,6 +6,7 @@ import { unsealWith, writeSealed } from "../vault.js";
 import { RESUME_LIMIT, type StartRecord } from "./worker-resume-state.js";
 
 const infrastructureDelays = [5, 10, 20, 40, 60, 60, 60, 60, 60];
+const hourlyLimit = 10;
 const reasons = {
   status: "The host could not verify the saved worker status.",
   claim: "The host could not verify the saved worker identity.",
@@ -21,11 +22,12 @@ const reasons = {
   link: "The worker lost the runner link.",
   early: "The worker died before it could attach and match replay.",
   unstable: "The worker died before its connection stabilized.",
+  hourly: `The host started ${hourlyLimit} replacement workers for this member in the past hour.`,
   unreadable: "The host could not verify the retry record.",
 };
 
 const reason = z.enum(Object.keys(reasons) as (keyof typeof reasons)[]);
-export type PreparationFailure = Exclude<keyof typeof reasons, StartRecord["failure"] | "early" | "unstable" | "unreadable">;
+export type PreparationFailure = Exclude<keyof typeof reasons, StartRecord["failure"] | "early" | "unstable" | "hourly" | "unreadable">;
 
 const retry = z.strictObject({
   version: z.literal(1),
@@ -33,12 +35,13 @@ const retry = z.strictObject({
   infrastructure: z.int().nonnegative().max(infrastructureDelays.length + 1),
   retryAt: z.int().nonnegative(),
   lastAttemptId: z.uuid().optional(),
+  starts: z.array(z.int().nonnegative()).max(hourlyLimit).default([]),
   reason: reason.optional(),
   exhaustion: z.strictObject({ id: z.uuid(), at: z.int().nonnegative(), reported: z.boolean() }).optional(),
   resets: z.array(z.string().min(1)),
 });
 type Budget = z.infer<typeof retry>;
-const fresh = (): Budget => ({ version: 1, attempts: 0, infrastructure: 0, retryAt: 0, resets: [] });
+const fresh = (): Budget => ({ version: 1, attempts: 0, infrastructure: 0, retryAt: 0, resets: [], starts: [] });
 
 function delayed(value: Budget, seconds: number | undefined): Budget {
   if (seconds === undefined) return { ...value, retryAt: 0, exhaustion: { id: randomUUID(), at: Date.now(), reported: false } };
@@ -99,11 +102,15 @@ export class SpriteWorkerRetry {
 
   workerGone(budget: Budget, start?: StartRecord) {
     if (!start?.attemptId || start.attemptId === budget.lastAttemptId) return budget;
-    const next = { ...budget, lastAttemptId: start.attemptId, infrastructure: 0 };
-    if (start.phase === "stable") return this.save({ ...next, attempts: 0, retryAt: 0, reason: undefined });
-    const attempts = next.attempts + 1;
+    const cutoff = Date.now() - 3_600_000;
+    const starts = budget.starts.filter(at => at > cutoff);
+    if (start.startedAt !== undefined && start.startedAt > cutoff) starts.push(start.startedAt);
+    const attempts = start.phase === "stable" ? 0 : budget.attempts + 1;
+    const next = { ...budget, starts, attempts, lastAttemptId: start.attemptId, infrastructure: 0 };
+    if (starts.length >= hourlyLimit) return this.save(delayed({ ...next, reason: "hourly" }, undefined));
+    if (start.phase === "stable") return this.save({ ...next, retryAt: 0, reason: undefined });
     const reason = start.failure ?? (start.phase === "attached" ? "unstable" : "early");
-    return this.save(delayed({ ...next, attempts, reason }, attempts === RESUME_LIMIT ? undefined : attempts * 2));
+    return this.save(delayed({ ...next, reason }, attempts === RESUME_LIMIT ? undefined : attempts * 2));
   }
 
   reported(budget: Budget) {

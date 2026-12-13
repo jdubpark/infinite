@@ -536,6 +536,7 @@ export interface Config {
   };
 }
 export interface Receipt {
+  accepted?: true;
   requestId: string;
   state: "delivered" | "uncertain";
   seq: number;

@@ -1,6 +1,6 @@
 import { detectActiveMention, filterTasks, matchMentionTargets, matchSlashCommands, parseSlashInput } from "./tui-commands.js";
 import { createInitialSwarmBoardState, jumpNextApproval, reduceSwarmBoardInput, toggleSwarmBoardState } from "./tui-swarm.js";
-import { expandComposerPrompt, foldComposerPaste, popLastComposerChip } from "./tui-wave-p2.js";
+import { expandComposerPrompt, foldComposerPaste, popLastComposerChip, recordTuiPasteError } from "./tui-wave-p2.js";
 import type {
   TuiComposerState, TuiEffect, TuiHostSnapshot, TuiInputToken, TuiKeyName, TuiLaunchMode,
   TuiOverlayItem, TuiOverlayView, TuiProvider, TuiStashedDraft, TuiState, TuiTaskFilter, TuiTaskFocus, TuiTaskItem,
@@ -27,6 +27,7 @@ export function createInitialTuiState(
     focus: null,
     openPrompt: null,
     pendingMutation: null,
+    pendingRewind: null,
     busyLabel: null,
     statusNotice: "",
     composer: emptyComposer(),
@@ -224,6 +225,19 @@ function submit(state: TuiState, raw: string, effect: TuiEffect): InputResult {
   return result({ ...closeOverlay(state), composer: emptyComposer(history), scrollLinesFromBottom: 0 }, effect);
 }
 
+const PROSE_SLASH_COMMANDS = new Set([
+  "session", "mission", "team", "goal", "ask", "steer", "queue", "answer", "signal", "side", "btw",
+]);
+const CHIP_ERROR_MESSAGE = "Attached paste/quote chips apply only to prompt commands. Clear chips or send a prompt first.";
+
+function slashAcceptsChips(name: string, arg: string): boolean {
+  if (!PROSE_SLASH_COMMANDS.has(name)) return false;
+  const sub = arg.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
+  if (name === "side" || name === "btw") return Boolean(sub && sub !== "show" && sub !== "promote");
+  if (name === "queue") return Boolean(sub && sub !== "list" && sub !== "rm" && sub !== "promote");
+  return true;
+}
+
 function submitDraft(state: TuiState): InputResult {
   const { text, cursor, pinnedContext, chips = [] } = state.composer;
   const trimmed = text.trim();
@@ -232,11 +246,14 @@ function submitDraft(state: TuiState): InputResult {
   const parsed = parseSlashInput(trimmed);
   if (parsed) {
     const name = parsed.spec?.name ?? parsed.rawName;
-    const arg = chips.length > 0 ? expandComposerPrompt(parsed.arg, chips) : parsed.arg;
+    if (chips.length > 0 && !slashAcceptsChips(name, parsed.arg)) {
+      return result(recordTuiPasteError(state, CHIP_ERROR_MESSAGE));
+    }
     return submit(state, trimmed, {
       kind: "run-command",
       name,
-      arg,
+      arg: parsed.arg,
+      ...(chips.length > 0 ? { chips } : {}),
       ...(name === "answer" ? { pinnedPrompt: pin.openPrompt, pinnedFocus: pin.focus } : {}),
     });
   }
@@ -275,7 +292,16 @@ function chooseItem(state: TuiState, picker: Picker, key: "enter" | "tab" | "wat
       if (key === "tab" || spec.takesArg === "required") {
         return result(replaceRange(state, 0, state.composer.text.length, command + (spec.takesArg === "none" ? "" : " ")));
       }
-      return submit(state, command, { kind: "run-command", name: spec.name, arg: "" });
+      const chips = state.composer.chips ?? [];
+      if (chips.length > 0 && !slashAcceptsChips(spec.name, "")) {
+        return result(recordTuiPasteError(state, CHIP_ERROR_MESSAGE));
+      }
+      return submit(state, command, {
+        kind: "run-command",
+        name: spec.name,
+        arg: "",
+        ...(chips.length > 0 ? { chips } : {}),
+      });
     }
     case "mention": {
       const task = picker.items[index];
@@ -404,6 +430,9 @@ function restoreStashedComposer(baseState: TuiState, stashed: TuiStashedDraft | 
 }
 
 function reduceLockedInput(state: TuiState, token: TuiInputToken): InputResult {
+  if (token.type === "paste-error") {
+    return result(recordTuiPasteError(state, token.message));
+  }
   const { overlay, composer, pendingMutation } = state;
   const key = token.type === "key" ? token.key : null;
   if (key === "ctrl-c" || key === "ctrl-d") return result(state, { kind: "quit" });
@@ -493,6 +522,9 @@ function reduceLockedInput(state: TuiState, token: TuiInputToken): InputResult {
 }
 
 export function reduceTuiInput(state: TuiState, token: TuiInputToken): InputResult {
+  if (token.type === "paste-error") {
+    return result(recordTuiPasteError(state, token.message));
+  }
   const { overlay, composer } = state;
   const key = token.type === "key" ? token.key : null;
   if (state.pendingMutation !== null) {
@@ -532,6 +564,9 @@ export function reduceTuiInput(state: TuiState, token: TuiInputToken): InputResu
   if (token.type === "text") {
     if (token.pasted) {
       const folded = foldComposerPaste(composer, token.text);
+      if (folded.rejected) {
+        return result(recordTuiPasteError(state, folded.statusNotice ?? "Paste rejected: attachment size limit exceeded."));
+      }
       if (folded.folded) {
         return result({
           ...changeComposer(state, folded.composer),

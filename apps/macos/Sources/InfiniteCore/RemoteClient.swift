@@ -431,6 +431,14 @@ public actor RemoteClient {
         "/threads/" + pathSegment(threadId) + "/input"
     }
 
+    public static func threadPath(threadId: String) -> String {
+        "/threads/" + pathSegment(threadId)
+    }
+
+    public static func sessionInputPath(sessionId: String) -> String {
+        "/sessions/" + pathSegment(sessionId) + "/input"
+    }
+
     public static func prWatchListPath(projectId: String) -> String {
         "/pr-watch" + query([("projectId", projectId)])
     }
@@ -509,6 +517,17 @@ public actor RemoteClient {
             "submit": .bool(submit),
         ])
         return try await request(Self.threadInputPath(threadId: threadId), body: body, method: "POST").decoded()
+    }
+
+    public func getThread(threadId: String) async throws -> JSON {
+        try await request(Self.threadPath(threadId: threadId))
+    }
+
+    public func updateThreadPolicy(threadId: String, autoRotateEnabled: Bool? = nil, objectiveHeader: JSON? = nil) async throws -> JSON {
+        var fields: [String: JSON] = [:]
+        if let autoRotateEnabled { fields["autoRotateEnabled"] = .bool(autoRotateEnabled) }
+        if let objectiveHeader { fields["objectiveHeader"] = objectiveHeader }
+        return try await request(Self.threadPath(threadId: threadId), body: .object(fields), method: "PUT")
     }
 
     public func listPrWatches(projectId: String) async throws -> PrWatchListResponse {

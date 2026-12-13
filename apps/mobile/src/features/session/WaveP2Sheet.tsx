@@ -2,8 +2,10 @@ import { useRef, useState } from "react";
 import { Alert, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import * as Crypto from "expo-crypto";
 import {
+  api,
   ApiError,
   askSideChat,
+  ControlRefusal,
   conversationSnapshot,
   createFollowUp,
   deletePrWatch,
@@ -18,7 +20,6 @@ import {
   registerPrWatch,
   renderComposerPromptWithChips,
   rewindThread,
-  sendThreadInput,
   shouldAutoFoldPaste,
   updateThreadPolicy,
   utf8ByteLength,
@@ -135,19 +136,32 @@ export function foldPasteChange(
   onText(remaining);
 }
 
+const SPRITE_PREVIEW_HOST = /^[a-z0-9-]+(\.[a-z0-9-]+)*\.(sprites\.app|sprites\.dev|fly\.dev)$/;
+const TEST_PREVIEW_HOST = /^(127\.0\.0\.1|localhost|\[::1\]|192\.0\.2\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))$/;
+
+export function safeSpritePreviewUrl(raw: string | undefined): string | undefined {
+  const match = raw ? /^(https?):\/\/([^/?#]*)([/?#].*)?$/i.exec(raw) : null;
+  const authority = match ? /^(\[::1\]|[a-z0-9.-]+)(?::(\d{1,5}))?$/i.exec(match[2]!) : null;
+  if (!match || !authority || Number(authority[2] ?? 0) > 65535) return undefined;
+  const host = authority[1]!.toLowerCase();
+  const https = match[1]!.toLowerCase() === "https";
+  return TEST_PREVIEW_HOST.test(host) || (https && SPRITE_PREVIEW_HOST.test(host)) ? raw : undefined;
+}
+
 export async function sendComposedWithChips(
   connection: Connection,
-  threadId: string,
+  sessionId: string,
   prompt: string,
   chips: readonly ComposerQuoteChip[],
   requestId = Crypto.randomUUID(),
+  control?: string,
 ): Promise<void> {
   const text = renderComposerPromptWithChips(prompt, chips).trim();
   if (!text) return;
-  const receipt = await sendThreadInput(connection, threadId, {
-    requestId,
-    text,
-    submit: true,
+  const receipt = await api<{ state: string }>(connection, `/sessions/${encodeURIComponent(sessionId)}/input`, {
+    method: "POST",
+    body: { requestId, text, submit: true },
+    control,
   });
   if (receipt.state !== "delivered") {
     throw new Error("Delivery is uncertain. Check the terminal before retrying.");
@@ -164,6 +178,7 @@ export function WaveP2Controls({
   onChipsChange,
   onApplyDraft,
   onRewound,
+  controlLease,
 }: {
   connection: Connection;
   session: SessionDetail;
@@ -174,6 +189,7 @@ export function WaveP2Controls({
   onChipsChange: (chips: ComposerQuoteChip[]) => void;
   onApplyDraft: (text: string) => void;
   onRewound: () => void;
+  controlLease?: () => string | undefined;
 }) {
   const effectiveThreadId = thread?.id ?? session.threadId ?? session.id;
   const projectId = session.projectId ?? thread?.projectId;
@@ -372,7 +388,7 @@ export function WaveP2Controls({
     setComposeStatus("");
     try {
       if (action === "input") {
-        await sendComposedWithChips(connection, effectiveThreadId, composePrompt, chips, requestId);
+        await sendComposedWithChips(connection, session.id, composePrompt, chips, requestId, controlLease?.());
         setComposeStatus("Delivered prompt with attachments.");
       } else {
         await createFollowUp(connection, session.id, { requestId, revision: 1, text, mode: action });
@@ -383,7 +399,7 @@ export function WaveP2Controls({
       onChipsChange([]);
       onRewound();
     } catch (error) {
-      if (isTerminalClientRefusal(error)) pendingComposeRef.current = null;
+      if (isTerminalClientRefusal(error) && !(error instanceof ControlRefusal)) pendingComposeRef.current = null;
       setComposeStatus((error as Error).message);
     } finally {
       setComposeBusy(false);

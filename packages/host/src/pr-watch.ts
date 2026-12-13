@@ -271,13 +271,23 @@ export class PrWatchService {
         createdAt,
         updatedAt: createdAt,
       };
-      this.records.set(registration.id, { registration, seenCommentIds: [] });
-      this.requests.set(request.requestId, { id: registration.id, fingerprint });
-      if (this.requests.size > MAX_REQUEST_RECEIPTS) {
-        const oldestKey = this.requests.keys().next().value;
-        if (oldestKey !== undefined && oldestKey !== request.requestId) this.requests.delete(oldestKey);
+      const stored: StoredWatch = { registration, seenCommentIds: [] };
+      const nextRecords = new Map(this.records);
+      nextRecords.set(registration.id, stored);
+      const nextRequests = new Map(this.requests);
+      nextRequests.set(request.requestId, { id: registration.id, fingerprint });
+      let evictedKey: string | undefined;
+      if (nextRequests.size > MAX_REQUEST_RECEIPTS) {
+        const oldestKey = nextRequests.keys().next().value;
+        if (oldestKey !== undefined && oldestKey !== request.requestId) {
+          nextRequests.delete(oldestKey);
+          evictedKey = oldestKey;
+        }
       }
-      this.save();
+      this.persistState(nextRecords, nextRequests);
+      this.records.set(registration.id, stored);
+      this.requests.set(request.requestId, { id: registration.id, fingerprint });
+      if (evictedKey !== undefined) this.requests.delete(evictedKey);
       return this.view(registration);
     });
   }
@@ -288,10 +298,19 @@ export class PrWatchService {
     }
     return this.queues.enqueue(`watch:${id}`, () => {
       const stored = this.requireRecord(id);
-      stored.registration.prePushConfirmed = confirmed;
-      stored.registration.updatedAt = new Date(this.now()).toISOString();
-      this.save();
-      return this.view(stored.registration);
+      const updated: StoredWatch = {
+        registration: {
+          ...stored.registration,
+          prePushConfirmed: confirmed,
+          updatedAt: new Date(this.now()).toISOString(),
+        },
+        seenCommentIds: [...stored.seenCommentIds],
+      };
+      const nextRecords = new Map(this.records);
+      nextRecords.set(id, updated);
+      this.persistState(nextRecords, this.requests);
+      this.records.set(id, updated);
+      return this.view(updated.registration);
     });
   }
 
@@ -328,21 +347,39 @@ export class PrWatchService {
   deactivate(id: string, reason = "Deactivated by owner."): Promise<PrWatchRegistration> {
     return this.queues.enqueue(`watch:${id}`, () => {
       const stored = this.requireRecord(id);
-      stored.registration.active = false;
-      stored.registration.exhaustedReason = reason;
-      stored.registration.updatedAt = new Date(this.now()).toISOString();
-      this.save();
-      return this.view(stored.registration);
+      const updated: StoredWatch = {
+        registration: {
+          ...stored.registration,
+          active: false,
+          exhaustedReason: reason,
+          updatedAt: new Date(this.now()).toISOString(),
+        },
+        seenCommentIds: [...stored.seenCommentIds],
+      };
+      const nextRecords = new Map(this.records);
+      nextRecords.set(id, updated);
+      this.persistState(nextRecords, this.requests);
+      this.records.set(id, updated);
+      return this.view(updated.registration);
     });
   }
 
   remove(id: string): Promise<boolean> {
     return this.queues.enqueue(`watch:${id}`, () => {
-      if (!this.records.delete(id)) return false;
-      for (const [reqId, receipt] of this.requests.entries()) {
-        if (receipt.id === id) this.requests.delete(reqId);
+      if (!this.records.has(id)) return false;
+      const nextRecords = new Map(this.records);
+      nextRecords.delete(id);
+      const nextRequests = new Map(this.requests);
+      const removedRequests: string[] = [];
+      for (const [reqId, receipt] of nextRequests.entries()) {
+        if (receipt.id === id) {
+          nextRequests.delete(reqId);
+          removedRequests.push(reqId);
+        }
       }
-      this.save();
+      this.persistState(nextRecords, nextRequests);
+      this.records.delete(id);
+      for (const reqId of removedRequests) this.requests.delete(reqId);
       return true;
     });
   }
@@ -358,11 +395,20 @@ export class PrWatchService {
         return { id, checked: false, skippedReason: "inactive", emitted: 0, exhausted: true, registration: this.view(reg) };
       }
       if (reg.commentWakesEmitted >= reg.maxCommentWakes) {
-        reg.active = false;
-        reg.exhaustedReason ??= `Reached maximum comment wakes (${reg.maxCommentWakes}).`;
-        reg.updatedAt = new Date(this.now()).toISOString();
-        this.save();
-        return { id, checked: false, skippedReason: "exhausted", emitted: 0, exhausted: true, registration: this.view(reg) };
+        const updated: StoredWatch = {
+          registration: {
+            ...reg,
+            active: false,
+            exhaustedReason: reg.exhaustedReason ?? `Reached maximum comment wakes (${reg.maxCommentWakes}).`,
+            updatedAt: new Date(this.now()).toISOString(),
+          },
+          seenCommentIds: [...stored.seenCommentIds],
+        };
+        const nextRecords = new Map(this.records);
+        nextRecords.set(id, updated);
+        this.persistState(nextRecords, this.requests);
+        this.records.set(id, updated);
+        return { id, checked: false, skippedReason: "exhausted", emitted: 0, exhausted: true, registration: this.view(updated.registration) };
       }
       const currentMs = this.now();
       const minInterval = Math.max(PR_WATCH_POLL_INTERVAL_MS, reg.pollIntervalMs);
@@ -391,73 +437,119 @@ export class PrWatchService {
       } catch (error) {
         if (!this.closed) {
           const checkedAt = new Date(this.now()).toISOString();
-          reg.lastCheckedAt = checkedAt;
-          reg.updatedAt = checkedAt;
-          this.save();
+          const prevReg = structuredClone(stored.registration);
+          stored.registration.lastCheckedAt = checkedAt;
+          stored.registration.updatedAt = checkedAt;
+          try {
+            this.save();
+          } catch {
+            stored.registration = prevReg;
+          }
         }
         throw error;
       }
       if (this.closed) {
-        return { id, checked: false, skippedReason: "closed", emitted: 0, exhausted: !reg.active, registration: this.view(reg) };
+        return { id, checked: false, skippedReason: "closed", emitted: 0, exhausted: !stored.registration.active, registration: this.view(stored.registration) };
       }
       const checkedAt = new Date(this.now()).toISOString();
-      reg.lastCheckedAt = checkedAt;
-      reg.updatedAt = checkedAt;
       const seen = new Set(stored.seenCommentIds);
       let emitted = 0;
       for (const comment of comments) {
         if (!comment || typeof comment.id !== "string") continue;
         const commentId = comment.id.trim();
         if (!commentId || seen.has(commentId)) continue;
-        if (reg.commentWakesEmitted >= reg.maxCommentWakes) {
-          reg.active = false;
-          reg.exhaustedReason = `Reached maximum comment wakes (${reg.maxCommentWakes}).`;
+        const activeReg = stored.registration;
+        if (activeReg.commentWakesEmitted >= activeReg.maxCommentWakes) {
+          const prevExhausted = structuredClone(activeReg);
+          activeReg.active = false;
+          activeReg.exhaustedReason = activeReg.exhaustedReason ?? `Reached maximum comment wakes (${activeReg.maxCommentWakes}).`;
+          activeReg.lastCheckedAt = checkedAt;
+          activeReg.updatedAt = checkedAt;
+          try {
+            this.save();
+          } catch (error) {
+            stored.registration = prevExhausted;
+            throw error;
+          }
           break;
+        }
+        const prevReg = structuredClone(activeReg);
+        const prevSeen = [...stored.seenCommentIds];
+        stored.seenCommentIds = [...prevSeen, commentId].slice(-MAX_SEEN_COMMENTS);
+        activeReg.lastSeenCommentId = commentId;
+        activeReg.lastCheckedAt = checkedAt;
+        activeReg.updatedAt = checkedAt;
+        activeReg.commentWakesEmitted += 1;
+        if (activeReg.commentWakesEmitted >= activeReg.maxCommentWakes) {
+          activeReg.active = false;
+          activeReg.exhaustedReason = `Reached maximum comment wakes (${activeReg.maxCommentWakes}).`;
+        }
+        try {
+          this.save();
+        } catch (error) {
+          stored.registration = prevReg;
+          stored.seenCommentIds = prevSeen;
+          throw error;
         }
         if (this.signals) {
           const validCommit = typeof comment.commit === "string" && COMMIT_RE.test(comment.commit) ? comment.commit : undefined;
           const cleanId = sanitizeCommentId(commentId);
-          const result = this.signals.record({
-            projectId: reg.projectId,
-            kind: "pr-comment",
-            key: commentSignalKey(reg, commentId),
-            branch: reg.branch,
-            prNumber: reg.prNumber,
-            ...(cleanId !== undefined ? { commentId: cleanId } : {}),
-            summary: summarizeComment(comment),
-            ...(validCommit !== undefined ? { commit: validCommit } : {}),
-          });
+          let result;
+          try {
+            result = this.signals.record({
+              projectId: activeReg.projectId,
+              kind: "pr-comment",
+              key: commentSignalKey(activeReg, commentId),
+              branch: activeReg.branch,
+              prNumber: activeReg.prNumber,
+              ...(cleanId !== undefined ? { commentId: cleanId } : {}),
+              summary: summarizeComment(comment),
+              ...(validCommit !== undefined ? { commit: validCommit } : {}),
+            });
+          } catch (error) {
+            stored.registration = prevReg;
+            stored.seenCommentIds = prevSeen;
+            try { this.save(); } catch {}
+            throw error;
+          }
           if (result.recorded) {
             seen.add(commentId);
-            stored.seenCommentIds.push(commentId);
-            reg.lastSeenCommentId = commentId;
-            reg.commentWakesEmitted += 1;
             emitted += 1;
           } else if ("signal" in result) {
             seen.add(commentId);
-            stored.seenCommentIds.push(commentId);
-            reg.lastSeenCommentId = commentId;
+            stored.registration = {
+              ...prevReg,
+              lastSeenCommentId: commentId,
+              lastCheckedAt: checkedAt,
+              updatedAt: checkedAt,
+            };
+            this.save();
           } else {
+            stored.registration = prevReg;
+            stored.seenCommentIds = prevSeen;
+            this.save();
             continue;
           }
         } else {
           seen.add(commentId);
-          stored.seenCommentIds.push(commentId);
-          reg.lastSeenCommentId = commentId;
-          reg.commentWakesEmitted += 1;
           emitted += 1;
         }
-        if (reg.commentWakesEmitted >= reg.maxCommentWakes) {
-          reg.active = false;
-          reg.exhaustedReason = `Reached maximum comment wakes (${reg.maxCommentWakes}).`;
+        if (stored.registration.commentWakesEmitted >= stored.registration.maxCommentWakes) {
           break;
         }
       }
-      if (stored.seenCommentIds.length > MAX_SEEN_COMMENTS) {
-        stored.seenCommentIds = stored.seenCommentIds.slice(-MAX_SEEN_COMMENTS);
+      if (stored.registration.lastCheckedAt !== checkedAt || stored.registration.updatedAt !== checkedAt) {
+        const prevFinish = structuredClone(stored.registration);
+        stored.registration.lastCheckedAt = checkedAt;
+        stored.registration.updatedAt = checkedAt;
+        try {
+          this.save();
+        } catch (error) {
+          stored.registration = prevFinish;
+          throw error;
+        }
       }
-      this.save();
-      return { id, checked: true, emitted, exhausted: !reg.active, registration: this.view(reg) };
+      return { id, checked: true, emitted, exhausted: !stored.registration.active, registration: this.view(stored.registration) };
     });
   }
 
@@ -528,16 +620,23 @@ export class PrWatchService {
     }
   }
 
-  private save(): void {
+  private persistState(
+    records: ReadonlyMap<string, StoredWatch>,
+    requests: ReadonlyMap<string, RequestReceipt>,
+  ): void {
     if (this.loadFailed) {
       throw new TeamError(409, "pr-watch-store-locked", "Existing PR watch state could not be decrypted with the current key.");
     }
     const state: StoredState = {
       version: 1,
-      records: [...this.records.values()],
-      requests: Object.fromEntries(this.requests.entries()),
+      records: [...records.values()],
+      requests: Object.fromEntries(requests.entries()),
     };
     writeSealed(this.file, this.key, SEAL_SCOPE, state);
+  }
+
+  private save(): void {
+    this.persistState(this.records, this.requests);
   }
 
   private requireRecord(id: string): StoredWatch {

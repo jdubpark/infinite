@@ -201,7 +201,10 @@ export class RoutineService {
         timeoutMs,
         this.config.teams?.commandPrefix,
       );
-      return { result: { exitCode: commandResult.exitCode, timedOut: commandResult.interrupted }, timeoutMs };
+      return {
+        result: { exitCode: commandResult.exitCode, timedOut: commandResult.interrupted || commandResult.leftover },
+        timeoutMs,
+      };
     } catch (error) {
       if (error instanceof CommandStopUnconfirmed) {
         return { result: { exitCode: error.exitCode ?? null, timedOut: true }, timeoutMs };

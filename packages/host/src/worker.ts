@@ -1370,7 +1370,7 @@ const permissionChannel = config.permissionChannel && session.headless?.channel 
 if (permissionChannel) setInterval(() => { try { permissionChannel.tick(); } catch { recordingFailure(); } }, 60_000).unref();
 const wantsHooks = provider === "antigravity" ||
   !session.runtime?.nativeUi &&
-  (Boolean(session.handoff?.policy) || session.nativeArgs === undefined) &&
+  (Boolean(session.handoff?.policy) || session.nativeArgs === undefined || (Boolean(session.threadId) && !session.nativeArgs.includes("--") && !session.nativeArgs.some(arg => arg === "--settings" || arg.startsWith("--settings=")))) &&
   (Boolean(session.handoff?.policy) || Boolean(session.team) || provider === "demo" || Boolean(permissionChannel) ||
     (provider === "claude" && config.attention.hooks.claude) ||
     (provider === "codex" && config.attention.hooks.codex));

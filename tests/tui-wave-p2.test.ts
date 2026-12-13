@@ -1,20 +1,21 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import test from "node:test";
-import type { ClientApi } from "../packages/host/src/client-api.js";
+import { HttpError, type ClientApi } from "../packages/host/src/client-api.js";
 import type { QueueDecision } from "../packages/host/src/decision-queue.js";
 import type { EntryHead } from "../packages/host/src/evidence/entry-types.js";
 import type { Mission } from "../packages/host/src/mission-types.js";
 import type { TeamRun } from "../packages/host/src/team-types.js";
 import type { BoardEntryCache } from "../packages/host/src/team-watch-board.js";
 import { runInteractiveTui } from "../packages/host/src/tui-cli.js";
+import { prepareLaunchMutation } from "../packages/host/src/tui-actions.js";
 import { matchSlashCommands } from "../packages/host/src/tui-commands.js";
-import { createTuiInputParser } from "../packages/host/src/tui-input.js";
+import { createTuiInputParser, MAX_BRACKETED_PASTE_BYTES } from "../packages/host/src/tui-input.js";
 import { renderTuiFrame } from "../packages/host/src/tui-render.js";
 import { buildOverlayView, createInitialTuiState, reduceTuiInput } from "../packages/host/src/tui-state.js";
 import { buildLiveSwarmStatusRow, buildTuiSwarmModel, executeSwarmSlashCommand } from "../packages/host/src/tui-swarm.js";
 import type { TuiHostSnapshot, TuiProjectChoice, TuiState } from "../packages/host/src/tui-types.js";
-import { expandComposerPrompt, foldComposerPaste, handleWaveP2SlashCommand } from "../packages/host/src/tui-wave-p2.js";
+import { expandComposerPrompt, expandSlashProseArg, foldComposerPaste, handleWaveP2SlashCommand } from "../packages/host/src/tui-wave-p2.js";
 import type { Session, WorkerState } from "../packages/host/src/types.js";
 import type { SoloSpriteRecord, Thread } from "../packages/host/src/wave-p1-types.js";
 import {
@@ -35,204 +36,100 @@ type ApiCallRecord = { method: string; path: string; body: unknown };
 class MockStdin extends EventEmitter {
   isTTY = true;
   rawModes: boolean[] = [];
-  setRawMode(flag: boolean) {
-    this.rawModes.push(flag);
-    return this;
-  }
-  resume() {
-    return this;
-  }
-  pause() {
-    return this;
-  }
-  setEncoding() {
-    return this;
-  }
-  destroy() {
-    return this;
-  }
+  setRawMode(flag: boolean) { this.rawModes.push(flag); return this; }
+  resume() { return this; }
+  pause() { return this; }
+  setEncoding() { return this; }
+  destroy() { return this; }
 }
 
 class MockStdout extends EventEmitter {
-  isTTY: boolean;
   columns = 120;
   rows = 34;
   chunks: string[] = [];
-  constructor(isTTY = true) {
-    super();
-    this.isTTY = isTTY;
-  }
+  constructor(public isTTY = true) { super(); }
   write(chunk: string | Uint8Array): boolean {
     this.chunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
     return true;
   }
-  output(): string {
-    return this.chunks.join("");
-  }
+  output(): string { return this.chunks.join(""); }
 }
 
 function makeProject(overrides: Partial<TuiProjectChoice> = {}): TuiProjectChoice {
   return {
-    key: "core:proj-1",
-    repoProjectId: "proj-1",
-    checkoutId: "proj-1",
-    groupId: "core",
-    groupName: "Core",
-    primary: true,
-    teamReady: true,
-    ...overrides,
+    key: "core:proj-1", repoProjectId: "proj-1", checkoutId: "proj-1", groupId: "core",
+    groupName: "Core", repoName: "Infinite", primary: true, teamReady: true, ...overrides,
   } as TuiProjectChoice;
 }
 
 function makeSession(overrides: Partial<Session & WorkerState> = {}): Session & Partial<WorkerState> {
-  const base = {
-    id: "sess-1",
-    projectId: "proj-1",
-    cwd: "/home/dev/projects/infinite",
-    provider: "codex",
-    model: "gpt-6.3-astra",
-    title: "Worker session",
-    createdAt: "2026-12-13T08:00:00.000Z",
-    status: "running",
-    contextVersion: 0,
-    context: "",
-    threadId: THREAD_UUID,
-  } satisfies Partial<Session & WorkerState>;
-  return { ...base, ...overrides } as unknown as Session & Partial<WorkerState>;
+  return {
+    id: "sess-1", projectId: "proj-1", cwd: "/home/dev/projects/infinite", provider: "codex",
+    model: "gpt-6.3-astra", title: "Worker session", createdAt: "2026-12-13T08:00:00.000Z",
+    status: "running", contextVersion: 0, context: "", threadId: THREAD_UUID, ...overrides,
+  } as unknown as Session & Partial<WorkerState>;
 }
 
 function makeSnapshot(overrides: Partial<TuiHostSnapshot> = {}): TuiHostSnapshot {
   return {
-    machineLabel: "cloud-host",
-    origin: "http://127.0.0.1:4100",
-    role: "owner",
-    defaultTeamProvider: "claude",
-    projects: [makeProject()],
-    board: { items: [] },
-    sessions: [makeSession()],
-    tasks: [],
-    decisionQueue: [],
-    ...overrides,
+    machineLabel: "cloud-host", origin: "http://127.0.0.1:4100", role: "owner", defaultTeamProvider: "claude",
+    projects: [makeProject()], board: { items: [] }, sessions: [makeSession()], tasks: [], decisionQueue: [], ...overrides,
   };
 }
 
 function makeMember(overrides: Record<string, unknown>): TeamRun["members"][number] {
   return {
-    memberId: "m-1",
-    role: "implementer",
-    title: "Worker",
-    sessionId: "sess-1",
-    provider: "codex",
-    revision: 1,
-    status: "running",
-    cwd: "/home/dev/projects/infinite",
-    baseCommit: "abcdef1",
-    prompt: "Implement slice",
-    cursor: 0,
-    ...overrides,
+    memberId: "m-1", role: "implementer", title: "Worker", sessionId: "sess-1", provider: "codex",
+    revision: 1, status: "running", cwd: "/home/dev/projects/infinite", baseCommit: "abcdef1",
+    prompt: "Implement slice", cursor: 0, ...overrides,
   } as unknown as TeamRun["members"][number];
 }
 
 function makeTeam(overrides: Partial<TeamRun> = {}): TeamRun {
-  const base = {
-    id: "team-alpha",
-    projectId: "proj-1",
-    title: "Swarm Board Implementation",
-    objective: "Ship TUI Swarm Board and Wave P2 controls",
-    status: "implementing",
-    provider: "claude",
-    revision: 1,
-    parallelism: 2,
-    createdAt: "2026-12-13T08:00:00.000Z",
-    updatedAt: "2026-12-13T08:05:00.000Z",
+  return {
+    id: "team-alpha", projectId: "proj-1", title: "Swarm Board Implementation",
+    objective: "Ship TUI Swarm Board and Wave P2 controls", status: "implementing", provider: "claude",
+    revision: 1, parallelism: 2, createdAt: "2026-12-13T08:00:00.000Z", updatedAt: "2026-12-13T08:05:00.000Z",
     members: [
       makeMember({ memberId: "coord", role: "project-manager", title: "Coordinator", sessionId: "sess-coord", provider: "claude" }),
       makeMember({ memberId: "sprite-dev", role: "implementer", title: "Sprite Coder", sessionId: "sess-sprite", provider: "codex", taskId: "task-board" }),
     ],
-    tasks: [
-      {
-        id: "task-board",
-        revision: 1,
-        title: "Render swarm board panes",
-        instructions: "Build 3-pane board renderer",
-        dependsOn: [],
-        memberId: "sprite-dev",
-        status: "running",
-        paths: ["packages/host/src/tui-swarm.ts"],
-        changedPaths: { paths: ["packages/host/src/tui-swarm.ts", "packages/host/src/tui-render.ts"], truncated: false },
-      },
-    ],
-    checks: [
-      {
-        revision: 1,
-        command: { command: "npm", args: ["test"] },
-        status: "passed",
-        exitCode: 0,
-        headCommit: "abcdef1234",
-        output: "14 passed",
-        startedAt: "2026-12-13T08:03:00.000Z",
-        finishedAt: "2026-12-13T08:04:00.000Z",
-      },
-    ],
-    decisions: [],
-  } satisfies Partial<TeamRun>;
-  return { ...base, ...overrides } as unknown as TeamRun;
+    tasks: [{
+      id: "task-board", revision: 1, title: "Render swarm board panes", instructions: "Build 3-pane board renderer",
+      dependsOn: [], memberId: "sprite-dev", status: "running", paths: ["packages/host/src/tui-swarm.ts"],
+      changedPaths: { paths: ["packages/host/src/tui-swarm.ts", "packages/host/src/tui-render.ts"], truncated: false },
+    }],
+    checks: [{
+      revision: 1, command: { command: "npm", args: ["test"] }, status: "passed", exitCode: 0,
+      headCommit: "abcdef1234", output: "14 passed", startedAt: "2026-12-13T08:03:00.000Z", finishedAt: "2026-12-13T08:04:00.000Z",
+    }],
+    decisions: [], ...overrides,
+  } as unknown as TeamRun;
 }
 
 function makeMission(overrides: Partial<Mission> = {}): Mission {
   return {
-    id: "mission-1",
-    projectId: "proj-1",
-    groupId: "core",
-    groupName: "Core",
-    repoProjectIds: ["proj-1"],
-    title: "Wave P2 Mission",
-    objective: "Deliver TUI features cleanly",
-    status: "running",
-    revision: 1,
-    createdAt: "2026-12-13T08:00:00.000Z",
-    updatedAt: "2026-12-13T08:05:00.000Z",
-    coordinator: { memberId: "mission-coord", sessionId: "sess-mcoord", status: "running" },
-    decisions: [],
-    ...overrides,
+    id: "mission-1", projectId: "proj-1", groupId: "core", groupName: "Core", repoProjectIds: ["proj-1"],
+    title: "Wave P2 Mission", objective: "Deliver TUI features cleanly", status: "running", revision: 1,
+    createdAt: "2026-12-13T08:00:00.000Z", updatedAt: "2026-12-13T08:05:00.000Z",
+    coordinator: { memberId: "mission-coord", sessionId: "sess-mcoord", status: "running" }, decisions: [], ...overrides,
   } as unknown as Mission;
 }
 
 function makeSprite(overrides: Partial<SoloSpriteRecord> = {}): SoloSpriteRecord {
   return {
-    id: "sprite-rec-1",
-    spriteName: "sprite-awake-1",
-    sessionId: "sess-sprite",
-    projectId: "proj-1",
-    provider: "codex",
-    state: "online",
-    previewUrl: "http://192.0.2.20:8080/preview",
-    estimatedActiveSpendUsd: 0.42,
-    createdAt: "2026-12-13T08:00:00.000Z",
-    updatedAt: "2026-12-13T08:05:00.000Z",
-    ...overrides,
+    id: "sprite-rec-1", spriteName: "sprite-awake-1", sessionId: "sess-sprite", projectId: "proj-1", provider: "codex",
+    state: "online", previewUrl: "http://192.0.2.20:8080/preview", estimatedActiveSpendUsd: 0.42,
+    createdAt: "2026-12-13T08:00:00.000Z", updatedAt: "2026-12-13T08:05:00.000Z", ...overrides,
   } as SoloSpriteRecord;
 }
 
 function makeEntry(overrides: Partial<EntryHead> = {}): EntryHead {
   return {
-    entryId: "entry-1",
-    scope: "run",
-    runId: "team-alpha",
-    revision: 1,
-    seq: 1,
-    state: "active",
-    at: "2026-12-13T08:04:00.000Z",
-    kind: "handoff",
-    authority: "claim",
-    author: "member",
-    authorRole: "implementer",
-    authorMemberId: "sprite-dev",
-    summary: "@coordinator Ready for review on tui-swarm.ts",
-    bodyBytes: 128,
-    paths: ["packages/host/src/tui-swarm.ts"],
-    unreadRequired: ["@coordinator"],
-    ...overrides,
+    entryId: "entry-1", scope: "run", runId: "team-alpha", revision: 1, seq: 1, state: "active",
+    at: "2026-12-13T08:04:00.000Z", kind: "handoff", authority: "claim", author: "member",
+    authorRole: "implementer", authorMemberId: "sprite-dev", summary: "@coordinator Ready for review on tui-swarm.ts",
+    bodyBytes: 128, paths: ["packages/host/src/tui-swarm.ts"], unreadRequired: ["@coordinator"], ...overrides,
   };
 }
 
@@ -249,7 +146,7 @@ function makeMockApi(handler: (call: ApiCallRecord) => unknown | Promise<unknown
 }
 
 test("matchSlashCommands finds all Wave P2 commands and aliases", () => {
-  for (const name of ["swarm", "hive", "side", "btw", "checkpoints", "rewind", "pr-watch"]) {
+  for (const name of ["swarm", "hive", "side", "btw", "checkpoints", "rewind", "auto-rotate", "pr-watch"]) {
     assert.ok(matchSlashCommands(name).length >= 1, `expected slash match for ${name}`);
   }
   assert.equal(matchSlashCommands("hive")[0]?.name, "swarm");
@@ -321,13 +218,28 @@ test("32 KiB+ paste auto-folds into composer chips, renders chip summary, pops o
   assert.equal(clearedByEsc.state.composer.chips?.length, 0);
   assert.match(clearedByEsc.state.statusNotice, /Cleared attachment chips/);
 
-  const hugePaste = "Z".repeat(520_000);
-  const multiFold = foldComposerPaste(base.composer, hugePaste);
+  const validTwoChipPaste = "Z".repeat(490_000);
+  const multiFold = foldComposerPaste(base.composer, validTwoChipPaste);
   assert.equal(multiFold.folded, true);
   assert.equal(multiFold.composer.chips?.length, 2);
   const expandedMulti = expandComposerPrompt("", multiFold.composer.chips);
-  assert.ok(expandedMulti.includes(hugePaste.slice(0, 480_000)));
-  assert.ok(expandedMulti.includes(hugePaste.slice(480_000)));
+  assert.ok(expandedMulti.includes(validTwoChipPaste.slice(0, 480_000)));
+  assert.ok(expandedMulti.includes(validTwoChipPaste.slice(480_000)));
+
+  const tooLargeSecond = foldComposerPaste(multiFold.composer, "Y".repeat(33_000));
+  assert.equal(tooLargeSecond.folded, false);
+  assert.equal(tooLargeSecond.rejected, true);
+  assert.match(tooLargeSecond.statusNotice ?? "", /512000/);
+
+  const overSingleCap = foldComposerPaste(base.composer, "Z".repeat(520_000));
+  assert.equal(overSingleCap.folded, false);
+  assert.equal(overSingleCap.rejected, true);
+  const rejectedViaReducer = reduceTuiInput(multiFold.composer ? { ...base, composer: multiFold.composer } : base, {
+    type: "text", text: "Q".repeat(35_000), pasted: true,
+  });
+  assert.equal(rejectedViaReducer.state.composer.text, "");
+  assert.equal(rejectedViaReducer.state.composer.chips?.length, 2);
+  assert.match(rejectedViaReducer.state.statusNotice, /512000/);
 });
 
 test("live swarm status row renders habitats, claim/receipt counts, pending decisions, and respects honesty rules", () => {
@@ -530,28 +442,17 @@ test("Alt+S opens 3-pane Swarm Board with j/k/Tab/p/z/o/Esc navigation, New divi
 
 test("Alt+J closes swarm board and cycles through waiting decisionQueue items and needs-input tasks", () => {
   const decision1 = {
-    key: "session:sess-1:perm-1",
-    kind: "session",
-    priority: 1,
+    key: "session:sess-1:perm-1", kind: "session", priority: 1,
     origin: { kind: "session", id: "sess-1", title: "Worker 1", projectId: "proj-1" },
-    projectName: "Infinite",
-    summary: "Approve file edit",
-    createdAt: "2026-12-13T08:00:00.000Z",
+    projectName: "Infinite", summary: "Approve file edit", createdAt: "2026-12-13T08:00:00.000Z",
     prompt: { id: "perm-1", title: "Edit file", detail: "Edit tui-swarm.ts", options: [{ id: "allow", label: "Allow" }], acceptsText: false },
   } as unknown as QueueDecision;
   const decision2 = {
-    key: "team:team-alpha:d1",
-    kind: "team",
-    priority: 2,
+    key: "team:team-alpha:d1", kind: "team", priority: 2,
     origin: { kind: "team", id: "team-alpha", title: "Swarm Board", projectId: "proj-1" },
-    projectName: "Infinite",
-    revision: 1,
-    held: false,
-    summary: "Choose deployment target",
-    createdAt: "2026-12-13T08:01:00.000Z",
+    projectName: "Infinite", revision: 1, held: false, summary: "Choose deployment target", createdAt: "2026-12-13T08:01:00.000Z",
     decision: { id: "d1", question: "Deploy target?", options: ["InfiniteBox", "Sprite"], answerMode: "single-select" },
   } as unknown as QueueDecision;
-
   const snapshot = makeSnapshot({
     decisionQueue: [decision1, decision2],
     tasks: [{ identity: "session:sess-3", kind: "session", id: "sess-3", title: "Needs input worker", projectLabel: "Infinite", bucket: "needs-input", needsInput: true, status: "running", updatedAt: "2026-12-13T08:02:00.000Z" } as unknown as TuiHostSnapshot["tasks"][number]],
@@ -591,69 +492,33 @@ test("Alt+J closes swarm board and cycles through waiting decisionQueue items an
 
 test("Wave P2 slash commands (/side, /checkpoints, /rewind, /pr-watch) call exact host APIs", async () => {
   const sideChat: SideChatRecord = {
-    id: "side-1",
-    threadId: THREAD_UUID,
-    sessionId: "sess-1",
-    projectId: "proj-1",
-    cwd: "/home/dev/projects/infinite",
-    provider: "codex",
-    pinnedBaseCommit: "abcdef1234567890",
-    readOnlyVerified: true,
-    createdAt: "2026-12-13T08:00:00.000Z",
-    updatedAt: "2026-12-13T08:05:00.000Z",
+    id: "side-1", threadId: THREAD_UUID, sessionId: "sess-1", projectId: "proj-1", cwd: "/home/dev/projects/infinite",
+    provider: "codex", pinnedBaseCommit: "abcdef1234567890", readOnlyVerified: true,
+    createdAt: "2026-12-13T08:00:00.000Z", updatedAt: "2026-12-13T08:05:00.000Z",
     turns: [
       { id: "st-u1", role: "user", text: "Why did tests fail?", at: "2026-12-13T08:01:00.000Z" },
       { id: "st-a1", role: "assistant", text: "Missing export in tui-render.ts", at: "2026-12-13T08:01:05.000Z" },
     ],
   };
   const checkpoint = {
-    id: "cp-2",
-    threadId: THREAD_UUID,
-    sessionId: "sess-1",
-    turnIndex: 2,
-    baselineCommit: "111111112222",
-    postTurnCommit: "333333334444",
-    turnFiles: [{ path: "packages/host/src/tui-swarm.ts", status: "M" }],
-    excludedExternalPaths: ["README.md"],
-    stale: false,
-    createdAt: "2026-12-13T08:02:00.000Z",
+    id: "cp-2", threadId: THREAD_UUID, sessionId: "sess-1", turnIndex: 2, baselineCommit: "111111112222",
+    postTurnCommit: "333333334444", turnFiles: [{ path: "packages/host/src/tui-swarm.ts", status: "M" }],
+    excludedExternalPaths: ["README.md"], stale: false, createdAt: "2026-12-13T08:02:00.000Z",
   } as unknown as TurnCheckpointRecord;
   const diffResult: TurnDiffResult = {
-    checkpointId: "cp-2",
-    threadId: THREAD_UUID,
-    turnIndex: 2,
-    baselineCommit: "111111112222",
-    postTurnCommit: "333333334444",
-    stale: false,
-    files: [{ path: "packages/host/src/tui-swarm.ts", status: "modified", patch: "+export function buildTuiSwarmModel() {}" }],
+    checkpointId: "cp-2", threadId: THREAD_UUID, turnIndex: 2, baselineCommit: "111111112222", postTurnCommit: "333333334444",
+    stale: false, files: [{ path: "packages/host/src/tui-swarm.ts", status: "modified", patch: "+export function buildTuiSwarmModel() {}" }],
     excludedExternalPaths: ["README.md"],
   };
   const rewindReceipt: ThreadRewindReceipt = {
-    id: "rw-1",
-    threadId: THREAD_UUID,
-    requestId: "req-1",
-    toTurnIndex: 1,
-    mode: "conversation-and-files",
-    restoredCommit: "111111112222",
-    invalidatedCheckpointIds: ["cp-2"],
-    invalidatedCheckReceiptIds: ["chk-9"],
-    summary: "Restored 1 tracked file from turn 1 baseline",
-    at: "2026-12-13T08:06:00.000Z",
+    id: "rw-1", threadId: THREAD_UUID, requestId: "req-1", toTurnIndex: 1, mode: "conversation-and-files",
+    restoredCommit: "111111112222", invalidatedCheckpointIds: ["cp-2"], invalidatedCheckReceiptIds: ["chk-9"],
+    summary: "Restored 1 tracked file from turn 1 baseline", at: "2026-12-13T08:06:00.000Z",
   } as unknown as ThreadRewindReceipt;
   const watch = {
-    id: "watch-9",
-    projectId: "proj-1",
-    threadId: THREAD_UUID,
-    repoSlug: "acme/infinite",
-    branch: "feature/wave-p2",
-    prNumber: 42,
-    active: true,
-    prePushConfirmed: true,
-    commentWakesEmitted: 0,
-    maxCommentWakes: 5,
-    pollIntervalMs: 300_000,
-    createdAt: "2026-12-13T08:05:00.000Z",
-    updatedAt: "2026-12-13T08:05:00.000Z",
+    id: "watch-9", projectId: "proj-1", threadId: THREAD_UUID, repoSlug: "acme/infinite", branch: "feature/wave-p2",
+    prNumber: 42, active: true, prePushConfirmed: true, commentWakesEmitted: 0, maxCommentWakes: 5,
+    pollIntervalMs: 300_000, createdAt: "2026-12-13T08:05:00.000Z", updatedAt: "2026-12-13T08:05:00.000Z",
   } as unknown as PrWatchRegistration;
 
   const { api, calls } = makeMockApi(({ method, path }) => {
@@ -700,11 +565,29 @@ test("Wave P2 slash commands (/side, /checkpoints, /rewind, /pr-watch) call exac
 
   res = await handleWaveP2SlashCommand(api, state, "rewind", "1 --files", "/rewind 1 --files");
   assert.equal(res.handled, true);
+  if (res.handled) state = res.state;
+  assert.equal(state.pendingRewind?.turnIndex, 1);
+  assert.equal(calls.some(c => c.path.endsWith("/rewind")), false);
+  assert.match(state.transcript.at(-1)?.lines.join("\n") ?? "", /\/home\/dev\/projects\/infinite/);
+  assert.match(state.transcript.at(-1)?.lines.join("\n") ?? "", /--files --yes/);
+
+  res = await handleWaveP2SlashCommand(api, state, "rewind", "1 --files", "/rewind 1 --files");
+  assert.equal(res.handled, true);
   if (res.handled) {
     assert.equal(res.refreshSnapshot, true);
     state = res.state;
   }
+  assert.equal(state.pendingRewind, null);
   assert.equal((calls.at(-1)?.body as { mode: string }).mode, "conversation-and-files");
+
+  res = await handleWaveP2SlashCommand(api, state, "rewind", "1 --files --yes", "/rewind 1 --files --yes");
+  assert.equal(res.handled, true);
+  assert.equal((calls.at(-1)?.body as { mode: string }).mode, "conversation-and-files");
+
+  await assert.rejects(
+    () => handleWaveP2SlashCommand(api, state, "rewind", "1 --files", "/rewind 1 --files", undefined, { tty: false }),
+    /Non-interactive \/rewind --files requires --yes/,
+  );
 
   res = await handleWaveP2SlashCommand(api, state, "rewind", "2 --conversation", "/rewind 2 --conversation");
   assert.equal((calls.at(-1)?.body as { mode: string }).mode, "conversation-only");
@@ -716,14 +599,10 @@ test("Wave P2 slash commands (/side, /checkpoints, /rewind, /pr-watch) call exac
 
   await handleWaveP2SlashCommand(api, state, "pr-watch", "acme/infinite feature/wave-p2 42 --confirm-pre-push", "/pr-watch acme/infinite feature/wave-p2 42 --confirm-pre-push");
   const watchBody = calls.at(-1)?.body as { projectId: string; threadId?: string; repoSlug: string; branch: string; prNumber: number; prePushConfirmed: boolean };
-  assert.deepEqual({ projectId: watchBody.projectId, threadId: watchBody.threadId, repoSlug: watchBody.repoSlug, branch: watchBody.branch, prNumber: watchBody.prNumber, prePushConfirmed: watchBody.prePushConfirmed }, {
-    projectId: "proj-1",
-    threadId: THREAD_UUID,
-    repoSlug: "acme/infinite",
-    branch: "feature/wave-p2",
-    prNumber: 42,
-    prePushConfirmed: true,
-  });
+  assert.deepEqual(
+    { projectId: watchBody.projectId, threadId: watchBody.threadId, repoSlug: watchBody.repoSlug, branch: watchBody.branch, prNumber: watchBody.prNumber, prePushConfirmed: watchBody.prePushConfirmed },
+    { projectId: "proj-1", threadId: THREAD_UUID, repoSlug: "acme/infinite", branch: "feature/wave-p2", prNumber: 42, prePushConfirmed: true },
+  );
 
   await handleWaveP2SlashCommand(api, state, "pr-watch", "off watch-9", "/pr-watch off watch-9");
   assert.equal(calls.at(-1)?.method, "DELETE");
@@ -837,8 +716,10 @@ test("runInteractiveTui integrates non-TTY /swarm --json and TTY Alt+S, Alt+J, /
     }
     if (path === "/board") return { items: [] };
     if (path === "/decision-queue") return { decisions: [decision], items: [decision] };
+    if (path === "/sessions" && method === "POST") return { id: "sess-new", title: "Inspect logs", status: "running" };
     if (path === "/sessions") return { sessions: [makeSession()] };
     if (path === "/sessions/sess-1") return makeSession();
+    if (path === "/sessions/sess-new") return makeSession({ id: "sess-new" });
     if (path === "/halt") return { host: null, projects: [] };
     if (path === "/fuse") return { host: { state: "closed" }, projects: [] };
     if (path === "/provider-accounts") return { accounts: [], instances: [], continuations: [], quotaPools: [] };
@@ -860,58 +741,26 @@ test("runInteractiveTui integrates non-TTY /swarm --json and TTY Alt+S, Alt+J, /
   type TuiRuntimeArg = NonNullable<Parameters<typeof runInteractiveTui>[5]>;
   const config = { origin: "http://127.0.0.1:4100", token: "test-token" } as TuiConfigArg;
   const nonTtyOut = new MockStdout(false);
-  const nonTtyIn = new MockStdin();
-  nonTtyIn.isTTY = false;
+  const nonTtyIn = Object.assign(new MockStdin(), { isTTY: false });
   let loggedJson = "";
   const origLog = console.log;
-  console.log = (...args: unknown[]) => {
-    loggedJson += args.map(String).join(" ");
-  };
+  console.log = (...args: unknown[]) => { loggedJson += args.map(String).join(" "); };
   try {
-    await runInteractiveTui(
-      api,
-      config,
-      "/home/dev/projects/infinite/config.json",
-      { "--json": true } as TuiOptionsArg,
-      ["/swarm"],
-      { input: nonTtyIn as unknown as TuiRuntimeArg["input"], output: nonTtyOut as unknown as TuiRuntimeArg["output"], pollIntervalMs: 60_000 },
-    );
-  } finally {
-    console.log = origLog;
-  }
+    await runInteractiveTui(api, config, "/home/dev/projects/infinite/config.json", { "--json": true } as TuiOptionsArg, ["/swarm"], { input: nonTtyIn as unknown as TuiRuntimeArg["input"], output: nonTtyOut as unknown as TuiRuntimeArg["output"], pollIntervalMs: 60_000 });
+  } finally { console.log = origLog; }
   const jsonParsed = JSON.parse(loggedJson.trim()) as { ok: boolean; swarm: { active: boolean; workerCount: number } };
   assert.equal(jsonParsed.ok, true);
   assert.equal(jsonParsed.swarm.active, true);
   assert.ok(jsonParsed.swarm.workerCount >= 2);
-
   const nonTtyPlainOut = new MockStdout(false);
-  await runInteractiveTui(
-    api,
-    config,
-    "/home/dev/projects/infinite/config.json",
-    {} as TuiOptionsArg,
-    ["/swarm"],
-    { input: nonTtyIn as unknown as TuiRuntimeArg["input"], output: nonTtyPlainOut as unknown as TuiRuntimeArg["output"], pollIntervalMs: 60_000 },
-  );
+  await runInteractiveTui(api, config, "/home/dev/projects/infinite/config.json", {} as TuiOptionsArg, ["/swarm"], { input: nonTtyIn as unknown as TuiRuntimeArg["input"], output: nonTtyPlainOut as unknown as TuiRuntimeArg["output"], pollIntervalMs: 60_000 });
   assert.ok(nonTtyPlainOut.output().includes("Swarm Board ·"));
-
   const ttyIn = new MockStdin();
   const ttyOut = new MockStdout(true);
-  const runPromise = runInteractiveTui(
-    api,
-    config,
-    "/home/dev/projects/infinite/config.json",
-    {} as TuiOptionsArg,
-    [],
-    { input: ttyIn as unknown as TuiRuntimeArg["input"], output: ttyOut as unknown as TuiRuntimeArg["output"], pollIntervalMs: 60_000 },
-  );
-
+  const runPromise = runInteractiveTui(api, config, "/home/dev/projects/infinite/config.json", {} as TuiOptionsArg, [], { input: ttyIn as unknown as TuiRuntimeArg["input"], output: ttyOut as unknown as TuiRuntimeArg["output"], pollIntervalMs: 60_000 });
   const waitUntil = async (pred: () => boolean, label: string) => {
     const deadline = Date.now() + 2500;
-    while (!pred()) {
-      if (Date.now() > deadline) throw new Error(`Timed out waiting for ${label}`);
-      await new Promise(resolve => setTimeout(resolve, 10));
-    }
+    while (!pred()) { if (Date.now() > deadline) throw new Error(`Timed out waiting for ${label}`); await new Promise(resolve => setTimeout(resolve, 10)); }
   };
 
   await waitUntil(() => ttyOut.output().length > 0, "initial TTY frame");
@@ -924,6 +773,200 @@ test("runInteractiveTui integrates non-TTY /swarm --json and TTY Alt+S, Alt+J, /
   ttyIn.emit("data", Buffer.from("/btw Alias check\r"));
   await waitUntil(() => calls.some(c => c.method === "POST" && c.path === `/threads/${THREAD_UUID}/side`), "/btw POST");
 
+  ttyIn.emit("data", Buffer.from("\x04"));
+  await runPromise;
+});
+
+test("bounded 512 KiB bracketed paste preserves tabs/newlines, strips unsafe C0, and discards overflow", () => {
+  const parse = createTuiInputParser();
+  const withTabs = "all:\n\t@echo\tok\x00\x07\x0b\x7f\r\nend";
+  assert.deepEqual(parse(`\x1b[200~${withTabs}\x1b[201~`), [{ type: "text", text: "all:\n\t@echo\tok\nend", pasted: true }]);
+
+  const folded = foldComposerPaste(createInitialTuiState(makeSnapshot()).composer, "\tline\n".repeat(7000));
+  assert.equal(folded.folded, true);
+  assert.ok(folded.chip?.content.startsWith("\tline\n"));
+  assert.ok(expandComposerPrompt("Fix Makefile", folded.composer.chips).includes("\tline\n"));
+
+  const multiByteOverflow = "🚀".repeat(128_001);
+  assert.ok(Buffer.byteLength(multiByteOverflow, "utf8") > MAX_BRACKETED_PASTE_BYTES);
+  const overflowTokens = parse(`\x1b[200~${multiByteOverflow.slice(0, 260_000)}`);
+  assert.equal(overflowTokens.length, 1);
+  assert.equal(overflowTokens[0]?.type, "paste-error");
+  assert.deepEqual(parse("extra overflow chunk without end"), []);
+  assert.deepEqual(parse("\x1b[201~after"), [{ type: "text", text: "after", pasted: false }]);
+
+  const errReduced = reduceTuiInput(createInitialTuiState(makeSnapshot()), overflowTokens[0]!);
+  assert.match(errReduced.state.statusNotice, /512000/);
+  assert.equal(errReduced.state.transcript.at(-1)?.authority, "error");
+});
+
+test("/rewind enforces target-project guard, two-step --files confirm, /auto-rotate, and non-TTY refusal", async () => {
+  let threadAutoRotate = false;
+  const { api, calls } = makeMockApi(({ method, path, body }) => {
+    if (method === "GET" && path === `/threads/${THREAD_UUID}`) return { id: THREAD_UUID, projectId: "proj-1", activeSessionId: "sess-1", sessionIds: ["sess-1"], autoRotateEnabled: threadAutoRotate };
+    if (method === "PUT" && path === `/threads/${THREAD_UUID}`) {
+      threadAutoRotate = Boolean((body as { autoRotateEnabled: boolean }).autoRotateEnabled);
+      return { id: THREAD_UUID, projectId: "proj-1", activeSessionId: "sess-1", sessionIds: ["sess-1"], autoRotateEnabled: threadAutoRotate };
+    }
+    if (method === "POST" && path === `/threads/${THREAD_UUID}/rewind`) {
+      const b = body as { requestId: string; turnIndex: number; mode: string };
+      return { id: "rw-guard", requestId: b.requestId, threadId: THREAD_UUID, sessionId: "sess-1", toTurnIndex: b.turnIndex, mode: b.mode, invalidatedCheckpointIds: [], invalidatedCheckReceiptIds: [], rewoundAt: "2026-12-13T08:10:00.000Z", summary: "ok" };
+    }
+    throw new Error(`Unexpected: ${method} ${path}`);
+  });
+
+  const twoProjSnapshot = makeSnapshot({
+    projects: [makeProject(), makeProject({ key: "core:proj-2", repoProjectId: "proj-2", checkoutId: "proj-2", primary: false })],
+    sessions: [makeSession({ id: "sess-1", projectId: "proj-1", status: "running" })],
+  });
+  const emptyProj2 = createInitialTuiState(twoProjSnapshot, { selectedProjectKey: "core:proj-2" });
+  await assert.rejects(() => handleWaveP2SlashCommand(api, emptyProj2, "rewind", "1 --files --yes", "/rewind 1 --files --yes"), /No active session or thread/);
+  const crossFocused: TuiState = { ...emptyProj2, selectedSessionId: "sess-1", activeThread: { id: THREAD_UUID, projectId: "proj-1", activeSessionId: "sess-1", sessionIds: ["sess-1"] } as unknown as Thread };
+  await assert.rejects(() => handleWaveP2SlashCommand(api, crossFocused, "rewind", "1 --files --yes", "/rewind 1 --files --yes"), /belongs to project "proj-1", not selected project "proj-2"/);
+  assert.equal(calls.some(c => c.path.endsWith("/rewind")), false);
+
+  const proj1State: TuiState = { ...createInitialTuiState(twoProjSnapshot, { selectedProjectKey: "core:proj-1" }), selectedSessionId: "sess-1", activeThread: { id: THREAD_UUID, projectId: "proj-1", activeSessionId: "sess-1", sessionIds: ["sess-1"], autoRotateEnabled: false } as unknown as Thread };
+  const statusRes = await handleWaveP2SlashCommand(api, proj1State, "auto-rotate", "", "/auto-rotate");
+  assert.equal(statusRes.handled, true);
+  if (statusRes.handled) assert.match(statusRes.state.statusNotice, /is off/);
+  const onRes = await handleWaveP2SlashCommand(api, proj1State, "auto-rotate", "on", "/auto-rotate on");
+  if (onRes.handled) { assert.equal(onRes.state.activeThread?.autoRotateEnabled, true); assert.match(onRes.state.statusNotice, /enabled/); }
+  await handleWaveP2SlashCommand(api, proj1State, "auto-rotate", "off", "/auto-rotate off");
+  assert.deepEqual(calls.slice(-2).map(c => ({ method: c.method, body: c.body })), [{ method: "PUT", body: { autoRotateEnabled: true } }, { method: "PUT", body: { autoRotateEnabled: false } }]);
+});
+
+test("folded paste chips expand on prose commands without flag injection, refuse non-prose commands, --json /swarm redacts secrets, and /retry replays wave-p2 mutations", async () => {
+  const spriteBait = "--sprite --provider codex --model bad-model --effort xhigh\n" + "log line\n".repeat(4500);
+  const base = createInitialTuiState(makeSnapshot(), { selectedProjectKey: "core:proj-1" });
+  const withChip = reduceTuiInput(base, { type: "text", text: spriteBait, pasted: true }).state;
+  const chipCount = withChip.composer.chips?.length ?? 0;
+  assert.ok(chipCount > 0);
+  for (const cmd of ["/switch codex", "/move cloud", "/rewind 1", "/side", "/side show", "/side promote 1", "/queue", "/queue list", "/queue rm 1", "/queue promote 1"]) {
+    const typed = reduceTuiInput(withChip, { type: "text", text: cmd, pasted: false }).state;
+    const submitted = reduceTuiInput(typed, { type: "key", key: "enter" });
+    assert.equal(submitted.effects.some(e => e.kind === "run-command"), false, cmd);
+    assert.match(submitted.state.statusNotice, /apply only to prompt commands/, cmd);
+    assert.equal(submitted.state.composer.chips?.length, chipCount, cmd);
+    assert.equal(submitted.state.composer.text, cmd);
+  }
+  for (const cmd of ["/session codex Analyze", "/side Explain this log", "/queue Follow-up check", "/team --provider claude Build X"]) {
+    const typed = reduceTuiInput(withChip, { type: "text", text: cmd, pasted: false }).state;
+    const submitted = reduceTuiInput(typed, { type: "key", key: "enter" });
+    assert.equal(submitted.effects[0]?.kind, "run-command", cmd);
+    if (submitted.effects[0]?.kind === "run-command") {
+      assert.equal(submitted.effects[0].arg.includes("--sprite"), false, cmd);
+      assert.equal(submitted.effects[0].chips?.length, chipCount, cmd);
+    }
+  }
+
+  let failWatch = true; let failPromote = true; let failRewind = true;
+  const sideChat: SideChatRecord = { id: "s1", threadId: THREAD_UUID, sessionId: "sess-1", projectId: "proj-1", cwd: "/home/dev/projects/infinite", provider: "codex", pinnedBaseCommit: "abcdef12", readOnlyVerified: true, createdAt: "2026-12-13T08:00:00.000Z", updatedAt: "2026-12-13T08:01:00.000Z", turns: [{ id: "st-a1", role: "assistant", text: "Answer", at: "2026-12-13T08:01:00.000Z" }] };
+  const secretEntry = makeEntry({ entryId: "e-sec", seq: 9, summary: "Steer https://alice:pw123@ci.example/job?token=tok1#frag Bearer secretTok sk-proj-999 ghp_abc123 github_pat_xyz99 xoxb-111-aaa password=hunter2&key=k9" });
+  const { api, calls } = makeMockApi(({ method, path }) => {
+    if (path === "/me") return { role: "owner", machine: { label: "cloud-host" }, projects: [{ id: "proj-1", name: "Infinite" }] };
+    if (path === "/project-groups") return { groups: [{ id: "core", name: "Core", repos: [{ projectId: "proj-1", name: "Infinite", path: "/home/dev/projects/infinite", checkouts: [{ projectId: "proj-1", name: "Infinite", path: "/home/dev/projects/infinite", primary: true, teamReady: true }] }] }], suggestions: [] };
+    if (path === "/board") return { items: [] };
+    if (path === "/decision-queue") return { decisions: [] };
+    if (path === "/projects/proj-1/team") return { hostSetup: { ready: true }, team: { establishChecks: true } };
+    if (path === "/sessions" && method === "POST") return { id: "sess-new", title: "Analyze", status: "running" };
+    if (path === "/sessions") return { sessions: [makeSession()] };
+    if (path === "/sessions/sess-1") return makeSession();
+    if (path === "/sessions/sess-new") return makeSession({ id: "sess-new", threadId: THREAD_UUID });
+    if (path === "/sessions/sess-new/followups" && method === "POST") return { paused: false, items: [{ id: "fu-1", text: "Follow-up check", mode: "queue", createdAt: "2026-12-13T08:05:00.000Z" }] };
+    if (path === "/sessions/sess-new/followups") return { paused: false, items: [] };
+    if (path === "/halt") return { host: null, projects: [] };
+    if (path === "/fuse") return { host: { state: "closed" }, projects: [] };
+    if (path === "/provider-accounts") return { accounts: [], instances: [], continuations: [], quotaPools: [] };
+    if (path === "/teams?view=list") return { teams: [makeTeam()] };
+    if (path === "/missions") return { missions: [] };
+    if (path === "/solo-sprites") return { sprites: [makeSprite({ previewUrl: "https://u:p@sp-1.sprites.dev:8080/ui?token=url_sec_777#h" })] };
+    if (path.startsWith("/teams/team-alpha/entries?")) return { entries: [secretEntry], cursor: 9, more: false };
+    if (path === "/threads") return { threads: [{ id: THREAD_UUID, projectId: "proj-1", activeSessionId: "sess-1", sessionIds: ["sess-1", "sess-new"] }] };
+    if (path === `/threads/${THREAD_UUID}/side` && method === "POST") return { sideChat, turn: sideChat.turns[0]! };
+    if (path === `/threads/${THREAD_UUID}/side` && method === "GET") return { sideChat };
+    if (path === "/pr-watch" && method === "POST") { if (failWatch) { failWatch = false; throw new HttpError(503, "busy"); } return { id: "w1", projectId: "proj-1", repoSlug: "acme/infinite", branch: "main", prNumber: 9, prePushConfirmed: true, maxCommentWakes: 10, pollIntervalMs: 120000 }; }
+    if (path === `/threads/${THREAD_UUID}/side/promote` && method === "POST") { if (failPromote) { failPromote = false; throw new HttpError(503, "busy"); } return { sideChat, promoted: { mode: "steer", requestId: "ok" } }; }
+    if (path === `/threads/${THREAD_UUID}/rewind` && method === "POST") { if (failRewind) { failRewind = false; throw new HttpError(503, "busy"); } return { id: "rw1", requestId: "ok", threadId: THREAD_UUID, sessionId: "sess-1", toTurnIndex: 1, mode: "conversation-and-files", invalidatedCheckpointIds: [], invalidatedCheckReceiptIds: [], rewoundAt: "2026-12-13T08:10:00.000Z", summary: "ok" }; }
+    return {};
+  });
+
+  const teamArg = expandSlashProseArg("team", "--provider claude Build X", [{ id: "dq-1", kind: "diff-quote", label: "Diff #1", content: "--provider codex --sprite\n+fix", byteLength: 32 }]);
+  const teamMut = await prepareLaunchMutation(api, base, teamArg, { mode: "team" });
+  const teamBody = teamMut.body as { provider: string; objective: string };
+  assert.equal(teamBody.provider, "claude");
+  assert.ok(teamBody.objective.includes("Build X") && teamBody.objective.includes("--provider codex --sprite"));
+
+  type TuiOpts = Parameters<typeof runInteractiveTui>[3];
+  type TuiRt = NonNullable<Parameters<typeof runInteractiveTui>[5]>;
+  const cfg = { origin: "http://127.0.0.1:4100", token: "t" } as Parameters<typeof runInteractiveTui>[1];
+  const nonTtyIn = Object.assign(new MockStdin(), { isTTY: false });
+  const prevExit = process.exitCode;
+  let captured = "";
+  const origLog = console.log;
+  console.log = (...args: unknown[]) => { captured = args.map(String).join(" "); };
+  try {
+    await runInteractiveTui(api, cfg, "/home/dev/projects/infinite/config.json", { "--json": true } as TuiOpts, ["/swarm"], { input: nonTtyIn as unknown as TuiRt["input"], output: new MockStdout(false) as unknown as TuiRt["output"], pollIntervalMs: 60_000 });
+    const swarmOut = JSON.parse(captured) as { ok: boolean; swarm: { roster: { previewUrl?: string }[]; posts: { summary: string }[] } };
+    assert.equal(swarmOut.ok, true);
+    assert.equal("transcript" in swarmOut, false);
+    assert.equal("snapshot" in swarmOut, false);
+    assert.equal(swarmOut.swarm.roster.find(r => r.previewUrl)?.previewUrl, "https://sp-1.sprites.dev:8080/ui");
+    for (const secret of ["pw123", "tok1", "frag", "secretTok", "sk-proj-999", "ghp_abc123", "github_pat_xyz99", "xoxb-111-aaa", "hunter2", "k9", "url_sec_777"]) {
+      assert.equal(captured.includes(secret), false, `secret ${secret} leaked in --json /swarm`);
+    }
+
+    await runInteractiveTui(api, cfg, "/home/dev/projects/infinite/config.json", { "--json": true } as TuiOpts, ["/rewind 1 --files"], { input: nonTtyIn as unknown as TuiRt["input"], output: new MockStdout(false) as unknown as TuiRt["output"], pollIntervalMs: 60_000 });
+    assert.equal((JSON.parse(captured) as { ok: boolean }).ok, false);
+    assert.equal(calls.some(c => c.path.endsWith("/rewind")), false);
+  } finally {
+    console.log = origLog;
+    process.exitCode = prevExit;
+  }
+
+  const ttyIn = new MockStdin();
+  const ttyOut = new MockStdout(true);
+  const waitUntil = async (pred: () => boolean, label: string) => {
+    const deadline = Date.now() + 2500;
+    while (!pred()) { if (Date.now() > deadline) throw new Error(`Timed out: ${label}`); await new Promise(r => setTimeout(r, 10)); }
+  };
+  const runPromise = runInteractiveTui(api, cfg, "/home/dev/projects/infinite/config.json", {} as TuiOpts, [], { input: ttyIn as unknown as TuiRt["input"], output: ttyOut as unknown as TuiRt["output"], pollIntervalMs: 60_000 });
+  await waitUntil(() => ttyOut.output().length > 0, "boot");
+  const outAfterBoot = ttyOut.output().length;
+  ttyIn.emit("data", Buffer.from(`\x1b[200~${spriteBait}\x1b[201~/session codex Analyze\r`));
+  await waitUntil(() => ttyOut.output().slice(outAfterBoot).includes("Started session"), "session confirmed");
+  const sessBody = calls.find(c => c.method === "POST" && c.path === "/sessions")!.body as { provider: string; executionLocation?: string; model?: string; prompt: string };
+  assert.equal(sessBody.provider, "codex");
+  assert.equal(sessBody.executionLocation, undefined);
+  assert.equal(sessBody.model, undefined);
+  assert.ok(sessBody.prompt.includes("Analyze") && sessBody.prompt.includes("--sprite"));
+
+  const outBeforeSide = ttyOut.output().length;
+  ttyIn.emit("data", Buffer.from(`\x1b[200~${spriteBait}\x1b[201~/side Explain this log\r`));
+  await waitUntil(() => ttyOut.output().slice(outBeforeSide).includes("Side answer [#1]"), "side answer");
+  const sideBody = calls.find(c => c.method === "POST" && c.path === `/threads/${THREAD_UUID}/side`)!.body as { question: string };
+  assert.ok(sideBody.question.includes("Explain this log") && sideBody.question.includes("--sprite"));
+
+  const outBeforeQueue = ttyOut.output().length;
+  ttyIn.emit("data", Buffer.from(`\x1b[200~${spriteBait}\x1b[201~/queue Follow-up check\r`));
+  await waitUntil(() => ttyOut.output().slice(outBeforeQueue).includes("Queued next-turn follow-up"), "queue followup");
+  const queueBody = calls.find(c => c.method === "POST" && c.path === "/sessions/sess-new/followups")!.body as { text: string };
+  assert.ok(queueBody.text.includes("Follow-up check") && queueBody.text.includes("--sprite"));
+
+  for (const [cmd, path, unconfirmedText, confirmedText] of [
+    ["/pr-watch acme/infinite main 9 --confirm-pre-push\r", "/pr-watch", "for register PR watch", "Watching PR acme/infinite#9"],
+    ["/side promote 1 --steer Apply\r", `/threads/${THREAD_UUID}/side/promote`, "for promote side answer", "Promoted side answer 1"],
+    ["/rewind 1 --files --yes\r", `/threads/${THREAD_UUID}/rewind`, "for rewind thread", "Rewound thread"],
+  ] as const) {
+    const outBefore = ttyOut.output().length;
+    ttyIn.emit("data", Buffer.from(cmd));
+    await waitUntil(() => ttyOut.output().slice(outBefore).includes(unconfirmedText), `${cmd} lock`);
+    const outBeforeRetry = ttyOut.output().length;
+    ttyIn.emit("data", Buffer.from("/retry\r"));
+    await waitUntil(() => ttyOut.output().slice(outBeforeRetry).includes(confirmedText), `${cmd} retry`);
+    const postCalls = calls.filter(c => c.method === "POST" && c.path === path).slice(-2);
+    assert.equal(postCalls.length, 2);
+    assert.deepEqual(postCalls[0]!.body, postCalls[1]!.body);
+  }
   ttyIn.emit("data", Buffer.from("\x04"));
   await runPromise;
 });

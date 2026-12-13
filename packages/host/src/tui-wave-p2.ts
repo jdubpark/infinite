@@ -2,8 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { ClientApi } from "./client-api.js";
 import { appendTuiCells, cleanTuiText, shortTuiId, tuiCell } from "./tui-helpers.js";
 import { selectedProjectOf } from "./tui-project-helpers.js";
-import type { TuiComposerState, TuiState } from "./tui-types.js";
-import { resolveCurrentSessionId } from "./tui-wave-p1.js";
+import type { TuiComposerState, TuiPendingMutation, TuiPendingRewind, TuiState, TuiTranscriptCell } from "./tui-types.js";
 import type { Thread } from "./wave-p1-types.js";
 import {
   renderComposerPromptWithChips,
@@ -18,10 +17,31 @@ import {
   type TurnDiffResult,
 } from "./wave-p2-types.js";
 
+export const MAX_COMPOSER_PASTE_BYTES = 512_000;
 const MAX_CHIP_CONTENT_BYTES = 480_000;
 const REPO_SLUG_REGEX = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const pinnedRequestIds = new Map<string, string>();
+
+export interface WaveP2CommandOptions {
+  tty?: boolean;
+  json?: boolean;
+  forPendingQueue?: boolean;
+  chips?: readonly ComposerQuoteChip[];
+}
+
+export type WaveP2CommandPlan =
+  | { handled: false }
+  | { handled: true; kind: "state"; state: TuiState; refreshSnapshot?: boolean }
+  | { handled: true; kind: "mutation"; mutation: TuiPendingMutation; clearPendingRewind?: boolean; pinKey?: string };
+
+export function composerChipsByteLength(chips?: readonly ComposerQuoteChip[]): number {
+  return (chips ?? []).reduce((sum, chip) => sum + chip.byteLength, 0);
+}
+
+export function recordTuiPasteError(state: TuiState, message: string): TuiState {
+  return appendTuiCells({ ...state, statusNotice: message }, [tuiCell("error", message)]);
+}
 
 function isPermanentRefusalError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
@@ -72,11 +92,21 @@ function splitPasteChunks(text: string): string[] {
 export function foldComposerPaste(
   composer: TuiComposerState,
   text: string,
-): { composer: TuiComposerState; folded: boolean; chip?: ComposerQuoteChip; statusNotice?: string } {
+): { composer: TuiComposerState; folded: boolean; rejected?: boolean; chip?: ComposerQuoteChip; statusNotice?: string } {
+  const existing = composer.chips ?? [];
+  const existingBytes = composerChipsByteLength(existing);
+  const incomingBytes = Buffer.byteLength(text, "utf8");
+  if (incomingBytes > MAX_COMPOSER_PASTE_BYTES || existingBytes + incomingBytes > MAX_COMPOSER_PASTE_BYTES) {
+    return {
+      composer,
+      folded: false,
+      rejected: true,
+      statusNotice: `Paste rejected: total composer attachment bytes cannot exceed ${MAX_COMPOSER_PASTE_BYTES} bytes (${existingBytes} bytes already attached).`,
+    };
+  }
   if (!shouldAutoFoldPaste(text)) {
     return { composer, folded: false };
   }
-  const existing = composer.chips ?? [];
   const nextChips = [...existing];
   const chunks = splitPasteChunks(text);
   let lastChip: ComposerQuoteChip | undefined;
@@ -129,55 +159,191 @@ export function expandComposerPrompt(text: string, chips?: readonly ComposerQuot
   return renderComposerPromptWithChips(text, chips ?? []);
 }
 
-async function resolveThreadId(api: ClientApi, state: TuiState, signal?: AbortSignal): Promise<string> {
-  const sessionId = resolveCurrentSessionId(state);
-  if (
+export function expandSlashProseArg(
+  name: string,
+  trimmedArg: string,
+  chips?: readonly ComposerQuoteChip[],
+): string {
+  if (!chips?.length) return trimmedArg;
+  if (name === "team") {
+    const flagMatch = /^--provider\s+(\S+)(?:\s+([\s\S]*))?$/.exec(trimmedArg);
+    if (flagMatch) {
+      return `--provider ${flagMatch[1]} ${expandComposerPrompt((flagMatch[2] ?? "").trim(), chips)}`;
+    }
+  }
+  return expandComposerPrompt(trimmedArg, chips);
+}
+
+interface ResolvedThreadTarget {
+  threadId: string;
+  sessionId?: string;
+  projectId?: string;
+  cwd?: string;
+}
+
+function selectedProjectIdOf(state: TuiState): string | undefined {
+  const direct = (state as TuiState & { selectedProjectId?: unknown }).selectedProjectId;
+  if (typeof direct === "string" && direct.trim()) return direct.trim();
+  const project = selectedProjectOf(state);
+  return project ? (project.checkoutId ?? project.repoProjectId) : undefined;
+}
+
+function explicitSessionIdOf(state: TuiState): string | undefined {
+  if (state.focus?.kind === "session") return state.focus.id;
+  if (state.selectedSessionId) return state.selectedSessionId;
+  if (state.activeThread?.activeSessionId) return state.activeThread.activeSessionId;
+  if (state.openPrompt?.kind === "session") return state.openPrompt.sessionId;
+  if (state.snapshot.focusedDetail?.kind === "session") return state.snapshot.focusedDetail.session.id;
+  return undefined;
+}
+
+function assertTargetProjectMatch(
+  selectedProjectId: string | undefined,
+  actualProjectId: string | undefined,
+  label: string,
+): void {
+  if (selectedProjectId && actualProjectId && actualProjectId !== selectedProjectId) {
+    throw new Error(
+      `${label} belongs to project "${cleanTuiText(actualProjectId)}", not selected project "${cleanTuiText(selectedProjectId)}". Switch project or focus a session in the target project.`,
+    );
+  }
+}
+
+async function resolveThreadTarget(
+  api: ClientApi,
+  state: TuiState,
+  signal?: AbortSignal,
+  options?: { requireExplicitOrActive?: boolean },
+): Promise<ResolvedThreadTarget> {
+  const selectedProjectId = selectedProjectIdOf(state);
+  let sessionId = explicitSessionIdOf(state);
+  if (!sessionId && !state.focus) {
+    const standalone = state.snapshot.sessions.filter(
+      item => !item.team && !item.managedBy && (item.status === "running" || item.status === "starting"),
+    );
+    if (selectedProjectId) {
+      const inProject = standalone.filter(item => item.projectId === selectedProjectId);
+      if (inProject.length === 1) {
+        sessionId = inProject[0]!.id;
+      } else if (inProject.length === 0 && standalone.length > 0 && !state.activeThread) {
+        throw new Error(
+          `No active session or thread in selected project "${cleanTuiText(selectedProjectId)}". Focus or start a session in that project first.`,
+        );
+      }
+    } else if (standalone.length === 1) {
+      sessionId = standalone[0]!.id;
+    }
+  }
+
+  const detailSession = state.snapshot.focusedDetail?.kind === "session" && (!sessionId || state.snapshot.focusedDetail.session.id === sessionId)
+    ? state.snapshot.focusedDetail.session
+    : undefined;
+  const snapSession = sessionId ? state.snapshot.sessions.find(item => item.id === sessionId) : undefined;
+  const knownSession = detailSession ?? snapSession;
+  assertTargetProjectMatch(selectedProjectId, knownSession?.projectId, knownSession ? `Session ${shortTuiId(knownSession.id)}` : "Session");
+
+  const activeThreadMatches = Boolean(
     state.activeThread?.id &&
     (!sessionId ||
       state.activeThread.activeSessionId === sessionId ||
-      state.activeThread.sessionIds.includes(sessionId))
-  ) {
-    return state.activeThread.id;
+      state.activeThread.sessionIds.includes(sessionId)),
+  );
+  if (activeThreadMatches && state.activeThread) {
+    assertTargetProjectMatch(selectedProjectId, state.activeThread.projectId, `Thread ${shortTuiId(state.activeThread.id)}`);
+    return {
+      threadId: state.activeThread.id,
+      sessionId: sessionId ?? state.activeThread.activeSessionId,
+      projectId: state.activeThread.projectId ?? knownSession?.projectId,
+      cwd: state.activeThread.cwd ?? knownSession?.cwd,
+    };
   }
-  if (state.snapshot.focusedDetail?.kind === "session" && state.snapshot.focusedDetail.session.threadId) {
-    if (!sessionId || state.snapshot.focusedDetail.session.id === sessionId) {
-      return state.snapshot.focusedDetail.session.threadId;
+
+  if (knownSession?.threadId) {
+    return {
+      threadId: knownSession.threadId,
+      sessionId: knownSession.id,
+      projectId: knownSession.projectId,
+      cwd: knownSession.cwd,
+    };
+  }
+
+  if (sessionId) {
+    const fetchedSession = await api
+      .json<{ threadId?: string; projectId?: string; cwd?: string }>(`/sessions/${encodeURIComponent(sessionId)}`, undefined, signal)
+      .catch(() => undefined);
+    assertTargetProjectMatch(selectedProjectId, fetchedSession?.projectId, `Session ${shortTuiId(sessionId)}`);
+    if (fetchedSession?.threadId) {
+      return {
+        threadId: fetchedSession.threadId,
+        sessionId,
+        projectId: fetchedSession.projectId ?? knownSession?.projectId,
+        cwd: fetchedSession.cwd ?? knownSession?.cwd,
+      };
     }
   }
-  if (sessionId) {
-    const fromSnapshot = state.snapshot.sessions.find(item => item.id === sessionId);
-    if (fromSnapshot?.threadId) return fromSnapshot.threadId;
-    const fetchedSession = await api
-      .json<{ threadId?: string }>(`/sessions/${encodeURIComponent(sessionId)}`, undefined, signal)
-      .catch(() => undefined);
-    if (fetchedSession?.threadId) return fetchedSession.threadId;
+
+  if (options?.requireExplicitOrActive && !sessionId && !state.activeThread) {
+    throw new Error(
+      selectedProjectId
+        ? `No active session or thread selected in project "${cleanTuiText(selectedProjectId)}". Focus a session on a thread first.`
+        : "No active thread found. Focus a session on a thread first.",
+    );
   }
+
   const threadsReply = await api
     .json<{ threads: Thread[] } | Thread[]>("/threads", undefined, signal)
     .catch(() => ({ threads: [] as Thread[] }));
   const threads = Array.isArray(threadsReply) ? threadsReply : (threadsReply.threads ?? []);
   if (sessionId) {
     const matched = threads.find(t => t.activeSessionId === sessionId || t.sessionIds.includes(sessionId));
-    if (matched) return matched.id;
-  } else if (threads.length === 1) {
-    return threads[0]!.id;
+    if (matched) {
+      assertTargetProjectMatch(selectedProjectId, matched.projectId, `Thread ${shortTuiId(matched.id)}`);
+      return {
+        threadId: matched.id,
+        sessionId,
+        projectId: matched.projectId ?? knownSession?.projectId,
+        cwd: matched.cwd ?? knownSession?.cwd,
+      };
+    }
+  } else if (!options?.requireExplicitOrActive && !selectedProjectId && threads.length === 1) {
+    const only = threads[0]!;
+    return { threadId: only.id, sessionId: only.activeSessionId, projectId: only.projectId, cwd: only.cwd };
+  } else if (state.activeThread?.id) {
+    assertTargetProjectMatch(selectedProjectId, state.activeThread.projectId, `Thread ${shortTuiId(state.activeThread.id)}`);
+    return {
+      threadId: state.activeThread.id,
+      sessionId: state.activeThread.activeSessionId,
+      projectId: state.activeThread.projectId,
+      cwd: state.activeThread.cwd,
+    };
   }
-  throw new Error("No active thread found. Focus a session on a thread first.");
+  throw new Error(
+    selectedProjectId
+      ? `No active thread found for selected project "${cleanTuiText(selectedProjectId)}". Focus a session on a thread first.`
+      : "No active thread found. Focus a session on a thread first.",
+  );
 }
 
 function resolveOptionalThreadIdSync(state: TuiState): string | undefined {
-  const sessionId = resolveCurrentSessionId(state);
+  const selectedProjectId = selectedProjectIdOf(state);
+  const sessionId = explicitSessionIdOf(state);
   if (state.activeThread?.id && UUID_REGEX.test(state.activeThread.id)) {
-    return state.activeThread.id;
+    if (!selectedProjectId || !state.activeThread.projectId || state.activeThread.projectId === selectedProjectId) {
+      return state.activeThread.id;
+    }
   }
   if (state.snapshot.focusedDetail?.kind === "session" && state.snapshot.focusedDetail.session.threadId) {
-    if (UUID_REGEX.test(state.snapshot.focusedDetail.session.threadId)) {
-      return state.snapshot.focusedDetail.session.threadId;
+    const detailSession = state.snapshot.focusedDetail.session;
+    const detailThreadId = detailSession.threadId;
+    if (detailThreadId && UUID_REGEX.test(detailThreadId) && (!selectedProjectId || !detailSession.projectId || detailSession.projectId === selectedProjectId)) {
+      return detailThreadId;
     }
   }
   if (sessionId) {
     const found = state.snapshot.sessions.find(item => item.id === sessionId);
-    if (found?.threadId && UUID_REGEX.test(found.threadId)) return found.threadId;
+    if (found?.threadId && UUID_REGEX.test(found.threadId) && (!selectedProjectId || !found.projectId || found.projectId === selectedProjectId)) {
+      return found.threadId;
+    }
   }
   return undefined;
 }
@@ -202,14 +368,15 @@ function formatSideChatLines(sideChat: SideChatRecord | null): string[] {
   return lines;
 }
 
-async function handleSideCommand(
+async function planSideCommand(
   api: ClientApi,
   state: TuiState,
   trimmedArg: string,
   commandLabel: string,
   signal?: AbortSignal,
-): Promise<TuiState> {
-  const threadId = await resolveThreadId(api, state, signal);
+  options?: WaveP2CommandOptions,
+): Promise<Extract<WaveP2CommandPlan, { handled: true }>> {
+  const { threadId } = await resolveThreadTarget(api, state, signal);
   const tokens = trimmedArg ? trimmedArg.split(/\s+/) : [];
   const sub = (tokens[0] ?? "").toLowerCase();
 
@@ -223,10 +390,14 @@ async function handleSideCommand(
     const headline = reply.sideChat
       ? `Side chat on thread ${shortTuiId(threadId)} (${reply.sideChat.turns.length} turns)`
       : `Side chat on thread ${shortTuiId(threadId)} (empty)`;
-    return appendTuiCells(
-      { ...state, statusNotice: headline },
-      [tuiCell("owner-input", commandLabel), tuiCell("host-receipt", headline, lines, `thread:${threadId}`)],
-    );
+    return {
+      handled: true,
+      kind: "state",
+      state: appendTuiCells(
+        { ...state, statusNotice: headline },
+        [tuiCell("owner-input", commandLabel), tuiCell("host-receipt", headline, lines, `thread:${threadId}`)],
+      ),
+    };
   }
 
   if (sub === "promote") {
@@ -261,38 +432,39 @@ async function handleSideCommand(
     }
     const note = noteParts.join(" ").trim();
     const promoteKey = JSON.stringify(["side-promote", threadId, target.id, mode, note]);
-    const promoted = await withPinnedRequestId(promoteKey, requestId =>
-      api.json<{ sideChat: SideChatRecord; promoted: { mode: string; requestId: string } }>(
-        `/threads/${encodeURIComponent(threadId)}/side/promote`,
-        {
-          requestId,
-          sideTurnId: target.id,
-          mode,
-          ...(note ? { note } : {}),
-        },
-        signal,
-        undefined,
-        "POST",
-      ),
-    );
-    const headline = `Promoted side answer ${targetToken} to main chat (${promoted.promoted.mode})`;
-    return appendTuiCells(
-      { ...state, statusNotice: headline },
-      [
-        tuiCell("owner-input", commandLabel),
-        tuiCell("host-receipt", headline, [cleanTuiText(target.text).slice(0, 240)], `thread:${threadId}`),
-      ],
-    );
+    const requestId = options?.forPendingQueue ? randomUUID() : (pinnedRequestIds.get(promoteKey) ?? randomUUID());
+    const mutation: TuiPendingMutation = {
+      requestId,
+      label: `promote side answer ${targetToken} (${mode})`,
+      endpoint: `/threads/${encodeURIComponent(threadId)}/side/promote`,
+      method: "POST",
+      body: {
+        requestId,
+        sideTurnId: target.id,
+        mode,
+        ...(note ? { note } : {}),
+      },
+      waveP2Format: "side-promote",
+      waveP2Meta: {
+        threadId,
+        targetToken,
+        previewText: cleanTuiText(target.text).slice(0, 240),
+        pinKey: promoteKey,
+      },
+      restoreDraftOnRefusal: commandLabel,
+    };
+    return { handled: true, kind: "mutation", mutation, pinKey: promoteKey };
   }
 
   if (trimmedArg.length > 24_000) {
     throw new Error("Side question must be at most 24,000 characters.");
   }
-  const askKey = JSON.stringify(["side-ask", threadId, trimmedArg]);
+  const question = options?.chips?.length ? expandComposerPrompt(trimmedArg, options.chips) : trimmedArg;
+  const askKey = JSON.stringify(["side-ask", threadId, question]);
   const reply = await withPinnedRequestId(askKey, requestId =>
     api.json<{ sideChat: SideChatRecord; turn: SideChatTurn }>(
       `/threads/${encodeURIComponent(threadId)}/side`,
-      { requestId, question: trimmedArg },
+      { requestId, question },
       signal,
       undefined,
       "POST",
@@ -304,10 +476,14 @@ async function handleSideCommand(
     ...reply.turn.text.split(/\r?\n/).filter(Boolean).slice(0, 12),
     `Promote with /side promote ${Math.max(1, assistantIndex)}`,
   ];
-  return appendTuiCells(
-    { ...state, statusNotice: headline },
-    [tuiCell("owner-input", commandLabel), tuiCell("host-receipt", headline, lines, `thread:${threadId}`)],
-  );
+  return {
+    handled: true,
+    kind: "state",
+    state: appendTuiCells(
+      { ...state, statusNotice: headline },
+      [tuiCell("owner-input", commandLabel), tuiCell("host-receipt", headline, lines, `thread:${threadId}`)],
+    ),
+  };
 }
 
 function parseTurnIndex(raw: string, usage: string): number {
@@ -328,7 +504,7 @@ async function handleCheckpointsCommand(
   commandLabel: string,
   signal?: AbortSignal,
 ): Promise<TuiState> {
-  const threadId = await resolveThreadId(api, state, signal);
+  const { threadId } = await resolveThreadTarget(api, state, signal);
   const tokens = trimmedArg ? trimmedArg.split(/\s+/) : [];
   if (tokens.length === 1 || (tokens.length === 2 && tokens[0]?.toLowerCase() === "diff")) {
     const rawTurn = tokens.length === 2 ? tokens[1]! : tokens[0]!;
@@ -383,19 +559,21 @@ async function handleCheckpointsCommand(
   );
 }
 
-async function handleRewindCommand(
+async function planRewindCommand(
   api: ClientApi,
   state: TuiState,
   trimmedArg: string,
   commandLabel: string,
   signal?: AbortSignal,
-): Promise<TuiState> {
+  options?: WaveP2CommandOptions,
+): Promise<Extract<WaveP2CommandPlan, { handled: true }>> {
   const tokens = trimmedArg ? trimmedArg.split(/\s+/) : [];
   if (!tokens.length) {
-    throw new Error("Usage: /rewind <turnIndex> [--files|--conversation]");
+    throw new Error("Usage: /rewind <turnIndex> [--files|--conversation] [--yes]");
   }
   let turnArg: string | undefined;
   let mode: ThreadRewindMode | undefined;
+  let confirmedFlag = false;
   for (const token of tokens) {
     if (token === "--files" || token === "--conversation-and-files") {
       if (mode && mode !== "conversation-and-files") {
@@ -411,61 +589,100 @@ async function handleRewindCommand(
       mode = "conversation-only";
       continue;
     }
+    if (token === "--yes" || token === "--confirm") {
+      confirmedFlag = true;
+      continue;
+    }
     if (token.startsWith("-")) {
-      throw new Error(`Unknown /rewind option "${cleanTuiText(token)}". Use --files or --conversation.`);
+      throw new Error(`Unknown /rewind option "${cleanTuiText(token)}". Use --files, --conversation, or --yes.`);
     }
     if (turnArg !== undefined) {
-      throw new Error("Usage: /rewind <turnIndex> [--files|--conversation]");
+      throw new Error("Usage: /rewind <turnIndex> [--files|--conversation] [--yes]");
     }
     turnArg = token;
   }
   if (turnArg === undefined) {
-    throw new Error("Usage: /rewind <turnIndex> [--files|--conversation]");
+    throw new Error("Usage: /rewind <turnIndex> [--files|--conversation] [--yes]");
   }
-  const turnIndex = parseTurnIndex(turnArg, "Usage: /rewind <turnIndex> [--files|--conversation]");
+  const turnIndex = parseTurnIndex(turnArg, "Usage: /rewind <turnIndex> [--files|--conversation] [--yes]");
   const resolvedMode: ThreadRewindMode = mode ?? "conversation-only";
-  const threadId = await resolveThreadId(api, state, signal);
+  const target = await resolveThreadTarget(api, state, signal, { requireExplicitOrActive: true });
 
-  const rewindKey = JSON.stringify(["rewind", threadId, turnIndex, resolvedMode]);
-  const receipt = await withPinnedRequestId(rewindKey, requestId =>
-    api.json<ThreadRewindReceipt>(
-      `/threads/${encodeURIComponent(threadId)}/rewind`,
-      { requestId, turnIndex, mode: resolvedMode },
-      signal,
-      undefined,
-      "POST",
-    ),
-  );
+  if (resolvedMode === "conversation-and-files" && !confirmedFlag) {
+    const isInteractive = options?.tty !== false && !options?.json;
+    if (!isInteractive) {
+      throw new Error("Non-interactive /rewind --files requires --yes or --confirm to overwrite checkout files.");
+    }
+    const matchesPending = Boolean(
+      state.pendingRewind &&
+        state.pendingRewind.mode === "conversation-and-files" &&
+        state.pendingRewind.threadId === target.threadId &&
+        state.pendingRewind.turnIndex === turnIndex &&
+        (!target.sessionId || !state.pendingRewind.sessionId || state.pendingRewind.sessionId === target.sessionId) &&
+        (!target.projectId || !state.pendingRewind.projectId || state.pendingRewind.projectId === target.projectId),
+    );
+    if (!matchesPending) {
+      const projectChoice = selectedProjectOf(state);
+      const projectLabel = projectChoice
+        ? `${projectChoice.repoName}${projectChoice.checkoutName && projectChoice.checkoutName !== projectChoice.repoName ? ` (${projectChoice.checkoutName})` : ""}`
+        : (target.projectId ?? "target project");
+      const checkoutPath = target.cwd ?? projectChoice?.sourceSummary ?? target.projectId ?? "checkout";
+      const pendingRewind: TuiPendingRewind = {
+        threadId: target.threadId,
+        sessionId: target.sessionId ?? "",
+        projectId: target.projectId ?? "",
+        ...(target.cwd ? { cwd: target.cwd } : {}),
+        turnIndex,
+        mode: "conversation-and-files",
+      };
+      const headline = `Confirm file rewind to turn #${turnIndex} on thread ${shortTuiId(target.threadId)}`;
+      const lines = [
+        `Thread: ${target.threadId}${target.sessionId ? ` · Session: ${target.sessionId}` : ""}`,
+        `Project: ${projectLabel}${target.projectId ? ` (${target.projectId})` : ""} · Path: ${checkoutPath}`,
+        `Turn: #${turnIndex} (conversation-and-files)`,
+        `Run /rewind ${turnIndex} --files --yes or repeat /rewind ${turnIndex} --files to confirm.`,
+      ];
+      return {
+        handled: true,
+        kind: "state",
+        state: appendTuiCells(
+          {
+            ...state,
+            pendingRewind,
+            statusNotice: `Confirm /rewind ${turnIndex} --files: run /rewind ${turnIndex} --files --yes or repeat /rewind ${turnIndex} --files.`,
+          },
+          [tuiCell("owner-input", commandLabel), tuiCell("system-notice", headline, lines, `thread:${target.threadId}`)],
+        ),
+      };
+    }
+  }
 
-  const lines = [
-    receipt.summary,
-    `Mode: ${receipt.mode} · to turn #${receipt.toTurnIndex}`,
-    ...(receipt.restoredCommit ? [`Restored commit: ${receipt.restoredCommit}`] : []),
-    ...(receipt.invalidatedCheckpointIds.length
-      ? [`Marked stale checkpoints: ${receipt.invalidatedCheckpointIds.length}`]
-      : []),
-    ...(receipt.invalidatedCheckReceiptIds.length
-      ? [`Invalidated check receipts: ${receipt.invalidatedCheckReceiptIds.join(", ")}`]
-      : []),
-  ];
-  const headline = `Rewound thread ${shortTuiId(threadId)} to turn #${receipt.toTurnIndex} (${receipt.mode})`;
-  return appendTuiCells(
-    { ...state, statusNotice: headline },
-    [tuiCell("owner-input", commandLabel), tuiCell("host-receipt", headline, lines, `thread:${threadId}`)],
-  );
+  const rewindKey = JSON.stringify(["rewind", target.threadId, turnIndex, resolvedMode]);
+  const requestId = options?.forPendingQueue ? randomUUID() : (pinnedRequestIds.get(rewindKey) ?? randomUUID());
+  const mutation: TuiPendingMutation = {
+    requestId,
+    label: `rewind thread ${shortTuiId(target.threadId)} to turn #${turnIndex} (${resolvedMode})`,
+    endpoint: `/threads/${encodeURIComponent(target.threadId)}/rewind`,
+    method: "POST",
+    body: { requestId, turnIndex, mode: resolvedMode },
+    waveP2Format: "rewind",
+    waveP2Meta: { threadId: target.threadId, pinKey: rewindKey },
+  };
+  return { handled: true, kind: "mutation", mutation, clearPendingRewind: Boolean(state.pendingRewind), pinKey: rewindKey };
 }
 
-async function handlePrWatchCommand(
+async function planPrWatchCommand(
   api: ClientApi,
   state: TuiState,
   trimmedArg: string,
   commandLabel: string,
   signal?: AbortSignal,
-): Promise<TuiState> {
+  options?: WaveP2CommandOptions,
+): Promise<Extract<WaveP2CommandPlan, { handled: true }>> {
   const tokens = trimmedArg ? trimmedArg.split(/\s+/) : [];
   const sub = (tokens[0] ?? "").toLowerCase();
   const project = selectedProjectOf(state);
-  const projectId = project ? (project.checkoutId ?? project.repoProjectId) : undefined;
+  const projectId = selectedProjectIdOf(state) ?? (project ? (project.checkoutId ?? project.repoProjectId) : undefined);
 
   if (!trimmedArg || sub === "list") {
     const query = projectId ? `?projectId=${encodeURIComponent(projectId)}` : "";
@@ -477,10 +694,14 @@ async function handlePrWatchCommand(
         )
       : ["No PR watchers registered."];
     const headline = `PR watchers (${watches.length})`;
-    return appendTuiCells(
-      { ...state, statusNotice: headline },
-      [tuiCell("owner-input", commandLabel), tuiCell("host-receipt", headline, lines)],
-    );
+    return {
+      handled: true,
+      kind: "state",
+      state: appendTuiCells(
+        { ...state, statusNotice: headline },
+        [tuiCell("owner-input", commandLabel), tuiCell("host-receipt", headline, lines)],
+      ),
+    };
   }
 
   if (sub === "off") {
@@ -498,10 +719,14 @@ async function handlePrWatchCommand(
     const headline = result.removed
       ? `Stopped PR watcher ${cleanTuiText(id)}`
       : `PR watcher ${cleanTuiText(id)} was not active`;
-    return appendTuiCells(
-      { ...state, statusNotice: headline },
-      [tuiCell("owner-input", commandLabel), tuiCell("host-receipt", headline)],
-    );
+    return {
+      handled: true,
+      kind: "state",
+      state: appendTuiCells(
+        { ...state, statusNotice: headline },
+        [tuiCell("owner-input", commandLabel), tuiCell("host-receipt", headline)],
+      ),
+    };
   }
 
   let prePushConfirmed = false;
@@ -532,32 +757,167 @@ async function handlePrWatchCommand(
   const prNumber = Number(rawPr);
   const threadId = resolveOptionalThreadIdSync(state);
   const watchKey = JSON.stringify(["pr-watch", projectId, threadId ?? "", repoSlug, branch, prNumber, prePushConfirmed]);
-  const registration = await withPinnedRequestId(watchKey, requestId =>
-    api.json<PrWatchRegistration>(
-      "/pr-watch",
+  const requestId = options?.forPendingQueue ? randomUUID() : (pinnedRequestIds.get(watchKey) ?? randomUUID());
+  const mutation: TuiPendingMutation = {
+    requestId,
+    label: `register PR watch ${repoSlug}#${prNumber}`,
+    endpoint: "/pr-watch",
+    method: "POST",
+    body: {
+      requestId,
+      projectId,
+      ...(threadId ? { threadId } : {}),
+      repoSlug,
+      branch,
+      prNumber,
+      prePushConfirmed,
+    },
+    waveP2Format: "pr-watch",
+    waveP2Meta: { pinKey: watchKey },
+    restoreDraftOnRefusal: commandLabel,
+  };
+  return { handled: true, kind: "mutation", mutation, pinKey: watchKey };
+}
+
+async function handleAutoRotateCommand(
+  api: ClientApi,
+  state: TuiState,
+  trimmedArg: string,
+  commandLabel: string,
+  signal?: AbortSignal,
+): Promise<TuiState> {
+  const sub = trimmedArg.trim().toLowerCase();
+  if (sub !== "" && sub !== "status" && sub !== "on" && sub !== "off") {
+    throw new Error("Usage: /auto-rotate [on|off]");
+  }
+  const { threadId } = await resolveThreadTarget(api, state, signal, { requireExplicitOrActive: true });
+
+  if (sub === "" || sub === "status") {
+    let thread: Thread | undefined;
+    try {
+      thread = await api.json<Thread>(`/threads/${encodeURIComponent(threadId)}`, undefined, signal);
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        error.message.startsWith("Unexpected request:") &&
+        state.activeThread?.id === threadId &&
+        typeof state.activeThread.autoRotateEnabled === "boolean"
+      ) {
+        thread = state.activeThread;
+      } else {
+        throw error;
+      }
+    }
+    const enabled = Boolean(thread.autoRotateEnabled);
+    const headline = `Auto-rotation is ${enabled ? "on" : "off"} on thread ${shortTuiId(threadId)}`;
+    return appendTuiCells(
       {
-        requestId,
-        projectId,
-        ...(threadId ? { threadId } : {}),
-        repoSlug,
-        branch,
-        prNumber,
-        prePushConfirmed,
+        ...state,
+        ...(thread.id ? { activeThread: thread } : {}),
+        statusNotice: headline,
       },
-      signal,
-      undefined,
-      "POST",
-    ),
+      [
+        tuiCell("owner-input", commandLabel),
+        tuiCell("host-receipt", headline, [`Thread ${threadId} · autoRotateEnabled=${enabled}`], `thread:${threadId}`),
+      ],
+    );
+  }
+
+  const enabled = sub === "on";
+  const updated = await api.json<Thread>(
+    `/threads/${encodeURIComponent(threadId)}`,
+    { autoRotateEnabled: enabled },
+    signal,
+    undefined,
+    "PUT",
   );
+  const confirmed = typeof updated?.autoRotateEnabled === "boolean" ? updated.autoRotateEnabled : enabled;
+  const headline = `Auto-rotation ${confirmed ? "enabled" : "disabled"} on thread ${shortTuiId(threadId)}`;
+  return appendTuiCells(
+    {
+      ...state,
+      ...(updated && typeof updated.id === "string" ? { activeThread: updated } : {}),
+      statusNotice: headline,
+    },
+    [
+      tuiCell("owner-input", commandLabel),
+      tuiCell("host-receipt", headline, [`Thread ${threadId} · autoRotateEnabled=${confirmed}`], `thread:${threadId}`),
+    ],
+  );
+}
+
+export function formatWaveP2MutationOutcome(
+  mutation: TuiPendingMutation,
+  result: unknown,
+): { cell: TuiTranscriptCell; statusNotice: string } {
+  if (mutation.waveP2Format === "rewind") {
+    const receipt = result as ThreadRewindReceipt;
+    const threadId = receipt.threadId || mutation.waveP2Meta?.threadId || "";
+    const lines = [
+      receipt.summary,
+      `Mode: ${receipt.mode} · to turn #${receipt.toTurnIndex}`,
+      ...(receipt.restoredCommit ? [`Restored commit: ${receipt.restoredCommit}`] : []),
+      ...(receipt.invalidatedCheckpointIds.length
+        ? [`Marked stale checkpoints: ${receipt.invalidatedCheckpointIds.length}`]
+        : []),
+      ...(receipt.invalidatedCheckReceiptIds.length
+        ? [`Invalidated check receipts: ${receipt.invalidatedCheckReceiptIds.join(", ")}`]
+        : []),
+    ];
+    const headline = `Rewound thread ${shortTuiId(threadId)} to turn #${receipt.toTurnIndex} (${receipt.mode})`;
+    return { cell: tuiCell("host-receipt", headline, lines, `thread:${threadId}`), statusNotice: headline };
+  }
+  if (mutation.waveP2Format === "side-promote") {
+    const promoted = result as { sideChat: SideChatRecord; promoted: { mode: string; requestId: string } };
+    const threadId = promoted.sideChat?.threadId || mutation.waveP2Meta?.threadId || "";
+    const targetToken = mutation.waveP2Meta?.targetToken ?? "answer";
+    const preview = mutation.waveP2Meta?.previewText;
+    const headline = `Promoted side answer ${targetToken} to main chat (${promoted.promoted.mode})`;
+    return {
+      cell: tuiCell("host-receipt", headline, preview ? [preview] : [], threadId ? `thread:${threadId}` : undefined),
+      statusNotice: headline,
+    };
+  }
+  const registration = result as PrWatchRegistration;
   const headline = `Watching PR ${registration.repoSlug}#${registration.prNumber} (${registration.branch})`;
   const lines = [
     `Watcher ID: ${registration.id}`,
     `Pre-push confirmed: ${registration.prePushConfirmed ? "yes" : "no"} · max wakes: ${registration.maxCommentWakes} · poll: ${Math.round(registration.pollIntervalMs / 1000)}s`,
   ];
-  return appendTuiCells(
-    { ...state, statusNotice: headline },
-    [tuiCell("owner-input", commandLabel), tuiCell("host-receipt", headline, lines)],
-  );
+  return { cell: tuiCell("host-receipt", headline, lines), statusNotice: headline };
+}
+
+export async function planWaveP2SlashCommand(
+  api: ClientApi,
+  state: TuiState,
+  name: string,
+  trimmedArg: string,
+  commandLabel: string,
+  signal?: AbortSignal,
+  options?: WaveP2CommandOptions,
+): Promise<WaveP2CommandPlan> {
+  switch (name) {
+    case "side":
+      return planSideCommand(api, state, trimmedArg, commandLabel, signal, options);
+    case "checkpoints":
+      return {
+        handled: true,
+        kind: "state",
+        state: await handleCheckpointsCommand(api, state, trimmedArg, commandLabel, signal),
+      };
+    case "rewind":
+      return planRewindCommand(api, state, trimmedArg, commandLabel, signal, options);
+    case "pr-watch":
+      return planPrWatchCommand(api, state, trimmedArg, commandLabel, signal, options);
+    case "auto-rotate":
+      return {
+        handled: true,
+        kind: "state",
+        state: await handleAutoRotateCommand(api, state, trimmedArg, commandLabel, signal),
+      };
+    default:
+      return { handled: false };
+  }
 }
 
 export async function handleWaveP2SlashCommand(
@@ -567,25 +927,29 @@ export async function handleWaveP2SlashCommand(
   trimmedArg: string,
   commandLabel: string,
   signal?: AbortSignal,
+  options?: WaveP2CommandOptions,
 ): Promise<{ handled: true; state: TuiState; refreshSnapshot?: boolean } | { handled: false }> {
-  switch (name) {
-    case "side": {
-      const nextState = await handleSideCommand(api, state, trimmedArg, commandLabel, signal);
-      return { handled: true, state: nextState };
-    }
-    case "checkpoints": {
-      const nextState = await handleCheckpointsCommand(api, state, trimmedArg, commandLabel, signal);
-      return { handled: true, state: nextState };
-    }
-    case "rewind": {
-      const nextState = await handleRewindCommand(api, state, trimmedArg, commandLabel, signal);
-      return { handled: true, state: nextState, refreshSnapshot: true };
-    }
-    case "pr-watch": {
-      const nextState = await handlePrWatchCommand(api, state, trimmedArg, commandLabel, signal);
-      return { handled: true, state: nextState };
-    }
-    default:
-      return { handled: false };
+  const plan = await planWaveP2SlashCommand(api, state, name, trimmedArg, commandLabel, signal, options);
+  if (!plan.handled) return { handled: false };
+  if (plan.kind === "state") {
+    return { handled: true, state: plan.state, ...(plan.refreshSnapshot ? { refreshSnapshot: true } : {}) };
   }
+  const mutation = plan.mutation;
+  const pinKey = plan.pinKey ?? mutation.requestId;
+  const result = await withPinnedRequestId(pinKey, requestId => {
+    const body = mutation.body && typeof mutation.body === "object"
+      ? { ...(mutation.body as Record<string, unknown>), requestId }
+      : mutation.body;
+    return api.json<unknown>(mutation.endpoint, body, signal, mutation.headers, mutation.method);
+  });
+  const formatted = formatWaveP2MutationOutcome(mutation, result);
+  const baseState = plan.clearPendingRewind ? { ...state, pendingRewind: null } : state;
+  return {
+    handled: true,
+    state: appendTuiCells(
+      { ...baseState, statusNotice: formatted.statusNotice },
+      [tuiCell("owner-input", commandLabel), formatted.cell],
+    ),
+    ...(mutation.waveP2Format === "rewind" ? { refreshSnapshot: true } : {}),
+  };
 }

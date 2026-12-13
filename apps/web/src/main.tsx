@@ -661,7 +661,7 @@ function SessionView({
         if (screen.current && body.current && screen.current.getBoundingClientRect().bottom > body.current.getBoundingClientRect().bottom + 1)
           setFollowing(false);
       }}>
-        {tab === "chat" ? <Conversation id={id} /> : tab === "files" ? <ProjectFiles id={id} online={connected && view.fresh} /> : tab === "terminal" ? (
+        {tab === "chat" ? <Conversation id={id} controlId={control.owned.current?.id} /> : tab === "files" ? <ProjectFiles id={id} online={connected && view.fresh} /> : tab === "terminal" ? (
           <TerminalView id={id} readOnly={managedLocked} terminalSize={session.terminalSize} />
         ) : tab === "context" ? (
           <Context session={session} me={me} connected={connected && view.fresh} />

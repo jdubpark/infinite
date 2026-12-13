@@ -220,6 +220,7 @@ export interface SoloSpriteRecord {
 }
 
 export interface SoloSpriteBudgetStatus {
+  monthKey?: string;
   monthlyCapUsd: number;
   currentMonthSpendUsd: number;
   remainingBudgetUsd: number;

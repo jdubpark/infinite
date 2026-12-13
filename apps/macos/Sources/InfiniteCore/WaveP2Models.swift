@@ -383,12 +383,27 @@ public struct SwarmHabitatBadge: Equatable, Sendable, Identifiable {
         return digits.isEmpty ? spriteName : "Sprite \(digits)"
     }
 
-    private static func validatedPreviewURL(_ raw: String) -> URL? {
+    public static func validatedPreviewURL(_ raw: String) -> URL? {
         guard !raw.isEmpty, let url = URL(string: raw), let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https" else {
+              scheme == "http" || scheme == "https", url.user == nil, url.password == nil,
+              let host = url.host?.lowercased(), !host.isEmpty else {
             return nil
         }
-        return url
+        let testHost = host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]" || isDocumentationIPv4(host)
+        let spriteHost = isDNSName(host) && [".sprites.app", ".sprites.dev", ".fly.dev"].contains { host.hasSuffix($0) && host.count > $0.count }
+        return testHost || (scheme == "https" && spriteHost) ? url : nil
+    }
+
+    private static func isDocumentationIPv4(_ host: String) -> Bool {
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count == 4, parts[0] == "192", parts[1] == "0", parts[2] == "2", let last = Int(parts[3]) else { return false }
+        return (0...255).contains(last) && String(last) == parts[3]
+    }
+
+    private static func isDNSName(_ host: String) -> Bool {
+        host.split(separator: ".", omittingEmptySubsequences: false).allSatisfy { label in
+            !label.isEmpty && label.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
+        }
     }
 
     public static func resolve(sessionValue: JSON?, me: JSON, connected: Bool, spriteOrdinal: Int = 2) -> SwarmHabitatBadge {
@@ -450,6 +465,35 @@ public struct SwarmHabitatBadge: Equatable, Sendable, Identifiable {
             return [resolve(sessionValue: nil, me: me, connected: connected, spriteOrdinal: 2)]
         }
         return result
+    }
+}
+
+public struct WaveP2RequestPins: Equatable, Sendable {
+    private struct Pin: Equatable, Sendable {
+        var payload: String
+        var requestId: String
+    }
+
+    private var pins: [String: Pin] = [:]
+
+    public init() {}
+
+    public mutating func requestId(_ operation: String, payload: String) -> String {
+        if let pin = pins[operation], pin.payload == payload { return pin.requestId }
+        let requestId = UUID().uuidString.lowercased()
+        pins[operation] = Pin(payload: payload, requestId: requestId)
+        return requestId
+    }
+
+    public mutating func settle(_ operation: String, payload: String, error: Error? = nil) {
+        guard pins[operation]?.payload == payload else { return }
+        if let error, !Self.isTerminalRefusal(error) { return }
+        pins[operation] = nil
+    }
+
+    public static func isTerminalRefusal(_ error: Error) -> Bool {
+        guard let desktopError = error as? DesktopError, desktopError.code != "control-lost", desktopError.code != "control-busy" else { return false }
+        return (400..<500).contains(desktopError.status) && desktopError.status != 408 && desktopError.status != 429
     }
 }
 

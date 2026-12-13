@@ -435,9 +435,9 @@ export class SoloSpriteSessionRuntime {
 
   noteSpriteState(record: SoloSpriteRecord): void {
     this.applySpriteRecord(record);
-    if (record.state === "cold" || record.state === "warm") {
+    if (record.state === "cold" || record.state === "warm" || record.state === "held") {
       this.clearIdleSleepTimer();
-      if (record.state === "cold" && this.execSocket?.isOpen()) {
+      if ((record.state === "cold" || record.state === "held") && this.execSocket?.isOpen()) {
         this.intentionalDisconnect = true;
         this.detachExecSocket();
       }
@@ -479,8 +479,6 @@ export class SoloSpriteSessionRuntime {
     this.initialPromptLaunched = true;
     this.execSocket = socket;
     this.reconnectAttempts = 0;
-    if (socket.execSessionId && socket.execSessionId !== this.execSessionId) await this.captureExecSessionId(socket.execSessionId);
-
     this.execUnsubscribers.push(
       socket.onSessionId(id => { void this.captureExecSessionId(id); }),
       socket.onData(chunk => {
@@ -496,6 +494,7 @@ export class SoloSpriteSessionRuntime {
         this.handleExecSocketClosed();
       }),
     );
+    if (socket.execSessionId && socket.execSessionId !== this.execSessionId) await this.captureExecSessionId(socket.execSessionId);
   }
 
   private async captureExecSessionId(id: string): Promise<void> {
@@ -656,6 +655,7 @@ export class SoloSpriteSessionRuntime {
       throw new SoloSpriteRefusal("unsupported", this.spriteRecord?.holdReason ?? `Solo Sprite "${this.spriteName}" is ${this.spriteState}`);
     }
     await this.attachExecSocket(Boolean(this.execSessionId));
+    if (this.state.status !== "starting") return this.getState(false);
     this.state = {
       ...this.state,
       status: workerLifecycle.transition(this.state.status, "running"),

@@ -88,6 +88,7 @@ interface StoredThread {
   completed: Record<string, string>;
   redispatch?: { sessionId: string; requestId: string };
   discardedTurnKeys?: string[];
+  consumedHandoffEchoes?: Record<string, string[]>;
 }
 
 function turnDedupeKeys(sessionId: string, input: { id?: string; seq?: number; requestId?: string; role: string }): string[] {
@@ -105,18 +106,32 @@ function appendTurn(record: StoredThread, input: RecordThreadTurn): ThreadTurn |
     const discarded = new Set(record.discardedTurnKeys);
     if (turnDedupeKeys(sessionId, input).some(key => discarded.has(key))) return;
   }
-  if (input.role === "user" && input.id === "initial") {
-    const packet = thread.handoffs.find(item => item.toSessionId === sessionId);
-    if (packet && packet.renderedText === input.text) return;
-    if (packet && input.text.startsWith(packet.renderedText + "\n\n")) {
-      input = { ...input, text: input.text.slice(packet.renderedText.length + 2) };
-    }
-  }
   if (input.role === "user" && input.requestId && (
     (record.redispatch?.sessionId === sessionId && record.redispatch.requestId === input.requestId) ||
     (record.pending?.automatic && input.requestId === inputId(record.pending)) ||
     thread.handoffs.some(item => item.id === input.requestId && item.toSessionId === sessionId)
   )) return;
+  if (input.role === "user") {
+    const inputKeys = turnDedupeKeys(sessionId, input);
+    for (const packet of thread.handoffs) {
+      if (packet.toSessionId !== sessionId) continue;
+      const exact = input.text === packet.renderedText;
+      const prefixed = !exact && input.text.startsWith(`${packet.renderedText}\n\n`);
+      if (!exact && !prefixed) continue;
+      const consumedKeys = record.consumedHandoffEchoes?.[packet.id];
+      const isSameEventReplay = consumedKeys !== undefined && inputKeys.some(key => consumedKeys.includes(key));
+      if (consumedKeys !== undefined && !isSameEventReplay) continue;
+      if (consumedKeys === undefined) {
+        record.consumedHandoffEchoes ??= {};
+        record.consumedHandoffEchoes[packet.id] = inputKeys;
+      }
+      if (exact) return;
+      const remainder = input.text.slice(packet.renderedText.length + 2);
+      if (!remainder) return;
+      input = { ...input, text: remainder };
+      break;
+    }
+  }
   const existing = thread.turns.find(turn => turn.sessionId === sessionId && (
     (input.id !== undefined && turn.id === input.id) ||
     (input.seq !== undefined && turn.seq === input.seq && turn.role === input.role) ||
@@ -127,6 +142,16 @@ function appendTurn(record: StoredThread, input: RecordThreadTurn): ThreadTurn |
     return existing;
   }
   const { provider, accountId, providerInstanceId, continuationId, model, effort } = thread.currentSelection;
+  if (
+    input.id !== undefined && input.id !== "initial" && !input.id.startsWith("input:")
+    && !input.id.startsWith("msg:") && !input.id.startsWith("followup:")
+  ) {
+    const priorNative = thread.turns.find(turn =>
+      turn.sessionId !== sessionId && turn.id === input.id && turn.role === input.role && turn.text === input.text
+      && turn.provider === provider && turn.continuationId === continuationId,
+    );
+    if (priorNative) return priorNative;
+  }
   const turn: ThreadTurn = {
     id: input.id ?? randomUUID(), turnIndex: (thread.turns.at(-1)?.turnIndex ?? 0) + 1,
     sessionId, provider, accountId, providerInstanceId, continuationId, model, effort,
@@ -323,6 +348,12 @@ export class ThreadService {
       }
       return true;
     });
+    if (record.consumedHandoffEchoes) {
+      const surviving = new Set(thread.handoffs.map(packet => packet.id));
+      for (const packetId of Object.keys(record.consumedHandoffEchoes)) {
+        if (!surviving.has(packetId)) delete record.consumedHandoffEchoes[packetId];
+      }
+    }
     for (const [key, binding] of Object.entries(thread.nativeBindings)) {
       if (binding.sessionId === sessionId) delete thread.nativeBindings[key];
     }
@@ -480,6 +511,12 @@ export class ThreadService {
       !packet.includedTurnIndices.some(index => removed.has(index))
       && (!packet.omittedTurnRange || packet.omittedTurnRange.toTurnIndex < toTurnIndex),
     );
+    if (record.consumedHandoffEchoes) {
+      const surviving = new Set(thread.handoffs.map(packet => packet.id));
+      for (const packetId of Object.keys(record.consumedHandoffEchoes)) {
+        if (!surviving.has(packetId)) delete record.consumedHandoffEchoes[packetId];
+      }
+    }
     for (const [bindingKey, binding] of Object.entries(thread.nativeBindings)) {
       if (binding.lastTurnIndex >= toTurnIndex) {
         delete thread.nativeBindings[bindingKey];
@@ -548,8 +585,9 @@ export class ThreadService {
     if (record.thread.activeSessionId !== sessionId || (record.pending && !record.pending.launchedSessionId &&
         (record.pending.stopped || input.role === "user"))) return;
     const count = record.thread.turns.length;
+    const echoCount = Object.keys(record.consumedHandoffEchoes ?? {}).length;
     const turn = appendTurn(record, input);
-    if (record.thread.turns.length !== count) this.save(record);
+    if (record.thread.turns.length !== count || Object.keys(record.consumedHandoffEchoes ?? {}).length !== echoCount) this.save(record);
     return turn;
   }
 

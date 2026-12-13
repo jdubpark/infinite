@@ -74,7 +74,13 @@ export function safePreviewUrl(raw: string | undefined): string | undefined {
   if (!raw) return undefined;
   try {
     const url = new URL(raw);
-    return url.protocol === "http:" || url.protocol === "https:" ? raw : undefined;
+    if (url.username || url.password) return undefined;
+    const host = url.hostname.toLowerCase();
+    const spriteHost = /^[a-z0-9-]+(\.[a-z0-9-]+)*\.(sprites\.app|sprites\.dev|fly\.dev)$/.test(host);
+    const testHost = host === "127.0.0.1" || host === "localhost" || host === "[::1]"
+      || /^192\.0\.2\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/.test(host);
+    if (url.protocol === "https:" && (spriteHost || testHost)) return raw;
+    return url.protocol === "http:" && testHost ? raw : undefined;
   } catch {
     return undefined;
   }

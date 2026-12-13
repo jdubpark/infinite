@@ -323,17 +323,19 @@ export function flushOfflineOutbox(options: FlushOfflineOutboxOptions): Promise<
           mode: latest.mode,
         });
         const matched = response && typeof response === "object" && Array.isArray((response as { items?: unknown }).items)
-          ? ((response as { items: { requestId?: string; status?: string; revision?: number; text?: string }[] }).items)
+          ? ((response as { items: { requestId?: string; status?: string; revision?: number; text?: string; mode?: string }[] }).items)
               .find(entry => entry.requestId === latest.requestId)
           : undefined;
-        if (
-          matched
-          && matched.status !== "queued"
-          && typeof matched.revision === "number"
-          && flushedRevision > matched.revision
-          && matched.text !== latest.text
-        ) {
-          const conflictMessage = `Follow-up already ${matched.status} at revision ${matched.revision} before offline edit`;
+        const textOrModeMismatch = matched !== undefined
+          && (matched.text !== latest.text
+            || (matched.mode !== undefined && matched.mode !== latest.mode));
+        const conflicted = matched !== undefined
+          && (textOrModeMismatch
+            || (matched.status !== "queued" && typeof matched.revision === "number" && flushedRevision > matched.revision));
+        if (matched && conflicted) {
+          const conflictMessage = matched.status === "queued"
+            ? `Follow-up already modified on another device at revision ${matched.revision ?? "unknown"}`
+            : `Follow-up already ${matched.status ?? "handled"} at revision ${matched.revision ?? "unknown"} before offline edit`;
           await setOfflineFollowUpErrorIfUnchanged(latest.id, flushedRevision, conflictMessage).catch(() => {});
           failed.push({ item: latest, error: conflictMessage });
           continue;

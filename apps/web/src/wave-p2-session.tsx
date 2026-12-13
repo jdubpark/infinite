@@ -7,6 +7,7 @@ import {
   FOLDED_PASTE_THRESHOLD_BYTES,
   getSideChat,
   getTurnDiff,
+  isControlRefusal,
   listPrWatches,
   listThreadCheckpoints,
   PR_WATCH_MAX_COMMENT_WAKES,
@@ -15,7 +16,6 @@ import {
   registerPrWatch,
   renderComposerPromptWithChips,
   rewindThread,
-  sendThreadInput,
   shouldAutoFoldPaste,
   updateThreadPolicy,
   utf8ByteLength,
@@ -151,6 +151,7 @@ export function WaveP2SessionTools({
   onRemoveChip,
   onClearChips,
   onRewound,
+  controlId,
 }: {
   api: Api;
   session: Session;
@@ -164,6 +165,7 @@ export function WaveP2SessionTools({
   onRemoveChip: (id: string) => void;
   onClearChips: () => void;
   onRewound: () => void;
+  controlId?: string;
 }) {
   const machines = useMachines();
   const effectiveThreadId = thread?.id ?? session.threadId ?? session.id;
@@ -188,7 +190,7 @@ export function WaveP2SessionTools({
   const [composeStatus, setComposeStatus] = useState("");
   const [composeError, setComposeError] = useState("");
   const [expandedChipId, setExpandedChipId] = useState<string | null>(null);
-  const pendingComposeRef = useRef<{ signature: string; requestId: string } | null>(null);
+  const pendingComposeRef = useRef<{ signature: string; requestId: string; queueInstead: boolean } | null>(null);
 
   const [sideChat, setSideChat] = useState<SideChatRecord | null>(null);
   const [sideBusy, setSideBusy] = useState(false);
@@ -374,16 +376,23 @@ export function WaveP2SessionTools({
     const text = renderedPrompt.trim();
     if (!text || !canAct || composeBusy) return;
     const signature = `${action}:${text}`;
-    const requestId = pendingComposeRef.current?.signature === signature ? pendingComposeRef.current.requestId : crypto.randomUUID();
-    pendingComposeRef.current = { signature, requestId };
+    const pending = pendingComposeRef.current?.signature === signature ? pendingComposeRef.current : null;
+    const queueInstead = pending ? pending.queueInstead : action === "input" && session.capabilities?.inputControl === 1 && !controlId;
+    const requestId = pending?.requestId ?? crypto.randomUUID();
+    pendingComposeRef.current = { signature, requestId, queueInstead };
     setComposeBusy(true);
     setComposeError("");
     setComposeStatus("");
     try {
-      if (action === "input") {
-        const receipt = await sendThreadInput(effectiveThreadId, { requestId, text, submit: true }, api);
+      if (queueInstead) {
+        const queue = await api<{ items?: { requestId?: string; status?: string }[] }>(`/threads/${encodeURIComponent(effectiveThreadId)}/followups`, { requestId, revision: 1, text, mode: "queue" });
+        const status = queue.items?.find(item => item.requestId === requestId)?.status;
+        if (status === "cancelled") throw new Error("This follow-up was already cancelled. Edit the prompt to queue it again.");
+        setComposeStatus(status === "dispatched" ? "Sent to the session from the follow-up queue." : "Queued for next turn. Take control in the main composer to send now.");
+      } else if (action === "input") {
+        const receipt = await api<{ state: string }>(`/sessions/${encodeURIComponent(session.id)}/input`, { requestId, text, submit: true }, undefined, controlId);
         if (receipt.state !== "delivered") throw new Error("Delivery is uncertain. Check the terminal before retrying.");
-        setComposeStatus("Delivered prompt with attachments to thread.");
+        setComposeStatus("Delivered prompt with attachments to the session.");
       } else {
         await createFollowUp(session.id, { requestId, revision: 1, text, mode: action }, api);
         setComposeStatus(action === "steer" ? "Queued to steer in-turn." : "Queued for next turn.");
@@ -392,7 +401,7 @@ export function WaveP2SessionTools({
       setComposePrompt("");
       onClearChips();
     } catch (error) {
-      if (isTerminalClientRefusal(error)) pendingComposeRef.current = null;
+      if (isTerminalClientRefusal(error) && !isControlRefusal(error)) pendingComposeRef.current = null;
       setComposeError((error as Error).message);
     } finally {
       setComposeBusy(false);

@@ -22,14 +22,8 @@ import type { Config, Role, Session, WorkerState } from "./types.js";
 import { HostUptimeTracker } from "./uptime.js";
 import { ACCOUNT_ID_REGEX } from "./wave-p0-types.js";
 import {
-  effortLevelSchema,
-  followUpCreateSchema,
-  followUpPatchSchema,
-  soloSpritesConfigSchema,
-  threadSwitchRequestSchema,
-  type ExecutionLocation,
-  type SoloSpritesConfig,
-  type WorkspaceGitBundlePayload,
+  effortLevelSchema, followUpCreateSchema, followUpPatchSchema, soloSpritesConfigSchema, threadSwitchRequestSchema,
+  type ExecutionLocation, type SoloSpritesConfig, type WorkspaceGitBundlePayload,
 } from "./wave-p1-types.js";
 
 const uuidSchema = z.uuid();
@@ -65,42 +59,21 @@ export const createSchema = z
   })
   .strict();
 
-export const ANSWER_REFUSALS = new Set([
-  "prompt-changed",
-  "unsupported",
-  "invalid-option",
-  "text-not-accepted",
-]);
+export const ANSWER_REFUSALS = new Set(["prompt-changed", "unsupported", "invalid-option", "text-not-accepted"]);
 
-export const answerSchema = z
-  .object({
-    requestId: uuidSchema,
-    promptId: z.number().int().min(1),
-    option: z.number().int().min(0).max(50).optional(),
-    text: z
-      .string()
-      .min(1)
-      .max(32000)
-      .regex(/^[^\x00-\x08\x0b-\x1f\x7f]*$/)
-      .optional(),
-  })
-  .strict()
-  .refine(b => b.option !== undefined || b.text !== undefined, {
-    message: "option or text is required",
-  });
+export const answerSchema = z.object({
+  requestId: uuidSchema,
+  promptId: z.number().int().min(1),
+  option: z.number().int().min(0).max(50).optional(),
+  text: z.string().min(1).max(32000).regex(/^[^\x00-\x08\x0b-\x1f\x7f]*$/).optional(),
+}).strict().refine(b => b.option !== undefined || b.text !== undefined, { message: "option or text is required" });
 
-export const inputSchema = z
-  .object({
-    requestId: uuidSchema,
-    text: z
-      .string()
-      .min(1)
-      .max(524288)
-      .regex(/^[^\x00-\x08\x0b-\x1f\x7f]*$/),
-    submit: z.boolean().default(true),
-    force: z.boolean().optional(),
-  })
-  .strict();
+export const inputSchema = z.object({
+  requestId: uuidSchema,
+  text: z.string().min(1).max(524288).regex(/^[^\x00-\x08\x0b-\x1f\x7f]*$/),
+  submit: z.boolean().default(true),
+  force: z.boolean().optional(),
+}).strict();
 
 const gitPayloadSchema: z.ZodType<WorkspaceGitBundlePayload> = z.object({
   baseBranch: z.string().min(1).max(256).optional(),
@@ -256,7 +229,8 @@ export function createWaveP1Runtime(input: {
       title: params.title,
       prompt: params.prompt,
       ...(params.nativeArgs ? { nativeArgs: params.nativeArgs } : {}),
-      ...(params.resumedFrom ? { resumedFrom: params.resumedFrom, resumeNativeSession: params.resumeNativeSession } : {}),
+      ...(params.resumedFrom ? { resumedFrom: params.resumedFrom } : {}),
+      ...(params.resumeNativeSession ? { resumeNativeSession: params.resumeNativeSession } : {}),
     };
     if (params.cwd && isAbsolute(params.cwd)) {
       const verifiedInsideMoveRoot = isInsideDir(moveWorktreesRoot, params.cwd);
@@ -432,6 +406,7 @@ export function createWaveP1Runtime(input: {
   };
 
   const rotationInFlight = new Set<string>();
+  const spriteReapInFlight = new Set<string>();
   const lastTurnObserved = new Map<string, string>();
   const handledCorroboratedLimits = new Map<string, string>();
   const rememberBounded = (map: Map<string, string>, idKey: string, value: string, maxEntries: number) => {
@@ -447,6 +422,14 @@ export function createWaveP1Runtime(input: {
     const signatureCap = Math.max(4096, rows.length * 2);
     for (const row of rows) {
       if (row.team || row.teamModelProfile) continue;
+      if (
+        (row.status === "exited" || row.status === "recording-error") &&
+        soloSprites?.hasActiveReservationInMemory(row.id) &&
+        !spriteReapInFlight.has(row.id)
+      ) {
+        spriteReapInFlight.add(row.id);
+        void soloSprites.releaseKeepAwake(row.id).catch(() => {}).finally(() => { spriteReapInFlight.delete(row.id); });
+      }
       const isLive = row.status === "running" || row.status === "starting";
       let loadedSession: Session | undefined;
       if (isLive || threads.hasIndexedThread(row.id)) {
@@ -909,28 +892,16 @@ export function registerWaveP1Routes(
     void handleMove(uuidSchema.parse(req.params.id), req, res, next),
   );
 
+  const disabledSpritesBudget = {
+    monthlyCapUsd: 300, currentMonthSpendUsd: 0, remainingBudgetUsd: 300, maxConcurrentActive: 32,
+    activeSprites: 0, sleepingSprites: 0, heldRequests: 0, admissionAllowed: false,
+    holdReason: "Solo Sprites are not enabled on this host",
+  };
+
   app.get("/api/solo-sprites", async (_req, res, next) => {
     try {
-      if (!waveP1.soloSprites) {
-        return void res.json({
-          sprites: [],
-          budget: {
-            monthlyCapUsd: 300,
-            currentMonthSpendUsd: 0,
-            remainingBudgetUsd: 300,
-            maxConcurrentActive: 32,
-            activeSprites: 0,
-            sleepingSprites: 0,
-            heldRequests: 0,
-            admissionAllowed: false,
-            holdReason: "Solo Sprites are not enabled on this host",
-          },
-        });
-      }
-      res.json({
-        sprites: waveP1.soloSprites.listRecords(),
-        budget: await waveP1.soloSprites.getBudgetStatus(),
-      });
+      if (!waveP1.soloSprites) return void res.json({ sprites: [], budget: disabledSpritesBudget });
+      res.json({ sprites: waveP1.soloSprites.listRecords(), budget: await waveP1.soloSprites.getBudgetStatus() });
     } catch (error) {
       respondWaveP1Error(error, res, next);
     }
@@ -938,19 +909,7 @@ export function registerWaveP1Routes(
 
   app.get("/api/solo-sprites/status", async (_req, res, next) => {
     try {
-      if (!waveP1.soloSprites) {
-        return void res.json({
-          monthlyCapUsd: 300,
-          currentMonthSpendUsd: 0,
-          remainingBudgetUsd: 300,
-          maxConcurrentActive: 32,
-          activeSprites: 0,
-          sleepingSprites: 0,
-          heldRequests: 0,
-          admissionAllowed: false,
-          holdReason: "Solo Sprites are not enabled on this host",
-        });
-      }
+      if (!waveP1.soloSprites) return void res.json(disabledSpritesBudget);
       res.json(await waveP1.soloSprites.getBudgetStatus());
     } catch (error) {
       respondWaveP1Error(error, res, next);

@@ -130,6 +130,8 @@ export interface TuiPendingMutation {
   onSuccessFocus?: { kind: TuiTaskKind; projectLabel: string };
   sessionAction?: { sessionId: string; kind: "input" | "answer" | "stop" };
   haltFormat?: "engage" | "release";
+  waveP2Format?: "rewind" | "side-promote" | "pr-watch";
+  waveP2Meta?: { threadId?: string; targetToken?: string; previewText?: string; pinKey?: string };
   attempted?: boolean;
   phase?: "submitting" | "uncertain";
   restoreDraftOnRefusal?: string;
@@ -257,6 +259,15 @@ export interface TuiOptions {
   defaultExecutionLocation?: ExecutionLocation;
 }
 
+export interface TuiPendingRewind {
+  threadId: string;
+  sessionId: string;
+  projectId: string;
+  cwd?: string;
+  turnIndex: number;
+  mode: "conversation-and-files";
+}
+
 export interface TuiState {
   launchMode: TuiLaunchMode;
   sessionProvider: TuiProvider;
@@ -275,6 +286,7 @@ export interface TuiState {
   focus: TuiTaskFocus | null;
   openPrompt: TuiOpenPrompt | null;
   pendingMutation: TuiPendingMutation | null;
+  pendingRewind?: TuiPendingRewind | null;
   busyLabel: string | null;
   statusNotice: string;
   composer: TuiComposerState;
@@ -318,7 +330,8 @@ export type TuiKeyName =
 
 export type TuiInputToken =
   | { type: "text"; text: string; pasted: boolean }
-  | { type: "key"; key: TuiKeyName };
+  | { type: "key"; key: TuiKeyName }
+  | { type: "paste-error"; message: string };
 
 export type TuiEffect =
   | { kind: "submit"; rawText: string; pinnedPrompt?: TuiOpenPrompt | null; pinnedFocus?: TuiTaskFocus | null }
@@ -327,6 +340,7 @@ export type TuiEffect =
       name: string;
       arg: string;
       rawCommand?: string;
+      chips?: ComposerQuoteChip[];
       pinnedPrompt?: TuiOpenPrompt | null;
       pinnedFocus?: TuiTaskFocus | null;
     }

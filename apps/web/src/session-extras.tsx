@@ -11,6 +11,7 @@ import {
 } from "./api";
 import { useMachines } from "./machines";
 import { lifecycles } from "./requests";
+import { safePreviewUrl } from "./swarm/model";
 import { WaveP2SessionTools, type WaveP2Drawer } from "./wave-p2-session";
 
 function pendingRequestKindLabel(req: PendingConversationRequest): string {
@@ -63,6 +64,7 @@ const compactBtnStyle = {
 
 function ThreadControlsStrip({
   sessionId,
+  controlId,
   p2Drawer,
   onP2DrawerChange,
   chips,
@@ -72,6 +74,7 @@ function ThreadControlsStrip({
   onRewound,
 }: {
   sessionId: string;
+  controlId?: string;
   p2Drawer: WaveP2Drawer;
   onP2DrawerChange: (next: WaveP2Drawer) => void;
   chips: ComposerQuoteChip[];
@@ -171,7 +174,7 @@ function ThreadControlsStrip({
   const spriteSleeping = spriteState === "warm" || spriteState === "cold" || spriteExec?.idleCostPerHourUsd === 0;
   const spriteName = spriteExec?.spriteName ?? session.spriteName;
   const rawPreview = spriteExec?.previewUrl ?? session.spritePreviewUrl;
-  const previewUrl = rawPreview && /^https?:\/\//i.test(rawPreview) ? rawPreview : undefined;
+  const previewUrl = safePreviewUrl(rawPreview);
 
   const project = me?.projects.find(item => item.id === session.projectId);
   const authorizedAccounts = project?.authorizedAccounts;
@@ -419,6 +422,7 @@ function ThreadControlsStrip({
         session={session}
         thread={thread}
         me={me}
+        controlId={controlId}
         followUpSupported={followUpSupported}
         activeDrawer={p2Drawer}
         onDrawerChange={next => {
@@ -573,11 +577,11 @@ function ThreadControlsStrip({
   );
 }
 
-export function Conversation({ id }: { id: string }) {
-  return <ConversationBody key={id} id={id} />;
+export function Conversation({ id, controlId }: { id: string; controlId?: string }) {
+  return <ConversationBody key={id} id={id} controlId={controlId} />;
 }
 
-function ConversationBody({ id }: { id: string }) {
+function ConversationBody({ id, controlId }: { id: string; controlId?: string }) {
   const api = useApi();
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [pendingRequests, setPendingRequests] = useState<PendingConversationRequest[]>([]);
@@ -697,6 +701,7 @@ function ConversationBody({ id }: { id: string }) {
   return <div className="conversation">
     <ThreadControlsStrip
       sessionId={id}
+      controlId={controlId}
       p2Drawer={p2Drawer}
       onP2DrawerChange={setP2Drawer}
       chips={chips}

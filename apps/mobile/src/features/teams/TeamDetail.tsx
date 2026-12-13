@@ -34,6 +34,7 @@ import { useTaskRating } from "../cost/useCost";
 import { MissionManagedLine } from "../board/MissionManagedLine";
 import { Attempts } from "../board/Attempts";
 import { attemptLabel, attemptsOf, findBoardItem } from "../board/model";
+import { safeSpritePreviewUrl } from "../session/WaveP2Sheet";
 
 type Tab = "overview" | "tasks" | "agents" | "activity";
 type HabitatKind = "infinitebox" | "sprite" | "laptop";
@@ -59,7 +60,7 @@ function resolveHabitat(session: SessionRow | undefined, me: Me | undefined, fre
   const spriteName = (exec?.location === "sprite" ? exec.spriteName : undefined) ?? session?.spriteName;
   if (exec?.location === "sprite" || session?.executionLocation === "sprite" || spriteName) {
     const rawPreview = (exec?.location === "sprite" ? exec.previewUrl : undefined) ?? session?.spritePreviewUrl;
-    const previewUrl = rawPreview && /^https?:\/\//i.test(rawPreview) ? rawPreview : undefined;
+    const previewUrl = safeSpritePreviewUrl(rawPreview);
     const sleeping = exec?.location === "sprite" && (exec.state === "warm" || exec.state === "cold" || exec.state === "paused");
     const label = formatSpriteLabel(spriteName, spriteOrdinal);
     return { key: `sprite:${spriteName ?? label}`, kind: "sprite", label, sleeping, dashed: false, previewUrl };

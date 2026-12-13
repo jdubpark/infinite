@@ -10,6 +10,7 @@ import { appendTuiCells, cleanTuiText, focusKeyOf, promptFromQueueDecision, shor
 import type {
   TuiEffect,
   TuiInputToken,
+  TuiProjectChoice,
   TuiState,
   TuiSwarmBoardState,
   TuiSwarmEntryDetail,
@@ -728,13 +729,99 @@ export function reduceSwarmBoardInput(state: TuiState, token: TuiInputToken): { 
   return { state, effects: [] };
 }
 
+export function sanitizeSwarmUrl(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
+    parsed.username = "";
+    parsed.password = "";
+    parsed.search = "";
+    parsed.hash = "";
+    return parsed.toString();
+  } catch {
+    return undefined;
+  }
+}
+
+export function redactSensitiveSwarmText(text: string): string {
+  const cleanedUrls = text.replace(/\b(?:https?|wss?|git\+https?):\/\/[^\s<>"'`]+/gi, rawMatch => {
+    const suffixMatch = /[.,;!?)\]]+$/.exec(rawMatch);
+    const suffix = suffixMatch ? suffixMatch[0] : "";
+    const core = suffix ? rawMatch.slice(0, rawMatch.length - suffix.length) : rawMatch;
+    try {
+      const parsed = new URL(core);
+      parsed.username = "";
+      parsed.password = "";
+      parsed.search = "";
+      parsed.hash = "";
+      return `${parsed.toString()}${suffix}`;
+    } catch {
+      const stripped = core.replace(/:\/\/[^/@\s]+@/, "://").replace(/[?#].*$/, "");
+      return `${stripped}${suffix}`;
+    }
+  });
+  return cleanedUrls
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [redacted]")
+    .replace(/\bsk-[A-Za-z0-9_-]+/g, "[redacted]")
+    .replace(/\bgh[pousr]_[A-Za-z0-9_]+/g, "[redacted]")
+    .replace(/\bgithub_pat_[A-Za-z0-9_]+/g, "[redacted]")
+    .replace(/\bxox[baprs]-[A-Za-z0-9-]+/g, "[redacted]")
+    .replace(/\b(token|key|secret|password)=[^\s&]+/gi, "$1=[redacted]");
+}
+
 export function buildSwarmSummaryData(state: TuiState): Record<string, unknown> {
   const model = buildTuiSwarmModel(state);
   return {
     active: model.active, workerCount: model.workerCount, runningWorkers: model.runningWorkers, habitats: model.habitats,
     claims: model.claimCount, receipts: model.receiptCount, pendingDecisions: model.pendingDecisions, unreadPosts: model.unreadPosts,
-    roster: model.roster.map(item => ({ id: item.id, kind: item.kind, role: item.role, title: item.title, model: item.model, status: item.status, habitat: item.habitat, badge: item.badge, ...(item.previewUrl ? { previewUrl: item.previewUrl } : {}) })),
-    posts: model.posts.map(post => ({ id: post.id, seq: post.seq, author: post.author, kind: post.kind, badge: post.badge, mentions: post.mentions, unread: post.unread, summary: post.summary })),
+    roster: model.roster.map(item => {
+      const previewUrl = sanitizeSwarmUrl(item.previewUrl);
+      return {
+        id: item.id,
+        kind: item.kind,
+        role: item.role,
+        title: redactSensitiveSwarmText(item.title),
+        model: item.model,
+        status: item.status,
+        habitat: item.habitat,
+        badge: item.badge,
+        ...(previewUrl ? { previewUrl } : {}),
+      };
+    }),
+    posts: model.posts.map(post => ({
+      id: post.id,
+      seq: post.seq,
+      author: redactSensitiveSwarmText(post.author),
+      kind: post.kind,
+      badge: post.badge,
+      mentions: post.mentions,
+      unread: post.unread,
+      summary: redactSensitiveSwarmText(post.summary),
+    })),
+  };
+}
+
+export function buildSwarmJsonOutput(
+  state: TuiState,
+  selectedProject: TuiProjectChoice | undefined,
+  commandFailed: boolean,
+  swarmSummary?: Record<string, unknown>,
+): Record<string, unknown> {
+  return {
+    ok: !commandFailed,
+    selectedProject: selectedProject
+      ? {
+          key: selectedProject.key,
+          groupId: selectedProject.groupId,
+          groupName: selectedProject.groupName,
+          repoProjectId: selectedProject.repoProjectId,
+          repoName: selectedProject.repoName,
+          ...(selectedProject.checkoutId ? { checkoutId: selectedProject.checkoutId } : {}),
+          ...(selectedProject.checkoutName ? { checkoutName: selectedProject.checkoutName } : {}),
+        }
+      : null,
+    ...(swarmSummary ?? { swarm: buildSwarmSummaryData(state) }),
   };
 }
 
@@ -851,6 +938,9 @@ export async function executeSwarmSlashCommand(
   const nextState = synced ? { ...state, swarm: synced.swarm, ...(synced.soloSpriteBudget ? { soloSpriteBudget: synced.soloSpriteBudget } : {}) } : state;
   if (!options.tty || wantJson) {
     const jsonSummary = { swarm: buildSwarmSummaryData(nextState) };
+    if (!options.tty && wantJson) {
+      return { state: nextState, jsonSummary };
+    }
     const cells = wantJson && options.tty
       ? [tuiCell("owner-input", commandLabel), tuiCell("host-receipt", "Swarm JSON summary", [JSON.stringify(jsonSummary.swarm)])]
       : buildSwarmSummaryCells(nextState, commandLabel);

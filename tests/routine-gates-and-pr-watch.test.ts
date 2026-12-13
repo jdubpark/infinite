@@ -607,3 +607,189 @@ test("PrWatchService pr-comment signal wakes RoutineService through gateScript p
     rmSync(f.root, { recursive: true, force: true });
   }
 });
+
+test("gateScript treats leftover background children holding pipes open as timed-out zero-token skip", async () => {
+  const f = setupRoutine();
+  const service = f.createService();
+  try {
+    const created = await service.create(
+      f.makeRequest({
+        startsAt: new Date(Date.now() + 5).toISOString(),
+        gateScript: { script: "(sleep 3) & exit 0", timeoutSeconds: 10 },
+      }),
+    );
+    await new Promise(resolve => setTimeout(resolve, 25));
+    await service.tick();
+    assert.equal(f.launched.length, 0);
+    const skipped = service.get(created.id);
+    assert.equal(skipped.occurrences.length, 0);
+    assert.equal(skipped.gateSkips?.length, 1);
+    assert.equal(skipped.gateSkips![0]!.exitCode, 0);
+    assert.equal(skipped.gateSkips![0]!.timedOut, true);
+    assert.equal(skipped.gateSkips![0]!.tokensSpent, 0);
+    assert.match(skipped.gateSkips![0]!.summary, /^\[host receipt\]/);
+  } finally {
+    await service.close();
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test("PrWatchService persists disk-first and never caches failed mutations in memory", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "pr-watch-disk-first-")));
+  const stateDir = join(root, "state");
+  mkdirSync(stateDir, { recursive: true });
+  const key = randomBytes(32);
+  const service = new PrWatchService({ stateDir, key });
+  const sealedPath = join(stateDir, "pr-watch.sealed");
+  try {
+    const initial = await service.register({
+      requestId: randomUUID(),
+      projectId: "demo",
+      repoSlug: "acme/infinite",
+      branch: "feat/atomic",
+      prNumber: 10,
+    });
+    const backup = readFileSync(sealedPath, "utf8");
+    rmSync(sealedPath, { force: true });
+    mkdirSync(sealedPath);
+
+    const retryReqId = randomUUID();
+    const retryPayload = {
+      requestId: retryReqId,
+      projectId: "demo",
+      repoSlug: "acme/infinite",
+      branch: "feat/second",
+      prNumber: 11,
+    };
+    await assert.rejects(() => service.register(retryPayload));
+    assert.equal(service.list().length, 1);
+    await assert.rejects(() => service.register(retryPayload));
+    assert.equal(service.list().length, 1);
+
+    await assert.rejects(() => service.confirmPrePush(initial.id, true));
+    assert.equal(service.get(initial.id).prePushConfirmed, false);
+
+    await assert.rejects(() => service.deactivate(initial.id, "owner stop"));
+    assert.equal(service.get(initial.id).active, true);
+
+    await assert.rejects(() => service.remove(initial.id));
+    assert.equal(service.get(initial.id).id, initial.id);
+
+    rmSync(sealedPath, { recursive: true, force: true });
+    writeFileSync(sealedPath, backup, "utf8");
+
+    const registeredAfterRecovery = await service.register(retryPayload);
+    assert.equal(registeredAfterRecovery.id, retryReqId);
+    assert.equal(service.list().length, 2);
+  } finally {
+    await service.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("PrWatchService persists 10th wake before signals.record so crash cannot emit 11th wake and rolls back on throw", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "pr-watch-crash-cap-")));
+  const stateDir = join(root, "state");
+  mkdirSync(stateDir, { recursive: true });
+  const key = randomBytes(32);
+  let clock = Date.parse("2026-12-13T11:00:00.000Z");
+  const store = new EvidenceStore({ databasePath: evidenceDatabasePath(stateDir), vaultKey: randomBytes(32) });
+  const signals = new SignalService({ store, now: () => clock });
+  const sealedPath = join(stateDir, "pr-watch.sealed");
+  let diskSnapshotDuringTenthRecord = "";
+  let recordCalls = 0;
+  let throwNextRecord = false;
+  const wrappedSignals = {
+    record: (input: Parameters<SignalService["record"]>[0]) => {
+      if (throwNextRecord) {
+        throwNextRecord = false;
+        throw new Error("transient signal sink error");
+      }
+      recordCalls += 1;
+      const result = signals.record(input);
+      if (recordCalls === 10) {
+        diskSnapshotDuringTenthRecord = readFileSync(sealedPath, "utf8");
+      }
+      return result;
+    },
+  };
+  let nextComments: PrComment[] = [];
+  const service = new PrWatchService({
+    stateDir,
+    key,
+    signals: wrappedSignals,
+    fetchComments: async () => nextComments,
+    now: () => clock,
+  });
+  try {
+    const watch = await service.register({
+      requestId: randomUUID(),
+      projectId: "demo",
+      repoSlug: "acme/infinite",
+      branch: "feat/crash-cap",
+      prNumber: 77,
+    });
+
+    throwNextRecord = true;
+    nextComments = [{ id: "c1", author: "alice", body: "First comment" }];
+    await assert.rejects(() => service.pollOne(watch.id), /transient signal sink error/);
+    assert.equal(service.get(watch.id).commentWakesEmitted, 0);
+    assert.equal(service.get(watch.id).active, true);
+    const afterRollback = new PrWatchService({ stateDir, key, signals, now: () => clock });
+    try {
+      assert.equal(afterRollback.get(watch.id).commentWakesEmitted, 0);
+    } finally {
+      await afterRollback.close();
+    }
+
+    nextComments = Array.from({ length: 9 }, (_, idx) => ({
+      id: `c${idx + 1}`,
+      author: "alice",
+      body: `Comment ${idx + 1}`,
+    }));
+    const firstNine = await service.pollOne(watch.id);
+    assert.equal(firstNine.emitted, 9);
+    assert.equal(firstNine.registration.active, true);
+
+    clock += PR_WATCH_POLL_INTERVAL_MS;
+    nextComments = [
+      { id: "c10", author: "bob", body: "Tenth comment" },
+      { id: "c11", author: "carol", body: "Eleventh comment" },
+    ];
+    const tenthPoll = await service.pollOne(watch.id);
+    assert.equal(tenthPoll.emitted, 1);
+    assert.equal(tenthPoll.exhausted, true);
+    assert.ok(diskSnapshotDuringTenthRecord.length > 0);
+
+    const crashStateDir = join(root, "crash-state");
+    mkdirSync(crashStateDir, { recursive: true });
+    writeFileSync(join(crashStateDir, "pr-watch.sealed"), diskSnapshotDuringTenthRecord, "utf8");
+    const recovered = new PrWatchService({
+      stateDir: crashStateDir,
+      key,
+      signals,
+      fetchComments: async () => [
+        { id: "c10", author: "bob", body: "Tenth comment" },
+        { id: "c11", author: "carol", body: "Eleventh comment" },
+      ],
+      now: () => clock + PR_WATCH_POLL_INTERVAL_MS * 2,
+    });
+    try {
+      const persisted = recovered.get(watch.id);
+      assert.equal(persisted.commentWakesEmitted, 10);
+      assert.equal(persisted.active, false);
+      const afterCrashPoll = await recovered.pollOne(watch.id);
+      assert.equal(afterCrashPoll.checked, false);
+      assert.equal(afterCrashPoll.skippedReason, "inactive");
+      assert.equal(afterCrashPoll.emitted, 0);
+      const allSignals = signals.reader().after("demo", 0, { kinds: ["pr-comment"], limit: 50 });
+      assert.equal(allSignals.length, 10);
+    } finally {
+      await recovered.close();
+    }
+  } finally {
+    await service.close();
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

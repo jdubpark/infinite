@@ -17,6 +17,38 @@ export {
 };
 
 const LEDGER_SCOPE = "solo-sprites:ledger";
+const isWakingState = (state: SoloSpriteLifecycleState): boolean => (state as string) === "waking";
+
+function nextUtcMonthStartMs(ms: number): number {
+  const d = new Date(ms);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1, 0, 0, 0, 0);
+}
+
+function splitActiveSpendByMonth(
+  fromMs: number,
+  toMs: number,
+  rateUsdPerHour: number,
+): { totalUsd: number; currentMonthUsd: number; currentMonthKey: string } {
+  const currentMonthKey = utcMonthKey(toMs);
+  if (rateUsdPerHour <= 0 || !Number.isFinite(fromMs) || !Number.isFinite(toMs) || toMs <= fromMs) {
+    return { totalUsd: 0, currentMonthUsd: 0, currentMonthKey };
+  }
+  let cursor = fromMs;
+  let totalMs = 0;
+  let currentMonthMs = 0;
+  while (cursor < toMs) {
+    const end = Math.min(toMs, nextUtcMonthStartMs(cursor));
+    const span = end - cursor;
+    totalMs += span;
+    if (utcMonthKey(cursor) === currentMonthKey) currentMonthMs += span;
+    cursor = end;
+  }
+  return {
+    totalUsd: (totalMs / 3_600_000) * rateUsdPerHour,
+    currentMonthUsd: (currentMonthMs / 3_600_000) * rateUsdPerHour,
+    currentMonthKey,
+  };
+}
 
 export const soloSpriteLifecycle = defineStateMachine<SoloSpriteLifecycleState>({
   name: "SoloSpriteLifecycle",
@@ -32,16 +64,9 @@ export const soloSpriteLifecycle = defineStateMachine<SoloSpriteLifecycleState>(
 });
 
 export interface DefaultSpriteBudgetGateOptions {
-  monthlyBudgetCapUsd?: number;
-  maxConcurrentSprites?: number;
-  activeHourlyRateUsd?: number;
-  now?: () => number;
-  autoAccrue?: boolean;
-  initialMonthKey?: string;
-  initialMonthlySpendUsd?: number;
-  initialHeldRequests?: number;
-  initialActiveSprites?: Iterable<string>;
-  initialSleepingSprites?: number;
+  monthlyBudgetCapUsd?: number; maxConcurrentSprites?: number; activeHourlyRateUsd?: number;
+  now?: () => number; autoAccrue?: boolean; initialMonthKey?: string; initialMonthlySpendUsd?: number;
+  initialHeldRequests?: number; initialActiveSprites?: Iterable<string>; initialSleepingSprites?: number;
   onStateChange?: (snapshot: { monthKey: string; monthlySpendUsd: number; heldRequests: number }) => void;
 }
 
@@ -79,44 +104,65 @@ export class DefaultSpriteBudgetGate implements SpriteBudgetGate {
 
   private reconcile(nowMs = this.now()): void {
     const currentMonth = utcMonthKey(nowMs);
+    let changed = false;
     if (currentMonth !== this.monthKey) {
       this.monthKey = currentMonth;
       this.monthlySpendUsd = 0;
+      changed = true;
+    }
+    if (this.autoAccrue && this.activeSinceMs.size > 0 && this.activeHourlyRateUsd > 0) {
+      let added = 0;
+      for (const [name, sinceMs] of this.activeSinceMs) {
+        const split = splitActiveSpendByMonth(sinceMs, nowMs, this.activeHourlyRateUsd);
+        if (split.currentMonthUsd > 0) added += split.currentMonthUsd;
+        this.activeSinceMs.set(name, nowMs);
+      }
+      if (added > 0) {
+        this.monthlySpendUsd += added;
+        changed = true;
+      }
+    } else if (changed) {
       for (const name of this.activeSinceMs.keys()) this.activeSinceMs.set(name, nowMs);
-      this.emitStateChange();
-      return;
     }
-    if (!this.autoAccrue || this.activeSinceMs.size === 0 || this.activeHourlyRateUsd <= 0) return;
-    let added = 0;
-    for (const [name, sinceMs] of this.activeSinceMs) {
-      const elapsedMs = Math.max(0, nowMs - sinceMs);
-      if (elapsedMs > 0) { added += (elapsedMs / 3_600_000) * this.activeHourlyRateUsd; this.activeSinceMs.set(name, nowMs); }
-    }
-    if (added > 0) { this.monthlySpendUsd += added; this.emitStateChange(); }
+    if (changed) this.emitStateChange();
   }
 
   private emitStateChange(): void { this.onStateChange?.({ monthKey: this.monthKey, monthlySpendUsd: this.monthlySpendUsd, heldRequests: this.heldRequests }); }
 
+  private requiredAdmissionHeadroomUsd(): number {
+    return this.activeHourlyRateUsd > 0 ? (this.activeSinceMs.size + 1) * (this.activeHourlyRateUsd / 60) : 0;
+  }
+
   private buildStatus(holdReason?: string): SoloSpriteBudgetStatus {
     const activeSprites = this.activeSinceMs.size;
+    const headroomUsd = this.requiredAdmissionHeadroomUsd();
+    const hasBudget = this.monthlySpendUsd < this.monthlyCapUsd && this.monthlySpendUsd + headroomUsd <= this.monthlyCapUsd;
     return {
+      monthKey: this.monthKey,
       monthlyCapUsd: this.monthlyCapUsd,
       currentMonthSpendUsd: Number(this.monthlySpendUsd.toFixed(6)),
       remainingBudgetUsd: Number(Math.max(0, this.monthlyCapUsd - this.monthlySpendUsd).toFixed(6)),
       maxConcurrentActive: this.maxConcurrentActive,
       activeSprites, sleepingSprites: this.sleepingSprites, heldRequests: this.heldRequests,
-      admissionAllowed: this.monthlySpendUsd < this.monthlyCapUsd && activeSprites < this.maxConcurrentActive,
+      admissionAllowed: hasBudget && activeSprites < this.maxConcurrentActive,
       ...(holdReason ? { holdReason } : {}),
     };
   }
 
   checkAdmission(request: { projectId: string; sessionId: string; estimatedInitialUsd?: number }): SpriteBudgetGateDecision {
     this.reconcile();
+    const headroomUsd = this.requiredAdmissionHeadroomUsd();
+    const initialUsd = request.estimatedInitialUsd !== undefined && Number.isFinite(request.estimatedInitialUsd) && request.estimatedInitialUsd > 0
+      ? request.estimatedInitialUsd
+      : 0;
+    const requiredUsd = Math.max(headroomUsd, initialUsd);
     let reason: string | undefined;
     if (this.monthlySpendUsd >= this.monthlyCapUsd) {
       reason = `Solo Sprites monthly budget cap ($${this.monthlyCapUsd.toFixed(2)}) reached`;
-    } else if (request.estimatedInitialUsd !== undefined && Number.isFinite(request.estimatedInitialUsd) && request.estimatedInitialUsd > 0 && this.monthlySpendUsd + request.estimatedInitialUsd > this.monthlyCapUsd) {
-      reason = `Estimated initial spend exceeds remaining Solo Sprites monthly budget ($${this.monthlyCapUsd.toFixed(2)})`;
+    } else if (requiredUsd > 0 && this.monthlySpendUsd + requiredUsd > this.monthlyCapUsd) {
+      reason = initialUsd > headroomUsd
+        ? `Estimated initial spend exceeds remaining Solo Sprites monthly budget ($${this.monthlyCapUsd.toFixed(2)})`
+        : `Insufficient Solo Sprites monthly budget headroom for active runtime ($${this.monthlyCapUsd.toFixed(2)} cap)`;
     } else if (this.activeSinceMs.size >= this.maxConcurrentActive) {
       reason = `Maximum concurrent active Solo Sprites (${this.maxConcurrentActive}) reached`;
     }
@@ -138,24 +184,14 @@ export class DefaultSpriteBudgetGate implements SpriteBudgetGate {
 }
 
 interface PendingSpriteFork {
-  kind?: "fork" | "wake";
-  spriteName: string;
-  sessionId: string;
-  threadId: string;
-  projectId: string;
-  provider: Provider;
-  startedAt: string;
+  kind?: "fork" | "wake"; spriteName: string; sessionId: string; threadId: string;
+  projectId: string; provider: Provider; startedAt: string;
 }
 
 interface SoloSpriteLedger {
-  version: 1;
-  monthKey: string;
-  monthlySpendUsd: number;
-  heldRequests: number;
-  checkpoints: Record<string, SoloSpriteCheckpointKey>;
-  sprites: Record<string, SoloSpriteRecord>;
-  sessionToSprite: Record<string, string>;
-  pendingForks: Record<string, PendingSpriteFork>;
+  version: 1; monthKey: string; monthlySpendUsd: number; heldRequests: number;
+  checkpoints: Record<string, SoloSpriteCheckpointKey>; sprites: Record<string, SoloSpriteRecord>;
+  sessionToSprite: Record<string, string>; pendingForks: Record<string, PendingSpriteFork>;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -171,14 +207,8 @@ function parseLedger(raw: unknown): SoloSpriteLedger {
 }
 
 export interface SoloSpriteServiceOptions {
-  stateDir: string;
-  key: Buffer;
-  config: SoloSpritesConfig;
-  api: SpritesApiClient;
-  budgetGate?: SpriteBudgetGate;
-  now?: () => number;
-  warmToColdAfterMs?: number;
-  controlSocketDir?: string;
+  stateDir: string; key: Buffer; config: SoloSpritesConfig; api: SpritesApiClient;
+  budgetGate?: SpriteBudgetGate; now?: () => number; warmToColdAfterMs?: number; controlSocketDir?: string;
   onBudgetHold?: (event: { sessionId: string; projectId: string; reason: string; status: SoloSpriteBudgetStatus }) => void;
 }
 
@@ -194,6 +224,7 @@ export class SoloSpriteService {
   readonly ledgerFile: string;
   readonly budgetGate: SpriteBudgetGate;
   private readonly defaultGate?: DefaultSpriteBudgetGate;
+  private readonly stateDir: string;
   private readonly key: Buffer;
   private readonly config: SoloSpritesConfig;
   private readonly api: SpritesApiClient;
@@ -211,28 +242,23 @@ export class SoloSpriteService {
   private admissionChain: Promise<unknown> = Promise.resolve();
   private startupPendingReconciled = false;
   private closed = false;
+  private spendReconcileTimer?: ReturnType<typeof setInterval>;
   private controlHandle?: SoloSpriteControlServerHandle;
   private controlStartPromise?: Promise<SoloSpriteControlEndpoint>;
 
   constructor(options: SoloSpriteServiceOptions) {
-    this.key = options.key;
-    this.config = options.config;
-    this.api = options.api;
-    this.now = options.now ?? Date.now;
-    this.warmToColdAfterMs = options.warmToColdAfterMs;
-    this.onBudgetHold = options.onBudgetHold;
+    this.stateDir = options.stateDir; this.key = options.key; this.config = options.config; this.api = options.api;
+    this.now = options.now ?? Date.now; this.warmToColdAfterMs = options.warmToColdAfterMs; this.onBudgetHold = options.onBudgetHold;
     this.ledgerFile = join(options.stateDir, "solo-sprites", "ledger.sealed");
     mkdirSync(dirname(this.ledgerFile), { recursive: true, mode: 0o700 });
-
     if (existsSync(this.ledgerFile)) {
       this.ledger = unsealWith(this.key, LEDGER_SCOPE, readFileSync(this.ledgerFile, "utf8"), parseLedger);
     } else {
       this.ledger = { version: 1, monthKey: utcMonthKey(this.now()), monthlySpendUsd: 0, heldRequests: 0, checkpoints: {}, sprites: {}, sessionToSprite: {}, pendingForks: {} };
       this.persistLedger();
     }
-
     const activeNames = new Set<string>([
-      ...Object.values(this.ledger.sprites).filter(r => isSoloSpriteActiveState(r.state)).map(r => r.spriteName),
+      ...Object.values(this.ledger.sprites).filter(r => isSoloSpriteActiveState(r.state) || isWakingState(r.state)).map(r => r.spriteName),
       ...Object.keys(this.ledger.pendingForks),
     ]);
     const sleepingCount = Object.values(this.ledger.sprites).filter(r => isSoloSpriteSleepingState(r.state)).length;
@@ -240,19 +266,20 @@ export class SoloSpriteService {
       this.budgetGate = options.budgetGate;
     } else {
       this.defaultGate = new DefaultSpriteBudgetGate({
-        monthlyBudgetCapUsd: options.config.monthlyBudgetCapUsd,
-        maxConcurrentSprites: options.config.maxConcurrentSprites,
-        activeHourlyRateUsd: options.config.activeHourlyRateUsd,
-        now: this.now,
-        autoAccrue: false,
-        initialMonthKey: this.ledger.monthKey,
-        initialMonthlySpendUsd: this.ledger.monthlySpendUsd,
-        initialHeldRequests: this.ledger.heldRequests,
-        initialActiveSprites: activeNames,
-        initialSleepingSprites: sleepingCount,
+        monthlyBudgetCapUsd: options.config.monthlyBudgetCapUsd, maxConcurrentSprites: options.config.maxConcurrentSprites,
+        activeHourlyRateUsd: options.config.activeHourlyRateUsd, now: this.now, autoAccrue: false,
+        initialMonthKey: this.ledger.monthKey, initialMonthlySpendUsd: this.ledger.monthlySpendUsd,
+        initialHeldRequests: this.ledger.heldRequests, initialActiveSprites: activeNames, initialSleepingSprites: sleepingCount,
       });
       this.budgetGate = this.defaultGate;
     }
+    this.spendReconcileTimer = setInterval(() => {
+      if (this.closed) return;
+      const hasActive = Object.values(this.ledger.sprites).some(r => isSoloSpriteActiveState(r.state) || isWakingState(r.state))
+        || Object.values(this.ledger.pendingForks).some(p => p.kind === "wake");
+      if (hasActive) void this.reconcileSpend().catch(() => {});
+    }, 60_000);
+    this.spendReconcileTimer.unref();
     if (options.controlSocketDir) void this.startControlServer(options.controlSocketDir).catch(() => {});
   }
 
@@ -260,17 +287,13 @@ export class SoloSpriteService {
     if (this.closed) throw new Error("SoloSpriteService is closed");
     if (this.controlHandle) return this.controlHandle.endpoint;
     if (this.controlStartPromise) return await this.controlStartPromise;
-    const promise = createSoloSpriteControlServer(socketDirOrRunDir, this, () => this.closed).then(handle => {
+    const promise = createSoloSpriteControlServer(socketDirOrRunDir, this, () => this.closed, { stateDir: this.stateDir, key: this.key }).then(handle => {
       if (this.closed) { handle.destroySync(); throw new Error("SoloSpriteService is closed"); }
       const base = handle.endpoint;
       const wrappedEndpoint: SoloSpriteControlEndpoint = {
-        socketPath: base.socketPath,
-        token: base.token,
+        socketPath: base.socketPath, token: base.token,
         close: async () => {
-          if (this.controlHandle === wrappedHandle) {
-            this.controlHandle = undefined;
-            this.controlStartPromise = undefined;
-          }
+          if (this.controlHandle === wrappedHandle) { this.controlHandle = undefined; this.controlStartPromise = undefined; }
           await base.close();
         },
       };
@@ -279,25 +302,18 @@ export class SoloSpriteService {
       return wrappedEndpoint;
     });
     this.controlStartPromise = promise;
-    try {
-      return await promise;
-    } catch (error) {
-      if (this.controlStartPromise === promise) this.controlStartPromise = undefined;
-      throw error;
-    }
+    try { return await promise; }
+    catch (error) { if (this.controlStartPromise === promise) this.controlStartPromise = undefined; throw error; }
   }
 
-  controlEndpoint(): SoloSpriteControlEndpoint | undefined {
-    return this.controlHandle?.endpoint;
-  }
+  controlEndpoint(): SoloSpriteControlEndpoint | undefined { return this.controlHandle?.endpoint; }
 
   close(): void {
     this.closed = true;
+    if (this.spendReconcileTimer) { clearInterval(this.spendReconcileTimer); this.spendReconcileTimer = undefined; }
     for (const timer of this.warmToColdTimers.values()) clearTimeout(timer);
     this.warmToColdTimers.clear();
-    this.controlHandle?.destroySync();
-    this.controlHandle = undefined;
-    this.controlStartPromise = undefined;
+    this.controlHandle?.destroySync(); this.controlHandle = undefined; this.controlStartPromise = undefined;
   }
 
   private persistLedger(): void {
@@ -326,6 +342,14 @@ export class SoloSpriteService {
   }
 
   isTransitioning(sessionId: string): boolean { return this.sessionQueues.has(sessionId.toLowerCase()); }
+
+  hasActiveReservationInMemory(sessionId: string): boolean {
+    const spriteName = this.ledger.sessionToSprite[sessionId];
+    if (!spriteName) return false;
+    const record = this.ledger.sprites[spriteName];
+    if (!record) return Object.hasOwn(this.ledger.pendingForks, spriteName);
+    return isSoloSpriteActiveState(record.state) || isWakingState(record.state) || record.keepAwakeActive || Object.hasOwn(this.ledger.pendingForks, spriteName);
+  }
 
   private serializeAdmission<T>(task: () => Promise<T>): Promise<T> {
     const run = this.admissionChain.then(task);
@@ -358,54 +382,105 @@ export class SoloSpriteService {
 
   private currentEpoch(sessionId: string): number { return this.sessionEpochs.get(sessionId.toLowerCase()) ?? 0; }
 
-  private async reconcileAllActiveSpend(nowMs = this.now()): Promise<boolean> {
-    let changed = false;
+  private rolloverLedgerMonth(nowMs: number): boolean {
     const month = utcMonthKey(nowMs);
-    if (this.ledger.monthKey !== month) {
-      this.ledger.monthKey = month;
-      this.ledger.monthlySpendUsd = 0;
-      changed = true;
-    }
-    const rate = Math.max(0, this.config.activeHourlyRateUsd);
-    const nowIso = new Date(nowMs).toISOString();
+    if (this.ledger.monthKey === month) return false;
+    this.ledger.monthKey = month;
+    this.ledger.monthlySpendUsd = 0;
+    return true;
+  }
+
+  private async enforceBudgetCapOnActiveSprites(nowIso: string): Promise<boolean> {
+    const capUsd = this.defaultGate?.monthlyCapUsd ?? Math.min(SOLO_SPRITE_HARD_MONTHLY_CAP_USD, this.config.monthlyBudgetCapUsd);
+    if (this.ledger.monthlySpendUsd < capUsd) return false;
+    let changed = false;
+    const holdReason = `Solo Sprites monthly budget cap ($${capUsd.toFixed(2)}) reached`;
     for (const record of Object.values(this.ledger.sprites)) {
-      if (!isSoloSpriteActiveState(record.state)) continue;
-      const lastMs = Date.parse(record.lastActiveAt);
-      const deltaUsd = (Number.isFinite(lastMs) ? Math.max(0, nowMs - lastMs) / 3_600_000 : 0) * rate;
-      if (deltaUsd > 0) {
-        record.estimatedActiveSpendUsd += deltaUsd;
-        record.lastActiveAt = nowIso;
-        record.updatedAt = nowIso;
-        this.ledger.monthlySpendUsd += deltaUsd;
-        await this.budgetGate.recordActiveState(record.spriteName, true, deltaUsd);
-        changed = true;
-      } else if (!Number.isFinite(lastMs)) {
-        record.lastActiveAt = nowIso;
+      if (record.state !== "online" || this.activeOperations.has(record.spriteName)) continue;
+      this.clearWarmTimer(record.sessionId);
+      const lease = this.keepAwakeLeases.get(record.spriteName);
+      try { await this.api.releaseKeepAwake(record.spriteName, lease?.leaseId); } catch {}
+      this.keepAwakeLeases.delete(record.spriteName);
+      let sleptRemotely = false;
+      try { await this.api.sleepSprite(record.spriteName); sleptRemotely = true; }
+      catch {
+        try {
+          const remote = await this.api.getSprite(record.spriteName);
+          sleptRemotely = !remote || remote.state === "cold" || remote.state === "warm" || remote.state === "paused" || remote.state === "destroyed";
+        } catch {}
+      }
+      if (sleptRemotely && record.state === "online") {
+        record.state = soloSpriteLifecycle.transition(record.state, "held");
+        record.keepAwakeActive = false; record.idleCostPerHourUsd = 0; record.sleptAt = nowIso;
+        record.holdReason = holdReason; record.updatedAt = nowIso;
+        await this.budgetGate.recordActiveState(record.spriteName, false, 0);
+        this.notifyRecord(record);
         changed = true;
       }
     }
+    return changed;
+  }
+
+  private async reconcileAllActiveSpend(nowMs = this.now()): Promise<boolean> {
+    let changed = this.rolloverLedgerMonth(nowMs);
+    const rate = Math.max(0, this.config.activeHourlyRateUsd);
+    const nowIso = new Date(nowMs).toISOString();
+    for (const record of Object.values(this.ledger.sprites)) {
+      if (!isSoloSpriteActiveState(record.state) && !isWakingState(record.state)) continue;
+      const lastMs = Date.parse(record.lastActiveAt);
+      const startMs = Number.isFinite(lastMs) ? lastMs : (isWakingState(record.state) ? Date.parse(record.updatedAt) : NaN);
+      const split = splitActiveSpendByMonth(startMs, nowMs, rate);
+      if (split.totalUsd > 0) {
+        record.estimatedActiveSpendUsd += split.totalUsd; record.lastActiveAt = nowIso; record.updatedAt = nowIso;
+        this.ledger.monthlySpendUsd += split.currentMonthUsd;
+        await this.budgetGate.recordActiveState(record.spriteName, true, split.currentMonthUsd);
+        changed = true;
+      } else if (!Number.isFinite(startMs)) { record.lastActiveAt = nowIso; changed = true; }
+    }
+    for (const pending of Object.values(this.ledger.pendingForks)) {
+      if (pending.kind !== "wake") continue;
+      const record = this.ledger.sprites[pending.spriteName];
+      if (record && (isSoloSpriteActiveState(record.state) || isWakingState(record.state))) { pending.startedAt = nowIso; continue; }
+      const startMs = Date.parse(pending.startedAt);
+      const split = splitActiveSpendByMonth(startMs, nowMs, rate);
+      if (split.totalUsd > 0) {
+        if (record) { record.estimatedActiveSpendUsd += split.totalUsd; record.lastActiveAt = nowIso; record.updatedAt = nowIso; }
+        this.ledger.monthlySpendUsd += split.currentMonthUsd; pending.startedAt = nowIso;
+        await this.budgetGate.recordActiveState(pending.spriteName, true, split.currentMonthUsd);
+        changed = true;
+      } else if (!Number.isFinite(startMs)) { pending.startedAt = nowIso; changed = true; }
+    }
+    if (await this.enforceBudgetCapOnActiveSprites(nowIso)) changed = true;
     if (changed) this.persistLedger();
     return changed;
   }
 
-  private async settleSpriteInactive(record: SoloSpriteRecord, nowMs = this.now()): Promise<void> {
+  private async settleSpriteElapsed(record: SoloSpriteRecord | undefined, spriteName: string, nowMs: number, active: boolean, sinceIso?: string): Promise<void> {
+    this.rolloverLedgerMonth(nowMs);
     const nowIso = new Date(nowMs).toISOString();
-    let deltaUsd = 0;
-    if (isSoloSpriteActiveState(record.state)) {
-      const lastMs = Date.parse(record.lastActiveAt);
-      deltaUsd = (Number.isFinite(lastMs) ? Math.max(0, nowMs - lastMs) / 3_600_000 : 0) * Math.max(0, this.config.activeHourlyRateUsd);
-      if (deltaUsd > 0) {
-        record.estimatedActiveSpendUsd += deltaUsd;
-        this.ledger.monthlySpendUsd += deltaUsd;
+    let currentMonthUsd = 0;
+    if (!record || isSoloSpriteActiveState(record.state) || isWakingState(record.state) || sinceIso !== undefined) {
+      const rawMs = sinceIso !== undefined ? Date.parse(sinceIso) : (record ? Date.parse(record.lastActiveAt) : NaN);
+      const startMs = Number.isFinite(rawMs) ? rawMs : (record && isWakingState(record.state) ? Date.parse(record.updatedAt) : NaN);
+      const split = splitActiveSpendByMonth(startMs, nowMs, Math.max(0, this.config.activeHourlyRateUsd));
+      if (split.totalUsd > 0) {
+        if (record) record.estimatedActiveSpendUsd += split.totalUsd;
+        this.ledger.monthlySpendUsd += split.currentMonthUsd;
+        currentMonthUsd = split.currentMonthUsd;
       }
-      record.lastActiveAt = nowIso;
+      if (record) record.lastActiveAt = nowIso;
     }
-    await this.budgetGate.recordActiveState(record.spriteName, false, deltaUsd);
+    await this.budgetGate.recordActiveState(spriteName, active, currentMonthUsd);
+  }
+
+  private settleSpriteInactive(record: SoloSpriteRecord, nowMs = this.now(), sinceIso?: string): Promise<void> {
+    return this.settleSpriteElapsed(record, record.spriteName, nowMs, false, sinceIso);
   }
 
   private markDestroyed(record: SoloSpriteRecord, reason?: string): void {
     const nowIso = new Date(this.now()).toISOString();
-    if (record.state !== "destroyed") record.state = soloSpriteLifecycle.transition(record.state, "destroyed");
+    if (isWakingState(record.state)) record.state = "destroyed";
+    else if (record.state !== "destroyed") record.state = soloSpriteLifecycle.transition(record.state, "destroyed");
     record.keepAwakeActive = false;
     record.destroyedAt = nowIso;
     record.updatedAt = nowIso;
@@ -414,7 +489,8 @@ export class SoloSpriteService {
   }
 
   private markSlept(record: SoloSpriteRecord, target: "warm" | "cold" | "paused", nowIso: string, clearHoldReason = false): void {
-    if (record.state !== target && soloSpriteLifecycle.may(record.state, target)) {
+    if (isWakingState(record.state)) record.state = target;
+    else if (record.state !== target && soloSpriteLifecycle.may(record.state, target)) {
       record.state = soloSpriteLifecycle.transition(record.state, target);
     }
     record.keepAwakeActive = false;
@@ -471,36 +547,41 @@ export class SoloSpriteService {
         } else {
           const preview = await this.api.configurePreview(spriteName, { port: record.previewPort, auth: "org-private" });
           this.keepAwakeLeases.set(spriteName, await this.api.acquireKeepAwake(spriteName, { sessionId: record.sessionId }));
-          record.previewUrl = buildOrgPrivatePreviewUrl(spriteName, remote.orgSlug ?? this.config.orgSlug, preview.previewUrl);
+          record.previewUrl = buildOrgPrivatePreviewUrl(spriteName, remote.orgSlug ?? this.config.orgSlug, preview.previewUrl, this.config.apiBaseUrl);
         }
-        const nowIso = new Date(this.now()).toISOString();
-        if (record.state !== "online") record.state = soloSpriteLifecycle.transition(record.state, "online");
+        const nowMs = this.now();
+        const nowIso = new Date(nowMs).toISOString();
+        await this.settleSpriteElapsed(record, spriteName, nowMs, true, pending.kind === "wake" ? pending.startedAt : undefined);
+        if (isWakingState(record.state)) record.state = "online";
+        else if (record.state !== "online") record.state = soloSpriteLifecycle.transition(record.state, "online");
         record.keepAwakeActive = true; record.lastActiveAt = nowIso; record.updatedAt = nowIso;
         delete record.holdReason;
         delete this.ledger.pendingForks[spriteName];
-        await this.budgetGate.recordActiveState(spriteName, true, 0);
         return "adopted";
       }
     }
     if (pending.kind === "wake" && options.orphanPolicy !== "reap") {
+      const nowMs = this.now();
       if (!remote || remote.state === "destroyed") {
-        if (record) { await this.settleSpriteInactive(record); this.markDestroyed(record, "Remote Sprite missing during wake recovery"); }
-        else await this.budgetGate.recordActiveState(spriteName, false, 0);
+        await this.settleSpriteElapsed(record, spriteName, nowMs, false, pending.startedAt);
+        if (record) this.markDestroyed(record, "Remote Sprite missing during wake recovery");
         delete this.ledger.pendingForks[spriteName];
         return "reaped";
       }
+      await this.settleSpriteElapsed(record, spriteName, nowMs, true, pending.startedAt);
+      pending.startedAt = new Date(nowMs).toISOString();
       if (remote.state !== "cold" && remote.state !== "warm" && remote.state !== "paused") {
         try { await this.api.releaseKeepAwake(spriteName); } catch {}
         await this.api.sleepSprite(spriteName);
       }
       const target = remote.state === "warm" ? "warm" : remote.state === "paused" ? "paused" : "cold";
-      if (record) { await this.settleSpriteInactive(record); this.markSlept(record, target, new Date(this.now()).toISOString(), true); }
-      else await this.budgetGate.recordActiveState(spriteName, false, 0);
+      await this.budgetGate.recordActiveState(spriteName, false, 0);
+      if (record) this.markSlept(record, target, new Date(this.now()).toISOString(), true);
       delete this.ledger.pendingForks[spriteName];
       return "slept";
     }
     if (remote && remote.state !== "destroyed") await this.api.destroySprite(spriteName);
-    if (record) { await this.settleSpriteInactive(record); this.markDestroyed(record, "Orphaned during fork; reaped on recovery"); }
+    if (record) { await this.settleSpriteInactive(record, this.now(), pending.startedAt); this.markDestroyed(record, "Orphaned during fork; reaped on recovery"); }
     else await this.budgetGate.recordActiveState(spriteName, false, 0);
     delete this.ledger.pendingForks[spriteName];
     return "reaped";
@@ -626,30 +707,19 @@ export class SoloSpriteService {
         const doneIso = new Date(this.now()).toISOString();
         record.state = soloSpriteLifecycle.transition(record.state, "online");
         record.checkpoint = checkpoint;
-        record.previewUrl = buildOrgPrivatePreviewUrl(spriteName, remote.orgSlug ?? this.config.orgSlug, preview.previewUrl || remote.previewUrl);
-        record.keepAwakeActive = true;
-        record.updatedAt = doneIso;
-        record.lastActiveAt = doneIso;
-        delete record.holdReason;
-        delete this.ledger.pendingForks[spriteName];
-        this.persistLedger();
-        this.notifyRecord(record);
+        record.previewUrl = buildOrgPrivatePreviewUrl(spriteName, remote.orgSlug ?? this.config.orgSlug, preview.previewUrl || remote.previewUrl, this.config.apiBaseUrl);
+        record.keepAwakeActive = true; record.updatedAt = doneIso; record.lastActiveAt = doneIso;
+        delete record.holdReason; delete this.ledger.pendingForks[spriteName];
+        this.persistLedger(); this.notifyRecord(record);
         return { ...record };
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         const confirmedAbsent = remoteMayExist ? await this.confirmRemoteAbsentOrDestroyed(spriteName) : true;
-        if (confirmedAbsent) {
-          await this.settleSpriteInactive(record);
-          this.markDestroyed(record, message);
-        } else {
-          record.holdReason = `Remote Sprite cleanup uncertain: ${message}`;
-          record.updatedAt = new Date(this.now()).toISOString();
-        }
+        if (confirmedAbsent) { await this.settleSpriteInactive(record); this.markDestroyed(record, message); }
+        else { record.holdReason = `Remote Sprite cleanup uncertain: ${message}`; record.updatedAt = new Date(this.now()).toISOString(); }
         this.persistLedger();
         throw error;
-      } finally {
-        this.activeOperations.delete(spriteName);
-      }
+      } finally { this.activeOperations.delete(spriteName); }
     });
   }
 
@@ -660,10 +730,8 @@ export class SoloSpriteService {
       if (record.state === "destroyed") throw new Error(`Solo Sprite "${record.spriteName}" has been destroyed`);
       if (record.state === "online" && record.keepAwakeActive) return { ...record };
       if (record.state === "online") {
-        const lease = await this.api.acquireKeepAwake(record.spriteName, { sessionId });
-        this.keepAwakeLeases.set(record.spriteName, lease);
-        record.keepAwakeActive = true;
-        record.updatedAt = new Date(this.now()).toISOString();
+        this.keepAwakeLeases.set(record.spriteName, await this.api.acquireKeepAwake(record.spriteName, { sessionId }));
+        record.keepAwakeActive = true; record.updatedAt = new Date(this.now()).toISOString();
         this.persistLedger();
         return { ...record };
       }
@@ -677,26 +745,19 @@ export class SoloSpriteService {
       if (epoch !== this.currentEpoch(sessionId)) return { ...this.requireRecord(sessionId) };
       const record = this.requireRecord(sessionId);
       if (record.state === "destroyed" || record.state === "warm" || record.state === "cold") return { ...record };
-
-      const nowMs = this.now();
-      const nowIso = new Date(nowMs).toISOString();
+      const nowMs = this.now(), nowIso = new Date(nowMs).toISOString();
       const lease = this.keepAwakeLeases.get(record.spriteName);
       await this.api.releaseKeepAwake(record.spriteName, lease?.leaseId);
       this.keepAwakeLeases.delete(record.spriteName);
       await this.settleSpriteInactive(record, nowMs);
-
-      this.markSlept(record, "warm", nowIso);
-      this.persistLedger();
-      this.notifyRecord(record);
-
+      this.markSlept(record, "warm", nowIso); this.persistLedger(); this.notifyRecord(record);
       if (this.warmToColdAfterMs !== undefined && this.warmToColdAfterMs >= 0) {
         const scheduledEpoch = this.currentEpoch(sessionId);
         const timer = setTimeout(() => {
           this.warmToColdTimers.delete(sessionId.toLowerCase());
           if (!this.closed && scheduledEpoch === this.currentEpoch(sessionId)) void this.sleepSprite(sessionId).catch(() => {});
         }, this.warmToColdAfterMs);
-        timer.unref();
-        this.warmToColdTimers.set(sessionId.toLowerCase(), timer);
+        timer.unref(); this.warmToColdTimers.set(sessionId.toLowerCase(), timer);
       }
       return { ...record };
     });
@@ -709,10 +770,8 @@ export class SoloSpriteService {
       const record = this.requireRecord(sessionId);
       if (record.state === "destroyed") throw new Error(`Solo Sprite "${record.spriteName}" has been destroyed`);
       if (record.state === "cold") return { ...record };
-
       this.clearWarmTimer(sessionId);
-      const nowMs = this.now();
-      const nowIso = new Date(nowMs).toISOString();
+      const nowMs = this.now(), nowIso = new Date(nowMs).toISOString();
       if (isSoloSpriteActiveState(record.state) || record.keepAwakeActive) {
         const lease = this.keepAwakeLeases.get(record.spriteName);
         await this.api.releaseKeepAwake(record.spriteName, lease?.leaseId);
@@ -720,10 +779,7 @@ export class SoloSpriteService {
       }
       await this.api.sleepSprite(record.spriteName);
       await this.settleSpriteInactive(record, nowMs);
-
-      this.markSlept(record, "cold", nowIso);
-      this.persistLedger();
-      this.notifyRecord(record);
+      this.markSlept(record, "cold", nowIso); this.persistLedger(); this.notifyRecord(record);
       return { ...record };
     });
   }
@@ -736,10 +792,8 @@ export class SoloSpriteService {
   private async wakeSpriteUnlocked(record: SoloSpriteRecord): Promise<SoloSpriteRecord> {
     if (record.state === "destroyed") throw new Error(`Solo Sprite "${record.spriteName}" has been destroyed`);
     if (record.state === "online" && record.keepAwakeActive) return { ...record };
-
     const admission = await this.serializeAdmission(async () => {
-      const nowMs = this.now();
-      const nowIso = new Date(nowMs).toISOString();
+      const nowMs = this.now(), nowIso = new Date(nowMs).toISOString();
       await this.prepareAdmission(nowMs, undefined, record.spriteName);
       if (record.state === "destroyed") throw new Error(`Solo Sprite "${record.spriteName}" has been destroyed`);
       if (Object.hasOwn(this.ledger.pendingForks, record.spriteName)) {
@@ -750,9 +804,7 @@ export class SoloSpriteService {
         const reason = decision.reason ?? "Solo Sprites wake held by budget gate";
         this.ledger.heldRequests += 1;
         record.state = soloSpriteLifecycle.transition(record.state, "held");
-        record.keepAwakeActive = false;
-        record.holdReason = reason;
-        record.updatedAt = nowIso;
+        record.keepAwakeActive = false; record.holdReason = reason; record.updatedAt = nowIso;
         this.persistLedger();
         return { allowed: false as const, reason, status: decision.status };
       }
@@ -761,46 +813,34 @@ export class SoloSpriteService {
       await this.budgetGate.recordActiveState(record.spriteName, true, 0);
       return { allowed: true as const };
     });
-
-    if (!admission.allowed) {
-      this.emitBudgetHold(record.sessionId, record.projectId, admission.reason, admission.status);
-      return { ...record };
-    }
-
+    if (!admission.allowed) { this.emitBudgetHold(record.sessionId, record.projectId, admission.reason, admission.status); return { ...record }; }
     this.activeOperations.add(record.spriteName);
-    let wakeAttempted = false;
-    let wokeRemotely = false;
+    let wakeAttempted = false, wokeRemotely = false;
     try {
       wakeAttempted = true;
       await this.api.wakeSprite(record.spriteName);
       wokeRemotely = true;
-      const lease = await this.api.acquireKeepAwake(record.spriteName, { sessionId: record.sessionId });
-      this.keepAwakeLeases.set(record.spriteName, lease);
+      this.keepAwakeLeases.set(record.spriteName, await this.api.acquireKeepAwake(record.spriteName, { sessionId: record.sessionId }));
       const nowIso = new Date(this.now()).toISOString();
       record.state = soloSpriteLifecycle.transition(record.state, "online");
-      record.keepAwakeActive = true;
-      record.lastActiveAt = nowIso;
-      record.updatedAt = nowIso;
-      delete record.holdReason;
-      delete this.ledger.pendingForks[record.spriteName];
-      this.persistLedger();
-      this.notifyRecord(record);
+      record.keepAwakeActive = true; record.lastActiveAt = nowIso; record.updatedAt = nowIso;
+      delete record.holdReason; delete this.ledger.pendingForks[record.spriteName];
+      this.persistLedger(); this.notifyRecord(record);
       return { ...record };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       const confirmedInactive = wakeAttempted ? await this.confirmRemoteInactiveAfterWakeFailure(record, wokeRemotely) : true;
       if (confirmedInactive) {
+        const pendingWake = this.ledger.pendingForks[record.spriteName];
         delete this.ledger.pendingForks[record.spriteName];
-        await this.budgetGate.recordActiveState(record.spriteName, false, 0);
+        await this.settleSpriteInactive(record, this.now(), wokeRemotely ? pendingWake?.startedAt : undefined);
       } else {
         record.holdReason = `Remote Sprite wake cleanup uncertain: ${message}`;
         record.updatedAt = new Date(this.now()).toISOString();
       }
       this.persistLedger();
       throw error;
-    } finally {
-      this.activeOperations.delete(record.spriteName);
-    }
+    } finally { this.activeOperations.delete(record.spriteName); }
   }
 
   async destroySprite(sessionId: string): Promise<SoloSpriteRecord> {
@@ -815,9 +855,7 @@ export class SoloSpriteService {
       }
       await this.api.destroySprite(record.spriteName);
       await this.settleSpriteInactive(record, this.now());
-      this.markDestroyed(record);
-      this.persistLedger();
-      this.notifyRecord(record);
+      this.markDestroyed(record); this.persistLedger(); this.notifyRecord(record);
       return { ...record };
     });
   }
@@ -825,8 +863,7 @@ export class SoloSpriteService {
   async updateExecSessionId(sessionId: string, execSessionId: string): Promise<SoloSpriteRecord> {
     return await this.serializeSession(sessionId, async () => {
       const record = this.requireRecord(sessionId);
-      record.execSessionId = execSessionId;
-      record.updatedAt = new Date(this.now()).toISOString();
+      record.execSessionId = execSessionId; record.updatedAt = new Date(this.now()).toISOString();
       this.persistLedger();
       return { ...record };
     });
@@ -852,7 +889,7 @@ export class SoloSpriteService {
 
       for (const record of Object.values(this.ledger.sprites)) {
         if (handledSprites.has(record.spriteName) || this.activeOperations.has(record.spriteName)) continue;
-        if (record.state !== "forking" && record.state !== "online") continue;
+        if (record.state !== "forking" && record.state !== "online" && !isWakingState(record.state)) continue;
         if (options.activeSessionIds?.has(record.sessionId)) continue;
         try {
           const remote = await this.api.getSprite(record.spriteName);
@@ -862,9 +899,10 @@ export class SoloSpriteService {
             this.markDestroyed(record);
             result.reaped.push(record.spriteName);
           } else {
+            await this.settleSpriteElapsed(record, record.spriteName, this.now(), true);
             try { await this.api.releaseKeepAwake(record.spriteName); } catch {}
             await this.api.sleepSprite(record.spriteName);
-            await this.settleSpriteInactive(record);
+            await this.budgetGate.recordActiveState(record.spriteName, false, 0);
             this.markSlept(record, "cold", new Date(this.now()).toISOString());
             result.slept.push(record.spriteName);
           }

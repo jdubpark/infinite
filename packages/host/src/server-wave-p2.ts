@@ -13,6 +13,7 @@ import { ContentError } from "./session-content.js";
 import type { WaveP1Runtime } from "./server-wave-p1.js";
 import { SideChatService, type SideChatResponder } from "./side-chats.js";
 import type { SignalService } from "./signals/service.js";
+import { isAllowedSpritePreviewUrl } from "./solo-sprites/solo-sprite-types.js";
 import { TeamError } from "./team-workspace.js";
 import type { TeamService } from "./teams.js";
 import { TurnCheckpointService } from "./turn-checkpoints.js";
@@ -39,16 +40,6 @@ const checkpointCaptureBodySchema = z.object({
 const confirmPrePushBodySchema = z.object({
   confirmed: z.boolean().default(true),
 }).strict();
-
-function safeHttpUrl(raw: string | undefined): string | undefined {
-  if (!raw) return undefined;
-  try {
-    const parsed = new URL(raw);
-    return parsed.protocol === "http:" || parsed.protocol === "https:" ? raw : undefined;
-  } catch {
-    return undefined;
-  }
-}
 
 async function resolveCheckoutRoot(dir: string): Promise<string> {
   const realDir = realpathSync(dir);
@@ -231,6 +222,15 @@ export function createWaveP2Runtime(input: {
       kind: "sprite-preview" | "check-capture";
     }[] = [];
 
+    const staleCheckReceiptIds = new Set<string>();
+    for (const threadId of checkpoints.listThreadIds()) {
+      try {
+        for (const staleId of checkpoints.list(threadId).staleCheckReceiptIds) {
+          staleCheckReceiptIds.add(staleId);
+        }
+      } catch {}
+    }
+
     for (const run of teams.list()) {
       const swarmId = run.missionId ?? run.id;
       rawFrames.push({
@@ -245,8 +245,10 @@ export function createWaveP2Runtime(input: {
       for (const idx of run.checks.keys()) {
         const chk = run.checks[idx]!;
         if (chk.status === "passed" || chk.status === "failed" || chk.status === "interrupted") {
+          const checkFrameId = `team-check:${run.id}:${chk.revision}:${idx}`;
+          if (staleCheckReceiptIds.has(checkFrameId)) continue;
           rawFrames.push({
-            id: `team-check:${run.id}:${chk.revision}:${idx}`,
+            id: checkFrameId,
             at: run.updatedAt,
             kind: "check-receipt",
             authority: "host-receipt",
@@ -287,7 +289,7 @@ export function createWaveP2Runtime(input: {
 
     if (waveP1.soloSprites) {
       for (const sprite of waveP1.soloSprites.listRecords()) {
-        const previewUrl = safeHttpUrl(sprite.previewUrl);
+        const previewUrl = isAllowedSpritePreviewUrl(sprite.previewUrl, config.soloSprites?.apiBaseUrl) ? sprite.previewUrl : undefined;
         rawFrames.push({
           id: `sprite-fork:${sprite.spriteName}`,
           at: sprite.createdAt,
@@ -514,11 +516,17 @@ export function registerWaveP2Routes(
             const latestThread = waveP1.threads.getThread(tId) ?? initialThread;
             const targetTurn = initialThread.turns.find(t => t.turnIndex >= turnIndex);
             const cutoffMs = targetTurn ? Date.parse(targetTurn.at) : 0;
+            const validCutoff = Number.isFinite(cutoffMs) && cutoffMs > 0;
             const receiptIds = latestThread.receipts
-              .filter(r => r.kind !== "thread-created" && r.kind !== "thread-rewound" && (!cutoffMs || Date.parse(r.at) >= cutoffMs))
+              .filter(r => r.kind !== "thread-created" && r.kind !== "thread-rewound" && (!validCutoff || Date.parse(r.at) >= cutoffMs))
               .map(r => r.id);
             const checkIds = waveP2.teams.list()
-              .filter(run => run.projectId === latestThread.projectId)
+              .filter(run => {
+                if (run.projectId !== latestThread.projectId) return false;
+                if (!validCutoff) return true;
+                const updatedMs = Date.parse(run.updatedAt);
+                return Number.isFinite(updatedMs) && updatedMs >= cutoffMs;
+              })
               .flatMap(run => run.checks.map((chk, idx) => `team-check:${run.id}:${chk.revision}:${idx}`));
             return [...new Set([...receiptIds, ...checkIds])];
           },

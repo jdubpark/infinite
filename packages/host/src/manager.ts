@@ -1006,7 +1006,7 @@ export class Manager {
           ...(headless?.bootstrap ? { permissionChannel: headless.bootstrap } : {}),
           ...(githubGrant ? { github: githubGrant } : {}), ...(codexTraceRoot ? { codexTraceRoot } : {}),
           attention: {
-            hooks: request.nativeArgs !== undefined
+            hooks: request.nativeArgs !== undefined && (request.threadId === undefined || request.nativeArgs.includes("--") || request.nativeArgs.some(arg => arg === "--settings" || arg.startsWith("--settings=")))
               ? { claude: false, codex: false }
               : this.config.attention?.hooks ?? DEFAULT_HOOKS,
             idleAfterMs: this.config.attention?.idleAfterMs ?? 20000,

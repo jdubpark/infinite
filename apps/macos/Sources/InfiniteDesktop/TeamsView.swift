@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 import InfiniteCore
 
 func directionSourceLabel(_ source: JSON) -> String {

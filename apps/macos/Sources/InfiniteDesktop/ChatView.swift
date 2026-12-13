@@ -9,11 +9,6 @@ private enum WaveP2SheetMode: String, Identifiable {
     var id: String { rawValue }
 }
 
-private func isTerminalDesktopRefusal(_ error: Error) -> Bool {
-    guard let err = error as? DesktopError else { return false }
-    return (400..<500).contains(err.status) && err.status != 408 && err.status != 429
-}
-
 struct ChatView: View {
     @ObservedObject var model: SessionModel
     @State private var lastVisible = true
@@ -22,7 +17,10 @@ struct ChatView: View {
     @State private var expandedChipID: String?
     @State private var sendingChips = false
     @State private var chipStatus = ""
-    @State private var pendingDraftSendKey: (signature: String, requestId: String)?
+    @State private var pins = WaveP2RequestPins()
+    @State private var autoRotate: Bool?
+    @State private var autoRotateBusy = false
+    @State private var autoRotateError = ""
     private static let clock: DateFormatter = { let f = DateFormatter(); f.dateStyle = .none; f.timeStyle = .short; return f }()
 
     private var isSoloInfinite: Bool {
@@ -77,10 +75,9 @@ struct ChatView: View {
             expandedChipID = nil
             chipStatus = ""
             activeSheet = nil
-            pendingDraftSendKey = nil
+            pins = WaveP2RequestPins()
         }
         .onChange(of: model.draft.text) { previous, next in
-            pendingDraftSendKey = nil
             guard isSoloInfinite, let split = WaveP2Composer.splitAutoFoldedChange(previous: previous, next: next) else { return }
             let byteCount = WaveP2Composer.utf8ByteCount(split.folded)
             let index = chips.filter { $0.kind == .foldedPaste }.count + 1
@@ -100,6 +97,7 @@ struct ChatView: View {
                     client: model.client,
                     threadId: effectiveThreadID,
                     canAct: canAct,
+                    pins: $pins,
                     onQuoteChip: { chip in
                         chips.append(chip)
                         chipStatus = "Quoted \(chip.label)."
@@ -113,22 +111,22 @@ struct ChatView: View {
                     client: model.client,
                     threadId: effectiveThreadID,
                     canAct: canAct,
+                    pins: $pins,
                     onPromoted: {
                         Task { await model.loadMessages() }
                     }
                 )
             case .compose:
                 WaveP2ComposeSheet(
-                    client: model.client,
-                    threadId: effectiveThreadID,
                     canAct: canAct,
+                    pins: $pins,
                     chips: $chips,
+                    deliver: { text, requestId in try await deliverChipInput(text, requestId: requestId) },
                     onInsertDraft: { rendered in
                         model.setDraft(rendered)
                         chipStatus = "Copied composed prompt into draft."
                     },
                     onSent: {
-                        model.setDraft("")
                         chipStatus = "Sent prompt with chips."
                         Task { await model.loadMessages() }
                     }
@@ -138,7 +136,8 @@ struct ChatView: View {
                     client: model.client,
                     projectId: model.session.project,
                     threadId: model.session.threadId,
-                    canAct: canAct
+                    canAct: canAct,
+                    pins: $pins
                 )
             }
         }
@@ -158,6 +157,12 @@ struct ChatView: View {
             Button { activeSheet = .prWatch } label: {
                 Label("PR Watch", systemImage: "eye")
             }.controlSize(.small)
+            if model.role == "owner" {
+                Toggle("Auto-rotate", isOn: Binding(get: { autoRotate ?? false }, set: { next in Task { await setAutoRotate(next) } }))
+                    .toggleStyle(.switch).controlSize(.mini)
+                    .disabled(autoRotate == nil || autoRotateBusy)
+                    .help(autoRotateError.isEmpty ? "Rotate this thread into a fresh session when its context fills." : autoRotateError)
+            }
             Spacer()
             Text("Pastes >= 32 KiB auto-fold").font(.caption2).foregroundStyle(.secondary)
         }
@@ -165,6 +170,31 @@ struct ChatView: View {
         .padding(.vertical, 8)
         .background(Color.primary.opacity(0.03))
         .overlay(alignment: .bottom) { Divider() }
+        .task(id: effectiveThreadID) { await loadThreadPolicy() }
+    }
+
+    private func loadThreadPolicy() async {
+        guard model.role == "owner" else { return }
+        do {
+            autoRotate = try await model.client.getThread(threadId: effectiveThreadID)["autoRotateEnabled"].bool
+            autoRotateError = ""
+        } catch {
+            autoRotateError = error.localizedDescription
+        }
+    }
+
+    private func setAutoRotate(_ enabled: Bool) async {
+        guard model.role == "owner", !autoRotateBusy else { return }
+        autoRotateBusy = true
+        defer { autoRotateBusy = false }
+        do {
+            let thread = try await model.client.updateThreadPolicy(threadId: effectiveThreadID, autoRotateEnabled: enabled)
+            autoRotate = thread["autoRotateEnabled"].bool
+            autoRotateError = ""
+        } catch {
+            autoRotateError = error.localizedDescription
+            chipStatus = "Auto-rotate was not changed: \(error.localizedDescription)"
+        }
     }
 
     private var chipTray: some View {
@@ -179,7 +209,6 @@ struct ChatView: View {
                                 }.buttonStyle(.plain).font(.caption)
                                 Button {
                                     chips.removeAll { $0.id == chip.id }
-                                    pendingDraftSendKey = nil
                                     if expandedChipID == chip.id { expandedChipID = nil }
                                 } label: {
                                     Image(systemName: "xmark.circle.fill").font(.caption2).foregroundStyle(.secondary)
@@ -212,7 +241,6 @@ struct ChatView: View {
                     Button("Clear") {
                         chips.removeAll()
                         expandedChipID = nil
-                        pendingDraftSendKey = nil
                     }.controlSize(.small).disabled(sendingChips)
                     Button(sendingChips ? "Sending…" : "Send with chips") {
                         Task { await sendDraftWithChips() }
@@ -226,32 +254,36 @@ struct ChatView: View {
         .overlay(alignment: .top) { Divider() }
     }
 
+    private func deliverChipInput(_ text: String, requestId: String) async throws -> Bool {
+        let requiresControl = model.session.value["capabilities"]["inputControl"].int == 1
+        let leaseID = model.hasControl ? model.lease["id"].string : ""
+        if requiresControl && leaseID.isEmpty {
+            throw DesktopError("Take control before sending input.", code: "control-lost", status: 409)
+        }
+        let body: JSON = .object(["requestId": .string(requestId), "text": .string(text), "submit": .bool(true)])
+        let receipt = try await model.deps.sendRequest(model.client, RemoteClient.sessionInputPath(sessionId: model.session.id), body, requiresControl ? leaseID : nil)
+        return receipt["state"].string == "delivered" || receipt["receipt"]["state"].string == "delivered"
+    }
+
     private func sendDraftWithChips() async {
         let rendered = WaveP2Composer.renderPrompt(model.draft.text, chips: chips).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !rendered.isEmpty, canAct, !sendingChips else { return }
-        let requestId = pendingDraftSendKey?.signature == rendered ? pendingDraftSendKey!.requestId : UUID().uuidString.lowercased()
-        pendingDraftSendKey = (rendered, requestId)
+        let requestId = pins.requestId("chip-send", payload: rendered)
         sendingChips = true
         defer { sendingChips = false }
         do {
-            let receipt = try await model.client.sendThreadInput(
-                threadId: effectiveThreadID,
-                requestId: requestId,
-                text: rendered,
-                submit: true
-            )
-            guard receipt.state == "delivered" else {
+            guard try await deliverChipInput(rendered, requestId: requestId) else {
                 chipStatus = "Delivery is uncertain. Check Screen before retrying."
                 return
             }
-            pendingDraftSendKey = nil
+            pins.settle("chip-send", payload: rendered)
             chips.removeAll()
             expandedChipID = nil
             model.setDraft("")
             chipStatus = "Delivered prompt with attachments."
             await model.loadMessages()
         } catch {
-            if isTerminalDesktopRefusal(error) { pendingDraftSendKey = nil }
+            pins.settle("chip-send", payload: rendered, error: error)
             chipStatus = error.localizedDescription
         }
     }
@@ -267,7 +299,6 @@ struct ChatView: View {
             messageId: message.id,
             content: trimmed
         ))
-        pendingDraftSendKey = nil
         chipStatus = "Added assistant Cite chip."
         activeSheet = .compose
     }
@@ -461,6 +492,7 @@ private struct WaveP2CheckpointsSheet: View {
     let client: RemoteClient
     let threadId: String
     let canAct: Bool
+    @Binding var pins: WaveP2RequestPins
     let onQuoteChip: (ComposerQuoteChip) -> Void
     let onRewound: () -> Void
     @Environment(\.dismiss) private var dismiss
@@ -476,7 +508,7 @@ private struct WaveP2CheckpointsSheet: View {
     @State private var rewindMode: ThreadRewindMode = .conversationOnly
     @State private var rewindReceipt: ThreadRewindReceipt?
     @State private var status = ""
-    @State private var pendingRewind: (key: String, requestId: String)?
+    private var rewindOperation: String { "rewind:\(threadId)" }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -514,7 +546,6 @@ private struct WaveP2CheckpointsSheet: View {
                                 Button("View diff") { Task { await openDiff(cp.turnIndex) } }.controlSize(.small)
                                 if canAct {
                                     Button("Edit from here") {
-                                        pendingRewind = nil
                                         rewindTurn = rewindTurn == cp.turnIndex ? nil : cp.turnIndex
                                     }.controlSize(.small)
                                 }
@@ -611,17 +642,16 @@ private struct WaveP2CheckpointsSheet: View {
     }
 
     private func executeRewind(turnIndex: Int) async {
-        let key = "\(threadId):\(turnIndex):\(rewindMode.rawValue)"
-        let requestId = pendingRewind?.key == key ? pendingRewind!.requestId : UUID().uuidString.lowercased()
-        pendingRewind = (key, requestId)
+        let payload = "\(turnIndex):\(rewindMode.rawValue)"
+        let requestId = pins.requestId(rewindOperation, payload: payload)
         busy = true; error = ""; defer { busy = false }
         do {
             rewindReceipt = try await client.rewindThread(threadId: threadId, requestId: requestId, turnIndex: turnIndex, mode: rewindMode)
-            pendingRewind = nil; rewindTurn = nil; selectedDiff = nil
+            pins.settle(rewindOperation, payload: payload); rewindTurn = nil; selectedDiff = nil
             onRewound()
             data = try await client.listThreadCheckpoints(threadId: threadId)
         } catch {
-            if isTerminalDesktopRefusal(error) { pendingRewind = nil }
+            pins.settle(rewindOperation, payload: payload, error: error)
             self.error = error.localizedDescription
         }
     }
@@ -649,6 +679,7 @@ private struct WaveP2SideSheet: View {
     let client: RemoteClient
     let threadId: String
     let canAct: Bool
+    @Binding var pins: WaveP2RequestPins
     let onPromoted: () -> Void
     @Environment(\.dismiss) private var dismiss
 
@@ -658,8 +689,8 @@ private struct WaveP2SideSheet: View {
     @State private var busy = false
     @State private var error = ""
     @State private var status = ""
-    @State private var pendingAsk: (question: String, requestId: String)?
-    @State private var pendingPromote: (key: String, requestId: String)?
+    private var askOperation: String { "side-ask:\(threadId)" }
+    private var promoteOperation: String { "side-promote:\(threadId)" }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -677,7 +708,6 @@ private struct WaveP2SideSheet: View {
                     }
                 }
                 .frame(width: 120)
-                .onChange(of: promoteMode) { _, _ in pendingPromote = nil }
                 Button("Refresh") { Task { await load() } }.disabled(busy)
                 Button("Close") { dismiss() }
             }
@@ -711,7 +741,6 @@ private struct WaveP2SideSheet: View {
             if canAct {
                 HStack {
                     TextField("Ask a read-only /side question…", text: $question).textFieldStyle(.roundedBorder)
-                        .onChange(of: question) { _, _ in pendingAsk = nil }
                     Button(busy ? "Asking…" : "Ask /side") { Task { await ask() } }
                         .buttonStyle(.borderedProminent).disabled(busy || question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
@@ -728,45 +757,44 @@ private struct WaveP2SideSheet: View {
     private func ask() async {
         let q = question.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty, canAct, !busy else { return }
-        let requestId = pendingAsk?.question == q ? pendingAsk!.requestId : UUID().uuidString.lowercased()
-        pendingAsk = (q, requestId); busy = true; error = ""; status = ""; defer { busy = false }
+        let requestId = pins.requestId(askOperation, payload: q)
+        busy = true; error = ""; status = ""; defer { busy = false }
         do {
             let res = try await client.askSideChat(threadId: threadId, requestId: requestId, question: q)
-            pendingAsk = nil; sideChat = res.sideChat; question = ""
+            pins.settle(askOperation, payload: q); sideChat = res.sideChat; question = ""
         } catch {
-            if isTerminalDesktopRefusal(error) { pendingAsk = nil }
+            pins.settle(askOperation, payload: q, error: error)
             self.error = error.localizedDescription
         }
     }
 
     private func promote(_ sideTurnId: String) async {
-        let key = "\(threadId):\(sideTurnId):\(promoteMode.rawValue)"
-        let requestId = pendingPromote?.key == key ? pendingPromote!.requestId : UUID().uuidString.lowercased()
-        pendingPromote = (key, requestId); busy = true; error = ""; status = ""; defer { busy = false }
+        let payload = "\(sideTurnId):\(promoteMode.rawValue)"
+        let requestId = pins.requestId(promoteOperation, payload: payload)
+        busy = true; error = ""; status = ""; defer { busy = false }
         do {
             let res = try await client.promoteSideTurn(threadId: threadId, requestId: requestId, sideTurnId: sideTurnId, mode: promoteMode)
-            pendingPromote = nil; sideChat = res.sideChat
+            pins.settle(promoteOperation, payload: payload); sideChat = res.sideChat
             status = "Added to chat (\(res.promoted.mode))."
             onPromoted()
         } catch {
-            if isTerminalDesktopRefusal(error) { pendingPromote = nil }
+            pins.settle(promoteOperation, payload: payload, error: error)
             self.error = error.localizedDescription
         }
     }
 }
 
 private struct WaveP2ComposeSheet: View {
-    let client: RemoteClient
-    let threadId: String
     let canAct: Bool
+    @Binding var pins: WaveP2RequestPins
     @Binding var chips: [ComposerQuoteChip]
+    let deliver: @MainActor (String, String) async throws -> Bool
     let onInsertDraft: (String) -> Void
     let onSent: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var prompt = ""
     @State private var busy = false
     @State private var error = ""
-    @State private var pendingSend: (signature: String, requestId: String)?
     private var rendered: String { WaveP2Composer.renderPrompt(prompt, chips: chips) }
 
     var body: some View {
@@ -783,7 +811,7 @@ private struct WaveP2ComposeSheet: View {
                         ForEach(chips) { chip in
                             HStack(spacing: 4) {
                                 Text(chip.displayTitle).font(.caption)
-                                Button { chips.removeAll { $0.id == chip.id }; pendingSend = nil } label: { Image(systemName: "xmark.circle.fill").font(.caption2) }.buttonStyle(.plain)
+                                Button { chips.removeAll { $0.id == chip.id } } label: { Image(systemName: "xmark.circle.fill").font(.caption2) }.buttonStyle(.plain)
                             }.padding(.horizontal, 8).padding(.vertical, 4).background(Color.accentColor.opacity(0.12), in: Capsule())
                         }
                     }
@@ -792,7 +820,6 @@ private struct WaveP2ComposeSheet: View {
             TextEditor(text: $prompt).font(.system(size: 13)).frame(minHeight: 160)
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.14)))
                 .onChange(of: prompt) { previous, next in
-                    pendingSend = nil
                     guard let split = WaveP2Composer.splitAutoFoldedChange(previous: previous, next: next) else { return }
                     let byteCount = WaveP2Composer.utf8ByteCount(split.folded)
                     let idx = chips.filter { $0.kind == .foldedPaste }.count + 1
@@ -802,7 +829,7 @@ private struct WaveP2ComposeSheet: View {
             if !error.isEmpty { Text(error).foregroundStyle(.red).font(.caption) }
             HStack {
                 Button("Copy to draft") {
-                    onInsertDraft(rendered); prompt = ""; chips.removeAll(); pendingSend = nil; dismiss()
+                    onInsertDraft(rendered); prompt = ""; chips.removeAll(); dismiss()
                 }.disabled(rendered.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 Spacer()
                 Button(busy ? "Sending…" : "Send with chips") { Task { await send() } }
@@ -814,14 +841,13 @@ private struct WaveP2ComposeSheet: View {
     private func send() async {
         let text = rendered.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, canAct, !busy else { return }
-        let requestId = pendingSend?.signature == text ? pendingSend!.requestId : UUID().uuidString.lowercased()
-        pendingSend = (text, requestId); busy = true; error = ""; defer { busy = false }
+        let requestId = pins.requestId("compose-send", payload: text)
+        busy = true; error = ""; defer { busy = false }
         do {
-            let receipt = try await client.sendThreadInput(threadId: threadId, requestId: requestId, text: text, submit: true)
-            guard receipt.state == "delivered" else { error = "Delivery is uncertain. Check Screen before retrying."; return }
-            pendingSend = nil; prompt = ""; chips.removeAll(); onSent(); dismiss()
+            guard try await deliver(text, requestId) else { error = "Delivery is uncertain. Check Screen before retrying."; return }
+            pins.settle("compose-send", payload: text); prompt = ""; chips.removeAll(); onSent(); dismiss()
         } catch {
-            if isTerminalDesktopRefusal(error) { pendingSend = nil }
+            pins.settle("compose-send", payload: text, error: error)
             self.error = error.localizedDescription
         }
     }
@@ -832,6 +858,7 @@ private struct WaveP2PrWatchSheet: View {
     let projectId: String
     let threadId: String?
     let canAct: Bool
+    @Binding var pins: WaveP2RequestPins
     @Environment(\.dismiss) private var dismiss
     @State private var watches: [PrWatchRegistration] = []
     @State private var repoSlug = ""
@@ -840,7 +867,7 @@ private struct WaveP2PrWatchSheet: View {
     @State private var prePushConfirmed = false
     @State private var busy = false
     @State private var error = ""
-    @State private var pendingWatch: (signature: String, requestId: String)?
+    private var watchOperation: String { "pr-watch:\(projectId)" }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -854,10 +881,10 @@ private struct WaveP2PrWatchSheet: View {
             if !error.isEmpty { Text(error).foregroundStyle(.red).font(.caption) }
             if canAct && !projectId.isEmpty {
                 HStack(spacing: 8) {
-                    TextField("owner/repo", text: $repoSlug).textFieldStyle(.roundedBorder).onChange(of: repoSlug) { _, _ in pendingWatch = nil }
-                    TextField("feat/branch", text: $branch).textFieldStyle(.roundedBorder).onChange(of: branch) { _, _ in pendingWatch = nil }
-                    TextField("PR #", text: $prNumber).textFieldStyle(.roundedBorder).frame(width: 72).onChange(of: prNumber) { _, _ in pendingWatch = nil }
-                    Toggle("Pre-push confirmed", isOn: $prePushConfirmed).onChange(of: prePushConfirmed) { _, _ in pendingWatch = nil }
+                    TextField("owner/repo", text: $repoSlug).textFieldStyle(.roundedBorder)
+                    TextField("feat/branch", text: $branch).textFieldStyle(.roundedBorder)
+                    TextField("PR #", text: $prNumber).textFieldStyle(.roundedBorder).frame(width: 72)
+                    Toggle("Pre-push confirmed", isOn: $prePushConfirmed)
                     Button("Watch PR") { Task { await register() } }
                         .buttonStyle(.borderedProminent).disabled(busy || repoSlug.isEmpty || branch.isEmpty || (Int(prNumber) ?? 0) < 1)
                 }
@@ -891,17 +918,17 @@ private struct WaveP2PrWatchSheet: View {
         let trimmedRepo = repoSlug.trimmingCharacters(in: .whitespaces)
         let trimmedBranch = branch.trimmingCharacters(in: .whitespaces)
         guard let num = Int(prNumber.trimmingCharacters(in: .whitespaces)), num >= 1, !trimmedRepo.isEmpty, !trimmedBranch.isEmpty else { return }
-        let signature = "\(projectId):\(trimmedRepo):\(trimmedBranch):\(num):\(prePushConfirmed)"
-        let requestId = pendingWatch?.signature == signature ? pendingWatch!.requestId : UUID().uuidString.lowercased()
-        pendingWatch = (signature, requestId); busy = true; error = ""; defer { busy = false }
+        let signature = "\(trimmedRepo):\(trimmedBranch):\(num):\(prePushConfirmed)"
+        let requestId = pins.requestId(watchOperation, payload: signature)
+        busy = true; error = ""; defer { busy = false }
         do {
             let reg = try await client.registerPrWatch(
                 requestId: requestId, projectId: projectId, threadId: threadId, repoSlug: trimmedRepo,
                 branch: trimmedBranch, prNumber: num, prePushConfirmed: prePushConfirmed
             )
-            pendingWatch = nil; watches.insert(reg, at: 0); repoSlug = ""; branch = ""; prNumber = ""; prePushConfirmed = false
+            pins.settle(watchOperation, payload: signature); watches.insert(reg, at: 0); repoSlug = ""; branch = ""; prNumber = ""; prePushConfirmed = false
         } catch {
-            if isTerminalDesktopRefusal(error) { pendingWatch = nil }
+            pins.settle(watchOperation, payload: signature, error: error)
             self.error = error.localizedDescription
         }
     }

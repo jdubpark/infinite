@@ -303,7 +303,10 @@ test("Wave P2 Swarm Hive model: non-overlapping axial lattice, Habitat Capsules,
 
   assert.equal(safePreviewUrl("javascript:alert(1)"), undefined);
   assert.equal(safePreviewUrl("data:text/html,boom"), undefined);
+  assert.equal(safePreviewUrl("https://example.org/preview"), undefined);
+  assert.equal(safePreviewUrl("https://user:pass@sp-solo-1-acme.sprites.app"), undefined);
   assert.equal(safePreviewUrl("https://sp-solo-1-acme.sprites.app"), "https://sp-solo-1-acme.sprites.app");
+  assert.equal(safePreviewUrl("http://192.0.2.20:8080/preview"), "http://192.0.2.20:8080/preview");
   assert.equal(safeImage("//evil.example/x.png"), undefined);
   assert.equal(safeImage("/\\evil.example/x.png"), undefined);
   assert.equal(safeImage("/api/screenshots/1.png"), "/api/screenshots/1.png");

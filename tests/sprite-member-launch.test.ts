@@ -99,7 +99,9 @@ for (const provider of ["claude", "antigravity"] as const) {
     }
     assert.throws(() => memberSpec(plan, account, {}, {}), /connector/);
     assert.throws(() => memberSpec(plan, account, connectors, { nested: [token] }), /private credentials/);
-    assert.throws(() => memberSpec(plan, account, connectors, { setup: { command: "/fixture/bin/setup" } }), /host path/);
+    const checked = memberSpec(plan, account, connectors, { checks: [{ command: "/fixture/bin/node", args: ["--test"] }] }).context;
+    assert.deepEqual((checked as { checks?: unknown }).checks, [{ command: "node", args: ["--test"] }]);
+    assert.doesNotMatch(JSON.stringify(checked), /\/fixture\/bin/);
   });
 }
 

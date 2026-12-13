@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { basename } from "node:path";
 import { z } from "zod";
 import { codeModeEnabled } from "../code-mode.js";
 import { DEFAULT_HOOKS } from "../config.js";
@@ -133,8 +134,7 @@ export function memberSpec(plan: SpritePlan, user: SpriteUser, connectors: Sprit
   }, (key, value) => {
     if (typeof value !== "string") return value;
     const text = plan.guestText(value);
-    if (key === "command" && text.startsWith("/") && !text.startsWith(SPRITE_WORK + "/"))
-      throw new Error("Sprite command contains a host path");
+    if (key === "command" && text.startsWith("/") && !text.startsWith(SPRITE_WORK + "/")) return basename(text);
     return text;
   })));
   const visible = { argv, env, context };

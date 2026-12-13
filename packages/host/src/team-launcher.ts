@@ -115,6 +115,11 @@ function spriteOwner(member: TeamMember): LaunchOwner {
   return { kind: "team-member", runId: member.runId, memberId: member.memberId };
 }
 
+function spriteLaunchFailure(error: unknown): never {
+  if (error instanceof TeamError || error instanceof LaunchHeldError) throw error;
+  const detail = error instanceof Error ? error.message.slice(0, 300) : "unknown error";
+  throw new TeamError(409, "sprite-launch-failed", `The member's Sprite could not launch: ${detail}`);
+}
 export class TeamLauncher {
   private readonly startingReaders = new Set<string>();
   constructor(private readonly host: LauncherHost) {
@@ -630,7 +635,7 @@ export class TeamLauncher {
       ...(delivery && teamDeliveryBranch(stored.run) ? { delivery: { mode: delivery.mode, repository: delivery.repository, headBranch: teamDeliveryBranch(stored.run)! } } : {}) });
     try {
       const start = async () => {
-        const header = member.sprite ? await this.spriteLaunch(stored, member, context, image) : this.host.replays.header(run);
+        const header = member.sprite ? await this.spriteLaunch(stored, member, context, image).catch(spriteLaunchFailure) : this.host.replays.header(run);
         return this.host.manager.createTeamSession(request, assignment(member), member.cwd, member.modelProfile, stored.root, this.host.replays.trusted(run), header, github);
       };
       result = await this.host.startInProject(run.projectId, () => member.sprite && !attaching

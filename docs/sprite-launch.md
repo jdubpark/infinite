@@ -20,7 +20,7 @@ The agent runs the project's Sprite setup or its fallback `team.setup` in the ch
 
 The host sets `auto_idle: false` at creation and before the checkpoint. It sends `POST /stop` with `{"cold":true}` after checkpointing. It activates the golden only after the terminal `sprite_stopped` event confirms a cold stop. Forks inherit the source's current idle configuration. Reuse checks ownership and checkpoint presence, corrects reported idle drift and requests a cold stop if the source still retains memory.
 
-The ledger stores the agent IDs, project ID, setup command hash, runtime digest and recipe version. A new image replaces older reservations for the same project and setup. A runtime or recipe change supersedes older images across projects, including legacy images without this identity. The sweep waits until no queued placement holds the image and the last dependent member record has reached `deleted`.
+The ledger stores the agent IDs, project ID, setup command hash, runtime digest and recipe version. A new image supersedes older reservations for the same project and setup. A runtime or recipe change supersedes older images across projects, including legacy images without this identity. Selection tries current images first. It can still reuse a superseded checkpoint with a matching key and compatible commit without changing its flags. The sweep waits until no queued placement holds the image and the last dependent member record has reached `deleted`.
 
 ## Start a member
 

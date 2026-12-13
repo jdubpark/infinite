@@ -137,13 +137,13 @@ test("tracked setup inputs at the assigned commit control reuse independently of
   assert.notEqual((await ready({ ...member, baseCommit: commit(member.cwd) }, install)).key, changed.key);
 });
 
-test("a divergent base gets a fresh image and the sweep protects the queued earlier wave until placement ends", async t => {
-  const { member, base, config, images, host, api, ready, sprites } = await project(t);
+test("divergent lines reuse both images until the last queued member releases the superseded one", async t => {
+  const { member, base, config, images, host, api, ready, sprites, calls } = await project(t);
   writeFileSync(join(member.cwd, "tracked"), "first branch");
   member.baseCommit = commit(member.cwd);
   const first = await ready(member);
   git(member.cwd, "checkout", "--detach", "-q", base);
-  writeFileSync(join(member.cwd, "tracked"), "other branch");
+  writeFileSync(join(member.cwd, "other"), "other branch");
   const next = { ...member, sessionId: "other", baseCommit: commit(member.cwd) };
   const second = await ready(next);
   assert.equal(second.key, first.key);
@@ -153,7 +153,29 @@ test("a divergent base gets a fresh image and the sweep protects the queued earl
   await sweep.sweep();
   assert.ok(sprites.has(first.name));
   assert.deepEqual(await ready(member), first);
-  member.status = "stopped";
+  const advance = (target: TeamMember, id: string) => {
+    git(target.cwd, "checkout", "--detach", "-q", target.baseCommit);
+    writeFileSync(join(target.cwd, id), id);
+    const successor = { ...target, memberId: id, sessionId: id, baseCommit: commit(target.cwd) };
+    target.status = "stopped";
+    return successor;
+  };
+  let left = member, right = next;
+  for (const wave of [1, 2]) {
+    left = advance(left, "left-" + wave);
+    assert.deepEqual(await ready(left), first);
+    assert.equal(host.ledger.get(first.name)?.golden?.superseded, true);
+    assert.equal(host.ledger.get(second.name)?.golden?.superseded, false);
+    right = advance(right, "right-" + wave);
+    assert.deepEqual(await ready(right), second);
+    await sweep.sweep();
+    assert.ok(sprites.has(first.name));
+  }
+  git(right.cwd, "merge", "--no-edit", "-q", left.baseCommit);
+  const merged = { ...right, memberId: "merged", sessionId: "merged", baseCommit: git(right.cwd, "rev-parse", "HEAD") };
+  assert.deepEqual(await ready(merged), second);
+  assert.equal(calls.filter(call => call.url.endsWith("/checkpoint")).length, 2);
+  left.status = "stopped";
   await sweep.sweep();
   assert.ok(!sprites.has(first.name));
   assert.ok(sprites.has(second.name));

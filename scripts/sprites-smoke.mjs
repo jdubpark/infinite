@@ -8,6 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { connectorId, spritesConfigSchema } from "../packages/host/dist/sprites/config.js";
 import { GoldenBuildError } from "../packages/host/dist/sprites/golden-recipe.js";
+import { lockMember } from "../packages/host/dist/sprites/guest-boot.js";
 import { RUNNER, runnerDirectory } from "../packages/host/dist/sprites/launch-guest.js";
 import { cleanupSmoke, withSmokeLock } from "../packages/host/dist/sprites/smoke-state.js";
 import { SPRITE_HOME, SPRITE_WORK } from "../packages/host/dist/sprites/launch-spec.js";
@@ -140,6 +141,7 @@ async function verify(api, member, user, gateway, argv, outFrom = 0) {
   const link = new SpriteLinkClient({
     epoch: outFrom ? 2 : 1, outFrom,
     async open(signal) {
+      await lockMember(api, member.name, user, signal);
       const session = await api.openExec(member.name, { signal, tty: false, user: "root", cwd: "/", argv: ["/usr/local/bin/node", RUNNER, "attach", "--dir", dir] });
       session.stderr.resume();
       const stream = Duplex.from({ readable: session.stdout, writable: session.stdin });
@@ -186,6 +188,7 @@ async function verify(api, member, user, gateway, argv, outFrom = 0) {
     await check(prefix + "exit", () => exit?.code === 0 && !exit.lost && !exit.signal && !exit.failed);
     if (!passed) throw new Error();
     await check(prefix + "workspace-read", async () => {
+      await lockMember(api, member.name, user, stop.signal);
       const file = await api.exec(member.name, { user: "agent", cwd: SPRITE_WORK, argv: ["cat", argv.at(-1)], maxOutputBytes: 64 });
       return !file.exitStatus && !file.truncated && file.stdout === String(user.uid);
     });
@@ -302,7 +305,10 @@ async function run(parent, args, config, settings) {
       await api.stopSprite(member.name);
       return ["warm_stopped", "warm"].includes((await api.getSprite(member.name))?.status);
     });
-    await check("wake-exec", async () => await bootId(api, member.name) !== before);
+    await check("wake-exec", async () => {
+      await lockMember(api, member.name, image.user, stop.signal);
+      return await bootId(api, member.name) !== before;
+    });
     await check("reboot-provider", () => verify(api, member, image.user, connector, [...provider, ".sprite-smoke-reboot"], cursor));
   } finally {
     await check("cleanup", () => cleanRun(host, stateDir, config));

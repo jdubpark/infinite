@@ -22,6 +22,8 @@ For an Infinite project with the ID `infinite`, this `sprites.members` value ins
 
 The command runs once per image. If setup also reads other files, set `sprites.members.setupInputs` to the complete list of tracked paths, including any lockfiles you need. This list replaces the [defaults](sprite-members.md#golden-image) for all enrolled projects. Each project uses only the listed files it contains.
 
+Branches with different histories can keep separate images. The host prefers a current image but can reuse a superseded checkpoint while it is live if the key matches and the member's base includes its commit. A queued placement or a dependent member protects that image from the sweep.
+
 ## Set up the token
 
 Use a Sprites 2 organization token that can read usage and manage the host's Sprites. Give only the host service group read access. For example, replace `HOST_GROUP` with that group and run these commands once.

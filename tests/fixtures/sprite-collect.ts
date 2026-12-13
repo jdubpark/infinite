@@ -8,6 +8,7 @@ import { SpriteLedger } from "../../packages/host/src/sprites/ledger.js";
 import { SPRITE_SCRATCH } from "../../packages/host/src/sprites/member-types.js";
 import { SpriteMemberWork } from "../../packages/host/src/sprites/member-work.js";
 import type { SpriteCommand, SpritesApi } from "../../packages/host/src/sprites/types.js";
+import { account } from "../sprite-launch-fake.js";
 import { schedulerFixture } from "./team-scheduler.js";
 
 export function git(cwd: string, ...args: string[]) {
@@ -42,23 +43,40 @@ export function setup(t: TestContext) {
   mkdirSync(f.config.stateDir, { recursive: true });
   const reopen = () => new SpriteLedger(f.config.stateDir, f.key, "test-");
   const ledger = reopen();
+  const source = ledger.begin({ kind: "golden", key: "fixture" }).name;
+  ledger.activateGolden(source, {
+    commit: base, user: account, checkpoint: "golden-fixture",
+    identity: { projectId: run.projectId, runtimeDigest: "a".repeat(64), setupHash: "b".repeat(64), recipeVersion: 5 },
+  });
   const { name } = ledger.begin({ kind: "team-member", runId: run.id, memberId: member.memberId });
+  ledger.bindSource(name, source);
   ledger.markLive(name);
   member.sprite = { name, cwd: SPRITE_WORK, scratch: SPRITE_SCRATCH };
   const counts = { manifests: 0, bundles: 0, checkpoints: 0, stops: 0 };
-  const faults = { missing: false, offline: false, manifest: "", loseCheckpointReply: false, stopUnavailable: false, corruptScratch: "" };
+  const faults = { missing: false, offline: false, manifest: "", loseCheckpointReply: false, stopUnavailable: false, corruptScratch: "", failLockdownAt: 0 };
   const checkpoints = new Set<string>();
   const cold = new Set<string>();
+  const commands: SpriteCommand[] = [];
+  let lockdowns = 0;
   const ownerLabel = "owner";
   const argv = (id: string, input: SpriteCommand) => {
     assert.ok(run.members.some(candidate => candidate.sprite?.name === id));
-    cold.delete(id);
+    commands.push(input);
+    assert.ok(!cold.has(id));
     assert.equal(input.user, "agent");
     assert.equal(input.cwd, SPRITE_WORK);
     return input.argv.map(arg => arg === SPRITE_SCRATCH ? scratch : arg);
   };
   const api: Pick<SpritesApi, "exec" | "openExec" | "getSprite" | "listCheckpoints" | "checkpoint" | "stopSprite"> = {
     async exec(id, input) {
+      if (input.user === "root") {
+        commands.push(input);
+        cold.delete(id);
+        assert.equal(input.cwd, "/");
+        assert.deepEqual(input.argv, ["/usr/local/bin/node", "/opt/infinite/packages/host/dist/sprites/sandbox.js",
+          String(account.uid), String(account.gid), "fork"]);
+        return { exitStatus: ++lockdowns === faults.failLockdownAt ? 1 : 0, stdout: "", stderr: "", truncated: false };
+      }
       const [program, ...args] = argv(id, input);
       if (faults.offline) throw new Error("unreachable");
       const files = args.includes(scratch);
@@ -99,5 +117,5 @@ export function setup(t: TestContext) {
   };
   const sprites = { api, ledger, ownerLabel, launches: { active: new Set<string>() }, bindMembers() {} };
   const work = new SpriteMemberWork(sprites);
-  return { f, run, member, name, base, guest, scratch, api, sprites, work, ledger, reopen, counts, faults };
+  return { f, run, member, name, source, base, guest, scratch, api, sprites, work, ledger, reopen, counts, faults, commands };
 }

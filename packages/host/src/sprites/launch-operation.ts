@@ -1,6 +1,6 @@
 import { retrySprite, SpritesHttpError } from "./api.js";
 import { GoldenBuildError } from "./golden-recipe.js";
-import { unlockFork } from "./guest-boot.js";
+import { memberCommands, SpriteLockdownError, unlockFork } from "./guest-boot.js";
 import { forkMember, MEMBER_SERVICE, runnerFailure, SpriteSetupError, startMember, writeLaunch } from "./launch-guest.js";
 import { SPRITE_PATH, type SpriteStarted } from "./launch-spec.js";
 import {
@@ -16,6 +16,7 @@ export interface LaunchOptions {
   assertRuntime?: (source: string) => Promise<void>;
   openSeed?: OpenSeed;
   onReserved?: (owner: LaunchOwner, name: string) => Promise<void>;
+  onLockdownFailure?: (owner: LaunchOwner, name: string) => void;
   startedTimeoutMs?: number;
   smoke?: true;
 }
@@ -134,7 +135,7 @@ export class SpriteLaunches {
           fresh = true;
         } catch (error) {
           const service = current.phase === "written";
-          const safe = error instanceof SpritesHttpError || error instanceof SpriteOwnershipError
+          const safe = error instanceof SpritesHttpError || error instanceof SpriteOwnershipError || error instanceof SpriteLockdownError
             || error instanceof SpriteSetupError || error instanceof SpriteExecError || error instanceof GoldenBuildError;
           const reason = safe ? error.message : service ? await runnerFailure(this.host.api, name)
             : "Sprite launch failed during " + current.phase;
@@ -183,11 +184,11 @@ export class SpriteLaunches {
         return { ...op, phase: "forked" };
       case "forked":
         await unlockFork(api, name, op.spec.user);
-        await seedRepository(api, name, owner, op.goldenCommit, op.seed, this.options.openSeed);
+        await seedRepository(memberCommands(api, name, op.spec.user), name, owner, op.goldenCommit, op.seed, this.options.openSeed);
         return { ...op, phase: "seeded" };
       case "seeded":
         await unlockFork(api, name, op.spec.user);
-        await writeLaunch(api, op);
+        await writeLaunch(memberCommands(api, name, op.spec.user), op);
         return { ...op, phase: "written" };
       case "written": {
         const started = await startMember(api, op, this.options.startedTimeoutMs ?? 60_000);
@@ -206,6 +207,8 @@ export class SpriteLaunches {
     if (record && (record.owner.kind !== "team-member" || launchId(record.owner) !== launchId(operation.owner)))
       throw new Error("Sprite cleanup owner mismatch");
     ledger.retire(name, new Date().toISOString());
+    if (operation.reason.startsWith("Sprite fork lockdown failed") || operation.reason === "Sandbox lockdown failed")
+      this.options.onLockdownFailure?.(operation.owner, name);
     if (cleanup === "delete" || cleanup === "service") {
       try {
         const sprite = await api.getSprite(name);

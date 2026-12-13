@@ -574,7 +574,7 @@ test("seeded loss recovery never releases a Sprite before the loss and event are
 test("a confirmed missing Sprite records loss before freeing its slot and allowing deletion after restart", async t => {
   const { f, run, member, name, ledger, reopen, sprites, faults } = setup(t);
   const platform = await spritePlatform(t);
-  const gate = new SpriteBudget({ ...platform.config, maxSprites: 1 }, ledger, platform.api);
+  const gate = new SpriteBudget({ ...platform.config, maxSprites: 2 }, ledger, platform.api);
   await gate.refresh();
   assert.equal(gate.status().hold?.cause, "count");
   member.status = "stopped";
@@ -593,7 +593,8 @@ test("a confirmed missing Sprite records loss before freeing its slot and allowi
     assert.match(saved.members[0].stoppedReason ?? "", /missing/);
     assert.equal(saved.events.filter(event => event.text.includes("lost its uncollected work")).length, 1);
     assert.equal(reopen().get(name)?.state, "deleted");
-    assert.equal(gate.status().liveCount, 0);
+    assert.equal(gate.status().liveCount, 1);
+    assert.ok(ledger.records().some(record => record.golden && record.state === "live"));
     assert.equal(gate.status().hold, null);
   } finally { await service.close(); }
   const restart: TeamServiceOptions = { sprites: { ...sprites, ledger: reopen() } as unknown as SpritesService };
@@ -713,6 +714,7 @@ for (const applied of [false, true]) test(applied
   replacement.memberId = randomUUID();
   replacement.sessionId = randomUUID();
   const { name } = ledger.begin({ kind: "team-member", runId: run.id, memberId: replacement.memberId });
+  ledger.bindSource(name, s.source);
   ledger.markLive(name);
   replacement.sprite = { name, cwd: SPRITE_WORK, scratch: SPRITE_SCRATCH };
   run.members.push(replacement);

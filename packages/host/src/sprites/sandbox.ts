@@ -1,4 +1,5 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
 import { constants, type Stats } from "node:fs";
 import { lstat, open } from "node:fs/promises";
 import { createConnection } from "node:net";
@@ -15,6 +16,7 @@ export type SandboxCommand = (command: Command) => Promise<string>;
 type SocketInfo = Pick<Stats, "uid" | "gid" | "mode" | "dev" | "ino" | "isSocket">;
 type Endpoint = { host: string; port: number };
 interface SandboxOptions {
+  recheck?: boolean;
   run?: SandboxCommand;
   stat?: (path: string) => Promise<SocketInfo>;
   process?: Pick<NodeJS.Process, "setgroups" | "geteuid">;
@@ -110,9 +112,38 @@ export class Sandbox {
     await this.command(deadline, [process.execPath, "-e", terminate, String(uid), String(gid)], { user: this.user });
   }
 
+  private async protectedNow(deadline: number, sprite: number) {
+    try {
+      const info = await this.socketInfo();
+      if (info.gid !== sprite) return;
+      const rules = await this.rules(deadline);
+      requireFilter(rules.filter, policy(rules.routes, this.user.uid));
+      return { info, rules };
+    } catch {
+      return;
+    }
+  }
+
   async lockdown(deadline: number, mode: "normal" | "fork" = "normal"): Promise<void> {
-    const { uid, gid } = this.user;
     this.expected = undefined;
+    if (this.options.run) return this.apply(deadline, mode);
+    const lock = await open("/run/infinite-lockdown.lock", constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
+    try {
+      const timeout = Math.ceil(deadline - this.now());
+      if (timeout <= 0) throw failure();
+      const child = spawn("/usr/bin/flock", ["-x", "3"], {
+        cwd: "/", env, stdio: ["ignore", "ignore", "ignore", lock.fd], timeout, killSignal: "SIGKILL",
+      });
+      const [code] = await once(child, "exit");
+      if (code !== 0) throw failure();
+      await this.apply(deadline, mode);
+    } finally {
+      await lock.close();
+    }
+  }
+
+  private async apply(deadline: number, mode: "normal" | "fork") {
+    const { uid, gid } = this.user;
     let canRunAgent = mode === "normal";
     try {
       if (![uid, gid].every(id => Number.isInteger(id) && id > 0 && id <= 0x7fffffff)) throw failure();
@@ -127,20 +158,23 @@ export class Sandbox {
       const group = await this.command(deadline, ["/usr/bin/getent", "group", "sprite"]);
       const sprite = Number(/^sprite:[^:]*:(\d+):[^\n]*$/.exec(group.trim())?.[1]);
       if (!sprite || sprite === gid) throw failure();
-      await this.command(deadline, ["/usr/bin/chown", "root:sprite", socket]);
-      await this.command(deadline, ["/usr/bin/chmod", "0660", socket]);
-      const info = await this.socketInfo();
+      const current = mode === "fork" && this.options.recheck ? await this.protectedNow(deadline, sprite) : undefined;
+      if (!current) {
+        await this.command(deadline, ["/usr/bin/chown", "root:sprite", socket]);
+        await this.command(deadline, ["/usr/bin/chmod", "0660", socket]);
+      }
+      const info = current?.info ?? await this.socketInfo();
       if (info.gid !== sprite) throw failure();
-      const { routes } = await this.rules(deadline);
+      const { routes } = current?.rules ?? await this.rules(deadline);
       const expected = policy(routes, uid);
       const { probes, ports } = expected;
-      await this.command(deadline, [nft, "-f", "-"], { input: expected.input });
+      if (!current) await this.command(deadline, [nft, "-f", "-"], { input: expected.input });
       const rules = await this.rules(deadline);
       if (!isDeepStrictEqual(routes, rules.routes)) throw failure();
       requireFilter(rules.filter, expected);
       if (mode === "fork") {
         canRunAgent = true;
-        await this.kill(deadline);
+        if (!current) await this.kill(deadline);
       }
       const addresses = Object.values((this.options.interfaces ?? networkInterfaces)()).flat();
       const local = addresses.find(item => item?.family === "IPv4" && !item.internal);
@@ -171,7 +205,7 @@ export class Sandbox {
   }
 }
 
-export async function sandboxMain(args: string[], options: SandboxOptions = {}) {
+export async function sandboxMain(args: string[], options: SandboxOptions = { recheck: process.env.INFINITE_SPRITE_RECHECK === "1" }) {
   const [first, second, third, fourth] = args;
   if (first === "probe") {
     const endpoints = z.array(z.strictObject({ host: z.string(), port: z.int().min(1).max(65535) })).parse(JSON.parse(fourth));

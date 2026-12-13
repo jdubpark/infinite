@@ -189,6 +189,32 @@ test("the first fork command installs and verifies lockdown before starting even
   }
 });
 
+test("a member recheck preserves a live provider and repeats full fork lockdown after a warm or cold boot", async () => {
+  const { state, options, start, calls, sandbox } = guest();
+  const check = () => sandboxMain([String(account.uid), String(account.gid), "fork"], { ...options, recheck: true });
+  await start();
+  calls.length = 0;
+  await check();
+  assert.ok(!calls.some(call => call.input || call.argv[1] === "-e"));
+  assert.ok(calls.some(call => call.argv[2] === "probe"));
+  assert.equal(await sandbox.intact(), true);
+  for (const cold of [false, true]) {
+    Object.assign(state.socket, { mode: 0o140666, gid: 0, ino: state.socket.ino + 1 });
+    if (cold) state.filter = [];
+    calls.length = 0;
+    await check();
+    const first = calls.findIndex(call => call.user);
+    assert.ok(first > 0 && calls.slice(0, first).some(call => call.input));
+    assert.equal(calls[first].argv[1], "-e");
+    assert.equal(state.socket.mode, 0o140660);
+  }
+  state.filter = [];
+  state.failApply = true;
+  calls.length = 0;
+  await assert.rejects(check(), failure);
+  assert.ok(calls.every(call => !call.user));
+});
+
 test("a missing or incorrect installed filter cannot become the watchdog baseline", async () => {
   const encoded = JSON.stringify(installed);
   for (const invalid of [

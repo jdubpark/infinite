@@ -85,21 +85,21 @@ export async function bootProvider(
   store: RunnerStore, argv: string[], sandbox: Pick<Sandbox, "lockdown"> | undefined,
   spawn: (argv: string[], deadline: number) => ReturnType<RunnerActions["start"]>,
 ): Promise<RunnerActions["start"]> {
-  const protect = async (deadline: number) => {
+  const protect = async (deadline: number, boot: boolean) => {
     if (!sandbox) return true;
     try {
-      await sandbox.lockdown(deadline);
+      await sandbox.lockdown(deadline, boot ? "fork" : "normal");
       remaining(deadline);
       return true;
     } catch { return false; }
   };
-  const start = async (command: string[]) => {
+  const start = async (command: string[], boot = false) => {
     const deadline = performance.now() + 10_000;
-    if (!await protect(deadline)) return failedStart("Sandbox lockdown failed");
+    if (!await protect(deadline, boot)) return failedStart("Sandbox lockdown failed");
     return spawn(command, deadline);
   };
-  if (!store.lastOut) await store.start(argv, start);
-  else if (!await protect(performance.now() + 10_000)) store.append(failedStart("Sandbox lockdown failed"));
+  if (!store.lastOut) await store.start(argv, command => start(command, true));
+  else if (!await protect(performance.now() + 10_000, true)) store.append(failedStart("Sandbox lockdown failed"));
   return start;
 }
 

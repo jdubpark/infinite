@@ -47,7 +47,7 @@ export async function forkMember(host: SpriteHost, op: PendingLaunch): Promise<v
   if (sprite.autoIdle === true) throw new SpriteSetupError("The member Sprite has auto idle enabled");
 }
 
-export async function writeLaunch(api: SpritesApi, op: PendingLaunch): Promise<void> {
+export async function writeLaunch(api: Pick<SpritesApi, "exec">, op: PendingLaunch): Promise<void> {
   const dir = runnerDirectory(op.owner.memberId);
   const spec = op.spec.scratch === SPRITE_SCRATCH ? { ...op.spec, scratch: SPRITE_TMP } : op.spec;
   async function run(input: SpriteExecInput) {

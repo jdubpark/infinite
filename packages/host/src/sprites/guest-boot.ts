@@ -1,6 +1,7 @@
-import { retrySprite } from "./api.js";
+import { TeamError } from "../team-workspace.js";
+import { retrySprite, SpritesHttpError } from "./api.js";
 import { SPRITE_HOME, type SpriteUser } from "./launch-spec.js";
-import { SpriteExecError, type SpritesApi } from "./types.js";
+import type { SpritesApi } from "./types.js";
 
 export const bootRoot = { user: "root", cwd: "/", env: { PATH: "/usr/sbin:/usr/bin:/sbin:/bin", NODE_OPTIONS: "", NODE_PATH: "" } };
 
@@ -64,9 +65,48 @@ export function homeCommand(action: "check" | "seal" | "open", user: SpriteUser)
   return ["/usr/bin/python3", "-I", "-S", "-c", audit, SPRITE_HOME.slice(1), action, String(user.uid), String(user.gid)];
 }
 
-export async function unlockFork(api: SpritesApi, name: string, user: SpriteUser) {
-  for (const argv of [[...lockdownCommand(user), "fork"], homeCommand("open", user)]) {
-    const result = await retrySprite(() => api.exec(name, { ...bootRoot, argv, timeoutMs: 30_000 }));
-    if (result.exitStatus !== 0) throw new SpriteExecError("fork lockdown", result.exitStatus);
+export class SpriteLockdownError extends TeamError {
+  constructor(status?: number, readonly notFound = false) {
+    super(409, "sprite-lockdown-failed", "Sprite fork lockdown failed" + (status === undefined ? "." : " with exit status " + status));
   }
+}
+
+type Commands = Pick<SpritesApi, "exec" | "openExec">;
+
+async function protect(api: Pick<Commands, "exec">, name: string, argv: string[], signal?: AbortSignal, recheck = false) {
+  const env = { ...bootRoot.env, INFINITE_SPRITE_RECHECK: recheck ? "1" : "0" };
+  const result = await retrySprite(() => api.exec(name, { ...bootRoot, argv, env, timeoutMs: 30_000, signal })).catch(error => {
+    signal?.throwIfAborted();
+    throw new SpriteLockdownError(undefined, error instanceof SpritesHttpError && error.status === 404);
+  });
+  if (result.exitStatus !== 0) throw new SpriteLockdownError(result.exitStatus);
+  signal?.throwIfAborted();
+}
+
+export async function lockMember(api: Pick<Commands, "exec">, name: string, user: SpriteUser | undefined, signal?: AbortSignal, recheck = true) {
+  if (!user) throw new SpriteLockdownError();
+  await protect(api, name, [...lockdownCommand(user), "fork"], signal, recheck);
+}
+
+export async function unlockFork(api: SpritesApi, name: string, user: SpriteUser) {
+  await lockMember(api, name, user, undefined, false);
+  await protect(api, name, homeCommand("open", user));
+}
+
+export function memberCommands(api: Commands, name: string, user: SpriteUser | undefined, stopping?: () => boolean): Commands {
+  async function guard(target: string, input: { user?: string; signal?: AbortSignal }) {
+    if (target !== name || stopping?.()) throw new SpriteLockdownError();
+    if (input.user !== "root") await lockMember(api, name, user, input.signal);
+    if (stopping?.()) throw new SpriteLockdownError();
+  }
+  return {
+    async exec(target, input) {
+      await guard(target, input);
+      return api.exec(target, input);
+    },
+    async openExec(target, input) {
+      await guard(target, input);
+      return api.openExec(target, input);
+    },
+  };
 }

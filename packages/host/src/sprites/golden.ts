@@ -97,13 +97,15 @@ export class GoldenSprites {
     const checkpoint = "golden-" + key.slice(0, 16);
     const { commit } = spec;
     const present = async (name: string) => (await api.listCheckpoints(name)).some(item => item.id === checkpoint);
-    const cached = ledger.records().find(record =>
-      record.owner.kind === "golden" && record.owner.key === key && record.state === "live" &&
-      record.golden?.checkpoint === checkpoint && !record.golden.superseded);
-    if (cached?.golden && (cached.golden.commit === commit || await isAncestor?.(cached.golden.commit))) {
-      const { name, golden } = cached;
-      launches.active.add(name);
-      try {
+    const cached = ledger.records().flatMap(({ name, owner, state, golden }) =>
+      owner.kind === "golden" && owner.key === key && state === "live" && golden?.checkpoint === checkpoint
+        ? [{ name, golden }] : []);
+    cached.sort((a, b) => Number(a.golden.superseded ?? false) - Number(b.golden.superseded ?? false));
+    for (const { name } of cached) launches.active.add(name);
+    try {
+      for (const { name, golden } of cached) {
+        signal?.throwIfAborted();
+        if (golden.commit !== commit && !await isAncestor?.(golden.commit)) continue;
         const source = await retrySprite(() => api.getSprite(name));
         if (!source) ledger.markDeleted(name);
         else {
@@ -115,9 +117,9 @@ export class GoldenSprites {
           }
           ledger.retire(name, new Date().toISOString());
         }
-      } finally {
-        launches.active.delete(name);
       }
+    } finally {
+      for (const { name } of cached) launches.active.delete(name);
     }
 
     signal?.throwIfAborted();

@@ -7,6 +7,7 @@ import { GoldenSprites } from "./golden.js";
 import { SpriteLaunches, type LaunchOptions } from "./launch-operation.js";
 import { SpriteLaunchStore } from "./launch-store.js";
 import { SpriteLedger, spriteOwnerLabel } from "./ledger.js";
+import { LockdownStops } from "./lockdown-stops.js";
 import { AgyTokenRefresher } from "./provider-tokens.js";
 import { SpriteSweep } from "./sweep.js";
 import { readSpritesToken } from "./token.js";
@@ -34,15 +35,18 @@ export class SpritesService {
   readonly operations: SpriteLaunches;
   readonly images = new MemberImages();
   readonly plans: MemberPlans;
+  readonly lockdownStops: LockdownStops;
   private readonly launchOptions: LaunchOptions;
   private readonly sweep: SpriteSweep;
   reconcileMember?: (name: string, missing: boolean) => Promise<void>;
+  stopForLockdown?: (name: string) => Promise<void>;
   private closed = false;
 
   constructor(readonly config: SpritesConfig, stateDir: string, key: Buffer, options?: LaunchOptions) {
     this.smoke = options?.smoke;
     this.api = new HttpSpritesApi(config, readSpritesToken(config.tokenPath));
     this.ledger = new SpriteLedger(stateDir, key, config.namePrefix);
+    this.lockdownStops = new LockdownStops(stateDir, key);
     this.ownerLabel = spriteOwnerLabel(key);
     this.gate = new SpriteBudget(config, this.ledger, this.api, Date.now, sealedSpendFloor(stateDir, key));
     this.golden = new GoldenSprites(this, fileURLToPath(new URL("../../../../", import.meta.url)), config.golden);
@@ -58,9 +62,10 @@ export class SpritesService {
     this.feed = new SpriteAlertFeed(this.gate, this.agy, this.operations.store);
   }
 
-  bindMembers(sources: Required<Pick<LaunchOptions, "onReserved" | "openSeed">>) {
+  bindMembers(sources: Required<Pick<LaunchOptions, "onReserved" | "openSeed" | "onLockdownFailure">>) {
     this.launchOptions.onReserved ??= sources.onReserved;
     this.launchOptions.openSeed ??= sources.openSeed;
+    this.launchOptions.onLockdownFailure ??= sources.onLockdownFailure;
   }
 
   async confirmMemberMissing(name: string) {
@@ -80,6 +85,10 @@ export class SpritesService {
   }
 
   start() {
+    this.lockdownStops.start(async name => {
+      if (this.closed || !this.stopForLockdown) throw new Error("The Sprite host is unavailable");
+      await this.stopForLockdown(name);
+    });
     this.gate.start();
     queueMicrotask(() => { if (!this.closed) this.operations.start(); });
     this.sweep.start();
@@ -88,6 +97,7 @@ export class SpritesService {
 
   async close(): Promise<void> {
     this.closed = true;
+    this.lockdownStops.close();
     this.operations.close();
     this.gate.close();
     this.sweep.close();

@@ -1,10 +1,12 @@
 import { request } from "node:http";
 import { Duplex } from "node:stream";
 import { HttpSpritesApi } from "./api.js";
+import { lockMember, SpriteLockdownError } from "./guest-boot.js";
 import { RUNNER } from "./launch-guest.js";
 import { SpriteLedger } from "./ledger.js";
 import { SpriteLinkClient, type SpriteLinkOptions, type SpriteLinkState } from "./link-client.js";
 import type { HookReply, HookRequest, OutRecord } from "./link-protocol.js";
+import { LockdownStops } from "./lockdown-stops.js";
 
 export interface SpriteBootstrap {
   name: string;
@@ -76,6 +78,8 @@ type HostLedger = { stateDir: string; key: Buffer; memberId: string };
 function attach(bootstrap: SpriteBootstrap, ledger: HostLedger, runId: string, endLink: (retired: boolean) => Promise<void>): SpriteLinkOptions["open"] {
   const { name, dir, token } = bootstrap;
   const api = new HttpSpritesApi(bootstrap, token);
+  const stops = new LockdownStops(ledger.stateDir, ledger.key);
+  let failed = false;
   return async signal => {
     const record = SpriteLedger.lookup(ledger.stateDir, ledger.key, name);
     if (record && (record.owner.kind !== "team-member" || record.owner.runId !== runId || record.owner.memberId !== ledger.memberId || record.state === "creating"))
@@ -86,6 +90,27 @@ function attach(bootstrap: SpriteBootstrap, ledger: HostLedger, runId: string, e
       if (!signal.aborted) await endLink(retired);
       throw new Error(retired ? "The host has retired the Sprite" : "The Sprite assignment is missing from the host ledger");
     }
+    if (failed || stops.pending(name)) {
+      if (failed) stops.request(name);
+      await Promise.resolve();
+      if (!signal.aborted) await endLink(false);
+      throw new SpriteLockdownError();
+    }
+    const image = record.source ? SpriteLedger.lookup(ledger.stateDir, ledger.key, record.source) : undefined;
+    try {
+      await lockMember(api, name, image?.golden?.user, signal);
+    } catch (error) {
+      if (error instanceof SpriteLockdownError && !error.notFound) {
+        failed = true;
+        stops.request(name);
+        await endLink(false);
+      }
+      throw error;
+    }
+    const current = SpriteLedger.lookup(ledger.stateDir, ledger.key, name);
+    if (current?.state !== "live" || current.source !== record.source || current.owner.kind !== "team-member" ||
+        current.owner.runId !== runId || current.owner.memberId !== ledger.memberId || stops.pending(name))
+      throw new Error("The Sprite assignment changed during lockdown");
     const session = await api.openExec(name, {
       signal, tty: false, user: "root", cwd: "/", argv: ["/usr/local/bin/node", RUNNER, "attach", "--dir", dir],
     });

@@ -4,6 +4,7 @@ import { once } from "node:events";
 import { readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { Readable } from "node:stream";
+import { appendRunEvent } from "../run-events.js";
 import { captureSpriteSeed, teamCommand, teamGitArgs, teamGitEnvironment, teamHead } from "../team-workspace.js";
 import type { TeamCommand, TeamMember, TeamRun } from "../team-types.js";
 import type { LauncherHost } from "../team-launcher.js";
@@ -84,7 +85,7 @@ export async function memberSeed(member: TeamMember, prefix?: TeamCommand, previ
   return seed;
 }
 
-export function memberSources(host: Pick<LauncherHost, "records" | "save" | "assertRunPath" | "prefixFor">): Required<Pick<LaunchOptions, "onReserved" | "openSeed">> {
+export function memberSources(host: Pick<LauncherHost, "records" | "save" | "assertRunPath" | "prefixFor">): Required<Pick<LaunchOptions, "onReserved" | "openSeed" | "onLockdownFailure">> {
   function resolve(owner: LaunchOwner) {
     const stored = host.records.get(owner.runId);
     const member = stored?.run.members.find(item => item.memberId === owner.memberId);
@@ -95,6 +96,13 @@ export function memberSources(host: Pick<LauncherHost, "records" | "save" | "ass
     return { stored, member, sprite: member.sprite };
   }
   return {
+    onLockdownFailure(owner, name) {
+      const stored = host.records.get(owner.runId);
+      if (!stored?.run.members.some(item => item.memberId === owner.memberId && item.sprite?.name === name)) return;
+      const text = `The host retired the Sprite for member ${owner.memberId} because lockdown failed during launch.`;
+      if (!stored.run.events.some(event => event.text === text)) appendRunEvent(stored.run, text);
+      host.save(stored);
+    },
     async onReserved(owner, name) {
       const { stored, sprite } = resolve(owner);
       if (sprite.name && sprite.name !== name) throw new Error("Conflicting Sprite reservation");

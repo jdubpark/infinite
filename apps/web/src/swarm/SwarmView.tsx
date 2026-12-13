@@ -3,18 +3,23 @@ import { Maximize2, Minimize2 } from "lucide-react";
 import { names, providerAccounts, useApi, type Me, type QuotaSnapshot } from "../api";
 import { useLiveRefresh } from "../live-refresh";
 import { Graph } from "./Graph";
+import { Hive } from "./Hive";
 import { Lanes, agentTitle, holdGlyph, stateWords, terminalGlyph } from "./Lanes";
 import { Wall } from "./Wall";
-import { RoleChip, StateMark } from "./marks";
+import { SwarmBoardDrawer } from "./SwarmTimelineAndBoard";
+import { AgentMascot, HabitatCapsule, HonestyTag, RoleChip, StateMark, mascotTitle } from "./marks";
 import { clockTime, cost, elapsed, shortModel, usd } from "./format";
-import { allAgents, buildSwarm, findAgent, findUnit } from "./model";
+import { allAgents, buildSwarm, findAgent, findUnit, restingSprites } from "./model";
 import { createActivity } from "./activity";
-import { AGENT_STATES, STATE_LABEL, type AgentState, type Selection, type SwarmMission, type SwarmSession, type SwarmTeam, type ViewProps } from "./types";
+import {
+  AGENT_STATES, STATE_LABEL, SWARM_VIEWS,
+  type AgentState, type Selection, type SwarmHost, type SwarmMission, type SwarmSession, type SwarmTeam, type SwarmViewName, type ViewProps,
+} from "./types";
 import { missionStateLabel } from "../mission-model";
 import "./swarm.css";
 import "./views.css";
 
-export type SwarmViewName = "lanes" | "wall" | "graph";
+export type { SwarmViewName } from "./types";
 export type SwarmViewProps = {
   me: Me;
   sessions: SwarmSession[];
@@ -34,8 +39,9 @@ export type SwarmViewProps = {
 
 type Resources = { cpu?: { usagePercent: number | null }; memory?: { totalBytes: number; availableBytes: number | null } };
 
-const VIEWS: SwarmViewName[] = ["lanes", "wall", "graph"];
+const VIEWS: readonly SwarmViewName[] = SWARM_VIEWS;
 const VITALS: AgentState[] = ["needs-you", "in-review", "working", "waiting", "queued"];
+const NAV_MARKS = "[data-agent], .sw-hex-unit";
 const isEditable = (target: EventTarget | null) =>
   target instanceof HTMLElement && (target.matches("input, textarea, select") || target.isContentEditable);
 
@@ -67,6 +73,9 @@ export function SwarmView(props: SwarmViewProps) {
   const [quotaPools, setQuotaPools] = useState<QuotaSnapshot[]>([]);
   const [selection, setSelection] = useState<Selection>(null);
   const [activity] = useState(createActivity);
+  const [board, setBoard] = useState(false);
+  const alwaysOn = me.machine?.alwaysOn;
+  const host = useMemo<SwarmHost>(() => ({ environment: me.environment, alwaysOn }), [me.environment, alwaysOn]);
 
   useLiveRefresh(async current => {
     const data = await api<{ missions: SwarmMission[] }>("/missions");
@@ -87,10 +96,11 @@ export function SwarmView(props: SwarmViewProps) {
 
   const { model, now } = useMemo(() => {
     const now = Date.now();
-    const model = buildSwarm({ sessions, teams, missions, providerCapabilities: me.providerCapabilities, now });
+    const model = buildSwarm({ sessions, teams, missions, providerCapabilities: me.providerCapabilities, host, now });
     activity.record(model.live.flatMap(swarm => allAgents(swarm)), now);
     return { model, now };
-  }, [sessions, teams, missions, me.providerCapabilities, activity]);
+  }, [sessions, teams, missions, me.providerCapabilities, host, activity]);
+  const sprites = useMemo(() => restingSprites(sessions, model, host), [sessions, model, host]);
 
   const spriteSessions = useMemo(
     () => sessions.filter(
@@ -112,8 +122,8 @@ export function SwarmView(props: SwarmViewProps) {
       const target = event.target instanceof HTMLElement ? event.target : null;
       if (event.key.toLowerCase() === "f") { setFocus(!focus); return; }
       if (event.key === "Escape") { setSelection(null); return; }
-      if ((event.key === "ArrowLeft" || event.key === "ArrowRight") && target && root.current?.contains(target) && target.hasAttribute("data-agent")) {
-        const marks = Array.from(root.current.querySelectorAll<HTMLElement>("[data-agent]"));
+      if ((event.key === "ArrowLeft" || event.key === "ArrowRight") && target && root.current?.contains(target) && target.matches(NAV_MARKS)) {
+        const marks = Array.from(root.current.querySelectorAll<HTMLElement>(NAV_MARKS));
         const next = marks[marks.indexOf(target) + (event.key === "ArrowRight" ? 1 : -1)];
         if (next) { event.preventDefault(); next.focus(); }
       }
@@ -125,7 +135,7 @@ export function SwarmView(props: SwarmViewProps) {
   const totals = model.totals;
   const spend = cost(totals.costUsd, totals.unmeasured);
   const empty = model.live.length === 0 && model.quiet.length === 0;
-  const selectedAgent = selection?.kind === "agent" ? findAgent(model, selection.id) : undefined;
+  const selectedAgent = selection?.kind === "agent" ? findAgent(model, selection.id) ?? sprites.find(agent => agent.id === selection.id) : undefined;
   const selectedUnit = selection?.kind === "unit" ? findUnit(model, selection.id) : undefined;
   const unitSpend = cost(selectedUnit?.costUsd, selectedUnit?.unmeasured ?? 0);
   const memory = resources?.memory;
@@ -151,7 +161,7 @@ export function SwarmView(props: SwarmViewProps) {
           <div className="sw-held-row-meta"><span className="sw-dim">{missionStateLabel(mission)}</span><button type="button" className="sw-link" aria-label={"Open mission: " + mission.title} onClick={() => openMission(mission.id)}>Open mission</button></div>
         </div>)}
       </section>}
-      {spriteSessions.length > 0 && <section className="sw-solo-sprites" aria-label="Solo Sprite sandboxes" style={{ marginBottom: 18 }}>
+      {spriteSessions.length > 0 && view !== "hive" && <section className="sw-solo-sprites" aria-label="Solo Sprite sandboxes" style={{ marginBottom: 18 }}>
         <div className="sw-group-label sw-dim" role="heading" aria-level={2}>Solo Sprites</div>
         <div style={{ display: "flex", flexWrap: "wrap", gap: 10 }}>
           {spriteSessions.map(session => {
@@ -214,7 +224,8 @@ export function SwarmView(props: SwarmViewProps) {
         <span className="sw-dim">no agents</span>
         {onCreate && <button type="button" className="sw-link" onClick={onCreate}>start a session</button>}
       </div>
-        : empty ? null
+        : empty ? (view === "hive" && sprites.length > 0 ? <Hive {...viewProps} sprites={sprites} /> : null)
+        : view === "hive" ? <Hive {...viewProps} sprites={sprites} />
         : view === "lanes" ? <Lanes {...viewProps} />
         : view === "wall" ? <Wall {...viewProps} />
         : <Graph {...viewProps} contextAvailable={me.capabilities?.swarmContext === 1} />}
@@ -262,6 +273,8 @@ export function SwarmView(props: SwarmViewProps) {
       <div className="sw-glass sw-capsule sw-switch" role="group" aria-label="view">
         {VIEWS.map(name => <button key={name} type="button" aria-pressed={view === name} onClick={() => setView(name)}>{name}</button>)}
       </div>
+      <button type="button" className="sw-glass sw-capsule sw-board-toggle" aria-expanded={board}
+        onClick={() => setBoard(!board)}>board</button>
       <button type="button" className="sw-glass sw-capsule sw-icon-button" aria-label={focus ? "leave focus" : "focus"} aria-pressed={focus}
         onClick={() => setFocus(!focus)}>
         {focus ? <Minimize2 size={14} strokeWidth={1.75} aria-hidden="true" /> : <Maximize2 size={14} strokeWidth={1.75} aria-hidden="true" />}
@@ -276,6 +289,7 @@ export function SwarmView(props: SwarmViewProps) {
       </div>
       <div className="sw-glass sw-inspector" aria-live="polite">
         {selectedAgent ? <>
+          {view === "hive" && <span className="sw-inspector-fact"><AgentMascot role={selectedAgent.role} family={selectedAgent.family} size={18} title={mascotTitle(selectedAgent.role, selectedAgent.family)} /></span>}
           <span className="sw-inspector-fact sw-fixed"><RoleChip role={selectedAgent.role} /></span>
           <span className="sw-inspector-fact sw-fixed"><small>{shortModel(selectedAgent.model, selectedAgent.provider)}</small></span>
           <span className="sw-inspector-fact" title={agentTitle(selectedAgent)}>
@@ -286,6 +300,8 @@ export function SwarmView(props: SwarmViewProps) {
           {selectedAgent.stalled && <span className="sw-inspector-fact sw-flag" title="Stalled without substantive activity">stalled</span>}
           {selectedAgent.spinnerOnly && <span className="sw-inspector-fact sw-flag" title="Spinner-only screen without substantive changes">spinner-only</span>}
           {selectedAgent.costUsd !== undefined && <span className="sw-inspector-fact sw-fixed sw-num">{usd(selectedAgent.costUsd)}</span>}
+          {view === "hive" && selectedAgent.honesty && <span className="sw-inspector-fact"><HonestyTag honesty={selectedAgent.honesty} /></span>}
+          {view === "hive" && selectedAgent.habitat && <span className="sw-inspector-fact"><HabitatCapsule habitat={selectedAgent.habitat} /></span>}
           {selectedAgent.taskId && <span className="sw-inspector-fact" title={selectedAgent.taskId}><small>task</small>{selectedAgent.taskId}</span>}
           <span className="sw-inspector-links">
             {selectedAgent.sessionId && <button type="button" className="sw-link" onClick={() => openSession(selectedAgent.sessionId!)}>session</button>}
@@ -300,6 +316,7 @@ export function SwarmView(props: SwarmViewProps) {
           {(selectedUnit.costUsd !== undefined || selectedUnit.unmeasured > 0) && <span className="sw-inspector-fact sw-fixed sw-num" title={unitSpend.title}>{unitSpend.text}</span>}
           {holdGlyph(selectedUnit.hold)}
           {terminalGlyph(selectedUnit.terminal)}
+          {view === "hive" && selectedUnit.receipt && <span className="sw-inspector-fact"><HonestyTag honesty="host-receipt" /></span>}
           {selectedUnit.waitReasons.length > 0 && (
             <span className="sw-inspector-fact" title={selectedUnit.waitReasons.map(reason => reason.summary).join("\n")}>
               <small>wait {selectedUnit.waitReasons.length}</small>
@@ -316,6 +333,8 @@ export function SwarmView(props: SwarmViewProps) {
         })() : <span className="sw-inspector-empty">–</span>}
       </div>
     </div>
+    {board && <SwarmBoardDrawer me={me} fresh={props.fresh && !stale} model={model} teams={teams} sessions={sessions} sprites={sprites}
+      onClose={() => setBoard(false)} onSelect={setSelection} openSession={openSession} openTeam={openTeam} />}
   </div>;
 }
 

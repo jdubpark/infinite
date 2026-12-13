@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
-import { isAbsolute, join, sep } from "node:path";
+import { isAbsolute, join, resolve, sep } from "node:path";
 import type express from "express";
 import { z } from "zod";
 import { runtimeSecurity } from "./deployment.js";
@@ -7,6 +7,7 @@ import { FollowUpQueueService, type FollowUpSafetyState } from "./followup-queue
 import type { FuseService } from "./fuse/service.js";
 import type { HaltService } from "./halt/service.js";
 import { deterministicUuid } from "./intake-types.js";
+import { KeyedQueue } from "./keyed-queue.js";
 import type { Manager } from "./manager.js";
 import { ProviderAccountError } from "./provider-accounts.js";
 import { expoSender, type PushStore } from "./push.js";
@@ -18,18 +19,12 @@ import { buildSpriteSanitizedEnv, HttpSpritesApiClient, type SpritesApiClient } 
 import { TeamError } from "./team-workspace.js";
 import { ThreadMoveService, threadMovePackageSchema } from "./thread-move.js";
 import { ThreadService, type ThreadExecutionHooks } from "./threads.js";
-import type { Config, Role, Session, WorkerState } from "./types.js";
+import type { Config, Receipt, Role, Session, WorkerState } from "./types.js";
 import { HostUptimeTracker } from "./uptime.js";
 import { ACCOUNT_ID_REGEX } from "./wave-p0-types.js";
 import {
-  effortLevelSchema,
-  followUpCreateSchema,
-  followUpPatchSchema,
-  soloSpritesConfigSchema,
-  threadSwitchRequestSchema,
-  type ExecutionLocation,
-  type SoloSpritesConfig,
-  type WorkspaceGitBundlePayload,
+  effortLevelSchema, followUpCreateSchema, followUpPatchSchema, soloSpritesConfigSchema, threadSwitchRequestSchema,
+  type ExecutionLocation, type SoloSpritesConfig, type WorkspaceGitBundlePayload,
 } from "./wave-p1-types.js";
 
 const uuidSchema = z.uuid();
@@ -37,6 +32,13 @@ const THREAD_EVENT_TYPES = new Set(["message", "input-intent", "input-result"]);
 const MAX_TURN_SYNC_PAGES = 8;
 const MAX_TRACKED_TURN_CURSORS = 256;
 const MAX_TRACKED_INPUT_INTENTS = 512;
+
+export interface WaveP1TurnLifecycleHooks {
+  beforeUserTurn?: (ctx: { threadId: string; sessionId: string; projectId: string; cwd: string; turnIndex: number; priorAttentionSince?: string }) => Promise<boolean>;
+  abortUserTurn?: (threadId: string, turnIndex: number) => Promise<void>;
+  onTurnDispatched?: (threadId: string, dispatchedSeq: number) => void;
+  afterListingRow?: (row: { id: string; cwd: string; seq?: number; status: WorkerState["status"]; attention?: WorkerState["attention"] }, threadId: string) => void;
+}
 
 export const createSchema = z
   .object({
@@ -65,42 +67,21 @@ export const createSchema = z
   })
   .strict();
 
-export const ANSWER_REFUSALS = new Set([
-  "prompt-changed",
-  "unsupported",
-  "invalid-option",
-  "text-not-accepted",
-]);
+export const ANSWER_REFUSALS = new Set(["prompt-changed", "unsupported", "invalid-option", "text-not-accepted"]);
 
-export const answerSchema = z
-  .object({
-    requestId: uuidSchema,
-    promptId: z.number().int().min(1),
-    option: z.number().int().min(0).max(50).optional(),
-    text: z
-      .string()
-      .min(1)
-      .max(32000)
-      .regex(/^[^\x00-\x08\x0b-\x1f\x7f]*$/)
-      .optional(),
-  })
-  .strict()
-  .refine(b => b.option !== undefined || b.text !== undefined, {
-    message: "option or text is required",
-  });
+export const answerSchema = z.object({
+  requestId: uuidSchema,
+  promptId: z.number().int().min(1),
+  option: z.number().int().min(0).max(50).optional(),
+  text: z.string().min(1).max(32000).regex(/^[^\x00-\x08\x0b-\x1f\x7f]*$/).optional(),
+}).strict().refine(b => b.option !== undefined || b.text !== undefined, { message: "option or text is required" });
 
-export const inputSchema = z
-  .object({
-    requestId: uuidSchema,
-    text: z
-      .string()
-      .min(1)
-      .max(32000)
-      .regex(/^[^\x00-\x08\x0b-\x1f\x7f]*$/),
-    submit: z.boolean().default(true),
-    force: z.boolean().optional(),
-  })
-  .strict();
+export const inputSchema = z.object({
+  requestId: uuidSchema,
+  text: z.string().min(1).max(524288).regex(/^[^\x00-\x08\x0b-\x1f\x7f]*$/),
+  submit: z.boolean().default(true),
+  force: z.boolean().optional(),
+}).strict();
 
 const gitPayloadSchema: z.ZodType<WorkspaceGitBundlePayload> = z.object({
   baseBranch: z.string().min(1).max(256).optional(),
@@ -256,7 +237,8 @@ export function createWaveP1Runtime(input: {
       title: params.title,
       prompt: params.prompt,
       ...(params.nativeArgs ? { nativeArgs: params.nativeArgs } : {}),
-      ...(params.resumedFrom ? { resumedFrom: params.resumedFrom, resumeNativeSession: params.resumeNativeSession } : {}),
+      ...(params.resumedFrom ? { resumedFrom: params.resumedFrom } : {}),
+      ...(params.resumeNativeSession ? { resumeNativeSession: params.resumeNativeSession } : {}),
     };
     if (params.cwd && isAbsolute(params.cwd)) {
       const verifiedInsideMoveRoot = isInsideDir(moveWorktreesRoot, params.cwd);
@@ -269,6 +251,75 @@ export function createWaveP1Runtime(input: {
     return startInProject(params.projectId, () =>
       manager.create({ ...createRequest, ...(params.cwd ? { cwd: params.cwd } : {}) }, "owner"),
     );
+  };
+
+  let turnLifecycle: WaveP1TurnLifecycleHooks | undefined;
+  const turnInputQueue = new KeyedQueue();
+  const runCapturedInitialCreate = async <T>(
+    req: { requestId: string; threadId?: string; projectId: string; cwd?: string; prompt: string; team?: unknown; executionLocation?: ExecutionLocation },
+    create: () => Promise<T>,
+  ): Promise<T> => {
+    let capturedThreadId: string | undefined, capturedTurn: number | undefined;
+    if (turnLifecycle?.beforeUserTurn && !req.team && req.executionLocation !== "sprite" && req.prompt.trim() && !existsSync(join(config.stateDir, "sessions", req.requestId, "meta.sealed"))) {
+      const project = config.projects.find(item => item.id === req.projectId);
+      if (project) {
+        const threadId = req.threadId ?? req.requestId;
+        const existingThread = threads.getThread(threadId);
+        if (!existingThread || existingThread.projectId === project.id) {
+          try {
+            const projectRoot = realpathSync(project.path);
+            const resolvedCwd = req.cwd ? realpathSync(resolve(projectRoot, req.cwd)) : projectRoot;
+            if (isInsideDir(projectRoot, resolvedCwd)) {
+              await turnInputQueue.enqueue(threadId, async () => {
+                const turnIndex = (threads.getThread(threadId)?.turns.at(-1)?.turnIndex ?? 0) + 1;
+                const ok = await turnLifecycle?.beforeUserTurn?.({ threadId, sessionId: req.requestId, projectId: project.id, cwd: resolvedCwd, turnIndex }).catch(() => false);
+                if (ok) { capturedThreadId = threadId; capturedTurn = turnIndex; }
+              });
+            }
+          } catch {}
+        }
+      }
+    }
+    try { return await create(); }
+    catch (err) {
+      if (capturedThreadId !== undefined && capturedTurn !== undefined) {
+        await turnLifecycle?.abortUserTurn?.(capturedThreadId, capturedTurn).catch(() => {});
+      }
+      throw err;
+    }
+  };
+  const prepareDirectInput = async (sessionId: string, requestId: string, text: string): Promise<number | undefined> => {
+    if (!turnLifecycle?.beforeUserTurn || !text.trim()) return undefined;
+    let session: Session, state: WorkerState;
+    try { session = manager.meta(sessionId).session; if (session.team || session.executionLocation === "sprite") return undefined; state = await manager.state(sessionId); } catch { return undefined; }
+    if (state.status !== "running" || Boolean(state.attention?.prompt) || state.attention?.state === "needs-you") return undefined;
+    syncSessionTurns(session, state.nativeSession);
+    const thread = threads.ensureThreadForSession({ ...session, ...(state.nativeSession ? { nativeSession: state.nativeSession } : {}) });
+    if (thread.activeSessionId !== sessionId || thread.turns.some(t => t.requestId === requestId || t.id === `input:${requestId}` || t.id === `followup:${requestId}`)) return undefined;
+    const turnIndex = (thread.turns.at(-1)?.turnIndex ?? 0) + 1;
+    const ok = await turnLifecycle.beforeUserTurn({ threadId: thread.id, sessionId, projectId: thread.projectId, cwd: session.cwd, turnIndex, ...(state.attention?.since ? { priorAttentionSince: state.attention.since } : {}) }).catch(() => false);
+    return ok ? turnIndex : undefined;
+  };
+  const runCapturedDirectInput = async (sessionId: string, requestId: string, text: string, submit: boolean, deliver: () => Promise<Receipt>, turnIdPrefix = "input"): Promise<Receipt> => {
+    if (!submit) return deliver();
+    const threadId = threads.threadIdForSession(sessionId);
+    return turnInputQueue.enqueue(threadId, async () => {
+      const capturedTurn = await prepareDirectInput(sessionId, requestId, text);
+      let receipt: Receipt;
+      try { receipt = await deliver(); }
+      catch (err) {
+        if (capturedTurn !== undefined) await turnLifecycle?.abortUserTurn?.(threadId, capturedTurn).catch(() => {});
+        throw err;
+      }
+      try {
+        const session = manager.meta(sessionId).session;
+        if (!session.team) {
+          threads.recordTurn(session, { id: `${turnIdPrefix}:${requestId}`, requestId, role: "user", text });
+          if (typeof receipt.seq === "number") turnLifecycle?.onTurnDispatched?.(threads.threadIdForSession(sessionId), receipt.seq);
+        }
+      } catch {}
+      return receipt;
+    });
   };
 
   const turnCursors = new Map<string, number>();
@@ -423,15 +474,26 @@ export function createWaveP1Runtime(input: {
           return false;
         }
       },
-      dispatch: async (item, reqId) => {
-        const receipt = await manager.deliverThreadInput(sessionId, reqId, item.text);
-        try { threads.recordTurn(sessionId, { id: `followup:${item.id}`, requestId: reqId, role: "user", text: item.text }); } catch {}
-        return receipt;
-      },
+      dispatch: async (item, reqId) =>
+        turnInputQueue.enqueue(thread.id, async () => {
+          const capturedTurn = await prepareDirectInput(sessionId, reqId, item.text);
+          let receipt: Receipt;
+          try { receipt = await manager.deliverThreadInput(sessionId, reqId, item.text); }
+          catch (err) {
+            if (capturedTurn !== undefined) await turnLifecycle?.abortUserTurn?.(thread.id, capturedTurn).catch(() => {});
+            throw err;
+          }
+          try {
+            threads.recordTurn(sessionId, { id: `followup:${item.id}`, requestId: reqId, role: "user", text: item.text });
+            if (typeof receipt.seq === "number") turnLifecycle?.onTurnDispatched?.(thread.id, receipt.seq);
+          } catch {}
+          return receipt;
+        }),
     }).catch(() => {});
   };
 
   const rotationInFlight = new Set<string>();
+  const spriteReapInFlight = new Set<string>();
   const lastTurnObserved = new Map<string, string>();
   const handledCorroboratedLimits = new Map<string, string>();
   const rememberBounded = (map: Map<string, string>, idKey: string, value: string, maxEntries: number) => {
@@ -444,8 +506,17 @@ export function createWaveP1Runtime(input: {
     }
   };
   const unobserve = manager.observeListings(rows => {
+    const signatureCap = Math.max(4096, rows.length * 2);
     for (const row of rows) {
       if (row.team || row.teamModelProfile) continue;
+      if (
+        (row.status === "exited" || row.status === "recording-error") &&
+        soloSprites?.hasActiveReservationInMemory(row.id) &&
+        !spriteReapInFlight.has(row.id)
+      ) {
+        spriteReapInFlight.add(row.id);
+        void soloSprites.releaseKeepAwake(row.id).catch(() => {}).finally(() => { spriteReapInFlight.delete(row.id); });
+      }
       const isLive = row.status === "running" || row.status === "starting";
       let loadedSession: Session | undefined;
       if (isLive || threads.hasIndexedThread(row.id)) {
@@ -454,11 +525,19 @@ export function createWaveP1Runtime(input: {
           try { loadedSession = manager.meta(row.id).session; } catch { continue; }
           if (loadedSession.team) continue;
           if (syncSessionTurns(loadedSession, row.nativeSession)) {
-            rememberBounded(lastTurnObserved, row.id, turnSig, 1024);
+            rememberBounded(lastTurnObserved, row.id, turnSig, signatureCap);
           }
         }
       }
       const mappedThreadId = row.threadId ?? threads.threadIdForSession(row.id);
+      turnLifecycle?.afterListingRow?.(row, mappedThreadId);
+      const pendingSwitchThreadId = row.status === "running" ? threads.pendingThreadForSessionInMemory(row.id) : undefined;
+      if (pendingSwitchThreadId && !rotationInFlight.has(pendingSwitchThreadId)) {
+        rotationInFlight.add(pendingSwitchThreadId);
+        void threads.recoverPendingSwitch(pendingSwitchThreadId, threadHooks)
+          .catch(() => {})
+          .finally(() => { rotationInFlight.delete(pendingSwitchThreadId); });
+      }
       if (row.status === "running" && followUps.hasPending(mappedThreadId)) {
         let activeThread;
         try { activeThread = threads.getThread(mappedThreadId); } catch {}
@@ -514,35 +593,20 @@ export function createWaveP1Runtime(input: {
   };
 
   return {
-    uptime,
-    threads,
-    followUps,
-    soloSprites,
-    moveService,
-    threadHooks,
-    moveWorktreesRoot,
-    safetyStateFor,
-    triggerFollowUpDrain,
-    ensureThreadBySessionOrThreadId,
-    syncSessionTurns,
+    uptime, threads, followUps, soloSprites, moveService, threadHooks, moveWorktreesRoot, safetyStateFor,
+    triggerFollowUpDrain, ensureThreadBySessionOrThreadId, syncSessionTurns,
+    useTurnLifecycle(hooks: WaveP1TurnLifecycleHooks) { turnLifecycle = hooks; },
+    runCapturedInitialCreate, prepareDirectInput, runCapturedDirectInput,
     uptimeView() {
-      try {
-        return uptime.view(config.environment);
-      } catch {
-        return {
-          alwaysOn: config.environment === "cloud",
-          uptimeRatio24h: 0,
-          observedHours24h: 0,
-          activeHours24h: 0,
-          updatedAt: new Date().toISOString(),
-        };
+      try { return uptime.view(config.environment); }
+      catch {
+        return { alwaysOn: config.environment === "cloud", uptimeRatio24h: 0, observedHours24h: 0, activeHours24h: 0, updatedAt: new Date().toISOString() };
       }
     },
     recordDirectInput(sessionId: string, requestId: string, text: string) {
       try {
         const session = manager.meta(sessionId).session;
-        if (session.team) return;
-        threads.recordTurn(session, { id: `input:${requestId}`, requestId, role: "user", text });
+        if (!session.team) threads.recordTurn(session, { id: `input:${requestId}`, requestId, role: "user", text });
       } catch {}
     },
     purgeDeletedSession(sessionId: string) {
@@ -655,12 +719,24 @@ export function registerWaveP1Routes(
         return void res.status(403).json({ error: "Laptop execution requires an owner device key and a single-tenant host" });
       }
       const { backend: _backend, ...nativeRequest } = parsed;
-      const created = await startInProject(nativeRequest.projectId, () => manager.create(nativeRequest, "owner"));
+      const created = await startInProject(nativeRequest.projectId, () => waveP1.runCapturedInitialCreate(nativeRequest, () => manager.create(nativeRequest, "owner")));
       const thread = waveP1.threads.ensureThreadForSession(created);
       res.status(201).json({ thread, session: withoutCodeMode(waveP1.decorateSession(created)) });
     } catch (error) {
       respondWaveP1Error(error, res, next);
     }
+  });
+
+  const threadPolicyUpdateSchema = z.object({
+    autoRotateEnabled: z.boolean().optional(),
+    objectiveHeader: z.object({
+      objective: z.string().trim().min(1).max(4_000),
+      acceptedConstraints: z.array(z.string().trim().min(1).max(1_000)).max(32),
+      activeFiles: z.array(z.string().trim().min(1).max(1_024)).max(64).optional(),
+      currentBranch: z.string().trim().min(1).max(256).optional(),
+    }).strict().optional(),
+  }).strict().refine(body => body.autoRotateEnabled !== undefined || body.objectiveHeader !== undefined, {
+    message: "Provide autoRotateEnabled or objectiveHeader",
   });
 
   app.get("/api/threads/:id", async (req, res, next) => {
@@ -673,22 +749,30 @@ export function registerWaveP1Routes(
     }
   });
 
+  const handleThreadPolicyUpdate: express.RequestHandler = async (req, res, next) => {
+    try {
+      const rawId = uuidSchema.parse(req.params.id);
+      const body = threadPolicyUpdateSchema.parse(req.body);
+      const thread = await waveP1.ensureThreadBySessionOrThreadId(rawId);
+      if (body.autoRotateEnabled !== undefined) waveP1.threads.setAutoRotateEnabled(thread.id, body.autoRotateEnabled);
+      if (body.objectiveHeader !== undefined) waveP1.threads.setObjectiveHeader(thread.id, body.objectiveHeader);
+      res.json(waveP1.threads.getThread(thread.id) ?? thread);
+    } catch (error) { respondWaveP1Error(error, res, next); }
+  };
+
+  app.put("/api/threads/:id", requireRole(["owner"]), handleThreadPolicyUpdate);
+  app.patch("/api/threads/:id", requireRole(["owner"]), handleThreadPolicyUpdate);
+
   app.get("/api/threads/:id/history", async (req, res, next) => {
     try {
       const rawId = uuidSchema.parse(req.params.id);
       const thread = await waveP1.ensureThreadBySessionOrThreadId(rawId);
-      const beforeTurnIndex = req.query.beforeTurnIndex === undefined
-        ? undefined
-        : z.coerce.number().int().min(0).parse(req.query.beforeTurnIndex);
-      const limit = req.query.limit === undefined
-        ? 50
-        : z.coerce.number().int().min(1).max(100).parse(req.query.limit);
+      const beforeTurnIndex = req.query.beforeTurnIndex === undefined ? undefined : z.coerce.number().int().min(0).parse(req.query.beforeTurnIndex);
+      const limit = req.query.limit === undefined ? 50 : z.coerce.number().int().min(1).max(100).parse(req.query.limit);
       const page = waveP1.threads.readHistory(thread.id, { beforeTurnIndex, limit });
       if (!page) return void res.status(404).json({ error: "Thread not found" });
       res.json(page);
-    } catch (error) {
-      respondWaveP1Error(error, res, next);
-    }
+    } catch (error) { respondWaveP1Error(error, res, next); }
   });
 
   app.post("/api/threads/:id/input", requireRole(["owner", "controller"]), async (req, res, next) => {
@@ -697,12 +781,9 @@ export function registerWaveP1Routes(
       const body = inputSchema.parse(req.body);
       const thread = await waveP1.ensureThreadBySessionOrThreadId(rawId);
       if (thread.departing) return void res.status(409).json({ code: "departing", error: "This thread has moved to another location." });
-      const receipt = await manager.deliverThreadInput(thread.activeSessionId, body.requestId, body.text, body.submit);
-      if (body.submit !== false) waveP1.recordDirectInput(thread.activeSessionId, body.requestId, body.text);
+      const receipt = await waveP1.runCapturedDirectInput(thread.activeSessionId, body.requestId, body.text, body.submit !== false, () => manager.deliverThreadInput(thread.activeSessionId, body.requestId, body.text, body.submit));
       res.json(receipt);
-    } catch (error) {
-      respondWaveP1Error(error, res, next);
-    }
+    } catch (error) { respondWaveP1Error(error, res, next); }
   });
 
   app.post("/api/threads/:id/switch", requireRole(["owner"]), async (req, res, next) => {
@@ -710,11 +791,8 @@ export function registerWaveP1Routes(
       const rawId = uuidSchema.parse(req.params.id);
       const body = threadSwitchRequestSchema.parse(req.body);
       const thread = await waveP1.ensureThreadBySessionOrThreadId(rawId);
-      const switched = await waveP1.threads.switchThread(thread.id, body, waveP1.threadHooks);
-      res.json(switched);
-    } catch (error) {
-      respondWaveP1Error(error, res, next);
-    }
+      res.json(await waveP1.threads.switchThread(thread.id, body, waveP1.threadHooks));
+    } catch (error) { respondWaveP1Error(error, res, next); }
   });
 
   const handleFollowUpsList = async (targetId: string, res: express.Response, next: express.NextFunction) => {
@@ -722,11 +800,8 @@ export function registerWaveP1Routes(
       const thread = await waveP1.ensureThreadBySessionOrThreadId(targetId);
       const state = await manager.state(thread.activeSessionId);
       const session = manager.meta(thread.activeSessionId).session;
-      const safety = waveP1.safetyStateFor(thread.projectId, state.attention.state, Boolean(session.departing || thread.departing));
-      res.json(waveP1.followUps.list(thread.id, thread.activeSessionId, safety));
-    } catch (error) {
-      respondWaveP1Error(error, res, next);
-    }
+      res.json(waveP1.followUps.list(thread.id, thread.activeSessionId, waveP1.safetyStateFor(thread.projectId, state.attention.state, Boolean(session.departing || thread.departing))));
+    } catch (error) { respondWaveP1Error(error, res, next); }
   };
 
   const handleFollowUpsCreate = async (targetId: string, req: express.Request, res: express.Response, next: express.NextFunction) => {
@@ -869,28 +944,16 @@ export function registerWaveP1Routes(
     void handleMove(uuidSchema.parse(req.params.id), req, res, next),
   );
 
+  const disabledSpritesBudget = {
+    monthlyCapUsd: 300, currentMonthSpendUsd: 0, remainingBudgetUsd: 300, maxConcurrentActive: 32,
+    activeSprites: 0, sleepingSprites: 0, heldRequests: 0, admissionAllowed: false,
+    holdReason: "Solo Sprites are not enabled on this host",
+  };
+
   app.get("/api/solo-sprites", async (_req, res, next) => {
     try {
-      if (!waveP1.soloSprites) {
-        return void res.json({
-          sprites: [],
-          budget: {
-            monthlyCapUsd: 300,
-            currentMonthSpendUsd: 0,
-            remainingBudgetUsd: 300,
-            maxConcurrentActive: 32,
-            activeSprites: 0,
-            sleepingSprites: 0,
-            heldRequests: 0,
-            admissionAllowed: false,
-            holdReason: "Solo Sprites are not enabled on this host",
-          },
-        });
-      }
-      res.json({
-        sprites: waveP1.soloSprites.listRecords(),
-        budget: await waveP1.soloSprites.getBudgetStatus(),
-      });
+      if (!waveP1.soloSprites) return void res.json({ sprites: [], budget: disabledSpritesBudget });
+      res.json({ sprites: waveP1.soloSprites.listRecords(), budget: await waveP1.soloSprites.getBudgetStatus() });
     } catch (error) {
       respondWaveP1Error(error, res, next);
     }
@@ -898,19 +961,7 @@ export function registerWaveP1Routes(
 
   app.get("/api/solo-sprites/status", async (_req, res, next) => {
     try {
-      if (!waveP1.soloSprites) {
-        return void res.json({
-          monthlyCapUsd: 300,
-          currentMonthSpendUsd: 0,
-          remainingBudgetUsd: 300,
-          maxConcurrentActive: 32,
-          activeSprites: 0,
-          sleepingSprites: 0,
-          heldRequests: 0,
-          admissionAllowed: false,
-          holdReason: "Solo Sprites are not enabled on this host",
-        });
-      }
+      if (!waveP1.soloSprites) return void res.json(disabledSpritesBudget);
       res.json(await waveP1.soloSprites.getBudgetStatus());
     } catch (error) {
       respondWaveP1Error(error, res, next);

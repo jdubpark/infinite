@@ -1,4 +1,4 @@
-export const signalKinds = ["revert", "external-commit", "delivery-landed", "owner", "ci-failure"] as const;
+export const signalKinds = ["revert", "external-commit", "delivery-landed", "owner", "ci-failure", "pr-comment"] as const;
 export type SignalKind = (typeof signalKinds)[number];
 export type CommitSignalKind = Exclude<SignalKind, "owner">;
 
@@ -16,10 +16,18 @@ export type CiFailureFields = {
   branch?: string;
 };
 
+export type PrCommentFields = {
+  branch?: string;
+  prNumber?: number;
+  commentId?: string;
+  summary?: string;
+};
+
 export type ProjectSignal =
-  | (ProjectSignalBase & { kind: "owner"; text: string; commit?: never; runId?: never; workflow?: never; checkName?: never; branch?: never })
-  | (ProjectSignalBase & { kind: "ci-failure"; commit?: string; runId?: string; text?: never } & CiFailureFields)
-  | (ProjectSignalBase & { kind: Exclude<CommitSignalKind, "ci-failure">; commit?: string; runId?: string; text?: never; workflow?: never; checkName?: never; branch?: never });
+  | (ProjectSignalBase & { kind: "owner"; text: string; commit?: never; runId?: never; workflow?: never; checkName?: never; branch?: never; prNumber?: never; commentId?: never; summary?: never })
+  | (ProjectSignalBase & { kind: "ci-failure"; commit?: string; runId?: string; text?: never; prNumber?: never; commentId?: never; summary?: never } & CiFailureFields)
+  | (ProjectSignalBase & { kind: "pr-comment"; commit?: string; runId?: string; text?: never; workflow?: never; checkName?: never } & PrCommentFields)
+  | (ProjectSignalBase & { kind: Exclude<CommitSignalKind, "ci-failure" | "pr-comment">; commit?: string; runId?: string; text?: never; workflow?: never; checkName?: never; branch?: never; prNumber?: never; commentId?: never; summary?: never });
 
 export interface SignalReader {
   head(): number | undefined;
@@ -27,9 +35,10 @@ export interface SignalReader {
 }
 
 export type PendingWakeSignal =
-  | { id: string; kind: "owner"; key: string; at: string; text: string; commit?: never; workflow?: never; checkName?: never; branch?: never; count?: never }
-  | { id: string; kind: "ci-failure"; key: string; at: string; commit?: string; text?: never; count?: number } & CiFailureFields
-  | { id: string; kind: Exclude<CommitSignalKind, "ci-failure">; key: string; at: string; commit?: string; text?: never; workflow?: never; checkName?: never; branch?: never; count?: never };
+  | { id: string; kind: "owner"; key: string; at: string; text: string; commit?: never; workflow?: never; checkName?: never; branch?: never; prNumber?: never; commentId?: never; summary?: never; count?: never }
+  | ({ id: string; kind: "ci-failure"; key: string; at: string; commit?: string; text?: never; prNumber?: never; commentId?: never; summary?: never; count?: number } & CiFailureFields)
+  | ({ id: string; kind: "pr-comment"; key: string; at: string; commit?: string; text?: never; workflow?: never; checkName?: never; count?: never } & PrCommentFields)
+  | { id: string; kind: Exclude<CommitSignalKind, "ci-failure" | "pr-comment">; key: string; at: string; commit?: string; text?: never; workflow?: never; checkName?: never; branch?: never; prNumber?: never; commentId?: never; summary?: never; count?: never };
 
 export interface PendingWake {
   signals: PendingWakeSignal[];
@@ -72,6 +81,18 @@ export function addToPendingWake(pending: PendingWake | undefined, signals: read
           ...(signal.branch ? { branch: signal.branch } : {}),
         });
       }
+    } else if (signal.kind === "pr-comment") {
+      next.signals.push({
+        id: signal.id,
+        kind: "pr-comment",
+        key: signal.key,
+        at: signal.at,
+        ...(signal.commit ? { commit: signal.commit } : {}),
+        ...(signal.branch ? { branch: signal.branch } : {}),
+        ...(signal.prNumber !== undefined ? { prNumber: signal.prNumber } : {}),
+        ...(signal.commentId ? { commentId: signal.commentId } : {}),
+        ...(signal.summary ? { summary: signal.summary } : {}),
+      });
     } else {
       next.signals.push({ id: signal.id, kind: signal.kind, key: signal.key, at: signal.at, ...(signal.commit ? { commit: signal.commit } : {}) });
     }

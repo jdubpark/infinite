@@ -1,56 +1,31 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { chmodSync, lstatSync, readFileSync, statSync, unlinkSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import type { ClientRequest, IncomingMessage } from "node:http";
 import { createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import { WebSocket, type RawData } from "ws";
 import { z } from "zod";
-import { MAX_SOCKET_PATH_BYTES, callJsonLineSocket, ensureSocketDir } from "../ipc.js";
+import { MAX_SOCKET_PATH_BYTES, callJsonLineSocket, canonicalOrResolved, ensureSocketDir } from "../ipc.js";
 import {
-  normalizeWorkerControlRequest,
-  workerControlRequestSchema,
-  type Bootstrap,
-  type ControlActor,
-  type ControlLease,
-  type ExecutionState,
-  type InputControl,
-  type Provider,
-  type Session,
-  type TerminalSize,
-  type WorkerRequest,
-  type WorkerState,
+  normalizeWorkerControlRequest, workerControlRequestSchema,
+  type Bootstrap, type ControlActor, type ControlLease, type ExecutionState, type InputControl,
+  type Provider, type Session, type TerminalSize, type WorkerRequest, type WorkerState,
 } from "../types.js";
+import { unsealWith, writeSealed } from "../vault.js";
 import { isForbiddenSubscriptionEnvKey } from "../wave-p0-types.js";
 import {
   soloSpritesConfigSchema,
-  type EffortLevel,
-  type ExecutionLocation,
-  type SoloSpriteBudgetStatus,
-  type SoloSpriteCheckpointKey,
-  type SoloSpriteLifecycleState,
-  type SoloSpriteRecord,
-  type SoloSpritesConfig,
-  type SpriteBudgetGate,
-  type SpriteBudgetGateDecision,
+  type EffortLevel, type ExecutionLocation, type SoloSpriteBudgetStatus, type SoloSpriteCheckpointKey,
+  type SoloSpriteLifecycleState, type SoloSpriteRecord, type SoloSpritesConfig,
+  type SpriteBudgetGate, type SpriteBudgetGateDecision,
 } from "../wave-p1-types.js";
 
 export {
   soloSpritesConfigSchema,
-  type Bootstrap,
-  type EffortLevel,
-  type ExecutionLocation,
-  type ExecutionState,
-  type Provider,
-  type Session,
-  type SoloSpriteBudgetStatus,
-  type SoloSpriteCheckpointKey,
-  type SoloSpriteLifecycleState,
-  type SoloSpriteRecord,
-  type SoloSpritesConfig,
-  type SpriteBudgetGate,
-  type SpriteBudgetGateDecision,
-  type TerminalSize,
-  type WorkerState,
+  type Bootstrap, type EffortLevel, type ExecutionLocation, type ExecutionState, type Provider,
+  type Session, type SoloSpriteBudgetStatus, type SoloSpriteCheckpointKey, type SoloSpriteLifecycleState,
+  type SoloSpriteRecord, type SoloSpritesConfig, type SpriteBudgetGate, type SpriteBudgetGateDecision,
+  type TerminalSize, type WorkerState,
 };
 
 export const SPRITES_API_BETA_HEADER = "Sprites-Api-Beta";
@@ -66,60 +41,29 @@ export const spritePreviewConfigSchema = z.object({ port: z.number().int().min(1
 export type SpritePreviewConfig = z.infer<typeof spritePreviewConfigSchema>;
 
 export const spriteApiSpriteSchema = z.object({
-  id: z.string().min(1),
-  name: z.string().min(1),
-  state: z.string().min(1),
-  checkpointId: z.string().min(1).optional(),
-  previewUrl: z.string().min(1).optional(),
-  previewAuth: z.string().optional(),
-  orgSlug: z.string().optional(),
-  createdAt: z.string().optional(),
-  updatedAt: z.string().optional(),
+  id: z.string().min(1), name: z.string().min(1), state: z.string().min(1),
+  checkpointId: z.string().min(1).optional(), previewUrl: z.string().min(1).optional(),
+  previewAuth: z.string().optional(), orgSlug: z.string().optional(),
+  createdAt: z.string().optional(), updatedAt: z.string().optional(),
 }).passthrough();
 export type SpriteApiSprite = z.infer<typeof spriteApiSpriteSchema>;
 
 export const spriteApiCheckpointSchema = z.object({
-  id: z.string().min(1),
-  projectId: z.string().optional(),
-  lockfileHash: z.string().optional(),
-  toolchainReceipt: z.string().optional(),
-  createdAt: z.string().min(1),
+  id: z.string().min(1), projectId: z.string().optional(), lockfileHash: z.string().optional(),
+  toolchainReceipt: z.string().optional(), createdAt: z.string().min(1),
 }).passthrough();
 export type SpriteApiCheckpoint = z.infer<typeof spriteApiCheckpointSchema>;
 
 export const keepAwakeLeaseSchema = z.object({
-  leaseId: z.string().min(1),
-  spriteName: z.string().min(1),
-  acquiredAt: z.string().min(1),
-  expiresAt: z.string().optional(),
+  leaseId: z.string().min(1), spriteName: z.string().min(1), acquiredAt: z.string().min(1), expiresAt: z.string().optional(),
 }).passthrough();
 export type KeepAwakeLease = z.infer<typeof keepAwakeLeaseSchema>;
 
-export interface CreateCheckpointApiRequest {
-  projectId: string;
-  lockfileHash: string;
-  toolchainReceipt: string;
-  cwd?: string;
-}
-
-export interface CreateSpriteApiRequest {
-  name: string;
-  checkpointId?: string;
-  preview: SpritePreviewConfig;
-  metadata?: Record<string, string>;
-}
-
+export interface CreateCheckpointApiRequest { projectId: string; lockfileHash: string; toolchainReceipt: string; cwd?: string; }
+export interface CreateSpriteApiRequest { name: string; checkpointId?: string; preview: SpritePreviewConfig; metadata?: Record<string, string>; }
 export interface SpriteExecOpenRequest {
-  spriteName: string;
-  command: string;
-  args: string[];
-  cwd?: string;
-  env: Record<string, string>;
-  tty: true;
-  cols: number;
-  rows: number;
-  execSessionId?: string;
-  nativeResumeArgs?: string[];
+  spriteName: string; command: string; args: string[]; cwd?: string; env: Record<string, string>;
+  tty: true; cols: number; rows: number; execSessionId?: string; nativeResumeArgs?: string[];
 }
 
 export interface SpriteExecSocket {
@@ -189,26 +133,12 @@ export interface SoloSpriteControlClient {
 }
 
 export type SoloSpriteRefusalCode =
-  | "prompt-open"
-  | "prompt-changed"
-  | "unsupported"
-  | "invalid-option"
-  | "text-not-accepted"
-  | "control-busy"
-  | "control-lost"
-  | "snapshot-unavailable"
-  | "resize-refused";
+  | "prompt-open" | "prompt-changed" | "unsupported" | "invalid-option" | "text-not-accepted"
+  | "control-busy" | "control-lost" | "snapshot-unavailable" | "resize-refused";
 
 const SOLO_SPRITE_REFUSAL_CODES = new Set<SoloSpriteRefusalCode>([
-  "prompt-open",
-  "prompt-changed",
-  "unsupported",
-  "invalid-option",
-  "text-not-accepted",
-  "control-busy",
-  "control-lost",
-  "snapshot-unavailable",
-  "resize-refused",
+  "prompt-open", "prompt-changed", "unsupported", "invalid-option", "text-not-accepted",
+  "control-busy", "control-lost", "snapshot-unavailable", "resize-refused",
 ]);
 
 export class SoloSpriteRefusal extends Error {
@@ -251,23 +181,12 @@ export function toExecutionState(record: SoloSpriteRecord): ExecutionState {
 }
 
 const ALLOWED_CONNECTOR_ENV_KEYS = new Set([
-  "INFINITE_CONNECTOR_MODE",
-  "INFINITE_CODEX_EXEC_SERVER_URL",
-  "ANTHROPIC_BASE_URL",
-  "OPENAI_BASE_URL",
+  "INFINITE_CONNECTOR_MODE", "INFINITE_CODEX_EXEC_SERVER_URL", "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL",
 ]);
 
 const EXPLICIT_FORBIDDEN_SPRITE_ENV_KEYS = new Set([
-  "SPRITES_API_TOKEN",
-  "FLY_API_TOKEN",
-  "INFINITE_API_TOKEN",
-  "INFINITE_DEVICE_KEY",
-  "INFINITE_HOOK_TOKEN",
-  "INFINITE_NATIVE_TOKEN",
-  "OPENCODE_SERVER_PASSWORD",
-  "GITHUB_TOKEN",
-  "GH_TOKEN",
-  "OPENAI_ADMIN_KEY",
+  "SPRITES_API_TOKEN", "FLY_API_TOKEN", "INFINITE_API_TOKEN", "INFINITE_DEVICE_KEY", "INFINITE_HOOK_TOKEN",
+  "INFINITE_NATIVE_TOKEN", "OPENCODE_SERVER_PASSWORD", "GITHUB_TOKEN", "GH_TOKEN", "OPENAI_ADMIN_KEY",
 ]);
 
 const FORBIDDEN_SPRITE_KEY_SUFFIX_RE =
@@ -403,6 +322,7 @@ function tryParseExecControlMessage(
 }
 
 export class HttpSpritesApiClient implements SpritesApiClient {
+  private readonly apiBaseUrl: string;
   private readonly httpBaseUrl: string;
   private readonly wsBaseUrl: string;
   private readonly apiTokenFile?: string;
@@ -412,6 +332,7 @@ export class HttpSpritesApiClient implements SpritesApiClient {
   private readonly fetchImpl: typeof fetch;
 
   constructor(options: HttpSpritesApiClientOptions) {
+    this.apiBaseUrl = options.apiBaseUrl;
     const urls = resolveSpritesApiUrls(options.apiBaseUrl);
     this.httpBaseUrl = urls.httpBaseUrl;
     this.wsBaseUrl = urls.wsBaseUrl;
@@ -495,7 +416,7 @@ export class HttpSpritesApiClient implements SpritesApiClient {
     const auth = raw?.auth ?? "org-private";
     if (auth !== "org-private") throw new Error(`Refusing non-org-private Sprite preview auth "${String(auth)}"`);
     const previewUrl = typeof raw?.previewUrl === "string" && raw.previewUrl.length > 0 ? raw.previewUrl : `https://${spriteName}-${this.orgSlug ?? "org"}.sprites.app`;
-    if (new URL(previewUrl).protocol !== "https:") throw new Error(`Sprite preview URL must use HTTPS: ${previewUrl}`);
+    validateSpritePreviewUrl(previewUrl, this.apiBaseUrl);
     return { previewUrl, auth: "org-private" };
   }
 
@@ -753,18 +674,57 @@ export interface SoloSpriteControlServerHandle {
   destroySync(): void;
 }
 
+const CONTROL_TOKEN_SCOPE = "solo-sprites:control-token";
+const CONTROL_TOKEN_RE = /^[a-f0-9]{64}$/;
+
+function parseControlToken(raw: unknown): string {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("Corrupted solo sprites control token");
+  const obj = raw as { version?: unknown; token?: unknown };
+  if (obj.version !== 1 || typeof obj.token !== "string" || !CONTROL_TOKEN_RE.test(obj.token)) {
+    throw new Error("Corrupted solo sprites control token");
+  }
+  return obj.token;
+}
+
+export function loadOrCreateSoloSpriteControlToken(stateDir: string, key: Buffer): string {
+  const dir = join(stateDir, "solo-sprites");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tokenFile = join(dir, "control-token.sealed");
+  if (existsSync(tokenFile)) {
+    return unsealWith(key, CONTROL_TOKEN_SCOPE, readFileSync(tokenFile, "utf8"), parseControlToken);
+  }
+  const token = randomBytes(32).toString("hex");
+  writeSealed(tokenFile, key, CONTROL_TOKEN_SCOPE, { version: 1, token });
+  return token;
+}
+
+export function soloSpriteControlSocketPath(socketDirOrRunDir: string, stateDir?: string): string {
+  const dir = ensureSocketDir(socketDirOrRunDir, "socketDir");
+  const name = stateDir
+    ? `sc-${createHash("sha256").update(canonicalOrResolved(stateDir)).digest("hex").slice(0, 12)}.sock`
+    : "sc-control.sock";
+  const controlSockPath = join(dir, name);
+  if (Buffer.byteLength(controlSockPath) > MAX_SOCKET_PATH_BYTES) {
+    throw new Error(`Solo Sprite control socket path exceeds ${MAX_SOCKET_PATH_BYTES} bytes`);
+  }
+  return controlSockPath;
+}
+
 export async function createSoloSpriteControlServer(
   socketDirOrRunDir: string,
   handler: SoloSpriteControlClient,
   isClosed: () => boolean = () => false,
+  options?: { stateDir?: string; key?: Buffer; token?: string },
 ): Promise<SoloSpriteControlServerHandle> {
-  const dir = ensureSocketDir(socketDirOrRunDir, "socketDir");
-  const controlSockPath = join(dir, `sc-${randomBytes(6).toString("hex")}.sock`);
-  if (Buffer.byteLength(controlSockPath) > MAX_SOCKET_PATH_BYTES) {
-    throw new Error(`Solo Sprite control socket path exceeds ${MAX_SOCKET_PATH_BYTES} bytes`);
-  }
-  try { unlinkSync(controlSockPath); } catch {}
-  const token = randomBytes(32).toString("hex");
+  const controlSockPath = soloSpriteControlSocketPath(socketDirOrRunDir, options?.stateDir);
+  try {
+    const existing = lstatSync(controlSockPath);
+    if (existing.isSocket() && !existing.isSymbolicLink()) unlinkSync(controlSockPath);
+  } catch {}
+  const token = options?.token
+    ?? (options?.stateDir && options?.key
+      ? loadOrCreateSoloSpriteControlToken(options.stateDir, options.key)
+      : randomBytes(32).toString("hex"));
   const sockets = new Set<Socket>();
 
   const server: Server = createServer(socket => {
@@ -925,11 +885,38 @@ export function buildSoloSpriteName(sessionId: string): string {
   return `solo-${base}`.replace(/[^a-z0-9-]/g, "").slice(0, 63).replace(/-+$/g, "");
 }
 
-export function buildOrgPrivatePreviewUrl(spriteName: string, orgSlug?: string, returnedUrl?: string): string {
-  if (returnedUrl) {
-    if (new URL(returnedUrl).protocol !== "https:") throw new Error(`Sprite preview URL must use HTTPS: ${returnedUrl}`);
-    return returnedUrl;
+const DOC_TEST_IPV4_RE = /^192\.0\.2\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
+
+export function isAllowedSpritePreviewUrl(rawUrl: string | undefined, apiBaseUrl?: string): boolean {
+  if (!rawUrl) return false;
+  let parsed: URL;
+  try { parsed = new URL(rawUrl); } catch { return false; }
+  if (parsed.username !== "" || parsed.password !== "") return false;
+  const host = parsed.hostname.toLowerCase();
+  const isLoopbackOrDoc = host === "127.0.0.1" || host === "localhost" || host === "[::1]" || host === "::1" || DOC_TEST_IPV4_RE.test(host);
+  if (isLoopbackOrDoc) return parsed.protocol === "http:" || parsed.protocol === "https:";
+  if (parsed.protocol !== "https:") return false;
+  if ((host.endsWith(".sprites.app") && host.length > 12) || (host.endsWith(".fly.dev") && host.length > 8) || (host.endsWith(".sprites.dev") && host.length > 12)) {
+    return true;
   }
+  if (apiBaseUrl) {
+    try {
+      const configuredHost = new URL(apiBaseUrl).hostname.toLowerCase();
+      if (configuredHost && host === configuredHost) return true;
+    } catch {}
+  }
+  return false;
+}
+
+export function validateSpritePreviewUrl(rawUrl: string, apiBaseUrl?: string): string {
+  if (!isAllowedSpritePreviewUrl(rawUrl, apiBaseUrl)) {
+    throw new Error(`Untrusted Sprite preview URL: ${rawUrl}`);
+  }
+  return rawUrl;
+}
+
+export function buildOrgPrivatePreviewUrl(spriteName: string, orgSlug?: string, returnedUrl?: string, apiBaseUrl?: string): string {
+  if (returnedUrl) return validateSpritePreviewUrl(returnedUrl, apiBaseUrl);
   const safeOrg = orgSlug && /^[a-z0-9][a-z0-9-]{0,62}$/.test(orgSlug) ? orgSlug : "org";
   return `https://${spriteName}-${safeOrg}.sprites.app`;
 }

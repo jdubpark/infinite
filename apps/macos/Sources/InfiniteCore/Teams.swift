@@ -175,7 +175,7 @@ public struct TeamRun: Identifiable, Equatable, Sendable {
         let plan: StageState = !tasks.isEmpty ? .done : (typedStatus == .planning || typedStatus == .discovering) ? .active : .pending
         let build: StageState = allIntegrated ? .done : tasks.contains { $0["status"].string == "blocked" } ? .failed : typedStatus == .implementing || tasks.contains { ["running", "waiting"].contains($0["status"].string) } ? .active : .pending
         let integrate: StageState = allIntegrated && !headCommit.isEmpty ? .done : typedStatus == .integrating ? .active : .pending
-        let check: StageState = checks.contains { $0["status"].string == "failed" } ? .failed : !checks.isEmpty && checks.allSatisfy { $0["status"].string == "passed" } ? .done : typedStatus == .verifying || checks.contains { $0["status"].string == "running" } ? .active : .pending
+        let check: StageState = checks.contains { $0["status"].string == "failed" } ? .failed : !checks.isEmpty && checks.allSatisfy { !$0["stale"].bool && $0["status"].string == "passed" } ? .done : typedStatus == .verifying || checks.contains { $0["status"].string == "running" } ? .active : .pending
         let reviewed: StageState = currentVerdict == "approved" ? .done : currentVerdict == "changes-requested" ? .failed : typedStatus == .reviewing ? .active : .pending
         let you: StageState = typedStatus == .readyForReview || needsYou ? .active : typedStatus == .merged ? .done : .pending
         return [("Plan", plan), ("Build", build), ("Integrate", integrate), ("Checks", check), ("Review", reviewed), ("You", you)]

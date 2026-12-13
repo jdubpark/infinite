@@ -5,7 +5,7 @@ import { cost } from "./usage";
 
 export type SessionTab = "chat" | "screen" | "terminal" | "files" | "context";
 export type CostView = "overview" | "projects" | "models";
-export type SwarmViewName = "lanes" | "wall" | "graph";
+export type SwarmViewName = "hive" | "lanes" | "wall" | "graph";
 type Location = { id: string | null; tab: SessionTab; creating: boolean; teams: boolean; teamId: string | null; teamEntryId: string | null; creatingTeam: boolean; goals: boolean; goalId: string | null; creatingGoal: boolean; missionId: string | null; decisions: boolean; cost: boolean; costView: CostView; costProjectId: string | null; swarm: boolean; swarmView: SwarmViewName; permissions: boolean; permissionOverview: boolean; decisionId: string | null };
 
 function readLocation(machine: string): Location {
@@ -15,7 +15,7 @@ function readLocation(machine: string): Location {
   const goal = hash.match(/^#\/goals\/([a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12})$/i);
   const mission = hash.match(/^#\/missions\/([a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12})$/i);
   const decisions = hash === "#/decisions";
-  const swarm = hash.match(/^#\/swarm(?:\/(wall|graph))?$/);
+  const swarm = hash.match(/^#\/swarm(?:\/(hive|wall|graph))?$/);
   const cost = hash.match(/^#\/cost(?:\/(projects|models)(?:\/([^/]+))?)?$/);
   const permission = hash.match(/^#\/permissions(?:\/(overview)|\/decisions\/([^/]+))?$/);
   return { id: match?.[1] ?? null, tab: (match?.[2] as SessionTab) ?? "chat", creating: hash === "#/new",

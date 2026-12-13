@@ -1,8 +1,16 @@
 import { createObserverMemory, evaluateFocusSteering, observeHostSnapshot } from "./tui-observe.js";
+import {
+  buildLiveSwarmStatusRow,
+  buildSwarmDetailLines,
+  buildTuiSwarmModel,
+  createInitialSwarmBoardState,
+  filterSwarmModel,
+  SWARM_FILTERS,
+} from "./tui-swarm.js";
 import type { Session, WorkerState } from "./types.js";
 import type {
   TuiAuthorityKind, TuiFocusedDetail, TuiHostSnapshot, TuiLaunchMode, TuiOpenPrompt, TuiOverlayView,
-  TuiProjectChoice, TuiRenderedFrame, TuiState, TuiTaskFocus, TuiTranscriptCell,
+  TuiProjectChoice, TuiRenderedFrame, TuiState, TuiSwarmPane, TuiTaskFocus, TuiTranscriptCell,
 } from "./tui-types.js";
 
 const clean = (text: string) => text.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, " ");
@@ -396,6 +404,9 @@ function composerContext(state: TuiState, project: TuiProjectChoice | undefined)
 }
 
 function composerRows(state: TuiState, project: TuiProjectChoice | undefined, columns: number, limit: number) {
+  const chips = state.composer.chips ?? [];
+  const reserveChipRow = chips.length > 0 && limit >= 2;
+  const textLimit = reserveChipRow ? limit - 1 : limit;
   const context = composerContext(state, project);
   const prefix = clipped(clean(context.prefix.trimEnd()), columns - 4) + " ";
   const draft = cleanDraft(state.composer.text);
@@ -436,9 +447,17 @@ function composerRows(state: TuiState, project: TuiProjectChoice | undefined, co
   }
   rows[rows.length - 1].push(span(content));
   if (cursorLine === rows.length) rows.push([]);
-  if (!draft) rows[0].push(span(context.hint, "muted"));
-  const start = Math.max(0, Math.min(rows.length - limit, cursorLine - Math.floor(limit / 2)));
-  return { rows: rows.slice(start, start + limit), cursorLine: cursorLine - start, cursorCol };
+  if (!draft) {
+    rows[0].push(span(chips.length && !reserveChipRow ? `${chips.map(c => `[${c.label}]`).join(" ")} · ${context.hint}` : context.hint, "muted"));
+  }
+  const start = Math.max(0, Math.min(rows.length - textLimit, cursorLine - Math.floor(textLimit / 2)));
+  const sliced = rows.slice(start, start + textLimit);
+  if (reserveChipRow) {
+    const chipSummary = chips.map(c => `[${c.label}]`).join(" ");
+    const chipRow: Row = [span("📎 ", "accent"), span(clipped(chipSummary, Math.max(10, columns - 4)), "blue")];
+    return { rows: [chipRow, ...sliced], cursorLine: cursorLine - start + 1, cursorCol };
+  }
+  return { rows: sliced, cursorLine: cursorLine - start, cursorCol };
 }
 
 function footer(state: TuiState): Row {
@@ -460,17 +479,180 @@ function footer(state: TuiState): Row {
   return [span(`Enter ${submit} · \\+Enter newline · / commands · @ focus · Ctrl+T tasks · Ctrl+P project · Ctrl+D quit`, "muted")];
 }
 
+function padText(text: string, columns: number): string {
+  const c = clipped(clean(text), columns);
+  const used = width(c);
+  return used < columns ? c + " ".repeat(columns - used) : c;
+}
+
+function paintSpan(text: string, tone: Tone, color: boolean): string {
+  return color && sgr[tone] ? `\x1b[${sgr[tone]}m${text}\x1b[0m` : text;
+}
+
+function renderSwarmBoardFrame(
+  state: TuiState,
+  options: { columns: number; rows: number; color: boolean; synchronized?: boolean },
+): TuiRenderedFrame {
+  const columns = Math.max(32, Math.floor(Number.isFinite(options.columns) ? options.columns : 0) || 80);
+  const height = Math.max(10, Math.floor(Number.isFinite(options.rows) ? options.rows : 0) || 24);
+  const board = state.swarmBoard ?? createInitialSwarmBoardState();
+  const model = buildTuiSwarmModel(state);
+  const filtered = filterSwarmModel(model, board.filter);
+  const rosterIdx = Math.max(0, Math.min(board.rosterIndex, Math.max(0, filtered.roster.length - 1)));
+  const postIdx = Math.max(0, Math.min(board.postIndex, Math.max(0, filtered.posts.length - 1)));
+  const selectedRoster = filtered.roster[rosterIdx];
+  const selectedPost = filtered.posts[postIdx];
+
+  const headerPlain = padText(
+    `◆ Swarm Board · ${model.runningWorkers}/${Math.max(model.workerCount, model.roster.length)}w · ${model.habitats.summary} · ${model.claimCount} [claim] · ${model.receiptCount} [receipt] · Filter: ${board.filter}${board.zoomed ? " · [ZOOMED]" : ""}`,
+    columns,
+  );
+  const rosterLines: { text: string; tone: Tone; itemIndex?: number }[] = [];
+  if (!filtered.roster.length) {
+    rosterLines.push({ text: "No roster items match filter.", tone: "muted" });
+  } else {
+    filtered.roster.forEach((item, i) => {
+      const baseTone: Tone = i === rosterIdx ? "selected" : item.needsYou ? "amber" : item.authority === "receipt" ? "good" : "blue";
+      rosterLines.push({
+        text: `${i === rosterIdx ? "▸ " : "  "}${item.kind === "member" ? "· " : ""}${item.role} ${item.title}`,
+        tone: baseTone,
+        itemIndex: i,
+      });
+      rosterLines.push({
+        text: `   ${item.habitat} ${item.badge} (${item.model})`,
+        tone: i === rosterIdx ? "selected" : "muted",
+      });
+    });
+  }
+
+  const postLines: { text: string; tone: Tone; itemIndex?: number }[] = [];
+  if (!filtered.posts.length) {
+    postLines.push({ text: "No board posts match filter.", tone: "muted" });
+  } else {
+    let insertedNew = false;
+    filtered.posts.forEach((post, i) => {
+      if (post.unread && !insertedNew) {
+        insertedNew = true;
+        postLines.push({ text: "─── New ───", tone: "amber" });
+      }
+      const seqTag = post.seq > 0 ? `#${post.seq} ` : "";
+      const mentionTag = post.mentions.length ? `${post.mentions.join(" ")} ` : "";
+      postLines.push({
+        text: `${i === postIdx ? "▸ " : "  "}${seqTag}${post.badge} ${post.author}`,
+        tone: i === postIdx ? "selected" : post.needsYou ? "amber" : post.authority === "receipt" ? "good" : "normal",
+        itemIndex: i,
+      });
+      postLines.push({
+        text: `   ${mentionTag}${post.summary}`,
+        tone: i === postIdx ? "selected" : "muted",
+      });
+    });
+  }
+
+  const rawDetail = buildSwarmDetailLines(state, board, selectedRoster, selectedPost);
+  const bodyRows = Math.max(3, height - 4);
+  const plainLines: string[] = [headerPlain];
+  const ansiLines: string[] = [paintSpan(headerPlain, "accent", options.color)];
+  const paneTitle = (pane: TuiSwarmPane): string => {
+    const tag = board.activePane === pane ? "*" : " ";
+    if (pane === "roster") return `${tag}Roster (${filtered.roster.length})`;
+    if (pane === "posts") return `${tag}Board Posts (${filtered.posts.length}${model.unreadPosts ? ` · ${model.unreadPosts} new` : ""})`;
+    return `${tag}Message & Diff`;
+  };
+
+  if (board.zoomed) {
+    const title = padText(`${paneTitle(board.activePane)} [ZOOMED]`, columns);
+    plainLines.push(title);
+    ansiLines.push(paintSpan(title, "accent", options.color));
+    const source: { text: string; tone: Tone }[] = board.activePane === "roster"
+      ? rosterLines
+      : board.activePane === "posts"
+        ? postLines
+        : rawDetail.flatMap(line => wrapped(line, span(""), columns).map(r => ({ text: r.map(s => s.text).join(""), tone: "normal" as Tone })));
+    const focusRow = board.activePane === "roster"
+      ? Math.max(0, rosterLines.findIndex(line => line.itemIndex === rosterIdx))
+      : board.activePane === "posts"
+        ? Math.max(0, postLines.findIndex(line => line.itemIndex === postIdx))
+        : Math.min(Math.max(0, board.detailScroll), Math.max(0, source.length - 1));
+    const start = board.activePane === "detail"
+      ? Math.min(Math.max(0, board.detailScroll), Math.max(0, source.length - bodyRows))
+      : Math.max(0, Math.min(source.length - bodyRows, focusRow - Math.floor(bodyRows / 2)));
+    for (let r = 0; r < bodyRows; r += 1) {
+      const entry = source[start + r];
+      const cell = padText(entry?.text ?? "", columns);
+      plainLines.push(cell);
+      ansiLines.push(paintSpan(cell, entry?.tone ?? "normal", options.color));
+    }
+  } else {
+    const usable = Math.max(9, columns - 2);
+    const w1 = Math.max(3, Math.floor(usable * 0.32));
+    const w2 = Math.max(3, Math.floor(usable * 0.34));
+    const w3 = Math.max(3, usable - w1 - w2);
+    const h1 = padText(paneTitle("roster"), w1);
+    const h2 = padText(paneTitle("posts"), w2);
+    const h3 = padText(paneTitle("detail"), w3);
+    plainLines.push(`${h1}│${h2}│${h3}`);
+    ansiLines.push(
+      paintSpan(h1, board.activePane === "roster" ? "accent" : "bold", options.color) +
+        paintSpan("│", "muted", options.color) +
+        paintSpan(h2, board.activePane === "posts" ? "accent" : "bold", options.color) +
+        paintSpan("│", "muted", options.color) +
+        paintSpan(h3, board.activePane === "detail" ? "accent" : "bold", options.color),
+    );
+    const detailWrapped = rawDetail.flatMap(line => wrapped(line, span(""), w3).map(r => r.map(s => s.text).join("")));
+    const rosterFocusRow = Math.max(0, rosterLines.findIndex(line => line.itemIndex === rosterIdx));
+    const rStart = Math.max(0, Math.min(rosterLines.length - bodyRows, rosterFocusRow - Math.floor(bodyRows / 2)));
+    const postFocusRow = Math.max(0, postLines.findIndex(line => line.itemIndex === postIdx));
+    const pStart = Math.max(0, Math.min(postLines.length - bodyRows, postFocusRow - Math.floor(bodyRows / 2)));
+    const dStart = Math.min(Math.max(0, board.detailScroll), Math.max(0, detailWrapped.length - bodyRows));
+    for (let r = 0; r < bodyRows; r += 1) {
+      const c1 = rosterLines[rStart + r];
+      const c2 = postLines[pStart + r];
+      const c3 = detailWrapped[dStart + r];
+      const t1 = padText(c1?.text ?? "", w1);
+      const t2 = padText(c2?.text ?? "", w2);
+      const t3 = padText(c3 ?? "", w3);
+      plainLines.push(`${t1}│${t2}│${t3}`);
+      ansiLines.push(
+        paintSpan(t1, c1?.tone ?? "normal", options.color) +
+          paintSpan("│", "muted", options.color) +
+          paintSpan(t2, c2?.tone ?? "normal", options.color) +
+          paintSpan("│", "muted", options.color) +
+          paintSpan(t3, "normal", options.color),
+      );
+    }
+  }
+
+  const noticeLine = padText(state.statusNotice || `Filters: ${SWARM_FILTERS.join(" | ")}`, columns);
+  const footerLine = padText("j/k nav · Tab/h/l pane · p filter · z zoom · o/Enter focus · Alt+J decision · q/Esc/Alt+S close", columns);
+  plainLines.push(noticeLine, footerLine);
+  ansiLines.push(paintSpan(noticeLine, state.statusNotice ? "bold" : "muted", options.color), paintSpan(footerLine, "muted", options.color));
+  const synchronized = options.color && options.synchronized !== false;
+  const cursorRow = height;
+  const cursorCol = 1;
+  const ansi =
+    (synchronized ? "\x1b[?2026h" : "") +
+    "\x1b[H" +
+    ansiLines.map(line => `${line}\x1b[K`).join("\n") +
+    `\x1b[${cursorRow};${cursorCol}H\x1b[?25l` +
+    (synchronized ? "\x1b[?2026l" : "");
+  return { ansi, plainLines, cursorRow, cursorCol, maxScrollLines: 0 };
+}
+
 export function renderTuiFrame(
   state: TuiState,
   overlay: TuiOverlayView | null,
   options: { columns: number; rows: number; color: boolean; synchronized?: boolean; now?: number },
 ): TuiRenderedFrame {
+  if (state.swarmBoard?.open) return renderSwarmBoardFrame(state, options);
   const columns = Math.max(32, Math.floor(Number.isFinite(options.columns) ? options.columns : 0) || 80);
   const height = Math.max(10, Math.floor(Number.isFinite(options.rows) ? options.rows : 0) || 24);
   const project = state.snapshot.projects.find(item => item.key === state.selectedProjectKey);
-  const composer = composerRows(state, project, columns, Math.min(4, height - (overlay ? 8 : 6)));
-  const drawer = overlay ? overlayRows(overlay, height - composer.rows.length - 6, columns) : [];
-  const viewport = height - 4 - composer.rows.length - drawer.length;
+  const swarmRow = height >= 11 ? buildLiveSwarmStatusRow(state) : null;
+  const swarmHeight = swarmRow ? 1 : 0;
+  const composer = composerRows(state, project, columns, Math.max(1, Math.min(4, height - (overlay ? 8 : 6) - swarmHeight)));
+  const drawer = overlay ? overlayRows(overlay, Math.max(2, height - composer.rows.length - 6 - swarmHeight), columns) : [];
+  const viewport = Math.max(1, height - 4 - swarmHeight - composer.rows.length - drawer.length);
   const hasTranscript = state.transcript.length > 0;
   const body = hasTranscript ? transcriptRows(state.transcript, columns) : welcome(state.snapshot, project, options.now, viewport);
   const maxScrollLines = hasTranscript && body.length > viewport ? body.length - viewport + 1 : 0;
@@ -480,7 +662,9 @@ export function renderTuiFrame(
   const rows = [hostHeader(state.snapshot, project, columns, state), state.focus ? focusBar(state.snapshot, state.focus) : modeBar(state), ...shown];
   while (rows.length < 2 + viewport - Number(scroll > 0)) rows.push([]);
   if (scroll) rows.push([span(`↓ ${scroll} newer lines below (PgDn or Ctrl+L to follow)`, "amber")]);
-  rows.push(...drawer, [span("─".repeat(columns), "muted")]);
+  rows.push(...drawer);
+  if (swarmRow) rows.push(swarmRow);
+  rows.push([span("─".repeat(columns), "muted")]);
   const cursorRow = rows.length + composer.cursorLine + 1;
   const cursorCol = composer.cursorCol;
   rows.push(...composer.rows, footer(state));

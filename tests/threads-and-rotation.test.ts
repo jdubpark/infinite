@@ -1,23 +1,30 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import express from "express";
 import { hashToken } from "../packages/host/src/config.js";
 import { markHandoffDelivered } from "../packages/host/src/context-handoffs.js";
-import { budgetHandoff } from "../packages/host/src/handoff-budget.js";
+import { EvidenceStore, evidenceDatabasePath } from "../packages/host/src/evidence/store.js";
+import { budgetHandoff, countTokenRuns, estimateHandoffTokens } from "../packages/host/src/handoff-budget.js";
 import { createMcpServer } from "../packages/host/src/mcp-server.js";
 import type { McpRequestApi } from "../packages/host/src/mcp-types.js";
 import { ProviderAccountRegistry } from "../packages/host/src/provider-accounts.js";
 import { nativeArgsForSelection } from "../packages/host/src/provider-conversations.js";
 import { QuotaPoolStore } from "../packages/host/src/quota-pools.js";
+import { createWaveP2Runtime, registerWaveP2Routes } from "../packages/host/src/server-wave-p2.js";
 import { ContentError } from "../packages/host/src/session-content.js";
+import { SignalService } from "../packages/host/src/signals/service.js";
 import { ThreadService, type ThreadExecutionHooks, type ThreadLaunchParams } from "../packages/host/src/threads.js";
 import type { Config, Project, Session } from "../packages/host/src/types.js";
 import { providerAccountsConfigSchema } from "../packages/host/src/wave-p0-types.js";
 import type { Thread, ThreadHistoryPage } from "../packages/host/src/wave-p1-types.js";
+import { inProcessHost, waitFor } from "./helpers.js";
 
 const usage = { confidence: "corroborated", limit: "usage", message: "Subscription limit reached" } as const;
 const header = {
@@ -717,4 +724,251 @@ test("seeded delivery faults preserve one active session, ordered turns and ackn
   assert.throws(() => checkMembership({ ...final, activeSessionId: first.id }), /active session/);
   assert.throws(() => checkTurns({ ...final, turns: final.turns.slice(1) }), /ordered turns/);
   assert.throws(() => checkDelivery({ ...final, handoffs: final.handoffs.slice(1) }), /packet acknowledgements/);
+});
+
+test("transcript handoff echo suppression handles provider UUIDs, strips prefixes, and preserves later genuine repeats", async t => {
+  const f = fixture(t);
+  const service = f.load();
+  const first = f.start("claude-a", "Initial Claude prompt");
+  service.ensureThreadForSession(first);
+  service.setObjectiveHeader(first.id, header);
+  service.recordTurn(first.id, { id: "claude-a1", role: "assistant", text: "Initial Claude answer" });
+  service.recordNativeSession(first.id, { id: "claude-native-1", source: "hook" });
+
+  const toCodex = await service.switchThread(first.id, { requestId: "sw-1", accountId: "codex-plus-a" }, f.hooks);
+  const injectedText = toCodex.handoff!.renderedText;
+  assert.equal(service.recordTurn(toCodex.activeSessionId, { id: "codex-uuid-echo", role: "user", text: injectedText, seq: 2 }), undefined);
+  assert.equal(f.load().recordTurn(toCodex.activeSessionId, { id: "codex-uuid-echo", role: "user", text: injectedText, seq: 2 }), undefined);
+  assert.equal(f.load().getThread(first.id)!.turns.length, 2);
+
+  const genuineRepeat = f.load().recordTurn(toCodex.activeSessionId, { id: "codex-uuid-genuine", role: "user", text: injectedText, seq: 5 });
+  assert.equal(genuineRepeat?.text, injectedText);
+  f.load().recordTurn(toCodex.activeSessionId, { id: "codex-a1", role: "assistant", text: "Codex reply" });
+
+  const backToClaude = await f.load().switchThread(first.id, { requestId: "sw-2", accountId: "claude-a" }, f.hooks);
+  const deltaText = backToClaude.handoff!.renderedText;
+  assert.equal(f.load().recordTurn(backToClaude.activeSessionId, {
+    id: `input:${backToClaude.handoff!.id}`, requestId: backToClaude.handoff!.id, role: "user", text: deltaText,
+  }), undefined);
+  const stripped = f.load().recordTurn(backToClaude.activeSessionId, {
+    id: "claude-uuid-prefixed", role: "user", text: `${deltaText}\n\nFollow-up after delta`, seq: 3,
+  });
+  assert.equal(stripped?.text, "Follow-up after delta");
+  assert.equal(f.load().recordTurn(backToClaude.activeSessionId, {
+    id: "claude-a1", role: "assistant", text: "Initial Claude answer", seq: 1,
+  })?.id, "claude-a1");
+  const turnsNow = f.load().getThread(first.id)!.turns;
+  assert.equal(turnsNow.filter(item => item.text === "Initial Claude answer").length, 1);
+  assert.equal(turnsNow.at(-1)?.text, "Follow-up after delta");
+});
+
+test("budgetHandoff enforces conservative token-run bound on alternating alphanumeric and symbol payloads", () => {
+  const alternating = "a!b@c#d$".repeat(2_500);
+  assert.equal(Buffer.byteLength(alternating, "utf8"), 20_000);
+  assert.equal(countTokenRuns(alternating), 20_000);
+  assert.equal(estimateHandoffTokens(alternating), 20_000);
+  const chunk = "a!1@".repeat(1_200);
+  const turns = Array.from({ length: 5 }, (_, idx) => ({
+    turnIndex: idx + 1, id: `t-${idx + 1}`, sessionId: "s-1", provider: "claude" as const,
+    role: (idx % 2 === 0 ? "user" : "assistant") as "user" | "assistant",
+    text: idx === 4 ? alternating : chunk, at: "2026-12-13T12:00:00.000Z",
+  }));
+  const packet = budgetHandoff({
+    threadId: "thread-alt", objectiveHeader: header, turns, mode: "full-budgeted", toProvider: "codex",
+  });
+  assert.ok(packet.estimatedTokens <= 16_000);
+  assert.ok(countTokenRuns(packet.renderedText) <= 16_000);
+  assert.ok(packet.byteLength <= 64_000);
+  assert.equal(packet.includedTurnIndices.includes(5), false);
+  assert.throws(() => budgetHandoff({
+    threadId: "thread-alt", mode: "full-budgeted", toProvider: "codex", turns: [],
+    objectiveHeader: { ...header, objective: "a!b@".repeat(4_001) },
+  }), RangeError);
+});
+
+test("native-resume thread switch preserves Claude hook transcript observation without duplicating handoff", { timeout: 30_000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), "thread-native-hooks-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const transcriptFile = join(root, "claude-session.jsonl");
+  const agentScript = join(root, "hook-claude.mjs");
+  const relayPath = fileURLToPath(new URL("../packages/host/src/hook-relay.ts", import.meta.url));
+  const nativeId = "claude-native-obs-1";
+  writeFileSync(agentScript, [
+    'import { execFileSync } from "node:child_process";',
+    'import { appendFileSync } from "node:fs";',
+    `const transcriptPath = ${JSON.stringify(transcriptFile)};`,
+    `const nativeId = ${JSON.stringify(nativeId)};`,
+    `const relay = ["--import", ${JSON.stringify(import.meta.resolve("tsx"))}, ${JSON.stringify(relayPath)}, "claude"];`,
+    'const args = process.argv.slice(2);',
+    'const isResume = args.includes("--resume");',
+    'const hasSettings = args.includes("--settings");',
+    'if (process.env.INFINITE_HOOK_URL && hasSettings) {',
+    '  const ts = new Date().toISOString();',
+    '  const rows = isResume',
+    '    ? [{ type: "assistant", uuid: "resumed-reply-1", timestamp: ts, message: { content: "Resumed transcript reply observed" } }]',
+    '    : [{ type: "user", uuid: "orig-u-1", timestamp: ts, message: { content: "Start native obs" } }, { type: "assistant", uuid: "orig-a-1", timestamp: ts, message: { content: "Initial transcript reply" } }];',
+    '  for (const row of rows) appendFileSync(transcriptPath, JSON.stringify(row) + "\\n");',
+    '  execFileSync(process.execPath, relay, { input: JSON.stringify({ hook_event_name: "Stop", session_id: nativeId, transcript_path: transcriptPath }) });',
+    '}',
+    'setInterval(() => {}, 1000);',
+  ].join("\n"), "utf8");
+
+  let host: Awaited<ReturnType<typeof inProcessHost>>;
+  try {
+    host = await inProcessHost({
+      configure(config) {
+        const accountsDir = join(config.stateDir, "..", "accounts");
+        mkdirSync(join(accountsDir, "c-a"), { recursive: true, mode: 0o700 });
+        mkdirSync(join(accountsDir, "x-a"), { recursive: true, mode: 0o700 });
+        const profile = { command: process.execPath, args: [agentScript] };
+        config.agents = { demo: profile, claude: profile, codex: profile };
+        config.attention = { idleAfterMs: 500, limitConfirmMs: 30_000, hooks: { claude: true, codex: true } };
+        config.projects[0]!.authorizedAccounts = ["claude-a", "codex-a"];
+        config.providerAccounts = {
+          continuations: [
+            { id: "c-dom", provider: "claude", rootDir: join(accountsDir, "c-a") },
+            { id: "x-dom", provider: "codex", rootDir: join(accountsDir, "x-a") },
+          ],
+          quotaPools: [
+            { id: "c-pool", provider: "claude", label: "Claude" },
+            { id: "x-pool", provider: "codex", label: "Codex" },
+          ],
+          accounts: [
+            { id: "claude-a", provider: "claude", label: "Claude A", kind: "subscription", quotaPoolId: "c-pool", continuationId: "c-dom", homeDir: join(accountsDir, "c-a"), enabled: true },
+            { id: "codex-a", provider: "codex", label: "Codex A", kind: "subscription", quotaPoolId: "x-pool", continuationId: "x-dom", homeDir: join(accountsDir, "x-a"), enabled: true },
+          ],
+          instances: [
+            { id: "c-inst", provider: "claude", label: "Claude A", accountId: "claude-a", continuationId: "c-dom", quotaPoolId: "c-pool", enabled: true, default: true },
+            { id: "x-inst", provider: "codex", label: "Codex A", accountId: "codex-a", continuationId: "x-dom", quotaPoolId: "x-pool", enabled: true, default: true },
+          ],
+        };
+      },
+    });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EPERM" || code === "EACCES" || code === "EADDRINUSE" || code === "EADDRNOTAVAIL") {
+      t.skip(`loopback listen unavailable (${code})`);
+      return;
+    }
+    throw error;
+  }
+
+  try {
+    const firstId = randomUUID();
+    const created = await host.fetchApi("/sessions", "owner", {
+      requestId: firstId, provider: "claude", accountId: "claude-a", projectId: "rehearsal", title: "Obs", prompt: "Start native obs",
+    });
+    assert.equal(created.status, 201);
+    await waitFor(
+      async () => (await host.fetchApi(`/threads/${firstId}`, "owner")).body as Thread,
+      thread => thread.turns.some(item => item.text === "Initial transcript reply") && Object.keys(thread.nativeBindings).length > 0,
+      10_000,
+    );
+    const toCodex = await host.fetchApi(`/threads/${firstId}/switch`, "owner", {
+      requestId: randomUUID(), provider: "codex", accountId: "codex-a", effort: "high",
+    });
+    assert.equal(toCodex.status, 200);
+    const backToClaude = await host.fetchApi(`/threads/${firstId}/switch`, "owner", {
+      requestId: randomUUID(), provider: "claude", accountId: "claude-a",
+    });
+    assert.equal(backToClaude.status, 200);
+    assert.equal(backToClaude.body.resumedMode, "native");
+    const resumedThread = await waitFor(
+      async () => (await host.fetchApi(`/threads/${firstId}`, "owner")).body as Thread,
+      thread => thread.turns.some(item => item.text === "Resumed transcript reply observed"),
+      10_000,
+    );
+    assert.equal(resumedThread.turns.filter(item => item.text === "Initial transcript reply").length, 1);
+  } finally {
+    await host.stop();
+  }
+});
+
+test("rewind invalidateAfterTurn filters team checks by cutoffMs and /api/swarm/timeline filters stale check receipts", async t => {
+  const root = mkdtempSync(join(tmpdir(), "wave-p2-stale-checks-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const stateDir = join(root, "state");
+  const repoDir = join(root, "repo");
+  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(repoDir, { recursive: true });
+  const git = (args: string[]) => execFileSync("git", ["-C", repoDir, ...args], { encoding: "utf8" }).trim();
+  git(["init", "-b", "main"]);
+  git(["config", "user.name", "Test"]);
+  git(["config", "user.email", "dev@example.invalid"]);
+  writeFileSync(join(repoDir, "a.txt"), "v1\n");
+  git(["add", "a.txt"]);
+  git(["commit", "-m", "init"]);
+
+  const key = randomBytes(32);
+  const store = new EvidenceStore({ databasePath: evidenceDatabasePath(stateDir), vaultKey: randomBytes(32) });
+  t.after(() => store.close());
+  const signals = new SignalService({ store });
+  const threads = new ThreadService({ stateDir, projects: [{ id: "demo", name: "Demo", path: repoDir }] }, key);
+  const sessionId = randomUUID();
+  const sess: Session = {
+    id: sessionId, threadId: sessionId, provider: "claude", title: "Stale check test", projectId: "demo", cwd: repoDir,
+    createdAt: "2026-12-13T10:00:00.000Z", status: "exited", contextVersion: 1, context: "", initialPrompt: "",
+  };
+  threads.ensureThreadForSession(sess);
+  threads.recordTurn(sessionId, { id: "u1", role: "user", text: "turn 1", at: "2026-12-13T10:05:00.000Z" });
+  threads.recordTurn(sessionId, { id: "u2", role: "user", text: "turn 2", at: "2026-12-13T10:15:00.000Z" });
+
+  const oldRun = {
+    id: randomUUID(), projectId: "demo", title: "Earlier Check Run", createdAt: "2026-12-13T10:01:00.000Z",
+    updatedAt: "2026-12-13T10:10:00.000Z", checks: [{ status: "passed", revision: 1 }],
+  };
+  const newRun = {
+    id: randomUUID(), projectId: "demo", title: "Later Check Run", createdAt: "2026-12-13T10:16:00.000Z",
+    updatedAt: "2026-12-13T10:20:00.000Z", checks: [{ status: "passed", revision: 1 }],
+  };
+  const fakeManager = {
+    meta: () => ({ session: sess }),
+    state: async () => ({ status: "exited", seq: 1, screen: "", attention: { state: "idle", since: "2026-12-13T10:20:00.000Z" } }),
+    list: async () => [],
+  };
+  const fakeWaveP1 = {
+    threads,
+    ensureThreadBySessionOrThreadId: async () => threads.getThread(sessionId)!,
+  };
+  const waveP2 = createWaveP2Runtime({
+    config: { stateDir, projects: [{ id: "demo", name: "Demo", path: repoDir }], agents: {} } as unknown as Config,
+    key,
+    manager: fakeManager as never,
+    waveP1: fakeWaveP1 as never,
+    signals,
+    teams: { usePrePushGuard: () => {}, list: () => [oldRun, newRun], activeForProject: () => false } as never,
+    goals: { activeForProject: () => false } as never,
+    isProjectBusy: async () => false,
+  });
+  t.after(() => waveP2.close());
+
+  const app = express();
+  app.use(express.json());
+  registerWaveP2Routes(app, {
+    config: { stateDir, projects: [{ id: "demo", name: "Demo", path: repoDir }], agents: {} } as unknown as Config,
+    manager: fakeManager as never,
+    waveP1: fakeWaveP1 as never,
+    waveP2,
+    requireRole: () => (_req, _res, next) => next(),
+  });
+  const server = app.listen(0, "127.0.0.1");
+  t.after(() => server.close());
+  await new Promise<void>(resolve => server.once("listening", resolve));
+  const port = (server.address() as { port: number }).port;
+
+  const rewindRes = await fetch(`http://127.0.0.1:${port}/api/threads/${sessionId}/rewind`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ requestId: randomUUID(), turnIndex: 2, mode: "conversation-only" }),
+  });
+  assert.equal(rewindRes.status, 200);
+  const receipt = await rewindRes.json() as { invalidatedCheckReceiptIds: string[] };
+  assert.ok(receipt.invalidatedCheckReceiptIds.includes(`team-check:${newRun.id}:1:0`));
+  assert.equal(receipt.invalidatedCheckReceiptIds.includes(`team-check:${oldRun.id}:1:0`), false);
+
+  const timelineRes = await fetch(`http://127.0.0.1:${port}/api/swarm/timeline`);
+  assert.equal(timelineRes.status, 200);
+  const timeline = await timelineRes.json() as { frames: { id: string }[] };
+  assert.ok(timeline.frames.some(frame => frame.id === `team-check:${oldRun.id}:1:0`));
+  assert.equal(timeline.frames.some(frame => frame.id === `team-check:${newRun.id}:1:0`), false);
 });

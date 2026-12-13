@@ -9,34 +9,17 @@ import { PassThrough } from "node:stream";
 import { WebSocketServer, type WebSocket } from "ws";
 import { CommandOutputHub } from "../packages/host/src/command-output-hub.js";
 import { workerCall, type SocketTarget } from "../packages/host/src/ipc.js";
-import { readEvents, unseal } from "../packages/host/src/vault.js";
+import { readEvents, unseal, writeSealed } from "../packages/host/src/vault.js";
+import { createWaveP1Runtime } from "../packages/host/src/server-wave-p1.js";
 import {
-  buildSpriteSanitizedEnv,
-  HttpSpritesApiClient,
-  RemoteSoloSpriteServiceProxy,
-  SPRITES_API_BETA_VERSION,
-  SpriteExecSessionGoneError,
-  soloSpritesConfigSchema,
-  type KeepAwakeLease,
-  type SoloSpriteBudgetStatus,
-  type SoloSpriteWorkerBootstrap,
-  type SoloSpritesConfig,
-  type SpriteApiCheckpoint,
-  type SpriteApiSprite,
-  type SpriteExecOpenRequest,
-  type SpriteExecSocket,
-  type SpritesApiClient,
+  buildOrgPrivatePreviewUrl, buildSpriteSanitizedEnv, HttpSpritesApiClient, isAllowedSpritePreviewUrl,
+  RemoteSoloSpriteServiceProxy, SPRITES_API_BETA_VERSION, SpriteExecSessionGoneError, soloSpritesConfigSchema,
+  type KeepAwakeLease, type SoloSpriteBudgetStatus, type SoloSpriteWorkerBootstrap, type SoloSpritesConfig,
+  type SpriteApiCheckpoint, type SpriteApiSprite, type SpriteExecOpenRequest, type SpriteExecSocket, type SpritesApiClient,
 } from "../packages/host/src/solo-sprites/solo-sprite-types.js";
-import {
-  DefaultSpriteBudgetGate,
-  SoloSpriteService,
-  toExecutionState,
-} from "../packages/host/src/solo-sprites/solo-sprite-service.js";
-import {
-  runSoloSpriteWorkerFromStdin,
-  SoloSpriteSessionRuntime,
-} from "../packages/host/src/solo-sprites/solo-sprite-worker.js";
-import type { Session } from "../packages/host/src/types.js";
+import { DefaultSpriteBudgetGate, SoloSpriteService, toExecutionState } from "../packages/host/src/solo-sprites/solo-sprite-service.js";
+import { runSoloSpriteWorkerFromStdin, SoloSpriteSessionRuntime } from "../packages/host/src/solo-sprites/solo-sprite-worker.js";
+import type { Config, Session } from "../packages/host/src/types.js";
 
 function waitFor(condition: () => boolean, timeoutMs = 4000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -52,18 +35,8 @@ function makeConfig(overrides: Partial<SoloSpritesConfig> = {}): SoloSpritesConf
 
 function makeSession(id: string, cwd: string, provider: Session["provider"] = "claude"): Session {
   return {
-    id,
-    threadId: id,
-    executionLocation: "sprite",
-    provider,
-    title: "Solo Sprite Test",
-    projectId: "proj-1",
-    cwd,
-    createdAt: new Date().toISOString(),
-    status: "starting",
-    contextVersion: 0,
-    context: "",
-    initialPrompt: "hello sprite",
+    id, threadId: id, executionLocation: "sprite", provider, title: "Solo Sprite Test", projectId: "proj-1", cwd,
+    createdAt: new Date().toISOString(), status: "starting", contextVersion: 0, context: "", initialPrompt: "hello sprite",
     runtime: { id: randomUUID(), location: "sprite", transport: "pty" },
   };
 }
@@ -86,27 +59,15 @@ class MockSpritesApi implements SpritesApiClient {
   }
   async createSprite(input: { name: string; checkpointId?: string; preview: { port: number; auth: "org-private" } }): Promise<SpriteApiSprite> {
     const sprite: SpriteApiSprite = {
-      id: `id-${input.name}`,
-      name: input.name,
-      state: "running",
-      checkpointId: input.checkpointId,
-      previewUrl: `https://${input.name}-acme.sprites.app`,
-      previewAuth: this.forcePublicPreview ? "public" : input.preview.auth,
-      orgSlug: "acme",
+      id: `id-${input.name}`, name: input.name, state: "running", checkpointId: input.checkpointId,
+      previewUrl: `https://${input.name}-acme.sprites.app`, previewAuth: this.forcePublicPreview ? "public" : input.preview.auth, orgSlug: "acme",
     };
     this.sprites.set(input.name, sprite);
     this.createdNames.push(input.name);
-    if (this.holdNextCreate) {
-      const p = this.holdNextCreate;
-      this.holdNextCreate = null;
-      await p;
-    }
+    if (this.holdNextCreate) { const p = this.holdNextCreate; this.holdNextCreate = null; await p; }
     return sprite;
   }
-  async getSprite(spriteName: string): Promise<SpriteApiSprite | null> {
-    if (this.failGetError) throw this.failGetError;
-    return this.sprites.get(spriteName) ?? null;
-  }
+  async getSprite(spriteName: string): Promise<SpriteApiSprite | null> { if (this.failGetError) throw this.failGetError; return this.sprites.get(spriteName) ?? null; }
   async listSprites(): Promise<SpriteApiSprite[]> { return [...this.sprites.values()]; }
   async configurePreview(spriteName: string): Promise<{ previewUrl: string; auth: "org-private" }> {
     return { previewUrl: `https://${spriteName}-acme.sprites.app`, auth: (this.forcePublicPreview ? "public" : "org-private") as "org-private" };
@@ -117,10 +78,7 @@ class MockSpritesApi implements SpritesApiClient {
     if (s) s.state = "running";
     return { leaseId: `lease-${spriteName}`, spriteName, acquiredAt: new Date().toISOString() };
   }
-  async releaseKeepAwake(spriteName: string): Promise<void> {
-    const s = this.sprites.get(spriteName);
-    if (s && s.state === "running") s.state = "warm";
-  }
+  async releaseKeepAwake(spriteName: string): Promise<void> { const s = this.sprites.get(spriteName); if (s && s.state === "running") s.state = "warm"; }
   async sleepSprite(spriteName: string): Promise<SpriteApiSprite> {
     if (this.failSleepError) throw this.failSleepError;
     const s = this.sprites.get(spriteName);
@@ -134,13 +92,88 @@ class MockSpritesApi implements SpritesApiClient {
     s.state = "running";
     return s;
   }
-  async destroySprite(spriteName: string): Promise<void> {
-    if (this.failDestroyError) throw this.failDestroyError;
-    this.sprites.delete(spriteName);
-  }
-  async openExecSocket(_input: SpriteExecOpenRequest): Promise<SpriteExecSocket> {
-    throw new Error("Not used in MockSpritesApi");
-  }
+  async destroySprite(spriteName: string): Promise<void> { if (this.failDestroyError) throw this.failDestroyError; this.sprites.delete(spriteName); }
+  async openExecSocket(_input: SpriteExecOpenRequest): Promise<SpriteExecSocket> { throw new Error("Not used in MockSpritesApi"); }
+}
+
+async function startMockSpritesServer(opts: {
+  checkpointId: string;
+  execPrefix: string;
+  assertBetaHeader?: boolean;
+  assertSanitizedEnv?: boolean;
+  previewUrlFor?: (name: string) => string;
+}) {
+  const seenUrls: string[] = [];
+  const upgradeQueue: number[] = [];
+  const remoteSprites = new Map<string, SpriteApiSprite>();
+  const sockets = new Set<WebSocket>();
+  const state = { execCounter: 0, upgradeCount: 0, sleepDelayMs: 0 };
+
+  const httpServer = createServer((req, res) => {
+    if (opts.assertBetaHeader) assert.equal(req.headers["sprites-api-beta"], SPRITES_API_BETA_VERSION);
+    let body = "";
+    req.on("data", c => { body += c; });
+    req.on("end", () => {
+      const path = (req.url ?? "").split("?")[0]!;
+      res.setHeader("Content-Type", "application/json");
+      if (req.method === "POST" && path === "/v1/sprites/checkpoints") {
+        res.end(JSON.stringify({ id: opts.checkpointId, createdAt: "2026-12-13T00:00:00.000Z" }));
+        return;
+      }
+      if (req.method === "POST" && path === "/v1/sprites") {
+        const parsed = JSON.parse(body) as { name: string; checkpointId?: string };
+        const previewUrl = opts.previewUrlFor ? opts.previewUrlFor(parsed.name) : `https://${parsed.name}-acme.sprites.app`;
+        const sprite: SpriteApiSprite = { id: `sp-${parsed.name}`, name: parsed.name, state: "running", checkpointId: parsed.checkpointId, previewUrl, previewAuth: "org-private", orgSlug: "acme" };
+        remoteSprites.set(parsed.name, sprite);
+        res.end(JSON.stringify(sprite));
+        return;
+      }
+      const match = /^\/v1\/sprites\/([^/]+)(?:\/(preview|keep-awake|sleep|wake))?$/.exec(path);
+      const sprite = match ? remoteSprites.get(decodeURIComponent(match[1]!)) : undefined;
+      if (!match || !sprite) { res.statusCode = 404; res.end("{}"); return; }
+      const action = match[2];
+      if (action === "preview") { res.end(JSON.stringify({ previewUrl: sprite.previewUrl, auth: "org-private" })); return; }
+      if (action === "keep-awake") { sprite.state = req.method === "POST" ? "running" : "warm"; res.end(JSON.stringify({ leaseId: `lease-${sprite.name}`, spriteName: sprite.name, acquiredAt: "2026-12-13T00:00:00.000Z" })); return; }
+      if (action === "sleep") {
+        const finish = () => { sprite.state = "cold"; for (const ws of sockets) ws.close(1001, "sleeping"); res.end(JSON.stringify(sprite)); };
+        if (state.sleepDelayMs > 0) setTimeout(finish, state.sleepDelayMs); else finish();
+        return;
+      }
+      if (action === "wake") { sprite.state = "running"; res.end(JSON.stringify(sprite)); return; }
+      res.end(JSON.stringify(sprite));
+    });
+  });
+
+  const wss = new WebSocketServer({ noServer: true });
+  wss.on("headers", headers => { headers.push(`X-Sprites-Exec-Session-Id: ${opts.execPrefix}${state.execCounter}`); });
+  httpServer.on("upgrade", (req, socket, head) => {
+    if (opts.assertBetaHeader) assert.equal(req.headers["sprites-api-beta"], SPRITES_API_BETA_VERSION);
+    const url = req.url ?? "";
+    seenUrls.push(url);
+    state.upgradeCount += 1;
+    const forcedStatus = upgradeQueue.shift();
+    if (forcedStatus) { socket.write(`HTTP/1.1 ${forcedStatus} Forced\r\nConnection: close\r\n\r\n`); socket.destroy(); return; }
+    if (opts.assertSanitizedEnv && typeof req.headers["x-sprites-env"] === "string") {
+      const parsedEnv = JSON.parse(req.headers["x-sprites-env"]) as Record<string, string>;
+      assert.equal(parsedEnv.ANTHROPIC_API_KEY, undefined);
+      assert.equal(parsedEnv.ANTHROPIC_BASE_URL, "http://sprite.internal/v1/gateway/anthropic");
+    }
+    if (!new URL(url, "http://127.0.0.1").searchParams.get("id")) state.execCounter += 1;
+    wss.handleUpgrade(req, socket, head, ws => {
+      sockets.add(ws);
+      ws.on("close", () => sockets.delete(ws));
+      ws.send("Claude ready\r\n> ");
+      ws.on("message", d => ws.send(`OUT:${d.toString("utf8")}\r\n> `));
+    });
+  });
+
+  await new Promise<void>(resolve => httpServer.listen(0, "127.0.0.1", resolve));
+  const port = (httpServer.address() as { port: number }).port;
+  return {
+    apiBaseUrl: `http://127.0.0.1:${port}/v1/sprites`,
+    seenUrls, upgradeQueue, sockets, state,
+    close: () => { for (const ws of sockets) ws.terminate(); wss.close(); httpServer.closeAllConnections(); httpServer.close(); },
+  };
 }
 
 test("INF-583 reuses golden checkpoints across matching lockfiles and forks new checkpoint on lockfile change", async () => {
@@ -341,103 +374,23 @@ test("INF-583 streams WebSocket TTY, reconnects via ?id=SESSION_ID across blip a
   mkdirSync(runDir, { recursive: true, mode: 0o700 });
   const key = randomBytes(32);
 
-  const seenUrls: string[] = [];
-  const remoteSprites = new Map<string, SpriteApiSprite>();
-  const sockets = new Set<WebSocket>();
-  let execCounter = 0;
-  let sleepDelayMs = 0;
-
-  const httpServer = createServer((req, res) => {
-    assert.equal(req.headers["sprites-api-beta"], SPRITES_API_BETA_VERSION);
-    let body = "";
-    req.on("data", chunk => { body += chunk; });
-    req.on("end", () => {
-      const path = (req.url ?? "").split("?")[0]!;
-      res.setHeader("Content-Type", "application/json");
-      if (req.method === "POST" && path === "/v1/sprites/checkpoints") {
-        res.end(JSON.stringify({ id: "cp-live-1", createdAt: "2026-12-13T00:00:00.000Z" }));
-        return;
-      }
-      if (req.method === "POST" && path === "/v1/sprites") {
-        const parsed = JSON.parse(body) as { name: string; checkpointId?: string };
-        const sprite: SpriteApiSprite = { id: `sp-${parsed.name}`, name: parsed.name, state: "running", checkpointId: parsed.checkpointId, previewUrl: `https://${parsed.name}-acme.sprites.app`, previewAuth: "org-private", orgSlug: "acme" };
-        remoteSprites.set(parsed.name, sprite);
-        res.end(JSON.stringify(sprite));
-        return;
-      }
-      const match = /^\/v1\/sprites\/([^/]+)(?:\/(preview|keep-awake|sleep|wake))?$/.exec(path);
-      const sprite = match ? remoteSprites.get(decodeURIComponent(match[1]!)) : undefined;
-      if (!match || !sprite) { res.statusCode = 404; res.end("{}"); return; }
-      const action = match[2];
-      if (action === "preview") { res.end(JSON.stringify({ previewUrl: sprite.previewUrl, auth: "org-private" })); return; }
-      if (action === "keep-awake") {
-        sprite.state = req.method === "POST" ? "running" : "warm";
-        res.end(JSON.stringify({ leaseId: `lease-${sprite.name}`, spriteName: sprite.name, acquiredAt: "2026-12-13T00:00:00.000Z" }));
-        return;
-      }
-      if (action === "sleep") {
-        setTimeout(() => {
-          sprite.state = "cold";
-          for (const ws of sockets) ws.close(1001, "sleeping");
-          res.end(JSON.stringify(sprite));
-        }, sleepDelayMs);
-        return;
-      }
-      if (action === "wake") { sprite.state = "running"; res.end(JSON.stringify(sprite)); return; }
-      res.end(JSON.stringify(sprite));
-    });
-  });
-
-  const wss = new WebSocketServer({ noServer: true });
-  wss.on("headers", headers => { headers.push(`X-Sprites-Exec-Session-Id: exec-live-${execCounter}`); });
-  httpServer.on("upgrade", (req, socket, head) => {
-    assert.equal(req.headers["sprites-api-beta"], SPRITES_API_BETA_VERSION);
-    const url = req.url ?? "";
-    seenUrls.push(url);
-    const envHeader = req.headers["x-sprites-env"];
-    if (typeof envHeader === "string") {
-      const parsedEnv = JSON.parse(envHeader) as Record<string, string>;
-      assert.equal(parsedEnv.ANTHROPIC_API_KEY, undefined);
-      assert.equal(parsedEnv.ANTHROPIC_BASE_URL, "http://sprite.internal/v1/gateway/anthropic");
-    }
-    if (!new URL(url, "http://127.0.0.1").searchParams.get("id")) execCounter += 1;
-    wss.handleUpgrade(req, socket, head, ws => {
-      sockets.add(ws);
-      ws.on("close", () => sockets.delete(ws));
-      ws.send("Claude ready\r\n> ");
-      ws.on("message", data => { ws.send(`OUT:${data.toString("utf8")}\r\n> `); });
-    });
-  });
-
-  await new Promise<void>(resolve => httpServer.listen(0, "127.0.0.1", resolve));
-  const port = (httpServer.address() as { port: number }).port;
-  const config = makeConfig({ apiBaseUrl: `http://127.0.0.1:${port}/v1/sprites`, idleReleaseAfterMs: 1000 });
+  const mock = await startMockSpritesServer({ checkpointId: "cp-live-1", execPrefix: "exec-live-", assertBetaHeader: true, assertSanitizedEnv: true });
+  const config = makeConfig({ apiBaseUrl: mock.apiBaseUrl, idleReleaseAfterMs: 1000 });
   const api = new HttpSpritesApiClient({ apiBaseUrl: config.apiBaseUrl, orgSlug: "acme" });
   const service = new SoloSpriteService({ stateDir, key, config, api, warmToColdAfterMs: 80 });
   const sessionId = randomUUID();
   const record = await service.provisionSoloSprite({ sessionId, threadId: sessionId, projectId: "proj-1", projectDir: dir, provider: "claude" });
   const runtime = new SoloSpriteSessionRuntime({
-    session: makeSession(sessionId, dir, "claude"),
-    profile: { command: "claude", args: [] },
-    stateDir,
-    key,
-    prompt: "hello",
-    spriteName: record.spriteName,
-    spriteRecord: record,
-    api,
-    soloSpritesConfig: config,
-    spriteService: service,
-    runDir,
-    serveSocket: true,
-    idleAfterMs: 50,
-    idleReleaseAfterMs: 60,
-    reconnectDelayMs: 20,
+    session: makeSession(sessionId, dir, "claude"), profile: { command: "claude", args: [] },
+    stateDir, key, prompt: "hello", spriteName: record.spriteName, spriteRecord: record, api,
+    soloSpritesConfig: config, spriteService: service, runDir, serveSocket: true,
+    idleAfterMs: 50, idleReleaseAfterMs: 60, reconnectDelayMs: 20,
     baseEnv: { ANTHROPIC_API_KEY: "sk-leaked", PATH: "/usr/bin" },
   });
   const hub = new CommandOutputHub({ coalesceMs: 0 });
   try {
     await runtime.start();
-    assert.match(seenUrls[0]!, new RegExp(`^/v1/sprites/${record.spriteName}/exec\\?tty=true&cols=120&rows=32`));
+    assert.match(mock.seenUrls[0]!, new RegExp(`^/v1/sprites/${record.spriteName}/exec\\?tty=true&cols=120&rows=32`));
     await waitFor(() => runtime.screen().includes("Claude ready"));
     await runtime.flushOutput();
     const events1 = readEvents(join(stateDir, "sessions", sessionId, "events"), key, sessionId, 0, 100);
@@ -445,9 +398,9 @@ test("INF-583 streams WebSocket TTY, reconnects via ?id=SESSION_ID across blip a
     assert.ok(hub.read(sessionId).frames.length >= 1);
     assert.match((await runtime.snapshot()).ansi, /Claude ready/);
 
-    [...sockets][0]!.close(1012, "network blip");
-    await waitFor(() => seenUrls.length >= 2 && sockets.size === 1);
-    assert.match(seenUrls[1]!, /\?id=exec-live-1&tty=true/);
+    [...mock.sockets][0]!.close(1012, "network blip");
+    await waitFor(() => mock.seenUrls.length >= 2 && mock.sockets.size === 1);
+    assert.match(mock.seenUrls[1]!, /\?id=exec-live-1&tty=true/);
     await new Promise(r => setTimeout(r, 40));
     await runtime.flushOutput();
 
@@ -461,10 +414,10 @@ test("INF-583 streams WebSocket TTY, reconnects via ?id=SESSION_ID across blip a
     const wake1 = await workerCall<{ state: string }>(target, sessionId, { op: "input", requestId: randomUUID(), text: "wake prompt", submit: true });
     assert.equal(wake1.state, "delivered");
     assert.equal(service.getRecord(sessionId)?.state, "online");
-    assert.match(seenUrls.at(-1)!, /\?id=exec-live-1&tty=true/);
+    assert.match(mock.seenUrls.at(-1)!, /\?id=exec-live-1&tty=true/);
     await waitFor(() => runtime.screen().includes("OUT:wake prompt"));
 
-    sleepDelayMs = 40;
+    mock.state.sleepDelayMs = 40;
     const sleepInFlight = service.sleepSprite(sessionId);
     await new Promise(r => setTimeout(r, 8));
     const wakeRace = await workerCall<{ state: string }>(target, sessionId, { op: "input", requestId: randomUUID(), text: "race prompt", submit: true });
@@ -479,10 +432,7 @@ test("INF-583 streams WebSocket TTY, reconnects via ?id=SESSION_ID across blip a
     await runtime.stop(0).catch(() => {});
     hub.close();
     service.close();
-    for (const ws of sockets) ws.terminate();
-    wss.close();
-    httpServer.closeAllConnections();
-    httpServer.close();
+    mock.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -494,56 +444,8 @@ test("INF-583 routes worker lifecycle via authenticated host Unix RPC control so
   mkdirSync(runDir, { recursive: true, mode: 0o700 });
   const key = randomBytes(32);
 
-  const remoteSprites = new Map<string, SpriteApiSprite>();
-  const sockets = new Set<WebSocket>();
-  let execCounter = 0;
-  let upgradeCount = 0;
-
-  const httpServer = createServer((req, res) => {
-    let body = "";
-    req.on("data", c => { body += c; });
-    req.on("end", () => {
-      const path = (req.url ?? "").split("?")[0]!;
-      res.setHeader("Content-Type", "application/json");
-      if (req.method === "POST" && path === "/v1/sprites/checkpoints") {
-        res.end(JSON.stringify({ id: "cp-rpc-1", createdAt: "2026-12-13T00:00:00.000Z" }));
-        return;
-      }
-      if (req.method === "POST" && path === "/v1/sprites") {
-        const parsed = JSON.parse(body) as { name: string };
-        const sprite: SpriteApiSprite = { id: `sp-${parsed.name}`, name: parsed.name, state: "running", previewUrl: `https://${parsed.name}-acme.sprites.app`, previewAuth: "org-private", orgSlug: "acme" };
-        remoteSprites.set(parsed.name, sprite);
-        res.end(JSON.stringify(sprite));
-        return;
-      }
-      const match = /^\/v1\/sprites\/([^/]+)(?:\/(preview|keep-awake|sleep|wake))?$/.exec(path);
-      const sprite = match ? remoteSprites.get(decodeURIComponent(match[1]!)) : undefined;
-      if (!match || !sprite) { res.statusCode = 404; res.end("{}"); return; }
-      const action = match[2];
-      if (action === "preview") { res.end(JSON.stringify({ previewUrl: sprite.previewUrl, auth: "org-private" })); return; }
-      if (action === "keep-awake") { sprite.state = req.method === "POST" ? "running" : "warm"; res.end(JSON.stringify({ leaseId: `lease-${sprite.name}`, spriteName: sprite.name, acquiredAt: "2026-12-13T00:00:00.000Z" })); return; }
-      if (action === "sleep") { sprite.state = "cold"; for (const ws of sockets) ws.close(1001, "sleeping"); res.end(JSON.stringify(sprite)); return; }
-      if (action === "wake") { sprite.state = "running"; res.end(JSON.stringify(sprite)); return; }
-      res.end(JSON.stringify(sprite));
-    });
-  });
-
-  const wss = new WebSocketServer({ noServer: true });
-  wss.on("headers", headers => { headers.push(`X-Sprites-Exec-Session-Id: exec-rpc-${execCounter}`); });
-  httpServer.on("upgrade", (req, socket, head) => {
-    upgradeCount += 1;
-    if (!new URL(req.url ?? "", "http://127.0.0.1").searchParams.get("id")) execCounter += 1;
-    wss.handleUpgrade(req, socket, head, ws => {
-      sockets.add(ws);
-      ws.on("close", () => sockets.delete(ws));
-      ws.send("Claude ready\r\n> ");
-      ws.on("message", d => ws.send(`OUT:${d.toString("utf8")}\r\n> `));
-    });
-  });
-
-  await new Promise<void>(resolve => httpServer.listen(0, "127.0.0.1", resolve));
-  const port = (httpServer.address() as { port: number }).port;
-  const config = makeConfig({ apiBaseUrl: `http://127.0.0.1:${port}/v1/sprites`, maxConcurrentSprites: 1, idleReleaseAfterMs: 1_000 });
+  const mock = await startMockSpritesServer({ checkpointId: "cp-rpc-1", execPrefix: "exec-rpc-" });
+  const config = makeConfig({ apiBaseUrl: mock.apiBaseUrl, maxConcurrentSprites: 1, idleReleaseAfterMs: 1_000 });
   const api = new HttpSpritesApiClient({ apiBaseUrl: config.apiBaseUrl, orgSlug: "acme" });
   const service = new SoloSpriteService({ stateDir, key, config, api, controlSocketDir: runDir });
 
@@ -572,37 +474,23 @@ test("INF-583 routes worker lifecycle via authenticated host Unix RPC control so
 
     const baseBootstrap = {
       session: { ...makeSession(sessWorker, dir, "claude"), executionIdentity: "production" as const, spriteName: workerRecord.spriteName },
-      executionIdentity: "production" as const,
-      profile: { command: "claude", args: [] },
-      stateDir,
-      runDir,
-      key: key.toString("base64"),
-      prompt: "hello",
-      codeMode: false,
+      executionIdentity: "production" as const, profile: { command: "claude", args: [] },
+      stateDir, runDir, key: key.toString("base64"), prompt: "hello", codeMode: false,
       attention: { hooks: { claude: false, codex: false }, idleAfterMs: 30, limitConfirmMs: 30_000 },
       soloSprites: { ...config, idleReleaseAfterMs: 60 },
     };
 
     const missingRecordStdin = new PassThrough();
     missingRecordStdin.end(JSON.stringify(baseBootstrap));
-    await assert.rejects(
-      () => runSoloSpriteWorkerFromStdin(missingRecordStdin, () => api, { registerSignalHandlers: false, onExit: () => {} }),
-      /spriteRecord/,
-    );
+    await assert.rejects(() => runSoloSpriteWorkerFromStdin(missingRecordStdin, () => api, { registerSignalHandlers: false, onExit: () => {} }), /spriteRecord/);
 
     const partialControlStdin = new PassThrough();
     partialControlStdin.end(JSON.stringify({ ...baseBootstrap, spriteRecord: workerRecord, controlSocketPath: endpoint.socketPath }));
-    await assert.rejects(
-      () => runSoloSpriteWorkerFromStdin(partialControlStdin, () => api, { registerSignalHandlers: false, onExit: () => {} }),
-      /controlToken/,
-    );
+    await assert.rejects(() => runSoloSpriteWorkerFromStdin(partialControlStdin, () => api, { registerSignalHandlers: false, onExit: () => {} }), /controlToken/);
 
     const validStdin = new PassThrough();
     validStdin.end(JSON.stringify({
-      ...baseBootstrap,
-      spriteRecord: workerRecord,
-      controlSocketPath: endpoint.socketPath,
-      controlToken: endpoint.token,
+      ...baseBootstrap, spriteRecord: workerRecord, controlSocketPath: endpoint.socketPath, controlToken: endpoint.token,
     } satisfies SoloSpriteWorkerBootstrap));
 
     runtime = await runSoloSpriteWorkerFromStdin(validStdin, () => api, { registerSignalHandlers: false, onExit: () => {} });
@@ -619,12 +507,12 @@ test("INF-583 routes worker lifecycle via authenticated host Unix RPC control so
     const record2 = await service.provisionSoloSprite({ sessionId: sess2, threadId: sess2, projectId: "proj-1", projectDir: dir, provider: "claude" });
     assert.equal(record2.state, "online");
 
-    const upgradesBeforeHeld = upgradeCount;
+    const upgradesBeforeHeld = mock.state.upgradeCount;
     await assert.rejects(
       () => workerCall(target, sessWorker, { op: "input", requestId: randomUUID(), text: "blocked", submit: true }),
       (err: unknown) => err instanceof Error && (err as { code?: string }).code === "unsupported",
     );
-    assert.equal(upgradeCount, upgradesBeforeHeld);
+    assert.equal(mock.state.upgradeCount, upgradesBeforeHeld);
     assert.equal(runtime.getState(false).execution?.state, "held");
     assert.equal(service.getRecord(sessWorker)?.state, "held");
 
@@ -635,10 +523,7 @@ test("INF-583 routes worker lifecycle via authenticated host Unix RPC control so
   } finally {
     await runtime?.stop(0).catch(() => {});
     service.close();
-    for (const ws of sockets) ws.terminate();
-    wss.close();
-    httpServer.closeAllConnections();
-    httpServer.close();
+    mock.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -716,88 +601,22 @@ test("INF-583 preserves execSessionId across transient 502/503 errors and clears
   mkdirSync(runDir, { recursive: true, mode: 0o700 });
   const key = randomBytes(32);
 
-  const seenUrls: string[] = [];
-  const upgradeQueue: number[] = [];
-  const sockets = new Set<WebSocket>();
-  const remoteSprites = new Map<string, SpriteApiSprite>();
-  let execCounter = 0;
-
-  const httpServer = createServer((req, res) => {
-    let body = "";
-    req.on("data", c => { body += c; });
-    req.on("end", () => {
-      const path = (req.url ?? "").split("?")[0]!;
-      res.setHeader("Content-Type", "application/json");
-      if (req.method === "POST" && path === "/v1/sprites/checkpoints") {
-        res.end(JSON.stringify({ id: "cp-exec-1", createdAt: "2026-12-13T00:00:00.000Z" }));
-        return;
-      }
-      if (req.method === "POST" && path === "/v1/sprites") {
-        const parsed = JSON.parse(body) as { name: string };
-        const sprite: SpriteApiSprite = { id: `sp-${parsed.name}`, name: parsed.name, state: "running", previewUrl: `https://${parsed.name}-acme.sprites.app`, previewAuth: "org-private", orgSlug: "acme" };
-        remoteSprites.set(parsed.name, sprite);
-        res.end(JSON.stringify(sprite));
-        return;
-      }
-      const match = /^\/v1\/sprites\/([^/]+)(?:\/(preview|keep-awake|sleep|wake))?$/.exec(path);
-      const sprite = match ? remoteSprites.get(decodeURIComponent(match[1]!)) : undefined;
-      if (!match || !sprite) { res.statusCode = 404; res.end("{}"); return; }
-      if (match[2] === "preview") { res.end(JSON.stringify({ previewUrl: sprite.previewUrl, auth: "org-private" })); return; }
-      if (match[2] === "keep-awake") { sprite.state = req.method === "POST" ? "running" : "warm"; res.end(JSON.stringify({ leaseId: `lease-${sprite.name}`, spriteName: sprite.name, acquiredAt: "2026-12-13T00:00:00.000Z" })); return; }
-      if (match[2] === "sleep") { sprite.state = "cold"; for (const ws of sockets) ws.close(1001, "sleeping"); res.end(JSON.stringify(sprite)); return; }
-      if (match[2] === "wake") { sprite.state = "running"; res.end(JSON.stringify(sprite)); return; }
-      res.end(JSON.stringify(sprite));
-    });
-  });
-
-  const wss = new WebSocketServer({ noServer: true });
-  wss.on("headers", headers => { headers.push(`X-Sprites-Exec-Session-Id: exec-persist-${execCounter}`); });
-  httpServer.on("upgrade", (req, socket, head) => {
-    const url = req.url ?? "";
-    seenUrls.push(url);
-    const forcedStatus = upgradeQueue.shift();
-    if (forcedStatus) {
-      socket.write(`HTTP/1.1 ${forcedStatus} Forced\r\nConnection: close\r\n\r\n`);
-      socket.destroy();
-      return;
-    }
-    if (!new URL(url, "http://127.0.0.1").searchParams.get("id")) execCounter += 1;
-    wss.handleUpgrade(req, socket, head, ws => {
-      sockets.add(ws);
-      ws.on("close", () => sockets.delete(ws));
-      ws.send("Claude ready\r\n> ");
-      ws.on("message", d => ws.send(`OUT:${d.toString("utf8")}\r\n> `));
-    });
-  });
-
-  await new Promise<void>(resolve => httpServer.listen(0, "127.0.0.1", resolve));
-  const port = (httpServer.address() as { port: number }).port;
-  const config = makeConfig({ apiBaseUrl: `http://127.0.0.1:${port}/v1/sprites`, idleReleaseAfterMs: 60_000 });
+  const mock = await startMockSpritesServer({ checkpointId: "cp-exec-1", execPrefix: "exec-persist-" });
+  const config = makeConfig({ apiBaseUrl: mock.apiBaseUrl, idleReleaseAfterMs: 60_000 });
   const api = new HttpSpritesApiClient({ apiBaseUrl: config.apiBaseUrl, orgSlug: "acme" });
   const service = new SoloSpriteService({ stateDir, key, config, api });
   const sessionId = randomUUID();
   const record = await service.provisionSoloSprite({ sessionId, threadId: sessionId, projectId: "proj-1", projectDir: dir, provider: "claude" });
 
   const runtime = new SoloSpriteSessionRuntime({
-    session: makeSession(sessionId, dir, "claude"),
-    profile: { command: "claude", args: [] },
-    stateDir,
-    key,
-    prompt: "hello",
-    spriteName: record.spriteName,
-    spriteRecord: record,
-    api,
-    soloSpritesConfig: config,
-    spriteService: service,
-    runDir,
-    serveSocket: true,
-    reconnectDelayMs: 15,
-    maxReconnectAttempts: 4,
-    nativeResumeArgs: ["--resume", "native-1"],
+    session: makeSession(sessionId, dir, "claude"), profile: { command: "claude", args: [] },
+    stateDir, key, prompt: "hello", spriteName: record.spriteName, spriteRecord: record, api,
+    soloSpritesConfig: config, spriteService: service, runDir, serveSocket: true,
+    reconnectDelayMs: 15, maxReconnectAttempts: 4, nativeResumeArgs: ["--resume", "native-1"],
   });
 
   try {
-    upgradeQueue.push(410, 503);
+    mock.upgradeQueue.push(410, 503);
     await assert.rejects(
       () => api.openExecSocket({ spriteName: record.spriteName, command: "claude", args: [], env: {}, tty: true, cols: 80, rows: 24, execSessionId: "exec-gone-check" }),
       (err: unknown) => err instanceof SpriteExecSessionGoneError && err.statusCode === 410,
@@ -806,48 +625,45 @@ test("INF-583 preserves execSessionId across transient 502/503 errors and clears
       () => api.openExecSocket({ spriteName: record.spriteName, command: "claude", args: [], env: {}, tty: true, cols: 80, rows: 24, execSessionId: "exec-transient-check" }),
       (err: unknown) => !(err instanceof SpriteExecSessionGoneError) && /503/.test((err as Error).message),
     );
-    seenUrls.length = 0;
+    mock.seenUrls.length = 0;
 
     await runtime.start();
-    assert.equal(execCounter, 1);
+    assert.equal(mock.state.execCounter, 1);
     await waitFor(() => service.getRecord(sessionId)?.execSessionId === "exec-persist-1");
 
-    upgradeQueue.push(503, 502);
-    [...sockets][0]!.close(1012, "transient blip");
-    await waitFor(() => seenUrls.length >= 4 && sockets.size === 1);
-    assert.equal(execCounter, 1);
-    for (let i = 1; i < seenUrls.length; i++) assert.match(seenUrls[i]!, /\?id=exec-persist-1&tty=true/);
+    mock.upgradeQueue.push(503, 502);
+    [...mock.sockets][0]!.close(1012, "transient blip");
+    await waitFor(() => mock.seenUrls.length >= 4 && mock.sockets.size === 1);
+    assert.equal(mock.state.execCounter, 1);
+    for (let i = 1; i < mock.seenUrls.length; i++) assert.match(mock.seenUrls[i]!, /\?id=exec-persist-1&tty=true/);
 
     await service.sleepSprite(sessionId);
-    await waitFor(() => sockets.size === 0);
-    upgradeQueue.push(503);
+    await waitFor(() => mock.sockets.size === 0);
+    mock.upgradeQueue.push(503);
     const target: SocketTarget = { runDir };
     await assert.rejects(
       () => workerCall(target, sessionId, { op: "input", requestId: randomUUID(), text: "retry me", submit: true }),
       /503/,
     );
     assert.equal(service.getRecord(sessionId)?.execSessionId, "exec-persist-1");
-    assert.equal(execCounter, 1);
+    assert.equal(mock.state.execCounter, 1);
 
     const retriedWake = await workerCall<{ state: string }>(target, sessionId, { op: "input", requestId: randomUUID(), text: "recovered", submit: true });
     assert.equal(retriedWake.state, "delivered");
-    assert.equal(execCounter, 1);
-    assert.match(seenUrls.at(-1)!, /\?id=exec-persist-1&tty=true/);
+    assert.equal(mock.state.execCounter, 1);
+    assert.match(mock.seenUrls.at(-1)!, /\?id=exec-persist-1&tty=true/);
 
-    upgradeQueue.push(404);
-    [...sockets][0]!.close(1012, "gone check");
-    await waitFor(() => execCounter === 2 && sockets.size === 1);
-    assert.match(seenUrls.at(-1)!, /--resume/);
+    mock.upgradeQueue.push(404);
+    [...mock.sockets][0]!.close(1012, "gone check");
+    await waitFor(() => mock.state.execCounter === 2 && mock.sockets.size === 1);
+    assert.match(mock.seenUrls.at(-1)!, /--resume/);
     await waitFor(() => service.getRecord(sessionId)?.execSessionId === "exec-persist-2");
 
     await runtime.stop(0);
   } finally {
     await runtime.stop(0).catch(() => {});
     service.close();
-    for (const ws of sockets) ws.terminate();
-    wss.close();
-    httpServer.closeAllConnections();
-    httpServer.close();
+    mock.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -860,16 +676,10 @@ test("INF-583 does not postpone idle Sprite sleep across periodic screenCheckTim
   let clockMs = Date.parse("2026-12-13T00:00:00.000Z");
 
   const fakeSocket: SpriteExecSocket = {
-    url: "ws://127.0.0.1/exec",
-    execSessionId: "exec-idle-1",
-    isOpen: () => true,
-    sendInput: () => {},
-    resize: () => {},
-    close: () => {},
+    url: "ws://127.0.0.1/exec", execSessionId: "exec-idle-1",
+    isOpen: () => true, sendInput: () => {}, resize: () => {}, close: () => {},
     onData: l => { dataListener = l; return () => { dataListener = undefined; }; },
-    onSessionId: () => () => {},
-    onExit: () => () => {},
-    onClose: () => () => {},
+    onSessionId: () => () => {}, onExit: () => () => {}, onClose: () => () => {},
   };
 
   const api = new MockSpritesApi();
@@ -878,16 +688,9 @@ test("INF-583 does not postpone idle Sprite sleep across periodic screenCheckTim
   const sessionId = randomUUID();
   const config = makeConfig({ idleReleaseAfterMs: 1_000 });
   const runtime = new SoloSpriteSessionRuntime({
-    session: makeSession(sessionId, dir, "claude"),
-    profile: { command: "claude", args: [] },
-    stateDir: join(dir, "s"),
-    key,
-    prompt: "hello",
-    spriteName: "solo-idle-test",
-    api,
-    soloSpritesConfig: config,
-    idleAfterMs: 25,
-    idleReleaseAfterMs: 130,
+    session: makeSession(sessionId, dir, "claude"), profile: { command: "claude", args: [] },
+    stateDir: join(dir, "s"), key, prompt: "hello", spriteName: "solo-idle-test", api,
+    soloSpritesConfig: config, idleAfterMs: 25, idleReleaseAfterMs: 130,
     onIdleSleep: () => {
       sleepCalls += 1;
       const nowIso = new Date(clockMs).toISOString();
@@ -908,6 +711,243 @@ test("INF-583 does not postpone idle Sprite sleep across periodic screenCheckTim
     assert.equal(runtime.getState(false).execution?.state, "warm");
   } finally {
     await runtime.stop(0);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("SoloSpriteService splits UTC month-boundary billing, requires 1-min headroom, holds active sprites at cap, and settles waking recovery", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "inf-sp-billing-"));
+  const key = randomBytes(32);
+  let clockMs = Date.parse("2026-12-31T23:59:00.000Z");
+  const api = new MockSpritesApi();
+  const svc = new SoloSpriteService({
+    stateDir: join(dir, "s1"), key, api, now: () => clockMs,
+    config: makeConfig({ monthlyBudgetCapUsd: 300, activeHourlyRateUsd: 10 }),
+  });
+  try {
+    await svc.provisionSoloSprite({ sessionId: "m-1", threadId: "m-1", projectId: "p-1", projectDir: dir, provider: "claude" });
+    clockMs = Date.parse("2027-01-01T06:00:00.000Z");
+    const janStatus = await svc.getBudgetStatus();
+    assert.equal(janStatus.monthKey, "2027-01");
+    assert.ok(Math.abs(janStatus.currentMonthSpendUsd - 60) < 0.01, `expected ~$60 in Jan, got ${janStatus.currentMonthSpendUsd}`);
+    await svc.sleepSprite("m-1");
+    assert.ok(Math.abs((await svc.getBudgetStatus()).currentMonthSpendUsd - 60) < 0.01);
+  } finally {
+    svc.close();
+  }
+
+  let capClock = Date.parse("2027-02-01T00:00:00.000Z");
+  const capApi = new MockSpritesApi();
+  const capSvc = new SoloSpriteService({
+    stateDir: join(dir, "s2"), key, api: capApi, now: () => capClock,
+    config: makeConfig({ monthlyBudgetCapUsd: 300, activeHourlyRateUsd: 30 }),
+  });
+  try {
+    const r1 = await capSvc.provisionSoloSprite({ sessionId: "c-1", threadId: "c-1", projectId: "p-1", projectDir: dir, provider: "claude" });
+    capClock += (10 * 60 - 0.5) * 60_000;
+    const nearCapHeld = await capSvc.provisionSoloSprite({ sessionId: "c-2", threadId: "c-2", projectId: "p-1", projectDir: dir, provider: "claude" });
+    assert.equal(nearCapHeld.state, "held");
+    assert.equal((await capSvc.getBudgetStatus()).admissionAllowed, false);
+
+    capClock += 60_000;
+    const overStatus = await capSvc.reconcileSpend();
+    assert.ok(overStatus.currentMonthSpendUsd >= 300);
+    assert.equal(capSvc.getRecord("c-1")?.state, "held");
+    assert.equal(capApi.sprites.get(r1.spriteName)?.state, "cold");
+    assert.equal(overStatus.activeSprites, 0);
+  } finally {
+    capSvc.close();
+  }
+
+  const wakeStateDir = join(dir, "s3");
+  const wakeApi = new MockSpritesApi();
+  const wakeStartIso = "2027-03-01T00:00:00.000Z";
+  const wakeNowMs = Date.parse("2027-03-01T02:00:00.000Z");
+  const wakeSpriteName = "solo-waking-recover";
+  wakeApi.sprites.set(wakeSpriteName, { id: "id-w", name: wakeSpriteName, state: "running", previewUrl: `https://${wakeSpriteName}-acme.sprites.app`, previewAuth: "org-private", orgSlug: "acme" });
+  mkdirSync(join(wakeStateDir, "solo-sprites"), { recursive: true });
+  writeSealed(join(wakeStateDir, "solo-sprites", "ledger.sealed"), key, "solo-sprites:ledger", {
+    version: 1, monthKey: "2027-03", monthlySpendUsd: 0, heldRequests: 0, checkpoints: {},
+    sprites: {
+      [wakeSpriteName]: {
+        id: "w-1", spriteName: wakeSpriteName, sessionId: "w-1", threadId: "w-1", projectId: "p-1", provider: "claude",
+        state: "waking", previewPort: 8080, keepAwakeActive: true, idleCostPerHourUsd: 0, estimatedActiveSpendUsd: 0,
+        createdAt: wakeStartIso, updatedAt: wakeStartIso, lastActiveAt: wakeStartIso,
+      },
+    },
+    sessionToSprite: { "w-1": wakeSpriteName },
+    pendingForks: {},
+  });
+  const wakeSvc = new SoloSpriteService({
+    stateDir: wakeStateDir, key, api: wakeApi, now: () => wakeNowMs,
+    config: makeConfig({ monthlyBudgetCapUsd: 300, activeHourlyRateUsd: 10 }),
+  });
+  try {
+    const recovered = await wakeSvc.reconcileOrphans();
+    assert.deepEqual(recovered.slept, [wakeSpriteName]);
+    assert.equal(wakeSvc.getRecord("w-1")?.state, "cold");
+    const status = await wakeSvc.getBudgetStatus();
+    assert.ok(Math.abs(status.currentMonthSpendUsd - 20) < 0.01, `expected ~$20 settled from waking state, got ${status.currentMonthSpendUsd}`);
+  } finally {
+    wakeSvc.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("SoloSpriteSessionRuntime attaches TTY data listener before execId RPC so early >64-frame bursts are never dropped", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "inf-sp-burst-"));
+  const stateDir = join(dir, "s");
+  const key = randomBytes(32);
+  let dataListener: ((chunk: string | Buffer) => void) | undefined;
+  let burstDelivered = 0;
+
+  const fakeSocket: SpriteExecSocket = {
+    url: "ws://127.0.0.1/exec", execSessionId: "exec-burst-1",
+    isOpen: () => true, sendInput: () => {}, resize: () => {}, close: () => {},
+    onData: l => { dataListener = l; return () => { dataListener = undefined; }; },
+    onSessionId: () => () => {}, onExit: () => () => {}, onClose: () => () => {},
+  };
+  const api = new MockSpritesApi();
+  api.openExecSocket = async () => fakeSocket;
+  const sessionId = randomUUID();
+  const runtime = new SoloSpriteSessionRuntime({
+    session: makeSession(sessionId, dir, "claude"),
+    profile: { command: "claude", args: [] },
+    stateDir, key, prompt: "hello", spriteName: "solo-burst-test", api,
+    soloSpritesConfig: makeConfig({ idleReleaseAfterMs: 60_000 }),
+    onExecSessionId: async () => {
+      for (let i = 0; i < 80; i++) {
+        if (dataListener) { dataListener(`FRAME-${String(i).padStart(2, "0")}\r\n`); burstDelivered += 1; }
+      }
+      await new Promise(r => setTimeout(r, 30));
+    },
+  });
+  try {
+    await runtime.start();
+    await runtime.flushOutput();
+    assert.equal(burstDelivered, 80);
+    const events = readEvents(join(stateDir, "sessions", sessionId, "events"), key, sessionId, 0, 500);
+    const combined = events.events.filter(ev => ev.type === "output").map(ev => String(ev.data.text)).join("");
+    for (let i = 0; i < 80; i++) assert.ok(combined.includes(`FRAME-${String(i).padStart(2, "0")}`), `missing frame ${i}`);
+  } finally {
+    await runtime.stop(0);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("SoloSpriteService reuses deterministic control socket and sealed token across restart and enforces strict preview URL origin", async () => {
+  assert.equal(isAllowedSpritePreviewUrl("https://box-acme.sprites.app"), true);
+  assert.equal(isAllowedSpritePreviewUrl("https://app.fly.dev/preview"), true);
+  assert.equal(isAllowedSpritePreviewUrl("https://unit.sprites.dev/ui"), true);
+  assert.equal(isAllowedSpritePreviewUrl("http://127.0.0.1:8080/preview"), true);
+  assert.equal(isAllowedSpritePreviewUrl("https://localhost:3000/"), true);
+  assert.equal(isAllowedSpritePreviewUrl("http://[::1]:8080/"), true);
+  assert.equal(isAllowedSpritePreviewUrl("http://192.0.2.15:8080/"), true);
+  assert.equal(isAllowedSpritePreviewUrl("https://custom-host.internal/p", "https://custom-host.internal/v1/sprites"), true);
+  assert.equal(isAllowedSpritePreviewUrl("https://example.org/preview"), false);
+  assert.equal(isAllowedSpritePreviewUrl("http://box-acme.sprites.app"), false);
+  assert.equal(isAllowedSpritePreviewUrl("https://user:pass@box-acme.sprites.app"), false);
+  assert.equal(isAllowedSpritePreviewUrl("https://evil-sprites.app/preview"), false);
+  assert.throws(() => buildOrgPrivatePreviewUrl("s-1", "acme", "https://example.org/preview"), /Untrusted Sprite preview URL/);
+
+  const badPreviewMock = await startMockSpritesServer({
+    checkpointId: "cp-bad-1", execPrefix: "exec-bad-", previewUrlFor: () => "https://example.org/preview",
+  });
+  try {
+    const badClient = new HttpSpritesApiClient({ apiBaseUrl: badPreviewMock.apiBaseUrl, orgSlug: "acme" });
+    await badClient.createSprite({ name: "bad-prev", preview: { port: 8080, auth: "org-private" } });
+    await assert.rejects(() => badClient.configurePreview("bad-prev", { port: 8080, auth: "org-private" }), /Untrusted Sprite preview URL/);
+  } finally {
+    badPreviewMock.close();
+  }
+
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "inf-sp-restart-")));
+  const stateDir = join(dir, "s");
+  const runDir = join(dir, "r");
+  mkdirSync(runDir, { recursive: true, mode: 0o700 });
+  const key = randomBytes(32);
+  const api = new MockSpritesApi();
+  const svc1 = new SoloSpriteService({ stateDir, key, config: makeConfig(), api, controlSocketDir: runDir });
+  let svc2: SoloSpriteService | undefined;
+  try {
+    const ep1 = await svc1.startControlServer(runDir);
+    assert.equal(existsSync(join(stateDir, "solo-sprites", "control-token.sealed")), true);
+    const sid = randomUUID();
+    await svc1.provisionSoloSprite({ sessionId: sid, threadId: sid, projectId: "p-1", projectDir: dir, provider: "claude" });
+    const proxy = new RemoteSoloSpriteServiceProxy({ socketPath: ep1.socketPath, token: ep1.token });
+    assert.equal((await proxy.getRecord(sid))?.state, "online");
+    svc1.close();
+
+    svc2 = new SoloSpriteService({ stateDir, key, config: makeConfig(), api, controlSocketDir: runDir });
+    const ep2 = await svc2.startControlServer(runDir);
+    assert.equal(ep2.socketPath, ep1.socketPath);
+    assert.equal(ep2.token, ep1.token);
+    assert.equal((await proxy.getRecord(sid))?.state, "online");
+    assert.equal((await proxy.releaseKeepAwake(sid)).state, "warm");
+  } finally {
+    svc1.close();
+    svc2?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Wave P1 observeListings reaps active Sprite reservations on exited and recording-error rows with in-flight dedupe", async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "inf-sp-reap-")));
+  const stateDir = join(dir, "s");
+  const runDir = join(dir, "r");
+  const projectDir = join(dir, "repo");
+  mkdirSync(runDir, { recursive: true, mode: 0o700 });
+  mkdirSync(projectDir, { recursive: true });
+  const key = randomBytes(32);
+  const api = new MockSpritesApi();
+  let releaseCalls = 0;
+  const origRelease = api.releaseKeepAwake.bind(api);
+  api.releaseKeepAwake = async (name: string) => {
+    releaseCalls += 1;
+    await new Promise(r => setTimeout(r, 25));
+    await origRelease(name);
+  };
+  let listingsListener: ((rows: { id: string; status: string; seq: number; cwd: string; projectId: string; title: string; provider: "claude"; createdAt: string; contextVersion: number; context: string; initialPrompt: string }[]) => void) | undefined;
+  const fakeManager = {
+    useSoloSprites: () => {},
+    observeListings: (cb: typeof listingsListener) => { listingsListener = cb; return () => { listingsListener = undefined; }; },
+    meta: () => { throw new Error("not needed"); },
+  };
+  const waveP1 = createWaveP1Runtime({
+    config: {
+      stateDir, runDir, environment: "cloud", projects: [{ id: "p-1", name: "P1", path: projectDir }],
+      machine: { id: "m-1", label: "M1" }, soloSprites: makeConfig(),
+    } as unknown as Config,
+    key,
+    manager: fakeManager as never,
+    waveP0: { providerAccounts: undefined, quotaPools: undefined, notifyQuotasUpdated: () => {} } as never,
+    startInProject: async (_p, fn) => fn(),
+    halt: () => ({ check: () => ({ halted: false }) }) as never,
+    fuse: () => ({ check: () => ({ tripped: false }) }) as never,
+    pushStore: () => ({ list: () => [] }) as never,
+    spritesApi: api,
+  });
+  try {
+    const soloSprites = waveP1.soloSprites!;
+    const sExited = randomUUID();
+    const sRecErr = randomUUID();
+    await soloSprites.provisionSoloSprite({ sessionId: sExited, threadId: sExited, projectId: "p-1", projectDir, provider: "claude" });
+    await soloSprites.provisionSoloSprite({ sessionId: sRecErr, threadId: sRecErr, projectId: "p-1", projectDir, provider: "claude" });
+    assert.equal(soloSprites.hasActiveReservationInMemory(sExited), true);
+    assert.equal(soloSprites.hasActiveReservationInMemory(sRecErr), true);
+
+    const row = (id: string, status: string) => ({
+      id, status, seq: 1, cwd: projectDir, projectId: "p-1", title: "T", provider: "claude" as const,
+      createdAt: "2026-12-13T00:00:00.000Z", contextVersion: 0, context: "", initialPrompt: "",
+    });
+    listingsListener?.([row(sExited, "exited"), row(sRecErr, "recording-error")]);
+    listingsListener?.([row(sExited, "exited"), row(sRecErr, "recording-error")]);
+    await waitFor(() => !soloSprites.hasActiveReservationInMemory(sExited) && !soloSprites.hasActiveReservationInMemory(sRecErr));
+    assert.equal(soloSprites.getRecord(sExited)?.state, "warm");
+    assert.equal(soloSprites.getRecord(sRecErr)?.state, "warm");
+    assert.equal(releaseCalls, 2);
+  } finally {
+    waveP1.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -203,7 +203,7 @@ export { evaluateFocusSteering as focusedTaskIsSteerable } from "./tui-observe.j
 export function helpCell(): TuiTranscriptCell {
   const shortcuts = [
     "Keys: Enter send/answer/steer · \\+Enter or Alt+Enter newline · Tab cycle mode or complete · Esc back/new task",
-    "Drawers: / slash commands · @ focus task · Ctrl+T tasks · Alt+I inbox · Ctrl+P project · PgUp/PgDn scroll · Ctrl+D quit",
+    "Drawers: / commands · @ focus · Ctrl+T tasks · Alt+I inbox · Alt+S swarm · Alt+J approval · Ctrl+P project · Ctrl+D quit",
   ];
   const commandLines = TUI_COMMANDS.map(spec => `${spec.usage} — ${spec.summary}`);
   return tuiCell("system-notice", "Interactive CLI reference", [...shortcuts, ...commandLines]);
@@ -462,6 +462,7 @@ export function emitNonTtyTuiOutput(
   json: boolean,
   commandFailed: boolean,
   writeOut: (chunk: string) => void,
+  extraJson?: Record<string, unknown>,
 ): void {
   if (initialInput && commandFailed) {
     process.exitCode = 1;
@@ -478,8 +479,9 @@ export function emitNonTtyTuiOutput(
               pendingMutation: state.pendingMutation,
               transcript: state.transcript,
               snapshot: state.snapshot,
+              ...(extraJson ?? {}),
             }
-          : state.snapshot,
+          : { ...state.snapshot, ...(extraJson ?? {}) },
         null,
         2,
       ),

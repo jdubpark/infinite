@@ -316,12 +316,30 @@ export function flushOfflineOutbox(options: FlushOfflineOutboxOptions): Promise<
         ? `/threads/${encodeURIComponent(latest.threadId)}/followups`
         : `/sessions/${encodeURIComponent(latest.sessionId)}/followups`;
       try {
-        await options.send(path, {
+        const response = await options.send(path, {
           requestId: latest.requestId,
           revision: flushedRevision,
           text: latest.text,
           mode: latest.mode,
         });
+        const matched = response && typeof response === "object" && Array.isArray((response as { items?: unknown }).items)
+          ? ((response as { items: { requestId?: string; status?: string; revision?: number; text?: string; mode?: string }[] }).items)
+              .find(entry => entry.requestId === latest.requestId)
+          : undefined;
+        const textOrModeMismatch = matched !== undefined
+          && (matched.text !== latest.text
+            || (matched.mode !== undefined && matched.mode !== latest.mode));
+        const conflicted = matched !== undefined
+          && (textOrModeMismatch
+            || (matched.status !== "queued" && typeof matched.revision === "number" && flushedRevision > matched.revision));
+        if (matched && conflicted) {
+          const conflictMessage = matched.status === "queued"
+            ? `Follow-up already modified on another device at revision ${matched.revision ?? "unknown"}`
+            : `Follow-up already ${matched.status ?? "handled"} at revision ${matched.revision ?? "unknown"} before offline edit`;
+          await setOfflineFollowUpErrorIfUnchanged(latest.id, flushedRevision, conflictMessage).catch(() => {});
+          failed.push({ item: latest, error: conflictMessage });
+          continue;
+        }
         const removed = await removeOfflineFollowUpIfUnchanged(latest.id, flushedRevision);
         if (removed) sent.push(latest);
       } catch (error) {

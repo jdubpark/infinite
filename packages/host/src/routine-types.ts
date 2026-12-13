@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { createGoalSchema, type CreateGoal } from "./goal-types.js";
 import { signalKinds, type PendingWake, type SignalKind } from "./signals/types.js";
+import { routineGateScriptSchema, type RoutineGateScriptConfig, type RoutineGateSkipReceipt } from "./wave-p2-types.js";
 
 const explicitAllowedPaths = createGoalSchema.shape.allowedPaths.unwrap();
 const explicitBudget = z.number().int();
@@ -25,6 +26,7 @@ export const createRoutineSchema = z.object({
   startsAt: z.string().datetime({ offset: true }),
   expiresAt: z.string().datetime({ offset: true }),
   wakeOn: wakeOnSchema.optional(),
+  gateScript: routineGateScriptSchema.optional(),
 }).strict();
 export type CreateRoutine = Omit<z.infer<typeof createRoutineSchema>, "goal"> & { goal: Omit<CreateGoal, "requestId"> };
 
@@ -58,4 +60,6 @@ export interface Routine {
   signalCursor?: number;
   pendingWake?: PendingWake;
   wakeDeferred?: boolean;
+  gateScript?: RoutineGateScriptConfig;
+  gateSkips?: RoutineGateSkipReceipt[];
 }

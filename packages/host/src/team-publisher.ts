@@ -10,6 +10,7 @@ import type { Stored, TeamServiceOptions } from "./teams.js";
 export type PublisherHost = Pick<TeamKernel, "records" | "config" | "save" | "event" | "enqueue"> & {
   readonly options: TeamServiceOptions | undefined;
   retentionNow(): string;
+  assertPrePush?(projectId: string, branch: string): void;
   onBackgroundTask?: () => void;
 };
 
@@ -68,9 +69,11 @@ export class TeamPublisher {
       let branch = checkpoint ?? runBranch, diverged = false;
       const grantEnv = (ref: string) => hostGithubGrantEnvironment(this.host.config, { sid: `publish:${id}`, project: run.projectId, repo: target.repository, ops: ["push"], refs: [ref] });
       try {
+        this.host.assertPrePush?.(run.projectId, branch);
         outcome = await publishTeamHead(run.workspace, target.remoteUrl, commit, branch, this.host.config.teams?.commandPrefix, controller.signal, grantEnv);
         if (!checkpoint && !outcome.published && outcome.category === "rejected") {
           branch = `${runBranch}-${commit.slice(0, 8)}`;
+          this.host.assertPrePush?.(run.projectId, branch);
           outcome = await publishTeamHead(run.workspace, target.remoteUrl, commit, branch, this.host.config.teams?.commandPrefix, controller.signal, grantEnv);
           diverged = outcome.published;
         }

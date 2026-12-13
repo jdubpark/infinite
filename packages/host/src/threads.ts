@@ -3,7 +3,7 @@ import { existsSync, realpathSync, readdirSync, readFileSync, unlinkSync } from 
 import { isAbsolute, join, relative } from "node:path";
 import { detectLimit } from "@infinite/attention";
 import { handoffDelivery, markHandoffDelivered, prepareContextHandoff, type HandoffDelivery } from "./context-handoffs.js";
-import { cleanHandoffText } from "./handoff-budget.js";
+import { budgetHandoff, cleanHandoffText } from "./handoff-budget.js";
 import { deterministicUuid } from "./intake-types.js";
 import type { McpThreadHistoryInput } from "./mcp-types.js";
 import { ProviderAccountError, ProviderAccountRegistry, type ResolvedProviderLaunch } from "./provider-accounts.js";
@@ -14,7 +14,7 @@ import {
 import { QuotaPoolStore } from "./quota-pools.js";
 import { ContentError } from "./session-content.js";
 import { isEvalSession, type Config, type Project, type Receipt, type Session, type WorkerState } from "./types.js";
-import { unseal, writeSealed } from "./vault.js";
+import { SealedDirectorySyncError, unseal, writeSealed } from "./vault.js";
 import {
   threadSwitchRequestSchema, type AccountRotationReceipt, type ContextHandoffObjectiveHeader, type Thread,
   type ThreadHistoryPage, type ThreadSelection, type ThreadSwitchRequest, type ThreadSwitchResponse,
@@ -22,7 +22,8 @@ import {
 } from "./wave-p1-types.js";
 
 const MAX_ACCOUNTS_PER_TURN = 4;
-const MAX_INPUT_CHARS = 32_000;
+const MAX_INLINE_HANDOFF_CHARS = 32_000;
+const MAX_INPUT_CHARS = 524_288;
 const CONTINUE_WORK = "Continue the interrupted work from the current workspace and conversation state.";
 const now = () => new Date().toISOString();
 const validId = /^[A-Za-z0-9_-]{1,200}$/;
@@ -86,23 +87,53 @@ interface StoredThread {
   pending?: PendingSwitch;
   completed: Record<string, string>;
   redispatch?: { sessionId: string; requestId: string };
+  discardedTurnKeys?: string[];
+  discardedNativeSessionIds?: string[];
+  discardedPhysicalSessions?: string[];
+  consumedHandoffEchoes?: Record<string, string[]>;
+}
+
+function turnDedupeKeys(sessionId: string, input: { id?: string; seq?: number; requestId?: string; role: string }): string[] {
+  const keys: string[] = [];
+  if (input.id !== undefined) keys.push(`${sessionId}|id|${input.id}`);
+  if (input.seq !== undefined) keys.push(`${sessionId}|seq|${input.seq}|${input.role}`);
+  if (input.requestId !== undefined) keys.push(`${sessionId}|req|${input.requestId}|${input.role}`);
+  return keys;
 }
 
 function appendTurn(record: StoredThread, input: RecordThreadTurn): ThreadTurn | undefined {
   const { thread } = record;
   const sessionId = thread.activeSessionId;
-  if (input.role === "user" && input.id === "initial") {
-    const packet = thread.handoffs.find(item => item.toSessionId === sessionId);
-    if (packet && packet.renderedText === input.text) return;
-    if (packet && input.text.startsWith(packet.renderedText + "\n\n")) {
-      input = { ...input, text: input.text.slice(packet.renderedText.length + 2) };
-    }
+  if (record.discardedTurnKeys?.length) {
+    const discarded = new Set(record.discardedTurnKeys);
+    if (turnDedupeKeys(sessionId, input).some(key => discarded.has(key))) return;
   }
   if (input.role === "user" && input.requestId && (
     (record.redispatch?.sessionId === sessionId && record.redispatch.requestId === input.requestId) ||
     (record.pending?.automatic && input.requestId === inputId(record.pending)) ||
     thread.handoffs.some(item => item.id === input.requestId && item.toSessionId === sessionId)
   )) return;
+  if (input.role === "user") {
+    const inputKeys = turnDedupeKeys(sessionId, input);
+    for (const packet of thread.handoffs) {
+      if (packet.toSessionId !== sessionId) continue;
+      const exact = input.text === packet.renderedText;
+      const prefixed = !exact && input.text.startsWith(`${packet.renderedText}\n\n`);
+      if (!exact && !prefixed) continue;
+      const consumedKeys = record.consumedHandoffEchoes?.[packet.id];
+      const isSameEventReplay = consumedKeys !== undefined && inputKeys.some(key => consumedKeys.includes(key));
+      if (consumedKeys !== undefined && !isSameEventReplay) continue;
+      if (consumedKeys === undefined) {
+        record.consumedHandoffEchoes ??= {};
+        record.consumedHandoffEchoes[packet.id] = inputKeys;
+      }
+      if (exact) return;
+      const remainder = input.text.slice(packet.renderedText.length + 2);
+      if (!remainder) return;
+      input = { ...input, text: remainder };
+      break;
+    }
+  }
   const existing = thread.turns.find(turn => turn.sessionId === sessionId && (
     (input.id !== undefined && turn.id === input.id) ||
     (input.seq !== undefined && turn.seq === input.seq && turn.role === input.role) ||
@@ -113,6 +144,16 @@ function appendTurn(record: StoredThread, input: RecordThreadTurn): ThreadTurn |
     return existing;
   }
   const { provider, accountId, providerInstanceId, continuationId, model, effort } = thread.currentSelection;
+  if (
+    input.id !== undefined && input.id !== "initial" && !input.id.startsWith("input:")
+    && !input.id.startsWith("msg:") && !input.id.startsWith("followup:")
+  ) {
+    const priorNative = thread.turns.find(turn =>
+      turn.sessionId !== sessionId && turn.id === input.id && turn.role === input.role && turn.text === input.text
+      && turn.provider === provider && turn.continuationId === continuationId,
+    );
+    if (priorNative) return priorNative;
+  }
   const turn: ThreadTurn = {
     id: input.id ?? randomUUID(), turnIndex: (thread.turns.at(-1)?.turnIndex ?? 0) + 1,
     sessionId, provider, accountId, providerInstanceId, continuationId, model, effort,
@@ -183,6 +224,7 @@ function rotationReceipt(result: ThreadSwitchResponse): AccountRotationReceipt {
 export class ThreadService {
   private readonly directory: string;
   private readonly sessions = new Map<string, string>();
+  private readonly pendingThreadIds = new Set<string>();
   private indexed = false;
   private readonly accounts: ProviderAccountRegistry;
   private readonly pools: QuotaPoolStore;
@@ -233,7 +275,12 @@ export class ThreadService {
     for (const sessionId of thread.sessionIds) {
       if (!this.sessions.has(sessionId) || thread.activeSessionId === sessionId) this.sessions.set(sessionId, thread.id);
     }
-    if (record.pending) this.sessions.set(record.pending.launch.requestId, thread.id);
+    if (record.pending) {
+      this.sessions.set(record.pending.launch.requestId, thread.id);
+      this.pendingThreadIds.add(thread.id);
+    } else {
+      this.pendingThreadIds.delete(thread.id);
+    }
   }
 
   private ids() {
@@ -252,6 +299,12 @@ export class ThreadService {
   hasIndexedThread(sessionId: string): boolean {
     if (!this.sessions.has(sessionId)) this.ensureIndexed();
     return this.sessions.has(sessionId);
+  }
+
+  pendingThreadForSessionInMemory(sessionId: string): string | undefined {
+    if (this.pendingThreadIds.size === 0) return undefined;
+    const threadId = this.sessions.get(sessionId) ?? sessionId;
+    return this.pendingThreadIds.has(threadId) ? threadId : undefined;
   }
 
   threadIdForSession(sessionId: string): string {
@@ -297,6 +350,12 @@ export class ThreadService {
       }
       return true;
     });
+    if (record.consumedHandoffEchoes) {
+      const surviving = new Set(thread.handoffs.map(packet => packet.id));
+      for (const packetId of Object.keys(record.consumedHandoffEchoes)) {
+        if (!surviving.has(packetId)) delete record.consumedHandoffEchoes[packetId];
+      }
+    }
     for (const [key, binding] of Object.entries(thread.nativeBindings)) {
       if (binding.sessionId === sessionId) delete thread.nativeBindings[key];
     }
@@ -376,7 +435,12 @@ export class ThreadService {
       thread.archivedAt ??= session.archivedAt;
       const binding = thread.currentSelection.continuationId &&
         thread.nativeBindings[nativeBindingKey(session.provider, thread.currentSelection.continuationId)];
-      const discovered = session.nativeSession && recordNativeBinding(thread, session.nativeSession, now());
+      const allowNative = Boolean(
+        session.nativeSession
+        && !record.discardedPhysicalSessions?.includes(session.id)
+        && !record.discardedNativeSessionIds?.includes(session.nativeSession.id),
+      );
+      const discovered = allowNative ? recordNativeBinding(thread, session.nativeSession!, now()) : undefined;
       if (changed || (discovered && discovered !== binding)) this.save(record);
       return thread;
     }
@@ -406,6 +470,18 @@ export class ThreadService {
 
   setObjectiveHeader(threadId: string, header: ContextHandoffObjectiveHeader) {
     const record = this.require(threadId);
+    try {
+      budgetHandoff({
+        threadId,
+        objectiveHeader: header,
+        turns: [],
+        mode: "full-budgeted",
+        toProvider: record.thread.currentSelection.provider,
+        maxCharacters: 32_000,
+      });
+    } catch (error) {
+      throw new ContentError(error instanceof Error ? error.message : "Objective header exceeds the handoff budget.", 400);
+    }
     record.thread.objectiveHeader = structuredClone(header);
     this.save(record);
   }
@@ -416,6 +492,145 @@ export class ThreadService {
     this.save(record);
   }
 
+  private applyRollbackToRecord(record: StoredThread, toTurnIndex: number, summary?: string) {
+    if (!Number.isSafeInteger(toTurnIndex) || toTurnIndex < 0) {
+      throw new ContentError("Invalid rewind turn index.", 400);
+    }
+    if (record.pending) {
+      throw new ContentError("Cannot rewind while a provider switch is in progress.", 409);
+    }
+    const { thread } = record;
+    const discardedTurns = thread.turns.filter(turn => turn.turnIndex >= toTurnIndex);
+    const removed = new Set(discardedTurns.map(turn => turn.turnIndex));
+    if (discardedTurns.length > 0) {
+      const nextKeys = new Set(record.discardedTurnKeys ?? []);
+      for (const turn of discardedTurns) {
+        for (const key of turnDedupeKeys(turn.sessionId, turn)) nextKeys.add(key);
+      }
+      record.discardedTurnKeys = [...nextKeys];
+    }
+    thread.turns = thread.turns.filter(turn => turn.turnIndex < toTurnIndex);
+    if (thread.pendingInterruptedPrompt && thread.pendingInterruptedPrompt.turnIndex >= toTurnIndex) {
+      delete thread.pendingInterruptedPrompt;
+    }
+    thread.handoffs = thread.handoffs.filter(packet =>
+      !packet.includedTurnIndices.some(index => removed.has(index))
+      && (!packet.omittedTurnRange || packet.omittedTurnRange.toTurnIndex < toTurnIndex),
+    );
+    if (record.consumedHandoffEchoes) {
+      const surviving = new Set(thread.handoffs.map(packet => packet.id));
+      for (const packetId of Object.keys(record.consumedHandoffEchoes)) {
+        if (!surviving.has(packetId)) delete record.consumedHandoffEchoes[packetId];
+      }
+    }
+    const blockedNative = new Set(record.discardedNativeSessionIds ?? []);
+    const blockedSessions = new Set(record.discardedPhysicalSessions ?? []);
+    blockedSessions.add(thread.activeSessionId);
+    for (const turn of discardedTurns) blockedSessions.add(turn.sessionId);
+    for (const [bindingKey, binding] of Object.entries(thread.nativeBindings)) {
+      if (binding.lastTurnIndex >= toTurnIndex || blockedSessions.has(binding.sessionId)) {
+        blockedNative.add(binding.nativeSessionId);
+        delete thread.nativeBindings[bindingKey];
+      }
+    }
+    record.discardedNativeSessionIds = [...blockedNative];
+    record.discardedPhysicalSessions = [...blockedSessions];
+    thread.receipts.push({
+      id: randomUUID(),
+      kind: "thread-rewound",
+      at: now(),
+      summary: summary ?? `[host receipt] Rewound thread conversation before turn ${toTurnIndex}.`,
+      to: { ...thread.currentSelection, sessionId: thread.activeSessionId },
+    });
+  }
+
+  rollbackToTurn(threadId: string, toTurnIndex: number, summary?: string): Thread {
+    const record = this.require(threadId);
+    this.applyRollbackToRecord(record, toTurnIndex, summary);
+    this.save(record);
+    return structuredClone(record.thread);
+  }
+
+  async rollbackForRewind(threadId: string, toTurnIndex: number, summary: string, options?: { relaunch: boolean; requestId: string; hooks: ThreadExecutionHooks }): Promise<{ thread: Thread; undo: () => Promise<boolean> }> {
+    return this.exclusive(threadId, async () => {
+      const saveCommitted = (rec: StoredThread) => {
+        try { this.save(rec); } catch (err) { if (!(err instanceof SealedDirectorySyncError)) throw err; }
+      };
+      const prior = structuredClone(this.require(threadId));
+      const working = structuredClone(prior);
+      this.applyRollbackToRecord(working, toTurnIndex, summary);
+      const mergeLatestPolicy = (target: StoredThread) => {
+        const latest = this.load(threadId);
+        if (latest) {
+          target.thread.autoRotateEnabled = latest.thread.autoRotateEnabled;
+          target.thread.objectiveHeader = structuredClone(latest.thread.objectiveHeader);
+        }
+      };
+      if (!options?.relaunch) {
+        saveCommitted(working);
+        return { thread: structuredClone(working.thread), undo: async () => { const restore = structuredClone(prior); mergeLatestPolicy(restore); saveCommitted(restore); return true; } };
+      }
+      const project = await this.project(prior.thread, options.hooks);
+      const previousSessionId = prior.thread.activeSessionId;
+      let stoppedOld = false, launchedSessionId: string | undefined;
+      const stopReplacement = async (): Promise<boolean> => {
+        if (!launchedSessionId) return true;
+        try {
+          const stoppedRep = await options.hooks.stopSession(launchedSessionId, deterministicUuid("rewind-undo-stop", JSON.stringify([threadId, options.requestId])));
+          return stoppedRep === undefined || stoppedRep.status === "exited";
+        } catch { return false; }
+      };
+      try {
+        const stopped = await options.hooks.stopSession(previousSessionId, deterministicUuid("rewind-stop", JSON.stringify([threadId, options.requestId])));
+        if (stopped !== undefined && stopped.status !== "exited") throw new ContentError("The previous session has not confirmed exit.", 409);
+        stoppedOld = true;
+        mergeLatestPolicy(working);
+        const selection: ThreadSelection = { ...working.thread.currentSelection };
+        const packetId = deterministicUuid("rewind-handoff", JSON.stringify([threadId, options.requestId]));
+        const packet = working.thread.turns.length > 0 ? prepareContextHandoff(working.thread, selection, { resumedMode: "context-handoff", nativeArgs: [] }, packetId, now()) : undefined;
+        const rel = relative(project.path, working.thread.cwd);
+        const cwd = !rel ? undefined : (rel.startsWith("..") || isAbsolute(rel) ? working.thread.cwd : rel);
+        const launched = await options.hooks.launchSession({
+          ...selection, requestId: deterministicUuid("rewind-launch", JSON.stringify([threadId, options.requestId])), threadId,
+          projectId: working.thread.projectId, title: working.thread.title, ...(cwd ? { cwd } : {}),
+          prompt: packet ? packet.renderedText : "", ...(packet ? { handoffId: packet.id } : {}), previousSessionId,
+        });
+        launchedSessionId = launched.id;
+        if (launched.status !== "starting" && launched.status !== "running") throw new ContentError("The replacement session failed to start.", 409);
+        mergeLatestPolicy(working);
+        working.status = launched.status;
+        working.thread.sessionIds.push(launched.id);
+        working.thread.activeSessionId = launched.id;
+        working.thread.currentSelection = { ...selection, ...(launched.executionLocation ? { executionLocation: launched.executionLocation } : {}) };
+        if (packet) { packet.toSessionId = launched.id; markHandoffDelivered(working.thread, packet.id, launched.id, "injected", now()); }
+        const lastRewoundReceipt = [...working.thread.receipts].reverse().find(item => item.kind === "thread-rewound");
+        if (lastRewoundReceipt) {
+          lastRewoundReceipt.from = { ...selection, sessionId: previousSessionId };
+          lastRewoundReceipt.to = { ...working.thread.currentSelection, sessionId: launched.id };
+        }
+        saveCommitted(working);
+        return {
+          thread: structuredClone(working.thread),
+          undo: async () => {
+            if (!(await stopReplacement())) return false;
+            const restore = structuredClone(prior);
+            mergeLatestPolicy(restore);
+            if (stoppedOld) restore.status = "exited";
+            saveCommitted(restore);
+            return true;
+          },
+        };
+      } catch (error) {
+        const repStopped = await stopReplacement();
+        if (launchedSessionId && !repStopped && error && typeof error === "object") {
+          (error as { unconfirmedReplacementWorker?: boolean }).unconfirmedReplacementWorker = true;
+        }
+        if (stoppedOld && repStopped) { const restore = structuredClone(prior); mergeLatestPolicy(restore); restore.status = "exited"; saveCommitted(restore); }
+        throw error;
+      }
+    });
+  }
+
   recordTurn(session: string | PhysicalSession, input: RecordThreadTurn) {
     if (typeof session !== "string") this.ensureThreadForSession(session);
     const sessionId = typeof session === "string" ? session : session.id;
@@ -423,14 +638,16 @@ export class ThreadService {
     if (record.thread.activeSessionId !== sessionId || (record.pending && !record.pending.launchedSessionId &&
         (record.pending.stopped || input.role === "user"))) return;
     const count = record.thread.turns.length;
+    const echoCount = Object.keys(record.consumedHandoffEchoes ?? {}).length;
     const turn = appendTurn(record, input);
-    if (record.thread.turns.length !== count) this.save(record);
+    if (record.thread.turns.length !== count || Object.keys(record.consumedHandoffEchoes ?? {}).length !== echoCount) this.save(record);
     return turn;
   }
 
   recordNativeSession(sessionId: string, nativeSession: NonNullable<WorkerState["nativeSession"]>) {
     const record = this.forSession(sessionId);
     if (record.thread.activeSessionId !== sessionId) return;
+    if (record.discardedPhysicalSessions?.includes(sessionId) || record.discardedNativeSessionIds?.includes(nativeSession.id)) return;
     const { provider, continuationId } = record.thread.currentSelection;
     const previous = continuationId && record.thread.nativeBindings[nativeBindingKey(provider, continuationId)];
     const binding = recordNativeBinding(record.thread, nativeSession, now());
@@ -535,7 +752,7 @@ export class ThreadService {
     const packetId = deterministicUuid("thread-handoff", id);
     thread.handoffs = thread.handoffs.filter(item => item.id !== packetId || item.deliveryStatus !== "pending");
     const inline = operation.delivery === "inline";
-    const packet = prepareContextHandoff(thread, target, plan, packetId, now(), inline ? MAX_INPUT_CHARS : undefined);
+    const packet = prepareContextHandoff(thread, target, plan, packetId, now(), inline ? MAX_INLINE_HANDOFF_CHARS : undefined);
     if (packet && inline) checkInputText(packet.renderedText);
     operation.resumedMode = plan.resumedMode;
     launch.nativeArgs = args.length ? args : undefined;
@@ -636,6 +853,7 @@ export class ThreadService {
       const kind = operation.automatic ? "account-rotated" : "provider-switched";
       const receipt: ThreadTimelineReceipt = {
         id, kind, at: now(), reason: operation.reason, resumedMode: operation.resumedMode,
+        ...(operation.automatic ? { preAuthorized: true } : {}),
         from: { ...from, sessionId: previousSessionId }, to: { ...record.thread.currentSelection, sessionId },
         summary: `[host receipt] ${kind} from ${from.provider}/${from.accountId ?? "unassigned"} to ${target.provider}/${target.accountId} (${operation.resumedMode}).`,
       };

@@ -4,6 +4,14 @@ import type { TuiInputToken, TuiKeyName } from "./tui-types.js";
 const escape = "\x1b";
 const pasteStart = "[200~";
 const pasteEnd = "\x1b[201~";
+export const MAX_BRACKETED_PASTE_BYTES = 512_000;
+
+function utf8CodePointBytes(codePoint: number): number {
+  if (codePoint <= 0x7f) return 1;
+  if (codePoint <= 0x7ff) return 2;
+  if (codePoint <= 0xffff) return 3;
+  return 4;
+}
 
 const singleKeys = new Map<string, TuiKeyName>([
   ["\x01", "home"], ["\x05", "end"], ["\x08", "backspace"], ["\x7f", "backspace"],
@@ -15,12 +23,14 @@ const singleKeys = new Map<string, TuiKeyName>([
 
 const altKeys = new Map<string, TuiKeyName>([
   ["\r", "newline"], ["\n", "newline"], ["i", "ctrl-i"], ["b", "word-left"], ["f", "word-right"],
+  ["s", "alt-s"], ["S", "alt-s"], ["j", "alt-j"], ["J", "alt-j"],
 ]);
 
 const sequenceKeys = new Map<string, TuiKeyName>([
   ["[13;2u", "newline"], ["[13;3u", "newline"], ["[13;5u", "newline"],
   ["[27;2;13~", "newline"], ["[27;3;13~", "newline"], ["[27;5;13~", "newline"],
-  ["[Z", "shift-tab"], ["[105;5u", "ctrl-i"], ["[3~", "delete"],
+  ["[Z", "shift-tab"], ["[105;5u", "ctrl-i"], ["[115;3u", "alt-s"], ["[83;3u", "alt-s"],
+  ["[106;3u", "alt-j"], ["[74;3u", "alt-j"], ["[3~", "delete"],
   ["[A", "up"], ["OA", "up"], ["[B", "down"], ["OB", "down"],
   ["[C", "right"], ["OC", "right"], ["[D", "left"], ["OD", "left"],
   ["[1;3D", "word-left"], ["[1;5D", "word-left"], ["[1;3C", "word-right"], ["[1;5C", "word-right"],
@@ -76,6 +86,9 @@ export function createTuiInputParser(): TuiInputParser {
   let inOsc = false;
   let oscEscape = false;
   let inPaste = false;
+  let pasteBuffer = "";
+  let pasteBytes = 0;
+  let pasteOverflowed = false;
   let pasteEndPrefix = "";
   let afterCr = false;
 
@@ -89,8 +102,28 @@ export function createTuiInputParser(): TuiInputParser {
     const tokens: TuiInputToken[] = [];
     let text = "";
     function flushText() {
-      if (text) tokens.push({ type: "text", text, pasted: inPaste });
+      if (text) tokens.push({ type: "text", text, pasted: false });
       text = "";
+    }
+    function flushPaste() {
+      if (pasteBuffer) tokens.push({ type: "text", text: pasteBuffer, pasted: true });
+      pasteBuffer = "";
+      pasteBytes = 0;
+    }
+    function appendPasteGlyph(glyph: string, byteCost: number) {
+      if (pasteOverflowed) return;
+      if (pasteBytes + byteCost > MAX_BRACKETED_PASTE_BYTES) {
+        pasteOverflowed = true;
+        pasteBuffer = "";
+        pasteBytes = 0;
+        tokens.push({
+          type: "paste-error",
+          message: `Bracketed paste exceeded ${MAX_BRACKETED_PASTE_BYTES} UTF-8 bytes; overflow discarded.`,
+        });
+        return;
+      }
+      pasteBuffer += glyph;
+      pasteBytes += byteCost;
     }
     function emitKey(key: TuiKeyName) {
       flushText();
@@ -106,20 +139,34 @@ export function createTuiInputParser(): TuiInputParser {
       if (inPaste) {
         if (char === escape) {
           if (source.startsWith(pasteEnd, i)) {
-            flushText();
+            if (!pasteOverflowed) flushPaste();
+            pasteBuffer = "";
+            pasteBytes = 0;
+            pasteOverflowed = false;
             inPaste = false;
+            afterCr = false;
             i += pasteEnd.length - 1;
           } else if (source.length - i < pasteEnd.length && pasteEnd.startsWith(source.slice(i))) {
             pasteEndPrefix = source.slice(i);
             break;
           }
+        } else if (pasteOverflowed) {
+          const nextEsc = source.indexOf(escape, i);
+          if (nextEsc === -1) break;
+          i = nextEsc - 1;
         } else if (char === "\r" || char === "\n") {
-          text += "\n";
+          appendPasteGlyph("\n", 1);
           afterCr = char === "\r";
         } else if (char === "\t") {
-          text += "  ";
-        } else if (char >= " " && (char < "\x7f" || char > "\x9f")) {
-          text += char;
+          appendPasteGlyph("\t", 1);
+        } else {
+          const codePoint = source.codePointAt(i)!;
+          const unitLen = codePoint > 0xffff ? 2 : 1;
+          const glyph = source.slice(i, i + unitLen);
+          if (unitLen === 2) i += 1;
+          if (codePoint >= 0x20 && (codePoint < 0x7f || codePoint > 0x9f)) {
+            appendPasteGlyph(glyph, utf8CodePointBytes(codePoint));
+          }
         }
         continue;
       }
@@ -140,6 +187,9 @@ export function createTuiInputParser(): TuiInputParser {
           if (sequence === pasteStart) {
             flushText();
             inPaste = true;
+            pasteBuffer = "";
+            pasteBytes = 0;
+            pasteOverflowed = false;
           } else {
             const key = sequenceKeys.get(sequence);
             if (key) emitKey(key);

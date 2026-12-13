@@ -239,19 +239,20 @@ export function createWaveP0Runtime(input: {
   };
   const unobserve = manager.observeListings(rows => {
     let changed = false;
+    const signatureCap = Math.max(4096, rows.length * 2);
     for (const row of rows) {
       const poolId = row.quotaPoolId ?? row.teamModelProfile?.quotaPoolId;
       const acctId = row.accountId ?? row.teamModelProfile?.accountId;
       const seqSig = `${row.status}:${row.seq}`;
       if ((row.status === "running" || row.status === "starting") && lastOutputObserved.get(row.id) !== seqSig) {
         if (syncCommandOutput(row.id, row.seq)) {
-          rememberBounded(lastOutputObserved, row.id, seqSig, MAX_TRACKED_OUTPUT_CURSORS);
+          rememberBounded(lastOutputObserved, row.id, seqSig, signatureCap);
         }
       }
       if ((poolId || acctId) && (row.status === "running" || row.status === "starting" || row.status === "exited") && lastQuotaObserved.get(row.id) !== seqSig) {
         const synced = syncQuotaObservations(row.id, { provider: row.provider, quotaPoolId: poolId, accountId: acctId, bindingVersion: row.accountBindingVersion });
         if (synced.changed) changed = true;
-        if (synced.exhausted) rememberBounded(lastQuotaObserved, row.id, seqSig, MAX_TRACKED_OUTPUT_CURSORS);
+        if (synced.exhausted) rememberBounded(lastQuotaObserved, row.id, seqSig, signatureCap);
       }
       const limit = row.attention?.limit;
       if (limit?.confidence === "corroborated" && (poolId || acctId)) {

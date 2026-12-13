@@ -452,6 +452,7 @@ export class TeamService {
       enqueue: (runId, task) => service.enqueue(runId, task),
       get options() { return service.options; },
       retentionNow: () => service.retentionNow(),
+      assertPrePush: (projectId, branch) => service.prePushGuard?.(projectId, branch),
       onBackgroundTask: () => service.diag.idle.bump(),
     };
   }
@@ -893,7 +894,12 @@ export class TeamService {
   private handOffPermission(...args: Parameters<TeamPermissionReview["handOffPermission"]>) { return this.permissions.handOffPermission(...args); }
   private maybeStartPermissionReview(...args: Parameters<TeamPermissionReview["maybeStartPermissionReview"]>) { return this.permissions.maybeStartPermissionReview(...args); }
   private consumePermissionCoordinator(...args: Parameters<TeamPermissionReview["consumePermissionCoordinator"]>) { return this.permissions.consumePermissionCoordinator(...args); }
-  private assertDelivery(stored: Stored) { assertReviewedDelivery(stored.run, stored.checkHead, this.config.projects.find(project => project.id === stored.run.projectId)?.team?.delivery); }
+  private prePushGuard?: (projectId: string, branch: string) => void;
+  usePrePushGuard(guard: (projectId: string, branch: string) => void) { this.prePushGuard = guard; }
+  private assertDelivery(stored: Stored) {
+    this.prePushGuard?.(stored.run.projectId, stored.run.branch);
+    assertReviewedDelivery(stored.run, stored.checkHead, this.config.projects.find(project => project.id === stored.run.projectId)?.team?.delivery);
+  }
   private launcherHost(): LauncherHost {
     const service = this;
     return {

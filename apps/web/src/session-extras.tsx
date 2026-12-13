@@ -4,13 +4,15 @@ import { RefreshCw } from "lucide-react";
 import {
   ApiError, conversationSnapshot, createFollowUp, deleteFollowUp, getThread, isControlRefusal,
   isMissionManaged, listFollowUps, moveSession, moveThread, names, providerAccounts, sleepSprite, switchThread,
-  updateFollowUp, useApi, wakeSprite, type ChatMessage, type EffortLevel, type ExecutionLocation,
-  type FollowUpItem, type FollowUpMode, type FollowUpQueueState, type Me, type MessagesPage,
-  type PendingConversationRequest, type ProjectFile, type ProviderAccountsResponse, type Session,
-  type Thread, type ThreadMovePackage, type ThreadMoveReceipt,
+  updateFollowUp, useApi, utf8ByteLength, wakeSprite, type ChatMessage, type ComposerQuoteChip, type EffortLevel,
+  type ExecutionLocation, type FollowUpItem, type FollowUpMode, type FollowUpQueueState, type Me,
+  type MessagesPage, type PendingConversationRequest, type ProjectFile, type ProviderAccountsResponse,
+  type Session, type Thread, type ThreadMovePackage, type ThreadMoveReceipt,
 } from "./api";
 import { useMachines } from "./machines";
 import { lifecycles } from "./requests";
+import { safePreviewUrl } from "./swarm/model";
+import { WaveP2SessionTools, type WaveP2Drawer } from "./wave-p2-session";
 
 function pendingRequestKindLabel(req: PendingConversationRequest): string {
   if (req.destructive) return "Destructive request";
@@ -60,7 +62,27 @@ const compactBtnStyle = {
   fontSize: 12,
 } as const;
 
-function ThreadControlsStrip({ sessionId }: { sessionId: string }) {
+function ThreadControlsStrip({
+  sessionId,
+  controlId,
+  p2Drawer,
+  onP2DrawerChange,
+  chips,
+  onAddChip,
+  onRemoveChip,
+  onClearChips,
+  onRewound,
+}: {
+  sessionId: string;
+  controlId?: string;
+  p2Drawer: WaveP2Drawer;
+  onP2DrawerChange: (next: WaveP2Drawer) => void;
+  chips: ComposerQuoteChip[];
+  onAddChip: (chip: ComposerQuoteChip) => void;
+  onRemoveChip: (id: string) => void;
+  onClearChips: () => void;
+  onRewound: () => void;
+}) {
   const api = useApi();
   const machines = useMachines();
   const [session, setSession] = useState<Session | null>(null);
@@ -152,7 +174,7 @@ function ThreadControlsStrip({ sessionId }: { sessionId: string }) {
   const spriteSleeping = spriteState === "warm" || spriteState === "cold" || spriteExec?.idleCostPerHourUsd === 0;
   const spriteName = spriteExec?.spriteName ?? session.spriteName;
   const rawPreview = spriteExec?.previewUrl ?? session.spritePreviewUrl;
-  const previewUrl = rawPreview && /^https?:\/\//i.test(rawPreview) ? rawPreview : undefined;
+  const previewUrl = safePreviewUrl(rawPreview);
 
   const project = me?.projects.find(item => item.id === session.projectId);
   const authorizedAccounts = project?.authorizedAccounts;
@@ -353,9 +375,11 @@ function ThreadControlsStrip({ sessionId }: { sessionId: string }) {
     }
   }
 
-  if (!isSprite && !receipts.length && !session.threadId && !followUpSupported && !isOwner && !session.departing && !thread?.departing) {
-    return null;
-  }
+  const toggleP1Drawer = (target: "switch" | "move" | "followups") => {
+    const next = drawer === target ? "none" : target;
+    setDrawer(next);
+    if (next !== "none") onP2DrawerChange("none");
+  };
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 10, marginBottom: 14, padding: "12px 14px", borderRadius: 12, border: "1px solid var(--rule)", background: "var(--paper)" }}>
@@ -376,21 +400,44 @@ function ThreadControlsStrip({ sessionId }: { sessionId: string }) {
         {session.effort && <span style={pillStyle}>effort: {session.effort}</span>}
         {(session.departing || thread?.departing) && <span style={{ ...pillStyle, background: "#f7e8ce", color: "#724314" }}>Departing / moved</span>}
         {followUpSupported && (
-          <button type="button" style={compactBtnStyle} aria-pressed={drawer === "followups"} onClick={() => setDrawer(drawer === "followups" ? "none" : "followups")}>
+          <button type="button" style={compactBtnStyle} aria-pressed={drawer === "followups"} onClick={() => toggleP1Drawer("followups")}>
             Follow-Up Queue ({queuedItems.length}){followUpQueue?.paused ? ` · paused (${followUpQueue.pauseReason ?? "halted"})` : ""}
           </button>
         )}
         {isOwner && session.threadId && (
-          <button type="button" style={compactBtnStyle} aria-pressed={drawer === "switch"} onClick={() => setDrawer(drawer === "switch" ? "none" : "switch")}>
+          <button type="button" style={compactBtnStyle} aria-pressed={drawer === "switch"} onClick={() => toggleP1Drawer("switch")}>
             Switch
           </button>
         )}
         {isOwner && (
-          <button type="button" style={compactBtnStyle} aria-pressed={drawer === "move"} onClick={() => setDrawer(drawer === "move" ? "none" : "move")}>
+          <button type="button" style={compactBtnStyle} aria-pressed={drawer === "move"} onClick={() => toggleP1Drawer("move")}>
             Continue on another machine
           </button>
         )}
       </div>
+
+      <WaveP2SessionTools
+        key={session.id}
+        api={api}
+        session={session}
+        thread={thread}
+        me={me}
+        controlId={controlId}
+        followUpSupported={followUpSupported}
+        activeDrawer={p2Drawer}
+        onDrawerChange={next => {
+          onP2DrawerChange(next);
+          if (next !== "none") setDrawer("none");
+        }}
+        chips={chips}
+        onAddChip={onAddChip}
+        onRemoveChip={onRemoveChip}
+        onClearChips={onClearChips}
+        onRewound={() => {
+          void loadAll();
+          onRewound();
+        }}
+      />
 
       {receipts.length > 0 && (
         <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }} aria-label="Thread receipts">
@@ -530,7 +577,11 @@ function ThreadControlsStrip({ sessionId }: { sessionId: string }) {
   );
 }
 
-export function Conversation({ id }: { id: string }) {
+export function Conversation({ id, controlId }: { id: string; controlId?: string }) {
+  return <ConversationBody key={id} id={id} controlId={controlId} />;
+}
+
+function ConversationBody({ id, controlId }: { id: string; controlId?: string }) {
   const api = useApi();
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [pendingRequests, setPendingRequests] = useState<PendingConversationRequest[]>([]);
@@ -538,6 +589,28 @@ export function Conversation({ id }: { id: string }) {
   const [source, setSource] = useState("");
   const [stale, setStale] = useState(false);
   const [loaded, setLoaded] = useState(false);
+  const [chips, setChips] = useState<ComposerQuoteChip[]>([]);
+  const [p2Drawer, setP2Drawer] = useState<WaveP2Drawer>("none");
+  const [reloadEpoch, setReloadEpoch] = useState(0);
+
+  function addChip(chip: ComposerQuoteChip) {
+    setChips(prev => [...prev, chip]);
+  }
+
+  function citeMessage(message: ChatMessage) {
+    const snippet = message.text.trim();
+    if (!snippet) return;
+    const firstLine = snippet.split(/\r?\n/)[0]?.slice(0, 48) ?? "Agent response";
+    addChip({
+      id: crypto.randomUUID(),
+      kind: "assistant-cite",
+      label: `Agent: ${firstLine}${snippet.length > 48 ? "…" : ""}`,
+      content: snippet,
+      byteLength: utf8ByteLength(snippet),
+    });
+    setP2Drawer("composer");
+  }
+
   useEffect(() => {
     let active = true, afterSequence = 0, cursor: string | number = "", legacyMessages = false;
     let timer: ReturnType<typeof setTimeout>;
@@ -624,9 +697,19 @@ export function Conversation({ id }: { id: string }) {
       clearTimeout(staleTimer);
       document.removeEventListener("visibilitychange", resume);
     };
-  }, [api, id]);
+  }, [api, id, reloadEpoch]);
   return <div className="conversation">
-    <ThreadControlsStrip sessionId={id} />
+    <ThreadControlsStrip
+      sessionId={id}
+      controlId={controlId}
+      p2Drawer={p2Drawer}
+      onP2DrawerChange={setP2Drawer}
+      chips={chips}
+      onAddChip={addChip}
+      onRemoveChip={chipId => setChips(prev => prev.filter(item => item.id !== chipId))}
+      onClearChips={() => setChips([])}
+      onRewound={() => setReloadEpoch(prev => prev + 1)}
+    />
     <p className="quiet">{source === "recording" ? "Recorded messages and signals. Open Terminal for complete output." : "Provider conversation"}</p>
     {pendingRequests.length > 0 && <div className="conversation-pending" role="region" aria-label="Open requests">
       {pendingRequests.map(req => <section className="prompt-decision" key={req.promptId}>
@@ -641,7 +724,15 @@ export function Conversation({ id }: { id: string }) {
       </section>)}
     </div>}
     {messages.map(message => <article className={`chat-message ${message.role === "user" ? "from-user" : ""}`} key={message.id}>
-      <div className="chat-meta"><strong>{message.toolName || (message.role === "assistant" ? "Agent" : message.role === "user" ? "You" : message.role)}</strong>{message.ts && <time>{new Date(message.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>}</div>
+      <div className="chat-meta">
+        <strong>{message.toolName || (message.role === "assistant" ? "Agent" : message.role === "user" ? "You" : message.role)}</strong>
+        {message.ts && <time>{new Date(message.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>}
+        {message.role !== "user" && message.role !== "tool" && message.text.trim().length > 0 && (
+          <button type="button" className="text-button" style={{ marginLeft: "auto", fontSize: 11 }} onClick={() => citeMessage(message)}>
+            Cite
+          </button>
+        )}
+      </div>
       <div className="chat-text">{message.text}</div>
     </article>)}
     <p className="conversation-status quiet" role="status">{stale ? loaded ? "Conversation may be stale; showing the last received messages." : "Can’t reach the host. Conversation hasn’t loaded." : note}</p>

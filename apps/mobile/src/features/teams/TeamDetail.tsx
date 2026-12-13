@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { ActivityIndicator, Alert, Linking, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { useRouter } from "expo-router";
-import { api, connectionKey, listSessions, type Board as BoardData, type BoardItem, type Connection, type Me } from "../../api/client";
+import { api, connectionKey, listSessions, type Board as BoardData, type BoardItem, type Connection, type Me, type SessionRow } from "../../api/client";
 import { usePoll } from "../../api/usePoll";
 import { useLive } from "../../api/useLive";
 import { Avatar } from "../../components/Avatar";
@@ -34,10 +34,94 @@ import { useTaskRating } from "../cost/useCost";
 import { MissionManagedLine } from "../board/MissionManagedLine";
 import { Attempts } from "../board/Attempts";
 import { attemptLabel, attemptsOf, findBoardItem } from "../board/model";
+import { safeSpritePreviewUrl } from "../session/WaveP2Sheet";
 
 type Tab = "overview" | "tasks" | "agents" | "activity";
+type HabitatKind = "infinitebox" | "sprite" | "laptop";
+type SwarmHabitat = {
+  key: string;
+  kind: HabitatKind;
+  label: string;
+  sleeping: boolean;
+  dashed: boolean;
+  previewUrl?: string;
+};
 const CHECK_KIND: Record<TeamCheck["status"], StatusKind> = { running: "progress", passed: "done", failed: "blocked", interrupted: "stopped" };
 const live = (member: TeamMember) => member.status === "running" || member.status === "waiting";
+
+function formatSpriteLabel(spriteName?: string, ordinal = 2): string {
+  if (!spriteName) return `Sprite ${ordinal}`;
+  const num = /(\d+)$/.exec(spriteName);
+  return num ? `Sprite ${num[1]}` : spriteName;
+}
+
+function resolveHabitat(session: SessionRow | undefined, me: Me | undefined, fresh: boolean, spriteOrdinal = 2): SwarmHabitat {
+  const exec = session?.execution;
+  const spriteName = (exec?.location === "sprite" ? exec.spriteName : undefined) ?? session?.spriteName;
+  if (exec?.location === "sprite" || session?.executionLocation === "sprite" || spriteName) {
+    const rawPreview = (exec?.location === "sprite" ? exec.previewUrl : undefined) ?? session?.spritePreviewUrl;
+    const previewUrl = safeSpritePreviewUrl(rawPreview);
+    const sleeping = exec?.location === "sprite" && (exec.state === "warm" || exec.state === "cold" || exec.state === "paused");
+    const label = formatSpriteLabel(spriteName, spriteOrdinal);
+    return { key: `sprite:${spriteName ?? label}`, kind: "sprite", label, sleeping, dashed: false, previewUrl };
+  }
+  const localMachine = me?.machine?.environment === "local" || me?.environment === "local";
+  if (exec?.location === "laptop" || session?.executionLocation === "laptop" || (!session?.executionLocation && !exec && localMachine)) {
+    const dashed = Boolean(me?.machine?.alwaysOn === false || (exec?.location === "laptop" && exec.state === "offline") || !fresh);
+    return { key: `laptop:${dashed ? "dashed" : "solid"}`, kind: "laptop", label: "Laptop", sleeping: false, dashed };
+  }
+  return { key: "infinitebox", kind: "infinitebox", label: "InfiniteBox", sleeping: false, dashed: false };
+}
+
+function HabitatCapsule({ habitat }: { habitat: SwarmHabitat }) {
+  return (
+    <View
+      style={[
+        s.habitatPill,
+        habitat.kind === "sprite" ? s.habitatSprite : habitat.kind === "laptop" ? s.habitatLaptop : s.habitatCloud,
+        habitat.dashed && s.habitatDashed,
+      ]}
+      accessible
+      accessibilityLabel={`Habitat: ${habitat.label}${habitat.sleeping ? ", sleeping zero dollars per hour" : ""}${habitat.previewUrl ? ", port 8080 preview available" : ""}`}
+    >
+      <Text style={[s.habitatText, habitat.kind === "sprite" && s.habitatSpriteText]}>{habitat.label}</Text>
+      {habitat.sleeping ? <Text style={s.habitatSleep}>zzz $0/hr</Text> : null}
+      {habitat.previewUrl ? (
+        <Pressable accessibilityRole="link" onPress={() => void Linking.openURL(habitat.previewUrl!)} hitSlop={6}>
+          <Text style={s.habitatPreview}>:8080</Text>
+        </Pressable>
+      ) : null}
+    </View>
+  );
+}
+
+function HonestyBadge({ source }: { source: "host" | "agent" }) {
+  return (
+    <View style={[s.honestyBadge, source === "host" ? s.honestyHost : s.honestyAgent]}>
+      <Text style={[s.honestyText, source === "host" ? s.honestyHostText : s.honestyAgentText]}>
+        {source === "host" ? "[host receipt]" : "[agent claim]"}
+      </Text>
+    </View>
+  );
+}
+
+function isStaleTeamCheck(check: { stale?: boolean }): boolean {
+  return Boolean(check.stale);
+}
+
+function isTeamHostVerified(team: TeamView): boolean {
+  const reviewApproved = team.review?.verdict === "approved" && team.review.revision === team.revision;
+  if (!reviewApproved) return false;
+  const currentChecks = team.checks.filter(check => check.revision === team.revision);
+  const nonSetupPassed = currentChecks.some(check => !isStaleTeamCheck(check as { stale?: boolean }) && check.phase !== "setup" && check.status === "passed");
+  const anyUnsettledOrFailing = currentChecks.some(check => isStaleTeamCheck(check as { stale?: boolean }) || check.status === "failed" || check.status === "running" || check.status === "interrupted");
+  return nonSetupPassed && !anyUnsettledOrFailing;
+}
+
+function isReportedHostVerifiedMember(member: TeamMember, teamVerified: boolean): boolean {
+  if (!teamVerified) return false;
+  return member.role === "implementer" || member.role === "integrator";
+}
 
 export function TeamDetail({ connection, id }: { connection: Connection; id: string }) {
   const router = useRouter();
@@ -149,16 +233,39 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
   };
   const answered = team.decisions.filter(decision => decision.answer != null);
   const lead = team.lineup?.coordinator;
+  const headerHabitats = (() => {
+    const map = new Map<string, SwarmHabitat>();
+    let spriteCount = 0;
+    for (const member of current) {
+      const session = listed.get(member.sessionId);
+      const maybeSprite = session?.execution?.location === "sprite" || session?.executionLocation === "sprite" || Boolean(session?.spriteName);
+      if (maybeSprite) spriteCount += 1;
+      const hab = resolveHabitat(session, me ?? undefined, fresh, spriteCount + 1);
+      if (!map.has(hab.key)) map.set(hab.key, hab);
+    }
+    if (!map.size) {
+      const fallback = resolveHabitat(undefined, me ?? undefined, fresh, 2);
+      map.set(fallback.key, fallback);
+    }
+    return [...map.values()];
+  })();
 
-  const agentRow = (member: TeamMember) => {
+  const teamVerified = isTeamHostVerified(team);
+
+  const agentRow = (member: TeamMember, memberIndex = 0) => {
     const open = agentId === member.memberId;
     const session = listed.get(member.sessionId);
+    const habitat = resolveHabitat(session, me ?? undefined, fresh, memberIndex + 1);
     const approval = approvals.find(item => item.member.memberId === member.memberId);
     const workTitle = work(member);
+    const task = taskOf(member);
+    const memberHasReport = Boolean(task?.summary || task?.status === "integrated" || member.reportedAt || member.stoppedReason);
+    const memberAuthority = isReportedHostVerifiedMember(member, teamVerified) ? "host" : "agent";
     const notices = memberScreenNotices(member);
     const accessibilityParts = [
       `${ROLE_NAMES[member.role]}${workTitle ? `, ${workTitle}` : ""}`,
       MEMBER_LABELS[member.status] ?? member.status,
+      habitat.label,
       ...notices.map(notice => notice.text),
       member.stoppedReason ? `Stopped: ${member.stoppedReason}` : undefined,
       `${open ? "Hide" : "Show"} log`,
@@ -172,6 +279,8 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
             <Text style={s.rowTitle} numberOfLines={1}>{ROLE_NAMES[member.role]}</Text>
             <StatusIcon kind={memberKind(member.status)} size={12} />
             <Text style={s.state}>{MEMBER_LABELS[member.status] ?? member.status}</Text>
+            <HabitatCapsule habitat={habitat} />
+            {memberHasReport ? <HonestyBadge source={memberAuthority} /> : null}
             {member.revision !== team.revision ? <Text style={t.note}>rev {member.revision}</Text> : null}
           </View>
           <Text style={t.note} numberOfLines={1}>{[workTitle, agentLabel(member)].filter(Boolean).join(" · ")}</Text>
@@ -222,6 +331,9 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
           {attemptChip ? <Chip label={attemptChip} /> : null}
                     <Chip icon={<Avatar label={lead?.label ?? providerName(team.provider)} provider={lead?.provider ?? team.provider} size={16} />} label={lead?.label ?? providerName(team.provider)} accessibilityLabel={`Lead: ${lead?.label ?? providerName(team.provider)}`} />
           <LinearChip tracking={team.linear} fresh={fresh} />
+          {headerHabitats.map(habitat => <HabitatCapsule key={habitat.key} habitat={habitat} />)}
+          {teamVerified ? <HonestyBadge source="host" /> : null}
+          {!teamVerified && (team.review || team.deliveryReceipt || team.pullRequest) ? <HonestyBadge source="agent" /> : null}
         </View>
         <HaltBanner connection={connection} place={{ projectIds: [team.projectId] }} role={me?.role} online={fresh} names={projectId => me?.projects?.find(value => value.id === projectId)?.name} />
         <FuseBanner connection={connection} projectId={team.projectId} role={me?.role} online={fresh} names={projectId => me?.projects?.find(value => value.id === projectId)?.name} />
@@ -244,7 +356,8 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
           <View style={s.stats}>
             <Stat icon={<ProgressBar done={done} total={total} width={34} />} value={total ? `${done}/${total}` : "—"} label={`${done} of ${total} tasks integrated`} />
             <Stat icon={<Glyph name="people" size={14} color={theme.colors.mutedInk} />} value={`${working.length}/${current.length}`} label={`${working.length} of ${current.length} agents working`} onPress={() => setTab("agents")} />
-            {checksNow.length ? <Stat icon={<StatusIcon kind={checksNow.some(check => check.status === "failed") ? "blocked" : "done"} size={13} />} value={`${checksNow.filter(check => check.status === "passed").length}/${checksNow.length}`} label="checks passed" onPress={() => setTab("activity")} /> : null}
+            {checksNow.length ? <Stat icon={<StatusIcon kind={checksNow.some(check => check.status === "failed") ? "blocked" : "done"} size={13} />} value={`${checksNow.filter(check => check.status === "passed" && !isStaleTeamCheck(check as { stale?: boolean })).length}/${checksNow.length}`} label="checks passed" onPress={() => setTab("activity")} /> : null}
+            {teamVerified ? <HonestyBadge source="host" /> : (team.review || team.deliveryReceipt || team.pullRequest) ? <HonestyBadge source="agent" /> : null}
             <Text style={s.rev}>rev {team.revision}</Text>
           </View>
           {latest ? <View style={s.lead}>
@@ -276,11 +389,11 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
             onPress={() => send("/continue", "Continue development", direction.trim() ? { text: direction.trim() } : {})} />
         </Card> : null}
         {team.status === "ready-for-review" ? <Card style={s.gapTop}>
-          <View style={s.line}><StatusIcon kind="review" size={16} /><Text style={[t.strong, s.fill]}>Ready for your review</Text><Text style={t.note}>team report</Text></View>
+          <View style={s.line}><StatusIcon kind="review" size={16} /><Text style={[t.strong, s.fill]}>Ready for your review</Text><HonestyBadge source="agent" /></View>
           <Button compact secondary title="Evidence" onPress={() => setTab("activity")} />
         </Card> : null}
         {team.deliveryReceipt ? <Card style={s.gapTop}>
-          <View style={s.line}><StatusIcon kind="review" size={16} /><Text style={[t.strong, s.fill]}>Merge reported</Text><Text style={t.note}>agent claim · unverified</Text></View>
+          <View style={s.line}><StatusIcon kind="review" size={16} /><Text style={[t.strong, s.fill]}>Merge reported</Text><HonestyBadge source="agent" /><Text style={t.note}>unverified</Text></View>
           <Clamp text={team.deliveryReceipt.summary} lines={3} />
           <Text style={t.note}>Revision {team.deliveryReceipt.revision} · {shortDate(team.deliveryReceipt.reportedAt)}</Text>
           <Text selectable style={t.mono} numberOfLines={1} ellipsizeMode="middle">head {team.deliveryReceipt.headCommit}</Text>
@@ -289,7 +402,7 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
         </Card> : null}
 
         {team.pullRequest ? <Card style={s.gapTop}>
-          <View style={s.line}><StatusIcon kind="review" size={16} /><Text style={[t.strong, s.fill]}>Pull request open for the reviewed commit.</Text><Text style={t.note}>agent claim · unverified</Text></View>
+          <View style={s.line}><StatusIcon kind="review" size={16} /><Text style={[t.strong, s.fill]}>Pull request open for the reviewed commit.</Text><HonestyBadge source="agent" /><Text style={t.note}>unverified</Text></View>
           <Clamp text={team.pullRequest.summary} lines={3} />
           <Text style={t.note}>Revision {team.pullRequest.revision} · {shortDate(team.pullRequest.reportedAt)}</Text>
           <Text selectable style={t.mono} numberOfLines={1} ellipsizeMode="middle">head {team.pullRequest.headCommit}</Text>
@@ -349,7 +462,7 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
                 {assignee ? <Avatar label={assignee} provider={profile?.provider ?? member?.provider ?? team.provider} size={24} state={member ? agentState(member) : undefined} /> : <View style={s.unassigned} accessible accessibilityLabel="Unassigned" />}
               </Pressable>
               {open ? <View style={s.detail}>
-                {task.summary ? <><Text style={t.label}>Reported</Text><Clamp text={task.summary} lines={4} /></> : null}
+                {task.summary ? <><View style={s.line}><Text style={t.label}>Reported</Text><HonestyBadge source={member && isReportedHostVerifiedMember(member, teamVerified) ? "host" : "agent"} /></View><Clamp text={task.summary} lines={4} /></> : null}
                 <Text style={t.label}>Instructions</Text>
                 <Clamp text={task.instructions} lines={5} />
                 {task.paths.length ? <><Text style={t.label}>Owned paths</Text>{task.paths.map(path => <Text key={path} selectable style={t.mono}>{path}</Text>)}</> : null}
@@ -376,13 +489,13 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
 
       {tab === "activity" ? <View>
         <TeamEvidenceSection connection={connection} team={team} onOpenSession={openSession} />
-        <Section title="Checks" count={team.checks.length}>
+        <Section title="Checks" count={team.checks.length} right={teamVerified ? <HonestyBadge source="host" /> : undefined}>
           {team.checks.length ? team.checks.map((check, index) => <CheckRow key={`${check.startedAt}/${index}`} check={check} />) : <Text style={t.note}>None yet.</Text>}
         </Section>
-        <Section title="Review">
+        <Section title="Review" right={team.review ? <HonestyBadge source="agent" /> : undefined}>
           {team.review ? <>
             <Chip kind={team.review.verdict === "approved" ? "review" : "attention"} tone={team.review.verdict === "approved" ? undefined : "attention"}
-              label={`${team.review.verdict === "approved" ? "Approved" : "Changes requested"} · rev ${team.review.revision} · agent claim`} />
+              label={`${team.review.verdict === "approved" ? "Approved" : "Changes requested"} · rev ${team.review.revision} · [agent claim]`} />
             <Clamp text={team.review.summary} lines={4} />
             {team.review.uiEvidence ? <Disclosure title="Interface evidence"><Text style={t.body}>{team.review.uiEvidence}</Text></Disclosure> : null}
           </> : <Text style={t.note}>None yet.</Text>}
@@ -498,7 +611,10 @@ function CheckRow({ check }: { check: TeamCheck }) {
       onPress={() => setOpen(value => !value)} style={({ pressed }) => [s.row, pressed && s.pressed]}>
       <View style={s.icon}><StatusIcon kind={CHECK_KIND[check.status]} size={16} /></View>
       <View style={s.main}>
-        <Text style={t.mono} numberOfLines={open ? undefined : 1}>{[open ? check.command.command : check.command.command.split("/").pop(), ...check.command.args].join(" ")}</Text>
+        <View style={s.line}>
+          <Text style={[t.mono, s.fill]} numberOfLines={open ? undefined : 1}>{[open ? check.command.command : check.command.command.split("/").pop(), ...check.command.args].join(" ")}</Text>
+          {!isStaleTeamCheck(check as { stale?: boolean }) && (check.status === "passed" || check.status === "failed" || check.status === "interrupted") ? <HonestyBadge source="host" /> : null}
+        </View>
         <Text style={check.status === "failed" ? t.error : t.note}>{check.phase === "setup" ? "Setup · " : ""}{check.status} · rev {check.revision} · {shortDate(check.startedAt)}{check.exitCode !== undefined ? ` · exit ${String(check.exitCode)}` : ""}</Text>
       </View>
       <Glyph name={open ? "down" : "forward"} size={12} color={theme.colors.mutedInk} />
@@ -579,4 +695,19 @@ const s = StyleSheet.create({
   nodeCore: { width: 6, height: 6, borderRadius: 3 },
   stepLabel: { fontSize: 11, color: theme.colors.mutedInk },
   stepDone: { color: theme.colors.secondaryInk },
+  habitatPill: { flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: 8, paddingVertical: 3, borderRadius: theme.radius.capsule, borderWidth: 1, borderColor: theme.colors.fieldRule, backgroundColor: theme.colors.white },
+  habitatCloud: { backgroundColor: theme.colors.screenSurface, borderColor: theme.colors.fieldRule },
+  habitatSprite: { backgroundColor: theme.colors.secondarySurface, borderColor: theme.colors.focus },
+  habitatLaptop: { backgroundColor: theme.colors.paper, borderColor: theme.colors.fieldRule },
+  habitatDashed: { borderStyle: "dashed" },
+  habitatText: { fontSize: 11, fontWeight: "600", color: theme.colors.ink },
+  habitatSpriteText: { color: theme.colors.forest },
+  habitatSleep: { fontSize: 10, fontWeight: "600", color: theme.colors.warningInk },
+  habitatPreview: { fontSize: 11, fontWeight: "700", color: theme.colors.forest, textDecorationLine: "underline" },
+  honestyBadge: { paddingHorizontal: 7, paddingVertical: 2, borderRadius: theme.radius.capsule, borderWidth: StyleSheet.hairlineWidth },
+  honestyHost: { backgroundColor: theme.colors.secondarySurface, borderColor: theme.colors.running },
+  honestyAgent: { backgroundColor: theme.colors.warningSurface, borderColor: theme.colors.warningInk },
+  honestyText: { fontSize: 10, fontWeight: "700" },
+  honestyHostText: { color: theme.colors.running },
+  honestyAgentText: { color: theme.colors.warningInk },
 });

@@ -435,9 +435,9 @@ export class SoloSpriteSessionRuntime {
 
   noteSpriteState(record: SoloSpriteRecord): void {
     this.applySpriteRecord(record);
-    if (record.state === "cold" || record.state === "warm") {
+    if (record.state === "cold" || record.state === "warm" || record.state === "held") {
       this.clearIdleSleepTimer();
-      if (record.state === "cold" && this.execSocket?.isOpen()) {
+      if ((record.state === "cold" || record.state === "held") && this.execSocket?.isOpen()) {
         this.intentionalDisconnect = true;
         this.detachExecSocket();
       }
@@ -479,8 +479,6 @@ export class SoloSpriteSessionRuntime {
     this.initialPromptLaunched = true;
     this.execSocket = socket;
     this.reconnectAttempts = 0;
-    if (socket.execSessionId && socket.execSessionId !== this.execSessionId) await this.captureExecSessionId(socket.execSessionId);
-
     this.execUnsubscribers.push(
       socket.onSessionId(id => { void this.captureExecSessionId(id); }),
       socket.onData(chunk => {
@@ -496,6 +494,7 @@ export class SoloSpriteSessionRuntime {
         this.handleExecSocketClosed();
       }),
     );
+    if (socket.execSessionId && socket.execSessionId !== this.execSessionId) await this.captureExecSessionId(socket.execSessionId);
   }
 
   private async captureExecSessionId(id: string): Promise<void> {
@@ -585,9 +584,28 @@ export class SoloSpriteSessionRuntime {
   private handleExecExited(exitCode: number): void {
     if (this.state.status === "exited" || this.state.status === "recording-error") return;
     this.stopped = true;
+    this.intentionalDisconnect = true;
+    this.unsubscribeService?.();
+    this.unsubscribeService = undefined;
     this.clearTimers();
     try { this.flushOutputSync(); this.markExited(exitCode); } catch { this.recordingFailure(); }
-    this.onExit?.(exitCode);
+    this.detachExecSocket();
+    const finishExit = () => {
+      void this.closeServerAndExit(exitCode);
+    };
+    if (this.spriteState === "online" && this.onIdleSleep) {
+      void Promise.resolve(this.onIdleSleep(this.session.id))
+        .then(slept => {
+          if (slept) {
+            this.applySpriteRecord(slept);
+            try { this.persist(); } catch {}
+          }
+        })
+        .catch(() => {})
+        .finally(finishExit);
+      return;
+    }
+    finishExit();
   }
 
   private async ensureOnlineAndAttached(): Promise<void> {
@@ -637,6 +655,7 @@ export class SoloSpriteSessionRuntime {
       throw new SoloSpriteRefusal("unsupported", this.spriteRecord?.holdReason ?? `Solo Sprite "${this.spriteName}" is ${this.spriteState}`);
     }
     await this.attachExecSocket(Boolean(this.execSessionId));
+    if (this.state.status !== "starting") return this.getState(false);
     this.state = {
       ...this.state,
       status: workerLifecycle.transition(this.state.status, "running"),
@@ -660,7 +679,7 @@ export class SoloSpriteSessionRuntime {
       socket.on("error", () => {});
       socket.on("data", async chunk => {
         data += chunk;
-        if (data.length > 96 * 1024) return socket.destroy();
+        if (data.length > 1024 * 1024) return socket.destroy();
         const end = data.indexOf("\n");
         if (end < 0) return;
         socket.pause();

@@ -5,12 +5,14 @@ import type { ProductGoal } from "./goal-types.js";
 import type { MissionProgressPage } from "./mission-progress.js";
 import type { Board, Mission } from "./mission-types.js";
 import type { DecisionRecommendation } from "./question-recommendation.js";
+import type { TeamListItem } from "./team-list.js";
 import type { TeamRun } from "./team-types.js";
 import type { TeamBriefStatus } from "./team-watch.js";
 import type { Session, WorkerState } from "./types.js";
 import type { GoalVerdictView } from "./verdict-view.js";
 import type { ConversationSnapshot, ProviderAccountsResponse, QuotaSnapshot } from "./wave-p0-types.js";
-import type { ExecutionLocation, FollowUpItem, SoloSpriteBudgetStatus, Thread } from "./wave-p1-types.js";
+import type { ExecutionLocation, FollowUpItem, SoloSpriteBudgetStatus, SoloSpriteRecord, Thread } from "./wave-p1-types.js";
+import type { ComposerQuoteChip } from "./wave-p2-types.js";
 
 export type TuiLaunchMode = "mission" | "ask" | "team" | "goal" | "session";
 export type TuiProvider = "claude" | "codex" | "antigravity" | "opencode" | "grok" | "demo";
@@ -128,6 +130,8 @@ export interface TuiPendingMutation {
   onSuccessFocus?: { kind: TuiTaskKind; projectLabel: string };
   sessionAction?: { sessionId: string; kind: "input" | "answer" | "stop" };
   haltFormat?: "engage" | "release";
+  waveP2Format?: "rewind" | "side-promote" | "pr-watch";
+  waveP2Meta?: { threadId?: string; targetToken?: string; previewText?: string; pinKey?: string };
   attempted?: boolean;
   phase?: "submitting" | "uncertain";
   restoreDraftOnRefusal?: string;
@@ -160,6 +164,7 @@ export interface TuiStashedDraft {
   text: string;
   cursor: number;
   pinnedContext: TuiDraftPin | null;
+  chips?: ComposerQuoteChip[];
 }
 
 export interface TuiComposerState {
@@ -170,6 +175,45 @@ export interface TuiComposerState {
   savedDraft: string;
   pinnedContext?: TuiDraftPin | null;
   stashedDraft?: TuiStashedDraft | null;
+  chips?: ComposerQuoteChip[];
+}
+
+export type TuiSwarmPane = "roster" | "posts" | "detail";
+export type TuiSwarmFilter = "all" | "mentions" | "receipts" | "needs-you" | "sprites";
+
+export interface TuiSwarmEntryDetail {
+  runId: string;
+  entryId: string;
+  head: EntryHead;
+  body: unknown;
+}
+
+export interface TuiSwarmTeamContextMember {
+  memberId: string;
+  sessionId: string;
+  files: { path: string; reads: number; edits: number; lastAt: string }[];
+}
+
+export interface TuiSwarmHostData {
+  teams: (TeamRun | TeamListItem)[];
+  missions: Mission[];
+  sprites: SoloSpriteRecord[];
+  entriesByTeam: Record<string, EntryHead[]>;
+  contextByTeam: Record<string, TuiSwarmTeamContextMember[]>;
+  entryDetails: Record<string, TuiSwarmEntryDetail>;
+  lastSyncedAt?: string;
+}
+
+export interface TuiSwarmBoardState {
+  open: boolean;
+  activePane: TuiSwarmPane;
+  detailSource?: "roster" | "posts";
+  filter: TuiSwarmFilter;
+  zoomed: boolean;
+  rosterIndex: number;
+  postIndex: number;
+  detailScroll: number;
+  lastSeenSeqByTeam: Record<string, number>;
 }
 
 export type TuiFocusedDetail =
@@ -215,6 +259,15 @@ export interface TuiOptions {
   defaultExecutionLocation?: ExecutionLocation;
 }
 
+export interface TuiPendingRewind {
+  threadId: string;
+  sessionId: string;
+  projectId: string;
+  cwd?: string;
+  turnIndex: number;
+  mode: "conversation-and-files";
+}
+
 export interface TuiState {
   launchMode: TuiLaunchMode;
   sessionProvider: TuiProvider;
@@ -227,10 +280,13 @@ export interface TuiState {
   followUps?: FollowUpItem[];
   followUpsPausedReason?: string;
   soloSpriteBudget?: SoloSpriteBudgetStatus | null;
+  swarm?: TuiSwarmHostData;
+  swarmBoard?: TuiSwarmBoardState;
   selectedProjectKey: string;
   focus: TuiTaskFocus | null;
   openPrompt: TuiOpenPrompt | null;
   pendingMutation: TuiPendingMutation | null;
+  pendingRewind?: TuiPendingRewind | null;
   busyLabel: string | null;
   statusNotice: string;
   composer: TuiComposerState;
@@ -268,11 +324,14 @@ export type TuiKeyName =
   | "ctrl-u"
   | "ctrl-k"
   | "ctrl-w"
-  | "ctrl-r";
+  | "ctrl-r"
+  | "alt-s"
+  | "alt-j";
 
 export type TuiInputToken =
   | { type: "text"; text: string; pasted: boolean }
-  | { type: "key"; key: TuiKeyName };
+  | { type: "key"; key: TuiKeyName }
+  | { type: "paste-error"; message: string };
 
 export type TuiEffect =
   | { kind: "submit"; rawText: string; pinnedPrompt?: TuiOpenPrompt | null; pinnedFocus?: TuiTaskFocus | null }
@@ -281,11 +340,14 @@ export type TuiEffect =
       name: string;
       arg: string;
       rawCommand?: string;
+      chips?: ComposerQuoteChip[];
       pinnedPrompt?: TuiOpenPrompt | null;
       pinnedFocus?: TuiTaskFocus | null;
     }
-  | { kind: "focus-task"; task: TuiTaskFocus }
-  | { kind: "focus-decision"; decision: QueueDecision }
+  | { kind: "focus-task"; task: TuiTaskFocus; statusNotice?: string }
+  | { kind: "focus-decision"; decision: QueueDecision; statusNotice?: string }
+  | { kind: "swarm-sync" }
+  | { kind: "swarm-load-detail"; runId: string; entryId: string }
   | { kind: "select-project"; project: TuiProjectChoice }
   | { kind: "retry-pending" }
   | { kind: "discard-pending" }

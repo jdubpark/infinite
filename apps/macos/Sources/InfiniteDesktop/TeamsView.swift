@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 import InfiniteCore
 
 func directionSourceLabel(_ source: JSON) -> String {
@@ -165,10 +166,17 @@ struct TeamDetailView: View {
                     .glassSurface(in: Capsule(), tint: teamColor(team))
                     .help(model.displayStale || error != nil ? "Updates unavailable. Controls stay disabled until the next successful refresh." : "")
             case .loaded(let team, _):
-                VStack(alignment: .leading, spacing: 2) {
+                let habitats = SwarmHabitatBadge.collect(sessionValues: team.activeMembers.map { m in app.sessions.first { $0.id == m["sessionId"].string }?.value }, me: app.me, connected: app.connected)
+                let teamVerified = HonestyAuthority.isTeamHostVerified(team)
+                VStack(alignment: .leading, spacing: 3) {
                     Text(team.title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
-                    Text("\(app.projectName(team.projectID)) · \(lead(team)) · Revision \(team.revision) · up to \(team.parallelism) implementer\(team.parallelism == 1 ? "" : "s")")
-                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    HStack(spacing: 6) {
+                        Text("\(app.projectName(team.projectID)) · \(lead(team)) · Revision \(team.revision) · up to \(team.parallelism) implementer\(team.parallelism == 1 ? "" : "s")")
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        ForEach(habitats) { HabitatCapsuleView(habitat: $0) }
+                        if teamVerified { HonestyBadgeView(authority: .hostReceipt) }
+                        else if team.review != .null || team.value["deliveryReceipt"] != .null || team.value["pullRequest"] != .null { HonestyBadgeView(authority: .agentClaim) }
+                    }
                 }
                 Spacer(minLength: 8)
                 HStack(spacing: 5) {
@@ -200,21 +208,23 @@ struct TeamDetailView: View {
 
     private func reviewPanel(_ team: TeamRun) -> some View {
         let checks = team.currentChecks
-        let passed = checks.filter { $0["status"].string == "passed" }.count
+        let passed = checks.filter { !$0["stale"].bool && $0["status"].string == "passed" }.count
         let failed = checks.contains { $0["status"].string == "failed" }
         let (done, total) = team.progress
         let verdict = team.currentVerdict
+        let teamVerified = HonestyAuthority.isTeamHostVerified(team)
+        let summarySource = teamVerified ? HonestyAuthority.hostReceipt.rawValue : HonestyAuthority.agentClaim.rawValue
         return VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 8) {
                 Image(systemName: "checkmark.seal.fill").foregroundStyle(.blue)
                 Text("Ready for your review").font(.headline)
                 Spacer()
-                Text("Team report").font(.caption).foregroundStyle(.secondary)
+                HonestyBadgeView(authority: .agentClaim)
             }
             HStack(spacing: 10) {
-                SignalTile(value: "\(done)/\(total)", label: "tasks integrated", source: "host", color: total > 0 && done == total ? .green : .orange)
-                SignalTile(value: checks.isEmpty ? "—" : "\(passed)/\(checks.count)", label: "checks passed", source: "host", color: failed ? .red : !checks.isEmpty && passed == checks.count ? .green : .secondary)
-                SignalTile(value: verdict == "approved" ? "Approved" : verdict == "changes-requested" ? "Changes" : "—", label: "reviewer", source: "agent claim",
+                SignalTile(value: "\(done)/\(total)", label: "tasks integrated", source: summarySource, color: total > 0 && done == total ? .green : .orange)
+                SignalTile(value: checks.isEmpty ? "—" : "\(passed)/\(checks.count)", label: "checks passed", source: summarySource, color: failed ? .red : !checks.isEmpty && passed == checks.count ? .green : .secondary)
+                SignalTile(value: verdict == "approved" ? "Approved" : verdict == "changes-requested" ? "Changes" : "—", label: "reviewer", source: HonestyAuthority.agentClaim.rawValue,
                            color: verdict == "approved" ? .green : verdict == "changes-requested" ? .red : .secondary)
             }
             Text("Your review").font(.subheadline.weight(.semibold))
@@ -289,14 +299,24 @@ struct TeamDetailView: View {
     }
 
     @ViewBuilder private func membersSection(_ team: TeamRun) -> some View {
+        let teamVerified = HonestyAuthority.isTeamHostVerified(team)
         DisclosureGroup("Team members (\(team.members.count))") {
             if team.hasLineup { LineupView(lineup: team.lineup) }
-            ForEach(Array(team.members.enumerated()), id: \.offset) { _, member in
+            ForEach(Array(team.members.enumerated()), id: \.offset) { index, member in
                 let session = app.sessions.first { $0.id == member["sessionId"].string }
+                let habitat = SwarmHabitatBadge.resolve(sessionValue: session?.value, me: app.me, connected: app.connected, spriteOrdinal: index + 1)
+                let task = team.tasks.first(where: { $0["id"].string == member["taskId"].string })
+                let hasReport = (task?["summary"].string.isEmpty == false) || (task?["status"].string == "integrated") || !member["reportedAt"].string.isEmpty || !member["stoppedReason"].string.isEmpty
                 HStack(alignment: .top) {
                     Circle().fill(session.map(statusColor) ?? .secondary).frame(width: 7, height: 7).padding(.top, 6)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(member["title"].string).font(.callout)
+                        HStack(spacing: 6) {
+                            Text(member["title"].string).font(.callout)
+                            HabitatCapsuleView(habitat: habitat)
+                            if hasReport {
+                                HonestyBadgeView(authority: HonestyAuthority.memberAuthority(role: member["role"].string, teamVerified: teamVerified))
+                            }
+                        }
                         Text([TeamRun.roleName(member["role"].string), member["status"].string, "revision \(member["revision"].int)", member["taskId"].string.isEmpty ? "" : "task \(member["taskId"].string)"].filter { !$0.isEmpty }.joined(separator: " · "))
                             .font(.caption).foregroundStyle(.secondary)
                         if member["modelProfile"] != .null { ProfileLine(profile: member["modelProfile"]) }
@@ -320,16 +340,19 @@ struct TeamDetailView: View {
                         .font(.system(size: 11, design: .monospaced)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                         .padding(8).frame(maxWidth: .infinity, alignment: .leading).background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
                 } label: {
-                    HStack {
+                    HStack(spacing: 6) {
                         Text(([check["command"]["command"].string] + check["command"]["args"].array.map(\.string)).joined(separator: " ")).font(.system(size: 11, design: .monospaced)).lineLimit(1).truncationMode(.middle)
                         Spacer()
-                        Text("\(check["status"].string) · revision \(check["revision"].int)\(check["exitCode"] == .null ? "" : " · exit \(check["exitCode"].int)")")
-                            .font(.caption).foregroundStyle(check["status"].string == "passed" ? Color.green : check["status"].string == "failed" ? .red : .secondary)
+                        if !check["stale"].bool, let authority = HonestyAuthority.checkRowAuthority(status: check["status"].string) {
+                            HonestyBadgeView(authority: authority)
+                        }
+                        Text("\(check["status"].string)\(check["stale"].bool ? " (stale)" : "") · revision \(check["revision"].int)\(check["exitCode"] == .null ? "" : " · exit \(check["exitCode"].int)")")
+                            .font(.caption).foregroundStyle(!check["stale"].bool && check["status"].string == "passed" ? Color.green : check["status"].string == "failed" ? .red : .secondary)
                     }
                 }
             }
         }
-        section("Reviewer · agent claim") {
+        section("Reviewer · \(HonestyAuthority.agentClaim.rawValue)") {
             if team.review == .null { Text("No reviewer assessment recorded yet.").font(.callout).foregroundStyle(.secondary) }
             else {
                 DisclosureGroup {
@@ -710,9 +733,40 @@ struct SignalTile: View {
         VStack(alignment: .leading, spacing: 2) {
             Text(value).font(.system(size: 20, weight: .semibold, design: .rounded)).foregroundStyle(color)
             Text(label).font(.caption)
-            Text(source).font(.system(size: 10)).foregroundStyle(.secondary)
+            Text(source).font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(source == HonestyAuthority.hostReceipt.rawValue ? Color.green : Color.orange)
         }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+private struct HabitatCapsuleView: View {
+    let habitat: SwarmHabitatBadge
+    var body: some View {
+        HStack(spacing: 4) {
+            Text(habitat.label).font(.caption2.weight(.semibold))
+            if habitat.sleeping {
+                Text("zzz $0/hr").font(.caption2.weight(.semibold)).foregroundStyle(.orange)
+            }
+            if let url = habitat.previewURL {
+                Button(":8080") { NSWorkspace.shared.open(url) }
+                    .buttonStyle(.link).font(.caption2.weight(.bold))
+            }
+        }
+        .padding(.horizontal, 7).padding(.vertical, 2)
+        .background((habitat.kind == .sprite ? Color.green : Color.primary).opacity(0.07), in: Capsule())
+        .overlay(Capsule().stroke(Color.secondary.opacity(0.45), style: StrokeStyle(lineWidth: 1, dash: habitat.dashed ? [4, 3] : [])))
+    }
+}
+
+private struct HonestyBadgeView: View {
+    let authority: HonestyAuthority
+    var body: some View {
+        Text(authority.rawValue)
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(authority == .hostReceipt ? Color.green : Color.orange)
+            .padding(.horizontal, 6).padding(.vertical, 2)
+            .background((authority == .hostReceipt ? Color.green : Color.orange).opacity(0.12), in: Capsule())
     }
 }
 

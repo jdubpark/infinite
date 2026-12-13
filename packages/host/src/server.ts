@@ -61,6 +61,9 @@ import { ENTRY_KINDS } from "./evidence/entry-types.js";
 import { ProviderAccountError, assertAccountAuthorizedForProject } from "./provider-accounts.js";
 import { createWaveP0Runtime, registerWaveP0SessionRoutes, registerWaveP0UsageAndAccountRoutes } from "./server-wave-p0.js";
 import { ANSWER_REFUSALS, answerSchema, createSchema, createWaveP1Runtime, inputSchema, registerWaveP1Routes } from "./server-wave-p1.js";
+import { createWaveP2Runtime, registerWaveP2Routes } from "./server-wave-p2.js";
+import type { SideChatResponder } from "./side-chats.js";
+import type { FetchPrComments } from "./pr-watch.js";
 import type { SpritesApiClient } from "./solo-sprites/solo-sprite-types.js";
 import { registerInterruptedTaskMetricsRoute, registerRepairMetricsRoute } from "./repair-metrics-routes.js";
 import { TeamService, TeamError } from "./teams.js";
@@ -160,7 +163,7 @@ function alive(pid: unknown) {
   if (!Number.isInteger(pid) || (pid as number) <= 1) return false;
   try { process.kill(pid as number, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
 }
-export function createApp(config: Config, key: Buffer, options: { configFile?: string; processCensus?: HostProcesses; spritesApi?: SpritesApiClient } = {}) {
+export function createApp(config: Config, key: Buffer, options: { configFile?: string; processCensus?: HostProcesses; spritesApi?: SpritesApiClient; sideResponder?: SideChatResponder; prWatchFetcher?: FetchPrComments } = {}) {
   config.machine = machineIdentity(config, key);
   if ((config.cmux?.enabled || config.remote?.enabled) && runtimeSecurity(config.deployment).tenancy !== "single-tenant")
     throw new Error("Machine access and cmux require a single-tenant host");
@@ -427,7 +430,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   };
   const live = new LiveFeed({
     sessions: async () => ({ sessions: await listSessions() }),
-    teams: () => ({ teams: teams.list() }),
+    teams: () => ({ teams: teams.list().map(run => waveP2.decorateTeam(run)) }),
     session: sessionDetail,
     events: (sessionId, after) => sessionEvents(sessionId, after),
   });
@@ -512,6 +515,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     }
   };
   const pushStore = new PushStore(config.stateDir, key);
+  const waveP2 = createWaveP2Runtime({ config, key, manager, waveP1, signals, teams, goals, isProjectBusy: routineProjectBusy, ...(options.sideResponder ? { sideResponder: options.sideResponder } : {}), ...(options.prWatchFetcher ? { prWatchFetcher: options.prWatchFetcher } : {}) });
   const dictationCleaner = config.dictation ? new DictationCleaner(config.dictation) : undefined;
   const repositoryBriefings = config.repositoryBriefings
     ? new RepositoryBriefings(config.repositoryBriefings, manager, config.projects, config.teams?.workspaceDir)
@@ -567,7 +571,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     next();
   });
   app.use((req, res, next) => /^\/api\/projects\/[^/]+\/sync\/commit$/.test(req.path) || PERMISSION_REPLAY_PATH.test(req.path) ? next()
-    : express.json({ limit: /^\/api\/(?:sessions|threads)\/[^/]+\/(?:opencode|move)(?:\/|$)/.test(req.path) ? "8mb" : "96kb" })(req, res, next));
+    : express.json({ limit: /^\/api\/(?:sessions|threads)\/[^/]+\/(?:opencode|move|input|followups)(?:\/|$)/.test(req.path) ? "8mb" : "96kb" })(req, res, next));
   function authenticate(token: string) {
     const digest = Buffer.from(hashToken(token), "hex");
     return config.tokens.find((t) =>
@@ -951,7 +955,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
       throw error;
     }
   });
-  app.get("/api/teams", (req, res) => res.json({ teams: z.enum(["full", "list"]).default("full").parse(req.query.view) === "list" ? teams.listItems() : teams.list() }));
+  app.get("/api/teams", (req, res) => res.json({ teams: (z.enum(["full", "list"]).default("full").parse(req.query.view) === "list" ? teams.listItems() : teams.list()).map(waveP2.decorateTeam) }));
   app.get("/api/goals", (_req, res) => res.json({ goals: goals.list() }));
   app.get("/api/goals/:id", (req, res) => res.json(goals.get(id.parse(req.params.id))));
   objectiveRoutes(app, { goals, teams }, requireRole(["owner", "controller", "viewer"]), requireRole(["owner"]));
@@ -1153,7 +1157,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   });
   app.get("/api/decision-queue", async (_req, res) => res.json(await readDecisionQueue({ manager, cmux, permissions: sessionPermissions, teams, goals, missions })));
   registerDigestRoute(app, { teams, goals, missions, fuse, halt });
-  app.get("/api/teams/:id", (req, res) => res.json(teams.get(id.parse(req.params.id))));
+  app.get("/api/teams/:id", (req, res) => res.json(waveP2.decorateTeam(teams.get(id.parse(req.params.id)))));
   const contextTouches = new ContextTouches({
     read: (sessionId, after) => manager.events(sessionId, after, 200, new Set(["signal"])),
     areas: projectId => repositoryGraphs?.areas(projectId),
@@ -1190,19 +1194,19 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   app.get("/api/teams/:id/entries", (req, res) => {
     const query = entryQuery.parse(req.query);
     const kinds = query.kind === undefined ? undefined : Array.isArray(query.kind) ? query.kind : [query.kind];
-    return entryRead(req, res, runId => blackboard.list(runId, {
+    return entryRead(req, res, runId => waveP2.decorateTeamEntries(blackboard.list(runId, {
       ...(kinds ? { kinds } : {}),
       ...(query.task ? { taskId: query.task } : {}),
       ...(query.since !== undefined ? { since: query.since } : {}),
       ...(query.limit !== undefined ? { limit: query.limit } : {}),
-    }));
+    })));
   });
   app.get("/api/teams/:id/entries/:entryId", (req, res) => {
     const entryId = id.parse(req.params.entryId);
     return entryRead(req, res, runId => {
       const found = blackboard.get(runId, entryId);
       if (!found) throw new TeamError(404, "entry-not-found", "Entry not found.");
-      return found;
+      return waveP2.decorateTeamEntry(found);
     });
   });
   const entryWithdrawBody = z.object({ requestId: z.uuid() }).strict();
@@ -1492,12 +1496,13 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     }
     const { backend: _backend, ...nativeRequest } = request;
     scheduleGraphForSession(request.projectId);
-    const created = await startInProject(request.projectId, () => manager.create(nativeRequest, "owner"));
+    const created = await startInProject(request.projectId, () => waveP1.runCapturedInitialCreate(nativeRequest, () => manager.create(nativeRequest, "owner")));
     if (!created.team) waveP1.threads.ensureThreadForSession(created);
     res.status(201).json(withoutCodeMode(waveP1.decorateSession(created)));
   });
   registerWaveP0SessionRoutes(app, { config, manager, cmux, waveP0 });
   registerWaveP1Routes(app, { config, manager, waveP1, startInProject, assertNoHandoff, requireRole });
+  registerWaveP2Routes(app, { config, manager, waveP1, waveP2, requireRole });
   app.use("/api/sessions/:id", async (req, res, next) => {
     if (!cmux) return next();
     const sessionId = id.parse(req.params.id);
@@ -1630,7 +1635,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     try {
       if (manager.meta(sessionId).session.team)
         return void res.status(409).json({ code: "team-session", error: "Team sessions cannot be deleted individually" });
-      await manager.remove(sessionId); waveP1.purgeDeletedSession(sessionId); projectSync.scheduleGarbageCollection(true);
+      await manager.remove(sessionId); waveP1.purgeDeletedSession(sessionId); waveP2.purgeDeletedSession(sessionId); projectSync.scheduleGarbageCollection(true);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT")
         return void res.status(404).json({ code: "not-found", error: "Session not found" });
@@ -1759,12 +1764,8 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
         return void res.status(409).json({ code: "departing", error: "This session has moved to another location." });
       const body = inputSchema.parse(req.body);
       try {
-        const receipt = await workerCall<Receipt>(manager.socketTarget, sessionId, {
-          op: "input",
-          ...body,
-          ...await inputAuthority(sessionId, res),
-        });
-        if (body.submit) waveP1.recordDirectInput(sessionId, body.requestId, body.text);
+        const authority = await inputAuthority(sessionId, res);
+        const receipt = await waveP1.runCapturedDirectInput(sessionId, body.requestId, body.text, Boolean(body.submit), () => workerCall<Receipt>(manager.socketTarget, sessionId, { op: "input", ...body, ...authority }));
         res.json(receipt);
       } catch (error) {
         if ((error as WorkerError).code === "prompt-open")
@@ -2055,6 +2056,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     teams.start();
     goals.start();
     routines.start();
+    waveP2.start();
     missions.start();
     intake?.start();
     void intakeSlack?.start().catch(() => undefined);
@@ -2080,6 +2082,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     headlessChannel.close();
     void mcp?.close();
     teams.close();
+    waveP2.close();
     waveP1.close();
     waveP0.close();
     usage.close();
@@ -2105,7 +2108,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   const closeTerminals = connectTerminals(server, manager, authenticate, missionManagedSession);
   const closeNative = connectNativeFrontends(server, manager, authenticate, missionManagedSession);
   const closeRemote = connectRemoteAccess(server, config);
-  const closeConnections = () => { const mainCheckClosed = mainCheck?.close() ?? Promise.resolve(); routines.close(); live.close(); handoffs.close(); missions.close(); intake?.close(); intakeSlack?.close(); readings.stop(); goals.close(); const teamsClosed = teams.close(); waveP1.close(); waveP0.close(); halt.stop(); closeEvidence(); usage.close(); balances.close(); linear.close(); repositoryGraphs?.close(); const briefingClosed = Promise.allSettled([teamsClosed, mainCheckClosed, projectSync.close(), mcp?.close(), repositoryBriefings?.close(), understandingRuntime.close(), understandingBehaviors.close(), workNarratives.close()]).then(results => { const failed = results.find(result => result.status === "rejected"); if (failed) throw failed.reason; }); closeTerminals(); closeNative(); closeRemote(); desktopFiles.close(); cmux?.close(); server.closeAllConnections(); return briefingClosed; };
+  const closeConnections = () => { const mainCheckClosed = mainCheck?.close() ?? Promise.resolve(); routines.close(); waveP2.close(); live.close(); handoffs.close(); missions.close(); intake?.close(); intakeSlack?.close(); readings.stop(); goals.close(); const teamsClosed = teams.close(); waveP1.close(); waveP0.close(); halt.stop(); closeEvidence(); usage.close(); balances.close(); linear.close(); repositoryGraphs?.close(); const briefingClosed = Promise.allSettled([teamsClosed, mainCheckClosed, projectSync.close(), mcp?.close(), repositoryBriefings?.close(), understandingRuntime.close(), understandingBehaviors.close(), workNarratives.close()]).then(results => { const failed = results.find(result => result.status === "rejected"); if (failed) throw failed.reason; }); closeTerminals(); closeNative(); closeRemote(); desktopFiles.close(); cmux?.close(); server.closeAllConnections(); return briefingClosed; };
   return { app, manager, projectSync, teams, goals, routines, missions, readings, sessions: { list: listSessions }, pushStore, server, mcpServer: mcp?.server, closeConnections, fuse, halt, mainCheck,
     permissions: { holder: (sessionId: string, promptId: number) => sessionPermissions.holder(sessionId, promptId),
       ownerClass: (sessionId: string, promptId: number) => permissionDelivery.ownerClass(sessionId, promptId) }, permissionAgent };

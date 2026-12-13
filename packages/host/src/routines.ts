@@ -3,9 +3,11 @@ import { mkdirSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { writeSealed, unsealWith } from "./vault.js";
 import { TeamError } from "./teams.js";
+import { CommandStopUnconfirmed, teamCommand } from "./team-workspace.js";
 import type { Config, Project } from "./types.js";
 import { createGoalSchema, type CreateGoal, type ProductGoal } from "./goal-types.js";
 import { createRoutineSchema, routineActionSchema, type CreateRoutine, type Routine, type RoutineAction, type RoutineWake } from "./routine-types.js";
+import { ROUTINE_GATE_MAX_TIMEOUT_SECONDS, routineGateScriptSchema, type RoutineGateScriptConfig, type RoutineGateSkipReceipt } from "./wave-p2-types.js";
 import type { GoalService } from "./goals.js";
 import { applyFuseReason } from "./fuse/rules.js";
 import type { FuseGate } from "./fuse/types.js";
@@ -14,9 +16,21 @@ import { readSignals } from "./signals/consume.js";
 import { addToPendingWake, type SignalReader } from "./signals/types.js";
 import { KEPT_PAUSED, LEFT_AS_IS, STILL_HALTED, pauseFailure, releaseRefusal, type HaltCovers, type HaltHeldBy, type HaltMark, type HaltOutcome } from "./halt/rules.js";
 
+export type GateScriptInput = {
+  routineId: string;
+  projectId: string;
+  projectPath: string;
+  script: string;
+  timeoutMs: number;
+};
+export type GateScriptResult = {
+  exitCode: number | null;
+  timedOut: boolean;
+};
 type HookSet = {
   isProjectBusy(projectId: string): Promise<boolean>;
   startGoal(request: CreateGoal, admit: () => void): Promise<ProductGoal>;
+  runGateScript?: (input: GateScriptInput) => Promise<GateScriptResult>;
 };
 type RunsOfGoals = (goalIds: readonly string[]) => Iterable<string>;
 type LaunchIntent = { request: CreateGoal; createdAt: string; attempted?: boolean; wake?: RoutineWake };
@@ -50,6 +64,20 @@ const maxRecords = 1000;
 const maxApprovalMs = 30 * 24 * 60 * 60 * 1000;
 const minute = 60_000;
 const defaultWakeMinGapMinutes = 5;
+const maxGateSkipReceipts = 32;
+const maxGateTimeoutMs = ROUTINE_GATE_MAX_TIMEOUT_SECONDS * 1000;
+
+function consumePendingWake(routine: Routine, wake: RoutineWake | undefined) {
+  if (!wake || !routine.pendingWake) return;
+  const consumed = new Set(wake.signalIds);
+  const remaining = routine.pendingWake.signals.filter(signal => !consumed.has(signal.id));
+  const dropped = Math.max(0, routine.pendingWake.dropped - wake.dropped);
+  if (remaining.length > 0 || dropped > 0) {
+    routine.pendingWake = { ...routine.pendingWake, signals: remaining, dropped };
+  } else {
+    delete routine.pendingWake;
+  }
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -66,6 +94,7 @@ function parseStoredRoutine(expectedId: string): (raw: unknown) => Stored {
       || !Number.isSafeInteger(raw.routine.maxOccurrences)
       || raw.routine.maxOccurrences < 0
       || raw.routine.occurrences.length > raw.routine.maxOccurrences
+      || (raw.routine.gateSkips !== undefined && !Array.isArray(raw.routine.gateSkips))
       || typeof raw.fingerprint !== "string"
       || typeof raw.authority !== "string"
       || !isRecord(raw.receipts)
@@ -119,27 +148,69 @@ export class RoutineService {
   private view(stored: Stored): Routine { return structuredClone(stored.routine); }
   get(id: string) { return this.view(this.record(id)); }
   list() { return [...this.records.values()].map(value => this.view(value)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)); }
-  private authority(project: Project) {
+  private authority(project: Project, gateScript?: RoutineGateScriptConfig) {
     let canonicalPath: string;
     try { canonicalPath = realpathSync(project.path); }
     catch { throw new TeamError(409, "routine-project-missing", "The project path cannot be resolved. Routine approval requires an existing canonical project path."); }
-    return digest({
+    const payload: Record<string, unknown> = {
       project: { path: canonicalPath, team: digestedProjectTeam(project.team), teamworkDir: project.teamworkDir, source: project.source, linear: project.linear },
       teams: digestedTeams(this.config.teams),
       source: this.config.source,
       linear: this.config.linear,
       agents: this.config.agents,
-    });
+    };
+    if (gateScript !== undefined) {
+      payload.gateScript = { script: gateScript.script, timeoutSeconds: gateScript.timeoutSeconds };
+    }
+    return digest(payload);
   }
   private assertAuthority(stored: Stored) {
     const project = this.config.projects.find(value => value.id === stored.routine.goal.projectId);
-    if (!project || this.authority(project) !== stored.authority) {
+    const gateValid = stored.routine.gateScript === undefined || routineGateScriptSchema.safeParse(stored.routine.gateScript).success;
+    if (!project || !gateValid || this.authority(project, stored.routine.gateScript) !== stored.authority) {
       stored.routine.status = "blocked";
       stored.routine.reason = "The project or host approval policy changed. Review the routine and create a new approval before more work starts.";
       this.save(stored);
       return false;
     }
     return true;
+  }
+  private async runGatePreflight(routine: Routine): Promise<{ result: GateScriptResult; timeoutMs: number }> {
+    const gate = routine.gateScript!;
+    const project = this.config.projects.find(value => value.id === routine.goal.projectId);
+    if (!project) throw new TeamError(409, "routine-project-missing", "The project path cannot be resolved. Routine approval requires an existing canonical project path.");
+    let canonicalPath: string;
+    try { canonicalPath = realpathSync(project.path); }
+    catch { throw new TeamError(409, "routine-project-missing", "The project path cannot be resolved. Routine approval requires an existing canonical project path."); }
+    const timeoutMs = Math.max(1, Math.min(maxGateTimeoutMs, Math.floor(gate.timeoutSeconds * 1000)));
+    if (this.hooks.runGateScript) {
+      const result = await this.hooks.runGateScript({
+        routineId: routine.id,
+        projectId: routine.goal.projectId,
+        projectPath: canonicalPath,
+        script: gate.script,
+        timeoutMs,
+      });
+      return { result, timeoutMs };
+    }
+    try {
+      const commandResult = await teamCommand(
+        { command: "sh", args: ["-c", gate.script] },
+        canonicalPath,
+        undefined,
+        timeoutMs,
+        this.config.teams?.commandPrefix,
+      );
+      return {
+        result: { exitCode: commandResult.exitCode, timedOut: commandResult.interrupted || commandResult.leftover },
+        timeoutMs,
+      };
+    } catch (error) {
+      if (error instanceof CommandStopUnconfirmed) {
+        return { result: { exitCode: error.exitCode ?? null, timedOut: true }, timeoutMs };
+      }
+      throw error;
+    }
   }
   useFuse(fuse: FuseGate) { this.fuse = fuse; }
   useSignals(reader: SignalReader, runsOfGoals: RunsOfGoals) { this.signals = { reader, runsOfGoals }; }
@@ -172,7 +243,10 @@ export class RoutineService {
         const head = this.signals?.reader.head();
         if (head !== undefined) routine.signalCursor = head;
       }
-      const stored: Stored = { routine, fingerprint, authority: this.authority(project), receipts: {} };
+      if (request.gateScript) {
+        routine.gateScript = { script: request.gateScript.script, timeoutSeconds: request.gateScript.timeoutSeconds };
+      }
+      const stored: Stored = { routine, fingerprint, authority: this.authority(project, routine.gateScript), receipts: {} };
       this.records.set(routine.id, stored); this.save(stored);
       return this.view(stored);
     }));
@@ -410,8 +484,40 @@ export class RoutineService {
       if (latest === "behind") return;
       if (latest !== "current" && current < Date.parse(routine.nextRunAt)) return;
       const pending = latest === "current" ? routine.pendingWake : undefined;
-      const request = createGoalSchema.parse({ requestId: randomUUID(), ...routine.goal });
       const wake = pending ? { signalIds: pending.signals.map(signal => signal.id), dropped: pending.dropped } : undefined;
+      if (routine.gateScript) {
+        const { result: gateResult, timeoutMs } = await this.runGatePreflight(routine);
+        if (this.closed || terminal.has(routine.status)) return;
+        if (gateResult.exitCode !== 0 || gateResult.timedOut) {
+          const receipt: RoutineGateSkipReceipt = {
+            id: randomUUID(),
+            at: now(),
+            exitCode: gateResult.exitCode,
+            timedOut: gateResult.timedOut,
+            tokensSpent: 0,
+            summary: gateResult.timedOut
+              ? `[host receipt] Gate script timed out after ${Math.ceil(timeoutMs / 1000)}s; skipped launch with 0 tokens spent.`
+              : `[host receipt] Gate script exited with code ${gateResult.exitCode ?? "null"}; skipped launch with 0 tokens spent.`,
+          };
+          const skips = [...(routine.gateSkips ?? []), receipt];
+          routine.gateSkips = skips.length > maxGateSkipReceipts ? skips.slice(-maxGateSkipReceipts) : skips;
+          consumePendingWake(routine, wake);
+          delete routine.wakeDeferred;
+          routine.nextRunAt = new Date(Date.now() + routine.intervalMinutes * minute).toISOString();
+          routine.reason = receipt.summary;
+          routine.revision++;
+          this.save(stored);
+          return;
+        }
+        if (Date.now() >= Date.parse(routine.expiresAt)) {
+          routine.status = "expired"; routine.revision++; routine.reason = "The routine approval expired; no further goals will start."; this.save(stored); return;
+        }
+        if (Date.now() + budgetMinutes * minute > Date.parse(routine.expiresAt)) {
+          routine.status = "expired"; routine.revision++; routine.reason = "The remaining approval window cannot fit the full goal time budget."; this.save(stored); return;
+        }
+        if (!this.assertAuthority(stored)) return;
+      }
+      const request = createGoalSchema.parse({ requestId: randomUUID(), ...routine.goal });
       stored.launch = { request, createdAt: now(), ...(wake ? { wake } : {}) };
       routine.status = "running"; routine.reason = undefined; routine.revision++;
       this.save(stored);
@@ -468,16 +574,7 @@ export class RoutineService {
     stored.routine.activeGoalId = goal.id;
     if (!["paused", "cancelled", "blocked", "expired"].includes(stored.routine.status)) { stored.routine.status = "running"; stored.routine.reason = undefined; }
     stored.routine.nextRunAt = new Date(Date.parse(stored.launch.createdAt) + stored.routine.intervalMinutes * minute).toISOString();
-    if (stored.launch.wake && stored.routine.pendingWake) {
-      const consumed = new Set(stored.launch.wake.signalIds);
-      const remaining = stored.routine.pendingWake.signals.filter(signal => !consumed.has(signal.id));
-      const dropped = Math.max(0, stored.routine.pendingWake.dropped - stored.launch.wake.dropped);
-      if (remaining.length > 0 || dropped > 0) {
-        stored.routine.pendingWake = { ...stored.routine.pendingWake, signals: remaining, dropped };
-      } else {
-        delete stored.routine.pendingWake;
-      }
-    }
+    consumePendingWake(stored.routine, stored.launch.wake);
     delete stored.routine.wakeDeferred;
     stored.launch = undefined; stored.routine.revision++; this.save(stored);
   }

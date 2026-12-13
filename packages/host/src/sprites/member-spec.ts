@@ -129,6 +129,9 @@ export function spritePlan(
   const roots = [member.cwd, run.workspace, context.root, config.projects.find(project => project.id === run.projectId)?.path]
     .filter((path): path is string => Boolean(path && path !== "/")).sort((a, b) => b.length - a.length);
   const report = reportCommand(), entry = entryCommand();
+  const projectTeam = config.projects.find(project => project.id === run.projectId)?.team;
+  const commands = [...projectTeam?.checks ?? [], ...projectTeam?.setup ? [projectTeam.setup] : []].map(item => item.command)
+    .filter(command => command.startsWith("/") && !roots.some(root => command.startsWith(root + "/"))).sort((a, b) => b.length - a.length);
   const scratch = new Set([member.scratchDirectory]);
   for (const prior of run.members ?? []) if (prior.cwd === member.cwd) scratch.add(prior.scratchDirectory);
   function guestText(text: string) {
@@ -136,6 +139,7 @@ export function spritePlan(
       .replaceAll(report, node + " " + dist + "team-report.js")
       .replaceAll(entry, node + " " + dist + "team-entry.js");
     for (const path of scratch) if (path && path !== "/") value = mapRoot(value, path, SPRITE_SCRATCH);
+    for (const command of commands) value = mapRoot(value, command, basename(command));
     for (const root of roots) if (!SPRITE_WORK.startsWith(root + "/")) value = mapRoot(value, root, SPRITE_WORK);
     return value;
   }

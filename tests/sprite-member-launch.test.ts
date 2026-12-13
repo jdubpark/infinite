@@ -268,3 +268,14 @@ test("A member whose assignment names other members' host workspaces stays on th
   assert.equal(referencesHostWorkspaces(root, { cwd: own, prompt: `The original integration workspace is preserved at ${root}/run/integration.` }), true);
   assert.equal(referencesHostWorkspaces(undefined, { cwd: own, prompt: `Inspect ${root}/run/members/a.` }), false);
 });
+
+test("configured host check and setup commands reach the Sprite as program names", () => {
+  const runtime = "/fixture/runtime/bin/node", setup = "/fixture/runtime/bin/npm";
+  const configured = { ...config, projects: [{ id: projectId, path: config.projects[0].path,
+    team: { checks: [{ command: runtime, args: ["--test", "scripts/*.test.mjs"] }], setup: { command: setup, args: ["ci"] } } }] } as unknown as typeof config;
+  const prompt = `Configured checks: ${runtime} --test scripts/*.test.mjs. Setup: ${setup} ci.`;
+  const plan = spritePlan(configured, run, { cwd, scratchDirectory, prompt, provider: "claude" }, team, context);
+  assert.match(plan.prompt, /Configured checks: node --test scripts\/\*\.test\.mjs\. Setup: npm ci\./);
+  const prepared = memberSpec(plan, account, connectors, { checks: [{ command: runtime, args: ["--test"] }] });
+  assert.doesNotMatch(JSON.stringify(prepared), /\/fixture\/runtime/);
+});

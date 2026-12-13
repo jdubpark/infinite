@@ -9,7 +9,7 @@ import { MemberPlans } from "../../packages/host/src/sprites/member-source.js";
 import { TeamLauncher, type LauncherHost } from "../../packages/host/src/team-launcher.js";
 import type { TeamAssignment, TeamMember } from "../../packages/host/src/team-types.js";
 import type { Stored } from "../../packages/host/src/teams.js";
-import type { Config, TeamLaunchScope } from "../../packages/host/src/types.js";
+import type { Config, Provider, TeamLaunchScope } from "../../packages/host/src/types.js";
 import { account, base, fixture } from "../sprite-launch-fake.js";
 
 export const connectors = { claude: "claude-test", agyCloudCode: "cloud-test", agyUserInfo: "info-test" };
@@ -36,9 +36,14 @@ export async function launcherFixture(t: TestContext) {
   f.state.hasBase = true;
   const options: LaunchOptions = {};
   f.config.members = { projects: [projectId], roles: ["implementer"] };
-  f.config.connectors = connectors;
-  const slots = new Manager({ ...config, stateDir: root, runDir: root, maxSessions: 1 }, f.key);
-  const state = { ready: true, failCreate: false, background: context, saves: [] as TeamMember[], sessions: [] as TeamLaunchScope[] };
+  f.config.connectors = { ...connectors };
+  const hostConfig: Config = { ...config, stateDir: join(root, "state"), runDir: join(root, "run"), socketDir: join(root, "socket"),
+    projects: [{ ...config.projects[0], path: join(root, "project") }], sprites: f.config };
+  mkdirSync(hostConfig.projects[0].path);
+  const slots = new Manager({ ...hostConfig, maxSessions: 1 }, f.key);
+  slots.projectContexts.setContext(projectId, context.text, 0);
+  const state = { ready: true, failCreate: false, events: [] as string[], saves: [] as TeamMember[],
+    sessions: [] as TeamLaunchScope[], hosts: [] as Provider[] };
   const sprites = {
     ...f.host, config: f.config, plans: new MemberPlans(f.dir, f.key), operations: new SpriteLaunches(f.host, new SpriteLaunchStore(f.dir, f.key), options),
     bindMembers(sources: LaunchOptions) { Object.assign(options, sources); },
@@ -50,27 +55,29 @@ export async function launcherFixture(t: TestContext) {
     members: [member], tasks: [], parallelism: 1, checks: [], decisions: [], events: [],
   } } as unknown as Stored;
   const noop = () => undefined;
+  const services: { sprites?: typeof sprites } = { sprites };
   const launcher = new TeamLauncher({
-    options: { sprites }, records: new Map([[team.runId, stored]]), config: { ...config, sprites: f.config },
+    options: services, records: new Map([[team.runId, stored]]), config: hostConfig,
     assertRunPath: noop, assertBudget: noop, publicationGate: noop, prefixFor: noop, hasLaunch: () => false,
     limits: { active: () => [], limited: () => new Set() }, currentDate: () => new Date(),
     searchRuntime: { refuseChallengerLaunch: () => false }, permissionRecoveryHistory: () => [],
-    startInProject: (_id: string, start: () => Promise<unknown>) => start(), replays: { trusted: noop },
-    publishHeadsEnabled: () => false, enrich: noop, emitWith: noop, event: noop,
+    startInProject: (_id: string, start: () => Promise<unknown>) => start(), replays: { trusted: noop, header: noop },
+    publishHeadsEnabled: () => false, enrich: noop, emitWith: noop, event: (_stored: Stored, text: string) => state.events.push(text),
     save: () => state.saves.push(structuredClone(member)),
     manager: {
       withSpriteSlot: slots.withSpriteSlot.bind(slots),
-      list: async () => [], hostLoad: { held: noop }, projectContexts: { snapshot: () => state.background },
-      async createTeamSession(...args: unknown[]) {
+      list: async () => [], hostLoad: { held: noop }, projectContexts: slots.projectContexts,
+      async createTeamSession(...args: Parameters<Manager["createTeamSession"]>) {
         assert.equal(args[2], cwd);
-        const header = args[6] as TeamLaunchScope;
-        assert.ok(header.sprite);
-        assert.equal(sprites.operations.store.get({ kind: "team-member", runId: team.runId, memberId: team.memberId })?.phase, "started");
+        const header: TeamLaunchScope = args[6] ?? {};
+        assert.equal(header.sprite?.name, member.sprite?.name);
+        if (header.sprite) assert.equal(sprites.operations.store.get({ kind: "team-member", runId: team.runId, memberId: team.memberId })?.phase, "started");
+        else state.hosts.push(args[0].provider);
         if (state.failCreate) throw new Error("API restart");
         state.sessions.push(header);
         return { status: "running" };
       },
     },
   } as unknown as LauncherHost);
-  return { f, state, member, stored, sprites, options, slots, launch: () => launcher.launch(stored, member) };
+  return { f, state, member, stored, sprites, options, slots, services, hostConfig, launch: () => launcher.launch(stored, member) };
 }

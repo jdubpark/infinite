@@ -53,9 +53,10 @@ function joinCollect(transfer: Transfer, caller?: AbortSignal) {
   waiting.add(reader);
   return new Promise<void>((resolve, reject) => {
     const abort = () => {
+      const reason = transfer.signal.aborted ? unavailable() : signal.reason;
       waiting.delete(reader);
       if (waiting.size === 0) transfer.cancel.abort();
-      reject(signal.reason);
+      reject(reason);
     };
     signal.addEventListener("abort", abort, { once: true });
     transfer.promise.then(resolve, reject).finally(() => {
@@ -76,6 +77,8 @@ export class SpriteMemberWork {
     private readonly now: () => number = Date.now,
     private readonly host?: Pick<TeamKernel, "records" | "save" | "closed" | "block" | "enqueue" | "commands">,
   ) {}
+
+  drain() { return this.queue.drain(); }
 
   private save(run: TeamRun, member?: TeamMember, failure?: TeamError) {
     if (!this.host) return;
@@ -156,11 +159,16 @@ export class SpriteMemberWork {
         const bundle = same ? undefined : await collectBundle(api, name, base, manifest, signal);
         signal.throwIfAborted();
         if (this.owned(stored, member, name).state !== "live") throw unavailable();
-        await applySpriteWork(member.cwd, base, manifest, bundle, prefix, signal, placement);
+        await applySpriteWork(member.cwd, base, manifest, bundle, prefix, signal, placement, () => {
+          if (this.owned(stored, member, name).state !== "live") throw unavailable();
+          this.save(stored.run);
+          if (this.host?.closed) throw unavailable();
+        });
         placement.applied = { head: manifest.head, tree: manifest.tree };
+        delete placement.applying;
         this.save(stored.run);
         if (stopped) {
-          await snapshotMemberWork(member.cwd, base, { skipIfResultTree: true }, prefix, signal);
+          await snapshotMemberWork(member.cwd, base, { skipIfResultTree: true, collectedTree: manifest.tree }, prefix, signal);
           await assertSpriteSnapshot(member.cwd, manifest, prefix, signal);
         }
         if (member.scratchDirectory && member.scratchDirectory !== placement.scratch) {
@@ -232,6 +240,20 @@ export class SpriteMemberWork {
       const retry = discard ? "Refresh the run before retrying the owner request." : "The host will retry.";
       throw new TeamError(409, "sprite-retirement-failed", "The host could not checkpoint and retire the member's Sprite. " + retry);
     }
+  }
+
+  pause(stored: Holder, member: TeamMember): Promise<void> {
+    const name = member.sprite?.name;
+    if (!name) return Promise.resolve();
+    return this.queue.enqueue(name, async () => {
+      const { state, api, ownerLabel } = this.owned(stored, member, name);
+      if (state !== "live" || !spriteFinished(member) || member.sprite?.collected || member.savedWork?.state === "lost") return;
+      const sprite = await api.getSprite(name);
+      if (!sprite) return;
+      if (sprite.name !== name) throw unavailable();
+      assertSpriteOwner(sprite, ownerLabel);
+      if (sprite.status !== "cold") await api.stopSprite(name, { cold: true });
+    });
   }
 
   retire(stored: Holder, member: TeamMember, discard = false): Promise<void> {

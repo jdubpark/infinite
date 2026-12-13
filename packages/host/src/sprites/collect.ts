@@ -20,7 +20,7 @@ const maxManifestBytes = 64 * 1024;
 const gitArgs = [
   "/usr/bin/git", "--no-pager", "--no-replace-objects",
   "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
-  "-c", "core.sparseCheckout=false", "-c", "commit.gpgSign=false", "-c", "user.name=Infinite",
+  "-c", "core.sparseCheckout=false", "-c", "core.excludesFile=/dev/null", "-c", "commit.gpgSign=false", "-c", "user.name=Infinite",
   "-c", "user.email=agent@example.invalid", "-c", "protocol.allow=never",
 ];
 
@@ -53,6 +53,21 @@ def dirty(path):
     return bool(subprocess.check_output([*git, "-C", path, "status", "--porcelain=v1", "-z",
         "--untracked-files=all", "--ignore-submodules=none"], env={k:v for k,v in os.environ.items() if k != "GIT_INDEX_FILE"}))
 
+def restore_seed_links():
+    seed = "refs/infinite/seed"
+    if not read("for-each-ref", "--format=%(refname)", seed):
+        return
+    changes = subprocess.check_output([*git, "diff-tree", "-rz", "--no-renames", "--no-abbrev",
+        "--diff-filter=A", head, seed]).split(b"\0")
+    links = []
+    for meta, path in zip(changes[::2], changes[1::2]):
+        if not meta.startswith(b":000000 160000 ") or os.path.realpath(path) != os.path.abspath(path):
+            continue
+        if os.path.isdir(path) and not os.listdir(path):
+            links.append(b"160000 " + meta.split()[3] + b"\t" + path + b"\0")
+    if links:
+        subprocess.run([*git, "update-index", "-z", "--index-info"], input=b"".join(links), check=True)
+
 with tempfile.TemporaryDirectory() as tmp:
     os.environ["GIT_INDEX_FILE"] = os.path.join(tmp, "index")
     read("read-tree", head)
@@ -62,6 +77,7 @@ with tempfile.TemporaryDirectory() as tmp:
     tree = original
     if not dirty_paths:
         read("add", "-A", "--", ".")
+        restore_seed_links()
         entries = subprocess.check_output([*git, "ls-files", "-z", "--stage"]).split(b"\0")
         links = [os.fsdecode(e.split(b"\t", 1)[1]) for e in entries if e.startswith(b"160000 ")]
         dirty_paths.update(p for p in links if dirty(p))

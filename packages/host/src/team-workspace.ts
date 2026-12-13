@@ -722,26 +722,54 @@ git "$@" add -A -- .
 git "$@" write-tree
 `;
 
-async function spriteWorkspace(cwd: string, prefix?: TeamCommand, signal?: AbortSignal) {
-  const result = await teamCommand({ command: "/bin/sh", args: ["-eu", "-c", spriteWorkingTree, "snapshot", ...teamGitArgs(cwd, [])] },
-    cwd, signal, 60_000, prefix, undefined, { GIT_NO_REPLACE_OBJECTS: "1" });
+const spriteGit = ["-c", "core.excludesFile=/dev/null"];
+type SpriteSnapshot = Pick<SpriteCollectManifest, "head" | "tree">;
+const sameSnapshot = (current: SpriteSnapshot, expected?: SpriteSnapshot) =>
+  current.head === expected?.head && current.tree === expected.tree;
+const spriteDrift = () => new TeamError(409, "sprite-workspace-changed", "The host workspace no longer matches the Sprite's seed or its last collect. The host preserved the unexpected changes and stopped collection.");
+const snapshotDrift = () => new TeamError(409, "sprite-snapshot-changed", "The host workspace no longer matches the Sprite's final snapshot.");
+
+async function spriteIndex(cwd: string, prefix?: TeamCommand, signal?: AbortSignal, changed = spriteDrift) {
+  const run = (args: string[]) => git(cwd, [...spriteGit, ...args], prefix, 30_000, signal);
+  const diff = await teamCommand({ command: "git", args: teamGitArgs(cwd, [...spriteGit,
+    "diff", "--quiet", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--"]) }, cwd, signal, 30_000, prefix);
+  if (diff.interrupted || diff.truncated || (diff.exitCode !== 0 && diff.exitCode !== 1))
+    throw new TeamError(409, "sprite-workspace-unreadable", "The host could not inspect the member's working tree. Its files were preserved.");
+  if (diff.exitCode === 1 || await run(["ls-files", "--others", "--exclude-standard", "-z"])) throw changed();
+  return { head: await run(["rev-parse", "HEAD"]), tree: await run(["write-tree"]) };
+}
+
+async function hostSeed(cwd: string, prefix?: TeamCommand) {
+  const result = await teamCommand({ command: "/bin/sh", args: ["-eu", "-c", spriteWorkingTree, "snapshot", ...teamGitArgs(cwd, spriteGit)] },
+    cwd, undefined, 60_000, prefix, undefined, { GIT_NO_REPLACE_OBJECTS: "1" });
   const tree = result.stdout.trim();
   if (result.exitCode !== 0 || result.interrupted || result.truncated || !/^[0-9a-f]{40}$/.test(tree))
     throw new TeamError(409, "sprite-workspace-unreadable", "The host could not inspect the member's working tree. Its files were preserved.");
-  const head = await git(cwd, ["rev-parse", "HEAD"], prefix, 30_000, signal);
-  const index = await git(cwd, ["write-tree"], prefix, 30_000, signal);
-  if (index !== tree && index !== await git(cwd, ["rev-parse", head + "^{tree}"], prefix, 30_000, signal))
-    throw new TeamError(409, "sprite-workspace-changed", "The host index contains separate staged work. The host preserved it and stopped the Sprite transfer.");
-  return { head, tree };
+  return tree;
 }
 
-export async function captureSpriteSeed(cwd: string, base: string, prefix?: TeamCommand) {
-  const run = (args: string[]) => git(cwd, args, prefix);
+export async function captureSpriteSeed(cwd: string, base: string, prefix?: TeamCommand, previous?: SpriteMemberPlacement) {
+  const run = (args: string[]) => git(cwd, [...spriteGit, ...args], prefix);
   if (realpathSync(cwd) !== cwd || await run(["rev-parse", "--show-toplevel"]) !== cwd)
     throw new TeamError(409, "invalid-workspace", "The replacement's working copy must be a Git repository root.");
-  const { head, tree } = await spriteWorkspace(cwd, prefix);
+  const head = await run(["rev-parse", "HEAD"]);
   await run(["merge-base", "--is-ancestor", base, head]);
-  const treeChanged = await run(["rev-parse", head + "^{tree}"]) !== tree;
+  const headTree = await run(["rev-parse", head + "^{tree}"]);
+  let tree: string;
+  if (previous) {
+    const current = await spriteIndex(cwd, prefix);
+    const expected = previous.collected ?? previous.applied ?? previous.seed ?? { head: base, tree: await run(["rev-parse", base + "^{tree}"]) };
+    if (current.head !== head || !sameSnapshot(current, expected)) throw spriteDrift();
+    tree = current.tree;
+  } else {
+    const index = await run(["write-tree"]);
+    tree = await hostSeed(cwd, prefix);
+    if (index !== tree) {
+      if (index !== headTree) await run(["update-ref", "--no-deref", "refs/infinite/seed-index", index]);
+      await run(["read-tree", "--reset", tree]);
+    }
+  }
+  const treeChanged = headTree !== tree;
   if (treeChanged) {
     const commit = await run(["commit-tree", tree, "-p", head, "-m", "Collect team member work"]);
     await run(["update-ref", "--no-deref", "refs/infinite/collect", commit]);
@@ -749,15 +777,16 @@ export async function captureSpriteSeed(cwd: string, base: string, prefix?: Team
   return { head, tree, treeChanged };
 }
 
-export async function applySpriteWork(cwd: string, base: string, manifest: SpriteCollectManifest, bundle: Buffer | undefined, prefix?: TeamCommand, signal?: AbortSignal, placement?: SpriteMemberPlacement) {
+export async function applySpriteWork(cwd: string, base: string, manifest: SpriteCollectManifest, bundle: Buffer | undefined,
+  prefix: TeamCommand | undefined, signal: AbortSignal | undefined, placement: SpriteMemberPlacement, save: () => void) {
   assertSpriteManifest(manifest);
   const { head, tree, treeChanged } = manifest;
   const invalid = () => new TeamError(409, "sprite-collect-invalid", "The Sprite bundle does not match the member's workspace manifest.");
-  const run = (args: string[]) => git(cwd, args, prefix, 60_000, signal);
+  const run = (args: string[]) => git(cwd, [...spriteGit, ...args], prefix, 60_000, signal);
   if (realpathSync(cwd) !== cwd || await run(["rev-parse", "--show-toplevel"]) !== cwd) throw invalid();
   if (bundle) {
     const ref = treeChanged ? "refs/infinite/collect" : "HEAD";
-    const result = await teamCommand({ command: "/bin/sh", args: ["-eu", "-c", fetchSpriteBundle, "collect", ref, ...teamGitArgs(cwd, [])] },
+    const result = await teamCommand({ command: "/bin/sh", args: ["-eu", "-c", fetchSpriteBundle, "collect", ref, ...teamGitArgs(cwd, spriteGit)] },
       cwd, signal, 120_000, prefix, bundle, { GIT_NO_REPLACE_OBJECTS: "1" });
     if (result.exitCode !== 0 || result.interrupted || result.truncated) throw invalid();
     const tip = await run(["rev-parse", "--verify", "FETCH_HEAD"]);
@@ -770,22 +799,43 @@ export async function applySpriteWork(cwd: string, base: string, manifest: Sprit
   await run(["merge-base", "--is-ancestor", base, head]);
   const headTree = await run(["rev-parse", `${head}^{tree}`]);
   if ((tree !== headTree) !== treeChanged) throw invalid();
-  const seed = placement?.seed ?? { head: base, tree: await run(["rev-parse", base + "^{tree}"]) };
-  const current = await spriteWorkspace(cwd, prefix, signal);
-  if (![seed, placement?.applied].some(state => state?.head === current.head && state.tree === current.tree))
-    throw new TeamError(409, "sprite-workspace-changed", "The host workspace no longer matches the Sprite's seed or its last collect. The host preserved the unexpected changes and stopped collection.");
-  await run(["read-tree", "--reset", current.tree]);
-  await run(["update-ref", "--no-deref", "HEAD", head, current.head]);
-  await run(["read-tree", "--reset", "-u", tree]);
+  const current = await spriteIndex(cwd, prefix, signal);
+  if (sameSnapshot(current, manifest)) return;
+  const seed = placement.seed ?? { head: base, tree: await run(["rev-parse", base + "^{tree}"]) };
+  const stable = [seed, placement.applied];
+  const pending = placement.applying;
+  const mutate = (args: string[]) => git(cwd, [...spriteGit, ...args], prefix, 60_000);
+  if (!stable.some(state => sameSnapshot(current, state))) {
+    if (pending?.head !== current.head || current.tree !== pending.tree && !stable.some(state => state?.tree === current.tree))
+      throw spriteDrift();
+    if (!sameSnapshot(manifest, pending)) {
+      if (current.tree !== pending.tree) {
+        signal?.throwIfAborted();
+        save();
+        signal?.throwIfAborted();
+        await mutate(["read-tree", "--reset", "-u", pending.tree]);
+        current.tree = pending.tree;
+      }
+      placement.applied = pending;
+    }
+  }
+  signal?.throwIfAborted();
+  placement.applying = { head, tree };
+  try { save(); }
+  catch (error) {
+    if (pending) placement.applying = pending;
+    else delete placement.applying;
+    throw error;
+  }
+  signal?.throwIfAborted();
+  await mutate(["read-tree", "--reset", current.tree]);
+  await mutate(["update-ref", "--no-deref", "HEAD", head, current.head]);
+  await mutate(["read-tree", "--reset", "-u", tree]);
 }
 
-export async function assertSpriteSnapshot(cwd: string, snapshot: Pick<SpriteCollectManifest, "head" | "tree">, prefix?: TeamCommand, signal?: AbortSignal) {
-  const run = (args: string[]) => git(cwd, args, prefix, 30_000, signal);
-  if (realpathSync(cwd) !== cwd || await run(["rev-parse", "--show-toplevel"]) !== cwd ||
-      await run(["rev-parse", "HEAD"]) !== snapshot.head || await run(["write-tree"]) !== snapshot.tree ||
-      await run(["ls-files", "--others", "--exclude-standard", "-z"]))
-    throw new TeamError(409, "sprite-snapshot-changed", "The host workspace no longer matches the Sprite's final snapshot.");
-  await run(["diff", "--quiet", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--"]);
+export async function assertSpriteSnapshot(cwd: string, snapshot: SpriteSnapshot, prefix?: TeamCommand, signal?: AbortSignal) {
+  if (realpathSync(cwd) !== cwd || await git(cwd, [...spriteGit, "rev-parse", "--show-toplevel"], prefix, 30_000, signal) !== cwd ||
+      !sameSnapshot(await spriteIndex(cwd, prefix, signal, snapshotDrift), snapshot)) throw snapshotDrift();
 }
 
 export async function assertMemberScope(cwd: string, base: string, paths?: string[], prefix?: TeamCommand, signal?: AbortSignal) {
@@ -820,10 +870,11 @@ function hasChangedGitlink(diff: string) {
     return modes?.[1] === "160000" || modes?.[2] === "160000";
   });
 }
-export async function snapshotMemberWork(cwd: string, base: string, options: { skipIfResultTree?: boolean }, prefix?: TeamCommand, signal?: AbortSignal, commandTimeoutMs = 30000, forceSettleAfterMs?: number): Promise<MemberWorkSnapshot | undefined> {
-  const runGit = (args: string[]) => git(cwd, args, prefix, commandTimeoutMs, signal, forceSettleAfterMs);
-  await runGit(["add", "-A", "--", "."]);
+export async function snapshotMemberWork(cwd: string, base: string, options: { skipIfResultTree?: boolean; collectedTree?: string }, prefix?: TeamCommand, signal?: AbortSignal, commandTimeoutMs = 30000, forceSettleAfterMs?: number): Promise<MemberWorkSnapshot | undefined> {
+  const runGit = (args: string[]) => git(cwd, options.collectedTree ? [...spriteGit, ...args] : args, prefix, commandTimeoutMs, signal, forceSettleAfterMs);
+  if (!options.collectedTree) await runGit(["add", "-A", "--", "."]);
   const tree = await runGit(["write-tree"]);
+  if (options.collectedTree && tree !== options.collectedTree) throw snapshotDrift();
   const baseTree = await runGit(["rev-parse", `${base}^{tree}`]);
   let nestedRepository = hasNestedSubmoduleWork(await runGit(["status", "--porcelain=v2", "--ignore-submodules=none"]));
   if (tree !== baseTree)

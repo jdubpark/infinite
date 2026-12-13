@@ -1,116 +1,24 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import test, { type TestContext } from "node:test";
+import test from "node:test";
 import { collectManifest } from "../packages/host/src/sprites/collect.js";
 import { SpriteBudget } from "../packages/host/src/sprites/budget.js";
 import { SPRITE_WORK } from "../packages/host/src/sprites/launch-spec.js";
-import { SpriteLedger } from "../packages/host/src/sprites/ledger.js";
 import { SPRITE_SCRATCH } from "../packages/host/src/sprites/member-types.js";
 import { SpriteMemberWork } from "../packages/host/src/sprites/member-work.js";
 import type { SpritesService } from "../packages/host/src/sprites/service.js";
 import { SpriteSweep } from "../packages/host/src/sprites/sweep.js";
-import type { SpriteCommand, SpritesApi } from "../packages/host/src/sprites/types.js";
 import { TeamPermissionAgent, type PermissionHost } from "../packages/host/src/team-permission-agent.js";
 import { permissionScratch } from "../packages/host/src/team-permission-adapter.js";
 import { permissionEvidenceDigest } from "../packages/host/src/team-permission-evidence.js";
 import type { Stored, TeamServiceOptions } from "../packages/host/src/teams.js";
 import { assertMemberReadOnly, assertMemberScope, captureMemberResult, commandScope, prepareMemberScratch, TeamError } from "../packages/host/src/team-workspace.js";
-import { schedulerFixture } from "./fixtures/team-scheduler.js";
+import { commit, git, setup } from "./fixtures/sprite-collect.js";
 import { launcherFixture } from "./fixtures/sprite-launcher.js";
 import { inProcessHost } from "./helpers.js";
 import { fixture as spritePlatform } from "./sprite-launch-fake.js";
-
-function git(cwd: string, ...args: string[]) {
-  return execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", ...args], {
-    cwd, encoding: "utf8", stdio: "pipe", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
-  }).trim();
-}
-
-function commit(cwd: string) {
-  git(cwd, "add", "-A");
-  git(cwd, "commit", "-qm", "fixture");
-  return git(cwd, "rev-parse", "HEAD");
-}
-
-function setup(t: TestContext) {
-  const f = schedulerFixture();
-  t.after(() => f.close());
-  const run = f.run, member = run.members[0]!;
-  const root = dirname(run.workspace), guest = join(root, "guest"), scratch = join(root, "temporary");
-  mkdirSync(scratch);
-  mkdirSync(join(root, "members"));
-  writeFileSync(join(run.workspace, ".gitignore"), "ignored\n");
-  writeFileSync(join(run.workspace, "tracked"), "original");
-  writeFileSync(join(run.workspace, "remove"), "old");
-  const base = commit(run.workspace);
-  run.headCommit = run.baseCommit = member.baseCommit = base;
-  member.cwd = join(root, "members", member.memberId);
-  for (const path of [guest, member.cwd]) {
-    git(root, "clone", "-q", "--no-local", "--", run.workspace, path);
-    git(path, "checkout", "--detach", "-q", base);
-  }
-  mkdirSync(f.config.stateDir, { recursive: true });
-  const reopen = () => new SpriteLedger(f.config.stateDir, f.key, "test-");
-  const ledger = reopen();
-  const { name } = ledger.begin({ kind: "team-member", runId: run.id, memberId: member.memberId });
-  ledger.markLive(name);
-  member.sprite = { name, cwd: SPRITE_WORK, scratch: SPRITE_SCRATCH };
-  const counts = { manifests: 0, bundles: 0, checkpoints: 0, stops: 0 };
-  const faults = { missing: false, offline: false, manifest: "", loseCheckpointReply: false, corruptScratch: "" };
-  const checkpoints = new Set<string>();
-  const ownerLabel = "owner";
-  const argv = (id: string, input: SpriteCommand) => {
-    assert.equal(id, name);
-    assert.equal(input.user, "agent");
-    assert.equal(input.cwd, SPRITE_WORK);
-    return input.argv.map(arg => arg === SPRITE_SCRATCH ? scratch : arg);
-  };
-  const api: Pick<SpritesApi, "exec" | "openExec" | "getSprite" | "listCheckpoints" | "checkpoint" | "stopSprite"> = {
-    async exec(id, input) {
-      const [program, ...args] = argv(id, input);
-      if (faults.offline) throw new Error("unreachable");
-      const files = args.includes(scratch);
-      if (!files) counts.manifests++;
-      const result = spawnSync(program, args, { cwd: guest, encoding: "utf8", timeout: 15000, maxBuffer: input.maxOutputBytes });
-      assert.ifError(result.error);
-      assert.equal(result.signal, null);
-      return { exitStatus: result.status!, stdout: (files ? faults.corruptScratch : faults.manifest) || result.stdout,
-        stderr: result.stderr, truncated: false };
-    },
-    async openExec(id, input) {
-      const [program, ...args] = argv(id, input);
-      counts.bundles++;
-      const child = spawn(program, args, { cwd: guest, timeout: 15000 });
-      const exit = new Promise<number>((resolve, reject) => {
-        child.once("error", reject);
-        child.once("close", status => resolve(status ?? -1));
-      });
-      return { sessionId: "collect", stdin: child.stdin, stdout: child.stdout, stderr: child.stderr, exit,
-        end() { child.stdin.end(); }, async kill() { child.kill("SIGKILL"); } };
-    },
-    async getSprite(id) { return faults.missing ? undefined : { name: id, labels: [ownerLabel], status: "running" }; },
-    async listCheckpoints() { return [...checkpoints].map(id => ({ id })); },
-    async checkpoint(id, checkpoint) {
-      assert.equal(id, name);
-      counts.checkpoints++;
-      assert.ok(!checkpoints.has(checkpoint));
-      checkpoints.add(checkpoint);
-      if (faults.loseCheckpointReply) throw new Error("reply lost");
-    },
-    async stopSprite(id, options) {
-      assert.equal(id, name);
-      assert.equal(options?.cold, true);
-      assert.equal(checkpoints.size, 1);
-      counts.stops++;
-    },
-  };
-  const sprites = { api, ledger, ownerLabel, launches: { active: new Set<string>() }, bindMembers() {} };
-  const work = new SpriteMemberWork(sprites);
-  return { f, run, member, name, base, guest, scratch, api, sprites, work, ledger, reopen, counts, faults };
-}
 
 test("TeamLauncher assigns host scratch and a subsequent collect writes the launched member's evidence there", async t => {
   const s = setup(t);
@@ -150,6 +58,8 @@ test("TeamLauncher keeps a replacement in a Sprite and sends both the inherited 
   const head = commit(member.cwd);
   writeFileSync(join(member.cwd, "tracked"), "pending");
   writeFileSync(join(member.cwd, "new"), "untracked");
+  git(member.cwd, "add", "-A");
+  prior.sprite.collected = { head, tree: git(member.cwd, "write-tree") };
   f.config.members = undefined;
   f.state.hasBase = false;
   await launch();
@@ -534,6 +444,7 @@ test("a cancelled team recovers its stopped Sprite and retires it once, even acr
   assert.equal(f.readRecord<Stored>("team", run.id).run.members[0].sprite?.collected?.tree, git(member.cwd, "rev-parse", "infinite-wip^{tree}"));
   assert.equal(reopen().get(name)?.state, "live");
   assert.equal(counts.checkpoints, 1);
+  assert.equal(counts.stops, 0);
   faults.loseCheckpointReply = false;
   faults.offline = true;
   now += 1_000;
@@ -692,13 +603,106 @@ test("a confirmed missing Sprite records loss before freeing its slot and allowi
   assert.throws(() => restored.get(run.id), { code: "team-not-found" });
 });
 
-test("a lost replacement does not prevent publication of its predecessor's verified work", async t => {
-  const s = setup(t);
-  const { f, run, member, ledger, sprites } = s;
+function publicationRemote(f: ReturnType<typeof setup>["f"]) {
   const remote = join(f.config.stateDir, "remote.git");
-  git(f.config.stateDir, "init", "--bare", "-q", remote);
   f.config.projects[0]!.source = { mode: "github", repository: "example/app", baseBranch: "main" };
   f.config.source = { remoteOverrides: { fixture: remote } };
+  return remote;
+}
+
+test("seeded host saves after Sprite loss preserve the loss and retry publication across restarts", async t => {
+  const seed = Number(process.env.SPRITE_LOSS_SEED ?? 573) >>> 0;
+  t.diagnostic("SPRITE_LOSS_SEED=" + seed);
+  const simulate = async (discard: boolean, mutation?: "erase-loss" | "forget-save") => {
+    let rng = seed;
+    const random = () => rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
+    const s = setup(t);
+    const { f, run, member, sprites, reopen, guest } = s;
+    const remote = publicationRemote(f);
+    const content = "collected " + random();
+    writeFileSync(join(guest, "tracked"), content);
+    await s.work.collect(s, member);
+    writeFileSync(join(guest, "tracked"), "never collected");
+    run.status = "cancelled";
+    member.status = "stopped";
+    f.state.status = "exited";
+    f.writeTeam();
+    let now = Date.now();
+    const failures = 1 + random() % 2;
+    const open = () => {
+      const options: TeamServiceOptions = { sprites: { ...sprites, ledger: reopen() } as unknown as SpritesService, now: () => now };
+      return f.openTeam(options);
+    };
+    const service = open();
+    try {
+      if (discard) await service.retireSprite(run.id, member.memberId, {
+        sessionId: member.sessionId, revision: run.revision, discardUncollectedWork: true,
+      });
+      else {
+        s.faults.missing = true;
+        service.start();
+        await service.idle();
+      }
+    } finally { await service.close(); }
+    const read = () => f.readRecord<Stored>("team", run.id);
+    const loss = read().run.members[0].savedWork;
+    assert.ok(loss?.state === "lost" && loss.reason === (discard ? "discarded" : "missing"));
+    for (let attempt = 1; attempt <= failures + 1; attempt++) {
+      const current = open();
+      const pending = async () => {
+        await assert.rejects(current.removeRun(run.id), { code: "member-work-not-saved" });
+        await current.idle();
+      };
+      try {
+        if (attempt > 1) {
+          const saved = read().run.members[0].sprite?.hostSave;
+          assert.ok(saved?.state === "retrying");
+          now = Date.parse(saved.failure.retryAt) - 1;
+          await pending();
+          assert.deepEqual(read().run.members[0].sprite?.hostSave, saved);
+          now++;
+        }
+        if (attempt > failures) git(f.config.stateDir, "init", "--bare", "-q", remote);
+        await pending();
+      } finally { await current.close(); }
+      if (mutation) {
+        const record = read();
+        if (mutation === "erase-loss") delete record.run.members[0].savedWork;
+        else delete record.run.members[0].sprite!.hostSave;
+        f.writeRecord("team", run.id, record);
+      }
+      const durable = read().run.members[0];
+      assert.deepEqual(durable.savedWork, loss, "the loss remains visible");
+      const save = durable.sprite?.hostSave;
+      if (attempt <= failures) {
+        assert.equal(save?.failure?.attempts, attempt, "the host save survives restart");
+        assert.equal(git(member.cwd, "show", "infinite-wip:tracked"), content);
+      } else {
+        assert.equal(save?.state, "published");
+        assert.equal(git(remote, "show", run.branch + "-wip-" + member.memberId + ":tracked"), content);
+      }
+    }
+    const restored = open();
+    try {
+      const removed = await restored.removeRun(run.id);
+      assert.deepEqual(removed.members[0].savedWork, loss);
+      assert.equal(removed.events.filter(event => event.text.includes("lost its uncollected work")).length, 1);
+      assert.ok(!existsSync(member.cwd));
+    } finally { await restored.close(); }
+  };
+  await simulate(false);
+  await simulate(true);
+  await assert.rejects(simulate(false, "erase-loss"), /the loss remains visible/);
+  await assert.rejects(simulate(true, "forget-save"), /the host save survives restart/);
+});
+
+for (const applied of [false, true]) test(applied
+  ? "a lost replacement publishes its later host tree without verifying the predecessor's stale snapshot"
+  : "a lost replacement does not prevent publication of its predecessor's verified work", async t => {
+  const s = setup(t);
+  const { f, run, member, ledger, sprites } = s;
+  const remote = publicationRemote(f);
+  git(f.config.stateDir, "init", "--bare", "-q", remote);
   run.status = "cancelled";
   member.status = "stopped";
   f.state.status = "exited";
@@ -712,6 +716,12 @@ test("a lost replacement does not prevent publication of its predecessor's verif
   ledger.markLive(name);
   replacement.sprite = { name, cwd: SPRITE_WORK, scratch: SPRITE_SCRATCH };
   run.members.push(replacement);
+  if (applied) {
+    replacement.status = "running";
+    replacement.sprite.seed = member.sprite?.collected;
+    writeFileSync(join(s.guest, "later"), "replacement");
+    await s.work.collect(s, replacement);
+  }
   f.writeTeam();
   const options: TeamServiceOptions = { sprites: sprites as unknown as SpritesService };
   const service = f.openTeam(options);
@@ -721,8 +731,13 @@ test("a lost replacement does not prevent publication of its predecessor's verif
     await service.idle();
     const saved = f.readRecord<Stored>("team", run.id).run;
     assert.equal(saved.members[1].savedWork?.state, "lost");
+    const published = saved.members[1].sprite?.hostSave;
+    assert.ok(published?.state === "published");
+    assert.equal(published.branch, run.branch + "-wip-" + replacement.memberId);
     assert.equal(saved.members[0].savedWork?.state, "published");
     assert.equal(git(remote, "show", saved.members[0].savedWork?.branch + ":tracked"), "predecessor");
+    assert.equal(git(remote, "show", published.branch + ":tracked"), "predecessor");
+    if (applied) assert.equal(git(remote, "show", published.branch + ":later"), "replacement");
     await service.removeRun(run.id);
   } finally { await service.close(); }
 });
@@ -756,8 +771,10 @@ test("the owner can retire an uncollectible member once, retaining a cold checkp
       now += 61_000;
       await assert.rejects(service.removeRun(run.id), { code: "sprite-retirement-pending" });
       await service.idle();
+      assert.equal(counts.stops, attempt === 0 ? 0 : 1);
     }
     assert.equal(counts.manifests, 3);
+    assert.equal((await sprites.api.getSprite(name))?.status, "cold");
     assert.ok(service.get(run.id).events.some(event => event.text.includes("three refusals")));
     assert.equal(reopen().get(name)?.state, "live");
     const body = { revision: run.revision, sessionId: member.sessionId, discardUncollectedWork: true };
@@ -782,6 +799,52 @@ test("the owner can retire an uncollectible member once, retaining a cold checkp
     assert.equal(reopen().get(name)?.retireAfter, new Date(now + 60 * 60_000).toISOString());
     assert.equal((await service.removeRun(run.id)).status, "cancelled");
   } finally { await service.close(); }
+});
+
+test("a paused Sprite retries a failed cold stop without collecting again until restart", async t => {
+  const { f, run, member, name, guest, sprites, counts, faults, reopen } = setup(t);
+  run.status = "cancelled";
+  member.status = "stopped";
+  f.state.status = "exited";
+  f.writeTeam();
+  writeFileSync(join(guest, "tracked"), "recoverable");
+  faults.manifest = "{}";
+  faults.stopUnavailable = true;
+  let now = Date.now();
+  const options: TeamServiceOptions = { sprites: sprites as unknown as SpritesService, now: () => now };
+  const service = f.openTeam(options);
+  try {
+    const advance = async (ms: number) => {
+      now += ms;
+      await assert.rejects(service.removeRun(run.id), { code: "sprite-retirement-pending" });
+      await service.idle();
+    };
+    for (let i = 0; i < 3; i++) await advance(60_000);
+    assert.equal(counts.manifests, 3);
+    assert.equal(counts.stops, 0);
+    faults.stopUnavailable = false;
+    faults.manifest = "";
+    await advance(59_999);
+    assert.equal(counts.stops, 0);
+    await advance(1);
+    await advance(60_000);
+    assert.equal(counts.stops, 1);
+    assert.equal((await sprites.api.getSprite(name))?.status, "cold");
+    assert.equal(reopen().get(name)?.state, "live");
+    assert.equal(counts.checkpoints, 0);
+    assert.equal(counts.manifests, 3);
+    assert.equal(service.get(run.id).members[0].savedWork, undefined);
+  } finally { await service.close(); }
+  const restored = f.openTeam(options);
+  try {
+    restored.start();
+    await restored.idle();
+    assert.equal(git(member.cwd, "show", "infinite-wip:tracked"), "recoverable");
+    assert.equal(counts.manifests, 4);
+    assert.equal(counts.checkpoints, 1);
+    assert.equal(counts.stops, 2);
+    assert.equal(reopen().get(name)?.state, "retiring");
+  } finally { await restored.close(); }
 });
 
 test("the member sweep preserves unsettled work, retires settled and orphaned Sprites and confirms absence through the organization API", async t => {

@@ -40,6 +40,7 @@ const restoreCollect = [
   'git fetch --no-tags -- "$bundle" "$3"',
   'test "$(git show -s --format=%P FETCH_HEAD)" = "$1"',
   'test "$(git rev-parse FETCH_HEAD^{tree})" = "$2"',
+  'git update-ref --no-deref refs/infinite/seed FETCH_HEAD',
   'git read-tree --reset -u "$2"',
   'git read-tree --reset "$1"',
 ].join("\n");

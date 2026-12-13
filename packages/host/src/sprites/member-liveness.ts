@@ -33,12 +33,17 @@ export async function liveSessions<T extends Row>(
 }
 
 export function admissionSessions<T extends Row>(sessions: readonly T[], sprites?: Pick<SpriteCensusSource, "ledger">, probeLocal = true): T[] {
-  return sessions.filter(session => live(session, probeLocal, runtime => {
-    const record = sprites?.ledger.get(runtime.sprite.name);
-    if (record?.owner.kind !== "team-member") return true;
-    if (session.team && (record.owner.runId !== session.team.runId || record.owner.memberId !== session.team.memberId)) return true;
-    return record.state !== "retiring" && record.state !== "deleted";
-  }));
+  return sessions.filter(session => {
+    const { runtime } = session;
+    if (!sprites || runtime?.transport !== "sprite") return live(session, probeLocal, () => true);
+    const record = sprites.ledger.get(runtime.sprite.name);
+    if (!record) return false;
+    return live(session, probeLocal, () => {
+      if (record.owner.kind !== "team-member") return true;
+      if (session.team && (record.owner.runId !== session.team.runId || record.owner.memberId !== session.team.memberId)) return true;
+      return record.state !== "retiring" && record.state !== "deleted";
+    });
+  });
 }
 
 type IdentifiedRow = Row & { id: string };

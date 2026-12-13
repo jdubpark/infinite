@@ -3,7 +3,7 @@ import { SPRITE_WORK } from "./sprites/launch-spec.js";
 import { SPRITE_SCRATCH } from "./sprites/member-types.js";
 import { memberSeed, memberSources, type SpriteWorkerPlan } from "./sprites/member-source.js";
 import { migrateSpriteScratch } from "./sprites/member-work.js";
-import { memberSpec, referencesHostWorkspaces, spritePlacement, spritePlan } from "./sprites/member-spec.js";
+import { memberSpec, spritePlacement, spritePlan, type SpritePlan } from "./sprites/member-spec.js";
 import type { GoldenResult } from "./sprites/golden.js";
 import type { LaunchResult } from "./sprites/launch-operation.js";
 import type { LaunchOwner } from "./sprites/launch-store.js";
@@ -503,7 +503,31 @@ export class TeamLauncher {
     }
   }
 
-  private async spriteLaunch(stored: Stored, member: TeamMember, context: object, image?: Image): Promise<TeamLaunchScope> {
+  private planSprite(stored: Stored, member: TeamMember, context: object, firstLaunch: boolean) {
+    const { run } = stored, { manager, config } = this.host;
+    const sprites = this.host.options?.sprites;
+    if (!firstLaunch && (!member.sprite || member.sprite.name)) return;
+    const inherited = Boolean(predecessor(run, member)?.sprite);
+    if ((firstLaunch || inherited) && !spritePlacement(sprites?.config, sprites?.agy?.ready() === true, run, member, inherited)) {
+      if (inherited) {
+        delete member.sprite;
+        this.host.event(stored, `The replacement ${member.role} runs on the host because Sprites are unavailable for ${member.provider ?? run.provider}.`);
+      }
+      return;
+    }
+    if (!sprites) return;
+    if (run.replay || member.runId !== run.id) throw new Error("Invalid Sprite assignment");
+    const plan = spritePlan(config, run, member, assignment(member), manager.projectContexts.snapshot(run.projectId), context, manager.headlessChannel);
+    if (!plan) {
+      delete member.sprite;
+      this.host.event(stored, `The ${member.role} runs on the host because its instructions or team context refer to a private host path.`);
+      return;
+    }
+    member.sprite ??= { cwd: SPRITE_WORK, scratch: SPRITE_SCRATCH };
+    return plan;
+  }
+
+  private async spriteLaunch(stored: Stored, member: TeamMember, prepared?: { launch: SpritePlan; image: Image }): Promise<TeamLaunchScope> {
     const { run } = stored;
     const sprites = this.host.options?.sprites;
     if (!member.sprite || !sprites || run.replay || member.runId !== run.id) throw new Error("The assigned Sprite runtime is unavailable");
@@ -514,7 +538,6 @@ export class TeamLauncher {
       sprites.plans.remove(owner);
       throw new Error(existing.reason);
     }
-    const manager = this.host.manager;
     let plan: SpriteWorkerPlan | undefined;
     if (existing && !this.host.hasLaunch(member)) plan = sprites.plans.load(owner, member.sessionId);
     let result: LaunchResult;
@@ -525,15 +548,16 @@ export class TeamLauncher {
       result = await sprites.operations.launch({ owner, source, seed, spec, context });
     } else {
       if (this.host.hasLaunch(member)) throw new Error("Missing Sprite operation for an existing session");
-      const launch = spritePlan(this.host.config, run, member, assignment(member), manager.projectContexts.snapshot(run.projectId), manager.headlessChannel);
+      if (!prepared) throw new Error("The Sprite launch has no plan or golden image");
+      const { launch, image } = prepared;
       if (launch.provider === "antigravity" && !sprites.agy?.ready()) throw new LaunchHeldError("Waiting for the Sprite Antigravity connector.");
-      if (!image) throw new Error("The Sprite launch has no golden image");
-      const prepared = memberSpec(launch, image.user, sprites.config.connectors, context);
-      const seed = predecessor(run, member) ? await memberSeed(member, this.host.prefixFor(run)) : { baseCommit: member.baseCommit };
+      const spec = memberSpec(launch, image.user, sprites.config.connectors);
+      const prior = predecessor(run, member);
+      const seed = prior ? await memberSeed(member, this.host.prefixFor(run), prior.sprite) : { baseCommit: member.baseCommit };
       if (member.sprite.seed) this.host.save(stored);
       sprites.plans.save(owner, member.sessionId, launch);
       plan = launch;
-      result = await sprites.operations.launch({ owner, source: image.name, seed, ...prepared });
+      result = await sprites.operations.launch({ owner, source: image.name, seed, ...spec });
     }
     if (result.status !== "started") sprites.plans.remove(owner);
     if (result.status === "held") throw new LaunchHeldError(result.reason);
@@ -599,32 +623,13 @@ export class TeamLauncher {
     const firstLaunch = !member.sprite && !member.scratchDirectory && !member.startedAt && !this.host.hasLaunch(member);
     const rollback = pendingSwitch ? commitProviderLimitSwitch(run, member, pendingSwitch, text => this.host.event(stored, text), stored) : () => false;
     const undoSwitch = () => !member.sprite && rollback();
-    const inherited = predecessor(run, member)?.sprite;
-    if (firstLaunch && (inherited || spritePlacement(this.host.config.sprites, sprites?.agy?.ready() === true, run, member))) {
-      if (!inherited && referencesHostWorkspaces(this.host.config.teams?.workspaceDir, member))
-        this.host.event(stored, `${member.role}: runs on the host because its assignment inspects other members' host workspaces.`);
-      else member.sprite = { cwd: SPRITE_WORK, scratch: SPRITE_SCRATCH };
-      this.host.save(stored);
-    }
-    let image: Image | undefined;
-    if (member.sprite && sprites && !member.sprite.name && !this.host.hasLaunch(member) && !operation) {
-      if (run.replay || member.runId !== run.id) throw new Error("Invalid Sprite assignment");
-      const ready = sprites.images.image(sprites, run, member, this.host.prefixFor(run));
-      if (!ready) return this.spriteHold(stored, member, "Preparing the project's Sprite golden image.");
-      if (ready.status === "held") return this.spriteHold(stored, member, ready.reason);
-      image = ready;
-    }
-    let context: object = {};
+    let prepared: { launch: SpritePlan; image: Image } | undefined;
     assertTeamExecutionIdentity(this.host.config, run, member.provider);
     if (!operation && !this.host.hasLaunch(member) && !pendingSwitch) {
       const taskTrack = member.role === "implementer" ? run.tasks.find(task => task.id === member.taskId)?.track : undefined;
       if (refreshMemberPromptForLaunch(stored, member, run.provider, taskTrack ?? run.brief?.track)) this.host.save(stored);
     }
     if (!operation && !this.host.hasLaunch(member) && member.role !== "permission-coordinator") {
-      if (!member.scratchDirectory && !stored.run.replay) {
-        try { attachMemberScratchPrompt(stored, member, () => prepareMemberScratch(stored.run.workspace, member.memberId)); this.host.save(stored); }
-        catch (error) { if (undoSwitch()) this.host.save(stored); throw error; }
-      }
       const configuredProject = stored.run.handoff?.project ?? this.host.config.projects.find(project => project.id === stored.run.projectId)?.team;
       const intentContext = member.role === "intent-checker" ? this.host.intentChecks.context(stored, member) : member.role === "evaluator" ? this.host.verdicts.context(stored, member) : member.role === "judge" ? this.host.replays.judgeContext(stored, member) : undefined; if (intentContext === null) { if (undoSwitch()) this.host.save(stored); return; }
       const launchSeq = this.host.options?.entries?.launchMark(stored.run.id);
@@ -632,7 +637,27 @@ export class TeamLauncher {
       const readContext = !run.replay && (member.role === "project-manager" || member.role === "scout")
         ? { readGrant: this.host.readPool.grantFor(stored, member.memberId), readOutput: this.host.readPool.expectedOutput(stored, member.memberId) }
         : undefined;
-      context = { ...(intentContext ?? teamContext(stored.run, member.contextFeedback, configuredProject, member.role, this.host.permissionRecoveryHistory(stored.run), member.role === "project-manager" ? plannerMemoryForRun(this.host.options?.memory, stored.run) : undefined)), ...readContext, ...(digest ? { entries: digest } : {}), ...(member.role === "judge" ? {} : { assignment: assignment(member, true) }), memberBaseCommit: member.baseCommit, scratchDirectory: member.scratchDirectory };
+      const original = !member.scratchDirectory && !run.replay ? builtPromptForMember(stored, member) : undefined;
+      if (original) {
+        try { attachMemberScratchPrompt(stored, member, () => prepareMemberScratch(run.workspace, member.memberId)); }
+        catch (error) { if (undoSwitch()) this.host.save(stored); throw error; }
+      }
+      const context = { ...(intentContext ?? teamContext(stored.run, member.contextFeedback, configuredProject, member.role, this.host.permissionRecoveryHistory(stored.run), member.role === "project-manager" ? plannerMemoryForRun(this.host.options?.memory, stored.run) : undefined)), ...readContext, ...(digest ? { entries: digest } : {}), ...(member.role === "judge" ? {} : { assignment: assignment(member, true) }), memberBaseCommit: member.baseCommit, scratchDirectory: member.scratchDirectory };
+      const previous = member.sprite;
+      let launch: SpritePlan | undefined;
+      try { launch = this.planSprite(stored, member, context, firstLaunch); }
+      catch (error) {
+        if (original) { delete member.scratchDirectory; setStoredMemberPrompt(stored, member, original); }
+        if (undoSwitch()) this.host.save(stored);
+        spriteLaunchFailure(error);
+      }
+      if (original || member.sprite !== previous) this.host.save(stored);
+      if (launch && sprites) {
+        const ready = sprites.images.image(sprites, run, member, this.host.prefixFor(run));
+        if (!ready) return this.spriteHold(stored, member, "Preparing the project's Sprite golden image.");
+        if (ready.status === "held") return this.spriteHold(stored, member, ready.reason);
+        prepared = { launch, image: ready };
+      }
       const contextBytes = member.sprite ? Buffer.byteLength(JSON.stringify(context)) : await writeTeamContext(member.cwd, context, this.host.prefixFor(run));
       if (this.host.searchRuntime.refuseChallengerLaunch(stored, member)) return;
       this.host.options?.entries?.recordLaunch(stored.run, member, { launchSeq, promptBytes: Buffer.byteLength(member.prompt, "utf8"), contextBytes, digestBytes: digest ? Buffer.byteLength(canonicalJson(digest), "utf8") : 0 });
@@ -649,7 +674,7 @@ export class TeamLauncher {
       ...(delivery && teamDeliveryBranch(stored.run) ? { delivery: { mode: delivery.mode, repository: delivery.repository, headBranch: teamDeliveryBranch(stored.run)! } } : {}) });
     try {
       const start = async () => {
-        const header = member.sprite ? await this.spriteLaunch(stored, member, context, image).catch(spriteLaunchFailure) : this.host.replays.header(run);
+        const header = member.sprite ? await this.spriteLaunch(stored, member, prepared).catch(spriteLaunchFailure) : this.host.replays.header(run);
         return this.host.manager.createTeamSession(request, assignment(member), member.cwd, member.modelProfile, stored.root, this.host.replays.trusted(run), header, github);
       };
       result = await this.host.startInProject(run.projectId, () => member.sprite && !this.host.hasLaunch(member)

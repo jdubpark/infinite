@@ -14,6 +14,7 @@ import type { LaunchOptions } from "./launch-operation.js";
 import { launchId, type LaunchOwner } from "./launch-store.js";
 import { unseal, writeSealed } from "../vault.js";
 import type { SpritePlan } from "./member-spec.js";
+import type { SpriteMemberPlacement } from "./member-types.js";
 import { collectRef, commitId, type SpriteSeed } from "./seed.js";
 import type { SpritesService } from "./service.js";
 
@@ -45,9 +46,9 @@ async function* snapshotBundle(cwd: string, head: string, tree: string, prefix?:
   yield* git(cwd, ["bundle", "create", "--version=2", "-", commitId.parse(head) + ".." + collectRef], prefix);
 }
 
-export async function memberSeed(member: TeamMember, prefix?: TeamCommand): Promise<SpriteSeed> {
+export async function memberSeed(member: TeamMember, prefix?: TeamCommand, previous?: SpriteMemberPlacement): Promise<SpriteSeed> {
   if (!member.sprite) throw new Error("No Sprite placement for the replacement");
-  const { head, tree, treeChanged } = await captureSpriteSeed(member.cwd, member.baseCommit, prefix);
+  const { head, tree, treeChanged } = await captureSpriteSeed(member.cwd, member.baseCommit, prefix, previous);
   member.sprite.seed = { head, tree };
   const seed: SpriteSeed = { baseCommit: head };
   if (treeChanged) seed.changes = { ref: collectRef, snapshot: tree };

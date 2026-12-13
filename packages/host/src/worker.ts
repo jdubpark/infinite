@@ -1525,9 +1525,8 @@ server.listen(workerSocket, async () => {
     if (provider === "antigravity" && session.team?.role === "mission-coordinator" && !/(^|\/)sudo$/.test(profile.command))
       assertAntigravityMissionHome(env);
     for (const credential of sessionCredentials(env)) issuedCredentials.add(credential);
-    const sprite = remote ? new SpritePty(config.sprite!, {
-      ...hooks!, teamRunId: session.team!.runId, channelRun: () => permissionChannel?.run,
-    }, {
+    const sprite = remote ? new SpritePty(config.sprite!,
+      { ...hooks!, teamRunId: session.team!.runId, channelRun: () => permissionChannel?.run }, {
       started: spritePid => { state.spritePid = spritePid; append("lifecycle", { spritePid }); },
       flush: () => new Promise<void>((resolve, reject) => terminalBarrier.dispatch(() => {
         try {
@@ -1546,6 +1545,7 @@ server.listen(workerSocket, async () => {
         if (spriteLink.lost) state.outputTailIncomplete = true;
         append("lifecycle", { spriteLink });
       },
+      missing: () => { void exitWorker(1); },
       connected: up => {
         if (!up) { spriteOfflineAt ??= Date.now(); return; }
         if (spriteOfflineAt === undefined) return;

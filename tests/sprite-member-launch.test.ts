@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { realpathSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { Manager } from "../packages/host/src/manager.js";
@@ -11,12 +12,17 @@ import { SPRITE_WORK } from "../packages/host/src/sprites/launch-spec.js";
 import { SpriteLaunchStore } from "../packages/host/src/sprites/launch-store.js";
 import { SpritesService } from "../packages/host/src/sprites/service.js";
 import { MemberImages, MemberPlans } from "../packages/host/src/sprites/member-source.js";
-import { memberSpec, referencesHostWorkspaces, spritePlacement, spritePlan } from "../packages/host/src/sprites/member-spec.js";
+import { memberSpec, spritePlacement, spritePlan } from "../packages/host/src/sprites/member-spec.js";
 import { SPRITE_MEMBER_ROLES, SPRITE_SCRATCH } from "../packages/host/src/sprites/member-types.js";
 import { entryCommand, reportCommand } from "../packages/host/src/team-prompt-sections.js";
+import { teamPrompt } from "../packages/host/src/team-prompts.js";
 import type { TeamRun } from "../packages/host/src/team-types.js";
+import type { Stored, TeamServiceOptions } from "../packages/host/src/teams.js";
 import type { Session } from "../packages/host/src/types.js";
 import { account, fixture, token } from "./sprite-launch-fake.js";
+import { git, setup } from "./fixtures/sprite-collect.js";
+import { waitFor } from "./helpers.js";
+import { limitLineup } from "./team-fixture.js";
 import { config, connectors, context, cwd, launcherFixture, projectId, run, scratchDirectory, team } from "./fixtures/sprite-launcher.js";
 
 test("Sprite placement requires opt-in, a matching role, project, provider and ready connectors", () => {
@@ -48,10 +54,11 @@ for (const provider of ["claude", "antigravity"] as const) {
   test(provider + " launches with guest paths, assignment, shared prompt and only its own gateways", () => {
     const prompt = ["Read", cwd, scratchDirectory, reportCommand(), entryCommand()].join(" ");
     const member = { cwd, scratchDirectory, prompt, provider };
-    const plan = spritePlan(config, run, member, { ...team, entryTools: true }, context, {
+    const plan = spritePlan(config, run, member, { ...team, entryTools: true }, context, { cwd, scratchDirectory, nested: [cwd + "/file"] }, {
       admit: input => input.provider === "claude" ? { record: { channel: true }, bootstrap: { socket: "/fixture/socket" } } : undefined,
     });
-    const prepared = memberSpec(plan, account, connectors, { cwd, scratchDirectory, nested: [cwd + "/file"] });
+    assert.ok(plan);
+    const prepared = memberSpec(plan, account, connectors);
     const { env, argv, hookToken, gateways } = prepared.spec;
     assert.equal(prepared.spec.scratch, account.home + "/tmp");
     const visible = JSON.stringify({ env, argv, context: prepared.context });
@@ -59,7 +66,7 @@ for (const provider of ["claude", "antigravity"] as const) {
     assert.ok(!visible.includes(hookToken));
     assert.ok(!visible.includes(token));
     assert.match(hookToken, /^[a-zA-Z0-9_-]{32,}$/);
-    assert.notEqual(hookToken, memberSpec(plan, account, connectors, {}).spec.hookToken);
+    assert.notEqual(hookToken, memberSpec(plan, account, connectors).spec.hookToken);
     assert.deepEqual(prepared.context, { cwd: SPRITE_WORK, scratchDirectory: SPRITE_SCRATCH, nested: [SPRITE_WORK + "/file"] });
     assert.ok(argv.at(-1)?.includes("Shared instructions for " + SPRITE_WORK));
     assert.ok(argv.at(-1)?.includes("Read " + SPRITE_WORK + " " + SPRITE_SCRATCH));
@@ -85,24 +92,32 @@ for (const provider of ["claude", "antigravity"] as const) {
       assert.deepEqual(gateways, [{ env: "CLOUD_CODE_URL", connector: connectors.agyCloudCode },
         { env: "USER_INFO_OVERRIDE_URL", connector: connectors.agyUserInfo, suffix: "/oauth2/v2/userinfo" }]);
     }
-    assert.throws(() => memberSpec(plan, account, {}, {}), /connector/);
-    assert.throws(() => memberSpec(plan, account, connectors, { nested: [token] }), /private credentials/);
-    const checked = memberSpec(plan, account, connectors, { checks: [{ command: "/fixture/bin/node", args: ["--test"] }] }).context;
+    assert.throws(() => memberSpec(plan, account, {}), /connector/);
+    assert.throws(() => spritePlan(config, run, member, team, context, { nested: [token] }), /private credentials/);
+    const checkPlan = spritePlan(config, run, member, team, context, { checks: [{ command: "/fixture/bin/node", args: ["--test"] }] });
+    assert.ok(checkPlan);
+    const checked = memberSpec(checkPlan, account, connectors).context;
     assert.deepEqual((checked as { checks?: unknown }).checks, [{ command: "node", args: ["--test"] }]);
     assert.doesNotMatch(JSON.stringify(checked), /\/fixture\/bin/);
   });
 }
 
-test("Sprite launches refuse host paths in arguments and prompts but preserve guest paths and relative references", () => {
+test("Sprite launches restrict check and setup arguments while preserving guest paths and relative references", () => {
   const previous = { cwd, scratchDirectory: "/fixture/prior" };
-  const build = (prompt: string, args: string[]) => memberSpec(
-    spritePlan(config, { ...run, members: [previous] }, { cwd, scratchDirectory, prompt }, team, context),
-    account, connectors, { checks: [{ command: "/srv/infinite-data/bin/node", args }] },
-  );
+  const build = (prompt: string, args: string[]) => {
+    const plan = spritePlan(config, { ...run, members: [previous] }, { cwd, scratchDirectory, prompt }, team, context,
+      { checks: [{ command: "/srv/infinite-data/bin/node", args }] });
+    assert.ok(plan);
+    return memberSpec(plan, account, connectors);
+  };
   const path = "/srv/infinite-data/shared/check.mjs";
   for (const argument of [path, "--config=" + path, "/tmp/../srv/check", "/usr-local/check", run.workspace + "-other/check"])
     assert.throws(() => build("Read", [argument]), /host path/);
-  assert.throws(() => build("Read '" + path + "'", []), /host path/);
+  const member = { cwd, scratchDirectory, prompt: "Read '" + path + "'" };
+  assert.equal(spritePlan({ ...config, stateDir: "/srv/infinite-data" }, run, member, team, context, {}), undefined);
+  for (const text of ["Read\n" + path, "cc -I" + path, "--config=" + path])
+    assert.equal(spritePlan({ ...config, stateDir: "/srv/infinite-data" }, run, { ...member, prompt: text }, team, context, {}), undefined);
+  assert.throws(() => spritePlan(config, run, member, team, context, { configuredProject: { setup: { command: "node", args: [path] } } }), /host path/);
   const args = ["/usr/bin/env", "/bin/sh", "/opt/infinite/check", "/tmp/log", "src/check.mjs"];
   const result = build("See https://example.invalid/docs and use " + previous.scratchDirectory + "/check", args);
   assert.deepEqual(result.context, { cwd: SPRITE_WORK, scratchDirectory: SPRITE_SCRATCH, checks: [{ command: "node", args }] });
@@ -129,6 +144,158 @@ test("a Sprite member's scratch directory is a host path under the run, mapped t
   assert.equal(dirname(member.scratchDirectory!), join(dirname(realpathSync(stored.run.workspace)), "scratch"));
   assert.notEqual(member.scratchDirectory, SPRITE_SCRATCH);
 });
+
+test("the launcher translates the owner's project context and preserves routes, redirects and links in the prompt and team context", async t => {
+  const { f, hostConfig, slots, member, stored, launch } = await launcherFixture(t);
+  const project = hostConfig.projects[0];
+  hostConfig.teams = { workspaceDir: dirname(stored.run.workspace) };
+  const command = join(hostConfig.stateDir, "bin", "node");
+  project.team = { checks: [{ command, args: [join(project.path, "check.js")] }] };
+  const objective = "Add POST /api/teams/:id and GET /api/run/:id. Run the check 2>/dev/null. See [doc](/docs/x.md).";
+  stored.run.objective = objective;
+  const task = { id: "routes", title: "Routes", instructions: "Document /api/teams/:id", paths: ["docs"], dependsOn: [],
+    revision: stored.run.revision, status: "running" as const };
+  stored.run.tasks.push(task);
+  member.taskId = task.id;
+  member.prompt = teamPrompt(stored.run, member.role, task);
+  member.contextFeedback = `Work in ${member.cwd}. Read ${stored.run.workspace}/README.md.`;
+  slots.projectContexts.setContext(projectId, `Use ${command} in ${project.path}. See /docs/x.md and /runner. Redirect 2>/dev/null.`, 1);
+  hostConfig.runDir = "/run";
+  await launch();
+  assert.ok(member.sprite?.name);
+  const launchFile = f.streams.find(({ command }) => command.argv.at(-1)?.endsWith("/launch.json"));
+  const contextFile = f.streams.find(({ command }) => command.argv.at(-1) === ".git/infinite-team-context.json");
+  assert.ok(launchFile && contextFile);
+  const prompt = JSON.parse(launchFile.bytes.toString()).argv.at(-1);
+  const received = JSON.parse(contextFile.bytes.toString());
+  assert.ok(prompt.includes(objective));
+  assert.ok(prompt.includes(`Use node in ${SPRITE_WORK}. See /docs/x.md and /runner. Redirect 2>/dev/null.`));
+  assert.ok(prompt.includes(SPRITE_SCRATCH));
+  assert.equal(received.objective, objective);
+  assert.equal(received.tasks[0].instructions, task.instructions);
+  assert.equal(received.feedback, `Work in ${SPRITE_WORK}. Read ${SPRITE_WORK}/README.md.`);
+  assert.deepEqual(received.configuredProject.checks, [{ command: "node", args: [SPRITE_WORK + "/check.js"] }]);
+  assert.ok(!JSON.stringify([prompt, received]).includes(dirname(stored.run.workspace)));
+});
+
+for (const source of ["project context", "team context", "member prompt"] as const)
+  test(`a residual private path in the ${source} selects the host before saving Sprite placement`, async t => {
+    const { f, hostConfig, member, stored, state, slots, launch } = await launcherFixture(t);
+    git(member.cwd, "init", "-q");
+    const root = dirname(stored.run.workspace);
+    const other = join(root, "other");
+    mkdirSync(other);
+    const link = join(root, "link");
+    symlinkSync(other, link);
+    if (source === "project context") {
+      hostConfig.projects.push({ id: "other", name: "Other", path: link });
+      slots.projectContexts.setContext(projectId, `Inspect [file](${other}/README.md).`, 1);
+    } else if (source === "team context") {
+      hostConfig.teams = { workspaceDir: link };
+      member.contextFeedback = `Inspect ${other}/run/members/a read-only.`;
+    } else {
+      hostConfig.projects[0].team = { checks: [{ command: "node", args: ["/srv/check.js"] }] };
+      member.prompt = `Inspect ${hostConfig.socketDir}.`;
+    }
+    state.ready = false;
+    await launch();
+    assert.equal(member.status, "running");
+    assert.equal(member.sprite, undefined);
+    assert.ok(state.saves.length && state.saves.every(saved => !saved.sprite));
+    assert.deepEqual(state.hosts, ["claude"]);
+    assert.match(state.events.join(" "), /host.*private host path/);
+    assert.ok(!state.events.join(" ").includes(root));
+    assert.equal(f.calls.some(call => call.url.endsWith("/fork")), false);
+    const hostContext = JSON.parse(readFileSync(join(member.cwd, ".git", "infinite-team-context.json"), "utf8"));
+    assert.equal(hostContext.scratchDirectory, member.scratchDirectory);
+    assert.equal(hostContext.feedback, member.contextFeedback ?? null);
+  });
+
+test("the launcher rechecks owner context after a golden hold and refuses credentials before saving placement", async t => {
+  const { slots, state, member, launch } = await launcherFixture(t);
+  git(member.cwd, "init", "-q");
+  slots.projectContexts.setContext(projectId, token, 1);
+  await assert.rejects(launch(), /private credentials/);
+  assert.equal(member.sprite, undefined);
+  assert.equal(member.scratchDirectory, undefined);
+  assert.equal(state.sessions.length, 0);
+  state.ready = false;
+  slots.projectContexts.setContext(projectId, "See [doc](/docs/x.md).", 2);
+  await launch();
+  assert.equal(state.saves.at(-1)?.sprite?.cwd, SPRITE_WORK);
+  slots.projectContexts.setContext(projectId, `Inspect ${homedir()}/private.`, 3);
+  await launch();
+  assert.equal(member.sprite, undefined);
+  assert.deepEqual(state.hosts, ["claude"]);
+  assert.match(state.events.join(" "), /private host path/);
+});
+
+test("a Claude usage limit stops and collects the Sprite before its Codex replacement starts on the host", async t => {
+  const { f, run, member, guest, sprites } = setup(t);
+  run.status = "implementing";
+  run.provider = "claude";
+  run.lineup = structuredClone(limitLineup);
+  const [claude, codex] = run.lineup.implementers;
+  claude.limitFallback = codex.id;
+  member.provider = "claude";
+  member.role = "implementer";
+  member.taskId = "update";
+  member.modelProfile = claude;
+  run.tasks.push({ id: member.taskId, title: "Update", instructions: "Update the tracked file.", paths: ["tracked"],
+    dependsOn: [], memberId: member.memberId, revision: run.revision, status: "running" });
+  f.config.agents = { claude: { command: "claude", args: [] }, codex: { command: "codex", args: [] } };
+  f.config.sprites = (await fixture(t)).config;
+  f.config.sprites.connectors = connectors;
+  f.config.sprites.members = { projects: [run.projectId], roles: ["implementer"] };
+  writeFileSync(join(guest, "tracked"), "from Claude");
+  f.journal.append("signal", { kind: "provider-limit", limit: "usage", confidence: "corroborated", provider: "claude",
+    source: "hook", message: "Usage exhausted" });
+  f.writeTeam();
+  const options: TeamServiceOptions = { sprites: { ...sprites, config: f.config.sprites } as unknown as SpritesService };
+  const service = f.openTeam(options);
+  try {
+    service.start();
+    const saved = await waitFor(async () => f.readRecord<Stored>("team", run.id).run,
+      current => current.members[1]?.status === "running" || current.status === "blocked", 15_000);
+    const [prior, next] = saved.members;
+    assert.equal(next?.status, "running", saved.reason);
+    assert.equal(prior.status, "stopped");
+    assert.ok(prior.sprite?.collected);
+    assert.equal(next.provider, "codex");
+    assert.equal(next.sprite, undefined);
+    assert.equal(next.cwd, prior.cwd);
+    assert.equal(readFileSync(join(next.cwd, "tracked"), "utf8"), "from Claude");
+    assert.deepEqual(f.launches.map(request => request.provider), ["codex"]);
+    assert.ok(saved.events.some(event => /host.*codex/.test(event.text)));
+  } finally { await service.close(); }
+});
+
+for (const scenario of ["no service", "no connector", "refresher offline", "same provider"] as const)
+  test(`Sprite replacement placement with ${scenario}`, async t => {
+    const { f, member, services, state, stored, launch } = await launcherFixture(t);
+    git(member.cwd, "init", "-q");
+    stored.run.members.unshift({ ...member, memberId: "prior", sessionId: "previous", status: "stopped", provider: "claude",
+      sprite: { name: "previous", cwd: SPRITE_WORK, scratch: SPRITE_SCRATCH } });
+    if (scenario === "no service") delete services.sprites;
+    if (scenario === "no connector") delete f.config.connectors.claude;
+    if (scenario === "refresher offline") member.provider = "antigravity";
+    f.config.members = { projects: ["other"], roles: ["scout"] };
+    state.ready = false;
+    await launch();
+    if (scenario === "same provider") {
+      assert.equal(member.status, "queued");
+      assert.equal(member.sprite?.cwd, SPRITE_WORK);
+      assert.match(stored.run.reason ?? "", /golden/);
+      assert.equal(state.sessions.length, 0);
+      delete services.sprites;
+      await launch();
+      assert.equal(state.saves.at(-1)?.sprite, undefined);
+    } else assert.ok(state.saves.every(saved => !saved.sprite));
+    assert.equal(member.status, "running");
+    assert.equal(member.sprite, undefined);
+    assert.deepEqual(state.hosts, [member.provider ?? stored.run.provider]);
+    assert.match(state.events.join(" "), /replacement.*host/);
+  });
 
 test("golden and count holds keep the same queued placement before a reservation", async t => {
   const { f, state, member, stored, launch } = await launcherFixture(t);
@@ -185,7 +352,7 @@ test("reservation is saved before the fork and reopening the launch store reuses
   member.scratchDirectory = SPRITE_SCRATCH;
   const header = { name: beforeFork, cwd: SPRITE_WORK, scratch: SPRITE_SCRATCH, dir: runnerDirectory(team.memberId) };
   state.failCreate = false;
-  state.background = { ...context, text: "New instructions", version: 3 };
+  slots.projectContexts.setContext(projectId, "New instructions", 1);
   sprites.plans = new MemberPlans(f.dir, f.key);
   sprites.operations = new SpriteLaunches(f.reopen(), new SpriteLaunchStore(f.dir, f.key), options);
   state.ready = false;
@@ -233,11 +400,12 @@ test("concurrent members return immediately and share a pending golden", async t
 test("model names can include a provider namespace without accepting host settings", () => {
   const modelProfile = { id: "model", label: "Model", provider: "claude", model: "family/model", effort: "high" } as const;
   const member = { cwd, prompt: "Read", modelProfile };
-  const plan = spritePlan(config, run, member, team, context);
-  const { argv } = memberSpec(plan, account, connectors, {}).spec;
+  const plan = spritePlan(config, run, member, team, context, {});
+  assert.ok(plan);
+  const { argv } = memberSpec(plan, account, connectors).spec;
   assert.equal(argv[argv.indexOf("--model") + 1], modelProfile.model);
   assert.throws(() => spritePlan({ ...config, agents: { claude: { command: "claude", args: ["--settings", "/fixture/options"] } } },
-    run, member, team, context), /unsupported Sprite argument/);
+    run, member, team, context, {}), /unsupported Sprite argument/);
 });
 
 test("one available host slot cannot admit two Sprite forks and a held launch releases it", async t => {
@@ -259,23 +427,15 @@ test("one available host slot cannot admit two Sprite forks and a held launch re
   assert.equal(await manager.withSpriteSlot("second", async () => "started"), "started");
 });
 
-test("A member whose assignment names other members' host workspaces stays on the host", () => {
-  const root = "/fixture/teams";
-  const own = root + "/run/members/b";
-  const scratchDirectory = root + "/run/scratch/b";
-  assert.equal(referencesHostWorkspaces(root, { cwd: own, scratchDirectory, prompt: `Work in ${own}; scratch ${scratchDirectory}` }), false);
-  assert.equal(referencesHostWorkspaces(root, { cwd: own, prompt: "Plan the work.", contextFeedback: `Inspect ${root}/run/members/a read-only.` }), true);
-  assert.equal(referencesHostWorkspaces(root, { cwd: own, prompt: `The original integration workspace is preserved at ${root}/run/integration.` }), true);
-  assert.equal(referencesHostWorkspaces(undefined, { cwd: own, prompt: `Inspect ${root}/run/members/a.` }), false);
-});
-
 test("configured host check and setup commands reach the Sprite as program names", () => {
   const runtime = "/fixture/runtime/bin/node", setup = "/fixture/runtime/bin/npm";
   const configured = { ...config, projects: [{ id: projectId, path: config.projects[0].path,
     team: { checks: [{ command: runtime, args: ["--test", "scripts/*.test.mjs"] }], setup: { command: setup, args: ["ci"] } } }] } as unknown as typeof config;
   const prompt = `Configured checks: ${runtime} --test scripts/*.test.mjs. Setup: ${setup} ci.`;
-  const plan = spritePlan(configured, run, { cwd, scratchDirectory, prompt, provider: "claude" }, team, context);
+  const plan = spritePlan(configured, run, { cwd, scratchDirectory, prompt, provider: "claude" }, team, context,
+    { checks: [{ command: runtime, args: ["--test"] }] });
+  assert.ok(plan);
   assert.match(plan.prompt, /Configured checks: node --test scripts\/\*\.test\.mjs\. Setup: npm ci\./);
-  const prepared = memberSpec(plan, account, connectors, { checks: [{ command: runtime, args: ["--test"] }] });
+  const prepared = memberSpec(plan, account, connectors);
   assert.doesNotMatch(JSON.stringify(prepared), /\/fixture\/runtime/);
 });

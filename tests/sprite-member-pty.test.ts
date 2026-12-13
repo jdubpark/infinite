@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
+import { readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { join } from "node:path";
 import { Duplex, PassThrough } from "node:stream";
 import test from "node:test";
 import { HookPayloadError, startHookServer } from "../packages/host/src/hooks.js";
@@ -17,7 +19,7 @@ const bootstrap: SpriteBootstrap = {
   token: randomUUID(), apiUrl: "https://example.invalid", apiVersion: "2026-12-01",
 };
 const hooks = { url: "", token: randomUUID(), teamRunId: randomUUID(), channelRun: () => 1 };
-const events = { started() {}, async flush() {}, checkpoint() {}, connected() {}, link() {} };
+const events = { started() {}, async flush() {}, checkpoint() {}, connected() {}, link() {}, missing() {} };
 const welcome: Welcome = { hello: { v: 2, lastApplied: 0, pending: [] } };
 const started = { k: "started", n: 1, t: 1, pid: 1720, cols: 80, rows: 24 } as const;
 const exit = { k: "x", n: 3, t: 3, code: 8, signal: null, lost: false, tailComplete: true, drain: "skipped" } as const;
@@ -48,6 +50,7 @@ test("the Sprite cursor covers flushed output before reconnect and the same PTY 
   const received: string[] = [], cursors: number[] = [], pids: number[] = [], connections: boolean[] = [];
   const links: { from: number; to: number; lost: boolean }[] = [], exits: SpriteExit[] = [];
   const pty = new SpritePty(bootstrap, hooks, {
+    ...events,
     started: pid => pids.push(pid),
     async flush() { entered(); await committed; },
     checkpoint(seq) { cursors.push(seq); if (seq === 5) done(); },
@@ -160,7 +163,29 @@ test("the worker only receives hooks for its team and live permission channel, w
   ]);
 });
 
-test("Scoped 404s keep the worker reconnecting until the host confirms loss with the organization token", { timeout: 10000 }, async t => {
+test("A missing ledger record closes the worker link without reporting a lost exit", { timeout: 5000 }, async t => {
+  const { dir, key } = await fixture(t);
+  let disconnected!: () => void;
+  const offline = new Promise<void>(resolve => { disconnected = resolve; });
+  let missing = 0;
+  const exits: SpriteExit[] = [];
+  const losses: boolean[] = [];
+  const pty = new SpritePty({ ...bootstrap, apiUrl: "http://127.0.0.1:1" }, hooks, {
+    ...events,
+    connected: up => { if (!up) disconnected(); },
+    link: change => losses.push(change.lost),
+    missing: () => { missing++; },
+  }, { stateDir: dir, key, memberId: randomUUID() });
+  t.after(() => pty.close());
+  pty.onExit(event => exits.push(event));
+  await offline;
+  assert.throws(() => pty.write("input"), /Sprite link closed/);
+  assert.equal(missing, 1);
+  assert.deepEqual(exits, []);
+  assert.deepEqual(losses, []);
+});
+
+test("An unreadable ledger and scoped 404s keep the worker reconnecting until the host confirms loss", { timeout: 10000 }, async t => {
   const { dir, key, host } = await fixture(t);
   const owner = { kind: "team-member", runId: hooks.teamRunId, memberId: randomUUID() } as const;
   const { name } = host.ledger.begin(owner);
@@ -186,10 +211,21 @@ test("Scoped 404s keep the worker reconnecting until the host confirms loss with
   await once(server, "listening");
   const address = server.address();
   assert.ok(address && typeof address !== "string");
-  const pty = new SpritePty({ ...bootstrap, name, apiUrl: "http://127.0.0.1:" + address.port }, hooks, events,
-    { stateDir: dir, key, memberId: owner.memberId });
+  const ledgerFile = join(dir, "sprites.sealed");
+  const sealed = readFileSync(ledgerFile);
+  writeFileSync(ledgerFile, "unreadable ledger");
+  let disconnected!: () => void;
+  const offline = new Promise<void>(resolve => { disconnected = resolve; });
+  const pty = new SpritePty({ ...bootstrap, name, apiUrl: "http://127.0.0.1:" + address.port }, hooks, {
+    ...events,
+    connected: up => { if (!up) disconnected(); },
+    missing: () => assert.fail("The ledger record still exists"),
+  }, { stateDir: dir, key, memberId: owner.memberId });
   t.after(() => { pty.close(); server.close(); });
   const ended = new Promise<SpriteExit>(resolve => pty.onExit(resolve));
+  assert.equal(await Promise.race([offline, ended]), undefined);
+  assert.equal(requests.length, 0);
+  writeFileSync(ledgerFile, sealed);
   assert.equal(await Promise.race([retried, ended]), undefined);
   assert.equal(await spriteCensus(runtime, source, owner), "unknown");
   assert.equal(host.ledger.get(name)?.state, "live");

@@ -29,6 +29,7 @@ interface WorkerEvents {
   checkpoint(seq: number): void;
   link(change: { from: number; to: number; lost: boolean }): void;
   connected(up: boolean): void;
+  missing(): void;
 }
 
 export interface SpriteExit {
@@ -72,17 +73,18 @@ async function forward(frame: HookRequest, signal: AbortSignal, hooks: WorkerHoo
 
 type HostLedger = { stateDir: string; key: Buffer; memberId: string };
 
-function attach(bootstrap: SpriteBootstrap, ledger: HostLedger, runId: string, settled: () => Promise<void>): SpriteLinkOptions["open"] {
+function attach(bootstrap: SpriteBootstrap, ledger: HostLedger, runId: string, endLink: (retired: boolean) => Promise<void>): SpriteLinkOptions["open"] {
   const { name, dir, token } = bootstrap;
   const api = new HttpSpritesApi(bootstrap, token);
   return async signal => {
     const record = SpriteLedger.lookup(ledger.stateDir, ledger.key, name);
-    if (record?.owner.kind !== "team-member" || record.owner.runId !== runId || record.owner.memberId !== ledger.memberId || record.state === "creating")
+    if (record && (record.owner.kind !== "team-member" || record.owner.runId !== runId || record.owner.memberId !== ledger.memberId || record.state === "creating"))
       throw new Error("The Sprite assignment does not match the host ledger");
-    if (record.state === "retiring" || record.state === "deleted") {
+    const retired = record?.state === "retiring" || record?.state === "deleted";
+    if (!record || retired) {
       await Promise.resolve();
-      if (!signal.aborted) await settled();
-      throw new Error("The host has retired the Sprite");
+      if (!signal.aborted) await endLink(retired);
+      throw new Error(retired ? "The host has retired the Sprite" : "The Sprite assignment is missing from the host ledger");
     }
     const session = await api.openExec(name, {
       signal, tty: false, user: "root", cwd: "/", argv: ["/usr/local/bin/node", RUNNER, "attach", "--dir", dir],
@@ -107,9 +109,14 @@ export class SpritePty {
   constructor(bootstrap: SpriteBootstrap, hooks: WorkerHooks, private readonly events: WorkerEvents, source: SpriteLinkOptions["open"] | HostLedger) {
     this.client = new SpriteLinkClient({
       epoch: bootstrap.epoch, outFrom: bootstrap.outFrom ?? 0,
-      open: typeof source === "function" ? source : attach(bootstrap, source, hooks.teamRunId, async () => {
+      open: typeof source === "function" ? source : attach(bootstrap, source, hooks.teamRunId, async retired => {
         this.close();
-        await this.finish({ exitCode: 1, lost: true, tailComplete: false }, Date.now());
+        if (retired) {
+          await this.finish({ exitCode: 1, lost: true, tailComplete: false }, Date.now());
+        } else {
+          this.connection({ state: "down" });
+          this.events.missing();
+        }
       }),
       onState: event => this.connection(event),
       onRecord: record => this.record(record),

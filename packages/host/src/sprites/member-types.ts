@@ -1,4 +1,5 @@
 import type { TeamRole } from "../team-role.js";
+import type { TeamMemberSavedWork } from "../team-state-schemas.js";
 import { SPRITE_HOME, SPRITE_WORK } from "./launch-spec.js";
 
 export const SPRITE_SCRATCH = SPRITE_HOME + "/scratch";
@@ -10,7 +11,9 @@ export interface SpriteMemberPlacement {
   cwd: typeof SPRITE_WORK;
   scratch: typeof SPRITE_SCRATCH;
   seed?: Pick<SpriteCollectManifest, "head" | "tree">;
+  applying?: Pick<SpriteCollectManifest, "head" | "tree">;
   applied?: Pick<SpriteCollectManifest, "head" | "tree">;
+  hostSave?: Exclude<TeamMemberSavedWork, { state: "lost" }>;
   scratchIssue?: "truncated" | "unavailable";
   collected?: Pick<SpriteCollectManifest, "head" | "tree">;
 }

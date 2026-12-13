@@ -7,6 +7,7 @@ import { initialAttention } from "@infinite/attention";
 import { Manager } from "../packages/host/src/manager.js";
 import { spriteCensus } from "../packages/host/src/process-census.js";
 import { SPRITE_WORK } from "../packages/host/src/sprites/launch-spec.js";
+import { SpriteLedger } from "../packages/host/src/sprites/ledger.js";
 import { assertHostRuntime, liveSessions } from "../packages/host/src/sprites/member-liveness.js";
 import { SPRITE_SCRATCH } from "../packages/host/src/sprites/member-types.js";
 import type { SpritesService } from "../packages/host/src/sprites/service.js";
@@ -49,8 +50,10 @@ test("A recovered Sprite holds one slot before its session exists and can claim 
 test("Host session admission counts unavailable Sprites from local state without calling the API", async t => {
   const { dir, key, host, team, name, runtime, state } = await member(t);
   host.ledger.markLive(name);
+  let now = Date.now();
+  const ledger = new SpriteLedger(dir, key, "test-", () => now);
   const manager = new Manager({ ...config, agents: {}, stateDir: dir, runDir: dir, maxSessions: 1 }, key, undefined,
-    { sprites: host as SpritesService });
+    { sprites: { ...host, ledger } as SpritesService });
   const id = randomUUID();
   const session = { id, runtime, team, projectId, cwd: dir, title: "Review", provider: "claude", createdAt: new Date().toISOString(),
     status: "running", contextVersion: 1, context: "", initialPrompt: "" };
@@ -62,7 +65,11 @@ test("Host session admission counts unavailable Sprites from local state without
   writeSealed(join(dir, "sessions", id, "meta.sealed"), key, id + ":meta", { session, fingerprint: randomUUID() });
   await assert.rejects(create(), /configured session limit/);
   assert.equal(probes, 0);
-  host.ledger.markDeleted(name);
+  ledger.markDeleted(name);
+  assert.equal(await manager.withSpriteSlot("new", async () => "admitted"), "admitted");
+  now += 41 * 24 * 60 * 60 * 1000;
+  ledger.markDeleted(name);
+  assert.equal(ledger.get(name), undefined);
   assert.equal(await manager.withSpriteSlot("new", async () => "admitted"), "admitted");
   assert.equal(probes, 0);
 });

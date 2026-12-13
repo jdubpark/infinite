@@ -1,5 +1,7 @@
 import { randomBytes } from "node:crypto";
-import { basename } from "node:path";
+import { realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, resolve } from "node:path";
 import { z } from "zod";
 import { codeModeEnabled } from "../code-mode.js";
 import { DEFAULT_HOOKS } from "../config.js";
@@ -53,22 +55,41 @@ function supported(provider: Provider): provider is MemberProvider {
 export function spritePlacement(
   config: Pick<SpritesConfig, "members" | "connectors"> | undefined, agyReady: boolean,
   run: Pick<TeamRun, "projectId" | "provider" | "replay">, member: Pick<TeamMember, "provider" | "role">,
+  inherited = false,
 ): boolean {
-  if (run.replay || !config?.members?.projects.includes(run.projectId)) return false;
-  if (!(config.members.roles ?? SPRITE_MEMBER_ROLES).some(role => role === member.role)) return false;
+  if (run.replay || !config) return false;
+  if (!inherited && (!config.members?.projects.includes(run.projectId) ||
+      !(config.members.roles ?? SPRITE_MEMBER_ROLES).some(role => role === member.role))) return false;
   const provider = member.provider ?? run.provider;
   if (!supported(provider)) return false;
   const { claude, agyCloudCode, agyUserInfo } = config.connectors;
   return provider === "claude" ? Boolean(claude) : Boolean(agyCloudCode && agyUserInfo && agyReady);
 }
 
-export function referencesHostWorkspaces(
-  workspaceDir: string | undefined, member: Pick<TeamMember, "cwd" | "prompt" | "contextFeedback" | "scratchDirectory">,
-): boolean {
-  if (!workspaceDir) return false;
-  let text = [member.prompt, member.contextFeedback].filter(Boolean).join("\n").replaceAll(member.cwd, "");
-  if (member.scratchDirectory) text = text.replaceAll(member.scratchDirectory, "");
-  return text.includes(workspaceDir);
+function referencesHostPath(config: Config, text: string) {
+  const roots = new Set<string>();
+  for (const path of [config.stateDir, config.runDir, config.socketDir, config.teams?.workspaceDir,
+    ...config.projects.map(project => project.path), homedir()]) {
+    if (!path) continue;
+    roots.add(resolve(path));
+    try { roots.add(realpathSync.native(path)); } catch {}
+  }
+  roots.delete("/");
+  for (const root of roots) {
+    for (let index = text.indexOf(root); index !== -1; index = text.indexOf(root, index + 1)) {
+      if (index && /[\p{L}\p{N}_.-]/u.test(text[index - 1]) && !/^-[a-zA-Z]$/.test(text.slice(index - 2, index))) continue;
+      const end = index + root.length;
+      if (!/[\p{L}\p{N}_.-]/u.test(text[end] ?? "") ||
+          text[end] === "." && !/[\p{L}\p{N}_-]/u.test(text[end + 1] ?? "")) return true;
+    }
+  }
+  return false;
+}
+
+function checkCredentials(visible: object) {
+  const encoded = JSON.stringify(visible);
+  if (findSecret(visible, { token: "", url: "" }) || /fm2_[A-Za-z0-9_-]{16,}/.test(encoded))
+    throw new Error("Sprite launch contains private credentials");
 }
 
 function guestProfile(provider: MemberProvider, profile: AgentProfile): AgentProfile {
@@ -112,7 +133,7 @@ export function spriteArgv(
 export function spritePlan(
   config: Config, run: Pick<TeamRun, "provider" | "projectId" | "workspace"> & { members?: Pick<TeamMember, "cwd" | "scratchDirectory">[] },
   member: Pick<TeamMember, "provider" | "modelProfile" | "prompt" | "cwd" | "scratchDirectory">, team: TeamAssignment,
-  context: ReturnType<ProjectContexts["snapshot"]>, channel?: Pick<HeadlessPermissionChannel, "admit">,
+  context: ReturnType<ProjectContexts["snapshot"]>, teamContext: object, channel?: Pick<HeadlessPermissionChannel, "admit">,
 ) {
   const provider = member.provider ?? run.provider;
   if (!supported(provider)) throw new Error("Unsupported Sprite provider");
@@ -143,13 +164,32 @@ export function spritePlan(
     for (const root of roots) if (!SPRITE_WORK.startsWith(root + "/")) value = mapRoot(value, root, SPRITE_WORK);
     return value;
   }
-  return { provider, profile, context, headless, codeMode, hooks, team, projectId: run.projectId, guestText, prompt: guestText(prompt) };
+  const guestPrompt = guestText(prompt);
+  const hostContext = { ...teamContext, cwd: SPRITE_WORK, scratchDirectory: SPRITE_SCRATCH };
+  const commandFields: string[] = [];
+  const visible = [guestPrompt];
+  const guestContext = z.json().parse(JSON.parse(JSON.stringify(hostContext), (key, value) => {
+    if (key.includes("/")) visible.push(key);
+    if (value && typeof value.command === "string") {
+      commandFields.push(value.command);
+      if (Array.isArray(value.args)) for (const arg of value.args) if (typeof arg === "string") commandFields.push(arg);
+    }
+    if (typeof value !== "string") return value;
+    let text = guestText(value);
+    if (key === "command" && text.startsWith("/") && !text.startsWith(SPRITE_WORK + "/")) text = basename(text);
+    visible.push(text);
+    return text;
+  }));
+  checkCredentials({ prompt: guestPrompt, context: guestContext });
+  if (referencesHostPath(config, visible.join("\n"))) return;
+  for (const field of commandFields) assertGuestPaths(field);
+  return { provider, profile, context, headless, codeMode, hooks, team, projectId: run.projectId, guestContext, prompt: guestPrompt };
 }
 
-export type SpritePlan = ReturnType<typeof spritePlan>;
+export type SpritePlan = NonNullable<ReturnType<typeof spritePlan>>;
 
-export function memberSpec(plan: SpritePlan, user: SpriteUser, connectors: SpritesConfig["connectors"], teamContext: object) {
-  const { provider, profile, hooks, team, codeMode, prompt } = plan;
+export function memberSpec(plan: SpritePlan, user: SpriteUser, connectors: SpritesConfig["connectors"]) {
+  const { provider, profile, hooks, team, codeMode, prompt, guestContext: context } = plan;
   const argv = spriteArgv(provider, profile, prompt, team, hooks, plan.headless?.record.channel ? 1 : false, codeMode);
   const env: SpriteLaunchSpec["env"] = assignmentEnvironment(team, provider);
   addProjectIdToLaunchEnv(env, plan.projectId);
@@ -166,22 +206,8 @@ export function memberSpec(plan: SpritePlan, user: SpriteUser, connectors: Sprit
     gateways.push({ env: "CLOUD_CODE_URL", connector: connectors.agyCloudCode },
       { env: "USER_INFO_OVERRIDE_URL", connector: connectors.agyUserInfo, suffix: "/oauth2/v2/userinfo" });
   }
-  const context = z.json().parse(JSON.parse(JSON.stringify({
-    ...teamContext, cwd: SPRITE_WORK, scratchDirectory: SPRITE_SCRATCH,
-  }, (key, value) => {
-    if (typeof value !== "string") return value;
-    const text = plan.guestText(value);
-    if (key === "command" && text.startsWith("/") && !text.startsWith(SPRITE_WORK + "/")) return basename(text);
-    return text;
-  })));
-  const visible = { argv, env, context };
-  const encoded = JSON.stringify(visible, (key, value) => {
-    assertGuestPaths(key);
-    if (typeof value === "string") assertGuestPaths(value);
-    return value;
-  });
-  if (findSecret(visible, { token: "", url: "" }) || /fm2_[A-Za-z0-9_-]{16,}/.test(encoded))
-    throw new Error("Sprite launch contains private credentials");
+  for (const path of [SPRITE_WORK, SPRITE_TMP, SPRITE_SCRATCH, ...Object.values(env)]) if (path) assertGuestPaths(path);
+  checkCredentials({ argv, env });
   const spec = spriteLaunchSpecSchema.parse({
     argv, cwd: SPRITE_WORK, scratch: SPRITE_TMP, provider, env, gateways,
     ...DEFAULT_TERMINAL_SIZE, user, hookToken: randomBytes(32).toString("base64url"),

@@ -108,10 +108,7 @@ import InfiniteCore
 }
 
 enum AccountPalette {
-    private static func hex(_ value: UInt32) -> Color {
-        Color(red: Double((value >> 16) & 0xff) / 255, green: Double((value >> 8) & 0xff) / 255, blue: Double(value & 0xff) / 255)
-    }
-    static let blue = hex(0x3987E5), yellow = hex(0xC98500), violet = hex(0x9085E9), aqua = hex(0x199E70), orange = hex(0xD95926)
+    static let blue = Palette.blue, yellow = Palette.accent, violet = Palette.paused, aqua = Palette.review, orange = Palette.attention
     private static let known: [String: Color] = ["deepseek": blue, "meta": yellow, "claude": violet, "codex": aqua]
     private static let slots: [Color] = [blue, yellow, violet, aqua, orange]
     static func colors(for accounts: [String]) -> [String: Color] {
@@ -240,7 +237,7 @@ private struct OverviewSection: View {
                         if let previous { Text("vs \(previous)").foregroundStyle(.secondary) }
                     }
                     .font(.caption.weight(.medium)).padding(.horizontal, 9).padding(.vertical, 4)
-                    .background(Color.primary.opacity(0.06), in: Capsule())
+                    .background(Palette.text.opacity(0.06), in: Capsule())
                     .help("Metered spend this month against \(overview.month.previous.label) last month")
                 } else {
                     Text("first month").font(.caption).foregroundStyle(.tertiary)
@@ -280,7 +277,7 @@ struct DailyChart: View {
             }
             if let selectedRow {
                 RuleMark(x: .value("Day", selectedRow.day, unit: .day))
-                    .foregroundStyle(Color.primary.opacity(0.18)).lineStyle(StrokeStyle(lineWidth: 1))
+                    .foregroundStyle(Palette.text.opacity(0.18)).lineStyle(StrokeStyle(lineWidth: 1))
                     .annotation(position: .top, alignment: .center, spacing: 8, overflowResolution: .init(x: .fit(to: .chart), y: .disabled)) { tooltip(selectedRow) }
             }
         }
@@ -398,7 +395,7 @@ private struct PlanFeeEditor: View {
         .buttonStyle(.plain)
         .help("Change the monthly fee for \(account.id)")
         .accessibilityLabel("Edit \(account.id) monthly fee")
-        .popover(isPresented: $open, arrowEdge: .bottom) { editor }
+        .popover(isPresented: $open, arrowEdge: .bottom) { editor.ayuDark() }
     }
     private var editor: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -484,7 +481,7 @@ private struct ProjectRowView: View {
                 Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(.tertiary)
             }
             .padding(.horizontal, 10).padding(.vertical, 9).contentShape(Rectangle())
-            .background(hovering ? Color.primary.opacity(0.06) : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .background(hovering ? Palette.hover : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }

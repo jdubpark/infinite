@@ -96,13 +96,13 @@ struct MissionStartBox: View {
                 Button { group = item.id } label: { Text(label(item)) }
             }
         } label: { Label(app.projectGroups.group(group).map(label) ?? "Project", systemImage: "folder") }
-            .menuStyle(.borderlessButton).font(.callout).tint(.secondary).fixedSize()
+            .menuStyle(.borderlessButton).font(.callout).tint(Palette.secondary).fixedSize()
             .accessibilityLabel("Project")
     }
     @ViewBuilder private var notes: some View {
         if pending {
             HStack(spacing: 10) {
-                Image(systemName: "clock.badge.questionmark").foregroundStyle(.orange)
+                Image(systemName: "clock.badge.questionmark").foregroundStyle(Palette.attention)
                 Text("“\(pendingSummary)” was sent but not confirmed. Check the board before starting another.").lineLimit(2)
                 Spacer()
                 Button("Clear…") {
@@ -218,7 +218,7 @@ struct BoardRow: View {
             }
         }
         .padding(.horizontal, 10).padding(.vertical, 8)
-        .background(hovering && opens ? Color.primary.opacity(0.06) : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(hovering && opens ? Palette.hover : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .onHover { hovering = $0 }
         .help(opens ? [item.statusLabel, caption].joined(separator: " · ") : "Goals open from the CLI or the phone app.")
     }
@@ -229,7 +229,7 @@ struct BoardRow: View {
                     if let team { StatusGlyph(team: team) } else { StatusGlyph(item: item) }
                     VStack(alignment: .leading, spacing: 2) {
                         Text(item.title).lineLimit(1).foregroundStyle(item.column == .ended ? .secondary : .primary)
-                        Text(caption).font(.caption).foregroundStyle(item.column == .needsInput && item.status == "blocked" ? Palette.error : .secondary)
+                        Text(caption).font(.caption).foregroundStyle(item.column == .needsInput && item.status == "blocked" ? Palette.error : Palette.secondary)
                             .lineLimit(1).truncationMode(.tail)
                     }
                     Spacer(minLength: 12)

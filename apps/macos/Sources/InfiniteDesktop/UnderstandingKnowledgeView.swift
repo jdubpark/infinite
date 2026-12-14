@@ -50,12 +50,12 @@ struct UnderstandingKnowledgeView: View {
             .padding(.horizontal, 18).padding(.vertical, 12)
             if !error.isEmpty {
                 HStack {
-                    Text(error).font(.caption).foregroundStyle(.orange)
+                    Text(error).font(.caption).foregroundStyle(Palette.attention)
                     if catalogConflict { Button("Reload latest catalog") { Task { await load(); catalogConflict = false } } }
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 18).padding(.bottom, 8)
             }
             if !retryRoute.isEmpty, let retryBody {
-                HStack { Text("A mutation response was uncertain.").font(.caption).foregroundStyle(.orange); Button("Retry same request") { Task { await performMutation(path: retryRoute, body: retryBody) } }.disabled(mutationInFlight || !app.connected) }
+                HStack { Text("A mutation response was uncertain.").font(.caption).foregroundStyle(Palette.attention); Button("Retry same request") { Task { await performMutation(path: retryRoute, body: retryBody) } }.disabled(mutationInFlight || !app.connected) }
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 18).padding(.bottom, 8)
             }
             HStack(spacing: 0) {
@@ -92,7 +92,7 @@ struct UnderstandingKnowledgeView: View {
         .onChange(of: selectedComponent) { _, id in if !id.isEmpty { Task { await loadComponent(id) } } }
         .sheet(item: $editor) { draft in
             KnowledgeEditorSheet(app: app, group: group, catalogRevision: { catalogRevision }, catalog: catalog, overview: overview, components: index, draft: draft,
-                onSaved: { await load() })
+                onSaved: { await load() }).ayuDark()
         }
     }
 
@@ -675,13 +675,13 @@ private struct KnowledgeEditorSheet: View {
             }
             .disabled(saving || deliveryUnknown)
             if conflict {
-                Text("The catalog changed. Your draft is preserved. Reload the latest catalog, review it, then explicitly resubmit with a new request ID.").font(.caption).foregroundStyle(.orange)
+                Text("The catalog changed. Your draft is preserved. Reload the latest catalog, review it, then explicitly resubmit with a new request ID.").font(.caption).foregroundStyle(Palette.attention)
                 HStack {
                     Button("Reload latest") { Task { await onSaved(); error = "Latest catalog loaded. Your draft remains open; review the latest catalog before resubmitting." } }
                     Button("Resubmit draft") { Task { await save(newRequestID: UUID().uuidString.lowercased()) } }
                 }.disabled(saving || deliveryUnknown || !app.connected || !app.isOwner)
             }
-            if !error.isEmpty { Text(error).font(.caption).foregroundStyle(.orange).textSelection(.enabled) }
+            if !error.isEmpty { Text(error).font(.caption).foregroundStyle(Palette.attention).textSelection(.enabled) }
             if deliveryUnknown, let lastRequest {
                 Button("Retry same request") { Task { await send(path: lastRequest.path, body: lastRequest.body) } }.disabled(saving || !app.connected || !app.isOwner)
             }

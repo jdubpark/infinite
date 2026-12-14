@@ -128,6 +128,70 @@ private actor ControlCallTracker {
         XCTAssertEqual(app.projectFilter, "proj-1")
     }
 
+    func testSwarmPrioritizesInputAndKeepsTheChosenRunAcrossSessionNavigation() async {
+        var deps = AppModelDependencies.live
+        deps.loadProfiles = { ([], "") }
+        let app = AppModel(deps: deps)
+        let active = TeamRun(.object(["id": .string("active"), "status": .string("implementing"), "revision": .number(2)]))
+        let review = TeamRun(.object(["id": .string("review"), "status": .string("ready-for-review")]))
+        let waiting = TeamRun(.object([
+            "id": .string("waiting"), "status": .string("implementing"), "revision": .number(1),
+            "members": .array([.object(["revision": .number(1), "memberId": .string("member"),
+                                       "sessionId": .string("worker"), "status": .string("running")])])
+        ]))
+        app.teams = [review, active, waiting]
+        app.sessions = [AgentSession(value: .object([
+            "id": .string("worker"), "status": .string("running"), "attention": .object(["state": .string("needs-you")])
+        ]))]
+        app.showSwarm()
+        XCTAssertEqual(app.selectedTeamID, "waiting")
+        app.showSwarm(team: active.id)
+        app.teams = [waiting, review, active]
+        XCTAssertEqual(app.selectedTeamID, "active")
+        app.openSession("other")
+        XCTAssertNil(app.selectedTeamID)
+        app.showSwarm()
+        XCTAssertEqual(app.selectedTeamID, "active")
+        app.showSwarm(team: review.id)
+        XCTAssertEqual(app.selectedTeamID, "review")
+        app.teams = [active, waiting]
+        XCTAssertEqual(app.selectedTeamID, "waiting")
+        app.teams = []
+        XCTAssertEqual(app.route, .swarm(nil))
+        app.teams = [review]
+        XCTAssertEqual(app.selectedTeamID, "review")
+        await app.connect()
+        app.teams = [review, active, waiting]
+        app.showSwarm()
+        XCTAssertEqual(app.selectedTeamID, "active")
+    }
+
+    func testGoalManagedRunAcceptsDecisionAnswersWithoutDirectSteering() async {
+        actor Requests {
+            var paths: [String] = []
+            func record(_ path: String) { paths.append(path) }
+        }
+        let requests = Requests()
+        let decision = JSON.object(["id": .string("scope"), "revision": .number(1)])
+        let team = TeamRun(.object([
+            "id": .string("child"), "status": .string("needs-input"), "revision": .number(1),
+            "goal": .object(["id": .string("goal")]), "decisions": .array([decision])
+        ]))
+        let model = TeamModel(run: team, client: makeClient(), role: "owner") { _, path, body in
+            if body != nil { await requests.record(path) }
+            return team.value
+        }
+        model.setDisplayVisible(true)
+        await model.poll()
+        XCTAssertTrue(model.canAnswer)
+        XCTAssertFalse(model.canSteer)
+        model.direction = "Revise the plan"
+        await model.steer()
+        await model.answer(decision, text: "Use the existing scope")
+        let paths = await requests.paths
+        XCTAssertEqual(paths, ["/teams/child/decisions/scope/answer"])
+    }
+
     func testHostConnectionStateEnforcesConnectedConnectingMutualExclusion() {
         let disconnected = HostConnectionState.disconnected()
         XCTAssertFalse(disconnected.isConnected)

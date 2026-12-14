@@ -484,17 +484,36 @@ struct PromptEditor: NSViewRepresentable {
     var transparent = false
     var submit: () -> Void
     func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView scroll: NSScrollView, context: Context) -> CGSize? {
+        guard let lines = context.environment.lineLimit, proposal.height == nil,
+              let width = proposal.width, width.isFinite, let view = scroll.documentView as? DraftTextView,
+              let font = view.font, let container = view.textContainer else { return nil }
+        let inset = view.textContainerInset
+        let available = max(1, width - 2 * (inset.width + container.lineFragmentPadding))
+        let lineHeight = ceil(font.ascender - font.descender + font.leading)
+        let limit = lineHeight * CGFloat(lines)
+        let content = text.isEmpty || text.hasSuffix("\n") ? text + " " : text
+        let bounds = (content as NSString).boundingRect(with: CGSize(width: available, height: limit),
+                                                       options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font])
+        return CGSize(width: width, height: 2 * inset.height + min(limit, max(lineHeight, ceil(bounds.height))))
+    }
     func makeNSView(context: Context) -> NSScrollView {
         let textView = DraftTextView(); textView.delegate = context.coordinator
         textView.font = .systemFont(ofSize: 14); textView.isRichText = false
         textView.isAutomaticQuoteSubstitutionEnabled = false; textView.isAutomaticDashSubstitutionEnabled = false
         textView.isAutomaticTextReplacementEnabled = false; textView.isAutomaticSpellingCorrectionEnabled = false
-        textView.backgroundColor = NSColor.textBackgroundColor; textView.drawsBackground = !transparent
+        textView.textColor = NSColor(Palette.text)
+        textView.insertionPointColor = NSColor(Palette.accent)
+        textView.selectedTextAttributes = [.backgroundColor: NSColor(Palette.textSelection), .foregroundColor: NSColor(Palette.text)]
+        textView.backgroundColor = NSColor(Palette.surface)
+        textView.drawsBackground = !transparent
         textView.textContainerInset = NSSize(width: 10, height: 12)
         textView.autoresizingMask = [.width]; textView.isVerticallyResizable = true
         textView.textContainer?.widthTracksTextView = true
         textView.onSubmit = { context.coordinator.parent.submit() }
         let scroll = NSScrollView(); scroll.documentView = textView; scroll.hasVerticalScroller = true
+        scroll.backgroundColor = textView.backgroundColor
+        scroll.autohidesScrollers = context.environment.lineLimit != nil
         scroll.drawsBackground = !transparent; scroll.borderType = .noBorder
         return scroll
     }
@@ -504,7 +523,7 @@ struct PromptEditor: NSViewRepresentable {
         if view.string != text { view.string = text }
         view.isEditable = editable
         view.placeholder = placeholder
-        view.canSubmit = enabled
+        view.canSubmit = enabled && context.environment.isEnabled
     }
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: PromptEditor
@@ -522,7 +541,7 @@ struct PromptEditor: NSViewRepresentable {
             super.draw(rect)
             guard string.isEmpty, !placeholder.isEmpty, let font else { return }
             let origin = NSPoint(x: textContainerInset.width + (textContainer?.lineFragmentPadding ?? 0), y: textContainerInset.height)
-            placeholder.draw(at: origin, withAttributes: [.font: font, .foregroundColor: NSColor.placeholderTextColor])
+            placeholder.draw(at: origin, withAttributes: [.font: font, .foregroundColor: NSColor(Palette.secondary)])
         }
         override func keyDown(with event: NSEvent) {
             if event.keyCode == 36, !event.modifierFlags.contains(.shift), !hasMarkedText() {

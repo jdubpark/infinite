@@ -32,7 +32,7 @@ struct CmuxWorkspaceView: View {
                 Image(systemName: model.catalogDisplayStale ? "wifi.exclamationmark" : "info.circle")
                 Text(model.catalogDisplayStale ? (model.catalogLoaded ? "Catalog is stale · last received data remains visible." : "Can't reach the server · the terminal catalog hasn't loaded.") : model.notice)
                     .textSelection(.enabled).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
-            }.font(.caption).padding(.horizontal, 10).frame(height: 44).background(Color.accentColor.opacity(0.06))
+            }.font(.caption).padding(.horizontal, 10).frame(height: 44).background(Palette.accent.opacity(0.06))
             if !model.connected && !model.connecting && !model.hasConnected {
                 VStack(alignment: .leading, spacing: 16) {
                     Text("Your server’s real terminals").font(.title2.weight(.medium))
@@ -50,8 +50,8 @@ struct CmuxWorkspaceView: View {
                 }
             }
         }
-        .sheet(isPresented: $showingConnection) { CmuxConnectSheet(model: model, isPresented: $showingConnection) }
-        .sheet(isPresented: $showingCreate) { CmuxCreateSheet(model: model, isPresented: $showingCreate) }
+        .sheet(isPresented: $showingConnection) { CmuxConnectSheet(model: model, isPresented: $showingConnection).ayuDark() }
+        .sheet(isPresented: $showingCreate) { CmuxCreateSheet(model: model, isPresented: $showingCreate).ayuDark() }
         .alert("Terminate this server terminal?", isPresented: Binding(get: { terminateID != nil }, set: { if !$0 { terminateID = nil } })) {
             Button("Cancel", role: .cancel) { terminateID = nil }
             Button("Terminate terminal", role: .destructive) { if let id = terminateID { Task { await model.terminate(id) } }; terminateID = nil }
@@ -72,7 +72,7 @@ struct CmuxWorkspaceView: View {
                     Text("An earlier creation is unconfirmed.").font(.caption)
                     Button("Retry same creation") { Task { await model.retryCreation() } }.disabled(model.busy || !model.connected || !model.creationReceiptLoaded)
                     Button("Clear after checking catalog") { model.clearCreationAfterReview() }.font(.caption).disabled(model.busy)
-                }.padding(8).background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
+                }.padding(8).background(Palette.attention.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
             }
             ScrollView {
                 LazyVStack(spacing: 5) {
@@ -80,14 +80,14 @@ struct CmuxWorkspaceView: View {
                         Button { Task { await model.select(terminal.id) } } label: {
                             VStack(alignment: .leading, spacing: 5) {
                                 HStack {
-                                    Circle().fill(terminal.running ? Color.green : Color.secondary).frame(width: 6, height: 6)
+                                    Circle().fill(terminal.running ? Palette.connected : Palette.muted).frame(width: 6, height: 6)
                                     Text(terminal.title).font(.system(size: 12, weight: .medium)).lineLimit(1)
                                 }
                                 Text(terminal.workspace).font(.caption).lineLimit(1)
                                 Text(terminal.cwd.isEmpty ? "Working directory unavailable" : terminal.cwd).font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle)
                                 Text(terminal.status).font(.system(size: 10)).foregroundStyle(.secondary)
                             }.frame(maxWidth: .infinity, alignment: .leading).padding(9)
-                                .background(model.selectedID == terminal.id ? Color.accentColor.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+                                .background(model.selectedID == terminal.id ? Palette.selection : Color.clear, in: RoundedRectangle(cornerRadius: 6))
                                 .contentShape(Rectangle())
                         }.buttonStyle(.plain).disabled(model.busy)
                             .contextMenu { Button("Terminate terminal…", role: .destructive) { terminateID = terminal.id }.disabled(!model.connected || model.busy) }
@@ -126,7 +126,7 @@ struct CmuxWorkspaceView: View {
                 Divider()
                 if model.draft.pendingID != nil && !model.sending {
                     HStack {
-                        Text("Pending send · no delivery receipt").font(.caption).foregroundStyle(.orange)
+                        Text("Pending send · no delivery receipt").font(.caption).foregroundStyle(Palette.attention)
                         Spacer()
                         Button("Clear after checking terminal") { model.clearPendingAfterReview() }.disabled(model.sending)
                     }.padding(.horizontal, 12).padding(.vertical, 8)

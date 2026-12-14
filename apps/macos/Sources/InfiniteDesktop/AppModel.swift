@@ -66,11 +66,20 @@ struct TeamResumeFailure: Equatable {
 
 enum WorkspaceRoute: Equatable {
     case home
+    case swarm(String?)
     case understanding
     case cost
     case mission(String)
     case team(id: String, fromMission: String?)
     case sessions
+
+    var teamID: String? {
+        switch self {
+        case .team(let id, _): return id
+        case .swarm(let id): return id
+        default: return nil
+        }
+    }
 }
 
 enum HostConnectionState: Equatable {
@@ -118,6 +127,9 @@ enum HostConnectionState: Equatable {
     }
     @Published var me: JSON = .null
     @Published var sessions: [AgentSession] = []
+    var sessionsByID: [String: AgentSession] {
+        Dictionary(sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    }
     private var sessionList = SessionList()
     @Published var resources: JSON = .null
     @Published var selectedID: String? { didSet { if selectedID != oldValue { mount(selectedID) } } }
@@ -131,11 +143,17 @@ enum HostConnectionState: Equatable {
     @Published var showingPair = false
     @Published var showingCreate = false
     @Published var pendingCreation = DraftRecord()
-    @Published var teams: [TeamRun] = []
+    @Published var teams: [TeamRun] = [] {
+        didSet {
+            if showingSwarm, !teams.contains(where: { $0.id == selectedTeamID }) { showSwarm() }
+        }
+    }
+    private var lastSwarmID: String?
     @Published var route: WorkspaceRoute = .home {
         didSet {
             guard route != oldValue else { return }
-            if case .team(let oldTeam, _) = oldValue { pruneTeamModel(oldTeam) }
+            if case .swarm(let id) = route { lastSwarmID = id }
+            if let oldTeam = oldValue.teamID { pruneTeamModel(oldTeam) }
             if case .mission(let oldMission) = oldValue { pruneMissionModel(oldMission) }
         }
     }
@@ -187,7 +205,8 @@ enum HostConnectionState: Equatable {
     var showingHome: Bool { route == .home }
     var showingCost: Bool { route == .cost }
     var showingUnderstanding: Bool { route == .understanding }
-    var selectedTeamID: String? { if case .team(let id, _) = route { return id }; return nil }
+    var selectedTeamID: String? { route.teamID }
+    var showingSwarm: Bool { if case .swarm = route { return true }; return false }
     var selectedMissionID: String? { if case .mission(let id) = route { return id }; return nil }
     var teamOpenedFrom: String? { if case .team(_, let mission) = route { return mission }; return nil }
 
@@ -298,6 +317,7 @@ enum HostConnectionState: Equatable {
         sessions = []; sessionList = SessionList(); resources = .null; me = .null
         pendingCreation = DraftRecord(); pendingTeamCreation = DraftRecord(); pendingMissionCreation = DraftRecord()
         teams = []; projectFilter = nil; route = .home; teamModels.removeAll(); teamResumeFailures = [:]; teamsFresh = false
+        lastSwarmID = nil
         projectGroups = .empty; board = .empty; boardFresh = false; boardError = ""; missionModels.removeAll(); cost = nil
         halt = .clear; haltRetryAt = .distantPast
         understandingWorkspaceID = nil
@@ -467,6 +487,14 @@ enum HostConnectionState: Equatable {
         projectFilter = project
         route = .home
     }
+    func showSwarm(team id: String? = nil) {
+        let current = id ?? selectedTeamID ?? lastSwarmID
+        if let current, teams.contains(where: { $0.id == current }) {
+            route = .swarm(current)
+        } else {
+            route = .swarm(SwarmIndex(teams: teams, sessions: sessionsByID).firstID)
+        }
+    }
     func openMission(_ id: String) {
         route = .mission(id)
     }
@@ -614,7 +642,10 @@ enum HostConnectionState: Equatable {
         guard generation == connectionGeneration else { return }
         await refresh(); if generation == connectionGeneration {
             let id = result["id"].string
-            if !id.isEmpty { openTeam(id) }
+            if !id.isEmpty {
+                if showingSwarm && teams.contains(where: { $0.id == id }) { showSwarm(team: id) }
+                else { openTeam(id) }
+            }
             showingCreateTeam = false
         }
     }

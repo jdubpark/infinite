@@ -1,0 +1,222 @@
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Readable } from "node:stream";
+import { text as readText } from "node:stream/consumers";
+import type { TestContext } from "node:test";
+import { WebSocketServer } from "ws";
+import { HttpSpritesApi } from "../packages/host/src/sprites/api.js";
+import { SpriteBudget } from "../packages/host/src/sprites/budget.js";
+import { spritesConfigSchema } from "../packages/host/src/sprites/config.js";
+import { GoldenSprites } from "../packages/host/src/sprites/golden.js";
+import type { LaunchRequest } from "../packages/host/src/sprites/launch-store.js";
+import { SPRITE_HOME, SPRITE_WORK } from "../packages/host/src/sprites/launch-spec.js";
+import { SpriteLedger, spriteOwnerLabel } from "../packages/host/src/sprites/ledger.js";
+import type { SpriteHost } from "../packages/host/src/sprites/service.js";
+
+export const base = "a".repeat(40);
+export const image = { commit: "b".repeat(40), lockHash: "c".repeat(64), claudeVersion: "2.1.325", nodeVersion: "22.23.1" };
+export const account = { uid: 1201, gid: 1202, home: SPRITE_HOME, name: "agent" } as const;
+export const started = { k: "started", n: 1, t: 123456, pid: 42, cols: 80, rows: 30 };
+export const token = "fm2_" + randomBytes(32).toString("hex");
+export const hookToken = randomBytes(32).toString("hex");
+export const providerInput = "provider-input-" + randomBytes(12).toString("hex");
+export const teamInput = "context-" + randomBytes(12).toString("hex");
+export const seed = ({ snapshot }: { snapshot?: string }) => Readable.from([snapshot ? "changed-files" : "delta-bundle"]);
+
+export function request(source: string, memberId = "member"): LaunchRequest {
+  return {
+    owner: { kind: "team-member", runId: "run", memberId }, source, seed: { baseCommit: base },
+    spec: {
+      user: account, argv: ["claude", "-p", providerInput], provider: "claude", env: {},
+      hookToken, cwd: SPRITE_WORK, scratch: SPRITE_HOME + "/scratch", cols: 80, rows: 30,
+    },
+    context: { brief: teamInput },
+  };
+}
+
+type Command = { user: string; argv: string[]; cwd?: string; env?: Record<string, string>; max_output_bytes?: number };
+type Wire = { method: string; url: string; body?: unknown };
+type Sprite = { name: string; status: string; labels: string[]; config?: { auto_idle?: boolean } };
+export function publicOnly(value: unknown) {
+  const text = JSON.stringify(value);
+  for (const secret of [token, hookToken, providerInput, teamInput]) assert.ok(!text.includes(secret), "private value in public output");
+}
+
+export async function fixture(t: TestContext, smoke?: true) {
+  const dir = mkdtempSync(join(tmpdir(), "sprite-launch-"));
+  const key = randomBytes(32);
+  const config = spritesConfigSchema.parse({
+    tokenPath: join(dir, "token"), namePrefix: "test-",
+    pricing: { cpuPerHour: 1, ramPerGibHour: 1, hotStoragePerGibHour: 1, coldStoragePerGibHour: 1 },
+  });
+  const calls: Wire[] = [];
+  const commands: Command[] = [];
+  const streams: { command: Command; bytes: Buffer }[] = [];
+  const errors: unknown[] = [];
+  const sprites = new Map<string, Sprite>();
+  const services = new Map<string, unknown>();
+  const checkpoints = new Map<string, string>();
+  const state = {
+    out: JSON.stringify(started) + "\n", logs: "ENOENT " + [token, hookToken, providerInput, teamInput].join(" "),
+    workerToken: randomBytes(24).toString("hex"), denyLabels: false, loseForkReply: false, refuseService: false, hasBase: false, denyDelete: false,
+    forkErrors: [] as number[], beforeFork: async (_name: string) => {}, onFork: (_name: string) => {},
+    stopErrors: [] as number[], stopEvent: undefined as Record<string, unknown> | undefined,
+    execExit: (_command: Command) => 0,
+  };
+  const server = createServer(async (req, res) => {
+    try {
+      assert.ok(req.headers.authorization === "Bearer " + token);
+      assert.equal(req.headers["sprites-api-beta"], config.apiVersion);
+      const method = req.method!;
+      const url = new URL(req.url!, "http://127.0.0.1");
+      const raw = method === "PUT" || method === "POST" ? await readText(req) : "";
+      const body: unknown = raw ? JSON.parse(raw) : undefined;
+      calls.push({ method, url: req.url!, body });
+      const reply = (value: unknown, status = 200) => res.writeHead(status).end(JSON.stringify(value) + "\n");
+      const ok = () => reply({ type: "info", data: "complete" });
+      const empty = () => res.writeHead(204).end();
+      if (url.pathname === "/v1/tokens/attenuate" && method === "POST") {
+        reply({ token: state.workerToken });
+        return;
+      }
+      if (url.pathname === "/v1/usage") {
+        reply({ ...Object.fromEntries(url.searchParams), partial: false, usage: [] });
+        return;
+      }
+      const [, version, resource, name, action, sub, suffix] = url.pathname.split("/");
+      assert.equal(version, "v1");
+      assert.equal(resource, "sprites");
+      const sprite = sprites.get(name);
+      if (!name && method === "GET") {
+        reply({ sprites: [...sprites.values()], has_more: false, next_continuation_token: null });
+      } else if (!name && method === "POST") {
+        const { name: created, labels, config } = body as Sprite;
+        const source = { name: created, status: "running", labels, config };
+        sprites.set(created, source);
+        reply(source, 201);
+      } else if (!sprite) {
+        reply({ error: token }, 404);
+      } else if (!action && method === "GET") reply(sprite);
+      else if (!action && method === "PUT") {
+        const { labels, config } = body as Sprite;
+        if (labels && state.denyLabels) { reply({ error: token }, 403); return; }
+        if (labels) sprite.labels = labels;
+        if (config) sprite.config = { ...sprite.config, ...config };
+        ok();
+      } else if (!action && method === "DELETE") {
+        if (state.denyDelete) { reply({ error: token }, 503); return; }
+        sprites.delete(name);
+        empty();
+      } else if (action === "stop" && method === "POST") {
+        const status = state.stopErrors.shift();
+        if (status) { reply({ error: token }, status); return; }
+        sprite.status = (body as { cold?: boolean } | undefined)?.cold ? "stopped" : "warm_stopped";
+        reply(state.stopEvent ?? { type: "sprite_stopped", status: sprite.status });
+      } else if (action === "exec") {
+        const command = body as Command;
+        commands.push(command);
+        const [file, arg] = command.argv;
+        const stdout = file === "id" ? (arg === "-u" ? "1201\n" : "1202\n") : file === "head" ? state.out : "";
+        const status = command.argv.includes("seed-probe") && !state.hasBase ? 44 : state.execExit(command);
+        reply({ type: "exec", exit_status: status, stdout, stderr: status ? token : "", truncated: false });
+      } else if (action === "fork") {
+        const { new_sprite_name: target, labels } = body as { new_sprite_name: string; labels?: string[] };
+        if (labels && state.denyLabels) { reply({ error: token }, 403); return; }
+        const status = state.forkErrors.shift();
+        if (status) { reply({ error: token }, status); return; }
+        assert.ok(!sprites.has(target), "duplicate fork");
+        await state.beforeFork(target);
+        const member = { ...sprite, name: target, status: "running", labels: labels ?? [...sprite.labels] };
+        sprites.set(target, member);
+        state.onFork(target);
+        if (state.loseForkReply) res.destroy();
+        else reply({ type: "fork", sprite: member });
+      } else if (action === "checkpoint") {
+        const { id } = body as { id: string };
+        checkpoints.set(name, id);
+        res.writeHead(200).end([{ data: "  ID: " + id, type: "info" }, { data: "checkpoint created", type: "complete" }]
+          .map(event => JSON.stringify(event) + "\n").join(""));
+      } else if (action === "checkpoints" && method === "DELETE") {
+        assert.equal(sub, checkpoints.get(name));
+        checkpoints.delete(name);
+        empty();
+      } else if (action === "checkpoints") reply({ checkpoints: checkpoints.has(name) ? [{ id: checkpoints.get(name) }] : [] });
+      else if (action === "keep-awake") reply({ keep_awake_until_ms: 0 });
+      else if (action === "services" && suffix === "logs") {
+        res.write(JSON.stringify({ type: "log", data: state.logs }) + "\n");
+        res.end('{"type":"logs_status","status":"complete"}\n');
+      } else if (action === "services" && method === "PUT") {
+        if (state.refuseService) reply({ type: "error", error: state.logs });
+        else {
+          services.set(name, body);
+          ok();
+        }
+      } else if (action === "services" && method === "DELETE") {
+        services.delete(name);
+        ok();
+      } else if (action === "services" && method === "GET") {
+        if (services.has(name)) reply(services.get(name));
+        else reply({ error: token }, 404);
+      } else assert.fail("Unexpected Sprite endpoint");
+    } catch (error) {
+      errors.push(error);
+      res.destroy();
+    }
+  });
+  const sockets = new WebSocketServer({ server });
+  sockets.on("connection", (socket, req) => {
+    calls.push({ method: "WS", url: req.url! });
+    const url = new URL(req.url!, "http://127.0.0.1");
+    const args = url.searchParams;
+    const command = { argv: args.getAll("cmd"), cwd: args.get("dir") ?? undefined, user: args.get("user")! };
+    commands.push(command);
+    const chunks: Buffer[] = [];
+    socket.send(JSON.stringify({ type: "session_info", session_id: "session", tty: false }));
+    socket.on("message", (data: Buffer, binary) => {
+      try {
+        assert.ok(req.headers.authorization === "Bearer " + token);
+        assert.equal(req.headers["sprites-api-beta"], config.apiVersion);
+        assert.ok(binary);
+        if (data[0] === 0) chunks.push(data.subarray(1));
+        else {
+          assert.deepEqual(data, Buffer.from([4]));
+          streams.push({ command, bytes: Buffer.concat(chunks) });
+          socket.send(Buffer.from([3, 0]));
+        }
+      } catch (error) {
+        errors.push(error);
+        socket.terminate();
+      }
+    });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(async () => {
+    for (const socket of sockets.clients) socket.terminate();
+    sockets.close();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+    if (errors.length) throw errors[0];
+    publicOnly({ calls, commands });
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const api = new HttpSpritesApi({ apiUrl: "http://127.0.0.1:" + address.port, apiVersion: config.apiVersion }, token);
+  const reopen = (): SpriteHost => {
+    const ledger = new SpriteLedger(dir, key, config.namePrefix);
+    return { api, ledger, smoke, gate: new SpriteBudget(config, ledger, api), ownerLabel: spriteOwnerLabel(key), launches: { recovered: false, active: new Set() } };
+  };
+  const host = reopen();
+  async function build() {
+    await host.gate.refresh();
+    const result = await new GoldenSprites(host).ensure(image, () => Readable.from(["golden-bundle"]));
+    assert.equal(result.status, "ready");
+    return result.name;
+  }
+  return { dir, key, config, api, host, reopen, sprites, services, calls, commands, streams, state, build };
+}

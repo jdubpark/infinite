@@ -1,6 +1,5 @@
 import { createHmac } from "node:crypto";
-import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
-import { dirname, isAbsolute, resolve } from "node:path";
+import { readRootOwnedSecretText } from "./root-owned-secret.js";
 import type { Config, ExecutionIdentity, Project } from "./types.js";
 import type { TeamAssignment, TeamDelivery } from "./team-types.js";
 
@@ -62,37 +61,20 @@ export function mintGithubGrant(key: Buffer, claims: Omit<GithubGrantClaims, "ex
   return `${signed}.${createHmac("sha256", key).update(signed, "utf8").digest("base64url")}`;
 }
 
+const invalidKey = "invalid (it must hold 32 to 128 bytes as hex)";
+
 export function parseGithubGrantKey(text: string): Buffer {
   const hex = text.trim();
-  if (!/^(?:[0-9a-fA-F]{2}){32,128}$/.test(hex)) throw new GithubGrantKeyError("invalid (it must hold 32 to 128 bytes as hex)");
+  if (!/^(?:[0-9a-fA-F]{2}){32,128}$/.test(hex)) throw new GithubGrantKeyError(invalidKey);
   return Buffer.from(hex, "hex");
 }
 
 export type GithubKeyOwner = { trustedUid?: number };
 
 export function readGithubGrantKey(path: string, { trustedUid = 0 }: GithubKeyOwner = {}): Buffer {
-  const trusted = (uid: number) => uid === 0 || uid === trustedUid;
-  if (!isAbsolute(path) || resolve(path) !== path) throw new GithubGrantKeyError("unsafe (the path must be absolute and normalized)");
-  for (let directory = dirname(path); ; directory = dirname(directory)) {
-    let info;
-    try { info = lstatSync(directory); } catch { throw new GithubGrantKeyError("unreadable"); }
-    if (info.isSymbolicLink() || !info.isDirectory()) throw new GithubGrantKeyError(`unsafe (${directory} is not a real directory)`);
-    if (!trusted(info.uid) || (info.mode & 0o022) !== 0) throw new GithubGrantKeyError(`unsafe (${directory} is writable by an account other than root)`);
-    if (directory === "/") break;
-  }
-  let fd: number;
-  try { fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK); }
-  catch (error) { throw new GithubGrantKeyError((error as NodeJS.ErrnoException).code === "ELOOP" ? "unsafe (a symbolic link)" : "unreadable"); }
-  try {
-    const info = fstatSync(fd);
-    if (!info.isFile()) throw new GithubGrantKeyError("unsafe (not a regular file)");
-    if (!trusted(info.uid)) throw new GithubGrantKeyError("unsafe (not owned by root)");
-    if ((info.mode & 0o027) !== 0) throw new GithubGrantKeyError("unsafe (writable by its group or open to other users)");
-    if (info.size > 1024) throw new GithubGrantKeyError("invalid (it must hold 32 to 128 bytes as hex)");
-    let text: string;
-    try { text = readFileSync(fd, "utf8"); } catch { throw new GithubGrantKeyError("unreadable"); }
-    return parseGithubGrantKey(text);
-  } finally { closeSync(fd); }
+  return parseGithubGrantKey(readRootOwnedSecretText(path, {
+    trustedUid, maxBytes: 1024, tooLarge: invalidKey, failure: reason => new GithubGrantKeyError(reason),
+  }));
 }
 
 export type GithubBoundary = { proxyUrl: string; keyPath: string };

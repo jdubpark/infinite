@@ -20,6 +20,7 @@ const templates = [
   ["repository-graph-wrapper.py", () => "repository-graph-wrapper.py"],
   ["transcript-drain.sh", () => "transcript-drain.sh"],
   ["process-census.sh", () => "process-census.sh"],
+  ["agy-access-token.sh", () => "agy-access-token.sh"],
   ["config.example.json", () => "config.example.json"],
 ];
 

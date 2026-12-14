@@ -1,0 +1,111 @@
+import type { SpritesConfig } from "./config.js";
+import { isGeneratedSpriteName, type SpriteLedger } from "./ledger.js";
+import type { SpritesApi, SpriteSummary } from "./types.js";
+
+export class SpriteOwnershipError extends Error {
+  constructor() {
+    super("The Sprite is missing the host owner label");
+  }
+}
+
+export function assertSpriteOwner(sprite: SpriteSummary, ownerLabel: string): void {
+  if (sprite.labels.includes(ownerLabel)) return;
+  console.warn("The Sprite %s has lost its owner label. The host will leave it untouched.", sprite.name);
+  throw new SpriteOwnershipError();
+}
+
+export class SpriteSweep {
+  private timer?: NodeJS.Timeout;
+  private running = false;
+  private closed = false;
+
+  constructor(
+    private readonly config: SpritesConfig,
+    private readonly ledger: SpriteLedger,
+    private readonly api: SpritesApi,
+    private readonly ownerLabel: string,
+    private readonly now: () => number = Date.now,
+    private readonly held: (name: string) => boolean = () => false,
+    private readonly reconcileMember?: (name: string, missing: boolean) => Promise<void>,
+  ) {}
+
+  start() {
+    if (this.timer || this.closed) return;
+    const run = () => void this.sweep().catch(() => console.warn("Sprites cleanup could not finish."));
+    run();
+    this.timer = setInterval(run, 10 * 60_000);
+    this.timer.unref();
+  }
+
+  close() {
+    this.closed = true;
+    clearInterval(this.timer);
+  }
+
+  async sweep() {
+    if (this.running || this.closed) return;
+    this.running = true;
+    try {
+      const { namePrefix, orphanGraceMinutes } = this.config;
+      const now = this.now();
+      const cutoff = now - orphanGraceMinutes * 60_000;
+      const sprites = await this.api.listSprites(namePrefix);
+      if (this.closed) return;
+      const present = new Set(sprites.map(sprite => sprite.name));
+      const remove = new Set<string>();
+      const records = this.ledger.records();
+      const inUse = new Set(records.filter(record => record.state !== "deleted").map(record => record.source));
+      for (const record of records) {
+        if (record.state === "live" && record.golden?.superseded && !inUse.has(record.name) && !this.held(record.name)) {
+          this.ledger.retire(record.name, new Date(now).toISOString());
+          remove.add(record.name);
+        }
+      }
+      for (const record of records) {
+        if (record.state === "live" && record.owner.kind === "team-member" && this.reconcileMember && !this.held(record.name)) {
+          try {
+            const missing = !present.has(record.name) && await this.api.getSprite(record.name) === undefined;
+            if (this.closed) return;
+            if (!this.held(record.name)) await this.reconcileMember(record.name, missing);
+          } catch {
+            console.warn("The host could not settle a member Sprite. It will retry at the next sweep.");
+          }
+        } else if (record.state === "retiring" && record.retireAfter && Date.parse(record.retireAfter) <= now && !inUse.has(record.name)) {
+          remove.add(record.name);
+        } else if (record.state === "creating" && Date.parse(record.createdAt) < cutoff && !this.held(record.name)) {
+          let exists: boolean;
+          try {
+            exists = record.name.startsWith(namePrefix) ? present.has(record.name) : await this.api.getSprite(record.name) !== undefined;
+          } catch {
+            console.warn("The host could not confirm a pending Sprite. It will retry at the next sweep.");
+            continue;
+          }
+          if (this.closed) return;
+          if (!exists && !this.held(record.name) && this.ledger.get(record.name)?.state === "creating") this.ledger.markDeleted(record.name);
+        }
+      }
+      for (const { name, createdAt, labels } of sprites) {
+        if (!isGeneratedSpriteName(namePrefix, name) || !labels.includes(this.ownerLabel) || !createdAt || !(Date.parse(createdAt) < cutoff)) continue;
+        const record = this.ledger.get(name);
+        if (!record || record.state === "deleted") remove.add(name);
+      }
+      for (const name of remove) {
+        if (this.closed) return;
+        try {
+          const sprite = await this.api.getSprite(name);
+          if (this.closed) return;
+          if (sprite) {
+            assertSpriteOwner(sprite, this.ownerLabel);
+            await this.api.deleteSprite(name);
+          }
+          if (!this.closed && this.ledger.get(name)?.state === "retiring") this.ledger.markDeleted(name);
+        } catch (error) {
+          if (error instanceof SpriteOwnershipError) continue;
+          console.warn("The host could not confirm a Sprite deletion. It will retry at the next sweep.");
+        }
+      }
+    } finally {
+      this.running = false;
+    }
+  }
+}

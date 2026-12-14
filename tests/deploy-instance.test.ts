@@ -10,7 +10,7 @@ import { directLauncherCensus } from "../packages/host/src/process-census.js";
 const renderer = resolve("scripts/render-instance.mjs");
 const repositoryRoot = fileURLToPath(new URL("..", import.meta.url));
 const temporaryDirectories: string[] = [];
-const templateFiles = ["agent-anchor.sh", "agent-env.sh", "agent-wrapper.sh", "config.example.json", "github-app-gh.sh",
+const templateFiles = ["agent-anchor.sh", "agent-env.sh", "agy-access-token.sh", "agent-wrapper.sh", "config.example.json", "github-app-gh.sh",
   "infinite-github-refresh.service", "infinite-github-refresh.timer", "infinite.service", "infinite.sudoers", "infinite-tmpfiles.conf", "install-agent-env.sh",
   "jevcode-wrapper.sh", "process-census.sh", "repository-graph-wrapper.py", "transcript-drain.sh"];
 
@@ -80,7 +80,7 @@ test("no rendered file for an instance names the first instance", () => {
   const first = [/\/srv\/infinite-data\/(?!instances\/work\/)/, /infinite-host(?![a-z0-9-])/, /infinite-agent(?![a-z0-9-])/, /infinite-workspace/,
     /\/etc\/infinite\//, /\/run\/infinite(\/|-key)/, /\/usr\/local\/libexec\/infinite(\/|\s|"|$)/m, /\/opt\/infinite(\/|\s|"|$)/m, /\/opt\/infinite-agents/, /\/etc\/infinite-github/];
   const files = rendered(["--instance", "work"]);
-  assert.deepEqual(files.map(([name]) => name).sort(), ["agent-anchor.sh", "agent-env.sh", "agent-wrapper.sh", "config.example.json", "github-app-gh.sh",
+  assert.deepEqual(files.map(([name]) => name).sort(), ["agent-anchor.sh", "agent-env.sh", "agy-access-token.sh", "agent-wrapper.sh", "config.example.json", "github-app-gh.sh",
     "infinite-work-github-refresh.service", "infinite-work-github-refresh.timer", "infinite-work.service", "infinite-work.sudoers", "infinite-work-tmpfiles.conf", "install-agent-env.sh",
     "jevcode-wrapper.sh", "process-census.sh", "repository-graph-wrapper.py", "transcript-drain.sh"].sort());
   for (const [name, text] of files)
@@ -250,7 +250,7 @@ test("valid names that overlap template words are substituted only once", async 
 
 test("rendered shell and python wrappers parse", () => {
   const out = render(["--instance", "work"]);
-  for (const name of ["agent-wrapper.sh", "github-app-gh.sh", "install-agent-env.sh", "jevcode-wrapper.sh", "process-census.sh", "transcript-drain.sh"])
+  for (const name of ["agent-wrapper.sh", "agy-access-token.sh", "github-app-gh.sh", "install-agent-env.sh", "jevcode-wrapper.sh", "process-census.sh", "transcript-drain.sh"])
     execFileSync("sh", ["-n", join(out, name)]);
   execFileSync("python3", ["-c", "import ast, pathlib, sys; ast.parse(pathlib.Path(sys.argv[1]).read_text())", join(out, "repository-graph-wrapper.py")]);
 });

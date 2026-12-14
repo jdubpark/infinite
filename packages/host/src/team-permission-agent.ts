@@ -5,16 +5,18 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Session } from "./types.js";
 import type { Manager } from "./manager.js";
 import { accountSettingPrompt, type Prompt } from "@infinite/attention";
-import { assertMemberReadOnly, memberChangedPaths } from "./team-workspace.js";
+import { assertMemberReadOnly, memberChangedPaths, TeamError } from "./team-workspace.js";
 import { agentAcceptOption, isCollapsedPermissionPrompt, permissionEvidenceHash } from "./team-permissions.js";
 import { collectPermissionEvidence, permissionEvidenceDigest } from "./team-permission-evidence.js";
 import type { PermissionAgentServices, PermissionHandled, PermissionRequest } from "./permission-agent-types.js";
 import type { PermissionDeliverySource } from "./permission-delivery.js";
-import { memberTaskOf, teamPermissionRequest, teamPermissionTarget, teamPermissionTask } from "./team-permission-adapter.js";
+import { memberTaskOf, permissionScratch, teamPermissionRequest, teamPermissionTarget, teamPermissionTask } from "./team-permission-adapter.js";
 import { activeMember, activeTeamRun, assignment, livePermissionRecoveryStatuses, permissionPromptKey, type TeamKernel, timestamp } from "./team-kernel.js";
+import type { SpriteMemberWork } from "./sprites/member-work.js";
 import type { Stored } from "./teams.js";
 
 export type PermissionHost = TeamKernel & {
+  readonly memberWork: Pick<SpriteMemberWork, "collect">;
   prefixFor(run: TeamRun): TeamCommand | undefined;
   assertDelivery(stored: Stored): void;
   invalidatePermissionDecisions(stored: Stored, reason: string, fenceAgent?: boolean): Promise<boolean>;
@@ -230,7 +232,16 @@ export class TeamPermissionAgent {
     const entry: AgentHandOff = { runId: run.id, running: true, attempted: true, at: now, ...(known?.expandedAt !== undefined ? { expandedAt: known.expandedAt } : {}) };
     this.rememberHandOff(key, entry);
     const { memberId, sessionId } = member;
-    void this.agentHandOff(stored, member, prompt).then(outcome => { entry.outcome = outcome; }, () => {})
+    void this.agentHandOff(stored, member, prompt).then(outcome => { entry.outcome = outcome; }, error => {
+      if (!member.sprite?.name || !(error instanceof TeamError)) return;
+      void this.host.enqueue(run.id, () => {
+        if (this.host.records.get(run.id) !== stored) return;
+        const text = `The permission agent could not read member ${memberId}'s workspace. ${error.message}`;
+        if (run.events.some(event => event.text === text)) return;
+        this.host.event(stored, text);
+        this.host.save(stored);
+      }).catch(() => {});
+    })
       .finally(() => {
         entry.running = false; entry.at = Date.now();
         void this.host.enqueue(run.id, () => this.recordAgentResult(run.id, memberId, sessionId, prompt.id, entry.outcome)).catch(() => {});
@@ -261,6 +272,34 @@ export class TeamPermissionAgent {
       });
     })().catch(() => {});
   }
+  protected evidencePath(member: TeamMember, value: string) {
+    if (!member.sprite) return value;
+    const map = (text: string, base: string, host: string) => text.replaceAll(base + "/", (match, offset: number) =>
+      !offset || /[\s"'=]/.test(text[offset - 1]) ? host + "/" : match);
+    const local = map(value, member.sprite.cwd, member.cwd);
+    return member.scratchDirectory ? map(local, member.sprite.scratch, member.scratchDirectory) : local;
+  }
+  protected async workspaceEvidence(stored: Stored, member: TeamMember, prompt: Prompt, cwd: string, requestedPaths?: string[], signal?: AbortSignal) {
+    await this.host.memberWork.collect(stored, member, signal);
+    const changedPaths = await memberChangedPaths(cwd, member.baseCommit, this.host.prefixFor(stored.run), signal);
+    if (member.sprite) {
+      prompt = structuredClone(prompt);
+      if (prompt.detail) prompt.detail = this.evidencePath(member, prompt.detail);
+      if (typeof prompt.tool?.input?.command === "string")
+        prompt.tool.input.command = this.evidencePath(member, prompt.tool.input.command);
+    }
+    const issue = member.sprite?.scratchIssue;
+    const scratch = permissionScratch(member);
+    const evidence = collectPermissionEvidence({ prompt, cwd, changedPaths, requestedPaths,
+      approvedScratchRoots: scratch ? [scratch] : [] });
+    if (issue) {
+      evidence.limitations.push(issue === "truncated"
+        ? "Sprite scratch evidence was truncated at the file or byte limit. Some scripts may be missing."
+        : "The host could not refresh Sprite scratch evidence. It excluded the previous copy.");
+      evidence.digest = permissionEvidenceDigest(evidence);
+    }
+    return { changedPaths, evidence };
+  }
   private async agentHandOff(stored: Stored, member: TeamMember, prompt: Prompt) {
     const delivery = this.permissionAgent?.delivery;
     if (!delivery) return undefined;
@@ -270,12 +309,8 @@ export class TeamPermissionAgent {
     const sessionRoot = realpathSync(member.cwd);
     this.host.assertRunPath(stored, sessionRoot);
     const prefix = this.host.prefixFor(run);
-    const scratch = member.scratchDirectory ? [member.scratchDirectory] : [];
     const signal = this.agentController(runId).signal;
-    const workspace = async () => {
-      const changedPaths = await memberChangedPaths(sessionRoot, member.baseCommit, prefix, signal);
-      return { changedPaths, evidence: collectPermissionEvidence({ prompt, cwd: sessionRoot, changedPaths, approvedScratchRoots: scratch }) };
-    };
+    const workspace = () => this.workspaceEvidence(stored, member, prompt, sessionRoot, undefined, signal);
     const task = memberTaskOf(run, member.taskId);
     const initialWorkspace = await workspace();
     const request = teamPermissionRequest({ run, member, task, prompt, sessionRoot, workspace: initialWorkspace, acceptedChecks: this.host.requiredChecks(run) ?? null });
@@ -291,19 +326,19 @@ export class TeamPermissionAgent {
       ...(member.role === "delivery" ? { roleCheck: async () => {
         const current = this.host.record(runId);
         this.host.assertDelivery(current);
+        await this.host.memberWork.collect(current, member, signal);
         await assertMemberReadOnly(sessionRoot, current.run.headCommit!, prefix, signal);
       } } : {}),
       workspace,
       initialWorkspace,
       task: () => { const current = this.host.record(runId).run; return teamPermissionTask(current, memberTaskOf(current, member.taskId)); },
       collect: async paths => {
-        const normalized = this.normalizeRequestedPermissionPaths(paths, sessionRoot, member.scratchDirectory);
+        const normalized = this.normalizeRequestedPermissionPaths(paths.map(path => this.evidencePath(member, path)), sessionRoot, permissionScratch(member));
         if (!normalized) {
           const limitations = ["The requested paths are malformed or outside the member's workspace; nothing was collected."];
           return { files: [], limitations, digest: permissionEvidenceDigest({ files: [], limitations }) };
         }
-        const changedPaths = await memberChangedPaths(sessionRoot, member.baseCommit, prefix, signal);
-        return collectPermissionEvidence({ prompt, cwd: sessionRoot, changedPaths, approvedScratchRoots: scratch, requestedPaths: normalized });
+        return (await this.workspaceEvidence(stored, member, prompt, sessionRoot, normalized, signal)).evidence;
       },
       delivering: (deliveryId, active) => this.trackAgentDelivery(runId, sessionId, deliveryId, active),
       signal,

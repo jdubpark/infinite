@@ -13,7 +13,7 @@ import { join, resolve, sep } from "node:path";
 import { Manager, publicAttention } from "./manager.js";
 import { MainCheckService, type HostProcesses } from "./main-check.js";
 import { mainCheckRoute } from "./main-check-route.js";
-import { hashToken, validateLinearConfig, validateMcpConfig } from "./config.js";
+import { hashToken, validateLinearConfig, validateMcpConfig, validateSpritesTokenPath } from "./config.js";
 import { runtimeSecurity } from "./deployment.js";
 import { workerCall, type WorkerError } from "./ipc.js";
 import { PushStore, isExpoToken } from "./push.js";
@@ -60,16 +60,18 @@ import { Blackboard } from "./evidence/blackboard.js";
 import { ENTRY_KINDS } from "./evidence/entry-types.js";
 import { usagePlanSchema } from "./usage-api.js";
 import { registerInterruptedTaskMetricsRoute, registerRepairMetricsRoute } from "./repair-metrics-routes.js";
+import { registerTeamMemberRoutes } from "./team-member-routes.js";
 import { TeamService, TeamError } from "./teams.js";
 import { readDecisionQueue } from "./decision-queue-read.js";
 import { objectiveRoutes } from "./objective-routes.js";
 import { sendSessionList } from "./session-list.js";
-import { isWorkerStateLive, withoutCodeMode } from "./session-listing.js";
+import { liveSessions } from "./sprites/member-liveness.js";
+import { withoutCodeMode } from "./session-listing.js";
 import { parseGoalCreateBody } from "./objective-input.js";
 import { routingRoutes } from "./routing-routes.js";
 import { spawnTeamBundle } from "./team-workspace.js";
 import { signalGroup, watchLeader } from "./process-group.js";
-import { createTeamSchema, teamContinueSchema, teamMutationSchema, teamDeliveryReconcileSchema, teamVerificationReconcileSchema, teamProcessesEndedSchema, teamMemberRetireSchema, teamActionSchema, teamTaskRatingSchema, teamParallelismSchema } from "./team-types.js";
+import { createTeamSchema, teamContinueSchema, teamMutationSchema, teamDeliveryReconcileSchema, teamVerificationReconcileSchema, teamProcessesEndedSchema, teamActionSchema, teamTaskRatingSchema, teamParallelismSchema } from "./team-types.js";
 import { scorecardFromRows, type ProfileIdentityOf } from "./scorecard.js";
 import { profileIdentity } from "./run-events.js";
 import { CellQueryRefused, type CellQuery, type CostLookup } from "./outcome-cells.js";
@@ -130,6 +132,7 @@ import { WorkBriefService } from "./understanding-work.js";
 import { WorkNarrativeStore } from "./understanding-work-narrative.js";
 import { BehaviorError, UnderstandingBehaviorService } from "./understanding-behavior.js";
 import { BalanceService } from "./balances.js";
+import { SpritesService } from "./sprites/service.js";
 import { LiveFeed, type LiveTopic } from "./live.js";
 import { MAX_EVENTS_BUFFERED_BYTES, MAX_EVENTS_STREAMS } from "@infinite/remote/protocol";
 import { Readings } from "./readings.js";
@@ -153,10 +156,6 @@ const permissionRatesQuerySchema = z.object({
   message: "A session, task or workspace scope needs an id, and the host scope takes none.",
 });
 const MAX_LOGIN_ATTEMPT_BUCKETS = 1024;
-function alive(pid: unknown) {
-  if (!Number.isInteger(pid) || (pid as number) <= 1) return false;
-  try { process.kill(pid as number, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
-}
 const createSchema = z
   .object({
     requestId: id,
@@ -221,8 +220,10 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   const enrollment = new RepoEnrollmentService(config, key, { isBusy: async projectId =>
     projectSync.applying(projectId) || projectSource.refreshing(projectId) || await projectRunning(projectId, true) });
   validateMcpConfig(config);
+  validateSpritesTokenPath(config);
+  const sprites = config.sprites ? new SpritesService(config.sprites, config.stateDir, key) : undefined;
   let intakeAudience: ReturnType<typeof createIntakeAudienceGuard> | undefined;
-  const manager = new Manager(config, key, undefined, { projectContexts: new ProjectContexts(config, key, () => intakeAudience?.workspaceBindings()) });
+  const manager = new Manager(config, key, undefined, { sprites, projectContexts: new ProjectContexts(config, key, () => intakeAudience?.workspaceBindings()) });
   const projectSync = new ProjectSync(config, key, { inspectHybridSessions: () => inspectHybridSessions(config.stateDir, listSessions) });
   const desktopFiles = new DesktopFiles(config);
   const startsInFlight = new Map<string, number>();
@@ -282,7 +283,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   } });
   const blackboard = new Blackboard(evidence);
   const teams = new TeamService(config, key, manager, startInProject, linear, readings, {
-    source: projectSource,
+    sprites, source: projectSource,
     graphs: repositoryGraphs,
     events: outbox,
     capture: evalHost.capture, replayLaunchGate: input => evalHost.replayLaunchWait(input),
@@ -481,7 +482,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     session: sessionDetail,
     events: (sessionId, after) => sessionEvents(sessionId, after),
   });
-  const hasUnreadableLiveSession = async () => (await manager.unreadableActiveStates()).some(({ state }) => isWorkerStateLive(state));
+  const hasUnreadableLiveSession = async () => (await liveSessions((await manager.unreadableActiveStates()).map(({ state }) => state), sprites)).length > 0;
   async function sessionRunningInProject(projectId: string) {
     if (startsInFlight.has(projectId) || projectFileChanges.has(projectId) || projectConfigChanges.has(projectId)) return true;
     const project = config.projects.find(p => p.id === projectId);
@@ -495,18 +496,14 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     };
     let sessions: Awaited<ReturnType<typeof listSessions>>;
     try { if (await hasUnreadableLiveSession()) return true; sessions = await listSessions(); } catch { return true; }
-    return sessions.some(s => s.projectId === projectId && s.executionLocation !== "laptop" && insideTree((s as { cwd?: unknown }).cwd) &&
-      (["running", "starting"].includes(s.status) ||
-        (["unavailable", "recording-error"].includes(s.status) && (alive(s.pid) || alive((s as { workerPid?: unknown }).workerPid)))));
+    return (await liveSessions(sessions.filter(s => s.projectId === projectId && s.executionLocation !== "laptop" && insideTree((s as { cwd?: unknown }).cwd)), sprites)).length > 0;
   }
   const projectRunning = async (projectId: string, ignoreConfigChange = false) => {
     if (!ignoreConfigChange && projectConfigChanges.has(projectId)) return true;
     if (startsInFlight.has(projectId) || handoffs.activeForProject(projectId) || teams.activeForProject(projectId) || goals.activeForProject(projectId)) return true;
     let sessions: Awaited<ReturnType<typeof listSessions>>;
     try { if (await hasUnreadableLiveSession()) return true; sessions = await listSessions(); } catch { return true; }
-    return sessions.some(s => s.projectId === projectId && s.executionLocation !== "laptop" &&
-      (["running", "starting"].includes(s.status) ||
-        (["unavailable", "recording-error"].includes(s.status) && (alive(s.pid) || alive((s as { workerPid?: unknown }).workerPid)))));
+    return (await liveSessions(sessions.filter(s => s.projectId === projectId && s.executionLocation !== "laptop"), sprites)).length > 0;
   };
   const routineProjectBusy = async (projectId: string) => {
     if (routineStarts.has(projectId) || projectFileChanges.has(projectId) || projectSync.applying(projectId) || projectSource.refreshing(projectId)) return true;
@@ -1346,10 +1343,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   app.post("/api/teams/:id/reconcile-verification", requireRole(["owner"]), async (req, res) =>
     res.json(await teams.reconcileVerification(standaloneTeam(req.params.id), teamVerificationReconcileSchema.parse(req.body))));
   app.post("/api/teams/:id/processes-ended", requireRole(["owner"]), async (req, res) => res.json(await teams.processesEnded(id.parse(req.params.id), teamProcessesEndedSchema.parse(req.body))));
-  app.get("/api/teams/:id/members/:memberId/runtime", requireRole(["owner"]), async (req, res) =>
-    res.json(await teams.inspectMemberRuntime(standaloneTeam(req.params.id), id.parse(req.params.memberId))));
-  app.post("/api/teams/:id/members/:memberId/retire", requireRole(["owner"]), async (req, res) =>
-    res.json(await teams.retireMember(standaloneTeam(req.params.id), id.parse(req.params.memberId), teamMemberRetireSchema.parse(req.body))));
+  registerTeamMemberRoutes(app, requireRole(["owner"]), teams, standaloneTeam);
   app.post("/api/teams/:id/parallelism", requireRole(["owner"]), async (req, res) =>
     res.json(await teams.setParallelism(id.parse(req.params.id), teamParallelismSchema.parse(req.body))));
   app.post("/api/teams/:id/decisions/:decisionId/answer", requireRole(["owner", "controller"]), async (req, res) => {
@@ -2116,14 +2110,12 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     repositoryGraphs?.start();
     void repositoryBriefings?.start().catch(() => {});
     understandingRuntime.start();
-    balances.start();
+    balances.start(); sprites?.start();
     void headlessChannel.listen().catch(() => console.warn("[Infinite] The headless permission channel could not start."));
     sweepEvidence();
-    evidenceSweep = setInterval(sweepEvidence, 60 * 60 * 1000);
-    evidenceSweep.unref();
+    evidenceSweep = setInterval(sweepEvidence, 60 * 60 * 1000).unref();
     advanceOutbox();
-    outboxTimer = setInterval(advanceOutbox, 60 * 1000);
-    outboxTimer.unref();
+    outboxTimer = setInterval(advanceOutbox, 60 * 1000).unref();
     evalHost.start();
     void halt.start().catch(() => {});
     void mainCheck?.start().catch(() => {});
@@ -2132,8 +2124,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     headlessChannel.close();
     void mcp?.close();
     teams.close();
-    usage.close();
-    balances.close();
+    usage.close(); balances.close(); void sprites?.close();
     goals.close();
     routines.close();
     missions.close();
@@ -2155,8 +2146,8 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   const closeTerminals = connectTerminals(server, manager, authenticate, missionManagedSession);
   const closeNative = connectNativeFrontends(server, manager, authenticate, missionManagedSession);
   const closeRemote = connectRemoteAccess(server, config);
-  const closeConnections = () => { const mainCheckClosed = mainCheck?.close() ?? Promise.resolve(); routines.close(); live.close(); handoffs.close(); missions.close(); intake?.close(); intakeSlack?.close(); readings.stop(); goals.close(); const teamsClosed = teams.close(); halt.stop(); closeEvidence(); usage.close(); balances.close(); linear.close(); repositoryGraphs?.close(); const briefingClosed = Promise.allSettled([teamsClosed, mainCheckClosed, projectSync.close(), mcp?.close(), repositoryBriefings?.close(), understandingRuntime.close(), understandingBehaviors.close(), workNarratives.close()]).then(results => { const failed = results.find(result => result.status === "rejected"); if (failed) throw failed.reason; }); closeTerminals(); closeNative(); closeRemote(); desktopFiles.close(); cmux?.close(); server.closeAllConnections(); return briefingClosed; };
-  return { app, manager, projectSync, teams, goals, routines, missions, readings, sessions: { list: listSessions }, pushStore, server, mcpServer: mcp?.server, closeConnections, fuse, halt, mainCheck,
+  const closeConnections = () => { const mainCheckClosed = mainCheck?.close() ?? Promise.resolve(); routines.close(); live.close(); handoffs.close(); missions.close(); intake?.close(); intakeSlack?.close(); readings.stop(); goals.close(); const teamsClosed = teams.close(); halt.stop(); closeEvidence(); usage.close(); balances.close(); linear.close(); repositoryGraphs?.close(); const briefingClosed = Promise.allSettled([teamsClosed, mainCheckClosed, sprites?.close(), projectSync.close(), mcp?.close(), repositoryBriefings?.close(), understandingRuntime.close(), understandingBehaviors.close(), workNarratives.close()]).then(results => { const failed = results.find(result => result.status === "rejected"); if (failed) throw failed.reason; }); closeTerminals(); closeNative(); closeRemote(); desktopFiles.close(); cmux?.close(); server.closeAllConnections(); return briefingClosed; };
+  return { app, manager, projectSync, teams, goals, routines, missions, readings, sessions: { list: listSessions }, pushStore, server, mcpServer: mcp?.server, closeConnections, fuse, halt, mainCheck, sprites,
     permissions: { holder: (sessionId: string, promptId: number) => sessionPermissions.holder(sessionId, promptId),
       ownerClass: (sessionId: string, promptId: number) => permissionDelivery.ownerClass(sessionId, promptId) }, permissionAgent };
 }

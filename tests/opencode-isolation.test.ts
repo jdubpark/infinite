@@ -326,7 +326,12 @@ test("a sudo launch is checked structurally, before any process runs", posixFixt
     const launch = { command: sudo, prefix: ["-n", "-H", "-u", "infinite-agent", "--", wrapper] };
     const managedPolicyDir = join(realpathSync(base), "managed");
     mkdirSync(managedPolicyDir, { mode: 0o755 });
-    copyFileSync(resolve("deploy/ubuntu/opencode.json"), join(managedPolicyDir, "opencode.json"));
+    const policy = join(managedPolicyDir, "opencode.json");
+    const installPolicy = () => {
+      copyFileSync(resolve("deploy/ubuntu/opencode.json"), policy);
+      chmodSync(policy, 0o644);
+    };
+    installPolicy();
     const verify = (trustedUids: number[]) => verifyOpenCodeIsolation({ launch, env: {}, cwd: base, trustedUids, managedPolicyDir });
     const refused = async (why: string, trustedUids = [uid, 0]) => {
       const verdict = await verify(trustedUids);
@@ -351,7 +356,6 @@ test("a sudo launch is checked structurally, before any process runs", posixFixt
     chmodSync(config, 0o755);
 
     if (process.platform === "linux") {
-      const policy = join(managedPolicyDir, "opencode.json");
       const acl = spawnSync("/usr/bin/python3", ["-I", "-S", "-c", [
         "import os, struct, sys",
         "entries = [(1, 6, -1), (2, 0, 65534), (4, 4, -1), (16, 4, -1), (32, 4, -1)]",
@@ -364,7 +368,7 @@ test("a sudo launch is checked structurally, before any process runs", posixFixt
       assert.ok(!verdict.ok && /ACL/.test(verdict.reason), "a named access ACL can hide the policy from the sudo account");
       assert.equal(existsSync(log), false);
       rmSync(policy);
-      copyFileSync(resolve("deploy/ubuntu/opencode.json"), policy);
+      installPolicy();
     }
     assert.deepEqual(await verify([uid, 0]), { ok: true });
     assert.ok(readFileSync(log, "utf8").trim().endsWith(`-- ${wrapper} debug config --standalone`), "the check runs through the sudo launch with --standalone");

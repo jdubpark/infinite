@@ -13,6 +13,7 @@ import InfiniteCore
     var body: some Scene {
         Window("Infinite", id: "main") {
             DesktopView(app: model)
+                .ayuDark()
                 .modifier(DisplayVisibilityUpdates(app: model, visibility: visibility))
                 .frame(minWidth: 880, minHeight: 560)
                 .onAppear {
@@ -22,13 +23,13 @@ import InfiniteCore
         }
         .defaultSize(width: 1240, height: 820)
         .commands { WorkspaceCommands(app: model) }
-        Window("Resources", id: "resources") { ResourceView(app: model).modifier(DisplayVisibilityUpdates(app: model, visibility: visibility)).frame(minWidth: 640, minHeight: 480) }
+        Window("Resources", id: "resources") { ResourceView(app: model).ayuDark().modifier(DisplayVisibilityUpdates(app: model, visibility: visibility)).frame(minWidth: 640, minHeight: 480) }
             .defaultSize(width: 840, height: 640)
-        Window("Files & Sync", id: "files") { FilesView(app: model).modifier(DisplayVisibilityUpdates(app: model, visibility: visibility)).frame(minWidth: 780, minHeight: 540) }
+        Window("Files & Sync", id: "files") { FilesView(app: model).ayuDark().modifier(DisplayVisibilityUpdates(app: model, visibility: visibility)).frame(minWidth: 780, minHeight: 540) }
             .defaultSize(width: 1040, height: 720)
-        Window("cmux Workspaces", id: "cmux") { CmuxWorkspaceView(model: model.cmux).modifier(DisplayVisibilityUpdates(app: model, visibility: visibility)).frame(minWidth: 780, minHeight: 540) }
+        Window("cmux Workspaces", id: "cmux") { CmuxWorkspaceView(model: model.cmux).ayuDark().modifier(DisplayVisibilityUpdates(app: model, visibility: visibility)).frame(minWidth: 780, minHeight: 540) }
             .defaultSize(width: 1120, height: 760)
-        Settings { ConnectionsView(app: model).modifier(DisplayVisibilityUpdates(app: model, visibility: visibility)).frame(width: 600) }
+        Settings { ConnectionsView(app: model).modifier(DisplayVisibilityUpdates(app: model, visibility: visibility)).frame(width: 600).ayuDark() }
     }
 }
 
@@ -56,6 +57,7 @@ struct WorkspaceCommands: Commands {
         }
         CommandMenu("Server") {
             Button("Home") { app.showHome() }.keyboardShortcut("1").disabled(app.active == nil)
+            Button("Swarm") { app.showSwarm() }.keyboardShortcut("6").disabled(!app.teamsEnabled)
             Button("Cost") { app.showCost() }.keyboardShortcut("5").disabled(app.active == nil || !app.usageEnabled)
             Button("Refresh") { Task { if app.connected { await app.refresh() } else { await app.connect() } } }.keyboardShortcut("r")
             Divider()
@@ -122,6 +124,7 @@ struct DesktopView: View {
     private var selection: Binding<String?> {
         Binding(get: {
             switch app.route {
+            case .swarm(let id): return id.map { "swarm:" + $0 } ?? "swarm"
             case .understanding: return "understand"
             case .home: return app.projectFilter.map { "project:" + $0 } ?? "home"
             case .cost: return "cost"
@@ -131,7 +134,9 @@ struct DesktopView: View {
         }, set: { value in
             guard let value else { return }
             if app.route == .sessions, let current = app.selectedID, value != "session:" + current { app.terminals[current]?.markRead() }
-            if value == "understand" { app.showUnderstanding() }
+            if value == "swarm" { app.showSwarm() }
+            else if value.hasPrefix("swarm:") { app.showSwarm(team: String(value.dropFirst(6))) }
+            else if value == "understand" { app.showUnderstanding() }
             else if value == "cost" { app.showCost() }
             else if value.hasPrefix("session:") { app.openSession(String(value.dropFirst(8))) }
             else { app.showHome(project: value.hasPrefix("project:") ? String(value.dropFirst(8)) : nil) }
@@ -139,6 +144,7 @@ struct DesktopView: View {
     }
     private var pageTitle: String {
         switch app.route {
+        case .swarm: return "Swarm"
         case .understanding: return "Understand"
         case .home: return app.projectFilter.flatMap(app.projectGroups.group)?.name ?? "Home"
         case .cost: return "Cost"
@@ -158,8 +164,8 @@ struct DesktopView: View {
             detail
         }
         .navigationTitle(pageTitle)
+        .onChange(of: app.showingSwarm) { _, _ in search = "" }
         .quietWindow()
-        .tint(Palette.accent)
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 if app.connecting { ProgressView().controlSize(.small) }
@@ -177,9 +183,9 @@ struct DesktopView: View {
                 } label: { Label("More", systemImage: "ellipsis") }.help("Server tools")
             }
         }
-        .sheet(isPresented: $app.showingPair) { PairView(app: app) }
-        .sheet(isPresented: $app.showingCreate) { CreateView(app: app) }
-        .sheet(isPresented: $app.showingCreateTeam) { TeamCreateView(app: app) }
+        .sheet(isPresented: $app.showingPair) { PairView(app: app).ayuDark() }
+        .sheet(isPresented: $app.showingCreate) { CreateView(app: app).ayuDark() }
+        .sheet(isPresented: $app.showingCreateTeam) { TeamCreateView(app: app).ayuDark() }
         .alert("End this session?", isPresented: Binding(get: { endID != nil }, set: { if !$0 { endID = nil } })) {
             Button("Cancel", role: .cancel) { endID = nil }
             Button("End session", role: .destructive) { if let id = endID { Task { await app.end(id) } }; endID = nil }
@@ -188,21 +194,36 @@ struct DesktopView: View {
 
     private var sidebar: some View {
         let groups = filteredGroups
-        let sessions = filteredSessions.filter { $0.value["team"] == .null || $0.needsYou || searching }
+        let sessions = filteredSessions.filter { session in
+            let assignment = session.value["team"]
+            if assignment == .null { return true }
+            if app.showingSwarm {
+                if assignment["role"].string == "mission-coordinator" { return true }
+                return session.needsYou && !app.teams.contains { run in
+                    run.id == assignment["runId"].string && run.activeMembers.contains { $0["sessionId"].string == session.id }
+                }
+            }
+            return session.needsYou || searching
+        }
         let waiting = app.board.count(.needsInput) + app.sessions.filter { $0.value["team"] == .null && $0.needsYou }.count
         let live = sessions.filter(\.running)
         let ended = sessions.filter { !$0.running }
         return List(selection: selection) {
             if app.active != nil && !searching {
                 Label("Home", systemImage: "square.grid.2x2").tag("home").badge(waiting)
+                if app.teamsEnabled {
+                    Label("Swarm", systemImage: "person.3").tag("swarm")
+                }
                 Label("Understand", systemImage: "sparkle.magnifyingglass").tag("understand")
                 if app.usageEnabled { Label("Cost", systemImage: "chart.bar.xaxis").tag("cost") }
             }
-            if !groups.isEmpty {
+            if app.showingSwarm {
+                SwarmSidebar(app: app, query: search)
+            } else if !groups.isEmpty {
                 Section("Projects") { ForEach(groups) { group in ProjectSidebarRow(group: group, waiting: app.board.count(.needsInput, in: group)).tag("project:" + group.id) } }
             }
             if !live.isEmpty { Section("Sessions") { rows(live) } }
-            if !ended.isEmpty {
+            if !app.showingSwarm && !ended.isEmpty {
                 if searching { Section("Ended sessions") { rows(ended) } }
                 else { Section(isExpanded: $showEndedSessions) { rows(ended) } header: { Text("Ended sessions") } }
             }
@@ -210,9 +231,9 @@ struct DesktopView: View {
         .listStyle(.sidebar)
         .scrollContentBackground(.hidden)
         .background(Palette.sidebar)
-        .searchable(text: $search, placement: .sidebar, prompt: "Find a project or session")
+        .searchable(text: $search, placement: .sidebar, prompt: app.showingSwarm ? "Search runs" : "Find a project or session")
         .overlay {
-            if searching && groups.isEmpty && sessions.isEmpty {
+            if searching && !app.showingSwarm && groups.isEmpty && sessions.isEmpty {
                 Text("No matches").foregroundStyle(.secondary).font(.callout)
             } else if app.active == nil {
                 Text("No server connected").foregroundStyle(.secondary).font(.callout)
@@ -222,7 +243,7 @@ struct DesktopView: View {
     }
     private var footer: some View {
         HStack(spacing: 10) {
-            Circle().fill(app.connected ? Palette.connected : app.connecting || app.sessionsDisplayStale ? Palette.attention : Color.secondary).frame(width: 7, height: 7)
+            Circle().fill(app.connected ? Palette.connected : app.connecting || app.sessionsDisplayStale ? Palette.attention : Palette.secondary).frame(width: 7, height: 7)
                 .allowsHitTesting(false)
             Menu {
                 ForEach(app.profiles) { profile in
@@ -234,9 +255,9 @@ struct DesktopView: View {
                 Button("Connect a Server…") { app.showingPair = true }
                 Button(app.connected ? "Refresh" : "Reconnect") { Task { if app.connected { await app.refresh() } else { await app.connect() } } }.disabled(app.active == nil)
             } label: { Text(app.active?.label ?? "No server").font(.callout.weight(.medium)).lineLimit(1).truncationMode(.tail) }
-            .menuStyle(.borderlessButton).tint(.primary)
+            .menuStyle(.borderlessButton).tint(Palette.text)
             Text(app.connected ? "Connected" : app.connecting ? "Connecting…" : app.active == nil ? "Not paired" : app.sessionsDisplayStale ? (app.sessionsLoaded ? "Offline" : "Unreachable") : "Checking…")
-                .font(.caption).foregroundStyle(app.sessionsDisplayStale && !app.connected ? .orange : .secondary).lineLimit(1)
+                .font(.caption).foregroundStyle(app.sessionsDisplayStale && !app.connected ? Palette.attention : Palette.secondary).lineLimit(1)
                 .frame(width: 78, alignment: .leading)
                 .allowsHitTesting(false)
             Spacer(minLength: 4)
@@ -302,7 +323,10 @@ struct DesktopView: View {
                     case .home: HomeView(app: app)
                     case .cost: if let cost = app.costModel() { CostView(app: app, model: cost) }
                     case .mission(let id): if let model = app.missionModel(for: id) { MissionDetailView(app: app, model: model).id(model.id) }
-                    case .team(let id, _): if let model = app.teamModel(for: id) { TeamDetailView(app: app, model: model).id(model.id) }
+                    case .swarm, .team:
+                        if let id = app.selectedTeamID, let model = app.teamModel(for: id) {
+                            TeamDetailView(app: app, model: model).id(model.id)
+                        } else { SwarmEmptyView(app: app) }
                     case .sessions: EmptyView()
                     }
                 }
@@ -311,6 +335,7 @@ struct DesktopView: View {
     }
     @ViewBuilder private var haltBanners: some View {
         switch app.route {
+        case .swarm: HaltBanners(app: app, page: .overview)
         case .understanding: HaltBanners(app: app, page: .projects(app.haltRepoIDs(group: app.understandingWorkspaceID)))
         case .home: HaltBanners(app: app, page: app.projectFilter.map { .projects(app.haltRepoIDs(group: $0)) } ?? .overview)
         case .cost: if let cost = app.costModel() { CostHaltBanners(app: app, model: cost) } else { HaltBanners(app: app, page: .projects([])) }
@@ -373,7 +398,7 @@ struct ProjectSidebarRow: View {
 
 func providerName(_ name: String) -> String { ["claude": "Claude Code", "codex": "Codex", "grok": "Grok", "opencode": "OpenCode", "demo": "Rehearsal"][name] ?? name }
 func statusColor(_ session: AgentSession) -> Color {
-    session.needsYou ? .orange : session.running ? .green : session.recordingError ? .red : .secondary
+    session.needsYou ? Palette.attention : session.running ? Palette.running : session.recordingError ? Palette.error : Palette.secondary
 }
 
 struct SessionPane: View {
@@ -447,7 +472,7 @@ struct SessionPane: View {
     }
     private var promptBlocks: Bool { model.prompt != nil && session.needsYou && model.view == .chat }
     private var footer: (text: String, color: Color) {
-        if model.draft.pendingID != nil { return (model.notice.isEmpty ? "Delivery unconfirmed. Check the terminal before retrying." : model.notice, .orange) }
+        if model.draft.pendingID != nil { return (model.notice.isEmpty ? "Delivery unconfirmed. Check the terminal before retrying." : model.notice, Palette.attention) }
         if !model.notice.isEmpty { return (model.notice, .secondary) }
         if model.role == "viewer" { return ("View only", .secondary) }
         if !session.running { return ("This session is \(session.displayState.lowercased()).", .secondary) }
@@ -461,7 +486,7 @@ struct SessionPane: View {
         VStack(spacing: 8) {
             if !model.draftLoaded, let draftError = model.draftLoadError {
                 HStack(spacing: 8) {
-                    Text(draftError).font(.caption).foregroundStyle(.orange).lineLimit(2)
+                    Text(draftError).font(.caption).foregroundStyle(Palette.attention).lineLimit(2)
                     Spacer()
                     Button("Retry Loading Draft") { Task { await model.retryInitialDraftLoad() } }.controlSize(.small)
                 }
@@ -521,7 +546,7 @@ struct PairView: View {
                 TextField("Relay machine ID", text: $relay, prompt: Text("Leave empty for a direct connection"))
             }.textFieldStyle(.roundedBorder)
             Text("The host must have encrypted remote access enabled. There is no unencrypted fallback.").font(.caption).foregroundStyle(.secondary)
-            if !error.isEmpty { Text(error).foregroundStyle(.red).font(.callout).textSelection(.enabled) }
+            if !error.isEmpty { Text(error).foregroundStyle(Palette.error).font(.callout).textSelection(.enabled) }
             HStack {
                 Button("Import CLI connection…") { importConnection() }.disabled(busy)
                 Spacer()
@@ -567,7 +592,7 @@ struct CreateView: View {
                 TextField("Name", text: $title, prompt: Text("Optional"))
             }.disabled(app.pendingCreation.pendingID != nil)
             if app.pendingCreation.pendingID != nil {
-                Text("A creation request is pending. Retry uses its original agent, project, and request identity. Check the session list before starting a different request.").font(.callout).foregroundStyle(.orange)
+                Text("A creation request is pending. Retry uses its original agent, project, and request identity. Check the session list before starting a different request.").font(.callout).foregroundStyle(Palette.attention)
                 Button("Clear after checking sessions…") {
                     if let id = app.pendingCreation.pendingID { clearTarget = PendingClearTarget(profileID: app.activeID, requestID: id); clearPending = true }
                 }.disabled(busy)
@@ -575,7 +600,7 @@ struct CreateView: View {
             if let selected = app.projects.first(where: { $0["id"].string == project }) {
                 Text(selected["path"].string).font(.system(size: 12, design: .monospaced)).foregroundStyle(.secondary).textSelection(.enabled)
             }
-            if !error.isEmpty { Text(error).foregroundStyle(.red).textSelection(.enabled) }
+            if !error.isEmpty { Text(error).foregroundStyle(Palette.error).textSelection(.enabled) }
             HStack { Spacer(); Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(busy); Button(busy ? "Starting…" : app.pendingCreation.pendingID == nil ? "Start" : "Retry same creation") {
                 busy = true
                 Task { do { try await app.create(provider: provider, project: project, title: title); dismiss() } catch { self.error = error.localizedDescription }; busy = false }
@@ -625,7 +650,7 @@ struct ConnectionsView: View {
             Text("Forgetting removes this Mac app's saved key. Revoke a lost device on the server to invalidate its access. The current Infinite transport has no forward secrecy; cmux connections use the qualified upstream Noise transport.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }.padding(26).frame(maxWidth: .infinity, alignment: .leading)
-            .sheet(isPresented: $showingPair) { PairView(app: app) }
+            .sheet(isPresented: $showingPair) { PairView(app: app).ayuDark() }
             .alert("Forget this connection?", isPresented: $confirmForget) { Button("Cancel", role: .cancel) {}; Button("Forget", role: .destructive) { Task { await app.forget() } } } message: { Text("Server sessions remain running. You will need a device key to connect again.") }
     }
 }
@@ -639,11 +664,11 @@ struct ResourceView: View {
                 HStack {
                     Text("Server resources").font(.title.weight(.medium)); Spacer()
                     Text(app.connected ? "Live observations" : app.sessionsDisplayStale ? (resources == .null ? "Can't reach server" : "Stale · reconnecting") : "Checking…")
-                        .font(.caption).foregroundStyle(app.sessionsDisplayStale && !app.connected ? .orange : .secondary)
+                        .font(.caption).foregroundStyle(app.sessionsDisplayStale && !app.connected ? Palette.attention : Palette.secondary)
                         .lineLimit(1).frame(width: 130, alignment: .trailing)
                 }
                 Text("Measurements belong to the execution server. Unavailable readings are never shown as zero.").foregroundStyle(.secondary)
-                if !resources["unavailable"].string.isEmpty { Text(resources["unavailable"].string).foregroundStyle(.orange) }
+                if !resources["unavailable"].string.isEmpty { Text(resources["unavailable"].string).foregroundStyle(Palette.attention) }
                 Grid(alignment: .leading, horizontalSpacing: 40, verticalSpacing: 16) {
                     GridRow { metric("CPU", percent(resources["cpu"]["usagePercent"])); metric(resources["memory"]["availableKind"].string == "free" ? "Memory free" : "Memory available", bytes(resources["memory"]["availableBytes"])); metric("Memory total", bytes(resources["memory"]["totalBytes"])) }
                     GridRow { metric("Swap used", bytes(resources["swap"]["usedBytes"])); metric("Network received", rate(resources["network"]["receiveBytesPerSecond"])); metric("Network sent", rate(resources["network"]["sendBytesPerSecond"])) }

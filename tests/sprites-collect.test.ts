@@ -22,9 +22,8 @@ import { fixture as spritePlatform } from "./sprite-launch-fake.js";
 
 test("TeamLauncher assigns host scratch and a subsequent collect writes the launched member's evidence there", async t => {
   const s = setup(t);
-  const { launch, stored, member, sprites } = await launcherFixture(t);
+  const { launch, stored, member, sprites } = await launcherFixture(t, s.base);
   git(s.guest, "clone", "-q", "--no-local", "--", s.guest, member.cwd);
-  member.baseCommit = stored.run.baseCommit = s.base;
   await launch();
   assert.equal(member.status, "running");
   const expected = join(dirname(stored.run.workspace), "scratch", member.memberId);
@@ -44,9 +43,8 @@ test("TeamLauncher assigns host scratch and a subsequent collect writes the laun
 
 test("TeamLauncher keeps a replacement in a Sprite and sends both the inherited HEAD and the dirty collect", async t => {
   const s = setup(t);
-  const { f, launch, stored, member } = await launcherFixture(t);
+  const { f, launch, stored, member } = await launcherFixture(t, s.base);
   git(s.guest, "clone", "-q", "--no-local", "--", s.guest, member.cwd);
-  member.baseCommit = stored.run.baseCommit = s.base;
   member.stalledSourceMemberId = "prior";
   const prior = structuredClone(member);
   prior.memberId = "prior";
@@ -66,7 +64,9 @@ test("TeamLauncher keeps a replacement in a Sprite and sends both the inherited 
   assert.equal(member.status, "running");
   assert.equal(member.baseCommit, s.base);
   assert.equal(member.sprite?.seed?.head, head);
-  assert.ok(f.streams.some(({ command, bytes }) => command.argv.at(-1) === head && bytes.includes(head + " HEAD")));
+  const delta = f.streams.find(({ command }) => command.argv.at(-1) === head);
+  assert.ok(delta?.bytes.includes(`\n-${s.base} `));
+  assert.ok(delta.bytes.includes(head + " HEAD"));
   const overlay = f.streams.find(({ command }) => command.argv.at(-1) === "refs/infinite/collect");
   assert.ok(overlay?.bytes.includes(" refs/infinite/collect"));
   assert.deepEqual(overlay?.command.argv.slice(-3), [head, member.sprite?.seed?.tree, "refs/infinite/collect"]);
@@ -574,7 +574,7 @@ test("seeded loss recovery never releases a Sprite before the loss and event are
 test("a confirmed missing Sprite records loss before freeing its slot and allowing deletion after restart", async t => {
   const { f, run, member, name, ledger, reopen, sprites, faults } = setup(t);
   const platform = await spritePlatform(t);
-  const gate = new SpriteBudget({ ...platform.config, maxSprites: 1 }, ledger, platform.api);
+  const gate = new SpriteBudget({ ...platform.config, maxSprites: 2 }, ledger, platform.api);
   await gate.refresh();
   assert.equal(gate.status().hold?.cause, "count");
   member.status = "stopped";
@@ -593,7 +593,8 @@ test("a confirmed missing Sprite records loss before freeing its slot and allowi
     assert.match(saved.members[0].stoppedReason ?? "", /missing/);
     assert.equal(saved.events.filter(event => event.text.includes("lost its uncollected work")).length, 1);
     assert.equal(reopen().get(name)?.state, "deleted");
-    assert.equal(gate.status().liveCount, 0);
+    assert.equal(gate.status().liveCount, 1);
+    assert.ok(ledger.records().some(record => record.golden && record.state === "live"));
     assert.equal(gate.status().hold, null);
   } finally { await service.close(); }
   const restart: TeamServiceOptions = { sprites: { ...sprites, ledger: reopen() } as unknown as SpritesService };
@@ -713,6 +714,7 @@ for (const applied of [false, true]) test(applied
   replacement.memberId = randomUUID();
   replacement.sessionId = randomUUID();
   const { name } = ledger.begin({ kind: "team-member", runId: run.id, memberId: replacement.memberId });
+  ledger.bindSource(name, s.source);
   ledger.markLive(name);
   replacement.sprite = { name, cwd: SPRITE_WORK, scratch: SPRITE_SCRATCH };
   run.members.push(replacement);

@@ -5,13 +5,16 @@ import { DEFAULT_TEAM_RETENTION, type TeamCommand, type TeamMember, type TeamRun
 import { applySpriteWork, assertSpriteManifest, assertSpriteSnapshot, commandScope, memberRead, prepareMemberScratch, snapshotMemberWork, TeamError, type CommandScope } from "../team-workspace.js";
 import { collectBundle, collectManifest } from "./collect.js";
 import { collectScratch } from "./collect-scratch.js";
+import { memberCommands, SpriteLockdownError } from "./guest-boot.js";
 import type { SpriteLedger } from "./ledger.js";
+import type { LockdownStops } from "./lockdown-stops.js";
 import { assertSpriteOwner } from "./sweep.js";
 import type { SpritesApi } from "./types.js";
 
 type Host = {
   api: Pick<SpritesApi, "exec" | "openExec" | "getSprite" | "listCheckpoints" | "checkpoint" | "stopSprite">;
   ledger: Pick<SpriteLedger, "get" | "retire" | "markDeleted">;
+  lockdownStops?: LockdownStops;
   ownerLabel: string;
 };
 type Holder = { run: TeamRun };
@@ -95,7 +98,8 @@ export class SpriteMemberWork {
     const record = this.sprites?.ledger.get(name);
     if (!this.sprites || !record || record.owner.kind !== "team-member" || record.owner.runId !== stored.run.id ||
         member.runId !== stored.run.id || record.owner.memberId !== member.memberId || member.sprite?.name !== name) throw unavailable();
-    return { api: this.sprites.api, ledger: this.sprites.ledger, ownerLabel: this.sprites.ownerLabel, state: record.state };
+    const { api, ledger, ownerLabel, lockdownStops } = this.sprites;
+    return { api, ledger, ownerLabel, lockdownStops, state: record.state, source: record.source };
   }
 
   withSource<T>(stored: Holder | undefined, member: TeamMember | undefined, read: () => T): T {
@@ -141,7 +145,7 @@ export class SpriteMemberWork {
           await assertSpriteSnapshot(member.cwd, placement.collected, prefix, signal);
           return;
         }
-        const { state, api, ownerLabel } = this.owned(stored, member, name);
+        const { state, api, ownerLabel, ledger, source, lockdownStops } = this.owned(stored, member, name);
         if (state !== "live") throw unavailable();
         const sprite = await api.getSprite(name, signal);
         signal.throwIfAborted();
@@ -151,12 +155,14 @@ export class SpriteMemberWork {
         }
         if (sprite.name !== name) throw unavailable();
         assertSpriteOwner(sprite, ownerLabel);
+        const commands = memberCommands(api, name, source ? ledger.get(source)?.golden?.user : undefined,
+          () => lockdownStops?.pending(name) ?? false);
         const base = member.baseCommit;
-        const manifest = await collectManifest(api, name, base, signal);
+        const manifest = await collectManifest(commands, name, base, signal);
         assertSpriteManifest(manifest);
         const last = placement.applied;
         const same = last?.head === manifest.head && last.tree === manifest.tree;
-        const bundle = same ? undefined : await collectBundle(api, name, base, manifest, signal);
+        const bundle = same ? undefined : await collectBundle(commands, name, base, manifest, signal);
         signal.throwIfAborted();
         if (this.owned(stored, member, name).state !== "live") throw unavailable();
         await applySpriteWork(member.cwd, base, manifest, bundle, prefix, signal, placement, () => {
@@ -173,18 +179,28 @@ export class SpriteMemberWork {
         }
         if (member.scratchDirectory && member.scratchDirectory !== placement.scratch) {
           try {
-            const truncated = await collectScratch(api, name, member.scratchDirectory, member.cwd, prefix, signal);
+            const truncated = await collectScratch(commands, name, member.scratchDirectory, member.cwd, prefix, signal);
             if (truncated) placement.scratchIssue = "truncated";
             else delete placement.scratchIssue;
-          } catch {
+          } catch (error) {
             signal.throwIfAborted();
             placement.scratchIssue = "unavailable";
+            if (error instanceof SpriteLockdownError) throw error;
           }
         }
         signal.throwIfAborted();
         if (stopped) placement.collected = placement.applied;
         this.save(stored.run);
       } catch (error) {
+        if (error instanceof SpriteLockdownError) {
+          const stops = this.sprites?.lockdownStops;
+          try {
+            if (stops && !stops.pending(name)) stops.request(name);
+          } catch { console.warn("The host could not save a pending Sprite lockdown stop."); }
+          await this.stopUnsafe(name, stored, member).catch(() => {
+            console.warn("The host could not confirm a Sprite lockdown stop.");
+          });
+        }
         if (error instanceof TeamError && error.code === "sprite-workspace-changed") this.save(stored.run, member, error);
         if (error instanceof TeamError) throw error;
         throw unavailable();
@@ -195,6 +211,37 @@ export class SpriteMemberWork {
     const transfer = { promise, stopped, cancel, signal, readers };
     this.collecting.set(key, transfer);
     return joinCollect(transfer, caller);
+  }
+
+  private async stopUnsafe(name: string, stored: Holder, member: TeamMember) {
+    const { state, api, ownerLabel } = this.owned(stored, member, name);
+    if (state !== "live") return;
+    const text = `Sprite lockdown failed for member ${member.memberId}. The host refused the command and requested a cold stop.`;
+    if (!stored.run.events.some(event => event.text === text)) appendRunEvent(stored.run, text);
+    try {
+      const sprite = await api.getSprite(name);
+      if (!sprite) return this.absent(stored, member, name);
+      if (sprite.name !== name) throw unavailable();
+      assertSpriteOwner(sprite, ownerLabel);
+      if (!["stopped", "cold"].includes(sprite.status) && this.owned(stored, member, name).state === "live")
+        await api.stopSprite(name, { cold: true });
+    } finally {
+      this.save(stored.run);
+    }
+  }
+
+  stopForLockdown(name: string) {
+    return this.queue.enqueue(name, async () => {
+      if (!this.sprites || !this.host || this.host.closed) throw unavailable();
+      const record = this.sprites.ledger.get(name);
+      if (record?.state !== "live" || record.owner.kind !== "team-member") return;
+      const { runId, memberId } = record.owner;
+      const stored = this.host.records.get(runId);
+      if (!stored) return this.finish(name);
+      const member = stored.run.members.find(item => item.memberId === memberId);
+      if (!member) throw unavailable();
+      await this.stopUnsafe(name, stored, member);
+    });
   }
 
   private lose({ run }: Holder, member: TeamMember, reason: "missing" | "discarded") {

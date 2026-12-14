@@ -1,5 +1,6 @@
 import { isAbsolute } from "node:path";
 import { z } from "zod";
+import { ownedPathSchema, teamCommandSchema } from "../schema-primitives.js";
 import type { SPRITE_MEMBER_ROLES } from "./member-types.js";
 
 const memberRoles = ["project-manager", "scout", "implementer", "integrator", "reviewer"] as const satisfies typeof SPRITE_MEMBER_ROLES;
@@ -34,6 +35,8 @@ export const spritesConfigSchema = z.object({
   members: z.strictObject({
     projects: z.array(z.string().min(1)),
     roles: z.array(z.enum(memberRoles)).default(() => [...memberRoles]),
+    setup: z.record(z.string().regex(/^[a-z0-9-]+$/), teamCommandSchema).optional(),
+    setupInputs: z.array(ownedPathSchema).optional(),
   }).optional(),
   connectors: z.object({
     claude: connectorId.optional(),

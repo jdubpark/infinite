@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,12 +14,12 @@ import { SpriteBudget } from "../packages/host/src/sprites/budget.js";
 import { spritesConfigSchema } from "../packages/host/src/sprites/config.js";
 import { GoldenSprites } from "../packages/host/src/sprites/golden.js";
 import type { LaunchRequest } from "../packages/host/src/sprites/launch-store.js";
-import { SPRITE_HOME, SPRITE_WORK } from "../packages/host/src/sprites/launch-spec.js";
+import { SPRITE_HOME, SPRITE_SCRIPT_SHELL, SPRITE_WORK } from "../packages/host/src/sprites/launch-spec.js";
 import { SpriteLedger, spriteOwnerLabel } from "../packages/host/src/sprites/ledger.js";
 import type { SpriteHost } from "../packages/host/src/sprites/service.js";
 
 export const base = "a".repeat(40);
-export const image = { commit: "b".repeat(40), lockHash: "c".repeat(64), claudeVersion: "2.1.325", nodeVersion: "22.23.1" };
+export const image = { projectId: "test", commit: "b".repeat(40), claudeVersion: "2.1.325", nodeVersion: "22.23.1" };
 export const account = { uid: 1201, gid: 1202, home: SPRITE_HOME, name: "agent" } as const;
 export const started = { k: "started", n: 1, t: 123456, pid: 42, cols: 80, rows: 30 };
 export const token = "fm2_" + randomBytes(32).toString("hex");
@@ -49,9 +49,20 @@ export function publicOnly(value: unknown) {
 
 export async function fixture(t: TestContext, smoke?: true) {
   const dir = mkdtempSync(join(tmpdir(), "sprite-launch-"));
+  const installation = join(dir, "release");
+  const pkg = join(installation, "packages/host");
+  mkdirSync(join(pkg, "dist/sprites"), { recursive: true });
+  mkdirSync(join(pkg, "node_modules/zod"), { recursive: true });
+  copyFileSync(new URL("../package-lock.json", import.meta.url), join(installation, "package-lock.json"));
+  writeFileSync(join(pkg, "package.json"), '{"type":"module"}');
+  writeFileSync(join(pkg, "node_modules/zod/package.json"), '{"name":"zod"}');
+  writeFileSync(join(pkg, "node_modules/zod/index.js"), "export const z = {};");
+  for (const name of ["sprites/runner", "sprites/sandbox", "team-entry", "team-report", "hook-relay"])
+    writeFileSync(join(pkg, "dist", name + ".js"), "export {};");
   const key = randomBytes(32);
   const config = spritesConfigSchema.parse({
     tokenPath: join(dir, "token"), namePrefix: "test-",
+    golden: { claudeVersion: image.claudeVersion, nodeVersion: image.nodeVersion },
     pricing: { cpuPerHour: 1, ramPerGibHour: 1, hotStoragePerGibHour: 1, coldStoragePerGibHour: 1 },
   });
   const calls: Wire[] = [];
@@ -66,7 +77,9 @@ export async function fixture(t: TestContext, smoke?: true) {
     workerToken: randomBytes(24).toString("hex"), denyLabels: false, loseForkReply: false, refuseService: false, hasBase: false, denyDelete: false,
     forkErrors: [] as number[], beforeFork: async (_name: string) => {}, onFork: (_name: string) => {},
     stopErrors: [] as number[], stopEvent: undefined as Record<string, unknown> | undefined,
-    execExit: (_command: Command) => 0,
+    execExit: (command: Command) => command.argv[0] === "/usr/bin/test" && command.argv.at(-1) === SPRITE_SCRIPT_SHELL ? 1 : 0,
+    execStdout: (_command: Command) => "",
+    streamExit: (_command: Command, _bytes: Buffer) => 0,
   };
   const server = createServer(async (req, res) => {
     try {
@@ -121,7 +134,7 @@ export async function fixture(t: TestContext, smoke?: true) {
         const command = body as Command;
         commands.push(command);
         const [file, arg] = command.argv;
-        const stdout = file === "id" ? (arg === "-u" ? "1201\n" : "1202\n") : file === "head" ? state.out : "";
+        const stdout = file === "id" ? (arg === "-u" ? "1201\n" : "1202\n") : file === "head" ? state.out : state.execStdout(command);
         const status = command.argv.includes("seed-probe") && !state.hasBase ? 44 : state.execExit(command);
         reply({ type: "exec", exit_status: status, stdout, stderr: status ? token : "", truncated: false });
       } else if (action === "fork") {
@@ -185,8 +198,9 @@ export async function fixture(t: TestContext, smoke?: true) {
         if (data[0] === 0) chunks.push(data.subarray(1));
         else {
           assert.deepEqual(data, Buffer.from([4]));
-          streams.push({ command, bytes: Buffer.concat(chunks) });
-          socket.send(Buffer.from([3, 0]));
+          const bytes = Buffer.concat(chunks);
+          streams.push({ command, bytes });
+          socket.send(Buffer.from([3, state.streamExit(command, bytes)]));
         }
       } catch (error) {
         errors.push(error);
@@ -212,11 +226,12 @@ export async function fixture(t: TestContext, smoke?: true) {
     return { api, ledger, smoke, gate: new SpriteBudget(config, ledger, api), ownerLabel: spriteOwnerLabel(key), launches: { recovered: false, active: new Set() } };
   };
   const host = reopen();
-  async function build() {
+  const golden = new GoldenSprites(host, installation, config.golden);
+  async function build(commit = image.commit) {
     await host.gate.refresh();
-    const result = await new GoldenSprites(host).ensure(image, () => Readable.from(["golden-bundle"]));
+    const result = await golden.ensure({ ...image, commit }, () => Readable.from(["golden-bundle"]));
     assert.equal(result.status, "ready");
     return result.name;
   }
-  return { dir, key, config, api, host, reopen, sprites, services, calls, commands, streams, state, build };
+  return { dir, key, config, api, host, reopen, sprites, services, calls, commands, streams, state, build, installation, golden };
 }

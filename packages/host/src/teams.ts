@@ -240,6 +240,7 @@ export class TeamService {
     this.retention.findMemberTraces();
     this.restore.restore();
     if (options?.sprites) options.sprites.reconcileMember = (name, missing) => this.memberWork.reconcile(name, missing);
+    if (options?.sprites) options.sprites.stopForLockdown = name => this.memberWork.stopForLockdown(name);
   }
   useUsage(service: UsageService) { this.usage = service; }
   useMissionReservations(lookup: MissionReservationLookup) { this.missionReservations = lookup; }

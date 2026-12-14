@@ -222,10 +222,12 @@ test("lockdown gates the first launch, a restart with history and every retry un
   let store = new RunnerStore(dir);
   t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
   const attempts: { remaining: number; deadline: number }[] = [];
+  const modes: (string | undefined)[] = [];
   const starts: number[] = [];
   let deny = true;
   const boot = () => bootProvider(store, ["provider"], {
-    async lockdown(deadline) {
+    async lockdown(deadline, mode) {
+      modes.push(mode);
       attempts.push({ remaining: deadline - performance.now(), deadline });
       if (deny) throw new Error("private diagnostics");
     },
@@ -249,6 +251,7 @@ test("lockdown gates the first launch, a restart with history and every retry un
   deny = false;
   assert.equal(await retry(2, resumed), 2);
   assert.equal(attempts.length, 4);
+  assert.deepEqual(modes, ["fork", "normal", "fork", "normal"]);
   assert.deepEqual(starts, [attempts[3].deadline]);
   for (const attempt of attempts) {
     assert.ok(attempt.remaining > 0 && attempt.remaining <= 10000);

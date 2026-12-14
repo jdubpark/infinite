@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -8,6 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { connectorId, spritesConfigSchema } from "../packages/host/dist/sprites/config.js";
 import { GoldenBuildError } from "../packages/host/dist/sprites/golden-recipe.js";
+import { lockMember } from "../packages/host/dist/sprites/guest-boot.js";
 import { RUNNER, runnerDirectory } from "../packages/host/dist/sprites/launch-guest.js";
 import { cleanupSmoke, withSmokeLock } from "../packages/host/dist/sprites/smoke-state.js";
 import { SPRITE_HOME, SPRITE_WORK } from "../packages/host/dist/sprites/launch-spec.js";
@@ -70,6 +71,19 @@ async function writablePaths(api, name, before) {
   return text.replace(/\n$/, "").split("\n").sort().join("\n") === expected;
 }
 
+async function schedulers(api, name) {
+  const tools = ["cron", "crond", "crontab", "at", "atd", "atq"];
+  const result = await rootOutput(api, name, ["/bin/sh", "-eu", "-c", `
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    for tool do
+      if command -v "$tool" >/dev/null; then printf 1; else printf 0; fi
+    done
+  `, "schedulers", ...tools]);
+  if (!/^[01]+$/.test(result) || result.length !== tools.length) return false;
+  console.log("INFO " + tools.map((tool, i) => tool + "=" + (result[i] === "1" ? "present" : "absent")).join(" "));
+  return true;
+}
+
 async function protectedSocket(api, name) {
   const text = await rootOutput(api, name, ["stat", "-c", "%U:%G %a", "/.sprite/api.sock"]);
   return text.trim() === "root:sprite 660";
@@ -127,6 +141,7 @@ async function verify(api, member, user, gateway, argv, outFrom = 0) {
   const link = new SpriteLinkClient({
     epoch: outFrom ? 2 : 1, outFrom,
     async open(signal) {
+      await lockMember(api, member.name, user, signal);
       const session = await api.openExec(member.name, { signal, tty: false, user: "root", cwd: "/", argv: ["/usr/local/bin/node", RUNNER, "attach", "--dir", dir] });
       session.stderr.resume();
       const stream = Duplex.from({ readable: session.stdout, writable: session.stdin });
@@ -173,6 +188,7 @@ async function verify(api, member, user, gateway, argv, outFrom = 0) {
     await check(prefix + "exit", () => exit?.code === 0 && !exit.lost && !exit.signal && !exit.failed);
     if (!passed) throw new Error();
     await check(prefix + "workspace-read", async () => {
+      await lockMember(api, member.name, user, stop.signal);
       const file = await api.exec(member.name, { user: "agent", cwd: SPRITE_WORK, argv: ["cat", argv.at(-1)], maxOutputBytes: 64 });
       return !file.exitStatus && !file.truncated && file.stdout === String(user.uid);
     });
@@ -232,8 +248,7 @@ async function run(parent, args, config, settings) {
   if (!settings?.pricing) console.log("Smoke uses an isolated two-Sprite count limit. No pricing configured.");
   const connector = connectorId.optional().parse(process.env.INFINITE_SMOKE_CONNECTOR);
   const commit = git("rev-parse", "HEAD").toString().trim();
-  const lockHash = createHash("sha256").update(git("show", commit + ":package-lock.json")).digest("hex");
-  await check("source", () => git("cat-file", "-e", commit + ":packages/host/src/sprites/sandbox-rules.ts"));
+  await check("source", () => git("cat-file", "-e", commit + ":scripts/cloud-check/npm-shell.sh"));
   const stateDir = mkdtempSync(join(parent, "run-"));
   const key = randomBytes(32);
   writeFileSync(join(stateDir, "key"), key, { mode: 0o600, flag: "wx", flush: true });
@@ -245,8 +260,9 @@ async function run(parent, args, config, settings) {
     });
     const image = await check("golden", async () => {
       let inspected = false;
-      const result = await host.golden.ensure({ commit, lockHash }, () => Readable.from(bundle(commit)), stop.signal, async name => {
+      const result = await host.golden.ensure({ projectId: "smoke", commit }, () => Readable.from(bundle(commit)), stop.signal, async name => {
         await check("writable-before", () => writablePaths(host.api, name, true));
+        await check("schedulers", () => schedulers(host.api, name));
         inspected = true;
       });
       if (result.status !== "ready" || !inspected) throw new Error();
@@ -289,7 +305,10 @@ async function run(parent, args, config, settings) {
       await api.stopSprite(member.name);
       return ["warm_stopped", "warm"].includes((await api.getSprite(member.name))?.status);
     });
-    await check("wake-exec", async () => await bootId(api, member.name) !== before);
+    await check("wake-exec", async () => {
+      await lockMember(api, member.name, image.user, stop.signal);
+      return await bootId(api, member.name) !== before;
+    });
     await check("reboot-provider", () => verify(api, member, image.user, connector, [...provider, ".sprite-smoke-reboot"], cursor));
   } finally {
     await check("cleanup", () => cleanRun(host, stateDir, config));

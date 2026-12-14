@@ -34,13 +34,19 @@ The session keeps `executionLocation: "cloud"`, so clients see no new value. Its
 
 ## Golden image
 
-Each member Sprite forks a [golden checkpoint](sprite-launch.md#prepare-a-golden). The key covers the caller's build commit, repository lockfile hash, toolchain inputs and recipe version. The image includes nftables, Node, the provider CLIs and the repository with dependencies installed. Root owns the runner's copy of the host dist, Zod and node-pty under `/opt/infinite`. The agent owns its home, workspace and scratch directory and has no sudo.
+Each member Sprite forks a [golden checkpoint](sprite-launch.md#prepare-a-golden). The host sends its installed runtime and the assigned project's Git history in separate streams. A built checkout or a release directory without Git metadata can supply the runtime. The Sprite verifies the runtime archive's SHA-256 digest and builds node-pty for its own Node installation. Root owns the compiled host, Zod and node-pty under `/opt/infinite`. The image also includes nftables and the provider CLIs. The agent owns its home, workspace and scratch directory and has no sudo.
 
-The first member starts a background build. The stepper leaves members queued with a reason while they wait. Members at the same project revision share the result. The golden service also shares builds with identical keys across revisions.
+The first member starts a background build. The stepper leaves members queued with a reason while they wait. The image key covers the project ID, runtime digest, toolchain and recipe version. When setup runs, the key also covers the command, its arguments and a SHA-256 digest of the tracked setup inputs at the member's base commit.
 
-The current recipe builds Infinite from the host build commit and verifies its `package-lock.json`. The host reads the member's lockfile at its assigned commit and requires the same hash. Projects with different lockfiles need a separate project dependency step before they can use this recipe. The host streams committed source through Git bundles.
+The default inputs are the root files `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock`, `requirements.txt`, `poetry.lock`, `uv.lock`, `go.sum` and `Cargo.lock`. The host skips missing files. Set `sprites.members.setupInputs` to replace the list with repository-relative file paths. Include nested manifests and setup scripts whose changes require a rebuild. An empty list makes setup independent of file changes.
 
-The golden build runs the same lockdown and agent probes as the runner before checkpointing. It sets `auto_idle: false` and cold stops the source after checkpointing. Forks copy the source's current config. With automatic idle stops disabled, members keep running while the host is disconnected.
+The host checks the member's working copy against the run's workspace root and uses the run's command prefix to bundle the assigned commit. The agent checks out that commit in `SPRITE_WORK`. The agent runs the command for the project ID in [`sprites.members.setup`](sprites.md#sprites-on-the-host), or the project's `team.setup` if there is no override. The override applies only to image builds. Host workspaces keep their own setup rules. Without either command the agent installs no project dependencies. A failed setup stops the build before the checkpoint.
+
+The host looks for a live checkpoint with the same key whose commit equals the member's base or is an ancestor of it. It tries current images first, then superseded images. Two branches can keep their own checkpoints without rebuilding on each switch. Reuse leaves the supersession flags unchanged. The host builds a fresh image if no checkpoint fits.
+
+The fork receives the Git objects between the checkpoint commit and the assigned base. The agent installs the project's `scripts/cloud-check/npm-shell.sh` when present and refreshes or removes the copy after a change of base.
+
+Root restricts cron and at to root and masks the agent's systemd user manager. The build refuses scheduled jobs, user units and shell startup files after setup. Root repeats lockdown after the checkout check, audits the image again and makes the agent's home accessible only to root for checkpointing. The host sets `auto_idle: false` and cold stops the source. Forks inherit the source's current config.
 
 ## Launch
 
@@ -74,13 +80,21 @@ The runner trusts the guest kernel, platform services and the root-owned runtime
 
 ### Lockdown and startup
 
-The runner verifies the configured UID and GID against the agent account before its first lockdown. On every service start and host relaunch it clears supplementary groups and kills processes under those IDs. Root then performs the following steps.
+On a fresh fork the first guest command runs the root-owned lockdown program. Root checks the home and scheduled jobs again before returning the home to the agent. The launcher runs this sequence before seeding and before writing launch files, including on recovery. This order relies on the platform starting only trusted services before the first guest command.
+
+Before each agent command on a member Sprite, the host waits for the same root lockdown program in fork mode. This includes each seed and launch file command, the Git manifest and bundle, and scratch reads. The worker also runs it before every attachment, including reconnects. The host and worker use the agent IDs from the sealed launch or source image record. A running status alone cannot establish that lockdown finished on this boot.
+
+The runner and the root program serialize lockdown with a guest file lock. A recheck that finds the socket and firewall already protected verifies the rules and runs the probes without replacing the filter or killing the live provider. A missing filter or reset socket requires full lockdown. Root never reopens the home during a collect or attachment.
+
+The runner verifies the configured UID and GID against the agent account and clears supplementary groups. On a service start or a fresh fork it completes steps 1 and 2 before running even the agent process cleanup helper. On explicit relaunch and watchdog repair it kills surviving agent processes first.
 
 1. Set `/.sprite/api.sock` to `root:sprite 0660`. Read the complete `nft -j list ruleset`. Require the IPv4 `s2dial` output route for `198.18.0.0/15`. Every DNAT must have a supported TCP destination prefix and a port on `127.0.0.1` or `::1`. The default image also routes `fdaa::/16` through `s2fly`.
 2. Replace `inet infinite` in one transaction. At output priority 10, reject the agent UID's original IPv4 and IPv6 destinations in each matched prefix. Reject TCP to every distinct DNAT port regardless of address. Read back the installed filter and routes.
 3. As the agent, require connection failure at `198.18.0.1:80`, one address in each IPv6 prefix on port 80 and every DNAT port on both loopbacks and the first non-loopback IPv4 address. A write-open of the API socket must fail with `EACCES`. The probe checks its effective IDs and requires a failed `/usr/bin/sudo -n true`.
 
-The runner uses absolute command paths and a fixed environment. A failed lockdown triggers another kill of the verified account. A failed start writes `Sandbox lockdown failed` and leaves the host link available. The runner buffers early provider output until it has recorded the start and bound the link.
+The runner uses absolute command paths and a fixed environment. If lockdown fails after agent helpers can run, the runner attempts to kill processes under the verified account. A failed start writes `Sandbox lockdown failed` and leaves the host link available. The runner buffers early provider output until it has recorded the start and bound the link.
+
+If lockdown fails, the host refuses the command and records a run event. A launch failure retires the fork. A failed collect or attachment calls for a cold stop and preserves the member's work. The worker closes the link and leaves a sealed stop request for the host. Its token still grants only read and exec. The host checks the assignment and ownership label before stopping the Sprite. Pending stops block reads and attachments, and the host retries them after a restart.
 
 Every five seconds the runner checks the socket's owner, group, mode, device and inode, the set of DNAT routes and the installed filter. Checks and relaunches share the runner command queue. On drift or a read failure the runner stops accepting output from the old PTY, kills agent processes, reapplies lockdown and writes `Sandbox changed`. If repair fails it retries protection without starting a provider. Only an explicit host relaunch can start one.
 
@@ -223,7 +237,7 @@ When the organization API confirms that a live member Sprite is absent, the host
 
 Retention still snapshots and publishes unfinished work in the host copy of a lost member when the run has a publication target. It keeps the loss in `member.savedWork` and records the separate host save in `member.sprite.hostSave`. If the latest member on a shared workspace is lost, the host saves that workspace directly. An earlier member's final snapshot can predate the last collected changes.
 
-After three consecutive Git or workspace refusals the host pauses automatic final collection and stops the Sprite cold. A failed stop retries after one minute. The reservation stays live and the sweep still checks for absence. A later collect wakes the Sprite through exec. Automatic collection resumes after an API restart or a successful read. The host never discards work automatically after a failed collect.
+After three consecutive Git or workspace refusals the host pauses automatic final collection and stops the Sprite cold. A failed stop retries after one minute. The reservation stays live and the sweep still checks for absence. A later collect wakes the Sprite with the root lockdown command before running Git. Automatic collection resumes after an API restart or a successful read. The host never discards work automatically after a failed collect.
 
 If a final collect cannot succeed, the owner can discard uncollected work with `POST /api/teams/:id/members/:memberId/retire-sprite`. This route also serves teams owned by goals and missions. Supply the current run `revision`, the member's `sessionId` and `discardUncollectedWork: true`. The member must be stopped, waiting on a reported question or unavailable. Wait for active team commands, launches and work saves to finish. The host keeps the `infinite-final` checkpoint for the retention period and stops the Sprite cold. It records the loss before retiring the Sprite. If the checkpoint or stop fails, refresh the run and retry the request.
 

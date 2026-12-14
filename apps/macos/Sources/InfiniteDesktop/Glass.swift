@@ -3,12 +3,18 @@ import AppKit
 import InfiniteCore
 
 extension View {
+    func ayuDark() -> some View {
+        foregroundStyle(Palette.text, Palette.secondary, Palette.muted)
+            .tint(Palette.accent)
+            .background(Palette.background)
+    }
+
     @ViewBuilder func glassSurface<S: Shape>(in shape: S, tint: Color? = nil) -> some View {
         if #available(macOS 26.0, *) {
             glassEffect(liquidGlass(tint: tint), in: shape)
         } else {
             background(tint.map { AnyShapeStyle($0.opacity(0.18)) } ?? AnyShapeStyle(.ultraThinMaterial), in: shape)
-                .overlay(shape.stroke(Color.primary.opacity(0.10)))
+                .overlay(shape.stroke(Palette.line))
         }
     }
     @ViewBuilder func glassButton(prominent: Bool = false) -> some View {
@@ -36,17 +42,25 @@ enum Palette {
     }
     static let background = hex(0x0D1017)
     static let sidebar = hex(0x0B0E14)
-    static let surface = hex(0x131721)
-    static let line = hex(0x1B1F29)
+    static let surface = hex(0x161A24)
+    static let hover = hex(0x1E222B)
+    static let line = hex(0x303340)
+    static let outline = hex(0x52555E)
+    static let text = hex(0xBFBDB6)
+    static let secondary = hex(0x8D93A3)
+    static let muted = hex(0x86888E)
+    static let selection = hex(0x272C3C)
+    static let selectedText = hex(0xE4F0FB)
+    static let textSelection = hex(0x193155)
     static let accent = hex(0xE6B450)
-    static let running = hex(0xE6B450)
-    static let review = hex(0x95E6CB)
-    static let done = hex(0xAAD94C)
-    static let connected = hex(0xAAD94C)
+    static let blue = hex(0x4FBFFF)
+    static let running = accent
+    static let review = hex(0x93E2C8)
+    static let done = hex(0x70BF56)
+    static let connected = done
     static let attention = hex(0xFF8F40)
-    static let paused = hex(0xD2A6FF)
-    static let error = hex(0xF07178)
-    static let muted = hex(0x565B66)
+    static let paused = hex(0xD0A1FF)
+    static let error = hex(0xF06B73)
 }
 
 struct StatusGlyph: View {
@@ -141,11 +155,11 @@ struct StatusGlyph: View {
             case .progress(let fraction):
                 let quarters = fraction <= 0 ? 0 : min(4, max(1, Int((fraction * 4).rounded())))
                 Pie(fraction: Double(quarters) / 4).fill(color).padding(line * 2)
-            case .done, .review: mark("checkmark", filled ? .white : color, 0.5)
-            case .attention: mark("questionmark", .white, 0.48)
-            case .blocked: mark("exclamationmark", .white, 0.48)
+            case .done, .review: mark("checkmark", filled ? Palette.background : color, 0.5)
+            case .attention: mark("questionmark", Palette.background, 0.48)
+            case .blocked: mark("exclamationmark", Palette.background, 0.48)
             case .error: mark("exclamationmark", color, 0.48)
-            case .cancelled: mark("xmark", .white, 0.42)
+            case .cancelled: mark("xmark", Palette.background, 0.42)
             case .paused: mark("pause.fill", color, 0.42)
             case .stopped: RoundedRectangle(cornerRadius: 1.5).fill(color).frame(width: size * 0.32, height: size * 0.32)
             case .todo: EmptyView()

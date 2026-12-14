@@ -24,7 +24,7 @@ import type { Config, Event, Receipt, WorkerRequest, WorkerState } from "../pack
 import { unseal, writeSealed } from "../packages/host/src/vault.js";
 import { openRecoveryHost, recoveryManager } from "./fixtures/sprite-recovery-host.js";
 import { processes, waitFor, WORKER_ENTRY } from "./helpers.js";
-import { base, fixture, token } from "./sprite-launch-fake.js";
+import { base, fixture, token, account } from "./sprite-launch-fake.js";
 
 function runner(directory: string) {
   const store = new RunnerStore(directory);
@@ -153,7 +153,11 @@ async function startMember(f: Awaited<ReturnType<typeof fixture>>, peer: ReturnT
     projects: [{ id: "fixture", name: "Fixture", path: project }], teams: { workspaceDir }, sprites: { ...f.config, apiUrl: f.apiUrl },
   };
   const { manager, sprites } = recoveryManager(config, f.key, token);
+  const source = sprites.ledger.begin({ kind: "golden", key: "fixture" }).name;
+  sprites.ledger.activateGolden(source, { commit: base, user: account, checkpoint: "golden-fixture",
+    identity: { projectId: "fixture", runtimeDigest: "a".repeat(64), setupHash: "b".repeat(64), recipeVersion: 5 } });
   const { name } = sprites.ledger.begin(owner);
+  sprites.ledger.bindSource(name, source);
   await f.api.createSprite({ name, labels: [sprites.ownerLabel] });
   sprites.ledger.markLive(name);
   sprites.operations.store.save({ phase: "started", owner, name, record: peer.started });

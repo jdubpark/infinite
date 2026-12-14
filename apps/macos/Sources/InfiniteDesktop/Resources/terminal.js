@@ -2,7 +2,30 @@
 const terminal = new Terminal({
   fontFamily: 'Menlo, ui-monospace, monospace', fontSize: 13, lineHeight: 1.15,
   cursorBlink: true, scrollback: 10000, allowProposedApi: false, disableStdin: true,
-  theme: { background: '#0D1017', foreground: '#BFBDB6', cursor: '#E6B450', selectionBackground: '#273747' }
+  theme: {
+    background: '#0D1017',
+    foreground: '#BFBDB6',
+    cursor: '#E6B450',
+    cursorAccent: '#0D1017',
+    selectionBackground: '#193155',
+    selectionForeground: '#BFBDB6',
+    black: '#1B1F29',
+    red: '#F06B73',
+    green: '#70BF56',
+    yellow: '#FDB04C',
+    blue: '#4FBFFF',
+    magenta: '#D0A1FF',
+    cyan: '#93E2C8',
+    white: '#C7C7C7',
+    brightBlack: '#686868',
+    brightRed: '#F07178',
+    brightGreen: '#AAD94C',
+    brightYellow: '#FFB454',
+    brightBlue: '#59C2FF',
+    brightMagenta: '#D2A6FF',
+    brightCyan: '#95E6CB',
+    brightWhite: '#FFFFFF'
+  }
 });
 let rendererVisible = false;
 const updateCursorBlink = () => { terminal.options.cursorBlink = rendererVisible && document.visibilityState === 'visible'; };

@@ -14,7 +14,7 @@ func teamColor(_ team: TeamRun) -> Color {
     case .ongoing: return Palette.running
     case .paused: return Palette.paused
     case .complete: return Palette.done
-    case .cancelled, .aborted: return .secondary
+    case .cancelled, .aborted: return Palette.muted
     }
 }
 func teamColor(_ seed: TeamSeed) -> Color {
@@ -24,9 +24,9 @@ func teamColor(_ seed: TeamSeed) -> Color {
     case .blocked: return Palette.error
     case .paused: return Palette.paused
     case .merged: return Palette.done
-    case .cancelled, .noChange: return .secondary
+    case .cancelled, .noChange: return Palette.muted
     case .unknown(let raw) where raw.isEmpty:
-        return seed.column == BoardColumn.needsInput.rawValue ? Palette.attention : .secondary
+        return seed.column == BoardColumn.needsInput.rawValue ? Palette.attention : Palette.muted
     case .planning, .discovering, .implementing, .integrating, .verifying, .reviewing, .delivering, .unknown:
         return seed.column == BoardColumn.needsInput.rawValue ? Palette.attention : Palette.running
     }
@@ -46,6 +46,27 @@ struct TeamDetailView: View {
             && team.value["goal"] == .null && team.value["deliveryReceipt"] == .null && team.value["pullRequest"] == .null
     }
     var body: some View {
+        VStack(spacing: 0) {
+            if app.showingSwarm, let team = model.run {
+                SwarmWorkspace(app: app, model: model, team: team, controls: controls)
+            } else {
+                details
+            }
+        }
+        .background(Palette.background)
+        .onAppear { model.startPolling() }
+        .onDisappear { model.stopPolling() }
+        .alert("Cancel this team run?", isPresented: $confirmCancel) {
+            Button("Keep running", role: .cancel) {}
+            Button("Cancel team", role: .destructive) { Task { await model.perform("cancel") } }
+        } message: { Text("This stops its agent sessions and keeps the recorded work.") }
+        .alert("Have you checked the team?", isPresented: $confirmDiscard) {
+            Button("Keep pending request", role: .cancel) {}
+            Button("Clear after review") { model.discardPending() }
+        } message: { Text("The host may already have applied this request. Clearing it does not undo anything.") }
+    }
+
+    private var details: some View {
         VStack(spacing: 0) {
             header.padding(.horizontal, 14).padding(.vertical, 10)
             Divider()
@@ -79,30 +100,34 @@ struct TeamDetailView: View {
                     }.padding(20).frame(maxWidth: 900, alignment: .leading)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            Divider()
-            if model.managed {
-                MissionManagedNote(missionID: model.missionID) { app.openMission($0) }.padding(12)
+            controls
+        }
+    }
+
+    private var controls: some View {
+        VStack(spacing: 0) {
+            if app.showingSwarm {
+                Divider().overlay(Palette.line)
+                teamInput.swarmColumn().padding(.vertical, 12)
             } else {
-                composer.padding(12)
+                Divider()
+                teamInput.padding(12)
             }
         }
-        .background(Palette.background)
-        .onAppear { model.startPolling() }
-        .onDisappear { model.stopPolling() }
-        .alert("Cancel this team run?", isPresented: $confirmCancel) {
-            Button("Keep running", role: .cancel) {}
-            Button("Cancel team", role: .destructive) { Task { await model.perform("cancel") } }
-        } message: { Text("This stops its agent sessions and keeps the recorded work.") }
-        .alert("Have you checked the team?", isPresented: $confirmDiscard) {
-            Button("Keep pending request", role: .cancel) {}
-            Button("Clear after review") { model.discardPending() }
-        } message: { Text("The host may already have applied this request. Clearing it does not undo anything.") }
+    }
+
+    @ViewBuilder private var teamInput: some View {
+        if model.managed {
+            MissionManagedNote(missionID: model.missionID) { app.openMission($0) }
+        } else {
+            composer
+        }
     }
 
     @ViewBuilder private func loadingContent(error: String?) -> some View {
         if let error {
             VStack(alignment: .leading, spacing: 10) {
-                note("Could not load team details: \(error)", color: .orange)
+                note("Could not load team details: \(error)", color: Palette.attention)
                 Button("Retry") { Task { await model.retryLoad() } }.controlSize(.small).disabled(model.isRetrying)
             }
         } else {
@@ -138,14 +163,14 @@ struct TeamDetailView: View {
                 }
                 if !seed.statusLabel.isEmpty {
                     HStack(spacing: 5) {
-                        Image(systemName: "wifi.exclamationmark").font(.caption).foregroundStyle(.orange)
+                        Image(systemName: "wifi.exclamationmark").font(.caption).foregroundStyle(Palette.attention)
                             .frame(width: 12).opacity(model.displayStale || error != nil ? 1 : 0)
                         Text(seed.statusLabel).font(.caption.weight(.medium)).lineLimit(1)
                     }.padding(.horizontal, 9).padding(.vertical, 4)
                         .glassSurface(in: Capsule(), tint: teamColor(seed))
                         .help(model.displayStale || error != nil ? "Updates unavailable. Controls stay disabled until the next successful refresh." : "")
                 } else if model.displayStale || error != nil {
-                    Text("Updates unavailable").font(.caption).foregroundStyle(.orange)
+                    Text("Updates unavailable").font(.caption).foregroundStyle(Palette.attention)
                 }
             case .listSeed(let team, let error):
                 VStack(alignment: .leading, spacing: 2) {
@@ -158,7 +183,7 @@ struct TeamDetailView: View {
                     ProgressView().controlSize(.small)
                 }
                 HStack(spacing: 5) {
-                    Image(systemName: "wifi.exclamationmark").font(.caption).foregroundStyle(.orange)
+                    Image(systemName: "wifi.exclamationmark").font(.caption).foregroundStyle(Palette.attention)
                         .frame(width: 12).opacity(model.displayStale || error != nil ? 1 : 0)
                     Text(team.statusLabel).font(.caption.weight(.medium)).lineLimit(1)
                 }.padding(.horizontal, 9).padding(.vertical, 4)
@@ -172,7 +197,7 @@ struct TeamDetailView: View {
                 }
                 Spacer(minLength: 8)
                 HStack(spacing: 5) {
-                    Image(systemName: "wifi.exclamationmark").font(.caption).foregroundStyle(.orange)
+                    Image(systemName: "wifi.exclamationmark").font(.caption).foregroundStyle(Palette.attention)
                         .frame(width: 12).opacity(model.displayStale ? 1 : 0)
                     Text(team.statusLabel).font(.caption.weight(.medium)).lineLimit(1)
                 }.padding(.horizontal, 9).padding(.vertical, 4)
@@ -195,7 +220,7 @@ struct TeamDetailView: View {
     }
 
     @ViewBuilder private func banners(_ team: TeamRun) -> some View {
-        if !team.reason.isEmpty { note(team.reason, color: .orange) }
+        if !team.reason.isEmpty { note(team.reason, color: Palette.attention) }
     }
 
     private func reviewPanel(_ team: TeamRun) -> some View {
@@ -206,16 +231,16 @@ struct TeamDetailView: View {
         let verdict = team.currentVerdict
         return VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 8) {
-                Image(systemName: "checkmark.seal.fill").foregroundStyle(.blue)
+                Image(systemName: "checkmark.seal.fill").foregroundStyle(Palette.review)
                 Text("Ready for your review").font(.headline)
                 Spacer()
                 Text("Team report").font(.caption).foregroundStyle(.secondary)
             }
             HStack(spacing: 10) {
-                SignalTile(value: "\(done)/\(total)", label: "tasks integrated", source: "host", color: total > 0 && done == total ? .green : .orange)
-                SignalTile(value: checks.isEmpty ? "—" : "\(passed)/\(checks.count)", label: "checks passed", source: "host", color: failed ? .red : !checks.isEmpty && passed == checks.count ? .green : .secondary)
+                SignalTile(value: "\(done)/\(total)", label: "tasks integrated", source: "host", color: total > 0 && done == total ? Palette.done : Palette.attention)
+                SignalTile(value: checks.isEmpty ? "—" : "\(passed)/\(checks.count)", label: "checks passed", source: "host", color: failed ? Palette.error : !checks.isEmpty && passed == checks.count ? Palette.done : Palette.secondary)
                 SignalTile(value: verdict == "approved" ? "Approved" : verdict == "changes-requested" ? "Changes" : "—", label: "reviewer", source: "agent claim",
-                           color: verdict == "approved" ? .green : verdict == "changes-requested" ? .red : .secondary)
+                           color: verdict == "approved" ? Palette.done : verdict == "changes-requested" ? Palette.error : Palette.secondary)
             }
             Text("Your review").font(.subheadline.weight(.semibold))
             VStack(alignment: .leading, spacing: 8) {
@@ -232,8 +257,8 @@ struct TeamDetailView: View {
                     .disabled(!model.canSteer).help("Drafts a direction below. The team replans when you send it.")
             }.controlSize(.small)
         }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.blue.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.blue.opacity(0.25)))
+        .background(Palette.review.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Palette.review.opacity(0.25)))
     }
 
     private func request(_ team: TeamRun) -> some View {
@@ -252,7 +277,7 @@ struct TeamDetailView: View {
                 ForEach(open, id: \.["id"].string) { decision in
                     let asker = team.member(decision["memberId"].string).map { TeamRun.roleName($0["role"].string) } ?? "Team"
                     DecisionCard(decision: decision, caption: "\(asker) · revision \(decision["revision"].int) · \(teamDate(decision["createdAt"].string))",
-                                 disabled: !model.canSteer || team.status == "paused") { text in Task { await model.answer(decision, text: text) } }
+                                 disabled: !model.canAnswer || team.status == "paused") { text in Task { await model.answer(decision, text: text) } }
                         .id(decision["id"].string)
                 }
             }
@@ -267,7 +292,7 @@ struct TeamDetailView: View {
                 Text("Respond to provider permission prompts in the session. The team does not approve them.").font(.caption).foregroundStyle(.secondary)
                 ForEach(waiting) { session in
                     HStack {
-                        Circle().fill(Color.orange).frame(width: 7, height: 7)
+                        Circle().fill(Palette.attention).frame(width: 7, height: 7)
                         VStack(alignment: .leading, spacing: 2) { Text(session.title).font(.callout); Text(session.now.isEmpty ? "Open the session to respond." : session.now).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
                         Spacer()
                         Button("Open session") { app.openSession(session.id) }.controlSize(.small)
@@ -294,7 +319,7 @@ struct TeamDetailView: View {
             ForEach(Array(team.members.enumerated()), id: \.offset) { _, member in
                 let session = app.sessions.first { $0.id == member["sessionId"].string }
                 HStack(alignment: .top) {
-                    Circle().fill(session.map(statusColor) ?? .secondary).frame(width: 7, height: 7).padding(.top, 6)
+                    Circle().fill(session.map(statusColor) ?? Palette.muted).frame(width: 7, height: 7).padding(.top, 6)
                     VStack(alignment: .leading, spacing: 3) {
                         Text(member["title"].string).font(.callout)
                         Text([TeamRun.roleName(member["role"].string), member["status"].string, "revision \(member["revision"].int)", member["taskId"].string.isEmpty ? "" : "task \(member["taskId"].string)"].filter { !$0.isEmpty }.joined(separator: " · "))
@@ -318,13 +343,13 @@ struct TeamDetailView: View {
                 DisclosureGroup {
                     Text(check["output"].string.isEmpty ? "No output recorded." : check["output"].string)
                         .font(.system(size: 11, design: .monospaced)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                        .padding(8).frame(maxWidth: .infinity, alignment: .leading).background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
+                        .padding(8).frame(maxWidth: .infinity, alignment: .leading).background(Palette.text.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
                 } label: {
                     HStack {
                         Text(([check["command"]["command"].string] + check["command"]["args"].array.map(\.string)).joined(separator: " ")).font(.system(size: 11, design: .monospaced)).lineLimit(1).truncationMode(.middle)
                         Spacer()
                         Text("\(check["status"].string) · revision \(check["revision"].int)\(check["exitCode"] == .null ? "" : " · exit \(check["exitCode"].int)")")
-                            .font(.caption).foregroundStyle(check["status"].string == "passed" ? Color.green : check["status"].string == "failed" ? .red : .secondary)
+                            .font(.caption).foregroundStyle(check["status"].string == "passed" ? Palette.done : check["status"].string == "failed" ? Palette.error : Palette.secondary)
                     }
                 }
             }
@@ -337,7 +362,7 @@ struct TeamDetailView: View {
                 } label: {
                     Label("\(team.review["verdict"].string == "approved" ? "Approved" : "Changes requested") · revision \(team.review["revision"].int)",
                           systemImage: team.review["verdict"].string == "approved" ? "checkmark.circle.fill" : "xmark.octagon.fill")
-                        .font(.callout.weight(.medium)).foregroundStyle(team.review["verdict"].string == "approved" ? Color.green : .red)
+                        .font(.callout.weight(.medium)).foregroundStyle(team.review["verdict"].string == "approved" ? Palette.done : Palette.error)
                 }
             }
         }
@@ -428,26 +453,34 @@ struct TeamDetailView: View {
         VStack(spacing: 8) {
             if let pending = model.pending, !model.busy {
                 HStack {
-                    Text("Unconfirmed request: \(pending.label.lowercased()) · revision \(pending.body["revision"].int)").font(.caption).foregroundStyle(.orange)
+                    Text("Unconfirmed request: \(pending.label.lowercased()) · revision \(pending.body["revision"].int)").font(.caption).foregroundStyle(Palette.attention)
                     Spacer()
                     Button("Retry same request") { Task { await model.retry() } }.disabled(!model.fresh)
                     Button("Clear…") { confirmDiscard = true }
                 }
             }
-            if model.role == "viewer" { Text("This device can view the team. An owner or controller can answer decisions and send direction.").font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading) }
-            else if case .loaded(let team, _) = model.loadState, team.status == "cancelled" { Text("This run is cancelled. Its work and evidence remain available above.").font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading) }
+            if model.role == "viewer" { Text("View only. Owners and controllers can respond.").font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading) }
+            else if case .loaded(let team, _) = model.loadState, team.status == "cancelled" { Text("Run cancelled. You can still review the work.").font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading) }
+            else if model.goalManaged {
+                Text("Change direction from the goal. Answer questions in run details.")
+                    .font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+                if !model.notice.isEmpty {
+                    Text(model.notice).font(.caption).foregroundStyle(model.noticeIsError ? Palette.attention : Palette.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+                }
+            }
             else if case .loaded(let team, _) = model.loadState, continuationEligible(team) {
                 if model.role == "owner" {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Direction for continuation (optional)").font(.caption.weight(.semibold))
-                        Text("A fresh plan uses the preserved work, issue, policies, and evidence. Required checks still apply. Retry an unconfirmed request with the same identity.")
+                        Text("New instructions (optional)").font(.caption.weight(.semibold))
+                        Text("The team will replan from its existing work. Required checks still apply.")
                             .font(.caption).foregroundStyle(.secondary)
                         PromptEditor(text: Binding(get: { model.direction }, set: { model.direction = $0 }), placeholder: "Add direction for the next plan…",
                                      enabled: model.canContinue && model.direction.utf16.count <= 8000, transparent: true, submit: { Task { await model.continueRun() } })
                             .frame(height: 64).glassSurface(in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                         HStack {
-                            Text(model.notice.isEmpty ? "Your existing run and checks stay in place." : model.notice)
-                                .font(.system(size: 11)).foregroundStyle(model.noticeIsError ? Color.orange : .secondary).lineLimit(2).textSelection(.enabled)
+                            Text(model.notice)
+                                .font(.system(size: 11)).foregroundStyle(model.noticeIsError ? Palette.attention : Palette.secondary).lineLimit(2).textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                             Button { Task { await model.continueRun() } } label: {
                                 Group { if model.busy { ProgressView().controlSize(.small) } else { Label("Continue development", systemImage: "arrow.clockwise") } }
@@ -456,21 +489,39 @@ struct TeamDetailView: View {
                     }
                 } else { Text("Only an owner can continue this blocked run.").font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading) }
             }
-            else {
-                let statusNotice = !model.notice.isEmpty ? model.notice : (model.loadError ?? (!model.isLoaded ? "Loading team details…" : "A direction records a new revision; the team replans from its integrated work."))
-                let noticeError = model.noticeIsError || (model.notice.isEmpty && model.loadError != nil)
-                PromptEditor(text: Binding(get: { model.direction }, set: { model.direction = $0 }), placeholder: "Give the team a direction or change the requirements…",
-                             enabled: model.canSteer, transparent: true, submit: { Task { await model.steer() } })
-                    .frame(height: 64).glassSurface(in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                HStack(spacing: 12) {
-                    Text(statusNotice)
-                        .font(.system(size: 11)).foregroundStyle(noticeError ? Color.orange : .secondary).lineLimit(2).textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading).frame(height: 28, alignment: .leading)
-                    Button { Task { await model.steer() } } label: {
-                        Group { if model.busy { ProgressView().controlSize(.small) } else { Label("Send direction", systemImage: "arrow.up") } }.frame(width: 112)
-                    }.buttonStyle(.borderedProminent).disabled(!model.canSteer || model.direction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
+            else { directionComposer }
+        }
+    }
+
+    @ViewBuilder private var directionComposer: some View {
+        let empty = model.direction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let canSend = model.canSteer && !empty
+        let hint = app.showingSwarm && empty ? "" : "The team starts a new revision from its integrated work."
+        let notice = !model.notice.isEmpty ? model.notice : (model.loadError ?? (model.isLoaded ? hint : "Loading team details…"))
+        let error = model.noticeIsError || (model.notice.isEmpty && model.loadError != nil)
+        let editor = PromptEditor(text: $model.direction, placeholder: "Change the team's plan…",
+                                  enabled: canSend, transparent: true, submit: { Task { await model.steer() } })
+            .accessibilityLabel("Team instructions")
+        let send = Button { Task { await model.steer() } } label: {
+            if model.busy { ProgressView().controlSize(.small) }
+            else { Text(app.showingSwarm ? "Replan team" : "Send direction") }
+        }
+        .buttonStyle(.borderedProminent).disabled(!canSend).fixedSize()
+        .help("Send to the whole team and start a new revision.")
+        let status = Text(notice).font(.caption).foregroundStyle(error ? Palette.attention : Palette.secondary)
+            .lineLimit(2).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+        if app.showingSwarm {
+            if !notice.isEmpty { status }
+            HStack(alignment: .bottom, spacing: 8) {
+                editor.lineLimit(5).fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity)
+                send.padding(.bottom, 10)
             }
+            .padding(.trailing, 12)
+            .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Palette.outline))
+        } else {
+            editor.frame(height: 64).glassSurface(in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            HStack(spacing: 12) { status.frame(height: 28); send }
         }
     }
 
@@ -494,7 +545,7 @@ struct TeamDetailView: View {
 struct MissionManagedNote: View {
     let missionID: String
     var openMission: ((String) -> Void)? = nil
-    private let line = "Run by its mission coordinator. Talk to the coordinator from the mission."
+    private let line = "Open the mission to message the coordinator."
     var body: some View {
         if let openMission {
             Button { openMission(missionID) } label: {
@@ -518,7 +569,7 @@ struct DecisionCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Image(systemName: "questionmark.bubble").foregroundStyle(.orange)
+                Image(systemName: "questionmark.bubble").foregroundStyle(Palette.attention)
                 Text(caption).font(.caption).foregroundStyle(.secondary)
             }
             Text(decision["question"].string).font(.system(size: 13, weight: .medium)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
@@ -549,7 +600,7 @@ struct DecisionCard: View {
                 TextField("Write your answer…", text: $text).textFieldStyle(.roundedBorder).disabled(disabled).onSubmit { submit() }
                 Button("Send answer") { submit() }.disabled(disabled || text.trimmingCharacters(in: .whitespaces).isEmpty)
             }
-        }.padding(12).background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+        }.padding(12).background(Palette.attention.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
     }
     private func submit() { let value = text; text = ""; answer(value) }
 }
@@ -594,14 +645,14 @@ struct TaskCard: View {
                 }
                 if !task["summary"].string.isEmpty {
                     Text(task["summary"].string).font(.callout).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                        .padding(10).frame(maxWidth: .infinity, alignment: .leading).background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
+                        .padding(10).frame(maxWidth: .infinity, alignment: .leading).background(Palette.text.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
                 }
                 DisclosureGroup("Task instructions") {
                     Text(task["instructions"].string).font(.callout).textSelection(.enabled).fixedSize(horizontal: false, vertical: true).padding(.top, 4)
                     if !task["commit"].string.isEmpty { Text("Integrated commit: \(task["commit"].string)").font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary) }
                 }.font(.caption)
             }
-        }.padding(10).background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+        }.padding(10).background(Palette.text.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
     }
     private func spend(_ usage: TaskUsage) -> some View {
         HStack(spacing: 6) {
@@ -622,13 +673,13 @@ struct TaskCard: View {
     }
 }
 
-private func taskIcon(_ status: String) -> (name: String, color: Color) {
+func taskIcon(_ status: String) -> (name: String, color: Color) {
     switch status {
-    case "integrated": return ("checkmark.circle.fill", .green)
-    case "running": return ("circle.dotted.circle", .green)
-    case "waiting": return ("clock", .orange)
-    case "blocked": return ("exclamationmark.triangle", .orange)
-    default: return ("circle", .secondary)
+    case "integrated": return ("checkmark.circle.fill", Palette.done)
+    case "running": return ("circle.dotted.circle", Palette.running)
+    case "waiting": return ("clock", Palette.attention)
+    case "blocked": return ("exclamationmark.triangle", Palette.error)
+    default: return ("circle", Palette.muted)
     }
 }
 private func taskProfile(_ task: JSON, _ team: TeamRun) -> JSON? {
@@ -678,7 +729,7 @@ struct RunDiagram: View {
                 Text("\(agentLabel(task, team)) · \(task["paths"].array.count) file\(task["paths"].array.count == 1 ? "" : "s")").font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
             }
         }.padding(.horizontal, 8).padding(.vertical, 6).frame(width: 165, alignment: .leading)
-        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7))
+        .background(Palette.text.opacity(0.05), in: RoundedRectangle(cornerRadius: 7))
         .overlay(RoundedRectangle(cornerRadius: 7).stroke(icon.color.opacity(0.45)))
     }
 }
@@ -688,10 +739,10 @@ struct StageNode: View {
     let state: TeamRun.StageState
     var body: some View {
         let style: (icon: String, color: Color) = switch state {
-        case .done: ("checkmark.circle.fill", .green)
-        case .active: (name == "You" ? "person.fill" : "circle.dotted.circle", name == "You" ? .blue : .orange)
-        case .failed: ("xmark.octagon.fill", .red)
-        case .pending: ("circle", .secondary)
+        case .done: ("checkmark.circle.fill", Palette.done)
+        case .active: (name == "You" ? "person.fill" : "circle.dotted.circle", name == "You" ? Palette.review : Palette.running)
+        case .failed: ("xmark.octagon.fill", Palette.error)
+        case .pending: ("circle", Palette.muted)
         }
         VStack(spacing: 3) {
             Image(systemName: style.icon).foregroundStyle(style.color)
@@ -712,7 +763,7 @@ struct SignalTile: View {
             Text(label).font(.caption)
             Text(source).font(.system(size: 10)).foregroundStyle(.secondary)
         }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+        .background(Palette.text.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
     }
 }
 
@@ -724,8 +775,8 @@ struct ReviewStepRow: View {
     @State private var copied = false
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Text("\(number)").font(.caption.weight(.bold)).foregroundStyle(.white).frame(width: 18, height: 18)
-                .background(step.urgent ? Color.red : .blue, in: Circle())
+            Text("\(number)").font(.caption.weight(.bold)).foregroundStyle(Palette.background).frame(width: 18, height: 18)
+                .background(step.urgent ? Palette.error : Palette.blue, in: Circle())
             VStack(alignment: .leading, spacing: 1) {
                 Text(step.title).font(.callout.weight(.medium))
                 Text(step.detail).font(.caption).foregroundStyle(.secondary).lineLimit(2)
@@ -811,11 +862,12 @@ struct TeamCreateView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Feature request or PRD").font(.callout)
                 PromptEditor(text: $objective, placeholder: "Describe the outcome, who it is for, and what should happen…", enabled: !pending, submit: {})
-                    .frame(height: 150).clipShape(RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.14)))
+                    .frame(height: 150).clipShape(RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Palette.outline))
             }
             if useLineup { LineupView(lineup: app.teamLineup) }
-            if !app.teamsEnabled { Text("Teams need host setup: enable teams in the host configuration and give the workspace its required checks.").font(.callout).foregroundStyle(.orange) }
-            else if !project.isEmpty && !projectReady { Text("This workspace needs required team checks in the host configuration.").font(.callout).foregroundStyle(.orange) }
+            if !app.teamsEnabled { Text("Teams need host setup: enable teams in the host configuration and give the workspace its required checks.").font(.callout).foregroundStyle(Palette.attention) }
+            else if !project.isEmpty && !projectReady { Text("This workspace needs required team checks in the host configuration.").font(.callout).foregroundStyle(Palette.attention) }
             if let selectedProject, !selectedProject["team"]["checks"].array.isEmpty {
                 Text("Required checks: " + selectedProject["team"]["checks"].array.map { ([$0["command"].string] + $0["args"].array.map(\.string)).joined(separator: " ") }.joined(separator: " · "))
                     .font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary).lineLimit(2).textSelection(.enabled)
@@ -824,14 +876,14 @@ struct TeamCreateView: View {
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Text("The PM and coordinator adjust workers as work changes.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            if !useLineup && provider == "demo" { Text("Rehearsal uses a local test process. It does not call an AI model or implement a real feature.").font(.caption).foregroundStyle(.orange) }
+            if !useLineup && provider == "demo" { Text("Rehearsal uses a local test process. It does not call an AI model or implement a real feature.").font(.caption).foregroundStyle(Palette.attention) }
             if pending {
-                Text("A team request is pending. Retry uses its original request identity. Check the team list before starting a different one.").font(.callout).foregroundStyle(.orange)
+                Text("A team request is pending. Retry uses its original request identity. Check the team list before starting a different one.").font(.callout).foregroundStyle(Palette.attention)
                 Button("Clear after checking teams…") {
                     if let id = app.pendingTeamCreation.pendingID { clearTarget = PendingClearTarget(profileID: app.activeID, requestID: id); clearPending = true }
                 }.disabled(busy)
             }
-            if !error.isEmpty { Text(error).foregroundStyle(.red).textSelection(.enabled) }
+            if !error.isEmpty { Text(error).foregroundStyle(Palette.error).textSelection(.enabled) }
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(busy)

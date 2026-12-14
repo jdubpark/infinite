@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
 import test from "node:test";
 import { GoldenSprites, goldenKey } from "../packages/host/src/sprites/golden.js";
@@ -59,9 +60,8 @@ test("the HTTP client maps exec options, service streams, bounded logs, config, 
 });
 
 test("a pinned golden builds once under separate accounts, caches identity across restart and protects its active users", async t => {
-  const { host, reopen, config, calls, commands, streams, dir, key, sprites, api } = await fixture(t);
+  const { host, reopen, config, calls, commands, streams, dir, key, sprites, api, golden, installation } = await fixture(t);
   const input = { ...image, agy: { version: "1.5.30", installer: ["install-agy", "{version}"] } };
-  const golden = new GoldenSprites(host);
   await host.gate.refresh();
   const make = () => golden.ensure(input, () => Readable.from(["golden"]));
   const [first, second] = await Promise.all([make(), make()]);
@@ -82,12 +82,14 @@ test("a pinned golden builds once under separate accounts, caches identity acros
   ]);
   assert.equal(sprites.get(first.name)?.status, "stopped");
   const root = commands.filter(cmd => cmd.user === "root");
-  assert.equal(root.length, 3);
+  assert.equal(root.length, 6);
   assert.match(root[0].argv.join(" "), /nodejs\.org.*|node-v/);
   assert.match(root[0].argv.join(" "), /useradd.*agent/);
   assert.ok(root[0].argv.includes(image.nodeVersion));
-  assert.match(root[1].argv.join(" "), /chown -hR root:root \/opt\/infinite/);
-  assert.deepEqual(root[2].argv, ["/usr/local/bin/node", "/opt/infinite/packages/host/dist/sprites/sandbox.js",
+  const runtimeDigest = createHash("sha256").update(streams[0].bytes).digest("hex");
+  assert.ok(root[1].argv.includes(runtimeDigest));
+  assert.match(root[2].argv.join(" "), /chown -hR root:root \/opt\/infinite/);
+  assert.deepEqual(root[3].argv, ["/usr/local/bin/node", "/opt/infinite/packages/host/dist/sprites/sandbox.js",
     String(account.uid), String(account.gid)]);
   const agent = commands.filter(cmd => cmd.user !== "root");
   assert.ok(agent.every(cmd => cmd.user === "agent" && cmd.cwd?.startsWith("/")));
@@ -96,25 +98,30 @@ test("a pinned golden builds once under separate accounts, caches identity acros
   assert.ok(agent.some(cmd => cmd.argv[0] === "node" && /hasCompletedOnboarding: true.*bypassPermissionsModeAccepted: true/.test(cmd.argv[2] ?? "")));
   assert.ok(agent.some(cmd => cmd.argv.join(" ") === "install-agy 1.5.30"));
   assert.ok(agent.some(cmd => cmd.argv.join(" ") === "git init --quiet " + SPRITE_WORK));
-  assert.ok(agent.some(cmd => cmd.argv.includes(image.lockHash)));
-  assert.match(streams[0].command.argv.join(" "), /git fetch/);
-  assert.equal(streams[0].bytes.toString(), "golden");
-  const build = agent.filter(cmd => cmd.argv[0] === "npm" && cmd.cwd === SPRITE_WORK);
-  assert.deepEqual(build.map(cmd => cmd.argv.join(" ")), [
-    "npm ci --ignore-scripts", "npm rebuild node-pty --nodedir=/usr/local",
-    "npm run build -w @infinite/attention", "npm run build -w @infinite/remote", "npm run build -w @infinite/host",
-  ]);
-  for (const cmd of build) {
-    assert.equal(cmd.env?.npm_config_script_shell, "/home/agent/.infinite/bin/sh");
-    assert.ok(cmd.env?.PATH.startsWith("/home/agent/.infinite/bin:"));
-  }
-  const reused = await new GoldenSprites(reopen()).ensure(input, () => assert.fail("unexpected bundle"));
+  assert.match(streams[1].command.argv.join(" "), /git fetch/);
+  assert.equal(streams[1].bytes.toString(), "golden");
+  assert.ok(agent.some(cmd => cmd.cwd !== SPRITE_WORK && cmd.argv.join(" ") === "npm rebuild node-pty --nodedir=/usr/local"));
+  assert.ok(agent.some(cmd => cmd.argv.includes("--no-global-search-paths")));
+  assert.ok(!agent.some(cmd => cmd.cwd === SPRITE_WORK && cmd.argv[0] === "npm"));
+  const reused = await new GoldenSprites(reopen(), installation).ensure(input, () => assert.fail("unexpected bundle"));
   assert.deepEqual(reused, first);
   assert.equal(calls.filter(call => call.method === "POST" && call.url === "/v1/sprites").length, 1);
-  for (const change of [{ commit: base }, { lockHash: "d".repeat(64) }, { claudeVersion: "2.2.0" },
-    { nodeVersion: "22.24.0" }, { agy: { ...input.agy, version: "1.5.31" } }])
-    assert.notEqual(goldenKey({ ...input, ...change }), first.key);
-  assert.throws(() => goldenKey({ ...input, claudeVersion: "latest" }));
+  const pinned = { ...input, runtimeDigest };
+  assert.equal(goldenKey(pinned), first.key);
+  assert.equal(goldenKey({ ...pinned, commit: base }), first.key);
+  for (const change of [{ projectId: "other" }, { runtimeDigest: "d".repeat(64) }, { claudeVersion: "2.2.0" },
+    { nodeVersion: "22.24.0" }, { agy: { ...input.agy, version: "1.5.31" } }, { agy: { ...input.agy, installer: ["other", "{version}"] } }])
+    assert.notEqual(goldenKey({ ...pinned, ...change }), first.key);
+  const setup = { command: "npm", args: ["ci", "--ignore-scripts"] };
+  const setupDigest = "c".repeat(64);
+  const withSetup = goldenKey({ ...pinned, setup, setupDigest });
+  assert.notEqual(withSetup, first.key);
+  assert.equal(goldenKey({ ...pinned, setupDigest, commit: base, setup: { args: [...setup.args], command: setup.command } }), withSetup);
+  assert.notEqual(goldenKey({ ...pinned, setup, setupDigest: "d".repeat(64) }), withSetup);
+  assert.throws(() => goldenKey({ ...pinned, setup }));
+  for (const change of [{ command: "other" }, { args: ["ci"] }, { args: ["ci --ignore-scripts"] }])
+    assert.notEqual(goldenKey({ ...pinned, setupDigest, setup: { ...setup, ...change } }), withSetup);
+  assert.throws(() => goldenKey({ ...pinned, claudeVersion: "latest" }));
   const sweep = new SpriteSweep(config, host.ledger, api, host.ownerLabel,
     () => Date.now() + (config.orphanGraceMinutes + 1) * 60_000,
     name => launch.held(name));
@@ -187,9 +194,9 @@ test("a member publishes each sealed phase, the delta and overlay, private files
   const fork = calls.filter(call => call.url.endsWith("/fork"));
   assert.equal(fork.length, 1);
   assert.deepEqual(fork[0].body, {
-    id: "golden-" + goldenKey(image).slice(0, 16), new_sprite_name: result.name, labels: [host.ownerLabel, "infinite-member"],
+    id: host.ledger.get(source)?.golden?.checkpoint, new_sprite_name: result.name, labels: [host.ownerLabel, "infinite-member"],
   });
-  const [bundle, archive, context, launch] = streams.slice(1);
+  const [bundle, archive, context, launch] = streams.slice(2);
   assert.equal(bundle.command.cwd, SPRITE_WORK);
   assert.match(bundle.command.argv.join(" "), /git fetch/);
   assert.equal(bundle.bytes.toString(), "delta-bundle");
@@ -210,6 +217,7 @@ test("a member publishes each sealed phase, the delta and overlay, private files
   assert.deepEqual(written.user, account);
   assert.deepEqual(written.gateways, input.spec.gateways);
   assert.equal(written.env.NO_PROXY, "127.0.0.1,localhost");
+  assert.equal(written.env.npm_config_script_shell, undefined);
   assert.ok(commands.every(cmd => cmd.user !== "agent" || cmd.cwd?.startsWith("/")));
   assert.deepEqual(calls.find(call => call.method === "PUT" && call.url.endsWith("/services/member-runner"))?.body, {
     process: { argv: ["/usr/bin/sudo", "-n", "/usr/local/bin/node", "/opt/infinite/packages/host/dist/sprites/runner.js",

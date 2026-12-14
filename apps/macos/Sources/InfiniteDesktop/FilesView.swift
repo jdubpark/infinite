@@ -121,7 +121,7 @@ struct FilesView: View {
                 Button(canceling ? "Canceling…" : "Cancel") { canceling = true; operation?.cancel() }
                     .frame(width: 82).disabled(!busy || canceling).opacity(busy ? 1 : 0)
             }.frame(height: 24)
-            Text(failure).foregroundStyle(.red).font(.callout).lineLimit(2).textSelection(.enabled)
+            Text(failure).foregroundStyle(Palette.error).font(.callout).lineLimit(2).textSelection(.enabled)
                 .opacity(failure.isEmpty ? 0 : 1).frame(height: 34, alignment: .leading)
         }
         .padding(22)
@@ -134,7 +134,7 @@ struct FilesView: View {
             if !ids.contains(projectID) { projectID = ids.first ?? "" }
         }
         .onDisappear { operation?.cancel(); localListTask?.cancel() }
-        .sheet(isPresented: $showingPlan) { syncSheet }
+        .sheet(isPresented: $showingPlan) { syncSheet.ayuDark() }
     }
 
     private var localPane: some View {
@@ -165,7 +165,7 @@ struct FilesView: View {
             HStack {
                 Label("Server", systemImage: "server.rack").font(.headline)
                 Spacer(); Text(app.connected ? "Encrypted connection" : app.active == nil ? "Not paired" : app.sessionsDisplayStale ? (remoteLoaded ? "Offline · last received" : "Can't reach server") : "Checking…")
-                    .font(.caption).foregroundStyle(app.sessionsDisplayStale ? Palette.attention : .secondary).lineLimit(1).frame(width: 150, alignment: .trailing)
+                    .font(.caption).foregroundStyle(app.sessionsDisplayStale ? Palette.attention : Palette.secondary).lineLimit(1).frame(width: 150, alignment: .trailing)
             }.frame(height: 24)
             HStack {
                 Button { remotePath = parent(remotePath); remoteSelection = []; refreshRemote() } label: { Image(systemName: "arrow.up") }.disabled(remotePath.isEmpty || busy || !app.connected)
@@ -187,7 +187,7 @@ struct FilesView: View {
             else {
                 stateView("Choose a server project.", symbol: "folder")
             }
-            Text(remoteError).font(.caption).foregroundStyle(.orange).lineLimit(1).frame(height: 16, alignment: .leading)
+            Text(remoteError).font(.caption).foregroundStyle(Palette.attention).lineLimit(1).frame(height: 16, alignment: .leading)
             if nextCursor != nil {
                 HStack { Text("\(remoteEntries.count) of \(remoteTotal)").font(.caption).foregroundStyle(.secondary); Spacer(); Button { refreshRemote(more: true) } label: { Text(loadingRemote ? "Loading…" : "Load more").frame(width: 88) }.disabled(busy || loadingRemote || !app.connected) }
             }
@@ -321,7 +321,7 @@ struct FilesView: View {
                 else {
                     Table(plan.items) {
                         TableColumn("File") { item in Text(item.path).lineLimit(1).truncationMode(.middle).help(item.path) }
-                        TableColumn("Comparison") { item in Text(item.reason).font(.caption).foregroundStyle(item.needsDecision ? .orange : .secondary) }
+                        TableColumn("Comparison") { item in Text(item.reason).font(.caption).foregroundStyle(item.needsDecision ? Palette.attention : Palette.secondary) }
                         TableColumn("Action") { item in
                             Picker("Action", selection: Binding(get: { self.plan?.items.first { $0.id == item.id }?.action ?? .none }, set: { value in
                                 guard let index = self.plan?.items.firstIndex(where: { $0.id == item.id }) else { return }; self.plan?.items[index].action = value
@@ -340,7 +340,7 @@ struct FilesView: View {
                 }
             }
             if busy { HStack { ProgressView(value: progress); Text(status).lineLimit(1); Button(canceling ? "Canceling…" : "Cancel") { canceling = true; operation?.cancel() }.disabled(canceling) } }
-            if !failure.isEmpty { Text(failure).foregroundStyle(.red).textSelection(.enabled) }
+            if !failure.isEmpty { Text(failure).foregroundStyle(Palette.error).textSelection(.enabled) }
         }.padding(24).frame(minWidth: 850, idealWidth: 1000, minHeight: 560, idealHeight: 650)
     }
     private func applySync() {

@@ -5,6 +5,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { Duplex, PassThrough } from "node:stream";
+import { text } from "node:stream/consumers";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import test from "node:test";
 import { HookPayloadError, startHookServer } from "../packages/host/src/hooks.js";
@@ -13,7 +14,7 @@ import { SpritePty, type SpriteBootstrap, type SpriteExit } from "../packages/ho
 import { encodeLine, type RunnerFrame, type Welcome } from "../packages/host/src/sprites/link-protocol.js";
 import { SPRITE_WORK } from "../packages/host/src/sprites/launch-spec.js";
 import { SPRITE_SCRATCH } from "../packages/host/src/sprites/member-types.js";
-import { fixture } from "./sprite-launch-fake.js";
+import { account, fixture } from "./sprite-launch-fake.js";
 
 const bootstrap: SpriteBootstrap = {
   name: "member", dir: "/var/lib/infinite-runner/member", epoch: 7,
@@ -234,9 +235,11 @@ test("A missing ledger record closes the worker link without reporting a lost ex
 });
 
 test("An unreadable ledger and scoped 404s keep the worker reconnecting until the host confirms loss", { timeout: 10000 }, async t => {
-  const { dir, key, host } = await fixture(t);
+  const { dir, key, host, build } = await fixture(t);
+  const image = await build();
   const owner = { kind: "team-member", runId: hooks.teamRunId, memberId: randomUUID() } as const;
   const { name } = host.ledger.begin(owner);
+  host.ledger.bindSource(name, image);
   await host.api.createSprite({ name, labels: [host.ownerLabel] });
   host.ledger.markLive(name);
   const runtime = { id: randomUUID(), location: "cloud", transport: "sprite", sprite: { name, cwd: SPRITE_WORK, scratch: SPRITE_SCRATCH } } as const;
@@ -244,10 +247,15 @@ test("An unreadable ledger and scoped 404s keep the worker reconnecting until th
   let retry!: () => void;
   const retried = new Promise<void>(resolve => { retry = resolve; });
   const requests: URL[] = [];
-  const server = createServer((req, res) => {
+  const server = createServer(async (req, res) => {
     assert.equal(req.headers.authorization, "Bearer " + bootstrap.token);
     requests.push(new URL(req.url!, "http://127.0.0.1"));
-    res.writeHead(404, { Connection: "close" }).end();
+    const command = JSON.parse(await text(req));
+    assert.equal(command.user, "root");
+    assert.deepEqual(command.argv, ["/usr/local/bin/node", "/opt/infinite/packages/host/dist/sprites/sandbox.js",
+      String(account.uid), String(account.gid), "fork"]);
+    if (requests.length === 1) res.writeHead(404, { Connection: "close" }).end();
+    else res.end(JSON.stringify({ type: "exec", exit_status: 0 }) + "\n");
   });
   server.on("upgrade", (req, socket) => {
     assert.equal(req.headers.authorization, "Bearer " + bootstrap.token);
@@ -281,11 +289,11 @@ test("An unreadable ledger and scoped 404s keep the worker reconnecting until th
   assert.equal(await spriteCensus(runtime, source, owner), "gone");
   assert.deepEqual(await ended, { exitCode: 1, lost: true, tailComplete: false });
   assert.ok(requests.every(url => url.pathname === "/v1/sprites/" + name + "/exec"));
-  assert.deepEqual(requests[0].searchParams.getAll("cmd"), [
+  assert.deepEqual(requests[2].searchParams.getAll("cmd"), [
     "/usr/local/bin/node", "/opt/infinite/packages/host/dist/sprites/runner.js", "attach", "--dir", bootstrap.dir,
   ]);
-  assert.equal(requests[0].searchParams.get("user"), "root");
-  assert.equal(requests[0].searchParams.has("tty"), false);
+  assert.equal(requests[2].searchParams.get("user"), "root");
+  assert.equal(requests[2].searchParams.has("tty"), false);
 });
 
 test("a Sprite exit mid UTF-8 character overrides a complete runner tail", { timeout: 5000 }, async t => {

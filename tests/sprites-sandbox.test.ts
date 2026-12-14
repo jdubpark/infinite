@@ -171,6 +171,50 @@ test("lockdown replaces both address families atomically, clears groups and prob
   ]);
 });
 
+test("the first fork command installs and verifies lockdown before starting even a trusted agent helper", async () => {
+  const { calls, options } = guest();
+  const argv = [String(account.uid), String(account.gid), "fork"];
+  await sandboxMain(argv, options);
+  const firstAgent = calls.findIndex(call => call.user !== undefined);
+  assert.ok(firstAgent > 0);
+  assert.ok(calls.slice(0, firstAgent).some(call => call.argv[0].endsWith("chmod")));
+  assert.ok(calls.slice(0, firstAgent).some(call => call.input));
+  assert.deepEqual(calls[firstAgent - 1].argv, [nft, "-j", "list", "ruleset"]);
+  assert.equal(calls[firstAgent].argv[1], "-e");
+  for (const fault of [{ failStat: true }, { failApply: true }, { install: [] }]) {
+    const failed = guest();
+    Object.assign(failed.state, fault);
+    await assert.rejects(sandboxMain(argv, failed.options), failure);
+    assert.ok(failed.calls.every(call => !call.user));
+  }
+});
+
+test("a member recheck preserves a live provider and repeats full fork lockdown after a warm or cold boot", async () => {
+  const { state, options, start, calls, sandbox } = guest();
+  const check = () => sandboxMain([String(account.uid), String(account.gid), "fork"], { ...options, recheck: true });
+  await start();
+  calls.length = 0;
+  await check();
+  assert.ok(!calls.some(call => call.input || call.argv[1] === "-e"));
+  assert.ok(calls.some(call => call.argv[2] === "probe"));
+  assert.equal(await sandbox.intact(), true);
+  for (const cold of [false, true]) {
+    Object.assign(state.socket, { mode: 0o140666, gid: 0, ino: state.socket.ino + 1 });
+    if (cold) state.filter = [];
+    calls.length = 0;
+    await check();
+    const first = calls.findIndex(call => call.user);
+    assert.ok(first > 0 && calls.slice(0, first).some(call => call.input));
+    assert.equal(calls[first].argv[1], "-e");
+    assert.equal(state.socket.mode, 0o140660);
+  }
+  state.filter = [];
+  state.failApply = true;
+  calls.length = 0;
+  await assert.rejects(check(), failure);
+  assert.ok(calls.every(call => !call.user));
+});
+
 test("a missing or incorrect installed filter cannot become the watchdog baseline", async () => {
   const encoded = JSON.stringify(installed);
   for (const invalid of [

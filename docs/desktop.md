@@ -37,12 +37,49 @@ mutations. Cache scope includes the server, credentials, workspace, and
 membership revision; an authorization denial clears the matching view.
 Hosts without the endpoint show upgrade guidance.
 
+## Monitor a swarm
+
+Choose **Swarm** in the sidebar or press ⌘6 on a server with teams enabled.
+The sidebar groups runs by attention, work in progress, review and ended runs.
+Search by project, branch, issue, task, agent or model. A new prompt moves the
+run into **Needs attention** while the selected run stays open. Home (⌘1)
+keeps the project board and mission start box.
+
+The center shows the request and any questions that need your input.
+**Plan** shows dependencies from left to right. A narrow window or a plan
+with crossing links uses a list with prerequisites for each task. Plans
+with more than six tasks start collapsed. Select an assigned task to inspect
+its agent. **Depends on** and **Required by** link to related assignments.
+
+Expand **Host checks** for individual results. **History** shows the four
+latest events. Choose **Earlier events** to see more. The info button opens
+**Run details** for decisions, controls and evidence.
+**Replan team** sends direction to the whole team and starts
+a new revision, including while you inspect a worker. Mission teams link to
+the mission coordinator. For teams managed by a goal, answer team questions
+in **Run details** and change direction from the goal.
+
+The **Agents** panel lists the coordinator and workers for this revision.
+Working agents show their latest activity. When the panel is hidden,
+activity appears in the center. Select an agent to see its assignment,
+model, execution location and session link. The arrow beside an agent
+waiting for input opens its session directly.
+Use ⌥⌘I to toggle the panel. At narrow widths the same control opens a popover.
+Escape returns from an agent to the overview. **Open session** takes you to
+the existing Chat and Screen views. Press ⌘6 to return to the run.
+
+Cloud and laptop labels come from the session's execution location. A missing
+session does not prove the worker stopped. **Reported** means the agent filed
+a report. The host records checks separately. **In review** identifies an
+open prompt with a recorded permission review in progress. The monitor
+never answers a provider prompt.
+
 ## Layout
 
 The main window is a sidebar beside one page. An active host or project halt
 displays a top **Halt** banner across routes (`HaltBanner`). The sidebar starts
 with project search, **Home** (badged with the number of board rows that need
-input, `⌘1`), **Understand**, and **Cost** (`CostView`, `⌘5`), then
+input, `⌘1`), **Swarm** on team hosts, **Understand**, and **Cost** (`CostView`, `⌘5`), then
 **Projects**: every project from `GET /api/project-groups` (see
 [missions](missions.md)), owner-created groups first with their repository
 count, then the implicit single-repository projects. A dot marks a project with
@@ -65,13 +102,15 @@ The app follows Apple's Liquid Glass guidance: content (rows, records,
 terminals) stays flat, and controls that act on the whole page float as glass:
 the start box, composers, status chips, and the server footer. On
 macOS 26 and later these use the system glass; earlier systems get a thin
-material with a light rim. The app is always dark, after the ayu dark theme:
-near-black grounds (`#0D1017` pages, `#0B0E14` sidebar), warm text, and an amber
-accent (`#E6B450`). State colors follow ayu (amber for work in progress, cyan for
-review, green for a reported merge, orange for attention, violet for paused, red
-for stuck), and each stays beside its state in words. The embedded terminal uses
-the same ground. This replaces the web client's warm-paper palette on the Mac
-only; see `DESIGN.md` for the web and phone.
+material with a light rim.
+
+Infinite Desktop uses Ayu Dark across its windows and terminal. The
+[Claude theme](https://claude-themes.skynettheone.me/themes/ayu-dark/) supplies
+the near-black background (`#0D1017`), warm text (`#BFBDB6`), amber accent
+(`#E6B450`) and 16 terminal colors. Selected rows use the blue-gray
+highlight from the [JetBrains theme](https://plugins.jetbrains.com/plugin/22623-ayu-dark).
+Orange marks requests for input, cyan marks reviews and red marks errors.
+Each state keeps its text label. See `DESIGN.md` for the web and phone.
 
 **Chat** is the default view: the conversation as the provider recorded it, with
 prompts, replies, and one line per tool call, polled from the host's chat record

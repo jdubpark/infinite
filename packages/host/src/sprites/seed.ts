@@ -1,7 +1,7 @@
 import { Readable } from "node:stream";
 import { z } from "zod";
 import { retrySprite } from "./api.js";
-import { SPRITE_WORK } from "./launch-spec.js";
+import { SPRITE_SCRIPT_SHELL, SPRITE_WORK } from "./launch-spec.js";
 import { SpriteExecError, type SpriteOwner, type SpritesApi } from "./types.js";
 
 export const commitId = z.string().regex(/^[0-9a-f]{40}$/);
@@ -21,6 +21,19 @@ export type OpenSeed = (input: {
   baseCommit: string;
   snapshot?: string;
 }) => Readable | Promise<Readable>;
+
+export function syncNpmShell() {
+  return ["/bin/sh", "-eu", "-c", `
+    path=scripts/cloud-check/npm-shell.sh
+    if [ -f "$path" ] && [ "$(realpath -e "$path")" = "$PWD/$path" ]; then
+      install -Dm700 "$path" "$1"
+      ln -sfT "$PWD" "$(dirname "$1")/../t"
+      printf installed
+    else
+      rm -f -- "$1"
+    fi
+  `, "npm-shell", SPRITE_SCRIPT_SHELL];
+}
 
 const spool = [
   'bundle=$(mktemp)',

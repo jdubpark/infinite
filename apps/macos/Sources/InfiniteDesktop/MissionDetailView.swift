@@ -18,7 +18,7 @@ struct MissionDetailView: View {
                     case .loading(_, let error):
                         loadingContent(error: error)
                     case .loaded(let mission):
-                        if !mission.reason.isEmpty { note(mission.reason, color: mission.status == "blocked" ? Palette.error : .orange) }
+                        if !mission.reason.isEmpty { note(mission.reason, color: mission.status == "blocked" ? Palette.error : Palette.attention) }
                         decisions(mission)
                         result(mission)
                         subtasks(mission)
@@ -46,7 +46,7 @@ struct MissionDetailView: View {
     @ViewBuilder private func loadingContent(error: String?) -> some View {
         if let error {
             VStack(alignment: .leading, spacing: 10) {
-                note("Could not load mission details: \(error)", color: .orange)
+                note("Could not load mission details: \(error)", color: Palette.attention)
                 Button("Retry") { Task { await model.retryLoad() } }.controlSize(.small).disabled(model.isRetrying)
             }
         } else {
@@ -70,10 +70,10 @@ struct MissionDetailView: View {
                 if error == nil {
                     ProgressView().controlSize(.small)
                 } else {
-                    Text("Updates unavailable").font(.caption).foregroundStyle(.orange)
+                    Text("Updates unavailable").font(.caption).foregroundStyle(Palette.attention)
                 }
             case .loaded:
-                if !model.fresh { Text("Updates unavailable").font(.caption).foregroundStyle(.orange) }
+                if !model.fresh { Text("Updates unavailable").font(.caption).foregroundStyle(Palette.attention) }
             }
             if !model.statusLabel.isEmpty {
                 Text(model.statusLabel).font(.caption.weight(.medium)).padding(.horizontal, 9).padding(.vertical, 4)
@@ -207,7 +207,7 @@ struct MissionDetailView: View {
         VStack(spacing: 8) {
             if let pending = model.pending {
                 HStack {
-                    Text("Unconfirmed request: \(pending.label.lowercased()) · revision \(pending.body["revision"].int)").font(.caption).foregroundStyle(.orange)
+                    Text("Unconfirmed request: \(pending.label.lowercased()) · revision \(pending.body["revision"].int)").font(.caption).foregroundStyle(Palette.attention)
                     Spacer()
                     Button("Retry same request") { Task { await model.retry() } }.disabled(model.busy || !model.fresh)
                     Button("Clear…") { confirmDiscard = true }.disabled(model.busy)
@@ -223,7 +223,7 @@ struct MissionDetailView: View {
                     .frame(height: 64).glassSurface(in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 HStack(spacing: 12) {
                     Text(statusNotice)
-                        .font(.system(size: 11)).foregroundStyle(noticeError ? Color.orange : .secondary).lineLimit(2).textSelection(.enabled)
+                        .font(.system(size: 11)).foregroundStyle(noticeError ? Palette.attention : Palette.secondary).lineLimit(2).textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     Button { Task { await model.steer() } } label: { Label(model.busy ? "Sending…" : "Send direction", systemImage: "arrow.up") }
                         .buttonStyle(.borderedProminent).disabled(!model.canSteer || model.direction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -268,11 +268,11 @@ struct SubtaskRow: View {
                         .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer(minLength: 8)
-                Text(subtask.statusLabel).font(.caption).foregroundStyle(subtask.status == "blocked" ? Palette.error : .secondary).lineLimit(1)
+                Text(subtask.statusLabel).font(.caption).foregroundStyle(subtask.status == "blocked" ? Palette.error : Palette.secondary).lineLimit(1)
                 Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary).opacity(subtask.teamID == nil ? 0 : 1)
             }
             .padding(10).frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.primary.opacity(hovering && subtask.teamID != nil ? 0.07 : 0.04), in: RoundedRectangle(cornerRadius: 8))
+            .background(hovering && subtask.teamID != nil ? Palette.hover : Palette.text.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

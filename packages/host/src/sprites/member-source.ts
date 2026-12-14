@@ -4,8 +4,8 @@ import { once } from "node:events";
 import { readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { Readable } from "node:stream";
-import { fileURLToPath } from "node:url";
-import { captureSpriteSeed, teamGitArgs, teamGitEnvironment, teamHead } from "../team-workspace.js";
+import { appendRunEvent } from "../run-events.js";
+import { captureSpriteSeed, teamCommand, teamGitArgs, teamGitEnvironment, teamHead } from "../team-workspace.js";
 import type { TeamCommand, TeamMember, TeamRun } from "../team-types.js";
 import type { LauncherHost } from "../team-launcher.js";
 import type { GoldenResult } from "./golden.js";
@@ -18,14 +18,14 @@ import type { SpriteMemberPlacement } from "./member-types.js";
 import { collectRef, commitId, type SpriteSeed } from "./seed.js";
 import type { SpritesService } from "./service.js";
 
-const hostRoot = fileURLToPath(new URL("../../../../", import.meta.url));
-
-async function* git(cwd: string, args: string[], prefix?: TeamCommand): AsyncGenerator<Buffer> {
+async function* git(cwd: string, args: string[], prefix?: TeamCommand, input?: string): AsyncGenerator<Buffer> {
   const command = teamGitArgs(cwd, args);
   const child = spawn(prefix?.command ?? "git", prefix ? [...prefix.args, "git", ...command] : command, {
-    cwd, env: teamGitEnvironment(), stdio: ["ignore", "pipe", "ignore"], timeout: 600_000,
+    cwd, env: teamGitEnvironment(), stdio: ["pipe", "pipe", "ignore"], timeout: 600_000,
   });
   const closed = once(child, "close").catch(() => [1]);
+  child.stdin.on("error", () => child.kill());
+  child.stdin.end(input);
   try {
     yield* child.stdout;
     if ((await closed)[0] !== 0) throw new Error("Sprite repository input unavailable");
@@ -34,9 +34,39 @@ async function* git(cwd: string, args: string[], prefix?: TeamCommand): AsyncGen
   }
 }
 
-async function* bundle(cwd: string, commit: string, prefix?: TeamCommand) {
-  if (await teamHead(cwd, prefix) !== commitId.parse(commit)) throw new Error("The Sprite bundle source changed");
-  yield* git(cwd, ["bundle", "create", "-", "HEAD"], prefix);
+async function* bundle(cwd: string, commit: string, prefix?: TeamCommand, ancestor?: string) {
+  const base = commitId.parse(commit);
+  const prior = ancestor && commitId.parse(ancestor);
+  const prerequisite = prior ? `-${prior} golden\n` : "";
+  yield Buffer.from(`# v2 git bundle\n${prerequisite}${base} HEAD\n\n`);
+  yield* git(cwd, ["pack-objects", "--stdout", "--revs"], prefix, base + "\n" + (prior ? `^${prior}\n` : ""));
+}
+
+const defaultInputs = [
+  "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "requirements.txt",
+  "poetry.lock", "uv.lock", "go.sum", "Cargo.lock",
+];
+
+async function setupDigest(cwd: string, commit: string, prefix: TeamCommand | undefined, inputs = defaultInputs) {
+  const paths = new Set(inputs);
+  const entries: string[][] = [];
+  if (paths.size) {
+    const chunks = [];
+    for await (const bytes of git(cwd, ["--literal-pathspecs", "ls-tree", "-z", "--full-tree", commitId.parse(commit), "--", ...paths], prefix))
+      chunks.push(bytes);
+    for (const entry of Buffer.concat(chunks).toString().split("\0")) {
+      if (!entry) continue;
+      const tab = entry.indexOf("\t");
+      const [mode, type, id] = entry.slice(0, tab).split(" ");
+      const path = entry.slice(tab + 1);
+      if (!paths.has(path) || type !== "blob" || !["100644", "100755"].includes(mode))
+        throw new Error("Sprite setup inputs must be tracked regular files");
+      const hash = createHash("sha256");
+      for await (const bytes of git(cwd, ["cat-file", "blob", commitId.parse(id)], prefix)) hash.update(bytes);
+      entries.push([path, mode, hash.digest("hex")]);
+    }
+  }
+  return createHash("sha256").update(JSON.stringify(entries)).digest("hex");
 }
 
 async function* snapshotBundle(cwd: string, head: string, tree: string, prefix?: TeamCommand) {
@@ -55,7 +85,7 @@ export async function memberSeed(member: TeamMember, prefix?: TeamCommand, previ
   return seed;
 }
 
-export function memberSources(host: Pick<LauncherHost, "records" | "save" | "assertRunPath" | "prefixFor">): Required<Pick<LaunchOptions, "onReserved" | "openSeed">> {
+export function memberSources(host: Pick<LauncherHost, "records" | "save" | "assertRunPath" | "prefixFor">): Required<Pick<LaunchOptions, "onReserved" | "openSeed" | "onLockdownFailure">> {
   function resolve(owner: LaunchOwner) {
     const stored = host.records.get(owner.runId);
     const member = stored?.run.members.find(item => item.memberId === owner.memberId);
@@ -66,39 +96,57 @@ export function memberSources(host: Pick<LauncherHost, "records" | "save" | "ass
     return { stored, member, sprite: member.sprite };
   }
   return {
+    onLockdownFailure(owner, name) {
+      const stored = host.records.get(owner.runId);
+      if (!stored?.run.members.some(item => item.memberId === owner.memberId && item.sprite?.name === name)) return;
+      const text = `The host retired the Sprite for member ${owner.memberId} because lockdown failed during launch.`;
+      if (!stored.run.events.some(event => event.text === text)) appendRunEvent(stored.run, text);
+      host.save(stored);
+    },
     async onReserved(owner, name) {
       const { stored, sprite } = resolve(owner);
       if (sprite.name && sprite.name !== name) throw new Error("Conflicting Sprite reservation");
       sprite.name = name;
       host.save(stored);
     },
-    openSeed({ owner, baseCommit, snapshot }) {
+    async openSeed({ owner, goldenCommit, baseCommit, snapshot }) {
       const { stored, member, sprite } = resolve(owner);
       if ((sprite.seed?.head ?? member.baseCommit) !== baseCommit || snapshot !== undefined && snapshot !== sprite.seed?.tree)
         throw new Error("Sprite seed mismatch");
       const prefix = host.prefixFor(stored.run);
-      return Readable.from(snapshot === undefined ? bundle(member.cwd, baseCommit, prefix) :
+      if (snapshot === undefined && await teamHead(member.cwd, prefix) !== baseCommit)
+        throw new Error("The Sprite bundle source changed");
+      return Readable.from(snapshot === undefined ? bundle(member.cwd, baseCommit, prefix, goldenCommit) :
         snapshotBundle(member.cwd, baseCommit, snapshot, prefix));
     },
   };
 }
 
-async function lockHash(cwd: string, commit: string, prefix?: TeamCommand) {
-  const hash = createHash("sha256");
-  for await (const bytes of git(cwd, ["show", commitId.parse(commit) + ":package-lock.json"], prefix)) hash.update(bytes);
-  return hash.digest("hex");
-}
+type ImageHost = Pick<SpritesService, "config" | "ledger" | "golden">;
+type CheckPath = (cwd: string) => void;
 
-async function prepare(sprites: SpritesService, member: TeamMember, prefix?: TeamCommand) {
+async function prepare(sprites: ImageHost, projectId: string, member: TeamMember, check: CheckPath, prefix?: TeamCommand, setup?: TeamCommand) {
   if (!sprites.config.golden) throw new Error("Configure the Sprite golden toolchain before launching members");
-  const commit = commitId.parse(await teamHead(hostRoot));
-  const projectLock = await lockHash(member.cwd, member.baseCommit, prefix);
-  if (await lockHash(hostRoot, commit) !== projectLock)
-    throw new Error("The project lockfile does not match the Infinite golden build");
-  return sprites.golden.ensure({ commit, lockHash: projectLock }, () => Readable.from(bundle(hostRoot, commit)));
+  const { baseCommit: commit, cwd } = member;
+  const digest = setup && await setupDigest(cwd, commit, prefix, sprites.config.members?.setupInputs);
+  const isAncestor = async (ancestor: string) => {
+    check(cwd);
+    const args = teamGitArgs(cwd, ["merge-base", "--is-ancestor", commitId.parse(ancestor), commitId.parse(commit)]);
+    const result = await teamCommand({ command: "git", args }, cwd, undefined, 30_000, prefix);
+    if (!result.interrupted && !result.leftover && [0, 1, 128].includes(result.exitCode ?? -1)) return result.exitCode === 0;
+    throw new Error("Cannot verify Sprite image ancestry");
+  };
+  return sprites.golden.ensure({ projectId, commit, setup, setupDigest: digest }, {
+    isAncestor,
+    openBundle() {
+      check(cwd);
+      return Readable.from(bundle(cwd, commit, prefix));
+    },
+  });
 }
 
 interface Build {
+  waiting: Map<string, WeakRef<TeamMember>>;
   result?: GoldenResult;
   error?: Error;
 }
@@ -108,32 +156,55 @@ export class MemberImages {
 
   constructor(private readonly build = prepare) {}
 
-  image(sprites: SpritesService, run: TeamRun, member: TeamMember, prefix?: TeamCommand): GoldenResult | undefined {
-    const key = JSON.stringify([run.projectId, member.baseCommit]);
+  private queued(build: Build) {
+    for (const [id, ref] of build.waiting) {
+      const member = ref.deref();
+      if (member?.status !== "queued" || member.sessionId !== id || !member.sprite || member.sprite.name) build.waiting.delete(id);
+    }
+    return build.waiting.size > 0;
+  }
+
+  held(name: string) {
+    for (const build of this.builds.values()) {
+      if (build.result?.status === "ready" && build.result.name === name && this.queued(build)) return true;
+    }
+    return false;
+  }
+
+  image(sprites: ImageHost, run: TeamRun, member: TeamMember, check: CheckPath, prefix?: TeamCommand, setup?: TeamCommand): GoldenResult | undefined {
+    check(member.cwd);
+    const key = JSON.stringify([run.projectId, member.baseCommit, setup?.command, setup?.args,
+      setup && sprites.config.members?.setupInputs, sprites.config.golden]);
     const cached = this.builds.get(key);
     if (cached) {
       if (cached.error) {
         this.builds.delete(key);
         throw cached.error;
       }
-      if (!cached.result) return;
+      if (!cached.result) {
+        cached.waiting.set(member.sessionId, new WeakRef(member));
+        return;
+      }
       if (cached.result.status === "held") {
         this.builds.delete(key);
         return cached.result;
       }
       const record = sprites.ledger.get(cached.result.name);
-      if (record?.state === "live" && !record.golden?.superseded) return cached.result;
+      if (record?.state === "live" && (this.queued(cached) || !record.golden?.superseded)) {
+        cached.waiting.set(member.sessionId, new WeakRef(member));
+        return cached.result;
+      }
       this.builds.delete(key);
     }
     for (const [id, entry] of this.builds) {
       if (this.builds.size < 128) break;
-      if (entry.result || entry.error) this.builds.delete(id);
+      if (entry.error || entry.result && !this.queued(entry)) this.builds.delete(id);
     }
-    const build: Build = {};
+    const build: Build = { waiting: new Map([[member.sessionId, new WeakRef(member)]]) };
     this.builds.set(key, build);
-    void this.build(sprites, member, prefix).then(result => { build.result = result; }, error => {
-      build.error = error instanceof GoldenBuildError || (error instanceof Error && /^(Configure the Sprite|The project lockfile)/.test(error.message))
-        ? error : new Error("Cannot prepare the Sprite golden from the host build and project lockfile");
+    void this.build(sprites, run.projectId, member, check, prefix, setup).then(result => { build.result = result; }, error => {
+      build.error = error instanceof GoldenBuildError || (error instanceof Error && error.message.startsWith("Configure the Sprite"))
+        ? error : new Error("Cannot prepare the Sprite golden from the installed runtime and project");
     });
   }
 }

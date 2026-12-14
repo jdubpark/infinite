@@ -180,9 +180,9 @@ struct UnderstandingView: View {
             Text("Refresh failed · showing this workspace’s retained page. \(message)").lineLimit(2)
             Spacer()
         }
-        .font(.caption).foregroundStyle(.orange)
+        .font(.caption).foregroundStyle(Palette.attention)
         .padding(.horizontal, 14).padding(.vertical, 8)
-        .background(.orange.opacity(0.08))
+        .background(Palette.attention.opacity(0.08))
     }
 
     private func workContent(_ page: JSON) -> some View {
@@ -400,7 +400,7 @@ struct UnderstandingView: View {
                     Text(repository["name"].string.isEmpty ? repository["id"].string : repository["name"].string)
                         .font(.title2.weight(.semibold)).textSelection(.enabled)
                     Label(repositoryState(repository["state"].string), systemImage: repositoryStateIcon(repository["state"].string))
-                        .font(.caption).foregroundStyle(repository["state"].string == "failed" || repository["state"].string == "unavailable" ? .orange : .secondary)
+                        .font(.caption).foregroundStyle(repository["state"].string == "failed" || repository["state"].string == "unavailable" ? Palette.attention : Palette.secondary)
                 }
                 repositoryMembership(repository)
                 if !repository["coverage"].array.isEmpty { valuesSection("Collection coverage", values: repository["coverage"].array.map(\.string)) }

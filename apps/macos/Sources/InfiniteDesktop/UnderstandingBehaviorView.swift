@@ -90,7 +90,7 @@ struct UnderstandingBehaviorView: View {
                         HStack {
                             ForEach(componentBehaviors, id: \.self["id"].string) { item in
                                 Button("\(item["definition"]["title"].string) · r\(item["revision"].int)") { select(item["id"].string) }
-                                    .buttonStyle(.bordered).tint(selectedID == item["id"].string ? .accentColor : .secondary)
+                                    .buttonStyle(.bordered).tint(selectedID == item["id"].string ? Palette.accent : Palette.secondary)
                             }
                         }
                     }
@@ -119,7 +119,7 @@ struct UnderstandingBehaviorView: View {
                     }
                     if let associationNotice {
                         Text(associationNotice)
-                            .font(.caption).foregroundStyle(.orange).textSelection(.enabled)
+                            .font(.caption).foregroundStyle(Palette.attention).textSelection(.enabled)
                     }
                     if let property { propertyDetail(property) }
                     if check != .null { checkerDetail }
@@ -233,8 +233,8 @@ struct UnderstandingBehaviorView: View {
             ForEach(Array(behavior["definition"]["exclusions"].array.enumerated()), id: \.offset) { _, item in
                 Text("Exclusion · \(item.string)").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             }
-            if sourceFreshness != "current" { Text("The behavior definition’s source snapshot does not match current component evidence.").font(.caption).foregroundStyle(.orange) }
-            if isStale { Text("The host marks this behavior or its latest result stale or unavailable; review the selected run and captured plan revisions before running another check.").font(.caption).foregroundStyle(.orange) }
+            if sourceFreshness != "current" { Text("The behavior definition’s source snapshot does not match current component evidence.").font(.caption).foregroundStyle(Palette.attention) }
+            if isStale { Text("The host marks this behavior or its latest result stale or unavailable; review the selected run and captured plan revisions before running another check.").font(.caption).foregroundStyle(Palette.attention) }
         }
     }
 
@@ -327,9 +327,9 @@ struct UnderstandingBehaviorView: View {
                     }
                 }
                 .padding(8).frame(maxWidth: .infinity, alignment: .leading)
-                .background(edge["id"].string == (selectedStep?["transitionId"].string ?? focusedTransition) ? Color.orange.opacity(0.15) : Palette.sidebar,
+                .background(edge["id"].string == (selectedStep?["transitionId"].string ?? focusedTransition) ? Palette.selection : Palette.sidebar,
                             in: RoundedRectangle(cornerRadius: 9))
-                .overlay(RoundedRectangle(cornerRadius: 9).stroke(edge["id"].string == (selectedStep?["transitionId"].string ?? focusedTransition) ? Color.accentColor : Color.clear, lineWidth: 1))
+                .overlay(RoundedRectangle(cornerRadius: 9).stroke(edge["id"].string == (selectedStep?["transitionId"].string ?? focusedTransition) ? Palette.accent : Color.clear, lineWidth: 1))
             }
             ForEach(model["variables"].array, id: \.self["id"].string) { variable in
                 Text("Variable \(variable["id"].string) · initial \(display(variable["initial"])) · domain \(variable["domain"].array.map(display).joined(separator: ", "))")
@@ -404,7 +404,7 @@ struct UnderstandingBehaviorView: View {
                 }
             }
         }
-        .padding(10).background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 9))
+        .padding(10).background(Palette.attention.opacity(0.08), in: RoundedRectangle(cornerRadius: 9))
     }
 
     private func createRun(_ behavior: JSON) async {
@@ -458,10 +458,10 @@ struct UnderstandingBehaviorView: View {
             .font(.caption2.weight(.medium)).multilineTextAlignment(.center).lineLimit(2)
             .frame(maxWidth: .infinity, minHeight: 34).padding(.horizontal, 5)
             .background(Palette.sidebar, in: RoundedRectangle(cornerRadius: 7))
-            .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.secondary.opacity(0.25), lineWidth: 1))
+            .overlay(RoundedRectangle(cornerRadius: 7).stroke(Palette.line, lineWidth: 1))
     }
     private func stateBackground(_ id: String, active: String) -> Color {
-        id == active ? Color.orange.opacity(0.14) : Palette.sidebar
+        id == active ? Palette.selection : Palette.sidebar
     }
     private func statusLabel(_ value: JSON) -> String {
         switch value["status"].string {
@@ -493,7 +493,7 @@ struct UnderstandingBehaviorView: View {
         return String(decoding: bytes, as: UTF8.self)
     }
     private var errorColor: Color {
-        error.hasPrefix("Check accepted") ? Color.secondary : Color.orange
+        error.hasPrefix("Check accepted") ? Palette.secondary : Palette.attention
     }
     private func display(_ value: JSON) -> String {
         switch value {

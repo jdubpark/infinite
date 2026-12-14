@@ -1,6 +1,8 @@
 import { retrySprite, SpritesHttpError } from "./api.js";
+import { GoldenBuildError } from "./golden-recipe.js";
+import { memberCommands, SpriteLockdownError, unlockFork } from "./guest-boot.js";
 import { forkMember, MEMBER_SERVICE, runnerFailure, SpriteSetupError, startMember, writeLaunch } from "./launch-guest.js";
-import { SPRITE_PATH, SPRITE_SCRIPT_SHELL, type SpriteStarted } from "./launch-spec.js";
+import { SPRITE_PATH, type SpriteStarted } from "./launch-spec.js";
 import {
   launchId, launchRequestSchema, type LaunchOperation, type LaunchOwner, type LaunchRequest, type PendingLaunch,
   type SpriteLaunchStore,
@@ -11,8 +13,10 @@ import { assertSpriteOwner, SpriteOwnershipError } from "./sweep.js";
 import { SpriteExecError, type SpriteHoldCause } from "./types.js";
 
 export interface LaunchOptions {
+  assertRuntime?: (source: string) => Promise<void>;
   openSeed?: OpenSeed;
   onReserved?: (owner: LaunchOwner, name: string) => Promise<void>;
+  onLockdownFailure?: (owner: LaunchOwner, name: string) => void;
   startedTimeoutMs?: number;
   smoke?: true;
 }
@@ -73,7 +77,7 @@ export class SpriteLaunches {
     if (!reservation.admitted) return { status: "held", cause: reservation.cause, reason: reservation.detail };
     const { name } = reservation.record;
     ledger.bindSource(name, source);
-    const env = { ...spec.env, PATH: SPRITE_PATH, npm_config_script_shell: SPRITE_SCRIPT_SHELL };
+    const env = { ...spec.env, PATH: SPRITE_PATH };
     return this.run({
       ...request.data, name, spec: { ...spec, env, user }, checkpoint, goldenCommit: commit, phase: "reserved",
     }, true);
@@ -126,11 +130,13 @@ export class SpriteLaunches {
       while (operation.phase !== "failed" && operation.phase !== "started") {
         const current: PendingLaunch = operation;
         try {
+          if (!fresh && current.phase !== "reserved") await this.options.assertRuntime?.(current.source);
           operation = await this.advance(current);
+          fresh = true;
         } catch (error) {
           const service = current.phase === "written";
-          const safe = error instanceof SpritesHttpError || error instanceof SpriteOwnershipError
-            || error instanceof SpriteSetupError || error instanceof SpriteExecError;
+          const safe = error instanceof SpritesHttpError || error instanceof SpriteOwnershipError || error instanceof SpriteLockdownError
+            || error instanceof SpriteSetupError || error instanceof SpriteExecError || error instanceof GoldenBuildError;
           const reason = safe ? error.message : service ? await runnerFailure(this.host.api, name)
             : "Sprite launch failed during " + current.phase;
           operation = failed(current, reason, service ? "service" : "retire");
@@ -170,16 +176,19 @@ export class SpriteLaunches {
             clearTimeout(timer);
           }
         }
+        await this.options.assertRuntime?.(op.source);
         await forkMember(this.host, op);
         try { ledger.markLive(name); } catch {
           return failed(op, "Sprite reservation could not be marked live", "delete");
         }
         return { ...op, phase: "forked" };
       case "forked":
-        await seedRepository(api, name, owner, op.goldenCommit, op.seed, this.options.openSeed);
+        await unlockFork(api, name, op.spec.user);
+        await seedRepository(memberCommands(api, name, op.spec.user), name, owner, op.goldenCommit, op.seed, this.options.openSeed);
         return { ...op, phase: "seeded" };
       case "seeded":
-        await writeLaunch(api, op);
+        await unlockFork(api, name, op.spec.user);
+        await writeLaunch(memberCommands(api, name, op.spec.user), op);
         return { ...op, phase: "written" };
       case "written": {
         const started = await startMember(api, op, this.options.startedTimeoutMs ?? 60_000);
@@ -198,6 +207,8 @@ export class SpriteLaunches {
     if (record && (record.owner.kind !== "team-member" || launchId(record.owner) !== launchId(operation.owner)))
       throw new Error("Sprite cleanup owner mismatch");
     ledger.retire(name, new Date().toISOString());
+    if (operation.reason.startsWith("Sprite fork lockdown failed") || operation.reason === "Sandbox lockdown failed")
+      this.options.onLockdownFailure?.(operation.owner, name);
     if (cleanup === "delete" || cleanup === "service") {
       try {
         const sprite = await api.getSprite(name);

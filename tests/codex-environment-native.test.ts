@@ -506,7 +506,12 @@ test("live worker recovers persisted Codex placement across real provider restar
     url.searchParams.set("lease", control.lease.id);
     const nativeConn = await connectObserver(url.href, host.tokens.owner);
     nativeWs = nativeConn.ws;
-    const postRestartTurn = await nativeConn.rpc("turn/start", { threadId, input: [{ type: "text", text: "workspace edit" }] });
+    const resumeVerifying = "Execution placement verification is in progress; retry after thread resume completes.";
+    const postRestartTurn = await waitFor(
+      () => nativeConn.rpc("turn/start", { threadId, input: [{ type: "text", text: "workspace edit" }] }),
+      reply => reply.error?.message !== resumeVerifying,
+      15000,
+    );
     assert.equal(postRestartTurn.error, undefined);
     await waitFor(async () => readFileSync(join(cwd, "agent-edit.txt"), "utf8"), text => text === "WORKER_RECOVERY_VALUE\n".repeat(2), 15000);
     nativeConn.ws.terminate();

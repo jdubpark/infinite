@@ -269,6 +269,81 @@ test("a Sprite that cannot be deleted stays retiring and the sweep deletes it la
   assert.equal(host.ledger.get(session.name)?.state, "deleted");
 });
 
+test("a check Sprite whose retirement cannot be saved stays counted until a later sweep deletes it", async t => {
+  const { a, open, host, sprites, config, api } = await project(t);
+  config.maxSprites = 2;
+  const sweep = new SpriteSweep(config, host.ledger, api, host.ownerLabel, Date.now, name => host.launches.active.has(name));
+  const session = await open(a);
+  const { name } = session;
+  assert.equal((await session.run({ command: check, context: "verification" }, 5000)).status, "passed");
+  await sweep.sweep();
+  assert.equal(host.ledger.get(name)?.state, "live");
+  assert.equal(sprites.has(name), true);
+
+  const retire = host.ledger.retire.bind(host.ledger);
+  host.ledger.retire = (...args) => {
+    host.ledger.retire = retire;
+    throw new Error("ledger write failed");
+  };
+  const receipt = await session.close();
+  assert.equal(receipt.deleted, false);
+  assert.equal(host.ledger.get(name)?.state, "live");
+  assert.equal(sprites.has(name), true);
+  assert.equal(host.launches.active.has(name), false);
+  assert.equal(host.gate.status().liveCount, 2);
+
+  await sweep.sweep();
+  assert.equal(sprites.has(name), false);
+  assert.equal(host.ledger.get(name)?.state, "deleted");
+  assert.equal(host.gate.status().liveCount, 1);
+
+  const next = await open(a);
+  assert.equal(host.ledger.get(next.name)?.state, "live");
+  assert.equal((await next.close()).deleted, true);
+});
+
+test("the sweep retires a check record no batch holds and keeps one in use", async t => {
+  const { host, config, api } = await project(t);
+  const sweep = new SpriteSweep(config, host.ledger, api, host.ownerLabel, Date.now, name => host.launches.active.has(name));
+  const left = host.gate.reserve({ kind: "check", checkId: "left" });
+  const running = host.gate.reserve({ kind: "check", checkId: "running" });
+  const member = host.gate.reserve({ kind: "team-member", runId: "run", memberId: "member" });
+  assert.ok(left.admitted && running.admitted && member.admitted);
+  host.launches.active.add(running.record.name);
+  await sweep.sweep();
+  assert.equal(host.ledger.get(left.record.name)?.state, "deleted");
+  assert.equal(host.ledger.get(running.record.name)?.state, "creating");
+  assert.equal(host.ledger.get(member.record.name)?.state, "creating");
+});
+
+test("steering during the golden image lookup reserves and forks nothing", async t => {
+  const { a, warm, open, api, calls, checkRecords, host } = await project(t);
+  await warm();
+  const listCheckpoints = api.listCheckpoints.bind(api);
+  let reach!: () => void, release!: () => void;
+  const reached = new Promise<void>(resolve => { reach = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  api.listCheckpoints = async (...args) => {
+    reach();
+    await gate;
+    return listCheckpoints(...args);
+  };
+  t.after(() => { api.listCheckpoints = listCheckpoints; });
+  const forks = () => calls.filter(call => call.url.endsWith("/fork")).length;
+  const before = { forks: forks(), records: checkRecords().length, live: host.gate.status().liveCount };
+  const controller = new AbortController();
+  const opening = open(a, { signal: controller.signal });
+  await reached;
+  controller.abort();
+  release();
+  await assert.rejects(opening, (error: unknown) => {
+    assert.ok(error instanceof SpriteCheckUnavailable);
+    assert.deepEqual([error.receipt.outcome, error.receipt.sprite, error.receipt.commands], ["stopped", undefined, []]);
+    return true;
+  });
+  assert.deepEqual({ forks: forks(), records: checkRecords().length, live: host.gate.status().liveCount }, before);
+});
+
 test("recover retires a check record the host left behind and keeps one that is in use", async t => {
   const { checks, host } = await project(t);
   const left = host.gate.reserve({ kind: "check", checkId: "left" });

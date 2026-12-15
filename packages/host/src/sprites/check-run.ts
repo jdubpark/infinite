@@ -351,6 +351,7 @@ export class SpriteChecks {
         signal.throwIfAborted();
         step = "image";
         const result = await withinHold(goldenImage(host, projectId, { cwd, baseCommit: commit }, assertPath, prefix, imageSetup, signal));
+        signal.throwIfAborted();
         if (result.status === "held") {
           await hold(result.reason);
           continue;

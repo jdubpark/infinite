@@ -773,6 +773,7 @@ export interface TeamRun {
   publication?: TeamPublication;
   deliveryReceipt?: { revision: number; headCommit: string; pullRequestUrl: string; mergeCommit: string; summary: string; reportedAt: string };
   pullRequest?: { revision: number; headCommit: string; pullRequestUrl: string; summary: string; reportedAt: string; branch?: string };
+  observedPullRequest?: { revision: number; headCommit: string; pullRequestUrl: string; branch: string; summary: string; reportedAt: string };
   deliveryRecoveryAttempts?: number;
   reviewFeedback?: ReviewFeedbackEntry[];
   recovery?: {
@@ -791,6 +792,7 @@ export interface TeamRun {
     lastEvidenceHash?: string;
     baseHeadCommit?: string;
     integratedHeadCommit?: string;
+    carriedFromHeadCommit?: string;
     disposition?: "no-publication" | "owned-branch" | "pull-request";
   };
   deliveryOperationReconciliations?: { requestId: string; pendingId: string; pendingKind: "result"; revision: number; headCommit: string;

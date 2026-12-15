@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import { KeyedQueue } from "../packages/host/src/keyed-queue.js";
 import { memberSeed } from "../packages/host/src/sprites/member-source.js";
 import { SpriteMemberWork } from "../packages/host/src/sprites/member-work.js";
 import type { TeamCommand, TeamMember } from "../packages/host/src/team-types.js";
@@ -229,4 +230,76 @@ test("host global excludes cannot hide guest work or later host drift", async t 
   assert.equal(readFileSync(join(s.member.cwd, "owner.local"), "utf8"), "owner");
   await memberSeed(s.member);
   assert.equal(git(s.member.cwd, "show", ":owner.local"), "owner");
+});
+
+function queuedHost(s: Fixture) {
+  const { f, run, sprites, reopen } = s;
+  const queue = new KeyedQueue();
+  const stored = f.readRecord<Stored>("team", run.id);
+  const snapshots: Stored["run"][] = [];
+  const commands = new Map<string, AbortController>();
+  const seen = { depth: 0, blocks: [] as boolean[] };
+  const host = {
+    records: new Map([[run.id, stored]]), closed: false, commands,
+    save: (value: Stored) => {
+      f.writeRecord("team", run.id, value);
+      snapshots.push(structuredClone(value.run));
+    },
+    enqueue<T>(id: string, task: () => T | Promise<T>) {
+      return queue.enqueue(id, async () => {
+        seen.depth++;
+        try { return await task(); } finally { seen.depth--; }
+      });
+    },
+    block: (value: Stored) => {
+      seen.blocks.push(seen.depth > 0);
+      commands.get(value.run.id)?.abort();
+      value.run.status = "blocked";
+      value.halt = "block";
+      host.save(value);
+    },
+  };
+  const work = new SpriteMemberWork({ ...sprites, ledger: reopen() }, undefined, undefined, undefined, host);
+  return { host, work, stored, member: stored.run.members[0]!, snapshots, seen, ledger: reopen };
+}
+
+test("a missing Sprite found during a team command keeps the run unchanged until the command ends and then saves its loss inside the run queue", async t => {
+  const s = setup(t);
+  s.faults.missing = true;
+  s.f.writeTeam();
+  const q = queuedHost(s);
+  const controller = new AbortController();
+  q.host.commands.set(s.run.id, controller);
+  await q.work.reconcile(s.name, true);
+  assert.equal(controller.signal.aborted, false);
+  assert.deepEqual(q.seen.blocks, []);
+  assert.equal(q.member.savedWork, undefined);
+  assert.ok(q.snapshots.every(run => run.members[0]!.savedWork === undefined));
+  assert.equal(q.ledger().get(s.name)?.state, "live");
+  q.host.commands.delete(s.run.id);
+  await q.work.reconcile(s.name, true);
+  assert.deepEqual(q.seen.blocks, [true]);
+  assert.equal(q.member.savedWork?.state, "lost");
+  assert.equal(q.member.runId, s.run.id);
+  assert.equal(q.stored.run.events.filter(event => event.text.includes("lost its uncollected work")).length, 1);
+  assert.equal(q.ledger().get(s.name)?.state, "deleted");
+});
+
+test("a lost member whose Sprite vanishes before retirement blocks the run only inside the run queue after the command", async t => {
+  const s = setup(t);
+  s.member.status = "stopped";
+  s.member.savedWork = { revision: s.member.revision, state: "lost", at: new Date().toISOString(), reason: "missing" };
+  s.faults.missing = true;
+  s.f.writeTeam();
+  const q = queuedHost(s);
+  const controller = new AbortController();
+  q.host.commands.set(s.run.id, controller);
+  await q.work.reconcile(s.name, false);
+  assert.equal(controller.signal.aborted, false);
+  assert.deepEqual(q.seen.blocks, []);
+  assert.equal(q.ledger().get(s.name)?.state, "live");
+  q.host.commands.delete(s.run.id);
+  await q.work.reconcile(s.name, false);
+  assert.deepEqual(q.seen.blocks, [true]);
+  assert.equal(q.ledger().get(s.name)?.state, "deleted");
 });

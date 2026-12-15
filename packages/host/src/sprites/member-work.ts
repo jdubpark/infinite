@@ -237,7 +237,10 @@ export class SpriteMemberWork {
       if (record?.state !== "live" || record.owner.kind !== "team-member") return;
       const { runId, memberId } = record.owner;
       const stored = this.host.records.get(runId);
-      if (!stored) return this.finish(name);
+      if (!stored) {
+        await this.finish(name);
+        return;
+      }
       const member = stored.run.members.find(item => item.memberId === memberId);
       if (!member) throw unavailable();
       await this.stopUnsafe(name, stored, member);
@@ -263,26 +266,29 @@ export class SpriteMemberWork {
     ledger.markDeleted(name);
   }
 
-  private async finish(name: string, stored?: Holder, member?: TeamMember, discard = false) {
+  private async finish(name: string, stored?: Holder, member?: TeamMember, discard = false, deferLoss = false): Promise<boolean> {
     if (!this.sprites) throw unavailable();
     const { api, ledger, ownerLabel } = this.sprites;
     try {
       const sprite = await api.getSprite(name);
       if (!sprite) {
-        if (stored && member) this.absent(stored, member, name);
-        else ledger.markDeleted(name);
-        return;
+        if (stored && member) {
+          if (deferLoss) return true;
+          this.absent(stored, member, name);
+        } else ledger.markDeleted(name);
+        return false;
       }
       if (sprite.name !== name) throw unavailable();
       assertSpriteOwner(sprite, ownerLabel);
       if (!(await api.listCheckpoints(name)).some(item => item.id === checkpoint)) await api.checkpoint(name, checkpoint);
       if (!["stopped", "cold"].includes(sprite.status)) await api.stopSprite(name, { cold: true });
       if (stored && member) {
-        if (this.owned(stored, member, name).state !== "live") return;
+        if (this.owned(stored, member, name).state !== "live") return false;
         if (discard) this.lose(stored, member, "discarded");
         else this.save(stored.run);
       }
       ledger.retire(name, new Date(this.now() + this.retentionMinutes * 60_000).toISOString());
+      return false;
     } catch {
       const retry = discard ? "Refresh the run before retrying the owner request." : "The host will retry.";
       throw new TeamError(409, "sprite-retirement-failed", "The host could not checkpoint and retire the member's Sprite. " + retry);
@@ -319,29 +325,30 @@ export class SpriteMemberWork {
     const owner = this.sprites?.ledger.get(name)?.owner;
     const host = this.host;
     if (!host || owner?.kind !== "team-member") return;
-    const settle = () => this.queue.enqueue(name, async () => {
-      if (!this.host || this.host.closed || !this.sprites) return;
+    const settle = (confirmed: boolean) => this.queue.enqueue(name, async () => {
+      if (!this.host || this.host.closed || !this.sprites) return false;
       const record = this.sprites.ledger.get(name);
-      if (record?.state !== "live" || record.owner.kind !== "team-member") return;
+      if (record?.state !== "live" || record.owner.kind !== "team-member") return false;
       const { runId, memberId } = record.owner;
       const stored = this.host.records.get(runId);
       if (!stored) {
-        if (missing) this.sprites.ledger.markDeleted(name);
+        if (confirmed) this.sprites.ledger.markDeleted(name);
         else await this.finish(name);
-        return;
+        return false;
       }
       const member = stored.run.members.find(item => item.memberId === memberId);
-      if (!member || member.sprite?.name !== name || member.runId !== runId) return;
-      if (missing) this.absent(stored, member, name);
-      else if (spriteFinished(member) && (member.sprite.collected || member.savedWork?.state === "lost"))
-        await this.finish(name, stored, member);
-    });
-    if (!missing) return settle();
-    const deferred = await host.enqueue(owner.runId, async () => {
-      if (host.commands.has(owner.runId)) return true;
-      await settle();
+      if (!member || member.sprite?.name !== name || member.runId !== runId) return false;
+      if (confirmed) {
+        this.absent(stored, member, name);
+        return false;
+      }
+      if (spriteFinished(member) && (member.sprite.collected || member.savedWork?.state === "lost"))
+        return this.finish(name, stored, member, false, true);
       return false;
     });
-    if (deferred) await settle();
+    if (!missing && !(await settle(false))) return;
+    await host.enqueue(owner.runId, async () => {
+      if (!host.commands.has(owner.runId)) await settle(true);
+    });
   }
 }

@@ -4,8 +4,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { StringDecoder } from "node:string_decoder";
 import { Readable } from "node:stream";
 import type { TeamCommand, TeamRun } from "../team-types.js";
-import { TeamError } from "../team-workspace.js";
 import { retrySprite, SpritesHttpError } from "./api.js";
+import { guestGit } from "./collect.js";
 import type { SpritesConfig } from "./config.js";
 import { GoldenBuildError } from "./golden-recipe.js";
 import { memberCommands, SpriteLockdownError, unlockFork } from "./guest-boot.js";
@@ -54,12 +54,15 @@ export interface SpriteCheckReceipt {
   deleted?: boolean;
 }
 
+export type SpriteCheckContext = "setup" | "verification";
+
 export interface SpriteCheckResult {
   status: "passed" | "failed" | "interrupted";
   exitCode: number | null;
   output: string;
   outcome?: "timed-out" | "lost" | "stopped";
   reason?: string;
+  changed?: { code: "setup-changed-files" | "verification-changed-files"; reason: string };
 }
 
 export interface SpriteCheckOpen {
@@ -79,10 +82,9 @@ export interface SpriteCheckSession {
   readonly name: string;
   readonly receipt: SpriteCheckReceipt;
   run(
-    entry: { command: TeamCommand; phase?: "setup" }, timeoutMs: number,
+    entry: { command: TeamCommand; phase?: "setup"; context: SpriteCheckContext }, timeoutMs: number,
     onOutput?: (chunk: Buffer, stream: "stdout" | "stderr") => void,
   ): Promise<SpriteCheckResult>;
-  assertUnchanged(context: "setup" | "verification", signal: AbortSignal): Promise<void>;
   close(): Promise<SpriteCheckReceipt>;
 }
 
@@ -96,14 +98,19 @@ class HoldExpired extends Error {}
 
 type CheckHost = SpriteHost & Pick<SpritesService, "golden" | "config">;
 type Interruption = Required<Pick<SpriteCheckResult, "outcome" | "reason">>;
+type Inspection = "lost" | "stopped" | NonNullable<SpriteCheckResult["changed"]> | undefined;
 
-const inspectPrefix = [
-  "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
-  "GIT_OPTIONAL_LOCKS=0", "GIT_NO_REPLACE_OBJECTS=1", "GIT_PAGER=cat", "LC_ALL=C",
-  "/usr/bin/git", "--no-pager", "--no-replace-objects",
-  "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
-  "-c", "core.sparseCheckout=false", "-c", "core.excludesFile=/dev/null",
-];
+export function redactCheckCommand(command: TeamCommand): TeamCommand {
+  const safe = (field: string) => {
+    try {
+      checkCredentials({ field });
+      return field;
+    } catch {
+      return "[redacted]";
+    }
+  };
+  return { command: safe(command.command), args: command.args.map(safe) };
+}
 
 function waited(ms: number) {
   if (ms < 60_000) {
@@ -142,6 +149,7 @@ class CheckSession implements SpriteCheckSession {
     private readonly env: Record<string, string>,
     private readonly data: SpriteCheckReceipt,
     private readonly signal: AbortSignal,
+    private readonly expected: number,
   ) {
     this.commands = memberCommands(host.api, name, user);
   }
@@ -151,11 +159,11 @@ class CheckSession implements SpriteCheckSession {
   }
 
   async run(
-    entry: { command: TeamCommand; phase?: "setup" }, timeoutMs: number,
+    entry: { command: TeamCommand; phase?: "setup"; context: SpriteCheckContext }, timeoutMs: number,
     onOutput?: (chunk: Buffer, stream: "stdout" | "stderr") => void,
   ): Promise<SpriteCheckResult> {
     if (this.interruption) return { ...this.interruption };
-    const { command, phase } = entry;
+    const { command, phase, context } = entry;
     const digest = createHash("sha256");
     let bytes = 0;
     let tail = "";
@@ -164,9 +172,9 @@ class CheckSession implements SpriteCheckSession {
         command, ...phase && { phase }, status, exitCode, outputDigest: digest.digest("hex"), outputBytes: bytes,
       });
     };
-    const interrupt = (outcome: Interruption["outcome"], reason: string): SpriteCheckResult => {
-      record("interrupted", null);
-      const result: SpriteCheckResult = { status: "interrupted", exitCode: null, output: `${tail}\n${reason}`, outcome, reason };
+    const interrupt = (outcome: Interruption["outcome"], reason: string, exitCode: number | null = null): SpriteCheckResult => {
+      record("interrupted", exitCode);
+      const result: SpriteCheckResult = { status: "interrupted", exitCode, output: `${tail}\n${reason}`, outcome, reason };
       this.interruption = result;
       this.data.outcome = outcome;
       this.data.reason = reason;
@@ -193,6 +201,27 @@ class CheckSession implements SpriteCheckSession {
         onOutput?.(chunk, stream);
       });
     }
+    const observed = await this.observe(session, timeoutMs);
+    if (observed === "lost") return lost();
+    if (observed === "timed-out") return interrupt("timed-out", `The command timed out after ${waited(timeoutMs)} in Sprite ${this.name}.`);
+    if (observed === "stopped") return interrupt("stopped", `The checks were stopped while the command ran in Sprite ${this.name}.`);
+    const exitCode = observed.status;
+    const status = exitCode === 0 ? "passed" : "failed";
+    const inspection = signal.aborted ? undefined : await this.inspect(context);
+    if (inspection === "lost")
+      return interrupt("lost", `The check Sprite ${this.name} was lost while its working copy was inspected after the command exited with status ${exitCode}.`, exitCode);
+    if (inspection === "stopped")
+      return interrupt("stopped", `The checks were stopped while the working copy of Sprite ${this.name} was inspected.`, exitCode);
+    record(status, exitCode);
+    if (!inspection) return { status, exitCode, output: tail };
+    this.data.outcome = "failed";
+    this.data.reason = inspection.reason;
+    this.interruption = { status: "interrupted", exitCode: null, output: inspection.reason, outcome: "stopped", reason: inspection.reason };
+    return { status, exitCode, output: tail, changed: { ...inspection } };
+  }
+
+  private async observe(session: SpriteExecSession, timeoutMs: number): Promise<{ status: number } | "lost" | "timed-out" | "stopped"> {
+    const { signal } = this;
     let timer: NodeJS.Timeout | undefined;
     let abort: (() => void) | undefined;
     const deadline = new Promise<"timed-out" | "stopped">(resolve => {
@@ -209,11 +238,7 @@ class CheckSession implements SpriteCheckSession {
     void work.catch(() => {});
     try {
       const outcome = await Promise.race([work.then(status => ({ status }), () => "lost" as const), deadline]);
-      if (typeof outcome === "object") {
-        record(outcome.status === 0 ? "passed" : "failed", outcome.status);
-        return { status: outcome.status === 0 ? "passed" : "failed", exitCode: outcome.status, output: tail };
-      }
-      if (outcome === "lost") return lost();
+      if (typeof outcome === "object" || outcome === "lost") return outcome;
       session.stdin.destroy();
       session.stdout.destroy();
       session.stderr.destroy();
@@ -223,34 +248,30 @@ class CheckSession implements SpriteCheckSession {
         new Promise<void>(resolve => { stop = setTimeout(resolve, KILL_WAIT_MS); }),
       ]);
       clearTimeout(stop);
-      return outcome === "timed-out"
-        ? interrupt("timed-out", `The command timed out after ${waited(timeoutMs)} in Sprite ${this.name}.`)
-        : interrupt("stopped", `The checks were stopped while the command ran in Sprite ${this.name}.`);
+      return outcome;
     } finally {
       clearTimeout(timer);
       if (abort) signal.removeEventListener("abort", abort);
     }
   }
 
-  async assertUnchanged(context: "setup" | "verification", signal: AbortSignal): Promise<void> {
-    const code = context + "-changed-files";
-    const label = context === "setup" ? "setup" : "verification";
-    const exec = async (argv: string[]) => {
-      try {
-        return await this.commands.exec(this.name, {
-          user: "agent", cwd: SPRITE_WORK, argv: [...inspectPrefix, ...argv], timeoutMs: INSPECT_TIMEOUT_MS,
-          maxOutputBytes: 65536, signal,
-        });
-      } catch {
-        throw new TeamError(409, code, `The check Sprite could not be inspected after ${label}.`);
-      }
-    };
-    const head = await exec(["rev-parse", "--verify", "HEAD^{commit}"]);
-    if (head.exitStatus !== 0 || head.truncated || head.stdout.trim() !== this.commit)
-      throw new TeamError(409, code, `The check Sprite's HEAD changed during ${label}.`);
-    const status = await exec(["status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"]);
-    if (status.exitStatus !== 0 || status.truncated || status.stdout !== "")
-      throw new TeamError(409, code, `${label[0].toUpperCase()}${label.slice(1)} changed files in the check Sprite's working copy.`);
+  private async inspect(context: SpriteCheckContext): Promise<Inspection> {
+    const code = context === "setup" ? "setup-changed-files" : "verification-changed-files";
+    const { signal } = this;
+    const exec = (args: string[]) => retrySprite(() => this.commands.exec(this.name, {
+      ...guestGit(args), timeoutMs: INSPECT_TIMEOUT_MS, maxOutputBytes: 65536, signal,
+    }));
+    try {
+      const head = await exec(["rev-parse", "--verify", "HEAD^{commit}"]);
+      if (head.exitStatus !== 0 || head.truncated || head.stdout.trim() !== this.commit)
+        return { code, reason: `The check Sprite's HEAD changed during ${context}.` };
+      const status = await exec(["status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"]);
+      if (status.exitStatus !== 0 || status.truncated || status.stdout !== "")
+        return { code, reason: `${context === "setup" ? "Setup" : "Verification"} changed files in the check Sprite's working copy.` };
+      return undefined;
+    } catch {
+      return signal.aborted ? "stopped" : "lost";
+    }
   }
 
   close(): Promise<SpriteCheckReceipt> {
@@ -259,7 +280,9 @@ class CheckSession implements SpriteCheckSession {
       try {
         data.deleted = await retireSprite(host, name);
         data.finishedAt = new Date().toISOString();
-        data.outcome ??= data.commands.every(item => item.status === "passed") ? "passed" : "failed";
+        data.outcome ??= data.commands.some(item => item.status !== "passed") ? "failed"
+          : data.commands.length < this.expected ? "stopped" : "passed";
+        if (data.outcome === "stopped") data.reason ??= `The checks stopped in Sprite ${name} before every configured command ran.`;
       } finally {
         host.launches.active.delete(name);
       }
@@ -368,7 +391,7 @@ export class SpriteChecks {
       if (shell.exitStatus !== 0) throw new SpriteExecError("npm shell setup", shell.exitStatus);
       const env: Record<string, string> = { PATH: SPRITE_PATH, HOME: SPRITE_HOME };
       if (shell.stdout.trim() === "installed") env.npm_config_script_shell = SPRITE_SCRIPT_SHELL;
-      return new CheckSession(host, sprite, commit, image.user, env, receipt, signal);
+      return new CheckSession(host, sprite, commit, image.user, env, receipt, signal, commands.length);
     } catch (error) {
       const safe = error instanceof HoldExpired || error instanceof SpritesHttpError || error instanceof SpriteOwnershipError ||
         error instanceof SpriteLockdownError || error instanceof SpriteSetupError || error instanceof SpriteExecError ||

@@ -8,6 +8,7 @@ import { SpriteChecks } from "../packages/host/src/sprites/check-run.js";
 import type { SpritesConfig } from "../packages/host/src/sprites/config.js";
 import type { SpritesService } from "../packages/host/src/sprites/service.js";
 import { checkSpriteFailedReason, checkTimeoutReason } from "../packages/host/src/team-consumer.js";
+import { teamContext, teamPrompt } from "../packages/host/src/team-prompts.js";
 import type { TeamCommand, TeamRun } from "../packages/host/src/team-types.js";
 import type { TeamService } from "../packages/host/src/teams.js";
 import { schedulerFixture } from "./fixtures/team-scheduler.js";
@@ -95,7 +96,7 @@ test("a configured project runs its checks in a forked Sprite seeded at the inte
   assert.equal(receipt.round, run.round);
   assert.deepEqual(receipt.golden, { sprite: receipt.golden!.sprite, commit: base, checkpoint: checkpoint.checkpoint });
   assert.deepEqual(receipt.toolchain, {
-    nodeVersion: config.golden.nodeVersion, claudeVersion: config.golden.claudeVersion,
+    nodeVersion: config.golden!.nodeVersion, claudeVersion: config.golden!.claudeVersion,
     runtimeDigest: checkpoint.identity!.runtimeDigest, recipeVersion: checkpoint.identity!.recipeVersion,
   });
   assert.deepEqual(receipt.commands.map(item => [item.command, item.status, item.exitCode, item.outputDigest]), [
@@ -143,10 +144,56 @@ test("a Sprite lost during a check blocks the run with the Sprite reason and fre
   assert.equal(fake.host.gate.status().liveCount, live);
 });
 
+test("a Sprite lost while its working copy is inspected blocks the run as a lost Sprite and keeps the exit status", { timeout: 120000 }, async t => {
+  const { fake, f, sprites, head, open, finish, checkRecords } = await setup(t, [test_, lint]);
+  const live = fake.host.gate.status().liveCount;
+  let forked = "";
+  fake.state.onFork = name => { forked = name; };
+  fake.state.execStdout = ({ argv }) => argv.includes("rev-parse") ? head + "\n" : "";
+  fake.state.streamExit = ({ argv }) => {
+    if (argv[0] === "make") fake.sprites.delete(forked);
+    return 0;
+  };
+  const { teams, stored } = open({ sprites });
+  await finish(teams, stored);
+
+  const { run } = stored;
+  assert.deepEqual([run.status, run.blockCode, run.reason], ["blocked", "check-sprite-failed", checkSpriteFailedReason]);
+  assert.deepEqual(run.checks.map(check => [check.command, check.status, check.exitCode]), [[test_, "interrupted", 0]]);
+  assert.match(run.checks[0]!.output, /was lost while its working copy was inspected after the command exited with status 0\.$/);
+  const receipt = run.checkReceipts!.find(item => item.id === run.checks[0]!.receiptId)!;
+  assert.deepEqual(receipt.commands.map(item => [item.command, item.status, item.exitCode]), [[test_, "interrupted", 0]]);
+  assert.deepEqual([receipt.outcome, receipt.deleted], ["lost", true]);
+  assert.deepEqual(checkRecords().map(record => record.state), ["deleted"]);
+  assert.equal(fake.host.gate.status().liveCount, live);
+  assert.deepEqual(f.readRecord<Stored>("team", run.id).run.checkReceipts, run.checkReceipts);
+});
+
+test("a check that changes the Sprite's working copy blocks the run with the changed-files reason and leaves a failed receipt", { timeout: 120000 }, async t => {
+  const { fake, f, sprites, head, open, checkRecords } = await setup(t, [test_, lint]);
+  fake.state.execStdout = ({ argv }) => argv.includes("rev-parse") ? head + "\n" : argv.includes("status") ? "?? output.log\n" : "";
+  const { teams, stored } = open({ sprites });
+  internal(teams).check(stored);
+  await waitFor(() => stored.run.status === "blocked", "the check operation blocks the run");
+  await teams.idle();
+
+  const { run } = stored;
+  const reason = "Verification changed files in the check Sprite's working copy.";
+  assert.deepEqual([run.blockCode, run.reason], ["verification-changed-files", reason]);
+  assert.deepEqual(run.checks.map(check => [check.command, check.status, check.exitCode]), [[test_, "passed", 0]]);
+  assert.equal(run.checkReceipts?.length, 1);
+  const [receipt] = run.checkReceipts!;
+  assert.equal(receipt!.id, run.checks[0]!.receiptId);
+  assert.deepEqual(receipt!.commands.map(item => [item.command, item.status, item.exitCode]), [[test_, "passed", 0]]);
+  assert.deepEqual([receipt!.outcome, receipt!.reason, receipt!.deleted], ["failed", reason, true]);
+  assert.deepEqual(checkRecords().map(record => record.state), ["deleted"]);
+  assert.deepEqual(f.readRecord<Stored>("team", run.id).run.checkReceipts, run.checkReceipts);
+});
+
 test("a check that outlives teams.checkMinutes stops the Sprite and blocks the run with the timeout reason", { timeout: 120000 }, async t => {
   const { fake, f, sprites, open, finish, checkRecords } = await setup(t, [test_]);
   const live = fake.host.gate.status().liveCount;
-  f.config.teams = { ...f.config.teams, checkMinutes: 0.01 };
+  f.config.teams = { ...f.config.teams!, checkMinutes: 0.01 };
   fake.state.streamExit = ({ argv }) => argv[0] === "make" ? "hang" : 0;
   const { teams, stored } = open({ sprites });
   await finish(teams, stored);
@@ -186,6 +233,23 @@ test("a check that names a host path is reported as not started, never runs on t
   assert.equal(checkRecords().length, 0);
   assert.equal(fake.calls.filter(call => call.method === "POST").length, posts);
   assert.ok(run.events.every(event => !event.text.includes("disposable verification workspace")));
+});
+
+test("a refused check command keeps its credential out of the saved check history and the reviewer prompt", { timeout: 120000 }, async t => {
+  const marker = "fm2_" + "q".repeat(32);
+  const { f, sprites, open, finish } = await setup(t, [{ command: "make", args: ["/etc/hosts", "--token=" + marker] }]);
+  const { teams, stored } = open({ sprites });
+  await finish(teams, stored);
+  assert.equal(stored.run.reason, checkSpriteFailedReason);
+  assert.deepEqual(stored.run.checks.map(check => check.command), [{ command: "make", args: ["/etc/hosts", "[redacted]"] }]);
+  await teams.close();
+
+  assert.ok(!JSON.stringify(f.readRecord("team", f.run.id)).includes(marker));
+  const run = internal(f.openTeam({ sprites })).record(f.run.id).run;
+  const prompt = teamPrompt(run, "reviewer", undefined, undefined, "demo");
+  assert.ok(prompt.includes("make /etc/hosts [redacted]"));
+  assert.ok(!prompt.includes(marker));
+  assert.ok(!JSON.stringify(teamContext(run, undefined, undefined, "reviewer")).includes(marker));
 });
 
 for (const [name, variant] of [["a host without Sprites", "none"], ["a Sprites config that does not list the project", "other"]] as const) {

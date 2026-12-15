@@ -9,7 +9,6 @@ import { SpriteCheckUnavailable, SpriteChecks, spriteChecksEnabled, type SpriteC
 import { SPRITE_HOME, SPRITE_PATH, SPRITE_SCRIPT_SHELL, SPRITE_WORK } from "../packages/host/src/sprites/launch-spec.js";
 import { SpriteSweep } from "../packages/host/src/sprites/sweep.js";
 import type { TeamCommand } from "../packages/host/src/team-types.js";
-import { TeamError } from "../packages/host/src/team-workspace.js";
 import { fixture, image } from "./sprite-launch-fake.js";
 
 const check: TeamCommand = { command: "make", args: ["test"] };
@@ -33,24 +32,33 @@ async function project(t: TestContext, options = { holdPollMs: 10, holdTimeoutMs
   git(cwd, "commit", "-qam", "second");
   const b = git(cwd, "rev-parse", "HEAD");
   await fake.host.gate.refresh();
+  const guest = { head: "", status: "" };
+  const inspect = ({ argv }: { argv: string[] }) => argv.includes("rev-parse") ? guest.head + "\n" : argv.includes("status") ? guest.status : "";
+  fake.state.execStdout = inspect;
   const checks = new SpriteChecks({ ...fake.host, config: fake.config, golden: fake.golden }, options);
-  const open = (commit: string, extra: Partial<SpriteCheckOpen> = {}) => checks.open({
-    checkId: "check-" + commit.slice(0, 6) + "-" + Math.random().toString(16).slice(2, 8), runId: "run", projectId: image.projectId, cwd, commit,
-    commands: [check], assertPath: () => {}, signal: new AbortController().signal, ...extra,
-  });
+  const open = (commit: string, extra: Partial<SpriteCheckOpen> = {}) => {
+    guest.head = commit;
+    return checks.open({
+      checkId: "check-" + commit.slice(0, 6) + "-" + Math.random().toString(16).slice(2, 8), runId: "run", projectId: image.projectId, cwd, commit,
+      commands: [check], assertPath: () => {}, signal: new AbortController().signal, ...extra,
+    });
+  };
   const warm = async () => {
     const session = await open(a);
     await session.close();
   };
   const checkRecords = () => fake.host.ledger.records().filter(record => record.owner.kind === "check");
-  return { ...fake, cwd, a, b, checks, open, warm, checkRecords };
+  return { ...fake, cwd, a, b, checks, open, warm, checkRecords, guest, inspect };
 }
 
 test("checks run in a Sprite forked from the reused golden at the integrated commit and leave a receipt", async t => {
   const { a, b, open, host, calls, commands, streams, state, sprites, config } = await project(t);
   const first = await open(a);
   assert.equal(first.receipt.sourceCommit, a);
-  assert.equal((await first.close()).deleted, true);
+  const unused = await first.close();
+  assert.equal(unused.deleted, true);
+  assert.equal(unused.outcome, "stopped");
+  assert.equal(unused.reason, `The checks stopped in Sprite ${first.name} before every configured command ran.`);
 
   state.streamOutput = ({ argv }) => argv[0] === "make" ? { stdout: "out\n", stderr: "err\n" } : {};
   const session = await open(b);
@@ -63,7 +71,7 @@ test("checks run in a Sprite forked from the reused golden at the integrated com
   assert.ok(bundles.at(-1)!.bytes.toString("ascii", 0, 160).startsWith(`# v2 git bundle\n-${a} golden\n${b} HEAD\n\nPACK`));
 
   const chunks: string[] = [];
-  const result = await session.run({ command: check }, 5000, (chunk, stream) => chunks.push(stream + ":" + chunk));
+  const result = await session.run({ command: check, context: "verification" }, 5000, (chunk, stream) => chunks.push(stream + ":" + chunk));
   assert.deepEqual(chunks, ["stdout:out\n", "stderr:err\n"]);
   assert.deepEqual(result, { status: "passed", exitCode: 0, output: "out\nerr\n" });
   const [run] = commands.filter(command => command.argv[0] === "make");
@@ -97,10 +105,10 @@ test("checks run in a Sprite forked from the reused golden at the integrated com
 });
 
 test("the npm shell the guest installs reaches the check command environment", async t => {
-  const { a, open, state, commands } = await project(t);
-  state.execStdout = ({ argv }) => argv.includes("npm-shell") ? "installed" : "";
+  const { a, open, state, commands, inspect } = await project(t);
+  state.execStdout = command => command.argv.includes("npm-shell") ? "installed" : inspect(command);
   const session = await open(a);
-  await session.run({ command: check, phase: "setup" }, 5000);
+  await session.run({ command: check, phase: "setup", context: "setup" }, 5000);
   assert.deepEqual(commands.find(command => command.argv[0] === "make")!.env,
     { PATH: SPRITE_PATH, HOME: SPRITE_HOME, npm_config_script_shell: SPRITE_SCRIPT_SHELL });
   const receipt = await session.close();
@@ -111,7 +119,7 @@ test("a failing command reports its exit code and fails the receipt", async t =>
   const { a, open, state } = await project(t);
   state.streamExit = ({ argv }) => argv[0] === "make" ? 3 : 0;
   const session = await open(a);
-  const result = await session.run({ command: check }, 5000);
+  const result = await session.run({ command: check, context: "verification" }, 5000);
   assert.deepEqual([result.status, result.exitCode], ["failed", 3]);
   const receipt = await session.close();
   assert.equal(receipt.outcome, "failed");
@@ -126,12 +134,12 @@ test("a command that outlives its timeout is interrupted even when kill leaves t
     state.streamExit = ({ argv }) => argv[0] === "make" ? mode : 0;
     const session = await open(a);
     const started = performance.now();
-    const result = await session.run({ command: check }, 200);
+    const result = await session.run({ command: check, context: "verification" }, 200);
     assert.ok(performance.now() - started < 5000);
     assert.deepEqual([result.status, result.exitCode, result.outcome], ["interrupted", null, outcome]);
     assert.ok(result.reason!.includes(session.name));
     assert.ok(result.output.endsWith("\n" + result.reason));
-    const again = await session.run({ command: { command: "other", args: [] } }, 200);
+    const again = await session.run({ command: { command: "other", args: [] }, context: "verification" }, 200);
     assert.deepEqual(again, result);
     const receipt = await session.close();
     assert.equal(receipt.outcome, outcome);
@@ -150,7 +158,7 @@ test("aborting the signal during a command stops it", async t => {
   const controller = new AbortController();
   const session = await open(a, { signal: controller.signal });
   setTimeout(() => controller.abort(), 50);
-  const result = await session.run({ command: check }, 60_000);
+  const result = await session.run({ command: check, context: "verification" }, 60_000);
   assert.equal(result.outcome, "stopped");
   assert.equal((await session.close()).outcome, "stopped");
 });
@@ -217,6 +225,7 @@ test("a failed preparation retires the reservation and reports why", async t => 
 test("a Sprite that cannot be deleted stays retiring and the sweep deletes it later", async t => {
   const { a, open, state, host, sprites, config, api } = await project(t);
   const session = await open(a);
+  assert.equal((await session.run({ command: check, context: "verification" }, 5000)).status, "passed");
   state.denyDelete = true;
   const receipt = await session.close();
   assert.equal(receipt.deleted, false);
@@ -245,21 +254,50 @@ test("recover retires a check record the host left behind and keeps one that is 
   assert.equal(host.ledger.get(member.record.name)?.state, "creating");
 });
 
-test("assertUnchanged accepts the pinned commit with a clean tree and names the context when it changed", async t => {
-  const { b, open, state } = await project(t);
-  const session = await open(b);
-  const guest = { head: b, status: "" };
-  state.execStdout = ({ argv }) => argv.includes("rev-parse") ? guest.head + "\n" : argv.includes("status") ? guest.status : "";
-  const signal = new AbortController().signal;
-  await session.assertUnchanged("setup", signal);
-  guest.status = " M file\n";
-  await assert.rejects(session.assertUnchanged("setup", signal), (error: unknown) =>
-    error instanceof TeamError && error.status === 409 && error.code === "setup-changed-files");
-  guest.status = "";
-  guest.head = "c".repeat(40);
-  await assert.rejects(session.assertUnchanged("verification", signal), (error: unknown) =>
-    error instanceof TeamError && error.code === "verification-changed-files");
-  await session.close();
+test("a command that exits is inspected before it returns: a changed working copy fails the receipt and keeps the exit status", async t => {
+  const { b, open, guest, commands } = await project(t);
+  const runs = () => commands.filter(command => command.argv[0] === "make").length;
+  const clean = await open(b);
+  assert.deepEqual(await clean.run({ command: check, phase: "setup", context: "setup" }, 5000), { status: "passed", exitCode: 0, output: "" });
+  await clean.close();
+
+  for (const [context, change, code, reason] of [
+    ["setup", () => { guest.status = " M file\n"; }, "setup-changed-files", "Setup changed files in the check Sprite's working copy."],
+    ["verification", () => { guest.head = "c".repeat(40); }, "verification-changed-files", "The check Sprite's HEAD changed during verification."],
+  ] as const) {
+    guest.status = "";
+    const session = await open(b);
+    change();
+    const result = await session.run({ command: check, context }, 5000);
+    assert.deepEqual(result, { status: "passed", exitCode: 0, output: "", changed: { code, reason } });
+    const started = runs();
+    const again = await session.run({ command: check, context }, 5000);
+    assert.deepEqual([again.status, again.reason, runs()], ["interrupted", reason, started]);
+    const receipt = await session.close();
+    assert.deepEqual(receipt.commands.map(item => [item.status, item.exitCode]), [["passed", 0]]);
+    assert.deepEqual([receipt.outcome, receipt.reason], ["failed", reason]);
+  }
+});
+
+test("a Sprite lost while its working copy is inspected is a lost check that keeps the observed exit status", async t => {
+  const { a, warm, open, state, host, sprites } = await project(t);
+  await warm();
+  const live = host.gate.status().liveCount;
+  let forked = "";
+  state.onFork = name => { forked = name; };
+  state.streamExit = ({ argv }) => {
+    if (argv[0] === "make") sprites.delete(forked);
+    return 0;
+  };
+  const session = await open(a);
+  const result = await session.run({ command: check, context: "verification" }, 5000);
+  const reason = `The check Sprite ${session.name} was lost while its working copy was inspected after the command exited with status 0.`;
+  assert.deepEqual(result, { status: "interrupted", exitCode: 0, output: "\n" + reason, outcome: "lost", reason });
+  const receipt = await session.close();
+  assert.deepEqual(receipt.commands.map(item => [item.status, item.exitCode]), [["interrupted", 0]]);
+  assert.deepEqual([receipt.outcome, receipt.reason, receipt.deleted], ["lost", reason, true]);
+  assert.equal(host.ledger.get(session.name)?.state, "deleted");
+  assert.equal(host.gate.status().liveCount, live);
 });
 
 test("Sprite checks apply only to a golden project that is enabled for members and is not a replay", () => {

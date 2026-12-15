@@ -3,8 +3,8 @@ import { dirname, relative } from "node:path";
 import { escalationPool, READ_CORRECTIONS, type TeamCommand, type TeamMember, type TeamModelProfile, type TeamReport, type TeamRun, type TeamScout, type TeamTask } from "./team-types.js";
 import { setStoredMemberPrompt, teamDeliveryBranch, teamPromptSpec, type BuiltPrompt } from "./team-prompts.js";
 import { reviewEvidenceProblems } from "./team-acceptance.js";
-import { CheckOutputScanner, checkFeedback } from "./team-check-output.js";
-import { metricObserver } from "./check-observations.js";
+import { checkFeedback } from "./team-check-output.js";
+import { runCheckCommands, type CheckBatch } from "./team-check-batch.js";
 import { spriteChecksEnabled } from "./sprites/check-run.js";
 import { runSpriteChecks, spriteImageSetup } from "./team-sprite-checks.js";
 import type { RouterStart, RoutingRecorder } from "./routing-recorder.js";
@@ -12,7 +12,7 @@ import { assertTaskProfiles } from "./routing-rules.js";
 import { pathField, planDigest, profileIdentity, type ReplacementCause } from "./run-events.js";
 import { taskFeatures } from "./task-features.js";
 import { recordedTaskLimitations } from "./team-task-limitations.js";
-import { CommandStopUnconfirmed, TeamError, assertMemberReadOnly, assertMemberScope, captureDeliveryBaseline, captureMemberResult, integrateMemberResult, prepareRecoveryWorkspaceFromSource, prepareVerificationWorkspace, teamCommand, teamGitArgs, teamHead, teamOperationCommand, validateTeamPlan, type CommandResult } from "./team-workspace.js";
+import { TeamError, assertMemberReadOnly, assertMemberScope, captureDeliveryBaseline, captureMemberResult, integrateMemberResult, prepareRecoveryWorkspaceFromSource, prepareVerificationWorkspace, teamCommand, teamGitArgs, teamHead, teamOperationCommand, validateTeamPlan, type CommandResult } from "./team-workspace.js";
 import { automaticRecoveryLimit, digest, recoveriesUsed, timestamp, type TeamKernel } from "./team-kernel.js";
 import { ENRICH_LIMIT, isBenignEnrichError, type TeamDiagnostics } from "./team-diagnostics.js";
 import { deliveryBranchMatches, deliveryInspectionHash, type DeliveryReconciliationReport } from "./team-recovery.js";
@@ -744,16 +744,15 @@ export class TeamConsumer {
     run.status = "verifying";
     const sprites = this.host.options?.sprites;
     const onSprite = sprites && spriteChecksEnabled(sprites.config, run) ? sprites : undefined;
-    const spriteFailure = { sprite: false };
-    this.host.operation(stored, "check", async signal => {
+    this.host.operation(stored, "check", async (signal): Promise<CheckBatch> => {
       if (onSprite) {
         const configured = run.handoff?.project ?? this.host.config.projects.find(project => project.id === run.projectId)?.team;
-        return runSpriteChecks({ host: this.host, stored, sprites: onSprite, commands, imageSetup: spriteImageSetup(onSprite, run, configured), signal, failure: spriteFailure });
+        return runSpriteChecks({ host: this.host, stored, sprites: onSprite, commands, imageSetup: spriteImageSetup(onSprite, run, configured), signal });
       }
-      const results: typeof run.checks = [];
+      const prefix = this.host.config.teams?.commandPrefix;
       this.host.assertRunPath(stored, run.workspace);
-      await assertMemberReadOnly(run.workspace, head, this.host.config.teams?.commandPrefix, signal, "integration");
-      const verification = await prepareVerificationWorkspace(run.workspace, randomUUID(), head, this.host.config.teams?.commandPrefix, signal);
+      await assertMemberReadOnly(run.workspace, head, prefix, signal, "integration");
+      const verification = await prepareVerificationWorkspace(run.workspace, randomUUID(), head, prefix, signal);
       this.host.assertRunPath(stored, verification.workspace);
       if (verification.baseCommit !== head) throw new TeamError(409, "verification-head-mismatch", "The verification workspace did not start from the recorded integration commit.");
       await this.host.enqueue(stored.run.id, () => {
@@ -763,29 +762,21 @@ export class TeamConsumer {
         this.host.event(stored, `Configured checks are running in a disposable verification workspace: ${verificationPath}.`);
         this.host.save(stored);
       });
-      for (const { context, ...entry } of commands) {
-        const baseCheck = { ...entry, startedAt: timestamp(), revision, round: run.round, headCommit: head }, runningCheck: TeamRun["checks"][number] = { ...baseCheck, status: "running", output: "" };
-        await this.host.enqueue(stored.run.id, () => { if (!this.host.closed) { run.checks.push(runningCheck); this.host.save(stored); } });
-        const scanner = new CheckOutputScanner(), metrics = metricObserver();
-        let result: CommandResult;
-        try {
-          result = await teamOperationCommand(entry.command, verification.workspace, signal, (this.host.config.teams?.checkMinutes ?? 60) * 60000, this.host.config.teams?.commandPrefix, undefined, (chunk, stream) => { metrics.push(chunk, stream); scanner.push(chunk, stream); });
-        } catch (error) {
-          if (error instanceof CommandStopUnconfirmed) await this.host.replaceCheck(stored, runningCheck, { ...baseCheck, status: "interrupted", finishedAt: timestamp(), ...(error.exitCode === undefined ? {} : { exitCode: error.exitCode }), output: error.output, scan: scanner.finish() });
-          throw error;
-        }
-        const finishedCheck: TeamRun["checks"][number] = result.interrupted ? { ...baseCheck, status: "interrupted", finishedAt: timestamp(), exitCode: result.exitCode, output: result.output, scan: scanner.finish() }
-          : result.exitCode === 0 ? { ...baseCheck, status: "passed", finishedAt: timestamp(), exitCode: 0, output: result.output }
-          : { ...baseCheck, status: "failed", finishedAt: timestamp(), exitCode: result.exitCode, output: result.output, scan: scanner.finish() };
-        results.push(finishedCheck);
-        await this.host.replaceCheck(stored, runningCheck, finishedCheck, () => metrics.record(stored, finishedCheck));
-        await this.host.noteLeftover(stored, result);
-        if (!signal.aborted) await assertMemberReadOnly(verification.workspace, head, this.host.config.teams?.commandPrefix, signal, context);
-        if (finishedCheck.status !== "passed") break;
-      }
-      if (!this.host.closed && !signal.aborted) await assertMemberReadOnly(run.workspace, head, this.host.config.teams?.commandPrefix, signal, "integration");
-      return results;
-    }, results => {
+      const results = await runCheckCommands(this.host, stored, commands, {
+        run: async (entry, timeoutMs, onOutput) => {
+          const result = await teamOperationCommand(entry.command, verification.workspace, signal, timeoutMs, prefix, undefined, onOutput);
+          return {
+            status: result.interrupted ? "interrupted" : result.exitCode === 0 ? "passed" : "failed", exitCode: result.exitCode, output: result.output,
+            settle: async () => {
+              await this.host.noteLeftover(stored, result);
+              if (!signal.aborted) await assertMemberReadOnly(verification.workspace, head, prefix, signal, entry.context);
+            },
+          };
+        },
+      });
+      if (!this.host.closed && !signal.aborted) await assertMemberReadOnly(run.workspace, head, prefix, signal, "integration");
+      return { results };
+    }, ({ results, spriteFailed }) => {
       if (results.length) {
         const first = results[0]!;
         this.host.emitWith(stored, "check.finished", [revision, first.round ?? 0, first.startedAt ?? ""], { revision }, () => ({
@@ -797,7 +788,7 @@ export class TeamConsumer {
       if (revision !== run.revision || stored.halt || run.status === "paused" || run.status === "cancelled") return;
       if (results.length === commands.length && results.every(result => result.status === "passed")) {
         stored.checkHead = head; this.host.event(stored, "All configured verification commands passed against the integrated commit."); run.status = "reviewing";
-      } else if (spriteFailure.sprite) {
+      } else if (spriteFailed) {
         this.host.block(stored, new TeamError(409, "check-sprite-failed", checkSpriteFailedReason));
       } else if (results.some(result => result.status === "interrupted")) {
         this.host.block(stored, new TeamError(409, "check-timeout", checkTimeoutReason));

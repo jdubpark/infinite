@@ -1,0 +1,60 @@
+import { metricObserver } from "./check-observations.js";
+import { CheckOutputScanner } from "./team-check-output.js";
+import type { ConsumerHost } from "./team-consumer.js";
+import { timestamp } from "./team-kernel.js";
+import type { TeamCommand, TeamRun } from "./team-types.js";
+import { CommandStopUnconfirmed } from "./team-workspace.js";
+import type { Stored } from "./teams.js";
+
+type TeamCheckEntry = TeamRun["checks"][number];
+type OutputSink = (chunk: Buffer, stream: "stdout" | "stderr") => void;
+
+export type VerificationCommand = { command: TeamCommand; phase?: "setup"; context: "setup" | "verification" };
+export type CheckBatch = { results: TeamCheckEntry[]; spriteFailed?: true };
+export type CheckStep = {
+  status: "passed" | "failed" | "interrupted";
+  exitCode: number | null;
+  output: string;
+  settle?(): Promise<void> | void;
+};
+export interface CheckRunner {
+  readonly receiptId?: string;
+  record?(): void;
+  run(entry: VerificationCommand, timeoutMs: number, onOutput: OutputSink): Promise<CheckStep>;
+}
+
+export async function runCheckCommands(
+  host: Pick<ConsumerHost, "config" | "closed" | "enqueue" | "save" | "replaceCheck">,
+  stored: Stored, commands: VerificationCommand[], runner: CheckRunner,
+): Promise<TeamCheckEntry[]> {
+  const run = stored.run, revision = run.revision, round = run.round, head = run.headCommit!;
+  const record = () => runner.record?.();
+  const results: TeamCheckEntry[] = [];
+  for (const entry of commands) {
+    const { context: _context, ...check } = entry;
+    const baseCheck = { ...check, startedAt: timestamp(), revision, round, headCommit: head, ...runner.receiptId && { receiptId: runner.receiptId } };
+    const runningCheck: TeamCheckEntry = { ...baseCheck, status: "running", output: "" };
+    await host.enqueue(run.id, () => {
+      if (host.closed) return;
+      record();
+      run.checks.push(runningCheck);
+      host.save(stored);
+    });
+    const scanner = new CheckOutputScanner(), metrics = metricObserver();
+    let step: CheckStep;
+    try {
+      step = await runner.run(entry, (host.config.teams?.checkMinutes ?? 60) * 60000, (chunk, stream) => { metrics.push(chunk, stream); scanner.push(chunk, stream); });
+    } catch (error) {
+      if (error instanceof CommandStopUnconfirmed) await host.replaceCheck(stored, runningCheck, { ...baseCheck, status: "interrupted", finishedAt: timestamp(), ...(error.exitCode === undefined ? {} : { exitCode: error.exitCode }), output: error.output, scan: scanner.finish() }, record);
+      throw error;
+    }
+    const finishedAt = timestamp();
+    const finishedCheck: TeamCheckEntry = step.status === "passed" ? { ...baseCheck, status: "passed", finishedAt, exitCode: 0, output: step.output }
+      : { ...baseCheck, status: step.status, finishedAt, exitCode: step.exitCode, output: step.output, scan: scanner.finish() };
+    results.push(finishedCheck);
+    await host.replaceCheck(stored, runningCheck, finishedCheck, () => { metrics.record(stored, finishedCheck); record(); });
+    await step.settle?.();
+    if (finishedCheck.status !== "passed") break;
+  }
+  return results;
+}

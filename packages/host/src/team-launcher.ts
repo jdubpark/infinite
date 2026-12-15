@@ -16,7 +16,7 @@ import type { WorkerError } from "./ipc.js";
 import { PROVIDER_NAMES, recoveryTurnEnd, type AttentionState, type SignalData } from "@infinite/attention";
 import { activeStageForRole, clearStopRefusedReason, STOP_REFUSED_REASON, type LivePromptRef, type StallRecoveryDecision, type StopRefusalBackoff } from "./stall-recovery.js";
 import { SESSION_SLOT_REASON } from "./team-wait-reasons.js";
-import { autoPinned, decisionAnswerLabel, hostProfilesFor, recordedTeamReportEnvelopeSchema, resolveLimitFallback, selectLineupRoleProfile, switchFallback, type TeamCommand, type TeamMember, type TeamModelProfile, type TeamPermissionRecoveryView, type TeamRun, type TeamScout, type TeamTask } from "./team-types.js";
+import { autoPinned, decisionAnswerLabel, memberLimit, hostProfilesFor, recordedTeamReportEnvelopeSchema, resolveLimitFallback, selectLineupRoleProfile, switchFallback, type TeamCommand, type TeamMember, type TeamModelProfile, type TeamPermissionRecoveryView, type TeamRun, type TeamScout, type TeamTask } from "./team-types.js";
 import { memberConfiguration, type MemberConfiguration } from "./config-identity.js";
 import { appendBuiltPrompt, appendStoredMemberPrompt, attachMemberScratchPrompt, builtPromptForMember, commitMemberPromptStore, deliveryPromptStale, getMemberPromptSections, pullRequestBranch, refreshBuiltPrompt, refreshMemberPromptForLaunch, setMemberPromptSections, setStoredMemberPrompt, takeMemberPromptStore, TEAM_PROMPT_LIMIT_BYTES, teamContext, teamDeliveryBranch, teamPromptSpec, type BuiltPrompt, type TeamPromptSection } from "./team-prompts.js";
 import { memberCodeModeExpected } from "./launch.js";
@@ -439,28 +439,9 @@ export class TeamLauncher {
       catch (error) { if (!onFailed || signal.aborted || (error instanceof TeamError && error.code === "team-root-unsafe")) throw error; failure = error instanceof TeamError ? error.code : "workspace-operation-failed"; return undefined; }
       this.host.assertRunPath(stored, cwd);
       if (continuationHead) await assertMemberReadOnly(run.workspace, continuationHead.headCommit, this.host.config.teams?.commandPrefix, signal, "integration");
-      const setup = role === "permission-coordinator" || role === "intent-checker" || role === "evaluator" || role === "judge" ? undefined : run.establishChecks
-        ? role === "reviewer" ? run.verification?.setup : undefined
-        : this.host.config.projects.find(project => project.id === run.projectId)!.team!.setup;
-      if (setup) {
-        if (readSource && stored.pending) { delete stored.pending.source; delete stored.pending.readClone; this.host.save(stored); }
-        const setupCommand = this.host.replays.setupFor(run, this.host.config.teams?.commandPrefix); const result = await teamOperationCommand(setup, cwd, signal, 600000, setupCommand.prefix, setupCommand.input);
-        await this.host.noteLeftover(stored, result);
-        if (result.exitCode !== 0 || result.interrupted) throw new TeamError(409, "team-setup-failed", "A member's configured setup command failed. Its isolated workspace was preserved.");
-        await assertMemberReadOnly(cwd, member.baseCommit, this.host.prefixFor(run), signal, "setup");
-      }
-      if (role !== "permission-coordinator" && this.host.options?.graphs && !run.replay) {
-        let graph: RepositoryGraphResult;
-        try {
-          graph = await this.host.options.graphs.refresh(run.projectId, cwd, member.baseCommit, `run-${run.id}`, signal);
-        } catch (error) {
-          graph = { status: "failed", requestedHead: member.baseCommit, reason: error instanceof Error ? error.message.slice(0, 300) : "Graph refresh unavailable." };
-        }
-        const ready = ["ready", "unchanged"].includes(graph.status) && graph.head === member.baseCommit && graph.graphPath;
-        appendStoredMemberPrompt(promptDraft, member, ready
-          ? `Repository graph checkpoint: available at ${graph.graphPath} for exact checkout head ${member.baseCommit}. This code-only Graphify artifact is advisory; verify relevant claims against source files. Do not treat it as approval or permission.`
-          : `Repository graph checkpoint: unavailable for exact checkout head ${member.baseCommit}${graph.reason ? ` (${graph.reason})` : graph.head ? `; last successful artifact is for a different head and must be treated as stale` : ""}. Search the checkout source directly. Graph refresh status is advisory and does not affect permissions or approval.`);
-      }
+      await this.finishMemberWorkspace(stored, member, role, cwd, signal, promptDraft, readSource ? () => {
+        if (stored.pending) { delete stored.pending.source; delete stored.pending.readClone; this.host.save(stored); }
+      } : undefined);
       return cwd;
     }, cwd => {
       if (cwd === undefined) { this.host.event(stored, `${member.title}'s working copy could not be prepared (${failure}). The run goes on without it.`); onFailed?.(); return; }
@@ -472,6 +453,78 @@ export class TeamLauncher {
       if (role === "implementer" && task) this.host.searchRuntime.admitTaskSearch(stored, member, task as TeamTask);
       this.host.event(stored, `${member.title} queued in an isolated working copy.`);
     }, readSource);
+  }
+  private async finishMemberWorkspace(stored: Stored, member: TeamMember, role: TeamMember["role"], cwd: string, signal: AbortSignal, promptDraft: ReturnType<typeof takeMemberPromptStore>, beforeSetup?: () => void): Promise<void> {
+    const run = stored.run;
+    const setup = role === "permission-coordinator" || role === "intent-checker" || role === "evaluator" || role === "judge" ? undefined : run.establishChecks
+      ? role === "reviewer" ? run.verification?.setup : undefined
+      : this.host.config.projects.find(project => project.id === run.projectId)!.team!.setup;
+    if (setup) {
+      beforeSetup?.();
+      const setupCommand = this.host.replays.setupFor(run, this.host.config.teams?.commandPrefix); const result = await teamOperationCommand(setup, cwd, signal, 600000, setupCommand.prefix, setupCommand.input);
+      await this.host.noteLeftover(stored, result);
+      if (result.exitCode !== 0 || result.interrupted) throw new TeamError(409, "team-setup-failed", "A member's configured setup command failed. Its isolated workspace was preserved.");
+      await assertMemberReadOnly(cwd, member.baseCommit, this.host.prefixFor(run), signal, "setup");
+    }
+    if (role !== "permission-coordinator" && this.host.options?.graphs && !run.replay) {
+      let graph: RepositoryGraphResult;
+      try {
+        graph = await this.host.options.graphs.refresh(run.projectId, cwd, member.baseCommit, `run-${run.id}`, signal);
+      } catch (error) {
+        graph = { status: "failed", requestedHead: member.baseCommit, reason: error instanceof Error ? error.message.slice(0, 300) : "Graph refresh unavailable." };
+      }
+      const ready = ["ready", "unchanged"].includes(graph.status) && graph.head === member.baseCommit && graph.graphPath;
+      appendStoredMemberPrompt(promptDraft, member, ready
+        ? `Repository graph checkpoint: available at ${graph.graphPath} for exact checkout head ${member.baseCommit}. This code-only Graphify artifact is advisory; verify relevant claims against source files. Do not treat it as approval or permission.`
+        : `Repository graph checkpoint: unavailable for exact checkout head ${member.baseCommit}${graph.reason ? ` (${graph.reason})` : graph.head ? `; last successful artifact is for a different head and must be treated as stale` : ""}. Search the checkout source directly. Graph refresh status is advisory and does not affect permissions or approval.`);
+    }
+  }
+  private spriteTask(stored: Stored, task: TeamTask): boolean {
+    const { run } = stored, sprites = this.host.options?.sprites;
+    if (!sprites || run.replay) return false;
+    let provider = run.provider;
+    try { provider = this.memberProfile(run, "implementer", task)?.provider ?? run.provider; } catch { return false; }
+    return spritePlacement(sprites.config, sprites.agy?.ready() === true, run, { role: "implementer", provider });
+  }
+  prepareImplementers(stored: Stored, ready: TeamTask[], slots: number): void {
+    const run = stored.run;
+    const batch = ready.filter(task => this.spriteTask(stored, task)).slice(0, Math.max(0, Math.min(slots, memberLimit(run) - run.members.length)));
+    if (batch.length < 2) { this.prepareMember(stored, "implementer", ready[0]); return; }
+    assertTeamExecutionIdentity(this.host.config, run);
+    if (this.host.publicationGate(stored, "implementer")) return;
+    const drafts = batch.map(task => {
+      const start = run.routing && this.host.router ? { ...this.routerInput(run), run, task } : undefined;
+      const member = this.newMember(run, "implementer", "", run.headCommit!, task.id, undefined, start && autoPinned(run) ? this.host.router!.applyStart(start) : undefined, stored.intentCheck?.planMemberId, task);
+      const promptDraft = takeMemberPromptStore(stored, member);
+      assertTeamExecutionIdentity(this.host.config, run, member.provider);
+      if (start) this.host.router!.recordStart(start);
+      return { task, member, promptDraft };
+    });
+    run.status = activeStageForRole("implementer");
+    this.host.operation(stored, "member", async signal => {
+      this.host.assertRunPath(stored, run.workspace);
+      const children = new AbortController(), relay = () => children.abort(), failures: unknown[] = [];
+      if (signal.aborted) relay(); else signal.addEventListener("abort", relay, { once: true });
+      try {
+        const results = await Promise.allSettled(drafts.map(async ({ member, promptDraft }) => {
+          try {
+            const cwd = await prepareMemberWorkspace(run.workspace, member.memberId, member.baseCommit, this.host.config.teams?.commandPrefix, children.signal, { readOnly: false });
+            this.host.assertRunPath(stored, cwd);
+            await this.finishMemberWorkspace(stored, member, "implementer", cwd, children.signal, promptDraft);
+            return cwd;
+          } catch (error) { failures.push(error); children.abort(); throw error; }
+        }));
+        if (failures.length) throw failures[0];
+        return results.map(result => (result as PromiseFulfilledResult<string>).value);
+      } finally { signal.removeEventListener("abort", relay); }
+    }, cwds => {
+      drafts.forEach(({ task, member, promptDraft }, index) => {
+        member.cwd = cwds[index]; run.members.push(member); commitMemberPromptStore(stored, promptDraft, member);
+        task.status = "running"; task.memberId = member.memberId;
+        this.host.searchRuntime.admitTaskSearch(stored, member, task);
+        this.host.event(stored, `${member.title} queued in an isolated working copy.`);
+      });
+    });
   }
   routerInput(run: TeamRun, now = this.host.currentDate()) {
     return { publishHeads: this.host.publishHeadsEnabled(), entryTools: entryToolsFor(run, "implementer"), objectiveDigest: objectivePromptOf(run), codeMode: memberCodeModeExpected(this.host.config),

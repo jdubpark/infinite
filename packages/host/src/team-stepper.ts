@@ -70,6 +70,7 @@ export type StepperHost = Pick<TeamKernel, "records" | "manager" | "config" | "c
   newMember(run: TeamRun, role: TeamMember["role"], cwd: string, baseCommit: string, taskId?: string, promptInput?: string | BuiltPrompt, pinnedProfile?: TeamModelProfile): TeamMember;
   linkReplacement(stored: Stored, next: TeamMember, previous: TeamMember, cause: ReplacementCause): void;
   prepareMember(stored: Stored, role: TeamMember["role"], task?: TeamTask | TeamScout, feedback?: string, onPrepared?: (member: TeamMember) => void): void;
+  prepareImplementers(stored: Stored, ready: TeamTask[], slots: number): void;
   holdForHostLoad(stored: Stored, reason: string): void;
   check(stored: Stored): void;
   assertDelivery(stored: Stored): void;
@@ -451,8 +452,8 @@ export class TeamStepper {
       const pendingTasks = run.tasks.filter(task => task.status === "pending");
       const activeCount = run.members.filter(member => member.revision === run.revision && activeMember(member) && member.role !== "permission-coordinator").length;
       const workerCount = run.members.filter(member => holdsWorkerSlot(member, run.revision)).length;
-      const nextTask = pendingTasks.find(task => task.dependsOn.every(id => run.tasks.find(item => item.id === id)?.status === "integrated"));
-      if (nextTask && workerCount < run.parallelism) { this.host.prepareMember(stored, "implementer", nextTask); return; }
+      const ready = pendingTasks.filter(task => task.dependsOn.every(id => run.tasks.find(item => item.id === id)?.status === "integrated"));
+      if (ready.length && workerCount < run.parallelism) { this.host.prepareImplementers(stored, ready, run.parallelism - workerCount); return; }
       if (run.tasks.some(task => task.status !== "integrated")) {
         run.status = run.decisions.some(decision => decision.revision === run.revision && !decision.answer) ? "needs-input" : "implementing";
         this.host.save(stored); return;

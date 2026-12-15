@@ -1793,13 +1793,18 @@ When it cannot record that merge, the head publishes to a sibling branch, and de
 reports blocked instead of moving an open pull request. The new head must pass
 configured checks and independent review before delivery can start again.
 
+Both routes keep the run's brief, because no project manager replans the carried
+change. The reviewer of the new head must report fresh acceptance evidence for every
+criterion in that brief, and UI evidence when the brief changes the UI.
+
 Goal, mission, and handoff runs keep their current handling: they stay blocked for
 parent-directed reconciliation. An owned branch or pull request only moves by
 fast-forward. The publisher pushes without force, and the delivery prompt allows
 a move only by fast-forward. In merge mode the delivery prompt also accepts a
 fast-forward from any head that this run recorded in an earlier revision. Delivery can
 then move a run branch that still holds the previous reviewed head, which happens when
-`teams.publishHeads` is `false` or the publication of the new head failed.
+`teams.publishHeads` is `false`. While publication is on, review and delivery wait
+until the host has published the new head.
 
 For merge mode with an open pull request:
 
@@ -1810,6 +1815,10 @@ For merge mode with an open pull request:
   branch by fast-forward and reports the same pull request URL.
 - The host refuses a report that names another pull request, and a reconciliation
   report whose disposition is not `pull-request`.
+- The delivery prompt names the base head that the carried head contains. While the
+  base branch is still at that commit, delivery merges the pull request and reports
+  `delivery`. It reports a `pull-request` reconciliation only after the base branch
+  moves past that commit, and the host then carries the change again.
 
 After an explicitly blocked delivery attempt, an owner can request a fresh
 strong-coordinator reconciliation through

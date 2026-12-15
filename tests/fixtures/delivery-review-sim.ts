@@ -8,7 +8,7 @@ import { automaticMergeReviewReason, deliveryReviewLineageAtBase, REVIEWER_FAMIL
 import { familyOf } from "../../packages/host/src/permission-families.js";
 import { recoveriesUsed } from "../../packages/host/src/team-kernel.js";
 import { teamDeliveryBranch } from "../../packages/host/src/team-prompts.js";
-import type { TeamMember, TeamModelProfile, TeamReport } from "../../packages/host/src/team-types.js";
+import type { TeamBrief, TeamMember, TeamModelProfile, TeamReport } from "../../packages/host/src/team-types.js";
 import type { Stored, TeamService } from "../../packages/host/src/teams.js";
 import { prepareMemberWorkspace } from "../../packages/host/src/team-workspace.js";
 import { rand } from "../outcome-sim-script.js";
@@ -129,7 +129,7 @@ async function simulateDelivery(seed: number, fault?: Fault) {
 
 type CarryKind = "clean" | "conflict";
 type Disposition = "no-publication" | "owned-branch" | "pull-request";
-type CarryFault = "single-parent-carry" | "keep-check-head" | "drop-integrated-head" | "charge-clean-carry" | "drop-carried-writer" | "forget-pull-request";
+type CarryFault = "single-parent-carry" | "keep-check-head" | "drop-integrated-head" | "charge-clean-carry" | "drop-carried-writer" | "forget-pull-request" | "drop-carried-brief";
 type CarryForce = Partial<{ kind: CarryKind; disposition: Disposition; attempts: number; again: boolean; second: boolean }>;
 type Carry = {
   conflict: boolean; oldHead: string; base: string; integrated: boolean; integratorFamily?: string;
@@ -157,6 +157,7 @@ const carryMutations: Record<CarryFault, (saved: DeliveryStored) => void> = {
   "charge-clean-carry": saved => { saved.run.deliveryRecovery!.attempts += 1; },
   "drop-carried-writer": saved => { saved.deliveryReviewLineage!.families = saved.deliveryReviewLineage!.families.filter(family => family !== "claude"); },
   "forget-pull-request": saved => { delete saved.run.observedPullRequest; },
+  "drop-carried-brief": saved => { delete saved.run.brief; },
 };
 
 async function simulateCarry(seed: number, fault?: CarryFault, force: CarryForce = {}) {
@@ -166,6 +167,12 @@ async function simulateCarry(seed: number, fault?: CarryFault, force: CarryForce
   const kind: CarryKind = force.kind ?? (pair % 2 === 0 ? "clean" : "conflict");
   const disposition: Disposition = force.disposition ?? DISPOSITIONS[Math.floor(pair / 2)]!;
   const prior = force.attempts ?? drawn.attempts, again = force.again ?? drawn.again, second = force.second ?? drawn.second;
+  const brief: TeamBrief = { title: "Carry the reviewed change", problem: "Main moved after review.", dataShape: "No data change.",
+    evidence: [{ source: "tests/fixtures/delivery-review-sim.ts", observation: "The simulator moves main after review." }],
+    acceptance: Array.from({ length: random.int(1, 3) }, (_, index) => `Criterion ${index + 1} holds on the carried head.`),
+    expectedOutcome: "Delivery merges the carried head.", uiChanges: random.chance(0.5) };
+  const reviewEvidence = { acceptance: brief.acceptance.map((_, index) => ({ criterion: index + 1, verdict: "verified" as const, evidence: "The carried head passed its checks." })),
+    ...(brief.uiChanges ? { uiEvidence: "Inspected the affected flow on the carried head." } : {}) };
   const h = await movedBaseRecord();
   let step = 0, stage: "carried" | "checked" | "approved" = "carried", pushed = false, applied = false;
   let carry: Carry | undefined;
@@ -205,6 +212,8 @@ async function simulateCarry(seed: number, fault?: CarryFault, force: CarryForce
     assert.equal(lineage?.headCommit, head, message("carry-writers"));
     assert.deepEqual(lineage?.families, [...families].sort(), message("carry-writers"));
     assert.equal(lineage?.unknown, carry.before.unknown || carry.integrated && carry.integratorFamily === undefined, message("carry-writers"));
+    assert.deepEqual(run.brief, brief, message("carry-brief"));
+    if (stage === "approved") assert.deepEqual(run.review?.acceptance, reviewEvidence.acceptance, message("carry-brief"));
     if (carry.pullRequest) {
       const seen = run.observedPullRequest;
       assert.equal(seen?.pullRequestUrl, carry.pullRequest.url, message("carry-pull-request"));
@@ -239,6 +248,7 @@ async function simulateCarry(seed: number, fault?: CarryFault, force: CarryForce
     deliveryInternals(h.teams).consume(h.stored, member);
     if (conflict && before.recoveries >= LIMIT_REACHED) {
       await waitFor(() => Promise.resolve(h.stored.pending), pending => pending === undefined || Boolean(pending.failure), 60000);
+      await h.teams.idle();
       step++;
       assert.equal(h.stored.pending?.failure?.code, "delivery-recovery-exhausted", message("carry-allowance"));
       assert.equal(h.run.status, "blocked", message("carry-allowance"));
@@ -257,6 +267,7 @@ async function simulateCarry(seed: number, fault?: CarryFault, force: CarryForce
   }
   try {
     h.run.deliveryRecoveryAttempts = prior;
+    h.run.brief = structuredClone(brief);
     deliveryInternals(h.teams).save(h.stored);
     count(`kind:${kind}`); count(`disposition:${disposition}`);
     if (!await round(1, h.member)) { count("exhausted"); return; }
@@ -278,7 +289,7 @@ async function simulateCarry(seed: number, fault?: CarryFault, force: CarryForce
     if (drawn.extra[0]) await reopen();
     await h.check(); stage = "checked"; check();
     if (drawn.extra[1]) await reopen();
-    await h.approve(independentDeliveryLineup.reviewer); stage = "approved"; check();
+    await h.approve(independentDeliveryLineup.reviewer, reviewEvidence); stage = "approved"; check();
     if (drawn.extra[2]) await reopen();
     if (second) {
       count("second-round"); count(`second-round:${disposition}`);
@@ -306,7 +317,7 @@ for (const [fault, invariant] of [["drop-writer", "writer-history"], ["change-re
   });
 }
 
-test("seeded moved-base carries keep ancestry, recheck, route, allowance, writers and pull request", { timeout: 600000 }, async t => {
+test("seeded moved-base carries keep ancestry, recheck, route, allowance, writers, pull request and brief", { timeout: 600000 }, async t => {
   const seeds = process.env.TEAM_SIM_SEED === undefined ? [1, 2, 3, 4, 5, 6] : [seed];
   t.diagnostic(`carry seeds ${seeds.join(",")} (TEAM_SIM_SEED replays one)`);
   for (const value of seeds) await simulateCarry(value);
@@ -322,6 +333,7 @@ for (const [fault, invariant, seedValue, force] of [
   ["charge-clean-carry", "carry-allowance", 1, { ...cleanCarry, attempts: 2 }],
   ["drop-carried-writer", "carry-writers", 1, cleanCarry],
   ["forget-pull-request", "carry-pull-request", 5, { ...cleanCarry, disposition: "pull-request" }],
+  ["drop-carried-brief", "carry-brief", 1, cleanCarry],
 ] as const satisfies readonly (readonly [CarryFault, string, number, CarryForce])[]) {
   test(`moved-base carry simulator catches ${fault} through ${invariant}`, { timeout: 300000, skip: process.env.TEAM_SIM_SEED !== undefined }, async () => {
     await assert.rejects(simulateCarry(seedValue, fault, force), new RegExp(`seed=${seedValue} step=\\d+ invariant=${invariant}`));

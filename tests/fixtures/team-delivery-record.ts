@@ -134,12 +134,12 @@ export async function movedBaseRecord() {
       settle,
       async publish() { service().startPublication(live.stored); await live.teams.idle(); },
       async check() { service().check(live.stored); await settle(); },
-      async approve(profile: TeamModelProfile) {
+      async approve(profile: TeamModelProfile, evidence: Pick<Extract<TeamReport, { kind: "review" }>, "acceptance" | "uiEvidence"> = {}) {
         const id = randomUUID(), base = live.run.headCommit!;
         const cwd = await prepareMemberWorkspace(live.run.workspace, id, base);
         const reviewer: TeamMember = { runId: live.run.id, memberId: id, revision: live.run.revision, role: "reviewer", provider: profile.provider, modelProfile: profile,
           sessionId: randomUUID(), title: "reviewer: moved base", status: "stopped", cwd, baseCommit: base, prompt: "", cursor: 0, stopRequestId: randomUUID(),
-          report: { kind: "review", verdict: "approved", summary: "Reviewed the exact integration head." } };
+          report: { kind: "review", verdict: "approved", summary: "Reviewed the exact integration head.", ...evidence } };
         live.run.members.push(reviewer);
         deliveryInternals(live.teams).consume(live.stored, reviewer);
         await settle();

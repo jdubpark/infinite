@@ -499,7 +499,7 @@ export class TeamConsumer {
           stored.deliveryReviewLineage = rebaseDeliveryReviewLineage(stored.deliveryReviewLineage, oldHead, newHead);
           run.revision++; run.tasks = []; run.review = undefined; run.round = 0; stored.checkHead = undefined;
           this.host.emit(stored, "run.revision-advanced", [run.revision], {}, { cause: "moved-base", fromRevision: previousRevision, baseChanged: true });
-          run.brief = undefined; run.noChange = undefined; stored.deliveryAttempt = undefined;
+          run.noChange = undefined; stored.deliveryAttempt = undefined;
           if (observed) run.observedPullRequest = { revision: previousRevision, headCommit: observed.remoteHeadCommit!, pullRequestUrl: observed.pullRequestUrl!, branch: observed.branch, summary: observed.summary, reportedAt: timestamp() };
           if (merged) {
             if (result.changes) run.changes = result.changes;

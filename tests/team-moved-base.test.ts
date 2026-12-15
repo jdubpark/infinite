@@ -7,12 +7,15 @@ import { waitFor } from "./helpers.js";
 import { TeamError } from "../packages/host/src/teams.js";
 import { recoveriesUsed } from "../packages/host/src/team-kernel.js";
 import { teamDeliveryBranch, teamPrompt } from "../packages/host/src/team-prompts.js";
-import type { TeamMember, TeamReport } from "../packages/host/src/team-types.js";
+import type { TeamBrief, TeamMember, TeamReport } from "../packages/host/src/team-types.js";
 import { deliveryInternals, movedBaseRecord } from "./fixtures/team-delivery-record.js";
 
 type Moved = Awaited<ReturnType<typeof movedBaseRecord>>;
 const PULL_7 = "https://github.com/example/app/pull/7";
 const PULL_8 = "https://github.com/example/app/pull/8";
+const BRIEF: TeamBrief = { title: "Carry the reviewed change", problem: "Main moved after review.", dataShape: "No data change.",
+  evidence: [{ source: "tests/team-moved-base.test.ts", observation: "The fixture moves main after review." }],
+  acceptance: ["The carried head keeps the reviewed change."], expectedOutcome: "Delivery merges the carried head.", uiChanges: true };
 
 function reconciliation(h: Moved, baseHeadCommit: string, existing: boolean): TeamReport {
   const common = { kind: "delivery-reconciliation" as const, headCommit: h.headCommit, repository: "example/app", branch: h.run.branch, baseHeadCommit };
@@ -39,6 +42,12 @@ function squash(h: Moved, member: TeamMember) {
 
 function mergeReport(h: Moved, pullRequestUrl: string, mergeCommit: string): TeamReport {
   return { kind: "delivery", headCommit: h.run.headCommit!, pullRequestUrl, mergeCommit, summary: "Squash merged the reviewed head." };
+}
+
+function promptedReconciliation(prompt: string, baseHeadCommit: string): TeamReport {
+  const template = /report exactly (\{"kind":"delivery-reconciliation".*?\})\. The host then merges/.exec(prompt)?.[1];
+  assert.ok(template, prompt);
+  return { ...JSON.parse(template) as TeamReport & { kind: "delivery-reconciliation" }, baseHeadCommit, summary: "The pull request is at the reviewed head and main moved again." };
 }
 
 function finished(h: Moved) {
@@ -87,6 +96,8 @@ test("main moving after the pull request opened is merged into the reviewed head
     const prompt = teamPrompt(run, "delivery");
     assert.ok(prompt.includes(`Use deterministic head branch ${run.branch}, base branch`));
     assert.ok(prompt.includes(`This run continues its pull request ${PULL_7}`));
+    assert.ok(prompt.includes(`While main is still at ${moved}, never report a delivery-reconciliation`), prompt);
+    assert.ok(prompt.includes(`merge it with the pinned method and head guard described below, and report the "delivery" kind`), prompt);
 
     const delivery = await h.deliveryMember();
     git(run.workspace, "push", h.remote, `${head}:refs/heads/${run.branch}`);
@@ -98,6 +109,100 @@ test("main moving after the pull request opened is merged into the reviewed head
     const merged = await finished(h);
     assert.equal(merged.status, "merged", JSON.stringify(merged));
     assert.equal(run.deliveryReceipt?.pullRequestUrl, PULL_7);
+  } finally { await h.f.close(); }
+});
+
+test("main moving again after the carried pull request was approved is reported from the delivery prompt and carried through the same pull request", { timeout: 180000 }, async () => {
+  const h = await movedBaseRecord();
+  try {
+    const { run, headCommit: oldHead } = h;
+    const moved = h.moveMain({ "upstream-note.txt": "Main moved after review.\n" });
+    h.setMirrorHead(moved);
+    const recoveries = recoveriesUsed(run);
+    h.consume(reconciliation(h, moved, true));
+    await h.settle();
+    const carried = run.headCommit!;
+    assert.deepEqual(parents(h, carried), [carried, oldHead, moved]);
+    await h.publish();
+    await h.check();
+    await h.approve(limitLineup.reviewer);
+
+    const again = h.moveMain({ "upstream-again.txt": "Main moved again before delivery.\n" });
+    h.setMirrorHead(again);
+    const first = await h.deliveryMember();
+    const prompt = teamPrompt(run, "delivery");
+    assert.ok(prompt.includes(`Only when main has moved past ${moved}, push the reviewed commit to ${run.branch}`), prompt);
+    git(run.workspace, "push", h.remote, `${carried}:refs/heads/${run.branch}`);
+    assert.equal(h.remoteRef(run.branch), carried);
+    deliver(h, first, promptedReconciliation(prompt, again));
+    await h.settle();
+
+    const head = run.headCommit!;
+    assert.notEqual(run.status, "blocked", run.reason);
+    assert.equal(run.revision, 3);
+    assert.equal(run.baseCommit, again);
+    assert.deepEqual(parents(h, head), [head, carried, again]);
+    assert.equal(run.members.filter(member => member.revision === 3 && ["integrator", "project-manager"].includes(member.role)).length, 0);
+    assert.equal(recoveriesUsed(run), recoveries);
+    assert.equal(run.observedPullRequest?.pullRequestUrl, PULL_7);
+    assert.equal(run.observedPullRequest?.headCommit, carried);
+    assert.equal(run.observedPullRequest?.revision, 2);
+
+    await h.publish();
+    assert.equal(h.remoteRef(`${run.branch}-${head.slice(0, 8)}`), head);
+    assert.equal(h.remoteRef(run.branch), carried);
+    await h.check();
+    await h.approve(limitLineup.reviewer);
+    assert.ok(teamPrompt(run, "delivery").includes(`While main is still at ${again}, never report a delivery-reconciliation`));
+    const delivery = await h.deliveryMember();
+    git(run.workspace, "push", h.remote, `${head}:refs/heads/${run.branch}`);
+    assert.equal(h.remoteRef(run.branch), head);
+    deliver(h, delivery, mergeReport(h, PULL_7, squash(h, delivery)));
+    const merged = await finished(h);
+    assert.equal(merged.status, "merged", JSON.stringify(merged));
+    assert.equal(run.deliveryReceipt?.pullRequestUrl, PULL_7);
+    assert.equal(run.deliveryReceipt?.headCommit, head);
+  } finally { await h.f.close(); }
+});
+
+test("a clean carry keeps the brief, so the reviewer of the carried head must report fresh acceptance and UI evidence", { timeout: 180000 }, async () => {
+  const h = await movedBaseRecord();
+  try {
+    const { run, stored } = h;
+    run.brief = structuredClone(BRIEF);
+    run.review = { ...run.review!, acceptance: [{ criterion: 1, verdict: "verified", evidence: "Checked the head before main moved." }], uiEvidence: "Inspected the flow before main moved." };
+    deliveryInternals(h.teams).save(stored);
+    const moved = h.moveMain({ "upstream-note.txt": "Main moved after review.\n" });
+    h.setMirrorHead(moved);
+    h.consume(reconciliation(h, moved, true));
+    await h.settle();
+
+    assert.equal(run.revision, 2);
+    assert.deepEqual(run.brief, BRIEF);
+    assert.equal(run.review, undefined);
+    await h.publish();
+    await h.check();
+    const reviewerPrompt = teamPrompt(run, "reviewer");
+    assert.ok(reviewerPrompt.includes("For this brief, report exactly one acceptance entry per criterion"), reviewerPrompt);
+    assert.ok(reviewerPrompt.includes("An approving review MUST include uiEvidence"), reviewerPrompt);
+
+    await h.approve(limitLineup.reviewer);
+    assert.equal(run.review, undefined);
+    assert.notEqual(stored.deliveryReviewApproval?.headCommit, run.headCommit);
+    assert.deepEqual(run.reviewCorrections, [2]);
+    const corrected = run.members.filter(member => member.role === "reviewer" && member.revision === 2 && member.status === "queued");
+    assert.equal(corrected.length, 1);
+    assert.ok(corrected[0]!.contextFeedback?.includes("Review rejected"), corrected[0]!.contextFeedback);
+    assert.ok(corrected[0]!.contextFeedback?.includes("uiEvidence"), corrected[0]!.contextFeedback);
+
+    const acceptance = [{ criterion: 1, verdict: "verified" as const, evidence: "The revision 2 checks passed on the carried head." }];
+    await h.approve(limitLineup.reviewer, { acceptance, uiEvidence: "Inspected the affected flow on the carried head." });
+    const review = h.run.review;
+    assert.equal(review?.verdict, "approved");
+    assert.equal(review?.revision, 2);
+    assert.deepEqual(review?.acceptance, acceptance);
+    assert.equal(review?.uiEvidence, "Inspected the affected flow on the carried head.");
+    assert.equal(stored.deliveryReviewApproval?.headCommit, run.headCommit);
   } finally { await h.f.close(); }
 });
 

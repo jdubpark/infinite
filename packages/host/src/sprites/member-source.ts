@@ -34,7 +34,7 @@ async function* git(cwd: string, args: string[], prefix?: TeamCommand, input?: s
   }
 }
 
-async function* bundle(cwd: string, commit: string, prefix?: TeamCommand, ancestor?: string) {
+export async function* commitBundle(cwd: string, commit: string, prefix?: TeamCommand, ancestor?: string) {
   const base = commitId.parse(commit);
   const prior = ancestor && commitId.parse(ancestor);
   const prerequisite = prior ? `-${prior} golden\n` : "";
@@ -116,7 +116,7 @@ export function memberSources(host: Pick<LauncherHost, "records" | "save" | "ass
       const prefix = host.prefixFor(stored.run);
       if (snapshot === undefined && await teamHead(member.cwd, prefix) !== baseCommit)
         throw new Error("The Sprite bundle source changed");
-      return Readable.from(snapshot === undefined ? bundle(member.cwd, baseCommit, prefix, goldenCommit) :
+      return Readable.from(snapshot === undefined ? commitBundle(member.cwd, baseCommit, prefix, goldenCommit) :
         snapshotBundle(member.cwd, baseCommit, snapshot, prefix));
     },
   };
@@ -125,9 +125,12 @@ export function memberSources(host: Pick<LauncherHost, "records" | "save" | "ass
 type ImageHost = Pick<SpritesService, "config" | "ledger" | "golden">;
 type CheckPath = (cwd: string) => void;
 
-async function prepare(sprites: ImageHost, projectId: string, member: TeamMember, check: CheckPath, prefix?: TeamCommand, setup?: TeamCommand) {
+export async function goldenImage(
+  sprites: ImageHost, projectId: string, source: Pick<TeamMember, "baseCommit" | "cwd">, check: CheckPath,
+  prefix?: TeamCommand, setup?: TeamCommand, signal?: AbortSignal,
+) {
   if (!sprites.config.golden) throw new Error("Configure the Sprite golden toolchain before launching members");
-  const { baseCommit: commit, cwd } = member;
+  const { baseCommit: commit, cwd } = source;
   const digest = setup && await setupDigest(cwd, commit, prefix, sprites.config.members?.setupInputs);
   const isAncestor = async (ancestor: string) => {
     check(cwd);
@@ -140,9 +143,9 @@ async function prepare(sprites: ImageHost, projectId: string, member: TeamMember
     isAncestor,
     openBundle() {
       check(cwd);
-      return Readable.from(bundle(cwd, commit, prefix));
+      return Readable.from(commitBundle(cwd, commit, prefix));
     },
-  });
+  }, signal);
 }
 
 interface Build {
@@ -154,7 +157,7 @@ interface Build {
 export class MemberImages {
   private readonly builds = new Map<string, Build>();
 
-  constructor(private readonly build = prepare) {}
+  constructor(private readonly build = goldenImage) {}
 
   private queued(build: Build) {
     for (const [id, ref] of build.waiting) {

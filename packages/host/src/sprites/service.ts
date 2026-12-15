@@ -3,6 +3,7 @@ import { SpriteAlertFeed } from "./alerts.js";
 import { HttpSpritesApi } from "./api.js";
 import { SpriteBudget, sealedSpendFloor } from "./budget.js";
 import type { SpritesConfig } from "./config.js";
+import { SpriteChecks } from "./check-run.js";
 import { GoldenSprites } from "./golden.js";
 import { SpriteLaunches, type LaunchOptions } from "./launch-operation.js";
 import { SpriteLaunchStore } from "./launch-store.js";
@@ -35,6 +36,7 @@ export class SpritesService {
   readonly operations: SpriteLaunches;
   readonly images = new MemberImages();
   readonly plans: MemberPlans;
+  readonly checks = new SpriteChecks(this);
   readonly lockdownStops: LockdownStops;
   private readonly launchOptions: LaunchOptions;
   private readonly sweep: SpriteSweep;
@@ -91,6 +93,7 @@ export class SpritesService {
     });
     this.gate.start();
     queueMicrotask(() => { if (!this.closed) this.operations.start(); });
+    this.checks.recover();
     this.sweep.start();
     this.agy?.start();
   }

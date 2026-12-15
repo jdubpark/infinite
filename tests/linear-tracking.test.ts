@@ -293,7 +293,8 @@ test("legacy tracking baselines survive restart while changed requirements still
     const goalId = randomUUID();
     const created = await host.fetchApi("/goals", "owner", { requestId: goalId, projectId: "rehearsal", title: "Review progress", objective: "Review the progress fixture", successCriteria: "Record whether more work is justified", allowedPaths: ["features"], maxMinutes: 5 });
     assert.equal(created.status, 200, JSON.stringify(created.body));
-    await waitFor(async () => linear.issues.get(goalId), Boolean, 15000);
+    await waitFor(async () => (await host.fetchApi(`/goals/${goalId}`)).body,
+      goal => goal.linear?.status === "synced" && goal.linear?.issue?.id === goalId, 15000);
     const issue = linear.issues.get(goalId)!;
     const canonical = (value: string | null) => (value ?? "").replace(/\r\n/g, "\n").trim();
     const oldBaseline = createHash("sha256").update(JSON.stringify({ title: issue.title, description: canonical(issue.description), teamId: issue.team.id, parentId: issue.parent?.id ?? null })).digest("hex");

@@ -12,7 +12,9 @@ import { SPRITE_WORK } from "../packages/host/src/sprites/launch-spec.js";
 import { SpriteLaunchStore } from "../packages/host/src/sprites/launch-store.js";
 import { SpritesService } from "../packages/host/src/sprites/service.js";
 import { MemberImages, MemberPlans } from "../packages/host/src/sprites/member-source.js";
-import { memberSpec, spritePlacement, spritePlan } from "../packages/host/src/sprites/member-spec.js";
+import { memberSpec, spritePlacement, spritePlan, spriteArgv, spriteProfile } from "../packages/host/src/sprites/member-spec.js";
+import { headlessResumeProfile } from "../packages/host/src/launch.js";
+import { DEFAULT_HOOKS } from "../packages/host/src/config.js";
 import { SPRITE_MEMBER_ROLES, SPRITE_SCRATCH } from "../packages/host/src/sprites/member-types.js";
 import { entryCommand, reportCommand } from "../packages/host/src/team-prompt-sections.js";
 import { teamPrompt } from "../packages/host/src/team-prompts.js";
@@ -51,6 +53,16 @@ test("Sprite placement requires opt-in, a matching role, project, provider and r
     assert.ok(!spritePlacement({ ...settings, connectors: { ...connectors, [key]: undefined } }, true, run, agy));
 });
 
+function addDirValues(argv: string[]) {
+  const values: string[] = [];
+  for (let index = 0; index < argv.length; index++) {
+    if (argv[index].startsWith("--add-dir=")) values.push(argv[index].slice("--add-dir=".length));
+    else if (argv[index] === "--add-dir")
+      while (index + 1 < argv.length && !argv[index + 1].startsWith("-")) values.push(argv[++index]);
+  }
+  return values;
+}
+
 for (const provider of ["claude", "antigravity"] as const) {
   test(provider + " launches with guest paths, assignment, shared prompt and only its own gateways", () => {
     const prompt = ["Read", cwd, scratchDirectory, reportCommand(), entryCommand()].join(" ");
@@ -86,9 +98,12 @@ for (const provider of ["claude", "antigravity"] as const) {
       assert.ok(settings.includes("/usr/local/bin/node /opt/infinite/packages/host/dist/permission-hook.js check 1"));
       assert.deepEqual(env, { ...binding, CLAUDE_CODE_OAUTH_TOKEN: "placeholder", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" });
       assert.deepEqual(gateways, [{ env: "ANTHROPIC_BASE_URL", connector: connectors.claude }]);
+      assert.deepEqual(addDirValues(argv), [SPRITE_SCRATCH]);
+      assert.ok(argv[argv.indexOf(SPRITE_SCRATCH) + 1].startsWith("--"));
     } else {
       assert.equal(argv[0], "agy");
       assert.deepEqual(argv.slice(-4, -1), ["--output-format", "stream-json", "--print"]);
+      assert.deepEqual(addDirValues(argv), []);
       assert.deepEqual(env, { ...binding, INFINITE_TEAM_ENTRY_TOOLS: "1", HTTPS_PROXY: "http://127.0.0.1:9", NO_PROXY: "127.0.0.1,localhost" });
       assert.deepEqual(gateways, [{ env: "CLOUD_CODE_URL", connector: connectors.agyCloudCode },
         { env: "USER_INFO_OVERRIDE_URL", connector: connectors.agyUserInfo, suffix: "/oauth2/v2/userinfo" }]);
@@ -102,6 +117,29 @@ for (const provider of ["claude", "antigravity"] as const) {
     assert.doesNotMatch(JSON.stringify(checked), /\/fixture\/bin/);
   });
 }
+
+test("Sprite Claude launch and resume trust only the workspace and the guest scratch directory", () => {
+  const { profile } = spriteProfile(config, "claude");
+  const before = structuredClone(profile);
+  for (const channel of [1, false] as const) for (const codeMode of [false, true])
+    for (const hooks of [DEFAULT_HOOKS, { ...DEFAULT_HOOKS, claude: false }]) for (const mode of ["launch", "resume"] as const) {
+      const argv = spriteArgv("claude", mode === "launch" ? profile : headlessResumeProfile(profile, "native-session"),
+        mode === "launch" ? "Read" : "", team, hooks, channel, codeMode);
+      const label = JSON.stringify({ channel, codeMode, hooks, mode });
+      assert.deepEqual(addDirValues(argv), [SPRITE_SCRATCH], label);
+      assert.ok(argv[argv.indexOf(SPRITE_SCRATCH) + 1].startsWith("--"), label);
+      argv.forEach((arg, index) => {
+        if (arg !== "--settings") return;
+        const text = argv[index + 1];
+        assert.ok(!("permissions" in JSON.parse(text)), label);
+        assert.ok(!text.includes("additionalDirectories"), label);
+      });
+      assert.ok(!JSON.stringify(argv).includes("/fixture/"), label);
+      if (mode === "launch") assert.equal(argv.at(-1), "Read", label);
+      else assert.equal(argv[argv.indexOf("--resume") + 1], "native-session", label);
+      assert.deepEqual(profile, before, label);
+    }
+});
 
 test("Sprite launches restrict check and setup arguments while preserving guest paths and relative references", () => {
   const previous = { cwd, scratchDirectory: "/fixture/prior" };

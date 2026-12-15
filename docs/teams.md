@@ -1699,9 +1699,12 @@ ready-for-review, merged and no-change runs.
 The delivery prompt says the host already published the reviewed head, so a remote
 branch already at that commit is the expected unchanged head. That host publication
 is not a delivery: with no pull request and a moved base, the delivery member reports
-the `no-publication` disposition, so clean-base recovery still applies. Its new head
-then publishes to a SHA-suffixed sibling branch. Set `teams.publishHeads` to `false`
-to disable publication.
+the `no-publication` disposition, so clean-base recovery still applies. When the carry
+succeeds, the new head is a merge of the new base into the reviewed head, so it
+publishes to the same run branch by fast-forward. The SHA-suffixed sibling branch is
+used only when the push to the run branch is rejected because the branch has
+diverged, and when a pull request is recorded for the run. Set `teams.publishHeads`
+to `false` to disable publication.
 
 ## Optional provider-side delivery
 
@@ -1752,21 +1755,52 @@ the host can queue a bounded same-run retry under the unchanged delivery policy.
 The strong coordinator first inspects the exact remote branch and pull request;
 it reuses matching work and does not create duplicates, rewrite an owned branch,
 force-push, or switch credentials or tools. At most two automatic recovery
-attempts run per team. Repeated identical failure evidence exhausts recovery.
+attempts run per team. A clean carry onto a moved base does not use an attempt.
+Repeated identical failure evidence exhausts recovery.
 The host preserves each earlier attempt and its report. Remote observations
 remain agent evidence; they do not prove that a merge or pull request succeeded.
 
 When the configured base moved and the coordinator reports that nothing was
 published, it submits a structured `delivery-reconciliation` report naming the
-reviewed head, repository, branch, and observed base head. The host confirms
-that base head against its refreshed GitHub source mirror, then creates a clean
-recovery workspace at that commit and keeps the old integration workspace
-available under the workspace retention policy. An integrator must carry the
-approved changes forward from that copy while it remains available.
-The new head must pass configured checks and independent review before delivery
-can start again. This moved-base path currently requires standalone ownership;
-goal, mission, and handoff runs remain blocked for parent-directed reconciliation.
-An owned remote branch or pull request is never rewritten by this path.
+reviewed head, repository, branch, and observed base head. In merge mode
+(`--delivery merge`) the host carries `no-publication`, `owned-branch` and
+`pull-request` reports. In pr mode (`--delivery pr`) it carries only `no-publication`.
+The host refreshes its GitHub source mirror and confirms the reported base head
+against it. It accepts a newer mirror head only when the reported base is an ancestor
+of that head, and it then uses the newer head as the base. The host creates a clean
+recovery workspace at that base and keeps the old integration workspace available
+under the workspace retention policy.
+
+A clean merge starts a new revision with no integrator. The host runs
+`git merge-tree --write-tree REVIEWED BASE`, then
+`git commit-tree TREE -p REVIEWED -p BASE`, and the resulting commit becomes the run
+head. The configured checks and the independent review run again before delivery.
+The `teams.commandPrefix` launcher must allow `git merge-tree --write-tree`, which
+needs Git 2.38 or later. Without that, the host uses the integrator route.
+
+A conflict, a Git step that fails or is refused, or a change that the base already
+contains sends the run to an integrator, and that attempt counts. The integrator
+carries the approved changes forward from the preserved copy while it remains
+available. The host records the integrator's result as the same two-parent merge only
+after a conflict or a failed Git step, and only when the result contains the new base.
+When it cannot record that merge, the head publishes to a sibling branch, and delivery
+reports blocked instead of moving an open pull request. The new head must pass
+configured checks and independent review before delivery can start again.
+
+Goal, mission, and handoff runs keep their current handling: they stay blocked for
+parent-directed reconciliation. An owned branch or pull request only moves by
+fast-forward. The publisher pushes without force, and the delivery prompt allows
+a move only by fast-forward.
+
+For merge mode with an open pull request:
+
+- The host records the pull request URL and branch as `observedPullRequest`.
+- Publication uses the checkpoint branch `<run branch>-<first 8 hex characters of
+  the commit>` and leaves the pull request branch unchanged.
+- After checks and review pass, delivery pushes the carried head to the pull request
+  branch by fast-forward and reports the same pull request URL.
+- The host refuses a report that names another pull request, and a reconciliation
+  report whose disposition is not `pull-request`.
 
 After an explicitly blocked delivery attempt, an owner can request a fresh
 strong-coordinator reconciliation through

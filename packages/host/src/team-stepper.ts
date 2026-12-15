@@ -53,6 +53,8 @@ export type StepperHost = Pick<TeamKernel, "records" | "manager" | "config" | "c
   startAutomaticRecovery(stored: Stored, trackingReady: boolean): Promise<boolean>;
   promptHolder(run: TeamRun, sessionId: string, promptId?: number): "agent" | "coordinator" | "user";
   launch(stored: Stored, member: TeamMember): Promise<void>;
+  launchesOnSprite(stored: Stored, member: TeamMember): boolean;
+  launchTogether(stored: Stored, members: TeamMember[]): Promise<void>;
   switchLimitedMember(stored: Stored, member: TeamMember, limit: LimitSwitch): Promise<void>;
   detectStall(stored: Stored, member: TeamMember, attentionState: AttentionState, journalDrained: boolean, exited?: boolean, activePrompt?: LivePromptRef | null, controlHeld?: boolean, stopBackoffActive?: boolean): Promise<boolean>;
   queuePermissionRecoveryPm(stored: Stored, request: TeamPermissionRecoveryRequest, cause: string, decisionId?: string): boolean;
@@ -244,14 +246,20 @@ export class TeamStepper {
       if (stored.pending) return;
       if (run.searches?.length) this.host.searchRuntime.onTick(stored);
       this.host.assertRunPath(stored, run.workspace);
-      for (const member of run.members.filter(item => item.revision === run.revision && activeMember(item))) {
+      const stepMembers = run.members.filter(item => item.revision === run.revision && activeMember(item)), launched = new Set<TeamMember>();
+      for (const member of stepMembers) {
+        if (launched.has(member)) continue;
         if (member.status === "queued") {
           const decision = member.role === "permission-coordinator" && !this.host.hasLaunch(member) ? permissionCoordinatorDecision(run, member) : undefined;
           if (decision && this.host.currentDate().getTime() >= Date.parse(decision.expiresAt)) {
             if (this.expirePermissionDecision(stored, decision, expireQueuedPermissionReview(run, member, decision, this.host.limits.active(this.host.currentDate()), { reviewing: permissionReviewReason, userInput: providerInputReason }))) return;
             this.host.event(stored, "The permission coordinator exceeded its review window; the request remains with the user."); this.host.save(stored); continue;
           }
-          await this.host.launch(stored, member);
+          const batch = this.host.launchesOnSprite(stored, member)
+            ? stepMembers.filter(item => item.status === "queued" && !launched.has(item) && this.host.launchesOnSprite(stored, item)) : [member];
+          for (const item of batch) launched.add(item);
+          if (batch.length > 1) await this.host.launchTogether(stored, batch);
+          else await this.host.launch(stored, member);
           if (run.status === "ready-for-review") return;
           continue;
         }

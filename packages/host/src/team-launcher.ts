@@ -130,6 +130,8 @@ function spriteLaunchFailure(error: unknown): never {
 }
 export class TeamLauncher {
   private readonly startingReaders = new Set<string>();
+  private readonly startingWorkers = new Set<string>();
+  private readonly launchStarts = new Map<string, () => void>();
   constructor(private readonly host: LauncherHost) {
     queueMicrotask(() => this.host.options?.sprites?.bindMembers(memberSources(this.host)));
   }
@@ -481,8 +483,35 @@ export class TeamLauncher {
     for (const { m } of saved) { setStoredMemberPrompt(stored, m, teamPromptSpec(run, "delivery", undefined, m.contextFeedback, m.provider ?? run.provider, m.modelProfile, this.host.config.projects.find(p => p.id === run.projectId)?.team, this.host.permissionRecoveryHistory(run), this.host.publishHeadsEnabled())); delete m.scratchDirectory; }
     return () => { for (const { m, prompt, promptSections, scratch } of saved) { setStoredMemberPrompt(stored, m, { prompt, ...(promptSections ? { promptSections } : {}) }); if (scratch === undefined) delete m.scratchDirectory; else m.scratchDirectory = scratch; } };
   }
+  launchesOnSprite(stored: Stored, member: TeamMember): boolean {
+    const { run } = stored, sprites = this.host.options?.sprites;
+    if (!sprites || run.replay || member.runId !== run.id || member.role === "permission-coordinator") return false;
+    if (member.sprite) return true;
+    if (member.scratchDirectory || member.startedAt || this.host.hasLaunch(member)) return false;
+    return Boolean(spritePlacement(sprites.config, sprites.agy?.ready() === true, run, member, Boolean(predecessor(run, member)?.sprite)));
+  }
+  async launchTogether(stored: Stored, members: TeamMember[]): Promise<void> {
+    const launches: Promise<void>[] = [];
+    let failed = false;
+    for (const member of members) {
+      if (failed) break;
+      let reached!: () => void;
+      const started = new Promise<void>(resolve => { reached = resolve; });
+      this.launchStarts.set(member.memberId, reached);
+      const launch = this.launch(stored, member).finally(() => this.launchStarts.delete(member.memberId));
+      const settled = launch.then(() => undefined, () => { failed = true; });
+      launches.push(launch);
+      await Promise.race([started, settled]);
+    }
+    const results = await Promise.allSettled(launches);
+    const rejected = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
+    if (rejected) throw rejected.reason;
+  }
   async launch(stored: Stored, member: TeamMember) {
-    if (member.role !== "scout" || this.host.hasLaunch(member)) return this.launchMember(stored, member);
+    if (member.role !== "scout" || this.host.hasLaunch(member)) {
+      try { return await this.launchMember(stored, member); }
+      finally { this.startingWorkers.delete(member.memberId); }
+    }
     let hostReaders = this.startingReaders.size, runReaders = 0;
     for (const { run } of this.host.records.values()) {
       for (const other of run.members) {
@@ -591,7 +620,7 @@ export class TeamLauncher {
       if (this.host.searchRuntime.refuseChallengerLaunch(stored, member)) return;
       const now = this.host.currentDate(), activeLimits = this.host.limits.active(now), hostLoadReason = this.host.manager.hostLoad.held();
       if (run.replay && this.host.replays.launchBlocked(stored, member, activeLimits, this.host.options?.replayLaunchGate)) return;
-      const workerCapacityFull = member.role === "implementer" && run.members.filter(other => other !== member && holdsWorkerSlot(other, run.revision) && (isDeferredWorkerMember(member) || other.status !== "queued")).length >= run.parallelism;
+      const workerCapacityFull = member.role === "implementer" && run.members.filter(other => other !== member && (this.startingWorkers.has(other.memberId) || (holdsWorkerSlot(other, run.revision) && (isDeferredWorkerMember(member) || other.status !== "queued")))).length >= run.parallelism;
       const checkSessionSlotFull = async () => admissionSessions(await this.host.manager.list({ admission: true }), this.host.options?.sprites, false).length >= (member.role === "permission-coordinator" && this.host.config.maxSessions > 0 ? this.host.config.maxSessions + 1 : this.host.config.maxSessions);
       const gate = await evaluateLaunchAdmissionAsync(run, member, activeLimits, this.host.limits.limited(now), SESSION_SLOT_REASON, text => this.host.event(stored, text), { planMemberId: stored.intentCheck?.planMemberId, lineage: stored.deliveryReviewLineage, workerCapacityFull, hostLoadReason, checkSessionSlotFull, promptSections: getMemberPromptSections(stored, member) });
       if (gate.changed) this.host.save(stored);
@@ -665,6 +694,8 @@ export class TeamLauncher {
     if (this.host.fuse && !this.host.hasLaunch(member) && this.host.fuseWait(stored, this.host.fuse.admit(workLaunch({ launchId: member.sessionId, projectId: stored.run.projectId,
       provider: member.provider ?? stored.run.provider, team: assignment(member), profile: member.modelProfile })))) { if (undoSwitch()) this.host.save(stored); return; }
     if (run.replay && !this.host.hasLaunch(member) && this.host.replays.launchBlocked(stored, member, this.host.limits.active(this.host.currentDate()), this.host.options?.replayLaunchGate)) { this.host.fuse?.release(member.sessionId); if (undoSwitch()) this.host.save(stored); return; } let result;
+    if (member.role === "implementer") this.startingWorkers.add(member.memberId);
+    this.launchStarts.get(member.memberId)?.();
     const request = { requestId: member.sessionId, provider: member.provider ?? stored.run.provider,
       projectId: stored.run.projectId, title: member.title, prompt: member.prompt,
       ...(member.role === "permission-coordinator" ? { continuation: member.continuation } : {}) };

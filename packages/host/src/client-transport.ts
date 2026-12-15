@@ -29,7 +29,7 @@ export function terminalConnection(origin: string, token: string, sessionId: str
   let ended = false, error: Error | undefined, wake: (() => void) | undefined, bytes = 0, pendingBytes = 0;
   let lease: ControlLease | null = null;
   const queue: { page: TerminalPage; size: number }[] = [];
-  const pending = new Map<string, { timer: ReturnType<typeof setTimeout>; size: number; resolve: () => void; reject: (error: Error) => void }>();
+  const pending = new Map<string, { op: "raw" | "input"; timer: ReturnType<typeof setTimeout>; size: number; resolve: () => void; reject: (error: Error) => void }>();
   const controls = new Map<string, { timer: ReturnType<typeof setTimeout>; resolve: (lease: ControlLease | null) => void; reject: (error: Error) => void }>();
   const finish = (reason?: Error) => {
     if (ended) return;
@@ -53,7 +53,9 @@ export function terminalConnection(origin: string, token: string, sessionId: str
       const page = JSON.parse(event.data) as TerminalPage;
       if (page.receipt) {
         const item = pending.get(page.receipt.requestId);
-        if (!item || page.receipt.state !== "delivered") throw new Error("Uncertain input receipt");
+        const queued = item?.op === "raw" && page.receipt.state === "uncertain" && page.receipt.accepted === true;
+        if (!item || page.receipt.state !== "delivered" && !queued)
+          throw new Error("Uncertain input receipt");
         pending.delete(page.receipt.requestId); clearTimeout(item.timer); pendingBytes -= item.size; item.resolve();
         return;
       }
@@ -89,7 +91,7 @@ export function terminalConnection(origin: string, token: string, sessionId: str
     return new Promise<void>((resolve, reject) => {
       const timer = replyDeadline(15000, () => { if (pending.has(requestId)) fail(new Error("Terminal acknowledgement timed out")); });
       timer.unref();
-      pending.set(requestId, { timer, size, resolve, reject }); pendingBytes += size;
+      pending.set(requestId, { op, timer, size, resolve, reject }); pendingBytes += size;
       try { send({ op, requestId, text, ...(op === "input" ? { submit: false } : {}), ...(lease ? { leaseId: lease.id } : {}) }); }
       catch (error) { pending.delete(requestId); clearTimeout(timer); pendingBytes -= size; reject(error); }
     });

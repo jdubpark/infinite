@@ -6,6 +6,7 @@ import { createServer } from "node:http";
 import { join } from "node:path";
 import { Duplex, PassThrough } from "node:stream";
 import { text } from "node:stream/consumers";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import test from "node:test";
 import { HookPayloadError, startHookServer } from "../packages/host/src/hooks.js";
 import { spriteCensus } from "../packages/host/src/process-census.js";
@@ -164,6 +165,53 @@ test("the worker only receives hooks for its team and live permission channel, w
   ]);
 });
 
+test("pending hooks wait for the recorded prefix and respect cancellation during recovery", { timeout: 5000 }, async t => {
+  const seen: string[] = [];
+  const worker = await startHookServer({
+    token: hooks.token, onError() {},
+    onPayload(route) { seen.push(route); },
+  });
+  const socket = peer();
+  let connected = false;
+  const pty = new SpritePty({ ...bootstrap, resume: true }, { ...hooks, url: worker.url }, {
+    ...events, connected(up) { connected = up; },
+  }, () => socket.stream, { from: Date.now(), pendingOutput: "first" });
+  t.after(() => { pty.close(); worker.close(); });
+  const output: string[] = [];
+  pty.onData(text => output.push(text));
+  await socket.read();
+  const pending = ["/hook/team-entry", "/hook/team-report"].map(path => ({
+    k: "h" as const, path, id: randomUUID(), body: JSON.stringify({ runId: hooks.teamRunId }),
+  }));
+  socket.send({ hello: { ...welcome.hello, pending } });
+  await nextTurn();
+  await nextTurn();
+  assert.equal(connected, false);
+  socket.send({ k: "hc", id: pending[0].id }, { k: "o", n: 1, t: 1, d: Buffer.from("first second").toString("base64") });
+  assert.deepEqual(await socket.read(), { k: "hr", id: pending[1].id, n: 1, status: 204, type: "", body: "" });
+  assert.deepEqual(seen, ["team-report"]);
+  assert.deepEqual(output, [" second"]);
+  assert.equal(connected, true);
+});
+
+test("a replay mismatch closes the attachment without advancing the cursor or inferring an exit", { timeout: 5000 }, async t => {
+  const socket = peer();
+  let finish!: () => void;
+  const stopped = new Promise<void>(resolve => { finish = resolve; });
+  const changes: string[] = [];
+  const pty = new SpritePty({ ...bootstrap, resume: true }, hooks, {
+    ...events, missing(reason) { changes.push(reason ?? "missing"); finish(); }, checkpoint() { changes.push("checkpoint"); },
+    connected() { changes.push("connected"); }, link() { changes.push("gap"); },
+  }, () => socket.stream, { from: Date.now(), pendingOutput: "expected" });
+  t.after(() => pty.close());
+  pty.onData(() => changes.push("output"));
+  pty.onExit(() => changes.push("exit"));
+  await socket.read();
+  socket.send(welcome, { k: "o", n: 1, t: 1, d: Buffer.from("different").toString("base64") });
+  await stopped;
+  assert.deepEqual(changes, ["mismatch"]);
+});
+
 test("A missing ledger record closes the worker link without reporting a lost exit", { timeout: 5000 }, async t => {
   const { dir, key } = await fixture(t);
   let disconnected!: () => void;
@@ -246,4 +294,69 @@ test("An unreadable ledger and scoped 404s keep the worker reconnecting until th
   ]);
   assert.equal(requests[2].searchParams.get("user"), "root");
   assert.equal(requests[2].searchParams.has("tty"), false);
+});
+
+test("a Sprite exit mid UTF-8 character overrides a complete runner tail", { timeout: 5000 }, async t => {
+  const socket = peer(), losses: boolean[] = [], output: string[] = [];
+  const pty = new SpritePty(bootstrap, hooks, {
+    ...events, link(change) { losses.push(change.lost); },
+  }, () => socket.stream);
+  t.after(() => pty.close());
+  pty.onData(text => output.push(text));
+  const ended = new Promise<SpriteExit>(resolve => pty.onExit(resolve));
+  socket.send(welcome, started, { k: "o", n: 2, t: 2, d: Buffer.from("A漢").subarray(0, 2).toString("base64") }, exit);
+  assert.deepEqual(await ended, { exitCode: 8, lost: true, tailComplete: false });
+  assert.equal(output.join(""), "A\ufffd");
+  assert.deepEqual(losses, [true]);
+});
+
+test("a stale hook reply renumbers pending input and the next welcome confirms its new number", { timeout: 5000 }, async t => {
+  const first = peer(), second = peer(), third = peer();
+  const sockets = [first, second, third];
+  const numbers: number[] = [];
+  let confirmed!: () => void;
+  const applied = new Promise<void>(resolve => { confirmed = resolve; });
+  const pty = new SpritePty(bootstrap, hooks, events, () => sockets.shift()!.stream);
+  t.after(() => pty.close());
+  await first.read();
+  first.send(welcome, { k: "h", id: "stale", path: "/hook/team-entry", body: "{}" });
+  assert.equal((await first.read()).k, "hr");
+  pty.write("key", { numbered(n) { numbers.push(n); }, applied: confirmed });
+  assert.equal((await first.read()).n, 2);
+  first.stream.destroy();
+  await second.read();
+  second.send(welcome);
+  assert.deepEqual(await second.read(), { k: "i", n: 1, d: Buffer.from("key").toString("base64") });
+  assert.deepEqual(numbers, [2, 1]);
+  second.stream.destroy();
+  await third.read();
+  third.send({ hello: { ...welcome.hello, lastApplied: 1 } });
+  await applied;
+  assert.deepEqual(numbers, [2, 1]);
+});
+
+test("a live prompt change must finish rendering before the worker can admit new input", { timeout: 5000 }, async t => {
+  const socket = peer();
+  let finish!: () => void, rendering!: () => void;
+  const flush = new Promise<void>(resolve => { finish = resolve; });
+  const startedRender = new Promise<void>(resolve => { rendering = resolve; });
+  let prompt = "A";
+  const pty = new SpritePty(bootstrap, hooks, {
+    ...events,
+    async flush() { rendering(); await flush; prompt = "B"; },
+  }, () => socket.stream);
+  t.after(() => { finish(); pty.close(); });
+  pty.onData(() => {});
+  await socket.read();
+  socket.send({ hello: { ...welcome.hello, lastOut: 0 } }, { k: "o", t: 1, n: 1, d: Buffer.from("B").toString("base64") });
+  await startedRender;
+  assert.equal(pty.answerGeneration, undefined);
+  assert.equal(pty.inputGeneration, undefined);
+  const queued = pty.prepareInput(() => prompt);
+  finish();
+  assert.equal(await queued, undefined);
+  assert.equal(pty.screenCursor, 1);
+  assert.equal(typeof pty.answerGeneration, "number");
+  assert.equal(typeof pty.inputGeneration, "number");
+  assert.equal(await pty.prepareInput(() => prompt), pty.inputGeneration);
 });

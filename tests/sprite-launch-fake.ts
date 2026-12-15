@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { text as readText } from "node:stream/consumers";
 import type { TestContext } from "node:test";
-import { WebSocketServer } from "ws";
+import { WebSocketServer, type WebSocket } from "ws";
 import { HttpSpritesApi } from "../packages/host/src/sprites/api.js";
 import { SpriteBudget } from "../packages/host/src/sprites/budget.js";
 import { spritesConfigSchema } from "../packages/host/src/sprites/config.js";
@@ -80,13 +80,16 @@ export async function fixture(t: TestContext, smoke?: true) {
     execExit: (command: Command) => command.argv[0] === "/usr/bin/test" && command.argv.at(-1) === SPRITE_SCRIPT_SHELL ? 1 : 0,
     execStdout: (_command: Command) => "",
     streamExit: (_command: Command, _bytes: Buffer) => 0,
+    workerExec: undefined as ((socket: WebSocket) => void) | undefined,
+    beforeWorkerToken: async () => {},
   };
   const server = createServer(async (req, res) => {
     try {
-      assert.ok(req.headers.authorization === "Bearer " + token);
-      assert.equal(req.headers["sprites-api-beta"], config.apiVersion);
       const method = req.method!;
       const url = new URL(req.url!, "http://127.0.0.1");
+      const workerExec = method === "POST" && /^\/v1\/sprites\/[^/]+\/exec$/.test(url.pathname) && sprites.has(url.pathname.split("/")[3]);
+      assert.ok(req.headers.authorization === "Bearer " + token || workerExec && req.headers.authorization === "Bearer " + state.workerToken);
+      assert.equal(req.headers["sprites-api-beta"], config.apiVersion);
       const raw = method === "PUT" || method === "POST" ? await readText(req) : "";
       const body: unknown = raw ? JSON.parse(raw) : undefined;
       calls.push({ method, url: req.url!, body });
@@ -94,6 +97,7 @@ export async function fixture(t: TestContext, smoke?: true) {
       const ok = () => reply({ type: "info", data: "complete" });
       const empty = () => res.writeHead(204).end();
       if (url.pathname === "/v1/tokens/attenuate" && method === "POST") {
+        await state.beforeWorkerToken();
         reply({ token: state.workerToken });
         return;
       }
@@ -190,6 +194,18 @@ export async function fixture(t: TestContext, smoke?: true) {
     commands.push(command);
     const chunks: Buffer[] = [];
     socket.send(JSON.stringify({ type: "session_info", session_id: "session", tty: false }));
+    if (state.workerExec && command.argv[2] === "attach") {
+      try {
+        assert.ok(req.headers.authorization === "Bearer " + state.workerToken);
+        assert.equal(req.headers["sprites-api-beta"], config.apiVersion);
+        assert.ok(sprites.has(url.pathname.split("/")[3]));
+        state.workerExec(socket);
+      } catch (error) {
+        errors.push(error);
+        socket.terminate();
+      }
+      return;
+    }
     socket.on("message", (data: Buffer, binary) => {
       try {
         assert.ok(req.headers.authorization === "Bearer " + token);
@@ -220,7 +236,8 @@ export async function fixture(t: TestContext, smoke?: true) {
   });
   const address = server.address();
   assert.ok(address && typeof address !== "string");
-  const api = new HttpSpritesApi({ apiUrl: "http://127.0.0.1:" + address.port, apiVersion: config.apiVersion }, token);
+  const apiUrl = "http://" + address.address + ":" + address.port;
+  const api = new HttpSpritesApi({ apiUrl, apiVersion: config.apiVersion }, token);
   const reopen = (): SpriteHost => {
     const ledger = new SpriteLedger(dir, key, config.namePrefix);
     return { api, ledger, smoke, gate: new SpriteBudget(config, ledger, api), ownerLabel: spriteOwnerLabel(key), launches: { recovered: false, active: new Set() } };
@@ -233,5 +250,5 @@ export async function fixture(t: TestContext, smoke?: true) {
     assert.equal(result.status, "ready");
     return result.name;
   }
-  return { dir, key, config, api, host, reopen, sprites, services, calls, commands, streams, state, build, installation, golden };
+  return { dir, key, config, apiUrl, api, host, reopen, sprites, services, calls, commands, streams, state, build, installation, golden };
 }

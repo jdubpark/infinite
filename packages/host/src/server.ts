@@ -717,22 +717,22 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     }
   };
   const missionManagedSession = (sessionId: string) => Boolean(managedBy(manager.meta(sessionId).session));
-  const missionManagedError = {
-    error: "This session is run by its mission coordinator. Talk to the coordinator from the mission.",
-    code: "mission-managed",
-  };
-  const refuseMissionManaged: express.RequestHandler = (req, res, next) => {
+  const missionManagedError = { error: "This session is run by its mission coordinator. Talk to the coordinator from the mission.", code: "mission-managed" };
+  const missionGuard = (exception?: "sprite-recovery"): express.RequestHandler => (req, res, next) => {
     const param = req.params.id ?? req.params[0];
     const sessionId = Array.isArray(param) ? param[0] : param;
     if (!sessionId || !id.safeParse(sessionId).success) return next();
     try {
-      if (missionManagedSession(sessionId)) return void res.status(409).json(missionManagedError);
+      const session = manager.meta(sessionId).session;
+      const recovery = exception === "sprite-recovery" && res.locals.role === "owner" && session.team && session.runtime?.transport === "sprite";
+      if (!recovery && managedBy(session)) return void res.status(409).json(missionManagedError);
       next();
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return next();
       next(error);
     }
   };
+  const refuseMissionManaged = missionGuard();
   const refuseTeamSessionDeletion: express.RequestHandler = (req, res, next) => {
     const param = req.params.id;
     const sessionId = Array.isArray(param) ? param[0] : param;
@@ -1688,7 +1688,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     }
     res.json({ ok: true, id: sessionId });
   });
-  app.post("/api/sessions/:id/resume", refuseMissionManaged, requireRole(["owner"]), async (req, res) => {
+  app.post("/api/sessions/:id/resume", missionGuard("sprite-recovery"), requireRole(["owner"]), async (req, res) => {
     const sessionId = id.parse(req.params.id);
     const { requestId } = z.object({ requestId: id }).strict().parse(req.body);
     const projectId = manager.meta(sessionId).session.projectId;

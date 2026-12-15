@@ -21,6 +21,7 @@ export function closesTurn(signals: readonly { kind: string; backgroundTasks?: n
 export interface WatchOptions {
   provider: string;
   requestedModel?: string;
+  restored?: { hasMessage(id: string): boolean; hasUsage(record: UsageRecord): boolean };
   onUsage: (record: UsageRecord) => void;
 }
 
@@ -193,7 +194,8 @@ export class TranscriptWatch {
     const applied = b.offset === current.tail.offset;
     if (typeof b.text === "string") {
       const messages = applied ? current.tail.ingest(b.text) : [];
-      return { messages, after: current.tail.offset };
+      const restored = this.options.restored;
+      return { messages: restored ? messages.filter(message => !restored.hasMessage(message.id)) : messages, after: current.tail.offset };
     }
     if (b.end !== true) return undefined;
     if (applied) this.mark(b.drain, current.tail.offset);
@@ -338,7 +340,7 @@ export class TranscriptWatch {
   private emit(records: UsageRecord[]) {
     for (const record of records) {
       try {
-        this.options.onUsage(record);
+        if (!this.options.restored?.hasUsage(record)) this.options.onUsage(record);
       } catch {
         this.writeFailed = true;
       }

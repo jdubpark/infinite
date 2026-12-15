@@ -1,9 +1,31 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { applyLifecycle, initialAttention } from "@infinite/attention";
+import { applyLifecycle, initialAttention, oneShotPermissionOption, type Attention } from "@infinite/attention";
 import { TEAM_ROLE_VALUES } from "./team-role.js";
 import { teamCommandSchema, teamLineupSchema, teamModelProfileSchema, teamProjectSchema } from "./team-types.js";
 import { EXECUTION_IDENTITIES, SESSION_PURPOSES, sessionHeadlessSchema, sessionRuntimeSchema, type Session, type WorkerState } from "./types.js";
+
+export function publicAttention(att: Attention): Attention {
+  const lastMessage = att.lastMessage?.slice(0, 280);
+  const limit = att.limit ? { ...att.limit, message: att.limit.message.slice(0, 300) } : undefined;
+  if (att.state !== "needs-you" || !att.prompt) return { ...att, lastMessage, ...(limit ? { limit } : {}) };
+  const { tool, ...prompt } = att.prompt;
+  return {
+    ...att,
+    ...(limit ? { limit } : {}),
+    prompt: {
+      ...prompt,
+      ...(tool ? { tool: { name: tool.name, input: {} } } : {}),
+      ...(oneShotPermissionOption(att.prompt) !== undefined ? { delegable: true } : {}),
+    },
+    lastMessage,
+  };
+}
+export function withDefaultAttention(state: Omit<WorkerState, "attention"> & { attention?: Attention }, now = new Date().toISOString()): WorkerState {
+  if (state.attention) return state as WorkerState;
+  const status = state.status === "exited" || state.status === "recording-error" ? state.status : "unavailable";
+  return { ...state, attention: applyLifecycle(initialAttention(now, false), status, now) };
+}
 
 export interface StoredSession {
   session: Session;
@@ -229,8 +251,8 @@ export const unavailableState = (at: string): WorkerState => ({
   attention: applyLifecycle(initialAttention(at, false), "unavailable", at),
 });
 
-export function savedState(saved: WorkerState, at: string): WorkerState {
-  const { socketPath: _socketPath, permissionSocketPath: _permissionSocketPath, ...visible } = saved;
+export function savedState(saved: WorkerState & { spriteJournalSeq?: number }, at: string): WorkerState {
+  const { socketPath: _socketPath, permissionSocketPath: _permissionSocketPath, spriteJournalSeq: _spriteJournalSeq, ...visible } = saved;
   const status = visible.status === "exited" ? "exited" : "unavailable";
   return {
     ...visible,

@@ -306,13 +306,14 @@ test("a slow attachment receives a live 3 MiB burst and replays it from an earli
   await readThrough(live, from, 1);
   await f.kill(live.child);
 
+  const lastOut = f.records().length;
   const replay = f.attach();
   replay.child.stdout.pause();
   replay.send({ hello: { v: 2, epoch: 1, instance: f.instance, outFrom: from, inNext: 2 } });
   replay.send(input(2, "during-replay"));
   await until(() => endsWith("received=during-replay\n"), "output while replay is blocked");
   replay.child.stdout.resume();
-  assert.deepEqual(await replay.next(), { hello: { v: 2, lastApplied: 1, pending: [] } });
+  assert.deepEqual(await replay.next(), { hello: { v: 2, lastApplied: 1, lastOut, pending: [] } });
   await readThrough(replay, from, 2);
   const cursor = f.records().length;
   replay.send(input(3, "live"));
@@ -608,7 +609,7 @@ test("resize survives exit and recovery of a relaunch intent trims a torn line w
   assert.equal(existsSync(torn), false);
   assert.equal(readFileSync(checkpoint + ".launch", "utf8"), "keep");
   const remote = await f.raw(before.length, 5, 1, saved.instance);
-  assert.deepEqual(remote.hello, { v: 2, lastApplied: 5, pending: [] });
+  assert.deepEqual(remote.hello, { v: 2, lastApplied: 5, lastOut: before.length + 1, pending: [] });
   const lost = await remote.next();
   assert.partialDeepStrictEqual(lost, { k: "x", n: before.length + 1, code: null, signal: null, lost: true, tailComplete: false, drain: "skipped" });
   const recovered = readFileSync(f.log, "utf8");

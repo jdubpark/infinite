@@ -12,7 +12,19 @@ export type SpriteLinkState =
   | { state: "down"; error?: unknown }
   | { state: "error" | "failed"; code: string; message: string };
 
+export interface FrameReceipt {
+  numbered(n: number): void;
+  applied(): void;
+  replay?(lastOut?: number): boolean;
+}
+
+interface Queued {
+  frame: HostFrame;
+  receipt?: FrameReceipt;
+}
+
 export interface SpriteLinkOptions {
+  onWelcome?: (lastApplied: number) => void;
   open: (signal: AbortSignal) => Duplex | Promise<Duplex>;
   outFrom: number;
   epoch: number;
@@ -27,7 +39,7 @@ export class SpriteLinkClient {
   private readonly stop = new AbortController();
   private readonly jobs = new Map<string, AbortController>();
   private readonly replies = new Map<string, HookReply | "queued">();
-  private queue = new Map<number, HostFrame>();
+  private queue = new Map<number, Queued>();
   private delivered = Promise.resolve();
   private stream?: Duplex;
   private online = false;
@@ -35,6 +47,10 @@ export class SpriteLinkClient {
   private acknowledged = 0;
   private sent = 0;
   private cursor: number;
+  private tail?: number;
+  private received = 0;
+  private generation = 0;
+  private screenVersion = 0;
   private readonly epoch: number;
   private readonly instance = randomUUID();
   private rejected?: { frame: number | "hello" | "ping"; count: number };
@@ -51,16 +67,31 @@ export class SpriteLinkClient {
     void this.connect();
   }
 
-  write(data: string | Uint8Array): void {
+  get connected() { return this.online && !!this.stream && !this.stream.destroyed && !this.stop.signal.aborted; }
+  get screenCursor() { return this.tail !== undefined && this.cursor >= this.tail ? this.cursor : undefined; }
+  get inputGeneration() { return this.screenCursor !== undefined && this.cursor === this.received ? this.screenVersion : undefined; }
+  get answerGeneration() { return this.connected && this.inputGeneration !== undefined ? this.generation : undefined; }
+
+  async prepareInput(prompt: () => string | undefined) {
+    if (this.screenCursor === undefined || this.cursor === this.received || !this.connected) return this.inputGeneration;
+    const generation = this.generation, before = prompt();
+    await this.delivered;
+    return generation === this.generation && before === prompt() ? this.inputGeneration : undefined;
+  }
+
+  write(data: string | Uint8Array, receipt?: FrameReceipt): void {
     const bytes = typeof data === "string" ? Buffer.from(data, "utf8") : Buffer.from(data);
     const chunkSize = 256 * 1024;
     for (let i = 0; i < bytes.length; i += chunkSize) {
-      this.enqueue({ k: "i", d: bytes.subarray(i, i + chunkSize).toString("base64") });
+      this.enqueue({ k: "i", d: bytes.subarray(i, i + chunkSize).toString("base64") },
+        i + chunkSize >= bytes.length ? receipt : undefined);
     }
   }
 
   resize(cols: number, rows: number): void { this.enqueue({ k: "z", cols, rows }); }
-  signal(signal: string): void { this.enqueue({ k: "s", signal: signalSchema.shape.signal.parse(signal) }); }
+  signal(signal: string, receipt?: FrameReceipt): void {
+    this.enqueue({ k: "s", signal: signalSchema.shape.signal.parse(signal) }, receipt);
+  }
   relaunch(argv: string[]): void { this.enqueue({ k: "relaunch", argv }); }
 
   close(): void {
@@ -72,19 +103,20 @@ export class SpriteLinkClient {
     this.queue.clear();
   }
 
-  private enqueue(command: HostCommand): void {
+  private enqueue(command: HostCommand, receipt?: FrameReceipt): void {
     if (this.stop.signal.aborted) throw new Error("Sprite link closed");
     const n = this.acknowledged + this.queue.size + 1;
     const frame = hostFrameSchema.parse({ ...command, n });
     encodeLine(frame);
-    this.queue.set(n, frame);
+    if (this.initialized) receipt?.numbered(n);
+    this.queue.set(n, { frame, receipt });
     this.flush();
   }
 
   private flush() {
     const stream = this.stream;
     while (this.online && stream && !stream.destroyed && !stream.writableNeedDrain) {
-      const frame = this.queue.get(this.sent + 1);
+      const frame = this.queue.get(this.sent + 1)?.frame;
       if (!frame) return;
       stream.write(encodeLine(frame));
       this.sent = frame.n;
@@ -94,31 +126,46 @@ export class SpriteLinkClient {
   private acknowledge(n: number) {
     if (n < this.acknowledged || n > this.sent) throw new Error("Invalid Sprite input acknowledgment");
     while (this.acknowledged < n) {
-      const frame = this.queue.get(++this.acknowledged);
+      const entry = this.queue.get(this.acknowledged + 1);
+      entry?.receipt?.applied();
+      const frame = entry?.frame;
+      this.acknowledged++;
       if (frame?.k === "hr") this.replies.delete(frame.id);
       this.queue.delete(this.acknowledged);
     }
   }
 
-  private welcome({ hello: { lastApplied, pending } }: Welcome) {
+  private welcome({ hello: { lastApplied, lastOut, pending } }: Welcome) {
+    if (lastOut !== undefined && lastOut < this.cursor) throw new Error("Invalid Sprite output cursor");
+    this.tail = lastOut;
+    this.received = this.cursor;
+    this.generation++;
+    this.screenVersion++;
     if (this.initialized) this.acknowledge(lastApplied);
-    else this.acknowledged = lastApplied;
-    this.initialized = true;
+    else {
+      this.options.onWelcome?.(lastApplied);
+      this.acknowledged = lastApplied;
+    }
     if (this.rejected?.frame === "hello") this.rejected = undefined;
     this.sent = lastApplied;
     const waiting = new Set(pending.map(frame => frame.id));
     for (const id of this.jobs.keys()) if (!waiting.has(id)) this.cancel(id);
     for (const id of this.replies.keys()) if (!waiting.has(id)) this.replies.delete(id);
-    const unsent = this.queue;
-    this.queue = new Map();
-    for (const frame of unsent.values()) {
-      if (frame.k === "hr" && !waiting.has(frame.id)) {
+    const unsent = new Map<number, Queued>();
+    for (const entry of this.queue.values()) {
+      const { frame, receipt } = entry;
+      if ((frame.k === "hr" && !waiting.has(frame.id)) ||
+          (frame.k === "i" && receipt?.replay && !receipt.replay(lastOut))) {
         if (this.rejected?.frame === frame.n) this.rejected = undefined;
         continue;
       }
-      frame.n = lastApplied + this.queue.size + 1;
-      this.queue.set(frame.n, frame);
+      const n = lastApplied + unsent.size + 1;
+      if (!this.initialized || n !== frame.n) receipt?.numbered(n);
+      frame.n = n;
+      unsent.set(n, entry);
     }
+    this.queue = unsent;
+    this.initialized = true;
     this.online = true;
     this.flush();
     this.options.onState?.({ state: "up" });
@@ -236,12 +283,15 @@ export class SpriteLinkClient {
         else if (frame.n >= next) {
           if (frame.n !== next) throw new Error("Gap in Sprite output");
           const n = next++;
+          this.received = n;
+          if (this.tail !== undefined && this.cursor < this.tail) this.tail = Math.max(this.tail, n);
           const size = 128 + (frame.k === "o" ? frame.d.length : 0);
           buffered += size;
           this.delivered = this.delivered.then(async () => {
             if (stream.destroyed || this.stop.signal.aborted) return;
             await this.options.onRecord(frame);
             this.cursor = n;
+            this.screenVersion++;
             buffered -= size;
           }).catch(error => { stream.destroy(error); });
         }

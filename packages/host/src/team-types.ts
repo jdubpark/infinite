@@ -681,6 +681,7 @@ export interface TeamMember extends TeamAssignment {
   cwd: string;
   scratchDirectory?: string;
   sprite?: SpriteMemberPlacement;
+  spriteRecoveryId?: string;
   baseCommit: string;
   prompt: string;
   contextFeedback?: string;

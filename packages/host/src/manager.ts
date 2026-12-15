@@ -1,4 +1,6 @@
 import { assertHostRuntime, sessionSlotCount } from "./sprites/member-liveness.js";
+import { SpriteWorkerRecovery, type RecoveryHost } from "./sprites/worker-resume.js";
+import { SpriteWorkerStarts } from "./sprites/worker-resume-state.js";
 import type { LaunchOwner } from "./sprites/launch-store.js";
 import type { SpritesService } from "./sprites/service.js";
 import { ProjectContexts } from "./project-context.js";
@@ -10,11 +12,10 @@ import { readFileSync, mkdirSync, readdirSync, existsSync, rmSync, realpathSync,
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
-import { applyLifecycle, initialAttention, type Attention } from "@infinite/attention";
 import { unseal, unsealWith, writeSealed } from "./vault.js";
 import { readIndexedEvents } from "./signal-index.js";
 import { canonicalOrResolved, collectLivePermissionSockets, ensureSocketDir, existingWorkerSocket, readRecordedSocketPath, removeWorkerSockets, trustedWorkerSocket, workerCall, workerCallAt, type SocketTarget } from "./ipc.js";
-import { SealedFileCache, collectUnreadableActiveStates, listedSavedState, listedSession, parseStoredSession, savedState, unavailableState, type ListedSession, type SavedStatus, type StoredSession } from "./session-listing.js";
+import { SealedFileCache, collectUnreadableActiveStates, listedSavedState, listedSession, parseStoredSession, publicAttention, savedState, unavailableState, withDefaultAttention, type ListedSession, type SavedStatus, type StoredSession } from "./session-listing.js";
 import { assertRunnerDeployment } from "./deployment.js";
 import { DEFAULT_HOOKS } from "./config.js";
 import { codeModeEnabled } from "./code-mode.js";
@@ -34,7 +35,7 @@ import { composeLaunchPrompt, hasHostLaunchFields, headlessLaunch, matchesSessio
 import { withNativeContinuation } from "./native-continuation.js";
 import { SESSION_PERMISSION_ACTOR_LABEL, isRequesterNotice, sessionPermissionRequestId, type SessionPermissionAnswer } from "./permission-session-requests.js";
 import { deferredCallOpen, type HeadlessPermissionChannel } from "./permission-headless.js";
-import { agentBoundary, confirmDeadTeamRuntime, inventoryRuntimeProcesses, runtimeIdentity, stopRuntimeTree, type RuntimeProcess, type TeamRuntimeInspection, type TeamRuntimeRetirement } from "./team-retirement.js";
+import { agentBoundary, confirmDeadTeamRuntime, inventoryRuntimeProcesses, mergeRecordedRuntimeTree, runtimeIdentity, stopRuntimeTree, type RuntimeProcess, type TeamRuntimeInspection, type TeamRuntimeRetirement } from "./team-retirement.js";
 import { TeamError } from "./team-workspace.js";
 import { prepareMemberTrace } from "./member-traces.js";
 import { projectGithubRepository, sessionGithubGrant, sessionGithubScopeFor, type GithubGrantScope, type SessionGithubOrigin } from "./github-grants.js";
@@ -87,30 +88,6 @@ interface TeamPermissionExpansionLedger {
   requests: Record<string, StoredTeamPermissionExpansion>;
   prompts: Record<string, string>;
 }
-function mergeRecordedRuntimeTree(known: RuntimeProcess[], current: RuntimeProcess[]): RuntimeProcess[] {
-  const prior = new Map(known.map(row => [row.pid, row]));
-  const observed = new Map(current.map(row => [row.pid, row]));
-  for (const row of known) {
-    const now = observed.get(row.pid);
-    if (now && now.born !== row.born) throw new TeamError(409, "runtime-identity-changed", "A recorded process ID now belongs to a different process.");
-  }
-  const roots = new Set(known.filter(row => {
-    const now = observed.get(row.pid);
-    return now?.born === row.born && !now.state.startsWith("Z");
-  }).map(row => row.pid));
-  for (;;) {
-    const before = roots.size;
-    for (const row of current) if (roots.has(row.parent)) roots.add(row.pid);
-    if (roots.size === before) break;
-  }
-  for (const row of current) if (roots.has(row.pid)) {
-    if (row.pid <= 1 || row.pid === process.pid) throw new TeamError(409, "runtime-identity-changed", "The runtime tree contains an unsafe process identity.");
-    const old = prior.get(row.pid);
-    if (old && old.born !== row.born) throw new TeamError(409, "runtime-identity-changed", "A discovered process ID now belongs to a different process.");
-    prior.set(row.pid, row);
-  }
-  return [...prior.values()];
-}
 interface DeletedSessionReceipt {
   id: string;
   fingerprint: string;
@@ -125,27 +102,7 @@ export function projectCwd(projectPath: string, cwd?: string): string {
   if (isAbsolute(child) || child === ".." || child.startsWith("../") || !statSync(directory).isDirectory()) throw new ContentError("The session directory must be inside its project", 400);
   return directory;
 }
-export function publicAttention(att: Attention): Attention {
-  const lastMessage = att.lastMessage?.slice(0, 280);
-  const limit = att.limit ? { ...att.limit, message: att.limit.message.slice(0, 300) } : undefined;
-  if (att.state !== "needs-you" || !att.prompt) return { ...att, lastMessage, ...(limit ? { limit } : {}) };
-  const { tool, ...prompt } = att.prompt;
-  return {
-    ...att,
-    ...(limit ? { limit } : {}),
-    prompt: {
-      ...prompt,
-      ...(tool ? { tool: { name: tool.name, input: {} } } : {}),
-      ...(oneShotPermissionOption(att.prompt) !== undefined ? { delegable: true } : {}),
-    },
-    lastMessage,
-  };
-}
-export function withDefaultAttention(state: Omit<WorkerState, "attention"> & { attention?: Attention }, now = new Date().toISOString()): WorkerState {
-  if (state.attention) return state as WorkerState;
-  const status = state.status === "exited" || state.status === "recording-error" ? state.status : "unavailable";
-  return { ...state, attention: applyLifecycle(initialAttention(now, false), status, now) };
-}
+export { publicAttention, withDefaultAttention };
 export class Manager {
   private contexts?: ProjectContexts;
   get projectContexts() { return this.contexts ??= new ProjectContexts(this.config, this.key); }
@@ -155,6 +112,11 @@ export class Manager {
   private createAdmission: Promise<unknown> = Promise.resolve();
   readonly hostLoad: HostLoadGate;
   readonly sprites?: SpritesService;
+  private spriteWorkers?: SpriteWorkerRecovery;
+  useSpriteWorkers(host: RecoveryHost) {
+    if (this.sprites) this.spriteWorkers = new SpriteWorkerRecovery(host, this.sprites, input =>
+      this.startWorker({ ...input, prompt: "", executionIdentity: "production" }));
+  }
   readonly socketDir: string; readonly socketTarget: Exclude<SocketTarget, string>;
   private readonly staticSocketTarget: Exclude<SocketTarget, string>;
   private readonly handoffProjects = new Map<string, string>();
@@ -262,7 +224,7 @@ export class Manager {
     const key = id.toLowerCase();
     const operation = this.createAdmission.then(async () => {
       const pendingBeforeList = new Map(this.pendingCreates);
-      const listed = await this.list(), unreadable = await this.unreadableActiveStates();
+      const listed = await this.list({ admission: true }), unreadable = await this.unreadableActiveStates();
       const active = sessionSlotCount(listed, unreadable.map(({ id, state }) => ({ id, ...state })), pendingBeforeList, this.sprites, owner);
       if (this.pendingCreates.has(key) || active >= (permissionCoordinator && this.config.maxSessions > 0 ? this.config.maxSessions + 1 : this.config.maxSessions))
         throw new Error("The configured session limit has been reached");
@@ -323,20 +285,32 @@ export class Manager {
     catch {
       const now = new Date().toISOString();
       const file = join(this.config.stateDir, "sessions", id, "status.sealed");
-      if (existsSync(file)) return savedState(unseal<WorkerState>(this.key, `${id}:status`, readFileSync(file, "utf8")), now);
-      return unavailableState(now);
+      if (!existsSync(file)) { void this.spriteWorkers?.detect(id); return unavailableState(now); }
+      let state: WorkerState;
+      try { state = savedState(unseal<WorkerState>(this.key, `${id}:status`, readFileSync(file, "utf8")), now); }
+      catch (error) {
+        const runtime = this.spriteWorkers && this.meta(id).session.runtime;
+        if (runtime?.transport !== "sprite") throw error;
+        void this.spriteWorkers?.detect(id);
+        return { ...unavailableState(now), runtime };
+      }
+      void this.spriteWorkers?.detect(id, state);
+      return state;
     }
   }
-  private async listedState(id: string, createdAt: string, dirTrustCache: Map<string, boolean>): Promise<WorkerState> {
+  private async listedState(id: string, createdAt: string, dirTrustCache: Map<string, boolean>, recovery?: SpriteWorkerRecovery): Promise<WorkerState> {
     const direct = existingWorkerSocket(this.staticSocketTarget, id, undefined, dirTrustCache);
     if (direct) try { return withDefaultAttention(await workerCallAt(direct, { op: "state", screen: false })); } catch {}
     const saved = this.savedStatus.read(id, join(this.config.stateDir, "sessions", id, "status.sealed"), Date.now());
     const recorded = saved?.socketPath ? trustedWorkerSocket(saved.socketPath, dirTrustCache) : undefined;
     if (recorded) try { return withDefaultAttention(await workerCallAt(recorded, { op: "state", screen: false })); } catch {}
-    return saved === undefined ? unavailableState(createdAt) : listedSavedState(saved);
+    const state = saved === undefined ? unavailableState(createdAt) : listedSavedState(saved);
+    void recovery?.detect(id, state);
+    return state;
   }
   unreadableActiveStates() { return collectUnreadableActiveStates(join(this.config.stateDir, "sessions"), id => existsSync(this.deletedReceiptPath(id)), (id, file, now) => this.listedMeta.read(id, file, now), (id, cache) => this.listedState(id, "", cache)); }
-  async list(options: { includeFullMessage?: boolean } = {}) {
+  async list(options: { includeFullMessage?: boolean; admission?: true } = {}) {
+    const recovery = options.admission ? undefined : this.spriteWorkers;
     const now = Date.now(), dirTrustCache = new Map<string, boolean>();
     const ids = readdirSync(join(this.config.stateDir, "sessions")).filter(
       (n) => /^[a-f0-9-]{36}$/i.test(n) && !existsSync(this.deletedReceiptPath(n)),
@@ -348,8 +322,8 @@ export class Manager {
         if (existsSync(this.deletedReceiptPath(id))) throw new Error("Session not found");
         const summary = this.listedMeta.read(id, join(this.config.stateDir, "sessions", id, "meta.sealed"), now);
         if (summary === undefined) throw new Error("Session not found");
-        const { screen: _screen, ...state } = await this.listedState(id, summary.createdAt, dirTrustCache).catch(
-          () => unavailableState(summary.createdAt),
+        const { screen: _screen, ...state } = await this.listedState(id, summary.createdAt, dirTrustCache, recovery).catch(
+          () => { void recovery?.detect(id); return unavailableState(summary.createdAt); },
         );
         return {
           ...summary,
@@ -869,7 +843,7 @@ export class Manager {
     if (requestId.toLowerCase() === sessionId.toLowerCase()) throw new ContentError("Resumption needs a new request identity", 400);
     const [first, second] = sessionId.toLowerCase() < requestId.toLowerCase() ? [sessionId, requestId] : [requestId, sessionId];
     return this.serializeSession(first, () => this.serializeSession(second, () =>
-      this.resumeOnce(sessionId, requestId, startedBy === "owner" ? "owner-started" : undefined),
+      this.resumeOnce(sessionId, requestId, startedBy),
     )).then(outcome => "aliasedTargetId" in outcome ? this.serializeSession(outcome.aliasedTargetId, async () => {
       const target = this.meta(outcome.aliasedTargetId).session;
       if (target.projectId !== outcome.projectId || (target.projectRoot ?? target.cwd) !== outcome.projectPath)
@@ -877,10 +851,15 @@ export class Manager {
       return { ...target, ...(await this.state(outcome.aliasedTargetId)) };
     }) : outcome);
   }
-  private async resumeOnce(sessionId: string, requestId: string, github?: SessionGithubOrigin): Promise<(Session & WorkerState) | { aliasedTargetId: string; projectId: string; projectPath: string }> {
-    if (this.handoffRequest(sessionId)) throw new ContentError("This session yielded to a team; inspect its handoff instead of resuming it");
-    if (requestId.toLowerCase() === sessionId.toLowerCase()) throw new ContentError("Resumption needs a new request identity", 400);
+  private async resumeOnce(sessionId: string, requestId: string, startedBy?: "owner"): Promise<(Session & WorkerState) | { aliasedTargetId: string; projectId: string; projectPath: string }> {
     const session = this.meta(sessionId).session;
+    if (session.team && session.runtime?.transport === "sprite") {
+      if (!this.spriteWorkers || startedBy !== "owner") throw new ContentError("Only the owner can retry Sprite recovery");
+      await this.spriteWorkers.reset(sessionId, requestId);
+      return { ...session, ...await this.state(sessionId) };
+    }
+    const github: SessionGithubOrigin | undefined = startedBy === "owner" ? "owner-started" : undefined;
+    if (this.handoffRequest(sessionId)) throw new ContentError("This session yielded to a team; inspect its handoff instead of resuming it");
     const project = this.config.projects.find(project => project.id === session.projectId);
     if (!project || (session.projectRoot ? realpathSync(project.path) !== session.projectRoot : session.cwd !== realpathSync(project.path)))
       throw new ContentError("The recorded conversation belongs to a different codebase binding. Start a new session.", 409);
@@ -1078,41 +1057,23 @@ export class Manager {
       if (openCode?.major === 2 && openCodeLaunch)
         openCodeMemberEnv = await prepareOpenCodeMemberIsolation(openCodeLaunch, cwd, dir);
       mkdirSync(dir, { recursive: true, mode: 0o700 });
-      writeSealed(join(dir, "meta.sealed"), this.key, `${id}:meta`, { session, fingerprint });
-      if (request.team) try { this.fuse?.started(id); } catch {}
-      const builtWorker = import.meta.url.endsWith(".ts") && process.env.INFINITE_PRECOMPILED_HOST === "1" ? fileURLToPath(new URL("../dist/worker.js", import.meta.url)) : undefined;
-      const worker = builtWorker && existsSync(builtWorker) ? builtWorker : fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "./worker.ts" : "./worker.js", import.meta.url));
-      const args = worker.endsWith(".ts") ? ["--import", "tsx", worker] : [worker];
-      const child = spawn(process.execPath, args, {
-        detached: true, stdio: ["pipe", "ignore", "ignore"], ...(remote ? { env: {} } : {}),
-        cwd: fileURLToPath(new URL("../../../", import.meta.url)),
-      });
-      child.on("error", () => {});
-      child.stdin.on("error", () => {});
       const githubScope = remote ? undefined : sessionGithubScopeFor({ team: Boolean(request.team), origin: github, repository: projectGithubRepository(project), executionIdentity });
       const githubGrant = remote ? undefined : sessionGithubGrant(this.config, githubScope, { sessionId: id, projectId: request.projectId }), codexTraceRoot = remote ? undefined : prepareMemberTrace(this.config, id, request.provider, request.team, launchProfile);
-      child.stdin.end(
-        JSON.stringify({
-          session, executionIdentity,
-          profile: launchProfile, sprite: remote,
-          openCodeMemberEnv,
-          stateDir: this.config.stateDir,
-          runDir: this.config.runDir, ...(this.socketDir !== this.config.runDir ? { socketDir: this.socketDir } : {}),
-          key: this.key.toString("base64"),
-          prompt, codeMode: session.codeMode === true,
-          ...(request.workspace ? { executorTokenHash: createHash("sha256").update(request.workspace.token).digest("hex") } : {}),
-          ...(headless?.bootstrap ? { permissionChannel: { socket: this.headlessChannel?.primarySocketPath?.() ?? headless.bootstrap.socket } } : {}),
-          ...(githubGrant ? { github: githubGrant } : {}), ...(codexTraceRoot ? { codexTraceRoot } : {}),
-          attention: {
-            hooks: plan?.hooks ?? (request.nativeArgs !== undefined ? { claude: false, codex: false } : this.config.attention?.hooks ?? DEFAULT_HOOKS),
-            idleAfterMs: this.config.attention?.idleAfterMs ?? 20000,
-            limitConfirmMs: this.config.attention?.limitConfirmMs ?? 30000,
-          },
-        } satisfies OpenCodeMemberBootstrap),
-      );
-      if (openCodeMemberEnv) child.once("close", removeOpenCodeMemberConfig.bind(null, openCodeMemberEnv));
+      const input = {
+        session, executionIdentity, profile: launchProfile, sprite: remote, openCodeMemberEnv, prompt,
+        hooks: plan?.hooks ?? (request.nativeArgs !== undefined ? { claude: false, codex: false } : this.config.attention?.hooks ?? DEFAULT_HOOKS),
+        ...(request.workspace ? { executorTokenHash: createHash("sha256").update(request.workspace.token).digest("hex") } : {}),
+        ...(headless?.bootstrap ? { permissionChannel: { socket: this.headlessChannel?.primarySocketPath?.() ?? headless.bootstrap.socket } } : {}),
+        ...(githubGrant ? { github: githubGrant } : {}), ...(codexTraceRoot ? { codexTraceRoot } : {}),
+      };
+      const start = () => {
+        writeSealed(join(dir, "meta.sealed"), this.key, `${id}:meta`, { session, fingerprint });
+        if (request.team) try { this.fuse?.started(id); } catch {}
+        return this.startWorker(input);
+      };
+      if (remote) await new SpriteWorkerStarts(dir, this.key, id).launch(input, start);
+      else await start();
       openCodeMemberEnv = undefined;
-      child.unref();
       for (let attempt = 0; attempt < 84; attempt++) {
         const state = await this.state(id);
         if (state.status !== "unavailable" && (request.workspace || state.status !== "starting")) return { ...session, ...state };
@@ -1123,6 +1084,33 @@ export class Manager {
       if (!sprite) this.pendingCreates.delete(id.toLowerCase());
       removeOpenCodeMemberConfig(openCodeMemberEnv);
     }
+  }
+  private async startWorker({ hooks, ...input }: Omit<OpenCodeMemberBootstrap, "stateDir" | "runDir" | "socketDir" | "key" | "codeMode" | "attention"> & { hooks: OpenCodeMemberBootstrap["attention"]["hooks"] }) {
+    const { stateDir, runDir, attention } = this.config;
+    const bootstrap: OpenCodeMemberBootstrap = {
+      ...input, stateDir, runDir, ...(this.socketDir !== runDir ? { socketDir: this.socketDir } : {}),
+      key: this.key.toString("base64"), codeMode: input.session.codeMode === true,
+      attention: { hooks, idleAfterMs: attention?.idleAfterMs ?? 20000, limitConfirmMs: attention?.limitConfirmMs ?? 30000 },
+    };
+    const builtWorker = import.meta.url.endsWith(".ts") && process.env.INFINITE_PRECOMPILED_HOST === "1" ? fileURLToPath(new URL("../dist/worker.js", import.meta.url)) : undefined;
+    const worker = builtWorker && existsSync(builtWorker) ? builtWorker : fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "./worker.ts" : "./worker.js", import.meta.url));
+    const args = worker.endsWith(".ts") ? ["--import", "tsx", worker] : [worker];
+    const child = spawn(process.execPath, args, {
+      detached: true, stdio: ["pipe", "ignore", "ignore"], ...(input.sprite ? { env: {} } : {}),
+      cwd: fileURLToPath(new URL("../../../", import.meta.url)),
+    });
+    child.on("error", () => {});
+    child.stdin.on("error", () => {});
+    child.unref();
+    if (input.openCodeMemberEnv) child.once("close", removeOpenCodeMemberConfig.bind(null, input.openCodeMemberEnv));
+    try {
+      if (input.sprite) {
+        if (!child.pid) throw new Error("The Sprite worker did not start");
+        const id = input.session.id;
+        await new SpriteWorkerStarts(join(stateDir, "sessions", id), this.key, id).starting(child.pid, bootstrap);
+      }
+      child.stdin.end(JSON.stringify(bootstrap));
+    } catch (error) { child.stdin.destroy(); throw error; }
   }
   handoffRequest(id: string) {
     let cursor = 0;

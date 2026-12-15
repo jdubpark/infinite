@@ -16,6 +16,7 @@ import {
   type TeamPromptSection,
 } from "./team-prompt-sections.js";
 import { TeamError } from "./team-workspace.js";
+import { redactCheckCommand } from "./sprites/guest-input.js";
 import type { BlockerEvidence, TeamMember, TeamModelProfile, TeamProject, TeamRun, TeamScout, TeamTask, TeamPermissionRecoveryStep, TeamPermissionRecoveryView, TeamView } from "./team-types.js";
 import type { Provider } from "./types.js";
 import type { Mission, MissionCoordinatorProvider } from "./mission-types.js";
@@ -158,7 +159,7 @@ export type TeamContextSnapshot = {
   advisoryMemory?: string;
   feedback: string | null;
 };
-function withoutPrivateSettings<T extends object>(project: T): T {
+function withoutPrivateSettings<T extends Partial<Pick<TeamProject, "setup" | "checks">>>(project: T): T {
   const copy = { ...project } as Record<string, unknown>;
   delete copy.features;
   delete copy.eval;
@@ -167,6 +168,8 @@ function withoutPrivateSettings<T extends object>(project: T): T {
   delete copy.objective;
   delete copy.warmRepair;
   delete copy.search;
+  if (project.setup) copy.setup = redactCheckCommand(project.setup);
+  if (project.checks) copy.checks = project.checks.map(redactCheckCommand);
   return copy as T;
 }
 export const UNREPORTED_ROLES: ReadonlySet<TeamMember["role"]> = new Set(["permission-coordinator", "evaluator", "judge"]);
@@ -346,6 +349,7 @@ const textSections = (...texts: string[]): TeamPromptSection[] => texts.filter(B
 export function teamPromptSpec(run: TeamRun, role: TeamMember["role"], task?: TeamTask | TeamScout, feedback?: string, provider: Provider = run.provider, modelProfile?: TeamModelProfile, configuredProject?: Pick<TeamProject, "setup" | "checks">, permissionRecoveryHistory: TeamPermissionRecoveryView[] = [], publishHeads = true, advisoryMemory?: string): { prompt: string; promptSections: TeamPromptSection[] } {
   const deliveryBranch = teamDeliveryBranch(run) ?? "";
   if (role === "delivery" && run.delivery && !deliveryBranch) throw new TeamError(409, "delivery-branch-unknown", UNKNOWN_DELIVERY_BRANCH);
+  const visibleProject = configuredProject && withoutPrivateSettings(configuredProject);
   const implementerTask = task && role === "implementer" && "paths" in task
     ? (({ rubric: _rubric, ownerRating: _ownerRating, diffStat: _diffStat, reviewRounds: _reviewRounds, summary: _summary, routing: _routing, ...safeTask }) => safeTask)(task)
     : task;
@@ -459,7 +463,7 @@ Confirm the remote branch and PR head equal ${run.headCommit}. Confirm required 
         ? `The owner authorized this team to establish checks for a new project. Your plan MUST include verification: {"setup":{"command":"npm","args":["ci"]},"checks":[{"command":"npm","args":["run","check"]}]}. This is a format example, not a required stack. Choose commands for the actual project; omit setup when unnecessary. Include tasks that create the build/test scripts and meaningful integration or end-to-end coverage. Commands run under the host's configured execution identity after integration. They must verify the objective, not simply exit successfully. Do not use them to bypass a provider refusal, publish, deploy, or change permissions. The host will freeze these commands before implementation; later plans cannot weaken them.`
         : "",
       role === "project-manager" && !run.establishChecks && !run.verification
-        ? `Configured project setup and checks for this run: ${JSON.stringify({ setup: configuredProject?.setup ?? null, checks: configuredProject?.checks ?? [] })}. The checks run after integration and are fixed; your plan MUST NOT include verification. If they seem insufficient, say so in the summary and have tasks run additional commands (such as a workspace's lint or typecheck) themselves and report results.`
+        ? `Configured project setup and checks for this run: ${JSON.stringify({ setup: visibleProject?.setup ?? null, checks: visibleProject?.checks ?? [] })}. The checks run after integration and are fixed; your plan MUST NOT include verification. If they seem insufficient, say so in the summary and have tasks run additional commands (such as a workspace's lint or typecheck) themselves and report results.`
         : "",
       run.verification
         ? `Accepted verification commands (retained across retries, steering, and goal continuation):\n${JSON.stringify(run.verification)}\nThese commands execute after integration. Implement their scripts and dependencies in the assigned paths. The coordinator may omit verification from subsequent plans or repeat this exact value; it cannot replace it. Agents arrange any tools needed in their own workspace under their existing provider permissions. The host runs setup for the reviewer only after integration succeeds.`

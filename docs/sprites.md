@@ -66,7 +66,7 @@ Every ten minutes the host sweeps. It deletes retired Sprites in its ledger whos
 
 A project whose ID is in `sprites.members.projects` runs its team checks in a Sprite when `sprites.golden` is set. The host forks a fresh Sprite from the project's golden image, including `sprites.members.setup`, and seeds it at the integrated commit. The verification setup runs first in the fork, then each configured check. No new keys are needed. See [team checks in Sprites](../README.md#team-checks-in-sprites) and [cloud verification](../README.md#cloud-verification) for the receipt and the failure cases.
 
-The check Sprite counts against `maxSprites` and the monthly budget gate. The host reserves it before the fork. If the gate holds, the host waits up to ten minutes in total, then records the first check as not started and blocks the run.
+The check Sprite counts against `maxSprites` and the monthly budget gate. The host reserves it before the fork. If the gate holds, the host waits up to ten minutes in total from the first hold, then records the first check as not started and blocks the run.
 
 The host deletes the check Sprite when the checks finish. If the delete fails, the host sweep described under "Configure the host" removes it later. At startup the host retires check Sprites left by an earlier process and closes their open receipts as stopped.
 

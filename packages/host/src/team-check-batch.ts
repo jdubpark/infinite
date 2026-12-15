@@ -10,6 +10,7 @@ type TeamCheckEntry = TeamRun["checks"][number];
 type OutputSink = (chunk: Buffer, stream: "stdout" | "stderr") => void;
 
 export type VerificationCommand = { command: TeamCommand; phase?: "setup"; context: "setup" | "verification" };
+export type CheckIdentity = { readonly revision: number; readonly round: number; readonly head: string };
 export type CheckBatch = { results: TeamCheckEntry[]; spriteFailed?: true };
 export type CheckStep = {
   status: "passed" | "failed" | "interrupted";
@@ -23,23 +24,30 @@ export interface CheckRunner {
   run(entry: VerificationCommand, timeoutMs: number, onOutput: OutputSink): Promise<CheckStep>;
 }
 
+export function checkCurrent(host: Pick<ConsumerHost, "closed">, stored: Stored, identity: CheckIdentity, signal: AbortSignal): boolean {
+  return !host.closed && !signal.aborted && stored.run.revision === identity.revision &&
+    stored.pending?.kind === "check" && stored.pending.revision === identity.revision;
+}
+
 export async function runCheckCommands(
   host: Pick<ConsumerHost, "config" | "closed" | "enqueue" | "save" | "replaceCheck">,
-  stored: Stored, commands: VerificationCommand[], runner: CheckRunner,
+  stored: Stored, identity: CheckIdentity, signal: AbortSignal, commands: VerificationCommand[], runner: CheckRunner,
 ): Promise<TeamCheckEntry[]> {
-  const run = stored.run, revision = run.revision, round = run.round, head = run.headCommit!;
+  const run = stored.run, { revision, round, head } = identity;
   const record = () => runner.record?.();
   const results: TeamCheckEntry[] = [];
   for (const entry of commands) {
     const { context: _context, ...check } = entry;
     const baseCheck = { ...check, startedAt: timestamp(), revision, round, headCommit: head, ...runner.receiptId && { receiptId: runner.receiptId } };
     const runningCheck: TeamCheckEntry = { ...baseCheck, status: "running", output: "" };
-    await host.enqueue(run.id, () => {
-      if (host.closed) return;
+    const started = await host.enqueue(run.id, () => {
+      if (!checkCurrent(host, stored, identity, signal)) return false;
       record();
       run.checks.push(runningCheck);
       host.save(stored);
+      return true;
     });
+    if (!started) break;
     const scanner = new CheckOutputScanner(), metrics = metricObserver();
     let step: CheckStep;
     try {

@@ -4,7 +4,7 @@ import { escalationPool, READ_CORRECTIONS, type TeamCommand, type TeamMember, ty
 import { setStoredMemberPrompt, teamDeliveryBranch, teamPromptSpec, type BuiltPrompt } from "./team-prompts.js";
 import { reviewEvidenceProblems } from "./team-acceptance.js";
 import { checkFeedback } from "./team-check-output.js";
-import { runCheckCommands, type CheckBatch } from "./team-check-batch.js";
+import { runCheckCommands, type CheckBatch, type CheckIdentity } from "./team-check-batch.js";
 import { spriteChecksEnabled } from "./sprites/check-run.js";
 import { runSpriteChecks, spriteImageSetup } from "./team-sprite-checks.js";
 import type { RouterStart, RoutingRecorder } from "./routing-recorder.js";
@@ -737,7 +737,7 @@ export class TeamConsumer {
     } catch (error) { if (!isBenignEnrichError(error, signal.aborted, this.host.closed)) this.host.diag.warnUnexpected("read-tree", error); return undefined; }
   }
   check(stored: Stored) {
-    const run = stored.run, revision = run.revision, head = run.headCommit!;
+    const run = stored.run, revision = run.revision, head = run.headCommit!, identity: CheckIdentity = { revision, round: run.round, head };
     const required = this.requiredChecks(run);
     if (!required?.length) throw new TeamError(409, "verification-required", "Required verification commands have not been established; the team cannot be ready for review.");
     const commands = this.verificationCommands(run).map((entry, index) => ({ ...entry, context: index === 0 && entry.phase === "setup" ? "setup" as const : "verification" as const }));
@@ -747,7 +747,7 @@ export class TeamConsumer {
     this.host.operation(stored, "check", async (signal): Promise<CheckBatch> => {
       if (onSprite) {
         const configured = run.handoff?.project ?? this.host.config.projects.find(project => project.id === run.projectId)?.team;
-        return runSpriteChecks({ host: this.host, stored, sprites: onSprite, commands, imageSetup: spriteImageSetup(onSprite, run, configured), signal });
+        return runSpriteChecks({ host: this.host, stored, identity, sprites: onSprite, commands, imageSetup: spriteImageSetup(onSprite, run, configured), signal });
       }
       const prefix = this.host.config.teams?.commandPrefix;
       this.host.assertRunPath(stored, run.workspace);
@@ -762,7 +762,7 @@ export class TeamConsumer {
         this.host.event(stored, `Configured checks are running in a disposable verification workspace: ${verificationPath}.`);
         this.host.save(stored);
       });
-      const results = await runCheckCommands(this.host, stored, commands, {
+      const results = await runCheckCommands(this.host, stored, identity, signal, commands, {
         run: async (entry, timeoutMs, onOutput) => {
           const result = await teamOperationCommand(entry.command, verification.workspace, signal, timeoutMs, prefix, undefined, onOutput);
           return {

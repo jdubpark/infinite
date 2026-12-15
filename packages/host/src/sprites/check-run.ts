@@ -100,18 +100,6 @@ type CheckHost = SpriteHost & Pick<SpritesService, "golden" | "config">;
 type Interruption = Required<Pick<SpriteCheckResult, "outcome" | "reason">>;
 type Inspection = "lost" | "stopped" | NonNullable<SpriteCheckResult["changed"]> | undefined;
 
-export function redactCheckCommand(command: TeamCommand): TeamCommand {
-  const safe = (field: string) => {
-    try {
-      checkCredentials({ field });
-      return field;
-    } catch {
-      return "[redacted]";
-    }
-  };
-  return { command: safe(command.command), args: command.args.map(safe) };
-}
-
 function waited(ms: number) {
   if (ms < 60_000) {
     const seconds = Math.max(1, Math.ceil(ms / 1000));
@@ -335,11 +323,25 @@ export class SpriteChecks {
       throw fail("A configured check command names a host path outside the Sprite guest directories or contains a private credential, so the checks cannot run in a Sprite.", "unavailable");
     }
 
-    const deadline = performance.now() + this.holdTimeoutMs;
+    let held: { detail: string; deadline: number } | undefined;
+    const expired = (detail: string) => new HoldExpired(`No Sprite was available for the checks within ${waited(this.holdTimeoutMs)}: ${detail}`);
     const hold = async (detail: string) => {
-      const left = deadline - performance.now();
-      if (left <= 0) throw new HoldExpired(`No Sprite was available for the checks within ${waited(this.holdTimeoutMs)}: ${detail}`);
+      held = { detail, deadline: held?.deadline ?? performance.now() + this.holdTimeoutMs };
+      const left = held.deadline - performance.now();
+      if (left <= 0) throw expired(detail);
       await delay(Math.min(this.holdPollMs, left), undefined, { signal });
+    };
+    const withinHold = async <T>(work: Promise<T>): Promise<T> => {
+      if (!held) return work;
+      const { detail, deadline } = held;
+      void work.catch(() => {});
+      let timer: NodeJS.Timeout | undefined;
+      const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(expired(detail)), Math.max(0, deadline - performance.now())); });
+      try {
+        return await Promise.race([work, late]);
+      } finally {
+        clearTimeout(timer);
+      }
     };
     let step = "image";
     let name: string | undefined;
@@ -348,11 +350,12 @@ export class SpriteChecks {
       for (;;) {
         signal.throwIfAborted();
         step = "image";
-        const result = await goldenImage(host, projectId, { cwd, baseCommit: commit }, assertPath, prefix, imageSetup, signal);
+        const result = await withinHold(goldenImage(host, projectId, { cwd, baseCommit: commit }, assertPath, prefix, imageSetup, signal));
         if (result.status === "held") {
           await hold(result.reason);
           continue;
         }
+        if (held && performance.now() >= held.deadline) throw expired(held.detail);
         step = "reservation";
         const reservation = host.gate.reserve({ kind: "check", checkId, runId });
         if (!reservation.admitted) {

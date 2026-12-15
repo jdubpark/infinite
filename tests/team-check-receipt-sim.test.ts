@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import test, { type TestContext } from "node:test";
 import {
@@ -48,6 +48,7 @@ function commitEmpty(cwd: string, message: string) {
 
 class ScriptedChecks {
   plan: Plan = { mode: "passed", at: 0 };
+  preparing?: { reached(): void; release: Promise<void> };
   readonly receipts = new Map<string, SpriteCheckReceipt>();
   lastId = "";
   private opened = 0;
@@ -60,6 +61,12 @@ class ScriptedChecks {
       id: checkId, runner: "sprite", sourceCommit: commit, toolchain: clone(toolchain), startedAt: new Date().toISOString(), commands: [],
     };
     this.receipts.set(checkId, data);
+    const { preparing } = this;
+    this.preparing = undefined;
+    if (preparing) {
+      preparing.reached();
+      await preparing.release;
+    }
     if (this.plan.mode === "unavailable") {
       const reason = "The check Sprite could not be prepared during fork.";
       Object.assign(data, { outcome: "unavailable", reason, finishedAt: new Date().toISOString() });
@@ -88,6 +95,7 @@ class ScriptedChecks {
       get receipt() { return clone(data); },
       async run(entry: CheckEntry, _timeoutMs: number, onOutput?: (chunk: Buffer, stream: "stdout" | "stderr") => void): Promise<SpriteCheckResult> {
         if (interruption) return { ...interruption };
+        if (signal.aborted) return interrupt(entry, "stopped", `The checks were stopped before the command started in Sprite ${name}.`, "");
         const index = data.commands.length;
         const output = `${entry.command.args.join(" ")} output ${checkId} ${index}\n`;
         onOutput?.(Buffer.from(output), "stdout");
@@ -120,7 +128,8 @@ class ScriptedChecks {
       async close() {
         data.deleted = true;
         data.finishedAt = new Date().toISOString();
-        data.outcome ??= data.commands.every(item => item.status === "passed") ? "passed" : "failed";
+        data.outcome ??= data.commands.some(item => item.status !== "passed") ? "failed"
+          : data.commands.length < input.commands.length ? "stopped" : "passed";
         return clone(data);
       },
     };
@@ -324,7 +333,7 @@ async function simulate(t: TestContext, seed: number, mutant?: Invariant, seen?:
   try {
   const steps = 6 + pick(5);
   for (let index = 0; index < steps; index++) {
-    const kind = (["batch", "batch", "restart", "crash", "reload"] as const)[pick(5)]!;
+    const kind = (["batch", "batch", "restart", "crash", "reload", "steer"] as const)[pick(6)]!;
     seen?.add(kind);
     if (kind === "reload") {
       if (script.plan.mode === "changed" && expected) expected = {};
@@ -347,6 +356,18 @@ async function simulate(t: TestContext, seed: number, mutant?: Invariant, seen?:
       continue;
     }
     expected = undefined;
+    if (kind === "steer") {
+      let reached = false, release = () => {};
+      script.preparing = { reached: () => { reached = true; }, release: new Promise<void>(resolve => { release = resolve; }) };
+      (teams as unknown as Internal).check(stored());
+      await waitFor(() => reached, `seed ${seed}, step ${step}: the check Sprite is being prepared`);
+      await teams.steer(f.run.id, { requestId: randomUUID(), revision: stored().run.revision, text: `Steering during check preparation at step ${step}.` });
+      release();
+      await settle();
+      saved();
+      verify();
+      continue;
+    }
     if (kind === "crash") {
       (teams as unknown as Internal).check(stored());
       await settle();
@@ -387,7 +408,7 @@ for (const seed of SEEDS) {
 
 test("the default seeds cover every kind of step", () => {
   if (process.env.TEAM_CHECK_RECEIPT_SIM_SEED) return;
-  for (const kind of ["passed", "failed", "timed-out", "lost", "changed", "unavailable", "restart", "crash", "reload"]) assert.ok(coverage.has(kind), `no step of kind ${kind}`);
+  for (const kind of ["passed", "failed", "timed-out", "lost", "changed", "unavailable", "restart", "crash", "reload", "steer"]) assert.ok(coverage.has(kind), `no step of kind ${kind}`);
 });
 
 test("each receipt invariant catches its mutation of the persisted record", { timeout: 300000 }, async t => {

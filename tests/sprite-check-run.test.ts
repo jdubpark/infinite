@@ -192,6 +192,35 @@ test("a hold that clears within the wait lets the checks run", async t => {
   await session.close();
 });
 
+test("a golden image lookup that returns after the wait ends reports the checks unavailable and forks nothing", async t => {
+  const { warm, open, config, a, calls, checkRecords, golden } = await project(t, { holdPollMs: 10, holdTimeoutMs: 200 });
+  await warm();
+  config.maxSprites = 1;
+  const ensure = golden.ensure.bind(golden);
+  let lookups = 0, returned = false;
+  let late: Promise<unknown> | undefined;
+  golden.ensure = (...args) => {
+    const result = ensure(...args);
+    if (++lookups !== 2) return result;
+    config.maxSprites = 32;
+    const slow = new Promise<void>(resolve => setTimeout(resolve, 1000)).then(() => { returned = true; return result; });
+    late = slow;
+    return slow;
+  };
+  const forks = () => calls.filter(call => call.url.endsWith("/fork")).length;
+  const before = { forks: forks(), records: checkRecords().length };
+  await assert.rejects(open(a), (error: unknown) => {
+    assert.ok(error instanceof SpriteCheckUnavailable);
+    assert.match(error.message, /^No Sprite was available for the checks within 1 second: /);
+    assert.deepEqual([error.receipt.outcome, error.receipt.sprite, error.receipt.commands], ["unavailable", undefined, []]);
+    assert.ok(error.receipt.finishedAt);
+    return true;
+  });
+  assert.deepEqual([lookups, returned], [2, false]);
+  await late;
+  assert.deepEqual({ forks: forks(), records: checkRecords().length }, before);
+});
+
 test("a host path or a credential in a command is refused before any Sprite is reserved", async t => {
   const { a, open, host, calls } = await project(t);
   for (const bad of [{ command: "cat", args: ["/etc/hosts"] }, { command: "make", args: ["--token=fm2_" + "a".repeat(32)] }]) {

@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { redactCheckCommand, SpriteCheckUnavailable, type SpriteCheckReceipt, type SpriteCheckSession } from "./sprites/check-run.js";
+import { SpriteCheckUnavailable, type SpriteCheckReceipt, type SpriteCheckSession } from "./sprites/check-run.js";
+import { redactCheckCommand } from "./sprites/guest-input.js";
 import type { SpritesService } from "./sprites/service.js";
-import { runCheckCommands, type CheckBatch, type VerificationCommand } from "./team-check-batch.js";
+import { checkCurrent, runCheckCommands, type CheckBatch, type CheckIdentity, type VerificationCommand } from "./team-check-batch.js";
 import type { ConsumerHost } from "./team-consumer.js";
 import { timestamp } from "./team-kernel.js";
 import type { TeamCommand, TeamRun } from "./team-types.js";
@@ -16,7 +17,7 @@ export function spriteImageSetup(sprites: SpritesService, run: TeamRun, configur
   return configured?.setup;
 }
 
-function upsertReceipt(run: TeamRun, receipt: SpriteCheckReceipt, revision: number, round: number) {
+function upsertReceipt(run: TeamRun, receipt: SpriteCheckReceipt, { revision, round }: CheckIdentity) {
   const receipts = run.checkReceipts ??= [];
   const index = receipts.findIndex(item => item.id === receipt.id);
   if (index >= 0) receipts[index] = { ...receipt, revision, round };
@@ -26,13 +27,14 @@ function upsertReceipt(run: TeamRun, receipt: SpriteCheckReceipt, revision: numb
 export async function runSpriteChecks(input: {
   host: ConsumerHost;
   stored: Stored;
+  identity: CheckIdentity;
   sprites: SpritesService;
   commands: VerificationCommand[];
   imageSetup: TeamCommand | undefined;
   signal: AbortSignal;
 }): Promise<CheckBatch> {
-  const { host, stored, sprites, commands, imageSetup, signal } = input;
-  const run = stored.run, revision = run.revision, head = run.headCommit!, round = run.round;
+  const { host, stored, identity, sprites, commands, imageSetup, signal } = input;
+  const run = stored.run, { revision, round, head } = identity;
   const prefix = host.config.teams?.commandPrefix;
   host.assertRunPath(stored, run.workspace);
   await assertMemberReadOnly(run.workspace, head, prefix, signal, "integration");
@@ -51,24 +53,26 @@ export async function runSpriteChecks(input: {
       command: redactCheckCommand(first.command), ...first.phase && { phase: first.phase }, startedAt: at, revision, round, headCommit: head,
       status: "interrupted", finishedAt: at, exitCode: null, output: "The check did not start: " + error.message, receiptId: error.receipt.id,
     };
-    await host.enqueue(run.id, () => {
-      if (host.closed) return;
-      upsertReceipt(run, error.receipt, revision, round);
-      run.checks.push(unavailable);
+    const appended = await host.enqueue(run.id, () => {
+      if (host.closed) return false;
+      upsertReceipt(run, error.receipt, identity);
+      const current = checkCurrent(host, stored, identity, signal);
+      if (current) run.checks.push(unavailable);
       host.save(stored);
+      return current;
     });
-    return { results: [unavailable], spriteFailed: true };
+    return appended ? { results: [unavailable], spriteFailed: true } : { results: [] };
   }
-  const record = () => upsertReceipt(run, session.receipt, revision, round);
+  const record = () => upsertReceipt(run, session.receipt, identity);
   try {
     const { id, golden } = session.receipt;
     await host.enqueue(run.id, () => {
-      if (host.closed || stored.pending?.kind !== "check" || stored.pending.revision !== revision) return;
+      if (!checkCurrent(host, stored, identity, signal)) return;
       host.event(stored, `Configured checks are running in a fresh Sprite forked from the golden image at checkpoint ${golden?.checkpoint ?? "unknown"}.`);
       record();
       host.save(stored);
     });
-    const results = await runCheckCommands(host, stored, commands, {
+    const results = await runCheckCommands(host, stored, identity, signal, commands, {
       receiptId: id,
       record,
       async run(entry, timeoutMs, onOutput) {
@@ -84,7 +88,7 @@ export async function runSpriteChecks(input: {
     if (!host.closed) {
       await host.enqueue(run.id, () => {
         if (host.closed) return;
-        upsertReceipt(run, receipt, revision, round);
+        upsertReceipt(run, receipt, identity);
         host.save(stored);
       });
     }

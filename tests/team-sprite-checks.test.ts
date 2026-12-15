@@ -1,14 +1,13 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { readdirSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { SpriteChecks } from "../packages/host/src/sprites/check-run.js";
 import type { SpritesConfig } from "../packages/host/src/sprites/config.js";
 import type { SpritesService } from "../packages/host/src/sprites/service.js";
 import { checkSpriteFailedReason, checkTimeoutReason } from "../packages/host/src/team-consumer.js";
-import { teamContext, teamPrompt } from "../packages/host/src/team-prompts.js";
 import type { TeamCommand, TeamRun } from "../packages/host/src/team-types.js";
 import type { TeamService } from "../packages/host/src/teams.js";
 import { schedulerFixture } from "./fixtures/team-scheduler.js";
@@ -235,21 +234,31 @@ test("a check that names a host path is reported as not started, never runs on t
   assert.ok(run.events.every(event => !event.text.includes("disposable verification workspace")));
 });
 
-test("a refused check command keeps its credential out of the saved check history and the reviewer prompt", { timeout: 120000 }, async t => {
+test("a refused check command keeps its credential out of the saved check history and the next member's launch context", { timeout: 120000 }, async t => {
   const marker = "fm2_" + "q".repeat(32);
+  const redacted = { command: "make", args: ["/etc/hosts", "[redacted]"] };
   const { f, sprites, open, finish } = await setup(t, [{ command: "make", args: ["/etc/hosts", "--token=" + marker] }]);
   const { teams, stored } = open({ sprites });
   await finish(teams, stored);
   assert.equal(stored.run.reason, checkSpriteFailedReason);
-  assert.deepEqual(stored.run.checks.map(check => check.command), [{ command: "make", args: ["/etc/hosts", "[redacted]"] }]);
-  await teams.close();
-
+  assert.deepEqual(stored.run.checks.map(check => check.command), [redacted]);
   assert.ok(!JSON.stringify(f.readRecord("team", f.run.id)).includes(marker));
-  const run = internal(f.openTeam({ sprites })).record(f.run.id).run;
-  const prompt = teamPrompt(run, "reviewer", undefined, undefined, "demo");
-  assert.ok(prompt.includes("make /etc/hosts [redacted]"));
+
+  const launched = f.launches.length;
+  await teams.steer(f.run.id, { requestId: randomUUID(), revision: stored.run.revision, text: "Replace the refused check command." });
+  teams.start();
+  await waitFor(() => f.launches.length > launched, "the project manager for the steered revision launches");
+  const { requestId, prompt } = f.launches[launched]!;
+  const manager = stored.run.members.find(member => member.sessionId === requestId)!;
+  assert.deepEqual([manager.role, manager.revision], ["project-manager", 2]);
+  const context = readFileSync(join(manager.cwd, ".git", "infinite-team-context.json"), "utf8");
+  await teams.close();
   assert.ok(!prompt.includes(marker));
-  assert.ok(!JSON.stringify(teamContext(run, undefined, undefined, "reviewer")).includes(marker));
+  assert.ok(!context.includes(marker));
+  assert.ok(prompt.includes(JSON.stringify({ setup: null, checks: [redacted] })));
+  const { configuredProject, checks } = JSON.parse(context) as { configuredProject: { checks: TeamCommand[] }; checks: TeamRun["checks"] };
+  assert.deepEqual(configuredProject.checks, [redacted]);
+  assert.deepEqual(checks.map(check => check.command), [redacted]);
 });
 
 for (const [name, variant] of [["a host without Sprites", "none"], ["a Sprites config that does not list the project", "other"]] as const) {

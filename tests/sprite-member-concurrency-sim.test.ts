@@ -4,14 +4,15 @@ import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { holdsWorkerSlot } from "../packages/host/src/team-launcher.js";
 import type { TeamLineup, TeamMember, TeamRun } from "../packages/host/src/team-types.js";
+import { describeTeamWaitReasons, SESSION_SLOT_REASON } from "../packages/host/src/team-wait-reasons.js";
 import { git } from "./fixtures/sprite-collect.js";
 import { launcherFixture } from "./fixtures/sprite-launcher.js";
 import { limitLineup } from "./team-fixture.js";
 
 const seeds = [591, 592, 593, 594, 595, 596];
-const mutations = ["reservation", "capacity", "sprites", "concurrent", "saved", "rollback"] as const;
+const mutations = ["reservation", "capacity", "sprites", "concurrent", "saved", "rollback", "hold"] as const;
 type Mutation = typeof mutations[number];
-type Coverage = { interleaved: number; lockdowns: number };
+type Coverage = { interleaved: number; lockdowns: number; holds: number; releases: number };
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const SWITCH_EVENT = "Switching implementer launched on";
@@ -252,18 +253,87 @@ async function simulateRollbackSeed(t: TestContext, initial: number, coverage: C
   assert.ok(!violation, violation);
 }
 
+function sessionWaits(run: TeamRun) {
+  return describeTeamWaitReasons(run, [], Date.now()).filter(reason => reason.kind === "worker-slot").map(reason => reason.summary);
+}
+
+async function simulateHoldSeed(t: TestContext, initial: number, coverage: Coverage, mutation?: Mutation) {
+  const pick = random(Math.imul(initial, 0x27d4eb2f) >>> 0);
+  const n = 2 + pick(3), s = 1 + pick(n - 1);
+  const { f, state, members, stored, launcher } = await launcherFixture(t, undefined, { members: n, parallelism: n, maxSessions: s });
+  f.config.maxSprites = f.host.gate.status().liveCount + n + 1;
+  t.diagnostic("Session hold seed " + initial + ": " + n + " Sprite members, parallelism " + n + ", sessions " + s);
+  if (mutation === "hold") {
+    const launch = launcher.launch.bind(launcher);
+    launcher.launch = async (target, member) => {
+      await launch(target, member);
+      if (member.status !== "running" || target.run.reason !== SESSION_SLOT_REASON) return;
+      target.run.reason = undefined;
+      state.records.push(structuredClone(target.run));
+    };
+  }
+  let violation: string | undefined, held = false;
+  const fail = (text: string) => { violation ??= text; };
+  for (let turn = 0; turn < 2 * n; turn++) {
+    const queued = members.filter(member => member.status === "queued");
+    if (!queued.length) break;
+    const expected = Math.min(queued.length, s), waiting = queued.length - expected, entries: string[] = [];
+    let open!: () => void;
+    const gate = new Promise<void>(resolve => { open = resolve; });
+    f.state.beforeFork = async target => {
+      entries.push(target);
+      if (!state.records.at(-1)?.members.some(member => member.sprite?.name === target))
+        fail("reservation: no saved snapshot holds the reservation of " + target + " at its fork");
+      if (entries.length > expected) fail("capacity: fork " + entries.length + " exceeds " + s + " session slots");
+      await gate;
+    };
+    const start = state.records.length;
+    const launch = launcher.launchTogether(stored, queued);
+    let settled = false;
+    const done = launch.then(() => undefined, () => undefined).finally(() => { settled = true; });
+    const holdSaved = () => waiting === 0 || state.records.at(-1)?.reason === SESSION_SLOT_REASON;
+    try {
+      const until = Date.now() + 10_000;
+      while ((entries.length < expected || !holdSaved()) && !settled && Date.now() < until) await sleep(10);
+      if (entries.length < expected || !holdSaved())
+        fail("concurrent: " + entries.length + " of " + expected + " forks entered and the session hold was " + (holdSaved() ? "" : "not ") + "saved before the wait ended");
+    } finally {
+      open();
+      await done;
+    }
+    await launch;
+    const saved = state.records.at(-1)!, waits = sessionWaits(saved);
+    if (waiting) {
+      held = true;
+      coverage.holds++;
+      if (saved.reason !== SESSION_SLOT_REASON || stored.run.reason !== SESSION_SLOT_REASON || !waits.includes(SESSION_SLOT_REASON))
+        fail("hold: " + waiting + " queued member(s) wait for a session slot after " + expected + " sibling(s) started, but the saved reason is " +
+          JSON.stringify(saved.reason) + " and the wait view lists " + JSON.stringify(waits));
+    } else if (saved.reason !== undefined || stored.run.reason !== undefined || waits.length) {
+      fail("hold: every member started, but the saved reason is " + JSON.stringify(saved.reason) + " and the wait view lists " + JSON.stringify(waits));
+    } else if (held) coverage.releases++;
+    verifySaved(state.records, members, Math.max(0, start - 1), fail);
+    assert.ok(!violation, violation);
+  }
+  const unstarted = members.filter(member => member.status !== "running").map(member => member.memberId);
+  assert.deepEqual(unstarted, [], "hold: members never started after their session hold");
+}
+
 async function simulate(t: TestContext, mutation?: Mutation) {
-  const coverage: Coverage = { interleaved: 0, lockdowns: 0 };
+  const coverage: Coverage = { interleaved: 0, lockdowns: 0, holds: 0, releases: 0 };
   for (const seed of seeds) {
     await simulateSeed(t, seed, mutation);
     await simulateRollbackSeed(t, seed, coverage, mutation);
+    await simulateHoldSeed(t, seed, coverage, mutation);
   }
   t.diagnostic("Host fallback rollbacks with a saved sibling event: " + coverage.interleaved + ", with failed Sprite lockdowns: " + coverage.lockdowns);
+  t.diagnostic("Rounds that left a session hold while siblings started: " + coverage.holds + ", later releases: " + coverage.releases);
   assert.ok(coverage.interleaved > 0, "no seed saved a sibling event inside a host fallback's launch");
   assert.ok(coverage.lockdowns > 0, "no seed failed a Sprite lockdown inside a host fallback's launch");
+  assert.ok(coverage.holds > 0 && coverage.releases > 0, "no seed held a member for a session slot and released it later");
 }
 
-test("concurrent Sprite member launches keep reservation, capacity, Sprite limit, saved state and sibling events across seeded rounds", { timeout: 240000 }, async t => {
+test("concurrent Sprite member launches keep reservation, capacity, Sprite limit, saved state, sibling events and session holds across seeded rounds", { timeout: 240000 }, async t => {
   await simulate(t);
 });
 

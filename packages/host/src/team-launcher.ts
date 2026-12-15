@@ -1,6 +1,6 @@
 import { runnerDirectory } from "./sprites/launch-guest.js";
 import { SPRITE_WORK } from "./sprites/launch-spec.js";
-import { SPRITE_SCRATCH } from "./sprites/member-types.js";
+import { SPRITE_MEMBER_PROVIDERS, SPRITE_SCRATCH } from "./sprites/member-types.js";
 import { memberSeed, memberSources, type SpriteWorkerPlan } from "./sprites/member-source.js";
 import { migrateSpriteScratch } from "./sprites/member-work.js";
 import { memberSpec, spritePlacement, spritePlan, type SpritePlan } from "./sprites/member-spec.js";
@@ -81,7 +81,7 @@ export type LauncherHost = Pick<TeamKernel, "records" | "manager" | "config" | "
   readonly limits: Pick<ProviderLimits, "active" | "limited" | "history" | "observe">;
   readonly linear: Pick<LinearService, "updateTeam"> | undefined;
   readonly fuse: Pick<FuseGate, "check" | "admit" | "release"> | undefined;
-  readonly router: Pick<RoutingRecorder, "applyStart" | "routeScout" | "recordStart"> | undefined;
+  readonly router: Pick<RoutingRecorder, "applyStart" | "previewStart" | "routeScout" | "recordStart"> | undefined;
   readonly replays: Pick<TeamReplay, "end" | "setupFor" | "launchBlocked" | "judgeContext" | "trusted" | "header">;
   readonly intentChecks: Pick<TeamIntent, "screen" | "failed" | "context">;
   readonly verdicts: Pick<TeamVerdicts, "screen" | "failed" | "context">;
@@ -493,22 +493,24 @@ export class TeamLauncher {
         : `Repository graph checkpoint: unavailable for exact checkout head ${member.baseCommit}${graph.reason ? ` (${graph.reason})` : graph.head ? `; last successful artifact is for a different head and must be treated as stale` : ""}. Search the checkout source directly. Graph refresh status is advisory and does not affect permissions or approval.`);
     }
   }
-  private preparesOnSprite(stored: Stored, task: TeamTask, pinnedProfile?: TeamModelProfile): boolean {
-    const { run } = stored, sprites = this.host.options?.sprites;
-    if (!sprites || run.replay) return false;
-    try { return spritePlacement(sprites.config, sprites.agy?.ready() === true, run, { role: "implementer", provider: this.profileChoice(run, "implementer", task, pinnedProfile, stored.intentCheck?.planMemberId).profile?.provider ?? run.provider }); }
-    catch { return false; }
+  private preparesOnSprite(stored: Stored, sprites: NonNullable<TeamServiceOptions["sprites"]>, task: TeamTask): boolean {
+    const { run } = stored;
+    try {
+      const preview = autoPinned(run) ? this.host.router?.previewStart({ ...this.routerInput(run), run, task }) : undefined;
+      return spritePlacement(sprites.config, sprites.agy?.ready() === true, run, { role: "implementer", provider: this.profileChoice(run, "implementer", task, preview, stored.intentCheck?.planMemberId).profile?.provider ?? run.provider });
+    } catch (error) {
+      if (error instanceof TeamError) return false;
+      throw error;
+    }
   }
   prepareImplementers(stored: Stored, ready: TeamTask[], slots: number): void {
-    const run = stored.run, room = Math.min(slots, memberLimit(run) - run.members.length), batch: { task: TeamTask; route: Route }[] = [];
-    assertTeamExecutionIdentity(this.host.config, run);
-    if (this.host.options?.sprites && !run.replay && room > 1 && ready.length > 1) for (const task of ready) {
-      const route = this.routing(stored, "implementer", task);
-      if (this.preparesOnSprite(stored, task, route.profile) && batch.push({ task, route }) === room) break;
-    }
+    const run = stored.run, sprites = this.host.options?.sprites, room = Math.min(slots, memberLimit(run) - run.members.length), batch: TeamTask[] = [];
+    if (sprites && !run.replay && room > 1 && ready.length > 1 && SPRITE_MEMBER_PROVIDERS.some(provider => spritePlacement(sprites.config, sprites.agy?.ready() === true, run, { role: "implementer", provider })))
+      for (const task of ready) if (this.preparesOnSprite(stored, sprites, task) && batch.push(task) === room) break;
     if (batch.length < 2) { this.prepareMember(stored, "implementer", ready[0]); return; }
+    assertTeamExecutionIdentity(this.host.config, run);
     if (this.host.publicationGate(stored, "implementer")) return;
-    const drafts = batch.map(({ task, route }) => ({ task, ...this.draftMember(stored, "implementer", task, route) }));
+    const drafts = batch.map(task => ({ task, ...this.draftMember(stored, "implementer", task, this.routing(stored, "implementer", task)) }));
     run.status = activeStageForRole("implementer");
     this.host.operation(stored, "member", async signal => {
       this.host.assertRunPath(stored, run.workspace);
@@ -759,6 +761,7 @@ export class TeamLauncher {
     if (this.host.fuse && !this.host.hasLaunch(member) && this.host.fuseWait(stored, this.host.fuse.admit(workLaunch({ launchId: member.sessionId, projectId: stored.run.projectId,
       provider: member.provider ?? stored.run.provider, team: assignment(member), profile: member.modelProfile })))) { if (undoSwitch()) this.host.save(stored); return; }
     if (run.replay && !this.host.hasLaunch(member) && this.host.replays.launchBlocked(stored, member, this.host.limits.active(this.host.currentDate()), this.host.options?.replayLaunchGate)) { this.host.fuse?.release(member.sessionId); if (undoSwitch()) this.host.save(stored); return; } let result;
+    if (applyLaunchHoldReason(run, resolveLaunchHoldReason(run, this.host.limits.active(this.host.currentDate()), SESSION_SLOT_REASON), member.spriteHold ?? SESSION_SLOT_REASON)) this.host.save(stored);
     if (member.role === "implementer") this.startingWorkers.add(member.memberId);
     this.launchStarts.get(member.memberId)?.();
     const request = { requestId: member.sessionId, provider: member.provider ?? stored.run.provider,
@@ -787,7 +790,6 @@ export class TeamLauncher {
       if (error instanceof TeamError && (error.code === "fuse-open" || error.code === "halted")) { const rolled = undoSwitch(); if (stored.run.reason !== error.message) { stored.run.reason = error.message; this.host.save(stored); } else if (rolled) this.host.save(stored); return; }
       throw error;
     }
-    applyLaunchHoldReason(stored.run, resolveLaunchHoldReason(stored.run, this.host.limits.active(this.host.currentDate()), SESSION_SLOT_REASON), member.spriteHold ?? SESSION_SLOT_REASON);
     delete member.spriteHold;
     member.status = result.status === "unavailable" ? "unavailable" : "running";
     member.startedAt ??= timestamp();

@@ -40,6 +40,10 @@ const exitedState = (seq: number, extra: Record<string, unknown> = {}) =>
   ({ status: "exited", seq, screen: "", attention: initialAttention(now(), false), ...extra });
 
 const recordDir = (f: Fixture, id: string) => join(f.stateDir, "sessions", id);
+const changedAt = (...files: string[]) => Math.max(...files.map(file => {
+  const info = statSync(file);
+  return Math.max(info.mtimeMs, info.ctimeMs);
+}));
 function settle() {
   mock.timers.setTime(Date.now() + SETTLED_AGO_MS);
 }
@@ -289,6 +293,7 @@ test("a second listing of exited records reads no sealed file and connects to no
     write(probeId, "status", exitedState(1));
     await age();
     utimesSync(probeMeta, new Date(Date.now() - 3_600_000), new Date(Date.now() - 3_600_000));
+    mock.timers.enable({ apis: ["Date"], now: changedAt(probeMeta) });
     const manager = new Manager(f.config, f.key);
 
     let started = performance.now();
@@ -302,7 +307,7 @@ test("a second listing of exited records reads no sealed file and connects to no
     assert.deepEqual(spied.reads, [probeMeta], "an old mtime with a new ctime is not kept; every settled file is");
     spied.reads.length = 0;
 
-    await age();
+    mock.timers.setTime(changedAt(probeMeta) + 2_200);
     await manager.list();
     assert.deepEqual(spied.reads, [probeMeta], "once its ctime is old too, the file is read once more");
     spied.reads.length = 0;
@@ -323,7 +328,9 @@ test("a second listing of exited records reads no sealed file and connects to no
     rmSync(socketFile);
     spied.connects.length = 0;
 
+    await age();
     const freshFile = write(ids[1], "status", exitedState(2));
+    mock.timers.setTime(changedAt(freshFile));
     await manager.list();
     assert.equal(spied.reads.filter(path => path === freshFile).length, 1, "a fresh status is read");
     spied.reads.length = 0;
@@ -331,14 +338,14 @@ test("a second listing of exited records reads no sealed file and connects to no
     assert.equal(spied.reads.filter(path => path === freshFile).length, 1, "a fresh status is not kept");
     spied.reads.length = 0;
 
-    await age();
+    mock.timers.setTime(changedAt(freshFile) + 2_200);
     await manager.list();
     assert.equal(spied.reads.filter(path => path === freshFile).length, 1, "a changed file is read once");
     spied.reads.length = 0;
     await manager.list();
     assert.equal(spied.reads.length, 0, "a settled file is kept");
 
-    mock.timers.enable({ apis: ["Date"], now: Date.now() - 60_000 });
+    mock.timers.setTime(Date.now() - 60_000);
     spied.reads.length = 0;
     await manager.list();
     assert.equal(spied.reads.length, 402, "a clock that stepped back reads every record again");
@@ -396,14 +403,15 @@ test("a kept parse has a revision, and a replaced file a new one", { timeout: 60
   try {
     const E = ID(), Y = ID();
     const eMeta = writeRecord(E, sessionOf(E));
-    writeRecord(Y, sessionOf(Y));
+    const yMeta = writeRecord(Y, sessionOf(Y));
+    mock.timers.enable({ apis: ["Date"], now: changedAt(eMeta, yMeta) });
     const manager = new Manager(f.config, f.key);
 
     await manager.list();
     assert.equal(manager.metaRevision(E), undefined, "a file younger than the settle time keeps no parse");
     assert.equal(manager.metaRevision(Y), undefined, "a second young file keeps no parse");
 
-    await age();
+    mock.timers.setTime(changedAt(eMeta, yMeta) + 2_200);
     await manager.list();
     const first = manager.metaRevision(E);
     assert.equal(typeof first, "string", "a settled parse has a revision");
@@ -413,10 +421,12 @@ test("a kept parse has a revision, and a replaced file a new one", { timeout: 60
     await manager.list();
     assert.equal(manager.metaRevision(E), first, "another listing keeps the same revision");
 
+    await age();
     writeSealed(eMeta, f.key, `${E}:meta`, { session: sessionOf(E, { title: "Replaced" }), fingerprint: "fixture" });
+    mock.timers.setTime(changedAt(eMeta));
     await manager.list();
     assert.equal(manager.metaRevision(E), undefined, "a replaced file that is still young keeps no parse");
-    await age();
+    mock.timers.setTime(changedAt(eMeta) + 2_200);
     const rows = await manager.list();
     const second = manager.metaRevision(E);
     assert.equal(typeof second, "string");
@@ -427,6 +437,7 @@ test("a kept parse has a revision, and a replaced file a new one", { timeout: 60
     await manager.list();
     assert.equal(manager.metaRevision(E), undefined, "a deleted id that is no longer listed has no revision");
   } finally {
+    mock.timers.reset();
     f.close();
   }
 });

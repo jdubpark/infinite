@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, realpathSync } from "node:fs";
+import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { Manager } from "../../packages/host/src/manager.js";
@@ -11,6 +11,7 @@ import type { TeamAssignment, TeamMember, TeamRun } from "../../packages/host/sr
 import type { Stored } from "../../packages/host/src/teams.js";
 import type { Config, Provider, TeamLaunchScope } from "../../packages/host/src/types.js";
 import { account, base, fixture } from "../sprite-launch-fake.js";
+import { commit, git } from "./sprite-collect.js";
 
 export const connectors = { claude: "claude-test", agyCloudCode: "cloud-test", agyUserInfo: "info-test" };
 export const projectId = "repo";
@@ -31,6 +32,7 @@ interface LauncherOptions {
   parallelism?: number;
   maxSessions?: number;
   fuseRefuses?: (member: TeamMember) => boolean;
+  prepare?: true;
 }
 
 export async function launcherFixture(t: TestContext, projectBase?: string, launcherOptions: LauncherOptions = {}) {
@@ -39,19 +41,25 @@ export async function launcherFixture(t: TestContext, projectBase?: string, laun
   const workspace = join(root, "workspace"), cwd = join(root, "members", team.memberId);
   mkdirSync(workspace);
   mkdirSync(cwd, { recursive: true });
-  const baseCommit = projectBase ?? base;
-  const name = await f.build(projectBase);
+  let head = projectBase;
+  if (launcherOptions.prepare) {
+    git(workspace, "init", "-q");
+    writeFileSync(join(workspace, "tracked"), "original");
+    head = commit(workspace);
+  }
+  const baseCommit = head ?? base;
+  const name = await f.build(head);
   f.state.hasBase = true;
   const options: LaunchOptions = {};
   f.config.members = { projects: [projectId], roles: ["implementer"] };
   f.config.connectors = { ...connectors };
   const hostConfig: Config = { ...config, stateDir: join(root, "state"), runDir: join(root, "run"), socketDir: join(root, "socket"),
-    projects: [{ ...config.projects[0], path: join(root, "project") }], sprites: f.config };
+    projects: [{ ...config.projects[0], path: join(root, "project"), ...(launcherOptions.prepare ? { team: { checks: [] } } : {}) }], sprites: f.config };
   mkdirSync(hostConfig.projects[0].path);
   const slots = new Manager({ ...hostConfig, maxSessions: launcherOptions.maxSessions ?? 1 }, f.key);
   slots.projectContexts.setContext(projectId, context.text, 0);
   const state = { ready: true, failCreate: false, events: [] as string[], saves: [] as TeamMember[],
-    records: [] as TeamRun[],
+    records: [] as TeamRun[], operations: 0, operation: undefined as Promise<void> | undefined,
     sessions: [] as TeamLaunchScope[], hosts: [] as Provider[] };
   const sprites = {
     ...f.host, config: f.config, plans: new MemberPlans(f.dir, f.key), operations: new SpriteLaunches(f.host, new SpriteLaunchStore(f.dir, f.key), options),
@@ -59,7 +67,7 @@ export async function launcherFixture(t: TestContext, projectBase?: string, laun
     images: { image: () => state.ready ? { status: "ready", name, user: account } : undefined },
   };
   const member = { ...team, title: "Implement", prompt: "Implement the change", sessionId: "session", cwd, baseCommit, status: "queued" } as TeamMember;
-  const members = [member];
+  const members = launcherOptions.members === 0 ? [] : [member];
   for (let index = 2; index <= (launcherOptions.members ?? 1); index++) {
     const memberId = "member-" + index;
     const memberCwd = join(root, "members", memberId);
@@ -68,26 +76,41 @@ export async function launcherFixture(t: TestContext, projectBase?: string, laun
   }
   const stored = { root, run: {
     ...run, workspace, id: team.runId, title: "Build", objective: "Implement", baseCommit, revision: 1, status: "implementing",
-    members, tasks: [], parallelism: launcherOptions.parallelism ?? 1, checks: [], decisions: [], events: [],
+    members, tasks: [], ...(launcherOptions.prepare ? { headCommit: baseCommit } : {}), parallelism: launcherOptions.parallelism ?? 1, checks: [], decisions: [], events: [],
   } } as unknown as Stored;
   const noop = () => undefined;
   const refuses = launcherOptions.fuseRefuses;
   const fuse = refuses ? { check: () => ({ kind: "check" }), admit: (launch: { launchId: string }) => ({ kind: "admit", launchId: launch.launchId }), release: noop } : undefined;
   const fuseWait = (_stored: Stored, result: { kind: string; launchId?: string }) =>
     result.kind === "admit" && members.some(other => other.sessionId === result.launchId && refuses?.(other) === true);
+  const save = (saved: Stored) => {
+    state.saves.push(structuredClone(member));
+    state.records.push(structuredClone(saved.run));
+  };
+  const operation = (target: Stored, _kind: string, perform: (signal: AbortSignal) => Promise<unknown>, complete: (result: never) => void) => {
+    if (target.pending) throw new Error("Another workspace operation is running");
+    target.pending = { kind: "member" } as unknown as Stored["pending"];
+    state.operations++;
+    state.operation = (async () => {
+      try {
+        const result = await perform(new AbortController().signal);
+        delete target.pending;
+        complete(result as never);
+        save(target);
+      } finally { delete target.pending; }
+    })();
+  };
   const services: { sprites?: typeof sprites } = { sprites };
   const launcher = new TeamLauncher({
     options: services, records: new Map([[team.runId, stored]]), config: hostConfig,
     assertRunPath: noop, assertBudget: noop, publicationGate: noop, prefixFor: noop, hasLaunch: () => false,
     limits: { active: () => [], limited: () => new Set() }, currentDate: () => new Date(),
-    searchRuntime: { refuseChallengerLaunch: () => false }, permissionRecoveryHistory: () => [],
+    searchRuntime: { refuseChallengerLaunch: () => false, admitTaskSearch: noop }, permissionRecoveryHistory: () => [],
     startInProject: (_id: string, start: () => Promise<unknown>) => start(), replays: { trusted: noop, header: noop },
     publishHeadsEnabled: () => false, enrich: noop, emitWith: noop, event: (_stored: Stored, text: string) => state.events.push(text),
     fuse, fuseWait,
-    save: (saved: Stored) => {
-      state.saves.push(structuredClone(member));
-      state.records.push(structuredClone(saved.run));
-    },
+    ...(launcherOptions.prepare ? { operation, noteLeftover: noop } : {}),
+    save,
     manager: {
       withSpriteSlot: slots.withSpriteSlot.bind(slots),
       list: async () => [], hostLoad: { held: noop }, projectContexts: slots.projectContexts,

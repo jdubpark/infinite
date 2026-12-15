@@ -535,3 +535,39 @@ test("a member refused after the worker check leaves the slot to its sibling", a
   assert.ok(members[1].sprite?.name);
   assert.equal(forkCalls(f.calls), 1);
 });
+
+test("two planned Sprite implementer tasks are prepared in one operation and both fork before either launch finishes", async t => {
+  const { f, state, members, stored, launcher } = await launcherFixture(t, undefined, { members: 0, parallelism: 2, maxSessions: 2, prepare: true });
+  const planned = (id: string) => ({ id, title: "Task " + id, instructions: "Change module " + id, paths: ["src/" + id], status: "pending", dependsOn: [] });
+  stored.run.tasks.push(planned("a"), planned("b") as never);
+  launcher.prepareImplementers(stored, stored.run.tasks, 2);
+  await state.operation;
+  assert.equal(state.operations, 1);
+  assert.deepEqual(members.map(member => member.role), ["implementer", "implementer"]);
+  assert.ok(members.every(member => member.status === "queued"));
+  assert.notEqual(members[0].cwd, members[1].cwd);
+  assert.deepEqual(stored.run.tasks.map(task => task.status), ["running", "running"]);
+  assert.deepEqual(stored.run.tasks.map(task => task.memberId), members.map(member => member.memberId));
+  const forks = gateForks(f);
+  const checked: (string | undefined)[][] = [];
+  const gated = f.state.beforeFork;
+  f.state.beforeFork = async name => {
+    checked.push(state.records.at(-1)!.members.map(saved => saved.sprite?.name));
+    await gated(name);
+  };
+  let settled = false;
+  const together = launcher.launchTogether(stored, [...members]).finally(() => { settled = true; });
+  try {
+    await waitFor(async () => forks.targets.length, count => count === 2 || settled);
+    assert.equal(settled, false);
+    assert.equal(forks.targets.length, 2);
+    assert.ok(members.every(member => member.status === "queued"));
+    assert.notEqual(forks.targets[0], forks.targets[1]);
+    checked.forEach((names, index) => assert.ok(names.includes(forks.targets[index])));
+  } finally { forks.open(); }
+  await together;
+  assert.deepEqual(members.map(member => member.status), ["running", "running"]);
+  assert.ok(members.every(member => member.sprite?.name));
+  assert.notEqual(members[0].sprite?.name, members[1].sprite?.name);
+  assert.equal(forkCalls(f.calls), 2);
+});

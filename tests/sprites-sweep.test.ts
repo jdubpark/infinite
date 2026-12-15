@@ -3,15 +3,14 @@ import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test, { type TestContext } from "node:test";
-import { KeyedQueue } from "../packages/host/src/keyed-queue.js";
+import test from "node:test";
 import { spritesConfigSchema } from "../packages/host/src/sprites/config.js";
 import { SpriteLedger } from "../packages/host/src/sprites/ledger.js";
 import { SpriteMemberWork } from "../packages/host/src/sprites/member-work.js";
 import { SpriteSweep } from "../packages/host/src/sprites/sweep.js";
 import type { SpriteSummary, SpritesApi } from "../packages/host/src/sprites/types.js";
-import type { Stored } from "../packages/host/src/teams.js";
 import { setup } from "./fixtures/sprite-collect.js";
+import { queuedHost, storedRun, until } from "./fixtures/sprite-queued-host.js";
 
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
@@ -22,23 +21,10 @@ function configIn(root: string) {
   });
 }
 
-async function until(condition: () => boolean, what: string) {
-  const deadline = Date.now() + 3000;
-  while (!condition()) {
-    assert.ok(Date.now() < deadline, what);
-    await sleep(10);
-  }
-}
-
 test("a member collect that blocks does not delay deletion of a retired Sprite in the same sweep pass", async t => {
   const { f, run, member, name, sprites, ledger } = setup(t);
-  const stored = { run } as Stored;
-  const queue = new KeyedQueue();
-  const host = {
-    records: new Map([[run.id, stored]]), closed: false, commands: new Map(),
-    enqueue: <T>(key: string, task: () => Promise<T>) => queue.enqueue(key, task),
-    save: () => f.writeTeam(), block: () => f.writeTeam(),
-  } as unknown as ConstructorParameters<typeof SpriteMemberWork>[4];
+  const stored = storedRun(run);
+  const { host } = queuedHost(stored, { write: () => f.writeTeam() });
   const work = new SpriteMemberWork(sprites, undefined, undefined, undefined, host);
   const original = sprites.api.getSprite.bind(sprites.api);
   let entered = false;

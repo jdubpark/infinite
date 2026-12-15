@@ -7,7 +7,7 @@ import type { TeamLineup, TeamMember, TeamRun } from "../packages/host/src/team-
 import { describeTeamWaitReasons, SESSION_SLOT_REASON } from "../packages/host/src/team-wait-reasons.js";
 import { git } from "./fixtures/sprite-collect.js";
 import { launcherFixture } from "./fixtures/sprite-launcher.js";
-import { reconcileMutations, reconcileSeedList, simulateReconcile, type ReconcileMutation } from "./fixtures/sprite-reconcile.js";
+import { random, reconcileMutations, reconcileSeedList, simulateReconcile, type ReconcileMutation } from "./fixtures/sprite-reconcile.js";
 import { limitLineup } from "./team-fixture.js";
 
 const seeds = [591, 592, 593, 594, 595, 596];
@@ -17,16 +17,6 @@ type Coverage = { interleaved: number; lockdowns: number; holds: number; release
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const SWITCH_EVENT = "Switching implementer launched on";
-
-function random(initial: number) {
-  let rng = initial;
-  const pick = (count: number) => {
-    rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
-    return Math.floor(rng / 2 ** 32 * count);
-  };
-  pick(1);
-  return pick;
-}
 
 function verifyEvents(records: TeamRun[], memory: TeamRun["events"], from: number, rolledBack: boolean, fail: (text: string) => void) {
   const keeps = (event: TeamRun["events"][number], events: TeamRun["events"]) =>

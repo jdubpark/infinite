@@ -2,13 +2,13 @@ import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { KeyedQueue } from "../packages/host/src/keyed-queue.js";
 import { memberSeed } from "../packages/host/src/sprites/member-source.js";
 import { SpriteMemberWork } from "../packages/host/src/sprites/member-work.js";
 import type { TeamCommand, TeamMember } from "../packages/host/src/team-types.js";
 import { commandScope, TeamError } from "../packages/host/src/team-workspace.js";
 import type { Stored } from "../packages/host/src/teams.js";
 import { commit, git, setup } from "./fixtures/sprite-collect.js";
+import { queuedHost, until } from "./fixtures/sprite-queued-host.js";
 
 type Fixture = ReturnType<typeof setup>;
 
@@ -232,74 +232,71 @@ test("host global excludes cannot hide guest work or later host drift", async t 
   assert.equal(git(s.member.cwd, "show", ":owner.local"), "owner");
 });
 
-function queuedHost(s: Fixture) {
-  const { f, run, sprites, reopen } = s;
-  const queue = new KeyedQueue();
-  const stored = f.readRecord<Stored>("team", run.id);
-  const snapshots: Stored["run"][] = [];
-  const commands = new Map<string, AbortController>();
-  const seen = { depth: 0, blocks: [] as boolean[] };
-  const host = {
-    records: new Map([[run.id, stored]]), closed: false, commands,
-    save: (value: Stored) => {
-      f.writeRecord("team", run.id, value);
-      snapshots.push(structuredClone(value.run));
-    },
-    enqueue<T>(id: string, task: () => T | Promise<T>) {
-      return queue.enqueue(id, async () => {
-        seen.depth++;
-        try { return await task(); } finally { seen.depth--; }
-      });
-    },
-    block: (value: Stored) => {
-      seen.blocks.push(seen.depth > 0);
-      commands.get(value.run.id)?.abort();
-      value.run.status = "blocked";
-      value.halt = "block";
-      host.save(value);
-    },
-  };
-  const work = new SpriteMemberWork({ ...sprites, ledger: reopen() }, undefined, undefined, undefined, host);
-  return { host, work, stored, member: stored.run.members[0]!, snapshots, seen, ledger: reopen };
+function queuedWork(s: Fixture) {
+  const stored = s.f.readRecord<Stored>("team", s.run.id);
+  const q = queuedHost(stored, { write: value => s.f.writeRecord("team", s.run.id, value) });
+  const work = new SpriteMemberWork({ ...s.sprites, ledger: s.reopen() }, undefined, undefined, undefined, q.host);
+  return { ...q, work, stored, member: () => stored.run.members[0]! };
 }
 
-test("a missing Sprite found during a team command keeps the run unchanged until the command ends and then saves its loss inside the run queue", async t => {
+test("a missing Sprite reconcile queued behind a starting command saves no loss until an idle retry on the run queue", async t => {
   const s = setup(t);
   s.faults.missing = true;
   s.f.writeTeam();
-  const q = queuedHost(s);
+  const q = queuedWork(s);
   const controller = new AbortController();
-  q.host.commands.set(s.run.id, controller);
-  await q.work.reconcile(s.name, true);
+  const release = q.hold(s.run.id);
+  const pending = q.work.reconcile(s.name, true);
+  await until(() => q.requests.length > 0, "the reconcile never asked for a queue");
+  await release(() => q.commands.set(s.run.id, controller));
+  await pending;
   assert.equal(controller.signal.aborted, false);
-  assert.deepEqual(q.seen.blocks, []);
-  assert.equal(q.member.savedWork, undefined);
-  assert.ok(q.snapshots.every(run => run.members[0]!.savedWork === undefined));
-  assert.equal(q.ledger().get(s.name)?.state, "live");
-  q.host.commands.delete(s.run.id);
+  assert.equal(q.saves.length, 0);
+  assert.equal(q.member().savedWork, undefined);
+  assert.equal(s.reopen().get(s.name)?.state, "live");
+  await q.run(s.run.id, () => q.commands.delete(s.run.id));
   await q.work.reconcile(s.name, true);
-  assert.deepEqual(q.seen.blocks, [true]);
-  assert.equal(q.member.savedWork?.state, "lost");
-  assert.equal(q.member.runId, s.run.id);
+  assert.deepEqual(q.saves.map(save => [save.queue, save.block]), [[s.run.id, true]]);
+  assert.equal(q.member().savedWork?.state, "lost");
   assert.equal(q.stored.run.events.filter(event => event.text.includes("lost its uncollected work")).length, 1);
-  assert.equal(q.ledger().get(s.name)?.state, "deleted");
+  assert.equal(s.reopen().get(s.name)?.state, "deleted");
 });
 
-test("a lost member whose Sprite vanishes before retirement blocks the run only inside the run queue after the command", async t => {
+test("a lost member whose Sprite vanishes before retirement blocks the run only on an idle retry inside the run queue", async t => {
   const s = setup(t);
   s.member.status = "stopped";
   s.member.savedWork = { revision: s.member.revision, state: "lost", at: new Date().toISOString(), reason: "missing" };
   s.faults.missing = true;
   s.f.writeTeam();
-  const q = queuedHost(s);
+  const q = queuedWork(s);
   const controller = new AbortController();
-  q.host.commands.set(s.run.id, controller);
-  await q.work.reconcile(s.name, false);
+  const release = q.hold(s.run.id);
+  const pending = q.work.reconcile(s.name, false);
+  await until(() => q.requests.length > 0, "the reconcile never asked for a queue");
+  await release(() => q.commands.set(s.run.id, controller));
+  await pending;
   assert.equal(controller.signal.aborted, false);
-  assert.deepEqual(q.seen.blocks, []);
-  assert.equal(q.ledger().get(s.name)?.state, "live");
-  q.host.commands.delete(s.run.id);
+  assert.equal(q.saves.length, 0);
+  assert.equal(s.reopen().get(s.name)?.state, "live");
+  await q.run(s.run.id, () => q.commands.delete(s.run.id));
   await q.work.reconcile(s.name, false);
-  assert.deepEqual(q.seen.blocks, [true]);
-  assert.equal(q.ledger().get(s.name)?.state, "deleted");
+  assert.deepEqual(q.saves.map(save => [save.queue, save.block]), [[s.run.id, true]]);
+  assert.equal(q.stored.run.status, "blocked");
+  assert.equal(s.reopen().get(s.name)?.state, "deleted");
+});
+
+test("retiring a member whose Sprite is gone deletes its ledger record and records only uncollected work as lost", async t => {
+  for (const discard of [true, false]) {
+    const s = setup(t);
+    s.member.status = "stopped";
+    if (!discard) await s.work.collect(s, s.member);
+    s.faults.missing = true;
+    s.f.writeTeam();
+    const q = queuedWork(s);
+    await q.run(s.run.id, () => q.work.retire(q.stored, q.member(), discard));
+    assert.equal(q.member().savedWork?.state, discard ? "lost" : undefined);
+    assert.deepEqual(q.saves.map(save => [save.queue, save.block]), [[s.run.id, discard]]);
+    assert.equal(q.stored.run.events.filter(event => event.text.includes("lost its uncollected work")).length, discard ? 1 : 0);
+    assert.equal(s.reopen().get(s.name)?.state, "deleted");
+  }
 });

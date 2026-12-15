@@ -7,7 +7,7 @@ import { SpriteLaunches, type LaunchOptions } from "../../packages/host/src/spri
 import { SpriteLaunchStore } from "../../packages/host/src/sprites/launch-store.js";
 import { MemberPlans } from "../../packages/host/src/sprites/member-source.js";
 import { TeamLauncher, type LauncherHost } from "../../packages/host/src/team-launcher.js";
-import type { TeamAssignment, TeamMember } from "../../packages/host/src/team-types.js";
+import type { TeamAssignment, TeamMember, TeamRun } from "../../packages/host/src/team-types.js";
 import type { Stored } from "../../packages/host/src/teams.js";
 import type { Config, Provider, TeamLaunchScope } from "../../packages/host/src/types.js";
 import { account, base, fixture } from "../sprite-launch-fake.js";
@@ -26,7 +26,14 @@ export const config = {
   attention: { hooks: { claude: true, codex: false } },
 } as unknown as Config;
 
-export async function launcherFixture(t: TestContext, projectBase?: string) {
+interface LauncherOptions {
+  members?: number;
+  parallelism?: number;
+  maxSessions?: number;
+  fuseRefuses?: (member: TeamMember) => boolean;
+}
+
+export async function launcherFixture(t: TestContext, projectBase?: string, launcherOptions: LauncherOptions = {}) {
   const f = await fixture(t);
   const root = realpathSync(f.dir);
   const workspace = join(root, "workspace"), cwd = join(root, "members", team.memberId);
@@ -41,9 +48,10 @@ export async function launcherFixture(t: TestContext, projectBase?: string) {
   const hostConfig: Config = { ...config, stateDir: join(root, "state"), runDir: join(root, "run"), socketDir: join(root, "socket"),
     projects: [{ ...config.projects[0], path: join(root, "project") }], sprites: f.config };
   mkdirSync(hostConfig.projects[0].path);
-  const slots = new Manager({ ...hostConfig, maxSessions: 1 }, f.key);
+  const slots = new Manager({ ...hostConfig, maxSessions: launcherOptions.maxSessions ?? 1 }, f.key);
   slots.projectContexts.setContext(projectId, context.text, 0);
   const state = { ready: true, failCreate: false, events: [] as string[], saves: [] as TeamMember[],
+    records: [] as TeamRun[],
     sessions: [] as TeamLaunchScope[], hosts: [] as Provider[] };
   const sprites = {
     ...f.host, config: f.config, plans: new MemberPlans(f.dir, f.key), operations: new SpriteLaunches(f.host, new SpriteLaunchStore(f.dir, f.key), options),
@@ -51,11 +59,22 @@ export async function launcherFixture(t: TestContext, projectBase?: string) {
     images: { image: () => state.ready ? { status: "ready", name, user: account } : undefined },
   };
   const member = { ...team, title: "Implement", prompt: "Implement the change", sessionId: "session", cwd, baseCommit, status: "queued" } as TeamMember;
+  const members = [member];
+  for (let index = 2; index <= (launcherOptions.members ?? 1); index++) {
+    const memberId = "member-" + index;
+    const memberCwd = join(root, "members", memberId);
+    mkdirSync(memberCwd, { recursive: true });
+    members.push({ ...member, memberId, sessionId: "session-" + index, cwd: memberCwd } as TeamMember);
+  }
   const stored = { root, run: {
     ...run, workspace, id: team.runId, title: "Build", objective: "Implement", baseCommit, revision: 1, status: "implementing",
-    members: [member], tasks: [], parallelism: 1, checks: [], decisions: [], events: [],
+    members, tasks: [], parallelism: launcherOptions.parallelism ?? 1, checks: [], decisions: [], events: [],
   } } as unknown as Stored;
   const noop = () => undefined;
+  const refuses = launcherOptions.fuseRefuses;
+  const fuse = refuses ? { check: () => ({ kind: "check" }), admit: (launch: { launchId: string }) => ({ kind: "admit", launchId: launch.launchId }), release: noop } : undefined;
+  const fuseWait = (_stored: Stored, result: { kind: string; launchId?: string }) =>
+    result.kind === "admit" && members.some(other => other.sessionId === result.launchId && refuses?.(other) === true);
   const services: { sprites?: typeof sprites } = { sprites };
   const launcher = new TeamLauncher({
     options: services, records: new Map([[team.runId, stored]]), config: hostConfig,
@@ -64,15 +83,21 @@ export async function launcherFixture(t: TestContext, projectBase?: string) {
     searchRuntime: { refuseChallengerLaunch: () => false }, permissionRecoveryHistory: () => [],
     startInProject: (_id: string, start: () => Promise<unknown>) => start(), replays: { trusted: noop, header: noop },
     publishHeadsEnabled: () => false, enrich: noop, emitWith: noop, event: (_stored: Stored, text: string) => state.events.push(text),
-    save: () => state.saves.push(structuredClone(member)),
+    fuse, fuseWait,
+    save: (saved: Stored) => {
+      state.saves.push(structuredClone(member));
+      state.records.push(structuredClone(saved.run));
+    },
     manager: {
       withSpriteSlot: slots.withSpriteSlot.bind(slots),
       list: async () => [], hostLoad: { held: noop }, projectContexts: slots.projectContexts,
       async createTeamSession(...args: Parameters<Manager["createTeamSession"]>) {
-        assert.equal(args[2], cwd);
+        const target = members.find(other => other.memberId === args[1].memberId);
+        assert.ok(target);
+        assert.equal(args[2], target.cwd);
         const header: TeamLaunchScope = args[6] ?? {};
-        assert.equal(header.sprite?.name, member.sprite?.name);
-        if (header.sprite) assert.equal(sprites.operations.store.get({ kind: "team-member", runId: team.runId, memberId: team.memberId })?.phase, "started");
+        assert.equal(header.sprite?.name, target.sprite?.name);
+        if (header.sprite) assert.equal(sprites.operations.store.get({ kind: "team-member", runId: team.runId, memberId: target.memberId })?.phase, "started");
         else state.hosts.push(args[0].provider);
         if (state.failCreate) throw new Error("API restart");
         state.sessions.push(header);
@@ -80,5 +105,5 @@ export async function launcherFixture(t: TestContext, projectBase?: string) {
       },
     },
   } as unknown as LauncherHost);
-  return { f, state, member, stored, sprites, options, slots, services, hostConfig, launch: () => launcher.launch(stored, member) };
+  return { f, state, member, members, launcher, stored, sprites, options, slots, services, hostConfig, launch: () => launcher.launch(stored, member) };
 }

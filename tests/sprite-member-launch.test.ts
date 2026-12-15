@@ -470,3 +470,68 @@ test("Sprite setup overrides only its project, stays out of host setup and membe
   delete sprites.members!.setup![projectId];
   assert.deepEqual(plan()?.setup, fallback);
 });
+
+const forkCalls = (calls: { url: string }[]) => calls.filter(call => call.url.endsWith("/fork")).length;
+
+function gateForks(f: { state: { beforeFork: (name: string) => Promise<void> } }) {
+  const targets: string[] = [];
+  let open!: () => void;
+  const gate = new Promise<void>(resolve => { open = resolve; });
+  f.state.beforeFork = async name => {
+    targets.push(name);
+    await gate;
+  };
+  return { targets, open };
+}
+
+test("two queued Sprite members fork before either launch finishes", async t => {
+  const { f, state, members, stored, launcher } = await launcherFixture(t, undefined, { members: 2, parallelism: 2, maxSessions: 2 });
+  const forks = gateForks(f);
+  const checked: { target: string; names: (string | undefined)[] }[] = [];
+  const gated = f.state.beforeFork;
+  f.state.beforeFork = async name => {
+    checked.push({ target: name, names: state.records.at(-1)!.members.map(saved => saved.sprite?.name) });
+    await gated(name);
+  };
+  let settled = false;
+  const together = launcher.launchTogether(stored, members).finally(() => { settled = true; });
+  try {
+    await waitFor(async () => forks.targets.length, count => count === 2 || settled);
+    assert.equal(settled, false);
+    assert.equal(forks.targets.length, 2);
+    assert.ok(members.every(member => member.status === "queued"));
+    assert.notEqual(forks.targets[0], forks.targets[1]);
+    for (const { target, names } of checked) assert.ok(names.includes(target));
+  } finally { forks.open(); }
+  await together;
+  assert.deepEqual(members.map(member => member.status), ["running", "running"]);
+  assert.notEqual(members[0].sprite?.name, members[1].sprite?.name);
+  assert.equal(forkCalls(f.calls), 2);
+});
+
+test("a starting implementer holds the only worker slot", async t => {
+  const { f, members, stored, launcher } = await launcherFixture(t, undefined, { members: 2, parallelism: 1, maxSessions: 2 });
+  const forks = gateForks(f);
+  const together = launcher.launchTogether(stored, members);
+  try {
+    await waitFor(async () => [members[1].pendingCapacity, forks.targets.length], ([pending, count]) => pending === true && count === 1);
+    assert.equal(forks.targets.length, 1);
+  } finally { forks.open(); }
+  await together;
+  assert.equal(members[0].status, "running");
+  assert.equal(members[1].status, "queued");
+  assert.equal(members[1].pendingCapacity, true);
+  assert.equal(forkCalls(f.calls), 1);
+});
+
+test("a member refused after the worker check leaves the slot to its sibling", async t => {
+  const { f, members, stored, launcher } = await launcherFixture(t, undefined,
+    { members: 2, parallelism: 1, maxSessions: 2, fuseRefuses: member => member.memberId === "member" });
+  await launcher.launchTogether(stored, members);
+  assert.equal(members[0].status, "queued");
+  assert.ok(!members[0].pendingCapacity);
+  assert.equal(members[0].sprite?.name, undefined);
+  assert.equal(members[1].status, "running");
+  assert.ok(members[1].sprite?.name);
+  assert.equal(forkCalls(f.calls), 1);
+});

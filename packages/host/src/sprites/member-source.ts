@@ -42,6 +42,13 @@ export async function* commitBundle(cwd: string, commit: string, prefix?: TeamCo
   yield* git(cwd, ["pack-objects", "--stdout", "--revs"], prefix, base + "\n" + (prior ? `^${prior}\n` : ""));
 }
 
+async function isAncestor(cwd: string, ancestor: string, commit: string, prefix?: TeamCommand) {
+  const args = teamGitArgs(cwd, ["merge-base", "--is-ancestor", commitId.parse(ancestor), commitId.parse(commit)]);
+  const result = await teamCommand({ command: "git", args }, cwd, undefined, 30_000, prefix);
+  if (!result.interrupted && !result.leftover && [0, 1, 128].includes(result.exitCode ?? -1)) return result.exitCode === 0;
+  throw new Error("Cannot verify Sprite image ancestry");
+}
+
 const defaultInputs = [
   "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "requirements.txt",
   "poetry.lock", "uv.lock", "go.sum", "Cargo.lock",
@@ -116,8 +123,9 @@ export function memberSources(host: Pick<LauncherHost, "records" | "save" | "ass
       const prefix = host.prefixFor(stored.run);
       if (snapshot === undefined && await teamHead(member.cwd, prefix) !== baseCommit)
         throw new Error("The Sprite bundle source changed");
-      return Readable.from(snapshot === undefined ? commitBundle(member.cwd, baseCommit, prefix, goldenCommit) :
-        snapshotBundle(member.cwd, baseCommit, snapshot, prefix));
+      if (snapshot !== undefined) return Readable.from(snapshotBundle(member.cwd, baseCommit, snapshot, prefix));
+      const thin = await isAncestor(member.cwd, goldenCommit, baseCommit, prefix);
+      return Readable.from(commitBundle(member.cwd, baseCommit, prefix, thin ? goldenCommit : undefined));
     },
   };
 }
@@ -132,15 +140,11 @@ export async function goldenImage(
   if (!sprites.config.golden) throw new Error("Configure the Sprite golden toolchain before launching members");
   const { baseCommit: commit, cwd } = source;
   const digest = setup && await setupDigest(cwd, commit, prefix, sprites.config.members?.setupInputs);
-  const isAncestor = async (ancestor: string) => {
-    check(cwd);
-    const args = teamGitArgs(cwd, ["merge-base", "--is-ancestor", commitId.parse(ancestor), commitId.parse(commit)]);
-    const result = await teamCommand({ command: "git", args }, cwd, undefined, 30_000, prefix);
-    if (!result.interrupted && !result.leftover && [0, 1, 128].includes(result.exitCode ?? -1)) return result.exitCode === 0;
-    throw new Error("Cannot verify Sprite image ancestry");
-  };
   return sprites.golden.ensure({ projectId, commit, setup, setupDigest: digest }, {
-    isAncestor,
+    isAncestor(ancestor: string) {
+      check(cwd);
+      return isAncestor(cwd, ancestor, commit, prefix);
+    },
     openBundle() {
       check(cwd);
       return Readable.from(commitBundle(cwd, commit, prefix));

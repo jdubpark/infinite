@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, rmdirSync, symlinkSync, unlinkSync
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { buffer } from "node:stream/consumers";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { collectManifest } from "../packages/host/src/sprites/collect.js";
 import { memberSeed, memberSources } from "../packages/host/src/sprites/member-source.js";
 import { SPRITE_SCRATCH } from "../packages/host/src/sprites/member-types.js";
@@ -96,6 +96,87 @@ test("a replacement restores a partially staged host workspace from the saved se
   await memberSeed(member);
   await assert.rejects(seedRepository(api, "copy", owner, base, seed, reopen().openSeed), /snapshot source changed/);
   assert.notEqual(readFileSync(join(checkout, "tracked"), "utf8"), "different work");
+});
+
+async function replacementSeed(t: TestContext) {
+  const f = schedulerFixture();
+  t.after(() => f.close());
+  const { run } = f;
+  const member = run.members[0]!;
+  member.status = "queued";
+  member.sprite = { cwd: SPRITE_WORK, scratch: SPRITE_SCRATCH };
+  const base = member.baseCommit;
+  member.cwd = await prepareMemberWorkspace(run.workspace, member.memberId, base);
+  const owner = { kind: "team-member", runId: run.id, memberId: member.memberId } as const;
+  const commitFiles = (...names: string[]) => {
+    for (const name of names) {
+      writeFileSync(join(member.cwd, name), name);
+      git(member.cwd, "add", name);
+      git(member.cwd, "commit", "-qm", name);
+    }
+    return git(member.cwd, "rev-parse", "HEAD");
+  };
+  const open = async () => {
+    await memberSeed(member);
+    f.writeTeam();
+    const sources = memberSources({
+      records: new Map([[run.id, f.readRecord<Stored>("team", run.id)]]), prefixFor: () => undefined,
+      assertRunPath: (_, path) => assertTeamPath(join(run.workspace, ".."), path),
+      save: value => f.writeRecord("team", run.id, value),
+    });
+    await sources.onReserved(owner, "copy");
+    return sources;
+  };
+  let inspected = 0;
+  const inspect = async (stream: Readable) => {
+    const bytes = await buffer(stream);
+    const split = bytes.indexOf("\n\n");
+    const header = bytes.subarray(0, split).toString().split("\n");
+    const scratch = join(run.workspace, "..", "pack-" + inspected++);
+    mkdirSync(scratch);
+    execFileSync("git", ["init", "-q"], { cwd: scratch });
+    execFileSync("git", ["index-pack", "--stdin"], { cwd: scratch, input: bytes.subarray(split + 2), stdio: ["pipe", "ignore", "ignore"] });
+    const objects = execFileSync("git", ["cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(objecttype)"], { cwd: scratch, encoding: "utf8" });
+    return {
+      header,
+      prerequisites: header.filter(line => line.startsWith("-")).map(line => line.slice(1).split(" ")[0]),
+      commits: objects.split("\n").filter(line => line.endsWith(" commit")).map(line => line.split(" ")[0]!).sort(),
+    };
+  };
+  return { f, run, member, base, owner, commitFiles, open, inspect };
+}
+
+test("a replacement seed bundle holds only the commits after the golden commit when the golden commit is an ancestor of the seed head", async t => {
+  const { run, member, base, owner, commitFiles, open, inspect } = await replacementSeed(t);
+  const head = commitFiles("first", "second");
+  const sources = await open();
+  const { header, prerequisites, commits } = await inspect(await sources.openSeed({ owner, goldenCommit: base, baseCommit: head }));
+  assert.deepEqual(prerequisites, [base]);
+  assert.ok(header.includes(head + " HEAD"));
+  const expected = git(member.cwd, "rev-list", base + ".." + head).split("\n").sort();
+  assert.equal(expected.length, 2);
+  assert.deepEqual(commits, expected);
+  await seedRepository(guest(run.workspace), "copy", owner, base, { baseCommit: head }, sources.openSeed);
+  assert.equal(git(run.workspace, "rev-parse", "HEAD"), head);
+});
+
+test("a replacement seed bundle falls back to the full history when the golden commit is not an ancestor of the seed head", async t => {
+  const { run, member, base, owner, commitFiles, open, inspect } = await replacementSeed(t);
+  const head = commitFiles("first");
+  const unrelated = git(member.cwd, "commit-tree", "-m", "unrelated", git(member.cwd, "rev-parse", head + "^{tree}"));
+  const sources = await open();
+  const full = git(member.cwd, "rev-list", head).split("\n").sort();
+  assert.ok(full.includes(base));
+  for (const goldenCommit of [unrelated, "1".repeat(40)]) {
+    const { prerequisites, commits } = await inspect(await sources.openSeed({ owner, goldenCommit, baseCommit: head }));
+    assert.deepEqual(prerequisites, []);
+    assert.deepEqual(commits, full);
+  }
+  const empty = join(run.workspace, "..", "empty-guest");
+  mkdirSync(empty);
+  execFileSync("git", ["init", "-q"], { cwd: empty });
+  await seedRepository(guest(empty), "copy", owner, unrelated, { baseCommit: head }, sources.openSeed);
+  assert.equal(git(empty, "rev-parse", "HEAD"), head);
 });
 
 test("the first collect in a replacement guest preserves an uncommitted gitlink until its directory is removed", async t => {

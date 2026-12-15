@@ -1,3 +1,4 @@
+import { mapConcurrent } from "../keyed-queue.js";
 import type { SpritesConfig } from "./config.js";
 import { isGeneratedSpriteName, type SpriteLedger } from "./ledger.js";
 import type { SpritesApi, SpriteSummary } from "./types.js";
@@ -13,6 +14,8 @@ export function assertSpriteOwner(sprite: SpriteSummary, ownerLabel: string): vo
   console.warn("The Sprite %s has lost its owner label. The host will leave it untouched.", sprite.name);
   throw new SpriteOwnershipError();
 }
+
+const MEMBER_RECONCILE_CONCURRENCY = 4;
 
 export class SpriteSweep {
   private timer?: NodeJS.Timeout;
@@ -45,6 +48,7 @@ export class SpriteSweep {
   async sweep() {
     if (this.running || this.closed) return;
     this.running = true;
+    let members: Promise<unknown> = Promise.resolve();
     try {
       const { namePrefix, orphanGraceMinutes } = this.config;
       const now = this.now();
@@ -63,16 +67,22 @@ export class SpriteSweep {
           remove.add(record.name);
         }
       }
-      for (const record of records) {
-        if (record.state === "live" && record.owner.kind === "team-member" && this.reconcileMember && !this.held(record.name)) {
+      const reconcileMember = this.reconcileMember;
+      if (reconcileMember) {
+        const live = records.filter(record => record.state === "live" && record.owner.kind === "team-member");
+        members = mapConcurrent(live, MEMBER_RECONCILE_CONCURRENCY, async ({ name }) => {
           try {
-            const missing = !present.has(record.name) && await this.api.getSprite(record.name) === undefined;
+            if (this.closed || this.held(name)) return;
+            const missing = !present.has(name) && await this.api.getSprite(name) === undefined;
             if (this.closed) return;
-            if (!this.held(record.name)) await this.reconcileMember(record.name, missing);
+            if (!this.held(name)) await reconcileMember(name, missing);
           } catch {
             console.warn("The host could not settle a member Sprite. It will retry at the next sweep.");
           }
-        } else if (record.state === "retiring" && record.retireAfter && Date.parse(record.retireAfter) <= now && !inUse.has(record.name)) {
+        }).catch(() => undefined);
+      }
+      for (const record of records) {
+        if (record.state === "retiring" && record.retireAfter && Date.parse(record.retireAfter) <= now && !inUse.has(record.name)) {
           remove.add(record.name);
         } else if (record.state === "creating" && Date.parse(record.createdAt) < cutoff && !this.held(record.name)) {
           let exists: boolean;
@@ -107,6 +117,7 @@ export class SpriteSweep {
         }
       }
     } finally {
+      await members;
       this.running = false;
     }
   }

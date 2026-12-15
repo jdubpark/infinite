@@ -29,6 +29,9 @@ export function migrateSpriteScratch(run: TeamRun, member: TeamMember) {
 
 const unavailable = () => new TeamError(409, "sprite-unavailable", "The member's Sprite is missing or unreachable. The host cannot read its work.");
 const lost = () => new TeamError(409, "sprite-work-lost", "The member's Sprite work is lost. Inspect the last host copy before continuing.");
+const retirementFailed = (discard: boolean) => new TeamError(409, "sprite-retirement-failed", "The host could not checkpoint and retire the member's Sprite. " +
+  (discard ? "Refresh the run before retrying the owner request." : "The host will retry."));
+type Retirement = "retired" | "skipped" | "missing";
 const checkpoint = "infinite-final";
 type Transfer = { promise: Promise<void>; stopped: boolean; cancel: AbortController; signal: AbortSignal; readers: CollectReaders };
 
@@ -237,7 +240,10 @@ export class SpriteMemberWork {
       if (record?.state !== "live" || record.owner.kind !== "team-member") return;
       const { runId, memberId } = record.owner;
       const stored = this.host.records.get(runId);
-      if (!stored) return this.finish(name);
+      if (!stored) {
+        if (await this.finish(name) === "missing") this.sprites.ledger.markDeleted(name);
+        return;
+      }
       const member = stored.run.members.find(item => item.memberId === memberId);
       if (!member) throw unavailable();
       await this.stopUnsafe(name, stored, member);
@@ -263,29 +269,25 @@ export class SpriteMemberWork {
     ledger.markDeleted(name);
   }
 
-  private async finish(name: string, stored?: Holder, member?: TeamMember, discard = false) {
+  private async finish(name: string, stored?: Holder, member?: TeamMember, discard = false): Promise<Retirement> {
     if (!this.sprites) throw unavailable();
     const { api, ledger, ownerLabel } = this.sprites;
     try {
       const sprite = await api.getSprite(name);
-      if (!sprite) {
-        if (stored && member) this.absent(stored, member, name);
-        else ledger.markDeleted(name);
-        return;
-      }
+      if (!sprite) return "missing";
       if (sprite.name !== name) throw unavailable();
       assertSpriteOwner(sprite, ownerLabel);
       if (!(await api.listCheckpoints(name)).some(item => item.id === checkpoint)) await api.checkpoint(name, checkpoint);
       if (!["stopped", "cold"].includes(sprite.status)) await api.stopSprite(name, { cold: true });
       if (stored && member) {
-        if (this.owned(stored, member, name).state !== "live") return;
+        if (this.owned(stored, member, name).state !== "live") return "skipped";
         if (discard) this.lose(stored, member, "discarded");
         else this.save(stored.run);
       }
       ledger.retire(name, new Date(this.now() + this.retentionMinutes * 60_000).toISOString());
+      return "retired";
     } catch {
-      const retry = discard ? "Refresh the run before retrying the owner request." : "The host will retry.";
-      throw new TeamError(409, "sprite-retirement-failed", "The host could not checkpoint and retire the member's Sprite. " + retry);
+      throw retirementFailed(discard);
     }
   }
 
@@ -311,7 +313,8 @@ export class SpriteMemberWork {
       if (state === "retiring" || state === "deleted") return;
       if (state !== "live" || !(spriteFinished(member) || discard && member.status === "unavailable") ||
           !discard && !member.sprite?.collected && member.savedWork?.state !== "lost") throw unavailable();
-      await this.finish(name, stored, member, discard);
+      if (await this.finish(name, stored, member, discard) !== "missing") return;
+      try { this.absent(stored, member, name); } catch { throw retirementFailed(discard); }
     });
   }
 
@@ -319,29 +322,25 @@ export class SpriteMemberWork {
     const owner = this.sprites?.ledger.get(name)?.owner;
     const host = this.host;
     if (!host || owner?.kind !== "team-member") return;
-    const settle = () => this.queue.enqueue(name, async () => {
+    const settle = (confirmed: boolean) => this.queue.enqueue(name, async (): Promise<Retirement | undefined> => {
       if (!this.host || this.host.closed || !this.sprites) return;
       const record = this.sprites.ledger.get(name);
       if (record?.state !== "live" || record.owner.kind !== "team-member") return;
       const { runId, memberId } = record.owner;
       const stored = this.host.records.get(runId);
       if (!stored) {
-        if (missing) this.sprites.ledger.markDeleted(name);
-        else await this.finish(name);
+        if (confirmed || await this.finish(name) === "missing") this.sprites.ledger.markDeleted(name);
         return;
       }
       const member = stored.run.members.find(item => item.memberId === memberId);
       if (!member || member.sprite?.name !== name || member.runId !== runId) return;
-      if (missing) this.absent(stored, member, name);
+      if (confirmed) this.absent(stored, member, name);
       else if (spriteFinished(member) && (member.sprite.collected || member.savedWork?.state === "lost"))
-        await this.finish(name, stored, member);
+        return this.finish(name, stored, member);
     });
-    if (!missing) return settle();
-    const deferred = await host.enqueue(owner.runId, async () => {
-      if (host.commands.has(owner.runId)) return true;
-      await settle();
-      return false;
+    if (!missing && await settle(false) !== "missing") return;
+    await host.enqueue(owner.runId, async () => {
+      if (!host.commands.has(owner.runId)) await settle(true);
     });
-    if (deferred) await settle();
   }
 }

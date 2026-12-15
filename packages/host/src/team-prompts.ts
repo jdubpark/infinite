@@ -151,6 +151,7 @@ export type TeamContextSnapshot = {
   permissionRecovery?: { outcomes: TeamPermissionRecoveryView[]; steps: TeamPermissionRecoveryStep[]; sameProjectHistory: TeamPermissionRecoveryView[] };
   tasks: TeamTask[];
   checks: TeamRun["checks"];
+  checkReceipts?: TeamRun["checkReceipts"];
   continuations: TeamContinuationSnapshot[];
   memberReports: Pick<TeamMember, "memberId" | "revision" | "role" | "taskId" | "status" | "baseCommit" | "report" | "stoppedReason" | "permissionBlocked">[];
   permissionAgentDecisions?: TeamRun["permissionAgentDecisions"];
@@ -220,6 +221,7 @@ export function teamContext(run: TeamRun, feedback?: string, configuredProject?:
     } } : {}),
     tasks: (run.tasks ?? []).map(withoutRouting),
     checks: run.checks ?? [],
+    ...(run.checkReceipts?.length ? { checkReceipts: run.checkReceipts } : {}),
     continuations: continuations.map(item => ({ ...item, tasks: item.tasks.map(withoutRouting) })),
     memberReports: (run.members ?? []).filter(member => !UNREPORTED_ROLES.has(member.role)).map(({ memberId, revision, role, taskId, status, baseCommit, report, stoppedReason, permissionBlocked }) => ({ memberId, revision, role, ...(taskId ? { taskId } : {}), status, baseCommit, ...(report ? { report } : {}), ...(stoppedReason ? { stoppedReason } : {}), ...(permissionBlocked ? { permissionBlocked } : {}) })),
     ...(run.permissionAgentDecisions?.length ? { permissionAgentDecisions: run.permissionAgentDecisions.slice(-20) } : {}),

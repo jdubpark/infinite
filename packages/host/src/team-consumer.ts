@@ -5,6 +5,8 @@ import { setStoredMemberPrompt, teamDeliveryBranch, teamPromptSpec, type BuiltPr
 import { reviewEvidenceProblems } from "./team-acceptance.js";
 import { CheckOutputScanner, checkFeedback } from "./team-check-output.js";
 import { metricObserver } from "./check-observations.js";
+import { spriteChecksEnabled } from "./sprites/check-run.js";
+import { runSpriteChecks, spriteImageSetup } from "./team-sprite-checks.js";
 import type { RouterStart, RoutingRecorder } from "./routing-recorder.js";
 import { assertTaskProfiles } from "./routing-rules.js";
 import { pathField, planDigest, profileIdentity, type ReplacementCause } from "./run-events.js";
@@ -37,6 +39,7 @@ import type { Provider } from "./types.js";
 import type { RetentionState, Stored, TeamServiceOptions } from "./teams.js";
 
 export const checkTimeoutReason = "A configured check ran past the team check time limit (teams.checkMinutes) and was stopped. No correction round was used; the integrated work was preserved.";
+export const checkSpriteFailedReason = "The Sprite running the configured checks was lost or could not be prepared, and the checks stopped. No correction round was used; the integrated work was preserved.";
 export const repeatedCheckFailureReason = "The same required verification command failed again against an unchanged integration commit. No further identical repair was attempted; inspect the check output and continue with owner direction.";
 export const repairLimitReason = "The team exhausted its two correction rounds. Review the check and agent evidence before continuing manually.";
 export const invalidNoChangeReason = "A no-change report is valid only before implementation tasks are planned and when the integration head is unchanged from the base.";
@@ -739,7 +742,14 @@ export class TeamConsumer {
     if (!required?.length) throw new TeamError(409, "verification-required", "Required verification commands have not been established; the team cannot be ready for review.");
     const commands = this.verificationCommands(run).map((entry, index) => ({ ...entry, context: index === 0 && entry.phase === "setup" ? "setup" as const : "verification" as const }));
     run.status = "verifying";
+    const sprites = this.host.options?.sprites;
+    const onSprite = sprites && spriteChecksEnabled(sprites.config, run) ? sprites : undefined;
+    const spriteFailure = { sprite: false };
     this.host.operation(stored, "check", async signal => {
+      if (onSprite) {
+        const configured = run.handoff?.project ?? this.host.config.projects.find(project => project.id === run.projectId)?.team;
+        return runSpriteChecks({ host: this.host, stored, sprites: onSprite, commands, imageSetup: spriteImageSetup(onSprite, run, configured), signal, failure: spriteFailure });
+      }
       const results: typeof run.checks = [];
       this.host.assertRunPath(stored, run.workspace);
       await assertMemberReadOnly(run.workspace, head, this.host.config.teams?.commandPrefix, signal, "integration");
@@ -787,6 +797,8 @@ export class TeamConsumer {
       if (revision !== run.revision || stored.halt || run.status === "paused" || run.status === "cancelled") return;
       if (results.length === commands.length && results.every(result => result.status === "passed")) {
         stored.checkHead = head; this.host.event(stored, "All configured verification commands passed against the integrated commit."); run.status = "reviewing";
+      } else if (spriteFailure.sprite) {
+        this.host.block(stored, new TeamError(409, "check-sprite-failed", checkSpriteFailedReason));
       } else if (results.some(result => result.status === "interrupted")) {
         this.host.block(stored, new TeamError(409, "check-timeout", checkTimeoutReason));
       } else {

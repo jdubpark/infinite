@@ -7,6 +7,7 @@ import type { TeamLineup, TeamMember, TeamRun } from "../packages/host/src/team-
 import { describeTeamWaitReasons, SESSION_SLOT_REASON } from "../packages/host/src/team-wait-reasons.js";
 import { git } from "./fixtures/sprite-collect.js";
 import { launcherFixture } from "./fixtures/sprite-launcher.js";
+import { reconcileMutations, reconcileSeedList, simulateReconcile, type ReconcileMutation } from "./fixtures/sprite-reconcile.js";
 import { limitLineup } from "./team-fixture.js";
 
 const seeds = [591, 592, 593, 594, 595, 596];
@@ -340,5 +341,21 @@ test("concurrent Sprite member launches keep reservation, capacity, Sprite limit
 for (const mutation of mutations) {
   test("the concurrent launch simulator detects a " + mutation + " fault", { timeout: 240000 }, async t => {
     await assert.rejects(simulate(t, mutation), new RegExp(mutation));
+  });
+}
+
+async function simulateReconcileSeeds(t: TestContext, mutation?: ReconcileMutation) {
+  for (const seed of reconcileSeedList()) {
+    for (const command of [false, true]) await simulateReconcile(t, seed, command, mutation);
+  }
+}
+
+test("seeded Sprite member reconciliation never aborts an active command, deletes retired Sprites past a blocked collect and saves each loss once", { timeout: 120000 }, async t => {
+  await simulateReconcileSeeds(t);
+});
+
+for (const mutation of reconcileMutations) {
+  test("the reconcile simulator detects a " + mutation + " fault", { timeout: 120000 }, async t => {
+    await assert.rejects(simulateReconcileSeeds(t, mutation), { message: new RegExp("^" + mutation + ":") });
   });
 }

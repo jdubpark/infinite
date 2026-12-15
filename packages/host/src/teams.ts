@@ -829,6 +829,7 @@ export class TeamService {
       startAutomaticRecovery: (stored, trackingReady) => service.startAutomaticRecovery(stored, trackingReady),
       promptHolder: (run, sessionId, promptId) => service.promptHolder(run, sessionId, promptId),
       launch: (stored, member) => service.launch(stored, member),
+      launchesOnSprite: (stored, member) => service.launcher.launchesOnSprite(stored, member), launchTogether: (stored, members) => service.launcher.launchTogether(stored, members), prepareImplementers: (stored, ready, slots) => service.launcher.prepareImplementers(stored, ready, slots),
       switchLimitedMember: (stored, member, limit) => service.switchLimitedMember(stored, member, limit),
       detectStall: (stored, member, attentionState, journalDrained, exited, activePrompt, controlHeld, stopBackoffActive) => service.detectStall(stored, member, attentionState, journalDrained, exited, activePrompt, controlHeld, stopBackoffActive),
       queuePermissionRecoveryPm: (stored, request, cause, decisionId) => service.queuePermissionRecoveryPm(stored, request, cause, decisionId),

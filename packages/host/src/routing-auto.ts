@@ -226,6 +226,30 @@ function profileNamed(run: TeamRun, profileId: string, track?: CapabilityTrack |
   return profile;
 }
 
+function readAutoStart(store: EvidenceStore, input: RouterStart, evalPriorsReady: boolean, frame: StartFrame, at: string): { existing: DecisionRow } | Evaluated | undefined {
+  const { run, task } = input;
+  return store.read(db => {
+    const taskKey = db.index("task", task.id);
+    const key = decisionKey(run.id, run.revision, taskKey, "start", 1);
+    const existing = readDecision(db, key);
+    if (existing !== undefined) return { existing };
+    return evaluateStart(db, { ...input, evalPriorsReady }, frame, { taskKey, key }, at, true);
+  });
+}
+
+export function previewAutoStart(store: EvidenceStore, input: RouterStart, now: () => string): TeamModelProfile {
+  const { run, task } = input;
+  try {
+    const modules = store.status().modules;
+    if (REQUIRED_MODULES.some(name => modules[name] !== "ready")) return fallbackProfile(run, task);
+    const decided = readAutoStart(store, input, modules[EVAL_TRIALS_MODULE] === "ready", startFrame(input), now());
+    if (decided === undefined) return fallbackProfile(run, task);
+    return profileNamed(run, "existing" in decided ? decided.existing.chosenProfileId : decided.row.chosenProfileId, task.track);
+  } catch {
+    return fallbackProfile(run, task);
+  }
+}
+
 export function decideAutoStart(store: EvidenceStore, input: RouterStart, now: () => string, clock: () => number): AutoDecision {
   const { run, task } = input;
   const fallback = (reason: AutoFailure): AutoDecision => ({ profile: fallbackProfile(run, task), by: "fallback", reason });
@@ -236,13 +260,7 @@ export function decideAutoStart(store: EvidenceStore, input: RouterStart, now: (
     const frame = startFrame(input);
     const at = now();
     const started = clock();
-    const decided = store.read(db => {
-      const taskKey = db.index("task", task.id);
-      const key = decisionKey(run.id, run.revision, taskKey, "start", 1);
-      const existing = readDecision(db, key);
-      if (existing !== undefined) return { existing };
-      return evaluateStart(db, { ...input, evalPriorsReady }, frame, { taskKey, key }, at, true);
-    });
+    const decided = readAutoStart(store, input, evalPriorsReady, frame, at);
     if (decided === undefined) return fallback("failed");
     if ("existing" in decided) return { profile: profileNamed(run, decided.existing.chosenProfileId, task.track), by: "router" };
 

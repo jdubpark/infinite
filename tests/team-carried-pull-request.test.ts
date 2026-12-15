@@ -73,6 +73,22 @@ test("reconciliation text names the base move rule in merge mode and keeps the p
   assert.ok(!prPrompt.includes("Do not merge the base into the branch yourself."));
 });
 
+test("merge delivery allows a fast-forward from heads of earlier revisions and pr delivery does not", () => {
+  const H0 = "a".repeat(40), H1 = "b".repeat(40);
+  const continuation = (revision: number, headCommit: string) => ({ revision, requestId: `request-${revision}`, at: "2026-12-15T00:00:00.000Z", reason: "More work", headCommit, tasks: [] });
+  const phrase = "a head this run recorded in an earlier revision";
+  const run = carriedRun({ observedPullRequest: undefined, publication: undefined, revision: 3, continuations: [continuation(1, H0), continuation(2, H1), continuation(3, M)] });
+  const merge = teamPrompt(run, "delivery");
+  assert.ok(merge.includes(`${phrase}: ${JSON.stringify([H0, H1])}`));
+  assert.ok(merge.includes("a fast-forward from an earlier repair head recorded for this run or a head this run recorded in an earlier revision:"));
+  assert.ok(merge.includes(`${JSON.stringify([H0, H1])}. Otherwise block`), "the run head is not in the list");
+  const pr = teamPrompt({ ...run, delivery: { mode: "pr", repository: "example/app", baseBranch: "main" } }, "delivery");
+  assert.ok(!pr.includes(phrase));
+  assert.ok(!pr.includes(H0));
+  const carried = teamPrompt(carriedRun({ continuations: [continuation(1, H)] }), "delivery");
+  assert.ok(carried.includes(`an earlier repair head recorded for this run, ${phrase} or the head its pull request had when the base moved: ${JSON.stringify([H])}`));
+});
+
 const gitIn = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: "pipe",
   env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_AUTHOR_NAME: "Example Developer", GIT_AUTHOR_EMAIL: "dev@example.invalid",
     GIT_COMMITTER_NAME: "Example Developer", GIT_COMMITTER_EMAIL: "dev@example.invalid" } }).trim();

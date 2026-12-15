@@ -101,6 +101,45 @@ test("main moving after the pull request opened is merged into the reviewed head
   } finally { await h.f.close(); }
 });
 
+test("an owned branch carried with publication off fast-forwards from the previous reviewed head", { timeout: 180000 }, async () => {
+  const h = await movedBaseRecord();
+  try {
+    const { run, headCommit: oldHead } = h;
+    (h.f.host.config.teams as { publishHeads?: boolean }).publishHeads = false;
+    run.publication = undefined;
+    const moved = h.moveMain({ "upstream-note.txt": "Main moved after review.\n" });
+    h.setMirrorHead(moved);
+    const recoveries = recoveriesUsed(run);
+    h.consume({ kind: "delivery-reconciliation", headCommit: oldHead, repository: "example/app", branch: run.branch, baseHeadCommit: moved, disposition: "owned-branch", remoteHeadCommit: oldHead,
+      summary: "The branch is at the reviewed head with no pull request and the base moved." });
+    await h.settle();
+
+    const head = run.headCommit!;
+    assert.deepEqual(parents(h, head), [head, oldHead, moved]);
+    assert.equal(run.observedPullRequest, undefined);
+    assert.equal(run.members.filter(member => member.revision === 2 && ["integrator", "project-manager"].includes(member.role)).length, 0);
+    assert.equal(recoveriesUsed(run), recoveries);
+
+    await h.publish();
+    assert.equal(h.remoteRef(run.branch), oldHead);
+    assert.equal(run.publication, undefined);
+
+    await h.check();
+    await h.approve(limitLineup.reviewer);
+    const prompt = teamPrompt(run, "delivery");
+    assert.ok(prompt.includes(`Use deterministic head branch ${run.branch}`));
+    assert.ok(prompt.includes(`a head this run recorded in an earlier revision: ${JSON.stringify([oldHead])}`), prompt);
+
+    const delivery = await h.deliveryMember();
+    git(run.workspace, "push", h.remote, `${head}:refs/heads/${run.branch}`);
+    assert.equal(h.remoteRef(run.branch), head);
+    deliver(h, delivery, mergeReport(h, PULL_8, squash(h, delivery)));
+    const merged = await finished(h);
+    assert.equal(merged.status, "merged", JSON.stringify(merged));
+    assert.equal(run.deliveryReceipt?.pullRequestUrl, PULL_8);
+  } finally { await h.f.close(); }
+});
+
 test("main moving twice before any pull request fast-forwards the published branch without a force push", { timeout: 180000 }, async () => {
   const h = await movedBaseRecord();
   try {

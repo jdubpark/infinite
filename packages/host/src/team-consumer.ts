@@ -20,6 +20,7 @@ import { planRunObjective, runObjectiveNote } from "./objective-runs.js";
 import { applyTeamBriefTitle, assertPlannerCapacity, plannedTasks, plannerCorrectionFeedback } from "./team-planning.js";
 import { validateGoalTaskCriterionRefs } from "./team-goal-criteria.js";
 import { advanceDeliveryReviewLineage, rebaseDeliveryReviewLineage, workspaceContributorFamilies } from "./delivery-review.js";
+import { carryReviewedHead, isAncestorCommit, recordCarriedMerge } from "./team-carry.js";
 import { changeIndex, changedPathList, diffStat } from "./team-changes.js";
 import { recommendationLine } from "./question-recommendation.js";
 import { autonomyOf } from "./autonomy.js";
@@ -407,6 +408,8 @@ export class TeamConsumer {
         throw new TeamError(409, "delivery-remote-head-mismatch", "The inspected remote branch or pull request does not identify the exact reviewed head.");
       if (run.pullRequest && (report.disposition !== "pull-request" || report.pullRequestUrl?.toLowerCase() !== run.pullRequest.pullRequestUrl.toLowerCase()))
         throw new TeamError(409, "delivery-pull-request-recorded", "This run delivers only to its recorded pull request; report that pull request at the reviewed head, or report blocked.");
+      if (run.delivery.mode === "merge" && run.observedPullRequest && (report.disposition !== "pull-request" || report.pullRequestUrl?.toLowerCase() !== run.observedPullRequest.pullRequestUrl.toLowerCase()))
+        throw new TeamError(409, "delivery-pull-request-recorded", `This run carried pull request ${run.observedPullRequest.pullRequestUrl}; report that pull request at the reviewed head, or report blocked.`);
       if (report.disposition === "pull-request") {
         const reconciliationPullRequestUrl = report.pullRequestUrl;
         if (!reconciliationPullRequestUrl) throw new TeamError(409, "delivery-target-mismatch", "The inspected pull request URL is missing.");
@@ -419,7 +422,7 @@ export class TeamConsumer {
       this.host.operation(stored, "result", async signal => {
         await assertMemberReadOnly(member.cwd, member.baseCommit, this.host.prefixFor(run), signal);
         await assertMemberReadOnly(run.workspace, member.baseCommit, this.host.prefixFor(run), signal, "integration");
-        if (report.disposition !== "no-publication" || report.baseHeadCommit === run.baseCommit) return undefined;
+        if (report.baseHeadCommit === run.baseCommit || report.disposition !== "no-publication" && run.delivery?.mode !== "merge") return undefined;
         if (run.goal || run.missionId || run.handoff)
           throw new TeamError(409, "delivery-baseline-parent-owned", "A moved-base delivery recovery requires standalone ownership; preserve this parent branch for explicit reconciliation.");
         const source = this.host.options?.source;
@@ -427,8 +430,7 @@ export class TeamConsumer {
           throw new TeamError(409, "delivery-baseline-source-unavailable", "The host cannot confirm the moved delivery base from its configured GitHub source.");
         this.host.assertBudget(run, true);
         const attempts = recoveriesUsed(run);
-        if (attempts >= automaticRecoveryLimit)
-          throw new TeamError(409, "delivery-recovery-exhausted", "The team exhausted its automatic delivery recovery allowance. Its reviewed work and remote evidence remain retained.");
+        const recoveryBefore = structuredClone(run.recovery), deliveryRecoveryBefore = structuredClone(run.deliveryRecovery);
         run.deliveryRecovery = { ...run.deliveryRecovery, attempts: attempts + 1, status: "planning", revision: run.revision,
           headCommit: report.headCommit, policyHash: digest(run.delivery!), sourceMemberId: member.memberId,
           baseHeadCommit: report.baseHeadCommit, disposition: report.disposition };
@@ -437,16 +439,30 @@ export class TeamConsumer {
         this.host.save(stored);
         const refreshed = await this.host.startInProject(run.projectId, () => source.refresh(run.projectId, { maxAgeMs: 0, signal }));
         if (refreshed.mode !== "github" || refreshed.repository !== run.delivery!.repository || refreshed.baseBranch !== run.delivery!.baseBranch ||
-            refreshed.pending?.reason === "fetch-failed" || refreshed.mirrorHead !== report.baseHeadCommit)
+            refreshed.pending?.reason === "fetch-failed" || refreshed.mirrorHead !== report.baseHeadCommit && (!refreshed.mirrorHead || refreshed.mirrorHead === run.baseCommit))
           throw new TeamError(409, "delivery-baseline-source-mismatch", "The host could not confirm the exact reported base head from the pinned source repository and branch.");
+        const base = refreshed.mirrorHead ?? report.baseHeadCommit;
         const originalWorkspace = run.workspace;
-        const recovered = await prepareRecoveryWorkspaceFromSource(originalWorkspace, source.mirrorPath(run.projectId), randomUUID(), report.baseHeadCommit,
+        const recovered = await prepareRecoveryWorkspaceFromSource(originalWorkspace, source.mirrorPath(run.projectId), randomUUID(), base,
           this.host.prefixFor(run), signal, run.branch);
         this.host.assertRunPath(stored, recovered.workspace);
-        await assertMemberReadOnly(recovered.workspace, report.baseHeadCommit, this.host.prefixFor(run), signal, "integration");
+        await assertMemberReadOnly(recovered.workspace, base, this.host.prefixFor(run), signal, "integration");
+        if (await isAncestorCommit(recovered.workspace, report.baseHeadCommit, base, this.host.prefixFor(run), signal) !== true)
+          throw new TeamError(409, "delivery-baseline-source-mismatch", "The host could not confirm the exact reported base head from the pinned source repository and branch.");
         if (await teamHead(originalWorkspace, this.host.prefixFor(run), signal) !== report.headCommit)
           throw new TeamError(409, "delivery-recovery-head-changed", "The original integration head changed while its fresh-base recovery copy was prepared.");
-        return { workspace: recovered.workspace, originalWorkspace, baseHeadCommit: report.baseHeadCommit };
+        const carry = await carryReviewedHead({ workspace: recovered.workspace, sourceWorkspace: originalWorkspace, reviewedHead: report.headCommit, baseHead: base,
+          branch: run.branch, prefix: this.host.prefixFor(run), signal });
+        if (carry.status !== "merged" && attempts >= automaticRecoveryLimit) {
+          run.recovery = recoveryBefore;
+          if (deliveryRecoveryBefore) run.deliveryRecovery = deliveryRecoveryBefore; else delete run.deliveryRecovery;
+          throw new TeamError(409, "delivery-recovery-exhausted", "The team exhausted its automatic delivery recovery allowance. Its reviewed work and remote evidence remain retained.");
+        }
+        const changes = carry.status === "merged"
+          ? (await collectIntegrationData({ workspace: recovered.workspace, baseCommit: base, headCommit: carry.head }, { cwd: recovered.workspace, baseCommit: base },
+            carry.head, carry.head, { hasTask: false, prefix: this.host.prefixFor(run), signal, at: timestamp() })).changes
+          : undefined;
+        return { workspace: recovered.workspace, originalWorkspace, baseHeadCommit: base, carry, attempts, recoveryBefore, changes };
       }, result => {
         if (report.disposition === "pull-request" && run.delivery?.mode === "pr") {
           stored.deliveryAttempt = undefined;
@@ -461,34 +477,61 @@ export class TeamConsumer {
         }
         if (result) {
           const previousRevision = run.revision, oldBase = run.baseCommit, oldHead = run.headCommit!;
+          const { carry } = result, base = result.baseHeadCommit;
+          const merged = carry.status === "merged" ? carry : undefined;
+          const newHead = merged?.head ?? base;
           const originalPath = relative(stored.root ?? this.host.config.teams?.workspaceDir ?? dirname(result.originalWorkspace), result.originalWorkspace).slice(0, 256);
+          const observed = run.delivery?.mode === "merge" && report.disposition === "pull-request" ? report : undefined;
+          const observedUrl = observed?.pullRequestUrl;
           delete run.changes;
           for (const task of run.tasks) delete task.changedPaths;
           for (const continuation of run.continuations ?? []) for (const task of continuation.tasks) delete task.changedPaths;
+          const reportedState = report.disposition === "no-publication" ? "no publication" : report.disposition === "owned-branch" ? "an owned branch with no pull request" : "an existing pull request";
           run.continuations = [...(run.continuations ?? []), {
             revision: previousRevision, requestId: randomUUID(), at: timestamp(),
-            reason: "The delivery coordinator reported no publication after the configured base moved; original implementation and review history are retained.",
+            reason: merged ? "The configured base moved after review; the host merged it into the reviewed head without conflicts. Implementation and review history are retained."
+              : report.disposition === "no-publication" ? "The delivery coordinator reported no publication after the configured base moved; original implementation and review history are retained."
+                : `The delivery coordinator reported ${reportedState} after the configured base moved; original implementation and review history are retained.`,
             baseCommit: oldBase, headCommit: oldHead, tasks: structuredClone(run.tasks), ...(run.review ? { review: structuredClone(run.review) } : {}),
             ...(run.brief ? { brief: structuredClone(run.brief) } : {}),
           }];
-          run.workspace = result.workspace; run.baseCommit = result.baseHeadCommit; run.headCommit = result.baseHeadCommit;
-          stored.deliveryReviewLineage = rebaseDeliveryReviewLineage(stored.deliveryReviewLineage, oldHead, result.baseHeadCommit);
+          run.workspace = result.workspace; run.baseCommit = base; run.headCommit = newHead;
+          stored.deliveryReviewLineage = rebaseDeliveryReviewLineage(stored.deliveryReviewLineage, oldHead, newHead);
           run.revision++; run.tasks = []; run.review = undefined; run.round = 0; stored.checkHead = undefined;
           this.host.emit(stored, "run.revision-advanced", [run.revision], {}, { cause: "moved-base", fromRevision: previousRevision, baseChanged: true });
           run.brief = undefined; run.noChange = undefined; stored.deliveryAttempt = undefined;
+          if (observed) run.observedPullRequest = { revision: previousRevision, headCommit: observed.remoteHeadCommit!, pullRequestUrl: observed.pullRequestUrl!, branch: observed.branch, summary: observed.summary, reportedAt: timestamp() };
+          if (merged) {
+            if (result.changes) run.changes = result.changes;
+            run.deliveryRecovery = { attempts: result.attempts, status: "replanning", revision: run.revision, headCommit: merged.head,
+              policyHash: digest(run.delivery!), sourceMemberId: member.memberId, baseHeadCommit: base, disposition: report.disposition,
+              integratedHeadCommit: merged.head, carriedFromHeadCommit: oldHead };
+            if (result.recoveryBefore) run.recovery = result.recoveryBefore; else delete run.recovery;
+            run.status = "implementing"; run.reason = undefined; run.blockCode = undefined;
+            this.host.event(stored, `The configured base moved to ${base}; the host merged it into reviewed head ${oldHead} without conflicts and produced ${merged.head}${observedUrl ? ` for ${observedUrl}` : ""}. Checks and review run again before delivery.`);
+            return;
+          }
           const attempts = run.deliveryRecovery?.attempts ?? run.recovery?.attempts ?? 0;
+          const carried = carry.status === "conflict" || carry.status === "unavailable";
           run.deliveryRecovery = { attempts, status: "replanning", revision: run.revision, headCommit: run.headCommit,
-            policyHash: digest(run.delivery!), sourceMemberId: member.memberId, baseHeadCommit: result.baseHeadCommit, disposition: report.disposition };
+            policyHash: digest(run.delivery!), sourceMemberId: member.memberId, baseHeadCommit: base, disposition: report.disposition,
+            ...(carried ? { carriedFromHeadCommit: oldHead } : {}) };
           run.recovery = { attempts, status: "planning", source: { code: "delivery-baseline-conflict", memberId: member.memberId, revision: previousRevision,
             reportKind: report.kind, reason: report.summary, at: timestamp() } };
+          const reportedLead = report.disposition === "no-publication" ? "The delivery coordinator reported that nothing was published and the pinned base branch moved."
+            : report.disposition === "owned-branch" ? `The delivery coordinator reported that branch ${report.branch} holds the reviewed head with no pull request, and the pinned base branch moved.`
+              : `The delivery coordinator reported pull request ${report.pullRequestUrl} on branch ${report.branch} at the reviewed head, and the pinned base branch moved.`;
+          const reasonSentence = carry.status === "conflict" ? "Git reported conflicting changes when the host merged the new base into the reviewed head."
+            : carry.status === "unavailable" ? "The host could not run the automatic merge because a Git step failed or was refused; this is not evidence of a content conflict."
+              : "The new base already contains the reviewed head or all of its changes, so the host created no merge.";
           const feedback = [
-            "The delivery coordinator reported that nothing was published and the pinned base branch moved. The host refreshed the configured source and created this clean workspace at the exact reported base head.",
+            `${reportedLead} The host refreshed the configured source and created this clean workspace at base head ${base}${base !== report.baseHeadCommit ? `, which is newer than the reported ${report.baseHeadCommit}` : ""}. ${reasonSentence}`,
             `The original integration copy is preserved at ${result.originalWorkspace} (workspace path ${originalPath}). Read its diff from ${oldBase} to ${oldHead} without changing it; the implementation and review were not carried into this new workspace automatically.`,
-            "Reconcile only the original approved changes into this workspace. Preserve both sides of any conflicting documentation or code rather than dropping either. Keep the existing objective and goal scope. Report only work actually applied; the host will capture and integrate it, then rerun configured checks and independent review before another delivery attempt.",
+            `Reconcile only the original approved changes into this workspace. Preserve both sides of any conflicting documentation or code rather than dropping either. Keep the existing objective and goal scope. Report only work actually applied; the host will capture and integrate it, then rerun configured checks and independent review before another delivery attempt.${carried ? " The host records your result as a merge of the new base into the reviewed head, so the existing branch and any pull request update by fast-forward." : ""}`,
           ].join("\n\n");
           this.host.prepareMember(stored, "integrator", undefined, feedback);
           run.status = "planning"; run.reason = undefined; run.blockCode = undefined;
-          this.host.event(stored, `The configured base moved to ${result.baseHeadCommit}; the old implementation copy remains preserved at ${originalPath}. An integrator must carry the authorized delta into the new base before checks and review run again.`);
+          this.host.event(stored, `The configured base moved to ${base}; the old implementation copy remains preserved at ${originalPath}. An integrator must carry the authorized delta into the new base before checks and review run again.`);
           return;
         }
         this.host.queueDeliveryRetryAfterEvidence(stored, member, report);
@@ -511,6 +554,8 @@ export class TeamConsumer {
           throw new TeamError(409, "delivery-target-mismatch", "The pull request must belong to the configured repository.");
         if (report.kind === "pull-request" && run.pullRequest && report.pullRequestUrl.toLowerCase() !== run.pullRequest.pullRequestUrl.toLowerCase())
           throw new TeamError(409, "delivery-target-mismatch", "A continued delivery updates the run's recorded pull request; it cannot open another.");
+        if (report.kind === "delivery" && run.observedPullRequest && report.pullRequestUrl.toLowerCase() !== run.observedPullRequest.pullRequestUrl.toLowerCase())
+          throw new TeamError(409, "delivery-target-mismatch", "A carried delivery merges the run's observed pull request; it cannot open another.");
       }
       this.host.operation(stored, "result", async signal => {
         await assertMemberReadOnly(member.cwd, member.baseCommit, this.host.prefixFor(run), signal);
@@ -610,9 +655,17 @@ export class TeamConsumer {
     if (member.role === "implementer" && !task) throw new TeamError(409, "invalid-task", "The implementer has no current task assignment.");
     if (member.role === "implementer" && this.host.searchRuntime?.onMemberResult(stored, member)) return;
     run.status = "integrating";
+    const recovery = run.deliveryRecovery;
+    const carriedFrom = member.role === "integrator" && !run.replay && recovery?.status === "replanning" && recovery.revision === run.revision && !recovery.integratedHeadCommit &&
+      recovery.baseHeadCommit === member.baseCommit && member.baseCommit === run.baseCommit ? recovery.carriedFromHeadCommit : undefined;
     this.host.operation(stored, "result", async signal => {
       const commit = await captureMemberResult(member.cwd, member.baseCommit, member.role === "implementer" ? task!.paths : run.goal?.allowedPaths, this.host.prefixFor(run), signal);
-      const head = commit ? (run.replay ? commit : await integrateMemberResult(run.workspace, member.cwd, commit, this.host.prefixFor(run), signal)) : run.headCommit!;
+      let head = commit ? (run.replay ? commit : await integrateMemberResult(run.workspace, member.cwd, commit, this.host.prefixFor(run), signal)) : run.headCommit!;
+      if (carriedFrom && commit) {
+        const recorded = await recordCarriedMerge({ workspace: run.workspace, reviewedHead: carriedFrom, baseHead: run.baseCommit, integratedHead: head, branch: run.branch, prefix: this.host.prefixFor(run), signal });
+        head = recorded.head;
+        if (!recorded.merged) this.host.event(stored, "The integrated head could not be recorded as a merge of the new base into the reviewed head, so it publishes to a sibling branch and an open pull request cannot move to it by fast-forward.");
+      }
       const measureSearch = Boolean(member.role === "implementer" && task && !run.replay && this.host.searchRuntime?.findOpenMemberSearch(run, member.memberId, "measure"));
       return collectIntegrationData(run, member, commit, head, {
         hasTask: Boolean(task),

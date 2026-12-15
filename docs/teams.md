@@ -1701,10 +1701,13 @@ branch already at that commit is the expected unchanged head. That host publicat
 is not a delivery: with no pull request and a moved base, the delivery member reports
 the `no-publication` disposition, so clean-base recovery still applies. When the carry
 succeeds, the new head is a merge of the new base into the reviewed head, so it
-publishes to the same run branch by fast-forward. The SHA-suffixed sibling branch is
-used only when the push to the run branch is rejected because the branch has
-diverged, and when a pull request is recorded for the run. Set `teams.publishHeads`
-to `false` to disable publication.
+publishes to the same run branch by fast-forward. When the run continues a pull request
+recorded in an earlier revision, or carries a pull request that a merge-mode delivery
+inspection observed, the host publishes straight to the checkpoint branch
+`<run branch>-<first 8 hex characters of the commit>`. Otherwise it pushes to the run
+branch, and it publishes to that SHA-suffixed sibling branch only when Git rejects the
+push because the run branch diverged. Set `teams.publishHeads` to `false` to disable
+publication.
 
 ## Optional provider-side delivery
 
@@ -1760,9 +1763,12 @@ Repeated identical failure evidence exhausts recovery.
 The host preserves each earlier attempt and its report. Remote observations
 remain agent evidence; they do not prove that a merge or pull request succeeded.
 
-When the configured base moved and the coordinator reports that nothing was
-published, it submits a structured `delivery-reconciliation` report naming the
-reviewed head, repository, branch, and observed base head. In merge mode
+When the configured base moved, the coordinator submits a structured
+`delivery-reconciliation` report naming the reviewed head, repository, branch,
+observed base head, and the disposition for the remote state (`no-publication`,
+`owned-branch` or `pull-request`). A run branch that holds only the host's own
+publication of the reviewed head, with no pull request, still counts as
+`no-publication`. In merge mode
 (`--delivery merge`) the host carries `no-publication`, `owned-branch` and
 `pull-request` reports. In pr mode (`--delivery pr`) it carries only `no-publication`.
 The host refreshes its GitHub source mirror and confirms the reported base head
@@ -1790,7 +1796,10 @@ configured checks and independent review before delivery can start again.
 Goal, mission, and handoff runs keep their current handling: they stay blocked for
 parent-directed reconciliation. An owned branch or pull request only moves by
 fast-forward. The publisher pushes without force, and the delivery prompt allows
-a move only by fast-forward.
+a move only by fast-forward. In merge mode the delivery prompt also accepts a
+fast-forward from any head that this run recorded in an earlier revision. Delivery can
+then move a run branch that still holds the previous reviewed head, which happens when
+`teams.publishHeads` is `false` or the publication of the new head failed.
 
 For merge mode with an open pull request:
 

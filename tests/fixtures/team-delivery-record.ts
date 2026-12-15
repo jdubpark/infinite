@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { fixture, git, limitLineup } from "../team-fixture.js";
+import { unseal, writeSealed } from "../../packages/host/src/vault.js";
 import { waitFor } from "../helpers.js";
 import { digest } from "../../packages/host/src/team-kernel.js";
 import { prepareMemberWorkspace } from "../../packages/host/src/team-workspace.js";
@@ -88,13 +89,14 @@ export async function deliveryRecord(mode: "merge" | "pr", onMerged?: (projectId
 type MovedBaseSource = Pick<ProjectSourceService, "refresh" | "mirrorPath" | "isGithub" | "status">;
 
 export async function movedBaseRecord() {
-  let mirror = "", mirrorHead = "";
+  let mirror = "", mirrorHead = "", source: MovedBaseSource | undefined;
   const sourceFactory = (f: Awaited<ReturnType<typeof fixture>>): MovedBaseSource => {
     mirror = join(f.host.root, "source-mirror.git");
     git(f.source, "clone", "--bare", f.source, mirror);
     mirrorHead = git(mirror, "rev-parse", "refs/heads/main");
     const status = () => ({ mode: "github" as const, repository: "example/app", baseBranch: "main", mirrorHead });
-    return { refresh: async () => status(), mirrorPath: () => mirror, isGithub: () => true, status } as MovedBaseSource;
+    source = { refresh: async () => status(), mirrorPath: () => mirror, isGithub: () => true, status } as MovedBaseSource;
+    return source;
   };
   const h = await deliveryRecord("merge", undefined, sourceFactory, { reviewLineage: true });
   try {
@@ -110,13 +112,15 @@ export async function movedBaseRecord() {
       [{ command: process.execPath, args: ["--eval", "process.exit(require('node:fs').existsSync('delivery-fixture.txt') ? 0 : 1)"] }];
     h.member.status = "stopped";
     deliveryInternals(h.teams).save(stored);
-    const service = () => h.teams as unknown as { startPublication(stored: DeliveryStored): boolean; check(stored: DeliveryStored): void; idle(): Promise<void> };
+    const live = { teams: h.teams, stored, run };
+    const service = () => live.teams as unknown as { startPublication(stored: DeliveryStored): boolean; check(stored: DeliveryStored): void; idle(): Promise<void> };
     const settle = async () => {
-      await waitFor(() => Promise.resolve(stored.pending), pending => pending === undefined || Boolean(pending.failure), 60000);
-      assert.equal(stored.pending, undefined, JSON.stringify(stored.pending));
-      await h.teams.idle();
+      await waitFor(() => Promise.resolve(live.stored.pending), pending => pending === undefined || Boolean(pending.failure), 60000);
+      assert.equal(live.stored.pending, undefined, JSON.stringify(live.stored.pending));
+      await live.teams.idle();
     };
     return { ...h, remote, mirrorPath: mirror,
+      get teams() { return live.teams; }, get stored() { return live.stored; }, get run() { return live.run; },
       moveMain(files: Record<string, string>) {
         git(f.source, "checkout", "main");
         for (const [name, content] of Object.entries(files)) writeFileSync(join(f.source, name), content);
@@ -128,30 +132,44 @@ export async function movedBaseRecord() {
       setMirrorHead(commit: string) { mirrorHead = commit; },
       remoteRef(name: string) { return git(remote, "ls-remote", remote, `refs/heads/${name}`).split(/\s+/)[0] ?? ""; },
       settle,
-      async publish() { service().startPublication(stored); await h.teams.idle(); },
-      async check() { service().check(stored); await settle(); },
+      async publish() { service().startPublication(live.stored); await live.teams.idle(); },
+      async check() { service().check(live.stored); await settle(); },
       async approve(profile: TeamModelProfile) {
-        const id = randomUUID(), base = run.headCommit!;
-        const cwd = await prepareMemberWorkspace(run.workspace, id, base);
-        const reviewer: TeamMember = { runId: run.id, memberId: id, revision: run.revision, role: "reviewer", provider: profile.provider, modelProfile: profile,
+        const id = randomUUID(), base = live.run.headCommit!;
+        const cwd = await prepareMemberWorkspace(live.run.workspace, id, base);
+        const reviewer: TeamMember = { runId: live.run.id, memberId: id, revision: live.run.revision, role: "reviewer", provider: profile.provider, modelProfile: profile,
           sessionId: randomUUID(), title: "reviewer: moved base", status: "stopped", cwd, baseCommit: base, prompt: "", cursor: 0, stopRequestId: randomUUID(),
           report: { kind: "review", verdict: "approved", summary: "Reviewed the exact integration head." } };
-        run.members.push(reviewer);
-        deliveryInternals(h.teams).consume(stored, reviewer);
+        live.run.members.push(reviewer);
+        deliveryInternals(live.teams).consume(live.stored, reviewer);
         await settle();
       },
       async deliveryMember() {
-        const id = randomUUID(), base = run.headCommit!;
-        const cwd = await prepareMemberWorkspace(run.workspace, id, base);
-        const delivery: TeamMember = { ...h.member, memberId: id, revision: run.revision, sessionId: randomUUID(), status: "stopped", cwd, baseCommit: base,
+        const { run: current, stored: record } = live;
+        const id = randomUUID(), base = current.headCommit!;
+        const cwd = await prepareMemberWorkspace(current.workspace, id, base);
+        const delivery: TeamMember = { ...h.member, memberId: id, revision: current.revision, sessionId: randomUUID(), status: "stopped", cwd, baseCommit: base,
           stopRequestId: randomUUID(), report: undefined };
-        run.members.push(delivery);
-        stored.deliveryAttempt = { memberId: id, revision: run.revision, headCommit: base };
-        run.status = "delivering";
-        run.deliveryRecovery = { attempts: run.deliveryRecovery?.attempts ?? 0, ...run.deliveryRecovery, status: "planning", revision: run.revision, headCommit: base,
-          policyHash: digest(run.delivery!), sourceMemberId: id };
-        deliveryInternals(h.teams).save(stored);
+        current.members.push(delivery);
+        record.deliveryAttempt = { memberId: id, revision: current.revision, headCommit: base };
+        current.status = "delivering";
+        current.deliveryRecovery = { attempts: current.deliveryRecovery?.attempts ?? 0, ...current.deliveryRecovery, status: "planning", revision: current.revision, headCommit: base,
+          policyHash: digest(current.delivery!), sourceMemberId: id };
+        deliveryInternals(live.teams).save(record);
         return delivery;
+      },
+      async reopen(mutate?: (saved: DeliveryStored) => void) {
+        await live.teams.close();
+        const { id } = h, key = readFileSync(f.host.config.keyFile), file = join(f.host.config.stateDir, "teams", `${id}.sealed`), scope = `team:${id}`;
+        if (mutate) {
+          const saved = unseal<DeliveryStored>(key, scope, readFileSync(file, "utf8"));
+          mutate(saved);
+          writeSealed(file, key, scope, saved);
+        }
+        const teams = await f.openTeamService({ source: source!, start: false });
+        const record = deliveryInternals(teams).records.get(id);
+        assert.ok(record, "The reopened service loaded the run record");
+        live.teams = teams; live.stored = record; live.run = record.run;
       },
     };
   } catch (error) { await h.f.close(); throw error; }

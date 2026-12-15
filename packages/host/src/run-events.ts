@@ -64,3 +64,19 @@ export function appendRunEvent(run: TeamRun, text: string): void {
   run.events.push({ at: new Date().toISOString(), text });
   if (run.events.length > 300) run.events.splice(0, run.events.length - 300);
 }
+
+export type RunEvent = TeamRun["events"][number];
+
+export function eventsAppendedBy(run: Pick<TeamRun, "events">, append: () => void): RunEvent[] {
+  const last = run.events.at(-1);
+  append();
+  const index = last ? run.events.lastIndexOf(last) : -1;
+  return last && index === -1 ? [] : run.events.slice(index + 1);
+}
+
+export function removeRunEvents(run: Pick<TeamRun, "events">, events: readonly RunEvent[]): void {
+  for (const event of events) {
+    const index = run.events.lastIndexOf(event);
+    if (index !== -1) run.events.splice(index, 1);
+  }
+}

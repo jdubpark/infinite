@@ -1,14 +1,41 @@
 import assert from "node:assert/strict";
+import { mkdirSync } from "node:fs";
+import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { holdsWorkerSlot } from "../packages/host/src/team-launcher.js";
-import type { TeamMember, TeamRun } from "../packages/host/src/team-types.js";
+import type { TeamLineup, TeamMember, TeamRun } from "../packages/host/src/team-types.js";
+import { git } from "./fixtures/sprite-collect.js";
 import { launcherFixture } from "./fixtures/sprite-launcher.js";
+import { limitLineup } from "./team-fixture.js";
 
 const seeds = [591, 592, 593, 594, 595, 596];
-const mutations = ["reservation", "capacity", "sprites", "concurrent", "saved"] as const;
+const mutations = ["reservation", "capacity", "sprites", "concurrent", "saved", "rollback"] as const;
 type Mutation = typeof mutations[number];
+type Coverage = { interleaved: number; lockdowns: number };
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+const SWITCH_EVENT = "Switching implementer launched on";
+
+function random(initial: number) {
+  let rng = initial;
+  const pick = (count: number) => {
+    rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
+    return Math.floor(rng / 2 ** 32 * count);
+  };
+  pick(1);
+  return pick;
+}
+
+function verifyEvents(records: TeamRun[], memory: TeamRun["events"], from: number, rolledBack: boolean, fail: (text: string) => void) {
+  const keeps = (event: TeamRun["events"][number], events: TeamRun["events"]) =>
+    (rolledBack && event.text.startsWith(SWITCH_EVENT)) || events.some(item => item.at === event.at && item.text === event.text);
+  for (let index = Math.max(1, from); index < records.length; index++) {
+    for (const event of records[index - 1].events)
+      if (!keeps(event, records[index].events)) fail("rollback: the saved event \"" + event.text + "\" vanished in snapshot " + index);
+  }
+  for (const event of records.at(-1)?.events ?? [])
+    if (!keeps(event, memory)) fail("rollback: the saved event \"" + event.text + "\" vanished from memory");
+}
 
 function verifySaved(records: TeamRun[], members: TeamMember[], from: number, fail: (text: string) => void) {
   for (let index = Math.max(1, from); index < records.length; index++) {
@@ -33,12 +60,7 @@ function verifySaved(records: TeamRun[], members: TeamMember[], from: number, fa
 
 async function simulateSeed(t: TestContext, initial: number, mutation?: Mutation) {
   t.diagnostic("Sprite member concurrency seed " + initial + (mutation ? " with the " + mutation + " mutation" : ""));
-  let rng = initial;
-  const pick = (count: number) => {
-    rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
-    return Math.floor(rng / 2 ** 32 * count);
-  };
-  pick(1);
+  const pick = random(initial);
   const n = 2 + pick(3), p = 1 + pick(n), s = 1 + pick(n);
   const { f, state, members, stored, launcher, options } = await launcherFixture(t, undefined, { members: n, parallelism: p, maxSessions: s });
   const m = f.host.gate.status().liveCount + 1 + pick(n);
@@ -110,6 +132,7 @@ async function simulateSeed(t: TestContext, initial: number, mutation?: Mutation
       }
     }
     verifySaved(state.records, members, Math.max(0, start - 1), fail);
+    verifyEvents(state.records, stored.run.events, Math.max(0, start - 1), false, fail);
     assert.ok(!violation, violation);
     const running = members.filter(member => member.status === "running");
     if (!running.length && !expected) break;
@@ -126,11 +149,121 @@ async function simulateSeed(t: TestContext, initial: number, mutation?: Mutation
   assert.ok(forked.size > 0, "the seed never started a member");
 }
 
-async function simulate(t: TestContext, mutation?: Mutation) {
-  for (const seed of seeds) await simulateSeed(t, seed, mutation);
+function switchLineup(): TeamLineup {
+  const lineup = structuredClone(limitLineup);
+  lineup.implementers = [
+    { id: "switching", label: "Switching implementer", provider: "opencode", model: "deepseek/deepseek-flash", variant: "medium", tier: "light", limitFallback: "host-fallback" },
+    { id: "deferred", label: "Deferred implementer", provider: "opencode", model: "deepseek/deepseek-flash", variant: "low", tier: "light" },
+  ];
+  lineup.fallbacks = [{ id: "host-fallback", label: "Host fallback", provider: "codex", model: "gpt-6-astra", effort: "medium", tier: "light" }];
+  return lineup;
 }
 
-test("concurrent Sprite member launches keep reservation, capacity, Sprite limit and saved state across seeded rounds", { timeout: 240000 }, async t => {
+async function simulateRollbackSeed(t: TestContext, initial: number, coverage: Coverage, mutation?: Mutation) {
+  const pick = random(Math.imul(initial, 0xc2b2ae35) >>> 0);
+  const n = 2 + pick(3), p = 1 + pick(n + 1), position = pick(n + 1), lockdown = pick(2) === 1, starts = pick(3) === 0;
+  const { f, state, members, stored, launcher } = await launcherFixture(t, undefined, { members: n, parallelism: p, maxSessions: n + 2 });
+  const m = f.host.gate.status().liveCount + n + 2;
+  f.config.maxSprites = m;
+  t.diagnostic("Host fallback rollback seed " + initial + ": " + n + " Sprite members, parallelism " + p + ", switching member at " + position +
+    (lockdown ? ", Sprite lockdown fails" : "") + (starts ? ", host session starts" : ", host session limit"));
+  const run = stored.run, root = dirname(members[0].cwd);
+  run.lineup = switchLineup();
+  const add = (id: string, profile: string, index: number) => {
+    run.tasks.push({ id, title: id, instructions: "Change module " + id, agentProfileId: profile, paths: ["src/" + id], dependsOn: [], revision: run.revision, status: "running" });
+    const cwd = join(root, "members", id);
+    mkdirSync(cwd, { recursive: true });
+    git(cwd, "init", "-q");
+    const member = launcher.newMember(run, "implementer", cwd, members[0].baseCommit, id);
+    run.members.splice(index, 0, member);
+    run.tasks.at(-1)!.memberId = member.memberId;
+    return member;
+  };
+  const switching = add("switching", "switching", position);
+  const deferred = add("deferred", "deferred", position + 1 + pick(n - position + 1));
+  const now = Date.now();
+  state.limits = [{ provider: "opencode", detectedAt: new Date(now).toISOString(), expiresAt: new Date(now + 600_000).toISOString(), sessionId: "limited", confidence: "corroborated" }];
+  if (lockdown) f.state.execExit = command => command.env?.INFINITE_SPRITE_RECHECK === "1" ? 1 : 0;
+
+  let slots = p, expected = 0, admitted = false;
+  for (const member of run.members) {
+    if (member === deferred || !slots) continue;
+    slots--;
+    if (member === switching) admitted = true;
+    else expected++;
+  }
+  let violation: string | undefined;
+  const fail = (text: string) => { violation ??= text; };
+  const entries: string[] = [];
+  let openForks!: () => void, openHost!: () => void, hostWaiting = false;
+  const forkGate = new Promise<void>(resolve => { openForks = resolve; }), hostGate = new Promise<void>(resolve => { openHost = resolve; });
+  f.state.beforeFork = async target => {
+    entries.push(target);
+    if (!state.records.at(-1)?.members.some(member => member.sprite?.name === target))
+      fail("reservation: no saved snapshot holds the reservation of " + target + " at its fork");
+    if (entries.length > expected) fail("capacity: fork " + entries.length + " exceeds " + expected + " worker slots");
+    if (f.host.gate.status().liveCount > m) fail("sprites: live Sprites exceed the limit of " + m);
+    await forkGate;
+  };
+  state.beforeHost = async member => {
+    if (member !== switching) return;
+    hostWaiting = true;
+    await hostGate;
+    if (starts) return;
+    const index = run.events.findIndex(event => event.text.startsWith(SWITCH_EVENT));
+    if (mutation === "rollback" && index !== -1) run.events.length = index;
+    throw new Error("The configured session limit is reached.");
+  };
+  const forked = () => run.members.filter(member => member.sprite?.name);
+  let settled = false;
+  const launch = launcher.launchTogether(stored, run.members.filter(member => member.status === "queued"));
+  const done = launch.then(() => undefined, () => undefined).finally(() => { settled = true; });
+  try {
+    const until = Date.now() + 10_000;
+    const refused = () => run.members.filter(member => member !== switching && member !== deferred && member.pendingCapacity === true).length;
+    const admissions = () => entries.length === expected && refused() === n - expected && (admitted ? hostWaiting : switching.pendingCapacity === true) && deferred.pendingLimit === true;
+    while (!admissions() && !settled && Date.now() < until) await sleep(10);
+    if (!admissions()) fail("concurrent: " + entries.length + " of " + expected + " forks entered and the switching member " + (hostWaiting ? "waited" : "did not wait") + " before the wait ended");
+    openForks();
+    const finished = () => forked().every(member => lockdown
+      ? run.events.some(event => event.text.includes(member.memberId) && event.text.includes("lockdown failed"))
+      : member.status === "running");
+    while (!finished() && Date.now() < until) await sleep(10);
+    const switched = run.events.findIndex(event => event.text.startsWith(SWITCH_EVENT));
+    const sibling = run.events.findIndex(event => event.text.startsWith(deferred.title + " launch deferred"));
+    if (admitted && !starts && switched !== -1 && sibling > switched) coverage.interleaved++;
+    if (admitted && !starts && lockdown && expected) coverage.lockdowns++;
+  } finally {
+    openForks();
+    openHost();
+    await done;
+  }
+  const failure = await launch.then(() => undefined, (error: unknown) => error);
+  if (lockdown && expected) assert.match(String(failure), /lockdown failed/);
+  else assert.equal(failure, undefined);
+  if (entries.length !== expected) fail("capacity: " + entries.length + " forks entered, expected " + expected);
+  const rolledBack = admitted && !starts;
+  verifySaved(state.records, run.members, 0, fail);
+  verifyEvents(state.records, run.events, 0, rolledBack, fail);
+  if (!run.events.some(event => event.text.startsWith(deferred.title + " launch deferred"))) fail("rollback: the deferred sibling lost its saved deferral event");
+  if (rolledBack && (switching.status !== "queued" || switching.provider !== "opencode" || run.events.some(event => event.text.startsWith(SWITCH_EVENT))))
+    fail("rollback: the switching member kept its fallback after the session limit");
+  if (admitted && starts && (switching.status !== "running" || switching.provider !== "codex")) fail("rollback: the switching member did not start on its fallback");
+  assert.ok(!violation, violation);
+}
+
+async function simulate(t: TestContext, mutation?: Mutation) {
+  const coverage: Coverage = { interleaved: 0, lockdowns: 0 };
+  for (const seed of seeds) {
+    await simulateSeed(t, seed, mutation);
+    await simulateRollbackSeed(t, seed, coverage, mutation);
+  }
+  t.diagnostic("Host fallback rollbacks with a saved sibling event: " + coverage.interleaved + ", with failed Sprite lockdowns: " + coverage.lockdowns);
+  assert.ok(coverage.interleaved > 0, "no seed saved a sibling event inside a host fallback's launch");
+  assert.ok(coverage.lockdowns > 0, "no seed failed a Sprite lockdown inside a host fallback's launch");
+}
+
+test("concurrent Sprite member launches keep reservation, capacity, Sprite limit, saved state and sibling events across seeded rounds", { timeout: 240000 }, async t => {
   await simulate(t);
 });
 

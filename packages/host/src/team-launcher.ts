@@ -18,7 +18,7 @@ import { activeStageForRole, clearStopRefusedReason, STOP_REFUSED_REASON, type L
 import { SESSION_SLOT_REASON } from "./team-wait-reasons.js";
 import { autoPinned, decisionAnswerLabel, memberLimit, hostProfilesFor, recordedTeamReportEnvelopeSchema, resolveLimitFallback, selectLineupRoleProfile, switchFallback, type TeamCommand, type TeamMember, type TeamModelProfile, type TeamPermissionRecoveryView, type TeamRun, type TeamScout, type TeamTask } from "./team-types.js";
 import { memberConfiguration, type MemberConfiguration } from "./config-identity.js";
-import { appendBuiltPrompt, appendStoredMemberPrompt, attachMemberScratchPrompt, builtPromptForMember, commitMemberPromptStore, deliveryPromptStale, getMemberPromptSections, pullRequestBranch, refreshBuiltPrompt, refreshMemberPromptForLaunch, setMemberPromptSections, setStoredMemberPrompt, takeMemberPromptStore, TEAM_PROMPT_LIMIT_BYTES, teamContext, teamDeliveryBranch, teamPromptSpec, type BuiltPrompt, type TeamPromptSection } from "./team-prompts.js";
+import { appendBuiltPrompt, appendStoredMemberPrompt, attachMemberScratchPrompt, builtPromptForMember, commitMemberPromptStore, deliveryPromptStale, getMemberPromptSections, pullRequestBranch, refreshBuiltPrompt, refreshMemberPromptForLaunch, setMemberPromptSections, setStoredMemberPrompt, takeMemberPromptStore, TEAM_PROMPT_LIMIT_BYTES, teamContext, teamDeliveryBranch, teamPromptSpec, type BuiltPrompt, type MemberPromptSectionStore, type TeamPromptSection } from "./team-prompts.js";
 import { memberCodeModeExpected } from "./launch.js";
 import { workLaunch } from "./fuse/rules.js";
 import type { FuseAdmission, FuseCheck, FuseGate } from "./fuse/types.js";
@@ -28,7 +28,7 @@ import { entryToolsFor } from "./entry-roles.js";
 import type { RoutingRecorder } from "./routing-recorder.js";
 import { assertTaskProfiles, fallbackProfile, routingComponent } from "./routing-rules.js";
 import type { EntryIngestQueue } from "./team-entry-ingest.js";
-import { appendRunEvent as runEvent, profileIdentity, type MemberStopDetail, type MemberStopReason, type ReplacementCause } from "./run-events.js";
+import { appendRunEvent as runEvent, eventsAppendedBy, profileIdentity, removeRunEvents, type MemberStopDetail, type MemberStopReason, type ReplacementCause, type RunEvent } from "./run-events.js";
 import { switchesMember, type LimitObservation, type ProviderLimits } from "./provider-limits.js";
 import type { LinearService } from "./linear.js";
 import { projectGithubRepository, sessionGithubScope } from "./github-grants.js";
@@ -36,7 +36,7 @@ import type { RepositoryGraphResult } from "./repository-graphs.js";
 import { TeamError, assertMemberReadOnly, assertMemberScope, prepareMemberScratch, prepareMemberWorkspace, teamOperationCommand, writeTeamContext, type CommandResult } from "./team-workspace.js";
 import { LaunchHeldError } from "./host-load.js";
 import { assignment, digest, permissionCoordinatorDecision, timestamp, type TeamKernel } from "./team-kernel.js";
-import { applyLaunchHoldReason, commitProviderLimitSwitch, evaluateLaunchAdmission, evaluateLaunchAdmissionAsync, isDeferredWorkerMember, limitFallbackEligibility, resolveLaunchHoldReason, retargetForFallback, roleRoutingOptions } from "./team-diagnostics.js";
+import { applyLaunchHoldReason, commitProviderLimitSwitch, evaluateLaunchAdmission, evaluateLaunchAdmissionAsync, isDeferredWorkerMember, limitFallbackEligibility, resolveLaunchHoldReason, resolveProviderLimitLaunch, retargetForFallback, roleRoutingOptions } from "./team-diagnostics.js";
 import type { TeamReviewFeedback } from "./team-review-feedback.js";
 import type { TeamIntent } from "./team-intent.js";
 import { objectivePromptOf } from "./team-register.js";
@@ -110,6 +110,7 @@ export type LauncherHost = Pick<TeamKernel, "records" | "manager" | "config" | "
 };
 
 type LaunchMember = TeamMember & { spriteHold?: string };
+type Route = { start?: Parameters<RoutingRecorder["recordStart"]>[0]; profile?: TeamModelProfile };
 type Image = Extract<GoldenResult, { status: "ready" }>;
 
 function spriteOwner(member: TeamMember): LaunchOwner {
@@ -172,20 +173,13 @@ export class TeamLauncher {
       ? (taskId ? this.host.readPool.findScoutTask(this.host.records.get(run.id) ?? run, taskId) : undefined) ?? run.discovery?.tasks.find(task => task.id === taskId)
       : run.tasks.find(task => task.id === taskId));
     this.host.assertBudget(run, !(role === "scout" && task && "readOutput" in task));
-    const taskTrack = role === "implementer" && task && "track" in task ? task.track : undefined;
-    let selected = pinnedProfile ?? this.memberProfile(run, role, task);
-    const now = this.host.currentDate(), targetProvider = selected?.provider ?? run.provider;
-    const limit = this.host.limits.active(now).find(item => item.provider === targetProvider);
-    const fallback = !run.replay && selected && limit && run.lineup ? resolveLimitFallback(run.lineup, selected.id, this.host.limits.limited(now), limitFallbackEligibility(run, role, planMemberId, taskTrack, this.host.records.get(run.id)?.deliveryReviewLineage)) : undefined;
     let carried: BuiltPrompt | undefined = typeof promptInput === "string" ? { prompt: promptInput } : promptInput;
-    const retargetedRaw = fallback && carried !== undefined ? retargetForFallback(run, role, carried, selected?.id, fallback, undefined, taskTrack) : undefined;
-    const retargeted = retargetedRaw !== undefined && Buffer.byteLength(retargetedRaw.prompt, "utf8") <= TEAM_PROMPT_LIMIT_BYTES ? retargetedRaw : undefined;
-    const switched = Boolean(selected && limit && fallback && (carried === undefined || retargeted !== undefined));
+    const { taskTrack, selected, limit, fallback, retargeted, switched, profile } = this.profileChoice(run, role, task, pinnedProfile, planMemberId, carried);
     if (switched) {
       runEvent(run, `${selected!.label} launched on ${fallback!.label}: ${PROVIDER_NAMES[limit!.provider]} is limited until ${clock(limit!.expiresAt)}`);
-      carried = retargeted; selected = fallback;
+      carried = retargeted;
     }
-    const modelProfile = selected ? structuredClone(selected) : undefined;
+    const modelProfile = profile ? structuredClone(profile) : undefined;
     const provider = modelProfile?.provider ?? run.provider;
     const configuredProject = this.host.config.projects.find(project => project.id === run.projectId)?.team;
     const permissionRecoveryHistory = this.host.permissionRecoveryHistory(run), advisoryMemory = role === "project-manager" ? plannerMemoryForRun(this.host.options?.memory, run) : undefined;
@@ -195,6 +189,16 @@ export class TeamLauncher {
     if (Buffer.byteLength(built.prompt) > 80 * 1024) throw new TeamError(409, "team-prompt-too-large", "The accumulated team requirements exceed the prompt limit. Start a new team with consolidated requirements.");
     setMemberPromptSections(this.host.records.get(run.id), memberId, built.promptSections, built.prompt);
     return { runId: run.id, memberId, revision: run.revision, role, ...(role === "project-manager" && !run.establishChecks && !run.verification ? { verificationRefused: true as const } : {}), ...(entryToolsFor(run, role) ? { entryTools: true as const } : {}), ...(hostProfilesFor(run, role, modelProfile?.id, taskTrack) ? { hostProfiles: true as const } : {}), provider, ...(modelProfile ? { modelProfile } : {}), ...(taskId ? { taskId } : {}), ...(limit && !switched ? { pendingLimit: true } : {}), sessionId: randomUUID(), title: `${role}: ${taskId ?? run.title}`.slice(0, 100), status: "queued", cwd, baseCommit, prompt: built.prompt, ...(carried?.prompt ? { contextFeedback: carried.prompt } : {}), cursor: 0, stopRequestId: randomUUID() };
+  }
+  private profileChoice(run: TeamRun, role: TeamMember["role"], task: TeamTask | TeamScout | undefined, pinnedProfile?: TeamModelProfile, planMemberId?: string, carried?: BuiltPrompt) {
+    const taskTrack = role === "implementer" && task && "track" in task ? task.track : undefined;
+    const selected = pinnedProfile ?? this.memberProfile(run, role, task);
+    const now = this.host.currentDate(), limit = this.host.limits.active(now).find(item => item.provider === (selected?.provider ?? run.provider));
+    const fallback = !run.replay && selected && limit && run.lineup ? resolveLimitFallback(run.lineup, selected.id, this.host.limits.limited(now), limitFallbackEligibility(run, role, planMemberId, taskTrack, this.host.records.get(run.id)?.deliveryReviewLineage)) : undefined;
+    const retargetedRaw = fallback && carried !== undefined ? retargetForFallback(run, role, carried, selected?.id, fallback, undefined, taskTrack) : undefined;
+    const retargeted = retargetedRaw !== undefined && Buffer.byteLength(retargetedRaw.prompt, "utf8") <= TEAM_PROMPT_LIMIT_BYTES ? retargetedRaw : undefined;
+    const switched = Boolean(selected && limit && fallback && (carried === undefined || retargeted !== undefined));
+    return { taskTrack, selected, limit, fallback, retargeted, switched, profile: switched ? fallback : selected };
   }
   readMemberJournal(stored: Stored, member: TeamMember, exited = false, singlePage = false) {
     const run = stored.run;
@@ -409,12 +413,7 @@ export class TeamLauncher {
   prepareMember(stored: Stored, role: TeamMember["role"], task?: TeamTask | TeamScout, feedback?: string, onPrepared?: (member: TeamMember) => void, prebuilt?: { prompt: string; promptSections?: TeamPromptSection[]; profile: TeamModelProfile }, onFailed?: () => void, pinnedProfile?: TeamModelProfile) {
     assertTeamExecutionIdentity(this.host.config, stored.run, prebuilt?.profile.provider ?? pinnedProfile?.provider);
     if (this.host.publicationGate(stored, role)) return;
-    const run = stored.run, routed = task && run.routing && this.host.router && (role === "implementer" || role === "scout") ? this.routerInput(run) : undefined;
-    const start = routed && role === "implementer" ? { ...routed, run, task: task as TeamTask } : undefined, scout = routed && role === "scout" ? { run, scout: task as TeamScout, limited: routed.limited, featureMap: routed.featureMap } : undefined;
-    const member = this.newMember(run, role, "", run.headCommit!, task?.id, prebuilt, prebuilt?.profile ?? pinnedProfile ?? (start && autoPinned(run) ? this.host.router!.applyStart(start) : scout ? this.host.router!.routeScout(scout) : undefined), stored.intentCheck?.planMemberId, task); const promptDraft = takeMemberPromptStore(stored, member);
-    assertTeamExecutionIdentity(this.host.config, run, member.provider);
-    if (role === "project-manager" && run.goal?.record) member.goalCriteriaPlan = { objectiveVersion: run.goal.record.version };
-    if (start) this.host.router!.recordStart(start);
+    const run = stored.run, { member, promptDraft } = this.draftMember(stored, role, task, this.routing(stored, role, task, prebuilt?.profile ?? pinnedProfile), prebuilt);
     const continuationHead = role === "project-manager" && stored.continuationHead?.revision === run.revision
       ? structuredClone(stored.continuationHead) : undefined;
     if (feedback) {
@@ -447,14 +446,29 @@ export class TeamLauncher {
       if (cwd === undefined) { this.host.event(stored, `${member.title}'s working copy could not be prepared (${failure}). The run goes on without it.`); onFailed?.(); return; }
       if (continuationHead && stored.continuationHead?.revision === continuationHead.revision && stored.continuationHead.headCommit === continuationHead.headCommit)
         delete stored.continuationHead;
-      member.cwd = cwd; run.members.push(member); commitMemberPromptStore(stored, promptDraft, member);
-      if (task) { task.status = "running"; task.memberId = member.memberId; }
-      onPrepared?.(member);
-      if (role === "implementer" && task) this.host.searchRuntime.admitTaskSearch(stored, member, task as TeamTask);
-      this.host.event(stored, `${member.title} queued in an isolated working copy.`);
+      this.commitMember(stored, member, promptDraft, cwd, task, onPrepared);
     }, readSource);
   }
-  private async finishMemberWorkspace(stored: Stored, member: TeamMember, role: TeamMember["role"], cwd: string, signal: AbortSignal, promptDraft: ReturnType<typeof takeMemberPromptStore>, beforeSetup?: () => void): Promise<void> {
+  private routing(stored: Stored, role: TeamMember["role"], task?: TeamTask | TeamScout, pinnedProfile?: TeamModelProfile): Route {
+    const run = stored.run, routed = task && run.routing && this.host.router && (role === "implementer" || role === "scout") ? this.routerInput(run) : undefined;
+    const start = routed && role === "implementer" ? { ...routed, run, task: task as TeamTask } : undefined, scout = routed && role === "scout" ? { run, scout: task as TeamScout, limited: routed.limited, featureMap: routed.featureMap } : undefined;
+    return { start, profile: pinnedProfile ?? (start && autoPinned(run) ? this.host.router!.applyStart(start) : scout ? this.host.router!.routeScout(scout) : undefined) };
+  }
+  private draftMember(stored: Stored, role: TeamMember["role"], task: TeamTask | TeamScout | undefined, route: Route, prebuilt?: BuiltPrompt) {
+    const run = stored.run, member = this.newMember(run, role, "", run.headCommit!, task?.id, prebuilt, route.profile, stored.intentCheck?.planMemberId, task), promptDraft = takeMemberPromptStore(stored, member);
+    assertTeamExecutionIdentity(this.host.config, run, member.provider);
+    if (role === "project-manager" && run.goal?.record) member.goalCriteriaPlan = { objectiveVersion: run.goal.record.version };
+    if (route.start) this.host.router!.recordStart(route.start);
+    return { member, promptDraft };
+  }
+  private commitMember(stored: Stored, member: TeamMember, promptDraft: MemberPromptSectionStore, cwd: string, task?: TeamTask | TeamScout, onPrepared?: (member: TeamMember) => void) {
+    member.cwd = cwd; stored.run.members.push(member); commitMemberPromptStore(stored, promptDraft, member);
+    if (task) { task.status = "running"; task.memberId = member.memberId; }
+    onPrepared?.(member);
+    if (member.role === "implementer" && task) this.host.searchRuntime.admitTaskSearch(stored, member, task as TeamTask);
+    this.host.event(stored, `${member.title} queued in an isolated working copy.`);
+  }
+  private async finishMemberWorkspace(stored: Stored, member: TeamMember, role: TeamMember["role"], cwd: string, signal: AbortSignal, promptDraft: MemberPromptSectionStore, beforeSetup?: () => void): Promise<void> {
     const run = stored.run;
     const setup = role === "permission-coordinator" || role === "intent-checker" || role === "evaluator" || role === "judge" ? undefined : run.establishChecks
       ? role === "reviewer" ? run.verification?.setup : undefined
@@ -479,52 +493,40 @@ export class TeamLauncher {
         : `Repository graph checkpoint: unavailable for exact checkout head ${member.baseCommit}${graph.reason ? ` (${graph.reason})` : graph.head ? `; last successful artifact is for a different head and must be treated as stale` : ""}. Search the checkout source directly. Graph refresh status is advisory and does not affect permissions or approval.`);
     }
   }
-  private spriteTask(stored: Stored, task: TeamTask): boolean {
+  private preparesOnSprite(stored: Stored, task: TeamTask, pinnedProfile?: TeamModelProfile): boolean {
     const { run } = stored, sprites = this.host.options?.sprites;
     if (!sprites || run.replay) return false;
-    let provider = run.provider;
-    try { provider = this.memberProfile(run, "implementer", task)?.provider ?? run.provider; } catch { return false; }
-    return spritePlacement(sprites.config, sprites.agy?.ready() === true, run, { role: "implementer", provider });
+    try { return spritePlacement(sprites.config, sprites.agy?.ready() === true, run, { role: "implementer", provider: this.profileChoice(run, "implementer", task, pinnedProfile, stored.intentCheck?.planMemberId).profile?.provider ?? run.provider }); }
+    catch { return false; }
   }
   prepareImplementers(stored: Stored, ready: TeamTask[], slots: number): void {
-    const run = stored.run;
-    const batch = ready.filter(task => this.spriteTask(stored, task)).slice(0, Math.max(0, Math.min(slots, memberLimit(run) - run.members.length)));
-    if (batch.length < 2) { this.prepareMember(stored, "implementer", ready[0]); return; }
+    const run = stored.run, room = Math.min(slots, memberLimit(run) - run.members.length), batch: { task: TeamTask; route: Route }[] = [];
     assertTeamExecutionIdentity(this.host.config, run);
+    if (this.host.options?.sprites && !run.replay && room > 1 && ready.length > 1) for (const task of ready) {
+      const route = this.routing(stored, "implementer", task);
+      if (this.preparesOnSprite(stored, task, route.profile) && batch.push({ task, route }) === room) break;
+    }
+    if (batch.length < 2) { this.prepareMember(stored, "implementer", ready[0]); return; }
     if (this.host.publicationGate(stored, "implementer")) return;
-    const drafts = batch.map(task => {
-      const start = run.routing && this.host.router ? { ...this.routerInput(run), run, task } : undefined;
-      const member = this.newMember(run, "implementer", "", run.headCommit!, task.id, undefined, start && autoPinned(run) ? this.host.router!.applyStart(start) : undefined, stored.intentCheck?.planMemberId, task);
-      const promptDraft = takeMemberPromptStore(stored, member);
-      assertTeamExecutionIdentity(this.host.config, run, member.provider);
-      if (start) this.host.router!.recordStart(start);
-      return { task, member, promptDraft };
-    });
+    const drafts = batch.map(({ task, route }) => ({ task, ...this.draftMember(stored, "implementer", task, route) }));
     run.status = activeStageForRole("implementer");
     this.host.operation(stored, "member", async signal => {
       this.host.assertRunPath(stored, run.workspace);
-      const children = new AbortController(), relay = () => children.abort(), failures: unknown[] = [];
+      const children = new AbortController(), relay = () => children.abort(), failures: unknown[] = [], cwds: string[] = [];
       if (signal.aborted) relay(); else signal.addEventListener("abort", relay, { once: true });
       try {
-        const results = await Promise.allSettled(drafts.map(async ({ member, promptDraft }) => {
+        await Promise.all(drafts.map(async ({ member, promptDraft }, index) => {
           try {
             const cwd = await prepareMemberWorkspace(run.workspace, member.memberId, member.baseCommit, this.host.config.teams?.commandPrefix, children.signal, { readOnly: false });
             this.host.assertRunPath(stored, cwd);
             await this.finishMemberWorkspace(stored, member, "implementer", cwd, children.signal, promptDraft);
-            return cwd;
-          } catch (error) { failures.push(error); children.abort(); throw error; }
+            cwds[index] = cwd;
+          } catch (error) { failures.push(error); children.abort(); }
         }));
         if (failures.length) throw failures[0];
-        return results.map(result => (result as PromiseFulfilledResult<string>).value);
+        return cwds;
       } finally { signal.removeEventListener("abort", relay); }
-    }, cwds => {
-      drafts.forEach(({ task, member, promptDraft }, index) => {
-        member.cwd = cwds[index]; run.members.push(member); commitMemberPromptStore(stored, promptDraft, member);
-        task.status = "running"; task.memberId = member.memberId;
-        this.host.searchRuntime.admitTaskSearch(stored, member, task);
-        this.host.event(stored, `${member.title} queued in an isolated working copy.`);
-      });
-    });
+    }, cwds => drafts.forEach(({ task, member, promptDraft }, index) => this.commitMember(stored, member, promptDraft, cwds[index], task)));
   }
   routerInput(run: TeamRun, now = this.host.currentDate()) {
     return { publishHeads: this.host.publishHeadsEnabled(), entryTools: entryToolsFor(run, "implementer"), objectiveDigest: objectivePromptOf(run), codeMode: memberCodeModeExpected(this.host.config),
@@ -541,7 +543,12 @@ export class TeamLauncher {
     if (!sprites || run.replay || member.runId !== run.id || member.role === "permission-coordinator") return false;
     if (member.sprite) return true;
     if (member.scratchDirectory || member.startedAt || this.host.hasLaunch(member)) return false;
-    return Boolean(spritePlacement(sprites.config, sprites.agy?.ready() === true, run, member, Boolean(predecessor(run, member)?.sprite)));
+    const { activeLimits, limited, planMemberId, promptSections, lineage } = this.limitState(stored, member);
+    const decision = resolveProviderLimitLaunch(run, member, activeLimits, limited, planMemberId, promptSections, lineage);
+    return spritePlacement(sprites.config, sprites.agy?.ready() === true, run, { role: member.role, provider: decision.kind === "switch" ? decision.fallback.provider : member.provider }, Boolean(predecessor(run, member)?.sprite));
+  }
+  private limitState(stored: Stored, member: TeamMember, now = this.host.currentDate()) {
+    return { activeLimits: this.host.limits.active(now), limited: this.host.limits.limited(now), planMemberId: stored.intentCheck?.planMemberId, lineage: stored.deliveryReviewLineage, promptSections: getMemberPromptSections(stored, member) };
   }
   async launchTogether(stored: Stored, members: TeamMember[]): Promise<void> {
     const launches: Promise<void>[] = [];
@@ -585,7 +592,7 @@ export class TeamLauncher {
     }
   }
 
-  private planSprite(stored: Stored, member: TeamMember, context: object, firstLaunch: boolean) {
+  private planSprite(stored: Stored, member: TeamMember, context: object, firstLaunch: boolean, note: (text: string) => void) {
     const { run } = stored, { manager, config } = this.host;
     const sprites = this.host.options?.sprites;
     if (!firstLaunch && (!member.sprite || member.sprite.name)) return;
@@ -593,7 +600,7 @@ export class TeamLauncher {
     if ((firstLaunch || inherited) && !spritePlacement(sprites?.config, sprites?.agy?.ready() === true, run, member, inherited)) {
       if (inherited) {
         delete member.sprite;
-        this.host.event(stored, `The replacement ${member.role} runs on the host because Sprites are unavailable for ${member.provider ?? run.provider}.`);
+        note(`The replacement ${member.role} runs on the host because Sprites are unavailable for ${member.provider ?? run.provider}.`);
       }
       return;
     }
@@ -602,7 +609,7 @@ export class TeamLauncher {
     const plan = spritePlan(config, run, member, assignment(member), manager.projectContexts.snapshot(run.projectId), context, manager.headlessChannel);
     if (!plan) {
       delete member.sprite;
-      this.host.event(stored, `The ${member.role} runs on the host because its instructions or team context refer to a private host path.`);
+      note(`The ${member.role} runs on the host because its instructions or team context refer to a private host path.`);
       return;
     }
     member.sprite ??= { cwd: SPRITE_WORK, scratch: SPRITE_SCRATCH };
@@ -671,11 +678,11 @@ export class TeamLauncher {
     let pendingSwitch: Extract<ReturnType<typeof evaluateLaunchAdmission>, { proceed: true }>["pendingSwitch"];
     if (!attaching && !this.host.hasLaunch(member)) {
       if (this.host.searchRuntime.refuseChallengerLaunch(stored, member)) return;
-      const now = this.host.currentDate(), activeLimits = this.host.limits.active(now), hostLoadReason = this.host.manager.hostLoad.held();
+      const now = this.host.currentDate(), { activeLimits, limited, ...limitOptions } = this.limitState(stored, member, now), hostLoadReason = this.host.manager.hostLoad.held();
       if (run.replay && this.host.replays.launchBlocked(stored, member, activeLimits, this.host.options?.replayLaunchGate)) return;
       const workerCapacityFull = member.role === "implementer" && run.members.filter(other => other !== member && (this.startingWorkers.has(other.memberId) || (holdsWorkerSlot(other, run.revision) && (isDeferredWorkerMember(member) || other.status !== "queued")))).length >= run.parallelism;
       const checkSessionSlotFull = async () => admissionSessions(await this.host.manager.list({ admission: true }), this.host.options?.sprites, false).length >= (member.role === "permission-coordinator" && this.host.config.maxSessions > 0 ? this.host.config.maxSessions + 1 : this.host.config.maxSessions);
-      const gate = await evaluateLaunchAdmissionAsync(run, member, activeLimits, this.host.limits.limited(now), SESSION_SLOT_REASON, text => this.host.event(stored, text), { planMemberId: stored.intentCheck?.planMemberId, lineage: stored.deliveryReviewLineage, workerCapacityFull, hostLoadReason, checkSessionSlotFull, promptSections: getMemberPromptSections(stored, member) });
+      const gate = await evaluateLaunchAdmissionAsync(run, member, activeLimits, limited, SESSION_SLOT_REASON, text => this.host.event(stored, text), { ...limitOptions, workerCapacityFull, hostLoadReason, checkSessionSlotFull });
       if (gate.changed) this.host.save(stored);
       if (!gate.proceed) return;
       if (gate.pendingSwitch && member.sprite) {
@@ -704,7 +711,12 @@ export class TeamLauncher {
     }
     const firstLaunch = !member.sprite && !member.scratchDirectory && !member.startedAt && !this.host.hasLaunch(member);
     const rollback = pendingSwitch ? commitProviderLimitSwitch(run, member, pendingSwitch, text => this.host.event(stored, text), stored) : () => false;
-    const undoSwitch = () => !member.sprite && rollback();
+    const notes: RunEvent[] = [], note = (text: string) => { notes.push(...eventsAppendedBy(run, () => this.host.event(stored, text))); };
+    const undoSwitch = () => {
+      if (member.sprite || !rollback()) return false;
+      removeRunEvents(run, notes);
+      return true;
+    };
     let prepared: { launch: SpritePlan; image: Image } | undefined;
     assertTeamExecutionIdentity(this.host.config, run, member.provider);
     if (!operation && !this.host.hasLaunch(member) && !pendingSwitch) {
@@ -727,7 +739,7 @@ export class TeamLauncher {
       const context = { ...(intentContext ?? teamContext(stored.run, member.contextFeedback, configuredProject, member.role, this.host.permissionRecoveryHistory(stored.run), member.role === "project-manager" ? plannerMemoryForRun(this.host.options?.memory, stored.run) : undefined)), ...readContext, ...(digest ? { entries: digest } : {}), ...(member.role === "judge" ? {} : { assignment: assignment(member, true) }), memberBaseCommit: member.baseCommit, scratchDirectory: member.scratchDirectory };
       const previous = member.sprite;
       let launch: SpritePlan | undefined;
-      try { launch = this.planSprite(stored, member, context, firstLaunch); }
+      try { launch = this.planSprite(stored, member, context, firstLaunch, note); }
       catch (error) {
         if (original) { delete member.scratchDirectory; setStoredMemberPrompt(stored, member, original); }
         if (undoSwitch()) this.host.save(stored);

@@ -6,6 +6,8 @@ import { Manager } from "../../packages/host/src/manager.js";
 import { SpriteLaunches, type LaunchOptions } from "../../packages/host/src/sprites/launch-operation.js";
 import { SpriteLaunchStore } from "../../packages/host/src/sprites/launch-store.js";
 import { MemberPlans } from "../../packages/host/src/sprites/member-source.js";
+import type { ProviderLimit } from "../../packages/host/src/provider-limits.js";
+import { appendRunEvent } from "../../packages/host/src/run-events.js";
 import { TeamLauncher, type LauncherHost } from "../../packages/host/src/team-launcher.js";
 import type { TeamAssignment, TeamMember, TeamRun } from "../../packages/host/src/team-types.js";
 import type { Stored } from "../../packages/host/src/teams.js";
@@ -60,7 +62,7 @@ export async function launcherFixture(t: TestContext, projectBase?: string, laun
   slots.projectContexts.setContext(projectId, context.text, 0);
   const state = { ready: true, failCreate: false, events: [] as string[], saves: [] as TeamMember[],
     records: [] as TeamRun[], operations: 0, operation: undefined as Promise<void> | undefined,
-    sessions: [] as TeamLaunchScope[], hosts: [] as Provider[] };
+    sessions: [] as TeamLaunchScope[], hosts: [] as Provider[], limits: [] as ProviderLimit[], beforeHost: async (_member: TeamMember) => {} };
   const sprites = {
     ...f.host, config: f.config, plans: new MemberPlans(f.dir, f.key), operations: new SpriteLaunches(f.host, new SpriteLaunchStore(f.dir, f.key), options),
     bindMembers(sources: LaunchOptions) { Object.assign(options, sources); },
@@ -87,7 +89,7 @@ export async function launcherFixture(t: TestContext, projectBase?: string, laun
     state.saves.push(structuredClone(member));
     state.records.push(structuredClone(saved.run));
   };
-  const operation = (target: Stored, _kind: string, perform: (signal: AbortSignal) => Promise<unknown>, complete: (result: never) => void) => {
+  const operation = <T>(target: Stored, _kind: string, perform: (signal: AbortSignal) => Promise<T>, complete: (result: T) => void) => {
     if (target.pending) throw new Error("Another workspace operation is running");
     target.pending = { kind: "member" } as unknown as Stored["pending"];
     state.operations++;
@@ -95,7 +97,7 @@ export async function launcherFixture(t: TestContext, projectBase?: string, laun
       try {
         const result = await perform(new AbortController().signal);
         delete target.pending;
-        complete(result as never);
+        complete(result);
         save(target);
       } finally { delete target.pending; }
     })();
@@ -104,10 +106,11 @@ export async function launcherFixture(t: TestContext, projectBase?: string, laun
   const launcher = new TeamLauncher({
     options: services, records: new Map([[team.runId, stored]]), config: hostConfig,
     assertRunPath: noop, assertBudget: noop, publicationGate: noop, prefixFor: noop, hasLaunch: () => false,
-    limits: { active: () => [], limited: () => new Set() }, currentDate: () => new Date(),
+    limits: { active: () => state.limits, limited: () => new Set(state.limits.map(limit => limit.provider)) }, currentDate: () => new Date(),
     searchRuntime: { refuseChallengerLaunch: () => false, admitTaskSearch: noop }, permissionRecoveryHistory: () => [],
     startInProject: (_id: string, start: () => Promise<unknown>) => start(), replays: { trusted: noop, header: noop },
-    publishHeadsEnabled: () => false, enrich: noop, emitWith: noop, event: (_stored: Stored, text: string) => state.events.push(text),
+    publishHeadsEnabled: () => false, enrich: noop, emitWith: noop,
+    event: (target: Stored, text: string) => { state.events.push(text); appendRunEvent(target.run, text); },
     fuse, fuseWait,
     ...(launcherOptions.prepare ? { operation, noteLeftover: noop } : {}),
     save,
@@ -121,7 +124,10 @@ export async function launcherFixture(t: TestContext, projectBase?: string, laun
         const header: TeamLaunchScope = args[6] ?? {};
         assert.equal(header.sprite?.name, target.sprite?.name);
         if (header.sprite) assert.equal(sprites.operations.store.get({ kind: "team-member", runId: team.runId, memberId: target.memberId })?.phase, "started");
-        else state.hosts.push(args[0].provider);
+        else {
+          await state.beforeHost(target);
+          state.hosts.push(args[0].provider);
+        }
         if (state.failCreate) throw new Error("API restart");
         state.sessions.push(header);
         return { status: "running" };

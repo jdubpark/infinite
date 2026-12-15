@@ -16,9 +16,10 @@ import { memberSpec, spritePlacement, spritePlan } from "../packages/host/src/sp
 import { SPRITE_MEMBER_ROLES, SPRITE_SCRATCH } from "../packages/host/src/sprites/member-types.js";
 import { entryCommand, reportCommand } from "../packages/host/src/team-prompt-sections.js";
 import { teamPrompt } from "../packages/host/src/team-prompts.js";
-import type { TeamRun } from "../packages/host/src/team-types.js";
+import type { TeamLineup, TeamMember, TeamRun, TeamTask } from "../packages/host/src/team-types.js";
 import type { Stored, TeamServiceOptions } from "../packages/host/src/teams.js";
-import type { Session } from "../packages/host/src/types.js";
+import type { Provider, Session } from "../packages/host/src/types.js";
+import type { ProviderLimit } from "../packages/host/src/provider-limits.js";
 import { account, fixture, token } from "./sprite-launch-fake.js";
 import { git, setup } from "./fixtures/sprite-collect.js";
 import { waitFor } from "./helpers.js";
@@ -473,6 +474,8 @@ test("Sprite setup overrides only its project, stays out of host setup and membe
 
 const forkCalls = (calls: { url: string }[]) => calls.filter(call => call.url.endsWith("/fork")).length;
 
+type LaunchFixture = Awaited<ReturnType<typeof launcherFixture>>;
+
 function gateForks(f: { state: { beforeFork: (name: string) => Promise<void> } }) {
   const targets: string[] = [];
   let open!: () => void;
@@ -484,29 +487,58 @@ function gateForks(f: { state: { beforeFork: (name: string) => Promise<void> } }
   return { targets, open };
 }
 
-test("two queued Sprite members fork before either launch finishes", async t => {
-  const { f, state, members, stored, launcher } = await launcherFixture(t, undefined, { members: 2, parallelism: 2, maxSessions: 2 });
+async function forkTogether({ f, state, stored, launcher }: LaunchFixture, members: TeamMember[]) {
   const forks = gateForks(f);
-  const checked: { target: string; names: (string | undefined)[] }[] = [];
+  const saved: (string | undefined)[][] = [];
   const gated = f.state.beforeFork;
   f.state.beforeFork = async name => {
-    checked.push({ target: name, names: state.records.at(-1)!.members.map(saved => saved.sprite?.name) });
+    saved.push(state.records.at(-1)!.members.map(member => member.sprite?.name));
     await gated(name);
   };
   let settled = false;
   const together = launcher.launchTogether(stored, members).finally(() => { settled = true; });
   try {
-    await waitFor(async () => forks.targets.length, count => count === 2 || settled);
+    await waitFor(async () => forks.targets.length, count => count === members.length || settled);
     assert.equal(settled, false);
-    assert.equal(forks.targets.length, 2);
+    assert.equal(forks.targets.length, members.length);
     assert.ok(members.every(member => member.status === "queued"));
-    assert.notEqual(forks.targets[0], forks.targets[1]);
-    for (const { target, names } of checked) assert.ok(names.includes(target));
+    assert.equal(new Set(forks.targets).size, members.length);
+    saved.forEach((names, index) => assert.ok(names.includes(forks.targets[index]), "the reservation is saved before its fork"));
   } finally { forks.open(); }
   await together;
-  assert.deepEqual(members.map(member => member.status), ["running", "running"]);
-  assert.notEqual(members[0].sprite?.name, members[1].sprite?.name);
-  assert.equal(forkCalls(f.calls), 2);
+  assert.deepEqual(members.map(member => member.status), members.map(() => "running"));
+  assert.ok(members.every(member => member.sprite?.name));
+  assert.equal(new Set(members.map(member => member.sprite?.name)).size, members.length);
+  assert.equal(forkCalls(f.calls), members.length);
+}
+
+const plannedTask = (stored: Stored, id: string, agentProfileId?: string): TeamTask => ({ id, title: "Task " + id, instructions: "Change module " + id,
+  paths: ["src/" + id], status: "pending", dependsOn: [], revision: stored.run.revision, ...(agentProfileId ? { agentProfileId } : {}) });
+
+function switchLineup(primary: "claude" | "codex", fallback: "claude" | "codex"): TeamLineup {
+  const model = { claude: "claude-haiku-5-5", codex: "gpt-6-astra" };
+  const lineup = structuredClone(limitLineup);
+  lineup.implementers = [{ id: "primary", label: "Primary implementer", provider: primary, model: model[primary], effort: "medium", tier: "light", limitFallback: "fallback" }];
+  lineup.fallbacks = [{ id: "fallback", label: "Fallback implementer", provider: fallback, model: model[fallback], effort: "medium", tier: "light" }];
+  return lineup;
+}
+
+function providerLimit(provider: Provider): ProviderLimit {
+  const now = Date.now();
+  return { provider, detectedAt: new Date(now).toISOString(), expiresAt: new Date(now + 600_000).toISOString(), sessionId: "limited-" + provider, confidence: "corroborated" };
+}
+
+function assertPreparedTogether({ state, members, stored }: LaunchFixture) {
+  assert.equal(state.operations, 1);
+  assert.deepEqual(members.map(member => [member.role, member.status]), stored.run.tasks.map(() => ["implementer", "queued"]));
+  assert.equal(new Set(members.map(member => member.cwd)).size, members.length);
+  assert.deepEqual(stored.run.tasks.map(task => task.status), stored.run.tasks.map(() => "running"));
+  assert.deepEqual(stored.run.tasks.map(task => task.memberId), members.map(member => member.memberId));
+}
+
+test("two queued Sprite members fork before either launch finishes", async t => {
+  const fixture = await launcherFixture(t, undefined, { members: 2, parallelism: 2, maxSessions: 2 });
+  await forkTogether(fixture, fixture.members);
 });
 
 test("a starting implementer holds the only worker slot", async t => {
@@ -537,37 +569,57 @@ test("a member refused after the worker check leaves the slot to its sibling", a
 });
 
 test("two planned Sprite implementer tasks are prepared in one operation and both fork before either launch finishes", async t => {
-  const { f, state, members, stored, launcher } = await launcherFixture(t, undefined, { members: 0, parallelism: 2, maxSessions: 2, prepare: true });
-  const planned = (id: string) => ({ id, title: "Task " + id, instructions: "Change module " + id, paths: ["src/" + id], status: "pending", dependsOn: [] });
-  stored.run.tasks.push(planned("a"), planned("b") as never);
+  const fixture = await launcherFixture(t, undefined, { members: 0, parallelism: 2, maxSessions: 2, prepare: true });
+  const { state, members, stored, launcher } = fixture;
+  stored.run.tasks.push(plannedTask(stored, "a"), plannedTask(stored, "b"));
+  launcher.prepareImplementers(stored, stored.run.tasks, 2);
+  await state.operation;
+  assertPreparedTogether(fixture);
+  await forkTogether(fixture, [...members]);
+});
+
+test("a Codex limit with a Claude fallback prepares both planned tasks as Sprite members in one operation", async t => {
+  const fixture = await launcherFixture(t, undefined, { members: 0, parallelism: 2, maxSessions: 2, prepare: true });
+  const { state, members, stored, launcher } = fixture;
+  stored.run.lineup = switchLineup("codex", "claude");
+  stored.run.tasks.push(plannedTask(stored, "a", "primary"), plannedTask(stored, "b", "primary"));
+  state.limits = [providerLimit("codex")];
+  launcher.prepareImplementers(stored, stored.run.tasks, 2);
+  await state.operation;
+  assertPreparedTogether(fixture);
+  assert.deepEqual(members.map(member => member.provider), ["claude", "claude"]);
+  assert.ok(members.every(member => launcher.launchesOnSprite(stored, member)));
+  await forkTogether(fixture, [...members]);
+});
+
+test("a Claude limit with a Codex fallback prepares one host implementer per operation", async t => {
+  const { state, members, stored, launcher } = await launcherFixture(t, undefined, { members: 0, parallelism: 2, maxSessions: 2, prepare: true });
+  stored.run.lineup = switchLineup("claude", "codex");
+  stored.run.tasks.push(plannedTask(stored, "a", "primary"), plannedTask(stored, "b", "primary"));
+  state.limits = [providerLimit("claude")];
   launcher.prepareImplementers(stored, stored.run.tasks, 2);
   await state.operation;
   assert.equal(state.operations, 1);
-  assert.deepEqual(members.map(member => member.role), ["implementer", "implementer"]);
-  assert.ok(members.every(member => member.status === "queued"));
-  assert.notEqual(members[0].cwd, members[1].cwd);
-  assert.deepEqual(stored.run.tasks.map(task => task.status), ["running", "running"]);
-  assert.deepEqual(stored.run.tasks.map(task => task.memberId), members.map(member => member.memberId));
-  const forks = gateForks(f);
-  const checked: (string | undefined)[][] = [];
-  const gated = f.state.beforeFork;
-  f.state.beforeFork = async name => {
-    checked.push(state.records.at(-1)!.members.map(saved => saved.sprite?.name));
-    await gated(name);
-  };
-  let settled = false;
-  const together = launcher.launchTogether(stored, [...members]).finally(() => { settled = true; });
-  try {
-    await waitFor(async () => forks.targets.length, count => count === 2 || settled);
-    assert.equal(settled, false);
-    assert.equal(forks.targets.length, 2);
-    assert.ok(members.every(member => member.status === "queued"));
-    assert.notEqual(forks.targets[0], forks.targets[1]);
-    checked.forEach((names, index) => assert.ok(names.includes(forks.targets[index])));
-  } finally { forks.open(); }
-  await together;
-  assert.deepEqual(members.map(member => member.status), ["running", "running"]);
-  assert.ok(members.every(member => member.sprite?.name));
-  assert.notEqual(members[0].sprite?.name, members[1].sprite?.name);
-  assert.equal(forkCalls(f.calls), 2);
+  assert.deepEqual(members.map(member => [member.taskId, member.provider]), [["a", "codex"]]);
+  assert.deepEqual(stored.run.tasks.map(task => task.status), ["running", "pending"]);
+  assert.equal(launcher.launchesOnSprite(stored, members[0]), false);
 });
+
+for (const [primary, fallback] of [["codex", "claude"], ["claude", "codex"]] as const)
+  test(`a ${primary} limit at launch with a ${fallback} fallback starts the member where launchesOnSprite predicted`, async t => {
+    const { f, state, members, stored, launcher } = await launcherFixture(t, undefined, { members: 0, prepare: true });
+    stored.run.lineup = switchLineup(primary, fallback);
+    stored.run.tasks.push(plannedTask(stored, "a", "primary"));
+    launcher.prepareImplementers(stored, stored.run.tasks, 1);
+    await state.operation;
+    const [member] = members;
+    assert.equal(member.provider, primary);
+    state.limits = [providerLimit(primary)];
+    const predicted = launcher.launchesOnSprite(stored, member);
+    await launcher.launch(stored, member);
+    assert.equal(member.status, "running");
+    assert.equal(member.provider, fallback);
+    assert.equal(Boolean(member.sprite?.name), predicted);
+    assert.equal(predicted, fallback === "claude");
+    assert.equal(forkCalls(f.calls), predicted ? 1 : 0);
+  });

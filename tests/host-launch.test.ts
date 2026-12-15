@@ -181,6 +181,7 @@ test("Claude team launch exposes only its scoped report helper and preserves pro
       INFINITE_MISSION_ASSIGNMENT: "${INFINITE_MISSION_ASSIGNMENT:-}",
     });
     assert.ok(!launch.args.some(arg => /allowedtools|permission-mode|skip-permissions|dangerously|autoallow/i.test(arg)), "Attaching the report tool must not grant provider permissions");
+    assert.ok(!launch.args.some(arg => arg === "--add-dir" || arg.startsWith("--add-dir=")));
     assert.equal(launch.args.at(-1), "Implement this task");
     assert.deepEqual(profile.args, ["--model", "opus"]);
   }

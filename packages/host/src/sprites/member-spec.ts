@@ -106,7 +106,8 @@ export function spriteArgv(
   channel: number | false, codeMode: boolean,
 ): string[] {
   if (!supported(provider)) throw new Error("Unsupported Sprite provider");
-  const result = buildLaunch(provider, profile, prompt, "runner", dist + "hook-relay.js", hooks, true, undefined,
+  const launchProfile = provider === "claude" ? { ...profile, args: [...profile.args, "--add-dir", SPRITE_SCRATCH] } : profile;
+  const result = buildLaunch(provider, launchProfile, prompt, "runner", dist + "hook-relay.js", hooks, true, undefined,
     undefined, SPRITE_WORK, team.entryTools, channel, false, codeMode, 0, node);
   return [result.command, ...result.args];
 }

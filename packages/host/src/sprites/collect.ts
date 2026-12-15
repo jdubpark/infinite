@@ -32,6 +32,10 @@ function command(argv: string[]): SpriteCommand {
   };
 }
 
+export function guestGit(args: string[]): SpriteCommand {
+  return command([...gitArgs, ...args]);
+}
+
 const inspect = String.raw`
 import json, os, subprocess, sys, tempfile
 

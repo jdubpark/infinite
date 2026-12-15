@@ -18,10 +18,12 @@ export function runnerDirectory(memberId: string): string {
   return "/var/lib/infinite-runner/" + memberId;
 }
 
-export async function forkMember(host: SpriteHost, op: PendingLaunch): Promise<void> {
+export async function forkMember(
+  host: SpriteHost, op: Pick<PendingLaunch, "name" | "source" | "checkpoint">, role: "infinite-member" | "infinite-check" = "infinite-member",
+): Promise<void> {
   const { api, ledger, ownerLabel } = host;
   const { name, source, checkpoint } = op;
-  const labels = [ownerLabel, "infinite-member"];
+  const labels = [ownerLabel, role];
   if (host.smoke) labels.push("infinite-smoke");
   let inherit = false;
   const sprite = await retrySprite(async () => {

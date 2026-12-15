@@ -343,6 +343,7 @@ interface TeamCheckBase {
   output: string;
   revision: number;
   round?: number;
+  receiptId?: string;
 }
 export type RunningTeamCheck = TeamCheckBase & { status: "running"; finishedAt?: never; exitCode?: never; scan?: never };
 export type PassedTeamCheck = TeamCheckBase & { status: "passed"; finishedAt: string; exitCode?: 0; scan?: never };
@@ -382,6 +383,7 @@ const teamCheckBaseShape = {
   output: z.string(),
   revision: z.number().int().min(1),
   round: z.number().int().min(0).optional(),
+  receiptId: z.string().min(1).optional(),
 };
 export const teamCheckSchema: z.ZodType<TeamCheckState> = z.discriminatedUnion("status", [
   z.object({ ...teamCheckBaseShape, status: z.literal("running") }).strict(),

@@ -56,7 +56,9 @@ export class SpriteSweep {
       const records = this.ledger.records();
       const inUse = new Set(records.filter(record => record.state !== "deleted").map(record => record.source));
       for (const record of records) {
-        if (record.state === "live" && record.golden?.superseded && !inUse.has(record.name) && !this.held(record.name)) {
+        const supersededGolden = record.state === "live" && record.golden?.superseded && !inUse.has(record.name);
+        const idleCheck = record.owner.kind === "check" && (record.state === "creating" || record.state === "live");
+        if ((supersededGolden || idleCheck) && !this.held(record.name)) {
           this.ledger.retire(record.name, new Date(now).toISOString());
           remove.add(record.name);
         }

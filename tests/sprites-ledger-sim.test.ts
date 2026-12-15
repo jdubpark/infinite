@@ -9,7 +9,7 @@ import { SpriteLedger } from "../packages/host/src/sprites/ledger.js";
 import type { SpriteOwner, SpriteRecord } from "../packages/host/src/sprites/types.js";
 import { writeSealed } from "../packages/host/src/vault.js";
 
-type Invariant = "durable-lifecycle" | "golden-scope" | "write-failure-atomic" | "unreadable-fails-closed";
+type Invariant = "durable-lifecycle" | "golden-scope" | "write-failure-atomic" | "unreadable-fails-closed" | "check-source";
 const DAY = 24 * 60 * 60 * 1000;
 const TEST_KEY = Buffer.alloc(32, 9);
 const diskFailure = new Error("injected disk failure");
@@ -38,6 +38,13 @@ function simulate(t: TestContext, seed: number, mutant?: Invariant): void {
     let reopened: SpriteLedger | undefined;
     assert.doesNotThrow(() => { reopened = open(); }, label);
     assert.deepEqual(new Map(reopened!.records().map(record => [record.name, record])), expected, label);
+    if (invariant === "check-source") {
+      for (const [name, record] of expected) {
+        if (record.owner.kind !== "check" || record.source === undefined) continue;
+        assert.equal(reopened!.get(name)?.source, record.source, label);
+        assert.equal(expected.get(record.source)?.owner.kind, "golden", label);
+      }
+    }
     step++;
   };
 
@@ -62,7 +69,7 @@ function simulate(t: TestContext, seed: number, mutant?: Invariant): void {
     return record;
   };
 
-  const transition = (name: string, operation: "live" | "retire" | "delete") => {
+  const transition = (name: string, operation: "live" | "retire" | "delete", invariant: Invariant = "durable-lifecycle") => {
     const old = expected.get(name);
     const retireAfter = new Date(now + DAY).toISOString();
     switch (operation) {
@@ -86,7 +93,7 @@ function simulate(t: TestContext, seed: number, mutant?: Invariant): void {
         break;
     }
     pruneModel();
-    verify();
+    verify(invariant);
   };
 
   const patchRename = (replacement: typeof fs.renameSync, operation: () => void) => {
@@ -207,7 +214,40 @@ function simulate(t: TestContext, seed: number, mutant?: Invariant): void {
     activate(newer, [firstProject.record]);
     ledger = open();
     activate(slower, [], true);
-    activate(reserve("three", "a", "d"), [newer.record, otherProject.record, otherSetup.record]);
+    const three = reserve("three", "a", "d");
+    activate(three, [newer.record, otherProject.record, otherSetup.record]);
+
+    const check = begin({ kind: "check", checkId: `check-${seed}`, runId: `run-${seed}` }, "c");
+    const pending = begin({ kind: "golden", key: "check-pending" }, "g");
+    const refused = (name: string, source: string) => {
+      const before = fs.readFileSync(file);
+      assert.throws(() => ledger.bindSource(name, source), /no live golden source/, context("check-source"));
+      assert.deepEqual(fs.readFileSync(file), before, context("check-source"));
+      verify("check-source");
+    };
+    refused(check.name, "sim-missing");
+    refused(check.name, check.name);
+    refused(check.name, pending.name);
+    ledger.bindSource(check.name, three.record.name);
+    expected.set(check.name, { ...expected.get(check.name)!, source: three.record.name });
+    if (mutant === "check-source") {
+      writeSealed(file, TEST_KEY, "sprites", {
+        version: 1,
+        records: ledger.records().map(record => record.name === check.name ? { ...record, source: undefined } : record),
+      });
+    }
+    verify("check-source");
+
+    const stale = begin({ kind: "check", checkId: `stale-${seed}` }, "c");
+    transition(stale.name, "live", "check-source");
+    refused(stale.name, three.record.name);
+
+    now += pick(DAY);
+    transition(check.name, "live", "check-source");
+    now += pick(DAY);
+    transition(check.name, "retire", "check-source");
+    now += pick(DAY);
+    transition(check.name, "delete", "check-source");
 
     const good = fs.readFileSync(file);
     const faults = [
@@ -244,7 +284,7 @@ test("Sprite ledger simulates persisted lifecycle, interrupted writes and unread
 });
 
 test("Sprite ledger simulator rejects a mutation of each invariant", t => {
-  for (const invariant of ["durable-lifecycle", "golden-scope", "write-failure-atomic", "unreadable-fails-closed"] as const) {
+  for (const invariant of ["durable-lifecycle", "golden-scope", "write-failure-atomic", "unreadable-fails-closed", "check-source"] as const) {
     assert.throws(() => simulate(t, 1, invariant), { name: "AssertionError", message: new RegExp(invariant) });
   }
 });

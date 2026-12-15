@@ -113,7 +113,8 @@ export class SpriteLedger {
   bindSource(name: string, source: string): void {
     const record = this.entries.get(name);
     const image = this.entries.get(source);
-    if (record?.owner.kind !== "team-member" || record.state !== "creating" || !image?.golden || image.state !== "live")
+    if (!record || (record.owner.kind !== "team-member" && record.owner.kind !== "check") || record.state !== "creating" ||
+        !image?.golden || image.state !== "live")
       throw new Error("The Sprite reservation has no live golden source");
     this.commit(this.now(), { ...record, source });
   }

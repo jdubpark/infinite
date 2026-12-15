@@ -321,6 +321,11 @@ export class TeamRestore {
         this.host.event(stored, stored.run.reason);
         this.host.save(stored); this.host.trackBlocked(stored);
       }
+      const openReceipts = stored.run.checkReceipts?.filter(receipt => receipt.finishedAt === undefined) ?? [];
+      if (openReceipts.length) {
+        for (const receipt of openReceipts) Object.assign(receipt, { finishedAt: timestamp(), outcome: "stopped", reason: "The host restarted while the checks were running." });
+        this.host.save(stored);
+      }
       if (stored.pending) {
         stored.run.checks = stored.run.checks.map(check => check.status === "running" ? { ...check, status: "interrupted", finishedAt: timestamp() } : check);
         const pending = stored.pending, run = stored.run, interruptedInFlight = !pending.failure;

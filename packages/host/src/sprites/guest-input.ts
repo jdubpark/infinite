@@ -1,4 +1,5 @@
 import { findSecret } from "../evidence/secret-scan.js";
+import type { TeamCommand } from "../schema-primitives.js";
 import { SPRITE_HOME } from "./launch-spec.js";
 
 const guestRoots = [SPRITE_HOME, "/opt/infinite", "/usr", "/bin", "/tmp"];
@@ -20,4 +21,16 @@ export function checkCredentials(visible: object) {
   const encoded = JSON.stringify(visible);
   if (findSecret(visible, { token: "", url: "" }) || /fm2_[A-Za-z0-9_-]{16,}/.test(encoded))
     throw new Error("Sprite launch contains private credentials");
+}
+
+export function redactCheckCommand(command: TeamCommand): TeamCommand {
+  const safe = (field: string) => {
+    try {
+      checkCredentials({ field });
+      return field;
+    } catch {
+      return "[redacted]";
+    }
+  };
+  return { command: safe(command.command), args: command.args.map(safe) };
 }

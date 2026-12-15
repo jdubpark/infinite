@@ -79,7 +79,8 @@ export async function fixture(t: TestContext, smoke?: true) {
     stopErrors: [] as number[], stopEvent: undefined as Record<string, unknown> | undefined,
     execExit: (command: Command) => command.argv[0] === "/usr/bin/test" && command.argv.at(-1) === SPRITE_SCRIPT_SHELL ? 1 : 0,
     execStdout: (_command: Command) => "",
-    streamExit: (_command: Command, _bytes: Buffer) => 0,
+    streamExit: (_command: Command, _bytes: Buffer): number | "hang" | "drop" => 0,
+    streamOutput: (_command: Command): { stdout?: string; stderr?: string } => ({}),
     workerExec: undefined as ((socket: WebSocket) => void) | undefined,
     beforeWorkerToken: async () => {},
   };
@@ -134,7 +135,8 @@ export async function fixture(t: TestContext, smoke?: true) {
         if (status) { reply({ error: token }, status); return; }
         sprite.status = (body as { cold?: boolean } | undefined)?.cold ? "stopped" : "warm_stopped";
         reply(state.stopEvent ?? { type: "sprite_stopped", status: sprite.status });
-      } else if (action === "exec") {
+      } else if (action === "exec" && suffix === "kill" && method === "POST") empty();
+      else if (action === "exec") {
         const command = body as Command;
         commands.push(command);
         const [file, arg] = command.argv;
@@ -190,9 +192,17 @@ export async function fixture(t: TestContext, smoke?: true) {
     calls.push({ method: "WS", url: req.url! });
     const url = new URL(req.url!, "http://127.0.0.1");
     const args = url.searchParams;
-    const command = { argv: args.getAll("cmd"), cwd: args.get("dir") ?? undefined, user: args.get("user")! };
+    const env = Object.fromEntries(args.getAll("env").map(entry => {
+      const at = entry.indexOf("=");
+      return at < 0 ? [entry, ""] : [entry.slice(0, at), entry.slice(at + 1)];
+    }));
+    const command: Command = { argv: args.getAll("cmd"), cwd: args.get("dir") ?? undefined, user: args.get("user")!, ...args.has("env") && { env } };
     commands.push(command);
     const chunks: Buffer[] = [];
+    if (!sprites.has(url.pathname.split("/")[3])) {
+      socket.terminate();
+      return;
+    }
     socket.send(JSON.stringify({ type: "session_info", session_id: "session", tty: false }));
     if (state.workerExec && command.argv[2] === "attach") {
       try {
@@ -216,7 +226,12 @@ export async function fixture(t: TestContext, smoke?: true) {
           assert.deepEqual(data, Buffer.from([4]));
           const bytes = Buffer.concat(chunks);
           streams.push({ command, bytes });
-          socket.send(Buffer.from([3, state.streamExit(command, bytes)]));
+          const exit = state.streamExit(command, bytes);
+          const output = state.streamOutput(command);
+          if (output.stdout) socket.send(Buffer.concat([Buffer.from([1]), Buffer.from(output.stdout)]));
+          if (output.stderr) socket.send(Buffer.concat([Buffer.from([2]), Buffer.from(output.stderr)]));
+          if (exit === "drop") socket.terminate();
+          else if (exit !== "hang") socket.send(Buffer.from([3, exit]));
         }
       } catch (error) {
         errors.push(error);

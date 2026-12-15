@@ -33,6 +33,7 @@ import { teamEvidenceSchema } from "./team-mcp-results.js";
 import { readRequestSchema, readResultSchema, type ReadOutput } from "./read-request.js";
 import type { ReadsState } from "./read-phases.js";
 import type { SpriteMemberPlacement } from "./sprites/member-types.js";
+import type { SpriteCheckReceipt } from "./sprites/check-run.js";
 import {
   commitHashSchema,
   deliveryReconciliationReportSchema,
@@ -744,6 +745,8 @@ export interface TeamScout extends TeamScoutPlan {
   evidence?: TeamEvidence[];
 }
 export type ReplayLink = { jobId: string; trialId: string; purpose: "replay" | "gate" | "duel"; ending?: TrialEnding | JudgeEnding; resultCommit?: string; resetsAt?: string; judgement?: Judgement; judgeMinutes?: number; pairedProviders?: Provider[]; launchWait?: string };
+export type TeamCheckReceipt = SpriteCheckReceipt & { revision: number; round: number };
+
 export interface TeamRun {
   blackboard?: { tools: true };
   routing?: TeamRunRouting;
@@ -831,6 +834,7 @@ export interface TeamRun {
   members: TeamMember[];
   decisions: TeamDecision[];
   checks: TeamCheck[];
+  checkReceipts?: TeamCheckReceipt[];
   steering: { text: string; revision: number; at: string; source?: SteeringSource }[];
   events: { at: string; text: string }[];
   reason?: string;

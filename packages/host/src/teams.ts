@@ -49,7 +49,7 @@ import { TeamDiagnostics, TrackedTaskSet, type TeamDiagnosticsSnapshot } from ".
 import { TeamReviewFeedback, type ReviewFeedbackHost } from "./team-review-feedback.js";
 import type { ReviewIntake } from "./review-feedback.js";
 import { TeamRecovery, type RecoveryHost } from "./team-recovery.js";
-import { TeamConsumer, checkTimeoutReason, type ConsumerHost } from "./team-consumer.js";
+import { TeamConsumer, checkSpriteFailedReason, checkTimeoutReason, type ConsumerHost } from "./team-consumer.js";
 import { TeamCreator, assertTeamExecutionIdentity, missingRunExecutionIdentity, teamExecutionIdentityRequiredReason, type CreatorHost } from "./team-creator.js";
 import { TeamMutations, runtimeUnavailableReason, type MutationsHost } from "./team-mutations.js";
 import { TeamLauncher, clock, holdsWorkerSlot, type LauncherHost } from "./team-launcher.js";
@@ -62,7 +62,7 @@ import { TeamStepper, type StepperHost } from "./team-stepper.js";
 import { TeamRestore, type RestoreHost } from "./team-restore.js";
 import { TeamViews, type ViewsHost } from "./team-views.js";
 import { TeamOutbox, type OutboxHost } from "./team-outbox.js";
-export { checkTimeoutReason };
+export { checkSpriteFailedReason, checkTimeoutReason };
 export { repeatedCheckFailureReason } from "./team-consumer.js";
 import { runObjectiveView, type ObjectiveUnavailable } from "./objective-runs.js";
 import { TeamIntent, type GoalRecordPort, type IntentCheckState } from "./team-intent.js";
@@ -164,7 +164,7 @@ export function blockedTeamCanResume(input: {
   verificationRecovery?: boolean;
 }): boolean {
   return input.status === "blocked"
-    && (input.verificationRecovery === true || input.reason === memberStallReason || input.reason === memberTimeLimitReason || input.reason === checkTimeoutReason || input.reason === teamExecutionIdentityRequiredReason || commandStopReasons.has(input.reason ?? ""))
+    && (input.verificationRecovery === true || input.reason === memberStallReason || input.reason === memberTimeLimitReason || input.reason === checkTimeoutReason || input.reason === checkSpriteFailedReason || input.reason === teamExecutionIdentityRequiredReason || commandStopReasons.has(input.reason ?? ""))
     && input.prepared
     && !input.pending
     && !input.deliveryAttempt

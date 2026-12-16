@@ -469,7 +469,7 @@ async function attach(api: ReturnType<typeof createClientApi>, config: ClientCon
         if (abort.signal.aborted) break;
         if (error instanceof TerminalAccessError || (error instanceof HttpError && [400, 401, 403, 404].includes(error.status))) throw error;
         closedHandshakes = error instanceof NoAnswerError && error.code === "handshake-closed" ? closedHandshakes + 1 : 0;
-        if (closedHandshakes >= 3) throw new TerminalAccessError("The connection closed during authentication three times. Check the paired device key and its role.");
+        if (closedHandshakes >= 3) throw new TerminalAccessError("The connection closed during authentication three times. Check the paired device key and its role, or whether the host has reached its connection limit.");
         progress.stop();
         online = false; interactive = false; queued = ""; deferResize();
         initialControl = false; clearInterval(renewal); renewal = undefined;

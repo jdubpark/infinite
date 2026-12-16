@@ -117,7 +117,9 @@ export function createClientApi(config: ClientConfig, clientId = randomUUID()): 
       } catch (error) {
         if (!(error instanceof RemoteError)) throw error;
         if (!error.status) {
-          const message = deadline.aborted ? `Relay request timed out after ${RELAY_REQUEST_TIMEOUT_MS / 1000} seconds. ${error.message}` : error.message;
+          const timedOut = deadline.aborted || (signal.aborted && (signal.reason as { name?: string } | undefined)?.name === "TimeoutError");
+          const message = deadline.aborted ? `Relay request timed out after ${RELAY_REQUEST_TIMEOUT_MS / 1000} seconds. ${error.message}`
+            : timedOut ? `Relay request timed out. ${error.message}` : error.message;
           throw new NoAnswerError(message, error.code);
         }
         response = Response.json(error.body ?? { code: error.code }, { status: error.status });

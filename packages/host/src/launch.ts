@@ -262,7 +262,9 @@ const CODEX_EVENTS = [
 export const PERMISSION_CHECK_TIMEOUT_S = 30;
 export const PERMISSION_REQUEST_TIMEOUT_S = 360;
 
-export function headlessChannelArgs(relayPath: string, providerRun: number, signalHooks: boolean, codeMode = false, node = process.execPath): string[] {
+export const CLAUDE_TEAM_SETTINGS = { attribution: { commit: "", pr: "" } };
+
+export function headlessChannelArgs(relayPath: string, providerRun: number, signalHooks: boolean, codeMode = false, node = process.execPath, team = false): string[] {
   const development = relayPath.endsWith(".ts");
   const run = (script: string, ...words: string[]) =>
     [node, ...(development ? ["--import", import.meta.resolve("tsx")] : []), script, ...words].join(" ");
@@ -278,6 +280,7 @@ export function headlessChannelArgs(relayPath: string, providerRun: number, sign
   }
   return ["--setting-sources", "", "--settings", JSON.stringify({ disableAllHooks: false, hooks,
     ...(codeMode ? { env: { [CLAUDE_CODE_MODE_ENV]: "1" } } : {}),
+    ...(team ? CLAUDE_TEAM_SETTINGS : {}),
   })];
 }
 
@@ -386,7 +389,7 @@ export function buildLaunch(
   if (team && provider === "claude") {
     if (!hooks) throw new Error("Claude team reporting requires its authenticated report channel");
     const development = relayPath.endsWith(".ts");
-    args.push("--mcp-config", JSON.stringify({ mcpServers: { infinite_team: {
+    args.push("--allowedTools", "mcp__infinite_team", "--mcp-config", JSON.stringify({ mcpServers: { infinite_team: {
       type: "stdio",
       command: node ?? process.execPath,
       args: [...(development ? ["--import", import.meta.resolve("tsx")] : []), join(dirname(relayPath), development ? "team-mcp.ts" : "team-mcp.js")],
@@ -419,7 +422,11 @@ export function buildLaunch(
   const relay = relayPath.endsWith(".ts")
     ? ["node", "--import", import.meta.resolve("tsx"), relayPath]
     : [node ?? "node", relayPath];
+  const claudeTeam = team && provider === "claude";
+  const teamSettings = claudeTeam ? CLAUDE_TEAM_SETTINGS : undefined;
+  const profileSettings = profile.args.some(arg => arg === "--settings" || arg.startsWith("--settings="));
   const codeModeRequest = codeMode && provider === "claude" && channel === false ? { env: { [CLAUDE_CODE_MODE_ENV]: "1" } } : undefined;
+  let settingsWritten = false;
   if (hooks && provider === "claude" && enabled.claude && channel === false) {
     const handler = { type: "command", command: [...relay, "claude"].join(" "), timeout: 10 };
     const settings = {
@@ -428,17 +435,24 @@ export function buildLaunch(
         CLAUDE_EVENTS.map((e) => [e, [{ hooks: [handler] }]]),
       ),
       ...codeModeRequest,
+      ...teamSettings,
     };
     args.push("--settings", JSON.stringify(settings));
-  } else if (codeModeRequest && nativeArgCount <= profile.args.length && !profile.args.some(arg => arg === "--settings" || arg.startsWith("--settings="))) {
-    args.splice(profile.args.length - nativeArgCount, 0, "--settings", JSON.stringify(codeModeRequest));
+    settingsWritten = true;
+  } else if (codeModeRequest && nativeArgCount <= profile.args.length && !profileSettings) {
+    args.splice(profile.args.length - nativeArgCount, 0, "--settings", JSON.stringify({ ...codeModeRequest, ...teamSettings }));
+    settingsWritten = true;
   }
-  if (hooks && provider === "claude" && channel !== false) args.push(...headlessChannelArgs(relayPath, channel, enabled.claude, codeMode, node));
+  if (hooks && provider === "claude" && channel !== false) {
+    args.push(...headlessChannelArgs(relayPath, channel, enabled.claude, codeMode, node, claudeTeam));
+    settingsWritten = true;
+  }
   if (team && provider === "claude" && channel === false) {
     if (profile.args.some(arg => arg === "--setting-sources" || arg.startsWith("--setting-sources=")))
       throw new Error("A Claude team launch chooses its own setting sources; remove --setting-sources from the profile.");
     args.push("--setting-sources", "user");
   }
+  if (teamSettings && !settingsWritten && !profileSettings) args.push("--settings", JSON.stringify(teamSettings));
   if (hooks && provider === "codex") {
     args.push("-c", `notify=[${[...relay, "codex-notify"].map(tomlString).join(",")}]`);
     if (enabled.codex) {

@@ -88,7 +88,9 @@ test("the Code Mode request goes ahead of native arguments, which stay exact", (
   assert.deepEqual(handoff.slice(0, 5), ["--verbose", ...own, "fix it", "--append-system-prompt"]);
   const member = buildLaunch("claude", { command: "claude", args: ["--allowedTools", "Bash"] }, "p", hooks, relay, { claude: false, codex: false },
     true, undefined, undefined, undefined, undefined, false, false, true).args;
-  assert.deepEqual([member.slice(0, 5), member.slice(-3)], [["--allowedTools", "Bash", ...own, "--mcp-config"], ["--setting-sources", "user", "p"]]);
+  const memberSettings = JSON.stringify({ ...JSON.parse(own[1]!), attribution: { commit: "", pr: "" } });
+  assert.deepEqual([member.slice(0, 6), member.slice(-3)], [["--allowedTools", "Bash", "--settings", memberSettings, "--allowedTools", "mcp__infinite_team"], ["--setting-sources", "user", "p"]]);
+  assert.equal(member[6], "--mcp-config");
 });
 
 test("team model selection preserves configured provider permissions and refuses competing model controls", () => {
@@ -180,7 +182,8 @@ test("Claude team launch exposes only its scoped report helper and preserves pro
       INFINITE_TEAM_ASSIGNMENT: "${INFINITE_TEAM_ASSIGNMENT}",
       INFINITE_MISSION_ASSIGNMENT: "${INFINITE_MISSION_ASSIGNMENT:-}",
     });
-    assert.ok(!launch.args.some(arg => /allowedtools|permission-mode|skip-permissions|dangerously|autoallow/i.test(arg)), "Attaching the report tool must not grant provider permissions");
+    assert.deepEqual(launch.args.filter((arg, at) => launch.args[at - 1] === "--allowedTools"), ["mcp__infinite_team"], "Only the host's own team tools are allowed");
+    assert.ok(!launch.args.some(arg => /permission-mode|skip-permissions|dangerously|autoallow/i.test(arg)), "Attaching the report tool must not grant provider permissions");
     assert.ok(!launch.args.some(arg => arg === "--add-dir" || arg.startsWith("--add-dir=")));
     assert.equal(launch.args.at(-1), "Implement this task");
     assert.deepEqual(profile.args, ["--model", "opus"]);
@@ -697,7 +700,8 @@ test("entry tools join the team launch only when on", () => {
     INFINITE_MISSION_ASSIGNMENT: "${INFINITE_MISSION_ASSIGNMENT:-}",
     INFINITE_TEAM_ENTRY_TOOLS: "1",
   });
-  assert.ok(!on.args.some(arg => /allowedtools|permission-mode|skip-permissions|dangerously|autoallow/i.test(arg)), "Entry tools must not grant provider permissions");
+  assert.deepEqual(on.args.filter((arg, at) => on.args[at - 1] === "--allowedTools"), ["mcp__infinite_team"], "Entry tools add no allow rule beyond the team server");
+  assert.ok(!on.args.some(arg => /permission-mode|skip-permissions|dangerously|autoallow/i.test(arg)), "Entry tools must not grant provider permissions");
   assert.deepEqual(on.args.filter(arg => !arg.startsWith("{")), plain.args.filter(arg => !arg.startsWith("{")));
 
   const codex = { command: "codex", args: [] };

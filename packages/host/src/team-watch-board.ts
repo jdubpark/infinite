@@ -1,6 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { ClientApi } from "./client-api.js";
-import { openCliScreen, raiseSignal } from "./cli-screen.js";
+import { openCliScreen } from "./cli-screen.js";
 import type { EntryPage } from "./evidence/blackboard.js";
 import type { EntryHead, EntryKind } from "./evidence/entry-types.js";
 import {
@@ -562,13 +562,11 @@ export async function runTeamWatch({
     pending = command;
     wake.abort();
   };
-  let ended = undefined as NodeJS.Signals | undefined;
   let crashed = undefined as { error: unknown } | undefined;
-  const restore = openCliScreen({
+  const close = openCliScreen({
     write: writeOut, enter: tty ? "\x1b[?1049h\x1b[?25l" : undefined, leave: "\x1b[?25h\x1b[?1049l",
     onData: interactive ? onData : undefined, onResize: tty ? paint : undefined,
-    onSignal: signal => { ended ??= signal; stop(); },
-    onError: error => { crashed ??= { error }; stop(); },
+    onStop: stop, onError: error => { crashed ??= { error }; stop(); }, raise: options.raise,
   });
   try {
     do {
@@ -666,8 +664,7 @@ export async function runTeamWatch({
       }
     } while (!abort.signal.aborted);
   } catch (error) { if (!abort.signal.aborted) throw error; }
-  finally { restore(); }
+  finally { close(); }
   if (crashed) throw crashed.error;
-  if (ended && ended !== "SIGINT") (options.raise ?? raiseSignal)(ended);
   return true;
 }

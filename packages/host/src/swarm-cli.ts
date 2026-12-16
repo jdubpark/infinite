@@ -168,12 +168,14 @@ export async function swarmScreen(api: Api, options: Options, runtime: SwarmRunt
   let handoff: SwarmHandoff | undefined;
   let answer = undefined as Answer | undefined;
   let failure = undefined as { error: unknown } | undefined;
-  let ended = undefined as NodeJS.Signals | undefined;
   const unconfirmed = new Map<string, Unconfirmed>();
 
   const quit = () => { active = false; abort.abort(); };
   const fail = (error: unknown) => { failure ??= { error }; quit(); };
   const refreshSoon = () => { stale = true; wake.abort(); };
+  const warn = () => {
+    for (const { title } of unconfirmed.values()) writeOut(`The answer for ${clean(title)} was sent but not confirmed. Check the decision before answering again.\n`);
+  };
   const focusStop = (): SwarmStop | undefined => (view ? board?.stop : home.stops[index]);
   const close = (current: Answer, message: string) => {
     const unsure = unconfirmed.get(decisionKey(current.decision))?.unsure;
@@ -362,11 +364,10 @@ export async function swarmScreen(api: Api, options: Options, runtime: SwarmRunt
   };
 
   let animation: ReturnType<typeof setInterval> | undefined;
-  let restore = () => {};
+  let leave = () => {};
   try {
-    restore = openCliScreen({
-      write: writeOut, enter: ENTER_SCREEN, leave: LEAVE_SCREEN, onData, onResize, onError: fail,
-      onSignal: signal => { ended ??= signal; quit(); },
+    leave = openCliScreen({
+      write: writeOut, enter: ENTER_SCREEN, leave: LEAVE_SCREEN, onData, onResize, onStop: quit, onError: fail, afterRestore: warn, raise: runtime.raise,
     });
     animation = setInterval(onTick, FRAME_MS);
     while (active) {
@@ -399,16 +400,8 @@ export async function swarmScreen(api: Api, options: Options, runtime: SwarmRunt
   } finally {
     active = false;
     clearInterval(animation);
-    try { restore(); } catch (error) { failure ??= { error }; }
+    try { leave(); } catch (error) { failure ??= { error }; }
   }
-  for (const { title } of unconfirmed.values()) {
-    try {
-      writeOut(`The answer for ${clean(title)} was sent but not confirmed. Check the decision before answering again.\n`);
-    } catch (error) {
-      failure ??= { error };
-    }
-  }
-  if (ended && ended !== "SIGINT") (runtime.raise ?? raiseSignal)(ended);
   if (failure) throw failure.error;
   return handoff;
 }

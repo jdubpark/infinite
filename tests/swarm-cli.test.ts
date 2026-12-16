@@ -842,8 +842,7 @@ test("keys typed with `a` reach the draft, and Ctrl+C before the answer is poste
 test("the terminal is restored when setup or a repaint fails, and a tiny terminal does not fail", async () => {
   const fixture = withoutPrompt(swarmFixture(Date.now()));
   const { api } = hostApi(fixture);
-  const listeners = terminalListeners;
-  const before = listeners();
+  const listeners = terminalListeners, before = listeners();
 
   const restore = withTerminal(true);
   const rawCalls: boolean[] = [];
@@ -925,48 +924,68 @@ test("`l` opens the selected member's log in team watch and returns to the board
   }
 });
 
-test("both views restore the terminal on SIGTERM, SIGHUP and a failed setup", async () => {
+test("both views restore the terminal on a signal or a failed setup, and at once on a second signal", async () => {
   const fixture = withoutPrompt(swarmFixture(Date.now()));
   const team = teamOf(fixture, "fix-login"), lead = team.members[0]!;
-  const { api } = hostApi(fixture, (path, body) => {
+  let hang = false, held = false, release = () => {};
+  const park = (path: string) => new Promise<boolean>(resolve => {
+    const timer = setTimeout(() => release(), 3000);
+    [held, release] = [true, () => { clearTimeout(timer); resolve(Boolean(host.signals.get(path)?.aborted)); }];
+  });
+  const host = hostApi(fixture, async (path, body) => {
     if (body !== undefined) throw Object.assign(new Error("Service Unavailable"), { status: 503 });
+    if (hang && (path === "/sessions" || path === `/teams/${team.id}`) && await park(path)) throw new Error("This operation was aborted");
     if (path === `/sessions/${lead.sessionId}`) return { screen: "lead terminal screen", seq: 3 };
     return path.startsWith(`/sessions/${lead.sessionId}/events?`) ? { events: [] } : undefined;
   });
+  const hung = async () => { held = false; hang = true; await waitUntil(() => held, "a read that does not end"); };
+  const freed = () => { hang = false; release(); };
   const before = terminalListeners();
-  for (const signal of ["SIGTERM", "SIGHUP"] as const) {
+  for (const [signal, again] of [["SIGTERM"], ["SIGHUP"], ["SIGINT"], ["SIGTERM", "SIGINT"]] as const) {
     const raised: string[] = [];
     let out: string[] = [];
-    await withScreen(api, { raise: name => { raised.push(`${name} after ${JSON.stringify(out.at(-1))}`); } }, async ({ raw, latest, press, screen }) => {
+    await withScreen(host.api, { raise: name => { raised.push(`${name} after ${JSON.stringify(out.at(-1))}`); } }, async ({ raw, latest, press, screen }) => {
       out = raw;
+      const ended = (name: string) => (name === "SIGINT" && !again ? [] : [`${name} after ${JSON.stringify(SENT_WARNING)}`]);
+      const restored = (name: string) => assert.deepEqual([raw.slice(raw.indexOf(LEAVE_SCREEN)), raised, terminalListeners()], [[LEAVE_SCREEN, SENT_WARNING], ended(name), before], `${signal}, then ${again}`);
       await waitUntil(() => latest().includes(HOME_ANSWER_KEYS), "home");
       press("aShip");
       press("\r");
       await waitUntil(() => latest().includes("enter retry the same answer · esc stop"), "an unconfirmed answer");
       assert.deepEqual(terminalListeners(), before.map(count => count + 1));
+      if (again) await hung();
       signalTo(signal);
+      if (again) await sleep(30);
+      if (again) assert.deepEqual([raw.includes(LEAVE_SCREEN), raised], [false, []], "the first signal waits for the read");
+      if (again) { signalTo(again); restored(again); freed(); }
       assert.equal(await screen, undefined);
-      assert.deepEqual([raw.slice(raw.lastIndexOf(LEAVE_SCREEN)), raised, terminalListeners()], [[LEAVE_SCREEN, SENT_WARNING], [`${signal} after ${JSON.stringify(SENT_WARNING)}`], before]);
+      restored(again ?? signal);
     });
   }
-  for (const fault of ["raw mode", "SIGTERM"] as const) {
+  for (const fault of ["raw mode", "SIGTERM", "SIGTERM twice"] as const) {
     const out: string[] = [], raised: string[] = [];
     const restore = withTerminal(true);
     let raws = 0;
     if (fault === "raw mode") override(process.stdin, "setRawMode", (on: boolean) => { if (on && ++raws === 2) throw new Error("raw mode refused"); return process.stdin; });
-    const done = handleSwarmClientCommand([team.id], {}, api, { pollIntervalMs: 15, write: chunk => { out.push(chunk); }, raise: name => { raised.push(name); } });
+    const done = handleSwarmClientCommand([team.id], {}, host.api, { pollIntervalMs: 15, write: chunk => { out.push(chunk); }, raise: name => { raised.push(name); } });
     done.catch(() => {});
+    const leaves = () => out.filter(chunk => chunk === WATCH_LEAVE).length;
+    const restored = () => assert.deepEqual([out.at(-1), leaves(), raised, terminalListeners()], [WATCH_LEAVE, 1, fault === "raw mode" ? [] : ["SIGTERM"], before], fault);
     try {
       await waitUntil(() => out.some(chunk => strip(chunk).includes('Swarm "fix-login"')), "the board");
       process.stdin.emit("data", "l");
       if (fault === "raw mode") await assert.rejects(done, /raw mode refused/);
       else {
         await waitUntil(() => out.some(chunk => strip(chunk).includes("lead terminal screen")), "the highlighted member's log");
+        if (fault === "SIGTERM twice") { await hung(); signalTo("SIGTERM"); await sleep(30); }
+        assert.deepEqual([out.includes(WATCH_LEAVE), raised], [false, []], "nothing is restored before the last signal");
         signalTo("SIGTERM");
+        if (fault === "SIGTERM twice") { restored(); freed(); }
         assert.equal(await Promise.race([done, sleep(2000)]), true);
       }
-      assert.deepEqual([out.at(-1), raised, terminalListeners()], [WATCH_LEAVE, fault === "raw mode" ? [] : ["SIGTERM"], before], fault);
+      restored();
     } finally {
+      freed();
       process.stdin.emit("data", "\x03");
       await done.catch(() => {});
       restore();

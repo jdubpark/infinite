@@ -230,7 +230,9 @@ to the same decision clears it. After `swarm` restores the terminal, it prints
 one line on the normal screen for each such answer, naming the team or mission,
 so the warning survives the exit. `swarm` and the member log it opens restore
 the terminal on SIGINT, SIGTERM, and SIGHUP. After SIGTERM or SIGHUP the
-process then ends with that signal.
+process then ends with that signal. If a second signal arrives before that
+shutdown finishes, the view restores the terminal at once, `swarm` prints the
+same warnings, and the process ends with the second signal.
 
 The view uses 24-bit color when `COLORTERM` is `truecolor` or `24bit` and the
 nearest of 256 colors otherwise. `NO_COLOR` removes every color and style code

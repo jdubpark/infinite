@@ -467,6 +467,7 @@ test("sync startup reports the publisher rename failure when temporary file clea
           return original(...args);
         },
       }, () => startSyncService({
+        kind: "direct",
         origin: "http://localhost", token: "x".repeat(40), projectId: "example", root: projectRoot,
         stateFile, storeDir: join(root, "store"),
       })),

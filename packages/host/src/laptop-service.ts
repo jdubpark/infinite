@@ -7,6 +7,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import type { DirectConfig } from "./client-api.js";
 import { forwardExecutor, type ExecutorControl } from "./executor-tunnel.js";
 import { captureWorkspace, hasWorkspaceBlobs, materializeWorkspace, putWorkspaceBlob, readWorkspaceBlob, validateWorkspaceManifest, type WorkspaceManifest } from "./workspace-checkpoint.js";
 import { recordClientLaptopState, removeClientLaptopState } from "./workspace-pool-gc.js";
@@ -14,9 +15,7 @@ import { shouldCaptureWorkspace, watchWorkspaceChanges } from "./workspace-chang
 import { transferWorkspaceBlobs } from "./workspace-transfer.js";
 import { supervisorArgs } from "./group-supervisor.js";
 
-interface LaptopServiceOptions {
-  origin: string;
-  token: string;
+interface LaptopServiceOptions extends DirectConfig {
   sessionId: string;
   workspaceToken: string;
   cwd: string;
@@ -132,7 +131,8 @@ export async function checkLaptopExecutor(): Promise<void> {
 
 function validateOptions(options: LaptopServiceOptions): LaptopServiceOptions {
   const origin = new URL(options.origin);
-  if (origin.username || origin.password || origin.pathname !== "/" || origin.search || origin.hash ||
+  if (options.kind !== "direct" || options.relay !== undefined || options.access !== undefined ||
+      origin.username || origin.password || origin.pathname !== "/" || origin.search || origin.hash ||
       (origin.protocol !== "https:" && !(origin.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(origin.hostname))) ||
       !/^[a-f0-9-]{36}$/.test(options.sessionId) ||
       !/^[\x21-\x7e]{32,200}$/.test(options.token) || !/^[\x21-\x7e]{32,200}$/.test(options.workspaceToken))

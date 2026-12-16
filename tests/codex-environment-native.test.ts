@@ -458,6 +458,7 @@ test("live worker recovers persisted Codex placement across real provider restar
     const configPath = join(host.root, "client.json");
     writeFileSync(configPath, JSON.stringify({ origin: host.origin, token: host.tokens.owner }), { mode: 0o600 });
     await startLaptopService({
+      kind: "direct",
       origin: host.origin,
       token: host.tokens.owner,
       sessionId,

@@ -3,6 +3,7 @@ import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import { promisify } from "node:util";
 import { constants } from "node:os";
+import type { DirectConfig } from "./client-api.js";
 import type { ControlLease, Session } from "./types.js";
 import { proxyNativeHttp, readNativeBody } from "./native-http.js";
 
@@ -14,7 +15,7 @@ export async function checkNativeOpenCode() {
   } catch { throw new Error("Install a local OpenCode CLI with authenticated attach support before using --local-ui. The cloud session was not changed."); }
 }
 
-export async function attachNativeOpenCode(config: { origin: string; token: string }, session: Session, takeover = false) {
+export async function attachNativeOpenCode(config: DirectConfig, session: Session, takeover = false) {
   await checkNativeOpenCode();
   if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error("The local native UI needs an interactive terminal. Use --detach or monitor for noninteractive access.");
   const clientId = randomUUID();

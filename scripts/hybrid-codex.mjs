@@ -35,6 +35,7 @@ if (!/^[a-f0-9-]{36}$/.test(values.session ?? "") || !/^[a-zA-Z0-9][a-zA-Z0-9_.@
 const configFile = resolve(values["client-config"] ?? process.env.INFINITE_CLIENT_CONFIG ?? join(homedir(), ".config/infinite/client.json"));
 if (statSync(configFile).mode & 0o077) throw new Error("The paired client configuration must have private file permissions");
 const config = JSON.parse(readFileSync(configFile, "utf8")), origin = new URL(config.origin);
+if (config.relay !== undefined || config.access !== undefined) throw new Error("Hybrid Codex requires a direct connection to the host.");
 if (origin.username || origin.password || origin.pathname !== "/" || origin.search || origin.hash ||
     (origin.protocol !== "https:" && !(origin.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(origin.hostname))) ||
     !/^[\x21-\x7e]{32,200}$/.test(config.token ?? "")) throw new Error("Invalid private Infinite pairing");

@@ -433,7 +433,7 @@ test("the terminal streams 100 keys before 100 round trips on a 100 ms Sprite li
   const credential = randomUUID();
   const device = { id: randomUUID(), label: "Owner", role: "owner" as const, hash: hashToken(credential) };
   const close = connectTerminals(server, manager, value => value === credential ? device : undefined);
-  const terminal = terminalConnection(origin.origin, credential, sessionId, 0, new AbortController().signal, { control: true });
+  const terminal = terminalConnection({ kind: "direct", origin: origin.origin, token: credential }, sessionId, 0, new AbortController().signal, { control: true });
   try {
     const pages = terminal.pages();
     assert.ok((await pages.next()).value?.open);

@@ -67,8 +67,9 @@ export async function wireProxy(origin: string) {
   };
 }
 
-export async function httpRunner(answer?: (request: { path: string; body: unknown }) => unknown) {
-  const token = randomBytes(32).toString("base64url"), machineId = randomUUID();
+export async function httpRunner(answer?: (request: { path: string; body: unknown }) => unknown,
+  registration?: { machineId: string; relay: { url: string; tokenFile: string } }) {
+  const token = randomBytes(32).toString("base64url"), machineId = registration?.machineId ?? randomUUID();
   const requests: { path: string; authorization?: string; body: unknown }[] = [];
   let oversized = false;
   let holdNextResponse: ((release: () => void) => void) | undefined;
@@ -91,7 +92,7 @@ export async function httpRunner(answer?: (request: { path: string; body: unknow
     });
   });
   const config = {
-    origin: "http://127.0.0.1", port: 0, environment: "local", machine: { id: machineId, label: "Test runner" }, remote: { enabled: true },
+    origin: "http://127.0.0.1", port: 0, environment: "local", machine: { id: machineId, label: "Test runner" }, remote: { enabled: true, relay: registration?.relay },
     tokens: [{ id: "test-owner", label: "Test owner", role: "owner", hash: hashToken(token) }],
   } as Config;
   const closeRemote = connectRemoteAccess(server, config), url = await listen(server);

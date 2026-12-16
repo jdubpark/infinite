@@ -7,7 +7,7 @@ import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import type { ControlLease, Receipt, Session, Status, WorkerState } from "./types.js";
-import { createClientApi, HttpError, type ClientApi, type ClientConfig } from "./client-api.js";
+import { createClientApi, DIRECT_REQUIRED, HttpError, NoAnswerError, originOf, pairingConfig, requireDirect, type ClientApi, type ClientConfig, type ClientTransport } from "./client-api.js";
 import { terminalConnection, TerminalAccessError, TerminalControlError, type TerminalPage } from "./client-transport.js";
 import { draftTerminal } from "./client-draft.js";
 import { localDraftStore } from "./client-draft-store.js";
@@ -61,12 +61,6 @@ function startupProgress() {
     stop,
   };
 }
-function originOf(value: string) {
-  const url = new URL(value);
-  if (url.username || url.password || url.search || url.hash || url.pathname !== "/") throw new Error("Use the host origin without credentials, a path, or query parameters");
-  if (url.protocol !== "https:" && !(url.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname))) throw new Error("Remote pairing requires HTTPS");
-  return url.origin;
-}
 function writeClientConfig(path: string, config: ClientConfig) {
   const temporary = path + "." + randomUUID();
   writeFileSync(temporary, JSON.stringify(config, null, 2) + "\n", { flag: "wx", mode: 0o600 });
@@ -77,7 +71,7 @@ function loadConfig(path: string): ClientConfig {
   if (process.platform !== "win32" && (statSync(path).mode & 0o077)) throw new Error(`Client credentials must be private: chmod 600 ${path}`);
   const config = JSON.parse(readFileSync(path, "utf8"));
   if (typeof config.token !== "string" || !/^[\x21-\x7e]{32,200}$/.test(config.token)) throw new Error("Invalid device key in client configuration");
-  return { ...config, origin: originOf(config.origin) };
+  return { ...config, origin: originOf(config.origin, config.relay !== undefined) };
 }
 function sessionCwd(session: Session & Partial<WorkerState>) {
   return (session.execution?.location ?? session.executionLocation) === "laptop" ? session.workspace?.cwd : session.cwd;
@@ -222,12 +216,12 @@ function terminalRenderer() {
     return rendered;
   };
 }
-async function attach(config: ClientConfig, configFile: string, me: Me, session: Session, watch: boolean, launched = false) {
+async function attach(api: ReturnType<typeof createClientApi>, config: ClientConfig, configFile: string, me: Me, session: Session, watch: boolean, launched = false) {
   if (!me.terminal?.stream) throw new Error("Upgrade the host to a version with native CLI streaming support");
   if (!watch && !launched && !["running", "starting"].includes(session.status)) throw new Error("This process is no longer running. Use infinite monitor ID to replay its recording. A server reboot requires explicit provider-native recovery");
-  const clientId = randomUUID(), api = createClientApi(config, clientId), abort = new AbortController();
-  let render = terminalRenderer();
-  const progress = startupProgress();
+  const { clientId, transport } = api, abort = new AbortController(), progress = startupProgress();
+  if (transport.kind === "relay" && !me.terminal.duplex) throw new Error(DIRECT_REQUIRED);
+  let render = terminalRenderer(), closedHandshakes = 0;
   const notice = (message: string) => process.stderr.write(`\r\n[Infinite] ${message}\r\n`);
   const screen = draftTerminal(localDraftStore(configFile, { ...config, sessionId: session.id, projectId: session.projectId, runtimeId: session.runtime?.id }, notice));
   let insertingDraft = false;
@@ -237,8 +231,7 @@ async function attach(config: ClientConfig, configFile: string, me: Me, session:
   let initialControl = interactive, leasesSupported = false, controlPending = false;
   let handoffTimer: ReturnType<typeof setTimeout> | undefined, handoffBusy = false, handoffNotice = "";
   let renewal: ReturnType<typeof setInterval> | undefined;
-  let lastStatus: Status = session.status;
-  let tailIncomplete = false;
+  let lastStatus: Status = session.status, tailIncomplete = false;
   const stop = () => { restoreTerminal(); process.exit(0); };
   const owner = me.role === "owner" && me.terminal.raw;
   const RESIZE_RETRY_MS = [250, 500, 1000];
@@ -318,11 +311,11 @@ async function attach(config: ClientConfig, configFile: string, me: Me, session:
   };
   const scheduleHandoff = (delayMs: number) => {
     if (abort.signal.aborted) return;
-    handoffTimer = setTimeout(() => { void checkHandoff(); }, delayMs);
-    handoffTimer.unref();
+    handoffTimer = setTimeout(() => { void checkHandoff(); }, delayMs).unref();
   };
   const checkHandoff = async () => {
     if (handoffBusy || abort.signal.aborted) return;
+    if (transport.kind === "relay" && !online) return scheduleHandoff(1000);
     handoffBusy = true;
     let nextPollMs = 5000;
     try {
@@ -426,7 +419,7 @@ async function attach(config: ClientConfig, configFile: string, me: Me, session:
       const signal = AbortSignal.any([abort.signal, stalled.signal]);
       try {
         if (!warned) progress.start(`Connecting to ${providerNames[session.provider] ?? session.provider} terminal`);
-        duplex = me.terminal.duplex ? terminalConnection(config.origin, config.token, session.id, cursor, signal, { clientId, snapshot: me.terminal.snapshot, control: me.terminal.control }) : undefined;
+        duplex = me.terminal.duplex ? terminalConnection(transport, session.id, cursor, signal, { clientId, snapshot: me.terminal.snapshot, control: me.terminal.control }) : undefined;
         async function* legacyPages(): AsyncGenerator<TerminalPage> {
           const response = await api.request(`/sessions/${session.id}/stream?after=${cursor}`, undefined, signal);
           let buffer = "";
@@ -458,7 +451,7 @@ async function attach(config: ClientConfig, configFile: string, me: Me, session:
             if (page.state) { lastStatus = page.state.status; if (page.state.exitCode !== undefined) process.exitCode = page.state.exitCode; noteSize(page.state.terminalSize); }
             if (page.state?.outputTailIncomplete) tailIncomplete = true;
             if (!online && page.state) {
-              progress.stop(); online = true;
+              progress.stop(); online = true; closedHandshakes = 0;
               leasesSupported = Boolean(duplex && me.terminal.control && page.state.capabilities?.inputControl);
               interactive = false;
               if (warned) notice("Reconnected to the same session. Monitoring; press Enter to steer.");
@@ -475,6 +468,8 @@ async function attach(config: ClientConfig, configFile: string, me: Me, session:
       } catch (error) {
         if (abort.signal.aborted) break;
         if (error instanceof TerminalAccessError || (error instanceof HttpError && [400, 401, 403, 404].includes(error.status))) throw error;
+        closedHandshakes = error instanceof NoAnswerError && error.code === "handshake-closed" ? closedHandshakes + 1 : 0;
+        if (closedHandshakes >= 3) throw new TerminalAccessError("The connection closed during authentication three times. Check the paired device key and its role, or whether the host has reached its connection limit.");
         progress.stop();
         online = false; interactive = false; queued = ""; deferResize();
         initialControl = false; clearInterval(renewal); renewal = undefined;
@@ -497,7 +492,7 @@ async function attach(config: ClientConfig, configFile: string, me: Me, session:
 
 const CLIENT_COMMANDS = new Set(["pair", "resume", "monitor", "recover", "projects", "start", "mission", "board", "understand", "list", "usage", "cost", "evidence", "fuse", "resources", "close", "sync", "pull", "team", "repo", "routine", "autonomy", "routing", "signal", "halt", "egress", "permissions", "goal", "eval", "duels"]);
 export interface ParsedClientArgs { command: string; args: string[]; options: Record<string, string | boolean>; includes: string[] }
-const CLIENT_STRING_OPTIONS = new Set(["--client-config", "--project", "--workspace", "--title", "--token-file", "--output", "--prd", "--provider", "--setup-json", "--check-json", "--linear-team", "--linear-project", "--handoff", "--request-id", "--pending", "--head", "--processes-stopped", "--identity", "--revision", "--file", "--relationship", "--delivery", "--source", "--repository", "--base-branch", "--merge-method", "--teamwork", "--permissions", "--permission-scope", "--permission-limit", "--role", "--autonomy", "--profile", "--run", "--by", "--sources", "--days", "--judge", "--pairs", "--judge-minutes", "--member", "--issue", "--commit", "--at", "--reason", "--withdraw", "--goal", "--mission", "--kind", "--task", "--since", "--direction", "--note", "--set", "--limit", "--before", "--after", "--version", "--routing", "--routing-value", "--routing-contributor", "--routing-points"]);
+const CLIENT_STRING_OPTIONS = new Set(["--client-config", "--project", "--workspace", "--title", "--token-file", "--machine", "--access-id", "--access-secret-file", "--output", "--prd", "--provider", "--setup-json", "--check-json", "--linear-team", "--linear-project", "--handoff", "--request-id", "--pending", "--head", "--processes-stopped", "--identity", "--revision", "--file", "--relationship", "--delivery", "--source", "--repository", "--base-branch", "--merge-method", "--teamwork", "--permissions", "--permission-scope", "--permission-limit", "--role", "--autonomy", "--profile", "--run", "--by", "--sources", "--days", "--judge", "--pairs", "--judge-minutes", "--member", "--issue", "--commit", "--at", "--reason", "--withdraw", "--goal", "--mission", "--kind", "--task", "--since", "--direction", "--note", "--set", "--limit", "--before", "--after", "--version", "--routing", "--routing-value", "--routing-contributor", "--routing-points"]);
 const CLIENT_BOOLEAN_OPTIONS = new Set(["--detach", "--host", "--json", "--local-ui", "--takeover", "--laptop", "--cloud", "--stop", "--status", "--apply", "--force", "--watch", "--yes", "--logs", "--board", "--dry-run", "--all", "--clear-direction", "--wrong", "--rejected", "--raised", "--keep-paused"]);
 
 export function clientCommandCandidate(args: readonly string[]): string | undefined {
@@ -518,12 +513,14 @@ export function parseClientArgs(argv: string[]): ParsedClientArgs {
     if (name === "--include" && args.length) includes.push(args.shift()!);
     else if (CLIENT_BOOLEAN_OPTIONS.has(name)) options[name] = true;
     else if (CLIENT_STRING_OPTIONS.has(name) && args.length) options[name] = args.shift()!;
-    else throw new Error(`Unknown or incomplete Infinite option: ${name}`);
+    else throw new Error(`Unknown or incomplete Infinite option: ${name.split("=")[0]}`);
   };
   while (args[0]?.startsWith("--")) option();
   const command = args.shift() ?? "";
   const positional: string[] = [];
   if (CLIENT_COMMANDS.has(command)) while (args.length) { if (args[0].startsWith("--")) option(); else positional.push(args.shift()!); }
+  if (command === "pair" && argv.includes("--machine") && options["--machine"] === undefined) throw new Error("Missing option value before --machine");
+  if (command !== "pair" && ["--machine", "--access-id", "--access-secret-file"].some(name => name in options)) throw new Error("Relay options apply to infinite pair");
   if (options["--cloud"] && options["--laptop"]) throw new Error("Choose either cloud execution or --laptop");
   if (options["--laptop"]) {
     if (command !== "codex") throw new Error("--laptop starts a Codex session in this directory. Resume existing sessions with infinite resume ID.");
@@ -817,26 +814,20 @@ export async function handleClientCommand(argv: string[]): Promise<boolean> {
     return true;
   }
   const progress = startupProgress();
-  const args = [...argv];
-  const candidate = clientCommandCandidate(args);
-  if (!candidate || (candidate === "list" && args.includes("--config"))) return false;
+  let transport: ClientTransport | undefined;
   try {
-    const parsed = parseClientArgs(args);
-    const { command, options, includes } = parsed;
+    const candidate = clientCommandCandidate(argv);
+    if (!candidate || (candidate === "list" && argv.includes("--config"))) return false;
+    const { command, options, includes, args } = parseClientArgs(argv);
     if (!providers.has(command) && !CLIENT_COMMANDS.has(command)) return false;
-    const positional = providers.has(command) ? [] : parsed.args;
-    const nativeArgs = providers.has(command) ? parsed.args : [];
+    const [positional, nativeArgs] = providers.has(command) ? [[], args] : [args, []];
     const path = resolve(String(options["--client-config"] ?? process.env.INFINITE_CLIENT_CONFIG ?? join(homedir(), ".config/infinite/client.json")));
+    if (command === "list" && !existsSync(path) && !options["--client-config"] && !process.env.INFINITE_CLIENT_CONFIG) return false;
+    const config = command === "pair" ? await pairingConfig(positional, options) : loadConfig(path);
+    const api = createClientApi(config);
+    transport = api.transport;
     if (command === "pair") {
-      if (!positional[0] || !options["--token-file"]) throw new Error("Usage: infinite pair https://HOST --token-file FILE (use - to read the key from stdin)");
-      const file = String(options["--token-file"]);
-      let token = "";
-      if (file === "-") { for await (const chunk of process.stdin) { token += chunk; if (token.length > 4096) throw new Error("Invalid device key"); } }
-      else token = readFileSync(file, "utf8");
-      token = token.trim();
-      if (!/^[\x21-\x7e]{32,200}$/.test(token)) throw new Error("Provide a device key, not the devices JSON file");
-      const config: ClientConfig = { origin: originOf(positional[0]), token };
-      const me = await createClientApi(config).json<Me>("/me");
+      const me = await api.json<Me>("/me");
       if (!me.terminal?.stream) throw new Error("Upgrade the host before pairing this native CLI");
       config.projectId = String(options["--project"] ?? me.projects[0]?.id ?? "");
       if (!me.projects.some(p => p.id === config.projectId)) throw new Error("Unknown project ID");
@@ -845,8 +836,16 @@ export async function handleClientCommand(argv: string[]): Promise<boolean> {
       console.log(`Paired ${config.origin} as ${me.role}. Credentials saved privately at ${path}`);
       return true;
     }
-    if (command === "list" && !existsSync(path) && !options["--client-config"] && !process.env.INFINITE_CLIENT_CONFIG) return false;
-    const config = loadConfig(path), api = createClientApi(config);
+    if (transport.kind === "relay" && command === "sync" && (options["--apply"] || options["--stop"])) {
+      const id = options["--project"];
+      if (typeof id !== "string" || !PROJECT_ID.test(id)) throw new Error("Select the project explicitly with --project ID for relay sync --apply or --stop.");
+      console.error(`[Infinite] Sync project ${id}`);
+    }
+    if (transport.kind === "relay" && (providers.has(command) || options["--local-ui"] || command === "pull" ||
+        (command === "sync" && !options["--status"] && !options["--apply"] && !options["--stop"]) ||
+        (command === "usage" && positional[0] === "outcomes") || (command === "goal" && positional[0] === "record") ||
+        (command === "team" && (positional[0] === "pull" || (positional[0] === "entry" && positional[3] === "withdraw")))))
+      throw new Error(DIRECT_REQUIRED);
     if (command === "understand") return await handleUnderstandingCommand(positional, options, api);
     if (command === "routine") return await handleRoutineClientCommand(positional, options, api);
     if (command === "autonomy") return await handleAutonomyClientCommand(positional, options, api);
@@ -1130,7 +1129,7 @@ export async function handleClientCommand(argv: string[]): Promise<boolean> {
         if (!existing.lastCommitAt) throw new Error("Workspace sync is still preparing its first upload. Wait for it before launching a session.");
         return { skipped: { count: existing.skipped ?? 0, paths: [] as string[] } };
       }
-      return startSyncService({ origin: config.origin, token: config.token, projectId, root, stateFile,
+      return startSyncService({ ...requireDirect(api.transport), projectId, root, stateFile,
         storeDir: join(syncDir, `${projectId}-store`), sharedPoolDirectory: join(dirname(path), "workspace-pool") });
     };
     if (command === "close") {
@@ -1307,7 +1306,7 @@ export async function handleClientCommand(argv: string[]): Promise<boolean> {
       session = await api.json<Session>("/sessions", { requestId, provider: command, projectId, title: String(options["--title"] ?? "").trim() || `${command} session`, ...(generatedTitle ? { generatedTitle: true } : {}), nativeArgs, ...((boundCwd ?? mapped?.cwd) ? { cwd: boundCwd ?? mapped!.cwd } : {}), ...(options["--local-ui"] ? { localUi: true } : {}), ...(workspace ? { workspace } : {}) });
       if (workspace) {
         progress.start("Connecting the laptop executor");
-        await startLaptopService({ ...config, sessionId: session.id, workspaceToken: workspace.token, cwd: workspace.cwd, roots: workspace.roots, configFile: path });
+        await startLaptopService({ ...requireDirect(api.transport), sessionId: session.id, workspaceToken: workspace.token, cwd: workspace.cwd, roots: workspace.roots, configFile: path });
         progress.start("Preparing the first laptop turn");
         const deadline = Date.now() + 30000;
         while (true) {
@@ -1328,22 +1327,23 @@ export async function handleClientCommand(argv: string[]): Promise<boolean> {
       progress.stop();
       session = await selectSession(sessions, positional[0], command === "monitor");
     }
+    const nativeTransport = command !== "monitor" && session.runtime?.nativeUi ? requireDirect(transport) : undefined;
     if (command === "resume" && session.workspace && session.runtime?.nativeUi === "codex" && me.role === "owner") {
       const info = await api.json<{ sessionId?: string }>(`/sessions/${session.id}/native`);
       emptyLaptopPrompt = !info.sessionId;
     }
-    if (session.runtime?.nativeUi && command !== "monitor" && !emptyLaptopPrompt) {
+    if (nativeTransport && !emptyLaptopPrompt) {
       if (me.role !== "owner") throw new Error("Pair an owner device to open the native frontend");
-      await (session.runtime.nativeUi === "codex" ? attachNativeCodex : attachNativeOpenCode)(config, session, Boolean(options["--takeover"]));
+      await (session.runtime?.nativeUi === "codex" ? attachNativeCodex : attachNativeOpenCode)(nativeTransport, session, Boolean(options["--takeover"]));
     } else {
       if (options["--takeover"]) throw new Error("--takeover applies to local native UI sessions. Use the terminal's control command for this session.");
       if (options["--local-ui"] && !providers.has(command)) throw new Error("This existing session retains its original terminal. Native UI requires a session created with --local-ui.");
-      await attach(config, path, me, session, command === "monitor", providers.has(command));
+      await attach(api, config, path, me, session, command === "monitor", providers.has(command));
     }
   } catch (error) {
     progress.stop();
     console.error(`[Infinite] ${error instanceof Error ? error.message : "Client operation failed"}`);
     process.exitCode = 1;
-  } finally { progress.stop(); }
+  } finally { if (transport?.kind === "relay") transport.remote.close(); progress.stop(); }
   return true;
 }

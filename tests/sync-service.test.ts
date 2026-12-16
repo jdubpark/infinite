@@ -21,7 +21,7 @@ test("the detached sync service pushes edits, stays pending while a session runs
   try {
     writeFileSync(join(laptop, "app.ts"), "one\n");
     await new Promise<void>(resolve => server.listen(join(laptop, "lsp.sock"), resolve));
-    const started = await startSyncService({ origin: host.origin, token: host.tokens.owner, projectId: "rehearsal", root: laptop, stateFile, storeDir });
+    const started = await startSyncService({ kind: "direct", origin: host.origin, token: host.tokens.owner, projectId: "rehearsal", root: laptop, stateFile, storeDir });
     assert.deepEqual(started.skipped, { count: 1, paths: ["lsp.sock"] });
     const state = readSyncState(stateFile)!;
     assert.ok(state.pid > 0);
@@ -51,7 +51,7 @@ test("the detached sync service pushes edits, stays pending while a session runs
     assert.equal(stopSyncService(stateFile), true);
     assert.equal(existsSync(stateFile), false);
     await waitFor(async () => { try { process.kill(state.pid, 0); return true; } catch { return false; } }, alive => alive === false, 10000);
-    const restarted = await startSyncService({ origin: host.origin, token: host.tokens.owner, projectId: "rehearsal", root: laptop, stateFile, storeDir });
+    const restarted = await startSyncService({ kind: "direct", origin: host.origin, token: host.tokens.owner, projectId: "rehearsal", root: laptop, stateFile, storeDir });
     assert.equal(restarted.skipped.count, 1);
     const restartedState = readSyncState(stateFile)!;
     assert.equal(restartedState.publisherId, state.publisherId, "normal daemon shutdown keeps its publisher identity for the next process");
@@ -77,7 +77,7 @@ test("a first upload that outlasts the startup inactivity bound completes while 
   host.projectSync.commit = (async (...args: Parameters<typeof commit>) => { await delay(3 * bound); return commit(...args); }) as typeof commit;
   try {
     const started = Date.now();
-    await startSyncService({ origin: host.origin, token: host.tokens.owner, projectId: "rehearsal", root: laptop, stateFile, storeDir: join(root, "sync", "rehearsal-store"), startupInactivityMs: bound });
+    await startSyncService({ kind: "direct", origin: host.origin, token: host.tokens.owner, projectId: "rehearsal", root: laptop, stateFile, storeDir: join(root, "sync", "rehearsal-store"), startupInactivityMs: bound });
     assert.ok(Date.now() - started > 3 * bound, "the first upload outlasted the inactivity bound");
     assert.equal(readFileSync(join(host.config.projects[0].path, "d1/f99.txt"), "utf8"), "1:99\n");
   } finally {
@@ -95,7 +95,7 @@ test("failed commits back off, and a lasting apply failure holds the content unt
   const detail = async () => (await host.fetchApi("/projects/rehearsal")).body.sync;
   try {
     writeFileSync(join(laptop, "app.ts"), "one\n");
-    await startSyncService({ origin: host.origin, token: host.tokens.owner, projectId: "rehearsal", root: laptop, stateFile, storeDir: join(root, "sync", "rehearsal-store") });
+    await startSyncService({ kind: "direct", origin: host.origin, token: host.tokens.owner, projectId: "rehearsal", root: laptop, stateFile, storeDir: join(root, "sync", "rehearsal-store") });
 
     const attempts: number[] = [];
     host.projectSync.commit = (async () => { attempts.push(Date.now()); throw new ProjectSyncError("The host is busy", "apply-failed", 409, "other"); }) as typeof commit;
@@ -106,7 +106,7 @@ test("failed commits back off, and a lasting apply failure holds the content unt
     stopSyncService(stateFile);
     host.projectSync.commit = commit;
 
-    await startSyncService({ origin: host.origin, token: host.tokens.owner, projectId: "rehearsal", root: laptop, stateFile, storeDir: join(root, "sync", "rehearsal-store") });
+    await startSyncService({ kind: "direct", origin: host.origin, token: host.tokens.owner, projectId: "rehearsal", root: laptop, stateFile, storeDir: join(root, "sync", "rehearsal-store") });
     chmodSync(host.root, 0o500);
     writeFileSync(join(laptop, "app.ts"), "three\n");
     const failed = await waitFor(detail, sync => sync.pendingGeneration?.reason === "apply-failed", 20000);
@@ -133,7 +133,7 @@ test("a refused device key fails startup and leaves no service state behind", { 
   const stateFile = join(root, "sync", "rehearsal.json");
   try {
     writeFileSync(join(laptop, "app.ts"), "one\n");
-    await assert.rejects(startSyncService({ origin: host.origin, token: "x".repeat(43), projectId: "rehearsal", root: laptop, stateFile, storeDir: join(root, "sync", "rehearsal-store") }),
+    await assert.rejects(startSyncService({ kind: "direct", origin: host.origin, token: "x".repeat(43), projectId: "rehearsal", root: laptop, stateFile, storeDir: join(root, "sync", "rehearsal-store") }),
       /did not complete its first upload\. Nothing was applied on the host\. Host refused sync \(401\): \S/);
     assert.equal(existsSync(stateFile), false);
     assert.equal((await host.fetchApi("/projects/rehearsal")).body.sync.lastSyncedAt, undefined);
@@ -156,7 +156,7 @@ test("a state file naming another live process is stale: stop leaves that proces
     assert.equal(stopSyncService(stateFile), false, "a pid that is not a sync service is not a running service");
     assert.equal(existsSync(stateFile), false);
     recordOther();
-    await startSyncService({ origin: host.origin, token: host.tokens.owner, projectId: "rehearsal", root: laptop, stateFile, storeDir: join(root, "sync", "rehearsal-store") });
+    await startSyncService({ kind: "direct", origin: host.origin, token: host.tokens.owner, projectId: "rehearsal", root: laptop, stateFile, storeDir: join(root, "sync", "rehearsal-store") });
     const state = readSyncState(stateFile)!;
     assert.notEqual(state.pid, other.pid);
     assert.equal(stopSyncService(stateFile), true);

@@ -6,6 +6,8 @@ export const SPRITE_HOME = "/home/agent";
 export const SPRITE_WORK = SPRITE_HOME + "/work";
 export const SPRITE_TMP = SPRITE_HOME + "/tmp";
 export const SPRITE_SCRIPT_SHELL = SPRITE_HOME + "/.infinite/bin/sh";
+export const SPRITE_CODEX = SPRITE_HOME + "/.local/bin/codex";
+export const CODEX_EXEC_ARGV = [SPRITE_CODEX, "exec-server", "--listen", "stdio"] as const;
 export const SPRITE_PATH = SPRITE_HOME + "/.infinite/bin:" + SPRITE_HOME + "/.local/bin:/usr/local/bin:/usr/bin:/bin";
 
 const accountId = z.int().positive().max(0x7fffffff);

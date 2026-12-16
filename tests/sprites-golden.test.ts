@@ -6,9 +6,9 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { GoldenSprites } from "../packages/host/src/sprites/golden.js";
+import { GoldenSprites, goldenKey } from "../packages/host/src/sprites/golden.js";
 import { SpriteLaunches } from "../packages/host/src/sprites/launch-operation.js";
-import { SPRITE_HOME, SPRITE_PATH, SPRITE_SCRIPT_SHELL, SPRITE_WORK } from "../packages/host/src/sprites/launch-spec.js";
+import { CODEX_EXEC_ARGV, SPRITE_CODEX, SPRITE_HOME, SPRITE_PATH, SPRITE_SCRIPT_SHELL, SPRITE_WORK } from "../packages/host/src/sprites/launch-spec.js";
 import { SpriteLaunchStore } from "../packages/host/src/sprites/launch-store.js";
 import { MemberImages } from "../packages/host/src/sprites/member-source.js";
 import type { TeamCommand } from "../packages/host/src/team-types.js";
@@ -313,4 +313,45 @@ test("a warm stop event cannot confirm a cold golden stop", async t => {
   state.stopEvent = { type: "sprite_stopped", status: "warm_stopped" };
   await assert.rejects(build(), /golden stop failed/);
   assert.deepEqual(reopen().ledger.records().map(record => record.state), ["retiring"]);
+});
+
+const codexVersion = "0.177.1";
+const withoutCodexKey = "a2d4382266fc4269dafd25c8c6f2c881fe055d61627350a34ff2006876fac427";
+
+test("a configured Codex version installs the CLI as the agent user after the Claude steps and before agy", async t => {
+  const { host, installation, config, commands } = await fixture(t);
+  await host.gate.refresh();
+  const golden = new GoldenSprites(host, installation, { ...config.golden!, codexVersion });
+  const result = await golden.ensure({ ...image, agy: { version: "1.5.30", installer: ["install-agy", "{version}"] } }, () => Readable.from(["golden-bundle"]));
+  assert.equal(result.status, "ready");
+  const at = (match: (argv: string[]) => boolean) => commands.findIndex(command => match(command.argv));
+  const claude = at(argv => argv.includes("claude") && argv.includes(image.claudeVersion) && argv[0] === "/bin/sh");
+  const install = at(argv => argv.includes("@openai/codex@" + codexVersion));
+  const check = at(argv => argv.includes(SPRITE_CODEX) && argv.includes(codexVersion));
+  const agy = at(argv => argv[0] === "install-agy");
+  assert.ok(claude >= 0 && claude < install && install < check && check < agy);
+  assert.deepEqual(commands[install].argv, ["npm", "install", "-g", "--prefix", SPRITE_HOME + "/.local", "@openai/codex@" + codexVersion]);
+  assert.equal(commands[install].user, "agent");
+  assert.equal(commands[check].user, "agent");
+  assert.equal(commands[check].argv.at(-2), SPRITE_CODEX);
+  assert.equal(commands[check].argv.at(-1), codexVersion);
+  assert.deepEqual(CODEX_EXEC_ARGV, [SPRITE_CODEX, "exec-server", "--listen", "stdio"]);
+  assert.equal(SPRITE_CODEX, SPRITE_HOME + "/.local/bin/codex");
+});
+
+test("without a Codex version the build mentions no Codex install", async t => {
+  const { build, commands } = await fixture(t);
+  await build();
+  const text = JSON.stringify(commands);
+  assert.ok(!text.includes("@openai/codex"));
+  assert.ok(!text.includes(SPRITE_CODEX));
+});
+
+test("the Codex version changes the golden key and an unset version keeps the earlier key", () => {
+  const pinned = { ...image, runtimeDigest: "a".repeat(64) };
+  assert.equal(goldenKey(pinned), withoutCodexKey);
+  const withCodex = goldenKey({ ...pinned, codexVersion });
+  assert.notEqual(withCodex, withoutCodexKey);
+  assert.notEqual(goldenKey({ ...pinned, codexVersion: "0.177.2" }), withCodex);
+  assert.throws(() => goldenKey({ ...pinned, codexVersion: "latest" }));
 });

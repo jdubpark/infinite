@@ -11,6 +11,7 @@ const version = z.string().regex(/^\d+\.\d+\.\d+$/);
 export const goldenToolchainSchema = z.strictObject({
   nodeVersion: version.default("22.23.1"),
   claudeVersion: version,
+  codexVersion: version.optional(),
   agy: z.strictObject({
     version,
     installer: z.array(z.string().min(1)).min(1).refine(argv => argv.some(arg => arg.includes("{version}"))),

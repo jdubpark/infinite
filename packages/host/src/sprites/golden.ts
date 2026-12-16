@@ -34,10 +34,10 @@ export type GoldenResult =
   | { status: "held"; cause: SpriteHoldCause; reason: string };
 
 export function goldenKey(input: GoldenInput): string {
-  const { projectId, setup, setupDigest, runtimeDigest, nodeVersion, claudeVersion, agy } = image.parse(input);
+  const { projectId, setup, setupDigest, runtimeDigest, nodeVersion, claudeVersion, codexVersion, agy } = image.parse(input);
   return createHash("sha256").update(JSON.stringify([
     recipeVersion, projectId, setup?.command, setup?.args, setupDigest, runtimeDigest,
-    nodeVersion, claudeVersion, agy?.version, agy?.installer,
+    nodeVersion, claudeVersion, agy?.version, agy?.installer, ...codexVersion ? [codexVersion] : [],
   ])).digest("hex");
 }
 

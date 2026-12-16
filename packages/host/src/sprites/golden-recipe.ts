@@ -2,7 +2,7 @@ import type { Readable } from "node:stream";
 import { retrySprite, SpritesHttpError } from "./api.js";
 import type { GoldenBuild } from "./golden.js";
 import { bootRoot as root, homeCommand, lockdownCommand } from "./guest-boot.js";
-import { SPRITE_HOME, SPRITE_PATH, SPRITE_SCRIPT_SHELL, SPRITE_WORK, spriteUserSchema, type SpriteUser } from "./launch-spec.js";
+import { SPRITE_CODEX, SPRITE_HOME, SPRITE_PATH, SPRITE_SCRIPT_SHELL, SPRITE_WORK, spriteUserSchema, type SpriteUser } from "./launch-spec.js";
 import { fetchBundle, syncNpmShell } from "./seed.js";
 import { SpriteExecError, type SpriteCommand, type SpriteExecResult, type SpritesApi } from "./types.js";
 
@@ -155,6 +155,12 @@ export async function buildGolden(
   ]);
   await run("Claude version", agent, shell(checkVersion, "claude", input.claudeVersion));
   await run("Claude first run", agent, ["node", "-e", claudeFirstRun]);
+  if (input.codexVersion) {
+    await run("Codex install", agent, [
+      "npm", "install", "-g", "--prefix", `${SPRITE_HOME}/.local`, `@openai/codex@${input.codexVersion}`,
+    ]);
+    await run("Codex version", agent, shell(checkVersion, SPRITE_CODEX, input.codexVersion));
+  }
   if (input.agy) {
     const { installer, version } = input.agy;
     await run("agy install", agent, installer.map(arg => arg.replaceAll("{version}", version)));

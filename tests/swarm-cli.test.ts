@@ -77,7 +77,7 @@ test("color frames draw the shared sprites as half-blocks and blink the needs-yo
   assert.notDeepEqual(lead(0), lead(2));
 
   const board = boardOf(snapshot, "search-index", { color: "truecolor" });
-  assertSprite(board, 1, 0, monkeyPixels("orchestrator", monkeyFur(0), "working", 0));
+  assertSprite(board, 0, 0, monkeyPixels("orchestrator", monkeyFur(0), "working", 0, "mini"));
   const rosterTop = board.findIndex(line => strip(line).startsWith("Roster ·")) + 1;
   assertSprite(board, 5, rosterTop, monkeyPixels("orchestrator", monkeyFur(0), "working", 0, "mini"));
   assertSprite(board, 5 + 47, rosterTop, monkeyPixels("member", monkeyFur(1), "working", 0, "mini"));

@@ -42,6 +42,7 @@ const GOLD: Rgb = MONKEY_COLORS.banana;
 const BARK: Rgb = MONKEY_COLORS.bark[2];
 const LEAF: Rgb = MONKEY_COLORS.leaf[1];
 const MINI_CELLS = 7;
+const MINI_ROWS = 2;
 const MINI_ROOM = 24;
 const SEAT_MIN = 36;
 const SEAT_MAX = 56;
@@ -53,8 +54,6 @@ const CHIP_ROOM = 6;
 const CHIP_TINT = 0.8;
 const TITLE_MIN = 16;
 const BRANCH_ROOM = 16;
-const HERO_CELLS = 21;
-const HERO_ROWS = 6;
 const TASK_ROWS = 8;
 const POST_ROWS = 8;
 const MESSAGE_ROWS = 12;
@@ -102,7 +101,7 @@ function drawRoster(canvas: Canvas, x: number, y: number, monkeys: readonly Monk
   const left = x + 3, room = Math.max(1, canvas.width - left);
   const columns = Math.max(1, Math.min(seats.length, Math.floor(room / (frame.plain ? PLAIN_SEAT_MIN : SEAT_MIN))));
   const span = Math.max(1, Math.min(frame.plain ? PLAIN_SEAT_MAX : SEAT_MAX, Math.floor(room / columns)));
-  const height = frame.plain ? 1 : 2;
+  const height = frame.plain ? 1 : MINI_ROWS;
   const groups = Math.ceil(seats.length / columns) + quiet.length;
   let at = y, drawn = 0;
   let focus = undefined as Range | undefined;
@@ -359,19 +358,20 @@ export function boardFrame(board: SwarmBoard, options: BoardFrameOptions): strin
     write(body, 0, y + 1, [{ text: label, bold: true }, ...tags([extra])]);
     return y + 2;
   };
-  const hero = !frame.plain && frame.width >= 64 ? board.hero : undefined;
-  const x = hero ? HERO_CELLS : 0;
-  let y = hero ? 1 : 0;
-  if (hero) sprite(body, 1, 0, monkeyPixels("orchestrator", monkeyFur(hero.fur), hero.agent.state, frame.tick));
+  const hero = !frame.plain && frame.width >= MINI_ROOM ? board.hero : undefined;
+  const x = hero ? MINI_CELLS + 1 : 0;
+  let y = 0;
+  if (hero) sprite(body, 0, 0, monkeyPixels("orchestrator", monkeyFur(hero.fur), hero.agent.state, frame.tick, "mini"));
   write(body, x, y, [
     { text: "Swarm ", fg: BLUE, bold: true }, { text: `"${board.title}"`, bold: true },
     ...(board.branch ? [{ text: " · branch ", dim: true }, { text: board.branch, fg: GREEN }] : []),
     ...tags([plural(board.posts.length, "post"), board.cost]),
   ]);
   y += 1;
-  if (board.unit) { write(body, x, y, track(board.unit, frame, frame.width - x)); y += 1; }
-  if (board.facts.length) { put(body, x, y, board.facts.join(" · "), { dim: true }); y += 1; }
-  y = Math.max(noteLine(body, x, y, board.stop, frame), hero ? HERO_ROWS : 0);
+  const facts = tags(board.facts);
+  if (board.unit) { write(body, x, y, [...track(board.unit, frame, frame.width - x - spanWidth(facts)), ...facts]); y += 1; }
+  else if (facts.length) { put(body, x, y, board.facts.join(" · "), { dim: true }); y += 1; }
+  y = Math.max(noteLine(body, x, y, board.stop, frame), hero ? MINI_ROWS : 0);
 
   y = section(y, "Overview", board.progress);
   for (const text of wrap(board.objective, frame.width - 2, 2)) { put(body, 2, y, text, { dim: true }); y += 1; }

@@ -212,7 +212,10 @@ TEAM_ID` opens the same board directly. `l` opens the selected member's log in
 `infinite team watch`. When that view exits, the home screen returns with the
 same member selected.
 
-The team board shows four sections under the title line. Overview lists the
+The team board starts with a header of at most three rows beside the project
+manager's small monkey. The rows are the title with the git branch, the stage
+track with any hold word, and the team's note. Four sections follow. Overview
+lists the
 objective and each task with its status and owner. Roster shows the members in
 the same seats and folded rows as the home screen, and prints one detail line
 for the selected member. Posts lists the
@@ -228,7 +231,7 @@ not have the team, the board closes and the home screen says so. Any other
 failed board read leaves the board open, and the rest of the swarm keeps
 refreshing.
 
-`a` answers the open decision of the selected section or of the open team
+`a` answers the open decision of the selected block or of the open team
 board. The `a answer` key and the `[a] answer` hint appear only when the host's
 decision queue lists that decision and your key may answer it. A mission
 decision needs an owner key, and a team decision needs an owner or controller

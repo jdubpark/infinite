@@ -286,6 +286,30 @@ test("a selected seat is inverse in color and marked in plain text, and a folded
   assert.match(first, /^ {2}┣━ \[RV ● working\]▸ reviewer 6 · Opus xhigh · now\n {2}┣━ ✓ 4 reported {2}SC IM IM IN\n {2}┗━ ■ 1 stopped {2}PM♛\n {2}▸ Reviewer · reviewer 6 · working · /m);
 });
 
+test("the team board header takes at most three rows beside the mini orchestrator and keeps the hold word on the stage row", () => {
+  const snapshot = snapshotOf(swarmFixture(NOW));
+  const mini = monkeyPixels("orchestrator", monkeyFur(0), "working", 0, "mini");
+  const board = boardOf(snapshot, "search-index", { color: "truecolor" });
+  assertSprite(board, 0, 0, mini);
+  assert.deepEqual(board.map(strip).slice(0, 5), [
+    '▀▄▀▀▀▄▀ Swarm "search-index" · branch infinite/search-index · 3 posts · $1.70',
+    "▀▀▀▀▀▀▀ stage plan › scout › build › integ › check › review › ship",
+    "        ▸ Implementer (implementer 3) is waiting for you in its session.",
+    "─".repeat(100),
+    "Overview · 0 of 4 tasks integrated",
+  ]);
+  const quiet = boardOf(snapshot, "payments", { color: "truecolor" }).map(strip);
+  assert.deepEqual([quiet[0], quiet[2], quiet[3]], ['▀▄▀▀▀▄▀ Swarm "payments" · branch infinite/payments · 3 posts · $1.22', "─".repeat(100), "Overview · 2 of 2 tasks integrated"]);
+  assertSprite(boardOf(snapshot, "search-index", { color: "truecolor", width: 60 }), 0, 0, mini);
+  assert.ok(strip(boardOf(snapshot, "search-index", { color: "truecolor", width: 23 })[0]!).startsWith('Swarm "search-ind'));
+
+  for (const [width, stages] of [[100, "stage plan › scout › (build) › integ › check › review › ship · needs input"], [70, "stage (build) 3/7 · needs input"]] as const) {
+    const held = boardOf(snapshot, "fix-login", { width });
+    assert.deepEqual([held[0], held[1], held[3]], ['Swarm "fix-login" · branch infinite/fix-login · 3 posts · $0.81', stages, "─".repeat(width)]);
+    assert.match(held[2]!, /^▸ /);
+  }
+});
+
 test("←→ on the home screen selects a seated member, Enter opens the board on it, and a member that stops loses the selection", async () => {
   const fixture = withoutPrompt(swarmFixture(Date.now()));
   const team = teamOf(fixture, "fix-login"), other = teamOf(fixture, "search-index");

@@ -64,7 +64,7 @@ export async function launcherFixture(t: TestContext, projectBase?: string, laun
   slots.projectContexts.setContext(projectId, context.text, 0);
   const state = { ready: true, failCreate: false, events: [] as string[], saves: [] as TeamMember[],
     records: [] as TeamRun[], operations: 0, operation: undefined as Promise<void> | undefined,
-    sessions: [] as TeamLaunchScope[], emitted: [] as { kind: string; keyParts: readonly (string | number)[]; ids: object; data: Record<string, unknown> }[], hosts: [] as Provider[], limits: [] as ProviderLimit[], beforeHost: async (_member: TeamMember) => {} };
+    sessions: [] as TeamLaunchScope[], sessionSaves: [] as { memberId: string; saved: TeamMember | undefined; live: TeamMember["contextPack"]; header: TeamLaunchScope }[], emitted: [] as { kind: string; keyParts: readonly (string | number)[]; ids: object; data: Record<string, unknown> }[], hosts: [] as Provider[], limits: [] as ProviderLimit[], beforeHost: async (_member: TeamMember) => {} };
   const sprites = {
     ...f.host, config: f.config, plans: new MemberPlans(f.dir, f.key), operations: new SpriteLaunches(f.host, new SpriteLaunchStore(f.dir, f.key), options),
     bindMembers(sources: LaunchOptions) { Object.assign(options, sources); },
@@ -125,6 +125,7 @@ export async function launcherFixture(t: TestContext, projectBase?: string, laun
         assert.ok(target);
         assert.equal(args[2], target.cwd);
         const header: TeamLaunchScope = args[6] ?? {};
+        state.sessionSaves.push({ memberId: target.memberId, saved: structuredClone(state.records.at(-1)?.members.find(other => other.memberId === target.memberId)), live: structuredClone(target.contextPack), header });
         assert.equal(header.sprite?.name, target.sprite?.name);
         if (header.sprite) assert.equal(sprites.operations.store.get({ kind: "team-member", runId: team.runId, memberId: target.memberId })?.phase, "started");
         else {

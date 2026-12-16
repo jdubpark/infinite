@@ -115,7 +115,7 @@ export function buildKeymapContext(
 ): KeymapContext {
   const deep = currentDeepView(state);
   const activeDecision = activeQueueDecision(state.decisions);
-  const inDecisionView = isDecisionSurfaceActive(state) && activeDecision !== null;
+  const inDecisionView = isDecisionSurfaceActive(state) && Boolean(activeDecision);
   const hasNativeTerminalTarget =
     deep?.kind === "session"
     || (deep?.kind === "team" && Boolean(state.teamView.selectedMemberId))

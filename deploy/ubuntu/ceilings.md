@@ -68,7 +68,7 @@ Source: the Codex managed-configuration and config documentation.
 | --- | --- | --- |
 | `allowed_sandbox_modes = ["read-only", "workspace-write"]` | A session that runs with `danger-full-access`. The client falls back to a compatible value and notifies the user. | Approval policy. The host still passes its own approval settings. |
 
-This key is the legacy form. It limits `sandbox_mode`. The docs prefer permission profiles for Codex 0.138.0 or later. The host does not set `sandbox_mode` itself in its launch code. The key clamps whatever mode the CLI resolves, including a `-c` override, and also a permission profile: Codex maps the selected profile to a sandbox mode and checks that mode against this list.
+This key is the legacy form. It limits `sandbox_mode`. The docs prefer permission profiles for Codex 0.138.0 or later. The host still sets no `sandbox_mode`. For Codex team roles other than implementer and integrator, it removes mode selectors and sets `default_permissions` to a custom profile, which the ceiling still clamps through the mode Codex maps it to. Doctor's profile line reads only the configured arguments. The key clamps whatever mode the CLI resolves, including a `-c` override, and also a permission profile: Codex maps the selected profile to a sandbox mode and checks that mode against this list.
 
 Checked against `codex-cli` 0.169.0 on 2026-11-15, through the installed file on Ubuntu 24.04 (arm64 container), as an agent account with no login:
 

@@ -408,7 +408,7 @@ Runs also mirror their reports, integrations, check results, and owner direction
 
 Member entry tools are off by default. `config.teams.blackboard.tools` turns them on. The switch has no default, and it is part of the routine digest, so a routine blocks when it changes. A run pins the switch at creation only when it is `true` and the evidence store is ready. A run created otherwise keeps today's prompts and context files for its whole life. With the switch on, project managers, scouts, implementers, integrators, and reviewers get three tools: `entry_post`, `entry_list`, and `entry_get`. A post is one of `contract`, `finding`, `blocker`, or `handoff`, and a handoff needs the author's own task. Every member entry is a claim by its member, and it never changes an assignment, a scope, or the reporting rules. The session worker refuses a post that holds a private key, a known access token shape, the member's hook token or hook address, or a credential the host gave the session (a GitHub grant, an egress proxy password); the refusal names the field and never repeats the text. Caps per attempt: 20 posts and 64 KiB of bodies, 12 KiB per body, 16 KiB per request, and 256 KiB served across reads, with 200 read calls. A run holds at most 400 member entries. A member's context file carries a digest of at most 4,096 bytes. The owner withdraws an entry with `infinite team entry TEAM_ID ENTRY_ID withdraw`. Members then stop listing and getting it, and the owner still reads its body. The member tools declare their result types in `tools/list`, so a member's program can read a result's fields without printing it first. Each write result also carries its receipt sentence in `message`, because some clients show the model only the structured result.
 
-The host adds no `--allowedTools` for Claude members. The entry tools follow the profile's permission mode, as `report` does. A Claude profile whose own arguments set an allow-list must name `mcp__infinite_team__entry_post`, `mcp__infinite_team__entry_list`, and `mcp__infinite_team__entry_get`, or the provider refuses the three tools.
+Claude team launches pass `--allowedTools mcp__infinite_team`. That rule allows the tools the host's team server lists for the assignment: `report` (`mission_report` for mission coordinators), and the three entry tools only when they are on. A profile's own allow list no longer needs to name them. Codex launches approve the same tools through `approval_mode` in the launch's MCP server configuration.
 
 ## Workspace retention
 
@@ -1868,6 +1868,28 @@ member must reuse matching branches, pull requests and confirmed results before
 considering any new action. A changed baseline still needs a fresh
 implementation and review; this action does not waive checks, reconcile edited
 files, or expand provider access.
+
+### Read-only commands for delivery members
+
+A Claude delivery member launches with these `--allowedTools` rules, so it does
+not ask the owner before reading its own context or the state of its pull
+request:
+
+- `Read(./.git/infinite-team-context.json)`, and the same file by absolute path
+  when the working copy's path holds only letters, digits and `._/-`.
+- `Bash(cat .git/infinite-team-context.json)`.
+- `Bash(git ls-remote https://github.com/*)`, and the same with `--heads`,
+  `--branches`, `--tags` or `--refs` before the URL.
+- `Bash(gh pr view:*)`, `Bash(gh pr list:*)` and `Bash(gh pr checks:*)`.
+
+None of these rules admits a write command. A push, a merge, a pull request
+edit and every other `git` or `gh` call still prompt as before, and a prompt the
+owner must answer still reaches the owner. The merge gate does not change.
+
+Codex 0.159.2 has no per-launch command rule. Allowing `git ls-remote` and
+`gh pr` reads there would need network access, and network access would also
+admit pushes and merges, so a Codex delivery member's reads still ask. OpenCode
+and Antigravity delivery launches are unchanged.
 
 ### Restart-interrupted verification
 
@@ -3939,6 +3961,30 @@ network, listeners, IPC, or Git metadata access. The host runs the accepted chec
 after integration. An obsolete report-only reviewer cannot approve a later
 prompt or block another review merely because its shutdown is unavailable.
 
+The full scratch path under the team workspace can be too long for a Unix
+socket. At each host launch the host also links the scratch directory from a
+short path, `/tmp/infinite-UID/` plus 12 hex characters (UID is the host
+account's numeric user ID). The link is made again at every launch and is not
+removed with the run. It gives the same access as the scratch directory, and
+under one shared agent account, members are separated by path only. The host
+adds a paragraph to the launch prompt for each member that has a scratch
+directory. It names the short path and tells the member to set `TMPDIR` to it
+for tools that create sockets; the host does not set the variable itself. It
+also says how to run focused tests on this host: directly in the checkout, one
+test file at a time, with `HOME` in the scratch directory when a test writes
+there, even where the repository's instructions send tests to a cloud runner or
+a container the session cannot reach. The member says so in its report. The
+paragraph adds that the host runs the configured checks on the integrated
+result, and, when delivery merges, that the repository's required GitHub status
+checks must pass on the reviewed head. A Claude delivery member's paragraph also
+lists its read-only commands (see [Read-only commands for delivery
+members](#read-only-commands-for-delivery-members)). The paragraph is appended
+when the session starts. It is not part of the stored prompt or of the request's
+fingerprint, and it is limited to 4,096 bytes. If the short path cannot be
+made, the paragraph leaves out the path. Sprite members, replay members and the
+permission coordinator do not receive it. Permission source collection still
+reads only the scratch path, never the short path.
+
 Workspace trust, persistent allow rules, ambiguous prompts and unsupported native
 requests are never delegated; trust prompts disappear only when the owner trusts
 the team roots. A coordinator that itself needs permission
@@ -4514,6 +4560,12 @@ member would load what an earlier member wrote. A repository's own
 `CLAUDE.md` instructions still load. A profile
 that sets `--setting-sources` cannot launch a Claude team role.
 
+The host's settings layer for these launches also sets `attribution.commit` and
+`attribution.pr` to empty strings, so commits and pull requests that members
+write carry no tool attribution. A profile that supplies its own `--settings`,
+in a launch where the host writes no settings layer, keeps its own attribution
+setting.
+
 A trusted Codex launch loads the repository's `.codex` configuration: its
 settings, hooks and exec policy, and MCP servers whose commands run outside the
 command sandbox. A member that commits one would change how every later Codex
@@ -4526,6 +4578,30 @@ repository to start Codex members there. The check runs just before each
 launch. It does not cover a file written between the check and Codex's start,
 the agent account's own Codex configuration, or a managed Codex configuration
 that sets other root markers.
+
+The host also shapes the sandbox of each Codex member by role:
+
+- Implementers and integrators keep the mode their profile sets and get
+  `--add-dir` with their scratch directory. Codex ignores `--add-dir` when the
+  mode resolves to read-only.
+- For every other role, the host removes mode selectors (`--sandbox`, `-s` and a
+  `sandbox_mode` override) and any `default_permissions` override, then sets
+  the permission profile `infinite_member`. It reads the whole disk and writes
+  only the member's scratch directory. The checkout, its `.git` folder, `/tmp`
+  and `TMPDIR` are read-only. This lets a reviewer run a focused test or a proof
+  script without a prompt, and still keeps its checkout unchanged.
+- Network stays off unless the removed selector was `workspace-write` and the
+  profile also set `sandbox_workspace_write.network_access=true`. Then the
+  profile turns network on.
+- The profile replaces a mode or profile chosen in the agent account's Codex
+  configuration or by a `--profile` layer.
+- A profile that passes `--dangerously-bypass-approvals-and-sandbox`, `--yolo`
+  or `--approve-for-me` is left as configured. Permission coordinators and
+  mission coordinators are not changed.
+- Observed on `codex-cli` 0.159.2, with a `codex sandbox` command that uses this
+  profile: writes to the scratch directory succeed, writes to the checkout and
+  to `/tmp` fail as read-only, and a Unix socket bind fails with "Operation not
+  permitted" while network is off.
 
 Review a run's changes to `.codex`, `.claude` and `.mcp.json` before merging
 them: they apply to whoever opens the repository next. Tool permission prompts,

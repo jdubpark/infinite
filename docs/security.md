@@ -47,7 +47,10 @@ settings, hooks and MCP servers that an earlier member committed do not reach
 it. That check runs just before the launch, so a file written in the moment
 between the check and Codex's start is not caught. Both checks cover what the
 repository carries, not the agent account's own provider configuration, which
-any agent-account process can edit. Headless OpenCode
+any agent-account process can edit. The host's own allow rules for team members cover only the team server's
+tools and, for a Claude delivery member, the read-only commands listed in
+[teams](teams.md#read-only-commands-for-delivery-members). Every other call
+prompts as before, and a prompt the owner must answer still reaches the owner. Headless OpenCode
 rejects unmet permissions instead of providing an interactive approval flow. Profile `dataUse` labels disclose
 configured contributor use without changing provider terms or retention. See
 [Goals and agent teams](teams.md) for scope, routing, limits, and recovery.

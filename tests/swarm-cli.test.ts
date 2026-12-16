@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { AGENT_STATES, MONKEY_COLORS, STATE_LABEL, STATE_MARK, buildSwarm, findUnit, monkeyFur, monkeyPixels, type PixelGrid } from "@infinite/attention/swarm";
+import { AGENT_STATES, MONKEY_COLORS, STATE_LABEL, STATE_MARK, buildSwarm, findUnit, monkeyFur, monkeyPixels } from "@infinite/attention/swarm";
 import { cells, colorDepth } from "../packages/host/src/swarm-canvas.js";
 import { handleSwarmClientCommand, swarmScreen } from "../packages/host/src/swarm-cli.js";
-import { boardFrame, homeFrame, noticeFrame, type BoardFrameOptions, type SwarmAnswerPanel, type SwarmFrameOptions } from "../packages/host/src/swarm-render.js";
-import { swarmBoard, swarmHome, type SwarmSnapshot } from "../packages/host/src/swarm-view.js";
-import { swarmFixture, type SwarmFixture } from "./fixtures/web-swarm-data";
+import { boardFrame, homeFrame, noticeFrame, type SwarmAnswerPanel, type SwarmFrameOptions } from "../packages/host/src/swarm-render.js";
+import { swarmBoard, swarmHome } from "../packages/host/src/swarm-view.js";
+import { swarmFixture } from "./fixtures/web-swarm-data";
 import {
-  BOARD_ANSWER_KEYS, BOARD_KEYS, HOME_ANSWER_KEYS, HOME_KEYS, LEAVE_SCREEN, NOW, QUESTION, SENT_WARNING, STALE,
-  at, branched, entriesOf, hostApi, override, queueOf, sleep, strip, teamOf, waitUntil, withScreen, withTerminal, withoutPrompt,
+  BOARD_ANSWER_KEYS, BOARD_KEYS, HOME_ANSWER_KEYS, HOME_KEYS, LEAVE_SCREEN, MISSION_ANSWER_KEYS, MISSION_KEYS, NOW, QUESTION, SENT_WARNING, STALE,
+  assertSprite, at, blockOf, boardOf, entriesOf, homeOf, hostApi, override, pixelsOf, sleep, snapshotOf, strip, teamOf, waitUntil, withScreen, withTerminal, withoutPrompt,
 } from "./swarm-harness.js";
 
 const WATCH_LEAVE = "\x1b[?25h\x1b[?1049l";
@@ -17,6 +17,7 @@ const WIDE_GLYPH = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Scr
 const JOINING = /^[\p{Mn}\p{Me}\p{Cf}]$/u;
 const count = (text: string, needle: string) => text.split(needle).length - 1;
 const chips = (text: string) => Array.from(text.matchAll(/\[[A-Z]{2} /g)).length;
+const folded = (text: string) => Array.from(text.matchAll(/^ *[┣┗]━ [✓■] (\d+) (?:reported|stopped)/gm)).reduce((sum, match) => sum + Number(match[1]), 0);
 const terminalListeners = () => [process.stdin.listenerCount("data"), process.stdout.listenerCount("resize"), ...["SIGINT", "SIGTERM", "SIGHUP"].map(signal => process.listenerCount(signal))];
 const signalTo = (signal: NodeJS.Signals) => { (process.listeners(signal).at(-1) as (name: string) => void)(signal); };
 
@@ -29,100 +30,61 @@ function cellsOf(line: string): number {
   return width;
 }
 
-function snapshotOf(fixture: SwarmFixture, extra: Partial<SwarmSnapshot> = {}): SwarmSnapshot {
-  const { sessions, teams, missions, now } = branched(fixture);
-  return { model: buildSwarm({ sessions, teams, missions, now }), teams, missions, goals: [], routines: [], cpuPercent: 37.2, answerable: queueOf(fixture), ...extra };
-}
-
-function homeOf(snapshot: SwarmSnapshot, options: Partial<SwarmFrameOptions> = {}, role = "owner"): string[] {
-  return homeFrame(snapshot, swarmHome(snapshot, NOW, role), { width: 100, color: "none", now: NOW, ...options });
-}
-
-function boardOf(snapshot: SwarmSnapshot, title: string, options: Partial<BoardFrameOptions> = {}, role = "owner"): string[] {
-  const team = snapshot.teams.find(item => item.title === title)!;
-  const board = swarmBoard(snapshot, swarmHome(snapshot, NOW, role), team, entriesOf(team), NOW, role);
-  return boardFrame(board, { width: 100, color: "none", now: NOW, ...options });
-}
-
-function blockOf(lines: string[], title: string): string {
-  const rule = "─".repeat(8);
-  const sections = lines.join("\n").split(new RegExp(`^.*${rule}.*$`, "m"));
-  const found = sections.find(section => section.includes(title));
-  assert.ok(found, `no section for ${title}`);
-  return found;
-}
-
-type Pixel = { ch: string; fg?: string; bg?: string };
-function pixelsOf(line: string): Pixel[] {
-  const out: Pixel[] = [];
-  let fg: string | undefined, bg: string | undefined;
-  for (const part of line.split(/(\x1b\[[0-9;]*m)/)) {
-    if (!part.startsWith("\x1b[")) { for (const ch of part) out.push({ ch, fg, bg }); continue; }
-    fg = /(?:^|;)38;2;(\d+;\d+;\d+)/.exec(part.slice(2, -1))?.[1];
-    bg = /(?:^|;)48;2;(\d+;\d+;\d+)/.exec(part.slice(2, -1))?.[1];
-  }
-  return out;
-}
-
-function assertSprite(lines: string[], x: number, y: number, grid: PixelGrid): void {
-  for (let top = 0; top < grid.length; top += 2) {
-    const row = pixelsOf(lines[y + top / 2]!);
-    grid[top]!.forEach((above, column) => {
-      const below = grid[top + 1]?.[column] ?? null;
-      const want: Pixel = above && below ? { ch: "▀", fg: above.join(";"), bg: below.join(";") }
-        : above ? { ch: "▀", fg: above.join(";"), bg: undefined } : below ? { ch: "▄", fg: below.join(";"), bg: undefined } : { ch: " ", fg: undefined, bg: undefined };
-      const got = row[x + column] ?? { ch: " " };
-      assert.deepEqual({ ch: got.ch, fg: got.fg, bg: got.bg }, want, `pixel ${column},${top}`);
-    });
-  }
-}
-
-test("the home frame seats one monkey per agent with the mark and word of its state", () => {
+test("the home frame seats each active agent and folds reported and stopped agents into one row per state", () => {
   const fixture = swarmFixture(NOW);
   teamOf(fixture, "payments").members[1]!.status = "stopped";
   const snapshot = snapshotOf(fixture);
-  const lines = homeOf(snapshot);
+  const lines = homeOf(snapshot, { width: 200 });
   const text = lines.join("\n");
   const { totals } = snapshot.model;
-  assert.equal(chips(text), totals.agents);
+  assert.equal(chips(text), totals.agents - totals.byState.reported - totals.byState.stopped);
+  assert.equal(folded(text), totals.byState.reported + totals.byState.stopped);
   for (const state of AGENT_STATES) {
     assert.ok(totals.byState[state] > 0, `the fixture has no ${state} agent`);
-    assert.ok(lines.slice(0, 4).join("\n").includes(`${STATE_MARK[state].mark} ${totals.byState[state]} ${STATE_LABEL[state]}`), `${state} count in the header`);
-    assert.equal(Array.from(text.matchAll(new RegExp(`\\[[A-Z]{2} ${STATE_MARK[state].mark} ${STATE_LABEL[state]}\\]`, "g"))).length, totals.byState[state], `${state} chips`);
+    assert.ok(lines[1]!.includes(`${STATE_MARK[state].mark} ${totals.byState[state]} ${STATE_LABEL[state]}`), `${state} count in the header`);
+    const seated = state === "reported" || state === "stopped" ? 0 : totals.byState[state];
+    assert.equal(Array.from(text.matchAll(new RegExp(`\\[[A-Z]{2} ${STATE_MARK[state].mark} ${STATE_LABEL[state]}\\]`, "g"))).length, seated, `${state} chips`);
   }
   assert.match(lines[0]!, new RegExp(`^Swarm · ${totals.agents} agents · \\d\\d:\\d\\d:\\d\\d$`));
-  assert.match(lines[1]!, /cpu 37% {3}cost \$8\.91\+ \(2 not measured\)/);
-  assert.match(text, /^ {2}payments · branch infinite\/payments · \$1\.22\n {2}stage plan › scout › build › integ › \[check\] › review › ship$/m);
-  assert.match(text, /^fix-login · branch infinite\/fix-login · needs input · \$0\.81\nstage plan › scout › \(build\) › integ › check › review › ship$/m);
-  assert.match(text, /^Solo sessions · cost not measured$/m);
-  assert.ok(text.includes([
-    "search-index · branch infinite/search-index · $1.70",
-    "stage plan › scout › [build] › integ › check › review › ship",
-    "[PM ● working] project-manager 1 ♛   [IM ● working] implementer 2   [IM ◆ needs you] implementer 3",
-    "[IM ✕ fault] implementer 4   [IM · queued] implementer 5",
-    "▸ Implementer (implementer 3) is waiting for you in its session.",
+  assert.match(lines[1]!, /^2 waiting on you {3}◆ 1 needs you .* {3}cpu 37% {3}cost \$8\.91\+ \(2 not measured\)$/);
+  assert.equal(lines[2], "─".repeat(200));
+  assert.match(text, new RegExp([
+    "^ {2}┃ payments {2}plan›scout›build›integ›\\[check\\]›review›ship · \\$1\\.22 · branch payments",
+    " {2}┣━ \\[PM ○ waiting\\] project-manager 1 ♛ · Opus xhigh · now +\\[IN ● working\\] integrator 4 · Sonnet high · now",
+    " {2}┣━ ✓ 1 reported {2}IM",
+    " {2}┗━ ■ 1 stopped {2}IM$",
+  ].join("\n"), "m"));
+  assert.match(text, /^┃ fix-login {2}plan›scout›\(build\)›integ›check›review›ship · needs input · \$0\.81 · branch fix-login$/m);
+  assert.match(text, /^┃ Solo sessions · cost not measured$/m);
+  assert.ok(homeOf(snapshot).join("\n").includes([
+    "┃ search-index  plan›scout›[build]›integ›check›review›ship · $1.70 · branch search-index",
+    "┣━ [PM ● working] project-manager 1 ♛ · Opus xhigh · now",
+    "┣━ [IM ● working] implementer 2 · Luna high · now",
+    "┣━ [IM ◆ needs you] implementer 3 · Sonnet high · now",
+    "┣━ [IM ✕ fault] implementer 4 · Flash high · now",
+    "┗━ [IM · queued] implementer 5 · Haiku high · now",
+    "   ▸ Implementer (implementer 3) is waiting for you in its session.",
+    "",
   ].join("\n")));
-  assert.doesNotMatch(text, /[▀▄═]|q quit|\[a\] answer/);
+  assert.doesNotMatch(text, /[▀▄═❦]|q quit|\[a\] answer/);
 });
 
 test("color frames draw the shared sprites as half-blocks and blink the needs-you badge", () => {
   const snapshot = snapshotOf(swarmFixture(NOW));
-  const still = homeOf(snapshot, { color: "truecolor" });
-  assertSprite(still, 1, 0, monkeyPixels("orchestrator", monkeyFur(0), "needs-you", 0));
-  for (const tick of [0, 2]) {
-    assertSprite(homeOf(snapshot, { color: "truecolor", animate: true, tick }), 1, 0, monkeyPixels("orchestrator", monkeyFur(0), "needs-you", tick));
-  }
-  assert.notDeepEqual(monkeyPixels("orchestrator", monkeyFur(0), "needs-you", 0), monkeyPixels("orchestrator", monkeyFur(0), "needs-you", 2));
+  const lead = (tick: number) => monkeyPixels("orchestrator", monkeyFur(0), "needs-you", tick, "mini");
+  assertSprite(homeOf(snapshot, { color: "truecolor" }), 0, 0, lead(0));
+  for (const tick of [0, 2]) assertSprite(homeOf(snapshot, { color: "truecolor", animate: true, tick }), 0, 0, lead(tick));
+  assert.notDeepEqual(lead(0), lead(2));
 
   const board = boardOf(snapshot, "search-index", { color: "truecolor" });
   assertSprite(board, 1, 0, monkeyPixels("orchestrator", monkeyFur(0), "working", 0));
   const rosterTop = board.findIndex(line => strip(line).startsWith("Roster ·")) + 1;
-  assertSprite(board, 2, rosterTop, monkeyPixels("orchestrator", monkeyFur(0), "working", 0));
-  assertSprite(board, 2 + 17 + 1 + 19 + 3, rosterTop + 1, monkeyPixels("member", monkeyFur(1), "working", 0));
-  const bark = pixelsOf(board[rosterTop + 6]!).slice(2, 12);
-  assert.deepEqual(bark.map(cell => cell.ch), Array.from({ length: 10 }, () => "▀"));
-  assert.ok(bark.every(cell => MONKEY_COLORS.bark.some(wood => wood.join(";") === cell.bg)));
-  assert.equal(bark[5]!.fg, MONKEY_COLORS.leaf[5 % 3]!.join(";"));
+  assertSprite(board, 5, rosterTop, monkeyPixels("orchestrator", monkeyFur(0), "working", 0, "mini"));
+  assertSprite(board, 5 + 47, rosterTop, monkeyPixels("member", monkeyFur(1), "working", 0, "mini"));
+  assertSprite(board, 5, rosterTop + 4, monkeyPixels("member", monkeyFur(4), "queued", 0, "mini"));
+  const limbs = [0, 1, 2, 3, 4, 5].map(row => pixelsOf(board[rosterTop + row]!).slice(2, 4));
+  assert.deepEqual(limbs.map(limb => limb.map(cell => cell.ch).join("")), ["┣━", "┃ ", "┣━", "┃ ", "┗━", "  "]);
+  assert.ok(limbs.flat().filter(cell => cell.ch !== " ").every(cell => cell.fg === MONKEY_COLORS.bark[2].join(";")));
 });
 
 test("sections that need the owner sort first, and the answer key shows only for a decision the host and the role allow", () => {
@@ -137,15 +99,15 @@ test("sections that need the owner sort first, and the answer key shows only for
   assert.deepEqual([home.stops[0]!.decision!.revision, home.stops[0]!.decision!.options], [1, ["Ship", "Hold"]]);
 
   const elsewhere = homeOf(snapshot, { interactive: true, selected: home.stops[1]!.key }).map(line => line.trimEnd());
-  assert.match(blockOf(elsewhere, "fix-login"), new RegExp(`^ {2}▸ ${QUESTION.replace("?", "\\?")}$`, "m"));
-  assert.match(blockOf(elsewhere, "search-index"), /^▌ ▸ Fault: Implementer \(implementer 4\)$/m);
+  assert.match(blockOf(elsewhere, "fix-login"), new RegExp(`^ {5}▸ ${QUESTION.replace("?", "\\?")}$`, "m"));
+  assert.match(blockOf(elsewhere, "search-index"), /^▌ {4}▸ Fault: Implementer \(implementer 4\)$/m);
   assert.ok(blockOf(elsewhere, "search-index").split("\n").filter(Boolean).every(line => line.startsWith("▌ ")));
   assert.equal(count(elsewhere.join("\n"), "▌"), blockOf(elsewhere, "search-index").split("\n").filter(Boolean).length);
   assert.equal(count(elsewhere.join("\n"), "[a] answer"), 0);
   assert.equal(elsewhere.at(-1), HOME_KEYS);
 
   const chosen = homeOf(snapshot, { interactive: true, selected: home.stops[0]!.key }).map(line => line.trimEnd());
-  assert.match(blockOf(chosen, "fix-login"), new RegExp(`^▌ ▸ ${QUESTION.replace("?", "\\?")} {2}\\[a\\] answer$`, "m"));
+  assert.match(blockOf(chosen, "fix-login"), new RegExp(`^▌ {4}▸ ${QUESTION.replace("?", "\\?")} {2}\\[a\\] answer$`, "m"));
   assert.equal(count(chosen.join("\n"), "[a] answer"), 1);
   assert.equal(chosen.at(-1), HOME_ANSWER_KEYS);
   assert.equal(homeOf(snapshot, { interactive: true, selected: "solo" }).at(-1), "↑↓ select · q quit");
@@ -168,7 +130,7 @@ test("sections that need the owner sort first, and the answer key shows only for
     const mission = swarmHome(mixed, NOW, role).stops.find(stop => stop.title === "checkout-v2")!;
     const frame = homeOf(mixed, { interactive: true, selected: mission.key }, role);
     assert.equal(count(frame.join("\n"), "[a] answer"), 0);
-    assert.equal(frame.at(-1), HOME_KEYS);
+    assert.equal(frame.at(-1), MISSION_KEYS);
   }
 
   const prompted = snapshotOf(swarmFixture(NOW));
@@ -200,7 +162,8 @@ test("standing goals and routines are compact rows after the trees", () => {
     "◎ nightly index  standing · cycle 2 · running search-index",
     "↻ dependency bumps  run 1/10 · next in 5h · last ended 19h ago",
   ]);
-  assert.match(lines.join("\n"), /^search-index · branch infinite\/search-index/m);
+  assert.match(lines.join("\n"), /^┃ search-index {2}plan›scout›\[build\]›/m);
+  assert.equal(lines[lines.indexOf("Standing goals and routines") - 1], "");
 });
 
 test("color follows NO_COLOR, the terminal and COLORTERM, and a plain frame carries no escape codes", () => {
@@ -232,7 +195,7 @@ test("text from the host and a pasted draft cannot put control codes or directio
   const snapshot = snapshotOf(fixture);
   const unsafe = new RegExp(`[\\x00-\\x09\\x0b-\\x1f\\x7f-\\x9f${String.fromCodePoint(0x202a)}-${RLO}${ZWSP}]`);
   const plain = homeOf(snapshot).join("\n");
-  assert.match(plain, /^fix \[2J-login · branch /m);
+  assert.match(plain, /^┃ fix \[2J-login {2}plan›/m);
   assert.doesNotMatch(plain, unsafe);
   const team = snapshot.teams.find(item => item.title.startsWith("fix"))!;
   const board = swarmBoard(snapshot, swarmHome(snapshot, NOW), team, [{ ...entriesOf(team)[0]!, summary: `done\x1b]0;x\x07 ${RLO}` }], NOW);
@@ -260,12 +223,13 @@ test("a narrow or short terminal wraps the roster, clips text and scrolls instea
         for (const line of lines) assert.ok(cellsOf(line) <= width, `width ${width}: ${JSON.stringify(strip(line))} is ${cellsOf(line)} cells`);
       }
     }
-    assert.equal(chips(homeOf(snapshot, { width }).join("\n")), snapshot.model.totals.agents, `width ${width} keeps every monkey`);
-    assert.equal(chips(boardOf(snapshot, "api", { width }).join("\n")), 8, `width ${width} keeps the roster`);
+    const home = homeOf(snapshot, { width }).join("\n"), roster = boardOf(snapshot, "api", { width }).join("\n");
+    assert.equal(chips(home) + folded(home), snapshot.model.totals.agents, `width ${width} keeps every monkey`);
+    assert.deepEqual([chips(roster), folded(roster)], [5, 3], `width ${width} keeps the roster`);
   }
   const short = homeOf(snapshot, { width: 80, height: 20, interactive: true, selected: "solo" });
   assert.equal(short.length, 20);
-  assert.ok(short.some(line => line.startsWith("▌ Solo sessions")));
+  assert.ok(short.some(line => line.startsWith("▌ ┃ Solo sessions")));
   assert.ok(short.some(line => /↑ \d+ more lines/.test(line)));
   assert.equal(short.at(-1), "↑↓ select · q quit");
   for (const height of [14, 6]) {
@@ -296,7 +260,7 @@ test("wide characters count as two cells, and no terminal size makes a frame ove
   const snapshot = snapshotOf(fixture);
   const board = swarmBoard(snapshot, swarmHome(snapshot, NOW), team, [{ ...entriesOf(team)[0]!, summary: "検索は14か所から呼ばれています ✅ 캐시를 우회합니다" }], NOW);
   const answer: SwarmAnswerPanel = { title: team.title, question: "有効期限を短くしますか？ ✅", options: ["はい", "いいえ"], composer: "短くする ✅ 그리고 다시 확인", phase: "editing" };
-  assert.match(homeOf(snapshot).join("\n"), /^検索インデックス ✅ 로그인 · branch /m);
+  assert.match(homeOf(snapshot).join("\n"), /^┃ 検索インデックス ✅ 로그인 {2}plan›/m);
   for (const width of [1, 2, 3, 5, 9, 20, 33, 64, 100]) {
     for (const height of [undefined, 1, 2, 3, 12]) {
       for (const color of ["none", "truecolor"] as const) {
@@ -323,8 +287,11 @@ test("the team board shows the overview, the roster, the posts and the selected 
   assert.match(text, /^ {2}● query-api +in progress +implementer 3 needs you$/m);
   assert.ok(text.includes([
     "Roster · 5 members, 1 waiting · on the trunk main",
-    "  [PM ● working] project-manager 1 ♛   [IM ● working] implementer 2   [IM ◆ needs you] implementer 3",
-    "  [IM ✕ fault] implementer 4   [IM · queued] implementer 5",
+    "  ┣━ [PM ● working] project-manager 1 ♛ · Opus xhigh · now",
+    "  ┣━ [IM ● working] implementer 2 · Luna high · now",
+    "  ┣━ [IM ◆ needs you] implementer 3 · Sonnet high · now",
+    "  ┣━ [IM ✕ fault] implementer 4 · Flash high · now",
+    "  ┗━ [IM · queued] implementer 5 · Haiku high · now",
     "─".repeat(100),
     "Posts · 3 total",
   ].join("\n")));
@@ -337,7 +304,7 @@ test("the team board shows the overview, the roster, the posts and the selected 
   const picked = chosen.join("\n");
   assert.match(picked, /^> #1 {4}\d\d:\d\d project-manager 1 direction/m);
   assert.match(picked, /^Message · #1 project-manager 1 · \d\d:\d\d\n {2}Authority: Agent claim\n {2}Status: passed · exit 0$/m);
-  assert.match(picked, /\[IM ◆ needs you\]▸implementer 3/);
+  assert.match(picked, /\[IM ◆ needs you\]▸ implementer 3 · /);
   assert.match(picked, /^ {2}▸ Implementer · implementer 3 · needs you · active now · task query-api · Sonnet high$/m);
   assert.equal(chosen.at(-1), BOARD_KEYS);
   assert.equal(count(picked, "[a] answer"), 0);
@@ -384,9 +351,9 @@ test("without a terminal the command prints one plain frame, and --json prints w
     assert.deepEqual([...paths].sort(), ["/goals", "/machine/resources", "/me", "/missions", "/routines", "/sessions", "/teams?view=list"]);
     assert.equal(out.length, 1);
     assert.doesNotMatch(out[0]!, /\x1b|[▀▄]|q quit|\[a\] answer/);
-    assert.match(out[0]!, /^Swarm · \d+ agents · \d\d:\d\d:\d\d\n.*cpu 12%/);
-    assert.match(out[0]!, /^search-index · branch infinite\/search-index/m);
-    assert.match(out[0]!, /^\[PM ○ waiting\] project-manager 1 ♛ {3}\[SC ✓ reported\] scout 2/m);
+    assert.match(out[0]!, /^Swarm · \d+ agents · \d\d:\d\d:\d\d\n[^─]*cpu 12%/);
+    assert.match(out[0]!, /^┃ search-index {2}plan›scout›\[build\]›integ›check›review›ship · \$1\.70 · branch search-index$/m);
+    assert.match(out[0]!, /^┣━ \[PM ○ waiting\] project-manager 1 ♛ · Opus xhigh · now\n┣━ \[IM ○ waiting\] implementer 3 · Sonnet high · now\n┗━ ✓ 1 reported {2}SC$/m);
 
     const encoded: string[] = [];
     await swarmScreen(api, { "--json": true }, { write: chunk => encoded.push(chunk) });
@@ -427,12 +394,12 @@ test("the terminal view keeps the last swarm through a failed read, opens a team
     return undefined;
   });
   await withScreen(api, {}, async ({ latest, press, screen }) => {
-    await waitUntil(() => latest().includes("Update failed: Service Unavailable. Showing the last received swarm.") && latest().includes("▌ fix-login"), "failed read notice over the last swarm");
-    await waitUntil(() => latest().includes("▌ fix-login") && !latest().includes("Update failed"), "recovery on the next read");
+    await waitUntil(() => latest().includes("Update failed: Service Unavailable. Showing the last received swarm.") && latest().includes("▌ ┃ fix-login"), "failed read notice over the last swarm");
+    await waitUntil(() => latest().includes("▌ ┃ fix-login") && !latest().includes("Update failed"), "recovery on the next read");
     assert.ok(latest().includes(HOME_ANSWER_KEYS));
 
     press("\x1b[B");
-    await waitUntil(() => latest().includes("▌ search-index") && latest().includes(HOME_KEYS), "fault team selected, with no answer key");
+    await waitUntil(() => latest().includes("▌ ┃ search-index") && latest().includes(HOME_KEYS), "fault team selected, with no answer key");
     press("a");
     await waitUntil(() => latest().includes("The selected row has no decision you can answer here."), "fault team refuses an answer");
     assert.ok(!paths.includes(`/teams/${teamOf(fixture, "search-index").id}`));
@@ -450,23 +417,23 @@ test("the terminal view keeps the last swarm through a failed read, opens a team
     press("\x1b[A");
     await waitUntil(() => latest().includes("> #2") && latest().includes("Body of entry-2."), "earlier post selected and its message loaded");
     press("\x1b[C");
-    await waitUntil(() => latest().includes("▸ Scout · scout 2 · reported"), "next member selected");
+    await waitUntil(() => latest().includes("▸ Implementer · implementer 3 · waiting"), "next seated member selected");
     press("\x1b[D\x1b[D");
-    await waitUntil(() => latest().includes("▸ Implementer · implementer 3 · waiting"), "member selection wraps");
+    await waitUntil(() => latest().includes("▸ Scout · scout 2 · reported"), "member selection wraps to the folded members");
 
     press("\x1b");
-    await waitUntil(() => latest().includes("▌ fix-login") && latest().includes(HOME_ANSWER_KEYS), "Esc returns to the home screen");
+    await waitUntil(() => latest().includes("▌ ┃ fix-login") && latest().includes(HOME_ANSWER_KEYS), "Esc returns to the home screen");
     press("\x1b[B\x1b[B");
-    await waitUntil(() => latest().includes("▌ Mission checkout-v2"), "mission selected");
+    await waitUntil(() => latest().includes("▌ ┃ Mission checkout-v2"), "mission selected");
     press("\r");
     assert.deepEqual(await screen, { kind: "mission", id: fixture.missions[0]!.id, selected: `mission:${fixture.missions[0]!.id}` });
   });
   await withScreen(api, { teamId: team.id }, async ({ latest, press, screen }) => {
     await waitUntil(() => latest().includes('Swarm "fix-login"') && latest().includes("> #3"), "board opened by team ID");
     press("\x1b[C");
-    await waitUntil(() => latest().includes("▸ Scout · scout 2 · reported"), "member selected before the log hand-off");
+    await waitUntil(() => latest().includes("▸ Implementer · implementer 3 · waiting"), "member selected before the log hand-off");
     press("l");
-    assert.deepEqual(await screen, { kind: "log", teamId: team.id, member: team.members[1]!.memberId });
+    assert.deepEqual(await screen, { kind: "log", teamId: team.id, member: team.members[2]!.memberId });
   });
   await withScreen(api, { teamId: team.id }, async ({ latest, press, screen }) => {
     await waitUntil(() => latest().includes("▸ Project manager · project-manager 1 · waiting"), "the first member is highlighted before any selection");
@@ -492,7 +459,7 @@ test("an unconfirmed answer locks the draft, retries with one request ID, and ho
   });
   const unconfirmed = "Answer not confirmed: Temporary outage. Press Enter to retry the same answer, or Esc to stop.";
   await withScreen(api, { pollIntervalMs: 50 }, async ({ raw, latest, press, screen }) => {
-    await waitUntil(() => latest().includes("▌ fix-login"), "home with the decision team selected");
+    await waitUntil(() => latest().includes("▌ ┃ fix-login"), "home with the decision team selected");
     press("\r");
     await waitUntil(() => latest().includes('Swarm "fix-login"') && latest().includes("[a] answer"), "team board with an open decision");
     press("a");
@@ -661,7 +628,7 @@ test("a decision resolved elsewhere while the owner types keeps the draft and ta
     return {};
   });
   await withScreen(api, {}, async ({ latest, press, screen }) => {
-    await waitUntil(() => latest().includes("▌ fix-login") && latest().includes(HOME_ANSWER_KEYS), "home with the decision team selected");
+    await waitUntil(() => latest().includes("▌ ┃ fix-login") && latest().includes(HOME_ANSWER_KEYS), "home with the decision team selected");
     press("a");
     press("Hold un");
     await waitUntil(() => latest().includes("❯ Hold un▏"), "draft in progress");
@@ -706,7 +673,7 @@ test("keys typed with `a` reach the draft, and Ctrl+C before the answer is poste
       return undefined;
     });
     await withScreen(api, { selected }, async ({ raw, latest, press, screen }) => {
-      await waitUntil(() => latest().includes(HOME_ANSWER_KEYS), `${owner}: the selected row offers an answer`);
+      await waitUntil(() => latest().includes(owner === "mission" ? MISSION_ANSWER_KEYS : HOME_ANSWER_KEYS), `${owner}: the selected row offers an answer`);
       press("ado not");
       press(" deploy");
       await waitUntil(() => latest().includes("❯ do not deploy▏"), `${owner}: every key after a is in the draft`);
@@ -751,7 +718,7 @@ test("the terminal is restored when setup or a repaint fails, and a tiny termina
   } });
   screen.catch(() => {});
   try {
-    await waitUntil(() => written.some(chunk => strip(chunk).includes("▌ fix-login")), "first frame");
+    await waitUntil(() => written.some(chunk => strip(chunk).includes("▌ ┃ fix-login")), "first frame");
     for (const [columns, rows] of [[1, 1], [2, 2], [3, 1], [1, 40]]) {
       Object.assign(process.stdout, { columns, rows });
       const from = written.length;
@@ -761,7 +728,7 @@ test("the terminal is restored when setup or a repaint fails, and a tiny termina
     }
     Object.assign(process.stdout, { columns: 120, rows: 80 });
     process.stdout.emit("resize");
-    assert.ok(strip(written.at(-1)!).includes("▌ fix-login"));
+    assert.ok(strip(written.at(-1)!).includes("▌ ┃ fix-login"));
     broken = true;
     process.stdout.emit("resize");
     await assert.rejects(screen, /write failed/);
@@ -789,7 +756,7 @@ test("`l` opens the selected member's log in team watch and returns to the board
   done.catch(() => {});
   try {
     await waitUntil(() => latest().includes('Swarm "fix-login"') && latest().includes("> #3"), "board opened by team ID");
-    press("\x1b[C");
+    press("\x1b[C\x1b[C");
     await waitUntil(() => latest().includes("▸ Scout · scout 2 · reported"), "member selected");
     press("l");
     await waitUntil(() => latest().includes("review logs · agent") && latest().includes("scout terminal screen"), "team watch shows the selected member's log");

@@ -158,8 +158,8 @@ blackboard entries (`j`/`k` or `↑`/`↓` subtask, `e` entries, `Enter` detail,
 infinite swarm [TEAM_ID] [--json]
 ```
 
-`swarm` draws every agent on the host as a pixel monkey sitting on the branch
-of its team. It reads sessions, teams, missions, goals, routines, and machine
+`swarm` draws the agents on the host as pixel monkeys on the tree of their
+team. It reads sessions, teams, missions, goals, routines, and machine
 resources, builds the same swarm model as the web Swarm view, and refreshes
 every two seconds. A failed read keeps the last received swarm on screen with a
 notice. When a team or mission has an open decision, the terminal view also
@@ -169,34 +169,56 @@ its role stops seeing the answer key within one refresh. A refresh sends at
 most six reads at a time. Over a relay pairing, that leaves two of the eight
 request slots for an answer and its check.
 
-The home screen starts with the host totals: the agent count, the number of
-agents waiting on you, machine CPU, the cost of live work, and a count for each
-state. One section follows for each live tree. A mission section shows its
+The home screen starts with a two-row header. The first row shows the agent
+count and the time. The second row shows the number of agents waiting on you, a
+count for each state, machine CPU, and the cost of live work. The header takes
+more rows when the terminal is too narrow for them. One block follows for each
+live tree, with a blank line between blocks. A mission block shows its
 coordinator, then each of its teams, then the teams still queued. A standalone
-team has its own section, and solo sessions share one. A team shows its title,
-`branch` and its git branch, the stage track with the current stage in bold
-green, and its members in a row on a bark branch. Each monkey carries its name,
-a state mark with a status word, and its last activity. Standing goals (`◎`)
-and routines (`↻`) follow as text rows. Sections that need you sort first,
-followed by sections with a fault or a block.
+team has its own block, and solo sessions share one. Standing goals (`◎`) and
+routines (`↻`) follow as text rows. Blocks that need you sort first, followed
+by blocks that have a fault or are blocked.
+
+A team block starts with one title row. The row holds a trunk mark (`┃`) that
+is red when the team needs you, the title, and the stage track with the current
+stage in bold. Hold and closing words such as `needs input` follow the track.
+The Linear issue, the cycle, the cost, and the last segment of the git branch
+follow when they fit. A long title is cut to keep the stage track on the row. A
+narrow terminal shows the track as the current stage and its position, such as
+`build 3/7`.
+
+A member that is working, waiting, queued, in review, waiting on you, or at
+fault takes a two-row seat. The first row shows a small pixel monkey, the role
+code, and the task. The second row shows the state mark, the status word, the
+model, and the time since the last activity. Seats fill as many columns as the
+terminal width allows. Members that are reported or stopped fold into one row
+for each state, such as `■ 11 stopped`, followed by one role code for each
+member in its fur color. The team's note follows when there is one.
 
 The status words are working, waiting, queued, needs you, in review, reported,
 stopped, and fault. `reported` repeats the agent's own report, and the host
 does not infer that the work is complete. A member keeps one fur color for its
-position in the team. The mission coordinator and the project manager are
-drawn larger and carry a `♛` after their name.
+position in the team. A stopped monkey is drawn at half brightness, a monkey at
+fault has red eyes, and a monkey waiting on you blinks a red mark. The mission
+coordinator and the project manager are drawn with raised arms and carry a `♛`.
 
-Use Up/Down to select a mission, a team, or the solo sessions. Enter opens a
-mission in `infinite mission watch` and returns to the swarm when that view
-exits. Enter on a team opens its team board, and `infinite swarm TEAM_ID` opens
-the same board directly.
+Use Up/Down to select a mission, a team, or the solo sessions. Left/Right
+selects one of the seated members of the selected team. A folded member cannot
+be selected on the home screen. Enter opens a mission in `infinite mission
+watch` and returns to the swarm when that view exits. Enter on a team opens its
+team board, on the selected member when there is one, and `infinite swarm
+TEAM_ID` opens the same board directly. `l` opens the selected member's log in
+`infinite team watch`. When that view exits, the home screen returns with the
+same member selected.
 
 The team board shows four sections under the title line. Overview lists the
-objective and each task with its status and owner. Roster seats the members on
-branches and prints one detail line for the selected member. Posts lists the
+objective and each task with its status and owner. Roster shows the members in
+the same seats and folded rows as the home screen, and prints one detail line
+for the selected member. Posts lists the
 blackboard entries that `infinite team watch --board` reads. Message shows the
 selected post, and the latest post when none is selected. Use Up/Down to select
-a post and Left/Right to select a member. `l` opens the highlighted member's
+a post and Left/Right to select a member. Left/Right visits the seated members
+first and the folded members after them. `l` opens the highlighted member's
 log in `infinite team watch`. When that view exits, the board returns with the
 same member selected. Esc returns to the home screen. A post takes its state
 from the host's record of that post, so a post withdrawn after it scrolled out
@@ -248,8 +270,10 @@ same warnings, and the process ends with the second signal.
 
 The view uses 24-bit color when `COLORTERM` is `truecolor` or `24bit` and the
 nearest of 256 colors otherwise. `NO_COLOR` removes every color and style code
-and replaces each monkey with a one-line chip such as `[PM ● working]`,
-followed by its name. Monkeys wrap to the terminal width, and the screen
+and replaces each seat with one row. The row holds a chip such as
+`[PM ● working]`, followed by the task, the model, and the time since the last
+activity. A `▸` after the chip or the role code marks the selected member.
+Seats and folded rows wrap to the terminal width, and the screen
 scrolls with the selection. When output is not a terminal, `swarm` prints one
 plain frame with the same chips, without animation, and exits. `--json` prints
 one object with the swarm `model` and the `goals` and `routines` records it

@@ -213,6 +213,22 @@ Provision Chromium with the lockfile's Playwright CLI on each browser runner. Af
 
 For a standing runner checkout, administrators can create the root-owned file `/etc/infinite-cloud-runner` after provisioning it. The installed Infinite systemd host also qualifies. Normal npm tests on a standing runner use a fresh snapshot. Builds and dev servers started there directly can retain their output. A missing enrollment, unavailable runner, or toolchain mismatch stops workstation dispatch.
 
+### Team checks in Sprites
+
+When `sprites.golden` is set and the project ID is listed in `sprites.members.projects`, the team host runs a team run's verification setup and checks for each integrated commit in a fresh Sprite. The Sprite is forked from the project's golden image, which includes `sprites.members.setup`, and seeded at that commit. The verification setup (`team.setup`, or the setup the team established) runs first in the fork.
+
+The check Sprite has no provider login and no GitHub credential. Commands run as the agent user with only `PATH`, `HOME` and the npm script shell in their environment. A check command that names a host path outside the Sprite's guest directories, or contains a credential, is never sent to the Sprite and never runs on the host. The host records the first check as not started and blocks the run until the owner changes the command. The recorded command shows `[redacted]` in place of any part that contains a credential. The configured setup and check commands in a team member's prompt and team context also show `[redacted]` for those parts.
+
+The check Sprite counts against `sprites.maxSprites` and the monthly budget gate, and the host reserves it before the fork. If the gate holds, the host waits up to ten minutes in total, then records the first check as not started and blocks the run. The wait starts at the first hold. A golden image lookup that is still running when the wait ends does not reserve or fork a Sprite.
+
+For each check batch the run records a receipt in `checkReceipts`. It holds the source commit, the golden Sprite, commit and checkpoint, the toolchain (Node, Claude Code and Antigravity versions, runtime digest, recipe version), and the outcome. It also records whether the Sprite was deleted. Each command entry has its phase, status, exit code, byte count and the SHA-256 digest of everything it wrote to stdout and stderr. Each check entry links its receipt by `receiptId`, and the host saves each finished check together with its command entry. The reviewer and delivery see the receipts in their team context.
+
+The host deletes the Sprite when the checks finish. If the delete fails, the Sprites sweep removes it later. At startup the host retires check Sprites left by an earlier process and closes their open receipts as stopped.
+
+After each command exits, the host checks that the Sprite's working copy is still clean at the integrated commit before it records the result. A command that changed the working copy blocks the run with the same changed-files reason as a host check, and its receipt records the batch as failed with that reason. A check that runs past `teams.checkMinutes` is stopped and blocks the run as before. A lost Sprite, or one that cannot be prepared, records an interrupted check with the reason and blocks the run without using a correction round. A Sprite lost during the working copy inspection counts as lost, and the check keeps the exit status the command reported. The owner can resume the run. Without Sprites, or for a project that is not listed, checks run in the disposable verification workspace as before.
+
+`scripts/cloud-check.py` and `infinite-check` still dispatch only to enrolled SSH runners. A Sprite transport for them is not available yet (INF-576). See [Sprites on the host](docs/sprites.md#team-checks) for the configuration.
+
 ### Docker-backed projects
 
 From a project you want to test, enroll its owned SSH runners once. Linked worktrees share the enrollment. Independent clones inside the workspace inherit it when their `origin` URL matches exactly. For a managed workspace, explicitly enroll an independent clone located outside its configured roots to bind its Git directory as well. A project without an origin can enroll its own Git directory from within its workspace.

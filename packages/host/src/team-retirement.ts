@@ -5,9 +5,10 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { applyLifecycle } from "@infinite/attention";
 import { removeWorkerSockets, workerCall, type SocketTarget } from "./ipc.js";
+import { spriteCensus, type SpriteCensusSource } from "./process-census.js";
 import { TeamError, teamCommand } from "./team-workspace.js";
 import type { TeamCommand } from "./team-types.js";
-import type { WorkerState } from "./types.js";
+import type { Session, WorkerState } from "./types.js";
 import { unseal, writeSealed } from "./vault.js";
 
 const execute = promisify(execFile);
@@ -107,6 +108,26 @@ export function agentBoundary(prefix: TeamCommand, cwd: string) {
   };
 }
 
+export function mergeRecordedRuntimeTree(known: RuntimeProcess[], current: RuntimeProcess[]): RuntimeProcess[] {
+  const prior = new Map(known.map(row => [row.pid, row]));
+  const observed = new Map(current.map(row => [row.pid, row]));
+  for (const row of known) {
+    const now = observed.get(row.pid);
+    if (now && now.born !== row.born) throw new TeamError(409, "runtime-identity-changed", "A recorded process ID now belongs to a different process.");
+  }
+  const roots = new Set(known.filter(row => {
+    const now = observed.get(row.pid);
+    return now?.born === row.born && !now.state.startsWith("Z");
+  }).map(row => row.pid));
+  for (const row of descendants(current, roots)) {
+    if (row.pid <= 1 || row.pid === process.pid) throw new TeamError(409, "runtime-identity-changed", "The runtime tree contains an unsafe process identity.");
+    const old = prior.get(row.pid);
+    if (old && old.born !== row.born) throw new TeamError(409, "runtime-identity-changed", "A discovered process ID now belongs to a different process.");
+    prior.set(row.pid, row);
+  }
+  return [...prior.values()];
+}
+
 function descendants(rows: RuntimeProcess[], roots: Set<number>): RuntimeProcess[] {
   const selected = new Set(roots);
   for (;;) { const before = selected.size; for (const row of rows) if (selected.has(row.parent)) selected.add(row.pid); if (selected.size === before) break; }
@@ -197,14 +218,29 @@ export async function confirmDeadTeamRuntime(options: {
   socketTarget: SocketTarget;
   sessionId: string;
   state: WorkerState;
+  session?: Pick<Session, "runtime" | "team">;
+  sprites?: SpriteCensusSource;
   inventory?: () => Promise<RuntimeProcess[]>;
   probeAlive?: () => Promise<boolean>;
 }): Promise<WorkerState | undefined> {
-  const { stateDir, key, socketTarget, sessionId, state } = options;
+  const { stateDir, key, socketTarget, sessionId, state, session } = options;
   if ((state.status !== "unavailable" && state.status !== "recording-error") || state.control) return undefined;
   const now = new Date().toISOString();
+  const statusFile = join(stateDir, "sessions", sessionId, "status.sealed");
+  let saved: string | undefined;
+  let sealed: WorkerState | undefined;
+  try {
+    saved = readFileSync(statusFile, "utf8");
+    sealed = unseal<WorkerState>(key, `${sessionId}:status`, saved);
+  }
+  catch (error) {
+    if (session?.runtime?.transport === "sprite" && (error as NodeJS.ErrnoException).code === "ENOENT")
+      sealed = { ...state, runtime: session.runtime };
+  }
+  const runtimes = [session?.runtime, state.runtime, sealed?.runtime];
+  const sprite = runtimes.find(runtime => runtime?.transport === "sprite");
   const retirementFile = join(stateDir, "sessions", sessionId, "retirement.sealed");
-  if (existsSync(retirementFile)) {
+  if (!sprite && existsSync(retirementFile)) {
     try {
       const record = unseal<{ state?: unknown; sessionId?: unknown }>(key, `${sessionId}:retirement`, readFileSync(retirementFile, "utf8"));
       if (record.state === "retired" && record.sessionId === sessionId) {
@@ -219,12 +255,12 @@ export async function confirmDeadTeamRuntime(options: {
     } catch {}
     return undefined;
   }
-  const statusFile = join(stateDir, "sessions", sessionId, "status.sealed");
-  let sealed: WorkerState;
-  try { sealed = unseal<WorkerState>(key, `${sessionId}:status`, readFileSync(statusFile, "utf8")); }
-  catch { return undefined; }
-  if (sealed.control || !sealed.workerPid || !Number.isSafeInteger(sealed.workerPid) || sealed.workerPid <= 1) return undefined;
-  if (state.status === "recording-error") {
+  if (!sealed || sealed.control) return undefined;
+  if (sprite) {
+    if (runtimes.some(runtime => runtime && (runtime.transport !== "sprite" || runtime.id !== sprite.id || runtime.sprite.name !== sprite.sprite.name))) return undefined;
+    if (await spriteCensus(sprite, options.sprites, session?.team) !== "gone") return undefined;
+  }
+  if (sprite || state.status === "recording-error") {
     let alive = true;
     try {
       alive = options.probeAlive
@@ -233,18 +269,26 @@ export async function confirmDeadTeamRuntime(options: {
     } catch { alive = false; }
     if (alive) return undefined;
   }
-  let rows: RuntimeProcess[];
-  try { rows = await (options.inventory ?? inventoryRuntimeProcesses)(); }
-  catch { return undefined; }
-  const watched = new Set<number>([sealed.workerPid]);
-  for (const pid of [sealed.pid, state.pid]) {
-    if (typeof pid === "number" && Number.isSafeInteger(pid) && pid > 1) watched.add(pid);
+  if (sprite) {
+    try {
+      if (saved === undefined ? existsSync(statusFile) : readFileSync(statusFile, "utf8") !== saved) return undefined;
+    } catch { return undefined; }
+  } else {
+    if (!sealed.workerPid || !Number.isSafeInteger(sealed.workerPid) || sealed.workerPid <= 1) return undefined;
+    let rows: RuntimeProcess[];
+    try { rows = await (options.inventory ?? inventoryRuntimeProcesses)(); }
+    catch { return undefined; }
+    const watched = new Set<number>([sealed.workerPid]);
+    for (const pid of [sealed.pid, state.pid]) {
+      if (typeof pid === "number" && Number.isSafeInteger(pid) && pid > 1) watched.add(pid);
+    }
+    if (descendants(rows, watched).some(live)) return undefined;
   }
-  if (descendants(rows, watched).some(live)) return undefined;
   try { removeWorkerSockets(socketTarget, sessionId, sealed.socketPath); } catch {}
   if (sealed.status === "exited") return sealed;
   const exitedState: WorkerState = {
     ...sealed,
+    ...(sprite ? { runtime: sprite, exitCode: 1 } : {}),
     status: "exited",
     control: null,
     outputTailIncomplete: true,

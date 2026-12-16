@@ -7,9 +7,9 @@ import { Lanes, agentTitle, holdGlyph, stateWords, terminalGlyph } from "./Lanes
 import { Wall } from "./Wall";
 import { RoleChip, StateMark } from "./marks";
 import { clockTime, cost, elapsed, shortModel, usd } from "./format";
-import { allAgents, buildSwarm, findAgent, findUnit } from "./model";
+import { allAgents, buildSwarm, findAgent, findUnit, AGENT_STATES, STATE_LABEL, type AgentState, type SwarmMission, type SwarmSession, type SwarmTeam } from "@infinite/attention/swarm";
 import { createActivity } from "./activity";
-import { AGENT_STATES, STATE_LABEL, type AgentState, type Selection, type SwarmMission, type SwarmSession, type SwarmTeam, type ViewProps } from "./types";
+import type { Selection, ViewProps } from "./types";
 import { missionStateLabel } from "../mission-model";
 import "./swarm.css";
 import "./views.css";

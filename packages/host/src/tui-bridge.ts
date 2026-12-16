@@ -16,7 +16,7 @@ import type {
   XtermPreviewHandlers,
   XtermPreviewSource,
 } from "@infinite/tui";
-import { createClientApi, type ClientApi, type ClientConfig } from "./client-api.js";
+import { createClientApi, originOf, requireDirect, type ClientApi, type ClientConfig, type ClientTransport } from "./client-api.js";
 import { localDraftStore } from "./client-draft-store.js";
 import { attachNativeCodex } from "./client-native.js";
 import { attachNativeOpenCode } from "./client-opencode.js";
@@ -44,7 +44,7 @@ export type TuiRuntimeGateOptions = {
 };
 
 export type LaunchWorkbenchOptions = {
-  api: ClientApi;
+  api: ClientApi & { transport?: ClientTransport };
   config: ClientConfig;
   configPath: string;
   initialWorkspace?: WorkspaceId;
@@ -252,18 +252,24 @@ function createTerminalOutputFilter() {
   };
 }
 
+function resolveClientTransport(api: ClientApi & { transport?: ClientTransport }, config: ClientConfig): { transport: ClientTransport; owned: boolean } {
+  if (api.transport) return { transport: api.transport, owned: false };
+  if (config.relay) return { transport: createClientApi(config).transport, owned: true };
+  return { transport: { kind: "direct", origin: config.origin, token: config.token }, owned: false };
+}
+
 function createMonitorPreviewSource(
-  config: ClientConfig,
+  transport: ClientTransport,
   fallback: XtermPreviewSource,
   duplexSupported: boolean,
 ): XtermPreviewSource {
   return {
     async subscribe(sessionId: string, handlers: XtermPreviewHandlers, signal: AbortSignal): Promise<void> {
-      if (!duplexSupported || typeof WebSocket !== "function") {
+      if (!duplexSupported || (transport.kind === "direct" && typeof WebSocket !== "function")) {
         await fallback.subscribe(sessionId, handlers, signal);
         return;
       }
-      const conn = terminalConnection(config.origin, config.token, sessionId, 0, signal, {
+      const conn = terminalConnection(transport, sessionId, 0, signal, {
         snapshot: true,
         control: false,
       });
@@ -292,7 +298,7 @@ function createMonitorPreviewSource(
 }
 
 async function runInteractivePtyHandoff(
-  config: ClientConfig,
+  transport: ClientTransport,
   role: DeviceRole,
   session: Session,
 ): Promise<void> {
@@ -302,7 +308,7 @@ async function runInteractivePtyHandoff(
   const abort = new AbortController();
   const canControl = role === "owner";
   const filter = createTerminalOutputFilter();
-  const conn = terminalConnection(config.origin, config.token, session.id, 0, abort.signal, {
+  const conn = terminalConnection(transport, session.id, 0, abort.signal, {
     snapshot: true,
     control: canControl,
   });
@@ -416,10 +422,12 @@ export async function launchWorkbench(options: LaunchWorkbenchOptions): Promise<
     activeProjectId = matched ?? options.projectFlag.trim();
   }
   const hostLabel = clean(me?.machine?.label || new URL(config.origin).hostname);
+  const resolvedTransport = resolveClientTransport(api, config);
+  const transport = resolvedTransport.transport;
   const tui = options.runWorkbenchFn ? null : await import("@infinite/tui");
   const fallbackPreview = tui ? tui.createStreamXtermPreviewSource(workbenchApi) : undefined;
   const previewSource = fallbackPreview
-    ? createMonitorPreviewSource(config, fallbackPreview, Boolean(me?.terminal?.duplex ?? true))
+    ? createMonitorPreviewSource(transport, fallbackPreview, Boolean(me?.terminal?.duplex ?? true))
     : undefined;
   const sessionProjectCache = new Map<string, string>();
   const draftStoreFactory = (scopeKey: string) => {
@@ -435,16 +443,17 @@ export async function launchWorkbench(options: LaunchWorkbenchOptions): Promise<
     const wantLocalUi = request.reason === "local-ui" || (Boolean(nativeUi) && request.reason === "attach");
     if (wantLocalUi && (nativeUi === "codex" || nativeUi === "opencode")) {
       if (role !== "owner") throw new Error("Pair an owner device to open the local native UI.");
+      const direct = requireDirect(transport);
       const previousExitCode = process.exitCode;
       try {
-        if (nativeUi === "codex") await attachNativeCodex(config, session, false);
-        else await attachNativeOpenCode(config, session, false);
+        if (nativeUi === "codex") await attachNativeCodex(direct, session, false);
+        else await attachNativeOpenCode(direct, session, false);
       } finally {
         process.exitCode = previousExitCode;
       }
       return;
     }
-    await runInteractivePtyHandoff(config, role, session);
+    await runInteractivePtyHandoff(transport, role, session);
   };
   const onTeamPull = async (teamId: string): Promise<string> => {
     const team = await api.json<{ status?: string; branch?: string }>(`/teams/${encodeURIComponent(teamId)}`);
@@ -471,7 +480,13 @@ export async function launchWorkbench(options: LaunchWorkbenchOptions): Promise<
     ...(previewSource ? { previewSource } : {}),
   };
   const runner = options.runWorkbenchFn ?? tui!.runWorkbench;
-  return runner(runnerOptions);
+  try {
+    return await runner(runnerOptions);
+  } finally {
+    if (resolvedTransport.owned && transport.kind === "relay") {
+      transport.remote.close();
+    }
+  }
 }
 
 function loadPairedConfig(configPath: string): ClientConfig {
@@ -485,17 +500,30 @@ function loadPairedConfig(configPath: string): ClientConfig {
   if (typeof parsed.origin !== "string") {
     throw new Error("Invalid host origin in client configuration");
   }
-  const url = new URL(parsed.origin);
-  if (url.username || url.password || url.search || url.hash || url.pathname !== "/") {
-    throw new Error("Use the host origin without credentials, a path, or query parameters");
-  }
-  if (url.protocol !== "https:" && !(url.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname))) {
-    throw new Error("Remote pairing requires HTTPS");
+  const relay = parsed.relay && typeof parsed.relay === "object" && !Array.isArray(parsed.relay)
+    ? parsed.relay as { machineId?: unknown }
+    : undefined;
+  const origin = originOf(parsed.origin, Boolean(relay));
+  const projectId = typeof parsed.projectId === "string" ? parsed.projectId : undefined;
+  if (relay && typeof relay.machineId === "string") {
+    const rawAccess = parsed.access && typeof parsed.access === "object" && !Array.isArray(parsed.access)
+      ? parsed.access as { clientId?: unknown; clientSecret?: unknown }
+      : undefined;
+    const access = rawAccess && typeof rawAccess.clientId === "string" && typeof rawAccess.clientSecret === "string"
+      ? { clientId: rawAccess.clientId, clientSecret: rawAccess.clientSecret }
+      : undefined;
+    return {
+      origin,
+      token: parsed.token,
+      relay: { machineId: relay.machineId },
+      ...(access ? { access } : {}),
+      ...(projectId ? { projectId } : {}),
+    };
   }
   return {
-    origin: url.origin,
+    origin,
     token: parsed.token,
-    ...(typeof parsed.projectId === "string" ? { projectId: parsed.projectId } : {}),
+    ...(projectId ? { projectId } : {}),
   };
 }
 
@@ -511,14 +539,17 @@ export async function handleBareTtyEntry(argv: readonly string[], deps: BareTtyD
     stdout.write(`${formatUnpairedTtyHint(configPath)}\n`);
     return true;
   }
+  let relayApi: ReturnType<typeof createClientApi> | undefined;
   try {
     const config = loadPairedConfig(configPath);
-    const api = createClientApi(config);
+    relayApi = createClientApi(config);
     const launcher = deps.launch ?? launchWorkbench;
-    await launcher({ api, config, configPath, initialWorkspace: "board", env });
+    await launcher({ api: relayApi, config, configPath, initialWorkspace: "board", env });
   } catch (error) {
     stderr.write(`[Infinite] ${error instanceof Error ? error.message : "Client operation failed"}\n`);
     process.exitCode = 1;
+  } finally {
+    if (relayApi?.transport.kind === "relay") relayApi.transport.remote.close();
   }
   return true;
 }

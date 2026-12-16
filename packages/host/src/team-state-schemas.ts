@@ -237,6 +237,7 @@ interface TeamMemberSavedWorkBase {
   at: string;
 }
 export type TeamMemberSavedWork =
+  | (TeamMemberSavedWorkBase & { state: "lost"; reason: "missing" | "discarded"; repository?: never; branch?: never; commit?: never; failure?: never })
   | (TeamMemberSavedWorkBase & { state: "published"; repository: string; branch: string; commit: string; failure?: never })
   | (TeamMemberSavedWorkBase & { state: "nothing-to-save"; repository?: never; branch?: never; commit?: never; failure?: never })
   | (TeamMemberSavedWorkBase & { state: "retrying" | "gave-up"; repository: string; branch: string; commit?: string; failure: TeamSavedWorkFailure });
@@ -247,6 +248,7 @@ const teamSavedWorkFailureSchema = z.object({
   retryAt: z.iso.datetime(),
 }).strict();
 export const teamMemberSavedWorkSchema: z.ZodType<TeamMemberSavedWork> = z.discriminatedUnion("state", [
+  z.object({ revision: z.number().int().min(1), state: z.literal("lost"), reason: z.enum(["missing", "discarded"]), at: z.iso.datetime() }).strict(),
   z.object({ revision: z.number().int().min(1), state: z.literal("published"), repository: githubRepositorySchema, branch: gitBranchSchema, commit: commitHashSchema, at: z.iso.datetime() }).strict(),
   z.object({ revision: z.number().int().min(1), state: z.literal("nothing-to-save"), at: z.iso.datetime() }).strict(),
   z.object({ revision: z.number().int().min(1), state: z.literal("retrying"), repository: githubRepositorySchema, branch: gitBranchSchema, commit: commitHashSchema.optional(), at: z.iso.datetime(), failure: teamSavedWorkFailureSchema }).strict(),
@@ -341,6 +343,7 @@ interface TeamCheckBase {
   output: string;
   revision: number;
   round?: number;
+  receiptId?: string;
 }
 export type RunningTeamCheck = TeamCheckBase & { status: "running"; finishedAt?: never; exitCode?: never; scan?: never };
 export type PassedTeamCheck = TeamCheckBase & { status: "passed"; finishedAt: string; exitCode?: 0; scan?: never };
@@ -380,6 +383,7 @@ const teamCheckBaseShape = {
   output: z.string(),
   revision: z.number().int().min(1),
   round: z.number().int().min(0).optional(),
+  receiptId: z.string().min(1).optional(),
 };
 export const teamCheckSchema: z.ZodType<TeamCheckState> = z.discriminatedUnion("status", [
   z.object({ ...teamCheckBaseShape, status: z.literal("running") }).strict(),

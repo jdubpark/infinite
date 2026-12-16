@@ -46,7 +46,18 @@ export type SessionRuntime =
   | (SessionRuntimeBase & {
       transport: "cmux";
       nativeUi?: never;
+    })
+  | (SessionRuntimeBase & {
+      location: "cloud";
+      transport: "sprite";
+      nativeUi?: never;
+      sprite: SpriteSessionPlacement;
     });
+export interface SpriteSessionPlacement {
+  name: string;
+  cwd: string;
+  scratch: string;
+}
 export const sessionRuntimeSchema: z.ZodType<SessionRuntime> = z.discriminatedUnion("transport", [
   z.object({
     id: z.string().min(1),
@@ -58,6 +69,16 @@ export const sessionRuntimeSchema: z.ZodType<SessionRuntime> = z.discriminatedUn
     id: z.string().min(1),
     location: z.enum(["local", "cloud"]),
     transport: z.literal("cmux"),
+  }).strict(),
+  z.object({
+    id: z.string().min(1),
+    location: z.literal("cloud"),
+    transport: z.literal("sprite"),
+    sprite: z.object({
+      name: z.string().regex(/^[a-z][a-z0-9-]{1,62}$/),
+      cwd: z.string().startsWith("/"),
+      scratch: z.string().startsWith("/"),
+    }).strict(),
   }).strict(),
 ]);
 export interface LaptopWorkspace {
@@ -476,6 +497,7 @@ export interface Config {
   cmux?: { enabled: boolean; command?: string; hooksDir?: string };
   remote?: { enabled: boolean; relay?: { url: string; tokenFile: string } };
   usage?: import("./config.js").UsageConfig;
+  sprites?: import("./sprites/config.js").SpritesConfig;
   deployment?: import("./deployment.js").Deployment;
   sync?: { sharedGroup?: boolean; homeDir?: string };
   source?: { mirrorDir?: string; refreshMinutes?: number; remoteOverrides?: Record<string, string> };
@@ -509,16 +531,19 @@ export interface Config {
     accessTokenFile?: string;
     endpoint: string;
     detail: "minimal" | "full";
-    events: ("needs-you" | "turn-finished" | "exited" | "recording-error" | "goal-started" | "goal-finished" | "goal-stuck" | "goal-cancelled" | "team-started" | "team-finished" | "team-stuck" | "team-cancelled" | "team-blocked" | "host-storage" | "autonomy-interrupt" | "main-check")[];
+    events: ("needs-you" | "turn-finished" | "exited" | "recording-error" | "goal-started" | "goal-finished" | "goal-stuck" | "goal-cancelled" | "team-started" | "team-finished" | "team-stuck" | "team-cancelled" | "team-blocked" | "host-storage" | "autonomy-interrupt" | "main-check" | "sprites-hold")[];
     quietAutonomous?: boolean;
   };
 }
 export interface Receipt {
+  accepted?: true;
   requestId: string;
   state: "delivered" | "uncertain";
   seq: number;
 }
 export interface TeamLaunchScope {
+  sprite?: SpriteSessionPlacement & { dir: string };
+  spritePlan?: import("./sprites/member-source.js").SpriteWorkerPlan;
   haltScope?: readonly string[];
   missionReadPaths?: readonly string[];
 }
@@ -528,6 +553,9 @@ export interface WorkerState {
   status: Status;
   pid?: number;
   workerPid?: number;
+  spritePid?: number;
+  spriteEpoch?: number;
+  spriteOutSeq?: number;
   socketPath?: string;
   permissionSocketPath?: string;
   exitCode?: number;
@@ -781,6 +809,7 @@ export type WorkerRequest =
   | ({ op: "resize"; cols: number; rows: number } & InputControl)
   | ({ op: "stop"; requestId: string } & InputControl);
 export interface Bootstrap {
+  sprite?: import("./sprites/member-pty.js").SpriteBootstrap;
   session: Session;
   executionIdentity: ExecutionIdentity;
   profile: AgentProfile;

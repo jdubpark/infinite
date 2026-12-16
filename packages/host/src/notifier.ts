@@ -2,6 +2,7 @@ import { PROVIDER_NAMES, type Attention, type Prompt, type Provider } from "@inf
 import { publicAttention, type Manager } from "./manager.js";
 import type { PushSender, PushStore } from "./push.js";
 import type { FuseService, FuseInterrupt } from "./fuse/service.js";
+import type { SpriteAlert, SpriteAlertFeed } from "./sprites/alerts.js";
 import type { MainCheckNotice, MainCheckService } from "./main-check.js";
 import type { PermissionDeliveryService } from "./permission-agent-types.js";
 import { INTERRUPT_CLASSES, type InterruptClass } from "./permission-policy.js";
@@ -87,8 +88,10 @@ export class Notifier {
     private readonly fuse?: Pick<FuseService, "interrupts" | "markAnnounced">,
     private readonly permissions?: Pick<PermissionDeliveryService, "holder" | "ownerClass">,
     private readonly mainCheck?: Pick<MainCheckService, "notices" | "accepted">,
+    private readonly sprites?: Pick<SpriteAlertFeed, "alerts" | "active">,
   ) {}
   private fuseRetryAt = 0;
+  private spritePending: { alert: SpriteAlert; retryAt: number }[] = [];
   private monotonic = () => performance.now();
   start() { this.teamEvents(); this.goalEvents(); this.timer = setInterval(() => void this.tick().catch(() => {}), this.options.intervalMs); this.timer.unref(); }
   stop() { clearInterval(this.timer); }
@@ -126,10 +129,12 @@ export class Notifier {
     const storageDue = await this.storageEvents(Date.now());
     const fuseDue = this.fuseEvents();
     const mainCheckDue = this.mainCheckEvents();
-    if (!due.length && !lifecycle.length && !storageDue.length && !fuseDue.length && !mainCheckDue.length) return;
+    const spriteDue = this.spriteEvents();
+    if (!due.length && !lifecycle.length && !storageDue.length && !fuseDue.length && !mainCheckDue.length && !spriteDue.length) return;
     const devices = this.store.list();
     if (!devices.length) return;
     const messages = [
+      ...spriteDue.flatMap((item) => devices.map((d) => this.spriteMessage(item.alert, d.token))),
       ...due.flatMap((row) => devices.map((d) => this.message(row, d.token))),
       ...lifecycle.flatMap((item) => devices.map((d) => this.lifecycleMessage(item, d.token))),
       ...storageDue.flatMap((item) => devices.map((d) => this.storageMessage(item, d.token))),
@@ -144,6 +149,8 @@ export class Notifier {
       console.warn(`push: sender failed (${(error as Error).name})`);
       return;
     }
+    const spriteDelivered = spriteDue.filter((_entry, index) => tickets.slice(index * devices.length, (index + 1) * devices.length).some(ticket => ticket?.status === "ok"));
+    if (spriteDelivered.length) this.spritePending = this.spritePending.filter(entry => !spriteDelivered.includes(entry));
     mainCheckDue.forEach((item, index) => {
       const reached = devices.some((_device, device) => tickets[mainFirst + index * devices.length + device]?.status === "ok");
       if (reached) this.mainCheck?.accepted(item.projectId, item.notice, item.outcome);
@@ -210,6 +217,28 @@ export class Notifier {
       this.storageStatus.set(volume.label, { previous: volume.fullness, warningArmed, criticalArmed });
     }
     return due;
+  }
+  private spriteEvents(): { alert: SpriteAlert; retryAt: number }[] {
+    const sprites = this.sprites;
+    if (!sprites || !this.enabled("sprites-hold")) return [];
+    const fresh = sprites.alerts();
+    this.spritePending = [
+      ...this.spritePending.filter(entry => !fresh.some(next => next.kind === entry.alert.kind) && sprites.active(entry.alert)),
+      ...fresh.map(alert => ({ alert, retryAt: 0 })),
+    ];
+    const now = this.monotonic();
+    const due = this.spritePending.filter(entry => now >= entry.retryAt);
+    for (const entry of due) entry.retryAt = now + 60_000;
+    return due;
+  }
+  private spriteMessage(item: SpriteAlert, to: string) {
+    const machine = this.options.machineId ? { machineId: this.options.machineId } : {};
+    const text = item.kind === "hold"
+      ? { title: "Sprite launches paused", body: `${item.detail} Running Sprites keep running.`, collapseId: "sprites-hold" }
+      : item.kind === "quarantine"
+      ? { title: "Sprite launch record quarantined", body: "Check the private Sprite launch directory for unreadable records.", collapseId: "sprites-quarantine" }
+      : { title: item.cause === "sign-in" ? "Antigravity sign-in needed" : "Antigravity token refresh failing", body: item.detail, collapseId: "sprites-agy" };
+    return { to, ...text, data: { url: "/teams", ...machine }, channelId: "attention" as const, priority: "high" as const };
   }
   private fuseEvents(): FuseInterrupt[] {
     if (!this.fuse || !this.enabled("autonomy-interrupt") || this.monotonic() < this.fuseRetryAt) return [];

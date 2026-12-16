@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
-import { createClientApi, HttpError, type ClientApi } from "../packages/host/src/client-api.js";
+import { createClientApi, HttpError, requestSlots, type ClientApi } from "../packages/host/src/client-api.js";
 import { askForBrief, olderHost } from "../packages/host/src/team-cli.js";
 import { inProcessHost } from "./helpers.js";
 
@@ -304,5 +304,49 @@ test("ClientApi includes sync-failed category and detail and sync-in-progress re
         && error.retryAfterSeconds === 37
         && /37 seconds/.test(error.message),
     );
+  });
+});
+
+test("request slots start waiting tasks in order, free a slot when a task fails, and never start a waiter that was aborted", async () => {
+  const slots = requestSlots(2);
+  const started: string[] = [];
+  const gates = new Map<string, { pass: () => void; fail: () => void }>();
+  const outcomes = new Map<string, string>();
+  const run = (name: string, signal?: AbortSignal) => {
+    void slots(() => {
+      started.push(name);
+      if (name === "x") throw new Error("x threw");
+      return new Promise<string>((resolve, reject) => { gates.set(name, { pass: () => resolve(name), fail: () => reject(new Error(`${name} failed`)) }); });
+    }, signal).then(value => outcomes.set(name, `done ${value}`), (error: Error) => outcomes.set(name, error.message));
+  };
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const running = new AbortController(), dropped = new AbortController(), late = new AbortController();
+  late.abort(new Error("f left before waiting"));
+  run("a"); run("b"); run("c", running.signal); run("d", dropped.signal); run("e"); run("f", late.signal);
+  assert.deepEqual(started, ["a", "b"], "the first two tasks start in the caller's turn");
+  dropped.abort(new Error("d left the queue"));
+  await settle();
+  assert.deepEqual(Object.fromEntries(outcomes), { d: "d left the queue", f: "f left before waiting" });
+  gates.get("a")!.fail();
+  await settle();
+  assert.deepEqual([started, outcomes.get("a")], [["a", "b", "c"], "a failed"], "a failed task frees its slot for the next waiter");
+  running.abort(new Error("c was already running"));
+  gates.get("b")!.pass();
+  await settle();
+  assert.deepEqual(started, ["a", "b", "c", "e"], "the aborted waiters never start, and an abort after the start drops nobody");
+  run("x");
+  gates.get("c")!.pass();
+  await settle();
+  assert.deepEqual([started, outcomes.get("x")], [["a", "b", "c", "e", "x"], "x threw"]);
+  gates.get("e")!.pass();
+  await settle();
+  run("g"); run("h"); run("i");
+  assert.deepEqual(started, ["a", "b", "c", "e", "x", "g", "h"], "two slots are free again, and no more");
+  for (const name of ["g", "h"]) gates.get(name)!.pass();
+  await settle();
+  gates.get("i")!.pass();
+  await settle();
+  assert.deepEqual(Object.fromEntries(outcomes), {
+    d: "d left the queue", f: "f left before waiting", a: "a failed", b: "done b", x: "x threw", c: "done c", e: "done e", g: "done g", h: "done h", i: "done i",
   });
 });

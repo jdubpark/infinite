@@ -52,12 +52,13 @@ import { SESSION_PERMISSION_ACTOR_LABEL, isRequesterNotice, permissionChoices, r
 import type { TranscriptMessage } from "./transcript.js";
 import { TranscriptWatch, closesTurn } from "./transcript-watch.js";
 import { drainLaunch, runFinalDrain } from "./final-drain.js";
-import { buildLaunch, headlessResumeProfile } from "./launch.js";
+import { buildLaunch, headlessResumeProfile, localWorkerEnvironment } from "./launch.js";
 import { channelToken } from "./permission-headless.js";
 import { claudeTurnSignals, HeadlessChannelWorker } from "./permission-headless-worker.js";
-import { addClaudeCodeModeToLaunchEnv, addProjectIdToLaunchEnv } from "./worker-env.js";
-import { clearEgressEnvironment, workerEgressEnvironment } from "./egress.js";
-import { claudeConfigPath, recordClaudeTrustAsync } from "./workspace-trust.js";
+import { SpritePty, type SpriteExit } from "./sprites/member-pty.js";
+import { spriteKeyEcho, SpriteInputs, type StoredReceipt } from "./sprites/worker-input.js";
+import { attachSprite, restoreSprite } from "./sprites/worker-recording.js";
+import { spriteArgv } from "./sprites/member-spec.js";
 import { TerminalSnapshots } from "./terminal-snapshot.js";
 import { DEFAULT_TERMINAL_SIZE, isPtyTerminalSize, TERMINAL_SIZE_INDEX_FILE, TerminalBarrier, TerminalSizeIndex } from "./terminal-size.js";
 import { ptyTails } from "./pty-tail.js";
@@ -99,29 +100,26 @@ config.key = "";
 const dir = join(stateDir, "sessions", session.id);
 let signalIndex: SignalIndex | undefined;
 const journal = new Journal(join(dir, "events"), key, session.id, { onAppend: (event, meta) => { signalIndex?.observe(event, meta); } });
-if (journal.seq !== 0)
-  throw new Error("Refusing to start a second process for an existing session");
 const sizeIndex = new TerminalSizeIndex(join(dir, TERMINAL_SIZE_INDEX_FILE), key, session.id);
-signalIndex = new SignalIndex(dir, key, session.id, journal.seq);
 const terminal = new headless.Terminal({ ...DEFAULT_TERMINAL_SIZE, scrollback: 5000, allowProposedApi: true });
 const snapshots = new TerminalSnapshots(terminal);
+const recovery = await restoreSprite(config, dir, journal, terminal, snapshots, requestDigest);
+let spriteJournalSeq = recovery?.boundary ?? 0;
+signalIndex = new SignalIndex(dir, key, session.id, journal.seq);
 type AnswerRequest = Extract<WorkerRequest, { op: "answer" }>;
 type TeamAnswerRequest = Extract<WorkerRequest, { op: "team-answer" }>;
 type TeamPermissionExpansionRequest = Extract<WorkerRequest, { op: "team-permission-expand" }>;
 type SessionPermissionAnswerRequest = Extract<WorkerRequest, { op: "session-permission-answer" }>;
 type DeliveryRequest = Extract<WorkerRequest, { op: "input" | "raw" | "key" | "stop" }>;
-type StoredReceipt = Receipt & { digest: string; result?: AnswerResult };
-const receipts = new Map<string, StoredReceipt>();
+const inputs = recovery?.inputs ?? new SpriteInputs();
+const receipts = inputs.receipts;
 const invalidatedTeamPermissionDecisions = new Set<string>();
 const invalidatedSessionPermissionDecisions = new Set<string>();
 const publicReceipt = ({ digest: _digest, ...receipt }: StoredReceipt) =>
   receipt;
-const initial = initialAttention(
-  new Date().toISOString(),
-  Boolean(config.prompt),
-);
+const initial = recovery?.state.attention ?? initialAttention(new Date().toISOString(), Boolean(config.prompt));
 let attention: Attention = { ...initial, now: describeNow(initial, provider) };
-let state: WorkerState & { status: WorkerLifecycleStatus } = {
+let state: WorkerState & { status: WorkerLifecycleStatus } = recovery?.state ?? {
   status: "starting", seq: 0, screen: "", attention,
   capabilities: { terminalSnapshot: 1, inputControl: 1 },
   control: null,
@@ -130,7 +128,9 @@ let state: WorkerState & { status: WorkerLifecycleStatus } = {
   ...(session.resumeNativeSession ? { nativeSession: session.resumeNativeSession } : {}),
   ...(session.workspace ? { execution: { location: "laptop", state: "connecting", cloudReady: false } as const } : {}),
 };
-let child: ReturnType<typeof spawn> | undefined;
+let child: ReturnType<typeof spawn> | SpritePty | undefined;
+let spriteOfflineAt = session.runtime?.transport === "sprite" ? Date.now() : undefined;
+let resumingSprite = Boolean(recovery);
 let native: Awaited<ReturnType<typeof startNativeCodex>> | Awaited<ReturnType<typeof startNativeOpenCode>> | undefined;
 let nativeRestartHold = false, heldExit: { pty: NonNullable<typeof child>; exitCode: number } | undefined, flushHeldExit: (() => void) | undefined;
 let executor: ExecutorTunnel | undefined;
@@ -165,6 +165,7 @@ const persist = () => {
   if (covered !== undefined) lastPersistedCoverage = covered;
   writeSealed(join(dir, "status.sealed"), key, `${session.id}:status`, {
     ...state,
+    ...(config.sprite ? { spriteJournalSeq } : {}),
     ...(covered !== undefined ? { sizeIndexCoveredSeq: covered } : {}),
     screen: "",
     seq: journal.seq,
@@ -216,7 +217,7 @@ function recordingFailure() {
   state = { ...state, status: workerLifecycle.transition(state.status, "recording-error") };
   publish(applyLifecycle(attention, "recording-error", new Date().toISOString()));
   try {
-    child?.kill("SIGSTOP");
+    if (!resumingSprite) child?.kill("SIGSTOP");
     native?.suspend();
   } catch {
   }
@@ -297,13 +298,14 @@ function blockShown(open: Prompt) {
 }
 
 let drainOpen = false;
-let teamReportReceipt: { requestId: string; digest: string } | undefined;
+let teamReportReceipt = recovery?.report;
 const readReportRefusal = workerReadReportGuard(stateDir, key, session.team, session.id);
 const issuedCredentials = new Set<string>();
 let evidenceReader: EvidenceReader | undefined;
 const entryRoute = session.team?.entryTools
   ? createEntryRoute({
       team: session.team,
+      history: recovery?.entries,
       own: () => ({ token: hookToken, url: hookServer?.url ?? "", credentials: [...issuedCredentials] }),
       reader: () => {
         evidenceReader ??= new EvidenceReader({ databasePath: evidenceDatabasePath(stateDir), vaultKey: key, modules: { blackboard: BLACKBOARD_READ_VERSION } });
@@ -316,6 +318,7 @@ const entryRoute = session.team?.entryTools
   : undefined;
 const transcriptWatch = new TranscriptWatch({
   provider,
+  restored: recovery?.telemetry,
   requestedModel: session.teamModelProfile?.model,
   onUsage: record => { append("usage", { ...record }); },
 });
@@ -398,7 +401,7 @@ async function onHook(route: HookRoute, body: unknown, run?: string): Promise<Ho
     teamReportReceipt = { requestId: report.requestId, digest };
     return;
   }
-  if (route === "drain") { const started = drainOpen ? transcriptWatch.drainFinal() : undefined; return started ? { transcript: started } : undefined; }
+  if (route === "drain") { const started = drainOpen || (session.runtime?.transport === "sprite" && state.status === "running") ? transcriptWatch.drainFinal() : undefined; return started ? { transcript: started } : undefined; }
   if (route === "transcript") return state.status === "running" || (drainOpen && state.status !== "recording-error") ? onTranscript(body) : undefined;
   if (state.status !== "running") return;
   if (route === "antigravity") return telemetry.antigravityHook(body);
@@ -458,13 +461,14 @@ async function onHook(route: HookRoute, body: unknown, run?: string): Promise<Ho
 }
 
 const screenActivity = new WorkerScreenActivity(config.attention.idleAfterMs);
+if (recovery) screenActivity.rebaseline(screen().split("\n"), provider);
 const limitTracker = new WorkerLimitWatch(provider, config.attention.limitConfirmMs, (signal, source, agent) => record(signal, source, agent));
-const telemetry = new WorkerProviderTelemetry({ session, state: () => state, transcriptWatch, limitTracker, persist, append, record });
+const telemetry = new WorkerProviderTelemetry({ session, restored: recovery?.telemetry, state: () => state, transcriptWatch, limitTracker, persist, append, record });
 let missCount = 0;
 let answering: number | undefined;
 
 function checkScreen() {
-  if (state.status !== "running" || permissionChannel?.waiting()) return;
+  if (state.status !== "running" || spriteOfflineAt !== undefined || permissionChannel?.waiting()) return;
   try {
     const lines = screen().split("\n");
     const detected = detectPrompt(lines, provider);
@@ -602,20 +606,34 @@ function refreshControl(request: InputControl) {
   if (currentControl() && controller && request.leaseId === controller.lease.id && request.actor?.id === controller.actorId)
     controller.lease.expiresAt = Date.now() + CONTROL_TTL_MS;
 }
-function requestDigest(request: (DeliveryRequest | AnswerRequest | TeamAnswerRequest | TeamPermissionExpansionRequest)) {
+function requestDigest(request: DeliveryRequest | AnswerRequest | TeamAnswerRequest | TeamPermissionExpansionRequest | Event["data"]) {
   const { actor: _actor, leaseId: _leaseId, ...input } = request;
   return createHash("sha256").update(JSON.stringify(input)).digest("hex");
 }
 
-function deliver(
-  request: DeliveryRequest,
-): Receipt {
+function inputWriter(pty: NonNullable<typeof child>, receipt: StoredReceipt, message?: string) {
+  if (!(pty instanceof SpritePty)) return { delivery: undefined, write: (data: string) => pty.write(data), stop: () => pty.kill("SIGTERM") };
+  const delivery = inputs.begin(receipt, append, message, pty.screenCursor);
+  return {
+    delivery,
+    write: (data: string, final = true) => { if (data) pty.write(data, delivery.frame(final)); },
+    stop: () => pty.kill("SIGTERM", delivery.frame(true)),
+  };
+}
+
+type InputReply = Receipt | (() => Promise<Receipt>);
+async function serializeInput(enqueue: () => InputReply | Promise<InputReply>) {
+  const reply = await serialize(enqueue);
+  return typeof reply === "function" ? reply() : reply;
+}
+
+function deliver(request: DeliveryRequest, generation?: number): InputReply {
   const digest = requestDigest(request);
   const previous = receipts.get(request.requestId);
   if (previous) {
     if (previous.digest !== digest)
       throw new Error("Request ID already belongs to different input");
-    return publicReceipt(previous);
+    if (request.op !== "stop" || !inputs.retryStop(request.requestId)) return publicReceipt(previous);
   }
   checkControl(request);
   if (handoffReceipt && request.op !== "stop") throw new Error("This session yielded to a team; further input is disabled");
@@ -623,71 +641,51 @@ function deliver(
   if (nativeRestartHold && request.op !== "stop") throw new Refusal("unsupported");
   if (state.status !== "running" || !child)
     throw new Error("Session is not running");
-  if (
-    request.op === "input" &&
-    request.force !== true &&
-    attention.state === "needs-you" &&
-    attention.prompt &&
-    blockShown(attention.prompt)
-  )
+  if (child instanceof SpritePty && request.op !== "stop" && (generation === undefined || child.inputGeneration !== generation))
+    throw new Refusal("unsupported", "The Sprite terminal has not caught up. Check the screen before sending input.");
+  if (request.op === "input" && !request.force && attention.state === "needs-you" && attention.prompt && blockShown(attention.prompt))
     throw new Refusal("prompt-open");
-  if (
-    request.op === "input" &&
-    request.text.includes("\n") &&
-    !terminal.modes.bracketedPasteMode
-  )
-    throw new Error(
-      "This terminal has not enabled multiline paste. Send one line or use native attach.",
-    );
+  if (request.op === "input" && request.text.includes("\n") && !terminal.modes.bracketedPasteMode)
+    throw new Error("This terminal has not enabled multiline paste. Send one line or use native attach.");
   flush();
-  const intent = append("input-intent", { ...request });
-  const receipt: StoredReceipt = {
-    requestId: request.requestId,
-    state: "uncertain",
-    seq: intent.seq,
-    digest,
-  };
+  const pty = child;
+  const intent = append("input-intent", { ...request, ...(pty instanceof SpritePty ? { spriteDigest: digest } : {}) });
+  const receipt: StoredReceipt = { requestId: request.requestId, state: "uncertain", seq: intent.seq, digest };
   receipts.set(request.requestId, receipt);
+  const message = request.op === "input" && request.submit ? request.text : undefined;
+  const { write, stop, delivery } = inputWriter(pty, receipt, message);
   let retireWaiting = false;
   let endFencedNative = false;
   if (request.op === "input") {
-    child.write(
-      terminal.modes.bracketedPasteMode
-        ? `\x1b[200~${request.text}\x1b[201~`
-        : request.text,
-    );
-    if (request.submit) child.write("\r");
-  } else if (request.op === "raw") child.write(request.text);
+    write(terminal.modes.bracketedPasteMode ? `\x1b[200~${request.text}\x1b[201~` : request.text, !request.submit);
+    if (request.submit) write("\r");
+  } else if (request.op === "raw") write(request.text);
   else if (request.op === "key") {
-    child.write(
-      {
-        interrupt: "\x03",
-        enter: "\r",
-        escape: "\x1b",
-        up: "\x1b[A",
-        down: "\x1b[B",
-        tab: "\t",
-      }[request.key],
-    );
+    write({ interrupt: "\x03", enter: "\r", escape: "\x1b", up: "\x1b[A", down: "\x1b[B", tab: "\t" }[request.key]);
   } else if (permissionChannel?.waiting()) retireWaiting = true;
   else if (nativeRestartHold) {
     transcriptWatch.stopRequested();
     endFencedNative = true;
   } else {
     transcriptWatch.stopRequested();
-    child.kill("SIGTERM");
+    stop();
   }
-  const result = append("input-result", {
-    requestId: request.requestId,
-    state: "delivered",
-    ...(request.op === "input" && request.submit ? { message: request.text } : {}),
-  });
-  receipt.state = "delivered";
-  receipt.seq = result.seq;
+  if (!delivery) {
+    const result = append("input-result", { requestId: request.requestId, state: "delivered", message });
+    receipt.state = "delivered";
+    receipt.seq = result.seq;
+  }
   refreshControl(request);
   if (retireWaiting) permissionChannel!.retire("stopped");
   if (endFencedNative) endSession?.();
-  return publicReceipt(receipt);
+  if (!delivery) return publicReceipt(receipt);
+  return async () => {
+    const online = () => pty instanceof SpritePty && pty.online;
+    const wait = online() && (request.op === "stop" || request.op === "input");
+    await delivery.finish(undefined, wait);
+    const queued = (!wait || !online()) && receipt.state === "uncertain";
+    return queued ? { ...publicReceipt(receipt), accepted: true as const } : publicReceipt(receipt);
+  };
 }
 
 type RefusalCode =
@@ -710,15 +708,13 @@ const arrow = (key: "up" | "down") =>
   (terminal.modes.applicationCursorKeysMode ? "\x1bO" : "\x1b[") +
   (key === "up" ? "A" : "B");
 
-async function answer(
-  request: AnswerRequest | TeamAnswerRequest,
-): Promise<Receipt & { result?: AnswerResult }> {
+async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<InputReply> {
   const teamRequest = request.op === "team-answer" ? request : undefined;
   const answerText = request.op === "answer" ? request.text : teamRequest?.choice === "reject" ? teamRequest.text : undefined;
   const digest = requestDigest(request);
   const previous = receipts.get(request.requestId);
   if (previous) {
-    if (previous.digest !== digest || (previous.result === undefined && !teamRequest))
+    if (previous.digest !== digest || (previous.result === undefined && !teamRequest && session.runtime?.transport !== "sprite"))
       throw new Error("Request ID already belongs to different input");
     return publicReceipt(previous);
   }
@@ -747,6 +743,7 @@ async function answer(
   const pty = child;
   if (state.status !== "running" || !pty)
     throw new Error("Session is not running");
+  const generation = pty instanceof SpritePty ? pty.answerGeneration : undefined;
   const prompt = attention.prompt;
   if (
     attention.state !== "needs-you" ||
@@ -801,6 +798,7 @@ async function answer(
   flush();
   const intent = append("input-intent", {
     op: "answer",
+    ...(pty instanceof SpritePty ? { spriteDigest: digest } : {}),
     requestId: request.requestId,
     promptId: prompt.id,
     option: chosen.index,
@@ -824,14 +822,15 @@ async function answer(
     state: "uncertain",
     seq: intent.seq,
     digest,
-    ...(teamRequest ? {} : { result: "refused" as AnswerResult }),
+    ...(teamRequest || pty instanceof SpritePty ? {} : { result: "refused" as AnswerResult }),
   };
   receipts.set(request.requestId, receipt);
+  const { write, delivery } = inputWriter(pty, receipt);
   const unchanged = () => {
     const now = screenPrompt();
     return now && hashOf(now.fingerprint) === prompt.hash ? now : null;
   };
-  const beforeWrite = (reviewedScreen = true) => {
+  const beforeWrite = (reviewedScreen = true, beforeEcho?: string) => {
     if (teamRequest && invalidatedTeamPermissionDecisions.has(teamRequest.decisionId)) throw new Refusal("control-lost");
     if (teamRequest && Date.parse(teamRequest.expiresAt) <= Date.now()) throw new Refusal("prompt-changed");
     if (teamRequest) checkControl(teamRequest);
@@ -841,6 +840,11 @@ async function answer(
         session.team.memberId !== teamRequest.assignment.memberId || session.team.revision !== teamRequest.assignment.revision ||
         session.team.role !== teamRequest.assignment.role || session.team.taskId !== teamRequest.assignment.taskId))
       throw new Refusal("unsupported");
+    if (pty instanceof SpritePty) {
+      if (generation === undefined || generation !== pty.answerGeneration) throw new Refusal("prompt-changed");
+      const echoed = beforeEcho && spriteKeyEcho(beforeEcho, screen(), keys[0]);
+      if (reviewedScreen ? !unchanged() && !echoed : screenPrompt()) throw new Refusal("prompt-changed");
+    }
     if (teamRequest && reviewedScreen && !showsReviewed(screenPrompt())) throw new Refusal("prompt-changed");
     if (teamRequest && !reviewedScreen && screenPrompt()) throw new Refusal("prompt-changed");
   };
@@ -849,14 +853,15 @@ async function answer(
     let result: AnswerResult = "still-open";
     if (yesNo) {
       beforeWrite();
-      pty.write(keys[0]);
+      const beforeEcho = delivery ? screen() : undefined;
+      write(keys[0], false);
       await sleep(40);
-      beforeWrite();
-      pty.write("\r");
+      beforeWrite(true, beforeEcho);
+      write("\r", true);
     } else {
       for (const key of keys.slice(0, -1)) {
         beforeWrite();
-        pty.write(arrow(key as "up" | "down"));
+        write(arrow(key as "up" | "down"), false);
         await sleep(40);
       }
       let onTarget = false;
@@ -871,7 +876,7 @@ async function answer(
         }
         if (Date.now() >= until) break;
       }
-      if (onTarget) { beforeWrite(); pty.write("\r"); }
+      if (onTarget) { beforeWrite(); write("\r", answerText === undefined); }
       else result = "changed";
     }
     if (result !== "changed")
@@ -882,50 +887,42 @@ async function answer(
           break;
         }
       }
-    if (result === "closed") {
+    const closePrompt = () => {
       if (attention.prompt?.id === prompt.id)
-        record(
-          {
-            kind: "prompt-closed",
-            promptId: prompt.id,
-            reason: "answered-here",
-            label: chosen.label,
-          },
-          "host",
-        );
+        record({ kind: "prompt-closed", promptId: prompt.id, reason: "answered-here", label: chosen.label }, "host");
+    };
+    if (result === "closed") {
+      if (!delivery) closePrompt();
       if (answerText !== undefined) {
         await sleep(150);
         beforeWrite(false);
-        pty.write(
-          terminal.modes.bracketedPasteMode
-            ? `\x1b[200~${answerText}\x1b[201~`
-            : answerText,
-        );
+        write(terminal.modes.bracketedPasteMode ? `\x1b[200~${answerText}\x1b[201~` : answerText, false);
         beforeWrite(false);
-        pty.write("\r");
+        write("\r", true);
       }
     }
-    record(
-      {
-        kind: "answer",
-        promptId: prompt.id,
-        requestId: request.requestId,
-        option: { index: chosen.index, label: chosen.label },
-        text: answerText !== undefined,
-        result,
-      },
-      "host",
-    );
-    const done = append("input-result", {
-      requestId: request.requestId,
-      state: "delivered",
-      result,
-    });
-    receipt.state = "delivered";
-    receipt.seq = done.seq;
-    receipt.result = result;
-    refreshControl(request);
-    return publicReceipt(receipt);
+    const complete = () => {
+      if (receipt.state === "delivered" || !delivery) {
+        if (delivery && result === "closed") closePrompt();
+        record({
+          kind: "answer", promptId: prompt.id, requestId: request.requestId,
+          option: { index: chosen.index, label: chosen.label }, text: answerText !== undefined, result,
+        }, "host");
+      }
+      if (!delivery) {
+        const done = append("input-result", { requestId: request.requestId, state: "delivered", result });
+        receipt.state = "delivered";
+        receipt.seq = done.seq;
+        receipt.result = result;
+      }
+      refreshControl(request);
+      return publicReceipt(receipt);
+    };
+    if (!delivery) return complete();
+    return async () => {
+      await delivery.finish(result, pty instanceof SpritePty && pty.online);
+      return complete();
+    };
   } catch (error) {
     if (teamRequest) return publicReceipt(receipt);
     throw error;
@@ -968,7 +965,7 @@ function expandTeamPermission(request: TeamPermissionExpansionRequest): Receipt 
   const sameAssignment = (left: TeamAssignment | undefined) => Boolean(left &&
     left.runId === assigned.runId && left.memberId === assigned.memberId && left.revision === assigned.revision &&
     left.role === assigned.role && left.taskId === assigned.taskId);
-  const assertCurrent = (pty: ReturnType<typeof spawn> | undefined) => {
+  const assertCurrent = (pty: typeof child) => {
     if (state.status !== "running" || !pty || child !== pty || handoffReceipt ||
         provider !== "codex" || session.runtime?.transport !== "pty" || session.runtime.nativeUi ||
         !sameAssignment(session.team) || request.targetSessionId !== session.id)
@@ -1185,12 +1182,14 @@ const server = createServer((socket) => {
     socket.setTimeout(0);
     try {
       const request = JSON.parse(data.slice(0, end)) as WorkerRequest;
+      if (resumingSprite && request.op !== "state" && request.op !== "snapshot") throw new Refusal("unsupported");
       let result: unknown;
       if (request.op === "state") {
         currentControl();
         const sizeIndexCoveredSeq = sizeIndex.coveredSeq(journal.seq);
         result = {
           ...state,
+          ...(spriteOfflineAt !== undefined && state.status === "running" ? { status: "unavailable" } : {}),
           ...(sizeIndexCoveredSeq !== undefined ? { sizeIndexCoveredSeq } : {}),
           attention,
           seq: journal.seq,
@@ -1198,7 +1197,7 @@ const server = createServer((socket) => {
         };
       } else if (request.op === "handoff-stop") {
         result = await serialize(async () => {
-          if (!handoffReceipt || !session.handoff?.policy || !child || !/^[a-f0-9-]{36}$/.test(request.requestId)) throw new Refusal("unsupported");
+          if (child instanceof SpritePty || !handoffReceipt || !session.handoff?.policy || !child || !/^[a-f0-9-]{36}$/.test(request.requestId)) throw new Refusal("unsupported");
           checkControl({});
           if (state.handoffQuiescence?.requestId === request.requestId) return state;
           if (state.status !== "running") throw new Error("The source exited without a verified handoff process receipt");
@@ -1282,15 +1281,18 @@ const server = createServer((socket) => {
         });
       } else if (request.op === "answer") {
         if (!validAnswer(request)) throw new Error("Invalid answer request");
-        result = await serialize(() => {
+        const generation = child instanceof SpritePty ? child.answerGeneration : undefined;
+        result = await serializeInput(() => {
           if (state.status === "recording-error") throw new Error("Recording failed");
+          if (child instanceof SpritePty && (generation === undefined || child.answerGeneration !== generation))
+            throw new Refusal("prompt-changed");
           if (!permissionChannel?.owns(request.promptId, request.requestId)) return answer(request);
           if (!request.missionManaged) checkControl(request);
           return permissionChannel.answer(request);
         });
       } else if (request.op === "team-answer") {
         if (!validTeamAnswer(request)) throw new Error("Invalid delegated answer request");
-        result = await serialize(() => answer(request));
+        result = await serializeInput(() => answer(request));
       } else if (request.op === "team-permission-expand") {
         if (!validTeamPermissionExpansion(request)) throw new Error("Invalid collapsed permission expansion request");
         result = await serialize(() => expandTeamPermission(request));
@@ -1316,20 +1318,13 @@ const server = createServer((socket) => {
             /[\x00-\x08\x0b-\x1f\x7f]/.test(request.text))
         )
           throw new Error("Input contains terminal control characters");
-        if (
-          request.op === "input" &&
-          request.force !== undefined &&
-          typeof request.force !== "boolean"
-        )
+        if (request.op === "input" && request.force !== undefined && typeof request.force !== "boolean")
           throw new Error("Invalid input request");
-        if (
-          request.op === "key" &&
-          !["interrupt", "enter", "escape", "up", "down", "tab"].includes(
-            request.key,
-          )
-        )
+        if (request.op === "key" && !["interrupt", "enter", "escape", "up", "down", "tab"].includes(request.key))
           throw new Error("Invalid key");
-        result = await serialize(() => deliver(request));
+        const generation = child instanceof SpritePty && request.op !== "stop"
+          ? await child.prepareInput(() => screenPrompt()?.fingerprint) : undefined;
+        result = await serializeInput(() => deliver(request, generation));
       }
       socket.end(JSON.stringify({ result }) + "\n");
     } catch (error) {
@@ -1363,7 +1358,7 @@ const permissionChannel = config.permissionChannel && session.headless?.channel 
       },
       end: () => endSession?.(),
       refusal: code => new Refusal(code),
-    })
+    }, recovery?.channel)
   : undefined;
 if (permissionChannel) setInterval(() => { try { permissionChannel.tick(); } catch { recordingFailure(); } }, 60_000).unref();
 const wantsHooks = provider === "antigravity" ||
@@ -1381,6 +1376,7 @@ const hookServer = wantsHooks
     }).catch(() => null)
   : null;
 async function exitWorker(code: number) {
+  if (child instanceof SpritePty) child.close();
   native?.stop();
   const workspaceClosing = hybrid?.close();
   executor?.close();
@@ -1399,72 +1395,22 @@ server.on("error", () => process.exit(1));
 server.listen(workerSocket, async () => {
   chmodSync(workerSocket, 0o600);
   try {
-    journal.append("lifecycle", {
-      status: "starting",
-      provider,
-      contextVersion: session.contextVersion,
-    });
+    if (!journal.seq) journal.append("lifecycle", { status: "starting", provider, contextVersion: session.contextVersion });
     persist();
-    const env: Record<string, string> = { ...config.openCodeMemberEnv };
-    if (!config.openCodeMemberEnv) {
-      for (const name of ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"]) {
-        const value = process.env[name];
-        if (value) env[name] = value;
-      }
-    }
-    env.TERM = "xterm-256color";
-    addProjectIdToLaunchEnv(env, session.projectId);
-    addClaudeCodeModeToLaunchEnv(env, config.codeMode && !session.headless?.channel);
-    if (config.codexTraceRoot) env.CODEX_ROLLOUT_TRACE_ROOT = config.codexTraceRoot;
-    if (config.github) {
-      env.INFINITE_GITHUB_GRANT = config.github.grant;
-      env.INFINITE_GITHUB_PROXY = config.github.proxy;
-    }
-    if (session.team) {
-      if (!hookServer) throw new Error("Team report channel could not start");
-      const { verificationRefused: _refused, entryTools: _entryTools, hostProfiles: _hostProfiles, ...binding } = session.team;
-      env.INFINITE_TEAM_ASSIGNMENT = JSON.stringify(binding);
-      if (provider === "antigravity" && session.team.entryTools && session.team.role !== "mission-coordinator") env.INFINITE_TEAM_ENTRY_TOOLS = "1";
-      if (session.team.role === "mission-coordinator")
-        env.INFINITE_MISSION_ASSIGNMENT = JSON.stringify({ missionId: session.team.runId, memberId: session.team.memberId, revision: session.team.revision });
-      if (session.workspaceTrusted) {
-        env.INFINITE_TRUSTED_WORKSPACE = session.cwd;
-        if (provider === "claude" && env.HOME && !/(^|\/)sudo$/.test(profile.command))
-          try { await recordClaudeTrustAsync(claudeConfigPath(env.HOME), session.cwd); }
-          catch (error) { journal.append("lifecycle", { workspaceTrust: "unrecorded", reason: error instanceof Error ? error.message : String(error) }); }
-      }
-    }
-    if (permissionChannel && !hookServer) throw new Error("The permission channel could not start");
-    if (hookServer) {
-      env.INFINITE_HOOK_URL = hookServer.url;
-      env.INFINITE_HOOK_TOKEN = hookToken;
-    }
-    const egress = workerEgressEnvironment(session.projectId, session.id, process.env, Date.now(), executionIdentity);
-    if (egress.status === "invalid") throw new Error("The egress proxy address this worker inherited is unusable, so the session was not started");
-    clearEgressEnvironment(env); Object.assign(env, egress.env);
-    if (egress.status === "no-key") journal.append("lifecycle", { egress: "no-credential" });
-    const relayPath = fileURLToPath(
-      new URL(
-        import.meta.url.endsWith(".ts") ? "./hook-relay.ts" : "./hook-relay.js",
-        import.meta.url,
-      ),
-    );
-    let launch = buildLaunch(
-      provider,
-      profile,
-      config.prompt,
-      hookServer ? { url: hookServer.url, token: hookToken } : null,
-      relayPath,
-      config.attention.hooks,
-      Boolean(session.team),
-      session.teamModelProfile,
-      session.handoff?.policy ? session.id : undefined,
-      session.workspaceTrusted ? session.cwd : undefined,
-      Boolean(session.team?.entryTools), permissionChannel?.run ?? false,
-      egress.status !== "off",
-      config.codeMode,
+    const hooks = hookServer ? { url: hookServer.url, token: hookToken } : null;
+    const remote = session.runtime?.transport === "sprite";
+    if (remote && (!config.sprite || !session.team || !hooks || session.runtime?.transport !== "sprite" || session.runtime.sprite.name !== config.sprite.name))
+      throw new Error("Missing Sprite bootstrap or member hook channel");
+    const { env, egress } = remote ? { env: {} as Record<string, string>, egress: { status: "off", env: {} } }
+      : await localWorkerEnvironment(config, executionIdentity, hooks, data => append("lifecycle", data));
+    const relayPath = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "./hook-relay.ts" : "./hook-relay.js", import.meta.url));
+    const localLaunch = (selected: typeof profile, prompt: string) => buildLaunch(
+      provider, selected, prompt, hooks, relayPath, config.attention.hooks, Boolean(session.team), session.teamModelProfile,
+      session.handoff?.policy ? session.id : undefined, session.workspaceTrusted ? session.cwd : undefined,
+      Boolean(session.team?.entryTools), permissionChannel?.run ?? false, egress.status !== "off", config.codeMode,
       session.runtime?.nativeUi ? 0 : session.nativeArgs?.length,
     );
+    let launch = remote ? profile : localLaunch(profile, config.prompt);
     let restartNativeObserver: ((restoredThreadId: string) => void) | undefined;
     if (session.runtime?.nativeUi === "codex") {
       let codexRecovery: ReturnType<typeof prepareCodexWorkerExecution> | undefined;
@@ -1569,17 +1515,26 @@ server.listen(workerSocket, async () => {
     if (provider === "antigravity" && session.team?.role === "mission-coordinator" && !/(^|\/)sudo$/.test(profile.command))
       assertAntigravityMissionHome(env);
     for (const credential of sessionCredentials(env)) issuedCredentials.add(credential);
-    child = spawnPty(launch.command, launch.args, {
+    const sprite = remote ? attachSprite(config, {
+      dir, journal, inputs, hooks: hooks!, channelRun: () => permissionChannel?.run, recovery, terminal, terminalBarrier,
+      state: () => state, append, flush, checkScreen, persist, recordingFailure, publish, exit: exitWorker,
+      checkpoint: () => { spriteJournalSeq = journal.seq; },
+      offline: at => { spriteOfflineAt = at; if (at === undefined) resumingSprite = false; },
+    }) : undefined;
+    child = sprite ?? spawnPty(launch.command, launch.args, {
       cwd: session.cwd,
       env,
       cols: terminal.cols,
       rows: terminal.rows,
       name: "xterm-256color",
     });
-    state = { ...state, status: workerLifecycle.transition(state.status, "running"), pid: child.pid, terminalSize: { cols: terminal.cols, rows: terminal.rows } };
+    const identity = sprite ? { spriteEpoch: config.sprite!.epoch, spriteOutSeq: config.sprite!.outFrom ?? 0 } : { pid: child.pid };
+    state = { ...state, status: workerLifecycle.transition(state.status, "running"), ...identity, terminalSize: { cols: terminal.cols, rows: terminal.rows } };
     publish(attention);
-    const runningEvent = journal.append("lifecycle", { status: "running", pid: child.pid, cols: terminal.cols, rows: terminal.rows });
-    sizeIndex.append(runningEvent.seq, { cols: terminal.cols, rows: terminal.rows });
+    if (!recovery?.recordedRunning) {
+      const runningEvent = journal.append("lifecycle", { status: "running", ...identity, cols: terminal.cols, rows: terminal.rows });
+      sizeIndex.append(runningEvent.seq, { cols: terminal.cols, rows: terminal.rows });
+    }
     persist();
     const output = (data: string) => {
       const arrivedAt = Date.now();
@@ -1608,10 +1563,10 @@ server.listen(workerSocket, async () => {
     };
     const onData = (data: string) => terminalBarrier.dispatch(() => output(data), Buffer.byteLength(data, "utf8"));
     child.onData(onData);
-    const tails = ptyTails(child, onData);
+    const tails = child instanceof SpritePty ? undefined : ptyTails(child, onData);
     const finalDrain = async () => {
       try {
-        if (!hookServer || !transcriptWatch.reading) return;
+        if (sprite || !hookServer || !transcriptWatch.reading) return;
         const launch = drainLaunch(profile, relayPath);
         if (!launch) return;
         const drainEnv: Record<string, string> = {};
@@ -1625,17 +1580,18 @@ server.listen(workerSocket, async () => {
         try { await runFinalDrain(launch, drainEnv); } finally { drainOpen = false; }
       } catch {}
     };
-    const exited = (exitCode: number, forced = false) => {
+    const exited = (exitCode: number, forced = false, remoteExit?: SpriteExit) => {
       if (state.status === "exited" || (state.status === "recording-error" && state.exitCode !== undefined) || (state.status !== "recording-error" && permissionChannel?.exited(exitCode))) return;
       native?.stop();
       void hybrid?.close().catch(() => {}); executor?.close();
       try {
         flush();
         controller = null;
-        const tail = tails.marker(forced ? child : undefined);
+        const tail = tails?.marker(forced && !(child instanceof SpritePty) ? child : undefined)
+          ?? (remoteExit?.lost || remoteExit?.tailComplete === false ? { outputTailIncomplete: true as const } : {});
         state = { ...state, status: workerLifecycle.transition(state.status, "exited"), exitCode, control: null, ...tail };
         publish(applyLifecycle(attention, "exited", new Date().toISOString()));
-        append("lifecycle", { status: "exited", exitCode, ...tail });
+        if (!recovery?.recordedExit) append("lifecycle", { status: "exited", ...tail, ...(remoteExit ?? { exitCode }) });
         signalIndex?.checkpoint(journal.seq);
         persist();
       } catch {
@@ -1661,8 +1617,8 @@ server.listen(workerSocket, async () => {
       if (nativeRestartHold) { heldExit = { pty: pty!, exitCode }; return; }
       terminalBarrier.dispatch(() => exited(exitCode));
     };
-    const initialPty = child;
-    child.onExit(bindExit(initialPty));
+    if (child instanceof SpritePty) child.onExit(exit => terminalBarrier.dispatch(() => exited(exit.exitCode, false, exit)));
+    else child.onExit(bindExit(child));
     restartNativeObserver = restoredThreadId => {
       if (!native) return;
       const nextStatus = workerLifecycle.transition(state.status, "running");
@@ -1677,18 +1633,21 @@ server.listen(workerSocket, async () => {
       sizeIndex.append(restartedEvent.seq, { cols: terminal.cols, rows: terminal.rows });
       persist();
       pty.onData(onData);
-      tails.track(pty);
+      tails?.track(pty);
       pty.onExit(bindExit(pty));
     };
     resumeProvider = nativeSessionId => {
       const nextStatus = workerLifecycle.transition(state.status, "running");
-      const next = buildLaunch(
-        provider, headlessResumeProfile(profile, nativeSessionId), "",
-        hookServer ? { url: hookServer.url, token: hookToken } : null, relayPath, config.attention.hooks,
-        Boolean(session.team), session.teamModelProfile, session.handoff?.policy ? session.id : undefined,
-        session.workspaceTrusted ? session.cwd : undefined, Boolean(session.team?.entryTools), permissionChannel!.run, egress.status !== "off",
-        config.codeMode,
-      );
+      const resume = headlessResumeProfile(profile, nativeSessionId);
+      if (sprite) {
+        sprite.relaunch(spriteArgv(provider, resume, "", session.team!, config.attention.hooks, permissionChannel!.run, config.codeMode));
+        state.status = nextStatus;
+        delete state.spritePid;
+        append("lifecycle", { status: "running", permissionChannel: { event: "resumed" } });
+        persist();
+        return;
+      }
+      const next = localLaunch(resume, "");
       const pty = spawnPty(next.command, next.args, { cwd: session.cwd, env, cols: terminal.cols, rows: terminal.rows, name: "xterm-256color" });
       child = pty; heldExit = undefined;
       state = { ...state, status: nextStatus, pid: pty.pid };
@@ -1696,11 +1655,15 @@ server.listen(workerSocket, async () => {
       sizeIndex.append(resumedEvent.seq, { cols: terminal.cols, rows: terminal.rows });
       persist();
       pty.onData(onData);
-      tails.track(pty);
+      tails?.track(pty);
       pty.onExit(bindExit(pty));
     };
     endSession = () => { nativeRestartHold = false; terminalBarrier.dispatch(() => exited(0, true)); };
   } catch (error) {
+    if (session.runtime?.transport === "sprite") {
+      try { append("lifecycle", { status: "unavailable", error: "Sprite attachment failed" }); persist(); } catch {}
+      return void exitWorker(1);
+    }
     try { child?.kill("SIGTERM"); } catch {}
     if (state.status !== "recording-error" && state.status !== "exited") {
       state = { ...state, status: workerLifecycle.transition(state.status, "exited"), exitCode: 1 };

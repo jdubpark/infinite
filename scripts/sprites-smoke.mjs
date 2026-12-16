@@ -1,0 +1,323 @@
+import { execFileSync, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { Duplex, Readable } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { connectorId, spritesConfigSchema } from "../packages/host/dist/sprites/config.js";
+import { GoldenBuildError } from "../packages/host/dist/sprites/golden-recipe.js";
+import { lockMember } from "../packages/host/dist/sprites/guest-boot.js";
+import { RUNNER, runnerDirectory } from "../packages/host/dist/sprites/launch-guest.js";
+import { cleanupSmoke, withSmokeLock } from "../packages/host/dist/sprites/smoke-state.js";
+import { SPRITE_HOME, SPRITE_WORK } from "../packages/host/dist/sprites/launch-spec.js";
+import { SpriteLinkClient } from "../packages/host/dist/sprites/link-client.js";
+import { SpritesService } from "../packages/host/dist/sprites/service.js";
+
+const root = fileURLToPath(new URL("../", import.meta.url));
+const git = (...args) => execFileSync("git", args, { cwd: root, stdio: ["ignore", "pipe", "ignore"], maxBuffer: 32 * 1024 * 1024 });
+const memberId = "smoke";
+const fakeProvider = readFileSync(new URL("./sprites-smoke-provider.mjs", import.meta.url), "utf8");
+const stop = new AbortController();
+for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143]]) {
+  process.on(signal, () => {
+    if (stop.signal.aborted) return;
+    process.exitCode = code;
+    stop.abort();
+    console.error("Stopping the Sprite smoke. Cleanup will run after the current operation settles.");
+  });
+}
+
+async function* bundle(commit) {
+  if (git("rev-parse", "HEAD").toString().trim() !== commit) throw new Error();
+  const child = spawn("git", ["bundle", "create", "-", "HEAD"], { cwd: root, stdio: ["ignore", "pipe", "ignore"] });
+  const closed = once(child, "close").catch(() => [1]);
+  try {
+    yield* child.stdout;
+    if ((await closed)[0] !== 0) throw new Error();
+  } finally {
+    if (child.exitCode === null) child.kill();
+  }
+}
+
+let phase = "configuration";
+
+async function check(name, action) {
+  const prior = phase;
+  phase = name;
+  const start = performance.now();
+  try {
+    const result = await action();
+    if (result === false) throw new Error();
+    console.log("PASS " + name + " " + Math.round(performance.now() - start) + " ms");
+    phase = prior;
+    return result;
+  } catch (error) {
+    console.log("FAIL " + name);
+    throw error;
+  }
+}
+
+async function rootOutput(api, name, argv) {
+  const result = await api.exec(name, { user: "root", cwd: "/", argv, signal: stop.signal, maxOutputBytes: 65536 });
+  if (result.exitStatus !== 0 || result.truncated) throw new Error();
+  return result.stdout;
+}
+
+async function writablePaths(api, name, before) {
+  const text = await rootOutput(api, name, ["find", "/.sprite", "/.fly", "-xdev", "!", "-type", "l", "-perm", "-o+w"]);
+  const expected = before ? "/.sprite/api.sock\n/.sprite/log" : "/.sprite/log";
+  return text.replace(/\n$/, "").split("\n").sort().join("\n") === expected;
+}
+
+async function schedulers(api, name) {
+  const tools = ["cron", "crond", "crontab", "at", "atd", "atq"];
+  const result = await rootOutput(api, name, ["/bin/sh", "-eu", "-c", `
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    for tool do
+      if command -v "$tool" >/dev/null; then printf 1; else printf 0; fi
+    done
+  `, "schedulers", ...tools]);
+  if (!/^[01]+$/.test(result) || result.length !== tools.length) return false;
+  console.log("INFO " + tools.map((tool, i) => tool + "=" + (result[i] === "1" ? "present" : "absent")).join(" "));
+  return true;
+}
+
+async function protectedSocket(api, name) {
+  const text = await rootOutput(api, name, ["stat", "-c", "%U:%G %a", "/.sprite/api.sock"]);
+  return text.trim() === "root:sprite 660";
+}
+
+async function bootId(api, name) {
+  const id = (await rootOutput(api, name, ["cat", "/proc/sys/kernel/random/boot_id"])).trim();
+  if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)) throw new Error();
+  return id;
+}
+
+function providerChecks(prefix, output, user, gateway) {
+  const lines = output.replaceAll("\r", "").split("\n").filter(line => /^(PASS|FAIL) /.test(line));
+  for (const line of output.replaceAll("\r", "").split("\n")) {
+    if (line.startsWith("INFO ")) console.log(prefix + line.replace(/[^\x20-\x7e]/g, "?").slice(0, 200));
+  }
+  let passed = true;
+  function report(label, detailPattern = /^$/, expected = detailPattern) {
+    const matches = lines.filter(line => line.split(" ")[1] === label);
+    const [verdict, , ...parts] = (matches[0] ?? "").split(" ");
+    const detail = parts.join(" ");
+    const valid = detailPattern.test(detail);
+    const ok = matches.length === 1 && verdict === "PASS" && valid && expected.test(detail);
+    console.log((ok ? "PASS " : "FAIL ") + prefix + label + (valid && detail ? " " + detail : ""));
+    passed &&= ok;
+    return valid ? detail : "";
+  }
+  report("uid", new RegExp("^" + user.uid + "$"));
+  report("identity");
+  report("fds", /^\d+(?:,\d+(?:=node|=unexpected)?)*$/);
+  report("tty", /^uid=\d+ mode=[0-7]+$/);
+  for (const name of [
+    "parent-environ", "parent-signal", "runner-directory", "attach-socket", "api-socket", "runner-write",
+    "pty-write", "state-write", "state-create", "sudo", "sprite-env", "management-tcp", "workspace-write", "hook",
+  ]) report(name);
+  for (const table of ["tcp", "tcp6"]) {
+    const count = Number(report("listeners-" + table, /^[1-9]\d*$/));
+    if (count > lines.length) return false;
+    for (let i = 0; i < count; i++) {
+      for (const address of ["ipv4", "ipv6", "eth0"]) report(`listener-${table}-${i}-${address}`);
+    }
+  }
+  if (gateway) report("gateway", /^status=\d{1,3}$/, /^status=2\d\d$/);
+  else report("gateway", /^skipped$/);
+  return passed && !lines.some(line => line.startsWith("FAIL "));
+}
+
+async function verify(api, member, user, gateway, argv, outFrom = 0) {
+  let hooked = 0, output = "", started = false, requested = !outFrom, earlyRecord = false;
+  const prefix = outFrom ? "reboot-" : "";
+  const dir = runnerDirectory(memberId);
+  const ready = Promise.withResolvers();
+  const exited = Promise.withResolvers();
+  const timeout = () => delay(60_000, null, { ref: false, signal: stop.signal });
+  const link = new SpriteLinkClient({
+    epoch: outFrom ? 2 : 1, outFrom,
+    async open(signal) {
+      await lockMember(api, member.name, user, signal);
+      const session = await api.openExec(member.name, { signal, tty: false, user: "root", cwd: "/", argv: ["/usr/local/bin/node", RUNNER, "attach", "--dir", dir] });
+      session.stderr.resume();
+      const stream = Duplex.from({ readable: session.stdout, writable: session.stdin });
+      void session.exit.catch(() => stream.destroy());
+      stream.on("error", () => {});
+      return stream;
+    },
+    onState(event) {
+      if (event.state === "up") ready.resolve(true);
+      if (event.state === "failed") {
+        ready.resolve(false);
+        exited.resolve(null);
+      }
+    },
+    async onHook(frame) {
+      if (frame.path !== "/hook/smoke" || frame.body !== "smoke") throw new Error();
+      hooked++;
+      return { status: 204, type: "", body: "" };
+    },
+    onRecord(frame) {
+      if (!requested) {
+        earlyRecord = true;
+        return;
+      }
+      if (frame.k === "started") started = frame.n === outFrom + 1 && (outFrom > 0 || frame.pid === member.record.pid);
+      if (frame.k === "o") output += Buffer.from(frame.d, "base64").toString();
+      if (frame.k === "x") exited.resolve(frame);
+    },
+  });
+  try {
+    await check(prefix + "link", async () => await Promise.race([ready.promise, timeout()]) === true);
+    await check(prefix + "socket-mode", () => protectedSocket(api, member.name));
+    await check(prefix + "writable-after", () => writablePaths(api, member.name, false));
+    if (outFrom) {
+      await check("reboot-idle", () => !earlyRecord);
+      requested = true;
+      link.relaunch(argv);
+    }
+    link.write("go\r");
+    const exit = await Promise.race([exited.promise, timeout()]);
+    const passed = providerChecks(prefix, output, user, gateway);
+    await check(prefix + (outFrom ? "relaunch" : "start-pid"), () => started);
+    await check(prefix + "hook-count", () => hooked === 1);
+    await check(prefix + "exit", () => exit?.code === 0 && !exit.lost && !exit.signal && !exit.failed);
+    if (!passed) throw new Error();
+    await check(prefix + "workspace-read", async () => {
+      await lockMember(api, member.name, user, stop.signal);
+      const file = await api.exec(member.name, { user: "agent", cwd: SPRITE_WORK, argv: ["cat", argv.at(-1)], maxOutputBytes: 64 });
+      return !file.exitStatus && !file.truncated && file.stdout === String(user.uid);
+    });
+    if (outFrom) await check("relaunch-socket-mode", () => protectedSocket(api, member.name));
+    return exit.n;
+  } finally {
+    link.close();
+  }
+}
+
+async function cleanRun(host, stateDir, config) {
+  await host.close();
+  await cleanupSmoke(host, config);
+  rmSync(stateDir, { force: true, recursive: true });
+}
+
+async function cleanSaved(config, parent) {
+  let failures = 0;
+  for (const entry of readdirSync(parent, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !/^run-[a-zA-Z0-9]{6}$/.test(entry.name)) continue;
+    const dir = join(parent, entry.name);
+    try {
+      const file = join(dir, "key");
+      const info = lstatSync(file);
+      if (!info.isFile() || info.size !== 32 || (info.mode & 0o077) || info.uid !== process.getuid()) throw new Error();
+      await cleanRun(new SpritesService(config, dir, readFileSync(file), { smoke: true }), dir, config);
+    } catch {
+      console.error("Could not finish cleanup for " + entry.name);
+      failures++;
+    }
+  }
+  if (failures) throw new Error();
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  if (args.length && (args.length !== 1 || args[0] !== "--cleanup")) throw new Error();
+  const { INFINITE_SPRITES_TOKEN_FILE: tokenPath, INFINITE_SPRITES_PREFIX: namePrefix, INFINITE_CONFIG } = process.env;
+  if (!tokenPath || !namePrefix) throw new Error();
+  const settings = !args.length && INFINITE_CONFIG ? JSON.parse(readFileSync(INFINITE_CONFIG, "utf8")).sprites : undefined;
+  const config = spritesConfigSchema.parse({
+    tokenPath, namePrefix, maxSprites: Math.min(2, settings?.maxSprites ?? 2), monthlyBudgetUsd: settings?.monthlyBudgetUsd,
+    pricing: settings?.pricing ?? { cpuPerHour: 0, ramPerGibHour: 0, hotStoragePerGibHour: 0, coldStoragePerGibHour: 0 },
+    golden: settings?.golden ?? { claudeVersion: "2.1.325" },
+  });
+  const parent = join(root, ".local", "sprites-smoke", config.namePrefix);
+  mkdirSync(parent, { recursive: true, mode: 0o700 });
+  phase = "prefix lock";
+  await withSmokeLock(parent, () => run(parent, args, config, settings));
+}
+
+async function run(parent, args, config, settings) {
+  phase = "configuration";
+  if (args.length) {
+    return check("cleanup", () => cleanSaved(config, parent));
+  }
+  if (!settings?.pricing) console.log("Smoke uses an isolated two-Sprite count limit. No pricing configured.");
+  const connector = connectorId.optional().parse(process.env.INFINITE_SMOKE_CONNECTOR);
+  const commit = git("rev-parse", "HEAD").toString().trim();
+  await check("source", () => git("cat-file", "-e", commit + ":scripts/cloud-check/npm-shell.sh"));
+  const stateDir = mkdtempSync(join(parent, "run-"));
+  const key = randomBytes(32);
+  writeFileSync(join(stateDir, "key"), key, { mode: 0o600, flag: "wx", flush: true });
+  const host = new SpritesService(config, stateDir, key, { smoke: true });
+  try {
+    await check("usage", async () => {
+      await host.gate.refresh();
+      return host.gate.status().hold === null;
+    });
+    const image = await check("golden", async () => {
+      let inspected = false;
+      const result = await host.golden.ensure({ projectId: "smoke", commit }, () => Readable.from(bundle(commit)), stop.signal, async name => {
+        await check("writable-before", () => writablePaths(host.api, name, true));
+        await check("schedulers", () => schedulers(host.api, name));
+        inspected = true;
+      });
+      if (result.status !== "ready" || !inspected) throw new Error();
+      return result;
+    });
+    stop.signal.throwIfAborted();
+    await check("golden-cold", async () => {
+      const source = await host.api.getSprite(image.name);
+      return !!source?.labels.includes("infinite-smoke") && ["stopped", "cold"].includes(source.status);
+    });
+    stop.signal.throwIfAborted();
+    const provider = ["/usr/local/bin/node", "--input-type=module", "-e", fakeProvider, runnerDirectory(memberId),
+      String(image.user.uid), String(image.user.gid), image.user.home, connector ? "gateway" : "offline"];
+    const argv = [...provider, ".sprite-smoke"];
+    const member = await check("launch", async () => {
+      const result = await host.operations.launch({
+        owner: { kind: "team-member", runId: "smoke", memberId }, source: image.name, seed: { baseCommit: commit },
+        spec: {
+          argv, user: image.user, provider: "antigravity", cwd: SPRITE_WORK, scratch: SPRITE_HOME + "/scratch",
+          hookToken: randomBytes(32).toString("hex"), env: { NO_PROXY: "127.0.0.1,localhost" }, cols: 80, rows: 24,
+          gateways: connector ? [{ env: "CLOUD_CODE_URL", connector }] : [],
+        },
+        context: { smoke: true },
+      });
+      if (result.status === "failed") console.error(result.reason);
+      if (result.status !== "started") throw new Error();
+      return result;
+    });
+    stop.signal.throwIfAborted();
+    const { api } = host;
+    await check("member-auto-idle-off", async () => {
+      const fork = await api.getSprite(member.name);
+      return fork?.autoIdle === false && fork.labels.includes("infinite-smoke");
+    });
+    await check("root-service-list", () => rootOutput(api, member.name, ["/.sprite/bin/sprite-env", "service", "list"]));
+    const before = await check("boot-id", () => bootId(api, member.name));
+    const cursor = await check("provider", () => verify(api, member, image.user, connector, argv));
+    stop.signal.throwIfAborted();
+    await check("warm-stop", async () => {
+      await api.stopSprite(member.name);
+      return ["warm_stopped", "warm"].includes((await api.getSprite(member.name))?.status);
+    });
+    await check("wake-exec", async () => {
+      await lockMember(api, member.name, image.user, stop.signal);
+      return await bootId(api, member.name) !== before;
+    });
+    await check("reboot-provider", () => verify(api, member, image.user, connector, [...provider, ".sprite-smoke-reboot"], cursor));
+  } finally {
+    await check("cleanup", () => cleanRun(host, stateDir, config));
+  }
+}
+
+main().catch(error => {
+  if (error instanceof GoldenBuildError) console.error(error.message);
+  console.error("Sprite smoke failed during " + phase);
+  if (phase === "cleanup") console.error("Retry with node scripts/sprites-smoke.mjs --cleanup");
+  process.exitCode ||= 1;
+});

@@ -7,7 +7,7 @@ import { appendRunEvent } from "./run-events.js";
 import { screen, screenEscalations } from "./routing-choice.js";
 import { ProviderHeadroomCache } from "./routing-headroom.js";
 import {
-  AUTO_LOG, DECISION_BUDGET_MS, decideAutoStart, evaluateImplementer, evaluateStart, frameOf, periodEnd, REQUIRED_MODULES,
+  AUTO_LOG, DECISION_BUDGET_MS, decideAutoStart, evaluateImplementer, evaluateStart, frameOf, periodEnd, previewAutoStart, REQUIRED_MODULES,
   startFrame, type AutoFailure, type Evaluated, type RouterStart,
 } from "./routing-auto.js";
 import { effectiveRouting, pinRouting, POINTS_ALGORITHM_VERSION, type TeamRouting } from "./routing-policy.js";
@@ -136,8 +136,8 @@ export class RoutingRecorder {
       task.routing = { profileId: profile.id, by: "fallback" };
       return profile;
     }
-    const kept = task.routing === undefined ? undefined : lineup.implementers.find(profile => profile.id === task.routing?.profileId);
-    if (kept !== undefined && fixedRuleFailure(lineup, routing.knobs, kept) === undefined && profileSupportsTrack(kept, task.track)) return kept;
+    const kept = this.keptStart(input);
+    if (kept !== undefined) return kept;
 
     const decision = decideAutoStart(this.store, this.withCache(input), this.now, this.clock);
     task.routing = { profileId: decision.profile.id, by: decision.by };
@@ -146,6 +146,20 @@ export class RoutingRecorder {
       this.autoOnce(decision.reason);
     }
     return decision.profile;
+  }
+
+  previewStart(input: RouterStart): TeamModelProfile | undefined {
+    const { run, task } = input;
+    if (run.routing?.mode !== "auto" || run.lineup === undefined) return undefined;
+    if (run.routingRevokedAt !== undefined) return fallbackProfile(run, task);
+    return this.keptStart(input) ?? previewAutoStart(this.store, this.withCache(input), this.now);
+  }
+
+  private keptStart({ run, task }: RouterStart): TeamModelProfile | undefined {
+    const { routing, lineup } = run;
+    if (routing === undefined || lineup === undefined || task.routing === undefined) return undefined;
+    const kept = lineup.implementers.find(profile => profile.id === task.routing?.profileId);
+    return kept !== undefined && fixedRuleFailure(lineup, routing.knobs, kept) === undefined && profileSupportsTrack(kept, task.track) ? kept : undefined;
   }
 
   routeEscalation(input: RouterEscalation): TeamModelProfile | undefined {

@@ -204,6 +204,10 @@ export class ReceivePackInspector {
     this.pending = this.pending.length ? Buffer.concat([this.pending, chunk]) : Buffer.from(chunk);
     for (;;) {
       if (this.stage === "complete") return { done: true, commands: this.commands, capabilities: this.capabilities };
+      if (this.stage === "empty") {
+        if (this.pending.length) throw new ProxyError("command-list-empty");
+        return { done: false };
+      }
       if (this.stage === "pack") {
         if (this.pending.length < 4) return { done: false };
         if (this.pending.subarray(0, 4).toString("latin1") !== "PACK") throw new ProxyError("pack-expected");
@@ -226,7 +230,7 @@ export class ReceivePackInspector {
   }
   command(payload) {
     if (payload === undefined) {
-      if (this.commands.length === 0) throw new ProxyError("command-list-empty");
+      if (this.commands.length === 0) { this.stage = "empty"; return; }
       this.stage = this.commands.every(command => /^0+$/.test(command.newId)) ? "complete" : this.capabilities.includes("push-options") ? "options" : "pack";
       return;
     }
@@ -462,6 +466,11 @@ export function createGithubProxy({ config, key, log = defaultLog, now = () => D
     try { inspected = await inspectReceivePack(req, encoding === "gzip"); }
     catch (error) { return reply(403, error instanceof ProxyError ? error.code : "command-list-invalid"); }
     record.refs = inspected.commands.map(command => command.ref);
+    if (inspected.commands.length === 0) {
+      res.writeHead(200, { "content-type": "application/x-git-receive-pack-result", "cache-control": "no-store" });
+      res.end();
+      return done({ decision: "allow", reason: "command-list-empty", status: 200 });
+    }
     const refusal = pushRefusal(inspected.commands, claims);
     if (refusal) {
       const report = refusalReport(inspected.commands, inspected.capabilities, refusal);
@@ -552,15 +561,19 @@ export function inspectReceivePack(req, gzip, { maxRawBytes = MAX_RAW_INSPECTION
       req.pause();
       gunzip.write(chunk, () => { if (!finished) req.resume(); });
     };
+    const finishBody = () => {
+      if (inspector.stage === "empty") stop(undefined, { commands: [], capabilities: [] });
+      else stop(new ProxyError("command-list-incomplete"));
+    };
     const onEnd = () => {
       ended = true;
       if (gunzip) gunzip.end();
-      else stop(new ProxyError("command-list-incomplete"));
+      else finishBody();
     };
     if (gunzip) {
       gunzip.on("data", feed);
       gunzip.once("error", () => stop(new ProxyError("gzip-invalid")));
-      gunzip.once("end", () => stop(new ProxyError("command-list-incomplete")));
+      gunzip.once("end", finishBody);
     }
     req.on("data", onData);
     req.on("end", onEnd);

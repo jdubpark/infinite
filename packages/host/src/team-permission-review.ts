@@ -5,11 +5,12 @@ import type { Manager } from "./manager.js";
 import { accountSettingPrompt, type Prompt } from "@infinite/attention";
 import { commitMemberPromptStore, ownerDirectionLines, permissionFollowUpPromptSpec, setStoredMemberPrompt, takeMemberPromptStore, teamDeliveryBranch, teamPromptSpec, withoutRouting, type BuiltPrompt } from "./team-prompts.js";
 import { permissionCoordinatorLaunch, teamModelLaunch } from "./launch.js";
-import { assertMemberReadOnly, memberChangedPaths, prepareMemberWorkspace, TeamError } from "./team-workspace.js";
+import { assertMemberReadOnly, prepareMemberWorkspace, TeamError } from "./team-workspace.js";
 import { isCollapsedPermissionPrompt, oneShotPermissionOption, permissionAuthorityHash, permissionEvidenceHash, permissionReuseKey, refusedBeforeSend } from "./team-permissions.js";
 import { collectPermissionEvidence } from "./team-permission-evidence.js";
 import { activeMember, assignment, boundedRecoveryText, coordinatorPermissionPrompt, digest, livePermissionRecoveryStatuses, permissionCoordinatorDecision, permissionRequestCount, screenPermissionPrompt, timestamp } from "./team-kernel.js";
 import { coordinatorRetiredReason } from "./team-permission-agent.js";
+import { permissionScratch } from "./team-permission-adapter.js";
 import { TeamPermissionRecovery } from "./team-permission-recovery.js";
 import type { Stored } from "./teams.js";
 
@@ -228,13 +229,9 @@ export class TeamPermissionReview extends TeamPermissionRecovery {
     let changedPaths: string[], permissionEvidence: ReturnType<typeof collectPermissionEvidence>;
     try {
       if (evidenceOverride) { changedPaths = evidenceOverride.changedPaths; permissionEvidence = evidenceOverride.evidence; }
-      else {
-        changedPaths = await memberChangedPaths(targetCwd, target.baseCommit, this.host.config.teams?.commandPrefix);
-        permissionEvidence = collectPermissionEvidence({ prompt: decision.prompt, cwd: targetCwd, changedPaths, requestedPaths: decision.requestedPaths,
-          approvedScratchRoots: target.scratchDirectory ? [target.scratchDirectory] : [] });
-      }
-    } catch {
-      this.escalatePermissionDecision(stored, decision, "The target's changed files could not be listed for review.", "The permission request remains with the user because its changed files could not be listed for review.");
+      else ({ changedPaths, evidence: permissionEvidence } = await this.workspaceEvidence(stored, target, decision.prompt, targetCwd, decision.requestedPaths));
+    } catch (error) {
+      this.escalatePermissionDecision(stored, decision, error instanceof TeamError ? error.message : "The target's changed files could not be listed for review.", "The permission request remains with the user because its changed files could not be listed for review.");
       if (recovery) {
         const cause = decision.reason!;
         this.queuePermissionRecoveryPm(stored, recovery, cause, decision.id);
@@ -326,7 +323,7 @@ export class TeamPermissionReview extends TeamPermissionRecovery {
     }
     let deliveryAuthority = null;
     if (target.role === "delivery") {
-      try { this.host.assertDelivery(stored); await assertMemberReadOnly(targetCwd, run.headCommit!, this.host.config.teams?.commandPrefix); }
+      try { this.host.assertDelivery(stored); await this.host.memberWork.collect(stored, target); await assertMemberReadOnly(targetCwd, run.headCommit!, this.host.config.teams?.commandPrefix); }
       catch {
         this.escalatePermissionDecision(stored, decision, "The delivery policy, reviewed head, or required checks are no longer current.", "The delivery permission request could not be matched to current delivery authority.");
         stopRecovery(decision.reason!);
@@ -337,7 +334,7 @@ export class TeamPermissionReview extends TeamPermissionRecovery {
     }
     const permissionRecoveryHistory = this.host.permissionRecoveryHistory(run);
     const feedbackBase = { decisionId: decision.id, recoveryRequestId: recovery?.id ?? null, reviewPurpose: decision.purpose,
-      targetAssignment: assignment(target, true), targetCwd: decision.targetCwd, targetScratchDirectory: target.scratchDirectory ?? null, targetTask: task ? withoutRouting(task) : null,
+      targetAssignment: assignment(target, true), targetCwd: decision.targetCwd, targetScratchDirectory: permissionScratch(target) ?? null, targetTask: task ? withoutRouting(task) : null,
       targetChangedPaths: changedPaths.slice(0, 100), targetChangedPathCount: changedPaths.length, acceptedChecks,
       permissionEvidence, deliveryAuthority, prompt: decision.prompt };
     const feedback = (history: TeamPermissionRecoveryView[]) => JSON.stringify({ ...feedbackBase, ...(history.length ? { priorPermissionRecovery: history } : {}) });
@@ -374,6 +371,7 @@ export class TeamPermissionReview extends TeamPermissionRecovery {
       const sessionId = randomUUID(), stopRequestId = randomUUID(), startedAt = timestamp();
       this.host.operation(stored, "member", async signal => {
         this.host.assertRunPath(stored, run.workspace);
+        await this.host.memberWork.collect(stored, member, signal);
         await assertMemberReadOnly(member.cwd, member.baseCommit, this.host.prefixFor(run), signal);
       }, () => {
         member.sessionId = sessionId;
@@ -483,7 +481,7 @@ export class TeamPermissionReview extends TeamPermissionRecovery {
       return;
     }
     request.latestDecisionId = decision.id;
-    const normalized = this.normalizeRequestedPermissionPaths(report.requestedPaths, request.targetCwd, target.scratchDirectory);
+    const normalized = this.normalizeRequestedPermissionPaths(report.requestedPaths.map(path => this.evidencePath(target, path)), request.targetCwd, permissionScratch(target));
     const previous = request.requestedPaths ?? [];
     const newlyRequested = normalized?.filter(path => !previous.includes(path));
     const requestedPaths = normalized && newlyRequested?.length ? [...previous, ...newlyRequested] : undefined;
@@ -520,9 +518,7 @@ export class TeamPermissionReview extends TeamPermissionRecovery {
       if (!("state" in before)) return { status: "interrupted" as const, reason: before.reason ?? "The target state could not be confirmed before evidence collection." };
       let changedPaths: string[], evidence: ReturnType<typeof collectPermissionEvidence>;
       try {
-        changedPaths = await memberChangedPaths(request.targetCwd, target.baseCommit, this.host.config.teams?.commandPrefix, signal);
-        evidence = collectPermissionEvidence({ prompt: before.prompt, cwd: request.targetCwd, changedPaths, requestedPaths,
-          approvedScratchRoots: target.scratchDirectory ? [target.scratchDirectory] : [] });
+        ({ changedPaths, evidence } = await this.workspaceEvidence(stored, target, before.prompt, request.targetCwd, requestedPaths, signal));
       } catch (error) {
         if (signal.aborted) return { status: "interrupted" as const,
           reason: this.permissionRecoveryPromptInvalidReason(stored, request, target) ?? "The team stopped while requested evidence was being collected." };
@@ -593,12 +589,11 @@ export class TeamPermissionReview extends TeamPermissionRecovery {
       this.host.assertRunPath(stored, canonicalCwd);
       if (target.role === "delivery") {
         this.host.assertDelivery(stored);
+        await this.host.memberWork.collect(stored, target, signal);
         await assertMemberReadOnly(canonicalCwd, run.headCommit!, this.host.config.teams?.commandPrefix, signal);
       }
       if (decision.workspaceEvidenceHash) {
-        const changedPaths = await memberChangedPaths(canonicalCwd, target.baseCommit, this.host.config.teams?.commandPrefix, signal);
-        const evidence = collectPermissionEvidence({ prompt: decision.prompt, cwd: canonicalCwd, changedPaths, requestedPaths: decision.requestedPaths,
-          approvedScratchRoots: target.scratchDirectory ? [target.scratchDirectory] : [] });
+        const { changedPaths, evidence } = await this.workspaceEvidence(stored, target, decision.prompt, canonicalCwd, decision.requestedPaths, signal);
         if (decision.workspaceEvidenceHash !== digest({ changedPaths, evidence: evidence.digest }))
           return "The inspected command sources or changed paths changed during permission review. Nothing was sent.";
       }
@@ -682,8 +677,8 @@ export class TeamPermissionReview extends TeamPermissionRecovery {
   private async deliverApprovedDecision(stored: Stored, decision: TeamPermissionDecision, coordinator?: TeamMember, summary?: string) {
     const run = stored.run;
     this.host.operation(stored, "result", async signal => {
-      if (coordinator) await assertMemberReadOnly(coordinator.cwd, coordinator.baseCommit, this.host.config.teams?.commandPrefix, signal);
       if (coordinator) {
+        await assertMemberReadOnly(coordinator.cwd, coordinator.baseCommit, this.host.config.teams?.commandPrefix, signal);
         decision.status = "approved";
         decision.reason = summary;
         this.host.save(stored);

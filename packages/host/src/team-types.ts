@@ -32,6 +32,8 @@ import { teamSearchSchema, type SearchState } from "./search-engine.js";
 import { teamEvidenceSchema } from "./team-mcp-results.js";
 import { readRequestSchema, readResultSchema, type ReadOutput } from "./read-request.js";
 import type { ReadsState } from "./read-phases.js";
+import type { SpriteMemberPlacement } from "./sprites/member-types.js";
+import type { SpriteCheckReceipt } from "./sprites/check-run.js";
 import {
   commitHashSchema,
   deliveryReconciliationReportSchema,
@@ -679,6 +681,8 @@ export interface TeamMember extends TeamAssignment {
   status: "queued" | "running" | "waiting" | "reported" | "stopped" | "unavailable";
   cwd: string;
   scratchDirectory?: string;
+  sprite?: SpriteMemberPlacement;
+  spriteRecoveryId?: string;
   baseCommit: string;
   prompt: string;
   contextFeedback?: string;
@@ -741,6 +745,8 @@ export interface TeamScout extends TeamScoutPlan {
   evidence?: TeamEvidence[];
 }
 export type ReplayLink = { jobId: string; trialId: string; purpose: "replay" | "gate" | "duel"; ending?: TrialEnding | JudgeEnding; resultCommit?: string; resetsAt?: string; judgement?: Judgement; judgeMinutes?: number; pairedProviders?: Provider[]; launchWait?: string };
+export type TeamCheckReceipt = SpriteCheckReceipt & { revision: number; round: number };
+
 export interface TeamRun {
   blackboard?: { tools: true };
   routing?: TeamRunRouting;
@@ -767,6 +773,7 @@ export interface TeamRun {
   publication?: TeamPublication;
   deliveryReceipt?: { revision: number; headCommit: string; pullRequestUrl: string; mergeCommit: string; summary: string; reportedAt: string };
   pullRequest?: { revision: number; headCommit: string; pullRequestUrl: string; summary: string; reportedAt: string; branch?: string };
+  observedPullRequest?: { revision: number; headCommit: string; pullRequestUrl: string; branch: string; summary: string; reportedAt: string };
   deliveryRecoveryAttempts?: number;
   reviewFeedback?: ReviewFeedbackEntry[];
   recovery?: {
@@ -785,6 +792,7 @@ export interface TeamRun {
     lastEvidenceHash?: string;
     baseHeadCommit?: string;
     integratedHeadCommit?: string;
+    carriedFromHeadCommit?: string;
     disposition?: "no-publication" | "owned-branch" | "pull-request";
   };
   deliveryOperationReconciliations?: { requestId: string; pendingId: string; pendingKind: "result"; revision: number; headCommit: string;
@@ -828,6 +836,7 @@ export interface TeamRun {
   members: TeamMember[];
   decisions: TeamDecision[];
   checks: TeamCheck[];
+  checkReceipts?: TeamCheckReceipt[];
   steering: { text: string; revision: number; at: string; source?: SteeringSource }[];
   events: { at: string; text: string }[];
   reason?: string;

@@ -358,6 +358,8 @@ after first pairing. Initial pairing still trusts the manually provisioned devic
 key and the identity it authenticates; this is not independent hardware attestation
 or an expiring enrollment protocol.
 
+The [installed terminal CLI](cli.md#pair-through-the-relay) selects the encrypted relay with `pair --machine MACHINE_UUID`. Only the WebSocket upgrade carries the optional Cloudflare Access service token. The CLI keeps the device key and Access credentials in a mode-`0600` client file. It shares one encrypted channel for JSON requests and terminal streams, preserves device control leases and leaves lost input receipts unconfirmed. It never retries a mutation on reconnect or sends a bearer request to the relay. Pairing without `--machine` selects the private host API and direct terminal WebSockets. Use that mode for native provider gateways and binary workspace transfers.
+
 The allowlist (`allowedPath()` in `packages/host/src/remote-access.ts`) admits only explicit method-and-path operations (never wildcards), plus multiplexed `terminal-*` and `events-*` streams:
 
 - **Status, queues, push, dictation:** `GET /api/me`, `GET /api/machine/resources`, `GET /api/board`, `GET /api/decision-queue`, `POST`/`DELETE /api/devices/push`, and `POST /api/dictation/cleanup`.
@@ -371,7 +373,7 @@ The allowlist (`allowedPath()` in `packages/host/src/remote-access.ts`) admits o
 - **Goals:** `GET`/`POST /api/goals`, `GET /api/goals/:id`, `GET /api/goals/:id/metrics`, and `POST /api/goals/:id/{steer,pause,resume,cancel,outcome}` (`record`, `verdicts`, `extend`, and `parallelism` are denied). The metrics read returns the numbers the goal's checks printed, one series per check name with a point per cycle, plus each series' command label (at most 200 characters) and counts of what was left out. It is readable by every device role, as on the host. Per point it also carries `bounds`, the owner's metric-criterion bounds for that cycle: the criterion id, the definition digest, `atMost`, `atLeast` and `unit`. The point's series names the command digest and the metric name that the bounds match. Nothing else from the objective record is in the read: no statement, check, pins or log, and never the observed number of a receipt. `record` and `verdicts` stay denied to relay devices, so a relay device sees a bound only here. `POST /api/goals` accepts `criteria` (with `metric` checks, bounds and `pins`) and `promote` from owner-role relay devices. A pin makes the host read its own base-branch mirror with bounded, read-only git lookups, and the relay device gets no file content from them.
 - **Missions:** `GET`/`POST /api/missions`, `GET /api/missions/:id`, `GET /api/missions/:id/progress`, `POST /api/missions/:id/{steer,pause,resume,cancel,extend}`, and `POST /api/missions/:id/answer/:decisionId`.
 
-Routines, intake, outcomes, routing, eval, duels, and evidence-status routes remain outside the remote allowlist. The three read-only `GET`
+The routine list (`GET /api/routines`) is admitted read-only for the Swarm views, as every paired role already reads it over direct HTTP. Routine writes, single-routine reads, intake, outcomes, routing, eval, duels, and evidence-status routes remain outside the remote allowlist. The three read-only `GET`
 paths for the web [Swarm view](swarm.md)—a project's directory-level code map
 (`/api/projects/:id/graph/map`) and the touched-file sets of a team or a
 session (`/api/teams/:id/context`, `/api/sessions/:id/context`)—carry

@@ -49,11 +49,15 @@ export function useSteering(
     writeDraft(draftKey, { text: current.text, pending: request });
     try {
       const lease = leaseFor(control, options.requiresControl);
-      const result = await api<{ state: string }>(
+      const result = await api<{ state: string; accepted?: true }>(
         connection,
         `/sessions/${id}/input`,
         { body: request, control: lease },
       );
+      if (result.accepted) {
+        setReceipt("Input queued. Check the screen for delivery before sending again.");
+        return false;
+      }
       if (result.state !== "delivered")
         throw new Error(
           "Delivery is uncertain. Check the screen before sending again.",
@@ -98,11 +102,12 @@ export function useSteering(
     setReceipt("");
     try {
       const lease = leaseFor(control, options.requiresControl);
-      const result = await api<{ state: string }>(
+      const result = await api<{ state: string; accepted?: true }>(
         connection,
         `/sessions/${id}/key`,
         { body: { requestId: Crypto.randomUUID(), key }, control: lease },
       );
+      if (result.accepted) return setReceipt(`${key} queued. Delivery is unconfirmed.`);
       if (result.state !== "delivered")
         throw new Error("Key delivery is uncertain. Check the screen first.");
       setReceipt(`${key[0].toUpperCase()}${key.slice(1)} sent to terminal.`);

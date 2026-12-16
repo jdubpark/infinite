@@ -8,9 +8,11 @@ import type { LinearService } from "./linear.js";
 import { assertMemberReadOnly, prepareRecoveredWorkspace, TeamError, teamHead } from "./team-workspace.js";
 import { activeMember, automaticRecoveryLimit, commitId, deliveredAtRevision, digest, recoveriesUsed, type TeamKernel, terminalPermissionCoordinator, timestamp } from "./team-kernel.js";
 import { runObjectiveNote, steerRunObjective } from "./objective-runs.js";
+import type { SpriteMemberWork } from "./sprites/member-work.js";
 import type { Action, PendingOperation, Stored, VerificationMutation } from "./teams.js";
 
 export type RecoveryHost = Pick<TeamKernel, "commands" | "config" | "save" | "event" | "record" | "enqueue" | "assertRunPath" | "assertBudget" | "block"> & {
+  readonly memberWork: Pick<SpriteMemberWork, "collect">;
   readonly linear: LinearService | undefined;
   readonly removingRuns: ReadonlySet<string>;
   confirmed(id: string): Promise<void>;
@@ -103,7 +105,7 @@ export function recoverableUnattributedResult(stored: Stored, pending: PendingOp
   return true;
 }
 export function deliveryBranchMatches(run: TeamRun, branch: string) {
-  const recorded = pullRequestBranch(run);
+  const recorded = pullRequestBranch(run) ?? (run.delivery?.mode === "merge" ? run.observedPullRequest?.branch : undefined);
   return recorded ? branch === recorded : branch === run.branch || branch === teamDeliveryBranch(run);
 }
 
@@ -185,6 +187,7 @@ export class TeamRecovery {
       if (await teamHead(run.workspace, this.host.config.teams?.commandPrefix) !== head)
         throw new TeamError(409, "delivery-reconciliation-head-changed", "The integration workspace no longer matches the reviewed delivery head.");
       await assertMemberReadOnly(run.workspace, head, this.host.config.teams?.commandPrefix, undefined, "integration");
+      await this.host.memberWork.collect(stored, previous);
       await assertMemberReadOnly(previous.cwd, head, this.host.config.teams?.commandPrefix);
 
       const priorRun = structuredClone(run);
@@ -517,6 +520,8 @@ export class TeamRecovery {
       }
       for (const member of run.members) if (member.revision === recovery.source.revision &&
           member.role === "permission-coordinator" && member.status === "waiting") member.status = "stopped";
+      const workspaces = new Map(run.members.filter(member => member.revision === recovery.source.revision).map(member => [member.cwd, member]));
+      for (const member of workspaces.values()) if (!member.workspaceRemovedAt) await this.host.memberWork.collect(stored, member);
       const originalWorkspace = run.workspace;
       let preservedWorkspace: string | undefined;
       try { await assertMemberReadOnly(originalWorkspace, head, this.host.config.teams?.commandPrefix, undefined, "integration"); }

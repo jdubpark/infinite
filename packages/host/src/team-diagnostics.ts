@@ -11,6 +11,7 @@ import { hostProfilesFor, resolveLimitFallback, roleProfileEligible, type Capabi
 import { TeamError } from "./team-workspace.js";
 import { TeamStopRefused } from "./manager.js";
 import type { Provider } from "./types.js";
+import { eventsAppendedBy, removeRunEvents } from "./run-events.js";
 
 export const ENRICH_LIMIT = 16;
 export const ENRICH_WARN_INTERVAL_MS = 60_000;
@@ -688,7 +689,6 @@ export function commitProviderLimitSwitch(
   const prevPromptSections = getMemberPromptSections(promptStore, member);
   const prevHostProfiles = member.hostProfiles;
   const prevScratch = member.scratchDirectory;
-  const prevEventsLen = run.events.length;
   let active = true;
   member.modelProfile = structuredClone(pendingSwitch.fallback);
   member.provider = pendingSwitch.fallback.provider;
@@ -697,7 +697,7 @@ export function commitProviderLimitSwitch(
   const track = member.role === "implementer" ? run.tasks.find(task => task.id === member.taskId)?.track : undefined;
   if (hostProfilesFor(run, member.role, pendingSwitch.fallback.id, track)) member.hostProfiles = true;
   else delete member.hostProfiles;
-  appendEvent(pendingSwitch.eventText);
+  const switchEvents = eventsAppendedBy(run, () => appendEvent(pendingSwitch.eventText));
   return () => {
     if (!active) return false;
     active = false;
@@ -709,7 +709,7 @@ export function commitProviderLimitSwitch(
     else delete member.hostProfiles;
     if (prevScratch) member.scratchDirectory = prevScratch;
     else delete member.scratchDirectory;
-    run.events.length = prevEventsLen;
+    removeRunEvents(run, switchEvents);
     return true;
   };
 }

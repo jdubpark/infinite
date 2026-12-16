@@ -24,3 +24,5 @@ infinite-host ALL=(infinite-agent) NOPASSWD: /usr/local/libexec/infinite/reposit
 infinite-host ALL=(infinite-agent) NOPASSWD: /usr/local/libexec/infinite/transcript-drain ""
 # The process census: read-only; it takes its directory on standard input and reports process ids only.
 infinite-host ALL=(infinite-agent) NOPASSWD: /usr/local/libexec/infinite/process-census ""
+# A fresh Antigravity access token for Sprite connectors. No arguments; it never prints the refresh token.
+infinite-host ALL=(infinite-agent) NOPASSWD: /usr/local/libexec/infinite/agy-access-token ""

@@ -8,7 +8,7 @@ import { pipeline } from "node:stream/promises";
 import { z } from "zod";
 import { createTeamSchema, gitBranchSchema, githubRepositorySchema, teamDeliverySchema, teamDeliveryReconcileSchema, teamPermissionsSchema, type ProjectSource, type TeamDelivery, DEFAULT_PERMISSION_LIMIT, DEFAULT_PERMISSION_SCOPE} from "./team-types.js";
 import { describeSource } from "./client.js";
-import type { ClientApi as Api, ClientConfig } from "./client-api.js";
+import { HttpError, type ClientApi as Api, type ClientConfig } from "./client-api.js";
 import { beginSourceUploadAttempt, writePrivateJsonFile, type SourceUploadAttempt } from "./source-upload-receipt.js";
 import { assertRoutingSupport, requestedRouting, ROUTING_AUTO_NOTE } from "./routing-cli.js";
 import { autonomyModeSchema } from "./autonomy.js";
@@ -385,12 +385,13 @@ async function clearTerminalTeamStartReceipt(api: Api, path: string, request: an
   delete records[prior[0]];
   privateJson(path, records);
 }
-function clearDeletedTeamStartReceipt(path: string, requestId: string) {
+function updateFailedReceipt(path: string, key: string, requestId: unknown, endpoint: string, method: string, reason: "deleted" | "denied" | "refused") {
   const records = readPrivateJson(path, {}) as Record<string, any>;
-  const key = `team-start:${requestId}`;
   const receipt = records[key];
-  if (receipt?.requestId !== requestId || receipt.endpoint !== "/teams" || receipt.method !== "POST") return;
-  delete records[key];
+  if (!receipt || receipt.requestId !== requestId || receipt.endpoint !== endpoint || receipt.method !== method) return;
+  if (reason !== "deleted" && receipt.state !== "pending") return;
+  if (reason === "refused") receipt.state = "refused";
+  else delete records[key];
   privateJson(path, records);
 }
 async function postMutation(api: Api, receiptPath: string, key: string, endpoint: string, body: Record<string, unknown>, method = "POST", logRequest = true) {
@@ -408,7 +409,11 @@ async function postMutation(api: Api, receiptPath: string, key: string, endpoint
     privateJson(receiptPath, records);
   }
   if (logRequest) process.stderr.write(`[Infinite] Request ${String(body.requestId)}\n`);
-  const result = await api.json<any>(endpoint, body, undefined, undefined, method);
+  const result = await api.json<any>(endpoint, body, undefined, undefined, method).catch(error => {
+    if (error instanceof HttpError && error.code === "remote-endpoint-denied")
+      updateFailedReceipt(receiptPath, key, body.requestId, endpoint, method, "denied");
+    throw error;
+  });
   records[key] = { ...records[key], state: "confirmed", resultId: result.id };
   privateJson(receiptPath, records);
   return result;
@@ -779,7 +784,7 @@ export async function handleTeamClientCommand(command: "repo" | "team", position
     } catch (error) {
       const failure = error as { status?: number; code?: string };
       if (failure?.status === 409 && failure.code === "team-deleted") {
-        clearDeletedTeamStartReceipt(receiptsPath, requestId);
+        updateFailedReceipt(receiptsPath, `team-start:${requestId}`, requestId, "/teams", "POST", "deleted");
         throw new Error("This team-start request was already deleted and retained as a tombstone. Use a new request ID to start another team.");
       }
       throw error;
@@ -1013,13 +1018,8 @@ export async function handleTeamClientCommand(command: "repo" | "team", position
       outputTeam(await postMutation(api, receiptsPath, key, endpoint, body), Boolean(options["--json"]));
     } catch (error) {
       const status = (error as { status?: number })?.status;
-      if (status !== undefined && [400, 401, 403, 404, 409, 410, 422].includes(status)) {
-        const records = readPrivateJson(receiptsPath, {}) as Record<string, any>;
-        if (records[key]?.state === "pending" && records[key].requestId === requestId && records[key].endpoint === endpoint) {
-          records[key].state = "refused";
-          privateJson(receiptsPath, records);
-        }
-      }
+      if (status !== undefined && [400, 401, 403, 404, 409, 410, 422].includes(status))
+        updateFailedReceipt(receiptsPath, key, requestId, endpoint, "POST", "refused");
       throw error;
     }
     return true;

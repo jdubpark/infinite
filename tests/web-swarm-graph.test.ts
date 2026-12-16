@@ -1,6 +1,7 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import type { Agent, AgentState, CodeMap, LiveUnit, SessionTouches, Swarm, SwarmModel, SwarmTask, TeamSwarm, Unit } from "../apps/web/src/swarm/types";
+import type { Agent, AgentState, LiveUnit, Swarm, SwarmModel, SwarmTask, TeamSwarm, Unit } from "@infinite/attention/swarm";
+import type { CodeMap, SessionTouches } from "../apps/web/src/swarm/types";
 import { areaOf, areaOfOwned, buildGraph, contextRequests, GRAPH_BUDGET, nextBatch, SESSION_BATCH, type GraphData } from "../apps/web/src/swarm/graph-model";
 import { layoutGraph } from "../apps/web/src/swarm/graph-layout";
 

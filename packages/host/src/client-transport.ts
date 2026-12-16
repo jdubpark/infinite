@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { RemoteError, type RemoteTerminal, type TerminalInput } from "@infinite/remote";
+import { NoAnswerError, requireDirect, type ClientTransport } from "./client-api.js";
 import { replyDeadline } from "./deadline.js";
 import type { ControlLease, Event, Receipt, TerminalOpen, TerminalSnapshot, WorkerState } from "./types.js";
 
@@ -21,15 +23,12 @@ export class TerminalControlError extends Error {
 
 export type TerminalControlAction = "claim" | "renew" | "release";
 type ConnectionOptions = { snapshot?: boolean; control?: boolean; clientId?: string };
-export function terminalConnection(origin: string, token: string, sessionId: string, after: number, signal: AbortSignal, options: ConnectionOptions = {}) {
-  const url = new URL(`/api/sessions/${sessionId}/terminal?after=${after}`, origin);
-  if (options.snapshot) url.searchParams.set("snapshot", "1");
-  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-  const socket = new WebSocket(url);
+export function terminalConnection(transport: ClientTransport, sessionId: string, after: number, signal: AbortSignal, options: ConnectionOptions = {}) {
+  let socket: WebSocket | undefined, terminal: RemoteTerminal | undefined;
   let ended = false, error: Error | undefined, wake: (() => void) | undefined, bytes = 0, pendingBytes = 0;
   let lease: ControlLease | null = null;
   const queue: { page: TerminalPage; size: number }[] = [];
-  const pending = new Map<string, { timer: ReturnType<typeof setTimeout>; size: number; resolve: () => void; reject: (error: Error) => void }>();
+  const pending = new Map<string, { op: "raw" | "input"; timer: ReturnType<typeof setTimeout>; size: number; resolve: () => void; reject: (error: Error) => void }>();
   const controls = new Map<string, { timer: ReturnType<typeof setTimeout>; resolve: (lease: ControlLease | null) => void; reject: (error: Error) => void }>();
   const finish = (reason?: Error) => {
     if (ended) return;
@@ -40,20 +39,21 @@ export function terminalConnection(origin: string, token: string, sessionId: str
     pending.clear(); controls.clear(); pendingBytes = 0; lease = null;
     wake?.();
   };
-  const fail = (reason: Error) => { finish(reason); socket.close(); };
+  const fail = (reason: Error) => {
+    finish(reason);
+    socket?.close();
+    try { terminal?.close(); } catch {}
+  };
   const abort = () => fail(new Error("Terminal disconnected"));
-  socket.addEventListener("open", () => {
-    if (ended) { socket.close(); return; }
-    socket.send(JSON.stringify({ token, ...(options.control ? { clientId: options.clientId ?? randomUUID() } : {}) }));
-  });
-  socket.addEventListener("message", event => {
+  const receive = (data: string | Record<string, unknown>) => {
     if (ended) return;
     try {
-      if (typeof event.data !== "string") throw new Error("Invalid terminal frame");
-      const page = JSON.parse(event.data) as TerminalPage;
+      const page: TerminalPage = typeof data === "string" ? JSON.parse(data) : data;
       if (page.receipt) {
         const item = pending.get(page.receipt.requestId);
-        if (!item || page.receipt.state !== "delivered") throw new Error("Uncertain input receipt");
+        const queued = item?.op === "raw" && page.receipt.state === "uncertain" && page.receipt.accepted === true;
+        if (!item || page.receipt.state !== "delivered" && !queued)
+          throw new Error("Uncertain input receipt");
         pending.delete(page.receipt.requestId); clearTimeout(item.timer); pendingBytes -= item.size; item.resolve();
         return;
       }
@@ -70,27 +70,57 @@ export function terminalConnection(origin: string, token: string, sessionId: str
         if (input) { pending.delete(id!); clearTimeout(input.timer); pendingBytes -= input.size; input.reject(refusal); return; }
         if (control) { controls.delete(id!); clearTimeout(control.timer); control.reject(refusal); return; }
       }
-      const size = Buffer.byteLength(event.data);
+      const size = Buffer.byteLength(typeof data === "string" ? data : JSON.stringify(page));
       if (bytes + size > 8 * 1024 * 1024) throw new Error("Terminal output buffer limit reached");
       queue.push({ page, size }); bytes += size; wake?.();
     } catch { fail(new Error("Terminal stream interrupted")); }
-  });
-  socket.addEventListener("error", () => fail(new Error("Terminal connection failed")));
-  socket.addEventListener("close", event => finish(event.code === 1000 ? undefined : event.code === 1008 ? new TerminalAccessError("Terminal access was refused. Check the paired device key and its role.") : new Error("Terminal disconnected")));
+  };
+  const onClose = ({ code }: { code: number }) => finish(code === 1000 ? undefined : code === 1008 ? new TerminalAccessError("Terminal access was refused. Check the paired device key and its role.") : new Error("Terminal disconnected"));
+  if (transport.kind === "relay") {
+    void transport.remote.openTerminal(sessionId, {
+      clientId: options.clientId ?? randomUUID(), after, snapshot: !!options.snapshot, onMessage: receive, onClose,
+    }).then(stream => {
+      if (ended) stream.close();
+      else terminal = stream;
+    }).catch(error => {
+      if (error instanceof RemoteError && error.code === "handshake-closed") fail(new NoAnswerError(error.message, error.code));
+      else if (error instanceof RemoteError && (error.status === 401 || error.status === 403)) onClose({ code: 1008 });
+      else fail(new Error("Terminal connection failed"));
+    });
+  } else {
+    const { origin, token } = requireDirect(transport);
+    const url = new URL(`/api/sessions/${sessionId}/terminal?after=${after}`, origin);
+    if (options.snapshot) url.searchParams.set("snapshot", "1");
+    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+    const direct = socket = new WebSocket(url);
+    direct.addEventListener("open", () => {
+      if (ended) { direct.close(); return; }
+      direct.send(JSON.stringify({ token, ...(options.control ? { clientId: options.clientId ?? randomUUID() } : {}) }));
+    });
+    direct.addEventListener("message", event => {
+      if (typeof event.data !== "string") return fail(new Error("Terminal stream interrupted"));
+      receive(event.data);
+    });
+    direct.addEventListener("error", () => fail(new Error("Terminal connection failed")));
+    direct.addEventListener("close", onClose);
+  }
   signal.addEventListener("abort", abort, { once: true });
   if (signal.aborted) abort();
-  const send = (value: unknown) => {
-    if (ended || socket.readyState !== WebSocket.OPEN) throw new Error("Terminal disconnected");
+  const send = (value: TerminalInput) => {
+    if (ended) throw new Error("Terminal disconnected");
+    if (terminal) return terminal.send(value);
+    if (!socket || socket.readyState !== WebSocket.OPEN) throw new Error("Terminal disconnected");
     socket.send(JSON.stringify(value));
   };
   const write = (op: "raw" | "input", text: string, requestId: string = randomUUID()): Promise<void> => {
     const size = Buffer.byteLength(text);
-    if (pendingBytes + size > 256 * 1024 || pending.size >= 128 || socket.bufferedAmount > 256 * 1024) return Promise.reject(new Error("Input buffer limit reached"));
+    if (pendingBytes + size > 256 * 1024 || pending.size >= 128 || (socket?.bufferedAmount ?? 0) > 256 * 1024) return Promise.reject(new Error("Input buffer limit reached"));
     return new Promise<void>((resolve, reject) => {
       const timer = replyDeadline(15000, () => { if (pending.has(requestId)) fail(new Error("Terminal acknowledgement timed out")); });
       timer.unref();
-      pending.set(requestId, { timer, size, resolve, reject }); pendingBytes += size;
-      try { send({ op, requestId, text, ...(op === "input" ? { submit: false } : {}), ...(lease ? { leaseId: lease.id } : {}) }); }
+      pending.set(requestId, { op, timer, size, resolve, reject }); pendingBytes += size;
+      const fields = { requestId, text, ...(lease ? { leaseId: lease.id } : {}) };
+      try { send(op === "input" ? { op, ...fields, submit: false } : { op, ...fields }); }
       catch (error) { pending.delete(requestId); clearTimeout(timer); pendingBytes -= size; reject(error); }
     });
   };

@@ -1,0 +1,275 @@
+import { request } from "node:http";
+import { Duplex } from "node:stream";
+import { HttpSpritesApi } from "./api.js";
+import { lockMember, SpriteLockdownError } from "./guest-boot.js";
+import { RUNNER } from "./launch-guest.js";
+import { SpriteLedger } from "./ledger.js";
+import { SpriteLinkClient, type FrameReceipt, type SpriteLinkOptions, type SpriteLinkState } from "./link-client.js";
+import type { HookReply, HookRequest, OutRecord } from "./link-protocol.js";
+import { LockdownStops } from "./lockdown-stops.js";
+
+export interface SpriteBootstrap {
+  name: string;
+  dir: string;
+  token: string;
+  epoch: number;
+  apiUrl: string;
+  apiVersion: string;
+  outFrom?: number;
+  resume?: true;
+}
+
+interface Replay {
+  from: number;
+  pid?: number;
+  pendingOutput: string;
+  pendingStart?: number;
+}
+
+interface WorkerHooks {
+  url: string;
+  token: string;
+  teamRunId: string;
+  channelRun(): number | undefined;
+}
+
+interface WorkerEvents {
+  started(pid: number): void;
+  flush(): Promise<void>;
+  checkpoint(seq: number): void;
+  link(change: { from: number; to: number; lost: boolean }): void;
+  connected(up: boolean): void;
+  welcome?(lastApplied: number): void;
+  missing(reason?: "mismatch"): void;
+}
+
+export interface SpriteExit {
+  exitCode: number;
+  lost: boolean;
+  tailComplete: boolean;
+}
+
+function permitted({ path, body }: HookRequest, hooks: WorkerHooks) {
+  let payload: unknown;
+  try { payload = JSON.parse(body); } catch { return false; }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload) || !hooks.teamRunId) return false;
+  if ("runId" in payload && payload.runId !== hooks.teamRunId) return false;
+  if (path === "/hook/team-report" || path === "/hook/team-entry") return "runId" in payload;
+  const channel = /^\/hook\/permission-(?:check|request)\/([0-9]{1,9})$/.exec(path);
+  if (channel) return channel[1] === String(hooks.channelRun());
+  return path === "/hook/claude" || path === "/hook/antigravity" || path === "/hook/transcript" || path === "/hook/drain";
+}
+
+async function forward(frame: HookRequest, signal: AbortSignal, hooks: WorkerHooks): Promise<HookReply> {
+  if (!permitted(frame, hooks)) return { status: 403, type: "", body: "" };
+  const target = new URL(frame.path, hooks.url);
+  if (target.protocol !== "http:" || target.hostname !== "127.0.0.1" || !target.port) throw new Error("Invalid worker hook server");
+  return new Promise((resolve, reject) => {
+    const call = request(target, {
+      method: "POST", signal,
+      headers: { Authorization: "Bearer " + hooks.token, "Content-Type": "application/json" },
+    }, response => {
+      let body = "";
+      response.setEncoding("utf8");
+      response.on("data", chunk => { body += chunk; });
+      response.on("error", reject);
+      response.on("end", () => resolve({
+        status: response.statusCode ?? 500, type: response.headers["content-type"] ?? "", body,
+      }));
+    });
+    call.on("error", reject);
+    call.end(frame.body);
+  });
+}
+
+type HostLedger = { stateDir: string; key: Buffer; memberId: string };
+
+function attach(bootstrap: SpriteBootstrap, ledger: HostLedger, runId: string, endLink: (retired: boolean) => Promise<void>): SpriteLinkOptions["open"] {
+  const { name, dir, token } = bootstrap;
+  const api = new HttpSpritesApi(bootstrap, token);
+  const stops = new LockdownStops(ledger.stateDir, ledger.key);
+  let failed = false;
+  return async signal => {
+    const record = SpriteLedger.lookup(ledger.stateDir, ledger.key, name);
+    if (record && (record.owner.kind !== "team-member" || record.owner.runId !== runId || record.owner.memberId !== ledger.memberId || record.state === "creating"))
+      throw new Error("The Sprite assignment does not match the host ledger");
+    const retired = record?.state === "retiring" || record?.state === "deleted";
+    if (!record || retired) {
+      await Promise.resolve();
+      if (!signal.aborted) await endLink(retired);
+      throw new Error(retired ? "The host has retired the Sprite" : "The Sprite assignment is missing from the host ledger");
+    }
+    if (failed || stops.pending(name)) {
+      if (failed) stops.request(name);
+      await Promise.resolve();
+      if (!signal.aborted) await endLink(false);
+      throw new SpriteLockdownError();
+    }
+    const image = record.source ? SpriteLedger.lookup(ledger.stateDir, ledger.key, record.source) : undefined;
+    try {
+      await lockMember(api, name, image?.golden?.user, signal);
+    } catch (error) {
+      if (error instanceof SpriteLockdownError && !error.notFound) {
+        failed = true;
+        stops.request(name);
+        await endLink(false);
+      }
+      throw error;
+    }
+    const current = SpriteLedger.lookup(ledger.stateDir, ledger.key, name);
+    if (current?.state !== "live" || current.source !== record.source || current.owner.kind !== "team-member" ||
+        current.owner.runId !== runId || current.owner.memberId !== ledger.memberId || stops.pending(name))
+      throw new Error("The Sprite assignment changed during lockdown");
+    const session = await api.openExec(name, {
+      signal, tty: false, user: "root", cwd: "/", argv: ["/usr/local/bin/node", RUNNER, "attach", "--dir", dir],
+    });
+    session.stderr.resume();
+    const stream = Duplex.from({ readable: session.stdout, writable: session.stdin });
+    stream.on("error", () => {});
+    void session.exit.catch(() => stream.destroy());
+    return stream;
+  };
+}
+
+export class SpritePty {
+  private readonly client: SpriteLinkClient;
+  private data!: (data: string) => void;
+  private exit!: (exit: SpriteExit) => void;
+  private disconnected?: number;
+  private welcomed?: number;
+  private releaseHooks?: () => void;
+  private lastRecord = Date.now();
+  private partial = Buffer.alloc(0);
+  pid = 0;
+
+  constructor(bootstrap: SpriteBootstrap, hooks: WorkerHooks, private readonly events: WorkerEvents,
+    source: SpriteLinkOptions["open"] | HostLedger, private replay?: Replay) {
+    if (replay) {
+      this.disconnected = this.lastRecord = replay.from;
+      this.pid = replay.pid ?? 0;
+    }
+    const ready = replay ? new Promise<void>(resolve => { this.releaseHooks = resolve; }) : undefined;
+    this.client = new SpriteLinkClient({
+      epoch: bootstrap.epoch, outFrom: bootstrap.outFrom ?? 0,
+      open: typeof source === "function" ? source : attach(bootstrap, source, hooks.teamRunId, async retired => {
+        this.close();
+        if (retired) {
+          await this.finish({ exitCode: 1, lost: true, tailComplete: false }, Date.now());
+        } else {
+          this.connection({ state: "down" });
+          this.events.missing();
+        }
+      }),
+      onWelcome: events.welcome,
+      onState: event => this.connection(event),
+      onRecord: record => this.record(record),
+      onHook: async (frame, signal) => {
+        if (this.replay) await ready;
+        signal.throwIfAborted();
+        return forward(frame, signal, hooks);
+      },
+    });
+  }
+
+  get online() { return this.client.connected; }
+  get screenCursor() { return this.replay ? undefined : this.client.screenCursor; }
+  get inputGeneration() { return this.replay ? undefined : this.client.inputGeneration; }
+  get answerGeneration() { return this.replay || this.partial.length ? undefined : this.client.answerGeneration; }
+  prepareInput(prompt: () => string | undefined) { return this.replay ? undefined : this.client.prepareInput(prompt); }
+
+  onData(handler: (data: string) => void) { this.data = handler; }
+  onExit(handler: (exit: SpriteExit) => void) { this.exit = handler; }
+  write(data: string | Uint8Array, receipt?: FrameReceipt) { this.client.write(data, receipt); }
+  resize(cols: number, rows: number) { this.client.resize(cols, rows); }
+  kill(signal = "SIGHUP", receipt?: FrameReceipt) { this.client.signal(signal, receipt); }
+  relaunch(argv: string[]) { this.client.relaunch(argv); }
+  close() { this.client.close(); this.releaseHooks?.(); }
+
+  private admit() {
+    if (this.welcomed === undefined || this.replay?.pendingOutput || this.replay?.pendingStart !== undefined) return;
+    if (this.disconnected !== undefined) this.events.link({ from: this.disconnected, to: this.welcomed, lost: false });
+    this.disconnected = undefined;
+    this.welcomed = undefined;
+    this.events.connected(true);
+    this.replay = undefined;
+    this.releaseHooks?.();
+    this.releaseHooks = undefined;
+  }
+
+  private connection(event: SpriteLinkState) {
+    if (event.state === "up") {
+      this.welcomed = Date.now();
+      this.admit();
+    } else if (event.state === "down" || event.state === "failed") {
+      this.welcomed = undefined;
+      if (this.disconnected === undefined) {
+        this.disconnected = Date.now();
+        this.events.connected(false);
+      }
+      if (event.state === "failed") {
+        if (this.replay) this.events.missing();
+        else if (event.code === "cursor") this.events.link({ from: this.lastRecord, to: Date.now(), lost: true });
+      }
+    }
+  }
+
+  private mismatch(): never {
+    this.close();
+    this.events.missing("mismatch");
+    throw new Error("Sprite replay does not match the journal");
+  }
+
+  private async output(text: string) {
+    if (this.replay?.pendingOutput) {
+      const length = Math.min(text.length, this.replay.pendingOutput.length);
+      if (!this.replay.pendingOutput.startsWith(text.slice(0, length))) this.mismatch();
+      this.replay.pendingOutput = this.replay.pendingOutput.slice(length);
+      text = text.slice(length);
+      this.admit();
+    }
+    if (text) {
+      this.data(text);
+      await this.events.flush();
+    }
+  }
+
+  private async record(record: OutRecord) {
+    if (this.replay?.pendingStart !== undefined) {
+      if (record.k !== "started" || record.pid !== this.replay.pendingStart) this.mismatch();
+      delete this.replay.pendingStart;
+      this.admit();
+    } else if (record.k === "started") {
+      if (this.replay?.pendingOutput) this.mismatch();
+      this.pid = record.pid;
+      this.events.started(record.pid);
+    }
+    if (record.k === "o") {
+      const chunk = Buffer.from(record.d, "base64");
+      const bytes = this.partial.length ? Buffer.concat([this.partial, chunk]) : chunk;
+      const end = completeUtf8Length(bytes);
+      this.partial = Buffer.from(bytes.subarray(end));
+      if (end) await this.output(bytes.toString("utf8", 0, end));
+    } else if (record.k === "x") {
+      await this.finish({ exitCode: record.code ?? 1, lost: record.lost, tailComplete: record.tailComplete }, record.t);
+    }
+    if (this.partial.length || this.replay?.pendingOutput) return;
+    this.events.checkpoint(record.n);
+    this.lastRecord = record.t;
+  }
+
+  private async finish(exit: SpriteExit, to: number) {
+    if (this.partial.length) {
+      await this.output(this.partial.toString("utf8"));
+      this.partial = Buffer.alloc(0);
+      exit = { ...exit, lost: true, tailComplete: false };
+    }
+    if (this.replay?.pendingOutput) this.mismatch();
+    if (exit.lost) this.events.link({ from: Math.min(this.lastRecord, to), to, lost: true });
+    this.exit(exit);
+  }
+}
+
+function completeUtf8Length(bytes: Buffer): number {
+  const partial = /(?:[\xc2-\xdf]|[\xe0-\xef][\x80-\xbf]?|[\xf0-\xf4][\x80-\xbf]{0,2})$/;
+  return bytes.length - (partial.exec(bytes.subarray(-3).toString("latin1"))?.[0].length ?? 0);
+}

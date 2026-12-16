@@ -208,6 +208,26 @@ test("an auto start writes one pending row and returns its choice", () => withSt
   assert.equal(rowsOf(store, run.id, "task-a").length + rowsOf(store, run.id, "task-b").length, 2);
 }));
 
+test("a start preview names the auto choice without storing a decision or the task's routing", () => withStore(store => {
+  const routing = pinRouting({ mode: "auto", allowContributor: true }, "supervised", mixedLineup, ENDED)!;
+  const run = runOf(mixedLineup, routing, "run-preview");
+  const rec = recorder(store);
+  const chosen: string[] = [];
+  for (let index = 0; index < 16; index++) {
+    const task = taskOf(`task-${index}`);
+    run.tasks.push(task);
+    let preview: TeamModelProfile | undefined;
+    assert.equal(countWrites(store, () => { preview = rec.previewStart(startOf(run, task)); }), 0);
+    assert.equal(task.routing, undefined);
+    assert.equal(rowsOf(store, run.id, task.id).length, 0);
+    const applied = rec.applyStart(startOf(run, task))!;
+    assert.equal(preview?.id, applied.id, `the preview of ${task.id} names the profile the start chooses`);
+    assert.equal(rec.previewStart(startOf(run, task))?.id, applied.id);
+    chosen.push(applied.id);
+  }
+  assert.deepEqual([...new Set(chosen)].sort(), ["astra-xhigh", "spark-high"], "the seeded starts choose a profile other than the fallback");
+}));
+
 test("an off run and a shadow run apply no profile and read nothing", () => withStore(store => {
   const rec = recorder(store);
   const off = runOf(mixedLineup, pinRouting(undefined, "supervised", mixedLineup), "run-off");

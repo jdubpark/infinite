@@ -1,4 +1,4 @@
-import { ROLE_NAME, STATE_LABEL, type AgentState, type RoleCode } from "./types";
+import { ROLE_NAME, STATE_LABEL, type AgentState, type RoleCode } from "@infinite/attention/swarm";
 
 export function StateMark({ state, size = 14, pulse = false, title }: { state: AgentState; size?: number; pulse?: boolean; title?: string }) {
   const label = title ?? STATE_LABEL[state];

@@ -8,6 +8,7 @@ if (!isInternalService && !(await handleBareTtyEntry(cliArgs)) && !(await handle
   console.log(`Infinite — cloud sessions in your native terminal
 
 infinite pair https://HOST --token-file FILE
+infinite pair https://RELAY_ORIGIN --machine MACHINE_UUID --token-file KEY_FILE [--access-id ID --access-secret-file FILE] [--project ID]
 infinite cmux [native workspace/terminal commands]
 infinite claude|codex|grok|opencode|antigravity [native flags and prompt]
 infinite --project ID --title "Task" codex [native flags]
@@ -53,7 +54,7 @@ infinite mission answer ID DECISION_ID TEXT | steer ID TEXT | pause|resume|cance
 infinite board [--project ID] [--no-mouse]
 infinite tui [--project ID] [--json] [--no-mouse]
 infinite decisions [--project ID] [--json] [--no-mouse]
-infinite swarm [--project ID] [--json] [--no-mouse]
+infinite swarm [TEAM_ID] [--json]
 infinite open [board|decisions|swarm|sessions|system | team ID | mission ID | session ID] [--project ID] [--no-mouse]
 infinite team start [OBJECTIVE] [--prd FILE] [--provider PROVIDER]
 infinite routine create --file FILE [--request-id UUID] [--json]

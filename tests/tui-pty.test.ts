@@ -697,17 +697,13 @@ test("bundled CLI non-TTY --help, --json, and infinite tui remain clean and mach
   const helpRes = await execFileAsync(process.execPath, [bundlePath, "--help"], { env, encoding: "utf8" });
   assert.ok(helpRes.stdout.includes("infinite tui [--project ID] [--json] [--no-mouse]"));
   assert.ok(helpRes.stdout.includes("infinite decisions"));
+  assert.ok(helpRes.stdout.includes("infinite swarm [TEAM_ID] [--json]"));
   assert.equal(helpRes.stdout.includes("\x1b["), false);
 
   const decRes = await execFileAsync(process.execPath, [bundlePath, "decisions", "--json"], { env, encoding: "utf8" });
   assert.equal(decRes.stdout.includes("\x1b["), false);
   const decJson = JSON.parse(decRes.stdout) as DecisionQueueSnapshot;
   assert.equal(decJson.decisions.length, 2);
-
-  const swarmRes = await execFileAsync(process.execPath, [bundlePath, "swarm", "--json"], { env, encoding: "utf8" });
-  assert.equal(swarmRes.stdout.includes("\x1b["), false);
-  const swarmJson = JSON.parse(swarmRes.stdout) as BoardSnapshot;
-  assert.equal(swarmJson.items.length, 3);
 
   const tuiJsonRes = await execFileAsync(process.execPath, [bundlePath, "tui", "--json"], { env, encoding: "utf8" });
   assert.equal(tuiJsonRes.stdout.includes("\x1b["), false);

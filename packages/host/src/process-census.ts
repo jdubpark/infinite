@@ -4,7 +4,36 @@ import { readdir, readFile, readlink, realpath, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { sudoShape } from "./sudo-profile.js";
-import type { TeamCommand } from "./team-types.js";
+import type { SpriteLedger } from "./sprites/ledger.js";
+import type { SpritesApi } from "./sprites/types.js";
+import type { TeamAssignment, TeamCommand } from "./team-types.js";
+import type { SessionRuntime } from "./types.js";
+
+export interface SpriteCensusSource {
+  ledger: Pick<SpriteLedger, "get">;
+  api: Pick<SpritesApi, "getSprite">;
+  confirmMemberMissing?(name: string): Promise<void>;
+}
+
+export async function spriteCensus(
+  runtime: Extract<SessionRuntime, { transport: "sprite" }>,
+  sprites?: SpriteCensusSource,
+  team?: Pick<TeamAssignment, "runId" | "memberId">,
+): Promise<"unknown" | "gone"> {
+  if (!sprites) return "unknown";
+  const { name } = runtime.sprite;
+  try {
+    const record = sprites.ledger.get(name);
+    if (record?.owner.kind !== "team-member" || record.state === "creating") return "unknown";
+    if (team && (record.owner.runId !== team.runId || record.owner.memberId !== team.memberId)) return "unknown";
+    if (await sprites.api.getSprite(name, AbortSignal.timeout(3000)) !== undefined) return "unknown";
+    if (record.state === "live" && sprites.confirmMemberMissing)
+      void sprites.confirmMemberMissing(name).catch(() => console.warn("The host will retry recording the missing Sprite."));
+    return "gone";
+  } catch {
+    return "unknown";
+  }
+}
 
 export interface ProcessRow {
   pid: number; ppid: number; pgid: number;

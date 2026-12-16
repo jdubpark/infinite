@@ -14,6 +14,7 @@ import { permissionAgentConfigSchema } from "./permission-agent-config.js";
 import { mcpConfigSchema } from "./mcp-types.js";
 import { egressConfigSchema } from "./egress.js";
 import { MirroredProjects } from "./mirrored-projects.js";
+import { spritesConfigSchema } from "./sprites/config.js";
 import { memberTraceSettingsSchema } from "./member-traces.js";
 
 export { hostUsesSplitIdentity, missingTeamExecutionIdentity, profileUsesSplitIdentity };
@@ -80,6 +81,7 @@ const schema = z
     linear: z.object({ apiKeyFile: z.string().refine(isAbsolute), endpoint: z.url().optional(), reportName: z.string().trim().min(1).max(40).regex(/^[A-Za-z][A-Za-z0-9 -]*$/).optional() }).strict().optional(),
     hostLoad: z.object({ minAvailableMemoryGiB: z.number().min(0).max(4096), maxLoadPerCpu: z.number().positive().max(64) }).strict().optional(),
     intake: intakeConfigSchema.optional(),
+    sprites: spritesConfigSchema.optional(),
     mcp: mcpConfigSchema.optional(),
     codeMode: z.object({ claude: z.enum(["off", "headless", "all"]) }).strict().optional(),
     teams: z.object({ workspaceDir: z.string().refine(isAbsolute), commandPrefix: teamCommandSchema.optional(), splitIdentity: z.boolean().optional(), lineup: teamLineupSchema.optional(), trustWorkspaces: z.boolean().optional(), publishHeads: z.boolean().default(true), stallMinutes: z.number().int().min(5).max(1440).optional(), checkMinutes: z.number().positive().max(240).optional(), retention: teamRetentionSchema.optional(), storageFloor: storageFloorSchema.optional(), outcomes: outcomeSettingsSchema.optional(), blackboard: z.object({ tools: z.boolean().optional() }).strict().optional(), memberTraces: memberTraceSettingsSchema.optional(), warmRepair: z.boolean().optional() }).strict().optional(),
@@ -187,8 +189,8 @@ const schema = z
         endpoint: z.url().default("https://exp.host/--/api/v2/push/send"),
         detail: z.enum(["minimal", "full"]).default("minimal"),
         events: z
-          .array(z.enum(["needs-you", "turn-finished", "exited", "recording-error", "goal-started", "goal-finished", "goal-stuck", "goal-cancelled", "team-started", "team-finished", "team-stuck", "team-cancelled", "team-blocked", "host-storage", "autonomy-interrupt", "main-check"]))
-          .default(["needs-you", "recording-error", "goal-started", "goal-finished", "goal-stuck", "goal-cancelled", "team-started", "team-finished", "team-stuck", "team-cancelled", "host-storage", "autonomy-interrupt", "main-check"]),
+          .array(z.enum(["needs-you", "turn-finished", "exited", "recording-error", "goal-started", "goal-finished", "goal-stuck", "goal-cancelled", "team-started", "team-finished", "team-stuck", "team-cancelled", "team-blocked", "host-storage", "autonomy-interrupt", "main-check", "sprites-hold"]))
+          .default(["needs-you", "recording-error", "goal-started", "goal-finished", "goal-stuck", "goal-cancelled", "team-started", "team-finished", "team-stuck", "team-cancelled", "host-storage", "autonomy-interrupt", "main-check", "sprites-hold"]),
         quietAutonomous: z.boolean().optional(),
       })
       .strict()
@@ -197,15 +199,31 @@ const schema = z
   .strict();
 export const hashToken = (token: string) =>
   createHash("sha256").update(token).digest("hex");
+function realOrResolved(path: string) {
+  try { return realpathSync(path); } catch { return resolve(path); }
+}
+
+function credentialInside(directory: string, file: string) {
+  const rel = relative(directory, file);
+  return rel !== ".." && !rel.startsWith("../") && !isAbsolute(rel);
+}
+
+export function validateSpritesTokenPath(config: Config) {
+  if (!config.sprites) return;
+  const { tokenPath } = config.sprites;
+  const actual = realOrResolved(tokenPath);
+  for (const directory of [config.stateDir, ...config.projects.map(project => project.path)]) {
+    if (credentialInside(directory, tokenPath) || credentialInside(realOrResolved(directory), actual))
+      throw new Error("sprites.tokenPath must be outside stateDir and project directories");
+  }
+}
+
 export function assertPrivateCredentialFile(config: Config, file: string, message: string): void {
   try {
     if (!isAbsolute(file) || (statSync(file).mode & 0o777) !== 0o600 || !statSync(file).isFile()) throw new Error();
     const actual = realpathSync(file);
     for (const directory of [config.stateDir, config.runDir, config.socketDir, config.teams?.workspaceDir, ...config.projects.flatMap(project => [project.path, project.teamworkDir])].filter((value): value is string => Boolean(value))) {
-      let base: string;
-      try { base = realpathSync(directory); } catch { base = resolve(directory); }
-      const rel = relative(base, actual);
-      if (rel !== ".." && !rel.startsWith("../") && !isAbsolute(rel)) throw new Error();
+      if (credentialInside(realOrResolved(directory), actual)) throw new Error();
     }
   } catch { throw new Error(message); }
 }
@@ -285,6 +303,7 @@ export function readConfig(file: string): { config: Config; key: Buffer } {
   const config = parsed as Config;
   config.deployment = parseDeployment(config.deployment);
   validateLinearConfig(config);
+  validateSpritesTokenPath(config);
   validateMcpCredentials(config);
   validateIntakeConfig(config);
   assertRunnerDeployment(config);
@@ -325,10 +344,7 @@ export function readConfig(file: string): { config: Config; key: Buffer } {
     if (!info.isFile() || (info.mode & 0o777) !== 0o600) throw new Error(message);
     const actual = realpathSync(file);
     for (const directory of [config.stateDir, config.runDir, config.socketDir, config.teams?.workspaceDir, ...config.projects.flatMap(project => [project.path, project.teamworkDir])].filter((value): value is string => Boolean(value))) {
-      let base: string;
-      try { base = realpathSync(directory); } catch { base = resolve(directory); }
-      const rel = relative(base, actual);
-      if (rel !== ".." && !rel.startsWith("../") && !isAbsolute(rel)) throw new Error(message);
+      if (credentialInside(realOrResolved(directory), actual)) throw new Error(message);
     }
   }
   const key = readFileSync(config.keyFile);

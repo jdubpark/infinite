@@ -65,13 +65,12 @@ infinite
 infinite tui [--project PROJECT_ID] [--json] [--no-mouse]
 infinite board [--project PROJECT_ID] [--no-mouse]
 infinite decisions [--project PROJECT_ID] [--json] [--no-mouse]
-infinite swarm [--project PROJECT_ID] [--json] [--no-mouse]
 infinite open [board|decisions|swarm|sessions|system | team ID | mission ID | session ID] [--project PROJECT_ID] [--no-mouse]
 infinite team watch TEAM_ID [--logs | --board] [--no-mouse]
 infinite mission watch MISSION_ID [--json] [--no-mouse]
 ```
 
-Running `infinite` with no arguments or `infinite tui` in an interactive terminal opens the Board workspace when the device is paired. Passing `--json` to `infinite tui`, or running `infinite tui` without a TTY, prints a structured JSON snapshot of the board, open decisions, and sessions. When the device is not paired, bare `infinite` prints a short pairing guide instead of the full help listing. Running `infinite --help` or piping `infinite` prints the standard help text.
+Running `infinite` with no arguments or `infinite tui` in an interactive terminal opens the Board workspace when the device is paired. Run `infinite open swarm` to jump directly into the workbench's Swarm view (`infinite swarm` opens the standalone pixel monkey Swarm view documented below). Passing `--json` to `infinite tui`, or running `infinite tui` without a TTY, prints a structured JSON snapshot of the board, open decisions, and sessions. When the device is not paired, bare `infinite` prints a short pairing guide instead of the full help listing. Running `infinite --help` or piping `infinite` prints the standard help text.
 
 ### Keybindings
 
@@ -193,6 +192,110 @@ subtask summary); `infinite mission watch MISSION_ID [--json]` follows live
 mission progress (`GET /api/missions/:id/progress`) and linked subteam
 blackboard entries (`j`/`k` or `↑`/`↓` subtask, `e` entries, `Enter` detail,
 `f` follow, `q` quit). Team rows use `infinite team watch`.
+
+## Swarm
+
+```sh
+infinite swarm [TEAM_ID] [--json]
+```
+
+`swarm` draws every agent on the host as a pixel monkey sitting on the branch
+of its team. It reads sessions, teams, missions, goals, routines, and machine
+resources, builds the same swarm model as the web Swarm view, and refreshes
+every two seconds. A failed read keeps the last received swarm on screen with a
+notice. When a team or mission has an open decision, the terminal view also
+reads the host's decision queue. Each refresh reads your key's role again and
+applies it even when another read of that refresh fails, so a key that loses
+its role stops seeing the answer key within one refresh. A refresh sends at
+most six reads at a time. Over a relay pairing, that leaves two of the eight
+request slots for an answer and its check.
+
+The home screen starts with the host totals: the agent count, the number of
+agents waiting on you, machine CPU, the cost of live work, and a count for each
+state. One section follows for each live tree. A mission section shows its
+coordinator, then each of its teams, then the teams still queued. A standalone
+team has its own section, and solo sessions share one. A team shows its title,
+`branch` and its git branch, the stage track with the current stage in bold
+green, and its members in a row on a bark branch. Each monkey carries its name,
+a state mark with a status word, and its last activity. Standing goals (`◎`)
+and routines (`↻`) follow as text rows. Sections that need you sort first,
+followed by sections with a fault or a block.
+
+The status words are working, waiting, queued, needs you, in review, reported,
+stopped, and fault. `reported` repeats the agent's own report, and the host
+does not infer that the work is complete. A member keeps one fur color for its
+position in the team. The mission coordinator and the project manager are
+drawn larger and carry a `♛` after their name.
+
+Use Up/Down to select a mission, a team, or the solo sessions. Enter opens a
+mission in `infinite mission watch` and returns to the swarm when that view
+exits. Enter on a team opens its team board, and `infinite swarm TEAM_ID` opens
+the same board directly.
+
+The team board shows four sections under the title line. Overview lists the
+objective and each task with its status and owner. Roster seats the members on
+branches and prints one detail line for the selected member. Posts lists the
+blackboard entries that `infinite team watch --board` reads. Message shows the
+selected post, and the latest post when none is selected. Use Up/Down to select
+a post and Left/Right to select a member. `l` opens the highlighted member's
+log in `infinite team watch`. When that view exits, the board returns with the
+same member selected. Esc returns to the home screen. A post takes its state
+from the host's record of that post, so a post withdrawn after it scrolled out
+of the newest 100 shows as withdrawn when you select it. When the host does
+not have the team, the board closes and the home screen says so. Any other
+failed board read leaves the board open, and the rest of the swarm keeps
+refreshing.
+
+`a` answers the open decision of the selected section or of the open team
+board. The `a answer` key and the `[a] answer` hint appear only when the host's
+decision queue lists that decision and your key may answer it. A mission
+decision needs an owner key, and a team decision needs an owner or controller
+key. A fault and a provider prompt do not offer `a`, and `swarm` never approves
+a provider permission. A decision the host would refuse, such as the question
+of a paused mission or of a team that a mission owns, does not offer `a`
+either. Text typed in the same burst as `a` goes into the draft.
+
+The answer goes to the endpoints `infinite board` uses, pinned to the decision
+and revision shown when answer mode starts. Enter checks that the decision is
+still open and then sends the answer. If a refresh shows that the decision was
+answered or changed elsewhere, the view keeps your draft on screen with a
+notice and accepts only Esc. The view closes the draft the same way when the
+host answers 401 or 403, when the team or mission is gone (404 or 410), and
+when your key's role changed. If the host does not confirm a sent answer, the
+draft locks. Enter then retries the same text with the same `requestId`, and
+Esc leaves the answer with a notice to check the decision. Navigation stays
+locked until the answer settles. Esc cancels a draft. `q` or Ctrl+C exits. An
+answer that is still being checked at exit is not sent.
+
+A 429 means that the relay did not send the request or that the host did not
+record it. The view keeps the draft open with a notice, and Enter sends it
+again. An answer that is too large to accept is handled the same way. If the
+429 answers a retry, the earlier attempt stays unconfirmed and the draft stays
+locked. When the relay reports that the host's reply was too large to return
+(413 `response-too-large`), the host has already handled the answer. The view
+treats that answer as unconfirmed and does not report the decision as answered
+elsewhere.
+
+`swarm` keeps a record of each answer it sent that the host neither confirmed
+nor refused. The record stays when a later retry is refused, because that
+refusal does not say whether the first attempt arrived. Only a confirmed answer
+to the same decision clears it. After `swarm` restores the terminal, it prints
+one line on the normal screen for each such answer, naming the team or mission,
+so the warning survives the exit. `swarm` and the member log it opens restore
+the terminal on SIGINT, SIGTERM, and SIGHUP. After SIGTERM or SIGHUP the
+process then ends with that signal. If a second signal arrives before that
+shutdown finishes, the view restores the terminal at once, `swarm` prints the
+same warnings, and the process ends with the second signal.
+
+The view uses 24-bit color when `COLORTERM` is `truecolor` or `24bit` and the
+nearest of 256 colors otherwise. `NO_COLOR` removes every color and style code
+and replaces each monkey with a one-line chip such as `[PM ● working]`,
+followed by its name. Monkeys wrap to the terminal width, and the screen
+scrolls with the selection. When output is not a terminal, `swarm` prints one
+plain frame with the same chips, without animation, and exits. `--json` prints
+one object with the swarm `model` and the `goals` and `routines` records it
+read. With a `TEAM_ID`, `--json` prints the `team` record and its blackboard
+`entries`.
 
 ## Project signals
 
@@ -495,12 +598,7 @@ Use separate configured worktrees for parallel writers. Multiple sessions launch
 
 ## Install and pair another laptop
 
-Requires Node.js 22.14 or newer and access to the host through HTTPS or a separately established SSH tunnel.
-
-```sh
-make
-infinite pair https://HOST.YOUR-TAILNET.ts.net --token-file "$OWNER_KEY_FILE"
-```
+Install Node.js 22.14 or newer and run `make`. Choose a [relay registered to the host](remote-machines.md) or a direct connection to its private API.
 
 `make` (or `make build`) installs dependencies when `node_modules` is missing or older than the lockfile, builds `@infinite/attention`, `@infinite/remote`, and `@infinite/host`, then runs `scripts/install-client.mjs`. The same steps by hand:
 
@@ -514,11 +612,36 @@ node scripts/install-client.mjs
 
 The installer places `infinite` in `~/.local/bin` and an independent, versioned client runtime in the user's application-data directory (`packages/host/src/client-entry.ts` bundled with esbuild, listing the primary client command families including `usage`, `start`, `mission`, and `board` in top-level `infinite --help` usage text). Add `~/.local/bin` to PATH if the installer reports it missing. The runtime bundles its dependencies and does not require this checkout or its `node_modules` directory; standalone host helper modules (`workspace-trust.ts`, `process-census.ts`, `team-mcp.ts`) guard their direct-execution CLI entrypoints by basename and `realpathSync` so bundling them into `client-entry.js` never fires standalone CLI handlers. It refuses to overwrite an unrelated existing command.
 
-Pairing validates the host and device role before saving a mode-0600 `~/.config/infinite/client.json`. Use `--token-file -` to receive the key through stdin instead of a file. Do not put a key in command arguments or shell history. Remote pairing requires HTTPS; HTTP is accepted only for loopback addresses, including an SSH-forwarded local endpoint. Redirects are refused so credentials are not forwarded to another endpoint.
+### Pair through the relay
 
-For a tunnel that already forwards local port 4780 to the trusted server's API, use `infinite pair http://127.0.0.1:4780 --token-file "$OWNER_KEY_FILE"`. Keep the forward bound to loopback and verify the SSH host identity. SSH encrypts the network connection between laptop and server; the existing Infinite terminal CLI carries HTTP/WebSocket traffic inside that tunnel. It does not use the native Mac/phone application's encrypted WebSocket protocol or its public relay. Native provider gateways, `--laptop`, sync, and pull retain this direct connection path. The standalone tunnel can run at login and does not require the Mac app to be open.
+Use the machine UUID from `machine-info` and a device key from `device-add`. Supply the Cloudflare Access service token for a protected relay. Omit both Access options if the relay has no Access gate.
 
-This client currently connects directly to a trusted single-tenant runner. TLS pairing is not confidential-VM attestation and does not implement the future operator-private multi-tenant protocol.
+```sh
+infinite pair https://relay.example.com --machine MACHINE_UUID --token-file KEY_FILE \
+  --access-id ID --access-secret-file SECRET_FILE --project PROJECT_ID
+infinite list --json
+infinite team status
+infinite resume SESSION_ID
+infinite monitor SESSION_ID
+```
+
+The CLI encrypts requests and terminal traffic between the laptop and the single-tenant host. The laptop needs no VPN or SSH tunnel. The host enforces its [remote allowlist](security.md#remote-machine-transport). Terminal control and input receipts work as on a direct connection. After a disconnect, inspect the session before retrying an unconfirmed action. The CLI never replays input or falls back to a direct connection.
+
+Use a direct connection for provider launches, native provider interfaces, `--laptop`, continuous workspace sync, `pull`, `halt on`, `permissions revoke` and `team revoke-permissions`. Use `--client-config FILE` to keep a second pairing.
+
+With a relay pairing, use `sync --status` to inspect projects. Both `sync --apply --project ID` and `sync --stop --project ID` require an explicit project and print its ID. The first command applies a pending generation on the host. The second stops the local sync service.
+
+The CLI sends at most eight requests at a time over one relay connection. A further request waits in order for a free slot, and a request cancelled while it waits is never sent. Each relay request has a 30-second limit that starts when the request is sent. If a Brief refresh in `team watch` times out, other polls continue on the same connection. If an apply times out, check `sync --status` before retrying.
+
+### Pair directly
+
+```sh
+infinite pair https://host.example.com --token-file KEY_FILE
+```
+
+Without `--machine`, the CLI sends bearer-authenticated requests and opens terminal WebSockets directly to the host. For an existing SSH forward to the API, use `infinite pair http://127.0.0.1:4780 --token-file KEY_FILE`. Bind the forward to loopback and verify the SSH host identity.
+
+Both modes require HTTPS outside loopback. Pairing checks the device role and project before it saves the device key and any Access credentials in `~/.config/infinite/client.json` with mode `0600`. Omit `--project` to select the first project. Use `-` as the file name to read either secret from stdin. Keep secrets out of command arguments and shell history.
 
 ### Delegated team permissions
 

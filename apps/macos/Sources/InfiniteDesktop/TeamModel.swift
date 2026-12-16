@@ -413,10 +413,12 @@ enum TeamLoadState: Equatable, Sendable {
     }
 
     var managed: Bool { loadState.managedByMission }
-    var canSteer: Bool {
+    var goalManaged: Bool { (run?.value["goal"] ?? .null) != .null }
+    var canAnswer: Bool {
         guard case .loaded(let run, _) = loadState else { return false }
         return !managed && fresh && role != "viewer" && run.typedStatus != .cancelled && !(run.typedStatus == .blocked && run.value["continuable"].bool) && mutationState == .idle
     }
+    var canSteer: Bool { canAnswer && !goalManaged }
     var canOwn: Bool {
         guard isLoaded else { return false }
         return !managed && fresh && role == "owner" && mutationState == .idle
@@ -430,7 +432,7 @@ enum TeamLoadState: Equatable, Sendable {
 
     func steer() async {
         let text = direction.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        guard canSteer, !text.isEmpty else { return }
         await mutate(path: "/teams/\(id)/steer", label: "Direction", text: text)
     }
 

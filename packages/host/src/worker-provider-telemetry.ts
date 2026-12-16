@@ -3,12 +3,14 @@ import { antigravityHook } from "./antigravity-hooks.js";
 import { AntigravityStreamUsage } from "./antigravity-usage.js";
 import { HookPayloadError, type HookReply } from "./hooks.js";
 import { JsonLineAssembler, nestedToolsFromRunLine, toolFromRunLine, usageFromRunLine } from "./opencode-usage.js";
+import type { SpriteWorkerTelemetry } from "./sprites/worker-telemetry.js";
 import type { TranscriptWatch } from "./transcript-watch.js";
 import type { Event, Session, WorkerState } from "./types.js";
 import type { WorkerLimitWatch } from "./worker-screen-activity.js";
 
 interface TelemetryOptions {
   session: Session;
+  restored?: SpriteWorkerTelemetry;
   transcriptWatch: TranscriptWatch;
   limitTracker: WorkerLimitWatch;
   state: () => WorkerState;
@@ -24,10 +26,11 @@ export class WorkerProviderTelemetry {
   private hooksReady = false;
 
   constructor(private readonly options: TelemetryOptions) {
-    const { session } = options;
+    const { session, restored } = options;
+    this.hooksReady = restored?.hooksReady ?? false;
     if (session.team && (session.provider === "opencode" || session.provider === "antigravity")) {
-      this.lines = new JsonLineAssembler();
-      if (session.provider === "antigravity") this.antigravity = new AntigravityStreamUsage();
+      this.lines = restored?.stream?.lines ?? new JsonLineAssembler();
+      if (session.provider === "antigravity") this.antigravity = restored?.stream?.usage ?? new AntigravityStreamUsage();
     }
   }
 
@@ -84,7 +87,7 @@ export class WorkerProviderTelemetry {
       if (this.antigravity) {
         const now = new Date();
         const { usage, nativeSessionId, error } = this.antigravity.observe(event, model, now.toISOString());
-        if (usage) append("usage", { ...usage });
+        if (usage && !this.options.restored?.hasUsage(usage)) append("usage", { ...usage });
         if (nativeSessionId) this.bind(nativeSessionId, "protocol");
         if (error) {
           const limit = detectLimit(error.split(/\r?\n/), "antigravity", now);

@@ -37,14 +37,14 @@ struct ChatView: View {
                     Button("Dismiss") { model.dismissSummary() }.controlSize(.small)
                 }
                 Text(summary.text.isEmpty ? "Nothing new since you last looked." : summary.text).font(.callout).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-            }.padding(12).background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+            }.padding(12).background(Palette.accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
         } else if model.unread > 0 {
             HStack(spacing: 10) {
                 Text("\(model.unread) new since you last looked").font(.caption).foregroundStyle(.secondary)
                 if model.summaryModel != nil {
                     Button(model.summaryBusy ? "Summarizing…" : "Summarize what's new") { Task { await model.catchUp() } }.controlSize(.small).disabled(model.summaryBusy)
                 }
-                if !model.summaryError.isEmpty { Text(model.summaryError).font(.caption).foregroundStyle(.orange).lineLimit(2) }
+                if !model.summaryError.isEmpty { Text(model.summaryError).font(.caption).foregroundStyle(Palette.attention).lineLimit(2) }
                 Spacer()
             }.padding(.vertical, 2)
         }
@@ -55,7 +55,7 @@ struct ChatView: View {
             HStack { Spacer(minLength: 60)
                 VStack(alignment: .trailing, spacing: 3) {
                     Text(message.text).font(.system(size: 13)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                        .padding(.horizontal, 12).padding(.vertical, 8).background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+                        .padding(.horizontal, 12).padding(.vertical, 8).background(Palette.surface, in: RoundedRectangle(cornerRadius: 10))
                     if let ts = message.ts { Text(Self.clock.string(from: ts)).font(.system(size: 10)).foregroundStyle(.tertiary) }
                 }
             }
@@ -85,7 +85,7 @@ struct PromptCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Image(systemName: "hand.raised").foregroundStyle(.orange)
+                Image(systemName: "hand.raised").foregroundStyle(Palette.attention)
                 Text(prompt["title"].string.isEmpty ? "The agent needs you" : prompt["title"].string).font(.system(size: 13, weight: .semibold))
                 Spacer()
                 Button("Open screen") { model.showScreen() }.controlSize(.small)
@@ -94,7 +94,7 @@ struct PromptCard: View {
                 Text(prompt["detail"].string).font(.system(size: 11, design: .monospaced)).textSelection(.enabled).lineLimit(8).fixedSize(horizontal: false, vertical: true)
             }
             if prompt["destructive"] != .null {
-                Text("Destructive command: \(prompt["destructive"]["pattern"].string.replacingOccurrences(of: "-", with: " "))").font(.caption).foregroundStyle(.red)
+                Text("Destructive command: \(prompt["destructive"]["pattern"].string.replacingOccurrences(of: "-", with: " "))").font(.caption).foregroundStyle(Palette.error)
             }
             if screenOnly {
                 Text("Answer this dialog on the screen view.").font(.caption).foregroundStyle(.secondary)
@@ -113,6 +113,6 @@ struct PromptCard: View {
                 }
             }
             if model.role == "viewer" { Text("View only: this device cannot answer.").font(.caption).foregroundStyle(.secondary) }
-        }.padding(12).background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+        }.padding(12).background(Palette.attention.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
     }
 }

@@ -712,16 +712,14 @@ function SessionView({
     const request: PendingInput = current.pending ?? { requestId: crypto.randomUUID(), text: current.text, submit: true, ...(tab === "terminal" || tab === "screen" ? { force: true } : {}) };
     writeDraft(cacheKey, { text: current.text, pending: request });
     try {
-      const receipt = await api<{ state: string }>(
+      const receipt = await api<{ state: string; accepted?: true }>(
         `/sessions/${id}/input`,
         request,
         undefined,
         control.owned.current?.id,
       );
-      if (receipt.state !== "delivered")
-        throw new Error(
-          "Delivery is uncertain. Check the terminal before sending anything else.",
-        );
+      if (receipt.accepted) return setNotice("Input queued. Check the terminal for delivery before sending again.");
+      if (receipt.state !== "delivered") throw new Error("Delivery is uncertain. Check the terminal before sending anything else.");
       settleDraft(cacheKey, request.requestId, true);
       setNotice(
         "Delivered to the terminal. Agent execution is not yet confirmed.",
@@ -753,8 +751,9 @@ function SessionView({
     setNotice("");
     dictation.dismiss();
     try {
-      const receipt = await api<{ state: string }>(`/sessions/${id}/key`,
+      const receipt = await api<{ state: string; accepted?: true }>(`/sessions/${id}/key`,
         { requestId: crypto.randomUUID(), key }, undefined, control.owned.current?.id);
+      if (receipt.accepted) return setNotice(`${key} queued. Delivery is unconfirmed.`);
       if (receipt.state !== "delivered") throw new Error("Key delivery is uncertain.");
       setNotice(`${key} sent to the terminal.`);
     } catch (e) {

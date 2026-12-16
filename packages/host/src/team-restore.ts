@@ -188,6 +188,7 @@ function parseStoredTeam(expectedId: string): (raw: unknown) => Stored {
       || !isOptionalRecordWithTimestamp(run.discovery, "completedAt")
       || !isOptionalRecordWithTimestamp(run.deliveryReceipt, "reportedAt")
       || !isOptionalRecordWithTimestamp(run.pullRequest, "reportedAt")
+      || !isOptionalRecordWithTimestamp(run.observedPullRequest, "reportedAt")
       || !isOptionalRecordWithTimestamp(run.changes, "recordedAt")
       || !isOptionalRecordWithTimestamp(run.assessment, "at")
       || !isOptionalRecord(run.blackboard) || !isOptionalRecord(run.linear)
@@ -320,6 +321,11 @@ export class TeamRestore {
         stored.run.reason = "The host restarted before this team's workspace was prepared. Start a new team.";
         this.host.event(stored, stored.run.reason);
         this.host.save(stored); this.host.trackBlocked(stored);
+      }
+      const openReceipts = stored.run.checkReceipts?.filter(receipt => receipt.finishedAt === undefined) ?? [];
+      if (openReceipts.length) {
+        for (const receipt of openReceipts) Object.assign(receipt, { finishedAt: timestamp(), outcome: "stopped", reason: "The host restarted while the checks were running." });
+        this.host.save(stored);
       }
       if (stored.pending) {
         stored.run.checks = stored.run.checks.map(check => check.status === "running" ? { ...check, status: "interrupted", finishedAt: timestamp() } : check);

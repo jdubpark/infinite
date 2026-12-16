@@ -3,7 +3,8 @@ import { ApiError, useApi, type Api } from "../api";
 import { useLiveRefresh } from "../live-refresh";
 import { useMachineId } from "../machines";
 import { contextRequests, nextBatch, SESSION_BATCH } from "./graph-model";
-import type { CodeMap, SessionTouches, SwarmModel, TeamTouches } from "./types";
+import type { SwarmModel } from "@infinite/attention/swarm";
+import type { CodeMap, SessionTouches, TeamTouches } from "./types";
 
 const MAP_INTERVAL = 60_000;
 const CONTEXT_INTERVAL = 5_000;

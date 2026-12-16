@@ -16,6 +16,7 @@ import {
   type TeamPromptSection,
 } from "./team-prompt-sections.js";
 import { TeamError } from "./team-workspace.js";
+import { redactCheckCommand } from "./sprites/guest-input.js";
 import type { BlockerEvidence, TeamMember, TeamModelProfile, TeamProject, TeamRun, TeamScout, TeamTask, TeamPermissionRecoveryStep, TeamPermissionRecoveryView, TeamView } from "./team-types.js";
 import type { Provider } from "./types.js";
 import type { Mission, MissionCoordinatorProvider } from "./mission-types.js";
@@ -82,8 +83,11 @@ const assignmentBriefInstructions = `Make each assignment narrow and implementat
 
 Resolve product and shared-interface decisions before dispatch. Use bounded read-only discovery when evidence is missing, or the existing question/blocker reports for an unresolved material decision. Do not ask a light implementer to discover the scope, choose the architecture, or complete an entire broad feature from a title. Split independent outcomes; order shared-interface work before its consumers and put the same contract in both briefs. Before dispatch, check that the worker can tell what to change, what to preserve, and how to prove completion without guessing a requirement. Keep briefs concise, leave routine implementation choices to the worker, and avoid unrelated cleanup or artificial subtasks.`;
 const blockerLearningInstructions = "Shared knowledge: when the workflow is available, search this codebase's registered knowledge scope with task and blocker keywords before planning or recovery; otherwise use current sources and report the gap. Lessons and blocker evidence are advisory: confirm them against current source and checks. A report, continuation, or claimed fix is not a verified resolution. A candidate lesson needs source or check evidence and review by a different strong reviewer through the configured single-writer workflow; it never changes scope, permissions, checks, or budgets.";
+const prBaseMovedSentence = "The host may start bounded clean-base recovery only for no-publication evidence; subsequent work must pass checks and independent review again.";
+const mergeBaseMovedSentence = "When the base moved, report this inspection with the observed base head and the disposition that matches the remote state, including an existing branch or pull request at exactly the reviewed head. The host then merges the new base into the reviewed head, or assigns an integrator when that merge conflicts, and reruns the configured checks and the independent review before another delivery attempt. Do not merge the base into the branch yourself.";
 export function teamDeliveryBranch(run: TeamRun): string | undefined {
   if (run.pullRequest) return pullRequestBranch(run);
+  if (run.delivery?.mode === "merge" && run.observedPullRequest) return run.observedPullRequest.branch;
   const publication = run.publication;
   return run.headCommit && run.delivery && publication?.commit === run.headCommit && publication.repository === run.delivery.repository ? publication.branch : run.branch;
 }
@@ -92,10 +96,27 @@ export function pullRequestBranch(run: Pick<TeamRun, "pullRequest">) {
   return run.pullRequest?.branch;
 }
 const continuedPullRequest = (run: TeamRun) => run.pullRequest && run.pullRequest.revision !== run.revision ? run.pullRequest : undefined;
+export function carriedPullRequest(run: TeamRun) {
+  return run.delivery?.mode === "merge" && run.observedPullRequest && run.observedPullRequest.revision !== run.revision ? run.observedPullRequest : undefined;
+}
+const earlierRevisionHeads = (run: TeamRun) => (run.continuations ?? []).map(continuation => continuation.headCommit).filter(head => head !== run.headCommit);
+export function mergeFastForwardHeads(run: TeamRun): string[] {
+  const repairs = run.members.filter(member => member.role === "delivery" && member.report?.kind === "delivery-repair").map(member => member.baseCommit);
+  return [...new Set([...repairs, ...earlierRevisionHeads(run), ...(carriedPullRequest(run) ? [carriedPullRequest(run)!.headCommit] : [])])];
+}
+function mergeFastForwardSources(run: TeamRun) {
+  const sources = [
+    "an earlier repair head recorded for this run",
+    ...(earlierRevisionHeads(run).length ? ["a head this run recorded in an earlier revision"] : []),
+    ...(carriedPullRequest(run) ? ["the head its pull request had when the base moved"] : []),
+  ];
+  return sources.length < 3 ? sources.join(" or ") : `${sources.slice(0, -1).join(", ")} or ${sources[sources.length - 1]}`;
+}
 export function deliveryPromptStale(run: TeamRun, member: TeamMember): boolean {
   if (member.role !== "delivery") return false;
-  const branch = pullRequestBranch(run);
-  const continued = continuedPullRequest(run);
+  const carried = carriedPullRequest(run);
+  const branch = carried ? carried.branch : pullRequestBranch(run);
+  const continued = carried ?? continuedPullRequest(run);
   if (continued && branch && !member.prompt.includes(`This run continues its pull request ${continued.pullRequestUrl} on branch ${branch}`)) return true;
   const publication = run.publication;
   if (publication && publication.commit === run.headCommit && publication.repository === run.delivery?.repository) {
@@ -104,13 +125,32 @@ export function deliveryPromptStale(run: TeamRun, member: TeamMember): boolean {
   }
   return false;
 }
+function checkpointBranch(run: TeamRun, branch: string) {
+  const publication = run.publication;
+  return run.headCommit && publication?.commit === run.headCommit && publication.branch !== branch ? publication.branch : undefined;
+}
+function checkpointSentence(checkpoint: string | undefined) {
+  return checkpoint ? ` The host published the reviewed commit to ${checkpoint} as a checkpoint; that branch has no pull request and is not a delivery, so never open a pull request for it.` : "";
+}
+function carriedDeliveryText(run: TeamRun, branch: string) {
+  const carried = carriedPullRequest(run);
+  if (!carried) return "";
+  return `
+
+This run continues its pull request ${carried.pullRequestUrl} on branch ${branch}, which a delivery inspection found at ${carried.headCommit} in revision ${carried.revision} before the base moved. Update that pull request: push the reviewed commit to ${branch} under the branch rule above, confirm required checks pass on that exact head, merge it as described below, and report the "delivery" kind with the same pull request URL.${checkpointSentence(checkpointBranch(run, branch))} Never open another pull request. If that pull request is closed or merged, report blocked.`;
+}
+function carriedReconciliationText(run: TeamRun, branch: string) {
+  const carried = carriedPullRequest(run)!;
+  const baseBranch = run.delivery!.baseBranch;
+  return `If an attempt may have stopped after remote inspection or a delivery failure, inspect the pull request ${carried.pullRequestUrl} and its branch ${branch} before any write. The reviewed commit already contains base head ${run.baseCommit}. While ${baseBranch} is still at ${run.baseCommit}, never report a delivery-reconciliation: push the reviewed commit to ${branch} under the branch rule below, confirm required checks pass on that exact head, merge it with the pinned method and head guard described below, and report the "delivery" kind. Only when ${baseBranch} has moved past ${run.baseCommit}, push the reviewed commit to ${branch} under the same rule, and once that branch is at exactly the reviewed commit, report exactly {"kind":"delivery-reconciliation","headCommit":"${run.headCommit}","repository":"${run.delivery!.repository}","branch":"${branch}","baseHeadCommit":"exact observed base commit","disposition":"pull-request","remoteHeadCommit":"${run.headCommit}","pullRequestUrl":"${carried.pullRequestUrl}","summary":"What the remote inspection showed"}. The host then merges the newer base into the reviewed head and reruns the configured checks and the independent review. These are agent-reported observations, not host verification. Never create another pull request, rewrite the branch, force-push, or switch credentials or tools.`;
+}
 function continuedDeliveryText(run: TeamRun, branch: string) {
   const delivered = continuedPullRequest(run);
   if (!delivered) return "";
-  const publication = run.publication, checkpoint = run.headCommit && publication?.commit === run.headCommit && publication.branch !== branch ? publication.branch : undefined;
+  const checkpoint = checkpointBranch(run, branch);
   return `
 
-This run continues its pull request ${delivered.pullRequestUrl} on branch ${branch}, which it delivered at ${delivered.headCommit} in revision ${delivered.revision}. Update that pull request: push the reviewed commit to ${branch} under the branch rule above, then report the "pull-request" kind with the same pull request URL.${checkpoint ? ` The host published the reviewed commit to ${checkpoint} as a checkpoint; that branch has no pull request and is not a delivery, so never open a pull request for it.` : ""} Never open another pull request and never report the "no-publication" or "owned-branch" disposition: the host refuses both while a pull request is recorded. If that pull request is closed or merged, report blocked.`;
+This run continues its pull request ${delivered.pullRequestUrl} on branch ${branch}, which it delivered at ${delivered.headCommit} in revision ${delivered.revision}. Update that pull request: push the reviewed commit to ${branch} under the branch rule above, then report the "pull-request" kind with the same pull request URL.${checkpointSentence(checkpoint)} Never open another pull request and never report the "no-publication" or "owned-branch" disposition: the host refuses both while a pull request is recorded. If that pull request is closed or merged, report blocked.`;
 }
 function continuedReconciliationText(run: TeamRun, branch: string) {
   const delivered = continuedPullRequest(run)!;
@@ -151,13 +191,14 @@ export type TeamContextSnapshot = {
   permissionRecovery?: { outcomes: TeamPermissionRecoveryView[]; steps: TeamPermissionRecoveryStep[]; sameProjectHistory: TeamPermissionRecoveryView[] };
   tasks: TeamTask[];
   checks: TeamRun["checks"];
+  checkReceipts?: TeamRun["checkReceipts"];
   continuations: TeamContinuationSnapshot[];
   memberReports: Pick<TeamMember, "memberId" | "revision" | "role" | "taskId" | "status" | "baseCommit" | "report" | "stoppedReason" | "permissionBlocked">[];
   permissionAgentDecisions?: TeamRun["permissionAgentDecisions"];
   advisoryMemory?: string;
   feedback: string | null;
 };
-function withoutPrivateSettings<T extends object>(project: T): T {
+function withoutPrivateSettings<T extends Partial<Pick<TeamProject, "setup" | "checks">>>(project: T): T {
   const copy = { ...project } as Record<string, unknown>;
   delete copy.features;
   delete copy.eval;
@@ -166,6 +207,8 @@ function withoutPrivateSettings<T extends object>(project: T): T {
   delete copy.objective;
   delete copy.warmRepair;
   delete copy.search;
+  if (project.setup) copy.setup = redactCheckCommand(project.setup);
+  if (project.checks) copy.checks = project.checks.map(redactCheckCommand);
   return copy as T;
 }
 export const UNREPORTED_ROLES: ReadonlySet<TeamMember["role"]> = new Set(["permission-coordinator", "evaluator", "judge"]);
@@ -220,6 +263,7 @@ export function teamContext(run: TeamRun, feedback?: string, configuredProject?:
     } } : {}),
     tasks: (run.tasks ?? []).map(withoutRouting),
     checks: run.checks ?? [],
+    ...(run.checkReceipts?.length ? { checkReceipts: run.checkReceipts } : {}),
     continuations: continuations.map(item => ({ ...item, tasks: item.tasks.map(withoutRouting) })),
     memberReports: (run.members ?? []).filter(member => !UNREPORTED_ROLES.has(member.role)).map(({ memberId, revision, role, taskId, status, baseCommit, report, stoppedReason, permissionBlocked }) => ({ memberId, revision, role, ...(taskId ? { taskId } : {}), status, baseCommit, ...(report ? { report } : {}), ...(stoppedReason ? { stoppedReason } : {}), ...(permissionBlocked ? { permissionBlocked } : {}) })),
     ...(run.permissionAgentDecisions?.length ? { permissionAgentDecisions: run.permissionAgentDecisions.slice(-20) } : {}),
@@ -344,6 +388,7 @@ const textSections = (...texts: string[]): TeamPromptSection[] => texts.filter(B
 export function teamPromptSpec(run: TeamRun, role: TeamMember["role"], task?: TeamTask | TeamScout, feedback?: string, provider: Provider = run.provider, modelProfile?: TeamModelProfile, configuredProject?: Pick<TeamProject, "setup" | "checks">, permissionRecoveryHistory: TeamPermissionRecoveryView[] = [], publishHeads = true, advisoryMemory?: string): { prompt: string; promptSections: TeamPromptSection[] } {
   const deliveryBranch = teamDeliveryBranch(run) ?? "";
   if (role === "delivery" && run.delivery && !deliveryBranch) throw new TeamError(409, "delivery-branch-unknown", UNKNOWN_DELIVERY_BRANCH);
+  const visibleProject = configuredProject && withoutPrivateSettings(configuredProject);
   const implementerTask = task && role === "implementer" && "paths" in task
     ? (({ rubric: _rubric, ownerRating: _ownerRating, diffStat: _diffStat, reviewRounds: _reviewRounds, summary: _summary, routing: _routing, ...safeTask }) => safeTask)(task)
     : task;
@@ -376,7 +421,7 @@ Pinned owner delivery policy: ${JSON.stringify(run.delivery)}. Use deterministic
 Push ${deliveryBranch} to the pinned repository only if its remote head is unchanged or is a fast-forward from ${continuedPullRequest(run) ? "one of the heads listed above" : "an earlier repair head recorded for this run"}. Confirm the remote branch head equals ${run.headCommit}, confirm its base is ${run.delivery.baseBranch}, and confirm required checks pass on that exact head. Open a pull request against ${run.delivery.baseBranch}, or reuse the matching existing pull request. Do not merge it or claim that it was merged. For in-scope CI code repairs, report a repair request so the host can integrate it and repeat checks and independent review. A moved base must use the structured delivery-reconciliation report described above; do not send it through the additive repair loop. Report exactly one of: {"kind":"pull-request","headCommit":"${run.headCommit}","pullRequestUrl":"https://github.com/OWNER/REPO/pull/123","summary":"What the provider tools confirmed"}; {"kind":"delivery-repair","headCommit":"${run.headCommit}","summary":"In-scope CI code issue requiring host integration and a fresh review"}; or {"kind":"blocked","summary":"Why delivery could not be completed safely"}. A pull request report is your evidence claim, not independent host verification and not proof of product impact. Never claim a PR succeeded without the provider's explicit result. A denied or missing tool requires a blocked report; do not bypass the denial.`
             : `Publish and merge only the exact host-reviewed commit ${run.headCommit} to the owner-authorized GitHub repository and base recorded below. Use only the existing provider tools available in this session and the pinned strong coordinator profile ${JSON.stringify(run.lineup?.coordinator ?? null)}; if that profile is absent or not strong, report blocked. The host starts this role only after required checks pass for the current revision and the independent reviewer approves that same integrated head; this authorization covers only the pinned delivery policy. Do not change files, create commits, change remotes, or modify the source or team workspaces. Use approved Git/GitHub tools, including an approved CLI when available. For git push, use the literal full reviewed commit SHA as the source in an explicit SHA:refs/heads/BRANCH refspec and the pinned repository URL; do not publish a mutable local ref or an implicit push target. A denied action must not be retried through another tool or credential. Missing required capabilities are a blocker; do not change provider permissions.
 
-Pinned owner delivery policy: ${JSON.stringify(run.delivery ?? null)}. Use deterministic head branch ${deliveryBranch}, base branch ${run.delivery?.baseBranch ?? "(missing policy)"}, and the pinned repository only. Stop and report blocked if the policy is missing, the repository/base is ambiguous, the provider tool or its existing authorization is unavailable, or the PR cannot be tied to the exact pinned head. Preserve branch protections and required reviews/checks. Before retrying or creating anything, inspect remote state and reuse an existing matching branch and PR. Never force-push, use admin privileges, bypass protections, or change provider permissions. If the branch exists, allow only an unchanged head or a fast-forward from an earlier repair head recorded for this run: ${JSON.stringify(run.members.filter(member => member.role === "delivery" && member.report?.kind === "delivery-repair").map(member => member.baseCommit))}. Otherwise block; do not overwrite unrelated work.
+Pinned owner delivery policy: ${JSON.stringify(run.delivery ?? null)}. Use deterministic head branch ${deliveryBranch}, base branch ${run.delivery?.baseBranch ?? "(missing policy)"}, and the pinned repository only. Stop and report blocked if the policy is missing, the repository/base is ambiguous, the provider tool or its existing authorization is unavailable, or the PR cannot be tied to the exact pinned head. Preserve branch protections and required reviews/checks. Before retrying or creating anything, inspect remote state and reuse an existing matching branch and PR. Never force-push, use admin privileges, bypass protections, or change provider permissions. If the branch exists, allow only an unchanged head or a fast-forward from ${mergeFastForwardSources(run)}: ${JSON.stringify(mergeFastForwardHeads(run))}. Otherwise block; do not overwrite unrelated work.${carriedDeliveryText(run, deliveryBranch)}
 
 Confirm the remote branch and PR head equal ${run.headCommit}. Confirm required checks pass on that exact remote head. Merge using the pinned method ${run.delivery?.mode === "merge" ? run.delivery.mergeMethod : "(missing policy)"} and an atomic head guard such as --match-head-commit or the provider's equivalent. If the PR's base, head, checks, or policy do not match, do not merge. For in-scope CI code repairs, report a repair request so the host can integrate it and repeat checks and independent review. A moved base must use the structured delivery-reconciliation report described above; do not send it through the additive repair loop. After a confirmed merge, fetch its exact commit into this clone without checking it out or changing files. The host retains that commit as the baseline for later goal cycles only if its tree matches the reviewed tree. Report exactly one of: {"kind":"delivery","headCommit":"${run.headCommit}","pullRequestUrl":"https://github.com/OWNER/REPO/pull/123","mergeCommit":"<40- or 64-character commit SHA>","summary":"What the provider tools confirmed"}; {"kind":"delivery-repair","headCommit":"${run.headCommit}","summary":"In-scope CI code issue requiring host integration and a fresh review"}; or {"kind":"blocked","summary":"Why delivery could not be completed safely"}. A delivery report is your evidence claim, not independent host verification and not proof that a product goal was achieved. Never claim a PR or merge succeeded without the provider's explicit result. A denied or missing tool requires a blocked report; do not bypass the denial.`
           : `Independently review the integrated implementation against the objective, task acceptance criteria, and recorded checks. Leave tracked and untracked repository files unchanged. Quality bar: do not approve merely because behavior looks correct. Treat these as presumptive blockers unless the change justifies them: a file pushed from under 1,000 lines to over 1,000; a special-case branch or flag added to a shared flow instead of its own abstraction; a near-copy of an existing helper; logic placed in the wrong layer or package; casts, any, or new optional fields that hide an invariant. Report a few high-conviction findings ordered by structural impact, not cosmetic nits. The rubric's cleanliness score must assess this bar. ${acceptanceInstructions}Optionally report a rubric version 1 for each integrated task: correctness, cleanliness, extensibility, and docs, each {"score":1..5,"why":"brief evidence citing files"}. Do not score a task if your model is the same as its implementer model. Scores are reviewer evidence, are never used by implementers, and do not change routing. Report {"kind":"review","verdict":"approved" or "changes-requested","summary":"Evidence, concrete defects, and limitations"${acceptanceExample},"rubric":[{"taskId":"task-id","correctness":{"score":1,"why":"..."},"cleanliness":{"score":1,"why":"..."},"extensibility":{"score":1,"why":"..."},"docs":{"score":1,"why":"..."}}]}. Approval makes a run eligible for its separately configured delivery stage; without one, it is ready for human review. Approval never itself grants permission to merge or deploy.`;
@@ -433,13 +478,14 @@ Confirm the remote branch and PR head equal ${run.headCommit}. Confirm required 
       run.goal ? `Approved goal context (immutable for this run):\n${goalContextText(run.goal, role)}\nThe goal's non-goals, allowed paths, deadline, and agent limit constrain every role. A ready branch is implementation evidence; it does not prove the desired product outcome. ${scopeSentence(run, role)}` : "",
       run.delivery && role === "delivery" ? `Owner-authorized delivery policy (pinned for this run):\n${JSON.stringify(run.delivery)}\nThe policy is immutable for this run. Do not infer permission for any other repository, base branch, publication, or provider action.` : "",
       run.delivery && role === "delivery" && continuedPullRequest(run) ? continuedReconciliationText(run, deliveryBranch) : "",
-      run.delivery && role === "delivery" && !continuedPullRequest(run) ? `If an attempt may have stopped after remote inspection or a delivery failure, inspect the exact configured repository, branch, base branch, and pull request before any write. When the base moved and no publication occurred, report exactly {"kind":"delivery-reconciliation","headCommit":"${run.headCommit}","repository":"${run.delivery.repository}","branch":"${deliveryBranch}","baseHeadCommit":"exact observed base commit","disposition":"no-publication","summary":"What the remote inspection showed"}. For an existing branch at exactly the reviewed head with no PR, use disposition "owned-branch" and include remoteHeadCommit. For an existing PR at exactly the reviewed head, use disposition "pull-request" and include remoteHeadCommit and pullRequestUrl. These are agent-reported observations, not host verification. Never claim no publication from incomplete evidence; never create a duplicate PR, rewrite an owned branch, force-push, or switch credentials/tools. The host may start bounded clean-base recovery only for no-publication evidence; subsequent work must pass checks and independent review again.` : "",
+      run.delivery && role === "delivery" && carriedPullRequest(run) ? carriedReconciliationText(run, deliveryBranch) : "",
+      run.delivery && role === "delivery" && !continuedPullRequest(run) && !carriedPullRequest(run) ? `If an attempt may have stopped after remote inspection or a delivery failure, inspect the exact configured repository, branch, base branch, and pull request before any write. When the base moved and no publication occurred, report exactly {"kind":"delivery-reconciliation","headCommit":"${run.headCommit}","repository":"${run.delivery.repository}","branch":"${deliveryBranch}","baseHeadCommit":"exact observed base commit","disposition":"no-publication","summary":"What the remote inspection showed"}. For an existing branch at exactly the reviewed head with no PR, use disposition "owned-branch" and include remoteHeadCommit. For an existing PR at exactly the reviewed head, use disposition "pull-request" and include remoteHeadCommit and pullRequestUrl. These are agent-reported observations, not host verification. Never claim no publication from incomplete evidence; never create a duplicate PR, rewrite an owned branch, force-push, or switch credentials/tools. ${run.delivery.mode === "merge" ? mergeBaseMovedSentence : prBaseMovedSentence}` : "",
       `Original source commit: ${run.baseCommit}. Current integration commit: ${run.headCommit}. Reviewers must inspect the full git diff from the original source commit to the current integration commit.`,
       roleInstructions,
       goalCriterionPlanInstructions,
       role === "project-manager" ? "When the objective requests an improvement such as faster, smaller, cheaper, or more reliable, include the measured baseline, a numeric target, and the command that measures both in the plan." : "",
       role === "reviewer" ? "For a rewrite or port, confirm the new behavior was compared with the original using generated inputs, not only hand-picked examples." : "",
-      role === "delivery" && publishHeads && run.headCommit && run.publication?.commit === run.headCommit && run.publication.repository === run.delivery?.repository && !continuedPullRequest(run)
+      role === "delivery" && publishHeads && run.headCommit && run.publication?.commit === run.headCommit && run.publication.repository === run.delivery?.repository && !continuedPullRequest(run) && !carriedPullRequest(run)
         ? `The host has already published ${run.headCommit} to the pinned repository's branch ${run.publication.branch}, so a remote branch already at that exact commit is the expected unchanged head. That host publication alone is not a delivery: if no pull request exists for it and the base moved, report the "no-publication" disposition.` : "",
       role === "project-manager" && !run.goal && !run.handoff
         ? `If inspection shows that the approved request is already satisfied, no implementation tasks are needed, and the integration head still equals the original source commit, report {"kind":"no-change","summary":"What is already satisfied","evidence":[{"source":"Inspected source or check","observation":"Concrete evidence and limitations"}]}. The host checks that your workspace and the integration commit are unchanged. Retained implementation changes must still complete the required checks and independent review. This report records your finding; it does not establish user acceptance or product impact. Do not invent work only to produce a plan.`
@@ -457,7 +503,7 @@ Confirm the remote branch and PR head equal ${run.headCommit}. Confirm required 
         ? `The owner authorized this team to establish checks for a new project. Your plan MUST include verification: {"setup":{"command":"npm","args":["ci"]},"checks":[{"command":"npm","args":["run","check"]}]}. This is a format example, not a required stack. Choose commands for the actual project; omit setup when unnecessary. Include tasks that create the build/test scripts and meaningful integration or end-to-end coverage. Commands run under the host's configured execution identity after integration. They must verify the objective, not simply exit successfully. Do not use them to bypass a provider refusal, publish, deploy, or change permissions. The host will freeze these commands before implementation; later plans cannot weaken them.`
         : "",
       role === "project-manager" && !run.establishChecks && !run.verification
-        ? `Configured project setup and checks for this run: ${JSON.stringify({ setup: configuredProject?.setup ?? null, checks: configuredProject?.checks ?? [] })}. The checks run after integration and are fixed; your plan MUST NOT include verification. If they seem insufficient, say so in the summary and have tasks run additional commands (such as a workspace's lint or typecheck) themselves and report results.`
+        ? `Configured project setup and checks for this run: ${JSON.stringify({ setup: visibleProject?.setup ?? null, checks: visibleProject?.checks ?? [] })}. The checks run after integration and are fixed; your plan MUST NOT include verification. If they seem insufficient, say so in the summary and have tasks run additional commands (such as a workspace's lint or typecheck) themselves and report results.`
         : "",
       run.verification
         ? `Accepted verification commands (retained across retries, steering, and goal continuation):\n${JSON.stringify(run.verification)}\nThese commands execute after integration. Implement their scripts and dependencies in the assigned paths. The coordinator may omit verification from subsequent plans or repeat this exact value; it cannot replace it. Agents arrange any tools needed in their own workspace under their existing provider permissions. The host runs setup for the reviewer only after integration succeeds.`

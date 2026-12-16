@@ -67,8 +67,9 @@ export async function wireProxy(origin: string) {
   };
 }
 
-export async function httpRunner(answer?: (request: { path: string; body: unknown }) => unknown) {
-  const token = randomBytes(32).toString("base64url"), machineId = randomUUID();
+export async function httpRunner(answer?: (request: { path: string; body: unknown }) => unknown,
+  registration?: { machineId: string; relay: { url: string; tokenFile: string } }) {
+  const token = randomBytes(32).toString("base64url"), machineId = registration?.machineId ?? randomUUID();
   const requests: { path: string; authorization?: string; body: unknown }[] = [];
   let oversized = false;
   let holdNextResponse: ((release: () => void) => void) | undefined;
@@ -79,19 +80,23 @@ export async function httpRunner(answer?: (request: { path: string; body: unknow
       const request = { path: req.url!, authorization: req.headers.authorization, body: body ? JSON.parse(body) : null };
       requests.push(request);
       res.setHeader("Content-Type", "application/json");
+      const reply = (answered: unknown) => {
+        let response = answered !== undefined
+          ? JSON.stringify(answered)
+          : JSON.stringify({ count: requests.length, method: req.method, path: req.url });
+        if (oversized) { oversized = false; response = JSON.stringify({ value: "x".repeat(MAX_RESPONSE_BYTES) }); }
+        if (holdNextResponse) {
+          const held = holdNextResponse; holdNextResponse = undefined;
+          held(() => res.end(response));
+        } else res.end(response);
+      };
       const answered = answer?.(request);
-      let response = answered !== undefined
-        ? JSON.stringify(answered)
-        : JSON.stringify({ count: requests.length, method: req.method, path: req.url });
-      if (oversized) { oversized = false; response = JSON.stringify({ value: "x".repeat(MAX_RESPONSE_BYTES) }); }
-      if (holdNextResponse) {
-        const held = holdNextResponse; holdNextResponse = undefined;
-        held(() => res.end(response));
-      } else res.end(response);
+      if (answered instanceof Promise) void answered.then(reply);
+      else reply(answered);
     });
   });
   const config = {
-    origin: "http://127.0.0.1", port: 0, environment: "local", machine: { id: machineId, label: "Test runner" }, remote: { enabled: true },
+    origin: "http://127.0.0.1", port: 0, environment: "local", machine: { id: machineId, label: "Test runner" }, remote: { enabled: true, relay: registration?.relay },
     tokens: [{ id: "test-owner", label: "Test owner", role: "owner", hash: hashToken(token) }],
   } as Config;
   const closeRemote = connectRemoteAccess(server, config), url = await listen(server);

@@ -6,7 +6,7 @@ A machine can be a cloud host or an online laptop. The laptop must be awake, con
 
 ## Set up a machine
 
-Use Node.js 22.14+ and install/authenticate the desired providers on that machine. Run these commands from the Infinite repository. The host commands use the compiled host CLI; the separately installed `infinite` laptop client retains its direct-host terminal commands.
+Use Node.js 22.14+ and install/authenticate the desired providers on that machine. Run these commands from the Infinite repository. Use the compiled host CLI for setup. The [installed terminal CLI](cli.md#install-and-pair-another-laptop) can pair directly or through the relay.
 
 ```sh
 npm ci
@@ -32,7 +32,7 @@ To revoke a device, run `device-revoke DEVICE_ID --config /private/infinite/conf
 
 ## Access from any network
 
-Direct access works over private HTTPS, such as Tailscale Serve, while every client can reach that private network. For a phone without that VPN, run a separate relay behind public HTTPS. The runner opens an outbound connection, so the laptop needs no inbound port forwarding. The [phone access guide](../deploy/ubuntu/public-relay.md) publishes the relay through Cloudflare Tunnel and gates it with a Cloudflare Access service token, so unauthenticated traffic stops before it reaches the server.
+Direct access works over private HTTPS, such as Tailscale Serve, while every client can reach that private network. For a phone or laptop without that VPN, run a separate relay behind public HTTPS. The runner opens an outbound connection, so the laptop needs no inbound port forwarding. The [phone access guide](../deploy/ubuntu/public-relay.md) publishes the relay through Cloudflare Tunnel and gates it with a Cloudflare Access service token, so unauthenticated traffic stops before it reaches the server.
 
 On the relay machine:
 
@@ -83,7 +83,7 @@ Concurrent cmux observations share queued work. Each queue admits at most eight 
 | File preview | `GET /api/sessions/:id/file?path=` | Project-relative text or supported image |
 | Resume | `POST /api/sessions/:id/resume` | Owner, stable requestId, explicit native continuation |
 
-The shared `@infinite/remote` client carries authenticated HTTP RPC over encrypted WebSocket frames, multiplexes bounded terminal streams (`openTerminal()` / `terminal-open`), and multiplexes live event streams (`events-open`, bridging `GET /api/events`). The host's `allowedPath()` allowlist (`packages/host/src/remote-access.ts`) admits sessions, teams (including `context-usage` and blackboard `entries` reads, while refusing `withdraw`), goals, missions (including `progress`), Board, Decision Queue, Swarm graph/context reads, the routine list, Understanding (including `work/:workId` reads and `work/:workId/refresh` posts) & behaviors, permissions/marks, halt, usage/cost/plans/repair-loops/interrupted-tasks, dictation cleanup, push registration, project groups, `sync/apply`, project file transfers, and machine resource reads. Native provider gateways, arbitrary forwarding, and arbitrary native launch arguments remain excluded. Existing roles, prompt checks, and device-bound leases still apply. The installed terminal CLI continues to require direct private network access; relay access is available to web, native phone, native Mac, and shared-client integrations. See the [desktop protocol extension](desktop.md#remote-api-extension).
+The shared `@infinite/remote` client carries authenticated HTTP RPC over encrypted WebSocket frames, multiplexes bounded terminal streams (`openTerminal()` / `terminal-open`), and multiplexes live event streams (`events-open`, bridging `GET /api/events`). The host's `allowedPath()` allowlist (`packages/host/src/remote-access.ts`) admits sessions, teams (including `context-usage` and blackboard `entries` reads, while refusing `withdraw`), goals, missions (including `progress`), Board, Decision Queue, Swarm graph/context reads, the routine list, Understanding (including `work/:workId` reads and `work/:workId/refresh` posts) & behaviors, permissions/marks, halt, usage/cost/plans/repair-loops/interrupted-tasks, dictation cleanup, push registration, project groups, `sync/apply`, project file transfers, and machine resource reads. Native provider gateways, arbitrary forwarding, and arbitrary native launch arguments remain excluded. Existing roles, prompt checks, and device-bound leases still apply. The installed terminal CLI uses the same encrypted client when you [pair through the relay](cli.md#pair-through-the-relay) with `--machine`. Commands outside the allowlist require a direct connection. See the [desktop protocol extension](desktop.md#remote-api-extension).
 
 A response larger than 4 MiB is refused with `413` and code `response-too-large`. The team list is the one exception: when `GET /api/teams` in full exceeds the limit, the channel answers `GET /api/teams?view=list` in its place ([teams](teams.md)).
 

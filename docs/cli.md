@@ -545,12 +545,7 @@ Use separate configured worktrees for parallel writers. Multiple sessions launch
 
 ## Install and pair another laptop
 
-Requires Node.js 22.14 or newer and access to the host through HTTPS or a separately established SSH tunnel.
-
-```sh
-make
-infinite pair https://HOST.YOUR-TAILNET.ts.net --token-file "$OWNER_KEY_FILE"
-```
+Install Node.js 22.14 or newer and run `make`. Choose a [relay registered to the host](remote-machines.md) or a direct connection to its private API.
 
 `make` (or `make build`) installs dependencies when `node_modules` is missing or older than the lockfile, builds `@infinite/attention`, `@infinite/remote`, and `@infinite/host`, then runs `scripts/install-client.mjs`. The same steps by hand:
 
@@ -564,11 +559,36 @@ node scripts/install-client.mjs
 
 The installer places `infinite` in `~/.local/bin` and an independent, versioned client runtime in the user's application-data directory (`packages/host/src/client-entry.ts` bundled with esbuild, listing the primary client command families including `usage`, `start`, `mission`, and `board` in top-level `infinite --help` usage text). Add `~/.local/bin` to PATH if the installer reports it missing. The runtime bundles its dependencies and does not require this checkout or its `node_modules` directory; standalone host helper modules (`workspace-trust.ts`, `process-census.ts`, `team-mcp.ts`) guard their direct-execution CLI entrypoints by basename and `realpathSync` so bundling them into `client-entry.js` never fires standalone CLI handlers. It refuses to overwrite an unrelated existing command.
 
-Pairing validates the host and device role before saving a mode-0600 `~/.config/infinite/client.json`. Use `--token-file -` to receive the key through stdin instead of a file. Do not put a key in command arguments or shell history. Remote pairing requires HTTPS; HTTP is accepted only for loopback addresses, including an SSH-forwarded local endpoint. Redirects are refused so credentials are not forwarded to another endpoint.
+### Pair through the relay
 
-For a tunnel that already forwards local port 4780 to the trusted server's API, use `infinite pair http://127.0.0.1:4780 --token-file "$OWNER_KEY_FILE"`. Keep the forward bound to loopback and verify the SSH host identity. SSH encrypts the network connection between laptop and server; the existing Infinite terminal CLI carries HTTP/WebSocket traffic inside that tunnel. It does not use the native Mac/phone application's encrypted WebSocket protocol or its public relay. Native provider gateways, `--laptop`, sync, and pull retain this direct connection path. The standalone tunnel can run at login and does not require the Mac app to be open.
+Use the machine UUID from `machine-info` and a device key from `device-add`. Supply the Cloudflare Access service token for a protected relay. Omit both Access options if the relay has no Access gate.
 
-This client currently connects directly to a trusted single-tenant runner. TLS pairing is not confidential-VM attestation and does not implement the future operator-private multi-tenant protocol.
+```sh
+infinite pair https://relay.example.com --machine MACHINE_UUID --token-file KEY_FILE \
+  --access-id ID --access-secret-file SECRET_FILE --project PROJECT_ID
+infinite list --json
+infinite team status
+infinite resume SESSION_ID
+infinite monitor SESSION_ID
+```
+
+The CLI encrypts requests and terminal traffic between the laptop and the single-tenant host. The laptop needs no VPN or SSH tunnel. The host enforces its [remote allowlist](security.md#remote-machine-transport). Terminal control and input receipts work as on a direct connection. After a disconnect, inspect the session before retrying an unconfirmed action. The CLI never replays input or falls back to a direct connection.
+
+Use a direct connection for provider launches, native provider interfaces, `--laptop`, continuous workspace sync, `pull`, `halt on`, `permissions revoke` and `team revoke-permissions`. Use `--client-config FILE` to keep a second pairing.
+
+With a relay pairing, use `sync --status` to inspect projects. Both `sync --apply --project ID` and `sync --stop --project ID` require an explicit project and print its ID. The first command applies a pending generation on the host. The second stops the local sync service.
+
+Relay requests have a 30-second limit. If a Brief refresh in `team watch` times out, other polls continue on the same connection. If an apply times out, check `sync --status` before retrying.
+
+### Pair directly
+
+```sh
+infinite pair https://host.example.com --token-file KEY_FILE
+```
+
+Without `--machine`, the CLI sends bearer-authenticated requests and opens terminal WebSockets directly to the host. For an existing SSH forward to the API, use `infinite pair http://127.0.0.1:4780 --token-file KEY_FILE`. Bind the forward to loopback and verify the SSH host identity.
+
+Both modes require HTTPS outside loopback. Pairing checks the device role and project before it saves the device key and any Access credentials in `~/.config/infinite/client.json` with mode `0600`. Omit `--project` to select the first project. Use `-` as the file name to read either secret from stdin. Keep secrets out of command arguments and shell history.
 
 ### Delegated team permissions
 

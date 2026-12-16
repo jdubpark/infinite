@@ -257,7 +257,7 @@ test("a refused resize arrives as a resizeRefusal frame on an open duplex stream
   const r = await rig(false);
   const abort = new AbortController();
   try {
-    const connection = terminalConnection(r.host.origin, r.host.tokens.owner, r.sid, 0, abort.signal, { control: true });
+    const connection = terminalConnection({ kind: "direct", origin: r.host.origin, token: r.host.tokens.owner }, r.sid, 0, abort.signal, { control: true });
     const frames: Record<string, unknown>[] = [];
     const reading = (async () => { try { for await (const page of connection.pages()) frames.push(page as Record<string, unknown>); } catch {} })();
     await waitFor(async () => frames.length, count => count > 0, 20_000);

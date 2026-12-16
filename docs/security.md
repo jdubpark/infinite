@@ -358,6 +358,8 @@ after first pairing. Initial pairing still trusts the manually provisioned devic
 key and the identity it authenticates; this is not independent hardware attestation
 or an expiring enrollment protocol.
 
+The [installed terminal CLI](cli.md#pair-through-the-relay) selects the encrypted relay with `pair --machine MACHINE_UUID`. Only the WebSocket upgrade carries the optional Cloudflare Access service token. The CLI keeps the device key and Access credentials in a mode-`0600` client file. It shares one encrypted channel for JSON requests and terminal streams, preserves device control leases and leaves lost input receipts unconfirmed. It never retries a mutation on reconnect or sends a bearer request to the relay. Pairing without `--machine` selects the private host API and direct terminal WebSockets. Use that mode for native provider gateways and binary workspace transfers.
+
 The allowlist (`allowedPath()` in `packages/host/src/remote-access.ts`) admits only explicit method-and-path operations (never wildcards), plus multiplexed `terminal-*` and `events-*` streams:
 
 - **Status, queues, push, dictation:** `GET /api/me`, `GET /api/machine/resources`, `GET /api/board`, `GET /api/decision-queue`, `POST`/`DELETE /api/devices/push`, and `POST /api/dictation/cleanup`.

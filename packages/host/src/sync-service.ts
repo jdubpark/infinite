@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import type { DirectConfig } from "./client-api.js";
 import { captureWorkspace, type WorkspaceManifest, type WorkspaceStoreTarget } from "./workspace-checkpoint.js";
 import {
   collectSharedPool, discoverClientWorkspaceScopes,
@@ -14,8 +15,8 @@ import { currentPoolProcessIdentity, parsePoolProcessIdentity, type PoolProcessI
 import { uploadMissingChunks } from "./chunk-upload.js";
 import { shouldCaptureWorkspace, watchWorkspaceChanges } from "./workspace-changes.js";
 
-export interface SyncServiceOptions {
-  origin: string; token: string; projectId: string; root: string; stateFile: string; storeDir: string;
+export interface SyncServiceOptions extends DirectConfig {
+  projectId: string; root: string; stateFile: string; storeDir: string;
   sharedPoolDirectory?: string;
   publisherId?: string;
   startupInactivityMs?: number;
@@ -56,7 +57,8 @@ function fingerprint(manifest: WorkspaceManifest): string {
 
 function validateOptions(options: SyncServiceOptions): SyncServiceOptions {
   const origin = new URL(options.origin);
-  if (origin.username || origin.password || origin.pathname !== "/" || origin.search || origin.hash ||
+  if (options.kind !== "direct" || options.relay !== undefined || options.access !== undefined ||
+      origin.username || origin.password || origin.pathname !== "/" || origin.search || origin.hash ||
       (origin.protocol !== "https:" && !(origin.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(origin.hostname))) ||
       !/^[a-z0-9-]{1,80}$/.test(options.projectId) || !/^[\x21-\x7e]{32,200}$/.test(options.token) ||
       (options.startupInactivityMs !== undefined && (!Number.isInteger(options.startupInactivityMs) || options.startupInactivityMs < 100 || options.startupInactivityMs > STARTUP_TIMEOUT)))

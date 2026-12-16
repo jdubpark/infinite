@@ -142,19 +142,20 @@ export function createRemoteClient(connection: RemoteConnection, options: Remote
       }
     }, HANDSHAKE_TIMEOUT_MS);
     conn = { state: "connecting", socket: current, ready, fail: rejectReady, timer };
+    let helloSent = false;
     current.onopen = () => {
-      if (conn.state === "connecting" && conn.socket === current) current.send(JSON.stringify(hello));
+      if (conn.state !== "connecting" || conn.socket !== current) return;
+      current.send(JSON.stringify(hello));
+      helloSent = true;
     };
-    current.onerror = () => {
-      if ((conn.state === "connecting" || conn.state === "open") && conn.socket === current) {
-        disconnect(new RemoteError("Machine is offline or unavailable", 0, undefined, "offline"));
-      }
+    const lost = (message: string) => {
+      if ((conn.state !== "connecting" && conn.state !== "open") || conn.socket !== current) return;
+      if (machineId && helloSent && conn.state === "connecting")
+        disconnect(new RemoteError("Machine closed the connection during authentication.", 0, undefined, "handshake-closed"));
+      else disconnect(new RemoteError(message, 0, undefined, "offline"));
     };
-    current.onclose = () => {
-      if ((conn.state === "connecting" || conn.state === "open") && conn.socket === current) {
-        disconnect(new RemoteError("Machine is offline or authentication failed", 0, undefined, "offline"));
-      }
-    };
+    current.onerror = () => lost("Machine is offline or unavailable");
+    current.onclose = () => lost("Machine is offline or authentication failed");
     current.onmessage = event => {
       if ((conn.state !== "connecting" && conn.state !== "open") || conn.socket !== current) return;
       try {

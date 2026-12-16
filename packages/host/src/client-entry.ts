@@ -5,6 +5,7 @@ if (!((process.argv[2] === "--laptop-service" || process.argv[2] === "--sync-ser
   console.log(`Infinite — cloud sessions in your native terminal
 
 infinite pair https://HOST --token-file FILE
+infinite pair https://RELAY_ORIGIN --machine MACHINE_UUID --token-file KEY_FILE [--access-id ID --access-secret-file FILE] [--project ID]
 infinite cmux [native workspace/terminal commands]
 infinite claude|codex|grok|opencode|antigravity [native flags and prompt]
 infinite --project ID --title "Task" codex [native flags]

@@ -4,14 +4,19 @@ import { createServer } from "node:http";
 import { promisify } from "node:util";
 import { constants } from "node:os";
 import { WebSocket, WebSocketServer } from "ws";
+import type { DirectConfig } from "./client-api.js";
 import type { ControlLease, Session, WorkerState } from "./types.js";
 import { nativeCatalogReceiver, NATIVE_COMPRESSION, NATIVE_MAX_BUFFERED, NATIVE_MAX_MESSAGE } from "./native-transport.js";
 
-async function nativeRelay(url: URL, deviceToken: string, signal: AbortSignal) {
+async function nativeRelay(config: DirectConfig, sessionId: string, clientId: string, leaseId: string, signal: AbortSignal) {
+  const url = new URL(`/api/sessions/${sessionId}/native`, config.origin);
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  url.searchParams.set("client", clientId); url.searchParams.set("lease", leaseId);
+  url.searchParams.set("catalogChunks", "1");
   const token = randomBytes(32).toString("hex");
   const server = createServer((_req, res) => { res.writeHead(404); res.end(); });
   const sockets = new WebSocketServer({ noServer: true, maxPayload: NATIVE_MAX_MESSAGE, perMessageDeflate: false });
-  const upstream = new WebSocket(url, { headers: { Authorization: `Bearer ${deviceToken}` }, maxPayload: NATIVE_MAX_MESSAGE, perMessageDeflate: NATIVE_COMPRESSION, handshakeTimeout: 15000 });
+  const upstream = new WebSocket(url, { headers: { Authorization: `Bearer ${config.token}` }, maxPayload: NATIVE_MAX_MESSAGE, perMessageDeflate: NATIVE_COMPRESSION, handshakeTimeout: 15000 });
   let frontend: WebSocket | undefined, reason: string | undefined;
   let closed = false, localClosed = false, bytes = 0;
   const queue: string[] = [];
@@ -81,7 +86,7 @@ export async function checkNativeCodex() {
   } catch { throw new Error("Install a local Codex CLI with --remote support before using --local-ui. The cloud session was not changed."); }
 }
 
-export async function attachNativeCodex(config: { origin: string; token: string }, session: Session, takeover = false) {
+export async function attachNativeCodex(config: DirectConfig, session: Session, takeover = false) {
   await checkNativeCodex();
   if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error("The local native UI needs an interactive terminal. Use --detach or monitor for noninteractive access.");
   const clientId = randomUUID();
@@ -104,10 +109,6 @@ export async function attachNativeCodex(config: { origin: string; token: string 
   if (info?.provider !== "codex" || !info.sessionId) throw new Error("The cloud conversation is not ready. Use infinite monitor to inspect its startup; resuming will not create another session.");
   const current = await request<Pick<WorkerState, "execution">>(`/sessions/${session.id}`);
   const { control } = await request<{ control: ControlLease }>(`/sessions/${session.id}/control`, { action: "claim", ...(takeover ? { takeover: true } : {}) });
-  const url = new URL(`/api/sessions/${session.id}/native`, config.origin);
-  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-  url.searchParams.set("client", clientId); url.searchParams.set("lease", control.id);
-  url.searchParams.set("catalogChunks", "1");
   const abort = new AbortController();
   let relay: Awaited<ReturnType<typeof nativeRelay>> | undefined;
   let child: ReturnType<typeof spawn> | undefined, ttyMode: string | undefined;
@@ -127,7 +128,7 @@ export async function attachNativeCodex(config: { origin: string; token: string 
       .finally(() => { renewing = false; });
   }, 10000);
   try {
-    relay = await nativeRelay(url, config.token, abort.signal);
+    relay = await nativeRelay(config, session.id, clientId, control.id, abort.signal);
     ttyMode = spawnSync("stty", ["-g"], { stdio: ["inherit", "pipe", "ignore"], encoding: "utf8", timeout: 2000 }).stdout?.trim();
     const execution = current.execution;
     const status = execution ? `${execution.location} tools · ${execution.state}${execution.checkpoint ? ` · checkpoint ${Math.max(0, Math.floor((Date.now() - Date.parse(execution.checkpoint.capturedAt)) / 1000))}s old` : ""}` : "cloud execution";

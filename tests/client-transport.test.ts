@@ -34,7 +34,7 @@ test("an idle terminal attachment does not keep a periodic acknowledgement timer
     intervals++;
     return interval(...args);
   }) as typeof setInterval;
-  const connection = terminalConnection("https://example.invalid", "token", "session", 0, new AbortController().signal);
+  const connection = terminalConnection({ kind: "direct", origin: "https://example.invalid", token: "token" }, "session", 0, new AbortController().signal);
   try {
     assert.equal(intervals, 0);
   } finally {
@@ -45,7 +45,7 @@ test("an idle terminal attachment does not keep a periodic acknowledgement timer
 
 test("input without an acknowledgement ends the attachment after 15 seconds; acknowledged input does not", () => withFakeSocket(async () => {
   mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
-  const connection = terminalConnection("https://example.invalid", "token", "session", 0, new AbortController().signal);
+  const connection = terminalConnection({ kind: "direct", origin: "https://example.invalid", token: "token" }, "session", 0, new AbortController().signal);
   try {
     const socket = FakeSocket.last!;
     socket.open();
@@ -69,7 +69,7 @@ test("input without an acknowledgement ends the attachment after 15 seconds; ack
 }));
 
 test("a queued raw key releases terminal flow control but a queued draft stays unconfirmed", () => withFakeSocket(async () => {
-  const connection = terminalConnection("https://example.invalid", "token", "session", 0, new AbortController().signal);
+  const connection = terminalConnection({ kind: "direct", origin: "https://example.invalid", token: "token" }, "session", 0, new AbortController().signal);
   try {
     const socket = FakeSocket.last!;
     socket.open();

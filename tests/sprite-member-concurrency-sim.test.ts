@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { initialAttention } from "@infinite/attention";
+import { sessionSlotCount } from "../packages/host/src/sprites/member-liveness.js";
+import type { WorkerState } from "../packages/host/src/types.js";
 import { holdsWorkerSlot } from "../packages/host/src/team-launcher.js";
 import type { TeamLineup, TeamMember, TeamRun } from "../packages/host/src/team-types.js";
 import { describeTeamWaitReasons, SESSION_SLOT_REASON } from "../packages/host/src/team-wait-reasons.js";
@@ -11,7 +15,7 @@ import { random, reconcileMutations, reconcileSeedList, simulateReconcile, type 
 import { limitLineup } from "./team-fixture.js";
 
 const seeds = [591, 592, 593, 594, 595, 596];
-const mutations = ["reservation", "capacity", "sprites", "concurrent", "saved", "rollback", "hold"] as const;
+const mutations = ["reservation", "capacity", "sprites", "concurrent", "saved", "rollback", "hold", "codex-slot"] as const;
 type Mutation = typeof mutations[number];
 type Coverage = { interleaved: number; lockdowns: number; holds: number; releases: number };
 
@@ -310,8 +314,58 @@ async function simulateHoldSeed(t: TestContext, initial: number, coverage: Cover
   assert.deepEqual(unstarted, [], "hold: members never started after their session hold");
 }
 
+type SlotRow = Omit<WorkerState, "screen"> & { id: string; team?: { runId: string; memberId: string; revision: number; role: "implementer" } };
+type SlotRecord = { name: string; state: "creating" | "live" | "retiring" | "deleted"; owner: { kind: "team-member"; runId: string; memberId: string } };
+
+function simulateSlotSeed(t: TestContext, initial: number, mutation?: Mutation, coverage?: { codex: number; counted: number }) {
+  const pick = random(Math.imul(initial, 0x85ebca6b) >>> 0);
+  const count = 3 + pick(6);
+  const statuses = ["running", "starting", "unavailable", "exited"] as const;
+  const states = ["creating", "live", "retiring", "deleted"] as const;
+  const kinds = ["sprite", "codex", "pty"] as const;
+  const placement = (name: string) => ({ name, cwd: "/work", scratch: "/scratch" });
+  const records: SlotRecord[] = [];
+  const rows: SlotRow[] = [];
+  const pending = new Map<string, undefined>();
+  t.diagnostic("Codex slot seed " + initial + ": " + count + " sessions");
+  const slots = (readers: "codex" | "converted" | "ignoring") => {
+    const convert = (row: SlotRow): SlotRow => {
+      const { runtime } = row;
+      if (runtime?.transport !== "pty" || !runtime.sprite) return row;
+      if (readers === "converted") return { ...row, runtime: { id: runtime.id, location: "cloud", transport: "sprite", sprite: runtime.sprite } };
+      if (readers === "ignoring") { const { sprite: _sprite, ...rest } = runtime; return { ...row, runtime: rest }; }
+      return row;
+    };
+    const ledger = { get: (name: string) => records.find(record => record.name === name), records: () => records } as never;
+    const [listed, unreadable] = [rows.filter((_, index) => index % 2 === 0), rows.filter((_, index) => index % 2 === 1)];
+    return sessionSlotCount(listed.map(convert), unreadable.map(convert), pending, { ledger });
+  };
+  for (let step = 0; step < count; step++) {
+    const kind = kinds[pick(kinds.length)], status = statuses[pick(statuses.length)];
+    const runId = randomUUID(), memberId = randomUUID(), name = "infinite-m-" + step.toString(16).padStart(32, "0");
+    const team = { runId, memberId, revision: 1, role: "implementer" as const };
+    const id = randomUUID();
+    const runtime = kind === "sprite" ? { id: randomUUID(), location: "cloud", transport: "sprite", sprite: placement(name) } as const
+      : kind === "codex" ? { id: randomUUID(), location: "cloud", transport: "pty", sprite: placement(name) } as const
+        : { id: randomUUID(), location: "local", transport: "pty" } as const;
+    rows.push({ id, team, status, runtime, seq: 1, attention: initialAttention(new Date().toISOString(), false) });
+    if (kind !== "pty" && pick(4) !== 0) {
+      const foreign = pick(3) === 0;
+      records.push({ name, state: states[pick(states.length)], owner: { kind: "team-member", runId: foreign ? randomUUID() : runId, memberId: foreign ? randomUUID() : memberId } });
+    }
+    if (pick(3) === 0) records.push({ name: "infinite-m-" + (1000 + step).toString(16).padStart(32, "0"), state: states[pick(states.length)], owner: { kind: "team-member", runId: randomUUID(), memberId: randomUUID() } });
+    const codex = slots(mutation === "codex-slot" ? "ignoring" : "codex"), converted = slots("converted");
+    if (coverage) { coverage.counted++; if (rows.some(row => row.runtime?.transport === "pty" && row.runtime.sprite)) coverage.codex++; }
+    if (codex !== converted)
+      throw new Error("codex-slot: seed " + initial + " step " + step + " counts " + codex + " slots with Codex runtimes and " + converted + " with Sprite transport runtimes");
+  }
+}
+
 async function simulate(t: TestContext, mutation?: Mutation) {
   const coverage: Coverage = { interleaved: 0, lockdowns: 0, holds: 0, releases: 0 };
+  const slotCoverage = { codex: 0, counted: 0 };
+  for (const seed of seeds) simulateSlotSeed(t, seed, mutation, slotCoverage);
+  assert.ok(slotCoverage.codex > 0, "no seed counted a Codex Sprite session");
   for (const seed of seeds) {
     await simulateSeed(t, seed, mutation);
     await simulateRollbackSeed(t, seed, coverage, mutation);

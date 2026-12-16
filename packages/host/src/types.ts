@@ -42,6 +42,7 @@ export type SessionRuntime =
   | (SessionRuntimeBase & {
       transport: "pty";
       nativeUi?: "codex" | "opencode";
+      sprite?: SpriteSessionPlacement;
     })
   | (SessionRuntimeBase & {
       transport: "cmux";
@@ -58,12 +59,18 @@ export interface SpriteSessionPlacement {
   cwd: string;
   scratch: string;
 }
+const spritePlacementSchema = z.object({
+  name: z.string().regex(/^[a-z][a-z0-9-]{1,62}$/),
+  cwd: z.string().startsWith("/"),
+  scratch: z.string().startsWith("/"),
+}).strict();
 export const sessionRuntimeSchema: z.ZodType<SessionRuntime> = z.discriminatedUnion("transport", [
   z.object({
     id: z.string().min(1),
     location: z.enum(["local", "cloud"]),
     transport: z.literal("pty"),
     nativeUi: z.enum(["codex", "opencode"]).optional(),
+    sprite: spritePlacementSchema.optional(),
   }).strict(),
   z.object({
     id: z.string().min(1),
@@ -74,13 +81,12 @@ export const sessionRuntimeSchema: z.ZodType<SessionRuntime> = z.discriminatedUn
     id: z.string().min(1),
     location: z.literal("cloud"),
     transport: z.literal("sprite"),
-    sprite: z.object({
-      name: z.string().regex(/^[a-z][a-z0-9-]{1,62}$/),
-      cwd: z.string().startsWith("/"),
-      scratch: z.string().startsWith("/"),
-    }).strict(),
+    sprite: spritePlacementSchema,
   }).strict(),
-]);
+]).superRefine((runtime, ctx) => {
+  if (runtime.transport === "pty" && runtime.sprite && (runtime.location !== "cloud" || runtime.nativeUi))
+    ctx.addIssue({ code: "custom", message: "A Sprite placement needs a cloud runtime without a native UI" });
+});
 export interface LaptopWorkspace {
   cwd: string;
   roots: string[];
@@ -556,6 +562,7 @@ export interface WorkerState {
   spritePid?: number;
   spriteEpoch?: number;
   spriteOutSeq?: number;
+  executionLost?: { reason: string };
   socketPath?: string;
   permissionSocketPath?: string;
   exitCode?: number;
@@ -810,6 +817,7 @@ export type WorkerRequest =
   | ({ op: "stop"; requestId: string } & InputControl);
 export interface Bootstrap {
   sprite?: import("./sprites/member-pty.js").SpriteBootstrap;
+  spriteExec?: Pick<import("./sprites/member-pty.js").SpriteBootstrap, "name" | "token" | "apiUrl" | "apiVersion">;
   session: Session;
   executionIdentity: ExecutionIdentity;
   profile: AgentProfile;

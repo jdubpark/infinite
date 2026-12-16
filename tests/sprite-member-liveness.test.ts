@@ -6,13 +6,14 @@ import test, { type TestContext } from "node:test";
 import { initialAttention } from "@infinite/attention";
 import { Manager } from "../packages/host/src/manager.js";
 import { spriteCensus } from "../packages/host/src/process-census.js";
+import { spriteRuntimeName } from "../packages/host/src/sprites/codex-member.js";
 import { SPRITE_WORK } from "../packages/host/src/sprites/launch-spec.js";
 import { SpriteLedger } from "../packages/host/src/sprites/ledger.js";
-import { assertHostRuntime, liveSessions } from "../packages/host/src/sprites/member-liveness.js";
+import { assertHostRuntime, liveSessions, sessionSlotCount } from "../packages/host/src/sprites/member-liveness.js";
 import { SPRITE_SCRATCH } from "../packages/host/src/sprites/member-types.js";
 import type { SpritesService } from "../packages/host/src/sprites/service.js";
 import { confirmDeadTeamRuntime } from "../packages/host/src/team-retirement.js";
-import type { WorkerState } from "../packages/host/src/types.js";
+import { sessionRuntimeSchema, type WorkerState } from "../packages/host/src/types.js";
 import { unseal, writeSealed } from "../packages/host/src/vault.js";
 import { config, launcherFixture, projectId } from "./fixtures/sprite-launcher.js";
 import { fixture } from "./sprite-launch-fake.js";
@@ -137,4 +138,45 @@ test("A checkpoint succeeds on the platform's info-then-complete stream", async 
   await host.api.createSprite({ name, labels: [host.ownerLabel] });
   await host.api.checkpoint(name, "infinite-final");
   assert.deepEqual((await host.api.listCheckpoints(name)).map(item => item.id), ["infinite-final"]);
+});
+
+const slotStatuses = ["running", "unavailable", "exited"] as const;
+const slotRecords = ["live", "retiring", "missing"] as const;
+const slotExpected: Record<typeof slotStatuses[number], Record<typeof slotRecords[number], number>> = {
+  running: { live: 1, retiring: 1, missing: 0 },
+  unavailable: { live: 1, retiring: 0, missing: 0 },
+  exited: { live: 0, retiring: 0, missing: 0 },
+};
+
+test("A Codex member with a Sprite counts the same session slots as a Sprite transport member", () => {
+  const runId = randomUUID(), memberId = randomUUID(), name = "infinite-m-0123456789abcdef0123456789abcdef";
+  const placement = { name, cwd: SPRITE_WORK, scratch: SPRITE_SCRATCH };
+  const team = { runId, memberId, revision: 1, role: "implementer" as const };
+  const transport = { id: randomUUID(), location: "cloud", transport: "sprite", sprite: placement } as const;
+  const codex = { id: randomUUID(), location: "cloud", transport: "pty", sprite: placement } as const;
+  const base = { id: randomUUID(), team, seq: 1, screen: "", attention: initialAttention(new Date().toISOString(), false) };
+  for (const status of slotStatuses) {
+    for (const kind of slotRecords) {
+      const record = kind === "missing" ? undefined : { name, state: kind, owner: { kind: "team-member", runId, memberId } };
+      const ledger = { get: () => record, records: () => record ? [record] : [] } as never;
+      const count = (runtime: WorkerState["runtime"]) =>
+        sessionSlotCount([{ ...base, status, runtime }], [], new Map(), { ledger });
+      assert.equal(count(codex), count(transport), status + " with a " + kind + " record");
+      assert.equal(count(codex), slotExpected[status][kind], status + " with a " + kind + " record");
+    }
+  }
+});
+
+test("A Sprite placement on a pty runtime needs a cloud runtime without a native UI", () => {
+  const placement = { name: "infinite-m-0123456789abcdef0123456789abcdef", cwd: SPRITE_WORK, scratch: SPRITE_SCRATCH };
+  const codex = { id: randomUUID(), location: "cloud", transport: "pty", sprite: placement } as const;
+  assert.equal(sessionRuntimeSchema.safeParse(codex).success, true);
+  assert.equal(sessionRuntimeSchema.safeParse({ ...codex, nativeUi: "codex" }).success, false);
+  assert.equal(sessionRuntimeSchema.safeParse({ ...codex, location: "local" }).success, false);
+  assert.equal(sessionRuntimeSchema.safeParse({ ...codex, sprite: { ...placement, token: "x" } }).success, false);
+  assert.equal(sessionRuntimeSchema.safeParse({ id: randomUUID(), location: "local", transport: "pty" }).success, true);
+  assert.equal(spriteRuntimeName(codex), placement.name);
+  assert.equal(spriteRuntimeName({ ...codex, transport: "sprite" }), placement.name);
+  assert.equal(spriteRuntimeName({ id: randomUUID(), location: "local", transport: "pty" }), undefined);
+  assert.equal(spriteRuntimeName(undefined), undefined);
 });

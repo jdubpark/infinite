@@ -1,6 +1,7 @@
 import { assertHostRuntime, sessionSlotCount } from "./sprites/member-liveness.js";
 import { SpriteWorkerRecovery, type RecoveryHost } from "./sprites/worker-resume.js";
 import { SpriteWorkerStarts } from "./sprites/worker-resume-state.js";
+import { codexSpriteExec, codexSpriteRuntime, spriteRuntimeName } from "./sprites/codex-member.js";
 import type { LaunchOwner } from "./sprites/launch-store.js";
 import type { SpritesService } from "./sprites/service.js";
 import { ProjectContexts } from "./project-context.js";
@@ -942,7 +943,7 @@ export class Manager {
       if (request.provider === "codex") validateNativeCodexArgs(request.nativeArgs ?? [], request.nativeArgs === undefined ? request.prompt : "", Boolean(request.workspace));
       else nativeOpenCode = validateNativeOpenCodeArgs(request.nativeArgs ?? [], request.nativeArgs === undefined ? request.prompt : "");
     }
-    const sprite = scope?.sprite, plan = scope?.spritePlan;
+    const sprite = scope?.sprite, plan = scope?.spritePlan, codexSprite = sprite !== undefined && request.provider === "codex";
     const id = request.requestId;
     const fingerprint = sessionRequestFingerprint(request, id);
     const dir = join(this.config.stateDir, "sessions", id);
@@ -956,7 +957,7 @@ export class Manager {
     const existingId = this.sessionDirEntry(id);
     if (existingId !== undefined && existsSync(join(this.config.stateDir, "sessions", existingId, "meta.sealed"))) {
       const stored = this.meta(existingId);
-      const savedSprite = stored.session.runtime?.transport === "sprite" ? stored.session.runtime.sprite.name : undefined;
+      const savedSprite = spriteRuntimeName(stored.session.runtime);
       if (savedSprite !== sprite?.name || !matchesSessionRequestFingerprint(stored.fingerprint, request, existingId, executionIdentity) || sessionExecutionIdentity(stored.session) !== executionIdentity)
         throw new Error("Request ID already belongs to a different session");
       return { ...stored.session, ...(await this.state(existingId)) };
@@ -1022,7 +1023,8 @@ export class Manager {
         contextVersion: context.version,
         context: context.text,
         initialPrompt: request.prompt,
-        runtime: sprite ? { id: randomUUID(), location: "cloud", transport: "sprite", sprite: { name: sprite.name, cwd: sprite.cwd, scratch: sprite.scratch } }
+        runtime: sprite && codexSprite ? codexSpriteRuntime(sprite)
+          : sprite ? { id: randomUUID(), location: "cloud", transport: "sprite", sprite: { name: sprite.name, cwd: sprite.cwd, scratch: sprite.scratch } }
           : { id: randomUUID(), location: this.config.environment, transport: "pty", ...(request.localUi ? { nativeUi: request.provider as "codex" | "opencode" } : {}) },
         ...(request.nativeArgs !== undefined ? { nativeArgs: request.nativeArgs } : {}),
         ...(request.workspace ? { workspace: { cwd: request.workspace.cwd, roots: request.workspace.roots } } : {}),
@@ -1060,7 +1062,8 @@ export class Manager {
       const githubScope = remote ? undefined : sessionGithubScopeFor({ team: Boolean(request.team), origin: github, repository: projectGithubRepository(project), executionIdentity });
       const githubGrant = remote ? undefined : sessionGithubGrant(this.config, githubScope, { sessionId: id, projectId: request.projectId }), codexTraceRoot = remote ? undefined : prepareMemberTrace(this.config, id, request.provider, request.team, launchProfile);
       const input = {
-        session, executionIdentity, profile: launchProfile, sprite: remote, openCodeMemberEnv, prompt,
+        session, executionIdentity, profile: launchProfile, sprite: codexSprite ? undefined : remote, openCodeMemberEnv, prompt,
+        ...(codexSprite && remote ? { spriteExec: codexSpriteExec(remote) } : {}),
         hooks: plan?.hooks ?? (request.nativeArgs !== undefined ? { claude: false, codex: false } : this.config.attention?.hooks ?? DEFAULT_HOOKS),
         ...(request.workspace ? { executorTokenHash: createHash("sha256").update(request.workspace.token).digest("hex") } : {}),
         ...(headless?.bootstrap ? { permissionChannel: { socket: this.headlessChannel?.primarySocketPath?.() ?? headless.bootstrap.socket } } : {}),
@@ -1071,7 +1074,7 @@ export class Manager {
         if (request.team) try { this.fuse?.started(id); } catch {}
         return this.startWorker(input);
       };
-      if (remote) await new SpriteWorkerStarts(dir, this.key, id).launch(input, start);
+      if (remote && !codexSprite) await new SpriteWorkerStarts(dir, this.key, id).launch(input, start);
       else await start();
       openCodeMemberEnv = undefined;
       for (let attempt = 0; attempt < 84; attempt++) {

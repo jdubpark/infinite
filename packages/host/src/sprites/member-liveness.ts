@@ -1,5 +1,6 @@
 import { spriteCensus, type SpriteCensusSource } from "../process-census.js";
 import { isWorkerStateLive } from "../session-listing.js";
+import { spriteRuntimeName } from "./codex-member.js";
 import { TeamError } from "../team-workspace.js";
 import type { Session, WorkerState } from "../types.js";
 import type { LaunchOwner } from "./launch-store.js";
@@ -16,33 +17,33 @@ export async function assertHostRuntime(session: Pick<Session, "team" | "runtime
 type Row = Omit<WorkerState, "screen"> & Pick<Session, "team">;
 
 function live<T extends boolean | Promise<boolean>>(
-  session: Row, probeLocal: boolean, sprite: (runtime: Extract<Row["runtime"], { transport: "sprite" }>) => T,
+  session: Row, probeLocal: boolean, sprite: () => T, anyPlacement = false,
 ) {
   if (session.status === "running" || session.status === "starting") return true;
   if (session.status === "exited") return false;
-  if (session.runtime?.transport === "sprite") return sprite(session.runtime);
+  if (anyPlacement ? spriteRuntimeName(session.runtime) !== undefined : session.runtime?.transport === "sprite") return sprite();
   return probeLocal && isWorkerStateLive({ ...session, screen: "" });
 }
 
 export async function liveSessions<T extends Row>(
   sessions: readonly T[], sprites?: SpriteCensusSource, probeLocal = true,
 ): Promise<T[]> {
-  const active = await Promise.all(sessions.map(session => live(session, probeLocal, async runtime =>
-    await spriteCensus(runtime, sprites, session.team) === "unknown")));
+  const active = await Promise.all(sessions.map(session => live(session, probeLocal, async () =>
+    session.runtime?.transport === "sprite" && await spriteCensus(session.runtime, sprites, session.team) === "unknown")));
   return sessions.filter((_, index) => active[index]);
 }
 
 export function admissionSessions<T extends Row>(sessions: readonly T[], sprites?: Pick<SpriteCensusSource, "ledger">, probeLocal = true): T[] {
   return sessions.filter(session => {
-    const { runtime } = session;
-    if (!sprites || runtime?.transport !== "sprite") return live(session, probeLocal, () => true);
-    const record = sprites.ledger.get(runtime.sprite.name);
+    const name = spriteRuntimeName(session.runtime);
+    if (!sprites || name === undefined) return live(session, probeLocal, () => true, true);
+    const record = sprites.ledger.get(name);
     if (!record) return false;
     return live(session, probeLocal, () => {
       if (record.owner.kind !== "team-member") return true;
       if (session.team && (record.owner.runId !== session.team.runId || record.owner.memberId !== session.team.memberId)) return true;
       return record.state !== "retiring" && record.state !== "deleted";
-    });
+    }, true);
   });
 }
 
@@ -57,8 +58,10 @@ export function sessionSlotCount(
     active.add(row.id.toLowerCase());
   if (!sprites) return active.size;
   const attached = new Map<string, Row["team"]>();
-  for (const { runtime, team } of [...listed, ...unreadable])
-    if (runtime?.transport === "sprite") attached.set(runtime.sprite.name, team);
+  for (const { runtime, team } of [...listed, ...unreadable]) {
+    const name = spriteRuntimeName(runtime);
+    if (name !== undefined) attached.set(name, team);
+  }
   const reserved = [...pending.values(), attaching];
   let recovered = 0;
   for (const { name, state, owner } of sprites.ledger.records()) {

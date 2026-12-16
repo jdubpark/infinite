@@ -58,7 +58,7 @@ function sheet(palette: SwarmPalette) {
     perchRow: { flexDirection: "row" },
     perch: { flexDirection: "row", alignItems: "flex-end", gap: PERCH.gap, minHeight: 44 },
     perchArt: { alignItems: "center", justifyContent: "flex-end" },
-    perchText: { flex: 1, minWidth: 0, paddingRight: 4, paddingBottom: 3, gap: 1 },
+    perchText: { flex: 1, minWidth: 0, paddingBottom: 3, gap: 1 },
     perchNameRow: { flexDirection: "row", alignItems: "baseline", gap: 3 },
     perchName: { flexShrink: 1, fontSize: 12, lineHeight: 15, fontWeight: "700" },
     crown: { flexShrink: 0, color: crown },

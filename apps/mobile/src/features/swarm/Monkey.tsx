@@ -3,8 +3,8 @@ import { Pressable, Text, View } from "react-native";
 import Svg, { Path, Rect } from "react-native-svg";
 import { MONKEY_COLORS, STATE_MARK, type AgentState, type MonkeyKind } from "@infinite/attention/swarm";
 import { Sheet, SheetRow } from "../../components/Glass";
-import { PERCH, PIXEL_INK, barkRuns, furInk, leafRuns, markColor, monkeySprite, perchRows, perchSpan, pixelPaths, rgbHex, spriteBlinks, type PixelRun } from "./look";
-import { monkeyFacts, monkeyLabel, monkeyTitle, type Monkey } from "./model";
+import { PERCH, PIXEL_INK, barkRuns, furInk, leafRuns, markColor, monkeySprite, nameRoom, perchRows, perchSpan, pixelPaths, rgbHex, spriteBlinks, type PixelRun } from "./look";
+import { monkeyFacts, monkeyLabel, monkeyTitle, perchName, type Monkey } from "./model";
 import { Frame } from "./motion";
 import { sheetStyles, useSwarmTheme } from "./styles";
 
@@ -72,6 +72,7 @@ export const Bark = memo(function Bark({ columns, pixel }: { columns: number; pi
 export function Perch({ monkey, pixel, span, onPress }: { monkey: Monkey; pixel: number; span: number; onPress: (monkey: Monkey) => void }) {
   const { palette, s } = useSwarmTheme();
   const { agent } = monkey;
+  const crowned = monkey.kind === "orchestrator";
   return <Pressable accessibilityRole="button" accessibilityLabel={monkeyLabel(monkey)} onPress={() => onPress(monkey)}
     style={({ pressed }) => [s.perch, { width: span }, agent.earlier && s.earlier, pressed && s.pressed]}>
     <View style={[s.perchArt, { width: PERCH.columns * pixel, height: PERCH.rows * pixel }]}>
@@ -79,8 +80,8 @@ export function Perch({ monkey, pixel, span, onPress }: { monkey: Monkey; pixel:
     </View>
     <View style={s.perchText}>
       <View style={s.perchNameRow}>
-        <Text style={[s.perchName, { color: furInk(monkey.fur, palette) }]} numberOfLines={1}>{monkey.name}</Text>
-        {monkey.kind === "orchestrator" ? <Text style={[s.perchName, s.crown]}>♛</Text> : null}
+        <Text style={[s.perchName, { color: furInk(monkey.fur, palette) }]} numberOfLines={1}>{perchName(monkey, nameRoom(span, pixel, crowned))}</Text>
+        {crowned ? <Text style={[s.perchName, s.crown]}>♛</Text> : null}
       </View>
       <Text style={s.perchStatus} numberOfLines={1}>
         <Text style={{ color: markColor(agent.state, palette) }}>{STATE_MARK[agent.state].mark}</Text> {monkey.status}

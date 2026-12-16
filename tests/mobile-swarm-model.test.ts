@@ -5,11 +5,11 @@ import { AGENT_STATES, MONKEY_COLORS, MONKEY_FURS, allAgents, buildSwarm, findUn
 import type { TeamEntryHead, TeamEntryPage } from "../apps/mobile/src/api/client.ts";
 import { boardMessage, boardPosts, boardTasks, emptyPosts, latestPosts, POSTS_PAGE, POSTS_SWEEP_MS, readPosts, rosterLine, taskProgress } from "../apps/mobile/src/features/swarm/board-model.ts";
 import {
-  ALERT, BANANA, PIXEL_INK, barkRuns, furInk, leafRuns, markColor, monkeySprite, perchRows, perchSpan, perchWidth, pixelPaths, pixelRuns, rgbHex, spriteBlinks, swarmPalette,
+  ALERT, BANANA, PIXEL_INK, barkRuns, furInk, leafRuns, markColor, monkeySprite, nameRoom, perchRows, perchSpan, perchWidth, pixelPaths, pixelRuns, rgbHex, spriteBlinks, swarmPalette,
   type PixelRun, type Scheme,
 } from "../apps/mobile/src/features/swarm/look.ts";
 import {
-  buildTrees, costLabel, furOrder, goalRows, monkeyFacts, monkeyTarget, quietRows, routineRows, seenWord, stateCounts, toMonkey, treeMonkeys, unitMonkeys,
+  buildTrees, costLabel, furOrder, goalRows, monkeyFacts, monkeyTarget, perchName, quietRows, routineRows, seenWord, stateCounts, toMonkey, treeMonkeys, unitMonkeys,
   type SwarmRoutine, type SwarmTeamRow,
 } from "../apps/mobile/src/features/swarm/model.ts";
 import type { ProductGoal } from "../apps/mobile/src/features/teams/model.ts";
@@ -149,6 +149,18 @@ test("roster rows keep every monkey in order and never run wider than the card",
     assert.ok(span >= perchWidth(pixel) - pixel || rosterRows.every(row => row.length === 1), `pixel ${pixel} width ${width} span ${span}`);
   }
   assert.deepEqual(perchRows([], 332, 3), []);
+});
+
+test("an orchestrator shows its short role when its name does not fit the perch, and every other name stays whole", () => {
+  const mission = buildTrees(model, context).find(tree => tree.kind === "mission")!;
+  const manager = mission.branches[0]!.monkeys.find(monkey => monkey.agent.role === "PM")!;
+  const member = mission.branches[0]!.monkeys.find(monkey => monkey.kind === "member")!;
+  const pair = nameRoom(perchSpan(332, 3), 3, true), alone = nameRoom(perchSpan(332, 4), 4, true), plain = nameRoom(perchSpan(332, 3), 3, false);
+  assert.ok(plain > pair && pair > 0 && alone > pair);
+  assert.deepEqual([manager.name, perchName(manager, pair), perchName(manager, alone)], ["project-manager 1", "PM", "project-manager 1"]);
+  assert.deepEqual([perchName(mission.boss!, pair), perchName(mission.boss!, alone)], ["MC", mission.boss!.name]);
+  assert.equal(perchName({ ...manager, name: "Coordinator" }, pair), "Coordinator");
+  assert.equal(perchName({ ...member, name: "a member with a very long title" }, plain), "a member with a very long title");
 });
 
 test("text, monkey names, state marks and badges keep their contrast in the light and the dark scheme", { skip: typeof nodeModule.registerHooks !== "function" && "module.registerHooks requires Node 22.15+" }, () => {

@@ -107,11 +107,13 @@ export function spriteBlinks(state: AgentState): boolean {
   return blinks;
 }
 
-export const PERCH = { columns: monkeySprite("orchestrator", 0, "working").columns, rows: monkeySprite("orchestrator", 0, "working").rows, gap: 6, text: 98 } as const;
+export const PERCH = { columns: monkeySprite("orchestrator", 0, "working").columns, rows: monkeySprite("orchestrator", 0, "working").rows, gap: 6, text: 98, glyph: 7, crown: 15 } as const;
 export const perchWidth = (pixel: number) => PERCH.columns * pixel + PERCH.gap + PERCH.text;
 
 const perchesPerRow = (width: number, pixel: number) => Math.max(1, Math.floor(width / perchWidth(pixel)));
 export const perchSpan = (width: number, pixel: number) => Math.max(1, Math.floor(width / perchesPerRow(width, pixel) / pixel)) * pixel;
+export const nameRoom = (span: number, pixel: number, crowned: boolean) => span - PERCH.columns * pixel - PERCH.gap - (crowned ? PERCH.crown : 0);
+export const nameFits = (name: string, room: number) => name.length * PERCH.glyph <= room;
 
 export function perchRows<T>(items: readonly T[], width: number, pixel: number): T[][] {
   const perRow = perchesPerRow(width, pixel);

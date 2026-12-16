@@ -7,6 +7,7 @@ import { age } from "../../status";
 import { missionStatusLabel } from "../board/model";
 import { money } from "../cost/model";
 import { GOAL_LABELS, goalGroup, shortDate, TEAM_LABELS, type ProductGoal } from "../teams/model";
+import { nameFits } from "./look";
 
 export type SwarmTeamRow = SwarmTeam & { branch?: string };
 
@@ -77,6 +78,10 @@ export function toMonkey(agent: Agent, order: FurOrder, now: number): Monkey {
 }
 
 export const monkeyTitle = (monkey: Monkey) => monkey.kind === "orchestrator" ? `${monkey.name} ♛` : monkey.name;
+
+export function perchName(monkey: Pick<Monkey, "name" | "kind" | "agent">, room: number): string {
+  return monkey.kind === "orchestrator" && !nameFits(monkey.name, room) ? monkey.agent.role : monkey.name;
+}
 
 export function monkeyLabel(monkey: Monkey): string {
   const { agent } = monkey;

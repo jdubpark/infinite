@@ -12,6 +12,8 @@ import type {
 import type { Mission } from "./mission-types.js";
 import { recommendationLine } from "./question-recommendation.js";
 import { teamWatchFrame, teamWatchScreen } from "./team-watch.js";
+import type { ClientConfig } from "./client-api.js";
+import { tryLaunchMissionWatchTui } from "./tui-bridge.js";
 
 export type MissionWatchApi = {
   json<T>(path: string, body?: unknown, signal?: AbortSignal, headers?: Record<string, string>, method?: string): Promise<T>;
@@ -68,6 +70,9 @@ export type RunMissionWatchOptions = {
   once?: boolean;
   initialState?: Partial<MissionWatchState>;
   onFrame?: (text: string) => void;
+  config?: ClientConfig;
+  configPath?: string;
+  noMouse?: boolean;
 };
 
 export type ResolvedWatchChild =
@@ -477,6 +482,7 @@ export async function runMissionWatch(
   missionId: string,
   options: RunMissionWatchOptions = {},
 ): Promise<void> {
+  if (await tryLaunchMissionWatchTui(api, options.config, options.configPath, missionId, options)) return;
   const abort = new AbortController();
   const stop = () => abort.abort();
   const onExternalAbort = () => abort.abort();

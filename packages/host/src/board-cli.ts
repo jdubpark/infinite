@@ -9,6 +9,7 @@ import type { ClientApi as Api } from "./client-api.js";
 import { boundTeamProject } from "./team-cli.js";
 import { teamWatchFrame } from "./team-watch.js";
 import { runMissionWatch } from "./mission-watch.js";
+import { tryLaunchBoardTui } from "./tui-bridge.js";
 
 type ClientConfig = { origin: string; token: string };
 type Options = Record<string, string | boolean>;
@@ -400,7 +401,7 @@ export async function handleBoardClientCommand(
     if (!action || !id) throw new Error("Usage: infinite mission status ID | progress ID [--after CURSOR] [--json] | watch ID [--json] | answer ID DECISION_ID TEXT | steer ID TEXT | pause|resume|cancel ID");
     if (action === "watch") {
       if (argument || rest.length) throw new Error("Usage: infinite mission watch ID [--json]");
-      await runMissionWatch(api, id, { json: Boolean(options["--json"]) });
+      await runMissionWatch(api, id, { json: Boolean(options["--json"]), config, configPath, noMouse: Boolean(options["--no-mouse"]) });
       return true;
     }
     if (action === "progress") {
@@ -461,6 +462,7 @@ export async function runBoard(
   options: Options,
   runtime?: { pollIntervalMs?: number; write?: (chunk: string) => void },
 ) {
+  if (await tryLaunchBoardTui(api, config, configPath, options, Boolean(runtime))) return;
   const writeOut = runtime?.write ?? ((chunk: string) => { process.stdout.write(chunk); });
   const abort = new AbortController();
   const tty = Boolean(process.stdout.isTTY && process.stdin.isTTY && !options["--json"]);

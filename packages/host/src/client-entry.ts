@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 import { handleClientCommand } from "./client.js";
+import { handleBareTtyEntry } from "./tui-bridge.js";
 
-if (!((process.argv[2] === "--laptop-service" || process.argv[2] === "--sync-service") && process.send) && !await handleClientCommand(process.argv.slice(2))) {
+const cliArgs = process.argv.slice(2);
+const isInternalService = (process.argv[2] === "--laptop-service" || process.argv[2] === "--sync-service") && Boolean(process.send);
+if (!isInternalService && !(await handleBareTtyEntry(cliArgs)) && !(await handleClientCommand(cliArgs))) {
   console.log(`Infinite — cloud sessions in your native terminal
 
 infinite pair https://HOST --token-file FILE
@@ -48,8 +51,11 @@ infinite permissions replay --set FILE [--json] [--request-id UUID]
 infinite start [--project ID] "task"
 infinite mission status ID [--json] | mission progress ID [--after CURSOR] [--json] | mission watch ID [--json]
 infinite mission answer ID DECISION_ID TEXT | steer ID TEXT | pause|resume|cancel ID
-infinite board [--project ID]
+infinite board [--project ID] [--no-mouse]
+infinite tui [--project ID] [--json] [--no-mouse]
+infinite decisions [--project ID] [--json] [--no-mouse]
 infinite swarm [TEAM_ID] [--json]
+infinite open [board|decisions|swarm|sessions|system | team ID | mission ID | session ID] [--project ID] [--no-mouse]
 infinite team start [OBJECTIVE] [--prd FILE] [--provider PROVIDER]
 infinite routine create --file FILE [--request-id UUID] [--json]
 infinite routine list [--json] | status ID [--json]

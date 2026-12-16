@@ -1,3 +1,4 @@
 export * from "./types.js";
 export * from "./model.js";
 export * from "./approval.js";
+export * from "./sprites.js";

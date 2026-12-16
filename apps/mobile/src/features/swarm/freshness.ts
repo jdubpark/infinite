@@ -8,7 +8,8 @@ export type Feed = { key: FeedKey; state: FeedState };
 export type FeedNotes = Partial<Record<FeedKey, string>>;
 export type Freshness = { status: "live" | "pending" | "partial" | "offline"; behind: Feed[] };
 export type SwarmView = "reading" | "missing" | "last-known" | "current";
-export type PayloadTrack = { mark: number; failed: boolean };
+export type PayloadTrack = { mark: number; failed: boolean; lifecycle: number };
+export type ReadStart = Pick<PayloadTrack, "mark" | "lifecycle">;
 
 export function feedState(read: FeedRead): FeedState {
   if (read.online) return "fresh";
@@ -40,14 +41,22 @@ export function swarmView(required: readonly FeedSource[]): SwarmView {
   return shown.some(source => feedState(source) === "stale") ? "last-known" : "current";
 }
 
-export const NEW_TRACK: PayloadTrack = { mark: 0, failed: false };
+export const NEW_TRACK: PayloadTrack = { mark: 0, failed: false, lifecycle: 0 };
 
-export function payloadRead(track: PayloadTrack): PayloadTrack {
-  return { mark: track.mark + 1, failed: false };
+export function nextLifecycle(track: PayloadTrack): PayloadTrack {
+  return { ...track, lifecycle: track.lifecycle + 1 };
 }
 
-export function readFailed(track: PayloadTrack, startedAt: number): PayloadTrack {
-  return track.mark === startedAt && !track.failed ? { ...track, failed: true } : track;
+export function payloadRead(track: PayloadTrack): PayloadTrack {
+  return { ...track, mark: track.mark + 1, failed: false };
+}
+
+export function readSucceeded(track: PayloadTrack, started: ReadStart): PayloadTrack {
+  return started.lifecycle === track.lifecycle ? payloadRead(track) : track;
+}
+
+export function readFailed(track: PayloadTrack, started: ReadStart): PayloadTrack {
+  return started.lifecycle === track.lifecycle && started.mark === track.mark && !track.failed ? { ...track, failed: true } : track;
 }
 
 export function liveRead(stream: Pick<FeedRead, "online" | "stale">, refetchFailed: boolean): Pick<FeedRead, "online" | "stale"> {

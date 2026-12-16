@@ -5,7 +5,7 @@ import { AGENT_STATES, MONKEY_COLORS, MONKEY_FURS, allAgents, buildSwarm, findUn
 import type { TeamEntryHead, TeamEntryPage } from "../apps/mobile/src/api/client.ts";
 import { boardMessage, boardPosts, boardTasks, emptyPosts, latestPosts, POSTS_PAGE, POSTS_SWEEP_MS, readPosts, rosterLine, taskProgress } from "../apps/mobile/src/features/swarm/board-model.ts";
 import {
-  NEW_TRACK, feedNotes, feedState, freshness, liveRead, missionInput, partialLabel, payloadRead, readFailed, sharedFeed, shownFeeds, swarmView,
+  NEW_TRACK, feedNotes, feedState, freshness, liveRead, missionInput, nextLifecycle, partialLabel, payloadRead, readFailed, readSucceeded, sharedFeed, shownFeeds, swarmView,
   type Feed, type FeedKey, type FeedRead, type FeedSource, type FeedState,
 } from "../apps/mobile/src/features/swarm/freshness.ts";
 import {
@@ -557,21 +557,37 @@ test("a refetch that fails while the stream stays connected marks the feed stale
   const header = () => freshness({ key: "agents", state: "fresh" }, shownFeeds([{ key: "teams", shown: true, ...liveRead(connected, track.failed), held: true }]));
   assert.deepEqual([state(), header().status], ["fresh", "live"]);
 
-  track = readFailed(track, track.mark);
+  track = readFailed(track, track);
   assert.deepEqual([track.failed, state(), state(false), header().status], [true, "stale", "failed", "partial"]);
   assert.deepEqual(feedNotes(header().behind), { teams: "Teams unavailable. Showing the last known teams." });
   assert.equal(swarmView([{ key: "agents", shown: true, ...liveRead(connected, true), held: true }]), "last-known");
-  assert.equal(readFailed(track, track.mark), track);
+  assert.equal(readFailed(track, track), track);
 
   track = payloadRead(track);
   assert.deepEqual([track.failed, state(), header().status], [false, "fresh", "live"]);
 
-  const startedAt = track.mark;
+  const started = track;
   track = payloadRead(track);
-  track = readFailed(track, startedAt);
+  track = readFailed(track, started);
   assert.deepEqual([track.failed, state()], [false, "fresh"]);
 
   assert.deepEqual(liveRead({ online: false, stale: false }, true), { online: false, stale: false });
   assert.deepEqual(liveRead({ online: false, stale: true }, true), { online: false, stale: true });
   assert.deepEqual(liveRead({ online: false, stale: true }, false), { online: false, stale: true });
+});
+
+test("a read from an earlier lifecycle neither marks nor clears a failed refetch", () => {
+  const connected = { online: true, stale: false };
+  const blurred = payloadRead(NEW_TRACK);
+  let track = nextLifecycle(blurred);
+  const state = () => feedState({ ...liveRead(connected, track.failed), held: true });
+  assert.equal(readFailed(track, blurred), track);
+  assert.deepEqual([track.failed, state()], [false, "fresh"]);
+
+  track = readFailed(track, track);
+  assert.equal(readSucceeded(track, blurred), track);
+  assert.deepEqual([track.failed, state()], [true, "stale"]);
+
+  track = readSucceeded(track, track);
+  assert.deepEqual([track.failed, track.mark, state()], [false, blurred.mark + 1, "fresh"]);
 });

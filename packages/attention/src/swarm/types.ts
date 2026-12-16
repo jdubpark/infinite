@@ -1,7 +1,5 @@
 import type { Attention } from "../types.js";
 
-// Inputs are the host's session, team and mission reads, narrowed to the fields this model uses.
-// Clients pass their own richer records; anything assignable to these shapes works.
 export type MissionStatus = "planning" | "working" | "needs-input" | "paused" | "blocked" | "ready-for-review" | "cancelled";
 export type SwarmUsage = { cost: number };
 export type SwarmModelProfile = { label: string; tier?: "light" | "strong"; provider?: string };

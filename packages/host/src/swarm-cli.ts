@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { buildSwarm, type ProviderCapabilities, type SwarmSession } from "@infinite/attention/swarm";
 import { answerPinnedMissionDecision, createBoardInputParser, type BoardInputToken } from "./board-cli.js";
-import type { ClientApi as Api } from "./client-api.js";
+import { HttpError, type ClientApi as Api } from "./client-api.js";
 import { openCliScreen, raiseSignal } from "./cli-screen.js";
 import { runMissionWatch } from "./mission-watch.js";
 import { recommendationLine } from "./question-recommendation.js";
@@ -67,7 +67,8 @@ export async function readSwarm(api: Api, who: Me | Promise<Me>, signal?: AbortS
     api.json<{ teams: SwarmTeamRecord[] }>("/teams?view=list", undefined, signal).then(value => value.teams),
     api.json<{ missions: SwarmMissionRecord[] }>("/missions", undefined, signal).then(value => value.missions),
     api.json<{ goals: SwarmGoalRecord[] }>("/goals", undefined, signal).then(value => value.goals),
-    api.json<{ routines: SwarmRoutineRecord[] }>("/routines", undefined, signal).then(value => value.routines),
+    api.json<{ routines: SwarmRoutineRecord[] }>("/routines", undefined, signal).then(value => value.routines,
+      error => (error instanceof HttpError && (error.status === 403 || error.status === 404) ? null : Promise.reject(error))),
     api.json<{ cpu?: { usagePercent: number | null } }>("/machine/resources", undefined, signal).then(value => value.cpu?.usagePercent ?? null, () => undefined),
   ]);
   const asked = decisions && (teams.some(team => team.decisions.some(item => item.revision === team.revision && !item.answer))

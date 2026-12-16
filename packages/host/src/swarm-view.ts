@@ -39,7 +39,7 @@ export type SwarmSnapshot = {
   teams: SwarmTeamRecord[];
   missions: SwarmMissionRecord[];
   goals: SwarmGoalRecord[];
-  routines: SwarmRoutineRecord[];
+  routines: SwarmRoutineRecord[] | null;
   cpuPercent?: number | null;
   answerable?: readonly SwarmAnswerable[];
 };
@@ -254,7 +254,7 @@ export function swarmHome(snapshot: SwarmSnapshot, now: number, role = "owner"):
       ],
       note: goal.status === "running" ? undefined : clean(goal.reason) || undefined,
     })),
-    ...snapshot.routines.filter(routine => ROUTINE_OPEN.has(routine.status)).map((routine): StandingRow => {
+    ...(snapshot.routines ?? []).filter(routine => ROUTINE_OPEN.has(routine.status)).map((routine): StandingRow => {
       const last = routine.occurrences.at(-1);
       const asleep = routine.status === "scheduled";
       return {
@@ -268,6 +268,7 @@ export function swarmHome(snapshot: SwarmSnapshot, now: number, role = "owner"):
         note: asleep || routine.status === "running" ? undefined : clean(routine.reason) || undefined,
       };
     }),
+    ...(snapshot.routines === null ? [{ glyph: "↻", title: "Routines", facts: ["not shared by this host over this connection"], hot: false }] : []),
   ];
   return { trees, standing, stops: [...trees.flatMap(treeStops), ...(standing.length ? [STANDING_STOP] : [])] };
 }

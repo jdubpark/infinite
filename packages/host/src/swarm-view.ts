@@ -89,6 +89,9 @@ export type SwarmBoard = {
   posts: BoardPost[];
 };
 
+export const boardMember = (board: SwarmBoard, member: string | undefined): Monkey | undefined =>
+  board.monkeys.find(monkey => monkey.key === member) ?? board.monkeys[0];
+
 const HOLD_WORDS: Record<Hold, string> = { input: "needs input", paused: "paused", blocked: "blocked" };
 const TERMINAL_WORDS: Record<Terminal, string> = {
   "review-ready": "review ready", "merge-reported": "merge reported (agent report)", "no-change": "no change", cancelled: "cancelled",

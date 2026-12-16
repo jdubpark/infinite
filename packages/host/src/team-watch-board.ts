@@ -1,5 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { ClientApi } from "./client-api.js";
+import { openCliScreen, raiseSignal } from "./cli-screen.js";
 import type { EntryPage } from "./evidence/blackboard.js";
 import type { EntryHead, EntryKind } from "./evidence/entry-types.js";
 import {
@@ -411,8 +412,8 @@ export async function askForBrief(api: WatchApi, team: any, rows: TeamBriefRow[]
 const BOARD_PAGE_LIMIT = 100;
 const MAX_SYNC_PAGES = 100;
 const MAX_RETAINED_BOARD_ENTRIES = 600;
-const BOARD_TAIL_REVALIDATE_ENTRIES = 100;
-const BOARD_REVALIDATE_EVERY_TICKS = 5;
+export const BOARD_TAIL_REVALIDATE_ENTRIES = 100;
+export const BOARD_REVALIDATE_EVERY_TICKS = 5;
 
 export type BoardEntryCache = {
   entries: EntryHead[];
@@ -470,7 +471,10 @@ export async function runTeamWatch({
 }: {
   subcommand: "status" | "watch";
   id: string | undefined;
-  options: { json: boolean; logs: boolean; board: boolean; memberId?: string; pollIntervalMs?: number; onOut?: (chunk: string) => void };
+  options: {
+    json: boolean; logs: boolean; board: boolean; memberId?: string; pollIntervalMs?: number; onOut?: (chunk: string) => void;
+    raise?: (signal: NodeJS.Signals) => void;
+  };
   api: WatchApi;
 }): Promise<boolean> {
   const writeOut = options.onOut ?? ((chunk: string) => { process.stdout.write(chunk); });
@@ -558,17 +562,14 @@ export async function runTeamWatch({
     pending = command;
     wake.abort();
   };
-  process.once("SIGINT", stop);
-  if (tty) {
-    writeOut("\x1b[?1049h\x1b[?25l");
-    process.stdout.on("resize", paint);
-  }
-  if (interactive) {
-    process.stdin.setRawMode(true);
-    process.stdin.setEncoding("utf8");
-    process.stdin.resume();
-    process.stdin.on("data", onData);
-  }
+  let ended = undefined as NodeJS.Signals | undefined;
+  let crashed = undefined as { error: unknown } | undefined;
+  const restore = openCliScreen({
+    write: writeOut, enter: tty ? "\x1b[?1049h\x1b[?25l" : undefined, leave: "\x1b[?25h\x1b[?1049l",
+    onData: interactive ? onData : undefined, onResize: tty ? paint : undefined,
+    onSignal: signal => { ended ??= signal; stop(); },
+    onError: error => { crashed ??= { error }; stop(); },
+  });
   try {
     do {
       try {
@@ -665,17 +666,8 @@ export async function runTeamWatch({
       }
     } while (!abort.signal.aborted);
   } catch (error) { if (!abort.signal.aborted) throw error; }
-  finally {
-    if (interactive) {
-      process.stdin.off("data", onData);
-      process.stdin.setRawMode(false);
-      process.stdin.pause();
-    }
-    if (tty) {
-      process.stdout.off("resize", paint);
-      writeOut("\x1b[?25h\x1b[?1049l");
-    }
-    process.off("SIGINT", stop);
-  }
+  finally { restore(); }
+  if (crashed) throw crashed.error;
+  if (ended && ended !== "SIGINT") (options.raise ?? raiseSignal)(ended);
   return true;
 }

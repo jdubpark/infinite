@@ -6,7 +6,7 @@ import {
   cells, clean, createCanvas, paint, printable, put, spanWidth, sprite, tail, wrap, write,
   type Canvas, type Cell, type ColorDepth, type Span, type Style,
 } from "./swarm-canvas.js";
-import { money, type Monkey, type StandingRow, type SwarmBoard, type SwarmBranch, type SwarmHome, type SwarmSnapshot, type SwarmStop, type SwarmTree } from "./swarm-view.js";
+import { boardMember, money, type Monkey, type StandingRow, type SwarmBoard, type SwarmBranch, type SwarmHome, type SwarmSnapshot, type SwarmStop, type SwarmTree } from "./swarm-view.js";
 
 export type SwarmAnswerPanel = {
   title: string; question: string; options: string[]; recommendation?: string; composer: string;
@@ -357,7 +357,7 @@ export function boardFrame(board: SwarmBoard, options: BoardFrameOptions): strin
   if (!board.tasks.length) { put(body, 2, y, "No tasks are planned yet.", { dim: true }); y += 1; }
 
   y = section(y, "Roster", board.roster);
-  const member = frame.interactive ? board.monkeys.find(monkey => monkey.key === options.member) ?? board.monkeys[0] : undefined;
+  const member = frame.interactive ? boardMember(board, options.member) : undefined;
   const drawn = roster(body, 2, y, board.monkeys, frame, member?.key);
   y = drawn.next;
   if (member) {

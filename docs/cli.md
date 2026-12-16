@@ -163,7 +163,8 @@ of its team. It reads sessions, teams, missions, goals, routines, and machine
 resources, builds the same swarm model as the web Swarm view, and refreshes
 every two seconds. A failed read keeps the last received swarm on screen with a
 notice. When a team or mission has an open decision, the terminal view also
-reads the host's decision queue.
+reads the host's decision queue. Each refresh reads your key's role again, so a
+key that loses its role stops seeing the answer key within one refresh.
 
 The home screen starts with the host totals: the agent count, the number of
 agents waiting on you, machine CPU, the cost of live work, and a count for each
@@ -192,9 +193,14 @@ objective and each task with its status and owner. Roster seats the members on
 branches and prints one detail line for the selected member. Posts lists the
 blackboard entries that `infinite team watch --board` reads. Message shows the
 selected post, and the latest post when none is selected. Use Up/Down to select
-a post and Left/Right to select a member. `l` opens the selected member's log
-in `infinite team watch`. When that view exits, the board returns with the same
-member selected. Esc returns to the home screen.
+a post and Left/Right to select a member. `l` opens the highlighted member's
+log in `infinite team watch`. When that view exits, the board returns with the
+same member selected. Esc returns to the home screen. A post takes its state
+from the host's record of that post, so a post withdrawn after it scrolled out
+of the newest 100 shows as withdrawn when you select it. When the host does
+not have the team, the board closes and the home screen says so. Any other
+failed board read leaves the board open, and the rest of the swarm keeps
+refreshing.
 
 `a` answers the open decision of the selected section or of the open team
 board. The `a answer` key and the `[a] answer` hint appear only when the host's
@@ -209,12 +215,22 @@ The answer goes to the endpoints `infinite board` uses, pinned to the decision
 and revision shown when answer mode starts. Enter checks that the decision is
 still open and then sends the answer. If a refresh shows that the decision was
 answered or changed elsewhere, the view keeps your draft on screen with a
-notice and accepts only Esc. If the host does not confirm a sent answer, the
+notice and accepts only Esc. The view closes the draft the same way when the
+host answers 401 or 403, when the team or mission is gone (404 or 410), and
+when your key's role changed. If the host does not confirm a sent answer, the
 draft locks. Enter then retries the same text with the same `requestId`, and
 Esc leaves the answer with a notice to check the decision. Navigation stays
 locked until the answer settles. Esc cancels a draft. `q` or Ctrl+C exits. An
-answer that is still being checked at exit is not sent, and `swarm` prints a
-notice when a sent answer was not confirmed.
+answer that is still being checked at exit is not sent.
+
+`swarm` keeps a record of each answer it sent that the host neither confirmed
+nor refused. The record stays when a later retry is refused, because that
+refusal does not say whether the first attempt arrived. Only a confirmed answer
+to the same decision clears it. After `swarm` restores the terminal, it prints
+one line on the normal screen for each such answer, naming the team or mission,
+so the warning survives the exit. `swarm` and the member log it opens restore
+the terminal on SIGINT, SIGTERM, and SIGHUP. After SIGTERM or SIGHUP the
+process then ends with that signal.
 
 The view uses 24-bit color when `COLORTERM` is `truecolor` or `24bit` and the
 nearest of 256 colors otherwise. `NO_COLOR` removes every color and style code

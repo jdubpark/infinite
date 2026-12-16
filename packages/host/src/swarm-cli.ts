@@ -3,16 +3,20 @@ import { setTimeout as delay } from "node:timers/promises";
 import { buildSwarm, type ProviderCapabilities, type SwarmSession } from "@infinite/attention/swarm";
 import { answerPinnedMissionDecision, createBoardInputParser, type BoardInputToken } from "./board-cli.js";
 import type { ClientApi as Api } from "./client-api.js";
+import { openCliScreen, raiseSignal } from "./cli-screen.js";
 import { runMissionWatch } from "./mission-watch.js";
 import { recommendationLine } from "./question-recommendation.js";
 import { clean, colorDepth } from "./swarm-canvas.js";
 import { boardFrame, homeFrame, noticeFrame, type SwarmAnswerPanel } from "./swarm-render.js";
 import {
-  swarmBoard, swarmHome,
+  boardMember, swarmBoard, swarmHome,
   type SwarmAnswerable, type SwarmBoard, type SwarmDecision, type SwarmGoalRecord, type SwarmHome, type SwarmMissionRecord, type SwarmRoutineRecord,
   type SwarmSnapshot, type SwarmStop, type SwarmTeamRecord,
 } from "./swarm-view.js";
-import { runTeamWatch, syncBoardEntryCache, teamBoardText, type BoardEntryCache, type TeamBoardDetail } from "./team-watch-board.js";
+import {
+  BOARD_REVALIDATE_EVERY_TICKS, BOARD_TAIL_REVALIDATE_ENTRIES, runTeamWatch, syncBoardEntryCache, teamBoardText,
+  type BoardEntryCache, type TeamBoardDetail,
+} from "./team-watch-board.js";
 
 type Options = Record<string, string | boolean>;
 type Me = { role: string; providerCapabilities?: Record<string, ProviderCapabilities> };
@@ -20,9 +24,10 @@ type Key = BoardInputToken | { type: "key"; key: "left" | "right" };
 type EntryHead = BoardEntryCache["entries"][number];
 type AnswerRequest = { text: string; requestId: string };
 type Answer = {
-  stopKey: string; title: string; decision: SwarmDecision; phase: SwarmAnswerPanel["phase"]; draft: string;
+  stopKey: string; title: string; decision: SwarmDecision; role: string; phase: SwarmAnswerPanel["phase"]; draft: string;
   request?: AnswerRequest; sent: boolean; message?: string;
 };
+type Unconfirmed = { title: string; unsure: boolean };
 type BoardView = {
   teamId: string;
   team?: SwarmTeamRecord;
@@ -33,21 +38,31 @@ type BoardView = {
   focus: "post" | "member";
 };
 export type SwarmHandoff = { kind: "mission"; id: string; selected: string } | { kind: "log"; teamId: string; member?: string };
-export type SwarmRuntime = { pollIntervalMs?: number; write?: (chunk: string) => void; selected?: string; teamId?: string; member?: string };
+export type SwarmRuntime = {
+  pollIntervalMs?: number; write?: (chunk: string) => void; raise?: (signal: NodeJS.Signals) => void;
+  selected?: string; teamId?: string; member?: string;
+};
 
 const STALE_NOTICE = "This decision was answered or changed elsewhere.";
+const ROLE_NOTICE = "This key can no longer answer the decision.";
+const UNSURE_NOTE = "The answer sent earlier was not confirmed. Check the decision before answering again.";
+const GONE_NOTICE = "This team is not on the host.";
 const ENTER_SCREEN = "\x1b[?2004h\x1b[?1049h\x1b[?25l";
 const LEAVE_SCREEN = "\x1b[?25h\x1b[?1049l\x1b[?2004l";
 const FRAME_MS = 400;
 const BODY_LIMIT = 100;
 const SIDE_ARROWS = /\x1b[[O]([CD])/g;
 const teamPath = (teamId: string) => `/teams/${encodeURIComponent(teamId)}`;
+const statusOf = (error: unknown) => (error as { status?: unknown } | undefined)?.status;
+const failureOf = (error: unknown) => clean((error as Error | undefined)?.message).replace(/\.$/, "");
+const decisionKey = ({ owner, ownerId, decisionId }: SwarmDecision) => `${owner}/${ownerId}/${decisionId}`;
 const boardView = (teamId: string, member?: string): BoardView => ({
   teamId, cache: { entries: [], cursor: 0, ticks: 0 }, bodies: new Map(), member, focus: member ? "member" : "post",
 });
 
-export async function readSwarm(api: Api, me: Me, signal?: AbortSignal, now = Date.now(), decisions = false): Promise<SwarmSnapshot> {
-  const [sessions, teams, missions, goals, routines, cpuPercent] = await Promise.all([
+export async function readSwarm(api: Api, who: Me | Promise<Me>, signal?: AbortSignal, now = Date.now(), decisions = false): Promise<SwarmSnapshot> {
+  const [me, sessions, teams, missions, goals, routines, cpuPercent] = await Promise.all([
+    who,
     api.json<{ sessions: SwarmSession[] }>("/sessions", undefined, signal).then(value => value.sessions),
     api.json<{ teams: SwarmTeamRecord[] }>("/teams?view=list", undefined, signal).then(value => value.teams),
     api.json<{ missions: SwarmMissionRecord[] }>("/missions", undefined, signal).then(value => value.missions),
@@ -84,13 +99,17 @@ async function readBoard(api: Api, view: BoardView, signal: AbortSignal): Promis
   view.cache = cache;
   const head = shownEntry(view);
   if (!head) return;
+  const known = view.bodies.has(head.entryId);
+  const old = cache.entries.indexOf(head) < cache.entries.length - BOARD_TAIL_REVALIDATE_ENTRIES;
   let body = view.bodies.get(head.entryId);
-  if (!view.bodies.has(head.entryId)) {
+  if (!known || (old && cache.ticks % BOARD_REVALIDATE_EVERY_TICKS === 0)) {
     try {
-      body = (await api.json<TeamBoardDetail>(`${teamPath(view.teamId)}/entries/${encodeURIComponent(head.entryId)}`, undefined, signal)).body;
+      const detail = await api.json<TeamBoardDetail>(`${teamPath(view.teamId)}/entries/${encodeURIComponent(head.entryId)}`, undefined, signal);
+      body = detail.body;
+      if (detail.head?.entryId === head.entryId) view.cache = { ...cache, entries: cache.entries.map(entry => (entry === head ? detail.head : entry)) };
     } catch (error) {
       if (signal.aborted) throw error;
-      return;
+      if (!known) return;
     }
   }
   view.bodies.delete(head.entryId);
@@ -120,7 +139,7 @@ export async function swarmScreen(api: Api, options: Options, runtime: SwarmRunt
   const writeOut = runtime.write ?? ((chunk: string) => { process.stdout.write(chunk); });
   const abort = new AbortController();
   const tty = Boolean(process.stdout.isTTY && process.stdin.isTTY && !options["--json"]);
-  const me = await api.json<Me>("/me", undefined, abort.signal);
+  let me = await api.json<Me>("/me", undefined, abort.signal);
   let view = runtime.teamId ? boardView(runtime.teamId, runtime.member) : undefined;
   if (!tty) {
     const now = Date.now();
@@ -149,13 +168,17 @@ export async function swarmScreen(api: Api, options: Options, runtime: SwarmRunt
   let handoff: SwarmHandoff | undefined;
   let answer = undefined as Answer | undefined;
   let failure = undefined as { error: unknown } | undefined;
+  let ended = undefined as NodeJS.Signals | undefined;
+  const unconfirmed = new Map<string, Unconfirmed>();
 
   const quit = () => { active = false; abort.abort(); };
   const fail = (error: unknown) => { failure ??= { error }; quit(); };
-  const guard = <Args extends unknown[]>(run: (...args: Args) => void) => (...args: Args) => { try { run(...args); } catch (error) { fail(error); } };
   const refreshSoon = () => { stale = true; wake.abort(); };
   const focusStop = (): SwarmStop | undefined => (view ? board?.stop : home.stops[index]);
-  const close = (current: Answer, message: string) => { current.phase = "closed"; current.message = message; current.request = undefined; };
+  const close = (current: Answer, message: string) => {
+    const unsure = unconfirmed.get(decisionKey(current.decision))?.unsure;
+    Object.assign(current, { phase: "closed", message: unsure ? `${message} ${UNSURE_NOTE}` : message, request: undefined });
+  };
   const rebuild = () => {
     if (!snapshot) return;
     const now = Date.now();
@@ -168,7 +191,8 @@ export async function swarmScreen(api: Api, options: Options, runtime: SwarmRunt
     board = current && team ? swarmBoard(snapshot, home, team, current.cache.entries, now, me.role) : undefined;
     if (answer?.phase !== "editing") return;
     const stop = focusStop(), pinned = answer.decision;
-    if (stop?.key !== answer.stopKey || stop.decision?.decisionId !== pinned.decisionId || stop.decision.revision !== pinned.revision) close(answer, STALE_NOTICE);
+    if (stop?.key === answer.stopKey && stop.decision?.decisionId === pinned.decisionId && stop.decision.revision === pinned.revision) return;
+    close(answer, me.role === answer.role ? STALE_NOTICE : ROLE_NOTICE);
   };
   const paint = () => {
     if (!active) return;
@@ -231,7 +255,7 @@ export async function swarmScreen(api: Api, options: Options, runtime: SwarmRunt
   const beginAnswer = (draft: string) => {
     const stop = focusStop();
     if (!stop?.decision) { notice = view ? "This team has no decision you can answer here." : "The selected row has no decision you can answer here."; return; }
-    answer = { stopKey: stop.key, title: stop.title, decision: stop.decision, phase: "editing", draft, sent: false };
+    answer = { stopKey: stop.key, title: stop.title, decision: stop.decision, role: me.role, phase: "editing", draft, sent: false };
     notice = "";
   };
   const guarded = (current: Answer): Api => ({
@@ -239,7 +263,9 @@ export async function swarmScreen(api: Api, options: Options, runtime: SwarmRunt
     json: <T>(path: string, body?: unknown, signal?: AbortSignal) => {
       if (body === undefined) return api.json<T>(path, undefined, signal ?? abort.signal);
       if (!active) return Promise.reject<T>(new Error("The swarm view closed before the answer was sent."));
+      const key = decisionKey(current.decision);
       current.sent = true;
+      unconfirmed.set(key, unconfirmed.get(key) ?? { title: current.title, unsure: false });
       return api.json<T>(path, body);
     },
   });
@@ -251,23 +277,30 @@ export async function swarmScreen(api: Api, options: Options, runtime: SwarmRunt
       current.request = { text, requestId: randomUUID() };
     }
     const request = current.request!;
+    const key = decisionKey(current.decision);
     Object.assign(current, { phase: "sending", sent: false, message: undefined });
     notice = "";
     paint();
     try {
       const result = await sendAnswer(guarded(current), current.decision, request, !retry, () => active && answer === current && focusStop()?.key === current.stopKey);
+      if (result === "answered") unconfirmed.delete(key);
       if (!active || answer !== current) return;
       if (result === "stale") close(current, STALE_NOTICE);
       else { answer = undefined; notice = "Answer submitted."; refreshSoon(); }
     } catch (error) {
+      const status = statusOf(error);
+      const refused = typeof status === "number" && status >= 400 && status < 500 && status !== 408;
+      const pending = current.sent ? unconfirmed.get(key) : undefined;
+      if (pending && refused && !pending.unsure) unconfirmed.delete(key);
+      else if (pending && !refused) pending.unsure = true;
       if (!active || answer !== current) return;
-      const status = (error as { status?: unknown })?.status;
-      const message = clean((error as Error).message).replace(/\.$/, "");
-      if (!current.sent) {
+      const message = failureOf(error);
+      if (status === 401 || status === 403) close(current, `${message}.`);
+      else if (status === 404 || status === 410 || (current.sent && refused)) close(current, STALE_NOTICE);
+      else if (!current.sent) {
         Object.assign(current, { phase: "editing", request: undefined });
         notice = `The decision could not be checked: ${message}. Nothing was sent. Press Enter to try again.`;
-      } else if (typeof status === "number" && status >= 400 && status < 500) close(current, status === 401 || status === 403 ? `${message}.` : STALE_NOTICE);
-      else Object.assign(current, { phase: "uncertain", message: `Answer not confirmed: ${message}. Press Enter to retry the same answer, or Esc to stop.` });
+      } else Object.assign(current, { phase: "uncertain", message: `Answer not confirmed: ${message}. Press Enter to retry the same answer, or Esc to stop.` });
     }
     paint();
   };
@@ -284,9 +317,10 @@ export async function swarmScreen(api: Api, options: Options, runtime: SwarmRunt
     const current = answer;
     if (current?.phase === "sending") { notice = "Answer submission is in progress."; return; }
     if (current) {
+      const unsure = unconfirmed.get(decisionKey(current.decision))?.unsure;
       answer = undefined;
       notice = current.phase === "editing" ? "Answer cancelled."
-        : current.phase === "uncertain" ? `The answer for ${clean(current.title)} was not confirmed. Check the decision before answering again.` : "";
+        : unsure ? `The answer for ${clean(current.title)} was not confirmed. Check the decision before answering again.` : "";
       if (current.phase !== "editing") refreshSoon();
     } else if (view) {
       selected = `team:${view.teamId}`;
@@ -307,7 +341,7 @@ export async function swarmScreen(api: Api, options: Options, runtime: SwarmRunt
     }
     return from < text.length ? [...keys, ...parse(text.slice(from))] : keys;
   };
-  const onData = guard((data: string | Buffer) => {
+  const onData = (data: string | Buffer) => {
     if (String(data) === "\x1b") { escape(); paint(); return; }
     for (const token of keysOf(String(data))) {
       if (token.type === "key" && token.key === "interrupt") { quit(); return; }
@@ -315,41 +349,46 @@ export async function swarmScreen(api: Api, options: Options, runtime: SwarmRunt
       else if (token.type === "text") {
         const [first, ...rest] = token.pasted ? [] : Array.from(token.text);
         if (first === "q") { quit(); return; }
-        if (first === "l" && view) { handoff = { kind: "log", teamId: view.teamId, member: view.member }; quit(); return; }
+        if (first === "l" && view) { handoff = { kind: "log", teamId: view.teamId, member: (board && boardMember(board, view.member))?.key }; quit(); return; }
         if (first === "a") beginAnswer(rest.join(""));
       } else if (token.key === "enter") open();
       else if (token.key === "up" || token.key === "down" || token.key === "left" || token.key === "right") move(token.key);
       paint();
     }
-  });
-  const onResize = guard(() => { painted = ""; paint(); });
-  const onTick = guard(() => { tick += 1; paint(); });
+  };
+  const onResize = () => { painted = ""; paint(); };
+  const onTick = () => {
+    try { tick += 1; paint(); } catch (error) { fail(error); }
+  };
 
   let animation: ReturnType<typeof setInterval> | undefined;
-  let screenOn = false, rawOn = false;
+  let restore = () => {};
   try {
-    screenOn = true;
-    writeOut(ENTER_SCREEN);
-    process.stdin.setRawMode(true);
-    rawOn = true;
-    process.stdin.setEncoding("utf8");
-    process.stdin.resume();
-    process.stdin.on("data", onData);
-    process.stdout.on("resize", onResize);
-    process.once("SIGINT", quit);
+    restore = openCliScreen({
+      write: writeOut, enter: ENTER_SCREEN, leave: LEAVE_SCREEN, onData, onResize, onError: fail,
+      onSignal: signal => { ended ??= signal; quit(); },
+    });
     animation = setInterval(onTick, FRAME_MS);
     while (active) {
       stale = false;
-      try {
-        const current = view;
-        const [next] = await Promise.all([readSwarm(api, me, abort.signal, Date.now(), true), current ? readBoard(api, current, abort.signal) : undefined]);
-        snapshot = next;
-        rebuild();
-        if (notice.startsWith("Update failed: ")) notice = "";
-      } catch (error) {
-        if (abort.signal.aborted) break;
-        notice = `Update failed: ${clean((error as Error).message).replace(/\.$/, "")}. Showing the last received swarm.`;
+      const current = view;
+      const who = api.json<Me>("/me", undefined, abort.signal);
+      const [seen, shown] = await Promise.allSettled([
+        Promise.all([who, readSwarm(api, who, abort.signal, Date.now(), true)]),
+        current ? readBoard(api, current, abort.signal) : undefined,
+      ]);
+      if (abort.signal.aborted) break;
+      if (seen.status === "fulfilled") [me, snapshot] = seen.value;
+      const lost = current !== undefined && current === view && shown.status === "rejected" && [404, 410].includes(statusOf(shown.reason) as number);
+      if (lost) {
+        selected = `team:${current.teamId}`;
+        view = undefined;
       }
+      rebuild();
+      const failed = seen.status === "rejected" ? seen : shown.status === "rejected" && !lost ? shown : undefined;
+      if (lost) notice = GONE_NOTICE;
+      else if (failed) notice = `Update failed: ${failureOf(failed.reason)}. Showing the last received swarm.`;
+      else if (notice.startsWith("Update failed: ")) notice = "";
       paint();
       if (stale) continue;
       wake = new AbortController();
@@ -360,41 +399,40 @@ export async function swarmScreen(api: Api, options: Options, runtime: SwarmRunt
   } finally {
     active = false;
     clearInterval(animation);
-    process.off("SIGINT", quit);
-    process.stdin.off("data", onData);
-    process.stdout.off("resize", onResize);
-    for (const restore of [() => { if (rawOn) process.stdin.setRawMode(false); }, () => { process.stdin.pause(); }, () => { if (screenOn) writeOut(LEAVE_SCREEN); }]) {
-      try { restore(); } catch (error) { failure ??= { error }; }
-    }
+    try { restore(); } catch (error) { failure ??= { error }; }
   }
-  if (answer && (answer.phase === "uncertain" || (answer.phase === "sending" && answer.sent))) {
+  for (const { title } of unconfirmed.values()) {
     try {
-      writeOut(`The answer for ${clean(answer.title)} was sent but not confirmed. Check the decision before answering again.\n`);
+      writeOut(`The answer for ${clean(title)} was sent but not confirmed. Check the decision before answering again.\n`);
     } catch (error) {
       failure ??= { error };
     }
   }
+  if (ended && ended !== "SIGINT") (runtime.raise ?? raiseSignal)(ended);
   if (failure) throw failure.error;
   return handoff;
 }
 
 export async function handleSwarmClientCommand(
-  positional: string[], options: Options, api: Api, runtime: Pick<SwarmRuntime, "pollIntervalMs" | "write"> = {},
+  positional: string[], options: Options, api: Api, runtime: Pick<SwarmRuntime, "pollIntervalMs" | "write" | "raise"> = {},
 ): Promise<boolean> {
   if (positional.length > 1) throw new Error("Usage: infinite swarm [TEAM_ID] [--json]");
-  let next: SwarmRuntime = { ...runtime, teamId: positional[0] };
+  let ended = false;
+  const raise = (signal: NodeJS.Signals) => { ended = true; (runtime.raise ?? raiseSignal)(signal); };
+  let next: SwarmRuntime = { ...runtime, raise, teamId: positional[0] };
   for (;;) {
     const handoff = await swarmScreen(api, options, next);
-    if (!handoff) return true;
+    if (!handoff || ended) return true;
     if (handoff.kind === "mission") {
       await runMissionWatch(api, handoff.id);
-      next = { ...runtime, selected: handoff.selected };
+      next = { ...runtime, raise, selected: handoff.selected };
     } else {
       await runTeamWatch({
         subcommand: "watch", id: handoff.teamId, api,
-        options: { json: false, logs: true, board: false, memberId: handoff.member, pollIntervalMs: runtime.pollIntervalMs, onOut: runtime.write },
+        options: { json: false, logs: true, board: false, memberId: handoff.member, pollIntervalMs: runtime.pollIntervalMs, onOut: runtime.write, raise },
       });
-      next = { ...runtime, teamId: handoff.teamId, member: handoff.member };
+      if (ended) return true;
+      next = { ...runtime, raise, teamId: handoff.teamId, member: handoff.member };
     }
   }
 }

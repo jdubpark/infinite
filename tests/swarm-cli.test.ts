@@ -13,7 +13,9 @@ const HOME_ANSWER_KEYS = "↑↓ select · enter open · a answer · q quit";
 const BOARD_KEYS = "↑↓ post · ←→ member · l member log · esc back · q quit";
 const BOARD_ANSWER_KEYS = "↑↓ post · ←→ member · a answer · l member log · esc back · q quit";
 const LEAVE_SCREEN = "\x1b[?25h\x1b[?1049l\x1b[?2004l";
+const WATCH_LEAVE = "\x1b[?25h\x1b[?1049l";
 const STALE = "This decision was answered or changed elsewhere.";
+const SENT_WARNING = "The answer for fix-login was sent but not confirmed. Check the decision before answering again.\n";
 const QUESTION = "Ship the cookie fix?";
 const RLO = String.fromCodePoint(0x202e), ZWSP = String.fromCodePoint(0x200b), ACUTE = String.fromCodePoint(0x301);
 const WIDE_GLYPH = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Emoji_Presentation}]$/u;
@@ -24,6 +26,8 @@ const chips = (text: string) => Array.from(text.matchAll(/\[[A-Z]{2} /g)).length
 const teamOf = (fixture: SwarmFixture, title: string) => fixture.teams.find(team => team.title === title) as SwarmTeamRecord;
 const at = (hours: number) => new Date(NOW + hours * 3_600_000).toISOString();
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+const terminalListeners = () => [process.stdin.listenerCount("data"), process.stdout.listenerCount("resize"), ...["SIGINT", "SIGTERM", "SIGHUP"].map(signal => process.listenerCount(signal))];
+const signalTo = (signal: NodeJS.Signals) => { (process.listeners(signal).at(-1) as (name: string) => void)(signal); };
 
 function cellsOf(line: string): number {
   let width = 0;
@@ -320,6 +324,10 @@ test("a narrow or short terminal wraps the roster, clips text and scrolls instea
 
 test("wide characters count as two cells, and no terminal size makes a frame overflow or throw", () => {
   assert.deepEqual(["abc", "✅", "検索", "한글", "ｆｕｌｌ", `e${ACUTE}`, "✅ 検索"].map(cells), [3, 2, 4, 4, 8, 1, 7]);
+  const widths = (codes: number[]) => codes.map(code => cells(String.fromCodePoint(code)));
+  assert.deepEqual(widths([0x1f7f0, 0x1f6dd, 0x1fae0, 0x1f9ff, 0x1f004, 0x231a, 0x2705, 0x3042, 0xff21]), [2, 2, 2, 2, 2, 2, 2, 2, 2]);
+  assert.deepEqual(widths([0x1f321, 0x2764, 0xa9, 0x25cf, 0x265b, 0x2026]), [1, 1, 1, 1, 1, 1]);
+  assert.equal(cells(String.fromCodePoint(0x2764, 0xfe0f)), 2);
   const fixture = swarmFixture(NOW);
   const team = teamOf(fixture, "fix-login");
   team.title = "検索インデックス ✅ 로그인";
@@ -575,6 +583,11 @@ test("the terminal view keeps the last swarm through a failed read, opens a team
     press("l");
     assert.deepEqual(await screen, { kind: "log", teamId: team.id, member: team.members[1]!.memberId });
   });
+  await withScreen(api, { teamId: team.id }, async ({ latest, press, screen }) => {
+    await waitUntil(() => latest().includes("▸ Project manager · project-manager 1 · waiting"), "the first member is highlighted before any selection");
+    press("l");
+    assert.deepEqual(await screen, { kind: "log", teamId: team.id, member: team.members[0]!.memberId });
+  });
 });
 
 test("an unconfirmed answer locks the draft, retries with one request ID, and holds navigation in flight", async () => {
@@ -593,7 +606,7 @@ test("an unconfirmed answer locks the draft, retries with one request ID, and ho
     return {};
   });
   const unconfirmed = "Answer not confirmed: Temporary outage. Press Enter to retry the same answer, or Esc to stop.";
-  await withScreen(api, { pollIntervalMs: 50 }, async ({ latest, press, screen }) => {
+  await withScreen(api, { pollIntervalMs: 50 }, async ({ raw, latest, press, screen }) => {
     await waitUntil(() => latest().includes("▌ fix-login"), "home with the decision team selected");
     press("\r");
     await waitUntil(() => latest().includes('Swarm "fix-login"') && latest().includes("[a] answer"), "team board with an open decision");
@@ -632,6 +645,122 @@ test("an unconfirmed answer locks the draft, retries with one request ID, and ho
     press("\x1b");
     await waitUntil(() => latest().includes("The answer for fix-login was not confirmed. Check the decision before answering again.") && !latest().includes("Answer for fix-login"), "Esc abandons the unconfirmed answer");
     assert.equal(posts.length, 3);
+    press("q");
+    assert.equal(await screen, undefined);
+    assert.deepEqual(raw.slice(raw.lastIndexOf(LEAVE_SCREEN)), [LEAVE_SCREEN, SENT_WARNING]);
+  });
+});
+
+test("an answer that was sent and never confirmed is reported on the normal screen after the terminal is restored", async () => {
+  for (const [replies, warned] of [[[503, 403], 1], [[503, 409], 1], [[503], 1], [[408], 1], [[403], 0], [[503, 200], 0], [[503, "again", 200], 0]] as const) {
+    const statuses = replies.filter(reply => reply !== "again");
+    let posts = 0;
+    const { api } = hostApi(withoutPrompt(swarmFixture(Date.now())), (_path, body) => {
+      if (body === undefined) return undefined;
+      const status = statuses[posts++];
+      if (status === 200) return {};
+      throw Object.assign(new Error(status === 403 ? "Forbidden" : "Refused"), { status });
+    });
+    await withScreen(api, {}, async ({ raw, latest, press, screen }) => {
+      await waitUntil(() => latest().includes(HOME_ANSWER_KEYS), "the selected row offers an answer");
+      press("aShip");
+      let sent = 0;
+      for (const reply of replies) {
+        if (reply === "again") { press("\x1b"); press("aHold"); continue; }
+        press("\r");
+        sent += 1;
+        const shown = reply === 200 ? "Answer submitted." : reply === 503 || reply === 408 ? "enter retry the same answer · esc stop" : "esc close";
+        await waitUntil(() => posts === sent && latest().includes(shown), `reply ${reply} of ${replies.join(", ")}`);
+      }
+      if (replies.join() === "503,403") assert.ok(latest().includes("Forbidden. The answer sent earlier was not confirmed. Check the decision before answering again."));
+      press("\x1b");
+      press("q");
+      assert.equal(await screen, undefined);
+      const after = raw.slice(raw.lastIndexOf(LEAVE_SCREEN) + 1);
+      assert.deepEqual([after, raw.filter(chunk => chunk === SENT_WARNING).length], [Array.from({ length: warned }, () => SENT_WARNING), warned], `replies ${replies.join(", ")}`);
+    });
+  }
+});
+
+test("a failed board read, a removed team and a downgraded key each change what the view offers", async () => {
+  const fixture = withoutPrompt(swarmFixture(Date.now()));
+  const team = teamOf(fixture, "fix-login");
+  let role = "owner", boardStatus = 0;
+  const posts: string[] = [];
+  const { api } = hostApi(fixture, (path, body) => {
+    if (body !== undefined) { posts.push(path); return {}; }
+    if (path === "/me") return { role };
+    if (path === `/teams/${team.id}` && boardStatus) throw Object.assign(new Error({ 403: "Forbidden", 404: "Team not found" }[boardStatus] ?? "Service Unavailable"), { status: boardStatus });
+    return undefined;
+  });
+  await withScreen(api, {}, async ({ latest, press, screen }) => {
+    await waitUntil(() => latest().includes(HOME_ANSWER_KEYS), "home offers the answer");
+    press("\r");
+    await waitUntil(() => latest().includes(BOARD_ANSWER_KEYS), "the board offers the answer");
+    boardStatus = 503;
+    team.decisions[0]!.answer = "Ship";
+    await waitUntil(() => latest().includes("Update failed: Service Unavailable. Showing the last received swarm.") && latest().includes(BOARD_KEYS), "the swarm refreshes while the board read fails");
+    delete team.decisions[0]!.answer;
+    boardStatus = 404;
+    await waitUntil(() => latest().includes("This team is not on the host.") && latest().includes(HOME_ANSWER_KEYS), "a removed team closes its board");
+    press("aHold");
+    press("\r");
+    await waitUntil(() => latest().includes(STALE) && latest().includes("❯ Hold\n") && latest().includes("esc close"), "a 404 on the check closes the draft");
+    press("\r");
+    press("\x1b");
+    boardStatus = 503;
+    press("aHold");
+    press("\r");
+    await waitUntil(() => latest().includes("The decision could not be checked: Service Unavailable. Nothing was sent. Press Enter to try again.") && latest().includes("❯ Hold▏"), "a failed check keeps the draft open");
+    boardStatus = 403;
+    press("\r");
+    await waitUntil(() => latest().includes("Forbidden.") && latest().includes("❯ Hold\n") && latest().includes("esc close"), "a 403 on the check closes the draft");
+    press("\x1b");
+    press("aHold");
+    await waitUntil(() => latest().includes("❯ Hold▏"), "a new draft");
+    role = "viewer";
+    await waitUntil(() => latest().includes("This key can no longer answer the decision.") && latest().includes("esc close"), "a downgraded key closes the draft");
+    press("\x1b");
+    await waitUntil(() => latest().includes(HOME_KEYS) && !latest().includes("[a] answer"), "a viewer is offered no answer");
+    press("a");
+    await waitUntil(() => latest().includes("The selected row has no decision you can answer here."), "a viewer cannot start an answer");
+    assert.deepEqual(posts, []);
+    press("q");
+    assert.equal(await screen, undefined);
+  });
+});
+
+test("a post older than the revalidated tail takes its state from the detail read", async () => {
+  const fixture = withoutPrompt(swarmFixture(Date.now()));
+  const team = teamOf(fixture, "fix-login");
+  const heads = Array.from({ length: 130 }, (_, index) => ({ ...entriesOf(team)[1]!, entryId: `entry-${index + 1}`, seq: index + 1, summary: `Finding ${index + 1}.` }));
+  const withdrawn = new Set<string>();
+  const current = (head: (typeof heads)[number]) => (withdrawn.has(head.entryId) ? { ...head, state: "withdrawn" as const } : head);
+  const { api, paths } = hostApi(fixture, path => {
+    const base = `/teams/${team.id}/entries`;
+    if (!path.startsWith(base)) return undefined;
+    const rest = path.slice(base.length);
+    if (!rest.startsWith("?")) {
+      const head = heads.find(item => rest === `/${item.entryId}`);
+      return head && { head: current(head), body: { summary: `Body of ${head.entryId}.` } };
+    }
+    const since = Number(new URLSearchParams(rest.slice(1)).get("since") ?? 0);
+    const page = heads.filter(head => head.seq > since).slice(0, 100).map(current);
+    const cursor = page.at(-1)?.seq ?? since;
+    return { entries: page, cursor, more: cursor < heads.length };
+  });
+  await withScreen(api, { teamId: team.id }, async ({ latest, press, screen }) => {
+    await waitUntil(() => latest().includes("> #130 ") && latest().includes("Body of entry-130."), "a board with 130 posts");
+    press("\x1b[A".repeat(125));
+    await waitUntil(() => latest().includes("> #5 ") && latest().includes("Body of entry-5.") && latest().includes("state: active"), "an old post");
+    withdrawn.add("entry-5");
+    await waitUntil(() => latest().includes("state: withdrawn") && /Message · #5 scout 2 · \d\d:\d\d · withdrawn/.test(latest()), "a later withdrawal of the shown old post");
+    withdrawn.add("entry-9");
+    press("\x1b[B".repeat(4));
+    await waitUntil(() => latest().includes("> #9 ") && /Message · #9 scout 2 · \d\d:\d\d · withdrawn/.test(latest()), "a withdrawn old post on its first read");
+    press("\x1b[A".repeat(4));
+    await waitUntil(() => latest().includes("> #5 ") && /#5 +\d\d:\d\d scout 2 finding \(withdrawn\)/.test(latest()), "the merged state stays in the post list");
+    assert.equal(paths.filter(path => path.endsWith("/entries/entry-130")).length, 1);
     press("q");
     assert.equal(await screen, undefined);
   });
@@ -713,7 +842,7 @@ test("keys typed with `a` reach the draft, and Ctrl+C before the answer is poste
 test("the terminal is restored when setup or a repaint fails, and a tiny terminal does not fail", async () => {
   const fixture = withoutPrompt(swarmFixture(Date.now()));
   const { api } = hostApi(fixture);
-  const listeners = () => [process.stdin.listenerCount("data"), process.stdout.listenerCount("resize"), process.listenerCount("SIGINT")];
+  const listeners = terminalListeners;
   const before = listeners();
 
   const restore = withTerminal(true);
@@ -793,5 +922,54 @@ test("`l` opens the selected member's log in team watch and returns to the board
     press("\x03");
     await done.catch(() => {});
     restore();
+  }
+});
+
+test("both views restore the terminal on SIGTERM, SIGHUP and a failed setup", async () => {
+  const fixture = withoutPrompt(swarmFixture(Date.now()));
+  const team = teamOf(fixture, "fix-login"), lead = team.members[0]!;
+  const { api } = hostApi(fixture, (path, body) => {
+    if (body !== undefined) throw Object.assign(new Error("Service Unavailable"), { status: 503 });
+    if (path === `/sessions/${lead.sessionId}`) return { screen: "lead terminal screen", seq: 3 };
+    return path.startsWith(`/sessions/${lead.sessionId}/events?`) ? { events: [] } : undefined;
+  });
+  const before = terminalListeners();
+  for (const signal of ["SIGTERM", "SIGHUP"] as const) {
+    const raised: string[] = [];
+    let out: string[] = [];
+    await withScreen(api, { raise: name => { raised.push(`${name} after ${JSON.stringify(out.at(-1))}`); } }, async ({ raw, latest, press, screen }) => {
+      out = raw;
+      await waitUntil(() => latest().includes(HOME_ANSWER_KEYS), "home");
+      press("aShip");
+      press("\r");
+      await waitUntil(() => latest().includes("enter retry the same answer · esc stop"), "an unconfirmed answer");
+      assert.deepEqual(terminalListeners(), before.map(count => count + 1));
+      signalTo(signal);
+      assert.equal(await screen, undefined);
+      assert.deepEqual([raw.slice(raw.lastIndexOf(LEAVE_SCREEN)), raised, terminalListeners()], [[LEAVE_SCREEN, SENT_WARNING], [`${signal} after ${JSON.stringify(SENT_WARNING)}`], before]);
+    });
+  }
+  for (const fault of ["raw mode", "SIGTERM"] as const) {
+    const out: string[] = [], raised: string[] = [];
+    const restore = withTerminal(true);
+    let raws = 0;
+    if (fault === "raw mode") override(process.stdin, "setRawMode", (on: boolean) => { if (on && ++raws === 2) throw new Error("raw mode refused"); return process.stdin; });
+    const done = handleSwarmClientCommand([team.id], {}, api, { pollIntervalMs: 15, write: chunk => { out.push(chunk); }, raise: name => { raised.push(name); } });
+    done.catch(() => {});
+    try {
+      await waitUntil(() => out.some(chunk => strip(chunk).includes('Swarm "fix-login"')), "the board");
+      process.stdin.emit("data", "l");
+      if (fault === "raw mode") await assert.rejects(done, /raw mode refused/);
+      else {
+        await waitUntil(() => out.some(chunk => strip(chunk).includes("lead terminal screen")), "the highlighted member's log");
+        signalTo("SIGTERM");
+        assert.equal(await Promise.race([done, sleep(2000)]), true);
+      }
+      assert.deepEqual([out.at(-1), raised, terminalListeners()], [WATCH_LEAVE, fault === "raw mode" ? [] : ["SIGTERM"], before], fault);
+    } finally {
+      process.stdin.emit("data", "\x03");
+      await done.catch(() => {});
+      restore();
+    }
   }
 });

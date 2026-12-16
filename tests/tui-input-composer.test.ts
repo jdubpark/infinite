@@ -341,7 +341,22 @@ test("keymap enforces Two-Focus Model, global chords, and double-Ctrl+C quit saf
   assert.deepEqual(resolveInputAction(singleKey("h"), "navigation"), { type: "nav.move", direction: "left" });
   assert.deepEqual(resolveInputAction(singleKey("l"), "navigation"), { type: "nav.move", direction: "right" });
   assert.deepEqual(resolveInputAction(singleKey("2"), "navigation"), { type: "workspace.switch", workspace: "decisions" });
-  assert.deepEqual(resolveInputAction(singleKey("2"), "navigation", { activeWorkspace: "decisions" }), { type: "decision.select-option", index: 1 });
+  assert.deepEqual(
+    resolveInputAction(singleKey("2"), "navigation", { activeWorkspace: "decisions", inDecisionView: true }),
+    { type: "decision.select-option", index: 1 },
+  );
+  assert.deepEqual(
+    resolveInputAction(singleKey("1"), "navigation", { activeWorkspace: "decisions", inDeepView: true, inDecisionView: false }),
+    { type: "workspace.switch", workspace: "board" },
+  );
+  assert.deepEqual(
+    resolveInputAction(singleKey("5"), "navigation", { activeWorkspace: "decisions", inDeepView: true, inDecisionView: false }),
+    { type: "workspace.switch", workspace: "system" },
+  );
+  assert.equal(
+    resolveInputAction(singleKey("6"), "navigation", { activeWorkspace: "decisions", inDeepView: true, inDecisionView: false }),
+    null,
+  );
   assert.deepEqual(resolveInputAction(singleKey("a"), "navigation"), { type: "action.answer-inline" });
   assert.deepEqual(resolveInputAction(singleKey("A"), "navigation"), { type: "decision.confirm-destructive" });
   assert.deepEqual(resolveInputAction(singleKey("i"), "navigation"), { type: "focus.composer", mode: "insert" });

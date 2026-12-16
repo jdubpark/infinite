@@ -51,6 +51,7 @@ infinite start [--project ID] "task"
 infinite mission status ID [--json] | mission progress ID [--after CURSOR] [--json] | mission watch ID [--json]
 infinite mission answer ID DECISION_ID TEXT | steer ID TEXT | pause|resume|cancel ID
 infinite board [--project ID] [--no-mouse]
+infinite tui [--project ID] [--json] [--no-mouse]
 infinite decisions [--project ID] [--json] [--no-mouse]
 infinite swarm [--project ID] [--json] [--no-mouse]
 infinite open [board|decisions|swarm|sessions|system | team ID | mission ID | session ID] [--project ID] [--no-mouse]

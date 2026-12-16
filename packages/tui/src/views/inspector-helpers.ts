@@ -350,7 +350,7 @@ export function formatClock(isoOrMs: string | number | null | undefined): string
   const ms = typeof isoOrMs === "number" ? isoOrMs : Date.parse(isoOrMs);
   if (!Number.isFinite(ms)) return clipSingleLine(isoOrMs, 8) || "--:--:--";
   const d = new Date(ms);
-  return `${String(d.getUTCHours()).padStart(2, "0")}:${String(d.getUTCMinutes()).padStart(2, "0")}:${String(d.getUTCSeconds()).padStart(2, "0")}`;
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
 }
 
 export function formatCompactAge(isoOrMs: string | number | null | undefined, nowMs: number): string {

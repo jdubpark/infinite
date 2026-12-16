@@ -559,7 +559,7 @@ export function formatSwarmPlain(board: BoardSnapshot): string[] {
 }
 
 export async function handleTuiClientCommand(
-  command: "decisions" | "swarm" | "open",
+  command: "tui" | "decisions" | "swarm" | "open",
   positional: readonly string[],
   options: CliOptions,
   config: ClientConfig,
@@ -570,6 +570,59 @@ export async function handleTuiClientCommand(
 ): Promise<boolean> {
   const json = Boolean(options["--json"]);
   const interactive = shouldUseNativeTui({ ...gate, json });
+  if (command === "tui") {
+    if (positional.length > 0) throw new Error("Usage: infinite tui [--project ID] [--json] [--no-mouse]");
+    if (interactive) {
+      await launchWorkbench({
+        api,
+        config,
+        configPath,
+        initialWorkspace: "board",
+        projectFlag: options["--project"],
+        mouse: !options["--no-mouse"],
+        runWorkbenchFn,
+      });
+      return true;
+    }
+    const [board, queue, sessionsRes, groups] = await Promise.all([
+      api.json<BoardSnapshot>("/board"),
+      api.json<DecisionQueueSnapshot>("/decision-queue"),
+      api.json<{ sessions?: { projectId?: string }[] }>("/sessions").catch(() => ({ sessions: [] })),
+      api.json<ProjectGroupList>("/project-groups").catch(() => null),
+    ]);
+    const requestedProject = typeof options["--project"] === "string" && options["--project"].trim()
+      ? options["--project"].trim()
+      : undefined;
+    const projectIds = new Set<string>();
+    if (requestedProject) {
+      projectIds.add(requestedProject);
+      for (const group of groups?.groups ?? []) {
+        const repos = group.repos.flatMap(repo => [repo.projectId, ...repo.checkouts.map(c => c.projectId)]);
+        if (group.id === requestedProject || repos.includes(requestedProject)) {
+          projectIds.add(group.id);
+          for (const repoId of repos) projectIds.add(repoId);
+        }
+      }
+    }
+    const boardItems = requestedProject
+      ? board.items.filter(item => projectIds.has(item.groupId))
+      : board.items;
+    const decisions = requestedProject
+      ? queue.decisions.filter(item => Boolean(item.origin.projectId && projectIds.has(item.origin.projectId)))
+      : queue.decisions;
+    const allSessions = Array.isArray(sessionsRes?.sessions) ? sessionsRes.sessions : [];
+    const sessions = requestedProject
+      ? allSessions.filter(item => Boolean(item?.projectId && projectIds.has(item.projectId)))
+      : allSessions;
+    console.log(JSON.stringify({
+      workspace: "board",
+      ...(requestedProject ? { projectId: requestedProject } : {}),
+      board: { items: boardItems },
+      decisions,
+      sessions,
+    }, null, 2));
+    return true;
+  }
   if (command === "decisions") {
     if (positional.length > 0) throw new Error("Usage: infinite decisions [--project ID] [--json] [--no-mouse]");
     if (interactive) {

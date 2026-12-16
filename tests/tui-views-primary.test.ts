@@ -42,9 +42,11 @@ import {
   renderOverlay,
 } from "../packages/tui/src/views/palette.js";
 import { renderSparkline, renderSwarmView } from "../packages/tui/src/views/swarm.js";
+import { createWorkbenchScreenRenderer } from "../packages/tui/src/views/workbench-screen.js";
 import {
   computeComposerScreenColumn,
   formatClockHHMM,
+  formatClockHHMMSS,
   type BoardItemMeta,
   type SwarmRenderData,
   type ViewRenderContext,
@@ -845,4 +847,95 @@ test("swarm renders lanes, wall sparklines, separated code areas with no signal,
   const fallbackRun = renderToVirtualTerminal(160, 48, fallbackCtx, renderSwarmView);
   assert.ok(fallbackRun.vt.text().includes("Native CLI TUI foundation"));
   assert.ok(fallbackRun.vt.text().includes("solo sessions"));
+});
+
+test("decisions submitted badge uses exact and numbered-line matching without substring collisions", () => {
+  const overlappingDecision: QueueDecision = {
+    kind: "team",
+    key: "team:team-overlap:dec-1",
+    since: new Date(BASE_NOW_MS - 30_000).toISOString(),
+    origin: { id: "team-overlap", title: "Overlap check", projectId: "proj-inf" },
+    answerPath: "/api/teams/team-overlap/decisions/dec-1/answer",
+    revision: 2,
+    decision: {
+      id: "dec-1",
+      question: "Pick rollout policy?",
+      options: ["Yes", "Yes, retry at 250ms"],
+      answerMode: "single",
+      createdAt: new Date(BASE_NOW_MS - 30_000).toISOString(),
+    },
+  };
+  let state = makeRichState("decisions");
+  state = reduceWorkbench(state, { type: "decision-queue-snapshot", queue: { decisions: [overlappingDecision] } });
+  state = reduceWorkbench(state, { type: "decision-key", input: { key: "2" }, now: BASE_NOW_MS + 10 });
+  state = reduceWorkbench(state, { type: "decision-key", input: { key: "Enter" }, now: BASE_NOW_MS + 20, requestId: "req-overlap-1" });
+
+  const singleRun = renderToVirtualTerminal(110, 32, makeContext(state, WARM_PAPER_THEME), renderDecisionsView);
+  const singleLines = singleRun.vt.lines();
+  const opt1Line = singleLines.find(line => line.includes("[1]"))!;
+  const opt2Line = singleLines.find(line => line.includes("[2]"))!;
+  assert.equal(opt1Line.includes("submitted · pending"), false, `substring option falsely badged: ${opt1Line}`);
+  assert.equal(opt2Line.includes("submitted · pending"), true, `submitted option missing badge: ${opt2Line}`);
+
+  const multiDecision: QueueDecision = {
+    ...overlappingDecision,
+    key: "team:team-overlap:dec-2",
+    decision: {
+      id: "dec-2",
+      question: "Select targets?",
+      options: ["Keep", "Keep dual-read", "Audit"],
+      answerMode: "multiple",
+      createdAt: new Date(BASE_NOW_MS - 20_000).toISOString(),
+    },
+  };
+  let multiState = makeRichState("decisions");
+  multiState = reduceWorkbench(multiState, { type: "decision-queue-snapshot", queue: { decisions: [multiDecision] } });
+  multiState = reduceWorkbench(multiState, { type: "decision-key", input: { key: "2" }, now: BASE_NOW_MS + 30 });
+  multiState = reduceWorkbench(multiState, { type: "decision-key", input: { key: "3" }, now: BASE_NOW_MS + 35 });
+  multiState = reduceWorkbench(multiState, { type: "decision-key", input: { key: "Enter" }, now: BASE_NOW_MS + 40, requestId: "req-overlap-2" });
+
+  const multiRun = renderToVirtualTerminal(110, 32, makeContext(multiState, FOREST_DARK_THEME), renderDecisionsView);
+  const multiLines = multiRun.vt.lines();
+  const m1 = multiLines.find(line => line.includes("[1]"))!;
+  const m2 = multiLines.find(line => line.includes("[2]"))!;
+  const m3 = multiLines.find(line => line.includes("[3]"))!;
+  assert.equal(m1.includes("submitted · pending"), false, `multi substring option falsely badged: ${m1}`);
+  assert.equal(m2.includes("submitted · pending"), true);
+  assert.equal(m3.includes("submitted · pending"), true);
+});
+
+test("workbench-screen composes all views and deduplicates the Session Detail receipt slot into the single frame row", () => {
+  const screenRenderer = createWorkbenchScreenRenderer();
+  let state = makeRichState("sessions");
+  state = reduceWorkbench(state, {
+    type: "push-deep-view",
+    view: { kind: "session", sessionId: "sess-1", tab: "chat" },
+  });
+  const composerCtrl = new ComposerController();
+  const deliveredAt = "2026-12-16T14:22:09Z";
+  const expectedClock = formatClockHHMMSS(deliveredAt);
+  const buf = new DoubleBuffer(110, 32);
+  screenRenderer(buf.back, {
+    state,
+    theme: WARM_PAPER_THEME,
+    composer: composerCtrl.getState(),
+    composerDisplayColumn: 0,
+    nowMs: BASE_NOW_MS,
+    host: { hostName: "prod-box" },
+    inspectorData: {
+      sessionDetail: {
+        sessionId: "sess-1",
+        messageSource: "transcript",
+        messages: [{ id: "m1", role: "user", text: "Check status" }],
+        deliveryReceipt: { state: "delivered", deliveredAt },
+      },
+    },
+  });
+  const commit = buf.commit({ colorDepth: WARM_PAPER_THEME.colorDepth, cursor: { x: 0, y: 0, visible: false } });
+  const vt = new VirtualTerminal(110, 32);
+  vt.feed(commit.output);
+  const receiptRows = vt.lines().filter(line => line.includes("Delivered to terminal"));
+  assert.equal(receiptRows.length, 1, `expected single deduplicated receipt row, got ${receiptRows.length}`);
+  assert.ok(receiptRows[0]!.includes(`Delivered to terminal ${expectedClock} · agent execution unconfirmed`));
+  assert.equal(vt.text().includes("Receipt slot · ready"), false);
 });

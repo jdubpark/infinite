@@ -1,14 +1,11 @@
-import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createInputDecoder } from "../input/decoder.js";
-import { getKeyHints } from "../input/keymap.js";
 import type { InputEvent } from "../input/types.js";
-import { CellGrid, drawBox, drawRule, drawText, fillRect, truncateWidth } from "../render/cell.js";
+import type { CellGrid } from "../render/cell.js";
 import { DoubleBuffer, FrameScheduler, type CursorDirective, type EmitColorDepth } from "../render/diff.js";
 import { XtermPane } from "../render/xterm-pane.js";
-import { formatUncertainNotice } from "../state/actions.js";
 import { ComposerController, type ComposerState, type DraftStoreAdapter } from "../state/composer.js";
-import { activeQueueDecision, decisionTargetKey, selectableOptions } from "../state/decision-queue.js";
+import { activeQueueDecision, decisionTargetKey } from "../state/decision-queue.js";
 import {
   boardItemIdentity, canPerformMutation, createInitialWorkbenchState, currentDeepView,
   deriveSyncContext, orderedBoardItems, reduceWorkbench, topOverlay,
@@ -27,12 +24,32 @@ import {
   detectColorDepth, probeTerminalAppearance, type ProbeInputStream, type ProbeOutputStream,
 } from "../terminal/probe.js";
 import { resolveTheme, type Theme, type ThemePreference } from "../theme/tokens.js";
+import type { InspectorDataBundle, TeamInspectorData } from "../views/inspector-helpers.js";
+import type { BoardItemMeta, HostStatusSummary, SwarmRenderData, ViewRenderContext } from "../views/view-types.js";
 import {
   adaptInputEvent, computeComposerDisplayColumn, selectedBoardItem, type AdaptedRuntimeEffect,
 } from "./key-adapter.js";
 import {
-  filterSlashCommands, planComposerMutation, planSlashExecution, resolveMissingRevision,
+  activeComposerScopeKey,
+  defaultOpenPager,
+  extractCopyableText,
+  extractPagerDocument,
+  formatExitReceipt,
+  formatRunnerClock,
+  mapRawTeamToInspectorData,
+  parseThemeEnv,
+  readErrorText,
+  readHttpErrorStatus,
+  renderFallbackWorkbenchScreen,
+  resolvePaletteSelectionOutcome,
+  resolvePickerCompletionText,
+  resolveTeamMemberSessionId,
+} from "./runner-helpers.js";
+import {
+  planComposerMutation, planSlashExecution, resolveMissingRevision,
 } from "./slash.js";
+
+export { formatExitReceipt, renderFallbackWorkbenchScreen, resolveTeamMemberSessionId } from "./runner-helpers.js";
 
 export interface WorkbenchInputStream extends TerminalInputStream, ProbeInputStream {
   setEncoding?(encoding: BufferEncoding): void;
@@ -52,6 +69,13 @@ export interface WorkbenchRenderContext {
   composerDisplayColumn: number;
   nowMs: number;
   xtermPanes?: ReadonlyMap<string, XtermPane>;
+  host?: HostStatusSummary;
+  inspectorData?: InspectorDataBundle;
+  boardMeta?: ReadonlyMap<string, BoardItemMeta>;
+  boardPreviewOpen?: boolean;
+  swarmData?: SwarmRenderData;
+  mentionFiles?: readonly string[];
+  receiptText?: string | null;
 }
 
 export type WorkbenchScreenRenderer = (
@@ -78,6 +102,7 @@ export interface WorkbenchRunnerOptions {
   activeProjectId?: string | null;
   projects?: ProjectGroupSummary[];
   hostLabel?: string;
+  inspectorData?: InspectorDataBundle;
   themePreference?: ThemePreference;
   mouse?: boolean;
   renderer?: WorkbenchScreenRenderer;
@@ -112,142 +137,6 @@ export interface WorkbenchRunResult {
 const DEFAULT_ESCAPE_FLUSH_MS = 25;
 const DEFAULT_FRAME_INTERVAL_MS = 16;
 
-function parseThemeEnv(value: string | undefined): ThemePreference {
-  const normalized = (value ?? "").trim().toLowerCase();
-  if (normalized === "paper" || normalized === "dark" || normalized === "ansi" || normalized === "no-color") {
-    return normalized;
-  }
-  return "auto";
-}
-
-function sanitizeSingleLine(text: string): string {
-  return text.replace(/[\x00-\x1f\x7f-\x9f]/g, " ").replace(/\s+/g, " ").trim();
-}
-
-function formatClock(nowMs: number): string {
-  const date = new Date(nowMs);
-  return [date.getHours(), date.getMinutes(), date.getSeconds()].map(n => String(n).padStart(2, "0")).join(":");
-}
-
-export function formatExitReceipt(state: WorkbenchState): string {
-  const deep = currentDeepView(state);
-  if (deep?.kind === "team") return sanitizeSingleLine(`Detached from team ${deep.teamId}. Reopen: infinite team watch ${deep.teamId}`);
-  if (deep?.kind === "mission") return sanitizeSingleLine(`Detached from mission ${deep.missionId}. Reopen: infinite mission watch ${deep.missionId}`);
-  if (deep?.kind === "session") return sanitizeSingleLine(`Detached from session ${deep.sessionId}. Reopen: infinite open session ${deep.sessionId}`);
-  if (state.activeWorkspace === "decisions") return "Closed Infinite decisions. Reopen: infinite decisions";
-  if (state.activeWorkspace === "swarm") return "Closed Infinite swarm. Reopen: infinite swarm";
-  if (state.activeWorkspace === "sessions") return "Closed Infinite sessions. Reopen: infinite open sessions";
-  if (state.activeWorkspace === "system") return "Closed Infinite system. Reopen: infinite open system";
-  return "Closed Infinite board. Reopen: infinite board";
-}
-
-export function renderFallbackWorkbenchScreen(
-  grid: CellGrid,
-  ctx: WorkbenchRenderContext,
-): { cursor?: { x: number; y: number } } {
-  const { state, theme, composer, composerDisplayColumn, nowMs, xtermPanes } = ctx;
-  const w = grid.width;
-  const h = grid.height;
-  if (w === 0 || h === 0) return {};
-  grid.clear(theme.styles.base);
-
-  const freshnessLabel = state.freshness.visuallyStale
-    ? `▲ stale ${state.freshness.lastFreshAt ? formatClock(state.freshness.lastFreshAt) : ""}`.trim()
-    : state.freshness.phase === "live" ? `● live ${formatClock(nowMs)}` : "◐ sync";
-  const tabs = `[1]Board [2]Decisions(${state.decisions.decisions.length}) [3]Swarm [4]Sess [5]Sys`;
-  fillRect(grid, { x: 0, y: 0, width: w, height: 1 }, theme.styles.rail);
-  drawText(grid, 1, 0, truncateWidth(`◆ infinite · ${tabs}`, Math.max(0, w - freshnessLabel.length - 2)), theme.styles.heading);
-  drawText(
-    grid,
-    Math.max(1, w - freshnessLabel.length - 1),
-    0,
-    freshnessLabel,
-    state.freshness.visuallyStale ? theme.styles.fault : theme.styles.accent,
-  );
-
-  const footerY = Math.max(1, h - 1);
-  const composerBoxHeight = h >= 8 ? 3 : 1;
-  const composerTopY = Math.max(1, footerY - composerBoxHeight);
-  const statusY = Math.max(1, composerTopY - 1);
-  const bodyHeight = Math.max(0, statusY - 1);
-
-  if (bodyHeight > 0) {
-    let row = 1;
-    const writeLine = (text: string, style = theme.styles.base) => {
-      if (row < 1 + bodyHeight) drawText(grid, 1, row++, truncateWidth(text, Math.max(0, w - 2)), style, Math.max(0, w - 2));
-    };
-    const deep = currentDeepView(state);
-    const overlay = topOverlay(state);
-    if (overlay?.kind === "confirm") {
-      writeLine(`CONFIRM: ${overlay.title}`, theme.styles.needsYou);
-      writeLine(overlay.message);
-      if (overlay.confirmPhrase) writeLine(`Type "${overlay.confirmPhrase}": ${overlay.typedPhrase}`, theme.styles.accent);
-    } else if (overlay?.kind === "palette") {
-      writeLine(`COMMAND PALETTE > ${overlay.query}`, theme.styles.heading);
-      filterSlashCommands(overlay.query, state.role, state.freshness).slice(0, Math.max(1, bodyHeight - 2)).forEach((item, idx) => {
-        const sel = idx === overlay.selectedIndex;
-        writeLine(`${sel ? theme.selectedMarker : " "} ${item.syntax}  ${item.eligible ? item.description : `(${item.disabledReason})`}`, sel ? theme.styles.selected : theme.styles.base);
-      });
-    } else if (overlay?.kind === "help") {
-      writeLine("KEYBINDINGS (? or Esc to close)", theme.styles.heading);
-      writeLine("Ctrl+K palette · Ctrl+1..5 workspaces · Ctrl+B rail · Ctrl+G PTY · Ctrl+Y pager · q quit", theme.styles.muted);
-    } else if (deep?.kind === "team") {
-      writeLine(`TEAM ${deep.teamId} · tab:${state.teamView.tab}`, theme.styles.heading);
-      const pane = state.teamView.tab === "live" && state.teamView.selectedMemberId ? xtermPanes?.get(state.teamView.selectedMemberId) : undefined;
-      if (pane) pane.blit(grid, { x: 1, y: row, width: Math.max(0, w - 2), height: Math.max(0, 1 + bodyHeight - row) }, { defaultStyle: theme.styles.base });
-      else for (const entry of state.teamView.entries.slice(-Math.max(1, bodyHeight - 1))) writeLine(`${entry.entryId === state.teamView.selectedEntryId ? theme.selectedMarker : " "} #${entry.seq} [${entry.authority}] ${entry.kind} ${entry.summary}`);
-    } else if (deep?.kind === "mission") {
-      writeLine(`MISSION ${deep.missionId}`, theme.styles.heading);
-      (state.missionView.snapshot?.subtasks ?? []).forEach((sub, idx) => writeLine(`${idx === state.missionView.selectedSubtaskIndex ? theme.selectedMarker : " "} ${sub.title} [${sub.status}] ${sub.repoProjectId}`));
-    } else if (deep?.kind === "session") {
-      writeLine(`SESSION ${deep.sessionId} · tab:${state.sessions.activeTab}`, theme.styles.heading);
-      const pane = state.sessions.activeTab === "terminal" ? xtermPanes?.get(deep.sessionId) : undefined;
-      if (pane) pane.blit(grid, { x: 1, y: row, width: Math.max(0, w - 2), height: Math.max(0, 1 + bodyHeight - row) }, { defaultStyle: theme.styles.base });
-    } else if (state.activeWorkspace === "decisions") {
-      const active = activeQueueDecision(state.decisions);
-      writeLine(`DECISIONS WAITING (${state.decisions.decisions.length})`, theme.styles.heading);
-      if (!active) writeLine("No waiting decisions.", theme.styles.muted);
-      else {
-        writeLine(`${active.kind}: ${active.kind === "session" ? active.prompt.title : active.decision.question}`);
-        selectableOptions(active).forEach((opt, idx) => writeLine(`  [${idx + 1}] ${state.decisions.selectedAnswers.includes(opt.value) ? "●" : "○"} ${opt.label}`));
-        if (state.decisions.destructiveConfirm) writeLine(`DESTRUCTIVE CONFIRM (${state.decisions.destructiveConfirm.pattern}): type "allow" -> ${state.decisions.destructiveConfirm.typed}`, theme.styles.fault);
-      }
-    } else if (state.activeWorkspace === "board") {
-      const items = orderedBoardItems(state.board.snapshot, { showEnded: state.board.showEnded, projectFilterId: state.board.projectFilterId });
-      writeLine(`BOARD (${items.length}) · mode:${state.board.composerMode}`, theme.styles.heading);
-      items.forEach((item, idx) => writeLine(`${idx === state.board.selectedIndex ? theme.selectedMarker : " "} [${item.column}] ${item.title} (${item.kind})`, idx === state.board.selectedIndex ? theme.styles.selected : theme.styles.base));
-    } else writeLine(state.activeWorkspace.toUpperCase(), theme.styles.heading);
-  }
-
-  const uncertain = Object.values(state.mutations.entries).find(entry => entry.state === "uncertain");
-  const statusLine = state.statusMessage ?? (uncertain ? formatUncertainNotice(uncertain) : "");
-  if (statusLine && statusY < footerY) drawText(grid, 1, statusY, truncateWidth(statusLine, Math.max(0, w - 2)), theme.styles.muted);
-
-  let cursor: { x: number; y: number } | undefined;
-  const activeLine = composer.displayLines[composer.cursor.line] ?? "";
-  if (composerBoxHeight === 3) {
-    drawBox(grid, { x: 0, y: composerTopY, width: w, height: 3 }, {
-      border: "rounded",
-      style: state.focus === "composer" ? theme.styles.accent : theme.styles.rule,
-      title: composer.lock === "uncertain" ? "Composer (locked: unconfirmed)" : `Composer (${state.board.composerMode})`,
-      titleStyle: theme.styles.muted,
-    });
-    drawText(grid, 2, composerTopY + 1, `❯ ${truncateWidth(activeLine, Math.max(0, w - 6))}`, theme.styles.base, Math.max(0, w - 4));
-    if (state.focus === "composer") cursor = { x: Math.min(Math.max(0, w - 2), 4 + composerDisplayColumn), y: composerTopY + 1 };
-  } else if (composerTopY < footerY) {
-    drawRule(grid, 0, composerTopY, w, theme.styles.rule, "horizontal");
-    drawText(grid, 1, composerTopY, `❯ ${truncateWidth(activeLine, Math.max(0, w - 4))}`, theme.styles.base, Math.max(0, w - 2));
-    if (state.focus === "composer") cursor = { x: Math.min(Math.max(0, w - 1), 3 + composerDisplayColumn), y: composerTopY };
-  }
-
-  const hints = getKeyHints(state.focus, {
-    composerUncertain: composer.lock === "uncertain",
-    composerHasCollapsedPaste: composer.hasCollapsedPaste,
-  }).map(item => `${item.key} ${item.label}`).join(" · ");
-  drawText(grid, 1, footerY, truncateWidth(`${state.role} · ${hints}`, Math.max(0, w - 2)), theme.styles.muted);
-  return cursor ? { cursor } : {};
-}
-
 export function createStreamXtermPreviewSource(api: WorkbenchApi): XtermPreviewSource {
   return {
     async subscribe(sessionId, handlers, signal) {
@@ -280,77 +169,6 @@ export function createStreamXtermPreviewSource(api: WorkbenchApi): XtermPreviewS
       }
     },
   };
-}
-
-function readHttpErrorStatus(error: unknown): number | undefined {
-  const status = typeof error === "object" && error !== null ? (error as { status?: unknown }).status : undefined;
-  return typeof status === "number" && Number.isFinite(status) ? status : undefined;
-}
-
-function readErrorText(error: unknown): string {
-  if (error instanceof Error && error.message) return error.message;
-  return typeof error === "string" && error ? error : "Request failed without confirmation.";
-}
-
-function defaultOpenPager(content: { title: string; text: string }, env: Record<string, string | undefined>): Promise<void> {
-  return new Promise<void>((resolve) => {
-    const parts = (env.PAGER ?? "").trim().split(/\s+/).filter(Boolean);
-    const child = spawn(parts[0] ?? "less", parts.length ? parts.slice(1) : ["-R"], { stdio: ["pipe", "inherit", "inherit"] });
-    child.once("error", () => resolve());
-    child.once("close", () => resolve());
-    try { child.stdin?.end(`${content.title}\n\n${content.text}\n`); } catch { resolve(); }
-  });
-}
-
-function activeComposerScopeKey(state: WorkbenchState): string {
-  const overlay = topOverlay(state);
-  if (overlay?.kind === "decision-inline") return `decision:${overlay.decisionKey}`;
-  const deep = currentDeepView(state);
-  if (deep?.kind === "session") return `session:${deep.sessionId}`;
-  if (deep?.kind === "team") return `team:${deep.teamId}`;
-  if (deep?.kind === "mission") return `mission:${deep.missionId}`;
-  if (state.activeWorkspace === "decisions") return `decision:${state.decisions.activeKey ?? "queue"}`;
-  return `board:${state.activeProjectId ?? "default"}`;
-}
-
-function extractCopyableText(state: WorkbenchState): string | null {
-  const deep = currentDeepView(state);
-  if (deep?.kind === "team") {
-    const entry = state.teamView.entries.find(item => item.entryId === state.teamView.selectedEntryId);
-    return entry ? `#${entry.seq} ${entry.kind}: ${entry.summary}` : deep.teamId;
-  }
-  if (deep?.kind === "mission") {
-    const subtask = state.missionView.snapshot?.subtasks[state.missionView.selectedSubtaskIndex];
-    return subtask ? `${subtask.title} (${subtask.id})` : deep.missionId;
-  }
-  if (deep?.kind === "session") return deep.sessionId;
-  if (state.activeWorkspace === "decisions") {
-    const active = activeQueueDecision(state.decisions);
-    return active ? (active.kind === "session" ? active.prompt.title : active.decision.question) : null;
-  }
-  if (state.activeWorkspace === "board") {
-    const item = selectedBoardItem(state);
-    return item ? `${item.title} (${item.id})` : null;
-  }
-  return state.activeWorkspace === "sessions" ? state.sessions.selectedSessionId : null;
-}
-
-function extractPagerDocument(state: WorkbenchState): { title: string; text: string } {
-  const deep = currentDeepView(state);
-  if (deep?.kind === "team") {
-    return { title: `Team ${deep.teamId}`, text: state.teamView.entries.map(e => `#${e.seq} [${e.authority}] ${e.kind} ${e.summary}`).join("\n") || "No entries recorded." };
-  }
-  if (deep?.kind === "mission") {
-    return { title: `Mission ${deep.missionId}`, text: (state.missionView.snapshot?.subtasks ?? []).map(s => `${s.title} [${s.status}] ${s.repoProjectId}`).join("\n") || "No mission details yet." };
-  }
-  if (deep?.kind === "session") return { title: `Session ${deep.sessionId}`, text: `Session ${deep.sessionId} (${state.sessions.activeTab})` };
-  if (state.activeWorkspace === "decisions") {
-    return {
-      title: "Decision Queue",
-      text: state.decisions.decisions.map(d => `${d.kind} ${d.origin.title}: ${d.kind === "session" ? d.prompt.title : d.decision.question}`).join("\n") || "No waiting decisions.",
-    };
-  }
-  return { title: "Infinite Board", text: state.board.snapshot.items.map(i => `[${i.column}] ${i.kind} ${i.title} (${i.id})`).join("\n") || "No items." };
 }
 
 export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise<WorkbenchRunResult> {
@@ -407,6 +225,11 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
   const xtermPanes = new Map<string, XtermPane>();
   const previewState: { sessionId: string | null; abort: AbortController | null } = { sessionId: null, abort: null };
   const previewSource = options.previewSource ?? createStreamXtermPreviewSource(options.api);
+  const teamDetailCache = new Map<string, TeamInspectorData>();
+  const teamDetailInFlight = new Set<string>();
+  if (options.inspectorData?.team) {
+    teamDetailCache.set(options.inspectorData.team.id, options.inspectorData.team);
+  }
 
   let composerScopeKey = activeComposerScopeKey(state);
   let composer = new ComposerController({ store: options.draftStoreFactory?.(composerScopeKey), generateRequestId: generateId });
@@ -415,19 +238,40 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
   const currentRows = () => Math.max(6, Math.trunc(stdout.rows || 24));
   const buffer = new DoubleBuffer(currentCols(), currentRows());
 
-  const paintFrame = () => {
-    if (exited || suspended) return;
-    const w = currentCols(), h = currentRows();
-    if (buffer.width !== w || buffer.height !== h) buffer.resize(w, h);
+  const activeTeamDetail = (): TeamInspectorData | undefined => {
+    const deep = currentDeepView(state);
+    if (deep?.kind !== "team") return options.inspectorData?.team;
+    return teamDetailCache.get(deep.teamId)
+      ?? (options.inspectorData?.team?.id === deep.teamId ? options.inspectorData.team : undefined);
+  };
+
+  const buildInspectorData = (): InspectorDataBundle | undefined => {
+    const team = activeTeamDetail();
+    if (!team && !options.inspectorData) return undefined;
+    if (!team) return options.inspectorData;
+    return { ...options.inspectorData, team };
+  };
+
+  const buildCurrentRenderContext = (): WorkbenchRenderContext => {
     const composerState = composer.getState();
-    const rendered = renderer(buffer.back, {
+    const inspectorData = buildInspectorData();
+    return {
       state,
       theme,
       composer: composerState,
       composerDisplayColumn: computeComposerDisplayColumn(composerState),
       nowMs: now(),
       xtermPanes,
-    });
+      ...(options.hostLabel ? { host: { hostName: options.hostLabel } } : {}),
+      ...(inspectorData ? { inspectorData } : {}),
+    };
+  };
+
+  const paintFrame = () => {
+    if (exited || suspended) return;
+    const w = currentCols(), h = currentRows();
+    if (buffer.width !== w || buffer.height !== h) buffer.resize(w, h);
+    const rendered = renderer(buffer.back, buildCurrentRenderContext());
     const cursor: CursorDirective = rendered.cursor
       ? { x: rendered.cursor.x, y: rendered.cursor.y, visible: true }
       : { x: 0, y: 0, visible: false };
@@ -513,10 +357,27 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
   });
 
   const refreshSessions = async () => {
+    if (options.syncEnabled === false) return;
     try {
       const result = await options.api.json<{ sessions?: SessionSummary[] }>("/sessions", undefined, loopAbort.signal);
-      if (Array.isArray(result?.sessions)) dispatch({ type: "sessions-snapshot", items: result.sessions });
+      if (!exited && Array.isArray(result?.sessions)) dispatch({ type: "sessions-snapshot", items: result.sessions });
     } catch { return; }
+  };
+
+  const ensureTeamDetailLoaded = (teamId: string) => {
+    if (options.syncEnabled === false || teamDetailCache.has(teamId) || teamDetailInFlight.has(teamId)) return;
+    teamDetailInFlight.add(teamId);
+    void options.api.json<unknown>(`/teams/${encodeURIComponent(teamId)}`, undefined, loopAbort.signal).then((raw) => {
+      if (exited) return;
+      const mapped = mapRawTeamToInspectorData(raw, teamId);
+      if (mapped) {
+        teamDetailCache.set(teamId, mapped);
+        syncXtermPreviewSubscription();
+        scheduler.requestFrame();
+      }
+    }).catch(() => {}).finally(() => {
+      teamDetailInFlight.delete(teamId);
+    });
   };
 
   let lastSyncContextSig = JSON.stringify(deriveSyncContext(state));
@@ -545,10 +406,14 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
 
   const syncXtermPreviewSubscription = () => {
     const deep = currentDeepView(state);
-    const desired = deep?.kind === "session" && state.sessions.activeTab === "terminal"
-      ? deep.sessionId
-      : deep?.kind === "team" && state.teamView.tab === "live" && state.teamView.selectedMemberId
-        ? state.teamView.selectedMemberId : null;
+    let desired: string | null = null;
+    if (deep?.kind === "session" && state.sessions.activeTab === "terminal") {
+      desired = deep.sessionId;
+    } else if (deep?.kind === "team" && state.teamView.tab === "live") {
+      const teamDetail = activeTeamDetail();
+      if (!teamDetail) ensureTeamDetailLoaded(deep.teamId);
+      desired = resolveTeamMemberSessionId(teamDetail, state.teamView.selectedMemberId);
+    }
     if (desired === previewState.sessionId) return;
     previewState.abort?.abort();
     previewState.abort = null;
@@ -584,7 +449,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
             if (state.focus === "composer") dispatch({ type: "set-focus-area", focus: "navigation" });
           }
         }
-        setStatus(entry.path.endsWith("/input") ? `Delivered to terminal ${formatClock(now())} · agent execution unconfirmed` : "Answer submitted.");
+        setStatus(entry.path.endsWith("/input") ? `Delivered to terminal ${formatRunnerClock(now())} · agent execution unconfirmed` : "Answer submitted.");
       } else setStatus(`Confirmed (${entry.requestId.slice(0, 8)}).`);
       scheduler.requestFrame();
     }).catch((error) => {
@@ -598,10 +463,16 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
 
   const dispatch = (action: WorkbenchAction) => {
     const prev = state;
+    const prevDeep = currentDeepView(prev);
     state = reduceWorkbench(state, action, generateId);
     if (state === prev) return;
     options.onStateChange?.(state);
     switchComposerScopeIfNeeded();
+    const nextDeep = currentDeepView(state);
+    const enteredSessions =
+      (nextDeep === null && state.activeWorkspace === "sessions" && (prevDeep !== null || prev.activeWorkspace !== "sessions"))
+      || (nextDeep?.kind === "session" && (prevDeep?.kind !== "session" || prevDeep.sessionId !== nextDeep.sessionId));
+    if (enteredSessions) void refreshSessions();
     if (syncEngine) {
       const nextSyncContext = deriveSyncContext(state);
       const nextSig = JSON.stringify(nextSyncContext);
@@ -794,7 +665,6 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
           }
         }
         dispatch(effect.action);
-        if (effect.action.type === "navigate-workspace" && effect.action.workspace === "sessions") void refreshSessions();
         return;
       }
       case "focus-composer":
@@ -820,27 +690,25 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
         return;
       }
       case "picker-accept": {
-        if (effect.overlay.kind === "slash") {
-          const matches = filterSlashCommands(effect.overlay.query, state.role, state.freshness);
-          const picked = matches[Math.min(effect.overlay.selectedIndex, Math.max(0, matches.length - 1))];
-          if (picked) composer.applyTriggerCompletion(`/${picked.name} `);
-        } else {
-          const q = effect.overlay.query.toLowerCase();
-          const candidates = [...state.projects.map(p => `@project:${p.id}`), ...state.sessions.items.map(s => `@session:${s.id}`)]
-            .filter(item => !q || item.toLowerCase().includes(q));
-          const picked = candidates[Math.min(effect.overlay.selectedIndex, Math.max(0, candidates.length - 1))];
-          if (picked) composer.applyTriggerCompletion(`${picked} `);
-        }
+        const viewCtx: ViewRenderContext = buildCurrentRenderContext();
+        const completion = resolvePickerCompletionText(viewCtx, effect.overlay);
+        if (completion) composer.applyTriggerCompletion(completion);
         dispatch({ type: "pop-overlay" });
         return;
       }
       case "palette-select": {
-        const matches = filterSlashCommands(effect.query, state.role, state.freshness);
-        const picked = matches[Math.min(effect.selectedIndex, Math.max(0, matches.length - 1))];
+        const viewCtx: ViewRenderContext = buildCurrentRenderContext();
+        const outcome = resolvePaletteSelectionOutcome(viewCtx, effect.query, effect.selectedIndex);
         dispatch({ type: "pop-overlay" });
-        if (!picked) return;
-        if (!picked.eligible) dispatch({ type: "set-status-message", message: picked.disabledReason ?? "Command unavailable." });
-        else runSlashInput(`/${picked.name}`);
+        if (outcome.kind === "disabled") { setStatus(outcome.message); return; }
+        if (outcome.kind === "workspace") { dispatch({ type: "navigate-workspace", workspace: outcome.workspace }); return; }
+        if (outcome.kind === "slash") { runSlashInput(outcome.command); return; }
+        if (outcome.kind === "project") { dispatch({ type: "set-active-project", projectId: outcome.projectId }); return; }
+        if (outcome.kind === "open") {
+          if (outcome.itemKind === "team") dispatch({ type: "push-deep-view", view: { kind: "team", teamId: outcome.id, tab: "board" } });
+          else if (outcome.itemKind === "mission") dispatch({ type: "push-deep-view", view: { kind: "mission", missionId: outcome.id } });
+          else dispatch({ type: "push-deep-view", view: { kind: "session", sessionId: outcome.id, tab: "chat" } });
+        }
         return;
       }
       case "confirm-submit": handleConfirmOverlaySubmit(effect.overlay); return;
@@ -906,7 +774,10 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
       }
       case "brief-refresh": runSlashInput("/brief refresh"); return;
       case "team-member-step": {
-        const members = [...new Set(state.teamView.entries.map(e => e.authorMemberId).filter((v): v is string => Boolean(v)))];
+        const loadedMembers = activeTeamDetail()?.members?.map(m => m.memberId) ?? [];
+        const members = loadedMembers.length > 0
+          ? loadedMembers
+          : [...new Set(state.teamView.entries.map(e => e.authorMemberId).filter((v): v is string => Boolean(v)))];
         if (!members.length) return;
         const idx = state.teamView.selectedMemberId ? members.indexOf(state.teamView.selectedMemberId) : 0;
         dispatch({ type: "team-select-member", memberId: members[(Math.max(0, idx) + effect.offset + members.length) % members.length]! });
@@ -928,9 +799,12 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
       }
       case "handoff-pty": {
         const deep = currentDeepView(state);
+        const teamSessionId = deep?.kind === "team"
+          ? resolveTeamMemberSessionId(activeTeamDetail(), state.teamView.selectedMemberId)
+          : null;
         const req = effect.request
           ?? (deep?.kind === "session" ? { sessionId: deep.sessionId, reason: "attach" as const }
-          : deep?.kind === "team" && state.teamView.selectedMemberId ? { sessionId: state.teamView.selectedMemberId, reason: "attach" as const }
+          : teamSessionId ? { sessionId: teamSessionId, reason: "attach" as const }
           : state.activeWorkspace === "sessions" && state.sessions.selectedSessionId ? { sessionId: state.sessions.selectedSessionId, reason: "attach" as const }
           : null);
         if (req) void runPtyHandoff(req);
@@ -971,6 +845,10 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
   stdout.on?.("resize", onResize);
 
   syncEngine?.start();
+  const initialDeep = currentDeepView(state);
+  if (state.activeWorkspace === "sessions" || initialDeep?.kind === "session") {
+    void refreshSessions();
+  }
   syncXtermPreviewSubscription();
   scheduler.requestFrame();
   scheduler.flushNow();

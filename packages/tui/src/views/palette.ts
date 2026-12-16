@@ -658,6 +658,15 @@ function renderInlineDecisionOverlay(
       dimStyleIfStale(theme.styles.fault, theme, stale),
       1,
     );
+    const confirm = state.decisions.destructiveConfirm;
+    if (confirm && confirm.decisionKey === decision.key && y < maxY) {
+      const ready = confirm.typed.trim() === DESTRUCTIVE_CONFIRM_PHRASE ? " [Enter submits]" : "";
+      drawWrapped(
+        `Confirm "${DESTRUCTIVE_CONFIRM_PHRASE}": ❯ ${sanitizeInlineText(confirm.typed)}_${ready}`,
+        dimStyleIfStale(theme.styles.accent, theme, stale),
+        1,
+      );
+    }
   }
 
   const options = selectableOptions(decision);

@@ -376,6 +376,35 @@ function resolveDeliveryReceipt(
   return null;
 }
 
+function formatDeliveryReceiptText(receipt: SessionDeliveryReceiptView): string {
+  if (receipt.state === "delivered") {
+    const clock = formatClock(receipt.deliveredAt);
+    return `Delivered to terminal ${clock} · agent execution unconfirmed`;
+  }
+  if (receipt.state === "uncertain") {
+    const req = receipt.requestId ? ` (req ${sanitizeControlChars(receipt.requestId).slice(0, 8)})` : "";
+    return `Delivery unconfirmed${req} · Ctrl+R mark unsent · Ctrl+X discard`;
+  }
+  if (receipt.state === "in-flight") {
+    const req = receipt.requestId ? ` (req ${sanitizeControlChars(receipt.requestId).slice(0, 8)})` : "";
+    return `Sending to terminal${req} · awaiting delivery receipt`;
+  }
+  return `Delivery refused: ${sanitizeControlChars(receipt.detail || "request rejected")}`;
+}
+
+export function formatSessionDeliveryReceipt(
+  ctx: InspectorRenderContext,
+): { readonly state: SessionDeliveryReceiptView["state"]; readonly text: string } | null {
+  const session = resolveActiveSession(ctx);
+  const detail =
+    ctx.inspectorData?.sessionDetail?.sessionId === session.id
+      ? ctx.inspectorData.sessionDetail
+      : undefined;
+  const receipt = resolveDeliveryReceipt(session.id, detail, ctx);
+  if (!receipt) return null;
+  return { state: receipt.state, text: formatDeliveryReceiptText(receipt) };
+}
+
 function drawDeliveryReceiptSlot(
   grid: CellGrid,
   rect: Rect,
@@ -390,22 +419,18 @@ function drawDeliveryReceiptSlot(
 
   if (!receipt) {
     text = "Receipt slot · ready · delivery never confirms agent execution";
-  } else if (receipt.state === "delivered") {
-    const clock = formatClock(receipt.deliveredAt);
-    text = `Delivered to terminal ${clock} · agent execution unconfirmed`;
-    textStyle = mergeStyle(theme.styles.rail, { fg: theme.colors.accent });
-  } else if (receipt.state === "uncertain") {
-    const req = receipt.requestId ? ` (req ${sanitizeControlChars(receipt.requestId).slice(0, 8)})` : "";
-    text = `Delivery unconfirmed${req} · Ctrl+R mark unsent · Ctrl+X discard`;
-    barStyle = theme.styles.needsYou;
-    textStyle = theme.styles.needsYou;
-  } else if (receipt.state === "in-flight") {
-    const req = receipt.requestId ? ` (req ${sanitizeControlChars(receipt.requestId).slice(0, 8)})` : "";
-    text = `Sending to terminal${req} · awaiting delivery receipt`;
-    textStyle = mergeStyle(theme.styles.rail, { fg: theme.colors.inReview });
   } else {
-    text = `Delivery refused: ${sanitizeControlChars(receipt.detail || "request rejected")}`;
-    textStyle = mergeStyle(theme.styles.rail, { fg: theme.colors.fault, attrs: Attr.Bold });
+    text = formatDeliveryReceiptText(receipt);
+    if (receipt.state === "delivered") {
+      textStyle = mergeStyle(theme.styles.rail, { fg: theme.colors.accent });
+    } else if (receipt.state === "uncertain") {
+      barStyle = theme.styles.needsYou;
+      textStyle = theme.styles.needsYou;
+    } else if (receipt.state === "in-flight") {
+      textStyle = mergeStyle(theme.styles.rail, { fg: theme.colors.inReview });
+    } else {
+      textStyle = mergeStyle(theme.styles.rail, { fg: theme.colors.fault, attrs: Attr.Bold });
+    }
   }
 
   fillRect(grid, { x: rect.x, y: rect.y, width: rect.width, height: 1 }, barStyle);
@@ -724,10 +749,15 @@ function renderSessionFilesTab(
   );
 }
 
+export interface SessionDetailRenderOptions {
+  readonly suppressReceiptSlot?: boolean;
+}
+
 export function renderSessionDetailView(
   grid: CellGrid,
   rect: Rect,
   ctx: InspectorRenderContext,
+  options?: SessionDetailRenderOptions,
 ): void {
   if (rect.width <= 0 || rect.height <= 0) return;
   const { theme } = ctx;
@@ -742,7 +772,7 @@ export function renderSessionDetailView(
   const stale = ctx.state.freshness.visuallyStale;
   const innerW = Math.max(1, rect.width - 2);
   let y = rect.y;
-  const receiptHeight = rect.height >= 4 ? 1 : 0;
+  const receiptHeight = !options?.suppressReceiptSlot && rect.height >= 4 ? 1 : 0;
   const contentBottom = rect.y + rect.height - receiptHeight;
 
   if (y < contentBottom) {

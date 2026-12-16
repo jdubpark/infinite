@@ -409,9 +409,18 @@ function resolveReceiptSlotContent(ctx: ViewRenderContext): { text: string; styl
     };
   }
   if (ctx.receiptText && ctx.receiptText.trim().length > 0) {
+    const cleanReceipt = sanitizeInlineText(ctx.receiptText);
+    const lowerReceipt = cleanReceipt.toLowerCase();
+    const style = lowerReceipt.startsWith("delivery refused")
+      ? theme.styles.fault
+      : lowerReceipt.startsWith("delivery unconfirmed")
+        ? theme.styles.needsYou
+        : lowerReceipt.startsWith("sending to terminal")
+          ? theme.styles.inReview
+          : theme.styles.accent;
     return {
-      text: sanitizeInlineText(ctx.receiptText),
-      style: theme.styles.accent,
+      text: cleanReceipt,
+      style,
     };
   }
   if (state.mutations.lastReceipt) {

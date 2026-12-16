@@ -155,6 +155,20 @@ function renderQueueListPane(
   }
 }
 
+function matchesSubmittedOption(
+  submittedText: string,
+  optionValue: string,
+  multiple: boolean,
+): boolean {
+  if (submittedText === optionValue) return true;
+  if (!multiple) return false;
+  return submittedText.split(/\n(?=\d+\.\s+)/).some(entry => {
+    if (entry === optionValue) return true;
+    const stripped = entry.replace(/^\d+\.\s+/, "");
+    return stripped !== entry && stripped === optionValue;
+  });
+}
+
 function renderActiveDecisionCard(
   grid: CellGrid,
   rect: Rect,
@@ -346,7 +360,7 @@ function renderActiveDecisionCard(
       const isSubmitted = Boolean(
         mutation
         && ((submittedOption !== null && opt.value === submittedOption)
-          || (submittedText !== null && submittedText.includes(opt.value))),
+          || (submittedText !== null && matchesSubmittedOption(submittedText, opt.value, eligibility.multiple))),
       );
       const isDestructiveAccept = destructive && isAcceptOptionRole(opt.role);
       const isRecommended = recSet.has(opt.value);

@@ -62,6 +62,7 @@ In an interactive terminal, Infinite opens a full-screen native TUI workbench bu
 
 ```sh
 infinite
+infinite tui [--project PROJECT_ID] [--json] [--no-mouse]
 infinite board [--project PROJECT_ID] [--no-mouse]
 infinite decisions [--project PROJECT_ID] [--json] [--no-mouse]
 infinite swarm [--project PROJECT_ID] [--json] [--no-mouse]
@@ -70,7 +71,7 @@ infinite team watch TEAM_ID [--logs | --board] [--no-mouse]
 infinite mission watch MISSION_ID [--json] [--no-mouse]
 ```
 
-Running `infinite` with no arguments in an interactive terminal opens the Board workspace when the device is paired. When the device is not paired, it prints a short pairing guide instead of the full help listing. Running `infinite --help` or piping `infinite` prints the standard help text.
+Running `infinite` with no arguments or `infinite tui` in an interactive terminal opens the Board workspace when the device is paired. Passing `--json` to `infinite tui`, or running `infinite tui` without a TTY, prints a structured JSON snapshot of the board, open decisions, and sessions. When the device is not paired, bare `infinite` prints a short pairing guide instead of the full help listing. Running `infinite --help` or piping `infinite` prints the standard help text.
 
 ### Keybindings
 

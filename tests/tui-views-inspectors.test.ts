@@ -25,12 +25,14 @@ import {
   BRIEF_HONESTY_FOOTER,
   formatBalance,
   formatBytes,
+  formatClock,
   formatCompactAge,
   formatHonestMoney,
   sanitizeControlChars,
   type InspectorDataBundle,
   type InspectorRenderContext,
 } from "../packages/tui/src/views/inspector-helpers.js";
+import { formatClockHHMMSS } from "../packages/tui/src/views/view-types.js";
 import { renderMissionView } from "../packages/tui/src/views/mission.js";
 import { renderSessionDetailView, renderSessionsView } from "../packages/tui/src/views/sessions.js";
 import { renderSystemView } from "../packages/tui/src/views/system.js";
@@ -732,7 +734,9 @@ test("Sessions List obeys Title First Rule and Session Detail renders Chat trans
   );
   assert.ok(deliveredChat.text.includes("[RECORDING]"));
   assert.ok(deliveredChat.text.includes("PASS all checks"));
-  assert.ok(deliveredChat.vt.line(31).includes("Delivered to terminal 14:22:09 · agent execution unconfirmed"));
+  const expectedDeliveredClock = formatClockHHMMSS("2026-12-16T14:22:09Z");
+  assert.equal(formatClock("2026-12-16T14:22:09Z"), expectedDeliveredClock);
+  assert.ok(deliveredChat.vt.line(31).includes(`Delivered to terminal ${expectedDeliveredClock} · agent execution unconfirmed`));
   assert.equal(
     idleChat.vt.lines().findIndex(line => line.includes("Run the check suite")),
     deliveredChat.vt.lines().findIndex(line => line.includes("Run the check suite")),

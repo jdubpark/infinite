@@ -177,7 +177,7 @@ function resolveNavigationKey(event: KeyEvent, context: KeymapContext): Resolved
   if (event.name === "space") return { type: "nav.toggle" };
 
   if (event.name.length === 1 && event.name >= "1" && event.name <= "9") {
-    if (context.inDecisionView || context.activeWorkspace === "decisions") {
+    if (context.inDecisionView) {
       return { type: "decision.select-option", index: Number(event.name) - 1 };
     }
     const workspace = WORKSPACE_BY_DIGIT[event.name];

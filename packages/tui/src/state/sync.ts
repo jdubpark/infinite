@@ -810,7 +810,11 @@ export class LiveSyncEngine {
           this.pollTimers.delete(job.id);
         }
         void this.runPollJob(job).finally(() => {
-          if (this.running) this.scheduleNextPoll(job.id, key, job.intervalMs);
+          if (!this.running) return;
+          const currentJob = this.getPollPlan().find(item => item.id === job.id);
+          if (!currentJob) return;
+          const currentKey = `${currentJob.intervalMs}:${currentJob.teamId ?? ""}:${currentJob.missionId ?? ""}`;
+          this.scheduleNextPoll(job.id, currentKey, currentJob.intervalMs);
         });
       } else if (!this.pollTimers.has(job.id)) {
         this.scheduleNextPoll(job.id, key, job.intervalMs);
@@ -819,6 +823,11 @@ export class LiveSyncEngine {
   }
 
   private scheduleNextPoll(id: PollJobId, key: string, intervalMs: number): void {
+    const existing = this.pollTimers.get(id);
+    if (existing) {
+      this.clearTimer(existing.handle);
+      this.pollTimers.delete(id);
+    }
     if (!this.running) return;
     const handle = this.setTimer(() => {
       this.pollTimers.delete(id);

@@ -41,6 +41,12 @@ The proxy enforces these rules on every request:
 - A push may create or update only granted branches under `refs/heads/`. Tags,
   other ref namespaces, and deletions are refused. Git shows the refusal as
   `! [remote rejected] REF (Infinite GitHub proxy: REASON)`.
+- A push whose command list is empty is not refused. A shallow clone that
+  rejects a push locally (`fetch first`) still sends its `shallow` lines and a
+  flush. The proxy answers with the empty `200` reply of `git-receive-pack`
+  and does not contact GitHub, so Git prints its own rejection instead of
+  `HTTP 403`. A deployed proxy needs a restart from the updated script to
+  answer this way.
 - `gh` reaches GitHub only through the proxy's `POST /gh` broker, and only for
   `gh pr create|view|list|checks|ready|comment|merge` with an allowlist of
   flags. The broker sets `--repo` from the grant. `create`, `ready`, `comment`,

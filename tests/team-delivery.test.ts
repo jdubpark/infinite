@@ -470,6 +470,8 @@ test("a moved README base with no publication is reconciled, rechecked, strongly
     assert.ok(finished.revision > initial.revision, "a moved baseline requires fresh implementation and review evidence");
     assert.equal(finished.baseCommit, movedBase);
     assert.notEqual(finished.headCommit, oldHead);
+    const parents = git(finished.workspace, "rev-list", "--parents", "-n", "1", finished.headCommit!).split(" ");
+    assert.ok(parents.includes(oldHead!) && parents.includes(movedBase), `the final head merges the old head and the moved base: ${parents.join(" ")}`);
     assert.equal(finished.branch, initial.branch);
     assert.equal(finished.pullRequest?.headCommit, finished.headCommit);
     assert.equal(finished.deliveryReceipt, undefined, "PR-only policy never records a merge claim");

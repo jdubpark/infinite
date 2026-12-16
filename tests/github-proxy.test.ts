@@ -175,6 +175,29 @@ test("a gzip push body is inspected after decompression and forwarded compressed
   assert.deepEqual(seen.at(-1)!.body, large);
 });
 
+test("an empty command list gets git-receive-pack's empty reply without reaching GitHub", async () => {
+  const before = seen.length;
+  const bodies = [Buffer.from("0000"), Buffer.concat([pkt(`shallow ${oid("c")}\n`), Buffer.from("0000")])];
+  for (const [body, gzip] of [[bodies[0], false], [bodies[1], false], [gzipSync(bodies[1]), true]] as const) {
+    const result = await send({ method: "POST", path: "/example/product.git/git-receive-pack", auth: basic(pushGrant),
+      headers: { ...receivePack, ...(gzip ? { "content-encoding": "gzip" } : {}) }, body });
+    assert.equal(result.status, 200, result.body);
+    assert.equal(result.headers["content-type"], "application/x-git-receive-pack-result");
+    assert.equal(result.body, "");
+    assert.equal(seen.length, before);
+    assert.deepEqual([logs.at(-1)!.decision, logs.at(-1)!.reason, logs.at(-1)!.status], ["allow", "command-list-empty", 200]);
+  }
+});
+
+test("bytes after an empty command list are refused", async () => {
+  const before = seen.length;
+  const body = Buffer.concat([Buffer.from("0000"), Buffer.from("PACK\0\0\0\x02\0\0\0\0", "latin1")]);
+  const result = await send({ method: "POST", path: "/example/product.git/git-receive-pack", auth: basic(pushGrant), headers: receivePack, body });
+  assert.equal(result.status, 403);
+  assert.match(result.body, /command-list-empty/);
+  assert.equal(seen.length, before);
+});
+
 function bufferedRequest(body: Buffer, chunkSize: number) {
   const req = new PassThrough();
   for (let offset = 0; offset < body.length; offset += chunkSize) req.write(body.subarray(offset, offset + chunkSize));

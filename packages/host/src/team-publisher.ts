@@ -3,6 +3,7 @@ import type { Config } from "./types.js";
 import { mirrorRemoteUrl } from "./project-source.js";
 import { hostGithubGrantEnvironment } from "./github-grants.js";
 import { publishTeamHead } from "./team-workspace.js";
+import { carriedPullRequest } from "./team-prompts.js";
 import { filesystemEntryExists, type TeamKernel } from "./team-kernel.js";
 import { TrackedTaskSet } from "./team-diagnostics.js";
 import type { Stored, TeamServiceOptions } from "./teams.js";
@@ -59,7 +60,7 @@ export class TeamPublisher {
     const failure = run.publication?.failure;
     if (failure?.commit === commit && now < Date.parse(failure.retryAt)) return false;
     const id = run.id, runBranch = run.branch, controller = new AbortController();
-    const checkpoint = run.pullRequest && run.pullRequest.revision !== run.revision ? `${runBranch}-${commit.slice(0, 8)}` : undefined;
+    const checkpoint = (run.pullRequest && run.pullRequest.revision !== run.revision || carriedPullRequest(run)) ? `${runBranch}-${commit.slice(0, 8)}` : undefined;
     this.publishingRuns.add(id);
     this.publicationControllers.set(id, controller);
     let task: Promise<void>;

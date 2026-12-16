@@ -188,6 +188,7 @@ function parseStoredTeam(expectedId: string): (raw: unknown) => Stored {
       || !isOptionalRecordWithTimestamp(run.discovery, "completedAt")
       || !isOptionalRecordWithTimestamp(run.deliveryReceipt, "reportedAt")
       || !isOptionalRecordWithTimestamp(run.pullRequest, "reportedAt")
+      || !isOptionalRecordWithTimestamp(run.observedPullRequest, "reportedAt")
       || !isOptionalRecordWithTimestamp(run.changes, "recordedAt")
       || !isOptionalRecordWithTimestamp(run.assessment, "at")
       || !isOptionalRecord(run.blackboard) || !isOptionalRecord(run.linear)

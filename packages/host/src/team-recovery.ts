@@ -105,7 +105,7 @@ export function recoverableUnattributedResult(stored: Stored, pending: PendingOp
   return true;
 }
 export function deliveryBranchMatches(run: TeamRun, branch: string) {
-  const recorded = pullRequestBranch(run);
+  const recorded = pullRequestBranch(run) ?? (run.delivery?.mode === "merge" ? run.observedPullRequest?.branch : undefined);
   return recorded ? branch === recorded : branch === run.branch || branch === teamDeliveryBranch(run);
 }
 

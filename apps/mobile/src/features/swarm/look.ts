@@ -1,32 +1,18 @@
-import type { Agent, AgentState, RoleCode } from "@infinite/attention/swarm";
+import {
+  MONKEY_COLORS, MONKEY_FURS, monkeyFur, monkeyPixels, STATE_MARK,
+  type AgentState, type MonkeyKind, type PixelGrid, type Rgb,
+} from "@infinite/attention/swarm";
 
 export type Scheme = "light" | "dark";
 export type ThemeTokens = Record<"paper" | "white" | "ink" | "mutedInk" | "rule" | "forest" | "warningSurface" | "warningInk" | "terminalSurface" | "terminalInk", string>;
 
-export const BEE_INK = "#2b2118";
-export const HONEY = "#ffc400";
-export const CROWN = "#ffd24a";
-export const HONEY_POT = { jar: "#f2a51e", rim: "#c47a12", shine: "#fff3c4" } as const;
-
-export const STATE_COLOR: Record<AgentState, string> = {
-  "needs-you": "#ff526e",
-  "in-review": "#78aaff",
-  working: HONEY,
-  waiting: "#9d9db3",
-  queued: "#787889",
-  reported: "#5adc8c",
-  stopped: "#b3a999",
-  fault: "#c84646",
-};
-
-export const ROLE_COLOR: Record<RoleCode, string> = {
-  PM: "#ff8c3c", IC: "#ffd250", SC: "#78dcff", IM: "#a8e05f", IN: "#78ffbe", RV: "#c79bff",
-  EV: "#9fb0ff", DL: "#ff8fd0", PR: "#5fd6c8", MC: "#fff1b8", SO: "#e3d3b0",
-};
+export const rgbHex = (color: Rgb): string => `#${color.map(channel => channel.toString(16).padStart(2, "0")).join("")}`;
+export const BANANA = rgbHex(MONKEY_COLORS.banana);
+export const ALERT = rgbHex(MONKEY_COLORS.alert);
+export const PIXEL_INK = rgbHex(MONKEY_COLORS.eye);
 
 export type SwarmPalette = {
-  canvas: string; card: string; cardHot: string; rule: string; ink: string; mutedInk: string; hot: string; reached: string;
-  cell: string; cellRim: string; cellHot: string; cellHotRim: string; wing: string; wingRim: string;
+  scheme: Scheme; canvas: string; card: string; cardHot: string; rule: string; ink: string; mutedInk: string; hot: string; reached: string;
 };
 
 function channels(hex: string): [number, number, number] {
@@ -41,108 +27,115 @@ export function mix(from: string, to: string, amount: number): string {
 }
 
 export function swarmPalette(tokens: ThemeTokens, scheme: Scheme): SwarmPalette {
-  const alert = STATE_COLOR["needs-you"];
   if (scheme === "light") return {
-    canvas: tokens.paper, card: tokens.white, cardHot: tokens.warningSurface, rule: tokens.rule, ink: tokens.ink, mutedInk: tokens.mutedInk,
+    scheme, canvas: tokens.paper, card: tokens.white, cardHot: tokens.warningSurface, rule: tokens.rule, ink: tokens.ink, mutedInk: tokens.mutedInk,
     hot: tokens.warningInk, reached: tokens.forest,
-    cell: mix(tokens.white, HONEY, 0.14), cellRim: mix(tokens.white, HONEY, 0.5), cellHot: mix(tokens.white, alert, 0.2), cellHotRim: alert,
-    wing: "rgba(126,170,214,0.38)", wingRim: "rgba(52,84,120,0.6)",
   };
   const surface = tokens.terminalSurface, ink = tokens.terminalInk;
   return {
-    canvas: surface, card: mix(surface, ink, 0.07), cardHot: mix(surface, alert, 0.2), rule: mix(surface, ink, 0.2), ink, mutedInk: mix(ink, surface, 0.3),
-    hot: mix(alert, ink, 0.45), reached: STATE_COLOR.reported,
-    cell: surface, cellRim: mix(surface, HONEY, 0.4), cellHot: mix(surface, alert, 0.22), cellHotRim: alert,
-    wing: "rgba(228,233,222,0.3)", wingRim: "rgba(228,233,222,0.7)",
+    scheme, canvas: surface, card: mix(surface, ink, 0.07), cardHot: mix(surface, ALERT, 0.2), rule: mix(surface, ink, 0.2), ink, mutedInk: mix(ink, surface, 0.3),
+    hot: mix(ALERT, ink, 0.45), reached: rgbHex(STATE_MARK.working.color),
   };
 }
 
-export type BeeEyes = "dot" | "wide" | "sleepy" | "glad" | "cross" | "speck";
-export type BeeMouth = "smile" | "gasp" | "flat" | "frown";
-export type BeeWings = "flap" | "rest" | "droop";
-export type BeeMark = "alert" | "honey" | "doze";
-export type BeeLook = { eyes: BeeEyes; mouth: BeeMouth; wings: BeeWings; mark?: BeeMark };
-
-export const BEE_LOOK: Record<AgentState, BeeLook> = {
-  "needs-you": { eyes: "wide", mouth: "gasp", wings: "flap", mark: "alert" },
-  "in-review": { eyes: "dot", mouth: "flat", wings: "rest" },
-  working: { eyes: "dot", mouth: "smile", wings: "flap" },
-  waiting: { eyes: "sleepy", mouth: "flat", wings: "rest", mark: "doze" },
-  queued: { eyes: "speck", mouth: "flat", wings: "rest" },
-  reported: { eyes: "glad", mouth: "smile", wings: "rest", mark: "honey" },
-  stopped: { eyes: "sleepy", mouth: "flat", wings: "droop" },
-  fault: { eyes: "cross", mouth: "frown", wings: "droop" },
-};
-
-export function beeFlaps(agent: Pick<Agent, "state" | "stalled" | "limited">): boolean {
-  return BEE_LOOK[agent.state].wings === "flap" && !agent.stalled && !agent.limited;
+export function markColor(state: AgentState, palette: Pick<SwarmPalette, "scheme" | "ink">): string {
+  return mix(rgbHex(STATE_MARK[state].color), palette.ink, palette.scheme === "light" ? 0.4 : 0.15);
 }
 
-export const CELL_W = 58;
-export const CELL_H = 66;
-const ROW_STEP = CELL_H * 0.75;
+export function furInk(fur: number, palette: Pick<SwarmPalette, "scheme" | "ink">): string {
+  return mix(rgbHex(monkeyFur(fur)), palette.ink, palette.scheme === "light" ? 0.55 : 0.4);
+}
 
-export type Comb = { cells: { x: number; y: number }[]; width: number; height: number };
+export type PixelRun = { x: number; y: number; width: number; height: number; fill: string };
 
-export function combLayout(count: number, width: number): Comb {
-  const wide = Math.max(1, Math.floor(width / CELL_W));
-  const staggered = wide > 1;
-  const narrow = staggered && wide * CELL_W + CELL_W / 2 > width ? wide - 1 : wide;
-  const step = staggered ? ROW_STEP : CELL_H;
-  const cells: Comb["cells"] = [];
-  let row = 0, column = 0, right = 0;
-  for (let index = 0; index < count; index++) {
-    const odd = staggered && row % 2 === 1;
-    const x = column * CELL_W + (odd ? CELL_W / 2 : 0);
-    cells.push({ x, y: row * step });
-    right = Math.max(right, x + CELL_W);
-    column += 1;
-    if (column >= (odd ? narrow : wide)) { column = 0; row += 1; }
+export function pixelRuns(grid: PixelGrid): PixelRun[] {
+  const runs: PixelRun[] = [];
+  let above = new Map<string, PixelRun>();
+  grid.forEach((row, y) => {
+    const line: PixelRun[] = [];
+    let open: PixelRun | undefined;
+    row.forEach((cell, x) => {
+      const fill = cell ? rgbHex(cell) : undefined;
+      if (open && fill === open.fill) { open.width += 1; return; }
+      open = fill ? { x, y, width: 1, height: 1, fill } : undefined;
+      if (open) line.push(open);
+    });
+    const here = new Map<string, PixelRun>();
+    for (const run of line) {
+      const key = `${run.x}/${run.width}/${run.fill}`, tall = above.get(key);
+      if (tall) tall.height += 1;
+      else runs.push(run);
+      here.set(key, tall ?? run);
+    }
+    above = here;
+  });
+  return runs;
+}
+
+export type PixelPath = { fill: string; d: string };
+
+export function pixelPaths(runs: readonly PixelRun[]): PixelPath[] {
+  const paths = new Map<string, string>();
+  for (const run of runs) paths.set(run.fill, `${paths.get(run.fill) ?? ""}M${run.x} ${run.y}h${run.width}v${run.height}h${-run.width}z`);
+  return [...paths].map(([fill, d]) => ({ fill, d }));
+}
+
+export type Sprite = { runs: PixelRun[]; columns: number; rows: number };
+const SPRITES = new Map<string, Sprite>();
+
+export function monkeySprite(kind: MonkeyKind, fur: number, state: AgentState, frame = 0): Sprite {
+  const tint = ((fur % MONKEY_FURS.length) + MONKEY_FURS.length) % MONKEY_FURS.length, phase = ((frame % 4) + 4) % 4;
+  const key = `${kind}/${tint}/${state}/${phase}`;
+  let sprite = SPRITES.get(key);
+  if (!sprite) {
+    const grid = monkeyPixels(kind, monkeyFur(tint), state, phase);
+    sprite = { runs: pixelRuns(grid), columns: Math.max(...grid.map(row => row.length)), rows: grid.length };
+    SPRITES.set(key, sprite);
   }
-  const rows = column === 0 ? row : row + 1;
-  return { cells, width: right, height: rows === 0 ? 0 : (rows - 1) * step + CELL_H };
+  return sprite;
 }
 
-export function cellPath(x: number, y: number, inset = 1.5): string {
-  const left = x + inset, right = x + CELL_W - inset, middle = x + CELL_W / 2;
-  const top = y + inset, bottom = y + CELL_H - inset, upper = y + CELL_H / 4 + inset / 2, lower = y + CELL_H * 0.75 - inset / 2;
-  return `M${middle} ${top}L${right} ${upper}V${lower}L${middle} ${bottom}L${left} ${lower}V${upper}Z`;
-}
+const BLINKS = new Map<AgentState, boolean>();
 
-export const BODY = { cx: CELL_W / 2, cy: 32, rx: 13.5, ry: 12.5 } as const;
-const fixed = (value: number) => Number(value.toFixed(2));
-
-export function stripePath(top: number, bottom: number): string {
-  const half = (y: number) => BODY.rx * Math.sqrt(Math.max(0, 1 - ((y - BODY.cy) / BODY.ry) ** 2));
-  const upper = half(top), lower = half(bottom);
-  const arc = `A${BODY.rx} ${BODY.ry} 0 0 1`;
-  return `M${fixed(BODY.cx - upper)} ${top}H${fixed(BODY.cx + upper)}${arc} ${fixed(BODY.cx + lower)} ${bottom}H${fixed(BODY.cx - lower)}${arc} ${fixed(BODY.cx - upper)} ${top}Z`;
-}
-
-const WING = { rx: 6, ry: 9.5 } as const;
-const WING_POSE = { up: { dx: 12.5, cy: 20.5, tilt: 32 }, droop: { dx: 15.5, cy: 33, tilt: 115 } } as const;
-
-export function wingPath(side: -1 | 1, pose: keyof typeof WING_POSE): string {
-  const { dx, cy, tilt } = WING_POSE[pose];
-  const cx = BODY.cx + side * dx, angle = side * tilt, turn = angle * Math.PI / 180;
-  const ox = WING.ry * Math.sin(turn), oy = WING.ry * Math.cos(turn);
-  const arc = `A${WING.rx} ${WING.ry} ${angle} 1 1`;
-  return `M${fixed(cx + ox)} ${fixed(cy - oy)}${arc} ${fixed(cx - ox)} ${fixed(cy + oy)}${arc} ${fixed(cx + ox)} ${fixed(cy - oy)}Z`;
-}
-
-export const WING_PERIOD_MS = 2800;
-const WING_FOLD = 0.55;
-const WING_BEATS = 5;
-const WING_BEAT = 0.04;
-
-export function wingBeat(phase: 0 | 1): { inputRange: number[]; outputRange: number[] } {
-  const start = phase === 0 ? 0.02 : 0.52;
-  const inputRange = [0, start], outputRange = [1, 1];
-  for (let beat = 0; beat < WING_BEATS; beat++) {
-    inputRange.push(fixed(start + WING_BEAT * (beat + 0.5)), fixed(start + WING_BEAT * (beat + 1)));
-    outputRange.push(WING_FOLD, 1);
+export function spriteBlinks(state: AgentState): boolean {
+  let blinks = BLINKS.get(state);
+  if (blinks === undefined) {
+    const still = JSON.stringify(monkeyPixels("member", monkeyFur(0), state, 0));
+    blinks = [1, 2, 3].some(frame => JSON.stringify(monkeyPixels("member", monkeyFur(0), state, frame)) !== still);
+    BLINKS.set(state, blinks);
   }
-  inputRange.push(1);
-  outputRange.push(1);
-  return { inputRange, outputRange };
+  return blinks;
+}
+
+export const PERCH = { columns: monkeySprite("orchestrator", 0, "working").columns, rows: monkeySprite("orchestrator", 0, "working").rows, gap: 6, text: 98 } as const;
+export const perchWidth = (pixel: number) => PERCH.columns * pixel + PERCH.gap + PERCH.text;
+
+const perchesPerRow = (width: number, pixel: number) => Math.max(1, Math.floor(width / perchWidth(pixel)));
+export const perchSpan = (width: number, pixel: number) => Math.max(1, Math.floor(width / perchesPerRow(width, pixel) / pixel)) * pixel;
+
+export function perchRows<T>(items: readonly T[], width: number, pixel: number): T[][] {
+  const perRow = perchesPerRow(width, pixel);
+  const rows: T[][] = [];
+  for (let start = 0; start < items.length; start += perRow) rows.push(items.slice(start, start + perRow));
+  return rows;
+}
+
+const tone = (value: number) => Math.max(0, Math.min(255, Math.round(value)));
+const shade = (color: Rgb, factor: number): Rgb => [tone(color[0] * factor), tone(color[1] * factor), tone(color[2] * factor)];
+const leafy = (x: number) => x % 17 === 5 || x % 23 === 11;
+
+export function barkRuns(columns: number): PixelRun[] {
+  const top: Rgb[] = [], bottom: Rgb[] = [];
+  for (let x = 0; x < columns; x++) {
+    const bark = MONKEY_COLORS.bark[(x * 7 + (x >> 3)) % MONKEY_COLORS.bark.length]!;
+    top.push(shade(bark, 1.15));
+    bottom.push(bark);
+  }
+  return pixelRuns([top, bottom]);
+}
+
+export function leafRuns(columns: number, phase = 0): PixelRun[] {
+  const runs: PixelRun[] = [];
+  for (let x = 0; x < columns; x++) if (leafy(x)) runs.push({ x, y: 0, width: 1, height: 1, fill: rgbHex(MONKEY_COLORS.leaf[(x + phase) % MONKEY_COLORS.leaf.length]!) });
+  return runs;
 }

@@ -1,7 +1,7 @@
 import { Tabs } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Glyph } from "../../components/Icon";
-import { HiveGlyph } from "../../features/swarm/Bee";
+import { MonkeyGlyph } from "../../features/swarm/Monkey";
 import { theme } from "../../theme";
 
 const TAB_BAR_HEIGHT = 58;
@@ -17,7 +17,7 @@ export default function TabsLayout() {
   }}>
     <Tabs.Screen name="index" options={{ title: "Board", tabBarAccessibilityLabel: "Board", tabBarIcon: ({ focused }) => <Glyph name="stack" size={20} color={focused ? theme.colors.forest : theme.colors.mutedInk} /> }} />
     <Tabs.Screen name="sessions" options={{ title: "Sessions", tabBarAccessibilityLabel: "Sessions inbox", tabBarIcon: ({ focused }) => <Glyph name="terminal" size={20} color={focused ? theme.colors.forest : theme.colors.mutedInk} /> }} />
-    <Tabs.Screen name="swarm" options={{ title: "Swarm", tabBarAccessibilityLabel: "Swarm of agents", tabBarIcon: ({ focused }) => <HiveGlyph size={20} color={focused ? theme.colors.forest : theme.colors.mutedInk} /> }} />
+    <Tabs.Screen name="swarm" options={{ title: "Swarm", tabBarAccessibilityLabel: "Swarm of agents", tabBarIcon: ({ focused }) => <MonkeyGlyph pixel={2} color={focused ? theme.colors.forest : theme.colors.mutedInk} /> }} />
     <Tabs.Screen name="understanding" options={{ title: "Understand", tabBarAccessibilityLabel: "Understand workspaces", tabBarIcon: ({ focused }) => <Glyph name="target" size={20} color={focused ? theme.colors.forest : theme.colors.mutedInk} /> }} />
   </Tabs>;
 }

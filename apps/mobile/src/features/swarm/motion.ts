@@ -1,10 +1,10 @@
-import { createContext, useEffect, useState } from "react";
-import { AccessibilityInfo, Animated, Easing } from "react-native";
-import { WING_PERIOD_MS, wingBeat } from "./look";
+import { createContext, createElement, useEffect, useState, type ReactNode } from "react";
+import { AccessibilityInfo } from "react-native";
 
-export type WingScales = readonly [Animated.AnimatedInterpolation<number>, Animated.AnimatedInterpolation<number>];
+export const FRAME_MS = 400;
+const FRAME_CYCLE = 240;
 
-export const WingBeat = createContext<WingScales | null>(null);
+export const Frame = createContext(0);
 
 export function useReduceMotion(): boolean | undefined {
   const [reduced, setReduced] = useState<boolean>();
@@ -17,17 +17,12 @@ export function useReduceMotion(): boolean | undefined {
   return reduced;
 }
 
-export function useWingBeat(active: boolean): WingScales | null {
-  const [{ clock, scales }] = useState(() => {
-    const value = new Animated.Value(0);
-    const scales: WingScales = [value.interpolate(wingBeat(0)), value.interpolate(wingBeat(1))];
-    return { clock: value, scales };
-  });
+export function FrameClock({ active, children }: { active: boolean; children: ReactNode }) {
+  const [frame, setFrame] = useState(0);
   useEffect(() => {
     if (!active) return;
-    const loop = Animated.loop(Animated.timing(clock, { toValue: 1, duration: WING_PERIOD_MS, easing: Easing.linear, useNativeDriver: true, isInteraction: false }));
-    loop.start();
-    return () => { loop.stop(); clock.setValue(0); };
-  }, [active, clock]);
-  return active ? scales : null;
+    const timer = setInterval(() => setFrame(value => (value + 1) % FRAME_CYCLE), FRAME_MS);
+    return () => clearInterval(timer);
+  }, [active]);
+  return createElement(Frame.Provider, { value: active ? frame : 0 }, children);
 }

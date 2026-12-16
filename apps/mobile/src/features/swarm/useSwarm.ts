@@ -1,15 +1,16 @@
 import { useMemo } from "react";
-import { buildSwarm, type SwarmInput, type SwarmMission, type SwarmTeam } from "@infinite/attention/swarm";
+import { buildSwarm, type SwarmInput, type SwarmMission } from "@infinite/attention/swarm";
 import { api, ApiError, listSessions, type Connection, type Me, type SessionRow } from "../../api/client";
 import { useLive } from "../../api/useLive";
 import { usePoll } from "../../api/usePoll";
 import type { ProductGoal } from "../teams/model";
-import { swarmSessions, type SwarmRoutine } from "./model";
+import { swarmSessions, type SwarmRoutine, type SwarmTeamRow } from "./model";
 
 export type SwarmMe = Me & { providerCapabilities?: SwarmInput["providerCapabilities"]; missions?: { enabled: boolean } };
 
 const NO_GOALS: ProductGoal[] = [];
 const NO_MISSIONS: SwarmMission[] = [];
+const NO_TEAMS: SwarmTeamRow[] = [];
 
 async function readRoutines(connection: Connection): Promise<SwarmRoutine[] | null> {
   try {
@@ -36,12 +37,12 @@ export function useSwarm(connection: Connection) {
   });
   const me = host.data?.me;
   const hasTeams = Boolean(me?.teams), hasGoals = Boolean(me?.goals), hasMissions = Boolean(me?.missions?.enabled);
-  const teams = useLive<SwarmTeam[] | null>(connection, {
+  const teams = useLive<SwarmTeamRow[] | null>(connection, {
     topics: ["teams"],
     intervalMs: 4000,
     deps: [hasTeams],
-    load: () => hasTeams ? api<{ teams: SwarmTeam[] }>(connection, "/teams?view=list").then(value => value.teams) : Promise.resolve(null),
-    select: (topic, payload) => topic === "teams" && Array.isArray((payload as { teams?: unknown }).teams) ? (payload as { teams: SwarmTeam[] }).teams : undefined,
+    load: () => hasTeams ? api<{ teams: SwarmTeamRow[] }>(connection, "/teams?view=list").then(value => value.teams) : Promise.resolve(null),
+    select: (topic, payload) => topic === "teams" && Array.isArray((payload as { teams?: unknown }).teams) ? (payload as { teams: SwarmTeamRow[] }).teams : undefined,
   });
   const missions = usePoll(async () => ({
     asked: hasMissions,
@@ -65,6 +66,7 @@ export function useSwarm(connection: Connection) {
 
   return {
     model,
+    teams: loaded ? teamList ?? NO_TEAMS : NO_TEAMS,
     me,
     at,
     goals: standing.data?.goals ?? NO_GOALS,

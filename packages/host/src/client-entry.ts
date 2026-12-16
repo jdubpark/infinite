@@ -48,6 +48,7 @@ infinite start [--project ID] "task"
 infinite mission status ID [--json] | mission progress ID [--after CURSOR] [--json] | mission watch ID [--json]
 infinite mission answer ID DECISION_ID TEXT | steer ID TEXT | pause|resume|cancel ID
 infinite board [--project ID]
+infinite swarm [TEAM_ID] [--json]
 infinite team start [OBJECTIVE] [--prd FILE] [--provider PROVIDER]
 infinite routine create --file FILE [--request-id UUID] [--json]
 infinite routine list [--json] | status ID [--json]

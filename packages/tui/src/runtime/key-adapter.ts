@@ -684,7 +684,21 @@ export function adaptInputEvent(
     if (overlay.kind === "confirm") return adaptConfirmOverlay(overlay, event);
     if (overlay.kind === "palette") return adaptPaletteOverlay(overlay, event);
     if (overlay.kind === "help") return adaptHelpOverlay(event);
-    if (overlay.kind === "decision-inline") return adaptDecisionInlineOverlay(state, event, options);
+    if (overlay.kind === "decision-inline") {
+      if (state.focus === "composer") {
+        if (event.type === "key" && event.name === "escape" && isPlainKey(event)) {
+          return [{ kind: "store", action: { type: "set-focus-area", focus: "navigation" } }];
+        }
+        if (event.type === "key" && isCtrlKey(event, "c")) {
+          return [
+            { kind: "store", action: { type: "pop-overlay" } },
+            { kind: "store", action: { type: "set-focus-area", focus: "navigation" } },
+          ];
+        }
+      } else {
+        return adaptDecisionInlineOverlay(state, event, options);
+      }
+    }
     if (overlay.kind === "slash" || overlay.kind === "mention") {
       const handled = adaptPickerOverlay(overlay, event);
       if (handled !== null) return handled;

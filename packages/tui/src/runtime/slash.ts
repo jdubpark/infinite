@@ -1,6 +1,6 @@
 import type { ThemePreference } from "../theme/tokens.js";
 import { activeQueueDecision, decisionTargetKey } from "../state/decision-queue.js";
-import { canPerformMutation, currentDeepView } from "../state/store.js";
+import { canPerformMutation, currentDeepView, topOverlay } from "../state/store.js";
 import type {
   BeginMutationInput,
   DeviceRole,
@@ -487,7 +487,7 @@ export function planSlashExecution(
             provider: parsed.name,
             projectId,
             title,
-            generatedTitle: cleanedArgsText.length === 0,
+            ...(cleanedArgsText.length === 0 ? { generatedTitle: true } : {}),
             nativeArgs,
           },
         },
@@ -802,12 +802,50 @@ export type ComposerMutationPlan =
     }
   | { ok: false; message: string };
 
+function planDecisionAnswerMutation(
+  state: WorkbenchState,
+  active: WorkbenchState["decisions"]["decisions"][number],
+  text: string,
+  requestId: string,
+  now: number,
+): ComposerMutationPlan {
+  if (active.kind === "session" && active.terminalOnly) {
+    return { ok: false, message: "Terminal-only prompt requires native terminal attach." };
+  }
+  const kind = active.kind === "session" ? "session-answer" : "decision-answer";
+  const gate = canPerformMutation(state, kind, active.kind);
+  if (!gate.allowed) return { ok: false, message: gate.reason ?? "Decision answer blocked." };
+  const path = active.answerPath.startsWith("/api/") ? active.answerPath.slice(4) : active.answerPath;
+  return {
+    ok: true,
+    mutation: {
+      targetKey: decisionTargetKey(active.key),
+      kind,
+      path,
+      method: "POST",
+      ...(active.kind === "session"
+        ? { promptId: active.prompt.id }
+        : { revision: active.revision, decisionId: active.decision.id }),
+      decisionKind: active.kind,
+      payload: active.kind === "session" ? { promptId: active.prompt.id, text } : { revision: active.revision, text },
+      requestId,
+      now,
+    },
+  };
+}
+
 export function planComposerMutation(
   state: WorkbenchState,
   text: string,
   requestId: string,
   now: number,
 ): ComposerMutationPlan {
+  const overlay = topOverlay(state);
+  if (overlay?.kind === "decision-inline") {
+    const matched = state.decisions.decisions.find(item => item.key === overlay.decisionKey);
+    if (!matched) return { ok: false, message: "Selected decision is no longer open." };
+    return planDecisionAnswerMutation(state, matched, text, requestId, now);
+  }
   const deep = currentDeepView(state);
   if (deep?.kind === "session") {
     const gate = canPerformMutation(state, "session-answer");
@@ -864,26 +902,7 @@ export function planComposerMutation(
   if (state.activeWorkspace === "decisions") {
     const active = activeQueueDecision(state.decisions);
     if (!active) return { ok: false, message: "No active decision selected." };
-    const kind = active.kind === "session" ? "session-answer" : "decision-answer";
-    const gate = canPerformMutation(state, kind, active.kind);
-    if (!gate.allowed) return { ok: false, message: gate.reason ?? "Decision answer blocked." };
-    const path = active.answerPath.startsWith("/api/") ? active.answerPath.slice(4) : active.answerPath;
-    return {
-      ok: true,
-      mutation: {
-        targetKey: decisionTargetKey(active.key),
-        kind,
-        path,
-        method: "POST",
-        ...(active.kind === "session"
-          ? { promptId: active.prompt.id }
-          : { revision: active.revision, decisionId: active.decision.id }),
-        decisionKind: active.kind,
-        payload: active.kind === "session" ? { promptId: active.prompt.id, text } : { revision: active.revision, text },
-        requestId,
-        now,
-      },
-    };
+    return planDecisionAnswerMutation(state, active, text, requestId, now);
   }
   const projectId = state.activeProjectId ?? state.projects[0]?.id ?? null;
   if (!projectId) return { ok: false, message: "Select a project first." };
@@ -928,19 +947,19 @@ export function planComposerMutation(
   }
   const gate = canPerformMutation(state, "session-create");
   if (!gate.allowed) return { ok: false, message: gate.reason ?? "Session creation blocked." };
+  const sessionProjectId = resolveTeamProjectId(state, projectId) ?? projectId;
   return {
     ok: true,
     mutation: {
-      targetKey: `composer:board:${projectId}:session`,
+      targetKey: `composer:board:${sessionProjectId}:session`,
       kind: "session-create",
       path: "/sessions",
       method: "POST",
       payload: {
         provider: "claude",
-        projectId,
+        projectId: sessionProjectId,
         title: deriveTitle(text, "claude session"),
-        generatedTitle: false,
-        nativeArgs: [text],
+        prompt: text,
       },
       requestId,
       now,

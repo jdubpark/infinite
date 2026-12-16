@@ -15,6 +15,7 @@ import {
   filterSlashCommands,
   parseMentions,
   parseSlashCommand,
+  planComposerMutation,
   planSlashExecution,
   stripScopeMentions,
 } from "../packages/tui/src/runtime/slash.js";
@@ -113,6 +114,7 @@ function makeMockApi(options: {
   decisions?: DecisionQueueSnapshot;
   sessions?: unknown[];
   delayMs?: number;
+  onGet?: (path: string) => Promise<unknown> | unknown;
   onPost?: (path: string, body: unknown, attempt: number) => Promise<unknown> | unknown;
 } = {}): { api: WorkbenchApi; requests: RecordedRequest[] } {
   const requests: RecordedRequest[] = [];
@@ -158,6 +160,10 @@ function makeMockApi(options: {
           return (await options.onPost(path, body, attempt)) as T;
         }
         return { ok: true, id: `created-${attempt}` } as T;
+      }
+      if (options.onGet) {
+        const custom = await options.onGet(path);
+        if (custom !== undefined) return custom as T;
       }
       if (path === "/board") return (options.board ?? { items: [] }) as T;
       if (path === "/decision-queue" || path === "/decisions") return (options.decisions ?? { decisions: [] }) as T;
@@ -756,22 +762,9 @@ test("tui-bridge gates TTY cleanly, handles unpaired TTY hint, normalizes /resou
   const tempDir = mkdtempSync(join(tmpdir(), "infinite-tui-bridge-"));
   try {
     const missingConfig = join(tempDir, "client.json");
-    const nonTtyHandled = await handleBareTtyEntry([], {
-      stdin: { isTTY: false },
-      stdout: { isTTY: false, write: () => true },
-      configPath: missingConfig,
-      env: {},
-    });
-    assert.equal(nonTtyHandled, false);
-
+    assert.equal(await handleBareTtyEntry([], { stdin: { isTTY: false }, stdout: { isTTY: false, write: () => true }, configPath: missingConfig, env: {} }), false);
     let printed = "";
-    const unpairedHandled = await handleBareTtyEntry([], {
-      stdin: { isTTY: true },
-      stdout: { isTTY: true, write: chunk => { printed += chunk; return true; } },
-      configPath: missingConfig,
-      env: {},
-    });
-    assert.equal(unpairedHandled, true);
+    assert.equal(await handleBareTtyEntry([], { stdin: { isTTY: true }, stdout: { isTTY: true, write: chunk => { printed += chunk; return true; } }, configPath: missingConfig, env: {} }), true);
     assert.equal(printed, `${formatUnpairedTtyHint(missingConfig)}\n`);
     assert.ok(printed.includes("infinite pair https://HOST --token-file FILE"));
     assert.ok(printed.includes("infinite --help"));
@@ -781,18 +774,9 @@ test("tui-bridge gates TTY cleanly, handles unpaired TTY hint, normalizes /resou
   }
 
   assert.deepEqual(parseOpenTarget(["decisions"]), { workspace: "decisions" });
-  assert.deepEqual(parseOpenTarget(["team", "team-7"], { "--logs": true }), {
-    workspace: "board",
-    deepView: { kind: "team", teamId: "team-7", tab: "live" },
-  });
-  assert.deepEqual(parseOpenTarget(["mission", "m-9"]), {
-    workspace: "board",
-    deepView: { kind: "mission", missionId: "m-9" },
-  });
-  assert.deepEqual(parseOpenTarget(["session", "s-3"]), {
-    workspace: "sessions",
-    deepView: { kind: "session", sessionId: "s-3", tab: "chat" },
-  });
+  assert.deepEqual(parseOpenTarget(["team", "team-7"], { "--logs": true }), { workspace: "board", deepView: { kind: "team", teamId: "team-7", tab: "live" } });
+  assert.deepEqual(parseOpenTarget(["mission", "m-9"]), { workspace: "board", deepView: { kind: "mission", missionId: "m-9" } });
+  assert.deepEqual(parseOpenTarget(["session", "s-3"]), { workspace: "sessions", deepView: { kind: "session", sessionId: "s-3", tab: "chat" } });
 
   const parsedDecisions = parseClientArgs(["decisions", "--project", "g1", "--no-mouse"]);
   assert.equal(parsedDecisions.command, "decisions");
@@ -804,66 +788,177 @@ test("tui-bridge gates TTY cleanly, handles unpaired TTY hint, normalizes /resou
   assert.deepEqual(parsedOpen.args, ["team", "team-7"]);
 
   const config: ClientConfig = { origin: "https://example.invalid", token: "a".repeat(40) };
+  const fakeCfg = "/home/dev/.config/infinite/client.json";
+  const nonTtyGate = { stdin: { isTTY: false }, stdout: { isTTY: false }, env: {} };
   let launchedOptions: unknown = null;
-  await handleTuiClientCommand(
-    "open",
-    ["team", "team-7"],
-    { "--no-mouse": true },
-    config,
-    clientApi,
-    "/home/dev/.config/infinite/client.json",
-    { stdin: { isTTY: true }, stdout: { isTTY: true }, env: {} },
-    async opts => {
-      launchedOptions = opts;
-      return {
-        exitReason: "quit",
-        receipt: "Detached from team team-7. Reopen: infinite team watch team-7",
-        finalState: makeLiveState(),
-        framesRendered: 1,
-      };
-    },
-  );
+  await handleTuiClientCommand("open", ["team", "team-7"], { "--no-mouse": true }, config, clientApi, fakeCfg, { stdin: { isTTY: true }, stdout: { isTTY: true }, env: {} }, async opts => {
+    launchedOptions = opts;
+    return { exitReason: "quit", receipt: "Detached from team team-7. Reopen: infinite team watch team-7", finalState: makeLiveState(), framesRendered: 1 };
+  });
   assert.ok(launchedOptions);
   assert.deepEqual((launchedOptions as { initialDeepView?: unknown }).initialDeepView, { kind: "team", teamId: "team-7", tab: "board" });
   assert.equal((launchedOptions as { mouse?: boolean }).mouse, false);
 
-  await assert.rejects(
-    () => handleTuiClientCommand(
-      "open",
-      ["board"],
-      {},
-      config,
-      clientApi,
-      "/home/dev/.config/infinite/client.json",
-      { stdin: { isTTY: false }, stdout: { isTTY: false }, env: {} },
-    ),
-    /requires an interactive terminal/,
-  );
+  await assert.rejects(() => handleTuiClientCommand("open", ["board"], {}, config, clientApi, fakeCfg, nonTtyGate), /requires an interactive terminal/);
 
   const capturedLogs: string[] = [];
   const origLog = console.log;
   console.log = (...args: unknown[]) => { capturedLogs.push(args.join(" ")); };
   try {
-    await handleTuiClientCommand(
-      "decisions",
-      [],
-      {},
-      config,
-      clientApi,
-      "/home/dev/.config/infinite/client.json",
-      { stdin: { isTTY: false }, stdout: { isTTY: false }, env: {} },
-    );
-    await handleTuiClientCommand(
-      "swarm",
-      [],
-      {},
-      config,
-      clientApi,
-      "/home/dev/.config/infinite/client.json",
-      { stdin: { isTTY: false }, stdout: { isTTY: false }, env: {} },
-    );
+    await handleTuiClientCommand("decisions", [], {}, config, clientApi, fakeCfg, nonTtyGate);
+    await handleTuiClientCommand("swarm", [], {}, config, clientApi, fakeCfg, nonTtyGate);
   } finally {
     console.log = origLog;
   }
   assert.deepEqual(capturedLogs, ["No open decisions.", "No active swarm units."]);
+});
+
+test("session-create omits generatedTitle unless true, resolves repo projectId, and sends prompt from Board composer", () => {
+  const liveState = makeLiveState({
+    activeProjectId: "proj-1",
+    projects: [{ id: "proj-1", name: "Alpha", repoProjectIds: ["repo-1"] }],
+  });
+  const slashWithPrompt = planSlashExecution("/claude Inspect repo", liveState);
+  assert.equal(slashWithPrompt.kind, "mutation");
+  if (slashWithPrompt.kind === "mutation") {
+    assert.equal(slashWithPrompt.mutation.payload.projectId, "repo-1");
+    assert.equal("generatedTitle" in slashWithPrompt.mutation.payload, false);
+    assert.deepEqual(slashWithPrompt.mutation.payload.nativeArgs, ["Inspect", "repo"]);
+  }
+  const slashEmpty = planSlashExecution("/claude", liveState);
+  assert.equal(slashEmpty.kind, "mutation");
+  if (slashEmpty.kind === "mutation") {
+    assert.equal(slashEmpty.mutation.payload.generatedTitle, true);
+  }
+  const sessionModeState: WorkbenchState = {
+    ...liveState,
+    board: { ...liveState.board, composerMode: "session" },
+  };
+  const boardSession = planComposerMutation(sessionModeState, "Check tests", "req-1", 1000);
+  assert.equal(boardSession.ok, true);
+  if (boardSession.ok) {
+    assert.equal(boardSession.mutation.path, "/sessions");
+    assert.equal(boardSession.mutation.payload.projectId, "repo-1");
+    assert.equal(boardSession.mutation.payload.prompt, "Check tests");
+    assert.equal("generatedTitle" in boardSession.mutation.payload, false);
+    assert.equal("nativeArgs" in boardSession.mutation.payload, false);
+  }
+});
+
+test("decision-inline overlay supports c custom answer typing, Escape unfocus, submit routing, and auto-pop", async () => {
+  const stdin = new MockTtyInput();
+  const stdout = new MockTtyOutput(100, 30);
+  const abort = new AbortController();
+  const teamDecision: QueueDecision = {
+    kind: "team",
+    key: "team:team-1:decision:q-1",
+    since: "2026-12-16T00:00:00Z",
+    origin: { id: "team-1", title: "Alpha team", projectId: "repo-1" },
+    answerPath: "/teams/team-1/answer/q-1",
+    revision: 4,
+    decision: { id: "q-1", question: "Pick rollout?", options: ["A", "B"], createdAt: "2026-12-16T00:00:00Z" },
+  };
+  const board: BoardSnapshot = {
+    items: [{
+      kind: "team", id: "team-1", title: "Alpha team", groupId: "proj-1", projectName: "Alpha",
+      column: "needs-input", status: "waiting", detail: "Pick rollout?",
+      createdAt: "2026-12-16T00:00:00Z", updatedAt: "2026-12-16T00:00:00Z",
+    }],
+  };
+  const { api, requests } = makeMockApi({ board, decisions: { decisions: [teamDecision] } });
+  let latestState: WorkbenchState | null = null;
+  const runPromise = runWorkbenchLoop({
+    api, stdin, stdout, role: "owner", activeProjectId: "proj-1",
+    projects: [{ id: "proj-1", name: "Alpha", repoProjectIds: ["repo-1"] }],
+    probeAppearance: false, syncEnabled: true, installSignalHandlers: false, signal: abort.signal,
+    onStateChange: next => { latestState = next; },
+  });
+  try {
+    await waitForCondition(() => Boolean(latestState?.freshness.mutationsAllowed && latestState.board.snapshot.items.length === 1 && latestState.decisions.decisions.length === 1));
+    stdin.send("a");
+    await waitForCondition(() => latestState?.overlays.at(-1)?.kind === "decision-inline");
+    stdin.send("c");
+    await waitForCondition(() => latestState?.focus === "composer");
+    stdin.send("\x1b");
+    await waitForCondition(() => latestState?.focus === "navigation" && latestState.overlays.at(-1)?.kind === "decision-inline");
+    stdin.send("c");
+    await waitForCondition(() => latestState?.focus === "composer");
+    stdin.send("Use option B\r");
+    await waitForCondition(() => requests.some(r => r.path === "/teams/team-1/answer/q-1"));
+    assert.equal(requests.some(r => r.path === "/missions"), false);
+    const answerPost = requests.find(r => r.path === "/teams/team-1/answer/q-1")!;
+    assert.equal((answerPost.body as Record<string, unknown>).revision, 4);
+    assert.equal((answerPost.body as Record<string, unknown>).text, "Use option B");
+    await waitForCondition(() => latestState?.overlays.length === 0 && latestState.focus === "navigation");
+    stdin.send("q");
+    await runPromise;
+  } finally {
+    abort.abort();
+    await runPromise.catch(() => {});
+  }
+});
+
+test("composer unlocks cleanly when pre-send revision lookup fails or mutation-begin is refused", async () => {
+  const stdin = new MockTtyInput();
+  const stdout = new MockTtyOutput(100, 30);
+  const abort = new AbortController();
+  let getTeamCalls = 0;
+  let releaseDelayedGet!: () => void;
+  const { api, requests } = makeMockApi({
+    async onGet(path) {
+      if (path === "/teams/team-9") {
+        getTeamCalls += 1;
+        if (getTeamCalls === 1) {
+          const err = new Error("Host busy") as Error & { status?: number };
+          err.status = 503;
+          throw err;
+        }
+        if (getTeamCalls === 2) {
+          await new Promise<void>(resolve => { releaseDelayedGet = resolve; });
+          return { revision: 3 };
+        }
+        return { revision: 3 };
+      }
+      return undefined;
+    },
+  });
+  let latestState: WorkbenchState | null = null;
+  const runPromise = runWorkbenchLoop({
+    api, stdin, stdout,
+    initialWorkspace: "board", initialDeepView: { kind: "team", teamId: "team-9", tab: "overview" },
+    role: "owner", activeProjectId: "proj-1",
+    projects: [{ id: "proj-1", name: "Alpha", repoProjectIds: ["repo-1"] }],
+    probeAppearance: false, syncEnabled: true, installSignalHandlers: false, signal: abort.signal,
+    onStateChange: next => { latestState = next; },
+  });
+  try {
+    await waitForCondition(() => Boolean(latestState?.freshness.mutationsAllowed));
+    stdin.send("i");
+    stdin.send("Focus");
+    stdin.send("\r");
+    await waitForCondition(() => getTeamCalls === 1 && latestState?.statusMessage?.includes("Host busy") === true);
+    assert.equal(requests.some(r => r.path === "/teams/team-9/steer"), false);
+    stdin.send(" tests");
+    stdin.send("\r");
+    await waitForCondition(() => getTeamCalls === 2);
+    stdin.send("\x1b[O");
+    await waitForCondition(() => latestState?.freshness.mutationsAllowed === false);
+    releaseDelayedGet();
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(requests.some(r => r.path === "/teams/team-9/steer"), false);
+    stdin.send("\x1b[I");
+    await waitForCondition(() => Boolean(latestState?.freshness.mutationsAllowed));
+    stdin.send(" now\r");
+    await waitForCondition(() => requests.some(r => r.path === "/teams/team-9/steer"));
+    const steerPost = requests.find(r => r.path === "/teams/team-9/steer")!;
+    assert.equal((steerPost.body as Record<string, unknown>).revision, 3);
+    assert.equal((steerPost.body as Record<string, unknown>).text, "Focus tests now");
+    stdin.send("\x1b");
+    await new Promise(resolve => setTimeout(resolve, 40));
+    stdin.send("q");
+    await runPromise;
+  } finally {
+    abort.abort();
+    await runPromise.catch(() => {});
+  }
 });

@@ -75,11 +75,11 @@ Running `infinite` with no arguments in an interactive terminal opens the Board 
 ### Keybindings
 
 - `1` through `5` switch between `Board`, `Decisions`, `Swarm`, `Sessions`, and `System`.
-- `Ctrl+K` opens the command palette. `?` toggles keybinding help. `[` toggles the project rail.
+- `Ctrl+K` opens the command palette. `?` toggles keybinding help. `Ctrl+B` toggles the project rail.
 - `j`, `k`, `Up`, and `Down` move selection. `Enter` opens the selected item or detail view. `Esc` returns up the navigation stack or closes overlays.
 - `/` focuses the composer and opens slash completion. `i` focuses the composer. `Shift+Enter` inserts a newline in the composer, and `Enter` submits the current action or steer text.
 - `Ctrl+G` hands off the selected session to a full native PTY attachment (press `Ctrl+]` to return to the workbench). `Ctrl+Y` opens the current detail document in `$PAGER`. `y` copies the active selection or command via OSC 52.
-- In the Decision Queue, `1` through `9` choose an option, `Shift+A` approves, `Shift+R` rejects, `o` opens the source context, and `Tab` switches between the queue list and answer panel. Destructive permission prompts block single-key approval and require typing `allow` followed by `Enter`.
+- In the Decision Queue, `1` through `9` choose an option, `r` selects the recommendation, `Enter` submits, `c` opens a custom answer, `t` hands off terminal-only prompts, `o` opens the source context, and `Shift+A` starts destructive confirmation (`allow` followed by `Enter`).
 - `q` or double `Ctrl+C` exits cleanly, restores the terminal, and prints a one-line normal-screen receipt with the command to reopen the current view.
 
 ### Slash commands

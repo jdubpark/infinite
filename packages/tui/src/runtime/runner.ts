@@ -303,6 +303,8 @@ function defaultOpenPager(content: { title: string; text: string }, env: Record<
 }
 
 function activeComposerScopeKey(state: WorkbenchState): string {
+  const overlay = topOverlay(state);
+  if (overlay?.kind === "decision-inline") return `decision:${overlay.decisionKey}`;
   const deep = currentDeepView(state);
   if (deep?.kind === "session") return `session:${deep.sessionId}`;
   if (deep?.kind === "team") return `team:${deep.teamId}`;
@@ -573,7 +575,15 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
       if (composerRequestTargets.delete(entry.requestId)) composer.confirmDelivered(entry.requestId);
       dispatch({ type: "mutation-resolve", targetKey: entry.targetKey, requestId: entry.requestId, now: now(), result });
       if (entry.kind === "decision-answer" || entry.kind === "session-answer") {
-        if (entry.targetKey.startsWith("decision:")) dispatch({ type: "decision-mark-answered", decisionKey: entry.targetKey.slice(9) });
+        if (entry.targetKey.startsWith("decision:")) {
+          const decisionKey = entry.targetKey.slice(9);
+          dispatch({ type: "decision-mark-answered", decisionKey });
+          const overlay = topOverlay(state);
+          if (overlay?.kind === "decision-inline" && overlay.decisionKey === decisionKey) {
+            dispatch({ type: "pop-overlay" });
+            if (state.focus === "composer") dispatch({ type: "set-focus-area", focus: "navigation" });
+          }
+        }
         setStatus(entry.path.endsWith("/input") ? `Delivered to terminal ${formatClock(now())} · agent execution unconfirmed` : "Answer submitted.");
       } else setStatus(`Confirmed (${entry.requestId.slice(0, 8)}).`);
       scheduler.requestFrame();
@@ -706,18 +716,30 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
     const planned = planComposerMutation(state, submitted.text, submitted.requestId, now());
     if (!planned.ok) { composer.confirmRefused(submitted.requestId); setStatus(planned.message); return; }
     composerRequestTargets.set(submitted.requestId, planned.mutation.targetKey);
+    const releaseUnstartedSubmit = (targetKey: string, requestId: string) => {
+      if (state.mutations.entries[targetKey]?.requestId !== requestId) {
+        composerRequestTargets.delete(requestId);
+        composer.confirmRefused(requestId);
+      }
+    };
     if (planned.needsRevision) {
       void resolveMissingRevision(options.api, planned.needsRevision.targetKind, planned.needsRevision.id, loopAbort.signal).then(
-        revision => dispatch({ type: "mutation-begin", mutation: { ...planned.mutation, revision } }),
+        revision => {
+          if (exited) return;
+          dispatch({ type: "mutation-begin", mutation: { ...planned.mutation, revision } });
+          releaseUnstartedSubmit(planned.mutation.targetKey, submitted.requestId);
+        },
         err => {
-          const status = readHttpErrorStatus(err);
-          if (status !== undefined && status >= 400 && status < 500) { composerRequestTargets.delete(submitted.requestId); composer.confirmRefused(submitted.requestId); }
+          if (exited) return;
+          composerRequestTargets.delete(submitted.requestId);
+          composer.confirmRefused(submitted.requestId);
           setStatus(readErrorText(err));
         },
       );
       return;
     }
     dispatch({ type: "mutation-begin", mutation: planned.mutation });
+    releaseUnstartedSubmit(planned.mutation.targetKey, submitted.requestId);
   };
 
   const handleConfirmOverlaySubmit = (overlay: Extract<OverlayState, { kind: "confirm" }>) => {

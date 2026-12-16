@@ -18,6 +18,7 @@ import { DEFAULT_HOOKS } from "../packages/host/src/config.js";
 import { SPRITE_MEMBER_ROLES, SPRITE_SCRATCH } from "../packages/host/src/sprites/member-types.js";
 import { entryCommand, reportCommand } from "../packages/host/src/team-prompt-sections.js";
 import { teamPrompt } from "../packages/host/src/team-prompts.js";
+import { HOST_PATH } from "../packages/host/src/team-context-pack.js";
 import type { TeamLineup, TeamMember, TeamRun, TeamTask } from "../packages/host/src/team-types.js";
 import type { Stored, TeamServiceOptions } from "../packages/host/src/teams.js";
 import type { Provider, Session } from "../packages/host/src/types.js";
@@ -247,7 +248,7 @@ for (const source of ["project context", "team context", "member prompt"] as con
     assert.equal(f.calls.some(call => call.url.endsWith("/fork")), false);
     const hostContext = JSON.parse(readFileSync(join(member.cwd, ".git", "infinite-team-context.json"), "utf8"));
     assert.equal(hostContext.scratchDirectory, member.scratchDirectory);
-    assert.equal(hostContext.feedback, member.contextFeedback ?? null);
+    assert.equal(hostContext.feedback, source === "team context" ? `Inspect ${HOST_PATH} read-only.` : null);
   });
 
 test("the launcher rechecks owner context after a golden hold and refuses credentials before saving placement", async t => {

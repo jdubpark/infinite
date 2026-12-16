@@ -51,6 +51,7 @@ function normalized(text: string, f: Fixture): string {
     .split(dirname(f.config.stateDir)).join("<root>")
     .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, value => place("id", value))
     .replace(/\b[0-9a-f]{40}\b/g, value => place("commit", value))
+    .replace(/"packHash": "[0-9a-f]{64}"/g, '"packHash": "<hash>"')
     .replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z/g, "<time>");
 }
 
@@ -229,7 +230,7 @@ test("a launch records its sizes and sends what it sent before", async () => {
 
     const contextText = readFileSync(join(cwd, ".git", "infinite-team-context.json"), "utf8");
     const context = JSON.parse(contextText) as Record<string, unknown>;
-    assert.equal(context.schemaVersion, 1);
+    assert.equal(context.schemaVersion, 2);
     assert.ok("memberReports" in context);
     const launchPrompt = f.launches.at(-1)!.prompt;
     for (const text of [contextText, launchPrompt]) assert.equal(/promptBytes|contextBytes|context_bytes/.test(text), false);

@@ -9,6 +9,8 @@ import type { LaunchResult } from "./sprites/launch-operation.js";
 import type { LaunchOwner } from "./sprites/launch-store.js";
 import { admissionSessions } from "./sprites/member-liveness.js";
 import { randomUUID } from "node:crypto";
+import { deliveredContextPack } from "./context-pack-text.js";
+import { buildContextPack, CONTEXT_PACK_LIMITS, contextPackSources, finishContextPack, hostPathRoots } from "./team-context-pack.js";
 import { join } from "node:path";
 import type { TeamLaunchScope, WorkerState } from "./types.js";
 import { TeamStopRefused, type Manager } from "./manager.js";
@@ -725,6 +727,7 @@ export class TeamLauncher {
       const taskTrack = member.role === "implementer" ? run.tasks.find(task => task.id === member.taskId)?.track : undefined;
       if (refreshMemberPromptForLaunch(stored, member, run.provider, taskTrack ?? run.brief?.track)) this.host.save(stored);
     }
+    let hostPack: object | undefined;
     if (!operation && !this.host.hasLaunch(member) && member.role !== "permission-coordinator") {
       const configuredProject = stored.run.handoff?.project ?? this.host.config.projects.find(project => project.id === stored.run.projectId)?.team;
       const intentContext = member.role === "intent-checker" ? this.host.intentChecks.context(stored, member) : member.role === "evaluator" ? this.host.verdicts.context(stored, member) : member.role === "judge" ? this.host.replays.judgeContext(stored, member) : undefined; if (intentContext === null) { if (undoSwitch()) this.host.save(stored); return; }
@@ -738,23 +741,42 @@ export class TeamLauncher {
         try { attachMemberScratchPrompt(stored, member, () => prepareMemberScratch(run.workspace, member.memberId)); }
         catch (error) { if (undoSwitch()) this.host.save(stored); throw error; }
       }
-      const context = { ...(intentContext ?? teamContext(stored.run, member.contextFeedback, configuredProject, member.role, this.host.permissionRecoveryHistory(stored.run), member.role === "project-manager" ? plannerMemoryForRun(this.host.options?.memory, stored.run) : undefined)), ...readContext, ...(digest ? { entries: digest } : {}), ...(member.role === "judge" ? {} : { assignment: assignment(member, true) }), memberBaseCommit: member.baseCommit, scratchDirectory: member.scratchDirectory };
+      const context = { ...(intentContext ?? teamContext(stored.run, member.contextFeedback, configuredProject, member.role, this.host.permissionRecoveryHistory(stored.run), member.role === "project-manager" ? plannerMemoryForRun(this.host.options?.memory, stored.run) : undefined)), ...readContext, ...(digest ? { entries: digest } : {}), ...(member.role === "judge" ? {} : { assignment: assignment(member, true), cwd: member.cwd }), memberBaseCommit: member.baseCommit, scratchDirectory: member.scratchDirectory };
       const previous = member.sprite;
+      const sources = intentContext ? undefined : await contextPackSources({ run: stored.run, member, prefix: this.host.prefixFor(run) });
+      const built = buildContextPack(context, member.memberId, sources);
+      const limit = intentContext ? undefined : CONTEXT_PACK_LIMITS.totalBytes;
+      const roots = hostPathRoots(this.host.config, run, member);
       let launch: SpritePlan | undefined;
-      try { launch = this.planSprite(stored, member, context, firstLaunch, note); }
+      try {
+        launch = this.planSprite(stored, member, built, firstLaunch, note);
+        if (launch) {
+          const sealed = finishContextPack(launch.guestContext, roots, limit);
+          launch.guestContext = sealed.pack as SpritePlan["guestContext"];
+          member.contextPack = sealed.record;
+        }
+      }
       catch (error) {
         if (original) { delete member.scratchDirectory; setStoredMemberPrompt(stored, member, original); }
         if (undoSwitch()) this.host.save(stored);
         spriteLaunchFailure(error);
       }
-      if (original || member.sprite !== previous) this.host.save(stored);
+      if (original || member.sprite !== previous || launch) this.host.save(stored);
       if (launch && sprites) {
         const ready = sprites.images.image(sprites, run, member, cwd => this.host.assertRunPath(stored, cwd), this.host.prefixFor(run), launch.setup);
         if (!ready) return this.spriteHold(stored, member, "Preparing the project's Sprite golden image.");
         if (ready.status === "held") return this.spriteHold(stored, member, ready.reason);
         prepared = { launch, image: ready };
       }
-      const contextBytes = member.sprite ? Buffer.byteLength(JSON.stringify(context)) : await writeTeamContext(member.cwd, context, this.host.prefixFor(run));
+      if (!member.sprite) {
+        const sealed = finishContextPack(built, roots, limit);
+        const written = await writeTeamContext(member.cwd, sealed.pack, this.host.prefixFor(run));
+        if (written !== sealed.record.bytes) throw new TeamError(409, "team-context-write-failed", "The team context file differs from the sealed context pack; do not launch this member.");
+        member.contextPack = sealed.record;
+        hostPack = sealed.pack;
+        this.host.save(stored);
+      }
+      const contextBytes = member.contextPack?.bytes ?? Buffer.byteLength(JSON.stringify(built));
       if (this.host.searchRuntime.refuseChallengerLaunch(stored, member)) return;
       this.host.options?.entries?.recordLaunch(stored.run, member, { launchSeq, promptBytes: Buffer.byteLength(member.prompt, "utf8"), contextBytes, digestBytes: digest ? Buffer.byteLength(canonicalJson(digest), "utf8") : 0 });
     }
@@ -774,7 +796,8 @@ export class TeamLauncher {
     try {
       const start = async () => {
         const header = member.sprite ? await this.spriteLaunch(stored, member, prepared).catch(spriteLaunchFailure) : this.host.replays.header(run);
-        return this.host.manager.createTeamSession(request, assignment(member), member.cwd, member.modelProfile, stored.root, this.host.replays.trusted(run), header, github);
+        const delivery = deliveredContextPack(member.contextPack, member.sprite ? (header as TeamLaunchScope | undefined)?.spritePlan?.guestContext : hostPack);
+        return this.host.manager.createTeamSession(request, assignment(member), member.cwd, member.modelProfile, stored.root, this.host.replays.trusted(run), delivery ? { ...header, contextPack: delivery } : header, github);
       };
       result = await this.host.startInProject(run.projectId, () => member.sprite && !this.host.hasLaunch(member)
         ? this.host.manager.withSpriteSlot(member.sessionId, start, spriteOwner(member)) : start());
@@ -801,6 +824,7 @@ export class TeamLauncher {
         role: member.role, purpose: run.replay?.purpose ?? "work", sessionId: member.sessionId, startedAt: member.startedAt, baseCommit: member.baseCommit,
         ...profileIdentity(member.modelProfile, member.provider ?? run.provider),
         ...(result.status === "unavailable" ? { unavailable: true } : {}), ...(replaces ? { replaces } : {}),
+        ...(member.contextPack ? { contextPack: member.contextPack } : {}),
       }));
     if (member.role !== "permission-coordinator") {
       const captured = { memberId: member.memberId, taskId: member.taskId, revision: member.revision, workspace: stored.run.workspace,

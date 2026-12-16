@@ -1,4 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { contextPackText } from "../context-pack-text.js";
 import { retrySprite, SpritesHttpError } from "./api.js";
 import { SPRITE_SCRIPT_SHELL, SPRITE_TMP, SPRITE_WORK, type SpriteStarted } from "./launch-spec.js";
 import { SPRITE_SCRATCH } from "./member-types.js";
@@ -68,7 +69,7 @@ export async function writeLaunch(api: Pick<SpritesApi, "exec">, op: PendingLaun
   await run({
     user: "agent", cwd: SPRITE_WORK,
     argv: ["/bin/sh", "-c", 'umask 077 && cat > "$1.tmp" && mv -f -- "$1.tmp" "$1"', "sh", ".git/infinite-team-context.json"],
-    stdin: JSON.stringify(op.context) + "\n",
+    stdin: contextPackText(op.context),
   });
   await run({
     user: "root", argv: ["install", "-m", "0600", "/dev/stdin", dir + "/launch.json"],

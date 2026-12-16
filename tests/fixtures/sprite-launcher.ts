@@ -35,6 +35,7 @@ interface LauncherOptions {
   maxSessions?: number;
   fuseRefuses?: (member: TeamMember) => boolean;
   prepare?: true;
+  agents?: string;
 }
 
 export async function launcherFixture(t: TestContext, projectBase?: string, launcherOptions: LauncherOptions = {}) {
@@ -47,6 +48,7 @@ export async function launcherFixture(t: TestContext, projectBase?: string, laun
   if (launcherOptions.prepare) {
     git(workspace, "init", "-q");
     writeFileSync(join(workspace, "tracked"), "original");
+    if (launcherOptions.agents !== undefined) writeFileSync(join(workspace, "AGENTS.md"), launcherOptions.agents);
     head = commit(workspace);
   }
   const baseCommit = head ?? base;
@@ -62,7 +64,7 @@ export async function launcherFixture(t: TestContext, projectBase?: string, laun
   slots.projectContexts.setContext(projectId, context.text, 0);
   const state = { ready: true, failCreate: false, events: [] as string[], saves: [] as TeamMember[],
     records: [] as TeamRun[], operations: 0, operation: undefined as Promise<void> | undefined,
-    sessions: [] as TeamLaunchScope[], hosts: [] as Provider[], limits: [] as ProviderLimit[], beforeHost: async (_member: TeamMember) => {} };
+    sessions: [] as TeamLaunchScope[], emitted: [] as { kind: string; keyParts: readonly (string | number)[]; ids: object; data: Record<string, unknown> }[], hosts: [] as Provider[], limits: [] as ProviderLimit[], beforeHost: async (_member: TeamMember) => {} };
   const sprites = {
     ...f.host, config: f.config, plans: new MemberPlans(f.dir, f.key), operations: new SpriteLaunches(f.host, new SpriteLaunchStore(f.dir, f.key), options),
     bindMembers(sources: LaunchOptions) { Object.assign(options, sources); },
@@ -109,7 +111,8 @@ export async function launcherFixture(t: TestContext, projectBase?: string, laun
     limits: { active: () => state.limits, limited: () => new Set(state.limits.map(limit => limit.provider)) }, currentDate: () => new Date(),
     searchRuntime: { refuseChallengerLaunch: () => false, admitTaskSearch: noop }, permissionRecoveryHistory: () => [],
     startInProject: (_id: string, start: () => Promise<unknown>) => start(), replays: { trusted: noop, header: noop },
-    publishHeadsEnabled: () => false, enrich: noop, emitWith: noop,
+    publishHeadsEnabled: () => false, enrich: noop,
+    emitWith: (_stored: Stored, kind: string, keyParts: readonly (string | number)[], ids: object, build: () => Record<string, unknown>) => { state.emitted.push({ kind, keyParts, ids, data: build() }); },
     event: (target: Stored, text: string) => { state.events.push(text); appendRunEvent(target.run, text); },
     fuse, fuseWait,
     ...(launcherOptions.prepare ? { operation, noteLeftover: noop } : {}),

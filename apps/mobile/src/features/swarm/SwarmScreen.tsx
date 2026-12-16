@@ -15,7 +15,7 @@ import { useDecisionCount } from "../queue/useDecisionQueue";
 import { FeedNote, FeedStatus } from "./FeedStatus";
 import { markColor } from "./look";
 import {
-  buildTrees, goalRows, heldRows, mascotState, monkeyTarget, quietRows, routineRows, stateCounts, swarmSummary, treeMonkeys,
+  buildTrees, emptyLine, goalRows, heldRows, heroLine, mascotState, monkeyTarget, quietRows, routineRows, showsTotals, stateCounts, treeMonkeys,
   type Monkey, type SwarmRow, type Tree,
 } from "./model";
 import { LoopGlyph, MonkeySheet, MonkeySprite } from "./Monkey";
@@ -79,6 +79,7 @@ export function SwarmScreen({ connection }: { connection: Connection }) {
   const projectName = (id: string) => me?.projects?.find(project => project.id === id)?.name;
   const trees = buildTrees(model, { teams: feed.teams, projectName: id => projectName(id) ?? id, now, unread: feed.unread });
   const held = heldRows(model);
+  const nothing = trees.length || held.length ? undefined : emptyLine(feed.view);
   const selected = selectedKey ? trees.flatMap(treeMonkeys).find(monkey => monkey.key === selectedKey) : undefined;
   const open = (target: NonNullable<SwarmRow["open"]>) => {
     const pathname = target.kind === "mission" ? "/mission/[id]" : target.kind === "team" ? "/team/[id]" : "/goal/[id]";
@@ -109,10 +110,10 @@ export function SwarmScreen({ connection }: { connection: Connection }) {
             </View>
             <View style={s.heroText}>
               <Text style={s.title} accessibilityRole="header">Swarm</Text>
-              <Text style={s.subtitle}>{feed.loaded ? swarmSummary(model) : "Reading the swarm…"}</Text>
+              <Text style={s.subtitle}>{heroLine(feed.view, model)}</Text>
             </View>
           </View>
-          {feed.loaded ? <View style={s.strip}>
+          {showsTotals(feed.view) ? <View style={s.strip}>
             {stateCounts(model).map(item => <View key={item.state} accessible accessibilityLabel={`${item.count} ${item.label}`} style={s.pill}>
               <Text style={[s.mark, { color: markColor(item.state, palette) }]}>{STATE_MARK[item.state].mark}</Text>
               <Text style={s.pillCount}>{item.count}</Text>
@@ -130,7 +131,7 @@ export function SwarmScreen({ connection }: { connection: Connection }) {
           <FeedNote text={feed.notes.missions} />
           <RowGroup title="Missions waiting on you" rows={held} onOpen={open} />
           {trees.map(tree => <TreeCard key={tree.key} tree={tree} width={Math.max(120, width - CONTENT_INSET)} onOpen={openTree(tree)} onOpenTeam={openBoard} onPressMonkey={pressMonkey} />)}
-          {feed.loaded && !trees.length && !held.length ? <Text style={s.empty}>No agents are running on this machine.</Text> : null}
+          {nothing ? <Text style={s.empty}>{nothing}</Text> : null}
           <RowGroup title="Goals" rows={goalRows(feed.goals)} onOpen={open} />
           <FeedNote text={feed.notes.goals} />
           <RowGroup title="Routines" rows={routineRows(feed.routines ?? [])} onOpen={open} />

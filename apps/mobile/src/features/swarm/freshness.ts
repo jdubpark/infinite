@@ -7,6 +7,8 @@ export type FeedSource = FeedRead & { key: FeedKey; shown: boolean };
 export type Feed = { key: FeedKey; state: FeedState };
 export type FeedNotes = Partial<Record<FeedKey, string>>;
 export type Freshness = { status: "live" | "pending" | "partial" | "offline"; behind: Feed[] };
+export type SwarmView = "reading" | "missing" | "last-known" | "current";
+export type PayloadTrack = { mark: number; failed: boolean };
 
 export function feedState(read: FeedRead): FeedState {
   if (read.online) return "fresh";
@@ -29,6 +31,27 @@ export function freshness(primary: Feed, others: readonly Feed[]): Freshness {
   const behind = others.filter(behindNow);
   if (behind.length) return { status: "partial", behind };
   return { status: [primary, ...others].every(feed => feed.state === "fresh") ? "live" : "pending", behind };
+}
+
+export function swarmView(required: readonly FeedSource[]): SwarmView {
+  const shown = required.filter(source => source.shown);
+  if (shown.some(source => feedState(source) === "failed")) return "missing";
+  if (shown.some(source => !source.held)) return "reading";
+  return shown.some(source => feedState(source) === "stale") ? "last-known" : "current";
+}
+
+export const NEW_TRACK: PayloadTrack = { mark: 0, failed: false };
+
+export function payloadRead(track: PayloadTrack): PayloadTrack {
+  return { mark: track.mark + 1, failed: false };
+}
+
+export function readFailed(track: PayloadTrack, startedAt: number): PayloadTrack {
+  return track.mark === startedAt && !track.failed ? { ...track, failed: true } : track;
+}
+
+export function liveRead(stream: Pick<FeedRead, "online" | "stale">, refetchFailed: boolean): Pick<FeedRead, "online" | "stale"> {
+  return { online: stream.online && !refetchFailed, stale: stream.stale || (stream.online && refetchFailed) };
 }
 
 const SECTION: Record<FeedKey, { name: string; last: string }> = {

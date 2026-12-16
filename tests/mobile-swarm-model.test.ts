@@ -5,14 +5,15 @@ import { AGENT_STATES, MONKEY_COLORS, MONKEY_FURS, allAgents, buildSwarm, findUn
 import type { TeamEntryHead, TeamEntryPage } from "../apps/mobile/src/api/client.ts";
 import { boardMessage, boardPosts, boardTasks, emptyPosts, latestPosts, POSTS_PAGE, POSTS_SWEEP_MS, readPosts, rosterLine, taskProgress } from "../apps/mobile/src/features/swarm/board-model.ts";
 import {
-  feedNotes, feedState, freshness, missionInput, partialLabel, sharedFeed, shownFeeds, type Feed, type FeedKey, type FeedState,
+  NEW_TRACK, feedNotes, feedState, freshness, liveRead, missionInput, partialLabel, payloadRead, readFailed, sharedFeed, shownFeeds, swarmView,
+  type Feed, type FeedKey, type FeedRead, type FeedSource, type FeedState,
 } from "../apps/mobile/src/features/swarm/freshness.ts";
 import {
   ALERT, BANANA, PIXEL_INK, barkRuns, furInk, leafRuns, markColor, monkeySprite, nameRoom, perchRows, perchSpan, perchWidth, pixelPaths, pixelRuns, rgbHex, spriteBlinks, swarmPalette,
   type PixelRun, type Scheme,
 } from "../apps/mobile/src/features/swarm/look.ts";
 import {
-  buildTrees, costLabel, furOrder, goalRows, heldRows, monkeyFacts, monkeyTarget, perchName, quietRows, routineRows, seenWord, stateCounts, toMonkey, treeMonkeys, unitMonkeys,
+  buildTrees, costLabel, emptyLine, furOrder, goalRows, heldRows, heroLine, monkeyFacts, monkeyTarget, perchName, quietRows, routineRows, seenWord, showsTotals, stateCounts, swarmSummary, toMonkey, treeMonkeys, unitMonkeys,
   type SwarmRoutine, type SwarmTeamRow,
 } from "../apps/mobile/src/features/swarm/model.ts";
 import type { ProductGoal } from "../apps/mobile/src/features/teams/model.ts";
@@ -497,4 +498,80 @@ test("the team board keeps a mission-owned team under its mission, so a decision
   assert.deepEqual([kept.waiting, kept.hold, kept.agents.length], [0, undefined, unitOf(team, []).agents.length]);
   assert.deepEqual(missionInput([], [login], false).missions, []);
   assert.deepEqual([unitOf(login, []).waiting, unitOf(login, []).hold], [1, "input"]);
+});
+
+const READS = {
+  fresh: { online: true, stale: false, held: true }, grace: { online: false, stale: false, held: true }, stale: { online: false, stale: true, held: true },
+  connecting: { online: true, stale: false, held: false }, first: { online: false, stale: false, held: false }, never: { online: false, stale: true, held: false },
+} satisfies Record<string, FeedRead>;
+const NO_AGENTS = "No agents are running on this machine.";
+
+test("the swarm shows totals and says that no agents are running only when the agents, teams and missions feeds have all been read", () => {
+  const source = (key: FeedKey, read: FeedRead, shown = true): FeedSource => ({ key, shown, ...read });
+  const view = (agents: FeedRead, teams: FeedRead, missions: FeedRead) => swarmView([source("agents", agents), source("teams", teams), source("missions", missions)]);
+  assert.equal(view(READS.fresh, READS.fresh, READS.fresh), "current");
+  assert.equal(view(READS.fresh, READS.grace, READS.fresh), "current");
+  assert.equal(view(READS.fresh, READS.fresh, READS.stale), "last-known");
+  assert.equal(view(READS.stale, READS.fresh, READS.fresh), "last-known");
+  assert.equal(view(READS.fresh, READS.fresh, READS.first), "reading");
+  assert.equal(view(READS.connecting, READS.fresh, READS.fresh), "reading");
+  assert.equal(view(READS.fresh, READS.fresh, READS.never), "missing");
+  assert.equal(view(READS.fresh, READS.first, READS.never), "missing");
+  assert.equal(swarmView([source("agents", READS.fresh), source("teams", READS.never, false), source("missions", READS.never, false)]), "current");
+
+  const reads = Object.values(READS);
+  for (const agents of reads) for (const teams of reads) for (const missions of reads) {
+    const all = [agents, teams, missions], result = view(agents, teams, missions), label = JSON.stringify(all);
+    const read = all.every(item => item.held), behind = all.some(item => !item.online && item.stale);
+    assert.equal(showsTotals(result), read, label);
+    assert.equal(emptyLine(result) === NO_AGENTS, read && !behind, label);
+    assert.equal(heroLine(result, model) === swarmSummary(model), read && !behind, label);
+    assert.equal(result === "missing", all.some(item => !item.held && !item.online && item.stale), label);
+  }
+  assert.deepEqual(
+    (["reading", "missing", "last-known", "current"] as const).map(item => [heroLine(item, empty), emptyLine(item)]),
+    [["Reading the swarm…", undefined], ["Some data is unavailable.", "Agents may be running on this machine."],
+      ["0 agents · last known", "No agents in the last known data."], ["0 agents", NO_AGENTS]],
+  );
+});
+
+test("when the first missions read fails while only a mission coordinator runs, the swarm does not say that no agents are running", () => {
+  const coordinator = fixture.sessions.filter(session => session.title === "checkout-v2 coordinator");
+  assert.equal(coordinator.length, 1);
+  const read = buildSwarm({ sessions: coordinator, teams: [], missions: fixture.missions, now: fixture.now });
+  assert.deepEqual([read.totals.agents, buildTrees(read, { ...context, teams: [] }).length], [1, 1]);
+
+  const input = missionInput([], [], false);
+  const unread = buildSwarm({ sessions: coordinator, teams: [], missions: input.missions, now: fixture.now });
+  assert.deepEqual([unread.totals.agents, buildTrees(unread, { ...context, teams: [], unread: input.unread }), heldRows(unread)], [0, [], []]);
+  const view = swarmView([{ key: "agents", shown: true, ...READS.fresh }, { key: "teams", shown: true, ...READS.fresh }, { key: "missions", shown: true, ...READS.never }]);
+  assert.deepEqual([view, showsTotals(view), heroLine(view, unread), emptyLine(view)], ["missing", false, "Some data is unavailable.", "Agents may be running on this machine."]);
+  const waiting = swarmView([{ key: "agents", shown: true, ...READS.fresh }, { key: "teams", shown: true, ...READS.fresh }, { key: "missions", shown: true, ...READS.first }]);
+  assert.deepEqual([waiting, showsTotals(waiting), heroLine(waiting, unread), emptyLine(waiting)], ["reading", false, "Reading the swarm…", undefined]);
+});
+
+test("a refetch that fails while the stream stays connected marks the feed stale until the next payload arrives", () => {
+  const connected = { online: true, stale: false };
+  let track = payloadRead(NEW_TRACK);
+  const state = (held = true) => feedState({ ...liveRead(connected, track.failed), held });
+  const header = () => freshness({ key: "agents", state: "fresh" }, shownFeeds([{ key: "teams", shown: true, ...liveRead(connected, track.failed), held: true }]));
+  assert.deepEqual([state(), header().status], ["fresh", "live"]);
+
+  track = readFailed(track, track.mark);
+  assert.deepEqual([track.failed, state(), state(false), header().status], [true, "stale", "failed", "partial"]);
+  assert.deepEqual(feedNotes(header().behind), { teams: "Teams unavailable. Showing the last known teams." });
+  assert.equal(swarmView([{ key: "agents", shown: true, ...liveRead(connected, true), held: true }]), "last-known");
+  assert.equal(readFailed(track, track.mark), track);
+
+  track = payloadRead(track);
+  assert.deepEqual([track.failed, state(), header().status], [false, "fresh", "live"]);
+
+  const startedAt = track.mark;
+  track = payloadRead(track);
+  track = readFailed(track, startedAt);
+  assert.deepEqual([track.failed, state()], [false, "fresh"]);
+
+  assert.deepEqual(liveRead({ online: false, stale: false }, true), { online: false, stale: false });
+  assert.deepEqual(liveRead({ online: false, stale: true }, true), { online: false, stale: true });
+  assert.deepEqual(liveRead({ online: false, stale: true }, false), { online: false, stale: true });
 });

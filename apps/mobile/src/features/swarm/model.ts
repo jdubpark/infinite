@@ -7,6 +7,7 @@ import { age } from "../../status";
 import { missionStatusLabel } from "../board/model";
 import { money } from "../cost/model";
 import { GOAL_LABELS, goalGroup, shortDate, TEAM_LABELS, type ProductGoal } from "../teams/model";
+import type { SwarmView } from "./freshness";
 import { nameFits } from "./look";
 
 export type SwarmTeamRow = SwarmTeam & { branch?: string };
@@ -201,6 +202,26 @@ export function stateCounts(model: SwarmModel): StateCount[] {
 export function swarmSummary(model: SwarmModel): string {
   const { agents, waitingOnPerson } = model.totals;
   return [plural(agents, "agent"), waitingOnPerson ? `${waitingOnPerson} waiting on you` : ""].filter(Boolean).join(" · ");
+}
+
+export const showsTotals = (view: SwarmView): boolean => view === "current" || view === "last-known";
+
+export function heroLine(view: SwarmView, model: SwarmModel): string {
+  switch (view) {
+    case "reading": return "Reading the swarm…";
+    case "missing": return "Some data is unavailable.";
+    case "last-known": return `${swarmSummary(model)} · last known`;
+    case "current": return swarmSummary(model);
+  }
+}
+
+export function emptyLine(view: SwarmView): string | undefined {
+  switch (view) {
+    case "reading": return undefined;
+    case "missing": return "Agents may be running on this machine.";
+    case "last-known": return "No agents in the last known data.";
+    case "current": return "No agents are running on this machine.";
+  }
 }
 
 export type RowTone = "hot" | "live" | "calm";

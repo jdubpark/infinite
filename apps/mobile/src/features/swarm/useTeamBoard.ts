@@ -1,18 +1,18 @@
 import { useMemo, useRef } from "react";
 import { buildSwarm, findUnit } from "@infinite/attention/swarm";
 import { api, ApiError, listSessions, listTeamEntries, type Connection } from "../../api/client";
-import { useLive } from "../../api/useLive";
 import { usePoll } from "../../api/usePoll";
 import type { TeamView } from "../teams/model";
 import { emptyPosts, POSTS_PAGE, readPosts, type PostFeed } from "./board-model";
 import { feedNotes, feedState, freshness, missionInput, sharedFeed, shownFeeds } from "./freshness";
 import { furOrder, swarmSessions, unitMonkeys, type Monkey } from "./model";
+import { useLiveFeed } from "./useLiveFeed";
 import type { SwarmMe } from "./useSwarm";
 
 const NO_MONKEYS: Monkey[] = [];
 
 export function useTeamBoard(connection: Connection, id: string) {
-  const team = useLive<TeamView>(connection, {
+  const team = useLiveFeed<TeamView>(connection, {
     topics: ["teams"], intervalMs: 2000, deps: [id],
     load: () => api<TeamView>(connection, `/teams/${id}`),
     select: (topic, payload) => topic === "teams" ? (payload as { teams: TeamView[] }).teams.find(item => item.id === id) : undefined,

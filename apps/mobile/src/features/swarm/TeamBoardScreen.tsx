@@ -114,8 +114,8 @@ export function TeamBoardScreen({ connection, id }: { connection: Connection; id
           </View>
           <FeedNote text={board.notes.agents} />
           {monkeys.length ? <Roster monkeys={monkeys} width={Math.max(120, width - 32)} pixel={4} onPress={pressMonkey} />
-            : board.loaded ? <Text style={s.aside}>This team has no live agents.</Text>
-              : board.notes.agents ? null : <Text style={s.aside}>Reading agent states…</Text>}
+            : board.notes.agents || board.stale ? null
+              : <Text style={s.aside}>{board.loaded ? "This team has no live agents." : "Reading agent states…"}</Text>}
 
           <View style={s.heading} accessibilityRole="header">
             <Text style={s.headingTitle}>Posts</Text>
@@ -124,7 +124,7 @@ export function TeamBoardScreen({ connection, id }: { connection: Connection; id
           <FeedNote text={board.notes.posts} />
           {board.entries === null ? <Text style={s.aside}>This host does not share team posts with the phone.</Text> : null}
           {board.entries === undefined && !board.notes.posts ? <Text style={s.aside}>Reading posts…</Text> : null}
-          {board.entries && !posts.length ? <Text style={s.aside}>No posts recorded for this team.</Text> : null}
+          {board.entries && !posts.length && !board.notes.posts && !board.stale ? <Text style={s.aside}>No posts recorded for this team.</Text> : null}
           {earlier ? <Pressable accessibilityRole="button" onPress={() => setPostLimit(limit => limit + POSTS_STEP)} style={({ pressed }) => [s.link, pressed && s.pressed]}>
             <Text style={s.queueText}>{`Show earlier posts (${earlier})`}</Text>
           </Pressable> : null}

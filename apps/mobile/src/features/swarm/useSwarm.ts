@@ -1,11 +1,11 @@
 import { useMemo } from "react";
 import { buildSwarm, type SwarmInput, type SwarmMission } from "@infinite/attention/swarm";
 import { api, ApiError, listSessions, type Connection, type Me, type SessionRow } from "../../api/client";
-import { useLive } from "../../api/useLive";
 import { usePoll } from "../../api/usePoll";
 import type { ProductGoal } from "../teams/model";
-import { feedNotes, feedState, freshness, missionInput, sharedFeed, shownFeeds } from "./freshness";
+import { feedNotes, feedState, freshness, missionInput, sharedFeed, shownFeeds, swarmView, type FeedSource } from "./freshness";
 import { swarmSessions, type SwarmRoutine, type SwarmTeamRow } from "./model";
+import { useLiveFeed } from "./useLiveFeed";
 
 export type SwarmMe = Me & { providerCapabilities?: SwarmInput["providerCapabilities"]; missions?: { enabled: boolean } };
 
@@ -23,7 +23,7 @@ async function readRoutines(connection: Connection): Promise<SwarmRoutine[] | nu
 }
 
 export function useSwarm(connection: Connection) {
-  const host = useLive(connection, {
+  const host = useLiveFeed(connection, {
     topics: ["sessions"],
     intervalMs: 2500,
     deps: [],
@@ -38,7 +38,7 @@ export function useSwarm(connection: Connection) {
   });
   const me = host.data?.me;
   const hasTeams = Boolean(me?.teams), hasGoals = Boolean(me?.goals), hasMissions = Boolean(me?.missions?.enabled);
-  const teams = useLive<SwarmTeamRow[] | null>(connection, {
+  const teams = useLiveFeed<SwarmTeamRow[] | null>(connection, {
     topics: ["teams"],
     intervalMs: 4000,
     deps: [hasTeams],
@@ -71,15 +71,16 @@ export function useSwarm(connection: Connection) {
     };
   }, [loaded, sessions, teamList, missionList, missionsFresh, capabilities, at]);
 
-  const fresh = freshness(
-    { key: "agents", state: feedState({ online: host.online, stale: host.stale, held: sessions !== undefined }) },
-    shownFeeds([
-      { key: "teams", shown: hasTeams, online: teams.online, stale: teams.stale, held: teamList !== null },
-      { key: "missions", shown: hasMissions, online: missions.online && missionsRead, stale: missions.stale, held: missions.data?.asked === true },
-      { key: "goals", shown: hasGoals, online: goals.online && goalsRead, stale: goals.stale, held: goals.data?.asked === true },
-      sharedFeed("routines", routines, routineList),
-    ]),
-  );
+  const agents: FeedSource = { key: "agents", shown: true, online: host.online, stale: host.stale, held: sessions !== undefined };
+  const grouping: FeedSource[] = [
+    { key: "teams", shown: hasTeams, online: teams.online, stale: teams.stale, held: teamList !== null },
+    { key: "missions", shown: hasMissions, online: missions.online && missionsRead, stale: missions.stale, held: missions.data?.asked === true },
+  ];
+  const fresh = freshness({ key: "agents", state: feedState(agents) }, shownFeeds([
+    ...grouping,
+    { key: "goals", shown: hasGoals, online: goals.online && goalsRead, stale: goals.stale, held: goals.data?.asked === true },
+    sharedFeed("routines", routines, routineList),
+  ]));
 
   return {
     model,
@@ -90,10 +91,11 @@ export function useSwarm(connection: Connection) {
     goals: goals.data?.list ?? NO_GOALS,
     routines: routineList,
     loaded,
+    view: swarmView([agents, ...grouping]),
     loading: host.loading,
     online: fresh.status === "live",
     stale: fresh.status === "offline",
-    reachable: host.online,
+    reachable: host.connected,
     behind: fresh.behind,
     notes: feedNotes(fresh.behind),
     refreshing: host.refreshing || teams.refreshing || missions.refreshing || goals.refreshing || routines.refreshing,

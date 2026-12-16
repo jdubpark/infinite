@@ -1,8 +1,8 @@
 import { RoleChip, StateMark, agentName } from "./marks";
 import { cost, elapsed, shortModel, usd } from "./format";
-import { allAgents } from "./model";
+import { allAgents, AGENT_STATES, type Agent, type Swarm } from "@infinite/attention/swarm";
 import { agentTitle, stateWords } from "./Lanes";
-import { AGENT_STATES, type ActivityStore, type Agent, type Selection, type Swarm, type ViewProps } from "./types";
+import type { ActivityStore, Selection, ViewProps } from "./types";
 
 type Section = { key: string; label: string; agents: Agent[]; waitSummary?: string; waitCount?: number };
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? "" : "s"}`;

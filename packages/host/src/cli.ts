@@ -342,6 +342,7 @@ infinite start [--project ID] "task"       Start a mission
 infinite mission status|watch|answer|steer|pause|resume|cancel ...
 infinite mission progress ID [--after CURSOR] [--json]  Read child assignments and check receipts
 infinite board [--project ID]              Watch the owner board
+infinite swarm [TEAM_ID] [--json]          Watch every agent, or one team's board
 infinite team start [OBJECTIVE] [--prd FILE] Start a team in the bound project
 infinite team status [ID] [--logs]          Show teams, or one team's Brief
 infinite team watch ID [--logs | --board]   Follow the summary, board, or logs; b board, l logs, s summary

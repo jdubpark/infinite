@@ -1,17 +1,21 @@
 import type { Attention, Provider } from "@infinite/attention";
 import { createRemoteClient, RemoteError, sessionListReader, type RemoteAccessToken, type RemoteEvents, type RemoteRequestOptions } from "@infinite/remote";
+import { MAX_PENDING_REQUESTS } from "@infinite/remote/protocol";
 import * as Crypto from "expo-crypto";
 import { loadClientId } from "../store/connection";
 import type { TeamLineup, TeamProject, TeamRole, TeamStatus } from "../features/teams/model";
 import { APP_BACKGROUND_GRACE_MS, inForeground, onForegroundChange } from "./foreground";
+import { createLimiter, type Limiter } from "./limiter";
 
 export type Connection = { id?: string; machineId?: string; label?: string; url: string; token: string; relay?: { machineId: string }; access?: RemoteAccessToken };
 export const connectionKey = (connection: Connection) => connection.id ?? `${connection.url}/${connection.relay?.machineId ?? "direct"}`;
 type Remote = { secrets: string; client: ReturnType<typeof createRemoteClient>; calls: number };
 const remotes = new Map<string, Remote>();
 const sessionReaders = new Map<string, ReturnType<typeof sessionListReader<SessionRow>>>();
+const limiters = new Map<string, Limiter>();
 const remoteKey = (connection: Connection) => `${connectionKey(connection)}/${connection.url}/${connection.relay?.machineId ?? "direct"}`;
 export function closeConnection(connection: Connection) {
+  limiters.get(remoteKey(connection))?.refuse(new ApiError("Machine connection is closed", 0, "closed"));
   remotes.get(remoteKey(connection))?.client.close();
   remotes.delete(remoteKey(connection));
   sessionReaders.delete(remoteKey(connection));
@@ -25,6 +29,12 @@ function remote(connection: Connection) {
     saved = { secrets, client: createRemoteClient(connection, { randomBytes: Crypto.getRandomBytes }), calls: 0 };
     remotes.set(key, saved);
   }
+  return saved;
+}
+function limiter(connection: Connection) {
+  const key = remoteKey(connection);
+  let saved = limiters.get(key);
+  if (!saved) limiters.set(key, saved = createLimiter(MAX_PENDING_REQUESTS));
   return saved;
 }
 function drop(key: string, entry: Remote) {
@@ -90,15 +100,18 @@ export async function api<T>(
 ): Promise<T> {
   const { timeoutMs = 12000, ...options } = init;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
   const read = (init.method ?? "GET") === "GET" && init.body === undefined;
   let saved: Remote | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let release: (() => void) | undefined;
   try {
     const headers = {
       "X-Infinite-Client": await loadClientId(),
       ...(init.control ? { "X-Infinite-Control": init.control } : {}),
     };
     const request = { ...options, headers, signal: controller.signal };
+    release = await limiter(connection).acquire(!read);
+    timer = setTimeout(() => controller.abort(), timeoutMs);
     saved = remote(connection);
     try {
       try {
@@ -126,6 +139,7 @@ export async function api<T>(
     throw error;
   } finally {
     clearTimeout(timer);
+    release?.();
   }
 }
 
@@ -136,13 +150,18 @@ export function listSessions(connection: Connection): Promise<SessionRow[]> {
   return read(path => api(connection, path));
 }
 
-export function openEvents(connection: Connection, options: {
+export async function openEvents(connection: Connection, options: {
   topics: string[];
   after?: number;
   onEvent(event: { topic: string; data: unknown }): void;
   onClose(event: { code: number; error?: RemoteError }): void;
 }): Promise<RemoteEvents> {
-  return remote(connection).client.openEvents(options);
+  const release = await limiter(connection).acquire();
+  try {
+    return await remote(connection).client.openEvents(options);
+  } finally {
+    release();
+  }
 }
 
 export type ControlLease = { id: string; label: string; expiresAt: number };

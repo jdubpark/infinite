@@ -1,4 +1,5 @@
-import type { CodeMap, SessionTouches, SwarmMember, SwarmMission, SwarmSession, SwarmTask, SwarmTeam, TeamStatus, TeamTouches } from "../../apps/web/src/swarm/types";
+import type { SwarmMember, SwarmMission, SwarmSession, SwarmTask, SwarmTeam, TeamStatus } from "@infinite/attention/swarm";
+import type { CodeMap, SessionTouches, TeamTouches } from "../../apps/web/src/swarm/types";
 
 export const LONG_TOOL = "mcp__repository_documentation__search_architecture_and_implementation_references";
 

@@ -2,9 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import type { Session } from "../apps/web/src/api";
 import type { Attention, AttentionState } from "../packages/attention/src/types";
-import type { SwarmInput, SwarmMember, SwarmMission, SwarmSession, SwarmTeam } from "../apps/web/src/swarm/types";
-import { allAgents, buildSwarm, findAgent, findUnit } from "../apps/web/src/swarm/model";
-import { approvalOwner } from "../apps/web/src/swarm/approval";
+import { type SwarmInput, type SwarmMember, type SwarmMission, type SwarmSession, type SwarmTeam, allAgents, buildSwarm, findAgent, findUnit, approvalOwner } from "@infinite/attention/swarm";
 import { ACTIVITY_BUCKETS, ACTIVITY_BUCKET_MS, createActivity } from "../apps/web/src/swarm/activity";
 
 const NOW = Date.parse("2026-11-13T12:00:00.000Z");

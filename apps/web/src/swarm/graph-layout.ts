@@ -1,5 +1,5 @@
 import type { GraphData, GraphLink, LinkKind } from "./graph-model";
-import type { SwarmModel } from "./types";
+import type { SwarmModel } from "@infinite/attention/swarm";
 
 export type Point = { x: number; y: number };
 export type GraphLayout = {

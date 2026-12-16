@@ -152,6 +152,110 @@ mission progress (`GET /api/missions/:id/progress`) and linked subteam
 blackboard entries (`j`/`k` or `↑`/`↓` subtask, `e` entries, `Enter` detail,
 `f` follow, `q` quit). Team rows use `infinite team watch`.
 
+## Swarm
+
+```sh
+infinite swarm [TEAM_ID] [--json]
+```
+
+`swarm` draws every agent on the host as a pixel monkey sitting on the branch
+of its team. It reads sessions, teams, missions, goals, routines, and machine
+resources, builds the same swarm model as the web Swarm view, and refreshes
+every two seconds. A failed read keeps the last received swarm on screen with a
+notice. When a team or mission has an open decision, the terminal view also
+reads the host's decision queue. Each refresh reads your key's role again and
+applies it even when another read of that refresh fails, so a key that loses
+its role stops seeing the answer key within one refresh. A refresh sends at
+most six reads at a time. Over a relay pairing, that leaves two of the eight
+request slots for an answer and its check.
+
+The home screen starts with the host totals: the agent count, the number of
+agents waiting on you, machine CPU, the cost of live work, and a count for each
+state. One section follows for each live tree. A mission section shows its
+coordinator, then each of its teams, then the teams still queued. A standalone
+team has its own section, and solo sessions share one. A team shows its title,
+`branch` and its git branch, the stage track with the current stage in bold
+green, and its members in a row on a bark branch. Each monkey carries its name,
+a state mark with a status word, and its last activity. Standing goals (`◎`)
+and routines (`↻`) follow as text rows. Sections that need you sort first,
+followed by sections with a fault or a block.
+
+The status words are working, waiting, queued, needs you, in review, reported,
+stopped, and fault. `reported` repeats the agent's own report, and the host
+does not infer that the work is complete. A member keeps one fur color for its
+position in the team. The mission coordinator and the project manager are
+drawn larger and carry a `♛` after their name.
+
+Use Up/Down to select a mission, a team, or the solo sessions. Enter opens a
+mission in `infinite mission watch` and returns to the swarm when that view
+exits. Enter on a team opens its team board, and `infinite swarm TEAM_ID` opens
+the same board directly.
+
+The team board shows four sections under the title line. Overview lists the
+objective and each task with its status and owner. Roster seats the members on
+branches and prints one detail line for the selected member. Posts lists the
+blackboard entries that `infinite team watch --board` reads. Message shows the
+selected post, and the latest post when none is selected. Use Up/Down to select
+a post and Left/Right to select a member. `l` opens the highlighted member's
+log in `infinite team watch`. When that view exits, the board returns with the
+same member selected. Esc returns to the home screen. A post takes its state
+from the host's record of that post, so a post withdrawn after it scrolled out
+of the newest 100 shows as withdrawn when you select it. When the host does
+not have the team, the board closes and the home screen says so. Any other
+failed board read leaves the board open, and the rest of the swarm keeps
+refreshing.
+
+`a` answers the open decision of the selected section or of the open team
+board. The `a answer` key and the `[a] answer` hint appear only when the host's
+decision queue lists that decision and your key may answer it. A mission
+decision needs an owner key, and a team decision needs an owner or controller
+key. A fault and a provider prompt do not offer `a`, and `swarm` never approves
+a provider permission. A decision the host would refuse, such as the question
+of a paused mission or of a team that a mission owns, does not offer `a`
+either. Text typed in the same burst as `a` goes into the draft.
+
+The answer goes to the endpoints `infinite board` uses, pinned to the decision
+and revision shown when answer mode starts. Enter checks that the decision is
+still open and then sends the answer. If a refresh shows that the decision was
+answered or changed elsewhere, the view keeps your draft on screen with a
+notice and accepts only Esc. The view closes the draft the same way when the
+host answers 401 or 403, when the team or mission is gone (404 or 410), and
+when your key's role changed. If the host does not confirm a sent answer, the
+draft locks. Enter then retries the same text with the same `requestId`, and
+Esc leaves the answer with a notice to check the decision. Navigation stays
+locked until the answer settles. Esc cancels a draft. `q` or Ctrl+C exits. An
+answer that is still being checked at exit is not sent.
+
+A 429 means that the relay did not send the request or that the host did not
+record it. The view keeps the draft open with a notice, and Enter sends it
+again. An answer that is too large to accept is handled the same way. If the
+429 answers a retry, the earlier attempt stays unconfirmed and the draft stays
+locked. When the relay reports that the host's reply was too large to return
+(413 `response-too-large`), the host has already handled the answer. The view
+treats that answer as unconfirmed and does not report the decision as answered
+elsewhere.
+
+`swarm` keeps a record of each answer it sent that the host neither confirmed
+nor refused. The record stays when a later retry is refused, because that
+refusal does not say whether the first attempt arrived. Only a confirmed answer
+to the same decision clears it. After `swarm` restores the terminal, it prints
+one line on the normal screen for each such answer, naming the team or mission,
+so the warning survives the exit. `swarm` and the member log it opens restore
+the terminal on SIGINT, SIGTERM, and SIGHUP. After SIGTERM or SIGHUP the
+process then ends with that signal. If a second signal arrives before that
+shutdown finishes, the view restores the terminal at once, `swarm` prints the
+same warnings, and the process ends with the second signal.
+
+The view uses 24-bit color when `COLORTERM` is `truecolor` or `24bit` and the
+nearest of 256 colors otherwise. `NO_COLOR` removes every color and style code
+and replaces each monkey with a one-line chip such as `[PM ● working]`,
+followed by its name. Monkeys wrap to the terminal width, and the screen
+scrolls with the selection. When output is not a terminal, `swarm` prints one
+plain frame with the same chips, without animation, and exits. `--json` prints
+one object with the swarm `model` and the `goals` and `routines` records it
+read. With a `TEAM_ID`, `--json` prints the `team` record and its blackboard
+`entries`.
+
 ## Project signals
 
 ```sh
@@ -486,7 +590,7 @@ Use a direct connection for provider launches, native provider interfaces, `--la
 
 With a relay pairing, use `sync --status` to inspect projects. Both `sync --apply --project ID` and `sync --stop --project ID` require an explicit project and print its ID. The first command applies a pending generation on the host. The second stops the local sync service.
 
-Relay requests have a 30-second limit. If a Brief refresh in `team watch` times out, other polls continue on the same connection. If an apply times out, check `sync --status` before retrying.
+The CLI sends at most eight requests at a time over one relay connection. A further request waits in order for a free slot, and a request cancelled while it waits is never sent. Each relay request has a 30-second limit that starts when the request is sent. If a Brief refresh in `team watch` times out, other polls continue on the same connection. If an apply times out, check `sync --status` before retrying.
 
 ### Pair directly
 

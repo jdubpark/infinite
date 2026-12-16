@@ -1,8 +1,8 @@
 import { CircleHelp, Eye, GitMerge, Minus, OctagonAlert, Pause, X } from "lucide-react";
 import { RoleChip, StateMark, agentName } from "./marks";
 import { cost, elapsed } from "./format";
-import { allAgents, findUnit } from "./model";
-import { ROLE_NAME, STAGES, STAGE_LABEL, STATE_LABEL, type Agent, type Ghost, type Hold, type LiveUnit, type QuietUnit, type Selection, type Stage, type Swarm, type Terminal, type Unit, type ViewProps } from "./types";
+import { allAgents, findUnit, ROLE_NAME, STAGES, STAGE_LABEL, STATE_LABEL, type Agent, type Ghost, type Hold, type LiveUnit, type QuietUnit, type Stage, type Swarm, type Terminal, type Unit } from "@infinite/attention/swarm";
+import type { Selection, ViewProps } from "./types";
 
 export const HOLD_WORDS: Record<Hold, string> = { input: "needs input", paused: "paused", blocked: "blocked" };
 export const TERMINAL_WORDS: Record<Terminal, string> = {

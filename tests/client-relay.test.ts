@@ -8,12 +8,15 @@ import type { IncomingMessage } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { MAX_RESPONSE_BYTES } from "@infinite/remote/protocol";
 import { createClientApi, HttpError, NoAnswerError, requireDirect } from "../packages/host/src/client-api.js";
 import { terminalConnection } from "../packages/host/src/client-transport.js";
 import { hashToken } from "../packages/host/src/config.js";
 import { createRelayServer } from "../packages/host/src/relay.js";
 import { hostEntryArgs, inProcessHost, waitFor } from "./helpers.js";
+import { swarmFixture } from "./fixtures/web-swarm-data";
 import { httpRunner, listen, wireProxy } from "./remote-fixture.js";
+import { BOARD_ANSWER_KEYS, SENT_WARNING, STALE, branched, entriesOf, hostReply, sleep, strip, teamOf, waitUntil, withScreen, withoutPrompt } from "./swarm-harness.js";
 
 async function testRelay(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), "cli-relay-")), tokenFile = join(root, "registration.key");
@@ -236,4 +239,116 @@ test("the 30 second relay deadline leaves a concurrent poll on the same channel"
   assert.equal((await poll).path, "/api/teams");
   await api.json("/me");
   assert.equal(registration.upgrades.length, 1);
+});
+
+type Held = { path: string; release: () => void };
+async function relayedApi(t: TestContext, answer: Parameters<typeof httpRunner>[0]) {
+  const registration = await testRelay(t);
+  const runner = await httpRunner(answer, registration);
+  t.after(() => runner.close());
+  await registration.ready();
+  const api = createClientApi({ origin: registration.origin, token: runner.token, relay: { machineId: runner.machineId } });
+  const { transport } = api;
+  if (transport.kind !== "relay") throw new Error("Expected a relay transport");
+  t.after(() => transport.remote.close());
+  const flight = { now: 0, peak: 0 };
+  const send = transport.remote.request;
+  transport.remote.request = ((path, init) => {
+    flight.peak = Math.max(flight.peak, ++flight.now);
+    return send(path, init).finally(() => { flight.now -= 1; });
+  }) as typeof send;
+  return { api, flight, requests: runner.requests };
+}
+
+test("relayed requests wait in order for one of eight slots, and a request that leaves the queue is never sent", { timeout: 30000 }, async t => {
+  const held: Held[] = [];
+  const { api, flight, requests } = await relayedApi(t, ({ path }) => new Promise(resolve => { held.push({ path, release: () => resolve({ path }) }); }));
+  const timeout = AbortSignal.timeout;
+  let deadlines = 0;
+  t.mock.method(AbortSignal, "timeout", (ms: number) => { if (ms === 30000) deadlines += 1; return timeout(ms); });
+  const leaving = new AbortController();
+  const read = (index: number) => `/sessions?n=${index}`, served = (index: number) => `/api${read(index)}`;
+  const results = Array.from({ length: 12 }, (_, index) => api
+    .json<{ path: string }>(read(index), undefined, index === 9 ? leaving.signal : undefined, undefined, undefined, index === 10 ? 200 : undefined)
+    .then(value => value.path, (error: unknown) => error));
+  await waitUntil(() => held.length === 8, "eight requests at the host");
+  const timedOut = await results[10];
+  assert.ok(timedOut instanceof NoAnswerError && timedOut.code === "aborted" && timedOut.message === "Relay request timed out. Request canceled before delivery", String(timedOut));
+  leaving.abort();
+  const left = await results[9];
+  assert.ok(left instanceof NoAnswerError && left.code === "aborted" && left.message === "Request canceled before delivery", String(left));
+  assert.deepEqual([held.length, requests.length, flight.now, flight.peak, deadlines], [8, 8, 8, 8, 8], "eight requests are in flight, and the rest wait without a deadline");
+  assert.deepEqual(held.map(item => item.path).sort(), Array.from({ length: 8 }, (_, index) => served(index)));
+  held[0]!.release();
+  await waitUntil(() => held.length === 9, "the first waiting request takes the freed slot");
+  held[1]!.release();
+  await waitUntil(() => held.length === 10, "the next request still waiting takes the next slot");
+  assert.deepEqual([held[8]!.path, held[9]!.path, deadlines, flight.peak], [served(8), served(11), 10, 8], "requests that left the queue are skipped and start no deadline");
+  for (const item of held) item.release();
+  assert.deepEqual((await Promise.all(results)).filter(value => typeof value === "string"), [0, 1, 2, 3, 4, 5, 6, 7, 8, 11].map(served));
+  assert.deepEqual([requests.length, flight.now], [10, 0]);
+});
+
+test("a swarm board refresh over the relay answers every read and keeps request slots free for an answer", { timeout: 30000 }, async t => {
+  const fixture = branched(withoutPrompt(swarmFixture(Date.now())));
+  const team = teamOf(fixture, "fix-login");
+  const posts = entriesOf(team).map(entry => ({ ...entry, entryId: randomUUID() }));
+  const teamPath = `/api/teams/${team.id}`, answerPath = `${teamPath}/decisions/${team.decisions[0]!.id}/answer`;
+  const firstReads = ["/api/goals", "/api/me", "/api/missions", "/api/routines", "/api/sessions", "/api/teams?view=list"];
+  const held: Held[] = [];
+  let hold = false, oversized = false;
+  const { api, flight, requests } = await relayedApi(t, ({ path }) => {
+    const reply = () => {
+      if (path !== answerPath) return hostReply(fixture, path.slice(4), () => posts);
+      if (!oversized) return {};
+      oversized = false;
+      return { value: "x".repeat(MAX_RESPONSE_BYTES) };
+    };
+    return hold ? new Promise(resolve => { held.push({ path, release: () => resolve(reply()) }); }) : reply();
+  });
+  await withScreen(api as never, { teamId: team.id, pollIntervalMs: 60000 }, async ({ raw, latest, press, screen }) => {
+    await waitUntil(() => latest().includes('Swarm "fix-login"') && latest().includes("> #3") && latest().includes(`Summary: Body of ${posts[2]!.entryId}.`) && latest().includes(BOARD_ANSWER_KEYS),
+      "the board with its posts, the latest message and the answer key");
+    const served = requests.map(request => request.path);
+    for (const path of [...firstReads, "/api/machine/resources", "/api/decision-queue", teamPath, `${teamPath}/entries?limit=100`, `${teamPath}/entries/${posts[2]!.entryId}`])
+      assert.ok(served.includes(path), `the host served ${path}`);
+    assert.ok(flight.peak <= 6, `a refresh keeps at most six reads in flight, and this one had ${flight.peak}`);
+
+    hold = true;
+    press("\x1b[A");
+    await waitUntil(() => held.length === 6, "six refresh reads at the host");
+    await sleep(100);
+    assert.deepEqual([held.map(item => item.path).sort(), flight.now], [firstReads, 6], "the other refresh reads wait for a refresh slot");
+    press("a");
+    press("Ship");
+    press("\r");
+    await waitUntil(() => held.length === 7, "the answer's check at the host while the refresh is held");
+    assert.equal(held[6]!.path, teamPath);
+    held[6]!.release();
+    await waitUntil(() => held.length === 8, "the answer at the host while the refresh is held");
+    assert.deepEqual([held[7]!.path, flight.now], [answerPath, 7]);
+    held[7]!.release();
+    await waitUntil(() => latest().includes("Answer submitted."), "the answer confirmed before the refresh finishes");
+    assert.equal(held.length, 8);
+    hold = false;
+    for (const item of held) item.release();
+    await waitUntil(() => latest().includes("> #2") && latest().includes(`Body of ${posts[1]!.entryId}.`), "the held refresh completes with the selected post's message");
+
+    oversized = true;
+    press("a");
+    press("Hold");
+    press("\r");
+    await waitUntil(() => latest().includes("Answer not confirmed: Host returned HTTP 413 (response-too-large)") && latest().includes("enter retry the same answer · esc stop"),
+      "a reply too large for the relay leaves the answer unconfirmed");
+    assert.ok(!latest().includes(STALE));
+    press("\r");
+    await waitUntil(() => latest().includes("Answer submitted.") && !latest().includes("Answer not confirmed"), "the retry confirmed");
+    const sent = requests.filter(request => request.path === answerPath).map(request => request.body as { requestId: string; text: string });
+    assert.deepEqual(sent.map(item => item.text), ["Ship", "Hold", "Hold"]);
+    assert.ok(sent[2]!.requestId === sent[1]!.requestId && sent[1]!.requestId !== sent[0]!.requestId, "the retry reuses the request ID of the unconfirmed answer");
+    press("q");
+    assert.equal(await screen, undefined);
+    assert.ok(!raw.some(chunk => chunk === SENT_WARNING || strip(chunk).includes("Update failed")), "no read failed and no answer stayed unconfirmed");
+  });
+  assert.equal(flight.peak, 7, "six refresh reads and one answer request were the most in flight");
 });

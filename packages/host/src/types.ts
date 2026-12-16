@@ -546,6 +546,7 @@ export interface TeamLaunchScope {
   spritePlan?: import("./sprites/member-source.js").SpriteWorkerPlan;
   haltScope?: readonly string[];
   missionReadPaths?: readonly string[];
+  member?: { scratch: string; instructions: string };
 }
 
 export interface WorkerState {

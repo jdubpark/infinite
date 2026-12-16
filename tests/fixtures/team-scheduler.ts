@@ -39,7 +39,7 @@ export function schedulerFixture() {
   const journals = new Map([[sessionId, journal]]);
   const states = new Map([[sessionId, state]]);
   const sessions = new Map<string, { assignment: TeamAssignment; cwd: string; provider: string; title: string }>();
-  const launches: { requestId: string; provider: string; prompt: string; continuation?: { mode: "start" | "resume"; nativeSessionId: string }; profile?: TeamModelProfile }[] = [];
+  const launches: { requestId: string; provider: string; prompt: string; continuation?: { mode: "start" | "resume"; nativeSessionId: string }; profile?: TeamModelProfile; member?: { scratch: string; instructions: string } }[] = [];
   let permissionAnswers = 0;
   let reads = 0;
   const manager = {
@@ -70,8 +70,9 @@ export function schedulerFixture() {
       if (current) current.status = "exited";
       return manager.state(requestedId);
     },
-    createTeamSession: async (request: { requestId: string; provider: string; title: string; prompt: string; continuation?: { mode: "start" | "resume"; nativeSessionId: string } }, assignment: TeamAssignment, cwd: string, profile?: TeamModelProfile) => {
+    createTeamSession: async (request: { requestId: string; provider: string; title: string; prompt: string; continuation?: { mode: "start" | "resume"; nativeSessionId: string } }, assignment: TeamAssignment, cwd: string, profile?: TeamModelProfile, _root?: string, _trusted?: boolean, header?: { member?: { scratch: string; instructions: string } }, _github?: unknown) => {
       launches.push({ requestId: request.requestId, provider: request.provider, prompt: request.prompt,
+        ...(header?.member ? { member: structuredClone(header.member) } : {}),
         ...(request.continuation ? { continuation: structuredClone(request.continuation) } : {}),
         ...(profile ? { profile: structuredClone(profile) } : {}) });
       const session = { assignment: structuredClone(assignment), cwd, provider: request.provider, title: request.title };

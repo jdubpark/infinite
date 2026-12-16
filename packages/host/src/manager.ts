@@ -38,6 +38,7 @@ import { deferredCallOpen, type HeadlessPermissionChannel } from "./permission-h
 import { agentBoundary, confirmDeadTeamRuntime, inventoryRuntimeProcesses, mergeRecordedRuntimeTree, runtimeIdentity, stopRuntimeTree, type RuntimeProcess, type TeamRuntimeInspection, type TeamRuntimeRetirement } from "./team-retirement.js";
 import { TeamError } from "./team-workspace.js";
 import { prepareMemberTrace } from "./member-traces.js";
+import { memberLaunchProfile } from "./team-member-launch.js";
 import { projectGithubRepository, sessionGithubGrant, sessionGithubScopeFor, type GithubGrantScope, type SessionGithubOrigin } from "./github-grants.js";
 import {
   isEvalSession, missingTeamExecutionIdentity, resolveLaunchExecutionIdentity, sessionExecutionIdentity,
@@ -360,6 +361,8 @@ export class Manager {
       throw new ContentError("Host-owned launch fields must be supplied through the team launch header", 400);
     const resolvedIdentity = resolveLaunchExecutionIdentity(header);
     if (!resolvedIdentity.ok) throw new ContentError(resolvedIdentity.message, 400);
+    const member = header.member;
+    if (member && (!isAbsolute(member.scratch) || !member.instructions || Buffer.byteLength(member.instructions) > 4096 || member.instructions.includes("\0"))) throw new ContentError("The member launch scope needs an absolute scratch directory and instructions up to 4096 bytes", 400);
     if (header.configId !== undefined && !/^[0-9a-f]{64}$/.test(header.configId)) throw new ContentError("The session config ID must be a lowercase SHA-256 digest", 400);
     let continuation: NativeContinuation | undefined;
     if (request.continuation !== undefined) {
@@ -992,6 +995,7 @@ export class Manager {
       if (request.localUi && openCode?.major === 2) throw new ContentError("Local native OpenCode sessions need OpenCode 1; the installed OpenCode is version 2. Use terminal mode or a team member.");
       const cwd = request.teamCwd ?? projectCwd(project.path, request.cwd);
       let profile = plan?.profile ?? teamModelLaunch(configuredProfile, request.teamModelProfile, openCode?.major);
+      if (request.team && !sprite && scope?.member) profile = memberLaunchProfile(request.provider, profile, request.team.role, cwd, scope.member.scratch);
       if (request.team?.role === "permission-coordinator") profile = permissionCoordinatorLaunch(request.provider, profile);
       if (request.team?.role === "mission-coordinator") profile = missionCoordinatorLaunch(parseMissionCoordinatorProvider(request.provider), profile, scope?.missionReadPaths, request.teamCwd);
       if (request.continuation) profile = withNativeContinuation(profile, request.continuation);
@@ -1051,7 +1055,7 @@ export class Manager {
       session.codeMode = plan?.codeMode ?? codeModeEnabled(this.config.codeMode?.claude, request.provider, facts, recorded, executionIdentity);
       if (request.recordedCodeMode && !session.codeMode)
         throw new ContentError("The host asked for Code Mode when this conversation started. Claude Code resumes a Code Mode conversation only with Code Mode on, and a headless resume on this host cannot ask for it. Start a new session instead of resuming it.", 409);
-      const prompt = request.nativeArgs !== undefined ? "" : plan?.prompt ?? composeLaunchPrompt(context, request.prompt, request.provider, Boolean(request.team), session.codeMode);
+      const prompt = request.nativeArgs !== undefined ? "" : plan?.prompt ?? composeLaunchPrompt(context, request.team && !sprite && scope?.member ? `${request.prompt}\n\n${scope.member.instructions}` : request.prompt, request.provider, Boolean(request.team), session.codeMode);
       const remote = sprite ? await this.sprites!.workerBootstrap(sprite, request.team) : undefined;
       if (request.team?.role === "mission-coordinator" && request.provider === "antigravity") prepareAntigravityMissionMcp(session.cwd, scope?.missionReadPaths);
       if (openCode?.major === 2 && openCodeLaunch)

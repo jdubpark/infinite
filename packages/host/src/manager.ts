@@ -13,6 +13,7 @@ import { isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
 import { unseal, unsealWith, writeSealed } from "./vault.js";
+import { writeSessionContextPack } from "./session-context-pack.js";
 import { readIndexedEvents } from "./signal-index.js";
 import { canonicalOrResolved, collectLivePermissionSockets, ensureSocketDir, existingWorkerSocket, readRecordedSocketPath, removeWorkerSockets, trustedWorkerSocket, workerCall, workerCallAt, type SocketTarget } from "./ipc.js";
 import { SealedFileCache, collectUnreadableActiveStates, listedSavedState, listedSession, parseStoredSession, publicAttention, savedState, unavailableState, withDefaultAttention, type ListedSession, type SavedStatus, type StoredSession } from "./session-listing.js";
@@ -1067,6 +1068,7 @@ export class Manager {
         ...(githubGrant ? { github: githubGrant } : {}), ...(codexTraceRoot ? { codexTraceRoot } : {}),
       };
       const start = () => {
+        if (scope?.contextPack) writeSessionContextPack(dir, this.key, id, scope.contextPack);
         writeSealed(join(dir, "meta.sealed"), this.key, `${id}:meta`, { session, fingerprint });
         if (request.team) try { this.fuse?.started(id); } catch {}
         return this.startWorker(input);

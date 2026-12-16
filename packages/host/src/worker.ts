@@ -37,6 +37,7 @@ import {
   type SignalEvent,
 } from "@infinite/attention";
 import { Journal, writeSealed } from "./vault.js";
+import { readSessionContextPack } from "./session-context-pack.js";
 import { ensureSocketDir, socketPath } from "./ipc.js";
 import { startHookServer, HookPayloadError, type HookAnswer, type HookReply, type HookRoute } from "./hooks.js";
 import { EvidenceReader } from "./evidence/reader.js";
@@ -1395,7 +1396,10 @@ server.on("error", () => process.exit(1));
 server.listen(workerSocket, async () => {
   chmodSync(workerSocket, 0o600);
   try {
-    if (!journal.seq) journal.append("lifecycle", { status: "starting", provider, contextVersion: session.contextVersion });
+    if (!journal.seq) {
+      const contextPack = readSessionContextPack(dir, key, session.id);
+      journal.append("lifecycle", { status: "starting", provider, contextVersion: session.contextVersion, ...(contextPack ? { contextPack } : {}) });
+    }
     persist();
     const hooks = hookServer ? { url: hookServer.url, token: hookToken } : null;
     const remote = session.runtime?.transport === "sprite";

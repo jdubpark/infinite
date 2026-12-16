@@ -5,7 +5,16 @@
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
-  "exports": { ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" } },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./swarm": {
+      "types": "./dist/swarm/index.d.ts",
+      "default": "./dist/swarm/index.js"
+    }
+  },
   "scripts": {
     "build": "sh ../../scripts/cloud-npm.sh 'tsc -p tsconfig.json'",
     "typecheck": "sh ../../scripts/cloud-npm.sh 'tsc --noEmit -p tsconfig.json'"

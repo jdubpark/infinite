@@ -1,10 +1,10 @@
-import { approvalOwner } from "./approval";
+import { approvalOwner } from "./approval.js";
 import {
   AGENT_STATES, STAGES,
   type Agent, type AgentState, type Ghost, type Hold, type MissionSwarm, type QuietUnit, type RoleCode, type Stage,
   type Swarm, type SwarmInput, type SwarmMember, type SwarmMission, type SwarmModel, type SwarmSession,
   type SwarmTeam, type SwarmTask, type TeamSwarm, type Terminal, type TeamStatus, type Unit,
-} from "./types";
+} from "./types.js";
 
 type Attention = NonNullable<SwarmSession["attention"]>;
 type Owner = "coordinator" | "person";

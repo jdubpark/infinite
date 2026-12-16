@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { ApiContext, ApiError, type Api, type Me } from "../../apps/web/src/api";
 import { SwarmView, type SwarmViewName } from "../../apps/web/src/swarm/SwarmView";
-import type { SwarmSession, SwarmTeam } from "../../apps/web/src/swarm/types";
+import type { SwarmSession, SwarmTeam } from "@infinite/attention/swarm";
 import { LONG_TOOL, swarmFixture, type SwarmFixture } from "./web-swarm-data";
 
 type Variant = { shuffleUpdated: boolean; flipState: boolean; idle: boolean; longTool: boolean };

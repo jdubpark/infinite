@@ -1,4 +1,5 @@
-import type { Agent, AgentState, CodeMap, SessionTouches, Swarm, SwarmModel, Unit } from "./types";
+import type { Agent, AgentState, Swarm, SwarmModel, Unit } from "@infinite/attention/swarm";
+import type { CodeMap, SessionTouches } from "./types";
 
 export const GRAPH_BUDGET = { agents: 60, projects: 6, areas: 120, codeLinks: 400 };
 const NEIGHBOURS_PER_AREA = 3;

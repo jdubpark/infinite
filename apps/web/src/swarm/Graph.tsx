@@ -3,7 +3,8 @@ import { agentName, StateMark } from "./marks";
 import { buildGraph, nodeId, type GraphData, type GraphLink, type GraphNode, type LinkKind } from "./graph-model";
 import { GRID, layoutGraph, linkPath } from "./graph-layout";
 import { useSwarmContext } from "./use-context";
-import type { Agent, AgentState, Selection, SwarmModel, ViewProps } from "./types";
+import type { Agent, AgentState, SwarmModel } from "@infinite/attention/swarm";
+import type { Selection, ViewProps } from "./types";
 import "./graph.css";
 
 export type GraphProps = ViewProps & {

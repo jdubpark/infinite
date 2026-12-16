@@ -1,4 +1,4 @@
-import type { SwarmSession, SwarmTeam } from "./types";
+import type { SwarmSession, SwarmTeam } from "./types.js";
 
 export function approvalOwner(team: SwarmTeam, sessionId: string, prompt?: NonNullable<SwarmSession["attention"]>["prompt"]): "coordinator" | "person" {
   const decision = [...(team.permissionDecisions ?? [])].reverse().find(item => item.targetSessionId === sessionId && item.promptId === prompt?.id);

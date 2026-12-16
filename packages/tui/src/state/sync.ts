@@ -6,6 +6,8 @@ import type {
 
 export const STALE_GRACE_MS = 3000;
 export const MAX_LIVE_TOPICS = 16;
+export const SSE_RECONNECT_BASE_MS = 1000;
+export const SSE_RECONNECT_MAX_MS = 15000;
 
 export const POLL_INTERVALS_MS = {
   decisionsVisible: 1800,
@@ -520,7 +522,10 @@ export class LiveSyncEngine {
   private sseAbort: AbortController | null = null;
   private sseTopicSignature = "";
   private sseLive = false;
+  private sseReconnectTimer: TimerHandle | null = null;
+  private sseReconnectAttempt = 0;
   private staleTimer: TimerHandle | null = null;
+  private degradedSources = new Set<string>();
   private pollTimers = new Map<PollJobId, { handle: TimerHandle; intervalMs: number; key: string }>();
   private inFlightPolls = new Set<PollJobId>();
   private teamEntryCaches = new Map<string, TeamEntrySyncCache>();
@@ -567,6 +572,9 @@ export class LiveSyncEngine {
     this.sseAbort?.abort();
     this.sseAbort = null;
     this.sseTopicSignature = "";
+    this.clearSseReconnectTimer();
+    this.sseReconnectAttempt = 0;
+    this.degradedSources.clear();
     this.clearStaleTimer();
     for (const entry of this.pollTimers.values()) this.clearTimer(entry.handle);
     this.pollTimers.clear();
@@ -574,6 +582,7 @@ export class LiveSyncEngine {
 
   setContext(next: SyncContext): void {
     this.context = { ...next };
+    this.pruneDegradedSources();
     if (!this.running) return;
     this.ensureSseConnection();
     this.reconcilePollers(false);
@@ -609,30 +618,31 @@ export class LiveSyncEngine {
     try {
       if (job.id === "decisions") {
         const queue = await this.api.json<DecisionQueueSnapshot>(job.path, undefined, signal);
-        this.markSyncOk();
+        this.markSourceOk(job.id);
         this.callbacks.onDecisions?.(queue);
       } else if (job.id === "board") {
         const board = await this.api.json<BoardSnapshot>(job.path, undefined, signal);
-        this.markSyncOk();
+        this.markSourceOk(job.id);
         this.callbacks.onBoard?.(board);
       } else if (job.id === "mission-progress" && job.missionId) {
         const page = await this.api.json<MissionProgressPage>(job.path, undefined, signal);
         this.missionCursors.set(job.missionId, page.cursor);
-        this.markSyncOk();
+        this.markSourceOk(job.id);
         this.callbacks.onMissionProgress?.(job.missionId, page);
       } else if (job.id === "team-entries" && job.teamId) {
         const prior = this.teamEntryCaches.get(job.teamId) ?? createTeamEntrySyncCache();
         const synced = await syncTeamEntriesIncremental(this.api, job.teamId, prior, signal);
         this.teamEntryCaches.set(job.teamId, synced);
-        this.markSyncOk();
+        this.markSourceOk(job.id);
         this.callbacks.onTeamEntries?.(job.teamId, synced);
       } else if (job.id === "resources") {
         const resources = await this.api.json<ResourcesSnapshot>(job.path, undefined, signal);
-        this.markSyncOk();
+        this.markSourceOk(job.id);
         this.callbacks.onResources?.(resources);
       }
     } catch (error) {
       if (signal?.aborted) return;
+      this.degradedSources.add(job.id);
       const next = this.freshness.syncError(this.now(), error instanceof Error ? error.message : "Poll request failed.");
       this.scheduleStaleTimer();
       this.callbacks.onFreshness?.(next);
@@ -641,10 +651,41 @@ export class LiveSyncEngine {
     }
   }
 
+  private pruneDegradedSources(): void {
+    const activeIds = new Set<string>(this.getPollPlan().map(job => job.id));
+    for (const source of [...this.degradedSources]) {
+      if (source !== "sse" && !activeIds.has(source)) this.degradedSources.delete(source);
+    }
+  }
+
+  private markSourceOk(source: string): void {
+    this.degradedSources.delete(source);
+    this.pruneDegradedSources();
+    if (this.degradedSources.size > 0) return;
+    this.markSyncOk();
+  }
+
   private markSyncOk(): void {
     const next = this.freshness.syncOk(this.now());
     this.clearStaleTimer();
     this.callbacks.onFreshness?.(next);
+  }
+
+  private clearSseReconnectTimer(): void {
+    if (this.sseReconnectTimer !== null) {
+      this.clearTimer(this.sseReconnectTimer);
+      this.sseReconnectTimer = null;
+    }
+  }
+
+  private scheduleSseReconnect(): void {
+    if (!this.running || this.sseReconnectTimer !== null) return;
+    const delayMs = Math.min(SSE_RECONNECT_MAX_MS, SSE_RECONNECT_BASE_MS * (2 ** Math.min(this.sseReconnectAttempt, 4)));
+    this.sseReconnectAttempt += 1;
+    this.sseReconnectTimer = this.setTimer(() => {
+      this.sseReconnectTimer = null;
+      if (this.running) this.ensureSseConnection(true);
+    }, delayMs);
   }
 
   private clearStaleTimer(): void {
@@ -668,6 +709,7 @@ export class LiveSyncEngine {
     const topics = buildLiveTopics(this.context);
     const signature = topics.join(",");
     if (!forceReconnect && this.sseAbort && signature === this.sseTopicSignature) return;
+    this.clearSseReconnectTimer();
     this.sseAbort?.abort();
     this.sseTopicSignature = signature;
     const controller = new AbortController();
@@ -677,6 +719,7 @@ export class LiveSyncEngine {
 
   private async consumeSse(topics: LiveTopic[], signal: AbortSignal): Promise<void> {
     const parser = new SseStreamParser();
+    let closedByEvent = false;
     try {
       const response = await this.api.request(buildEventsPath(topics), undefined, signal, { Accept: "text/event-stream" }, "GET");
       if (!response.body) throw new Error("Live event stream body is unavailable.");
@@ -685,12 +728,30 @@ export class LiveSyncEngine {
       while (!signal.aborted && this.running) {
         const { done, value } = await reader.read();
         if (done) break;
-        if (value) for (const event of parser.push(value)) this.handleSseEvent(event);
+        if (value) {
+          for (const event of parser.push(value)) {
+            if (this.handleSseEvent(event)) {
+              closedByEvent = true;
+              break;
+            }
+          }
+        }
+        if (closedByEvent) {
+          void reader.cancel().catch(() => {});
+          break;
+        }
       }
-      for (const event of parser.flush()) this.handleSseEvent(event);
-      if (!signal.aborted && this.running) this.handleSseDrop("Live event stream closed.");
+      if (!closedByEvent) {
+        for (const event of parser.flush()) {
+          if (this.handleSseEvent(event)) {
+            closedByEvent = true;
+            break;
+          }
+        }
+      }
+      if (!closedByEvent && !signal.aborted && this.running) this.handleSseDrop("Live event stream closed.");
     } catch (error) {
-      if (!signal.aborted && this.running) {
+      if (!closedByEvent && !signal.aborted && this.running) {
         this.handleSseDrop(error instanceof Error ? error.message : "Live event stream failed.");
       }
     }
@@ -698,18 +759,27 @@ export class LiveSyncEngine {
 
   private handleSseDrop(message: string): void {
     this.sseLive = false;
+    this.sseAbort = null;
+    this.degradedSources.add("sse");
     const next = this.freshness.sseDrop(this.now(), message);
     this.scheduleStaleTimer();
+    this.scheduleSseReconnect();
     this.callbacks.onFreshness?.(next);
   }
 
-  private handleSseEvent(event: ParsedSseEvent): void {
+  private handleSseEvent(event: ParsedSseEvent): boolean {
     if (event.kind === "comment") {
-      this.markSyncOk();
-    } else if (event.kind === "close") {
+      this.sseReconnectAttempt = 0;
+      this.markSourceOk("sse");
+      return false;
+    }
+    if (event.kind === "close") {
       this.handleSseDrop(`Stream closed (${event.reason}).`);
-    } else if (event.kind === "update") {
-      this.markSyncOk();
+      return true;
+    }
+    if (event.kind === "update") {
+      this.sseReconnectAttempt = 0;
+      this.markSourceOk("sse");
       this.callbacks.onSseUpdate?.(event.update);
       if (event.update.topic === "refetch") {
         for (const job of this.getPollPlan()) {
@@ -717,6 +787,7 @@ export class LiveSyncEngine {
         }
       }
     }
+    return false;
   }
 
   private reconcilePollers(immediate: boolean): void {

@@ -13,7 +13,8 @@ import {
 import {
   BOARD_REVALIDATE_EVERY_TICKS, buildLiveTopics, computePollPlan, createTeamEntrySyncCache,
   formatMissionResyncNotice, LiveSyncEngine, MAX_LIVE_TOPICS, parseMissionProgressCursor,
-  POLL_INTERVALS_MS, SseStreamParser, STALE_GRACE_MS, syncTeamEntriesIncremental, type PollJobSpec,
+  POLL_INTERVALS_MS, SSE_RECONNECT_BASE_MS, SseStreamParser, STALE_GRACE_MS,
+  syncTeamEntriesIncremental, type PollJobSpec,
 } from "../packages/tui/src/state/sync.js";
 import type {
   BoardColumn, BoardItem, BoardSnapshot, DeviceRole, EntryHead, LiveTopic,
@@ -535,8 +536,8 @@ function simulateSeed(seed: number, counts: Counts): void {
       if (r.chance(0.65)) { apply({ type: "mutation-retry", targetKey: target.targetKey, now }, step); bump(counts, "mutation:manual-retry"); }
       else { apply({ type: "mutation-discard", targetKey: target.targetKey }, step); bump(counts, "mutation:discard"); }
     } else {
-      const kind = r.pick<MutationKind>(["mission-create", "team-steer", "mission-steer", "halt", "decision-answer"]);
-      const targetKey = kind === "team-steer" ? "team:t-1:steer" : kind === "mission-steer" ? "mission:m-1:steer" : kind === "decision-answer" ? "decision:mission:m-1:d-2" : `op:${kind}`;
+      const kind = r.pick<MutationKind>(["mission-create", "team-steer", "team-control", "mission-steer", "halt", "decision-answer"]);
+      const targetKey = kind === "team-steer" ? "team:t-1:steer" : kind === "team-control" ? "team:t-1:control" : kind === "mission-steer" ? "mission:m-1:steer" : kind === "decision-answer" ? "decision:mission:m-1:d-2" : `op:${kind}`;
       apply({
         type: "mutation-begin",
         mutation: {
@@ -694,6 +695,20 @@ test("each invariant I1..I10 catches its targeted deliberate state mutation", ()
       overrides: { plan: [...basePlan, { id: "resources", path: "/resources", intervalMs: POLL_INTERVALS_MS.resourcesVisible }] },
     };
   });
+
+  const ctrlState = reduceWorkbench(baseLive(), { type: "set-role", role: "controller" });
+  const deniedCtrl = reduceWorkbench(ctrlState, {
+    type: "mutation-begin",
+    mutation: { targetKey: "team:t-1:pause", kind: "team-control", path: "/teams/t-1/pause", revision: 2, payload: {}, now: 1200, requestId: "req-tc-ctrl" },
+  });
+  assert.equal(Object.hasOwn(deniedCtrl.mutations.entries, "team:t-1:pause"), false);
+  assert.equal(canRolePerformMutation("controller", "team-control"), false);
+  assert.equal(canRolePerformMutation("owner", "team-control"), true);
+  const allowedOwner = reduceWorkbench(baseLive(), {
+    type: "mutation-begin",
+    mutation: { targetKey: "team:t-1:pause", kind: "team-control", path: "/teams/t-1/pause", revision: 2, payload: {}, now: 1200, requestId: "req-tc-owner" },
+  });
+  assert.equal(allowedOwner.mutations.entries["team:t-1:pause"]?.requestId, "req-tc-owner");
 });
 
 test("SSE chunk parser, incremental team blackboard sync, and LiveSyncEngine focus timer work deterministically", async () => {
@@ -819,4 +834,102 @@ test("SSE chunk parser, incremental team blackboard sync, and LiveSyncEngine foc
   assert.equal(refused.kind, "refused");
   assert.equal(refused.message, "Revision conflict from host");
   assert.equal(actionStore.isLocked("team:t-1:steer"), false);
+});
+
+test("LiveSyncEngine blocks cross-source false recovery and schedules bounded SSE reconnects", async () => {
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+  };
+  let clock = 10_000;
+  let decisionsFail = false;
+  let sseConnects = 0;
+  let sseShouldReject = false;
+  const controllers: ReadableStreamDefaultController<Uint8Array>[] = [];
+  const scheduled = new Map<number, { fn: () => void; ms: number }>();
+  let timerSeq = 1;
+  const enc = new TextEncoder();
+
+  const api: WorkbenchApi = {
+    async request(path: string) {
+      assert.match(path, /^\/events\?topics=sessions%2Cteams$/);
+      sseConnects += 1;
+      if (sseShouldReject) throw new Error("connect refused");
+      const stream = new ReadableStream<Uint8Array>({ start(controller) { controllers.push(controller); } });
+      return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+    },
+    async json<T>(path: string): Promise<T> {
+      if (path === "/decision-queue") {
+        if (decisionsFail) throw Object.assign(new Error("decision queue 503"), { status: 503 });
+        return { decisions: [] } as T;
+      }
+      if (path === "/board") return { items: [] } as T;
+      throw new Error(`unexpected ${path}`);
+    },
+  };
+
+  const engine = new LiveSyncEngine({
+    api,
+    context: { decisionsVisible: true, boardVisible: false, resourcesVisible: false },
+    focused: true, graceMs: STALE_GRACE_MS, now: () => clock,
+    setTimer: (fn, ms) => { const id = timerSeq++; scheduled.set(id, { fn, ms }); return id as unknown as ReturnType<typeof setTimeout>; },
+    clearTimer: handle => { scheduled.delete(handle as unknown as number); },
+  });
+
+  engine.start();
+  await flushMicrotasks();
+  assert.equal(sseConnects, 1);
+  controllers[0]!.enqueue(enc.encode(": connected\n\n"));
+  await flushMicrotasks();
+  assert.equal(engine.getFreshness().phase, "live");
+  assert.equal(engine.getFreshness().mutationsAllowed, true);
+
+  decisionsFail = true;
+  clock = 11_000;
+  await engine.runPollJob({ id: "decisions", path: "/decision-queue", intervalMs: POLL_INTERVALS_MS.decisionsVisible });
+  assert.equal(engine.getFreshness().phase, "degraded-grace");
+  assert.equal(engine.getFreshness().mutationsAllowed, false);
+
+  clock = 11_500;
+  controllers[0]!.enqueue(enc.encode(": heartbeat\n\n"));
+  controllers[0]!.enqueue(enc.encode('event: update\ndata: {"topic":"sessions","data":[]}\n\n'));
+  await flushMicrotasks();
+  assert.equal(engine.getFreshness().mutationsAllowed, false);
+  assert.equal(engine.getFreshness().phase, "degraded-grace");
+
+  decisionsFail = false;
+  clock = 12_000;
+  await engine.runPollJob({ id: "decisions", path: "/decision-queue", intervalMs: POLL_INTERVALS_MS.decisionsVisible });
+  assert.equal(engine.getFreshness().phase, "live");
+  assert.equal(engine.getFreshness().mutationsAllowed, true);
+
+  clock = 13_000;
+  controllers[0]!.enqueue(enc.encode('event: close\ndata: {"reason":"buffer-limit"}\n\n'));
+  await flushMicrotasks();
+  assert.equal(engine.getFreshness().mutationsAllowed, false);
+  const firstReconnect = [...scheduled.entries()].find(([, item]) => item.ms === SSE_RECONNECT_BASE_MS);
+  assert.ok(firstReconnect, "expected bounded SSE reconnect timer at base delay");
+
+  await engine.runPollJob({ id: "decisions", path: "/decision-queue", intervalMs: POLL_INTERVALS_MS.decisionsVisible });
+  assert.equal(engine.getFreshness().mutationsAllowed, false);
+
+  sseShouldReject = true;
+  scheduled.delete(firstReconnect[0]);
+  firstReconnect[1].fn();
+  await flushMicrotasks();
+  assert.equal(sseConnects, 2);
+  const secondReconnect = [...scheduled.entries()].find(([, item]) => item.ms === SSE_RECONNECT_BASE_MS * 2);
+  assert.ok(secondReconnect, "expected exponential backoff reconnect timer on consecutive failure");
+
+  sseShouldReject = false;
+  scheduled.delete(secondReconnect[0]);
+  secondReconnect[1].fn();
+  await flushMicrotasks();
+  assert.equal(sseConnects, 3);
+  controllers[1]!.enqueue(enc.encode(": connected\n\n"));
+  await flushMicrotasks();
+  assert.equal(engine.getFreshness().phase, "live");
+  assert.equal(engine.getFreshness().mutationsAllowed, true);
+
+  engine.stop();
+  assert.equal(scheduled.size, 0);
 });

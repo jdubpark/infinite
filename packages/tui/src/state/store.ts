@@ -71,6 +71,7 @@ const OWNER_ONLY_MUTATIONS = new Set<MutationKind>([
   "session-create",
   "mission-steer",
   "mission-control",
+  "team-control",
   "entry-withdraw",
   "halt",
   "fuse",
@@ -179,7 +180,7 @@ export function canRolePerformMutation(
   if (kind === "decision-answer") {
     return decisionKind === "team";
   }
-  return kind === "session-answer" || kind === "team-steer" || kind === "team-control";
+  return kind === "session-answer" || kind === "team-steer";
 }
 
 export function canPerformMutation(

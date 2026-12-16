@@ -56,6 +56,47 @@ infinite close SESSION_ID  # confirm before ending its provider process
 
 `egress` prints what the optional [egress proxy](../deploy/ubuntu/egress.md) recorded: its mode, the age of its summary, a failed policy reload if any, and each project's hosts with would-deny counts first. `--project` narrows it to one project and `--json` prints the host's full view. It needs an owner key, and it reports `not configured` on a host without `autonomy.boundary.egress`.
 
+## Native CLI workbench
+
+In an interactive terminal, Infinite opens a full-screen native TUI workbench built on `@infinite/tui`. The workbench combines five primary workspaces (`Board`, `Decisions`, `Swarm`, `Sessions`, and `System`) with deep views for teams, missions, and live sessions. Non-TTY streams, `--json` output, and `INFINITE_LEGACY_TUI=1` keep the plain text and legacy command surfaces.
+
+```sh
+infinite
+infinite board [--project PROJECT_ID] [--no-mouse]
+infinite decisions [--project PROJECT_ID] [--json] [--no-mouse]
+infinite swarm [--project PROJECT_ID] [--json] [--no-mouse]
+infinite open [board|decisions|swarm|sessions|system | team ID | mission ID | session ID] [--project PROJECT_ID] [--no-mouse]
+infinite team watch TEAM_ID [--logs | --board] [--no-mouse]
+infinite mission watch MISSION_ID [--json] [--no-mouse]
+```
+
+Running `infinite` with no arguments in an interactive terminal opens the Board workspace when the device is paired. When the device is not paired, it prints a short pairing guide instead of the full help listing. Running `infinite --help` or piping `infinite` prints the standard help text.
+
+### Keybindings
+
+- `1` through `5` switch between `Board`, `Decisions`, `Swarm`, `Sessions`, and `System`.
+- `Ctrl+K` opens the command palette. `?` toggles keybinding help. `[` toggles the project rail.
+- `j`, `k`, `Up`, and `Down` move selection. `Enter` opens the selected item or detail view. `Esc` returns up the navigation stack or closes overlays.
+- `/` focuses the composer and opens slash completion. `i` focuses the composer. `Shift+Enter` inserts a newline in the composer, and `Enter` submits the current action or steer text.
+- `Ctrl+G` hands off the selected session to a full native PTY attachment (press `Ctrl+]` to return to the workbench). `Ctrl+Y` opens the current detail document in `$PAGER`. `y` copies the active selection or command via OSC 52.
+- In the Decision Queue, `1` through `9` choose an option, `Shift+A` approves, `Shift+R` rejects, `o` opens the source context, and `Tab` switches between the queue list and answer panel. Destructive permission prompts block single-key approval and require typing `allow` followed by `Enter`.
+- `q` or double `Ctrl+C` exits cleanly, restores the terminal, and prints a one-line normal-screen receipt with the command to reopen the current view.
+
+### Slash commands
+
+The workbench composer supports slash commands with role and freshness gating:
+
+- Navigation: `/board`, `/decisions`, `/swarm`, `/sessions`, `/system`, `/usage`, `/resources`, `/permissions`, `/understand`.
+- Launch and attach: `/mission`, `/team`, `/claude`, `/codex`, `/opencode`, `/grok`, `/antigravity`, `/attach`, `/local-ui`, `/resume`.
+- Control and governance: `/steer`, `/pause`, `/continue`, `/cancel`, `/extend`, `/pull`, `/brief`, `/halt`, `/fuse`.
+- Terminal and UI preferences: `/theme`, `/mouse`, `/pager`, `/copy`, `/keys`, `/quit`.
+
+Type `@project:`, `@session:`, `@team:`, or `@file:` in the composer to attach scope references. Local drafts are encrypted per scope on disk. If a send returns an uncertain network result, the composer locks and preserves the original `requestId` without retrying automatically. Press `Enter` to retry the exact request, `Ctrl+R` to mark the draft unsent after inspection, or `Ctrl+X` to discard it.
+
+### Themes and fallback
+
+The workbench probes terminal background luminance with OSC 11 on startup and picks the `paper` light palette or `dark` palette automatically. Set `INFINITE_THEME=paper|dark|ansi|no-color` or `NO_COLOR=1` to override theme selection, or run `/theme` inside the workbench. Pass `--no-mouse` or run `/mouse off` to disable SGR mouse capture for native terminal text selection. Set `INFINITE_LEGACY_TUI=1` to use the legacy `board`, `team watch`, and `mission watch` terminal surfaces.
+
 ## Workspace Understanding
 
 ```sh

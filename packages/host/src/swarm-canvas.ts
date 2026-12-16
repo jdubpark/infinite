@@ -6,45 +6,59 @@ export type Span = Style & { text: string };
 export type Cell = Style & { ch: string };
 export type Canvas = { width: number; rows: Cell[][] };
 
-export const clean = (value: unknown) => String(value ?? "")
-  .replace(/[\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, "")
-  .replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, " ")
-  .replace(/ {2,}/g, " ")
-  .trim();
+const HIDDEN = /[\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
+const CONTROL = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/g;
+export const printable = (value: string) => value.replace(HIDDEN, "").replace(CONTROL, " ");
+export const clean = (value: unknown) => printable(String(value ?? "")).replace(/ {2,}/g, " ").trim();
 
-function cellWidth(code: number): number {
-  if ((code >= 0x300 && code <= 0x36f) || (code >= 0x200b && code <= 0x200f) || (code >= 0xfe00 && code <= 0xfe0f)) return 0;
-  if ((code >= 0x1100 && code <= 0x115f) || (code >= 0x2e80 && code <= 0xa4cf) || (code >= 0xac00 && code <= 0xd7a3)
-    || (code >= 0xf900 && code <= 0xfaff) || (code >= 0xfe30 && code <= 0xfe6f) || (code >= 0xff00 && code <= 0xff60)
-    || (code >= 0xffe0 && code <= 0xffe6) || (code >= 0x1f300 && code <= 0x1faff) || (code >= 0x20000 && code <= 0x3fffd)) return 2;
-  return 1;
+const WIDE: readonly (readonly [number, number])[] = [
+  [0x1100, 0x115f], [0x231a, 0x231b], [0x2329, 0x232a], [0x23e9, 0x23ec], [0x23f0, 0x23f0], [0x23f3, 0x23f3], [0x25fd, 0x25fe], [0x2614, 0x2615],
+  [0x2648, 0x2653], [0x267f, 0x267f], [0x2693, 0x2693], [0x26a1, 0x26a1], [0x26aa, 0x26ab], [0x26bd, 0x26be], [0x26c4, 0x26c5], [0x26ce, 0x26ce],
+  [0x26d4, 0x26d4], [0x26ea, 0x26ea], [0x26f2, 0x26f3], [0x26f5, 0x26f5], [0x26fa, 0x26fa], [0x26fd, 0x26fd], [0x2705, 0x2705], [0x270a, 0x270b],
+  [0x2728, 0x2728], [0x274c, 0x274c], [0x274e, 0x274e], [0x2753, 0x2755], [0x2757, 0x2757], [0x2795, 0x2797], [0x27b0, 0x27b0], [0x27bf, 0x27bf],
+  [0x2b1b, 0x2b1c], [0x2b50, 0x2b50], [0x2b55, 0x2b55], [0x2e80, 0xa4cf], [0xa960, 0xa97c], [0xac00, 0xd7a3], [0xf900, 0xfaff], [0xfe10, 0xfe19],
+  [0xfe30, 0xfe6f], [0xff01, 0xff60], [0xffe0, 0xffe6], [0x16fe0, 0x18cff], [0x1aff0, 0x1b2ff], [0x1f004, 0x1f004], [0x1f0cf, 0x1f0cf],
+  [0x1f18e, 0x1f18e], [0x1f191, 0x1f19a], [0x1f200, 0x1f265], [0x1f300, 0x1f64f], [0x1f680, 0x1f6ff], [0x1f7e0, 0x1f7eb], [0x1f900, 0x1faff],
+  [0x20000, 0x3fffd],
+];
+const JOINED = /^[\p{Mn}\p{Me}\p{Cf}]$/u;
+const EMOJI_STYLE = 0xfe0f;
+type Glyph = { text: string; width: number };
+
+function glyphs(text: string): Glyph[] {
+  const out: Glyph[] = [];
+  for (const char of text) {
+    const code = char.codePointAt(0)!;
+    const joined = code >= 0x300 && JOINED.test(char);
+    const last = out.at(-1);
+    if (joined && last) {
+      last.text += char;
+      if (code === EMOJI_STYLE && last.width === 1) last.width = 2;
+    } else out.push({ text: char, width: joined ? 0 : code >= 0x1100 && WIDE.some(([from, to]) => code >= from && code <= to) ? 2 : 1 });
+  }
+  return out;
 }
 
-export function cells(text: string): number {
-  let total = 0;
-  for (const char of text) total += cellWidth(char.codePointAt(0)!);
-  return total;
-}
+export const cells = (text: string) => glyphs(text).reduce((sum, glyph) => sum + glyph.width, 0);
 
 export function cut(text: string, room: number): string {
   let used = 0, kept = "";
-  for (const char of text) {
-    const next = cellWidth(char.codePointAt(0)!);
-    if (used + next > room) break;
-    used += next;
-    kept += char;
+  for (const glyph of glyphs(text)) {
+    if (used + glyph.width > room) break;
+    used += glyph.width;
+    kept += glyph.text;
   }
   return kept;
 }
 
 export function tail(text: string, room: number): string {
-  const chars = Array.from(text);
-  let used = 0, start = chars.length;
-  while (start > 0 && used + cellWidth(chars[start - 1]!.codePointAt(0)!) <= room) {
+  const all = glyphs(text);
+  let used = 0, start = all.length;
+  while (start > 0 && used + all[start - 1]!.width <= room) {
     start -= 1;
-    used += cellWidth(chars[start]!.codePointAt(0)!);
+    used += all[start]!.width;
   }
-  return chars.slice(start).join("");
+  return all.slice(start).map(glyph => glyph.text).join("");
 }
 
 export function wrap(text: string, width: number, limit: number): string[] {
@@ -78,18 +92,13 @@ export function put(canvas: Canvas, x: number, y: number, text: string, style: S
   const row = rowAt(canvas, y);
   const shown = x + cells(text) <= limit ? text : `${cut(text, limit - x - 1)}…`;
   let at = x;
-  for (const char of shown) {
-    const size = cellWidth(char.codePointAt(0)!);
-    if (size === 0) {
-      const before = row[at - 1];
-      if (before?.ch) before.ch += char;
-      continue;
-    }
+  for (const glyph of glyphs(shown)) {
+    if (glyph.width === 0) continue;
     if (at >= 0) {
-      row[at] = { ...style, ch: char };
-      if (size === 2) row[at + 1] = { ...style, ch: "" };
+      row[at] = { ...style, ch: glyph.text };
+      if (glyph.width === 2) row[at + 1] = { ...style, ch: "" };
     }
-    at += size;
+    at += glyph.width;
   }
   return at;
 }
@@ -134,8 +143,8 @@ function codes(cell: Style, depth: ColorDepth): string {
 
 const empty = (cell: Cell | undefined) => !cell || (cell.ch.trim() === "" && !cell.bg && !cell.inverse && !cell.underline);
 
-export function paint(rows: readonly Cell[][], depth: ColorDepth): string[] {
-  return rows.map(row => {
+export function paint(rows: readonly (Cell[] | undefined)[], depth: ColorDepth): string[] {
+  return Array.from(rows, (row = []) => {
     let last = row.length;
     while (last > 0 && empty(row[last - 1])) last -= 1;
     let out = "", open = "", run = "";

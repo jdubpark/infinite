@@ -4,6 +4,7 @@ import {
   type Terminal, type Unit,
 } from "@infinite/attention/swarm";
 import type { EntryHead } from "./evidence/entry-types.js";
+import type { DecisionRecommendation } from "./question-recommendation.js";
 import { clean } from "./swarm-canvas.js";
 import { formatUsd } from "./usage.js";
 
@@ -27,6 +28,12 @@ export type SwarmRoutineRecord = {
   id: string; status: string; goal: { title: string }; maxOccurrences: number; nextRunAt: string;
   occurrences: readonly { goalId: string; startedAt: string; endedAt?: string }[]; activeGoalId?: string; reason?: string;
 };
+export type SwarmAnswerable = {
+  kind: string;
+  origin: { id: string };
+  revision?: number;
+  decision?: { id: string; question?: string; options?: string[]; recommendation?: DecisionRecommendation };
+};
 export type SwarmSnapshot = {
   model: SwarmModel;
   teams: SwarmTeamRecord[];
@@ -34,10 +41,14 @@ export type SwarmSnapshot = {
   goals: SwarmGoalRecord[];
   routines: SwarmRoutineRecord[];
   cpuPercent?: number | null;
+  answerable?: readonly SwarmAnswerable[];
 };
 
 export type Monkey = { key: string; agent: Agent; kind: MonkeyKind; fur: number; name: string; status: string; seen: string };
-export type SwarmDecision = { owner: "mission" | "team"; ownerId: string; decisionId: string; question: string };
+export type SwarmDecision = {
+  owner: "mission" | "team"; ownerId: string; decisionId: string; revision: number; question: string; options: string[];
+  recommendation?: DecisionRecommendation;
+};
 export type SwarmStop = {
   key: string;
   kind: "mission" | "team" | "solo" | "standing";
@@ -81,6 +92,10 @@ export type SwarmBoard = {
 const HOLD_WORDS: Record<Hold, string> = { input: "needs input", paused: "paused", blocked: "blocked" };
 const TERMINAL_WORDS: Record<Terminal, string> = {
   "review-ready": "review ready", "merge-reported": "merge reported (agent report)", "no-change": "no change", cancelled: "cancelled",
+};
+const CLOSED_WORDS: Partial<Record<SwarmTeam["status"], string>> = {
+  "ready-for-review": TERMINAL_WORDS["review-ready"], merged: TERMINAL_WORDS["merge-reported"], "no-change": TERMINAL_WORDS["no-change"],
+  cancelled: TERMINAL_WORDS.cancelled,
 };
 const TASK_LOOK: Record<SwarmTask["status"], Pick<BoardTask, "label" | "tone">> = {
   pending: { label: "to do", tone: "idle" }, running: { label: "in progress", tone: "active" }, waiting: { label: "waiting", tone: "idle" },
@@ -129,18 +144,32 @@ const agentName = (agent: Agent) => {
   return title && title.toLowerCase() !== ROLE_NAME[agent.role].toLowerCase() ? `${ROLE_NAME[agent.role]} (${title})` : ROLE_NAME[agent.role];
 };
 
-type Concern = { agents: readonly Agent[]; ask?: SwarmDecision; waiting: number; reasons: readonly SwarmWaitReason[]; blocked: boolean; quiet?: string };
+type Concern = {
+  agents: readonly Agent[]; ask?: string; decision?: SwarmDecision; waiting: number; reasons: readonly SwarmWaitReason[]; blocked: boolean; quiet?: string;
+};
+type Asks = (owner: SwarmDecision["owner"], ownerId: string) => SwarmDecision | undefined;
 
-function settle({ agents, ask, waiting, reasons, blocked, quiet }: Concern, role: string): Pick<SwarmStop, "urgency" | "note" | "decision"> {
+function asksOf(snapshot: SwarmSnapshot): Asks {
+  return (owner, ownerId) => {
+    for (const item of snapshot.answerable ?? []) {
+      if (item.kind !== owner || item.origin.id !== ownerId || !item.decision || item.revision === undefined) continue;
+      const { id, question, options, recommendation } = item.decision;
+      return { owner, ownerId, decisionId: id, revision: item.revision, question: clean(question), options: options ?? [], recommendation };
+    }
+    return undefined;
+  };
+}
+
+function settle({ agents, ask, decision, waiting, reasons, blocked, quiet }: Concern, role: string): Pick<SwarmStop, "urgency" | "note" | "decision"> {
   const reason = (...kinds: string[]) => {
     const found = reasons.find(item => clean(item.summary) && (!kinds.length || kinds.includes(item.kind)));
     return found ? clean(found.summary) : undefined;
   };
   const asking = agents.find(agent => agent.state === "needs-you");
   const faults = agents.filter(agent => agent.state === "fault");
-  if (ask) {
-    const decision = role === "owner" || (role === "controller" && ask.owner === "team") ? ask : undefined;
-    return { urgency: 0, decision, note: ask.question || "A decision is waiting for an answer." };
+  if (ask !== undefined || decision) {
+    const mine = decision && (role === "owner" || (role === "controller" && decision.owner === "team")) ? decision : undefined;
+    return { urgency: 0, decision: mine, note: decision?.question || ask || "A decision is waiting for an answer." };
   }
   if (waiting > 0 || asking) {
     const fallback = asking ? `${agentName(asking)} is waiting for you in its session.` : quiet ?? "Waiting for your input.";
@@ -151,14 +180,15 @@ function settle({ agents, ask, waiting, reasons, blocked, quiet }: Concern, role
   return { urgency: 2, note: reason() ?? quiet };
 }
 
-function branchOf(unit: Unit, team: SwarmTeamRecord | undefined, order: ReadonlyMap<string, number>, now: number, role: string): SwarmBranch {
+function branchOf(unit: Unit, team: SwarmTeamRecord | undefined, order: ReadonlyMap<string, number>, now: number, role: string, asks: Asks): SwarmBranch {
   const agents = [...unit.agents, ...unit.side];
-  const open = team && unit.waiting > 0 ? team.decisions.find(decision => decision.revision === team.revision && decision.answer === undefined) : undefined;
-  const ask: SwarmDecision | undefined = team && open ? { owner: "team", ownerId: team.id, decisionId: open.id, question: clean(open.question) } : undefined;
+  const open = team && unit.waiting > 0 ? team.decisions.find(decision => decision.revision === team.revision && !decision.answer) : undefined;
   const rest = unit.terminal ? TERMINAL_WORDS[unit.terminal] : unit.hold ? HOLD_WORDS[unit.hold] : "";
   return {
     key: `team:${unit.id}`, kind: "team", id: unit.id, title: clean(unit.title), open: { kind: "team", id: unit.id },
-    ...settle({ agents, ask, waiting: unit.waiting, reasons: unit.waitReasons, blocked: unit.hold === "blocked" }, role),
+    ...settle({
+      agents, ask: open && clean(open.question), decision: asks("team", unit.id), waiting: unit.waiting, reasons: unit.waitReasons, blocked: unit.hold === "blocked",
+    }, role),
     unit, branch: clean(team?.branch) || undefined, monkeys: agents.map((agent, index) => toMonkey(agent, order.get(agent.id) ?? index, now)),
     facts: [clean(team?.linear?.issue?.identifier), unit.goalCycle ? `cycle ${unit.goalCycle}` : "", rest].filter(Boolean),
     cost: money(unit.costUsd, unit.unmeasured),
@@ -174,17 +204,20 @@ export function swarmHome(snapshot: SwarmSnapshot, now: number, role = "owner"):
   const goals = new Map(snapshot.goals.map(goal => [goal.id, goal]));
   const order = new Map<string, number>();
   for (const team of snapshot.teams) team.members.forEach((member, index) => order.set(member.memberId, index));
-  const missionStop = (id: string, title: string, concern: Omit<Concern, "ask" | "reasons">): SwarmStop => {
-    const open = missions.get(id)?.decisions.find(decision => decision.answer === undefined);
-    const ask: SwarmDecision | undefined = open ? { owner: "mission", ownerId: id, decisionId: open.id, question: clean(open.question) } : undefined;
-    return { key: `mission:${id}`, kind: "mission", id, title: clean(title), open: { kind: "mission", id }, ...settle({ ...concern, ask, reasons: [] }, role) };
+  const asks = asksOf(snapshot);
+  const missionStop = (id: string, title: string, concern: Omit<Concern, "ask" | "decision" | "reasons">): SwarmStop => {
+    const open = missions.get(id)?.decisions.find(decision => !decision.answer);
+    return {
+      key: `mission:${id}`, kind: "mission", id, title: clean(title), open: { kind: "mission", id },
+      ...settle({ ...concern, ask: open && clean(open.question), decision: asks("mission", id), reasons: [] }, role),
+    };
   };
   const trees: SwarmTree[] = model.live.map((swarm): SwarmTree => {
     if (swarm.kind === "mission") {
       const lead = swarm.coordinator;
       return {
         kind: "mission", coordinator: lead && toMonkey(lead, 0, now), ghosts: swarm.ghosts, cost: money(swarm.costUsd, swarm.unmeasured),
-        facts: [plural(swarm.units.length, "team")], branches: swarm.units.map(unit => branchOf(unit, teams.get(unit.id), order, now, role)),
+        facts: [plural(swarm.units.length, "team")], branches: swarm.units.map(unit => branchOf(unit, teams.get(unit.id), order, now, role, asks)),
         stop: missionStop(swarm.id, swarm.title, { agents: lead ? [lead] : [], waiting: 0, blocked: false }),
       };
     }
@@ -194,7 +227,7 @@ export function swarmHome(snapshot: SwarmSnapshot, now: number, role = "owner"):
         stop: { key: "solo", kind: "solo", id: "solo", title: "Solo sessions", ...settle({ agents: swarm.loose, waiting: 0, reasons: [], blocked: false }, role) },
       };
     }
-    return { kind: "team", branch: branchOf(swarm.units[0]!, teams.get(swarm.id), order, now, role) };
+    return { kind: "team", branch: branchOf(swarm.units[0]!, teams.get(swarm.id), order, now, role, asks) };
   });
   for (const held of model.held) {
     trees.push({
@@ -241,7 +274,7 @@ export function swarmBoard(snapshot: SwarmSnapshot, home: SwarmHome, team: Swarm
   const order = new Map(team.members.map((member, index) => [member.memberId, index] as const));
   const listed = home.stops.find((stop): stop is SwarmBranch => stop.key === key && "unit" in stop);
   const unit = listed?.unit ?? findUnit(snapshot.model, team.id);
-  const branch = listed ?? (unit ? branchOf(unit, team, order, now, role) : undefined);
+  const branch = listed ?? (unit ? branchOf(unit, team, order, now, role, asksOf(snapshot)) : undefined);
   const monkeys = branch?.monkeys ?? [];
   const byId = new Map(monkeys.map(monkey => [monkey.key, monkey] as const));
   const memberName = (memberId: string | undefined) => {
@@ -253,7 +286,7 @@ export function swarmBoard(snapshot: SwarmSnapshot, home: SwarmHome, team: Swarm
   return {
     stop: branch ?? { key, kind: "team", id: team.id, title: clean(team.title), urgency: 2 },
     unit, title: clean(team.title), branch: clean(team.branch) || undefined, objective: clean(team.objective),
-    facts: branch?.facts ?? [words(team.status)], cost: branch?.cost ?? "", hero: monkeys.find(monkey => monkey.kind === "orchestrator"), monkeys,
+    facts: branch?.facts ?? [CLOSED_WORDS[team.status] ?? words(team.status)], cost: branch?.cost ?? "", hero: monkeys.find(monkey => monkey.kind === "orchestrator"), monkeys,
     tasks: team.tasks.map((task): BoardTask => {
       const monkey = task.memberId === undefined ? undefined : byId.get(task.memberId);
       const name = monkey?.name ?? memberName(task.memberId);

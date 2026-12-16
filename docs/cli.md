@@ -162,7 +162,8 @@ infinite swarm [TEAM_ID] [--json]
 of its team. It reads sessions, teams, missions, goals, routines, and machine
 resources, builds the same swarm model as the web Swarm view, and refreshes
 every two seconds. A failed read keeps the last received swarm on screen with a
-notice.
+notice. When a team or mission has an open decision, the terminal view also
+reads the host's decision queue.
 
 The home screen starts with the host totals: the agent count, the number of
 agents waiting on you, machine CPU, the cost of live work, and a count for each
@@ -191,27 +192,39 @@ objective and each task with its status and owner. Roster seats the members on
 branches and prints one detail line for the selected member. Posts lists the
 blackboard entries that `infinite team watch --board` reads. Message shows the
 selected post, and the latest post when none is selected. Use Up/Down to select
-a post and Left/Right to select a member. `l` opens the team's member logs in
-`infinite team watch` and returns to the board when that view exits. Esc
-returns to the home screen.
+a post and Left/Right to select a member. `l` opens the selected member's log
+in `infinite team watch`. When that view exits, the board returns with the same
+member selected. Esc returns to the home screen.
 
 `a` answers the open decision of the selected section or of the open team
-board. Only a mission or team with an open decision offers `a`. A fault and a
-provider prompt do not, and `swarm` never approves a provider permission. A
-mission decision needs an owner key, and a team decision needs an owner or
-controller key. The answer goes to the endpoints `infinite board` uses, pinned
-to the decision and revision read when answer mode starts. A retry of the same
-answer reuses one `requestId`, and navigation stays locked until the answer
-settles. Esc cancels an answer. `q` or Ctrl+C exits.
+board. The `a answer` key and the `[a] answer` hint appear only when the host's
+decision queue lists that decision and your key may answer it. A mission
+decision needs an owner key, and a team decision needs an owner or controller
+key. A fault and a provider prompt do not offer `a`, and `swarm` never approves
+a provider permission. A decision the host would refuse, such as the question
+of a paused mission or of a team that a mission owns, does not offer `a`
+either. Text typed in the same burst as `a` goes into the draft.
+
+The answer goes to the endpoints `infinite board` uses, pinned to the decision
+and revision shown when answer mode starts. Enter checks that the decision is
+still open and then sends the answer. If a refresh shows that the decision was
+answered or changed elsewhere, the view keeps your draft on screen with a
+notice and accepts only Esc. If the host does not confirm a sent answer, the
+draft locks. Enter then retries the same text with the same `requestId`, and
+Esc leaves the answer with a notice to check the decision. Navigation stays
+locked until the answer settles. Esc cancels a draft. `q` or Ctrl+C exits. An
+answer that is still being checked at exit is not sent, and `swarm` prints a
+notice when a sent answer was not confirmed.
 
 The view uses 24-bit color when `COLORTERM` is `truecolor` or `24bit` and the
 nearest of 256 colors otherwise. `NO_COLOR` removes every color and style code
-and replaces each sprite with the role initials in brackets, such as `[PM]`.
-Monkeys wrap to the terminal width, and the screen scrolls with the selection.
-When output is not a terminal, `swarm` prints one plain frame without animation
-and exits. `--json` prints one object with the swarm `model` and the `goals`
-and `routines` records it read. With a `TEAM_ID`, `--json` prints the `team`
-record and its blackboard `entries`.
+and replaces each monkey with a one-line chip such as `[PM ● working]`,
+followed by its name. Monkeys wrap to the terminal width, and the screen
+scrolls with the selection. When output is not a terminal, `swarm` prints one
+plain frame with the same chips, without animation, and exits. `--json` prints
+one object with the swarm `model` and the `goals` and `routines` records it
+read. With a `TEAM_ID`, `--json` prints the `team` record and its blackboard
+`entries`.
 
 ## Project signals
 

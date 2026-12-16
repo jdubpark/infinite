@@ -3,12 +3,15 @@ import {
   type AgentState, type Rgb, type Unit,
 } from "@infinite/attention/swarm";
 import {
-  cells, clean, createCanvas, paint, put, spanWidth, sprite, tail, wrap, write,
+  cells, clean, createCanvas, paint, printable, put, spanWidth, sprite, tail, wrap, write,
   type Canvas, type Cell, type ColorDepth, type Span, type Style,
 } from "./swarm-canvas.js";
 import { money, type Monkey, type StandingRow, type SwarmBoard, type SwarmBranch, type SwarmHome, type SwarmSnapshot, type SwarmStop, type SwarmTree } from "./swarm-view.js";
 
-export type SwarmAnswerPanel = { title: string; question: string; options: string[]; recommendation?: string; composer: string; sending: boolean };
+export type SwarmAnswerPanel = {
+  title: string; question: string; options: string[]; recommendation?: string; composer: string;
+  phase: "editing" | "sending" | "uncertain" | "closed"; message?: string;
+};
 export type SwarmFrameOptions = {
   width: number;
   height?: number;
@@ -21,8 +24,10 @@ export type SwarmFrameOptions = {
   notice?: string;
   answer?: SwarmAnswerPanel;
 };
-export type BoardFrameOptions = SwarmFrameOptions & { post?: string; member?: string; focus?: "post" | "member"; message?: readonly string[] };
-type Frame = { width: number; plain: boolean; tick: number; interactive: boolean };
+export type BoardFrameOptions = SwarmFrameOptions & {
+  post?: string; member?: string; focus?: "post" | "member"; message?: { entryId: string; lines: readonly string[] };
+};
+type Frame = { width: number; plain: boolean; tick: number; interactive: boolean; selected?: string };
 type Range = [number, number];
 type Card = { monkey: Monkey; art: number; height: number; width: number };
 
@@ -31,28 +36,33 @@ const GREEN: Rgb = [110, 210, 120];
 const ROSE: Rgb = MONKEY_COLORS.alert;
 const GOLD: Rgb = MONKEY_COLORS.banana;
 const TEXT_ROOM = 24;
+const CARD_GAP = 3;
 const HERO_CELLS = 21;
 const HERO_ROWS = 6;
 const TASK_ROWS = 8;
 const POST_ROWS = 8;
 const MESSAGE_ROWS = 12;
-const HOME_KEYS = "↑↓ select · enter open · a answer · q quit";
-const BOARD_KEYS = "↑↓ post · ←→ member · a answer · l member log · esc back · q quit";
+const PANEL_KEYS: Record<SwarmAnswerPanel["phase"], string> = {
+  editing: "enter send · esc cancel", sending: "Sending the answer…", uncertain: "enter retry the same answer · esc stop", closed: "esc close",
+};
 
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? "" : "s"}`;
 const lighten = (color: Rgb): Rgb => [Math.min(255, Math.round(color[0] * 1.15)), Math.min(255, Math.round(color[1] * 1.15)), Math.min(255, Math.round(color[2] * 1.15))];
 const frameOf = (options: SwarmFrameOptions): Frame => ({
   width: Math.max(1, Math.floor(options.width) || 80), plain: options.color === "none", tick: options.animate ? options.tick ?? 0 : 0,
-  interactive: Boolean(options.interactive),
+  interactive: Boolean(options.interactive), selected: options.selected,
 });
+const keysOf = (parts: readonly (string | false | undefined)[]) => parts.filter(Boolean).join(" · ");
 const ruler = (canvas: Canvas, y: number) => put(canvas, 0, y, "─".repeat(canvas.width), { dim: true });
+
+const chipOf = (monkey: Monkey) => `[${monkey.agent.role} ${STATE_MARK[monkey.agent.state].mark} ${monkey.status}]`;
 
 function cardOf(monkey: Monkey, frame: Frame): Card {
   const boss = monkey.kind === "orchestrator";
-  const art = frame.plain ? 4 : boss ? 17 : 12;
-  const status = cells(`${STATE_MARK[monkey.agent.state].mark} ${monkey.status}`);
-  const text = Math.min(TEXT_ROOM, Math.max(cells(monkey.name) + (boss ? 2 : 0), status, cells(monkey.seen)));
-  return { monkey, art, height: frame.plain ? 3 : boss ? 6 : 5, width: art + 1 + text + 3 };
+  const name = cells(monkey.name) + (boss ? 2 : 0);
+  const art = frame.plain ? cells(chipOf(monkey)) : boss ? 17 : 12;
+  const text = Math.min(TEXT_ROOM, frame.plain ? name : Math.max(name, cells(STATE_MARK[monkey.agent.state].mark) + 1 + cells(monkey.status), cells(monkey.seen)));
+  return { monkey, art, height: frame.plain ? 1 : boss ? 6 : 5, width: art + 1 + text + CARD_GAP };
 }
 
 function drawCard(canvas: Canvas, x: number, y: number, card: Card, frame: Frame, selected: boolean): void {
@@ -60,18 +70,18 @@ function drawCard(canvas: Canvas, x: number, y: number, card: Card, frame: Frame
   const { agent } = monkey;
   const fur = monkeyFur(monkey.fur);
   const boss = monkey.kind === "orchestrator";
-  const at = x + card.art + 1, end = x + card.width - 3;
-  if (frame.plain) put(canvas, x, y, `[${agent.role}]${selected ? "▸" : ""}`);
+  const at = x + card.art + 1, end = x + card.width - CARD_GAP;
+  if (frame.plain) put(canvas, x, y, `${chipOf(monkey)}${selected ? "▸" : ""}`);
   else sprite(canvas, x, y, monkeyPixels(monkey.kind, fur, agent.state, frame.tick));
   const after = put(canvas, at, y, monkey.name, { fg: fur, bold: true, inverse: selected && !frame.plain }, boss ? end - 2 : end);
   if (boss) put(canvas, after + 1, y, "♛", { fg: GOLD });
+  if (frame.plain) return;
   put(canvas, at, y + 1, STATE_MARK[agent.state].mark, { fg: STATE_MARK[agent.state].color }, end);
   put(canvas, at + 2, y + 1, monkey.status, { bold: agent.state === "working" }, end);
   put(canvas, at, y + 2, monkey.seen, { dim: true }, end);
 }
 
 function bark(canvas: Canvas, x: number, y: number, width: number, frame: Frame): void {
-  if (frame.plain) { put(canvas, x, y, "═".repeat(width)); return; }
   for (let at = 0; at < width; at += 1) {
     const wood = MONKEY_COLORS.bark[(at * 7 + (at >> 3)) % 3]!;
     const leafy = at % 17 === 5 || at % 23 === 11;
@@ -86,20 +96,21 @@ function roster(canvas: Canvas, x: number, y: number, monkeys: readonly Monkey[]
   const flush = () => {
     if (!row.length) return;
     const height = Math.max(...row.map(card => card.height));
+    const rows = height + (frame.plain ? 0 : 1);
     let left = x;
     for (const card of row) {
       drawCard(canvas, left, at + height - card.height, card, frame, card.monkey.key === selected);
-      if (card.monkey.key === selected) focus = [at, at + height + 1];
+      if (card.monkey.key === selected) focus = [at, at + rows];
       left += card.width;
     }
-    bark(canvas, x, at + height, Math.min(room, used), frame);
-    at += height + 1;
+    if (!frame.plain) bark(canvas, x, at + height, Math.min(room, used), frame);
+    at += rows;
     row = [];
     used = 0;
   };
   for (const monkey of monkeys) {
     const card = cardOf(monkey, frame);
-    if (row.length && used + card.width > room) flush();
+    if (row.length && used + card.width - CARD_GAP > room) flush();
     row.push(card);
     used += card.width;
   }
@@ -122,7 +133,7 @@ function track(unit: Unit, frame: Frame, room: number): Span[] {
 
 function noteLine(canvas: Canvas, x: number, y: number, stop: SwarmStop, frame: Frame): number {
   if (!stop.note) return y;
-  const hint = frame.interactive && stop.decision ? "[a] answer" : "";
+  const hint = frame.interactive && stop.decision && stop.key === frame.selected ? "[a] answer" : "";
   const style: Style = stop.urgency < 2 ? { fg: ROSE, bold: true } : { dim: true };
   const end = canvas.width - cells(hint) - 2;
   if (!hint || end - x < 12) put(canvas, x, y, `▸ ${stop.note}`, style);
@@ -232,15 +243,24 @@ function footer(canvas: Canvas, frame: Frame, options: SwarmFrameOptions, keys: 
     if (frame.interactive) line(keys, { dim: true });
     return;
   }
+  const editing = answer.phase === "editing";
   line(`Answer for ${clean(answer.title)}`, { bold: true });
   for (const text of wrap(clean(answer.question) || "This decision has no question text.", canvas.width, 4)) line(text);
   answer.options.slice(0, 4).forEach((option, at) => line(`  ${at + 1}. ${clean(option)}`));
   if (answer.recommendation) for (const text of wrap(clean(answer.recommendation), canvas.width, 2)) line(text, { dim: true });
+  for (const text of wrap(clean(answer.message), canvas.width, 3)) line(text, { fg: ROSE, bold: true });
   write(canvas, 0, y, [
-    { text: "❯ ", fg: GOLD, bold: true }, { text: tail(answer.composer, Math.max(1, canvas.width - 3)) }, { text: answer.sending ? "" : "▏", fg: GOLD },
+    { text: "❯ ", fg: GOLD, bold: true }, { text: tail(printable(answer.composer), Math.max(1, canvas.width - 3)), dim: !editing },
+    { text: editing ? "▏" : "", fg: GOLD },
   ]);
   y += 1;
-  line(answer.sending ? "Sending the answer…" : "enter send · esc cancel", { dim: true });
+  line(PANEL_KEYS[answer.phase], { dim: true });
+}
+
+export function noticeFrame(text: string, width: number): string[] {
+  const canvas = createCanvas(width);
+  put(canvas, 0, 0, clean(text));
+  return paint(canvas.rows, "none");
 }
 
 function viewport(rows: Cell[][], focus: Range | undefined, room: number, width: number): Cell[][] {
@@ -258,7 +278,7 @@ function viewport(rows: Cell[][], focus: Range | undefined, room: number, width:
   const hidden = (count: number, arrow: string) => {
     const marker = createCanvas(width);
     put(marker, 2, 0, `${arrow} ${plural(count, "more line")}`, { dim: true });
-    return marker.rows[0]!;
+    return marker.rows[0] ?? [];
   };
   return [...(top > 0 ? [hidden(top, "↑")] : []), ...rows.slice(top, end), ...(end < rows.length ? [hidden(rows.length - end, "↓")] : [])].slice(0, Math.max(1, room));
 }
@@ -289,13 +309,14 @@ export function homeFrame(snapshot: SwarmSnapshot, home: SwarmHome, options: Swa
   }
   const focus = options.selected === undefined ? undefined : ranges.get(options.selected);
   if (frame.interactive && focus) for (let row = focus[0]; row < focus[1]; row += 1) put(body, 0, row, "▌", { fg: GOLD });
+  const stop = home.stops.find(item => item.key === options.selected);
   const bottom = createCanvas(frame.width);
-  footer(bottom, frame, options, HOME_KEYS);
+  footer(bottom, frame, options, keysOf(["↑↓ select", stop?.open && "enter open", stop?.decision && "a answer", "q quit"]));
   return compose(top, body, bottom, focus, options);
 }
 
 export function boardFrame(board: SwarmBoard, options: BoardFrameOptions): string[] {
-  const frame = frameOf(options);
+  const frame = { ...frameOf(options), selected: board.stop.key };
   const body = createCanvas(frame.width);
   const section = (y: number, label: string, extra: string) => {
     ruler(body, y);
@@ -376,13 +397,14 @@ export function boardFrame(board: SwarmBoard, options: BoardFrameOptions): strin
 
   const post = board.posts[index];
   if (post) {
-    y = section(y, "Message", `#${post.seq} ${post.author} · ${post.time}`);
-    const lines = (options.message?.length ? options.message : [post.summary]).flatMap(text => wrap(clean(text), frame.width - 2, 4));
+    y = section(y, "Message", keysOf([`#${post.seq} ${post.author}`, post.time, post.state !== "active" && post.state]));
+    const detail = options.message?.entryId === post.entryId ? options.message.lines : [];
+    const lines = (detail.length ? detail : [post.summary]).flatMap(text => wrap(clean(text), frame.width - 2, 4));
     for (const text of lines.slice(0, MESSAGE_ROWS)) { put(body, 2, y, text); y += 1; }
     if (lines.length > MESSAGE_ROWS) { put(body, 2, y, `… ${plural(lines.length - MESSAGE_ROWS, "more line")}`, { dim: true }); y += 1; }
     focus ??= [postRow, y];
   }
   const bottom = createCanvas(frame.width);
-  footer(bottom, frame, options, BOARD_KEYS);
+  footer(bottom, frame, options, keysOf(["↑↓ post", "←→ member", board.stop.decision && "a answer", "l member log", "esc back", "q quit"]));
   return compose(createCanvas(frame.width), body, bottom, focus, options);
 }

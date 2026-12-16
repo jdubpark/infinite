@@ -470,7 +470,7 @@ export async function runTeamWatch({
 }: {
   subcommand: "status" | "watch";
   id: string | undefined;
-  options: { json: boolean; logs: boolean; board: boolean; pollIntervalMs?: number; onOut?: (chunk: string) => void };
+  options: { json: boolean; logs: boolean; board: boolean; memberId?: string; pollIntervalMs?: number; onOut?: (chunk: string) => void };
   api: WatchApi;
 }): Promise<boolean> {
   const writeOut = options.onOut ?? ((chunk: string) => { process.stdout.write(chunk); });
@@ -479,7 +479,7 @@ export async function runTeamWatch({
   const tty = subcommand === "watch" && Boolean(process.stdout.isTTY) && !json;
   const interactive = tty && Boolean(process.stdin.isTTY && process.stdin.setRawMode);
   let mode: "summary" | "logs" | "board" = board ? "board" : logs ? "logs" : "summary";
-  let memberId = "";
+  let memberId = options.memberId ?? "";
   let previous: string | null = null;
   let pending: ReturnType<typeof teamWatchCommand> = null;
   let pendingMemberId = "";

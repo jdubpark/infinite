@@ -398,6 +398,108 @@ parent's head and differs from it, the continuation records
 `baseBehind: { mirrorHead }`, so the coordinator can rebase early instead of at
 delivery.
 
+### Context pack
+
+The host builds one context pack for each member launch. The pack is the member's
+`.git/infinite-team-context.json` file. The host hashes the pack, records the
+hash with the member, and a reviewer can recompute the hash from the recorded text.
+Host members and Sprite members get the same format.
+
+**Which members get a pack.** Project managers, scouts, implementers,
+integrators, reviewers and delivery members get the added sections below. The
+intent checker, evaluator and judge context files are sealed and recorded too,
+without the added sections and without a size limit. The permission coordinator
+gets no context file and no record.
+
+**Added sections.** The pack keeps every field of the earlier context file and
+adds these.
+
+- `assignmentBrief` holds the member's `role`, `title`, and, when the member has a
+  task or scout task, its `taskId`, `instructions`, owned `paths` and
+  `dependsOn`.
+- `repositoryInstructions` holds the `path` (`AGENTS.md`), the `commit` (the
+  member's base commit), a `status`, a `truncated` flag, and for a present file
+  its `bytes` and `text`. The host reads the file from the Git object at the
+  member's base commit. `status` is `present`, `missing` (the commit has no such file) or
+  `unavailable` (the read failed or timed out). The host reads at most 64 KiB of
+  the file.
+- `hostNotes` holds `focusedTests`, a note on running one focused test file
+  with the repository's test runner, with `HOME` set to the member's scratch
+  directory and `TMPDIR=/tmp`, and on leaving the full suite to the required
+  status check. It also holds `contextPack`, a note describing the hash recipe
+  below.
+
+The pack keeps at most 32768 bytes of `AGENTS.md` text and at most 16384 bytes of
+the Linear issue description. A cut falls on a code point boundary. The Linear
+`checkedAt` and `retryAt` times are removed, so a later status check does not
+change the hash.
+
+**`packNotes`.** The pack always has a `packNotes` object with four fields.
+
+- `truncated` lists each cut field as `{ path, bytes, keptBytes }`, where `path`
+  is a JSON pointer such as `/repositoryInstructions/text`.
+- `omitted` lists each string the host replaced as `{ path, reason }`. The host
+  scans every string with the credential scan that guards a Sprite launch. A
+  string that fails is replaced as a whole with
+  `[omitted by the host: credential]`, and its reason is `credential`.
+- `trimmed` lists each section the host trimmed as `{ section, entries }`.
+- `hostPaths` counts the host paths the host replaced.
+
+A path stays when it lies under the member's working directory, its scratch
+directory or the run workspace. A path becomes `[host path]` when it lies under
+the host state, run or socket directory, the team workspace directory, a project
+root or the host account's home, and under none of those three directories. Other
+paths, such as `/usr/bin`, stay. The host matches whole tokens and replaces only
+the path, so surrounding text and a leading `-C` stay.
+
+**Size limit.** A pack for the six roles with added sections is at most 524288
+bytes. When it is larger, the host trims the oldest entries first, one at a time,
+until it fits.
+
+1. `memberReports`: the oldest report body is removed and the entry gets
+   `reportTrimmed: true`.
+2. `checks`: the oldest check output is removed and the entry gets
+   `outputTrimmed: true`.
+3. `continuations`, then `checkReceipts`, then `permissionAgentDecisions`: the
+   oldest entry is dropped.
+
+Every other field is never trimmed, including the objective, the plan, the
+assignment brief and `AGENTS.md`. If the pack is still too large after the last
+trim, the launch fails with 409 `team-context-too-large`, and the member is not
+started.
+
+**Hash recipe.** The pack has `schemaVersion` 2. `packHash` is the SHA-256, as
+lowercase hex, of the pack without `packHash`, written as canonical JSON. In
+canonical JSON, keys are sorted by code unit and no whitespace is added. The file
+is the pack with `packHash`, with keys sorted at every level, indented by 2
+spaces, and ending in a newline. Two builds from the same inputs give the same
+bytes and the same hash. A changed brief, issue text or `AGENTS.md` changes the
+hash.
+
+**Where the record lives.** The record is `{ schemaVersion, packHash, bytes }`.
+
+- The member record's `contextPack`. The host saves it before it creates the
+  session on the host, and before the Sprite fork.
+- The first lifecycle event of the member's session journal, which has
+  `status: "starting"` and a `contextPack` of the record plus `text`, the exact
+  bytes the member received. The text is included only when it matches the hash.
+- The `member.started` event data.
+- The `memberReports` entries in later context files, so a later member sees which
+  pack each earlier member had. A member's own record stays out of its own pack,
+  because the pack's hash cannot contain itself.
+
+**How a reviewer checks a member.** Read the first lifecycle event through the
+session events API, for example
+`GET /api/sessions/:id/events?types=lifecycle`, and take the event with
+`status: "starting"`. Recompute the hash from the event's `contextPack.text`.
+Parse the text, delete `packHash`, serialize as canonical JSON, and take the
+SHA-256. Compare the result with the event's `packHash` and with the member
+record's `contextPack.packHash`. The text is the file the member read.
+
+A member that never started can hold the record of a pack the host prepared and
+the guest never received. For a Sprite member, the record is saved before the
+fork, so a failed launch leaves a record with no matching lifecycle event.
+
 Each integration records what changed. The run's `changes` lists the files changed from its base to its recorded head, each with a status of added, modified, removed, or renamed and its line counts (`null` for binary files). It holds up to 400 files and sets `truncated` when more changed. Each integrated task's `changedPaths` lists the paths its own change touched, up to 200, with its own `truncated` flag. Git reads for these fields are best-effort: if Git refuses or fails a read, the field is absent and integration still succeeds.
 
 Runs also write run events to the evidence store: `run.created`, `run.blocked`, and `run.settled`, with a summary of the run's counts when it settles. Each run keeps its events in a small outbox inside its record until the store accepts them, and a restart does not lose them. The events only record what the run did. A run behaves the same whether or not its events are stored, and a store that stays unavailable never stops or changes a run.
@@ -1486,7 +1588,7 @@ The host writes the judge's package to `.git/infinite-judge/`, in the Git metada
 | `task.json` | `title`, `instructions`, `paths`, and `acceptance` (the brief's criteria, or an empty list). |
 | `gate.json` | `A` and `B`, each with `scope` and `checks`. A calibration writes `scope: "pass"` and `checks: "skipped"` for both, because only graded trials pair. |
 
-The package never holds a profile ID or label, a provider, a model, a member, session, trial, or task ID, a grade, the resolved flag, a report summary, usage, or timing. It is at most 3 MiB in total. A larger one drops the pair (`package-too-large`). The judge's context file holds the run ID, the revision, the base commit, the `duelId`, the steering and owner answers (both empty in a calibration), and the package path. It holds no assignment, task list, member report, or lineup. The report binding stays in the member's environment.
+The package never holds a profile ID or label, a provider, a model, a member, session, trial, or task ID, a grade, the resolved flag, a report summary, usage, or timing. It is at most 3 MiB in total. A larger one drops the pair (`package-too-large`). The judge's context file holds the run ID, the revision, the base commit, the `duelId`, the steering and owner answers (both empty in a calibration), and the package path. It holds no assignment, task list, member report, or lineup. The host seals the file as a [context pack](#context-pack), so it also carries `schemaVersion`, `packHash` and `packNotes`. The report binding stays in the member's environment.
 
 **The label draw.** The draw is the low bit of the first byte of `sha256` of `CALIBRATION_ID:PAIR_INDEX`. Ordering 0 puts the resolved patch in A when the draw is 0. Ordering 1 swaps the labels. Both orderings of a pair share one draw.
 
@@ -2336,7 +2438,8 @@ agent profile, and verification, the scout reports of the same revision, the
 configured checks, the mode, whether criteria are due, and the limits. The
 context is at most 1 MiB. A larger context skips the check with
 `context-too-large`. The context holds no routing value, score, other member
-report, or credential.
+report, or credential. The host seals the file as a [context pack](#context-pack),
+so it also carries `schemaVersion`, `packHash` and `packNotes`.
 
 **What the checker reports.** One report of kind `intent-check`. It has a
 summary, up to 16 items (up to 3 of them scouts), up to 8 criteria, and up to 24
@@ -2570,7 +2673,7 @@ The evaluator is named only when one of its answers was recorded on a criterion.
 
 A profile on a limited provider is skipped. The router does not avoid `evaluators` profiles when it picks profiles for a cycle's tasks, so a lineup whose evaluators are all also implementers can end with `no-independent-evaluator`.
 
-**What the evaluator reads.** Its prompt is fixed text. Its context file holds the record's statement, directions, definitions, rules, non-goals, and active criteria (`id`, statement, check, producer, threshold); the head and the base; the changed paths; the final check round's names and statuses; the receipts at the head (handle, kind, id, outcome); and the rubric. Rubric version 1 has two items: `owner-text` and `method-applied`. The context holds no assumption, question, proposal, log entry, earlier verdict, member report, brief, finding, routing value, or credential. It is at most 1 MiB; a larger context gives `context-too-large`. The evaluator works in a read-only copy at the head. It has no entry tools and cannot launch, edit, or approve.
+**What the evaluator reads.** Its prompt is fixed text. Its context file holds the record's statement, directions, definitions, rules, non-goals, and active criteria (`id`, statement, check, producer, threshold); the head and the base; the changed paths; the final check round's names and statuses; the receipts at the head (handle, kind, id, outcome); and the rubric. Rubric version 1 has two items: `owner-text` and `method-applied`. The context holds no assumption, question, proposal, log entry, earlier verdict, member report, brief, finding, routing value, or credential. It is at most 1 MiB; a larger context gives `context-too-large`. The host seals the file as a [context pack](#context-pack), so it also carries `schemaVersion`, `packHash` and `packNotes`. The evaluator works in a read-only copy at the head. It has no entry tools and cannot launch, edit, or approve.
 
 **What the evaluator reports.** One report of kind `verdict`: a `result`, and between 1 and 8 criteria, each with an `id`, a `state` (`met`, `not-met`, or `inconclusive`), up to 8 evidence handles of at most 400 characters, and an optional note of 1 to 500 bytes. A handle is `receipt:...` copied from the context, `file:PATH`, or `file:PATH#Lfrom-Lto`. A report of another kind is replaced by fixed text and counts as a failure. The host keeps the report sealed with the run, outside the run record. No note or handle appears in a view, an event, the blackboard, a log entry, a ledger row, or a later member's context. The owner reads notes and handles through the verdicts read below.
 

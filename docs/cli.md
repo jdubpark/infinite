@@ -163,8 +163,11 @@ of its team. It reads sessions, teams, missions, goals, routines, and machine
 resources, builds the same swarm model as the web Swarm view, and refreshes
 every two seconds. A failed read keeps the last received swarm on screen with a
 notice. When a team or mission has an open decision, the terminal view also
-reads the host's decision queue. Each refresh reads your key's role again, so a
-key that loses its role stops seeing the answer key within one refresh.
+reads the host's decision queue. Each refresh reads your key's role again and
+applies it even when another read of that refresh fails, so a key that loses
+its role stops seeing the answer key within one refresh. A refresh sends at
+most six reads at a time. Over a relay pairing, that leaves two of the eight
+request slots for an answer and its check.
 
 The home screen starts with the host totals: the agent count, the number of
 agents waiting on you, machine CPU, the cost of live work, and a count for each
@@ -222,6 +225,15 @@ draft locks. Enter then retries the same text with the same `requestId`, and
 Esc leaves the answer with a notice to check the decision. Navigation stays
 locked until the answer settles. Esc cancels a draft. `q` or Ctrl+C exits. An
 answer that is still being checked at exit is not sent.
+
+A 429 means that the relay did not send the request or that the host did not
+record it. The view keeps the draft open with a notice, and Enter sends it
+again. An answer that is too large to accept is handled the same way. If the
+429 answers a retry, the earlier attempt stays unconfirmed and the draft stays
+locked. When the relay reports that the host's reply was too large to return
+(413 `response-too-large`), the host has already handled the answer. The view
+treats that answer as unconfirmed and does not report the decision as answered
+elsewhere.
 
 `swarm` keeps a record of each answer it sent that the host neither confirmed
 nor refused. The record stays when a later retry is refused, because that
@@ -578,7 +590,7 @@ Use a direct connection for provider launches, native provider interfaces, `--la
 
 With a relay pairing, use `sync --status` to inspect projects. Both `sync --apply --project ID` and `sync --stop --project ID` require an explicit project and print its ID. The first command applies a pending generation on the host. The second stops the local sync service.
 
-Relay requests have a 30-second limit. If a Brief refresh in `team watch` times out, other polls continue on the same connection. If an apply times out, check `sync --status` before retrying.
+The CLI sends at most eight requests at a time over one relay connection. A further request waits in order for a free slot, and a request cancelled while it waits is never sent. Each relay request has a 30-second limit that starts when the request is sent. If a Brief refresh in `team watch` times out, other polls continue on the same connection. If an apply times out, check `sync --status` before retrying.
 
 ### Pair directly
 

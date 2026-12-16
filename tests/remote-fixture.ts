@@ -80,15 +80,19 @@ export async function httpRunner(answer?: (request: { path: string; body: unknow
       const request = { path: req.url!, authorization: req.headers.authorization, body: body ? JSON.parse(body) : null };
       requests.push(request);
       res.setHeader("Content-Type", "application/json");
+      const reply = (answered: unknown) => {
+        let response = answered !== undefined
+          ? JSON.stringify(answered)
+          : JSON.stringify({ count: requests.length, method: req.method, path: req.url });
+        if (oversized) { oversized = false; response = JSON.stringify({ value: "x".repeat(MAX_RESPONSE_BYTES) }); }
+        if (holdNextResponse) {
+          const held = holdNextResponse; holdNextResponse = undefined;
+          held(() => res.end(response));
+        } else res.end(response);
+      };
       const answered = answer?.(request);
-      let response = answered !== undefined
-        ? JSON.stringify(answered)
-        : JSON.stringify({ count: requests.length, method: req.method, path: req.url });
-      if (oversized) { oversized = false; response = JSON.stringify({ value: "x".repeat(MAX_RESPONSE_BYTES) }); }
-      if (holdNextResponse) {
-        const held = holdNextResponse; holdNextResponse = undefined;
-        held(() => res.end(response));
-      } else res.end(response);
+      if (answered instanceof Promise) void answered.then(reply);
+      else reply(answered);
     });
   });
   const config = {

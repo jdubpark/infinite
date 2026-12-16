@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createRemoteClient, RemoteError, type RemoteConnection, type RemoteClient } from "@infinite/remote";
-import { UUID } from "@infinite/remote/protocol";
+import { MAX_PENDING_REQUESTS, UUID } from "@infinite/remote/protocol";
 import { nodeRemoteAead } from "./remote-crypto.js";
 
 type Pairing = { origin: string; token: string };
@@ -91,6 +91,27 @@ export type ClientApi = {
   json<T>(path: string, body?: unknown, signal?: AbortSignal, headers?: Record<string, string>, method?: string, timeoutMs?: number): Promise<T>;
 };
 
+export function requestSlots(limit: number) {
+  let free = limit;
+  const waiting: (() => void)[] = [];
+  const release = () => {
+    const next = waiting.shift();
+    if (next) next();
+    else free += 1;
+  };
+  return <T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T> => new Promise<T>((resolve, reject) => {
+    const start = () => {
+      signal?.removeEventListener("abort", cancel);
+      new Promise<T>(settle => settle(task())).finally(release).then(resolve, reject);
+    };
+    const cancel = () => { waiting.splice(waiting.indexOf(start), 1); reject(signal?.reason); };
+    if (free > 0) { free -= 1; start(); return; }
+    if (signal?.aborted) { reject(signal.reason); return; }
+    waiting.push(start);
+    signal?.addEventListener("abort", cancel, { once: true });
+  });
+}
+
 export function createClientApi(config: ClientConfig, clientId = randomUUID()): ClientApi & { clientId: string; transport: ClientTransport } {
   const { relay, access } = config;
   if (relay !== undefined && (typeof relay?.machineId !== "string" || !UUID.test(relay.machineId))) throw new Error("Invalid machine UUID in client configuration");
@@ -100,6 +121,7 @@ export function createClientApi(config: ClientConfig, clientId = randomUUID()): 
     remote: createRemoteClient({ url: originOf(config.origin, true), token: config.token, relay, access },
       { aead: nodeRemoteAead, requestTimeoutMs: RELAY_CHANNEL_TIMEOUT_MS }),
   } : { kind: "direct", origin: config.origin, token: config.token };
+  const relaySlots = requestSlots(MAX_PENDING_REQUESTS);
   const request = async (path: string, body?: unknown, signal?: AbortSignal, headers: Record<string, string> = {}, method?: string) => {
     signal ??= AbortSignal.timeout(DEFAULT_API_TIMEOUT_MS);
     method ??= body === undefined ? "GET" : "POST";
@@ -108,17 +130,22 @@ export function createClientApi(config: ClientConfig, clientId = randomUUID()): 
       if (body instanceof Uint8Array || (method !== "GET" && method !== "POST" && method !== "PUT" && method !== "DELETE") ||
           Object.keys(headers).some(name => !["x-infinite-client", "x-infinite-control", "content-type", "accept"].includes(name.toLowerCase())))
         throw new HttpError(403, DIRECT_REQUIRED, "remote-endpoint-denied");
-      const deadline = AbortSignal.timeout(RELAY_REQUEST_TIMEOUT_MS);
+      const caller = signal;
+      let deadline: AbortSignal | undefined;
       try {
-        const result = await transport.remote.request(path, {
-          method, body, signal: AbortSignal.any([signal, deadline]), headers: { "X-Infinite-Client": clientId, ...headers },
-        });
+        const result = await relaySlots(() => {
+          deadline = AbortSignal.timeout(RELAY_REQUEST_TIMEOUT_MS);
+          return transport.remote.request(path, {
+            method, body, signal: AbortSignal.any([caller, deadline]), headers: { "X-Infinite-Client": clientId, ...headers },
+          });
+        }, caller);
         return Response.json(result);
-      } catch (error) {
+      } catch (thrown) {
+        const error = deadline || thrown instanceof RemoteError ? thrown : new RemoteError("Request canceled before delivery", 0, undefined, "aborted");
         if (!(error instanceof RemoteError)) throw error;
         if (!error.status) {
-          const timedOut = deadline.aborted || (signal.aborted && (signal.reason as { name?: string } | undefined)?.name === "TimeoutError");
-          const message = deadline.aborted ? `Relay request timed out after ${RELAY_REQUEST_TIMEOUT_MS / 1000} seconds. ${error.message}`
+          const timedOut = deadline?.aborted || (signal.aborted && (signal.reason as { name?: string } | undefined)?.name === "TimeoutError");
+          const message = deadline?.aborted ? `Relay request timed out after ${RELAY_REQUEST_TIMEOUT_MS / 1000} seconds. ${error.message}`
             : timedOut ? `Relay request timed out. ${error.message}` : error.message;
           throw new NoAnswerError(message, error.code);
         }

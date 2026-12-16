@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { buildSwarm, type ProviderCapabilities, type SwarmSession } from "@infinite/attention/swarm";
 import { answerPinnedMissionDecision, createBoardInputParser, type BoardInputToken } from "./board-cli.js";
-import { HttpError, type ClientApi as Api } from "./client-api.js";
+import { HttpError, requestSlots, type ClientApi as Api } from "./client-api.js";
 import { openCliScreen, raiseSignal } from "./cli-screen.js";
 import { runMissionWatch } from "./mission-watch.js";
 import { recommendationLine } from "./question-recommendation.js";
@@ -51,14 +51,21 @@ const ENTER_SCREEN = "\x1b[?2004h\x1b[?1049h\x1b[?25l";
 const LEAVE_SCREEN = "\x1b[?25h\x1b[?1049l\x1b[?2004l";
 const FRAME_MS = 400;
 const BODY_LIMIT = 100;
+const REFRESH_READS = 6;
 const SIDE_ARROWS = /\x1b[[O]([CD])/g;
 const teamPath = (teamId: string) => `/teams/${encodeURIComponent(teamId)}`;
 const statusOf = (error: unknown) => (error as { status?: unknown } | undefined)?.status;
+const codeOf = (error: unknown) => (error as { code?: unknown } | undefined)?.code;
 const failureOf = (error: unknown) => clean((error as Error | undefined)?.message).replace(/\.$/, "");
 const decisionKey = ({ owner, ownerId, decisionId }: SwarmDecision) => `${owner}/${ownerId}/${decisionId}`;
 const boardView = (teamId: string, member?: string): BoardView => ({
   teamId, cache: { entries: [], cursor: 0, ticks: 0 }, bodies: new Map(), member, focus: member ? "member" : "post",
 });
+
+function refreshReads(api: Api): Api {
+  const slots = requestSlots(REFRESH_READS);
+  return { request: api.request, json: <T>(path: string, body?: unknown, signal?: AbortSignal) => slots(() => api.json<T>(path, body, signal), signal) };
+}
 
 export async function readSwarm(api: Api, who: Me | Promise<Me>, signal?: AbortSignal, now = Date.now(), decisions = false): Promise<SwarmSnapshot> {
   const [me, sessions, teams, missions, goals, routines, cpuPercent] = await Promise.all([
@@ -139,15 +146,16 @@ async function sendAnswer(api: Api, decision: SwarmDecision, request: AnswerRequ
 export async function swarmScreen(api: Api, options: Options, runtime: SwarmRuntime = {}): Promise<SwarmHandoff | undefined> {
   const writeOut = runtime.write ?? ((chunk: string) => { process.stdout.write(chunk); });
   const abort = new AbortController();
+  const reads = refreshReads(api);
   const tty = Boolean(process.stdout.isTTY && process.stdin.isTTY && !options["--json"]);
-  let me = await api.json<Me>("/me", undefined, abort.signal);
+  let me = await reads.json<Me>("/me", undefined, abort.signal);
   let view = runtime.teamId ? boardView(runtime.teamId, runtime.member) : undefined;
   if (!tty) {
     const now = Date.now();
-    if (view) await readBoard(api, view, abort.signal);
+    if (view) await readBoard(reads, view, abort.signal);
     if (options["--json"] && view) writeOut(`${JSON.stringify({ team: view.team, entries: view.cache.entries }, null, 2)}\n`);
     else {
-      const snapshot = await readSwarm(api, me, abort.signal, now);
+      const snapshot = await readSwarm(reads, me, abort.signal, now);
       const home = swarmHome(snapshot, now, me.role);
       const plain = { width: process.stdout.columns || 80, color: "none" as const, now };
       if (options["--json"]) writeOut(`${JSON.stringify({ model: snapshot.model, goals: snapshot.goals, routines: snapshot.routines }, null, 2)}\n`);
@@ -292,14 +300,21 @@ export async function swarmScreen(api: Api, options: Options, runtime: SwarmRunt
       else { answer = undefined; notice = "Answer submitted."; refreshSoon(); }
     } catch (error) {
       const status = statusOf(error);
-      const refused = typeof status === "number" && status >= 400 && status < 500 && status !== 408;
+      const lost = status === 413 && codeOf(error) === "response-too-large";
+      const refused = typeof status === "number" && status >= 400 && status < 500 && status !== 408 && !lost;
+      const unsent = status === 429 ? (codeOf(error) === "busy" ? "The relay is busy. Nothing was sent" : "The host is busy. Nothing was recorded")
+        : status === 413 && current.sent && !lost ? "The answer is too large. Nothing was recorded" : undefined;
       const pending = current.sent ? unconfirmed.get(key) : undefined;
       if (pending && refused && !pending.unsure) unconfirmed.delete(key);
       else if (pending && !refused) pending.unsure = true;
       if (!active || answer !== current) return;
       const message = failureOf(error);
       if (status === 401 || status === 403) close(current, `${message}.`);
-      else if (status === 404 || status === 410 || (current.sent && refused)) close(current, STALE_NOTICE);
+      else if (unsent && retry) Object.assign(current, { phase: "uncertain", message: `${unsent} by this retry. Press Enter to retry the same answer, or Esc to stop.` });
+      else if (unsent) {
+        Object.assign(current, { phase: "editing", request: undefined });
+        notice = `${unsent}. Press Enter to try again.`;
+      } else if (status === 404 || status === 410 || (current.sent && refused)) close(current, STALE_NOTICE);
       else if (!current.sent) {
         Object.assign(current, { phase: "editing", request: undefined });
         notice = `The decision could not be checked: ${message}. Nothing was sent. Press Enter to try again.`;
@@ -374,13 +389,13 @@ export async function swarmScreen(api: Api, options: Options, runtime: SwarmRunt
     while (active) {
       stale = false;
       const current = view;
-      const who = api.json<Me>("/me", undefined, abort.signal);
-      const [seen, shown] = await Promise.allSettled([
-        Promise.all([who, readSwarm(api, who, abort.signal, Date.now(), true)]),
-        current ? readBoard(api, current, abort.signal) : undefined,
+      const who = reads.json<Me>("/me", undefined, abort.signal);
+      const [role, seen, shown] = await Promise.allSettled([
+        who, readSwarm(reads, who, abort.signal, Date.now(), true), current ? readBoard(reads, current, abort.signal) : undefined,
       ]);
       if (abort.signal.aborted) break;
-      if (seen.status === "fulfilled") [me, snapshot] = seen.value;
+      if (role.status === "fulfilled") me = role.value;
+      if (seen.status === "fulfilled") snapshot = seen.value;
       const lost = current !== undefined && current === view && shown.status === "rejected" && [404, 410].includes(statusOf(shown.reason) as number);
       if (lost) {
         selected = `team:${current.teamId}`;

@@ -869,6 +869,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
     stdout.off?.("resize", onResize);
     guard.leave(formatExitReceipt(state));
     stdin.pause?.();
+    (stdin as { unref?: () => void }).unref?.();
   }
 
   return { exitReason, receipt: formatExitReceipt(state), finalState: state, framesRendered };

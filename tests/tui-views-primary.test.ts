@@ -871,9 +871,10 @@ test("decisions submitted badge uses exact and numbered-line matching without su
   state = reduceWorkbench(state, { type: "decision-key", input: { key: "Enter" }, now: BASE_NOW_MS + 20, requestId: "req-overlap-1" });
 
   const singleRun = renderToVirtualTerminal(110, 32, makeContext(state, WARM_PAPER_THEME), renderDecisionsView);
-  const singleLines = singleRun.vt.lines();
-  const opt1Line = singleLines.find(line => line.includes("[1]"))!;
-  const opt2Line = singleLines.find(line => line.includes("[2]"))!;
+  const singleLines = singleRun.vt.lines().slice(1);
+  const opt1Line = singleLines.find(line => line.includes("[1]") && line.includes("Yes"))!;
+  const opt2Line = singleLines.find(line => line.includes("[2]") && line.includes("Yes, retry at 250ms"))!;
+  assert.ok(opt1Line && opt2Line);
   assert.equal(opt1Line.includes("submitted · pending"), false, `substring option falsely badged: ${opt1Line}`);
   assert.equal(opt2Line.includes("submitted · pending"), true, `submitted option missing badge: ${opt2Line}`);
 
@@ -895,10 +896,11 @@ test("decisions submitted badge uses exact and numbered-line matching without su
   multiState = reduceWorkbench(multiState, { type: "decision-key", input: { key: "Enter" }, now: BASE_NOW_MS + 40, requestId: "req-overlap-2" });
 
   const multiRun = renderToVirtualTerminal(110, 32, makeContext(multiState, FOREST_DARK_THEME), renderDecisionsView);
-  const multiLines = multiRun.vt.lines();
-  const m1 = multiLines.find(line => line.includes("[1]"))!;
-  const m2 = multiLines.find(line => line.includes("[2]"))!;
-  const m3 = multiLines.find(line => line.includes("[3]"))!;
+  const multiLines = multiRun.vt.lines().slice(1);
+  const m1 = multiLines.find(line => line.includes("[1]") && line.includes("Keep"))!;
+  const m2 = multiLines.find(line => line.includes("[2]") && line.includes("Keep dual-read"))!;
+  const m3 = multiLines.find(line => line.includes("[3]") && line.includes("Audit"))!;
+  assert.ok(m1 && m2 && m3);
   assert.equal(m1.includes("submitted · pending"), false, `multi substring option falsely badged: ${m1}`);
   assert.equal(m2.includes("submitted · pending"), true);
   assert.equal(m3.includes("submitted · pending"), true);

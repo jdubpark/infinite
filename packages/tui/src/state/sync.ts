@@ -519,6 +519,7 @@ export class LiveSyncEngine {
   private readonly clearTimer: (handle: TimerHandle) => void;
   private context: SyncContext;
   private running = false;
+  private stopAbort: AbortController | null = null;
   private sseAbort: AbortController | null = null;
   private sseTopicSignature = "";
   private sseLive = false;
@@ -562,6 +563,7 @@ export class LiveSyncEngine {
   start(): void {
     if (this.running) return;
     this.running = true;
+    this.stopAbort = new AbortController();
     this.ensureSseConnection();
     this.reconcilePollers(true);
   }
@@ -569,6 +571,8 @@ export class LiveSyncEngine {
   stop(): void {
     this.running = false;
     this.sseLive = false;
+    this.stopAbort?.abort();
+    this.stopAbort = null;
     this.sseAbort?.abort();
     this.sseAbort = null;
     this.sseTopicSignature = "";
@@ -614,34 +618,40 @@ export class LiveSyncEngine {
 
   async runPollJob(job: PollJobSpec, signal?: AbortSignal): Promise<void> {
     if (this.inFlightPolls.has(job.id)) return;
+    const effectiveSignal = signal ?? this.stopAbort?.signal;
     this.inFlightPolls.add(job.id);
     try {
       if (job.id === "decisions") {
-        const queue = await this.api.json<DecisionQueueSnapshot>(job.path, undefined, signal);
+        const queue = await this.api.json<DecisionQueueSnapshot>(job.path, undefined, effectiveSignal);
+        if (effectiveSignal?.aborted) return;
         this.markSourceOk(job.id);
         this.callbacks.onDecisions?.(queue);
       } else if (job.id === "board") {
-        const board = await this.api.json<BoardSnapshot>(job.path, undefined, signal);
+        const board = await this.api.json<BoardSnapshot>(job.path, undefined, effectiveSignal);
+        if (effectiveSignal?.aborted) return;
         this.markSourceOk(job.id);
         this.callbacks.onBoard?.(board);
       } else if (job.id === "mission-progress" && job.missionId) {
-        const page = await this.api.json<MissionProgressPage>(job.path, undefined, signal);
+        const page = await this.api.json<MissionProgressPage>(job.path, undefined, effectiveSignal);
+        if (effectiveSignal?.aborted) return;
         this.missionCursors.set(job.missionId, page.cursor);
         this.markSourceOk(job.id);
         this.callbacks.onMissionProgress?.(job.missionId, page);
       } else if (job.id === "team-entries" && job.teamId) {
         const prior = this.teamEntryCaches.get(job.teamId) ?? createTeamEntrySyncCache();
-        const synced = await syncTeamEntriesIncremental(this.api, job.teamId, prior, signal);
+        const synced = await syncTeamEntriesIncremental(this.api, job.teamId, prior, effectiveSignal);
+        if (effectiveSignal?.aborted) return;
         this.teamEntryCaches.set(job.teamId, synced);
         this.markSourceOk(job.id);
         this.callbacks.onTeamEntries?.(job.teamId, synced);
       } else if (job.id === "resources") {
-        const resources = await this.api.json<ResourcesSnapshot>(job.path, undefined, signal);
+        const resources = await this.api.json<ResourcesSnapshot>(job.path, undefined, effectiveSignal);
+        if (effectiveSignal?.aborted) return;
         this.markSourceOk(job.id);
         this.callbacks.onResources?.(resources);
       }
     } catch (error) {
-      if (signal?.aborted) return;
+      if (effectiveSignal?.aborted) return;
       this.degradedSources.add(job.id);
       const next = this.freshness.syncError(this.now(), error instanceof Error ? error.message : "Poll request failed.");
       this.scheduleStaleTimer();
@@ -723,31 +733,42 @@ export class LiveSyncEngine {
     try {
       const response = await this.api.request(buildEventsPath(topics), undefined, signal, { Accept: "text/event-stream" }, "GET");
       if (!response.body) throw new Error("Live event stream body is unavailable.");
+      if (signal.aborted || !this.running) {
+        void response.body.cancel().catch(() => {});
+        return;
+      }
       this.sseLive = true;
       const reader = response.body.getReader();
-      while (!signal.aborted && this.running) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value) {
-          for (const event of parser.push(value)) {
+      const onAbort = () => { void reader.cancel().catch(() => {}); };
+      signal.addEventListener("abort", onAbort, { once: true });
+      try {
+        while (!signal.aborted && this.running) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            for (const event of parser.push(value)) {
+              if (this.handleSseEvent(event)) {
+                closedByEvent = true;
+                break;
+              }
+            }
+          }
+          if (closedByEvent) {
+            void reader.cancel().catch(() => {});
+            break;
+          }
+        }
+        if (!closedByEvent) {
+          for (const event of parser.flush()) {
             if (this.handleSseEvent(event)) {
               closedByEvent = true;
               break;
             }
           }
         }
-        if (closedByEvent) {
-          void reader.cancel().catch(() => {});
-          break;
-        }
-      }
-      if (!closedByEvent) {
-        for (const event of parser.flush()) {
-          if (this.handleSseEvent(event)) {
-            closedByEvent = true;
-            break;
-          }
-        }
+      } finally {
+        signal.removeEventListener("abort", onAbort);
+        void reader.cancel().catch(() => {});
       }
       if (!closedByEvent && !signal.aborted && this.running) this.handleSseDrop("Live event stream closed.");
     } catch (error) {

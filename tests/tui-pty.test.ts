@@ -380,6 +380,7 @@ async function startMockInfiniteHost(): Promise<MockInfiniteHost> {
       }
       sockets.clear();
       wss.close();
+      server.closeAllConnections();
       await new Promise<void>(resolveClose => server.close(() => resolveClose()));
     },
   };
@@ -747,7 +748,7 @@ class InlineMockOutput extends EventEmitter implements WorkbenchOutputStream {
   }
 }
 
-test("Wave 3 glue regressions: Team Live Agents resolves memberId to sessionId, Decisions deep view allows 1..5, and LiveSyncEngine deduplicates poll timers", async () => {
+test("Wave 3 glue regressions: Team Live Agents resolves memberId to sessionId, Decisions deep view allows 1..5, and LiveSyncEngine deduplicates poll timers", { timeout: 20_000 }, async () => {
   const stdin = new InlineMockInput();
   const stdout = new InlineMockOutput();
   const abort = new AbortController();
@@ -841,8 +842,8 @@ test("Wave 3 glue regressions: Team Live Agents resolves memberId to sessionId, 
 
     stdin.send("\x07");
     const handoffDeadline = Date.now() + 3000;
-    while (handoffSessionIds.length === 0) {
-      if (Date.now() > handoffDeadline) throw new Error("Timed out waiting for team live member PTY handoff");
+    while (handoffSessionIds.length === 0 || !stdout.vt.text().includes("Returned from session sess-mem")) {
+      if (Date.now() > handoffDeadline) throw new Error(`Timed out waiting for team live member PTY handoff resume:\n${stdout.vt.text()}`);
       await new Promise(resolveWait => setTimeout(resolveWait, 15));
     }
     assert.deepEqual(handoffSessionIds, ["sess-mem-2"]);
@@ -870,6 +871,15 @@ test("Wave 3 glue regressions: Team Live Agents resolves memberId to sessionId, 
     { now: 1000 },
   );
   assert.deepEqual(digitEffects, [{ kind: "store", action: { type: "navigate-workspace", workspace: "board" } }]);
+
+  const emptyDecisionsState = createInitialWorkbenchState({ initialWorkspace: "decisions" });
+  const emptyDecisionDigitEffects = adaptInputEvent(
+    { type: "key", name: "4", text: "4", modifiers: { ctrl: false, alt: false, shift: false, meta: false }, protocol: "legacy", raw: "4" },
+    emptyDecisionsState,
+    new ComposerController().getState(),
+    { now: 1000 },
+  );
+  assert.deepEqual(emptyDecisionDigitEffects, [{ kind: "store", action: { type: "navigate-workspace", workspace: "sessions" } }]);
 
   let nextTimerId = 1;
   const activeTimers = new Map<number, () => void>();

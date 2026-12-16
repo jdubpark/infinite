@@ -138,11 +138,10 @@ function tomlString(value: string): string {
 const CODEX_SANDBOX_ALLOWED = new Set(["read-only", "workspace-write"]);
 const CODEX_PROFILE_ALLOWED = new Set([":read-only", ":workspace"]);
 
-function sandboxOverride(text: string): { key: "sandbox_mode" | "default_permissions"; value: string } | undefined {
+function configOverride(text: string): { key: string; value: string } | undefined {
   const equals = text.indexOf("=");
   if (equals < 0) return undefined;
   const key = text.slice(0, equals).trim().replace(/^(["'])(.*)\1$/, "$2");
-  if (key !== "sandbox_mode" && key !== "default_permissions") return undefined;
   return { key, value: tomlString(text.slice(equals + 1).trim()) };
 }
 
@@ -160,22 +159,50 @@ function claudeHits(args: string[]): string[] {
 
 const attachedValue = (arg: string) => arg.slice(arg[2] === "=" ? 3 : 2);
 
+export interface CodexLaunchOption {
+  kind: "sandbox" | "config";
+  start: number;
+  end: number;
+  key?: string;
+  value?: string;
+}
+
+function optionAt(args: readonly string[], index: number, long: string, short: string): { value?: string; end: number } | undefined {
+  const arg = args[index];
+  if (arg === long || arg === short) return { value: args[index + 1], end: index + (index + 1 < args.length ? 2 : 1) };
+  if (arg.startsWith(`${long}=`)) return { value: arg.slice(long.length + 1), end: index + 1 };
+  if (arg.startsWith(short) && !arg.startsWith("--")) return { value: attachedValue(arg), end: index + 1 };
+  return undefined;
+}
+
+export function codexLaunchOptions(args: readonly string[]): CodexLaunchOption[] {
+  const options: CodexLaunchOption[] = [];
+  for (let index = 0; index < args.length; index++) {
+    const sandbox = optionAt(args, index, "--sandbox", "-s");
+    if (sandbox) options.push({ kind: "sandbox", start: index, end: sandbox.end, value: sandbox.value });
+    const config = optionAt(args, index, "--config", "-c");
+    if (config) {
+      const parsed = config.value === undefined ? undefined : configOverride(config.value);
+      options.push({ kind: "config", start: index, end: config.end, key: parsed?.key, value: parsed?.value });
+    }
+  }
+  return options;
+}
+
 function codexHits(args: string[]): string[] {
   const hits: string[] = [];
+  const options = codexLaunchOptions(args);
   args.forEach((arg, index) => {
     if (["--dangerously-bypass-approvals-and-sandbox", "--yolo"].includes(arg)) hits.push(arg);
-    let mode: string | undefined;
-    if (arg === "--sandbox" || arg === "-s") mode = args[index + 1];
-    else if (arg.startsWith("--sandbox=")) mode = arg.slice("--sandbox=".length);
-    else if (arg.startsWith("-s") && !arg.startsWith("--")) mode = attachedValue(arg);
-    if (mode !== undefined && !CODEX_SANDBOX_ALLOWED.has(mode)) hits.push(`--sandbox ${mode}`);
-    let override: string | undefined;
-    if (arg === "-c" || arg === "--config") override = args[index + 1];
-    else if (arg.startsWith("--config=")) override = arg.slice("--config=".length);
-    else if (arg.startsWith("-c") && !arg.startsWith("--")) override = attachedValue(arg);
-    const selected = override === undefined ? undefined : sandboxOverride(override);
-    const allowed = selected?.key === "default_permissions" ? CODEX_PROFILE_ALLOWED : CODEX_SANDBOX_ALLOWED;
-    if (selected && !allowed.has(selected.value)) hits.push(`-c ${selected.key}=${JSON.stringify(selected.value)}`);
+    for (const option of options) {
+      if (option.start !== index || option.value === undefined) continue;
+      if (option.kind === "sandbox") {
+        if (!CODEX_SANDBOX_ALLOWED.has(option.value)) hits.push(`--sandbox ${option.value}`);
+      } else if (option.key === "sandbox_mode" || option.key === "default_permissions") {
+        const allowed = option.key === "default_permissions" ? CODEX_PROFILE_ALLOWED : CODEX_SANDBOX_ALLOWED;
+        if (!allowed.has(option.value)) hits.push(`-c ${option.key}=${JSON.stringify(option.value)}`);
+      }
+    }
   });
   return hits;
 }

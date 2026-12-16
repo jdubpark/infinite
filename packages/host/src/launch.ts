@@ -247,7 +247,7 @@ const CLAUDE_EVENTS = [
   "StopFailure",
   "SessionEnd",
 ];
-const tomlString = (value: string) => JSON.stringify(value).replace(/\x7f/g, "\\u007f");
+export const tomlString = (value: string) => JSON.stringify(value).replace(/\x7f/g, "\\u007f");
 
 const CODEX_EVENTS = [
   "SessionStart",

@@ -4,8 +4,20 @@ import { createRemoteClient, RemoteError, type RemoteConnection, type RemoteClie
 import { UUID } from "@infinite/remote/protocol";
 import { nodeRemoteAead } from "./remote-crypto.js";
 
-export type ClientConfig = { origin: string; token: string; projectId?: string } & Pick<RemoteConnection, "relay" | "access">;
+type Pairing = { origin: string; token: string };
+type DirectPairing = Pairing & { relay?: never; access?: never };
+export type ClientConfig = { projectId?: string } & (
+  | DirectPairing
+  | (Pairing & { relay: NonNullable<RemoteConnection["relay"]>; access?: RemoteConnection["access"] })
+);
+export type DirectConfig = DirectPairing & { kind: "direct" };
+export type ClientTransport = DirectConfig | { kind: "relay"; remote: RemoteClient };
 export const DIRECT_REQUIRED = "This command requires a direct connection to the host. Use a client configuration paired without --machine.";
+
+export function requireDirect(transport: ClientTransport): DirectConfig {
+  if (transport.kind !== "direct" || transport.relay !== undefined || transport.access !== undefined) throw new Error(DIRECT_REQUIRED);
+  return transport;
+}
 
 export function originOf(value: string, relay = false) {
   const url = new URL(value);
@@ -44,6 +56,8 @@ export async function pairingConfig(args: string[], options: Record<string, stri
 }
 
 export const DEFAULT_API_TIMEOUT_MS = 15000;
+const RELAY_REQUEST_TIMEOUT_MS = 30000;
+const RELAY_CHANNEL_TIMEOUT_MS = RELAY_REQUEST_TIMEOUT_MS + 1000;
 const MAX_API_TIMEOUT_MS = 2_147_483_647;
 
 const cleanDetail = (value: unknown): string | undefined => {
@@ -68,37 +82,51 @@ export class HttpError extends Error {
   }
 }
 
+export class NoAnswerError extends Error {
+  constructor(message: string, readonly code: string) { super(message); }
+}
+
 export type ClientApi = {
   request(path: string, body?: unknown, signal?: AbortSignal, headers?: Record<string, string>, method?: string): Promise<Response>;
   json<T>(path: string, body?: unknown, signal?: AbortSignal, headers?: Record<string, string>, method?: string, timeoutMs?: number): Promise<T>;
 };
 
-export function createClientApi(config: ClientConfig, clientId = randomUUID()): ClientApi & { clientId: string; remote?: RemoteClient } {
+export function createClientApi(config: ClientConfig, clientId = randomUUID()): ClientApi & { clientId: string; transport: ClientTransport } {
   const { relay, access } = config;
   if (relay !== undefined && (typeof relay?.machineId !== "string" || !UUID.test(relay.machineId))) throw new Error("Invalid machine UUID in client configuration");
   if (access !== undefined && (!relay || typeof access?.clientId !== "string" || typeof access.clientSecret !== "string")) throw new Error("Invalid relay access configuration");
-  const remote = relay ? createRemoteClient({ url: originOf(config.origin, true), token: config.token, relay, access }, { aead: nodeRemoteAead }) : undefined;
+  const transport: ClientTransport = relay ? {
+    kind: "relay",
+    remote: createRemoteClient({ url: originOf(config.origin, true), token: config.token, relay, access },
+      { aead: nodeRemoteAead, requestTimeoutMs: RELAY_CHANNEL_TIMEOUT_MS }),
+  } : { kind: "direct", origin: config.origin, token: config.token };
   const request = async (path: string, body?: unknown, signal?: AbortSignal, headers: Record<string, string> = {}, method?: string) => {
     signal ??= AbortSignal.timeout(DEFAULT_API_TIMEOUT_MS);
     method ??= body === undefined ? "GET" : "POST";
     let response: Response;
-    if (remote) {
+    if (transport.kind === "relay") {
       if (body instanceof Uint8Array || (method !== "GET" && method !== "POST" && method !== "PUT" && method !== "DELETE") ||
           Object.keys(headers).some(name => !["x-infinite-client", "x-infinite-control", "content-type", "accept"].includes(name.toLowerCase())))
         throw new HttpError(403, DIRECT_REQUIRED, "remote-endpoint-denied");
+      const deadline = AbortSignal.timeout(RELAY_REQUEST_TIMEOUT_MS);
       try {
-        const result = await remote.request(path, { method, body, signal, headers: { "X-Infinite-Client": clientId, ...headers } });
+        const result = await transport.remote.request(path, {
+          method, body, signal: AbortSignal.any([signal, deadline]), headers: { "X-Infinite-Client": clientId, ...headers },
+        });
         return Response.json(result);
       } catch (error) {
         if (!(error instanceof RemoteError)) throw error;
-        if (!error.status) throw new HttpError(0, error.message, error.code);
+        if (!error.status) {
+          const message = deadline.aborted ? `Relay request timed out after ${RELAY_REQUEST_TIMEOUT_MS / 1000} seconds. ${error.message}` : error.message;
+          throw new NoAnswerError(message, error.code);
+        }
         response = Response.json(error.body ?? { code: error.code }, { status: error.status });
       }
-    } else response = await fetch(config.origin + "/api" + path, {
+    } else response = await fetch(transport.origin + "/api" + path, {
       method,
       redirect: "error",
       headers: {
-        Authorization: `Bearer ${config.token}`,
+        Authorization: `Bearer ${transport.token}`,
         "X-Infinite-Client": clientId,
         ...(body === undefined ? {} : { "Content-Type": "application/json" }),
         ...headers,
@@ -157,5 +185,5 @@ export function createClientApi(config: ClientConfig, clientId = randomUUID()): 
         : AbortSignal.timeout(timeoutMs);
     return (await request(path, body, effectiveSignal, headers, method)).json() as Promise<T>;
   };
-  return { request, json, clientId, remote };
+  return { request, json, clientId, transport };
 }

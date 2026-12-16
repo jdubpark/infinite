@@ -60,6 +60,7 @@ test("laptop sync commits once while idle, follows file changes, and recommits u
 
   const abort = new AbortController();
   const running = synchronizeWorkspace({
+    kind: "direct",
     origin: "https://example.invalid",
     token: "test-token",
     sessionId: randomUUID(),
@@ -147,6 +148,7 @@ test("laptop checkpoint uploads overlap but stay bounded and finish before commi
 
   const abort = new AbortController();
   const running = synchronizeWorkspace({
+    kind: "direct",
     origin: "https://example.invalid",
     token: "test-token",
     sessionId: randomUUID(),
@@ -216,6 +218,7 @@ test("a failed checkpoint upload drains active requests before reporting the ret
 
   const abort = new AbortController();
   const running = synchronizeWorkspace({
+    kind: "direct",
     origin: "https://example.invalid",
     token: "test-token",
     sessionId: randomUUID(),
@@ -291,6 +294,7 @@ test("cloud recovery downloads overlap and materialize only after every blob set
 
   const abort = new AbortController();
   const running = synchronizeWorkspace({
+    kind: "direct",
     origin: "https://example.invalid",
     token: "test-token",
     sessionId,

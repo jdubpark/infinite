@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import type { RemoteClient, RemoteTerminal, TerminalInput } from "@infinite/remote";
+import { RemoteError, type RemoteTerminal, type TerminalInput } from "@infinite/remote";
+import { NoAnswerError, requireDirect, type ClientTransport } from "./client-api.js";
 import { replyDeadline } from "./deadline.js";
 import type { ControlLease, Event, Receipt, TerminalOpen, TerminalSnapshot, WorkerState } from "./types.js";
 
@@ -21,8 +22,8 @@ export class TerminalControlError extends Error {
 }
 
 export type TerminalControlAction = "claim" | "renew" | "release";
-type ConnectionOptions = { snapshot?: boolean; control?: boolean; clientId?: string; remote?: RemoteClient };
-export function terminalConnection(origin: string, token: string, sessionId: string, after: number, signal: AbortSignal, options: ConnectionOptions = {}) {
+type ConnectionOptions = { snapshot?: boolean; control?: boolean; clientId?: string };
+export function terminalConnection(transport: ClientTransport, sessionId: string, after: number, signal: AbortSignal, options: ConnectionOptions = {}) {
   let socket: WebSocket | undefined, terminal: RemoteTerminal | undefined;
   let ended = false, error: Error | undefined, wake: (() => void) | undefined, bytes = 0, pendingBytes = 0;
   let lease: ControlLease | null = null;
@@ -75,14 +76,19 @@ export function terminalConnection(origin: string, token: string, sessionId: str
     } catch { fail(new Error("Terminal stream interrupted")); }
   };
   const onClose = ({ code }: { code: number }) => finish(code === 1000 ? undefined : code === 1008 ? new TerminalAccessError("Terminal access was refused. Check the paired device key and its role.") : new Error("Terminal disconnected"));
-  if (options.remote) {
-    void options.remote.openTerminal(sessionId, {
+  if (transport.kind === "relay") {
+    void transport.remote.openTerminal(sessionId, {
       clientId: options.clientId ?? randomUUID(), after, snapshot: !!options.snapshot, onMessage: receive, onClose,
     }).then(stream => {
       if (ended) stream.close();
       else terminal = stream;
-    }).catch(() => fail(new Error("Terminal connection failed")));
+    }).catch(error => {
+      if (error instanceof RemoteError && error.code === "handshake-closed") fail(new NoAnswerError(error.message, error.code));
+      else if (error instanceof RemoteError && (error.status === 401 || error.status === 403)) onClose({ code: 1008 });
+      else fail(new Error("Terminal connection failed"));
+    });
   } else {
+    const { origin, token } = requireDirect(transport);
     const url = new URL(`/api/sessions/${sessionId}/terminal?after=${after}`, origin);
     if (options.snapshot) url.searchParams.set("snapshot", "1");
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";

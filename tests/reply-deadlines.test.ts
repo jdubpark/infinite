@@ -79,7 +79,7 @@ const codexRead = (port: number) => inImmediate(async () => {
 function terminalCall(port: number, action: "input" | "control") {
   return inImmediate(async () => {
     const controller = new AbortController();
-    const connection = terminalConnection(`http://127.0.0.1:${port}`, "token", "session", 0, controller.signal, { control: true });
+    const connection = terminalConnection({ kind: "direct", origin: `http://127.0.0.1:${port}`, token: "token" }, "session", 0, controller.signal, { control: true });
     await new Promise(resolve => setTimeout(resolve, 200));
     try {
       const call = () => action === "input" ? connection.input("x") : connection.control("claim");

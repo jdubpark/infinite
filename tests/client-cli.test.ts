@@ -1175,7 +1175,7 @@ test("snapshot attachments and fenced device takeover preserve one live process 
   const clients: ReturnType<typeof terminalConnection>[] = [], aborts: AbortController[] = [];
   const connect = (sid: string, role: "owner" | "viewer", clientId: string, cursor = 0) => {
     const abort = new AbortController(); aborts.push(abort);
-    const client = terminalConnection(host.origin, host.tokens[role], sid, cursor, abort.signal, { snapshot: true, control: true, clientId }); clients.push(client);
+    const client = terminalConnection({ kind: "direct", origin: host.origin, token: host.tokens[role] }, sid, cursor, abort.signal, { snapshot: true, control: true, clientId }); clients.push(client);
     const pages: import("../packages/host/src/client-transport.js").TerminalPage[] = [];
     const finished = (async () => { try { for await (const page of client.pages()) pages.push(page); } catch {} })();
     return { client, pages, finished, abort };

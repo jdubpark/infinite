@@ -6,9 +6,8 @@ import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { setTimeout as delay } from "node:timers/promises";
-import type { RemoteClient } from "@infinite/remote";
 import type { ControlLease, Receipt, Session, Status, WorkerState } from "./types.js";
-import { createClientApi, DIRECT_REQUIRED, HttpError, originOf, pairingConfig, type ClientApi, type ClientConfig } from "./client-api.js";
+import { createClientApi, DIRECT_REQUIRED, HttpError, NoAnswerError, originOf, pairingConfig, requireDirect, type ClientApi, type ClientConfig, type ClientTransport } from "./client-api.js";
 import { terminalConnection, TerminalAccessError, TerminalControlError, type TerminalPage } from "./client-transport.js";
 import { draftTerminal } from "./client-draft.js";
 import { localDraftStore } from "./client-draft-store.js";
@@ -220,10 +219,9 @@ function terminalRenderer() {
 async function attach(api: ReturnType<typeof createClientApi>, config: ClientConfig, configFile: string, me: Me, session: Session, watch: boolean, launched = false) {
   if (!me.terminal?.stream) throw new Error("Upgrade the host to a version with native CLI streaming support");
   if (!watch && !launched && !["running", "starting"].includes(session.status)) throw new Error("This process is no longer running. Use infinite monitor ID to replay its recording. A server reboot requires explicit provider-native recovery");
-  const { clientId, remote } = api, abort = new AbortController();
-  if (remote && !me.terminal.duplex) throw new Error(DIRECT_REQUIRED);
-  let render = terminalRenderer();
-  const progress = startupProgress();
+  const { clientId, transport } = api, abort = new AbortController(), progress = startupProgress();
+  if (transport.kind === "relay" && !me.terminal.duplex) throw new Error(DIRECT_REQUIRED);
+  let render = terminalRenderer(), closedHandshakes = 0;
   const notice = (message: string) => process.stderr.write(`\r\n[Infinite] ${message}\r\n`);
   const screen = draftTerminal(localDraftStore(configFile, { ...config, sessionId: session.id, projectId: session.projectId, runtimeId: session.runtime?.id }, notice));
   let insertingDraft = false;
@@ -233,8 +231,7 @@ async function attach(api: ReturnType<typeof createClientApi>, config: ClientCon
   let initialControl = interactive, leasesSupported = false, controlPending = false;
   let handoffTimer: ReturnType<typeof setTimeout> | undefined, handoffBusy = false, handoffNotice = "";
   let renewal: ReturnType<typeof setInterval> | undefined;
-  let lastStatus: Status = session.status;
-  let tailIncomplete = false;
+  let lastStatus: Status = session.status, tailIncomplete = false;
   const stop = () => { restoreTerminal(); process.exit(0); };
   const owner = me.role === "owner" && me.terminal.raw;
   const RESIZE_RETRY_MS = [250, 500, 1000];
@@ -314,11 +311,11 @@ async function attach(api: ReturnType<typeof createClientApi>, config: ClientCon
   };
   const scheduleHandoff = (delayMs: number) => {
     if (abort.signal.aborted) return;
-    handoffTimer = setTimeout(() => { void checkHandoff(); }, delayMs);
-    handoffTimer.unref();
+    handoffTimer = setTimeout(() => { void checkHandoff(); }, delayMs).unref();
   };
   const checkHandoff = async () => {
     if (handoffBusy || abort.signal.aborted) return;
+    if (transport.kind === "relay" && !online) return scheduleHandoff(1000);
     handoffBusy = true;
     let nextPollMs = 5000;
     try {
@@ -422,7 +419,7 @@ async function attach(api: ReturnType<typeof createClientApi>, config: ClientCon
       const signal = AbortSignal.any([abort.signal, stalled.signal]);
       try {
         if (!warned) progress.start(`Connecting to ${providerNames[session.provider] ?? session.provider} terminal`);
-        duplex = me.terminal.duplex ? terminalConnection(config.origin, config.token, session.id, cursor, signal, { clientId, remote, snapshot: me.terminal.snapshot, control: me.terminal.control }) : undefined;
+        duplex = me.terminal.duplex ? terminalConnection(transport, session.id, cursor, signal, { clientId, snapshot: me.terminal.snapshot, control: me.terminal.control }) : undefined;
         async function* legacyPages(): AsyncGenerator<TerminalPage> {
           const response = await api.request(`/sessions/${session.id}/stream?after=${cursor}`, undefined, signal);
           let buffer = "";
@@ -454,7 +451,7 @@ async function attach(api: ReturnType<typeof createClientApi>, config: ClientCon
             if (page.state) { lastStatus = page.state.status; if (page.state.exitCode !== undefined) process.exitCode = page.state.exitCode; noteSize(page.state.terminalSize); }
             if (page.state?.outputTailIncomplete) tailIncomplete = true;
             if (!online && page.state) {
-              progress.stop(); online = true;
+              progress.stop(); online = true; closedHandshakes = 0;
               leasesSupported = Boolean(duplex && me.terminal.control && page.state.capabilities?.inputControl);
               interactive = false;
               if (warned) notice("Reconnected to the same session. Monitoring; press Enter to steer.");
@@ -471,6 +468,8 @@ async function attach(api: ReturnType<typeof createClientApi>, config: ClientCon
       } catch (error) {
         if (abort.signal.aborted) break;
         if (error instanceof TerminalAccessError || (error instanceof HttpError && [400, 401, 403, 404].includes(error.status))) throw error;
+        closedHandshakes = error instanceof NoAnswerError && error.code === "handshake-closed" ? closedHandshakes + 1 : 0;
+        if (closedHandshakes >= 3) throw new TerminalAccessError("The connection closed during authentication three times. Check the paired device key and its role.");
         progress.stop();
         online = false; interactive = false; queued = ""; deferResize();
         initialControl = false; clearInterval(renewal); renewal = undefined;
@@ -804,33 +803,29 @@ function usageAccountLine(account: import("./usage-api.js").AccountView) {
 }
 
 export async function handleClientCommand(argv: string[]): Promise<boolean> {
-  const progress = startupProgress();
-  const defaultPath = process.env.INFINITE_CLIENT_CONFIG ?? join(homedir(), ".config/infinite/client.json");
-  let remote: RemoteClient | undefined;
-  try {
-    const cmuxIndex = argv[0] === "--client-config" ? 2 : 0;
-    if (argv[cmuxIndex] === "cmux") {
-      const path = cmuxIndex ? argv[1] : argv[1] === "--client-config" ? argv[2] : defaultPath;
-      if (existsSync(path) && loadConfig(path).relay !== undefined) throw new Error(DIRECT_REQUIRED);
-      const child = spawn("infinite-cmux", argv.slice(cmuxIndex + 1), { stdio: "inherit" });
-      process.exitCode = await new Promise<number>(resolve => {
-        child.once("error", () => { console.error("[Infinite] The standalone infinite-cmux launcher is unavailable. Install and pair it before using infinite cmux."); resolve(1); });
+  if (argv[0] === "cmux") {
+    try {
+      const child = spawn("infinite-cmux", argv.slice(1), { stdio: "inherit" });
+      process.exitCode = await new Promise<number>((resolve, reject) => {
+        child.once("error", reject);
         child.once("exit", code => resolve(code ?? 1));
       });
-      return true;
-    }
+    } catch { console.error("[Infinite] The standalone infinite-cmux launcher is unavailable. Install and pair it before using infinite cmux."); process.exitCode = 1; }
+    return true;
+  }
+  const progress = startupProgress();
+  let transport: ClientTransport | undefined;
+  try {
     const candidate = clientCommandCandidate(argv);
     if (!candidate || (candidate === "list" && argv.includes("--config"))) return false;
-    const parsed = parseClientArgs(argv);
-    const { command, options, includes } = parsed;
+    const { command, options, includes, args } = parseClientArgs(argv);
     if (!providers.has(command) && !CLIENT_COMMANDS.has(command)) return false;
-    const positional = providers.has(command) ? [] : parsed.args;
-    const nativeArgs = providers.has(command) ? parsed.args : [];
-    const path = resolve(String(options["--client-config"] ?? defaultPath));
+    const [positional, nativeArgs] = providers.has(command) ? [[], args] : [args, []];
+    const path = resolve(String(options["--client-config"] ?? process.env.INFINITE_CLIENT_CONFIG ?? join(homedir(), ".config/infinite/client.json")));
     if (command === "list" && !existsSync(path) && !options["--client-config"] && !process.env.INFINITE_CLIENT_CONFIG) return false;
     const config = command === "pair" ? await pairingConfig(positional, options) : loadConfig(path);
     const api = createClientApi(config);
-    remote = api.remote;
+    transport = api.transport;
     if (command === "pair") {
       const me = await api.json<Me>("/me");
       if (!me.terminal?.stream) throw new Error("Upgrade the host before pairing this native CLI");
@@ -841,7 +836,12 @@ export async function handleClientCommand(argv: string[]): Promise<boolean> {
       console.log(`Paired ${config.origin} as ${me.role}. Credentials saved privately at ${path}`);
       return true;
     }
-    if (config.relay && (providers.has(command) || options["--local-ui"] || command === "pull" ||
+    if (transport.kind === "relay" && command === "sync" && (options["--apply"] || options["--stop"])) {
+      const id = options["--project"];
+      if (typeof id !== "string" || !PROJECT_ID.test(id)) throw new Error("Select the project explicitly with --project ID for relay sync --apply or --stop.");
+      console.error(`[Infinite] Sync project ${id}`);
+    }
+    if (transport.kind === "relay" && (providers.has(command) || options["--local-ui"] || command === "pull" ||
         (command === "sync" && !options["--status"] && !options["--apply"] && !options["--stop"]) ||
         (command === "usage" && positional[0] === "outcomes") || (command === "goal" && positional[0] === "record") ||
         (command === "team" && (positional[0] === "pull" || (positional[0] === "entry" && positional[3] === "withdraw")))))
@@ -1129,7 +1129,7 @@ export async function handleClientCommand(argv: string[]): Promise<boolean> {
         if (!existing.lastCommitAt) throw new Error("Workspace sync is still preparing its first upload. Wait for it before launching a session.");
         return { skipped: { count: existing.skipped ?? 0, paths: [] as string[] } };
       }
-      return startSyncService({ origin: config.origin, token: config.token, projectId, root, stateFile,
+      return startSyncService({ ...requireDirect(api.transport), projectId, root, stateFile,
         storeDir: join(syncDir, `${projectId}-store`), sharedPoolDirectory: join(dirname(path), "workspace-pool") });
     };
     if (command === "close") {
@@ -1306,7 +1306,7 @@ export async function handleClientCommand(argv: string[]): Promise<boolean> {
       session = await api.json<Session>("/sessions", { requestId, provider: command, projectId, title: String(options["--title"] ?? "").trim() || `${command} session`, ...(generatedTitle ? { generatedTitle: true } : {}), nativeArgs, ...((boundCwd ?? mapped?.cwd) ? { cwd: boundCwd ?? mapped!.cwd } : {}), ...(options["--local-ui"] ? { localUi: true } : {}), ...(workspace ? { workspace } : {}) });
       if (workspace) {
         progress.start("Connecting the laptop executor");
-        await startLaptopService({ ...config, sessionId: session.id, workspaceToken: workspace.token, cwd: workspace.cwd, roots: workspace.roots, configFile: path });
+        await startLaptopService({ ...requireDirect(api.transport), sessionId: session.id, workspaceToken: workspace.token, cwd: workspace.cwd, roots: workspace.roots, configFile: path });
         progress.start("Preparing the first laptop turn");
         const deadline = Date.now() + 30000;
         while (true) {
@@ -1327,14 +1327,14 @@ export async function handleClientCommand(argv: string[]): Promise<boolean> {
       progress.stop();
       session = await selectSession(sessions, positional[0], command === "monitor");
     }
-    if (config.relay && (session.backend === "cmux" || (session.runtime?.nativeUi && command !== "monitor"))) throw new Error(DIRECT_REQUIRED);
+    const nativeTransport = command !== "monitor" && session.runtime?.nativeUi ? requireDirect(transport) : undefined;
     if (command === "resume" && session.workspace && session.runtime?.nativeUi === "codex" && me.role === "owner") {
       const info = await api.json<{ sessionId?: string }>(`/sessions/${session.id}/native`);
       emptyLaptopPrompt = !info.sessionId;
     }
-    if (session.runtime?.nativeUi && command !== "monitor" && !emptyLaptopPrompt) {
+    if (nativeTransport && !emptyLaptopPrompt) {
       if (me.role !== "owner") throw new Error("Pair an owner device to open the native frontend");
-      await (session.runtime.nativeUi === "codex" ? attachNativeCodex : attachNativeOpenCode)(config, session, Boolean(options["--takeover"]));
+      await (session.runtime?.nativeUi === "codex" ? attachNativeCodex : attachNativeOpenCode)(nativeTransport, session, Boolean(options["--takeover"]));
     } else {
       if (options["--takeover"]) throw new Error("--takeover applies to local native UI sessions. Use the terminal's control command for this session.");
       if (options["--local-ui"] && !providers.has(command)) throw new Error("This existing session retains its original terminal. Native UI requires a session created with --local-ui.");
@@ -1344,6 +1344,6 @@ export async function handleClientCommand(argv: string[]): Promise<boolean> {
     progress.stop();
     console.error(`[Infinite] ${error instanceof Error ? error.message : "Client operation failed"}`);
     process.exitCode = 1;
-  } finally { remote?.close(); progress.stop(); }
+  } finally { if (transport?.kind === "relay") transport.remote.close(); progress.stop(); }
   return true;
 }

@@ -482,9 +482,11 @@ infinite monitor SESSION_ID
 
 The CLI encrypts requests and terminal traffic between the laptop and the single-tenant host. The laptop needs no VPN or SSH tunnel. The host enforces its [remote allowlist](security.md#remote-machine-transport). Terminal control and input receipts work as on a direct connection. After a disconnect, inspect the session before retrying an unconfirmed action. The CLI never replays input or falls back to a direct connection.
 
-Use a direct connection for provider launches, native provider interfaces, `--laptop`, `cmux`, continuous workspace sync and `pull`. Use `--client-config FILE` to keep a second pairing.
+Use a direct connection for provider launches, native provider interfaces, `--laptop`, continuous workspace sync, `pull`, `halt on`, `permissions revoke` and `team revoke-permissions`. Use `--client-config FILE` to keep a second pairing.
 
-The relay supports `sync --status` and `sync --apply`. If an apply takes longer than the remote channel's 30-second deadline, check its status before retrying. You can still stop a local sync service with `sync --stop` after switching to the relay.
+With a relay pairing, use `sync --status` to inspect projects. Both `sync --apply --project ID` and `sync --stop --project ID` require an explicit project and print its ID. The first command applies a pending generation on the host. The second stops the local sync service.
+
+Relay requests have a 30-second limit. If a Brief refresh in `team watch` times out, other polls continue on the same connection. If an apply times out, check `sync --status` before retrying.
 
 ### Pair directly
 

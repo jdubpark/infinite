@@ -185,6 +185,7 @@ export async function startNativeCodex(options: {
   environmentState?: CodexEnvironmentPersistenceOptions;
   environmentStore?: CodexEnvironmentStore;
   onExecutionUnavailable?: () => void;
+  verifyExecution?: (hostVersion: string | undefined) => Promise<void>;
   onProviderRestart?: (phase: "restarting" | "restored" | "fenced", threadId?: string) => void;
   checkControl: (authority: InputControl) => void;
   onThread: (id: string) => void;
@@ -303,6 +304,16 @@ export async function startNativeCodex(options: {
       environments = nextEnvironments;
       supportsPaginatedHistory = supportsCodexPaginatedHistory(nextEnvironments.initializeResult);
       backendCapabilitiesKnown = true;
+      try {
+        const version = parseCodexUserAgentVersion(nextEnvironments.initializeResult?.userAgent);
+        const hostVersion = version ? `${version.major}.${version.minor}.${version.patch}${version.prerelease ? `-${version.prerelease}` : ""}` : undefined;
+        await options.verifyExecution?.(hostVersion);
+      } catch (error) {
+        nextEnvironments.close();
+        if (environments === nextEnvironments) environments = undefined;
+        spawned.kill("SIGTERM");
+        throw error;
+      }
       await nextEnvironments.register(execution);
       if (targetThreadId) {
         try {

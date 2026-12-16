@@ -681,6 +681,7 @@ export interface TeamMember extends TeamAssignment {
   status: "queued" | "running" | "waiting" | "reported" | "stopped" | "unavailable";
   cwd: string;
   scratchDirectory?: string;
+  contextPack?: { schemaVersion: number; packHash: string; bytes: number };
   sprite?: SpriteMemberPlacement;
   spriteRecoveryId?: string;
   baseCommit: string;

@@ -193,7 +193,7 @@ export type TeamContextSnapshot = {
   checks: TeamRun["checks"];
   checkReceipts?: TeamRun["checkReceipts"];
   continuations: TeamContinuationSnapshot[];
-  memberReports: Pick<TeamMember, "memberId" | "revision" | "role" | "taskId" | "status" | "baseCommit" | "report" | "stoppedReason" | "permissionBlocked">[];
+  memberReports: Pick<TeamMember, "memberId" | "revision" | "role" | "taskId" | "status" | "baseCommit" | "report" | "stoppedReason" | "permissionBlocked" | "contextPack">[];
   permissionAgentDecisions?: TeamRun["permissionAgentDecisions"];
   advisoryMemory?: string;
   feedback: string | null;
@@ -265,7 +265,7 @@ export function teamContext(run: TeamRun, feedback?: string, configuredProject?:
     checks: run.checks ?? [],
     ...(run.checkReceipts?.length ? { checkReceipts: run.checkReceipts } : {}),
     continuations: continuations.map(item => ({ ...item, tasks: item.tasks.map(withoutRouting) })),
-    memberReports: (run.members ?? []).filter(member => !UNREPORTED_ROLES.has(member.role)).map(({ memberId, revision, role, taskId, status, baseCommit, report, stoppedReason, permissionBlocked }) => ({ memberId, revision, role, ...(taskId ? { taskId } : {}), status, baseCommit, ...(report ? { report } : {}), ...(stoppedReason ? { stoppedReason } : {}), ...(permissionBlocked ? { permissionBlocked } : {}) })),
+    memberReports: (run.members ?? []).filter(member => !UNREPORTED_ROLES.has(member.role)).map(({ memberId, revision, role, taskId, status, baseCommit, report, stoppedReason, permissionBlocked, contextPack }) => ({ memberId, revision, role, ...(taskId ? { taskId } : {}), status, baseCommit, ...(report ? { report } : {}), ...(stoppedReason ? { stoppedReason } : {}), ...(permissionBlocked ? { permissionBlocked } : {}), ...(contextPack ? { contextPack } : {}) })),
     ...(run.permissionAgentDecisions?.length ? { permissionAgentDecisions: run.permissionAgentDecisions.slice(-20) } : {}),
     ...(role === "project-manager" && advisoryMemory ? { advisoryMemory } : {}),
     feedback: feedback ?? null,

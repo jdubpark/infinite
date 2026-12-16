@@ -7,6 +7,7 @@ import { outputSchemas } from "./team-mcp-results.js";
 import { escalationPool, hostSelects, type TeamMember, type TeamModelProfile, type TeamRun } from "./team-types.js";
 import { TeamError } from "./team-workspace.js";
 import { toolSignature } from "./tool-signature.js";
+import type { TeamAssignment } from "./team-types.js";
 import type { Provider } from "./types.js";
 
 const quote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
@@ -386,6 +387,15 @@ export function assertPromptWithinLimit(prompt: string): void {
 
 export function scratchDirectoryInstructions(scratchDirectory: string): string {
   return `Host-assigned task scratch directory: ${scratchDirectory}. Use this directory for temporary scripts, browser probes, and generated check outputs. Keep repository files unchanged in read-only roles. This directory belongs only to your current assignment; do not read other members' scratch files.`;
+}
+
+export function memberLaunchInstructions(input: { provider: Provider; role: TeamAssignment["role"]; scratch: string; shortPath?: string; merges: boolean }): string {
+  const sentences: string[] = [];
+  if (input.shortPath) sentences.push(`Short path to your scratch directory: ${input.shortPath}. It links to ${input.scratch}, whose full path can be too long for a Unix socket. Set TMPDIR to the short path for test runners, servers and other tools that create sockets. When a permission request or report names a file, use its path under ${input.scratch}.`);
+  sentences.push("Run focused tests directly in this checkout with the repository's own test runner, one test file at a time, and set HOME to a folder in your scratch directory when a test writes to HOME. Where the repository's instructions send tests to a cloud runner or a container that this session cannot reach, run the focused test here instead and say so in your report. The host runs the configured checks on the integrated result.");
+  if (input.merges) sentences.push("Before delivery merges, the repository's required GitHub status checks must pass on the reviewed head.");
+  if (input.provider === "claude" && input.role === "delivery") sentences.push("In this session these read-only commands need no permission prompt: reading .git/infinite-team-context.json with the Read tool or with cat .git/infinite-team-context.json, git ls-remote with an https://github.com/ URL as its first argument (optionally after --heads, --branches, --tags or --refs), gh pr view, gh pr list and gh pr checks.");
+  return sentences.join(" ");
 }
 
 export function attachMemberScratchPrompt(

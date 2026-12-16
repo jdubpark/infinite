@@ -1,9 +1,9 @@
 import type { SpriteCollectManifest, SpriteMemberPlacement } from "./sprites/member-types.js";
 import { spawn } from "node:child_process";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { closeSync, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync } from "node:fs";
+import { closeSync, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readlinkSync, realpathSync, renameSync, symlinkSync, unlinkSync } from "node:fs";
 import { rm as rmAsync } from "node:fs/promises";
 import { basename, dirname, join, resolve, relative, isAbsolute, parse, sep } from "node:path";
 import type { TeamCommand, TeamPublicationCategory, TeamTaskPlan } from "./team-types.js";
@@ -449,6 +449,36 @@ export function prepareMemberScratch(workspace: string, memberId: string) {
     throw unsafeTeamRoot();
   chmodDirectoryNoFollow(target, 0o2770);
   return target;
+}
+export function memberShortPath(scratch: string) {
+  if (typeof process.getuid !== "function" || !isAbsolute(scratch)) return undefined;
+  return `/tmp/infinite-${process.getuid()}/${createHash("sha256").update(scratch).digest("hex").slice(0, 12)}`;
+}
+export function prepareMemberShortPath(scratch: string) {
+  const link = memberShortPath(scratch);
+  if (!link || typeof process.getuid !== "function") return undefined;
+  let temporary: string | undefined;
+  try {
+    const scratchInfo = lstatSync(scratch);
+    if (!scratchInfo.isDirectory() || scratchInfo.isSymbolicLink() || !hostOwned(scratchInfo) || realpathSync(scratch) !== scratch) return undefined;
+    const parent = dirname(link);
+    try { mkdirSync(parent, { mode: 0o711 }); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") return undefined; }
+    const parentInfo = lstatSync(parent);
+    if (!parentInfo.isDirectory() || parentInfo.isSymbolicLink() || parentInfo.uid !== process.getuid() || (parentInfo.mode & 0o022) !== 0) return undefined;
+    chmodDirectoryNoFollow(parent, 0o711);
+    try {
+      if (lstatSync(link).isSymbolicLink() && readlinkSync(link) === scratch) return link;
+    } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined; }
+    temporary = join(parent, `.${basename(link)}-${randomUUID()}`);
+    symlinkSync(scratch, temporary);
+    renameSync(temporary, link);
+    temporary = undefined;
+    return link;
+  } catch {
+    if (temporary) try { unlinkSync(temporary); } catch {}
+    return undefined;
+  }
 }
 const writeTeamContextScript = `
 const fs = require("node:fs");

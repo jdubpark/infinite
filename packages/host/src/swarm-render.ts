@@ -44,7 +44,7 @@ const LEAF: Rgb = MONKEY_COLORS.leaf[1];
 const MINI_CELLS = 7;
 const MINI_ROOM = 24;
 const SEAT_MIN = 36;
-const SEAT_MAX = 48;
+const SEAT_MAX = 56;
 const PLAIN_SEAT_MIN = 64;
 const PLAIN_SEAT_MAX = 84;
 const SEAT_GAP = 2;
@@ -100,7 +100,7 @@ function drawSeat(canvas: Canvas, x: number, y: number, width: number, monkey: M
 function drawRoster(canvas: Canvas, x: number, y: number, monkeys: readonly Monkey[], frame: Frame, picked?: string): { next: number; focus?: Range } {
   const { seats, quiet } = rosterOf(monkeys);
   const left = x + 3, room = Math.max(1, canvas.width - left);
-  const columns = Math.max(1, Math.floor(room / (frame.plain ? PLAIN_SEAT_MIN : SEAT_MIN)));
+  const columns = Math.max(1, Math.min(seats.length, Math.floor(room / (frame.plain ? PLAIN_SEAT_MIN : SEAT_MIN))));
   const span = Math.max(1, Math.min(frame.plain ? PLAIN_SEAT_MAX : SEAT_MAX, Math.floor(room / columns)));
   const height = frame.plain ? 1 : 2;
   const groups = Math.ceil(seats.length / columns) + quiet.length;

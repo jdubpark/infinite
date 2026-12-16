@@ -150,7 +150,7 @@ test("two teams of twelve with eleven stopped members each fit the home screen i
     assert.ok(text[top]!.startsWith(`┃ ${LIVE_TITLES[team]!.slice(0, 60)}`), `team ${team} title row`);
     assert.match(text[top]!, / {2}plan›scout›build›integ›check›review›ship/);
     assert.ok(text[top + 1]!.startsWith("┣━ ") && text[top + 2]!.startsWith("┃  "));
-    assert.equal(text[top + 1]!.slice(11), `RV ${LIVE_TITLES[team]!.slice(0, 31)}…`);
+    assert.equal(text[top + 1]!.slice(11), `RV ${LIVE_TITLES[team]!.slice(0, 42)}…`);
     assert.equal(text[top + 2]!.slice(11), "◆ needs you · Sonnet high · now");
     assertSprite(lines, 3, top + 1, monkeyPixels("member", monkeyFur(11), "needs-you", 0, "mini"));
     assert.equal(text[top + 3], `┗━ ■ 11 stopped  ${FOLDED_ROLES}  ❦`);
@@ -162,17 +162,17 @@ test("two teams of twelve with eleven stopped members each fit the home screen i
   }
   assert.equal(text[8], "");
   assert.equal(homeOf(snapshot, { width: 140, color: "truecolor", interactive: true, selected: "team:live-team-1" }).length, 16);
-  const lone = homeOf(snapshot, { width: 60, color: "truecolor" }).map(strip);
-  assert.equal(lone.find(line => line.startsWith("┣━ "))!.slice(11), `RV ${LIVE_TITLES[0]!.slice(0, 34)}…`);
+  const lone = homeOf(snapshot, { width: 80, color: "truecolor" }).map(strip);
+  assert.equal(lone.find(line => line.startsWith("┣━ "))!.slice(11), `RV ${LIVE_TITLES[0]!.slice(0, 42)}…`);
   assert.deepEqual(homeOf(snapshot, { width: 140 }).slice(3, 7), [
     "┃ Hashed assignment context pack recorded per member (slice 1)  plan›scout›build›integ›check›[review]›ship · $1.70 · branch Hashed assignme…",
-    "┣━ [RV ◆ needs you] Hashed assignment context pa… · Sonnet high · now",
+    "┣━ [RV ◆ needs you] Hashed assignment context pack recorded per … · Sonnet high · now",
     `┗━ ■ 11 stopped  ${FOLDED_ROLES}`,
     "   ▸ Reviewer (reviewer: Hashed assignment context pack recorded per member (slice 1)) is waiting for you in its session.",
   ]);
 });
 
-test("every seated member draws its exact mini sprite, and each folded row lists every member's role", () => {
+test("every seated member draws its exact mini sprite in a grid that fits the terminal, and each folded row lists every member's role", () => {
   const fixture = swarmFixture(NOW);
   teamOf(fixture, "payments").members[1]!.status = "stopped";
   teamOf(fixture, "web").members[0]!.status = "stopped";
@@ -200,6 +200,10 @@ test("every seated member draws its exact mini sprite, and each folded row lists
     return (text[text.findIndex(line => /^ {2}┃ api /.test(line)) + 1]!.match(/\b(?:PM|IM|PR) /g) ?? []).length;
   };
   assert.deepEqual([44, 80, 120, 140, 200].map(perRow), [1, 2, 3, 3, 5]);
+  const wide = homeOf(snapshot, { width: 140, color: "truecolor" }).map(strip);
+  const columnsOf = (heading: RegExp, labels: string[]) => labels.map(label => wide[wide.findIndex(line => heading.test(line)) + 1]!.indexOf(label));
+  assert.deepEqual(columnsOf(/^┃ search-index /, ["PM project-manager 1", "IM implementer 2", "IM implementer 3"]), [11, 56, 101]);
+  assert.deepEqual(columnsOf(/^ {2}┃ payments /, ["PM project-manager 1", "IN integrator 4"]), [13, 69]);
 });
 
 test("folded rows wrap on a narrow terminal with every role, and a team without folded members closes its last seat row", () => {

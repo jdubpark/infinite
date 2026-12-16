@@ -191,7 +191,8 @@ A member that is working, waiting, queued, in review, waiting on you, or at
 fault takes a two-row seat. The first row shows a small pixel monkey, the role
 code, and the task. The second row shows the state mark, the status word, the
 model, and the time since the last activity. Seats fill as many columns as the
-terminal width allows. Members that are reported or stopped fold into one row
+terminal width allows, and a team with fewer seated members than columns gives
+each seat more room. Members that are reported or stopped fold into one row
 for each state, such as `■ 11 stopped`, followed by one role code for each
 member in its fur color. The team's note follows when there is one.
 

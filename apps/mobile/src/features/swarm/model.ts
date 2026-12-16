@@ -128,7 +128,7 @@ export type Tree = {
   waiting: number;
   rank: 0 | 1 | 2;
 };
-export type TreeContext = { teams: readonly SwarmTeamRow[]; projectName: (id: string) => string; now: number };
+export type TreeContext = { teams: readonly SwarmTeamRow[]; projectName: (id: string) => string; now: number; unread?: ReadonlySet<string> };
 
 const HOLD_LABEL: Record<Hold, string> = { input: TEAM_LABELS["needs-input"], paused: TEAM_LABELS.paused, blocked: TEAM_LABELS.blocked };
 
@@ -158,12 +158,15 @@ export function buildTrees(model: SwarmModel, context: TreeContext): Tree[] {
     const rank: Tree["rank"] = swarm.waiting > 0 ? 0 : agents.some(agent => agent.state === "fault") ? 1 : 2;
     const base = { key: `${swarm.kind}/${swarm.id}`, kind: swarm.kind, id: swarm.id, cost: costLabel(swarm.costUsd, swarm.unmeasured), waiting: swarm.waiting, rank };
     switch (swarm.kind) {
-      case "mission":
+      case "mission": {
+        const unread = context.unread?.has(swarm.id) ?? false;
         return {
-          ...base, title: swarm.title, boss: swarm.coordinator ? toMonkey(swarm.coordinator, order, context.now) : undefined,
-          detail: ["Mission", plural(swarm.units.length, "team"), plural(agents.length, "agent")].join(" · "),
+          ...base, title: swarm.title, cost: unread ? undefined : base.cost,
+          boss: swarm.coordinator ? toMonkey(swarm.coordinator, order, context.now) : undefined,
+          detail: [unread ? "Details unavailable" : "Mission", plural(swarm.units.length, "team"), plural(agents.length, "agent")].join(" · "),
           branches: [...swarm.units.map(unit => unitBranch(unit, true)), ...swarm.ghosts.map(ghostBranch)],
         };
+      }
       case "team": {
         const about = swarm.units.flatMap(unit => [context.projectName(unit.projectId), unit.goalCycle === undefined ? "" : `goal cycle ${unit.goalCycle}`]);
         return {

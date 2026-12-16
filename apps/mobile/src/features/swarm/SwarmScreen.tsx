@@ -6,13 +6,13 @@ import { STATE_MARK } from "@infinite/attention/swarm";
 import { connectionKey, type Connection } from "../../api/client";
 import { useClock } from "../../api/useClock";
 import { FloatingNotice } from "../../components/FloatingNotice";
-import { LiveStatus } from "../../components/Glass";
 import { Glyph } from "../../components/Icon";
 import { theme } from "../../theme";
 import { FuseBanner } from "../halt/FuseBanner";
 import { HaltBanner } from "../halt/HaltBanner";
 import { queueEntryLabel } from "../queue/model";
 import { useDecisionCount } from "../queue/useDecisionQueue";
+import { FeedNote, FeedStatus } from "./FeedStatus";
 import { markColor } from "./look";
 import {
   buildTrees, goalRows, heldRows, mascotState, monkeyTarget, quietRows, routineRows, stateCounts, swarmSummary, treeMonkeys,
@@ -77,7 +77,7 @@ export function SwarmScreen({ connection }: { connection: Connection }) {
   const { model, me } = feed;
   const now = Math.max(feed.at, clock);
   const projectName = (id: string) => me?.projects?.find(project => project.id === id)?.name;
-  const trees = buildTrees(model, { teams: feed.teams, projectName: id => projectName(id) ?? id, now });
+  const trees = buildTrees(model, { teams: feed.teams, projectName: id => projectName(id) ?? id, now, unread: feed.unread });
   const held = heldRows(model);
   const selected = selectedKey ? trees.flatMap(treeMonkeys).find(monkey => monkey.key === selectedKey) : undefined;
   const open = (target: NonNullable<SwarmRow["open"]>) => {
@@ -98,7 +98,7 @@ export function SwarmScreen({ connection }: { connection: Connection }) {
     <View style={s.fill}>
       <View style={s.header}>
         <Text style={s.machine} numberOfLines={1}>{machineName(connection)}</Text>
-        <LiveStatus online={feed.online} loading={feed.loading} seen={feed.seen} stale={feed.stale} />
+        <FeedStatus online={feed.online} loading={feed.loading} seen={feed.seen} stale={feed.stale} behind={feed.behind} />
       </View>
       <FrameClock active={focused && reduced === false && model.totals.agents > 0}>
         <ScrollView style={s.fill} contentContainerStyle={s.content}
@@ -124,13 +124,17 @@ export function SwarmScreen({ connection }: { connection: Connection }) {
             <Text style={[s.queueText, decisions.count ? s.hotText : null]}>{queueEntryLabel(decisions.count)}</Text>
             <Glyph name="forward" size={12} color={palette.mutedInk} />
           </Pressable> : null}
-          <HaltBanner connection={connection} place="screen" role={me?.role} online={feed.online} names={projectName} style={s.banner} />
-          <FuseBanner connection={connection} role={me?.role} online={feed.online} names={projectName} style={s.banner} />
+          <HaltBanner connection={connection} place="screen" role={me?.role} online={feed.reachable} names={projectName} style={s.banner} />
+          <FuseBanner connection={connection} role={me?.role} online={feed.reachable} names={projectName} style={s.banner} />
+          <FeedNote text={feed.notes.teams} />
+          <FeedNote text={feed.notes.missions} />
           <RowGroup title="Missions waiting on you" rows={held} onOpen={open} />
           {trees.map(tree => <TreeCard key={tree.key} tree={tree} width={Math.max(120, width - CONTENT_INSET)} onOpen={openTree(tree)} onOpenTeam={openBoard} onPressMonkey={pressMonkey} />)}
           {feed.loaded && !trees.length && !held.length ? <Text style={s.empty}>No agents are running on this machine.</Text> : null}
           <RowGroup title="Goals" rows={goalRows(feed.goals)} onOpen={open} />
+          <FeedNote text={feed.notes.goals} />
           <RowGroup title="Routines" rows={routineRows(feed.routines ?? [])} onOpen={open} />
+          <FeedNote text={feed.notes.routines} />
           {feed.routines === null ? <Text style={s.aside}>This host does not share its routines with the phone yet.</Text> : null}
           <RowGroup title="Quiet" rows={quietRows(model, now)} footer={model.quietOlder ? `${model.quietOlder} older not shown` : undefined} onOpen={open} />
         </ScrollView>

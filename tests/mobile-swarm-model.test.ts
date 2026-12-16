@@ -5,11 +5,14 @@ import { AGENT_STATES, MONKEY_COLORS, MONKEY_FURS, allAgents, buildSwarm, findUn
 import type { TeamEntryHead, TeamEntryPage } from "../apps/mobile/src/api/client.ts";
 import { boardMessage, boardPosts, boardTasks, emptyPosts, latestPosts, POSTS_PAGE, POSTS_SWEEP_MS, readPosts, rosterLine, taskProgress } from "../apps/mobile/src/features/swarm/board-model.ts";
 import {
+  feedNotes, feedState, freshness, missionInput, partialLabel, sharedFeed, shownFeeds, type Feed, type FeedKey, type FeedState,
+} from "../apps/mobile/src/features/swarm/freshness.ts";
+import {
   ALERT, BANANA, PIXEL_INK, barkRuns, furInk, leafRuns, markColor, monkeySprite, nameRoom, perchRows, perchSpan, perchWidth, pixelPaths, pixelRuns, rgbHex, spriteBlinks, swarmPalette,
   type PixelRun, type Scheme,
 } from "../apps/mobile/src/features/swarm/look.ts";
 import {
-  buildTrees, costLabel, furOrder, goalRows, monkeyFacts, monkeyTarget, perchName, quietRows, routineRows, seenWord, stateCounts, toMonkey, treeMonkeys, unitMonkeys,
+  buildTrees, costLabel, furOrder, goalRows, heldRows, monkeyFacts, monkeyTarget, perchName, quietRows, routineRows, seenWord, stateCounts, toMonkey, treeMonkeys, unitMonkeys,
   type SwarmRoutine, type SwarmTeamRow,
 } from "../apps/mobile/src/features/swarm/model.ts";
 import type { ProductGoal } from "../apps/mobile/src/features/teams/model.ts";
@@ -341,4 +344,157 @@ test("the post feed reads forward from its cursor, and a sweep that resumes acro
   hosted[0]!.state = "withdrawn";
   feed = await readPosts(feed, read, 2_000 + 2 * POSTS_SWEEP_MS, true);
   assert.equal(feed.entries[0]!.state, "withdrawn");
+});
+
+test("a feed is fresh while its read succeeds, reading inside the grace period, stale when it holds earlier data and failed when it holds none", () => {
+  assert.equal(feedState({ online: true, stale: false, held: true }), "fresh");
+  assert.equal(feedState({ online: true, stale: false, held: false }), "fresh");
+  assert.equal(feedState({ online: false, stale: false, held: true }), "reading");
+  assert.equal(feedState({ online: false, stale: false, held: false }), "reading");
+  assert.equal(feedState({ online: false, stale: true, held: true }), "stale");
+  assert.equal(feedState({ online: false, stale: true, held: false }), "failed");
+});
+
+test("the header is live only when every shown feed is fresh, offline when the agents feed is behind, and partly offline when only another feed is behind", () => {
+  const states: FeedState[] = ["fresh", "reading", "stale", "failed"];
+  const keys: FeedKey[] = ["teams", "missions", "goals", "routines"];
+  const behind = (state: FeedState) => state === "stale" || state === "failed";
+  let live = 0;
+  for (let code = 0; code < states.length ** (keys.length + 1); code += 1) {
+    const pick = (place: number) => states[Math.floor(code / states.length ** place) % states.length]!;
+    const primary: Feed = { key: "agents", state: pick(0) };
+    const others: Feed[] = keys.map((key, index) => ({ key, state: pick(index + 1) }));
+    const result = freshness(primary, others);
+    const all = [primary, ...others].map(feed => feed.state);
+    assert.equal(result.status === "live", all.every(state => state === "fresh"), all.join(","));
+    assert.equal(result.status === "offline", behind(primary.state), all.join(","));
+    assert.equal(result.status === "partial", !behind(primary.state) && others.some(feed => behind(feed.state)), all.join(","));
+    assert.deepEqual(result.behind, behind(primary.state) ? [] : others.filter(feed => behind(feed.state)), all.join(","));
+    live += Number(result.status === "live");
+  }
+  assert.equal(live, 1);
+  assert.equal(freshness({ key: "agents", state: "reading" }, [{ key: "goals", state: "fresh" }]).status, "pending");
+  assert.equal(freshness({ key: "team", state: "fresh" }, [{ key: "agents", state: "fresh" }, { key: "posts", state: "stale" }]).status, "partial");
+  assert.equal(freshness({ key: "team", state: "fresh" }, [{ key: "agents", state: "failed" }, { key: "posts", state: "fresh" }]).status, "partial");
+});
+
+test("a feed the host does not serve stays out of the header, and each feed that is behind gets its own note", () => {
+  const down = { online: false, stale: true };
+  const hidden = shownFeeds([
+    { key: "teams", shown: true, online: true, stale: false, held: true },
+    { key: "missions", shown: false, ...down, held: false },
+    { key: "goals", shown: false, ...down, held: true },
+  ]);
+  assert.deepEqual(hidden, [{ key: "teams", state: "fresh" }]);
+  assert.equal(freshness({ key: "agents", state: "fresh" }, hidden).status, "live");
+
+  const shown = shownFeeds([
+    { key: "teams", shown: true, ...down, held: true },
+    { key: "missions", shown: true, ...down, held: true },
+    { key: "goals", shown: true, ...down, held: false },
+    { key: "routines", shown: true, online: false, stale: false, held: true },
+  ]);
+  const result = freshness({ key: "agents", state: "fresh" }, shown);
+  assert.equal(result.status, "partial");
+  assert.deepEqual(feedNotes(result.behind), {
+    teams: "Teams unavailable. Showing the last known teams.",
+    missions: "Missions unavailable. Showing the last known grouping.",
+    goals: "Goals unavailable.",
+  });
+  assert.equal(partialLabel(result.behind), "Partly offline. Unavailable: teams, missions, goals.");
+  assert.deepEqual(feedNotes(freshness({ key: "agents", state: "stale" }, shown).behind), {});
+
+  const board = freshness({ key: "team", state: "fresh" }, shownFeeds([
+    { key: "agents", shown: true, ...down, held: true },
+    sharedFeed("posts", down, undefined),
+  ]));
+  assert.deepEqual(feedNotes(board.behind), { agents: "Agent states unavailable. Showing the last known states.", posts: "Posts unavailable." });
+});
+
+test("a host that does not share routines or posts is not a failed read, and a failed read keeps the last list with a note", () => {
+  const down = { online: false, stale: true }, up = { online: true, stale: false };
+  const header = (source: ReturnType<typeof sharedFeed>) => freshness({ key: "agents", state: "fresh" }, shownFeeds([source]));
+  for (const read of [up, down]) {
+    const unshared = header(sharedFeed("routines", read, null));
+    assert.deepEqual([unshared.status, feedNotes(unshared.behind)], ["live", {}]);
+    assert.deepEqual(header(sharedFeed("posts", read, null)).behind, []);
+  }
+  const failed = header(sharedFeed("routines", down, undefined));
+  assert.deepEqual([failed.status, feedNotes(failed.behind)], ["partial", { routines: "Routines unavailable." }]);
+  const kept = header(sharedFeed("routines", down, []));
+  assert.deepEqual([kept.status, feedNotes(kept.behind)], ["partial", { routines: "Routines unavailable. Showing the last known routines." }]);
+  const posts = header(sharedFeed("posts", down, [{}]));
+  assert.deepEqual(feedNotes(posts.behind), { posts: "Posts unavailable. Showing the last known posts." });
+  assert.equal(header(sharedFeed("routines", up, [])).status, "live");
+  assert.equal(header(sharedFeed("routines", { online: false, stale: false }, undefined)).status, "pending");
+});
+
+test("a failed missions read keeps mission teams under their mission, without mission details and without counting their decisions as waiting on the owner", () => {
+  const missionId = fixture.missions[0]!.id;
+  const teams: SwarmTeamRow[] = fixture.teams.map(team => team.title === "payments" ? { ...team, decisions: [{ id: "open", revision: team.revision }] } : team);
+  const owned = teams.filter(team => team.missionId === missionId).map(team => team.id).sort();
+  const build = (missions: typeof fixture.missions, list = teams) => buildSwarm({ sessions: fixture.sessions, teams: list, missions, now: fixture.now });
+  const standalone = (source: SwarmModel) => source.live.filter(swarm => swarm.kind === "team" && owned.includes(swarm.id)).length;
+  const read = build(fixture.missions), regrouped = build([]);
+  assert.deepEqual([standalone(read), standalone(regrouped)], [0, 3]);
+  assert.equal(regrouped.totals.waitingOnPerson, read.totals.waitingOnPerson + 1);
+
+  const input = missionInput([], teams, false);
+  assert.deepEqual([...input.unread], [missionId]);
+  const kept = build(input.missions);
+  const swarm = kept.live.find(entry => entry.kind === "mission");
+  assert.ok(swarm && swarm.kind === "mission");
+  assert.equal(standalone(kept), 0);
+  assert.deepEqual(swarm.units.map(unit => unit.id).sort(), owned);
+  assert.deepEqual([swarm.coordinator, swarm.ghosts], [undefined, []]);
+  assert.equal(kept.totals.waitingOnPerson, read.totals.waitingOnPerson);
+  assert.deepEqual(kept.live.filter(entry => entry.kind !== "mission").map(entry => entry.id), read.live.filter(entry => entry.kind !== "mission").map(entry => entry.id));
+
+  const tree = buildTrees(kept, { ...context, teams, unread: input.unread }).find(entry => entry.kind === "mission");
+  assert.ok(tree);
+  assert.deepEqual([tree.id, tree.title, tree.boss, tree.cost], [missionId, "Mission", undefined, undefined]);
+  assert.equal(tree.detail, `Details unavailable · 3 teams · ${allAgents(swarm).length} agents`);
+  assert.deepEqual(tree.branches.map(branch => branch.title).sort(), ["api", "payments", "web"]);
+
+  const ended = teams.map((team): SwarmTeamRow => team.missionId === missionId ? { ...team, status: "cancelled" } : team);
+  const stopped = fixture.missions.map(mission => ({ ...mission, coordinator: undefined }));
+  assert.deepEqual(heldRows(build(stopped, ended)).map(row => row.key), [missionId]);
+  const unreadEnded = missionInput([], ended, false);
+  assert.deepEqual([...unreadEnded.unread], [missionId]);
+  assert.deepEqual(heldRows(build(unreadEnded.missions, ended)), []);
+});
+
+test("a stale missions read keeps the last mission grouping, a team of a mission it never read still stays under that mission, and a fresh read is passed through", () => {
+  const last = missionInput(fixture.missions, fixture.teams, false);
+  assert.equal(last.missions, fixture.missions);
+  assert.equal(last.unread.size, 0);
+
+  const template = fixture.teams.find(team => team.missionId !== undefined)!;
+  const newer: SwarmTeamRow = { ...template, id: "team-newer", title: "emails", missionId: "mission-newer", members: [], createdAt: "2026-11-13T10:00:00.000Z", updatedAt: "2026-11-13T11:00:00.000Z" };
+  const later: SwarmTeamRow = { ...newer, id: "team-later", title: "receipts", createdAt: "2026-11-13T10:30:00.000Z", updatedAt: "2026-11-13T11:30:00.000Z" };
+  const teams = [...fixture.teams, newer, later];
+  const mixed = missionInput(fixture.missions, teams, false);
+  assert.deepEqual([...mixed.unread], ["mission-newer"]);
+  assert.deepEqual(mixed.missions.slice(0, fixture.missions.length), fixture.missions);
+  const added = mixed.missions.at(-1)!;
+  assert.deepEqual([added.id, added.createdAt, added.updatedAt, added.subtasks, added.decisions, added.coordinator], ["mission-newer", newer.createdAt, later.updatedAt, [], [], undefined]);
+  const trees = buildTrees(buildSwarm({ sessions: fixture.sessions, teams, missions: mixed.missions, now: fixture.now }), { ...context, teams, unread: mixed.unread });
+  assert.deepEqual(trees.filter(tree => tree.kind === "mission").map(tree => [tree.title, tree.detail.split(" · ")[0]]).sort(), [["Mission", "Details unavailable"], ["checkout-v2", "Mission"]]);
+  assert.deepEqual(trees.find(tree => tree.id === "mission-newer")!.branches.map(branch => branch.title), ["emails", "receipts"]);
+  assert.ok(!trees.some(tree => tree.kind === "team" && (tree.id === newer.id || tree.id === later.id)));
+
+  const fresh = missionInput([], teams, true);
+  assert.deepEqual([fresh.missions, fresh.unread.size], [[], 0]);
+  assert.equal(missionInput(fixture.missions, teams.filter(team => team.missionId === undefined), false).missions, fixture.missions);
+});
+
+test("the team board keeps a mission-owned team under its mission, so a decision its mission answers is not shown as waiting on the owner", () => {
+  const payments = fixture.teams.find(team => team.title === "payments")!, login = fixture.teams.find(team => team.title === "fix-login")!;
+  const team: SwarmTeamRow = { ...payments, decisions: [{ id: "open", revision: payments.revision }] };
+  const unitOf = (record: SwarmTeamRow, missions: typeof fixture.missions) => findUnit(buildSwarm({ sessions: fixture.sessions, teams: [record], missions, now: fixture.now }), record.id)!;
+  assert.deepEqual([unitOf(team, []).waiting, unitOf(team, []).hold], [1, "input"]);
+  const kept = unitOf(team, missionInput([], [team], false).missions);
+  assert.deepEqual([kept.waiting, kept.hold, kept.agents.length], [0, undefined, unitOf(team, []).agents.length]);
+  assert.deepEqual(missionInput([], [login], false).missions, []);
+  assert.deepEqual([unitOf(login, []).waiting, unitOf(login, []).hold], [1, "input"]);
 });

@@ -4,6 +4,7 @@ import { api, ApiError, listSessions, type Connection, type Me, type SessionRow 
 import { useLive } from "../../api/useLive";
 import { usePoll } from "../../api/usePoll";
 import type { ProductGoal } from "../teams/model";
+import { feedNotes, feedState, freshness, missionInput, sharedFeed, shownFeeds } from "./freshness";
 import { swarmSessions, type SwarmRoutine, type SwarmTeamRow } from "./model";
 
 export type SwarmMe = Me & { providerCapabilities?: SwarmInput["providerCapabilities"]; missions?: { enabled: boolean } };
@@ -48,35 +49,55 @@ export function useSwarm(connection: Connection) {
     asked: hasMissions,
     list: hasMissions ? (await api<{ missions: SwarmMission[] }>(connection, "/missions")).missions : NO_MISSIONS,
   }), 5000, [connection, hasMissions]);
-  const standing = usePoll(async () => {
-    const [goals, routines] = await Promise.all([
-      hasGoals ? api<{ goals: ProductGoal[] }>(connection, "/goals").then(value => value.goals) : NO_GOALS,
-      readRoutines(connection),
-    ]);
-    return { goals, routines };
-  }, 5000, [connection, hasGoals]);
+  const goals = usePoll(async () => ({
+    asked: hasGoals,
+    list: hasGoals ? (await api<{ goals: ProductGoal[] }>(connection, "/goals")).goals : NO_GOALS,
+  }), 5000, [connection, hasGoals]);
+  const routines = usePoll(async () => ({ list: await readRoutines(connection) }), 5000, [connection]);
 
   const sessions = host.data?.sessions, at = host.data?.at ?? 0;
   const teamList = teams.data, missionList = missions.data?.list, capabilities = me?.providerCapabilities;
-  const missionsSettled = missions.data?.asked === hasMissions || (!missions.loading && !missions.online);
+  const routineList = routines.data ? routines.data.list : undefined;
+  const missionsRead = missions.data?.asked === hasMissions, goalsRead = goals.data?.asked === hasGoals;
+  const missionsFresh = !hasMissions || (missions.online && missionsRead);
+  const missionsSettled = missionsRead || (!missions.loading && !missions.online);
   const loaded = sessions !== undefined && (!hasTeams || teamList !== null) && missionsSettled;
-  const model = useMemo(() => buildSwarm({
-    sessions: loaded ? swarmSessions(sessions ?? []) : [], teams: loaded ? teamList ?? [] : [], missions: missionList ?? [], providerCapabilities: capabilities, now: at,
-  }), [loaded, sessions, teamList, missionList, capabilities, at]);
+  const { model, unread } = useMemo(() => {
+    const shownTeams = loaded ? teamList ?? NO_TEAMS : NO_TEAMS;
+    const input = missionInput(missionList ?? NO_MISSIONS, shownTeams, missionsFresh);
+    return {
+      model: buildSwarm({ sessions: loaded ? swarmSessions(sessions ?? []) : [], teams: shownTeams, missions: input.missions, providerCapabilities: capabilities, now: at }),
+      unread: input.unread,
+    };
+  }, [loaded, sessions, teamList, missionList, missionsFresh, capabilities, at]);
+
+  const fresh = freshness(
+    { key: "agents", state: feedState({ online: host.online, stale: host.stale, held: sessions !== undefined }) },
+    shownFeeds([
+      { key: "teams", shown: hasTeams, online: teams.online, stale: teams.stale, held: teamList !== null },
+      { key: "missions", shown: hasMissions, online: missions.online && missionsRead, stale: missions.stale, held: missions.data?.asked === true },
+      { key: "goals", shown: hasGoals, online: goals.online && goalsRead, stale: goals.stale, held: goals.data?.asked === true },
+      sharedFeed("routines", routines, routineList),
+    ]),
+  );
 
   return {
     model,
+    unread,
     teams: loaded ? teamList ?? NO_TEAMS : NO_TEAMS,
     me,
     at,
-    goals: standing.data?.goals ?? NO_GOALS,
-    routines: standing.data?.routines,
+    goals: goals.data?.list ?? NO_GOALS,
+    routines: routineList,
     loaded,
     loading: host.loading,
-    online: host.online && (!hasTeams || teams.online),
-    stale: host.stale || (hasTeams && teams.stale),
-    refreshing: host.refreshing || teams.refreshing || missions.refreshing || standing.refreshing,
+    online: fresh.status === "live",
+    stale: fresh.status === "offline",
+    reachable: host.online,
+    behind: fresh.behind,
+    notes: feedNotes(fresh.behind),
+    refreshing: host.refreshing || teams.refreshing || missions.refreshing || goals.refreshing || routines.refreshing,
     seen: host.seen,
-    refresh: () => { host.refresh(); teams.refresh(); void missions.refresh(); void standing.refresh(); },
+    refresh: () => { host.refresh(); teams.refresh(); void missions.refresh(); void goals.refresh(); void routines.refresh(); },
   };
 }

@@ -3,12 +3,13 @@ import { Pressable, RefreshControl, ScrollView, Text, useWindowDimensions, View 
 import { useIsFocused, useRouter } from "expo-router";
 import { connectionKey, getTeamEntry, type Connection } from "../../api/client";
 import { FloatingNotice } from "../../components/FloatingNotice";
-import { GlassButton, LiveStatus } from "../../components/Glass";
+import { GlassButton } from "../../components/Glass";
 import { Glyph } from "../../components/Icon";
 import { theme } from "../../theme";
 import { useDecisionCount } from "../queue/useDecisionQueue";
 import { TEAM_LABELS } from "../teams/model";
 import { boardMessage, boardPosts, boardTasks, latestPosts, rosterLine, taskProgress, type BoardTask } from "./board-model";
+import { FeedNote, FeedStatus } from "./FeedStatus";
 import { furInk, markColor } from "./look";
 import { monkeyTarget, stageTrack, trackLabel, unitNote, type Monkey } from "./model";
 import { MonkeySheet, MonkeySprite, Roster } from "./Monkey";
@@ -69,7 +70,7 @@ export function TeamBoardScreen({ connection, id }: { connection: Connection; id
         <GlassButton glyph="back" label="Back to Swarm" size={36} onPress={back} />
         <Text style={s.machine} numberOfLines={1}>Team board</Text>
       </View>
-      <LiveStatus online={board.online} loading={board.loading} seen={board.seen} stale={board.stale} />
+      <FeedStatus online={board.online} loading={board.loading} seen={board.seen} stale={board.stale} behind={board.behind} />
     </View>
     <FrameClock active={focused && reduced === false && monkeys.length > 0}>
       <ScrollView style={s.fill} contentContainerStyle={s.content}
@@ -111,14 +112,18 @@ export function TeamBoardScreen({ connection, id }: { connection: Connection; id
             <Text style={s.headingTitle}>Roster</Text>
             <Text style={s.headingCount} numberOfLines={1}>{rosterLine(monkeys, team.delivery?.baseBranch)}</Text>
           </View>
+          <FeedNote text={board.notes.agents} />
           {monkeys.length ? <Roster monkeys={monkeys} width={Math.max(120, width - 32)} pixel={4} onPress={pressMonkey} />
-            : <Text style={s.aside}>{board.loaded ? "This team has no live agents." : "Reading agent states…"}</Text>}
+            : board.loaded ? <Text style={s.aside}>This team has no live agents.</Text>
+              : board.notes.agents ? null : <Text style={s.aside}>Reading agent states…</Text>}
 
           <View style={s.heading} accessibilityRole="header">
             <Text style={s.headingTitle}>Posts</Text>
             <Text style={s.headingCount}>{board.entries ? `${posts.length} total` : ""}</Text>
           </View>
+          <FeedNote text={board.notes.posts} />
           {board.entries === null ? <Text style={s.aside}>This host does not share team posts with the phone.</Text> : null}
+          {board.entries === undefined && !board.notes.posts ? <Text style={s.aside}>Reading posts…</Text> : null}
           {board.entries && !posts.length ? <Text style={s.aside}>No posts recorded for this team.</Text> : null}
           {earlier ? <Pressable accessibilityRole="button" onPress={() => setPostLimit(limit => limit + POSTS_STEP)} style={({ pressed }) => [s.link, pressed && s.pressed]}>
             <Text style={s.queueText}>{`Show earlier posts (${earlier})`}</Text>

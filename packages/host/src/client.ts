@@ -860,7 +860,7 @@ export async function handleClientCommand(argv: string[]): Promise<boolean> {
     if (command === "eval") return await handleEvalClientCommand(positional, options, api);
     if (command === "duels") return await handleDuelClientCommand(positional, options, api);
     if (command === "team" || command === "repo") return await handleTeamClientCommand(command, positional, options, config, api, path, argv);
-    if (command === "swarm") return await handleSwarmClientCommand(positional, options, config, api, path);
+    if (command === "swarm") return await handleSwarmClientCommand(positional, options, api);
     if (command === "list") {
       const { sessions } = await api.json<{ sessions: Session[] }>("/sessions");
       if (options["--json"]) console.log(JSON.stringify(sessions, null, 2));

@@ -155,44 +155,63 @@ blackboard entries (`j`/`k` or `↑`/`↓` subtask, `e` entries, `Enter` detail,
 ## Swarm
 
 ```sh
-infinite swarm [--json]
+infinite swarm [TEAM_ID] [--json]
 ```
 
-`swarm` draws every agent on the host as a bee, grouped under the mission,
-team, solo sessions, standing goal, or routine it works for. It reads sessions,
-teams, missions, goals, routines, and machine resources, builds the same swarm
-model as the web Swarm view, and refreshes every two seconds. A failed read
-keeps the last received swarm on screen with a notice.
+`swarm` draws every agent on the host as a pixel monkey sitting on the branch
+of its team. It reads sessions, teams, missions, goals, routines, and machine
+resources, builds the same swarm model as the web Swarm view, and refreshes
+every two seconds. A failed read keeps the last received swarm on screen with a
+notice.
 
-Each bee shows its role code, a face, and a body color for its state: working,
-needs you, in review, waiting, queued, reported, stopped, or fault. Wings move
-only while an agent is working or needs you. A red `!` marks an agent that
-waits for a person, a honey pot marks an agent that reported, and `×_×` marks a
-fault. `reported` repeats the agent's own report, and the host does not infer
-that the work is complete. A team row shows its stage track with the current
-stage highlighted and its cost. A mission row lists its teams beneath the
-coordinator. A standing goal is a `◎` row and a routine is a `↻` row, and each
-holds the bees of its running team. Rows that need you sort first, followed by
-rows with a fault or a block. The footer counts agents by state and shows
-machine CPU and the cost of live work.
+The home screen starts with the host totals: the agent count, the number of
+agents waiting on you, machine CPU, the cost of live work, and a count for each
+state. One section follows for each live tree. A mission section shows its
+coordinator, then each of its teams, then the teams still queued. A standalone
+team has its own section, and solo sessions share one. A team shows its title,
+`branch` and its git branch, the stage track with the current stage in bold
+green, and its members in a row on a bark branch. Each monkey carries its name,
+a state mark with a status word, and its last activity. Standing goals (`◎`)
+and routines (`↻`) follow as text rows. Sections that need you sort first,
+followed by sections with a fault or a block.
 
-Use Up/Down to select a row. Enter opens a mission row in `infinite mission
-watch` and a row with a running team in `infinite team watch`, then returns to
-the swarm when that view exits. `a` answers the open decision of the selected
-row. Only a row with an open mission or team decision offers `a`. A fault row
-and a provider prompt do not, and `swarm` never approves a provider permission.
-A mission decision needs an owner key, and a team decision needs an owner or
+The status words are working, waiting, queued, needs you, in review, reported,
+stopped, and fault. `reported` repeats the agent's own report, and the host
+does not infer that the work is complete. A member keeps one fur color for its
+position in the team. The mission coordinator and the project manager are
+drawn larger and carry a `♛` after their name.
+
+Use Up/Down to select a mission, a team, or the solo sessions. Enter opens a
+mission in `infinite mission watch` and returns to the swarm when that view
+exits. Enter on a team opens its team board, and `infinite swarm TEAM_ID` opens
+the same board directly.
+
+The team board shows four sections under the title line. Overview lists the
+objective and each task with its status and owner. Roster seats the members on
+branches and prints one detail line for the selected member. Posts lists the
+blackboard entries that `infinite team watch --board` reads. Message shows the
+selected post, and the latest post when none is selected. Use Up/Down to select
+a post and Left/Right to select a member. `l` opens the team's member logs in
+`infinite team watch` and returns to the board when that view exits. Esc
+returns to the home screen.
+
+`a` answers the open decision of the selected section or of the open team
+board. Only a mission or team with an open decision offers `a`. A fault and a
+provider prompt do not, and `swarm` never approves a provider permission. A
+mission decision needs an owner key, and a team decision needs an owner or
 controller key. The answer goes to the endpoints `infinite board` uses, pinned
 to the decision and revision read when answer mode starts. A retry of the same
 answer reuses one `requestId`, and navigation stays locked until the answer
 settles. Esc cancels an answer. `q` or Ctrl+C exits.
 
-`NO_COLOR` removes every color and style code. The view uses 24-bit color when
-`COLORTERM` is `truecolor` or `24bit` and 256 colors otherwise. Bees wrap to
-the terminal width, and the row list scrolls with the selection. When output is
-not a terminal, `swarm` prints one plain frame without animation and exits.
-`--json` prints one object with the swarm `model` and the `goals` and
-`routines` records it read.
+The view uses 24-bit color when `COLORTERM` is `truecolor` or `24bit` and the
+nearest of 256 colors otherwise. `NO_COLOR` removes every color and style code
+and replaces each sprite with the role initials in brackets, such as `[PM]`.
+Monkeys wrap to the terminal width, and the screen scrolls with the selection.
+When output is not a terminal, `swarm` prints one plain frame without animation
+and exits. `--json` prints one object with the swarm `model` and the `goals`
+and `routines` records it read. With a `TEAM_ID`, `--json` prints the `team`
+record and its blackboard `entries`.
 
 ## Project signals
 

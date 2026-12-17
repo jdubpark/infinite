@@ -21,6 +21,7 @@ import { localProjectPath } from "./mirrored-projects.js";
 import { readSyncState, stopSyncService, syncServiceRunning } from "./sync-service.js";
 import { openQuestionLines } from "./team-watch.js";
 import { askForBrief, runTeamWatch } from "./team-watch-board.js";
+import { tryLaunchTeamWatchTui } from "./tui-bridge.js";
 export { askForBrief };
 
 type Options = Record<string, string | boolean>;
@@ -856,12 +857,8 @@ export async function handleTeamClientCommand(command: "repo" | "team", position
     if (options["--board"] && (subcommand !== "watch" || !id)) throw new Error("Usage: infinite team watch ID [--logs | --board]");
     if (options["--logs"] && options["--board"]) throw new Error("Use either --logs or --board");
     if (id && rest.length) throw new Error(`Usage: infinite team ${subcommand} ${subcommand === "watch" ? "ID" : "[ID]"} [--logs${subcommand === "watch" ? " | --board" : ""}]`);
-    return runTeamWatch({
-      subcommand,
-      id,
-      options: { json: Boolean(options["--json"]), logs: Boolean(options["--logs"]), board: Boolean(options["--board"]) },
-      api,
-    });
+    if (subcommand === "watch" && id && await tryLaunchTeamWatchTui(api, config, configPath, id, options)) return true;
+    return runTeamWatch({ subcommand, id, options: { json: Boolean(options["--json"]), logs: Boolean(options["--logs"]), board: Boolean(options["--board"]) }, api });
   }
   if (subcommand === "pull") {
     if (!id || rest.length) throw new Error("Usage: infinite team pull TEAM_ID [--json]");

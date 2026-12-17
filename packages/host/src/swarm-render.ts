@@ -297,26 +297,29 @@ export function noticeFrame(text: string, width: number): string[] {
 
 function viewport(rows: Cell[][], focus: Range | undefined, room: number, width: number, inner?: Range): Cell[][] {
   if (rows.length <= room) return rows;
-  const place = ([from, to]: Range) => {
-    let top = 0, content = room;
+  const place = ([from, to]: Range, must: number) => {
+    const marks = (top: number) => {
+      const above = top > 0 && room > must ? 1 : 0;
+      return { above, below: top + room - above < rows.length && room - above > must ? 1 : 0 };
+    };
+    let top = 0;
     for (let pass = 0; pass < 4; pass += 1) {
-      const above = top > 0 ? 1 : 0;
-      content = Math.max(1, room - above - (top + room - above < rows.length ? 1 : 0));
+      const { above, below } = marks(top), content = room - above - below;
       if (to > top + content) top = Math.min(from, to - content);
       else if (from < top) top = from;
       else break;
     }
-    return { top, content };
+    const { above, below } = marks(top);
+    return { top, above, below, end: Math.min(rows.length, top + room - above - below) };
   };
-  const whole = place(focus ?? [0, 0]);
-  const { top, content } = inner && inner[1] > whole.top + whole.content ? place(inner) : whole;
-  const end = Math.min(rows.length, top + content);
+  const whole = place(focus ?? [0, 0], 1);
+  const { top, above, below, end } = inner && inner[1] > whole.end ? place(inner, inner[1] - inner[0]) : whole;
   const hidden = (count: number, arrow: string) => {
     const marker = createCanvas(width);
     put(marker, 2, 0, `${arrow} ${plural(count, "more line")}`, { dim: true });
     return marker.rows[0] ?? [];
   };
-  return [...(top > 0 ? [hidden(top, "↑")] : []), ...rows.slice(top, end), ...(end < rows.length ? [hidden(rows.length - end, "↓")] : [])].slice(0, Math.max(1, room));
+  return [...(above ? [hidden(top, "↑")] : []), ...rows.slice(top, end), ...(below ? [hidden(rows.length - end, "↓")] : [])];
 }
 
 function compose(top: Canvas, body: Canvas, bottom: Canvas, focus: Range | undefined, options: SwarmFrameOptions, inner?: Range): string[] {
@@ -369,11 +372,11 @@ export function boardFrame(board: SwarmBoard, options: BoardFrameOptions): strin
     ...tags([plural(board.posts.length, "post"), board.cost]),
   ]);
   y += 1;
-  const room = frame.width - x, word = tags([board.rest]);
-  const stages = board.unit && track(board.unit, frame, room - spanWidth(word));
+  const room = frame.width - x, word = tags([board.rest]), facts = tags(board.facts);
+  const stages = board.unit && track(board.unit, frame, room - spanWidth(word) - spanWidth(facts));
   const joined = stages !== undefined && spanWidth(stages) + spanWidth(word) <= room;
-  if (stages) { write(body, x, y, [...stages, ...(joined ? word : []), ...tags(board.facts)]); y += 1; }
-  if (!joined) for (const text of wrap(board.rest, room, 3)) { put(body, x, y, text, { dim: true }); y += 1; }
+  if (stages) { write(body, x, y, [...stages, ...(joined ? word : []), ...facts]); y += 1; }
+  if (!joined) for (const text of wrap(board.rest, room, 4)) { put(body, x, y, text, { dim: true }); y += 1; }
   y = Math.max(noteLine(body, x, y, board.stop, frame), hero ? MINI_ROWS : 0);
 
   y = section(y, "Overview", board.progress);

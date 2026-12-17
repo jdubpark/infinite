@@ -212,12 +212,13 @@ TEAM_ID` opens the same board directly. `l` opens the selected member's log in
 `infinite team watch`. When that view exits, the home screen returns with the
 same member selected.
 
-The team board starts with a header of at most three rows beside the project
+The team board starts with a header of three rows beside the project
 manager's small monkey. The rows are the title with the git branch, the stage
-track followed by the hold or closing word, and the team's note. When that word
-does not fit beside the stage track, it moves to rows of its own. Four sections
-follow. Overview
-lists the
+track, and the team's note. The hold or closing word, the issue and the cycle
+follow the stage track in that order. The stage track shortens to the current
+stage when the full track would cut any of them. When the word still does not
+fit beside the stage track, it moves to as many as four rows of its own. Four
+sections follow. Overview lists the
 objective and each task with its status and owner. Roster shows the members in
 the same seats and folded rows as the home screen, and prints one detail line
 for the selected member. Posts lists the
@@ -282,7 +283,9 @@ activity. A `▸` before the chip of a seat, or after the role code of a folded
 member, marks the selected member.
 Seats and folded rows wrap to the terminal width, and the screen
 scrolls with the selection. When a team is taller than the terminal, the screen
-scrolls to the selected member. When output is not a terminal, `swarm` prints one
+scrolls to the selected member. The `↑` and `↓` rows that count hidden lines
+give way when the terminal has no row to spare beside the selected member. When
+output is not a terminal, `swarm` prints one
 plain frame with the same chips, without animation, and exits. `--json` prints
 one object with the swarm `model` and the `goals` and `routines` records it
 read. With a `TEAM_ID`, `--json` prints the `team` record and its blackboard

@@ -48,6 +48,19 @@ function crowded(): SwarmFixture {
   return fixture;
 }
 
+function heldBoards() {
+  const fixture = swarmFixture(NOW), old = swarmFixture(NOW);
+  Object.assign(teamOf(fixture, "search-index"), { status: "paused", linear: { issue: { identifier: "ENG-123" } }, goal: { cycle: 3 } });
+  Object.assign(teamOf(fixture, "rate-limits"), { status: "merged", updatedAt: at(-5), lastActivityAt: at(-5), linear: { issue: { identifier: "ENG-456" } }, goal: { cycle: 12 } });
+  Object.assign(teamOf(old, "rate-limits"), { status: "merged", updatedAt: at(-100), lastActivityAt: at(-100) });
+  return { snapshot: snapshotOf(fixture), closed: snapshotOf(old) };
+}
+
+function head(snapshot: ReturnType<typeof snapshotOf>, title: string, width: number, color: "none" | "truecolor" = "none"): string[] {
+  const lines = boardOf(snapshot, title, { width, color }).map(strip);
+  return lines.slice(1, lines.findIndex(line => line.startsWith("─")));
+}
+
 function withPlainColor<T>(run: () => Promise<T>): Promise<T> {
   const saved = process.env.NO_COLOR;
   process.env.NO_COLOR = "1";
@@ -489,15 +502,7 @@ test("a board opened without a member keeps the member it first showed after tha
 });
 
 test("a narrow board header keeps the hold or closing word whole and wraps it to its own rows", () => {
-  const fixture = swarmFixture(NOW), old = swarmFixture(NOW);
-  Object.assign(teamOf(fixture, "search-index"), { status: "paused", linear: { issue: { identifier: "ENG-123" } }, goal: { cycle: 3 } });
-  Object.assign(teamOf(fixture, "rate-limits"), { status: "merged", updatedAt: at(-5), lastActivityAt: at(-5), linear: { issue: { identifier: "ENG-456" } }, goal: { cycle: 12 } });
-  Object.assign(teamOf(old, "rate-limits"), { status: "merged", updatedAt: at(-100), lastActivityAt: at(-100) });
-  const head = (snapshot: ReturnType<typeof snapshotOf>, title: string, width: number, color: "none" | "truecolor" = "none") => {
-    const lines = boardOf(snapshot, title, { width, color }).map(strip);
-    return lines.slice(1, lines.findIndex(line => line.startsWith("─")));
-  };
-  const snapshot = snapshotOf(fixture);
+  const { snapshot, closed } = heldBoards();
   assert.deepEqual(head(snapshot, "search-index", 100), [
     "stage plan › scout › (build) › integ › check › review › ship · paused · ENG-123 · cycle 3", "▸ Implementer (implementer 3) is waiting for you in its session.",
   ]);
@@ -509,13 +514,12 @@ test("a narrow board header keeps the hold or closing word whole and wraps it to
   assert.deepEqual(head(snapshot, "search-index", 24), ["stage (build) 3/7 · ENG…", "paused", "▸ Implementer (implemen…"]);
   assert.deepEqual(head(snapshot, "search-index", 16), ["stage (build) 3…", "paused", "▸ Implementer (…"]);
 
-  assert.match(head(snapshot, "rate-limits", 100)[0]!, /^stage \(plan\) › scout › .* › ship · merge reported \(agent report\) · ENG-/);
+  assert.deepEqual(head(snapshot, "rate-limits", 100), ["stage (plan) 1/7 · merge reported (agent report) · ENG-456 · cycle 12"]);
   assert.deepEqual(head(snapshot, "rate-limits", 60), ["stage (plan) 1/7 · merge reported (agent report) · ENG-456 …"]);
   assert.deepEqual(head(snapshot, "rate-limits", 40), ["stage (plan) 1/7 · ENG-456 · cycle 12", "merge reported (agent report)"]);
   assert.deepEqual(head(snapshot, "rate-limits", 24), ["stage (plan) 1/7 · ENG-…", "merge reported (agent", "report)"]);
   assert.deepEqual(head(snapshot, "rate-limits", 16), ["stage (plan) 1/7", "merge reported", "(agent report)"]);
 
-  const closed = snapshotOf(old);
   assert.deepEqual([head(closed, "rate-limits", 100), head(closed, "rate-limits", 16)], [["merge reported (agent report)"], ["merge reported", "(agent report)"]]);
   const text = homeOf(snapshot, { width: 140 }).join("\n");
   assert.match(text, /^┃ search-index {2}plan›scout›\(build\)›integ›check›review›ship · paused · ENG-123 · cycle 3 · \$1\.70 · branch search-index$/m);
@@ -537,4 +541,57 @@ test("the plain selection marker sits in the cell before the seat and survives a
   assert.ok(narrow.includes("▌ ┣━▸[IM ◆ needs …"));
   const wide = homeOf(snapshot, { width: 200, interactive: true, selected: stop.key, member: seats[1]!.key }).join("\n");
   assert.match(wide, /♛ · Opus xhigh · now +▸\[IM ● working\] implementer 2 · Luna high · now {2,}\[IM ◆ needs you\] implementer 3 /);
+});
+
+test("the board header shortens the stage track before it cuts the issue or the cycle", () => {
+  const { snapshot } = heldBoards();
+  const facts = " · paused · ENG-123 · cycle 3", closing = " · merge reported (agent report) · ENG-456 · cycle 12";
+  assert.equal(head(snapshot, "search-index", 95, "truecolor")[0], `▀▀▀▀▀▀▀ stage plan › scout › build › integ › check › review › ship${facts}`);
+  for (const width of [94, 80]) assert.equal(head(snapshot, "search-index", width, "truecolor")[0], `▀▀▀▀▀▀▀ stage build 3/7${facts}`);
+  assert.equal(head(snapshot, "search-index", 80)[0], `stage (build) 3/7${facts}`);
+  assert.deepEqual(head(snapshot, "rate-limits", 113), [`stage (plan) › scout › build › integ › check › review › ship${closing}`]);
+  assert.deepEqual(head(snapshot, "rate-limits", 112), [`stage (plan) 1/7${closing}`]);
+});
+
+test("the status word of a 12-column board header takes four rows without clipping", () => {
+  const { snapshot, closed } = heldBoards();
+  assert.deepEqual(head(snapshot, "rate-limits", 12), ["stage (plan)", "merge", "reported", "(agent", "report)"]);
+  assert.deepEqual(head(closed, "rate-limits", 12), ["merge", "reported", "(agent", "report)"]);
+  assert.deepEqual(head(snapshot, "search-index", 12), ["stage (buil…", "paused", "▸ Implement…"]);
+});
+
+test("a body of one or two rows shows the selected team or seat instead of a scroll indicator", () => {
+  const snapshot = snapshotOf(crowded());
+  const stop = swarmHome(snapshot, NOW).stops.find(item => item.title === "search-index")!;
+  const seats = memberSeats(stop);
+  for (const color of ["truecolor", "none"] as const) {
+    const draw = (height?: number, member?: string) => homeOf(snapshot, { width: 80, height, color, interactive: true, selected: stop.key, member });
+    const above = draw().findIndex(line => strip(line).startsWith("─")) + 1, must = color === "none" ? 1 : 2;
+    const body = (room: number, member?: string) => draw(above + room + 2, member).slice(above, -2);
+    for (const room of [1, 2, 3, 4, 5]) {
+      const idle = body(room).map(strip);
+      assert.equal(idle.length, room);
+      assert.ok(idle[0]!.startsWith("▌ ┃ search-index "), `${color} ${room}: the title row leads when no seat is selected`);
+      assert.equal(idle.filter(line => /^ {2}↓ \d+ more lines$/.test(line)).length, room > 1 ? 1 : 0);
+      for (const seat of seats) {
+        const lines = body(room, seat.key), text = lines.map(strip);
+        const look = STATE_MARK[seat.agent.state];
+        const row = color === "none"
+          ? text.findIndex(line => line.includes(`▸[${seat.agent.role} ${look.mark} ${seat.status}] ${seat.task}`))
+          : lines.findIndex(line => line.includes(`m${seat.agent.role}\x1b[0m \x1b[1;7m${seat.task}\x1b[0m`));
+        assert.equal(lines.length, room);
+        assert.ok(row >= 0, `${color} ${room}: ${seat.task} is on screen`);
+        if (room >= must) assert.ok(text[row + must - 1]!.includes(`${look.mark} ${seat.status}`), `${color} ${room}: ${seat.task} shows its state`);
+      }
+      const last = body(room, seats.at(-1)!.key).map(strip);
+      const marks = last.filter(line => /^ {2}[↑↓] \d+ more lines?$/.test(line));
+      assert.deepEqual(marks.map(line => line[2]), ["↑", "↓"].slice(0, Math.max(0, room - must)), `${color} ${room}: indicators take only the rows the seat leaves`);
+    }
+    const final = swarmHome(snapshot, NOW).stops.at(-1)!;
+    const ending = (height?: number) => homeOf(snapshot, { width: 80, height, color, interactive: true, selected: final.key }).slice(above, -2).map(strip);
+    const whole = ending();
+    for (const room of [4, 5, 6]) {
+      assert.deepEqual(ending(above + room + 2), [`  ↑ ${whole.length - room + 1} more lines`, ...whole.slice(1 - room)], `${color} ${room}: the last stop ends the body with no indicator below it`);
+    }
+  }
 });

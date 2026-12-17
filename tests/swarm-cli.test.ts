@@ -304,7 +304,7 @@ test("the team board shows the overview, the roster, the posts and the selected 
   const picked = chosen.join("\n");
   assert.match(picked, /^> #1 {4}\d\d:\d\d project-manager 1 direction/m);
   assert.match(picked, /^Message · #1 project-manager 1 · \d\d:\d\d\n {2}Authority: Agent claim\n {2}Status: passed · exit 0$/m);
-  assert.match(picked, /\[IM ◆ needs you\]▸ implementer 3 · /);
+  assert.match(picked, /▸\[IM ◆ needs you\] implementer 3 · /);
   assert.match(picked, /^ {2}▸ Implementer · implementer 3 · needs you · active now · task query-api · Sonnet high$/m);
   assert.equal(chosen.at(-1), BOARD_KEYS);
   assert.equal(count(picked, "[a] answer"), 0);
@@ -336,7 +336,7 @@ test("a closed team outside the model's quiet window keeps the label the model g
     });
     assert.equal(inside!.unit?.terminal !== undefined, true);
     assert.equal(outside!.unit, undefined);
-    assert.deepEqual([inside!.board.facts.at(-1), outside!.board.facts], [label, [label]]);
+    assert.deepEqual([inside!.board.rest, outside!.board.rest, outside!.board.facts], [label, label, []]);
     assert.ok(boardFrame(outside!.board, { width: 100, color: "none", now: NOW }).includes(label));
   }
 });

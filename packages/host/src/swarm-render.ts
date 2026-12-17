@@ -33,6 +33,7 @@ export type BoardFrameOptions = SwarmFrameOptions & {
 };
 type Frame = { width: number; plain: boolean; tick: number; interactive: boolean; selected?: string; member?: string };
 type Range = [number, number];
+type Ranges = { stops: Map<string, Range>; seat?: Range };
 type Heading = { hot: boolean; lead?: Span; title: string; unit?: Unit; must: readonly string[]; extras: readonly string[]; branch?: string };
 
 const BLUE: Rgb = [120, 170, 255];
@@ -78,7 +79,8 @@ function drawSeat(canvas: Canvas, x: number, y: number, width: number, monkey: M
   const end = Math.min(canvas.width, x + width - SEAT_GAP);
   const model = clean(agent.model) && ` · ${clean(agent.model)}`, age = monkey.age ? ` · ${monkey.age}` : "";
   if (frame.plain) {
-    let at = put(canvas, x, y, `[${agent.role} ${look.mark} ${monkey.status}]${selected ? "▸" : ""}`, {}, end) + 1;
+    if (selected) put(canvas, x - 1, y, "▸");
+    let at = put(canvas, x, y, `[${agent.role} ${look.mark} ${monkey.status}]`, {}, end) + 1;
     const crown = boss ? 2 : 0;
     const facts = end - at - crown - cells(model) - cells(age) < Math.min(TASK_MIN, cells(monkey.task)) ? age : `${model}${age}`;
     at = put(canvas, at, y, monkey.task, {}, end - crown - cells(facts));
@@ -182,36 +184,31 @@ function heading(canvas: Canvas, x: number, y: number, frame: Frame, row: Headin
   if (row.branch && canvas.width - at >= BRANCH_ROOM) put(canvas, at, y, ` · branch ${row.branch}`, { dim: true });
 }
 
-function drawBranch(canvas: Canvas, x: number, y: number, branch: SwarmBranch, frame: Frame): number {
+function drawBranch(canvas: Canvas, x: number, y: number, branch: SwarmBranch, frame: Frame, ranges: Ranges): number {
   heading(canvas, x, y, frame, {
     hot: branch.urgency === 0, title: branch.title, unit: branch.unit, must: [branch.rest],
-    extras: [...branch.facts.slice(0, branch.rest ? -1 : undefined), branch.cost], branch: branch.branch && shortBranch(branch.branch),
+    extras: [...branch.facts, branch.cost], branch: branch.branch && shortBranch(branch.branch),
   });
   const seated = drawRoster(canvas, x, y + 1, branch.monkeys, frame, branch.key === frame.selected ? frame.member : undefined);
-  return noteLine(canvas, x + 3, seated.next, branch, frame);
+  const end = noteLine(canvas, x + 3, seated.next, branch, frame);
+  ranges.stops.set(branch.key, [y, end]);
+  ranges.seat ??= seated.focus;
+  return end;
 }
 
-function drawTree(canvas: Canvas, x: number, y: number, tree: SwarmTree, frame: Frame, ranges: Map<string, Range>): number {
-  if (tree.kind === "team") {
-    const end = drawBranch(canvas, x, y, tree.branch, frame);
-    ranges.set(tree.branch.key, [y, end]);
-    return end;
-  }
+function drawTree(canvas: Canvas, x: number, y: number, tree: SwarmTree, frame: Frame, ranges: Ranges): number {
+  if (tree.kind === "team") return drawBranch(canvas, x, y, tree.branch, frame, ranges);
   const { stop } = tree;
   if (tree.kind === "solo") {
     heading(canvas, x, y, frame, { hot: stop.urgency === 0, title: stop.title, must: [], extras: [tree.cost] });
     const end = noteLine(canvas, x + 3, drawRoster(canvas, x, y + 1, tree.monkeys, frame).next, stop, frame);
-    ranges.set(stop.key, [y, end]);
+    ranges.stops.set(stop.key, [y, end]);
     return end;
   }
   heading(canvas, x, y, frame, { hot: stop.urgency === 0, lead: { text: "Mission ", fg: BLUE, bold: true }, title: stop.title, must: tree.facts, extras: [tree.cost] });
   let at = noteLine(canvas, x + 3, drawRoster(canvas, x, y + 1, tree.coordinator ? [tree.coordinator] : [], frame).next, stop, frame);
-  ranges.set(stop.key, [y, at]);
-  for (const branch of tree.branches) {
-    const end = drawBranch(canvas, x + 2, at, branch, frame);
-    ranges.set(branch.key, [at, end]);
-    at = end;
-  }
+  ranges.stops.set(stop.key, [y, at]);
+  for (const branch of tree.branches) at = drawBranch(canvas, x + 2, at, branch, frame, ranges);
   for (const ghost of tree.ghosts) {
     const after = ghost.after.length ? ` after ${ghost.after.map(clean).join(", ")}` : "";
     put(canvas, x + 2, at, `◌ ${clean(ghost.title)} · ${ghost.status}${after}`, { dim: true });
@@ -220,7 +217,7 @@ function drawTree(canvas: Canvas, x: number, y: number, tree: SwarmTree, frame: 
   return at;
 }
 
-function drawStanding(canvas: Canvas, x: number, y: number, rows: readonly StandingRow[], ranges: Map<string, Range>): number {
+function drawStanding(canvas: Canvas, x: number, y: number, rows: readonly StandingRow[], ranges: Ranges): number {
   put(canvas, x, y, "Standing goals and routines", { bold: true });
   let at = y + 1;
   for (const row of rows) {
@@ -230,7 +227,7 @@ function drawStanding(canvas: Canvas, x: number, y: number, rows: readonly Stand
     put(canvas, x + 2, at, `▸ ${row.note}`, row.hot ? { fg: ROSE, bold: true } : { dim: true });
     at += 1;
   }
-  ranges.set("standing", [y, at]);
+  ranges.stops.set("standing", [y, at]);
   return at;
 }
 
@@ -298,17 +295,21 @@ export function noticeFrame(text: string, width: number): string[] {
   return paint(canvas.rows, "none");
 }
 
-function viewport(rows: Cell[][], focus: Range | undefined, room: number, width: number): Cell[][] {
+function viewport(rows: Cell[][], focus: Range | undefined, room: number, width: number, inner?: Range): Cell[][] {
   if (rows.length <= room) return rows;
-  const [from, to] = focus ?? [0, 0];
-  let top = 0, content = room;
-  for (let pass = 0; pass < 4; pass += 1) {
-    const above = top > 0 ? 1 : 0;
-    content = Math.max(1, room - above - (top + room - above < rows.length ? 1 : 0));
-    if (to > top + content) top = Math.min(from, to - content);
-    else if (from < top) top = from;
-    else break;
-  }
+  const place = ([from, to]: Range) => {
+    let top = 0, content = room;
+    for (let pass = 0; pass < 4; pass += 1) {
+      const above = top > 0 ? 1 : 0;
+      content = Math.max(1, room - above - (top + room - above < rows.length ? 1 : 0));
+      if (to > top + content) top = Math.min(from, to - content);
+      else if (from < top) top = from;
+      else break;
+    }
+    return { top, content };
+  };
+  const whole = place(focus ?? [0, 0]);
+  const { top, content } = inner && inner[1] > whole.top + whole.content ? place(inner) : whole;
   const end = Math.min(rows.length, top + content);
   const hidden = (count: number, arrow: string) => {
     const marker = createCanvas(width);
@@ -318,10 +319,10 @@ function viewport(rows: Cell[][], focus: Range | undefined, room: number, width:
   return [...(top > 0 ? [hidden(top, "↑")] : []), ...rows.slice(top, end), ...(end < rows.length ? [hidden(rows.length - end, "↓")] : [])].slice(0, Math.max(1, room));
 }
 
-function compose(top: Canvas, body: Canvas, bottom: Canvas, focus: Range | undefined, options: SwarmFrameOptions): string[] {
+function compose(top: Canvas, body: Canvas, bottom: Canvas, focus: Range | undefined, options: SwarmFrameOptions, inner?: Range): string[] {
   if (options.height === undefined) return paint([...top.rows, ...body.rows, ...bottom.rows], options.color);
   const keep = Math.max(1, Math.floor(options.height));
-  const shown = viewport(body.rows, focus, Math.max(1, keep - top.rows.length - bottom.rows.length), body.width);
+  const shown = viewport(body.rows, focus, Math.max(1, keep - top.rows.length - bottom.rows.length), body.width, inner);
   const pad = Array.from({ length: Math.max(0, keep - top.rows.length - shown.length - bottom.rows.length) }, (): Cell[] => []);
   const all = [...top.rows, ...shown, ...pad, ...bottom.rows];
   return paint(all.length <= keep ? all : [...all.slice(0, Math.max(0, keep - bottom.rows.length)), ...bottom.rows.slice(-keep)], options.color);
@@ -335,19 +336,19 @@ export function homeFrame(snapshot: SwarmSnapshot, home: SwarmHome, options: Swa
   const top = createCanvas(frame.width);
   homeHeader(top, snapshot, frame, options.now);
   const body = createCanvas(frame.width);
-  const ranges = new Map<string, Range>();
+  const ranges: Ranges = { stops: new Map() };
   const x = frame.interactive ? 2 : 0;
   let y = 0;
   for (const tree of home.trees) y = drawTree(body, x, y, tree, frame, ranges) + 1;
   if (home.standing.length) drawStanding(body, x, y, home.standing, ranges);
   if (!home.stops.length) put(body, x, 0, "No agents, standing goals or routines are active on this host.", { dim: true });
-  const focus = options.selected === undefined ? undefined : ranges.get(options.selected);
+  const focus = options.selected === undefined ? undefined : ranges.stops.get(options.selected);
   if (frame.interactive && focus) for (let row = focus[0]; row < focus[1]; row += 1) put(body, 0, row, "▌", { fg: GOLD });
   const bottom = createCanvas(frame.width);
   footer(bottom, frame, options, keysOf([
     "↑↓ select", seats.length > 0 && "←→ member", stop?.open && "enter open", stop?.decision && "a answer", member !== undefined && "l member log", "q quit",
   ]));
-  return compose(top, body, bottom, focus, options);
+  return compose(top, body, bottom, focus, options, ranges.seat);
 }
 
 export function boardFrame(board: SwarmBoard, options: BoardFrameOptions): string[] {
@@ -368,9 +369,11 @@ export function boardFrame(board: SwarmBoard, options: BoardFrameOptions): strin
     ...tags([plural(board.posts.length, "post"), board.cost]),
   ]);
   y += 1;
-  const facts = tags(board.facts);
-  if (board.unit) { write(body, x, y, [...track(board.unit, frame, frame.width - x - spanWidth(facts)), ...facts]); y += 1; }
-  else if (facts.length) { put(body, x, y, board.facts.join(" · "), { dim: true }); y += 1; }
+  const room = frame.width - x, word = tags([board.rest]);
+  const stages = board.unit && track(board.unit, frame, room - spanWidth(word));
+  const joined = stages !== undefined && spanWidth(stages) + spanWidth(word) <= room;
+  if (stages) { write(body, x, y, [...stages, ...(joined ? word : []), ...tags(board.facts)]); y += 1; }
+  if (!joined) for (const text of wrap(board.rest, room, 3)) { put(body, x, y, text, { dim: true }); y += 1; }
   y = Math.max(noteLine(body, x, y, board.stop, frame), hero ? MINI_ROWS : 0);
 
   y = section(y, "Overview", board.progress);

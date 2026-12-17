@@ -203,6 +203,7 @@ export async function swarmScreen(api: Api, options: Options, runtime: SwarmRunt
     const current = view;
     const team = current && (current.team ?? snapshot.teams.find(item => item.id === current.teamId));
     board = current && team ? swarmBoard(snapshot, home, team, current.cache.entries, now, me.role) : undefined;
+    if (current && board) current.member = boardMember(board, current.member)?.key;
     if (answer?.phase !== "editing") return;
     const stop = focusStop(), pinned = answer.decision;
     if (stop?.key === answer.stopKey && stop.decision?.decisionId === pinned.decisionId && stop.decision.revision === pinned.revision) return;
@@ -374,9 +375,10 @@ export async function swarmScreen(api: Api, options: Options, runtime: SwarmRunt
       else if (token.type === "text") {
         const [first, ...rest] = token.pasted ? [] : Array.from(token.text);
         if (first === "q") { quit(); return; }
-        if (first === "l" && view) { handoff = { kind: "log", teamId: view.teamId, member: (board && boardMember(board, view.member))?.key }; quit(); return; }
-        if (first === "l" && picked !== undefined) { handoff = { kind: "log", teamId: home.stops[index]!.id, member: picked, home: true }; quit(); return; }
-        if (first === "l") notice = PICK_NOTICE;
+        const stop = first !== "l" || view ? undefined : home.stops[index];
+        if (first === "l" && view && board) { handoff = { kind: "log", teamId: view.teamId, member: view.member }; quit(); return; }
+        if (stop && memberSeats(stop).some(monkey => monkey.key === picked)) { handoff = { kind: "log", teamId: stop.id, member: picked, home: true }; quit(); return; }
+        if (first === "l" && snapshot && !view) notice = PICK_NOTICE;
         if (first === "a") beginAnswer(rest.join(""));
       } else if (token.key === "enter") open();
       else if (token.key === "up" || token.key === "down" || token.key === "left" || token.key === "right") move(token.key);

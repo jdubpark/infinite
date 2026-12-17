@@ -5,12 +5,13 @@ import { handleSwarmClientCommand } from "../packages/host/src/swarm-cli.js";
 import { memberSeats, rosterOf, rosterOrder, swarmHome, type Monkey, type SwarmBranch } from "../packages/host/src/swarm-view.js";
 import { swarmFixture, type SwarmFixture } from "./fixtures/web-swarm-data";
 import {
-  HOME_ANSWER_KEYS, HOME_KEYS, NOW, assertSprite, blockOf, boardOf, homeOf, hostApi, pixelsOf, sleep, snapshotOf, strip, teamOf, waitUntil, withScreen, withTerminal,
+  HOME_ANSWER_KEYS, HOME_KEYS, NOW, assertSprite, at, blockOf, boardOf, homeOf, hostApi, pixelsOf, sleep, snapshotOf, strip, teamOf, waitUntil, withScreen, withTerminal,
   withoutPrompt,
 } from "./swarm-harness.js";
 
 const PICKED_KEYS = "↑↓ select · ←→ member · enter open · a answer · l member log · q quit";
 const PICK_NOTICE = "Select a team member with ←→ to open its log.";
+const SEAT_KEYS = "↑↓ select · ←→ member · enter open · l member log · q quit";
 const LIVE_ROLES = ["project-manager", "intent-checker", "project-manager", "scout", "scout", "scout", "implementer", "implementer", "implementer", "implementer", "implementer", "reviewer"];
 const LIVE_TITLES = ["Hashed assignment context pack recorded per member (slice 1)", "Team members stop asking the owner for routine work, as described in the product requirements document"];
 const FOLDED_ROLES = "PM♛ IC PM♛ SC SC SC IM IM IM IM IM";
@@ -34,6 +35,17 @@ function liveLike(folded: (index: number) => string = () => "stopped"): SwarmFix
     return { ...source, id: `live-team-${team}`, title, status: "reviewing" as const, members, tasks: [], decisions: [], permissions: undefined, permissionDecisions: undefined };
   });
   return { ...fixture, sessions, teams, missions: [] };
+}
+
+function crowded(): SwarmFixture {
+  const fixture = swarmFixture(NOW);
+  const team = teamOf(fixture, "search-index");
+  for (const [index, member] of team.members.slice(1).entries()) {
+    const session = fixture.sessions.find(item => item.id === member.sessionId)!;
+    fixture.sessions.push({ ...session, id: `${session.id}-twin` });
+    team.members.push({ ...member, memberId: `${member.memberId}-twin`, sessionId: `${session.id}-twin`, title: `${member.role}: twin ${index + 2}`, taskId: undefined });
+  }
+  return fixture;
 }
 
 function withPlainColor<T>(run: () => Promise<T>): Promise<T> {
@@ -265,10 +277,10 @@ test("a selected seat is inverse in color and marked in plain text, and a folded
   assert.ok(picked.includes(`\x1b[1;7;38;2;${monkeyFur(worker!.fur).join(";")}mIM\x1b[0m \x1b[1;7mimplementer 3\x1b[0m`));
   assert.equal(picked.split("\x1b[1;7").length - 1, 2);
   assert.equal(strip(draw(worker!.key).at(-1)!), PICKED_KEYS);
-  assert.ok(draw(worker!.key, "none").join("\n").includes("[IM ○ waiting]▸ implementer 3 · Sonnet high · now"));
+  assert.ok(draw(worker!.key, "none").join("\n").includes("▸[IM ○ waiting] implementer 3 · Sonnet high · now"));
   for (const member of [undefined, scout.key, "no-such-member"]) {
     assert.doesNotMatch(draw(member).join("\n"), INVERSE, String(member));
-    assert.doesNotMatch(draw(member, "none").join("\n"), /▸ (?:project-manager|implementer|scout)|SC▸/);
+    assert.doesNotMatch(draw(member, "none").join("\n"), /▸\[|SC▸/);
     assert.equal(strip(draw(member).at(-1)!), HOME_ANSWER_KEYS);
   }
   const other = homeOf(snapshot, { width: 140, color: "truecolor", interactive: true, selected: home.stops[1]!.key, member: worker!.key });
@@ -278,12 +290,12 @@ test("a selected seat is inverse in color and marked in plain text, and a folded
   const board = (member: string, color: "none" | "truecolor") => boardOf(snapshot, "fix-login", { color, interactive: true, member, focus: "member" }).join("\n");
   assert.match(board(scout.key, "none"), /^ {2}┗━ ✓ 1 reported {2}SC▸\n {2}▸ Scout · scout 2 · reported · /m);
   assert.ok(board(scout.key, "truecolor").includes(`\x1b[7;38;2;${tinted(scout.fur)}mSC\x1b[0m`));
-  assert.match(board(worker!.key, "none"), /\[IM ○ waiting\]▸ implementer 3 · /);
+  assert.match(board(worker!.key, "none"), /▸\[IM ○ waiting\] implementer 3 · /);
   assert.doesNotMatch(board(worker!.key, "none"), /SC▸/);
   const stoppedLead = swarmFixture(NOW);
   teamOf(stoppedLead, "web").members[0]!.status = "stopped";
   const first = boardOf(snapshotOf(stoppedLead), "web", { interactive: true, focus: "member" }).join("\n");
-  assert.match(first, /^ {2}┣━ \[RV ● working\]▸ reviewer 6 · Opus xhigh · now\n {2}┣━ ✓ 4 reported {2}SC IM IM IN\n {2}┗━ ■ 1 stopped {2}PM♛\n {2}▸ Reviewer · reviewer 6 · working · /m);
+  assert.match(first, /^ {2}┣━▸\[RV ● working\] reviewer 6 · Opus xhigh · now\n {2}┣━ ✓ 4 reported {2}SC IM IM IN\n {2}┗━ ■ 1 stopped {2}PM♛\n {2}▸ Reviewer · reviewer 6 · working · /m);
 });
 
 test("the team board header takes at most three rows beside the mini orchestrator and keeps the hold word on the stage row", () => {
@@ -316,35 +328,42 @@ test("←→ on the home screen selects a seated member, Enter opens the board o
   const { api, paths } = hostApi(fixture);
   await withPlainColor(() => withScreen(api, {}, async ({ latest, press, screen }) => {
     await waitUntil(() => latest().includes("▌ ┃ fix-login") && latest().includes(HOME_ANSWER_KEYS), "home with the decision team selected");
-    assert.doesNotMatch(latest(), /\]▸|l member log/);
+    assert.doesNotMatch(latest(), /▸\[|l member log/);
     press("l");
     await waitUntil(() => latest().includes(PICK_NOTICE), "`l` without a selected member asks for one");
     press("\x1b[D");
-    await waitUntil(() => latest().includes("[IM ○ waiting]▸ implementer 3") && latest().includes(PICKED_KEYS), "Left from no selection takes the last seat");
+    await waitUntil(() => latest().includes("▸[IM ○ waiting] implementer 3") && latest().includes(PICKED_KEYS), "Left from no selection takes the last seat");
     assert.ok(!latest().includes(PICK_NOTICE));
     press("\x1b[C");
-    await waitUntil(() => latest().includes("[PM ○ waiting]▸ project-manager 1"), "Right from the last seat wraps to the first");
+    await waitUntil(() => latest().includes("▸[PM ○ waiting] project-manager 1"), "Right from the last seat wraps to the first");
     press("\x1b[C");
-    await waitUntil(() => latest().includes("[IM ○ waiting]▸ implementer 3"), "Right moves to the next seat");
-    assert.equal(latest().split("]▸").length - 1, 1);
+    await waitUntil(() => latest().includes("▸[IM ○ waiting] implementer 3"), "Right moves to the next seat");
+    assert.equal(latest().split("▸[").length - 1, 1);
 
     press("\r");
     await waitUntil(() => latest().includes('Swarm "fix-login"') && latest().includes("▸ Implementer · implementer 3 · waiting"), "the board opens on the selected member");
     press("\x1b");
-    await waitUntil(() => latest().includes("▌ ┃ fix-login") && latest().includes("[IM ○ waiting]▸ implementer 3"), "the selection survives the board");
+    await waitUntil(() => latest().includes("▌ ┃ fix-login") && latest().includes("▸[IM ○ waiting] implementer 3"), "the selection survives the board");
 
-    press("\x1b[Bl");
-    await waitUntil(() => latest().includes("▌ ┃ search-index") && latest().includes(PICK_NOTICE) && !latest().includes("]▸") && !latest().includes("l member log"), "moving to another team clears the member before the next key");
+    press("\x1b[B\x1b[A");
+    await waitUntil(() => latest().includes("▌ ┃ fix-login") && !latest().includes("▸[") && !latest().includes("l member log"), "leaving the team and coming back clears the member");
+    press("\x1b[D\x1b[Bl");
+    await waitUntil(() => latest().includes("▌ ┃ search-index") && latest().includes(PICK_NOTICE) && !latest().includes("▸[") && !latest().includes("l member log"), "a seat of one team is not opened from another");
     assert.ok(!paths.some(path => path.startsWith(`/teams/${other.id}`)));
     press("\x1b[A\x1b[D");
-    await waitUntil(() => latest().includes("[IM ○ waiting]▸ implementer 3"), "the seat is selected again");
+    await waitUntil(() => latest().includes("▸[IM ○ waiting] implementer 3"), "the seat is selected again");
 
     team.members[2]!.status = "stopped";
-    await waitUntil(() => latest().includes("■ 1 stopped  IM") && !latest().includes("]▸") && !latest().includes("l member log"), "a member that stops is folded and loses the selection");
+    await waitUntil(() => latest().includes("■ 1 stopped  IM") && !latest().includes("▸[") && !latest().includes("l member log"), "a member that stops is folded and loses the selection");
     press("l");
     await waitUntil(() => latest().includes(PICK_NOTICE), "a folded member has no log key on the home screen");
+    press("\r");
+    await waitUntil(() => latest().includes('Swarm "fix-login"') && latest().includes("▸ Project manager · project-manager 1 · waiting"), "the board opens on its first seat, not on the folded member");
+    assert.ok(!latest().includes("IM▸"));
+    press("\x1b");
+    await waitUntil(() => latest().includes("▌ ┃ fix-login") && latest().includes(HOME_ANSWER_KEYS), "back on the home screen with no seat selected");
     press("\x1b[C");
-    await waitUntil(() => latest().includes("[PM ○ waiting]▸ project-manager 1"), "the remaining seat can be selected");
+    await waitUntil(() => latest().includes("▸[PM ○ waiting] project-manager 1"), "the remaining seat can be selected");
     press("l");
     assert.deepEqual(await screen, { kind: "log", teamId: team.id, member: team.members[0]!.memberId, home: true });
   }));
@@ -367,12 +386,12 @@ test("`l` on a selected seat opens that member's log and returns to the home scr
   try {
     await waitUntil(() => latest().includes("▌ ┃ fix-login") && latest().includes(HOME_ANSWER_KEYS), "home with the decision team selected");
     press("\x1b[D");
-    await waitUntil(() => latest().includes("[IM ○ waiting]▸ implementer 3"), "seat selected");
+    await waitUntil(() => latest().includes("▸[IM ○ waiting] implementer 3"), "seat selected");
     press("l");
     await waitUntil(() => latest().includes("review logs · agent") && latest().includes("implementer terminal screen"), "team watch shows the selected member's log");
     assert.deepEqual([...new Set(paths.filter(path => /^\/sessions\/[^/]+$/.test(path)))], [`/sessions/${worker.sessionId}`]);
     press("q");
-    await waitUntil(() => latest().includes("▌ ┃ fix-login") && latest().includes("[IM ○ waiting]▸ implementer 3") && latest().includes(PICKED_KEYS), "back on the home screen with the seat kept");
+    await waitUntil(() => latest().includes("▌ ┃ fix-login") && latest().includes("▸[IM ○ waiting] implementer 3") && latest().includes(PICKED_KEYS), "back on the home screen with the seat kept");
     assert.ok(!latest().includes('Swarm "fix-login"'));
     press("q");
     assert.equal(await done, true);
@@ -383,4 +402,139 @@ test("`l` on a selected seat opens that member's log and returns to the home scr
     await done.catch(() => {});
     restore();
   }
+});
+
+test("a short terminal scrolls the home screen to the selected seat, and keeps a whole team in view when it fits", () => {
+  const snapshot = snapshotOf(crowded());
+  const stop = swarmHome(snapshot, NOW).stops.find(item => item.title === "search-index")!;
+  const seats = memberSeats(stop);
+  assert.equal(seats.length, 9);
+  for (const color of ["truecolor", "none"] as const) {
+    const draw = (member?: string) => homeOf(snapshot, { width: 80, height: 12, color, interactive: true, selected: stop.key, member });
+    assert.ok(draw().map(strip).some(line => line.startsWith("▌ ┃ search-index ")), `${color}: the title row shows with no seat selected`);
+    for (const seat of seats) {
+      const lines = draw(seat.key), text = lines.map(strip);
+      const look = STATE_MARK[seat.agent.state];
+      const row = color === "none"
+        ? text.findIndex(line => line.includes(`▸[${seat.agent.role} ${look.mark} ${seat.status}] ${seat.task}`))
+        : lines.findIndex(line => line.includes(`m${seat.agent.role}\x1b[0m \x1b[1;7m${seat.task}\x1b[0m`));
+      assert.equal(lines.length, 12);
+      assert.ok(row >= 0 && row < 10, `${color}: ${seat.task} is on screen`);
+      if (color !== "none") assert.ok(row + 1 < 10 && text[row + 1]!.includes(`${look.mark} ${seat.status}`), `${color}: ${seat.task} shows its state row`);
+      assert.equal(text.at(-1), SEAT_KEYS);
+    }
+    assert.ok(!draw(seats.at(-1)!.key).map(strip).some(line => line.startsWith("▌ ┃ search-index ")), `${color}: the team is taller than the screen`);
+  }
+
+  const whole = snapshotOf(swarmFixture(NOW));
+  const pay = swarmHome(whole, NOW).stops.find(item => item.title === "payments")!;
+  for (const member of [undefined, memberSeats(pay)[0]!.key]) {
+    const text = homeOf(whole, { width: 100, height: 12, color: "truecolor", interactive: true, selected: pay.key, member }).map(strip);
+    const top = text.findIndex(line => line.startsWith("▌   ┃ payments "));
+    assert.ok(top >= 0, "the title row of a team that fits stays on screen");
+    assert.deepEqual([text[top + 1]!.slice(0, 7), text[top + 2]!.slice(0, 7), text[top + 3]], ["▌   ┣━ ", "▌   ┃  ", "▌   ┗━ ✓ 2 reported  IM IM  ❦"]);
+  }
+});
+
+test("`l` before the swarm has loaded opens no log, whether the first refresh is slow or fails", async () => {
+  for (const mode of ["slow", "failing"] as const) {
+    for (const origin of ["home", "board"] as const) {
+      const fixture = withoutPrompt(swarmFixture(Date.now()));
+      const team = teamOf(fixture, "fix-login"), worker = team.members[2]!;
+      let blocked = true, release = () => {};
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const { api } = hostApi(fixture, async path => {
+        if (path !== "/sessions" || !blocked) return undefined;
+        if (mode === "failing") throw new Error("host unreachable");
+        await gate;
+        return undefined;
+      });
+      const shown = mode === "failing" ? "Update failed: host unreachable" : "Reading the swarm from the host…";
+      const runtime = origin === "home" ? { selected: `team:${team.id}`, member: worker.memberId } : { teamId: team.id, member: worker.memberId };
+      const log = { kind: "log", teamId: team.id, member: worker.memberId };
+      await withPlainColor(() => withScreen(api, runtime, async ({ latest, press, screen }) => {
+        let settled = false;
+        screen.then(() => { settled = true; }, () => { settled = true; });
+        try {
+          await waitUntil(() => latest().includes(shown), `${mode} ${origin}: no swarm is loaded yet`);
+          press("l");
+          await sleep(60);
+          assert.equal(settled, false, `${mode} ${origin}: nothing is handed off before the swarm loads`);
+          assert.ok(latest().includes(shown) && !latest().includes(PICK_NOTICE), `${mode} ${origin}: the screen keeps its notice`);
+        } finally {
+          blocked = false;
+          release();
+        }
+        const title = origin === "home" ? "▌ ┃ fix-login" : 'Swarm "fix-login"';
+        await waitUntil(() => latest().includes(title) && latest().includes("▸[IM ○ waiting] implementer 3"), `${mode} ${origin}: the member is selected once the swarm loads`);
+        press("l");
+        assert.deepEqual(await screen, origin === "home" ? { ...log, home: true } : log);
+      }));
+    }
+  }
+});
+
+test("a board opened without a member keeps the member it first showed after that member folds", async () => {
+  const fixture = withoutPrompt(swarmFixture(Date.now()));
+  const team = teamOf(fixture, "fix-login");
+  const { api } = hostApi(fixture);
+  await withPlainColor(() => withScreen(api, { teamId: team.id }, async ({ latest, press, screen }) => {
+    await waitUntil(() => latest().includes("▸[PM ○ waiting] project-manager 1") && latest().includes("▸ Project manager · project-manager 1 · waiting"), "the board opens on its first seat");
+    team.members[0]!.status = "reported";
+    await waitUntil(() => latest().includes("✓ 2 reported") && latest().includes("PM♛▸") && latest().includes("▸ Project manager · project-manager 1 · reported"), "the member that reported stays selected");
+    assert.ok(!latest().includes("▸["));
+    press("l");
+    assert.deepEqual(await screen, { kind: "log", teamId: team.id, member: team.members[0]!.memberId });
+  }));
+});
+
+test("a narrow board header keeps the hold or closing word whole and wraps it to its own rows", () => {
+  const fixture = swarmFixture(NOW), old = swarmFixture(NOW);
+  Object.assign(teamOf(fixture, "search-index"), { status: "paused", linear: { issue: { identifier: "ENG-123" } }, goal: { cycle: 3 } });
+  Object.assign(teamOf(fixture, "rate-limits"), { status: "merged", updatedAt: at(-5), lastActivityAt: at(-5), linear: { issue: { identifier: "ENG-456" } }, goal: { cycle: 12 } });
+  Object.assign(teamOf(old, "rate-limits"), { status: "merged", updatedAt: at(-100), lastActivityAt: at(-100) });
+  const head = (snapshot: ReturnType<typeof snapshotOf>, title: string, width: number, color: "none" | "truecolor" = "none") => {
+    const lines = boardOf(snapshot, title, { width, color }).map(strip);
+    return lines.slice(1, lines.findIndex(line => line.startsWith("─")));
+  };
+  const snapshot = snapshotOf(fixture);
+  assert.deepEqual(head(snapshot, "search-index", 100), [
+    "stage plan › scout › (build) › integ › check › review › ship · paused · ENG-123 · cycle 3", "▸ Implementer (implementer 3) is waiting for you in its session.",
+  ]);
+  assert.deepEqual(head(snapshot, "search-index", 60, "truecolor"), [
+    "▀▀▀▀▀▀▀ stage build 3/7 · paused · ENG-123 · cycle 3", "        ▸ Implementer (implementer 3) is waiting for you in…",
+  ]);
+  assert.equal(head(snapshot, "search-index", 40, "truecolor")[0], "▀▀▀▀▀▀▀ stage build 3/7 · paused · ENG-…");
+  assert.deepEqual(head(snapshot, "search-index", 24, "truecolor"), ["▀▀▀▀▀▀▀ stage build 3/7…", "        paused", "        ▸ Implementer (…"]);
+  assert.deepEqual(head(snapshot, "search-index", 24), ["stage (build) 3/7 · ENG…", "paused", "▸ Implementer (implemen…"]);
+  assert.deepEqual(head(snapshot, "search-index", 16), ["stage (build) 3…", "paused", "▸ Implementer (…"]);
+
+  assert.match(head(snapshot, "rate-limits", 100)[0]!, /^stage \(plan\) › scout › .* › ship · merge reported \(agent report\) · ENG-/);
+  assert.deepEqual(head(snapshot, "rate-limits", 60), ["stage (plan) 1/7 · merge reported (agent report) · ENG-456 …"]);
+  assert.deepEqual(head(snapshot, "rate-limits", 40), ["stage (plan) 1/7 · ENG-456 · cycle 12", "merge reported (agent report)"]);
+  assert.deepEqual(head(snapshot, "rate-limits", 24), ["stage (plan) 1/7 · ENG-…", "merge reported (agent", "report)"]);
+  assert.deepEqual(head(snapshot, "rate-limits", 16), ["stage (plan) 1/7", "merge reported", "(agent report)"]);
+
+  const closed = snapshotOf(old);
+  assert.deepEqual([head(closed, "rate-limits", 100), head(closed, "rate-limits", 16)], [["merge reported (agent report)"], ["merge reported", "(agent report)"]]);
+  const text = homeOf(snapshot, { width: 140 }).join("\n");
+  assert.match(text, /^┃ search-index {2}plan›scout›\(build\)›integ›check›review›ship · paused · ENG-123 · cycle 3 · \$1\.70 · branch search-index$/m);
+});
+
+test("the plain selection marker sits in the cell before the seat and survives a 20-column terminal", () => {
+  const snapshot = snapshotOf(swarmFixture(NOW));
+  const stop = swarmHome(snapshot, NOW).stops.find(item => item.title === "search-index")!;
+  const seats = memberSeats(stop);
+  for (const width of [20, 24, 40, 80, 200]) {
+    for (const seat of seats) {
+      const text = homeOf(snapshot, { width, interactive: true, selected: stop.key, member: seat.key }).join("\n");
+      assert.equal(text.split("▸[").length - 1, 1, `one marker at ${width} columns`);
+      assert.ok(text.includes(`▸[${seat.agent.role} ${STATE_MARK[seat.agent.state].mark}`), `${seat.task} is marked at ${width} columns`);
+    }
+    assert.ok(!homeOf(snapshot, { width, interactive: true, selected: stop.key }).join("\n").includes("▸["), `no marker without a selected seat at ${width} columns`);
+  }
+  const narrow = homeOf(snapshot, { width: 20, interactive: true, selected: stop.key, member: seats[2]!.key });
+  assert.ok(narrow.includes("▌ ┣━▸[IM ◆ needs …"));
+  const wide = homeOf(snapshot, { width: 200, interactive: true, selected: stop.key, member: seats[1]!.key }).join("\n");
+  assert.match(wide, /♛ · Opus xhigh · now +▸\[IM ● working\] implementer 2 · Luna high · now {2,}\[IM ◆ needs you\] implementer 3 /);
 });

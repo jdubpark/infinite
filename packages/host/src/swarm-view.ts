@@ -82,6 +82,7 @@ export type SwarmBoard = {
   branch?: string;
   objective: string;
   facts: string[];
+  rest: string;
   cost: string;
   hero?: Monkey;
   monkeys: Monkey[];
@@ -216,7 +217,7 @@ function branchOf(unit: Unit, team: SwarmTeamRecord | undefined, order: Readonly
       agents, ask: open && clean(open.question), decision: asks("team", unit.id), waiting: unit.waiting, reasons: unit.waitReasons, blocked: unit.hold === "blocked",
     }, role),
     unit, branch: clean(team?.branch) || undefined, monkeys: agents.map((agent, index) => toMonkey(agent, order.get(agent.id) ?? index, now)),
-    facts: [clean(team?.linear?.issue?.identifier), unit.goalCycle ? `cycle ${unit.goalCycle}` : "", rest].filter(Boolean), rest,
+    facts: [clean(team?.linear?.issue?.identifier), unit.goalCycle ? `cycle ${unit.goalCycle}` : ""].filter(Boolean), rest,
     cost: money(unit.costUsd, unit.unmeasured),
   };
 }
@@ -313,7 +314,8 @@ export function swarmBoard(snapshot: SwarmSnapshot, home: SwarmHome, team: Swarm
   return {
     stop: branch ?? { key, kind: "team", id: team.id, title: clean(team.title), urgency: 2 },
     unit, title: clean(team.title), branch: clean(team.branch) || undefined, objective: clean(team.objective),
-    facts: branch?.facts ?? [CLOSED_WORDS[team.status] ?? words(team.status)], cost: branch?.cost ?? "", hero: monkeys.find(monkey => monkey.kind === "orchestrator"), monkeys,
+    facts: branch?.facts ?? [], rest: branch ? branch.rest : CLOSED_WORDS[team.status] ?? words(team.status), cost: branch?.cost ?? "",
+    hero: monkeys.find(monkey => monkey.kind === "orchestrator"), monkeys,
     tasks: team.tasks.map((task): BoardTask => {
       const monkey = task.memberId === undefined ? undefined : byId.get(task.memberId);
       const name = monkey?.name ?? memberName(task.memberId);

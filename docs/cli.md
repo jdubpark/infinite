@@ -214,7 +214,9 @@ same member selected.
 
 The team board starts with a header of at most three rows beside the project
 manager's small monkey. The rows are the title with the git branch, the stage
-track with any hold word, and the team's note. Four sections follow. Overview
+track followed by the hold or closing word, and the team's note. When that word
+does not fit beside the stage track, it moves to rows of its own. Four sections
+follow. Overview
 lists the
 objective and each task with its status and owner. Roster shows the members in
 the same seats and folded rows as the home screen, and prints one detail line
@@ -276,9 +278,11 @@ The view uses 24-bit color when `COLORTERM` is `truecolor` or `24bit` and the
 nearest of 256 colors otherwise. `NO_COLOR` removes every color and style code
 and replaces each seat with one row. The row holds a chip such as
 `[PM ● working]`, followed by the task, the model, and the time since the last
-activity. A `▸` after the chip or the role code marks the selected member.
+activity. A `▸` before the chip of a seat, or after the role code of a folded
+member, marks the selected member.
 Seats and folded rows wrap to the terminal width, and the screen
-scrolls with the selection. When output is not a terminal, `swarm` prints one
+scrolls with the selection. When a team is taller than the terminal, the screen
+scrolls to the selected member. When output is not a terminal, `swarm` prints one
 plain frame with the same chips, without animation, and exits. `--json` prints
 one object with the swarm `model` and the `goals` and `routines` records it
 read. With a `TEAM_ID`, `--json` prints the `team` record and its blackboard

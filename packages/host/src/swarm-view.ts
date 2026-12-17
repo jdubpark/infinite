@@ -44,7 +44,9 @@ export type SwarmSnapshot = {
   answerable?: readonly SwarmAnswerable[];
 };
 
-export type Monkey = { key: string; agent: Agent; kind: MonkeyKind; fur: number; name: string; status: string; seen: string };
+export type Monkey = { key: string; agent: Agent; kind: MonkeyKind; fur: number; name: string; task: string; status: string; age: string; seen: string };
+export type QuietGroup = { state: typeof QUIET_STATES[number]; monkeys: Monkey[] };
+export type SwarmRoster = { seats: Monkey[]; quiet: QuietGroup[] };
 export type SwarmDecision = {
   owner: "mission" | "team"; ownerId: string; decisionId: string; revision: number; question: string; options: string[];
   recommendation?: DecisionRecommendation;
@@ -59,7 +61,7 @@ export type SwarmStop = {
   decision?: SwarmDecision;
   open?: { kind: "mission" | "team"; id: string };
 };
-export type SwarmBranch = SwarmStop & { unit: Unit; branch?: string; monkeys: Monkey[]; facts: string[]; cost: string };
+export type SwarmBranch = SwarmStop & { unit: Unit; branch?: string; monkeys: Monkey[]; facts: string[]; rest: string; cost: string };
 export type SwarmTree =
   | { kind: "mission"; stop: SwarmStop; coordinator?: Monkey; branches: SwarmBranch[]; ghosts: Ghost[]; facts: string[]; cost: string }
   | { kind: "team"; branch: SwarmBranch }
@@ -80,6 +82,7 @@ export type SwarmBoard = {
   branch?: string;
   objective: string;
   facts: string[];
+  rest: string;
   cost: string;
   hero?: Monkey;
   monkeys: Monkey[];
@@ -89,8 +92,26 @@ export type SwarmBoard = {
   posts: BoardPost[];
 };
 
+const QUIET_STATES = ["reported", "stopped"] as const;
+const ROLE_LEAD = /^[a-z][a-z-]*: +/;
+
 export const boardMember = (board: SwarmBoard, member: string | undefined): Monkey | undefined =>
-  board.monkeys.find(monkey => monkey.key === member) ?? board.monkeys[0];
+  board.monkeys.find(monkey => monkey.key === member) ?? rosterOrder(board.monkeys)[0];
+
+export function rosterOf(monkeys: readonly Monkey[]): SwarmRoster {
+  return {
+    seats: monkeys.filter(monkey => !QUIET_STATES.some(state => state === monkey.agent.state)),
+    quiet: QUIET_STATES.map(state => ({ state, monkeys: monkeys.filter(monkey => monkey.agent.state === state) })).filter(group => group.monkeys.length > 0),
+  };
+}
+
+export function rosterOrder(monkeys: readonly Monkey[]): Monkey[] {
+  const { seats, quiet } = rosterOf(monkeys);
+  return [...seats, ...quiet.flatMap(group => group.monkeys)];
+}
+
+export const memberSeats = (stop: SwarmStop | undefined): Monkey[] =>
+  (stop && "monkeys" in stop ? rosterOf((stop as SwarmBranch).monkeys).seats : []);
 
 const HOLD_WORDS: Record<Hold, string> = { input: "needs input", paused: "paused", blocked: "blocked" };
 const TERMINAL_WORDS: Record<Terminal, string> = {
@@ -129,16 +150,19 @@ const clock = (iso: string) => {
 export const money = (value: number | undefined, unmeasured: number) =>
   unmeasured > 0 ? (value ? `$${formatUsd(value)}+` : "cost not measured") : value === undefined ? "" : `$${formatUsd(value)}`;
 
-function seenWord(agent: Agent, now: number): string {
+function ageOf(agent: Agent, now: number): string {
   const at = agent.lastActivityAt ? Date.parse(agent.lastActivityAt) : Number.NaN;
   if (!Number.isFinite(at)) return "";
-  return now - at < 60_000 ? "active now" : `active ${duration(now - at)} ago`;
+  return now - at < 60_000 ? "now" : duration(now - at);
 }
 
 function toMonkey(agent: Agent, fur: number, now: number): Monkey {
+  const name = clean(agent.title) || ROLE_NAME[agent.role];
+  const age = ageOf(agent, now);
   return {
     key: agent.id, agent, kind: agent.role === "MC" || agent.role === "PM" ? "orchestrator" : "member", fur: agent.role === "MC" ? 0 : fur,
-    name: clean(agent.title) || ROLE_NAME[agent.role], status: STATE_LABEL[agent.state], seen: seenWord(agent, now),
+    name, task: (agent.role !== "SO" && name.replace(ROLE_LEAD, "")) || name, status: STATE_LABEL[agent.state],
+    age, seen: age === "" ? "" : age === "now" ? "active now" : `active ${age} ago`,
   };
 }
 
@@ -193,7 +217,7 @@ function branchOf(unit: Unit, team: SwarmTeamRecord | undefined, order: Readonly
       agents, ask: open && clean(open.question), decision: asks("team", unit.id), waiting: unit.waiting, reasons: unit.waitReasons, blocked: unit.hold === "blocked",
     }, role),
     unit, branch: clean(team?.branch) || undefined, monkeys: agents.map((agent, index) => toMonkey(agent, order.get(agent.id) ?? index, now)),
-    facts: [clean(team?.linear?.issue?.identifier), unit.goalCycle ? `cycle ${unit.goalCycle}` : "", rest].filter(Boolean),
+    facts: [clean(team?.linear?.issue?.identifier), unit.goalCycle ? `cycle ${unit.goalCycle}` : ""].filter(Boolean), rest,
     cost: money(unit.costUsd, unit.unmeasured),
   };
 }
@@ -290,7 +314,8 @@ export function swarmBoard(snapshot: SwarmSnapshot, home: SwarmHome, team: Swarm
   return {
     stop: branch ?? { key, kind: "team", id: team.id, title: clean(team.title), urgency: 2 },
     unit, title: clean(team.title), branch: clean(team.branch) || undefined, objective: clean(team.objective),
-    facts: branch?.facts ?? [CLOSED_WORDS[team.status] ?? words(team.status)], cost: branch?.cost ?? "", hero: monkeys.find(monkey => monkey.kind === "orchestrator"), monkeys,
+    facts: branch?.facts ?? [], rest: branch ? branch.rest : CLOSED_WORDS[team.status] ?? words(team.status), cost: branch?.cost ?? "",
+    hero: monkeys.find(monkey => monkey.kind === "orchestrator"), monkeys,
     tasks: team.tasks.map((task): BoardTask => {
       const monkey = task.memberId === undefined ? undefined : byId.get(task.memberId);
       const name = monkey?.name ?? memberName(task.memberId);

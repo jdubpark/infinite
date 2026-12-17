@@ -109,7 +109,7 @@ test("a key downgraded while another read fails stops offering the answer", asyn
     role = "viewer";
     await waitUntil(() => latest().includes("This key can no longer answer the decision.") && latest().includes("esc close"), "the downgrade closes the draft while the swarm read fails");
     press("\x1b");
-    await waitUntil(() => latest().includes(failed) && latest().includes(HOME_KEYS) && latest().includes("▌ fix-login"), "the last swarm without the answer key");
+    await waitUntil(() => latest().includes(failed) && latest().includes(HOME_KEYS) && latest().includes("▌ ┃ fix-login"), "the last swarm without the answer key");
     press("a");
     await waitUntil(() => latest().includes("The selected row has no decision you can answer here."), "a viewer cannot start an answer");
     role = "owner";

@@ -25,6 +25,7 @@ const REQUEST_TIMEOUT_MS = 30000;
 const TEAM_LIST_RETRY_MS = 5 * 60_000;
 
 const PROJECT_ID = /^[a-z0-9-]{1,80}$/;
+const TASK_ID = /^(?:scout:)?[a-z][a-z0-9-]{0,39}$/;
 const DECISION_ID = /^[A-Za-z0-9_.:-]{1,200}$/;
 const COMPONENT_ID = /^[A-Za-z0-9_-]{1,160}$/;
 const DIAGRAM_ID = /^[A-Za-z0-9_:.-]{1,200}$/;
@@ -56,7 +57,7 @@ function allowedPath(method: RemoteMethod, path: string): boolean {
   const { rawPathname, raw, decoded } = parsed;
   if (method === "GET" && rawPathname === "/api/me") return true;
   if (method === "GET" && rawPathname === "/api/machine/resources") return true;
-  if (method === "GET" && ["/api/permissions/log", "/api/permissions/candidates"].includes(rawPathname)) return true;
+  if (method === "GET" && ["/api/permissions/log", "/api/permissions/candidates", "/api/permissions/status"].includes(rawPathname)) return true;
   if (method === "GET" && raw.length === 4 && raw[1] === "permissions" && raw[2] === "decisions" && DECISION_ID.test(decoded[3])) return true;
   if (method === "POST" && rawPathname === "/api/permissions/marks") return true;
   if (method === "GET" && rawPathname === "/api/halt") return true;
@@ -69,7 +70,8 @@ function allowedPath(method: RemoteMethod, path: string): boolean {
   if (["GET", "POST"].includes(method) && ["/api/sessions", "/api/teams", "/api/goals", "/api/project-groups", "/api/missions"].includes(rawPathname)) return true;
   if (raw[1] === "goals" && raw.length >= 3 && raw.length <= 4 && UUID.test(decoded[2])) {
     if (raw.length === 3) return method === "GET";
-    return raw[3] === "metrics" ? method === "GET" : method === "POST" && ["steer", "pause", "resume", "cancel", "outcome"].includes(raw[3]);
+    if (method === "GET") return ["metrics", "record", "verdicts"].includes(raw[3]);
+    return method === "POST" && ["steer", "pause", "resume", "cancel", "outcome", "record", "extend"].includes(raw[3]);
   }
   if (method === "GET" && ["/api/board", "/api/decision-queue", "/api/digest"].includes(rawPathname)) return true;
   if (raw[1] === "project-groups" && raw.length >= 3 && PROJECT_ID.test(decoded[2])) {
@@ -106,6 +108,7 @@ function allowedPath(method: RemoteMethod, path: string): boolean {
     if (raw.length === 4 && ["context", "context-usage", "entries"].includes(raw[3])) return method === "GET";
     if (raw.length === 4) return method === "POST" && ["steer", "pause", "resume", "continue", "cancel"].includes(raw[3]);
     if (raw.length === 5 && raw[3] === "entries" && UUID.test(decoded[4])) return method === "GET";
+    if (raw.length === 6 && raw[3] === "tasks" && TASK_ID.test(decoded[4]) && raw[5] === "rating") return method === "POST";
     return raw.length === 6 && method === "POST" && raw[3] === "decisions" && UUID.test(decoded[4]) && raw[5] === "answer";
   }
   if (["POST", "DELETE"].includes(method) && rawPathname === "/api/devices/push") return true;
@@ -117,6 +120,7 @@ function allowedPath(method: RemoteMethod, path: string): boolean {
     if (raw.length === 4 && raw[3] === "file") return ["GET", "DELETE"].includes(method);
     if (raw.length === 4 && (raw[3] === "uploads" || raw[3] === "directories")) return method === "POST";
     if (raw.length === 5 && raw[3] === "graph" && raw[4] === "map") return method === "GET";
+    if (raw.length === 5 && raw[3] === "source" && raw[4] === "refresh") return method === "POST";
     if (raw.length === 5 && raw[3] === "sync" && raw[4] === "apply") return method === "POST";
     if (raw.length === 5 && raw[3] === "uploads" && UUID.test(decoded[4])) return ["PUT", "DELETE"].includes(method);
     return raw.length === 6 && method === "POST" && raw[3] === "uploads" && UUID.test(decoded[4]) && raw[5] === "commit";

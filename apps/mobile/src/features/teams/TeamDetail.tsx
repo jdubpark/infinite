@@ -20,12 +20,13 @@ import {
   directionSourceLabel, MEMBER_LABELS, memberKind, newer, openDecisions, pendingApprovals, ROLE_NAMES, shortDate, TEAM_LABELS, taskGroups, taskKind, canContinueBlockedTeam, teamControls, teamKind, teamPhases, teamProgress, workerStatus,
   type ModelProfile, type PhaseState, type TeamCheck, type TeamDecision, type TeamMember, type TeamTask, type TeamView,
 } from "./model";
-import { Clamp, Disclosure, LinearChip, LineupView, ProfileLine, providerName, RequestStatus, Section, SteerBox, t } from "./parts";
+import { Clamp, Disclosure, LinearChip, LinearIssueDetail, LineupView, ProfileLine, providerName, RequestStatus, Section, SteerBox, t } from "./parts";
 import { DecisionOptions, OutcomeNote, RecommendationBlock } from "./Recommendation";
 import { useRunRequest } from "./useRunRequest";
 import { AgentApproval } from "./TeamApprovals";
 import { TeamEvidenceSection } from "./TeamEvidenceSection";
 import { TeamOverviewGroups } from "./TeamOverviewGroups";
+import { TeamUsageCard } from "./TeamUsage";
 import { AgentLog, UnderstandingSummary } from "./TeamSummary";
 import { memberScreenNotices, partitionMobileRoster } from "./inspector-model";
 import { orderedMembers } from "./summary";
@@ -228,6 +229,7 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
         <Text style={s.workerStatus} numberOfLines={2}>{workerStatus(team)}</Text>
         <Text style={t.note}>The PM and coordinator adjust workers as work changes.</Text>
         {team.linear?.reason ? <Text style={t.warning}>{team.linear.reason}</Text> : null}
+        <LinearIssueDetail tracking={team.linear} fresh={fresh} />
       </View>
       <View style={s.sticky}>
         <Segmented value={tab} onChange={setTab} options={[
@@ -328,6 +330,7 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
       </View> : null}
 
       {tab === "tasks" ? <View>
+        <TeamUsageCard usage={(team as TeamView & { usage?: unknown }).usage} enabled={me?.usage?.enabled === true} />
         {team.tasks.length ? taskGroups(team.tasks).map(group => <View key={group.status}>
           <GroupHeader kind={taskKind(group.tasks[0]!, team.tasks)} title={group.title} count={group.tasks.length} />
           {group.tasks.map(task => {

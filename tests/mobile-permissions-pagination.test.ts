@@ -90,7 +90,7 @@ describe("mobile permission log pagination errors", { skip }, () => {
 
   after(() => browser?.close());
 
-  async function open(onLog: LogHandler): Promise<Page> {
+  async function open(onLog: LogHandler, onStatus: () => LogReply = () => ({ status: 403, body: { error: "This endpoint is unavailable through remote machine access", code: "remote-endpoint-denied" } })): Promise<Page> {
     const page = await browser.newPage();
     await page.route(`${ORIGIN}/view`, route => route.fulfill({ contentType: "text/html", body: '<div id="root"></div>' }));
     await page.route(`${ORIGIN}/api/**`, async route => {
@@ -99,6 +99,10 @@ describe("mobile permission log pagination errors", { skip }, () => {
         route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) }).catch(() => {});
       if (url.pathname === "/api/permissions/candidates") {
         return reply({ candidates: [] });
+      }
+      if (url.pathname === "/api/permissions/status") {
+        const result = onStatus();
+        return reply(result.body, result.status ?? 200);
       }
       if (url.pathname === "/api/permissions/log") {
         const result = await onLog(url);
@@ -179,13 +183,13 @@ describe("mobile permission log pagination errors", { skip }, () => {
       await olderButton.click();
       await page.getByRole("alert").waitFor({ timeout: 4000 });
 
-      await page.getByRole("button", { name: "Rejected" }).click();
+      await page.getByRole("button", { name: "Rejected", exact: true }).click();
       await page.getByText("blocked deploy").waitFor({ timeout: 4000 });
       assert.equal(await page.getByRole("alert").count(), 0);
 
       failAllOlderImmediately = false;
       holdAllOlder = true;
-      await page.getByRole("button", { name: "All" }).click();
+      await page.getByRole("button", { name: "All", exact: true }).click();
       await page.getByText("latest mobile check").waitFor({ timeout: 4000 });
       await olderButton.click();
       for (let waited = 0; held.length < 1 && waited < 2000; waited += 20) {
@@ -193,14 +197,14 @@ describe("mobile permission log pagination errors", { skip }, () => {
       }
       assert.equal(held.length, 1);
 
-      await page.getByRole("button", { name: "Rejected" }).click();
+      await page.getByRole("button", { name: "Rejected", exact: true }).click();
       await page.getByText("blocked deploy").waitFor({ timeout: 4000 });
       assert.equal(await olderButton.isEnabled(), true);
       held[0]!.reject();
       await page.waitForTimeout(100);
       assert.equal(await page.getByRole("alert").count(), 0);
 
-      await page.getByRole("button", { name: "All" }).click();
+      await page.getByRole("button", { name: "All", exact: true }).click();
       await page.getByText("latest mobile check").waitFor({ timeout: 4000 });
       await olderButton.click();
       for (let waited = 0; held.length < 2 && waited < 2000; waited += 20) {
@@ -208,9 +212,9 @@ describe("mobile permission log pagination errors", { skip }, () => {
       }
       assert.equal(held.length, 2);
 
-      await page.getByRole("button", { name: "Rejected" }).click();
+      await page.getByRole("button", { name: "Rejected", exact: true }).click();
       await page.getByText("blocked deploy").waitFor({ timeout: 4000 });
-      await page.getByRole("button", { name: "All" }).click();
+      await page.getByRole("button", { name: "All", exact: true }).click();
       await page.getByText("latest mobile check").waitFor({ timeout: 4000 });
 
       held[1]!.reject();
@@ -219,6 +223,55 @@ describe("mobile permission log pagination errors", { skip }, () => {
       assert.equal(await olderButton.isEnabled(), true);
     } finally {
       for (const item of held) item.reject();
+      await page.close();
+    }
+  });
+
+  test("shows a calm note when the host refuses the status route over the relay", async () => {
+    const page = await open(() => ({ body: { entries: [decision("s-11111111", "git log")], rateFlags: [] } }));
+    try {
+      await page.getByText("git log").waitFor({ timeout: 4000 });
+      await page.getByText("Decision rates are not available on this host yet.").waitFor({ timeout: 4000 });
+      assert.equal(await page.getByRole("alert").count(), 0);
+    } finally {
+      await page.close();
+    }
+  });
+
+  test("sends workspace and time filters and shows the host's decision rates and flags", async () => {
+    const requests: URL[] = [];
+    const rates = (decisions: number) => ({ decisions, byVerdict: { allow: decisions - 1, reject: 1, owner: 0 }, replays: 0, medianDecisionMs: 900 });
+    const page = await open(url => {
+      requests.push(url);
+      const workspace = url.searchParams.get("workspace");
+      if (workspace === "ws-2") return { body: { entries: [{ ...decision("w-22222222", "npm publish"), workspaceId: "ws-2", workspaceName: "Release workspace" }], rateFlags: [] } };
+      return { body: { entries: [decision("w-11111111", "git status")], rateFlags: [] } };
+    }, () => ({ body: {
+      agent: "active",
+      workspaces: [{ workspaceId: "ws-1", name: "Mobile workspace" }, { workspaceId: "ws-2", name: "Release workspace" }],
+      rates: { lastHour: rates(24), lastDay: rates(37) },
+      rateFlags: [{ workspaceId: "ws-1", sessionId: "busy-session", lastHour: 22, baselineMedian: 4, threshold: 20 }],
+    } }));
+    try {
+      await page.getByText("git status").waitFor({ timeout: 4000 });
+      await page.getByText("23 allowed · 1 rejected · 0 sent to you").waitFor({ timeout: 4000 });
+      await page.getByText("36 allowed · 1 rejected · 0 sent to you").waitFor({ timeout: 4000 });
+      await page.getByText("busy-session").waitFor({ timeout: 4000 });
+      await page.getByText("Mobile workspace · 22 decisions in the last hour · flagged above 20").waitFor({ timeout: 4000 });
+
+      await page.getByRole("button", { name: "Workspace: All workspaces" }).click();
+      await page.getByRole("dialog", { name: "Workspace" }).getByRole("button", { name: "Release workspace" }).click();
+      await page.getByText("npm publish").waitFor({ timeout: 4000 });
+      assert.equal(requests.at(-1)?.searchParams.get("workspace"), "ws-2");
+
+      await page.getByRole("button", { name: "Time: Any time" }).click();
+      await page.getByRole("dialog", { name: "Time" }).getByRole("button", { name: "Last 24 hours" }).click();
+      for (let waited = 0; !requests.at(-1)?.searchParams.get("since") && waited < 2000; waited += 20) await page.waitForTimeout(20);
+      const last = requests.at(-1)!;
+      assert.equal(last.searchParams.get("workspace"), "ws-2");
+      const since = Date.parse(last.searchParams.get("since") ?? "");
+      assert.ok(Math.abs(Date.now() - 86_400_000 - since) < 60_000);
+    } finally {
       await page.close();
     }
   });

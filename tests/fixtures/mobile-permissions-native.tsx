@@ -94,6 +94,18 @@ export function Segmented<T extends string>({
   return <div role="group">{options.map(option => <button key={option.value} type="button" aria-pressed={value === option.value} onClick={() => onChange(option.value)}>{option.label}</button>)}</div>;
 }
 
+export function Card({ children }: { children?: ReactNode }) {
+  return <div>{children}</div>;
+}
+
+export function Sheet({ visible, title, children }: { visible: boolean; onClose: () => void; title: string; children?: ReactNode }) {
+  return visible ? <div role="dialog" aria-label={title}>{children}</div> : null;
+}
+
+export function SheetRow({ label, selected, onPress }: { label: string; selected?: boolean; onPress: () => void }) {
+  return <button type="button" aria-pressed={selected} onClick={onPress}>{label}</button>;
+}
+
 export function Glyph() {
   return null;
 }
@@ -104,9 +116,11 @@ export function Section({ title, children }: { title: string; count?: number; ch
 
 export const t = {
   banner: {},
+  label: {},
   mono: {},
   note: {},
   error: {},
+  warning: {},
 };
 
 export function useRouter() {
@@ -127,6 +141,6 @@ export const ago = () => "1s ago";
 export async function api<T>(_connection: Connection, path: string): Promise<T> {
   const response = await fetch(`/api${path}`);
   const data = await response.json();
-  if (!response.ok) throw new Error(data.error ?? "Connection failed");
+  if (!response.ok) throw Object.assign(new Error(data.error ?? "Connection failed"), { status: response.status, code: data.code });
   return data as T;
 }

@@ -98,3 +98,21 @@ export const ROLE_LABELS: Record<(typeof ROLE_OPTIONS)[number], string> = { impl
 export function rubricMean(r: ModelRow["rubric"]): number | null {
   return r ? (r.correctness + r.cleanliness + r.extensibility + r.docs) / 4 : null;
 }
+
+export type RatingRequest = { requestId: string; score: OwnerRating["score"] };
+
+export function ratingRequest(previous: RatingRequest | undefined, score: OwnerRating["score"], createId: () => string): RatingRequest {
+  return previous?.score === score ? previous : { requestId: createId(), score };
+}
+
+export const RATING_UNAVAILABLE = "Task ratings from the phone are not available on this host yet.";
+
+export function ratingFailure(failure: unknown): string {
+  if (failure && typeof failure === "object") {
+    if ("status" in failure && "code" in failure &&
+        ((failure.status === 403 && failure.code === "remote-endpoint-denied") ||
+         (failure.status === 404 && failure.code === "route-not-found"))) return RATING_UNAVAILABLE;
+    if ("message" in failure && typeof failure.message === "string" && failure.message.trim()) return failure.message;
+  }
+  return "The host did not confirm your rating. Choose the same score to retry.";
+}

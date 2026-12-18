@@ -10,11 +10,16 @@ import { Choices, Section, t } from "../teams/parts";
 import { StackedBars } from "./charts";
 import { accountColors, accountName, delta, ROLE_LABELS, ROLE_OPTIONS } from "./model";
 import { AccountCard, DayCaption, Hero, Legend, ModelCard, ProjectRow, SuggestionCard } from "./parts";
-import { useDaily, useModels, useProjects, useUsageOverview } from "./useCost";
+import { RepairLoops } from "./RepairLoops";
+import { useDaily, useModels, useProjects, useRepairLoops, useUsageOverview } from "./useCost";
 
 type Tab = "spend" | "models";
 
 export function CostOverview({ connection }: { connection: Connection }) {
+  return <MachineCost key={connectionKey(connection)} connection={connection} />;
+}
+
+function MachineCost({ connection }: { connection: Connection }) {
   const router = useRouter();
   const machine = connectionKey(connection);
   const overview = useUsageOverview(connection), daily = useDaily(connection), projects = useProjects(connection);
@@ -24,13 +29,14 @@ export function CostOverview({ connection }: { connection: Connection }) {
   const [selected, setSelected] = useState<string>();
   const [balances, setBalances] = useState<"idle" | "busy" | "failed">("idle");
   const models = useModels(connection, role);
+  const repairs = useRepairLoops(connection);
   const accounts = overview.data?.accounts ?? [];
   const days = daily.data?.days ?? [], dailyAccounts = daily.data?.accounts ?? [];
   const shown = dailyAccounts;
   const colors = accountColors([...new Set([...dailyAccounts, ...accounts.map(account => account.id)])]);
   const selectedDay = days.find(day => day.date === selected);
   function back() { if (router.canGoBack()) router.back(); else router.replace({ pathname: "/", params: { machine } }); }
-  const refresh = () => { overview.refresh(); daily.refresh(); projects.refresh(); me.refresh(); models.refresh(); };
+  const refresh = () => { overview.refresh(); daily.refresh(); projects.refresh(); me.refresh(); models.refresh(); repairs.refresh(); };
   async function refreshBalances() {
     setBalances("busy");
     try { await api(connection, "/usage/balances/refresh", { method: "POST" }); overview.refresh(); setBalances("idle"); }
@@ -51,7 +57,7 @@ export function CostOverview({ connection }: { connection: Connection }) {
     {top}
     {!overview.online && !overview.loading ? <Text style={t.banner}>Offline · last received figures.</Text> : null}
     <ScrollView style={s.fill} contentContainerStyle={s.body} stickyHeaderIndices={[1]}
-      refreshControl={<RefreshControl refreshing={overview.refreshing || daily.refreshing || projects.refreshing} onRefresh={refresh} tintColor={theme.colors.forest} colors={[theme.colors.forest]} />}>
+      refreshControl={<RefreshControl refreshing={overview.refreshing || daily.refreshing || projects.refreshing || repairs.refreshing} onRefresh={refresh} tintColor={theme.colors.forest} colors={[theme.colors.forest]} />}>
       <Text style={s.title} accessibilityRole="header">Cost</Text>
       <View style={s.sticky}><Segmented value={tab} onChange={setTab} options={[{ value: "spend", label: "Spend" }, { value: "models", label: "Models", count: models.data?.suggestions.length }]} /></View>
 
@@ -76,6 +82,7 @@ export function CostOverview({ connection }: { connection: Connection }) {
           {projects.data?.projects.length ? projects.data.projects.map(project => <ProjectRow key={project.id} project={project} onPress={() => router.push({ pathname: "/cost/project/[id]", params: { id: project.id, machine } })} />)
             : <Text style={t.note}>{projects.loading ? "Loading…" : "No metered spend yet."}</Text>}
         </Section>
+        <RepairLoops load={repairs} />
         <Text style={s.qualifier}>This host only · metered spend · plans as fixed fees</Text>
       </View> : <View style={s.stack}>
         <Choices values={ROLE_OPTIONS} selected={role} label={value => ROLE_LABELS[value]} onSelect={setRole} />

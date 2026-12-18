@@ -7,7 +7,7 @@ import { Button } from "../../components/Button";
 import { Glyph } from "../../components/Icon";
 import { theme } from "../../theme";
 import { Choices, t } from "./parts";
-import { PIN_NOTE, PROMOTE_NOTE, countText, numberText } from "./goal-criteria-view";
+import { PIN_NOTE, PROMOTE_NOTE } from "./goal-criteria-view";
 
 const KINDS = Object.keys(kindLabels) as CriterionKind[];
 const DIRECTIONS: Record<Direction, string> = { "at-most": "At most", "at-least": "At least", between: "Between" };
@@ -70,8 +70,8 @@ export function CriterionFields({ draft, checks, editing, disabled, change }: {
       <Text style={t.label}>Bound</Text>
       <Choices values={Object.keys(DIRECTIONS) as Direction[]} selected={draft.direction} label={value => DIRECTIONS[value]} disabled={disabled} onSelect={direction => set({ direction })} />
       <View style={s.pair}>
-        {draft.direction === "between" ? <View style={s.fill}><Field label="From" value={draft.low} change={low => set({ low: numberText(low) })} disabled={disabled} keyboardType="numbers-and-punctuation" /></View> : null}
-        <View style={s.fill}><Field label={draft.direction === "between" ? "To" : "Target"} value={draft.target} change={target => set({ target: numberText(target) })} disabled={disabled} keyboardType="numbers-and-punctuation" /></View>
+        {draft.direction === "between" ? <View style={s.fill}><Field label="From" value={draft.low} change={low => set({ low })} disabled={disabled} keyboardType="numbers-and-punctuation" /></View> : null}
+        <View style={s.fill}><Field label={draft.direction === "between" ? "To" : "Target"} value={draft.target} change={target => set({ target })} disabled={disabled} keyboardType="numbers-and-punctuation" /></View>
         <View style={s.fill}><Field label="Unit (optional)" value={draft.unit} change={unit => set({ unit })} disabled={disabled} maxLength={16} literal placeholder="ms" /></View>
       </View>
     </> : null}
@@ -79,8 +79,8 @@ export function CriterionFields({ draft, checks, editing, disabled, change }: {
       <Field label="File" value={draft.artifactPath} change={artifactPath => set({ artifactPath })} disabled={disabled} maxLength={CRITERIA_LIMITS.pathChars} literal placeholder="reports/summary.json" />
       <Field label="Count location (optional JSON pointer)" value={draft.artifactCount} change={artifactCount => set({ artifactCount })} disabled={disabled} maxLength={520} literal placeholder="/results/passed" />
       {draft.artifactCount !== "" ? <View style={s.pair}>
-        <View style={s.fill}><Field label="Minimum count" value={draft.countMin} change={countMin => set({ countMin: countText(countMin) })} disabled={disabled} keyboardType="number-pad" maxLength={7} /></View>
-        <View style={s.fill}><Field label="Maximum count" value={draft.countMax} change={countMax => set({ countMax: countText(countMax) })} disabled={disabled} keyboardType="number-pad" maxLength={7} /></View>
+        <View style={s.fill}><Field label="Minimum count" value={draft.countMin} change={countMin => set({ countMin })} disabled={disabled} keyboardType="number-pad" /></View>
+        <View style={s.fill}><Field label="Maximum count" value={draft.countMax} change={countMax => set({ countMax })} disabled={disabled} keyboardType="number-pad" /></View>
       </View> : null}
     </> : null}
     <Field label={draft.kind === "metric" ? "Pinned files (at least one)" : "Pinned files (optional)"} value={draft.pins} change={pins => set({ pins })} disabled={disabled} multiline literal

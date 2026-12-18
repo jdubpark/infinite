@@ -101,8 +101,24 @@ export function rubricMean(r: ModelRow["rubric"]): number | null {
 
 export type RatingRequest = { requestId: string; score: OwnerRating["score"] };
 
+export type RatingTask = { id: string; revision?: unknown };
+type RatingTarget = { key: string; id: string; revision: number };
+
+export function ratingTarget(machine: string, teamId: string, task: RatingTask): RatingTarget | null {
+  const { id, revision } = task;
+  if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 1) return null;
+  return { key: JSON.stringify([machine, teamId, id, revision]), id, revision };
+}
+
 export function ratingRequest(previous: RatingRequest | undefined, score: OwnerRating["score"], createId: () => string): RatingRequest {
   return previous?.score === score ? previous : { requestId: createId(), score };
+}
+
+export function ratingConfirmed(target: RatingTarget, request: RatingRequest, receipt: unknown): boolean {
+  if (!receipt || typeof receipt !== "object" || !("id" in receipt) || receipt.id !== target.id ||
+      !("revision" in receipt) || receipt.revision !== target.revision || !("ownerRating" in receipt)) return false;
+  const rating = receipt.ownerRating;
+  return rating !== null && typeof rating === "object" && "score" in rating && rating.score === request.score;
 }
 
 export const RATING_UNAVAILABLE = "Task ratings from the phone are not available on this host yet.";

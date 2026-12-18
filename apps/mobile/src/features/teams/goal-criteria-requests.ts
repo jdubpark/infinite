@@ -3,7 +3,7 @@ import type { Correction, CriterionInput } from "@infinite/attention";
 import type { GoalCreationRequest } from "../../store/requests";
 
 export type CorrectionRequest = Correction & { done: string };
-export type CorrectionState = { pending?: CorrectionRequest; message: string; recorded: boolean };
+export type CorrectionState = { pending?: CorrectionRequest; inFlightId?: string; message: string; recorded: boolean };
 export type GoalCreationWithCriteria = GoalCreationRequest & { criteria?: CriterionInput[]; promote?: true };
 
 const EMPTY: CorrectionState = { message: "", recorded: false };
@@ -17,23 +17,28 @@ function write(key: string, next: CorrectionState) {
 
 export const criteriaCorrections = {
   read: (key: string) => states.get(key) ?? EMPTY,
-  begin(key: string, request: CorrectionRequest): CorrectionRequest {
-    const pending = criteriaCorrections.read(key).pending;
-    if (pending) return pending;
-    write(key, { pending: request, message: "", recorded: false });
-    return request;
+  begin(key: string, expected: CorrectionState, request: CorrectionRequest) {
+    const current = criteriaCorrections.read(key);
+    if (current !== expected || current.inFlightId !== undefined || (current.pending && current.pending !== request)) return false;
+    write(key, { pending: request, inFlightId: request.requestId, message: "", recorded: false });
+    return true;
   },
   complete(key: string, requestId: string, message: string) {
-    if (criteriaCorrections.read(key).pending?.requestId !== requestId) return false;
+    if (criteriaCorrections.read(key).inFlightId !== requestId) return false;
     write(key, { message, recorded: true });
     return true;
   },
   fail(key: string, requestId: string, message: string, refused: boolean) {
     const current = criteriaCorrections.read(key);
-    if (current.pending?.requestId !== requestId) return;
+    if (current.inFlightId !== requestId) return;
     write(key, { pending: refused ? undefined : current.pending, message, recorded: false });
   },
-  clear(key: string) { write(key, EMPTY); },
+  discard(key: string, expected: CorrectionState) {
+    const current = criteriaCorrections.read(key);
+    if (current !== expected || !current.pending || current.inFlightId !== undefined) return false;
+    write(key, EMPTY);
+    return true;
+  },
 };
 
 export function useCriteriaCorrection(key: string): CorrectionState {

@@ -9,7 +9,7 @@ const providerLabel = (provider: string) => provider === "opencode" ? "OpenCode"
 function Figure({ figure, large }: { figure: UsageFigure; large?: boolean }) {
   const spoken = figure.unpriced ? figure.text : `${figure.atLeast ? "at least " : ""}${figure.text}`;
   return <Text accessibilityLabel={spoken} style={[large ? s.total : s.value, figure.unpriced && s.muted]}>
-    {figure.atLeast ? <Text style={s.prefix}>≥ </Text> : null}{figure.text}
+    {figure.atLeast ? <Text style={s.prefix}>At least </Text> : null}{figure.text}
   </Text>;
 }
 
@@ -20,7 +20,7 @@ export function TeamUsageCard({ usage, enabled, title = "Agent spend" }: { usage
   return <Card style={s.card}>
     <View style={s.head}>
       <Text style={t.strong} accessibilityRole="header">{title}</Text>
-      {lines.figure ? <Figure figure={lines.figure} large /> : <Text style={[s.total, s.muted]}>Unmeasured</Text>}
+      {lines.figure ? <Figure figure={lines.figure} large /> : <Text style={[s.total, s.muted]}>{lines.missing}</Text>}
     </View>
     {lines.figure ? <Text style={t.note}>{lines.figure.provenance}</Text> : null}
     {lines.unmeasured ? <Text style={t.note}>{lines.unmeasured}</Text> : null}
@@ -39,7 +39,7 @@ export function TeamUsageCard({ usage, enabled, title = "Agent spend" }: { usage
 const s = StyleSheet.create({
   card: { gap: 4, marginTop: 8 },
   head: { flexDirection: "row", alignItems: "baseline", justifyContent: "space-between", gap: 10 },
-  total: { fontSize: 17, fontWeight: "600", color: theme.colors.ink, fontVariant: ["tabular-nums"] },
+  total: { flexShrink: 1, fontSize: 17, fontWeight: "600", color: theme.colors.ink, fontVariant: ["tabular-nums"] },
   value: { fontSize: 14, fontWeight: "600", color: theme.colors.ink, fontVariant: ["tabular-nums"] },
   prefix: { color: theme.colors.mutedInk, fontWeight: "400" },
   muted: { color: theme.colors.mutedInk, fontWeight: "400" },

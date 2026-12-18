@@ -7,8 +7,10 @@ export const LIMITS = [
 ] as const;
 export type LimitKey = (typeof LIMITS)[number]["key"];
 
+export const limitNumber = (value: string) => /^\d+$/.test(value) ? Number(value) : NaN;
+
 export function raiseCeiling(previous: Record<LimitKey, string>, key: LimitKey, value: string): Record<LimitKey, string> {
   const next = { ...previous, [key]: value };
   if (key !== "maxMinutes" || !value) return next;
-  return Number(value) > Number(previous.maxTotalMinutes || 0) ? { ...next, maxTotalMinutes: value } : next;
+  return limitNumber(value) > limitNumber(previous.maxTotalMinutes || "0") ? { ...next, maxTotalMinutes: value } : next;
 }

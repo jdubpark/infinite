@@ -71,8 +71,15 @@ export function rateBreakdown(rates: Rates) {
 export const AGENT_INACTIVE = "The permission agent is not ready on this host, so it serves no request. Requests are handled as before.";
 export const FLAG_RULE = "A flag means a session had more than 20 decisions in the last hour and more than three times the workspace median per session per hour over the previous seven days. A flag does not stop work.";
 
-export function decisionFlags(status: PermissionStatus | null, logFlags: RateFlag[] | null | undefined) {
-  return status?.rateFlags === undefined ? logFlags : status.rateFlags;
+export type FlagSnapshot = { sequence: number; flags: RateFlag[] | null };
+
+export function decisionFlags(previous: FlagSnapshot | null, sequence: number, flags: RateFlag[] | null | undefined): FlagSnapshot | null {
+  if (flags === undefined || (previous && previous.sequence >= sequence)) return previous;
+  return { sequence, flags };
+}
+
+export function aboveUsualRate(flags: RateFlag[] | null | undefined, entry: Pick<DecisionEntry, "workspaceId" | "sessionId">) {
+  return flags?.some(flag => flag.workspaceId === entry.workspaceId && flag.sessionId === entry.sessionId) ?? false;
 }
 
 export function flagSummary(flags: RateFlag[] | null | undefined) {

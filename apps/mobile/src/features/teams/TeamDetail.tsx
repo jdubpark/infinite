@@ -358,8 +358,8 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
                 {task.paths.length ? <><Text style={t.label}>Owned paths</Text>{task.paths.map(path => <Text key={path} selectable style={t.mono}>{path}</Text>)}</> : null}
                 {profile ? <ProfileLine profile={profile} /> : null}
                 {task.rubric ? <RubricLine rubric={task.rubric} /> : null}
-                {me?.role === "owner" && !team.missionId ? <RatingControl value={task.ownerRating} disabled={!fresh} busy={rating.busy === task.id} error={rating.error}
-                  onRate={score => void rating.rate(task.id, score)} /> : task.ownerRating ? <Text style={t.note}>Owner rating · {task.ownerRating.score}/5 · {shortDate(task.ownerRating.at)}</Text> : null}
+                {me?.role === "owner" && !team.missionId ? <RatingControl value={task.ownerRating}
+                  {...rating.forTask(task, fresh)} /> : task.ownerRating ? <Text style={t.note}>Owner rating · {task.ownerRating.score}/5 · {shortDate(task.ownerRating.at)}</Text> : null}
                 {task.commit ? <Text selectable style={t.mono} numberOfLines={1} ellipsizeMode="middle">commit {task.commit}</Text> : null}
                 {member ? <Button compact secondary glyph="people" title={`${ROLE_NAMES[member.role]} log`} onPress={() => showAgent(member)} /> : null}
               </View> : null}

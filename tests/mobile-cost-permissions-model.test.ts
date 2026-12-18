@@ -1,10 +1,11 @@
 import test from "node:test";
+import * as nodeModule from "node:module";
 import assert from "node:assert/strict";
 import { buildRepairMetricsViewModel, type RepairLoopReport } from "@infinite/attention/repair-metrics";
-import { RATING_UNAVAILABLE, ratingFailure, ratingRequest } from "../apps/mobile/src/features/cost/model.ts";
+import { RATING_UNAVAILABLE, ratingConfirmed, ratingFailure, ratingRequest, ratingTarget, type RatingRequest } from "../apps/mobile/src/features/cost/model.ts";
 import { refusedRepairLoad, repairCostSub, repairFoot, repairHeading, repairOverhead, sampleLines, unmeasuredNotice } from "../apps/mobile/src/features/cost/repair-model.ts";
 import {
-  allVerdicts, decisionFlags, decisionRows, filtered, flagSummary, learnWorkspaces, logPath, NO_FILTERS, rateBreakdown, refusedStatus, STATUS_UNAVAILABLE, toggleFilter, workspaceChoices,
+  aboveUsualRate, allVerdicts, decisionFlags, decisionRows, filtered, flagSummary, learnWorkspaces, logPath, NO_FILTERS, rateBreakdown, refusedStatus, STATUS_UNAVAILABLE, toggleFilter, workspaceChoices,
 } from "../apps/mobile/src/features/permissions/filters.ts";
 
 const failure = (status: number, code?: string, message = "") => Object.assign(new Error(message), { status, ...(code ? { code } : {}) });
@@ -29,6 +30,65 @@ test("retrying a score reuses the request ID and changing the score starts a new
   const first = ratingRequest(undefined, 4, () => "first");
   assert.deepEqual(ratingRequest(first, 4, () => "retry"), { requestId: "first", score: 4 });
   assert.deepEqual(ratingRequest(first, 5, () => "changed"), { requestId: "changed", score: 5 });
+});
+
+const receipt = { id: "build", revision: 2, ownerRating: { score: 4, at: "2026-12-18T12:00:00.000Z" } };
+
+test("a rating requires a task revision and a receipt for that task, revision and score", () => {
+  const task = { id: "build", revision: 2 };
+  assert.equal(ratingTarget("machine", "team", { id: "build" }), null);
+  const target = ratingTarget("machine", "team", task)!;
+  assert.notEqual(target.key, ratingTarget("other", "team", task)?.key);
+  assert.notEqual(target.key, ratingTarget("machine", "other", task)?.key);
+  const request = ratingRequest(undefined, 4, () => "request");
+  assert.equal(ratingConfirmed(target, request, { ...receipt, revision: 1 }), false);
+  assert.equal(ratingConfirmed(target, request, { ...receipt, id: "test" }), false);
+  assert.equal(ratingConfirmed(target, request, { ...receipt, ownerRating: { score: 3 } }), false);
+  assert.equal(ratingConfirmed(target, request, task), false);
+  assert.equal(ratingConfirmed(target, request, receipt), true);
+});
+
+test("after a lost response the phone retries across remounts and starts a new request for a replacement task", t => {
+  if (typeof nodeModule.registerHooks !== "function") return t.skip("module.registerHooks requires Node 22.15+");
+  const hooks = nodeModule.registerHooks({
+    resolve(specifier, context, next) {
+      const fixture = specifier === "react" ? "react-hooks" : specifier === "expo-crypto" ? "mobile-native"
+        : specifier === "../../api/client" || specifier === "../../api/usePoll" ? "mobile-mission-steer-stubs" : null;
+      if (fixture) return { url: new URL(`./fixtures/${fixture}.ts`, import.meta.url).href, shortCircuit: true };
+      return next(specifier, context);
+    },
+  });
+  t.after(() => hooks.deregister());
+  const require = nodeModule.createRequire(import.meta.url);
+  const { renderHook } = require("./fixtures/react-hooks.ts") as typeof import("./fixtures/react-hooks.ts");
+  const { setRunRequestApiHandler } = require("./fixtures/mobile-mission-steer-stubs.ts") as typeof import("./fixtures/mobile-mission-steer-stubs.ts");
+  const { useTaskRating } = require("../apps/mobile/src/features/cost/useCost.ts") as typeof import("../apps/mobile/src/features/cost/useCost.ts");
+  const requests: RatingRequest[] = [];
+  let recorded = 0;
+  setRunRequestApiHandler(async body => {
+    requests.push(body as RatingRequest);
+    if (requests.length <= 2) throw new Error("Connection lost");
+    return requests.length === 3 ? receipt : { ...receipt, revision: 3 };
+  });
+  const mount = () => renderHook(() => useTaskRating({ id: "machine", url: "", token: "" }, "team", () => { recorded++; }));
+  const original = { id: "build", revision: 1 };
+  const replacement = { id: "build", revision: 2 };
+  const first = mount();
+  await first.read().forTask(original, true).onRate(4);
+  first.unmount();
+  const second = mount();
+  t.after(second.unmount);
+  await second.read().forTask(original, true).onRate(4);
+  assert.ok(requests[0]?.requestId);
+  assert.deepEqual(requests[1], requests[0]);
+  await second.read().forTask(replacement, true).onRate(4);
+  assert.notEqual(requests[2]?.requestId, requests[0]?.requestId);
+  assert.equal(recorded, 1);
+  await second.read().forTask(replacement, true).onRate(4);
+  assert.notEqual(requests[3]?.requestId, requests[2]?.requestId);
+  assert.equal(recorded, 1);
+  assert.match(second.read().forTask(replacement, true).error, /did not confirm/);
+  assert.equal(second.read().forTask({ id: "build", revision: 3 }, true).error, "");
 });
 
 const report = (overrides: Partial<RepairLoopReport["totals"]> = {}, loops: RepairLoopReport["loops"] = []): RepairLoopReport => ({
@@ -116,12 +176,20 @@ test("permission status refusals and rate text match the web wording", () => {
   assert.equal(flagSummary([{ sessionId: "s", workspaceId: "w", lastHour: 70, baselineMedian: 3, threshold: 20 }]), "");
 });
 
-test("status flags override the log even when the host reports no flags or cannot check rates", () => {
+test("the newest successful rate snapshot drives badges and the summary even when responses arrive out of order", () => {
   const flags = [{ sessionId: "s", workspaceId: "w", lastHour: 70, baselineMedian: 3, threshold: 20 }];
-  const status = { agent: "active", workspaces: [], rates: null, rateFlags: flags };
-  assert.deepEqual(decisionFlags(status, []), flags);
-  assert.deepEqual(decisionFlags({ ...status, rateFlags: [] }, flags), []);
-  assert.equal(decisionFlags({ ...status, rateFlags: null }, flags), null);
-  assert.deepEqual(decisionFlags(null, flags), flags);
-  assert.equal(flagSummary(decisionFlags(null, undefined)), "");
+  const entry = { sessionId: "s", workspaceId: "w" };
+  const status = decisionFlags(null, 1, []);
+  const log = decisionFlags(status, 3, flags);
+  const delayed = decisionFlags(log, 2, []);
+  assert.equal(aboveUsualRate(delayed?.flags, entry), true);
+  assert.equal(aboveUsualRate(delayed?.flags, { ...entry, workspaceId: "other" }), false);
+  assert.equal(flagSummary(delayed?.flags), "");
+  const unavailable = decisionFlags(delayed, 4, null);
+  assert.equal(aboveUsualRate(unavailable?.flags, entry), false);
+  assert.equal(flagSummary(unavailable?.flags), "The rate check is unavailable.");
+  const clear = decisionFlags(unavailable, 5, []);
+  assert.equal(aboveUsualRate(clear?.flags, entry), false);
+  assert.equal(flagSummary(decisionFlags(clear, 6, undefined)?.flags), "No session is above its workspace's usual rate.");
+  assert.equal(flagSummary(decisionFlags(null, 1, undefined)?.flags), "");
 });

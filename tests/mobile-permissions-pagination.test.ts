@@ -70,7 +70,7 @@ const decision = (id: string, summary: string, verdict: Decision["verdict"] = "a
 type LogReply = { status?: number; body: unknown };
 type LogHandler = (url: URL) => Promise<LogReply> | LogReply;
 
-describe("mobile permission log pagination errors", { skip }, () => {
+describe("mobile permission log and subtask screens", { skip }, () => {
   let browser: Browser;
   let script: string;
 
@@ -114,6 +114,43 @@ describe("mobile permission log pagination errors", { skip }, () => {
     await page.addScriptTag({ content: script });
     return page;
   }
+
+  test("an unpaired subtask link offers Machines once the connection lookup finishes", async () => {
+    const route = await build({
+      stdin: {
+        resolveDir: fileURLToPath(new URL(".", import.meta.url)), loader: "tsx",
+        contents: `import { createRoot } from "react-dom/client";
+          import Subtask from "../apps/mobile/src/app/mission/subtask";
+          createRoot(document.getElementById("root")!).render(<Subtask />);`,
+      },
+      bundle: true, write: false, format: "iife", jsx: "automatic",
+      define: { "process.env.NODE_ENV": '"production"' },
+      plugins: [{
+        name: "subtask-link",
+        setup(builder) {
+          builder.onResolve({ filter: /^(expo-router|react-native-safe-area-context|\.\/Button|.*\/store\/connection|.*\/MissionSubtaskInspector)$/ },
+            () => ({ path: "subtask", namespace: "fixture" }));
+          builder.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({
+            resolveDir: fileURLToPath(new URL(".", import.meta.url)),
+            contents: `export { View as SafeAreaView, Button, useRouter } from "./fixtures/mobile-permissions-native";
+              export const useLocalSearchParams = () => ({ id: "mission", subtask: "build", machine: "unpaired" });
+              export const loadConnection = async () => null;
+              export const MissionSubtaskInspector = () => null;`,
+          }));
+        },
+      }, standIns],
+    });
+    const page = await browser.newPage();
+    try {
+      await page.setContent('<div id="root"></div>');
+      await page.addScriptTag({ content: route.outputFiles[0].text });
+      await page.getByRole("button", { name: "Machines" }).waitFor({ timeout: 4000 });
+      assert.equal(await page.getByRole("progressbar").count(), 0);
+      assert.match(await page.locator("body").innerText(), /Pair a machine/);
+    } finally {
+      await page.close();
+    }
+  });
 
   test("surfaces an inline accessible error alert on pagination failure and clears it on retry recovery", async () => {
     let olderAttempts = 0;
@@ -244,8 +281,8 @@ describe("mobile permission log pagination errors", { skip }, () => {
     const page = await open(url => {
       requests.push(url);
       const workspace = url.searchParams.get("workspace");
-      if (workspace === "ws-2") return { body: { entries: [{ ...decision("w-22222222", "npm publish"), workspaceId: "ws-2", workspaceName: "Release workspace" }], rateFlags: [] } };
-      return { body: { entries: [decision("w-11111111", "git status")], rateFlags: [] } };
+      if (workspace === "ws-2") return { body: { entries: [{ ...decision("w-22222222", "npm publish"), workspaceId: "ws-2", workspaceName: "Release workspace" }], rateFlags: url.searchParams.has("since") ? null : [] } };
+      return { body: { entries: [{ ...decision("w-11111111", "git status"), sessionId: "busy-session" }], rateFlags: [] } };
     }, () => ({ body: {
       agent: "active",
       workspaces: [{ workspaceId: "ws-1", name: "Mobile workspace" }, { workspaceId: "ws-2", name: "Release workspace" }],
@@ -257,16 +294,21 @@ describe("mobile permission log pagination errors", { skip }, () => {
       await page.getByText("23 allowed · 1 rejected · 0 sent to you").waitFor({ timeout: 4000 });
       await page.getByText("36 allowed · 1 rejected · 0 sent to you").waitFor({ timeout: 4000 });
       await page.getByText("busy-session").waitFor({ timeout: 4000 });
+      await page.getByRole("button", { name: /git status.*above usual rate/ }).getByText(/above usual rate/).waitFor({ timeout: 4000 });
       await page.getByText("Mobile workspace · 22 decisions in the last hour · flagged above 20").waitFor({ timeout: 4000 });
 
       await page.getByRole("button", { name: "Workspace: All workspaces" }).click();
       await page.getByRole("dialog", { name: "Workspace" }).getByRole("button", { name: "Release workspace" }).click();
       await page.getByText("npm publish").waitFor({ timeout: 4000 });
+      await page.getByText("No session is above its workspace's usual rate.").waitFor({ timeout: 4000 });
+      assert.equal(await page.getByText("busy-session").count(), 0);
+      assert.equal(await page.getByRole("button", { name: /above usual rate/ }).count(), 0);
       assert.equal(requests.at(-1)?.searchParams.get("workspace"), "ws-2");
 
       await page.getByRole("button", { name: "Time: Any time" }).click();
       await page.getByRole("dialog", { name: "Time" }).getByRole("button", { name: "Last 24 hours" }).click();
-      for (let waited = 0; !requests.at(-1)?.searchParams.get("since") && waited < 2000; waited += 20) await page.waitForTimeout(20);
+      await page.getByText("The rate check is unavailable.").waitFor({ timeout: 4000 });
+      assert.equal(await page.getByRole("button", { name: /above usual rate/ }).count(), 0);
       const last = requests.at(-1)!;
       assert.equal(last.searchParams.get("workspace"), "ws-2");
       const since = Date.parse(last.searchParams.get("since") ?? "");

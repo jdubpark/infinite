@@ -1,9 +1,9 @@
 import { api, ApiError, type Connection } from "../../api/client";
 import type { CodeMap, SessionTouches, TeamTouches } from "./areas";
+import { NOT_SHARED, type Shared } from "./context-feed";
 import type { MachineResources } from "./resources";
 
-export const NOT_SHARED = "not-shared" as const;
-export type Shared<T> = T | typeof NOT_SHARED;
+export { NOT_SHARED, type Shared };
 
 const refused = (error: unknown) => error instanceof ApiError && (error.status === 403 || error.status === 404);
 

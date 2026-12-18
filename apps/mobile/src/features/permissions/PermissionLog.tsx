@@ -9,9 +9,9 @@ import { Glyph } from "../../components/Icon";
 import { theme } from "../../theme";
 import { Section, t } from "../teams/parts";
 import {
-  AGENT_INACTIVE, allVerdicts, decisionFlags, decisionRows, filtered, FLAG_RULE, flagSummary, learnWorkspaces, logPath, NO_FILTERS,
+  AGENT_INACTIVE, aboveUsualRate, allVerdicts, decisionFlags, decisionRows, filtered, FLAG_RULE, flagSummary, learnWorkspaces, logPath, NO_FILTERS,
   rateBreakdown, refusedStatus, SINCE_LABELS, SINCE_OPTIONS, toggleFilter, workspaceChoices,
-  type LogFilters, type PermissionStatus, type Rates, type StatusLoad, type Workspace,
+  type FlagSnapshot, type LogFilters, type PermissionStatus, type Rates, type StatusLoad, type Workspace,
 } from "./filters";
 import { verdictColors, verdictWords, type Candidate, type DecisionEntry, type LogPage } from "./model";
 
@@ -29,16 +29,24 @@ function MachineLog({ connection }: { connection: Connection }) {
   const [filters, setFilters] = useState<LogFilters>(NO_FILTERS);
   const [picker, setPicker] = useState<"workspace" | "since" | null>(null);
   const scope = JSON.stringify(filters);
+  const sequence = useRef(0);
+  const [snapshot, setSnapshot] = useState<FlagSnapshot | null>(null);
+  async function loadWithFlags<T extends Pick<LogPage, "rateFlags">>(path: string) {
+    const order = ++sequence.current;
+    const result = await api<T>(connection, path);
+    setSnapshot(previous => decisionFlags(previous, order, result.rateFlags));
+    return result;
+  }
   const log = usePoll(async () => {
     const requestedAt = Date.now();
-    const page = await api<LogPage>(connection, logPath(filters, undefined, requestedAt));
+    const page = await loadWithFlags<LogPage>(logPath(filters, undefined, requestedAt));
     return { ...page, scope, requestedAt };
   }, 15000, [connection, scope]);
   const current = log.data?.scope === scope ? log.data : null;
   const candidates = usePoll(() => api<{ candidates: Candidate[] }>(connection, "/permissions/candidates?limit=20"), 30000, [connection]);
   const status = usePoll<StatusLoad>(async () => {
     try {
-      return { kind: "status", status: await api<PermissionStatus>(connection, "/permissions/status") };
+      return { kind: "status", status: await loadWithFlags<PermissionStatus>("/permissions/status") };
     } catch (failure) {
       const refused = refusedStatus(failure);
       if (refused) return refused;
@@ -67,7 +75,7 @@ function MachineLog({ connection }: { connection: Connection }) {
   const paginationError = olderError?.scope === scope ? olderError.message : "";
   const next = extra ? extra.next : current?.next;
   const rows = current ? decisionRows(current.entries, extra?.entries ?? [], filters.since, current.requestedAt) : [];
-  const flags = decisionFlags(permissionStatus, current?.rateFlags);
+  const flags = snapshot?.flags;
   const learned = learnWorkspaces(seenWorkspaces, rows);
   if (learned !== seenWorkspaces) setSeenWorkspaces(learned);
   const workspaces = workspaceChoices(permissionStatus?.workspaces, learned, filters.workspace);
@@ -80,7 +88,7 @@ function MachineLog({ connection }: { connection: Connection }) {
     setOlderLoad({ epoch, scope });
     setOlderError(null);
     try {
-      const page = await api<LogPage>(connection, logPath(filters, next));
+      const page = await loadWithFlags<LogPage>(logPath(filters, next));
       if (olderEpoch.current !== epoch) return;
       setOlder(previous => ({
         scope,
@@ -125,7 +133,7 @@ function MachineLog({ connection }: { connection: Connection }) {
       </Section> : null}
       <Section title="Decisions" count={rows.length || undefined}>
         {rows.map(entry => <DecisionRow key={entry.id} entry={entry} onPress={() => open(entry.id)}
-          detail={[entry.workspaceName ?? entry.workspaceId, ago(entry.at), entry.marks.length ? "marked wrong" : "", entry.rateFlagged ? "above usual rate" : ""].filter(Boolean).join(" · ")} />)}
+          detail={[entry.workspaceName ?? entry.workspaceId, ago(entry.at), entry.marks.length ? "marked wrong" : "", aboveUsualRate(flags, entry) ? "above usual rate" : ""].filter(Boolean).join(" · ")} />)}
         {!rows.length ? current ? <Text style={t.note}>{filtered(filters) ? "No decision matches these filters." : "The permission agent has recorded no decision yet."}</Text>
           : log.stale ? <Text style={t.note}>The decision log is unavailable.</Text> : <ActivityIndicator color={theme.colors.forest} style={s.spinner} /> : null}
         {next && current ? <View style={s.older}>
@@ -160,7 +168,7 @@ function RateSummary({ load, loading, stale, note }: { load: StatusLoad | null; 
   const status = load?.kind === "status" ? load.status : null;
   return <View style={s.rates}>
     {status?.agent === "inactive" ? <Text style={t.warning}>{AGENT_INACTIVE}</Text> : null}
-    {stale && status ? <Text style={t.warning}>Showing the last received rates and flags.</Text> : null}
+    {stale && status ? <Text style={t.warning}>Showing the last received decision rates.</Text> : null}
     {status?.rates ? <>
       <Text style={t.label}>Decision rates across all workspaces</Text>
       <View style={s.figures}>
@@ -184,7 +192,7 @@ function RateFigure({ label, rates }: { label: string; rates: Rates }) {
 
 function DecisionRow({ entry, detail, onPress }: { entry: Pick<DecisionEntry, "action" | "verdict" | "code" | "interruptClass">; detail: string; onPress: () => void }) {
   const action = entry.action.summary || entry.action.tool;
-  return <Pressable accessibilityRole="button" accessibilityLabel={`${verdictWords(entry)}: ${action}`} onPress={onPress} hitSlop={4} style={({ pressed }) => [s.row, pressed && s.pressed]}>
+  return <Pressable accessibilityRole="button" accessibilityLabel={`${verdictWords(entry)}: ${action}. ${detail}`} onPress={onPress} hitSlop={4} style={({ pressed }) => [s.row, pressed && s.pressed]}>
     <View style={[s.dot, { backgroundColor: verdictColors[entry.verdict] }]} />
     <View style={s.rowMain}>
       <Text style={s.action} numberOfLines={2}>{action}</Text>

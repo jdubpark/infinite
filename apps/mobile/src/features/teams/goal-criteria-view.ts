@@ -70,5 +70,22 @@ export function editorNeedsPromotion(view: GoalRecordView, mode: EditorMode, dra
 export const canEditCriterion = (criterion: RecordCriterion) => criterion.id !== "c0" && criterion.state === "active";
 export const criterionStatement = (criterion: RecordCriterion) => criterion.id === "c0" ? "The goal’s success criteria text" : criterion.statement;
 
-export const numberText = (value: string) => value.replace(/[^0-9.eE+-]/g, "");
-export const countText = (value: string) => value.replace(/[^0-9]/g, "");
+export function criterionNumberError(draft: CriterionDraft): string | undefined {
+  if (draft.kind === "artifact" && draft.artifactCount !== "") {
+    if ([draft.countMin, draft.countMax].some(value => /[^0-9]/.test(value))) return "Use only digits for each count.";
+  }
+  if (draft.kind === "metric") {
+    const values = draft.direction === "between" ? [draft.low, draft.target] : [draft.target];
+    if (values.some(value => value.includes(","))) return "Use a decimal point, as in 0.5. Leave out thousands separators.";
+    if (values.some(value => !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(value.trim()))) {
+      return "Enter a number for each bound. Put the unit in its own field.";
+    }
+  }
+}
+
+export type CheckoutDraft = { projectId?: string; criteria: CriterionDraft[]; promote: boolean; linearIssueId: string };
+
+export function draftForCheckout(previous: CheckoutDraft, selectedId: string | undefined, pending?: { projectId: string }): CheckoutDraft {
+  const projectId = pending?.projectId ?? selectedId;
+  return previous.projectId === projectId ? previous : { projectId, criteria: [], promote: false, linearIssueId: "" };
+}

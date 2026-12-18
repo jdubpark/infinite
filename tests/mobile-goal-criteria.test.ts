@@ -2,11 +2,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { CRITERION_STATE_LABELS, emptyDraft, type GoalRecordView, type RecordCriterion } from "../packages/attention/src/goal-criteria.ts";
 import {
-  CRITERIA_UNAVAILABLE_NOTE, addState, canEditCriterion, criteriaSummary, editorNeedsPromotion, latestVerdictText, loadProblem, numberText, sendProblem, verdictRowText,
+  CRITERIA_UNAVAILABLE_NOTE, addState, canEditCriterion, criteriaSummary, criterionNumberError, draftForCheckout, editorNeedsPromotion, latestVerdictText, loadProblem, sendProblem, verdictRowText,
 } from "../apps/mobile/src/features/teams/goal-criteria-view.ts";
 import { goalControls, goalExtendable, type ProductGoal } from "../apps/mobile/src/features/teams/model.ts";
 import type { GoalVerdictView } from "../apps/mobile/src/api/client.ts";
-import { LIMITS, raiseCeiling } from "../apps/mobile/src/features/teams/goal-limits.ts";
+import { criteriaCorrections, type CorrectionRequest } from "../apps/mobile/src/features/teams/goal-criteria-requests.ts";
+import { LIMITS, limitNumber, raiseCeiling } from "../apps/mobile/src/features/teams/goal-limits.ts";
 
 const failure = (status: number, code?: string, message = "Host words.") => Object.assign(new Error(message), { status, code });
 const criterion = (overrides: Partial<RecordCriterion> = {}): RecordCriterion => ({
@@ -75,7 +76,38 @@ test("the upgrade toggle appears only for a version 1 record gaining a metric or
   assert.equal(editorNeedsPromotion(record([pinned]), edit, { ...emptyDraft("artifact"), pins: "bench/cold.ts" }), false);
   assert.equal(editorNeedsPromotion(record([pinned]), edit, { ...emptyDraft("artifact"), pins: "bench/cold.ts", repin: true }), true);
   assert.equal(editorNeedsPromotion(record([pinned]), edit, { ...emptyDraft("artifact"), pins: "" }), false);
-  assert.equal(numberText("-1.5e3 ms"), "-1.5e3");
+});
+
+test("checkout changes clear pinned criteria and consent while retries keep the original checkout", () => {
+  const pinned = { ...emptyDraft("metric"), pins: "bench/cold.ts" };
+  const draft = { projectId: "a", criteria: [pinned], promote: true, linearIssueId: "ISSUE-1" };
+  const pending = Object.freeze({ projectId: "a", promote: true, requestId: "first" });
+  assert.equal(draftForCheckout(draft, "a"), draft);
+  assert.equal(draftForCheckout(draft, "b", pending), draft);
+  assert.equal(draftForCheckout(draft, undefined, pending), draft);
+  for (const id of ["b", undefined]) {
+    const next = draftForCheckout(draft, id);
+    assert.deepEqual(next, { projectId: id, criteria: [], promote: false, linearIssueId: "" });
+    assert.deepEqual(draftForCheckout(next, "a").criteria, []);
+  }
+  assert.equal(draft.criteria[0].pins, "bench/cold.ts");
+  assert.equal(draft.promote, true);
+});
+
+test("numeric validation rejects separators and malformed counts without changing their meaning", () => {
+  const metric = { ...emptyDraft("metric"), target: "0,5" };
+  assert.match(criterionNumberError(metric)!, /decimal point/);
+  assert.match(criterionNumberError({ ...metric, direction: "between", low: "0,5", target: "1" })!, /decimal point/);
+  assert.match(criterionNumberError({ ...metric, target: "-1.5e3 ms" })!, /unit/);
+  assert.equal(criterionNumberError({ ...metric, target: "-1.5e3" }), undefined);
+  assert.equal(criterionNumberError({ ...metric, target: "0.5" }), undefined);
+  const artifact = { ...emptyDraft("artifact"), artifactCount: "/passed", countMin: "0" };
+  assert.equal(criterionNumberError(artifact), undefined);
+  for (const value of ["1.5", "1,5", "1 5", "-1", "1e2", "0x10", "1000000.5"]) {
+    assert.match(criterionNumberError({ ...artifact, countMin: value })!, /digits/);
+    assert.match(criterionNumberError({ ...artifact, countMax: value })!, /digits/);
+    assert.ok(Number.isNaN(limitNumber(value)));
+  }
 });
 
 const goal = (overrides: Partial<ProductGoal> = {}): ProductGoal => ({
@@ -99,9 +131,38 @@ test("time extension follows the host's rule: live goals, or a goal stopped by i
 
 test("raising the time limit lifts a lower total ceiling and leaves a higher one", () => {
   const limits = { maxRuns: "3", maxMinutes: "60", extendMinutes: "0", maxTotalMinutes: "60", maxMembers: "24" };
+  assert.deepEqual(raiseCeiling(limits, "maxMinutes", "90.5"), { ...limits, maxMinutes: "90.5" });
   assert.equal(raiseCeiling(limits, "maxMinutes", "90").maxTotalMinutes, "90");
   assert.equal(raiseCeiling({ ...limits, maxTotalMinutes: "120" }, "maxMinutes", "90").maxTotalMinutes, "120");
   assert.equal(raiseCeiling(limits, "maxMinutes", "").maxTotalMinutes, "60");
   assert.equal(raiseCeiling(limits, "extendMinutes", "30").maxTotalMinutes, "60");
   assert.deepEqual(LIMITS.map(limit => limit.key), ["maxRuns", "maxMinutes", "extendMinutes", "maxTotalMinutes", "maxMembers"]);
+});
+
+test("reopening a goal cannot duplicate or discard a correction during delivery", () => {
+  const key = "machine/goal";
+  const body: CorrectionRequest = { requestId: "first", version: 3, ops: [{ op: "criterion.retire", id: "c1" }], done: "Retired." };
+  const start = criteriaCorrections.read(key);
+  assert.equal(criteriaCorrections.begin(key, start, body), true);
+  const reopened = criteriaCorrections.read(key);
+  assert.equal(reopened.inFlightId, body.requestId);
+  assert.equal(criteriaCorrections.begin(key, reopened, body), false);
+  assert.equal(criteriaCorrections.discard(key, reopened), false);
+  criteriaCorrections.fail(key, body.requestId, "Unconfirmed", false);
+  const uncertain = criteriaCorrections.read(key);
+  assert.equal(uncertain.inFlightId, undefined);
+  assert.equal(uncertain.pending, body);
+  assert.equal(criteriaCorrections.begin(key, uncertain, { ...body, version: 4 }), false);
+  assert.equal(criteriaCorrections.begin(key, uncertain, body), true);
+  assert.equal(criteriaCorrections.discard(key, uncertain), false);
+  criteriaCorrections.fail(key, body.requestId, "Unconfirmed", false);
+  assert.equal(criteriaCorrections.discard(key, uncertain), false);
+  assert.equal(criteriaCorrections.discard(key, criteriaCorrections.read(key)), true);
+  assert.equal(criteriaCorrections.begin(key, uncertain, body), false);
+  const second = { ...body, requestId: "second" };
+  assert.equal(criteriaCorrections.begin(key, criteriaCorrections.read(key), second), true);
+  assert.equal(criteriaCorrections.complete(key, body.requestId, "Late"), false);
+  assert.equal(criteriaCorrections.complete(key, second.requestId, "Recorded"), true);
+  assert.equal(criteriaCorrections.begin(key, start, body), false);
+  assert.equal(criteriaCorrections.read(key).pending, undefined);
 });

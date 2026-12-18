@@ -168,7 +168,12 @@ test("active members take seats with needs-you first, and reported and stopped m
   assert.equal(folded.roles.reduce((sum, item) => sum + item.count, 0), folded.count);
   assert.ok(folded.roles.every((item, index) => index === 0 || folded.roles[index - 1]!.count >= item.count));
   assert.equal(foldedLine(folded), folded.states.map(item => `${item.count} ${item.state}`).join(" · "));
-  assert.match(foldedLabel(folded, false), /finished members: .*reported.*Show them$/);
+  const states = ["reported", "reported", "stopped"] as const;
+  const mixed = seating(states.map((state, index) => ({
+    ...monkeys[index]!, agent: { ...monkeys[index]!.agent, state },
+  }))).folded!;
+  assert.match(foldedLabel(mixed, false), /^2 reported, 1 stopped\. .*Show them$/);
+  assert.doesNotMatch(foldedLabel(folded, false), /finished/i);
   assert.match(foldedLabel(folded, true), /Hide them$/);
   assert.deepEqual(seating(seats), { seats });
   assert.deepEqual(seating([]), { seats: [] });

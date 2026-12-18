@@ -1,13 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Alert, Modal, StyleSheet, Text, TextInput, View } from "react-native";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Alert, Modal, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { api, ApiError, type Connection, type Me, type SessionDetail } from "../../api/client";
+import { api, ApiError, connectionKey, type Connection, type Me, type SessionDetail } from "../../api/client";
 import { Button } from "../../components/Button";
 import { useKeyboardPadding } from "../../components/keyboard";
 import { theme } from "../../theme";
 import { useReduceMotion } from "../swarm/motion";
 import {
-  CONTEXT_LIMIT, LOAD_FAILED, SAVED_MESSAGE, beginSave, canSave, conflictLoaded, conflictMessage, conflictUnavailable, edit,
+  CONTEXT_LIMIT, LOAD_FAILED, SAVED_MESSAGE, beginSave, canSave, checkBeforeSave, conflictLoaded, conflictMessage, conflictUnavailable, edit,
   isDirty, keepMine, openEditor, remaining, saveRefused, startingContext, takeLatest, type ContextEditor, type ProjectContext, type Refusal,
 } from "./contextModel";
 
@@ -15,9 +15,15 @@ function refusalOf(error: unknown): Refusal {
   return error instanceof ApiError ? { status: error.status, code: error.code, message: error.message } : { message: (error as Error).message };
 }
 
-export function Context({ connection, session, role, online }: {
+type ContextProps = {
   connection: Connection; session: SessionDetail; role?: Me["role"]; online: boolean;
-}) {
+};
+
+export function Context(props: ContextProps) {
+  return <ProjectContextPanel key={JSON.stringify([connectionKey(props.connection), props.session.projectId])} {...props} />;
+}
+
+function ProjectContextPanel({ connection, session, role, online }: ContextProps) {
   const projectId = session.projectId;
   const path = projectId ? `/projects/${encodeURIComponent(projectId)}/context` : undefined;
   const [shared, setShared] = useState<ProjectContext | null>(null);
@@ -26,7 +32,15 @@ export function Context({ connection, session, role, online }: {
   const [editor, setEditor] = useState<ContextEditor | null>(null);
   const [message, setMessage] = useState("");
   const mounted = useRef(true);
-  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  const currentEditor = useRef<ContextEditor | null>(null);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  useLayoutEffect(() => {
+    currentEditor.current = online && role === "owner" ? editor : null;
+    return () => { currentEditor.current = null; };
+  }, [editor, online, role]);
 
   const fetchContext = useCallback(() => api<ProjectContext>(connection, path!), [connection, path]);
   const load = useCallback(async () => {
@@ -52,23 +66,33 @@ export function Context({ connection, session, role, online }: {
   async function startEditing() {
     setMessage("");
     const latest = await load();
-    if (latest && mounted.current) setEditor(openEditor(latest));
+    if (latest && !latest.binding && mounted.current) setEditor(openEditor(latest));
   }
 
   async function loadConflict() {
     try {
       const latest = await fetchContext();
-      if (mounted.current) setEditor(previous => previous ? conflictLoaded(previous, latest) : previous);
+      if (!mounted.current) return;
+      setShared(latest);
+      setEditor(previous => previous?.conflict === "loading" ? conflictLoaded(previous, latest) : previous);
     } catch (error) {
-      if (mounted.current) setEditor(previous => previous ? conflictUnavailable(previous, refusalOf(error).message) : previous);
+      if (mounted.current) setEditor(previous => previous?.conflict === "loading" ? conflictUnavailable(previous, refusalOf(error).message) : previous);
     }
   }
 
   async function save(current: ContextEditor) {
-    if (!path) return;
+    if (!path || !mounted.current || role !== "owner" || !canSave(current, online)) return;
     const { state, body } = beginSave(current);
     setEditor(state);
     try {
+      const latest = await fetchContext();
+      if (!mounted.current) return;
+      setShared(latest);
+      const checked = checkBeforeSave(state, latest);
+      if (!checked.saving) {
+        setEditor(checked);
+        return;
+      }
       const next = await api<ProjectContext>(connection, path, { method: "PUT", body });
       if (!mounted.current) return;
       setShared(next);
@@ -91,7 +115,7 @@ export function Context({ connection, session, role, online }: {
     if (!isDirty(editor)) return setEditor(null);
     Alert.alert("Discard your changes?", "Your edit to the shared project context is not saved.", [
       { text: "Keep editing", style: "cancel" },
-      { text: "Discard", style: "destructive", onPress: () => setEditor(null) },
+      { text: "Discard", style: "destructive", onPress: () => setEditor(previous => previous === editor ? null : previous) },
     ]);
   }
 
@@ -99,7 +123,7 @@ export function Context({ connection, session, role, online }: {
     if (!editor) return;
     Alert.alert("Load the newer text?", "Your edit on this phone is discarded.", [
       { text: "Keep my edit", style: "cancel" },
-      { text: "Load newer text", style: "destructive", onPress: () => setEditor(previous => previous ? takeLatest(previous) : previous) },
+      { text: "Load newer text", style: "destructive", onPress: () => setEditor(previous => previous === editor ? takeLatest(previous) : previous) },
     ]);
   }
 
@@ -108,7 +132,12 @@ export function Context({ connection, session, role, online }: {
     const version = editor.conflict.version;
     Alert.alert("Save your text in its place?", `Your text replaces version ${version}, which another device saved.`, [
       { text: "Cancel", style: "cancel" },
-      { text: "Save mine", style: "destructive", onPress: () => { const next = keepMine(editor); setEditor(next); void save(next); } },
+      { text: "Save mine", style: "destructive", onPress: () => {
+        if (currentEditor.current !== editor) return;
+        const next = keepMine(editor);
+        if (isDirty(next)) void save(next);
+        else setEditor(next);
+      } },
     ]);
   }
 
@@ -129,14 +158,14 @@ export function Context({ connection, session, role, online }: {
       </View>
       {!path ? <Text style={s.note}>This session has no project, so it has no shared context.</Text> : <>
         <Text style={s.note}>Context stays in this project unless the owner explicitly links another project. Saving does not rewrite running conversations.</Text>
-        {shared?.binding === "review-required" ? <Text accessibilityRole="alert" style={s.warning}>The saved context belongs to an unverified or changed codebase. Enter context for this project and save it before starting a session.</Text> : null}
+        {shared?.binding === "review-required" ? <Text accessibilityRole="alert" style={s.warning}>The saved context belongs to an unverified or changed codebase. Review the repository and save fresh context on the host before editing here.</Text> : null}
         {shared ? <Text selectable style={s.block}>{shared.text || "No shared context saved yet."}</Text> : loadError ? null : <Text style={s.note}>Loading project context…</Text>}
         {loadError ? <View style={s.row}>
           <Text accessibilityRole="alert" style={[s.error, s.fill]}>{loadError}</Text>
           <Button compact secondary title="Retry" disabled={!online || loading} onPress={() => void load()} />
         </View> : null}
         {role === "owner"
-          ? <Button secondary busy={loading && !editor} title="Edit context" disabled={!online || loading} onPress={() => void startEditing()} />
+          ? <Button secondary busy={loading && !editor} title={shared?.binding ? "Check again" : "Edit context"} disabled={!online || loading} onPress={() => { if (shared?.binding) void load(); else void startEditing(); }} />
           : role ? <Text style={s.note}>Only the owner can edit shared context.</Text> : null}
         {message ? <Text accessibilityLiveRegion="polite" style={s.success}>{message}</Text> : null}
       </>}
@@ -173,9 +202,12 @@ function ContextEditorScreen({ editor, online, onChange, onCancel, onSave, onUse
         </View> : null}
       </View> : null}
       {editor.error ? <Text accessibilityRole="alert" style={s.error}>{editor.error}</Text> : null}
-      <TextInput accessibilityLabel="Shared project context" value={editor.draft} onChangeText={onChange} editable={!editor.saving}
+      {editor.invalidated ? <>
+        <Text accessibilityRole="alert" style={s.warning}>The repository needs review. This draft cannot be saved. Copy any text you need, then close the editor and start a new edit after review.</Text>
+        <ScrollView style={s.fill}><Text selectable style={s.block}>{editor.draft}</Text></ScrollView>
+      </> : <TextInput accessibilityLabel="Shared project context" value={editor.draft} onChangeText={onChange} editable={!editor.saving}
         multiline autoFocus maxLength={CONTEXT_LIMIT} scrollEnabled textAlignVertical="top" style={s.field}
-        placeholder="Facts every new session in this project should know…" placeholderTextColor={theme.colors.placeholder} />
+        placeholder="Facts every new session in this project should know…" placeholderTextColor={theme.colors.placeholder} />}
     </View> : null}
   </Modal>;
 }

@@ -68,7 +68,7 @@ export function buildLanes(model: SwarmModel, context: TreeContext): Lanes {
         if (swarm.coordinator) loose.push(toMonkey(swarm.coordinator, order, context.now));
         for (const unit of swarm.units) add(swarm, unit);
         for (const ghost of swarm.ghosts) ghosts.push({
-          key: ghost.id, title: ghost.title,
+          key: JSON.stringify([swarm.id, ghost.id]), title: ghost.title,
           detail: [`mission ${swarm.title}`, ghost.status === "blocked" ? "blocked" : "queued", ghost.after.length ? `after ${ghost.after.join(", ")}` : ""].filter(Boolean).join(" · "),
         });
         break;

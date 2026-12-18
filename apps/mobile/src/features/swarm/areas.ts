@@ -19,7 +19,7 @@ export const TOUCH_WORD: Record<TouchKind, string> = { edit: "edited", read: "re
 export type AreaAgent = { monkey: Monkey; touches: Partial<Record<TouchKind, number>> };
 export type AreaRow = { id: string; projectId: string; path: string; files?: number; symbols?: number; agents: AreaAgent[]; weight: number; hot: boolean };
 export type MapState = "ready" | "off" | "none-built" | "too-large" | "unread";
-export type AreaProject = { id: string; name: string; map: MapState; rows: AreaRow[]; more: number };
+export type AreaProject = { id: string; name: string; map: MapState; byPath: ReadonlyMap<string, AreaRow>; rows: AreaRow[]; more: number };
 export type CodeAreas = { projects: AreaProject[]; touching: number; unobserved: number };
 export type AreaLink = { id: string; path: string; weight: number; agents: number };
 export type AreaFocus = { id: string; projectId: string; project: string; path: string; files?: number; symbols?: number; agents: AreaAgent[]; links: AreaLink[] };
@@ -78,7 +78,7 @@ function placed(model: SwarmModel): Placed[] {
 
 export function contextPlan(model: SwarmModel): { projects: string[]; teams: string[]; sessions: string[] } {
   const projects = new Set<string>();
-  const teams: string[] = [];
+  const teams = new Set<string>();
   const sessions = new Set<string>();
   for (const swarm of model.live) {
     if (swarm.kind === "solo") {
@@ -92,10 +92,10 @@ export function contextPlan(model: SwarmModel): { projects: string[]; teams: str
     for (const unit of swarm.units) {
       if (!unit.live) continue;
       projects.add(unit.projectId);
-      teams.push(unit.id);
+      teams.add(unit.id);
     }
   }
-  return { projects: [...projects].sort(), teams, sessions: [...sessions].sort() };
+  return { projects: [...projects].sort(), teams: [...teams].sort(), sessions: [...sessions].sort() };
 }
 
 export function nextBatch<T>(items: readonly T[], offset: number, size: number): { batch: T[]; offset: number } {
@@ -175,19 +175,20 @@ export function codeAreas(input: AreaInput): CodeAreas {
   const projects = [...projectIds].filter(Boolean).map((id): AreaProject => {
     const rows = [...building.values()].map(entry => entry.row).filter(row => row.projectId === id).sort(byScore);
     for (const row of rows) row.agents.sort((a, b) => total(b) - total(a) || a.monkey.name.localeCompare(b.monkey.name));
-    return { id, name: input.projectName(id), map: mapState(maps[id]), rows: rows.slice(0, limit), more: Math.max(0, rows.length - limit) };
+    const byPath = new Map(rows.map(row => [row.path, row]));
+    return { id, name: input.projectName(id), map: mapState(maps[id]), byPath, rows: rows.slice(0, limit), more: Math.max(0, rows.length - limit) };
   }).sort((a, b) => agentsIn(b) - agentsIn(a) || a.name.localeCompare(b.name));
   return { projects, touching: touchingAgents.size, unobserved };
 }
 
 const total = (agent: AreaAgent) => TOUCH_KINDS.reduce((sum, kind) => sum + (agent.touches[kind] ?? 0), 0);
-const agentsIn = (project: AreaProject) => new Set(project.rows.flatMap(row => row.agents.map(agent => agent.monkey.key))).size;
+const agentsIn = (project: AreaProject) => new Set([...project.byPath.values()].flatMap(row => row.agents.map(agent => agent.monkey.key))).size;
 
 export function areaFocus(areas: CodeAreas, maps: AreaInput["maps"], id: string): AreaFocus | undefined {
   const project = areas.projects.find(item => id.startsWith(`${item.id}:`));
   if (!project) return undefined;
   const path = id.slice(project.id.length + 1);
-  const row = project.rows.find(item => item.id === id);
+  const row = project.byPath.get(path);
   const map = readyMap(maps, project.id);
   const known = map?.areas.find(area => area.id === path);
   if (!row && !known) return undefined;
@@ -198,7 +199,7 @@ export function areaFocus(areas: CodeAreas, maps: AreaInput["maps"], id: string)
     weights.set(other, (weights.get(other) ?? 0) + link.weight);
   }
   const links = [...weights].map(([other, weight]): AreaLink => ({
-    id: areaId(project.id, other), path: other, weight, agents: project.rows.find(item => item.path === other)?.agents.length ?? 0,
+    id: areaId(project.id, other), path: other, weight, agents: project.byPath.get(other)?.agents.length ?? 0,
   })).sort((a, b) => b.agents - a.agents || b.weight - a.weight || a.path.localeCompare(b.path)).slice(0, LINK_LIMIT);
   return {
     id, projectId: project.id, project: project.name, path,

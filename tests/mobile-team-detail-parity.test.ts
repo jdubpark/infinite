@@ -27,6 +27,7 @@ test("a team rollup hides the total when only unmeasured members ran and lists p
   const empty = { total: totals(0, 0), byProfile: {}, byProvider: {}, unmeasuredMembers: 2 };
   const lines = usageRollupLines(empty, name => name);
   assert.equal(lines.figure, null);
+  assert.equal(lines.missing, "Unmeasured");
   assert.match(lines.unmeasured ?? "", /^2 members unmeasured\./);
   const mixed = usageRollupLines({
     total: totals(3, 6, { configured: 6 }), unmeasuredMembers: 0,
@@ -36,6 +37,31 @@ test("a team rollup hides the total when only unmeasured members ran and lists p
   assert.equal(mixed.figure?.text, "$3.00");
   assert.equal(mixed.unmeasured, null);
   assert.deepEqual(mixed.rows.map(row => row.label), ["OpenCode", "Profile fast", "Profile strong"]);
+});
+
+test("the phone distinguishes incomplete measurement, unavailable usage and missing prices", () => {
+  const priced = totals(2, 2, { configured: 2 });
+  const read = (fields: Record<string, unknown>) => {
+    const rollup = readUsageRollup({ total: priced, unmeasuredMembers: 0, byProvider: { opencode: priced }, ...fields });
+    assert.ok(rollup);
+    return usageRollupLines(rollup, name => name);
+  };
+  assert.equal(read({}).figure?.atLeast, false);
+  const partial = read({ partialMembers: 1 });
+  assert.equal(partial.figure?.atLeast, true);
+  assert.equal(read({ partialMembers: 1, total: totals(0.0012, 1, { configured: 1 }) }).figure?.text, "$0.0012");
+  assert.equal(partial.rows[0]?.figure.atLeast, true);
+  assert.match(partial.unmeasured ?? "", /1 member partially measured/);
+  assert.equal(read({ unmeasuredMembers: 1 }).figure?.atLeast, true);
+  const mixed = read({ unavailable: true, unmeasuredMembers: 1 });
+  assert.equal(mixed.figure?.atLeast, true);
+  assert.match(mixed.unmeasured ?? "", /unavailable/);
+  const unavailable = read({ total: totals(0, 0), byProvider: {}, unmeasuredMembers: 1, unavailable: true });
+  assert.equal(unavailable.figure, null);
+  assert.equal(unavailable.missing, "Usage unavailable");
+  const unpriced = read({ total: totals(0, 2, { unknown: 2 }), partialMembers: 1 });
+  assert.equal(unpriced.figure?.text, "No price available");
+  assert.equal(unpriced.figure?.atLeast, false);
 });
 
 test("a malformed usage payload renders nothing instead of a wrong figure", () => {

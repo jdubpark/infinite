@@ -144,13 +144,13 @@ export function seating(monkeys: readonly Monkey[]): Seating {
   };
 }
 
-export function foldedLine(folded: Pick<Folded, "states">): string {
-  return folded.states.map(item => `${item.count} ${STATE_LABEL[item.state]}`).join(" · ");
+export function foldedLine(folded: Pick<Folded, "states">, separator = " · "): string {
+  return folded.states.map(item => `${item.count} ${STATE_LABEL[item.state]}`).join(separator);
 }
 
 export function foldedLabel(folded: Folded, open: boolean): string {
   const roles = folded.roles.map(item => `${item.count} ${ROLE_NAME[item.role].toLowerCase()}`).join(", ");
-  return `${plural(folded.count, "finished member")}: ${foldedLine(folded)}. ${roles}. ${open ? "Hide them" : "Show them"}`;
+  return `${foldedLine(folded, ", ")}. ${roles}. ${open ? "Hide them" : "Show them"}`;
 }
 
 export type TreeNote = { text: string; hot: boolean };

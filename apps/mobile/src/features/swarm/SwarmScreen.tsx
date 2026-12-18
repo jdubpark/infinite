@@ -87,7 +87,7 @@ export function SwarmScreen({ connection }: { connection: Connection }) {
   const now = Math.max(feed.at, clock);
   const resources = useResources(connection);
   const contextAvailable = me?.capabilities?.swarmContext === 1;
-  const code = useCodeContext(connection, model, view === "graph" && contextAvailable);
+  const code = useCodeContext(connection, model, view === "graph" && contextAvailable && feed.loaded);
   const projectName = (id: string) => me?.projects?.find(project => project.id === id)?.name;
   const context = { teams: feed.teams, projectName: (id: string) => projectName(id) ?? id, now, unread: feed.unread };
   const trees = view === "cards" ? buildTrees(model, context) : [];

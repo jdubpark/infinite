@@ -122,22 +122,21 @@ export function CostLine({ usage }: { usage?: TaskUsage }) {
   return <Text style={t.note}><MoneyText value={usage} /> · {compactTokens(usage.tokens)} tok{usage.attempts > 1 ? ` · ${usage.attempts} attempts` : ""}</Text>;
 }
 
-export function RatingControl({ value, disabled, onRate, busy, error }: { value?: OwnerRating; disabled: boolean; onRate: (score: OwnerRating["score"]) => void; busy: boolean; error: string | null }) {
-  const [submitted, setSubmitted] = useState(busy);
-  const locked = disabled || busy || error === null;
+export function RatingControl({ value, disabled, onRate, busy, error }: { value?: OwnerRating; disabled: boolean; onRate: (score: OwnerRating["score"]) => void; busy: boolean; error: string }) {
+  const locked = disabled || busy;
   return <View style={s.rating}>
     <View style={s.ratingRow} accessibilityRole="radiogroup" accessibilityLabel="Your rating">
       <Text style={t.label}>Your rating</Text>
       <View style={s.ratingButtons}>{([1, 2, 3, 4, 5] as const).map(score => {
         const filled = Boolean(value && score <= value.score);
         return <Pressable key={score} accessibilityRole="radio" accessibilityLabel={`${score} of 5`} accessibilityState={{ selected: value?.score === score, disabled: locked }} disabled={locked}
-          onPress={() => { setSubmitted(true); onRate(score); }} style={({ pressed }) => [s.ratingButton, filled && s.ratingFilled, (locked || pressed) && s.dim]}>
+          onPress={() => onRate(score)} style={({ pressed }) => [s.ratingButton, filled && s.ratingFilled, (locked || pressed) && s.dim]}>
           <Text style={[s.ratingDigit, filled && s.ratingDigitFilled]}>{score}</Text>
         </Pressable>;
       })}</View>
     </View>
     {busy ? <Text style={s.muted}>Recording…</Text> : value ? <Text style={s.muted}>{value.score}/5 · {shortDate(value.at)}</Text> : null}
-    {submitted && error ? error === RATING_UNAVAILABLE ? <Text style={t.note}>{error}</Text> : <Text accessibilityRole="alert" style={t.error}>{error}</Text> : null}
+    {error ? error === RATING_UNAVAILABLE ? <Text style={t.note}>{error}</Text> : <Text accessibilityRole="alert" style={t.error}>{error}</Text> : null}
   </View>;
 }
 

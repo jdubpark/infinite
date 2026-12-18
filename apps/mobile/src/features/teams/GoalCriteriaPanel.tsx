@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Alert, StyleSheet, Text, View } from "react-native";
 import * as Crypto from "expo-crypto";
 import {
@@ -11,10 +11,11 @@ import { Card } from "../../components/Glass";
 import { theme } from "../../theme";
 import { Clamp, Disclosure, Section, t } from "./parts";
 import { CriterionFields, PromoteToggle } from "./GoalCriterionFields";
+import { cycleVerdictDetail } from "./goal-verdicts";
 import { checkDigests, loadGoalRecord, loadGoalVerdicts, sendGoalCorrection } from "./goal-criteria-api";
 import { criteriaCorrections, useCriteriaCorrection, type CorrectionRequest } from "./goal-criteria-requests";
 import {
-  CRITERIA_UNAVAILABLE_NOTE, RECORD_ABSENT_NOTE, VERDICTS_UNAVAILABLE_NOTE, addState, canEditCriterion, criteriaSummary, criterionStatement, editorNeedsPromotion,
+  CRITERIA_UNAVAILABLE_NOTE, RECORD_ABSENT_NOTE, VERDICTS_UNAVAILABLE_NOTE, addState, canEditCriterion, criteriaSummary, criterionNumberError, criterionStatement, editorNeedsPromotion,
   latestVerdictText, loadProblem, sendProblem, verdictRowText, type EditorMode, type LoadProblem,
 } from "./goal-criteria-view";
 
@@ -62,11 +63,16 @@ function CriteriaPanel({ storeKey: key, connection, goalId, stamp, checks, canEd
   const [mode, setMode] = useState<EditorMode | null>(null);
   const [draft, setDraft] = useState<CriterionDraft>(emptyDraft());
   const [promote, setPromote] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const busy = request.inFlightId !== undefined;
   const [error, setError] = useState("");
   const { digests, labels } = useRecordLabels(checks);
   const mounted = useRef(true);
-  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  const confirmation = useRef<symbol | null>(null);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  useLayoutEffect(() => () => { confirmation.current = null; }, [mode, canEdit, request, view?.latestVersion]);
   const receive = useCallback((next: GoalRecordView) => setView(previous => (!previous || next.latestVersion >= previous.latestVersion ? next : previous)), []);
   const fetchRecord = useCallback(async () => {
     try {
@@ -76,29 +82,30 @@ function CriteriaPanel({ storeKey: key, connection, goalId, stamp, checks, canEd
       if (mounted.current) setProblem(loadProblem(failure));
     } finally { if (mounted.current) setLoading(false); }
   }, [connection, goalId, receive]);
-  useEffect(() => { void Promise.resolve().then(fetchRecord); }, [fetchRecord, stamp]);
+  useEffect(() => { void Promise.resolve().then(fetchRecord); }, [fetchRecord, stamp, request.recorded]);
   const load = () => { setLoading(true); void fetchRecord(); };
 
   const locked = busy || Boolean(pending);
   function open(next: EditorMode, value: CriterionDraft) { setMode(next); setDraft(value); setPromote(false); setError(""); }
   async function send(body: CorrectionRequest) {
-    if (busy) return;
-    const started = criteriaCorrections.begin(key, body);
-    setBusy(true); setError("");
+    if (!mounted.current || !canEdit || !criteriaCorrections.begin(key, request, body)) return;
+    setError("");
     try {
-      const { done, ...payload } = started;
+      const { done, ...payload } = body;
       const next = await sendGoalCorrection(connection, goalId, payload);
-      criteriaCorrections.complete(key, started.requestId, `${done} Record version ${next.version}.`);
+      criteriaCorrections.complete(key, body.requestId, `${done} Record version ${next.version}.`);
       if (!mounted.current) return;
       receive(next); setMode(null);
     } catch (failure) {
       const outcome = sendProblem(failure);
-      criteriaCorrections.fail(key, started.requestId, outcome.message, outcome.refused);
+      criteriaCorrections.fail(key, body.requestId, outcome.message, outcome.refused);
       if (mounted.current && outcome.reload) { setMode(current => (current?.kind === "edit" ? null : current)); load(); }
-    } finally { if (mounted.current) setBusy(false); }
+    }
   }
   function save() {
     if (!view || !mode) return;
+    const numberError = criterionNumberError(draft);
+    if (numberError) return setError(numberError);
     const built = mode.kind === "add" ? criterionInput(draft, checks) : editOp(mode.criterion, draft, checks, digests);
     if (built.error !== undefined) return setError(built.error);
     const op: CorrectionOp = "op" in built.value ? built.value : { op: "criterion.add", criterion: built.value };
@@ -107,11 +114,14 @@ function CriteriaPanel({ storeKey: key, connection, goalId, stamp, checks, canEd
     void send({ requestId: Crypto.randomUUID(), version: mode.kind === "edit" ? mode.version : view.latestVersion, ops: ops.value, done: mode.kind === "add" ? "Criterion added." : `Criterion ${mode.criterion.id} updated.` });
   }
   function retire(criterion: RecordCriterion) {
-    if (!view) return;
+    if (!view || mode || locked || !canEdit) return;
+    const token = Symbol();
+    confirmation.current = token;
     Alert.alert(`Retire criterion ${criterion.id}?`, "It stops being checked. The record keeps its history.", [
       { text: "Keep it", style: "cancel" },
       { text: "Retire", style: "destructive", onPress: () => {
-        setMode(null);
+        if (confirmation.current !== token || criteriaCorrections.read(key) !== request) return;
+        confirmation.current = null;
         void send({ requestId: Crypto.randomUUID(), version: view.latestVersion, ops: [{ op: "criterion.retire", id: criterion.id }], done: `Criterion ${criterion.id} retired.` });
       } },
     ]);
@@ -129,7 +139,7 @@ function CriteriaPanel({ storeKey: key, connection, goalId, stamp, checks, canEd
     {active.map(criterion => <CriterionRow key={criterion.id} criterion={criterion} labels={labels}
       actions={canEdit && canEditCriterion(criterion) ? <View style={s.actions}>
         <Button compact secondary title="Edit" accessibilityLabel={`Edit criterion ${criterion.id}`} disabled={locked || Boolean(mode)} onPress={() => open({ kind: "edit", criterion, version: view!.latestVersion }, draftOf(criterion, digests))} />
-        <Button compact secondary destructive title="Retire…" accessibilityLabel={`Retire criterion ${criterion.id}`} disabled={locked} onPress={() => retire(criterion)} />
+        <Button compact secondary destructive title="Retire…" accessibilityLabel={`Retire criterion ${criterion.id}`} disabled={locked || Boolean(mode)} onPress={() => retire(criterion)} />
       </View> : undefined} />)}
     {retired.length ? <Disclosure title={`Retired criteria (${retired.length})`}>
       {retired.map(criterion => <CriterionRow key={criterion.id} criterion={criterion} labels={labels} />)}
@@ -147,62 +157,53 @@ function CriteriaPanel({ storeKey: key, connection, goalId, stamp, checks, canEd
         <Button compact secondary title="Cancel" disabled={busy} onPress={() => { setMode(null); setError(""); }} />
       </View>
     </View> : null}
+    {busy ? <Text style={t.note}>Sending the criteria change…</Text> : null}
     {!busy && request.message ? <Text accessibilityRole={request.recorded ? undefined : "alert"} style={request.recorded ? t.note : t.warning}>{request.message}</Text> : null}
     {pending && !busy ? <Card attention>
       <Text style={t.warning}>Unconfirmed change to the criteria.</Text>
       <View style={s.actions}>
         <Button compact title="Retry same request" disabled={!canEdit} onPress={() => void send(pending)} />
-        <Button compact secondary title="Discard and reload" onPress={() => { criteriaCorrections.clear(key); setMode(null); setError(""); load(); }} />
+        <Button compact secondary title="Discard and reload" onPress={() => {
+          if (!criteriaCorrections.discard(key, request)) return;
+          setMode(null); setError(""); load();
+        }} />
       </View>
     </Card> : null}
     {!canEdit && view ? <Text style={t.note}>An owner can add, edit and retire criteria while the host is reachable.</Text> : null}
   </Section>;
 }
 
-type VerdictResult = { key: string; rows: GoalVerdictView[] | null; problem: LoadProblem | null };
-export function useGoalVerdicts(connection: Connection, goalId: string) {
-  const key = `${connectionKey(connection)}/${goalId}`;
-  const [result, setResult] = useState<VerdictResult>({ key, rows: null, problem: null });
-  const [loading, setLoading] = useState(false);
-  const running = useRef(false);
-  const mounted = useRef(true);
-  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
-  const open = useCallback(async () => {
-    if (running.current) return;
-    running.current = true;
-    setLoading(true);
-    try {
-      const rows = await loadGoalVerdicts(connection, goalId);
-      if (mounted.current) setResult({ key, rows, problem: null });
-    } catch (failure) {
-      const problem = loadProblem(failure);
-      if (mounted.current) setResult(previous => ({ key, rows: previous.key === key ? previous.rows : null, problem }));
-    } finally {
-      running.current = false;
-      if (mounted.current) setLoading(false);
-    }
-  }, [connection, goalId, key]);
-  const current = result.key === key ? result : { key, rows: null, problem: null };
-  return { rows: current.rows, loading, problem: current.problem, open };
-}
-export type GoalVerdicts = ReturnType<typeof useGoalVerdicts>;
+type CycleProps = { connection: Connection; goalId: string; teamId: string; verdictId: string };
 
-export function CycleCriteria({ teamId, verdicts }: { teamId: string; verdicts: GoalVerdicts }) {
-  const [expanded, setExpanded] = useState(false);
-  const row = verdicts.rows?.find(value => value.teamId === teamId);
-  const toggle = () => { if (!expanded) void verdicts.open(); setExpanded(!expanded); };
-  return <Disclosure title="Criteria" expanded={expanded} onToggle={toggle}>
-    {row ? row.detail === "expired" ? <Text style={t.note}>The criteria detail is no longer kept. Only the counts above remain.</Text>
-      : row.criteria.map(item => <View key={item.id} style={s.verdict}>
-        <Text style={t.body}>{verdictRowText(item)}</Text>
-        {item.note ? <Text style={t.note}>Agent note: {item.note}</Text> : null}
-      </View>)
-      : verdicts.loading ? <Text style={t.note}>Loading criteria…</Text>
-        : verdicts.problem?.kind === "unavailable" ? <Text style={t.note}>{VERDICTS_UNAVAILABLE_NOTE}</Text>
-          : verdicts.problem?.kind === "absent" ? <Text style={t.note}>{RECORD_ABSENT_NOTE}</Text>
-            : verdicts.problem ? <Text accessibilityRole="alert" style={t.warning}>{verdicts.problem.message}</Text>
-              : verdicts.rows ? <Text style={t.note}>The host recorded no criteria detail for this cycle.</Text> : null}
-  </Disclosure>;
+export function CycleCriteria(props: CycleProps) {
+  const key = JSON.stringify([connectionKey(props.connection), props.goalId, props.teamId, props.verdictId]);
+  return <Disclosure title="Criteria"><CycleDetail key={key} {...props} /></Disclosure>;
+}
+
+function CycleDetail({ connection, goalId, teamId, verdictId }: CycleProps) {
+  const [result, setResult] = useState<{ row?: GoalVerdictView } | { problem: LoadProblem } | null>(null);
+  useEffect(() => {
+    let active = true;
+    loadGoalVerdicts(connection, goalId).then(rows => {
+      if (active) setResult({ row: cycleVerdictDetail(rows, teamId, verdictId) });
+    }, failure => {
+      if (active) setResult({ problem: loadProblem(failure) });
+    });
+    return () => { active = false; };
+  }, [connection, goalId, teamId, verdictId]);
+
+  if (!result) return <Text style={t.note}>Loading criteria…</Text>;
+  if ("problem" in result) {
+    if (result.problem.kind === "unavailable") return <Text style={t.note}>{VERDICTS_UNAVAILABLE_NOTE}</Text>;
+    if (result.problem.kind === "absent") return <Text style={t.note}>{RECORD_ABSENT_NOTE}</Text>;
+    return <Text accessibilityRole="alert" style={t.warning}>{result.problem.message}</Text>;
+  }
+  if (!result.row) return <Text style={t.note}>No detail was returned for this verdict.</Text>;
+  if (result.row.detail === "expired") return <Text style={t.note}>The criteria detail is no longer kept. Only the counts above remain.</Text>;
+  return <>{result.row.criteria.map(item => <View key={item.id} style={s.verdict}>
+    <Text style={t.body}>{verdictRowText(item)}</Text>
+    {item.note ? <Text style={t.note}>Agent note: {item.note}</Text> : null}
+  </View>)}</>;
 }
 
 const s = StyleSheet.create({

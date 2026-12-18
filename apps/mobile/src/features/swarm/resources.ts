@@ -22,7 +22,7 @@ export function resourceLine(value: MachineResources): ResourceLine {
     { key: "cpu", text: cpu === null ? "CPU unavailable" : `CPU ${cpu}%`, high: cpu !== null && cpu >= RESOURCE_HIGH },
     { key: "memory", text: memory === null ? "Memory unavailable" : `Memory ${memory}%`, high: memory !== null && memory >= RESOURCE_HIGH },
   ];
-  if (sessions !== undefined) parts.push({ key: "sessions", text: `${sessions} ${sessions === 1 ? "session" : "sessions"} running`, high: false });
+  if (sessions !== undefined) parts.push({ key: "sessions", text: `${sessions} ${sessions === 1 ? "session" : "sessions"}`, high: false });
   const spoken = [
     cpu === null ? "CPU use unavailable" : `CPU ${cpu} percent used`,
     memory === null ? "memory use unavailable" : `memory ${memory} percent used`,

@@ -8,6 +8,7 @@ export type ContextEditor = {
   base: ProjectContext;
   draft: string;
   saving: boolean;
+  invalidated?: boolean;
   conflict?: ProjectContext | "loading";
   error?: string;
 };
@@ -21,10 +22,11 @@ export function startingContext(context: string | undefined) {
 }
 
 export function openEditor(base: ProjectContext): ContextEditor {
-  return { base, draft: base.text, saving: false };
+  return { base, draft: base.text, saving: false, invalidated: base.binding === "review-required" };
 }
 
 export function edit(state: ContextEditor, text: string): ContextEditor {
+  if (state.invalidated || state.saving) return state;
   return { ...state, draft: text.slice(0, CONTEXT_LIMIT), error: undefined };
 }
 
@@ -33,7 +35,7 @@ export function isDirty(state: ContextEditor) {
 }
 
 export function canSave(state: ContextEditor, online: boolean) {
-  return online && !state.saving && state.conflict === undefined && isDirty(state);
+  return online && !state.invalidated && !state.saving && state.conflict === undefined && isDirty(state);
 }
 
 export function beginSave(state: ContextEditor): { state: ContextEditor; body: { text: string; expectedVersion: number } } {
@@ -50,8 +52,22 @@ export function refusalMessage(refusal: Refusal) {
   return refusal.message || "Could not save project context.";
 }
 
+function bindingRequiresReview(state: ContextEditor, latest: ProjectContext) {
+  return state.invalidated || latest.binding === "review-required" || latest.binding !== state.base.binding;
+}
+
 export function conflictLoaded(state: ContextEditor, latest: ProjectContext): ContextEditor {
-  return { ...state, conflict: latest };
+  if (bindingRequiresReview(state, latest)) {
+    return { ...state, saving: false, invalidated: true, conflict: undefined, error: undefined };
+  }
+  return { ...state, saving: false, conflict: latest };
+}
+
+export function checkBeforeSave(state: ContextEditor, latest: ProjectContext): ContextEditor {
+  if (latest.version !== state.base.version || bindingRequiresReview(state, latest)) {
+    return conflictLoaded(state, latest);
+  }
+  return state;
 }
 
 export function conflictUnavailable(state: ContextEditor, message: string): ContextEditor {

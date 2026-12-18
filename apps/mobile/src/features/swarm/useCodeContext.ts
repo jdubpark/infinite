@@ -1,38 +1,36 @@
-import { useMemo, useRef } from "react";
+import { useLayoutEffect, useMemo, useSyncExternalStore } from "react";
+import { useIsFocused } from "expo-router";
 import type { SwarmModel } from "@infinite/attention/swarm";
-import { connectionKey, type Connection } from "../../api/client";
+import type { Connection } from "../../api/client";
+import { inForeground, onForegroundChange } from "../../api/foreground";
 import { usePoll } from "../../api/usePoll";
-import { NOT_SHARED, readCodeMap, readResources, readSessionContext, readTeamContext, type Shared } from "./api";
-import { contextPlan, nextBatch, teamTouches, type CodeMap, type SessionTouches, type TeamTouches } from "./areas";
+import { readCodeMap, readResources, readSessionContext, readTeamContext } from "./api";
+import { contextPlan, teamTouches, type CodeMap, type SessionTouches } from "./areas";
+import { createContextFeed, NOT_SHARED, type ContextKind, type Shared } from "./context-feed";
 import type { MachineResources } from "./resources";
 
 const MAP_MS = 60_000;
 const CONTEXT_MS = 10_000;
 const RESOURCES_MS = 5_000;
-const TEAM_BATCH = 4;
-const SESSION_BATCH = 3;
-const NO_MAPS: Record<string, CodeMap> = {};
-const NO_TOUCHES: Record<string, SessionTouches> = {};
-const unshared = new Set<string>();
 
-type Round<T> = { values: Record<string, T>; failed: boolean; refused: number; asked: number };
-
-async function readRound<T>(machine: string, ids: readonly string[], kind: string, read: (id: string) => Promise<Shared<T>>, previous: Record<string, T>, wanted: readonly string[]): Promise<Round<T>> {
-  const values: Record<string, T> = {};
-  for (const id of wanted) if (previous[id] !== undefined) values[id] = previous[id];
-  let failed = false, refused = 0;
-  await Promise.all(ids.map(async id => {
-    const key = `${machine}/${kind}/${id}`;
-    if (unshared.has(key)) { refused++; return; }
-    try {
-      const value = await read(id);
-      if (value === NOT_SHARED) { unshared.add(key); refused++; delete values[id]; return; }
-      values[id] = value;
-    } catch {
-      failed = true;
-    }
-  }));
-  return { values, failed, refused, asked: ids.length };
+function useContextFeed<T extends object>(connection: Connection, enabled: boolean, kind: ContextKind, ids: readonly string[], read: (connection: Connection, id: string) => Promise<Shared<T>>) {
+  const feed = useMemo(() => createContextFeed<T>(kind, id => read(connection, id)), [connection, kind, read]);
+  const focused = useIsFocused();
+  useLayoutEffect(() => {
+    feed.setWanted(enabled ? ids : []);
+  }, [feed, enabled, ids]);
+  useLayoutEffect(() => {
+    if (!enabled || !focused) return;
+    feed.setActive(inForeground());
+    const remove = onForegroundChange(feed.setActive);
+    return () => {
+      feed.setActive(false);
+      remove();
+    };
+  }, [feed, enabled, focused]);
+  const poll = usePoll(feed.refresh, kind === "map" ? MAP_MS : CONTEXT_MS, [feed, enabled]);
+  const snapshot = useSyncExternalStore(feed.subscribe, feed.snapshot);
+  return { ...snapshot, reading: poll.loading, failing: snapshot.failed || poll.stale };
 }
 
 export function useResources(connection: Connection): MachineResources | typeof NOT_SHARED | undefined {
@@ -49,47 +47,16 @@ export type CodeContext = {
 };
 
 export function useCodeContext(connection: Connection, model: SwarmModel, enabled: boolean): CodeContext {
-  const machine = connectionKey(connection);
   const plan = useMemo(() => contextPlan(model), [model]);
-  const projectKey = enabled ? plan.projects.join("\n") : "";
-  const teamKey = enabled ? plan.teams.join("\n") : "";
-  const sessionKey = enabled ? plan.sessions.join("\n") : "";
-  const maps = useRef<Record<string, CodeMap>>({});
-  const teams = useRef<Record<string, TeamTouches>>({});
-  const sessions = useRef<Record<string, SessionTouches>>({});
-  const offsets = useRef({ teams: 0, sessions: 0 });
-
-  const mapPoll = usePoll(async () => {
-    const ids = projectKey ? projectKey.split("\n") : [];
-    const round = await readRound(machine, ids, "map", id => readCodeMap(connection, id), maps.current, ids);
-    maps.current = round.values;
-    return round;
-  }, MAP_MS, [connection, machine, projectKey]);
-
-  const contextPoll = usePoll(async () => {
-    const teamIds = teamKey ? teamKey.split("\n") : [], sessionIds = sessionKey ? sessionKey.split("\n") : [];
-    const teamBatch = nextBatch(teamIds, offsets.current.teams, TEAM_BATCH), sessionBatch = nextBatch(sessionIds, offsets.current.sessions, SESSION_BATCH);
-    offsets.current = { teams: teamBatch.offset, sessions: sessionBatch.offset };
-    const [teamRound, sessionRound] = await Promise.all([
-      readRound(machine, teamBatch.batch, "team", id => readTeamContext(connection, id), teams.current, teamIds),
-      readRound(machine, sessionBatch.batch, "session", id => readSessionContext(connection, id), sessions.current, sessionIds),
-    ]);
-    teams.current = teamRound.values;
-    sessions.current = sessionRound.values;
-    return {
-      touches: { ...sessionRound.values, ...teamTouches(Object.values(teamRound.values)) },
-      failed: teamRound.failed || sessionRound.failed, refused: teamRound.refused + sessionRound.refused, asked: teamRound.asked + sessionRound.asked,
-    };
-  }, CONTEXT_MS, [connection, machine, teamKey, sessionKey]);
-
-  const mapRound = mapPoll.data, contextRound = contextPoll.data;
-  if (!enabled) return { maps: NO_MAPS, touches: NO_TOUCHES, reading: false, failing: false, unshared: false };
-  const asked = (mapRound?.asked ?? 0) + (contextRound?.asked ?? 0), refused = (mapRound?.refused ?? 0) + (contextRound?.refused ?? 0);
+  const maps = useContextFeed(connection, enabled, "map", plan.projects, readCodeMap);
+  const teams = useContextFeed(connection, enabled, "team", plan.teams, readTeamContext);
+  const sessions = useContextFeed(connection, enabled, "session", plan.sessions, readSessionContext);
+  const touches = useMemo(() => ({ ...sessions.values, ...teamTouches(Object.values(teams.values)) }), [sessions.values, teams.values]);
+  const wanted = maps.wanted + teams.wanted + sessions.wanted;
   return {
-    maps: mapRound?.values ?? NO_MAPS,
-    touches: contextRound?.touches ?? NO_TOUCHES,
-    reading: mapPoll.loading || contextPoll.loading,
-    failing: Boolean(mapRound?.failed || contextRound?.failed) || mapPoll.stale || contextPoll.stale,
-    unshared: asked > 0 && refused === asked,
+    maps: maps.values, touches,
+    reading: enabled && (maps.reading || teams.reading || sessions.reading),
+    failing: enabled && (maps.failing || teams.failing || sessions.failing),
+    unshared: enabled && wanted > 0 && maps.refused + teams.refused + sessions.refused === wanted,
   };
 }

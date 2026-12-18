@@ -1,4 +1,4 @@
-import type { AssessedState, ComposedState, GoalAssessment, VerdictCounts } from "../../api/client";
+import type { AssessedState, ComposedState, GoalAssessment, GoalVerdictView, VerdictCounts } from "../../api/client";
 import type { GoalCycle, GoalResult, ProductGoal } from "./model";
 
 export const ASSESSMENT_LABEL = "Agent assessment, provisional";
@@ -22,3 +22,7 @@ export function outcomeParts(input: { provisional: boolean; stopped: boolean; ro
 }
 export const awaitsProvisionalAnswer = (goal: Pick<AssessedGoal, "stopReason" | "status" | "cycles">) =>
   goal.stopReason === "provisional-met" && goal.status !== "achieved" && newestVerdictId(goal.cycles) !== undefined;
+
+export function cycleVerdictDetail(rows: readonly GoalVerdictView[], teamId: string, verdictId: string) {
+  return rows.find(row => row.teamId === teamId && row.verdictId === verdictId);
+}

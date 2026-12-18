@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  CONTEXT_LIMIT, NO_STARTING_CONTEXT, beginSave, canSave, conflictLoaded, conflictMessage, conflictUnavailable, edit, isDirty, keepMine,
+  CONTEXT_LIMIT, NO_STARTING_CONTEXT, beginSave, canSave, checkBeforeSave, conflictLoaded, conflictMessage, conflictUnavailable, edit, isDirty, keepMine,
   openEditor, refusalMessage, remaining, saveRefused, startingContext, takeLatest,
 } from "../apps/mobile/src/features/session/contextModel.ts";
 import { REFRESH_UNAVAILABLE, canRefresh, refreshErrorMessage, refreshLabel } from "../apps/mobile/src/features/create/sourceRefresh.ts";
@@ -101,4 +101,22 @@ test("a relay refusal reads as not available yet, and every host refusal keeps t
   assert.equal(refreshErrorMessage({ status: 404, code: "Unknown project", message: "Unknown project" }), "Unknown project");
   assert.equal(refreshErrorMessage({ status: 403, code: "forbidden", message: "Owner access required" }), "Owner access required");
   assert.equal(refreshErrorMessage({ message: "Machine request failed." }), "Machine request failed.");
+});
+
+test("a repository change invalidates a draft even at the same version and on conflict reload", () => {
+  const saving = beginSave(edit(openEditor(base), "Only for A")).state;
+  const review = { version: 3, text: "", binding: "review-required" as const };
+  assert.equal(checkBeforeSave(saving, base).saving, true);
+  const newer = { version: 4, text: "New text" };
+  assert.deepEqual(checkBeforeSave(saving, newer).conflict, newer);
+  for (const blocked of [checkBeforeSave(saving, review), conflictLoaded(saveRefused(saving, { status: 409, message: "" }), review)]) {
+    assert.equal(blocked.saving, false);
+    assert.equal(blocked.draft, "Only for A");
+    assert.equal(blocked.conflict, undefined);
+    assert.equal(canSave(keepMine(blocked), true), false);
+    assert.equal(canSave(edit(blocked, "Changed"), true), false);
+    assert.equal(canSave(conflictLoaded(blocked, newer), true), false);
+  }
+  assert.equal(canSave(edit(openEditor(review), "New"), true), false);
+  assert.equal(canSave(edit(openEditor(newer), "New"), true), true);
 });

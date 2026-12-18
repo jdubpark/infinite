@@ -24,7 +24,7 @@ import { CurveRow } from "./GoalCurves";
 import { CostLine, MoneyText } from "../cost/parts";
 import { TeamUsageCard } from "./TeamUsage";
 import { ASSESSMENT_LABEL, awaitsProvisionalAnswer, countsText, newestVerdictId, outcomeParts, ownerOutcomeLabel, resultText, type AssessedGoal } from "./goal-verdicts";
-import { CycleCriteria, GoalCriteriaPanel, useGoalVerdicts, type GoalVerdicts } from "./GoalCriteriaPanel";
+import { CycleCriteria, GoalCriteriaPanel } from "./GoalCriteriaPanel";
 import { missionExtendChoices } from "../board/model";
 
 export function GoalDetail({ connection, id }: { connection: Connection; id: string }) {
@@ -41,7 +41,6 @@ export function GoalDetail({ connection, id }: { connection: Connection; id: str
   const activeTeam = active.data?.id === activeId ? active.data : null;
   const [direction, setDirection] = useState("");
   const [extendOpen, setExtendOpen] = useState(false);
-  const verdicts = useGoalVerdicts(connection, id);
   const [dockHeight, setDockHeight] = useState(0);
   const request = useRunRequest<ProductGoal>(connection, `${machine}/goal/${id}`, {
     accepted: (result, sent) => { setRecorded(result); if (sent.path.endsWith("/steer")) setDirection(""); poll.refresh(); },
@@ -156,7 +155,7 @@ export function GoalDetail({ connection, id }: { connection: Connection; id: str
           <RunPill label={TEAM_LABELS[cycle.status as TeamStatus] ?? cycle.status} tone={cycle.status in TEAM_LABELS ? teamTone(cycle.status as TeamStatus) : "muted"} />
           <Text style={t.note}>Goal revision {cycle.goalRevision} · {cycle.memberCount} members · {shortDate(cycle.startedAt)}</Text>
           {cycle.reason ? <Clamp text={cycle.reason} lines={3} /> : null}
-          {cycle.assessment ? <CycleAssessment assessment={cycle.assessment} teamId={cycle.teamId} verdicts={verdicts} /> : null}
+          {cycle.assessment ? <CycleAssessment assessment={cycle.assessment} teamId={cycle.teamId} connection={connection} goalId={id} /> : null}
           {cycle.branch ? <Text selectable style={t.mono}>{cycle.branch}</Text> : null}
           <Button compact title="Review team" secondary onPress={() => openTeam(cycle.teamId)} />
         </View>) : <Text style={t.note}>No earlier cycles recorded.</Text>}
@@ -221,12 +220,12 @@ export function GoalDetail({ connection, id }: { connection: Connection; id: str
   </View>;
 }
 
-function CycleAssessment({ assessment, teamId, verdicts }: { assessment: GoalAssessment; teamId: string; verdicts: GoalVerdicts }) {
+function CycleAssessment({ assessment, teamId, connection, goalId }: { assessment: GoalAssessment; teamId: string; connection: Connection; goalId: string }) {
   return <View style={s.record}>
     <Text style={t.strong}>{ASSESSMENT_LABEL}</Text>
     <Text style={t.body}>{resultText(assessment)}</Text>
     <Text style={t.note}>{countsText(assessment.counts)}</Text>
-    <CycleCriteria teamId={teamId} verdicts={verdicts} />
+    <CycleCriteria connection={connection} goalId={goalId} teamId={teamId} verdictId={assessment.verdictId} />
   </View>;
 }
 

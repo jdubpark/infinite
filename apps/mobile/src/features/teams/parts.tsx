@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { ActivityIndicator, Alert, Linking, Pressable, StyleSheet, Text, TextInput, View } from "react-native";
 import { PROVIDER_NAMES, type Provider } from "@infinite/attention";
+import { ago } from "../../api/client";
 import { Button } from "../../components/Button";
 import { FloatingNotice } from "../../components/FloatingNotice";
 import { Chip, GlassButton } from "../../components/Glass";
@@ -9,6 +10,7 @@ import type { StatusKind } from "../../status";
 import { theme } from "../../theme";
 import { MicButton } from "../../dictation/DictationControls";
 import type { Dictation } from "../../dictation/useDictation";
+import { LINEAR_STATUS_LABELS, linearCheckedLine, linearIssueDescription, linearIssueLink } from "./linear-model";
 import { evaluatorOverlapText, profileSetting, type LinearTracking, type ModelProfile, type TeamLineup, type Tone } from "./model";
 import type { RunRequestControl } from "./useRunRequest";
 
@@ -101,6 +103,22 @@ export function LinearChip({ tracking, fresh }: { tracking?: LinearTracking; fre
     accessibilityLabel={`Linear ${label}${issue ? `, ${issue.state.name}` : ""}${status}${issue ? `: ${issue.title}` : ""}${tracking.reason ? `. ${tracking.reason}` : ""}`} />;
 }
 
+export function LinearIssueDetail({ tracking, fresh }: { tracking?: LinearTracking; fresh: boolean }) {
+  const issue = tracking?.issue;
+  if (!tracking || !issue) return null;
+  const description = linearIssueDescription(tracking);
+  const link = linearIssueLink(tracking);
+  return <Disclosure title={`Linear issue ${issue.identifier}`}>
+    <Text selectable style={t.strong}>{issue.title}</Text>
+    <Text style={t.note}>{LINEAR_STATUS_LABELS[tracking.status]} · Linear state {issue.state.name} · {linearCheckedLine(tracking, !fresh, at => ago(at))}</Text>
+    {description ? <Clamp text={description} lines={8} /> : <Text style={t.note}>The issue has no description.</Text>}
+    <Text style={t.note}>Linear workflow state is separate from execution and product outcomes. Infinite does not change it automatically.</Text>
+    {link ? <Pressable accessibilityRole="link" accessibilityLabel={`Open ${issue.identifier} in Linear`} onPress={() => void Linking.openURL(link)} hitSlop={8} style={s.more}>
+      <Text style={s.moreText}>Open in Linear</Text>
+    </Pressable> : null}
+  </Disclosure>;
+}
+
 export function RequestStatus({ request, canRetry, bottom = 0 }: { request: RunRequestControl; canRetry: boolean; bottom?: number }) {
   const pending = request.pending;
   useEffect(() => {
@@ -170,9 +188,9 @@ const s = StyleSheet.create({
   sectionHead: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 },
   heading: { fontSize: 13, fontWeight: "700", color: theme.colors.ink },
   count: { fontWeight: "400", color: theme.colors.mutedInk },
-  more: { paddingVertical: 4, alignSelf: "flex-start" },
+  more: { minHeight: 32, justifyContent: "center", alignSelf: "flex-start" },
   moreText: { fontSize: 13, fontWeight: "600", color: theme.colors.forest },
-  disclosure: { flexDirection: "row", alignItems: "center", gap: 6, minHeight: 40 },
+  disclosure: { flexDirection: "row", alignItems: "center", gap: 6, minHeight: 44 },
   disclosureText: { fontSize: 13, fontWeight: "600", color: theme.colors.secondaryInk },
   disclosed: { gap: 6, paddingBottom: 6 },
   lineup: { gap: 2 },

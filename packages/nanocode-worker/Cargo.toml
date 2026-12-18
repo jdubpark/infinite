@@ -1,0 +1,23 @@
+[package]
+name = "infinite-nanocode-worker"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "infinite-nanocode-worker"
+path = "src/main.rs"
+
+[dependencies]
+nanocode = { git = "https://github.com/nanocodexyz/nanocode.git", rev = "9991007c5", default-features = false, features = ["codex", "code-mode", "local-cells"] }
+nanocode-backend-codex = { git = "https://github.com/nanocodexyz/nanocode.git", rev = "9991007c5" }
+nanocode-backend-codex-client = { git = "https://github.com/nanocodexyz/nanocode.git", rev = "9991007c5" }
+nanocode-code-mode = { git = "https://github.com/nanocodexyz/nanocode.git", rev = "9991007c5", features = ["local-cells"] }
+nanocode-executor = { git = "https://github.com/nanocodexyz/nanocode.git", rev = "9991007c5" }
+nanocode-http = { git = "https://github.com/nanocodexyz/nanocode.git", rev = "9991007c5" }
+nanocode-sync = { git = "https://github.com/nanocodexyz/nanocode.git", rev = "9991007c5" }
+nanocode-tool-contracts = { git = "https://github.com/nanocodexyz/nanocode.git", rev = "9991007c5" }
+nanocode-tool-runtime = { git = "https://github.com/nanocodexyz/nanocode.git", rev = "9991007c5" }
+nanocode-types-core = { git = "https://github.com/nanocodexyz/nanocode.git", rev = "9991007c5" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

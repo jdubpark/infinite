@@ -344,6 +344,12 @@ export class TeamStepper {
               member.status = "stopped";
               if (this.host.memberStopped(stored, member, "no-report")) { this.host.save(stored); continue; }
               const read = member.role === "scout" && this.host.readPool.findMemberStep(run, member.memberId);
+              if (state.executionLost) {
+                const lostText = `Member ${member.memberId} lost its Sprite exec session. ${state.executionLost.reason}`;
+                member.stoppedReason = lostText; runEvent(run, lostText);
+                if (read) { this.host.readPool.failMemberStep(stored, member.memberId, lostText); this.host.save(stored); continue; }
+                this.host.block(stored, new TeamError(409, "sprite-execution-lost", lostText), member); return;
+              }
               if (read) {
                 const task = member.taskId && this.host.readPool.findScoutTask(stored, member.taskId);
                 if (task && this.host.readPool.canRetry(stored, member.memberId)) {

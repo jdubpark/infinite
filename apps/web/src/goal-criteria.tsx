@@ -3,14 +3,14 @@ import { Plus, RefreshCw, X } from "lucide-react";
 import { ApiError, useApi } from "./api";
 import { useMachines } from "./machines";
 import { requestStore } from "./requests";
-import { CRITERIA_LIMITS, RUBRIC_ITEMS, checkText, commandDigest, commandKey, commandText, correctionOps, criterionInput, draftNeedsPromotion, draftOf, editOp, emptyDraft, isRefusal, kindLabels, objectiveRefusal, pinLines, thresholdText,
-  type Correction, type CorrectionOp, type CriterionDraft, type CriterionKind, type GoalRecordView, type RecordCriterion, type TeamCommand } from "./goal-criteria-model";
+import { CRITERIA_LIMITS, CRITERION_STATE_LABELS, RUBRIC_ITEMS, checkText, commandDigest, commandKey, commandText, correctionOps, criterionInput, draftNeedsPromotion, draftOf, editOp, emptyDraft, isRefusal, kindLabels, objectiveRefusal, pinLines, thresholdText,
+  type Correction, type CorrectionOp, type CriteriaCommand as TeamCommand, type CriterionDraft, type CriterionKind, type GoalRecordView, type RecordCriterion } from "@infinite/attention";
 
 type CorrectionRequest = Correction & { done: string };
 const corrections = requestStore<CorrectionRequest, { version: number }>();
 export function clearCriteriaRequests(machine: string) { corrections.clearMachine(machine); }
 const PIN_NOTE = "One repository-relative file per line, up to 8. The host records each file’s contents at the tip of the base branch, so later changes to a pinned file are visible. Pins need a GitHub workspace; a workspace opened from a local folder cannot pin files.";
-const stateLabels = { met: "Met", "not-met": "Not met", inconclusive: "Inconclusive", "pending-owner": "Waiting for you" } as const;
+export const browserSha256 = async (text: string) => [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)))].map(byte => byte.toString(16).padStart(2, "0")).join("");
 
 export function CriterionFields({ id, draft, checks, editing, change }: { id: string; draft: CriterionDraft; checks: readonly TeamCommand[]; editing?: boolean; change: (next: CriterionDraft) => void }) {
   const set = (values: Partial<CriterionDraft>) => change({ ...draft, ...values });
@@ -57,7 +57,7 @@ export function CreateCriteria({ drafts, checks, promote, pending, change, chang
 
 function CriterionRow({ criterion, labels, actions }: { criterion: RecordCriterion; labels: ReadonlyMap<string, string>; actions?: ReactNode }) {
   return <li className="goal-criterion">
-    <div className="goal-criterion-head"><code>{criterion.id}</code>{criterion.origin === "derived" && <span className="quiet">derived</span>}{criterion.latest && <span className="quiet">Latest: {stateLabels[criterion.latest.state]}</span>}{actions}</div>
+    <div className="goal-criterion-head"><code>{criterion.id}</code>{criterion.origin === "derived" && <span className="quiet">derived</span>}{criterion.latest && <span className="quiet">Latest: {CRITERION_STATE_LABELS[criterion.latest.state]}</span>}{actions}</div>
     <p className="team-prose">{criterion.id === "c0" ? "The goal’s success criteria text" : criterion.statement}</p>
     <p className="quiet">{checkText(criterion.check, labels)} · {thresholdText(criterion.threshold)}</p>
     {(criterion.pinned?.length ?? 0) > 0 && <p className="quiet">Pinned: {criterion.pinned!.map(pin => <code key={pin.path}>{pin.path}</code>)}</p>}
@@ -94,7 +94,7 @@ export function GoalCriteriaPanel({ goalId, stamp, checks, canEdit }: { goalId: 
   const checksKey = JSON.stringify(checks);
   useEffect(() => {
     let live = true;
-    void Promise.all(checks.map(async run => [commandKey(run), await commandDigest(run)] as const)).then(pairs => { if (live) setDigests(new Map(pairs)); }).catch(() => undefined);
+    void Promise.all(checks.map(async run => [commandKey(run), await commandDigest(run, browserSha256)] as const)).then(pairs => { if (live) setDigests(new Map(pairs)); }).catch(() => undefined);
     return () => { live = false; };
   }, [checksKey]);
   const labels = new Map(checks.map(run => [digests.get(commandKey(run)) ?? "", commandText(run)]));

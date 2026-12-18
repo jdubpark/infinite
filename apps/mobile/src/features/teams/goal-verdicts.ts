@@ -2,10 +2,8 @@ import type { AssessedState, ComposedState, GoalAssessment, VerdictCounts } from
 import type { GoalCycle, GoalResult, ProductGoal } from "./model";
 
 export const ASSESSMENT_LABEL = "Agent assessment, provisional";
-export const REMOTE_CRITERIA_NOTE = "Per-criterion verdict details are unavailable over remote access. View them in the web client or with infinite goal verdicts.";
 export const ASSESSED_LABELS: Record<AssessedState, string> = { met: "Met", "not-met": "Not met", inconclusive: "Inconclusive" };
 export type AssessedGoal = Omit<ProductGoal, "cycles" | "outcomes"> & {
-  stopReason?: "deadline" | "member-limit" | "provisional-met";
   cycles: (GoalCycle & { assessment?: GoalAssessment })[];
   outcomes: { result: GoalResult; summary: string; evidence: string; at: string; revision: number; verdictId?: string }[];
 };

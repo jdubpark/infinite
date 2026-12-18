@@ -150,6 +150,7 @@ export type ProductGoal = {
   nonGoals: string[]; allowedPaths: string[]; evidence: string[];
   maxRuns?: number; standing?: GoalStanding; maxMinutes: number; maxMembers: number; parallelism: number;
   revision: number; status: GoalStatus; reason?: string; createdAt: string; updatedAt: string; deadlineAt: string;
+  ceilingAt?: string; stopReason?: "deadline" | "member-limit" | "provisional-met";
   lineup: TeamLineup; linear?: LinearTracking; activeTeamId?: string; cycles: GoalCycle[]; memberCount: number;
   steering: { text: string; revision: number; at: string }[]; events: { at: string; text: string }[];
   outcomes: { result: GoalResult; summary: string; evidence: string; at: string; revision: number }[];
@@ -348,7 +349,14 @@ export function goalControls(goal: ProductGoal, role: DeviceRole | undefined, fr
     resume: owns && goal.status === "paused" && (Boolean(goal.standing) || now < Date.parse(goal.deadlineAt)),
     cancel: owns,
     outcome: acts && goalStopped(goal),
+    extend: owns && goalExtendable(goal),
   };
+}
+
+export function goalExtendable(goal: Pick<ProductGoal, "status" | "stopReason" | "standing" | "activeTeamId">) {
+  const timeStopped = goal.status === "limit-reached" && goal.stopReason === "deadline";
+  if (!timeStopped && !["running", "needs-input", "paused"].includes(goal.status)) return false;
+  return !(goal.standing && !goal.activeTeamId);
 }
 
 export function lines(value: string) {

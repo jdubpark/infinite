@@ -4,7 +4,7 @@ import {
   CONTEXT_LIMIT, NO_STARTING_CONTEXT, beginSave, canSave, conflictLoaded, conflictMessage, conflictUnavailable, edit, isDirty, keepMine,
   openEditor, refusalMessage, remaining, saveRefused, startingContext, takeLatest,
 } from "../apps/mobile/src/features/session/contextModel.ts";
-import { REFRESH_UNAVAILABLE, refreshErrorMessage, refreshLabel } from "../apps/mobile/src/features/create/sourceRefresh.ts";
+import { REFRESH_UNAVAILABLE, canRefresh, refreshErrorMessage, refreshLabel } from "../apps/mobile/src/features/create/sourceRefresh.ts";
 
 const base = { version: 3, text: "Use pnpm." };
 
@@ -86,11 +86,19 @@ test("other refusals keep the edit and show the host's reason or the relay refus
   assert.equal(edit(denied, "Mine!").error, undefined);
 });
 
-test("source refresh matches the web's labels and names a remote refusal calmly", () => {
+test("source refresh is offered only for GitHub-sourced projects, with the web's labels", () => {
+  assert.equal(canRefresh({ mode: "github" }), true);
+  assert.equal(canRefresh({ mode: "laptop" }), false);
+  assert.equal(canRefresh(undefined), false);
   assert.equal(refreshLabel(false), "Refresh from GitHub");
   assert.equal(refreshLabel(true), "Refreshing…");
-  assert.equal(refreshErrorMessage({ status: 403, message: "This endpoint is unavailable through remote machine access" }), REFRESH_UNAVAILABLE);
-  assert.equal(refreshErrorMessage({ status: 404, message: "Endpoint not found" }), REFRESH_UNAVAILABLE);
-  assert.equal(refreshErrorMessage({ status: 409, message: "A session is running." }), "A session is running.");
+});
+
+test("a relay refusal reads as not available yet, and every host refusal keeps the host's own text", () => {
+  assert.equal(refreshErrorMessage({ status: 403, code: "remote-endpoint-denied", message: "This endpoint is unavailable through remote machine access" }), REFRESH_UNAVAILABLE);
+  assert.equal(refreshErrorMessage({ status: 404, code: "route-not-found", message: "Endpoint not found" }), REFRESH_UNAVAILABLE);
+  assert.equal(refreshErrorMessage({ status: 409, code: "not-github", message: "This project follows the laptop, not GitHub." }), "This project follows the laptop, not GitHub.");
+  assert.equal(refreshErrorMessage({ status: 404, code: "Unknown project", message: "Unknown project" }), "Unknown project");
+  assert.equal(refreshErrorMessage({ status: 403, code: "forbidden", message: "Owner access required" }), "Owner access required");
   assert.equal(refreshErrorMessage({ message: "Machine request failed." }), "Machine request failed.");
 });

@@ -48,7 +48,7 @@ test("a rating requires a task revision and a receipt for that task, revision an
   assert.equal(ratingConfirmed(target, request, receipt), true);
 });
 
-test("after a lost response the phone retries across remounts and starts a new request for a replacement task", t => {
+test("after a lost response the phone retries across remounts and starts a new request for a replacement task", async t => {
   if (typeof nodeModule.registerHooks !== "function") return t.skip("module.registerHooks requires Node 22.15+");
   const hooks = nodeModule.registerHooks({
     resolve(specifier, context, next) {

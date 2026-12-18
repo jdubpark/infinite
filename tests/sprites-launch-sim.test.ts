@@ -6,16 +6,24 @@ import test, { type TestContext } from "node:test";
 import { Notifier } from "../packages/host/src/notifier.js";
 import { PushStore, type PushMessage } from "../packages/host/src/push.js";
 import { SpriteAlertFeed } from "../packages/host/src/sprites/alerts.js";
+import { CODEX_EXEC_ARGV } from "../packages/host/src/sprites/launch-spec.js";
 import { SpriteLaunches } from "../packages/host/src/sprites/launch-operation.js";
 import { launchId, SpriteLaunchStore, type LaunchOperation, type LaunchOwner } from "../packages/host/src/sprites/launch-store.js";
 import type { SpriteLedger } from "../packages/host/src/sprites/ledger.js";
 import { SpriteSweep } from "../packages/host/src/sprites/sweep.js";
 import { writeSealed } from "../packages/host/src/vault.js";
-import { fixture, publicOnly, request, seed, token } from "./sprite-launch-fake.js";
+import { fixture, publicOnly, request as runnerRequest, seed, token } from "./sprite-launch-fake.js";
 
-type Invariant = "one-fork" | "durable-phase" | "recovery-barrier" | "quarantine-hold";
+type Invariant = "one-fork" | "durable-phase" | "recovery-barrier" | "quarantine-hold" | "runner-free";
+type Kind = "runner" | "codex";
 const phases = ["reserved", "forked", "seeded", "written", "started", "failed"] as const;
 const crash = new Error("power loss");
+
+function request(source: string, memberId = "member", kind: Kind = "runner") {
+  const input = runnerRequest(source, memberId);
+  if (kind === "codex") input.spec = { ...input.spec, argv: [...CODEX_EXEC_ARGV], provider: "codex", env: {}, gateways: [] };
+  return input;
+}
 
 async function simulate(t: TestContext, initial: number, mutation?: Invariant) {
   t.diagnostic("Sprite launch seed " + initial);
@@ -29,7 +37,12 @@ async function simulate(t: TestContext, initial: number, mutation?: Invariant) {
   const disk = new SpriteLaunchStore(f.dir, f.key);
   const pending = phases.map(phase => ({ phase, before: false }));
   pending.push({ phase: "reserved", before: true }, { phase: "forked", before: true }, { phase: "started", before: true });
-  const members = new Map<string, { name: string; phase: string; end: string }>();
+  const members = new Map<string, { name: string; phase: string; end: string; kind: Kind }>();
+  let kindRng = initial ^ 0x5bd1e995;
+  const pickKind = (): Kind => {
+    kindRng = (Math.imul(kindRng, 1664525) + 1013904223) >>> 0;
+    return kindRng / 2 ** 32 < 0.5 ? "codex" : "runner";
+  };
   const abandoned = new Set<string>();
   let host = f.host;
   const interrupted = host.gate.reserve({ kind: "golden", key: "interrupted" });
@@ -57,7 +70,18 @@ async function simulate(t: TestContext, initial: number, mutation?: Invariant) {
       if (recovered) {
         assert.equal(record?.state, op.phase === "started" ? "live" : "retiring", "durable-phase");
         assert.equal(forks.filter(name => name === op.name).length, 1, "one-fork");
-        assert.equal(f.services.has(op.name), op.phase === "started", "durable-phase");
+        assert.equal(f.services.has(op.name), op.phase === "started" && member?.kind === "runner", "durable-phase");
+      }
+      if (op.phase !== "started") continue;
+      const sent = f.calls.filter(call => call.url.startsWith("/v1/sprites/" + op.name + "/"))
+        .map(call => decodeURIComponent(call.url) + JSON.stringify(call.body ?? ""));
+      if (member?.kind === "codex") {
+        assert.ok("provider" in op && op.provider === "codex" && !("record" in op), "runner-free");
+        assert.ok(!f.services.has(op.name), "runner-free");
+        assert.ok(!sent.some(text => text.includes("/services/") || text.includes("infinite-runner") || text.includes("launch.json")), "runner-free");
+      } else {
+        assert.ok("record" in op && !("provider" in op), "runner-free");
+        assert.ok(f.services.has(op.name), "runner-free");
       }
     }
     assert.equal(host.launches.active.size, 0, "recovery-barrier");
@@ -65,11 +89,14 @@ async function simulate(t: TestContext, initial: number, mutation?: Invariant) {
 
   while (pending.length) {
     const [{ phase, before }] = pending.splice(pick(pending.length), 1);
-    const input = request(source, "member-" + pending.length);
+    const kind = phase === "failed" ? "runner" : pickKind();
+    const input = request(source, "member-" + pending.length, kind);
     class Crash extends SpriteLaunchStore {
       override save(operation: LaunchOperation) {
         if (operation.phase === phase && before) throw crash;
-        if (mutation !== "durable-phase") super.save(operation);
+        if (mutation === "runner-free" && kind === "runner" && operation.phase === "started")
+          super.save({ phase: "started", owner: operation.owner, name: operation.name, provider: "codex" });
+        else if (mutation !== "durable-phase") super.save(operation);
         if (operation.phase === phase) throw crash;
       }
     }
@@ -79,7 +106,7 @@ async function simulate(t: TestContext, initial: number, mutation?: Invariant) {
     const name = host.ledger.records().at(-1)!.name;
     if (before && phase === "reserved") abandoned.add(name);
     else members.set(input.owner.memberId, {
-      name, end: failed ? "failed" : "started", phase: before ? phases[phases.indexOf(phase) - 1] : phase,
+      name, end: failed ? "failed" : "started", phase: before ? phases[phases.indexOf(phase) - 1] : phase, kind,
     });
     verify(false);
   }
@@ -138,9 +165,13 @@ async function simulate(t: TestContext, initial: number, mutation?: Invariant) {
   assert.equal(f.calls.length, count);
   await host.gate.refresh();
   const previous = disk.all().find(op => op.phase === "started")!;
-  await operations.launch(request(source, previous.owner.memberId));
+  await operations.launch(request(source, previous.owner.memberId, members.get(previous.owner.memberId)?.kind));
   verify(true);
-  assert.equal(f.calls.filter(call => call.method === "PUT" && call.url.endsWith("/services/member-runner")).length, members.size);
+  const kinds = [...members.values()];
+  assert.ok(kinds.some(member => member.kind === "codex" && member.end === "started"), "runner-free");
+  assert.ok(kinds.some(member => member.kind === "runner" && member.end === "started"), "runner-free");
+  assert.equal(f.calls.filter(call => call.method === "PUT" && call.url.endsWith("/services/member-runner")).length,
+    kinds.filter(member => member.kind === "runner").length);
   await new SpriteSweep(f.config, host.ledger, host.api, host.ownerLabel,
     () => Date.now() + (f.config.orphanGraceMinutes + 1) * 60_000, name => restarted.held(name)).sweep();
   assert.equal(f.reopen().ledger.get(blockedName)?.state, "creating", "quarantine-hold");
@@ -152,7 +183,7 @@ async function simulate(t: TestContext, initial: number, mutation?: Invariant) {
 
 test("restarts at every phase and on either side of fork and service acknowledgement preserve one launch", { timeout: 30000 },
   async t => simulate(t, 573));
-for (const mutation of ["one-fork", "durable-phase", "recovery-barrier", "quarantine-hold"] as const) {
+for (const mutation of ["one-fork", "durable-phase", "recovery-barrier", "quarantine-hold", "runner-free"] as const) {
   test("the seeded launch simulator detects " + mutation, async t => {
     await assert.rejects(simulate(t, 573, mutation), new RegExp(mutation));
   });

@@ -5,6 +5,7 @@ import { SPRITE_HOME, SPRITE_WORK } from "./launch-spec.js";
 export const SPRITE_SCRATCH = SPRITE_HOME + "/scratch";
 export const SPRITE_MEMBER_ROLES = ["project-manager", "scout", "implementer", "integrator", "reviewer"] as const satisfies readonly TeamRole[];
 export const SPRITE_MEMBER_PROVIDERS = ["claude", "antigravity"] as const;
+export const SPRITE_PLACED_PROVIDERS = ["claude", "antigravity", "codex"] as const;
 
 export interface SpriteMemberPlacement {
   name?: string;

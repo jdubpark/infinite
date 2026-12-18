@@ -52,24 +52,29 @@ export async function forkMember(
 export async function writeLaunch(api: Pick<SpritesApi, "exec">, op: PendingLaunch): Promise<void> {
   const dir = runnerDirectory(op.owner.memberId);
   const spec = op.spec.scratch === SPRITE_SCRATCH ? { ...op.spec, scratch: SPRITE_TMP } : op.spec;
+  const codex = op.spec.provider === "codex";
   async function run(input: SpriteExecInput) {
     const result = await retrySprite(() => api.exec(op.name, input));
     if (result.exitStatus !== 0) throw new SpriteSetupError("Could not write Sprite launch files");
   }
-  await run({ user: "root", argv: ["install", "-d", "-m", "0755", "-o", "root", "-g", "root", "/var/lib/infinite-runner"] });
-  await run({ user: "root", argv: ["install", "-d", "-m", "0700", dir] });
+  const writeContext = () => run({
+    user: "agent", cwd: SPRITE_WORK,
+    argv: ["/bin/sh", "-c", 'umask 077 && cat > "$1.tmp" && mv -f -- "$1.tmp" "$1"', "sh", ".git/infinite-team-context.json"],
+    stdin: JSON.stringify(op.context) + "\n",
+  });
+  if (!codex) {
+    await run({ user: "root", argv: ["install", "-d", "-m", "0755", "-o", "root", "-g", "root", "/var/lib/infinite-runner"] });
+    await run({ user: "root", argv: ["install", "-d", "-m", "0700", dir] });
+  }
   await run({ user: "agent", cwd: SPRITE_WORK, argv: ["install", "-d", "-m", "0700", SPRITE_SCRATCH, spec.scratch] });
   if (op.seed.baseCommit !== op.goldenCommit) await run({ user: "agent", cwd: SPRITE_WORK, argv: syncNpmShell() });
+  if (codex) return writeContext();
   const shell = await retrySprite(() => api.exec(op.name, {
     user: "agent", cwd: SPRITE_WORK, argv: ["/usr/bin/test", "-x", SPRITE_SCRIPT_SHELL],
   }));
   if (shell.exitStatus !== 0 && shell.exitStatus !== 1) throw new SpriteSetupError("Could not check the Sprite npm shell");
   const env = { ...spec.env, npm_config_script_shell: shell.exitStatus === 0 ? SPRITE_SCRIPT_SHELL : undefined };
-  await run({
-    user: "agent", cwd: SPRITE_WORK,
-    argv: ["/bin/sh", "-c", 'umask 077 && cat > "$1.tmp" && mv -f -- "$1.tmp" "$1"', "sh", ".git/infinite-team-context.json"],
-    stdin: JSON.stringify(op.context) + "\n",
-  });
+  await writeContext();
   await run({
     user: "root", argv: ["install", "-m", "0600", "/dev/stdin", dir + "/launch.json"],
     stdin: JSON.stringify({ ...spec, env }) + "\n",

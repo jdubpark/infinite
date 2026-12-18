@@ -1,9 +1,9 @@
 import { runnerDirectory } from "./sprites/launch-guest.js";
 import { SPRITE_WORK } from "./sprites/launch-spec.js";
-import { SPRITE_MEMBER_PROVIDERS, SPRITE_SCRATCH } from "./sprites/member-types.js";
+import { SPRITE_PLACED_PROVIDERS, SPRITE_SCRATCH } from "./sprites/member-types.js";
 import { memberSeed, memberSources, type SpriteWorkerPlan } from "./sprites/member-source.js";
 import { migrateSpriteScratch } from "./sprites/member-work.js";
-import { memberSpec, spritePlacement, spritePlan, type SpritePlan } from "./sprites/member-spec.js";
+import { CODEX_VERSION_HOLD, memberSpec, spritePlacement, spritePlan, type SpritePlan } from "./sprites/member-spec.js";
 import type { GoldenResult } from "./sprites/golden.js";
 import type { LaunchResult } from "./sprites/launch-operation.js";
 import type { LaunchOwner } from "./sprites/launch-store.js";
@@ -505,7 +505,7 @@ export class TeamLauncher {
   }
   prepareImplementers(stored: Stored, ready: TeamTask[], slots: number): void {
     const run = stored.run, sprites = this.host.options?.sprites, room = Math.min(slots, memberLimit(run) - run.members.length), batch: TeamTask[] = [];
-    if (sprites && !run.replay && room > 1 && ready.length > 1 && SPRITE_MEMBER_PROVIDERS.some(provider => spritePlacement(sprites.config, sprites.agy?.ready() === true, run, { role: "implementer", provider })))
+    if (sprites && !run.replay && room > 1 && ready.length > 1 && SPRITE_PLACED_PROVIDERS.some(provider => spritePlacement(sprites.config, sprites.agy?.ready() === true, run, { role: "implementer", provider })))
       for (const task of ready) if (this.preparesOnSprite(stored, sprites, task) && batch.push(task) === room) break;
     if (batch.length < 2) { this.prepareMember(stored, "implementer", ready[0]); return; }
     assertTeamExecutionIdentity(this.host.config, run);
@@ -633,7 +633,7 @@ export class TeamLauncher {
     if (existing && !this.host.hasLaunch(member)) plan = sprites.plans.load(owner, member.sessionId);
     let result: LaunchResult;
     if (existing?.phase === "started") {
-      result = { status: "started", name: existing.name, record: existing.record };
+      result = { status: "started", name: existing.name, ..."record" in existing ? { record: existing.record } : {} };
     } else if (existing) {
       const { source, seed, spec, context } = existing;
       result = await sprites.operations.launch({ owner, source, seed, spec, context });
@@ -749,6 +749,7 @@ export class TeamLauncher {
       }
       if (original || member.sprite !== previous) this.host.save(stored);
       if (launch && sprites) {
+        if (launch.provider === "codex" && !sprites.config.golden?.codexVersion) return this.spriteHold(stored, member, CODEX_VERSION_HOLD);
         const ready = sprites.images.image(sprites, run, member, cwd => this.host.assertRunPath(stored, cwd), this.host.prefixFor(run), launch.setup);
         if (!ready) return this.spriteHold(stored, member, "Preparing the project's Sprite golden image.");
         if (ready.status === "held") return this.spriteHold(stored, member, ready.reason);

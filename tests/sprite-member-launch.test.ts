@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { randomBytes } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { Manager } from "../packages/host/src/manager.js";
@@ -8,7 +9,7 @@ import { headlessRequest } from "../packages/host/src/permission-headless.js";
 import { spritesConfigSchema } from "../packages/host/src/sprites/config.js";
 import { SpriteLaunches } from "../packages/host/src/sprites/launch-operation.js";
 import { runnerDirectory } from "../packages/host/src/sprites/launch-guest.js";
-import { SPRITE_WORK } from "../packages/host/src/sprites/launch-spec.js";
+import { CODEX_EXEC_ARGV, SPRITE_WORK } from "../packages/host/src/sprites/launch-spec.js";
 import { SpriteLaunchStore } from "../packages/host/src/sprites/launch-store.js";
 import { SpritesService } from "../packages/host/src/sprites/service.js";
 import { MemberImages, MemberPlans } from "../packages/host/src/sprites/member-source.js";
@@ -44,7 +45,7 @@ test("Sprite placement requires opt-in, a matching role, project, provider and r
   assert.ok(!spritePlacement(settings, true, run, { role: "delivery" }));
   assert.ok(!spritePlacement(settings, true, { ...run, replay: {} as TeamRun["replay"] }, team));
   assert.ok(!spritePlacement({ ...settings, connectors: {} }, true, run, team));
-  for (const provider of ["codex", "opencode", "grok", "demo"] as const)
+  for (const provider of ["opencode", "grok", "demo"] as const)
     assert.ok(!spritePlacement(settings, true, run, { ...team, provider }));
   const agy = { ...team, provider: "antigravity" } as const;
   assert.ok(spritePlacement(settings, true, { ...run, provider: "codex" }, agy));
@@ -117,6 +118,75 @@ for (const provider of ["claude", "antigravity"] as const) {
     assert.doesNotMatch(JSON.stringify(checked), /\/fixture\/bin/);
   });
 }
+
+test("Codex members are placed in a Sprite under the same opt-in rules and without connectors", () => {
+  const raw = {
+    tokenPath: "/fixture/token", connectors: {}, members: { projects: [projectId] },
+    pricing: { cpuPerHour: 1, ramPerGibHour: 1, hotStoragePerGibHour: 1, coldStoragePerGibHour: 1 },
+  };
+  const settings = spritesConfigSchema.parse(raw);
+  const codex = { ...team, provider: "codex" } as const;
+  assert.ok(spritePlacement(settings, false, run, codex));
+  assert.ok(spritePlacement(settings, false, { ...run, provider: "codex" }, { role: "reviewer" }));
+  assert.ok(!spritePlacement(undefined, true, run, codex));
+  assert.ok(!spritePlacement(settings, true, { ...run, projectId: "other" }, codex));
+  assert.ok(!spritePlacement({ ...settings, members: { projects: [projectId], roles: ["scout"] } }, true, run, codex));
+  assert.ok(!spritePlacement(settings, true, { ...run, replay: {} as TeamRun["replay"] }, codex));
+  assert.ok(!spritePlacement(settings, true, run, { ...codex, role: "delivery" }));
+  assert.ok(spritePlacement({ ...settings, members: { projects: [] } }, true, run, codex, true));
+});
+
+test("a Codex Sprite plan keeps the host profile, translates guest paths and launches only the exec server", () => {
+  const codexConfig = { ...config, agents: { ...config.agents, codex: { command: "/fixture/bin/codex", args: ["exec", "--json"] } } };
+  assert.deepEqual(spriteProfile(codexConfig, "codex"), { provider: "codex", profile: codexConfig.agents.codex });
+  assert.throws(() => spriteProfile(config, "codex"), /not configured/);
+  const prompt = ["Read", cwd, scratchDirectory, reportCommand()].join(" ");
+  const member = { cwd, scratchDirectory, prompt, provider: "codex" } as const;
+  const plan = spritePlan(codexConfig, run, member, team, context, { cwd, scratchDirectory, nested: [cwd + "/file"] });
+  assert.ok(plan);
+  assert.equal(plan.provider, "codex");
+  assert.deepEqual(plan.profile, codexConfig.agents.codex);
+  assert.ok(plan.prompt.includes("Read " + SPRITE_WORK + " " + SPRITE_SCRATCH));
+  assert.ok(!plan.prompt.includes("/fixture/"));
+  const first = memberSpec(plan, account, {});
+  const { spec } = first;
+  assert.deepEqual(spec.argv, [...CODEX_EXEC_ARGV]);
+  assert.deepEqual(spec.env, {});
+  assert.deepEqual(spec.gateways, []);
+  assert.equal(spec.provider, "codex");
+  assert.equal(spec.cwd, SPRITE_WORK);
+  assert.equal(spec.scratch, account.home + "/tmp");
+  assert.match(spec.hookToken, /^[a-zA-Z0-9_-]{32,}$/);
+  assert.notEqual(spec.hookToken, memberSpec(plan, account, {}).spec.hookToken);
+  assert.deepEqual(first.context, { cwd: SPRITE_WORK, scratchDirectory: SPRITE_SCRATCH, nested: [SPRITE_WORK + "/file"] });
+  assert.throws(() => spritePlan(codexConfig, run, member, team, context, { nested: [token] }), /private credentials/);
+  const privatePath = "/srv/infinite-data/shared/check.mjs";
+  assert.equal(spritePlan({ ...codexConfig, stateDir: "/srv/infinite-data" }, run, { ...member, prompt: "Read " + privatePath }, team, context, {}), undefined);
+  assert.throws(() => spritePlan(codexConfig, run, member, team, context, { configuredProject: { setup: { command: "node", args: [privatePath] } } }), /host path/);
+});
+
+test("a Codex Sprite spec carries no part of the host's ChatGPT login or profile", t => {
+  const marker = () => "marker-" + randomBytes(12).toString("hex");
+  const login = { access: marker(), refresh: marker(), id: marker(), key: marker() }, override = marker();
+  const home = mkdtempSync(join(tmpdir(), "codex-home-"));
+  const previous = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = previous;
+    rmSync(home, { recursive: true, force: true });
+  });
+  writeFileSync(join(home, "auth.json"), JSON.stringify({
+    OPENAI_API_KEY: login.key, tokens: { access_token: login.access, refresh_token: login.refresh, id_token: login.id },
+  }));
+  const codexConfig = { ...config, agents: { ...config.agents, codex: { command: "/fixture/bin/codex", args: ["exec", "-c", `profile_note="${override}"`] } } };
+  const member = { cwd, scratchDirectory, prompt: "Read " + cwd, provider: "codex" } as const;
+  const plan = spritePlan(codexConfig, run, member, team, context, { cwd, scratchDirectory });
+  assert.ok(plan);
+  assert.ok(JSON.stringify(plan.profile).includes(override));
+  const prepared = memberSpec(plan, account, {});
+  const visible = JSON.stringify({ spec: prepared.spec, context: prepared.context, setup: plan.setup, prompt: plan.prompt });
+  for (const secret of [...Object.values(login), override, home, "auth.json"]) assert.ok(!visible.includes(secret), secret);
+});
 
 test("Sprite Claude launch and resume trust only the workspace and the guest scratch directory", () => {
   const { profile } = spriteProfile(config, "claude");
@@ -269,20 +339,19 @@ test("the launcher rechecks owner context after a golden hold and refuses creden
   assert.match(state.events.join(" "), /private host path/);
 });
 
-test("a Claude usage limit stops and collects the Sprite before its Codex replacement starts on the host", async t => {
+test("a Claude usage limit stops and collects the Sprite before its OpenCode replacement starts on the host", async t => {
   const { f, run, member, guest, sprites } = setup(t);
   run.status = "implementing";
   run.provider = "claude";
   run.lineup = structuredClone(limitLineup);
-  const [claude, codex] = run.lineup.implementers;
-  claude.limitFallback = codex.id;
+  const [claude] = run.lineup.implementers;
   member.provider = "claude";
   member.role = "implementer";
   member.taskId = "update";
   member.modelProfile = claude;
   run.tasks.push({ id: member.taskId, title: "Update", instructions: "Update the tracked file.", paths: ["tracked"],
     dependsOn: [], memberId: member.memberId, revision: run.revision, status: "running" });
-  f.config.agents = { claude: { command: "claude", args: [] }, codex: { command: "codex", args: [] } };
+  f.config.agents = { claude: { command: "claude", args: [] }, opencode: { command: "opencode", args: [] } };
   f.config.sprites = (await fixture(t)).config;
   f.config.sprites.connectors = connectors;
   f.config.sprites.members = { projects: [run.projectId], roles: ["implementer"] };
@@ -300,12 +369,12 @@ test("a Claude usage limit stops and collects the Sprite before its Codex replac
     assert.equal(next?.status, "running", saved.reason);
     assert.equal(prior.status, "stopped");
     assert.ok(prior.sprite?.collected);
-    assert.equal(next.provider, "codex");
+    assert.equal(next.provider, "opencode");
     assert.equal(next.sprite, undefined);
     assert.equal(next.cwd, prior.cwd);
     assert.equal(readFileSync(join(next.cwd, "tracked"), "utf8"), "from Claude");
-    assert.deepEqual(f.launches.map(request => request.provider), ["codex"]);
-    assert.ok(saved.events.some(event => /host.*codex/.test(event.text)));
+    assert.deepEqual(f.launches.map(request => request.provider), ["opencode"]);
+    assert.ok(saved.events.some(event => /host.*opencode/.test(event.text)));
   } finally { await service.close(); }
 });
 
@@ -553,11 +622,14 @@ async function forkTogether({ f, state, stored, launcher }: LaunchFixture, membe
 const plannedTask = (stored: Stored, id: string, agentProfileId?: string): TeamTask => ({ id, title: "Task " + id, instructions: "Change module " + id,
   paths: ["src/" + id], status: "pending", dependsOn: [], revision: stored.run.revision, ...(agentProfileId ? { agentProfileId } : {}) });
 
-function switchLineup(primary: "claude" | "codex", fallback: "claude" | "codex"): TeamLineup {
-  const model = { claude: "claude-haiku-5-5", codex: "gpt-6-astra" };
+function switchLineup(primary: "claude" | "codex", fallback: "claude" | "codex" | "opencode"): TeamLineup {
+  const model = { claude: "claude-haiku-5-5", codex: "gpt-6-astra", opencode: "deepseek/deepseek-flash" };
+  const entry = (id: string, provider: "claude" | "codex" | "opencode") => provider === "opencode"
+    ? { id, label: id, provider, model: model[provider], variant: "medium", tier: "light" as const }
+    : { id, label: id, provider, model: model[provider], effort: "medium" as const, tier: "light" as const };
   const lineup = structuredClone(limitLineup);
-  lineup.implementers = [{ id: "primary", label: "Primary implementer", provider: primary, model: model[primary], effort: "medium", tier: "light", limitFallback: "fallback" }];
-  lineup.fallbacks = [{ id: "fallback", label: "Fallback implementer", provider: fallback, model: model[fallback], effort: "medium", tier: "light" }];
+  lineup.implementers = [{ ...entry("primary", primary), limitFallback: "fallback" }];
+  lineup.fallbacks = [entry("fallback", fallback)];
   return lineup;
 }
 
@@ -630,20 +702,20 @@ test("a Codex limit with a Claude fallback prepares both planned tasks as Sprite
   await forkTogether(fixture, [...members]);
 });
 
-test("a Claude limit with a Codex fallback prepares one host implementer per operation", async t => {
+test("a Claude limit with an OpenCode fallback prepares one host implementer per operation", async t => {
   const { state, members, stored, launcher } = await launcherFixture(t, undefined, { members: 0, parallelism: 2, maxSessions: 2, prepare: true });
-  stored.run.lineup = switchLineup("claude", "codex");
+  stored.run.lineup = switchLineup("claude", "opencode");
   stored.run.tasks.push(plannedTask(stored, "a", "primary"), plannedTask(stored, "b", "primary"));
   state.limits = [providerLimit("claude")];
   launcher.prepareImplementers(stored, stored.run.tasks, 2);
   await state.operation;
   assert.equal(state.operations, 1);
-  assert.deepEqual(members.map(member => [member.taskId, member.provider]), [["a", "codex"]]);
+  assert.deepEqual(members.map(member => [member.taskId, member.provider]), [["a", "opencode"]]);
   assert.deepEqual(stored.run.tasks.map(task => task.status), ["running", "pending"]);
   assert.equal(launcher.launchesOnSprite(stored, members[0]), false);
 });
 
-for (const [primary, fallback] of [["codex", "claude"], ["claude", "codex"]] as const)
+for (const [primary, fallback] of [["codex", "claude"], ["claude", "opencode"]] as const)
   test(`a ${primary} limit at launch with a ${fallback} fallback starts the member where launchesOnSprite predicted`, async t => {
     const { f, state, members, stored, launcher } = await launcherFixture(t, undefined, { members: 0, prepare: true });
     stored.run.lineup = switchLineup(primary, fallback);

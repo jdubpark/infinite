@@ -20,12 +20,15 @@ const pending = launchRequestSchema.extend({
   name, phase: z.enum(["reserved", "forked", "seeded", "written"]),
   goldenCommit: commitId, checkpoint: z.string().regex(/^golden-[0-9a-f]{16}$/),
 });
-const started = z.strictObject({ ...identity, phase: z.literal("started"), record: spriteStartedSchema });
+const started = z.union([
+  z.strictObject({ ...identity, phase: z.literal("started"), record: spriteStartedSchema }),
+  z.strictObject({ ...identity, phase: z.literal("started"), provider: z.literal("codex") }),
+]);
 const failed = z.strictObject({
   ...identity, phase: z.literal("failed"), reason: z.string().min(1),
   cleanup: z.enum(["retire", "delete", "service", "none"]),
 });
-const operation = z.discriminatedUnion("phase", [pending, started, failed]);
+const operation = z.union([pending, started, failed]);
 const envelope = z.strictObject({ version: z.literal(1), operation });
 const legacy = envelope.extend({ operation: pending.extend({ spec: z.json() }) });
 const retentionMs = 40 * 24 * 60 * 60_000;

@@ -1,11 +1,16 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Readable } from "node:stream";
 import test from "node:test";
 import { GoldenSprites, goldenKey } from "../packages/host/src/sprites/golden.js";
 import { SpriteLaunches } from "../packages/host/src/sprites/launch-operation.js";
-import { SpriteLaunchStore, type LaunchOperation, type LaunchRequest } from "../packages/host/src/sprites/launch-store.js";
-import { SPRITE_WORK } from "../packages/host/src/sprites/launch-spec.js";
+import { launchId, SpriteLaunchStore, type LaunchOperation, type LaunchRequest } from "../packages/host/src/sprites/launch-store.js";
+import { CODEX_EXEC_ARGV, SPRITE_WORK } from "../packages/host/src/sprites/launch-spec.js";
+import { SPRITE_SCRATCH } from "../packages/host/src/sprites/member-types.js";
+import { writeSealed } from "../packages/host/src/vault.js";
 import { SpriteSweep } from "../packages/host/src/sprites/sweep.js";
 import { account, base, fixture, hookToken, image, publicOnly, request, seed, started, teamInput, token } from "./sprite-launch-fake.js";
 
@@ -228,6 +233,70 @@ test("a member publishes each sealed phase, the delta and overlay, private files
   assert.equal(poll.user, "root");
   assert.equal(poll.max_output_bytes, 65536);
   publicOnly([result, disk.all()]);
+});
+
+test("a Codex member launches without the runner and nothing of the host login reaches the Sprite", async t => {
+  const { host, build, calls, commands, streams, dir, key } = await fixture(t);
+  const marker = () => "marker-" + randomBytes(12).toString("hex");
+  const secrets = [marker(), marker(), marker(), marker()];
+  const home = mkdtempSync(join(tmpdir(), "codex-home-"));
+  const previous = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = previous;
+    rmSync(home, { recursive: true, force: true });
+  });
+  writeFileSync(join(home, "auth.json"), JSON.stringify({
+    OPENAI_API_KEY: secrets[0], tokens: { access_token: secrets[1], refresh_token: secrets[2], id_token: secrets[3] },
+  }));
+  const input = request(await build());
+  input.spec = { ...input.spec, argv: [...CODEX_EXEC_ARGV], provider: "codex", env: {}, gateways: [] };
+  const store = new SpriteLaunchStore(dir, key);
+  const launches = new SpriteLaunches(host, store, { openSeed: seed });
+  const before = calls.length;
+  const result = await launches.launch(input);
+  assert.equal(result.status, "started");
+  assert.ok(!("record" in result));
+  assert.deepEqual(store.get(input.owner), { name: result.name, owner: input.owner, phase: "started", provider: "codex" });
+  const wire = calls.slice(before);
+  assert.ok(!wire.some(call => call.url.includes("/services")));
+  assert.ok(!commands.some(cmd => cmd.argv.some(arg => arg.includes("infinite-runner") || arg.endsWith("launch.json"))));
+  assert.ok(!streams.some(({ command }) => command.argv.some(arg => arg.endsWith("launch.json"))));
+  assert.ok(!commands.some(cmd => cmd.argv.includes("head") && cmd.argv.some(arg => arg.endsWith("out.jsonl"))));
+  const context = streams.find(({ command }) => command.argv.at(-1) === ".git/infinite-team-context.json");
+  assert.deepEqual(JSON.parse(context!.bytes.toString()), { brief: teamInput });
+  const scratch = commands.find(cmd => cmd.argv[0] === "install" && cmd.argv.includes(SPRITE_SCRATCH));
+  assert.ok(scratch);
+  assert.equal(scratch.user, "agent");
+  const seen = JSON.stringify({
+    wire, commands, streams: streams.map(({ command, bytes }) => ({ command, bytes: bytes.toString() })), saved: store.all(), result,
+  });
+  for (const secret of [...secrets, home, "auth.json"]) assert.ok(!seen.includes(secret), secret);
+});
+
+test("a started launch has the runner shape or the Codex shape and a damaged runner launch is never read as Codex", async t => {
+  const { dir, key } = await fixture(t);
+  const owner = { kind: "team-member", runId: "run", memberId: "member" } as const;
+  const name = "test-member";
+  const record = { k: "started", n: 1, t: 1, pid: 1, cols: 80, rows: 30 } as const;
+  const runner = { phase: "started", owner, name, record } as const;
+  const codex = { phase: "started", owner, name, provider: "codex" } as const;
+  const store = new SpriteLaunchStore(dir, key);
+  store.save(runner);
+  assert.deepEqual(store.get(owner), runner);
+  store.save(codex);
+  assert.deepEqual(store.get(owner), codex);
+  assert.throws(() => store.save({ ...codex, record } as unknown as LaunchOperation), /Invalid Sprite launch record/);
+  assert.throws(() => store.save({ phase: "started", owner, name } as unknown as LaunchOperation), /Invalid Sprite launch record/);
+  const id = launchId(owner);
+  const path = join(dir, "sprite-launches", id);
+  for (const operation of [{ phase: "started", owner, name }, { ...codex, record }, { ...runner, provider: "codex" }]) {
+    writeSealed(path + ".sealed", key, "sprite-launch:" + id, { version: 1, operation });
+    const reopened = new SpriteLaunchStore(dir, key);
+    assert.throws(() => reopened.get(owner), /quarantined/);
+    assert.ok(reopened.quarantined(owner));
+    rmSync(path + ".quarantined");
+  }
 });
 
 test("a hold makes no request and invalid guest identity, host credentials and unsafe deletions never reserve a name", async t => {

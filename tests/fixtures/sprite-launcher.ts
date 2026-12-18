@@ -35,6 +35,7 @@ interface LauncherOptions {
   maxSessions?: number;
   fuseRefuses?: (member: TeamMember) => boolean;
   prepare?: true;
+  codex?: { version?: string };
 }
 
 export async function launcherFixture(t: TestContext, projectBase?: string, launcherOptions: LauncherOptions = {}) {
@@ -55,14 +56,15 @@ export async function launcherFixture(t: TestContext, projectBase?: string, laun
   const options: LaunchOptions = {};
   f.config.members = { projects: [projectId], roles: ["implementer"] };
   f.config.connectors = { ...connectors };
-  const hostConfig: Config = { ...config, stateDir: join(root, "state"), runDir: join(root, "run"), socketDir: join(root, "socket"),
+  if (launcherOptions.codex?.version) f.config.golden = { ...f.config.golden!, codexVersion: launcherOptions.codex.version };
+  const hostConfig: Config = { ...config, ...(launcherOptions.codex ? { agents: { ...config.agents, codex: { command: "/fixture/bin/codex", args: ["exec"] } } } : {}), stateDir: join(root, "state"), runDir: join(root, "run"), socketDir: join(root, "socket"),
     projects: [{ ...config.projects[0], path: join(root, "project"), ...(launcherOptions.prepare ? { team: { checks: [] } } : {}) }], sprites: f.config };
   mkdirSync(hostConfig.projects[0].path);
   const slots = new Manager({ ...hostConfig, maxSessions: launcherOptions.maxSessions ?? 1 }, f.key);
   slots.projectContexts.setContext(projectId, context.text, 0);
   const state = { ready: true, failCreate: false, events: [] as string[], saves: [] as TeamMember[],
     records: [] as TeamRun[], operations: 0, operation: undefined as Promise<void> | undefined,
-    sessions: [] as TeamLaunchScope[], hosts: [] as Provider[], limits: [] as ProviderLimit[], beforeHost: async (_member: TeamMember) => {} };
+    sessions: [] as TeamLaunchScope[], requests: [] as unknown[][], hosts: [] as Provider[], limits: [] as ProviderLimit[], beforeHost: async (_member: TeamMember) => {} };
   const sprites = {
     ...f.host, config: f.config, plans: new MemberPlans(f.dir, f.key), operations: new SpriteLaunches(f.host, new SpriteLaunchStore(f.dir, f.key), options),
     bindMembers(sources: LaunchOptions) { Object.assign(options, sources); },
@@ -77,7 +79,7 @@ export async function launcherFixture(t: TestContext, projectBase?: string, laun
     members.push({ ...member, memberId, sessionId: "session-" + index, cwd: memberCwd } as TeamMember);
   }
   const stored = { root, run: {
-    ...run, workspace, id: team.runId, title: "Build", objective: "Implement", baseCommit, revision: 1, status: "implementing",
+    ...run, ...(launcherOptions.codex ? { provider: "codex" } : {}), workspace, id: team.runId, title: "Build", objective: "Implement", baseCommit, revision: 1, status: "implementing",
     members, tasks: [], ...(launcherOptions.prepare ? { headCommit: baseCommit } : {}), parallelism: launcherOptions.parallelism ?? 1, checks: [], decisions: [], events: [],
   } } as unknown as Stored;
   const noop = () => undefined;
@@ -127,6 +129,7 @@ export async function launcherFixture(t: TestContext, projectBase?: string, laun
         else {
           await state.beforeHost(target);
           state.hosts.push(args[0].provider);
+          state.requests.push(args);
         }
         if (state.failCreate) throw new Error("API restart");
         state.sessions.push(header);

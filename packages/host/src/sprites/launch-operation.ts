@@ -23,7 +23,7 @@ export interface LaunchOptions {
 
 export type LaunchResult =
   | { status: "held"; cause: SpriteHoldCause; reason: string }
-  | { status: "started"; name: string; record: SpriteStarted }
+  | { status: "started"; name: string; record?: SpriteStarted }
   | { status: "failed"; name: string; reason: string };
 
 type Failure = Extract<LaunchOperation, { phase: "failed" }>;
@@ -134,7 +134,7 @@ export class SpriteLaunches {
           operation = await this.advance(current);
           fresh = true;
         } catch (error) {
-          const service = current.phase === "written";
+          const service = current.phase === "written" && current.spec.provider !== "codex";
           const safe = error instanceof SpritesHttpError || error instanceof SpriteOwnershipError || error instanceof SpriteLockdownError
             || error instanceof SpriteSetupError || error instanceof SpriteExecError || error instanceof GoldenBuildError;
           const reason = safe ? error.message : service ? await runnerFailure(this.host.api, name)
@@ -143,7 +143,7 @@ export class SpriteLaunches {
         }
         this.store.save(operation);
       }
-      if (operation.phase === "started") return { status: "started", name, record: operation.record };
+      if (operation.phase === "started") return { status: "started", name, ..."record" in operation ? { record: operation.record } : {} };
       await this.cleanup(operation);
       return { status: "failed", name, reason: operation.reason };
     } finally {
@@ -191,6 +191,7 @@ export class SpriteLaunches {
         await writeLaunch(memberCommands(api, name, op.spec.user), op);
         return { ...op, phase: "written" };
       case "written": {
+        if (op.spec.provider === "codex") return { phase: "started", owner, name, provider: "codex" };
         const started = await startMember(api, op, this.options.startedTimeoutMs ?? 60_000);
         if (!started) return failed(op, await runnerFailure(api, name), "service");
         if (started.k === "failed") return failed(op, started.reason, "service");

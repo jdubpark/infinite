@@ -18,12 +18,14 @@ import type { AgentProfile, Bootstrap, Config, Provider } from "../types.js";
 import { addProjectIdToLaunchEnv } from "../worker-env.js";
 import type { SpritesConfig } from "./config.js";
 import { assertGuestPaths, checkCredentials, pathDelimiter } from "./guest-input.js";
-import { SPRITE_TMP, SPRITE_WORK, spriteLaunchSpecSchema, type SpriteLaunchSpec, type SpriteUser } from "./launch-spec.js";
-import { SPRITE_MEMBER_PROVIDERS, SPRITE_MEMBER_ROLES, SPRITE_SCRATCH } from "./member-types.js";
+import { CODEX_EXEC_ARGV, SPRITE_TMP, SPRITE_WORK, spriteLaunchSpecSchema, type SpriteLaunchSpec, type SpriteUser } from "./launch-spec.js";
+import { SPRITE_MEMBER_PROVIDERS, SPRITE_MEMBER_ROLES, SPRITE_PLACED_PROVIDERS, SPRITE_SCRATCH } from "./member-types.js";
 
 const node = "/usr/local/bin/node";
 const dist = "/opt/infinite/packages/host/dist/";
+export const CODEX_VERSION_HOLD = "Codex members in Sprites wait for sprites.golden.codexVersion, the host's Codex release.";
 type MemberProvider = typeof SPRITE_MEMBER_PROVIDERS[number];
+type PlacedProvider = typeof SPRITE_PLACED_PROVIDERS[number];
 
 function mapRoot(text: string, root: string, guest: string) {
   return text.replaceAll(root, (match, start: number) => {
@@ -39,6 +41,10 @@ function supported(provider: Provider): provider is MemberProvider {
   return SPRITE_MEMBER_PROVIDERS.some(value => value === provider);
 }
 
+function placed(provider: Provider): provider is PlacedProvider {
+  return SPRITE_PLACED_PROVIDERS.some(value => value === provider);
+}
+
 export function spritePlacement(
   config: Pick<SpritesConfig, "members" | "connectors"> | undefined, agyReady: boolean,
   run: Pick<TeamRun, "projectId" | "provider" | "replay">, member: Pick<TeamMember, "provider" | "role">,
@@ -48,7 +54,8 @@ export function spritePlacement(
   if (!inherited && (!config.members?.projects.includes(run.projectId) ||
       !(config.members.roles ?? SPRITE_MEMBER_ROLES).some(role => role === member.role))) return false;
   const provider = member.provider ?? run.provider;
-  if (!supported(provider)) return false;
+  if (!placed(provider)) return false;
+  if (provider === "codex") return true;
   const { claude, agyCloudCode, agyUserInfo } = config.connectors;
   return provider === "claude" ? Boolean(claude) : Boolean(agyCloudCode && agyUserInfo && agyReady);
 }
@@ -113,9 +120,10 @@ export function spriteArgv(
 }
 
 export function spriteProfile(config: Config, provider: Provider, model?: TeamMember["modelProfile"]) {
-  if (!supported(provider)) throw new Error("Unsupported Sprite provider");
+  if (!placed(provider)) throw new Error("Unsupported Sprite provider");
   const configured = sessionAgentProfile(config, provider);
   if (!configured) throw new Error("Provider is not configured on this host");
+  if (provider === "codex") return { provider, profile: teamModelLaunch(configured, model) };
   if (provider === "antigravity") assertFreshAntigravityProfile(configured);
   return { provider, profile: guestProfile(provider, teamModelLaunch(configured, model)) };
 }
@@ -184,6 +192,16 @@ export type SpritePlan = NonNullable<ReturnType<typeof spritePlan>>;
 
 export function memberSpec(plan: SpritePlan, user: SpriteUser, connectors: SpritesConfig["connectors"]) {
   const { provider, profile, hooks, team, codeMode, prompt, guestContext: context } = plan;
+  if (provider === "codex") {
+    const argv = [...CODEX_EXEC_ARGV];
+    for (const path of [SPRITE_WORK, SPRITE_TMP, SPRITE_SCRATCH]) assertGuestPaths(path);
+    checkCredentials({ argv, env: {} });
+    const spec = spriteLaunchSpecSchema.parse({
+      argv, cwd: SPRITE_WORK, scratch: SPRITE_TMP, provider, env: {}, gateways: [],
+      ...DEFAULT_TERMINAL_SIZE, user, hookToken: randomBytes(32).toString("base64url"),
+    });
+    return { spec, context };
+  }
   const argv = spriteArgv(provider, profile, prompt, team, hooks, plan.headless?.record.channel ? 1 : false, codeMode);
   const env: SpriteLaunchSpec["env"] = assignmentEnvironment(team, provider);
   addProjectIdToLaunchEnv(env, plan.projectId);

@@ -41,13 +41,14 @@ const environment = z.strictObject({
 
 export const spriteLaunchSpecSchema = z.strictObject({
   argv: z.array(text).min(1).refine(args => Boolean(args[0])),
-  cwd: folder, scratch: folder, provider: z.enum(["claude", "antigravity"]),
+  cwd: folder, scratch: folder, provider: z.enum(["claude", "antigravity", "codex"]),
   env: environment, cols: size, rows: size, user: spriteUserSchema,
   gateways: gatewaysSchema.optional(),
   hookToken: z.string().regex(/^[A-Za-z0-9._~-]{32,}$/),
   hookWaitMs: z.int().min(1).max(5000).optional(),
   silenceMs: z.int().min(2 * PING_MS).max(0x7fffffff).optional(),
-});
+}).refine(spec => spec.provider !== "codex" ||
+  (spec.argv.length === CODEX_EXEC_ARGV.length && spec.argv.every((arg, index) => arg === CODEX_EXEC_ARGV[index]) && !spec.gateways?.length));
 export type SpriteLaunchSpec = z.infer<typeof spriteLaunchSpecSchema>;
 
 export const spriteStartedSchema = startedSchema;

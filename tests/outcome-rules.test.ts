@@ -161,7 +161,7 @@ test("team prompts never import the ledger", () => {
   };
   const promptSpecifiers = importsOf("team-prompts.ts");
   assert.ok(promptSpecifiers.length > 0);
-  const promptForbidden = ["outcome-", "configuration-store", "config-identity", "evidence/", "scorecard", "eval-", "routing-"];
+  const promptForbidden = ["outcome-", "configuration-store", "config-identity", "evidence/", "scorecard", "eval-", "routing-", "verdict-store", "verdict-prompt"];
   for (const specifier of promptSpecifiers)
     for (const name of promptForbidden) assert.ok(!specifier.includes(name), `team-prompts imports ${specifier}`);
 

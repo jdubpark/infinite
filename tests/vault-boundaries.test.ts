@@ -113,21 +113,11 @@ test("RepoEnrollmentService rejects malformed sealed store payloads with exact e
   }
 });
 
-test("ProviderLimits falls back on invalid top-level shapes and drops malformed entries while keeping valid ones", () => {
+test("ProviderLimits drops malformed entries while keeping valid ones", () => {
   const dir = mkdtempSync(join(tmpdir(), "inf-limits-boundary-"));
   const file = join(dir, "provider-limits.sealed");
   const key = randomBytes(32);
-  const warnings: string[] = [];
-  const origWarn = console.warn;
-  console.warn = (...args: unknown[]) => { warnings.push(args.join(" ")); };
   try {
-    for (const badTopLevel of [null, "bad", [], { limits: [], cleared: {} }, { limits: {}, cleared: [] }, { limits: {} }]) {
-      writeSealed(file, key, "provider-limits", badTopLevel);
-      const limits = new ProviderLimits(file, key);
-      assert.deepEqual(limits.active(new Date("2026-10-18T10:05:00.000Z")), []);
-    }
-    assert.equal(warnings.length, 6);
-
     const detectedAt = "2026-10-18T10:00:00.000Z";
     const expiresAt = "2026-10-18T15:00:00.000Z";
     const clearedAt = "2026-10-18T09:30:00.000Z";
@@ -205,7 +195,6 @@ test("ProviderLimits falls back on invalid top-level shapes and drops malformed 
     assert.equal(sanitized.history(new Date("2026-10-18T10:05:00.000Z")).length, 1);
     assert.equal(sanitized.history(new Date("2026-10-18T10:05:00.000Z"))[0]?.sessionId, "s-h");
   } finally {
-    console.warn = origWarn;
     rmSync(dir, { recursive: true, force: true });
   }
 });

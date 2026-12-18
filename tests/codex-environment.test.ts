@@ -478,11 +478,14 @@ test("crash, write failure, oversized sealed state, unconfigured store, and corr
     symlinkSync(sizeFile, symlinkFile);
     const invalidSchemaFile = join(root, "invalid-schema.sealed");
     writeSealed(invalidSchemaFile, key, scope, { version: 1, scope, threads: { [threadId]: { status: "verified", generation: 0 } } });
+    const innerScopeFile = join(root, "inner-scope.sealed");
+    writeSealed(innerScopeFile, key, scope, { version: 1, scope: "foreign-session:codex-environments", threads: {} });
 
     for (const item of [
       { label: "truncated", persistence: { file: truncatedFile, key, scope } },
       { label: "wrong key", persistence: { file: sizeFile, key: randomBytes(32), scope } },
       { label: "wrong scope", persistence: { file: sizeFile, key, scope: "foreign-session:codex-environments" } },
+      { label: "mismatched inner scope", persistence: { file: innerScopeFile, key, scope } },
       { label: "loose permissions", persistence: { file: looseFile, key, scope } },
       { label: "symlink", persistence: { file: symlinkFile, key, scope } },
       { label: "invalid schema", persistence: { file: invalidSchemaFile, key, scope } },

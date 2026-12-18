@@ -205,22 +205,6 @@ test("a supervised goal shows the verdict and changes nothing", { timeout: 30000
   } finally { await f.close(); }
 });
 
-test("an owner outcome without continue ends the provisional stop and keeps the goal stopped", { timeout: 60000 }, async t => {
-  const { teams, goals } = stubFixture(t);
-  const created = await goals.create(finite());
-  goals.start();
-  const launch = await until(() => teams.launches[0], Boolean, "cycle 1");
-  const met = assessmentOf(2, 0);
-  teams.settle(launch.request.requestId, "ready-for-review", { ...BRIEFED, assessment: met }, 4);
-  const provisional = await until(() => goals.get(created.id), goal => goal.stopReason === "provisional-met" && !goal.activeTeamId, "the provisional stop");
-  assert.equal(provisional.reason, PROVISIONAL_REASON);
-  const answered = await goals.outcome(created.id, outcomeOf(provisional, { verdictId: met.verdictId }) as never);
-  assert.equal(answered.status, "ready-for-review");
-  assert.equal(answered.stopReason, undefined);
-  assert.equal(answered.reason, undefined);
-  assert.equal(answered.outcomes.length, 1);
-});
-
 test("without verdicts a goal is as today", { timeout: 300000 }, async () => {
   const { evaluator: _evaluator, ...without } = SWITCHES;
   const f = await hostFixture({ objective: { ...without }, mode: "autonomous" });
@@ -297,6 +281,9 @@ test("a goal holds its next launch for a delivery receipt and stops provisional-
   assert.equal(after.reason, PROVISIONAL_WITHDRAWN_REASON, "a reverted landing withdraws the provisional reason; the goal stays stopped for the owner");
   assert.equal(count(after, PROVISIONAL_EVENT), 1);
   const answered = await goals.outcome(created.id, outcomeOf(after, { verdictId: first.verdictId }) as never);
+  assert.equal(answered.status, "ready-for-review");
+  assert.equal(answered.stopReason, undefined);
+  assert.equal(answered.reason, undefined);
   assert.equal(answered.outcomes.length, 1, "The owner's answer names an earlier id and is accepted");
 });
 

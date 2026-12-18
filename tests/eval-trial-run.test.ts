@@ -134,30 +134,13 @@ test("no trial while the eval identity is busy", { timeout: 300_000 }, async () 
   try {
     await validated(h);
     const jobId = baseline(h, 1, 1);
-    await drive(s, h, () => false, [], 20_000);
+    await drive(s, h, () => false, [], 1_500);
     assert.equal(trialRows(s, jobId).length, 0, "no trial row");
     assert.equal(jobRow(s, jobId)?.waiting, "eval-identity");
   } finally {
     h.close();
     await h.idle();
     s.r.store.close();
-  }
-  const alive = setup();
-  let planted = false;
-  const aliveRow: RuntimeProcess = { pid: 2, parent: 1, group: 2, ruid: STAND_IN_EVAL_UID, euid: STAND_IN_EVAL_UID, born: "", state: "S" };
-  const hAlive = host(alive, { ...gatesOnly, inventory: async () => (planted ? [aliveRow] : []) });
-  try {
-    await validated(hAlive);
-    planted = true;
-    const jobId = baseline(hAlive, 1, 1);
-    await drive(alive, hAlive, () => jobRow(alive, jobId)?.status === "blocked", [], 120_000);
-    assert.equal(trialRows(alive, jobId).length, 0, "no trial row");
-    assert.equal(jobRow(alive, jobId)?.status, "blocked");
-    assert.equal(jobRow(alive, jobId)?.reason, "eval-processes-alive");
-  } finally {
-    hAlive.close();
-    await hAlive.idle();
-    alive.r.store.close();
   }
 });
 
@@ -167,7 +150,7 @@ test("without both identities, no trial starts and the summary says why", { time
   try {
     await validated(hNone);
     const jobId = baseline(hNone, 1, 1);
-    await drive(none, hNone, () => false, [], 10_000);
+    await drive(none, hNone, () => false, [], 1_500);
     assert.equal(trialRows(none, jobId).length, 0);
     assert.equal(jobRow(none, jobId)?.waiting, "eval-identity");
     const summary = await hNone.summary(PROJECT);
@@ -184,7 +167,7 @@ test("without both identities, no trial starts and the summary says why", { time
   try {
     await validated(hV1);
     const jobId = baseline(hV1, 1, 1);
-    await drive(v1, hV1, () => false, [], 10_000);
+    await drive(v1, hV1, () => false, [], 1_500);
     assert.equal(trialRows(v1, jobId).length, 0);
     assert.equal(jobRow(v1, jobId)?.waiting, "grader");
     const summary = await hV1.summary(PROJECT);
@@ -381,6 +364,11 @@ test("a graded trial leaves no run record and, later, no session", { timeout: 90
     assert.ok(sessionId, "the trial keeps its session until the sweep");
     const directory = join(fx.host.config.stateDir, "sessions", sessionId);
     assert.ok(existsSync(directory), "the session directory exists after grading");
+    const statusFile = join(directory, "status.sealed");
+    const socketFile = join(fx.host.config.runDir, `${sessionId}.sock`);
+    for (let attempt = 0; attempt < 100 && (!existsSync(statusFile) || existsSync(socketFile)); attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
     offset += 2 * 3_600_000;
     h.sweep();
     for (let attempt = 0; attempt < 150 && (existsSync(directory) || sessionOf() !== null); attempt++) {

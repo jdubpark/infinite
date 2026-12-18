@@ -328,7 +328,7 @@ async function main() {
         return;
       }
     }
-    if (scenario === "mixed" && assignment.revision === 1) {
+    if (scenario === "mixed" && assignment.revision === 1 && !existsSync(join(receiptDir, "skip-permission-wait"))) {
       const response = await fetch(`${process.env.INFINITE_HOOK_URL}/claude`, {
         method: "POST",
         headers: { Authorization: `Bearer ${process.env.INFINITE_HOOK_TOKEN}`, "Content-Type": "application/json" },

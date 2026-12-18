@@ -22,6 +22,7 @@ import { useRunRequest } from "./useRunRequest";
 import { buildCurves, NO_NUMBERS_NOTE, omittedText } from "./goal-curve";
 import { CurveRow } from "./GoalCurves";
 import { CostLine, MoneyText } from "../cost/parts";
+import { TeamUsageCard } from "./TeamUsage";
 import { ASSESSMENT_LABEL, awaitsProvisionalAnswer, countsText, newestVerdictId, outcomeParts, ownerOutcomeLabel, resultText, type AssessedGoal } from "./goal-verdicts";
 import { CycleCriteria, GoalCriteriaPanel, useGoalVerdicts, type GoalVerdicts } from "./GoalCriteriaPanel";
 import { missionExtendChoices } from "../board/model";
@@ -160,6 +161,8 @@ export function GoalDetail({ connection, id }: { connection: Connection; id: str
           <Button compact title="Review team" secondary onPress={() => openTeam(cycle.teamId)} />
         </View>) : <Text style={t.note}>No earlier cycles recorded.</Text>}
       </Section>
+
+      <TeamUsageCard usage={goal.usage} enabled={me?.usage?.enabled === true} title="Goal spend" />
 
       {goal.tasks?.length ? <Section title="Tasks" count={goal.tasks.length}>
         <Text style={t.strong}>Total <MoneyText value={goal.tasks.reduce((total, task) => ({

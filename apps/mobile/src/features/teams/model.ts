@@ -151,6 +151,7 @@ export type ProductGoal = {
   maxRuns?: number; standing?: GoalStanding; maxMinutes: number; maxMembers: number; parallelism: number;
   revision: number; status: GoalStatus; reason?: string; createdAt: string; updatedAt: string; deadlineAt: string;
   ceilingAt?: string; stopReason?: "deadline" | "member-limit" | "provisional-met";
+  usage?: unknown;
   lineup: TeamLineup; linear?: LinearTracking; activeTeamId?: string; cycles: GoalCycle[]; memberCount: number;
   steering: { text: string; revision: number; at: string }[]; events: { at: string; text: string }[];
   outcomes: { result: GoalResult; summary: string; evidence: string; at: string; revision: number }[];

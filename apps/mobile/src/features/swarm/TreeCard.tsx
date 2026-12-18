@@ -6,6 +6,13 @@ import { useSwarmTheme } from "./styles";
 
 type PressMonkey = (monkey: Monkey) => void;
 
+export function StageDots({ track, label }: { track: readonly TrackStep[]; label: string }) {
+  const { s } = useSwarmTheme();
+  return <View accessible accessibilityLabel={label} style={s.dots}>
+    {track.map(step => <View key={step.stage} style={[s.dot, step.phase === "reached" && s.dotReached, step.phase === "active" && s.dotActive]} />)}
+  </View>;
+}
+
 export function StageTrack({ track, label }: { track: readonly TrackStep[]; label?: string }) {
   const { s } = useSwarmTheme();
   return <View accessible accessibilityLabel={label} style={s.track}>
@@ -34,7 +41,7 @@ function BranchSection({ branch, ruled, width, onOpen, onPressMonkey }: { branch
   </View> : null;
   return <View style={[s.section, ruled && s.sectionRule]}>
     {head && onOpen ? <Pressable accessibilityRole="button" accessibilityLabel={`Open team ${branch.title ?? ""}`} onPress={onOpen} style={({ pressed }) => pressed && s.pressed}>{head}</Pressable> : head}
-    <Roster monkeys={branch.monkeys} width={width} pixel={3} onPress={onPressMonkey} />
+    <Roster monkeys={branch.monkeys} width={width} onPress={onPressMonkey} />
     {branch.note ? <View style={s.note}>
       <Text style={[s.noteMark, branch.note.hot && s.hotText]}>▸</Text>
       <Text style={[s.noteText, branch.note.hot && s.hotText]} numberOfLines={2}>{branch.note.text}</Text>
@@ -60,7 +67,7 @@ export function TreeCard({ tree, width, onOpen, onOpenTeam, onPressMonkey }: { t
         {tree.cost ? <Text style={s.cost}>{tree.cost.text}</Text> : null}
       </View>
     </View>
-    {tree.boss ? <Roster monkeys={[tree.boss]} width={width} pixel={4} onPress={onPressMonkey} /> : null}
+    {tree.boss ? <Roster monkeys={[tree.boss]} width={width} onPress={onPressMonkey} /> : null}
     {tree.branches.map((branch, index) => {
       const teamId = nested ? branch.teamId : undefined;
       return <BranchSection key={branch.key} branch={branch} ruled={index > 0 || Boolean(tree.boss)} width={width}

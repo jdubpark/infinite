@@ -7,7 +7,7 @@ import { feedNotes, feedState, freshness, missionInput, sharedFeed, shownFeeds, 
 import { swarmSessions, type SwarmRoutine, type SwarmTeamRow } from "./model";
 import { useLiveFeed } from "./useLiveFeed";
 
-export type SwarmMe = Me & { providerCapabilities?: SwarmInput["providerCapabilities"]; missions?: { enabled: boolean } };
+export type SwarmMe = Me & { providerCapabilities?: SwarmInput["providerCapabilities"]; missions?: { enabled: boolean }; capabilities?: { swarmContext?: number } };
 
 const NO_GOALS: ProductGoal[] = [];
 const NO_MISSIONS: SwarmMission[] = [];

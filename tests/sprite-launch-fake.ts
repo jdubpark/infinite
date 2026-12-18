@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
+import { createServer, type IncomingMessage } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { Readable } from "node:stream";
 import { text as readText } from "node:stream/consumers";
 import type { TestContext } from "node:test";
@@ -14,7 +15,9 @@ import { SpriteBudget } from "../packages/host/src/sprites/budget.js";
 import { spritesConfigSchema } from "../packages/host/src/sprites/config.js";
 import { GoldenSprites } from "../packages/host/src/sprites/golden.js";
 import type { LaunchRequest } from "../packages/host/src/sprites/launch-store.js";
-import { SPRITE_HOME, SPRITE_SCRIPT_SHELL, SPRITE_WORK } from "../packages/host/src/sprites/launch-spec.js";
+import { CODEX_EXEC_ARGV, SPRITE_CODEX, SPRITE_HOME, SPRITE_SCRIPT_SHELL, SPRITE_WORK } from "../packages/host/src/sprites/launch-spec.js";
+import { SpriteLaunches } from "../packages/host/src/sprites/launch-operation.js";
+import { SpriteLaunchStore } from "../packages/host/src/sprites/launch-store.js";
 import { SpriteLedger, spriteOwnerLabel } from "../packages/host/src/sprites/ledger.js";
 import type { SpriteHost } from "../packages/host/src/sprites/service.js";
 
@@ -40,6 +43,11 @@ export function request(source: string, memberId = "member"): LaunchRequest {
 }
 
 type Command = { user: string; argv: string[]; cwd?: string; env?: Record<string, string>; max_output_bytes?: number };
+export type ExecLog =
+  | { kind: "lockdown"; command: Command }
+  | { kind: "session"; session: number; command: Command }
+  | { kind: "request"; session: number; command: Command; id?: string | number; method?: string; params?: any; line: string };
+const isLockdown = (command: Command) => command.user === "root" && command.argv[1]?.endsWith("/sandbox.js") === true;
 type Wire = { method: string; url: string; body?: unknown };
 type Sprite = { name: string; status: string; labels: string[]; config?: { auto_idle?: boolean } };
 export function publicOnly(value: unknown) {
@@ -83,6 +91,12 @@ export async function fixture(t: TestContext, smoke?: true) {
     streamOutput: (_command: Command): { stdout?: string; stderr?: string } => ({}),
     workerExec: undefined as ((socket: WebSocket) => void) | undefined,
     beforeWorkerToken: async () => {},
+    codexVersion: undefined as string | undefined,
+    failLockdown: false,
+    dropOn: undefined as string | undefined,
+    log: [] as ExecLog[],
+    sessions: 0,
+    processes: 0,
   };
   const server = createServer(async (req, res) => {
     try {
@@ -140,8 +154,13 @@ export async function fixture(t: TestContext, smoke?: true) {
         const command = body as Command;
         commands.push(command);
         const [file, arg] = command.argv;
-        const stdout = file === "id" ? (arg === "-u" ? "1201\n" : "1202\n") : file === "head" ? state.out : state.execStdout(command);
-        const status = command.argv.includes("seed-probe") && !state.hasBase ? 44 : state.execExit(command);
+        const version = file === SPRITE_CODEX && arg === "--version";
+        const stdout = file === "id" ? (arg === "-u" ? "1201\n" : "1202\n") : file === "head" ? state.out
+          : version ? `codex-cli ${state.codexVersion ?? "0.177.1"}\n` : state.execStdout(command);
+        const lockdown = isLockdown(command);
+        if (lockdown) state.log.push({ kind: "lockdown", command });
+        const status = command.argv.includes("seed-probe") && !state.hasBase ? 44
+          : lockdown && state.failLockdown ? 1 : state.execExit(command);
         reply({ type: "exec", exit_status: status, stdout, stderr: status ? token : "", truncated: false });
       } else if (action === "fork") {
         const { new_sprite_name: target, labels } = body as { new_sprite_name: string; labels?: string[] };
@@ -188,6 +207,54 @@ export async function fixture(t: TestContext, smoke?: true) {
     }
   });
   const sockets = new WebSocketServer({ server });
+  function codexSession(socket: WebSocket, req: IncomingMessage, command: Command) {
+    const session = ++state.sessions;
+    try {
+      assert.equal(req.headers.authorization, "Bearer " + state.workerToken);
+      assert.equal(req.headers["sprites-api-beta"], config.apiVersion);
+    } catch (error) {
+      errors.push(error);
+      socket.terminate();
+      return;
+    }
+    state.log.push({ kind: "session", session, command });
+    let pending = "";
+    const send = (code: number, bytes: string) => socket.send(Buffer.concat([Buffer.from([code]), Buffer.from(bytes)]));
+    const answer = (method: string): unknown => {
+      if (method === "environment/info") return { cwd: pathToFileURL(SPRITE_WORK).href };
+      if (method === "fs/getMetadata") return { exists: false, isFile: false };
+      if (method === "fs/readFile") return { contents: "" };
+      if (method === "fixture/read-write") return { contents: "SPRITE_VALUE" };
+      if (method === "process/start") return { processId: "p-" + ++state.processes };
+      return { ok: true };
+    };
+    socket.on("message", (data: Buffer, binary) => {
+      try {
+        assert.ok(binary);
+        if (data[0] === 4) {
+          socket.send(Buffer.from([3, 0]));
+          return;
+        }
+        assert.equal(data[0], 0);
+        pending += data.subarray(1).toString();
+        for (let end = pending.indexOf("\n"); end >= 0; end = pending.indexOf("\n")) {
+          const line = pending.slice(0, end);
+          pending = pending.slice(end + 1);
+          const message = JSON.parse(line) as { id?: string | number; method?: string; params?: unknown };
+          state.log.push({ kind: "request", session, command, id: message.id, method: message.method, params: message.params, line });
+          if (message.method !== undefined && message.method === state.dropOn) {
+            socket.terminate();
+            return;
+          }
+          if (message.method !== undefined && message.id !== undefined)
+            send(1, JSON.stringify({ id: message.id, result: answer(message.method) }) + "\n");
+        }
+      } catch (error) {
+        errors.push(error);
+        socket.terminate();
+      }
+    });
+  }
   sockets.on("connection", (socket, req) => {
     calls.push({ method: "WS", url: req.url! });
     const url = new URL(req.url!, "http://127.0.0.1");
@@ -204,6 +271,10 @@ export async function fixture(t: TestContext, smoke?: true) {
       return;
     }
     socket.send(JSON.stringify({ type: "session_info", session_id: "session", tty: false }));
+    if (command.argv.length === CODEX_EXEC_ARGV.length && CODEX_EXEC_ARGV.every((arg, index) => command.argv[index] === arg)) {
+      codexSession(socket, req, command);
+      return;
+    }
     if (state.workerExec && command.argv[2] === "attach") {
       try {
         assert.ok(req.headers.authorization === "Bearer " + state.workerToken);
@@ -266,4 +337,21 @@ export async function fixture(t: TestContext, smoke?: true) {
     return result.name;
   }
   return { dir, key, config, apiUrl, api, host, reopen, sprites, services, calls, commands, streams, state, build, installation, golden };
+}
+
+export async function codexMember(t: TestContext, memberId = "member") {
+  const f = await fixture(t);
+  const source = await f.build();
+  const launches = new SpriteLaunches(f.host, new SpriteLaunchStore(f.dir, f.key), { openSeed: seed });
+  await launches.recover();
+  const member = await launches.launch(request(source, memberId));
+  assert.equal(member.status, "started");
+  const name = member.name;
+  f.state.log.length = 0;
+  f.state.sessions = 0;
+  return {
+    f, name,
+    bootstrap: { name, token: f.state.workerToken, apiUrl: f.apiUrl, apiVersion: f.config.apiVersion },
+    owner: { stateDir: f.dir, key: f.key, runId: "run", memberId },
+  };
 }

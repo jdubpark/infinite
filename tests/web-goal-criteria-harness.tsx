@@ -4,7 +4,7 @@ import { ApiContext, ApiError, type Api, type Me, type TeamModelProfile } from "
 import { MachineProvider } from "../apps/web/src/machines";
 import { GoalCreate } from "../apps/web/src/goals";
 import { GoalCriteriaPanel } from "../apps/web/src/goal-criteria";
-import type { GoalRecordView, RecordCriterion } from "../apps/web/src/goal-criteria-model";
+import type { GoalRecordView, RecordCriterion } from "../packages/attention/src/goal-criteria";
 
 const scenario = new URLSearchParams(window.location.search).get("scenario") ?? "record";
 const requests: { path: string; body?: unknown }[] = [];

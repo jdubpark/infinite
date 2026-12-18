@@ -72,6 +72,7 @@ export function MissionDetail({ connection, id }: { connection: Connection; id: 
   const projectName = group?.name ?? mission.groupName;
   const repoName = (projectId: string) => me?.projects?.find(project => project.id === projectId)?.name
     ?? group?.repos.find(repo => repo.projectId === projectId)?.name ?? projectId;
+  const openSubtask = (subtaskId: string) => router.push({ pathname: "/mission/subtask", params: { id, subtask: subtaskId, machine } });
   const send = (action: string, label: string, fields?: Record<string, string | number>) => request.send(`/missions/${id}/${action}`, label, mission.revision, fields);
   const extend = (minutes: number) => { setExtendOpen(false); send("extend", "Time extension", { minutes }); };
   const extendChoices = (secondary: boolean) => <View style={s.controls}>
@@ -113,21 +114,22 @@ export function MissionDetail({ connection, id }: { connection: Connection; id: 
         repoName={repoName}
         onOpenTeam={teamId => router.push({ pathname: "/team/[id]", params: { id: teamId, machine } })}
         onOpenSession={sessionId => router.push({ pathname: "/session/[id]", params: { id: sessionId, machine } })}
+        onOpenSubtask={openSubtask}
       />
 
       <Section title="Subtasks" count={mission.subtasks.length}>
         {mission.subtasks.length ? mission.subtasks.map(subtask => {
           const label = missionSubtaskLabel(subtask.status);
-          return <Pressable key={subtask.id} accessibilityRole="button" accessibilityState={{ disabled: !subtask.teamId }}
-            accessibilityLabel={`${subtask.title}, ${repoName(subtask.repoProjectId)}, ${label}${subtask.teamId ? ", open team" : ""}`}
-            disabled={!subtask.teamId} onPress={() => router.push({ pathname: "/team/[id]", params: { id: subtask.teamId!, machine } })}
-            style={({ pressed }) => [s.subtask, pressed && s.pressed, !subtask.teamId && s.inactive]}>
+          return <Pressable key={subtask.id} accessibilityRole="button"
+            accessibilityLabel={`${subtask.title}, ${repoName(subtask.repoProjectId)}, ${label}. Inspect subtask`}
+            onPress={() => openSubtask(subtask.id)}
+            style={({ pressed }) => [s.subtask, pressed && s.pressed]}>
             <View style={s.subtaskIcon}><StatusIcon kind={subtask.status === "done" ? "done" : subtask.status === "running" ? "progress" : subtask.status === "blocked" ? "blocked" : subtask.status === "cancelled" ? "cancelled" : "todo"} size={15} /></View>
             <View style={s.subtaskMain}>
               <Text style={s.subtaskTitle} numberOfLines={1}>{subtask.title}</Text>
               <Text style={t.note} numberOfLines={2}>{repoName(subtask.repoProjectId)} · {subtask.size} · {label}{subtask.size === "team" ? ` · ${subtask.parallelism} parallel` : ""}{subtask.dependsOn.length ? ` · after ${subtask.dependsOn.map(titleOf).join(", ")}` : ""}</Text>
             </View>
-            {subtask.teamId ? <Glyph name="forward" size={12} color={theme.colors.mutedInk} /> : null}
+            <Glyph name="forward" size={12} color={theme.colors.mutedInk} />
           </Pressable>;
         }) : <Text style={t.note}>No subtasks have been dispatched.</Text>}
       </Section>
@@ -200,7 +202,6 @@ const s = StyleSheet.create({
   answerInput: { minHeight: 54, maxHeight: 150, borderWidth: 1, borderColor: theme.colors.fieldRule, borderRadius: theme.radius.message, padding: 10, color: theme.colors.ink, backgroundColor: theme.colors.paper, fontSize: 14, lineHeight: 20 },
   subtask: { minHeight: 58, flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 9, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
   pressed: { backgroundColor: theme.colors.secondarySurface },
-  inactive: { opacity: 0.72 },
   subtaskIcon: { width: 22, alignItems: "center" },
   subtaskMain: { flex: 1, minWidth: 0, gap: 2 },
   subtaskTitle: { fontSize: 14, fontWeight: "600", color: theme.colors.ink },

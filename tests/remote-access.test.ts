@@ -34,6 +34,12 @@ test("encrypted relay creates and steers real sessions while retaining roles and
     const owner = connect("owner"), viewer = connect("viewer"), controller = connect("controller");
     const me = await waitFor(() => owner.request<{ machine: { id: string }; role: string }>("/me").catch(() => null), value => value?.role === "owner");
     assert.equal(me!.machine.id, machineId);
+    const roleDenied = (error: RemoteError) => error.status === 403 && error.code !== "remote-endpoint-denied";
+    await assert.rejects(viewer.request("/permissions/status"), roleDenied);
+    const goal = `/goals/${randomUUID()}`;
+    for (const path of [`${goal}/record`, `${goal}/extend`, `/teams/${randomUUID()}/tasks/task-1/rating`, "/projects/rehearsal/source/refresh"]) {
+      await assert.rejects(controller.request(path, { method: "POST", body: {} }), roleDenied, path);
+    }
     const title = "Remote private content sentinel";
     const create = { requestId: randomUUID(), provider: "demo", projectId: "rehearsal", title, prompt: "remote rehearsal" };
     await assert.rejects(viewer.request("/sessions", { body: create }), (error: RemoteError) => error.status === 403);
@@ -489,30 +495,35 @@ test("the relay carries the permission decision log and a mark, and refuses the 
     await client.request("/permissions/marks", { method: "POST", body: { requestId: randomUUID(), decisionId: "pd-0123456789abcdef0123456789abcdef", label: "wrong", note: "Should have asked." } });
     assert.equal(runner.requests.length, 5, "the phone's review reads and its mark reach the host");
     for (const [method, path] of [["POST", "/permissions/delegations"], ["POST", "/permissions/revocations"], ["POST", "/permissions/reopenings"],
-      ["POST", "/permissions/unlocks"], ["GET", "/permissions/status"], ["GET", "/permissions/decisions/pd-1/../../me"], ["POST", "/permissions/log"]] as const)
+      ["POST", "/permissions/unlocks"], ["GET", "/permissions/decisions/pd-1/../../me"], ["POST", "/permissions/log"]] as const)
       await assert.rejects(client.request(path, { method, body: method === "GET" ? undefined : {} }), (error: RemoteError) => error.status === 403);
     assert.equal(runner.requests.length, 5, "an act that changes what the permission agent may decide never passes the relay");
   } finally { client.close(); runner.close(); }
 });
 
-test("the relay refuses objective records", async () => {
+test("the relay limits goal records, verdicts and extensions to their exact methods and paths", async () => {
   const runner = await httpRunner();
   const client = createRemoteClient({ url: runner.url, token: runner.token });
+  const id = randomUUID();
+  const goal = `/goals/${id}`;
+  const denied = (error: RemoteError) => error.status === 403 && error.code === "remote-endpoint-denied";
   try {
-    await client.request("/me");
-    for (const path of [`/goals/${randomUUID()}/record`, `/goals/${randomUUID()}/record?version=1`, `/teams/${randomUUID()}/record`])
-      await assert.rejects(client.request(path), (error: RemoteError) => error.status === 403 && error.code === "remote-endpoint-denied");
-    assert.equal(runner.requests.length, 1, "a refused record read does not reach the host");
-  } finally { client.close(); runner.close(); }
-});
-
-test("the relay refuses the verdicts read", async () => {
-  const runner = await httpRunner();
-  const client = createRemoteClient({ url: runner.url, token: runner.token });
-  try {
-    await client.request("/me");
-    await assert.rejects(client.request(`/goals/${randomUUID()}/verdicts`), (error: RemoteError) => error.status === 403 && error.code === "remote-endpoint-denied");
-    assert.equal(runner.requests.length, 1, "a refused verdicts read does not reach the host");
+    const allowed = [["GET", "record"], ["GET", "verdicts"], ["POST", "record"], ["POST", "extend"]] as const;
+    for (const [index, [method, action]] of allowed.entries()) {
+      const path = `${goal}/${action}`;
+      const options = { method, body: method === "POST" ? {} : undefined };
+      assert.deepEqual(await client.request(path, options), { count: index + 1, method, path: `/api${path}` });
+      await assert.rejects(client.request(`${path}/extra`, options), denied);
+      await assert.rejects(client.request(`/goals/not-a-uuid/${action}`, options), denied);
+    }
+    assert.deepEqual(await client.request(`${goal}/record?version=1`), { count: allowed.length + 1, method: "GET", path: `/api${goal}/record?version=1` });
+    for (const [method, path] of [
+      ["PUT", `${goal}/record`], ["DELETE", `${goal}/record`], ["POST", `${goal}/verdicts`], ["GET", `${goal}/extend`],
+      ["GET", `${goal}/withdraw`], ["POST", `${goal}/withdraw`], ["GET", `/teams/${id}/record`],
+    ] as const) {
+      await assert.rejects(client.request(path, { method, body: method === "GET" ? undefined : {} }), denied, `${method} ${path}`);
+    }
+    assert.equal(runner.requests.length, allowed.length + 1);
   } finally { client.close(); runner.close(); }
 });
 
@@ -528,7 +539,6 @@ test("the relay carries the reported-numbers curve read and nothing beside it", 
       await assert.rejects(client.request(`/goals/${id}/metrics`, { method, body: {} }), denied);
     await assert.rejects(client.request(`/goals/${id}/metrics/extra`), denied);
     await assert.rejects(client.request(`/goals/not-a-uuid/metrics`), denied);
-    await assert.rejects(client.request(`/goals/${id}/verdicts`), denied);
     assert.equal(runner.requests.length, 2, "only the one allowed curve read reached the host");
   } finally { client.close(); runner.close(); }
 });
@@ -555,13 +565,35 @@ test("the relay refuses routing writes", async () => {
   } finally { client.close(); runner.close(); }
 });
 
-test("the relay refuses corrections", async () => {
+test("the relay allows task ratings, source refresh and permission status only on their exact routes", async () => {
   const runner = await httpRunner();
   const client = createRemoteClient({ url: runner.url, token: runner.token });
+  const tasks = `/teams/${randomUUID()}/tasks`;
+  const source = "/projects/shop-1/source";
   try {
-    await client.request("/me");
-    await assert.rejects(client.request(`/goals/${randomUUID()}/record`, { method: "POST", body: {} }), (error: RemoteError) => error.status === 403 && error.code === "remote-endpoint-denied");
-    assert.equal(runner.requests.length, 1, "a refused correction does not reach the host");
+    const allowed = [
+      ["POST", `${tasks}/task-1/rating`],
+      ["POST", `${tasks}/scout%3Aread-2/rating`],
+      ["POST", `${source}/refresh`],
+      ["GET", "/permissions/status"],
+    ] as const;
+    for (const [index, [method, path]] of allowed.entries()) {
+      assert.deepEqual(await client.request(path, { method, body: method === "GET" ? undefined : {} }),
+        { count: index + 1, method, path: `/api${path}` });
+    }
+    for (const [method, path] of [
+      ["GET", `${tasks}/task-1/rating`], ["POST", "/teams/not-a-uuid/tasks/task-1/rating"],
+      ["POST", `${tasks}/task-1/rating/extra`], ["POST", `${tasks}/task-1/other`],
+      ["POST", `${tasks}/1task/rating`], ["POST", `${tasks}/scout:Bad/rating`],
+      ["POST", `${tasks}/${"a".repeat(41)}/rating`], ["POST", `${tasks}/other:task/rating`],
+      ["GET", `${source}/refresh`], ["POST", "/projects/Shop/source/refresh"],
+      ["POST", `${source}/refresh/extra`], ["POST", `${source}/apply`],
+      ["POST", "/permissions/status"], ["GET", "/permissions/status/extra"], ["GET", "/permissions/delegations"],
+    ] as const) {
+      await assert.rejects(client.request(path, { method, body: method === "GET" ? undefined : {} }),
+        (error: RemoteError) => error.status === 403 && error.code === "remote-endpoint-denied", `${method} ${path}`);
+    }
+    assert.equal(runner.requests.length, allowed.length, "refused requests never reach the host");
   } finally { client.close(); runner.close(); }
 });
 

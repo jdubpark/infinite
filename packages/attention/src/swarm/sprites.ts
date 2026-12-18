@@ -3,6 +3,7 @@ import type { AgentState } from "./types.js";
 export type Rgb = readonly [number, number, number];
 export type PixelGrid = (Rgb | null)[][];
 export type MonkeyKind = "member" | "orchestrator";
+export type MonkeySize = "large" | "mini";
 
 const MEMBER = [
   "....BBB.....",
@@ -30,6 +31,25 @@ const ORCHESTRATOR = [
   "....BB...BB...T..",
   "...DDD...DDD.TT..",
 ];
+
+const MINI_MEMBER = [
+  ".BBBBB.",
+  "FBEFEBF",
+  ".FFMFF.",
+  "..BLB.T",
+];
+const MINI_ORCHESTRATOR = [
+  "B.BBB.B",
+  "BFEFEFB",
+  "BBFMFBB",
+  "..BLB..",
+];
+const SHAPES: Record<MonkeySize, Record<MonkeyKind, readonly string[]>> = {
+  large: { member: MEMBER, orchestrator: ORCHESTRATOR }, mini: { member: MINI_MEMBER, orchestrator: MINI_ORCHESTRATOR },
+};
+const MINI_BADGE: readonly [number, number][] = [[0, -1]];
+const MINI_STOPPED = 0.5;
+const MINI_CLOSED_EYE = 0.72;
 
 export const MONKEY_FURS: readonly Rgb[] = [
   [226, 150, 52], [86, 140, 230], [222, 74, 96], [238, 128, 54], [150, 92, 220], [60, 180, 200], [120, 190, 90],
@@ -66,18 +86,24 @@ export function monkeyFur(index: number): Rgb {
   return MONKEY_FURS[((index % MONKEY_FURS.length) + MONKEY_FURS.length) % MONKEY_FURS.length];
 }
 
-export function monkeyPixels(kind: MonkeyKind, fur: Rgb, state: AgentState, frame = 0): PixelGrid {
+export function monkeyPixels(kind: MonkeyKind, fur: Rgb, state: AgentState, frame = 0, size: MonkeySize = "large"): PixelGrid {
+  const mini = size === "mini";
   const resting = state === "waiting" || state === "queued" || state === "stopped";
   const broken = state === "fault";
+  const closed = mini ? scale(MONKEY_COLORS.skin, MINI_CLOSED_EYE) : MONKEY_COLORS.skin;
   const palette: Record<string, Rgb> = {
     B: fur, D: scale(fur, 0.62), T: scale(fur, 0.62), L: scale(fur, 1.35),
     F: MONKEY_COLORS.skin, M: MONKEY_COLORS.mouth,
-    E: broken ? MONKEY_COLORS.alert : resting ? MONKEY_COLORS.skin : MONKEY_COLORS.eye,
+    E: broken ? MONKEY_COLORS.alert : resting ? closed : MONKEY_COLORS.eye,
     H: broken ? MONKEY_COLORS.alert : resting ? MONKEY_COLORS.eye : MONKEY_COLORS.highlight,
   };
-  const grid: PixelGrid = (kind === "orchestrator" ? ORCHESTRATOR : MEMBER).map(row => [...row].map(ch => palette[ch] ?? null));
+  const faded = mini && state === "stopped";
+  const grid: PixelGrid = SHAPES[size][kind].map(row => [...row].map(ch => {
+    const color = palette[ch];
+    return color ? (faded ? scale(color, MINI_STOPPED) : color) : null;
+  }));
   const badge = BADGES[state];
   if (badge && !(badge.blink && frame % 4 >= 2))
-    for (const [y, dx] of badge.cells) grid[y][grid[y].length + dx] = badge.color;
+    for (const [y, dx] of mini ? MINI_BADGE : badge.cells) grid[y][grid[y].length + dx] = badge.color;
   return grid;
 }

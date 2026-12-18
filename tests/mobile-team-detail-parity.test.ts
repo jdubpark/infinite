@@ -1,0 +1,180 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  compactAssignments, finalEvidenceOf, isAwaitingExitMember, recordedLabel, resolveMissionChild, subtaskMetaLine, unlinkedChildText, workerTone,
+} from "../apps/mobile/src/features/board/mission-subtask-model.ts";
+import {
+  compactAssignments as webCompactAssignments, resolveMissionChild as webResolveMissionChild,
+} from "../apps/web/src/mission-inspector/progress-store.ts";
+import { linearCheckedLine, linearIssueDescription, linearIssueLink } from "../apps/mobile/src/features/teams/linear-model.ts";
+import { readUsageRollup, usageFigure, usageProvenance, usageRollupLines, type UsageTotalsView } from "../apps/mobile/src/features/teams/usage-model.ts";
+import type { MissionProgressMember, MissionProgressSnapshot, MissionSubtask } from "../apps/mobile/src/api/client.ts";
+import type { LinearTracking } from "../apps/mobile/src/features/teams/model.ts";
+
+const totals = (cost: number, messages: number, pricing: Partial<UsageTotalsView["pricing"]> = {}): UsageTotalsView => ({
+  cost, messages, pricing: { configured: 0, provider: 0, unknown: 0, ...pricing },
+});
+
+test("usage figures say when a price is partial or missing", () => {
+  assert.deepEqual(usageFigure(totals(1.5, 4, { configured: 4 })), { text: "$1.50", atLeast: false, unpriced: false, provenance: "4 steps (4 configured price)" });
+  assert.equal(usageFigure(totals(1.5, 4, { configured: 3, unknown: 1 })).atLeast, true);
+  assert.deepEqual(usageFigure(totals(0, 3, { unknown: 3 })), { text: "No price available", atLeast: false, unpriced: true, provenance: "3 steps · 3 steps unpriced" });
+  assert.equal(usageProvenance(totals(0.2, 1, { provider: 1, catalog: 0 })), "1 step (1 reported by OpenCode)");
+  assert.equal(usageProvenance(totals(0.2, 3, { catalog: 2, configured: 1 })), "3 steps (1 configured price, 2 catalog price)");
+});
+
+test("a team rollup hides the total when only unmeasured members ran and lists providers before profiles", () => {
+  const empty = { total: totals(0, 0), byProfile: {}, byProvider: {}, unmeasuredMembers: 2 };
+  const lines = usageRollupLines(empty, name => name);
+  assert.equal(lines.figure, null);
+  assert.equal(lines.missing, "Unmeasured");
+  assert.match(lines.unmeasured ?? "", /^2 members unmeasured\./);
+  const mixed = usageRollupLines({
+    total: totals(3, 6, { configured: 6 }), unmeasuredMembers: 0,
+    byProvider: { opencode: totals(3, 6, { configured: 6 }), codex: undefined },
+    byProfile: { fast: totals(1, 2, { configured: 2 }), strong: totals(2, 4, { configured: 4 }) },
+  }, name => name === "opencode" ? "OpenCode" : name);
+  assert.equal(mixed.figure?.text, "$3.00");
+  assert.equal(mixed.unmeasured, null);
+  assert.deepEqual(mixed.rows.map(row => row.label), ["OpenCode", "Profile fast", "Profile strong"]);
+});
+
+test("the phone distinguishes incomplete measurement, unavailable usage and missing prices", () => {
+  const priced = totals(2, 2, { configured: 2 });
+  const read = (fields: Record<string, unknown>) => {
+    const rollup = readUsageRollup({ total: priced, unmeasuredMembers: 0, byProvider: { opencode: priced }, ...fields });
+    assert.ok(rollup);
+    return usageRollupLines(rollup, name => name);
+  };
+  assert.equal(read({}).figure?.atLeast, false);
+  const partial = read({ partialMembers: 1 });
+  assert.equal(partial.figure?.atLeast, true);
+  assert.equal(read({ partialMembers: 1, total: totals(0.0012, 1, { configured: 1 }) }).figure?.text, "$0.0012");
+  assert.equal(partial.rows[0]?.figure.atLeast, true);
+  assert.match(partial.unmeasured ?? "", /1 member partially measured/);
+  assert.equal(read({ unmeasuredMembers: 1 }).figure?.atLeast, true);
+  const mixed = read({ unavailable: true, unmeasuredMembers: 1 });
+  assert.equal(mixed.figure?.atLeast, true);
+  assert.match(mixed.unmeasured ?? "", /unavailable/);
+  const unavailable = read({ total: totals(0, 0), byProvider: {}, unmeasuredMembers: 1, unavailable: true });
+  assert.equal(unavailable.figure, null);
+  assert.equal(unavailable.missing, "Usage unavailable");
+  const unpriced = read({ total: totals(0, 2, { unknown: 2 }), partialMembers: 1 });
+  assert.equal(unpriced.figure?.text, "No price available");
+  assert.equal(unpriced.figure?.atLeast, false);
+});
+
+test("a malformed usage payload renders nothing instead of a wrong figure", () => {
+  assert.equal(readUsageRollup(undefined), undefined);
+  assert.equal(readUsageRollup({ total: { cost: "1" }, unmeasuredMembers: 0 }), undefined);
+  const parsed = readUsageRollup({ total: totals(1, 1), unmeasuredMembers: 0, byProfile: { good: totals(1, 1), bad: { cost: 1 } }, byProvider: null });
+  assert.deepEqual(Object.keys(parsed?.byProfile ?? {}), ["good"]);
+  assert.deepEqual(parsed?.byProvider, {});
+});
+
+const tracking = (issue: Record<string, unknown> | undefined, extra: Partial<LinearTracking> = {}) =>
+  ({ status: "synced", ...extra, ...(issue ? { issue: { identifier: "ENG-1", url: "https://linear.app/x/issue/ENG-1", title: "Title", state: { name: "In Progress" }, ...issue } } : {}) }) as LinearTracking;
+
+test("the Linear description is plain text and absent when empty or not a string", () => {
+  assert.equal(linearIssueDescription(tracking({ description: "  Line one\r\nLine two\u0007 <b>bold</b>  " })), "Line one\nLine two <b>bold</b>");
+  assert.equal(linearIssueDescription(tracking({ description: null })), undefined);
+  assert.equal(linearIssueDescription(tracking({ description: "   " })), undefined);
+  assert.equal(linearIssueDescription(tracking({ description: { html: "<script>" } })), undefined);
+  assert.equal(linearIssueDescription(tracking(undefined)), undefined);
+});
+
+test("the Linear link opens only plain https addresses", () => {
+  assert.equal(linearIssueLink(tracking({})), "https://linear.app/x/issue/ENG-1");
+  assert.equal(linearIssueLink(tracking({ url: "javascript:alert(1)" })), undefined);
+  assert.equal(linearIssueLink(tracking({ url: "https://user:pass@linear.app/x" })), undefined);
+  assert.equal(linearIssueLink(tracking({ url: "http://linear.app/x" })), undefined);
+});
+
+test("the Linear freshness line names cached data and missing checks", () => {
+  assert.equal(linearCheckedLine(tracking({}, { checkedAt: "2026-12-01T00:00:00.000Z" }), false, () => "5m ago"), "Last checked 5m ago");
+  assert.equal(linearCheckedLine(tracking({}, { checkedAt: "not a date" }), true, () => "x"), "No check recorded · showing cached host data");
+});
+
+const member = (overrides: Partial<MissionProgressMember> = {}): MissionProgressMember => ({
+  runId: "run", memberId: "m", sessionId: "s", revision: 1, role: "implementer", recordedStatus: "running", workerStatus: "running", ...overrides,
+});
+
+test("subtask helpers describe assignments, workers, and plan facts", () => {
+  assert.equal(recordedLabel(member({ recordedStatus: "reported" })), "reported, awaiting exit");
+  assert.equal(recordedLabel(member({ recordedStatus: "reported", exitConfirmedAt: "2026-12-01T00:00:00.000Z" })), "reported");
+  assert.equal(workerTone("starting"), "live");
+  assert.equal(workerTone("recording-error"), "error");
+  assert.equal(workerTone("unknown"), "attention");
+  assert.equal(workerTone("not-sampled"), undefined);
+  const subtask = { status: "running", size: "team", parallelism: 3, dependsOn: ["a"] } as const;
+  assert.equal(subtaskMetaLine({ ...subtask, dependsOn: ["a"] }, "repo", id => id === "a" ? "First" : id), "repo · running · team · 3 parallel · after First");
+  assert.equal(subtaskMetaLine({ status: "queued", size: "solo", parallelism: 1, dependsOn: [] }, "repo", id => id), "repo · queued · solo");
+  assert.match(unlinkedChildText({ kind: "mismatched", reason: "Link differs." }), /^Link differs\. Entries and team navigation stay off/);
+  const base = { id: "t", repoProjectId: "p", title: "T", objective: "o", size: "team", parallelism: 1, dependsOn: [], status: "done" } as MissionSubtask;
+  assert.equal(finalEvidenceOf(base), undefined);
+  assert.deepEqual(finalEvidenceOf({ ...base, finalEvidence: { reason: "Cancelled", headCommit: 5 } } as MissionSubtask), { reason: "Cancelled" });
+});
+
+function prng(seed: number) {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let value = state;
+    value = Math.imul(value ^ (value >>> 15), value | 1);
+    value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
+    return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function pick<T>(random: () => number, values: readonly T[]): T { return values[Math.floor(random() * values.length)]!; }
+const ROLES = ["implementer", "reviewer", "integrator", "project-manager"] as const;
+const RECORDED = ["queued", "running", "waiting", "reported", "stopped", "unavailable"] as const;
+const WORKERS = ["starting", "running", "exited", "unavailable", "recording-error", "unknown", "mismatched", "not-sampled"] as const;
+
+function generatedMembers(random: () => number): MissionProgressMember[] {
+  return Array.from({ length: Math.floor(random() * 9) }, (_, index) => member({
+    memberId: `m${index}`, sessionId: `s${index}`, revision: 1 + Math.floor(random() * 3), role: pick(random, ROLES),
+    ...(random() < 0.8 ? { taskId: pick(random, ["t1", "t2", "t3"]) } : {}),
+    recordedStatus: pick(random, RECORDED), workerStatus: pick(random, WORKERS),
+    ...(random() < 0.4 ? { exitConfirmedAt: "2026-12-01T00:00:00.000Z" } : {}),
+  }));
+}
+
+test("the phone assignment grouping matches the web inspector on generated rosters", () => {
+  const seed = Number(process.env.SEED ?? 608);
+  const random = prng(seed);
+  for (let round = 0; round < 400; round += 1) {
+    const members = generatedMembers(random);
+    const phone = compactAssignments(members);
+    const web = webCompactAssignments(members as Parameters<typeof webCompactAssignments>[0]);
+    assert.deepEqual(phone, web, `seed ${seed} round ${round}`);
+    const listed = [...phone.active.flatMap(group => [group.member, ...group.priorAttempts]), ...phone.finished];
+    assert.equal(listed.length, members.length, `every assignment appears once, seed ${seed} round ${round}`);
+    for (const group of phone.active) assert.equal(group.member.recordedStatus === "stopped" || (group.member.recordedStatus === "reported" && !isAwaitingExitMember(group.member)), false);
+  }
+});
+
+test("the phone child resolution matches the web inspector on generated snapshots", () => {
+  const seed = Number(process.env.SEED ?? 1608);
+  const random = prng(seed);
+  for (let round = 0; round < 400; round += 1) {
+    const subtask = { id: "sub", repoProjectId: "repo", ...(random() < 0.7 ? { teamId: pick(random, ["run-a", "run-b"]) } : {}) };
+    const childKind = pick(random, ["not-created", "missing", "mismatched", "linked", "absent"] as const);
+    const snapshot: MissionProgressSnapshot | undefined = random() < 0.15 ? undefined : {
+      mission: { id: random() < 0.9 ? "mission" : "other", title: "M", status: "working", revision: 1 },
+      subtasks: childKind === "absent" ? [] : [{
+        id: "sub", title: "Sub", repoProjectId: "repo", status: "running",
+        child: childKind === "linked"
+          ? { kind: "linked", runId: pick(random, ["run-a", "run-b", ""]), missionId: random() < 0.9 ? "mission" : "other", projectId: random() < 0.9 ? "repo" : "elsewhere", revision: 1, status: "implementing", assignments: [], checks: [] }
+          : { kind: childKind },
+      }],
+      ...(random() < 0.3 ? { subtasksTruncated: true as const } : {}),
+    };
+    const options = { ...(random() < 0.3 ? { progressError: "offline" } : {}), progressLoading: random() < 0.5 };
+    const phone = resolveMissionChild("mission", subtask, snapshot, options);
+    const web = webResolveMissionChild({ id: "mission" }, subtask, (snapshot ?? null) as Parameters<typeof webResolveMissionChild>[2], options);
+    assert.equal(phone.kind, web.kind, `seed ${seed} round ${round}`);
+    if (phone.kind === "linked" && web.kind === "linked") assert.equal(phone.verifiedTeamId, web.verifiedTeamId);
+    if (phone.kind === "linked") assert.equal(phone.verifiedTeamId, subtask.teamId, "entries only load for the subtask's recorded team");
+  }
+});

@@ -98,3 +98,39 @@ export const ROLE_LABELS: Record<(typeof ROLE_OPTIONS)[number], string> = { impl
 export function rubricMean(r: ModelRow["rubric"]): number | null {
   return r ? (r.correctness + r.cleanliness + r.extensibility + r.docs) / 4 : null;
 }
+
+export type RatingRequest = { requestId: string; score: OwnerRating["score"] };
+
+export type RatingTask = { id: string; revision?: unknown; ownerRating?: OwnerRating };
+export type RatingTarget = { key: string; id: string; revision: number; baseline: string };
+
+export function ratingTarget(machine: string, teamId: string, task: RatingTask): RatingTarget | null {
+  const { id, revision } = task;
+  if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 1) return null;
+  const baseline = JSON.stringify([task.ownerRating?.score, task.ownerRating?.at]);
+  return { key: JSON.stringify([machine, teamId, id, revision]), id, revision, baseline };
+}
+
+export function ratingRequest(previous: { request: RatingRequest; baseline: string | null } | undefined, baseline: string, score: OwnerRating["score"], createId: () => string): RatingRequest {
+  if (previous?.baseline === baseline && previous.request.score === score) return previous.request;
+  return { requestId: createId(), score };
+}
+
+export function ratingConfirmed(target: RatingTarget, request: RatingRequest, receipt: unknown): boolean {
+  if (!receipt || typeof receipt !== "object" || !("id" in receipt) || receipt.id !== target.id ||
+      !("revision" in receipt) || receipt.revision !== target.revision || !("ownerRating" in receipt)) return false;
+  const rating = receipt.ownerRating;
+  return rating !== null && typeof rating === "object" && "score" in rating && rating.score === request.score;
+}
+
+export const RATING_UNAVAILABLE = "Task ratings from the phone are not available on this host yet.";
+
+export function ratingFailure(failure: unknown): string {
+  if (failure && typeof failure === "object") {
+    if ("status" in failure && "code" in failure &&
+        ((failure.status === 403 && failure.code === "remote-endpoint-denied") ||
+         (failure.status === 404 && failure.code === "route-not-found"))) return RATING_UNAVAILABLE;
+    if ("message" in failure && typeof failure.message === "string" && failure.message.trim()) return failure.message;
+  }
+  return "The host did not confirm your rating. Choose the same score to retry.";
+}

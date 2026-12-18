@@ -1,6 +1,6 @@
 import {
   allAgents, ROLE_NAME, STAGES, STAGE_LABEL, STATE_LABEL,
-  type Agent, type AgentState, type Ghost, type Hold, type MonkeyKind, type Stage, type Swarm, type SwarmModel, type SwarmSession, type SwarmTeam, type Unit,
+  type Agent, type AgentState, type Ghost, type Hold, type MonkeyKind, type RoleCode, type Stage, type Swarm, type SwarmModel, type SwarmSession, type SwarmTeam, type Unit,
 } from "@infinite/attention/swarm";
 import type { SessionRow } from "../../api/client";
 import { age } from "../../status";
@@ -80,8 +80,11 @@ export function toMonkey(agent: Agent, order: FurOrder, now: number): Monkey {
 
 export const monkeyTitle = (monkey: Monkey) => monkey.kind === "orchestrator" ? `${monkey.name} ♛` : monkey.name;
 
-export function perchName(monkey: Pick<Monkey, "name" | "kind" | "agent">, room: number): string {
-  return monkey.kind === "orchestrator" && !nameFits(monkey.name, room) ? monkey.agent.role : monkey.name;
+export function seatName(monkey: Pick<Monkey, "name" | "kind" | "agent">, room: number): string {
+  if (nameFits(monkey.name, room)) return monkey.name;
+  if (monkey.kind === "orchestrator") return monkey.agent.role;
+  const numbered = /^[a-z][a-z-]*\s+(\d+)$/.exec(monkey.name);
+  return numbered ? `${monkey.agent.role} ${numbered[1]}` : monkey.name;
 }
 
 export function monkeyLabel(monkey: Monkey): string {
@@ -113,6 +116,41 @@ export function monkeyTarget(agent: Pick<Agent, "state" | "sessionId">, decision
   if (agent.state !== "needs-you") return undefined;
   if (decisionQueue) return { kind: "decisions" };
   return agent.sessionId ? { kind: "session", id: agent.sessionId } : undefined;
+}
+
+const FOLDED_STATES = ["reported", "stopped"] as const satisfies readonly AgentState[];
+type FoldedState = typeof FOLDED_STATES[number];
+
+export type Folded = { count: number; states: { state: FoldedState; count: number }[]; roles: { role: RoleCode; count: number }[]; monkeys: Monkey[] };
+export type Seating = { seats: Monkey[]; folded?: Folded };
+
+const folds = (monkey: Monkey) => FOLDED_STATES.some(state => state === monkey.agent.state);
+
+export function seating(monkeys: readonly Monkey[]): Seating {
+  const active = monkeys.filter(monkey => !folds(monkey));
+  const seats = [...active.filter(monkey => monkey.agent.state === "needs-you"), ...active.filter(monkey => monkey.agent.state !== "needs-you")];
+  const resting = FOLDED_STATES.flatMap(state => monkeys.filter(monkey => monkey.agent.state === state));
+  if (!resting.length) return { seats };
+  const roles = new Map<RoleCode, number>();
+  for (const monkey of resting) roles.set(monkey.agent.role, (roles.get(monkey.agent.role) ?? 0) + 1);
+  return {
+    seats,
+    folded: {
+      count: resting.length,
+      states: FOLDED_STATES.map(state => ({ state, count: resting.filter(monkey => monkey.agent.state === state).length })).filter(item => item.count > 0),
+      roles: [...roles].map(([role, count]) => ({ role, count })).sort((a, b) => b.count - a.count || a.role.localeCompare(b.role)),
+      monkeys: resting,
+    },
+  };
+}
+
+export function foldedLine(folded: Pick<Folded, "states">, separator = " · "): string {
+  return folded.states.map(item => `${item.count} ${STATE_LABEL[item.state]}`).join(separator);
+}
+
+export function foldedLabel(folded: Folded, open: boolean): string {
+  const roles = folded.roles.map(item => `${item.count} ${ROLE_NAME[item.role].toLowerCase()}`).join(", ");
+  return `${foldedLine(folded, ", ")}. ${roles}. ${open ? "Hide them" : "Show them"}`;
 }
 
 export type TreeNote = { text: string; hot: boolean };

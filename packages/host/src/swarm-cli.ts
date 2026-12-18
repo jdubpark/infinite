@@ -9,7 +9,7 @@ import { recommendationLine } from "./question-recommendation.js";
 import { clean, colorDepth } from "./swarm-canvas.js";
 import { boardFrame, homeFrame, noticeFrame, type SwarmAnswerPanel } from "./swarm-render.js";
 import {
-  boardMember, swarmBoard, swarmHome,
+  boardMember, memberSeats, rosterOrder, swarmBoard, swarmHome,
   type SwarmAnswerable, type SwarmBoard, type SwarmDecision, type SwarmGoalRecord, type SwarmHome, type SwarmMissionRecord, type SwarmRoutineRecord,
   type SwarmSnapshot, type SwarmStop, type SwarmTeamRecord,
 } from "./swarm-view.js";
@@ -37,7 +37,7 @@ type BoardView = {
   member?: string;
   focus: "post" | "member";
 };
-export type SwarmHandoff = { kind: "mission"; id: string; selected: string } | { kind: "log"; teamId: string; member?: string };
+export type SwarmHandoff = { kind: "mission"; id: string; selected: string } | { kind: "log"; teamId: string; member?: string; home?: true };
 export type SwarmRuntime = {
   pollIntervalMs?: number; write?: (chunk: string) => void; raise?: (signal: NodeJS.Signals) => void;
   selected?: string; teamId?: string; member?: string;
@@ -47,6 +47,7 @@ const STALE_NOTICE = "This decision was answered or changed elsewhere.";
 const ROLE_NOTICE = "This key can no longer answer the decision.";
 const UNSURE_NOTE = "The answer sent earlier was not confirmed. Check the decision before answering again.";
 const GONE_NOTICE = "This team is not on the host.";
+const PICK_NOTICE = "Select a team member with ←→ to open its log.";
 const ENTER_SCREEN = "\x1b[?2004h\x1b[?1049h\x1b[?25l";
 const LEAVE_SCREEN = "\x1b[?25h\x1b[?1049l\x1b[?2004l";
 const FRAME_MS = 400;
@@ -173,6 +174,7 @@ export async function swarmScreen(api: Api, options: Options, runtime: SwarmRunt
   let home: SwarmHome = { trees: [], standing: [], stops: [] };
   let board: SwarmBoard | undefined;
   let selected = runtime.selected, index = 0, tick = 0, notice = "", painted = "", active = true, stale = false;
+  let picked = view ? undefined : runtime.member;
   let wake = new AbortController();
   let handoff: SwarmHandoff | undefined;
   let answer = undefined as Answer | undefined;
@@ -197,9 +199,11 @@ export async function swarmScreen(api: Api, options: Options, runtime: SwarmRunt
     const kept = home.stops.findIndex(stop => stop.key === selected);
     index = kept >= 0 ? kept : Math.min(index, Math.max(0, home.stops.length - 1));
     selected = home.stops[index]?.key;
+    if (!memberSeats(home.stops[index]).some(monkey => monkey.key === picked)) picked = undefined;
     const current = view;
     const team = current && (current.team ?? snapshot.teams.find(item => item.id === current.teamId));
     board = current && team ? swarmBoard(snapshot, home, team, current.cache.entries, now, me.role) : undefined;
+    if (current && board) current.member = boardMember(board, current.member)?.key;
     if (answer?.phase !== "editing") return;
     const stop = focusStop(), pinned = answer.decision;
     if (stop?.key === answer.stopKey && stop.decision?.decisionId === pinned.decisionId && stop.decision.revision === pinned.revision) return;
@@ -221,7 +225,7 @@ export async function swarmScreen(api: Api, options: Options, runtime: SwarmRunt
       const head = shownEntry(view);
       const message = head && view.bodies.has(head.entryId) ? { entryId: head.entryId, lines: detailLines(head, view.bodies.get(head.entryId)) } : undefined;
       lines = boardFrame(board, { ...shared, post: head?.entryId, member: view.member, focus: view.focus, message });
-    } else lines = homeFrame(snapshot, home, { ...shared, selected });
+    } else lines = homeFrame(snapshot, home, { ...shared, selected, member: picked });
     const text = lines.join("\x1b[K\n");
     if (text === painted) return;
     painted = text;
@@ -232,12 +236,16 @@ export async function swarmScreen(api: Api, options: Options, runtime: SwarmRunt
     const step = key === "up" || key === "left" ? -1 : 1;
     const side = key === "left" || key === "right";
     const current = view;
-    if (!current) {
-      if (side) return;
+    if (!current && side) {
+      const seats = memberSeats(home.stops[index]);
+      const at = seats.findIndex(monkey => monkey.key === picked);
+      picked = seats[at < 0 ? (step > 0 ? 0 : seats.length - 1) : (at + step + seats.length) % seats.length]?.key;
+    } else if (!current) {
       index = Math.min(Math.max(0, home.stops.length - 1), Math.max(0, index + step));
       selected = home.stops[index]?.key;
+      picked = undefined;
     } else if (side) {
-      const monkeys = board?.monkeys ?? [];
+      const monkeys = rosterOrder(board?.monkeys ?? []);
       if (!monkeys.length) return;
       const at = Math.max(0, monkeys.findIndex(monkey => monkey.key === current.member));
       current.member = monkeys[(at + step + monkeys.length) % monkeys.length]!.key;
@@ -257,7 +265,7 @@ export async function swarmScreen(api: Api, options: Options, runtime: SwarmRunt
     if (!stop) return;
     if (stop.open?.kind === "mission") { handoff = { kind: "mission", id: stop.open.id, selected: stop.key }; quit(); }
     else if (stop.open) {
-      view = boardView(stop.open.id);
+      view = boardView(stop.open.id, picked);
       notice = "";
       rebuild();
       refreshSoon();
@@ -367,7 +375,10 @@ export async function swarmScreen(api: Api, options: Options, runtime: SwarmRunt
       else if (token.type === "text") {
         const [first, ...rest] = token.pasted ? [] : Array.from(token.text);
         if (first === "q") { quit(); return; }
-        if (first === "l" && view) { handoff = { kind: "log", teamId: view.teamId, member: (board && boardMember(board, view.member))?.key }; quit(); return; }
+        const stop = first !== "l" || view ? undefined : home.stops[index];
+        if (first === "l" && view && board) { handoff = { kind: "log", teamId: view.teamId, member: view.member }; quit(); return; }
+        if (stop && memberSeats(stop).some(monkey => monkey.key === picked)) { handoff = { kind: "log", teamId: stop.id, member: picked, home: true }; quit(); return; }
+        if (first === "l" && snapshot && !view) notice = PICK_NOTICE;
         if (first === "a") beginAnswer(rest.join(""));
       } else if (token.key === "enter") open();
       else if (token.key === "up" || token.key === "down" || token.key === "left" || token.key === "right") move(token.key);
@@ -441,7 +452,9 @@ export async function handleSwarmClientCommand(
         options: { json: false, logs: true, board: false, memberId: handoff.member, pollIntervalMs: runtime.pollIntervalMs, onOut: runtime.write, raise },
       });
       if (ended) return true;
-      next = { ...runtime, raise, teamId: handoff.teamId, member: handoff.member };
+      next = handoff.home
+        ? { ...runtime, raise, selected: `team:${handoff.teamId}`, member: handoff.member }
+        : { ...runtime, raise, teamId: handoff.teamId, member: handoff.member };
     }
   }
 }

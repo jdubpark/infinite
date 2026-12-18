@@ -14,7 +14,7 @@ import { theme } from "../../theme";
 import { DictationNotice } from "../../dictation/DictationControls";
 import { useDictation } from "../../dictation/useDictation";
 import {
-  GOAL_LABELS, goalControls, goalKind, goalStopped, newer, openDecisions, OUTCOME_LABELS, shortDate, TEAM_LABELS, teamKind, teamTone, workerStatus,
+  GOAL_LABELS, goalControls, goalExtendable, goalKind, goalStopped, newer, openDecisions, OUTCOME_LABELS, shortDate, TEAM_LABELS, teamKind, teamTone, workerStatus,
   type GoalResult, type ProductGoal, type TeamStatus, type TeamView,
 } from "./model";
 import { Choices, Clamp, Disclosure, LinearChip, LineupView, RequestStatus, RunPill, Section, SteerBox, t } from "./parts";
@@ -22,7 +22,10 @@ import { useRunRequest } from "./useRunRequest";
 import { buildCurves, NO_NUMBERS_NOTE, omittedText } from "./goal-curve";
 import { CurveRow } from "./GoalCurves";
 import { CostLine, MoneyText } from "../cost/parts";
-import { ASSESSMENT_LABEL, awaitsProvisionalAnswer, countsText, newestVerdictId, outcomeParts, ownerOutcomeLabel, REMOTE_CRITERIA_NOTE, resultText, type AssessedGoal } from "./goal-verdicts";
+import { TeamUsageCard } from "./TeamUsage";
+import { ASSESSMENT_LABEL, awaitsProvisionalAnswer, countsText, newestVerdictId, outcomeParts, ownerOutcomeLabel, resultText, type AssessedGoal } from "./goal-verdicts";
+import { CycleCriteria, GoalCriteriaPanel } from "./GoalCriteriaPanel";
+import { missionExtendChoices } from "../board/model";
 
 export function GoalDetail({ connection, id }: { connection: Connection; id: string }) {
   const router = useRouter();
@@ -37,6 +40,7 @@ export function GoalDetail({ connection, id }: { connection: Connection; id: str
   const active = usePoll(() => activeId ? api<TeamView>(connection, `/teams/${activeId}`) : Promise.resolve(null), 4000, [connection, activeId]);
   const activeTeam = active.data?.id === activeId ? active.data : null;
   const [direction, setDirection] = useState("");
+  const [extendOpen, setExtendOpen] = useState(false);
   const [dockHeight, setDockHeight] = useState(0);
   const request = useRunRequest<ProductGoal>(connection, `${machine}/goal/${id}`, {
     accepted: (result, sent) => { setRecorded(result); if (sent.path.endsWith("/steer")) setDirection(""); poll.refresh(); },
@@ -94,10 +98,16 @@ export function GoalDetail({ connection, id }: { connection: Connection; id: str
         {owns ? <View style={s.metaRow}>
           {goal.status === "paused" && !expired ? <Button compact busy={Boolean(request.pending?.label === "Resume" && request.busy)} glyph="play" title="Resume" disabled={!controls.resume || locked} onPress={() => send("resume", "Resume")} />
             : ["running", "needs-input"].includes(goal.status) ? <Button compact busy={Boolean(request.pending?.label === "Pause" && request.busy)} secondary glyph="pause" title="Pause" disabled={!controls.pause || locked} onPress={() => send("pause", "Pause")} /> : null}
+          {goalExtendable(goal) ? <Button compact secondary glyph="plus" title="Extend time…" busy={Boolean(request.pending?.label === "Time extension" && request.busy)} disabled={!controls.extend || locked} onPress={() => setExtendOpen(open => !open)} /> : null}
           <Button compact busy={Boolean(request.pending?.label === "Cancellation" && request.busy)} secondary glyph="close" title="Cancel…" disabled={!controls.cancel || locked} onPress={() => Alert.alert("Cancel this goal?", "Stops active work. Cycles stay.", [
             { text: "Keep goal", style: "cancel" },
             { text: "Cancel goal", style: "destructive", onPress: () => send("cancel", "Cancellation") },
           ])} />
+        </View> : null}
+        {owns && extendOpen && controls.extend ? <View style={s.extend}>
+          <Text style={t.note}>Add to the time limit. The new deadline starts from the later of now or the current deadline, and the total ceiling rises to cover it.</Text>
+          <View style={s.metaRow}>{missionExtendChoices(goal.maxMinutes).map(choice => <Button key={choice.minutes} compact secondary title={choice.label} accessibilityLabel={choice.spoken} disabled={locked}
+            onPress={() => { setExtendOpen(false); send("extend", "Time extension", { minutes: choice.minutes }); }} />)}</View>
         </View> : null}
       </View>
       {goal.reason && !provisional ? <Card attention><Text style={t.warning}>{goal.reason}</Text></Card> : null}
@@ -124,10 +134,12 @@ export function GoalDetail({ connection, id }: { connection: Connection; id: str
         <Text style={t.note}>Only your assessment sets the outcome.</Text>
       </Section>
 
+      <GoalCriteriaPanel connection={connection} goalId={id} stamp={goal.updatedAt} checks={me?.projects?.find(value => value.id === goal.projectId)?.team?.checks ?? []} canEdit={fresh && me?.role === "owner"} />
+
       <Section title="Work limits">
         <Text style={t.body}>{goal.maxRuns !== undefined ? `${goal.cycles.length}/${goal.maxRuns} cycles` : `${goal.cycles.length} cycles (standing)`} · {goal.memberCount}/{goal.maxMembers} agents · Workers {goal.activeTeamId ? workerStatus(activeTeam ?? { parallelism: goal.parallelism }) : "Agent-managed"}</Text>
         <Text style={t.note}>The PM and coordinator adjust workers as work changes.</Text>
-        <Text style={t.note}>{goal.standing ? `Standing goal · repeats every ${goal.standing.cadenceMinutes} minutes.` : `Deadline ${shortDate(goal.deadlineAt)}: ${goal.maxMinutes} minutes from creation. Pausing does not extend it.`}</Text>
+        <Text style={t.note}>{goal.standing ? `Standing goal · repeats every ${goal.standing.cadenceMinutes} minutes.` : `Deadline ${shortDate(goal.deadlineAt)}: ${goal.maxMinutes} minutes from creation${goal.ceilingAt ? ` · ceiling ${shortDate(goal.ceilingAt)}` : ""}. Pausing does not extend it.`}</Text>
       </Section>
 
       <Section title="Reported numbers">
@@ -143,11 +155,13 @@ export function GoalDetail({ connection, id }: { connection: Connection; id: str
           <RunPill label={TEAM_LABELS[cycle.status as TeamStatus] ?? cycle.status} tone={cycle.status in TEAM_LABELS ? teamTone(cycle.status as TeamStatus) : "muted"} />
           <Text style={t.note}>Goal revision {cycle.goalRevision} · {cycle.memberCount} members · {shortDate(cycle.startedAt)}</Text>
           {cycle.reason ? <Clamp text={cycle.reason} lines={3} /> : null}
-          {cycle.assessment ? <CycleAssessment assessment={cycle.assessment} /> : null}
+          {cycle.assessment ? <CycleAssessment assessment={cycle.assessment} teamId={cycle.teamId} connection={connection} goalId={id} /> : null}
           {cycle.branch ? <Text selectable style={t.mono}>{cycle.branch}</Text> : null}
           <Button compact title="Review team" secondary onPress={() => openTeam(cycle.teamId)} />
         </View>) : <Text style={t.note}>No earlier cycles recorded.</Text>}
       </Section>
+
+      <TeamUsageCard usage={goal.usage} enabled={me?.usage?.enabled === true} title="Goal spend" />
 
       {goal.tasks?.length ? <Section title="Tasks" count={goal.tasks.length}>
         <Text style={t.strong}>Total <MoneyText value={goal.tasks.reduce((total, task) => ({
@@ -198,7 +212,7 @@ export function GoalDetail({ connection, id }: { connection: Connection; id: str
       <SteerBox value={direction} onChange={setDirection} dictation={dictation} placeholder="Update the goal’s direction or add evidence…"
         enabled={controls.steer && !locked} busy={request.busy}
         note={me?.role === "viewer" ? "View only."
-          : goal.status === "paused" ? !expired ? "Resume to steer." : "This goal’s time limit has expired. Start a new goal to approve more time."
+          : goal.status === "paused" ? !expired ? "Resume to steer." : me?.role === "owner" ? "The time limit has passed. Extend time, then resume to steer." : "This goal’s time limit has passed. An owner can extend it."
             : !["running", "needs-input"].includes(goal.status) ? goal.status === "achieved" ? "The achieved outcome was recorded by a person." : "This goal will start no further cycles. Start a new goal to approve further changes." : undefined}
         onSend={() => { const text = direction.trim(); if (text) send("steer", "Direction", { text }); }} />
     </View>
@@ -206,12 +220,12 @@ export function GoalDetail({ connection, id }: { connection: Connection; id: str
   </View>;
 }
 
-function CycleAssessment({ assessment }: { assessment: GoalAssessment }) {
+function CycleAssessment({ assessment, teamId, connection, goalId }: { assessment: GoalAssessment; teamId: string; connection: Connection; goalId: string }) {
   return <View style={s.record}>
     <Text style={t.strong}>{ASSESSMENT_LABEL}</Text>
     <Text style={t.body}>{resultText(assessment)}</Text>
     <Text style={t.note}>{countsText(assessment.counts)}</Text>
-    <Text style={t.note}>{REMOTE_CRITERIA_NOTE}</Text>
+    <CycleCriteria connection={connection} goalId={goalId} teamId={teamId} verdictId={assessment.verdictId} />
   </View>;
 }
 
@@ -256,6 +270,7 @@ const s = StyleSheet.create({
   titleBlock: { paddingBottom: 4, gap: 8 },
   metaRow: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 },
   body: { paddingHorizontal: 16, paddingTop: 2, gap: 10, paddingBottom: 24 },
+  extend: { gap: 6 },
   record: { gap: 4, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
   dock: { gap: 6, paddingHorizontal: 12, paddingTop: 6, paddingBottom: 10 },
   taskRow: { flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },

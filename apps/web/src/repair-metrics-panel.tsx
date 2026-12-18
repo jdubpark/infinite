@@ -8,7 +8,7 @@ import {
   DEFAULT_REPAIR_WINDOW_DAYS,
   repairLoopsPath,
   type RepairLoopLoadError,
-} from "./repair-metrics-model";
+} from "@infinite/attention/repair-metrics";
 
 export function RepairMetricsPanel({ projectId, days = DEFAULT_REPAIR_WINDOW_DAYS }: { projectId?: string; days?: number }) {
   const api = useApi();

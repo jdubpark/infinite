@@ -13,6 +13,10 @@
     "./swarm": {
       "types": "./dist/swarm/index.d.ts",
       "default": "./dist/swarm/index.js"
+    },
+    "./repair-metrics": {
+      "types": "./dist/repair-metrics.d.ts",
+      "default": "./dist/repair-metrics.js"
     }
   },
   "scripts": {

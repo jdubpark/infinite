@@ -1,18 +1,17 @@
 import { useEffect, useReducer, useRef, useState } from "react";
-import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { ActivityIndicator, Pressable, StyleSheet, Text, View } from "react-native";
 import { useIsFocused } from "expo-router";
 import {
-  connectionKey, getMissionProgress, listTeamEntries,
-  type Connection, type MissionProgressPage, type MissionProgressSnapshot, type TeamEntryHead,
+  connectionKey, getMissionProgress,
+  type Connection, type MissionProgressPage, type MissionProgressSnapshot,
 } from "../../api/client";
 import { inForeground, onForegroundChange } from "../../api/foreground";
 import { usePoll } from "../../api/usePoll";
 import { Button } from "../../components/Button";
-import { Card, Chip, Sheet } from "../../components/Glass";
+import { Card, Chip } from "../../components/Glass";
 import { Glyph, StatusIcon } from "../../components/Icon";
 import { age, type StatusKind } from "../../status";
 import { theme } from "../../theme";
-import { authorityLabel, entryAuthorLabel, mergeMobileEntries } from "../teams/inspector-model";
 import { shortDate } from "../teams/model";
 import { Disclosure, Section, t } from "../teams/parts";
 import {
@@ -20,9 +19,6 @@ import {
   partitionMissionSubtasks, summarizeMissionProgressChild,
   type MissionProgressState,
 } from "./mission-progress-model";
-
-const PREVIEW_PAGE_LIMIT = 100;
-const MAX_PREVIEW_PAGES = 10;
 
 type Action =
   | { type: "page"; page: MissionProgressPage }
@@ -47,12 +43,6 @@ function subtaskIconKind(status: MissionProgressSnapshot["subtasks"][number]["st
   }
 }
 
-type PreviewState = {
-  missionId: string;
-  teamId: string;
-  title: string;
-};
-
 type ScopedError = {
   key: string;
   message: string;
@@ -64,12 +54,14 @@ export function MissionProgressSection({
   repoName,
   onOpenTeam,
   onOpenSession,
+  onOpenSubtask,
 }: {
   connection: Connection;
   missionId: string;
   repoName: (projectId: string) => string;
   onOpenTeam: (teamId: string) => void;
   onOpenSession: (sessionId: string) => void;
+  onOpenSubtask: (subtaskId: string) => void;
 }) {
   const scopeKey = `${connectionKey(connection)}/${missionId}`;
   const [rawState, dispatch] = useReducer(reducer, missionId, createMissionProgressState);
@@ -81,10 +73,6 @@ export function MissionProgressSection({
   const focusedRef = useRef(focused);
 
   const [pollError, setPollError] = useState<ScopedError | null>(null);
-  const [previewTeam, setPreviewTeam] = useState<PreviewState | null>(null);
-  const [previewEntries, setPreviewEntries] = useState<TeamEntryHead[]>([]);
-  const [previewLoading, setPreviewLoading] = useState(false);
-  const [previewError, setPreviewError] = useState("");
 
   useEffect(() => {
     pollGenRef.current += 1;
@@ -132,53 +120,6 @@ export function MissionProgressSection({
     }
   }, 3000, [connection, missionId]);
 
-  const activePreview = previewTeam?.missionId === missionId ? previewTeam : null;
-
-  function openPreview(teamId: string, title: string) {
-    setPreviewEntries([]);
-    setPreviewError("");
-    setPreviewLoading(true);
-    setPreviewTeam({ missionId, teamId, title });
-  }
-
-  function closePreview() {
-    setPreviewTeam(null);
-    setPreviewEntries([]);
-    setPreviewError("");
-    setPreviewLoading(false);
-  }
-
-  useEffect(() => {
-    if (!activePreview) return;
-    const targetTeamId = activePreview.teamId;
-    let active = true;
-    void (async () => {
-      try {
-        let accumulated: TeamEntryHead[] = [];
-        let since = 0;
-        for (let pageIndex = 0; pageIndex < MAX_PREVIEW_PAGES; pageIndex += 1) {
-          const page = await listTeamEntries(connection, targetTeamId, { since, limit: PREVIEW_PAGE_LIMIT });
-          if (!active) return;
-          accumulated = mergeMobileEntries(accumulated, page);
-          if (!page.more || page.cursor <= since) break;
-          since = page.cursor;
-        }
-        if (active) {
-          setPreviewEntries(accumulated.slice(-10).reverse());
-        }
-      } catch (error) {
-        if (active) {
-          setPreviewError(error instanceof Error ? error.message : "Could not load team entries.");
-        }
-      } finally {
-        if (active) {
-          setPreviewLoading(false);
-        }
-      }
-    })();
-    return () => { active = false; };
-  }, [connection, activePreview]);
-
   const snapshot = state.snapshot;
   const now = poll.data?.missionId === missionId ? poll.data.at : 0;
   const subtasks = snapshot?.subtasks ?? [];
@@ -221,25 +162,22 @@ export function MissionProgressSection({
 
     {active.length ? <Card style={s.listCard}>
       {active.map(({ subtask, replacedBySubtaskId }, index) => {
-        const teamId = linkedTeamIdOf(subtask.child);
         const childSummary = summarizeMissionProgressChild(subtask.child);
         const replacement = replacedBySubtaskId ? subtaskById.get(replacedBySubtaskId) : undefined;
         const replacementTeamId = replacement ? linkedTeamIdOf(replacement.child) : undefined;
         return <View key={subtask.id} style={[s.itemWrap, index > 0 && s.rowRule]}>
           <Pressable
             accessibilityRole="button"
-            accessibilityState={{ disabled: !teamId }}
-            disabled={!teamId}
-            accessibilityLabel={`${subtask.title}, ${repoName(subtask.repoProjectId)}, ${childSummary}`}
-            onPress={() => { if (teamId) openPreview(teamId, subtask.title); }}
-            style={({ pressed }) => [s.itemRow, pressed && Boolean(teamId) && s.pressed]}
+            accessibilityLabel={`${subtask.title}, ${repoName(subtask.repoProjectId)}, ${childSummary}. Inspect subtask`}
+            onPress={() => onOpenSubtask(subtask.id)}
+            style={({ pressed }) => [s.itemRow, pressed && s.pressed]}
           >
             <StatusIcon kind={subtaskIconKind(subtask.status)} size={15} />
             <View style={s.fill}>
               <Text style={s.itemTitle} numberOfLines={1}>{subtask.title}</Text>
               <Text style={t.note} numberOfLines={2}>{repoName(subtask.repoProjectId)} · {childSummary}</Text>
             </View>
-            {teamId ? <Glyph name="forward" size={12} color={theme.colors.mutedInk} /> : null}
+            <Glyph name="forward" size={12} color={theme.colors.mutedInk} />
           </Pressable>
           {subtask.status === "blocked" && replacement && replacementTeamId ? <View style={s.jumpWrap}>
             <Button
@@ -256,25 +194,22 @@ export function MissionProgressSection({
 
     {finished.length ? <Disclosure title={`Finished subtasks (${finished.length})`}>
       {finished.map(({ subtask, replacedBySubtaskId }) => {
-        const teamId = linkedTeamIdOf(subtask.child);
         const childSummary = summarizeMissionProgressChild(subtask.child);
         const replacement = replacedBySubtaskId ? subtaskById.get(replacedBySubtaskId) : undefined;
         const replacementTeamId = replacement ? linkedTeamIdOf(replacement.child) : undefined;
         return <View key={subtask.id} style={s.finishedRow}>
           <Pressable
             accessibilityRole="button"
-            accessibilityState={{ disabled: !teamId }}
-            accessibilityLabel={`${subtask.title}, ${repoName(subtask.repoProjectId)}, ${childSummary}`}
-            disabled={!teamId}
-            onPress={() => { if (teamId) openPreview(teamId, subtask.title); }}
-            style={({ pressed }) => [s.itemRowCompact, pressed && Boolean(teamId) && s.pressed]}
+            accessibilityLabel={`${subtask.title}, ${repoName(subtask.repoProjectId)}, ${childSummary}. Inspect subtask`}
+            onPress={() => onOpenSubtask(subtask.id)}
+            style={({ pressed }) => [s.itemRowCompact, pressed && s.pressed]}
           >
             <StatusIcon kind={subtaskIconKind(subtask.status)} size={14} />
             <View style={s.fill}>
               <Text style={s.itemTitle} numberOfLines={1}>{subtask.title}</Text>
               <Text style={t.note} numberOfLines={2}>{repoName(subtask.repoProjectId)} · {childSummary}</Text>
             </View>
-            {teamId ? <Glyph name="forward" size={12} color={theme.colors.mutedInk} /> : null}
+            <Glyph name="forward" size={12} color={theme.colors.mutedInk} />
           </Pressable>
           {replacement && replacementTeamId ? <Button
             compact
@@ -296,37 +231,6 @@ export function MissionProgressSection({
       </View>)}
     </Disclosure> : null}
 
-    <Sheet
-      visible={Boolean(activePreview)}
-      onClose={closePreview}
-      title={activePreview?.title ?? "Child team"}
-    >
-      <ScrollView style={s.sheetScroll} contentContainerStyle={s.sheetBody}>
-        {previewLoading ? <ActivityIndicator style={s.loader} color={theme.colors.forest} /> : null}
-        {previewError ? <Text style={t.error}>{previewError}</Text> : null}
-        {!previewLoading && !previewError && !previewEntries.length ? <Text style={t.note}>No blackboard entries recorded for this child team yet.</Text> : null}
-        {previewEntries.map(entry => <View key={entry.entryId} style={s.previewEntry}>
-          <View style={s.rowHead}>
-            <Text style={s.seq}>seq {entry.seq}</Text>
-            <Chip label={authorityLabel(entry.authority)} tone={entry.authority === "direction" ? "attention" : undefined} />
-            <Chip label={entry.kind} />
-            {entry.state !== "active" ? <Chip label={entry.state} tone={entry.state === "withdrawn" ? "error" : "attention"} /> : null}
-            <Text style={t.note}>{shortDate(entry.at)}</Text>
-          </View>
-          <Text style={t.note}>{entryAuthorLabel(entry.author, entry.authorRole)}</Text>
-          <Text style={[t.body, entry.state !== "active" && s.inactiveEntryText]} numberOfLines={2}>{entry.summary}</Text>
-        </View>)}
-        {activePreview ? <Button
-          title="Open team"
-          glyph="forward"
-          onPress={() => {
-            const target = activePreview.teamId;
-            closePreview();
-            onOpenTeam(target);
-          }}
-        /> : null}
-      </ScrollView>
-    </Sheet>
   </Section>;
 }
 
@@ -347,8 +251,4 @@ const s = StyleSheet.create({
   finishedRow: { gap: 6, paddingVertical: 4, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
   obsRow: { flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 4 },
   seq: { fontFamily: theme.mono, fontSize: 12, fontWeight: "700", color: theme.colors.secondaryInk },
-  sheetScroll: { flexShrink: 1 },
-  sheetBody: { gap: 10, paddingHorizontal: 8, paddingBottom: 12 },
-  previewEntry: { gap: 4, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
-  inactiveEntryText: { color: theme.colors.mutedInk },
 });

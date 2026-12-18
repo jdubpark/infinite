@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Pressable, RefreshControl, ScrollView, Text, useWindowDimensions, View } from "react-native";
 import { useIsFocused, useRouter } from "expo-router";
 import { SafeAreaView } from "react-native-safe-area-context";
@@ -12,7 +12,12 @@ import { FuseBanner } from "../halt/FuseBanner";
 import { HaltBanner } from "../halt/HaltBanner";
 import { queueEntryLabel } from "../queue/model";
 import { useDecisionCount } from "../queue/useDecisionQueue";
+import { NOT_SHARED } from "./api";
+import { codeAreas } from "./areas";
 import { FeedNote, FeedStatus } from "./FeedStatus";
+import { GraphView } from "./GraphView";
+import { buildLanes, laneAgents } from "./lanes";
+import { LanesView, MachineLine, ViewSwitch, type SwarmViewName } from "./LanesView";
 import { markColor } from "./look";
 import {
   buildTrees, emptyLine, goalRows, heldRows, heroLine, mascotState, monkeyTarget, quietRows, routineRows, showsTotals, stateCounts, treeMonkeys,
@@ -22,9 +27,11 @@ import { LoopGlyph, MonkeySheet, MonkeySprite } from "./Monkey";
 import { FrameClock, useReduceMotion } from "./motion";
 import { useSwarmTheme } from "./styles";
 import { TreeCard } from "./TreeCard";
+import { useCodeContext, useResources } from "./useCodeContext";
 import { useSwarm } from "./useSwarm";
 
 const CONTENT_INSET = 58;
+let lastView: SwarmViewName = "cards";
 
 function machineName(connection: Connection): string {
   if (connection.label) return connection.label;
@@ -74,13 +81,25 @@ export function SwarmScreen({ connection }: { connection: Connection }) {
   const reduced = useReduceMotion();
   const { width } = useWindowDimensions();
   const [selectedKey, setSelectedKey] = useState("");
+  const [view, setView] = useState<SwarmViewName>(lastView);
+  const scroll = useRef<ScrollView>(null);
   const { model, me } = feed;
   const now = Math.max(feed.at, clock);
+  const resources = useResources(connection);
+  const contextAvailable = me?.capabilities?.swarmContext === 1;
+  const code = useCodeContext(connection, model, view === "graph" && contextAvailable);
   const projectName = (id: string) => me?.projects?.find(project => project.id === id)?.name;
-  const trees = buildTrees(model, { teams: feed.teams, projectName: id => projectName(id) ?? id, now, unread: feed.unread });
+  const context = { teams: feed.teams, projectName: (id: string) => projectName(id) ?? id, now, unread: feed.unread };
+  const trees = view === "cards" ? buildTrees(model, context) : [];
+  const lanes = view === "lanes" ? buildLanes(model, context) : undefined;
+  const areas = useMemo(() => view === "graph"
+    ? codeAreas({ model, teams: feed.teams, maps: code.maps, touches: code.touches, projectName: id => me?.projects?.find(project => project.id === id)?.name ?? id, now: feed.at })
+    : undefined, [view, model, feed.teams, code.maps, code.touches, me?.projects, feed.at]);
   const held = heldRows(model);
-  const nothing = trees.length || held.length ? undefined : emptyLine(feed.view);
-  const selected = selectedKey ? trees.flatMap(treeMonkeys).find(monkey => monkey.key === selectedKey) : undefined;
+  const nothing = model.live.length || held.length ? undefined : emptyLine(feed.view);
+  const pool = lanes ? laneAgents(lanes) : areas ? areas.projects.flatMap(project => project.rows.flatMap(row => row.agents.map(agent => agent.monkey))) : trees.flatMap(treeMonkeys);
+  const selected = selectedKey ? pool.find(monkey => monkey.key === selectedKey) : undefined;
+  const choose = (next: SwarmViewName) => { lastView = next; setSelectedKey(""); setView(next); };
   const open = (target: NonNullable<SwarmRow["open"]>) => {
     const pathname = target.kind === "mission" ? "/mission/[id]" : target.kind === "team" ? "/team/[id]" : "/goal/[id]";
     router.push({ pathname, params: { id: target.id, machine } });
@@ -102,7 +121,7 @@ export function SwarmScreen({ connection }: { connection: Connection }) {
         <FeedStatus online={feed.online} loading={feed.loading} seen={feed.seen} stale={feed.stale} behind={feed.behind} />
       </View>
       <FrameClock active={focused && reduced === false && model.totals.agents > 0}>
-        <ScrollView style={s.fill} contentContainerStyle={s.content}
+        <ScrollView ref={scroll} style={s.fill} contentContainerStyle={s.content}
           refreshControl={<RefreshControl refreshing={feed.refreshing} onRefresh={feed.refresh} tintColor={theme.colors.forest} colors={[theme.colors.forest]} />}>
           <View style={s.hero}>
             <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
@@ -113,6 +132,7 @@ export function SwarmScreen({ connection }: { connection: Connection }) {
               <Text style={s.subtitle}>{heroLine(feed.view, model)}</Text>
             </View>
           </View>
+          {resources && resources !== NOT_SHARED ? <MachineLine resources={resources} /> : null}
           {showsTotals(feed.view) ? <View style={s.strip}>
             {stateCounts(model).map(item => <View key={item.state} accessible accessibilityLabel={`${item.count} ${item.label}`} style={s.pill}>
               <Text style={[s.mark, { color: markColor(item.state, palette) }]}>{STATE_MARK[item.state].mark}</Text>
@@ -127,17 +147,24 @@ export function SwarmScreen({ connection }: { connection: Connection }) {
           </Pressable> : null}
           <HaltBanner connection={connection} place="screen" role={me?.role} online={feed.reachable} names={projectName} style={s.banner} />
           <FuseBanner connection={connection} role={me?.role} online={feed.reachable} names={projectName} style={s.banner} />
+          <ViewSwitch value={view} onChange={choose} />
           <FeedNote text={feed.notes.teams} />
           <FeedNote text={feed.notes.missions} />
           <RowGroup title="Missions waiting on you" rows={held} onOpen={open} />
           {trees.map(tree => <TreeCard key={tree.key} tree={tree} width={Math.max(120, width - CONTENT_INSET)} onOpen={openTree(tree)} onOpenTeam={openBoard} onPressMonkey={pressMonkey} />)}
+          {lanes && model.live.length ? <LanesView lanes={lanes} width={Math.max(120, width - CONTENT_INSET)} onOpenTeam={openBoard} onPressMonkey={pressMonkey}
+            onJump={y => scroll.current?.scrollTo({ y: Math.max(0, y - 8), animated: reduced === false })} /> : null}
+          {areas && model.live.length ? <GraphView areas={areas} maps={code.maps} onOpenSession={openSession}
+            state={{ available: contextAvailable, unshared: code.unshared, failing: code.failing, reading: code.reading }} /> : null}
           {nothing ? <Text style={s.empty}>{nothing}</Text> : null}
-          <RowGroup title="Goals" rows={goalRows(feed.goals)} onOpen={open} />
-          <FeedNote text={feed.notes.goals} />
-          <RowGroup title="Routines" rows={routineRows(feed.routines ?? [])} onOpen={open} />
-          <FeedNote text={feed.notes.routines} />
-          {feed.routines === null ? <Text style={s.aside}>This host does not share its routines with the phone yet.</Text> : null}
-          <RowGroup title="Quiet" rows={quietRows(model, now)} footer={model.quietOlder ? `${model.quietOlder} older not shown` : undefined} onOpen={open} />
+          {view === "cards" ? <>
+            <RowGroup title="Goals" rows={goalRows(feed.goals)} onOpen={open} />
+            <FeedNote text={feed.notes.goals} />
+            <RowGroup title="Routines" rows={routineRows(feed.routines ?? [])} onOpen={open} />
+            <FeedNote text={feed.notes.routines} />
+            {feed.routines === null ? <Text style={s.aside}>This host does not share its routines with the phone yet.</Text> : null}
+          </> : null}
+          {view !== "graph" ? <RowGroup title="Quiet" rows={quietRows(model, now)} footer={model.quietOlder ? `${model.quietOlder} older not shown` : undefined} onOpen={open} /> : null}
         </ScrollView>
       </FrameClock>
       <FloatingNotice position="top" offset={54}

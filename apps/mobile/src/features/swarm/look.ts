@@ -1,6 +1,6 @@
 import {
   MONKEY_COLORS, MONKEY_FURS, monkeyFur, monkeyPixels, STATE_MARK,
-  type AgentState, type MonkeyKind, type PixelGrid, type Rgb,
+  type AgentState, type MonkeyKind, type MonkeySize, type PixelGrid, type Rgb,
 } from "@infinite/attention/swarm";
 
 export type Scheme = "light" | "dark";
@@ -12,7 +12,7 @@ export const ALERT = rgbHex(MONKEY_COLORS.alert);
 export const PIXEL_INK = rgbHex(MONKEY_COLORS.eye);
 
 export type SwarmPalette = {
-  scheme: Scheme; canvas: string; card: string; cardHot: string; rule: string; ink: string; mutedInk: string; hot: string; reached: string;
+  scheme: Scheme; canvas: string; card: string; cardHot: string; seatHot: string; rule: string; ink: string; mutedInk: string; hot: string; reached: string;
 };
 
 function channels(hex: string): [number, number, number] {
@@ -28,12 +28,12 @@ export function mix(from: string, to: string, amount: number): string {
 
 export function swarmPalette(tokens: ThemeTokens, scheme: Scheme): SwarmPalette {
   if (scheme === "light") return {
-    scheme, canvas: tokens.paper, card: tokens.white, cardHot: tokens.warningSurface, rule: tokens.rule, ink: tokens.ink, mutedInk: tokens.mutedInk,
+    scheme, canvas: tokens.paper, card: tokens.white, cardHot: tokens.warningSurface, seatHot: mix(tokens.white, ALERT, 0.12), rule: tokens.rule, ink: tokens.ink, mutedInk: tokens.mutedInk,
     hot: tokens.warningInk, reached: tokens.forest,
   };
   const surface = tokens.terminalSurface, ink = tokens.terminalInk;
   return {
-    scheme, canvas: surface, card: mix(surface, ink, 0.07), cardHot: mix(surface, ALERT, 0.2), rule: mix(surface, ink, 0.2), ink, mutedInk: mix(ink, surface, 0.3),
+    scheme, canvas: surface, card: mix(surface, ink, 0.07), cardHot: mix(surface, ALERT, 0.2), seatHot: mix(surface, ALERT, 0.16), rule: mix(surface, ink, 0.2), ink, mutedInk: mix(ink, surface, 0.3),
     hot: mix(ALERT, ink, 0.45), reached: rgbHex(STATE_MARK.working.color),
   };
 }
@@ -83,12 +83,12 @@ export function pixelPaths(runs: readonly PixelRun[]): PixelPath[] {
 export type Sprite = { runs: PixelRun[]; columns: number; rows: number };
 const SPRITES = new Map<string, Sprite>();
 
-export function monkeySprite(kind: MonkeyKind, fur: number, state: AgentState, frame = 0): Sprite {
+export function monkeySprite(kind: MonkeyKind, fur: number, state: AgentState, frame = 0, size: MonkeySize = "large"): Sprite {
   const tint = ((fur % MONKEY_FURS.length) + MONKEY_FURS.length) % MONKEY_FURS.length, phase = ((frame % 4) + 4) % 4;
-  const key = `${kind}/${tint}/${state}/${phase}`;
+  const key = `${size}/${kind}/${tint}/${state}/${phase}`;
   let sprite = SPRITES.get(key);
   if (!sprite) {
-    const grid = monkeyPixels(kind, monkeyFur(tint), state, phase);
+    const grid = monkeyPixels(kind, monkeyFur(tint), state, phase, size);
     sprite = { runs: pixelRuns(grid), columns: Math.max(...grid.map(row => row.length)), rows: grid.length };
     SPRITES.set(key, sprite);
   }
@@ -107,37 +107,18 @@ export function spriteBlinks(state: AgentState): boolean {
   return blinks;
 }
 
-export const PERCH = { columns: monkeySprite("orchestrator", 0, "working").columns, rows: monkeySprite("orchestrator", 0, "working").rows, gap: 6, text: 98, glyph: 7, crown: 15 } as const;
-export const perchWidth = (pixel: number) => PERCH.columns * pixel + PERCH.gap + PERCH.text;
+const MINI = monkeySprite("orchestrator", 0, "working", 0, "mini");
+export const SEAT = { columns: MINI.columns, rows: MINI.rows, pixel: 4, gap: 6, text: 56, glyph: 7, crown: 13, pad: 6 } as const;
+export const seatWidth = (pixel: number = SEAT.pixel) => SEAT.columns * pixel + SEAT.gap + SEAT.text + SEAT.pad;
 
-const perchesPerRow = (width: number, pixel: number) => Math.max(1, Math.floor(width / perchWidth(pixel)));
-export const perchSpan = (width: number, pixel: number) => Math.max(1, Math.floor(width / perchesPerRow(width, pixel) / pixel)) * pixel;
-export const nameRoom = (span: number, pixel: number, crowned: boolean) => span - PERCH.columns * pixel - PERCH.gap - (crowned ? PERCH.crown : 0);
-export const nameFits = (name: string, room: number) => name.length * PERCH.glyph <= room;
+const seatsPerRow = (width: number, pixel: number) => Math.max(1, Math.floor(width / seatWidth(pixel)));
+export const seatSpan = (width: number, pixel: number = SEAT.pixel) => Math.max(1, Math.floor(width / seatsPerRow(width, pixel) / pixel)) * pixel;
+export const nameRoom = (span: number, pixel: number, crowned: boolean) => span - SEAT.columns * pixel - SEAT.gap - SEAT.pad - (crowned ? SEAT.crown : 0);
+export const nameFits = (name: string, room: number) => name.length * SEAT.glyph <= room;
 
-export function perchRows<T>(items: readonly T[], width: number, pixel: number): T[][] {
-  const perRow = perchesPerRow(width, pixel);
+export function seatRows<T>(items: readonly T[], width: number, pixel: number = SEAT.pixel): T[][] {
+  const perRow = seatsPerRow(width, pixel);
   const rows: T[][] = [];
   for (let start = 0; start < items.length; start += perRow) rows.push(items.slice(start, start + perRow));
   return rows;
-}
-
-const tone = (value: number) => Math.max(0, Math.min(255, Math.round(value)));
-const shade = (color: Rgb, factor: number): Rgb => [tone(color[0] * factor), tone(color[1] * factor), tone(color[2] * factor)];
-const leafy = (x: number) => x % 17 === 5 || x % 23 === 11;
-
-export function barkRuns(columns: number): PixelRun[] {
-  const top: Rgb[] = [], bottom: Rgb[] = [];
-  for (let x = 0; x < columns; x++) {
-    const bark = MONKEY_COLORS.bark[(x * 7 + (x >> 3)) % MONKEY_COLORS.bark.length]!;
-    top.push(shade(bark, 1.15));
-    bottom.push(bark);
-  }
-  return pixelRuns([top, bottom]);
-}
-
-export function leafRuns(columns: number, phase = 0): PixelRun[] {
-  const runs: PixelRun[] = [];
-  for (let x = 0; x < columns; x++) if (leafy(x)) runs.push({ x, y: 0, width: 1, height: 1, fill: rgbHex(MONKEY_COLORS.leaf[(x + phase) % MONKEY_COLORS.leaf.length]!) });
-  return runs;
 }

@@ -1,0 +1,186 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { allAgents, buildSwarm, STAGES, STAGE_LABEL, type Agent, type SwarmModel } from "@infinite/attention/swarm";
+import { buildGraph } from "../apps/web/src/swarm/graph-model.ts";
+import {
+  areaFocus, areaId, areaOf, areaOfOwned, areasLine, codeAreas, contextPlan, nextBatch, rowDetail, rowKinds, teamTouches, touchWords,
+  type CodeAreas, type CodeMap, type SessionTouches,
+} from "../apps/mobile/src/features/swarm/areas.ts";
+import { buildLanes, checksWords, laneAgents, laneStage, sectionLine, stopLabel } from "../apps/mobile/src/features/swarm/lanes.ts";
+import type { SwarmTeamRow } from "../apps/mobile/src/features/swarm/model.ts";
+import { memoryPercent, RESOURCE_HIGH, resourceLine } from "../apps/mobile/src/features/swarm/resources.ts";
+import { swarmFixture } from "./fixtures/web-swarm-data.ts";
+
+const fixture = swarmFixture();
+const model = buildSwarm({ sessions: fixture.sessions, teams: fixture.teams, missions: fixture.missions, now: fixture.now });
+const teams: SwarmTeamRow[] = fixture.teams;
+const context = { teams, projectName: (id: string) => `project ${id}`, now: fixture.now };
+const allTouches = (): Record<string, SessionTouches> => ({ ...fixture.sessionTouches, ...teamTouches(Object.values(fixture.touches)) });
+const liveAgents = (swarmModel: SwarmModel): Agent[] => swarmModel.live.flatMap(swarm => allAgents(swarm));
+
+function areas(input: Partial<Parameters<typeof codeAreas>[0]> = {}): CodeAreas {
+  return codeAreas({ model, teams, maps: fixture.maps, touches: allTouches(), projectName: id => id, now: fixture.now, ...input });
+}
+
+test("lanes put each live team once under its current stage, in stage order, with teams that wait on the owner first", () => {
+  const lanes = buildLanes(model, context);
+  const units = model.live.flatMap(swarm => swarm.kind === "solo" ? [] : swarm.units.filter(unit => unit.live));
+  assert.deepEqual(lanes.sections.flatMap(section => section.units.map(unit => unit.teamId)).sort(), units.map(unit => unit.id).sort());
+  for (const section of lanes.sections) {
+    assert.ok(section.units.length > 0);
+    for (const unit of section.units) assert.equal(unit.stage, laneStage(units.find(item => item.id === unit.teamId)!), unit.title);
+    assert.ok(section.units.every((unit, index) => index === 0 || section.units[index - 1]!.rank <= unit.rank), section.stage);
+    assert.equal(section.agents, section.units.reduce((sum, unit) => sum + unit.monkeys.length, 0));
+  }
+  assert.deepEqual(lanes.sections.map(section => STAGES.indexOf(section.stage)), [...lanes.sections.map(section => STAGES.indexOf(section.stage))].sort((a, b) => a - b));
+  assert.deepEqual(lanes.stops.map(stop => stop.stage), [...STAGES]);
+  for (const stop of lanes.stops) assert.equal(stop.units, lanes.sections.find(section => section.stage === stop.stage)?.units.length ?? 0, stop.stage);
+  const waiting = lanes.sections.flatMap(section => section.units).filter(unit => unit.waiting > 0);
+  assert.ok(waiting.length > 0 && waiting.every(unit => unit.rank === 0));
+  for (const unit of lanes.sections.flatMap(section => section.units)) {
+    const live = units.find(item => item.id === unit.teamId)!;
+    assert.equal(unit.waiting, live.waiting + [...live.agents, ...live.side].filter(agent => agent.state === "needs-you").length, unit.title);
+  }
+  const teamSwarms = model.live.filter(swarm => swarm.kind === "team");
+  for (const swarm of teamSwarms) assert.equal(lanes.sections.flatMap(section => section.units).filter(unit => swarm.units.some(item => item.id === unit.teamId)).reduce((sum, unit) => sum + unit.waiting, 0), swarm.waiting, swarm.title);
+  const api = lanes.sections.flatMap(section => section.units).find(unit => unit.title === "api")!;
+  assert.match(api.context, /^mission checkout-v2 · project shop-api · r\d+$/);
+  assert.deepEqual(new Set(laneAgents(lanes).map(monkey => monkey.key)), new Set(liveAgents(model).map(agent => agent.id)));
+  assert.ok(lanes.loose.some(monkey => monkey.agent.role === "MC") && lanes.loose.some(monkey => monkey.agent.role === "SO"));
+  assert.deepEqual(lanes.ghosts.map(ghost => ghost.title), ["emails"]);
+  assert.match(lanes.ghosts[0]!.detail, /^mission checkout-v2 · (queued|blocked) · after api/);
+});
+
+test("lane words count teams, agents and checks, and an empty stage cannot be jumped to", () => {
+  assert.equal(checksWords({ passed: 2, failed: 0, running: 1 }), "checks 2 passed, 1 running");
+  assert.equal(checksWords({ passed: 0, failed: 0, running: 0 }), "");
+  assert.equal(sectionLine({ units: [{}, {}] as never[], agents: 5, waiting: 1 }), "2 teams · 5 agents · 1 waiting on you");
+  assert.equal(sectionLine({ units: [{}] as never[], agents: 1, waiting: 0 }), "1 team · 1 agent");
+  assert.equal(stopLabel({ stage: "integrate", label: "integ", units: 0, waiting: 0 }), "Integrate, no teams");
+  assert.equal(stopLabel({ stage: "build", label: "build", units: 2, waiting: 1 }), "Jump to Build, 2 teams, 1 waiting on you");
+  assert.deepEqual(buildLanes(buildSwarm({ sessions: [], teams: [], missions: [], now: fixture.now }), context), {
+    stops: STAGES.map(stage => ({ stage, label: STAGE_LABEL[stage], units: 0, waiting: 0 })),
+    sections: [], loose: [], ghosts: [],
+  });
+});
+
+test("code areas match the touched areas of the web graph and count the same agents without a signal", () => {
+  for (const maps of [fixture.maps, {}]) {
+    const touches = allTouches();
+    const phone = codeAreas({ model, teams, maps, touches, projectName: id => id, now: fixture.now, limit: 1000 });
+    const web = buildGraph({ model, maps, touches, projectNames: {} });
+    const webAreas = web.nodes.filter(node => node.kind === "area" && node.touched).map(node => areaId(node.projectId!, node.path!)).sort();
+    assert.deepEqual(phone.projects.flatMap(project => project.rows.map(row => row.id)).sort(), webAreas, Object.keys(maps).length ? "with code maps" : "without code maps");
+    for (const node of web.nodes.filter(item => item.kind === "area" && item.touched)) {
+      const row = phone.projects.flatMap(project => project.rows).find(item => item.id === areaId(node.projectId!, node.path!))!;
+      assert.equal(row.agents.length, node.heat, row.path);
+    }
+    assert.equal(phone.unobserved, web.unobserved);
+  }
+});
+
+test("code areas rank hot and busy areas first, cap each project, and say which touches were planned or observed", () => {
+  const all = areas({ limit: 1000 });
+  for (const project of all.projects) {
+    assert.ok(project.rows.every((row, index) => index === 0 || Number(project.rows[index - 1]!.hot) >= Number(row.hot)), project.id);
+    const cool = project.rows.filter(row => !row.hot);
+    assert.ok(cool.every((row, index) => index === 0 || cool[index - 1]!.agents.length >= row.agents.length), project.id);
+    assert.equal(project.map, "ready");
+  }
+  const flat = all.projects.flatMap(project => project.rows);
+  for (const row of flat) assert.equal(row.hot, row.agents.some(agent => agent.monkey.agent.state === "needs-you" || agent.monkey.agent.state === "fault"), row.path);
+  assert.ok(flat.some(row => row.hot), "an agent that needs the owner or has a fault makes its area hot");
+  const tax = flat.find(row => row.path === "src/domain/tax")!;
+  assert.ok(tax.agents.some(agent => agent.monkey.agent.role === "IM" && agent.touches.planned === 1));
+  const capped = areas({ limit: 2 });
+  for (const project of capped.projects) {
+    const full = all.projects.find(item => item.id === project.id)!;
+    assert.deepEqual(project.rows.map(row => row.id), full.rows.slice(0, 2).map(row => row.id));
+    assert.equal(project.more, Math.max(0, full.rows.length - 2));
+  }
+  const row = all.projects[0]!.rows[0]!;
+  assert.match(rowDetail(row), /^\d+ agents? · /);
+  assert.deepEqual(rowKinds({ agents: [{ monkey: row.agents[0]!.monkey, touches: { read: 2, planned: 1 } }] }), ["read", "planned"]);
+  assert.equal(touchWords({ edit: 3, read: 1, integrated: 2 }), "edited 3 · read 1 · integrated 2");
+  assert.equal(areasLine({ projects: [], touching: 0, unobserved: 0 }), "No planned or observed file activity yet.");
+  assert.match(areasLine(all), /^\d+ code areas touched by \d+ agents$/);
+  const off = areas({ maps: { "shop-api": { state: "disabled" }, "shop-web": { state: "unavailable", reason: "too-large" } } });
+  assert.deepEqual(off.projects.map(project => project.map).sort(), ["off", "too-large"]);
+  assert.deepEqual(areas({ maps: {} }).projects.map(project => project.map), ["unread", "unread"]);
+});
+
+test("an area focus lists the agents there and the linked areas of the code map, and a linked area can be focused in turn", () => {
+  const all = areas();
+  const cart = areaId("shop-api", "src/domain/cart");
+  const focus = areaFocus(all, fixture.maps, cart)!;
+  assert.equal(focus.path, "src/domain/cart");
+  assert.deepEqual([focus.files, focus.symbols], [7, 88]);
+  assert.deepEqual(new Set(focus.links.map(link => link.path)), new Set(["src/routes/orders", "src/domain/tax", "src/domain/inventory", "tests"]));
+  assert.ok(focus.links.every((link, index) => index === 0 || focus.links[index - 1]!.agents >= link.agents));
+  const inventory = focus.links.find(link => link.path === "src/domain/inventory")!;
+  const next = areaFocus(all, fixture.maps, inventory.id)!;
+  assert.deepEqual([next.path, next.agents.length, next.symbols], ["src/domain/inventory", 0, 54]);
+  assert.ok(next.links.some(link => link.id === cart));
+  assert.equal(areaFocus(all, fixture.maps, areaId("shop-api", "nowhere")), undefined);
+  assert.equal(areaFocus(all, fixture.maps, areaId("elsewhere", "src")), undefined);
+  const plain = areas({ maps: {} });
+  const unmapped = plain.projects.flatMap(project => project.rows)[0]!;
+  assert.deepEqual(areaFocus(plain, {}, unmapped.id)!.links, []);
+});
+
+test("area paths fall back to two folders without a code map and to the deepest mapped folder with one", () => {
+  const known = new Set(["src", "src/domain", "src/domain/cart"]);
+  assert.equal(areaOf("src/domain/cart/totals.ts", known), "src/domain/cart");
+  assert.equal(areaOf("src/domain/tax/rules.ts", known), "src/domain");
+  assert.equal(areaOf("README.md", known), ".");
+  assert.equal(areaOf("src/domain/cart/totals.ts", undefined), "src/domain");
+  assert.equal(areaOfOwned("src/domain/cart", known), "src/domain/cart");
+  assert.equal(areaOfOwned("src/domain/cart/", undefined), "src/domain");
+  assert.equal(areaOfOwned("app/page.tsx", undefined), "app");
+});
+
+test("context reads rotate through every team and session in bounded batches", () => {
+  const plan = contextPlan(model);
+  assert.deepEqual(plan.projects, ["shop-api", "shop-web"]);
+  assert.ok(plan.teams.length > 0 && plan.sessions.length > 0);
+  for (const size of [1, 3, 4]) for (const items of [plan.teams, plan.sessions, ["a", "b", "c", "d", "e"]]) {
+    let offset = 0;
+    const seen = new Set<string>();
+    for (let round = 0; round < items.length; round++) {
+      const next = nextBatch(items, offset, size);
+      assert.ok(next.batch.length <= size && next.batch.length === Math.min(size, items.length));
+      for (const item of next.batch) seen.add(item);
+      offset = next.offset;
+    }
+    assert.deepEqual([...seen].sort(), [...items].sort(), `size ${size}`);
+  }
+  assert.deepEqual(nextBatch([], 3, 4), { batch: [], offset: 0 });
+  const merged = teamTouches([fixture.touches[fixture.teams[0]!.id], undefined]);
+  assert.deepEqual(Object.keys(merged).sort(), fixture.teams[0]!.members.map(member => member.sessionId).sort());
+});
+
+test("the machine line shows CPU, memory and running sessions, marks use at ninety percent, and says when a value is unavailable", () => {
+  const line = resourceLine({ cpu: { usagePercent: 34.4 }, memory: { totalBytes: 1000, availableBytes: 390 }, sessions: [{ sessionId: "a" }, { sessionId: "b" }] });
+  assert.deepEqual(line.parts.map(part => part.text), ["CPU 34%", "Memory 61%", "2 sessions running"]);
+  assert.deepEqual(line.parts.map(part => part.high), [false, false, false]);
+  assert.equal(line.spoken, "Machine: CPU 34 percent used, memory 61 percent used, 2 sessions running");
+  const busy = resourceLine({ cpu: { usagePercent: RESOURCE_HIGH }, memory: { totalBytes: 100, availableBytes: 5 }, sessions: [{ sessionId: "a" }] });
+  assert.deepEqual(busy.parts.map(part => [part.text, part.high]), [["CPU 90%", true], ["Memory 95%", true], ["1 session running", false]]);
+  const blind = resourceLine({ cpu: { usagePercent: null }, memory: { totalBytes: 0, availableBytes: 0 } });
+  assert.deepEqual(blind.parts.map(part => part.text), ["CPU unavailable", "Memory unavailable"]);
+  assert.equal(blind.spoken, "Machine: CPU use unavailable, memory use unavailable");
+  assert.equal(memoryPercent({ totalBytes: 100, availableBytes: null }), null);
+  assert.equal(memoryPercent(undefined), null);
+  assert.deepEqual(resourceLine({ cpu: { usagePercent: 140 } }).parts[0], { key: "cpu", text: "CPU 100%", high: true });
+});
+
+test("code areas without any context still list planned and integrated paths from team tasks", () => {
+  const plain = areas({ maps: {}, touches: {} });
+  const kinds = new Set(plain.projects.flatMap(project => project.rows.flatMap(row => rowKinds(row))));
+  assert.deepEqual([...kinds].sort(), ["integrated", "planned"]);
+  assert.ok(plain.unobserved > 0);
+  const payments = plain.projects.flatMap(project => project.rows).find(row => row.path === "src/payments")!;
+  assert.ok(payments.agents.some(agent => agent.touches.integrated === 2 && agent.touches.planned === 1));
+  const maps: Record<string, CodeMap> = {};
+  assert.deepEqual(codeAreas({ model: buildSwarm({ sessions: [], teams: [], missions: [], now: 0 }), teams: [], maps, touches: {}, projectName: id => id, now: 0 }), { projects: [], touching: 0, unobserved: 0 });
+});

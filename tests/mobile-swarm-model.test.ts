@@ -9,11 +9,11 @@ import {
   type Feed, type FeedKey, type FeedRead, type FeedSource, type FeedState,
 } from "../apps/mobile/src/features/swarm/freshness.ts";
 import {
-  ALERT, BANANA, PIXEL_INK, barkRuns, furInk, leafRuns, markColor, monkeySprite, nameRoom, perchRows, perchSpan, perchWidth, pixelPaths, pixelRuns, rgbHex, spriteBlinks, swarmPalette,
+  ALERT, BANANA, PIXEL_INK, SEAT, furInk, markColor, monkeySprite, nameRoom, pixelPaths, pixelRuns, rgbHex, seatRows, seatSpan, seatWidth, spriteBlinks, swarmPalette,
   type PixelRun, type Scheme,
 } from "../apps/mobile/src/features/swarm/look.ts";
 import {
-  buildTrees, costLabel, emptyLine, furOrder, goalRows, heldRows, heroLine, monkeyFacts, monkeyTarget, perchName, quietRows, routineRows, seenWord, showsTotals, stateCounts, swarmSummary, toMonkey, treeMonkeys, unitMonkeys,
+  buildTrees, costLabel, emptyLine, foldedLabel, foldedLine, furOrder, goalRows, heldRows, heroLine, monkeyFacts, monkeyTarget, quietRows, seatName, seating, routineRows, seenWord, showsTotals, stateCounts, swarmSummary, toMonkey, treeMonkeys, unitMonkeys,
   type SwarmRoutine, type SwarmTeamRow,
 } from "../apps/mobile/src/features/swarm/model.ts";
 import type { ProductGoal } from "../apps/mobile/src/features/teams/model.ts";
@@ -129,42 +129,62 @@ test("pixel runs redraw every shared sprite pixel for pixel, and the sprite is r
   for (const kind of ["member", "orchestrator"] satisfies MonkeyKind[]) assert.ok(monkeySprite(kind, 0, "working").runs.length * 3 < cells(kind) * 2, kind);
 });
 
-test("a bark branch fills two pixel rows in bark colors, and its leaves keep their places while their colors change", () => {
-  const bark = new Set(MONKEY_COLORS.bark.map(rgbHex)), leaf = new Set(MONKEY_COLORS.leaf.map(rgbHex));
-  for (const columns of [1, 12, 57, 110]) {
-    const grid = redraw(barkRuns(columns), columns, 2);
-    assert.ok(grid.every(row => row.every(cell => cell !== null)));
-    assert.ok(grid[1]!.every(cell => bark.has(cell!)));
-    const still = leafRuns(columns, 0), moved = leafRuns(columns, 1);
-    assert.ok(still.every(run => run.y === 0 && run.width === 1 && run.height === 1 && run.x < columns && leaf.has(run.fill)));
-    assert.ok(pixelPaths(barkRuns(columns)).length <= 2 * MONKEY_COLORS.bark.length);
-    assert.deepEqual(moved.map(run => run.x), still.map(run => run.x));
-    if (still.length) assert.notDeepEqual(moved.map(run => run.fill), still.map(run => run.fill));
+test("mini sprites redraw the shared mini pixels, and a needs-you mini monkey blinks its one alert pixel", () => {
+  for (const kind of ["member", "orchestrator"] satisfies MonkeyKind[]) for (const state of AGENT_STATES) for (const frame of [0, 1, 2, 3]) {
+    const grid = monkeyPixels(kind, monkeyFur(2), state, frame, "mini");
+    const sprite = monkeySprite(kind, 2, state, frame, "mini");
+    assert.deepEqual([sprite.columns, sprite.rows], [SEAT.columns, SEAT.rows], `${kind} ${state}`);
+    assert.deepEqual(redraw(sprite.runs, sprite.columns, sprite.rows), grid.map(row => row.map(cell => cell ? rgbHex(cell) : null)), `${kind} ${state} frame ${frame}`);
+    assert.notEqual(sprite, monkeySprite(kind, 2, state, frame), `${kind} ${state}: the mini sprite has its own cache entry`);
   }
+  const alert = rgbHex(MONKEY_COLORS.alert);
+  const lit = (frame: number) => redraw(monkeySprite("member", 0, "needs-you", frame, "mini").runs, SEAT.columns, SEAT.rows).flat().filter(cell => cell === alert).length;
+  assert.deepEqual([lit(0), lit(2)], [1, 0]);
 });
 
-test("roster rows keep every monkey in order and never run wider than the card", () => {
+test("seat rows keep every monkey in order, fit the card, and leave each seat a 44 point wide target or wider", () => {
   const items = Array.from({ length: 11 }, (_, index) => index);
-  for (const pixel of [3, 4]) for (const width of [100, perchWidth(pixel), 332, 358, 720]) {
-    const rosterRows = perchRows(items, width, pixel);
-    assert.deepEqual(rosterRows.flat(), items);
-    const span = perchSpan(width, pixel);
-    assert.ok(span % pixel === 0 && rosterRows.every(row => row.length * span <= width), `pixel ${pixel} width ${width} span ${span}`);
-    assert.ok(span >= perchWidth(pixel) - pixel || rosterRows.every(row => row.length === 1), `pixel ${pixel} width ${width} span ${span}`);
+  for (const width of [100, seatWidth(), 280, 304, 328, 374, 720]) {
+    const rows = seatRows(items, width);
+    assert.deepEqual(rows.flat(), items);
+    const span = seatSpan(width);
+    assert.ok(span % SEAT.pixel === 0 && rows.every(row => row.length * span <= width), `width ${width} span ${span}`);
+    assert.ok(span >= 44, `width ${width} span ${span}`);
+    assert.ok(span >= seatWidth() - SEAT.pixel || rows.every(row => row.length === 1), `width ${width} span ${span}`);
   }
-  assert.deepEqual(perchRows([], 332, 3), []);
+  assert.equal(seatRows(items, 304)[0]!.length, 3, "a 360 point phone seats three monkeys per row in a card");
+  assert.deepEqual(seatRows([], 304), []);
 });
 
-test("an orchestrator shows its short role when its name does not fit the perch, and every other name stays whole", () => {
+test("active members take seats with needs-you first, and reported and stopped members fold into one row of role counts", () => {
+  const monkeys = buildTrees(model, context).flatMap(treeMonkeys);
+  const { seats, folded } = seating(monkeys);
+  assert.ok(folded && seats.length + folded.count === monkeys.length);
+  assert.ok(seats.every(monkey => monkey.agent.state !== "reported" && monkey.agent.state !== "stopped"));
+  assert.ok(folded.monkeys.every(monkey => monkey.agent.state === "reported" || monkey.agent.state === "stopped"));
+  const hot = seats.filter(monkey => monkey.agent.state === "needs-you").length;
+  assert.ok(hot > 0 && seats.slice(0, hot).every(monkey => monkey.agent.state === "needs-you"));
+  assert.deepEqual(seats.slice(hot).map(monkey => monkey.key), monkeys.filter(monkey => !["needs-you", "reported", "stopped"].includes(monkey.agent.state)).map(monkey => monkey.key));
+  assert.equal(folded.roles.reduce((sum, item) => sum + item.count, 0), folded.count);
+  assert.ok(folded.roles.every((item, index) => index === 0 || folded.roles[index - 1]!.count >= item.count));
+  assert.equal(foldedLine(folded), folded.states.map(item => `${item.count} ${item.state}`).join(" · "));
+  assert.match(foldedLabel(folded, false), /finished members: .*reported.*Show them$/);
+  assert.match(foldedLabel(folded, true), /Hide them$/);
+  assert.deepEqual(seating(seats), { seats });
+  assert.deepEqual(seating([]), { seats: [] });
+});
+
+test("an orchestrator shows its short role when its name does not fit the seat, and every other name stays whole", () => {
   const mission = buildTrees(model, context).find(tree => tree.kind === "mission")!;
   const manager = mission.branches[0]!.monkeys.find(monkey => monkey.agent.role === "PM")!;
   const member = mission.branches[0]!.monkeys.find(monkey => monkey.kind === "member")!;
-  const pair = nameRoom(perchSpan(332, 3), 3, true), alone = nameRoom(perchSpan(332, 4), 4, true), plain = nameRoom(perchSpan(332, 3), 3, false);
-  assert.ok(plain > pair && pair > 0 && alone > pair);
-  assert.deepEqual([manager.name, perchName(manager, pair), perchName(manager, alone)], ["project-manager 1", "PM", "project-manager 1"]);
-  assert.deepEqual([perchName(mission.boss!, pair), perchName(mission.boss!, alone)], ["MC", mission.boss!.name]);
-  assert.equal(perchName({ ...manager, name: "Coordinator" }, pair), "Coordinator");
-  assert.equal(perchName({ ...member, name: "a member with a very long title" }, plain), "a member with a very long title");
+  const seat = nameRoom(seatSpan(304), SEAT.pixel, true), plain = nameRoom(seatSpan(304), SEAT.pixel, false);
+  assert.ok(plain > seat && seat > 0);
+  assert.deepEqual([manager.name, seatName(manager, seat), seatName(manager, 200)], ["project-manager 1", "PM", "project-manager 1"]);
+  assert.deepEqual([seatName(mission.boss!, seat), seatName(mission.boss!, 200)], ["MC", mission.boss!.name]);
+  assert.equal(seatName({ ...manager, name: "Lead" }, seat), "Lead");
+  assert.equal(seatName({ ...member, name: "a member with a very long title" }, plain), "a member with a very long title");
+  assert.deepEqual([seatName({ ...member, name: "implementer 12" }, plain), seatName({ ...member, name: "implementer 12" }, 200)], [`${member.agent.role} 12`, "implementer 12"]);
 });
 
 test("text, monkey names, state marks and badges keep their contrast in the light and the dark scheme", { skip: typeof nodeModule.registerHooks !== "function" && "module.registerHooks requires Node 22.15+" }, () => {
@@ -179,7 +199,8 @@ test("text, monkey names, state marks and badges keep their contrast in the ligh
     ] as const) {
       assert.ok(contrast(ink, surface) >= 4.5, `${scheme}: ${name} is ${contrast(ink, surface).toFixed(2)}`);
     }
-    for (const surface of [palette.canvas, palette.card, palette.cardHot]) {
+    assert.ok(contrast(palette.ink, palette.seatHot) >= 4.5, `${scheme}: ink on a needs-you seat`);
+    for (const surface of [palette.canvas, palette.card, palette.cardHot, palette.seatHot]) {
       MONKEY_FURS.forEach((_, fur) => assert.ok(contrast(furInk(fur, palette), surface) >= 4.5, `${scheme}: fur ${fur} name is ${contrast(furInk(fur, palette), surface).toFixed(2)}`));
       for (const state of AGENT_STATES) assert.ok(contrast(markColor(state, palette), surface) >= 3, `${scheme}: ${state} mark is ${contrast(markColor(state, palette), surface).toFixed(2)}`);
     }

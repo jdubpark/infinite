@@ -508,3 +508,27 @@ test("a fresh non-Node project runs pinned Compose against its working checkout"
   assert.equal(failed.status, 17, failed.stdout + failed.stderr);
   assert.match(failed.stdout, /RESULT FAIL exit=17/);
 });
+
+test("an EAS cloud build runs only package build scripts directly, and nothing else leaves the cloud runner", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "eas-build-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const base = { PATH: process.env.PATH ?? "", HOME: dir };
+  const run = (env: Record<string, string>) => spawnSync("python3", [client, "--npm-script", "printf 'built %s\\n' \"$0\"", "--", "x"], { cwd: dir, env: { ...base, ...env }, encoding: "utf8" });
+  const eas = { EAS_BUILD: "true", EAS_BUILD_RUNNER: "eas-build", EAS_BUILD_GIT_COMMIT_HASH: "abc123" };
+
+  const built = run({ ...eas, npm_lifecycle_event: "build" });
+  assert.equal(built.status, 0, built.stderr);
+  assert.match(built.stdout, /EAS BUILD event=build commit=abc123/);
+  assert.match(built.stdout, /built build/);
+
+  const check = run({ ...eas, npm_lifecycle_event: "check" });
+  assert.equal(check.status, 2);
+  assert.match(check.stderr, /an EAS cloud build may run only package build scripts/);
+  assert.doesNotMatch(check.stdout, /built/);
+
+  for (const env of [{ EAS_BUILD: "true", EAS_BUILD_RUNNER: "local-build-plugin" }, { EAS_BUILD_RUNNER: "eas-build" }, {}]) {
+    const local = run({ ...env, npm_lifecycle_event: "build" });
+    assert.notEqual(local.status, 0);
+    assert.doesNotMatch(local.stdout, /built|EAS BUILD/);
+  }
+});

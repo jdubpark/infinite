@@ -1,6 +1,4 @@
-import { ApiError } from "./api";
-
-export type TeamCommand = { command: string; args: string[] };
+export type CriteriaCommand = { command: string; args: string[] };
 export type Threshold = { kind: "pass" } | { kind: "count"; min?: number; max?: number } | { kind: "share"; min: number } | { kind: "score"; min: number; of: 5 }
   | { kind: "bound"; atMost?: number; atLeast?: number; unit?: string };
 export type RecordCheck = { kind: "command"; command: string } | { kind: "metric"; command: string; name: string }
@@ -10,7 +8,7 @@ export type RecordCheck = { kind: "command"; command: string } | { kind: "metric
 export type RecordCriterion = { id: string; origin: "owner" | "derived"; statement: string; check: RecordCheck; producer: "host" | "evaluator" | "owner"; threshold: Threshold;
   pinned?: { path: string; blob: string; mode: string }[]; latest?: { state: "met" | "not-met" | "inconclusive" | "pending-owner"; note?: string; verdictId: string }; state: "active" | "retired" };
 export type GoalRecordView = { version: number; latestVersion: number; rebuilt: boolean; record: { schemaVersion: 1 | 2; criteria: RecordCriterion[] } };
-export type CheckInput = { kind: "judgement"; item: string } | { kind: "command"; run: TeamCommand } | { kind: "artifact"; path: string; count?: string } | { kind: "metric"; run: TeamCommand; name: string };
+export type CheckInput = { kind: "judgement"; item: string } | { kind: "command"; run: CriteriaCommand } | { kind: "artifact"; path: string; count?: string } | { kind: "metric"; run: CriteriaCommand; name: string };
 export type CriterionInput = { statement: string; check: CheckInput; threshold: Threshold; pins?: string[] };
 export type EditOp = { op: "criterion.edit"; id: string; statement?: string; check?: CheckInput; threshold?: Threshold; pins?: string[] };
 export type CorrectionOp = { op: "criterion.add"; criterion: CriterionInput } | EditOp | { op: "criterion.retire"; id: string } | { op: "schema.promote"; to: 2 };
@@ -20,7 +18,7 @@ export type CriterionKind = "judgement" | "command" | "artifact" | "metric";
 export type Direction = "at-most" | "at-least" | "between";
 export type CriterionDraft = { kind: CriterionKind | "other"; statement: string; rubric: string; check: string; artifactPath: string; artifactCount: string; countMin: string; countMax: string;
   metricName: string; direction: Direction; target: string; low: string; unit: string; pins: string; repin: boolean };
-type Result<T> = { value: T; error?: undefined } | { value?: undefined; error: string };
+export type CriteriaResult<T> = { value: T; error?: undefined } | { value?: undefined; error: string };
 
 export const CRITERIA_LIMITS = { statementBytes: 1000, pins: 8, pathChars: 300, creationCriteria: 7, activeCriteria: 8, totalCriteria: 64, countMax: 1_000_000, boundMax: 1e15 } as const;
 export const RUBRIC_ITEMS: Record<string, string> = { "owner-text": "Does what the statement says", "method-applied": "Applies the method the statement describes" };
@@ -30,14 +28,21 @@ const POINTER_RE = /^(?:\/[^/\x00-\x1f]{1,64}){1,8}$/;
 
 export const kindLabels: Record<CriterionKind, string> = { judgement: "Judged by the evaluator", command: "A configured check passes", artifact: "A file exists", metric: "A reported number stays within a bound" };
 export const emptyDraft = (kind: CriterionKind = "judgement"): CriterionDraft => ({ kind, statement: "", rubric: "owner-text", check: "", artifactPath: "", artifactCount: "", countMin: "", countMax: "", metricName: "", direction: "at-most", target: "", low: "", unit: "", pins: "", repin: false });
-export const commandText = (run: TeamCommand) => [run.command, ...run.args].join(" ");
+export const commandText = (run: CriteriaCommand) => [run.command, ...run.args].join(" ");
 export const pinLines = (text: string) => text.split("\n").map(line => line.replace(/\r$/, "")).filter(line => line !== "");
-const bytes = (value: string) => new TextEncoder().encode(value).length;
-const ok = <T,>(value: T): Result<T> => ({ value });
-const fail = <T,>(error: string): Result<T> => ({ error });
+function bytes(value: string): number {
+  let total = 0;
+  for (const char of value) {
+    const point = char.codePointAt(0)!;
+    total += point < 0x80 ? 1 : point < 0x800 ? 2 : point < 0x10000 ? 3 : 4;
+  }
+  return total;
+}
+const ok = <T>(value: T): CriteriaResult<T> => ({ value });
+const fail = <T>(error: string): CriteriaResult<T> => ({ error });
 const canonical = (value: unknown): string => Array.isArray(value) ? `[${value.map(canonical).join(",")}]`
   : value !== null && typeof value === "object" ? `{${Object.keys(value).filter(key => (value as Record<string, unknown>)[key] !== undefined).sort().map(key => `${JSON.stringify(key)}:${canonical((value as Record<string, unknown>)[key])}`).join(",")}}` : JSON.stringify(value);
-export const commandKey = (run: TeamCommand) => canonical({ command: run.command, args: run.args });
+export const commandKey = (run: CriteriaCommand) => canonical({ command: run.command, args: run.args });
 
 function scopedPath(value: string): boolean {
   if (value === ".") return true;
@@ -49,14 +54,14 @@ export function draftNeedsPromotion(drafts: readonly CriterionDraft[]): boolean 
   return drafts.some(draft => draft.kind === "metric" || pinLines(draft.pins).length > 0);
 }
 
-function statementOf(draft: CriterionDraft): Result<string> {
+function statementOf(draft: CriterionDraft): CriteriaResult<string> {
   const statement = draft.statement.trim();
   if (!statement) return fail("Write what this criterion checks.");
   if (bytes(statement) > CRITERIA_LIMITS.statementBytes) return fail("Keep each criterion statement under 1,000 bytes.");
   return ok(statement);
 }
 
-function pinsOf(draft: CriterionDraft, metric: boolean): Result<string[]> {
+function pinsOf(draft: CriterionDraft, metric: boolean): CriteriaResult<string[]> {
   const pins = pinLines(draft.pins);
   if (pins.length > CRITERIA_LIMITS.pins) return fail("Pin at most 8 files for one criterion.");
   if (new Set(pins).size !== pins.length) return fail("List each pinned file once.");
@@ -66,14 +71,14 @@ function pinsOf(draft: CriterionDraft, metric: boolean): Result<string[]> {
   return ok(pins);
 }
 
-function runOf(draft: CriterionDraft, checks: readonly TeamCommand[]): Result<TeamCommand> {
+function runOf(draft: CriterionDraft, checks: readonly CriteriaCommand[]): CriteriaResult<CriteriaCommand> {
   const run = checks.find(value => commandKey(value) === draft.check);
   if (!run) return fail(checks.length ? "Choose one of the workspace’s configured checks." : "This workspace has no configured checks. Add one on the host, or choose another kind of criterion.");
   return ok({ command: run.command, args: [...run.args] });
 }
 
 const parse = (value: string) => (value.trim() === "" ? undefined : Number(value));
-export function thresholdOf(draft: CriterionDraft): Result<Threshold> {
+export function thresholdOf(draft: CriterionDraft): CriteriaResult<Threshold> {
   if (draft.kind === "metric") {
     const target = parse(draft.target), low = draft.direction === "between" ? parse(draft.low) : undefined;
     const bad = (value: number | undefined) => value === undefined || !Number.isFinite(value) || Math.abs(value) > CRITERIA_LIMITS.boundMax;
@@ -94,7 +99,7 @@ export function thresholdOf(draft: CriterionDraft): Result<Threshold> {
   return ok({ kind: "pass" });
 }
 
-function checkOf(draft: CriterionDraft, checks: readonly TeamCommand[]): Result<CheckInput> {
+function checkOf(draft: CriterionDraft, checks: readonly CriteriaCommand[]): CriteriaResult<CheckInput> {
   if (draft.kind === "other") return fail("This check stays as stored.");
   if (draft.kind === "judgement") return ok({ kind: "judgement", item: draft.rubric });
   if (draft.kind === "artifact") {
@@ -111,7 +116,7 @@ function checkOf(draft: CriterionDraft, checks: readonly TeamCommand[]): Result<
   return ok({ kind: "metric", run: run.value, name });
 }
 
-export function criterionInput(draft: CriterionDraft, checks: readonly TeamCommand[]): Result<CriterionInput> {
+export function criterionInput(draft: CriterionDraft, checks: readonly CriteriaCommand[]): CriteriaResult<CriterionInput> {
   const statement = statementOf(draft);
   if (statement.error !== undefined) return fail(statement.error);
   const check = checkOf(draft, checks), threshold = thresholdOf(draft), pins = pinsOf(draft, draft.kind === "metric");
@@ -121,7 +126,7 @@ export function criterionInput(draft: CriterionDraft, checks: readonly TeamComma
   return ok({ statement: statement.value, check: check.value, threshold: threshold.value, ...(pins.value.length ? { pins: pins.value } : {}) });
 }
 
-export function creationCriteria(drafts: readonly CriterionDraft[], checks: readonly TeamCommand[], promote: boolean): Result<{ criteria?: CriterionInput[]; promote?: true }> {
+export function creationCriteria(drafts: readonly CriterionDraft[], checks: readonly CriteriaCommand[], promote: boolean): CriteriaResult<{ criteria?: CriterionInput[]; promote?: true }> {
   if (drafts.length > CRITERIA_LIMITS.creationCriteria) return fail("Add at most 7 criteria when you start a goal. The success text is the eighth.");
   const criteria: CriterionInput[] = [];
   for (const [index, draft] of drafts.entries()) {
@@ -158,7 +163,7 @@ export function draftOfInput(input: CriterionInput): CriterionDraft {
   return { ...draftOf(stored), ...(runs ? { check: commandKey(check.run) } : {}) };
 }
 
-export function editOp(criterion: RecordCriterion, draft: CriterionDraft, checks: readonly TeamCommand[], digests: ReadonlyMap<string, string> = new Map()): Result<EditOp> {
+export function editOp(criterion: RecordCriterion, draft: CriterionDraft, checks: readonly CriteriaCommand[], digests: ReadonlyMap<string, string> = new Map()): CriteriaResult<EditOp> {
   const op: EditOp = { op: "criterion.edit", id: criterion.id };
   if (draft.statement !== criterion.statement) {
     const statement = statementOf(draft);
@@ -198,15 +203,13 @@ export function correctionNeedsPromotion(schemaVersion: 1 | 2, ops: readonly Cor
   return schemaVersion === 1 && ops.some(op => (op.op === "criterion.add" && (op.criterion.check.kind === "metric" || (op.criterion.pins?.length ?? 0) > 0)) || (op.op === "criterion.edit" && (op.pins?.length ?? 0) > 0));
 }
 
-export function correctionOps(schemaVersion: 1 | 2, ops: CorrectionOp[], promote: boolean): Result<CorrectionOp[]> {
+export function correctionOps(schemaVersion: 1 | 2, ops: CorrectionOp[], promote: boolean): CriteriaResult<CorrectionOp[]> {
   if (!correctionNeedsPromotion(schemaVersion, ops)) return ok(ops);
   return promote ? ok([{ op: "schema.promote", to: 2 }, ...ops]) : fail(PROMOTION_REQUIRED);
 }
 
-export async function commandDigest(run: TeamCommand): Promise<string> {
-  const data = new TextEncoder().encode(commandKey(run));
-  return [...new Uint8Array(await crypto.subtle.digest("SHA-256", data))].map(byte => byte.toString(16).padStart(2, "0")).join("");
-}
+export type Sha256Hex = (text: string) => Promise<string>;
+export const commandDigest = async (run: CriteriaCommand, sha256Hex: Sha256Hex): Promise<string> => (await sha256Hex(commandKey(run))).toLowerCase();
 
 const numberText = (value: number) => value.toLocaleString("en-US", { maximumSignificantDigits: 15 });
 export function thresholdText(threshold: Threshold): string {
@@ -233,6 +236,10 @@ export function checkText(check: RecordCheck, labels: ReadonlyMap<string, string
   }
 }
 
+export type CriterionVerdictState = NonNullable<RecordCriterion["latest"]>["state"];
+export const CRITERION_STATE_LABELS: Record<CriterionVerdictState, string> = { met: "Met", "not-met": "Not met", inconclusive: "Inconclusive", "pending-owner": "Waiting for you" };
+export const CRITERION_JUDGES: Record<RecordCriterion["producer"], string> = { host: "Host receipt", evaluator: "Agent assessment, provisional", owner: "Your rating" };
+
 export const PROMOTION_REQUIRED = "Metric criteria and pinned files need this goal’s record upgraded to version 2. Tick “Upgrade the record” and send again.";
 const refusals: Record<string, string> = {
   "objective-prompts-off": "Objective criteria are off for this workspace. Turn on objective prompts in the workspace’s team settings on the host, then send again.",
@@ -258,8 +265,11 @@ const refusals: Record<string, string> = {
   "objective-record-absent": "This goal has no objective record yet.",
 };
 
+type HostFailure = { status?: unknown; code?: unknown; message?: unknown };
+const failureOf = (error: unknown): HostFailure => (error !== null && typeof error === "object" ? error as HostFailure : {});
 export function objectiveRefusal(error: unknown): string {
-  if (error instanceof ApiError && error.code && refusals[error.code]) return refusals[error.code];
-  return error instanceof Error ? error.message : "The host did not accept the change.";
+  const { code, message } = failureOf(error);
+  if (typeof code === "string" && Object.hasOwn(refusals, code)) return refusals[code];
+  return typeof message === "string" && message ? message : "The host did not accept the change.";
 }
-export const isRefusal = (error: unknown) => error instanceof ApiError && error.status >= 400 && error.status < 500;
+export const isRefusal = (error: unknown) => { const { status } = failureOf(error); return typeof status === "number" && status >= 400 && status < 500; };

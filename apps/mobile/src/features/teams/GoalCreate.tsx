@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { useRouter } from "expo-router";
 import * as Crypto from "expo-crypto";
+import { creationCriteria, draftOfInput, objectiveRefusal, type CriterionDraft } from "@infinite/attention";
 import { api, ApiError, connectionKey, type Connection, type Me, type ProjectGroupList } from "../../api/client";
 import { usePoll } from "../../api/usePoll";
 import { checkoutsOf, groupContaining, preferredCheckout, visibleGroups } from "../projects/model";
@@ -15,21 +16,17 @@ import { DictationNotice, MicButton } from "../../dictation/DictationControls";
 import { useDictation, type Dictation } from "../../dictation/useDictation";
 import { lines, teamReady, type ProductGoal } from "./model";
 import { Choices, Disclosure, EvaluatorOverlapNotice, LineupView, t } from "./parts";
+import { CreateCriteria } from "./GoalCriterionFields";
+import type { GoalCreationWithCriteria } from "./goal-criteria-requests";
+import { LIMITS, raiseCeiling, type LimitKey } from "./goal-limits";
 
 const inFlight = new Set<string>();
-const LIMITS = [
-  { key: "maxRuns", label: "Maximum cycles", min: 1, max: 10, initial: 3 },
-  { key: "maxMinutes", label: "Time limit (minutes)", min: 5, max: 1440, initial: 60 },
-  { key: "maxMembers", label: "Maximum agent members", min: 4, max: 200, initial: 24 },
-] as const;
-type LimitKey = (typeof LIMITS)[number]["key"];
-
 export function GoalCreate({ connection }: { connection: Connection }) {
   const router = useRouter();
   const keyboardPadding = useKeyboardPadding();
   const machine = connectionKey(connection);
   const creation = goalCreations.use(machine);
-  const pending = creation.pending;
+  const pending = creation.pending as GoalCreationWithCriteria | undefined;
   const { data: me, online, stale, refresh } = usePoll(() => api<Me>(connection, "/me"), 5000, [connection]);
   const projects = me?.projects ?? [];
   const { data: groupList } = usePoll(() => api<ProjectGroupList>(connection, "/project-groups"), 5000, [connection]);
@@ -42,7 +39,9 @@ export function GoalCreate({ connection }: { connection: Connection }) {
   const [allowedPaths, setAllowedPaths] = useState(pending?.allowedPaths.join("\n") ?? ".");
   const [nonGoals, setNonGoals] = useState(pending?.nonGoals.join("\n") ?? "");
   const [evidence, setEvidence] = useState(pending?.evidence.join("\n") ?? "");
-  const [limits, setLimits] = useState<Record<LimitKey, string>>(() => Object.fromEntries(LIMITS.map(limit => [limit.key, String(pending?.[limit.key] ?? limit.initial)])) as Record<LimitKey, string>);
+  const [limits, setLimits] = useState<Record<LimitKey, string>>(() => Object.fromEntries(LIMITS.map(limit => [limit.key, String(pending?.[limit.key] ?? (limit.key === "maxTotalMinutes" ? pending?.maxMinutes : undefined) ?? limit.initial)])) as Record<LimitKey, string>);
+  const [criteria, setCriteria] = useState<CriterionDraft[]>(() => pending?.criteria?.map(draftOfInput) ?? []);
+  const [promote, setPromote] = useState(pending?.promote === true);
   const [sending, setSending] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const [error, setError] = useState("");
@@ -70,14 +69,19 @@ export function GoalCreate({ connection }: { connection: Connection }) {
       const values = Object.fromEntries(LIMITS.map(limit => [limit.key, Number(limits[limit.key])])) as Record<LimitKey, number>;
       const outside = LIMITS.find(limit => !Number.isInteger(values[limit.key]) || values[limit.key] < limit.min || values[limit.key] > limit.max);
       if (outside) return setError(`${outside.label} must be a whole number from ${outside.min} to ${outside.max}.`);
+      if (values.maxTotalMinutes < values.maxMinutes) return setError("The total time ceiling cannot be shorter than the time limit.");
       const nonGoalEntries = lines(nonGoals), pathEntries = lines(allowedPaths), evidenceEntries = lines(evidence);
       if (nonGoalEntries.length > 20 || evidenceEntries.length > 20 || pathEntries.length > 32 || nonGoalEntries.some(value => value.length > 1000) || pathEntries.some(value => value.length > 300) || evidenceEntries.some(value => value.length > 2000))
         return setError("Use up to 20 non-goals (1,000 characters each), 20 evidence entries (2,000 each), and 32 paths (300 each).");
-      request = goalCreations.begin(machine, {
+      const objectiveCriteria = creationCriteria(criteria, selectedProject?.team?.checks ?? [], promote);
+      if (objectiveCriteria.error !== undefined) return setError(objectiveCriteria.error);
+      const next: GoalCreationWithCriteria = {
         requestId: Crypto.randomUUID(), projectId, title: title.trim() || objective.trim().split("\n")[0].slice(0, 100),
         ...(selectedProject?.linear?.enabled && linearIssueId.trim() ? { linearIssueId: linearIssueId.trim() } : {}),
         objective: objective.trim(), successCriteria: successCriteria.trim(), nonGoals: nonGoalEntries, allowedPaths: pathEntries, evidence: evidenceEntries, ...values,
-      });
+        ...objectiveCriteria.value,
+      };
+      request = goalCreations.begin(machine, next);
     }
     if (inFlight.has(request.requestId)) return;
     inFlight.add(request.requestId);
@@ -87,7 +91,7 @@ export function GoalCreate({ connection }: { connection: Connection }) {
       if (goalCreations.complete(machine, request.requestId, { id: goal.id }) && mounted.current) router.replace({ pathname: "/goal/[id]", params: { id: goal.id, machine } });
     } catch (failure) {
       const rejected = failure instanceof ApiError && failure.status >= 400 && failure.status < 500;
-      goalCreations.fail(machine, request.requestId, `${(failure as Error).message}${rejected ? " Correct the goal and try again." : " Delivery is unconfirmed. Check Goals or retry the same request."}`, rejected);
+      goalCreations.fail(machine, request.requestId, `${objectiveRefusal(failure)}${rejected ? " Correct the goal and try again." : " Delivery is unconfirmed. Check Goals or retry the same request."}`, rejected);
     } finally { inFlight.delete(request.requestId); if (mounted.current) setSending(false); }
   }
   const field = (label: string, value: string, change: (text: string) => void, options: { placeholder?: string; multiline?: boolean; maxLength?: number; note?: string; literal?: boolean; dictation?: Dictation } = {}) => <>
@@ -131,13 +135,14 @@ export function GoalCreate({ connection }: { connection: Connection }) {
       {field("Allowed files and folders", allowedPaths, setAllowedPaths, { multiline: true, literal: true, note: "One repository-relative path per line. A single dot (.) allows changes across the entire project." })}
       {field("Non-goals (optional)", nonGoals, setNonGoals, { multiline: true, placeholder: "What should the team leave out? One per line." })}
       {field("Evidence and context (optional)", evidence, setEvidence, { multiline: true, placeholder: "One link, repository reference, or observation per line." })}
+      <CreateCriteria drafts={criteria} checks={selectedProject?.team?.checks ?? []} promote={promote} pending={pending} disabled={locked} change={setCriteria} changePromote={setPromote} />
       <Text style={[t.label, s.limitsHeading]}>Work limits</Text>
       {LIMITS.map(limit => <View key={limit.key} style={s.limit}>
         <Text style={[t.body, s.fill]}>{limit.label} <Text style={t.note}>{limit.min}–{limit.max}</Text></Text>
-        <TextInput accessibilityLabel={limit.label} value={limits[limit.key]} onChangeText={value => setLimits(previous => ({ ...previous, [limit.key]: value.replace(/[^0-9]/g, "") }))}
+        <TextInput accessibilityLabel={limit.label} value={limits[limit.key]} onChangeText={value => setLimits(previous => raiseCeiling(previous, limit.key, value.replace(/[^0-9]/g, "")))}
           editable={!locked} keyboardType="number-pad" maxLength={4} style={[t.input, s.number]} />
       </View>)}
-      <Text style={t.note}>Limits cover the whole goal. The deadline starts when the host accepts it; pausing does not extend it.</Text>
+      <Text style={t.note}>Limits cover the whole goal. The deadline starts when the host accepts it; pausing does not extend it. An extension applies only while an agent is active, and the total ceiling caps every extension. Use 0 to disable extensions.</Text>
       <Text style={t.note}>The PM and coordinator adjust workers as work changes.</Text>
       {me?.teams?.lineup ? <EvaluatorOverlapNotice ids={me.teams.evaluatorOverlaps} /> : null}
       {me?.teams?.lineup ? <Disclosure title="Configured agents and data use">

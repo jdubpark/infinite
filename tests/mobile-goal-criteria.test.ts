@@ -1,0 +1,107 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { CRITERION_STATE_LABELS, emptyDraft, type GoalRecordView, type RecordCriterion } from "../packages/attention/src/goal-criteria.ts";
+import {
+  CRITERIA_UNAVAILABLE_NOTE, addState, canEditCriterion, criteriaSummary, editorNeedsPromotion, latestVerdictText, loadProblem, numberText, sendProblem, verdictRowText,
+} from "../apps/mobile/src/features/teams/goal-criteria-view.ts";
+import { goalControls, goalExtendable, type ProductGoal } from "../apps/mobile/src/features/teams/model.ts";
+import type { GoalVerdictView } from "../apps/mobile/src/api/client.ts";
+import { LIMITS, raiseCeiling } from "../apps/mobile/src/features/teams/goal-limits.ts";
+
+const failure = (status: number, code?: string, message = "Host words.") => Object.assign(new Error(message), { status, code });
+const criterion = (overrides: Partial<RecordCriterion> = {}): RecordCriterion => ({
+  id: "c1", origin: "owner", statement: "The bench stays fast.", check: { kind: "artifact", path: "reports/bench.json" }, producer: "host", threshold: { kind: "pass" }, state: "active", ...overrides,
+});
+const record = (criteria: RecordCriterion[], schemaVersion: 1 | 2 = 1): GoalRecordView => ({ version: 3, latestVersion: 3, rebuilt: false, record: { schemaVersion, criteria } });
+type VerdictItem = GoalVerdictView["criteria"][number];
+
+test("a missing route or relay refusal reads as not available yet, and a missing record keeps its own words", () => {
+  assert.deepEqual(loadProblem(failure(404, "objective-record-absent")), { kind: "absent" });
+  assert.deepEqual(loadProblem(failure(403, "remote-endpoint-denied")), { kind: "unavailable" });
+  assert.deepEqual(loadProblem(failure(404)), { kind: "unavailable" });
+  assert.deepEqual(loadProblem(failure(500, undefined, "Host failed.")), { kind: "error", message: "Host failed." });
+  assert.deepEqual(loadProblem(failure(0, undefined, "The host did not respond.")), { kind: "error", message: "The host did not respond." });
+});
+
+test("a correction keeps a lost request for retry, and reloads after a stale version", () => {
+  assert.deepEqual(sendProblem(failure(403, "remote-endpoint-denied")), { message: CRITERIA_UNAVAILABLE_NOTE, refused: true, reload: false });
+  const stale = sendProblem(failure(409, "objective-version-stale"));
+  assert.equal(stale.refused, true);
+  assert.equal(stale.reload, true);
+  assert.match(stale.message, /changed after you opened them/);
+  assert.equal(sendProblem(failure(404, "objective-op-target")).reload, true);
+  const lost = sendProblem(failure(0, undefined, "The host did not respond."));
+  assert.equal(lost.refused, false);
+  assert.match(lost.message, /Delivery is unconfirmed\. Retry sends the same request\.$/);
+});
+
+test("a criterion shows the host's latest verdict and who judged it, and nothing when the host has none", () => {
+  assert.equal(latestVerdictText(criterion()), undefined);
+  assert.equal(latestVerdictText(criterion({ producer: "evaluator", latest: { state: "met", verdictId: "v1" } })), "Latest: Met · Agent assessment, provisional");
+  assert.equal(latestVerdictText(criterion({ latest: { state: "not-met", verdictId: "v1" } })), "Latest: Not met · Host receipt");
+  assert.equal(latestVerdictText(criterion({ producer: "owner", latest: { state: "pending-owner", verdictId: "v1" } })), "Latest: Waiting for you · Your rating");
+});
+
+test("every per-cycle verdict row starts with the host's own state for that criterion", () => {
+  const states = ["met", "not-met", "inconclusive", "pending-owner"] as const;
+  const labels = ["host receipt", "agent assessment", "waiting for you", "your rating"] as const;
+  for (const state of states) for (const label of labels) {
+    const text = verdictRowText({ id: "c4", producer: "host", state, label });
+    assert.ok(text.startsWith(`c4 · ${CRITERION_STATE_LABELS[state]}`), text);
+    if (state !== "met") assert.ok(!/· Met\b/.test(text), text);
+  }
+  assert.equal(verdictRowText({ id: "c1", producer: "host", state: "met", label: "host receipt", receipt: { handle: "h", outcome: "pass" } }), "c1 · Met · Host receipt · receipt pass");
+  assert.equal(verdictRowText({ id: "c2", producer: "owner", state: "pending-owner", label: "waiting for you" }), "c2 · Waiting for you");
+  assert.equal(verdictRowText({ id: "c3", producer: "evaluator", state: "inconclusive", label: "agent assessment" } satisfies VerdictItem), "c3 · Inconclusive · Agent assessment, provisional");
+});
+
+test("c0 and retired criteria cannot be edited, and the add control respects the record limits", () => {
+  assert.equal(canEditCriterion(criterion({ id: "c0" })), false);
+  assert.equal(canEditCriterion(criterion({ state: "retired" })), false);
+  assert.equal(canEditCriterion(criterion()), true);
+  const active = (count: number) => Array.from({ length: count }, (_, index) => criterion({ id: `c${index}` }));
+  assert.equal(addState(record(active(7))), "can-add");
+  assert.equal(addState(record(active(8))), "active-full");
+  assert.equal(addState(record([...active(2), ...Array.from({ length: 62 }, (_, index) => criterion({ id: `r${index}`, state: "retired" }))])), "history-full");
+  assert.equal(criteriaSummary(record([criterion(), criterion({ id: "c2", state: "retired" })])), "1 active · record version 3");
+});
+
+test("the upgrade toggle appears only for a version 1 record gaining a metric or a pin", () => {
+  const pinned = criterion({ pinned: [{ path: "bench/cold.ts", blob: "a".repeat(40), mode: "100644" }] });
+  assert.equal(editorNeedsPromotion(record([]), { kind: "add" }, emptyDraft("metric")), true);
+  assert.equal(editorNeedsPromotion(record([]), { kind: "add" }, emptyDraft("judgement")), false);
+  assert.equal(editorNeedsPromotion(record([], 2), { kind: "add" }, emptyDraft("metric")), false);
+  const edit = { kind: "edit" as const, criterion: pinned, version: 3 };
+  assert.equal(editorNeedsPromotion(record([pinned]), edit, { ...emptyDraft("artifact"), pins: "bench/cold.ts" }), false);
+  assert.equal(editorNeedsPromotion(record([pinned]), edit, { ...emptyDraft("artifact"), pins: "bench/cold.ts", repin: true }), true);
+  assert.equal(editorNeedsPromotion(record([pinned]), edit, { ...emptyDraft("artifact"), pins: "" }), false);
+  assert.equal(numberText("-1.5e3 ms"), "-1.5e3");
+});
+
+const goal = (overrides: Partial<ProductGoal> = {}): ProductGoal => ({
+  id: "g1", projectId: "p1", title: "Goal", objective: "Do it", successCriteria: "Done", nonGoals: [], allowedPaths: ["."], evidence: [],
+  maxRuns: 3, maxMinutes: 60, maxMembers: 24, parallelism: 2, revision: 1, status: "running", createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z",
+  deadlineAt: "2026-01-01T01:00:00.000Z", lineup: {} as ProductGoal["lineup"], activeTeamId: "t1", cycles: [], memberCount: 3, steering: [], events: [], outcomes: [], ...overrides,
+});
+
+test("time extension follows the host's rule: live goals, or a goal stopped by its deadline", () => {
+  for (const status of ["running", "needs-input", "paused"] as const) assert.equal(goalExtendable(goal({ status })), true, status);
+  assert.equal(goalExtendable(goal({ status: "limit-reached", stopReason: "deadline", activeTeamId: undefined })), true);
+  assert.equal(goalExtendable(goal({ status: "limit-reached", stopReason: "member-limit", activeTeamId: undefined })), false);
+  assert.equal(goalExtendable(goal({ status: "blocked" })), false);
+  assert.equal(goalExtendable(goal({ standing: { shape: "objective", cadenceMinutes: 60 }, activeTeamId: undefined })), false);
+  assert.equal(goalExtendable(goal({ standing: { shape: "objective", cadenceMinutes: 60 } })), true);
+  assert.equal(goalControls(goal(), "owner", true).extend, true);
+  assert.equal(goalControls(goal(), "controller", true).extend, false);
+  assert.equal(goalControls(goal(), "owner", false).extend, false);
+  assert.equal(goalControls(goal({ status: "limit-reached", stopReason: "deadline", activeTeamId: undefined }), "owner", true).extend, true);
+});
+
+test("raising the time limit lifts a lower total ceiling and leaves a higher one", () => {
+  const limits = { maxRuns: "3", maxMinutes: "60", extendMinutes: "0", maxTotalMinutes: "60", maxMembers: "24" };
+  assert.equal(raiseCeiling(limits, "maxMinutes", "90").maxTotalMinutes, "90");
+  assert.equal(raiseCeiling({ ...limits, maxTotalMinutes: "120" }, "maxMinutes", "90").maxTotalMinutes, "120");
+  assert.equal(raiseCeiling(limits, "maxMinutes", "").maxTotalMinutes, "60");
+  assert.equal(raiseCeiling(limits, "extendMinutes", "30").maxTotalMinutes, "60");
+  assert.deepEqual(LIMITS.map(limit => limit.key), ["maxRuns", "maxMinutes", "extendMinutes", "maxTotalMinutes", "maxMembers"]);
+});

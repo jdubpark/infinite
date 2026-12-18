@@ -1,0 +1,127 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { buildRepairMetricsViewModel, type RepairLoopReport } from "@infinite/attention/repair-metrics";
+import { RATING_UNAVAILABLE, ratingFailure, ratingRequest } from "../apps/mobile/src/features/cost/model.ts";
+import { refusedRepairLoad, repairCostSub, repairFoot, repairHeading, repairOverhead, sampleLines, unmeasuredNotice } from "../apps/mobile/src/features/cost/repair-model.ts";
+import {
+  allVerdicts, decisionFlags, decisionRows, filtered, flagSummary, learnWorkspaces, logPath, NO_FILTERS, rateBreakdown, refusedStatus, STATUS_UNAVAILABLE, toggleFilter, workspaceChoices,
+} from "../apps/mobile/src/features/permissions/filters.ts";
+
+const failure = (status: number, code?: string, message = "") => Object.assign(new Error(message), { status, ...(code ? { code } : {}) });
+
+test("only the two relay refusals replace the host's rating error", () => {
+  assert.equal(ratingFailure(failure(403, "remote-endpoint-denied", "This endpoint is unavailable through remote machine access")), RATING_UNAVAILABLE);
+  assert.equal(ratingFailure(failure(404, "route-not-found", "Endpoint not found")), RATING_UNAVAILABLE);
+  for (const [status, code, message] of [
+    [403, "forbidden", "Permission denied."],
+    [403, "route-not-found", "The host refused this request."],
+    [404, "remote-endpoint-denied", "The endpoint changed."],
+    [404, undefined, "Not found"],
+    [404, "task-not-found", "The team task was not found."],
+    [409, "mission-managed", "Run by its mission coordinator."],
+    [500, "write-error", "Could not save your rating."],
+    [0, undefined, "The host did not respond. Input delivery may be uncertain."],
+  ] as const) assert.equal(ratingFailure(failure(status, code, message)), message);
+  assert.match(ratingFailure(new Error("")), /did not confirm/);
+});
+
+test("retrying a score reuses the request ID and changing the score starts a new request", () => {
+  const first = ratingRequest(undefined, 4, () => "first");
+  assert.deepEqual(ratingRequest(first, 4, () => "retry"), { requestId: "first", score: 4 });
+  assert.deepEqual(ratingRequest(first, 5, () => "changed"), { requestId: "changed", score: 5 });
+});
+
+const report = (overrides: Partial<RepairLoopReport["totals"]> = {}, loops: RepairLoopReport["loops"] = []): RepairLoopReport => ({
+  windowDays: 30,
+  totals: {
+    runsExamined: 1, eventCoverage: "complete", incompleteRuns: 0, loopsTotal: loops.length, resolved: 0, unresolved: 0, inProgress: 0,
+    byCause: { review: 0, check: 0, delivery: 0 }, coldReplacements: 0, failedResumes: 1, measuredLoops: 0, unmeasuredLoops: 0, unfinishedLoops: 0,
+    unmeasuredMembers: 0, medianMinutes: null, p90Minutes: null, medianTokens: null, medianUsd: null, ...overrides,
+  },
+  loops,
+});
+const loop = (overrides: Partial<RepairLoopReport["loops"][number]> = {}): RepairLoopReport["loops"][number] => ({
+  runId: "abcdef1234567890", projectId: "proj-alpha", revision: 2, cause: "review", outcome: "resolved", rounds: 2, attempts: 3,
+  coldReplacements: 0, failedResumes: 0, startedAt: "2026-12-01T10:00:00.000Z", durationMs: 870_000, measured: true, tokens: 45_200, usd: 0.42, ...overrides,
+});
+
+test("repair-loop refusals become a calm note and other failures stay failures", () => {
+  assert.deepEqual(refusedRepairLoad(failure(403, "remote-endpoint-denied")), { kind: "refused", error: { kind: "unsupported", status: 403, message: "Repair-loop metrics are not available on this host." } });
+  assert.equal(refusedRepairLoad(failure(404))?.kind, "refused");
+  assert.equal(refusedRepairLoad(failure(503))?.kind, "refused");
+  assert.equal(refusedRepairLoad(failure(500)), null);
+  assert.equal(refusedRepairLoad(failure(403, "forbidden")), null);
+});
+
+test("repair-loop phone text keeps unmeasured work out of $0 and names every loop field", () => {
+  assert.equal(repairHeading(null, 30, "proj-alpha"), "last 30 days · project");
+  assert.equal(repairHeading(report(), 30), "last 30 days · 1 run examined");
+  const vm = buildRepairMetricsViewModel(report({ loopsTotal: 4, measuredLoops: 1, unmeasuredLoops: 2, unmeasuredMembers: 1, unfinishedLoops: 1, medianTokens: 45_200, medianUsd: 0.42 }));
+  assert.equal(unmeasuredNotice(vm), "Token and USD medians exclude 2 of 4 loops with incomplete pricing (1 unmeasured member).");
+  assert.equal(unmeasuredNotice(buildRepairMetricsViewModel(report({ unmeasuredMembers: 2 }))), "2 unmeasured members across these runs lack complete pricing and are never counted as $0.");
+  assert.equal(unmeasuredNotice(buildRepairMetricsViewModel(report())), null);
+  assert.equal(repairCostSub(vm), "45.2K median tokens · 2 unmeasured · 1 unfinished");
+  assert.equal(repairCostSub(buildRepairMetricsViewModel(report())), "Unmeasured tokens");
+  assert.equal(repairOverhead(vm), "0 cold · 1 failed resume");
+  assert.equal(repairFoot(vm), "1 measured · 2 unmeasured · 1 unfinished. Unmeasured work never counts as $0.");
+
+  const samples = buildRepairMetricsViewModel(report({}, [loop({ failedCommit: "1234567890", passingCommit: "abcdef0000", coldReplacements: 1, failedResumes: 2 }), loop({ runId: "fedcba9876543210" })])).samples;
+  assert.deepEqual(sampleLines(samples[0]!, true), { title: "abcdef12 · r2", work: "Review · 2 rounds · 3 attempts · 1 cold · 2 failed resumes · 14.5 min", place: "proj-alpha · 1234567 -> abcdef0" });
+  assert.deepEqual(sampleLines(samples[1]!, false), { title: "fedcba98 · r2", work: "Review · 2 rounds · 3 attempts · 14.5 min", place: "2026-12-01" });
+});
+
+test("permission filters build the same query as the web client", () => {
+  const now = Date.parse("2026-12-18T12:00:00.000Z");
+  assert.equal(logPath(NO_FILTERS, undefined, now), "/permissions/log");
+  const both = toggleFilter(toggleFilter(NO_FILTERS, "rejected"), "raised");
+  assert.equal(logPath({ ...both, workspace: "ws 1/a", since: "24h" }, "cursor 2", now),
+    "/permissions/log?rejected=1&raised=1&workspace=ws%201%2Fa&since=2026-12-17T12%3A00%3A00.000Z&before=cursor%202");
+  assert.equal(logPath({ ...NO_FILTERS, since: "1h" }, undefined, now), "/permissions/log?since=2026-12-18T11%3A00%3A00.000Z");
+  assert.equal(logPath({ ...NO_FILTERS, since: "7d" }, undefined, now), "/permissions/log?since=2026-12-11T12%3A00%3A00.000Z");
+  assert.deepEqual(allVerdicts({ ...both, workspace: "ws-1", since: "1h" }), { rejected: false, raised: false, workspace: "ws-1", since: "1h" });
+  assert.equal(filtered(NO_FILTERS), false);
+  assert.equal(filtered({ ...NO_FILTERS, since: "7d" }), true);
+  assert.equal(filtered({ ...NO_FILTERS, workspace: "ws-1" }), true);
+});
+
+test("a refresh drops expired older decisions and keeps the latest copy at the time boundary", () => {
+  const now = Date.parse("2026-12-18T12:00:00.000Z");
+  const latest = { id: "a", at: "2026-12-18T11:30:00.000Z", marked: true };
+  const boundary = { id: "b", at: "2026-12-18T11:00:00.000Z", marked: false };
+  const expired = { id: "c", at: "2026-12-18T10:59:59.999Z", marked: false };
+  const older = [{ ...latest, marked: false }, boundary, expired];
+  assert.deepEqual(decisionRows([latest], older, "1h", now), [latest, boundary]);
+  assert.deepEqual(decisionRows([latest], older, "", now), [latest, boundary, expired]);
+});
+
+test("the workspace picker keeps every workspace it has seen, prefers host names, and keeps the selection", () => {
+  const seen = learnWorkspaces([], [{ workspaceId: "ws-2", workspaceName: "Beta" }, { workspaceId: "ws-2", workspaceName: "Beta" }, { workspaceId: "ws-9" }]);
+  assert.deepEqual(seen, [{ workspaceId: "ws-2", name: "Beta" }, { workspaceId: "ws-9", name: "ws-9" }]);
+  assert.equal(learnWorkspaces(seen, [{ workspaceId: "ws-2", workspaceName: "Beta" }]), seen);
+  assert.deepEqual(workspaceChoices([{ workspaceId: "ws-2", name: "Beta host" }, { workspaceId: "ws-1", name: "Alpha" }], seen, "ws-7").map(item => `${item.workspaceId}=${item.name}`),
+    ["ws-1=Alpha", "ws-2=Beta host", "ws-7=ws-7", "ws-9=ws-9"]);
+  assert.deepEqual(workspaceChoices(undefined, [], ""), []);
+});
+
+test("permission status refusals and rate text match the web wording", () => {
+  assert.deepEqual(refusedStatus(failure(403, "remote-endpoint-denied")), { kind: "refused", message: STATUS_UNAVAILABLE });
+  assert.deepEqual(refusedStatus(failure(404)), { kind: "refused", message: STATUS_UNAVAILABLE });
+  assert.deepEqual(refusedStatus(failure(503)), { kind: "refused", message: "Permission delegation is unavailable on this host." });
+  assert.equal(refusedStatus(failure(500)), null);
+  assert.equal(refusedStatus(new Error("offline")), null);
+  assert.equal(rateBreakdown({ decisions: 7, byVerdict: { allow: 4, reject: 2, owner: 1 }, replays: 0, medianDecisionMs: null }), "4 allowed · 2 rejected · 1 sent to you");
+  assert.equal(rateBreakdown({ decisions: 7, byVerdict: { allow: 4, reject: 2, owner: 1 }, replays: 3, medianDecisionMs: null }), "4 allowed · 2 rejected · 1 sent to you · 3 replayed");
+  assert.equal(flagSummary(null), "The rate check is unavailable.");
+  assert.equal(flagSummary([]), "No session is above its workspace's usual rate.");
+  assert.equal(flagSummary([{ sessionId: "s", workspaceId: "w", lastHour: 70, baselineMedian: 3, threshold: 20 }]), "");
+});
+
+test("status flags override the log even when the host reports no flags or cannot check rates", () => {
+  const flags = [{ sessionId: "s", workspaceId: "w", lastHour: 70, baselineMedian: 3, threshold: 20 }];
+  const status = { agent: "active", workspaces: [], rates: null, rateFlags: flags };
+  assert.deepEqual(decisionFlags(status, []), flags);
+  assert.deepEqual(decisionFlags({ ...status, rateFlags: [] }, flags), []);
+  assert.equal(decisionFlags({ ...status, rateFlags: null }, flags), null);
+  assert.deepEqual(decisionFlags(null, flags), flags);
+  assert.equal(flagSummary(decisionFlags(null, undefined)), "");
+});

@@ -10,11 +10,12 @@ import { Section, t } from "../teams/parts";
 import { StackedBars } from "./charts";
 import { accountColors, accountName, usd, type Money } from "./model";
 import { DayCaption, KindChips, Legend, MoneyText } from "./parts";
-import { useDaily, useProject } from "./useCost";
+import { RepairLoops } from "./RepairLoops";
+import { useDaily, useProject, useRepairLoops } from "./useCost";
 
 export function ProjectCost({ connection, id }: { connection: Connection; id: string }) {
   const router = useRouter(), machine = connectionKey(connection);
-  const project = useProject(connection, id), daily = useDaily(connection, id);
+  const project = useProject(connection, id), daily = useDaily(connection, id), repairs = useRepairLoops(connection, id);
   const [selected, setSelected] = useState<string>();
   const accounts = daily.data?.accounts ?? [], days = daily.data?.days ?? [];
   const colors = accountColors(accounts);
@@ -31,7 +32,7 @@ export function ProjectCost({ connection, id }: { connection: Connection; id: st
     {top}
     {!project.online && !project.loading ? <Text style={t.banner}>Offline · last received figures.</Text> : null}
     <ScrollView style={s.fill} contentContainerStyle={s.body}
-      refreshControl={<RefreshControl refreshing={project.refreshing || daily.refreshing} onRefresh={() => { project.refresh(); daily.refresh(); }} tintColor={theme.colors.forest} colors={[theme.colors.forest]} />}>
+      refreshControl={<RefreshControl refreshing={project.refreshing || daily.refreshing || repairs.refreshing} onRefresh={() => { project.refresh(); daily.refresh(); repairs.refresh(); }} tintColor={theme.colors.forest} colors={[theme.colors.forest]} />}>
       <Text style={t.title} accessibilityRole="header">{cost.name}</Text>
       <HaltBanner connection={connection} place={{ projectIds: [id] }} />
       <View style={s.head}>
@@ -59,6 +60,7 @@ export function ProjectCost({ connection, id }: { connection: Connection; id: st
           <MoneyText value={cost.briefings.total} style={s.figure} />
         </View>
       </Section> : null}
+      <RepairLoops load={repairs} projectId={id} />
     </ScrollView>
   </View>;
 }

@@ -1,4 +1,52 @@
-import type { RepairEventCoverage, RepairLoopCause, RepairLoopOutcome, RepairLoopReport, RepairLoopSample } from "./api";
+export type RepairLoopCause = "review" | "check" | "delivery";
+export type RepairLoopOutcome = "resolved" | "blocked" | "cancelled" | "superseded" | "unresolved" | "in-progress";
+export type RepairEventCoverage = "complete" | "incomplete";
+export type RepairLoopSample = {
+  runId: string;
+  projectId: string;
+  revision: number;
+  cause: RepairLoopCause;
+  outcome: RepairLoopOutcome;
+  rounds: number;
+  attempts: number;
+  coldReplacements: number;
+  failedResumes: number;
+  startedAt: string;
+  finishedAt?: string;
+  durationMs?: number;
+  failedCommit?: string;
+  passingCommit?: string;
+  measured: boolean;
+  unfinished?: true;
+  tokens?: number;
+  usd?: number;
+};
+export type RepairLoopTotals = {
+  runsExamined: number;
+  eventCoverage?: RepairEventCoverage;
+  incompleteRuns?: number;
+  loopsTotal: number;
+  resolved: number;
+  unresolved: number;
+  inProgress: number;
+  byCause: Record<RepairLoopCause, number>;
+  coldReplacements: number;
+  failedResumes: number;
+  measuredLoops: number;
+  unmeasuredLoops: number;
+  unfinishedLoops?: number;
+  unmeasuredMembers: number;
+  medianMinutes: number | null;
+  p90Minutes: number | null;
+  medianTokens: number | null;
+  medianUsd: number | null;
+};
+export type RepairLoopReport = {
+  windowDays: number;
+  projectId?: string;
+  totals: RepairLoopTotals;
+  loops: RepairLoopSample[];
+};
 
 export const DEFAULT_REPAIR_WINDOW_DAYS = 30;
 export const EXPERIMENT_MIN_LOOPS = 20;
@@ -124,10 +172,8 @@ const OUTCOME_LABELS: Record<RepairLoopOutcome, string> = {
 
 export function repairLoopsPath(options?: { projectId?: string; days?: number }): string {
   const days = options?.days ?? DEFAULT_REPAIR_WINDOW_DAYS;
-  const params = new URLSearchParams();
-  if (options?.projectId) params.set("project", options.projectId);
-  params.set("days", String(days));
-  return `/usage/repair-loops?${params.toString()}`;
+  const project = options?.projectId ? `project=${encodeURIComponent(options.projectId)}&` : "";
+  return `/usage/repair-loops?${project}days=${days}`;
 }
 
 export function classifyRepairLoopError(error: unknown): RepairLoopLoadError {

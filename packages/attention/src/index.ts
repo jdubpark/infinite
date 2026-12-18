@@ -13,3 +13,4 @@ export * from "./delegation.js";
 export * from "./answerable.js";
 export * from "./screen-activity.js";
 export * from "./goal-criteria.js";
+export * from "./repair-metrics.js";

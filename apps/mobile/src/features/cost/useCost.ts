@@ -1,8 +1,10 @@
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import * as Crypto from "expo-crypto";
-import { api, type Connection } from "../../api/client";
+import { repairLoopsPath, type RepairLoopReport } from "@infinite/attention/repair-metrics";
+import { api, connectionKey, type Connection } from "../../api/client";
 import { usePoll } from "../../api/usePoll";
-import { deviceTz, type DailySeries, type ModelsScorecard, type ProjectCost, type ProjectsList, type UsageOverview } from "./model";
+import { deviceTz, ratingConfirmed, ratingFailure, ratingRequest, ratingTarget, type DailySeries, type ModelsScorecard, type ProjectCost, type ProjectsList, type RatingRequest, type RatingTarget, type RatingTask, type UsageOverview } from "./model";
+import { refusedRepairLoad, type RepairLoad } from "./repair-model";
 
 const tz = () => `tz=${encodeURIComponent(deviceTz())}`;
 
@@ -24,19 +26,85 @@ export function useModels(connection: Connection, role: string) {
   return usePoll(() => api<ModelsScorecard>(connection, `/usage/models${query}`), 30000, [connection, role]);
 }
 
-export function useTaskRating(connection: Connection, teamId: string, onRecorded: () => void) {
-  const [busy, setBusy] = useState("");
-  const [error, setError] = useState("");
-  async function rate(taskId: string, score: 1 | 2 | 3 | 4 | 5) {
-    if (busy) return;
-    setBusy(taskId); setError("");
+export function useRepairLoops(connection: Connection, projectId?: string) {
+  return usePoll<RepairLoad>(async () => {
     try {
-      await api(connection, `/teams/${encodeURIComponent(teamId)}/tasks/${encodeURIComponent(taskId)}/rating`, {
-        method: "POST", body: { requestId: Crypto.randomUUID(), score },
-      });
-      onRecorded();
-    } catch { setError("Rating failed"); }
-    finally { setBusy(""); }
+      return { kind: "report", report: await api<RepairLoopReport>(connection, repairLoopsPath({ projectId })) };
+    } catch (failure) {
+      const refused = refusedRepairLoad(failure);
+      if (refused) return refused;
+      throw failure;
+    }
+  }, 30000, [connection, projectId]);
+}
+
+type RatingState = { request: RatingRequest; baseline: string | null; busy: boolean };
+let ratings = new Map<string, RatingState>();
+const listeners = new Set<() => void>();
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+function publish(key: string, state?: RatingState) {
+  ratings = new Map(ratings);
+  if (state) ratings.set(key, state); else ratings.delete(key);
+  listeners.forEach(listener => listener());
+}
+
+export function observeRating(key: string, baseline: string) {
+  const current = ratings.get(key);
+  if (!current || current.baseline === baseline || current.baseline === null) return;
+  publish(key, current.busy ? { ...current, baseline: null } : undefined);
+}
+
+function beginRating({ key, baseline }: RatingTarget, score: RatingRequest["score"]) {
+  const current = ratings.get(key);
+  if (current?.busy) return;
+  const request = ratingRequest(current, baseline, score, Crypto.randomUUID);
+  publish(key, { request, baseline, busy: true });
+  return request;
+}
+
+export function useTaskRating(connection: Connection, teamId: string, onRecorded: () => void) {
+  const snapshot = useSyncExternalStore(subscribe, () => ratings);
+  const mounted = useRef(true);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  const [error, setError] = useState<{ request: RatingRequest; message: string } | null>(null);
+  function forTask(task: RatingTask, fresh: boolean) {
+    const target = ratingTarget(connectionKey(connection), teamId, task);
+    const state = target ? snapshot.get(target.key) : undefined;
+    const busy = Boolean(state?.busy);
+    async function onRate(score: RatingRequest["score"]) {
+      if (!mounted.current || busy || !fresh || !target) return;
+      const request = beginRating(target, score);
+      if (!request) return;
+      setError(null);
+      let message = "";
+      try {
+        const receipt = await api(connection, `/teams/${encodeURIComponent(teamId)}/tasks/${encodeURIComponent(target.id)}/rating`, {
+          method: "POST", body: request,
+        });
+        if (!ratingConfirmed(target, request, receipt)) {
+          message = "The host did not confirm this task revision and score. Refresh the team before retrying.";
+        }
+      } catch (failure) { message = ratingFailure(failure); }
+      const current = ratings.get(target.key);
+      if (current?.request !== request || !current.busy) return;
+      publish(target.key, message && current.baseline !== null ? { ...current, busy: false } : undefined);
+      if (!mounted.current) return;
+      if (message) setError({ request, message });
+      else onRecorded();
+    }
+    return {
+      freshTarget: fresh ? target : null,
+      busy,
+      error: !target ? "The host did not provide a task revision." : error && error.request === state?.request ? error.message : "",
+      onRate,
+      disabled: !fresh || !target || busy,
+    };
   }
-  return { rate, busy, error };
+  return { forTask };
 }

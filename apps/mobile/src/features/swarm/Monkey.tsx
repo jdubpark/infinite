@@ -1,14 +1,14 @@
-import { memo, useContext, useMemo } from "react";
+import { memo, useContext, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import Svg, { Path, Rect } from "react-native-svg";
-import { MONKEY_COLORS, STATE_MARK, type AgentState, type MonkeyKind } from "@infinite/attention/swarm";
+import { MONKEY_COLORS, STATE_MARK, type AgentState, type MonkeyKind, type MonkeySize } from "@infinite/attention/swarm";
 import { Sheet, SheetRow } from "../../components/Glass";
-import { PERCH, PIXEL_INK, barkRuns, furInk, leafRuns, markColor, monkeySprite, nameRoom, perchRows, perchSpan, pixelPaths, rgbHex, spriteBlinks, type PixelRun } from "./look";
-import { monkeyFacts, monkeyLabel, monkeyTitle, perchName, type Monkey } from "./model";
+import { PIXEL_INK, SEAT, furInk, markColor, monkeySprite, nameRoom, rgbHex, seatRows, seatSpan, spriteBlinks, type PixelRun } from "./look";
+import { foldedLabel, foldedLine, monkeyFacts, monkeyLabel, monkeyTitle, seatName, seating, type Folded, type Monkey } from "./model";
 import { Frame } from "./motion";
 import { sheetStyles, useSwarmTheme } from "./styles";
 
-type SpriteProps = { kind: MonkeyKind; fur: number; state: AgentState; pixel: number };
+type SpriteProps = { kind: MonkeyKind; fur: number; state: AgentState; pixel: number; size?: MonkeySize };
 
 function Pixels({ runs, columns, rows, pixel, tint }: { runs: readonly PixelRun[]; columns: number; rows: number; pixel: number; tint?: string }) {
   return <Svg pointerEvents="none" width={columns * pixel} height={rows * pixel} viewBox={`0 0 ${columns} ${rows}`}>
@@ -16,15 +16,9 @@ function Pixels({ runs, columns, rows, pixel, tint }: { runs: readonly PixelRun[
   </Svg>;
 }
 
-function Strip({ runs, columns, pixel }: { runs: readonly PixelRun[]; columns: number; pixel: number }) {
-  return <Svg pointerEvents="none" width={columns * pixel} height={2 * pixel} viewBox={`0 0 ${columns} 2`}>
-    {pixelPaths(runs).map(path => <Path key={path.fill} d={path.d} fill={path.fill} />)}
-  </Svg>;
-}
-
-const Still = memo(function Still({ kind, fur, state, pixel, phase }: SpriteProps & { phase: number }) {
-  const sprite = monkeySprite(kind, fur, state, phase);
-  return <Pixels key={`${kind}/${fur}/${state}/${phase}/${pixel}`} runs={sprite.runs} columns={sprite.columns} rows={sprite.rows} pixel={pixel} />;
+const Still = memo(function Still({ kind, fur, state, pixel, phase, size = "large" }: SpriteProps & { phase: number }) {
+  const sprite = monkeySprite(kind, fur, state, phase, size);
+  return <Pixels key={`${size}/${kind}/${fur}/${state}/${phase}/${pixel}`} runs={sprite.runs} columns={sprite.columns} rows={sprite.rows} pixel={pixel} />;
 });
 
 function Blinking(props: SpriteProps) {
@@ -51,55 +45,63 @@ export function LoopGlyph({ size = 18, color }: { size?: number; color: string }
   </Svg>;
 }
 
-function Leaves({ columns, pixel }: { columns: number; pixel: number }) {
-  const { s } = useSwarmTheme();
-  const phase = (useContext(Frame) >> 1) % MONKEY_COLORS.leaf.length;
-  const runs = useMemo(() => leafRuns(columns, phase), [columns, phase]);
-  return <View style={s.layer}>
-    <Strip key={`${columns}/${pixel}/${phase}`} runs={runs} columns={columns} pixel={pixel} />
-  </View>;
-}
-
-export const Bark = memo(function Bark({ columns, pixel }: { columns: number; pixel: number }) {
-  const { s } = useSwarmTheme();
-  const runs = useMemo(() => barkRuns(columns), [columns]);
-  return <View style={[s.bark, { width: columns * pixel, height: 2 * pixel }]}>
-    <Strip key={`${columns}/${pixel}`} runs={runs} columns={columns} pixel={pixel} />
-    <Leaves columns={columns} pixel={pixel} />
-  </View>;
-});
-
-export function Perch({ monkey, pixel, span, onPress }: { monkey: Monkey; pixel: number; span: number; onPress: (monkey: Monkey) => void }) {
+export function Seat({ monkey, span, onPress }: { monkey: Monkey; span: number; onPress: (monkey: Monkey) => void }) {
   const { palette, s } = useSwarmTheme();
   const { agent } = monkey;
   const crowned = monkey.kind === "orchestrator";
   return <Pressable accessibilityRole="button" accessibilityLabel={monkeyLabel(monkey)} onPress={() => onPress(monkey)}
-    style={({ pressed }) => [s.perch, { width: span }, agent.earlier && s.earlier, pressed && s.pressed]}>
-    <View style={[s.perchArt, { width: PERCH.columns * pixel, height: PERCH.rows * pixel }]}>
-      <MonkeySprite kind={monkey.kind} fur={monkey.fur} state={agent.state} pixel={pixel} />
+    style={({ pressed }) => [s.seat, { width: span }, agent.state === "needs-you" && s.seatHot, agent.earlier && s.earlier, pressed && s.pressed]}>
+    <View style={[s.seatArt, { width: SEAT.columns * SEAT.pixel, height: SEAT.rows * SEAT.pixel }]}>
+      <MonkeySprite kind={monkey.kind} fur={monkey.fur} state={agent.state} pixel={SEAT.pixel} size="mini" />
     </View>
-    <View style={s.perchText}>
-      <View style={s.perchNameRow}>
-        <Text style={[s.perchName, { color: furInk(monkey.fur, palette) }]} numberOfLines={1}>{perchName(monkey, nameRoom(span, pixel, crowned))}</Text>
-        {crowned ? <Text style={[s.perchName, s.crown]}>♛</Text> : null}
+    <View style={s.seatText}>
+      <View style={s.seatNameRow}>
+        <Text style={[s.seatName, { color: furInk(monkey.fur, palette) }]} numberOfLines={1}>{seatName(monkey, nameRoom(span, SEAT.pixel, crowned))}</Text>
+        {crowned ? <Text style={[s.seatName, s.crown]}>♛</Text> : null}
       </View>
-      <Text style={s.perchStatus} numberOfLines={1}>
+      <Text style={s.seatStatus} numberOfLines={1}>
         <Text style={{ color: markColor(agent.state, palette) }}>{STATE_MARK[agent.state].mark}</Text> {monkey.status}
       </Text>
-      {monkey.seen ? <Text style={s.perchSeen} numberOfLines={1}>{monkey.seen}</Text> : null}
     </View>
   </Pressable>;
 }
 
-export function Roster({ monkeys, width, pixel, onPress }: { monkeys: readonly Monkey[]; width: number; pixel: number; onPress: (monkey: Monkey) => void }) {
+function SeatGrid({ monkeys, width, onPress }: { monkeys: readonly Monkey[]; width: number; onPress: (monkey: Monkey) => void }) {
+  const { s } = useSwarmTheme();
+  const span = seatSpan(width);
+  return <View style={s.seats}>
+    {seatRows(monkeys, width).map(row => <View key={row[0]!.key} style={s.seatRow}>
+      {row.map(monkey => <Seat key={monkey.key} monkey={monkey} span={span} onPress={onPress} />)}
+    </View>)}
+  </View>;
+}
+
+function FoldedRow({ folded, width, onPress }: { folded: Folded; width: number; onPress: (monkey: Monkey) => void }) {
+  const { palette, s } = useSwarmTheme();
+  const [open, setOpen] = useState(false);
+  return <View>
+    <Pressable accessibilityRole="button" accessibilityState={{ expanded: open }} accessibilityLabel={foldedLabel(folded, open)}
+      onPress={() => setOpen(value => !value)} style={({ pressed }) => [s.folded, pressed && s.pressed]}>
+      <Text style={s.foldedMark}>{open ? "▾" : "▸"}</Text>
+      <Text style={s.foldedText} numberOfLines={1}>{foldedLine(folded)}</Text>
+      <View style={s.roleChips}>
+        {folded.roles.slice(0, ROLE_CHIPS).map(item => <Text key={item.role} style={s.roleChip}>{item.count > 1 ? `${item.role} ${item.count}` : item.role}</Text>)}
+        {folded.roles.length > ROLE_CHIPS ? <Text style={[s.roleChip, { color: palette.mutedInk }]}>+{folded.roles.length - ROLE_CHIPS}</Text> : null}
+      </View>
+    </Pressable>
+    {open ? <SeatGrid monkeys={folded.monkeys} width={width} onPress={onPress} /> : null}
+  </View>;
+}
+
+const ROLE_CHIPS = 3;
+
+export function Roster({ monkeys, width, onPress }: { monkeys: readonly Monkey[]; width: number; onPress: (monkey: Monkey) => void }) {
   const { s } = useSwarmTheme();
   if (!monkeys.length) return null;
-  const span = perchSpan(width, pixel);
+  const { seats, folded } = seating(monkeys);
   return <View style={s.roster}>
-    {perchRows(monkeys, width, pixel).map(row => <View key={row[0]!.key}>
-      <View style={s.perchRow}>{row.map(monkey => <Perch key={monkey.key} monkey={monkey} pixel={pixel} span={span} onPress={onPress} />)}</View>
-      <Bark columns={row.length * span / pixel} pixel={pixel} />
-    </View>)}
+    {seats.length ? <SeatGrid monkeys={seats} width={width} onPress={onPress} /> : null}
+    {folded ? <FoldedRow folded={folded} width={width} onPress={onPress} /> : null}
   </View>;
 }
 

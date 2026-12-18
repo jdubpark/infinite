@@ -1,6 +1,5 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import type { RepairLoopReport } from "../apps/web/src/api";
 import {
   buildRepairMetricsViewModel,
   classifyRepairLoopError,
@@ -12,7 +11,8 @@ import {
   formatSampleCost,
   formatTokenCount,
   repairLoopsPath,
-} from "../apps/web/src/repair-metrics-model";
+  type RepairLoopReport,
+} from "@infinite/attention/repair-metrics";
 
 function makeReport(overrides: Partial<RepairLoopReport> = {}): RepairLoopReport {
   return {

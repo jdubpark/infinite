@@ -35,6 +35,7 @@ import { useDictation } from "../../dictation/useDictation";
 import { ROLE_NAMES } from "../teams/model";
 import { MissionManagedLine } from "../board/MissionManagedLine";
 import { HaltBanner } from "../halt/HaltBanner";
+import { Context } from "./Context";
 import { Conversation } from "./Conversation";
 import { Files } from "./Files";
 import { Lifecycle } from "./Lifecycle";
@@ -52,7 +53,7 @@ export function Brief({
 }) {
   const router = useRouter();
   const keyboardPadding = useKeyboardPadding();
-  const [tab, setTab] = useState<"chat" | "activity" | "files">("chat");
+  const [tab, setTab] = useState<"chat" | "activity" | "files" | "context">("chat");
   const [conversationStale, setConversationStale] = useState(false);
   const [composerHeight, setComposerHeight] = useState(0);
   const control = useSessionControl(connection, id);
@@ -264,8 +265,9 @@ export function Brief({
               { value: "chat", label: "Chat" },
               { value: "activity", label: "Activity", count: moments.length },
               { value: "files", label: "Files" },
+              { value: "context", label: "Context" },
             ]} />
-            {tab === "chat" ? <Conversation connection={connection} id={id} onStaleChange={setConversationStale} /> : tab === "files" ? <Files connection={connection} id={id} online={online} /> : <>
+            {tab === "chat" ? <Conversation connection={connection} id={id} onStaleChange={setConversationStale} /> : tab === "files" ? <Files connection={connection} id={id} online={online} /> : tab === "context" ? <Context connection={connection} session={session} role={me?.role} online={online} /> : <>
             {moments.length ? (
               <View>
                 {moments.map((m) => (

@@ -1,11 +1,9 @@
-import type { AssessedState, ComposedState, GoalAssessment, VerdictCounts } from "../../api/client";
+import type { AssessedState, ComposedState, GoalAssessment, GoalVerdictView, VerdictCounts } from "../../api/client";
 import type { GoalCycle, GoalResult, ProductGoal } from "./model";
 
 export const ASSESSMENT_LABEL = "Agent assessment, provisional";
-export const REMOTE_CRITERIA_NOTE = "Per-criterion verdict details are unavailable over remote access. View them in the web client or with infinite goal verdicts.";
 export const ASSESSED_LABELS: Record<AssessedState, string> = { met: "Met", "not-met": "Not met", inconclusive: "Inconclusive" };
 export type AssessedGoal = Omit<ProductGoal, "cycles" | "outcomes"> & {
-  stopReason?: "deadline" | "member-limit" | "provisional-met";
   cycles: (GoalCycle & { assessment?: GoalAssessment })[];
   outcomes: { result: GoalResult; summary: string; evidence: string; at: string; revision: number; verdictId?: string }[];
 };
@@ -24,3 +22,24 @@ export function outcomeParts(input: { provisional: boolean; stopped: boolean; ro
 }
 export const awaitsProvisionalAnswer = (goal: Pick<AssessedGoal, "stopReason" | "status" | "cycles">) =>
   goal.stopReason === "provisional-met" && goal.status !== "achieved" && newestVerdictId(goal.cycles) !== undefined;
+
+export function cycleVerdictDetail(rows: readonly GoalVerdictView[], teamId: string, verdictId: string) {
+  return rows.find(row => row.teamId === teamId && row.verdictId === verdictId);
+}
+
+export function goalReader<T>() {
+  const reads = new Map<string, { version: string; promise: Promise<T> }>();
+  return async function read(machine: string, goalId: string, active: () => boolean, load: () => Promise<T>, version = "") {
+    const key = JSON.stringify([machine, goalId]);
+    while (active()) {
+      const current = reads.get(key);
+      if (!current) {
+        const promise = load().finally(() => reads.delete(key));
+        reads.set(key, { version, promise });
+        return promise;
+      }
+      if (current.version === version) return current.promise;
+      await current.promise.catch(() => undefined);
+    }
+  };
+}

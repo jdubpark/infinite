@@ -1,0 +1,110 @@
+import { useRef } from "react";
+import { Pressable, Text, View } from "react-native";
+import type { Stage } from "@infinite/attention/swarm";
+import { Glyph } from "../../components/Icon";
+import { sectionLine, stopLabel, type LaneUnit, type Lanes } from "./lanes";
+import { Roster } from "./Monkey";
+import type { Monkey } from "./model";
+import { resourceLine, type MachineResources } from "./resources";
+import { useSwarmTheme } from "./styles";
+import { StageDots } from "./TreeCard";
+
+export type SwarmViewName = "cards" | "lanes" | "graph";
+const VIEWS: { value: SwarmViewName; label: string }[] = [{ value: "cards", label: "Cards" }, { value: "lanes", label: "Lanes" }, { value: "graph", label: "Graph" }];
+
+export function ViewSwitch({ value, onChange }: { value: SwarmViewName; onChange: (value: SwarmViewName) => void }) {
+  const { s } = useSwarmTheme();
+  return <View accessibilityRole="tablist" style={s.switchTrack}>
+    {VIEWS.map(view => {
+      const selected = view.value === value;
+      return <Pressable key={view.value} accessibilityRole="tab" accessibilityState={{ selected }} accessibilityLabel={`${view.label} view`}
+        hitSlop={{ top: 3, bottom: 3 }} onPress={() => onChange(view.value)} style={[s.switchItem, selected && s.switchOn]}>
+        <Text style={[s.switchText, selected && s.switchTextOn]}>{view.label}</Text>
+      </Pressable>;
+    })}
+  </View>;
+}
+
+export function MachineLine({ resources }: { resources: MachineResources }) {
+  const { palette, s } = useSwarmTheme();
+  const line = resourceLine(resources);
+  return <View accessible accessibilityLabel={line.spoken} style={s.machineLine}>
+    {line.parts.map(part => <Text key={part.key} style={[s.machinePart, part.high && { color: palette.hot, fontWeight: "600" }]}>{part.text}</Text>)}
+  </View>;
+}
+
+type PressMonkey = (monkey: Monkey) => void;
+
+function LaneCard({ unit, width, onOpenTeam, onPressMonkey }: { unit: LaneUnit; width: number; onOpenTeam: (teamId: string) => void; onPressMonkey: PressMonkey }) {
+  const { palette, s } = useSwarmTheme();
+  const spoken = [`Open team ${unit.title}`, unit.context, unit.trackLabel, unit.facts, unit.cost?.spoken, unit.waiting ? `${unit.waiting} waiting on you` : ""].filter(Boolean).join(", ");
+  return <View style={[s.lane, unit.rank === 0 && s.cardHot]}>
+    <Pressable accessibilityRole="button" accessibilityLabel={spoken} onPress={() => onOpenTeam(unit.teamId)} style={({ pressed }) => [s.headMain, pressed && s.pressed]}>
+      <View style={s.titleRow}>
+        <Text style={s.cardTitle} numberOfLines={1}>{unit.title}</Text>
+        {unit.waiting ? <Text style={s.asks}>{`Needs you · ${unit.waiting}`}</Text> : null}
+        <Glyph name="forward" size={11} color={palette.mutedInk} />
+      </View>
+      <Text style={s.detail} numberOfLines={1}>{unit.context}</Text>
+      <View style={s.detailRow}>
+        <StageDots track={unit.track} label={unit.trackLabel} />
+        <Text style={s.detail} numberOfLines={1}>{unit.trackLabel}</Text>
+        {unit.cost ? <Text style={s.cost}>{unit.cost.text}</Text> : null}
+      </View>
+      {unit.facts ? <Text style={s.detail} numberOfLines={2}>{unit.facts}</Text> : null}
+    </Pressable>
+    {unit.note ? <View style={s.note}>
+      <Text style={[s.noteMark, unit.note.hot && s.hotText]}>▸</Text>
+      <Text style={[s.noteText, unit.note.hot && s.hotText]} numberOfLines={2}>{unit.note.text}</Text>
+    </View> : null}
+    <Roster monkeys={unit.monkeys} width={width} onPress={onPressMonkey} />
+  </View>;
+}
+
+export function LanesView({ lanes, width, onOpenTeam, onPressMonkey, onJump }: {
+  lanes: Lanes; width: number; onOpenTeam: (teamId: string) => void; onPressMonkey: PressMonkey; onJump: (y: number) => void;
+}) {
+  const { s } = useSwarmTheme();
+  const base = useRef(0);
+  const offsets = useRef(new Map<Stage, number>());
+  const jump = (stage: Stage) => {
+    const y = offsets.current.get(stage);
+    if (y !== undefined) onJump(base.current + y);
+  };
+  return <View onLayout={event => { base.current = event.nativeEvent.layout.y; }}>
+    <View style={s.stops}>
+      {lanes.stops.map(stop => <Pressable key={stop.stage} accessibilityRole="button" accessibilityLabel={stopLabel(stop)} accessibilityState={{ disabled: !stop.units }}
+        disabled={!stop.units} onPress={() => jump(stop.stage)}
+        style={({ pressed }) => [s.stop, !stop.units && s.stopEmpty, stop.waiting > 0 && s.stopHot, pressed && s.pressed]}>
+        <Text style={s.stopCount}>{stop.units}</Text>
+        <Text style={s.stopLabel} numberOfLines={1}>{stop.label}</Text>
+      </Pressable>)}
+    </View>
+    {lanes.loose.length ? <View>
+      <View style={s.heading} accessibilityRole="header">
+        <Text style={s.headingTitle}>Coordinators and solo sessions</Text>
+        <Text style={s.headingCount}>{lanes.loose.length}</Text>
+      </View>
+      <Roster monkeys={lanes.loose} width={width + 24} onPress={onPressMonkey} />
+    </View> : null}
+    {lanes.sections.map(section => <View key={section.stage} onLayout={event => { offsets.current.set(section.stage, event.nativeEvent.layout.y); }}>
+      <View style={s.heading} accessibilityRole="header">
+        <Text style={s.headingTitle}>{section.title}</Text>
+        <Text style={s.headingCount} numberOfLines={1}>{sectionLine(section)}</Text>
+      </View>
+      {section.units.map(unit => <LaneCard key={unit.key} unit={unit} width={width} onOpenTeam={onOpenTeam} onPressMonkey={onPressMonkey} />)}
+    </View>)}
+    {lanes.ghosts.length ? <View>
+      <View style={s.heading} accessibilityRole="header">
+        <Text style={s.headingTitle}>Not started</Text>
+        <Text style={s.headingCount}>{lanes.ghosts.length}</Text>
+      </View>
+      {lanes.ghosts.map(ghost => <View key={ghost.key} accessible accessibilityLabel={`${ghost.title}, ${ghost.detail}`} style={s.row}>
+        <View style={s.rowMain}>
+          <Text style={s.rowTitle} numberOfLines={1}>{ghost.title}</Text>
+          <Text style={s.rowDetail} numberOfLines={2}>{ghost.detail}</Text>
+        </View>
+      </View>)}
+    </View> : null}
+  </View>;
+}

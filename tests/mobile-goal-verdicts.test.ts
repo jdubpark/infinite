@@ -1,8 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { ASSESSMENT_LABEL, REMOTE_CRITERIA_NOTE, awaitsProvisionalAnswer, countsText, criterionState, newestVerdictId, ownerOutcomeLabel, resultText, type AssessedGoal } from "../apps/mobile/src/features/teams/goal-verdicts.ts";
-import type { GoalAssessment } from "../apps/mobile/src/api/client.ts";
+import { ASSESSMENT_LABEL, awaitsProvisionalAnswer, countsText, criterionState, cycleVerdictDetail, goalReader, newestVerdictId, ownerOutcomeLabel, resultText, type AssessedGoal } from "../apps/mobile/src/features/teams/goal-verdicts.ts";
+import type { GoalAssessment, GoalVerdictView } from "../apps/mobile/src/api/client.ts";
 
 const assessment = (overrides: Partial<GoalAssessment> = {}): GoalAssessment => ({
   verdictId: "11111111-1111-4111-8111-111111111111", revision: 1, head: "a".repeat(40), kind: "reviewed", result: "met",
@@ -39,12 +38,36 @@ test("the answer names the newest assessed cycle", () => {
   assert.equal(newestVerdictId([cycle(1)]), undefined);
 });
 
-test("remote mobile criteria note explains the remote boundary honestly without calling verdicts", () => {
-  assert.match(REMOTE_CRITERIA_NOTE, /per-criterion/i);
-  assert.match(REMOTE_CRITERIA_NOTE, /unavailable over remote access/i);
-  assert.match(REMOTE_CRITERIA_NOTE, /web client/i);
-  assert.match(REMOTE_CRITERIA_NOTE, /infinite goal verdicts/);
-  assert.ok(!/achieved|done|passed|verified/i.test(REMOTE_CRITERIA_NOTE));
-  const detailSource = readFileSync(new URL("../apps/mobile/src/features/teams/GoalDetail.tsx", import.meta.url), "utf8");
-  assert.ok(!/\/verdicts\b/.test(detailSource));
+test("a late verdict replaces a met criterion for the same team, revision and commit", () => {
+  const old: GoalVerdictView = {
+    ...assessment(), cycle: 1, teamId: "team-1", label: ASSESSMENT_LABEL, differs: false, detail: "available",
+    criteria: [{ id: "c1", producer: "host", label: "host receipt", state: "met" }],
+  };
+  const next: GoalVerdictView = {
+    ...old, verdictId: "22222222-2222-4222-8222-222222222222", result: "not-met",
+    criteria: [{ ...old.criteria[0], state: "not-met" }],
+  };
+  assert.equal(cycleVerdictDetail([old], old.teamId, next.verdictId), undefined);
+  assert.equal(cycleVerdictDetail([next], "team-2", next.verdictId), undefined);
+  assert.equal(cycleVerdictDetail([old, next], old.teamId, next.verdictId)?.criteria[0].state, "not-met");
+});
+
+test("expanded cycles share only concurrent verdict history reads for the same connection and goal", async () => {
+  const read = goalReader<GoalVerdictView[]>();
+  const first: GoalVerdictView = { ...assessment(), cycle: 1, teamId: "team-1", label: ASSESSMENT_LABEL, differs: false, detail: "available", criteria: [] };
+  const second = { ...first, cycle: 2, teamId: "team-2", verdictId: "22222222-2222-4222-8222-222222222222" };
+  let calls = 0;
+  const load = async () => { calls++; return [first, second]; };
+  const active = () => true;
+  const [one, two] = await Promise.all([
+    read("machine", "goal", active, load), read("machine", "goal", active, load),
+    read("other", "goal", active, load), read("machine", "other", active, load),
+  ]);
+  assert.equal(calls, 3);
+  assert.equal(cycleVerdictDetail(one!, first.teamId, first.verdictId), first);
+  assert.equal(cycleVerdictDetail(two!, second.teamId, second.verdictId), second);
+  assert.equal(cycleVerdictDetail(two!, second.teamId, first.verdictId), undefined);
+  await assert.rejects(read("machine", "goal", active, async () => { throw new Error("offline"); }), /offline/);
+  await read("machine", "goal", active, load);
+  assert.equal(calls, 4);
 });

@@ -10,7 +10,7 @@ import { LinearTracking } from "./linear";
 import { DictationNotice, MicButton, useDictation } from "./dictation";
 import { GoalMetricsPanel } from "./goal-metrics";
 import { CreateCriteria, GoalCriteriaPanel, clearCriteriaRequests } from "./goal-criteria";
-import { creationCriteria, draftOfInput, objectiveRefusal, type CriterionDraft, type CriterionInput } from "./goal-criteria-model";
+import { creationCriteria, draftOfInput, objectiveRefusal, type CriterionDraft, type CriterionInput } from "@infinite/attention";
 import { EvaluatorOverlapNotice, EvidenceSource, Lineup, TeamBriefView, workerStatus, type TeamListItem } from "./teams";
 
 type GoalStatus = "running" | "needs-input" | "paused" | "blocked" | "ready-for-review" | "no-opportunity" | "limit-reached" | "cancelled" | "achieved";

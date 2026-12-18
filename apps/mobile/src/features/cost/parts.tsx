@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Pressable, StyleSheet, Text, TextInput, View, type StyleProp, type TextStyle } from "react-native";
 import { ago } from "../../api/client";
 import { Avatar } from "../../components/Avatar";
@@ -8,10 +8,11 @@ import { Glyph } from "../../components/Icon";
 import { theme } from "../../theme";
 import { shortDate } from "../teams/model";
 import { t } from "../teams/parts";
+import { observeRating } from "./useCost";
 import { IntervalBar, Sparkline } from "./charts";
 import {
-  accountName, compactTokens, monthName, money, parsePlanUsd, rubricMean, shortDay, usd,
-  type AccountView, type DailyPoint, type ModelRow, type Money, type OwnerRating, type ProjectCostRow, type Rubric, type Suggestion, type TaskUsage,
+  accountName, compactTokens, monthName, money, parsePlanUsd, RATING_UNAVAILABLE, rubricMean, shortDay, usd,
+  type AccountView, type DailyPoint, type ModelRow, type Money, type OwnerRating, type RatingTarget, type ProjectCostRow, type Rubric, type Suggestion, type TaskUsage,
 } from "./model";
 
 export function MoneyText({ value, style, prefixStyle }: { value: Money & { unmeasured?: number }; style?: StyleProp<TextStyle>; prefixStyle?: StyleProp<TextStyle> }) {
@@ -122,20 +123,26 @@ export function CostLine({ usage }: { usage?: TaskUsage }) {
   return <Text style={t.note}><MoneyText value={usage} /> · {compactTokens(usage.tokens)} tok{usage.attempts > 1 ? ` · ${usage.attempts} attempts` : ""}</Text>;
 }
 
-export function RatingControl({ value, disabled, onRate, busy, error }: { value?: OwnerRating; disabled: boolean; onRate: (score: 1 | 2 | 3 | 4 | 5) => void; busy: boolean; error: string }) {
+export function RatingControl({ value, freshTarget, disabled, onRate, busy, error }: { value?: OwnerRating; freshTarget: RatingTarget | null; disabled: boolean; onRate: (score: OwnerRating["score"]) => void; busy: boolean; error: string }) {
+  const key = freshTarget?.key;
+  const baseline = freshTarget?.baseline;
+  useEffect(() => {
+    if (key && baseline) observeRating(key, baseline);
+  }, [key, baseline]);
+  const locked = disabled || busy;
   return <View style={s.rating}>
     <View style={s.ratingRow} accessibilityRole="radiogroup" accessibilityLabel="Your rating">
       <Text style={t.label}>Your rating</Text>
       <View style={s.ratingButtons}>{([1, 2, 3, 4, 5] as const).map(score => {
         const filled = Boolean(value && score <= value.score);
-        return <Pressable key={score} accessibilityRole="radio" accessibilityLabel={`${score} of 5`} accessibilityState={{ selected: value?.score === score, disabled: disabled || busy }} disabled={disabled || busy}
-          onPress={() => onRate(score)} hitSlop={8} style={({ pressed }) => [s.ratingButton, filled && s.ratingFilled, (busy || pressed) && s.dim]}>
+        return <Pressable key={score} accessibilityRole="radio" accessibilityLabel={`${score} of 5`} accessibilityState={{ selected: value?.score === score, disabled: locked }} disabled={locked}
+          onPress={() => onRate(score)} style={({ pressed }) => [s.ratingButton, filled && s.ratingFilled, (locked || pressed) && s.dim]}>
           <Text style={[s.ratingDigit, filled && s.ratingDigitFilled]}>{score}</Text>
         </Pressable>;
       })}</View>
     </View>
     {busy ? <Text style={s.muted}>Recording…</Text> : value ? <Text style={s.muted}>{value.score}/5 · {shortDate(value.at)}</Text> : null}
-    {error ? <Text accessibilityRole="alert" style={t.error}>{error}</Text> : null}
+    {error ? error === RATING_UNAVAILABLE ? <Text style={t.note}>{error}</Text> : <Text accessibilityRole="alert" style={t.error}>{error}</Text> : null}
   </View>;
 }
 
@@ -201,9 +208,9 @@ const s = StyleSheet.create({
   rowFigure: { fontSize: 14, fontWeight: "600", color: theme.colors.ink, fontVariant: ["tabular-nums"] },
   pressed: { opacity: 0.55 },
   rating: { gap: 4 },
-  ratingRow: { flexDirection: "row", alignItems: "center", gap: 10 },
-  ratingButtons: { flexDirection: "row", gap: 6, marginTop: 12 },
-  ratingButton: { width: 32, height: 32, borderRadius: 16, alignItems: "center", justifyContent: "center", backgroundColor: theme.colors.secondarySurface },
+  ratingRow: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 10 },
+  ratingButtons: { flexDirection: "row", gap: 6 },
+  ratingButton: { width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", backgroundColor: theme.colors.secondarySurface },
   ratingFilled: { backgroundColor: theme.colors.forest },
   ratingDigit: { fontSize: 13, fontWeight: "600", color: theme.colors.secondaryInk },
   ratingDigitFilled: { color: theme.colors.white },

@@ -6,6 +6,7 @@ export type TeamCreationRequest = { requestId: string; projectId: string; provid
 export type GoalCreationRequest = {
   requestId: string; projectId: string; linearIssueId?: string; title: string; objective: string; successCriteria: string;
   nonGoals: string[]; allowedPaths: string[]; evidence: string[]; maxRuns: number; maxMinutes: number; maxMembers: number;
+  extendMinutes?: number; maxTotalMinutes?: number;
 };
 export type MissionCreationRequest = { requestId: string; groupId: string; objective: string };
 export type RunRequest = { requestId: string; revision: number; path: string; label: string; fields: Record<string, string | number> };

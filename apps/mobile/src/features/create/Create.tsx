@@ -5,6 +5,7 @@ import * as Crypto from "expo-crypto";
 import { PROVIDER_NAMES } from "@infinite/attention";
 import { ago, api, ApiError, connectionKey, pendingLabel, sourceLabel, type Connection, type Me, type ProjectDetail, type ProjectGroupList, type SessionRow } from "../../api/client";
 import { creations } from "../../store/requests";
+import { canRefresh, refreshErrorMessage, refreshLabel } from "./sourceRefresh";
 import { usePoll } from "../../api/usePoll";
 import { checkoutsOf, groupContaining, preferredCheckout, visibleGroups } from "../projects/model";
 import { Button } from "../../components/Button";
@@ -65,11 +66,11 @@ export function Create({ connection }: { connection: Connection }) {
     ]);
   }
   async function refreshSource() {
-    if (!selectedProject || refreshingSource) return;
+    if (!selectedProject || refreshingSource || !canRefresh(detail?.source)) return;
     setRefreshingSource(true);
     setSourceError("");
     try { await api(connection, `/projects/${selectedProject}/source/refresh`, { body: {} }); }
-    catch (error) { if (mounted.current) setSourceError((error as Error).message); }
+    catch (error) { if (mounted.current) setSourceError(refreshErrorMessage(error instanceof ApiError ? { status: error.status, code: error.code, message: error.message } : { message: (error as Error).message })); }
     finally { if (mounted.current) { setRefreshingSource(false); refreshDetail(); } }
   }
   const locked = busy || Boolean(request);
@@ -110,11 +111,11 @@ export function Create({ connection }: { connection: Connection }) {
       </> : <View style={s.choices}>{projects.map(item => <Button key={item.id} title={item.name} secondary={selectedProject !== item.id} disabled={locked} onPress={() => { setProject(item.id); setSyncError(""); setSourceError(""); }} />)}</View>}
       {displayDetail?.source?.mode === "github" ? <>
         <Text style={s.note} numberOfLines={2}>{sourceLabel(displayDetail.source)}</Text>
-        {me?.role === "owner" ? <Button busy={refreshingSource} title={refreshingSource ? "Refreshing…" : "Refresh from GitHub"} secondary disabled={refreshingSource || !online} onPress={() => void refreshSource()} /> : null}
+        {me?.role === "owner" && canRefresh(detail?.source) ? <Button busy={refreshingSource} title={refreshLabel(refreshingSource)} secondary disabled={refreshingSource || !online} onPress={() => void refreshSource()} /> : null}
       </> : displayDetail ? <Text style={s.note} numberOfLines={2}>Synced from laptop {ago(displayDetail.sync.lastSyncedAt)} · applied {ago(displayDetail.sync.appliedAt)}{displayDetail.sync.pendingGeneration ? ` · pending: ${pendingLabel(displayDetail.sync.pendingGeneration)}` : ""}</Text> : null}
       {detail?.sync.pendingGeneration && me?.role === "owner" ? <Button busy={applying} title={detail.sync.pendingGeneration.reason === "cloud-changed" ? "Replace cloud files" : "Apply now"} secondary disabled={applying || !online} onPress={() => confirmApply(detail.sync.pendingGeneration!.reason === "cloud-changed")} /> : null}
       {syncs && syncError ? <Text accessibilityRole="alert" style={s.warning}>{syncError}</Text> : null}
-      {syncs && sourceError ? <Text accessibilityRole="alert" style={s.warning}>{sourceError}</Text> : null}
+      {syncs && sourceError && !refreshingSource ? <Text accessibilityRole="alert" style={s.warning}>{sourceError}</Text> : null}
       {me && !projects.length ? <Text style={s.warning}>Add an allowed project to this machine’s Infinite configuration first.</Text> : null}
       <Text style={s.label}>Agent</Text>
       <View style={s.choices}>{providers.map(value => <Button key={value} title={PROVIDER_NAMES[value]} secondary={selectedProvider !== value} disabled={locked} onPress={() => setProvider(value)} />)}</View>

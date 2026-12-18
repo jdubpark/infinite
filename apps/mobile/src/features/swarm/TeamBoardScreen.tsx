@@ -113,7 +113,7 @@ export function TeamBoardScreen({ connection, id }: { connection: Connection; id
             <Text style={s.headingCount} numberOfLines={1}>{rosterLine(monkeys, team.delivery?.baseBranch)}</Text>
           </View>
           <FeedNote text={board.notes.agents} />
-          {monkeys.length ? <Roster monkeys={monkeys} width={Math.max(120, width - 32)} pixel={4} onPress={pressMonkey} />
+          {monkeys.length ? <Roster monkeys={monkeys} width={Math.max(120, width - 32)} onPress={pressMonkey} />
             : board.notes.agents || board.stale ? null
               : <Text style={s.aside}>{board.loaded ? "This team has no live agents." : "Reading agent states…"}</Text>}
 

@@ -62,14 +62,18 @@ type VisibleLimitState = {
   limit: number;
 };
 
+export type EvidenceTeam = Pick<TeamView, "id"> & { members: readonly { memberId: string; sessionId: string }[] };
+
 export function TeamEvidenceSection({
   connection,
   team,
   onOpenSession,
+  title = "Evidence",
 }: {
   connection: Connection;
-  team: TeamView;
+  team: EvidenceTeam;
   onOpenSession: (sessionId: string) => void;
+  title?: string;
 }) {
   const scopeKey = `${connectionKey(connection)}/${team.id}`;
   const [kindFilter, setKindFilter] = useState<TeamEntryKind | "all">("all");
@@ -337,7 +341,7 @@ export function TeamEvidenceSection({
     : undefined;
 
   return <Section
-    title="Evidence"
+    title={title}
     count={mergedEntries.length}
     right={<Pressable accessibilityRole="button" onPress={() => { manualRefreshRef.current = true; poll.refresh(); }} hitSlop={8}><Text style={s.refresh}>Refresh</Text></Pressable>}
   >

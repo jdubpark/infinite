@@ -15,15 +15,8 @@ export type DecisionEntry = {
 export type RateFlag = { sessionId: string; workspaceId: string; lastHour: number; baselineMedian: number; threshold: number };
 export type LogPage = { entries: DecisionEntry[]; next?: string; rateFlags: RateFlag[] | null };
 export type Candidate = { decisionId: string; label: string; sources: ("marked-wrong" | "reopened")[]; decision: Omit<DecisionEntry, "note">; offeredAt: string };
-export type LogFilter = "all" | "rejected" | "raised";
-
 export const decisionLogAvailable = (me: { role: string; permissions?: { decisionLog?: number } }) =>
   me.role === "owner" && me.permissions?.decisionLog === 1;
-
-export function logPath(filter: LogFilter, before?: string) {
-  const params = [filter === "all" ? "" : `${filter}=1`, before ? `before=${encodeURIComponent(before)}` : ""].filter(Boolean);
-  return `/permissions/log${params.length ? `?${params.join("&")}` : ""}`;
-}
 
 const codeLabels: Record<string, string> = {
   "outside-workspace": "outside the workspace", unrelated: "not for the task", unsafe: "unsafe", incomplete: "incomplete evidence",

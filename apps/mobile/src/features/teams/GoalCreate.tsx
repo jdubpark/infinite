@@ -18,7 +18,7 @@ import { lines, teamReady, type ProductGoal } from "./model";
 import { Choices, Disclosure, EvaluatorOverlapNotice, LineupView, t } from "./parts";
 import { CreateCriteria } from "./GoalCriterionFields";
 import type { GoalCreationWithCriteria } from "./goal-criteria-requests";
-import { criterionNumberError, draftForCheckout, type CheckoutDraft } from "./goal-criteria-view";
+import { criterionNumberError, draftForCheckout, polledCheckout, type CheckoutDraft } from "./goal-criteria-view";
 import { LIMITS, limitNumber, raiseCeiling, type LimitKey } from "./goal-limits";
 
 const inFlight = new Set<string>();
@@ -32,7 +32,6 @@ export function GoalCreate({ connection }: { connection: Connection }) {
   const projects = me?.projects ?? [];
   const { data: groupList } = usePoll(() => api<ProjectGroupList>(connection, "/project-groups"), 5000, [connection]);
   const groups = groupList ? visibleGroups(groupList.groups) : null;
-  const [project, setProject] = useState(pending?.projectId);
   const [title, setTitle] = useState(pending?.title ?? "");
   const [objective, setObjective] = useState(pending?.objective ?? "");
   const [successCriteria, setSuccessCriteria] = useState(pending?.successCriteria ?? "");
@@ -41,7 +40,7 @@ export function GoalCreate({ connection }: { connection: Connection }) {
   const [evidence, setEvidence] = useState(pending?.evidence.join("\n") ?? "");
   const [limits, setLimits] = useState<Record<LimitKey, string>>(() => Object.fromEntries(LIMITS.map(limit => [limit.key, String(pending?.[limit.key] ?? (limit.key === "maxTotalMinutes" ? pending?.maxMinutes : undefined) ?? limit.initial)])) as Record<LimitKey, string>);
   const [checkout, setCheckout] = useState<CheckoutDraft>(() => ({
-    projectId: pending?.projectId, linearIssueId: pending?.linearIssueId ?? "",
+    projectId: pending?.projectId, fixed: Boolean(pending), linearIssueId: pending?.linearIssueId ?? "",
     criteria: pending?.criteria?.map(draftOfInput) ?? [], promote: pending?.promote === true,
   }));
   const [sending, setSending] = useState(false);
@@ -50,17 +49,26 @@ export function GoalCreate({ connection }: { connection: Connection }) {
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const busy = sending || Boolean(pending && inFlight.has(pending.requestId));
-  const selectedGroup = groups && project ? groupContaining(groups, project) : undefined;
   const firstGroup = groups?.find(group => preferredCheckout(group)?.teamReady) ?? groups?.[0];
-  const selectedId = project && (selectedGroup || projects.some(value => value.id === project)) ? project : groups ? (firstGroup ? preferredCheckout(firstGroup)?.projectId : undefined) : (projects.find(teamReady) ?? projects[0])?.id;
-  const current = draftForCheckout(checkout, selectedId, pending);
+  const defaultId = groups ? (firstGroup ? preferredCheckout(firstGroup)?.projectId : undefined) : (projects.find(teamReady) ?? projects[0])?.id;
+  const visible = groups && new Set(groups.flatMap(group => group.repos.flatMap(repo => repo.checkouts.map(item => item.projectId))));
+  const available = new Set(projects.filter(item => !visible || visible.has(item.id)).map(item => item.id));
+  const current = polledCheckout(checkout, defaultId, available, pending);
   if (current !== checkout) {
     setCheckout(current);
-    setError(checkout.criteria.length || checkout.promote ? "The checkout changed. Review the goal and add criteria for this checkout." : "");
+    setError("");
   }
   const { projectId, criteria, promote, linearIssueId } = current;
-  function updateCheckout(change: Partial<Omit<CheckoutDraft, "projectId">>) {
-    setCheckout(previous => previous.projectId === projectId ? { ...previous, ...change } : previous);
+  const needsSelection = current.fixed && !projectId;
+  function setProject(id: string) {
+    setCheckout(previous => ({ ...draftForCheckout(previous, id), fixed: true }));
+    setError("");
+  }
+  function updateCheckout(change: Partial<Pick<CheckoutDraft, "criteria" | "promote" | "linearIssueId">>) {
+    setCheckout(previous => previous.projectId === projectId ? { ...previous, ...change, fixed: true } : previous);
+  }
+  function markEdited() {
+    if (!current.fixed) updateCheckout({});
   }
   const selectedProject = projects.find(value => value.id === projectId);
   const workspaceGroup = groups ? groupContaining(groups, projectId ?? "") : undefined;
@@ -68,8 +76,8 @@ export function GoalCreate({ connection }: { connection: Connection }) {
   const locked = busy || Boolean(pending) || me?.role !== "owner";
   const ready = Boolean(me?.goals?.enabled && me.teams?.lineup && teamReady(selectedProject));
   const complete = Boolean(objective.trim() && successCriteria.trim() && allowedPaths.trim());
-  const allowed = online && me?.role === "owner" && (Boolean(pending) || (ready && complete));
-  const dictation = useDictation({ connection, value: objective, onChange: setObjective, maxLength: 12000, disabled: locked });
+  const allowed = online && me?.role === "owner" && (Boolean(pending) || (Boolean(projectId) && ready && complete));
+  const dictation = useDictation({ connection, value: objective, onChange: value => { markEdited(); setObjective(value); }, maxLength: 12000, disabled: locked });
   async function submit() {
     if (busy || !allowed) return;
     setError("");
@@ -114,7 +122,7 @@ export function GoalCreate({ connection }: { connection: Connection }) {
       <Text style={[t.label, s.labelText]}>{label}</Text>
       <MicButton dictation={options.dictation} size={36} disabled={locked} />
     </View> : <Text style={t.label}>{label}</Text>}
-    <TextInput accessibilityLabel={label} value={value} onChangeText={change} editable={!locked} multiline={options.multiline} maxLength={options.maxLength}
+    <TextInput accessibilityLabel={label} value={value} onChangeText={text => { markEdited(); change(text); }} editable={!locked} multiline={options.multiline} maxLength={options.maxLength}
       autoCapitalize={options.literal ? "none" : undefined} autoCorrect={!options.literal}
       placeholder={options.placeholder} placeholderTextColor={theme.colors.placeholder} style={[t.input, options.multiline && t.multiline]} />
     {options.note ? <Text style={t.note}>{options.note}</Text> : null}
@@ -133,6 +141,7 @@ export function GoalCreate({ connection }: { connection: Connection }) {
       {field("Success criteria", successCriteria, setSuccessCriteria, { multiline: true, maxLength: 4000, placeholder: "What evidence would show the goal was achieved?" })}
       {field("Goal name (optional)", title, setTitle, { maxLength: 100, placeholder: "Uses the first line of the outcome" })}
       <Text style={t.label}>Workspace</Text>
+      {needsSelection ? <Text accessibilityRole="alert" style={t.warning}>Select a workspace to continue. The form cleared the checkout criteria and Linear issue.</Text> : null}
       {groups ? <>
         <Choices values={groups.map(group => group.id)} selected={workspaceGroup?.id} disabled={locked}
           onSelect={value => { const next = preferredCheckout(groups.find(group => group.id === value)!)?.projectId; if (next) setProject(next); }}
@@ -155,7 +164,7 @@ export function GoalCreate({ connection }: { connection: Connection }) {
       <Text style={[t.label, s.limitsHeading]}>Work limits</Text>
       {LIMITS.map(limit => <View key={limit.key} style={s.limit}>
         <Text style={[t.body, s.fill]}>{limit.label} <Text style={t.note}>{limit.min}–{limit.max}</Text></Text>
-        <TextInput accessibilityLabel={limit.label} value={limits[limit.key]} onChangeText={value => setLimits(previous => raiseCeiling(previous, limit.key, value))}
+        <TextInput accessibilityLabel={limit.label} value={limits[limit.key]} onChangeText={value => { markEdited(); setLimits(previous => raiseCeiling(previous, limit.key, value)); }}
           editable={!locked} keyboardType="number-pad" style={[t.input, s.number]} />
       </View>)}
       <Text style={t.note}>Limits cover the whole goal. The deadline starts when the host accepts it; pausing does not extend it. An extension applies only while an agent is active, and the total ceiling caps every extension. Use 0 to disable extensions.</Text>

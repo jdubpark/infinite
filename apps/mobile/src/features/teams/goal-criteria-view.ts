@@ -83,9 +83,15 @@ export function criterionNumberError(draft: CriterionDraft): string | undefined 
   }
 }
 
-export type CheckoutDraft = { projectId?: string; criteria: CriterionDraft[]; promote: boolean; linearIssueId: string };
+export type CheckoutDraft = { projectId?: string; fixed?: boolean; criteria: CriterionDraft[]; promote: boolean; linearIssueId: string };
 
 export function draftForCheckout(previous: CheckoutDraft, selectedId: string | undefined, pending?: { projectId: string }): CheckoutDraft {
   const projectId = pending?.projectId ?? selectedId;
   return previous.projectId === projectId ? previous : { projectId, criteria: [], promote: false, linearIssueId: "" };
+}
+
+export function polledCheckout(previous: CheckoutDraft, defaultId: string | undefined, available: ReadonlySet<string>, pending?: { projectId: string }): CheckoutDraft {
+  if (pending || !previous.fixed) return draftForCheckout(previous, defaultId, pending);
+  if (!previous.projectId || available.has(previous.projectId)) return previous;
+  return { ...draftForCheckout(previous, undefined), fixed: true };
 }

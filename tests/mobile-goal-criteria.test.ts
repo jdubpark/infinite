@@ -2,11 +2,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { CRITERION_STATE_LABELS, emptyDraft, type GoalRecordView, type RecordCriterion } from "../packages/attention/src/goal-criteria.ts";
 import {
-  CRITERIA_UNAVAILABLE_NOTE, addState, canEditCriterion, criteriaSummary, criterionNumberError, draftForCheckout, editorNeedsPromotion, latestVerdictText, loadProblem, sendProblem, verdictRowText,
+  CRITERIA_UNAVAILABLE_NOTE, addState, canEditCriterion, criteriaSummary, criterionNumberError, draftForCheckout, editorNeedsPromotion, latestVerdictText, loadProblem, polledCheckout, sendProblem, verdictRowText,
 } from "../apps/mobile/src/features/teams/goal-criteria-view.ts";
 import { goalControls, goalExtendable, type ProductGoal } from "../apps/mobile/src/features/teams/model.ts";
 import type { GoalVerdictView } from "../apps/mobile/src/api/client.ts";
 import { criteriaCorrections, type CorrectionRequest } from "../apps/mobile/src/features/teams/goal-criteria-requests.ts";
+import { goalReader } from "../apps/mobile/src/features/teams/goal-verdicts.ts";
 import { LIMITS, limitNumber, raiseCeiling } from "../apps/mobile/src/features/teams/goal-limits.ts";
 
 const failure = (status: number, code?: string, message = "Host words.") => Object.assign(new Error(message), { status, code });
@@ -94,6 +95,24 @@ test("checkout changes clear pinned criteria and consent while retries keep the 
   assert.equal(draft.promote, true);
 });
 
+test("a poll keeps the edited checkout or leaves the goal without a submit target until the owner selects one", () => {
+  const edited = { projectId: "a", fixed: true, criteria: [emptyDraft("metric")], promote: true, linearIssueId: "ISSUE-1" };
+  const both = new Set(["a", "b"]);
+  assert.equal(polledCheckout(edited, "b", both), edited);
+  assert.equal(polledCheckout(edited, "b", new Set(["b"]), { projectId: "a" }), edited);
+  for (const fallback of ["b", undefined]) {
+    const missing = polledCheckout(edited, fallback, new Set(["b"]));
+    assert.equal(missing.projectId, undefined);
+    assert.deepEqual(missing.criteria, []);
+    assert.equal(missing.promote, false);
+    assert.equal(missing.linearIssueId, "");
+    assert.equal(polledCheckout(missing, "b", both).projectId, undefined);
+    assert.equal(polledCheckout(missing, "a", both).projectId, undefined);
+    const selected = { ...draftForCheckout(missing, "b"), fixed: true };
+    assert.equal(polledCheckout(selected, "a", both).projectId, "b");
+  }
+});
+
 test("numeric validation rejects separators and malformed counts without changing their meaning", () => {
   const metric = { ...emptyDraft("metric"), target: "0,5" };
   assert.match(criterionNumberError(metric)!, /decimal point/);
@@ -161,8 +180,52 @@ test("reopening a goal cannot duplicate or discard a correction during delivery"
   assert.equal(criteriaCorrections.begin(key, uncertain, body), false);
   const second = { ...body, requestId: "second" };
   assert.equal(criteriaCorrections.begin(key, criteriaCorrections.read(key), second), true);
-  assert.equal(criteriaCorrections.complete(key, body.requestId, "Late"), false);
-  assert.equal(criteriaCorrections.complete(key, second.requestId, "Recorded"), true);
+  assert.equal(criteriaCorrections.complete(key, body.requestId, "Late", record([])), false);
+  assert.equal(criteriaCorrections.complete(key, second.requestId, "Recorded", record([])), true);
   assert.equal(criteriaCorrections.begin(key, start, body), false);
   assert.equal(criteriaCorrections.read(key).pending, undefined);
+});
+
+test("only a successful correction publishes the host record to a reopened panel", t => {
+  const key = "machine/refresh";
+  const request: CorrectionRequest = { requestId: "one", version: 3, ops: [{ op: "criterion.retire", id: "c1" }], done: "Retired." };
+  const updates: GoalRecordView[] = [];
+  const view = { ...record([criterion({ state: "retired" })]), version: 4, latestVersion: 4 };
+  assert.equal(criteriaCorrections.begin(key, criteriaCorrections.read(key), request), true);
+  t.after(criteriaCorrections.subscribe(key, next => { if (next) updates.push(next); }));
+  assert.equal(criteriaCorrections.complete(key, "one", "Recorded", view), true);
+  assert.deepEqual(updates, [view]);
+  const next = { ...request, version: 4, requestId: "two" };
+  assert.equal(criteriaCorrections.begin(key, criteriaCorrections.read(key), next), true);
+  assert.equal(criteriaCorrections.complete(key, "one", "Late", view), false);
+  criteriaCorrections.fail(key, "two", "Lost", false);
+  assert.equal(criteriaCorrections.discard(key, criteriaCorrections.read(key)), true);
+  assert.deepEqual(updates, [view]);
+});
+
+test("record reads share a GET and defer a newer version until it settles while visible", async () => {
+  const read = goalReader<GoalRecordView>();
+  let visible = false;
+  let calls = 0;
+  let finish!: (view: GoalRecordView) => void;
+  const initial = new Promise<GoalRecordView>(resolve => { finish = resolve; });
+  const load = async () => ++calls === 1 ? initial : { ...record([]), version: 4, latestVersion: 4 };
+  const refresh = (version: string) => read("machine", "goal", () => visible, load, version);
+  await refresh("old");
+  assert.equal(calls, 0);
+  visible = true;
+  const first = refresh("old");
+  const duplicate = refresh("old");
+  const newer = refresh("new");
+  const again = refresh("new");
+  assert.equal(calls, 1);
+  finish(record([]));
+  const views = await Promise.all([first, duplicate, newer, again]);
+  assert.deepEqual(views.map(view => view?.version), [3, 3, 4, 4]);
+  assert.equal(calls, 2);
+  const last = refresh("new");
+  const deferred = refresh("later");
+  visible = false;
+  await Promise.all([last, deferred]);
+  assert.equal(calls, 3);
 });

@@ -1,23 +1,34 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { Alert, StyleSheet, Text, View } from "react-native";
+import { useIsFocused } from "expo-router";
 import * as Crypto from "expo-crypto";
 import {
   checkText, commandKey, commandText, correctionOps, criterionInput, draftOf, editOp, emptyDraft, thresholdText,
   type CorrectionOp, type CriteriaCommand, type CriterionDraft, type GoalRecordView, type RecordCriterion,
 } from "@infinite/attention";
 import { connectionKey, type Connection, type GoalVerdictView } from "../../api/client";
+import { inForeground, onForegroundChange } from "../../api/foreground";
 import { Button } from "../../components/Button";
 import { Card } from "../../components/Glass";
 import { theme } from "../../theme";
 import { Clamp, Disclosure, Section, t } from "./parts";
 import { CriterionFields, PromoteToggle } from "./GoalCriterionFields";
-import { cycleVerdictDetail } from "./goal-verdicts";
+import { cycleVerdictDetail, goalReader } from "./goal-verdicts";
 import { checkDigests, loadGoalRecord, loadGoalVerdicts, sendGoalCorrection } from "./goal-criteria-api";
 import { criteriaCorrections, useCriteriaCorrection, type CorrectionRequest } from "./goal-criteria-requests";
 import {
   CRITERIA_UNAVAILABLE_NOTE, RECORD_ABSENT_NOTE, VERDICTS_UNAVAILABLE_NOTE, addState, canEditCriterion, criteriaSummary, criterionNumberError, criterionStatement, editorNeedsPromotion,
   latestVerdictText, loadProblem, sendProblem, verdictRowText, type EditorMode, type LoadProblem,
 } from "./goal-criteria-view";
+
+const readRecord = goalReader<GoalRecordView>();
+const readVerdicts = goalReader<GoalVerdictView[]>();
+
+function useVisible() {
+  const focused = useIsFocused();
+  const foreground = useSyncExternalStore(onForegroundChange, inForeground);
+  return focused && foreground;
+}
 
 function CriterionRow({ criterion, labels, actions }: { criterion: RecordCriterion; labels: ReadonlyMap<string, string>; actions?: ReactNode }) {
   const verdict = latestVerdictText(criterion);
@@ -55,15 +66,12 @@ export function GoalCriteriaPanel(props: PanelProps) {
 }
 
 function CriteriaPanel({ storeKey: key, connection, goalId, stamp, checks, canEdit }: PanelProps & { storeKey: string }) {
-  const request = useCriteriaCorrection(key);
-  const pending = request.pending;
   const [view, setView] = useState<GoalRecordView | null>(null);
   const [problem, setProblem] = useState<LoadProblem | null>(null);
   const [loading, setLoading] = useState(false);
   const [mode, setMode] = useState<EditorMode | null>(null);
   const [draft, setDraft] = useState<CriterionDraft>(emptyDraft());
   const [promote, setPromote] = useState(false);
-  const busy = request.inFlightId !== undefined;
   const [error, setError] = useState("");
   const { digests, labels } = useRecordLabels(checks);
   const mounted = useRef(true);
@@ -72,18 +80,29 @@ function CriteriaPanel({ storeKey: key, connection, goalId, stamp, checks, canEd
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
+  const visible = useVisible();
+  const receive = useCallback((next: GoalRecordView) => {
+    if (!mounted.current || !inForeground()) return;
+    setView(previous => (!previous || next.latestVersion >= previous.latestVersion ? next : previous));
+    setProblem(null);
+  }, []);
+  const request = useCriteriaCorrection(key, visible ? receive : undefined);
+  const pending = request.pending;
+  const busy = request.inFlightId !== undefined;
   useLayoutEffect(() => () => { confirmation.current = null; }, [mode, canEdit, request, view?.latestVersion]);
-  const receive = useCallback((next: GoalRecordView) => setView(previous => (!previous || next.latestVersion >= previous.latestVersion ? next : previous)), []);
-  const fetchRecord = useCallback(async () => {
-    try {
-      const next = await loadGoalRecord(connection, goalId);
-      if (mounted.current) { receive(next); setProblem(null); }
-    } catch (failure) {
-      if (mounted.current) setProblem(loadProblem(failure));
-    } finally { if (mounted.current) setLoading(false); }
-  }, [connection, goalId, receive]);
-  useEffect(() => { void Promise.resolve().then(fetchRecord); }, [fetchRecord, stamp, request.recorded]);
-  const load = () => { setLoading(true); void fetchRecord(); };
+  const [reload, setReload] = useState(0);
+  useEffect(() => {
+    if (!visible) return;
+    let live = true;
+    const active = () => live && inForeground();
+    readRecord(connectionKey(connection), goalId, active, () => loadGoalRecord(connection, goalId), stamp).then(next => {
+      if (active() && next) receive(next);
+    }, failure => {
+      if (active()) setProblem(loadProblem(failure));
+    }).finally(() => { if (active()) setLoading(false); });
+    return () => { live = false; };
+  }, [connection, goalId, receive, visible, stamp, reload]);
+  const load = () => { setLoading(true); setReload(value => value + 1); };
 
   const locked = busy || Boolean(pending);
   function open(next: EditorMode, value: CriterionDraft) { setMode(next); setDraft(value); setPromote(false); setError(""); }
@@ -93,9 +112,7 @@ function CriteriaPanel({ storeKey: key, connection, goalId, stamp, checks, canEd
     try {
       const { done, ...payload } = body;
       const next = await sendGoalCorrection(connection, goalId, payload);
-      criteriaCorrections.complete(key, body.requestId, `${done} Record version ${next.version}.`);
-      if (!mounted.current) return;
-      receive(next); setMode(null);
+      if (criteriaCorrections.complete(key, body.requestId, `${done} Record version ${next.version}.`, next) && mounted.current) setMode(null);
     } catch (failure) {
       const outcome = sendProblem(failure);
       criteriaCorrections.fail(key, body.requestId, outcome.message, outcome.refused);
@@ -182,15 +199,18 @@ export function CycleCriteria(props: CycleProps) {
 
 function CycleDetail({ connection, goalId, teamId, verdictId }: CycleProps) {
   const [result, setResult] = useState<{ row?: GoalVerdictView } | { problem: LoadProblem } | null>(null);
+  const visible = useVisible();
   useEffect(() => {
-    let active = true;
-    loadGoalVerdicts(connection, goalId).then(rows => {
-      if (active) setResult({ row: cycleVerdictDetail(rows, teamId, verdictId) });
+    if (!visible) return;
+    let live = true;
+    const active = () => live && inForeground();
+    readVerdicts(connectionKey(connection), goalId, active, () => loadGoalVerdicts(connection, goalId)).then(rows => {
+      if (active() && rows) setResult({ row: cycleVerdictDetail(rows, teamId, verdictId) });
     }, failure => {
-      if (active) setResult({ problem: loadProblem(failure) });
+      if (active()) setResult({ problem: loadProblem(failure) });
     });
-    return () => { active = false; };
-  }, [connection, goalId, teamId, verdictId]);
+    return () => { live = false; };
+  }, [connection, goalId, teamId, verdictId, visible]);
 
   if (!result) return <Text style={t.note}>Loading criteria…</Text>;
   if ("problem" in result) {

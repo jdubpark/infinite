@@ -1,4 +1,4 @@
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import * as nodeModule from "node:module";
 import assert from "node:assert/strict";
 import { buildRepairMetricsViewModel, type RepairLoopReport } from "@infinite/attention/repair-metrics";
@@ -27,9 +27,10 @@ test("only the two relay refusals replace the host's rating error", () => {
 });
 
 test("retrying a score reuses the request ID and changing the score starts a new request", () => {
-  const first = ratingRequest(undefined, 4, () => "first");
-  assert.deepEqual(ratingRequest(first, 4, () => "retry"), { requestId: "first", score: 4 });
-  assert.deepEqual(ratingRequest(first, 5, () => "changed"), { requestId: "changed", score: 5 });
+  const first = { baseline: "original", request: ratingRequest(undefined, "original", 4, () => "first") };
+  assert.deepEqual(ratingRequest(first, "original", 4, () => "retry"), { requestId: "first", score: 4 });
+  assert.deepEqual(ratingRequest(first, "original", 5, () => "changed"), { requestId: "changed", score: 5 });
+  assert.deepEqual(ratingRequest(first, "updated", 4, () => "new"), { requestId: "new", score: 4 });
 });
 
 const receipt = { id: "build", revision: 2, ownerRating: { score: 4, at: "2026-12-18T12:00:00.000Z" } };
@@ -40,7 +41,7 @@ test("a rating requires a task revision and a receipt for that task, revision an
   const target = ratingTarget("machine", "team", task)!;
   assert.notEqual(target.key, ratingTarget("other", "team", task)?.key);
   assert.notEqual(target.key, ratingTarget("machine", "other", task)?.key);
-  const request = ratingRequest(undefined, 4, () => "request");
+  const request = ratingRequest(undefined, target.baseline, 4, () => "request");
   assert.equal(ratingConfirmed(target, request, { ...receipt, revision: 1 }), false);
   assert.equal(ratingConfirmed(target, request, { ...receipt, id: "test" }), false);
   assert.equal(ratingConfirmed(target, request, { ...receipt, ownerRating: { score: 3 } }), false);
@@ -48,11 +49,11 @@ test("a rating requires a task revision and a receipt for that task, revision an
   assert.equal(ratingConfirmed(target, request, receipt), true);
 });
 
-test("after a lost response the phone retries across remounts and starts a new request for a replacement task", async t => {
-  if (typeof nodeModule.registerHooks !== "function") return t.skip("module.registerHooks requires Node 22.15+");
+function ratingHarness(t: TestContext, team: string) {
+  if (typeof nodeModule.registerHooks !== "function") { t.skip("module.registerHooks requires Node 22.15+"); return; }
   const hooks = nodeModule.registerHooks({
     resolve(specifier, context, next) {
-      const fixture = specifier === "react" ? "react-hooks" : specifier === "expo-crypto" ? "mobile-native"
+      const fixture = specifier === "react" ? "mobile-focus-native" : specifier === "expo-crypto" ? "mobile-native"
         : specifier === "../../api/client" || specifier === "../../api/usePoll" ? "mobile-mission-steer-stubs" : null;
       if (fixture) return { url: new URL(`./fixtures/${fixture}.ts`, import.meta.url).href, shortCircuit: true };
       return next(specifier, context);
@@ -60,17 +61,24 @@ test("after a lost response the phone retries across remounts and starts a new r
   });
   t.after(() => hooks.deregister());
   const require = nodeModule.createRequire(import.meta.url);
-  const { renderHook } = require("./fixtures/react-hooks.ts") as typeof import("./fixtures/react-hooks.ts");
+  const { renderHook } = require("./fixtures/mobile-focus-native.ts") as typeof import("./fixtures/mobile-focus-native.ts");
   const { setRunRequestApiHandler } = require("./fixtures/mobile-mission-steer-stubs.ts") as typeof import("./fixtures/mobile-mission-steer-stubs.ts");
-  const { useTaskRating } = require("../apps/mobile/src/features/cost/useCost.ts") as typeof import("../apps/mobile/src/features/cost/useCost.ts");
-  const requests: RatingRequest[] = [];
+  const { useTaskRating, observeRating } = require("../apps/mobile/src/features/cost/useCost.ts") as typeof import("../apps/mobile/src/features/cost/useCost.ts");
   let recorded = 0;
+  const mount = () => renderHook(() => useTaskRating({ id: "machine", url: "", token: "" }, team, () => { recorded++; }));
+  return { mount, observeRating, setRunRequestApiHandler, recorded: () => recorded };
+}
+
+test("after a lost response the phone retries across remounts and starts a new request for a replacement task", async t => {
+  const harness = ratingHarness(t, "team");
+  if (!harness) return;
+  const { mount, setRunRequestApiHandler, recorded } = harness;
+  const requests: RatingRequest[] = [];
   setRunRequestApiHandler(async body => {
     requests.push(body as RatingRequest);
     if (requests.length <= 2) throw new Error("Connection lost");
     return requests.length === 3 ? receipt : { ...receipt, revision: 3 };
   });
-  const mount = () => renderHook(() => useTaskRating({ id: "machine", url: "", token: "" }, "team", () => { recorded++; }));
   const original = { id: "build", revision: 1 };
   const replacement = { id: "build", revision: 2 };
   const first = mount();
@@ -83,12 +91,76 @@ test("after a lost response the phone retries across remounts and starts a new r
   assert.deepEqual(requests[1], requests[0]);
   await second.read().forTask(replacement, true).onRate(4);
   assert.notEqual(requests[2]?.requestId, requests[0]?.requestId);
-  assert.equal(recorded, 1);
+  assert.equal(recorded(), 1);
   await second.read().forTask(replacement, true).onRate(4);
   assert.notEqual(requests[3]?.requestId, requests[2]?.requestId);
-  assert.equal(recorded, 1);
+  assert.equal(recorded(), 1);
   assert.match(second.read().forTask(replacement, true).error, /did not confirm/);
   assert.equal(second.read().forTask({ id: "build", revision: 3 }, true).error, "");
+});
+
+test("a new host score or timestamp ends an uncertain rating retry across remounts", async t => {
+  const harness = ratingHarness(t, "baseline");
+  if (!harness) return;
+  const requests: RatingRequest[] = [];
+  harness.setRunRequestApiHandler(async body => {
+    requests.push(body as RatingRequest);
+    throw new Error("Connection lost");
+  });
+  const first = harness.mount();
+  const task = { id: "build", revision: 2 };
+  await first.read().forTask(task, true).onRate(4);
+  first.unmount();
+  const second = harness.mount();
+  t.after(second.unmount);
+  const changed = { ...task, ownerRating: { score: 2 as const, at: "2026-12-18T12:01:00.000Z" } };
+  await second.read().forTask(changed, true).onRate(4);
+  assert.notEqual(requests[1].requestId, requests[0].requestId);
+  await second.read().forTask(changed, true).onRate(4);
+  assert.deepEqual(requests[2], requests[1]);
+  const newer = { ...task, ownerRating: { score: 2 as const, at: "2026-12-18T12:02:00.000Z" } };
+  await second.read().forTask(newer, true).onRate(4);
+  assert.notEqual(requests[3].requestId, requests[2].requestId);
+  const recorded = { ...task, ownerRating: { ...receipt.ownerRating, score: 4 as const } };
+  assert.equal(second.read().forTask(recorded, false).freshTarget, null);
+  const target = second.read().forTask(recorded, true).freshTarget!;
+  harness.observeRating(target.key, target.baseline);
+  assert.equal(second.read().forTask(recorded, true).error, "");
+  await second.read().forTask(newer, true).onRate(4);
+  assert.notEqual(requests[4].requestId, requests[3].requestId);
+});
+
+test("an unsettled rating locks the same target across taps and remounts until the POST settles", async t => {
+  const harness = ratingHarness(t, "unsettled");
+  if (!harness) return;
+  let finish!: (value: typeof receipt) => void;
+  const delivery = new Promise<typeof receipt>(resolve => { finish = resolve; });
+  const requests: RatingRequest[] = [];
+  harness.setRunRequestApiHandler(async body => {
+    requests.push(body as RatingRequest);
+    return delivery;
+  });
+  const task = { id: "build", revision: 2 };
+  const first = harness.mount();
+  const tap = first.read().forTask(task, true).onRate;
+  const sending = tap(4);
+  const duplicate = tap(2);
+  first.unmount();
+  const second = harness.mount();
+  t.after(second.unmount);
+  const reopened = second.read().forTask(task, true);
+  assert.equal(reopened.busy, true);
+  assert.equal(reopened.disabled, true);
+  assert.equal(second.read().forTask({ ...task, revision: 3 }, true).disabled, false);
+  const blocked = reopened.onRate(2);
+  assert.equal(requests.length, 1);
+  finish(receipt);
+  await Promise.all([sending, duplicate, blocked]);
+  assert.equal(harness.recorded(), 0);
+  assert.equal(second.read().forTask(task, true).busy, false);
+  await second.read().forTask(task, true).onRate(4);
+  assert.notEqual(requests[1].requestId, requests[0].requestId);
+  assert.equal(harness.recorded(), 1);
 });
 
 const report = (overrides: Partial<RepairLoopReport["totals"]> = {}, loops: RepairLoopReport["loops"] = []): RepairLoopReport => ({

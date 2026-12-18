@@ -101,17 +101,19 @@ export function rubricMean(r: ModelRow["rubric"]): number | null {
 
 export type RatingRequest = { requestId: string; score: OwnerRating["score"] };
 
-export type RatingTask = { id: string; revision?: unknown };
-type RatingTarget = { key: string; id: string; revision: number };
+export type RatingTask = { id: string; revision?: unknown; ownerRating?: OwnerRating };
+export type RatingTarget = { key: string; id: string; revision: number; baseline: string };
 
 export function ratingTarget(machine: string, teamId: string, task: RatingTask): RatingTarget | null {
   const { id, revision } = task;
   if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 1) return null;
-  return { key: JSON.stringify([machine, teamId, id, revision]), id, revision };
+  const baseline = JSON.stringify([task.ownerRating?.score, task.ownerRating?.at]);
+  return { key: JSON.stringify([machine, teamId, id, revision]), id, revision, baseline };
 }
 
-export function ratingRequest(previous: RatingRequest | undefined, score: OwnerRating["score"], createId: () => string): RatingRequest {
-  return previous?.score === score ? previous : { requestId: createId(), score };
+export function ratingRequest(previous: { request: RatingRequest; baseline: string | null } | undefined, baseline: string, score: OwnerRating["score"], createId: () => string): RatingRequest {
+  if (previous?.baseline === baseline && previous.request.score === score) return previous.request;
+  return { requestId: createId(), score };
 }
 
 export function ratingConfirmed(target: RatingTarget, request: RatingRequest, receipt: unknown): boolean {

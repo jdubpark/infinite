@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { ASSESSMENT_LABEL, awaitsProvisionalAnswer, countsText, criterionState, cycleVerdictDetail, newestVerdictId, ownerOutcomeLabel, resultText, type AssessedGoal } from "../apps/mobile/src/features/teams/goal-verdicts.ts";
+import { ASSESSMENT_LABEL, awaitsProvisionalAnswer, countsText, criterionState, cycleVerdictDetail, goalReader, newestVerdictId, ownerOutcomeLabel, resultText, type AssessedGoal } from "../apps/mobile/src/features/teams/goal-verdicts.ts";
 import type { GoalAssessment, GoalVerdictView } from "../apps/mobile/src/api/client.ts";
 
 const assessment = (overrides: Partial<GoalAssessment> = {}): GoalAssessment => ({
@@ -50,4 +50,24 @@ test("a late verdict replaces a met criterion for the same team, revision and co
   assert.equal(cycleVerdictDetail([old], old.teamId, next.verdictId), undefined);
   assert.equal(cycleVerdictDetail([next], "team-2", next.verdictId), undefined);
   assert.equal(cycleVerdictDetail([old, next], old.teamId, next.verdictId)?.criteria[0].state, "not-met");
+});
+
+test("expanded cycles share only concurrent verdict history reads for the same connection and goal", async () => {
+  const read = goalReader<GoalVerdictView[]>();
+  const first: GoalVerdictView = { ...assessment(), cycle: 1, teamId: "team-1", label: ASSESSMENT_LABEL, differs: false, detail: "available", criteria: [] };
+  const second = { ...first, cycle: 2, teamId: "team-2", verdictId: "22222222-2222-4222-8222-222222222222" };
+  let calls = 0;
+  const load = async () => { calls++; return [first, second]; };
+  const active = () => true;
+  const [one, two] = await Promise.all([
+    read("machine", "goal", active, load), read("machine", "goal", active, load),
+    read("other", "goal", active, load), read("machine", "other", active, load),
+  ]);
+  assert.equal(calls, 3);
+  assert.equal(cycleVerdictDetail(one!, first.teamId, first.verdictId), first);
+  assert.equal(cycleVerdictDetail(two!, second.teamId, second.verdictId), second);
+  assert.equal(cycleVerdictDetail(two!, second.teamId, first.verdictId), undefined);
+  await assert.rejects(read("machine", "goal", active, async () => { throw new Error("offline"); }), /offline/);
+  await read("machine", "goal", active, load);
+  assert.equal(calls, 4);
 });

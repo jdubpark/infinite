@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { Sheet, SheetRow } from "../../components/Glass";
 import { ALERT, mix } from "./look";
-import { areaFocus, areasLine, MAP_NOTE, rowDetail, touchWords, type AreaFocus, type AreaRow, type CodeAreas, type CodeMap } from "./areas";
+import { areaFocus, areaStatus, MAP_NOTE, rowDetail, touchWords, type AreaFocus, type AreaRow, type CodeAreas, type CodeMap } from "./areas";
 import { FeedNote } from "./FeedStatus";
 import { MonkeySprite } from "./Monkey";
 import type { Monkey } from "./model";
@@ -43,7 +43,7 @@ function AreaLine({ row, onPress }: { row: AreaRow; onPress: () => void }) {
   </Pressable>;
 }
 
-function FocusSheet({ focus, onClose, onFocus, onOpenSession }: { focus: AreaFocus | undefined; onClose: () => void; onFocus: (id: string) => void; onOpenSession: (sessionId: string) => void }) {
+function FocusSheet({ focus, emptyFocus, onClose, onFocus, onOpenSession }: { focus: AreaFocus | undefined; emptyFocus: string; onClose: () => void; onFocus: (id: string) => void; onOpenSession: (sessionId: string) => void }) {
   const facts = focus ? [
     { label: "Project", value: focus.project },
     { label: "Files", value: focus.files === undefined ? "" : String(focus.files) },
@@ -55,7 +55,7 @@ function FocusSheet({ focus, onClose, onFocus, onOpenSession }: { focus: AreaFoc
         <Text style={sheetStyles.factLabel}>{fact.label}</Text>
         <Text style={sheetStyles.factValue}>{fact.value}</Text>
       </View>)}
-      <Text style={sheetStyles.section} accessibilityRole="header">{focus.agents.length ? `Agents here · ${focus.agents.length}` : "No agent touches this area"}</Text>
+      <Text style={sheetStyles.section} accessibilityRole="header">{focus.agents.length ? `Agents here · ${focus.agents.length}` : emptyFocus}</Text>
       {focus.agents.map(agent => {
         const sessionId = agent.monkey.agent.sessionId;
         return <SheetRow key={agent.monkey.key} icon={<Face monkey={agent.monkey} />} label={agent.monkey.name}
@@ -75,27 +75,28 @@ export function GraphView({ areas, maps, state, onOpenSession }: {
   const { s } = useSwarmTheme();
   const [focusId, setFocusId] = useState("");
   const focus = focusId ? areaFocus(areas, maps, focusId) : undefined;
+  const status = areaStatus(areas, state.reading);
   const open = (sessionId: string) => { setFocusId(""); onOpenSession(sessionId); };
   return <View>
     <View style={s.heading} accessibilityRole="header">
       <Text style={s.headingTitle}>Code areas</Text>
-      <Text style={s.headingCount} numberOfLines={1}>{state.reading && !areas.touching ? "Reading code context…" : areasLine(areas)}</Text>
+      <Text style={s.headingCount} numberOfLines={1}>{status.heading}</Text>
     </View>
     <Text style={s.rowDetail}>Planned paths come from team tasks. Reads and edits come from observed tool inputs.</Text>
     {!state.available ? <Text style={s.aside}>This host does not share code context with the phone yet. Showing planned and integrated paths only.</Text> : null}
     {state.available && state.unshared ? <Text style={s.aside}>This host does not share its code map with the phone yet.</Text> : null}
     {state.failing ? <FeedNote text="Some code context could not be refreshed. Showing the last received context." /> : null}
-    {areas.unobserved ? <Text style={s.aside}>{`${plural(areas.unobserved, "agent")} without an observed file signal.`}</Text> : null}
+    {!state.reading && areas.unobserved ? <Text style={s.aside}>{`${plural(areas.unobserved, "agent")} without an observed file signal.`}</Text> : null}
     {areas.projects.map(project => <View key={project.id}>
       <View style={s.heading} accessibilityRole="header">
         <Text style={s.headingTitle} numberOfLines={1}>{project.name}</Text>
-        <Text style={s.headingCount}>{project.rows.length + project.more}</Text>
+        {project.rows.length || !state.reading ? <Text style={s.headingCount}>{project.rows.length + project.more}</Text> : null}
       </View>
       {project.map !== "ready" && project.map !== "unread" ? <Text style={s.rowDetail}>{MAP_NOTE[project.map]}</Text> : null}
       {project.rows.map(row => <AreaLine key={row.id} row={row} onPress={() => setFocusId(row.id)} />)}
-      {!project.rows.length ? <Text style={s.aside}>No touched areas in this project yet.</Text> : null}
+      {!project.rows.length && status.emptyProject ? <Text style={s.aside}>{status.emptyProject}</Text> : null}
       {project.more ? <Text style={s.aside}>{`${project.more} quieter areas not shown`}</Text> : null}
     </View>)}
-    <FocusSheet focus={focus} onClose={() => setFocusId("")} onFocus={setFocusId} onOpenSession={open} />
+    <FocusSheet focus={focus} emptyFocus={status.emptyFocus} onClose={() => setFocusId("")} onFocus={setFocusId} onOpenSession={open} />
   </View>;
 }

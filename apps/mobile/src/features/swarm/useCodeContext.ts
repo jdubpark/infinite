@@ -30,7 +30,7 @@ function useContextFeed<T extends object>(connection: Connection, enabled: boole
   }, [feed, enabled, focused]);
   const poll = usePoll(feed.refresh, kind === "map" ? MAP_MS : CONTEXT_MS, [feed, enabled]);
   const snapshot = useSyncExternalStore(feed.subscribe, feed.snapshot);
-  return { ...snapshot, reading: poll.loading, failing: snapshot.failed || poll.stale };
+  return { ...snapshot, reading: snapshot.pending(ids), failing: snapshot.failed || poll.stale };
 }
 
 export function useResources(connection: Connection): MachineResources | typeof NOT_SHARED | undefined {

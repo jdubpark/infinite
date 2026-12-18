@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Pressable, StyleSheet, Text, TextInput, View, type StyleProp, type TextStyle } from "react-native";
 import { ago } from "../../api/client";
 import { Avatar } from "../../components/Avatar";
@@ -8,10 +8,11 @@ import { Glyph } from "../../components/Icon";
 import { theme } from "../../theme";
 import { shortDate } from "../teams/model";
 import { t } from "../teams/parts";
+import { observeRating } from "./useCost";
 import { IntervalBar, Sparkline } from "./charts";
 import {
   accountName, compactTokens, monthName, money, parsePlanUsd, RATING_UNAVAILABLE, rubricMean, shortDay, usd,
-  type AccountView, type DailyPoint, type ModelRow, type Money, type OwnerRating, type ProjectCostRow, type Rubric, type Suggestion, type TaskUsage,
+  type AccountView, type DailyPoint, type ModelRow, type Money, type OwnerRating, type RatingTarget, type ProjectCostRow, type Rubric, type Suggestion, type TaskUsage,
 } from "./model";
 
 export function MoneyText({ value, style, prefixStyle }: { value: Money & { unmeasured?: number }; style?: StyleProp<TextStyle>; prefixStyle?: StyleProp<TextStyle> }) {
@@ -122,7 +123,12 @@ export function CostLine({ usage }: { usage?: TaskUsage }) {
   return <Text style={t.note}><MoneyText value={usage} /> · {compactTokens(usage.tokens)} tok{usage.attempts > 1 ? ` · ${usage.attempts} attempts` : ""}</Text>;
 }
 
-export function RatingControl({ value, disabled, onRate, busy, error }: { value?: OwnerRating; disabled: boolean; onRate: (score: OwnerRating["score"]) => void; busy: boolean; error: string }) {
+export function RatingControl({ value, freshTarget, disabled, onRate, busy, error }: { value?: OwnerRating; freshTarget: RatingTarget | null; disabled: boolean; onRate: (score: OwnerRating["score"]) => void; busy: boolean; error: string }) {
+  const key = freshTarget?.key;
+  const baseline = freshTarget?.baseline;
+  useEffect(() => {
+    if (key && baseline) observeRating(key, baseline);
+  }, [key, baseline]);
   const locked = disabled || busy;
   return <View style={s.rating}>
     <View style={s.ratingRow} accessibilityRole="radiogroup" accessibilityLabel="Your rating">

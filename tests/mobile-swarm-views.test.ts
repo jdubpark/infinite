@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { allAgents, buildSwarm, STAGES, STAGE_LABEL, type Agent, type SwarmModel } from "@infinite/attention/swarm";
 import { buildGraph } from "../apps/web/src/swarm/graph-model.ts";
 import {
-  areaFocus, areaId, areaOf, areaOfOwned, areasLine, codeAreas, contextPlan, nextBatch, rowDetail, rowKinds, teamTouches, touchWords,
+  areaFocus, areaId, areaOf, areaOfOwned, areasLine, areaStatus, codeAreas, contextPlan, nextBatch, rowDetail, rowKinds, teamTouches, touchWords,
   type CodeAreas, type CodeMap, type SessionTouches,
 } from "../apps/mobile/src/features/swarm/areas.ts";
 import { buildLanes, checksWords, laneAgents, laneStage, sectionLine, stopLabel } from "../apps/mobile/src/features/swarm/lanes.ts";
@@ -204,6 +204,68 @@ test("project maps rotate in batches of three and membership churn starts no ext
   assert.deepEqual(Object.keys(feed.snapshot().values).sort(), projects);
 });
 
+test("Graph waits for a new session even after an empty poll and reports empty areas only after a sample", async () => {
+  const solo = fixture.sessions.find(session => session.title === "explore flaky test")!;
+  const live = buildSwarm({ sessions: [solo], teams: [], missions: [], now: fixture.now });
+  const { sessions } = contextPlan(live);
+  const feed = createContextFeed("session", async id => ({ ...fixture.sessionTouches[id]!, files: [] }));
+  feed.setActive(true);
+  await feed.refresh();
+  const status = () => areaStatus(areas({ model: live, touches: feed.snapshot().values }), feed.snapshot().pending(sessions));
+  assert.equal(status().emptyProject, undefined);
+  feed.setWanted(sessions);
+  assert.equal(status().heading, "Reading code context…");
+  assert.equal(status().emptyFocus, "Reading code context…");
+  const first = feed.refresh();
+  assert.equal(status().emptyProject, undefined);
+  await first;
+  assert.equal(status().heading, "No planned or observed file activity yet.");
+  assert.equal(status().emptyProject, "No touched areas in this project yet.");
+  assert.equal(feed.snapshot().pending(["replacement"]), true);
+  const partial = areaStatus(areas(), feed.snapshot().pending([...sessions, "new"]));
+  assert.equal(partial.heading, "Reading code context…");
+  assert.equal(partial.emptyProject, undefined);
+});
+
+test("new entries take the first slots of the next bounded batch before routine refreshes", async () => {
+  for (const kind of ["map", "session", "team"] as const) {
+    const reads: string[] = [];
+    const feed = createContextFeed(kind, async id => { reads.push(id); return { id }; });
+    const size = kind === "team" ? 4 : 3;
+    const ids = ["a", "b", "c", "d"].slice(0, size);
+    feed.setWanted(ids);
+    feed.setActive(true);
+    await feed.refresh();
+    const expanded = [...ids, "x", "y"];
+    feed.setWanted(expanded);
+    assert.equal(feed.snapshot().pending(expanded), true);
+    assert.deepEqual(reads, ids);
+    await feed.refresh();
+    assert.deepEqual(reads.slice(size), ["x", "y", ...ids.slice(0, size - 2)]);
+    assert.equal(feed.snapshot().pending(expanded), false);
+  }
+});
+
+test("a failed first read stays unresolved without displacing unsampled sessions or retrying refusals", async () => {
+  const reads: string[] = [];
+  const feed = createContextFeed("session", async id => {
+    reads.push(id);
+    if (reads.length === 1) throw new Error("offline");
+    return id === "b" ? NOT_SHARED : { id };
+  });
+  const ids = ["a", "b", "c", "d"];
+  feed.setWanted(ids);
+  feed.setActive(true);
+  await feed.refresh();
+  assert.equal(feed.snapshot().pending(["a"]), true);
+  assert.equal(feed.snapshot().pending(["b", "c"]), false);
+  assert.equal(feed.snapshot().pending(["d"]), true);
+  await feed.refresh();
+  assert.deepEqual(reads, ["a", "b", "c", "d", "a", "c"]);
+  assert.equal(feed.snapshot().pending(ids), false);
+  assert.equal(feed.snapshot().failed, false);
+});
+
 test("leaving the screen invalidates outstanding context and stops the rest of every batch", async () => {
   for (const kind of ["map", "session", "team"] as const) {
     const reads: string[] = [];
@@ -223,6 +285,7 @@ test("leaving the screen invalidates outstanding context and stops the rest of e
     await old;
     assert.deepEqual(reads, ["a"]);
     assert.equal(feed.snapshot().refused, 0);
+    assert.equal(feed.snapshot().pending(["a"]), true);
     feed.setActive(true);
     await feed.refresh();
     assert.deepEqual(reads, ["a", "a", "b", "c"]);
@@ -267,6 +330,7 @@ test("a removed and rejoined session cannot inherit a late result from its previ
   await old;
   assert.deepEqual(reads, ["a"]);
   assert.deepEqual(feed.snapshot().values, {});
+  assert.equal(feed.snapshot().pending(["a", "b"]), true);
   await feed.refresh();
   assert.deepEqual(reads, ["a", "a", "b"]);
 });

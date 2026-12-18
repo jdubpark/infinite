@@ -26,3 +26,20 @@ export const awaitsProvisionalAnswer = (goal: Pick<AssessedGoal, "stopReason" | 
 export function cycleVerdictDetail(rows: readonly GoalVerdictView[], teamId: string, verdictId: string) {
   return rows.find(row => row.teamId === teamId && row.verdictId === verdictId);
 }
+
+export function goalReader<T>() {
+  const reads = new Map<string, { version: string; promise: Promise<T> }>();
+  return async function read(machine: string, goalId: string, active: () => boolean, load: () => Promise<T>, version = "") {
+    const key = JSON.stringify([machine, goalId]);
+    while (active()) {
+      const current = reads.get(key);
+      if (!current) {
+        const promise = load().finally(() => reads.delete(key));
+        reads.set(key, { version, promise });
+        return promise;
+      }
+      if (current.version === version) return current.promise;
+      await current.promise.catch(() => undefined);
+    }
+  };
+}

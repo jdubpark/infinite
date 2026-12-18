@@ -7,7 +7,23 @@ const BATCH = { map: 3, team: 4, session: 3 };
 export type ContextKind = keyof typeof BATCH;
 
 type Entry<T> = { id: string; value?: Shared<T>; failed: boolean };
-type Snapshot<T> = { values: Record<string, T>; failed: boolean; refused: number; wanted: number };
+
+function contextSnapshot<T extends object>(entries: ReadonlyMap<string, Entry<T>>) {
+  const values: Record<string, T> = {};
+  const sampled = new Set<string>();
+  let failed = false, refused = 0;
+  for (const entry of entries.values()) {
+    failed ||= entry.failed;
+    if (entry.value === undefined) continue;
+    sampled.add(entry.id);
+    if (entry.value === NOT_SHARED) refused++;
+    else values[entry.id] = entry.value;
+  }
+  return {
+    values, failed, refused, wanted: entries.size,
+    pending: (ids: readonly string[]) => ids.some(id => !sampled.has(id)),
+  };
+}
 
 export function createContextFeed<T extends object>(kind: ContextKind, read: (id: string) => Promise<Shared<T>>) {
   let entries = new Map<string, Entry<T>>();
@@ -15,19 +31,12 @@ export function createContextFeed<T extends object>(kind: ContextKind, read: (id
   let active = false;
   let generation = 0;
   let running: Promise<void> | undefined;
-  let pending = false;
-  let snapshot: Snapshot<T> = { values: {}, failed: false, refused: 0, wanted: 0 };
+  let rerunRequested = false;
+  let snapshot = contextSnapshot(entries);
   const listeners = new Set<() => void>();
 
   function publish() {
-    const values: Record<string, T> = {};
-    let failed = false, refused = 0;
-    for (const entry of entries.values()) {
-      failed ||= entry.failed;
-      if (entry.value === NOT_SHARED) refused++;
-      else if (entry.value !== undefined) values[entry.id] = entry.value;
-    }
-    snapshot = { values, failed, refused, wanted: entries.size };
+    snapshot = contextSnapshot(entries);
     for (const listener of listeners) listener();
   }
 
@@ -36,7 +45,7 @@ export function createContextFeed<T extends object>(kind: ContextKind, read: (id
     entries = new Map(ids.map(id => [id, entries.get(id) ?? { id, failed: false }]));
     if (!entries.size) {
       generation++;
-      pending = false;
+      rerunRequested = false;
       offset = 0;
     }
     publish();
@@ -46,15 +55,22 @@ export function createContextFeed<T extends object>(kind: ContextKind, read: (id
     if (next === active) return;
     active = next;
     generation++;
-    pending = false;
+    rerunRequested = false;
   }
 
   async function round() {
     const started = generation;
-    const next = nextBatch([...entries.values()], offset, BATCH[kind]);
-    for (const entry of next.batch) {
+    const batch: Entry<T>[] = [];
+    const repeat: Entry<T>[] = [];
+    for (const entry of entries.values()) {
+      if (entry.value === NOT_SHARED) continue;
+      if (entry.value !== undefined || entry.failed) repeat.push(entry);
+      else if (batch.length < BATCH[kind]) batch.push(entry);
+    }
+    const next = nextBatch(repeat, offset, BATCH[kind] - batch.length);
+    for (const entry of [...batch, ...next.batch]) {
       if (started !== generation) return;
-      if (entries.get(entry.id) !== entry || entry.value === NOT_SHARED) continue;
+      if (entries.get(entry.id) !== entry) continue;
       let value: Shared<T> | undefined;
       try {
         value = await read(entry.id);
@@ -75,9 +91,9 @@ export function createContextFeed<T extends object>(kind: ContextKind, read: (id
   async function run() {
     try {
       do {
-        pending = false;
+        rerunRequested = false;
         await round();
-      } while (pending);
+      } while (rerunRequested);
     } finally {
       running = undefined;
     }
@@ -86,7 +102,7 @@ export function createContextFeed<T extends object>(kind: ContextKind, read: (id
   function refresh(): Promise<void> {
     if (!active || !entries.size) return Promise.resolve();
     if (running) {
-      pending = true;
+      rerunRequested = true;
       return running;
     }
     running = run();

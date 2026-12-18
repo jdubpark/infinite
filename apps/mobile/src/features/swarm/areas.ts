@@ -233,3 +233,12 @@ export function areasLine(areas: CodeAreas): string {
   if (!rows) return "No planned or observed file activity yet.";
   return `${plural(rows, "code area")} touched by ${plural(areas.touching, "agent")}`;
 }
+
+export function areaStatus(areas: CodeAreas, reading: boolean) {
+  const pending = "Reading code context…";
+  return {
+    heading: reading ? pending : areasLine(areas),
+    emptyProject: reading ? undefined : "No touched areas in this project yet.",
+    emptyFocus: reading ? pending : "No agent touches this area",
+  };
+}

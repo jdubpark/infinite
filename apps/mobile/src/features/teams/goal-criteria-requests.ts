@@ -1,5 +1,5 @@
 import { useCallback, useSyncExternalStore } from "react";
-import type { Correction, CriterionInput } from "@infinite/attention";
+import type { Correction, CriterionInput, GoalRecordView } from "@infinite/attention";
 import type { GoalCreationRequest } from "../../store/requests";
 
 export type CorrectionRequest = Correction & { done: string };
@@ -8,24 +8,31 @@ export type GoalCreationWithCriteria = GoalCreationRequest & { criteria?: Criter
 
 const EMPTY: CorrectionState = { message: "", recorded: false };
 const states = new Map<string, CorrectionState>();
-const listeners = new Map<string, Set<() => void>>();
+type Listener = (record?: GoalRecordView) => void;
+const listeners = new Map<string, Set<Listener>>();
 
-function write(key: string, next: CorrectionState) {
+function write(key: string, next: CorrectionState, record?: GoalRecordView) {
   if (!next.pending && !next.message) states.delete(key); else states.set(key, next);
-  listeners.get(key)?.forEach(listener => listener());
+  listeners.get(key)?.forEach(listener => listener(record));
 }
 
 export const criteriaCorrections = {
   read: (key: string) => states.get(key) ?? EMPTY,
+  subscribe(key: string, listener: Listener) {
+    let group = listeners.get(key);
+    if (!group) { group = new Set(); listeners.set(key, group); }
+    group.add(listener);
+    return () => { group.delete(listener); if (!group.size) listeners.delete(key); };
+  },
   begin(key: string, expected: CorrectionState, request: CorrectionRequest) {
     const current = criteriaCorrections.read(key);
     if (current !== expected || current.inFlightId !== undefined || (current.pending && current.pending !== request)) return false;
     write(key, { pending: request, inFlightId: request.requestId, message: "", recorded: false });
     return true;
   },
-  complete(key: string, requestId: string, message: string) {
+  complete(key: string, requestId: string, message: string, record: GoalRecordView) {
     if (criteriaCorrections.read(key).inFlightId !== requestId) return false;
-    write(key, { message, recorded: true });
+    write(key, { message, recorded: true }, record);
     return true;
   },
   fail(key: string, requestId: string, message: string, refused: boolean) {
@@ -41,13 +48,11 @@ export const criteriaCorrections = {
   },
 };
 
-export function useCriteriaCorrection(key: string): CorrectionState {
-  const subscribe = useCallback((listener: () => void) => {
-    let group = listeners.get(key);
-    if (!group) { group = new Set(); listeners.set(key, group); }
-    group.add(listener);
-    return () => { group.delete(listener); if (!group.size) listeners.delete(key); };
-  }, [key]);
+export function useCriteriaCorrection(key: string, receive?: (record: GoalRecordView) => void): CorrectionState {
+  const subscribe = useCallback((listener: () => void) => criteriaCorrections.subscribe(key, record => {
+    if (record) receive?.(record);
+    listener();
+  }), [key, receive]);
   const snapshot = useCallback(() => criteriaCorrections.read(key), [key]);
   return useSyncExternalStore(subscribe, snapshot);
 }

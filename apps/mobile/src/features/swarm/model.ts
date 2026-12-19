@@ -172,9 +172,11 @@ export type TreeContext = { teams: readonly SwarmTeamRow[]; projectName: (id: st
 const HOLD_LABEL: Record<Hold, string> = { input: TEAM_LABELS["needs-input"], paused: TEAM_LABELS.paused, blocked: TEAM_LABELS.blocked };
 
 export function unitNote(unit: Unit): TreeNote | undefined {
-  const text = unit.waitReasons[0]?.summary ?? (unit.hold ? HOLD_LABEL[unit.hold] : undefined);
+  const reason = unit.reason?.trim();
+  const held = unit.hold && reason ? `${HOLD_LABEL[unit.hold]} · ${reason}` : undefined;
+  const text = (unit.hold === "blocked" ? held : undefined) ?? unit.waitReasons[0]?.summary ?? held ?? (unit.hold ? HOLD_LABEL[unit.hold] : undefined);
   if (!text) return undefined;
-  return { text, hot: unit.hold === "input" || [...unit.agents, ...unit.side].some(agent => agent.state === "needs-you" || agent.state === "fault") };
+  return { text, hot: unit.hold === "input" || unit.waiting > 0 || [...unit.agents, ...unit.side].some(agent => agent.state === "needs-you" || agent.state === "fault") };
 }
 
 export function unitMonkeys(unit: Unit, order: FurOrder, now: number): Monkey[] {

@@ -16,6 +16,7 @@ import {
   buildTrees, costLabel, emptyLine, foldedLabel, foldedLine, furOrder, goalRows, heldRows, heroLine, monkeyFacts, monkeyTarget, quietRows, seatName, seating, routineRows, seenWord, showsTotals, stateCounts, swarmSummary, toMonkey, treeMonkeys, unitMonkeys,
   type SwarmRoutine, type SwarmTeamRow,
 } from "../apps/mobile/src/features/swarm/model.ts";
+import { buildLanes } from "../apps/mobile/src/features/swarm/lanes.ts";
 import type { ProductGoal } from "../apps/mobile/src/features/teams/model.ts";
 import { swarmFixture } from "./fixtures/web-swarm-data.ts";
 
@@ -75,7 +76,45 @@ test("trees that wait on the owner come first, then trees with a fault, and the 
   assert.ok(pinned.includes("fix-login") && pinned.includes("search-index"), pinned.join(", "));
 });
 
-test("a mission tree has its coordinator as the orchestrator, one branch per team with its git branch, and a row for each queued subtask", () => {
+test("a blocked team whose members have all stopped keeps its card with the host's reason, and sorts first when it waits on the owner", () => {
+  const base = fixture.teams.find(team => team.title === "legacy-cleanup")!;
+  const build = (team: SwarmTeamRow) => {
+    const teams = fixture.teams.map(row => row.id === base.id ? team : row);
+    const source = buildSwarm({ sessions: fixture.sessions, teams, missions: fixture.missions, now: fixture.now });
+    const rowsOf = teams.map((row): SwarmTeamRow => ({ ...row, branch: undefined }));
+    const setting = { ...context, teams: rowsOf };
+    return { source, trees: buildTrees(source, setting), lanes: buildLanes(source, setting) };
+  };
+  const laneUnit = (lanes: ReturnType<typeof buildLanes>) => lanes.sections.flatMap(section => section.units).find(unit => unit.teamId === base.id);
+  const held = build(base);
+  const heldTree = held.trees.find(tree => tree.id === base.id);
+  assert.ok(heldTree);
+  assert.deepEqual([heldTree.rank, heldTree.waiting], [2, 0]);
+  assert.deepEqual(heldTree.branches.map(branch => branch.monkeys.map(monkey => monkey.agent.state)), [["stopped"]]);
+  const note = { text: "Blocked · Check npm test failed on revision 1.", hot: false };
+  assert.deepEqual(heldTree.branches.map(branch => branch.note), [note]);
+  assert.ok(!quietRows(held.source, fixture.now).some(row => row.key === base.id));
+  assert.deepEqual([laneUnit(held.lanes)?.note, laneUnit(held.lanes)?.rank], [note, 2]);
+
+  const asking = build({ ...base, decisions: [{ id: "decision-blocked", revision: base.revision }] });
+  const askingTree = asking.trees.find(tree => tree.id === base.id)!;
+  assert.deepEqual([askingTree.rank, askingTree.waiting, askingTree.branches[0]!.note], [0, 1, { text: note.text, hot: true }]);
+  const askingIndex = asking.trees.indexOf(askingTree);
+  assert.ok(asking.trees.slice(0, askingIndex).every(tree => tree.rank === 0));
+  assert.ok(asking.trees.slice(askingIndex).filter(tree => tree.rank > 0).length > 0);
+  assert.deepEqual([laneUnit(asking.lanes)?.rank, laneUnit(asking.lanes)?.waiting, laneUnit(asking.lanes)?.note], [0, 1, { text: note.text, hot: true }]);
+
+  const paused = build({ ...base, status: "paused", reason: "Paused by the owner." });
+  assert.deepEqual(paused.trees.find(tree => tree.id === base.id)!.branches[0]!.note, { text: "Paused · Paused by the owner.", hot: false });
+
+  for (const status of ["cancelled", "ready-for-review", "merged", "no-change"] as const) {
+    const ended = build({ ...base, status });
+    assert.ok(!ended.trees.some(tree => tree.id === base.id), status);
+    assert.equal(laneUnit(ended.lanes), undefined, status);
+  }
+});
+
+test("a mission tree has its coordinator as the orchestrator,one branch per team with its git branch, and a row for each queued subtask", () => {
   const mission = buildTrees(model, context).find(tree => tree.kind === "mission");
   assert.ok(mission);
   assert.equal(mission.title, "checkout-v2");

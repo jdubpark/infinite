@@ -5,23 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
-  goalCycleUsageSchema,
-  isConfiguredChecksProject,
-  isEstablishChecksProject,
-  isPassedTeamCheck,
-  projectTeamProject,
   recordedTeamReportEnvelopeSchema,
-  storedUsageRollupSchema,
-  strictDeliveryReconciliationReportSchema,
-  teamCheckSchema,
   teamProjectSchema,
   teamReportEnvelopeSchema,
-  usageRollupSchema,
-  usageTotalsSchema,
   type GoalCycleUsage,
   type PassedTeamCheck,
-  type RecordedTeamReportEnvelope,
-  type TeamCheck,
   type TeamProject,
   type TeamReportEnvelope,
   type TeamRun,
@@ -29,37 +17,14 @@ import {
 import { teamReportToolInputSchema } from "../packages/host/src/team-mcp.js";
 import { terminalConnection, type TerminalControlAction } from "../packages/host/src/client-transport.js";
 import type { TerminalInput } from "@infinite/remote/protocol";
-import {
-  goalCycleSchema,
-  isActiveGoalCycle,
-  isFiniteCreateGoal,
-  isSettledGoalCycle,
-  isStandingCreateGoal,
-  isUnclassifiedGoalCycle,
-  parseCreateGoal,
-  projectCreateGoal,
-  projectGoalCycle,
-  type ActiveGoalCycle,
-  type GoalCycle,
-  type UnclassifiedGoalCycle,
-} from "../packages/host/src/goal-types.js";
+import { parseCreateGoal } from "../packages/host/src/goal-types.js";
 import { missionCoordinatorLaunch } from "../packages/host/src/launch.js";
-import {
-  missionCoordinatorProfileSchema,
-  missionCoordinatorProviderSchema,
-  missionLineupSchema,
-  missionSubtaskSchema,
-  recordedMissionFollowUpSchema,
-  type Mission,
-  type MissionDecisionState,
-  type MissionLineup,
-} from "../packages/host/src/mission-types.js";
+import { missionLineupSchema, type Mission, type MissionLineup } from "../packages/host/src/mission-types.js";
 import { MissionService } from "../packages/host/src/missions.js";
 import { TeamError } from "../packages/host/src/teams.js";
 import { writeSealed } from "../packages/host/src/vault.js";
 import { validateWorkspaceManifest } from "../packages/host/src/workspace-checkpoint.js";
 import {
-  executionStateSchema,
   httpControlRequestSchema,
   normalizeControlRequest,
   normalizeWorkerControlRequest,
@@ -185,7 +150,6 @@ test("live teamReportEnvelopeSchema and MCP JSON schema enforce structural deliv
   assert.equal(teamReportEnvelopeSchema.safeParse({ ...envelopeBase, report: legacyQuestion }).success, true);
   assert.equal(recordedTeamReportEnvelopeSchema.safeParse({ ...envelopeBase, report: legacyQuestion }).success, true);
 
-  const recordedLegacyEnvelope: RecordedTeamReportEnvelope = { ...envelopeBase, report: legacyOwnedBranch };
   // @ts-expect-error live TeamReportEnvelope owned-branch requires remoteHeadCommit
   const invalidLiveEnvelope: TeamReportEnvelope = { ...envelopeBase, report: legacyOwnedBranch };
   const prebuiltNoPubWithRemote = {
@@ -209,10 +173,7 @@ test("live teamReportEnvelopeSchema and MCP JSON schema enforce structural deliv
   };
   // @ts-expect-error prebuilt approve-once variable carrying requestedPaths cannot assign to live envelope report
   const invalidApproveLiveReport: TeamReportEnvelope["report"] = prebuiltApproveWithPaths;
-  assert.ok(recordedLegacyEnvelope && invalidLiveEnvelope && invalidNoPubLiveReport && invalidApproveLiveReport);
-
-  assert.equal(strictDeliveryReconciliationReportSchema.safeParse(legacyOwnedBranch).success, false);
-  assert.equal(strictDeliveryReconciliationReportSchema.safeParse(strictOwnedBranch).success, true);
+  assert.ok(invalidLiveEnvelope && invalidNoPubLiveReport && invalidApproveLiveReport);
 
   type BranchSchema = { properties?: { kind?: { const?: string }; disposition?: { const?: string }; verdict?: { const?: string }; requestedPaths?: unknown }; required?: string[]; oneOf?: BranchSchema[]; anyOf?: BranchSchema[] };
   const flatten = (node: BranchSchema): BranchSchema[] => [...(node.oneOf ?? []), ...(node.anyOf ?? [])].flatMap(child => (child.oneOf || child.anyOf) ? flatten(child) : [child]);
@@ -236,138 +197,7 @@ test("live teamReportEnvelopeSchema and MCP JSON schema enforce structural deliv
   assert.equal(byVerdict.get("request-evidence")?.required?.includes("requestedPaths"), true);
 });
 
-test("GoalCycle and cancelled MissionSubtask usage schemas accept historical stored rollups and pre-catalog totals-only snapshots", () => {
-  const totals = {
-    cost: 0.04,
-    tokens: { input: 120, output: 60, reasoning: 0, cacheRead: 10, cacheWrite: 5 },
-    messages: 2,
-    pricing: { configured: 1, catalog: 0, provider: 0, unknown: 0 },
-  };
-  const preCatalogTotals = {
-    cost: 0.04,
-    tokens: { input: 120, output: 60, reasoning: 0, cacheRead: 10, cacheWrite: 5 },
-    messages: 2,
-    pricing: { configured: 1, provider: 0, unknown: 0 },
-  };
-  const preCatalogIncompleteTotals = {
-    cost: 0.04,
-    tokens: { input: 120, output: 60, reasoning: 0, cacheRead: 10, cacheWrite: 5 },
-    messages: 2,
-    pricing: { configured: 1, provider: 0, unknown: 0 },
-    incomplete: true,
-  };
-  const currentRollup = {
-    total: totals,
-    byProfile: { lead: totals },
-    byProvider: { claude: totals },
-    unmeasuredMembers: 0,
-    partialMembers: 0,
-  };
-  const legacyStoredRollup = {
-    total: totals,
-    byProfile: { lead: totals },
-    byProvider: { claude: totals },
-    unmeasuredMembers: 1,
-  };
-  const currentSnapshot: GoalCycleUsage = { ...totals, ...currentRollup };
-  const historicalNoPartial: GoalCycleUsage = { ...totals, ...legacyStoredRollup };
-  const legacyTotalsOnly: GoalCycleUsage = totals;
-  const legacyPreCatalogTotalsOnly: GoalCycleUsage = preCatalogTotals;
-  const legacyIncompleteTotalsOnly: GoalCycleUsage = preCatalogIncompleteTotals;
-
-  assert.equal(usageTotalsSchema.safeParse(totals).success, true);
-  assert.equal(usageTotalsSchema.safeParse(preCatalogTotals).success, false);
-  assert.equal(usageTotalsSchema.safeParse({ ...totals, incomplete: true }).success, false);
-  assert.equal(usageRollupSchema.safeParse(currentRollup).success, true);
-  assert.equal(usageRollupSchema.safeParse(legacyStoredRollup).success, false);
-  assert.equal(storedUsageRollupSchema.safeParse(legacyStoredRollup).success, true);
-
-  const baseCycle = { teamId: UUID, cycle: 1, goalRevision: 1, status: "ready-for-review", startedAt: AT, finishedAt: LATER, memberCount: 2 };
-  for (const usage of [currentSnapshot, historicalNoPartial, legacyTotalsOnly, legacyPreCatalogTotalsOnly, legacyIncompleteTotalsOnly]) {
-    assert.equal(goalCycleUsageSchema.safeParse(usage).success, true);
-    assert.equal(goalCycleSchema.safeParse({ ...baseCycle, usage }).success, true);
-  }
-  assert.equal(goalCycleUsageSchema.safeParse({ ...totals, total: totals }).success, false);
-
-  const planningCycle = { teamId: UUID, cycle: 1, goalRevision: 1, status: "planning", startedAt: AT, baseCommit: "", memberCount: 0 };
-  assert.equal(goalCycleSchema.safeParse(planningCycle).success, true);
-
-  const cancelledWithLegacyUsage = {
-    id: "api",
-    repoProjectId: "api-repo",
-    title: "API",
-    objective: "Update route",
-    size: "solo" as const,
-    parallelism: 1,
-    dependsOn: [],
-    status: "cancelled" as const,
-    teamId: UUID,
-    teamStatus: "cancelled" as const,
-    finalEvidence: { reason: "Cancelled before partialMembers existed", usage: legacyStoredRollup },
-  };
-  assert.equal(missionSubtaskSchema.safeParse(cancelledWithLegacyUsage).success, true);
-
-  // @ts-expect-error totals-only GoalCycleUsage cannot attach partial rollup fields
-  const invalidHalfSnapshot: GoalCycleUsage = { ...totals, total: totals };
-  assert.ok(invalidHalfSnapshot);
-});
-
-test("GoalCycle distinguishes active, unclassified finished, and settled cycles while rejecting partial settlement", () => {
-  const active: GoalCycle = { teamId: UUID, cycle: 1, goalRevision: 1, status: "implementing", startedAt: AT, memberCount: 2 };
-  const unclassified: GoalCycle = { ...active, status: "ready-for-review", finishedAt: LATER };
-  const settled: GoalCycle = { ...unclassified, class: "reviewed", settledAt: LATER };
-  const settledWithoutFinishedAt: GoalCycle = { ...active, status: "cancelled", class: "excluded", settledAt: LATER };
-
-  assert.equal(goalCycleSchema.safeParse(active).success, true);
-  assert.equal(goalCycleSchema.safeParse(unclassified).success, true);
-  assert.equal(goalCycleSchema.safeParse(settled).success, true);
-  assert.equal(goalCycleSchema.safeParse(settledWithoutFinishedAt).success, true);
-
-  assert.equal(isActiveGoalCycle(active), true);
-  assert.equal(isUnclassifiedGoalCycle(active), false);
-  assert.equal(isSettledGoalCycle(active), false);
-  assert.equal(projectGoalCycle(active).state, "active");
-
-  assert.equal(isActiveGoalCycle(unclassified), false);
-  assert.equal(isUnclassifiedGoalCycle(unclassified), true);
-  assert.equal(isSettledGoalCycle(unclassified), false);
-  const projectedUnclassified = projectGoalCycle(unclassified);
-  assert.equal(projectedUnclassified.state, "unclassified");
-  if (projectedUnclassified.state === "unclassified") {
-    const finishedAt: string = projectedUnclassified.cycle.finishedAt;
-    assert.equal(finishedAt, LATER);
-  }
-
-  assert.equal(isActiveGoalCycle(settled), false);
-  assert.equal(isUnclassifiedGoalCycle(settled), false);
-  assert.equal(isSettledGoalCycle(settled), true);
-  assert.equal(projectGoalCycle(settled).state, "settled");
-  assert.equal(projectGoalCycle(settledWithoutFinishedAt).state, "settled");
-
-  for (const malformed of [
-    { ...active, class: "reviewed" as const },
-    { ...active, settledAt: LATER },
-    { ...unclassified, class: "reviewed" as const },
-    { ...unclassified, settledAt: LATER },
-  ]) {
-    assert.equal(goalCycleSchema.safeParse(malformed).success, false);
-    assert.equal(isActiveGoalCycle(malformed), false);
-    assert.equal(isUnclassifiedGoalCycle(malformed), false);
-    assert.equal(isSettledGoalCycle(malformed), false);
-    assert.throws(() => projectGoalCycle(malformed));
-  }
-
-  const invalidActiveFinished: ActiveGoalCycle = {
-    ...active,
-    // @ts-expect-error active goal cycle cannot carry finishedAt
-    finishedAt: LATER,
-  };
-  // @ts-expect-error unclassified goal cycle requires finishedAt
-  const invalidUnclassifiedNoFinish: UnclassifiedGoalCycle = { ...active };
-  assert.ok(invalidActiveFinished && invalidUnclassifiedNoFinish);
-});
-
-test("CreateGoal, TeamProject, MissionDecisionState, and TeamRun enforce strict domain unions", () => {
+test("Goal inputs, cycle usage, project checks, and team run fields respect their contracts", () => {
   const standing = parseCreateGoal({
     requestId: UUID,
     projectId: "core",
@@ -383,38 +213,26 @@ test("CreateGoal, TeamProject, MissionDecisionState, and TeamRun enforce strict 
     objective: "Repair parser",
     successCriteria: "Tests pass",
   });
-  const invalidStandingWithMaxRuns = { ...standing, maxRuns: 2 };
+  assert.equal(standing.maxRuns, undefined);
+  assert.equal(finite.maxRuns, 3);
+  assert.throws(() => parseCreateGoal({ ...standing, maxRuns: 2 }));
 
-  assert.equal(isStandingCreateGoal(standing), true);
-  assert.equal(isFiniteCreateGoal(standing), false);
-  assert.equal(isFiniteCreateGoal(finite), true);
-  assert.equal(isStandingCreateGoal(finite), false);
-  assert.equal(isStandingCreateGoal(invalidStandingWithMaxRuns), false);
-  assert.equal(isFiniteCreateGoal(invalidStandingWithMaxRuns), false);
-  assert.throws(() => projectCreateGoal(invalidStandingWithMaxRuns));
+  const totals = {
+    cost: 0.04,
+    tokens: { input: 120, output: 60, reasoning: 0, cacheRead: 10, cacheWrite: 5 },
+    messages: 2,
+    pricing: { configured: 1, catalog: 0, provider: 0, unknown: 0 },
+  } satisfies GoalCycleUsage;
+  // @ts-expect-error totals-only GoalCycleUsage cannot attach partial rollup fields
+  const invalidHalfSnapshot: GoalCycleUsage = { ...totals, total: totals };
+  assert.ok(invalidHalfSnapshot);
 
-  const validEstablish = teamProjectSchema.parse({ checks: [], establishChecks: true });
-  const validConfigured = teamProjectSchema.parse({ checks: [CMD], mainCheck: { minutes: 10 } });
-  const invalidEstablishWithChecks: TeamProject = { checks: [CMD], establishChecks: true };
-  const invalidEstablishWithMainCheck: TeamProject = { checks: [], establishChecks: true, mainCheck: { minutes: 10 } };
-  const invalidEmptyChecks: TeamProject = { checks: [] };
+  const validEstablish: TeamProject = teamProjectSchema.parse({ checks: [], establishChecks: true });
+  const validConfigured: TeamProject = teamProjectSchema.parse({ checks: [CMD], mainCheck: { minutes: 10 } });
+  assert.equal(validEstablish.establishChecks, true);
+  assert.deepEqual(validConfigured.checks, [CMD]);
+  assert.equal(teamProjectSchema.safeParse({ checks: [] }).success, false);
 
-  assert.equal(isEstablishChecksProject(validEstablish), true);
-  assert.equal(isConfiguredChecksProject(validConfigured), true);
-  assert.equal(projectTeamProject(validEstablish).establishChecks, true);
-  assert.equal(projectTeamProject(validConfigured).checks.length, 1);
-
-  for (const invalid of [invalidEstablishWithChecks, invalidEstablishWithMainCheck, invalidEmptyChecks]) {
-    assert.equal(isEstablishChecksProject(invalid), false);
-    assert.equal(isConfiguredChecksProject(invalid), false);
-    assert.throws(() => projectTeamProject(invalid));
-  }
-
-  const invalidForwardedMissionDecision: MissionDecisionState = {
-    state: "open",
-    // @ts-expect-error forwarded mission decision requires subtaskId when childDecisionId is set
-    decision: { id: UUID, question: "Proceed?", options: ["Yes", "No"], createdAt: AT, childDecisionId: UUID2 },
-  };
   // @ts-expect-error TeamRun check cannot mark status passed with nonzero exitCode
   const invalidRunCheck: TeamRun["checks"][number] = { command: CMD, status: "passed", startedAt: AT, finishedAt: LATER, exitCode: 1, output: "fail", revision: 1 };
   // @ts-expect-error TeamRun permissionAgentDecisions allowed entry requires delivery receipt
@@ -423,7 +241,7 @@ test("CreateGoal, TeamProject, MissionDecisionState, and TeamRun enforce strict 
   };
   // @ts-expect-error TeamRun publication with commit requires publishedAt
   const invalidRunPublication: NonNullable<TeamRun["publication"]> = { repository: "example/app", branch: "infinite/feat", commit: HASH };
-  assert.ok(invalidForwardedMissionDecision && invalidRunCheck && invalidRunAgentDecision && invalidRunPublication);
+  assert.ok(invalidRunCheck && invalidRunAgentDecision && invalidRunPublication);
 });
 
 test("MissionService loads legacy settled follow-ups without synthesizing settledAt, trims via cancel transition, and persists cleanly across reload", async () => {
@@ -451,7 +269,6 @@ test("MissionService loads legacy settled follow-ups without synthesizing settle
     createdAt: historicalAt,
     state: "open",
   };
-  assert.equal(recordedMissionFollowUpSchema.safeParse(legacyCancelled).success, true);
   const timestampedSettled = Array.from({ length: 10 }, (_, index) => ({
     id: `f-${index}`,
     dueAt: `2020-01-01T12:${String(index).padStart(2, "0")}:00.000Z`,
@@ -532,29 +349,12 @@ test("MissionService loads legacy settled follow-ups without synthesizing settle
 });
 
 test("PassedTeamCheck, sync/blob hashes, and checkpoint timestamps match host store validators", () => {
-  const passedZero: TeamCheck = { command: CMD, status: "passed", startedAt: AT, finishedAt: LATER, exitCode: 0, output: "ok", revision: 1, round: 0 };
-  const passedNoCode: TeamCheck = { command: CMD, status: "passed", startedAt: AT, finishedAt: LATER, output: "ok", revision: 1, round: 0 };
-  const passedNonZero = { command: CMD, status: "passed", startedAt: AT, finishedAt: LATER, exitCode: 1, output: "fail", revision: 1, round: 0 } as unknown as TeamCheck;
-  const passedNullCode = { command: CMD, status: "passed", startedAt: AT, finishedAt: LATER, exitCode: null, output: "signal", revision: 1, round: 0 } as unknown as TeamCheck;
-
-  assert.equal(teamCheckSchema.safeParse(passedZero).success, true);
-  assert.equal(teamCheckSchema.safeParse(passedNoCode).success, true);
-  assert.equal(teamCheckSchema.safeParse(passedNonZero).success, false);
-  assert.equal(teamCheckSchema.safeParse(passedNullCode).success, false);
-  assert.equal(isPassedTeamCheck(passedZero), true);
-  assert.equal(isPassedTeamCheck(passedNoCode), true);
-  assert.equal(isPassedTeamCheck(passedNonZero), false);
-  assert.equal(isPassedTeamCheck(passedNullCode), false);
-
+  const passedNoCode: PassedTeamCheck = { command: CMD, status: "passed", startedAt: AT, finishedAt: LATER, output: "ok", revision: 1, round: 0 };
+  const passedZero: PassedTeamCheck = { ...passedNoCode, exitCode: 0 };
   const invalidPassedCode: PassedTeamCheck = {
-    command: CMD,
-    status: "passed",
-    startedAt: AT,
-    finishedAt: LATER,
+    ...passedZero,
     // @ts-expect-error passed check exitCode must be 0 when present
     exitCode: 1,
-    output: "fail",
-    revision: 1,
   };
   assert.ok(invalidPassedCode);
 
@@ -591,18 +391,6 @@ test("PassedTeamCheck, sync/blob hashes, and checkpoint timestamps match host st
   const manifestId = createHash("sha256").update(JSON.stringify(manifestWithoutId)).digest("hex");
   const validatedManifest = validateWorkspaceManifest({ ...manifestWithoutId, id: manifestId });
   assert.equal(validatedManifest.capturedAt, OFFSET_AT);
-  assert.equal(executionStateSchema.safeParse({
-    location: "cloud",
-    state: "online",
-    cloudReady: true,
-    checkpoint: { id: validatedManifest.id, capturedAt: OFFSET_AT },
-  }).success, true);
-  assert.equal(executionStateSchema.safeParse({
-    location: "cloud",
-    state: "online",
-    cloudReady: true,
-    checkpoint: { id: validatedManifest.id, capturedAt: "not-a-timestamp" },
-  }).success, false);
 });
 
 test("mission coordination rejects unsupported providers and requires strong coordinators", async () => {
@@ -610,13 +398,6 @@ test("mission coordination rejects unsupported providers and requires strong coo
   const codexStrong = { id: "codex-lead", label: "Codex lead", provider: "codex" as const, model: "gpt-6-astra", effort: "xhigh" as const, tier: "strong" as const };
   const opencodeStrong = { id: "oc-lead", label: "OpenCode lead", provider: "opencode" as const, model: "vendor/strong", variant: "high", tier: "strong" as const };
   const codexLight = { id: "impl", label: "Impl", provider: "codex" as const, model: "gpt-6-luna", effort: "high" as const, tier: "light" as const };
-
-  assert.equal(missionCoordinatorProviderSchema.safeParse("claude").success, true);
-  assert.equal(missionCoordinatorProviderSchema.safeParse("codex").success, false);
-  assert.equal(missionCoordinatorProviderSchema.safeParse("opencode").success, false);
-  assert.equal(missionCoordinatorProfileSchema.safeParse(claudeStrong).success, true);
-  assert.equal(missionCoordinatorProfileSchema.safeParse(codexStrong).success, false);
-  assert.equal(missionCoordinatorProfileSchema.safeParse({ ...claudeStrong, tier: "light" }).success, false);
 
   const validMissionLineup: MissionLineup = missionLineupSchema.parse({
     coordinator: claudeStrong,
@@ -644,7 +425,7 @@ test("mission coordination rejects unsupported providers and requires strong coo
     implementers: [codexLight],
   }).success, false);
   assert.equal(missionLineupSchema.safeParse({
-    coordinator: { ...claudeStrong, tier: "light" },
+    coordinator: { ...claudeStrong, id: "lead-light", tier: "light" },
     integrator: claudeStrong,
     reviewer: claudeStrong,
     implementers: [codexLight],

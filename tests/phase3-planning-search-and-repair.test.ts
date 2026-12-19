@@ -21,7 +21,7 @@ import { TeamConsumer, type ConsumerHost } from "../packages/host/src/team-consu
 import { COST_HEADROOM_ALGORITHM_VERSION, REWARD_VERSION, ROUTING_DEFAULTS } from "../packages/host/src/routing-policy.js";
 import { teamProjectSchema, type TeamCommand, type TeamLineup, type TeamModelProfile, type TeamRun, type TeamView } from "../packages/host/src/team-types.js";
 import { readsStateSchema } from "../packages/host/src/read-phases.js";
-import { searchStateSchema } from "../packages/host/src/team-state-schemas.js";
+import { searchStateSchema } from "../packages/host/src/search-engine.js";
 import { selectWarmRepairTarget, warmRepairFeedback } from "../packages/host/src/team-warm-repair.js";
 import type { Stored } from "../packages/host/src/teams.js";
 import type { Config } from "../packages/host/src/types.js";

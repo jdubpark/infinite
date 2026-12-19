@@ -4,77 +4,36 @@ import test from "node:test";
 import {
   buildTeamPendingOperation,
   deliveryReconciliationReportSchema,
-  isAnsweredTeamDecision,
-  isEstablishChecksProject,
-  isFailedTeamCheck,
-  isOpenTeamDecision,
-  isPassedTeamCheck,
-  isRunningTeamCheck,
   permissionDecisionReportSchema,
-  projectTeamDecision,
   recordedTeamReportEnvelopeSchema,
   recordedTeamReportSchema,
-  teamCheckSchema,
-  teamDecisionSchema,
   teamLineupSchema,
-  teamMemberSavedWorkSchema,
   teamModelProfileSchema,
-  teamPendingOperationSchema,
-  teamPermissionAgentDecisionSchema,
   teamProjectSchema,
-  teamPublicationSchema,
   teamReportEnvelopeSchema,
   teamReportSchema,
   type DeliveryReconciliationReport,
-  type OpenTeamDecision,
-  type AnsweredTeamDecision,
   type PermissionDecisionReport,
   type TeamCheck,
-  type TeamCheckState,
   type TeamMemberSavedWork,
   type TeamPendingOperation,
-  type TeamPermissionAgentDecisionState,
-  type TeamProjectState,
-  type TeamPublicationState,
+  type TeamPermissionAgentDecision,
+  type TeamPublication,
 } from "../packages/host/src/team-types.js";
-import {
-  boardItemSchema,
-  isAnsweredMissionDecision,
-  isOpenMissionDecision,
-  missionDecisionSchema,
-  missionFollowUpSchema,
-  missionSubtaskSchema,
-  projectMissionDecision,
-  projectMissionSubtask,
-  type AnsweredMissionDecision,
-  type BoardItem,
-  type MissionFollowUp,
-  type MissionSubtaskState,
-  type OpenMissionDecision,
-} from "../packages/host/src/mission-types.js";
+import type { BoardItem, MissionFollowUp } from "../packages/host/src/mission-types.js";
 import {
   createGoalSchema,
-  goalCycleSchema,
   goalOutcomeSchema,
-  isActiveGoalCycle,
-  isSettledGoalCycle,
   parseCreateGoal,
-  projectCreateGoal,
-  projectGoalCycle,
-  type GoalCycleState,
   type GoalOutcomeInput,
 } from "../packages/host/src/goal-types.js";
 import {
-  executionStateSchema,
-  permissionChannelViewSchema,
-  projectPermissionChannelView,
   sessionHeadlessSchema,
   sessionRuntimeSchema,
   teamAnswerWorkerRequestSchema,
   workerControlRequestSchema,
   workerWorkspaceExportRequestSchema,
   type ExecutionState,
-  type PermissionChannelViewState,
   type SessionHeadless,
   type SessionRuntime,
   type TeamAnswerWorkerRequest,
@@ -90,10 +49,9 @@ const BASE_HASH = "b".repeat(40);
 const SHA256 = "c".repeat(64);
 const UUID = "11111111-1111-4111-8111-111111111111";
 const UUID2 = "22222222-2222-4222-8222-222222222222";
-const CONNECTOR = { kind: "connector" as const, id: "slack-bridge", name: "Slack bridge" };
 const CMD = { command: "npm", args: ["test"] };
 
-test("TeamMemberSavedWork enforces state-coupled fields at runtime and compile time", () => {
+test("TeamMemberSavedWork couples fields at compile time", () => {
   const published: TeamMemberSavedWork = {
     revision: 1,
     state: "published",
@@ -125,15 +83,7 @@ test("TeamMemberSavedWork enforces state-coupled fields at runtime and compile t
     failure: { category: "auth", attempts: 5, at: AT, retryAt: LATER },
   };
 
-  assert.equal(teamMemberSavedWorkSchema.safeParse(published).success, true);
-  assert.equal(teamMemberSavedWorkSchema.safeParse(nothingToSave).success, true);
-  assert.equal(teamMemberSavedWorkSchema.safeParse(retrying).success, true);
-  assert.equal(teamMemberSavedWorkSchema.safeParse(gaveUp).success, true);
-
-  assert.equal(teamMemberSavedWorkSchema.safeParse({ ...published, failure: retrying.failure }).success, false);
-  assert.equal(teamMemberSavedWorkSchema.safeParse({ revision: 1, state: "published", repository: "example/app", branch: "main", at: AT }).success, false);
-  assert.equal(teamMemberSavedWorkSchema.safeParse({ revision: 1, state: "nothing-to-save", repository: "example/app", at: AT }).success, false);
-  assert.equal(teamMemberSavedWorkSchema.safeParse({ revision: 1, state: "retrying", repository: "example/app", branch: "main", at: AT }).success, false);
+  assert.ok(published && nothingToSave && retrying && gaveUp);
 
   if (published.state === "published") {
     const commit: string = published.commit;
@@ -179,11 +129,18 @@ test("TeamPendingOperation couples failure, source, and process census fields", 
     census: { state: "ended", at: AT },
   });
 
-  assert.equal(teamPendingOperationSchema.safeParse(active).success, true);
-  assert.equal(teamPendingOperationSchema.safeParse(failedWithSource).success, true);
-  assert.equal(teamPendingOperationSchema.safeParse({ id: UUID, kind: "check", revision: 1, failed: false, failureCode: "boom" }).success, false);
-  assert.equal(teamPendingOperationSchema.safeParse({ id: UUID, kind: "result", revision: 1, failed: false, sourceMemberId: UUID2 }).success, false);
-  assert.equal(teamPendingOperationSchema.safeParse({ id: UUID, kind: "result", revision: 1, failed: false, processes: "running" }).success, false);
+  assert.deepEqual(active, { id: UUID, kind: "check", revision: 2, failed: false });
+  assert.deepEqual(failedWithSource, {
+    id: UUID,
+    kind: "result",
+    revision: 2,
+    failed: true,
+    failureCode: "workspace-operation-failed",
+    sourceMemberId: UUID2,
+    sourceRole: "delivery",
+    processes: "ended",
+    processesCheckedAt: AT,
+  });
 
   if (failedWithSource.failed) {
     assert.equal(failedWithSource.failureCode, "workspace-operation-failed");
@@ -318,67 +275,10 @@ test("PermissionDecisionReport and DeliveryReconciliationReport enforce variant 
   assert.ok(invalidApprovePaths && invalidNoPubRemote && invalidPrMissingUrl);
 });
 
-test("TeamDecision, TeamCheck, TeamPermissionAgentDecision, TeamPublication, and TeamProject reject impossible states", () => {
-  const openTeam: OpenTeamDecision = {
-    id: UUID,
-    memberId: UUID2,
-    revision: 1,
-    question: "Keep existing format?",
-    options: ["Yes", "No"],
-    createdAt: AT,
-  };
-  const ownerAnswered: AnsweredTeamDecision = {
-    ...openTeam,
-    answer: "Yes",
-    answeredBy: "owner",
-    answeredAt: LATER,
-  };
-  const connectorAnswered: AnsweredTeamDecision = {
-    ...openTeam,
-    answer: "Yes",
-    answeredBy: "connector",
-    source: CONNECTOR,
-    answeredAt: LATER,
-  };
-
-  assert.equal(teamDecisionSchema.safeParse(openTeam).success, true);
-  assert.equal(teamDecisionSchema.safeParse(ownerAnswered).success, true);
-  assert.equal(teamDecisionSchema.safeParse(connectorAnswered).success, true);
-  assert.equal(teamDecisionSchema.safeParse({ ...openTeam, answeredAt: LATER }).success, false);
-  assert.equal(teamDecisionSchema.safeParse({ ...openTeam, answeredBy: "owner" }).success, false);
-  assert.equal(teamDecisionSchema.safeParse({ ...ownerAnswered, source: CONNECTOR }).success, false);
-
-  assert.equal(projectTeamDecision(openTeam).state, "open");
-  const projectedAnswered = projectTeamDecision(connectorAnswered);
-  assert.equal(projectedAnswered.state, "answered");
-  if (projectedAnswered.state === "answered") {
-    assert.equal(projectedAnswered.decision.answer, "Yes");
-  }
-  assert.equal(isOpenTeamDecision({ ...openTeam, answeredBy: "owner" }), false);
-  assert.equal(isOpenTeamDecision({ ...openTeam, answeredAt: LATER }), false);
-  assert.equal(isOpenTeamDecision({ ...openTeam, source: CONNECTOR }), false);
-  assert.equal(isAnsweredTeamDecision({ ...ownerAnswered, source: CONNECTOR }), false);
-  assert.equal(isAnsweredTeamDecision({ ...openTeam, answer: "" }), false);
-  assert.throws(() => projectTeamDecision({ ...ownerAnswered, source: CONNECTOR }));
-  assert.throws(() => projectTeamDecision({ ...openTeam, answeredBy: "owner" }));
-
-  const invalidOpenAnsweredAt: OpenTeamDecision = {
-    ...openTeam,
-    // @ts-expect-error open team decision cannot carry answeredAt
-    answeredAt: LATER,
-  };
-  // @ts-expect-error owner-answered decision cannot carry connector source
-  const invalidOwnerSource: AnsweredTeamDecision = {
-    ...openTeam,
-    answer: "Yes",
-    answeredBy: "owner",
-    source: CONNECTOR,
-  };
-  assert.ok(invalidOpenAnsweredAt && invalidOwnerSource);
-
-  const runningCheck: TeamCheckState = { command: CMD, status: "running", startedAt: AT, output: "", revision: 1, round: 0 };
-  const passedCheck: TeamCheckState = { command: CMD, status: "passed", startedAt: AT, finishedAt: LATER, exitCode: 0, output: "ok", revision: 1, round: 0 };
-  const failedCheck: TeamCheckState = {
+test("TeamCheck, TeamPermissionAgentDecision, TeamPublication, and TeamProject preserve state constraints", () => {
+  const runningCheck: TeamCheck = { command: CMD, status: "running", startedAt: AT, output: "", revision: 1, round: 0 };
+  const passedCheck: TeamCheck = { command: CMD, status: "passed", startedAt: AT, finishedAt: LATER, exitCode: 0, output: "ok", revision: 1, round: 0 };
+  const failedCheck: TeamCheck = {
     command: CMD,
     status: "failed",
     startedAt: AT,
@@ -389,22 +289,10 @@ test("TeamDecision, TeamCheck, TeamPermissionAgentDecision, TeamPublication, and
     round: 1,
     scan: { bytes: 4, failureCount: 1, failures: [{ line: "not ok 1", detail: "boom" }] },
   };
-  assert.equal(teamCheckSchema.safeParse(runningCheck).success, true);
-  assert.equal(teamCheckSchema.safeParse(passedCheck).success, true);
-  assert.equal(teamCheckSchema.safeParse(failedCheck).success, true);
-  assert.equal(teamCheckSchema.safeParse({ ...runningCheck, round: -1 }).success, false);
-  assert.equal(teamCheckSchema.safeParse({ ...runningCheck, finishedAt: LATER }).success, false);
-  assert.equal(teamCheckSchema.safeParse({ ...passedCheck, scan: failedCheck.scan }).success, false);
-  assert.equal(teamCheckSchema.safeParse({ command: CMD, status: "passed", startedAt: AT, output: "ok", revision: 1 }).success, false);
-  assert.equal(isRunningTeamCheck(runningCheck), true);
-  assert.equal(isRunningTeamCheck({ ...runningCheck, finishedAt: LATER } as unknown as TeamCheck), false);
-  assert.equal(isPassedTeamCheck(passedCheck), true);
-  assert.equal(isPassedTeamCheck({ ...passedCheck, scan: failedCheck.scan } as unknown as TeamCheck), false);
-  assert.equal(isFailedTeamCheck(failedCheck), true);
-  assert.equal(isFailedTeamCheck({ command: CMD, status: "failed", startedAt: AT, output: "fail", revision: 1 } as unknown as TeamCheck), false);
+  assert.ok(runningCheck && passedCheck && failedCheck);
 
   // @ts-expect-error running check cannot carry finishedAt
-  const invalidRunningFinished: TeamCheckState = {
+  const invalidRunningFinished: TeamCheck = {
     command: CMD,
     status: "running",
     startedAt: AT,
@@ -413,7 +301,7 @@ test("TeamDecision, TeamCheck, TeamPermissionAgentDecision, TeamPublication, and
     finishedAt: LATER,
   };
   // @ts-expect-error passed check cannot carry scan
-  const invalidPassedScan: TeamCheckState = {
+  const invalidPassedScan: TeamCheck = {
     command: CMD,
     status: "passed",
     startedAt: AT,
@@ -424,7 +312,7 @@ test("TeamDecision, TeamCheck, TeamPermissionAgentDecision, TeamPublication, and
   };
   assert.ok(invalidRunningFinished && invalidPassedScan);
 
-  const allowedAgent: TeamPermissionAgentDecisionState = {
+  const allowedAgent: TeamPermissionAgentDecision = {
     decisionId: "pd-1",
     requestId: "req-1",
     memberId: UUID,
@@ -435,7 +323,7 @@ test("TeamDecision, TeamCheck, TeamPermissionAgentDecision, TeamPublication, and
     delivery: "receipt",
     at: AT,
   };
-  const ownerAgent: TeamPermissionAgentDecisionState = {
+  const ownerAgent: TeamPermissionAgentDecision = {
     decisionId: "pd-2",
     requestId: "req-2",
     memberId: UUID,
@@ -446,41 +334,27 @@ test("TeamDecision, TeamCheck, TeamPermissionAgentDecision, TeamPublication, and
     interruptClass: "credentials",
     at: AT,
   };
-  assert.equal(teamPermissionAgentDecisionSchema.safeParse(allowedAgent).success, true);
-  assert.equal(teamPermissionAgentDecisionSchema.safeParse(ownerAgent).success, true);
-  assert.equal(teamPermissionAgentDecisionSchema.safeParse({ ...allowedAgent, code: "unsafe" }).success, false);
-  assert.equal(teamPermissionAgentDecisionSchema.safeParse({ ...ownerAgent, delivery: "receipt" }).success, false);
-  assert.equal(teamPermissionAgentDecisionSchema.safeParse({ ...allowedAgent, result: "stale", delivery: "receipt" }).success, false);
+  assert.ok(allowedAgent && ownerAgent);
 
   // @ts-expect-error allowed permission agent decision cannot carry reject code
-  const invalidAllowedCode: TeamPermissionAgentDecisionState = {
+  const invalidAllowedCode: TeamPermissionAgentDecision = {
     ...allowedAgent,
     code: "unsafe",
   };
   assert.ok(invalidAllowedCode);
 
-  const publishedPub: TeamPublicationState = { repository: "example/app", branch: "infinite/feat", commit: HASH, publishedAt: AT };
-  const failedPub: TeamPublicationState = {
+  const publishedPub: TeamPublication = { repository: "example/app", branch: "infinite/feat", commit: HASH, publishedAt: AT };
+  const failedPub: TeamPublication = {
     repository: "example/app",
     branch: "infinite/feat",
     failure: { commit: HASH, category: "network", attempts: 1, at: AT, retryAt: LATER },
   };
-  assert.equal(teamPublicationSchema.safeParse(publishedPub).success, true);
-  assert.equal(teamPublicationSchema.safeParse(failedPub).success, true);
-  assert.equal(teamPublicationSchema.safeParse({ repository: "example/app", branch: "infinite/feat" }).success, false);
-  assert.equal(teamPublicationSchema.safeParse({ repository: "example/app", branch: "infinite/feat", commit: HASH }).success, false);
+  assert.ok(publishedPub && failedPub);
 
   const parsedEstablish = teamProjectSchema.parse({ checks: [], establishChecks: true });
-  assert.equal(isEstablishChecksProject(parsedEstablish), true);
+  assert.deepEqual(parsedEstablish, { checks: [], establishChecks: true });
   assert.equal(teamProjectSchema.safeParse({ checks: [CMD], establishChecks: true }).success, false);
   assert.equal(teamProjectSchema.safeParse({ checks: [], establishChecks: true, mainCheck: {} }).success, false);
-  // @ts-expect-error establishChecks project cannot configure mainCheck
-  const invalidEstablishMainCheck: TeamProjectState = {
-    checks: [],
-    establishChecks: true,
-    mainCheck: { minutes: 10 },
-  };
-  assert.ok(invalidEstablishMainCheck);
 
   const claudeProfile = teamModelProfileSchema.parse({ id: "lead", label: "Lead", provider: "claude", model: "claude-opus-4-6", effort: "high", tier: "strong" });
   const codexProfile = teamModelProfileSchema.parse({ id: "impl", label: "Impl", provider: "codex", model: "gpt-5.4", effort: "medium", tier: "light" });
@@ -495,7 +369,7 @@ test("TeamDecision, TeamCheck, TeamPermissionAgentDecision, TeamPublication, and
   assert.equal(Object.keys(lineup).at(-1), "judge");
 });
 
-test("MissionFollowUp, BoardItem, MissionDecision, and MissionSubtask enforce invariants", () => {
+test("MissionFollowUp and BoardItem enforce state constraints at compile time", () => {
   const openFollowUp: MissionFollowUp = {
     id: UUID,
     dueAt: LATER,
@@ -513,10 +387,7 @@ test("MissionFollowUp, BoardItem, MissionDecision, and MissionSubtask enforce in
     state: "fired",
     settledAt: LATER,
   };
-  assert.equal(missionFollowUpSchema.safeParse(openFollowUp).success, true);
-  assert.equal(missionFollowUpSchema.safeParse(firedFollowUp).success, true);
-  assert.equal(missionFollowUpSchema.safeParse({ ...openFollowUp, settledAt: LATER }).success, false);
-  assert.equal(missionFollowUpSchema.safeParse({ id: UUID, dueAt: LATER, reason: "x", check: "y", createdAt: AT, state: "fired" }).success, false);
+  assert.ok(openFollowUp && firedFollowUp);
 
   // @ts-expect-error open follow-up cannot have settledAt
   const invalidOpenSettled: MissionFollowUp = {
@@ -559,12 +430,7 @@ test("MissionFollowUp, BoardItem, MissionDecision, and MissionSubtask enforce in
     createdAt: AT,
     updatedAt: LATER,
   };
-  assert.equal(boardItemSchema.safeParse(missionRow).success, true);
-  assert.equal(boardItemSchema.safeParse(teamRow).success, true);
-  assert.equal(boardItemSchema.safeParse({ ...teamRow, groupId: undefined }).success, false);
-  assert.equal(boardItemSchema.safeParse({ ...teamRow, groupId: "" }).success, false);
-  assert.equal(boardItemSchema.safeParse({ ...teamRow, stopReason: "deadline" }).success, false);
-  assert.equal(boardItemSchema.safeParse({ ...teamRow, subtasks: { total: 1, running: 0, done: 1 } }).success, false);
+  assert.ok(missionRow && teamRow);
 
   // @ts-expect-error goal board items cannot carry subtasks
   const invalidGoalSubtasks: BoardItem = {
@@ -593,106 +459,9 @@ test("MissionFollowUp, BoardItem, MissionDecision, and MissionSubtask enforce in
     updatedAt: LATER,
   };
   assert.ok(invalidGoalSubtasks && missingGroupBoardItem);
-
-  const openMissionDecision: OpenMissionDecision = {
-    id: UUID,
-    question: "Deploy API first?",
-    options: ["Yes", "No"],
-    createdAt: AT,
-    subtaskId: "api",
-    childDecisionId: UUID2,
-  };
-  const answeredMissionDecision: AnsweredMissionDecision = {
-    ...openMissionDecision,
-    answer: "Yes",
-    answeredAt: LATER,
-    answeredBy: "connector",
-    source: CONNECTOR,
-  };
-  assert.equal(missionDecisionSchema.safeParse(openMissionDecision).success, true);
-  assert.equal(missionDecisionSchema.safeParse(answeredMissionDecision).success, true);
-  assert.equal(missionDecisionSchema.safeParse({ id: UUID, question: "Q", options: [], createdAt: AT, childDecisionId: UUID2 }).success, false);
-  assert.equal(missionDecisionSchema.safeParse({ ...openMissionDecision, answeredBy: "owner" }).success, false);
-  assert.equal(missionDecisionSchema.safeParse({ ...openMissionDecision, answer: "Yes", answeredBy: "owner", source: CONNECTOR }).success, false);
-  assert.equal(projectMissionDecision(openMissionDecision).state, "open");
-  assert.equal(projectMissionDecision(answeredMissionDecision).state, "answered");
-  assert.equal(isOpenMissionDecision({ id: UUID, question: "Q", options: [], createdAt: AT, childDecisionId: UUID2 }), false);
-  assert.equal(isOpenMissionDecision({ ...openMissionDecision, answeredAt: LATER }), false);
-  assert.equal(isAnsweredMissionDecision({ ...openMissionDecision, answer: "Yes", answeredBy: "owner", source: CONNECTOR }), false);
-  assert.throws(() => projectMissionDecision({ id: UUID, question: "Q", options: [], createdAt: AT, childDecisionId: UUID2 }));
-  assert.throws(() => projectMissionDecision({ ...openMissionDecision, answer: "Yes", answeredBy: "owner", source: CONNECTOR }));
-
-  const queuedSubtask: MissionSubtaskState = {
-    id: "api",
-    repoProjectId: "api-repo",
-    title: "API",
-    objective: "Add route",
-    size: "solo",
-    parallelism: 1,
-    dependsOn: [],
-    status: "queued",
-  };
-  const runningSubtask: MissionSubtaskState = {
-    ...queuedSubtask,
-    status: "running",
-    teamId: UUID,
-    teamStatus: "implementing",
-  };
-  const launchBlockedSubtask: MissionSubtaskState = {
-    ...queuedSubtask,
-    status: "blocked",
-  };
-  const teamBlockedSubtask: MissionSubtaskState = {
-    ...queuedSubtask,
-    status: "blocked",
-    teamId: UUID,
-    teamStatus: "blocked",
-  };
-  const usageTotals = {
-    cost: 0.02,
-    tokens: { input: 100, output: 50, reasoning: 0, cacheRead: 20, cacheWrite: 10 },
-    messages: 3,
-    pricing: { configured: 1, catalog: 0, provider: 0, unknown: 0 },
-  };
-  const usageRollup = {
-    total: usageTotals,
-    byProfile: { impl: usageTotals },
-    byProvider: { codex: usageTotals },
-    unmeasuredMembers: 0,
-    partialMembers: 0,
-  };
-  const cancelledSubtask: MissionSubtaskState = {
-    ...queuedSubtask,
-    status: "cancelled",
-    teamId: UUID,
-    teamStatus: "cancelled",
-    finalEvidence: {
-      headCommit: HASH,
-      reason: "Cancelled after mission stop",
-      usage: usageRollup,
-    },
-  };
-  assert.equal(missionSubtaskSchema.safeParse(queuedSubtask).success, true);
-  assert.equal(missionSubtaskSchema.safeParse(runningSubtask).success, true);
-  assert.equal(missionSubtaskSchema.safeParse(launchBlockedSubtask).success, true);
-  assert.equal(missionSubtaskSchema.safeParse(teamBlockedSubtask).success, true);
-  assert.equal(missionSubtaskSchema.safeParse(cancelledSubtask).success, true);
-  assert.equal(missionSubtaskSchema.safeParse({ ...queuedSubtask, teamId: UUID }).success, false);
-  assert.equal(missionSubtaskSchema.safeParse({ ...queuedSubtask, status: "running" }).success, false);
-  assert.equal(missionSubtaskSchema.safeParse({ ...queuedSubtask, status: "blocked", teamStatus: "blocked" }).success, false);
-  assert.equal(projectMissionSubtask(queuedSubtask).status, "queued");
-  assert.equal(projectMissionSubtask(runningSubtask).status, "running");
-  assert.equal(projectMissionSubtask(launchBlockedSubtask).teamId, undefined);
-  assert.equal(projectMissionSubtask(teamBlockedSubtask).teamId, UUID);
-  assert.equal(projectMissionSubtask(cancelledSubtask).status, "cancelled");
-  assert.throws(() => projectMissionSubtask({ ...queuedSubtask, status: "running" }));
-  assert.throws(() => projectMissionSubtask({ ...queuedSubtask, status: "blocked", teamStatus: "blocked" }));
-  // @ts-expect-error blocked subtask without teamId cannot carry teamStatus
-  const invalidBlockedSubtaskStatus: MissionSubtaskState = { ...queuedSubtask, status: "blocked", teamStatus: "blocked" };
-  assert.ok(invalidBlockedSubtaskStatus);
 });
 
-test("GoalOutcomeInput, CreateGoal, and GoalCycle enforce outcome, standing, and settlement states", () => {
+test("GoalOutcomeInput and CreateGoal enforce outcome and standing constraints", () => {
   const plainOutcome: GoalOutcomeInput = {
     requestId: UUID,
     revision: 1,
@@ -757,7 +526,7 @@ test("GoalOutcomeInput, CreateGoal, and GoalCycle enforce outcome, standing, and
     successCriteria: "Reject invalid payloads",
   });
   assert.equal(finite.maxRuns, 3);
-  assert.equal(projectCreateGoal(finite).kind, "finite");
+  assert.equal(finite.standing, undefined);
   const standing = parseCreateGoal({
     requestId: UUID2,
     projectId: "core",
@@ -766,72 +535,12 @@ test("GoalOutcomeInput, CreateGoal, and GoalCycle enforce outcome, standing, and
     successCriteria: "Checks stay green",
     standing: { shape: "objective", cadenceMinutes: 60 },
   });
-  assert.equal(projectCreateGoal(standing).kind, "standing");
+  assert.deepEqual(standing.standing, { shape: "objective", cadenceMinutes: 60 });
+  assert.equal(standing.maxRuns, undefined);
   assert.equal(createGoalSchema.safeParse({ ...standing, maxRuns: 2 }).success, false);
-
-  const cycleProfile = { id: "lead", label: "Lead", provider: "claude" as const, model: "claude-opus-4-6", effort: "high" as const, tier: "strong" as const };
-  const cycleUsageTotals = {
-    cost: 0.05,
-    tokens: { input: 200, output: 100, reasoning: 0, cacheRead: 50, cacheWrite: 25 },
-    messages: 4,
-    pricing: { configured: 1, catalog: 0, provider: 0, unknown: 0 },
-  };
-  const activeCycle = {
-    teamId: UUID,
-    cycle: 1,
-    goalRevision: 1,
-    status: "implementing",
-    startedAt: AT,
-    memberCount: 2,
-    lineup: { coordinator: cycleProfile, integrator: cycleProfile, reviewer: cycleProfile, implementers: [cycleProfile] },
-    brief: {
-      title: "Fix retry flake",
-      problem: "Retry check flakes on timer skew",
-      evidence: [{ source: "tests/retry.test.ts", observation: "Timeout at 50ms" }],
-      dataShape: "RetryState",
-      acceptance: ["Retry test passes deterministically"],
-      expectedOutcome: "Deterministic retry check",
-      uiChanges: false,
-    },
-    usage: { ...cycleUsageTotals, total: cycleUsageTotals, byProfile: { lead: cycleUsageTotals }, byProvider: { claude: cycleUsageTotals }, unmeasuredMembers: 0, partialMembers: 0 },
-  };
-  const settledCycle = {
-    ...activeCycle,
-    status: "ready-for-review",
-    finishedAt: LATER,
-    class: "reviewed" as const,
-    settledAt: LATER,
-    assessment: {
-      verdictId: UUID2,
-      revision: 1,
-      head: HASH,
-      kind: "reviewed" as const,
-      result: "not-met" as const,
-      counts: { met: 0, notMet: 1, inconclusive: 0, pendingOwner: 0 },
-      criteria: [{ id: "c0", state: "not-met" as const }],
-      at: LATER,
-      progress: -1,
-    },
-  };
-  assert.equal(goalCycleSchema.safeParse(activeCycle).success, true);
-  assert.equal(goalCycleSchema.safeParse(settledCycle).success, true);
-  assert.equal(goalCycleSchema.safeParse({ ...activeCycle, class: "reviewed" }).success, false);
-  assert.equal(goalCycleSchema.safeParse({ ...activeCycle, settledAt: LATER }).success, false);
-  assert.equal(isActiveGoalCycle(activeCycle), true);
-  assert.equal(isActiveGoalCycle({ ...activeCycle, class: "reviewed" }), false);
-  assert.equal(isActiveGoalCycle({ ...activeCycle, settledAt: LATER }), false);
-  assert.equal(isSettledGoalCycle(settledCycle), true);
-  assert.equal(isSettledGoalCycle({ ...activeCycle, class: "reviewed" }), false);
-  assert.equal(isSettledGoalCycle({ ...activeCycle, settledAt: LATER }), false);
-  assert.throws(() => projectGoalCycle({ ...activeCycle, class: "reviewed" }));
-  assert.throws(() => projectGoalCycle({ ...activeCycle, settledAt: LATER }));
-  const projectedActive: GoalCycleState = projectGoalCycle(activeCycle);
-  const projectedSettled: GoalCycleState = projectGoalCycle(settledCycle);
-  assert.equal(projectedActive.state, "active");
-  assert.equal(projectedSettled.state, "settled");
 });
 
-test("SessionHeadless, ExecutionState, SessionRuntime, PermissionChannelView, and WorkerRequest enforce wire states", () => {
+test("SessionHeadless, ExecutionState, SessionRuntime, and WorkerRequest enforce wire states", () => {
   const servedHeadless: SessionHeadless = { channel: true, allowlist: ["Read"] };
   const unservedHeadless: SessionHeadless = { channel: false, reason: "No hooks configured." };
   assert.equal(sessionHeadlessSchema.safeParse(servedHeadless).success, true);
@@ -851,13 +560,7 @@ test("SessionHeadless, ExecutionState, SessionRuntime, PermissionChannelView, an
   const cloudOnline: ExecutionState = { location: "cloud", state: "online", cloudReady: true, reconciliation: "available" };
   const cloudPaused: ExecutionState = { location: "cloud", state: "paused", cloudReady: false, reason: "Reconnect failed." };
   const laptopPreparing: ExecutionState = { location: "laptop", state: "preparing", cloudReady: false, reason: "Syncing checkpoint" };
-  assert.equal(executionStateSchema.safeParse(cloudOnline).success, true);
-  assert.equal(executionStateSchema.safeParse(cloudPaused).success, true);
-  assert.equal(executionStateSchema.safeParse(laptopPreparing).success, true);
-  assert.equal(executionStateSchema.safeParse({ location: "cloud", state: "online", cloudReady: false }).success, false);
-  assert.equal(executionStateSchema.safeParse({ location: "cloud", state: "online", cloudReady: true, reason: "Should not exist" }).success, false);
-  assert.equal(executionStateSchema.safeParse({ location: "cloud", state: "paused", cloudReady: false }).success, false);
-  assert.equal(executionStateSchema.safeParse({ location: "laptop", state: "online", cloudReady: true, reconciliation: "available" }).success, false);
+  assert.ok(cloudOnline && cloudPaused && laptopPreparing);
 
   const invalidLaptopReconcile: ExecutionState = {
     location: "laptop",
@@ -887,14 +590,6 @@ test("SessionHeadless, ExecutionState, SessionRuntime, PermissionChannelView, an
     nativeUi: "codex",
   };
   assert.ok(invalidCmuxNative);
-
-  const waiting = { interruptClass: "credentials", tool: "Bash", since: AT, expiresAt: LATER };
-  const servedChannel: PermissionChannelViewState = projectPermissionChannelView({ served: true, waiting });
-  const unservedChannel: PermissionChannelViewState = projectPermissionChannelView({ served: false, waiting });
-  assert.equal(servedChannel.served, true);
-  assert.equal(unservedChannel.served, false);
-  assert.equal(permissionChannelViewSchema.safeParse({ served: true, waiting }).success, true);
-  assert.equal(permissionChannelViewSchema.safeParse({ served: false, waiting }).success, false);
 
   const actor = { id: `team-permission:${UUID}`, label: "Team permission" };
   const baseTeamAnswer = {

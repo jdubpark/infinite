@@ -29,6 +29,7 @@ import {
 import { useApi, ago, ApiError, isControlRefusal, isMissionManaged, missionManagedLine, names, pendingLabel, postDecisionAnswer, readSessions, sourceLabel, type Me, type ProjectDetail, type ProjectSourceStatus, type ProjectSyncStatus, type Session, type LogEvent } from "./api";
 import { clearDrafts, readDraft, settleDraft, useSessionDraft, writeDraft, type PendingInput } from "./drafts";
 import { creations, lifecycles } from "./requests";
+import { ProjectContextEditor } from "./project-context";
 import { MachinePicker, MachineProvider, useMachines } from "./machines";
 import { Conversation, ProjectFiles, PromptDecision, SessionLifecycle } from "./session-extras";
 import { DictationNotice, MicButton, useDictation } from "./dictation";
@@ -870,7 +871,7 @@ function SessionView({
         {tab === "chat" ? <Conversation id={id} /> : tab === "files" ? <ProjectFiles id={id} online={connected && view.fresh} /> : tab === "terminal" ? (
           <TerminalView id={id} readOnly={managedLocked} terminalSize={session.terminalSize} />
         ) : tab === "context" ? (
-          <Context session={session} me={me} connected={connected && view.fresh} />
+          <ProjectContextEditor session={session} me={me} connected={connected && view.fresh} />
         ) : (
           <div className="catchup">
             {session.attention?.now && <div className="attention-summary"><strong>{sessionStatus(session)}</strong><p>{session.attention.now}</p></div>}
@@ -1021,89 +1022,6 @@ function SessionView({
           </>
         )}
       </div>
-    </div>
-  );
-}
-function Context({
-  session,
-  me,
-  connected,
-}: {
-  session: Session;
-  me: Me;
-  connected: boolean;
-}) {
-  const api = useApi();
-  const [context, setContext] = useState<{ version: number; text: string; binding?: "review-required" }>({ version: 0, text: "" });
-  const [message, setMessage] = useState("");
-  const [busy, setBusy] = useState(false);
-  useEffect(() => {
-    api<typeof context>(
-      `/projects/${session.projectId}/context`,
-    )
-      .then(setContext)
-      .catch(() => setMessage("Could not load project context."));
-  }, [session.projectId]);
-  async function save(e: React.FormEvent) {
-    e.preventDefault();
-    setBusy(true);
-    setMessage("");
-    try {
-      const next = await api<typeof context>(
-        `/projects/${session.projectId}/context`,
-        { text: context.text, expectedVersion: context.version },
-        "PUT",
-      );
-      setContext(next);
-      setMessage(
-        "Saved for new sessions. Send changes explicitly to an existing session.",
-      );
-    } catch (e) {
-      setMessage((e as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  }
-  return (
-    <div className="context-view">
-      <h2>What this session started with</h2>
-      <p className="quiet">
-        Project context v{session.contextVersion}. Each provider retains its own
-        native conversation.
-      </p>
-      <pre>{session.context || "No shared project context was supplied."}</pre>
-      {session.initialPrompt && (
-        <>
-          <h3>First request</h3>
-          <pre>{session.initialPrompt}</pre>
-        </>
-      )}
-      <form onSubmit={save}>
-        <label htmlFor="shared-context">
-          Shared project context{" "}
-          <span className="quiet">v{context.version}</span>
-        </label>
-        <p className="quiet">
-          Context stays in this project unless the owner explicitly links another project.
-          Saving does not rewrite running conversations.
-        </p>
-        {context.binding === "review-required" && <p role="status">The saved context belongs to an unverified or changed codebase. Enter context for this project and save it before starting a session.</p>}
-        <textarea
-          id="shared-context"
-          rows={8}
-          value={context.text}
-          disabled={me.role !== "owner" || busy}
-          onChange={(e) => setContext({ ...context, text: e.target.value })}
-          maxLength={24000}
-        />
-        {me.role === "owner" && (
-          <button className="primary" disabled={!connected || busy}>
-            Save context
-            <Check size={16} />
-          </button>
-        )}
-        {message && <p role="status">{message}</p>}
-      </form>
     </div>
   );
 }

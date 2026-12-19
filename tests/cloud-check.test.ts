@@ -513,7 +513,8 @@ test("an EAS cloud build runs only package build scripts directly, and nothing e
   const dir = mkdtempSync(join(tmpdir(), "eas-build-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const base = { PATH: process.env.PATH ?? "", HOME: dir };
-  const run = (env: Record<string, string>) => spawnSync("python3", [client, "--npm-script", "printf 'built %s\\n' \"$0\"", "--", "x"], { cwd: dir, env: { ...base, ...env }, encoding: "utf8" });
+  const wrapper = fileURLToPath(new URL("../scripts/cloud-npm.sh", import.meta.url));
+  const run = (env: Record<string, string>) => spawnSync("/bin/sh", [wrapper, "printf 'built %s\\n' \"$0\"", "x"], { cwd: dir, env: { ...base, ...env }, encoding: "utf8" });
   const eas = { EAS_BUILD: "true", EAS_BUILD_RUNNER: "eas-build", EAS_BUILD_GIT_COMMIT_HASH: "abc123" };
 
   const built = run({ ...eas, npm_lifecycle_event: "build" });

@@ -785,18 +785,6 @@ def standing_runner() -> bool:
     )
 
 
-def eas_cloud_build() -> bool:
-    return os.environ.get("EAS_BUILD") == "true" and os.environ.get("EAS_BUILD_RUNNER") == "eas-build"
-
-
-def run_eas_package_build(script: str, argv: list[str]) -> None:
-    event = os.environ.get("npm_lifecycle_event")
-    if event != "build":
-        raise RuntimeError("an EAS cloud build may run only package build scripts")
-    print(f"EAS BUILD event={event} commit={os.environ.get('EAS_BUILD_GIT_COMMIT_HASH', 'unknown')}", flush=True)
-    os.execvp("sh", ["sh", "-c", script + ' "$@"', event, *argv])
-
-
 def run_standing_build(root: Path, script: str, event: str, argv: list[str]) -> None:
     pins = json.loads(toolchain_pin(root))
     for tool, expected in (("node", "v" + pins["node"]), ("npm", pins["npm"])):
@@ -824,13 +812,6 @@ def main() -> int:
         argv = argv[1:]
     if any("\x00" in item for item in argv):
         parser.error("command arguments cannot contain NUL")
-
-    if args.npm_script is not None and eas_cloud_build() and not args.runner:
-        try:
-            run_eas_package_build(args.npm_script, argv)
-        except (OSError, RuntimeError) as error:
-            print(f"cloud-check: {error}", file=sys.stderr)
-            return 2
 
     try:
         root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel").decode().strip()).resolve()

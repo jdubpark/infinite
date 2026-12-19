@@ -59,11 +59,12 @@ test("project context and links bind to the verified company and repository once
     },
   });
   const contexts = new ProjectContexts(config, key, () => guard.workspaceBindings());
+  const save = (id: string, text: string, version: number) => contexts.setContext(id, text, version, contexts.context(id).bindingId);
 
-  contexts.setContext("alpha", "alpha private marker", 0);
-  contexts.setContext("beta", "beta private marker", 0);
-  contexts.setContext("gamma", "gamma private marker", 0);
-  contexts.setContext("outside", "outside local marker", 0);
+  save("alpha", "alpha private marker", 0);
+  save("beta", "beta private marker", 0);
+  save("gamma", "gamma private marker", 0);
+  save("outside", "outside local marker", 0);
   const listing = new Manager({
     port: 0, origin: "http://127.0.0.1", keyFile: join(root, "key"), stateDir: config.stateDir, runDir: join(root, "run"),
     environment: "local", enableDemo: false, maxSessions: 8, agents: {}, tokens: [], projects,
@@ -71,7 +72,11 @@ test("project context and links bind to the verified company and repository once
   await listing.list();
   const reopened = new ProjectContexts(config, key, guard.workspaceBindings);
   assert.equal(reopened.context("alpha").text, "alpha private marker", "a read-only manager cannot revoke the serving host's context enrollment");
-  contexts.setContext("local-repo", "owner repository context", 0);
+  const alphaBindingId = contexts.context("alpha").bindingId;
+  assert.equal(reopened.context("alpha").bindingId, alphaBindingId, "a reloaded manager derives the same binding ID");
+  assert.match(alphaBindingId, /^[A-Za-z0-9_-]{43}$/);
+  assert.ok(!alphaBindingId.includes(alphaPath) && !alphaBindingId.includes("example/alpha"), "the binding ID reveals no path or repository");
+  save("local-repo", "owner repository context", 0);
   contexts.setLinks("alpha", { expectedVersion: 0, links: [
     { projectId: "beta", relationship: "Uses the API" }, { projectId: "gamma", relationship: "Uses the events" },
   ] });
@@ -109,18 +114,22 @@ test("project context and links bind to the verified company and repository once
   const staleContext = contexts.context("alpha");
   assert.equal(staleContext.text, "", "same project ID and canonical path do not preserve text across repository identities");
   assert.equal("binding" in staleContext ? staleContext.binding : undefined, "review-required");
-  assert.equal(contexts.setContext("alpha", "reviewed replacement context", staleContext.version).version, 2);
+  assert.notEqual(staleContext.bindingId, alphaBindingId, "a repository change at the same root and version changes the binding ID");
+  assert.equal(contexts.setContext("alpha", "reviewed replacement context", staleContext.version, staleContext.bindingId).version, 2);
 
   calls.clear();
   assert.equal(contexts.context("local-repo").text, "owner repository context");
   assert.equal(calls.size, 0, "an unchanged Slack company keeps unpinned reads free of Git scans");
+  const outsideBeforeCompany = contexts.context("outside").bindingId;
   intake.slack!.teamId = "T999";
   assert.equal(contexts.context("alpha").text, "", "a different company cannot read the prior binding");
-  assert.equal(contexts.context("outside").text, "", "a different Slack company cannot read even an unpinned project's prior context");
-  assert.equal(contexts.setContext("outside", "reviewed team context", 1).version, 2, "an owner can explicitly save for the current company");
+  const outsideAfterCompany = contexts.context("outside");
+  assert.equal(outsideAfterCompany.text, "", "a different Slack company cannot read even an unpinned project's prior context");
+  assert.notEqual(outsideAfterCompany.bindingId, outsideBeforeCompany, "a company change alone changes the binding ID of an unpinned project");
+  assert.equal(save("outside", "reviewed team context", 1).version, 2, "an owner can explicitly save for the current company");
   calls.clear();
   assert.equal(contexts.context("local-repo").text, "", "team replacement revokes unpinned repository notes");
-  contexts.setContext("local-repo", "reviewed local repository context", 1);
+  save("local-repo", "reviewed local repository context", 1);
   const localRepository = contexts.context("local-repo");
   assert.equal(localRepository.text, "reviewed local repository context");
   assert.equal(calls.size, 0, "an unpinned project does not trigger whole-workspace Git verification");
@@ -128,20 +137,23 @@ test("project context and links bind to the verified company and repository once
   const reenrolled = contexts.context("local-repo");
   assert.equal(reenrolled.text, "", "owner re-enrollment to a different configured repository revokes same-path context");
   assert.equal("binding" in reenrolled ? reenrolled.binding : undefined, "review-required");
+  assert.notEqual(reenrolled.bindingId, localRepository.bindingId, "a changed source repository changes the binding ID");
   assert.equal(calls.size, 0, "unscoped owner repository identity uses config without Git scans");
+  const alphaBeforeUnpin = contexts.context("alpha").bindingId;
   intake.slack!.organizationScope!.workspaces = intake.slack!.organizationScope!.workspaces!.filter(pin => pin.projectId !== "alpha");
   assert.equal(contexts.context("alpha").text, "", "removing the pin cannot turn a scoped record into local context");
   intake.slack!.organizationScope!.workspaces.push({ projectId: "alpha", path: alphaPath, repository: alpha.source!.repository });
   const repinned = contexts.context("alpha");
   assert.equal(repinned.text, "", "removing and restoring the exact pin still requires explicit review");
   assert.equal("binding" in repinned ? repinned.binding : undefined, "review-required");
+  assert.notEqual(repinned.bindingId, alphaBeforeUnpin, "restoring the same pin starts a new project generation and changes the binding ID");
   calls.clear();
   assert.equal(contexts.context("outside").text, "reviewed team context", "an unchanged Slack company retains explicitly reviewed unpinned context");
   assert.equal(calls.size, 0, "an unchanged Slack company keeps unpinned reads free of Git scans");
   intake.slack = undefined;
   assert.equal(contexts.context("alpha").text, "", "disabling Slack cannot revive the former scoped binding");
   assert.equal(contexts.context("outside").text, "", "disabling Slack revokes the former company's unpinned context");
-  assert.equal(contexts.setContext("outside", "reviewed Slack-free context", 2).version, 3);
+  assert.equal(save("outside", "reviewed Slack-free context", 2).version, 3);
   intake.slack = intakeConfigSchema.parse({
     linear: { teamIds: [randomUUID()], creatorId: randomUUID(), label: "work" }, mission: { groupId: "workspace" },
     slack: { teamId: "T999", ownerUserId: "U000", appTokenFile: join(root, "app"), botTokenFile: join(root, "bot"),
@@ -153,7 +165,13 @@ test("project context and links bind to the verified company and repository once
   const incomplete = contexts.context("outside");
   assert.equal(incomplete.text, "", "an incomplete Slack app cannot use local context");
   assert.equal("binding" in incomplete ? incomplete.binding : undefined, "review-required");
-  assert.throws(() => contexts.setContext("outside", "unverified save", incomplete.version), /enrollment could not be verified/);
+  assert.throws(() => contexts.setContext("outside", "unverified save", incomplete.version, incomplete.bindingId), /enrollment could not be verified/);
+  intake.slack!.appTokenFile = tokenFile;
+  contexts.context("outside");
+  intake.slack!.appTokenFile = "";
+  const incompleteAgain = contexts.context("outside");
+  assert.equal("binding" in incompleteAgain ? incompleteAgain.binding : undefined, "review-required");
+  assert.notEqual(incompleteAgain.bindingId, incomplete.bindingId, "an unverified enrollment that was verified in between gets a new binding ID");
   intake.slack!.appTokenFile = tokenFile;
   intake.slack = undefined;
 
@@ -161,8 +179,8 @@ test("project context and links bind to the verified company and repository once
   const ownerBeta = { id: "owner-beta", name: "Owner Beta", path: join(root, "owner-beta"), source: { mode: "github" as const, repository: "example/owner-beta", baseBranch: "main" } };
   mkdirSync(ownerAlpha.path); mkdirSync(ownerBeta.path);
   config.projects.push(ownerAlpha, ownerBeta);
-  contexts.setContext(ownerAlpha.id, "owner alpha", 0);
-  contexts.setContext(ownerBeta.id, "owner beta", 0);
+  save(ownerAlpha.id, "owner alpha", 0);
+  save(ownerBeta.id, "owner beta", 0);
   contexts.setLinks(ownerAlpha.id, { expectedVersion: 0, links: [{ projectId: ownerBeta.id, relationship: "Shares an interface" }] });
   assert.match(contexts.snapshot(ownerAlpha.id).text, /owner beta/);
   ownerBeta.source.repository = "example/owner-beta-reenrolled";
@@ -209,7 +227,8 @@ test("project context is isolated, linked explicitly in one direction, and revok
     api(`/projects/${project}/context-links`, role, { expectedVersion, links: values }, {}, "PUT");
   try {
     for (const name of ["alpha", "beta", "gamma"]) {
-      assert.equal((await api(`/projects/${name}/context`, "owner", { text: `${name}-private-marker`, expectedVersion: 0 }, {}, "PUT")).status, 200);
+      const current = await api(`/projects/${name}/context`);
+      assert.equal((await api(`/projects/${name}/context`, "owner", { text: `${name}-private-marker`, expectedVersion: 0, expectedBindingId: current.body.bindingId }, {}, "PUT")).status, 200);
     }
     assert.equal((await launch("alpha")).context, "alpha-private-marker");
     assert.equal((await launch("alias")).context, "", "same directory does not authorize sharing");
@@ -238,6 +257,7 @@ test("project context is isolated, linked explicitly in one direction, and revok
     assert.equal((await links("alpha", 2, [{ projectId: "missing", relationship: "Unknown" }])).status, 404);
     assert.equal((await links("alpha", 2, [{ projectId: "alpha", relationship: "Self" }])).status, 400);
 
+    const beforeMove = await api("/projects/alpha/context");
     await host.stopApi();
     const configFile = join(host.root, "config.json");
     const config = JSON.parse(readFileSync(configFile, "utf8"));
@@ -250,7 +270,8 @@ test("project context is isolated, linked explicitly in one direction, and revok
     const withheld = await api("/projects/alpha/context");
     assert.equal(withheld.body.binding, "review-required");
     assert.equal(withheld.body.text, "", "a changed codebase cannot read the old project text");
-    assert.equal((await api("/projects/alpha/context", "owner", { text: "reviewed-new-context", expectedVersion: withheld.body.version }, {}, "PUT")).status, 200);
+    assert.notEqual(withheld.body.bindingId, beforeMove.body.bindingId, "moving the project to another checkout changes the binding ID");
+    assert.equal((await api("/projects/alpha/context", "owner", { text: "reviewed-new-context", expectedVersion: withheld.body.version, expectedBindingId: withheld.body.bindingId }, {}, "PUT")).status, 200);
     const staleLinks = JSON.parse((await exec(process.execPath, [...cli, "repo", "links", "--project", "alpha"])).stdout);
     assert.equal(staleLinks.binding, "review-required");
     await exec(process.execPath, [...cli, "repo", "unlink", "beta", "--project", "alpha"]);
@@ -269,8 +290,21 @@ test("HTTP and Manager withhold same-path context after owner GitHub re-enrollme
     writeFileSync(configFile, JSON.stringify(config));
     await host.start();
 
-    const saved = await host.fetchApi("/projects/rehearsal/context", "owner", { text: contextMarker, expectedVersion: 0 }, {}, "PUT");
+    const first = await host.fetchApi("/projects/rehearsal/context");
+    const oldBindingId = first.body.bindingId;
+    assert.equal(typeof oldBindingId, "string");
+    assert.ok(!oldBindingId.includes(host.root) && !oldBindingId.includes("example/original"), "the binding ID reveals no path or repository");
+    const contextUrl = "/projects/rehearsal/context";
+    const missingId = await host.fetchApi(contextUrl, "owner", { text: contextMarker, expectedVersion: 0 }, {}, "PUT");
+    assert.equal(missingId.status, 400, "a save without expectedBindingId is rejected");
+    assert.equal((await host.fetchApi(contextUrl)).body.version, 0);
+    const saved = await host.fetchApi(contextUrl, "owner", { text: contextMarker, expectedVersion: 0, expectedBindingId: oldBindingId }, {}, "PUT");
     assert.equal(saved.status, 200);
+    assert.equal(saved.body.bindingId, oldBindingId);
+    const staleVersion = await host.fetchApi(contextUrl, "owner", { text: "stale version", expectedVersion: 0, expectedBindingId: oldBindingId }, {}, "PUT");
+    assert.equal(staleVersion.status, 409);
+    assert.equal(staleVersion.body.error, "Context changed on another device. Reload before saving.");
+    assert.equal(staleVersion.body.code, undefined, "a version conflict keeps its existing response shape");
     const firstLaunch = await host.fetchApi("/sessions", "owner", request());
     assert.equal(firstLaunch.status, 201, JSON.stringify(firstLaunch.body));
     assert.equal(firstLaunch.body.context, contextMarker, "a verified same-project launch receives the saved owner note");
@@ -285,11 +319,24 @@ test("HTTP and Manager withhold same-path context after owner GitHub re-enrollme
     const visible = await host.fetchApi("/projects/rehearsal/context");
     assert.equal(visible.body.text, "", "HTTP never discloses text from the previous repository");
     assert.equal(visible.body.binding, "review-required");
+    assert.notEqual(visible.body.bindingId, oldBindingId, "owner re-enrollment changes the binding ID");
+    const sealedFile = join(host.root, "state", "contexts", "rehearsal.sealed");
+    const sealedBefore = readFileSync(sealedFile);
+    const staleBinding = await host.fetchApi(contextUrl, "owner", { text: contextMarker, expectedVersion: visible.body.version, expectedBindingId: oldBindingId }, {}, "PUT");
+    assert.equal(staleBinding.status, 409);
+    assert.equal(staleBinding.body.code, "context-binding-changed");
+    assert.equal(staleBinding.body.error, "This project was re-enrolled. Your draft was not saved.");
+    assert.deepEqual(readFileSync(sealedFile), sealedBefore, "a refused save writes nothing");
+    const afterRefusal = await host.fetchApi(contextUrl);
+    assert.equal(afterRefusal.body.version, visible.body.version);
+    assert.equal(afterRefusal.body.text, "");
     const blockedLaunch = await host.fetchApi("/sessions", "owner", request());
     assert.equal(blockedLaunch.status, 409, "Manager refuses to construct a worker launch with stale context");
     assert.doesNotMatch(JSON.stringify(blockedLaunch.body), new RegExp(contextMarker));
     const sessions = await host.fetchApi("/sessions");
     assert.deepEqual(sessions.body.sessions.map((session: any) => session.id), [launchedId], "the rejected request creates no worker session");
+    const resaved = await host.fetchApi(contextUrl, "owner", { text: "reviewed replacement note", expectedVersion: visible.body.version, expectedBindingId: visible.body.bindingId }, {}, "PUT");
+    assert.equal(resaved.status, 200, "the current binding ID lets the owner save for the new repository");
   } finally { await host.stop(); }
 });
 
@@ -304,7 +351,7 @@ test("workspace enrollment bounds saved context links on reads and writes in bot
   const config = { projects, stateDir: join(root, "state") };
   const key = randomBytes(32);
   const prior = new ProjectContexts(config, key);
-  for (const { id } of projects) prior.setContext(id, id + " context", 0);
+  for (const { id } of projects) prior.setContext(id, id + " context", 0, prior.context(id).bindingId);
   const link = (projectId: string) => ({ projectId, relationship: "uses " + projectId });
   prior.setLinks("alpha", { expectedVersion: 0, links: [link("beta"), link("outside")] });
   prior.setLinks("outside", { expectedVersion: 0, links: [link("alpha")] });
@@ -319,8 +366,9 @@ test("workspace enrollment bounds saved context links on reads and writes in bot
   });
   const bindings = new Map(["alpha", "beta"].map(id => [id, { companyId: "company-a", repositoryId: `repo:${id}` }]));
   const scoped = new ProjectContexts({ ...config, intake }, key, () => bindings);
-  for (const id of ["alpha", "beta"]) scoped.setContext(id, `${id} context`, 1);
-  scoped.setContext("outside", "reviewed outside context", 1);
+  const scopedId = (id: string) => scoped.context(id).bindingId;
+  for (const id of ["alpha", "beta"]) scoped.setContext(id, `${id} context`, 1, scopedId(id));
+  scoped.setContext("outside", "reviewed outside context", 1, scopedId("outside"));
   assert.equal(scoped.listLinks("alpha").binding, "review-required", "unscoped historical relationships require an explicit relink");
   scoped.setLinks("alpha", { expectedVersion: 1, links: [link("beta")] });
   scoped.setLinks("outside", { expectedVersion: 1, links: [] });
@@ -344,4 +392,47 @@ test("workspace enrollment bounds saved context links on reads and writes in bot
   assert.equal(scoped.snapshot("alpha").text, "alpha context", "a revoked target relationship does not block the source launch");
   scoped.setLinks("alpha", { expectedVersion: 2, links: [] });
   assert.equal(scoped.snapshot("alpha").text, "alpha context");
+});
+
+test("a context save is refused when the repository binding changed since the editor read it", t => {
+  const root = mkdtempSync(join(tmpdir(), "context-binding-guard-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, "alpha");
+  mkdirSync(path);
+  const projects = [{ id: "alpha", name: "Alpha", path }];
+  const intake = intakeConfigSchema.parse({
+    linear: { teamIds: [randomUUID()], creatorId: randomUUID(), label: "work" },
+    mission: { groupId: "work" },
+    slack: {
+      teamId: "T000", ownerUserId: "U000", appTokenFile: join(root, "app"), botTokenFile: join(root, "bot"),
+      organizationScope: { workspaces: [{ projectId: "alpha", path, repository: "example/alpha" }] },
+    },
+  });
+  const stateDir = join(root, "state");
+  const bindings = new Map([["alpha", { companyId: "company-a", repositoryId: "repo:alpha" }]]);
+  const contexts = new ProjectContexts({ stateDir, projects, intake }, randomBytes(32), () => bindings);
+  const files = [join(stateDir, "project-context-projects", "alpha.sealed"), join(stateDir, "contexts", "alpha.sealed")];
+  const snapshotFiles = () => files.map(file => readFileSync(file));
+  const refused = (status: number, code?: string) => (error: unknown) => (error as { status?: number }).status === status && (error as { code?: string }).code === code;
+
+  const id0 = contexts.context("alpha").bindingId;
+  assert.equal(contexts.setContext("alpha", "first note", 0, id0).bindingId, id0, "a matching binding saves and returns the same ID");
+  assert.equal(contexts.context("alpha").bindingId, id0);
+
+  bindings.set("alpha", { companyId: "company-a", repositoryId: "repo:other" });
+  const id1 = contexts.context("alpha").bindingId;
+  assert.notEqual(id1, id0, "a different verified repository changes the ID at the same root and generations");
+  const version = contexts.context("alpha").version;
+
+  intake.slack!.organizationScope!.workspaces![0]!.repository = "example/other";
+  const before = snapshotFiles();
+  assert.throws(() => contexts.setContext("alpha", "unverified", version, id1), refused(403));
+  assert.deepEqual(snapshotFiles(), before, "an unrecorded enrollment change is refused without minting an epoch");
+  const id2 = contexts.context("alpha").bindingId;
+  assert.notEqual(id2, id1);
+  const recorded = snapshotFiles();
+  assert.throws(() => contexts.setContext("alpha", "stale binding", version, id1), refused(409, "context-binding-changed"));
+  assert.deepEqual(snapshotFiles(), recorded, "a stale binding ID writes nothing");
+  assert.equal(contexts.setContext("alpha", "reviewed note", version, id2).version, version + 1);
+  assert.throws(() => contexts.setContext("alpha", "stale version", version, id2), refused(409));
 });

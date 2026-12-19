@@ -2,6 +2,7 @@ import { readFileSync, realpathSync, statSync } from "node:fs";
 import { resolve, relative, isAbsolute } from "node:path";
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import { FEED_SPEEDS } from "@infinite/attention/feed";
 import { agentProfileSchema, hostUsesSplitIdentity, missingTeamExecutionIdentity, profileUsesSplitIdentity, type Config } from "./types.js";
 import { assertRunnerDeployment, parseDeployment, runtimeSecurity } from "./deployment.js";
 import { machineIdentity } from "./machine.js";
@@ -29,6 +30,23 @@ export const usageConfigSchema = z.object({
 }).strict();
 export type UsageConfig = z.infer<typeof usageConfigSchema>;
 export const machineLabelSchema = z.string().trim().min(1).max(80);
+
+export const DEFAULT_FEED_TURNS_PER_HOUR = 60;
+export const feedConfigSchema = z.object({
+  enabled: z.boolean().optional(),
+  speed: z.enum(FEED_SPEEDS).optional(),
+  model: z.string().trim().min(1).max(100).optional(),
+  apiKeyFile: z.string().refine(isAbsolute, "Feed key file must be absolute").optional(),
+  baseUrl: z.url().refine(value => {
+    if (!URL.canParse(value)) return false;
+    const url = new URL(value);
+    const local = url.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
+    return (local || url.protocol === "https:") && !url.username && !url.password && !url.search && !url.hash;
+  }, "Use an HTTPS feed endpoint or HTTP on loopback").optional(),
+  maxRepliesPerThread: z.number().int().min(1).max(100).optional(),
+  maxTurnsPerHour: z.number().int().positive().default(DEFAULT_FEED_TURNS_PER_HOUR),
+}).strict();
+export type FeedConfig = z.input<typeof feedConfigSchema>;
 
 const fusePeriodCeilingsSchema = z.object({
   tokens: z.number().int().min(1).max(1_000_000_000).optional(),
@@ -96,6 +114,7 @@ const schema = z
     source: z.object({ mirrorDir: z.string().refine(isAbsolute).optional(), refreshMinutes: z.number().int().min(1).max(1440).optional(), remoteOverrides: z.record(z.string(), z.string()).optional() }).strict().optional(),
     github: z.object({ reviewFeedback: reviewFeedbackConfigSchema.optional() }).strict().optional(),
     eval: evalHostSchema.optional(),
+    feed: feedConfigSchema.optional(),
     summaries: z.object({
       model: z.string().min(1).max(100),
       apiKeyFile: z.string().refine(isAbsolute, "Summary key file must be absolute"),
@@ -306,6 +325,8 @@ export function readConfig(file: string): { config: Config; key: Buffer } {
   validateSpritesTokenPath(config);
   validateMcpCredentials(config);
   validateIntakeConfig(config);
+  if (config.feed?.apiKeyFile)
+    assertPrivateCredentialFile(config, config.feed.apiKeyFile, "Feed key file must be private (0600) and outside runtime state and project workspaces");
   assertRunnerDeployment(config);
   for (const path of [
     config.stateDir,

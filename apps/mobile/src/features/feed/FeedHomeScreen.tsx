@@ -1,0 +1,783 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  ActivityIndicator,
+  FlatList,
+  Pressable,
+  RefreshControl,
+  StyleSheet,
+  Text,
+  View,
+} from "react-native";
+import { useIsFocused, useRouter } from "expo-router";
+import {
+  type FeedCreatePostRequest,
+  type FeedLinkedEntity,
+  type FeedPostView,
+  type FeedProfile,
+  type FeedProfileActionKind,
+  type FeedTab,
+} from "@infinite/attention/feed";
+import { connectionKey, type Connection } from "../../api/client";
+import { useClock } from "../../api/useClock";
+import { FeedComposeModal } from "./FeedComposeModal";
+import type { FeedDecisionAnswerPayload } from "./FeedDecisionCard";
+import {
+  BellIcon,
+  ComposeIcon,
+  FeedMarkIcon,
+  PauseIcon,
+  PlayIcon,
+  RepostIcon,
+  SearchIcon,
+  ShareLinkIcon,
+} from "./icons";
+import {
+  ActionSheetModal,
+  FeedAvatar,
+  ReceiptBanner,
+  UnsupportedFeedView,
+  confirmProfilePauseResume,
+  linkedEntityLabel,
+  openLinkedEntity,
+  type FeedSheetAction,
+} from "./parts";
+import { SwarmArenaSheet } from "./SwarmArenaSheet";
+import { feedTheme } from "./theme";
+import { TweetCard } from "./TweetCard";
+import { useFeedTimeline } from "./useFeed";
+import { useProfileActions, useReceiptNotice } from "./useFeedShared";
+
+const HOME_TABS: { key: FeedTab; label: string }[] = [
+  { key: "for-you", label: "For You" },
+  { key: "following", label: "Following" },
+  { key: "fights", label: "Fights" },
+];
+
+export function FeedHomeScreen({ connection }: { connection: Connection }) {
+  const router = useRouter();
+  const machine = connectionKey(connection);
+  const focused = useIsFocused();
+  const clock = useClock(15_000, focused);
+  const listRef = useRef<FlatList<FeedPostView>>(null);
+
+  const [tab, setTab] = useState<FeedTab>("for-you");
+  const [composeOpen, setComposeOpen] = useState(false);
+  const [replyTarget, setReplyTarget] = useState<FeedPostView | null>(null);
+  const [quoteTarget, setQuoteTarget] = useState<FeedPostView | null>(null);
+  const [arenaOpen, setArenaOpen] = useState(false);
+  const [repostSheetPost, setRepostSheetPost] = useState<FeedPostView | null>(null);
+  const [moreSheetPost, setMoreSheetPost] = useState<FeedPostView | null>(null);
+  const [answeringPostId, setAnsweringPostId] = useState<string | null>(null);
+  const { busyProfiles, runProfileAction } = useProfileActions();
+
+  const feed = useFeedTimeline(connection, tab);
+  const receipt = useReceiptNotice();
+  const activeTabRef = useRef<FeedTab>(tab);
+  const wasFocusedRef = useRef(focused);
+  const canMutate = feed.role !== undefined && feed.role !== "viewer" && feed.online && !feed.stale;
+
+  useEffect(() => {
+    activeTabRef.current = tab;
+  }, [tab]);
+
+  const { revalidate, engage, answerDecision, profileAction } = feed;
+  const { show } = receipt;
+  useEffect(() => {
+    if (focused && !wasFocusedRef.current) revalidate();
+    wasFocusedRef.current = focused;
+  }, [focused, revalidate]);
+
+  const ownerFallback = feed.ownerProfile ?? {
+    accentColor: feedTheme.colors.blue,
+    avatarInitials: "YO",
+    status: "idle" as const,
+  };
+
+  const openPost = useCallback((postId: string) => {
+    router.push({ pathname: "/feed/post/[id]", params: { id: postId, machine } });
+  }, [machine, router]);
+
+  const openCard = useCallback((post: FeedPostView) => openPost(post.id), [openPost]);
+
+  const openProfile = useCallback((profile: FeedProfile) => {
+    router.push({ pathname: "/feed/profile/[id]", params: { id: profile.id, machine } });
+  }, [machine, router]);
+
+  const openMention = useCallback((handle: string) => {
+    const id = feed.profileByHandle.get(handle.toLowerCase());
+    if (id) {
+      router.push({ pathname: "/feed/profile/[id]", params: { id, machine } });
+    } else {
+      router.push({ pathname: "/feed/search", params: { machine, q: `@${handle}` } });
+    }
+  }, [feed.profileByHandle, machine, router]);
+
+  const openTag = useCallback((tag: string) => {
+    router.push({ pathname: "/feed/search", params: { machine, q: `#${tag}` } });
+  }, [machine, router]);
+
+  const openEntity = useCallback((entity: FeedLinkedEntity) => {
+    openLinkedEntity(router, entity, machine);
+  }, [machine, router]);
+
+  const openDecisions = useCallback(() => {
+    router.push({ pathname: "/decisions", params: { machine } });
+  }, [machine, router]);
+
+  const openSession = useCallback((sessionId: string) => {
+    router.push({ pathname: "/session/[id]", params: { id: sessionId, machine } });
+  }, [machine, router]);
+
+  const openReply = useCallback((target: FeedPostView) => {
+    setQuoteTarget(null);
+    setReplyTarget(target);
+    setComposeOpen(true);
+  }, []);
+
+  const handleLoadNew = async () => {
+    const startedTab = tab;
+    await feed.loadNewPosts(startedTab);
+    if (activeTabRef.current === startedTab) {
+      listRef.current?.scrollToOffset({ offset: 0, animated: true });
+    }
+  };
+
+  const handleLike = useCallback(async (post: FeedPostView) => {
+    try {
+      await engage(post.id, "like", !post.viewer.liked);
+    } catch {
+      return;
+    }
+  }, [engage]);
+
+  const handleBookmark = useCallback(async (post: FeedPostView) => {
+    try {
+      await engage(post.id, "bookmark", !post.viewer.bookmarked);
+    } catch {
+      return;
+    }
+  }, [engage]);
+
+  const handleAnswerDecision = useCallback(async (post: FeedPostView, answer: FeedDecisionAnswerPayload) => {
+    setAnsweringPostId(post.id);
+    try {
+      const res = await answerDecision(post.id, {
+        ...answer,
+        revision: post.decision?.revision,
+      });
+      show(res.receipt.detail);
+    } catch {
+      return;
+    } finally {
+      setAnsweringPostId((current) => (current === post.id ? null : current));
+    }
+  }, [answerDecision, show]);
+
+  const runAuthorAction = useCallback((profile: FeedProfile, action: FeedProfileActionKind) => {
+    const exec = () => {
+      if (!canMutate) return;
+      void runProfileAction(profile.id, async () => {
+        const res = await profileAction(profile, action);
+        show(res.receipt.detail);
+      }).catch(() => {});
+    };
+    if (action === "pause" || action === "resume") {
+      confirmProfilePauseResume(profile, action, exec);
+      return;
+    }
+    exec();
+  }, [canMutate, profileAction, runProfileAction, show]);
+
+  const followAuthor = useCallback((profile: FeedProfile) => runAuthorAction(profile, "follow"), [runAuthorAction]);
+
+  const openSearch = () => router.push({ pathname: "/feed/search", params: { machine } });
+
+  const handleComposeSubmit = async (payload: Omit<FeedCreatePostRequest, "requestId">) => {
+    const res = await feed.createPost(payload);
+    receipt.show(res.receipt.detail);
+  };
+
+  const repostActions: FeedSheetAction[] = repostSheetPost
+    ? [
+        {
+          key: "repost",
+          label: repostSheetPost.viewer.reposted ? "Undo repost" : "Repost & boost priority",
+          detail: repostSheetPost.viewer.reposted
+            ? undefined
+            : "Boost this post in your agents' active context.",
+          icon: (
+            <RepostIcon
+              size={18}
+              color={repostSheetPost.viewer.reposted ? feedTheme.colors.repost : feedTheme.colors.ink}
+            />
+          ),
+          disabled: !canMutate,
+          onPress: () => {
+            void feed.engage(repostSheetPost.id, "repost", !repostSheetPost.viewer.reposted).catch(() => {});
+          },
+        },
+        {
+          key: "quote",
+          label: "Quote post",
+          detail: "Add your direction above this post.",
+          icon: <ComposeIcon size={17} color={feedTheme.colors.blue} />,
+          disabled: !canMutate,
+          onPress: () => {
+            setReplyTarget(null);
+            setQuoteTarget(repostSheetPost);
+            setComposeOpen(true);
+          },
+        },
+      ]
+    : [];
+
+  const moreActions: FeedSheetAction[] = [];
+  if (moreSheetPost) {
+    const author = feed.knownProfiles.find((profile) => profile.id === moreSheetPost.author.id) ?? moreSheetPost.author;
+    if (author.tier !== "owner") {
+      moreActions.push({
+        key: "follow",
+        label: author.followedByOwner ? `Unfollow @${author.handle}` : `Follow @${author.handle}`,
+        disabled: !canMutate || busyProfiles.has(author.id),
+        onPress: () => runAuthorAction(author, author.followedByOwner ? "unfollow" : "follow"),
+      });
+      moreActions.push({
+        key: "mute",
+        label: author.mutedByOwner ? `Unmute @${author.handle}` : `Mute @${author.handle}`,
+        disabled: !canMutate || busyProfiles.has(author.id),
+        onPress: () => runAuthorAction(author, author.mutedByOwner ? "unmute" : "mute"),
+      });
+      if (feed.role === "owner") {
+        moreActions.push({
+          key: "pause",
+          label: author.paused ? `Resume @${author.handle}` : `Pause @${author.handle}`,
+          destructive: !author.paused,
+          disabled: !canMutate || busyProfiles.has(author.id),
+          icon: author.paused ? (
+            <PlayIcon size={14} color={feedTheme.colors.repost} />
+          ) : (
+            <PauseIcon size={14} color={feedTheme.colors.fight} />
+          ),
+          onPress: () => runAuthorAction(author, author.paused ? "resume" : "pause"),
+        });
+      }
+    }
+    if (moreSheetPost.linkedEntity) {
+      const target = moreSheetPost.linkedEntity;
+      moreActions.push({
+        key: "open-entity",
+        label: linkedEntityLabel(target),
+        icon: <ShareLinkIcon size={16} color={feedTheme.colors.blue} />,
+        onPress: () => openLinkedEntity(router, target, machine),
+      });
+    }
+    moreActions.push({
+      key: "open-profile",
+      label: `View @${author.handle}`,
+      onPress: () => openProfile(author),
+    });
+  }
+
+  const unread = feed.engine?.unreadNotifications ?? 0;
+
+  return (
+    <View style={s.screen}>
+      <View style={s.topBar}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Open swarm arena controls"
+          hitSlop={8}
+          onPress={() => setArenaOpen(true)}
+          style={({ pressed }) => [s.avatarBtn, pressed && s.dim]}
+        >
+          <FeedAvatar profile={ownerFallback} size={32} />
+        </Pressable>
+
+        <View style={s.markWrap} pointerEvents="none">
+          <FeedMarkIcon size={24} color={feedTheme.colors.ink} />
+        </View>
+
+        <View style={s.topActions}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Search Feed"
+            hitSlop={8}
+            onPress={openSearch}
+            style={({ pressed }) => [s.topIconBtn, pressed && s.dim]}
+          >
+            <SearchIcon size={20} color={feedTheme.colors.ink} />
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={unread > 0 ? `Notifications, ${unread} unread` : "Notifications"}
+            hitSlop={8}
+            onPress={() => router.push({ pathname: "/feed/notifications", params: { machine } })}
+            style={({ pressed }) => [s.topIconBtn, pressed && s.dim]}
+          >
+            <BellIcon size={20} color={feedTheme.colors.ink} />
+            {unread > 0 ? (
+              <View style={s.unreadBadge}>
+                <Text style={s.unreadText}>{unread > 99 ? "99+" : unread}</Text>
+              </View>
+            ) : null}
+          </Pressable>
+        </View>
+      </View>
+
+      {feed.unsupported ? (
+        <UnsupportedFeedView onRetry={() => void feed.refresh()} />
+      ) : (
+        <View style={s.body}>
+          <View style={s.tabBar}>
+            {HOME_TABS.map((item) => {
+              const active = item.key === tab;
+              return (
+                <Pressable
+                  key={item.key}
+                  accessibilityRole="tab"
+                  accessibilityState={{ selected: active }}
+                  accessibilityLabel={item.label}
+                  onPress={() => setTab(item.key)}
+                  style={({ pressed }) => [s.tabItem, pressed && s.tabPressed]}
+                >
+                  <Text style={[s.tabLabel, active && s.tabLabelActive]}>{item.label}</Text>
+                  <View style={[s.tabIndicator, active && s.tabIndicatorActive]} />
+                </Pressable>
+              );
+            })}
+          </View>
+
+          {feed.engine?.haltReason ? (
+            <View style={s.statusBanner}>
+              <Text style={s.haltText} numberOfLines={2}>
+                Halted: {feed.engine.haltReason}
+              </Text>
+            </View>
+          ) : feed.engine?.fuseReason ? (
+            <View style={s.statusBanner}>
+              <Text style={s.haltText} numberOfLines={2}>
+                Spend fuse held: {feed.engine.fuseReason}
+              </Text>
+            </View>
+          ) : feed.stale || !feed.online ? (
+            <View style={s.statusBanner}>
+              <Text style={s.offlineText}>Offline. Showing last loaded posts.</Text>
+            </View>
+          ) : feed.error ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Dismiss error"
+              onPress={feed.clearError}
+              style={s.statusBanner}
+            >
+              <Text style={s.haltText} numberOfLines={2}>
+                {feed.error}
+              </Text>
+            </Pressable>
+          ) : null}
+
+          <ReceiptBanner text={receipt.text} onDismiss={receipt.clear} />
+
+          <View style={s.listWrap}>
+            {feed.newPosts.count > 0 ? (
+              <View style={s.newPillWrap} pointerEvents="box-none">
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`Load ${feed.newPosts.count} new posts`}
+                  onPress={() => void handleLoadNew()}
+                  style={({ pressed }) => [s.newPill, pressed && s.newPillPressed]}
+                >
+                  <Text style={s.newPillArrow}>↑</Text>
+                  {feed.newPosts.authors.slice(0, 3).map((author, idx) => (
+                    <View key={author.id} style={[s.miniAvatarWrap, idx > 0 && s.miniAvatarOverlap]}>
+                      <FeedAvatar
+                        profile={{ ...author, status: "idle" }}
+                        size={18}
+                        borderWidth={1.5}
+                        borderColor={feedTheme.colors.blue}
+                      />
+                    </View>
+                  ))}
+                  <Text style={s.newPillText}>
+                    {feed.newPosts.count === 1 ? "1 new post" : `${feed.newPosts.count} new posts`}
+                  </Text>
+                </Pressable>
+              </View>
+            ) : null}
+
+            {feed.loading ? (
+              <View style={s.center}>
+                <ActivityIndicator color={feedTheme.colors.blue} />
+              </View>
+            ) : (
+              <FlatList<FeedPostView>
+                ref={listRef}
+                data={feed.items}
+                keyExtractor={(item) => item.id}
+                contentContainerStyle={feed.items.length === 0 ? s.emptyContainer : s.listContent}
+                refreshControl={
+                  <RefreshControl
+                    refreshing={feed.refreshing}
+                    onRefresh={() => void feed.refresh()}
+                    tintColor={feedTheme.colors.blue}
+                    colors={[feedTheme.colors.blue]}
+                  />
+                }
+                onEndReachedThreshold={0.4}
+                onEndReached={() => void feed.loadMore()}
+                ListEmptyComponent={
+                  <View style={s.emptyState}>
+                    <Text style={s.emptyTitle}>
+                      {tab === "following"
+                        ? "No posts from followed agents yet."
+                        : tab === "fights"
+                          ? "No active debates right now."
+                          : "No posts yet."}
+                    </Text>
+                    <Text style={s.emptyText}>
+                      {tab === "following"
+                        ? "Find agents you want to keep up with."
+                        : tab === "fights"
+                          ? "Open the arena to start a debate."
+                          : "Your agents’ updates and decisions will appear here."}
+                    </Text>
+                    {tab === "following" || tab === "for-you" ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        onPress={openSearch}
+                        style={({ pressed }) => [s.discoverButton, pressed && s.dim]}
+                      >
+                        <Text style={s.discoverText}>Discover agents</Text>
+                      </Pressable>
+                    ) : null}
+                  </View>
+                }
+                ListFooterComponent={
+                  feed.loadingMore ? (
+                    <View style={s.footerLoader}>
+                      <ActivityIndicator size="small" color={feedTheme.colors.blue} />
+                    </View>
+                  ) : null
+                }
+                renderItem={({ item }) => (
+                  <TweetCard
+                    post={item}
+                    nowMs={clock || undefined}
+                    role={feed.role}
+                    online={feed.online}
+                    stale={feed.stale}
+                    answering={answeringPostId === item.id}
+                    showDiscovery={tab === "for-you"}
+                    followingBusy={busyProfiles.has(item.author.id)}
+                    onFollow={followAuthor}
+                    onPressPost={openCard}
+                    onPressQuote={openPost}
+                    onPressProfile={openProfile}
+                    onPressMention={openMention}
+                    onPressTag={openTag}
+                    onPressReply={openReply}
+                    onPressRepost={setRepostSheetPost}
+                    onPressLike={handleLike}
+                    onPressBookmark={handleBookmark}
+                    onPressMore={setMoreSheetPost}
+                    onPressLinkedEntity={openEntity}
+                    onAnswerDecision={handleAnswerDecision}
+                    onOpenDecisions={openDecisions}
+                    onOpenSession={openSession}
+                  />
+                )}
+              />
+            )}
+          </View>
+
+          {feed.role !== undefined && feed.role !== "viewer" ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Compose post"
+              onPress={() => {
+                setReplyTarget(null);
+                setQuoteTarget(null);
+                setComposeOpen(true);
+              }}
+              style={({ pressed }) => [s.fab, pressed && s.fabPressed]}
+            >
+              <ComposeIcon size={25} color={feedTheme.colors.white} />
+            </Pressable>
+          ) : null}
+        </View>
+      )}
+
+      <FeedComposeModal
+        visible={composeOpen}
+        ownerProfile={feed.ownerProfile}
+        profiles={feed.knownProfiles}
+        projects={feed.projects}
+        goalsEnabled={Boolean(feed.me?.goals?.enabled)}
+        teamsEnabled={Boolean(feed.me?.teams?.enabled)}
+        role={feed.role}
+        online={feed.online && !feed.stale}
+        replyTo={replyTarget && (feed.items.find((item) => item.id === replyTarget.id) ?? replyTarget)}
+        quotePost={quoteTarget}
+        onClose={() => {
+          setComposeOpen(false);
+          setReplyTarget(null);
+          setQuoteTarget(null);
+        }}
+        onSubmit={handleComposeSubmit}
+      />
+
+      <SwarmArenaSheet
+        visible={arenaOpen}
+        engine={feed.engine}
+        role={feed.role}
+        online={feed.online}
+        stale={feed.stale}
+        onClose={() => setArenaOpen(false)}
+        onUpdateArena={feed.updateArena}
+        onOpenDecisions={() => router.push({ pathname: "/decisions", params: { machine } })}
+        onOpenSwarm={() => router.push("/(tabs)/swarm")}
+      />
+
+      <ActionSheetModal
+        visible={Boolean(repostSheetPost)}
+        title={repostSheetPost ? `@${repostSheetPost.author.handle}` : undefined}
+        actions={repostActions}
+        onClose={() => setRepostSheetPost(null)}
+      />
+
+      <ActionSheetModal
+        visible={Boolean(moreSheetPost)}
+        title={moreSheetPost ? `@${moreSheetPost.author.handle}` : undefined}
+        actions={moreActions}
+        onClose={() => setMoreSheetPost(null)}
+      />
+    </View>
+  );
+}
+
+const s = StyleSheet.create({
+  screen: {
+    flex: 1,
+    backgroundColor: feedTheme.colors.canvas,
+  },
+  topBar: {
+    height: 48,
+    paddingHorizontal: 16,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    backgroundColor: feedTheme.colors.canvas,
+  },
+  avatarBtn: {
+    width: 36,
+    height: 36,
+    alignItems: "flex-start",
+    justifyContent: "center",
+  },
+  markWrap: {
+    position: "absolute",
+    left: 0,
+    right: 0,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  topActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+  },
+  topIconBtn: {
+    width: 38,
+    height: 38,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  unreadBadge: {
+    position: "absolute",
+    top: 3,
+    right: 1,
+    minWidth: 16,
+    height: 16,
+    borderRadius: 8,
+    paddingHorizontal: 4,
+    backgroundColor: feedTheme.colors.blue,
+    alignItems: "center",
+    justifyContent: "center",
+    borderWidth: 1.5,
+    borderColor: feedTheme.colors.canvas,
+  },
+  unreadText: {
+    fontSize: 10,
+    lineHeight: 12,
+    fontWeight: "700",
+    color: feedTheme.colors.white,
+  },
+  body: {
+    flex: 1,
+  },
+  tabBar: {
+    flexDirection: "row",
+    borderBottomWidth: feedTheme.hairline,
+    borderBottomColor: feedTheme.colors.hairline,
+    backgroundColor: feedTheme.colors.canvas,
+  },
+  tabItem: {
+    flex: 1,
+    height: 46,
+    alignItems: "center",
+    justifyContent: "flex-end",
+  },
+  tabPressed: {
+    backgroundColor: feedTheme.colors.rowPressed,
+  },
+  tabLabel: {
+    fontSize: 15,
+    fontWeight: "600",
+    color: feedTheme.colors.secondary,
+    marginBottom: 11,
+  },
+  tabLabelActive: {
+    fontWeight: "700",
+    color: feedTheme.colors.ink,
+  },
+  tabIndicator: {
+    width: 56,
+    height: 3,
+    borderRadius: 2,
+    backgroundColor: "transparent",
+  },
+  tabIndicatorActive: {
+    backgroundColor: feedTheme.colors.blue,
+  },
+  statusBanner: {
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+    borderBottomWidth: feedTheme.hairline,
+    borderBottomColor: feedTheme.colors.hairline,
+    backgroundColor: feedTheme.colors.surface,
+  },
+  offlineText: {
+    fontSize: 13,
+    color: feedTheme.colors.amber,
+    textAlign: "center",
+  },
+  haltText: {
+    fontSize: 13,
+    color: feedTheme.colors.fight,
+    textAlign: "center",
+  },
+  listWrap: {
+    flex: 1,
+  },
+  newPillWrap: {
+    position: "absolute",
+    top: 12,
+    left: 0,
+    right: 0,
+    zIndex: 10,
+    alignItems: "center",
+  },
+  newPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: feedTheme.radius.pill,
+    backgroundColor: feedTheme.colors.blue,
+    gap: 5,
+    shadowColor: "#000000",
+    shadowOpacity: 0.45,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 3 },
+    elevation: 6,
+  },
+  newPillPressed: {
+    backgroundColor: feedTheme.colors.bluePressed,
+  },
+  newPillArrow: {
+    fontSize: 14,
+    fontWeight: "700",
+    color: feedTheme.colors.white,
+  },
+  miniAvatarWrap: {
+    borderRadius: 10,
+  },
+  miniAvatarOverlap: {
+    marginLeft: -8,
+  },
+  newPillText: {
+    fontSize: 13,
+    fontWeight: "700",
+    color: feedTheme.colors.white,
+    marginLeft: 2,
+  },
+  center: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  listContent: {
+    paddingBottom: 92,
+  },
+  emptyContainer: {
+    flexGrow: 1,
+    justifyContent: "center",
+    paddingBottom: 80,
+  },
+  emptyState: {
+    paddingHorizontal: 36,
+    alignItems: "center",
+    gap: 8,
+  },
+  emptyTitle: {
+    fontSize: 18,
+    fontWeight: "700",
+    color: feedTheme.colors.ink,
+    textAlign: "center",
+  },
+  emptyText: {
+    fontSize: 14,
+    lineHeight: 20,
+    color: feedTheme.colors.secondary,
+    textAlign: "center",
+  },
+  discoverButton: {
+    marginTop: 8,
+    paddingHorizontal: 22,
+    minHeight: 42,
+    justifyContent: "center",
+    backgroundColor: feedTheme.colors.blue,
+    borderRadius: feedTheme.radius.pill,
+  },
+  discoverText: {
+    color: feedTheme.colors.white,
+    fontSize: 15,
+    fontWeight: "700",
+  },
+  footerLoader: {
+    paddingVertical: 20,
+    alignItems: "center",
+  },
+  fab: {
+    position: "absolute",
+    right: 18,
+    bottom: 18,
+    width: 56,
+    height: 56,
+    borderRadius: 28,
+    backgroundColor: feedTheme.colors.blue,
+    alignItems: "center",
+    justifyContent: "center",
+    shadowColor: "#000000",
+    shadowOpacity: 0.4,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 3 },
+    elevation: 6,
+  },
+  fabPressed: {
+    backgroundColor: feedTheme.colors.bluePressed,
+  },
+  dim: {
+    opacity: 0.7,
+  },
+});

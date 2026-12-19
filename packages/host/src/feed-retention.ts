@@ -1,0 +1,134 @@
+import {
+  FEED_OWNER_PROFILE_ID as OWNER, type FeedLinkedEntity, type FeedPost, type FeedProfile,
+} from "@infinite/attention/feed";
+import type { EvidenceDb, EvidenceTx } from "./evidence/types.js";
+
+type Profile = Pick<FeedProfile, "linkedEntity" | "controlTarget">;
+type Post = Pick<FeedPost, "linkedEntity" | "decision" | "sourceKey">;
+type PostRow = {
+  post_id: string; author_id: string; parent_id: string | null; quote_post_id: string | null; root_id: string;
+  kind: FeedPost["kind"]; sealed: string;
+};
+
+export type Deletion = { run: string } | { sessions: ReadonlySet<string> };
+
+function profiles(db: EvidenceDb) {
+  return db.all<{ profile_id: string; sealed: string }>("SELECT profile_id, sealed FROM feed_profiles WHERE origin='host-entity'");
+}
+
+export const feedGoalKey = (id: string) => `feed-goal:${id}`;
+
+export function feedRunIds(db: EvidenceDb): string[] {
+  const ids = new Set<string>();
+  const add = (link?: FeedLinkedEntity) => {
+    if (link && link.kind !== "project" && link.kind !== "session") ids.add(link.kind === "goal" ? feedGoalKey(link.id) : link.id);
+  };
+  for (const row of profiles(db)) {
+    const profile = db.open<Profile>("feed_profiles", row.profile_id, row.sealed);
+    add(profile.linkedEntity);
+    add(profile.controlTarget);
+  }
+  for (const row of db.all<{ post_id: string; sealed: string }>("SELECT post_id, sealed FROM feed_posts")) {
+    const post = db.open<Post>("feed_posts", row.post_id, row.sealed);
+    add(post.linkedEntity);
+    if (post.decision && post.decision.kind !== "session") ids.add(post.decision.targetId);
+  }
+  return [...ids];
+}
+
+function redactReceipts(tx: EvidenceTx, references: Set<string>): void {
+  function contains(value: unknown): boolean {
+    if (typeof value === "string") return references.has(value);
+    return !!value && typeof value === "object" && Object.values(value).some(contains);
+  }
+  for (const row of tx.all<{ request_id: string; sealed: string }>("SELECT request_id, sealed FROM feed_requests")) {
+    if (!contains(tx.open("feed_requests", row.request_id, row.sealed))) continue;
+    tx.run("UPDATE feed_requests SET sealed=? WHERE request_id=?",
+      tx.seal("feed_requests", row.request_id, { removed: true }), row.request_id);
+  }
+  for (const row of tx.all<{ meta_key: string; sealed: string }>(
+    "SELECT meta_key, sealed FROM feed_meta WHERE length(meta_key)=64")) {
+    const saved = tx.open<{ fingerprint: string; value?: unknown }>("feed_meta", row.meta_key, row.sealed);
+    if (!contains(saved.value)) continue;
+    tx.run("UPDATE feed_meta SET sealed=? WHERE meta_key=?",
+      tx.seal("feed_meta", row.meta_key, { fingerprint: saved.fingerprint, prepared: true, removed: true }), row.meta_key);
+  }
+}
+
+export function removeFeedMaterial(tx: EvidenceTx, deletion: Deletion): Set<string> | undefined {
+  const goal = "run" in deletion && deletion.run.startsWith(feedGoalKey("")) ? deletion.run.slice(feedGoalKey("").length) : undefined;
+  const matches = (kind: string, id: string) => "run" in deletion
+    ? goal ? kind === "goal" && id === goal : kind !== "session" && kind !== "project" && id === deletion.run
+    : kind === "session" && deletion.sessions.has(id);
+  const affected = (link?: FeedLinkedEntity) => link && matches(link.kind, link.id);
+  const actors = new Set<string>();
+  const removed = new Set<string>();
+  const references = new Set("run" in deletion ? [goal ?? deletion.run] : deletion.sessions);
+  for (const row of profiles(tx)) {
+    const profile = tx.open<Profile>("feed_profiles", row.profile_id, row.sealed);
+    if (affected(profile.linkedEntity)) {
+      actors.add(row.profile_id);
+      references.add(row.profile_id);
+    } else if (affected(profile.controlTarget)) {
+      const { controlTarget, ...kept } = profile;
+      tx.run("UPDATE feed_profiles SET sealed=? WHERE profile_id=?", tx.seal("feed_profiles", row.profile_id, kept), row.profile_id);
+    }
+  }
+
+  const roots = new Map<string, string>();
+  for (const row of tx.all<PostRow>(
+    "SELECT post_id, author_id, parent_id, root_id, quote_post_id, kind, sealed FROM feed_posts ORDER BY seq")) {
+    const data = tx.open<Post>("feed_posts", row.post_id, row.sealed);
+    const parent = row.parent_id && !removed.has(row.parent_id) ? row.parent_id : null;
+    const quote = row.quote_post_id && !removed.has(row.quote_post_id) ? row.quote_post_id : null;
+    const root = parent ? roots.get(parent) ?? row.root_id : row.post_id;
+    const linked = affected(data.linkedEntity);
+    const related = linked || actors.has(row.author_id) || parent !== row.parent_id || quote !== row.quote_post_id ||
+      (data.decision && matches(data.decision.kind, data.decision.targetId));
+    if (related) {
+      references.add(row.post_id);
+      if (data.decision) references.add(data.decision.targetId);
+      if (row.author_id !== OWNER || data.decision || (data.sourceKey && !data.sourceKey.startsWith("compose:"))) {
+        removed.add(row.post_id);
+        continue;
+      }
+    }
+    if (!related && row.root_id === root) continue;
+    roots.set(row.post_id, root);
+    const kind = quote ? "quote" : parent ? "reply" : "post";
+    if (linked) delete data.linkedEntity;
+    tx.run("UPDATE feed_posts SET parent_id=?, root_id=?, quote_post_id=?, kind=?, sealed=? WHERE post_id=?",
+      parent, root, quote, related ? kind : row.kind, tx.seal("feed_posts", row.post_id, data), row.post_id);
+  }
+
+  redactReceipts(tx, references);
+  if (!removed.size && !actors.size) return;
+  const posts = JSON.stringify([...removed]);
+  const ids = JSON.stringify([...actors]);
+  tx.run(`DELETE FROM feed_notifications WHERE post_id IN (SELECT value FROM json_each(?))
+    OR actor_id IN (SELECT value FROM json_each(?))`, posts, ids);
+  tx.run(`DELETE FROM feed_engagements WHERE post_id IN (SELECT value FROM json_each(?))
+    OR actor_id IN (SELECT value FROM json_each(?))`, posts, ids);
+  tx.run(`DELETE FROM feed_follows WHERE follower_id IN (SELECT value FROM json_each(?))
+    OR followee_id IN (SELECT value FROM json_each(?))`, ids, ids);
+  tx.run("DELETE FROM feed_meta WHERE meta_key IN (SELECT 'reset:' || value FROM json_each(?))", posts);
+  tx.run("DELETE FROM feed_posts WHERE post_id IN (SELECT value FROM json_each(?))", posts);
+  tx.run("DELETE FROM feed_profiles WHERE profile_id IN (SELECT value FROM json_each(?))", ids);
+
+  tx.run(`UPDATE feed_posts AS p SET
+    reply_count=(SELECT count(*) FROM feed_posts WHERE parent_id=p.post_id),
+    quote_count=(SELECT count(*) FROM feed_posts WHERE quote_post_id=p.post_id),
+    priority_boost=2*(SELECT count(*) FROM feed_posts WHERE quote_post_id=p.post_id AND author_id=?)
+      + EXISTS(SELECT 1 FROM feed_engagements WHERE post_id=p.post_id AND actor_id=? AND kind='repost'),
+    like_count=(SELECT count(*) FROM feed_engagements WHERE post_id=p.post_id AND kind='like'),
+    repost_count=(SELECT count(*) FROM feed_engagements WHERE post_id=p.post_id AND kind='repost'),
+    view_count=(SELECT count(*) FROM feed_engagements WHERE post_id=p.post_id AND kind='view'),
+    bookmark_count=(SELECT count(*) FROM feed_engagements WHERE post_id=p.post_id AND kind='bookmark')`, OWNER, OWNER);
+  tx.run(`UPDATE feed_profiles AS a SET
+    following_count=(SELECT count(*) FROM feed_follows WHERE follower_id=a.profile_id),
+    follower_count=(SELECT count(*) FROM feed_follows WHERE followee_id=a.profile_id),
+    post_count=(SELECT count(*) FROM feed_posts WHERE author_id=a.profile_id),
+    heat_score=(SELECT coalesce(sum(5*heated + reply_count + quote_count + repost_count + like_count), 0)
+      FROM feed_posts WHERE author_id=a.profile_id)`);
+  return removed;
+}

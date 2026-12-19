@@ -14,14 +14,14 @@ export async function readNativeBody(req: IncomingMessage) {
   return Buffer.concat(chunks);
 }
 
-export async function readNativeResponse(response: Response) {
+export async function readNativeResponse(response: Response, maxBytes = 32 * 1024 * 1024) {
   if (!response.body) return "";
   const reader = response.body.getReader(), chunks: Buffer[] = []; let size = 0;
   try {
     while (true) {
       const { value, done } = await reader.read(); if (done) break;
       size += value.length;
-      if (size > 32 * 1024 * 1024) throw new Error("Native response is too large");
+      if (size > maxBytes) throw new Error("Native response is too large");
       chunks.push(Buffer.from(value));
     }
     return Buffer.concat(chunks).toString();

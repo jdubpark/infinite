@@ -194,7 +194,7 @@ export class FuseService implements FuseGate {
     if (!this.load()) this.holdUnmeasurable();
   }
 
-  check(input: { projectId: string; role?: LaunchRole }): FuseCheck {
+  check(input: { projectId?: string; role?: LaunchRole }): FuseCheck {
     if (input.role !== undefined && EXEMPT_ROLES.has(input.role)) return { state: "closed", exempt: true };
     return this.checkAll([...this.launches.values()], [...this.trips.values()], input.projectId, this.now());
   }
@@ -689,11 +689,11 @@ export class FuseService implements FuseGate {
   private checkAll(
     launches: readonly FuseLaunchRecord[],
     trips: readonly FuseTripRecord[],
-    projectId: string,
+    projectId: string | undefined,
     now: number,
   ): FuseOpen | { state: "closed" } {
     const host = this.checkScopeState(launches, trips, "host", undefined, this.limits.host, now);
-    if (host.state === "open") return host;
+    if (host.state === "open" || projectId === undefined) return host;
     return this.checkScopeState(launches, trips, "project", projectId, projectLimit(this.limits, projectId), now);
   }
 

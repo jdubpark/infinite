@@ -497,6 +497,7 @@ export interface Config {
   cmux?: { enabled: boolean; command?: string; hooksDir?: string };
   remote?: { enabled: boolean; relay?: { url: string; tokenFile: string } };
   usage?: import("./config.js").UsageConfig;
+  feed?: import("./config.js").FeedConfig;
   sprites?: import("./sprites/config.js").SpritesConfig;
   deployment?: import("./deployment.js").Deployment;
   sync?: { sharedGroup?: boolean; homeDir?: string };

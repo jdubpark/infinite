@@ -57,6 +57,7 @@ async function settleAnswering(teams: { get(id: string): TeamView; answer(id: st
 
 async function mixedRun(autonomy: "autonomous" | "supervised", blockDatabase = false, features?: FeatureMap, blackboardTools = false) {
   const f = await fixture("mixed", { ...mixedLineup, evaluators: [{ id: "evaluator", label: "Evaluator", provider: "codex", model: "gpt-6-astra", effort: "xhigh", tier: "strong" }] }, {}, { noServer: true });
+  writeFileSync(join(f.receipts, "skip-permission-wait"), "");
   const key = readFileSync(f.host.config.keyFile);
   const databasePath = evidenceDatabasePath(f.host.config.stateDir);
   if (blockDatabase) { mkdirSync(dirname(databasePath), { recursive: true }); writeFileSync(databasePath, "not a database"); }

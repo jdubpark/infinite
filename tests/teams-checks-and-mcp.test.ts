@@ -12,10 +12,11 @@ import { LEGACY_READ_ONLY_ROLE_CHANGED_FILES_REASON } from "../packages/host/src
 import { git, limitLineup as fallbackLineup, mixedLineup, fixture } from "./team-fixture.js";
 import { EvidenceStore, evidenceDatabasePath } from "../packages/host/src/evidence/store.js";
 
-test("a team builds concurrently in isolated copies and produces checked, reviewed work without changing its source", { timeout: 120000 }, async () => {
+test("a team builds concurrently in isolated copies, stores ordered events, and produces checked, reviewed work without changing its source", { timeout: 120000 }, async () => {
   const f = await fixture();
   const owner = createRemoteClient({ url: f.host.origin, token: f.host.tokens.owner });
   const viewer = createRemoteClient({ url: f.host.origin, token: f.host.tokens.viewer });
+  let store: EvidenceStore | undefined, apiStopped = false;
   try {
     const request = f.create();
     for (const role of ["controller", "viewer"] as const)
@@ -67,18 +68,9 @@ test("a team builds concurrently in isolated copies and produces checked, review
       assert.ok(command.cwd.startsWith(join(dirname(finished.workspace), "verification") + "/"), "Configured checks must run in a separate verification copy");
       assert.equal(git(command.cwd, "rev-parse", "HEAD"), finished.headCommit, "The checked commit must match the reviewed integration commit");
     }
-  } finally { owner.close(); viewer.close(); await f.close(); }
-});
 
-test("a full run stores its events in order", { timeout: 120000 }, async () => {
-  const f = await fixture();
-  let store: EvidenceStore | undefined, apiStopped = false;
-  try {
-    const request = f.create();
-    const created = await f.host.fetchApi("/teams", "owner", request);
-    assert.equal(created.status, 200, JSON.stringify(created.body));
-    const finished = await f.settled(created.body.id);
-    assert.equal(finished.status, "ready-for-review", JSON.stringify(finished));
+    owner.close();
+    viewer.close();
     await f.host.stopApi();
     apiStopped = true;
     store = new EvidenceStore({ databasePath: evidenceDatabasePath(f.host.config.stateDir), vaultKey: readFileSync(f.host.config.keyFile) });
@@ -109,11 +101,7 @@ test("a full run stores its events in order", { timeout: 120000 }, async () => {
     const seqs = stages.map(([kind]) => kinds(kind!).map(event => event.seq));
     for (let i = 1; i < seqs.length; i++)
       assert.ok(Math.max(...seqs[i - 1]!) < Math.min(...seqs[i]!), `${stages[i - 1]![0]} precedes ${stages[i]![0]}`);
-  } finally {
-    store?.close();
-    if (apiStopped) await f.host.start();
-    await f.close();
-  }
+  } finally { store?.close(); owner.close(); viewer.close(); if (apiStopped) await f.host.start(); await f.close(); }
 });
 
 test("changeIndex parses name-status and numstat -z records with statuses, counts, and binary nulls", () => {

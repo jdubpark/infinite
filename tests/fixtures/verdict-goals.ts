@@ -58,11 +58,8 @@ export async function hostFixture(options: { objective: Record<string, string>; 
     }, config: {
       teams: { workspaceDir: join(root, "teams"), lineup, publishHeads: false },
       projects: [{ id: "rehearsal", name: "Rehearsal", path: source, team: { checks: [{ command: process.execPath, args: ["check.mjs"] }] } as Project["team"] }],
+      sync: { homeDir: dirname(source) },
     } });
-    started.config.sync = { homeDir: dirname(source) };
-    await started.stopApi();
-    writeFileSync(join(started.root, "config.json"), JSON.stringify(started.config));
-    await started.start();
     const view = (await started.fetchApi("/projects/rehearsal/team", "owner")).body;
     const team = { ...view.team, objective: options.objective };
     const enrolled = await started.fetchApi("/projects/rehearsal/team", "owner", { requestId: randomUUID(), revision: view.revision, team, teamwork: "teamwork" }, {}, "PUT");

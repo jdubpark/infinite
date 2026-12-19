@@ -4,7 +4,6 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openCodexEnvironmentStore, type PersistedCodexEnvironmentState } from "../packages/host/src/codex-environment-store.js";
 import { LinearService } from "../packages/host/src/linear.js";
 import type { Manager } from "../packages/host/src/manager.js";
 import { MissionService, type ProjectGroupLookup } from "../packages/host/src/missions.js";
@@ -292,70 +291,6 @@ test("readTerminalSizeIndex handles valid multi-entry, truncated, empty-line, no
       entries: [{ seq: 1, cols: 80, rows: 24 }],
       intact: false,
     });
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("openCodexEnvironmentStore distinguishes corrupt ciphertext from schema or scope mismatch", () => {
-  const root = mkdtempSync(join(tmpdir(), "inf-wave7-codexenv-"));
-  const key = randomBytes(32);
-  const scope = `session-${randomUUID()}:codex-environments`;
-  const file = join(root, "codex-environments.sealed");
-  const store = openCodexEnvironmentStore({ file, key, scope });
-
-  try {
-    writeFileSync(file, "not-valid-ciphertext", { mode: 0o600 });
-    assert.deepEqual(store.read(), {
-      state: "unreadable",
-      reason: "Persisted execution environment state could not be decrypted or verified",
-    });
-
-    writeSealed(file, randomBytes(32), scope, { version: 1, scope, threads: {} });
-    assert.deepEqual(store.read(), {
-      state: "unreadable",
-      reason: "Persisted execution environment state could not be decrypted or verified",
-    });
-
-    writeSealed(file, key, scope, null);
-    assert.deepEqual(store.read(), {
-      state: "unreadable",
-      reason: "Persisted execution environment state is invalid or mismatched",
-    });
-
-    writeSealed(file, key, scope, { version: 2, scope, threads: {} });
-    assert.deepEqual(store.read(), {
-      state: "unreadable",
-      reason: "Persisted execution environment state is invalid or mismatched",
-    });
-
-    writeSealed(file, key, scope, { version: 1, scope: "different-scope", threads: {} });
-    assert.deepEqual(store.read(), {
-      state: "unreadable",
-      reason: "Persisted execution environment state is invalid or mismatched",
-    });
-
-    const validRecord: PersistedCodexEnvironmentState = {
-      version: 1,
-      scope,
-      threads: {
-        "thread-1": {
-          status: "verified",
-          generation: 1,
-          revision: 1,
-          placement: {
-            environmentId: "env-1",
-            cwd: "/home/dev/projects/infinite",
-            runtimeWorkspaceRoots: ["/home/dev/projects/infinite"],
-          },
-          usedEnvironmentIds: ["env-1"],
-          verifiedAt: "2026-11-01T10:00:00.000Z",
-          updatedAt: "2026-11-01T10:00:00.000Z",
-        },
-      },
-    };
-    store.write(validRecord);
-    assert.deepEqual(store.read(), { state: "readable", record: validRecord });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

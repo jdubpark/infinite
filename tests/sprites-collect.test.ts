@@ -350,7 +350,8 @@ test("permission evidence follows a live Sprite script without changing the prov
         tool: { name: "Bash", inputComplete: true, input }, options: [], acceptsText: false }, member.cwd);
     }
   }
-  const review = new Review({ memberWork: work, prefixFor: () => undefined } as unknown as PermissionHost);
+  const nanocode = { authFile: join(member.scratchDirectory, "archive", "file.json"), binaryPath: join(member.cwd, "reviewer"), sha256: "a".repeat(64) };
+  const review = new Review({ config: { permissionAgent: { nanocode } }, memberWork: work, prefixFor: () => undefined } as unknown as PermissionHost);
   for (const body of ["echo one", "echo two"]) {
     writeFileSync(join(scratch, "probe.sh"), body);
     const { evidence } = await review.read();
@@ -358,6 +359,13 @@ test("permission evidence follows a live Sprite script without changing the prov
     assert.equal(evidence.files[0]?.content, body);
     assert.equal(input.command, command);
   }
+  mkdirSync(join(scratch, "archive"));
+  writeFileSync(join(scratch, "archive", "helper.sh"), "echo omitted");
+  writeFileSync(join(scratch, "probe.sh"), 'source "./archive/helper.sh"');
+  const imported = await review.read();
+  assert.deepEqual(imported.evidence.files.map(file => file.path), ["@scratch/0/probe.sh"]);
+  assert.match(imported.evidence.limitations.join(" "), /reviewer login directory/);
+  writeFileSync(join(scratch, "probe.sh"), "echo two");
   writeFileSync(join(scratch, "large"), Buffer.alloc(4 * 1024 * 1024 + 1));
   const { evidence } = await review.read();
   assert.equal(evidence.files[0]?.content, "echo two");

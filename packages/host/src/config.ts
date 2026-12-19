@@ -1,5 +1,7 @@
 import { readFileSync, realpathSync, statSync } from "node:fs";
-import { resolve, relative, isAbsolute } from "node:path";
+import { homedir } from "node:os";
+import { realHostPath } from "./permission-shell.js";
+import { dirname, resolve, relative, isAbsolute } from "node:path";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { agentProfileSchema, hostUsesSplitIdentity, missingTeamExecutionIdentity, profileUsesSplitIdentity, type Config } from "./types.js";
@@ -208,6 +210,25 @@ function credentialInside(directory: string, file: string) {
   return rel !== ".." && !rel.startsWith("../") && !isAbsolute(rel);
 }
 
+export function validateReviewerDirectory(config: Config) {
+  const reviewer = config.permissionAgent?.nanocode;
+  if (!reviewer) return;
+  const parent = dirname(reviewer.authFile);
+  const actual = realHostPath(parent);
+  const binary = realHostPath(reviewer.binaryPath);
+  const overlaps = (a: string, b: string) => credentialInside(a, b) || credentialInside(b, a);
+  const directories = [homedir(), config.sync?.homeDir, config.stateDir, config.runDir, config.socketDir,
+    config.teams?.workspaceDir, ...config.projects.flatMap(project => [project.path, project.teamworkDir])];
+  if (!actual || !binary || actual.toLowerCase().split("/").includes(".codex") || directories.some(directory => {
+    if (!directory) return false;
+    const physical = realHostPath(directory);
+    return !physical || overlaps(parent, directory) || overlaps(reviewer.binaryPath, directory)
+      || overlaps(actual, physical) || overlaps(binary, physical);
+  })) {
+    throw new Error("Use a dedicated Nanocode login directory outside Codex. Keep it and the reviewer binary separate from home, runtime, workspace and project directories.");
+  }
+}
+
 export function validateSpritesTokenPath(config: Config) {
   if (!config.sprites) return;
   const { tokenPath } = config.sprites;
@@ -302,6 +323,7 @@ export function readConfig(file: string): { config: Config; key: Buffer } {
   }
   const config = parsed as Config;
   config.deployment = parseDeployment(config.deployment);
+  validateReviewerDirectory(config);
   validateLinearConfig(config);
   validateSpritesTokenPath(config);
   validateMcpCredentials(config);

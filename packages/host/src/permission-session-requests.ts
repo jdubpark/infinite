@@ -1,5 +1,5 @@
 import { realpathSync } from "node:fs";
-import { relative, isAbsolute, resolve } from "node:path";
+import { dirname, relative, isAbsolute, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { accountSettingPrompt, dialogCommand, matchDestructive, oneShotPermissionOption, type AnswerResult, type Prompt, type PromptOption } from "@infinite/attention";
 import { handoffNativePrompt } from "./handoff-types.js";
@@ -190,7 +190,7 @@ export class SessionPermissionRequests {
   private readonly now: () => number;
 
   constructor(
-    private readonly config: Pick<Config, "projects" | "agents">,
+    private readonly config: Pick<Config, "projects" | "agents" | "permissionAgent">,
     private readonly host: SessionPermissionHost,
     private readonly parts: SessionPermissionParts,
     options: { now?: () => number } = {},
@@ -310,7 +310,11 @@ export class SessionPermissionRequests {
     if (sessionRootOf(session, this.project(session.projectId)) !== sessionRoot || canonical(session.cwd) !== cwd)
       return nothing("The session root changed; nothing was collected.");
     const requested = (Array.isArray(paths) ? paths : []).map(path => typeof path === "string" ? resolve(sessionRoot, path) : path);
-    try { return collectPermissionEvidence({ prompt, cwd, root: sessionRoot, changedPaths: [], requestedPaths: requested }); }
+    const reviewer = this.config.permissionAgent?.nanocode;
+    try {
+      return collectPermissionEvidence({ prompt, cwd, root: sessionRoot, changedPaths: [], requestedPaths: requested,
+        reviewerAuthDir: reviewer && dirname(reviewer.authFile) });
+    }
     catch { return nothing("The session root could not be read; nothing was collected."); }
   }
 

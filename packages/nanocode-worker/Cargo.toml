@@ -3,12 +3,18 @@ name = "infinite-nanocode-worker"
 version = "0.1.0"
 edition = "2024"
 publish = false
+default-run = "infinite-nanocode-worker"
 
 [[bin]]
 name = "infinite-nanocode-worker"
 path = "src/main.rs"
 
+[[bin]]
+name = "infinite-nanocode-reviewer"
+path = "src/reviewer.rs"
+
 [dependencies]
+libc = "0.2"
 nanocode = { git = "https://github.com/nanocodexyz/nanocode.git", rev = "9991007c5", default-features = false, features = ["codex", "code-mode", "local-cells"] }
 nanocode-backend-codex = { git = "https://github.com/nanocodexyz/nanocode.git", rev = "9991007c5" }
 nanocode-backend-codex-client = { git = "https://github.com/nanocodexyz/nanocode.git", rev = "9991007c5" }
@@ -21,3 +27,4 @@ nanocode-tool-runtime = { git = "https://github.com/nanocodexyz/nanocode.git", r
 nanocode-types-core = { git = "https://github.com/nanocodexyz/nanocode.git", rev = "9991007c5" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tempfile = "3"

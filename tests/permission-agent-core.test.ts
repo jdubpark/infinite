@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve, normalize } from "node:path";
+import { dirname, join, resolve, normalize } from "node:path";
 import { classify, classRulesDigest, EMBEDDED_COMMAND_LIMITS, raise } from "../packages/host/src/permission-classes.js";
 import { detectPrompt, truncateInput, type Prompt } from "@infinite/attention";
 import { familyOf } from "../packages/host/src/permission-families.js";
@@ -436,6 +436,27 @@ test("a write to the configuration file the host was started with needs the owne
   const write = tool("Write", { file_path: "/srv/custom/host.json", content: "{}" });
   assert.equal(classify(write, CLASSES, facts)?.rule, "class:host-configuration");
   assert.equal(classify(write, CLASSES, { protectedPaths: hostProtectedPaths(config, "/opt/host") }), undefined);
+});
+
+test("Nanocode needs separate auth storage and the owner controls credential access and reviewer updates", () => {
+  const nanocode = { binaryPath: "/opt/review/bin/infinite-nanocode-reviewer", authFile: "/srv/review/login/reviewer.json", sha256: "a".repeat(64) };
+  const config = { stateDir: "/srv/host/state", runDir: "/srv/host/run", keyFile: "/srv/host/vault.key", agents: {} };
+  assert.equal(permissionAgentConfigSchema.safeParse({ nanocode: { ...nanocode, authFile: "/srv/review/login/auth.json" } }).success, false);
+  const facts = {
+    protectedPaths: hostProtectedPaths({ ...config, permissionAgent: { nanocode } }, "/opt/host"),
+    reviewerAuthDir: dirname(nanocode.authFile), reviewerBinary: nanocode.binaryPath,
+  };
+  for (const file_path of [nanocode.binaryPath, dirname(nanocode.binaryPath), "/opt/review"]) {
+    const update = tool("Write", { file_path, content: "" });
+    assert.equal(classify(update, CLASSES), undefined);
+    assert.equal(classify(update, CLASSES, facts)?.rule, "class:host-configuration");
+  }
+  assert.equal(classify(tool("Write", { file_path: "/opt/review/other", content: "" }), CLASSES, facts), undefined);
+  for (const name of ["Read", "Write"]) {
+    const access = tool(name, { file_path: nanocode.authFile });
+    assert.equal(classify(access, CLASSES), undefined);
+    assert.equal(classify(access, CLASSES, facts)?.rule, "class:credential-store");
+  }
 });
 
 test("marked release directories share a protected container and a stable class-rules digest", () => {

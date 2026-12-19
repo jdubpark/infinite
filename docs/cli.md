@@ -785,7 +785,8 @@ requests are handled as before, and the coordinator delegation of
 #### Permission agent readiness and replay
 
 The `permissionAgent` block of the host configuration names the agent's model
-profiles. Profiles use the same fields as a team lineup profile:
+profiles. Claude Code and OpenCode use team lineup profiles. The strong tier
+also accepts a Nanocode reviewer. This example uses Claude and GPT.
 
 ```json
 {
@@ -793,8 +794,13 @@ profiles. Profiles use the same fields as a team lineup profile:
     "light": { "id": "light", "label": "Light", "provider": "claude", "model": "haiku", "effort": "low" },
     "strong": [
       { "id": "strong-claude", "label": "Strong Claude", "provider": "claude", "model": "opus", "effort": "high" },
-      { "id": "strong-deepseek", "label": "Strong DeepSeek", "provider": "opencode", "model": "deepseek/deepseek-pro" }
+      { "id": "strong-gpt", "label": "Strong GPT", "provider": "nanocode", "model": "gpt-6.3-astra", "effort": "high" }
     ],
+    "nanocode": {
+      "binaryPath": "/opt/review/bin/infinite-nanocode-reviewer",
+      "sha256": "REVIEWER_SHA256",
+      "authFile": "/srv/review/private/reviewer.json"
+    },
     "maxMissRate": 0.05,
     "minCases": 100,
     "releaseCommands": [["npm", "run", "deploy"], ["release.sh"]]
@@ -812,13 +818,73 @@ result stale.
 Without `light`, the host uses `teams.lineup.permissionReviewer`. The light
 tier can allow a request or refer it to the strong tier; it never rejects one.
 A strong turn runs on a profile from a model family other than the requester's,
-so the host is ready only with strong profiles from at least two families. A reviewer turn runs only through Claude Code or OpenCode, each launched with no
-tools, no MCP servers, no hooks and no project settings, in an empty directory.
-OpenCode 1 uses `--pure`; OpenCode 2 uses `--standalone` and requires both
+so readiness requires strong profiles from at least two families. The host
+starts each reviewer in a fresh directory without project settings, hooks,
+MCP servers or work tools. Claude Code permits only its structured report.
+OpenCode 1 uses `--pure`. OpenCode 2 uses `--standalone` and requires both
 configuration isolation and the root-owned `/etc/opencode/opencode.json` managed
-policy on Linux before any turn runs, failing as `unsupported` if either check
-refuses. Codex has no launch that the host can verify as tool-less, so a Codex
-profile is not counted.
+policy on Linux. The host skips Codex CLI profiles because it cannot verify
+their tool inventory.
+
+##### Set up a Nanocode reviewer
+
+Use this provider only if the account permits automated reviews through
+Nanocode. The reviewer uses a separate ChatGPT login. The scout still uses
+its own API key. Build the reviewer from the repository root on an enrolled
+runner with Rust 1.97 or later.
+
+```sh
+cargo build --locked --release --manifest-path packages/nanocode-worker/Cargo.toml --bin infinite-nanocode-reviewer
+sha256sum packages/nanocode-worker/target/release/infinite-nanocode-reviewer
+```
+
+Pin the compiled `infinite-nanocode-reviewer` binary. Replace `REVIEWER_SHA256`
+with the 64 lowercase hex digits from the trusted build. Install the same
+binary at `binaryPath`. Do not point it at a wrapper script. A script's digest
+leaves the program it launches unverified. A strong Nanocode profile requires
+the `nanocode` block. Each new digest requires a new replay.
+
+Use physical paths outside workspaces. On a host that uses sudo or separate
+agent identities, root must own the executable and every parent directory.
+Other hosts also accept the host account as owner. Remove group and other
+write access. See [reviewer isolation](security.md#permission-agent) for the path checks.
+
+Keep the binary and login directory separate from the host and sync homes,
+runtime directories, projects, teamwork directories and team workspace.
+The host rejects overlap in either direction, including through symlinks.
+Give the host account a dedicated login directory with mode `0700` outside
+`.codex`. Keep it off `noexec` mounts. Direct launches execute a private
+copy of the reviewer there.
+
+Team members running as the host account can read the reviewer login.
+Run members under a separate account to keep the login private from them.
+Run these commands as the host account in a private terminal with the
+configured paths.
+
+```sh
+/opt/review/bin/infinite-nanocode-reviewer --describe
+/opt/review/bin/infinite-nanocode-reviewer login --auth-file /srv/review/private/reviewer.json
+```
+
+Open the printed URL in a browser. If the browser cannot reach the host's
+localhost callback, paste the full redirect URL into the login prompt within
+five minutes. Keep both URLs private. The login creates a file with mode
+`0600`. Never copy the Codex CLI login. The reviewer rejects `auth.json`,
+symbolic links, hard links and files without its own login marker. If you have an older unmarked login,
+choose a fresh filename and sign in again. The reviewer refreshes its own
+tokens. Repeat login if the authorization expires or the owner revokes it.
+
+The host verifies the digest before it runs `--describe`. The profile counts
+only after the asynchronous probe returns
+`{"version":1,"auth":"chatgpt","tools":[]}`. The host rechecks the build
+after each turn. If the reviewer offers or calls a tool, the host refuses
+further turns from that build until restart. Investigate before restarting.
+A verified `nanocode` profile counts as `gpt`, the same family as Codex.
+Use a `gpt-` model with `low`, `medium`, `high` or `xhigh` effort. The probe
+does not contact ChatGPT. Run a new replay with cases that require a strong
+review of a Claude request to exercise the login and model.
+
+##### Check readiness and replay
 
 `status` prints `Permission agent: ready` or `not ready` with each reason, and
 the latest replay result for the current policy and profiles. Any change to the

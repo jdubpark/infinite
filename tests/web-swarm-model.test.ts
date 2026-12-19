@@ -168,13 +168,16 @@ test("live and quiet", () => {
       team("api", { status: "merged", createdAt: iso(90 * HOUR), members: [member("old", { status: "stopped", lastActivityAt: iso(80 * HOUR) })] }),
     ],
   }));
-  assert.equal(model.live.length, 0);
-  assert.deepEqual(model.quiet.map(swarm => swarm.id), ["checkout-v2"]);
-  assert.equal(findUnit(model, "checkout-v2")?.agents.length, 0);
+  assert.deepEqual(model.live.map(swarm => swarm.id), ["checkout-v2"]);
+  const blocked = findUnit(model, "checkout-v2");
+  assert.equal(blocked?.live, true);
+  assert.equal(blocked?.hold, "blocked");
+  assert.deepEqual(blocked?.agents.map(agent => agent.state), ["stopped"]);
+  assert.deepEqual(model.quiet, []);
   assert.equal(model.quietOlder, 1);
 
   const many = buildSwarm(input({
-    teams: Array.from({ length: 14 }, (_, index) => team(`run-${index}`, { status: "blocked", createdAt: iso(HOUR + index * 60_000) })),
+    teams: Array.from({ length: 14 }, (_, index) => team(`run-${index}`, { status: "cancelled", createdAt: iso(HOUR + index * 60_000) })),
   }));
   assert.equal(many.quiet.length, 12);
   assert.equal(many.quietOlder, 2);
@@ -204,6 +207,79 @@ test("live and quiet", () => {
   assert.equal(churned.quietOlder, 1);
   assert.equal(findUnit(churned, "yesterday")?.lastActivityAt, iso(26 * HOUR), "the latest activity of any member counts, whatever its revision");
   assert.equal(findUnit(churned, "no-members")?.lastActivityAt, iso(10 * HOUR), "a run without members ages from its creation");
+});
+
+test("a team run stays on the swarm until it reaches a terminal status, even when every member has stopped", () => {
+  const stopped = () => [member("m-stopped", { status: "stopped" })];
+  const REASON = "Check npm test failed on revision 1.";
+
+  const statuses = ["planning", "discovering", "implementing", "integrating", "verifying", "reviewing", "delivering", "needs-input", "paused", "blocked"];
+  const open = buildSwarm(input({ teams: statuses.map(status => team(`run-${status}`, { status, members: stopped() })) }));
+  for (const status of statuses) {
+    assert.equal(findUnit(open, `run-${status}`)?.live, true, `${status} unit is live`);
+    assert.ok(open.live.some(swarm => swarm.id === `run-${status}`), `${status} swarm is in live`);
+  }
+  assert.deepEqual(open.quiet, []);
+
+  const owed = buildSwarm(input({
+    teams: [team("run-owed", {
+      status: "blocked", revision: 2, reason: REASON, members: [member("m-stopped", { status: "stopped", revision: 2 })],
+      decisions: [{ id: "d1", revision: 2 }, { id: "d2", revision: 2, answer: "yes" }, { id: "d3", revision: 1 }],
+    })],
+  }));
+  const owedUnit = findUnit(owed, "run-owed");
+  assert.equal(owedUnit?.live, true);
+  assert.equal(owedUnit?.hold, "blocked");
+  assert.equal(owedUnit?.waiting, 1);
+  assert.equal(owedUnit?.reason, REASON);
+  assert.equal(owed.live.find(swarm => swarm.id === "run-owed")?.waiting, 1);
+  assert.equal(owed.totals.waitingOnPerson, 1);
+
+  const held = buildSwarm(input({
+    teams: [team("run-held", {
+      status: "blocked", revision: 2, reason: REASON, members: [member("m-stopped", { status: "stopped", revision: 2 })],
+      decisions: [{ id: "d2", revision: 2, answer: "yes" }, { id: "d3", revision: 1 }],
+    })],
+  }));
+  const heldUnit = findUnit(held, "run-held");
+  assert.equal(heldUnit?.live, true);
+  assert.equal(heldUnit?.hold, "blocked");
+  assert.equal(heldUnit?.waiting, 0);
+  assert.equal(heldUnit?.reason, REASON);
+  assert.equal(held.totals.waitingOnPerson, 0);
+
+  const terminals: [string, string][] = [
+    ["cancelled", "cancelled"], ["ready-for-review", "review-ready"], ["merged", "merge-reported"], ["no-change", "no-change"],
+  ];
+  const closed = buildSwarm(input({
+    teams: terminals.map(([status]) => team(`run-${status}`, { status, members: stopped(), decisions: [{ id: `d-${status}`, revision: 1 }] })),
+  }));
+  assert.deepEqual(closed.live, []);
+  assert.equal(closed.totals.waitingOnPerson, 0);
+  for (const [status, terminal] of terminals) {
+    const unit = closed.quiet.find(item => item.id === `run-${status}`);
+    assert.equal(unit?.terminal, terminal, `${status} is quiet as ${terminal}`);
+    assert.deepEqual(unit?.agents, []);
+  }
+
+  const managed = (status: string) => buildSwarm(input({
+    teams: [team("T-run", {
+      missionId: "M", status, reason: REASON, members: stopped(), decisions: [{ id: "d1", revision: 1 }],
+    })],
+    missions: [mission("M", { status: "blocked", coordinator: { memberId: "c", sessionId: "s-c", status: "stopped" } })],
+  }));
+  const blockedMission = managed("blocked");
+  const managedUnit = findUnit(blockedMission, "T-run");
+  assert.ok(blockedMission.live.some(swarm => swarm.id === "M"));
+  assert.ok(!blockedMission.held.some(item => item.id === "M"));
+  assert.equal(managedUnit?.live, true);
+  assert.equal(managedUnit?.hold, "blocked");
+  assert.equal(managedUnit?.waiting, 0);
+  assert.equal(managedUnit?.reason, REASON);
+
+  const cancelledMission = managed("cancelled");
+  assert.ok(!cancelledMission.live.some(swarm => swarm.id === "M"));
+  assert.ok(cancelledMission.held.some(item => item.id === "M"));
 });
 
 test("stable order", () => {

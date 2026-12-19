@@ -36,10 +36,12 @@ for wallboard use. Escape clears the selection.
 - A **unit** is one team run.
 - An **agent** is a team member, a mission coordinator, or a solo session.
 
-A unit is **live** while it works, waits for input, is paused, or still has an
-agent that is queued, working, waiting, or holding a prompt. Other runs are
-**quiet** and collapse to one row. A quiet run inside a live mission keeps its
-place in that mission. Runs of swarms with nothing live move to a quiet group,
+A unit is **live** until its run is cancelled, ready for review, merged, or has
+no change. A blocked, paused, or input-waiting run stays live even when every
+member has stopped, and it shows the host's reason for the hold. A mission with
+a live unit stays live. Closed runs are **quiet** and collapse to one row. A
+quiet run inside a live mission keeps its place in that mission. Closed runs of
+swarms with nothing live move to a quiet group,
 where each stays for 72 hours after its host-recorded `lastActivityAt`
 timestamp (falling back on legacy hosts to the latest time its agents started,
 acted, or reported, or its creation when none did), and at most 12 are shown.

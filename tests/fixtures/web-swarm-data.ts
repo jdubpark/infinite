@@ -49,7 +49,7 @@ export function swarmFixture(now = Date.parse("2026-11-13T14:00:00.000Z")): Swar
   };
 
   const team = (spec: { title: string; projectId: string; status: TeamStatus; members: MemberSpec[]; revision?: number; missionId?: string; created: number; updated?: number;
-    checks?: ("passed" | "failed" | "running")[]; decisions?: number; review?: boolean; delegated?: boolean; tasks?: { id: string; paths: string[]; changed?: string[]; status?: SwarmTask["status"] }[]; files?: Record<string, [string, number, number][]> }): SwarmTeam => {
+    checks?: ("passed" | "failed" | "running")[]; decisions?: number; review?: boolean; delegated?: boolean; reason?: string; tasks?: { id: string; paths: string[]; changed?: string[]; status?: SwarmTask["status"] }[]; files?: Record<string, [string, number, number][]> }): SwarmTeam => {
     const teamId = id(), revision = spec.revision ?? 1;
     const tasks: SwarmTask[] = (spec.tasks ?? []).map(task => ({ id: task.id, title: task.id, status: task.status ?? "running", dependsOn: [], paths: task.paths,
       ...(task.changed ? { changedPaths: { paths: task.changed, truncated: false }, commit: "c".repeat(40) } : {}) }));
@@ -73,6 +73,7 @@ export function swarmFixture(now = Date.parse("2026-11-13T14:00:00.000Z")): Swar
       checks: (spec.checks ?? []).map(status => ({ status, revision })),
       decisions: Array.from({ length: spec.decisions ?? 0 }, () => ({ id: id(), revision })),
       ...(spec.review ? { review: { revision } } : {}),
+      ...(spec.reason ? { reason: spec.reason } : {}),
       ...(spec.delegated ? { permissions: { maxDecisions: 25 }, permissionDecisions } : {}),
       usage: { total: usage(members.reduce((sum, member) => sum + (member.usage?.cost ?? 0), 0)) },
       workers: { limit: 3, max: 4, running: members.filter(member => ["scout", "implementer"].includes(member.role) && member.status === "running").length, ready: 0 },
@@ -123,7 +124,7 @@ export function swarmFixture(now = Date.parse("2026-11-13T14:00:00.000Z")): Swar
     files: { indexer: [["src/search/indexer/build.ts", 4, 3], ["src/search/indexer/tokens.ts", 2, 1], ["src/lib/http.ts", 1, 0]], "query-api": [["src/routes/search/index.ts", 3, 2], ["src/search/indexer/build.ts", 2, 0]] } });
   team({ title: "rate-limits", projectId: "shop-api", status: "merged", created: 30000, updated: 18000, members: [{ role: "project-manager", status: "stopped" }, { role: "implementer", status: "stopped" }] });
   team({ title: "docs-refresh", projectId: "shop-web", status: "cancelled", created: 120000, updated: 108000, members: [{ role: "project-manager", status: "stopped" }] });
-  team({ title: "legacy-cleanup", projectId: "shop-web", status: "blocked", created: 400000, updated: 300000, members: [{ role: "project-manager", status: "stopped" }] });
+  team({ title: "legacy-cleanup", projectId: "shop-web", status: "blocked", reason: "Check npm test failed on revision 1.", created: 400000, updated: 300000, members: [{ role: "project-manager", status: "stopped" }] });
 
   const soloA = session("explore flaky test", "claude", "shop-api", "working", { tool: "Bash" });
   const soloB = session("review notes", "codex", "shop-web", "turn-finished", { quiet: 600 });

@@ -12,7 +12,6 @@ type Owner = "coordinator" | "person";
 const HOUR_MS = 3_600_000;
 const QUIET_WINDOW_MS = 72 * HOUR_MS;
 const QUIET_LIMIT = 12;
-const LIVE_AGENT_STATES: AgentState[] = ["queued", "working", "waiting", "in-review", "needs-you"];
 const HELD_MISSION_STATUSES: SwarmMission["status"][] = ["planning", "working", "needs-input", "paused", "blocked"];
 
 const STAGE_BY_STATUS: Partial<Record<TeamStatus, Stage>> = {
@@ -201,8 +200,7 @@ function buildUnit(args: {
   agents.sort(byStage);
 
   const terminal = TERMINAL_BY_STATUS[team.status];
-  const working = STAGE_BY_STATUS[team.status] !== undefined || team.status === "needs-input" || team.status === "paused";
-  const live = !terminal && (working || [...agents, ...side].some(agent => LIVE_AGENT_STATES.includes(agent.state)));
+  const live = terminal === undefined;
   const active = STAGE_BY_STATUS[team.status];
   const openDecisions = team.decisions.filter(decision => decision.revision === team.revision && decision.answer === undefined).length;
   const waiting = managed ? 0 : openDecisions;
@@ -236,15 +234,13 @@ function buildUnit(args: {
     headCommit: team.headCommit,
     tasks: team.tasks,
     waitReasons: orderWaitReasons(team.waitReasons ?? []),
+    reason: team.reason,
   };
 
-  if (live) {
-    return { ...base, live: true, active, hold };
-  }
   if (terminal !== undefined) {
     return { ...base, live: false, terminal };
   }
-  return { ...base, live: false, hold: hold ?? "blocked" };
+  return { ...base, live: true, active, hold };
 }
 
 function unitWaiting(units: Unit[]): number {

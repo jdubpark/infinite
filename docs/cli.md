@@ -216,9 +216,12 @@ count for each state, machine CPU, and the cost of live work. The header takes
 more rows when the terminal is too narrow for them. One block follows for each
 live tree, with a blank line between blocks. A mission block shows its
 coordinator, then each of its teams, then the teams still queued. A standalone
-team has its own block, and solo sessions share one. Standing goals (`◎`) and
-routines (`↻`) follow as text rows. Blocks that need you sort first, followed
-by blocks that have a fault or are blocked.
+team has its own block, and solo sessions share one. A team run stays on the
+home until it is cancelled, ready for review, merged, or has no change, even
+when every member has stopped. Standing goals (`◎`) and routines (`↻`) follow
+as text rows. Blocks that need you sort first, followed by blocks that have a
+fault or are blocked. A blocked team with an open decision sorts with the
+blocks that need you.
 
 A team block starts with one title row. The row holds a trunk mark (`┃`) that
 is red when the team needs you, the title, and the stage track with the current
@@ -235,7 +238,8 @@ model, and the time since the last activity. Seats fill as many columns as the
 terminal width allows, and a team with fewer seated members than columns gives
 each seat more room. Members that are reported or stopped fold into one row
 for each state, such as `■ 11 stopped`, followed by one role code for each
-member in its fur color. The team's note follows when there is one.
+member in its fur color. The team's note follows when there is one. A held
+team's note gives the host's reason, such as the failed check that blocked it.
 
 The status words are working, waiting, queued, needs you, in review, reported,
 stopped, and fault. `reported` repeats the agent's own report, and the host

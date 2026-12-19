@@ -4,7 +4,7 @@ import { AGENT_STATES, MONKEY_COLORS, STATE_LABEL, STATE_MARK, buildSwarm, findU
 import { cells, colorDepth } from "../packages/host/src/swarm-canvas.js";
 import { handleSwarmClientCommand, swarmScreen } from "../packages/host/src/swarm-cli.js";
 import { boardFrame, homeFrame, noticeFrame, type SwarmAnswerPanel, type SwarmFrameOptions } from "../packages/host/src/swarm-render.js";
-import { swarmBoard, swarmHome } from "../packages/host/src/swarm-view.js";
+import { swarmBoard, swarmHome, type SwarmBranch } from "../packages/host/src/swarm-view.js";
 import { swarmFixture } from "./fixtures/web-swarm-data";
 import {
   BOARD_ANSWER_KEYS, BOARD_KEYS, HOME_ANSWER_KEYS, HOME_KEYS, LEAVE_SCREEN, MISSION_ANSWER_KEYS, MISSION_KEYS, NOW, QUESTION, SENT_WARNING, STALE,
@@ -46,7 +46,7 @@ test("the home frame seats each active agent and folds reported and stopped agen
     assert.equal(Array.from(text.matchAll(new RegExp(`\\[[A-Z]{2} ${STATE_MARK[state].mark} ${STATE_LABEL[state]}\\]`, "g"))).length, seated, `${state} chips`);
   }
   assert.match(lines[0]!, new RegExp(`^Swarm · ${totals.agents} agents · \\d\\d:\\d\\d:\\d\\d$`));
-  assert.match(lines[1]!, /^2 waiting on you {3}◆ 1 needs you .* {3}cpu 37% {3}cost \$8\.91\+ \(2 not measured\)$/);
+  assert.match(lines[1]!, /^2 waiting on you {3}◆ 1 needs you .* {3}cpu 37% {3}cost \$9\.11\+ \(2 not measured\)$/);
   assert.equal(lines[2], "─".repeat(200));
   assert.match(text, new RegExp([
     "^ {2}┃ payments {2}plan›scout›build›integ›\\[check\\]›review›ship · \\$1\\.22 · branch payments",
@@ -92,10 +92,10 @@ test("sections that need the owner sort first, and the answer key shows only for
   const decisionId = teamOf(fixture, "fix-login").decisions[0]!.id;
   const snapshot = snapshotOf(fixture);
   const home = swarmHome(snapshot, NOW);
-  assert.deepEqual(home.stops.map(stop => stop.title), ["fix-login", "search-index", "checkout-v2", "api", "payments", "web", "Solo sessions"]);
-  assert.deepEqual(home.stops.map(stop => stop.urgency), [0, 1, 2, 2, 2, 2, 2]);
-  assert.deepEqual(home.stops.map(stop => stop.open?.kind), ["team", "team", "mission", "team", "team", "team", undefined]);
-  assert.deepEqual(home.stops.map(stop => stop.decision?.decisionId), [decisionId, undefined, undefined, undefined, undefined, undefined, undefined]);
+  assert.deepEqual(home.stops.map(stop => stop.title), ["fix-login", "search-index", "legacy-cleanup", "checkout-v2", "api", "payments", "web", "Solo sessions"]);
+  assert.deepEqual(home.stops.map(stop => stop.urgency), [0, 1, 1, 2, 2, 2, 2, 2]);
+  assert.deepEqual(home.stops.map(stop => stop.open?.kind), ["team", "team", "team", "mission", "team", "team", "team", undefined]);
+  assert.deepEqual(home.stops.map(stop => stop.decision?.decisionId), [decisionId, undefined, undefined, undefined, undefined, undefined, undefined, undefined]);
   assert.deepEqual([home.stops[0]!.decision!.revision, home.stops[0]!.decision!.options], [1, ["Ship", "Hold"]]);
 
   const elsewhere = homeOf(snapshot, { interactive: true, selected: home.stops[1]!.key }).map(line => line.trimEnd());
@@ -136,6 +136,47 @@ test("sections that need the owner sort first, and the answer key shows only for
   const prompted = snapshotOf(swarmFixture(NOW));
   const asking = swarmHome(prompted, NOW).stops.find(stop => stop.title === "search-index")!;
   assert.deepEqual([asking.urgency, asking.note, asking.decision], [0, "Implementer (implementer 3) is waiting for you in its session.", undefined]);
+});
+
+test("a blocked team whose members have all stopped stays on the home with the host's reason, and sorts with the blocks that need you when it has an open decision", () => {
+  const REASON = "Check npm test failed on revision 1.", ESCAPED = REASON.replace(".", "\\.");
+  const stopOf = (snapshot: ReturnType<typeof snapshotOf>) => swarmHome(snapshot, NOW).stops.find(item => item.title === "legacy-cleanup") as SwarmBranch;
+
+  const fixture = withoutPrompt(swarmFixture(NOW));
+  const before = snapshotOf(fixture);
+  const held = stopOf(before);
+  assert.deepEqual([held.urgency, held.note, held.rest, held.decision], [1, REASON, "blocked", undefined]);
+  const heldBlock = blockOf(homeOf(before), "legacy-cleanup");
+  assert.match(heldBlock, /^┃ legacy-cleanup .* · blocked/m);
+  assert.match(heldBlock, /^┗━ ■ 1 stopped {2}PM♛$/m);
+  assert.match(heldBlock, new RegExp(`^ {3}▸ ${ESCAPED}$`, "m"));
+
+  const team = teamOf(fixture, "legacy-cleanup");
+  team.decisions.push({ id: "decision-blocked", revision: team.revision });
+  const after = snapshotOf(fixture);
+  assert.deepEqual(after.answerable?.filter(item => item.origin.id === team.id).map(item => item.decision?.id), ["decision-blocked"]);
+  const home = swarmHome(after, NOW);
+  const waiting = home.stops.find(item => item.title === "legacy-cleanup") as SwarmBranch;
+  assert.deepEqual([waiting.urgency, waiting.note, waiting.rest, waiting.decision?.decisionId], [0, REASON, "blocked", "decision-blocked"]);
+  const place = home.stops.indexOf(waiting);
+  assert.ok(home.stops.every((item, index) => item.urgency === 0 || index > place), "it comes before every block that does not need you");
+  assert.equal(after.model.totals.waitingOnPerson, before.model.totals.waitingOnPerson + 1);
+  const chosen = homeOf(after, { interactive: true, selected: waiting.key }).map(line => line.trimEnd());
+  assert.match(blockOf(chosen, "legacy-cleanup"), new RegExp(`^▌ {4}▸ ${ESCAPED} {2}\\[a\\] answer$`, "m"));
+  assert.equal(count(chosen.join("\n"), "[a] answer"), 1);
+  assert.equal(chosen.at(-1), HOME_ANSWER_KEYS);
+
+  const paused = swarmFixture(NOW);
+  Object.assign(teamOf(paused, "legacy-cleanup"), { status: "paused", reason: "Paused by the owner." });
+  const rested = stopOf(snapshotOf(paused));
+  assert.deepEqual([rested.urgency, rested.rest, rested.note], [2, "paused", "Paused by the owner."]);
+
+  for (const status of ["cancelled", "ready-for-review", "merged", "no-change"] as const) {
+    const closed = swarmFixture(NOW);
+    Object.assign(teamOf(closed, "legacy-cleanup"), { status });
+    const keys = swarmHome(snapshotOf(closed), NOW).stops.map(item => item.key);
+    assert.ok(!keys.includes(`team:${teamOf(closed, "legacy-cleanup").id}`), `${status} team is not on the home`);
+  }
 });
 
 test("standing goals and routines are compact rows after the trees", () => {
@@ -423,7 +464,7 @@ test("the terminal view keeps the last swarm through a failed read, opens a team
 
     press("\x1b");
     await waitUntil(() => latest().includes("▌ ┃ fix-login") && latest().includes(HOME_ANSWER_KEYS), "Esc returns to the home screen");
-    press("\x1b[B\x1b[B");
+    press("\x1b[B\x1b[B\x1b[B");
     await waitUntil(() => latest().includes("▌ ┃ Mission checkout-v2"), "mission selected");
     press("\r");
     assert.deepEqual(await screen, { kind: "mission", id: fixture.missions[0]!.id, selected: `mission:${fixture.missions[0]!.id}` });

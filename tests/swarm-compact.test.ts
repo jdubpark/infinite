@@ -212,7 +212,7 @@ test("every seated member draws its exact mini sprite in a grid that fits the te
       if ("monkeys" in stop) seated += assertSeats(lines, new RegExp(`^ *┃ ${stop.title} {2}`), (stop as SwarmBranch).monkeys, tick);
     }
     assert.equal(seated, snapshot.model.totals.agents - snapshot.model.totals.byState.reported - snapshot.model.totals.byState.stopped);
-    assert.equal(lines.map(strip).join("\n").split("❦").length - 1, 4);
+    assert.equal(lines.map(strip).join("\n").split("❦").length - 1, 5);
   }
   const web = blockOf(homeOf(snapshot, { width: 140 }), "┃ web ").split("\n");
   assert.deepEqual(web.slice(web.findIndex(line => line.includes("┃ web ")) + 1).slice(0, 3), [

@@ -211,11 +211,15 @@ function branchOf(unit: Unit, team: SwarmTeamRecord | undefined, order: Readonly
   const agents = [...unit.agents, ...unit.side];
   const open = team && unit.waiting > 0 ? team.decisions.find(decision => decision.revision === team.revision && !decision.answer) : undefined;
   const rest = unit.terminal ? TERMINAL_WORDS[unit.terminal] : unit.hold ? HOLD_WORDS[unit.hold] : "";
+  const reason = clean(unit.reason);
+  const stop = settle({
+    agents, ask: open && clean(open.question), decision: asks("team", unit.id), waiting: unit.waiting, reasons: unit.waitReasons, blocked: unit.hold === "blocked",
+    quiet: unit.hold && reason ? reason : undefined,
+  }, role);
+  if (unit.hold === "blocked" && reason) stop.note = reason;
   return {
     key: `team:${unit.id}`, kind: "team", id: unit.id, title: clean(unit.title), open: { kind: "team", id: unit.id },
-    ...settle({
-      agents, ask: open && clean(open.question), decision: asks("team", unit.id), waiting: unit.waiting, reasons: unit.waitReasons, blocked: unit.hold === "blocked",
-    }, role),
+    ...stop,
     unit, branch: clean(team?.branch) || undefined, monkeys: agents.map((agent, index) => toMonkey(agent, order.get(agent.id) ?? index, now)),
     facts: [clean(team?.linear?.issue?.identifier), unit.goalCycle ? `cycle ${unit.goalCycle}` : ""].filter(Boolean), rest,
     cost: money(unit.costUsd, unit.unmeasured),

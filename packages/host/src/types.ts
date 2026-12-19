@@ -1,6 +1,7 @@
 import { isAbsolute } from "node:path";
 import type { Attention } from "@infinite/attention";
 import { z } from "zod";
+import type { CodeModeLevel } from "./code-mode.js";
 export type Role = "owner" | "controller" | "viewer";
 export type Provider = "claude" | "codex" | "grok" | "opencode" | "antigravity" | "demo";
 export type Status =
@@ -409,7 +410,7 @@ export interface Config {
   hostLoad?: { minAvailableMemoryGiB: number; maxLoadPerCpu: number };
   intake?: import("./intake-types.js").IntakeConfig;
   mcp?: import("./mcp-types.js").McpConfig;
-  codeMode?: { claude: "off" | "headless" | "all" };
+  codeMode?: { claude: CodeModeLevel };
   teams?: {
     workspaceDir: string;
     commandPrefix?: import("./team-types.js").TeamCommand;
@@ -476,6 +477,7 @@ export interface Receipt {
   seq: number;
 }
 export interface TeamLaunchScope {
+  teamContextPath?: string;
   sprite?: SpriteSessionPlacement & { dir: string };
   spritePlan?: import("./sprites/member-source.js").SpriteWorkerPlan;
   haltScope?: readonly string[];
@@ -743,6 +745,7 @@ export type WorkerRequest =
   | ({ op: "resize"; cols: number; rows: number } & InputControl)
   | ({ op: "stop"; requestId: string } & InputControl);
 export interface Bootstrap {
+  teamContextPath?: string;
   sprite?: import("./sprites/member-pty.js").SpriteBootstrap;
   session: Session;
   executionIdentity: ExecutionIdentity;

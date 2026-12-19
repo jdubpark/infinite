@@ -6,7 +6,7 @@ import { z } from "zod";
 import { codeModeEnabled } from "../code-mode.js";
 import { DEFAULT_HOOKS } from "../config.js";
 import { assertFreshAntigravityProfile } from "../context-continuation.js";
-import { assignmentEnvironment, buildLaunch, composeLaunchPrompt, headlessLaunch, sessionAgentProfile, teamModelLaunch } from "../launch.js";
+import { assignmentEnvironment, buildLaunch, composeLaunchPrompt, headlessLaunch, scoutCodeModeEnabled, scoutLaunch, sessionAgentProfile, teamModelLaunch } from "../launch.js";
 import type { HeadlessPermissionChannel } from "../permission-headless.js";
 import type { ProjectContexts } from "../project-context.js";
 import { teamCommandSchema } from "../schema-primitives.js";
@@ -126,8 +126,11 @@ export function spritePlan(
   context: ReturnType<ProjectContexts["snapshot"]>, teamContext: object, channel?: Pick<HeadlessPermissionChannel, "admit">,
 ) {
   const { provider, profile } = spriteProfile(config, member.provider ?? run.provider, member.modelProfile);
-  const headless = channel?.admit({ provider, profile, session: { projectId: run.projectId, team }, hooks: true });
-  const codeMode = codeModeEnabled(config.codeMode?.claude, provider, {
+  const scout = team.role === "scout";
+  const scoutMode = scout && scoutCodeModeEnabled(config.codeMode?.claude, provider);
+  const launchProfile = scout ? scoutLaunch(provider, profile, { entryTools: team.entryTools, codeMode: scoutMode }) : profile;
+  const headless = channel?.admit({ provider, profile: launchProfile, session: { projectId: run.projectId, team }, hooks: true });
+  const codeMode = scout ? scoutMode : codeModeEnabled(config.codeMode?.claude, provider, {
     headless: headlessLaunch(provider, profile, true).headless, served: headless?.record.channel === true, excluded: false,
   });
   const prompt = composeLaunchPrompt(context, member.prompt, provider, true, codeMode);
@@ -176,7 +179,7 @@ export function spritePlan(
   const { configuredProject } = z.object({
     configuredProject: z.object({ setup: teamCommandSchema.optional() }).optional(),
   }).parse(guestContext);
-  return { provider, profile, context, headless, codeMode, hooks, team, projectId: run.projectId,
+  return { provider, profile: launchProfile, context, headless, codeMode, hooks, team, projectId: run.projectId,
     guestContext, setup: guest.setup ?? configuredProject?.setup, prompt: guestPrompt };
 }
 

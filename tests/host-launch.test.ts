@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { randomBytes, randomUUID } from "node:crypto";
 import { EGRESS_ENVIRONMENT_NAMES } from "../packages/host/src/egress.js";
 import { codeModeEnabled } from "../packages/host/src/code-mode.js";
-import { buildLaunch, headlessLaunch, headlessResumeProfile, missionCoordinatorLaunch, permissionCoordinatorLaunch, teamModelLaunch } from "../packages/host/src/launch.js";
+import { buildLaunch, headlessLaunch, headlessResumeProfile, missionCoordinatorLaunch, permissionCoordinatorLaunch, scoutLaunch, teamModelLaunch } from "../packages/host/src/launch.js";
 import { parseMissionCoordinatorProvider, type MissionCoordinatorProvider } from "../packages/host/src/mission-types.js";
 import { addClaudeCodeModeToLaunchEnv, addProjectIdToLaunchEnv } from "../packages/host/src/worker-env.js";
 import { claudeConfigPath, codexTrustArgs, recordClaudeTrust, recordClaudeTrustAsync, repositoryCodexConfig } from "../packages/host/src/workspace-trust.js";
@@ -613,6 +613,22 @@ test("a served headless Claude launch loads only the host's settings, with the c
   assert.match(buildLaunch("claude", profile, "go", hooks, relay, enabled, false, undefined, undefined, undefined, undefined, 0).args.join(" "), /--setting-sources {2}--settings .*permission-hook\.js check 0/);
   const teamRun = (run: number) => buildLaunch("claude", profile, "go", hooks, relay, enabled, true, undefined, undefined, undefined, undefined, run, false, true).args;
   assert.deepEqual(teamRun(0), teamRun(1).map(arg => arg.replaceAll("permission-hook.js check 1", "permission-hook.js check 0").replaceAll("permission-hook.js request 1", "permission-hook.js request 0")), "run 0 is a channel launch at every channel comparison");
+});
+
+test("a Claude scout behind sudo carries Code Mode and team reporting in argv with signal hooks off", () => {
+  const prefix = ["-n", "-u", "agent", "--", "claude"];
+  const profile = scoutLaunch("claude", { command: "sudo", args: [...prefix, "--settings", "other.json", "--mcp-config=other.json"] },
+    { codeMode: true });
+  const { args } = buildLaunch("claude", profile, "Inspect", hooks, relay, { ...enabled, claude: false }, true,
+    undefined, undefined, undefined, false, false, false, true);
+  assert.deepEqual(args.slice(0, prefix.length), prefix);
+  assert.equal(args.filter(arg => arg === "--settings").length, 1);
+  assert.deepEqual(JSON.parse(args[args.indexOf("--settings") + 1]), { env: { CLAUDE_CODE_EXPERIMENTAL_CODE_MODE: "1" } });
+  assert.ok(!args.some(arg => arg.includes("other.json")));
+  const { mcpServers } = JSON.parse(args[args.indexOf("--mcp-config") + 1]);
+  assert.deepEqual(Object.keys(mcpServers), ["infinite_team"]);
+  assert.equal(mcpServers.infinite_team.env.INFINITE_TEAM_ENTRY_TOOLS, undefined);
+  assert.deepEqual(args.slice(-3), ["--setting-sources", "user", "Inspect"]);
 });
 
 test("Claude team launches load no project or local settings file, so one member cannot widen a later member", () => {

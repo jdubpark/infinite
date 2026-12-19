@@ -6,6 +6,7 @@ import type { EvidenceStore } from "./evidence/store.js";
 import { runEventKey, runSummaryCounts } from "./run-events.js";
 import { hostGithubGrantEnvironment } from "./github-grants.js";
 import { ensureDefaultTeamRoot, ensureHostDirectory, publishTeamHead, removeMemberWorkspace, removeTeamWorkspace, snapshotMemberWork, TeamError } from "./team-workspace.js";
+import { isSharedReadWorkspace } from "./scout-workspace.js";
 import { activeMember, assignment, digest, filesystemEntryExists, type TeamKernel, teamRunDirectory } from "./team-kernel.js";
 import type { EntryIngestQueue } from "./team-entry-ingest.js";
 import { intakeEndedByRemoval } from "./review-feedback.js";
@@ -156,6 +157,7 @@ export class TeamRetention {
     if (!["cancelled", "blocked"].includes(run.status) || run.workspaceRemovedAt || !this.host.publicationTarget(stored)) return [];
     const groups = new Map<string, TeamMember[]>();
     for (const member of run.members) {
+      if (member.role === "scout" || isSharedReadWorkspace(run.workspace, member.cwd)) continue;
       if (member.cwd === run.workspace || member.workspaceRemovedAt || !filesystemEntryExists(member.cwd) || this.memberWorkDone(run, member)) continue;
       const members = groups.get(member.cwd) ?? [];
       members.push(member);

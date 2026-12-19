@@ -10,7 +10,7 @@ import { TeamError } from "./team-workspace.js";
 import { claudeConfigPath, recordClaudeTrustAsync, codexTrustArgs } from "./workspace-trust.js";
 import { sudoShape } from "./sudo-profile.js";
 import { EGRESS_ENVIRONMENT_NAMES, clearEgressEnvironment, workerEgressEnvironment } from "./egress.js";
-import { CLAUDE_CODE_MODE_ENV, codeModeEnabled, memberLaunchPrompt } from "./code-mode.js";
+import { CLAUDE_CODE_MODE_ENV, codeModeEnabled, memberLaunchPrompt, type CodeModeLevel } from "./code-mode.js";
 import { openCodeModelArg, type OpenCodeMajor } from "./opencode-version.js";
 import { addClaudeCodeModeToLaunchEnv, addProjectIdToLaunchEnv } from "./worker-env.js";
 import { openCodeSecondArgs, type OpenCodeMemberBootstrap } from "./opencode-isolation.js";
@@ -56,6 +56,14 @@ export function sessionAgentProfile(config: Pick<Config, "agents" | "eval">, pro
 export function composeLaunchPrompt(context: { text: string; version: number }, prompt: string, provider: Provider, team: boolean, codeMode: boolean): string {
   const shared = context.text ? `Shared project context (version ${context.version}, provided by the owner):\n${context.text}` : "";
   return [shared, team ? memberLaunchPrompt(prompt, provider, codeMode) : prompt].filter(Boolean).join("\n\n");
+}
+
+export function scoutCodeModeEnabled(
+  level: CodeModeLevel | undefined, provider: Provider, recorded?: boolean, executionIdentity: ExecutionIdentity = "production",
+): boolean {
+  return codeModeEnabled(level, provider, {
+    headless: provider === "claude", served: false, excluded: false, scout: true, readOnlyPinned: provider === "claude",
+  }, recorded, executionIdentity);
 }
 
 export function memberCodeModeExpected(config: Pick<Config, "agents" | "codeMode">): boolean {
@@ -208,29 +216,117 @@ export function permissionCoordinatorLaunch(provider: Provider, profile: AgentPr
   return { ...profile, args: merged };
 }
 
-export function missionCoordinatorLaunch(provider: MissionCoordinatorProvider, profile: AgentProfile, readPaths: readonly string[] = [], missionCwd?: string): AgentProfile {
-  if (provider === "antigravity") return antigravityMissionLaunch(profile, readPaths, missionCwd);
-  if (provider !== "claude") throw new Error("Mission coordinators require Claude Code or Antigravity.");
+function restrictedClaudeArgs(providerArgs: string[], role: "Scout" | "Mission coordinator"): string[] {
   const args: string[] = [];
   const valueFlags = new Set(["--permission-mode", "--settings", "--agents", "--plugin-dir", "--permission-prompt-tool"]);
   const listFlags = new Set(["--allowedTools", "--allowed-tools", "--disallowedTools", "--disallowed-tools", "--tools", "--mcp-config"]);
-  for (let index = 0; index < profile.args.length; index++) {
-    const arg = profile.args[index], flag = arg.split("=")[0];
+  for (let index = 0; index < providerArgs.length; index++) {
+    const arg = providerArgs[index], flag = /^-[cr]/.exec(arg)?.[0] ?? arg.split("=")[0];
     if (["--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--session-id", "--resume", "-r", "--continue", "-c"].includes(flag))
-      throw new Error(`Mission coordinator profile cannot configure ${flag}.`);
-    if (arg.startsWith("-c") && arg !== "--" && !arg.startsWith("--"))
-      throw new Error("Mission coordinator profile cannot configure -c.");
-    if (arg.startsWith("-r") && !arg.startsWith("--"))
-      throw new Error("Mission coordinator profile cannot configure -r.");
-    if (valueFlags.has(flag)) { if (!arg.includes("=")) index++; continue; }
+      throw new Error(`${role} profile cannot configure ${flag}.`);
+    if (role === "Scout" && ["--print", "-p", "--strict-mcp-config", "--disable-slash-commands"].includes(flag)) continue;
+    if (valueFlags.has(flag)) {
+      if (!arg.includes("=") && !providerArgs[index + 1]?.startsWith("-")) index++;
+      continue;
+    }
     if (listFlags.has(flag)) {
-      if (!arg.includes("=")) while (index + 1 < profile.args.length && !profile.args[index + 1].startsWith("-")) index++;
+      if (!arg.includes("=")) while (index + 1 < providerArgs.length && !providerArgs[index + 1].startsWith("-")) index++;
       continue;
     }
     args.push(arg);
   }
+  return args;
+}
+
+export function missionCoordinatorLaunch(provider: MissionCoordinatorProvider, profile: AgentProfile, readPaths: readonly string[] = [], missionCwd?: string): AgentProfile {
+  if (provider === "antigravity") return antigravityMissionLaunch(profile, readPaths, missionCwd);
+  if (provider !== "claude") throw new Error("Mission coordinators require Claude Code or Antigravity.");
+  const args = restrictedClaudeArgs(profile.args, "Mission coordinator");
   args.push("--permission-mode", "dontAsk", "--tools", "Read,Glob,Grep",
     "--allowedTools", "Read", "Glob", "Grep", "mcp__infinite_team__mission_report", "--strict-mcp-config", "--disable-slash-commands");
+  return { ...profile, args };
+}
+
+export interface ScoutLaunchOptions {
+  entryTools?: boolean;
+  codeMode?: boolean;
+}
+
+function requireCodexScoutValue(flag: string, value: string | undefined) {
+  const text = value?.trim().replace(/^(["'])(.*)\1$/s, "$2").trim();
+  if (!text || text.startsWith("-")) throw new Error(`Scout profile requires a value for ${flag}.`);
+}
+
+function codexScoutArgs(providerArgs: string[]): string[] {
+  const args: string[] = [];
+  for (let index = 0; index < providerArgs.length; index++) {
+    const arg = providerArgs[index];
+    if (/^--(?:dangerously-bypass-approvals-and-sandbox|yolo|full-auto)(?:=|$)/.test(arg))
+      throw new Error(`Scout profile cannot configure ${arg.split("=")[0]}.`);
+    const option = /^(--sandbox|--config|--ask-for-approval)(?:=|$)|^(-[sca])=?/.exec(arg);
+    if (!option) {
+      args.push(arg);
+      continue;
+    }
+    const flag = option[1] ?? option[2];
+    const separate = arg === flag;
+    const value = separate ? providerArgs[++index] : arg.slice(option[0].length);
+    requireCodexScoutValue(flag, value);
+    if (flag === "-a" || flag === "--ask-for-approval") continue;
+    if (flag === "-c" || flag === "--config") {
+      const override = /^\s*["']?(sandbox_mode|default_permissions|approval_policy)["']?\s*=(.*)$/s.exec(value);
+      if (!override) {
+        args.push(arg);
+        if (separate) args.push(value);
+        continue;
+      }
+      if (override[1] === "default_permissions") throw new Error("Scout profile cannot configure default_permissions.");
+      requireCodexScoutValue(override[1], override[2]);
+      if (override[1] === "approval_policy") continue;
+    }
+    if (value.includes("danger-full-access")) throw new Error("Scout profile cannot configure danger-full-access.");
+  }
+  return [...args, "--sandbox", "read-only", "--ask-for-approval", "never"];
+}
+
+function antigravityScoutArgs(providerArgs: string[]): string[] {
+  const args: string[] = [];
+  for (let index = 0; index < providerArgs.length; index++) {
+    const arg = providerArgs[index], flag = arg.split("=")[0].replace(/^-(?=[a-z]{2})/, "--");
+    if (["--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--yolo", "--sandbox", "--resume", "--continue", "-r", "-c"].includes(flag))
+      throw new Error(`Scout profile cannot configure ${flag}.`);
+    if (flag === "--disable-slash-commands") continue;
+    if (flag === "--settings") {
+      if (!arg.includes("=") && !providerArgs[index + 1]?.startsWith("-")) index++;
+      continue;
+    }
+    args.push(arg);
+  }
+  return [...args, "--disable-slash-commands", "--settings", JSON.stringify({
+    allowNonWorkspaceAccess: false,
+    statusLine: { enabled: false }, title: { enabled: false },
+    permissions: { deny: ["write_file(*)", "unsandboxed(*)", "read_url(*)", "execute_url(*)"] },
+  })];
+}
+
+export function scoutLaunch(provider: Provider, profile: AgentProfile, options: ScoutLaunchOptions = {}): AgentProfile {
+  if (provider !== "claude" && provider !== "codex" && provider !== "antigravity") return profile;
+  let providerArgs = profile.args;
+  if (/(^|\/)sudo$/.test(profile.command)) {
+    const shape = sudoShape(profile.args);
+    if (!shape.ok) throw new Error("Scout sudo profiles require valid sudo options and an explicit -- executable boundary.");
+    providerArgs = shape.providerArgs;
+  }
+  if (providerArgs.includes("--")) throw new Error("Scout provider arguments cannot end option parsing with --.");
+  const args = profile.args.slice(0, profile.args.length - providerArgs.length);
+  if (provider === "claude") {
+    const builtIn = options.codeMode ? ["Read", "Glob", "Grep", "REPL"] : ["Read", "Glob", "Grep"];
+    const mcp = ["mcp__infinite_team__report"];
+    if (options.entryTools) mcp.push("mcp__infinite_team__entry_post", "mcp__infinite_team__entry_list", "mcp__infinite_team__entry_get");
+    args.push(...restrictedClaudeArgs(providerArgs, "Scout"), "--print", "--permission-mode", "dontAsk",
+      "--tools", builtIn.join(","), "--allowedTools", ...builtIn, ...mcp, "--strict-mcp-config", "--disable-slash-commands");
+  } else if (provider === "codex") args.push(...codexScoutArgs(providerArgs));
+  else args.push(...antigravityScoutArgs(providerArgs));
   return { ...profile, args };
 }
 
@@ -505,6 +601,7 @@ export async function localWorkerEnvironment(
   if (session.team) {
     if (!hooks) throw new Error("Team report channel could not start");
     Object.assign(env, assignmentEnvironment(session.team, provider));
+    if (config.teamContextPath) env.INFINITE_TEAM_CONTEXT_PATH = config.teamContextPath;
     if (session.team.role === "mission-coordinator")
       env.INFINITE_MISSION_ASSIGNMENT = JSON.stringify({ missionId: session.team.runId, memberId: session.team.memberId, revision: session.team.revision });
     if (session.workspaceTrusted) {

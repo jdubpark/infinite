@@ -11,6 +11,7 @@ import { processesCleared, RestoredCommandStops, stopFenced } from "./team-comma
 import { censusCounts } from "./team-leftover.js";
 import { hostProcesses, sameOrUnverifiedBoot, type CensusResult } from "./process-census.js";
 import { TeamReadPool } from "./team-read-pool.js";
+import { sharedReadBasePath, sharedReadStagingPath } from "./scout-workspace.js";
 import { activeTeamRun, automaticRecoveryLimit, commitId, deliveredAtRevision, livePermissionRecoveryStatuses, teamRunDirectory, terminalPermissionCoordinator, timestamp, type TeamKernel } from "./team-kernel.js";
 import type { TeamDiagnostics } from "./team-diagnostics.js";
 import { automaticOperationRecoveryCodes, interruptedOperationReason, recoverableOperationFailure, recoverableUnattributedResult } from "./team-recovery.js";
@@ -51,14 +52,23 @@ function readWorkspaceRecovery(stored: Stored, pending: PendingOperation) {
     else return;
   } else if (pending.kind === "member" && source.role === "scout") {
     const clone = pending.readClone;
+    if (!commitId.test(source.baseCommit)) return;
+    const shared = sharedReadBasePath(run.workspace, source.baseCommit);
+    const validDirectory = (path: string, id: string) => {
+      try {
+        const staging = sharedReadStagingPath(run.workspace, id);
+        return path === staging || path === shared || path === join(run.workspace, "..", "members", id);
+      } catch { return false; }
+    };
     if (clone) {
       if (!pool.findScoutTask(stored, clone.taskId) || (member ? member.taskId !== clone.taskId : source.memberId !== clone.memberId)) return;
-      directory = join(run.workspace, "..", "members", clone.memberId);
+      directory = clone.directory ?? join(run.workspace, "..", "members", clone.memberId);
+      if (!validDirectory(directory, clone.memberId)) return;
     }
     if (member) {
       if (!step) return;
       if (pool.nextLeadResume(stored)?.step.memberIds.at(-1) !== member.memberId) status = member.report ? "reported" : "unavailable";
-    } else if (source.baseCommit !== run.headCommit || source.cwd !== join(run.workspace, "..", "members", source.memberId) ||
+    } else if (source.baseCommit !== run.headCommit || !validDirectory(source.cwd, source.memberId) ||
         !pool.nextReadySteps(stored).length) return;
   } else return;
   return { directory, witness: pending.witness, member, status };
@@ -144,7 +154,8 @@ function isValidPending(value: unknown): boolean {
     && isValidRevision(value.revision)
     && (value.prefixed === undefined || typeof value.prefixed === "boolean")
     && (value.readClone === undefined || (value.kind === "member" && isRecord(value.readClone) &&
-      typeof value.readClone.memberId === "string" && /^[0-9a-f-]{36}$/i.test(value.readClone.memberId) && typeof value.readClone.taskId === "string"))
+      typeof value.readClone.memberId === "string" && /^[0-9a-f-]{36}$/i.test(value.readClone.memberId) && typeof value.readClone.taskId === "string" &&
+      (value.readClone.directory === undefined || (typeof value.readClone.directory === "string" && value.readClone.directory.trim().length > 0))))
     && (value.source === undefined || (isRecord(value.source) && typeof value.source.memberId === "string"))
     && (value.failure === undefined || (isRecord(value.failure) && typeof value.failure.reason === "string" && typeof value.failure.at === "string"));
 }
@@ -276,7 +287,7 @@ export class TeamRestore {
     if (recovery.member && recovery.status) recovery.member.status = recovery.status;
     stored.pending = undefined;
     if (stored.census?.pendingId === pending.id) delete stored.census;
-    this.host.event(stored, pending.kind === "member" ? "The host will prepare a fresh isolated scout workspace." : "The host will check the read-only workspace again before continuing the assignment.");
+    this.host.event(stored, pending.kind === "member" ? "The host will prepare the scout's read-only workspace again." : "The host will check the read-only workspace again before continuing the assignment.");
     this.host.save(stored);
   }
   restore() {

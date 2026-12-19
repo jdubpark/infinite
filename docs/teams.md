@@ -4124,7 +4124,11 @@ For example, a manager with host-selected scout profiles can ask one reader to l
 
 Each request has one to four ordered phases and one to six steps per phase. A step can request findings with evidence, a list of items, source locations, or a verdict on a criterion. Only a list from an earlier phase can supply items to `forEach`. A fixed lineup requires an approved `agentProfileId` on each step when the host does not select scout profiles.
 
-A manager can set `lead.maxAttempts` on a step to reserve attempts for a scout lead. The lead may request one round of readers and returns for its own report when they finish. Each reader works in an isolated read-only copy and reports `read-result` with its assigned output and a `partial` flag. The host checks that copy before accepting the result. The requester receives the recorded results and failures before it continues.
+A manager can set `lead.maxAttempts` on a step to reserve attempts for a scout lead. The lead may request one round of readers and returns for its own report when they finish.
+
+All scouts skip the per-member `team.setup` command. Claude and Codex readers on the host share a read-only checkout at `read-bases/<commit>` within the run. Each reader gets its own `.git/infinite-team-context-<memberId>.json` file. If the shared checkout is dirty, the host gives the new reader an isolated read-only copy. Readers on Sprites and readers using other providers always use isolated read-only copies. See [Read-only scouts](security.md#read-only-scouts) for the launch restrictions.
+
+Each reader reports `read-result` with its assigned output and a `partial` flag. The host checks the reader's checkout before accepting the result. The requester receives the recorded results and failures before it continues.
 
 A small brief allows 12 turns or 8 minutes, a standard brief 25 turns or 15 minutes, and a large brief 50 turns or 30 minutes. The host counts reported turn boundaries and allows a two-minute grace period on wall time. When it stops a reader at the cap, it returns any recorded findings as partial output. A reader with no findings at the cap leaves a failed step.
 

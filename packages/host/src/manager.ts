@@ -31,7 +31,7 @@ import type { FuseGate } from "./fuse/types.js";
 import { haltReason } from "./halt/rules.js";
 import { agentAcceptOption, isCollapsedPermissionPrompt, oneShotRejectOption, permissionEvidenceHash, oneShotPermissionOption } from "./team-permissions.js";
 import { lineupProfiles, nativeContinuationSchema, teamModelProfileSchema, type NativeContinuation, type TeamAssignment, type TeamModelProfile, type TeamPermissionDecision } from "./team-types.js";
-import { composeLaunchPrompt, hasHostLaunchFields, headlessLaunch, matchesSessionRequestFingerprint, missionCoordinatorLaunch, parseMissionCoordinatorProvider, permissionCoordinatorLaunch, sessionAgentProfile, sessionRequestFingerprint, stripHostLaunchFields, teamModelLaunch, withoutSharedContext } from "./launch.js";
+import { composeLaunchPrompt, hasHostLaunchFields, headlessLaunch, matchesSessionRequestFingerprint, missionCoordinatorLaunch, parseMissionCoordinatorProvider, permissionCoordinatorLaunch, scoutCodeModeEnabled, scoutLaunch, sessionAgentProfile, sessionRequestFingerprint, stripHostLaunchFields, teamModelLaunch, withoutSharedContext } from "./launch.js";
 import { withNativeContinuation } from "./native-continuation.js";
 import { SESSION_PERMISSION_ACTOR_LABEL, isRequesterNotice, sessionPermissionRequestId, type SessionPermissionAnswer } from "./permission-session-requests.js";
 import { deferredCallOpen, type HeadlessPermissionChannel } from "./permission-headless.js";
@@ -992,8 +992,12 @@ export class Manager {
       if (request.localUi && openCode?.major === 2) throw new ContentError("Local native OpenCode sessions need OpenCode 1; the installed OpenCode is version 2. Use terminal mode or a team member.");
       const cwd = request.teamCwd ?? projectCwd(project.path, request.cwd);
       let profile = plan?.profile ?? teamModelLaunch(configuredProfile, request.teamModelProfile, openCode?.major);
+      const scout = request.team?.role === "scout";
+      const recorded = request.recordedCodeMode ?? (request.resumedFrom === undefined ? undefined : false);
+      const scoutCodeMode = scout ? (plan?.codeMode ?? scoutCodeModeEnabled(this.config.codeMode?.claude, request.provider, recorded, executionIdentity)) : false;
       if (request.team?.role === "permission-coordinator") profile = permissionCoordinatorLaunch(request.provider, profile);
       if (request.team?.role === "mission-coordinator") profile = missionCoordinatorLaunch(parseMissionCoordinatorProvider(request.provider), profile, scope?.missionReadPaths, request.teamCwd);
+      if (!plan && scout) profile = scoutLaunch(request.provider, profile, { entryTools: request.team?.entryTools, codeMode: scoutCodeMode });
       if (request.continuation) profile = withNativeContinuation(profile, request.continuation);
       const context = plan?.context ?? withoutSharedContext(this.projectContexts.snapshot(request.projectId), executionIdentity);
       const session: Session = {
@@ -1047,8 +1051,7 @@ export class Manager {
       if (headless) session.headless = headless.record;
       const coordinator = request.team?.role === "permission-coordinator" || request.team?.role === "mission-coordinator";
       const facts = { headless: headlessLaunch(request.provider, launchProfile, Boolean(request.team)).headless, served: session.headless?.channel === true, excluded: coordinator };
-      const recorded = request.recordedCodeMode ?? (request.resumedFrom === undefined ? undefined : false);
-      session.codeMode = plan?.codeMode ?? codeModeEnabled(this.config.codeMode?.claude, request.provider, facts, recorded, executionIdentity);
+      session.codeMode = scout ? scoutCodeMode : (plan?.codeMode ?? codeModeEnabled(this.config.codeMode?.claude, request.provider, facts, recorded, executionIdentity));
       if (request.recordedCodeMode && !session.codeMode)
         throw new ContentError("The host asked for Code Mode when this conversation started. Claude Code resumes a Code Mode conversation only with Code Mode on, and a headless resume on this host cannot ask for it. Start a new session instead of resuming it.", 409);
       const prompt = request.nativeArgs !== undefined ? "" : plan?.prompt ?? composeLaunchPrompt(context, request.prompt, request.provider, Boolean(request.team), session.codeMode);
@@ -1061,6 +1064,7 @@ export class Manager {
       const githubGrant = remote ? undefined : sessionGithubGrant(this.config, githubScope, { sessionId: id, projectId: request.projectId }), codexTraceRoot = remote ? undefined : prepareMemberTrace(this.config, id, request.provider, request.team, launchProfile);
       const input = {
         session, executionIdentity, profile: launchProfile, sprite: remote, openCodeMemberEnv, prompt,
+        ...(scope?.teamContextPath ? { teamContextPath: scope.teamContextPath } : {}),
         hooks: plan?.hooks ?? (request.nativeArgs !== undefined ? { claude: false, codex: false } : this.config.attention?.hooks ?? DEFAULT_HOOKS),
         ...(request.workspace ? { executorTokenHash: createHash("sha256").update(request.workspace.token).digest("hex") } : {}),
         ...(headless?.bootstrap ? { permissionChannel: { socket: this.headlessChannel?.primarySocketPath?.() ?? headless.bootstrap.socket } } : {}),

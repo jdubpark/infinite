@@ -2,11 +2,13 @@ import type { ExecutionIdentity, Provider } from "./types.js";
 
 export const CLAUDE_CODE_MODE_ENV = "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE";
 
-export type CodeModeLevel = "off" | "headless" | "all";
+export type CodeModeLevel = "off" | "scouts" | "headless" | "all";
 export interface CodeModeLaunchFacts {
   headless: boolean;
   served: boolean;
   excluded: boolean;
+  scout?: boolean;
+  readOnlyPinned?: boolean;
 }
 
 export function codeModeEnabled(
@@ -17,8 +19,9 @@ export function codeModeEnabled(
   executionIdentity: ExecutionIdentity = "production",
 ): boolean {
   if (provider !== "claude" || executionIdentity === "eval") return false;
-  if (facts.excluded || (facts.headless && !facts.served)) return false;
+  if (facts.excluded || (facts.headless && !facts.served && !facts.readOnlyPinned)) return false;
   if (recorded !== undefined) return recorded;
+  if (level === "scouts") return facts.scout === true;
   return facts.headless ? level === "headless" || level === "all" : level === "all";
 }
 

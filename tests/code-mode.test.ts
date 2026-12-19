@@ -35,3 +35,24 @@ test("native relaunch follows the recorded conversation mode", () => {
   assert.equal(codeModeEnabled("off", "claude", { headless: true, served: true, excluded: false }, true), true);
   assert.equal(codeModeEnabled("all", "claude", { headless: true, served: false, excluded: false }, true), false);
 });
+
+test("an unserved headless scout needs the read-only pin to request Code Mode", () => {
+  const interactive = { headless: false, served: false, excluded: false };
+  const unserved = { ...interactive, headless: true, scout: true };
+  const pinned = { ...unserved, readOnlyPinned: true };
+  assert.equal(codeModeEnabled("scouts", "claude", interactive), false);
+  assert.equal(codeModeEnabled("scouts", "claude", { ...interactive, scout: true }), true);
+  assert.equal(codeModeEnabled("scouts", "claude", { ...unserved, served: true, scout: false }), false);
+  assert.equal(codeModeEnabled("scouts", "claude", { ...unserved, served: true }), true);
+  assert.equal(codeModeEnabled("scouts", "claude", unserved), false);
+  assert.equal(codeModeEnabled("scouts", "claude", unserved, true), false);
+  assert.equal(codeModeEnabled("scouts", "claude", { ...pinned, scout: false }), false);
+  for (const level of ["scouts", "headless", "all"] as const)
+    assert.equal(codeModeEnabled(level, "claude", pinned), true, level);
+  assert.equal(codeModeEnabled("off", "claude", pinned), false);
+  assert.equal(codeModeEnabled("off", "claude", pinned, true), true);
+  assert.equal(codeModeEnabled("scouts", "claude", pinned, false), false);
+  assert.equal(codeModeEnabled("scouts", "claude", pinned, true, "eval"), false);
+  assert.equal(codeModeEnabled("scouts", "claude", { ...pinned, excluded: true }, true), false);
+  assert.equal(codeModeEnabled("scouts", "codex", pinned, true), false);
+});

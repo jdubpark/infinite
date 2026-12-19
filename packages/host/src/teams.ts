@@ -105,7 +105,7 @@ export type RetentionState = { status: TeamRun["status"]; statusAt: string; inte
   evidenceHeldAt?: string };
 const REVIEW_QUIET_WINDOW_MS = 5 * 60_000;
 export type PendingOperation = { id: string; kind: "prepare" | "member" | "result" | "check"; revision: number; prefixed?: boolean;
-  readClone?: { memberId: string; taskId: string };
+  readClone?: { memberId: string; taskId: string; directory?: string };
   source?: { memberId: string; role: TeamMember["role"]; cwd: string; baseCommit: string; headCommit: string; workspace: "member" | "integration" };
   failure?: { code?: string; reason: string; at: string };
   witness?: ProcessWitness;

@@ -71,7 +71,7 @@ export function backfillRun(run: TeamRun, context: BackfillContext): { rows: Out
 
     const group = run.members.slice(0, position).filter(earlier => earlier.revision === member.revision
       && earlier.role === member.role && earlier.taskId === member.taskId);
-    const inherited = group.some(earlier => earlier.cwd === member.cwd);
+    const inherited = member.role === "implementer" && group.some(earlier => earlier.cwd === member.cwd);
     const features = member.role === "scout"
       ? taskFeatures({ role: "scout", paths: [] }, context.map)
       : task

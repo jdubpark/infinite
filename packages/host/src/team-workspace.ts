@@ -244,6 +244,7 @@ export async function removeTeamWorkspace(runDirectory: string, prefix?: TeamCom
   } else {
     await rmAsync(join(safe.target, "integration"), { recursive: true, force: true });
     await rmAsync(join(safe.target, "members"), { recursive: true, force: true });
+    await rmAsync(join(safe.target, "read-bases"), { recursive: true, force: true });
   }
   await rmAsync(safe.target, { recursive: true, force: true }).catch(() => undefined);
   let remaining: string[] | undefined;
@@ -404,16 +405,23 @@ export async function prepareTeamWorkspaceFromMirror(mirror: string, head: strin
   await git(workspace, ["checkout", "-b", branch, head], prefix, 30000, signal);
   return { workspace, branch, baseCommit: head };
 }
-export async function prepareMemberWorkspace(workspace: string, memberId: string, baseCommit: string, prefix?: TeamCommand, signal?: AbortSignal, options?: { readOnly?: boolean }) {
-  safeWorkspaceId(memberId);
-  const parent = join(workspace, "..", "members");
+export function ensureMemberWorkspaceParent(workspace: string, kind: "members" | "read-bases") {
+  const parent = join(workspace, "..", kind);
   let info;
-  try { info = lstatSync(parent); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; mkdirSync(parent, { mode: 0o700 }); }
+  try { mkdirSync(parent, { mode: 0o700 }); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
   try { info = lstatSync(parent); } catch { throw unsafeTeamRoot(); }
   if (!info.isDirectory() || info.isSymbolicLink() || !hostOwned(info)) throw unsafeTeamRoot();
   chmodDirectoryNoFollow(parent, 0o2770);
-  const cwd = join(parent, memberId);
+  return parent;
+}
+export async function prepareMemberWorkspace(workspace: string, memberId: string, baseCommit: string, prefix?: TeamCommand, signal?: AbortSignal, options?: { readOnly?: boolean }) {
+  safeWorkspaceId(memberId);
+  const parent = ensureMemberWorkspaceParent(workspace, "members");
+  return cloneMemberWorkspace(workspace, join(parent, memberId), baseCommit, prefix, signal, options);
+}
+export async function cloneMemberWorkspace(workspace: string, cwd: string, baseCommit: string, prefix?: TeamCommand, signal?: AbortSignal, options?: { readOnly?: boolean }) {
+  const parent = dirname(cwd);
   try { lstatSync(cwd); throw new TeamError(409, "workspace-exists", "A member workspace already exists and needs explicit reconciliation."); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   if (options?.readOnly && !prefix) {
@@ -450,11 +458,18 @@ export function prepareMemberScratch(workspace: string, memberId: string) {
   chmodDirectoryNoFollow(target, 0o2770);
   return target;
 }
+export function memberContextFileName(memberId?: string): string {
+  return memberId === undefined ? "infinite-team-context.json" : `infinite-team-context-${safeWorkspaceId(memberId)}.json`;
+}
+export function memberContextPath(memberId?: string): string {
+  return `.git/${memberContextFileName(memberId)}`;
+}
 const writeTeamContextScript = `
 const fs = require("node:fs");
 const path = require("node:path");
 const metadata = path.join(process.cwd(), ".git");
 const name = process.argv[1];
+const fileName = process.argv[2] || "infinite-team-context.json";
 const chunks = [];
 let directoryFd, fileFd, temporary;
 function fail() { throw new Error("unsafe context destination"); }
@@ -478,7 +493,8 @@ process.stdin.on("end", () => {
     directoryFd = fs.openSync(metadata, fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY || 0) | noFollow);
     const openedInfo = fs.fstatSync(directoryFd);
     if (!openedInfo.isDirectory() || openedInfo.dev !== metadataInfo.dev || openedInfo.ino !== metadataInfo.ino) fail();
-    const target = path.join(metadata, "infinite-team-context.json");
+    if (!/^infinite-team-context(?:-[A-Za-z0-9_-]{1,120})?\\.json$/.test(fileName)) fail();
+    const target = path.join(metadata, fileName);
     targetInfo(target);
     temporary = path.join(metadata, ".infinite-team-context." + name + ".tmp");
     fileFd = fs.openSync(temporary, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | noFollow, 0o600);
@@ -507,7 +523,8 @@ process.stdin.on("end", () => {
   }
 });
 `;
-export async function writeTeamContext(cwd: string, context: unknown, prefix?: TeamCommand, signal?: AbortSignal): Promise<number> {
+export async function writeTeamContext(cwd: string, context: unknown, prefix?: TeamCommand, signal?: AbortSignal, memberId?: string): Promise<number> {
+  const filename = memberContextFileName(memberId);
   let serialized: string | undefined;
   try { serialized = JSON.stringify(context, null, 2); } catch { throw new TeamError(409, "team-context-invalid", "The team context could not be serialized safely."); }
   if (serialized === undefined) throw new TeamError(409, "team-context-invalid", "The team context must be a JSON value.");
@@ -520,7 +537,7 @@ export async function writeTeamContext(cwd: string, context: unknown, prefix?: T
     throw new TeamError(409, "invalid-workspace", "The member workspace must be a Git repository root.");
   const text = `${serialized}\n`;
   const nonce = randomUUID();
-  const result = await teamCommand({ command: process.execPath, args: ["-e", writeTeamContextScript, nonce] }, canonical, signal, 30000, prefix, text);
+  const result = await teamCommand({ command: process.execPath, args: ["-e", writeTeamContextScript, nonce, filename] }, canonical, signal, 30000, prefix, text);
   if (result.exitCode !== 0 || result.interrupted || result.truncated || !result.stdout.includes(`INFINITE_TEAM_CONTEXT_WRITTEN:${nonce}`))
     throw new TeamError(409, "team-context-write-failed", "The complete team context could not be stored safely in Git metadata; do not launch this member.");
   return Buffer.byteLength(text, "utf8");

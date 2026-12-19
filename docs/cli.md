@@ -631,6 +631,25 @@ To preserve native command and flag semantics, native CLI launches do not append
 
 Use separate configured worktrees for parallel writers. Multiple sessions launched against the same project directory share that working directory. Do not assume that a new session automatically creates a Git worktree.
 
+## Claude Code Mode on the host
+
+Run `infinite code-mode [claude <off|scouts|headless|all>] --config FILE` on the host. The first command below prints the saved level. The second sets it for new Claude scouts on the host and on Sprites.
+
+```sh
+infinite code-mode --config FILE
+infinite code-mode claude scouts --config FILE
+```
+
+Run updates as the account that owns the host configuration. The command validates the configuration and atomically replaces the file with mode `0600`. The account that runs the command owns the new file. For example, if `infinite-host` owns `/etc/infinite/config.json`, use the following command to keep that ownership.
+
+```sh
+sudo -u infinite-host infinite code-mode claude scouts --config /etc/infinite/config.json
+```
+
+The command needs no vault key. Restart the host to apply a change. Existing conversations keep their recorded mode.
+
+`off` is the default. `scouts` leaves implementers and owner sessions unchanged. `headless` also includes Claude sessions that the headless permission channel serves. `all` adds interactive Claude sessions. See [Claude Code Mode](security.md#claude-code-mode) for tool restrictions and exclusions.
+
 ## Install and pair another laptop
 
 Install Node.js 22.14 or newer and run `make`. Choose a [relay registered to the host](remote-machines.md) or a direct connection to its private API.

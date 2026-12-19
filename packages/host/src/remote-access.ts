@@ -28,6 +28,7 @@ const PROJECT_ID = /^[a-z0-9-]{1,80}$/;
 const TASK_ID = /^(?:scout:)?[a-z][a-z0-9-]{0,39}$/;
 const DECISION_ID = /^[A-Za-z0-9_.:-]{1,200}$/;
 const COMPONENT_ID = /^[A-Za-z0-9_-]{1,160}$/;
+const FEED_PROFILE = /^(?:[A-Za-z0-9][A-Za-z0-9._:-]{0,127}|@[A-Za-z0-9_]{2,24})$/;
 const DIAGRAM_ID = /^[A-Za-z0-9_:.-]{1,200}$/;
 const BEHAVIOR_ID = /^[A-Za-z][A-Za-z0-9_.:-]{0,79}$/;
 const WORK_ID = /^(team|mission|goal):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -55,6 +56,20 @@ function allowedPath(method: RemoteMethod, path: string): boolean {
   const parsed = parsePathSegments(path);
   if (!parsed) return false;
   const { rawPathname, raw, decoded } = parsed;
+  if (raw[1] === "feed") {
+    if (method === "GET") {
+      if (raw.length === 3) return ["timeline", "profiles", "notifications", "search", "status"].includes(raw[2]);
+      return raw.length === 4 && ((raw[2] === "posts" && UUID.test(decoded[3]))
+        || (raw[2] === "profiles" && FEED_PROFILE.test(decoded[3])));
+    }
+    if (method !== "POST") return false;
+    if (["/api/feed/posts", "/api/feed/arena/config", "/api/feed/notifications/read"].includes(rawPathname)) return true;
+    return raw.length === 5 && (
+      (raw[2] === "posts" && UUID.test(decoded[3]) && raw[4] === "engage")
+      || (raw[2] === "decisions" && UUID.test(decoded[3]) && raw[4] === "answer")
+      || (raw[2] === "profiles" && FEED_PROFILE.test(decoded[3]) && raw[4] === "action")
+    );
+  }
   if (method === "GET" && rawPathname === "/api/me") return true;
   if (method === "GET" && rawPathname === "/api/machine/resources") return true;
   if (method === "GET" && ["/api/permissions/log", "/api/permissions/candidates", "/api/permissions/status"].includes(rawPathname)) return true;

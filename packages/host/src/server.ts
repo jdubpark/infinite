@@ -62,6 +62,8 @@ import { usagePlanSchema } from "./usage-api.js";
 import { registerInterruptedTaskMetricsRoute, registerRepairMetricsRoute } from "./repair-metrics-routes.js";
 import { registerTeamMemberRoutes } from "./team-member-routes.js";
 import { TeamService, TeamError } from "./teams.js";
+import { FeedStore, feedGoalKey, withFeedSpend } from "./feed-store.js";
+import { createFeedSubsystem } from "./feed-routes.js";
 import { readDecisionQueue } from "./decision-queue-read.js";
 import { objectiveRoutes } from "./objective-routes.js";
 import { sendSessionList } from "./session-list.js";
@@ -278,7 +280,8 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   });
   outbox.registerProjector(outcomeProjector(evidence, { prices: config.usage?.prices }));
   const evalHost: EvalHost = new EvalHost({ config, store: evidence, source: projectSource, hostLoad: manager.hostLoad, halt: () => halt, runs: () => teams.understandingRecords(), teams: () => teams, sessions: manager, cost: sessionId => sessionCostOf(usage.session(sessionId)), usage: () => usage, fuse: () => gate });
-  const fuse = new FuseService({ config, key, store: evidence, spend: createFuseSpendReader(() => usage), sessionExists: id => {
+  const feedStore = new FeedStore(evidence, manager);
+  const fuse = new FuseService({ config, key, store: evidence, spend: withFeedSpend(evidence, createFuseSpendReader(() => usage)), sessionExists: id => {
     try { manager.meta(id); return true; } catch (error) { return (error as NodeJS.ErrnoException).code !== "ENOENT"; }
   } });
   const blackboard = new Blackboard(evidence);
@@ -389,7 +392,8 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   ownerServices.missions = missions;
   const sweepEvidence = () => {
     lateReceipts();
-    evidence.sweep(id => teams.hasRecordFile(id) || missions.hasRecordFile(id));
+    const goalIds = new Set(goals.statuses().map(goal => feedGoalKey(goal.id)));
+    evidence.sweep(id => teams.hasRecordFile(id) || missions.hasRecordFile(id) || goalIds.has(id));
     sweepExpiredOutcomes(evidence, new Date().toISOString(), undefined, config.teams?.outcomes?.retentionDays);
     sweepExpiredVerdicts(evidence, new Date().toISOString());
     sweepExpiredDecisions(evidence, new Date().toISOString());
@@ -793,7 +797,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
         ...(repositoryBriefings ? { repositoryBriefings: { model: repositoryBriefings.model, automatic: config.repositoryBriefings!.automatic } } : {}),
         ...(config.remote?.enabled ? { remoteTerminal: 1 } : {}),
         desktop: { resources: 1, files: 1, fileTransfer: 1, chunkBytes: DESKTOP_LIMITS.chunkBytes, maxFileBytes: DESKTOP_LIMITS.maxFileBytes },
-        swarmContext: 1,
+        swarmContext: 1, feed: 1,
       },
     }),
   );
@@ -1211,6 +1215,8 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     return res.json(missionBoard(missions.list(), teams.list(), goals.list(), config.projects, id => memberships.get(id)));
   });
   app.get("/api/decision-queue", async (_req, res) => res.json(await readDecisionQueue({ manager, cmux, permissions: sessionPermissions, teams, goals, missions })));
+  const feedSubsystem = createFeedSubsystem({ app, config, manager, cmux, permissions: sessionPermissions, teams, goals, missions, blackboard,
+    store: feedStore, halt, fuse, requireRole, startInProject, assertNoHandoff, inputAuthority, missionManagedSession });
   registerDigestRoute(app, { teams, goals, missions, fuse, halt });
   app.get("/api/teams/:id", (req, res) => res.json(teams.get(id.parse(req.params.id))));
   const contextTouches = new ContextTouches({
@@ -2097,6 +2103,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   );
   const server = createServer(app);
   server.once("listening", () => {
+    feedSubsystem.start();
     linear.start();
     teams.start();
     goals.start();
@@ -2120,7 +2127,10 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     void halt.start().catch(() => {});
     void mainCheck?.start().catch(() => {});
   });
+  let evidenceClosed: Promise<void> | undefined;
+  const stopFeed = () => evidenceClosed ??= feedSubsystem.stop().finally(closeEvidence);
   server.once("close", () => {
+    void stopFeed();
     headlessChannel.close();
     void mcp?.close();
     teams.close();
@@ -2140,14 +2150,13 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     readings.stop();
     projectSource.stop(); void projectSync.close();
     halt.stop();
-    closeEvidence();
     void mainCheck?.close();
   });
   const closeTerminals = connectTerminals(server, manager, authenticate, missionManagedSession);
   const closeNative = connectNativeFrontends(server, manager, authenticate, missionManagedSession);
   const closeRemote = connectRemoteAccess(server, config);
-  const closeConnections = () => { const mainCheckClosed = mainCheck?.close() ?? Promise.resolve(); routines.close(); live.close(); handoffs.close(); missions.close(); intake?.close(); intakeSlack?.close(); readings.stop(); goals.close(); const teamsClosed = teams.close(); halt.stop(); closeEvidence(); usage.close(); balances.close(); linear.close(); repositoryGraphs?.close(); const briefingClosed = Promise.allSettled([teamsClosed, mainCheckClosed, sprites?.close(), projectSync.close(), mcp?.close(), repositoryBriefings?.close(), understandingRuntime.close(), understandingBehaviors.close(), workNarratives.close()]).then(results => { const failed = results.find(result => result.status === "rejected"); if (failed) throw failed.reason; }); closeTerminals(); closeNative(); closeRemote(); desktopFiles.close(); cmux?.close(); server.closeAllConnections(); return briefingClosed; };
-  return { app, manager, projectSync, teams, goals, routines, missions, readings, sessions: { list: listSessions }, pushStore, server, mcpServer: mcp?.server, closeConnections, fuse, halt, mainCheck, sprites,
+  const closeConnections = () => { const feedClosed = stopFeed(); const mainCheckClosed = mainCheck?.close() ?? Promise.resolve(); routines.close(); live.close(); handoffs.close(); missions.close(); intake?.close(); intakeSlack?.close(); readings.stop(); goals.close(); const teamsClosed = teams.close(); halt.stop(); usage.close(); balances.close(); linear.close(); repositoryGraphs?.close(); const briefingClosed = Promise.allSettled([feedClosed, teamsClosed, mainCheckClosed, sprites?.close(), projectSync.close(), mcp?.close(), repositoryBriefings?.close(), understandingRuntime.close(), understandingBehaviors.close(), workNarratives.close()]).then(results => { const failed = results.find(result => result.status === "rejected"); if (failed) throw failed.reason; }); closeTerminals(); closeNative(); closeRemote(); desktopFiles.close(); cmux?.close(); server.closeAllConnections(); return briefingClosed; };
+  return { app, manager, projectSync, feed: feedSubsystem.feed, teams, goals, routines, missions, readings, sessions: { list: listSessions }, pushStore, server, mcpServer: mcp?.server, closeConnections, fuse, halt, mainCheck, sprites,
     permissions: { holder: (sessionId: string, promptId: number) => sessionPermissions.holder(sessionId, promptId),
       ownerClass: (sessionId: string, promptId: number) => permissionDelivery.ownerClass(sessionId, promptId) }, permissionAgent };
 }

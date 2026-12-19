@@ -3,6 +3,8 @@ import { randomBytes, randomUUID as nodeUUID } from "node:crypto";
 type AppStateStatus = "active" | "inactive" | "background";
 const listeners = new Set<(state: AppStateStatus) => void>();
 
+export const StyleSheet = { hairlineWidth: 1, create: <T>(styles: T) => styles };
+
 export const AppState = {
   currentState: "active" as AppStateStatus,
   addEventListener(_type: "change", listener: (state: AppStateStatus) => void) {

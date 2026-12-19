@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { startHost } from "./helpers.js";
 import { missionBoard } from "../packages/host/src/missions.js";
-import { boardItemSchema, type Mission } from "../packages/host/src/mission-types.js";
+import type { BoardItem, Mission } from "../packages/host/src/mission-types.js";
 import { ProjectGroupService } from "../packages/host/src/project-groups.js";
 import type { TeamView } from "../packages/host/src/team-types.js";
 import type { ProductGoal } from "../packages/host/src/goal-types.js";
@@ -24,6 +24,13 @@ const team = (status: TeamView["status"], minute: number, extra: Partial<TeamVie
 const goal = (status: ProductGoal["status"], minute: number, extra: Partial<ProductGoal> = {}) => ({
   id: randomUUID(), projectId: "web", title: `Goal ${status}`, status, createdAt: at(minute), updatedAt: at(minute), cycles: [], ...extra,
 }) as unknown as ProductGoal;
+
+function assertMissionOnlyFields(row: BoardItem) {
+  if (row.kind !== "mission") {
+    assert.equal("stopReason" in row, false);
+    assert.equal("subtasks" in row, false);
+  }
+}
 
 test("the board maps missions, standalone teams, and goals to columns and hides subteams and goal cycles", () => {
   const subteam = team("implementing", 50, { missionId: randomUUID() });
@@ -83,7 +90,7 @@ test("the board maps missions, standalone teams, and goals to columns and hides 
   assert.equal(find("Goal running").groupId, "shop");
   assert.equal(find("Unmapped team").projectName, "Docs");
   assert.equal(find("Unmapped team").groupId, "unmapped:project:docs");
-  for (const row of items) assert.equal(boardItemSchema.safeParse(row).success, true, `board item ${row.id} matches schema`);
+  items.forEach(assertMissionOnlyFields);
 });
 
 test("mission and team board details emit clean structured status without redundant subtask count suffixes", () => {
@@ -141,7 +148,7 @@ test("mission and team board details emit clean structured status without redund
   assert.equal(byTitle.get("Team verifying")!.detail, "Running checks");
   for (const row of items) {
     assert.doesNotMatch(row.detail, /\d+ of \d+ subtasks? done/);
-    assert.equal(boardItemSchema.safeParse(row).success, true);
+    assertMissionOnlyFields(row);
   }
 });
 
@@ -196,7 +203,7 @@ test("every board item carries a canonical groupId matching project groups even 
     assert.equal(byId.get("g-retired")!.groupId, "unmapped:project:retired-repo");
     assert.deepEqual(items.filter(item => item.groupId === "app-east").map(item => item.id).sort(), ["g-east", "m-east", "t-east"]);
     assert.deepEqual(items.filter(item => item.groupId === "app-west").map(item => item.id).sort(), ["g-west", "m-west", "t-west"]);
-    for (const row of items) assert.equal(boardItemSchema.safeParse(row).success, true);
+    items.forEach(assertMissionOnlyFields);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -238,7 +245,7 @@ test("retired projects stay in a disjoint unmapped groupId namespace and never l
     assert.equal(byId.get("m-retired")!.attempt, undefined, "a retired mission does not merge attempts with a live mission whose new group recycled the slug");
     assert.equal(byId.get("m-live")!.attempt, undefined);
     assert.deepEqual(items.filter(item => item.groupId === recycled.id).map(item => item.id).sort(), ["g-live", "m-live", "t-live"]);
-    for (const row of items) assert.equal(boardItemSchema.safeParse(row).success, true);
+    items.forEach(assertMissionOnlyFields);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

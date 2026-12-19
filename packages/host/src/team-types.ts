@@ -44,7 +44,6 @@ import {
   type DeliveryReconciliationReport,
   type PermissionDecisionReport,
   type TeamCheck,
-  type TeamCommand,
   type TeamDecision,
   type TeamLeftoverProcesses,
   type TeamMemberSavedWork,
@@ -55,7 +54,7 @@ import {
 } from "./team-state-schemas.js";
 
 export * from "./team-state-schemas.js";
-export { CAPABILITY_TRACKS, capabilityTrackSchema, type CapabilityTrack } from "./task-features.js";
+export { CAPABILITY_TRACKS, type CapabilityTrack } from "./task-features.js";
 
 export const teamRetentionSchema = z.object({
   finishedMinutes: z.number().int().min(0).max(10080).default(60),
@@ -101,7 +100,7 @@ export const nativeContinuationSchema = z.object({
 export type NativeContinuation = z.infer<typeof nativeContinuationSchema>;
 export const DEFAULT_PERMISSION_SCOPE = "Approve one-time development operations that an engineer would routinely run for the accepted objective and assigned role inside the assigned workspace: repository inspection and fetch, scoped edits and staging, dependency installation from the repository's declared manifests and lockfiles, test planning, builds, tests, scripts, local listeners and local browser checks. These may run outside the provider sandbox and use network access, local sockets, IPC and task-owned temporary files while preserving the assigned repository and path scope. Delivery operations require the run's separate pinned delivery policy. Escalate only production or staging actions such as deploy, promote, roll out, release or publish, new or external credentials, other repositories, global or account settings, destructive operations outside the assigned workspace, persistent approvals, permission bypasses, and commands whose effect is unrelated to the task or appears malicious.";
 export const DEFAULT_PERMISSION_LIMIT = 25;
-export const MAX_PERMISSION_LIMIT = 50;
+const MAX_PERMISSION_LIMIT = 50;
 export const LEGACY_DEFAULT_PERMISSION_SCOPES: readonly string[] = [
   "Approve one-time repository read, edit, build and test operations required by the accepted task within its assigned workspace, including a one-time run of the task's tests or accepted checks outside the provider sandbox. Delivery operations require the run's separate pinned delivery policy. Escalate new credentials, other repositories, global settings, deployment, destructive operations, persistent approvals, other permission bypasses and unclear effects.",
   "Approve one-time development operations required by the accepted objective and assigned role, including repository inspection and fetch, scoped edits and staging, test planning, builds, tests and local browser checks. These may run outside the provider sandbox and use task-owned temporary files while preserving the assigned repository and path scope. Delivery operations require the run's separate pinned delivery policy. Escalate new credentials, other repositories, global settings, deployment, destructive operations, persistent approvals, permission bypasses and unclear effects.",
@@ -223,29 +222,7 @@ export const teamProjectSchema = z.object({
     context.addIssue({ code: "custom", path: ["handoffMaxTotalMinutes"], message: "The handoff ceiling cannot be shorter than its time limit." });
 });
 export type TeamProject = z.infer<typeof teamProjectSchema>;
-export type ConfiguredTeamProject = Omit<TeamProject, "checks" | "establishChecks" | "mainCheck"> & {
-  checks: [TeamCommand, ...TeamCommand[]];
-  establishChecks?: never;
-  mainCheck?: { minutes?: number };
-};
-export type EstablishChecksTeamProject = Omit<TeamProject, "checks" | "establishChecks" | "mainCheck"> & {
-  checks: [];
-  establishChecks: true;
-  mainCheck?: never;
-};
-export type TeamProjectState = ConfiguredTeamProject | EstablishChecksTeamProject;
-export function isEstablishChecksProject(project: TeamProject): project is EstablishChecksTeamProject {
-  return project.establishChecks === true && project.checks.length === 0 && project.mainCheck === undefined;
-}
-export function isConfiguredChecksProject(project: TeamProject): project is ConfiguredTeamProject {
-  return project.establishChecks === undefined && project.checks.length > 0;
-}
-export function projectTeamProject(project: TeamProject): TeamProjectState {
-  if (isEstablishChecksProject(project)) return project;
-  if (isConfiguredChecksProject(project)) return project;
-  throw new Error("Invalid team project state: configure checks or set establishChecks with empty checks and no mainCheck.");
-}
-export const teamVerificationSchema = z.object({
+const teamVerificationSchema = z.object({
   setup: teamCommandSchema.optional(),
   checks: z.array(teamCommandSchema).min(1).max(8),
 }).strict();
@@ -261,7 +238,6 @@ const modelProfileFields = {
 };
 const effort = z.enum(["low", "medium", "high", "xhigh", "max"]);
 export const claudeTeamModelProfileSchema = z.object({ id: modelProfileFields.id, label: modelProfileFields.label, provider: z.literal("claude"), model: modelProfileFields.model, effort, tier: modelProfileFields.tier, dataUse: modelProfileFields.dataUse, limitFallback: modelProfileFields.limitFallback, tracks: modelProfileFields.tracks }).strict();
-export type ClaudeTeamModelProfile = z.infer<typeof claudeTeamModelProfileSchema>;
 export const antigravityTeamModelProfileSchema = claudeTeamModelProfileSchema.extend({ provider: z.literal("antigravity") });
 export const teamModelProfileSchema = z.discriminatedUnion("provider", [
   claudeTeamModelProfileSchema,
@@ -557,7 +533,7 @@ export function withoutCriteria(goal: TeamGoalContext): TeamGoalContext {
   return rest;
 }
 export type TeamEvidence = z.infer<typeof teamEvidenceSchema>;
-export const teamBriefSchema = z.object({
+const teamBriefSchema = z.object({
   title: z.string().trim().min(1).max(100), problem: z.string().trim().min(1).max(3000),
   evidence: z.array(teamEvidenceSchema).min(1).max(12), dataShape: z.string().trim().min(1).max(3000),
   acceptance: z.array(z.string().trim().min(1).max(1000)).min(1).max(8),
@@ -565,25 +541,24 @@ export const teamBriefSchema = z.object({
   track: capabilityTrackSchema.optional(),
 }).strict();
 export type TeamBrief = z.infer<typeof teamBriefSchema>;
-export const teamAcceptanceEvidenceSchema = z.object({
+const teamAcceptanceEvidenceSchema = z.object({
   criterion: z.number().int().min(1).max(8), verdict: z.enum(["verified", "not-verified", "inconclusive"]),
   evidence: z.string().trim().min(1).max(600),
 }).strict();
 export type TeamAcceptanceEvidence = z.infer<typeof teamAcceptanceEvidenceSchema>;
-export const teamScoutPlanSchema = z.object({ id: taskId, title: z.string().trim().min(1).max(100), instructions: z.string().trim().min(1).max(4000), agentProfileId: z.string().regex(ID_RE).optional() }).strict();
+const teamScoutPlanSchema = z.object({ id: taskId, title: z.string().trim().min(1).max(100), instructions: z.string().trim().min(1).max(4000), agentProfileId: z.string().regex(ID_RE).optional() }).strict();
 export type TeamScoutPlan = z.infer<typeof teamScoutPlanSchema>;
-export const teamTaskCriterionRefsSchema = z.strictObject({
+const teamTaskCriterionRefsSchema = z.strictObject({
   objectiveVersion: z.number().int().min(1).max(1_000_000),
   criteria: z.array(z.string().regex(ID_RE)).min(1).max(CRITERIA_ROWS_MAX),
 }).superRefine((refs, context) => {
   if (new Set(refs.criteria).size !== refs.criteria.length)
     context.addIssue({ code: "custom", path: ["criteria"], message: "A task may name each objective criterion only once." });
 });
-export type TeamTaskCriterionRefs = z.infer<typeof teamTaskCriterionRefsSchema>;
 export type TeamGoalCriteriaPlanPin = { objectiveVersion: number };
 export const FINDING_REF_RE = /^[A-Za-z0-9][A-Za-z0-9.:_-]{0,127}$/;
 export const MAX_TASK_FINDING_USES = 4;
-export const taskFindingUsesSchema = z.array(z.string().regex(FINDING_REF_RE)).max(MAX_TASK_FINDING_USES).superRefine((uses, context) => {
+const taskFindingUsesSchema = z.array(z.string().regex(FINDING_REF_RE)).max(MAX_TASK_FINDING_USES).superRefine((uses, context) => {
   if (new Set(uses).size !== uses.length)
     context.addIssue({ code: "custom", message: "A task may name each finding only once." });
 });
@@ -616,7 +591,7 @@ export const blockerEvidenceSchema = z.object({
 export type BlockerEvidence = z.infer<typeof blockerEvidenceSchema>;
 const questionReportShape = { kind: z.literal("question"), question: z.string().min(1).max(4000), options: z.array(z.string().min(1).max(500)).max(4).default([]), answerMode: z.enum(["approval", "single", "multiple"]).optional(), interrupt: questionInterruptSchema.optional() };
 const recordedDeliveryReconciliationReportSchema = z.object({ kind: z.literal("delivery-reconciliation"), headCommit: commitHashSchema, repository: githubRepository, branch: gitBranch, baseHeadCommit: commitHashSchema, disposition: z.enum(["no-publication", "owned-branch", "pull-request"]), remoteHeadCommit: commitHashSchema.optional(), pullRequestUrl: z.string().trim().min(1).max(500).optional(), summary: z.string().trim().min(1).max(4000) }).strict();
-export const strictDeliveryReconciliationReportSchema = deliveryReconciliationReportSchema;
+const strictDeliveryReconciliationReportSchema = deliveryReconciliationReportSchema;
 export const taskLimitationsSchema = z.array(z.string().trim().min(1).max(MAX_TASK_LIMITATION_CHARS)).max(MAX_TASK_LIMITATIONS)
   .describe("Optional list of concrete limitations or unverified gaps.");
 const sharedTeamReportVariants = [
@@ -662,7 +637,6 @@ export interface TeamReportEnvelope {
   revision: number;
   report: LiveTeamReport;
 }
-export type RecordedTeamReportEnvelope = z.infer<typeof recordedTeamReportEnvelopeSchema>;
 export type TeamAssignment = { runId: string; memberId: string; revision: number; role: TeamRole | "mission-coordinator"; taskId?: string; verificationRefused?: true; entryTools?: true; hostProfiles?: true };
 export type TeamStatus = "planning" | "discovering" | "implementing" | "integrating" | "verifying" | "reviewing" | "delivering" | "merged" | "needs-input" | "paused" | "blocked" | "ready-for-review" | "no-change" | "cancelled";
 export interface TeamMember extends TeamAssignment {

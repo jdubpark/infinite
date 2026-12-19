@@ -5,16 +5,17 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { claudeProgramInstructions, memberLaunchPrompt } from "../packages/host/src/code-mode.js";
+import { claudeProgramInstructions, memberLaunchPrompt, type CodeModeLevel } from "../packages/host/src/code-mode.js";
 import { type ConfigComponents, configId, memberConfiguration, promptVersion, readGuidanceDigest, renderedPrompts } from "../packages/host/src/config-identity.js";
 import { EventOutbox } from "../packages/host/src/evidence/outbox.js";
 import { EvidenceStore, evidenceDatabasePath } from "../packages/host/src/evidence/store.js";
-import { memberCodeModeExpected } from "../packages/host/src/launch.js";
+import { memberCodeModeExpected, scoutCodeModeEnabled } from "../packages/host/src/launch.js";
 import { Manager } from "../packages/host/src/manager.js";
+import { HeadlessPermissionChannel } from "../packages/host/src/permission-headless.js";
 import { startFrame, type RouterStart } from "../packages/host/src/routing-auto.js";
 import type { RoutingRecorder } from "../packages/host/src/routing-recorder.js";
 import { pinRouting } from "../packages/host/src/routing-policy.js";
-import type { TeamLineup, TeamModelProfile, TeamRun, TeamTask } from "../packages/host/src/team-types.js";
+import type { TeamAssignment, TeamLineup, TeamModelProfile, TeamRun, TeamTask } from "../packages/host/src/team-types.js";
 import type { AgentProfile, Config } from "../packages/host/src/types.js";
 import { schedulerFixture } from "./fixtures/team-scheduler.js";
 import { waitFor } from "./helpers.js";
@@ -66,13 +67,15 @@ test("a member's configuration identity differs with the mode its launch recorde
   }
 });
 
-test("the mode a new Claude member would start in is read from the level and the shape of the launch profile", () => {
-  const config = (level: "off" | "headless" | "all" | undefined, claude: AgentProfile | undefined): Pick<Config, "agents" | "codeMode"> =>
+test("implementer routing estimates Code Mode from the level and the Claude launch profile", () => {
+  const config = (level: CodeModeLevel | undefined, claude: AgentProfile | undefined): Pick<Config, "agents" | "codeMode"> =>
     ({ agents: { ...(claude ? { claude } : {}) } as Config["agents"], ...(level ? { codeMode: { claude: level } } : {}) });
   const interactive = { command: "claude", args: [] }, headless = { command: "claude", args: ["-p"] };
   const viaSudo = { command: "/usr/bin/sudo", args: ["-n", "-u", "agent", "--", "claude", "--print"] };
-  const cases: Array<[string, AgentProfile | undefined, "off" | "headless" | "all" | undefined, boolean]> = [
+  const cases: Array<[string, AgentProfile | undefined, CodeModeLevel | undefined, boolean]> = [
     ["no level", interactive, undefined, false], ["off", interactive, "off", false],
+    ["scouts level, interactive implementer", interactive, "scouts", false],
+    ["scouts level, headless implementer", headless, "scouts", false],
     ["headless level, interactive launch", interactive, "headless", false], ["all, interactive launch", interactive, "all", true],
     ["off, headless launch", headless, "off", false], ["headless level, headless launch", headless, "headless", true],
     ["all, headless launch", headless, "all", true], ["all, headless launch through sudo", viaSudo, "all", true],
@@ -81,6 +84,15 @@ test("the mode a new Claude member would start in is read from the level and the
     ["all, no Claude profile", undefined, "all", false],
   ];
   for (const [name, profile, level, expected] of cases) assert.equal(memberCodeModeExpected(config(level, profile)), expected, name);
+});
+
+test("pinned Claude scouts qualify for headless Code Mode without a permission channel", () => {
+  assert.equal(scoutCodeModeEnabled("scouts", "claude"), true);
+  assert.equal(scoutCodeModeEnabled("headless", "claude"), true);
+  assert.equal(scoutCodeModeEnabled("off", "claude"), false);
+  assert.equal(scoutCodeModeEnabled("scouts", "claude", false), false);
+  assert.equal(scoutCodeModeEnabled("scouts", "claude", true, "eval"), false);
+  assert.equal(scoutCodeModeEnabled("scouts", "codex"), false);
 });
 
 test("routing scores a Claude candidate at the prompt version of the mode a new member would start in", () => {
@@ -133,7 +145,7 @@ test("a Claude member records the configuration of the mode its launch recorded"
 
 test("a routed start reads the mode a new Claude member would start in", async () => {
   const lineup: TeamLineup = { ...mixedLineup, implementers: [claudeLight, mixedLineup.implementers[1]!] };
-  for (const [level, expected] of [["all", true], ["off", false]] as const) {
+  for (const [level, expected] of [["all", true], ["off", false], ["scouts", false]] as const) {
     const f = schedulerFixture();
     try {
       f.config.agents.claude = { command: "claude", args: [] };
@@ -154,26 +166,31 @@ test("a routed start reads the mode a new Claude member would start in", async (
   }
 });
 
-async function launchMember(level: "off" | "all" | undefined, provider: "claude" | "codex", role: string | null = "implementer", nativeArgs?: string[]) {
+async function launchMember(level: CodeModeLevel | undefined, provider: "claude" | "codex", role: TeamAssignment["role"] | null = "implementer", nativeArgs?: string[]) {
   const root = mkdtempSync(join(tmpdir(), "infinite-member-rule-"));
   const log = join(root, "launch.json");
   const agent = join(root, "agent.mjs");
   writeFileSync(agent, `import { writeFileSync } from 'node:fs';
-writeFileSync(${JSON.stringify(log)}, JSON.stringify({ args: process.argv.slice(2), mode: process.env.CLAUDE_CODE_EXPERIMENTAL_CODE_MODE ?? null }));
+writeFileSync(${JSON.stringify(log)}, JSON.stringify({ args: process.argv.slice(2), mode: process.env.CLAUDE_CODE_EXPERIMENTAL_CODE_MODE ?? null, context: process.env.INFINITE_TEAM_CONTEXT_PATH }));
 setTimeout(() => process.exit(0), 300);
 `);
   const host = await fixture("success", undefined, level ? { codeMode: { claude: level } } : {}, { noServer: true });
   try {
     const config = host.host.config;
     config.agents[provider] = { command: process.execPath, args: [agent] };
-    const manager = new Manager(config, readFileSync(config.keyFile));
+    const key = readFileSync(config.keyFile);
+    const manager = new Manager(config, key);
+    manager.useHeadlessChannel(new HeadlessPermissionChannel({ key, sessions: manager, services: {} }));
     const cwd = join(config.teams!.workspaceDir, randomUUID(), "integration");
     mkdirSync(cwd, { recursive: true });
-    const assignment = { runId: randomUUID(), memberId: randomUUID(), revision: 1, role, taskId: "a" } as never;
+    const assignment = { runId: randomUUID(), memberId: randomUUID(), revision: 1, taskId: "a" };
+    const scope = role === "scout" ? { teamContextPath: join(cwd, "scout-context.json") } : {};
     const request = { requestId: randomUUID(), projectId: "rehearsal", provider, title: "Member", prompt: PROMPT, ...(nativeArgs ? { nativeArgs } : {}) };
-    const session = role === null ? await manager.create(request, "owner") : await manager.createTeamSession(request, assignment, cwd);
+    const session = role === null ? await manager.create(request, "owner")
+      : await manager.createTeamSession(request, { ...assignment, role }, cwd, undefined, undefined, false, scope);
     await waitFor(() => existsSync(log), Boolean, 60000);
-    const launch = JSON.parse(readFileSync(log, "utf8")) as { args: string[]; mode: string | null };
+    const launch = JSON.parse(readFileSync(log, "utf8")) as { args: string[]; mode: string | null; context?: string };
+    assert.equal(launch.context, scope.teamContextPath);
     const settingsMode = launch.args.flatMap((arg, index) => arg === "--settings"
       ? [(JSON.parse(launch.args[index + 1]!) as { env?: Record<string, string> }).env?.CLAUDE_CODE_EXPERIMENTAL_CODE_MODE ?? null] : []);
     return { session, mode: launch.mode, settingsMode, args: launch.args, prompts: launch.args.filter(arg => arg.includes("Member prompt:")) };
@@ -182,6 +199,27 @@ setTimeout(() => process.exit(0), 300);
     rmSync(root, { recursive: true, force: true });
   }
 }
+
+test("the scouts level requests Code Mode only for the pinned Claude scout in the worker process", { timeout: 120000 }, async () => {
+  const scout = await launchMember("scouts", "claude", "scout");
+  assert.equal(scout.session.codeMode, true);
+  assert.equal(scout.session.headless?.channel, false);
+  assert.match(scout.session.headless?.reason ?? "", /dontAsk/);
+  assert.equal(scout.mode, "1");
+  assert.deepEqual(scout.settingsMode, ["1"]);
+  assert.equal(scout.args[scout.args.indexOf("--tools") + 1], "Read,Glob,Grep,REPL");
+  assert.deepEqual(scout.prompts, [`${PROMPT}\n\n${claudeProgramInstructions}`]);
+  assert.equal(scout.session.initialPrompt, PROMPT);
+  for (const role of ["implementer", null] as const) {
+    const other = await launchMember("scouts", "claude", role);
+    assert.equal(other.session.codeMode, false);
+    assert.equal(other.mode, null);
+    assert.ok(other.settingsMode.every(value => value === null));
+    assert.ok(!other.args.includes("--tools"));
+    assert.equal(other.prompts.length, 1);
+    assert.ok(!other.prompts[0].includes(claudeProgramInstructions));
+  }
+});
 
 test("a Claude member launched with Code Mode on is started with its prompt and the rule, and its record says so", { timeout: 120000 }, async () => {
   const { session, mode, settingsMode, prompts } = await launchMember("all", "claude");

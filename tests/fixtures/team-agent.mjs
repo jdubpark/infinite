@@ -4,6 +4,8 @@ import { randomUUID } from "node:crypto";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createInterface } from "node:readline";
 
+const teamContextFile = process.env.INFINITE_TEAM_CONTEXT_PATH || join(".git", "infinite-team-context.json");
+
 function writeWhole(file, data) {
   const temporary = `${file}.${process.pid}.tmp`;
   writeFileSync(temporary, data, { mode: 0o600 });
@@ -151,8 +153,8 @@ const providerIndex = process.argv.indexOf("--fixture-provider");
 const receipt = { ...assignment, cwd: process.cwd(), pid: process.pid, startedAt: Date.now(),
   ...(process.env.INFINITE_TRUSTED_WORKSPACE ? { trustedWorkspace: process.env.INFINITE_TRUSTED_WORKSPACE } : {}),
   ...(providerIndex >= 0 ? { provider: process.argv[providerIndex + 1], argv: process.argv.slice(2) } : {}) };
-if (existsSync(join(receiptDir, "record-context")) && existsSync(join(".git", "infinite-team-context.json")))
-  writeWhole(join(receiptDir, `${assignment.memberId}.context.json`), readFileSync(join(".git", "infinite-team-context.json")));
+if (existsSync(join(receiptDir, "record-context")) && existsSync(teamContextFile))
+  writeWhole(join(receiptDir, `${assignment.memberId}.context.json`), readFileSync(teamContextFile));
 if (receipt.provider === "opencode") {
   const args = process.argv.slice(providerIndex + 2), boundary = args.indexOf("--");
   if (args[0] !== "run" || boundary < 1 || boundary !== args.length - 2
@@ -250,7 +252,7 @@ async function waitForPeer() {
 
 function withGoalCriterionRefs(tasks) {
   if (!(receipt.prompt ?? process.argv.at(-1) ?? "").includes("Task criterion references for this goal plan:")) return tasks;
-  const context = JSON.parse(readFileSync(join(".git", "infinite-team-context.json"), "utf8"));
+  const context = JSON.parse(readFileSync(teamContextFile, "utf8"));
   const record = context.authority?.goal?.record;
   if (!record || !Number.isInteger(record.version) || !Array.isArray(record.criteria) || record.criteria.length === 0) return tasks;
   const fallback = record.criteria.find(criterion => criterion.id === "c0") ?? record.criteria[0];
@@ -284,7 +286,7 @@ async function main() {
       await report({ kind: "explore", summary: "Read the module before planning", tasks: [{ id: "s1", title: "Read the module", instructions: "Read the module and report what it exports" }] });
       return;
     }
-    const corrected = JSON.parse(readFileSync(join(".git", "infinite-team-context.json"), "utf8")).feedback;
+    const corrected = JSON.parse(readFileSync(teamContextFile, "utf8")).feedback;
     if (typeof corrected === "string" && corrected.startsWith("The intent check held your plan") && existsSync(join(receiptDir, "intent-hold"))) {
       const until = Date.now() + 120000;
       while (!existsSync(join(receiptDir, `${assignment.runId}.correct-release`))) {
@@ -400,7 +402,7 @@ async function main() {
   } else if (assignment.role === "scout") {
     await report({ kind: "findings", summary: "Read the module", evidence: [{ source: "module.txt", observation: "The module exports one function." }] });
   } else if (assignment.role === "intent-checker") {
-    writeWhole(join(receiptDir, `${assignment.memberId}.intent-context.json`), readFileSync(join(".git", "infinite-team-context.json")));
+    writeWhole(join(receiptDir, `${assignment.memberId}.intent-context.json`), readFileSync(teamContextFile));
     writeFileSync(join(receiptDir, `${assignment.memberId}.intent-prompt.txt`), receipt.prompt ?? process.argv.at(-1) ?? "", { mode: 0o600 });
     if (existsSync(join(receiptDir, "intent-hold"))) {
       const until = Date.now() + 120000;
@@ -420,7 +422,7 @@ async function main() {
       : { kind: "intent-check", summary: "No gap found.", items: [] };
     await report(value);
   } else if (assignment.role === "evaluator") {
-    const context = JSON.parse(readFileSync(join(".git", "infinite-team-context.json"), "utf8"));
+    const context = JSON.parse(readFileSync(teamContextFile, "utf8"));
     writeWhole(join(receiptDir, `${assignment.memberId}.evaluator-context.json`), JSON.stringify(context));
     writeFileSync(join(receiptDir, `${assignment.memberId}.evaluator-prompt.txt`), receipt.prompt ?? process.argv.at(-1) ?? "", { mode: 0o600 });
     if (existsSync(join(receiptDir, "stall-evaluator"))) await new Promise(() => setInterval(() => {}, 1000));
@@ -779,7 +781,7 @@ async function main() {
   } else if (assignment.role === "delivery") {
     const head = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
     const base = execFileSync("git", ["rev-list", "--max-parents=0", "HEAD"], { encoding: "utf8" }).trim().split("\n")[0];
-    const context = JSON.parse(readFileSync(join(".git", "infinite-team-context.json"), "utf8"));
+    const context = JSON.parse(readFileSync(teamContextFile, "utf8"));
     const launchPrompt = receipt.prompt ?? process.argv.at(-1) ?? "";
     const reconciling = /Automatic delivery reconciliation/i.test(launchPrompt);
     const existingDeliveryMembers = readdirSync(receiptDir).filter(name => name.endsWith(".json"))
@@ -848,7 +850,7 @@ async function main() {
     execFileSync("git", ["update-ref", "refs/heads/synthetic-merge", mergeCommit]);
     writeWhole(join(receiptDir, "delivery-started.json"), JSON.stringify({ head, memberId: assignment.memberId }));
     if (scenario === "delivery-permission") {
-      const context = JSON.parse(readFileSync(join(".git", "infinite-team-context.json"), "utf8"));
+      const context = JSON.parse(readFileSync(teamContextFile, "utf8"));
       const launchPrompt = process.argv.at(-1) ?? "";
       const branch = launchPrompt.match(/pushing branch ([^\s]+) at exactly that commit/)?.[1];
       if (!branch) throw new Error("The fixture could not identify the delivery branch retained from the prepared integration copy");

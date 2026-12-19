@@ -23,7 +23,8 @@ import { mainCheckSetting } from "./main-check-state.js";
 import { Notifier } from "./notifier.js";
 import { sampleVolumes } from "./desktop.js";
 import { expoSender } from "./push.js";
-import { DEFAULT_HOOKS, readConfig, hashToken, machineLabelSchema } from "./config.js";
+import { DEFAULT_HOOKS, codeModeLevelSchema, configuredClaudeCodeMode, readConfig, hashToken, machineLabelSchema } from "./config.js";
+import { writePrivateJsonFile } from "./source-upload-receipt.js";
 import { workerCall } from "./ipc.js";
 import { Manager } from "./manager.js";
 import { parseDeployment } from "./deployment.js";
@@ -70,8 +71,11 @@ function claudeSettingsDoctorLine(settingsPath: string): string | undefined {
   return undefined;
 }
 
+const codeModeUsage = `infinite code-mode [claude <${codeModeLevelSchema.options.join("|")}>] --config FILE`;
 const argv = process.argv.slice(2);
-if (!await handleLocalBehaviorCheckCommand(argv) && !await handleNanocodeScoutCommand(argv) && !await handleMachineCommand(argv) && !await handleClientCommand(argv)) {
+const hostCommand = argv[0] === "--config" ? argv[2] : argv[0]?.startsWith("--config=") ? argv[1] : argv[0];
+if (hostCommand === "code-mode" ||
+    (!await handleLocalBehaviorCheckCommand(argv) && !await handleNanocodeScoutCommand(argv) && !await handleMachineCommand(argv) && !await handleClientCommand(argv))) {
 const { values, positionals } = parseArgs({
   allowPositionals: true,
   options: {
@@ -381,6 +385,7 @@ infinite connect-relay https://RELAY --token-file KEY_FILE --config FILE
 infinite init --deployment-mode single-tenant --origin https://HOST
 infinite serve --config FILE          Start the API; workers survive API exit
 infinite doctor --config FILE         Check configured CLI binaries
+${codeModeUsage}
 infinite list --config FILE           List sessions on this host
 infinite attach SESSION_ID --config FILE
 infinite plan-fleet FILE               Print a secret-free development VM plan
@@ -401,6 +406,20 @@ else if (command === "plan-fleet") {
   if (!values.local && !values.origin?.startsWith("https://"))
     throw new Error("init requires --origin https://your-host.tailnet.ts.net");
   initialize();
+} else if (command === "code-mode") {
+  const [, provider, level] = positionals;
+  const inspect = positionals.length === 1;
+  if (Object.keys(values).some(key => key !== "config") ||
+      (!inspect && (positionals.length !== 3 || provider !== "claude" || !codeModeLevelSchema.safeParse(level).success)))
+    throw new Error(`Usage: ${codeModeUsage}`);
+  const parsed = JSON.parse(readFileSync(configFile, "utf8"));
+  if (!inspect) parsed.codeMode = { claude: level };
+  const configured = configuredClaudeCodeMode(parsed);
+  if (inspect) console.log(`claude: ${configured}`);
+  else {
+    writePrivateJsonFile(configFile, parsed);
+    console.log(`Set codeMode.claude to ${level} in ${configFile}. Restart the host to apply.`);
+  }
 } else if (command === "new") {
   throw new Error("Host-local session creation is retired. Pair an owner laptop with `infinite pair https://HOST --token-file FILE`, then launch with `infinite --project ID --title \"Task\" codex`.");
 } else {

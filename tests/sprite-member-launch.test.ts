@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { Manager } from "../packages/host/src/manager.js";
-import { headlessRequest } from "../packages/host/src/permission-headless.js";
+import { HeadlessPermissionChannel, headlessRequest } from "../packages/host/src/permission-headless.js";
 import { spritesConfigSchema } from "../packages/host/src/sprites/config.js";
 import { SpriteLaunches } from "../packages/host/src/sprites/launch-operation.js";
 import { runnerDirectory } from "../packages/host/src/sprites/launch-guest.js";
@@ -117,6 +117,56 @@ for (const provider of ["claude", "antigravity"] as const) {
     assert.doesNotMatch(JSON.stringify(checked), /\/fixture\/bin/);
   });
 }
+
+test("Claude Sprite scouts pin their tools before admission and request REPL only in Code Mode", () => {
+  const channel = new HeadlessPermissionChannel({
+    key: Buffer.alloc(32), services: {}, sessions: { list: async () => [], meta: () => { throw new Error("No sessions"); } },
+  });
+  for (const claude of ["off", "scouts"] as const) {
+    const plan = spritePlan({ ...config, codeMode: { claude } }, run, { cwd, scratchDirectory, prompt: "Read" },
+      { ...team, role: "scout", entryTools: true }, context, {}, channel);
+    assert.ok(plan);
+    assert.equal(plan.headless?.record.channel, false);
+    assert.match(plan.headless?.record.reason ?? "", /dontAsk/);
+    assert.equal(plan.headless?.bootstrap, undefined);
+    const { argv } = memberSpec(plan, account, connectors).spec;
+    const enabled = claude === "scouts";
+    assert.equal(plan.codeMode, enabled);
+    assert.equal(argv.filter(arg => arg === "--print").length, 1);
+    assert.equal(argv[argv.indexOf("--permission-mode") + 1], "dontAsk");
+    assert.equal(argv[argv.indexOf("--tools") + 1], enabled ? "Read,Glob,Grep,REPL" : "Read,Glob,Grep");
+    assert.equal(argv.includes("REPL"), enabled);
+    assert.ok(argv.includes("mcp__infinite_team__report"));
+    assert.ok(argv.includes("mcp__infinite_team__entry_post"));
+    assert.deepEqual(addDirValues(argv), [SPRITE_SCRATCH]);
+    assert.equal(argv[argv.indexOf(SPRITE_SCRATCH) + 1], "--mcp-config");
+    assert.equal(argv[argv.indexOf("--setting-sources") + 1], "user");
+    const settings = JSON.parse(argv[argv.indexOf("--settings") + 1]);
+    assert.equal(settings.env?.CLAUDE_CODE_EXPERIMENTAL_CODE_MODE, enabled ? "1" : undefined);
+    assert.match(JSON.stringify(settings.hooks), /hook-relay/);
+    assert.doesNotMatch(JSON.stringify(settings.hooks), /permission-hook/);
+    assert.equal(argv.at(-1)?.includes("Working rule for programs"), enabled);
+  }
+});
+
+test("Antigravity Sprite scouts leave reads and team-report available in print mode", () => {
+  const plan = spritePlan({ ...config, codeMode: { claude: "scouts" } }, run,
+    { provider: "antigravity", cwd, scratchDirectory, prompt: reportCommand() }, { ...team, role: "scout" }, context, {});
+  assert.ok(plan);
+  assert.equal(plan.codeMode, false);
+  const { argv } = memberSpec(plan, account, connectors).spec;
+  assert.equal(argv[0], "agy");
+  const settings = JSON.parse(argv[argv.indexOf("--settings") + 1]);
+  assert.equal(argv.at(-2), "--print");
+  assert.ok(!Object.hasOwn(settings, "toolPermission"));
+  assert.equal(settings.allowNonWorkspaceAccess, false);
+  assert.ok(settings.permissions.deny.includes("write_file(*)"));
+  assert.ok(!settings.permissions.deny.includes("command(*)"));
+  assert.ok(!settings.permissions.deny.includes("read_file(*)"));
+  assert.ok(!Object.hasOwn(settings.permissions, "allow"));
+  assert.ok(!Object.hasOwn(settings.permissions, "ask"));
+  assert.match(argv.at(-1)!, /team-report\.js/);
+});
 
 test("Sprite Claude launch and resume trust only the workspace and the guest scratch directory", () => {
   const { profile } = spriteProfile(config, "claude");

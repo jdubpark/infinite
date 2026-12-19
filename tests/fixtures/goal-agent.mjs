@@ -3,6 +3,8 @@ import { existsSync, readFileSync, readdirSync, renameSync, writeFileSync } from
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 
+const teamContextFile = process.env.INFINITE_TEAM_CONTEXT_PATH || join(".git", "infinite-team-context.json");
+
 const [scenario, receipts, provider] = process.argv.slice(2);
 if (scenario === "goal-slow-stop") process.on("SIGTERM", () => setTimeout(() => process.exit(0), 2000));
 const cycleScenario = scenario === "cycles" || scenario === "goal-slow-stop";
@@ -23,7 +25,7 @@ process.stdin.resume();
 
 async function report(value) {
   if (value.kind === "plan" && prompt.includes("Task criterion references for this goal plan:")) {
-    const context = JSON.parse(readFileSync(join(".git", "infinite-team-context.json"), "utf8"));
+    const context = JSON.parse(readFileSync(teamContextFile, "utf8"));
     const criterionRefs = { objectiveVersion: context.authority.goal.record.version, criteria: ["c0"] };
     value = { ...value, tasks: value.tasks.map(task => ({ ...task, criterionRefs })) };
   }
@@ -143,7 +145,7 @@ async function main() {
       await report(JSON.parse(readFileSync(file, "utf8")));
       return;
     }
-    const context = JSON.parse(readFileSync(join(".git", "infinite-team-context.json"), "utf8"));
+    const context = JSON.parse(readFileSync(teamContextFile, "utf8"));
     const changed = context.changedPaths?.paths?.[0];
     await report({ kind: "verdict", result: "met",
       criteria: (context.record?.criteria ?? []).map(item => ({ id: item.id, state: "met", evidence: changed ? [`file:${changed}`] : [] })) });

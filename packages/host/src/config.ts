@@ -76,14 +76,15 @@ export const reviewFeedbackConfigSchema = z.object({
   pollMinutes: z.number().int().min(1).max(1440).default(5),
 }).strict().refine(value => !value.enabled || value.ownerLogin !== undefined, { message: "Review feedback needs the owner's GitHub login", path: ["ownerLogin"] });
 
-const schema = z
+export const codeModeLevelSchema = z.enum(["off", "scouts", "headless", "all"]);
+const configSchema = z
   .object({
     linear: z.object({ apiKeyFile: z.string().refine(isAbsolute), endpoint: z.url().optional(), reportName: z.string().trim().min(1).max(40).regex(/^[A-Za-z][A-Za-z0-9 -]*$/).optional() }).strict().optional(),
     hostLoad: z.object({ minAvailableMemoryGiB: z.number().min(0).max(4096), maxLoadPerCpu: z.number().positive().max(64) }).strict().optional(),
     intake: intakeConfigSchema.optional(),
     sprites: spritesConfigSchema.optional(),
     mcp: mcpConfigSchema.optional(),
-    codeMode: z.object({ claude: z.enum(["off", "headless", "all"]) }).strict().optional(),
+    codeMode: z.object({ claude: codeModeLevelSchema }).strict().optional(),
     teams: z.object({ workspaceDir: z.string().refine(isAbsolute), commandPrefix: teamCommandSchema.optional(), splitIdentity: z.boolean().optional(), lineup: teamLineupSchema.optional(), trustWorkspaces: z.boolean().optional(), publishHeads: z.boolean().default(true), stallMinutes: z.number().int().min(5).max(1440).optional(), checkMinutes: z.number().positive().max(240).optional(), retention: teamRetentionSchema.optional(), storageFloor: storageFloorSchema.optional(), outcomes: outcomeSettingsSchema.optional(), blackboard: z.object({ tools: z.boolean().optional() }).strict().optional(), memberTraces: memberTraceSettingsSchema.optional(), warmRepair: z.boolean().optional() }).strict().optional(),
     machine: z.object({ id: z.uuid(), label: machineLabelSchema }).strict().optional(),
     permissionAgent: permissionAgentConfigSchema.optional(),
@@ -295,8 +296,11 @@ export function validateMcpConfig(config: Config): void {
     if (connector.projectIds.some(id => !config.projects.some(project => project.id === id))) throw new Error("MCP grants must name configured projects");
   }
 }
+export function configuredClaudeCodeMode(value: unknown) {
+  return configSchema.parse(value).codeMode?.claude ?? "off";
+}
 export function readConfig(file: string): { config: Config; key: Buffer } {
-  const parsed = schema.parse(JSON.parse(readFileSync(file, "utf8")));
+  const parsed = configSchema.parse(JSON.parse(readFileSync(file, "utf8")));
   for (const id of Object.keys(parsed.autonomy?.fuse?.projects ?? {})) {
     if (!parsed.projects.some(project => project.id === id)) throw new Error("Fuse limits name a project that is not configured");
   }

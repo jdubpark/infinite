@@ -52,37 +52,70 @@ rejects unmet permissions instead of providing an interactive approval flow. Pro
 configured contributor use without changing provider terms or retention. See
 [Goals and agent teams](teams.md) for scope, routing, limits, and recovery.
 
+### Read-only scouts
+
+Only Claude and Codex scouts with host-enforced read-only launch settings
+may share a checkout on the host. Within a run, scouts at the same commit
+share `read-bases/<commit>`. The host checks the commit and working tree
+before reuse. If the checkout is dirty, the new scout gets an isolated copy.
+Each scout in a shared checkout reads its assignment from
+`.git/infinite-team-context-<memberId>.json`. Separate filenames prevent
+concurrent launches from overwriting each other's context. Sprite scouts and
+scouts on other providers use isolated read-only copies.
+
+The host restricts Claude's tools as described under [Claude Code Mode](#claude-code-mode).
+For Codex scouts, it replaces sandbox and approval options with
+`--sandbox read-only --ask-for-approval never`. Codex cannot prompt to run
+outside that sandbox. The host rejects `--full-auto`, `default_permissions`
+overrides, full-access sandboxes and flags that bypass approvals or sandboxing.
+
+Antigravity scouts run with `--print` and no interactive reviewer. The host
+disables slash commands and access outside the workspace. It denies
+`write_file(*)`, `unsandboxed(*)`, `read_url(*)` and `execute_url(*)`.
+It leaves the provider's read and command policies in place because scouts
+use a command to submit `team-report`. A blanket `command(*)` denial would
+block that report. The host grants no command approvals.
+
 ### Claude Code Mode
 
-Claude Code has an experimental Code Mode: the model writes one program that
-calls several tools, where it would otherwise call them one at a time. The host
-asks for it when it starts a new session and the top-level `codeMode.claude`
-setting says so:
+Claude Code's experimental Code Mode lets the model call several tools from
+one program. The top-level `codeMode.claude` setting controls which new
+sessions ask for it. Run `infinite code-mode --config FILE` on the host to
+inspect the setting. Run `infinite code-mode claude scouts --config FILE` to
+select scouts, then restart the host.
 
-- `off`, the default, also when the key is absent: no new session asks for it.
-- `headless`: served headless Claude sessions ask for it.
-- `all`: interactive Claude sessions do too, the owner's and team members'.
+| Level | New Claude sessions that request Code Mode |
+| --- | --- |
+| `off` | None. This is the default when the key is absent. |
+| `scouts` | Only read-only team scouts on the host or a Sprite. |
+| `headless` | Those scouts and headless sessions the permission channel serves. |
+| `all` | The same headless sessions plus interactive owner and team sessions. |
 
-The host only asks. It does not check that Claude Code turned Code Mode on. A
-profile whose tool list leaves out the program tool, a restricted launch, an
-older model, or a custom API endpoint starts without it, and the host's record
-still says that it asked.
+The host records its request. It cannot confirm that Claude Code enabled the
+feature. A restricted profile, an older model or a custom API endpoint can
+leave Code Mode unavailable.
 
-Some launches never ask. A permission coordinator and a mission coordinator
-run with tool lists that leave out the program tool. Permission-reviewer turns,
-headless launches that the permission channel does not serve, sessions running
-under the eval execution identity (`executionIdentity: "eval"`), other providers,
-and launches outside the host's worker stay as they are. A headless run takes
-the request only from the `env` key of its
-`--settings` argument, and among headless launches the host puts the request
-there only for served ones. The host reads whether a launch is headless from
-the arguments it passes. A wrapper command that adds `--print` itself, or a
-`sudo` profile in a shape the host does not parse, counts as interactive: at
-`all` such a run carries the request and can start in Code Mode with no
+The host starts Claude scouts with `--print --permission-mode dontAsk`.
+Claude denies unapproved calls without prompting. The host limits built-in
+tools to `Read`, `Glob` and `Grep` and adds `REPL` only when it requests Code
+Mode. The scout can submit a team report and, when the assignment enables
+entry tools, post, list and read team entries. The host disables slash
+commands and supplies only the team MCP configuration. It grants no shell
+or file editing tools.
+
+These pinned scouts run without a permission channel. The host puts the Code
+Mode request in the `env` field of `--settings` on both the host and Sprites.
+The local worker also sets `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1` in the
+process environment. Other headless launches need a permission channel to
+request Code Mode. In a served session each call inside a program raises its
+own permission hooks.
+
+Permission and mission coordinators, permission reviewers, eval sessions,
+other providers and launches outside the host worker never request Code Mode.
+The host identifies headless sessions from the arguments it passes. A wrapper
+that adds `--print` itself or an unrecognized `sudo` profile can look
+interactive to the host. At `all` that launch can request Code Mode without a
 permission channel.
-
-In a served session each tool call inside a program raises its own hooks, so
-the permission channel still decides each call.
 
 A Claude team member whose launch asks for Code Mode reads one more paragraph
 at the end of its prompt: a working rule for programs. It says to filter and
@@ -96,13 +129,10 @@ member's prompt or in the session's recorded first prompt.
 The mode is part of a member's configuration identity. The prompt version of a
 Claude member that started in Code Mode covers the rule, so outcome evidence of
 the two modes stays apart, and identities recorded before the mode existed stay
-the same. Routing reads its evidence at the prompt version a new member would
-start with. It estimates that mode from this setting and the shape of the
-Claude launch profile, and counts a headless launch whose shape the permission
-channel can serve as served. When the setting enables Code Mode for that shape
-but the channel does not admit the launch, the member starts without Code Mode
-while routing still expects the mode, and routing counts that member's outcomes
-as earlier evidence.
+the same. Implementer routing treats `scouts` as off. For the wider levels,
+routing assumes the permission channel will admit a headless profile it can
+serve. If admission fails, the member starts without Code Mode and routing
+counts that member's outcomes as earlier evidence.
 
 A session records whether the host asked for Code Mode. Resuming the same
 conversation asks again when the record says so, whatever the setting says by

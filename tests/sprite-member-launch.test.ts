@@ -198,7 +198,7 @@ test("the launcher translates the owner's project context and preserves routes, 
   member.taskId = task.id;
   member.prompt = teamPrompt(stored.run, member.role, task);
   member.contextFeedback = `Work in ${member.cwd}. Read ${stored.run.workspace}/README.md.`;
-  slots.projectContexts.setContext(projectId, `Use ${command} in ${project.path}. See /docs/x.md and /runner. Redirect 2>/dev/null.`, 1);
+  slots.projectContexts.setContext(projectId, `Use ${command} in ${project.path}. See /docs/x.md and /runner. Redirect 2>/dev/null.`, 1, slots.projectContexts.context(projectId).bindingId);
   hostConfig.runDir = "/run";
   await launch();
   assert.ok(member.sprite?.name);
@@ -228,7 +228,7 @@ for (const source of ["project context", "team context", "member prompt"] as con
     symlinkSync(other, link);
     if (source === "project context") {
       hostConfig.projects.push({ id: "other", name: "Other", path: link });
-      slots.projectContexts.setContext(projectId, `Inspect [file](${other}/README.md).`, 1);
+      slots.projectContexts.setContext(projectId, `Inspect [file](${other}/README.md).`, 1, slots.projectContexts.context(projectId).bindingId);
     } else if (source === "team context") {
       hostConfig.teams = { workspaceDir: link };
       member.contextFeedback = `Inspect ${other}/run/members/a read-only.`;
@@ -253,16 +253,16 @@ for (const source of ["project context", "team context", "member prompt"] as con
 test("the launcher rechecks owner context after a golden hold and refuses credentials before saving placement", async t => {
   const { slots, state, member, launch } = await launcherFixture(t);
   git(member.cwd, "init", "-q");
-  slots.projectContexts.setContext(projectId, token, 1);
+  slots.projectContexts.setContext(projectId, token, 1, slots.projectContexts.context(projectId).bindingId);
   await assert.rejects(launch(), /private credentials/);
   assert.equal(member.sprite, undefined);
   assert.equal(member.scratchDirectory, undefined);
   assert.equal(state.sessions.length, 0);
   state.ready = false;
-  slots.projectContexts.setContext(projectId, "See [doc](/docs/x.md).", 2);
+  slots.projectContexts.setContext(projectId, "See [doc](/docs/x.md).", 2, slots.projectContexts.context(projectId).bindingId);
   await launch();
   assert.equal(state.saves.at(-1)?.sprite?.cwd, SPRITE_WORK);
-  slots.projectContexts.setContext(projectId, `Inspect ${homedir()}/private.`, 3);
+  slots.projectContexts.setContext(projectId, `Inspect ${homedir()}/private.`, 3, slots.projectContexts.context(projectId).bindingId);
   await launch();
   assert.equal(member.sprite, undefined);
   assert.deepEqual(state.hosts, ["claude"]);
@@ -391,7 +391,7 @@ test("reservation is saved before the fork and reopening the launch store reuses
   member.scratchDirectory = SPRITE_SCRATCH;
   const header = { name: beforeFork, cwd: SPRITE_WORK, scratch: SPRITE_SCRATCH, dir: runnerDirectory(team.memberId) };
   state.failCreate = false;
-  slots.projectContexts.setContext(projectId, "New instructions", 1);
+  slots.projectContexts.setContext(projectId, "New instructions", 1, slots.projectContexts.context(projectId).bindingId);
   sprites.plans = new MemberPlans(f.dir, f.key);
   sprites.operations = new SpriteLaunches(f.reopen(), new SpriteLaunchStore(f.dir, f.key), options);
   state.ready = false;

@@ -104,11 +104,12 @@ test(
         [a, "A"],
         [b, "B"],
       ] as const) {
+        const current = await tenant.request("/projects/workspace/context", undefined, tenant.token);
         assert.equal(
           (
             await tenant.request(
               "/projects/workspace/context",
-              { text: `${name} synthetic context`, expectedVersion: 0 },
+              { text: `${name} synthetic context`, expectedVersion: 0, expectedBindingId: current.body.bindingId },
               tenant.token,
               "PUT",
             )

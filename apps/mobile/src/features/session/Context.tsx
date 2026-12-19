@@ -7,8 +7,8 @@ import { useKeyboardPadding } from "../../components/keyboard";
 import { theme } from "../../theme";
 import { useReduceMotion } from "../swarm/motion";
 import {
-  CONTEXT_LIMIT, LOAD_FAILED, SAVED_MESSAGE, beginSave, canSave, checkBeforeSave, conflictLoaded, conflictMessage, conflictUnavailable, edit,
-  isDirty, keepMine, openEditor, remaining, saveRefused, startingContext, takeLatest, type ContextEditor, type ProjectContext, type Refusal,
+  BINDING_CHANGED, CONTEXT_LIMIT, LOAD_FAILED, SAVED_MESSAGE, beginSave, canSave, checkBeforeSave, conflictLoaded, conflictMessage, conflictUnavailable, edit,
+  isDirty, keepMine, openEditor, openRefusal, reloadsConflict, remaining, saveRefused, startingContext, takeLatest, type ContextEditor, type ProjectContext, type Refusal,
 } from "./contextModel";
 
 function refusalOf(error: unknown): Refusal {
@@ -66,7 +66,10 @@ function ProjectContextPanel({ connection, session, role, online }: ContextProps
   async function startEditing() {
     setMessage("");
     const latest = await load();
-    if (latest && !latest.binding && mounted.current) setEditor(openEditor(latest));
+    if (!latest || latest.binding || !mounted.current) return;
+    const refusal = openRefusal(latest);
+    if (refusal) setLoadError(refusal);
+    else setEditor(openEditor(latest));
   }
 
   async function loadConflict() {
@@ -102,7 +105,8 @@ function ProjectContextPanel({ connection, session, role, online }: ContextProps
       const refusal = refusalOf(error);
       if (!mounted.current) return;
       setEditor(previous => previous ? saveRefused(previous, refusal) : previous);
-      if (refusal.status === 409) void loadConflict();
+      if (reloadsConflict(refusal)) void loadConflict();
+      else if (refusal.status === 409 && refusal.code === BINDING_CHANGED) void load();
     }
   }
 

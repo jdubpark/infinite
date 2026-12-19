@@ -1,7 +1,7 @@
 import type { TeamCommand, TeamMember, TeamModelProfile, TeamPermissionAgentDecision, TeamPermissionRecoveryView, TeamRun } from "./team-types.js";
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Session } from "./types.js";
 import type { Manager } from "./manager.js";
 import { accountSettingPrompt, type Prompt } from "@infinite/attention";
@@ -290,7 +290,9 @@ export class TeamPermissionAgent {
     }
     const issue = member.sprite?.scratchIssue;
     const scratch = permissionScratch(member);
+    const reviewer = this.host.config.permissionAgent?.nanocode;
     const evidence = collectPermissionEvidence({ prompt, cwd, changedPaths, requestedPaths,
+      reviewerAuthDir: reviewer && dirname(reviewer.authFile),
       approvedScratchRoots: scratch ? [scratch] : [] });
     if (issue) {
       evidence.limitations.push(issue === "truncated"

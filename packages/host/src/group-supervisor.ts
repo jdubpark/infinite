@@ -41,9 +41,10 @@ export function teamAnchored(command: { command: string; args: string[] }, grace
   return { command: "sh", args: ["-c", TEAM_ANCHOR, "sh", String(Math.ceil(graceMs / 1000)), command.command, ...command.args] };
 }
 
-export const GROUP_SUPERVISOR = `
+function groupSupervisor(input: boolean) {
+  return `
   const {spawn}=require('node:child_process');
-  const child=spawn(process.argv[1],process.argv.slice(2),{detached:true,stdio:['ignore','pipe','pipe']});
+  const child=spawn(process.argv[1],process.argv.slice(2),{detached:true,stdio:[${input ? "3" : "'ignore'"},'pipe','pipe']});
   let stopping=false;
   const kill=signal=>{if(child.pid&&child.exitCode===null&&child.signalCode===null)try{process.kill(-child.pid,signal)}catch{}};
   const stop=()=>{if(stopping)return;stopping=true;kill('SIGTERM');setTimeout(()=>{kill('SIGKILL');process.exit(1)},${SUPERVISOR_GRACE_MS})};
@@ -53,8 +54,11 @@ export const GROUP_SUPERVISOR = `
   process.stdin.resume();process.stdin.on('end',stop);process.stdin.on('error',stop);
   for(const signal of ['SIGINT','SIGTERM','SIGHUP'])process.on(signal,stop);
   child.on('error',()=>process.exit(1));
-  child.on('exit',code=>process.exit(code??1));
+  ${input ? "child.on('close',code=>{process.stdin.destroy();process.exitCode=code??1});" : "child.on('exit',code=>process.exit(code??1));"}
 `;
+}
+
+export const GROUP_SUPERVISOR = groupSupervisor(false);
 
 type Placement = { cwd?: string; env?: NodeJS.ProcessEnv };
 
@@ -75,7 +79,7 @@ export function anchoredCommand(command: string, args: readonly string[], placem
   return found === undefined ? [command, [...args]] : ["/bin/sh", ["-c", GROUP_ANCHOR, "sh", String(Math.ceil(graceMs / 1000)), found, ...args]];
 }
 
-export function supervisorArgs(command: string, args: readonly string[], placement: Placement): string[] {
+export function supervisorArgs(command: string, args: readonly string[], placement: Placement & { stdinFd?: 3 }): string[] {
   const [file, argv] = anchoredCommand(command, args, placement, SUPERVISOR_GRACE_MS);
-  return ["-e", GROUP_SUPERVISOR, file, ...argv];
+  return ["-e", placement.stdinFd === 3 ? groupSupervisor(true) : GROUP_SUPERVISOR, file, ...argv];
 }

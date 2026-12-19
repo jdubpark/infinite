@@ -52,6 +52,21 @@ test("refuses paths outside the repository and symlinked script sources", () => 
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });
 
+test("a changed manifest stays excluded when the reviewer login directory has a path alias", t => {
+  const cwd = realpathSync(workspace());
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const archive = join(cwd, "archive");
+  mkdirSync(archive);
+  writeFileSync(join(archive, "package.json"), "{}");
+  const reviewerAuthDir = join(cwd, "alias");
+  symlinkSync(archive, reviewerAuthDir);
+  const input = { prompt: screen("git status"), cwd, changedPaths: ["archive/package.json"] };
+  assert.deepEqual(collectPermissionEvidence(input).files.map(file => file.path), ["archive/package.json"]);
+  const evidence = collectPermissionEvidence({ ...input, reviewerAuthDir });
+  assert.deepEqual(evidence.files, []);
+  assert.match(evidence.limitations.join(" "), /reviewer login directory/);
+});
+
 test("omits oversized files completely and reports the collection gap", () => {
   const cwd = workspace();
   try {

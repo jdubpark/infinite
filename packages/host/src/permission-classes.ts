@@ -132,6 +132,8 @@ export interface RequestReading {
 
 export interface HostRuleFacts {
   protectedPaths?: readonly string[];
+  reviewerAuthDir?: string;
+  reviewerBinary?: string;
   releaseCommands?: readonly (readonly string[])[];
 }
 
@@ -140,6 +142,8 @@ export function classRulesDigest(facts: HostRuleFacts = {}): string {
     version: CLASS_RULES_VERSION,
     lists: PERMISSION_CLASS_LISTS,
     protectedPaths: [...(facts.protectedPaths ?? [])].sort(),
+    ...(facts.reviewerBinary ? { reviewerBinary: facts.reviewerBinary } : {}),
+    ...(facts.reviewerAuthDir ? { reviewerAuthDir: facts.reviewerAuthDir } : {}),
     releaseCommands: (facts.releaseCommands ?? []).map(words => [...words]),
   })).digest("hex");
 }
@@ -405,8 +409,9 @@ const CLASS_RULES: readonly ClassRule[] = [
   },
   {
     name: "class:credential-store", interruptClass: "credentials",
-    test: (request, reading) => reading.targets.some(target => !insideSession(request, target.path)
-      && PERMISSION_CLASS_LISTS.credentialPaths.some(sequence => hasSegments(target.path, sequence))),
+    test: (request, reading, facts) => reading.targets.some(target =>
+      (facts.reviewerAuthDir !== undefined && within(facts.reviewerAuthDir, target.path))
+      || (!insideSession(request, target.path) && PERMISSION_CLASS_LISTS.credentialPaths.some(sequence => hasSegments(target.path, sequence)))),
   },
   {
     name: "class:payment-tool", interruptClass: "money",
@@ -443,8 +448,11 @@ const CLASS_RULES: readonly ClassRule[] = [
   },
   {
     name: "class:host-configuration", interruptClass: "global-or-account-settings",
-    test: (request, reading, facts) => reading.targets.some(target => target.access === "write" && !insideSession(request, target.path)
-      && [...PERMISSION_CLASS_LISTS.hostProtectedPaths, ...(facts.protectedPaths ?? [])].some(root => within(root, target.path))),
+    test: (request, reading, facts) => reading.targets.some(target => target.access === "write" && (
+      (facts.reviewerBinary !== undefined && within(target.path, facts.reviewerBinary))
+      || (!insideSession(request, target.path)
+        && [...PERMISSION_CLASS_LISTS.hostProtectedPaths, ...(facts.protectedPaths ?? [])].some(root => within(root, target.path)))
+    )),
   },
   {
     name: "class:settings-outside-root", interruptClass: "global-or-account-settings",

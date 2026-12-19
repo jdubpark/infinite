@@ -9,11 +9,11 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { existsSync, realpathSync } from "node:fs";
-import { join, resolve, sep } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { Manager, publicAttention } from "./manager.js";
 import { MainCheckService, type HostProcesses } from "./main-check.js";
 import { mainCheckRoute } from "./main-check-route.js";
-import { hashToken, validateLinearConfig, validateMcpConfig, validateSpritesTokenPath } from "./config.js";
+import { hashToken, validateLinearConfig, validateMcpConfig, validateReviewerDirectory, validateSpritesTokenPath } from "./config.js";
 import { runtimeSecurity } from "./deployment.js";
 import { workerCall, type WorkerError } from "./ipc.js";
 import { PushStore, isExpoToken } from "./push.js";
@@ -220,6 +220,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   const enrollment = new RepoEnrollmentService(config, key, { isBusy: async projectId =>
     projectSync.applying(projectId) || projectSource.refreshing(projectId) || await projectRunning(projectId, true) });
   validateMcpConfig(config);
+  validateReviewerDirectory(config);
   validateSpritesTokenPath(config);
   const sprites = config.sprites ? new SpritesService(config.sprites, config.stateDir, key) : undefined;
   let intakeAudience: ReturnType<typeof createIntakeAudienceGuard> | undefined;
@@ -335,13 +336,20 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   const permissionTurnGate: { hold?: PermissionTurnGate } = {};
   const permissionCoreOptions = {
     settings: () => permissionAgentSettings(config),
-    launcher: createCliTurnLauncher({ agents: config.agents, gate: turn => permissionTurnGate.hold?.(turn) ?? true, onUsage: usage => permissionMeasurements?.recordUsage(usage) }),
+    launcher: createCliTurnLauncher({
+      agents: config.agents, teams: config.teams, nanocode: config.permissionAgent?.nanocode,
+      gate: turn => permissionTurnGate.hold?.(turn) ?? true,
+      onUsage: usage => permissionMeasurements?.recordUsage(usage),
+    }),
     results: permissionMeasurements,
     facts: {
       protectedPaths: hostProtectedPaths(config, fileURLToPath(new URL("../../../", import.meta.url)), options.configFile ? [options.configFile] : []),
+      reviewerBinary: config.permissionAgent?.nanocode?.binaryPath,
+      reviewerAuthDir: config.permissionAgent?.nanocode && dirname(config.permissionAgent.nanocode.authFile),
       releaseCommands: config.permissionAgent?.releaseCommands ?? [],
     },
   };
+  void permissionCoreOptions.launcher.prepare();
   const permissionCore = createPermissionAgentCore({ ...permissionCoreOptions, resolvePath: realHostPath });
   permissionAgent.core = permissionCore;
   const permissionReplays = permissionMeasurements

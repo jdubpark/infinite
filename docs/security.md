@@ -782,8 +782,8 @@ What can decide:
   reject with `unavailable`.
 - A report outside the closed schema is no verdict.
 
-A reviewer turn runs through Claude Code or OpenCode with no tools, no MCP
-servers, no hooks and no project settings, in an empty directory. OpenCode 2
+The host launches Claude Code, OpenCode or Nanocode in an empty directory
+without work tools, MCP servers, hooks or project settings. OpenCode 2
 has no equivalent of `--pure`, so the host and the root-owned agent wrapper
 isolate it: the launch carries `--standalone`, an empty `OPENCODE_CONFIG_DIR`,
 `OPENCODE_DISABLE_PROJECT_CONFIG=1` and `OPENCODE_DISABLE_CLAUDE_CODE=1`
@@ -830,7 +830,7 @@ collection gives the same content. For a session outside a team run the
 collector reads only inside the session's own directory and does not search
 upward for a repository root.
 
-For a sudo reviewer turn, the host first verifies the wrapper and the provider
+For a sudo Claude Code or OpenCode review, the host verifies the wrapper and the provider
 executable under `/opt/infinite-reviewer/v1/bin`. It checks the shipped wrapper
 or its named-instance rendering and checks ownership and permissions along both
 paths, including symlink hops. The executables and directories must be root-owned
@@ -847,12 +847,36 @@ files, and skips workspace trust registration. OpenCode's `--version`,
 The member CLI tree under `/opt/infinite-agents/v1` can still be updated by the
 agent account. [Reviewer installation](../deploy/ubuntu/README.md#permission-reviewer-clis)
 
-Reviewers run as the agent account to reuse its provider login. Claude Code's
+Under sudo, Claude Code and OpenCode use the agent account for its provider login. Claude Code's
 `~/.claude` and OpenCode's data directory remain writable by other sessions
 under that account. Changes to credentials, cached provider state or endpoints
 that a CLI reads there can affect the account or service that produces a
 verdict. Installing root-owned executables leaves this shared-home boundary in
 place.
+
+Nanocode runs as the host account with a separate ChatGPT login. It does
+not use the sudo wrapper or the agent account's home. If any agent or team
+launch uses sudo or a separate identity, root must own the installed binary
+and every directory up to the filesystem root. The host rejects symbolic
+links and group or other write access throughout this path. It hashes the
+installed file before executing it in place. Root controls upgrades.
+
+On other hosts, root or the host account can own the binary and its parents.
+The same ownership rule applies to the login's ancestors on every host.
+These paths allow a shared writable directory only when root owns it and
+sets the sticky bit. The host account must own the login directory (`0700`)
+and file (`0600`, one link). On direct installations the host copies the
+binary into a fresh private directory under the login directory, names the
+copy by its digest, checks the copy and executes it. This isolation relies on
+the host account remaining trusted.
+
+The host checks the configured SHA-256 before each probe and turn. It
+discards a verdict if the source build changed during execution. The replay
+includes the digest. A tool offer or call disqualifies the build for the
+rest of the host process. Writes to the binary or any ancestor and access
+to the login directory require the owner. The login marker rejects an
+unmodified copy of Codex credentials. Anyone who can edit that file can
+also forge the marker. Use the [separate login flow](cli.md#set-up-a-nanocode-reviewer).
 
 The requesting agent receives one option key and, for a reject, a notice that
 the host builds from the reason code. The model's note goes to the journal for

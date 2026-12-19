@@ -3,6 +3,7 @@ import { constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync, 
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Prompt } from "@infinite/attention";
 import { dialogCommand } from "@infinite/attention";
+import { realHostPath } from "./permission-shell.js";
 
 const MAX_FILES = 20;
 const MAX_FILE_BYTES = 16 * 1024;
@@ -34,11 +35,20 @@ export interface CollectPermissionEvidenceInput {
   approvedScratchRoots?: string[];
   requestedPaths?: string[];
   root?: string;
+  reviewerAuthDir?: string;
+}
+
+interface EvidenceFiles {
+  byPath: Map<string, PermissionEvidenceFile>;
+  reviewerAuthDir?: string;
 }
 
 export function collectPermissionEvidence(input: CollectPermissionEvidenceInput): PermissionEvidenceSnapshot {
   const limitations: string[] = [];
-  const files = new Map<string, PermissionEvidenceFile>();
+  const files: EvidenceFiles = {
+    byPath: new Map(),
+    reviewerAuthDir: input.reviewerAuthDir && (realHostPath(input.reviewerAuthDir) ?? resolve(input.reviewerAuthDir)),
+  };
   let root: string;
   if (input.root !== undefined) {
     try { root = exactRoot(input.root); }
@@ -72,9 +82,9 @@ export function permissionEvidenceDigest(snapshotValue: Pick<PermissionEvidenceS
   return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
 }
 
-function snapshot(files: Map<string, PermissionEvidenceFile>, limitations: string[]): PermissionEvidenceSnapshot {
+function snapshot(files: EvidenceFiles, limitations: string[]): PermissionEvidenceSnapshot {
   const normalized = [...new Set(limitations)].sort();
-  const values = [...files.values()].sort((a, b) => a.path.localeCompare(b.path));
+  const values = [...files.byPath.values()].sort((a, b) => a.path.localeCompare(b.path));
   return { files: values, limitations: normalized, digest: permissionEvidenceDigest({ files: values, limitations: normalized }) };
 }
 
@@ -355,7 +365,7 @@ function tokenize(command: string, limitations: string[]): TokenizedCommand | un
   return { words, environmentAssignments };
 }
 
-function collectRequestedPaths(requestedPaths: string[], root: string, cwd: string, scratchRoots: string[], files: Map<string, PermissionEvidenceFile>, limitations: string[]) {
+function collectRequestedPaths(requestedPaths: string[], root: string, cwd: string, scratchRoots: string[], files: EvidenceFiles, limitations: string[]) {
   const limit = Math.min(requestedPaths.length, MAX_REQUESTED_PATHS);
   for (let index = 0; index < limit; index++) {
     const candidate = requestedPaths[index];
@@ -388,7 +398,7 @@ function stripLiteralEnvironmentAssignments(argv: string[], environmentAssignmen
 
 const STATIC_TOOL_RUNNERS = new Set(["playwright", "vitest", "jest", "vite", "webpack", "rollup"]);
 
-function collectCommandEvidence(argv: string[], environmentAssignments: boolean[], root: string, cwd: string, scratchRoots: string[], changedPaths: string[], files: Map<string, PermissionEvidenceFile>, limitations: string[]) {
+function collectCommandEvidence(argv: string[], environmentAssignments: boolean[], root: string, cwd: string, scratchRoots: string[], changedPaths: string[], files: EvidenceFiles, limitations: string[]) {
   const unwrapped = stripLiteralEnvironmentAssignments(argv, environmentAssignments, limitations);
   if (!unwrapped?.length) return;
   argv = unwrapped;
@@ -422,7 +432,7 @@ function collectCommandEvidence(argv: string[], environmentAssignments: boolean[
   for (const path of changedPaths) if (looksLikeCommandSource(path)) addFile(path, root, cwd, scratchRoots, files, limitations);
 }
 
-function collectStaticToolEvidence(tool: string, args: string[], root: string, cwd: string, configRoot: string, scratchRoots: string[], files: Map<string, PermissionEvidenceFile>, limitations: string[]) {
+function collectStaticToolEvidence(tool: string, args: string[], root: string, cwd: string, configRoot: string, scratchRoots: string[], files: EvidenceFiles, limitations: string[]) {
   const manifest = join(configRoot, "package.json");
   if (existsRegular(manifest)) addFile(manifest, root, cwd, scratchRoots, files, limitations);
   for (const name of defaultConfigNames(tool)) if (existsRegular(join(configRoot, name))) addFile(join(configRoot, name), root, cwd, scratchRoots, files, limitations);
@@ -432,7 +442,7 @@ function collectStaticToolEvidence(tool: string, args: string[], root: string, c
   collectFlaggedConfigs(args, root, cwd, scratchRoots, files, limitations);
 }
 
-function collectPackageCommand(manager: string, args: string[], root: string, cwd: string, scratchRoots: string[], files: Map<string, PermissionEvidenceFile>, limitations: string[]) {
+function collectPackageCommand(manager: string, args: string[], root: string, cwd: string, scratchRoots: string[], files: EvidenceFiles, limitations: string[]) {
   const boundary = args.indexOf("--");
   const options = boundary < 0 ? args : args.slice(0, boundary);
   if (options.some(arg => /^(?:--(?:filter|prefix|dir|cwd|workspaces|global|recursive)(?:=|$)|-[CrgW])/.test(arg) || arg === "workspace") ||
@@ -505,7 +515,7 @@ function collectPackageCommand(manager: string, args: string[], root: string, cw
   if (["exec", "x", "dlx", "install", "add", "publish", "deploy"].includes(verb)) limitations.push(`The ${manager} ${verb} command has behavior beyond a local script run; source evidence cannot bound its effects.`);
 }
 
-function collectReferencedSources(command: string, root: string, cwd: string, scratchRoots: string[], files: Map<string, PermissionEvidenceFile>, limitations: string[], depth: number, packageRoot = root) {
+function collectReferencedSources(command: string, root: string, cwd: string, scratchRoots: string[], files: EvidenceFiles, limitations: string[], depth: number, packageRoot = root) {
   if (depth > 3) { limitations.push("Nested package script references exceed the static inspection depth limit."); return; }
   if (/\$\(|\$\{|\$[A-Za-z_]|\b(?:eval|xargs|curl|wget|npx|npm\s+exec|pnpm\s+dlx|yarn\s+dlx)\b/i.test(command)) {
     limitations.push("A package script uses dynamic execution, a downloader, or a package runner; referenced source is incomplete.");
@@ -547,7 +557,7 @@ function defaultConfigNames(tool: string): string[] {
   return ["ts", "js", "mjs", "cjs", "mts", "cts"].map(extension => `${prefix}.config.${extension}`);
 }
 
-function collectFlaggedConfigs(argv: string[], root: string, cwd: string, scratchRoots: string[], files: Map<string, PermissionEvidenceFile>, limitations: string[]) {
+function collectFlaggedConfigs(argv: string[], root: string, cwd: string, scratchRoots: string[], files: EvidenceFiles, limitations: string[]) {
   for (let index = 0; index < argv.length; index++) {
     const arg = argv[index];
     const value = arg.startsWith("--config=") ? arg.slice("--config=".length) : arg.startsWith("--project=") ? arg.slice("--project=".length) : ["--config", "--project"].includes(arg) ? argv[index + 1] : undefined;
@@ -589,9 +599,13 @@ function approvedScratchRoots(input: string[], cwd: string, limitations: string[
   return roots;
 }
 
-function addFile(candidate: string, root: string, cwd: string, scratchRoots: string[], files: Map<string, PermissionEvidenceFile>, limitations: string[]): PermissionEvidenceFile | undefined {
+function addFile(candidate: string, root: string, cwd: string, scratchRoots: string[], files: EvidenceFiles, limitations: string[]): PermissionEvidenceFile | undefined {
   if (candidate.startsWith("-") || candidate.includes("\0")) { limitations.push("A source path is not a literal filesystem path."); return; }
   const resolved = isAbsolute(candidate) ? resolve(candidate) : resolve(cwd, candidate);
+  if (files.reviewerAuthDir && within(files.reviewerAuthDir, resolved)) {
+    limitations.push("The reviewer login directory is excluded from source evidence.");
+    return;
+  }
   let base: string, display: string;
   if (within(root, resolved)) {
     base = root;
@@ -621,9 +635,9 @@ function addFile(candidate: string, root: string, cwd: string, scratchRoots: str
     const info = lstatSync(path);
     if (!info.isFile() || info.uid !== workspaceStat.uid) { limitations.push(`Source path ${safeDisplay(display)} is not a same-owner regular file.`); return; }
     if (info.size > MAX_FILE_BYTES) { limitations.push(`Source path ${safeDisplay(display)} exceeds the ${MAX_FILE_BYTES}-byte evidence limit and was omitted.`); return; }
-    if (files.has(display)) return files.get(display);
-    if (files.size >= MAX_FILES) { limitations.push(`The ${MAX_FILES}-file evidence limit was reached; source collection is incomplete.`); return; }
-    const used = [...files.values()].reduce((sum, file) => sum + Buffer.byteLength(file.content), 0);
+    if (files.byPath.has(display)) return files.byPath.get(display);
+    if (files.byPath.size >= MAX_FILES) { limitations.push(`The ${MAX_FILES}-file evidence limit was reached; source collection is incomplete.`); return; }
+    const used = [...files.byPath.values()].reduce((sum, file) => sum + Buffer.byteLength(file.content), 0);
     if (used + info.size > MAX_TOTAL_BYTES) { limitations.push(`The ${MAX_TOTAL_BYTES}-byte total evidence limit was reached; source collection is incomplete.`); return; }
     const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
     try {
@@ -634,7 +648,7 @@ function addFile(candidate: string, root: string, cwd: string, scratchRoots: str
       const content = readFileSync(fd, "utf8");
       if (Buffer.byteLength(content) !== info.size || content.includes("\uFFFD")) { limitations.push(`Source path ${safeDisplay(display)} is not stable complete UTF-8 text.`); return; }
       const file = { path: display, content, sha256: createHash("sha256").update(content).digest("hex") };
-      files.set(display, file);
+      files.byPath.set(display, file);
       collectStaticLocalReferences(file, root, cwd, scratchRoots, files, limitations);
       return file;
     } finally { closeSync(fd); }
@@ -643,7 +657,7 @@ function addFile(candidate: string, root: string, cwd: string, scratchRoots: str
   }
 }
 
-function collectStaticLocalReferences(file: PermissionEvidenceFile, root: string, cwd: string, scratchRoots: string[], files: Map<string, PermissionEvidenceFile>, limitations: string[]) {
+function collectStaticLocalReferences(file: PermissionEvidenceFile, root: string, cwd: string, scratchRoots: string[], files: EvidenceFiles, limitations: string[]) {
   if (!/\.(?:[cm]?[jt]sx?|sh|bash)$/i.test(file.path)) return;
   const refs = new Set<string>();
   const imports = /(?:\bfrom\s*|\bimport\s*(?:\(\s*)?|\brequire\s*\()(['"])(\.{1,2}\/[^'"]+)\1/g;

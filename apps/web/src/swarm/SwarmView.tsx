@@ -182,6 +182,9 @@ export function SwarmView(props: SwarmViewProps) {
               {selectedUnit.waitReasons[0]!.summary}
             </span>
           )}
+          {selectedUnit.hold && selectedUnit.reason?.trim() && (
+            <span className="sw-inspector-fact" title={selectedUnit.reason}><small>reason</small>{selectedUnit.reason}</span>
+          )}
           <span className="sw-inspector-links"><button type="button" className="sw-link" onClick={() => openTeam(selectedUnit.id)}>team</button></span>
         </> : selection?.kind === "area" ? (() => {
           const [, project, ...path] = selection.id.split(":");

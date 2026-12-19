@@ -24,7 +24,7 @@ function fixture(): SwarmFixture {
     base.missions.forEach(mission => { mission.updatedAt = new Date(NOW - 50_000).toISOString(); });
   }
   if (control.variant.idle) {
-    base.teams = base.teams.filter(team => !team.missionId && (team.status === "merged" || team.status === "cancelled" || team.status === "blocked"));
+    base.teams = base.teams.filter(team => !team.missionId && (team.status === "merged" || team.status === "cancelled"));
     base.missions = [];
     base.sessions = base.sessions.filter(session => session.status === "exited");
   }

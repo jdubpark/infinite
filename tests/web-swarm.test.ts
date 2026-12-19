@@ -45,12 +45,14 @@ describe("web swarm view", () => {
   test("the three views draw the same agents from one model", async () => {
     const page = await open();
     try {
-      assert.equal(await count(page, ".sw-lane-row[data-unit]"), 5);
+      assert.equal(await count(page, ".sw-lane-row[data-unit]"), 6);
+      assert.equal(await count(page, ".sw-lanes .sw-glyph-blocked"), 1);
+      assert.equal(await count(page, 'section.sw-lane-swarm[aria-label="legacy-cleanup"] .sw-glyph-blocked'), 1);
       const marks = await count(page, "[data-agent]");
       assert.ok(marks >= 25, `expected the fixture's live agents, saw ${marks}`);
       const ages = await page.evaluate(() => [...document.querySelectorAll(".sw-quiet .sw-quiet-row .sw-quiet-cell .sw-dim")].map(node => node.textContent));
       assert.deepEqual(ages, ["5h", "1d"]);
-      assert.equal(await page.evaluate(() => document.querySelector(".sw-quiet .sw-older")?.textContent), "+1 older");
+      assert.equal(await count(page, ".sw-quiet .sw-older"), 0);
 
       await show(page, "wall", ".sw-tile");
       assert.equal(await count(page, ".sw-tile"), marks);
@@ -76,6 +78,14 @@ describe("web swarm view", () => {
       assert.ok(sent.some(path => path === "/projects/shop-api/graph/map"));
       assert.ok(sent.some(path => /^\/teams\/[0-9a-f-]+\/context$/.test(path)));
       assert.ok(sent.every(path => !path.includes("?")), "requests carry no query the host would not expect");
+
+      await show(page, "lanes", ".sw-lane-row[data-unit]");
+      await page.click('section.sw-lane-swarm[aria-label="legacy-cleanup"] .sw-unit-title');
+      await page.waitForSelector(".sw-inspector .sw-inspector-fact");
+      const reasons = await page.evaluate(() => [...document.querySelectorAll(".sw-inspector .sw-inspector-fact")]
+        .filter(node => node.querySelector("small")?.textContent === "reason")
+        .map(node => node.getAttribute("title")));
+      assert.deepEqual(reasons, ["Check npm test failed on revision 1."]);
     } finally { await page.close(); }
   });
 

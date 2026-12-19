@@ -114,7 +114,8 @@ Swarm views render these indicators consistently from the same host projection:
   `stall`, `spin`, and `earlier` tags.
 - **Swarm Inspector (bottom bar)**: selecting a unit shows `wait N` with the
   highest-priority wait-reason summary (all summaries on hover) and a `team`
-  link; selecting an agent shows `stalled` and `spinner-only` flags alongside
+  link. A selected held unit (blocked, paused, or needing input) also shows
+  the host's reason. Selecting an agent shows `stalled` and `spinner-only` flags alongside
   `session` and `team` links.
 
 ## Team Run and Mission Inspectors

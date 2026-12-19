@@ -1,11 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { EvalHost } from "../packages/host/src/eval-host.js";
 import { type EvalIdentity } from "../packages/host/src/eval-identity.js";
-import { isEvalSession } from "../packages/host/src/types.js";
+import { readRecordedSocketPath, workerCall } from "../packages/host/src/ipc.js";
+import { isEvalSession, type WorkerState } from "../packages/host/src/types.js";
+import { unseal } from "../packages/host/src/vault.js";
 import { insertTrial } from "../packages/host/src/eval-trial-store.js";
 import { TRIAL_HARNESS_VERSION } from "../packages/host/src/eval-trial-rules.js";
 import type { EvalJobView } from "../packages/host/src/eval-types.js";
@@ -364,9 +366,21 @@ test("a graded trial leaves no run record and, later, no session", { timeout: 90
     assert.ok(sessionId, "the trial keeps its session until the sweep");
     const directory = join(fx.host.config.stateDir, "sessions", sessionId);
     assert.ok(existsSync(directory), "the session directory exists after grading");
+    const key = readFileSync(fx.host.config.keyFile);
+    const socketTarget = {
+      runDir: fx.host.config.runDir,
+      socketDir: fx.host.config.socketDir,
+      recordedSocket: (id: string) => readRecordedSocketPath(fx.host.config.stateDir, key, id),
+    };
     const statusFile = join(directory, "status.sealed");
-    const socketFile = join(fx.host.config.runDir, `${sessionId}.sock`);
-    for (let attempt = 0; attempt < 100 && (!existsSync(statusFile) || existsSync(socketFile)); attempt++) {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      let workerAlive = true;
+      try { await workerCall(socketTarget, sessionId, { op: "state" }); } catch { workerAlive = false; }
+      let exited = false;
+      if (!workerAlive && existsSync(statusFile)) {
+        try { exited = unseal<WorkerState>(key, `${sessionId}:status`, readFileSync(statusFile, "utf8")).status === "exited"; } catch {}
+      }
+      if (!workerAlive && exited) break;
       await new Promise(resolve => setTimeout(resolve, 100));
     }
     offset += 2 * 3_600_000;

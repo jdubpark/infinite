@@ -18,7 +18,7 @@ const privateSuites = new Map([
 const privateFiles = new Set([...privateSuites.values()].flat());
 const requested = [...privateSuites.keys()].filter(flag => process.argv.includes(flag));
 if (requested.length > 1) throw new Error("Choose one focused suite at a time.");
-const serialFiles = new Set(["client-cli.test.ts"]);
+const serialFiles = new Set(["client-cli.test.ts", "sprite-worker-resume.test.ts"]);
 const slowFileOrder = [
   "intent-check.test.ts",
   "team-permissions.test.ts",
@@ -170,7 +170,7 @@ function buildWorkItems(files, extraContainers) {
       });
     }
   }
-  const containerItems = extraContainers.map(file => ({ kind: "container", file, heavy: false }));
+  const containerItems = extraContainers.map(file => ({ kind: "container", file, heavy: true }));
   const batchItems = [];
   for (let i = 0; i < pureFiles.length; i += PURE_BATCH_SIZE) {
     batchItems.push({ kind: "batch", files: pureFiles.slice(i, i + PURE_BATCH_SIZE), heavy: false });
@@ -385,7 +385,7 @@ async function runNodeTestArgs(label, nodeArgs, buffered, failed) {
 
 async function runWorkItems(items, fileConcurrency) {
   const slots = Math.min(fileConcurrency, items.length);
-  const heavyLimit = Math.max(2, Math.ceil((slots * 2) / 3));
+  const heavyLimit = Math.max(2, Math.ceil(slots / 2));
   const buffered = slots > 1;
   const failed = [];
   const failedFiles = [];

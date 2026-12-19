@@ -114,34 +114,6 @@ export type ExecutionState =
       reason?: string;
       reconciliation?: never;
     });
-const executionCheckpointSchema = z.object({
-  id: z.string().min(1),
-  capturedAt: z.string().refine(value => Number.isFinite(Date.parse(value)), { message: "Invalid checkpoint timestamp" }),
-}).strict();
-export const executionStateSchema: z.ZodType<ExecutionState> = z.union([
-  z.object({
-    location: z.literal("cloud"),
-    state: z.literal("online"),
-    cloudReady: z.literal(true),
-    checkpoint: executionCheckpointSchema.optional(),
-    reconciliation: z.literal("available").optional(),
-  }).strict(),
-  z.object({
-    location: z.literal("cloud"),
-    state: z.literal("paused"),
-    cloudReady: z.literal(false),
-    checkpoint: executionCheckpointSchema.optional(),
-    reason: z.string().min(1),
-    reconciliation: z.literal("available").optional(),
-  }).strict(),
-  z.object({
-    location: z.literal("laptop"),
-    state: z.enum(["connecting", "online", "offline", "preparing", "paused"]),
-    cloudReady: z.boolean(),
-    checkpoint: executionCheckpointSchema.optional(),
-    reason: z.string().min(1).optional(),
-  }).strict(),
-]);
 export type SessionHeadless =
   | { channel: true; reason?: never; allowlist?: string[] }
   | { channel: false; reason: string; allowlist?: string[] };
@@ -272,44 +244,6 @@ export interface PermissionChannelView {
   served: boolean;
   waiting?: PermissionChannelWaiting;
   notice?: PermissionChannelNotice;
-}
-export type PermissionChannelViewState =
-  | { served: false; waiting?: never; notice?: PermissionChannelNotice }
-  | { served: true; waiting?: PermissionChannelWaiting; notice?: PermissionChannelNotice };
-const permissionChannelWaitingSchema = z.object({
-  interruptClass: z.string().min(1),
-  tool: z.string().min(1),
-  since: z.iso.datetime(),
-  expiresAt: z.iso.datetime(),
-}).strict();
-const permissionChannelNoticeSchema = z.object({
-  id: z.string().min(1),
-  interruptClass: z.string().min(1).optional(),
-  at: z.iso.datetime(),
-}).strict();
-export const permissionChannelViewSchema: z.ZodType<PermissionChannelViewState> = z.discriminatedUnion("served", [
-  z.object({
-    served: z.literal(false),
-    notice: permissionChannelNoticeSchema.optional(),
-  }).strict(),
-  z.object({
-    served: z.literal(true),
-    waiting: permissionChannelWaitingSchema.optional(),
-    notice: permissionChannelNoticeSchema.optional(),
-  }).strict(),
-]);
-export function projectPermissionChannelView(view: PermissionChannelView): PermissionChannelViewState {
-  if (view.served) {
-    return {
-      served: true,
-      ...(view.waiting ? { waiting: view.waiting } : {}),
-      ...(view.notice ? { notice: view.notice } : {}),
-    };
-  }
-  return {
-    served: false,
-    ...(view.notice ? { notice: view.notice } : {}),
-  };
 }
 export interface Event {
   seq: number;

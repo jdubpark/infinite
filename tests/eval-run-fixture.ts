@@ -275,7 +275,7 @@ export async function drive(s: Setup, h: EvalHost, done: () => boolean, modes: s
       const mode = modes.shift() ?? "reference";
       writeFileSync(join(s.receipts, `${trial_id}.mode`), JSON.stringify({ mode, dir: s.reference }), { mode: 0o600 });
     }
-    await new Promise(resolve => setTimeout(resolve, 200));
+    await new Promise(resolve => setTimeout(resolve, 40));
   }
 }
 
@@ -319,7 +319,7 @@ export function memberStarted(s: Setup): boolean {
 export type Fixture = Awaited<ReturnType<typeof fixture>>;
 
 export async function teamFixture(s: Setup): Promise<Fixture> {
-  const fx = await fixture("success", undefined, {}, { trustWorkspaces: true });
+  const fx = await fixture("success", undefined, {}, { noServer: true, trustWorkspaces: true });
   fx.host.config.eval = s.config.eval;
   fx.host.config.projects.push({ ...s.config.projects[0], path: fx.source } as never);
   return fx;

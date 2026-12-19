@@ -28,7 +28,7 @@ type Options = Record<string, string | boolean>;
 const commandSchema = z.object({ command: z.string().min(1).max(4096).refine(value => !value.includes("\0")), args: z.array(z.string().max(4096).refine(value => !value.includes("\0"))).max(64).default([]) }).strict();
 const projectConfigSchema = z.object({ setup: commandSchema.optional(), checks: z.array(commandSchema).max(8), establishChecks: z.literal(true).optional() }).strict();
 const REPO_INIT_TEAM_KEYS: ReadonlySet<string> = new Set(["setup", "checks", "establishChecks", "handoff", "delivery", "permissions"]);
-export function carriedTeamSettings(team: unknown): Record<string, unknown> {
+function carriedTeamSettings(team: unknown): Record<string, unknown> {
   if (typeof team !== "object" || team === null || Array.isArray(team)) return {};
   return Object.fromEntries(Object.entries(team).filter(([key]) => !REPO_INIT_TEAM_KEYS.has(key)));
 }

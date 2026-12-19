@@ -35,6 +35,7 @@ import type { Config, Role } from "./types.js";
 import { handleClientCommand } from "./client.js";
 import { handleMachineCommand } from "./machine-cli.js";
 import { handleLocalBehaviorCheckCommand } from "./understanding-cli.js";
+import { handleNanocodeScoutCommand } from "./nanocode-scout-cli.js";
 import { githubProxyDoctorLine } from "./github-grants.js";
 import { ptyDoctorLine, ptyStartupWarning } from "./pty-preflight.js";
 
@@ -70,7 +71,7 @@ function claudeSettingsDoctorLine(settingsPath: string): string | undefined {
 }
 
 const argv = process.argv.slice(2);
-if (!await handleLocalBehaviorCheckCommand(argv) && !await handleMachineCommand(argv) && !await handleClientCommand(argv)) {
+if (!await handleLocalBehaviorCheckCommand(argv) && !await handleNanocodeScoutCommand(argv) && !await handleMachineCommand(argv) && !await handleClientCommand(argv)) {
 const { values, positionals } = parseArgs({
   allowPositionals: true,
   options: {

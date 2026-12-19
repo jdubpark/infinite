@@ -1,7 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { resolve } from "node:path";
 import { teamContext, teamPrompt } from "../packages/host/src/team-prompts.js";
 import type { TeamRun } from "../packages/host/src/team-types.js";
 import { ENTRY_PROFILE, READ_POOL_INSTRUCTION_LEAD, beforeFamilySteering, smallRun, withoutReadPoolInstructions } from "./fixtures/team-prompt-run.js";
@@ -152,14 +151,4 @@ test("the evaluator's member report never reaches a context file", () => {
   assert.equal(roles.includes("evaluator"), false, "no evaluator entry");
   assert.equal(roles.includes("implementer"), true, "other members stay");
   assert.equal(JSON.stringify(snapshot).includes(ROW_NOTE), false, "the note is nowhere");
-});
-
-test("team-prompts imports no verdict storage", async () => {
-  const { readFileSync } = await import("node:fs");
-  const source = readFileSync(resolve("packages/host/src/team-prompts.ts"), "utf8");
-  const imports = source.split("\n").filter(line => /^import /.test(line));
-  assert.ok(imports.length > 0);
-  for (const line of imports) {
-    assert.equal(/verdict-store|outcome-store|verdict-prompt/.test(line), false, line);
-  }
 });

@@ -1,7 +1,7 @@
 import { spawn, spawnSync } from "node:child_process";
-import { lstatSync, realpathSync, readdirSync, statSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync, readdirSync, statSync } from "node:fs";
 import { availableParallelism } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
@@ -18,7 +18,51 @@ const privateSuites = new Map([
 const privateFiles = new Set([...privateSuites.values()].flat());
 const requested = [...privateSuites.keys()].filter(flag => process.argv.includes(flag));
 if (requested.length > 1) throw new Error("Choose one focused suite at a time.");
-const serialFiles = new Set(["client-cli.test.ts"]);
+const serialFiles = new Set(["client-cli.test.ts", "sprite-worker-resume.test.ts"]);
+const slowFileOrder = [
+  "intent-check.test.ts",
+  "team-permissions.test.ts",
+  "teams-checks-and-mcp.test.ts",
+  "teams.test.ts",
+  "team-delivery.test.ts",
+  "intake-slack.test.ts",
+  "reply-deadlines.test.ts",
+  "goals.test.ts",
+  "intake-e2e.test.ts",
+  "intake.test.ts",
+  "eval-trial-run.test.ts",
+  "linear-tracking.test.ts",
+  "outcome-routes.test.ts",
+  "missions-subtasks-and-direction.test.ts",
+  "routing-auto-run.test.ts",
+  "verdict-goals.test.ts",
+  "routing-run.test.ts",
+  "eval-validate-run.test.ts",
+  "teams-reviewer-and-stall.test.ts",
+  "missions-intake-and-followups.test.ts",
+  "halt.test.ts",
+];
+const slowFileRank = new Map(slowFileOrder.map((name, index) => [name, index]));
+const PURE_BATCH_SIZE = 16;
+const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
+const isolationNoneFlag = nodeMajor > 23 || (nodeMajor === 23 && nodeMinor >= 6)
+  ? "--test-isolation=none"
+  : "--experimental-test-isolation=none";
+const STATEFUL_TEST_PATTERN = new RegExp([
+  "node:(?:child_process|http|https|net|dgram|fs|os|worker_threads|module)",
+  "\\b(?:node-pty|@playwright/test|registerHooks|createRequire|memoryUsage)\\b",
+  "\\bprocess\\.(?:env|chdir|umask|exitCode|kill|on|once|off|stderr|stdout)\\b",
+  "Object\\.defineProperty\\s*\\(\\s*process\\b",
+  "\\bglobalThis\\b",
+  "\\bmock\\.(?:timers|method|module)\\b",
+  "\\bsyncBuiltinESMExports\\b",
+  "\\bDate\\.now\\s*=",
+  "\\bconsole\\.",
+  "\\b(?:before|after|beforeEach|afterEach)\\s*\\(",
+  "(?:^|\\n)let\\s+",
+].join("|"));
+const RELATIVE_IMPORT_PATTERN = /(?:from|import)\s*\(?\s*["'](\.[^"']+)["']/g;
+
 const checkout = realpathSync(fileURLToPath(new URL("../", import.meta.url)));
 const testsDirectory = join(checkout, "tests");
 const testFiles = readdirSync(testsDirectory)
@@ -26,9 +70,19 @@ const testFiles = readdirSync(testsDirectory)
   .sort();
 const fileSizes = new Map(testFiles.map((name) => [name, statSync(join(testsDirectory, name)).size]));
 const selectedFiles = requested.length ? privateSuites.get(requested[0]) : testFiles;
+const isHeavyClusterSuite = (file) =>
+  /^(?:teams(?:-|\.)|missions(?:-|\.)|team-delivery|intake(?:-|\.)|goals\.|halt\.|verdict-|continuity\.|remote-sessions\.)/.test(file);
+
+const compareParallelFiles = (a, b) => {
+  const rankA = slowFileRank.get(a) ?? Number.MAX_SAFE_INTEGER;
+  const rankB = slowFileRank.get(b) ?? Number.MAX_SAFE_INTEGER;
+  if (rankA !== rankB) return rankA - rankB;
+  return (fileSizes.get(b) ?? 0) - (fileSizes.get(a) ?? 0) || a.localeCompare(b);
+};
+
 const parallelFiles = selectedFiles
   .filter(name => !privateFiles.has(name) && !serialFiles.has(name))
-  .sort((a, b) => (fileSizes.get(b) ?? 0) - (fileSizes.get(a) ?? 0) || a.localeCompare(b));
+  .sort(compareParallelFiles);
 const serial = selectedFiles.filter((name) => serialFiles.has(name));
 const defaultConcurrency = Math.min(8, Math.max(4, availableParallelism()));
 const requestedConcurrency = process.argv.find((arg) => arg.startsWith("--concurrency="))?.split("=", 2)[1]
@@ -51,13 +105,93 @@ process.env.INFINITE_PRECOMPILED_HOST ??=
 
 const tsx = fileURLToPath(import.meta.resolve("tsx/cli"));
 
+function resolveTestImport(fromPath, specifier) {
+  const base = resolve(dirname(fromPath), specifier);
+  const candidates = base.endsWith(".js")
+    ? [base.slice(0, -3) + ".ts", base.slice(0, -3) + ".tsx", base]
+    : [base, `${base}.ts`, `${base}.tsx`, `${base}.mjs`, `${base}.js`];
+  for (const candidate of candidates) {
+    try {
+      if (statSync(candidate).isFile()) return realpathSync(candidate);
+    } catch {}
+  }
+  return undefined;
+}
+
+function isPurePath(absPath, memo, visiting) {
+  if (memo.has(absPath)) return memo.get(absPath);
+  if (visiting.has(absPath)) return false;
+  visiting.add(absPath);
+  let source;
+  try {
+    source = readFileSync(absPath, "utf8");
+  } catch {
+    visiting.delete(absPath);
+    memo.set(absPath, false);
+    return false;
+  }
+  if (STATEFUL_TEST_PATTERN.test(source)) {
+    visiting.delete(absPath);
+    memo.set(absPath, false);
+    return false;
+  }
+  for (const match of source.matchAll(RELATIVE_IMPORT_PATTERN)) {
+    const resolved = resolveTestImport(absPath, match[1]);
+    if (!resolved) {
+      visiting.delete(absPath);
+      memo.set(absPath, false);
+      return false;
+    }
+    if (resolved.startsWith(`${testsDirectory}/`) && !isPurePath(resolved, memo, visiting)) {
+      visiting.delete(absPath);
+      memo.set(absPath, false);
+      return false;
+    }
+  }
+  visiting.delete(absPath);
+  memo.set(absPath, true);
+  return true;
+}
+
+function buildWorkItems(files, extraContainers) {
+  const memo = new Map();
+  const singleItems = [];
+  const pureFiles = [];
+  for (const file of files) {
+    const absPath = join(testsDirectory, file);
+    const pure = !slowFileRank.has(file) && !isHeavyClusterSuite(file) && isPurePath(absPath, memo, new Set());
+    if (pure) {
+      pureFiles.push(file);
+    } else {
+      singleItems.push({
+        kind: "file",
+        file,
+        heavy: isHeavyClusterSuite(file),
+      });
+    }
+  }
+  const containerItems = extraContainers.map(file => ({ kind: "container", file, heavy: true }));
+  const batchItems = [];
+  for (let i = 0; i < pureFiles.length; i += PURE_BATCH_SIZE) {
+    batchItems.push({ kind: "batch", files: pureFiles.slice(i, i + PURE_BATCH_SIZE), heavy: false });
+  }
+  const topSlowCount = singleItems.findIndex(item => !slowFileRank.has(item.file));
+  const insertAt = topSlowCount === -1 ? singleItems.length : topSlowCount;
+  return [
+    ...singleItems.slice(0, insertAt),
+    ...containerItems,
+    ...singleItems.slice(insertAt),
+    ...batchItems,
+  ];
+}
+
 function writeStream(stream, data) {
   return new Promise((resolve) => {
     stream.write(data, () => resolve());
   });
 }
 
-async function runInPrivateLinuxContainer(file, buffered = false) {
+async function runInPrivateLinuxContainer(file, buffered = false, failed = undefined) {
   if (process.platform !== "linux") return run([file], 1);
 
   const runnerUid = process.getuid?.() ?? -1;
@@ -108,10 +242,14 @@ exec node --import tsx --test --test-concurrency=1 tests/${file}`;
     child.once("error", reject);
     child.once("close", (code, signal) => {
       void (async () => {
-        if (out.length) await writeStream(process.stdout, Buffer.concat(out));
+        if (out.length) {
+          const text = Buffer.concat(out).toString("utf8");
+          await writeStream(process.stdout, text.endsWith("\n") ? text : `${text}\n`);
+          if (failed) collectTapFailures(text, failed);
+        }
         if (err.length) await writeStream(process.stderr, Buffer.concat(err));
         if (code === 0) resolve();
-        else reject(new Error(`Private process-table container failed (${signal ?? code})`));
+        else reject(new Error(`${file}: Private process-table container failed (${signal ?? code})`));
       })();
     });
   });
@@ -172,10 +310,10 @@ function collectTapFailures(text, failed) {
   }
 }
 
-async function runSingleTestFile(file, buffered, failed) {
+async function runNodeTestArgs(label, nodeArgs, buffered, failed) {
   if (!buffered) {
     const report = !process.stdout.isTTY;
-    const child = spawn(process.execPath, [tsx, "--test", "--test-concurrency=1", `tests/${file}`], {
+    const child = spawn(process.execPath, nodeArgs, {
       stdio: ["inherit", report ? "pipe" : "inherit", "inherit"],
     });
     const exited = new Promise((resolve, reject) => {
@@ -207,11 +345,11 @@ async function runSingleTestFile(file, buffered, failed) {
       await linesClosed;
       clearTimeout(drainTimer);
     }
-    if (code !== 0) throw new Error(`${file} (${signal ?? code})`);
+    if (code !== 0) throw new Error(`${label} (${signal ?? code})`);
     return;
   }
 
-  const child = spawn(process.execPath, [tsx, "--test", "--test-concurrency=1", `tests/${file}`], {
+  const child = spawn(process.execPath, nodeArgs, {
     stdio: ["ignore", "pipe", "pipe"],
   });
   const out = [];
@@ -242,30 +380,27 @@ async function runSingleTestFile(file, buffered, failed) {
     collectTapFailures(text, failed);
   }
   if (err.length) await writeStream(process.stderr, Buffer.concat(err));
-  if (code !== 0) throw new Error(`${file} (${signal ?? code})`);
+  if (code !== 0) throw new Error(`${label} (${signal ?? code})`);
 }
 
-const isHeavyClusterSuite = (file) =>
-  /^(?:teams(?:-|\.)|missions(?:-|\.)|team-delivery|intake(?:-|\.)|goals\.|halt\.|verdict-|continuity\.|remote-sessions\.)/.test(file);
-
-async function run(files, fileConcurrency) {
-  const slots = Math.min(fileConcurrency, files.length);
+async function runWorkItems(items, fileConcurrency) {
+  const slots = Math.min(fileConcurrency, items.length);
   const heavyLimit = Math.max(2, Math.ceil(slots / 2));
   const buffered = slots > 1;
   const failed = [];
   const failedFiles = [];
-  const remaining = [...files];
+  const remaining = [...items];
   let activeHeavy = 0;
   const waiters = [];
   const wakeWaiters = () => {
     while (waiters.length) waiters.shift()();
   };
-  const nextFile = async () => {
+  const nextItem = async () => {
     while (remaining.length > 0) {
-      const idx = activeHeavy < heavyLimit ? 0 : remaining.findIndex((candidate) => !isHeavyClusterSuite(candidate));
+      const idx = activeHeavy < heavyLimit ? 0 : remaining.findIndex((candidate) => !candidate.heavy);
       if (idx >= 0) {
         const [picked] = remaining.splice(idx, 1);
-        if (isHeavyClusterSuite(picked)) activeHeavy += 1;
+        if (picked.heavy) activeHeavy += 1;
         return picked;
       }
       await new Promise((resolve) => waiters.push(resolve));
@@ -274,14 +409,30 @@ async function run(files, fileConcurrency) {
   };
   const workers = Array.from({ length: slots }, async () => {
     for (;;) {
-      const file = await nextFile();
-      if (file === undefined) break;
+      const item = await nextItem();
+      if (item === undefined) break;
       try {
-        await runSingleTestFile(file, buffered, failed);
+        if (item.kind === "container") {
+          await runInPrivateLinuxContainer(item.file, buffered, failed);
+        } else if (item.kind === "batch") {
+          await runNodeTestArgs(
+            `batch[${item.files[0]}..${item.files[item.files.length - 1]}]`,
+            [tsx, "--test", isolationNoneFlag, "--test-concurrency=1", ...item.files.map(file => `tests/${file}`)],
+            buffered,
+            failed,
+          );
+        } else {
+          await runNodeTestArgs(
+            item.file,
+            [tsx, "--test", "--test-concurrency=1", `tests/${item.file}`],
+            buffered,
+            failed,
+          );
+        }
       } catch (error) {
-        failedFiles.push(error instanceof Error ? error.message : `${file} (${String(error)})`);
+        failedFiles.push(error instanceof Error ? error.message : String(error));
       } finally {
-        if (isHeavyClusterSuite(file)) {
+        if (item.heavy) {
           activeHeavy -= 1;
           wakeWaiters();
         }
@@ -293,9 +444,15 @@ async function run(files, fileConcurrency) {
   if (failedFiles.length) throw new Error(`Test process failed (${failedFiles.join(", ")})`);
 }
 
+async function run(files, fileConcurrency) {
+  const items = files.map(file => ({ kind: "file", file, heavy: isHeavyClusterSuite(file) }));
+  await runWorkItems(items, fileConcurrency);
+}
+
 async function runContainerPool(files, maxConcurrency) {
   const slots = process.platform === "linux" ? Math.min(maxConcurrency, files.length) : 1;
   const buffered = slots > 1;
+  const failed = [];
   const failures = [];
   let nextIndex = 0;
   const workers = Array.from({ length: slots }, async () => {
@@ -303,23 +460,28 @@ async function runContainerPool(files, maxConcurrency) {
       const file = files[nextIndex];
       nextIndex += 1;
       try {
-        await runInPrivateLinuxContainer(file, buffered);
+        await runInPrivateLinuxContainer(file, buffered, failed);
       } catch (error) {
-        failures.push(`${file}: ${error instanceof Error ? error.message : String(error)}`);
+        failures.push(error instanceof Error ? error.message : `${file}: ${String(error)}`);
       }
     }
   });
   await Promise.all(workers);
+  if (failed.length) await writeStream(process.stdout, `# failed tests (${failed.length}):\n${failed.map((name) => `#   ${name}`).join("\n")}\n`);
   if (failures.length) throw new Error(`Private process-table container failed (${failures.join("; ")})`);
 }
 
 const stopFiles = selectedFiles.filter(file => teamCheckStopFiles.includes(file));
 const containerFiles = selectedFiles.filter(file => !teamCheckStopFiles.includes(file) && privateFiles.has(file));
+const overlapContainers = process.platform === "linux" && parallelFiles.length > 0 && containerFiles.length > 0;
 try {
   if (stopFiles.length) await runTeamCheckStop(stopFiles);
-  if (parallelFiles.length) await run(parallelFiles, concurrency);
+  if (parallelFiles.length) {
+    const items = buildWorkItems(parallelFiles, overlapContainers ? containerFiles : []);
+    await runWorkItems(items, concurrency);
+  }
   if (serial.length) await run(serial, 1);
-  if (containerFiles.length) await runContainerPool(containerFiles, concurrency);
+  if (!overlapContainers && containerFiles.length) await runContainerPool(containerFiles, concurrency);
 } catch (error) {
   await writeStream(process.stderr, `${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
   process.exitCode = 1;

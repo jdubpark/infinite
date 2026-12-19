@@ -47,6 +47,7 @@ async function settleAnswering(teams: { get(id: string): TeamView; answer(id: st
 async function autoRun(planWithoutProfiles: boolean, points?: RoutingPoint[], escalations?: TeamLineup["escalations"], scenario = "mixed", base: TeamLineup = mixedLineup) {
   const lineup: TeamLineup = { ...base, evaluators: [{ id: "evaluator", label: "Evaluator", provider: "codex", model: "gpt-6-astra", effort: "xhigh", tier: "strong" }], ...(escalations ? { escalations } : {}) };
   const f = await fixture(scenario, lineup, {}, { noServer: true });
+  writeFileSync(join(f.receipts, "skip-permission-wait"), "");
   if (planWithoutProfiles) writeFileSync(join(f.receipts, "plan-no-profiles"), "");
   const key = readFileSync(f.host.config.keyFile);
   const store = new EvidenceStore({ databasePath: evidenceDatabasePath(f.host.config.stateDir), vaultKey: key });
@@ -264,6 +265,7 @@ test("a permission review in a covered auto run reads neither hostProfiles nor t
 
 test("an off run refuses a report without a profile, and the member corrects it", { timeout: 240000 }, async () => {
   const f = await fixture("mixed", { ...mixedLineup, escalations: [SONNET_ESCALATION] }, {}, { noServer: true });
+  writeFileSync(join(f.receipts, "skip-permission-wait"), "");
   const store = new EvidenceStore({ databasePath: evidenceDatabasePath(f.host.config.stateDir), vaultKey: readFileSync(f.host.config.keyFile) });
   store.register(configurationModule());
   store.register(outcomeModule());

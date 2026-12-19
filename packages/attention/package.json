@@ -17,6 +17,10 @@
     "./repair-metrics": {
       "types": "./dist/repair-metrics.d.ts",
       "default": "./dist/repair-metrics.js"
+    },
+    "./feed": {
+      "types": "./dist/feed/index.d.ts",
+      "default": "./dist/feed/index.js"
     }
   },
   "scripts": {

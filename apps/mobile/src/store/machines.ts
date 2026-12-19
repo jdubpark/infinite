@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useLocalSearchParams, useNavigation, useRouter } from "expo-router";
 import { closeConnection, connectionKey, type Connection } from "../api/client";
+import { clearFeedRequestIds } from "../features/feed/requestIds";
 import { clearDrafts } from "./drafts";
 import { clearConnection, loadConnections, selectConnection, useConnections } from "./connection";
 import { creations, goalCreations, lifecycles, missionCreations, runRequests, teamCreations } from "./requests";
@@ -9,6 +10,7 @@ export function forgetMachine(connection: Connection) {
   const key = connectionKey(connection);
   closeConnection(connection);
   clearDrafts(key);
+  clearFeedRequestIds(key);
   creations.clear(key);
   lifecycles.clearMachine(key);
   teamCreations.clearMachine(key);

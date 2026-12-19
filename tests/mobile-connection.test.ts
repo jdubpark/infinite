@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import type { ApiError, ControlLease, Connection } from "../apps/mobile/src/api/client.ts";
 import { LIVE_STALE_DELAY_MS } from "../apps/mobile/src/api/liveStatus.ts";
 import { connectRemoteAccess } from "../packages/host/src/remote-access.js";
-import { inProcessHost } from "./helpers.js";
+import { inProcessHost, waitFor } from "./helpers.js";
 import { httpRunner, wireProxy } from "./remote-fixture.js";
 
 function loadPhone() {
@@ -14,6 +14,7 @@ function loadPhone() {
   const hooks = new URL("./fixtures/react-hooks.ts", import.meta.url).href;
   const stubs: Record<string, string> = {
     "react-native": native,
+    "react-native-svg": native,
     "expo-crypto": native,
     "expo-secure-store": native,
     react: hooks,
@@ -31,6 +32,7 @@ function loadPhone() {
   const client = require("../apps/mobile/src/api/client.ts") as typeof import("../apps/mobile/src/api/client.ts");
   return {
     ...client,
+    ...(require("../apps/mobile/src/features/feed/useFeed.ts") as typeof import("../apps/mobile/src/features/feed/useFeed.ts")),
     openRemoteEvents: client.openEvents,
     ...(require("../apps/mobile/src/api/useLive.ts") as typeof import("../apps/mobile/src/api/useLive.ts")),
     ...(require("../apps/mobile/src/api/usePoll.ts") as typeof import("../apps/mobile/src/api/usePoll.ts")),
@@ -951,5 +953,43 @@ test("a renewal response lost across background return retries the same held lea
     view.unmount();
     t.mock.timers.reset();
     setAppState("active"); closeConnection(connection); proxy.close(); runner.close();
+  }
+});
+
+test("Feed announces the first post on an empty phone timeline and refreshes cached tabs after a burst", { skip, timeout: 30000 }, async () => {
+  const { closeConnection, renderHook, setAppState, useFeedTimeline } = phone!;
+  const host = await inProcessHost({ configure(config) {
+    config.remote = { enabled: true };
+    config.feed = { enabled: true, speed: "paused" };
+  } });
+  const connection = { url: host.origin, token: host.tokens.owner };
+  setAppState("active");
+  let tab: "fights" | "for-you" = "fights";
+  const view = renderHook(() => useFeedTimeline(connection, tab));
+  const ready = () => waitFor(async () => {
+    const feed = view.read();
+    return feed.online && !feed.loading && feed.role === "owner";
+  }, Boolean);
+  try {
+    await ready();
+    tab = "for-you";
+    await ready();
+    assert.equal(view.read().latestSeq, 0);
+    const result = await host.fetchApi("/feed/posts", "owner", { requestId: randomUUID(), body: "Review the next page." });
+    assert.equal(result.status, 200);
+    await waitFor(async () => view.read().newPosts.count, count => count === 1);
+    assert.deepEqual(view.read().items, []);
+    await view.read().loadNewPosts();
+    assert.deepEqual(view.read().items.map(post => post.id), [result.body.post.id]);
+    assert.equal(view.read().newPosts.count, 0);
+    const { burstPosts } = await view.read().updateArena({ triggerBurst: true, topic: "Review pagination." });
+    assert.ok(burstPosts.length > 0);
+    await waitFor(async () => view.read().items.some(post => post.id === burstPosts[0].id), Boolean);
+    tab = "fights";
+    await waitFor(async () => view.read().latestSeq, seq => seq >= burstPosts[0].seq);
+  } finally {
+    view.unmount();
+    closeConnection(connection);
+    await host.stop();
   }
 });

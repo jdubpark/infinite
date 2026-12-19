@@ -36,8 +36,11 @@ test("/api/me reports capabilities by role", { timeout: 30000 }, async () => {
       signals: true, answer: true, push: false, workspaceMirror: 1, mirrorForget: 1,
       desktop: { resources: 1, files: 1, fileTransfer: 1, chunkBytes: 49152, maxFileBytes: 268435456 },
       swarmContext: 1,
+      feed: 1,
     });
-    assert.equal((await host.fetchApi("/me", "viewer")).body.capabilities.answer, false);
+    const viewer = (await host.fetchApi("/me", "viewer")).body.capabilities;
+    assert.equal(viewer.answer, false);
+    assert.equal(viewer.feed, 1);
   } finally {
     await host.stop();
   }

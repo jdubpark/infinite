@@ -213,7 +213,7 @@ export type Me = {
   providers?: Provider[];
   backendProviders?: { infinite: Provider[]; cmux?: Provider[] };
   projects?: TeamProject[];
-  capabilities?: { signals: boolean; answer: boolean; push: boolean; dictation?: { model: string } };
+  capabilities?: { signals: boolean; answer: boolean; push: boolean; dictation?: { model: string }; feed?: number };
   teams?: { enabled: boolean; lineup?: TeamLineup; evaluatorOverlaps?: string[] };
   goals?: { enabled: boolean };
   usage?: { enabled: boolean; budgets?: Record<string, unknown> };

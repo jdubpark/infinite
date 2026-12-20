@@ -255,7 +255,7 @@ export class TeamMutations {
     const left = (stored.unfencedAnswers ?? []).filter(id => id !== decisionId);
     if (left.length) stored.unfencedAnswers = left; else delete stored.unfencedAnswers;
   }
-  rateTask(id: string, taskId: string, input: { requestId: string; score: number; note?: string }): TeamTask | (TeamScout & { ownerRating: NonNullable<TeamTask["ownerRating"]> }) | ReadStepFinding | {
+  rateTask(id: string, taskId: string, input: { requestId: string; score: number; note?: string; expectedRevision?: number }): TeamTask | (TeamScout & { ownerRating: NonNullable<TeamTask["ownerRating"]> }) | ReadStepFinding | {
     id: string;
     revision?: number;
     memberId?: string;
@@ -264,7 +264,7 @@ export class TeamMutations {
     if (this.host.deletingRuns.has(id)) throw new TeamError(404, "team-not-found", "This team does not exist.");
     const stored = this.host.visible(id);
     const run = stored.run;
-    const fingerprint = digest({ taskId, score: input.score, ...(input.note ? { note: input.note } : {}) });
+    const fingerprint = digest({ taskId, score: input.score, ...(input.note ? { note: input.note } : {}), ...(input.expectedRevision !== undefined ? { expectedRevision: input.expectedRevision } : {}) });
     const prior = stored.ratings?.[input.requestId];
     if (prior) {
       if (prior.fingerprint !== fingerprint) throw new TeamError(409, "request-id-reused", "This request ID was already used for a different task rating.");
@@ -294,7 +294,8 @@ export class TeamMutations {
           ? { ...existing, ownerRating: prior.result }
           : { id: target.taskId, revision: target.revision, ...(target.memberId ? { memberId: target.memberId } : {}), ownerRating: prior.result };
       }
-      return run.tasks.find(item => item.id === taskId) ?? { id: taskId, ownerRating: prior.result };
+      const current = run.tasks.find(item => item.id === taskId);
+      return current && prior.result && current.ownerRating?.at === prior.result.at ? current : { id: taskId, ownerRating: prior.result };
     }
     const discoveryTasks = run.discovery?.revision === run.revision ? run.discovery.tasks : [];
     const scoutOnly = taskId.startsWith("scout:");
@@ -318,6 +319,10 @@ export class TeamMutations {
     const target = task ? { kind: "task" as const, revision: task.revision, taskId: task.id, memberId: task.memberId }
       : scout ? { kind: "scout" as const, revision: run.revision, taskId: scout.id, memberId: scout.memberId }
       : { kind: "read" as const, revision: readStep!.revision, taskId: readStep!.taskId, memberId: readStep!.memberId, findingKey: readStep!.findingKey };
+    const currentRevision = task ? task.revision ?? run.revision : scout ? run.revision : readStep!.revision;
+    if (input.expectedRevision !== undefined && input.expectedRevision !== currentRevision) {
+      throw new TeamError(409, "stale-task-revision", "This task changed. Refresh before rating.");
+    }
     const rated = task ?? readFinding;
     const previousRating = rated?.ownerRating;
     const previous = {

@@ -4802,7 +4802,7 @@ cycle's PM selects capacity for its work. The refusal uses `409` with
 | `POST /api/teams/:id/decisions/:decisionId/answer` | `requestId`, `revision`, `text` | Owner/controller |
 | `POST /api/teams/:id/pause`, `/resume`, `/cancel` | `requestId`, `revision` | Owner; standalone teams (`/cancel` also accepts a stopped goal's leftover blocked or paused run once the goal has stopped, has no queued control or pending time extension for the run, and cannot be extended from it after a deadline stop, updating the cycle to `cancelled` so goal cleanup removes the run record after workspace removal; and a blocked mission subteam after its mission is no longer active) |
 | `DELETE /api/teams/:id` | None; removes a settled cancelled, merged, or no-change run and its workspace | Owner |
-| `POST /api/teams/:id/tasks/:taskId/rating` | `requestId`, `score` (1–5), optional `note` (≤1,000 characters) | Owner |
+| `POST /api/teams/:id/tasks/:taskId/rating` | `requestId`, `score` (1–5), optional `note` (≤1,000 characters), optional `expectedRevision` (a positive integer holding the task revision the owner saw; a mismatch answers 409 `stale-task-revision` and records nothing) | Owner |
 | `GET /api/teams/:id/entries`, `GET /api/teams/:id/entries/:entryId`, `POST /api/teams/:id/entries/:entryId/withdraw` | List/read blackboard entries (`?kind=`, `?task=`, `?since=`); withdraw hides an entry from members | Reads: any paired device; `withdraw`: Owner |
 | `GET /api/teams/:id/context-usage` | None; returns recorded launch and blackboard read sizes per member (`member_scopes`) | Any paired device |
 | `GET /api/teams/:id/routing/:taskId` | None; explains the shadow or auto routing decision for a task | Any paired device |
@@ -4941,6 +4941,9 @@ are left out and counted in `unreadable`.
 
 The host never changes the configured model lineup; ratings and rubrics are not sent to
 implementers. The owner rating request is idempotent for a given `requestId`.
+A replay with the same `requestId` returns the original receipt even after the
+task was replaced. The web and phone clients always send `expectedRevision`.
+Older clients may omit it, and the host then rates the current task.
 
 ### Signals and held
 

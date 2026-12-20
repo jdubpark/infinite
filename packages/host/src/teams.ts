@@ -495,7 +495,7 @@ export class TeamService {
     };
   }
   private persistRetiredRunId(...args: Parameters<TeamRestore["persistRetiredRunId"]>) { return this.restore.persistRetiredRunId(...args); }
-  rateTask(id: string, taskId: string, input: { requestId: string; score: number; note?: string }) { return this.mutations.rateTask(id, taskId, input); }
+  rateTask(id: string, taskId: string, input: { requestId: string; score: number; note?: string; expectedRevision?: number }) { return this.mutations.rateTask(id, taskId, input); }
   async bundle(id: string) { assertTeamExecutionIdentity(this.config, this.visible(id).run); return this.views.bundle(id); }
   activeForProject(projectId: string) { return [...this.records.values()].some(({ run }) => !run.replay && run.projectId === projectId && activeTeamRun(run.status)); }
   projectHolders(projectId: string): Pick<TeamView, "id" | "projectId" | "status" | "reason" | "missionId">[] { return [...this.records.values()].flatMap(({ run }) => !run.replay && run.projectId === projectId && activeTeamRun(run.status) ? [{ id: run.id, projectId: run.projectId, status: run.status, ...(run.reason ? { reason: run.reason } : {}), ...(run.missionId ? { missionId: run.missionId } : {}) }] : []); }

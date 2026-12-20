@@ -9,7 +9,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { existsSync, realpathSync } from "node:fs";
-import { dirname, join, resolve, sep } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { Manager, publicAttention } from "./manager.js";
 import { MainCheckService, type HostProcesses } from "./main-check.js";
 import { mainCheckRoute } from "./main-check-route.js";
@@ -112,7 +112,7 @@ import { PermissionMeasurements, permissionMeasurementsModule } from "./evidence
 import { hostProtectedPaths, permissionAgentSettings } from "./permission-agent-config.js";
 import { createPermissionAgentCore } from "./permission-core.js";
 import { realHostPath } from "./permission-shell.js";
-import { createCliTurnLauncher, type PermissionTurnGate } from "./permission-reviewer.js";
+import { createCliTurnLauncher, reviewerPathFacts, type PermissionTurnGate } from "./permission-reviewer.js";
 import { PermissionReplayJobs } from "./permission-replay.js";
 import { permissionWriteFence, type PermissionFence } from "./permission-write-fence.js";
 import { PERMISSION_REPLAY_PATH, permissionAgentStatus, registerPermissionAgentRoutes } from "./permission-agent-routes.js";
@@ -339,16 +339,11 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   const permissionTurnGate: { hold?: PermissionTurnGate } = {};
   const permissionCoreOptions = {
     settings: () => permissionAgentSettings(config),
-    launcher: createCliTurnLauncher({
-      agents: config.agents, teams: config.teams, nanocode: config.permissionAgent?.nanocode,
-      gate: turn => permissionTurnGate.hold?.(turn) ?? true,
-      onUsage: usage => permissionMeasurements?.recordUsage(usage),
-    }),
+    launcher: createCliTurnLauncher({ agents: config.agents, teams: config.teams, nanocode: config.permissionAgent?.nanocode, gate: turn => permissionTurnGate.hold?.(turn) ?? true, onUsage: usage => permissionMeasurements?.recordUsage(usage) }),
     results: permissionMeasurements,
     facts: {
       protectedPaths: hostProtectedPaths(config, fileURLToPath(new URL("../../../", import.meta.url)), options.configFile ? [options.configFile] : []),
-      reviewerBinary: config.permissionAgent?.nanocode?.binaryPath,
-      reviewerAuthDir: config.permissionAgent?.nanocode && dirname(config.permissionAgent.nanocode.authFile),
+      ...reviewerPathFacts(config.permissionAgent?.nanocode),
       releaseCommands: config.permissionAgent?.releaseCommands ?? [],
     },
   };

@@ -8,6 +8,7 @@ import type { PermissionEvidence, PermissionRejectRef, PermissionRequest } from 
 import { EFFECT_REJECT_CODES, EVIDENCE_REJECT_CODES, INTERRUPT_CLASSES, PERMISSION_POLICY_TEXT, type InterruptClass } from "./permission-policy.js";
 import type { NanocodeReviewerConfig, PermissionProfile } from "./permission-agent-config.js";
 import { nanocodeEnvironment, nanocodeParser, nanocodeProbe, strictReviewerSchema, type ReviewerExecutable } from "./nanocode-reviewer.js";
+export { reviewerPathFacts } from "./nanocode-reviewer.js";
 import { supervisorArgs, SUPERVISOR_GRACE_MS } from "./group-supervisor.js";
 import { profileUsesSplitIdentity, type AgentProfile, type Config, type Provider } from "./types.js";
 import { sudoShape } from "./sudo-profile.js";

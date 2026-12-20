@@ -235,3 +235,7 @@ export function nanocodeParser(model: string, jsonReport: (text: string) => unkn
     usage: () => tokens && { model, tokens },
   };
 }
+
+export function reviewerPathFacts(config: NanocodeReviewerConfig | undefined): { reviewerBinary?: string; reviewerAuthDir?: string } {
+  return config ? { reviewerBinary: config.binaryPath, reviewerAuthDir: dirname(config.authFile) } : {};
+}

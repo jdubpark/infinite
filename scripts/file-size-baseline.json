@@ -8,7 +8,7 @@
     "packages/host/src/memory/store.ts": 2139,
     "packages/host/src/missions.ts": 1529,
     "packages/host/src/outcome-store.ts": 1266,
-    "packages/host/src/server.ts": 2162,
+    "packages/host/src/server.ts": 2165,
     "packages/host/src/team-cli.ts": 1031,
     "packages/host/src/understanding-work.ts": 1021,
     "packages/host/src/worker.ts": 1712,

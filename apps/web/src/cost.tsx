@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowDown, ArrowLeft, ArrowUp, ArrowUpRight, ChevronRight, Minus, Pencil, RefreshCw, Star } from "lucide-react";
-import { ago, isMissionManaged, names, useApi, type AccountView, type Me, type Money, type ModelRow, type OwnerRating, type Scorecard, type TaskUsage, type UsageDaily, type UsageProject, type UsageProjectRow, type UsageSummary } from "./api";
+import { ago, ApiError, isMissionManaged, names, useApi, type AccountView, type Me, type Money, type ModelRow, type OwnerRating, type Scorecard, type TaskUsage, type UsageDaily, type UsageProject, type UsageProjectRow, type UsageSummary } from "./api";
 import { useMachines } from "./machines";
 import { useLiveRefresh } from "./live-refresh";
 import { RepairMetricsPanel } from "./repair-metrics-panel";
@@ -445,7 +445,9 @@ export function TaskCost({ usage }: { usage?: TaskUsage }) {
   if (!usage) return <span className="cost-task quiet">Unmeasured</span>;
   return <span className="cost-task"><Amount money={{ usd: usage.usd, unpriced: usage.unpriced }} /><span>{tokens(usage.tokens)} tokens</span><span>{usage.attempts} {usage.attempts === 1 ? "attempt" : "attempts"}</span>{usage.profiles.map(profile => <code key={profile}>{profile}</code>)}</span>;
 }
-export function TaskRating({ teamId, taskId, rating, canRate, onRated }: { teamId: string; taskId: string; rating?: OwnerRating; canRate: boolean; onRated?: () => void }) {
+const staleTaskText = "This task changed. Refresh before rating.";
+export function TaskRating({ teamId, taskId, rating, canRate: ratingAllowed, revision, onRated }: { teamId: string; taskId: string; rating?: OwnerRating; canRate: boolean; revision?: number; onRated?: () => void }) {
+  const canRate = ratingAllowed && revision !== undefined;
   const api = useApi();
   const [local, setLocal] = useState<OwnerRating | undefined>(rating);
   const [busy, setBusy] = useState(false);
@@ -459,11 +461,14 @@ export function TaskRating({ teamId, taskId, rating, canRate, onRated }: { teamI
     pending.current = request;
     setBusy(true); setError("");
     try {
-      await api(`/teams/${teamId}/tasks/${taskId}/rating`, request);
+      await api(`/teams/${teamId}/tasks/${taskId}/rating`, { ...request, expectedRevision: revision });
       pending.current = null;
       setLocal({ score, at: new Date().toISOString() });
       onRated?.();
-    } catch (failure) { setError(isMissionManaged(failure) ? failure.message : (failure as Error).message + " Choosing the same score retries this request."); }
+    } catch (failure) {
+      if (failure instanceof ApiError && failure.status === 409 && failure.code === "stale-task-revision") { pending.current = null; setError(staleTaskText); }
+      else setError(isMissionManaged(failure) ? failure.message : (failure as Error).message + " Choosing the same score retries this request.");
+    }
     finally { setBusy(false); }
   }
   return <span className="cost-rating">
@@ -472,6 +477,6 @@ export function TaskRating({ teamId, taskId, rating, canRate, onRated }: { teamI
     {error && <small className="error" role="alert">{error}</small>}
   </span>;
 }
-export function TaskCostRow({ teamId, taskId, usage, rating, canRate, ratable = true, onRated, children }: { teamId: string; taskId: string; usage?: TaskUsage; rating?: OwnerRating; canRate: boolean; ratable?: boolean; onRated?: () => void; children?: ReactNode }) {
-  return <div className="cost-task-row"><TaskCost usage={usage} />{children}{ratable && <TaskRating teamId={teamId} taskId={taskId} rating={rating} canRate={canRate} onRated={onRated} />}</div>;
+export function TaskCostRow({ teamId, taskId, usage, rating, canRate, revision, ratable = true, onRated, children }: { teamId: string; taskId: string; usage?: TaskUsage; rating?: OwnerRating; canRate: boolean; revision?: number; ratable?: boolean; onRated?: () => void; children?: ReactNode }) {
+  return <div className="cost-task-row"><TaskCost usage={usage} />{children}{ratable && <TaskRating key={revision ?? "none"} teamId={teamId} taskId={taskId} rating={rating} canRate={canRate} revision={revision} onRated={onRated} />}</div>;
 }

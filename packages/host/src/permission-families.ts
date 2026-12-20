@@ -1,6 +1,7 @@
 const PROVIDER_FAMILY: Readonly<Record<string, string>> = {
   claude: "claude",
   codex: "gpt",
+  nanocode: "gpt",
   grok: "grok",
 };
 

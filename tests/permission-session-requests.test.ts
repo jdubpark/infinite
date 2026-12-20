@@ -46,12 +46,15 @@ class FakeDelivery implements PermissionDeliveryService {
   release(sessionId: string, promptId: number) { this.held.set(`${sessionId}:${promptId}`, "owner"); }
 }
 
-function harness(parts: { delivery?: PermissionDeliveryService | undefined; serves?: (projectId: string) => boolean; noDelivery?: boolean; now?: () => number } = {}) {
+function harness(parts: { reviewerDirectory?: string; delivery?: PermissionDeliveryService | undefined; serves?: (projectId: string) => boolean; noDelivery?: boolean; now?: () => number } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "inf-session-permissions-")));
   const checkout = join(root, "checkout"), other = join(root, "other"), moved = join(root, "moved");
   for (const directory of [checkout, other, moved]) mkdirSync(directory);
   const projects: Project[] = [{ id: "covered", name: "Covered", path: checkout }, { id: "plain", name: "Plain", path: other }];
-  const config = { projects, agents: {
+  const config = { projects, permissionAgent: parts.reviewerDirectory ? {
+    nanocode: { authFile: join(checkout, parts.reviewerDirectory, "file.json"), binaryPath: join(root, "reviewer"), sha256: HASH },
+    maxMissRate: 0.05, minCases: 100,
+  } : undefined, agents: {
     claude: { command: "claude", args: ["--model", "claude-model-x"] },
     antigravity: { command: "agy", args: ["--model", "gemini-4-neon"] },
     opencode: { command: "opencode", args: ["--model", "openai/gpt-6"] },
@@ -283,6 +286,25 @@ test("an owner halt leaves the dialog with the owner, and the same dialog is han
     h.service.observe(h.rows());
     await h.settle();
     assert.equal(handed("s"), 2, "a handled dialog is not handed again");
+  } finally { h.close(); }
+});
+
+test("session evidence excludes the configured reviewer login directory regardless of filenames", async () => {
+  const h = harness({ reviewerDirectory: "archive" });
+  try {
+    for (const directory of ["archive", "archive-other"]) {
+      mkdirSync(join(h.checkout, directory));
+      writeFileSync(join(h.checkout, directory, "file.json"), "{}");
+    }
+    writeFileSync(join(h.checkout, "archive", "helper.ts"), "export const value = 1;");
+    writeFileSync(join(h.checkout, "start.ts"), 'import "./archive/helper.js";');
+    h.add("s", "covered");
+    const target = (await h.service.target("s"))!;
+    const evidence = await target.collect!(["archive/file.json", "archive-other/file.json", "start.ts"]);
+    assert.deepEqual(evidence.files.map(file => file.path), ["archive-other/file.json", "start.ts"]);
+    assert.match(evidence.limitations.join(" "), /reviewer login directory/);
+    writeFileSync(join(h.checkout, "archive", "file.json"), "changed");
+    assert.equal((await target.check()).ok, true);
   } finally { h.close(); }
 });
 

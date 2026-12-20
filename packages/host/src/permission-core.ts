@@ -9,7 +9,7 @@ import {
   type PermissionReviewContext,
 } from "./permission-agent-types.js";
 import type { PermissionTier } from "./evidence/permission-journal.js";
-import { profileIdentity, type PermissionAgentSettings } from "./permission-agent-config.js";
+import { profileIdentity, type PermissionAgentSettings, type PermissionProfile } from "./permission-agent-config.js";
 import { classify, classRulesDigest, qualify, raise, readRequest, withRealRoots, type HostRuleFacts } from "./permission-classes.js";
 import type { PathResolver } from "./permission-shell.js";
 import { familyOf } from "./permission-families.js";
@@ -66,7 +66,7 @@ export interface BindingParts {
   classes: readonly string[];
   classRules: string;
   light: TeamModelProfile | undefined;
-  strong: readonly TeamModelProfile[];
+  strong: readonly PermissionProfile[];
 }
 
 export function bindingDigest(parts: BindingParts): string {
@@ -104,10 +104,10 @@ export function createPermissionAgentCore(options: PermissionCoreOptions): Permi
     return { judged, reading: readRequest(judged, once) };
   };
 
-  const tierRecord = (tier: PermissionTierName, profile: TeamModelProfile, startedAt: string, endedAt: string): PermissionTier =>
+  const tierRecord = (tier: PermissionTierName, profile: PermissionProfile, startedAt: string, endedAt: string): PermissionTier =>
     ({ tier, profileId: profile.id, family: familyOf(profile) ?? "unknown", startedAt, endedAt });
 
-  async function turn(tier: PermissionTierName, profile: TeamModelProfile, request: PermissionRequest, context: PermissionReviewContext,
+  async function turn(tier: PermissionTierName, profile: PermissionProfile, request: PermissionRequest, context: PermissionReviewContext,
     report: ReportOptions, deadline: number, evidence: PermissionEvidence | undefined, tiers: PermissionTier[]): Promise<PermissionReport | undefined> {
     const timeoutMs = deadline - now();
     if (timeoutMs <= 0 || context.signal?.aborted) return undefined;
@@ -138,6 +138,7 @@ export function createPermissionAgentCore(options: PermissionCoreOptions): Permi
     },
 
     readiness(): PermissionReadiness {
+      void launcher.prepare?.();
       const settings = settingsOf();
       const reasons: string[] = [];
       if (!settings.light) reasons.push("No light profile is configured. Set permissionAgent.light, or teams.lineup.permissionReviewer.");
@@ -170,6 +171,7 @@ export function createPermissionAgentCore(options: PermissionCoreOptions): Permi
       }
 
       if (context.requesterFamily === undefined) return unavailable(tiers, "The host cannot establish the requester's model family, so no strong tier qualifies.");
+      await launcher.prepare?.();
       const candidates = settings.strong.filter(profile => {
         const family = familyOf(profile);
         return family !== undefined && family !== context.requesterFamily && launcher.supports(profile);

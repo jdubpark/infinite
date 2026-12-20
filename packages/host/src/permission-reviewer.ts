@@ -6,8 +6,11 @@ import { posix, join } from "node:path";
 import { z } from "zod";
 import type { PermissionEvidence, PermissionRejectRef, PermissionRequest } from "./permission-agent-types.js";
 import { EFFECT_REJECT_CODES, EVIDENCE_REJECT_CODES, INTERRUPT_CLASSES, PERMISSION_POLICY_TEXT, type InterruptClass } from "./permission-policy.js";
-import type { TeamModelProfile } from "./team-types.js";
-import type { AgentProfile, Provider } from "./types.js";
+import type { NanocodeReviewerConfig, PermissionProfile } from "./permission-agent-config.js";
+import { nanocodeEnvironment, nanocodeParser, nanocodeProbe, strictReviewerSchema, type ReviewerExecutable } from "./nanocode-reviewer.js";
+export { reviewerPathFacts } from "./nanocode-reviewer.js";
+import { supervisorArgs, SUPERVISOR_GRACE_MS } from "./group-supervisor.js";
+import { profileUsesSplitIdentity, type AgentProfile, type Config, type Provider } from "./types.js";
 import { sudoShape } from "./sudo-profile.js";
 import { hostEgressEnvironment } from "./egress.js";
 import { usageFromRunLine } from "./opencode-usage.js";
@@ -189,7 +192,7 @@ export interface PermissionTurnUsage {
 export interface PermissionTurn {
   purpose: "review" | "replay";
   tier: PermissionTierName;
-  profile: TeamModelProfile;
+  profile: PermissionProfile;
   system: string;
   prompt: string;
   schema: Record<string, unknown>;
@@ -208,7 +211,8 @@ export type PermissionTurnOutcome =
 export type PermissionTurnGate = (turn: { purpose: "review" | "replay"; tier: PermissionTierName; profileId: string; provider: string }) => boolean | Promise<boolean>;
 
 export interface PermissionTurnLauncher {
-  supports(profile: TeamModelProfile): boolean;
+  prepare?(): Promise<void>;
+  supports(profile: PermissionProfile): boolean;
   run(turn: PermissionTurn): Promise<PermissionTurnOutcome>;
 }
 
@@ -301,6 +305,8 @@ const OPENCODE_ENV = {
 };
 
 export interface CliTurnLauncherOptions {
+  nanocode?: NanocodeReviewerConfig;
+  teams?: Config["teams"];
   agents: Partial<Record<Provider, AgentProfile>>;
   gate?: PermissionTurnGate;
   onUsage?: (usage: PermissionTurnUsage) => void;
@@ -310,11 +316,17 @@ export interface CliTurnLauncherOptions {
   now?: () => Date;
 }
 
-export function createCliTurnLauncher(options: CliTurnLauncherOptions): PermissionTurnLauncher {
+export function createCliTurnLauncher(options: CliTurnLauncherOptions): Required<PermissionTurnLauncher> {
   const now = options.now ?? (() => new Date());
   const maxOutput = options.maxOutputBytes ?? 4 * 1024 * 1024;
   const verified = new Map<string, Promise<boolean>>();
-  const launchOf = (profile: TeamModelProfile) => reviewerCommand(profile.provider, options.agents[profile.provider]);
+  const nanocode = options.nanocode && { ...options.nanocode };
+  const splitIdentity = options.teams?.splitIdentity === true || profileUsesSplitIdentity(options.teams?.commandPrefix)
+    || Object.values(options.agents).some(profileUsesSplitIdentity);
+  const probe = nanocodeProbe(nanocode, splitIdentity, options.workRoot);
+  const launchOf = (profile: PermissionProfile) => profile.provider === "nanocode"
+    ? nanocode && { command: nanocode.binaryPath, prefix: ["--auth-file", nanocode.authFile] }
+    : reviewerCommand(profile.provider, options.agents[profile.provider]);
 
   const openCodeToolsOff = (launch: { command: string; prefix: string[] }, major: OpenCodeMajor, env: NodeJS.ProcessEnv, cwd: string): Promise<boolean> => {
     const key = JSON.stringify([launch, major]);
@@ -339,10 +351,13 @@ export function createCliTurnLauncher(options: CliTurnLauncherOptions): Permissi
   };
 
   return {
-    supports: profile => launchOf(profile) !== undefined,
+    prepare: probe.prepare,
+    supports: profile => profile.provider === "nanocode" ? probe.supports(profile.sha256) : launchOf(profile) !== undefined,
     async run(turn) {
-      const launch = launchOf(turn.profile);
-      if (!launch) return { ok: false, failure: "unsupported" };
+      const profile = turn.profile;
+      const nano = profile.provider === "nanocode";
+      const launch = launchOf(profile);
+      if (!launch || (nano && turn.tier !== "strong")) return { ok: false, failure: "unsupported" };
       const held = async () => {
         const allowed = await Promise.resolve(options.gate?.({ purpose: turn.purpose, tier: turn.tier, profileId: turn.profile.id, provider: turn.profile.provider })).then(value => value ?? true, () => false);
         if (!allowed) return true;
@@ -350,7 +365,7 @@ export function createCliTurnLauncher(options: CliTurnLauncherOptions): Permissi
       };
       if (await held()) return { ok: false, failure: "held" };
       if (turn.signal?.aborted) return { ok: false, failure: "aborted" };
-      if (isSudoLaunch(launch.command)) {
+      if (!nano && isSudoLaunch(launch.command)) {
         const wrapper = checkReviewerWrapper(launch.prefix.at(-1));
         if (!wrapper.ok) {
           process.stderr.write(`[Infinite] Permission reviewer refused: ${wrapper.reason}\n`);
@@ -358,9 +373,10 @@ export function createCliTurnLauncher(options: CliTurnLauncherOptions): Permissi
         }
         launch.prefix.splice(launch.prefix.indexOf("--"), 0, "INFINITE_REVIEWER=1");
       }
+      let executable: ReviewerExecutable | undefined;
       const cwd = mkdtempSync(join(options.workRoot ?? tmpdir(), "infinite-permission-turn-"));
       try {
-        chmodSync(cwd, 0o755);
+        if (!nano) chmodSync(cwd, 0o755);
         const env: NodeJS.ProcessEnv = { ...(options.env ?? reviewerEnvironment()), ...REVIEWER_MARK };
         let major: OpenCodeMajor = 1;
         if (turn.profile.provider === "opencode") {
@@ -382,17 +398,39 @@ export function createCliTurnLauncher(options: CliTurnLauncherOptions): Permissi
           }
         }
         if (turn.profile.provider === "opencode" && !(await openCodeToolsOff(launch, major, { ...env, ...OPENCODE_ENV }, cwd))) return { ok: false, failure: "tools-offered" };
+        if (nano) {
+          if (profile.sha256 !== nanocode?.sha256) return { ok: false, failure: "unsupported" };
+          const checked = await probe.acquire();
+          if (typeof checked === "string") return { ok: false, failure: checked };
+          executable = checked;
+        }
         if (await held()) return { ok: false, failure: "held" };
+        if (turn.signal?.aborted) return { ok: false, failure: "aborted" };
+        if (executable && !executable.current()) return { ok: false, failure: "unsupported" };
+        let args: string[], parser: StreamParser, stdin: string | undefined;
+        let childEnv = env;
+        if (profile.provider === "nanocode") {
+          args = ["--model", profile.model, "--thinking", profile.effort];
+          childEnv = nanocodeEnvironment(env);
+          parser = nanocodeParser(profile.model, jsonReport, probe.reject);
+          stdin = JSON.stringify({ system: turn.system, prompt: turn.prompt, schema: strictReviewerSchema(turn.schema) });
+        } else if (profile.provider === "claude") {
+          args = claudeReviewerArgs(turn);
+          parser = claudeParser();
+          stdin = turn.prompt;
+        } else {
+          args = openCodeReviewerArgs(turn, major);
+          childEnv = { ...env, ...OPENCODE_ENV, OPENCODE_CONFIG_CONTENT: openCodeReviewerConfig(turn.system, major) };
+          parser = openCodeParser(profile.model);
+        }
         const startedAt = now().toISOString();
-        const args = turn.profile.provider === "claude" ? claudeReviewerArgs(turn) : openCodeReviewerArgs(turn, major);
-        const childEnv = turn.profile.provider === "opencode" ? { ...env, ...OPENCODE_ENV, OPENCODE_CONFIG_CONTENT: openCodeReviewerConfig(turn.system, major) } : env;
-        const parser = turn.profile.provider === "claude" ? claudeParser() : openCodeParser(turn.profile.model);
-        const result = await run(launch.command, [...launch.prefix, ...args], {
+        const result = await run(executable?.command ?? launch.command, [...launch.prefix, ...args], {
           env: childEnv, cwd, timeoutMs: turn.timeoutMs, signal: turn.signal, maxOutput,
-          stdin: turn.profile.provider === "claude" ? turn.prompt : undefined,
+          supervised: nano, stdin,
           onLine: line => parser.line(line),
         });
         const endedAt = now().toISOString();
+        const current = !executable || executable.current();
         const usage = parser.usage();
         if (usage && options.onUsage) {
           try { options.onUsage({ at: endedAt, purpose: turn.purpose, tier: turn.tier, profileId: turn.profile.id, provider: turn.profile.provider, ...usage }); }
@@ -403,17 +441,19 @@ export function createCliTurnLauncher(options: CliTurnLauncherOptions): Permissi
         if (result.stopped === "overflow") return { ok: false, failure: "no-report", startedAt, endedAt };
         const outcome = parser.result();
         if (!outcome.ok) return { ok: false, failure: outcome.failure, startedAt, endedAt };
+        if (!current) return { ok: false, failure: "unsupported", startedAt, endedAt };
+        if (nano && result.code !== 0) return { ok: false, failure: "provider-error", startedAt, endedAt };
         return { ok: true, output: outcome.output, startedAt, endedAt };
       } catch {
         return { ok: false, failure: "launch-failed" };
       } finally {
-        rmSync(cwd, { recursive: true, force: true });
+        try { await executable?.release(); } finally { rmSync(cwd, { recursive: true, force: true }); }
       }
     },
   };
 }
 
-interface StreamParser {
+export interface StreamParser {
   line(line: string): "continue" | "stop";
   result(): { ok: true; output: unknown } | { ok: false; failure: PermissionTurnFailure };
   usage(): { model: string; tokens: UsageTokens; costUsd?: number } | undefined;
@@ -499,23 +539,27 @@ export function jsonReport(text: string): unknown {
 type Stopped = "timeout" | "aborted" | "overflow" | "parser";
 
 function run(command: string, args: string[], options: {
-  env: NodeJS.ProcessEnv; cwd: string; timeoutMs: number; maxOutput: number; signal?: AbortSignal; stdin?: string;
+  env: NodeJS.ProcessEnv; cwd: string; timeoutMs: number; maxOutput: number; signal?: AbortSignal; stdin?: string; supervised?: boolean;
   onLine?: (line: string) => "continue" | "stop";
 }): Promise<{ code: number | null; stdout: string; stopped?: Stopped; spawnFailed?: true }> {
   return new Promise(resolve => {
     let settled = false, stdout = "", bytes = 0, partial = "", spawnFailed = false;
     let stopped: Stopped | undefined;
-    const child = spawn(command, args, { cwd: options.cwd, env: options.env, stdio: [options.stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"] });
+    const placement = { cwd: options.cwd, env: options.env };
+    const child = options.supervised
+      ? spawn(process.execPath, supervisorArgs(command, args, { ...placement, stdinFd: 3 }), { ...placement, stdio: ["pipe", "pipe", "pipe", "pipe"] })
+      : spawn(command, args, { ...placement, stdio: [options.stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"] });
     const stop = (reason: Stopped) => {
       stopped ??= reason;
       if (child.exitCode === null && child.signalCode === null) {
         child.kill("SIGTERM");
-        setTimeout(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); }, 2_000).unref();
+        setTimeout(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); }, options.supervised ? SUPERVISOR_GRACE_MS + 2_000 : 2_000).unref();
       }
     };
     const timer = setTimeout(() => stop("timeout"), Math.max(1, options.timeoutMs));
     const abort = () => stop("aborted");
     options.signal?.addEventListener("abort", abort, { once: true });
+    if (options.signal?.aborted) abort();
     const finish = (code: number | null) => {
       if (settled) return;
       settled = true;
@@ -542,8 +586,10 @@ function run(command: string, args: string[], options: {
     child.on("error", () => { spawnFailed = true; finish(null); });
     child.on("close", code => finish(code));
     if (options.stdin !== undefined) {
-      child.stdin!.on("error", () => undefined);
-      child.stdin!.end(options.stdin);
+      const input = options.supervised ? child.stdio[3] : child.stdin;
+      if (!input || !("end" in input)) return stop("aborted");
+      input.on("error", () => undefined);
+      input.end(options.stdin);
     }
   });
 }

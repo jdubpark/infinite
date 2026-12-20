@@ -290,7 +290,13 @@ A profile's family is its model vendor: for example Claude, GPT, DeepSeek, Muse 
 
 Usage of these turns is recorded as host usage. It is not charged to a run's budget, and no budget or limit blocks a turn.
 
-A strong profile from a second family needs a noninteractive, tool-less reviewer for a provider other than Claude Code. That launch path is new.
+Claude Code verifies its initialization event and permits only structured output. OpenCode checks the effective agent tools or deny policy before launch. A Codex CLI profile cannot establish an empty tool inventory. The strong tier can use a separate Nanocode reviewer with a ChatGPT login. Both Codex and Nanocode belong to the GPT family, so neither can provide a strong verdict for a GPT requester. A reviewer has no requester session or permission channel.
+
+The Nanocode binary builds an empty tool set and passes those definitions directly to the Codex session builder. The higher-level agent can add model-specific tools. The reviewer creates one response without a tool executor, code mode, MCP, user configuration or workspace discovery. It receives the host instructions and request as separate fields on stdin in a fresh directory. Only the host collects evidence.
+
+The owner pins the reviewer binary's SHA-256 in the host configuration. The digest forms part of the strong profile's replay identity. Before counting the profile the host checks the login path and digest and waits for a version 1 description with ChatGPT auth and no tools. Split-identity hosts require a root-owned installation. Other hosts run a verified private copy. The host discards the verdict if the source build changes during the turn.
+
+The host supplies a strict report schema on stdin. The turn must confirm an empty tool list and return one report with usage and zero tool calls. Tool offers and calls disqualify the build until restart. Malformed streams and unsuccessful exits invalidate the turn. The owner signs in separately so refreshes never share the Codex CLI token store. See the [reviewer setup](../../cli.md#set-up-a-nanocode-reviewer).
 
 ### What changes from today
 

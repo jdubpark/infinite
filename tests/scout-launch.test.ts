@@ -61,14 +61,14 @@ test("Codex scouts pin read-only access without approval prompts and preserve th
     ["-capproval_policy=on-request"], ["-c=approval_policy=on-request"],
   ]) {
     const { args } = scoutLaunch("codex", { command: "sudo", args: [...prefix, ...selection, ...effort, "-s", "read-only", "-a", "untrusted"] });
-    assert.deepEqual(args, [...prefix, ...effort, "--sandbox", "read-only", "--ask-for-approval", "never"], selection.join(" "));
+    assert.deepEqual(args, [...prefix, ...effort, "--sandbox", "read-only", "-c", 'approval_policy="never"'], selection.join(" "));
   }
 });
 
 test("Codex scouts reject conflicting permissions even when a later sandbox selection is safe", () => {
   for (const forbidden of [
     ["--dangerously-bypass-approvals-and-sandbox"], ["--yolo"], ["--sandbox=danger-full-access"],
-    ["--full-auto"], ["--full-auto=true"], ["-c", 'default_permissions=":workspace"'],
+    ["--full-auto"], ["--full-auto=true"], ["--approve-for-me"], ["--approve-for-me=true"], ["--not-so-yolo"], ["--not-so-yolo=true"], ["-c", 'default_permissions=":workspace"'],
     ["--config", ' "default_permissions" = ":read-only"'], ["--config=default_permissions=:workspace"],
     ["-c'default_permissions'=:workspace"],
     ["-s", "danger-full-access"], ["-sdanger-full-access"], ["-c", 'sandbox_mode="danger-full-access"'],

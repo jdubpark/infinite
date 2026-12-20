@@ -261,7 +261,7 @@ function codexScoutArgs(providerArgs: string[]): string[] {
   const args: string[] = [];
   for (let index = 0; index < providerArgs.length; index++) {
     const arg = providerArgs[index];
-    if (/^--(?:dangerously-bypass-approvals-and-sandbox|yolo|full-auto)(?:=|$)/.test(arg))
+    if (/^--(?:dangerously-bypass-approvals-and-sandbox|yolo|full-auto|approve-for-me|not-so-yolo)(?:=|$)/.test(arg))
       throw new Error(`Scout profile cannot configure ${arg.split("=")[0]}.`);
     const option = /^(--sandbox|--config|--ask-for-approval)(?:=|$)|^(-[sca])=?/.exec(arg);
     if (!option) {
@@ -286,7 +286,7 @@ function codexScoutArgs(providerArgs: string[]): string[] {
     }
     if (value.includes("danger-full-access")) throw new Error("Scout profile cannot configure danger-full-access.");
   }
-  return [...args, "--sandbox", "read-only", "--ask-for-approval", "never"];
+  return [...args, "--sandbox", "read-only", "-c", 'approval_policy="never"'];
 }
 
 function antigravityScoutArgs(providerArgs: string[]): string[] {

@@ -65,8 +65,9 @@ scouts on other providers use isolated read-only copies.
 
 The host restricts Claude's tools as described under [Claude Code Mode](#claude-code-mode).
 For Codex scouts, it replaces sandbox and approval options with
-`--sandbox read-only --ask-for-approval never`. Codex cannot prompt to run
-outside that sandbox. The host rejects `--full-auto`, `default_permissions`
+`--sandbox read-only -c approval_policy="never"` (supported by both interactive
+`codex` and `codex exec`). Codex cannot prompt to run outside that sandbox. The
+host rejects `--full-auto`, `--approve-for-me`, `--not-so-yolo`, `default_permissions`
 overrides, full-access sandboxes and flags that bypass approvals or sandboxing.
 
 Antigravity scouts run with `--print` and no interactive reviewer. The host

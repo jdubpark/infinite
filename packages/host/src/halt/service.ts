@@ -60,8 +60,8 @@ export class HaltService {
     this.ownedTeam = ownedTeam;
   }
 
-  check(input: { projectId: string }): HaltCheck {
-    return this.hold([input.projectId]) ?? { state: "clear" };
+  check(input: { projectId?: string }): HaltCheck {
+    return this.hold(input.projectId === undefined ? [] : [input.projectId]) ?? { state: "clear" };
   }
 
   gate(fuse: FuseGate): FuseGate {

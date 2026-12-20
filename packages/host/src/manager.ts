@@ -179,16 +179,22 @@ export class Manager {
       let receipt: DeletedSessionReceipt;
       try {
         receipt = unseal<DeletedSessionReceipt>(key, `deleted:${id}`, readFileSync(join(deletedDir, name), "utf8"));
-      } catch {
-        continue;
-      }
+      } catch { continue; }
       if (receipt.id !== id || !/^[a-f0-9]{64}$/.test(receipt.fingerprint)) continue;
+      this.recoveredDeletions.add(id);
       rmSync(join(config.stateDir, "sessions", id), { recursive: true, force: true });
     }
     mkdirSync(config.runDir, { recursive: true, mode: 0o700 });
   }
   activePermissionSockets(): string[] { return collectLivePermissionSockets(this.config.stateDir, this.key); }
   private deletedReceiptPath(id: string) { return join(this.config.stateDir, "deleted-sessions", `${id}.sealed`); }
+  private readonly recoveredDeletions = new Set<string>();
+  private onDeletion?: (ids: ReadonlySet<string>) => void;
+  observeDeletions(observer: (ids: ReadonlySet<string>) => void) {
+    this.onDeletion = observer;
+    observer(this.recoveredDeletions);
+    this.recoveredDeletions.clear();
+  }
   private sessionDirEntry(id: string): string | undefined {
     const lower = id.toLowerCase();
     return readdirSync(join(this.config.stateDir, "sessions")).find(name => name.toLowerCase() === lower);
@@ -276,6 +282,7 @@ export class Manager {
         throw new ContentError("Only an exited session with unavailable worker state can be removed", 409);
 
       writeSealed(this.deletedReceiptPath(id), this.key, `deleted:${id}`, { id, fingerprint: stored.fingerprint } satisfies DeletedSessionReceipt);
+      this.onDeletion?.(new Set([id]));
       rmSync(join(this.config.stateDir, "sessions", id), { recursive: true });
       removeWorkerSockets(this.socketTarget, id, saved.socketPath);
     });

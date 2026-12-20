@@ -18,7 +18,12 @@ const privateSuites = new Map([
 const privateFiles = new Set([...privateSuites.values()].flat());
 const requested = [...privateSuites.keys()].filter(flag => process.argv.includes(flag));
 if (requested.length > 1) throw new Error("Choose one focused suite at a time.");
-const serialFiles = new Set(["client-cli.test.ts", "sprite-worker-resume.test.ts"]);
+const serialFiles = new Set([
+  "client-cli.test.ts",
+  "fuse-callers.test.ts",
+  "sprite-worker-resume.test.ts",
+  "worker-output-flush.test.ts",
+]);
 const slowFileOrder = [
   "intent-check.test.ts",
   "team-permissions.test.ts",

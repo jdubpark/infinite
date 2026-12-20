@@ -22,10 +22,14 @@ export function useRef<T>(initial: T) {
   return current.value as { current: T };
 }
 
-export function useCallback<T>(callback: T, deps: unknown[]) {
+export function useMemo<T>(factory: () => T, deps: unknown[]) {
   const current = slot();
-  if (changed(current, deps)) Object.assign(current, { value: callback, deps });
+  if (changed(current, deps)) Object.assign(current, { value: factory(), deps });
   return current.value as T;
+}
+
+export function useCallback<T>(callback: T, deps: unknown[]) {
+  return useMemo(() => callback, deps);
 }
 
 export function useEffect(effect: () => void | (() => void), deps?: unknown[]) {

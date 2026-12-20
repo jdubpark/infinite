@@ -99,7 +99,7 @@ export function rubricMean(r: ModelRow["rubric"]): number | null {
   return r ? (r.correctness + r.cleanliness + r.extensibility + r.docs) / 4 : null;
 }
 
-export type RatingRequest = { requestId: string; score: OwnerRating["score"] };
+export type RatingRequest = { requestId: string; score: OwnerRating["score"]; expectedRevision: number };
 
 export type RatingTask = { id: string; revision?: unknown; ownerRating?: OwnerRating };
 export type RatingTarget = { key: string; id: string; revision: number; baseline: string };
@@ -111,9 +111,9 @@ export function ratingTarget(machine: string, teamId: string, task: RatingTask):
   return { key: JSON.stringify([machine, teamId, id, revision]), id, revision, baseline };
 }
 
-export function ratingRequest(previous: { request: RatingRequest; baseline: string | null } | undefined, baseline: string, score: OwnerRating["score"], createId: () => string): RatingRequest {
+export function ratingRequest(previous: { request: RatingRequest; baseline: string | null } | undefined, { baseline, revision }: Pick<RatingTarget, "baseline" | "revision">, score: OwnerRating["score"], createId: () => string): RatingRequest {
   if (previous?.baseline === baseline && previous.request.score === score) return previous.request;
-  return { requestId: createId(), score };
+  return { requestId: createId(), score, expectedRevision: revision };
 }
 
 export function ratingConfirmed(target: RatingTarget, request: RatingRequest, receipt: unknown): boolean {
@@ -124,9 +124,11 @@ export function ratingConfirmed(target: RatingTarget, request: RatingRequest, re
 }
 
 export const RATING_UNAVAILABLE = "Task ratings from the phone are not available on this host yet.";
+export const RATING_STALE = "This task changed. Refresh before rating.";
 
 export function ratingFailure(failure: unknown): string {
   if (failure && typeof failure === "object") {
+    if ("status" in failure && "code" in failure && failure.status === 409 && failure.code === "stale-task-revision") return RATING_STALE;
     if ("status" in failure && "code" in failure &&
         ((failure.status === 403 && failure.code === "remote-endpoint-denied") ||
          (failure.status === 404 && failure.code === "route-not-found"))) return RATING_UNAVAILABLE;

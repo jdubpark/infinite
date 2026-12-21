@@ -309,13 +309,13 @@ export class TeamSearchRuntime {
     if (index < 0) return undefined;
 
     const current = searches[index]!;
-    const task = run.tasks.find(item => item.id === current.decisionKey);
+    const task = run.tasks.find(item => item.id === current.decisionKey && item.revision === run.revision);
     const view = this.buildRunView(run, current, task);
     const result = step(current, event, view);
     searches[index] = result.search;
     if (task) this.applyDecisions(holder, result.search, task, result.decisions);
     this.host.save(holder);
-    return result.search;
+    return searches[index];
   }
 
   challengerProfiles(run: TeamRun, task: TeamTask): TeamModelProfile[] {

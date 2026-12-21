@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
+import { constants } from "node:os";
 import { basename, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { GATE_SETUP_MINUTES, isOpen, type GateOutcome, type SearchState } from "./search-engine.js";
@@ -105,6 +106,14 @@ function gateCandidate(run: TeamRun, search: SearchState, memberId: string, comm
       current.mode === "measure" && (task.status !== "integrated" || task.memberId !== memberId || task.commit !== commit))
     throw new TeamError(409, "invalid-search-result", "The gate needs the original captured member result.");
   return { cwd: member.cwd, tree };
+}
+
+const prefixLaunchErrors = new Set([125, 126, 127, ...Object.values(constants.signals).map(signal => 128 + signal)]);
+
+function gateExit(code: number, prefixed: boolean): GateOutcome {
+  if (code === 0) return "pass";
+  if (prefixed && prefixLaunchErrors.has(code)) return "setup-failed";
+  return "fail";
 }
 
 async function gateHoldReason(witness: ProcessWitness, destination: string, prefix?: TeamCommand, earlier?: ProcessIdentity[]) {
@@ -290,7 +299,7 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
             if (result.interrupted) outcome = "timeout";
             else if (!controller.signal.aborted && result.exitCode !== null) {
               await assertMemberReadOnly(verification.workspace, commit, prefix, controller.signal, "verification");
-              outcome = result.exitCode === 0 ? "pass" : "fail";
+              outcome = gateExit(result.exitCode, Boolean(prefix));
             }
           }
         } catch (error) {

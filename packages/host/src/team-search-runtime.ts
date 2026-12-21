@@ -309,13 +309,31 @@ export class TeamSearchRuntime {
     if (index < 0) return undefined;
 
     const current = searches[index]!;
-    const task = run.tasks.find(item => item.id === current.decisionKey && item.revision === run.revision);
+    const task = this.currentTask(run, current);
+    if (isOpen(current) && event.kind !== "halt") {
+      if (!task) {
+        const halted = this.dispatchEvent(holder, searchId, { kind: "halt", reason: "revision" });
+        return event.kind === "started" ? this.dispatchEvent(holder, searchId, event) : halted;
+      }
+      if (event.kind === "resume" && !this.requiredCommand(run, current))
+        return this.dispatchEvent(holder, searchId, { kind: "halt", reason: "block" });
+    }
     const view = this.buildRunView(run, current, task);
     const result = step(current, event, view);
     searches[index] = result.search;
-    if (task) this.applyDecisions(holder, result.search, task, result.decisions);
+    this.applyDecisions(holder, result.search, task, result.decisions);
     this.host.save(holder);
     return searches[index];
+  }
+
+  private currentTask(run: TeamRun, search: SearchState) {
+    const champion = run.members.find(member => member.memberId === search.contestants[0]?.memberId);
+    if (!champion || champion.revision !== run.revision || champion.taskId !== search.decisionKey) return;
+    return run.tasks.find(task => task.id === search.decisionKey && task.revision === run.revision);
+  }
+
+  private requiredCommand(run: TeamRun, search: SearchState) {
+    return this.host.requiredChecks(run)?.find(check => commandDigest(check) === search.command);
   }
 
   challengerProfiles(run: TeamRun, task: TeamTask): TeamModelProfile[] {
@@ -330,7 +348,7 @@ export class TeamSearchRuntime {
     const search = this.findMemberSearch(run, member.memberId, "live");
     const contestant = search?.contestants.slice(1).find(item => item.memberId === member.memberId);
     if (!search || !contestant) return false;
-    const task = run.tasks.find(item => item.id === search.decisionKey);
+    const task = this.currentTask(run, search);
     if (isOpen(search) && !contestant.left && !contestant.resultAt) {
       if (task && member.modelProfile?.id === contestant.profileId &&
           this.challengerProfiles(run, task).some(profile => profile.id === contestant.profileId)) return false;
@@ -368,20 +386,20 @@ export class TeamSearchRuntime {
     };
   }
 
-  private applyDecisions(holder: SearchHolder, search: SearchState, task: TeamTask, decisions: readonly Decision[]): void {
+  private applyDecisions(holder: SearchHolder, search: SearchState, task: TeamTask | undefined, decisions: readonly Decision[]): void {
     const run = holder.run;
     for (const decision of decisions) {
-      if (decision.kind === "base-run" || decision.kind === "gate") {
-        const command = this.host.requiredChecks(run)?.find(check => commandDigest(check) === search.command);
+      if (task && (decision.kind === "base-run" || decision.kind === "gate")) {
+        const command = this.requiredCommand(run, search);
         if (!command) {
           this.dispatchEvent(holder, search.id, { kind: "halt", reason: "block" });
           return;
         }
         this.host.runCheckCommand(holder, search, command, decision.commit, decision.kind === "gate" ? decision.memberId : undefined);
-      } else if (decision.kind === "capture") {
+      } else if (task && decision.kind === "capture") {
         const member = run.members.find(item => item.memberId === decision.memberId);
         if (member) this.host.captureCandidate(holder, search, member, task);
-      } else if (decision.kind === "start-challengers") {
+      } else if (task && decision.kind === "start-challengers") {
         const profiles = this.challengerProfiles(run, task).filter(profile => decision.profileIds.includes(profile.id));
         this.host.startChallengers(holder, search, task, decision.launch, profiles, decision.baseCommit);
       } else if (decision.kind === "stop") {
@@ -391,10 +409,10 @@ export class TeamSearchRuntime {
         }
       } else if (decision.kind === "stop-operations") {
         this.host.stopOperations(holder, search);
-      } else if (decision.kind === "integrate") {
+      } else if (task && decision.kind === "integrate") {
         const member = run.members.find(item => item.memberId === decision.memberId);
         if (member) this.host.integrateWinner(holder, search, member, task);
-      } else if (decision.kind === "release") {
+      } else if (task && decision.kind === "release") {
         const member = run.members.find(item => item.memberId === decision.memberId);
         if (member) this.host.releaseChampion(holder, search, member, task, decision.state, decision.reason);
       } else if (decision.kind === "cancel-launch") {

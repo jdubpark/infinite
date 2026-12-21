@@ -21,7 +21,7 @@ export function searchPolicy(saved: TeamSearch = {}): SearchPolicy {
     gateMinutes: saved.gateMinutes ?? d.gateMinutes, waitMinutes: saved.waitMinutes ?? d.waitMinutes };
 }
 
-const GATE_SETUP_MINUTES = 20;
+export const GATE_SETUP_MINUTES = 20;
 const SEARCHES_PER_RUN = 2;
 const SHARE_WINDOW = 100;
 const RESERVE = 3;

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { isOpen, type GateOutcome, type SearchState } from "./search-engine.js";
+import { GATE_SETUP_MINUTES, isOpen, type GateOutcome, type SearchState } from "./search-engine.js";
 import { commandDigest } from "./objective-input.js";
 import { readSearchPins, searchPinsHold, type SearchPins } from "./team-search-pins.js";
 import { commitId, teamRunDirectory } from "./team-kernel.js";
@@ -190,7 +190,9 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
       gateControllers.set(key, controller);
       const run = holder.run;
       const started = adapter.nowMs();
-      const timeoutMs = (adapter.config.teams?.checkMinutes ?? 60) * 60000;
+      const checkMinutes = adapter.config.teams?.checkMinutes ?? 60;
+      const gateMs = Math.min(checkMinutes, adapter.runtime().policyFor(run).gateMinutes) * 60_000;
+      const prepareMs = GATE_SETUP_MINUTES * 60_000;
       const prefix = adapter.prefixFor(run);
       const setup = setupCommandFor(run);
       const check = structuredClone(command);
@@ -220,6 +222,10 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
         const { workspace } = run;
         const root = teamRunDirectory(workspace);
         const witness = newWitness();
+        const preparation = new AbortController();
+        const timer = setTimeout(() => preparation.abort(), prepareMs).unref();
+        const preparing = AbortSignal.any([controller.signal, preparation.signal]);
+        const expired = () => preparation.signal.aborted || adapter.nowMs() - started >= prepareMs;
         let earlier: ProcessIdentity[] | undefined;
         let destination: string | undefined;
         let outcome: GateOutcome = "setup-failed";
@@ -237,28 +243,28 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
             throw new TeamError(409, "invalid-search-base", "The gate needs the recorded search base.");
           const resolved = target();
           earlier = (await readProcessTable()).rows.map(({ pid, start }) => ({ pid, start }));
-          const verification = await prepareVerificationWorkspace(workspace, randomUUID(), baseCommit, prefix, controller.signal, path => {
+          const verification = await prepareVerificationWorkspace(workspace, randomUUID(), baseCommit, prefix, preparing, path => {
             adapter.assertRunPath(holder, path);
             destination = path;
           });
           adapter.assertRunPath(holder, verification.workspace);
           if (candidate) {
             adapter.assertRunPath(holder, candidate.cwd);
-            await assertSearchMemberWorkspace(root, candidate.cwd, prefix, controller.signal);
-            await checkoutVerificationCandidate(verification, candidate.cwd, commit, candidate.tree, prefix, controller.signal);
+            await assertSearchMemberWorkspace(root, candidate.cwd, prefix, preparing);
+            await checkoutVerificationCandidate(verification, candidate.cwd, commit, candidate.tree, prefix, preparing);
           }
           stage = "pins";
-          if (resolved) pins = await readSearchPins(resolved, verification.workspace, commit, prefix, controller.signal);
+          if (resolved) pins = await readSearchPins(resolved, verification.workspace, commit, prefix, preparing);
           if (!stillPinned()) throw new TeamError(409, "invalid-search-pins", "The gate could not verify its pinned criterion.");
           const parent = commandScope.getStore();
-          const execute = async (step: TeamCommand) => {
+          const execute = async (step: TeamCommand, signal: AbortSignal, limit: number) => {
             const result = await commandScope.run({
               starting: () => parent?.starting(),
               started: pid => {
                 if (pid !== undefined) recordCommand(witness, pid);
                 parent?.started(pid);
               },
-            }, () => teamOperationCommand(step, verification.workspace, controller.signal, timeoutMs, prefix));
+            }, () => teamOperationCommand(step, verification.workspace, signal, limit, prefix));
             if (result.leftover) {
               blocked = new CommandStopUnconfirmed(result.output, result.exitCode);
               throw blocked;
@@ -266,18 +272,21 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
             return result;
           };
           stage = "setup";
-          if (setup) {
-            const result = await execute(setup);
+          if (expired()) outcome = "timeout";
+          else if (setup) {
+            const result = await execute(setup, preparing, checkMinutes * 60_000);
             if (result.interrupted) outcome = "timeout";
             else if (result.exitCode !== 0) outcome = "setup-failed";
             else {
-              await assertMemberReadOnly(verification.workspace, commit, prefix, controller.signal, "setup");
+              await assertMemberReadOnly(verification.workspace, commit, prefix, preparing, "setup");
               stage = "command";
             }
           } else stage = "command";
           if (stage === "command" && setup && !stillPinned()) stage = "pins";
-          if (stage === "command" && !controller.signal.aborted) {
-            const result = await execute(check);
+          clearTimeout(timer);
+          if (stage === "command" && expired()) outcome = "timeout";
+          else if (stage === "command" && !controller.signal.aborted) {
+            const result = await execute(check, controller.signal, gateMs);
             if (result.interrupted) outcome = "timeout";
             else if (!controller.signal.aborted && result.exitCode !== null) {
               await assertMemberReadOnly(verification.workspace, commit, prefix, controller.signal, "verification");
@@ -286,8 +295,9 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
           }
         } catch (error) {
           interrupted = error instanceof CommandStopUnconfirmed && !blocked;
-          if (interrupted || controller.signal.aborted) outcome = "timeout";
+          if (interrupted || preparing.aborted) outcome = "timeout";
         } finally {
+          clearTimeout(timer);
           ms = Math.max(0, adapter.nowMs() - started);
           if (destination) {
             try {

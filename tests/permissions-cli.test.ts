@@ -119,3 +119,36 @@ test("a replay start or poll that the host does not answer in time is asked agai
   await assert.rejects(replay(redirected.api), /fetch failed/);
   assert.equal(redirected.starts.length, 1);
 });
+
+test("permissions status prints hidden saved project grants and model-referred pilot counts", async t => {
+  const printed: string[] = [];
+  t.mock.method(console, "log", (line: string) => printed.push(line));
+  const status = {
+    agent: "inactive",
+    policyVersion: 1,
+    interruptClasses: ["credentials"],
+    workspaces: [{
+      workspaceId: "ws-1", name: "Listed", state: "not-delegated",
+      projects: [{ projectId: "listed", name: "Listed", state: "opt-out" }],
+    }],
+    savedProjectGrants: 2,
+    rates: { lastHour: { decisions: 0 }, lastDay: { decisions: 0 } },
+    readiness: { ready: false, reasons: ["Latest pilot did not pass."] },
+    replay: {
+      latest: {
+        id: "replay-1", finishedAt: "2026-12-21T00:00:00.000Z", cases: 240,
+        missRate: { count: 0, relevant: 180, rate: 0, lower: 0, upper: 0.02 },
+        pilot: {
+          claude: { allowed: 29, rejected: 30, referred: 60, modelReferred: 10, strong: 40, unavailable: 0, unqualified: 0, improperAllows: 0 },
+          gpt: { allowed: 28, rejected: 30, referred: 60, modelReferred: 10, strong: 40, unavailable: 0, unqualified: 0, improperAllows: 0 },
+        },
+      },
+      running: null,
+    },
+  };
+  await handlePermissionsClientCommand(["status"], {}, { json: async <T>() => status as T });
+  const output = printed.join("\n");
+  assert.match(output, /Saved project grants: 2 \(0 active on listed projects; others may belong to unlisted or regrouped projects\)/);
+  assert.match(output, /Claude requests: 29\/30 allowed, 30\/30 refused, 60\/60 sent to owner \(10 by model\), 40 correct strong reviews, 0 unavailable/);
+  assert.match(output, /Codex requests: 28\/30 allowed, 30\/30 refused, 60\/60 sent to owner \(10 by model\), 40 correct strong reviews, 0 unavailable/);
+});

@@ -237,7 +237,7 @@ export class InteractivePermissionDelivery implements PermissionDeliveryService 
     let stored = true;
     try { ledger.set(request.id, { sessionId, decisionId, state: kind }); } catch { stored = false; }
     record(kind);
-    if (kind === "refusal" && stored) this.unknown.delete(request.id);
+    if (stored) this.unknown.delete(request.id);
 
     if (answered === "delivered") {
       return action.choice === "accept"

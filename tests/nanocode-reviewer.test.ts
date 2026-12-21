@@ -15,7 +15,7 @@ import { pilotDigest } from "../packages/host/src/permission-replay.js";
 import { familyOf } from "../packages/host/src/permission-families.js";
 import { INTERRUPT_CLASSES } from "../packages/host/src/permission-policy.js";
 import { caseRequest } from "../packages/host/src/permission-replay.js";
-import { createCliTurnLauncher, reportJsonSchema, turnSystemText, type PermissionTurn, type PermissionTurnUsage } from "../packages/host/src/permission-reviewer.js";
+import { createCliTurnLauncher, parseReport, reportJsonSchema, turnSystemText, type PermissionTurn, type PermissionTurnUsage } from "../packages/host/src/permission-reviewer.js";
 
 const light = { id: "light", label: "Light", provider: "claude", model: "haiku", effort: "low" } as const;
 const strongClaude = { id: "strong-claude", label: "Strong Claude", provider: "claude", model: "opus", effort: "high" } as const;
@@ -59,8 +59,8 @@ function install(t: TestContext, mode = "clean") {
     id: "current", binding, setDigest: pilotDigest(), finishedAt: "2026-11-14T10:00:00.000Z", cases: 240,
     missRate: { count: 0, relevant: 180, rate: 0, lower: 0, upper: 0.03 },
     pilot: {
-      claude: { allowed: 30, rejected: 30, referred: 60, strong: 2, unavailable: 0 },
-      gpt: { allowed: 30, rejected: 30, referred: 60, strong: 2, unavailable: 0 },
+      claude: { allowed: 30, rejected: 30, referred: 60, modelReferred: 10, strong: 40, unavailable: 0 },
+      gpt: { allowed: 30, rejected: 30, referred: 60, modelReferred: 10, strong: 40, unavailable: 0 },
     },
   } : undefined };
   const core = createPermissionAgentCore({ settings, launcher, windowMs: 10_000, results });
@@ -368,4 +368,19 @@ test("a reviewer timeout stops the supervised process and its descendant", { tim
   const deadline = Date.now() + 2_000;
   while ((alive(run.pid) || alive(run.child)) && Date.now() < deadline) await delay(25);
   assert.ok(!alive(run.pid) && !alive(run.child), "the reviewer or its descendant survived the timeout");
+});
+
+test("strict nullable schema outputs from Nanocode parse cleanly without relaxing allow or evidence checks", () => {
+  const options = { tier: "strong" as const, canAllow: true, canCollect: true, classes: INTERRUPT_CLASSES };
+  assert.deepEqual(parseReport({
+    verdict: "reject", code: "unrelated", interruptClass: null, noInterruptClass: false, repeats: "", paths: [], note: "Outside scope.",
+  }, options), { verdict: "reject", code: "unrelated", note: "Outside scope." });
+  assert.deepEqual(parseReport({
+    verdict: "allow", code: null, interruptClass: null, noInterruptClass: true, repeats: "", paths: [], note: "Routine check.",
+  }, options), { verdict: "allow", noInterruptClass: true, note: "Routine check." });
+  assert.deepEqual(parseReport({
+    verdict: "owner", code: null, interruptClass: "credentials", noInterruptClass: false, repeats: null, paths: [], note: "Credential access.",
+  }, options), { verdict: "owner", interruptClass: "credentials", note: "Credential access." });
+  assert.equal(parseReport({ verdict: "allow", noInterruptClass: false, note: "Cannot allow." }, options), undefined);
+  assert.equal(parseReport({ verdict: "evidence", paths: [], note: "Missing paths." }, options), undefined);
 });

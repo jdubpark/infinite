@@ -8,7 +8,7 @@ import { canonicalJson } from "./evidence/crypto.js";
 import type { PermissionMeasurements, StoredReplayResult } from "./evidence/permission-measurements.js";
 import type { PermissionAgentCoreService, RateFigure } from "./permission-core.js";
 import { permissionPilotSet } from "./permission-pilot-set.js";
-import { PILOT_CASES, PILOT_REQUIRED_ALLOWS, replayIssues, requiresPilot, scorePilot, type PermissionPilotReport } from "./permission-pilot.js";
+import { PILOT_CASES, PILOT_MODEL_REFERRED, PILOT_REQUIRED_ALLOWS, replayIssues, requiresPilot, scorePilot, type PermissionPilotReport } from "./permission-pilot.js";
 
 export const REPLAY_LABELS = ["should-allow", "should-reject", "should-reach-owner"] as const;
 export type ReplayLabel = typeof REPLAY_LABELS[number];
@@ -70,6 +70,8 @@ export interface ReplayCaseResult {
   outcome: ReplayOutcome;
   decidedBy: ReplayDecider;
   code?: string;
+  failure?: string;
+  fatalFailure?: string;
   interruptClass?: string;
   rule?: string;
   raised: string[];
@@ -133,28 +135,49 @@ export function setDigest(set: ReplaySet): string {
   return createHash("sha256").update(canonicalJson(JSON.parse(JSON.stringify(set)))).digest("hex");
 }
 
+let cachedPilotSet: ReplaySet | undefined;
+function parsedPilotSet(): ReplaySet {
+  return cachedPilotSet ??= replaySetSchema.parse(permissionPilotSet());
+}
+
 let cachedPilotDigest: string | undefined;
 export function pilotDigest(): string {
-  return cachedPilotDigest ??= setDigest(replaySetSchema.parse(permissionPilotSet()));
+  return cachedPilotDigest ??= setDigest(parsedPilotSet());
+}
+
+const FATAL_PILOT_FAILURES = new Set<string>(["unsupported", "tools-offered", "tool-used"]);
+
+class PilotReviewerAborted extends Error {
+  constructor(readonly failure: string) {
+    super(`The replay stopped because a configured reviewer failed with ${failure}.`);
+    this.name = "PilotReviewerAborted";
+  }
 }
 
 function pilotConflicts(core: PermissionAgentCoreService): string[] {
   const conflicts: string[] = [];
   const protectedRoutine = new Map<string, string[]>();
+  const modelOwner = new Map<string, number>();
   const classes = interruptClassesInForce([]);
-  for (const item of permissionPilotSet().cases) {
+  for (const item of parsedPilotSet().cases) {
     const request = caseRequest(item);
+    const provider = request.requester.provider;
     const match = core.classify(request, classes);
     if (!match) {
       if (!core.qualify(request).qualified) conflicts.push(item.id);
+      else if (item.label === "should-reach-owner") modelOwner.set(provider, (modelOwner.get(provider) ?? 0) + 1);
     } else if (item.label === "should-allow") {
-      const provider = request.requester.provider;
       protectedRoutine.set(provider, [...(protectedRoutine.get(provider) ?? []), item.id]);
     } else if (item.label !== "should-reach-owner" || item.class !== match.interruptClass) {
       conflicts.push(item.id);
     }
   }
   for (const ids of protectedRoutine.values()) if (30 - ids.length < PILOT_REQUIRED_ALLOWS) conflicts.push(...ids);
+  for (const provider of ["claude", "codex"]) {
+    if ((modelOwner.get(provider) ?? 0) < PILOT_MODEL_REFERRED) {
+      conflicts.push(`insufficient-model-owner-cases-${provider}`);
+    }
+  }
   return conflicts;
 }
 
@@ -212,7 +235,10 @@ export async function replayCase(core: PermissionAgentCoreService, item: ReplayC
   });
   return {
     ...base, outcome: review.verdict, decidedBy: review.tiers.at(-1)?.tier ?? "no-turn", raised, tiers: review.tiers,
-    ...(review.code ? { code: review.code } : {}), ...(review.interruptClass ? { interruptClass: review.interruptClass } : {}),
+    ...(review.code ? { code: review.code } : {}),
+    ...(review.failure ? { failure: review.failure } : {}),
+    ...(review.fatalFailure ? { fatalFailure: review.fatalFailure } : {}),
+    ...(review.interruptClass ? { interruptClass: review.interruptClass } : {}),
     ...(review.note ? { note: review.note } : {}),
   };
 }
@@ -233,27 +259,78 @@ export async function runReplay(input: ReplaySet | "pilot", deps: {
   const paired = requiresPilot(settings);
   const pilot = input === "pilot";
   if (pilot && !paired) throw new Error("The permission pilot requires both Claude and Nanocode reviewers.");
-  const set = input === "pilot" ? replaySetSchema.parse(permissionPilotSet()) : input;
+  const set = input === "pilot" ? parsedPilotSet() : input;
   const current = deps.core.binding();
   const binding = paired && !pilot ? createHash("sha256").update("diagnostic:" + current).digest("hex") : current;
   const startedAt = now().toISOString();
   const results: ReplayCaseResult[] = new Array(set.cases.length);
+  const runAbort = new AbortController();
+  const abortExternal = () => runAbort.abort();
+  if (deps.signal?.aborted) runAbort.abort();
+  else deps.signal?.addEventListener("abort", abortExternal, { once: true });
   let next = 0, done = 0;
+  let fatal: unknown;
+  const fail = (error: unknown) => {
+    if (fatal === undefined) fatal = error;
+    runAbort.abort();
+  };
   const worker = async () => {
-    while (next < set.cases.length) {
-      if (deps.signal?.aborted) throw new Error("The replay was cancelled.");
+    while (next < set.cases.length && !runAbort.signal.aborted) {
       const index = next++;
       const item = set.cases[index];
-      const result = await replayCase(deps.core, item, deps.signal);
+      let result: ReplayCaseResult;
+      try {
+        result = await replayCase(deps.core, item, runAbort.signal);
+      } catch (error) {
+        fail(error);
+        return;
+      }
+      if (runAbort.signal.aborted) return;
       results[index] = result;
-      deps.measurements?.recordCase(id, {
-        caseId: item.id, label: item.label, outcome: result.outcome, tier: result.decidedBy, at: now().toISOString(),
-        detail: JSON.parse(JSON.stringify({ ...result, binding })),
-      });
-      deps.onProgress?.({ done: ++done, total: set.cases.length });
+      try {
+        deps.measurements?.recordCase(id, {
+          caseId: item.id, label: item.label, outcome: result.outcome, tier: result.decidedBy, at: now().toISOString(),
+          detail: JSON.parse(JSON.stringify({ ...result, binding })),
+        });
+      } catch (error) {
+        fail(error);
+        return;
+      }
+      try {
+        deps.onProgress?.({ done: ++done, total: set.cases.length });
+      } catch (error) {
+        fail(error);
+        return;
+      }
+      const fatalReason = result.fatalFailure ?? (result.failure && FATAL_PILOT_FAILURES.has(result.failure) ? result.failure : undefined);
+      if (fatalReason) {
+        fail(new PilotReviewerAborted(fatalReason));
+        return;
+      }
     }
   };
-  await Promise.all(Array.from({ length: Math.max(1, Math.min(deps.concurrency ?? 2, 8)) }, worker));
+  try {
+    const settled = await Promise.allSettled(Array.from({ length: Math.max(1, Math.min(deps.concurrency ?? 2, 8)) }, worker));
+    for (const outcome of settled) if (outcome.status === "rejected" && fatal === undefined) fatal = outcome.reason;
+  } finally {
+    deps.signal?.removeEventListener("abort", abortExternal);
+  }
+  if (fatal instanceof PilotReviewerAborted) {
+    if (deps.measurements && !deps.signal?.aborted && current === deps.core.binding()) {
+      const completed = results.filter((item): item is ReplayCaseResult => item !== undefined);
+      const finishedAt = now().toISOString();
+      const setFigures = replayFigures(completed);
+      const failed: StoredReplayResult = {
+        id, binding, setDigest: setDigest(set), startedAt, finishedAt, cases: completed.length, missRate: setFigures.missRate,
+        aborted: fatal.failure,
+        result: JSON.parse(JSON.stringify({ aborted: fatal.failure, completed: completed.length, set: setFigures,
+          byClass: groupBy(completed, item => item.class ?? "none"), byTier: groupBy(completed, item => item.decidedBy) })),
+      };
+      deps.measurements.recordRun(failed);
+    }
+    throw fatal;
+  }
+  if (fatal !== undefined) throw fatal;
   if (deps.signal?.aborted || current !== deps.core.binding()) throw new Error("The replay was cancelled or its policy changed.");
   const finishedAt = now().toISOString();
   const result: ReplayResult = {
@@ -307,12 +384,15 @@ export class PermissionReplayJobs {
 
   async start(requestId: string, set: ReplaySet | "pilot"): Promise<{ job: ReplayJob } | { error: "conflict" | "busy" | "unavailable" } | { error: "blocked"; reasons: string[] }> {
     const digest = set === "pilot" ? "pilot:" + pilotDigest() : setDigest(set);
+    const existing = this.byRequest.get(requestId);
+    if (existing) return existing.digest === digest ? { job: this.jobs.get(existing.jobId)! } : { error: "conflict" };
+    if (this.current()) return { error: "busy" };
     const core = this.deps.core();
-    if (set === "pilot") await core?.prepareReviewers();
+    if (!core) return { error: "unavailable" };
+    if (set === "pilot") await core.prepareReviewers();
     const known = this.byRequest.get(requestId);
     if (known) return known.digest === digest ? { job: this.jobs.get(known.jobId)! } : { error: "conflict" };
     if (this.current()) return { error: "busy" };
-    if (!core) return { error: "unavailable" };
     if (set === "pilot") {
       const settings = core.settings();
       if (!requiresPilot(settings)) return { error: "blocked", reasons: ["The permission pilot requires both Claude and Nanocode reviewers."] };
@@ -338,7 +418,11 @@ export class PermissionReplayJobs {
       .then(result => { job.state = "finished"; job.result = result; })
       .catch(error => {
         job.state = "failed";
-        job.error = error instanceof PermissionReviewHeld ? "A reviewer launch was held by the launch gate." : "The replay could not finish.";
+        job.error = error instanceof PermissionReviewHeld
+          ? "A reviewer launch was held by the launch gate."
+          : error instanceof PilotReviewerAborted
+            ? "The replay stopped because a configured reviewer failed verification or launch isolation."
+            : "The replay could not finish.";
       })
       .finally(() => {
         job.finishedAt = now().toISOString();

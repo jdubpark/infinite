@@ -65,7 +65,7 @@ if (opencode) {
   const report = mode === "bad-report" ? { verdict: "allow", note: "No class field.", extra: true } : decide(system, prompt);
   print({ type: "text", part: { type: "text", text: JSON.stringify(report) } });
   print({ type: "step_finish", part: { type: "step-finish", tokens: { input: 120, output: 12, reasoning: 0, cache: { read: 0, write: 0 } }, cost: 0.0001 } });
-  process.exit(0);
+  process.exit(mode === "exit-error" || mode === "nonzero-exit" ? 1 : 0);
 }
 
 const system = option("--system-prompt") ?? "";
@@ -75,4 +75,4 @@ if (mode === "tool-use") print({ type: "assistant", message: { content: [{ type:
 const report = mode === "bad-report" ? { verdict: "owner", note: "Not a class." } : decide(system, stdin);
 print({ type: "assistant", message: { content: [{ type: "tool_use", name: "StructuredOutput", input: report }] } });
 print({ type: "result", subtype: "success", is_error: false, structured_output: report, usage: { input_tokens: 100, output_tokens: 10 }, total_cost_usd: 0.0002 });
-if (mode === "exit-error") process.exitCode = 1;
+if (mode === "exit-error" || mode === "nonzero-exit") process.exitCode = 1;

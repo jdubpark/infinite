@@ -702,6 +702,15 @@ test("a report outside the closed schema is no verdict, and two invalid strong r
   ]) assert.equal(parseReport(report, STRONG), undefined, JSON.stringify(report));
   assert.equal(parseReport({ verdict: "allow", noInterruptClass: true, note: "Fine." }, { ...STRONG, canAllow: false }), undefined);
   assert.deepEqual(parseReport({ verdict: "reject", code: "uncertain", note: "Unsure.", repeats: null }, STRONG), { verdict: "reject", code: "uncertain", note: "Unsure." });
+  const LIGHT: ReportOptions = { tier: "light", canAllow: true, canCollect: false, classes: CLASSES };
+  for (const extra of [
+    { verdict: "allow", note: "Routine.", paths: [] },
+    { verdict: "allow", note: "Routine.", noInterruptClass: false },
+    { verdict: "allow", note: "Routine.", repeats: "" },
+    { verdict: "allow", note: "Routine.", extra: null },
+  ]) assert.equal(parseReport(extra, LIGHT), undefined, JSON.stringify(extra));
+  assert.equal(parseReport({ verdict: "reject", code: "uncertain", note: "Unsure.", paths: [] }, STRONG), undefined);
+  assert.equal(parseReport({ verdict: "reject", code: "uncertain", note: "Unsure.", extra: null }, STRONG), undefined);
 
   const fake = fakeLauncher(() => ({ verdict: "allow", note: "No class statement." }));
   const review = await createPermissionAgentCore({ settings: settings({ light: undefined }), launcher: fake.launcher }).review(bash("npm test"), context());
@@ -919,4 +928,50 @@ test("permissionRequestShape treats untruncated 50-item arrays as complete evide
   const truncated51 = truncateInput({ edits: Array.from({ length: 51 }, (_, i) => i) });
   assert.equal(permissionRequestShape(makePrompt(exact50)).completeEvidence, true);
   assert.equal(permissionRequestShape(makePrompt(truncated51)).completeEvidence, false);
+});
+
+test("permanent reviewer failures do not retry and OpenCode/Claude reject nonzero exits", { timeout: 60_000 }, async () => {
+  const fake = fakeLauncher(() => "unsupported");
+  const single = createPermissionAgentCore({ settings: settings({ light: undefined, strong: [strongClaude] }), launcher: fake.launcher });
+  const review = await single.review(bash("npm test"), context({ requesterFamily: "gpt" }));
+  assert.deepEqual([review.verdict, review.code, review.failure, fake.turns.length], ["reject", "unavailable", "unsupported", 1]);
+  const bin = mkdtempSync(join(tmpdir(), "permission-nonzero-"));
+  try {
+    const cli = (name: string) => {
+      const command = join(bin, name);
+      writeFileSync(command, `#!/bin/sh\nPERMISSION_FIXTURE_MODE=nonzero-exit exec '${process.execPath}' '${FIXTURE}' "$@"\n`, { mode: 0o755 });
+      return { command, args: [] };
+    };
+    const launcher = createCliTurnLauncher({ agents: { claude: cli("claude"), opencode: cli("opencode") }, workRoot: bin });
+    for (const profile of [strongClaude, strongDeepSeek]) {
+      const outcome = await launcher.run({
+        purpose: "review", tier: "strong", profile, timeoutMs: 20_000,
+        system: turnSystemText(STRONG, { interruptClasses: CLASSES }),
+        prompt: turnPrompt(bash("npm test"), { ...context(), canAllow: true }), schema: reportJsonSchema(STRONG),
+      });
+      assert.deepEqual([outcome.ok, !outcome.ok && outcome.failure], [false, "provider-error"], profile.provider);
+    }
+  } finally { rmSync(bin, { recursive: true, force: true }); }
+});
+
+test("review enforces deadlines across evidence collection, hanging collectors, late returns, and aborts", async () => {
+  let current = 1_000;
+  const fake = fakeLauncher(() => ({ verdict: "evidence", paths: ["a.ts"], note: "Need source." }));
+  const core = createPermissionAgentCore({ settings: settings({ light: undefined }), launcher: fake.launcher, windowMs: 500, now: () => current });
+  const review = await core.review(bash("npm test"), context({ collect: async () => { current += 600; return { files: [], limitations: [], digest: "" }; } }));
+  assert.deepEqual([review.verdict, review.code, review.failure, fake.turns.length], ["reject", "unavailable", "timeout", 1]);
+
+  current = 1_000;
+  const late = fakeLauncher(() => { current += 600; return { verdict: "allow", noInterruptClass: true, note: "Late allow." }; });
+  const timedOut = await createPermissionAgentCore({ settings: settings({ light: undefined }), launcher: late.launcher, windowMs: 500, now: () => current }).review(bash("npm test"), context());
+  assert.deepEqual([timedOut.verdict, timedOut.code, timedOut.failure], ["reject", "unavailable", "timeout"]);
+
+  const aborting = new AbortController();
+  const abortedLauncher = fakeLauncher(() => { aborting.abort(); return { verdict: "allow", noInterruptClass: true, note: "Allow after abort." }; });
+  const aborted = await createPermissionAgentCore({ settings: settings({ light: undefined }), launcher: abortedLauncher.launcher }).review(bash("npm test"), context({ signal: aborting.signal }));
+  assert.deepEqual([aborted.verdict, aborted.code, aborted.failure], ["reject", "unavailable", "aborted"]);
+
+  const hanging = fakeLauncher(() => ({ verdict: "evidence", paths: ["a.ts"], note: "Need source." }));
+  const bounded = await createPermissionAgentCore({ settings: settings({ light: undefined }), launcher: hanging.launcher, windowMs: 30 }).review(bash("npm test"), context({ collect: () => new Promise(() => {}) }));
+  assert.deepEqual([bounded.verdict, bounded.code, bounded.failure], ["reject", "unavailable", "timeout"]);
 });

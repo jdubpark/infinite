@@ -136,18 +136,23 @@ shift
 exec /bin/sh '${privateWrapper}' "$@"
 `, { mode: 0o755 });
     writeFileSync(join(agents, "bin", "claude"), `#!/bin/sh\ntouch '${join(base, "agent-tree")}'\nexit 1\n`, { mode: 0o755 });
-    const attempt = async (executable = wrapper) => {
-      const launcher = createCliTurnLauncher({
-        agents: { claude: { command: join(base, "sudo"), args: ["-n", "-H", "-u", "infinite-agent", "--", executable] } },
-        env: reviewerEnvironment({ ...process.env }), workRoot: base,
-      });
+    const createLauncher = (executable: string) => createCliTurnLauncher({
+      agents: { claude: { command: join(base, "sudo"), args: ["-n", "-H", "-u", "infinite-agent", "--", executable] } },
+      env: reviewerEnvironment({ ...process.env }), workRoot: base,
+    });
+    const launcher = createLauncher(wrapper);
+    const attempt = async (reviewer = launcher) => {
       const lines: string[] = [];
       const write = process.stderr.write;
       process.stderr.write = ((chunk: string | Uint8Array) => { lines.push(String(chunk)); return true; }) as typeof process.stderr.write;
-      try { return { outcome: await launcher.run(turn), stderr: lines.join("") }; } finally { process.stderr.write = write; }
+      try { return { outcome: await reviewer.run(turn), stderr: lines.join("") }; } finally { process.stderr.write = write; }
     };
-    const refused = async (why: string, reason: RegExp, executable = wrapper) => {
-      const { outcome, stderr } = await attempt(executable);
+    const refused = async (why: string, reason: RegExp, reviewer = launcher) => {
+      assert.equal(reviewer.supports(strongClaude), false, `${why}: preflight must refuse this reviewer`);
+      const detail = reviewer.unsupportedReason(strongClaude);
+      assert.match(detail ?? "", /sudo.*wrapper/i, why);
+      assert.doesNotMatch(detail ?? "", /\//, `${why}: the owner must not receive installation paths`);
+      const { outcome, stderr } = await attempt(reviewer);
       assert.deepEqual(outcome, { ok: false, failure: "unsupported" }, why);
       assert.match(stderr, reason, why);
       assert.match(stderr, /Permission reviewer refused: .*\/opt\/infinite-reviewer\/v1\/bin \(deploy\/ubuntu\/README\.md\)/, `${why}: the reason names the deploy step`);
@@ -188,7 +193,7 @@ exec /bin/sh '${privateWrapper}' "$@"
     chmodSync(loose, 0o1777);
     symlinkSync(libexec, join(loose, "launchers"));
     symlinkSync(join(loose, "launchers"), join(base, "linked-launchers"));
-    await refused("a wrapper under a symlink that traverses a sticky writable directory", /loose is writable/, join(base, "linked-launchers", "claude"));
+    await refused("a wrapper under a symlink that traverses a sticky writable directory", /loose is writable/, createLauncher(join(base, "linked-launchers", "claude")));
     rmSync(binary);
     writeFileSync(join(reviewer, "cli"), cli, { mode: 0o755 });
     chmodSync(join(reviewer, "cli"), 0o755);
@@ -207,6 +212,8 @@ exec /bin/sh '${privateWrapper}' "$@"
 
     for (const installed of [source, instance]) {
       writeFileSync(wrapper, installed);
+      assert.equal(launcher.supports(strongClaude), true, "a repaired installation qualifies without restarting the host");
+      assert.equal(launcher.unsupportedReason(strongClaude), undefined);
       const { outcome, stderr } = await attempt();
       assert.equal(stderr.includes("refused"), false, stderr);
       assert.ok(outcome.ok, JSON.stringify(outcome));

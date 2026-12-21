@@ -133,10 +133,10 @@ Advance only when the prespecified improvement clears the practical minimum with
 
 ## Verification and release order
 
-Run checks from the worktree being evaluated on an enrolled cloud runner. The first command is for the new regression once A1 adds the file. Keep process-table tests inside the private environment selected by the test runner. The other focused commands exercise existing boundaries. Run the full project check for host work. Record command, platform, snapshot and exit status. Use a fresh receipt after changes.
+Run checks from the worktree being evaluated on an enrolled cloud runner. The first command gives the search gate tests a private process table. It runs the same process census that decides whether the host can remove a verification checkout. Run the full project check for host work. Record command, platform, snapshot and exit status. Use a fresh receipt after changes.
 
 ```sh
-infinite-check -- node --import tsx --test tests/team-search-host-git.test.ts
+infinite-check --project-command -- node scripts/run-tests.mjs --team-search-host
 infinite-check -- node --import tsx --test tests/search-engine.test.ts tests/search-engine-sim.test.ts tests/phase3-planning-search-and-repair.test.ts
 infinite-check -- node scripts/run-tests.mjs --team-operation-failure
 infinite-check -- node scripts/run-tests.mjs --team-check-stop

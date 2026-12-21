@@ -17,6 +17,7 @@ import {
   type SwarmRoutine, type SwarmTeamRow,
 } from "../apps/mobile/src/features/swarm/model.ts";
 import type { ProductGoal } from "../apps/mobile/src/features/teams/model.ts";
+import { buildLanes } from "../apps/mobile/src/features/swarm/lanes.ts";
 import { swarmFixture } from "./fixtures/web-swarm-data.ts";
 
 const fixture = swarmFixture();
@@ -524,6 +525,79 @@ test("the team board keeps a mission-owned team under its mission, so a decision
   assert.deepEqual([kept.waiting, kept.hold, kept.agents.length], [0, undefined, unitOf(team, []).agents.length]);
   assert.deepEqual(missionInput([], [login], false).missions, []);
   assert.deepEqual([unitOf(login, []).waiting, unitOf(login, []).hold], [1, "input"]);
+});
+
+const R1 = "Check failed on the payments suite";
+const R2 = "Waiting for the staging deploy";
+const R3 = "Provider permission needs the owner";
+const R4 = "Owner paused the run";
+
+function stoppedRuns(options: { decision?: boolean; reasons?: boolean } = {}) {
+  const { decision = true, reasons = true } = options;
+  const data = swarmFixture();
+  const team = (title: string) => data.teams.find(row => row.title === title)!;
+  const legacy = team("legacy-cleanup");
+  Object.assign(legacy, { status: "blocked", ...(reasons ? { reason: R1 } : {}), decisions: decision ? [{ id: "held-decision", revision: legacy.revision }] : [] });
+  Object.assign(team("docs-refresh"), { status: "blocked", ...(reasons ? { reason: R2 } : {}) });
+  Object.assign(team("rate-limits"), { status: "paused", ...(reasons ? { reason: R4 } : {}) });
+  const payments = team("payments");
+  Object.assign(payments, { status: "blocked", ...(reasons ? { reason: R3 } : {}) });
+  for (const member of payments.members) member.status = "stopped";
+  for (const name of ["api", "web"]) Object.assign(team(name), { status: "merged" });
+  const mission = data.missions[0]!;
+  Object.assign(mission, { status: "blocked", coordinator: { ...mission.coordinator!, status: "stopped" } });
+  const rows: SwarmTeamRow[] = data.teams.map(row => ({ ...row }));
+  const built = buildSwarm({ sessions: data.sessions, teams: data.teams, missions: data.missions, now: data.now });
+  return { data, built, rows, ids: { legacy: legacy.id, docs: team("docs-refresh").id, limits: team("rate-limits").id, payments: payments.id }, context: { teams: rows, projectName: (id: string) => id, now: data.now } };
+}
+
+test("a blocked team run that waits on the owner is hot, sorted first and shows the host's reason with its stopped member", () => {
+  const { built, context: scene, ids } = stoppedRuns();
+  const trees = buildTrees(built, scene);
+  const tree = trees.find(entry => entry.id === ids.legacy)!;
+  assert.deepEqual([tree.rank, tree.waiting], [0, 1]);
+  assert.equal(tree.branches.length, 1);
+  const [branch] = tree.branches;
+  assert.ok(branch!.track?.length);
+  assert.deepEqual(branch!.note, { text: `Blocked · ${R1}`, hot: true });
+  assert.deepEqual(branch!.monkeys.map(monkey => [monkey.agent.role, monkey.agent.state]), [["PM", "stopped"]]);
+  const ranks = trees.map(entry => entry.rank);
+  assert.deepEqual(ranks, [...ranks].sort((a, b) => a - b));
+  const unit = buildLanes(built, scene).sections.flatMap(section => section.units).find(entry => entry.teamId === ids.legacy)!;
+  assert.deepEqual([unit.rank, unit.note], [0, { text: `Blocked · ${R1}`, hot: true }]);
+});
+
+test("a blocked or paused team run whose members have stopped stays a live card with the hold word and the host's reason, and is not quiet", () => {
+  const { built, context: scene, ids, data } = stoppedRuns();
+  const trees = buildTrees(built, scene);
+  const noteOf = (id: string) => trees.flatMap(entry => entry.branches).find(branch => branch.teamId === id)?.note;
+  assert.deepEqual(trees.find(entry => entry.id === ids.docs)?.rank, 2);
+  assert.deepEqual(noteOf(ids.docs), { text: `Blocked · ${R2}`, hot: false });
+  assert.deepEqual(noteOf(ids.limits), { text: `Paused · ${R4}`, hot: false });
+  const quiet = quietRows(built, data.now).map(row => row.key);
+  for (const id of [ids.legacy, ids.docs, ids.limits, ids.payments]) assert.ok(!quiet.includes(id), id);
+});
+
+test("a held mission keeps its row, and its stopped blocked team shows in the mission tree with the host's reason", () => {
+  const { built, context: scene, ids } = stoppedRuns();
+  assert.deepEqual(heldRows(built).map(row => row.key), [fixture.missions[0]!.id]);
+  const mission = buildTrees(built, scene).find(tree => tree.kind === "mission")!;
+  assert.equal(mission.id, fixture.missions[0]!.id);
+  const branch = mission.branches.find(entry => entry.teamId === ids.payments)!;
+  assert.ok(branch.track?.length);
+  assert.deepEqual(branch.note, { text: `Blocked · ${R3}`, hot: false });
+});
+
+test("an open decision on a stopped blocked run adds one to the summary's waiting count", () => {
+  const withDecision = stoppedRuns().built, without = stoppedRuns({ decision: false }).built;
+  assert.equal(withDecision.totals.waitingOnPerson, without.totals.waitingOnPerson + 1);
+  assert.ok(swarmSummary(withDecision).includes(`${withDecision.totals.waitingOnPerson} waiting on you`));
+});
+
+test("a blocked run with no reason from the host shows only the hold word", () => {
+  const { built, context: scene, ids } = stoppedRuns({ decision: false, reasons: false });
+  const note = buildTrees(built, scene).flatMap(entry => entry.branches).find(branch => branch.teamId === ids.docs)?.note;
+  assert.deepEqual(note, { text: "Blocked", hot: false });
 });
 
 const READS = {

@@ -50,6 +50,9 @@ test("an owner replay measures the tiers, makes the host ready, delivers nothing
     await assert.rejects(permissions("replay", "--set", invalid), (error: { stderr: string }) => /The replay set is invalid at cases\.0\.label/.test(error.stderr));
     const set = JSON.parse(readFileSync(SET_FILE, "utf8"));
     assert.equal((await host.fetchApi("/permissions/replays", "controller", { requestId: randomUUID(), set })).status, 403);
+    assert.equal((await host.fetchApi("/permissions/replays", "controller", { requestId: randomUUID(), pilot: true })).status, 403);
+    assert.equal((await host.fetchApi("/permissions/replays", "owner", { requestId: randomUUID(), pilot: true, set })).status, 400);
+    assert.equal((await host.fetchApi("/permissions/replays", "owner", { requestId: randomUUID(), pilot: true })).status, 409);
 
     assert.equal((await host.fetchApi("/halt", "owner", { requestId: randomUUID(), scope: "host" })).status, 200);
     await assert.rejects(permissions("replay", "--set", SET_FILE), (error: { stderr: string }) => /A reviewer launch was held by the launch gate/.test(error.stderr));

@@ -213,6 +213,7 @@ export type PermissionTurnGate = (turn: { purpose: "review" | "replay"; tier: Pe
 export interface PermissionTurnLauncher {
   prepare?(): Promise<void>;
   supports(profile: PermissionProfile): boolean;
+  unsupportedReason?(profile: PermissionProfile): string | undefined;
   run(turn: PermissionTurn): Promise<PermissionTurnOutcome>;
 }
 
@@ -353,6 +354,7 @@ export function createCliTurnLauncher(options: CliTurnLauncherOptions): Required
   return {
     prepare: probe.prepare,
     supports: profile => profile.provider === "nanocode" ? probe.supports(profile.sha256) : launchOf(profile) !== undefined,
+    unsupportedReason: profile => profile.provider === "nanocode" ? probe.unsupportedReason(profile.sha256) : undefined,
     async run(turn) {
       const profile = turn.profile;
       const nano = profile.provider === "nanocode";

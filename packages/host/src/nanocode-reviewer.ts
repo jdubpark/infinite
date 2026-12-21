@@ -38,24 +38,32 @@ function trustedDirectory(path: string, uid: number, rootOnly: boolean): boolean
   }
 }
 
-function reviewerBuild({ binaryPath, authFile, sha256 }: NanocodeReviewerConfig, rootOnly: boolean): string | undefined {
+type MetadataIssue = "missing-login" | "invalid-metadata";
+type ReviewerMetadata = { build: string; issue?: never } | { build?: never; issue: MetadataIssue };
+
+function reviewerMetadata({ binaryPath, authFile, sha256 }: NanocodeReviewerConfig, rootOnly: boolean): ReviewerMetadata {
+  const invalid: ReviewerMetadata = { issue: "invalid-metadata" };
   try {
     const uid = process.getuid?.();
-    if (uid === undefined || !/^[a-f0-9]{64}$/.test(sha256) || !isAbsolute(binaryPath) || !isAbsolute(authFile)) return;
-    if (basename(authFile).toLowerCase() === "auth.json" || dirname(authFile).toLowerCase().split("/").includes(".codex")) return;
-    if (!trustedDirectory(binaryPath, uid, rootOnly) || !trustedDirectory(authFile, uid, false)) return;
-    const directory = dirname(authFile);
-    if (directory === "/" || homedir() === directory || homedir().startsWith(directory + "/")) return;
-    const parent = lstatSync(directory);
-    const auth = lstatSync(authFile);
-    if (!parent.isDirectory() || parent.uid !== uid || (parent.mode & 0o777) !== 0o700) return;
-    if (!auth.isFile() || auth.uid !== uid || (auth.mode & 0o777) !== 0o600 || auth.nlink !== 1 || !auth.size) return;
+    if (uid === undefined || !/^[a-f0-9]{64}$/.test(sha256) || !isAbsolute(binaryPath) || !isAbsolute(authFile)) return invalid;
+    if (basename(authFile).toLowerCase() === "auth.json" || dirname(authFile).toLowerCase().split("/").includes(".codex")) return invalid;
+    if (!trustedDirectory(binaryPath, uid, rootOnly)) return invalid;
     const binary = lstatSync(binaryPath, { bigint: true });
-    if (!binary.isFile() || (binary.uid !== 0n && (rootOnly || binary.uid !== BigInt(uid))) || (binary.mode & 0o6022n)) return;
+    if (!binary.isFile() || (binary.uid !== 0n && (rootOnly || binary.uid !== BigInt(uid))) || (binary.mode & 0o6022n)) return invalid;
     accessSync(binaryPath, constants.X_OK);
-    return [binaryPath, binary.dev, binary.ino, binary.size, binary.ctimeNs, binary.mtimeNs].join(":");
+
+    const directory = dirname(authFile);
+    if (directory === "/" || homedir() === directory || homedir().startsWith(directory + "/")) return invalid;
+    const parent = lstatSync(directory, { throwIfNoEntry: false });
+    if (!parent) return { issue: "missing-login" };
+    if (!parent.isDirectory() || parent.uid !== uid || (parent.mode & 0o777) !== 0o700 || !trustedDirectory(authFile, uid, false)) return invalid;
+    const auth = lstatSync(authFile, { throwIfNoEntry: false });
+    if (!auth) return { issue: "missing-login" };
+    if (!auth.isFile() || auth.uid !== uid || (auth.mode & 0o777) !== 0o600 || auth.nlink !== 1) return invalid;
+    if (!auth.size) return { issue: "missing-login" };
+    return { build: [binaryPath, binary.dev, binary.ino, binary.size, binary.ctimeNs, binary.mtimeNs].join(":") };
   } catch {
-    return;
+    return invalid;
   }
 }
 
@@ -108,7 +116,7 @@ async function verifiedExecutable(config: NanocodeReviewerConfig, rootOnly: bool
     }
     const hash = createHash("sha256");
     for await (const chunk of createReadStream(command)) hash.update(chunk);
-    const current = () => reviewerBuild(config, rootOnly) === build;
+    const current = () => reviewerMetadata(config, rootOnly).build === build;
     if (hash.digest("hex") !== config.sha256 || !current()) throw new Error("Reviewer build changed");
     return { command, current, release };
   } catch (error) {
@@ -141,10 +149,12 @@ export function nanocodeProbe(config: NanocodeReviewerConfig | undefined, rootOn
   let cached: { build: string; failure?: ProbeFailure; checkedAt: number } | undefined;
   let pending: Promise<void> | undefined;
   let rejected = false;
+  let metadataIssue: MetadataIssue | undefined;
   const prepare = (): Promise<void> => {
     if (!config || rejected) return Promise.resolve();
     if (pending) return pending;
-    const build = reviewerBuild(config, rootOnly);
+    const { build, issue } = reviewerMetadata(config, rootOnly);
+    metadataIssue = issue;
     if (build && cached?.build === build && (!cached.failure || Date.now() - cached.checkedAt < 10_000)) return Promise.resolve();
     cached = undefined;
     if (!build) return Promise.resolve();
@@ -153,7 +163,9 @@ export function nanocodeProbe(config: NanocodeReviewerConfig | undefined, rootOn
       .catch(() => "unsupported" as const)
       .then(failure => {
         if (failure === "tools-offered") rejected = true;
-        if (reviewerBuild(config, rootOnly) === build) cached = { build, failure, checkedAt: Date.now() };
+        const current = reviewerMetadata(config, rootOnly);
+        metadataIssue = current.issue;
+        if (current.build === build) cached = { build, failure, checkedAt: Date.now() };
       })
       .finally(() => { pending = undefined; });
     return pending;
@@ -161,6 +173,15 @@ export function nanocodeProbe(config: NanocodeReviewerConfig | undefined, rootOn
   return {
     prepare,
     supports: (sha256: string) => !rejected && !!cached && !cached.failure && sha256 === config?.sha256,
+    unsupportedReason(sha256: string): string | undefined {
+      if (!config || sha256 !== config.sha256) return "Configure the pinned Nanocode reviewer for this profile.";
+      if (rejected) return "The Nanocode reviewer offered or used tools. Install a verified tool-free build.";
+      if (metadataIssue === "missing-login") return "The dedicated Nanocode reviewer sign-in is missing. Sign in with the reviewer worker.";
+      if (metadataIssue === "invalid-metadata") return "The Nanocode reviewer file metadata is invalid. Check the binary and login file ownership and permissions.";
+      if (!cached) return "Nanocode reviewer verification is pending.";
+      if (cached.failure) return "Nanocode reviewer verification failed. Check the pinned build and its tool-free description.";
+      return undefined;
+    },
     reject: () => { rejected = true; },
     async acquire(): Promise<ReviewerExecutable | ProbeFailure> {
       await prepare();

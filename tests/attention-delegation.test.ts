@@ -227,14 +227,60 @@ test("a Claude Bash permission keeps its identity through activity redraws and c
   assert.ok(hasTruncatedEvidence(clipped.detail));
   assert.equal(clipped.detail, read(bashPanel(long + "b")).detail);
   assert.notEqual(clipped.fingerprint, read(bashPanel(long + "b")).fingerprint);
-  for (const incomplete of [panel.slice(1), panel.filter(line => line !== rule), panel.map(line => line.replace(" │ ", " "))]) {
-    assert.notEqual(read(incomplete, " ").fingerprint, read(incomplete).fingerprint);
+  const withoutTopRule = panel.slice(1);
+  assert.equal(read(withoutTopRule).commandPanel, undefined);
+  assert.notEqual(read(withoutTopRule, " ").fingerprint, read(withoutTopRule).fingerprint);
+  for (const incomplete of [panel.filter(line => line !== rule), panel.map(line => line.replace(" │ ", " "))]) {
+    assert.equal(read(incomplete).commandPanel, undefined);
+    assert.equal(read(incomplete, " ").fingerprint, read(incomplete).fingerprint);
+    assert.doesNotMatch(read(incomplete).detail ?? "", /old output|Checking state/);
+    assert.notEqual(read(incomplete.map(line => line.replace("git status", "git diff"))).fingerprint, read(incomplete).fingerprint);
   }
   assert.equal(oneShotPermissionOption({ ...prompt, id: 1, source: "screen", hash: prompt.fingerprint }), undefined);
   const incomplete = bashPanel(["git reset --hard", ...Array(15).fill("echo ok")].join("\n")).slice(1);
   assert.equal(read(incomplete).commandPanel, undefined);
   const wrapped = panel.flatMap(line => line.includes("requires approval") ? [line, " continuation"] : [line]);
   assert.equal(read(wrapped).commandPanel, undefined);
+});
+
+test("a Claude dialog keeps one identity while the pending tool marker above it blinks", () => {
+  const transcript = (marker: string) => [
+    "● Reading the run history before replanning.", "",
+    `${marker} Listing retained member workspaces`, "  ⎿  $ ls -la members/ 2>&1; ls scratch/ 2>&1", "",
+  ];
+  const footer = ["", " Esc to cancel · Tab to amend"];
+  const bash = [
+    "─".repeat(120), " Bash command", " List retained member workspaces", rule,
+    " │ ls -la members/ 2>&1; ls", " │ scratch/ 2>&1", rule,
+    " Do you want to proceed?", " ❯ 1. Yes", "   2. Yes, and don’t ask again for: ls *", "   3. No", ...footer,
+  ];
+  const edit = [
+    "─".repeat(120), " Edit file", " src/app.ts", rule, " 1 -old", " 1 +new", rule,
+    " Do you want to make this edit to app.ts?", " ❯ 1. Yes", "   2. Yes, allow all edits during this session (shift+tab)", "   3. No", ...footer,
+  ];
+  const read = (dialog: string[], marker = "●") => detectPrompt([...transcript(marker), ...dialog], "claude")!;
+
+  const prompt = read(bash);
+  assert.equal(prompt.commandPanel, "claude-bash");
+  assert.equal(prompt.pinned, true);
+  assert.equal(prompt.detail, ["Bash command", "List retained member workspaces", "", "ls -la members/ 2>&1; ls", "scratch/ 2>&1"].join("\n"));
+  assert.equal(read(bash, " ").fingerprint, prompt.fingerprint);
+  assert.notEqual(read(bash.map(line => line.replace("scratch/", "members/"))).fingerprint, prompt.fingerprint);
+  assert.notEqual(read(bash.flatMap(line => line.startsWith(" Do you") ? [" This command requires approval", "", line] : [line])).fingerprint, prompt.fingerprint);
+
+  const other = read(edit);
+  assert.equal(other.commandPanel, undefined);
+  assert.equal(other.title, "Do you want to make this edit to app.ts?");
+  assert.equal(other.detail, ["Edit file", "src/app.ts", rule, "1 -old", "1 +new", rule].join("\n"));
+  assert.equal(read(edit, " ").fingerprint, other.fingerprint);
+  assert.notEqual(read(edit.map(line => line.replace("+new", "+newer"))).fingerprint, other.fingerprint);
+
+  const divided = ["─".repeat(120), " Which database?", ` ${"─".repeat(118)}`, " ❯ 1. PostgreSQL", "   2. SQLite", "   3. Other", "", " Enter to select"];
+  const asked = read(divided);
+  assert.equal(asked.title, "Which database?");
+  assert.equal(asked.kind, "question");
+  assert.ok(correlates({ title: "Which database?" }, asked));
+  assert.equal(read(divided, " ").fingerprint, asked.fingerprint);
 });
 
 test("only a separate Yes can approve a complete Claude Bash hook with a persistent choice", () => {

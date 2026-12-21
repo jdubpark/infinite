@@ -16,6 +16,7 @@ import type { Stored } from "./teams.js";
 
 const ownerAuthorityHash = (run: TeamRun) => permissionAuthorityHash(run.permissions, ownerDirectionLines(run));
 const permissionRecoveryRoundLimit = 2;
+const workerScreenScanMs = 1_000;
 function sameRecoveryRequest(request: TeamPermissionRecoveryRequest, target: TeamMember, prompt: Prompt, revision: number) {
   return request.revision === revision && request.targetMemberId === target.memberId && request.targetSessionId === target.sessionId &&
     request.promptId === prompt.id && request.promptHash === prompt.hash && request.evidenceHash === permissionEvidenceHash(prompt);
@@ -58,6 +59,13 @@ export class TeamPermissionReview extends TeamPermissionRecovery {
         currentRecovery.status === "expanding" && currentRecovery.expansion !== undefined)) {
       if (["complete", "exhausted", "interrupted"].includes(currentRecovery.status)) return false;
       if (currentRecovery.status === "expanding" && currentRecovery.expansion && ["expanded", "uncertain"].includes(currentRecovery.expansion.status)) {
+        if (this.sameCollapsedExpansionPrompt(currentRecovery, prompt)) {
+          const lastRead = run.permissionRecovery?.steps
+            .filter(step => step.requestId === currentRecovery.id && step.decision === "wait-for-screen-settle").at(-1);
+          const elapsed = lastRead && Date.now() - Date.parse(lastRead.at);
+          if (elapsed !== undefined && elapsed >= 0 && elapsed < workerScreenScanMs &&
+              !this.permissionRecoveryPromptInvalidReason(stored, currentRecovery, target)) return true;
+        }
         const fresh = await this.inspectPermissionRecoveryPrompt(stored, currentRecovery, target, true);
         if (!("state" in fresh)) {
           const reason = fresh.reason ?? "The current target state could not be confirmed after expansion.";

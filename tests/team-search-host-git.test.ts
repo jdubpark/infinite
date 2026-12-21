@@ -70,6 +70,7 @@ async function fixture(t: TestContext, mode: SearchState["mode"] = "live", integ
   const events = new EventEmitter();
   const receive = (name: string) => once(events, name, { signal: AbortSignal.timeout(30_000) });
   const integrations: ReturnType<typeof integrationState>[] = [];
+  const notices: string[] = [];
   const host = createTeamSearchHost({
     config, memberWork: new SpriteMemberWork(), closed: false, nowMs: Date.now, prefixFor: () => config.teams?.commandPrefix,
     get manager(): never { return unexpected(); },
@@ -84,7 +85,7 @@ async function fixture(t: TestContext, mode: SearchState["mode"] = "live", integ
     assertRunPath: (_holder, path) => { assertTeamPath(root, path); return config.teams!.workspaceDir; },
     enqueue: (_id, work) => Promise.resolve().then(work), block: (_holder, error) => events.emit("error", error),
     save: () => { if (search().state === "abandoned") events.emit("gate", "abandoned"); },
-    event: () => {}, isHalted: () => false, isPending: () => false, onReleaseResult: () => {},
+    event: (_holder, text) => notices.push(text), isHalted: () => false, isPending: () => false, onReleaseResult: () => {},
     runtime: (): TeamSearchRuntime => runtime,
   });
   const runtime = new class extends TeamSearchRuntime {
@@ -116,7 +117,7 @@ async function fixture(t: TestContext, mode: SearchState["mode"] = "live", integ
   const copies = () => readdirSync(join(root, "verification"));
   const executions = () => existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
   if (arm) assert.equal(await gate(baseCommit), "fail");
-  return { f, run, host, runtime, check, root, workspace, baseCommit, search, good, bad, capture, gate, copies, executions, receive, integrations };
+  return { f, run, host, runtime, check, root, workspace, baseCommit, search, good, bad, capture, gate, copies, executions, receive, integrations, notices };
 }
 
 for (const [fault, command, reason] of [
@@ -342,7 +343,7 @@ for (const prefixed of [false, true]) {
 }
 
 test("a command that leaves a process using its checkout cannot pass or lose that directory", async t => {
-  const { root, good, capture, gate, copies } = await fixture(t);
+  const { root, good, capture, gate, copies, notices } = await fixture(t);
   const commit = await capture(good);
   const release = join(root, "release"), done = join(root, "done");
   const child = `
@@ -355,6 +356,7 @@ test("a command that leaves a process using its checkout cannot pass or lose tha
   try {
     await assert.rejects(gate(commit, good, command), CommandStopUnconfirmed);
     assert.equal(copies().length, 1);
+    assert.ok(notices.some(text => text.includes(`verification/${copies()[0]} because process `) && !text.includes(root)));
   } finally {
     writeFileSync(release, "");
     await waitFor(() => existsSync(done));

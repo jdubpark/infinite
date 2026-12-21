@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { isOpen, type GateOutcome, type SearchState } from "./search-engine.js";
 import { commitId, teamRunDirectory } from "./team-kernel.js";
@@ -105,14 +105,16 @@ function gateCandidate(run: TeamRun, search: SearchState, memberId: string, comm
   return { cwd: member.cwd, tree };
 }
 
-async function assertGateSettled(witness: ProcessWitness, destination: string, prefix?: TeamCommand, earlier?: ProcessIdentity[]) {
+async function gateHoldReason(witness: ProcessWitness, destination: string, prefix?: TeamCommand, earlier?: ProcessIdentity[]) {
   for (const wait of [0, 250, 500, 1000]) {
     if (wait) await delay(wait);
     const census = await operationCensus(witness, destination, prefix, earlier);
-    if (!census.ok || census.findings.some(finding => finding.reason !== "unreadable")) break;
+    if (!census.ok) return "the process census failed";
     if (!census.findings.length) return;
+    const live = census.findings.find(finding => finding.reason !== "unreadable");
+    if (live) return `process ${live.pid} is still present (${live.reason})`;
   }
-  throw new CommandStopUnconfirmed("");
+  return "the process census still has unreadable entries";
 }
 
 const searchKey = (holder: SearchHolder, search: SearchState) => JSON.stringify([holder.run.id, search.id]);
@@ -196,9 +198,10 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
         const witness = newWitness();
         let earlier: ProcessIdentity[] | undefined;
         let destination: string | undefined;
-        let outcome: GateOutcome = "fail";
+        let outcome: GateOutcome = "setup-failed";
         let stage: "identity" | "setup" | "command" = "identity";
         let blocked: unknown;
+        let holdReason: string | undefined;
         let interrupted = false;
         let ms: number;
         try {
@@ -244,19 +247,23 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
           } else stage = "command";
           if (stage === "command" && !controller.signal.aborted) {
             const result = await execute(command);
-            outcome = result.interrupted ? "timeout" : result.exitCode === 0 ? "pass" : "fail";
-            if (!controller.signal.aborted) await assertMemberReadOnly(verification.workspace, commit, prefix, controller.signal, "verification");
+            if (result.interrupted) outcome = "timeout";
+            else if (!controller.signal.aborted && result.exitCode !== null) {
+              await assertMemberReadOnly(verification.workspace, commit, prefix, controller.signal, "verification");
+              outcome = result.exitCode === 0 ? "pass" : "fail";
+            }
           }
         } catch (error) {
           interrupted = error instanceof CommandStopUnconfirmed && !blocked;
-          outcome = interrupted || controller.signal.aborted ? "timeout" : stage === "command" ? "fail" : "setup-failed";
+          if (interrupted || controller.signal.aborted) outcome = "timeout";
         } finally {
           ms = Math.max(0, adapter.nowMs() - started);
           if (destination) {
             try {
               if (prefix && interrupted) await delay(ANCHOR_SETTLE_MS);
               const configuredRoot = adapter.assertRunPath(holder, destination);
-              await assertGateSettled(witness, destination, prefix, earlier);
+              holdReason = await gateHoldReason(witness, destination, prefix, earlier);
+              if (holdReason) blocked ??= new CommandStopUnconfirmed("");
               if (!blocked) await removeVerificationWorkspace(root, destination, prefix, configuredRoot);
             } catch (error) { blocked ??= error; }
           }
@@ -264,7 +271,10 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
         if (adapter.closed || controller.signal.aborted && !blocked) return;
         await adapter.enqueue(run.id, () => {
           if (adapter.closed) return;
-          if (blocked) return adapter.block(holder, blocked);
+          if (blocked) {
+            if (destination && holdReason) adapter.event(holder, `The host kept verification/${basename(destination)} because ${holdReason}.`);
+            return adapter.block(holder, blocked);
+          }
           if (controller.signal.aborted) return;
           if (stage === "identity" && memberId !== undefined) return abandonCandidate(holder, search);
           adapter.runtime().onGateCompleted(holder, search.id, { outcome, ms, ...(memberId ? { memberId } : {}) });

@@ -221,19 +221,30 @@ function compare(ctx: Context, task: Task) {
   return { ...common, stopped: false as const, clean };
 }
 
-export function replayOfflineHandoffs(filename: string) {
-  const dir = dirname(resolve(filename));
-  const job = jobSchema.parse(JSON.parse(read(filename)));
+function loadContext(job: Job, dir: string): Context {
   checkSizeAndSecrets(job);
   const baseCommit = git("rev-parse", "--verify", job.baseCommit + "^{commit}").trim();
-  const ctx: Context = {
+  return {
     job, dir, baseCommit, repair: program(dir, job.repair.program),
     evaluate: program(dir, job.evaluate), review: program(dir, job.review.program),
   };
+}
+
+export function replayOfflineHandoffs(filename: string) {
+  const job = jobSchema.parse(JSON.parse(read(filename)));
+  let ctx: Context | undefined;
+  let stopReason: string | undefined;
+  try {
+    ctx = loadContext(job, dirname(resolve(filename)));
+  } catch (error) {
+    if (!(error instanceof Stop)) throw error;
+    stopReason = error.message;
+  }
   const pairs: Extract<ReturnType<typeof compare>, { stopped: false }>[] = [];
   const gaps = [];
-  let stopped = false;
+  let stopped = !ctx;
   for (const task of job.tasks) {
+    if (!ctx) break;
     try {
       const result = compare(ctx, task);
       if (result.stopped) {
@@ -261,6 +272,7 @@ export function replayOfflineHandoffs(filename: string) {
   };
   return {
     reviewSource: "trusted-offline-program", programTimeoutMs: job.allowanceMs,
+    ...(stopReason ? { reason: stopReason } : {}),
     requested: job.tasks.length, matched: pairs.length, notRun: job.tasks.length - pairs.length - gaps.length, stopped,
     retained: summarize("retained"), clean: summarize("clean"), gaps, pairs,
   };

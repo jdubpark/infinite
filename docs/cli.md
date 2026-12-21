@@ -953,10 +953,14 @@ the built-in cases requires a new pilot. On this pairing, `--set` runs a
 diagnostic replay that cannot replace the latest pilot, even with the same
 cases. Other reviewer combinations keep the file-based readiness check.
 
-The host checks whether its class rules already make the pilot impossible
-before it spends any model turns. If it reports a conflict, inspect the named
-cases and keep the host's protections in place. Closing the CLI leaves a
-started replay running. Its result can still activate saved delegations.
+Before the first model turn, the host checks reviewer availability and whether
+its class rules make a passing score possible. For sudo launches it verifies
+the installed wrapper and reviewer CLI, then repeats that check at launch.
+If verification fails, check the [reviewer installation](../deploy/ubuntu/README.md#permission-reviewer-clis).
+This check cannot confirm a working provider login. If the host reports a
+class conflict, inspect the named cases and keep its protections in place.
+Closing the CLI leaves a started replay running. Its result can still
+activate saved delegations.
 
 For a custom replay, pass a JSON file of at most 4 MB to `--set`.
 

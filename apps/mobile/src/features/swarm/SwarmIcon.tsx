@@ -2,7 +2,6 @@ import Svg, { Path } from "react-native-svg";
 
 type Mark = { line?: string; solid?: string };
 
-// The wing tips, folded corners and cell edges share a 24-point grid.
 const marks = {
   swarm: {
     line: "M10.5 12C6 14 2 12 2 7.5C2 4 5 3.5 7 6L10.5 12Z M13.5 12C18 14 22 12 22 7.5C22 4 19 3.5 17 6L13.5 12Z",

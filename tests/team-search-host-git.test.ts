@@ -74,6 +74,7 @@ async function fixture(t: TestContext, mode: SearchState["mode"] = "live", integ
   const events = new EventEmitter();
   const receive = (name: string) => once(events, name, { signal: AbortSignal.timeout(30_000) });
   const integrations: ReturnType<typeof integrationState>[] = [];
+  const operation = { pending: false, releases: 0 };
   const notices: string[] = [];
   const host = createTeamSearchHost({
     config, memberWork: new SpriteMemberWork(), closed: false, nowMs, prefixFor: () => config.teams?.commandPrefix,
@@ -89,7 +90,7 @@ async function fixture(t: TestContext, mode: SearchState["mode"] = "live", integ
     assertRunPath: (_holder, path) => { assertTeamPath(root, path); return config.teams!.workspaceDir; },
     enqueue: (_id, work) => Promise.resolve().then(work), block: (_holder, error) => events.emit("error", error),
     save: () => { if (search().endReason === "block") events.emit("gate", "abandoned"); },
-    event: (_holder, text) => notices.push(text), isHalted: () => false, isPending: () => false, onReleaseResult: () => {},
+    event: (_holder, text) => notices.push(text), isHalted: () => false, isPending: () => operation.pending, onReleaseResult: () => { operation.releases++; },
     runtime: (): TeamSearchRuntime => runtime,
   });
   const runtime = new class extends TeamSearchRuntime {
@@ -122,7 +123,7 @@ async function fixture(t: TestContext, mode: SearchState["mode"] = "live", integ
   const copies = () => readdirSync(join(root, "verification"));
   const executions = () => existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
   if (arm) assert.equal(await gate(baseCommit), "fail");
-  return { f, run, host, runtime, goal, check, root, workspace, baseCommit, search, good, bad, capture, gate, copies, executions, receive, integrations, notices };
+  return { f, run, host, runtime, goal, check, root, workspace, baseCommit, search, good, bad, capture, gate, copies, executions, receive, integrations, notices, operation };
 }
 
 for (const [fault, command, reason] of [
@@ -204,6 +205,30 @@ test("a gate receipt cannot integrate an old candidate into a replacement task w
   assert.equal(search().endReason, "revision");
   assert.equal(stopped, 1);
 });
+
+for (const outcome of ["pass", "fail"] as const) {
+  test(`steering invalidates a deferred search result after a ${outcome} verdict`, async t => {
+    const { f, run, runtime, search, good, capture, workspace, integrations, receive, operation } = await fixture(t);
+    search().contestants.pop();
+    await capture(good);
+    const before = integrationState(workspace);
+    operation.pending = true;
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    runtime.dispatchEvent(f, search().id, { kind: "gated", memberId: good.memberId, outcome, ms: 1 });
+    assert.equal(search().state, outcome === "pass" ? "resolved" : "exhausted");
+    operation.pending = false;
+    run.revision++;
+    runtime.onHalt(f, "steer");
+    run.tasks = [{ ...run.tasks[0]!, revision: run.revision }];
+    t.mock.timers.runAll();
+    t.mock.timers.reset();
+    await Promise.resolve();
+    if (integrations.length) await receive("integrated");
+    assert.equal(operation.releases, 0);
+    assert.equal(integrations.length, 0);
+    assert.deepEqual(integrationState(workspace), before);
+  });
+}
 
 test("resume checks the required command before starting a capture or a queued gate", async t => {
   const { f, host, search, bad, capture } = await fixture(t);

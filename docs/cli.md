@@ -924,7 +924,11 @@ writes no decision to the permission journal.
 
 When the strong profiles include both Claude and Nanocode, the host requires
 the built-in pilot. Put this pair first in the strong reviewer list.
-Check the account and every saved delegation first.
+Check the account and every saved delegation first. For an owner,
+`infinite permissions status --json` reports `savedProjectGrants` across
+all projects, including those currently absent from the host. An opt-out
+does not count as a grant. Older hosts omit this field. A missing count
+cannot establish that the host has no grants.
 Run the pilot on an isolated host if any workspace must stay inactive.
 
 ```sh

@@ -88,7 +88,7 @@ async function fixture(t: TestContext, mode: SearchState["mode"] = "live", integ
     activeWorkerCount: () => 0, freeSessionSlots: () => 0, requiredChecks: () => config.projects[0]!.team?.checks,
     assertRunPath: (_holder, path) => { assertTeamPath(root, path); return config.teams!.workspaceDir; },
     enqueue: (_id, work) => Promise.resolve().then(work), block: (_holder, error) => events.emit("error", error),
-    save: () => { if (search().state === "abandoned") events.emit("gate", "abandoned"); },
+    save: () => { if (search().endReason === "block") events.emit("gate", "abandoned"); },
     event: (_holder, text) => notices.push(text), isHalted: () => false, isPending: () => false, onReleaseResult: () => {},
     runtime: (): TeamSearchRuntime => runtime,
   });
@@ -152,6 +152,7 @@ for (const [kind, command, expected] of [
     f.config.teams!.commandPrefix = sameAccountPrefix(root);
     assert.equal(await gate(baseCommit), expected);
     assert.equal(search().state, expected === "fail" ? "armed" : "abandoned");
+    assert.equal(search().endReason, expected === "fail" ? undefined : "base-setup");
     assert.deepEqual(copies(), []);
   });
 }

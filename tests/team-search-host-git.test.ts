@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
@@ -537,7 +537,7 @@ test("a command that leaves a process using its checkout cannot pass or lose tha
   assert.equal(readFileSync(done, "utf8"), join(root, "verification", copies()[0]!));
 });
 
-async function challengerFixture(t: TestContext, fault?: "failure" | "edit" | "wait" | "prefix") {
+async function challengerFixture(t: TestContext, fault?: "failure" | "edit" | "wait" | "prefix" | "prefix-wait") {
   const f = schedulerFixture(), { config } = f;
   const cwd = f.run.workspace, root = dirname(cwd), marker = join(root, "challenger-setup"), release = join(root, "release");
   const check = { command: process.execPath, args: ["gate.js"] };
@@ -555,21 +555,25 @@ async function challengerFixture(t: TestContext, fault?: "failure" | "edit" | "w
   f.run.lineup.implementers[1]!.model = "gpt-6-luna";
   config.agents = { codex: { command: "codex", args: [] }, claude: { command: "claude", args: [] } };
   f.run.routing = pinRouting({ mode: "auto", maxExploreShare: 0 }, "autonomous", f.run.lineup, f.run.createdAt);
-  if (fault === "prefix") {
+  if (fault?.startsWith("prefix")) {
     config.teams!.commandPrefix = sameAccountPrefix(root);
     writeFileSync(join(root, "team-command"), '#!/bin/sh\nexport SETUP_PREFIX=1\nexec "$@"\n');
   }
   config.projects[0]!.team = { checks: [check], setup: { command: process.execPath, args: ["-e", `
     const fs = require("node:fs"), path = require("node:path");
     const [marker, release, fault] = process.argv.slice(1);
-    if (fault === "prefix" && !process.env.SETUP_PREFIX) process.exit(2);
+    if (fault.startsWith("prefix") && !process.env.SETUP_PREFIX) process.exit(2);
     fs.writeFileSync(".installed", fs.readFileSync("value"));
     if (path.basename(path.dirname(process.cwd())) === "members" && fs.existsSync(marker + ".enabled")) {
       fs.writeFileSync(marker, process.cwd());
       if (fault === "failure") process.exit(1);
       if (fault === "edit") fs.writeFileSync("value", "setup changed a tracked file");
-      if (fault === "wait") {
-        setInterval(() => { if (fs.existsSync(release)) process.exit(); }, 20);
+      if (fault.endsWith("wait")) {
+        setInterval(() => {
+          if (!fs.existsSync(release)) return;
+          fs.writeFileSync(marker + ".finished", "");
+          process.exit();
+        }, 20);
         setTimeout(() => process.exit(2), 15000);
       }
     }
@@ -651,13 +655,63 @@ for (const fault of ["failure", "edit"] as const) {
     const { run, start, settle, marker, search } = await challengerFixture(t, fault);
     start();
     await settle();
-    assert.equal(existsSync(marker), true);
+    assert.ok(existsSync(readFileSync(marker, "utf8")));
     assert.equal(search().state, "armed");
     assert.equal(run.status, "implementing");
     assert.equal(run.members.length, 1);
     assert.equal(git(run.workspace, "status", "--porcelain"), "");
   });
 }
+
+test("search expiry lets a prefixed setup finish and removes the draft before the primary launches", async t => {
+  const { f, teams, runtime, stored, run, primary, start, settle, search, marker, release } = await challengerFixture(t, "prefix-wait");
+  start();
+  await waitFor(() => existsSync(marker));
+  search().holdUntil = new Date(0).toISOString();
+  runtime.onTick(stored);
+  assert.equal(search().endReason, "hold");
+  writeFileSync(release, "");
+  await waitFor(() => !stored.pending || Boolean(stored.pending.failure));
+  assert.equal(run.blockCode, undefined, run.reason);
+  await settle();
+  assert.ok(existsSync(marker + ".finished"));
+  assert.equal(existsSync(readFileSync(marker, "utf8")), false);
+  assert.deepEqual(run.members, [primary]);
+  await teams["step"](stored);
+  assert.deepEqual(f.launches.map(item => item.requestId), [primary.sessionId]);
+});
+
+test("a run abort still fences an interrupted prefixed challenger setup and retains its checkout", async t => {
+  const { teams, stored, run, start, marker } = await challengerFixture(t, "prefix-wait");
+  start();
+  await waitFor(() => existsSync(marker));
+  teams["commands"].get(run.id)!.abort();
+  await waitFor(() => Boolean(stored.pending?.failure));
+  assert.equal(stored.pending?.failure?.code, "command-stop-unconfirmed");
+  assert.equal(run.status, "blocked");
+  assert.equal(run.members.length, 1);
+  assert.ok(existsSync(readFileSync(marker, "utf8")));
+});
+
+test("a capacity change retains an unused challenger checkout while a process occupies it", async t => {
+  const { run, start, settle, marker, release } = await challengerFixture(t, "wait");
+  start();
+  await waitFor(() => existsSync(marker));
+  const cwd = readFileSync(marker, "utf8");
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { cwd, stdio: "ignore" });
+  const exited = once(child, "exit");
+  try {
+    await once(child, "spawn");
+    run.parallelism = 1;
+    writeFileSync(release, "");
+    await settle();
+    assert.equal(run.members.length, 1);
+    assert.ok(existsSync(cwd));
+  } finally {
+    child.kill();
+    await exited;
+  }
+});
 
 for (const change of ["revision", "cancel", "reserve", "worker", "session", "load", "profile", "ready task"] as const) {
   test(`challenger preparation rechecks ${change} before queuing a member`, async t => {
@@ -677,6 +731,7 @@ for (const change of ["revision", "cancel", "reserve", "worker", "session", "loa
     await settle();
     assert.equal(run.members.length, 1);
     assert.equal(search().widened, undefined);
+    if (change !== "cancel") assert.equal(existsSync(readFileSync(marker, "utf8")), false);
     if (change === "cancel" || change === "revision") assert.equal(search().endReason, change);
   });
 }

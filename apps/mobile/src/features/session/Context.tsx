@@ -8,7 +8,7 @@ import { theme } from "../../theme";
 import { useReduceMotion } from "../swarm/motion";
 import {
   CONTEXT_LIMIT, LOAD_FAILED, SAVED_MESSAGE, beginSave, canSave, checkBeforeSave, conflictLoaded, conflictMessage, conflictUnavailable, edit,
-  isDirty, keepMine, openEditor, remaining, saveRefused, startingContext, takeLatest, type ContextEditor, type ProjectContext, type Refusal,
+  isBindingRefusal, isDirty, keepMine, openEditor, remaining, saveRefused, startingContext, takeLatest, type ContextEditor, type ProjectContext, type Refusal,
 } from "./contextModel";
 
 function refusalOf(error: unknown): Refusal {
@@ -102,7 +102,7 @@ function ProjectContextPanel({ connection, session, role, online }: ContextProps
       const refusal = refusalOf(error);
       if (!mounted.current) return;
       setEditor(previous => previous ? saveRefused(previous, refusal) : previous);
-      if (refusal.status === 409) void loadConflict();
+      if (refusal.status === 409 && !isBindingRefusal(refusal)) void loadConflict();
     }
   }
 

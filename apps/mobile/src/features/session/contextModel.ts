@@ -1,6 +1,6 @@
 export const CONTEXT_LIMIT = 24000;
 
-export type ProjectContext = { version: number; text: string; binding?: "review-required"; updatedAt?: string };
+export type ProjectContext = { version: number; text: string; binding?: "review-required"; bindingId?: string; updatedAt?: string };
 
 export type Refusal = { status?: number; code?: string; message: string };
 
@@ -16,13 +16,23 @@ export type ContextEditor = {
 export const SAVED_MESSAGE = "Saved for new sessions. Send changes explicitly to an existing session.";
 export const LOAD_FAILED = "Could not load project context.";
 export const NO_STARTING_CONTEXT = "No shared project context was supplied.";
+export const REENROLLED_MESSAGE = "This project was re-enrolled. Your draft was not saved.";
+export const BINDING_UNAVAILABLE_MESSAGE = "This host cannot confirm the repository binding. Update the host before editing shared context.";
 
 export function startingContext(context: string | undefined) {
   return context?.trim() ? context : NO_STARTING_CONTEXT;
 }
 
+export function isBindingRefusal(refusal: Refusal) {
+  return refusal.status === 409 && refusal.code === "context-binding-changed";
+}
+
 export function openEditor(base: ProjectContext): ContextEditor {
-  return { base, draft: base.text, saving: false, invalidated: base.binding === "review-required" };
+  const unbound = !base.bindingId;
+  return {
+    base, draft: base.text, saving: false, invalidated: base.binding === "review-required" || unbound,
+    ...(unbound ? { error: BINDING_UNAVAILABLE_MESSAGE } : {}),
+  };
 }
 
 export function edit(state: ContextEditor, text: string): ContextEditor {
@@ -38,11 +48,15 @@ export function canSave(state: ContextEditor, online: boolean) {
   return online && !state.invalidated && !state.saving && state.conflict === undefined && isDirty(state);
 }
 
-export function beginSave(state: ContextEditor): { state: ContextEditor; body: { text: string; expectedVersion: number } } {
-  return { state: { ...state, saving: true, error: undefined }, body: { text: state.draft, expectedVersion: state.base.version } };
+export function beginSave(state: ContextEditor): { state: ContextEditor; body: { text: string; expectedVersion: number; expectedBindingId: string } } {
+  return {
+    state: { ...state, saving: true, error: undefined },
+    body: { text: state.draft, expectedVersion: state.base.version, expectedBindingId: state.base.bindingId ?? "" },
+  };
 }
 
 export function saveRefused(state: ContextEditor, refusal: Refusal): ContextEditor {
+  if (isBindingRefusal(refusal)) return { ...state, saving: false, invalidated: true, conflict: undefined, error: REENROLLED_MESSAGE };
   if (refusal.status === 409) return { ...state, saving: false, conflict: "loading", error: undefined };
   return { ...state, saving: false, error: refusalMessage(refusal) };
 }
@@ -53,7 +67,7 @@ export function refusalMessage(refusal: Refusal) {
 }
 
 function bindingRequiresReview(state: ContextEditor, latest: ProjectContext) {
-  return state.invalidated || latest.binding === "review-required" || latest.binding !== state.base.binding;
+  return state.invalidated || latest.binding === "review-required" || latest.binding !== state.base.binding || latest.bindingId !== state.base.bindingId;
 }
 
 export function conflictLoaded(state: ContextEditor, latest: ProjectContext): ContextEditor {

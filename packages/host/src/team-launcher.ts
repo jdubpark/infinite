@@ -35,10 +35,11 @@ import { switchesMember, type LimitObservation, type ProviderLimits } from "./pr
 import type { LinearService } from "./linear.js";
 import { projectGithubRepository, sessionGithubScope } from "./github-grants.js";
 import type { RepositoryGraphResult } from "./repository-graphs.js";
-import { CommandStopUnconfirmed, TeamError, assertMemberReadOnly, assertMemberScope, memberContextPath, prepareMemberScratch, prepareMemberWorkspace, teamOperationCommand, writeTeamContext, type CommandResult } from "./team-workspace.js";
+import { CommandStopUnconfirmed, TeamError, assertMemberReadOnly, assertMemberScope, memberContextPath, prepareMemberScratch, prepareMemberWorkspace, removeMemberWorkspace, teamOperationCommand, writeTeamContext, type CommandResult } from "./team-workspace.js";
+import { hostProcesses, type ProcessIdentity, type ProcessWitness } from "./process-census.js";
 import { isReadOnlyPinnedScoutProvider, isSharedReadWorkspace, prepareSharedReadWorkspace, sharedReadStagingPath } from "./scout-workspace.js";
 import { LaunchHeldError } from "./host-load.js";
-import { assignment, canReuseMemberPrompt, digest, permissionCoordinatorDecision, timestamp, type TeamKernel } from "./team-kernel.js";
+import { assignment, canReuseMemberPrompt, digest, permissionCoordinatorDecision, teamRunDirectory, timestamp, type TeamKernel } from "./team-kernel.js";
 import { applyLaunchHoldReason, commitProviderLimitSwitch, evaluateLaunchAdmission, evaluateLaunchAdmissionAsync, isDeferredWorkerMember, limitFallbackEligibility, resolveLaunchHoldReason, resolveProviderLimitLaunch, retargetForFallback, roleRoutingOptions } from "./team-diagnostics.js";
 import type { TeamReviewFeedback } from "./team-review-feedback.js";
 import type { TeamIntent } from "./team-intent.js";
@@ -114,6 +115,7 @@ export type LauncherHost = Pick<TeamKernel, "records" | "manager" | "config" | "
 };
 
 type PreparedWorkspace = { cwd: string; pins?: SearchPins };
+type PreparedChallenger = { member: TeamMember; promptDraft: MemberPromptSectionStore; workspace: PreparedWorkspace };
 export type ChallengerLaunch = {
   task: TeamTask;
   baseCommit: string;
@@ -504,7 +506,7 @@ export class TeamLauncher {
     if (member.role === "implementer" && task) this.host.searchRuntime.admitTaskSearch(stored, member, task as TeamTask, { pins });
     this.host.event(stored, isSharedReadWorkspace(stored.run.workspace, cwd) ? `${member.title} queued in a shared read-only checkout.` : `${member.title} queued in an isolated working copy.`);
   }
-  private async finishMemberWorkspace(stored: Stored, member: TeamMember, role: TeamMember["role"], cwd: string, signal: AbortSignal, promptDraft: MemberPromptSectionStore, task?: TeamTask | TeamScout): Promise<PreparedWorkspace> {
+  private async finishMemberWorkspace(stored: Stored, member: TeamMember, role: TeamMember["role"], cwd: string, signal: AbortSignal, promptDraft: MemberPromptSectionStore, task?: TeamTask | TeamScout, challengerOperation?: AbortSignal): Promise<PreparedWorkspace> {
     const run = stored.run;
     const pins = role === "implementer" && task && run.goal?.record
       ? await this.host.searchRuntime.prepareSearchPins(stored, member, task as TeamTask, this.host.config.teams?.commandPrefix, signal) : undefined;
@@ -512,11 +514,15 @@ export class TeamLauncher {
       ? role === "reviewer" ? run.verification?.setup : undefined
       : this.host.config.projects.find(project => project.id === run.projectId)!.team!.setup;
     if (setup) {
-      const setupCommand = this.host.replays.setupFor(run, this.host.config.teams?.commandPrefix); const result = await teamOperationCommand(setup, cwd, signal, 600000, setupCommand.prefix, setupCommand.input);
+      if (challengerOperation && signal.aborted) return { cwd, pins };
+      const setupCommand = this.host.replays.setupFor(run, this.host.config.teams?.commandPrefix);
+      const setupSignal = setupCommand.prefix && challengerOperation ? challengerOperation : signal;
+      const result = await teamOperationCommand(setup, cwd, setupSignal, 600000, setupCommand.prefix, setupCommand.input);
       await this.host.noteLeftover(stored, result);
       if (result.exitCode !== 0 || result.interrupted) throw new TeamError(409, "team-setup-failed", "A member's configured setup command failed. Its isolated workspace was preserved.");
-      await assertMemberReadOnly(cwd, member.baseCommit, this.host.prefixFor(run), signal, "setup");
+      await assertMemberReadOnly(cwd, member.baseCommit, this.host.prefixFor(run), setupSignal, "setup");
     }
+    if (challengerOperation && signal.aborted) return { cwd, pins };
     if (role !== "permission-coordinator" && this.host.options?.graphs && !run.replay) {
       let graph: RepositoryGraphResult;
       try {
@@ -531,10 +537,36 @@ export class TeamLauncher {
     }
     return { cwd, pins };
   }
-  private async prepareImplementerWorkspace(stored: Stored, member: TeamMember, promptDraft: MemberPromptSectionStore, signal: AbortSignal, task?: TeamTask) {
+  private async prepareImplementerWorkspace(stored: Stored, member: TeamMember, promptDraft: MemberPromptSectionStore, signal: AbortSignal, task?: TeamTask, challengerOperation?: AbortSignal) {
     const cwd = await prepareMemberWorkspace(stored.run.workspace, member.memberId, member.baseCommit, this.host.config.teams?.commandPrefix, signal, { readOnly: false });
     this.host.assertRunPath(stored, cwd);
-    return this.finishMemberWorkspace(stored, member, "implementer", cwd, signal, promptDraft, task);
+    return this.finishMemberWorkspace(stored, member, "implementer", cwd, signal, promptDraft, task, challengerOperation);
+  }
+  private discardChallengerDrafts(stored: Stored, unused: PreparedChallenger[], workspace: string, prefix: TeamCommand | undefined,
+    witness?: ProcessWitness, earlier?: ProcessIdentity[]) {
+    const { run } = stored;
+    const current = () => this.host.records.get(run.id) === stored && stored.run === run && run.workspace === workspace &&
+      !stored.halt && !stored.leftover && isDeepStrictEqual(prefix, this.host.prefixFor(run));
+    if (!unused.length || !witness || stored.pending || !current()) return;
+    const processes = this.host.options?.processes ?? hostProcesses;
+    this.host.operation(stored, "member", async signal => {
+      for (const { member, workspace: { cwd } } of unused) {
+        if (signal.aborted || !current() || cwd !== join(workspace, "..", "members", member.memberId)) return false;
+        try {
+          this.host.assertRunPath(stored, cwd);
+          const census = await processes.census(witness, cwd, prefix, earlier);
+          if (!census.ok || census.findings.length || signal.aborted || !current() || run.members.some(item => item.cwd === cwd)) return false;
+          this.host.assertRunPath(stored, cwd);
+          await removeMemberWorkspace(teamRunDirectory(workspace), cwd, prefix, signal, stored.root ?? this.host.config.teams?.workspaceDir);
+        } catch (error) {
+          if (error instanceof CommandStopUnconfirmed || error instanceof TeamError && error.code === "team-root-unsafe") throw error;
+          return false;
+        }
+      }
+      return true;
+    }, removed => {
+      if (!removed) this.host.event(stored, "The host could not safely remove an unused challenger workspace.");
+    });
   }
   prepareChallengers(stored: Stored, launch: ChallengerLaunch) {
     const { run } = stored;
@@ -554,35 +586,37 @@ export class TeamLauncher {
     const profiles = eligible();
     if (!profiles.length) return launch.complete([]);
     assertTeamExecutionIdentity(this.host.config, run);
+    const workspace = run.workspace, prefix = structuredClone(this.host.prefixFor(run));
     const drafts = profiles.map(profile => this.draftMember(stored, "implementer", launch.task, { profile }, undefined, launch.baseCommit));
     let failed = false;
     this.host.operation(stored, "member", async operationSignal => {
       const signal = AbortSignal.any([operationSignal, launch.signal]);
-      const prepared: { member: TeamMember; promptDraft: MemberPromptSectionStore; workspace: PreparedWorkspace }[] = [];
+      const prepared: PreparedChallenger[] = [];
       this.host.assertRunPath(stored, run.workspace);
+      const processes = this.host.options?.processes ?? hostProcesses;
+      const earlier = await processes.table().then(table => table.rows.map(({ pid, start }) => ({ pid, start }))).catch(() => undefined);
       for (const { member, promptDraft } of drafts) {
         if (signal.aborted) break;
         if (member.pendingLimit || !eligible().some(profile => isDeepStrictEqual(profile, member.modelProfile))) continue;
         try {
-          const workspace = await this.prepareImplementerWorkspace(stored, member, promptDraft, signal);
+          const workspace = await this.prepareImplementerWorkspace(stored, member, promptDraft, signal, undefined, operationSignal);
           prepared.push({ member, promptDraft, workspace });
         } catch (error) {
           if (error instanceof CommandStopUnconfirmed || error instanceof TeamError && error.code === "team-root-unsafe") throw error;
           if (!signal.aborted) failed = true;
         }
       }
-      if (signal.aborted || !prepared.length) return [];
-      const rows = await this.host.manager.list({ admission: true }).catch(() => undefined);
-      if (!rows || signal.aborted) return [];
-      const active = admissionSessions(rows, this.host.options?.sprites, false).length;
-      return prepared.slice(0, Math.max(0, this.host.config.maxSessions - active));
-    }, prepared => {
+      const rows = signal.aborted || !prepared.length ? undefined : await this.host.manager.list({ admission: true }).catch(() => undefined);
+      const slots = rows ? Math.max(0, this.host.config.maxSessions - admissionSessions(rows, this.host.options?.sprites, false).length) : 0;
+      return { prepared, slots, operationSignal, witness: stored.pending?.witness, earlier };
+    }, ({ prepared, slots, operationSignal, witness, earlier }) => {
       if (failed) this.host.event(stored, "The host could not prepare an additional working copy.");
-      const allowed = eligible();
-      const ready = prepared.filter(({ member }) => allowed.some(profile => isDeepStrictEqual(profile, member.modelProfile)));
+      const allowed = operationSignal.aborted ? [] : eligible();
+      const ready = prepared.slice(0, slots).filter(({ member }) => allowed.some(profile => isDeepStrictEqual(profile, member.modelProfile)));
       for (const { workspace } of ready) this.host.assertRunPath(stored, workspace.cwd);
       for (const { member, promptDraft, workspace } of ready) this.queuePreparedMember(stored, member, promptDraft, workspace.cwd);
       launch.complete(ready.map(({ member }) => member));
+      if (!operationSignal.aborted) this.discardChallengerDrafts(stored, prepared.filter(item => !ready.includes(item)), workspace, prefix, witness, earlier);
     });
   }
   private preparesOnSprite(stored: Stored, sprites: NonNullable<TeamServiceOptions["sprites"]>, task: TeamTask): boolean {

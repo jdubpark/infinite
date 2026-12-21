@@ -46,6 +46,7 @@ import { capacityCeiling } from "./team-planning.js";
 import { automaticMergeReviewReason } from "./delivery-review.js";
 import type { TeamVerdicts } from "./team-verdicts.js";
 import { READ_POOL_LIMITS, type TeamReadPool } from "./team-read-pool.js";
+import type { SearchPins } from "./team-search-pins.js";
 import type { TeamSearchRuntime } from "./team-search-runtime.js";
 import { assertTeamExecutionIdentity } from "./team-creator.js";
 import type { StartInProject, Stored, TeamServiceOptions } from "./teams.js";
@@ -87,7 +88,7 @@ export type LauncherHost = Pick<TeamKernel, "records" | "manager" | "config" | "
   readonly intentChecks: Pick<TeamIntent, "screen" | "failed" | "context">;
   readonly verdicts: Pick<TeamVerdicts, "screen" | "failed" | "context">;
   readonly readPool: TeamReadPool;
-  readonly searchRuntime: Pick<TeamSearchRuntime, "admitTaskSearch" | "refuseChallengerLaunch">;
+  readonly searchRuntime: Pick<TeamSearchRuntime, "prepareSearchPins" | "admitTaskSearch" | "refuseChallengerLaunch">;
   readonly reviewFeedback: Pick<TeamReviewFeedback, "ensureLegacyPullRequestBranch">;
   readonly entryQueue: Pick<EntryIngestQueue, "add">;
   readonly startInProject: StartInProject;
@@ -110,6 +111,7 @@ export type LauncherHost = Pick<TeamKernel, "records" | "manager" | "config" | "
   stopped(member: TeamMember): Promise<WorkerState | undefined>;
 };
 
+type PreparedWorkspace = { cwd: string; pins?: SearchPins };
 type LaunchMember = TeamMember & { spriteHold?: string };
 type Route = { start?: Parameters<RoutingRecorder["recordStart"]>[0]; profile?: TeamModelProfile };
 type Image = Extract<GoldenResult, { status: "ready" }>;
@@ -458,13 +460,12 @@ export class TeamLauncher {
       catch (error) { if (!onFailed || signal.aborted || (error instanceof TeamError && error.code === "team-root-unsafe")) throw error; failure = error instanceof TeamError ? error.code : "workspace-operation-failed"; return undefined; }
       this.host.assertRunPath(stored, cwd);
       if (continuationHead) await assertMemberReadOnly(run.workspace, continuationHead.headCommit, this.host.config.teams?.commandPrefix, signal, "integration");
-      await this.finishMemberWorkspace(stored, member, role, cwd, signal, promptDraft);
-      return cwd;
-    }, cwd => {
-      if (cwd === undefined) { this.host.event(stored, `${member.title}'s working copy could not be prepared (${failure}). The run goes on without it.`); onFailed?.(); return; }
+      return this.finishMemberWorkspace(stored, member, role, cwd, signal, promptDraft, task);
+    }, prepared => {
+      if (prepared === undefined) { this.host.event(stored, `${member.title}'s working copy could not be prepared (${failure}). The run goes on without it.`); onFailed?.(); return; }
       if (continuationHead && stored.continuationHead?.revision === continuationHead.revision && stored.continuationHead.headCommit === continuationHead.headCommit)
         delete stored.continuationHead;
-      this.commitMember(stored, member, promptDraft, cwd, task, onPrepared);
+      this.commitMember(stored, member, promptDraft, prepared, task, onPrepared);
     }, readSource);
   }
   private routing(stored: Stored, role: TeamMember["role"], task?: TeamTask | TeamScout, pinnedProfile?: TeamModelProfile): Route {
@@ -479,15 +480,17 @@ export class TeamLauncher {
     if (route.start) this.host.router!.recordStart(route.start);
     return { member, promptDraft };
   }
-  private commitMember(stored: Stored, member: TeamMember, promptDraft: MemberPromptSectionStore, cwd: string, task?: TeamTask | TeamScout, onPrepared?: (member: TeamMember) => void) {
+  private commitMember(stored: Stored, member: TeamMember, promptDraft: MemberPromptSectionStore, { cwd, pins }: PreparedWorkspace, task?: TeamTask | TeamScout, onPrepared?: (member: TeamMember) => void) {
     member.cwd = cwd; stored.run.members.push(member); commitMemberPromptStore(stored, promptDraft, member);
     if (task) { task.status = "running"; task.memberId = member.memberId; }
     onPrepared?.(member);
-    if (member.role === "implementer" && task) this.host.searchRuntime.admitTaskSearch(stored, member, task as TeamTask);
+    if (member.role === "implementer" && task) this.host.searchRuntime.admitTaskSearch(stored, member, task as TeamTask, { pins });
     this.host.event(stored, isSharedReadWorkspace(stored.run.workspace, cwd) ? `${member.title} queued in a shared read-only checkout.` : `${member.title} queued in an isolated working copy.`);
   }
-  private async finishMemberWorkspace(stored: Stored, member: TeamMember, role: TeamMember["role"], cwd: string, signal: AbortSignal, promptDraft: MemberPromptSectionStore): Promise<void> {
+  private async finishMemberWorkspace(stored: Stored, member: TeamMember, role: TeamMember["role"], cwd: string, signal: AbortSignal, promptDraft: MemberPromptSectionStore, task?: TeamTask | TeamScout): Promise<PreparedWorkspace> {
     const run = stored.run;
+    const pins = role === "implementer" && task && run.goal?.record
+      ? await this.host.searchRuntime.prepareSearchPins(stored, member, task as TeamTask, this.host.config.teams?.commandPrefix, signal) : undefined;
     const setup = role === "permission-coordinator" || role === "scout" || role === "intent-checker" || role === "evaluator" || role === "judge" ? undefined : run.establishChecks
       ? role === "reviewer" ? run.verification?.setup : undefined
       : this.host.config.projects.find(project => project.id === run.projectId)!.team!.setup;
@@ -509,6 +512,7 @@ export class TeamLauncher {
         ? `Repository graph checkpoint: available at ${graph.graphPath} for exact checkout head ${member.baseCommit}. This code-only Graphify artifact is advisory; verify relevant claims against source files. Do not treat it as approval or permission.`
         : `Repository graph checkpoint: unavailable for exact checkout head ${member.baseCommit}${graph.reason ? ` (${graph.reason})` : graph.head ? `; last successful artifact is for a different head and must be treated as stale` : ""}. Search the checkout source directly. Graph refresh status is advisory and does not affect permissions or approval.`);
     }
+    return { cwd, pins };
   }
   private preparesOnSprite(stored: Stored, sprites: NonNullable<TeamServiceOptions["sprites"]>, task: TeamTask): boolean {
     const { run } = stored;
@@ -531,21 +535,20 @@ export class TeamLauncher {
     run.status = activeStageForRole("implementer");
     this.host.operation(stored, "member", async signal => {
       this.host.assertRunPath(stored, run.workspace);
-      const children = new AbortController(), relay = () => children.abort(), failures: unknown[] = [], cwds: string[] = [];
+      const children = new AbortController(), relay = () => children.abort(), failures: unknown[] = [], prepared: PreparedWorkspace[] = [];
       if (signal.aborted) relay(); else signal.addEventListener("abort", relay, { once: true });
       try {
-        await Promise.all(drafts.map(async ({ member, promptDraft }, index) => {
+        await Promise.all(drafts.map(async ({ task, member, promptDraft }, index) => {
           try {
             const cwd = await prepareMemberWorkspace(run.workspace, member.memberId, member.baseCommit, this.host.config.teams?.commandPrefix, children.signal, { readOnly: false });
             this.host.assertRunPath(stored, cwd);
-            await this.finishMemberWorkspace(stored, member, "implementer", cwd, children.signal, promptDraft);
-            cwds[index] = cwd;
+            prepared[index] = await this.finishMemberWorkspace(stored, member, "implementer", cwd, children.signal, promptDraft, task);
           } catch (error) { failures.push(error); children.abort(); }
         }));
         if (failures.length) throw failures[0];
-        return cwds;
+        return prepared;
       } finally { signal.removeEventListener("abort", relay); }
-    }, cwds => drafts.forEach(({ task, member, promptDraft }, index) => this.commitMember(stored, member, promptDraft, cwds[index], task)));
+    }, prepared => drafts.forEach(({ task, member, promptDraft }, index) => this.commitMember(stored, member, promptDraft, prepared[index]!, task)));
   }
   routerInput(run: TeamRun, now = this.host.currentDate()) {
     return { publishHeads: this.host.publishHeadsEnabled(), entryTools: entryToolsFor(run, "implementer"), objectiveDigest: objectivePromptOf(run), codeMode: memberCodeModeExpected(this.host.config),

@@ -7,6 +7,7 @@ import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { applyOwnerOps } from "../packages/host/src/objective-ops.js";
 import { commandDigest } from "../packages/host/src/objective-input.js";
 import type { SearchState } from "../packages/host/src/search-engine.js";
 import { SpriteMemberWork } from "../packages/host/src/sprites/member-work.js";
@@ -37,18 +38,19 @@ function integrationState(cwd: string) {
   };
 }
 
-async function fixture(t: TestContext, mode: SearchState["mode"] = "live", integrate = false, arm = mode === "live") {
+async function fixture(t: TestContext, mode: SearchState["mode"] = "live", integrate = false, arm = mode === "live", configured?: (root: string) => TeamCommand) {
   const f = schedulerFixture();
   const { run, config } = f;
   const { workspace } = run;
   const root = dirname(workspace);
   const log = join(root, "executions");
-  const check = { command: process.execPath, args: ["-e", `
+  const check = configured?.(root) ?? { command: process.execPath, args: ["-e", `
     const fs = require("node:fs");
     const git = (...args) => require("node:child_process").execFileSync("git", args, { encoding: "utf8" }).trim();
     fs.appendFileSync(process.argv[1], git("rev-parse", "HEAD") + "\\n");
     process.exit(!git("remote") && fs.readFileSync("value", "utf8") === "correct" ? 0 : 1);
   `, log] };
+  config.projects[0]!.team = { checks: [check] };
   writeFileSync(join(workspace, "value"), "base");
   writeFileSync(join(workspace, "gate"), "pinned");
   git(workspace, "add", "value", "gate");
@@ -83,7 +85,7 @@ async function fixture(t: TestContext, mode: SearchState["mode"] = "live", integ
       void perform(new AbortController().signal).then(complete).catch(error => events.emit("error", error));
     },
     recordIntegrated: (_holder, member, _task, data) => events.emit("integrated", member.memberId, data),
-    activeWorkerCount: () => 0, freeSessionSlots: () => 0, requiredChecks: () => [check],
+    activeWorkerCount: () => 0, freeSessionSlots: () => 0, requiredChecks: () => config.projects[0]!.team?.checks,
     assertRunPath: (_holder, path) => { assertTeamPath(root, path); return config.teams!.workspaceDir; },
     enqueue: (_id, work) => Promise.resolve().then(work), block: (_holder, error) => events.emit("error", error),
     save: () => { if (search().state === "abandoned") events.emit("gate", "abandoned"); },
@@ -131,7 +133,7 @@ for (const [fault, command, reason] of [
     'require("node:fs").writeFileSync("value", "edited"); setTimeout(() => {}, 15000)'] }, "base-timeout"],
 ] satisfies [string, TeamCommand, string][]) {
   test(`a base gate cannot arm a live search after a ${fault}`, async t => {
-    const { f, baseCommit, search, gate, copies } = await fixture(t, "live", false, false);
+    const { f, baseCommit, search, gate, copies } = await fixture(t, "live", false, false, () => command);
     f.config.teams!.checkMinutes = 2 / 60;
     await gate(baseCommit, undefined, command);
     assert.deepEqual([search().state, search().endReason, search().armedAt], ["abandoned", reason, undefined]);
@@ -189,8 +191,10 @@ function moveResult(member: TeamMember) {
 }
 
 test("a later integration and a moved result ref cannot replace the original candidate", async t => {
-  const { workspace, run, baseCommit, good, capture, gate, copies, executions } = await fixture(t);
+  const { workspace, run, baseCommit, good, capture, gate, copies, executions, goal, check } = await fixture(t);
   const commit = await capture(good);
+  goal.objectiveRecord = applyOwnerOps(goal.objectiveRecord, { version: goal.objectiveRecord.version, ops: [{ op: "criterion.retire", id: "c1" }] },
+    { configured: [check], requestId: randomUUID(), at: run.updatedAt });
   run.headCommit = advanceIntegration(workspace);
   moveResult(good);
   const before = integrationState(workspace);
@@ -234,7 +238,7 @@ test("measurement checks the original member tree even when integration cherry-p
   assert.deepEqual(copies(), []);
 });
 
-for (const fault of ["missing object", "wrong tree", "extra parent", "wrong member", "stale revision", "wrong workspace", "mode-only pin drift", "stale criterion version"]) {
+for (const fault of ["missing object", "wrong tree", "extra parent", "wrong member", "stale revision", "wrong workspace", "mode-only pin drift", "stale criterion version", "unavailable goal version", "unconfigured check", "substituted command"]) {
   test(`the host abandons a candidate with ${fault} before setup and records no check failure`, async t => {
     const { f, workspace, root, baseCommit, good, bad, search, capture, gate, copies, executions, check } = await fixture(t);
     const captured = await capture(good);
@@ -260,10 +264,13 @@ for (const fault of ["missing object", "wrong tree", "extra parent", "wrong memb
       assert.equal(git(good.cwd, "rev-parse", contestant.commit + ":gate"), git(workspace, "rev-parse", baseCommit + ":gate"));
     }
     if (fault === "stale criterion version") f.run.tasks[0]!.criterionRefs!.objectiveVersion++;
+    if (fault === "unavailable goal version") f.run.tasks[0]!.criterionRefs!.objectiveVersion = ++f.run.goal!.record!.version;
+    if (fault === "unconfigured check") f.config.projects[0]!.team!.checks = [];
     if (fault === "stale revision") good.revision++;
     if (fault === "wrong workspace") good.cwd = workspace;
     const before = integrationState(workspace);
-    assert.equal(await gate(contestant.commit!, fault === "wrong member" ? bad : good), "abandoned");
+    const command = fault === "substituted command" ? { command: process.execPath, args: ["-e", "process.exit(0)"] } : check;
+    assert.equal(await gate(contestant.commit!, fault === "wrong member" ? bad : good, command), "abandoned");
     assert.equal(search().contestants[0]!.gate, undefined);
     assert.equal(search().widened, undefined);
     assert.equal(existsSync(marker), false);
@@ -319,18 +326,23 @@ test("verification cleanup refuses a different configured root", async t => {
 
 for (const prefixed of [false, true]) {
   test(`stopping a gate removes its checkout after exit and lets a sibling gate finish (prefix ${prefixed})`, async t => {
-    const { f, run, host, root, baseCommit, search, good, capture, gate, copies } = await fixture(t);
+    const { f, run, host, root, baseCommit, search, good, capture, gate, copies, check } = await fixture(t, "live", false, true, dir => ({
+      command: process.execPath, args: ["-e", `
+        const fs = require("node:fs");
+        if (fs.readFileSync("value", "utf8") === "base") process.exit(fs.existsSync(process.argv[1]) ? 0 : 1);
+        fs.writeFileSync(process.argv[1], String(process.pid));
+        setTimeout(() => process.exit(1), 15000);
+      `, join(dir, "running")],
+    }));
     const commit = await capture(good);
     if (prefixed) f.config.teams!.commandPrefix = sameAccountPrefix(root);
     const sibling = { ...search(), id: randomUUID(), state: "admitting" as const, base: undefined };
     run.searches!.push(sibling);
     const marker = join(root, "running");
-    const hold = { command: process.execPath, args: ["-e",
-      'require("node:fs").writeFileSync(process.argv[1], String(process.pid)); setTimeout(() => process.exit(1), 15000)', marker] };
-    host.runCheckCommand(f, search(), hold, commit, good.memberId);
+    host.runCheckCommand(f, search(), check, commit, good.memberId);
     await waitFor(() => existsSync(marker));
     const pid = Number(readFileSync(marker, "utf8"));
-    const other = gate(baseCommit, undefined, { command: process.execPath, args: ["-e", "process.exit(0)"] }, sibling);
+    const other = gate(baseCommit, undefined, check, sibling);
     host.stopOperations(f, search());
     assert.equal(await other, "pass");
     await waitFor(() => copies().length === 0);
@@ -354,18 +366,21 @@ for (const prefixed of [false, true]) {
 }
 
 test("a command that leaves a process using its checkout cannot pass or lose that directory", async t => {
-  const { root, good, capture, gate, copies, notices } = await fixture(t);
-  const commit = await capture(good);
-  const release = join(root, "release"), done = join(root, "done");
   const child = `
     const fs = require("node:fs");
     setInterval(() => { if (fs.existsSync(process.argv[1])) { fs.writeFileSync(process.argv[2], process.cwd()); process.exit(); } }, 20);
     setTimeout(() => process.exit(), 15000);
   `;
-  const command = { command: process.execPath, args: ["-e",
-    'require("node:child_process").spawn(process.execPath, ["-e", ...process.argv.slice(1)], { stdio: "ignore" }).unref()', child, release, done] };
+  const { root, good, capture, gate, copies, notices } = await fixture(t, "live", false, true, dir => ({
+    command: process.execPath, args: ["-e", `
+      if (require("node:fs").readFileSync("value", "utf8") === "base") process.exit(1);
+      require("node:child_process").spawn(process.execPath, ["-e", ...process.argv.slice(1)], { stdio: "ignore" }).unref();
+    `, child, join(dir, "release"), join(dir, "done")],
+  }));
+  const commit = await capture(good);
+  const release = join(root, "release"), done = join(root, "done");
   try {
-    await assert.rejects(gate(commit, good, command), CommandStopUnconfirmed);
+    await assert.rejects(gate(commit, good), CommandStopUnconfirmed);
     assert.equal(copies().length, 1);
     assert.ok(notices.some(text => text.includes(`verification/${copies()[0]} because process `) && !text.includes(root)));
   } finally {

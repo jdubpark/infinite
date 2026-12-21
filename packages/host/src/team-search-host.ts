@@ -3,6 +3,8 @@ import { rm } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { isOpen, type GateOutcome, type SearchState } from "./search-engine.js";
+import { commandDigest } from "./objective-input.js";
+import { readSearchPins, searchPinsHold, type SearchPins } from "./team-search-pins.js";
 import { commitId, teamRunDirectory } from "./team-kernel.js";
 import { newWitness, operationCensus, readProcessTable, recordCommand, type ProcessIdentity, type ProcessWitness } from "./process-census.js";
 import { ANCHOR_SETTLE_MS } from "./team-command-fence.js";
@@ -191,24 +193,49 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
       const timeoutMs = (adapter.config.teams?.checkMinutes ?? 60) * 60000;
       const prefix = adapter.prefixFor(run);
       const setup = setupCommandFor(run);
+      const check = structuredClone(command);
+      const digest = commandDigest(check);
+      const revision = run.revision;
+      const { id, criterionId, decisionKey, baseCommit, mode } = search;
+      let candidate: ReturnType<typeof gateCandidate> | undefined;
+      const target = () => {
+        const current = run.searches?.find(item => item.id === id);
+        const tasks = run.tasks.filter(task => task.id === decisionKey && task.revision === revision);
+        const task = tasks[0];
+        if (!current || !isOpen(current) || run.revision !== revision || current.decisionKey !== decisionKey ||
+            current.baseCommit !== baseCommit || current.criterionId !== criterionId || current.command !== digest ||
+            current.mode !== mode || tasks.length !== 1 || !task) return;
+        if (memberId !== undefined) {
+          try {
+            const latest = gateCandidate(run, current, memberId, commit);
+            if (!candidate || latest.cwd !== candidate.cwd || latest.tree !== candidate.tree) return;
+          } catch { return; }
+        }
+        const resolved = adapter.runtime().resolveTaskCriterion(holder, task);
+        if (resolved?.criterion.id === criterionId && resolved.criterion.check.kind === "command" &&
+            resolved.criterion.check.command === digest) return resolved;
+      };
 
       void (async () => {
-        const { workspace } = run, { baseCommit } = search;
+        const { workspace } = run;
         const root = teamRunDirectory(workspace);
         const witness = newWitness();
         let earlier: ProcessIdentity[] | undefined;
         let destination: string | undefined;
         let outcome: GateOutcome = "setup-failed";
-        let stage: "identity" | "setup" | "command" = "identity";
+        let stage: "identity" | "pins" | "setup" | "command" = "identity";
+        let pins: SearchPins | undefined;
+        const stillPinned = () => searchPinsHold(target(), commit, pins);
         let blocked: unknown;
         let holdReason: string | undefined;
         let interrupted = false;
         let ms: number;
         try {
           adapter.assertRunPath(holder, workspace);
-          const candidate = memberId === undefined ? undefined : gateCandidate(run, search, memberId, commit);
+          candidate = memberId === undefined ? undefined : gateCandidate(run, search, memberId, commit);
           if (!candidate && commit !== baseCommit)
             throw new TeamError(409, "invalid-search-base", "The gate needs the recorded search base.");
+          const resolved = target();
           earlier = (await readProcessTable()).rows.map(({ pid, start }) => ({ pid, start }));
           const verification = await prepareVerificationWorkspace(workspace, randomUUID(), baseCommit, prefix, controller.signal, path => {
             adapter.assertRunPath(holder, path);
@@ -220,6 +247,9 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
             await assertSearchMemberWorkspace(root, candidate.cwd, prefix, controller.signal);
             await checkoutVerificationCandidate(verification, candidate.cwd, commit, candidate.tree, prefix, controller.signal);
           }
+          stage = "pins";
+          if (resolved) pins = await readSearchPins(resolved, verification.workspace, commit, prefix, controller.signal);
+          if (!stillPinned()) throw new TeamError(409, "invalid-search-pins", "The gate could not verify its pinned criterion.");
           const parent = commandScope.getStore();
           const execute = async (step: TeamCommand) => {
             const result = await commandScope.run({
@@ -245,8 +275,9 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
               stage = "command";
             }
           } else stage = "command";
+          if (stage === "command" && setup && !stillPinned()) stage = "pins";
           if (stage === "command" && !controller.signal.aborted) {
-            const result = await execute(command);
+            const result = await execute(check);
             if (result.interrupted) outcome = "timeout";
             else if (!controller.signal.aborted && result.exitCode !== null) {
               await assertMemberReadOnly(verification.workspace, commit, prefix, controller.signal, "verification");
@@ -277,7 +308,12 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
           }
           if (controller.signal.aborted) return;
           if (stage === "identity" && memberId !== undefined) return abandonCandidate(holder, search);
-          adapter.runtime().onGateCompleted(holder, search.id, { outcome, ms, ...(memberId ? { memberId } : {}) });
+          if (stage === "pins" || (stage !== "identity" && !stillPinned())) {
+            adapter.event(holder, "The host could not verify the pinned search check. It abandoned the search.");
+            adapter.runtime().dispatchEvent(holder, id, { kind: "halt", reason: "block" });
+            return;
+          }
+          adapter.runtime().onGateCompleted(holder, id, { outcome, ms, ...(memberId ? { memberId } : {}) });
         });
       })().catch(() => {}).finally(() => {
         untrack();

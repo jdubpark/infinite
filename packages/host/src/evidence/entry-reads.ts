@@ -1,3 +1,4 @@
+import type { SearchAuthor } from "../team-search-visibility.js";
 import type { TeamRole } from "../team-types.js";
 import { canonicalJson } from "./crypto.js";
 import { ADDRESSED_ENTRY_KINDS, ADDRESSED_KIND_SQL, type EntryAuthorRole, type EntryHead, type EntryKind, type MemberEntry, type MemberHead, type MemberList } from "./entry-types.js";
@@ -19,9 +20,27 @@ export type EntryDigest =
 
 const COLUMNS = "seq, entry_id, at, kind, author, authority, author_member_id, state, body_bytes, supersedes, encrypted_head";
 const VISIBLE = "run_id=? AND scope='run' AND state!='withdrawn'";
-export const ACTIVE_SCAN_SQL = `SELECT ${COLUMNS} FROM entries WHERE run_id=? AND scope='run' AND state='active' AND kind IN (${ADDRESSED_KIND_SQL}) ORDER BY seq DESC LIMIT ?`;
-export const RUN_SCAN_SQL = `SELECT ${COLUMNS}, scope FROM entries WHERE run_id=? AND seq > ? ORDER BY seq LIMIT ?`;
-export const TASK_SCAN_SQL = `SELECT ${COLUMNS}, scope FROM entries WHERE run_id=? AND task_key=? AND seq > ? ORDER BY seq LIMIT ?`;
+const activeScan = (filter = "") => `SELECT ${COLUMNS} FROM entries WHERE run_id=? AND scope='run' AND state='active' AND kind IN (${ADDRESSED_KIND_SQL})${filter} ORDER BY seq DESC LIMIT ?`;
+const runScan = (filter = "") => `SELECT ${COLUMNS}, scope FROM entries WHERE run_id=? AND seq > ?${filter} ORDER BY seq LIMIT ?`;
+const taskScan = (filter = "") => `SELECT ${COLUMNS}, scope FROM entries WHERE run_id=? AND task_key=? AND seq > ?${filter} ORDER BY seq LIMIT ?`;
+export const ACTIVE_SCAN_SQL = activeScan();
+export const RUN_SCAN_SQL = runScan();
+export const TASK_SCAN_SQL = taskScan();
+
+export function privateEntryFilter(authors: readonly SearchAuthor[], viewer?: string, prefix = ""): { sql: string; params: (string | number)[] } {
+  const params: (string | number)[] = [];
+  const clauses = authors.map(author => {
+    params.push(author.memberId);
+    let revision = "";
+    if (author.revision !== undefined) {
+      params.push(author.revision);
+      revision = ` AND ${prefix}revision=?`;
+    }
+    const kind = author.revision !== undefined && author.memberId === viewer ? ` AND ${prefix}kind='report'` : "";
+    return `(${prefix}author_member_id=?${revision}${kind})`;
+  });
+  return { sql: clauses.length ? ` AND (${prefix}author_member_id IS NULL OR NOT (${clauses.join(" OR ")}))` : "", params };
+}
 const ADDRESSED_KINDS: ReadonlySet<string> = new Set(ADDRESSED_ENTRY_KINDS);
 
 type ScannedRow = EntryRow & { scope: string };
@@ -89,8 +108,9 @@ export function pathsOverlap(a: readonly string[], b: readonly string[]): boolea
   return a.some(x => b.some(y => x === y || y.startsWith(`${x}/`) || x.startsWith(`${y}/`)));
 }
 
-export function addressedHeads(db: EvidenceDb, scope: MemberScope): { heads: MemberHead[]; unreadable: number; capped: boolean } {
-  const rows = db.all<EntryRow>(ACTIVE_SCAN_SQL, scope.runId, MEMBER_SCAN_ROWS);
+export function addressedHeads(db: EvidenceDb, scope: MemberScope, authors: readonly SearchAuthor[] = []): { heads: MemberHead[]; unreadable: number; capped: boolean } {
+  const filter = privateEntryFilter(authors, scope.memberId);
+  const rows = db.all<EntryRow>(activeScan(filter.sql), scope.runId, ...filter.params, MEMBER_SCAN_ROWS);
   let unreadable = 0;
   const opened: MemberHead[] = [];
   for (const row of rows) {
@@ -143,9 +163,10 @@ export function listForMember(
   scope: MemberScope,
   query: MemberListQuery | undefined,
   scanRows: number = MEMBER_SCAN_ROWS,
+  authors: readonly SearchAuthor[] = [],
 ): MemberList {
   if (query === undefined || Object.keys(query).length === 0) {
-    const addressed = addressedHeads(db, scope);
+    const addressed = addressedHeads(db, scope, authors);
     const usable = withoutOversized(addressed.heads, MEMBER_LIST_BYTES, head => JSON.stringify(head));
     return fitHeads(usable.heads, MEMBER_LIST_LIMIT, MEMBER_LIST_BYTES, value => JSON.stringify(value), (taken, more) => ({
       notice: ENTRY_NOTICE,
@@ -155,9 +176,10 @@ export function listForMember(
     }));
   }
   const since = query.since ?? 0;
+  const filter = privateEntryFilter(authors, scope.memberId);
   const fetched = query.taskId === undefined
-    ? db.all<ScannedRow>(RUN_SCAN_SQL, scope.runId, since, scanRows + 1)
-    : db.all<ScannedRow>(TASK_SCAN_SQL, scope.runId, db.index("task", query.taskId), since, scanRows + 1);
+    ? db.all<ScannedRow>(runScan(filter.sql), scope.runId, since, ...filter.params, scanRows + 1)
+    : db.all<ScannedRow>(taskScan(filter.sql), scope.runId, db.index("task", query.taskId), since, ...filter.params, scanRows + 1);
   const capped = fetched.length > scanRows;
   const scanned = capped ? fetched.slice(0, scanRows) : fetched;
   const scannedSeq = scanned.length > 0 ? scanned[scanned.length - 1].seq : since;
@@ -208,11 +230,13 @@ export function listForMember(
   return answer(taken, cursor);
 }
 
-export function getForMember(db: EvidenceDb, scope: MemberScope, entryId: string): MemberEntry | "too-large" | undefined {
+export function getForMember(db: EvidenceDb, scope: MemberScope, entryId: string, authors: readonly SearchAuthor[] = []): MemberEntry | "too-large" | undefined {
+  const filter = privateEntryFilter(authors, scope.memberId);
   const row = db.get<EntryRow & { encrypted_body: string | null }>(
-    `SELECT ${COLUMNS}, encrypted_body FROM entries WHERE ${VISIBLE} AND entry_id=?`,
+    `SELECT ${COLUMNS}, encrypted_body FROM entries WHERE ${VISIBLE} AND entry_id=?${filter.sql}`,
     scope.runId,
     entryId,
+    ...filter.params,
   );
   if (row === undefined || row.encrypted_body === null) return undefined;
   if (row.body_bytes > MAX_SERVED_BODY_BYTES) return "too-large";
@@ -221,9 +245,10 @@ export function getForMember(db: EvidenceDb, scope: MemberScope, entryId: string
   return { notice: ENTRY_NOTICE, head: memberHeadOf(db, row), body };
 }
 
-export function supersedeTarget(db: EvidenceDb, scope: MemberScope, entryId: string):
+export function supersedeTarget(db: EvidenceDb, scope: MemberScope, entryId: string, authors: readonly SearchAuthor[] = []):
   { kind: EntryKind; author: EntryHead["author"]; authorMemberId?: string; taskId?: string } | undefined {
-  const row = db.get<EntryRow>(`SELECT ${COLUMNS} FROM entries WHERE ${VISIBLE} AND entry_id=?`, scope.runId, entryId);
+  const filter = privateEntryFilter(authors, scope.memberId);
+  const row = db.get<EntryRow>(`SELECT ${COLUMNS} FROM entries WHERE ${VISIBLE} AND entry_id=?${filter.sql}`, scope.runId, entryId, ...filter.params);
   if (row === undefined) return undefined;
   const head = memberHeadOf(db, row);
   return {

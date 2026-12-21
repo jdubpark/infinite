@@ -76,7 +76,7 @@ test("a replacement worker keeps entry receipts and per-attempt post and read li
   assert.ok(recovered);
   const route = createEntryRoute({
     team, history: recovered.entries, running: () => true, reported: () => false, own: () => ({ token: "", url: "" }),
-    reader: () => assert.fail("Unexpected read"), append: () => assert.fail("Unexpected post"),
+    reader: () => assert.fail("Unexpected read"), readRun: () => assert.fail("Unexpected run read"), append: () => assert.fail("Unexpected post"),
   });
   assert.deepEqual(route.handle(post(0)), { entry: { entryId: post(0).requestId, state: "pending" } });
   assert.throws(() => route.handle(post(MAX_ATTEMPT_POSTS)), /entry-post-limit/);

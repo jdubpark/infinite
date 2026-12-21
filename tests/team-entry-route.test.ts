@@ -14,7 +14,9 @@ import { egressCredential } from "../packages/host/src/egress.js";
 import { mintGithubGrant } from "../packages/host/src/github-grants.js";
 import { HookPayloadError, type HookReply } from "../packages/host/src/hooks.js";
 import { ENTRY_REFUSALS, MAX_ATTEMPT_POSTS, createEntryRoute } from "../packages/host/src/team-entry-route.js";
+import { readEntryRun } from "../packages/host/src/team-search-visibility.js";
 import type { TeamAssignment, TeamMember, TeamRun, TeamTask } from "../packages/host/src/team-types.js";
+import { writeSealed } from "../packages/host/src/vault.js";
 import { addLiveSearch, SEARCH_MARKERS } from "./fixtures/search-visibility-run.js";
 import { hostEntryIds, hostEntryRun } from "./fixtures/host-entry-run.js";
 
@@ -38,7 +40,8 @@ type World = {
   path: string;
   key: Buffer;
   readers: EvidenceReader[];
-  harness: (member: TeamMember, options?: { entryTools?: boolean }) => Harness;
+  harness: (member: TeamMember, options?: { entryTools?: boolean; sealed?: boolean }) => Harness;
+  save: () => void;
   close: () => void;
 };
 
@@ -120,7 +123,7 @@ function world(options: { checkOutput?: string } = {}): World {
   if (launchSeq === undefined) throw new Error("no launch mark");
   assert.equal(board.recordLaunch(run, memberOf(run, hostEntryIds.implA), { ...SIZES, launchSeq }), true);
   const readers: EvidenceReader[] = [];
-  const harness = (member: TeamMember, harnessOptions: { entryTools?: boolean } = {}): Harness => {
+  const harness: World["harness"] = (member, harnessOptions = {}) => {
     const reader = new EvidenceReader({ databasePath: path, vaultKey: key, modules: { blackboard: BLACKBOARD_READ_VERSION } });
     readers.push(reader);
     const appended: Appended[] = [];
@@ -133,11 +136,12 @@ function world(options: { checkOutput?: string } = {}): World {
       ...(member.taskId === undefined ? {} : { taskId: member.taskId }),
       ...(harnessOptions.entryTools === false ? {} : { entryTools: true as const }),
     };
+    const sessionId = member.sessionId;
     const entry = createEntryRoute({
       team: assignment,
       own: () => ({ token: TOKEN, url: URL_OWN, credentials: [ISSUED] }),
       reader: () => reader,
-      readRun: () => run,
+      readRun: harnessOptions.sealed ? () => readEntryRun(root, key, assignment, sessionId) : () => run,
       running: () => flags.running,
       reported: () => flags.reported,
       append: (type, data) => { appended.push({ type, data }); },
@@ -146,6 +150,7 @@ function world(options: { checkOutput?: string } = {}): World {
   };
   return {
     store, board, run, path, key, readers, harness,
+    save: () => writeSealed(join(root, "teams", `${run.id}.sealed`), key, `team:${run.id}`, { run }),
     close: () => {
       for (const reader of readers) reader.close();
       store.close();
@@ -376,6 +381,28 @@ test("a forged or replaced binding is refused", () => {
 });
 
 
+test("the worker checks the sealed assignment on each read even with search off", () => {
+  const w = world();
+  try {
+    const member = memberOf(w.run, hostEntryIds.implA);
+    const h = w.harness(member, { sealed: true });
+    const request = listRequest(member);
+    const unavailable = () => assert.deepEqual(refused(h, request), { status: 503, text: ENTRY_REFUSALS["entry-unavailable"] });
+    unavailable();
+    w.run.revision = member.revision;
+    w.save();
+    assert.ok(h.handle(request).entry);
+    const session = member.sessionId;
+    member.sessionId = randomUUID();
+    w.save();
+    unavailable();
+    member.sessionId = session;
+    w.run.revision++;
+    w.save();
+    unavailable();
+  } finally { w.close(); }
+});
+
 test("entry reads and launch digests exclude both search contestants before integration and retain only the winner afterward", () => {
   const w = world();
   try {
@@ -388,7 +415,9 @@ test("entry reads and launch digests exclude both search contestants before inte
     const primaryHandoff = ingestPost(w.board, w.run, primary, handoff(SEARCH_MARKERS.primary));
     const challengerHandoff = ingestPost(w.board, w.run, challenger, handoff(SEARCH_MARKERS.challenger));
     const ordinary = ingestPost(w.board, w.run, observer, finding("ordinary evidence"));
-    const h = w.harness(observer);
+    w.run.revision = observer.revision;
+    w.save();
+    const h = w.harness(observer, { sealed: true });
     const p = w.harness(primary);
     assert.equal(w.board.mirror(w.run), true);
     const page = () => h.handle(listRequest(observer, { kinds: ["finding"], since: mark, limit: 1 }));
@@ -408,11 +437,14 @@ test("entry reads and launch digests exclude both search contestants before inte
     w.run.searches![0].state = "resolved";
     w.run.searches![0].winner = challenger.memberId;
     task.memberId = challenger.memberId;
+    w.save();
     expectPublic(false);
     task.status = "integrated";
     task.commit = "e".repeat(40);
     task.summary = SEARCH_MARKERS.challenger;
     assert.equal(w.board.mirror(w.run), true);
+    hidden(second);
+    w.save();
     expectPublic(true);
     hidden(first);
     hidden(primaryHandoff);

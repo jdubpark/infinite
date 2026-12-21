@@ -43,7 +43,10 @@ test("owner delegation covers one workspace or all, ends on an owner regroup als
     assert.equal((await host.fetchApi("/permissions/revocations", "controller", { requestId: randomUUID(), workspaceId: shopWorkspace })).status, 403);
     assert.equal((await host.fetchApi("/permissions/status", "viewer")).status, 403);
     assert.equal((await host.fetchApi("/permissions/status", null)).status, 401);
-    assert.equal((await host.fetchApi("/permissions/status", "controller")).status, 200, "controllers may read the status");
+    const controllerStatus = await host.fetchApi("/permissions/status", "controller");
+    assert.equal(controllerStatus.status, 200, "controllers may read the status");
+    assert.equal("savedProjectGrants" in controllerStatus.body, false);
+    assert.equal((await host.fetchApi("/permissions/status", "owner")).body.savedProjectGrants, 0);
     const login = await fetch(`${host.origin}/api/login`, {
       method: "POST", headers: { "Content-Type": "application/json", Origin: host.origin }, body: JSON.stringify({ token: host.tokens.owner }),
     });
@@ -70,6 +73,7 @@ test("owner delegation covers one workspace or all, ends on an owner regroup als
     assert.deepEqual(projectStates(first.body.views[0]), ["covered"]);
     const status = await host.fetchApi("/permissions/status", "owner");
     assert.equal(status.status, 200, JSON.stringify(status.body));
+    assert.equal(status.body.savedProjectGrants, 1);
     assert.equal(viewOf(status.body.workspaces, shopWorkspace)?.state, "delegated");
     assert.equal(viewOf(status.body.workspaces, webWorkspace)?.state, "not-delegated");
     assert.deepEqual(projectStates(viewOf(status.body.workspaces, webWorkspace)), ["not-covered"]);

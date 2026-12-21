@@ -172,6 +172,8 @@ export function createClientApi(config: ClientConfig, clientId = randomUUID()): 
       let guidance: string;
       if (code === "remote-endpoint-denied") {
         guidance = DIRECT_REQUIRED;
+      } else if (code === "permission-pilot-blocked" && response.status === 409 && method === "POST" && path === "/permissions/replays") {
+        guidance = detailMessage ?? "Run infinite permissions status to check the reviewers.";
       } else if (code === "sync-failed" || code === "apply-failed") {
         guidance = detailMessage ?? "Inspect the cloud project sync status before retrying.";
       } else if (code === "sync-in-progress") {

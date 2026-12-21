@@ -60,7 +60,7 @@ export function registerPermissionAgentRoutes(app: express.Express, deps: {
     const body = replayBodySchema.parse(req.body);
     const started = await deps.jobs.start(body.requestId, "pilot" in body ? "pilot" : body.set);
     if ("error" in started) {
-      if (started.error === "blocked") return res.status(409).json({ error: started.reasons.join(" ") });
+      if (started.error === "blocked") return res.status(409).json({ code: "permission-pilot-blocked", error: started.reasons.join(" ") });
       if (started.error === "conflict") return res.status(409).json({ error: "This request ID already started a replay of another set." });
       if (started.error === "busy") return res.status(409).json({ error: "A replay is already running on this host." });
       return unavailable(res);

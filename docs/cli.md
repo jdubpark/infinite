@@ -220,6 +220,12 @@ team has its own block, and solo sessions share one. Standing goals (`◎`) and
 routines (`↻`) follow as text rows. Blocks that need you sort first, followed
 by blocks that have a fault or are blocked.
 
+A team stays on the home screen until it is cancelled, ready for review,
+merged, or has no change, even when all its members have stopped. A blocked or
+paused team shows the host's reason as its note. A held team that waits on you
+sorts with the blocks that need you. When no member seat already shows the wait,
+the hold word is followed by `needs you`, such as `blocked · needs you`.
+
 A team block starts with one title row. The row holds a trunk mark (`┃`) that
 is red when the team needs you, the title, and the stage track with the current
 stage in bold. Hold and closing words such as `needs input` follow the track.

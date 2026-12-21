@@ -172,7 +172,7 @@ const agentName = (agent: Agent) => {
 };
 
 type Concern = {
-  agents: readonly Agent[]; ask?: string; decision?: SwarmDecision; waiting: number; reasons: readonly SwarmWaitReason[]; blocked: boolean; quiet?: string;
+  agents: readonly Agent[]; ask?: string; decision?: SwarmDecision; waiting: number; reasons: readonly SwarmWaitReason[]; blocked: boolean; quiet?: string; held?: string;
 };
 type Asks = (owner: SwarmDecision["owner"], ownerId: string) => SwarmDecision | undefined;
 
@@ -187,7 +187,7 @@ function asksOf(snapshot: SwarmSnapshot): Asks {
   };
 }
 
-function settle({ agents, ask, decision, waiting, reasons, blocked, quiet }: Concern, role: string): Pick<SwarmStop, "urgency" | "note" | "decision"> {
+function settle({ agents, ask, decision, waiting, reasons, blocked, quiet, held }: Concern, role: string): Pick<SwarmStop, "urgency" | "note" | "decision"> {
   const reason = (...kinds: string[]) => {
     const found = reasons.find(item => clean(item.summary) && (!kinds.length || kinds.includes(item.kind)));
     return found ? clean(found.summary) : undefined;
@@ -196,26 +196,30 @@ function settle({ agents, ask, decision, waiting, reasons, blocked, quiet }: Con
   const faults = agents.filter(agent => agent.state === "fault");
   if (ask !== undefined || decision) {
     const mine = decision && (role === "owner" || (role === "controller" && decision.owner === "team")) ? decision : undefined;
-    return { urgency: 0, decision: mine, note: decision?.question || ask || "A decision is waiting for an answer." };
+    return { urgency: 0, decision: mine, note: held || decision?.question || ask || "A decision is waiting for an answer." };
   }
   if (waiting > 0 || asking) {
     const fallback = asking ? `${agentName(asking)} is waiting for you in its session.` : quiet ?? "Waiting for your input.";
-    return { urgency: 0, note: reason("owner-decision", "provider-prompt") ?? fallback };
+    return { urgency: 0, note: held ?? reason("owner-decision", "provider-prompt") ?? fallback };
   }
   if (faults.length) return { urgency: 1, note: `Fault: ${agentName(faults[0]!)}${faults.length > 1 ? ` and ${faults.length - 1} more` : ""}` };
-  if (blocked) return { urgency: 1, note: reason() ?? quiet ?? "Blocked." };
-  return { urgency: 2, note: reason() ?? quiet };
+  if (blocked) return { urgency: 1, note: held ?? reason() ?? quiet ?? "Blocked." };
+  return { urgency: 2, note: held ?? reason() ?? quiet };
 }
 
 function branchOf(unit: Unit, team: SwarmTeamRecord | undefined, order: ReadonlyMap<string, number>, now: number, role: string, asks: Asks): SwarmBranch {
   const agents = [...unit.agents, ...unit.side];
   const open = team && unit.waiting > 0 ? team.decisions.find(decision => decision.revision === team.revision && !decision.answer) : undefined;
-  const rest = unit.terminal ? TERMINAL_WORDS[unit.terminal] : unit.hold ? HOLD_WORDS[unit.hold] : "";
+  const stopped = unit.hold === "blocked" || unit.hold === "paused";
+  const settled = settle({
+    agents, ask: open && clean(open.question), decision: asks("team", unit.id), waiting: unit.waiting, reasons: unit.waitReasons, blocked: unit.hold === "blocked",
+    held: stopped ? clean(unit.reason) || undefined : undefined,
+  }, role);
+  const hold = unit.hold ? HOLD_WORDS[unit.hold] : "";
+  const unseated = settled.urgency === 0 && !agents.some(agent => agent.state === "needs-you");
+  const rest = unit.terminal ? TERMINAL_WORDS[unit.terminal] : stopped && unseated ? `${hold} · ${STATE_LABEL["needs-you"]}` : hold;
   return {
-    key: `team:${unit.id}`, kind: "team", id: unit.id, title: clean(unit.title), open: { kind: "team", id: unit.id },
-    ...settle({
-      agents, ask: open && clean(open.question), decision: asks("team", unit.id), waiting: unit.waiting, reasons: unit.waitReasons, blocked: unit.hold === "blocked",
-    }, role),
+    key: `team:${unit.id}`, kind: "team", id: unit.id, title: clean(unit.title), open: { kind: "team", id: unit.id }, ...settled,
     unit, branch: clean(team?.branch) || undefined, monkeys: agents.map((agent, index) => toMonkey(agent, order.get(agent.id) ?? index, now)),
     facts: [clean(team?.linear?.issue?.identifier), unit.goalCycle ? `cycle ${unit.goalCycle}` : ""].filter(Boolean), rest,
     cost: money(unit.costUsd, unit.unmeasured),
@@ -239,13 +243,20 @@ export function swarmHome(snapshot: SwarmSnapshot, now: number, role = "owner"):
       ...settle({ ...concern, ask: open && clean(open.question), decision: asks("mission", id), reasons: [] }, role),
     };
   };
+  const heldMissions = new Map(model.held.map(held => [held.id, held]));
+  const heldFact = (held: SwarmModel["held"][number]) => (held.stopReason === "deadline" ? "stopped at time limit" : words(held.status));
+  const heldConcern = (held: SwarmModel["held"][number]) => ({
+    waiting: held.status === "needs-input" ? 1 : 0, blocked: held.status === "blocked", quiet: clean(missions.get(held.id)?.reason) || undefined,
+  });
   const trees: SwarmTree[] = model.live.map((swarm): SwarmTree => {
     if (swarm.kind === "mission") {
       const lead = swarm.coordinator;
+      const held = heldMissions.get(swarm.id);
       return {
         kind: "mission", coordinator: lead && toMonkey(lead, 0, now), ghosts: swarm.ghosts, cost: money(swarm.costUsd, swarm.unmeasured),
-        facts: [plural(swarm.units.length, "team")], branches: swarm.units.map(unit => branchOf(unit, teams.get(unit.id), order, now, role, asks)),
-        stop: missionStop(swarm.id, swarm.title, { agents: lead ? [lead] : [], waiting: 0, blocked: false }),
+        facts: [...(held ? [heldFact(held)] : []), plural(swarm.units.length, "team")],
+        branches: swarm.units.map(unit => branchOf(unit, teams.get(unit.id), order, now, role, asks)),
+        stop: missionStop(swarm.id, swarm.title, { agents: lead ? [lead] : [], ...(held ? heldConcern(held) : { waiting: 0, blocked: false }) }),
       };
     }
     if (swarm.kind === "solo") {
@@ -256,12 +267,12 @@ export function swarmHome(snapshot: SwarmSnapshot, now: number, role = "owner"):
     }
     return { kind: "team", branch: branchOf(swarm.units[0]!, teams.get(swarm.id), order, now, role, asks) };
   });
+  const shown = new Set(model.live.map(swarm => swarm.id));
   for (const held of model.held) {
+    if (shown.has(held.id)) continue;
     trees.push({
-      kind: "mission", branches: [], ghosts: [], cost: "", facts: [held.stopReason === "deadline" ? "stopped at time limit" : words(held.status)],
-      stop: missionStop(held.id, held.title, {
-        agents: [], waiting: held.status === "needs-input" ? 1 : 0, blocked: held.status === "blocked", quiet: clean(missions.get(held.id)?.reason) || undefined,
-      }),
+      kind: "mission", branches: [], ghosts: [], cost: "", facts: [heldFact(held)],
+      stop: missionStop(held.id, held.title, { agents: [], ...heldConcern(held) }),
     });
   }
   const urgency = (tree: SwarmTree) => Math.min(...treeStops(tree).map(stop => stop.urgency));

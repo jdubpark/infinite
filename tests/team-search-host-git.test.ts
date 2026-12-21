@@ -16,6 +16,7 @@ import { createTeamSearchHost } from "../packages/host/src/team-search-host.js";
 import { TeamSearchRuntime } from "../packages/host/src/team-search-runtime.js";
 import type { TeamCommand, TeamMember } from "../packages/host/src/team-types.js";
 import { assertTeamPath, CommandStopUnconfirmed, prepareMemberWorkspace, removeVerificationWorkspace, teamGitArgs, teamGitEnvironment } from "../packages/host/src/team-workspace.js";
+import { bindSearchGoal } from "./fixtures/search-goal.js";
 import { schedulerFixture } from "./fixtures/team-scheduler.js";
 
 function unexpected(): never {
@@ -49,7 +50,8 @@ async function fixture(t: TestContext, mode: SearchState["mode"] = "live", integ
     process.exit(!git("remote") && fs.readFileSync("value", "utf8") === "correct" ? 0 : 1);
   `, log] };
   writeFileSync(join(workspace, "value"), "base");
-  git(workspace, "add", "value");
+  writeFileSync(join(workspace, "gate"), "pinned");
+  git(workspace, "add", "value", "gate");
   git(workspace, "commit", "-qm", "Base");
   const baseCommit = run.baseCommit = run.headCommit = git(workspace, "rev-parse", "HEAD");
   const task = { id: "edit", revision: run.revision, title: "Edit", instructions: "Edit value", paths: ["value"], dependsOn: [], status: "running" as const };
@@ -65,7 +67,7 @@ async function fixture(t: TestContext, mode: SearchState["mode"] = "live", integ
   run.members = [good, bad];
   run.tasks[0]!.memberId = good.memberId;
   run.searches = [{ id: randomUUID(), mode, start: "after-fail", state: "admitting", command: commandDigest(check),
-    decisionKey: task.id, baseCommit, criterionId: "value", contestants: run.members.map(m => ({ memberId: m.memberId, profileId: "worker" })) }];
+    decisionKey: task.id, baseCommit, criterionId: "c1", contestants: run.members.map(m => ({ memberId: m.memberId, profileId: "worker" })) }];
   const search = () => run.searches![0]!;
   const events = new EventEmitter();
   const receive = (name: string) => once(events, name, { signal: AbortSignal.timeout(30_000) });
@@ -81,7 +83,7 @@ async function fixture(t: TestContext, mode: SearchState["mode"] = "live", integ
       void perform(new AbortController().signal).then(complete).catch(error => events.emit("error", error));
     },
     recordIntegrated: (_holder, member, _task, data) => events.emit("integrated", member.memberId, data),
-    activeWorkerCount: () => 0, freeSessionSlots: () => 0, requiredChecks: () => integrate ? [check] : undefined,
+    activeWorkerCount: () => 0, freeSessionSlots: () => 0, requiredChecks: () => [check],
     assertRunPath: (_holder, path) => { assertTeamPath(root, path); return config.teams!.workspaceDir; },
     enqueue: (_id, work) => Promise.resolve().then(work), block: (_holder, error) => events.emit("error", error),
     save: () => { if (search().state === "abandoned") events.emit("gate", "abandoned"); },
@@ -97,7 +99,8 @@ async function fixture(t: TestContext, mode: SearchState["mode"] = "live", integ
       if (integrate || !args[2].memberId) super.onGateCompleted(...args);
       events.emit("gate", args[2].outcome);
     }
-  }(host);
+  }(integrate ? host : { ...host, runCheckCommand: () => {} });
+  const goal = bindSearchGoal(run, runtime, check, { path: "gate", mode: "100644", blob: git(workspace, "rev-parse", "HEAD:gate") });
   t.after(() => { host.close?.(); f.close(); });
 
   async function capture(m: TeamMember) {
@@ -117,7 +120,7 @@ async function fixture(t: TestContext, mode: SearchState["mode"] = "live", integ
   const copies = () => readdirSync(join(root, "verification"));
   const executions = () => existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
   if (arm) assert.equal(await gate(baseCommit), "fail");
-  return { f, run, host, runtime, check, root, workspace, baseCommit, search, good, bad, capture, gate, copies, executions, receive, integrations, notices };
+  return { f, run, host, runtime, goal, check, root, workspace, baseCommit, search, good, bad, capture, gate, copies, executions, receive, integrations, notices };
 }
 
 for (const [fault, command, reason] of [
@@ -231,7 +234,7 @@ test("measurement checks the original member tree even when integration cherry-p
   assert.deepEqual(copies(), []);
 });
 
-for (const fault of ["missing object", "wrong tree", "extra parent", "wrong member", "stale revision", "wrong workspace"]) {
+for (const fault of ["missing object", "wrong tree", "extra parent", "wrong member", "stale revision", "wrong workspace", "mode-only pin drift", "stale criterion version"]) {
   test(`the host abandons a candidate with ${fault} before setup and records no check failure`, async t => {
     const { f, workspace, root, baseCommit, good, bad, search, capture, gate, copies, executions, check } = await fixture(t);
     const captured = await capture(good);
@@ -249,6 +252,14 @@ for (const fault of ["missing object", "wrong tree", "extra parent", "wrong memb
       contestant.commit = git(good.cwd, "commit-tree", contestant.tree!, "-p", baseCommit, "-p", captured, "-m", "Merge");
       git(good.cwd, "update-ref", "refs/heads/merge", contestant.commit);
     }
+    if (fault === "mode-only pin drift") {
+      git(good.cwd, "update-index", "--chmod=+x", "gate");
+      contestant.tree = git(good.cwd, "write-tree");
+      contestant.commit = git(good.cwd, "commit-tree", contestant.tree, "-p", baseCommit, "-m", "Change gate mode");
+      git(good.cwd, "update-ref", `refs/infinite/results/${contestant.commit}`, contestant.commit);
+      assert.equal(git(good.cwd, "rev-parse", contestant.commit + ":gate"), git(workspace, "rev-parse", baseCommit + ":gate"));
+    }
+    if (fault === "stale criterion version") f.run.tasks[0]!.criterionRefs!.objectiveVersion++;
     if (fault === "stale revision") good.revision++;
     if (fault === "wrong workspace") good.cwd = workspace;
     const before = integrationState(workspace);

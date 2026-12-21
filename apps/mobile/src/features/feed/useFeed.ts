@@ -518,6 +518,7 @@ export function useFeedTimeline(connection: Connection, tab: FeedTab) {
     error,
     clearError: () => setError(""),
     me: mePoll.data,
+    meCurrent: mePoll.online && !mePoll.stale,
     role: mePoll.data?.role,
     projects: mePoll.data?.projects ?? [],
     knownProfiles,

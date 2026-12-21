@@ -12,7 +12,7 @@ file browsing, reviewed folder synchronization, and encrypted server connections
 Its native build, provider UI parity, and physical-device commissioning remain
 separate acceptance checks. See [Infinite Desktop](docs/desktop.md).
 
-The phone prototype uses a fixed light theme in both OS appearance modes. Phone layouts and enlarged Android text are in scope for that client; a native dark palette, tablet-specific layout, and iPhone native runtime verification remain future work.
+The phone Feed saves a choice of Auto, Light or Dark on the device. Auto follows the app, which currently requests light appearance in both OS modes. Phone layouts and enlarged Android text are in scope. App-wide dark mode, tablet layouts and iPhone native runtime verification remain future work.
 
 The web client opens on the Swarm view, a read-only, agent-centric picture of the active machine: every team run on its stage lanes, every agent as a tile, and the swarm linked to the code areas its agents touched. The phone remains the project and workspace view. See [Swarm view](docs/swarm.md).
 

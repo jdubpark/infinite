@@ -8,6 +8,9 @@ import type {
   FeedEngageRequest,
   FeedEngageResponse,
   FeedNotificationsResponse,
+  FeedOpportunitiesResponse,
+  FeedOpportunityActionRequest,
+  FeedOpportunityActionResponse,
   FeedProfileActionRequest,
   FeedProfileActionResponse,
   FeedProfileResponse,
@@ -43,6 +46,17 @@ export function getFeedTimeline(
 
 export function getFeedPost(connection: Connection, id: string): Promise<FeedThreadResponse> {
   return api<FeedThreadResponse>(connection, `/feed/posts/${encodeURIComponent(id)}`);
+}
+
+export function getFeedOpportunities(connection: Connection) {
+  return api<FeedOpportunitiesResponse>(connection, "/feed/opportunities");
+}
+
+export function runFeedOpportunityAction(connection: Connection, id: string, body: FeedOpportunityActionRequest) {
+  return api<FeedOpportunityActionResponse>(connection, `/feed/opportunities/${encodeURIComponent(id)}/action`, {
+    method: "POST",
+    body,
+  });
 }
 
 export function getFeedProfiles(connection: Connection): Promise<FeedProfilesResponse> {

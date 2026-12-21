@@ -24,5 +24,25 @@
     "requiredChecks": ["legacy", "home", "help"],
     "failedCheck": "help",
     "inputs": { "legacy": "/archive", "home": "/docs/home", "help": "/docs/help" }
+  }, {
+    "sourceTrial": "stale-prefix",
+    "reproduce": { "program": "stale-prefix.mjs", "family": "offline-author" },
+    "ownerWork": "in-base",
+    "decision": "settled",
+    "ownerPaths": ["tests/fixtures/eval-handoff/prefix.txt"],
+    "capsule": {
+      "objective": "Route home under the application prefix.",
+      "steering": ["Keep existing routes."],
+      "ownerAnswers": [{ "question": "May the prefix change?", "answer": "No." }],
+      "task": {
+        "id": "home",
+        "title": "Add the home route",
+        "instructions": "Append /home to the application prefix.",
+        "paths": ["tests/fixtures/eval-handoff/routes.json"]
+      }
+    },
+    "requiredChecks": ["legacy", "home"],
+    "failedCheck": "home",
+    "inputs": { "legacy": "/archive", "home": "/docs/home" }
   }]
 }

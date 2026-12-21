@@ -32,15 +32,21 @@ function fixture(t: TestContext) {
   return { job, replay, put, head };
 }
 
-test("the offline CLI binds both arms to one failed check, preserves dirty work and counts absent checkpoints", t => {
+test("the offline CLI pairs repairs of the same checkpoint and distinguishes helpful from harmful edits", t => {
   const { job, replay, put, head } = fixture(t);
   put("routes.json", "owner edits outside the base");
   const [task] = job.tasks;
   job.tasks.push({ ...task, sourceTrial: "absent", reproduce: null },
     { ...task, sourceTrial: "irreproducible", failedCheck: "home" });
   const report = replay();
-  assert.equal(report.requested, 3);
-  assert.equal(report.matched, 1);
+  assert.equal(report.requested, 4);
+  assert.equal(report.matched, 2);
+  assert.deepEqual([report.retained.resolved, report.clean.resolved], [1, 1]);
+  assert.deepEqual(report.paired, { retainedOnly: 1, cleanOnly: 1, bothResolved: 0, neitherResolved: 0, incomplete: 0 });
+  const stale = report.pairs[1];
+  assert.equal(stale.retained.reason, "check-failed");
+  assert.equal(stale.clean.review, "approved");
+  assert.equal(stale.clean.outcome, "resolved");
   assert.deepEqual(report.gaps.map((g: { reason: string }) => g.reason), ["missing-checkpoint", "failure-not-reproduced"]);
   const [{ checkpoint, retained, clean }] = report.pairs;
   assert.equal(checkpoint.baseCommit, head);
@@ -66,6 +72,7 @@ test("the offline CLI binds both arms to one failed check, preserves dirty work 
   assert.deepEqual([reviewFailure.stage, reviewFailure.reason, reviewFailure.checksPassed, reviewFailure.review],
     ["review", "execution-error", true, null]);
   assert.equal(unavailable.retained.incomplete, 1);
+  assert.equal(unavailable.paired.incomplete, 1);
   job.review.program = review;
   task.inputs.help = "/new/help";
   const [changed] = replay().pairs;
@@ -76,6 +83,7 @@ test("the offline CLI binds both arms to one failed check, preserves dirty work 
 
 test("only verified, independently reviewed results recover and every launched pair counts even on timeout", t => {
   const { job, replay, put } = fixture(t);
+  job.tasks.length = 1;
   job.allowanceMs = 1500;
   put("repair.mjs", `
     export default function repair(request) {
@@ -91,6 +99,7 @@ test("only verified, independently reviewed results recover and every launched p
       return { edits: { [path]: JSON.stringify(routes) }, decision: "settled", usage: { tokens: 14, usd: 0.02 } };
     }`);
   const result = replay();
+  assert.deepEqual(result.paired, { retainedOnly: 0, cleanOnly: 0, bothResolved: 0, neitherResolved: 0, incomplete: 1 });
   assert.deepEqual(result.clean, { trials: 1, resolved: 0, timedOut: 1, priced: 0, incomplete: 1 });
   assert.equal(result.pairs[0].clean.stage, "repair");
   const [{ retained }] = result.pairs;
@@ -102,7 +111,9 @@ test("only verified, independently reviewed results recover and every launched p
   put("repair.mjs", `export default ({ capsule }) => ({
     edits: { [capsule.task.paths[0]]: "{}" }, decision: "settled", usage: { tokens: 5, usd: 0.01 }
   });`);
-  const [regression] = replay().pairs;
+  const negative = replay();
+  assert.equal(negative.paired.neitherResolved, 1);
+  const [regression] = negative.pairs;
   assert.equal(regression.clean.regressions, 1);
   assert.equal(regression.clean.validWorkLost, 1);
   assert.equal(regression.clean.measured, true);
@@ -142,7 +153,6 @@ test("the CLI halts before a clean retry can bypass a required decision or disca
   put("repair.mjs", `export default () => ({
     edits: { "tests/fixtures/eval-handoff/prefix.txt": "/new" }, decision: "settled", usage: null
   });`);
-  job.tasks.push({ ...job.tasks[0], sourceTrial: "later" });
   const result = replay(2);
   assert.equal(result.stopped, true);
   assert.deepEqual([result.requested, result.matched, result.gaps.length, result.notRun], [2, 0, 1, 1]);

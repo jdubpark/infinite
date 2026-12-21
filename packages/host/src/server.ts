@@ -339,10 +339,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   const permissionTurnGate: { hold?: PermissionTurnGate } = {};
   const permissionCoreOptions = {
     settings: () => permissionAgentSettings(config),
-    launcher: createCliTurnLauncher({
-      agents: config.agents, teams: config.teams, nanocode: config.permissionAgent?.nanocode, isolation: config.permissionAgent?.isolation,
-      gate: turn => permissionTurnGate.hold?.(turn) ?? true, onUsage: usage => permissionMeasurements?.recordUsage(usage),
-    }),
+    launcher: createCliTurnLauncher({ agents: config.agents, teams: config.teams, nanocode: config.permissionAgent?.nanocode, isolation: config.permissionAgent?.isolation, gate: turn => permissionTurnGate.hold?.(turn) ?? true, onUsage: usage => permissionMeasurements?.recordUsage(usage) }),
     results: permissionMeasurements,
     facts: {
       protectedPaths: hostProtectedPaths(config, fileURLToPath(new URL("../../../", import.meta.url)), options.configFile ? [options.configFile] : []),

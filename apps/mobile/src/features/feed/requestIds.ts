@@ -3,7 +3,7 @@ import type { FeedAnswerDecisionRequest, FeedCreatePostRequest } from "@infinite
 export function composeRequestKey(input: Omit<FeedCreatePostRequest, "requestId">) {
   const { dispatchMode, replyToId, quotePostId, projectId, expectedTarget, body } = input;
   return JSON.stringify(["create", dispatchMode ?? "broadcast", replyToId, quotePostId, projectId,
-    expectedTarget?.kind, expectedTarget?.id, body]);
+    expectedTarget?.kind, expectedTarget?.id, body, input.opportunityId]);
 }
 
 export function decisionRequestKey(postId: string, input: Omit<FeedAnswerDecisionRequest, "requestId">) {

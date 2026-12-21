@@ -3,7 +3,7 @@ import { Alert, Pressable, StyleSheet, Text, TextInput, View } from "react-nativ
 import type { FeedDecisionAttachment, FeedDecisionOption } from "@infinite/attention/feed";
 import type { Me } from "../../api/client";
 import { formatAnswer } from "../queue/model";
-import { feedTheme } from "./theme";
+import { feedStyles, useFeedTheme } from "./theme";
 
 export type FeedDecisionAnswerPayload = {
   optionId?: string;
@@ -27,6 +27,8 @@ export function FeedDecisionCard({
   onOpenDecisions?: (key: string) => void;
   onOpenSession?: (sessionId: string) => void;
 }) {
+  const feedTheme = useFeedTheme();
+  const s = styles(feedTheme);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [textAnswer, setTextAnswer] = useState("");
 
@@ -151,7 +153,7 @@ export function FeedDecisionCard({
                   pressed && interactive && s.pressed,
                 ]}
               >
-                <Text style={[s.optionLabel, isDanger && s.optionLabelDanger]} numberOfLines={2}>
+                <Text style={[s.optionLabel, isDanger && s.optionLabelDanger]}>
                   {checked ? "✓ " : ""}
                   {option.label}
                 </Text>
@@ -182,7 +184,7 @@ export function FeedDecisionCard({
             placeholder="Write your answer"
             placeholderTextColor={feedTheme.colors.secondary}
             selectionColor={feedTheme.colors.blue}
-            keyboardAppearance="dark"
+            keyboardAppearance={feedTheme.scheme}
             multiline
             maxLength={4000}
             editable={interactive}
@@ -223,7 +225,7 @@ export function FeedDecisionCard({
                   pressed && interactive && s.pressed,
                 ]}
               >
-                <Text style={[s.optionLabel, isDanger && s.optionLabelDanger]} numberOfLines={2}>
+                <Text style={[s.optionLabel, isDanger && s.optionLabelDanger]}>
                   {option.label}
                 </Text>
                 {option.recommended ? <Text style={s.recommendedTag}>Recommended</Text> : null}
@@ -238,7 +240,7 @@ export function FeedDecisionCard({
   );
 }
 
-const s = StyleSheet.create({
+const styles = feedStyles((feedTheme) => StyleSheet.create({
   card: {
     marginTop: 6,
     borderRadius: feedTheme.radius.card,
@@ -250,6 +252,7 @@ const s = StyleSheet.create({
   },
   top: {
     flexDirection: "row",
+    flexWrap: "wrap",
     alignItems: "center",
     justifyContent: "space-between",
     gap: 8,
@@ -257,7 +260,7 @@ const s = StyleSheet.create({
   kind: {
     fontSize: 12,
     fontWeight: "700",
-    color: feedTheme.colors.gold,
+    color: feedTheme.colors.goldInk,
   },
   ownerTag: {
     fontSize: 12,
@@ -285,8 +288,9 @@ const s = StyleSheet.create({
     gap: 8,
   },
   optionPill: {
-    minHeight: 40,
-    borderRadius: feedTheme.radius.pill,
+    minHeight: 48,
+    flexWrap: "wrap",
+    borderRadius: feedTheme.radius.card,
     borderWidth: 1,
     borderColor: feedTheme.colors.buttonOutline,
     paddingHorizontal: 14,
@@ -308,7 +312,9 @@ const s = StyleSheet.create({
     borderColor: feedTheme.colors.fight,
   },
   optionLabel: {
-    flex: 1,
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: 110,
     fontSize: 14,
     lineHeight: 18,
     fontWeight: "700",
@@ -318,7 +324,7 @@ const s = StyleSheet.create({
     color: feedTheme.colors.fight,
   },
   recommendedTag: {
-    fontSize: 11,
+    fontSize: 12,
     fontWeight: "700",
     color: feedTheme.colors.blue,
   },
@@ -337,10 +343,10 @@ const s = StyleSheet.create({
     textAlignVertical: "top",
   },
   primaryBtn: {
-    minHeight: 38,
+    minHeight: 48,
     paddingHorizontal: 16,
     borderRadius: feedTheme.radius.pill,
-    backgroundColor: feedTheme.colors.blue,
+    backgroundColor: feedTheme.colors.blueFill,
     alignItems: "center",
     justifyContent: "center",
   },
@@ -350,10 +356,10 @@ const s = StyleSheet.create({
   primaryBtnText: {
     fontSize: 14,
     fontWeight: "700",
-    color: feedTheme.colors.white,
+    color: feedTheme.colors.onAccent,
   },
   secondaryBtn: {
-    minHeight: 38,
+    minHeight: 48,
     paddingHorizontal: 16,
     borderRadius: feedTheme.radius.pill,
     borderWidth: 1,
@@ -378,4 +384,4 @@ const s = StyleSheet.create({
     lineHeight: 16,
     color: feedTheme.colors.secondary,
   },
-});
+}));

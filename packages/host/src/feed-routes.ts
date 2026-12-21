@@ -40,7 +40,10 @@ const timeline = z.strictObject({
 });
 const safeText = (max: number) => z.string().trim().min(1).max(max).regex(/^[^\x00-\x08\x0b-\x1f\x7f]*$/);
 const expectedTarget = z.strictObject({ kind: z.enum(["mission", "goal", "team"]), id: z.string().min(1).max(128) }).optional();
+const opportunityId = z.string().regex(/^[0-9a-f]{64}$/);
+const opportunityAction = z.strictObject({ requestId, action: z.enum(["later", "dismiss", "restore"]) });
 const compose = z.strictObject({
+  opportunityId: opportunityId.optional(),
   expectedTarget,
   requestId, body: safeText(FEED_MAX_POST_LENGTH), replyToId: z.uuid().optional(), quotePostId: z.uuid().optional(),
   dispatchMode: z.enum(["broadcast", "steer", "goal", "team"]).optional(),
@@ -124,6 +127,9 @@ export function createFeedSubsystem(deps: Dependencies) {
   });
   router.get("/timeline", (req, res) =>
     res.json(store.getTimeline({ ...timeline.parse(req.query), nowMs: Date.now() }, feed.runtime())));
+  router.get("/opportunities", (_req, res) => res.json(feed.opportunities()));
+  router.post("/opportunities/:id/action", deps.requireRole(["owner"]), async (req, res) =>
+    res.json(await feed.actOnOpportunity(role(res), opportunityId.parse(req.params.id), opportunityAction.parse(req.body))));
   router.get("/posts/:id", (req, res) => res.json(store.getThread(z.uuid().parse(req.params.id), feed.runtime())));
   router.get("/profiles", (_req, res) => {
     const profiles = store.listProfiles();

@@ -26,8 +26,8 @@ import {
   ReplyIcon,
   RepostIcon,
 } from "./icons";
-import { FeedAvatar, UnsupportedFeedView } from "./parts";
-import { feedTheme } from "./theme";
+import { FeedAvatar, FeedHandles, MentionText, UnsupportedFeedView, buildHandleIndex, plainMentions } from "./parts";
+import { feedStyles, useFeedTheme } from "./theme";
 import { useFeedNotifications } from "./useFeed";
 
 type NotifTab = "all" | "mentions" | "decisions";
@@ -39,7 +39,7 @@ function actionSummary(kind: FeedNotificationKind): string {
     case "reply":
       return "replied";
     case "fight":
-      return "started a fight";
+      return "started a debate";
     case "decision":
       return "needs a decision";
     case "repost":
@@ -52,6 +52,7 @@ function actionSummary(kind: FeedNotificationKind): string {
 }
 
 function NotificationIcon({ kind }: { kind: FeedNotificationKind }) {
+  const feedTheme = useFeedTheme();
   switch (kind) {
     case "mention":
       return <AtIcon size={18} color={feedTheme.colors.blue} />;
@@ -71,12 +72,15 @@ function NotificationIcon({ kind }: { kind: FeedNotificationKind }) {
 }
 
 export function FeedNotificationsScreen({ connection }: { connection: Connection }) {
+  const feedTheme = useFeedTheme();
+  const s = styles(feedTheme);
   const router = useRouter();
   const machine = connectionKey(connection);
   const focused = useIsFocused();
   const clock = useClock(15_000, focused);
   const feed = useFeedNotifications(connection);
   const [tab, setTab] = useState<NotifTab>("all");
+  const handles = useMemo(() => buildHandleIndex(feed.items.map((item) => item.actor)), [feed.items]);
 
   const filtered = useMemo(() => {
     if (tab === "mentions") {
@@ -101,7 +105,7 @@ export function FeedNotificationsScreen({ connection }: { connection: Connection
     }
   };
 
-  return (
+  const screen = (
     <View style={s.screen}>
       <View style={s.header}>
         <Pressable accessibilityRole="button" accessibilityLabel="Back" hitSlop={10} onPress={back} style={s.backBtn}>
@@ -171,7 +175,7 @@ export function FeedNotificationsScreen({ connection }: { connection: Connection
                     {tab === "mentions"
                       ? "Mentions and replies from agents will appear here."
                       : tab === "decisions"
-                        ? "Pending decisions and fights will appear here."
+                        ? "Decisions that need you and debates will appear here."
                         : "Agent activity addressed to you will appear here."}
                   </Text>
                 </View>
@@ -179,7 +183,7 @@ export function FeedNotificationsScreen({ connection }: { connection: Connection
               renderItem={({ item }) => (
                 <Pressable
                   accessibilityRole="button"
-                  accessibilityLabel={`${item.actor.displayName} ${actionSummary(item.kind)}: ${item.excerpt}`}
+                  accessibilityLabel={`${item.actor.displayName} ${actionSummary(item.kind)}: ${plainMentions(handles, item.excerpt)}`}
                   onPress={() => openItem(item)}
                   style={({ pressed }) => [
                     s.row,
@@ -200,9 +204,7 @@ export function FeedNotificationsScreen({ connection }: { connection: Connection
                       <Text style={s.summaryAction}>{actionSummary(item.kind)}</Text>
                     </Text>
                     {item.excerpt ? (
-                      <Text style={s.excerpt} numberOfLines={3}>
-                        {item.excerpt}
-                      </Text>
+                      <MentionText body={item.excerpt} style={s.excerpt} numberOfLines={3} />
                     ) : null}
                   </View>
                 </Pressable>
@@ -213,9 +215,10 @@ export function FeedNotificationsScreen({ connection }: { connection: Connection
       )}
     </View>
   );
+  return <FeedHandles.Provider value={handles}>{screen}</FeedHandles.Provider>;
 }
 
-const s = StyleSheet.create({
+const styles = feedStyles((feedTheme) => StyleSheet.create({
   screen: {
     flex: 1,
     backgroundColor: feedTheme.colors.canvas,
@@ -317,7 +320,7 @@ const s = StyleSheet.create({
     borderBottomColor: feedTheme.colors.hairline,
   },
   unreadRow: {
-    backgroundColor: "rgba(29,155,240,0.08)",
+    backgroundColor: feedTheme.colors.blueWash,
   },
   rowPressed: {
     backgroundColor: feedTheme.colors.rowPressed,
@@ -357,4 +360,4 @@ const s = StyleSheet.create({
     lineHeight: 19,
     color: feedTheme.colors.secondary,
   },
-});
+}));

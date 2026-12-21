@@ -275,6 +275,7 @@ export type FeedActionReceipt =
   | { kind: "resumed"; targetKind: "agent" | "team" | "goal" | "mission"; targetId: string; detail: string };
 
 export interface FeedCreatePostRequest {
+  opportunityId?: string;
   requestId: string;
   body: string;
   replyToId?: string;
@@ -353,3 +354,35 @@ export type FeedBodyToken =
   | { kind: "text"; text: string }
   | { kind: "mention"; text: string; handle: string }
   | { kind: "tag"; text: string; tag: string };
+
+export interface FeedOpportunity {
+  id: string;
+  projectId: string;
+  projectName: string;
+  kind: "improvement" | "feature" | "question";
+  question: string;
+  benefit: string;
+  nextStep: string;
+  source: {
+    postId: string;
+    body: string;
+    authority: FeedPostAuthority;
+    createdAt: string;
+  };
+}
+
+export interface FeedOpportunitiesResponse {
+  suggested: FeedOpportunity[];
+  later: FeedOpportunity[];
+}
+
+export interface FeedOpportunityActionRequest {
+  requestId: string;
+  action: "later" | "dismiss" | "restore";
+}
+
+export interface FeedOpportunityActionResponse {
+  receipt: Extract<FeedActionReceipt, { kind: "recorded" }>;
+}
+
+export type FeedOpportunityDraft = Pick<FeedOpportunity, "kind" | "question" | "benefit" | "nextStep">;

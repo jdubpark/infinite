@@ -37,3 +37,9 @@ test("identical direction text for a new control target starts a separate Feed r
   assert.equal(ids.acquire(team), pending);
   clearFeedRequestIds("phone");
 });
+
+test("A changed opportunity needs a new compose receipt even with identical text", () => {
+  const body = { dispatchMode: "goal", projectId: "rehearsal", body: "Test a preview" } as const;
+  assert.notEqual(composeRequestKey({ ...body, opportunityId: "first" }), composeRequestKey({ ...body, opportunityId: "second" }));
+  assert.notEqual(composeRequestKey(body), composeRequestKey({ ...body, opportunityId: "first" }));
+});

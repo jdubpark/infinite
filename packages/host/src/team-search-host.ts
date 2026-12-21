@@ -145,6 +145,10 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
     };
   };
 
+  const canApplyResult = ({ run }: SearchHolder, member: TeamMember, task: TeamTask) =>
+    member.revision === run.revision && task.revision === run.revision &&
+    run.members.includes(member) && run.tasks.includes(task);
+
   const scheduleDeferred = (holder: SearchHolder, search: SearchState, fn: () => void) => {
     const controller = new AbortController();
     const untrack = track(searchKey(holder, search), controller);
@@ -486,7 +490,7 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
       const untrack = track(searchKey(holder, search), controller);
 
       const runIntegration = () => {
-        if (adapter.closed || controller.signal.aborted || adapter.isHalted(holder)) {
+        if (adapter.closed || controller.signal.aborted || adapter.isHalted(holder) || !canApplyResult(holder, member, task)) {
           untrack();
           return;
         }
@@ -528,7 +532,7 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
       adapter.event(holder, `Search ${state} (${reason}); continuing with primary task path for ${member.title}.`);
       if (member.report?.kind === "result") {
         const releaseResult = () => {
-          if (adapter.closed || adapter.isHalted(holder)) return;
+          if (adapter.closed || adapter.isHalted(holder) || !canApplyResult(holder, member, task)) return;
           if (task.status === "integrated") return;
           if (adapter.isPending(holder)) {
             scheduleDeferred(holder, search, releaseResult);

@@ -206,8 +206,8 @@ test("a gate receipt cannot integrate an old candidate into a replacement task w
   assert.equal(stopped, 1);
 });
 
-for (const outcome of ["pass", "fail"] as const) {
-  test(`steering invalidates a deferred search result after a ${outcome} verdict`, async t => {
+for (const outcome of ["pass", "fail"] as const) for (const steer of [true, false]) {
+  test(`a deferred search ${outcome} verdict ${steer ? "expires after steering" : "applies to the original task"}`, async t => {
     const { f, run, runtime, search, good, capture, workspace, integrations, receive, operation } = await fixture(t);
     search().contestants.pop();
     await capture(good);
@@ -216,17 +216,21 @@ for (const outcome of ["pass", "fail"] as const) {
     t.mock.timers.enable({ apis: ["setTimeout"] });
     runtime.dispatchEvent(f, search().id, { kind: "gated", memberId: good.memberId, outcome, ms: 1 });
     assert.equal(search().state, outcome === "pass" ? "resolved" : "exhausted");
+    assert.equal(integrations.length + operation.releases, 0);
     operation.pending = false;
-    run.revision++;
-    runtime.onHalt(f, "steer");
-    run.tasks = [{ ...run.tasks[0]!, revision: run.revision }];
+    if (steer) {
+      run.revision++;
+      runtime.onHalt(f, "steer");
+      run.tasks = [{ ...run.tasks[0]!, revision: run.revision }];
+    }
     t.mock.timers.runAll();
     t.mock.timers.reset();
     await Promise.resolve();
     if (integrations.length) await receive("integrated");
-    assert.equal(operation.releases, 0);
-    assert.equal(integrations.length, 0);
-    assert.deepEqual(integrationState(workspace), before);
+    assert.equal(operation.releases, !steer && outcome === "fail" ? 1 : 0);
+    assert.equal(integrations.length, !steer && outcome === "pass" ? 1 : 0);
+    if (!steer && outcome === "pass") assert.equal(integrationState(workspace).value, "correct");
+    else assert.deepEqual(integrationState(workspace), before);
   });
 }
 

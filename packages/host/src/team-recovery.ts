@@ -4,7 +4,7 @@ import { includeDeliveryReviewContributors, potentialRecoveryContributorFamilies
 import { randomUUID } from "node:crypto";
 import { dirname, relative } from "node:path";
 import { privateSearchAuthors, searchAuthorVisible } from "./team-search-visibility.js";
-import { pullRequestBranch, teamDeliveryBranch, UNREPORTED_ROLES } from "./team-prompts.js";
+import { pullRequestBranch, recoveryAuthorityGuidance, teamDeliveryBranch, UNREPORTED_ROLES } from "./team-prompts.js";
 import type { LinearService } from "./linear.js";
 import { assertMemberReadOnly, prepareRecoveredWorkspace, TeamError, teamHead } from "./team-workspace.js";
 import { activeMember, automaticRecoveryLimit, commitId, deliveredAtRevision, digest, recoveriesUsed, type TeamKernel, terminalPermissionCoordinator, timestamp } from "./team-kernel.js";
@@ -547,7 +547,7 @@ export class TeamRecovery {
       const memberCopies = retainedMemberWorkspaces.length
         ? `Retained member workspaces for affected revision ${source.revision} are listed below. Inspect them read-only at their recorded base commits; preserve the original copies and use a new assignment to carry only approved work forward.\n${retainedMemberWorkspaces.join("\n")}`
         : "No non-permission member workspace was recorded for the affected revision.";
-      const feedback = `Automatic PM recovery ${recovery.attempts} of ${automaticRecoveryLimit}. ${sourceVisible ? `Diagnose and resolve the reported ${source.code} from member ${source.memberId} at revision ${source.revision}.` : "Diagnose and resolve the interrupted work using the available evidence."} ${privateAuthors.length ? "The team context contains the available reports." : "The original report and every sibling report remain in team history."} ${preservedCopy} ${memberCopies} Replan only within the existing objective, pinned verification, permissions, and parent scope. Do not bypass a provider denial or infer owner approval; ask the owner if a material decision is needed.${sourceVisible ? ` Source evidence: ${source.reason}` : ""}`;
+      const feedback = `Automatic PM recovery ${recovery.attempts} of ${automaticRecoveryLimit}. ${sourceVisible ? `Diagnose and resolve the reported ${source.code} from member ${source.memberId} at revision ${source.revision}.` : "Diagnose and resolve the interrupted work using the available evidence."} ${privateAuthors.length ? "The team context contains the available reports." : "The original report and every sibling report remain in team history."} ${preservedCopy} ${memberCopies} ${recoveryAuthorityGuidance}${sourceVisible ? ` Source evidence: ${source.reason}` : ""}`;
       stored.deliveryReviewLineage = includeDeliveryReviewContributors(stored.deliveryReviewLineage, head,
         potentialRecoveryContributorFamilies(run, source.revision));
       const nextRevision = run.revision + 1;

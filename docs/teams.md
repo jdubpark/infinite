@@ -1273,7 +1273,11 @@ These arrive in later steps of the delivery order:
 
 ### Offline repair comparison
 
-The [handoff replay example](../tests/fixtures/eval-handoff/README.md) compares two fresh repairs after one failed check. One repair keeps the partial edit. The other starts from the pinned base. The CLI runs trusted fixture programs with public inputs on an enrolled runner. Its report stays outside the trial store and routing history. A fixture verdict grants no delivery approval.
+The [handoff replay example](../tests/fixtures/eval-handoff/README.md) compares two fresh repairs after one failed check. One repair keeps the partial edit. The other starts from the pinned base. The two examples give each method one win on a different task. Read `paired` to distinguish those outcomes from two ties or incomplete measurements. The CLI runs trusted fixture programs with public inputs on an enrolled runner. Its report stays outside the trial store and routing history. A fixture verdict grants no delivery approval.
+
+### Offline relay decisions
+
+The [relay example](../tests/fixtures/eval-relay/README.md) asks when a scheduled goal cycle could start from the reviewed code without earlier strategy notes. The CLI compares the last two consecutive reviewed cycles with one owner metric and a calibrated tolerance. It reports the first reason for each skip and counts proposed and simulated handoffs separately. It trusts the supplied trace. It cannot authenticate evidence or launch a team. The proposed relay setting remains unavailable.
 
 ### Eval comparisons
 

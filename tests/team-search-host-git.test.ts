@@ -7,9 +7,17 @@ import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { configurationModule } from "../packages/host/src/configuration-store.js";
+import { EvidenceStore, evidenceDatabasePath } from "../packages/host/src/evidence/store.js";
 import { applyOwnerOps } from "../packages/host/src/objective-ops.js";
 import { commandDigest } from "../packages/host/src/objective-input.js";
+import { outcomeModule } from "../packages/host/src/outcome-store.js";
+import { RepositoryGraphs } from "../packages/host/src/repository-graphs.js";
+import { pinRouting } from "../packages/host/src/routing-policy.js";
+import { RoutingRecorder } from "../packages/host/src/routing-recorder.js";
+import { routingModule } from "../packages/host/src/routing-store.js";
 import type { SearchState } from "../packages/host/src/search-engine.js";
+import { spritesConfigSchema } from "../packages/host/src/sprites/config.js";
 import { SpriteMemberWork } from "../packages/host/src/sprites/member-work.js";
 import { TeamConsumer } from "../packages/host/src/team-consumer.js";
 import { teamRetentionState } from "../packages/host/src/team-retention.js";
@@ -19,6 +27,7 @@ import type { TeamCommand, TeamMember } from "../packages/host/src/team-types.js
 import { assertTeamPath, CommandStopUnconfirmed, prepareMemberWorkspace, removeVerificationWorkspace, teamGitArgs, teamGitEnvironment } from "../packages/host/src/team-workspace.js";
 import { bindSearchGoal } from "./fixtures/search-goal.js";
 import { schedulerFixture } from "./fixtures/team-scheduler.js";
+import { limitLineup } from "./team-fixture.js";
 
 function unexpected(): never {
   assert.fail("The search fixture reached a service outside its assignment.");
@@ -527,3 +536,159 @@ test("a command that leaves a process using its checkout cannot pass or lose tha
   }
   assert.equal(readFileSync(done, "utf8"), join(root, "verification", copies()[0]!));
 });
+
+async function challengerFixture(t: TestContext, fault?: "failure" | "edit" | "wait" | "prefix") {
+  const f = schedulerFixture(), { config } = f;
+  const cwd = f.run.workspace, root = dirname(cwd), marker = join(root, "challenger-setup"), release = join(root, "release");
+  const check = { command: process.execPath, args: ["gate.js"] };
+  writeFileSync(join(cwd, "gate.js"), "process.exit(1)");
+  writeFileSync(join(cwd, "value"), "base");
+  writeFileSync(join(cwd, ".gitignore"), ".installed\n");
+  git(cwd, "add", ".");
+  git(cwd, "commit", "-qm", "Configure a setup-dependent project");
+  const base = f.run.baseCommit = f.run.headCommit = git(cwd, "rev-parse", "HEAD");
+  f.run.members = [];
+  f.run.tasks = [{ id: "edit", revision: 1, title: "Edit", instructions: "Edit value", paths: ["value"], dependsOn: [], status: "pending" }];
+  f.run.status = "implementing";
+  f.run.parallelism = f.run.parallelismCeiling = 2;
+  f.run.lineup = structuredClone(limitLineup);
+  f.run.lineup.implementers[1]!.model = "gpt-6-luna";
+  f.run.routing = pinRouting({ mode: "auto", maxExploreShare: 0 }, "autonomous", f.run.lineup, f.run.createdAt);
+  if (fault === "prefix") {
+    config.teams!.commandPrefix = sameAccountPrefix(root);
+    writeFileSync(join(root, "team-command"), '#!/bin/sh\nexport SETUP_PREFIX=1\nexec "$@"\n');
+  }
+  config.projects[0]!.team = { checks: [check], setup: { command: process.execPath, args: ["-e", `
+    const fs = require("node:fs"), path = require("node:path");
+    const [marker, release, fault] = process.argv.slice(1);
+    if (fault === "prefix" && !process.env.SETUP_PREFIX) process.exit(2);
+    fs.writeFileSync(".installed", fs.readFileSync("value"));
+    if (path.basename(path.dirname(process.cwd())) === "members" && fs.existsSync(marker + ".enabled")) {
+      fs.writeFileSync(marker, process.cwd());
+      if (fault === "failure") process.exit(1);
+      if (fault === "edit") fs.writeFileSync("value", "setup changed a tracked file");
+      if (fault === "wait") {
+        setInterval(() => { if (fs.existsSync(release)) process.exit(); }, 20);
+        setTimeout(() => process.exit(2), 15000);
+      }
+    }
+  `, marker, release, fault ?? "ok"] } };
+  f.writeTeam();
+  const store = new EvidenceStore({ databasePath: evidenceDatabasePath(config.stateDir), vaultKey: f.key });
+  store.register(configurationModule());
+  store.register(outcomeModule());
+  store.register(routingModule());
+  const graphs = new RepositoryGraphs({ command: process.execPath, args: ["-e", `
+    const fs = require("node:fs"), path = require("node:path");
+    const arg = key => process.argv[process.argv.indexOf(key) + 1];
+    const root = arg("--repo"), cache = arg("--cache-dir"), requestedHead = arg("--ref");
+    const head = require("node:child_process").execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
+    fs.mkdirSync(cache, { recursive: true });
+    const graphPath = path.join(cache, "graph.json");
+    fs.writeFileSync(graphPath, JSON.stringify([head, fs.readFileSync(path.join(root, ".installed"), "utf8")]));
+    console.log(JSON.stringify({ status: "ready", head, requestedHead, graphPath }));
+  `, "--"], cacheDir: join(root, "graphs"), graphifyCommand: "graphify", timeoutMs: 10000, debounceMs: 0, intervalMs: 60000 },
+  config.projects, config.teams!.workspaceDir);
+  const options = { graphs, events: undefined };
+  const teams = f.openTeam(options), runtime = teams.searchRuntime;
+  t.after(async () => { writeFileSync(release, ""); await teams.close(); graphs.close(); store.close(); f.close(); });
+  teams.useRouter(new RoutingRecorder({ store, clock: () => 0 }));
+  const stored = teams["record"](f.run.id), { run } = stored, task = run.tasks[0]!;
+  await teams["step"](stored);
+  await waitFor(() => !stored.pending);
+  const primary = run.members[0]!;
+  assert.ok(primary, run.reason);
+  assert.equal(task.memberId, primary.memberId);
+  assert.equal(run.searches, undefined);
+  assert.equal(readFileSync(join(primary.cwd, ".installed"), "utf8"), "base");
+  assert.match(primary.prompt, /Repository graph checkpoint: available/);
+  assert.equal(runtime.challengerProfiles(run, task).length, 2);
+
+  run.headCommit = advanceIntegration(cwd);
+  writeFileSync(marker + ".enabled", "");
+  config.projects[0]!.team!.search = { mode: "live", start: "together", share: 0.25 };
+  bindSearchGoal(run, runtime, check, { path: "gate.js", mode: "100644", blob: git(cwd, "rev-parse", "HEAD:gate.js") });
+  const pins = await runtime.prepareSearchPins(stored, primary, task, config.teams!.commandPrefix, new AbortController().signal);
+  const admit = () => runtime.admitTaskSearch(stored, primary, task, { pins });
+  for (let i = 0; i < 3; i++) assert.deepEqual(admit(), { admitted: false, condition: 7 });
+  const start = () => assert.equal(admit()?.admitted, true);
+  const search = () => run.searches![0]!;
+  const settle = async () => {
+    await waitFor(() => search().state !== "admitting" && !search().pending && !stored.pending);
+    assert.equal(search().base?.result, "fail-check", run.reason);
+    assert.equal(run.searches!.length, 1);
+    assert.equal(run.stopReason, undefined);
+    assert.equal(task.memberId, primary.memberId);
+    assert.equal(task.status, "running");
+    assert.equal(runtime.startHistory(run.projectId).length, 4);
+  };
+  return { f, teams, runtime, stored, run, task, primary, base, start, search, settle, marker, release };
+}
+
+test("a challenger uses the primary base, configured prefix, setup and exact graph before launch", async t => {
+  const { f, teams, stored, run, primary, base, start, search, settle, marker } = await challengerFixture(t, "prefix");
+  start();
+  await settle();
+  assert.equal(search().state, "wide");
+  const challenger = run.members[1]!;
+  assert.notEqual(challenger.cwd, primary.cwd);
+  assert.equal(readFileSync(marker, "utf8"), challenger.cwd);
+  assert.equal(git(challenger.cwd, "rev-parse", "HEAD"), base);
+  assert.notEqual(run.headCommit, base);
+  assert.equal(readFileSync(join(challenger.cwd, ".installed"), "utf8"), "base");
+  assert.notEqual(challenger.modelProfile!.provider, primary.modelProfile!.provider);
+  assert.equal(search().contestants[1]?.memberId, challenger.memberId);
+  await teams["step"](stored);
+  const launch = f.launches.find(item => item.requestId === challenger.sessionId);
+  const graph = launch?.prompt.match(/Repository graph checkpoint: available at (.+) for exact checkout head ([a-f0-9]+)/);
+  assert.equal(graph?.[2], base, run.reason);
+  assert.deepEqual(JSON.parse(readFileSync(graph![1]!, "utf8")), [base, "base"]);
+});
+
+for (const fault of ["failure", "edit"] as const) {
+  test(`a challenger setup ${fault} leaves the primary alone and the run usable`, async t => {
+    const { run, start, settle, marker, search } = await challengerFixture(t, fault);
+    start();
+    await settle();
+    assert.equal(existsSync(marker), true);
+    assert.equal(search().state, "armed");
+    assert.equal(run.status, "implementing");
+    assert.equal(run.members.length, 1);
+    assert.equal(git(run.workspace, "status", "--porcelain"), "");
+  });
+}
+
+for (const change of ["revision", "cancel", "reserve", "worker", "session", "load", "profile", "ready task"] as const) {
+  test(`challenger preparation rechecks ${change} before queuing a member`, async t => {
+    const { f, run, start, search, settle, marker, release, runtime, stored, task } = await challengerFixture(t, "wait");
+    start();
+    await waitFor(() => existsSync(marker) || run.members.length > 1);
+    assert.equal(stored.pending?.kind, "member");
+    if (change === "revision") run.revision++;
+    if (change === "cancel") runtime.onHalt(stored, "cancel");
+    if (change === "reserve") run.goal!.maxMembers = run.members.length + 7;
+    if (change === "worker") run.parallelism = 1;
+    if (change === "session") f.config.maxSessions = 1;
+    if (change === "load") Object.assign(f.manager.hostLoad, { held: () => "Under load" });
+    if (change === "profile") run.lineup!.implementers = [run.members[0]!.modelProfile!];
+    if (change === "ready task") run.tasks.push({ ...task, id: "ready", paths: ["other"], criterionRefs: undefined, status: "pending", memberId: undefined });
+    writeFileSync(release, "");
+    await settle();
+    assert.equal(run.members.length, 1);
+    assert.equal(search().widened, undefined);
+    if (change === "cancel" || change === "revision") assert.equal(search().endReason, change);
+  });
+}
+
+for (const reason of ["reserve", "sprite"] as const) {
+  test(`a ${reason} restriction prevents challenger setup`, async t => {
+    const { f, run, start, settle, marker } = await challengerFixture(t);
+    if (reason === "reserve") run.goal!.maxMembers = run.members.length + 7;
+    else f.config.sprites = spritesConfigSchema.parse({ tokenPath: join(f.config.stateDir, "token"), members: { projects: [run.projectId] },
+      golden: { claudeVersion: "1.0.0" }, pricing: { cpuPerHour: 1, ramPerGibHour: 1, hotStoragePerGibHour: 1, coldStoragePerGibHour: 1 } });
+    start();
+    await settle();
+    assert.equal(existsSync(marker), false);
+    assert.equal(run.members.length, 1);
+  });
+}

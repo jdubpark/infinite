@@ -328,8 +328,18 @@ export function createCliTurnLauncher(options: CliTurnLauncherOptions): Required
   const launchOf = (profile: PermissionProfile) => profile.provider === "nanocode"
     ? nanocode && { command: nanocode.binaryPath, prefix: ["--auth-file", nanocode.authFile] }
     : reviewerCommand(profile.provider, options.agents[profile.provider]);
-  const sudoWrapper = (launch: ReturnType<typeof reviewerCommand>) =>
-    launch && isSudoLaunch(launch.command) ? checkReviewerWrapper(launch.prefix.at(-1)) : undefined;
+  const wrapperRefusals = new Map<string, string>();
+  const sudoWrapper = (launch: ReturnType<typeof reviewerCommand>) => {
+    if (!launch || !isSudoLaunch(launch.command)) return undefined;
+    const executable = launch.prefix.at(-1) ?? "";
+    const wrapper = checkReviewerWrapper(executable);
+    if (wrapper.ok) wrapperRefusals.delete(executable);
+    else if (wrapperRefusals.get(executable) !== wrapper.reason) {
+      wrapperRefusals.set(executable, wrapper.reason);
+      process.stderr.write(`[Infinite] Permission reviewer refused: ${wrapper.reason}\n`);
+    }
+    return wrapper;
+  };
 
   const openCodeToolsOff = (launch: { command: string; prefix: string[] }, major: OpenCodeMajor, env: NodeJS.ProcessEnv, cwd: string): Promise<boolean> => {
     const key = JSON.stringify([launch, major]);
@@ -379,10 +389,7 @@ export function createCliTurnLauncher(options: CliTurnLauncherOptions): Required
       if (turn.signal?.aborted) return { ok: false, failure: "aborted" };
       const wrapper = nano ? undefined : sudoWrapper(launch);
       if (wrapper) {
-        if (!wrapper.ok) {
-          process.stderr.write(`[Infinite] Permission reviewer refused: ${wrapper.reason}\n`);
-          return { ok: false, failure: "unsupported" };
-        }
+        if (!wrapper.ok) return { ok: false, failure: "unsupported" };
         launch.prefix.splice(launch.prefix.indexOf("--"), 0, "INFINITE_REVIEWER=1");
       }
       let executable: ReviewerExecutable | undefined;

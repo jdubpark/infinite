@@ -165,10 +165,14 @@ test("a member-only Claude launcher blocks the whole pilot before either provide
   };
   const core = createPermissionAgentCore({ settings, launcher, purpose: "replay" });
   const jobs = new PermissionReplayJobs({ core: () => core });
+  const warnings: string[] = [];
+  t.mock.method(process.stderr, "write", (data: string | Uint8Array) => { warnings.push(String(data)); return true; });
   const started = await jobs.start(randomUUID(), "pilot");
   assert.ok("error" in started && started.error === "blocked");
   assert.match(started.reasons.join(" "), /sudo reviewer wrapper/i);
   assert.equal(started.reasons.join(" ").includes(root), false);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /Permission reviewer refused: .*; install deploy\/ubuntu\/agent-wrapper\.sh/);
   assert.equal(jobs.current(), undefined);
   assert.equal(turns, 0);
 });

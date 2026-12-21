@@ -141,31 +141,35 @@ exec /bin/sh '${privateWrapper}' "$@"
       env: reviewerEnvironment({ ...process.env }), workRoot: base,
     });
     const launcher = createLauncher(wrapper);
-    const attempt = async (reviewer = launcher) => {
-      const lines: string[] = [];
-      const write = process.stderr.write;
-      process.stderr.write = ((chunk: string | Uint8Array) => { lines.push(String(chunk)); return true; }) as typeof process.stderr.write;
-      try { return { outcome: await reviewer.run(turn), stderr: lines.join("") }; } finally { process.stderr.write = write; }
-    };
-    const refused = async (why: string, reason: RegExp, reviewer = launcher) => {
+    const warnings: string[] = [];
+    t.mock.method(process.stderr, "write", (chunk: string | Uint8Array) => { warnings.push(String(chunk)); return true; });
+    const refused = async (why: string, reason: RegExp | "repeat", reviewer = launcher) => {
       assert.equal(reviewer.supports(strongClaude), false, `${why}: preflight must refuse this reviewer`);
+      if (reason !== "repeat") {
+        const warning = warnings.shift() ?? "";
+        assert.match(warning, reason, why);
+        assert.match(warning, /Permission reviewer refused: .*\/opt\/infinite-reviewer\/v1\/bin \(deploy\/ubuntu\/README\.md\)/, `${why}: the reason names the deploy step`);
+      }
       const detail = reviewer.unsupportedReason(strongClaude);
       assert.match(detail ?? "", /sudo.*wrapper/i, why);
       assert.doesNotMatch(detail ?? "", /\//, `${why}: the owner must not receive installation paths`);
-      const { outcome, stderr } = await attempt(reviewer);
-      assert.deepEqual(outcome, { ok: false, failure: "unsupported" }, why);
-      assert.match(stderr, reason, why);
-      assert.match(stderr, /Permission reviewer refused: .*\/opt\/infinite-reviewer\/v1\/bin \(deploy\/ubuntu\/README\.md\)/, `${why}: the reason names the deploy step`);
+      assert.deepEqual(await reviewer.run(turn), { ok: false, failure: "unsupported" }, why);
+      assert.deepEqual(warnings, [], `${why}: the same failure is logged only once`);
       assert.equal(existsSync(sudoLog), false, `${why}: nothing ran`);
     };
 
     writeFileSync(binary, cli, { mode: 0o755 });
+    chmodSync(binary, 0o755);
+    assert.deepEqual(await createLauncher(wrapper).run(turn), { ok: false, failure: "unsupported" });
+    assert.match(warnings.shift() ?? "", /Permission reviewer refused: .*ENOENT/, "a turn without preflight logs the refusal");
     await refused("no wrapper installed", /ENOENT/);
     writeFileSync(wrapper, source.replace('[ "${INFINITE_REVIEWER:-}" = "1" ] || [ ! -r', "[ ! -r"), { mode: 0o755 });
     chmodSync(wrapper, 0o755);
     await refused("a wrapper that loads environment files for a reviewer turn", /shipped reviewer wrapper/);
     writeFileSync(wrapper, source.replace("_infinite_bin=/opt/infinite-reviewer/v1/bin", "_infinite_bin=/opt/infinite-agents/v1/bin"));
-    await refused("a wrapper that names a different reviewer tree", /shipped reviewer wrapper/);
+    await refused("a wrapper that names a different reviewer tree", "repeat");
+    writeFileSync(wrapper, source);
+    assert.equal(launcher.supports(strongClaude), true, "a valid wrapper clears the previous refusal");
     writeFileSync(wrapper, source.replace("ulimit -c 0", "ulimit -c 0\nexit 0"));
     await refused("a wrapper with the expected lines that stops before reaching them", /shipped reviewer wrapper/);
     writeFileSync(wrapper, source);
@@ -214,8 +218,8 @@ exec /bin/sh '${privateWrapper}' "$@"
       writeFileSync(wrapper, installed);
       assert.equal(launcher.supports(strongClaude), true, "a repaired installation qualifies without restarting the host");
       assert.equal(launcher.unsupportedReason(strongClaude), undefined);
-      const { outcome, stderr } = await attempt();
-      assert.equal(stderr.includes("refused"), false, stderr);
+      const outcome = await launcher.run(turn);
+      assert.deepEqual(warnings, []);
       assert.ok(outcome.ok, JSON.stringify(outcome));
       assert.deepEqual(outcome.output, { verdict: "allow", noInterruptClass: true, note: "A routine check." });
     }

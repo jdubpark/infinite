@@ -16,6 +16,7 @@ import {
   type FeedEngageRequest,
   type FeedEngageResponse,
   type FeedNotificationsResponse,
+  type FeedOpportunitiesResponse,
   type FeedProfileActionRequest,
   type FeedProfileActionResponse,
   type FeedProfileResponse,
@@ -432,7 +433,7 @@ test("An owner can launch, steer, pause and resume real team work through Feed a
   const api = feedApi(fixture.host);
   try {
     const team: FeedCreatePostRequest = {
-      requestId: randomUUID(), projectId: "rehearsal", dispatchMode: "team", body: "Create two independent files.",
+      requestId: randomUUID(), projectId: "rehearsal", dispatchMode: "team", body: "Invoice export\nCreate two independent files.",
     };
     const launch = await api.compose(team);
     assert.equal(launch.receipt.kind, "launched");
@@ -491,14 +492,22 @@ test("An owner can launch, steer, pause and resume real team work through Feed a
     assert.equal(settled.body.code, "stale-target");
     assert.equal((await api.compose({ ...direction, requestId: randomUUID(), dispatchMode: "broadcast" })).receipt.kind, "recorded");
     assert.equal((await fixture.get(id)).status, "cancelled");
+    const opportunities = await api.request<FeedOpportunitiesResponse>("/opportunities");
+    const opportunity = opportunities.suggested.find(item => item.source.body.startsWith("Invoice export"));
+    assert.ok(opportunity);
     const goal: FeedCreatePostRequest = {
-      requestId: randomUUID(), projectId: "rehearsal", dispatchMode: "goal", body: "Improve navigation through the results.",
+      requestId: randomUUID(), opportunityId: opportunity.id, projectId: "rehearsal", dispatchMode: "goal", body: "Improve navigation through the results.",
     };
     const dispatched = await api.compose(goal);
     assert.equal(dispatched.receipt.kind, "launched");
     assert.equal(dispatched.receipt.targetKind, "goal");
     const goalId = dispatched.receipt.targetId;
     assert.equal(dispatched.post.linkedEntity?.id, goalId);
+    assert.deepEqual(await api.compose(goal), dispatched);
+    const repeat = await fixture.host.fetchApi("/feed/posts", "owner", { ...goal, requestId: randomUUID() });
+    assert.equal(repeat.status, 409);
+    const remaining = await api.request<FeedOpportunitiesResponse>("/opportunities");
+    assert.ok(![...remaining.suggested, ...remaining.later].some(item => item.id === opportunity.id));
     const loaded = await waitFor(() => fixture.host.fetchApi(`/goals/${goalId}`), response => Boolean(response.body.activeTeamId), 30_000);
     assert.equal(loaded.status, 200);
     assert.equal(loaded.body.objective, goal.body);
@@ -594,11 +603,12 @@ test("Halt and Fuse each stop arena bursts and ticks until the owner clears the 
   }
 });
 
-test("The remote channel forwards the 13 Feed routes and rejects other methods and segments before they reach HTTP", { timeout: 30_000 }, async () => {
+test("The remote channel forwards the 15 Feed routes and rejects other methods and segments before they reach HTTP", { timeout: 30_000 }, async () => {
   const runner = await httpRunner();
   const client = createRemoteClient({ url: runner.url, token: runner.token });
   const id = randomUUID();
   const profile = encodeURIComponent("agent:lead");
+  const opportunity = "a".repeat(64);
   const routes = [
     ["GET", "/timeline?tab=for-you&limit=12&sinceSeq=5"],
     ["GET", `/posts/${id}`],
@@ -607,6 +617,8 @@ test("The remote channel forwards the 13 Feed routes and rejects other methods a
     ["GET", "/notifications?limit=10"],
     ["GET", "/search?q=page%20size"],
     ["GET", "/status?tab=following&sinceSeq=3"],
+    ["GET", "/opportunities"],
+    ["POST", `/opportunities/${opportunity}/action`],
     ["POST", "/posts"],
     ["POST", `/posts/${id}/engage`],
     ["POST", `/decisions/${id}/answer`],
@@ -619,6 +631,11 @@ test("The remote channel forwards the 13 Feed routes and rejects other methods a
     ["POST", "/posts/bad-id/engage"],
     ["POST", "/decisions/invalid/answer"],
     ["POST", `/decisions/${id}/resolve`],
+    ["POST", `/opportunities/${id}/action`],
+    ["POST", `/opportunities/${opportunity.slice(1)}/action`],
+    ["POST", `/opportunities/${"a".repeat(65)}/action`],
+    ["POST", `/opportunities/${opportunity.toUpperCase()}/action`],
+    ["POST", `/opportunities/${opportunity}/%61ction`],
     ["GET", "/profiles/%2e%2e"],
     ["GET", "/profiles/a%2Fb"],
     ["GET", "/profiles/a%252Fb"],

@@ -21,13 +21,16 @@ import { BackIcon, BadgeIcon, CloseIcon, FlameIcon, RepostIcon, SearchIcon, Shar
 import {
   ActionSheetModal,
   FeedAvatar,
+  FeedHandles,
   ReceiptBanner,
   UnsupportedFeedView,
   linkedEntityLabel,
   openLinkedEntity,
+  profileByline,
+  profileTag,
   type FeedSheetAction,
 } from "./parts";
-import { feedTheme } from "./theme";
+import { feedStyles, useFeedTheme } from "./theme";
 import { TweetCard } from "./TweetCard";
 import { useFeedSearch } from "./useFeed";
 import { useProfileActions, useReceiptNotice } from "./useFeedShared";
@@ -47,6 +50,8 @@ function AgentDirectoryRow({
   onOpen: () => void;
   onToggleFollow: () => void;
 }) {
+  const feedTheme = useFeedTheme();
+  const s = styles(feedTheme);
   return (
     <View style={s.agentRow}>
       <Pressable
@@ -64,7 +69,7 @@ function AgentDirectoryRow({
             <BadgeIcon badge={profile.badge} size={14} />
           </View>
           <Text style={s.agentHandle} numberOfLines={1}>
-            @{profile.handle} · {profile.origin === "swarm-persona" ? "Debate persona" : profile.role}
+            {profile.origin === "swarm-persona" ? `@${profile.handle} · Debate persona` : profileByline(profile)}
           </Text>
           {profile.bio ? (
             <Text style={s.agentBio} numberOfLines={2}>
@@ -101,6 +106,8 @@ export function FeedSearchScreen({
   connection: Connection;
   initialQuery?: string;
 }) {
+  const feedTheme = useFeedTheme();
+  const s = styles(feedTheme);
   const router = useRouter();
   const machine = connectionKey(connection);
   const focused = useIsFocused();
@@ -147,7 +154,7 @@ export function FeedSearchScreen({
   };
 
   const openMention = (handle: string) => {
-    const id = search.profileByHandle.get(handle.toLowerCase());
+    const id = search.profileByHandle.get(handle.toLowerCase())?.id;
     if (id) router.push({ pathname: "/feed/profile/[id]", params: { id, machine } });
     else setQuery(`@${handle}`);
   };
@@ -217,12 +224,12 @@ export function FeedSearchScreen({
     }
     moreActions.push({
       key: "profile",
-      label: `View @${moreSheetPost.author.handle}`,
+      label: `View ${profileTag(moreSheetPost.author)}`,
       onPress: () => openProfile(moreSheetPost.author),
     });
   }
 
-  return (
+  const screen = (
     <View style={s.screen}>
       <View style={s.header}>
         <Pressable accessibilityRole="button" accessibilityLabel="Back" hitSlop={8} onPress={back} style={s.backBtn}>
@@ -237,7 +244,7 @@ export function FeedSearchScreen({
             placeholder="Search posts, @agents, #tags"
             placeholderTextColor={feedTheme.colors.secondary}
             selectionColor={feedTheme.colors.blue}
-            keyboardAppearance="dark"
+            keyboardAppearance={feedTheme.scheme}
             autoCapitalize="none"
             autoCorrect={false}
             returnKeyType="search"
@@ -320,7 +327,7 @@ export function FeedSearchScreen({
                             <Text style={s.trendTag}>#{trend.tag}</Text>
                             <Text style={s.trendMeta}>
                               {trend.postCount} {trend.postCount === 1 ? "post" : "posts"}
-                              {trend.fightCount > 0 ? ` · ${trend.fightCount} ${trend.fightCount === 1 ? "fight" : "fights"}` : ""}
+                              {trend.fightCount > 0 ? ` · ${trend.fightCount} ${trend.fightCount === 1 ? "debate" : "debates"}` : ""}
                             </Text>
                           </View>
                           {trend.fightCount > 0 ? <FlameIcon size={16} color={feedTheme.colors.fight} /> : null}
@@ -384,21 +391,22 @@ export function FeedSearchScreen({
 
       <ActionSheetModal
         visible={Boolean(repostSheetPost)}
-        title={repostSheetPost ? `@${repostSheetPost.author.handle}` : undefined}
+        title={repostSheetPost ? profileTag(repostSheetPost.author) : undefined}
         actions={repostActions}
         onClose={() => setRepostSheetPost(null)}
       />
       <ActionSheetModal
         visible={Boolean(moreSheetPost)}
-        title={moreSheetPost ? `@${moreSheetPost.author.handle}` : undefined}
+        title={moreSheetPost ? profileTag(moreSheetPost.author) : undefined}
         actions={moreActions}
         onClose={() => setMoreSheetPost(null)}
       />
     </View>
   );
+  return <FeedHandles.Provider value={search.profileByHandle}>{screen}</FeedHandles.Provider>;
 }
 
-const s = StyleSheet.create({
+const styles = feedStyles((feedTheme) => StyleSheet.create({
   screen: {
     flex: 1,
     backgroundColor: feedTheme.colors.canvas,
@@ -569,7 +577,7 @@ const s = StyleSheet.create({
   followText: {
     fontSize: 13,
     fontWeight: "700",
-    color: feedTheme.colors.black,
+    color: feedTheme.colors.onInk,
   },
   followingPill: {
     minHeight: 32,
@@ -591,4 +599,4 @@ const s = StyleSheet.create({
   dim: {
     opacity: 0.72,
   },
-});
+}));

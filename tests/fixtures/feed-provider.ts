@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
+import type { FeedOpportunityDraft } from "@infinite/attention/feed";
 
 export async function feedProvider() {
   const calls: { path?: string; body: string }[] = [];
-  const reply = { oversized: false };
+  const reply: { oversized: boolean; opportunity?: FeedOpportunityDraft } = { oversized: false };
   const provider = createServer((req, res) => {
     let body = "";
     req.setEncoding("utf8");
@@ -11,6 +12,7 @@ export async function feedProvider() {
     req.on("end", () => {
       calls.push({ path: req.url, body });
       const text = JSON.stringify({
+        ...(reply.opportunity && JSON.parse(body).text.format.name === "feed_suggestion" ? { opportunity: reply.opportunity } : {}),
         body: `Inspect the page boundary at step ${calls.length}.`,
         stance: calls.length === 2 ? "challenge" : "support", quotePostId: null, likes: [], follows: [],
       });

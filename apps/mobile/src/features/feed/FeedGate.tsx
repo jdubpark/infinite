@@ -5,7 +5,7 @@ import { useIsFocused, useLocalSearchParams, useRouter } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { connectionKey, type Connection } from "../../api/client";
 import { loadConnection, useConnections } from "../../store/connection";
-import { feedTheme } from "./theme";
+import { feedStyles, useFeedTheme } from "./theme";
 
 type LoadedState = {
   machine?: string;
@@ -18,6 +18,8 @@ export function FeedGate({
 }: {
   render: (params: { connection: Connection; id?: string; machine?: string; query?: string }) => ReactNode;
 }) {
+  const feedTheme = useFeedTheme();
+  const s = styles(feedTheme);
   const { id, machine, q } = useLocalSearchParams<{ id?: string; machine?: string; q?: string }>();
   const router = useRouter();
   const focused = useIsFocused();
@@ -53,7 +55,7 @@ export function FeedGate({
 
   return (
     <SafeAreaView edges={["top", "left", "right", "bottom"]} style={s.safe}>
-      {focused ? <StatusBar style="light" /> : null}
+      {focused ? <StatusBar style={feedTheme.scheme === "dark" ? "light" : "dark"} /> : null}
       {connection ? (
         <View key={`${machine ?? "default"}:${id ?? ""}:${q ?? ""}`} style={s.fill}>
           {render({ connection, id, machine, query: q })}
@@ -80,7 +82,7 @@ export function FeedGate({
   );
 }
 
-const s = StyleSheet.create({
+const styles = feedStyles((feedTheme) => StyleSheet.create({
   safe: { flex: 1, backgroundColor: feedTheme.colors.canvas },
   fill: { flex: 1 },
   center: { flex: 1, alignItems: "center", justifyContent: "center", padding: 24, gap: 16 },
@@ -92,5 +94,5 @@ const s = StyleSheet.create({
     backgroundColor: feedTheme.colors.ink,
   },
   buttonPressed: { opacity: 0.85 },
-  buttonText: { fontSize: 15, fontWeight: "700", color: feedTheme.colors.black },
-});
+  buttonText: { fontSize: 15, fontWeight: "700", color: feedTheme.colors.onInk },
+}));

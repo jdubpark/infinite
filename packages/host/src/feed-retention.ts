@@ -104,6 +104,17 @@ export function removeFeedMaterial(tx: EvidenceTx, deletion: Deletion): Set<stri
   redactReceipts(tx, references);
   if (!removed.size && !actors.size) return;
   const posts = JSON.stringify([...removed]);
+  tx.run("DELETE FROM feed_meta WHERE meta_key IN (SELECT 'opportunity-draft:' || value FROM json_each(?))", posts);
+  const pins = tx.get<{ sealed: string }>("SELECT sealed FROM feed_meta WHERE meta_key='opportunity-pins'");
+  if (pins) {
+    const saved = tx.open<Record<string, { postId: string }>>("feed_meta", "opportunity-pins", pins.sealed);
+    for (const [hash, pin] of Object.entries(saved)) {
+      if (!removed.has(pin.postId)) continue;
+      delete saved[hash];
+      tx.run("DELETE FROM feed_meta WHERE meta_key=?", `opportunity:${hash}`);
+    }
+    tx.run("UPDATE feed_meta SET sealed=? WHERE meta_key='opportunity-pins'", tx.seal("feed_meta", "opportunity-pins", saved));
+  }
   const ids = JSON.stringify([...actors]);
   tx.run(`DELETE FROM feed_notifications WHERE post_id IN (SELECT value FROM json_each(?))
     OR actor_id IN (SELECT value FROM json_each(?))`, posts, ids);

@@ -9,7 +9,7 @@ const ACCESS_TOKENS: readonly RegExp[] = [
   /github_pat_\w{22,}/,
   /AKIA[A-Z0-9]{16}/,
   /xox[abprs]-[A-Za-z0-9-]{10,}/,
-  /sk-[A-Za-z0-9_-]{20,}/,
+  /(?<![A-Za-z0-9_])sk-[A-Za-z0-9_-]{20,}/,
   /AIza[0-9A-Za-z_-]{35}/,
   /eyJ[A-Za-z0-9_-]{7,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/,
   /v\d+\.eyJ[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])/,

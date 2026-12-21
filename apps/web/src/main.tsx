@@ -32,6 +32,7 @@ import { creations, lifecycles } from "./requests";
 import { MachinePicker, MachineProvider, useMachines } from "./machines";
 import { Conversation, ProjectFiles, PromptDecision, SessionLifecycle } from "./session-extras";
 import { DictationNotice, MicButton, useDictation } from "./dictation";
+import { BINDING_UNAVAILABLE_MESSAGE, canEditContext, contextSaveBody, contextSaveError, type SharedContext } from "./context-save";
 import { SessionPicker, sessionStatus, useSessionLocation, type SessionTab } from "./session-navigation";
 import "@fontsource/instrument-sans/400.css";
 import "@fontsource/instrument-sans/500.css";
@@ -1024,42 +1025,34 @@ function SessionView({
     </div>
   );
 }
-function Context({
-  session,
-  me,
-  connected,
-}: {
-  session: Session;
-  me: Me;
-  connected: boolean;
-}) {
+function Context({ session, me, connected }: { session: Session; me: Me; connected: boolean }) {
   const api = useApi();
-  const [context, setContext] = useState<{ version: number; text: string; binding?: "review-required" }>({ version: 0, text: "" });
+  const [context, setContext] = useState<SharedContext>({ version: 0, text: "" });
+  const editable = canEditContext(context);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   useEffect(() => {
-    api<typeof context>(
-      `/projects/${session.projectId}/context`,
-    )
-      .then(setContext)
-      .catch(() => setMessage("Could not load project context."));
+    let active = true;
+    setContext({ version: 0, text: "" });
+    setMessage("");
+    api<SharedContext>(`/projects/${session.projectId}/context`)
+      .then(loaded => { if (!active) return; setContext(loaded); if (!canEditContext(loaded)) setMessage(BINDING_UNAVAILABLE_MESSAGE); })
+      .catch(() => { if (active) setMessage("Could not load project context."); });
+    return () => { active = false; };
   }, [session.projectId]);
   async function save(e: React.FormEvent) {
     e.preventDefault();
+    if (!canEditContext(context)) return;
     setBusy(true);
     setMessage("");
     try {
-      const next = await api<typeof context>(
-        `/projects/${session.projectId}/context`,
-        { text: context.text, expectedVersion: context.version },
-        "PUT",
-      );
+      const next = await api<SharedContext>(`/projects/${session.projectId}/context`, contextSaveBody(context), "PUT");
       setContext(next);
       setMessage(
         "Saved for new sessions. Send changes explicitly to an existing session.",
       );
     } catch (e) {
-      setMessage((e as Error).message);
+      setMessage(contextSaveError(e));
     } finally {
       setBusy(false);
     }
@@ -1092,12 +1085,12 @@ function Context({
           id="shared-context"
           rows={8}
           value={context.text}
-          disabled={me.role !== "owner" || busy}
+          disabled={me.role !== "owner" || busy || !editable}
           onChange={(e) => setContext({ ...context, text: e.target.value })}
           maxLength={24000}
         />
         {me.role === "owner" && (
-          <button className="primary" disabled={!connected || busy}>
+          <button className="primary" disabled={!connected || busy || !editable}>
             Save context
             <Check size={16} />
           </button>

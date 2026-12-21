@@ -5,7 +5,7 @@ import type { Manager } from "./manager.js";
 import type { Session } from "./types.js";
 
 export class ContentError extends Error {
-  constructor(message: string, readonly status = 409) { super(message); }
+  constructor(message: string, readonly status = 409, readonly code?: string) { super(message); }
 }
 
 export interface ChatMessage {

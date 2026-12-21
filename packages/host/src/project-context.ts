@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { Config } from "./types.js";
 import { normalizeRemote, type WorkspaceRepositoryBinding } from "./checkout-identity.js";
@@ -21,10 +21,12 @@ const storedContext = z.object({ version: z.number().int().min(0), text: z.strin
 export interface ContextSource { projectId: string; version: number; relationship?: string }
 type WorkspaceBindings = ReadonlyMap<string, WorkspaceRepositoryBinding>;
 type ProjectBinding = z.infer<typeof savedBinding>;
-type CurrentProject = { root: string; binding?: ProjectBinding };
+type CurrentProject = { root: string; binding?: ProjectBinding; bindingId: string };
 type Epoch = z.infer<typeof epochSchema>;
 type Operation = { companyIdentity: string; companyEpoch?: Epoch; workspaceBindings?: WorkspaceBindings; bindingsLoaded: boolean; projects: Map<string, CurrentProject> };
 type LinkRead = { version: number; root: string; binding?: "review-required"; links: z.infer<typeof storedLinks>["links"] };
+
+const bindingChanged = () => new ContentError("This project was re-enrolled. Your draft was not saved.", 409, "context-binding-changed");
 
 export class ProjectContexts {
   private companyEpoch?: Epoch;
@@ -144,7 +146,13 @@ export class ProjectContexts {
       const verified = this.workspaceBindings(operation)?.get(id);
       if (verified && epoch && projectEpoch) binding = { kind: "workspace", ...verified, companyGeneration: epoch.generation, projectGeneration: projectEpoch.generation };
     }
-    const current = { root, ...(binding ? { binding } : {}) };
+    const fields = !binding ? null : binding.kind === "local"
+      ? ["local", binding.projectId, binding.companyId, binding.companyGeneration, binding.projectGeneration, binding.sourceRepositoryId ?? null, binding.deliveryRepositoryId ?? null]
+      : ["workspace", binding.companyId, binding.repositoryId, binding.companyGeneration, binding.projectGeneration];
+    const bindingId = createHmac("sha256", this.key)
+      .update(JSON.stringify(["infinite-project-context-binding", id, root, epoch?.generation ?? null, projectEpoch?.generation ?? null, fields]))
+      .digest("base64url");
+    const current = { root, ...(binding ? { binding } : {}), bindingId };
     operation.projects.set(id, current);
     return current;
   }
@@ -175,18 +183,24 @@ export class ProjectContexts {
     return context;
   }
 
-  context(id: string) { return this.contextFor(id, this.operation()); }
+  context(id: string) {
+    const operation = this.operation();
+    return { ...this.contextFor(id, operation), bindingId: this.project(id, operation).bindingId };
+  }
 
-  setContext(id: string, text: string, expectedVersion: number) {
+  setContext(id: string, text: string, expectedVersion: number, expectedBindingId: string) {
+    this.root(id);
+    if (this.companyEpoch?.identity !== this.companyIdentity() || this.projectEpochs.get(id)?.identity !== this.projectIdentity(id)) throw bindingChanged();
     const operation = this.operation();
     const current = this.project(id, operation);
     if (!current.binding) throw new ContentError("Workspace enrollment could not be verified. Retry after the repository binding is repaired.", 403);
+    if (current.bindingId !== expectedBindingId) throw bindingChanged();
     const previous = this.readSavedContext(id) ?? { version: 0 };
     if (previous.version !== expectedVersion) throw new ContentError("Context changed on another device. Reload before saving.", 409);
     const next = storedContext.parse({ version: previous.version + 1, text, root: current.root, binding: current.binding, updatedAt: new Date().toISOString() });
     writeSealed(this.contextFile(id), this.key, `context:${id}`, next);
     const { root: _root, binding: _binding, ...context } = next;
-    return context;
+    return { ...context, bindingId: current.bindingId };
   }
 
   private linkAllowed(source: string, target: string, operation: Operation): boolean {

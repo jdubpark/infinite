@@ -2028,16 +2028,11 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
       .object({
         text: z.string().max(24000),
         expectedVersion: z.number().int().min(0),
+        expectedBindingId: z.string().min(1).max(128),
       })
       .strict()
       .parse(req.body);
-    return res.json(
-      manager.projectContexts.setContext(
-        String(req.params.id),
-        body.text,
-        body.expectedVersion,
-      ),
-    );
+    return res.json(manager.projectContexts.setContext(String(req.params.id), body.text, body.expectedVersion, body.expectedBindingId));
   });
   app.use("/api", (_req, res) =>
     res.status(404).json({ code: "route-not-found", error: "Endpoint not found" }),
@@ -2058,7 +2053,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
         return res.status(error.status).json({ code: error.code, error: error.message, ...(error.category ? { category: error.category, message: error.message } : {}), ...(error.retryAfterSeconds !== undefined ? { retryAfterSeconds: error.retryAfterSeconds } : {}) });
       }
       if (error instanceof ProjectSourceError) return res.status(error.status).json({ error: error.message, code: error.code });
-      if (error instanceof ContentError) return res.status(error.status).json({ error: error.message });
+      if (error instanceof ContentError) return res.status(error.status).json({ error: error.message, ...(error.code ? { code: error.code } : {}) });
       if (error instanceof DesktopError) return res.status(error.status).json({ code: error.code, error: error.message });
       if (error instanceof z.ZodError)
         return res.status(400).json({

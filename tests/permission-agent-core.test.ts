@@ -837,6 +837,8 @@ test("readiness reports only unsupported profiles when the pilot or family count
   const issues = (strong: PermissionAgentSettings["strong"]) =>
     createPermissionAgentCore({ settings: settings({ strong }), launcher }).reviewerIssues();
   assert.deepEqual(issues([strongClaude, strongDeepSeek, extra]), []);
+  const lightFailure = createPermissionAgentCore({ settings: settings({ light: extra, strong: [strongClaude, strongDeepSeek] }), launcher });
+  assert.ok(lightFailure.reviewerIssues().includes("Unavailable profile extra"));
   assert.deepEqual(issues([strongClaude, extra]).filter(reason => reason.startsWith("Unavailable profile")), ["Unavailable profile extra"]);
   assert.deepEqual(issues([strongClaude, nanocode, extra]), ["Unavailable profile extra"]);
 });

@@ -179,13 +179,13 @@ Keep `/etc/opencode` free of symlinks, extra files, and extended access ACLs. Un
 
 On a host that launches members through sudo, configure `permissionAgent.isolation` to run Claude Code and OpenCode reviews under a dedicated Unix account. This keeps the reviewer's provider login and process streams separate from team members. Without this block, sudo reviews still use the member account and its writable home.
 
-Create `infinite-reviewer` with no login shell and its own `0700` home. Keep it out of the agent and workspace groups. Give it traversal access through the parent directories of its home and the turn directory. The host owns the `0711` work root. Only root or the host may own its ancestors. Neither the work root nor any ancestor may be a symlink or allow group or other writes. Leave the host's private `TMPDIR` unchanged.
+Create `infinite-reviewer` with no login shell and its own `0700` home. Keep it out of the agent and workspace groups. Give it traversal access through the parent directories of its home and the turn directory. The host owns the `0710` work root. Assign it to the reviewer's private group. Only root or the host may own its ancestors. Neither the work root nor any ancestor may be a symlink or allow group or other writes. Leave the host's private `TMPDIR` unchanged.
 
 ```sh
 sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin \
   --home-dir /srv/infinite-data/reviewer-home infinite-reviewer
 sudo install -d -o infinite-reviewer -g infinite-reviewer -m 0700 /srv/infinite-data/reviewer-home
-sudo install -d -o infinite-host -g infinite-host -m 0711 /srv/infinite-data/reviewer-turns
+sudo install -d -o infinite-host -g infinite-reviewer -m 0710 /srv/infinite-data/reviewer-turns
 sudo install -d -o root -g root -m 0755 /usr/local/libexec/infinite/reviewer
 for provider in claude opencode; do
   sudo install -o root -g root -m 0755 deploy/ubuntu/reviewer-wrapper.sh "/usr/local/libexec/infinite/reviewer/$provider"

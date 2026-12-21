@@ -327,23 +327,19 @@ export function createCliTurnLauncher(options: CliTurnLauncherOptions): Required
   const maxOutput = options.maxOutputBytes ?? 4 * 1024 * 1024;
   const verified = new Map<string, Promise<boolean>>();
   const isolation = options.isolation;
-  type Check = "installation" | "directory";
-  const refusals = new Map<Provider, Partial<Record<Check, string>>>();
+  type Check = "installation" | "profile" | "directory";
+  const refusals = new Map<Provider | "directory", { check: Check; reason: string }>();
   let lastPreflightWarning: string | undefined;
   const warn = (provider: Provider, check: Check | "preflight", reason: string) => {
     if (check === "preflight") {
       if (isolation && lastPreflightWarning === reason) return;
       lastPreflightWarning = reason;
     } else {
-      const reported = [...refusals.values()].some(refusal => refusal[check] === reason);
-      refusals.set(provider, { ...refusals.get(provider), [check]: reason });
-      if (reported) return;
+      const key = check === "directory" ? check : provider;
+      if (refusals.get(key)?.reason === reason) return;
+      refusals.set(key, { check, reason });
     }
     process.stderr.write(`[Infinite] Permission reviewer refused: ${reason}\n`);
-  };
-  const passed = (provider: Provider, check: Check) => {
-    const refusal = refusals.get(provider);
-    if (refusal) delete refusal[check];
   };
   const nanocode = options.nanocode && { ...options.nanocode };
   const splitIdentity = options.teams?.splitIdentity === true || profileUsesSplitIdentity(options.teams?.commandPrefix)
@@ -354,20 +350,20 @@ export function createCliTurnLauncher(options: CliTurnLauncherOptions): Required
     const member = options.agents[provider];
     const launch = reviewerCommand(provider, member, isolation);
     if (isolation && BINARY[provider] && !launch)
-      warn(provider, "installation", member ? `permissionAgent.isolation requires a sudo launch for ${provider}` : `${provider} has no profile in agents`);
+      warn(provider, "profile", member ? `permissionAgent.isolation requires a sudo launch for ${provider}` : `${provider} has no profile in agents`);
     return launch;
   };
   const installed = (provider: Provider, executable: string | undefined) => {
     const wrapper = checkReviewerWrapper(executable, isolation);
-    if (wrapper.ok) passed(provider, "installation");
-    else warn(provider, "installation", wrapper.reason);
+    if (wrapper.ok || wrapper.check === "directory") refusals.delete(provider);
+    if (!wrapper.ok) warn(provider, wrapper.check, wrapper.reason);
     return wrapper.ok;
   };
   const createWorkDir = (provider: PermissionProfile["provider"]) => {
     const workRoot = provider !== "nanocode" && isolation ? isolation.workRoot : options.workRoot ?? tmpdir();
     try {
       const cwd = mkdtempSync(join(workRoot, "infinite-permission-turn-"));
-      if (provider !== "nanocode") passed(provider, "directory");
+      if (provider !== "nanocode") refusals.delete("directory");
       return cwd;
     } catch (error) {
       if (!isolation || provider === "nanocode") throw error;
@@ -406,7 +402,7 @@ export function createCliTurnLauncher(options: CliTurnLauncherOptions): Required
       const launch = launchOf(profile);
       if (!launch || !isSudoLaunch(launch.command)) return !!launch;
       if (!installed(profile.provider, launch.prefix.at(-1))) return false;
-      if (refusals.get(profile.provider)?.directory) {
+      if (refusals.has("directory")) {
         const cwd = createWorkDir(profile.provider);
         if (!cwd) return false;
         rmSync(cwd, { recursive: true, force: true });
@@ -415,9 +411,10 @@ export function createCliTurnLauncher(options: CliTurnLauncherOptions): Required
     },
     unsupportedReason(profile) {
       if (profile.provider === "nanocode") return probe.unsupportedReason(profile.sha256);
-      const refusal = refusals.get(profile.provider);
-      if (refusal?.installation) return "The sudo reviewer wrapper or CLI failed verification. Check the reviewer installation.";
-      if (refusal?.directory) return "The host cannot create a reviewer turn directory. Check the reviewer work root.";
+      const failure = refusals.get(profile.provider)?.check;
+      if (failure === "profile") return `Configure a sudo member profile for the isolated ${profile.provider} reviewer.`;
+      if (failure === "installation") return "The sudo reviewer wrapper or CLI failed verification. Check the reviewer installation.";
+      if (refusals.has("directory")) return "The host cannot create a reviewer turn directory. Check the reviewer work root.";
       return undefined;
     },
     async run(turn) {

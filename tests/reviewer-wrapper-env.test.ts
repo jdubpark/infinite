@@ -307,7 +307,7 @@ function isolatedReviewers(t: TestContext, workOwner: (path: string) => number =
   const isolation = { user: "infinite-reviewer", launcherDir, workRoot };
   for (const dir of [launcherDir, bin, workRoot, home, runtime]) mkdirSync(dir, { recursive: true });
   chmodSync(dirname(workRoot), 0o750);
-  chmodSync(workRoot, 0o711);
+  chmodSync(workRoot, 0o710);
   mockReviewerInstallation(t, base, path => path === workRoot ? workOwner(workRoot) : 0);
   const source = readFileSync("deploy/ubuntu/reviewer-wrapper.sh");
   for (const provider of ["claude", "opencode"]) {
@@ -368,11 +368,13 @@ test("isolated turns use the reviewer sudo account and recheck the wrapper and w
   for (let i = 0; i < 2; i++) assert.deepEqual(await launcher.run(turn), refused);
   assert.equal(lines.filter(line => line.includes("does not match the shipped reviewer wrapper")).length, 1);
   writeFileSync(wrapper, source);
-  for (const mode of [0o700, 0o731, 0o713]) {
+  for (const mode of [0o700, 0o731, 0o713, 0o711, 0o510]) {
     chmodSync(workRoot, mode);
+    assert.equal(launcher.supports(strongClaude), false);
+    assert.match(launcher.unsupportedReason(strongClaude) ?? "", /reviewer work root/);
     assert.deepEqual(await launcher.run(turn), refused);
   }
-  chmodSync(workRoot, 0o711);
+  chmodSync(workRoot, 0o710);
   workOwner = uid + 1;
   assert.deepEqual(await launcher.run(turn), refused);
   workOwner = uid;
@@ -386,6 +388,7 @@ test("isolated turns use the reviewer sudo account and recheck the wrapper and w
   assert.ok(lines.some(line => line.includes(`${link} is not a directory`)));
   const direct = createCliTurnLauncher({ agents: { claude: { command: join(bin, "claude"), args: [] } }, isolation });
   assert.equal(direct.supports(strongClaude), false);
+  assert.match(direct.unsupportedReason(strongClaude) ?? "", /sudo member profile/);
   assert.deepEqual(await direct.run(turn), refused);
   assert.equal(lines.filter(line => line.includes("requires a sudo launch for claude")).length, 1);
   const missing = createCliTurnLauncher({ agents: {}, isolation });
@@ -415,14 +418,14 @@ test("readiness reports isolated wrapper, CLI and work root failures and warns a
   for (const [file, profile, expected] of [
     [join(isolation.launcherDir, "claude"), strongClaude, "launchers/claude is not an executable"],
     [join(bin, "opencode"), openCode, "/opt/infinite-reviewer/v1/bin/opencode is not an executable"],
-    [isolation.workRoot, strongClaude, "needs other execute permission"],
+    [isolation.workRoot, strongClaude, "needs mode 0710"],
   ] as const) {
     const mode = lstatSync(file).mode & 0o777;
     for (let attempt = 1; attempt <= 2; attempt++) {
       chmodSync(file, 0o700);
       assert.deepEqual(await launcher.run({ ...turn, profile }), refused);
       const reason = launcher.unsupportedReason(profile);
-      assert.ok(reason && reason.includes("sudo reviewer wrapper"), reason);
+      assert.ok(reason && reason.includes(file === isolation.workRoot ? "reviewer work root" : "sudo reviewer wrapper"), reason);
       assert.doesNotMatch(reason, /\//);
       const status = core.readiness();
       assert.equal(status.ready, false);
@@ -430,7 +433,8 @@ test("readiness reports isolated wrapper, CLI and work root failures and warns a
       assert.deepEqual(core.readiness(), status);
       assert.equal(lines.filter(line => line.includes(expected)).length, attempt);
       chmodSync(file, mode);
-      assert.deepEqual(core.readiness(), { ready: true, reasons: [] });
+      assert.equal(launcher.supports(profile), true);
+      if (attempt === 2) assert.deepEqual(core.readiness(), { ready: true, reasons: [] });
       assert.equal(launcher.unsupportedReason(profile), undefined);
     }
   }
@@ -450,7 +454,7 @@ test("an isolated mkdtemp failure refuses the turn and reports the errno before 
   assert.equal(existsSync(isolation.workRoot), false);
   removeRoot = false;
   mkdirSync(isolation.workRoot);
-  chmodSync(isolation.workRoot, 0o711);
+  chmodSync(isolation.workRoot, 0o710);
   assert.equal(launcher.supports(strongClaude), true);
   assert.equal(launcher.unsupportedReason(strongClaude), undefined);
   assert.deepEqual(fs.readdirSync(isolation.workRoot), []);

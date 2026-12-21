@@ -861,7 +861,8 @@ The host checks the dedicated wrappers in `launcherDir` against one shipped
 fingerprint for all instances. The wrappers remove provider credential and
 endpoint overrides and keep temporary files under the reviewer's home.
 The host creates a fresh `0755` turn directory under the host-owned
-`workRoot` (install mode `0711`). The reviewer needs traversal access.
+`workRoot` (mode `0710`). Assign it to the reviewer's private group so only
+the host and reviewer can traverse it.
 The host rejects symbolic links and group or other write access throughout
 that directory chain. Only root or the host may own the ancestors.
 

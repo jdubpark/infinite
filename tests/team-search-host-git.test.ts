@@ -164,6 +164,61 @@ test("resuming a search with a removed check returns its final disposition", asy
   assert.equal(result, search());
 });
 
+test("steering stops earlier search work even after the revision advances", async t => {
+  const { f, run, search, host, bad } = await fixture(t);
+  const calls: string[] = [];
+  const runtime = new TeamSearchRuntime({
+    ...host, stopOperations: () => calls.push("stop"), stopMember: (_, m) => calls.push(m.memberId),
+    cancelChallengerLaunch: (_, _s, launch) => calls.push("cancel " + launch),
+    releaseChampion: unexpected, integrateWinner: unexpected, captureCandidate: unexpected, runCheckCommand: unexpected,
+  });
+  Object.assign(search(), { state: "wide", widened: true, pending: ["late"], launches: 1 });
+  run.revision++;
+  runtime.onHalt(f, "steer");
+  assert.equal(search().endReason, "steer");
+  assert.deepEqual(calls, ["stop", bad.memberId, "cancel 1"]);
+  assert.deepEqual(runtime.widenedHistory(run.projectId), ["none"]);
+  run.tasks = [];
+  const late = { ...bad, memberId: randomUUID() };
+  run.members.push(late);
+  const receipt = { kind: "started" as const, launch: 1, challengers: [{ memberId: late.memberId, profileId: "late" }] };
+  runtime.dispatchEvent(f, search().id, receipt);
+  runtime.dispatchEvent(f, search().id, receipt);
+  assert.deepEqual(calls, ["stop", bad.memberId, "cancel 1", late.memberId]);
+  assert.equal(search().pending, undefined);
+});
+
+test("a gate receipt cannot integrate an old candidate into a replacement task with the same ID", async t => {
+  const { f, run, search, host, good, capture } = await fixture(t);
+  await capture(good);
+  let stopped = 0;
+  const runtime = new TeamSearchRuntime({
+    ...host, stopOperations: () => { stopped++; }, stopMember: () => {},
+    releaseChampion: unexpected, integrateWinner: unexpected,
+  });
+  run.revision++;
+  run.tasks = [{ ...run.tasks[0]!, revision: run.revision }];
+  runtime.onGateCompleted(f, search().id, { memberId: good.memberId, outcome: "pass", ms: 1 });
+  assert.equal(search().state, "abandoned");
+  assert.equal(search().endReason, "revision");
+  assert.equal(stopped, 1);
+});
+
+test("resume checks the required command before starting a capture or a queued gate", async t => {
+  const { f, host, search, bad, capture } = await fixture(t);
+  await capture(bad);
+  search().contestants[0]!.resultAt = new Date().toISOString();
+  f.config.projects[0]!.team!.checks = [];
+  const calls: string[] = [];
+  const runtime = new TeamSearchRuntime({
+    ...host, captureCandidate: unexpected, startChallengers: unexpected, runCheckCommand: unexpected,
+    stopOperations: () => calls.push("stop"), releaseChampion: () => calls.push("release"),
+  });
+  const result = runtime.dispatchEvent(f, search().id, { kind: "resume" });
+  assert.equal(result?.state, "abandoned");
+  assert.deepEqual(calls, ["stop", "release"]);
+});
+
 test("a shorter search limit stops a slow base command before it can arm challengers", async t => {
   const { f, baseCommit, search, gate, copies } = await fixture(t, "live", false, false, () => ({
     command: process.execPath, args: ["-e", "setTimeout(() => process.exit(1), 4000)"],

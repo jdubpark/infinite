@@ -235,6 +235,8 @@ test("queue classifies delegated member prompts before hiding tool input", async
     });
 
     assert.equal(teams.promptOwner(member.sessionId, publicAttention(row.attention).prompt!), "user");
+    assert.equal(teams.promptAssignment(member.sessionId, publicAttention(row.attention).prompt!).reviewReason,
+      "The coordinator could not identify a one-time choice it can review. This run has 25 of 25 coordinator reviews left.");
     assert.equal(teams.promptOwner(member.sessionId, prompt), "undecided");
     assert.deepEqual((await read(teams)).decisions, []);
 
@@ -263,13 +265,21 @@ test("queue classifies delegated member prompts before hiding tool input", async
     }));
     revoked.close();
     f.writeTeam();
-    const exhausted = (await read(f.openTeam())).decisions[0];
+    const capped = f.openTeam();
+    const exhausted = (await read(capped)).decisions[0];
     assert.equal(exhausted?.kind, "session");
     assert.deepEqual(exhausted.prompt.tool?.input, {});
     assert.deepEqual([revokedReason, "reviewReason" in exhausted ? exhausted.reviewReason : undefined], [
       "The owner revoked permission review for this team.",
       "This team reached its limit of 25 permission reviews.",
     ]);
+    capped.close();
+    const escalated = { ...f.run.permissionDecisions[0], promptId: 1, promptHash: prompt.hash!, status: "escalated" as const };
+    f.run.permissionDecisions = [escalated, { ...escalated, id: "retry" }];
+    f.writeTeam();
+    const reviewed = (await read(f.openTeam())).decisions[0];
+    assert.equal("reviewReason" in reviewed && reviewed.reviewReason,
+      "The team sent this permission request to you for review. This run has 24 of 25 coordinator reviews left.");
   } finally { f.close(); }
 });
 

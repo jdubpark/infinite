@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 
 type AppStateStatus = "active" | "inactive" | "background";
 type AppStateListener = (state: AppStateStatus) => void;
@@ -30,12 +30,12 @@ export function View({ children }: { children?: ReactNode }) {
   return <div>{children}</div>;
 }
 
-export function ScrollView({ children }: { children?: ReactNode }) {
-  return <div>{children}</div>;
+export function ScrollView({ children, refreshControl }: { children?: ReactNode; refreshControl?: ReactNode }) {
+  return <div>{refreshControl}{children}</div>;
 }
 
-export function RefreshControl() {
-  return null;
+export function RefreshControl({ onRefresh }: { onRefresh: () => void }) {
+  return <button type="button" onClick={onRefresh}>Refresh</button>;
 }
 
 export function ActivityIndicator() {
@@ -114,8 +114,14 @@ export function Section({ title, children }: { title: string; count?: number; ch
   return <section><h2>{title}</h2>{children}</section>;
 }
 
+export function Disclosure({ title, children }: { title: string; children?: ReactNode }) {
+  const [expanded, setExpanded] = useState(false);
+  return <div><button type="button" aria-expanded={expanded} onClick={() => setExpanded(value => !value)}>{title}</button>{expanded ? children : null}</div>;
+}
+
 export const t = {
   banner: {},
+  body: {},
   label: {},
   mono: {},
   note: {},

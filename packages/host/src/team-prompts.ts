@@ -226,22 +226,9 @@ function goalContextText(goal: NonNullable<TeamRun["goal"]>, role?: TeamMember["
 }
 export const recoveryAuthorityGuidance = "Replan only within the existing objective, pinned verification, permissions, and parent scope. Do not bypass a provider denial or infer owner approval; ask the owner if a material decision is needed.";
 
-function visibleRecoveryFeedback(run: TeamRun, feedback: string | undefined, authors: readonly SearchAuthor[]): string | undefined {
-  const original = feedback;
-  if (!original?.includes("Automatic PM recovery ") || !authors.some(author => original.includes(author.memberId))) return feedback;
-  let visible = original;
-  const fallback = `Diagnose and resolve the interrupted work using the available evidence. Preserve original workspaces, inspect retained permitted work read-only, and carry only approved work forward through a new assignment. ${recoveryAuthorityGuidance}`;
-  const source = run.recovery?.source;
-  if (source && !searchAuthorVisible(authors, source.memberId, source.revision)) {
-    const sentence = `Diagnose and resolve the reported ${source.code} from member ${source.memberId} at revision ${source.revision}.`;
-    if (visible.includes(sentence)) {
-      const evidence = ` Source evidence: ${source.reason}`;
-      if (visible.includes(" Source evidence: ") && !visible.includes(evidence)) return fallback;
-      visible = visible.replaceAll(sentence, "Diagnose and resolve the interrupted work using the available evidence.").replaceAll(evidence, "");
-    }
-  }
-  const retained = visible.split("\n").filter(line => !authors.some(author => line.startsWith(`${author.memberId} (`))).join("\n");
-  return authors.some(author => retained.includes(author.memberId)) ? fallback : retained;
+function visibleRecoveryFeedback(feedback: string | undefined, authors: readonly SearchAuthor[]): string | undefined {
+  if (!feedback?.includes("Automatic PM recovery ") || !authors.some(author => feedback.includes(author.memberId))) return feedback;
+  return `Diagnose and resolve the interrupted work using the available evidence. Preserve original workspaces, inspect permitted work read-only, and carry only approved work forward through a new assignment. ${recoveryAuthorityGuidance}`;
 }
 
 function visibleSearchRun(run: TeamRun): TeamRun {
@@ -269,7 +256,7 @@ function visibleSearchRun(run: TeamRun): TeamRun {
 }
 
 export function teamContext(run: TeamRun, feedback?: string, configuredProject?: Pick<TeamProject, "setup" | "checks">, role?: TeamMember["role"], permissionRecoveryHistory: TeamPermissionRecoveryView[] = [], advisoryMemory?: string): TeamContextSnapshot {
-  feedback = visibleRecoveryFeedback(run, feedback, privateSearchAuthors(run));
+  feedback = visibleRecoveryFeedback(feedback, privateSearchAuthors(run));
   run = visibleSearchRun(run);
   const continuations = (run as TeamRun & { continuations?: TeamContinuationSnapshot[] }).continuations ?? [];
   const snapshot: TeamContextSnapshot = {
@@ -435,7 +422,7 @@ const textSections = (...texts: string[]): TeamPromptSection[] => texts.filter(B
 export function teamPromptSpec(run: TeamRun, role: TeamMember["role"], task?: TeamTask | TeamScout, feedback?: string, provider: Provider = run.provider, modelProfile?: TeamModelProfile, configuredProject?: Pick<TeamProject, "setup" | "checks">, permissionRecoveryHistory: TeamPermissionRecoveryView[] = [], publishHeads = true, advisoryMemory?: string): { prompt: string; promptSections: TeamPromptSection[] } {
   const authors = privateSearchAuthors(run);
   if (task && "dependsOn" in task) task = visibleSearchTask(task, authors);
-  feedback = visibleRecoveryFeedback(run, feedback, authors);
+  feedback = visibleRecoveryFeedback(feedback, authors);
   run = visibleSearchRun(run);
   const deliveryBranch = teamDeliveryBranch(run) ?? "";
   if (role === "delivery" && run.delivery && !deliveryBranch) throw new TeamError(409, "delivery-branch-unknown", UNKNOWN_DELIVERY_BRANCH);

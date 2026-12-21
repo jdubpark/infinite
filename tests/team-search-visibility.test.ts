@@ -45,10 +45,11 @@ test("later feedback remains available after a private recovery while stale reco
     assert.equal(teamContext(run, feedback, undefined, role).feedback, feedback);
     assert.ok(teamPrompt(run, role, undefined, feedback).includes(feedback));
   }
-  const stale = `Automatic PM recovery 1 of 2. Diagnose and resolve the reported agent-blocked from member ${primary.memberId} at revision ${primary.revision}. The original report and every sibling report remain in team history. Replan only within the existing objective, pinned verification, permissions, and parent scope. Do not bypass a provider denial or infer owner approval; ask the owner if a material decision is needed. Source evidence: ${SEARCH_MARKERS.primary}`;
+  const stale = `Automatic PM recovery 1 of 2. Diagnose and resolve the reported agent-blocked from member ${primary.memberId} at revision ${primary.revision}. The original report and every sibling report remain in team history. Replan only within the existing objective, pinned verification, permissions, and parent scope. Do not bypass a provider denial or infer owner approval; ask the owner if a material decision is needed. Source evidence: ${SEARCH_MARKERS.primary}\nprivate follow-up`;
   const recovered = teamContext(run, stale, undefined, "project-manager");
   for (const text of [JSON.stringify(recovered), teamPrompt(run, "project-manager", undefined, stale)]) {
     assert.ok(text.includes("Do not bypass a provider denial or infer owner approval"));
+    assert.ok(!text.includes("private follow-up"));
     assert.ok(!text.includes(primary.memberId));
     assert.ok(!text.includes(SEARCH_MARKERS.primary));
   }

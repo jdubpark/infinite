@@ -14,7 +14,7 @@ import { TeamError, assertMemberReadOnly } from "./team-workspace.js";
 import { commandStopReasons, stopFenced } from "./team-command-fence.js";
 import { HOST_LOAD_REASON_PREFIX } from "./host-load.js";
 import { permissionEvidenceHash } from "./team-permissions.js";
-import { activeMember, answerFeedback, assignment, livePermissionRecoveryStatuses, permissionCoordinatorDecision, terminalPermissionCoordinator, timestamp, type TeamKernel } from "./team-kernel.js";
+import { activeMember, answerFeedback, assignment, canReuseMemberPrompt, livePermissionRecoveryStatuses, permissionCoordinatorDecision, terminalPermissionCoordinator, timestamp, type TeamKernel } from "./team-kernel.js";
 import { expireQueuedPermissionReview, isBenignFenceError, isBenignStopError, type TeamDiagnostics } from "./team-diagnostics.js";
 import type { TeamReviewFeedback } from "./team-review-feedback.js";
 import { recoverableOperationFailure, recoverableUnattributedResult } from "./team-recovery.js";
@@ -404,8 +404,10 @@ export class TeamStepper {
         if (prior.role === "scout" && run.members.filter(member => holdsReadSlot(member, run.revision)).length >= run.parallelism) continue;
         await this.host.memberWork.collect(stored, prior);
         const answeredBy = decisionAnswerLabel(decision);
-        const next = this.host.newMember(run, prior.role, prior.cwd, prior.baseCommit, prior.taskId, appendBuiltPrompt(builtPromptForMember(stored, prior), `${answeredBy} answered: ${decision.answer}`), prior.modelProfile);
-        next.contextFeedback = answerFeedback(prior, decision);
+        const prompt = canReuseMemberPrompt(run, prior)
+          ? appendBuiltPrompt(builtPromptForMember(stored, prior), `${answeredBy} answered: ${decision.answer}`) : undefined;
+        const next = this.host.newMember(run, prior.role, prior.cwd, prior.baseCommit, prior.taskId, prompt, prior.modelProfile);
+        next.contextFeedback = answerFeedback(run, prior, decision);
         next.provider = next.modelProfile?.provider ?? prior.provider ?? run.provider;
         prior.status = "stopped"; run.members.push(next);
         this.host.linkReplacement(stored, next, prior, "answer");

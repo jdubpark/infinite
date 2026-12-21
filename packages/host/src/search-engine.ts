@@ -21,7 +21,7 @@ export function searchPolicy(saved: TeamSearch = {}): SearchPolicy {
     gateMinutes: saved.gateMinutes ?? d.gateMinutes, waitMinutes: saved.waitMinutes ?? d.waitMinutes };
 }
 
-const GATE_SETUP_MINUTES = 20;
+export const GATE_SETUP_MINUTES = 20;
 const SEARCHES_PER_RUN = 2;
 const SHARE_WINDOW = 100;
 const RESERVE = 3;
@@ -258,10 +258,14 @@ function settle(ctx: Ctx): void {
   if (allDone || waitOver) end(ctx, "exhausted", !allDone || s.contestants.some(c => c.left === "wait") ? "wait" : "all-failed");
 }
 
+function wideningFits(s: SearchState, view: RunView): boolean {
+  const rest = s.holdUntil ?? plus(view.now, allowanceMinutes(view.policy, false));
+  return !pastDeadline(view.deadline, rest);
+}
+
 function widen(ctx: Ctx, arming: boolean): void {
   const { s, view } = ctx;
-  const rest = s.holdUntil ?? plus(view.now, allowanceMinutes(view.policy, false));
-  if (pastDeadline(view.deadline, rest)) {
+  if (!wideningFits(s, view)) {
     if (!arming) end(ctx, "abandoned", "deadline");
     return;
   }
@@ -274,6 +278,12 @@ function widen(ctx: Ctx, arming: boolean): void {
   } else if (!arming) end(ctx, "exhausted", "no-challenger");
 }
 
+export function pendingChallengers(s: SearchState, view: RunView): string[] {
+  if (s.mode !== "live" || view.policy.mode !== "live" || s.state !== "armed" || !s.pending ||
+      reached(view.now, s.waitUntil) || reached(view.now, s.holdUntil) || !wideningFits(s, view)) return [];
+  return pickChallengers(s, view);
+}
+
 function pickChallengers(s: SearchState, view: RunView): string[] {
   if (view.otherSearchWide || view.championFamily === undefined) return [];
   const room = Math.min(view.policy.attempts - s.contestants.length, view.spareWorkerSlots, view.freeSessionSlots, view.spareAttempts - RESERVE);
@@ -281,6 +291,7 @@ function pickChallengers(s: SearchState, view: RunView): string[] {
   const picked: string[] = [];
   for (const candidate of view.candidates) {
     if (picked.length >= room) break;
+    if (s.pending && !s.pending.includes(candidate.profileId)) continue;
     if (candidate.family === undefined || candidate.limited || families.has(candidate.family)) continue;
     families.add(candidate.family);
     picked.push(candidate.profileId);

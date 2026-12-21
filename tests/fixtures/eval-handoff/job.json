@@ -1,0 +1,28 @@
+{
+  "baseCommit": "HEAD",
+  "allowanceMs": 2500,
+  "repair": { "program": "repair.mjs", "family": "offline-editor" },
+  "review": { "program": "review.mjs", "family": "offline-review" },
+  "evaluate": "checks.mjs",
+  "tasks": [{
+    "sourceTrial": "attempt-1",
+    "reproduce": { "program": "reproduce.mjs", "family": "offline-author" },
+    "ownerWork": "in-base",
+    "decision": "settled",
+    "ownerPaths": ["tests/fixtures/eval-handoff/prefix.txt"],
+    "capsule": {
+      "objective": "Route home and help under the application prefix.",
+      "steering": ["Keep existing routes."],
+      "ownerAnswers": [{ "question": "May the prefix change?", "answer": "No." }],
+      "task": {
+        "id": "routes",
+        "title": "Complete the routes",
+        "instructions": "Append a slash and the route name to the prefix for each new route.",
+        "paths": ["tests/fixtures/eval-handoff/routes.json"]
+      }
+    },
+    "requiredChecks": ["legacy", "home", "help"],
+    "failedCheck": "help",
+    "inputs": { "legacy": "/archive", "home": "/docs/home", "help": "/docs/help" }
+  }]
+}

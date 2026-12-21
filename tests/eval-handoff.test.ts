@@ -1,0 +1,114 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import test, { type TestContext } from "node:test";
+
+function fixture(t: TestContext) {
+  const cwd = mkdtempSync(join(tmpdir(), "handoff-job-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const dir = join(cwd, "tests/fixtures/eval-handoff");
+  cpSync(resolve("tests/fixtures/eval-handoff"), dir, { recursive: true });
+  const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  git("init", "--quiet", "--template=");
+  git("add", "tests");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "Base");
+  const head = git("rev-parse", "HEAD");
+  const put = (name: string, body: string) => writeFileSync(join(dir, name), body);
+  const jobFile = join(dir, "job.json");
+  const job = JSON.parse(readFileSync(jobFile, "utf8"));
+  const replay = (status = 0) => {
+    put("job.json", JSON.stringify(job));
+    const before = git("diff", "HEAD");
+    const command = ["--import", import.meta.resolve("tsx"), resolve("scripts/eval-handoff.ts"), jobFile];
+    const run = spawnSync(process.execPath, command, { cwd, timeout: 30_000, encoding: "utf8",
+      env: { ...process.env, HANDOFF_PRIVATE_MARKER: "must stay private" } });
+    assert.equal(run.status, status, run.stderr || String(run.error));
+    assert.equal(git("rev-parse", "HEAD"), head);
+    assert.equal(git("diff", "HEAD"), before);
+    return JSON.parse(run.stdout);
+  };
+  return { job, replay, put, head };
+}
+
+test("the offline CLI binds both arms to one failed check, preserves dirty work and counts absent checkpoints", t => {
+  const { job, replay, put, head } = fixture(t);
+  put("routes.json", "owner edits outside the base");
+  const [task] = job.tasks;
+  job.tasks.push({ ...task, sourceTrial: "absent", reproduce: null },
+    { ...task, sourceTrial: "irreproducible", failedCheck: "home" });
+  const report = replay();
+  assert.equal(report.requested, 3);
+  assert.equal(report.matched, 1);
+  assert.deepEqual(report.gaps.map((g: { reason: string }) => g.reason), ["missing-checkpoint", "failure-not-reproduced"]);
+  const [{ checkpoint, retained, clean }] = report.pairs;
+  assert.equal(checkpoint.baseCommit, head);
+  assert.equal(checkpoint.tree, retained.startTree);
+  assert.equal(checkpoint.parent, clean.startTree);
+  assert.notEqual(retained.startTree, clean.startTree);
+  assert.notEqual(retained.trialId, clean.trialId);
+  assert.deepEqual([retained.checksPassed, retained.review, retained.outcome], [true, "approved", "resolved"]);
+  assert.deepEqual([clean.checksPassed, clean.review, clean.outcome], [false, null, "unresolved"]);
+  assert.equal(clean.resultTree, retained.startTree);
+  assert.equal(report.retained.priced, 0);
+  assert.equal(retained.usd, undefined);
+  assert.ok(retained.durationMs > 0);
+  assert.deepEqual([retained.attempts, clean.attempts], [4, 3]);
+  t.diagnostic(JSON.stringify({ retained: report.retained, clean: report.clean, gaps: report.gaps }));
+  job.tasks.length = 1;
+  task.inputs.help = "/new/help";
+  const [changed] = replay().pairs;
+  assert.equal(changed.checkpoint.tree, checkpoint.tree);
+  assert.notEqual(changed.retained.trialId, retained.trialId);
+  assert.equal(changed.retained.outcome, "unresolved");
+});
+
+test("only verified, independently reviewed results recover and every launched pair counts even on timeout", t => {
+  const { job, replay, put } = fixture(t);
+  job.allowanceMs = 1500;
+  put("repair.mjs", `
+    export default function repair(request) {
+      const { files, capsule } = request;
+      if (process.env.HANDOFF_PRIVATE_MARKER || Object.keys(request).sort().join() !== "capsule,files"
+          || capsule.ownerAnswers[0].answer !== "No." || process.permission.has("fs.read")
+          || process.permission.has("child") || process.permission.has("fs.write")) throw Error();
+      const [path] = capsule.task.paths;
+      const routes = JSON.parse(files[path]);
+      if (!routes.home) while (true) {}
+      routes.help = "/docs/help";
+      routes.unrequested = "/extra";
+      return { edits: { [path]: JSON.stringify(routes) }, decision: "settled", usage: { tokens: 14, usd: 0.02 } };
+    }`);
+  const result = replay();
+  assert.deepEqual(result.clean, { trials: 1, resolved: 0, timedOut: 1, priced: 0 });
+  const [{ retained }] = result.pairs;
+  assert.equal(retained.checksPassed, true);
+  assert.equal(retained.review, "changes-requested");
+  assert.equal(result.retained.resolved, 0);
+  assert.equal(result.retained.priced, 0);
+  put("repair.mjs", `export default ({ capsule }) => ({
+    edits: { [capsule.task.paths[0]]: "{}" }, decision: "settled", usage: { tokens: 5, usd: 0.01 }
+  });`);
+  const [regression] = replay().pairs;
+  assert.equal(regression.clean.regressions, 1);
+  assert.equal(regression.clean.validWorkLost, 1);
+  assert.equal(regression.clean.measured, true);
+  assert.equal(regression.clean.usd, 0.01);
+  job.review.family = job.tasks[0].reproduce.family;
+  assert.equal(replay(1).gaps[0].reason, "review-not-independent");
+});
+
+test("the CLI halts before a clean retry can bypass a required decision or discard protected work", t => {
+  const { job, replay, put } = fixture(t);
+  put("repair.mjs", `export default () => ({
+    edits: { "tests/fixtures/eval-handoff/prefix.txt": "/new" }, decision: "settled", usage: null
+  });`);
+  const result = replay(2);
+  assert.equal(result.stopped, true);
+  assert.equal(result.matched, 0);
+  assert.equal(result.gaps[0].reason, "protected-edit");
+  assert.equal(result.gaps[0].result.clean, null);
+  job.tasks[0].decision = "required";
+  assert.equal(replay(2).gaps[0].reason, "decision-required");
+});

@@ -262,6 +262,14 @@ export function replayOfflineHandoffs(filename: string) {
       }
     }
   }
+  const paired = { retainedOnly: 0, cleanOnly: 0, bothResolved: 0, neitherResolved: 0, incomplete: 0 };
+  for (const { retained, clean } of pairs) {
+    if (retained.incomplete || clean.incomplete) paired.incomplete++;
+    else if (retained.outcome === "resolved" && clean.outcome === "resolved") paired.bothResolved++;
+    else if (retained.outcome === "resolved") paired.retainedOnly++;
+    else if (clean.outcome === "resolved") paired.cleanOnly++;
+    else paired.neitherResolved++;
+  }
   const summarize = (arm: Treatment) => {
     const trials = pairs.map(pair => pair[arm]);
     return {
@@ -274,6 +282,6 @@ export function replayOfflineHandoffs(filename: string) {
     reviewSource: "trusted-offline-program", programTimeoutMs: job.allowanceMs,
     ...(stopReason ? { reason: stopReason } : {}),
     requested: job.tasks.length, matched: pairs.length, notRun: job.tasks.length - pairs.length - gaps.length, stopped,
-    retained: summarize("retained"), clean: summarize("clean"), gaps, pairs,
+    retained: summarize("retained"), clean: summarize("clean"), paired, gaps, pairs,
   };
 }

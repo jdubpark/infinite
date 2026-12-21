@@ -176,6 +176,10 @@ SwiftUI + CryptoKit desktop client (`npm run desktop:install`, requires macOS 14
 
 Expo / React Native client (Android-first with iOS build configuration). Always connects over `@infinite/remote` encrypted WebSockets (direct Tailscale Serve HTTPS or blind relay behind Cloudflare Access), storing keys in Android Keystore or iOS Keychain via `expo-secure-store`. Features Board, Decision Queue (`/decisions`, oldest-first session prompts, team decisions, and mission decisions with explicit control takeover and idempotent retries), Sessions (Attention Brief, Conversation, Activity, Read-only Files, Screen plus steering), Understand (Current vs Planned vs Difference, Work Briefs, native SVG diagrams, offline metadata cache), Teams (with blackboard evidence sheet, outcome groups, wait reasons, and spinner-only indicators), Goals (with Reported numbers curves over the relay), Missions (with live progress inspector), Cost, Permissions, native speech dictation (`ExpoSpeechRecognition`), and optional minimal-body Expo push notifications.
 
+Open **Board → Decisions** to review pending requests. A link from Feed opens the selected request. If it has left the queue, choose **Review remaining decisions** to continue.
+
+The owner can tap **Approve once** or **Reject** on a complete Claude Bash prompt with a clear one-time choice. The phone takes free control for that answer and checks the current request before sending. Another device keeps control until you choose **Take over**. Open **More options** to review a persistent permission. If delivery is uncertain, **Retry** sends the original answer with the same request ID.
+
 ```sh
 npm run android -w @infinite/mobile
 npm run ios -w @infinite/mobile

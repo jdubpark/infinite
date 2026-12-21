@@ -1,7 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { Prompt } from "@infinite/attention";
-import { detectPrompt, dialogCommand, hasTruncatedEvidence, oneShotPermissionOption, truncateInput } from "@infinite/attention";
+import {
+  correlates, detectPrompt, dialogCommand, hasTruncatedEvidence, mapClaudeHook, mergeScreenIntoPrompt,
+  oneShotPermissionOption, truncateInput, screenDecision, initialAttention,
+} from "@infinite/attention";
 
 const dialog: Prompt = {
   id: 7,
@@ -184,6 +187,71 @@ test("a Claude dialog still takes its bottom question as the title", () => {
   ])!;
   assert.equal(prompt.title, "Do you want to proceed?");
   assert.match(prompt.detail ?? "", /Does the suite pass locally\?/);
+});
+
+const rule = "╌".repeat(120);
+const persistent = "Yes, and don’t ask again for: python3 *";
+function bashPanel(command: string, labels = ["Yes", persistent, "No"]) {
+  return [
+    "─".repeat(120), " Bash command", " Check state", rule,
+    ...command.split("\n").map(line => ` │ ${line}`), rule,
+    " This command requires approval", "", " Do you want to proceed?",
+    ...labels.map((label, i) => ` ${i ? " " : "❯"} ${i + 1}. ${label}`),
+    "", " Esc to cancel · Tab to amend",
+  ];
+}
+
+test("a Claude Bash permission keeps its identity through activity redraws and changes with the panel", () => {
+  const panel = bashPanel("git status");
+  const read = (lines: string[], marker = "●") =>
+    detectPrompt(["old output", `${marker} Checking state`, "⎿ $ git status", "", ...lines], "claude")!;
+  const prompt = read(panel);
+  const opened = screenDecision(initialAttention("2026-01-01", false), prompt, false, true, "2026-01-01");
+  assert.equal(opened.kind === "open" && opened.open.commandPanel, "claude-bash");
+  assert.equal(read(panel, " ").fingerprint, prompt.fingerprint);
+  assert.equal(prompt.detail, ["Bash command", "Check state", "", "git status", "", "This command requires approval"].join("\n"));
+  for (const [before, after] of [
+    ["git status", "git diff"], ["Check state", "Review changes"],
+    ["requires approval", "may modify files"], ["python3 *", "python3 -V"],
+  ]) {
+    assert.notEqual(read(panel.map(line => line.replace(before, after))).fingerprint, prompt.fingerprint, before);
+  }
+  const quoted = `cat <<'END'\nBash command\n${rule}\n\n  quoted\nEND`;
+  const twoChoices = bashPanel(quoted, ["Yes", "No"]);
+  const multiline = read(twoChoices);
+  assert.equal(read(twoChoices, " ").fingerprint, multiline.fingerprint);
+  assert.ok(multiline.detail?.includes(quoted));
+  assert.notEqual(multiline.fingerprint, read(twoChoices.map(line => line.replace("  quoted", " quoted"))).fingerprint);
+  const long = "x".repeat(2100);
+  const clipped = read(bashPanel(long + "a"));
+  assert.ok(hasTruncatedEvidence(clipped.detail));
+  assert.equal(clipped.detail, read(bashPanel(long + "b")).detail);
+  assert.notEqual(clipped.fingerprint, read(bashPanel(long + "b")).fingerprint);
+  for (const incomplete of [panel.slice(1), panel.filter(line => line !== rule), panel.map(line => line.replace(" │ ", " "))]) {
+    assert.notEqual(read(incomplete, " ").fingerprint, read(incomplete).fingerprint);
+  }
+  assert.equal(oneShotPermissionOption({ ...prompt, id: 1, source: "screen", hash: prompt.fingerprint }), undefined);
+  const incomplete = bashPanel(["git reset --hard", ...Array(15).fill("echo ok")].join("\n")).slice(1);
+  assert.equal(read(incomplete).commandPanel, undefined);
+  const wrapped = panel.flatMap(line => line.includes("requires approval") ? [line, " continuation"] : [line]);
+  assert.equal(read(wrapped).commandPanel, undefined);
+});
+
+test("only a separate Yes can approve a complete Claude Bash hook with a persistent choice", () => {
+  function merged(command: string, labels?: string[]) {
+    const [hook] = mapClaudeHook({ hook_event_name: "PermissionRequest", tool_name: "Bash", tool_input: { command } });
+    assert.ok(hook.kind === "prompt-open");
+    const screen = detectPrompt(bashPanel(command, labels), "claude")!;
+    assert.ok(correlates(hook.prompt, screen));
+    return mergeScreenIntoPrompt(hook.prompt, screen, screen.fingerprint);
+  }
+  const command = "python3 -V";
+  const prompt = merged(command);
+  assert.equal(prompt.commandPanel, "claude-bash");
+  assert.equal(oneShotPermissionOption(prompt), 0);
+  assert.deepEqual(prompt.options[1], { index: 1, label: persistent, role: "accept-always" });
+  assert.equal(oneShotPermissionOption(merged(command, [persistent, "No"])), undefined);
+  assert.equal(oneShotPermissionOption(merged("rm -rf build")), undefined);
 });
 
 test("a dialog whose detail runs past the parser's cap is marked truncated and never qualifies", () => {

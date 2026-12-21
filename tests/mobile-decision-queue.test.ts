@@ -19,6 +19,18 @@ const session = (terminalOnly?: true, team?: { id: string; title: string; role: 
 });
 const stamp = "2026-11-27T10:00:00.000Z";
 
+test("a feed link opens its own prompt and never substitutes another pending decision for a stale link", () => {
+  const first = team("first", stamp), target = session();
+  const opening = createQueueState([], target.key);
+  const missing = reconcileQueue(opening, [first]);
+  assert.equal(missing.activeKey, undefined);
+  assert.equal(reconcileQueue(missing, [first]).activeKey, undefined);
+  const found = reconcileQueue(opening, [first, target]);
+  assert.equal(found.activeKey, target.key);
+  assert.equal(removeAnswered(found, target.key).activeKey, first.key);
+  assert.equal(moveQueue(found, -1).activeKey, first.key);
+});
+
 test("the screen polls no faster than the web queue page, and the hook uses that interval", () => {
   assert.ok(QUEUE_SCREEN_POLL_MS >= 1800);
   const hook = readFileSync(new URL("../apps/mobile/src/features/queue/useDecisionQueue.ts", import.meta.url), "utf8");

@@ -1,5 +1,6 @@
 import { accountSettingPrompt, type Prompt } from "@infinite/attention";
 import type { LinearService } from "./linear.js";
+import type { PromptAssignment } from "./notifier.js";
 import type { ProviderLimits } from "./provider-limits.js";
 import { teamLastActivityAt } from "./team-activity.js";
 import { stopFenceLifted } from "./team-command-fence.js";
@@ -117,8 +118,9 @@ export class TeamViews {
         goal: Boolean(run.goal), held, decisions: structuredClone(decisions) }]
       : [];
   }); }
-  promptOwner(sessionId: string, prompt: Prompt): "coordinator" | "user" | "undecided" {
-    if (accountSettingPrompt(prompt)) return "user";
+  promptAssignment(sessionId: string, prompt: Prompt): PromptAssignment {
+    const user = (reviewReason: string): PromptAssignment => ({ owner: "user", ...(prompt.kind === "permission" ? { reviewReason } : {}) });
+    if (accountSettingPrompt(prompt)) return user("Account settings require your own review.");
     for (const stored of this.host.records.values()) {
       const run = stored.run;
       const member = run.members.find(item => item.sessionId === sessionId && item.revision === run.revision);
@@ -126,19 +128,32 @@ export class TeamViews {
       const activeRecovery = (run.permissionRecovery?.requests ?? []).find(item => item.targetSessionId === sessionId &&
         (item.promptId === prompt.id || item.status === "expanding" && item.expansion?.observedPromptId === undefined) &&
         item.revision === run.revision && livePermissionRecoveryStatuses.has(item.status));
-      if (activeRecovery && run.permissions && !run.permissionsRevokedAt && !stored.halt && !["paused", "cancelled", "blocked"].includes(run.status)) return "coordinator";
+      if (activeRecovery && run.permissions && !run.permissionsRevokedAt && !stored.halt && !["paused", "cancelled", "blocked"].includes(run.status)) return { owner: "coordinator" };
       const decision = (run.permissionDecisions ?? []).filter(item => item.targetSessionId === sessionId && item.promptId === prompt.id &&
         (!prompt.hash || item.promptHash === prompt.hash)).at(-1);
-      if (decision) return ["pending", "reviewing", "approved", "answering"].includes(decision.status) ? "coordinator" : "user";
-      if (this.host.agentEligible(stored)) return "user";
-      if (!run.permissions || run.permissionsRevokedAt || stored.halt || ["paused", "cancelled", "blocked"].includes(run.status) ||
-          !activeMember(member) || member.role === "permission-coordinator" || !run.lineup ||
-          !run.lineup.permissionReviewer && run.lineup.coordinator.tier !== "strong" ||
-          permissionRequestCount(run) >= run.permissions.maxDecisions || !coordinatorPermissionPrompt(prompt))
-        return "user";
-      return "undecided";
+      if (decision) {
+        if (["pending", "reviewing", "approved", "answering"].includes(decision.status)) return { owner: "coordinator" };
+        if (decision.status === "escalated") return user("The team sent this permission request to you for review.");
+        if (decision.status === "stale") return user("The team's previous permission review is no longer current.");
+        if (decision.status === "uncertain") return user("The team could not confirm whether its permission answer was delivered.");
+        if (decision.status === "answered") return user("This request is still open after the team recorded an answer.");
+        return user("The team could not complete this permission review.");
+      }
+      if (stored.halt || ["paused", "cancelled", "blocked"].includes(run.status)) return user("This team cannot review permissions while paused, stopped, or blocked.");
+      if (!activeMember(member)) return user("This team member is no longer active.");
+      if (member.role === "permission-coordinator") return user("A permission reviewer cannot approve its own requests.");
+      if (run.permissionsRevokedAt) return user("The owner revoked permission review for this team.");
+      if (this.host.agentEligible(stored)) return user("The workspace permission agent left this request for you.");
+      if (!run.permissions) return user("This team has no permission to review requests for you.");
+      if (!run.lineup || !run.lineup.permissionReviewer && run.lineup.coordinator.tier !== "strong") return user("This team has no eligible permission reviewer configured.");
+      if (permissionRequestCount(run) >= run.permissions.maxDecisions) {
+        const limit = run.permissions.maxDecisions;
+        return user(Number.isSafeInteger(limit) ? `This team reached its limit of ${limit} permission ${limit === 1 ? "review" : "reviews"}.` : "This team reached its permission review limit.");
+      }
+      if (!coordinatorPermissionPrompt(prompt)) return user("The coordinator could not identify a one-time choice it can review.");
+      return { owner: "undecided" };
     }
-    return "user";
+    return { owner: "user" };
   }
   async bundle(id: string) {
     const stored = this.host.visible(id), run = stored.run;

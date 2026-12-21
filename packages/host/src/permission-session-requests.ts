@@ -237,6 +237,10 @@ export class SessionPermissionRequests {
     try { return delivery.holder(sessionId, promptId); } catch { return "owner"; }
   }
 
+  ownerClass(sessionId: string, promptId: number) {
+    try { return this.parts.delivery()?.ownerClass?.(sessionId, promptId); } catch { return undefined; }
+  }
+
   async target(sessionId: string, expectedKey?: string): Promise<PermissionInteractiveTarget | undefined> {
     const session = this.host.meta(sessionId).session;
     if (!outsideRun(session)) return undefined;

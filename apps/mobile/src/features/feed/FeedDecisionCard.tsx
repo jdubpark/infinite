@@ -24,7 +24,7 @@ export function FeedDecisionCard({
   disabled: boolean;
   answering: boolean;
   onAnswer?: (answer: FeedDecisionAnswerPayload) => void;
-  onOpenDecisions?: () => void;
+  onOpenDecisions?: (key: string) => void;
   onOpenSession?: (sessionId: string) => void;
 }) {
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -41,7 +41,7 @@ export function FeedDecisionCard({
         : role === "controller" && requiresOwner
           ? "Owner approval required for this decision."
           : needsControl
-            ? "Session prompt requires an input control lease."
+            ? "Review the current prompt before answering."
             : disabled
               ? "Offline. Answers stay off until Feed reconnects."
               : null;
@@ -112,7 +112,7 @@ export function FeedDecisionCard({
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="Open Decisions"
-              onPress={onOpenDecisions}
+              onPress={() => onOpenDecisions(`${decision.kind}:${decision.targetId}:${decision.decisionId}`)}
               style={({ pressed }) => [s.primaryBtn, pressed && s.primaryBtnPressed]}
             >
               <Text style={s.primaryBtnText}>Open Decisions</Text>

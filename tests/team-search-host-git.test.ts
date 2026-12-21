@@ -36,7 +36,7 @@ function integrationState(cwd: string) {
   };
 }
 
-async function fixture(t: TestContext, mode: SearchState["mode"] = "live", integrate = false) {
+async function fixture(t: TestContext, mode: SearchState["mode"] = "live", integrate = false, arm = mode === "live") {
   const f = schedulerFixture();
   const { run, config } = f;
   const { workspace } = run;
@@ -115,8 +115,24 @@ async function fixture(t: TestContext, mode: SearchState["mode"] = "live", integ
   }
   const copies = () => readdirSync(join(root, "verification"));
   const executions = () => existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
-  if (mode === "live") assert.equal(await gate(baseCommit), "fail");
+  if (arm) assert.equal(await gate(baseCommit), "fail");
   return { f, run, host, runtime, check, root, workspace, baseCommit, search, good, bad, capture, gate, copies, executions, receive, integrations };
+}
+
+for (const [fault, command, reason] of [
+  ["missing command", { command: "infinite-missing-base-command", args: [] }, "base-setup"],
+  ["signalled command", { command: process.execPath, args: ["-e", "process.kill(process.pid)"] }, "base-setup"],
+  ["changed checkout", { command: process.execPath, args: ["-e", 'require("node:fs").writeFileSync("value", "edited")'] }, "base-setup"],
+  ["timeout with edits", { command: process.execPath, args: ["-e",
+    'require("node:fs").writeFileSync("value", "edited"); setTimeout(() => {}, 15000)'] }, "base-timeout"],
+] satisfies [string, TeamCommand, string][]) {
+  test(`a base gate cannot arm a live search after a ${fault}`, async t => {
+    const { f, baseCommit, search, gate, copies } = await fixture(t, "live", false, false);
+    f.config.teams!.checkMinutes = 2 / 60;
+    await gate(baseCommit, undefined, command);
+    assert.deepEqual([search().state, search().endReason, search().armedAt], ["abandoned", reason, undefined]);
+    assert.deepEqual(copies(), []);
+  });
 }
 
 test("a failed challenger leaves integration untouched until the engine selects the passing result", async t => {

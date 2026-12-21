@@ -121,6 +121,22 @@ test("only verified, independently reviewed results recover and every launched p
   assert.equal(replay(1).gaps[0].reason, "review-not-independent");
 });
 
+test("the CLI reports a safety stop before the first task without echoing job or program contents", t => {
+  const { job, replay, put } = fixture(t);
+  const marker = "sk-" + "x".repeat(27);
+  job.tasks[0].capsule.steering.push(marker);
+  for (const source of ["job", "module"]) {
+    if (source === "module") {
+      job.tasks[0].capsule.steering.pop();
+      put("repair.mjs", "export default () => " + JSON.stringify(marker));
+    }
+    const report = replay(2);
+    assert.deepEqual([report.stopped, report.reason, report.matched, report.notRun, report.gaps],
+      [true, "secret-shaped", 0, job.tasks.length, []]);
+    assert.equal(JSON.stringify(report).includes(marker), false);
+  }
+});
+
 test("the CLI halts before a clean retry can bypass a required decision or discard protected work", t => {
   const { job, replay, put } = fixture(t);
   put("repair.mjs", `export default () => ({

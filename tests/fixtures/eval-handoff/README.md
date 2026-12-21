@@ -32,6 +32,8 @@ Use a recognized model family or a distinct `offline-` name with a lowercase alp
 
 A trial resolves only if all required checks pass and the review approves that exact file map. Each matched pair contributes once to each denominator, including failures and timeouts. A regression loses a check that passed at the base. Lost valid work counts checks that first passed on the failed attempt and fail again after repair. Unknown results remain null.
 
+The trial's `stage` records where it ended. Read it with `reason` to distinguish a repair timeout, an evaluator error and a reviewer failure. Each arm counts missing check results or missing required review verdicts as `incomplete`. These trials stay in the denominator. A failed check or a request for changes is a complete negative result. Count those results with `trials - resolved - incomplete`. The `timedOut` count overlaps `incomplete`.
+
 The attempt count follows repair loop metrics. It includes the triggering failed check, repair launch, subsequent check and review launch when reached. Trial duration starts at repair and includes checks and review. Pair elapsed time also includes preparation and reproduction. Supply `usage` as `{ tokens, usd }` only when fully priced. Pass null otherwise. A trial needs complete usage for every participating repair and review program to count as priced.
 
-Exit 0 means at least one pair ran. Inspect the results and coverage gaps even then. Exit 1 indicates invalid input or no matched pair. Exit 2 stops the batch for a safety condition. A stopped pair remains outside the comparison.
+Exit 0 means at least one pair ran. Inspect the results and coverage gaps even then. Exit 1 indicates invalid input or no matched pair. Exit 2 stops the batch for a safety condition. The report lists the stopped task in `gaps` and counts subsequent tasks in `notRun`. The totals satisfy `requested = matched + gaps.length + notRun`.

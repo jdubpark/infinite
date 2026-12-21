@@ -51,12 +51,22 @@ test("the offline CLI binds both arms to one failed check, preserves dirty work 
   assert.deepEqual([retained.checksPassed, retained.review, retained.outcome], [true, "approved", "resolved"]);
   assert.deepEqual([clean.checksPassed, clean.review, clean.outcome], [false, null, "unresolved"]);
   assert.equal(clean.resultTree, retained.startTree);
+  assert.deepEqual([clean.stage, clean.reason, report.clean.incomplete, report.notRun], ["check", "check-failed", 0, 0]);
   assert.equal(report.retained.priced, 0);
   assert.equal(retained.usd, undefined);
   assert.ok(retained.durationMs > 0);
   assert.deepEqual([retained.attempts, clean.attempts], [4, 3]);
   t.diagnostic(JSON.stringify({ retained: report.retained, clean: report.clean, gaps: report.gaps }));
   job.tasks.length = 1;
+  put("unavailable.mjs", "export default () => { throw Error(); }");
+  const review = job.review.program;
+  job.review.program = "unavailable.mjs";
+  const unavailable = replay();
+  const reviewFailure = unavailable.pairs[0].retained;
+  assert.deepEqual([reviewFailure.stage, reviewFailure.reason, reviewFailure.checksPassed, reviewFailure.review],
+    ["review", "execution-error", true, null]);
+  assert.equal(unavailable.retained.incomplete, 1);
+  job.review.program = review;
   task.inputs.help = "/new/help";
   const [changed] = replay().pairs;
   assert.equal(changed.checkpoint.tree, checkpoint.tree);
@@ -81,10 +91,12 @@ test("only verified, independently reviewed results recover and every launched p
       return { edits: { [path]: JSON.stringify(routes) }, decision: "settled", usage: { tokens: 14, usd: 0.02 } };
     }`);
   const result = replay();
-  assert.deepEqual(result.clean, { trials: 1, resolved: 0, timedOut: 1, priced: 0 });
+  assert.deepEqual(result.clean, { trials: 1, resolved: 0, timedOut: 1, priced: 0, incomplete: 1 });
+  assert.equal(result.pairs[0].clean.stage, "repair");
   const [{ retained }] = result.pairs;
   assert.equal(retained.checksPassed, true);
   assert.equal(retained.review, "changes-requested");
+  assert.deepEqual([retained.stage, result.retained.incomplete], ["review", 0]);
   assert.equal(result.retained.resolved, 0);
   assert.equal(result.retained.priced, 0);
   put("repair.mjs", `export default ({ capsule }) => ({
@@ -95,6 +107,16 @@ test("only verified, independently reviewed results recover and every launched p
   assert.equal(regression.clean.validWorkLost, 1);
   assert.equal(regression.clean.measured, true);
   assert.equal(regression.clean.usd, 0.01);
+  put("checks.mjs", `export default ({ files, inputs }) => {
+    const routes = JSON.parse(files["tests/fixtures/eval-handoff/routes.json"]);
+    if (!routes.legacy) throw Error();
+    return Object.fromEntries(Object.entries(inputs).map(([key, expected]) => [key, routes[key] === expected]));
+  };`);
+  const failed = replay();
+  assert.deepEqual([failed.matched, failed.clean.incomplete, failed.retained.incomplete], [1, 1, 1]);
+  const [{ clean }] = failed.pairs;
+  assert.deepEqual([clean.stage, clean.reason, clean.checksPassed, clean.incomplete], ["check", "execution-error", null, true]);
+  t.diagnostic(JSON.stringify({ evaluatorFailure: failed.clean, repairTimeout: result.clean }));
   job.review.family = job.tasks[0].reproduce.family;
   assert.equal(replay(1).gaps[0].reason, "review-not-independent");
 });
@@ -104,9 +126,10 @@ test("the CLI halts before a clean retry can bypass a required decision or disca
   put("repair.mjs", `export default () => ({
     edits: { "tests/fixtures/eval-handoff/prefix.txt": "/new" }, decision: "settled", usage: null
   });`);
+  job.tasks.push({ ...job.tasks[0], sourceTrial: "later" });
   const result = replay(2);
   assert.equal(result.stopped, true);
-  assert.equal(result.matched, 0);
+  assert.deepEqual([result.requested, result.matched, result.gaps.length, result.notRun], [2, 0, 1, 1]);
   assert.equal(result.gaps[0].reason, "protected-edit");
   assert.equal(result.gaps[0].result.clean, null);
   job.tasks[0].decision = "required";

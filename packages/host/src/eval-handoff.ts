@@ -167,6 +167,7 @@ function trial(ctx: Context, task: Task, pair: Pair, treatment: Treatment) {
   const metrics: Metrics = { attempts: 1, measured: false, outcome: "unresolved" };
   const usage: z.infer<typeof changes>["usage"][] = [];
   let stopped = false;
+  let stage: "repair" | "check" | "review" = "repair";
   let reason = "execution-error", checksPassed: boolean | null = null, review: string | null = null;
   let regressions: number | null = null, validWorkLost: number | null = null, resultTree: string | null = null;
   try {
@@ -175,6 +176,7 @@ function trial(ctx: Context, task: Task, pair: Pair, treatment: Treatment) {
     usage.push(repair.usage);
     const candidate = edit(capsule, files, repair);
     resultTree = digest(candidate);
+    stage = "check";
     metrics.attempts++;
     const checks = evaluate(ctx, task, candidate);
     const lost = task.requiredChecks.filter(key => !checks[key]);
@@ -183,6 +185,7 @@ function trial(ctx: Context, task: Task, pair: Pair, treatment: Treatment) {
     checksPassed = lost.length === 0;
     reason = "check-failed";
     if (checksPassed) {
+      stage = "review";
       metrics.attempts++;
       const result = run(ctx.review, { capsule, files: candidate, base: pair.base }, judgement, ctx.job.allowanceMs);
       usage.push(result.usage);
@@ -200,10 +203,11 @@ function trial(ctx: Context, task: Task, pair: Pair, treatment: Treatment) {
     stopped = error instanceof Stop;
     reason = error instanceof Gap || error instanceof Stop ? error.message : "execution-error";
   }
+  const incomplete = checksPassed === null || (checksPassed && review !== "approved" && review !== "changes-requested");
   metrics.durationMs = Math.round(performance.now() - started);
   return {
     trialId: digest({ pairId: pair.pairId, treatment }), treatment, startTree: digest(files), resultTree,
-    checksPassed, review, reason, regressions, validWorkLost, stopped, ...metrics,
+    stage, checksPassed, review, reason, incomplete, regressions, validWorkLost, stopped, ...metrics,
   };
 }
 
@@ -251,12 +255,13 @@ export function replayOfflineHandoffs(filename: string) {
     const trials = pairs.map(pair => pair[arm]);
     return {
       trials: trials.length, resolved: trials.filter(t => t.outcome === "resolved").length,
+      incomplete: trials.filter(t => t.incomplete).length,
       timedOut: trials.filter(t => t.reason === "timeout").length, priced: trials.filter(t => t.measured).length,
     };
   };
   return {
     reviewSource: "trusted-offline-program", programTimeoutMs: job.allowanceMs,
-    requested: job.tasks.length, matched: pairs.length, stopped,
+    requested: job.tasks.length, matched: pairs.length, notRun: job.tasks.length - pairs.length - gaps.length, stopped,
     retained: summarize("retained"), clean: summarize("clean"), gaps, pairs,
   };
 }

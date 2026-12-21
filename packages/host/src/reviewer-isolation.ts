@@ -66,7 +66,7 @@ function checkWorkRoot(workRoot: string): void {
     if (!stat.isDirectory()) throw new Error(`${path} is not a directory`);
     if (stat.uid !== uid && (path === root || stat.uid !== 0)) throw new Error(`${path} is owned by uid ${stat.uid}`);
     if (stat.mode & 0o022) throw new Error(`${path} is writable by its group or others`);
-    if (!(stat.mode & 0o001)) throw new Error(`${path} needs other execute permission for the reviewer`);
+    if (path === root && !(stat.mode & 0o001)) throw new Error(`${path} needs other execute permission for the reviewer`);
     if (path === "/") return;
   }
 }

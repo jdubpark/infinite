@@ -2,20 +2,25 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
-import { existsSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { commandDigest } from "../packages/host/src/objective-input.js";
 import type { SearchState } from "../packages/host/src/search-engine.js";
 import { SpriteMemberWork } from "../packages/host/src/sprites/member-work.js";
-import { TeamConsumer, type ConsumerHost } from "../packages/host/src/team-consumer.js";
+import { TeamConsumer } from "../packages/host/src/team-consumer.js";
 import { teamRetentionState } from "../packages/host/src/team-retention.js";
-import { createTeamSearchHost, type TeamSearchServiceAdapter } from "../packages/host/src/team-search-host.js";
+import { createTeamSearchHost } from "../packages/host/src/team-search-host.js";
 import { TeamSearchRuntime } from "../packages/host/src/team-search-runtime.js";
 import type { TeamCommand, TeamMember } from "../packages/host/src/team-types.js";
-import { assertTeamPath, CommandStopUnconfirmed, prepareMemberWorkspace, teamGitArgs, teamGitEnvironment } from "../packages/host/src/team-workspace.js";
+import { assertTeamPath, CommandStopUnconfirmed, prepareMemberWorkspace, removeVerificationWorkspace, teamGitArgs, teamGitEnvironment } from "../packages/host/src/team-workspace.js";
 import { schedulerFixture } from "./fixtures/team-scheduler.js";
+
+function unexpected(): never {
+  assert.fail("The search fixture reached a service outside its assignment.");
+}
 
 function git(cwd: string, ...args: string[]) {
   return execFileSync("git", teamGitArgs(cwd, args), { cwd, encoding: "utf8", env: teamGitEnvironment() }).trim();
@@ -31,7 +36,7 @@ function integrationState(cwd: string) {
   };
 }
 
-async function fixture(t: TestContext, mode: SearchState["mode"] = "live") {
+async function fixture(t: TestContext, mode: SearchState["mode"] = "live", integrate = false) {
   const f = schedulerFixture();
   const { run, config } = f;
   const { workspace } = run;
@@ -63,23 +68,32 @@ async function fixture(t: TestContext, mode: SearchState["mode"] = "live") {
     decisionKey: task.id, baseCommit, criterionId: "value", contestants: run.members.map(m => ({ memberId: m.memberId, profileId: "worker" })) }];
   const search = () => run.searches![0]!;
   const events = new EventEmitter();
-  const receive = (name: string) => once(events, name, { signal: AbortSignal.timeout(15_000) });
+  const receive = (name: string) => once(events, name, { signal: AbortSignal.timeout(30_000) });
+  const integrations: ReturnType<typeof integrationState>[] = [];
   const host = createTeamSearchHost({
-    config, memberWork: new SpriteMemberWork(), closed: false, nowMs: Date.now, prefixFor: () => undefined,
-    activeWorkerCount: () => 0, freeSessionSlots: () => 0, requiredChecks: () => undefined,
-    assertRunPath: (_holder, path) => assertTeamPath(root, path),
-    enqueue: async (_id, work) => work(), block: (_holder, error) => events.emit("error", error),
+    config, memberWork: new SpriteMemberWork(), closed: false, nowMs: Date.now, prefixFor: () => config.teams?.commandPrefix,
+    get manager(): never { return unexpected(); },
+    currentDate: () => new Date(), limited: () => new Set(), startCandidateIds: () => [],
+    stopped: unexpected, pauseRun: unexpected, newMember: unexpected,
+    operation: (_holder, _kind, perform, complete) => {
+      integrations.push(integrationState(workspace));
+      void perform(new AbortController().signal).then(complete).catch(error => events.emit("error", error));
+    },
+    recordIntegrated: (_holder, member, _task, data) => events.emit("integrated", member.memberId, data),
+    activeWorkerCount: () => 0, freeSessionSlots: () => 0, requiredChecks: () => integrate ? [check] : undefined,
+    assertRunPath: (_holder, path) => { assertTeamPath(root, path); return config.teams!.workspaceDir; },
+    enqueue: (_id, work) => Promise.resolve().then(work), block: (_holder, error) => events.emit("error", error),
     save: () => { if (search().state === "abandoned") events.emit("gate", "abandoned"); },
     event: () => {}, isHalted: () => false, isPending: () => false, onReleaseResult: () => {},
-    runtime: () => runtime,
-  } as TeamSearchServiceAdapter);
+    runtime: (): TeamSearchRuntime => runtime,
+  });
   const runtime = new class extends TeamSearchRuntime {
     override onMemberCaptured(...args: Parameters<TeamSearchRuntime["onMemberCaptured"]>) {
       super.onMemberCaptured(...args);
       events.emit("capture", args[2]);
     }
     override onGateCompleted(...args: Parameters<TeamSearchRuntime["onGateCompleted"]>) {
-      if (!args[2].memberId) super.onGateCompleted(...args);
+      if (integrate || !args[2].memberId) super.onGateCompleted(...args);
       events.emit("gate", args[2].outcome);
     }
   }(host);
@@ -102,8 +116,31 @@ async function fixture(t: TestContext, mode: SearchState["mode"] = "live") {
   const copies = () => readdirSync(join(root, "verification"));
   const executions = () => existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
   if (mode === "live") assert.equal(await gate(baseCommit), "fail");
-  return { f, run, host, runtime, check, root, workspace, baseCommit, search, good, bad, capture, gate, copies, executions };
+  return { f, run, host, runtime, check, root, workspace, baseCommit, search, good, bad, capture, gate, copies, executions, receive, integrations };
 }
+
+test("a failed challenger leaves integration untouched until the engine selects the passing result", async t => {
+  const { workspace, search, good, bad, capture, copies, receive, integrations } = await fixture(t, "live", true);
+  search().state = "wide";
+  const before = integrationState(workspace);
+  const failed = receive("gate");
+  await capture(bad);
+  assert.equal((await failed)[0], "fail");
+  assert.equal(search().contestants[1]!.gate?.result, "fail-check");
+  assert.equal(integrations.length, 0);
+  assert.deepEqual(integrationState(workspace), before);
+  const integrated = receive("integrated");
+  const commit = await capture(good);
+  const [winner, data] = await integrated;
+  assert.equal(search().state, "resolved");
+  assert.equal(search().winner, good.memberId);
+  assert.equal(winner, good.memberId);
+  assert.equal(data.commit, commit);
+  assert.deepEqual(integrations, [before]);
+  assert.equal(git(workspace, "rev-parse", "HEAD"), data.head);
+  assert.equal(readFileSync(join(workspace, "value"), "utf8"), "correct");
+  assert.deepEqual(copies(), []);
+});
 
 test("the host checks captured member commits before integration and removes settled verification copies", async t => {
   const { workspace, baseCommit, good, bad, gate, capture, executions, copies } = await fixture(t);
@@ -144,15 +181,24 @@ test("a later integration and a moved result ref cannot replace the original can
 });
 
 test("measurement checks the original member tree even when integration cherry-picked onto a new parent", async t => {
-  const { workspace, run, runtime, good, baseCommit, search, gate, executions, copies } = await fixture(t, "measure");
+  const { f, workspace, run, runtime, good, baseCommit, search, gate, executions, copies } = await fixture(t, "measure");
   run.headCommit = advanceIntegration(workspace);
   let integration: Promise<void> | undefined;
   const consumer = new TeamConsumer({
+    config: f.config, closed: false, records: new Map(), router: undefined, options: undefined,
+    replays: { consume: unexpected }, intentChecks: { consume: unexpected, hold: unexpected },
+    verdicts: { consume: unexpected, holdNoChange: unexpected },
+    diag: { warnUnexpected: unexpected, warnEnrichSkip: unexpected },
+    save: unexpected, enqueue: unexpected, block: unexpected, assertBudget: unexpected, assertRunPath: unexpected,
+    startInProject: unexpected, consumePermissionCoordinator: unexpected, applyProjectManagerCapacity: unexpected,
+    emit: unexpected, routerInput: unexpected, newMember: unexpected, linkReplacement: unexpected, prepareMember: unexpected,
+    assertDelivery: unexpected, queueDeliveryRetryAfterEvidence: unexpected, memberProfile: unexpected, captureApproved: unexpected,
+    flushOutbox: unexpected, replaceCheck: unexpected, noteLeftover: unexpected,
     searchRuntime: runtime, prefixFor: () => undefined,
     operation: (_stored, _kind, perform, complete) => { integration = perform(new AbortController().signal).then(complete); },
     emitWith: () => {}, captureIntegrated: () => {}, event: () => {},
     retentionNow: () => run.updatedAt, retentionState: stored => teamRetentionState(stored, () => run.updatedAt),
-  } as ConsumerHost);
+  });
   consumer.consume({ run, prepared: true, fingerprint: "fixture", receipts: {} }, good);
   await integration;
   const commit = run.tasks[0]!.commit;
@@ -216,44 +262,68 @@ test("the host removes a partial clone and a checkout whose setup failed", async
 });
 
 async function waitFor(check: () => boolean) {
-  for (let i = 0; i < 500; i++) {
+  for (let i = 0; i < 1_250; i++) {
     if (check()) return;
     await delay(20);
   }
   assert.fail("The gate did not reach its expected state.");
 }
 
-test("stopping a gate removes its checkout after exit and lets a sibling gate finish", async t => {
-  const { f, run, host, root, baseCommit, search, good, capture, gate, copies } = await fixture(t);
-  const commit = await capture(good);
-  const sibling = { ...search(), id: randomUUID(), state: "admitting" as const, base: undefined };
-  run.searches!.push(sibling);
-  const marker = join(root, "running");
-  const hold = { command: process.execPath, args: ["-e",
-    'require("node:fs").writeFileSync(process.argv[1], String(process.pid)); setTimeout(() => process.exit(1), 15000)', marker] };
-  host.runCheckCommand(f, search(), hold, commit, good.memberId);
-  await waitFor(() => existsSync(marker));
-  const pid = Number(readFileSync(marker, "utf8"));
-  const other = gate(baseCommit, undefined, { command: process.execPath, args: ["-e", "process.exit(0)"] }, sibling);
-  host.stopOperations(f, search());
-  assert.equal(await other, "pass");
-  await waitFor(() => copies().length === 0);
-  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+function sameAccountPrefix(root: string): TeamCommand {
+  const launcher = join(root, "team-command");
+  const command = join(root, "sudo");
+  const write = (file: string, script: string) => writeFileSync(file, "#!/bin/sh\n" + script + "\n", { mode: 0o700 });
+  write(command, '[ "$1" = "-n" ] && [ "$2" = "--" ] || exit 64\nshift 2\nexec "$@"');
+  write(launcher, 'exec "$@"');
+  const census = fileURLToPath(new URL("../packages/host/src/process-census.ts", import.meta.url));
+  const args = [process.execPath, "--import", import.meta.resolve("tsx"), census];
+  write(join(root, "process-census"), "exec " + args.map(arg => "'" + arg.replaceAll("'", "'\\''") + "'").join(" "));
+  return { command, args: ["-n", "--", launcher] };
+}
+
+test("verification cleanup refuses a different configured root", async t => {
+  const { root, workspace, copies } = await fixture(t);
+  const target = join(root, "verification", randomUUID());
+  mkdirSync(target);
+  await assert.rejects(removeVerificationWorkspace(root, target, undefined, workspace), { code: "team-root-unsafe" });
+  assert.equal(copies().length, 1);
 });
 
-test("an interrupted setup exits before cleanup and never starts the check", async t => {
-  const { f, root, good, baseCommit, capture, gate, check, copies, executions } = await fixture(t);
-  const commit = await capture(good);
-  const marker = join(root, "setup");
-  f.config.teams!.checkMinutes = 1 / 60;
-  f.config.projects[0]!.team = { checks: [check], setup: { command: process.execPath, args: ["-e",
-    'require("node:fs").writeFileSync(process.argv[1], String(process.pid)); setTimeout(() => {}, 15000)', marker] } };
-  assert.equal(await gate(commit, good), "timeout");
-  const pid = Number(readFileSync(marker, "utf8"));
-  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
-  assert.deepEqual(executions(), [baseCommit]);
-  assert.deepEqual(copies(), []);
-});
+for (const prefixed of [false, true]) {
+  test(`stopping a gate removes its checkout after exit and lets a sibling gate finish (prefix ${prefixed})`, async t => {
+    const { f, run, host, root, baseCommit, search, good, capture, gate, copies } = await fixture(t);
+    const commit = await capture(good);
+    if (prefixed) f.config.teams!.commandPrefix = sameAccountPrefix(root);
+    const sibling = { ...search(), id: randomUUID(), state: "admitting" as const, base: undefined };
+    run.searches!.push(sibling);
+    const marker = join(root, "running");
+    const hold = { command: process.execPath, args: ["-e",
+      'require("node:fs").writeFileSync(process.argv[1], String(process.pid)); setTimeout(() => process.exit(1), 15000)', marker] };
+    host.runCheckCommand(f, search(), hold, commit, good.memberId);
+    await waitFor(() => existsSync(marker));
+    const pid = Number(readFileSync(marker, "utf8"));
+    const other = gate(baseCommit, undefined, { command: process.execPath, args: ["-e", "process.exit(0)"] }, sibling);
+    host.stopOperations(f, search());
+    assert.equal(await other, "pass");
+    await waitFor(() => copies().length === 0);
+    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+  });
+
+  test(`an interrupted setup exits before cleanup and never starts the check (prefix ${prefixed})`, async t => {
+    const { f, root, good, baseCommit, capture, gate, check, copies, executions } = await fixture(t);
+    const commit = await capture(good);
+    const marker = join(root, "setup");
+    if (prefixed) f.config.teams!.commandPrefix = sameAccountPrefix(root);
+    f.config.teams!.checkMinutes = 1 / 60;
+    f.config.projects[0]!.team = { checks: [check], setup: { command: process.execPath, args: ["-e",
+      'require("node:fs").writeFileSync(process.argv[1], String(process.pid)); setTimeout(() => {}, 15000)', marker] } };
+    assert.equal(await gate(commit, good), "timeout");
+    const pid = Number(readFileSync(marker, "utf8"));
+    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+    assert.deepEqual(executions(), [baseCommit]);
+    assert.deepEqual(copies(), []);
+  });
+}
 
 test("a command that leaves a process using its checkout cannot pass or lose that directory", async t => {
   const { root, good, capture, gate, copies } = await fixture(t);

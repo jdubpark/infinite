@@ -226,6 +226,8 @@ test("the scan finds secrets and never returns them", () => {
     [privateKey, "private-key"],
     ["gh" + "p_" + "a".repeat(36), "access-token"],
     ["AKIA" + "A".repeat(16), "access-token"],
+    ["s" + "k-" + "a".repeat(24), "access-token"],
+    ["OPENAI_API_KEY=s" + "k-proj-" + "a".repeat(24), "access-token"],
     ["xox" + "b-" + "1".repeat(12), "access-token"],
     ["eyJ" + "x".repeat(9) + "." + "y".repeat(12) + "." + "z".repeat(12), "access-token"],
     [`INFINITE_GITHUB_GRANT=${grant}`, "access-token"],
@@ -252,6 +254,8 @@ test("the scan finds secrets and never returns them", () => {
 
   const near = [
     "sk-" + "1".repeat(19),
+    "record the task-ID-plus-score-plus-note for each entry",
+    "a risk-assessment-and-mitigation-plan",
     "AKIA" + "A".repeat(15),
     "3f2b7c1e-9a4d-4e8f-8b2a-6c5d4e3f2a1b",
     "v2.eyJ" + "x".repeat(20) + "." + "y".repeat(42),

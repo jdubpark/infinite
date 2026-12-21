@@ -15,6 +15,7 @@ import { permissionPilotSet } from "../packages/host/src/permission-pilot-set.js
 import { PermissionReplayJobs, pilotDigest, runReplay, setDigest, wilson } from "../packages/host/src/permission-replay.js";
 import { handlePermissionsClientCommand } from "../packages/host/src/permissions-cli.js";
 import { parseClientArgs } from "../packages/host/src/client.js";
+import { captureReviewerWarnings } from "./permission-reviewer-warnings.js";
 
 const settings: PermissionAgentSettings = {
   light: { id: "light", provider: "claude", label: "Light", model: "haiku", effort: "low" },
@@ -165,8 +166,7 @@ test("a member-only Claude launcher blocks the whole pilot before either provide
   };
   const core = createPermissionAgentCore({ settings, launcher, purpose: "replay" });
   const jobs = new PermissionReplayJobs({ core: () => core });
-  const warnings: string[] = [];
-  t.mock.method(process.stderr, "write", (data: string | Uint8Array) => { warnings.push(String(data)); return true; });
+  const warnings = captureReviewerWarnings(t);
   const started = await jobs.start(randomUUID(), "pilot");
   assert.ok("error" in started && started.error === "blocked");
   assert.match(started.reasons.join(" "), /sudo reviewer wrapper/i);

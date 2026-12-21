@@ -11,6 +11,7 @@ import { caseRequest } from "../packages/host/src/permission-replay.js";
 import { SHIPPED_REVIEWER_WRAPPER_SHA256 } from "../packages/host/src/reviewer-isolation.js";
 import { createCliTurnLauncher, reportJsonSchema, reviewerEnvironment, turnSystemText, type PermissionTurn, type ReportOptions } from "../packages/host/src/permission-reviewer.js";
 import { mkdtempSecure } from "./helpers.js";
+import { captureReviewerWarnings } from "./permission-reviewer-warnings.js";
 import { INTERRUPT_CLASSES } from "../packages/host/src/permission-policy.js";
 import type { TeamModelProfile } from "../packages/host/src/team-types.js";
 
@@ -197,8 +198,7 @@ exec /bin/sh '${privateWrapper}' "$@"
       env: reviewerEnvironment({ ...process.env }), workRoot: base,
     });
     const launcher = createLauncher(wrapper);
-    const warnings: string[] = [];
-    t.mock.method(process.stderr, "write", (chunk: string | Uint8Array) => { warnings.push(String(chunk)); return true; });
+    const warnings = captureReviewerWarnings(t);
     const refused = async (why: string, reason: RegExp | "repeat", reviewer = launcher) => {
       assert.equal(reviewer.supports(strongClaude), false, `${why}: preflight must refuse this reviewer`);
       if (reason !== "repeat") {
@@ -335,8 +335,7 @@ exec /bin/sh -c 'id() { echo 1000; }; . "$0"' "$wrapper" "$@"
   const env = reviewerEnvironment();
   const agents = { claude: member("claude"), opencode: member("opencode") };
   const launcher = createCliTurnLauncher({ agents, env, isolation, workRoot: base });
-  const lines: string[] = [];
-  t.mock.method(process.stderr, "write", (chunk: string | Uint8Array) => { lines.push(String(chunk)); return true; });
+  const lines = captureReviewerWarnings(t);
   return { base, isolation, bin, home, source, agents, env, launcher, log, launches, lines };
 }
 

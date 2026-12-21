@@ -112,8 +112,8 @@ export function FeedProfileScreen({ connection, profileId }: { connection: Conne
     openLinkedEntity(router, entity, machine);
   };
 
-  const openDecisions = () => {
-    router.push({ pathname: "/decisions", params: { machine } });
+  const openDecisions = (decision: string) => {
+    router.push({ pathname: "/decisions", params: { machine, decision } });
   };
 
   const openSession = (sessionId: string) => {

@@ -5,7 +5,7 @@ import { buildDecisionQueue } from "../packages/host/src/decision-queue.js";
 import { readDecisionQueue } from "../packages/host/src/decision-queue-read.js";
 import { publicAttention, type Manager } from "../packages/host/src/manager.js";
 import type { MissionDecision } from "../packages/host/src/mission-types.js";
-import type { TeamDecision } from "../packages/host/src/team-types.js";
+import type { TeamDecision, TeamPermissionDecision } from "../packages/host/src/team-types.js";
 import { promptOwner } from "../packages/host/src/notifier.js";
 import { schedulerFixture } from "./fixtures/team-scheduler.js";
 import { limitLineup } from "./team-fixture.js";
@@ -190,12 +190,27 @@ test("shared prompt ownership checks the permission holder before the team coord
   assert.equal(promptOwner(row, { holder: () => { throw new Error("unavailable"); } }), "user");
 });
 
+test("the queue explains a standalone owner interrupt using only a known policy class", async () => {
+  const row = session("owner", { attention: attention(at(1), "needs-you", prompt(1, { name: "Bash", input: { command: "hidden" } })) });
+  const read = (category: string) => readDecisionQueue({
+    manager: { list: async () => [row] } as unknown as Pick<Manager, "list">,
+    cmux: undefined, permissions: { holder: () => "owner", ownerClass: () => category as "money" },
+    teams: { decisionQueueCandidates: () => [], decisionQueueSessionOrigin: () => undefined, promptOwner: () => "user" },
+    goals: { decisionAnswerable: () => false }, missions: { decisionQueueCandidates: () => [] },
+  });
+  const known = (await read("money")).decisions[0];
+  assert.equal(known.kind, "session");
+  assert.equal(known.reviewReason, "Only the owner can approve actions involving money.");
+  assert.deepEqual(known.prompt.tool?.input, {});
+  assert.equal("reviewReason" in (await read("unrecognized")).decisions[0], false);
+});
+
 test("queue classifies delegated member prompts before hiding tool input", async () => {
   const f = schedulerFixture();
   try {
     const member = f.run.members[0]!;
     f.run.status = "implementing";
-    f.run.permissions = { mode: "coordinator", scope: "Approve one-time checks.", maxDecisions: 2 };
+    f.run.permissions = { mode: "coordinator", scope: "Approve one-time checks.", maxDecisions: 25 };
     f.run.lineup = limitLineup;
     f.writeTeam();
     const teams = f.openTeam();
@@ -232,6 +247,29 @@ test("queue classifies delegated member prompts before hiding tool input", async
     assert.deepEqual(queued.decisions.map(item => item.key), [`session:${member.sessionId}:1`]);
     assert.equal(queued.decisions[0]?.kind, "session");
     assert.deepEqual(queued.decisions[0]?.kind === "session" && queued.decisions[0].prompt.tool?.input, {});
+    const revokedReason = "reviewReason" in queued.decisions[0] ? queued.decisions[0].reviewReason : undefined;
+
+    row.attention = attention(at(1), "needs-you", { ...prompt, kind: "question" });
+    const question = (await read(revoked)).decisions[0];
+    assert.equal(question?.kind, "session");
+    assert.equal("reviewReason" in question, false);
+
+    row.attention = attention(at(1), "needs-you", prompt);
+    delete f.run.permissionsRevokedAt;
+    f.run.permissionDecisions = Array.from({ length: 25 }, (_, index): TeamPermissionDecision => ({
+      id: `review-${index}`, revision: 1, policyHash: hash, targetMemberId: member.memberId, targetSessionId: member.sessionId,
+      targetCwd: member.cwd, promptId: index + 2, promptHash: hash, evidenceHash: hash, prompt, option: 0,
+      expiresAt: at(30), answerRequestId: `request-${index}`, status: "answered",
+    }));
+    revoked.close();
+    f.writeTeam();
+    const exhausted = (await read(f.openTeam())).decisions[0];
+    assert.equal(exhausted?.kind, "session");
+    assert.deepEqual(exhausted.prompt.tool?.input, {});
+    assert.deepEqual([revokedReason, "reviewReason" in exhausted ? exhausted.reviewReason : undefined], [
+      "The owner revoked permission review for this team.",
+      "This team reached its limit of 25 permission reviews.",
+    ]);
   } finally { f.close(); }
 });
 

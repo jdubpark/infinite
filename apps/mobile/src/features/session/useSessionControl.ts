@@ -141,7 +141,9 @@ class SessionControl {
       this.set({ lease: null });
       void this.release(previous).finally(() => {
         if (this.phase.kind === "releasing" && this.phase.lease.id === previous.id) {
+          this.revision++;
           this.phase = { kind: "unheld" };
+          if (this.state.holder?.id === previous.id) this.set({ holder: null });
           this.collect();
         }
       });
@@ -190,6 +192,7 @@ class SessionControl {
       this.revision++;
       this.hold(result.control);
       this.set({ message: result.control ? "" : "Control was not granted. Refresh and try again." });
+      return result.control?.id;
     } catch (error) {
       if (this.active() && revision === this.revision) {
         this.forget();

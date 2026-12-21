@@ -20,25 +20,34 @@ type Row = {
 };
 type TeamRow = { id: string; title: string; status: string; reason?: string; resumable?: boolean; goal?: boolean; mission?: boolean; autonomy?: AutonomyMode };
 export type PromptOwner = "coordinator" | "user" | "undecided";
-type Teams = { statuses(): TeamRow[]; promptOwner?(sessionId: string, prompt: Prompt): PromptOwner };
+export type PromptAssignment = { owner: PromptOwner; reviewReason?: string };
+type Teams = { statuses(): TeamRow[]; promptOwner?(sessionId: string, prompt: Prompt): PromptOwner; promptAssignment?(sessionId: string, prompt: Prompt): PromptAssignment };
 type GoalRow = { id: string; title: string; status: string; reason?: string; autonomy?: AutonomyMode };
 type Lifecycle = { id: string; title: string; status: string; reason?: string; resumable?: boolean; kind: "goal" | "team"; event: string; titleText: string; body: string; priority: "default" | "high" };
 type StorageVolume = { label: string; path: string; fullness: number; availableInodes: number; availableBytes: number; fullnessBy?: "bytes" | "inodes" };
 type StorageAlert = { label: string; fullness: number; availableInodes: number; availableBytes: number; fullnessBy: "bytes" | "inodes"; critical: boolean };
 type StorageCrossing = { previous: number; warningArmed: boolean; criticalArmed: boolean };
 
+export function promptAssignment(
+  row: Pick<Row, "id" | "attention">,
+  permissions?: Pick<PermissionDeliveryService, "holder">,
+  teams?: Pick<Teams, "promptOwner" | "promptAssignment">,
+): PromptAssignment {
+  const prompt = row.attention.prompt;
+  if (row.attention.state !== "needs-you" || !prompt) return { owner: "user" };
+  let holder: "agent" | "owner" | "undecided" = "owner";
+  if (permissions) try { holder = permissions.holder(row.id, prompt.id); } catch {}
+  if (holder !== "owner") return { owner: holder === "agent" ? "coordinator" : "undecided" };
+  try { return teams?.promptAssignment?.(row.id, prompt) ?? { owner: teams?.promptOwner?.(row.id, prompt) ?? "user" }; }
+  catch { return { owner: "user" }; }
+}
+
 export function promptOwner(
   row: Pick<Row, "id" | "attention">,
   permissions?: Pick<PermissionDeliveryService, "holder">,
-  teams?: Pick<Teams, "promptOwner">,
+  teams?: Pick<Teams, "promptOwner" | "promptAssignment">,
 ): PromptOwner {
-  const prompt = row.attention.prompt;
-  if (row.attention.state !== "needs-you" || !prompt) return "user";
-  let holder: "agent" | "owner" | "undecided" = "owner";
-  if (permissions) try { holder = permissions.holder(row.id, prompt.id); } catch {}
-  if (holder !== "owner") return holder === "agent" ? "coordinator" : "undecided";
-  if (!teams?.promptOwner) return "user";
-  try { return teams.promptOwner(row.id, prompt); } catch { return "user"; }
+  return promptAssignment(row, permissions, teams).owner;
 }
 
 const PUSH_STATES = new Set(["needs-you", "turn-finished", "exited", "recording-error"]);

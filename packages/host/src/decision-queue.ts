@@ -5,7 +5,7 @@ import type { TeamDecision, TeamStatus } from "./team-types.js";
 import type { Session } from "./types.js";
 
 export type QueueDecision =
-  | { kind: "session"; key: string; since: string; origin: QueueOrigin; answerPath: string; prompt: Prompt; terminalOnly?: true }
+  | { kind: "session"; key: string; since: string; origin: QueueOrigin; answerPath: string; prompt: Prompt; terminalOnly?: true; reviewReason?: string }
   | { kind: "team"; key: string; since: string; origin: QueueOrigin; answerPath: string; revision: number; decision: TeamDecision; held?: true }
   | { kind: "mission"; key: string; since: string; origin: QueueOrigin; answerPath: string; revision: number; decision: MissionDecision };
 
@@ -29,6 +29,7 @@ export interface DecisionQueueInput {
     backend?: Session["backend"];
     attention: Attention;
     owner: "user" | "coordinator" | "undecided";
+    reviewReason?: string;
     team: { id: string; title: string; role: string } | undefined;
   }[];
   teams: {
@@ -105,6 +106,7 @@ export function buildDecisionQueue(input: DecisionQueueInput): DecisionQueue {
       answerPath: `/api/sessions/${session.id}/answer`,
       prompt,
       ...(terminalOnlyPrompt(prompt, session.backend) ? { terminalOnly: true as const } : {}),
+      ...(prompt.kind === "permission" && session.reviewReason ? { reviewReason: session.reviewReason } : {}),
     });
   }
 

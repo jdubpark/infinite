@@ -1,4 +1,4 @@
-import type { Prompt } from "@infinite/attention";
+import { matchDestructive, type Prompt } from "@infinite/attention";
 
 export type QueueRecommendation = { answers: string[]; reason: string; outcome?: "matched" | "different" | "other" };
 export type QueueOrigin = { id: string; title: string; projectId?: string; team?: { id: string; title: string; role: string } };
@@ -11,7 +11,7 @@ export type QueueDecisionRecord = {
   recommendation?: QueueRecommendation;
 };
 export type QueueDecision =
-  | { kind: "session"; key: string; since: string; origin: QueueOrigin; answerPath: string; prompt: Prompt; terminalOnly?: true }
+  | { kind: "session"; key: string; since: string; origin: QueueOrigin; answerPath: string; prompt: Prompt; terminalOnly?: true; reviewReason?: string }
   | { kind: "team"; key: string; since: string; origin: QueueOrigin; answerPath: string; revision: number; decision: QueueDecisionRecord; held?: true }
   | { kind: "mission"; key: string; since: string; origin: QueueOrigin; answerPath: string; revision: number; decision: QueueDecisionRecord };
 export type DecisionQueue = { decisions: QueueDecision[] };
@@ -23,10 +23,11 @@ export const SWAP_GUARD_MS = 400;
 export const QUEUE_COUNT_POLL_MS = 10000;
 export const ANSWERED_RESTORE_READ = 5;
 
-export type QueueState = { decisions: QueueDecision[]; activeKey?: string; selected: string[]; activeLeft: boolean };
+export type QueueState = { decisions: QueueDecision[]; activeKey?: string; openingKey?: string; selected: string[]; activeLeft: boolean };
 
-export function createQueueState(decisions: readonly QueueDecision[] = []): QueueState {
-  return { decisions: [...decisions], activeKey: decisions[0]?.key, selected: [], activeLeft: false };
+export function createQueueState(decisions: readonly QueueDecision[] = [], requested?: string): QueueState {
+  const activeKey = requested ? decisions.find(decision => decision.key === requested)?.key : decisions[0]?.key;
+  return { decisions: [...decisions], activeKey, openingKey: activeKey ? undefined : requested, selected: [], activeLeft: false };
 }
 
 function selectionShape(decision: QueueDecision | undefined): string {
@@ -36,6 +37,7 @@ function selectionShape(decision: QueueDecision | undefined): string {
 }
 
 export function reconcileQueue(state: QueueState, decisions: readonly QueueDecision[]): QueueState {
+  if (state.openingKey) return createQueueState(decisions, state.openingKey);
   const next = [...decisions];
   const previousIndex = Math.max(0, state.decisions.findIndex(decision => decision.key === state.activeKey));
   const current = next.find(decision => decision.key === state.activeKey);
@@ -95,6 +97,12 @@ export type AnswerGate =
   | { kind: "answer" }
   | { kind: "blocked"; note: string; terminal: boolean };
 
+export function ownerPrompt(prompt: Prompt): boolean {
+  return prompt.kind === "permission" || Boolean(prompt.destructive) ||
+    Boolean(matchDestructive([prompt.title, prompt.detail].join("\n"))) ||
+    prompt.options.some(option => Boolean(matchDestructive(option.label)));
+}
+
 export function answerGate(input: {
   decision: QueueDecision;
   role: "owner" | "controller" | "viewer" | undefined;
@@ -104,6 +112,8 @@ export function answerGate(input: {
   const { decision, role, promptAnswers, online } = input;
   if (decision.kind === "session" && decision.terminalOnly) return { kind: "blocked", terminal: true, note: "Only this session's terminal can answer this prompt." };
   if (role === "viewer") return { kind: "blocked", terminal: false, note: "This device key can view but not steer." };
+  if (decision.kind === "session" && role !== "owner" && ownerPrompt(decision.prompt))
+    return { kind: "blocked", terminal: false, note: "Only the owner can answer this request." };
   if (decision.kind === "mission" && role !== "owner") return { kind: "blocked", terminal: false, note: "Only the owner can answer mission decisions." };
   if (decision.kind === "session" && !promptAnswers) return { kind: "blocked", terminal: false, note: "This host takes no prompt answers from the phone." };
   if (!online) return { kind: "blocked", terminal: false, note: "Offline. Answers stay off until the queue refreshes." };

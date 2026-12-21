@@ -11,22 +11,23 @@ import { theme } from "../../theme";
 import { runRequests } from "../../store/requests";
 import { useRunRequest } from "../teams/useRunRequest";
 import { t } from "../teams/parts";
-import { answerGate, answerSend, createQueueState, decisionForPath, kindLabel, moveQueue, queueRequestKey, QUEUE_ME_POLL_MS, reconcileQueue, removeAnswered, SWAP_GUARD_MS, toggleChoice, type QueueDecision } from "./model";
+import { answerGate, answerSend, createQueueState, decisionForPath, kindLabel, moveQueue, ownerPrompt, queueRequestKey, QUEUE_ME_POLL_MS, reconcileQueue, removeAnswered, SWAP_GUARD_MS, toggleChoice, type QueueDecision } from "./model";
 import { QueueChoices } from "./QueueChoices";
 import { QueueSessionAnswer } from "./QueueSessionAnswer";
 import { useDecisionQueue } from "./useDecisionQueue";
 
 
-export function DecisionQueueScreen({ connection }: { connection: Connection }) {
+export function DecisionQueueScreen({ connection, requested }: { connection: Connection; requested?: string }) {
   const router = useRouter();
   const machine = connectionKey(connection);
   const feed = useDecisionQueue(connection);
   const me = usePoll(() => api<Me>(connection, "/me"), QUEUE_ME_POLL_MS, [connection]);
-  const [state, setState] = useState(() => createQueueState());
+  const [state, setState] = useState(() => createQueueState([], requested));
   const [sessionSending, setSessionSending] = useState(false);
   const known = useRef<string[]>([]);
   const [recorded, setRecorded] = useState("");
   const [armedKey, setArmedKey] = useState<string>();
+  const scroll = useRef<ScrollView>(null);
   const now = useClock(QUEUE_ME_POLL_MS);
   const [seenDecisions, setSeenDecisions] = useState<QueueDecision[] | null>(null);
   if (feed.decisions !== seenDecisions) {
@@ -45,13 +46,15 @@ export function DecisionQueueScreen({ connection }: { connection: Connection }) 
   }, [feed.decisions, machine]);
 
   const { confirmAnswered, refresh } = feed;
-  const activeKey = active?.key;
-  const swapped = state.activeLeft;
+  const activeKey = active && JSON.stringify([machine, active.key,
+    active.kind === "session" ? active.prompt.hash : active.revision]);
+  if (armedKey !== undefined && armedKey !== activeKey) setArmedKey(undefined);
   useEffect(() => {
-    if (!swapped || !activeKey) return;
+    if (!activeKey) return;
+    scroll.current?.scrollTo({ y: 0, animated: false });
     const timer = setTimeout(() => setArmedKey(activeKey), SWAP_GUARD_MS);
     return () => clearTimeout(timer);
-  }, [swapped, activeKey]);
+  }, [activeKey]);
   const settle = useCallback((key: string) => {
     setRecorded("Answer recorded.");
     setTimeout(() => setRecorded(""), 5000);
@@ -69,8 +72,8 @@ export function DecisionQueueScreen({ connection }: { connection: Connection }) 
 
   const promptAnswers = me.data?.capabilities?.answer !== false;
   const permitted = role !== undefined && role !== "viewer" && promptAnswers;
-  const gate = active && me.data ? answerGate({ decision: active, role, promptAnswers, online: feed.online }) : undefined;
-  const canAnswer = gate?.kind === "answer" && (!swapped || armedKey === activeKey);
+  const gate = active && me.data ? answerGate({ decision: active, role, promptAnswers, online: feed.online && me.online }) : undefined;
+  const canAnswer = gate?.kind === "answer" && armedKey === activeKey;
   const navigationLocked = run.busy || sessionSending;
   const index = active ? state.decisions.findIndex(decision => decision.key === active.key) : -1;
   const waited = active && now ? age(active.since, now).replace(/^now$/, "under a minute") : "";
@@ -85,14 +88,17 @@ export function DecisionQueueScreen({ connection }: { connection: Connection }) 
   return <View style={s.fill}>
     <TopBar backLabel="Home" onBack={back} right={<LiveStatus online={feed.online} loading={feed.loading} seen={feed.seen} stale={feed.stale} />} />
     {feed.stale && feed.decisions ? <Text style={t.banner}>Offline · answers stay off until the queue refreshes.</Text> : null}
-    <ScrollView style={s.fill} contentContainerStyle={s.body} keyboardShouldPersistTaps="handled"
+    <ScrollView ref={scroll} style={s.fill} contentContainerStyle={s.body} keyboardShouldPersistTaps="handled"
       refreshControl={<RefreshControl refreshing={feed.refreshing} onRefresh={feed.refresh} tintColor={theme.colors.forest} colors={[theme.colors.forest]} />}>
       <Text style={s.title} accessibilityRole="header">Decisions</Text>
-      <Text style={t.note}>One at a time, oldest first. Nothing is sent until you choose an answer.</Text>
       {recorded ? <Text style={t.note} accessibilityRole="alert" accessibilityLiveRegion="polite">{recorded}</Text> : null}
       {feed.unavailable ? <Text style={t.body} accessibilityRole="alert">This host has no decision queue. Update it to answer decisions here.</Text>
         : !feed.decisions ? <Text style={t.note} accessibilityRole="alert">{feed.loading ? "Reading decisions…" : "The decision queue could not be read. Pull down to try again."}</Text>
-        : !active ? <Text style={s.empty}>No decisions wait on you.</Text>
+        : state.openingKey ? <>
+          <Text style={t.body} accessibilityRole="alert">This request is no longer in the queue.</Text>
+          {state.decisions.length ? <Button title="Review remaining decisions" onPress={() => setState(createQueueState(state.decisions))} /> : null}
+        </>
+        : !active ? <Text style={s.empty}>No decisions waiting.</Text>
         : <>
           <Text style={s.count} accessibilityLiveRegion="polite">Decision {index + 1} of {state.decisions.length} · waiting {waited}</Text>
           <View style={s.card}>
@@ -102,10 +108,11 @@ export function DecisionQueueScreen({ connection }: { connection: Connection }) 
             {active.kind === "team" && active.held ? <Text style={t.warning}>A halt holds this team. Your answer is kept and work continues when the team resumes.</Text> : null}
             {gate?.kind === "blocked" ? <Text style={t.warning} accessibilityRole="alert">{gate.note}</Text> : null}
             {active.kind === "session" ? <>
-              {active.terminalOnly ? <>
+              {active.reviewReason ? <Text style={t.note}>{active.reviewReason}</Text> : null}
+              {active.terminalOnly || (role === "controller" && ownerPrompt(active.prompt)) ? <>
                 <Text style={s.question} selectable>{active.prompt.title}</Text>
                 {active.prompt.detail ? <Text style={t.mono} selectable>{active.prompt.detail}</Text> : null}
-              </> : <QueueSessionAnswer key={active.key} connection={connection} decision={active} permitted={permitted} online={feed.online}
+              </> : <QueueSessionAnswer key={activeKey} connection={connection} decision={active} permitted={permitted} online={canAnswer}
                 onClosed={() => settle(active.key)} onSending={setSessionSending} onOpenSession={() => openSession(active.origin.id)} />}
               <Button compact secondary title="Open session" onPress={() => openSession(active.origin.id)} />
             </> : <>

@@ -1,0 +1,207 @@
+{
+  "goalId": "example",
+  "profile": {
+    "approved": true,
+    "command": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "name": "latency",
+    "unit": "ms",
+    "versions": {
+      "profileDigest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "evaluator": "bench-v1",
+      "inputs": "corpus-v1",
+      "runnerClass": "standard",
+      "toolchain": "tool-v1",
+      "pinDigest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    },
+    "pinPaths": [
+      "bench/measure.ts"
+    ],
+    "calibration": {
+      "id": "baseline-repeat",
+      "repeatedUnchangedBaseline": true,
+      "frozenBeforeWork": true,
+      "tolerance": 2,
+      "deterministic": false
+    }
+  },
+  "cycles": [
+    {
+      "cycle": 1,
+      "teamId": "team-1",
+      "baseCommit": "0000000000000000000000000000000000000000",
+      "headCommit": "1111111111111111111111111111111111111111",
+      "goalRevision": 1,
+      "objectiveVersion": 3,
+      "allowedPaths": [
+        "src"
+      ],
+      "activeMetrics": [
+        {
+          "id": "latency",
+          "origin": "owner",
+          "digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "command": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "name": "latency",
+          "bound": {
+            "kind": "bound",
+            "atMost": 100,
+            "unit": "ms"
+          }
+        }
+      ],
+      "versions": {
+        "profileDigest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "evaluator": "bench-v1",
+        "inputs": "corpus-v1",
+        "runnerClass": "standard",
+        "toolchain": "tool-v1",
+        "pinDigest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      },
+      "status": "ready-for-review",
+      "revision": 2,
+      "finalRound": 1,
+      "review": {
+        "revision": 2,
+        "head": "1111111111111111111111111111111111111111",
+        "approved": true,
+        "checksPassed": true
+      },
+      "pins": {
+        "head": "1111111111111111111111111111111111111111",
+        "criterion": "latency",
+        "pinDigest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "entries": [
+          {
+            "path": "bench/measure.ts",
+            "state": "holds"
+          }
+        ]
+      },
+      "observations": [
+        {
+          "command": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "name": "latency",
+          "revision": 2,
+          "round": 1,
+          "head": "1111111111111111111111111111111111111111",
+          "at": "2026-01-01T00:00:00Z",
+          "state": "value",
+          "value": 114
+        }
+      ]
+    },
+    {
+      "cycle": 2,
+      "teamId": "team-2",
+      "parentRunId": "team-1",
+      "baseCommit": "1111111111111111111111111111111111111111",
+      "headCommit": "2222222222222222222222222222222222222222",
+      "goalRevision": 1,
+      "objectiveVersion": 3,
+      "allowedPaths": [
+        "src"
+      ],
+      "activeMetrics": [
+        {
+          "id": "latency",
+          "origin": "owner",
+          "digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "command": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "name": "latency",
+          "bound": {
+            "kind": "bound",
+            "atMost": 100,
+            "unit": "ms"
+          }
+        }
+      ],
+      "versions": {
+        "profileDigest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "evaluator": "bench-v1",
+        "inputs": "corpus-v1",
+        "runnerClass": "standard",
+        "toolchain": "tool-v1",
+        "pinDigest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      },
+      "status": "ready-for-review",
+      "revision": 2,
+      "finalRound": 1,
+      "review": {
+        "revision": 2,
+        "head": "2222222222222222222222222222222222222222",
+        "approved": true,
+        "checksPassed": true
+      },
+      "pins": {
+        "head": "2222222222222222222222222222222222222222",
+        "criterion": "latency",
+        "pinDigest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "entries": [
+          {
+            "path": "bench/measure.ts",
+            "state": "holds"
+          }
+        ]
+      },
+      "observations": [
+        {
+          "command": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "name": "latency",
+          "revision": 2,
+          "round": 1,
+          "head": "2222222222222222222222222222222222222222",
+          "at": "2026-01-02T00:00:00Z",
+          "state": "value",
+          "value": 113
+        }
+      ]
+    }
+  ],
+  "requests": [
+    {
+      "cycle": 3,
+      "requestId": "team-3",
+      "parentRunId": "team-2",
+      "baseCommit": "2222222222222222222222222222222222222222",
+      "goalRevision": 1,
+      "objectiveVersion": 3,
+      "allowedPaths": [
+        "src"
+      ],
+      "activeMetrics": [
+        {
+          "id": "latency",
+          "origin": "owner",
+          "digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "command": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "name": "latency",
+          "bound": {
+            "kind": "bound",
+            "atMost": 100,
+            "unit": "ms"
+          }
+        }
+      ],
+      "versions": {
+        "profileDigest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "evaluator": "bench-v1",
+        "inputs": "corpus-v1",
+        "runnerClass": "standard",
+        "toolchain": "tool-v1",
+        "pinDigest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      },
+      "schedule": "allowed",
+      "creation": "confirmed",
+      "risk": "normal",
+      "experiment": false,
+      "pendingPermission": false,
+      "repair": false,
+      "isolatedCheckout": true,
+      "isolatedProvider": true,
+      "completeHistory": true,
+      "independentReview": true,
+      "authorityIntact": true,
+      "separableContext": true
+    }
+  ]
+}

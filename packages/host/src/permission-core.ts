@@ -149,9 +149,11 @@ export function createPermissionAgentCore(options: PermissionCoreOptions): Permi
       void launcher.prepare?.();
       const settings = settingsOf();
       const reasons: string[] = [];
+      const profiles = settings.light ? [settings.light, ...settings.strong] : settings.strong;
+      const unsupported = profiles.filter(profile => !launcher.supports(profile));
       if (!settings.light) reasons.push("No light profile is configured. Set permissionAgent.light, or teams.lineup.permissionReviewer.");
-      else if (!launcher.supports(settings.light)) reasons.push(`The light profile ${settings.light.id} uses ${settings.light.provider}, which has no tool-less reviewer launch on this host.`);
-      const counted = settings.strong.filter(profile => launcher.supports(profile) && familyOf(profile) !== undefined);
+      else if (unsupported.includes(settings.light)) reasons.push(`The light profile ${settings.light.id} uses ${settings.light.provider}, which has no tool-less reviewer launch on this host.`);
+      const counted = settings.strong.filter(profile => !unsupported.includes(profile) && familyOf(profile) !== undefined);
       const families = new Set(counted.map(profile => familyOf(profile)!));
       if (families.size < 2) {
         const skipped = settings.strong.filter(profile => !counted.includes(profile)).map(profile => profile.id);
@@ -165,10 +167,11 @@ export function createPermissionAgentCore(options: PermissionCoreOptions): Permi
           || counted.find(profile => familyOf(profile) !== "gpt")?.provider !== "claude")
           reasons.push("Place Claude and Nanocode first in the strong reviewer list so each reviews the other family.");
       }
-      for (const profile of settings.light ? [settings.light, ...settings.strong] : settings.strong) {
-        if (profile.provider === "nanocode" && (counted.includes(profile) || (!paired && families.size >= 2))) continue;
-        const detail = launcher.unsupportedReason?.(profile);
-        if (detail && !reasons.includes(detail)) reasons.unshift(detail);
+      if (paired || families.size < 2) {
+        for (const profile of unsupported) {
+          const detail = launcher.unsupportedReason?.(profile);
+          if (detail && !reasons.includes(detail)) reasons.unshift(detail);
+        }
       }
       return reasons;
     },

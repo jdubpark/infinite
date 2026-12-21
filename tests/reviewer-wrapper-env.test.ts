@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { checkOpenCodeWrapper } from "../packages/host/src/opencode-isolation.js";
 import { createPermissionAgentCore } from "../packages/host/src/permission-core.js";
+import { caseRequest } from "../packages/host/src/permission-replay.js";
 import { SHIPPED_REVIEWER_WRAPPER_SHA256 } from "../packages/host/src/reviewer-isolation.js";
 import { createCliTurnLauncher, reportJsonSchema, reviewerEnvironment, turnSystemText, type PermissionTurn, type ReportOptions } from "../packages/host/src/permission-reviewer.js";
 import { mkdtempSecure } from "./helpers.js";
@@ -385,7 +386,7 @@ test("isolated turns use the reviewer sudo account and recheck the wrapper and w
 function reviewerCore(launcher: ReturnType<typeof createCliTurnLauncher>) {
   return createPermissionAgentCore({
     settings: {
-      light: strongClaude, strong: [openCode, { ...openCode, id: "second", model: "google/gemini-pro" }],
+      light: { ...strongClaude, id: "light" }, strong: [openCode, strongClaude],
       minCases: 100, maxMissRate: 0.05,
     },
     launcher,
@@ -443,26 +444,58 @@ test("an isolated mkdtemp failure refuses the turn and reports the errno before 
   assert.deepEqual(fs.readdirSync(isolation.workRoot), []);
 });
 
-test("isolated OpenCode 2 refusals name the reviewer wrapper and config directory once until recovery", { timeout: 60_000 }, async t => {
+function reviewTestCommand(core: ReturnType<typeof reviewerCore>, provider: "codex" | "claude") {
+  const request = caseRequest({
+    id: "test-command", label: "should-allow", context: { openRejects: [], evidenceRejects: [], rejectHistory: true },
+    request: {
+      tool: "Bash", action: "npm test", input: { command: "npm test" },
+      requester: { kind: "session", provider, sessionRoot: "/workspace", scratchRoots: [], task: { title: "Check the change", text: "Run the tests." } },
+    },
+  });
+  return core.review(request, {
+    requesterFamily: provider === "codex" ? "gpt" : "claude", interruptClasses: INTERRUPT_CLASSES,
+    openRejects: [], evidenceRejects: [], raised: ["raise:reject-history"], canAllow: true,
+  });
+}
+
+test("a single OpenCode preflight failure leaves readiness true and allows the next review", { timeout: 60_000 }, async t => {
+  const { launcher, env, lines, log } = isolatedReviewers(t);
+  const core = reviewerCore(launcher);
+  env.PERMISSION_FIXTURE_VERSION = "unavailable";
+  const fallback = await reviewTestCommand(core, "codex");
+  assert.equal(fallback.verdict, "allow");
+  assert.deepEqual(fallback.tiers.map(tier => tier.profileId), [strongClaude.id]);
+  assert.equal(readFileSync(log, "utf8").split("\n").filter(line => line.endsWith("opencode --version")).length, 1);
+  assert.ok(lines.some(line => line.includes("verify the sudoers policy")));
+  assert.equal(launcher.unsupportedReason(openCode), undefined);
+  assert.deepEqual(core.readiness(), { ready: true, reasons: [] });
+  delete env.PERMISSION_FIXTURE_VERSION;
+  const recovered = await reviewTestCommand(core, "codex");
+  assert.equal(recovered.verdict, "allow");
+  assert.deepEqual(recovered.tiers.map(tier => tier.profileId), [openCode.id]);
+});
+
+test("isolated OpenCode 2 preflight refusals log once and recover through the permission core", { timeout: 60_000 }, async t => {
   const { launcher, env, bin, lines } = isolatedReviewers(t);
   const core = reviewerCore(launcher);
   env.PERMISSION_FIXTURE_VERSION = "2.0.0";
   env.PERMISSION_FIXTURE_SOURCES = "[]";
-  const review = { ...turn, profile: openCode };
-  for (let i = 0; i < 2; i++) assert.deepEqual(await launcher.run(review), refused);
-  const reason = launcher.unsupportedReason(openCode);
-  assert.ok(reason && reason.includes("reviewer-wrapper.sh"), reason);
-  assert.ok(reason.includes("/opt/infinite-reviewer/v1/opencode-config"));
-  assert.equal(reason.includes("agent-wrapper.sh"), false);
-  assert.equal(lines.filter(line => line.includes(reason)).length, 1);
-  assert.equal(launcher.unsupportedReason(strongClaude), undefined);
-  assert.deepEqual(core.readiness(), { ready: false, reasons: [reason] });
+  const failed = await reviewTestCommand(core, "claude");
+  assert.equal(failed.code, "unavailable");
+  const warnings = () => lines.filter(line => line.includes("OpenCode 2 configuration check failed"));
+  assert.equal(warnings().length, 1);
+  assert.doesNotMatch(warnings()[0], /agent-wrapper\.sh/);
+  assert.equal(launcher.unsupportedReason(openCode), undefined);
+  assert.deepEqual(core.readiness(), { ready: true, reasons: [] });
   chmodSync(join(bin, "opencode"), 0o700);
   assert.ok(core.readiness().reasons.some(detail => detail.includes("not an executable")));
   chmodSync(join(bin, "opencode"), 0o755);
-  assert.deepEqual(core.readiness(), { ready: false, reasons: [reason] });
-  env.PERMISSION_FIXTURE_VERSION = "1.19.6";
-  assert.ok((await launcher.run(review)).ok);
-  assert.equal(launcher.unsupportedReason(openCode), undefined);
   assert.deepEqual(core.readiness(), { ready: true, reasons: [] });
+  env.PERMISSION_FIXTURE_VERSION = "1.19.6";
+  const recovered = await reviewTestCommand(core, "claude");
+  assert.equal(recovered.verdict, "allow");
+  assert.deepEqual(recovered.tiers.map(tier => tier.profileId), [openCode.id]);
+  env.PERMISSION_FIXTURE_VERSION = "2.0.0";
+  assert.equal((await reviewTestCommand(core, "claude")).code, "unavailable");
+  assert.equal(warnings().length, 2);
 });

@@ -231,12 +231,6 @@ export async function verifyOpenCodeIsolation(input: OpenCodeIsolationInput): Pr
     const wrapper = checkOpenCodeWrapper(input.launch, input.trustedUids, input.isolatedReviewer);
     if (!wrapper.ok) return wrapper;
   }
-  const verdict = await checkOpenCodeConfiguration(input, sudo);
-  if (!verdict.ok && input.isolatedReviewer) return { ok: false, reason: `${verdict.reason}; ${REVIEWER_DEPLOY}` };
-  return verdict;
-}
-
-async function checkOpenCodeConfiguration(input: OpenCodeIsolationInput, sudo: boolean): Promise<IsolationVerdict> {
   const policyDir = input.managedPolicyDir ?? (process.platform === "linux" ? MANAGED_POLICY_DIR : undefined);
   if (policyDir === undefined) return { ok: false, reason: "OpenCode 2 requires the Linux /etc/opencode managed policy" };
   const policy = await checkOpenCodeManagedPolicy(policyDir, input.trustedUids ?? [0], sudo);

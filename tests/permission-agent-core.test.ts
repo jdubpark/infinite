@@ -445,8 +445,9 @@ test("reviewer isolation requires a distinct non-root sudo account and normalize
   const file = join(dir, "config.json");
   const keyFile = join(dir, "key");
   writeFileSync(keyFile, Buffer.alloc(32), { mode: 0o600 });
-  const isolation = { user: "infinite-reviewer", launcherDir: "/srv/review/launchers", workRoot: "/srv/review/turns" };
-  const sudo = (user: string, ...args: string[]) => ({ command: "/usr/bin/sudo", args: ["-u", user, "--", "/bin/check", ...args] });
+  const account = (role: string) => `inf-test-${role}`;
+  const isolation = { user: account("reviewer"), launcherDir: "/srv/review/launchers", workRoot: "/srv/review/turns" };
+  const sudo = (role: string, ...args: string[]) => ({ command: "/usr/bin/sudo", args: ["-u", account(role), "--", "/bin/check", ...args] });
   const read = (user: string, overrides: Record<string, unknown> = {}) => {
     writeFileSync(file, JSON.stringify({
       port: 0, origin: "http://127.0.0.1", environment: "local", keyFile, stateDir: join(dir, "state"), runDir: join(dir, "run"),
@@ -456,14 +457,14 @@ test("reviewer isolation requires a distinct non-root sudo account and normalize
         eval: { focusedTest: sudo("focused", "{files}", "{report}"), guardChecks: [sudo("guard")] },
       } }],
       agents: {
-        claude: { command: "/usr/bin/sudo", args: ["-n", "-u", "member", "--", "/bin/claude", "--user", isolation.user] },
-        codex: { command: "sudo", args: ["-nHuworker", "--", "/bin/codex"], appServerCommand: "sudo", appServerArgs: ["--user=server", "--", "/bin/server"] },
-        opencode: { command: "/usr/bin/env", args: ["-u", isolation.user, "-S", "sudo -u wrapped -- opencode"] },
+        claude: { command: "/usr/bin/sudo", args: ["-n", "-u", account("member"), "--", "/bin/claude", "--user", isolation.user] },
+        codex: { command: "sudo", args: [`-nHu${account("worker")}`, "--", "/bin/codex"], appServerCommand: "sudo", appServerArgs: [`--user=${account("server")}`, "--", "/bin/server"] },
+        opencode: { command: "/usr/bin/env", args: ["-u", isolation.user, "-S", `sudo -u ${account("wrapped")} -- opencode`] },
       },
-      teams: { workspaceDir: join(dir, "teams"), commandPrefix: { command: "sudo", args: ["--user", "team", "--"] } },
+      teams: { workspaceDir: join(dir, "teams"), commandPrefix: { command: "sudo", args: ["--user", account("team"), "--"] } },
       eval: {
         member: { root: join(dir, "member"), prefix: sudo("eval-prefix"), agents: {
-          codex: { ...sudo("eval-member"), appServerCommand: "sudo", appServerArgs: ["-u", "eval-server", "--"] },
+          codex: { ...sudo("eval-member"), appServerCommand: "sudo", appServerArgs: ["-u", account("eval-server"), "--"] },
         } },
         grader: { root: join(dir, "grader"), prefix: sudo("grader") },
       },
@@ -473,17 +474,17 @@ test("reviewer isolation requires a distinct non-root sudo account and normalize
         tokenPath: join(dir, "sprites"), pricing: { cpuPerHour: 1, ramPerGibHour: 1, hotStoragePerGibHour: 1, coldStoragePerGibHour: 1 },
         members: { projects: ["p"], setup: { p: sudo("sprite-setup") } },
         connectors: { agyCloudCode: "cloud-code", agyUserInfo: "user-info" },
-        agyTokenCommand: ["/usr/bin/sudo", "-u", "sprite-token", "--", "/bin/token"],
-        golden: { claudeVersion: "1.0.0", agy: { version: "1.0.0", installer: ["sudo", "-u", "sprite-install", "--", "install", "{version}"] } },
+        agyTokenCommand: ["/usr/bin/sudo", "-u", account("sprite-token"), "--", "/bin/token"],
+        golden: { claudeVersion: "1.0.0", agy: { version: "1.0.0", installer: ["sudo", "-u", account("sprite-install"), "--", "install", "{version}"] } },
       },
       permissionAgent: { isolation: { ...isolation, user } },
       ...overrides,
     }));
     return readConfig(file).config;
   };
-  for (const user of ["member", "worker", "server", "wrapped", "team", "eval-prefix", "eval-member", "eval-server", "grader",
+  for (const role of ["member", "worker", "server", "wrapped", "team", "eval-prefix", "eval-member", "eval-server", "grader",
     "briefing", "graph", "project-setup", "project-check", "focused", "guard", "sprite-setup", "sprite-token", "sprite-install"])
-    assert.throws(() => read(user), /different account.*sudo target/, user);
+    assert.throws(() => read(account(role)), /different account.*sudo target/, role);
   const withLaunch = (command: string, ...args: string[]) => read(isolation.user, {
     repositoryBriefings: { command: `/usr/bin/${command}`, args },
   });
@@ -497,15 +498,27 @@ test("reviewer isolation requires a distinct non-root sudo account and normalize
     assert.throws(() => withLaunch(command, `--user=${isolation.user}`), /different account/, command);
   assert.throws(() => withLaunch("sudo", "-u", "#1000"), /numeric UID/);
   assert.throws(() => withLaunch("env", "--", "sudo", "--us=#1000"), /numeric UID/);
-  assert.throws(() => withLaunch("env", "-S", "env -S '$WRAPPER -u member'"), /Cannot resolve an env launch/);
-  assert.doesNotThrow(() => read("member", { permissionAgent: {}, repositoryBriefings: sudo("#1000") }));
+  for (const uid of ["1000", "#1000"]) {
+    assert.throws(() => withLaunch("doas", "-u", uid), /named doas targets instead of numeric UIDs/);
+    assert.throws(() => withLaunch("run0", "--user", uid), /named run0 targets instead of numeric UIDs/);
+    assert.throws(() => withLaunch("run0", `--user=${uid}`), /named run0 targets instead of numeric UIDs/);
+  }
+  const unresolved = ["-S", `env -S '$WRAPPER -u ${account("member")}'`];
+  assert.throws(() => withLaunch("env", ...unresolved), /Cannot resolve an env launch in repositoryBriefings/);
+  assert.throws(() => read(isolation.user, {
+    agents: { codex: { ...sudo("member"), appServerCommand: "env", appServerArgs: unresolved } },
+  }), /Cannot resolve an env launch in agents\.codex\.appServerCommand/);
+  assert.throws(() => read(isolation.user, {
+    projects: [{ id: "p", name: "Project", path: join(dir, "project"), team: { checks: [{ command: "env", args: unresolved }] } }],
+  }), /Cannot resolve an env launch in projects\[0\]\.team\.checks\[0\]/);
+  assert.doesNotThrow(() => read(account("member"), { permissionAgent: {}, repositoryBriefings: { command: "/usr/bin/sudo", args: ["-u", "#1000"] } }));
   let host: string | undefined;
   try { host = userInfo().username; } catch {}
   if (host && host !== "root" && /^[a-z_][a-z0-9_-]{0,31}$/.test(host)) assert.throws(() => read(host), /different account from the host/);
   const previous = process.env.USER;
   try {
-    process.env.USER = "test-host";
-    assert.throws(() => read("test-host"), /different account from the host/);
+    process.env.USER = account("host");
+    assert.throws(() => read(account("host")), /different account from the host/);
   } finally {
     if (previous === undefined) delete process.env.USER;
     else process.env.USER = previous;
@@ -808,6 +821,21 @@ test("a reviewer launch offers no tools, no settings and no project files", { ti
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("readiness reports only unsupported profiles when the pilot or family count requires them", () => {
+  const extra = { ...strongDeepSeek, id: "extra", model: "google/gemini-pro" };
+  const nanocode = { id: "nano", label: "Nano", provider: "nanocode", model: "gpt-5.5", effort: "high", sha256: "a".repeat(64) } as const;
+  const launcher: PermissionTurnLauncher = {
+    ...fakeLauncher(() => "no-report").launcher,
+    supports: profile => profile.id !== extra.id,
+    unsupportedReason: profile => `Unavailable profile ${profile.id}`,
+  };
+  const issues = (strong: PermissionAgentSettings["strong"]) =>
+    createPermissionAgentCore({ settings: settings({ strong }), launcher }).reviewerIssues();
+  assert.deepEqual(issues([strongClaude, strongDeepSeek, extra]), []);
+  assert.deepEqual(issues([strongClaude, extra]).filter(reason => reason.startsWith("Unavailable profile")), ["Unavailable profile extra"]);
+  assert.deepEqual(issues([strongClaude, nanocode, extra]), ["Unavailable profile extra"]);
 });
 
 test("readiness needs a current replay result under the threshold; a policy, class or profile change makes it stale", () => {

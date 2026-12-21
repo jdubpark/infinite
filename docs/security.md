@@ -851,11 +851,11 @@ agent account. [Reviewer installation](../deploy/ubuntu/README.md#permission-rev
 With `permissionAgent.isolation`, the host runs Claude Code and OpenCode as
 the configured `user` through sudo. At config load it rejects `root`, the host
 account and accounts targeted by other configured launches. It also rejects
-numeric sudo targets and `env` commands it cannot resolve. A direct provider
-profile returns `unsupported`. The dedicated account needs a distinct UID, no login shell,
-no agent or workspace group membership and its own `0700` home for provider
-logins. This prevents team members from writing to the reviewer's process
-streams or changing its credentials through a shared Unix account.
+numeric targets for `sudo`, `doas` and `run0`, plus `env` launches it cannot resolve.
+Direct provider profiles return `unsupported`. The reviewer needs a distinct UID,
+no login shell, no agent or workspace group membership and its own `0700` home
+for provider logins. This prevents team members from writing to the reviewer's
+process streams or changing its credentials through a shared Unix account.
 
 The host checks the dedicated wrappers in `launcherDir` against one shipped
 fingerprint for all instances. The wrappers remove provider credential and

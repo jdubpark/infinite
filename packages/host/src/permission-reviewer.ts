@@ -327,10 +327,14 @@ export function createCliTurnLauncher(options: CliTurnLauncherOptions): Required
   const maxOutput = options.maxOutputBytes ?? 4 * 1024 * 1024;
   const verified = new Map<string, Promise<boolean>>();
   const isolation = options.isolation;
-  type Check = "installation" | "directory" | "preflight";
+  type Check = "installation" | "directory";
   const refusals = new Map<Provider, Partial<Record<Check, string>>>();
-  const warn = (provider: Provider, check: Check, reason: string) => {
-    if (isolation) {
+  let lastPreflightWarning: string | undefined;
+  const warn = (provider: Provider, check: Check | "preflight", reason: string) => {
+    if (check === "preflight") {
+      if (isolation && lastPreflightWarning === reason) return;
+      lastPreflightWarning = reason;
+    } else if (isolation) {
       const reported = [...refusals.values()].some(refusal => refusal[check] === reason);
       refusals.set(provider, { ...refusals.get(provider), [check]: reason });
       if (reported) return;
@@ -412,7 +416,7 @@ export function createCliTurnLauncher(options: CliTurnLauncherOptions): Required
     unsupportedReason(profile) {
       if (profile.provider === "nanocode") return probe.unsupportedReason(profile.sha256);
       const refusal = refusals.get(profile.provider);
-      return refusal?.installation ?? refusal?.directory ?? refusal?.preflight;
+      return refusal?.installation ?? refusal?.directory;
     },
     async run(turn) {
       const profile = turn.profile;
@@ -454,12 +458,13 @@ export function createCliTurnLauncher(options: CliTurnLauncherOptions): Required
             cwd, hostDir: env.OPENCODE_CONFIG_DIR, isolatedReviewer: !!isolation,
           });
           if (!verifiedConfig.ok) {
-            warn("opencode", "preflight", `OpenCode 2 configuration check failed: ${verifiedConfig.reason}`);
+            if (isolation) warn("opencode", "preflight", `OpenCode 2 configuration check failed: ${verifiedConfig.reason}`);
+            else process.stderr.write(`[Infinite] OpenCode 2 reviewer refused: ${verifiedConfig.reason}\n`);
             return { ok: false, failure: "unsupported" };
           }
         }
         if (profile.provider === "opencode") {
-          passed(profile.provider, "preflight");
+          lastPreflightWarning = undefined;
           if (!(await openCodeToolsOff(launch, major, { ...env, ...OPENCODE_ENV }, cwd))) return { ok: false, failure: "tools-offered" };
         }
         if (nano) {

@@ -81,6 +81,15 @@ test("an OpenCode 2 reviewer turn is refused when the configuration content name
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("OpenCode 2 keeps the original reviewer refusal line without isolation", posixFixture, async t => {
+  const { dir, launcher } = setup(t, { PERMISSION_FIXTURE_SOURCES: "[]" });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const lines: string[] = [];
+  t.mock.method(process.stderr, "write", (chunk: string | Uint8Array) => { lines.push(String(chunk)); return true; });
+  assert.deepEqual(await launcher.run(turn()), { ok: false, failure: "unsupported" });
+  assert.deepEqual(lines, ["[Infinite] OpenCode 2 reviewer refused: the configuration sources could not be read\n"]);
+});
+
 test("every version 2 builder puts --standalone in the launch", () => {
   assert.deepEqual(openCodeIsolationEnv("/config"), { OPENCODE_CONFIG_DIR: "/config", OPENCODE_DISABLE_PROJECT_CONFIG: "1", OPENCODE_DISABLE_CLAUDE_CODE: "1" });
   assert.deepEqual(openCodeSecondArgs(["run"], ["--standalone", "--format", "json"]), ["run", "--standalone", "--format", "json"]);
@@ -332,7 +341,13 @@ test("a sudo launch is checked structurally, before any process runs", posixFixt
       chmodSync(policy, 0o644);
     };
     installPolicy();
-    const verify = (trustedUids: number[]) => verifyOpenCodeIsolation({ launch, env: {}, cwd: base, trustedUids, managedPolicyDir });
+    const verify = (trustedUids: number[], isolatedReviewer = false) => verifyOpenCodeIsolation({ launch, env: {}, cwd: base, trustedUids, managedPolicyDir, isolatedReviewer });
+    const reviewerRefusal = async () => {
+      const verdict = await verify(trustedUids, true);
+      assert.ok(!verdict.ok);
+      assert.equal(existsSync(log), false);
+      return verdict.reason;
+    };
     const refused = async (why: string, trustedUids = [uid, 0]) => {
       const verdict = await verify(trustedUids);
       assert.equal(verdict.ok, false, why);
@@ -341,6 +356,7 @@ test("a sudo launch is checked structurally, before any process runs", posixFixt
     };
 
     await refused("no wrapper installed");
+    assert.match(await reviewerRefusal(), /reviewer-wrapper\.sh.*\/opt\/infinite-reviewer\/v1\/opencode-config/);
     writeFileSync(wrapper, real.replace("export OPENCODE_CONFIG_DIR=", "export OPENCODE_X="), { mode: 0o755 });
     await refused("a wrapper without the isolation line");
     writeFileSync(wrapper, real, { mode: 0o755 });
@@ -350,10 +366,17 @@ test("a sudo launch is checked structurally, before any process runs", posixFixt
     chmodSync(wrapper, 0o755);
     writeFileSync(join(config, "late.js"), "");
     await refused("a configuration directory that is not empty");
+    assert.match(await reviewerRefusal(), /not an empty directory.*reviewer-wrapper\.sh.*\/opt\/infinite-reviewer\/v1\/opencode-config/);
     rmSync(join(config, "late.js"));
     chmodSync(config, 0o775);
     await refused("a configuration directory the group can write");
     chmodSync(config, 0o755);
+
+    rmSync(policy);
+    const reason = await reviewerRefusal();
+    assert.match(reason, /deploy\/ubuntu\/opencode\.json in \/etc\/opencode/);
+    assert.doesNotMatch(reason, /wrapper\.sh|opencode-config/);
+    installPolicy();
 
     if (process.platform === "linux") {
       const acl = spawnSync("/usr/bin/python3", ["-I", "-S", "-c", [

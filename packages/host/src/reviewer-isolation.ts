@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { posix } from "node:path";
+import type { ReviewerIsolationConfig } from "./permission-agent-config.js";
 
 type ReviewerWrapperVerdict = { ok: true } | { ok: false; reason: string };
 
 const REVIEWER_BIN = "/opt/infinite-reviewer/v1/bin";
-const DEPLOY = `install deploy/ubuntu/agent-wrapper.sh as the reviewer's sudo launcher and the root-owned reviewer CLIs under ${REVIEWER_BIN} (deploy/ubuntu/README.md)`;
+export const SHIPPED_REVIEWER_WRAPPER_SHA256 = "6e4785441b15e41e0bb236da66005e7b2835f0a7bed54990145ff098105b656f";
 const SHIPPED_WRAPPER_SHA256 = "5e9a88002d86d1463acf1a39f0e39d0bc46721544b4ed29b444429b8d03f43fc";
 const INSTANCE_WRAPPER_SHA256 = "5750a108ccb205cb6a9884d0250d110b7cfb8ba42677b69f0cdd47eb855a408d";
 
@@ -56,16 +57,37 @@ function trustedExecutable(path: string): string {
   return current;
 }
 
-export function checkReviewerWrapper(executable: string | undefined): ReviewerWrapperVerdict {
+function checkWorkRoot(workRoot: string): void {
+  const uid = process.getuid?.();
+  if (uid === undefined || !posix.isAbsolute(workRoot)) throw new Error("the reviewer work root needs an absolute path and a host uid");
+  const root = posix.resolve(workRoot);
+  for (let path = root; ; path = posix.dirname(path)) {
+    const stat = fs.lstatSync(path);
+    if (!stat.isDirectory()) throw new Error(`${path} is not a directory`);
+    if (stat.uid !== uid && (path === root || stat.uid !== 0)) throw new Error(`${path} is owned by uid ${stat.uid}`);
+    if (stat.mode & 0o022) throw new Error(`${path} is writable by its group or others`);
+    if (!(stat.mode & 0o001)) throw new Error(`${path} needs other execute permission for the reviewer`);
+    if (path === "/") return;
+  }
+}
+
+export function checkReviewerWrapper(executable: string | undefined, isolation?: ReviewerIsolationConfig): ReviewerWrapperVerdict {
   try {
     if (!executable) throw new Error("the sudo launch names no executable");
     const provider = posix.basename(executable);
     if (provider !== "claude" && provider !== "opencode") throw new Error(`unsupported reviewer launcher ${provider}`);
     const wrapper = trustedExecutable(executable);
-    if (!shippedWrapper(fs.readFileSync(wrapper))) throw new Error(`${executable} does not match the shipped reviewer wrapper`);
+    const source = fs.readFileSync(wrapper);
+    const matches = isolation
+      ? createHash("sha256").update(source).digest("hex") === SHIPPED_REVIEWER_WRAPPER_SHA256
+      : shippedWrapper(source);
+    if (!matches) throw new Error(`${executable} does not match the shipped reviewer wrapper`);
     trustedExecutable(posix.join(REVIEWER_BIN, provider));
+    if (isolation) checkWorkRoot(isolation.workRoot);
     return { ok: true };
   } catch (error) {
-    return { ok: false, reason: `${error instanceof Error ? error.message : "the reviewer wrapper or CLI cannot be inspected"}; ${DEPLOY}` };
+    const wrapper = isolation ? "reviewer-wrapper.sh" : "agent-wrapper.sh";
+    const deploy = `install deploy/ubuntu/${wrapper} as the reviewer's sudo launcher and the root-owned reviewer CLIs under ${REVIEWER_BIN} (deploy/ubuntu/README.md)`;
+    return { ok: false, reason: `${error instanceof Error ? error.message : "the reviewer wrapper or CLI cannot be inspected"}; ${deploy}` };
   }
 }

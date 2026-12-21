@@ -7,6 +7,13 @@ export const DEFAULT_MAX_MISS_RATE = 0.05;
 export const DEFAULT_MIN_CASES = 100;
 
 const absolutePath = z.string().refine(path => isAbsolute(path) && normalize(path) === path && !path.includes("\0"), "Use an absolute normalized path");
+const reviewerIsolation = z.strictObject({
+  user: z.string().regex(/^[a-z_][a-z0-9_-]{0,31}$/).refine(user => user !== "root", "The permission reviewer cannot run as root"),
+  launcherDir: absolutePath,
+  workRoot: absolutePath,
+});
+export type ReviewerIsolationConfig = z.infer<typeof reviewerIsolation>;
+
 const nanocodeReviewer = z.strictObject({
   binaryPath: absolutePath,
   sha256: z.string().regex(/^[a-f0-9]{64}$/),
@@ -23,6 +30,7 @@ const strongProfile = z.union([teamModelProfileSchema, nanocodeProfile]);
 export type PermissionProfile = TeamModelProfile | (z.infer<typeof nanocodeProfile> & { sha256: string });
 
 export const permissionAgentConfigSchema = z.object({
+  isolation: reviewerIsolation.optional(),
   light: teamModelProfileSchema.optional(),
   nanocode: nanocodeReviewer.optional(),
   strong: z.array(strongProfile).min(1).max(8).optional(),
@@ -85,12 +93,14 @@ export function hostProtectedPaths(config: {
   stateDir: string; runDir: string; socketDir?: string; keyFile: string;
   agents: Partial<Record<string, { command: string; args: string[]; appServerCommand?: string }>>;
   teams?: { commandPrefix?: { command: string } };
-  permissionAgent?: { nanocode?: NanocodeReviewerConfig };
+  permissionAgent?: { nanocode?: NanocodeReviewerConfig; isolation?: ReviewerIsolationConfig };
   cmux?: { hooksDir?: string };
 }, installRoot: string, extra: readonly string[] = []): string[] {
   const paths = [config.stateDir, config.runDir, config.socketDir, config.keyFile, protectedInstallPath(installRoot), config.cmux?.hooksDir, config.teams?.commandPrefix?.command, ...extra];
   const reviewer = config.permissionAgent?.nanocode;
   if (reviewer) paths.push(reviewer.binaryPath, dirname(reviewer.authFile));
+  const isolation = config.permissionAgent?.isolation;
+  if (isolation) paths.push(isolation.launcherDir, isolation.workRoot);
   for (const profile of Object.values(config.agents)) {
     if (!profile) continue;
     paths.push(profile.command, profile.appServerCommand);

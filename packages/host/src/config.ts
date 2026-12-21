@@ -5,7 +5,7 @@ import { dirname, resolve, relative, isAbsolute } from "node:path";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { FEED_SPEEDS } from "@infinite/attention/feed";
-import { agentProfileSchema, hostUsesSplitIdentity, missingTeamExecutionIdentity, profileUsesSplitIdentity, type Config } from "./types.js";
+import { agentProfileSchema, hostUsesSplitIdentity, missingTeamExecutionIdentity, profileUsesSplitIdentity, resolveEnvCommand, type Config } from "./types.js";
 import { assertRunnerDeployment, parseDeployment, runtimeSecurity } from "./deployment.js";
 import { machineIdentity } from "./machine.js";
 import { autonomyModeSchema } from "./autonomy.js";
@@ -14,6 +14,7 @@ import { intakeConfigSchema } from "./intake-types.js";
 import { missionLineupSchema } from "./mission-types.js";
 import { evalHostSchema } from "./eval-config.js";
 import { permissionAgentConfigSchema } from "./permission-agent-config.js";
+import { isSudoLaunch } from "./reviewer-isolation.js";
 import { mcpConfigSchema } from "./mcp-types.js";
 import { egressConfigSchema } from "./egress.js";
 import { MirroredProjects } from "./mirrored-projects.js";
@@ -218,7 +219,32 @@ const configSchema = z
       .strict()
       .optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((config, context) => {
+    const user = config.permissionAgent?.isolation?.user;
+    if (!user) return;
+    const prefix = config.teams?.commandPrefix;
+    const conflict = Object.values(config.agents).some(profile =>
+      sudoTargetsUser(user, profile?.command, profile?.args) || sudoTargetsUser(user, profile?.appServerCommand, profile?.appServerArgs))
+      || sudoTargetsUser(user, prefix?.command, prefix?.args);
+    if (conflict) context.addIssue({
+      code: "custom", path: ["permissionAgent", "isolation", "user"],
+      message: "The permission reviewer must use a different account from every agent and team sudo target",
+    });
+  });
+
+function sudoTargetsUser(user: string, command?: string, args?: readonly string[]): boolean {
+  const launch = command && resolveEnvCommand(command, args);
+  if (!launch || !isSudoLaunch(launch.command)) return false;
+  for (const [index, arg] of launch.args.entries()) {
+    if (arg === "--") break;
+    if (arg === `--user=${user}`) return true;
+    const short = /^-[AbBEHikNnPSs]*u(.*)$/.exec(arg);
+    if ((arg === "--user" || short) && (short?.[1] || launch.args[index + 1]) === user) return true;
+  }
+  return false;
+}
+
 export const hashToken = (token: string) =>
   createHash("sha256").update(token).digest("hex");
 function realOrResolved(path: string) {

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve, normalize } from "node:path";
+import { readConfig } from "../packages/host/src/config.js";
 import { classify, classRulesDigest, EMBEDDED_COMMAND_LIMITS, raise } from "../packages/host/src/permission-classes.js";
 import { detectPrompt, truncateInput, type Prompt } from "@infinite/attention";
 import { familyOf } from "../packages/host/src/permission-families.js";
@@ -438,6 +439,41 @@ test("a write to the configuration file the host was started with needs the owne
   assert.equal(classify(write, CLASSES, { protectedPaths: hostProtectedPaths(config, "/opt/host") }), undefined);
 });
 
+test("reviewer isolation requires a distinct non-root sudo account and normalized directories", t => {
+  const dir = mkdtempSync(join(tmpdir(), "reviewer-config-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "config.json");
+  const keyFile = join(dir, "key");
+  writeFileSync(keyFile, Buffer.alloc(32), { mode: 0o600 });
+  const isolation = { user: "infinite-reviewer", launcherDir: "/srv/review/launchers", workRoot: "/srv/review/turns" };
+  const read = (user: string) => {
+    writeFileSync(file, JSON.stringify({
+      port: 0, origin: "http://127.0.0.1", environment: "local", keyFile, stateDir: join(dir, "state"), runDir: join(dir, "run"),
+      tokens: [{ id: "device", label: "Device", role: "owner", hash: "a".repeat(64) }],
+      projects: [{ id: "p", name: "Project", path: join(dir, "project") }],
+      agents: {
+        claude: { command: "/usr/bin/sudo", args: ["-n", "-u", "member", "--", "/bin/claude", "--user", isolation.user] },
+        codex: { command: "sudo", args: ["-nHuworker", "--", "/bin/codex"], appServerCommand: "sudo", appServerArgs: ["--user=server", "--", "/bin/server"] },
+        opencode: { command: "/usr/bin/env", args: ["-u", isolation.user, "-S", "sudo -u wrapped -- opencode"] },
+      },
+      teams: { workspaceDir: join(dir, "teams"), commandPrefix: { command: "sudo", args: ["--user", "team", "--"] } },
+      permissionAgent: { isolation: { ...isolation, user } },
+    }));
+    return readConfig(file).config;
+  };
+  for (const user of ["member", "worker", "server", "wrapped", "team"]) assert.throws(() => read(user), /different account.*sudo target/, user);
+  assert.throws(() => read("root"), /cannot run as root/);
+  const config = read(isolation.user);
+  assert.deepEqual(config.permissionAgent?.isolation, isolation);
+  const protectedPaths = hostProtectedPaths(config, "/opt/host");
+  for (const directory of [isolation.launcherDir, isolation.workRoot]) {
+    const write = tool("Write", { file_path: join(directory, "claude"), content: "x" });
+    assert.equal(classify(write, CLASSES, { protectedPaths })?.rule, "class:host-configuration");
+  }
+  for (const invalid of [{ user: "Invalid" }, { user: "x".repeat(33) }, { launcherDir: "relative" }, { workRoot: "/srv/../turns" }, { extra: true }])
+    assert.equal(permissionAgentConfigSchema.safeParse({ isolation: { ...isolation, ...invalid } }).success, false);
+});
+
 test("Nanocode needs separate auth storage and the owner controls credential access and reviewer updates", () => {
   const nanocode = { binaryPath: "/opt/review/bin/infinite-nanocode-reviewer", authFile: "/srv/review/login/reviewer.json", sha256: "a".repeat(64) };
   const config = { stateDir: "/srv/host/state", runDir: "/srv/host/run", keyFile: "/srv/host/vault.key", agents: {} };
@@ -689,7 +725,10 @@ test("a reviewer launch offers no tools, no settings and no project files", { ti
     assert.ok(run.env.includes("OPENCODE_DISABLE_PROJECT_CONFIG") && run.env.includes("OPENCODE_DISABLE_CLAUDE_CODE"));
     assert.deepEqual(run.cwdEntries, []);
 
-    for (const [mode, profile, failure] of [["extra-tools", strongClaude, "tools-offered"], ["tool-use", strongClaude, "tool-used"], ["tool-use", strongDeepSeek, "tool-used"], ["tools-on", strongDeepSeek, "tools-offered"]] as const) {
+    for (const [mode, profile, failure] of [
+      ["extra-tools", strongClaude, "tools-offered"], ["tool-use", strongClaude, "tool-used"], ["exit-error", strongClaude, "provider-error"],
+      ["tool-use", strongDeepSeek, "tool-used"], ["tools-on", strongDeepSeek, "tools-offered"],
+    ] as const) {
       const count = launches().length;
       const outcome = await launcher(mode).run(turn(profile));
       assert.equal(outcome.ok ? "ok" : outcome.failure, failure, `${mode} ${profile.id}`);

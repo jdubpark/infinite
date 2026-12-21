@@ -332,8 +332,9 @@ function parseEnvSplitString(value: string): string[] | undefined {
   if (inToken) tokens.push(current);
   return tokens;
 }
-function isSplitIdentityEnvArgs(args: readonly string[], depth: number): boolean {
-  if (depth > 4) return true;
+export function resolveEnvCommand(command: string, args: readonly string[] = [], depth = 0): { command: string; args: readonly string[] } | undefined {
+  if (commandBasename(command) !== "env") return { command, args };
+  if (depth > 4) return undefined;
   let optionsEnded = false;
   for (let index = 0; index < args.length; index++) {
     const arg = args[index]!;
@@ -343,13 +344,13 @@ function isSplitIdentityEnvArgs(args: readonly string[], depth: number): boolean
       if (arg.startsWith("--")) {
         if (arg === "--split-string" || arg.startsWith("--split-string=")) {
           const value = arg.startsWith("--split-string=") ? arg.slice("--split-string=".length) : args[++index];
-          if (value === undefined) return true;
+          if (value === undefined) return undefined;
           const parsed = parseEnvSplitString(value);
-          return parsed === undefined ? true : isSplitIdentityEnvArgs([...parsed, ...args.slice(index + 1)], depth + 1);
+          return parsed && resolveEnvCommand(command, [...parsed, ...args.slice(index + 1)], depth + 1);
         }
         if (ENV_LONG_NO_VALUE.has(arg) || ENV_LONG_PREFIX.some(prefix => arg.startsWith(prefix))) continue;
         if (ENV_LONG_VALUE.has(arg)) { index++; continue; }
-        return true;
+        return undefined;
       }
       let handled = false;
       for (let pos = 1; pos < arg.length; pos++) {
@@ -362,23 +363,22 @@ function isSplitIdentityEnvArgs(args: readonly string[], depth: number): boolean
         }
         if (flag === "S") {
           const value = pos + 1 < arg.length ? arg.slice(pos + 1) : args[++index];
-          if (value === undefined) return true;
+          if (value === undefined) return undefined;
           const parsed = parseEnvSplitString(value);
-          return parsed === undefined ? true : isSplitIdentityEnvArgs([...parsed, ...args.slice(index + 1)], depth + 1);
+          return parsed && resolveEnvCommand(command, [...parsed, ...args.slice(index + 1)], depth + 1);
         }
-        return true;
+        return undefined;
       }
       if (handled || arg.length > 1) continue;
     }
     if (arg.includes("=")) continue;
-    return isSplitIdentityCommand(arg, args.slice(index + 1), depth + 1);
+    return resolveEnvCommand(arg, args.slice(index + 1), depth + 1);
   }
-  return false;
+  return { command, args };
 }
-function isSplitIdentityCommand(command: string, args: readonly string[] = [], depth = 0): boolean {
-  const base = commandBasename(command);
-  if (SPLIT_IDENTITY_LAUNCHERS.has(base)) return true;
-  return base === "env" && isSplitIdentityEnvArgs(args, depth);
+function isSplitIdentityCommand(command: string, args?: readonly string[]): boolean {
+  const launch = resolveEnvCommand(command, args);
+  return !launch || SPLIT_IDENTITY_LAUNCHERS.has(commandBasename(launch.command));
 }
 export function profileUsesSplitIdentity(
   profile: Pick<AgentProfile, "command" | "args" | "appServerCommand" | "appServerArgs" | "splitIdentity"> | undefined,

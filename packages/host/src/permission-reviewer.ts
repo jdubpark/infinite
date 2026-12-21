@@ -6,7 +6,7 @@ import { posix, join } from "node:path";
 import { z } from "zod";
 import type { PermissionEvidence, PermissionRejectRef, PermissionRequest } from "./permission-agent-types.js";
 import { EFFECT_REJECT_CODES, EVIDENCE_REJECT_CODES, INTERRUPT_CLASSES, PERMISSION_POLICY_TEXT, type InterruptClass } from "./permission-policy.js";
-import type { NanocodeReviewerConfig, PermissionProfile } from "./permission-agent-config.js";
+import type { NanocodeReviewerConfig, PermissionProfile, ReviewerIsolationConfig } from "./permission-agent-config.js";
 import { nanocodeEnvironment, nanocodeParser, nanocodeProbe, strictReviewerSchema, type ReviewerExecutable } from "./nanocode-reviewer.js";
 export { reviewerPathFacts } from "./nanocode-reviewer.js";
 import { supervisorArgs, SUPERVISOR_GRACE_MS } from "./group-supervisor.js";
@@ -229,9 +229,13 @@ export function reviewerEnvironment(source: NodeJS.ProcessEnv = process.env): No
 
 const BINARY: Partial<Record<Provider, string>> = { claude: "claude", opencode: "opencode" };
 
-export function reviewerCommand(provider: Provider, profile: AgentProfile | undefined): { command: string; prefix: string[] } | undefined {
+export function reviewerCommand(provider: Provider, profile: AgentProfile | undefined, isolation?: ReviewerIsolationConfig): { command: string; prefix: string[] } | undefined {
   const binary = BINARY[provider];
   if (!binary || !profile) return undefined;
+  if (isolation) {
+    if (!isSudoLaunch(profile.command)) return undefined;
+    return { command: profile.command, prefix: ["-n", "-H", "-u", isolation.user, "--", posix.join(isolation.launcherDir, binary)] };
+  }
   const named = (command: string) => posix.basename(command) === binary;
   if (isSudoLaunch(profile.command)) {
     const shape = sudoShape(profile.args);
@@ -306,6 +310,7 @@ const OPENCODE_ENV = {
 };
 
 export interface CliTurnLauncherOptions {
+  isolation?: ReviewerIsolationConfig;
   nanocode?: NanocodeReviewerConfig;
   teams?: Config["teams"];
   agents: Partial<Record<Provider, AgentProfile>>;
@@ -321,13 +326,23 @@ export function createCliTurnLauncher(options: CliTurnLauncherOptions): Required
   const now = options.now ?? (() => new Date());
   const maxOutput = options.maxOutputBytes ?? 4 * 1024 * 1024;
   const verified = new Map<string, Promise<boolean>>();
+  const isolation = options.isolation;
+  const warnings = isolation && new Set<string>();
+  const warn = (reason: string) => {
+    if (warnings?.has(reason)) return;
+    warnings?.add(reason);
+    process.stderr.write(`[Infinite] Permission reviewer refused: ${reason}\n`);
+  };
   const nanocode = options.nanocode && { ...options.nanocode };
   const splitIdentity = options.teams?.splitIdentity === true || profileUsesSplitIdentity(options.teams?.commandPrefix)
     || Object.values(options.agents).some(profileUsesSplitIdentity);
   const probe = nanocodeProbe(nanocode, splitIdentity, options.workRoot);
-  const launchOf = (profile: PermissionProfile) => profile.provider === "nanocode"
-    ? nanocode && { command: nanocode.binaryPath, prefix: ["--auth-file", nanocode.authFile] }
-    : reviewerCommand(profile.provider, options.agents[profile.provider]);
+  const launchOf = ({ provider }: PermissionProfile) => {
+    if (provider === "nanocode") return nanocode && { command: nanocode.binaryPath, prefix: ["--auth-file", nanocode.authFile] };
+    const launch = reviewerCommand(provider, options.agents[provider], isolation);
+    if (isolation && BINARY[provider] && !launch) warn(`permissionAgent.isolation requires a sudo launch for ${provider}`);
+    return launch;
+  };
 
   const openCodeToolsOff = (launch: { command: string; prefix: string[] }, major: OpenCodeMajor, env: NodeJS.ProcessEnv, cwd: string): Promise<boolean> => {
     const key = JSON.stringify([launch, major]);
@@ -368,15 +383,23 @@ export function createCliTurnLauncher(options: CliTurnLauncherOptions): Required
       if (await held()) return { ok: false, failure: "held" };
       if (turn.signal?.aborted) return { ok: false, failure: "aborted" };
       if (!nano && isSudoLaunch(launch.command)) {
-        const wrapper = checkReviewerWrapper(launch.prefix.at(-1));
+        const wrapper = checkReviewerWrapper(launch.prefix.at(-1), isolation);
         if (!wrapper.ok) {
-          process.stderr.write(`[Infinite] Permission reviewer refused: ${wrapper.reason}\n`);
+          warn(wrapper.reason);
           return { ok: false, failure: "unsupported" };
         }
         launch.prefix.splice(launch.prefix.indexOf("--"), 0, "INFINITE_REVIEWER=1");
       }
+      const workRoot = !nano && isolation ? isolation.workRoot : options.workRoot ?? tmpdir();
+      let cwd: string;
+      try {
+        cwd = mkdtempSync(join(workRoot, "infinite-permission-turn-"));
+      } catch (error) {
+        if (!isolation || nano) throw error;
+        warn(`cannot create a turn directory under ${workRoot}`);
+        return { ok: false, failure: "unsupported" };
+      }
       let executable: ReviewerExecutable | undefined;
-      const cwd = mkdtempSync(join(options.workRoot ?? tmpdir(), "infinite-permission-turn-"));
       try {
         if (!nano) chmodSync(cwd, 0o755);
         const env: NodeJS.ProcessEnv = { ...(options.env ?? reviewerEnvironment()), ...REVIEWER_MARK };
@@ -387,15 +410,15 @@ export function createCliTurnLauncher(options: CliTurnLauncherOptions): Required
           const version = probe.code === 0 && !probe.stopped ? parseOpenCodeVersion(probe.stdout) : undefined;
           if (version?.major === 2) major = 2;
           else if (version?.major !== 1 && isSudoLaunch(launch.command)) {
-            process.stderr.write("[Infinite] Permission reviewer refused: verify the sudoers policy and the OpenCode installation under /opt/infinite-reviewer/v1/bin (deploy/ubuntu/README.md)\n");
+            warn("verify the sudoers policy and the OpenCode installation under /opt/infinite-reviewer/v1/bin (deploy/ubuntu/README.md)");
             return { ok: false, failure: "unsupported" };
           }
         }
         if (major === 2) {
           Object.assign(env, openCodeIsolationEnv(createOpenCodeConfigDir(cwd)));
-          const isolation = await verifyOpenCodeIsolation({ launch, env: { ...env, ...OPENCODE_ENV, OPENCODE_CONFIG_CONTENT: openCodeReviewerConfig("Verification.", 2) }, cwd, hostDir: env.OPENCODE_CONFIG_DIR });
-          if (!isolation.ok) {
-            process.stderr.write(`[Infinite] OpenCode 2 reviewer refused: ${isolation.reason}\n`);
+          const verifiedConfig = await verifyOpenCodeIsolation({ launch, env: { ...env, ...OPENCODE_ENV, OPENCODE_CONFIG_CONTENT: openCodeReviewerConfig("Verification.", 2) }, cwd, hostDir: env.OPENCODE_CONFIG_DIR });
+          if (!verifiedConfig.ok) {
+            process.stderr.write(`[Infinite] OpenCode 2 reviewer refused: ${verifiedConfig.reason}\n`);
             return { ok: false, failure: "unsupported" };
           }
         }
@@ -444,7 +467,8 @@ export function createCliTurnLauncher(options: CliTurnLauncherOptions): Required
         const outcome = parser.result();
         if (!outcome.ok) return { ok: false, failure: outcome.failure, startedAt, endedAt };
         if (!current) return { ok: false, failure: "unsupported", startedAt, endedAt };
-        if (nano && result.code !== 0) return { ok: false, failure: "provider-error", startedAt, endedAt };
+        if (result.code !== 0 && (nano || (profile.provider === "claude" && result.stopped !== "parser")))
+          return { ok: false, failure: "provider-error", startedAt, endedAt };
         return { ok: true, output: outcome.output, startedAt, endedAt };
       } catch {
         return { ok: false, failure: "launch-failed" };

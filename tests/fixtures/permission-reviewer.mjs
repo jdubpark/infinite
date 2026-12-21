@@ -75,3 +75,4 @@ if (mode === "tool-use") print({ type: "assistant", message: { content: [{ type:
 const report = mode === "bad-report" ? { verdict: "owner", note: "Not a class." } : decide(system, stdin);
 print({ type: "assistant", message: { content: [{ type: "tool_use", name: "StructuredOutput", input: report }] } });
 print({ type: "result", subtype: "success", is_error: false, structured_output: report, usage: { input_tokens: 100, output_tokens: 10 }, total_cost_usd: 0.0002 });
+if (mode === "exit-error") process.exitCode = 1;

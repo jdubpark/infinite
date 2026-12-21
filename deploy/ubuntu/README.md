@@ -177,7 +177,22 @@ Keep `/etc/opencode` free of symlinks, extra files, and extended access ACLs. Un
 
 ### Permission reviewer CLIs
 
-Reviewer turns use a shared, administrator-installed CLI tree under `/opt/infinite-reviewer/v1/bin`. This includes OpenCode's version probe, configuration check, tool check, and final run. With `INFINITE_REVIEWER=1` the wrapper loads zero environment files and skips workspace trust registration.
+On a host that launches members through sudo, configure `permissionAgent.isolation` to run Claude Code and OpenCode reviews under a dedicated Unix account. This keeps the reviewer's provider login and process streams separate from team members. Without this block, sudo reviews still use the member account and its writable home.
+
+Create `infinite-reviewer` with no login shell and its own `0700` home. Keep it out of the agent and workspace groups. Give it traversal access through the parent directories of its home and the turn directory. The host owns the `0711` work root. Only root or the host may own its ancestors. Neither the work root nor any ancestor may be a symlink or allow group or other writes. Leave the host's private `TMPDIR` unchanged.
+
+```sh
+sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin \
+  --home-dir /srv/infinite-data/reviewer-home infinite-reviewer
+sudo install -d -o infinite-reviewer -g infinite-reviewer -m 0700 /srv/infinite-data/reviewer-home
+sudo install -d -o infinite-host -g infinite-host -m 0711 /srv/infinite-data/reviewer-turns
+sudo install -d -o root -g root -m 0755 /usr/local/libexec/infinite/reviewer
+for provider in claude opencode; do
+  sudo install -o root -g root -m 0755 deploy/ubuntu/reviewer-wrapper.sh "/usr/local/libexec/infinite/reviewer/$provider"
+done
+```
+
+All instances use the administrator-installed CLI tree under `/opt/infinite-reviewer/v1/bin`. OpenCode's version probe, configuration check, tool check and final run use the same launcher. OpenCode 2 also requires the managed policy described above and the empty `opencode-config` directory in each reviewer release.
 
 Build the approved provider versions as the unprivileged build user in a fresh staging directory.
 
@@ -196,6 +211,7 @@ release=$(sudo mktemp -d "$reviewer_store/release.XXXXXXXX")
 sudo cp -RP "${STAGING:?}/." "$release/"
 sudo chown -hR root:root "$release"
 sudo chmod -R a+rX,go-w "$release"
+sudo install -d -o root -g root -m 0555 "$release/opencode-config"
 sudo ln -s "$release" "$release.next"
 sudo mv -Tf "$release.next" "$reviewer_store/v1"
 
@@ -214,9 +230,33 @@ sudo visudo -cf deploy/ubuntu/infinite.sudoers &&
   sudo install -o root -g root -m 0440 deploy/ubuntu/infinite.sudoers /etc/sudoers.d/infinite
 ```
 
-The instance renderer reserves the name `reviewer`, because that instance's release pointer would be `/opt/infinite-reviewer`. [Instance names](instances.md)
+As an administrator, run each provider's login command with `sudo -H -u infinite-reviewer` and its executable under `/opt/infinite-reviewer/v1/bin`. Keep the login in the reviewer's home. The wrapper reads no environment files and creates a private temporary directory there.
 
-For a named instance install its rendered wrapper and sudoers policy in their instance-specific destinations. All instances use the same reviewer CLI prefix. A change to the shipped wrapper also requires updating the default and rendered wrapper fingerprints in `packages/host/src/reviewer-isolation.ts`. The host requests the reviewer marker explicitly through sudo, so the installed policy must allow `INFINITE_REVIEWER` in `env_keep`. Before each sudo reviewer turn the host checks the installed wrapper and both executable paths, including intermediate symlinks. A failed check returns `unsupported` and logs the deployment step. The CLI still reads provider credentials and other account state from the agent's writable `$HOME`. [Permission reviewer security](../../docs/security.md)
+Merge this block into the host configuration before restarting the service. Keep the existing reviewer profiles. Each provider you use for isolated reviews needs a sudo member profile.
+
+```json
+{
+  "permissionAgent": {
+    "isolation": {
+      "user": "infinite-reviewer",
+      "launcherDir": "/usr/local/libexec/infinite/reviewer",
+      "workRoot": "/srv/infinite-data/reviewer-turns"
+    }
+  }
+}
+```
+
+For a [named instance](instances.md) such as `work`, use `infinite-work-reviewer`, the launcher directory `/usr/local/libexec/infinite-work/reviewer` and separate home and turn directories under `/srv/infinite-data/instances/work`. Use the instance's host account and the reviewer name from its rendered sudoers policy. For names of 15 or 16 characters the renderer uses `inf-NAME-reviewer` to fit the 32-character limit. The name `reviewer` is reserved for the shared CLI prefix.
+
+Grant the reviewer traversal through the instance root without adding it to the workspace group.
+
+```sh
+sudo setfacl -m u:infinite-work-reviewer:--x /srv/infinite-data/instances/work
+```
+
+Writes to either configured directory outside the session require the owner. After enabling isolation, run the [readiness replay](../../docs/cli.md#check-readiness-and-replay) for the new set of protected paths.
+
+The sudoers rule uses `NOSETENV` and keeps `INFINITE_REVIEWER` in `env_keep`. Install the reviewer wrapper unchanged for every instance. When updating it, update `SHIPPED_REVIEWER_WRAPPER_SHA256` in `packages/host/src/reviewer-isolation.ts`. The member wrapper has separate default and instance fingerprints. Before each sudo turn the host checks the wrapper and CLI paths, including intermediate symlinks. A failed check returns `unsupported` and the host logs the reason. [Permission reviewer security](../../docs/security.md)
 
 Run initialization as the control user, using the actual tailnet name and an already-created project directory:
 

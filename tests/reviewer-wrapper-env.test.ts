@@ -1,9 +1,12 @@
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs, { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync, type PathLike } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { checkOpenCodeWrapper } from "../packages/host/src/opencode-isolation.js";
+import { SHIPPED_REVIEWER_WRAPPER_SHA256 } from "../packages/host/src/reviewer-isolation.js";
 import { createCliTurnLauncher, reportJsonSchema, reviewerEnvironment, turnSystemText, type PermissionTurn, type ReportOptions } from "../packages/host/src/permission-reviewer.js";
 import { mkdtempSecure } from "./helpers.js";
 import { INTERRUPT_CLASSES } from "../packages/host/src/permission-policy.js";
@@ -89,6 +92,54 @@ test("a reviewer launch loads no environment file, records no folder trust, and 
   } finally { rmSync(base, { recursive: true, force: true }); }
 });
 
+test("the dedicated reviewer wrapper pins its bytes, protects its home and preserves both OpenCode configurations", t => {
+  const base = mkdtempSecure("reviewer-home-");
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const { libexec, reviewer } = layout(base);
+  const source = readFileSync("deploy/ubuntu/reviewer-wrapper.sh");
+  assert.equal(createHash("sha256").update(source).digest("hex"), SHIPPED_REVIEWER_WRAPPER_SHA256);
+  const wrapper = source.toString().replaceAll("/opt/infinite-reviewer/v1", reviewer);
+  const config = join(reviewer, "opencode-config");
+  mkdirSync(config);
+  const output = join(base, "env");
+  const overrides = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_HOME", "OPENCODE_CONFIG", "OPENCODE_API_KEY", "INFINITE_TRUSTED_WORKSPACE"];
+  const launch = (provider: string, args: string[], mark = "1", account = "1000") => {
+    const file = join(libexec, provider);
+    writeFileSync(file, wrapper, { mode: 0o755 });
+    writeFileSync(join(reviewer, "bin", provider), `#!/bin/sh\nenv > '${output}'\nprintf '%s\\n' "$@"\n`, { mode: 0o755 });
+    return spawnSync("/bin/sh", ["-c", 'id() { echo "$TEST_UID"; }; . "$0"', file, ...args], {
+      cwd: base, encoding: "utf8", env: {
+        HOME: base, TEST_UID: account, INFINITE_REVIEWER: mark, OPENCODE_CONFIG_CONTENT: "{}", OPENCODE_CONFIG_DIR: "/ignored",
+        ...Object.fromEntries(overrides.map(name => [name, "override"])),
+      },
+    });
+  };
+  assert.equal(launch("claude", [], "").status, 64);
+  assert.equal(launch("claude", [], "1", "0").status, 77);
+  assert.equal(launch("codex", []).status, 64);
+  assert.equal(existsSync(output), false);
+  for (const [provider, args] of [["claude", ["--print"]], ["opencode", ["--pure", "run"]], ["opencode", ["debug", "config", "--standalone"]]] as const) {
+    const result = launch(provider, [...args]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, args.join("\n") + "\n");
+    const env = envOf(output);
+    for (const name of [...overrides, "EXPO_TOKEN"]) assert.equal(env.has(name), false, name);
+    assert.equal(env.get("SHELL"), "/bin/sh");
+    assert.equal(env.get("PATH"), "/usr/local/bin:/usr/bin:/bin");
+    assert.equal(env.get("XDG_DATA_HOME"), join(base, ".local/share"));
+    assert.equal(env.get("TMPDIR"), join(base, "tmp"));
+    assert.equal(lstatSync(join(base, "tmp")).mode & 0o777, 0o700);
+    if (provider === "opencode") {
+      assert.equal(env.get("OPENCODE_CONFIG_CONTENT"), "{}");
+      assert.equal(env.get("OPENCODE_DISABLE_PROJECT_CONFIG"), "1");
+      assert.equal(env.get("OPENCODE_DISABLE_CLAUDE_CODE"), "1");
+      assert.equal(env.get("OPENCODE_CONFIG_DIR"), args[0] === "--pure" ? undefined : config);
+    }
+  }
+  assert.deepEqual(checkOpenCodeWrapper({ command: "sudo", prefix: ["--", join(libexec, "opencode")] }, [0, uid]), { ok: true });
+});
+
 const STRONG: ReportOptions = { tier: "strong", canAllow: true, canCollect: false, classes: [...INTERRUPT_CLASSES] };
 const strongClaude: TeamModelProfile = { id: "strong-claude", label: "Strong Claude", provider: "claude", model: "opus", effort: "high" };
 const turn: PermissionTurn = {
@@ -96,6 +147,16 @@ const turn: PermissionTurn = {
   system: turnSystemText(STRONG, { interruptClasses: [...INTERRUPT_CLASSES] }),
   prompt: `<<<UNTRUSTED EVIDENCE ab12>>>\n${JSON.stringify({ request: { tool: "Bash", action: "npm test" } })}\n<<<END UNTRUSTED EVIDENCE ab12>>>`,
 };
+
+function mockReviewerInstallation(t: TestContext, base: string, owner: (path: PathLike) => number) {
+  const installPath = (path: PathLike) => typeof path === "string" && (path === "/opt" || path.startsWith("/opt/")) ? join(base, path) : path;
+  t.mock.method(fs, "lstatSync", (path: PathLike) => {
+    const stat = lstatSync(installPath(path));
+    if (stat.uid === uid) stat.uid = owner(path);
+    return stat;
+  });
+  t.mock.method(fs, "readlinkSync", (path: PathLike) => readlinkSync(installPath(path)));
+}
 
 test("a sudo reviewer turn requires the shipped wrapper and a protected executable chain", { timeout: 60_000 }, async t => {
   const base = mkdtempSecure("reviewer-launch-");
@@ -110,20 +171,13 @@ test("a sudo reviewer turn requires the shipped wrapper and a protected executab
     const privateWrapper = join(base, "sudo-run", "claude");
     mkdirSync(join(reviewer, "bin"), { recursive: true });
     mkdirSync(join(base, "sudo-run"));
-    const installPath = (path: PathLike) => typeof path === "string" && (path === "/opt" || path.startsWith("/opt/")) ? join(base, path) : path;
     let foreignOwner: string | undefined;
-    t.mock.method(fs, "lstatSync", (path: PathLike) => {
-      const stat = lstatSync(installPath(path));
-      if (stat.uid === uid) stat.uid = 0;
-      if (path === foreignOwner) stat.uid = 1001;
-      return stat;
-    });
-    t.mock.method(fs, "readlinkSync", (path: PathLike) => readlinkSync(installPath(path)));
+    mockReviewerInstallation(t, base, path => path === foreignOwner ? 1001 : 0);
 
     const cli = `#!/bin/sh\nPERMISSION_FIXTURE_LOG='${log}' exec '${process.execPath}' '${FIXTURE}' "$@"\n`;
     writeFileSync(join(base, "sudo"), `#!/bin/sh
 set -eu
-echo "$@" >> '${sudoLog}'
+printf '%s\\n' "$*" >> '${sudoLog}'
 unset INFINITE_REVIEWER
 while [ "$1" != -- ]; do
   if [ "$1" = INFINITE_REVIEWER=1 ]; then export INFINITE_REVIEWER=1; fi
@@ -212,7 +266,7 @@ exec /bin/sh '${privateWrapper}' "$@"
       assert.ok(outcome.ok, JSON.stringify(outcome));
       assert.deepEqual(outcome.output, { verdict: "allow", noInterruptClass: true, note: "A routine check." });
     }
-    assert.ok(readFileSync(sudoLog, "utf8").includes(`INFINITE_REVIEWER=1 -- ${wrapper} --print`), "sudo receives the reviewer assignment");
+    assert.ok(readFileSync(sudoLog, "utf8").includes(`-n -H -u infinite-agent INFINITE_REVIEWER=1 -- ${wrapper} --print`), "sudo keeps the member account without isolation");
     const entries = readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line) as { env: string[] });
     assert.equal(entries.length, 2);
     for (const entry of entries) {
@@ -224,4 +278,81 @@ exec /bin/sh '${privateWrapper}' "$@"
     const direct = await createCliTurnLauncher({ agents: { claude: { command: binary, args: [] } }, env: reviewerEnvironment({ ...process.env }), workRoot: base }).run(turn);
     assert.ok(direct.ok, "a direct launch without sudo still runs");
   } finally { rmSync(base, { recursive: true, force: true }); }
+});
+
+test("isolated turns use the reviewer sudo account and recheck the wrapper and work root before spawning", { timeout: 60_000 }, async t => {
+  const base = mkdtempSecure("reviewer-account-");
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const launcherDir = join(base, "launchers");
+  const bin = join(base, "opt/infinite-reviewer/v1/bin");
+  const workRoot = join(base, "work", "turns");
+  const isolation = { user: "infinite-reviewer", launcherDir, workRoot };
+  for (const dir of [launcherDir, bin, workRoot]) mkdirSync(dir, { recursive: true });
+  chmodSync(workRoot, 0o711);
+  let workOwner = uid;
+  mockReviewerInstallation(t, base, path => path === workRoot ? workOwner : 0);
+  const source = readFileSync("deploy/ubuntu/reviewer-wrapper.sh");
+  for (const provider of ["claude", "opencode"]) {
+    writeFileSync(join(launcherDir, provider), source);
+    chmodSync(join(launcherDir, provider), 0o755);
+    writeFileSync(join(bin, provider), `#!/bin/sh\nexec '${process.execPath}' '${FIXTURE}' "$@"\n`);
+    chmodSync(join(bin, provider), 0o755);
+  }
+  const sudo = join(base, "sudo");
+  const log = join(base, "sudo.log");
+  const launches = join(base, "launches.jsonl");
+  writeFileSync(sudo, `#!/bin/sh
+set -eu
+printf '%s\\n' "$1 $2 $3 $4 $5 $6 $7 $8" >> '${log}'
+provider=$(basename "$7")
+shift 7
+PERMISSION_FIXTURE_LOG='${launches}' exec '${bin}/'"$provider" "$@"
+`, { mode: 0o755 });
+  const member = (name: string) => ({ command: sudo, args: ["--user", "member", "-g", "members", "--", join(base, name)] });
+  const launcher = createCliTurnLauncher({ agents: { claude: member("claude"), opencode: member("opencode") }, isolation, workRoot: base });
+  const openCode: TeamModelProfile = { id: "review", label: "Review", provider: "opencode", model: "example/review" };
+  const lines: string[] = [];
+  t.mock.method(process.stderr, "write", (chunk: string | Uint8Array) => { lines.push(String(chunk)); return true; });
+  for (const profile of [strongClaude, openCode]) {
+    const result = await launcher.run({ ...turn, profile });
+    assert.ok(result.ok, JSON.stringify(result));
+    assert.deepEqual(result.output, { verdict: "allow", noInterruptClass: true, note: "A routine check." });
+  }
+  const prefix = `-n -H -u infinite-reviewer INFINITE_REVIEWER=1 -- ${launcherDir}`;
+  assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), [
+    `${prefix}/claude --print`, `${prefix}/opencode --version`, `${prefix}/opencode --pure`, `${prefix}/opencode --pure`,
+  ]);
+  for (const entry of readFileSync(launches, "utf8").trim().split("\n")) {
+    const { cwd } = JSON.parse(entry);
+    assert.equal(dirname(cwd), workRoot);
+    assert.equal(existsSync(cwd), false);
+  }
+  rmSync(log);
+  const refused = { ok: false, failure: "unsupported" };
+  const wrapper = join(launcherDir, "claude");
+  writeFileSync(wrapper, Buffer.concat([source, Buffer.from("\n")]));
+  for (let i = 0; i < 2; i++) assert.deepEqual(await launcher.run(turn), refused);
+  assert.equal(lines.filter(line => line.includes("does not match the shipped reviewer wrapper")).length, 1);
+  writeFileSync(wrapper, source);
+  for (const mode of [0o700, 0o731, 0o713]) {
+    chmodSync(workRoot, mode);
+    assert.deepEqual(await launcher.run(turn), refused);
+  }
+  chmodSync(workRoot, 0o711);
+  workOwner = uid + 1;
+  assert.deepEqual(await launcher.run(turn), refused);
+  workOwner = uid;
+  chmodSync(dirname(workRoot), 0o777);
+  assert.deepEqual(await launcher.run(turn), refused);
+  chmodSync(dirname(workRoot), 0o711);
+  const link = join(base, "linked-work");
+  symlinkSync(workRoot, link);
+  const linked = createCliTurnLauncher({ agents: { claude: member("claude") }, isolation: { ...isolation, workRoot: link } });
+  assert.deepEqual(await linked.run(turn), refused);
+  assert.ok(lines.some(line => line.includes(`${link} is not a directory`)));
+  const direct = createCliTurnLauncher({ agents: { claude: { command: join(bin, "claude"), args: [] } }, isolation });
+  assert.equal(direct.supports(strongClaude), false);
+  assert.deepEqual(await direct.run(turn), refused);
+  assert.equal(lines.filter(line => line.includes("requires a sudo launch for claude")).length, 1);
+  assert.equal(existsSync(log), false);
 });

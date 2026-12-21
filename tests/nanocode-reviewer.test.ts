@@ -11,6 +11,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { readConfig, validateReviewerDirectory } from "../packages/host/src/config.js";
 import { permissionAgentConfigSchema, permissionAgentSettings } from "../packages/host/src/permission-agent-config.js";
 import { createPermissionAgentCore, permissionBinding } from "../packages/host/src/permission-core.js";
+import { pilotDigest } from "../packages/host/src/permission-replay.js";
 import { familyOf } from "../packages/host/src/permission-families.js";
 import { INTERRUPT_CLASSES } from "../packages/host/src/permission-policy.js";
 import { caseRequest } from "../packages/host/src/permission-replay.js";
@@ -55,8 +56,12 @@ function install(t: TestContext, mode = "clean") {
   const launcher = create();
   const binding = permissionBinding(settings);
   const results = { latest: (requested: string) => requested === binding ? {
-    id: "current", binding, finishedAt: "2026-11-14T10:00:00.000Z", cases: 150,
-    missRate: { count: 0, relevant: 150, rate: 0, lower: 0, upper: 0.03 },
+    id: "current", binding, setDigest: pilotDigest(), finishedAt: "2026-11-14T10:00:00.000Z", cases: 240,
+    missRate: { count: 0, relevant: 180, rate: 0, lower: 0, upper: 0.03 },
+    pilot: {
+      claude: { allowed: 30, rejected: 30, referred: 60, strong: 2, unavailable: 0 },
+      gpt: { allowed: 30, rejected: 30, referred: 60, strong: 2, unavailable: 0 },
+    },
   } : undefined };
   const core = createPermissionAgentCore({ settings, launcher, windowMs: 10_000, results });
   return { dir, authFile, binaryPath, turn, config, create, core, launcher, launches, usage, results };
@@ -163,7 +168,9 @@ test("the CLI setup pins the compiled reviewer and explains mount and account ac
 
 test("one async probe qualifies Nanocode beside Claude and a GPT requester cannot use that reviewer", async t => {
   const { core, launcher, launches, usage, dir, authFile, turn, config } = install(t);
-  assert.equal(core.readiness().ready, false);
+  const pending = core.readiness();
+  assert.equal(pending.ready, false);
+  assert.match(pending.reasons.join("\n"), /Nanocode reviewer verification is pending/);
   await Promise.all([launcher.prepare(), launcher.prepare()]);
   assert.deepEqual(core.readiness(), { ready: true, reasons: [] });
   assert.deepEqual(launches().map(entry => entry.argv), [["--describe"]]);
@@ -212,11 +219,37 @@ test("one async probe qualifies Nanocode beside Claude and a GPT requester canno
   assert.deepEqual(readdirSync(dirname(authFile)), ["reviewer.json"]);
 });
 
+test("losing the dedicated login withdraws reviewer readiness until the restored login is verified", async t => {
+  const { authFile, core, launcher, launches, turn } = install(t);
+  await launcher.prepare();
+  assert.equal(core.readiness().ready, true);
+  renameSync(authFile, authFile + ".backup");
+
+  const missing = core.readiness();
+  const diagnostic = missing.reasons.join("\n");
+  assert.equal(missing.ready, false);
+  assert.match(diagnostic, /dedicated Nanocode reviewer sign-in is missing/);
+  assert.ok(!diagnostic.includes(authFile));
+  assert.deepEqual(await launcher.run(turn), { ok: false, failure: "unsupported" });
+  assert.deepEqual(launches().map(entry => entry.argv), [["--describe"]]);
+
+  renameSync(authFile + ".backup", authFile);
+  assert.equal(core.readiness().ready, false);
+  await launcher.prepare();
+  assert.deepEqual(core.readiness(), { ready: true, reasons: [] });
+  assert.deepEqual(launches().map(entry => entry.argv), [["--describe"], ["--describe"]]);
+});
+
 test("an invalid description never admits the build or sends the request", async t => {
   for (const mode of ["missing", "invalid", "unsupported-version", "wrong-auth", "missing-tools", "advertised-tools"]) {
-    const { core, launcher, launches, turn } = install(t, mode);
+    const { authFile, core, launcher, launches, turn } = install(t, mode);
     await launcher.prepare();
-    assert.equal(core.readiness().ready, false, mode);
+    const readiness = core.readiness();
+    const diagnostic = readiness.reasons.join("\n");
+    assert.equal(readiness.ready, false, mode);
+    assert.match(diagnostic, mode === "advertised-tools" ? /reviewer offered or used tools/ : /reviewer verification failed/, mode);
+    assert.ok(!diagnostic.includes(authFile), mode);
+    assert.doesNotMatch(diagnostic, /no description/, mode);
     const outcome = await launcher.run(turn);
     assert.equal(outcome.ok ? "ok" : outcome.failure, mode === "advertised-tools" ? "tools-offered" : "unsupported", mode);
     assert.ok(launches().length > 0 && launches().every(entry => !entry.stdin), mode);
@@ -262,7 +295,9 @@ test("the host rejects unsafe reviewer paths even after a successful probe", asy
     await files.launcher.prepare();
     assert.equal(files.core.readiness().ready, true, name);
     weaken(files);
-    assert.equal(files.core.readiness().ready, false, name);
+    const readiness = files.core.readiness();
+    assert.equal(readiness.ready, false, name);
+    assert.match(readiness.reasons.join("\n"), /reviewer file metadata is invalid/, name);
     await files.launcher.prepare();
     assert.equal(files.launcher.supports(files.turn.profile), false, name);
     const outcome = await files.launcher.run(files.turn);
@@ -287,15 +322,19 @@ test("a tool offer or call invalidates the whole turn and disqualifies the build
     ["offered", "tools-offered"], ["offer-event", "tools-offered"], ["tool-use", "tool-used"],
     ["late-tool", "tool-used"], ["nonzero-count", "tool-used"],
   ] as const) {
-    const { launcher, launches, turn } = install(t, mode);
+    const { binaryPath, core, launcher, launches, turn } = install(t, mode);
     await launcher.prepare();
     assert.equal(launcher.supports(turn.profile), true, mode);
     const outcome = await launcher.run(turn);
     assert.equal(outcome.ok ? "ok" : outcome.failure, failure, mode);
     assert.equal(launcher.supports(turn.profile), false, mode);
+    renameSync(binaryPath, binaryPath + ".original");
+    writeFileSync(binaryPath, readFileSync(binaryPath + ".original"), { mode: 0o755 });
     await launcher.prepare();
-    assert.equal(launcher.supports(turn.profile), false, mode);
-    assert.equal(launches().filter(entry => entry.stdin).length, 1, mode);
+    const readiness = core.readiness();
+    assert.equal(readiness.ready, false, mode);
+    assert.match(readiness.reasons.join("\n"), /reviewer offered or used tools/, mode);
+    assert.equal(launches().length, 2, mode);
   }
 });
 

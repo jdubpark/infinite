@@ -125,6 +125,13 @@ export class TeamViews {
       const run = stored.run;
       const member = run.members.find(item => item.sessionId === sessionId && item.revision === run.revision);
       if (!member) continue;
+      const teamReview = (reason: string) => {
+        if (!run.permissions || run.permissionsRevokedAt || !Number.isSafeInteger(run.permissions.maxDecisions)
+          || stored.halt || ["paused", "cancelled", "blocked"].includes(run.status) || !activeMember(member)) return user(reason);
+        const limit = run.permissions.maxDecisions;
+        const remaining = Math.max(0, limit - permissionRequestCount(run));
+        return user(`${reason} This run has ${remaining} of ${limit} coordinator reviews left.`);
+      };
       const activeRecovery = (run.permissionRecovery?.requests ?? []).find(item => item.targetSessionId === sessionId &&
         (item.promptId === prompt.id || item.status === "expanding" && item.expansion?.observedPromptId === undefined) &&
         item.revision === run.revision && livePermissionRecoveryStatuses.has(item.status));
@@ -133,11 +140,11 @@ export class TeamViews {
         (!prompt.hash || item.promptHash === prompt.hash)).at(-1);
       if (decision) {
         if (["pending", "reviewing", "approved", "answering"].includes(decision.status)) return { owner: "coordinator" };
-        if (decision.status === "escalated") return user("The team sent this permission request to you for review.");
-        if (decision.status === "stale") return user("The team's previous permission review is no longer current.");
-        if (decision.status === "uncertain") return user("The team could not confirm whether its permission answer was delivered.");
-        if (decision.status === "answered") return user("This request is still open after the team recorded an answer.");
-        return user("The team could not complete this permission review.");
+        if (decision.status === "escalated") return teamReview("The team sent this permission request to you for review.");
+        if (decision.status === "stale") return teamReview("The team's previous permission review is no longer current.");
+        if (decision.status === "uncertain") return teamReview("The team could not confirm whether its permission answer was delivered.");
+        if (decision.status === "answered") return teamReview("This request is still open after the team recorded an answer.");
+        return teamReview("The team could not complete this permission review.");
       }
       if (stored.halt || ["paused", "cancelled", "blocked"].includes(run.status)) return user("This team cannot review permissions while paused, stopped, or blocked.");
       if (!activeMember(member)) return user("This team member is no longer active.");
@@ -150,7 +157,7 @@ export class TeamViews {
         const limit = run.permissions.maxDecisions;
         return user(Number.isSafeInteger(limit) ? `This team reached its limit of ${limit} permission ${limit === 1 ? "review" : "reviews"}.` : "This team reached its permission review limit.");
       }
-      if (!coordinatorPermissionPrompt(prompt)) return user("The coordinator could not identify a one-time choice it can review.");
+      if (!coordinatorPermissionPrompt(prompt)) return teamReview("The coordinator could not identify a one-time choice it can review.");
       return { owner: "undecided" };
     }
     return { owner: "user" };

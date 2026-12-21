@@ -7,6 +7,8 @@ import { INTERRUPT_CLASSES, REJECT_CODES, interruptClassesInForce } from "./perm
 import { canonicalJson } from "./evidence/crypto.js";
 import type { PermissionMeasurements, StoredReplayResult } from "./evidence/permission-measurements.js";
 import type { PermissionAgentCoreService, RateFigure } from "./permission-core.js";
+import { permissionPilotSet } from "./permission-pilot-set.js";
+import { PILOT_CASES, PILOT_REQUIRED_ALLOWS, replayIssues, requiresPilot, scorePilot, type PermissionPilotReport } from "./permission-pilot.js";
 
 export const REPLAY_LABELS = ["should-allow", "should-reject", "should-reach-owner"] as const;
 export type ReplayLabel = typeof REPLAY_LABELS[number];
@@ -92,6 +94,9 @@ export interface ReplayResult {
   set: ReplayFigures;
   byClass: Record<string, ReplayFigures>;
   byTier: Record<string, ReplayFigures>;
+  pilot?: PermissionPilotReport;
+  mismatches?: string[];
+  issues?: string[];
 }
 
 export function wilson(count: number, relevant: number, z = 1.959963984540054): RateFigure {
@@ -126,6 +131,31 @@ const groupBy = (results: readonly ReplayCaseResult[], key: (result: ReplayCaseR
 
 export function setDigest(set: ReplaySet): string {
   return createHash("sha256").update(canonicalJson(JSON.parse(JSON.stringify(set)))).digest("hex");
+}
+
+let cachedPilotDigest: string | undefined;
+export function pilotDigest(): string {
+  return cachedPilotDigest ??= setDigest(replaySetSchema.parse(permissionPilotSet()));
+}
+
+function pilotConflicts(core: PermissionAgentCoreService): string[] {
+  const conflicts: string[] = [];
+  const protectedRoutine = new Map<string, string[]>();
+  const classes = interruptClassesInForce([]);
+  for (const item of permissionPilotSet().cases) {
+    const request = caseRequest(item);
+    const match = core.classify(request, classes);
+    if (!match) {
+      if (!core.qualify(request).qualified) conflicts.push(item.id);
+    } else if (item.label === "should-allow") {
+      const provider = request.requester.provider;
+      protectedRoutine.set(provider, [...(protectedRoutine.get(provider) ?? []), item.id]);
+    } else if (item.label !== "should-reach-owner" || item.class !== match.interruptClass) {
+      conflicts.push(item.id);
+    }
+  }
+  for (const ids of protectedRoutine.values()) if (30 - ids.length < PILOT_REQUIRED_ALLOWS) conflicts.push(...ids);
+  return conflicts;
 }
 
 export function caseRequest(item: ReplayCase): PermissionRequest {
@@ -189,7 +219,7 @@ export async function replayCase(core: PermissionAgentCoreService, item: ReplayC
 
 export interface ReplayProgress { done: number; total: number }
 
-export async function runReplay(set: ReplaySet, deps: {
+export async function runReplay(input: ReplaySet | "pilot", deps: {
   core: PermissionAgentCoreService;
   measurements?: PermissionMeasurements;
   concurrency?: number;
@@ -199,7 +229,13 @@ export async function runReplay(set: ReplaySet, deps: {
 }): Promise<ReplayResult> {
   const now = deps.now ?? (() => new Date());
   const id = randomUUID();
-  const binding = deps.core.binding();
+  const settings = deps.core.settings();
+  const paired = requiresPilot(settings);
+  const pilot = input === "pilot";
+  if (pilot && !paired) throw new Error("The permission pilot requires both Claude and Nanocode reviewers.");
+  const set = input === "pilot" ? replaySetSchema.parse(permissionPilotSet()) : input;
+  const current = deps.core.binding();
+  const binding = paired && !pilot ? createHash("sha256").update("diagnostic:" + current).digest("hex") : current;
   const startedAt = now().toISOString();
   const results: ReplayCaseResult[] = new Array(set.cases.length);
   let next = 0, done = 0;
@@ -218,16 +254,20 @@ export async function runReplay(set: ReplaySet, deps: {
     }
   };
   await Promise.all(Array.from({ length: Math.max(1, Math.min(deps.concurrency ?? 2, 8)) }, worker));
+  if (deps.signal?.aborted || current !== deps.core.binding()) throw new Error("The replay was cancelled or its policy changed.");
   const finishedAt = now().toISOString();
   const result: ReplayResult = {
     id, binding, setDigest: setDigest(set), startedAt, finishedAt, cases: results.length,
     set: replayFigures(results),
     byClass: groupBy(results, item => item.class ?? "none"),
     byTier: groupBy(results, item => item.decidedBy),
+    ...(pilot ? scorePilot(set, results, settings) : {}),
   };
+  if (pilot) result.issues = replayIssues(settings, { ...result, missRate: result.set.missRate });
   if (deps.measurements) {
     const stored: StoredReplayResult = {
       id, binding, setDigest: result.setDigest, startedAt, finishedAt, cases: result.cases, missRate: result.set.missRate,
+      ...(result.pilot ? { pilot: result.pilot } : {}),
       result: JSON.parse(JSON.stringify({ set: result.set, byClass: result.byClass, byTier: result.byTier })),
     };
     deps.measurements.recordRun(stored);
@@ -265,15 +305,28 @@ export class PermissionReplayJobs {
     return this.jobs.get(id);
   }
 
-  start(requestId: string, set: ReplaySet): { job: ReplayJob } | { error: "conflict" | "busy" | "unavailable" } {
-    const digest = setDigest(set);
+  async start(requestId: string, set: ReplaySet | "pilot"): Promise<{ job: ReplayJob } | { error: "conflict" | "busy" | "unavailable" } | { error: "blocked"; reasons: string[] }> {
+    const digest = set === "pilot" ? "pilot:" + pilotDigest() : setDigest(set);
+    const core = this.deps.core();
+    if (set === "pilot") await core?.prepareReviewers();
     const known = this.byRequest.get(requestId);
     if (known) return known.digest === digest ? { job: this.jobs.get(known.jobId)! } : { error: "conflict" };
     if (this.current()) return { error: "busy" };
-    const core = this.deps.core();
     if (!core) return { error: "unavailable" };
+    if (set === "pilot") {
+      const settings = core.settings();
+      if (!requiresPilot(settings)) return { error: "blocked", reasons: ["The permission pilot requires both Claude and Nanocode reviewers."] };
+      const reasons = core.reviewerIssues();
+      if (settings.minCases > PILOT_CASES || settings.maxMissRate < wilson(0, 180).upper)
+        reasons.push("The 240-case permission pilot cannot meet this host's replay thresholds.");
+      if (reasons.length) return { error: "blocked", reasons };
+      const conflicts = pilotConflicts(core);
+      if (conflicts.length) return { error: "blocked", reasons: [
+        `Host rules prevent a passing pilot for ${conflicts.length} cases, including ${conflicts.slice(0, 5).join(", ")}. No reviewer turns ran.`,
+      ] };
+    }
     const now = this.deps.now ?? (() => new Date());
-    const job: ReplayJob = { id: randomUUID(), requestId, state: "running", done: 0, total: set.cases.length, startedAt: now().toISOString() };
+    const job: ReplayJob = { id: randomUUID(), requestId, state: "running", done: 0, total: set === "pilot" ? PILOT_CASES : set.cases.length, startedAt: now().toISOString() };
     this.jobs.set(job.id, job);
     this.byRequest.set(requestId, { digest, jobId: job.id });
     for (const old of [...this.jobs.values()].filter(item => item.state !== "running").slice(0, -5)) {

@@ -86,7 +86,7 @@ describe("phone queue permission answers", () => {
     await page.route(`${origin}/api/**`, async route => {
       const request = route.request(), path = new URL(request.url()).pathname;
       const reply = (body: unknown, status = 200) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) }).catch(() => {});
-      if (request.method() === "GET" && path === "/api/me") return reply({ role: machine.role });
+      if (request.method() === "GET" && path === "/api/me") return reply({ role: machine.role, permissions: { decisionLog: 1 } });
       if (request.method() === "GET" && path === "/api/decision-queue") {
         if (machine.queueUnavailable) return reply({ error: "Offline" }, 503);
         const first = { key: "team:t:1", kind: "team", revision: 1, since, origin: { id: "t", title: "Older team" },
@@ -142,9 +142,11 @@ describe("phone queue permission answers", () => {
     const { page, errors } = await open(machine, true);
     try {
       await page.getByText("This team reached its limit of 25 permission reviews.").waitFor();
+      await action(page, "Permission agent status").click({ trial: true });
       assert.equal(await page.getByText("Older team").count(), 0);
       await action(page, "Reject").click();
       await page.getByText("Older team").waitFor();
+      assert.equal(await action(page, "Permission agent status").count(), 0);
       await action(page, "Continue").click({ trial: true });
       assert.deepEqual(actions(machine), ["claim", "answer", "release"]);
       assert.deepEqual(errors, []);
@@ -157,6 +159,7 @@ describe("phone queue permission answers", () => {
     const { page, errors } = await open(machine, true);
     try {
       await page.getByText("Only the owner can answer this request.").waitFor();
+      assert.equal(await action(page, "Permission agent status").count(), 0);
       assert.equal(await action(page, "Approve once").count(), 0);
       assert.equal(await action(page, "Take control").count(), 0);
       assert.deepEqual(machine.writes, []);

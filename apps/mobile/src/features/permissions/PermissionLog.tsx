@@ -9,10 +9,11 @@ import { Glyph } from "../../components/Icon";
 import { theme } from "../../theme";
 import { Section, t } from "../teams/parts";
 import {
-  AGENT_INACTIVE, aboveUsualRate, allVerdicts, decisionFlags, decisionRows, filtered, FLAG_RULE, flagSummary, learnWorkspaces, logPath, NO_FILTERS,
+  aboveUsualRate, allVerdicts, decisionFlags, decisionRows, filtered, FLAG_RULE, flagSummary, learnWorkspaces, logPath, NO_FILTERS,
   rateBreakdown, refusedStatus, SINCE_LABELS, SINCE_OPTIONS, toggleFilter, workspaceChoices,
   type FlagSnapshot, type LogFilters, type PermissionStatus, type Rates, type StatusLoad, type Workspace,
 } from "./filters";
+import { PermissionAgentStatus } from "./PermissionAgentStatus";
 import { verdictColors, verdictWords, type Candidate, type DecisionEntry, type LogPage } from "./model";
 
 function olderErrorMessage(failure: unknown) {
@@ -118,7 +119,8 @@ function MachineLog({ connection }: { connection: Connection }) {
           <FilterChip label={SINCE_LABELS[filters.since]} menu="Time" selected={Boolean(filters.since)} onPress={() => setPicker("since")} />
         </View>
       </View>
-      <RateSummary load={status.data} loading={status.loading} stale={status.stale} note={flagSummary(flags)} />
+      <PermissionAgentStatus status={permissionStatus} loading={status.loading} stale={!status.online} />
+      <RateSummary load={status.data} loading={status.loading} note={flagSummary(flags)} />
       {flags?.length ? <Section title="Above the usual rate" count={flags.length}>
         {flags.map(flag => <View key={`${flag.workspaceId}/${flag.sessionId}`} style={s.flag}>
           <Text style={t.mono} selectable>{flag.sessionId}</Text>
@@ -164,13 +166,12 @@ function FilterChip({ label, menu, selected, onPress }: { label: string; menu?: 
   </Pressable>;
 }
 
-function RateSummary({ load, loading, stale, note }: { load: StatusLoad | null; loading: boolean; stale: boolean; note: string }) {
+function RateSummary({ load, loading, note }: { load: StatusLoad | null; loading: boolean; note: string }) {
   const status = load?.kind === "status" ? load.status : null;
   return <View style={s.rates}>
-    {status?.agent === "inactive" ? <Text style={t.warning}>{AGENT_INACTIVE}</Text> : null}
-    {stale && status ? <Text style={t.warning}>Showing the last received decision rates.</Text> : null}
     {status?.rates ? <>
-      <Text style={t.label}>Decision rates across all workspaces</Text>
+      <Text style={t.label}>Workspace decision rates</Text>
+      <Text style={t.note}>These rates cover the workspace journal. Team coordinator reviews are separate.</Text>
       <View style={s.figures}>
         <RateFigure label="Last hour" rates={status.rates.lastHour} />
         <RateFigure label="Last 24 hours" rates={status.rates.lastDay} />

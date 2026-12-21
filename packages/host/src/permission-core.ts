@@ -27,6 +27,8 @@ import {
   type ReportOptions,
 } from "./permission-reviewer.js";
 import type { TeamModelProfile } from "./team-types.js";
+import { replayIssues, requiresPilot, type PermissionPilotReport } from "./permission-pilot.js";
+import { pilotDigest } from "./permission-replay.js";
 
 export const REVIEW_WINDOW_MS = 5 * 60 * 1000;
 const STRONG_ATTEMPTS = 2;
@@ -36,9 +38,11 @@ export interface RateFigure { count: number; relevant: number; rate: number | nu
 export interface ReplayResultSummary {
   id: string;
   binding: string;
+  setDigest?: string;
   finishedAt: string;
   cases: number;
   missRate: RateFigure;
+  pilot?: PermissionPilotReport;
 }
 
 export interface ReplayResults {
@@ -58,6 +62,8 @@ export interface PermissionCoreOptions {
 
 export interface PermissionAgentCoreService extends PermissionAgentCore {
   settings(): PermissionAgentSettings;
+  prepareReviewers(): Promise<void>;
+  reviewerIssues(): string[];
 }
 
 export interface BindingParts {
@@ -67,6 +73,7 @@ export interface BindingParts {
   classRules: string;
   light: TeamModelProfile | undefined;
   strong: readonly PermissionProfile[];
+  pilot?: string;
 }
 
 export function bindingDigest(parts: BindingParts): string {
@@ -77,14 +84,14 @@ export function bindingDigest(parts: BindingParts): string {
     classRules: parts.classRules,
     light: parts.light ? profileIdentity(parts.light) : null,
     strong: parts.strong.map(profileIdentity),
+    ...(parts.pilot ? { pilot: parts.pilot } : {}),
   })).digest("hex");
 }
 
 export function permissionBinding(settings: PermissionAgentSettings, facts: HostRuleFacts = {}): string {
-  return bindingDigest({ policy: PERMISSION_POLICY_TEXT, tiers: tierTexts(), classes: INTERRUPT_CLASSES, classRules: classRulesDigest(facts), light: settings.light, strong: settings.strong });
+  return bindingDigest({ policy: PERMISSION_POLICY_TEXT, tiers: tierTexts(), classes: INTERRUPT_CLASSES, classRules: classRulesDigest(facts),
+    light: settings.light, strong: settings.strong, ...(requiresPilot(settings) ? { pilot: pilotDigest() } : {}) });
 }
-
-const percent = (value: number) => `${(value * 100).toFixed(1)}%`;
 
 export function createPermissionAgentCore(options: PermissionCoreOptions): PermissionAgentCoreService {
   const settingsOf = () => typeof options.settings === "function" ? options.settings() : options.settings;
@@ -127,6 +134,7 @@ export function createPermissionAgentCore(options: PermissionCoreOptions): Permi
 
   const core: PermissionAgentCoreService = {
     settings: settingsOf,
+    prepareReviewers: async () => { await launcher.prepare?.(); },
     binding: () => permissionBinding(settingsOf(), facts),
     familyOf,
     classify: (request, interruptClasses) => { const { judged, reading } = read(request); return classify(judged, interruptClasses, facts, reading); },
@@ -137,7 +145,7 @@ export function createPermissionAgentCore(options: PermissionCoreOptions): Permi
       return { match: classify(judged, interruptClasses, facts, reading), raised: raise(judged, { rejectHistory: false }, reading, facts) };
     },
 
-    readiness(): PermissionReadiness {
+    reviewerIssues() {
       void launcher.prepare?.();
       const settings = settingsOf();
       const reasons: string[] = [];
@@ -149,13 +157,28 @@ export function createPermissionAgentCore(options: PermissionCoreOptions): Permi
         const skipped = settings.strong.filter(profile => !counted.includes(profile)).map(profile => profile.id);
         reasons.push(`Strong profiles come from ${families.size} model ${families.size === 1 ? "family" : "families"}; at least two are needed.${skipped.length ? ` Not counted (no tool-less launch or unknown family): ${skipped.join(", ")}.` : ""}`);
       }
-      const latest = options.results?.latest(permissionBinding(settings, facts));
-      if (!latest) reasons.push("No replay result exists for the current policy and tier profiles. Run infinite permissions replay --set FILE.");
-      else {
-        if (latest.cases < settings.minCases) reasons.push(`The replay result has ${latest.cases} labelled cases; at least ${settings.minCases} are needed.`);
-        if (latest.missRate.upper > settings.maxMissRate)
-          reasons.push(`The miss rate's upper bound is ${percent(latest.missRate.upper)}, above the threshold of ${percent(settings.maxMissRate)}.`);
+      const paired = requiresPilot(settings);
+      if (paired) {
+        if (!["claude", "nanocode"].every(provider => counted.some(profile => profile.provider === provider)))
+          reasons.push("The permission pilot requires both Claude and Nanocode reviewers.");
+        else if (counted.find(profile => familyOf(profile) !== "claude")?.provider !== "nanocode"
+          || counted.find(profile => familyOf(profile) !== "gpt")?.provider !== "claude")
+          reasons.push("Place Claude and Nanocode first in the strong reviewer list so each reviews the other family.");
       }
+      for (const profile of settings.strong) {
+        if (counted.includes(profile)) continue;
+        const detail = launcher.unsupportedReason?.(profile);
+        if (detail && (paired || families.size < 2) && !reasons.includes(detail)) reasons.unshift(detail);
+      }
+      return reasons;
+    },
+
+    readiness(): PermissionReadiness {
+      const settings = settingsOf();
+      const binding = permissionBinding(settings, facts);
+      const latest = options.results?.latest(binding);
+      const current = latest?.binding === binding && (!requiresPilot(settings) || latest.setDigest === pilotDigest());
+      const reasons = [...core.reviewerIssues(), ...replayIssues(settings, current ? latest : undefined)];
       return { ready: reasons.length === 0, reasons };
     },
 

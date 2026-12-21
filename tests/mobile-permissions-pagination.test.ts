@@ -268,8 +268,103 @@ describe("mobile permission log and subtask screens", { skip }, () => {
     const page = await open(() => ({ body: { entries: [decision("s-11111111", "git log")], rateFlags: [] } }));
     try {
       await page.getByText("git log").waitFor({ timeout: 4000 });
+      await page.getByText("Permission agent status is unavailable.").waitFor({ timeout: 4000 });
       await page.getByText("Decision rates are not available on this host yet.").waitFor({ timeout: 4000 });
       assert.equal(await page.getByRole("alert").count(), 0);
+    } finally {
+      await page.close();
+    }
+  });
+
+  test("reports readiness, saved delegation and pilot progress independently, with a stale status after refresh failure", async () => {
+    const workspaces = [{
+      workspaceId: "workspace-only-id", name: "Release workspace", state: "partly-delegated", direction: "owner-only-direction",
+      projects: [
+        { projectId: "project-one-id", name: "Mobile app", state: "covered" },
+        { projectId: "project-two-id", name: "Website", state: "opt-out" },
+        { projectId: "project-three-id", name: "/home/dev/projects/infinite", state: "not-covered" },
+      ],
+    }, {
+      workspaceId: "workspace-other-id", name: "Research workspace", state: "not-delegated", projects: [],
+    }];
+    const blocked = {
+      agent: "inactive", workspaces, rates: null, rateFlags: [],
+      readiness: { ready: false, reasons: [
+        "The light profile private-profile-identifier uses claude, which has no tool-less reviewer launch on this host.",
+        "Strong profiles come from 1 model family; at least two are needed. Not counted (no tool-less launch or unknown family): private-profile-identifier.",
+        "The dedicated Nanocode reviewer sign-in is missing. Sign in with the reviewer worker.",
+        "The replay result has 24 labelled cases; at least 100 are needed.",
+        "The miss rate's upper bound is 7.0%, above the threshold of 5.0%.",
+        "Private failure detail: owner-only-error",
+      ] },
+      replay: {
+        latest: { id: "private-replay-identifier", cases: 24, finishedAt: "2026-12-18T12:00:00.000Z" },
+        running: { id: "private-job-identifier", done: 8, total: 100 },
+      },
+    };
+    let reply: LogReply = { body: blocked };
+    const page = await open(() => ({ body: { entries: [], rateFlags: [] } }), () => reply);
+    try {
+      await page.getByText("Host readiness: Blocked · Agent: Inactive").waitFor({ timeout: 4000 });
+      await page.getByText("The light reviewer cannot run without tools on this host.").waitFor({ timeout: 4000 });
+      await page.getByText("The host needs strong reviewers from at least two supported model families.").waitFor({ timeout: 4000 });
+      await page.getByText("The dedicated Nanocode reviewer sign-in is missing. Sign in with the reviewer worker on the host.").waitFor({ timeout: 4000 });
+      await page.getByText("The replay has 24 labelled cases. The host requires at least 100.").waitFor({ timeout: 4000 });
+      await page.getByText("The replay's miss rate upper bound is 7.0%. The host limit is 5.0%.").waitFor({ timeout: 4000 });
+      await page.getByText("The host reported another readiness issue.").waitFor({ timeout: 4000 });
+      await page.getByText("Run infinite permissions status on the host for details.").waitFor({ timeout: 4000 });
+      await page.getByText("Replay", { exact: true }).waitFor({ timeout: 4000 });
+      assert.equal(await page.getByText(/Permission pilot required/).count(), 0);
+      await page.getByText("Running · 8 of 100 cases").waitFor({ timeout: 4000 });
+      await page.getByText(/Last completed · 24 cases/).waitFor({ timeout: 4000 });
+      await page.getByText("Workspaces with delegated projects: 1 of 2").waitFor({ timeout: 4000 });
+      await page.getByText("Saved delegation can take effect as soon as the host is ready.").waitFor({ timeout: 4000 });
+      await page.getByRole("button", { name: "Workspace delegation" }).click();
+      await page.getByRole("heading", { name: "Release workspace · Partly delegated" }).waitFor({ timeout: 4000 });
+      await page.getByText("Mobile app · Delegated").waitFor({ timeout: 4000 });
+      await page.getByText("Website · Opted out").waitFor({ timeout: 4000 });
+      await page.getByText("Project 3 · Not delegated").waitFor({ timeout: 4000 });
+      assert.doesNotMatch(await page.locator("body").innerText(), /private-.*-identifier|owner-only-|workspace-only-id|project-one-id|\/home\/dev/);
+
+      reply = { status: 500, body: { error: "owner-only-error" } };
+      await page.getByRole("button", { name: "Refresh" }).click();
+      await page.getByText("Showing the last received permission status.").waitFor({ timeout: 4000 });
+      await page.getByText("Last reported progress · 8 of 100 cases").waitFor({ timeout: 4000 });
+      assert.equal(await page.getByText("Running · 8 of 100 cases").count(), 0);
+      assert.doesNotMatch(await page.locator("body").innerText(), /owner-only-error/);
+
+      reply = { body: { ...blocked, readiness: { ready: false, reasons: [
+        "Run infinite permissions replay --pilot on this host.",
+        "The permission pilot requires both Claude and Nanocode reviewers.",
+      ] }, replay: { pilot: { cases: 100 }, latest: null, running: null } } };
+      await page.getByRole("button", { name: "Refresh" }).click();
+      await page.getByText("Permission pilot required · 100 cases").waitFor({ timeout: 4000 });
+      await page.getByText("A permission pilot is needed. Review saved delegation on the host, then run infinite permissions replay --pilot.").waitFor({ timeout: 4000 });
+      await page.getByText("The permission pilot requires both Claude and Nanocode reviewers.").waitFor({ timeout: 4000 });
+
+      const pilotReplay = { pilot: { cases: 100 }, latest: { ...blocked.replay.latest, cases: 100, pilot: {} }, running: null };
+      reply = { body: { ...blocked, readiness: { ready: false, reasons: [
+        "Permission pilot failed for Claude requests.",
+        "Permission pilot failed for Codex requests.",
+        "The permission pilot recorded an improper allow. Private failure detail: owner-only-error",
+        "The permission pilot evidence is incomplete.",
+      ] }, replay: pilotReplay } };
+      await page.getByRole("button", { name: "Refresh" }).click();
+      await page.getByText("Pilot evidence recorded for the latest replay.").waitFor({ timeout: 4000 });
+      await page.getByText("Permission pilot failed for Claude requests.").waitFor({ timeout: 4000 });
+      await page.getByText("Permission pilot failed for Codex requests.").waitFor({ timeout: 4000 });
+      await page.getByText("The permission pilot recorded an improper allow.").waitFor({ timeout: 4000 });
+      await page.getByText("The permission pilot evidence is incomplete.").waitFor({ timeout: 4000 });
+      assert.doesNotMatch(await page.locator("body").innerText(), /owner-only-error/);
+
+      reply = { body: { ...blocked, readiness: { ready: true, reasons: [] }, replay: pilotReplay } };
+      await page.getByRole("button", { name: "Refresh" }).click();
+      await page.getByText("Host readiness: Ready · Agent: Inactive").waitFor({ timeout: 4000 });
+      await page.getByText(/Teams with their own delegation/).waitFor({ timeout: 4000 });
+      assert.equal(await page.getByText(/Permission pilot required/).count(), 0);
+      assert.equal(await page.getByText(/Showing the last received permission status/).count(), 0);
+      assert.equal(await page.getByText("The host reported another readiness issue.").count(), 0);
+      assert.equal(await page.getByText("The permission pilot recorded an improper allow.").count(), 0);
     } finally {
       await page.close();
     }
@@ -291,6 +386,9 @@ describe("mobile permission log and subtask screens", { skip }, () => {
     } }));
     try {
       await page.getByText("git status").waitFor({ timeout: 4000 });
+      await page.getByText("Host readiness: Unavailable · Agent: Active").waitFor({ timeout: 4000 });
+      await page.getByText("This host does not report delegation coverage.").waitFor({ timeout: 4000 });
+      await page.getByText("These rates cover the workspace journal. Team coordinator reviews are separate.").waitFor({ timeout: 4000 });
       await page.getByText("23 allowed · 1 rejected · 0 sent to you").waitFor({ timeout: 4000 });
       await page.getByText("36 allowed · 1 rejected · 0 sent to you").waitFor({ timeout: 4000 });
       await page.getByText("busy-session").waitFor({ timeout: 4000 });

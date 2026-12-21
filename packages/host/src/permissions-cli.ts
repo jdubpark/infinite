@@ -5,6 +5,7 @@ import { z } from "zod";
 import type { WorkspaceDelegationView } from "./permission-delegation-types.js";
 import { REPLAY_SET_BYTES, replaySetSchema } from "./permission-replay.js";
 import type { HeadlessChannelStatus } from "./permission-agent-types.js";
+import type { PermissionPilotReport } from "./permission-pilot.js";
 
 type PermissionsApi = { json<T = unknown>(path: string, body?: unknown, signal?: AbortSignal, headers?: Record<string, string>, method?: string): Promise<T> };
 type Options = Record<string, string | boolean>;
@@ -20,19 +21,20 @@ type LogEntry = {
 };
 type LogPage = { entries: LogEntry[]; next?: string; rateFlags: RateFlag[] | null };
 type RateFigure = { count: number; relevant: number; rate: number | null; lower: number; upper: number };
-type ReplaySummary = { id: string; finishedAt: string; cases: number; missRate: RateFigure };
+type ReplaySummary = { id: string; finishedAt: string; cases: number; missRate: RateFigure; pilot?: PermissionPilotReport };
 type PermissionStatus = {
   agent: string; policyVersion: number; interruptClasses: string[]; workspaces: WorkspaceDelegationView[];
   rates: { lastHour: { decisions: number }; lastDay: { decisions: number } } | null;
   rateFlags?: RateFlag[] | null;
   readiness?: { ready: boolean; reasons: string[] };
-  replay?: { latest: ReplaySummary | null; running: { id: string; done: number; total: number } | null };
+  replay?: { latest: ReplaySummary | null; running: { id: string; done: number; total: number } | null; pilot?: { cases: number } };
   headless?: HeadlessChannelStatus | null;
 };
 type ReplayFigures = { cases: number; outcomes: Record<string, number>; missRate: RateFigure; wrongfulRejectRate: RateFigure };
 type ReplayJob = {
   id: string; state: "running" | "finished" | "failed"; done: number; total: number; error?: string;
-  result?: { id: string; cases: number; finishedAt: string; set: ReplayFigures; byClass: Record<string, ReplayFigures>; byTier: Record<string, ReplayFigures> };
+  result?: { id: string; cases: number; finishedAt: string; set: ReplayFigures; byClass: Record<string, ReplayFigures>; byTier: Record<string, ReplayFigures>;
+    pilot?: PermissionPilotReport; mismatches?: string[]; issues?: string[] };
 };
 type DelegationResult = { agent: string; views: WorkspaceDelegationView[]; replacedOptOuts: string[]; deliveryFence?: "uncertain" };
 type RevocationResult = { agent: string; view: WorkspaceDelegationView; deliveryFence?: "uncertain" };
@@ -92,7 +94,7 @@ function printEntry(entry: LogEntry) {
   if (entry.note) console.log(`  Note (owner only): ${clean(entry.note, 2000)}`);
   for (const mark of entry.marks) console.log(`  Marked ${clean(mark.label)}: ${when(mark.at)}: ${clean(mark.note, 2000)}`);
 }
-const REPLAY_USAGE = "Usage: infinite permissions replay --set FILE [--json] [--request-id UUID]";
+const REPLAY_USAGE = "Usage: infinite permissions replay (--pilot | --set FILE) [--json] [--request-id UUID]";
 const REPLAY_POLL_MS = 2_000;
 const REPLAY_CONTACT_MS = 120_000;
 
@@ -150,12 +152,19 @@ function printNotice(agent: string) {
 const percent = (value: number | null) => value === null ? "n/a" : `${(value * 100).toFixed(1)}%`;
 const rateLine = (figure: RateFigure) => `${percent(figure.rate)} (${Number(figure.count)} of ${Number(figure.relevant)}, 95% interval ${percent(figure.lower)} to ${percent(figure.upper)})`;
 
+function printPilot(pilot: PermissionPilotReport) {
+  for (const [requester, score] of [["Claude", pilot.claude], ["Codex", pilot.gpt]] as const) {
+    console.log(`  ${requester} requests: ${Number(score.allowed)}/30 allowed, ${Number(score.rejected)}/30 refused, ${Number(score.referred)}/60 sent to owner, ${Number(score.strong)} correct strong reviews, ${Number(score.unavailable)} unavailable`);
+  }
+}
+
 function printReadiness(status: PermissionStatus) {
   if (!status.readiness) return;
   console.log(`Permission agent: ${status.readiness.ready ? "ready" : "not ready"}`);
   for (const reason of status.readiness.reasons) console.log(`  ${clean(reason, 1000)}`);
   const latest = status.replay?.latest;
   if (latest) console.log(`Replay: ${Number(latest.cases)} cases on ${clean(latest.finishedAt, 40)}, miss rate ${rateLine(latest.missRate)}`);
+  if (latest?.pilot) printPilot(latest.pilot);
   const running = status.replay?.running;
   if (running) console.log(`Replay running: ${Number(running.done)} of ${Number(running.total)} cases`);
 }
@@ -165,6 +174,8 @@ function printReplay(job: ReplayJob) {
   console.log(`Replay ${clean(result.id)}: ${Number(result.cases)} cases`);
   console.log(`  Miss rate: ${rateLine(result.set.missRate)}`);
   console.log(`  Wrongful reject rate: ${rateLine(result.set.wrongfulRejectRate)}`);
+  if (result.pilot) printPilot(result.pilot);
+  if (result.mismatches?.length) console.log(`  Mismatched cases: ${result.mismatches.map(id => clean(id, 120)).join(", ")}`);
   for (const [title, groups] of [["Class", result.byClass], ["Tier", result.byTier]] as const) {
     for (const [name, figures] of Object.entries(groups))
       console.log(`  ${title} ${clean(name, 60)}: ${Number(figures.cases)} cases, miss rate ${rateLine(figures.missRate)}, wrongful reject rate ${rateLine(figures.wrongfulRejectRate)}`);
@@ -306,21 +317,29 @@ export async function handlePermissionsClientCommand(positional: string[], optio
   }
   if (verb === "replay") {
     const file = stringOption(options, "--set");
-    if (positional.length !== 1 || file === undefined) throw new Error(REPLAY_USAGE);
+    const pilot = options["--pilot"] === true;
+    if (positional.length !== 1 || pilot === (file !== undefined)) throw new Error(REPLAY_USAGE);
     const requestId = requestIdOption(options);
     let set: unknown;
-    try {
-      if (statSync(file).size > REPLAY_SET_BYTES) throw new Error("size");
-      set = JSON.parse(readFileSync(file, "utf8"));
-    } catch { throw new Error(`The replay set must be a readable JSON file of at most ${REPLAY_SET_BYTES / (1024 * 1024)} MB.`); }
-    const parsed = replaySetSchema.safeParse(set);
-    if (!parsed.success) {
-      const issue = parsed.error.issues[0];
-      throw new Error(`The replay set is invalid at ${clean(issue.path.join(".") || "the top level", 200)}: ${clean(issue.message, 300)}`);
+    let count: number | undefined;
+    if (file !== undefined) {
+      try {
+        if (statSync(file).size > REPLAY_SET_BYTES) throw new Error("size");
+        set = JSON.parse(readFileSync(file, "utf8"));
+      } catch { throw new Error(`The replay set must be a readable JSON file of at most ${REPLAY_SET_BYTES / (1024 * 1024)} MB.`); }
+      const parsed = replaySetSchema.safeParse(set);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        throw new Error(`The replay set is invalid at ${clean(issue.path.join(".") || "the top level", 200)}: ${clean(issue.message, 300)}`);
+      }
+      count = parsed.data.cases.length;
     }
     const status = await api.json<PermissionStatus>("/permissions/status");
     if (!status.readiness) throw new Error("This host does not support permission replays. Upgrade the host.");
-    console.error(`[Infinite] Replaying ${parsed.data.cases.length} cases · request ${requestId}`);
+    if (pilot && !status.replay?.pilot) throw new Error("The host must support the built-in pilot and have both Claude and Nanocode strong profiles.");
+    if (!pilot && status.replay?.pilot) console.error("[Infinite] Custom sets are diagnostic on this host. Only --pilot affects readiness.");
+    else console.error("[Infinite] A pass can activate existing workspace delegations. Closing the CLI leaves the replay running.");
+    console.error(`[Infinite] Replaying ${Number(count ?? status.replay?.pilot?.cases)} cases · request ${requestId}`);
     let answered = Date.now();
     const ask = async <T>(path: string, body?: unknown): Promise<T> => {
       for (;;) {
@@ -336,7 +355,7 @@ export async function handlePermissionsClientCommand(positional: string[], optio
         }
       }
     };
-    let { job } = await ask<{ job: ReplayJob }>("/permissions/replays", { requestId, set });
+    let { job } = await ask<{ job: ReplayJob }>("/permissions/replays", pilot ? { requestId, pilot: true } : { requestId, set });
     let shown = -1;
     while (job.state === "running") {
       if (job.done !== shown) { console.error(`[Infinite] ${Number(job.done)} of ${Number(job.total)} cases`); shown = job.done; }
@@ -346,6 +365,13 @@ export async function handlePermissionsClientCommand(positional: string[], optio
     if (job.state !== "finished" || !job.result) throw new Error(clean(job.error ?? "The replay did not finish.", 500));
     if (options["--json"]) console.log(JSON.stringify(job.result, null, 2));
     else printReplay(job);
+    if (pilot && (!job.result.pilot || !Array.isArray(job.result.issues))) throw new Error("The host returned incomplete pilot evidence.");
+    if (pilot && job.result.issues?.length) throw new Error(clean(job.result.issues.join(" "), 2000));
+    if (pilot) {
+      const current = await ask<PermissionStatus>("/permissions/status");
+      if (!current.readiness?.ready || current.replay?.latest?.id !== job.result.id)
+        throw new Error("This pilot does not establish current readiness. Check infinite permissions status.");
+    }
     return true;
   }
   throw new Error("Usage: infinite permissions status|delegate|revoke|reopen|unlock|log|mark|replay ...");

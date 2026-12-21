@@ -6,7 +6,7 @@ import { posix, join } from "node:path";
 import { z } from "zod";
 import type { PermissionEvidence, PermissionRejectRef, PermissionRequest } from "./permission-agent-types.js";
 import { EFFECT_REJECT_CODES, EVIDENCE_REJECT_CODES, INTERRUPT_CLASSES, PERMISSION_POLICY_TEXT, type InterruptClass } from "./permission-policy.js";
-import type { NanocodeReviewerConfig, PermissionProfile } from "./permission-agent-config.js";
+import type { NanocodeReviewerConfig, PermissionProfile, ReviewerIsolationConfig } from "./permission-agent-config.js";
 import { nanocodeEnvironment, nanocodeParser, nanocodeProbe, strictReviewerSchema, type ReviewerExecutable } from "./nanocode-reviewer.js";
 export { reviewerPathFacts } from "./nanocode-reviewer.js";
 import { supervisorArgs, SUPERVISOR_GRACE_MS } from "./group-supervisor.js";
@@ -78,7 +78,22 @@ export function reportJsonSchema(options: ReportOptions): Record<string, unknown
 
 export function parseReport(value: unknown, options: ReportOptions): PermissionReport | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-  const cleaned = Object.fromEntries(Object.entries(value as Record<string, unknown>).filter(([, field]) => field !== null));
+  const raw = value as Record<string, unknown>;
+  if (options.tier === "light") {
+    const parsed = reportSchema(options).safeParse(raw);
+    return parsed.success ? parsed.data : undefined;
+  }
+  const nullable = new Set([
+    "code",
+    "repeats",
+    ...(options.classes.length ? ["interruptClass"] : []),
+    ...(options.canAllow ? ["noInterruptClass"] : []),
+    ...(options.canCollect ? ["paths"] : []),
+  ]);
+  const cleaned = Object.fromEntries(Object.entries(raw).filter(([key, field]) => !(field === null && nullable.has(key))));
+  if (options.canAllow && cleaned.verdict !== "allow" && cleaned.noInterruptClass === false) delete cleaned.noInterruptClass;
+  if (typeof cleaned.repeats === "string" && cleaned.repeats.trim() === "") delete cleaned.repeats;
+  if (options.canCollect && cleaned.verdict !== "evidence" && Array.isArray(cleaned.paths) && cleaned.paths.length === 0) delete cleaned.paths;
   const parsed = reportSchema(options).safeParse(cleaned);
   return parsed.success ? parsed.data : undefined;
 }
@@ -105,7 +120,7 @@ function strongText(options: ReportOptions): string {
 function formatText(options: ReportOptions): string {
   const fields = options.tier === "light"
     ? "\"verdict\" and \"note\""
-    : `"verdict", "note", and only the fields its verdict names (${["code", "repeats", ...(options.classes.length ? ["interruptClass"] : []), ...(options.canAllow ? ["noInterruptClass"] : []), ...(options.canCollect ? ["paths"] : [])].join(", ")})`;
+    : `"verdict", "note", and only the fields its verdict names (${["code", "repeats", ...(options.classes.length ? ["interruptClass"] : []), ...(options.canAllow ? ["noInterruptClass"] : []), ...(options.canCollect ? ["paths"] : [])].join(", ")}). Set unused optional fields to null when required by the schema`;
   return `Your whole answer is one JSON object with ${fields}. Write nothing before or after it. The host discards any other answer.`;
 }
 
@@ -229,9 +244,13 @@ export function reviewerEnvironment(source: NodeJS.ProcessEnv = process.env): No
 
 const BINARY: Partial<Record<Provider, string>> = { claude: "claude", opencode: "opencode" };
 
-export function reviewerCommand(provider: Provider, profile: AgentProfile | undefined): { command: string; prefix: string[] } | undefined {
+export function reviewerCommand(provider: Provider, profile: AgentProfile | undefined, isolation?: ReviewerIsolationConfig): { command: string; prefix: string[] } | undefined {
   const binary = BINARY[provider];
   if (!binary || !profile) return undefined;
+  if (isolation) {
+    if (!isSudoLaunch(profile.command)) return undefined;
+    return { command: profile.command, prefix: ["-n", "-H", "-u", isolation.user, "--", posix.join(isolation.launcherDir, binary)] };
+  }
   const named = (command: string) => posix.basename(command) === binary;
   if (isSudoLaunch(profile.command)) {
     const shape = sudoShape(profile.args);
@@ -292,7 +311,10 @@ export function openCodeAgentsDenyEverything(stdout: string): boolean {
     if (!Array.isArray(agents)) continue;
     const agent = agents.find(item => item?.id === REVIEW_AGENT);
     if (!agent || !Array.isArray(agent.permissions)) return false;
-    const rules = agent.permissions as { action?: unknown; resource?: unknown; effect?: unknown }[];
+    const rules = agent.permissions as unknown[];
+    const ruleObject = (rule: unknown): rule is { action?: unknown; resource?: unknown; effect?: unknown } =>
+      Boolean(rule && typeof rule === "object" && !Array.isArray(rule));
+    if (!rules.every(ruleObject)) return false;
     const last = rules.map(rule => rule.action === "*" && rule.resource === "*" && rule.effect === "deny").lastIndexOf(true);
     return last >= 0 && rules.slice(last).every(rule => rule.effect === "deny")
       && rules.some(rule => rule.action === "execute" && rule.resource === "*" && rule.effect === "deny");
@@ -306,6 +328,7 @@ const OPENCODE_ENV = {
 };
 
 export interface CliTurnLauncherOptions {
+  isolation?: ReviewerIsolationConfig;
   nanocode?: NanocodeReviewerConfig;
   teams?: Config["teams"];
   agents: Partial<Record<Provider, AgentProfile>>;
@@ -320,46 +343,164 @@ export interface CliTurnLauncherOptions {
 export function createCliTurnLauncher(options: CliTurnLauncherOptions): Required<PermissionTurnLauncher> {
   const now = options.now ?? (() => new Date());
   const maxOutput = options.maxOutputBytes ?? 4 * 1024 * 1024;
-  const verified = new Map<string, Promise<boolean>>();
+  type ToolsCheckOutcome = "ok" | "tools-offered" | "timeout" | "aborted";
+  const verified = new Map<string, { promise: Promise<ToolsCheckOutcome>; controller: AbortController; waiters: number; settled: boolean }>();
+  const isolation = options.isolation;
+  type Check = "installation" | "profile" | "directory";
+  const refusals = new Map<Provider | "directory", { check: Check; reason: string }>();
+  let lastPreflightWarning: string | undefined;
+  const warn = (provider: Provider, check: Check | "preflight", reason: string) => {
+    if (check === "preflight") {
+      if (isolation && lastPreflightWarning === reason) return;
+      lastPreflightWarning = reason;
+    } else {
+      const key = check === "directory" ? check : provider;
+      if (refusals.get(key)?.reason === reason) return;
+      refusals.set(key, { check, reason });
+    }
+    process.stderr.write(`[Infinite] Permission reviewer refused: ${reason}\n`);
+  };
   const nanocode = options.nanocode && { ...options.nanocode };
   const splitIdentity = options.teams?.splitIdentity === true || profileUsesSplitIdentity(options.teams?.commandPrefix)
     || Object.values(options.agents).some(profileUsesSplitIdentity);
   const probe = nanocodeProbe(nanocode, splitIdentity, options.workRoot);
-  const launchOf = (profile: PermissionProfile) => profile.provider === "nanocode"
-    ? nanocode && { command: nanocode.binaryPath, prefix: ["--auth-file", nanocode.authFile] }
-    : reviewerCommand(profile.provider, options.agents[profile.provider]);
+  const launchOf = ({ provider }: PermissionProfile) => {
+    if (provider === "nanocode") return nanocode && { command: nanocode.binaryPath, prefix: ["--auth-file", nanocode.authFile] };
+    const member = options.agents[provider];
+    const launch = reviewerCommand(provider, member, isolation);
+    if (isolation && BINARY[provider] && !launch)
+      warn(provider, "profile", member ? `permissionAgent.isolation requires a sudo launch for ${provider}` : `${provider} has no profile in agents`);
+    return launch;
+  };
+  const installed = (provider: Provider, executable: string | undefined) => {
+    const wrapper = checkReviewerWrapper(executable, isolation);
+    if (wrapper.ok || wrapper.check === "directory") refusals.delete(provider);
+    if (!wrapper.ok) warn(provider, wrapper.check, wrapper.reason);
+    return wrapper.ok;
+  };
+  const createWorkDir = (provider: PermissionProfile["provider"]) => {
+    const workRoot = provider !== "nanocode" && isolation ? isolation.workRoot : options.workRoot ?? tmpdir();
+    try {
+      const cwd = mkdtempSync(join(workRoot, "infinite-permission-turn-"));
+      if (provider !== "nanocode") refusals.delete("directory");
+      return cwd;
+    } catch (error) {
+      if (!isolation || provider === "nanocode") throw error;
+      const errno = error as NodeJS.ErrnoException;
+      warn(provider, "directory", `cannot create a turn directory under ${workRoot} (${errno.code ?? errno.errno ?? errno.message})`);
+      return undefined;
+    }
+  };
 
-  const openCodeToolsOff = (launch: { command: string; prefix: string[] }, major: OpenCodeMajor, env: NodeJS.ProcessEnv, cwd: string): Promise<boolean> => {
+  const awaitWithin = <T>(pending: Promise<T>, timeoutMs: number, signal?: AbortSignal): Promise<{ ok: true; value: T } | { ok: false; failure: "aborted" | "timeout" }> => {
+    if (signal?.aborted) return Promise.resolve({ ok: false, failure: "aborted" });
+    if (timeoutMs <= 0) return Promise.resolve({ ok: false, failure: "timeout" });
+    return new Promise(resolve => {
+      let settled = false;
+      const done = (result: { ok: true; value: T } | { ok: false; failure: "aborted" | "timeout" }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        resolve(result);
+      };
+      const onAbort = () => done({ ok: false, failure: "aborted" });
+      const timer = setTimeout(() => done({ ok: false, failure: "timeout" }), Math.max(1, timeoutMs));
+      timer.unref?.();
+      signal?.addEventListener("abort", onAbort, { once: true });
+      void pending.then(value => done({ ok: true, value }), () => done({ ok: false, failure: "timeout" }));
+    });
+  };
+
+  const openCodeToolsOff = (launch: { command: string; prefix: string[] }, major: OpenCodeMajor, env: NodeJS.ProcessEnv, timeoutMs: number, signal?: AbortSignal): Promise<ToolsCheckOutcome | "unsupported"> => {
+    if (signal?.aborted) return Promise.resolve("aborted");
+    if (timeoutMs <= 0) return Promise.resolve("timeout");
     const key = JSON.stringify([launch, major]);
-    const cached = verified.get(key);
-    if (cached) return cached;
-    const args = major === 2 ? openCodeSecondArgs(["debug", "agents"]) : ["--pure", "debug", "agent", REVIEW_AGENT];
-    const check = run(launch.command, [...launch.prefix, ...args], {
-      env: { ...env, OPENCODE_CONFIG_CONTENT: openCodeReviewerConfig("Verification.", major) }, cwd, timeoutMs: 60_000, maxOutput: 1024 * 1024,
-    }).then(result => {
-      if (result.code !== 0) return false;
-      if (major === 2) return openCodeAgentsDenyEverything(result.stdout);
-      const start = result.stdout.indexOf("{");
+    let entry = verified.get(key);
+    if (!entry) {
+      const verifyCwd = createWorkDir("opencode");
+      if (!verifyCwd) return Promise.resolve("unsupported");
+      let verifyEnv: NodeJS.ProcessEnv;
       try {
-        const agent = JSON.parse(result.stdout.slice(start)) as { tools?: Record<string, unknown> };
-        const tools = Object.values(agent.tools ?? {});
-        return tools.length > 0 && tools.every(enabled => enabled === false);
-      } catch { return false; }
-    }, () => false);
-    void check.then(ok => { if (!ok) verified.delete(key); });
-    verified.set(key, check);
-    return check;
+        chmodSync(verifyCwd, 0o755);
+        verifyEnv = {
+          ...env,
+          ...(major === 2 ? openCodeIsolationEnv(createOpenCodeConfigDir(verifyCwd)) : {}),
+          OPENCODE_CONFIG_CONTENT: openCodeReviewerConfig("Verification.", major),
+        };
+      } catch {
+        try { rmSync(verifyCwd, { recursive: true, force: true }); } catch {}
+        return Promise.resolve("unsupported");
+      }
+      const controller = new AbortController();
+      const args = major === 2 ? openCodeSecondArgs(["debug", "agents"]) : ["--pure", "debug", "agent", REVIEW_AGENT];
+      const promise: Promise<ToolsCheckOutcome> = run(launch.command, [...launch.prefix, ...args], {
+        env: verifyEnv, cwd: verifyCwd, timeoutMs: 60_000, maxOutput: 1024 * 1024, signal: controller.signal,
+      }).then((result): ToolsCheckOutcome => {
+        if (result.stopped === "timeout" || result.stopped === "aborted") return result.stopped;
+        if (result.code !== 0 || result.stopped) return "tools-offered";
+        if (major === 2) return openCodeAgentsDenyEverything(result.stdout) ? "ok" : "tools-offered";
+        const start = result.stdout.indexOf("{");
+        try {
+          const agent = JSON.parse(result.stdout.slice(start)) as { tools?: Record<string, unknown> };
+          const tools = Object.values(agent.tools ?? {});
+          return tools.length > 0 && tools.every(enabled => enabled === false) ? "ok" : "tools-offered";
+        } catch { return "tools-offered"; }
+      }).catch((): ToolsCheckOutcome => "tools-offered").finally(() => {
+        try { rmSync(verifyCwd, { recursive: true, force: true }); } catch {}
+      });
+      entry = { promise, controller, waiters: 0, settled: false };
+      const current = entry;
+      void promise.then(outcome => {
+        current.settled = true;
+        if (outcome !== "ok" && verified.get(key) === current) verified.delete(key);
+      }, () => {
+        current.settled = true;
+        if (verified.get(key) === current) verified.delete(key);
+      });
+      verified.set(key, entry);
+    }
+    const active = entry;
+    active.waiters++;
+    return awaitWithin(active.promise, timeoutMs, signal).then(result => {
+      active.waiters--;
+      if (!result.ok && !active.settled && active.waiters === 0) {
+        active.controller.abort();
+        if (verified.get(key) === active) verified.delete(key);
+      }
+      return result.ok ? result.value : result.failure;
+    });
   };
 
   return {
     prepare: probe.prepare,
-    supports: profile => profile.provider === "nanocode" ? probe.supports(profile.sha256) : launchOf(profile) !== undefined,
-    unsupportedReason: profile => profile.provider === "nanocode" ? probe.unsupportedReason(profile.sha256) : undefined,
+    supports(profile) {
+      if (profile.provider === "nanocode") return probe.supports(profile.sha256);
+      const launch = launchOf(profile);
+      if (!launch || !isSudoLaunch(launch.command)) return !!launch;
+      if (!installed(profile.provider, launch.prefix.at(-1))) return false;
+      if (refusals.has("directory")) {
+        const cwd = createWorkDir(profile.provider);
+        if (!cwd) return false;
+        rmSync(cwd, { recursive: true, force: true });
+      }
+      return true;
+    },
+    unsupportedReason(profile) {
+      if (profile.provider === "nanocode") return probe.unsupportedReason(profile.sha256);
+      const failure = refusals.get(profile.provider)?.check;
+      if (failure === "profile") return `Configure a sudo member profile for the isolated ${profile.provider} reviewer.`;
+      if (failure === "installation") return "The sudo reviewer wrapper or CLI failed verification. Check the reviewer installation.";
+      if (refusals.has("directory")) return "The host cannot create a reviewer turn directory. Check the reviewer work root.";
+      return undefined;
+    },
     async run(turn) {
       const profile = turn.profile;
       const nano = profile.provider === "nanocode";
       const launch = launchOf(profile);
       if (!launch || (nano && turn.tier !== "strong")) return { ok: false, failure: "unsupported" };
+      const deadline = now().getTime() + Math.max(1, turn.timeoutMs);
+      const remainingMs = () => deadline - now().getTime();
       const held = async () => {
         const allowed = await Promise.resolve(options.gate?.({ purpose: turn.purpose, tier: turn.tier, profileId: turn.profile.id, provider: turn.profile.provider })).then(value => value ?? true, () => false);
         if (!allowed) return true;
@@ -367,39 +508,52 @@ export function createCliTurnLauncher(options: CliTurnLauncherOptions): Required
       };
       if (await held()) return { ok: false, failure: "held" };
       if (turn.signal?.aborted) return { ok: false, failure: "aborted" };
+      if (remainingMs() <= 0) return { ok: false, failure: "timeout" };
       if (!nano && isSudoLaunch(launch.command)) {
-        const wrapper = checkReviewerWrapper(launch.prefix.at(-1));
-        if (!wrapper.ok) {
-          process.stderr.write(`[Infinite] Permission reviewer refused: ${wrapper.reason}\n`);
-          return { ok: false, failure: "unsupported" };
-        }
+        if (!installed(profile.provider, launch.prefix.at(-1))) return { ok: false, failure: "unsupported" };
         launch.prefix.splice(launch.prefix.indexOf("--"), 0, "INFINITE_REVIEWER=1");
       }
+      const cwd = createWorkDir(profile.provider);
+      if (!cwd) return { ok: false, failure: "unsupported" };
       let executable: ReviewerExecutable | undefined;
-      const cwd = mkdtempSync(join(options.workRoot ?? tmpdir(), "infinite-permission-turn-"));
       try {
         if (!nano) chmodSync(cwd, 0o755);
         const env: NodeJS.ProcessEnv = { ...(options.env ?? reviewerEnvironment()), ...REVIEWER_MARK };
         let major: OpenCodeMajor = 1;
         if (turn.profile.provider === "opencode") {
-          const probe = await run(launch.command, [...launch.prefix, "--version"], { env, cwd, timeoutMs: 5_000, maxOutput: 4096, signal: turn.signal });
-          if (probe.stopped === "aborted") return { ok: false, failure: "aborted" };
+          if (remainingMs() <= 0) return { ok: false, failure: "timeout" };
+          const probe = await run(launch.command, [...launch.prefix, "--version"], { env, cwd, timeoutMs: Math.min(5_000, remainingMs()), maxOutput: 4096, signal: turn.signal });
+          if (probe.stopped === "aborted" || probe.stopped === "timeout") return { ok: false, failure: probe.stopped };
           const version = probe.code === 0 && !probe.stopped ? parseOpenCodeVersion(probe.stdout) : undefined;
           if (version?.major === 2) major = 2;
           else if (version?.major !== 1 && isSudoLaunch(launch.command)) {
-            process.stderr.write("[Infinite] Permission reviewer refused: verify the sudoers policy and the OpenCode installation under /opt/infinite-reviewer/v1/bin (deploy/ubuntu/README.md)\n");
+            warn("opencode", "preflight", "verify the sudoers policy and the OpenCode installation under /opt/infinite-reviewer/v1/bin (deploy/ubuntu/README.md)");
             return { ok: false, failure: "unsupported" };
           }
         }
         if (major === 2) {
+          if (remainingMs() <= 0) return { ok: false, failure: "timeout" };
           Object.assign(env, openCodeIsolationEnv(createOpenCodeConfigDir(cwd)));
-          const isolation = await verifyOpenCodeIsolation({ launch, env: { ...env, ...OPENCODE_ENV, OPENCODE_CONFIG_CONTENT: openCodeReviewerConfig("Verification.", 2) }, cwd, hostDir: env.OPENCODE_CONFIG_DIR });
-          if (!isolation.ok) {
-            process.stderr.write(`[Infinite] OpenCode 2 reviewer refused: ${isolation.reason}\n`);
+          const verifiedConfig = await verifyOpenCodeIsolation({
+            launch, env: { ...env, ...OPENCODE_ENV, OPENCODE_CONFIG_CONTENT: openCodeReviewerConfig("Verification.", 2) },
+            cwd, hostDir: env.OPENCODE_CONFIG_DIR, isolatedReviewer: !!isolation, timeoutMs: remainingMs(), signal: turn.signal,
+          });
+          if (turn.signal?.aborted) return { ok: false, failure: "aborted" };
+          if (!verifiedConfig.ok) {
+            if (verifiedConfig.stopped) return { ok: false, failure: verifiedConfig.stopped };
+            if (remainingMs() <= 0) return { ok: false, failure: "timeout" };
+            if (isolation) warn("opencode", "preflight", `OpenCode 2 configuration check failed: ${verifiedConfig.reason}`);
+            else process.stderr.write(`[Infinite] OpenCode 2 reviewer refused: ${verifiedConfig.reason}\n`);
             return { ok: false, failure: "unsupported" };
           }
+          if (remainingMs() <= 0) return { ok: false, failure: "timeout" };
         }
-        if (turn.profile.provider === "opencode" && !(await openCodeToolsOff(launch, major, { ...env, ...OPENCODE_ENV }, cwd))) return { ok: false, failure: "tools-offered" };
+        if (profile.provider === "opencode") {
+          lastPreflightWarning = undefined;
+          if (remainingMs() <= 0) return { ok: false, failure: "timeout" };
+          const toolsOff = await openCodeToolsOff(launch, major, { ...env, ...OPENCODE_ENV }, remainingMs(), turn.signal);
+          if (toolsOff !== "ok") return { ok: false, failure: toolsOff };
+        }
         if (nano) {
           if (profile.sha256 !== nanocode?.sha256) return { ok: false, failure: "unsupported" };
           const checked = await probe.acquire();
@@ -408,6 +562,7 @@ export function createCliTurnLauncher(options: CliTurnLauncherOptions): Required
         }
         if (await held()) return { ok: false, failure: "held" };
         if (turn.signal?.aborted) return { ok: false, failure: "aborted" };
+        if (remainingMs() <= 0) return { ok: false, failure: "timeout" };
         if (executable && !executable.current()) return { ok: false, failure: "unsupported" };
         let args: string[], parser: StreamParser, stdin: string | undefined;
         let childEnv = env;
@@ -427,7 +582,7 @@ export function createCliTurnLauncher(options: CliTurnLauncherOptions): Required
         }
         const startedAt = now().toISOString();
         const result = await run(executable?.command ?? launch.command, [...launch.prefix, ...args], {
-          env: childEnv, cwd, timeoutMs: turn.timeoutMs, signal: turn.signal, maxOutput,
+          env: childEnv, cwd, timeoutMs: Math.max(1, remainingMs()), signal: turn.signal, maxOutput,
           supervised: nano, stdin,
           onLine: line => parser.line(line),
         });
@@ -444,7 +599,7 @@ export function createCliTurnLauncher(options: CliTurnLauncherOptions): Required
         const outcome = parser.result();
         if (!outcome.ok) return { ok: false, failure: outcome.failure, startedAt, endedAt };
         if (!current) return { ok: false, failure: "unsupported", startedAt, endedAt };
-        if (nano && result.code !== 0) return { ok: false, failure: "provider-error", startedAt, endedAt };
+        if (result.code !== 0) return { ok: false, failure: "provider-error", startedAt, endedAt };
         return { ok: true, output: outcome.output, startedAt, endedAt };
       } catch {
         return { ok: false, failure: "launch-failed" };

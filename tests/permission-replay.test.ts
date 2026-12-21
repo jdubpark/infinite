@@ -88,6 +88,9 @@ test("an owner replay measures the tiers, makes the host ready, delivers nothing
     assert.equal((await host.fetchApi("/permissions/replays", "controller", { requestId: randomUUID(), pilot: true })).status, 403);
     assert.equal((await host.fetchApi("/permissions/replays", "owner", { requestId: randomUUID(), pilot: true, set })).status, 400);
     assert.equal((await host.fetchApi("/permissions/replays", "owner", { requestId: randomUUID(), pilot: true })).status, 409);
+    const missing = await host.fetchApi(`/permissions/replays/${randomUUID()}`, "owner");
+    assert.equal(missing.status, 404);
+    assert.equal(missing.body.code, "permission-replay-not-found");
 
     assert.equal((await host.fetchApi("/halt", "owner", { requestId: randomUUID(), scope: "host" })).status, 200);
     await assert.rejects(permissions("replay", "--set", SET_FILE), (error: { stderr: string }) => /A reviewer launch was held by the launch gate/.test(error.stderr));
@@ -127,6 +130,24 @@ test("an owner replay measures the tiers, makes the host ready, delivers nothing
     assert.match(after.stdout, /^Permission agent: ready$/m);
     assert.match(after.stdout, /^Replay: 20 cases on \S+, miss rate 6\.7% \(1 of 15, 95% interval /m);
     assert.ok(!after.stdout.includes(INACTIVE));
+
+    const conflictRequestId = randomUUID();
+    const singleSetFile = join(bin, "single-set.json");
+    writeFileSync(singleSetFile, JSON.stringify({ version: 1, cases: set.cases.slice(0, 1) }));
+    const firstConflict = await host.fetchApi("/permissions/replays", "owner", { requestId: conflictRequestId, set });
+    assert.equal(firstConflict.status, 202);
+    const conflict = await host.fetchApi("/permissions/replays", "owner", { requestId: conflictRequestId, set: { version: 1, cases: set.cases.slice(0, 1) } });
+    assert.equal(conflict.status, 409);
+    assert.equal(conflict.body.code, "permission-replay-conflict");
+    await assert.rejects(permissions("replay", "--set", singleSetFile, "--request-id", conflictRequestId),
+      (error: { stderr: string }) => /This request ID already started a replay of another set\./.test(error.stderr));
+    let settledJob = firstConflict.body.job as { id: string; state: string };
+    const deadline = Date.now() + 60_000;
+    while (settledJob.state === "running" && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+      settledJob = (await host.fetchApi(`/permissions/replays/${settledJob.id}`, "owner")).body.job;
+    }
+    assert.equal(settledJob.state, "finished");
   } finally {
     if (host) await host.stop();
     rmSync(bin, { recursive: true, force: true });

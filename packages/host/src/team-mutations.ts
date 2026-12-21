@@ -40,6 +40,7 @@ export type MutationsHost = Pick<TeamKernel, "commands" | "manager" | "config" |
   agentEligible(stored: Stored): boolean;
   fenceAgentDeliveries(runId: string): Promise<boolean>;
   finishLinkedPermissionRecovery(stored: Stored, decision: TeamPermissionDecision, cause: string, action: string, outcome: string, consequence: string): void;
+  interruptOpenPermissionRecoveries?(stored: Stored, cause: string, action: string, outcome: string, consequence: string): void;
 };
 
 export class TeamMutations {
@@ -212,6 +213,7 @@ export class TeamMutations {
       this.host.finishLinkedPermissionRecovery(stored, decision, reason, "invalidate-review", decision.status === "uncertain" ? "answer-state-uncertain" : "stop-review",
         decision.status === "uncertain" ? "Inspect the target session before any further action." : "No provider answer was sent; execution is unknown.");
     }
+    this.host.interruptOpenPermissionRecoveries?.(stored, reason, "invalidate-review", "stop-review", "No provider answer was sent; execution is unknown.");
     if (inFlight.length) this.host.save(stored);
     if (fenceAgent && !await this.host.fenceAgentDeliveries(stored.run.id))
       this.host.event(stored, "An in-flight permission agent answer could not be conclusively fenced. Inspect the member session before acting.");

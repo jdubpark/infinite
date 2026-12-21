@@ -339,7 +339,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   const permissionTurnGate: { hold?: PermissionTurnGate } = {};
   const permissionCoreOptions = {
     settings: () => permissionAgentSettings(config),
-    launcher: createCliTurnLauncher({ agents: config.agents, teams: config.teams, nanocode: config.permissionAgent?.nanocode, gate: turn => permissionTurnGate.hold?.(turn) ?? true, onUsage: usage => permissionMeasurements?.recordUsage(usage) }),
+    launcher: createCliTurnLauncher({ agents: config.agents, teams: config.teams, nanocode: config.permissionAgent?.nanocode, isolation: config.permissionAgent?.isolation, gate: turn => permissionTurnGate.hold?.(turn) ?? true, onUsage: usage => permissionMeasurements?.recordUsage(usage) }),
     results: permissionMeasurements,
     facts: {
       protectedPaths: hostProtectedPaths(config, fileURLToPath(new URL("../../../", import.meta.url)), options.configFile ? [options.configFile] : []),
@@ -1137,21 +1137,16 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   const permissionsUnavailable = (res: express.Response) => res.status(503).json({ error: "Permission delegation is unavailable on this host." });
   app.get("/api/permissions/status", requireRole(["owner", "controller"]), async (_req, res) => {
     if (!permissionDelegation) return permissionsUnavailable(res);
-    const journal = permissionJournal;
-    const now = Date.now();
+    await permissionCore?.prepareReviewers().catch(() => {});
+    const journal = permissionJournal, now = Date.now();
     const rateWindow = (windowMs: number) => journal!.rates({ scope: "host", since: new Date(now - windowMs).toISOString(), until: new Date(now).toISOString() });
     let rates: { lastHour: ReturnType<PermissionJournal["rates"]>; lastDay: ReturnType<PermissionJournal["rates"]> } | null = null;
     if (journal) { try { rates = { lastHour: rateWindow(HOUR_MS), lastDay: rateWindow(DAY_MS) }; } catch { rates = null; } }
-    res.json({
-      agent: permissionAgentState(),
-      policyVersion: PERMISSION_POLICY_VERSION,
-      interruptClasses: [...INTERRUPT_CLASSES],
-      ...permissionDelegation.statusFor(res.locals.role),
-      rates,
-      rateFlags: permissionRateFlags(journal, now),
-      ...permissionAgentStatus(permissionCore, permissionMeasurements, permissionReplays),
-      headless: await headlessChannel.status().catch(() => null),
-    });
+    const agentStatus = permissionAgentStatus(permissionCore, permissionMeasurements, permissionReplays);
+    const agent = permissionAgent.pipeline && permissionDelivery.active() && agentStatus.readiness.ready ? "active" : "inactive";
+    res.json({ agent, policyVersion: PERMISSION_POLICY_VERSION, interruptClasses: [...INTERRUPT_CLASSES],
+      ...permissionDelegation.statusFor(res.locals.role), rates, rateFlags: permissionRateFlags(journal, now),
+      ...agentStatus, headless: await headlessChannel.status().catch(() => null) });
   });
   registerPermissionAgentRoutes(app, { requireRole, requireOwnerCli, jobs: permissionReplays });
   app.get("/api/permissions/rates", requireRole(["owner", "controller"]), (req, res) => {

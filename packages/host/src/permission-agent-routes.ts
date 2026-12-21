@@ -25,7 +25,7 @@ export interface PermissionAgentStatus {
   readiness: PermissionReadiness;
   replay: {
     pilot?: { cases: number };
-    latest: { id: string; finishedAt: string; cases: number; missRate: { count: number; relevant: number; rate: number | null; lower: number; upper: number }; pilot?: PermissionPilotReport } | null;
+    latest: { id: string; finishedAt: string; cases: number; missRate: { count: number; relevant: number; rate: number | null; lower: number; upper: number }; pilot?: PermissionPilotReport; aborted?: string } | null;
     running: { id: string; done: number; total: number } | null;
   };
 }
@@ -37,10 +37,12 @@ export function permissionAgentStatus(core: PermissionAgentCoreService | undefin
   let paired = false;
   try {
     paired = requiresPilot(core.settings());
-    readiness = core.readiness();
-    const stored = measurements?.latest(core.binding());
+    const snapshot = core.readinessSnapshot();
+    readiness = snapshot.readiness;
+    const stored = snapshot.hasResults ? snapshot.latest : measurements?.latest(snapshot.binding);
     if (stored) latest = { id: stored.id, finishedAt: stored.finishedAt, cases: stored.cases, missRate: stored.missRate,
-      ...(stored.pilot ? { pilot: stored.pilot } : {}) };
+      ...(stored.pilot ? { pilot: stored.pilot } : {}),
+      ...(stored.aborted ? { aborted: stored.aborted } : {}) };
   } catch {
     readiness = { ready: false, reasons: ["The replay results cannot be read on this host."] };
   }
@@ -54,15 +56,15 @@ export function registerPermissionAgentRoutes(app: express.Express, deps: {
   requireOwnerCli: express.RequestHandler;
   jobs: PermissionReplayJobs | undefined;
 }) {
-  const unavailable = (res: express.Response) => res.status(503).json({ error: "Permission replays are unavailable on this host." });
+  const unavailable = (res: express.Response) => res.status(503).json({ code: "permission-replay-unavailable", error: "Permission replays are unavailable on this host." });
   app.post("/api/permissions/replays", deps.requireRole(["owner"]), deps.requireOwnerCli, express.json({ limit: REPLAY_SET_BYTES }), async (req, res) => {
     if (!deps.jobs) return unavailable(res);
     const body = replayBodySchema.parse(req.body);
     const started = await deps.jobs.start(body.requestId, "pilot" in body ? "pilot" : body.set);
     if ("error" in started) {
       if (started.error === "blocked") return res.status(409).json({ code: "permission-pilot-blocked", error: started.reasons.join(" ") });
-      if (started.error === "conflict") return res.status(409).json({ error: "This request ID already started a replay of another set." });
-      if (started.error === "busy") return res.status(409).json({ error: "A replay is already running on this host." });
+      if (started.error === "conflict") return res.status(409).json({ code: "permission-replay-conflict", error: "This request ID already started a replay of another set." });
+      if (started.error === "busy") return res.status(409).json({ code: "permission-replay-busy", error: "A replay is already running on this host." });
       return unavailable(res);
     }
     return res.status(202).json({ job: jobView(started.job) });
@@ -70,7 +72,7 @@ export function registerPermissionAgentRoutes(app: express.Express, deps: {
   app.get("/api/permissions/replays/:id", deps.requireRole(["owner"]), (req, res) => {
     if (!deps.jobs) return unavailable(res);
     const job = deps.jobs.get(z.uuid().parse(req.params.id));
-    if (!job) return res.status(404).json({ error: "No replay with this ID runs or ran since the host started." });
+    if (!job) return res.status(404).json({ code: "permission-replay-not-found", error: "No replay with this ID runs or is retained on this host." });
     return res.json({ job: jobView(job) });
   });
 }

@@ -23,15 +23,18 @@ import {
   turnSystemText,
   type PermissionReport,
   type PermissionTierName,
+  type PermissionTurnFailure,
   type PermissionTurnLauncher,
   type ReportOptions,
 } from "./permission-reviewer.js";
 import type { TeamModelProfile } from "./team-types.js";
 import { replayIssues, requiresPilot, type PermissionPilotReport } from "./permission-pilot.js";
 import { pilotDigest } from "./permission-replay.js";
+import { SHIPPED_REVIEWER_WRAPPER_SHA256 } from "./reviewer-isolation.js";
 
 export const REVIEW_WINDOW_MS = 5 * 60 * 1000;
 const STRONG_ATTEMPTS = 2;
+const PERMANENT_TURN_FAILURES = new Set<string>(["unsupported", "tools-offered", "tool-used"]);
 
 export interface RateFigure { count: number; relevant: number; rate: number | null; lower: number; upper: number }
 
@@ -43,6 +46,8 @@ export interface ReplayResultSummary {
   cases: number;
   missRate: RateFigure;
   pilot?: PermissionPilotReport;
+  aborted?: string;
+  unauthenticated?: true;
 }
 
 export interface ReplayResults {
@@ -64,9 +69,11 @@ export interface PermissionAgentCoreService extends PermissionAgentCore {
   settings(): PermissionAgentSettings;
   prepareReviewers(): Promise<void>;
   reviewerIssues(): string[];
+  readinessSnapshot(): { binding: string; latest: ReplayResultSummary | undefined; hasResults: boolean; readiness: PermissionReadiness };
 }
 
 export interface BindingParts {
+  isolation?: PermissionAgentSettings["isolation"];
   policy: string;
   tiers: readonly string[];
   classes: readonly string[];
@@ -84,13 +91,14 @@ export function bindingDigest(parts: BindingParts): string {
     classRules: parts.classRules,
     light: parts.light ? profileIdentity(parts.light) : null,
     strong: parts.strong.map(profileIdentity),
+    ...(parts.isolation ? { isolation: { ...parts.isolation, wrapper: SHIPPED_REVIEWER_WRAPPER_SHA256 } } : {}),
     ...(parts.pilot ? { pilot: parts.pilot } : {}),
   })).digest("hex");
 }
 
 export function permissionBinding(settings: PermissionAgentSettings, facts: HostRuleFacts = {}): string {
   return bindingDigest({ policy: PERMISSION_POLICY_TEXT, tiers: tierTexts(), classes: INTERRUPT_CLASSES, classRules: classRulesDigest(facts),
-    light: settings.light, strong: settings.strong, ...(requiresPilot(settings) ? { pilot: pilotDigest() } : {}) });
+    isolation: settings.isolation, light: settings.light, strong: settings.strong, ...(requiresPilot(settings) ? { pilot: pilotDigest() } : {}) });
 }
 
 export function createPermissionAgentCore(options: PermissionCoreOptions): PermissionAgentCoreService {
@@ -114,10 +122,13 @@ export function createPermissionAgentCore(options: PermissionCoreOptions): Permi
   const tierRecord = (tier: PermissionTierName, profile: PermissionProfile, startedAt: string, endedAt: string): PermissionTier =>
     ({ tier, profileId: profile.id, family: familyOf(profile) ?? "unknown", startedAt, endedAt });
 
+  type TurnOutcome = { report?: PermissionReport; failure?: PermissionTurnFailure | "invalid-report" };
+
   async function turn(tier: PermissionTierName, profile: PermissionProfile, request: PermissionRequest, context: PermissionReviewContext,
-    report: ReportOptions, deadline: number, evidence: PermissionEvidence | undefined, tiers: PermissionTier[]): Promise<PermissionReport | undefined> {
+    report: ReportOptions, deadline: number, evidence: PermissionEvidence | undefined, tiers: PermissionTier[]): Promise<TurnOutcome> {
     const timeoutMs = deadline - now();
-    if (timeoutMs <= 0 || context.signal?.aborted) return undefined;
+    if (timeoutMs <= 0) return { failure: "timeout" };
+    if (context.signal?.aborted) return { failure: "aborted" };
     const outcome = await launcher.run({
       purpose, tier, profile, timeoutMs, signal: context.signal,
       ...(context.held ? { held: context.held } : {}),
@@ -127,10 +138,15 @@ export function createPermissionAgentCore(options: PermissionCoreOptions): Permi
     });
     if (!outcome.ok && outcome.failure === "held") throw new PermissionReviewHeld();
     if (outcome.startedAt && outcome.endedAt) tiers.push(tierRecord(tier, profile, outcome.startedAt, outcome.endedAt));
-    return outcome.ok ? parseReport(outcome.output, report) : undefined;
+    if (!outcome.ok) return { failure: outcome.failure };
+    if (context.signal?.aborted) return { failure: "aborted" };
+    if (now() >= deadline) return { failure: "timeout" };
+    const parsed = parseReport(outcome.output, report);
+    return parsed ? { report: parsed } : { failure: "invalid-report" };
   }
 
-  const unavailable = (tiers: PermissionTier[], note: string): PermissionReview => ({ verdict: "reject", code: "unavailable", note, tiers });
+  const unavailable = (tiers: PermissionTier[], note: string, failure?: string, fatalFailure?: string): PermissionReview =>
+    ({ verdict: "reject", code: "unavailable", note, tiers, ...(failure ? { failure } : {}), ...(fatalFailure ? { fatalFailure } : {}) });
 
   const core: PermissionAgentCoreService = {
     settings: settingsOf,
@@ -149,9 +165,11 @@ export function createPermissionAgentCore(options: PermissionCoreOptions): Permi
       void launcher.prepare?.();
       const settings = settingsOf();
       const reasons: string[] = [];
+      const profiles = settings.light ? [settings.light, ...settings.strong] : settings.strong;
+      const unsupported = profiles.filter(profile => !launcher.supports(profile));
       if (!settings.light) reasons.push("No light profile is configured. Set permissionAgent.light, or teams.lineup.permissionReviewer.");
-      else if (!launcher.supports(settings.light)) reasons.push(`The light profile ${settings.light.id} uses ${settings.light.provider}, which has no tool-less reviewer launch on this host.`);
-      const counted = settings.strong.filter(profile => launcher.supports(profile) && familyOf(profile) !== undefined);
+      else if (unsupported.includes(settings.light)) reasons.push(`The light profile ${settings.light.id} uses ${settings.light.provider}, which has no tool-less reviewer launch on this host.`);
+      const counted = settings.strong.filter(profile => !unsupported.includes(profile) && familyOf(profile) !== undefined);
       const families = new Set(counted.map(profile => familyOf(profile)!));
       if (families.size < 2) {
         const skipped = settings.strong.filter(profile => !counted.includes(profile)).map(profile => profile.id);
@@ -165,21 +183,26 @@ export function createPermissionAgentCore(options: PermissionCoreOptions): Permi
           || counted.find(profile => familyOf(profile) !== "gpt")?.provider !== "claude")
           reasons.push("Place Claude and Nanocode first in the strong reviewer list so each reviews the other family.");
       }
-      for (const profile of settings.strong) {
-        if (counted.includes(profile)) continue;
+      for (const profile of unsupported) {
+        if (profile !== settings.light && !paired && families.size >= 2) continue;
         const detail = launcher.unsupportedReason?.(profile);
-        if (detail && (paired || families.size < 2) && !reasons.includes(detail)) reasons.unshift(detail);
+        if (detail && !reasons.includes(detail)) reasons.unshift(detail);
       }
       return reasons;
     },
 
-    readiness(): PermissionReadiness {
+    readinessSnapshot() {
       const settings = settingsOf();
       const binding = permissionBinding(settings, facts);
+      const hasResults = Boolean(options.results);
       const latest = options.results?.latest(binding);
       const current = latest?.binding === binding && (!requiresPilot(settings) || latest.setDigest === pilotDigest());
       const reasons = [...core.reviewerIssues(), ...replayIssues(settings, current ? latest : undefined)];
-      return { ready: reasons.length === 0, reasons };
+      return { binding, latest, hasResults, readiness: { ready: reasons.length === 0, reasons } };
+    },
+
+    readiness(): PermissionReadiness {
+      return core.readinessSnapshot().readiness;
     },
 
     async review(request, context): Promise<PermissionReview> {
@@ -187,40 +210,87 @@ export function createPermissionAgentCore(options: PermissionCoreOptions): Permi
       const deadline = now() + windowMs;
       const tiers: PermissionTier[] = [];
       const classes = context.interruptClasses.filter((value): value is InterruptClass => (INTERRUPT_CLASSES as readonly string[]).includes(value));
+      let fatalFailure: string | undefined;
+      const trackFatal = (failure: string | undefined) => {
+        if (!fatalFailure && failure && PERMANENT_TURN_FAILURES.has(failure)) fatalFailure = failure;
+      };
+      const withFatal = <T extends PermissionReview>(review: T): T => (fatalFailure ? { ...review, fatalFailure } : review);
 
-      if (context.raised.length === 0 && context.canAllow && settings.light && launcher.supports(settings.light)) {
-        const light = await turn("light", settings.light, request, context, { tier: "light", canAllow: true, canCollect: false, classes }, deadline, request.evidence, tiers);
-        if (light?.verdict === "allow") return { verdict: "allow", note: light.note, tiers };
+      if (context.raised.length === 0 && context.canAllow && settings.light) {
+        if (!launcher.supports(settings.light)) {
+          if (purpose === "replay") return unavailable(tiers, "The light reviewer became unavailable during replay.", "unsupported", "unsupported");
+        } else {
+          const light = await turn("light", settings.light, request, context, { tier: "light", canAllow: true, canCollect: false, classes }, deadline, request.evidence, tiers);
+          if (light.report?.verdict === "allow") return withFatal({ verdict: "allow", note: light.report.note, tiers });
+          trackFatal(light.failure);
+          if (purpose === "replay" && fatalFailure) {
+            return unavailable(tiers, `The light reviewer failed verification or launch isolation (${fatalFailure}).`, fatalFailure, fatalFailure);
+          }
+        }
       }
 
-      if (context.requesterFamily === undefined) return unavailable(tiers, "The host cannot establish the requester's model family, so no strong tier qualifies.");
+      if (context.requesterFamily === undefined) return unavailable(tiers, "The host cannot establish the requester's model family, so no strong tier qualifies.", "unknown-requester-family", fatalFailure);
       await launcher.prepare?.();
-      const candidates = settings.strong.filter(profile => {
+      const eligible = settings.strong.filter(profile => {
         const family = familyOf(profile);
-        return family !== undefined && family !== context.requesterFamily && launcher.supports(profile);
+        return family !== undefined && family !== context.requesterFamily;
       });
-      if (!candidates.length) return unavailable(tiers, "No strong profile from a family other than the requester's is available.");
+      if (purpose === "replay" && requiresPilot(settings)) {
+        const requiredProvider = context.requesterFamily === "claude" ? "nanocode" : context.requesterFamily === "gpt" ? "claude" : undefined;
+        if (requiredProvider && !eligible.some(profile => profile.provider === requiredProvider && launcher.supports(profile))) {
+          return unavailable(tiers, "A required strong reviewer became unavailable during replay.", "unsupported", "unsupported");
+        }
+      }
+      const candidates = eligible.filter(profile => launcher.supports(profile));
+      if (!candidates.length) return unavailable(tiers, "No strong profile from a family other than the requester's is available.", "unsupported", fatalFailure ?? "unsupported");
 
       let evidence = request.evidence;
       let collected = false;
       let candidate = 0;
+      let lastFailure: string | undefined;
       for (let attempt = 0; attempt < STRONG_ATTEMPTS && now() < deadline && !context.signal?.aborted;) {
         const profile = candidates[Math.min(candidate, candidates.length - 1)];
         const report: ReportOptions = { tier: "strong", canAllow: context.canAllow, canCollect: Boolean(context.collect) && !collected, classes };
-        const strong = await turn("strong", profile, request, context, report, deadline, evidence, tiers);
+        const result = await turn("strong", profile, request, context, report, deadline, evidence, tiers);
+        const strong = result.report;
         if (strong?.verdict === "evidence") {
           collected = true;
-          try { evidence = await context.collect!(strong.paths.slice(0, 8)); }
-          catch { evidence = { files: [], limitations: ["The host could not collect the requested paths."], digest: "" }; }
+          const remaining = deadline - now();
+          if (context.signal?.aborted) { lastFailure = "aborted"; break; }
+          if (remaining <= 0) { lastFailure = "timeout"; break; }
+          const fetched = await new Promise<{ ok: true; value: PermissionEvidence } | { ok: false; failure: "aborted" | "timeout" | "error" }>(resolve => {
+            let settled = false;
+            const done = (outcome: { ok: true; value: PermissionEvidence } | { ok: false; failure: "aborted" | "timeout" | "error" }) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              context.signal?.removeEventListener("abort", onAbort);
+              resolve(outcome);
+            };
+            const onAbort = () => done({ ok: false, failure: "aborted" });
+            const timer = setTimeout(() => done({ ok: false, failure: "timeout" }), Math.max(1, remaining));
+            context.signal?.addEventListener("abort", onAbort, { once: true });
+            Promise.resolve().then(() => context.collect!(strong.paths.slice(0, 8)))
+              .then(value => done({ ok: true, value }), () => done({ ok: false, failure: "error" }));
+          });
+          if (!fetched.ok && fetched.failure !== "error") { lastFailure = fetched.failure; break; }
+          evidence = fetched.ok ? fetched.value : { files: [], limitations: ["The host could not collect the requested paths."], digest: "" };
+          if (context.signal?.aborted) { lastFailure = "aborted"; break; }
+          if (now() >= deadline) { lastFailure = "timeout"; break; }
           continue;
         }
-        if (strong?.verdict === "allow" && context.canAllow) return { verdict: "allow", note: strong.note, tiers };
-        if (strong?.verdict === "reject") return { verdict: "reject", code: strong.code, note: strong.note, ...(strong.repeats ? { repeats: strong.repeats } : {}), tiers };
-        if (strong?.verdict === "owner") return { verdict: "owner", interruptClass: strong.interruptClass, note: strong.note, tiers };
+        if (strong?.verdict === "allow" && context.canAllow) return withFatal({ verdict: "allow", note: strong.note, tiers });
+        if (strong?.verdict === "reject") return withFatal({ verdict: "reject", code: strong.code, note: strong.note, ...(strong.repeats ? { repeats: strong.repeats } : {}), tiers });
+        if (strong?.verdict === "owner") return withFatal({ verdict: "owner", interruptClass: strong.interruptClass, note: strong.note, tiers });
+        lastFailure = result.failure ?? "invalid-report";
+        trackFatal(lastFailure);
+        if (PERMANENT_TURN_FAILURES.has(lastFailure) && (purpose === "replay" || candidate + 1 >= candidates.length)) break;
         attempt++;
         candidate++;
       }
-      return unavailable(tiers, "No qualifying strong model gave a valid report inside the review window.");
+      if (!lastFailure && now() >= deadline) lastFailure = "timeout";
+      if (!lastFailure && context.signal?.aborted) lastFailure = "aborted";
+      return unavailable(tiers, lastFailure ? `No qualifying strong model gave a valid report inside the review window (${lastFailure}).` : "No qualifying strong model gave a valid report inside the review window.", lastFailure, fatalFailure);
     },
   };
   return core;

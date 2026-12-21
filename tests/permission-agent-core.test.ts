@@ -1,8 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { dirname, join, resolve, normalize } from "node:path";
+import { readConfig } from "../packages/host/src/config.js";
 import { classify, classRulesDigest, EMBEDDED_COMMAND_LIMITS, raise } from "../packages/host/src/permission-classes.js";
 import { detectPrompt, truncateInput, type Prompt } from "@infinite/attention";
 import { familyOf } from "../packages/host/src/permission-families.js";
@@ -28,7 +29,7 @@ import {
   type PermissionTurnLauncher,
   type ReportOptions,
 } from "../packages/host/src/permission-reviewer.js";
-import { hostProtectedPaths, permissionAgentConfigSchema, protectedInstallPath, type PermissionAgentSettings } from "../packages/host/src/permission-agent-config.js";
+import { hostProtectedPaths, permissionAgentConfigSchema, permissionAgentSettings, protectedInstallPath, type PermissionAgentSettings } from "../packages/host/src/permission-agent-config.js";
 import { PermissionReviewHeld } from "../packages/host/src/permission-agent-types.js";
 import type { PermissionRequest, PermissionReviewContext } from "../packages/host/src/permission-agent-types.js";
 import { agentAcceptOption, oneShotRejectOption, permissionRequestShape } from "../packages/host/src/team-permissions.js";
@@ -438,6 +439,105 @@ test("a write to the configuration file the host was started with needs the owne
   assert.equal(classify(write, CLASSES, { protectedPaths: hostProtectedPaths(config, "/opt/host") }), undefined);
 });
 
+test("reviewer isolation requires a distinct non-root sudo account and normalized directories", t => {
+  const dir = mkdtempSync(join(tmpdir(), "reviewer-config-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "config.json");
+  const keyFile = join(dir, "key");
+  writeFileSync(keyFile, Buffer.alloc(32), { mode: 0o600 });
+  const account = (role: string) => `inf-test-${role}`;
+  const isolation = { user: account("reviewer"), launcherDir: "/srv/review/launchers", workRoot: "/srv/review/turns" };
+  const sudo = (role: string, ...args: string[]) => ({ command: "/usr/bin/sudo", args: ["-u", account(role), "--", "/bin/check", ...args] });
+  const read = (user: string, overrides: Record<string, unknown> = {}) => {
+    writeFileSync(file, JSON.stringify({
+      port: 0, origin: "http://127.0.0.1", environment: "local", keyFile, stateDir: join(dir, "state"), runDir: join(dir, "run"),
+      tokens: [{ id: "device", label: "Device", role: "owner", hash: "a".repeat(64) }],
+      projects: [{ id: "p", name: "Project", path: join(dir, "project"), team: {
+        setup: sudo("project-setup"), checks: [sudo("project-check")],
+        eval: { focusedTest: sudo("focused", "{files}", "{report}"), guardChecks: [sudo("guard")] },
+      } }],
+      agents: {
+        claude: { command: "/usr/bin/sudo", args: ["-n", "-u", account("member"), "--", "/bin/claude", "--user", isolation.user] },
+        codex: { command: "sudo", args: [`-nHu${account("worker")}`, "--", "/bin/codex"], appServerCommand: "sudo", appServerArgs: [`--user=${account("server")}`, "--", "/bin/server"] },
+        opencode: { command: "/usr/bin/env", args: ["-u", isolation.user, "-S", `sudo -u ${account("wrapped")} -- opencode`] },
+      },
+      teams: { workspaceDir: join(dir, "teams"), commandPrefix: { command: "sudo", args: ["--user", account("team"), "--"] } },
+      eval: {
+        member: { root: join(dir, "member"), prefix: sudo("eval-prefix"), agents: {
+          codex: { ...sudo("eval-member"), appServerCommand: "sudo", appServerArgs: ["-u", account("eval-server"), "--"] },
+        } },
+        grader: { root: join(dir, "grader"), prefix: sudo("grader") },
+      },
+      repositoryBriefings: sudo("briefing"),
+      repositoryGraphs: { ...sudo("graph"), graphifyCommand: "graphify", cacheDir: join(dir, "graphs") },
+      sprites: {
+        tokenPath: join(dir, "sprites"), pricing: { cpuPerHour: 1, ramPerGibHour: 1, hotStoragePerGibHour: 1, coldStoragePerGibHour: 1 },
+        members: { projects: ["p"], setup: { p: sudo("sprite-setup") } },
+        connectors: { agyCloudCode: "cloud-code", agyUserInfo: "user-info" },
+        agyTokenCommand: ["/usr/bin/sudo", "-u", account("sprite-token"), "--", "/bin/token"],
+        golden: { claudeVersion: "1.0.0", agy: { version: "1.0.0", installer: ["sudo", "-u", account("sprite-install"), "--", "install", "{version}"] } },
+      },
+      permissionAgent: { isolation: { ...isolation, user } },
+      ...overrides,
+    }));
+    return readConfig(file).config;
+  };
+  for (const role of ["member", "worker", "server", "wrapped", "team", "eval-prefix", "eval-member", "eval-server", "grader",
+    "briefing", "graph", "project-setup", "project-check", "focused", "guard", "sprite-setup", "sprite-token", "sprite-install"])
+    assert.throws(() => read(account(role)), /different account.*sudo target/, role);
+  const withLaunch = (command: string, ...args: string[]) => read(isolation.user, {
+    repositoryBriefings: { command: `/usr/bin/${command}`, args },
+  });
+  for (const flag of ["--u", "--us", "--use", "--user"]) {
+    assert.throws(() => withLaunch("sudo", flag, isolation.user), /different account.*sudo target/, flag);
+    assert.throws(() => withLaunch("sudo", `${flag}=${isolation.user}`), /different account.*sudo target/, flag);
+  }
+  for (const [command, ...args] of [["doas", "-u"], ["run0", "--user"], ["pkexec", "--user"], ["su", "-"]])
+    assert.throws(() => withLaunch(command, ...args, isolation.user), /different account/, command);
+  for (const command of ["run0", "pkexec"])
+    assert.throws(() => withLaunch(command, `--user=${isolation.user}`), /different account/, command);
+  assert.throws(() => withLaunch("sudo", "-u", "#1000"), /numeric UID/);
+  assert.throws(() => withLaunch("env", "--", "sudo", "--us=#1000"), /numeric UID/);
+  for (const uid of ["1000", "#1000"]) {
+    assert.throws(() => withLaunch("doas", "-u", uid), /named doas targets instead of numeric UIDs/);
+    assert.throws(() => withLaunch("run0", "--user", uid), /named run0 targets instead of numeric UIDs/);
+    assert.throws(() => withLaunch("run0", `--user=${uid}`), /named run0 targets instead of numeric UIDs/);
+  }
+  const unresolved = ["-S", `env -S '$WRAPPER -u ${account("member")}'`];
+  assert.throws(() => withLaunch("env", ...unresolved), /Cannot resolve an env launch in repositoryBriefings/);
+  assert.throws(() => read(isolation.user, {
+    agents: { codex: { ...sudo("member"), appServerCommand: "env", appServerArgs: unresolved } },
+  }), /Cannot resolve an env launch in agents\.codex\.appServerCommand/);
+  assert.throws(() => read(isolation.user, {
+    projects: [{ id: "p", name: "Project", path: join(dir, "project"), team: { checks: [{ command: "env", args: unresolved }] } }],
+  }), /Cannot resolve an env launch in projects\[0\]\.team\.checks\[0\]/);
+  assert.doesNotThrow(() => read(account("member"), { permissionAgent: {}, repositoryBriefings: { command: "/usr/bin/sudo", args: ["-u", "#1000"] } }));
+  let host: string | undefined;
+  try { host = userInfo().username; } catch {}
+  if (host && host !== "root" && /^[a-z_][a-z0-9_-]{0,31}$/.test(host)) assert.throws(() => read(host), /different account from the host/);
+  const previous = process.env.USER;
+  try {
+    process.env.USER = account("host");
+    assert.throws(() => read(account("host")), /different account from the host/);
+  } finally {
+    if (previous === undefined) delete process.env.USER;
+    else process.env.USER = previous;
+  }
+  assert.throws(() => read("root"), /cannot run as root/);
+  const config = read(isolation.user);
+  assert.deepEqual(config.permissionAgent?.isolation, isolation);
+  const binding = permissionBinding(permissionAgentSettings(config));
+  assert.notEqual(binding, permissionBinding(permissionAgentSettings(read(account("other")))));
+  assert.notEqual(binding, permissionBinding(permissionAgentSettings({})));
+  const protectedPaths = hostProtectedPaths(config, "/opt/host");
+  for (const directory of [isolation.launcherDir, isolation.workRoot]) {
+    const write = tool("Write", { file_path: join(directory, "claude"), content: "x" });
+    assert.equal(classify(write, CLASSES, { protectedPaths })?.rule, "class:host-configuration");
+  }
+  for (const invalid of [{ user: "Invalid" }, { user: "x".repeat(33) }, { launcherDir: "relative" }, { workRoot: "/srv/../turns" }, { extra: true }])
+    assert.equal(permissionAgentConfigSchema.safeParse({ isolation: { ...isolation, ...invalid } }).success, false);
+});
+
 test("Nanocode needs separate auth storage and the owner controls credential access and reviewer updates", () => {
   const nanocode = { binaryPath: "/opt/review/bin/infinite-nanocode-reviewer", authFile: "/srv/review/login/reviewer.json", sha256: "a".repeat(64) };
   const config = { stateDir: "/srv/host/state", runDir: "/srv/host/run", keyFile: "/srv/host/vault.key", agents: {} };
@@ -602,6 +702,15 @@ test("a report outside the closed schema is no verdict, and two invalid strong r
   ]) assert.equal(parseReport(report, STRONG), undefined, JSON.stringify(report));
   assert.equal(parseReport({ verdict: "allow", noInterruptClass: true, note: "Fine." }, { ...STRONG, canAllow: false }), undefined);
   assert.deepEqual(parseReport({ verdict: "reject", code: "uncertain", note: "Unsure.", repeats: null }, STRONG), { verdict: "reject", code: "uncertain", note: "Unsure." });
+  const LIGHT: ReportOptions = { tier: "light", canAllow: true, canCollect: false, classes: CLASSES };
+  for (const extra of [
+    { verdict: "allow", note: "Routine.", paths: [] },
+    { verdict: "allow", note: "Routine.", noInterruptClass: false },
+    { verdict: "allow", note: "Routine.", repeats: "" },
+    { verdict: "allow", note: "Routine.", extra: null },
+  ]) assert.equal(parseReport(extra, LIGHT), undefined, JSON.stringify(extra));
+  assert.equal(parseReport({ verdict: "reject", code: "uncertain", note: "Unsure.", paths: [] }, STRONG), undefined);
+  assert.equal(parseReport({ verdict: "reject", code: "uncertain", note: "Unsure.", extra: null }, STRONG), undefined);
 
   const fake = fakeLauncher(() => ({ verdict: "allow", note: "No class statement." }));
   const review = await createPermissionAgentCore({ settings: settings({ light: undefined }), launcher: fake.launcher }).review(bash("npm test"), context());
@@ -689,7 +798,10 @@ test("a reviewer launch offers no tools, no settings and no project files", { ti
     assert.ok(run.env.includes("OPENCODE_DISABLE_PROJECT_CONFIG") && run.env.includes("OPENCODE_DISABLE_CLAUDE_CODE"));
     assert.deepEqual(run.cwdEntries, []);
 
-    for (const [mode, profile, failure] of [["extra-tools", strongClaude, "tools-offered"], ["tool-use", strongClaude, "tool-used"], ["tool-use", strongDeepSeek, "tool-used"], ["tools-on", strongDeepSeek, "tools-offered"]] as const) {
+    for (const [mode, profile, failure] of [
+      ["extra-tools", strongClaude, "tools-offered"], ["tool-use", strongClaude, "tool-used"], ["exit-error", strongClaude, "provider-error"],
+      ["tool-use", strongDeepSeek, "tool-used"], ["tools-on", strongDeepSeek, "tools-offered"],
+    ] as const) {
       const count = launches().length;
       const outcome = await launcher(mode).run(turn(profile));
       assert.equal(outcome.ok ? "ok" : outcome.failure, failure, `${mode} ${profile.id}`);
@@ -721,6 +833,23 @@ test("a reviewer launch offers no tools, no settings and no project files", { ti
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("readiness reports only unsupported profiles when the pilot or family count requires them", () => {
+  const extra = { ...strongDeepSeek, id: "extra", model: "google/gemini-pro" };
+  const nanocode = { id: "nano", label: "Nano", provider: "nanocode", model: "gpt-5.5", effort: "high", sha256: "a".repeat(64) } as const;
+  const launcher: PermissionTurnLauncher = {
+    ...fakeLauncher(() => "no-report").launcher,
+    supports: profile => profile.id !== extra.id,
+    unsupportedReason: profile => `Unavailable profile ${profile.id}`,
+  };
+  const issues = (strong: PermissionAgentSettings["strong"]) =>
+    createPermissionAgentCore({ settings: settings({ strong }), launcher }).reviewerIssues();
+  assert.deepEqual(issues([strongClaude, strongDeepSeek, extra]), []);
+  const lightFailure = createPermissionAgentCore({ settings: settings({ light: extra, strong: [strongClaude, strongDeepSeek] }), launcher });
+  assert.ok(lightFailure.reviewerIssues().includes("Unavailable profile extra"));
+  assert.deepEqual(issues([strongClaude, extra]).filter(reason => reason.startsWith("Unavailable profile")), ["Unavailable profile extra"]);
+  assert.deepEqual(issues([strongClaude, nanocode, extra]), ["Unavailable profile extra"]);
 });
 
 test("readiness needs a current replay result under the threshold; a policy, class or profile change makes it stale", () => {
@@ -799,4 +928,50 @@ test("permissionRequestShape treats untruncated 50-item arrays as complete evide
   const truncated51 = truncateInput({ edits: Array.from({ length: 51 }, (_, i) => i) });
   assert.equal(permissionRequestShape(makePrompt(exact50)).completeEvidence, true);
   assert.equal(permissionRequestShape(makePrompt(truncated51)).completeEvidence, false);
+});
+
+test("permanent reviewer failures do not retry and OpenCode/Claude reject nonzero exits", { timeout: 60_000 }, async () => {
+  const fake = fakeLauncher(() => "unsupported");
+  const single = createPermissionAgentCore({ settings: settings({ light: undefined, strong: [strongClaude] }), launcher: fake.launcher });
+  const review = await single.review(bash("npm test"), context({ requesterFamily: "gpt" }));
+  assert.deepEqual([review.verdict, review.code, review.failure, fake.turns.length], ["reject", "unavailable", "unsupported", 1]);
+  const bin = mkdtempSync(join(tmpdir(), "permission-nonzero-"));
+  try {
+    const cli = (name: string) => {
+      const command = join(bin, name);
+      writeFileSync(command, `#!/bin/sh\nPERMISSION_FIXTURE_MODE=nonzero-exit exec '${process.execPath}' '${FIXTURE}' "$@"\n`, { mode: 0o755 });
+      return { command, args: [] };
+    };
+    const launcher = createCliTurnLauncher({ agents: { claude: cli("claude"), opencode: cli("opencode") }, workRoot: bin });
+    for (const profile of [strongClaude, strongDeepSeek]) {
+      const outcome = await launcher.run({
+        purpose: "review", tier: "strong", profile, timeoutMs: 20_000,
+        system: turnSystemText(STRONG, { interruptClasses: CLASSES }),
+        prompt: turnPrompt(bash("npm test"), { ...context(), canAllow: true }), schema: reportJsonSchema(STRONG),
+      });
+      assert.deepEqual([outcome.ok, !outcome.ok && outcome.failure], [false, "provider-error"], profile.provider);
+    }
+  } finally { rmSync(bin, { recursive: true, force: true }); }
+});
+
+test("review enforces deadlines across evidence collection, hanging collectors, late returns, and aborts", async () => {
+  let current = 1_000;
+  const fake = fakeLauncher(() => ({ verdict: "evidence", paths: ["a.ts"], note: "Need source." }));
+  const core = createPermissionAgentCore({ settings: settings({ light: undefined }), launcher: fake.launcher, windowMs: 500, now: () => current });
+  const review = await core.review(bash("npm test"), context({ collect: async () => { current += 600; return { files: [], limitations: [], digest: "" }; } }));
+  assert.deepEqual([review.verdict, review.code, review.failure, fake.turns.length], ["reject", "unavailable", "timeout", 1]);
+
+  current = 1_000;
+  const late = fakeLauncher(() => { current += 600; return { verdict: "allow", noInterruptClass: true, note: "Late allow." }; });
+  const timedOut = await createPermissionAgentCore({ settings: settings({ light: undefined }), launcher: late.launcher, windowMs: 500, now: () => current }).review(bash("npm test"), context());
+  assert.deepEqual([timedOut.verdict, timedOut.code, timedOut.failure], ["reject", "unavailable", "timeout"]);
+
+  const aborting = new AbortController();
+  const abortedLauncher = fakeLauncher(() => { aborting.abort(); return { verdict: "allow", noInterruptClass: true, note: "Allow after abort." }; });
+  const aborted = await createPermissionAgentCore({ settings: settings({ light: undefined }), launcher: abortedLauncher.launcher }).review(bash("npm test"), context({ signal: aborting.signal }));
+  assert.deepEqual([aborted.verdict, aborted.code, aborted.failure], ["reject", "unavailable", "aborted"]);
+
+  const hanging = fakeLauncher(() => ({ verdict: "evidence", paths: ["a.ts"], note: "Need source." }));
+  const bounded = await createPermissionAgentCore({ settings: settings({ light: undefined }), launcher: hanging.launcher, windowMs: 30 }).review(bash("npm test"), context({ collect: () => new Promise(() => {}) }));
+  assert.deepEqual([bounded.verdict, bounded.code, bounded.failure], ["reject", "unavailable", "timeout"]);
 });

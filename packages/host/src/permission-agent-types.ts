@@ -79,6 +79,8 @@ export interface PermissionReviewContext {
 interface PermissionReviewBase {
   note?: string;
   tiers: PermissionTier[];
+  failure?: string;
+  fatalFailure?: string;
 }
 
 export type PermissionReview =
@@ -154,6 +156,7 @@ export type PermissionHandled =
   | { handled: true; result: "undeliverable" | "stale"; decisionId?: string; code?: RejectCode; delivery?: "refusal" | "uncertain"; interruptClass?: never };
 
 export interface PermissionDeliveryService {
+  active?(): boolean;
   handle(target: PermissionInteractiveTarget): Promise<PermissionHandled>;
   holder(sessionId: string, promptId: number): "agent" | "owner" | "undecided";
   fenceRetired?(): Promise<boolean>;

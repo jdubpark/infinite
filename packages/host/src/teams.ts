@@ -293,7 +293,7 @@ export class TeamService {
       get publisher() { return service.publisher; },
       currentDate: () => service.currentDate(),
       visible: id => service.visible(id),
-      agentEligible: stored => service.agentEligible(stored),
+      agentEligible: stored => service.agentEligible(stored), agentServes: stored => service.agentServes(stored),
     };
   }
   private canResume(stored: Stored, linearStatus?: NonNullable<TeamRun["linear"]>["status"], allowRemovedWorkspace?: boolean) { return !missingRunExecutionIdentity(this.config, stored.run) && this.views.canResume(stored, linearStatus, allowRemovedWorkspace); }
@@ -608,9 +608,9 @@ export class TeamService {
       admit: (stored, operation, body) => service.admit(stored, operation, body),
       recordReceipt: (stored, requestId, fingerprint) => service.recordReceipt(stored, requestId, fingerprint),
       memberStopped: (stored, member, reason, detail) => service.memberStopped(stored, member, reason, detail),
-      agentEligible: stored => service.agentEligible(stored),
-      fenceAgentDeliveries: runId => service.fenceAgentDeliveries(runId),
+      agentEligible: stored => service.agentEligible(stored), fenceAgentDeliveries: runId => service.fenceAgentDeliveries(runId),
       finishLinkedPermissionRecovery: (stored, decision, cause, action, outcome, consequence) => service.finishLinkedPermissionRecovery(stored, decision, cause, action, outcome, consequence),
+      interruptOpenPermissionRecoveries: (stored, cause, action, outcome, consequence) => service.permissions.interruptOpenPermissionRecoveries(stored, cause, action, outcome, consequence),
     };
   }
   inspectMemberRuntime(id: string, memberId: string) { return this.mutations.inspectMemberRuntime(id, memberId); }

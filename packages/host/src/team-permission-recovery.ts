@@ -22,6 +22,13 @@ export class TeamPermissionRecovery extends TeamPermissionAgent {
     this.recordPermissionRecoveryStep(stored, request, { decisionId: decision.id, cause, action, decision: outcome, consequence });
     this.finishPermissionRecovery(stored, request, "interrupted", cause, action, outcome, consequence, decision.id);
   }
+  interruptOpenPermissionRecoveries(stored: Stored, cause: string, action: string, outcome: string, consequence: string) {
+    for (const request of stored.run.permissionRecovery?.requests ?? []) {
+      if (!livePermissionRecoveryStatuses.has(request.status)) continue;
+      this.recordPermissionRecoveryStep(stored, request, { cause, action, decision: outcome, consequence });
+      this.finishPermissionRecovery(stored, request, "interrupted", cause, action, outcome, consequence);
+    }
+  }
   advanceExpandedPermissionPrompt(stored: Stored, request: TeamPermissionRecoveryRequest, target: TeamMember, prompt: Prompt) {
     const expansion = request.expansion;
     if (!expansion || !["expanded", "uncertain"].includes(expansion.status) || !expansion.receipt || expansion.observedPromptId !== undefined ||

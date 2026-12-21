@@ -282,6 +282,35 @@ test("an intent that could not be recorded sends nothing", async () => {
   assert.equal(answers.length, 0);
 });
 
+test("terminal ledger writes keep the in-memory unknown set bounded while failed terminal writes stay fenced", async () => {
+  const ledger = memoryLedger();
+  const { pipeline } = fakePipeline(allow());
+  const service = new InteractivePermissionDelivery({ pipeline: () => pipeline, ledger });
+  const first = fakeTarget({ request: request({ id: "session-1:10:aaa" }) });
+  assert.equal((await service.handle(first.target)).handled, true);
+  assert.equal((service as unknown as { unknown: Set<string> }).unknown.size, 0);
+  const duplicate = fakeTarget({ request: request({ id: "session-1:10:aaa" }) });
+  assert.equal((await service.handle(duplicate.target)).handled, true);
+  assert.equal(duplicate.answers.length, 0);
+
+  let writes = 0;
+  const flakyLedger: PermissionDeliveryLedger = {
+    get: id => ledger.get(id),
+    set: (id, entry) => {
+      writes++;
+      if (writes === 2) throw new Error("disk full");
+      ledger.set(id, entry);
+    },
+  };
+  const flakyService = new InteractivePermissionDelivery({ pipeline: () => pipeline, ledger: flakyLedger });
+  const failedTerminal = fakeTarget({ request: request({ id: "session-1:11:bbb" }) });
+  assert.equal((await flakyService.handle(failedTerminal.target)).handled, true);
+  assert.equal((flakyService as unknown as { unknown: Set<string> }).unknown.has("session-1:11:bbb"), true);
+  const retry = fakeTarget({ request: request({ id: "session-1:11:bbb" }) });
+  assert.equal((await flakyService.handle(retry.target)).handled, true);
+  assert.equal(retry.answers.length, 0);
+});
+
 test("a team member's source file that the review read must be unchanged at delivery", async () => {
   const root = "/home/dev/projects/infinite";
   const prompt = request().prompt!;

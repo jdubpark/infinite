@@ -12,7 +12,7 @@ const repositoryRoot = fileURLToPath(new URL("..", import.meta.url));
 const temporaryDirectories: string[] = [];
 const templateFiles = ["agent-anchor.sh", "agent-env.sh", "agy-access-token.sh", "agent-wrapper.sh", "config.example.json", "github-app-gh.sh",
   "infinite-github-refresh.service", "infinite-github-refresh.timer", "infinite.service", "infinite.sudoers", "infinite-tmpfiles.conf", "install-agent-env.sh",
-  "jevcode-wrapper.sh", "process-census.sh", "repository-graph-wrapper.py", "transcript-drain.sh"];
+  "jevcode-wrapper.sh", "process-census.sh", "repository-graph-wrapper.py", "reviewer-wrapper.sh", "transcript-drain.sh"];
 
 function tmp() {
   const path = mkdtempSync(join(tmpdir(), "infinite-instance-"));
@@ -82,9 +82,24 @@ test("no rendered file for an instance names the first instance", () => {
   const files = rendered(["--instance", "work"]);
   assert.deepEqual(files.map(([name]) => name).sort(), ["agent-anchor.sh", "agent-env.sh", "agy-access-token.sh", "agent-wrapper.sh", "config.example.json", "github-app-gh.sh",
     "infinite-work-github-refresh.service", "infinite-work-github-refresh.timer", "infinite-work.service", "infinite-work.sudoers", "infinite-work-tmpfiles.conf", "install-agent-env.sh",
-    "jevcode-wrapper.sh", "process-census.sh", "repository-graph-wrapper.py", "transcript-drain.sh"].sort());
+    "jevcode-wrapper.sh", "process-census.sh", "repository-graph-wrapper.py", "reviewer-wrapper.sh", "transcript-drain.sh"].sort());
   for (const [name, text] of files)
     for (const pattern of first) assert.doesNotMatch(text, pattern, `${name} ${pattern}`);
+});
+
+test("each instance keeps the reviewer wrapper bytes and grants only its host access to its reviewer account", () => {
+  const wrapper = readFileSync("deploy/ubuntu/reviewer-wrapper.sh");
+  for (const [name, reviewer] of [["", "infinite-reviewer"], ["work", "infinite-work-reviewer"], ["abcdefghijklmnop", "inf-abcdefghijklmnop-reviewer"]]) {
+    const out = render(name ? ["--instance", name] : []);
+    assert.deepEqual(readFileSync(join(out, "reviewer-wrapper.sh")), wrapper);
+    const prefix = name ? `infinite-${name}` : "infinite";
+    const dir = `/usr/local/libexec/${prefix}/reviewer`;
+    const policy = readFileSync(join(out, `${prefix}.sudoers`), "utf8").split("\n");
+    assert.ok(policy.includes(`Defaults:${prefix}-host env_keep += "INFINITE_REVIEWER"`));
+    assert.deepEqual(policy.filter(line => line.includes("-reviewer)")), [
+      `${prefix}-host ALL=(${reviewer}) NOPASSWD: NOSETENV: ${dir}/claude *, ${dir}/opencode *`,
+    ]);
+  }
 });
 
 test("the instance unit has weights and an OOM preference and no ceiling", () => {
@@ -250,7 +265,7 @@ test("valid names that overlap template words are substituted only once", async 
 
 test("rendered shell and python wrappers parse", () => {
   const out = render(["--instance", "work"]);
-  for (const name of ["agent-wrapper.sh", "agy-access-token.sh", "github-app-gh.sh", "install-agent-env.sh", "jevcode-wrapper.sh", "process-census.sh", "transcript-drain.sh"])
+  for (const name of ["agent-wrapper.sh", "agy-access-token.sh", "github-app-gh.sh", "install-agent-env.sh", "jevcode-wrapper.sh", "process-census.sh", "reviewer-wrapper.sh", "transcript-drain.sh"])
     execFileSync("sh", ["-n", join(out, name)]);
   execFileSync("python3", ["-c", "import ast, pathlib, sys; ast.parse(pathlib.Path(sys.argv[1]).read_text())", join(out, "repository-graph-wrapper.py")]);
 });

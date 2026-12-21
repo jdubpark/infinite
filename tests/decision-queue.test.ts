@@ -7,6 +7,8 @@ import { publicAttention, type Manager } from "../packages/host/src/manager.js";
 import type { MissionDecision } from "../packages/host/src/mission-types.js";
 import type { TeamDecision, TeamPermissionDecision } from "../packages/host/src/team-types.js";
 import { promptOwner } from "../packages/host/src/notifier.js";
+import { InteractivePermissionDelivery } from "../packages/host/src/permission-delivery.js";
+import type { PermissionPipeline } from "../packages/host/src/permission-agent-types.js";
 import { schedulerFixture } from "./fixtures/team-scheduler.js";
 import { limitLineup } from "./team-fixture.js";
 
@@ -351,4 +353,105 @@ test("queue order is oldest first, then stable key", () => {
     ["mission:z:d", at(2)],
     ["team:late:d", at(3)],
   ]);
+});
+
+test("pending permission agent transfer keeps prompts visible to the owner without stale coordinator counts, and inactive delivery does not claim eligibility", async () => {
+  const f = schedulerFixture();
+  try {
+    const member = f.run.members[0]!;
+    f.run.status = "implementing";
+    f.run.permissions = { mode: "coordinator", scope: "Approve one-time checks.", maxDecisions: 25 };
+    f.run.lineup = limitLineup;
+    const waitingPrompt: Prompt = {
+      id: 2, kind: "permission", source: "hook", hash: "b".repeat(64), acceptsText: false,
+      title: "Run command?", options: [{ index: 0, label: "Yes, proceed", role: "accept" }, { index: 1, label: "No", role: "reject" }],
+      tool: { name: "Bash", input: { command: "npm test" }, inputComplete: true },
+    };
+    const uncertainDecision: TeamPermissionDecision = {
+      id: "uncertain-1", revision: 1, policyHash: hash, targetMemberId: member.memberId, targetSessionId: member.sessionId,
+      targetCwd: member.cwd, promptId: 1, promptHash: hash, evidenceHash: hash, prompt: waitingPrompt, option: 0,
+      expiresAt: at(30), answerRequestId: "request-uncertain", status: "uncertain",
+    };
+    f.run.permissionDecisions = [uncertainDecision];
+    f.writeTeam();
+    const teams = f.openTeam();
+    const pipeline: PermissionPipeline = {
+      serves: () => ({ served: true }),
+      classOf: () => undefined,
+      decide: async () => ({ kind: "not-served", reason: "not-ready" }),
+      applicable: () => true,
+      recordDelivery: () => {},
+      taskEnded: () => {},
+    };
+    const ledger = { get: () => undefined, set: () => {} };
+    const activeDelivery = new InteractivePermissionDelivery({ pipeline: () => pipeline, ledger });
+    teams.usePermissionAgent({ pipeline, delivery: activeDelivery });
+
+    const row = {
+      id: member.sessionId, title: "Member", projectId: "fixture", provider: "demo", cwd: member.cwd,
+      createdAt: at(1), contextVersion: 1, status: "running" as const, seq: 0, screen: "",
+      attention: attention(at(1), "needs-you", waitingPrompt),
+      team: { runId: f.run.id, memberId: member.memberId, revision: member.revision, role: member.role },
+    };
+    const manager = {
+      list: async (options?: { includeFullMessage?: boolean }) =>
+        [options?.includeFullMessage === true ? row : { ...row, attention: publicAttention(row.attention) }],
+    } as unknown as Pick<Manager, "list">;
+
+    assert.equal(activeDelivery.holder(member.sessionId, waitingPrompt.id), "owner");
+    const pendingTransfer = await readDecisionQueue({
+      manager, cmux: undefined, permissions: activeDelivery, teams,
+      goals: { decisionAnswerable: () => false }, missions: { decisionQueueCandidates: () => [] },
+    });
+    assert.equal(pendingTransfer.decisions.length, 1);
+    assert.equal(pendingTransfer.decisions[0]?.kind, "session");
+    assert.equal("reviewReason" in pendingTransfer.decisions[0]! && pendingTransfer.decisions[0]!.reviewReason,
+      "The workspace permission agent has not finished taking over this run yet.");
+
+    const uncertainPrompt: Prompt = { ...waitingPrompt, id: 1, hash };
+    assert.equal(teams.promptAssignment(member.sessionId, uncertainPrompt).reviewReason,
+      "The team could not confirm whether its permission answer was delivered.");
+
+    const inactiveDelivery = new InteractivePermissionDelivery({ pipeline: () => undefined, ledger });
+    teams.usePermissionAgent({ pipeline, delivery: inactiveDelivery });
+    assert.equal(teams.promptAssignment(member.sessionId, waitingPrompt).owner, "undecided");
+    assert.equal(teams.promptAssignment(member.sessionId, uncertainPrompt).reviewReason,
+      "The team could not confirm whether its permission answer was delivered. This run has 24 of 25 coordinator reviews left.");
+
+    const coordinatorId = "coord-1";
+    f.run.members.push({
+      runId: f.run.id, memberId: coordinatorId, revision: 1, role: "permission-coordinator", sessionId: "coord-session-1",
+      title: "Coordinator", status: "unavailable", cwd: member.cwd, baseCommit: member.baseCommit, prompt: "Review",
+      cursor: 0, stopRequestId: "stop-coord", startedAt: at(1),
+    });
+    f.run.permissionDecisions = [{
+      ...uncertainDecision, id: "stale-1", status: "stale", coordinatorMemberId: coordinatorId, coordinatorSessionId: "coord-session-1",
+    }];
+    f.writeTeam();
+    const retiredTeams = f.openTeam();
+    retiredTeams.usePermissionAgent({ pipeline, delivery: activeDelivery });
+    await retiredTeams.permissionAuthorityChanged();
+    const afterFirst = retiredTeams.get(f.run.id);
+    const retiredEvents = () => retiredTeams.get(f.run.id).events.filter(event => /coordinator reviews were retired/.test(event.text)).length;
+    assert.equal(retiredEvents(), 0, "an already-terminal unavailable coordinator does not emit repeated retirement events");
+    await retiredTeams.permissionAuthorityChanged();
+    assert.equal(retiredEvents(), 0);
+    assert.equal(afterFirst.status, "implementing");
+
+    f.run.permissionDecisions = [];
+    f.run.permissionRecovery = {
+      requests: [{
+        id: "rec-1", revision: 1, policyHash: hash, targetMemberId: member.memberId, targetSessionId: member.sessionId,
+        targetCwd: member.cwd, promptId: waitingPrompt.id, promptHash: waitingPrompt.hash!, evidenceHash: hash,
+        expiresAt: at(30), rounds: 1, status: "interrupted",
+      }],
+      steps: [],
+      outcomes: [],
+    };
+    f.writeTeam();
+    const endedDelegationTeams = f.openTeam();
+    const assignmentAfterInterrupt = endedDelegationTeams.promptAssignment(member.sessionId, waitingPrompt);
+    assert.equal(assignmentAfterInterrupt.owner, "user");
+    assert.match(assignmentAfterInterrupt.reviewReason ?? "", /previous permission review is no longer current/);
+  } finally { f.close(); }
 });

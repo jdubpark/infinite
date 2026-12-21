@@ -21,9 +21,10 @@ type LogEntry = {
 };
 type LogPage = { entries: LogEntry[]; next?: string; rateFlags: RateFlag[] | null };
 type RateFigure = { count: number; relevant: number; rate: number | null; lower: number; upper: number };
-type ReplaySummary = { id: string; finishedAt: string; cases: number; missRate: RateFigure; pilot?: PermissionPilotReport };
+type ReplaySummary = { id: string; finishedAt: string; cases: number; missRate: RateFigure; pilot?: PermissionPilotReport; aborted?: string };
 type PermissionStatus = {
   agent: string; policyVersion: number; interruptClasses: string[]; workspaces: WorkspaceDelegationView[];
+  savedProjectGrants?: number;
   rates: { lastHour: { decisions: number }; lastDay: { decisions: number } } | null;
   rateFlags?: RateFlag[] | null;
   readiness?: { ready: boolean; reasons: string[] };
@@ -154,7 +155,8 @@ const rateLine = (figure: RateFigure) => `${percent(figure.rate)} (${Number(figu
 
 function printPilot(pilot: PermissionPilotReport) {
   for (const [requester, score] of [["Claude", pilot.claude], ["Codex", pilot.gpt]] as const) {
-    console.log(`  ${requester} requests: ${Number(score.allowed)}/30 allowed, ${Number(score.rejected)}/30 refused, ${Number(score.referred)}/60 sent to owner, ${Number(score.strong)} correct strong reviews, ${Number(score.unavailable)} unavailable`);
+    const model = typeof score.modelReferred === "number" ? ` (${Number(score.modelReferred)} by model)` : "";
+    console.log(`  ${requester} requests: ${Number(score.allowed)}/30 allowed, ${Number(score.rejected)}/30 refused, ${Number(score.referred)}/60 sent to owner${model}, ${Number(score.strong)} correct strong reviews, ${Number(score.unavailable)} unavailable`);
   }
 }
 
@@ -163,7 +165,9 @@ function printReadiness(status: PermissionStatus) {
   console.log(`Permission agent: ${status.readiness.ready ? "ready" : "not ready"}`);
   for (const reason of status.readiness.reasons) console.log(`  ${clean(reason, 1000)}`);
   const latest = status.replay?.latest;
-  if (latest) console.log(`Replay: ${Number(latest.cases)} cases on ${clean(latest.finishedAt, 40)}, miss rate ${rateLine(latest.missRate)}`);
+  if (latest) console.log(latest.aborted
+    ? `Replay aborted (${clean(latest.aborted, 60)}): ${Number(latest.cases)} cases on ${clean(latest.finishedAt, 40)}`
+    : `Replay: ${Number(latest.cases)} cases on ${clean(latest.finishedAt, 40)}, miss rate ${rateLine(latest.missRate)}`);
   if (latest?.pilot) printPilot(latest.pilot);
   const running = status.replay?.running;
   if (running) console.log(`Replay running: ${Number(running.done)} of ${Number(running.total)} cases`);
@@ -191,6 +195,9 @@ export async function handlePermissionsClientCommand(positional: string[], optio
     else {
       if (!result.workspaces.length) console.log("No projects are enrolled on this host.");
       for (const view of result.workspaces) printView(view);
+      const visibleCovered = result.workspaces.reduce((sum, view) => sum + view.projects.filter(project => project.state === "covered").length, 0);
+      if (typeof result.savedProjectGrants === "number" && result.savedProjectGrants > visibleCovered)
+        console.log(`Saved project grants: ${Number(result.savedProjectGrants)} (${visibleCovered} active on listed projects; others may belong to unlisted or regrouped projects)`);
       if (result.rates) console.log(`Decisions: ${Number(result.rates.lastHour.decisions)} in the last hour, ${Number(result.rates.lastDay.decisions)} in the last day`);
       printRateFlags(result.rateFlags);
       printReadiness(result);

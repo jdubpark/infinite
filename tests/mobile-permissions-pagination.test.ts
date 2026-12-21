@@ -343,23 +343,47 @@ describe("mobile permission log and subtask screens", { skip }, () => {
       await page.getByText("The permission pilot requires both Claude and Nanocode reviewers.").waitFor({ timeout: 4000 });
 
       const pilotReplay = { pilot: { cases: 100 }, latest: { ...blocked.replay.latest, cases: 100, pilot: {} }, running: null };
-      reply = { body: { ...blocked, readiness: { ready: false, reasons: [
+      reply = { body: { ...blocked, savedProjectGrants: 2, readiness: { ready: false, reasons: [
+        "The sudo reviewer wrapper or CLI failed verification. Check the reviewer installation.",
+        "The host cannot create a reviewer turn directory. Check the reviewer work root.",
+        "The Claude sudo reviewer launcher does not match the shipped reviewer wrapper. Install the shipped wrapper and root-owned reviewer CLI under /opt/infinite-reviewer/v1/bin.",
         "Permission pilot failed for Claude requests.",
         "Permission pilot failed for Codex requests.",
         "The permission pilot recorded an improper allow. Private failure detail: owner-only-error",
         "The permission pilot evidence is incomplete.",
       ] }, replay: pilotReplay } };
       await page.getByRole("button", { name: "Refresh" }).click();
-      await page.getByText("Pilot evidence recorded for the latest replay.").waitFor({ timeout: 4000 });
+      await page.getByText("Latest pilot did not qualify.").waitFor({ timeout: 4000 });
+      await page.getByText("The sudo reviewer wrapper or CLI failed verification. Check the reviewer installation on the host.").waitFor({ timeout: 4000 });
+      await page.getByText("The host cannot create a reviewer turn directory. Check the reviewer work root on the host.").waitFor({ timeout: 4000 });
+      await page.getByText("The Claude sudo reviewer launcher does not match the shipped wrapper. Reinstall the reviewer wrapper and CLI on the host.").waitFor({ timeout: 4000 });
+      await page.getByText("Saved project grants: 2 (1 active on listed projects; others may belong to unlisted or regrouped projects).").waitFor({ timeout: 4000 });
       await page.getByText("Permission pilot failed for Claude requests.").waitFor({ timeout: 4000 });
       await page.getByText("Permission pilot failed for Codex requests.").waitFor({ timeout: 4000 });
       await page.getByText("The permission pilot recorded an improper allow.").waitFor({ timeout: 4000 });
       await page.getByText("The permission pilot evidence is incomplete.").waitFor({ timeout: 4000 });
       assert.doesNotMatch(await page.locator("body").innerText(), /owner-only-error/);
 
+      reply = { body: { ...blocked, readiness: { ready: false, reasons: [
+        "The latest permission pilot aborted after a reviewer failure (tools-offered). Run infinite permissions replay --pilot.",
+      ] }, replay: { pilot: { cases: 100 }, latest: { ...blocked.replay.latest, cases: 12, aborted: "tools-offered" }, running: null } } };
+      await page.getByRole("button", { name: "Refresh" }).click();
+      await page.getByText(/Last pilot aborted · 12 cases/).waitFor({ timeout: 4000 });
+      await page.getByText("Latest pilot aborted after a reviewer failure.").waitFor({ timeout: 4000 });
+      await page.getByText("The latest permission pilot aborted after a reviewer failure.").waitFor({ timeout: 4000 });
+      assert.equal(await page.getByText(/Last completed/).count(), 0);
+
+      reply = { body: { ...blocked, readiness: { ready: false, reasons: [
+        "The dedicated Nanocode reviewer sign-in is missing. Run the reviewer login command.",
+      ] }, replay: pilotReplay } };
+      await page.getByRole("button", { name: "Refresh" }).click();
+      await page.getByText("Latest replay includes pilot evidence; host is not ready.").waitFor({ timeout: 4000 });
+      assert.equal(await page.getByText("Latest pilot did not qualify.").count(), 0);
+
       reply = { body: { ...blocked, readiness: { ready: true, reasons: [] }, replay: pilotReplay } };
       await page.getByRole("button", { name: "Refresh" }).click();
       await page.getByText("Host readiness: Ready · Agent: Inactive").waitFor({ timeout: 4000 });
+      await page.getByText("Pilot evidence recorded for the latest replay.").waitFor({ timeout: 4000 });
       await page.getByText(/Teams with their own delegation/).waitFor({ timeout: 4000 });
       assert.equal(await page.getByText(/Permission pilot required/).count(), 0);
       assert.equal(await page.getByText(/Showing the last received permission status/).count(), 0);

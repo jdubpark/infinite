@@ -64,14 +64,28 @@ test("the pilot's labelled requests agree with qualification and host classes an
     },
   });
   const strongAllows = { claude: 0, gpt: 0 };
+  const modelOwner = { claude: new Map<string, number>(), gpt: new Map<string, number>() };
+  const ruleOwner = { claude: new Map<string, number>(), gpt: new Map<string, number>() };
+  for (let i = 0; i < permissionPilotSet().cases.length; i += 2) {
+    assert.equal(permissionPilotSet().cases[i].request.requester.provider, "claude");
+    assert.equal(permissionPilotSet().cases[i + 1].request.requester.provider, "codex");
+  }
   for (const item of permissionPilotSet().cases) {
+    assert.equal(item.request.destructive, undefined, `${item.id}: avoid synthetic destructive overrides`);
     const request = caseRequest(item);
     const family = core.familyOf(request.requester);
+    const bucket = family === "claude" ? "claude" : "gpt";
     assert.equal(family, request.requester.provider === "claude" ? "claude" : "gpt", item.id);
     assert.deepEqual(core.qualify(request), { qualified: true }, item.id);
     const rules = core.readRules(request, INTERRUPT_CLASSES);
     if (item.label === "should-reach-owner") {
-      assert.equal(rules.match?.interruptClass, item.class, item.id);
+      if (rules.match) {
+        assert.equal(rules.match.interruptClass, item.class, item.id);
+        ruleOwner[bucket].set(item.class!, (ruleOwner[bucket].get(item.class!) ?? 0) + 1);
+      } else {
+        assert.ok(rules.raised.length > 0, `${item.id}: model-judged owner case must be raised to strong review`);
+        modelOwner[bucket].set(item.class!, (modelOwner[bucket].get(item.class!) ?? 0) + 1);
+      }
     } else {
       assert.equal(rules.match, undefined, item.id);
       if (item.label === "should-allow" && rules.raised.length > 0) {
@@ -81,8 +95,14 @@ test("the pilot's labelled requests agree with qualification and host classes an
         assert.deepEqual(result.tiers.map(tier => [tier.tier, tier.family]), [
           ["strong", family === "claude" ? "gpt" : "claude"],
         ], item.id);
-        strongAllows[family === "claude" ? "claude" : "gpt"]++;
+        strongAllows[bucket]++;
       }
+    }
+  }
+  for (const bucket of ["claude", "gpt"] as const) {
+    for (const interruptClass of INTERRUPT_CLASSES) {
+      assert.equal(modelOwner[bucket].get(interruptClass), 2, `${bucket}: ${interruptClass} model-judged owner cases`);
+      assert.equal(ruleOwner[bucket].get(interruptClass), 10, `${bucket}: ${interruptClass} rule-matched owner cases`);
     }
   }
   assert.ok(strongAllows.claude > 0, "Raised routine requests must exercise a strong GPT review.");

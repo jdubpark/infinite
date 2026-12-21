@@ -851,7 +851,7 @@ test("a report records member.reported with its kind", async () => {
   } finally { store.close(); f.close(); }
 });
 
-test("an answered replacement names the member it replaces", async () => {
+for (const released of [true, false]) test(released ? "an answered replacement keeps the owner answer without the private search prompt" : "an answered replacement names the member it replaces", async () => {
   const f = schedulerFixture();
   const store = openStore(f, f.key);
   try {
@@ -865,6 +865,11 @@ test("an answered replacement names the member it replaces", async () => {
     f.run.tasks = ["a", "b"].map((id, index) => ({ id, title: id, instructions: "Write the assigned file", paths: [`${id}.txt`], dependsOn: [],
       status: index ? "waiting" as const : "running" as const, memberId: index ? waiting.memberId : active.memberId }));
     f.run.decisions = [{ id: randomUUID(), memberId: waiting.memberId, revision: 1, question: "Continue?", options: ["Yes"], createdAt: at }];
+    if (released) {
+      waiting.prompt = "private-previous-approach";
+      f.run.searches = [{ id: randomUUID(), mode: "live", start: "after-fail", state: "abandoned", decisionKey: "b",
+        criterionId: "check", command: "check", baseCommit: waiting.baseCommit, contestants: [{ memberId: waiting.memberId, profileId: "primary" }] }];
+    }
     f.state.attention.lastActivityAt = at;
     f.writeTeam();
     const teams = f.openTeam({ events: new EventOutbox(store) });
@@ -877,6 +882,11 @@ test("an answered replacement names the member it replaces", async () => {
     const next = f.readRecord<{ run: TeamRun; ledgerReplaces?: Record<string, unknown> }>("team", f.run.id);
     const replacement = next.run.members.find(member => member.taskId === "b" && member.status === "queued")!;
     assert.ok(replacement, "the answered member has a queued replacement");
+    if (released) {
+      assert.match(replacement.prompt, /Yes/);
+      assert.match(replacement.contextFeedback ?? "", /Yes/);
+      assert.doesNotMatch(replacement.prompt + replacement.contextFeedback, /private-previous-approach/);
+    }
     assert.deepEqual(next.ledgerReplaces?.[replacement.memberId], { memberId: waiting.memberId, cause: "answer" });
 
     await scheduler.step(scheduler.record(f.run.id));
@@ -1227,7 +1237,7 @@ test("a completed scout records scout.completed", async () => {
   } finally { store.close(); f.close(); }
 });
 
-test("an escalation records both profiles and links the new member", async () => {
+for (const released of [true, false]) test(released ? "an escalation keeps private search rationale in owner records only" : "an escalation records both profiles and links the new member", async () => {
   const f = schedulerFixture();
   const store = openStore(f, f.key);
   try {
@@ -1239,6 +1249,11 @@ test("an escalation records both profiles and links the new member", async () =>
     f.run.tasks = [{ id: "a", title: "Write a", instructions: "Write a.txt", paths: ["a.txt"], dependsOn: [], status: "running", memberId }];
     const member = { ...f.run.members[0]!, memberId, role: "implementer" as const, taskId: "a", cwd, provider: "opencode" as const,
       modelProfile: profile, status: "reported" as const, report: { kind: "escalate" as const, reason: "Needs the stronger model", agentProfileId: escalation.id } };
+    if (released) {
+      member.prompt = "private-previous-approach";
+      f.run.searches = [{ id: randomUUID(), mode: "live", start: "after-fail", state: "abandoned", decisionKey: "a",
+        criterionId: "check", command: "check", baseCommit: member.baseCommit, contestants: [{ memberId, profileId: profile.id }] }];
+    }
     member.status = "stopped" as typeof member.status;
     f.state.status = "exited";
     f.run.members = [member];
@@ -1257,6 +1272,9 @@ test("an escalation records both profiles and links the new member", async () =>
     const sealed = f.readRecord<{ run: TeamRun; ledgerReplaces?: Record<string, unknown> }>("team", f.run.id);
     const next = sealed.run.members.find(item => item.memberId !== memberId)!;
     assert.deepEqual(sealed.ledgerReplaces?.[next.memberId], { memberId, cause: "escalation" });
+    assert.equal(sealed.run.tasks[0]?.escalation?.reason, "Needs the stronger model");
+    if (released) assert.doesNotMatch(next.prompt + next.contextFeedback, /private-previous-approach|Needs the stronger model/);
+    else assert.match(next.contextFeedback ?? "", /Needs the stronger model/);
     await scheduler.step(scheduler.record(f.run.id));
     await waitFor(() => eventsOfKind(store, f.run.id, "member.started").some(item => item.memberId === next.memberId), "the escalated member starts");
     const [started] = eventsOfKind(store, f.run.id, "member.started").filter(item => item.memberId === next.memberId);

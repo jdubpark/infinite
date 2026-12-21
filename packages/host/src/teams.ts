@@ -15,7 +15,7 @@ import { clearStopRefusedReason, evaluateStallRecovery, MEMBER_STALL_REASON, Sto
 import { PERMISSION_AGENT_REASON, PERMISSION_REVIEW_REASON, PROVIDER_INPUT_REASON } from "./team-wait-reasons.js";
 import type { AutonomyMode } from "./autonomy.js";
 import { teamContinueSchema, teamDeliveryReconcileSchema, teamVerificationReconcileSchema, type CreateTeam, type TeamContinue, type TeamGoalContext, type TeamLineup, type TeamMember, type TeamMemberRetire, type TeamParallelism, type TeamProcessesEnded, type TeamRun, type TeamTask, type TeamView, type TeamVerificationReconcile, type TeamDeliveryReconcile, memberLimit, type SteeringSource } from "./team-types.js";
-import { storedWithPrunedPromptSections, type BuiltPrompt, type StoredMemberPromptSections } from "./team-prompts.js";
+import { storedWithPrunedPromptSections, type StoredMemberPromptSections } from "./team-prompts.js";
 import { reviewedObservationsOf } from "./check-observations.js";
 import type { UsageService } from "./usage-service.js";
 import type { EvidenceStore } from "./evidence/store.js";
@@ -230,7 +230,7 @@ export class TeamService {
     activeWorkerCount: run => run.members.filter(m => holdsWorkerSlot(m, run.revision)).length, enqueue: (id, fn) => service.enqueue(id, fn), save: h => service.save(h as Stored), event: (h, t) => service.event(h as Stored, t), block: (h, e, m) => service.block(h as Stored, e, m), stopped: m => service.stopped(m), assertRunPath: (h, p) => service.assertRunPath(h as Stored, p), isPending: h => Boolean((h as Stored).pending), isHalted: h => Boolean((h as Stored).halt || ["paused", "cancelled", "blocked"].includes(h.run.status)),
     isExploratoryStart: (r, t) => Boolean(service.router?.isExploratoryStart(r, t)), startCandidateIds: (r, t) => service.router?.startCandidateIds(r, t) ?? [], operation: (h, k, p, c, m, w) => service.operation(h as Stored, k, p, c, m, w),
     pauseRun: (h, reason) => { const s = h as Stored; s.run.status = "paused"; s.halt = "pause"; s.run.reason = reason; service.event(s, `${reason} (${timestamp()})`); service.commands.get(s.run.id)?.abort(); void service.invalidatePermissionDecisions(s, "The team was paused by the search safety brake.").catch(() => {}); service.save(s); },
-    newMember: (r, role, cwd, base, tid, pi, prof) => service.newMember(r, role, cwd, base, tid, pi as BuiltPrompt | undefined, prof), recordIntegrated: (h, m, task, data) => service.consumer.applyTaskIntegration(h as Stored, m, task, data), onReleaseResult: (h, m) => service.consume(h as Stored, m), runtime: () => service.searchRuntime })))(this);
+    prepareChallengers: (h, launch) => service.launcher.prepareChallengers(h as Stored, launch), recordIntegrated: (h, m, task, data) => service.consumer.applyTaskIntegration(h as Stored, m, task, data), onReleaseResult: (h, m) => service.consume(h as Stored, m), runtime: () => service.searchRuntime })))(this);
   private readonly stopBackoff = new StopRefusalBackoff(); private reconciledAt = 0; private activeSessionCount = 0;
   constructor(private readonly config: Config, private readonly key: Buffer, private readonly manager: Manager, private readonly startInProject: StartInProject, private readonly linear?: LinearService, private readonly titler?: Pick<Readings, "requestTitle">, private readonly options?: TeamServiceOptions) {
     this.memberWork = new SpriteMemberWork(options?.sprites, run => this.prefixFor(run), config.teams?.retention?.memberMinutes, options?.now, this.retentionHost());

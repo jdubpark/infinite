@@ -6,10 +6,12 @@ import { checkLabel } from "./objective-digest.js";
 import { rebuildVersion } from "./objective-record.js";
 import { readSearchPins, searchPinsHold, type SearchCriterion, type SearchPins } from "./team-search-pins.js";
 import { familyOf } from "./permission-families.js";
+import { spareAttempts } from "./routing-rules.js";
 import {
   admit,
   isOpen,
   outcomeSource,
+  pendingChallengers,
   searchPolicy,
   step,
   type Admission,
@@ -24,7 +26,7 @@ import {
   type SearchState,
   type TeamSearch,
 } from "./search-engine.js";
-import { coversPoint, eligibleImplementers, memberLimit, profileSupportsTrack, type TeamCommand, type TeamMember, type TeamModelProfile, type TeamRun, type TeamTask } from "./team-types.js";
+import { coversPoint, eligibleImplementers, profileSupportsTrack, type TeamCommand, type TeamMember, type TeamModelProfile, type TeamRun, type TeamTask } from "./team-types.js";
 import { teamPathAllowed } from "./team-workspace.js";
 import type { Config, Provider } from "./types.js";
 
@@ -343,6 +345,21 @@ export class TeamSearchRuntime {
     return this.host.startCandidateIds(run, task).flatMap(id => eligible.filter(profile => profile.id === id));
   }
 
+  pendingChallengerProfiles(holder: SearchHolder, search: SearchState, task: TeamTask): TeamModelProfile[] {
+    const { run } = holder;
+    const primary = run.members.find(member => member.memberId === task.memberId);
+    if (run.replay || run.stopReason || this.hasPausedBrake(run.projectId) || this.currentTask(run, search) !== task ||
+        task.status !== "running" || task.risk === "elevated" || !primary || primary.role !== "implementer" || primary.runId !== run.id ||
+        primary.memberId !== search.contestants[0]?.memberId || primary.modelProfile?.id !== search.contestants[0]?.profileId ||
+        primary.baseCommit !== search.baseCommit || search.contestants.length !== 1 || search.base?.result !== "fail-check") return [];
+    const target = this.resolveTaskCriterion(holder, task);
+    if (!target || target.shared || target.owned || target.criterion.id !== search.criterionId ||
+        target.criterion.check.kind !== "command" || target.criterion.check.command !== search.command) return [];
+    const profiles = this.challengerProfiles(run, task);
+    const selected = pendingChallengers(search, this.buildRunView(run, search, task, profiles));
+    return selected.map(id => profiles.find(profile => profile.id === id)!);
+  }
+
   refuseChallengerLaunch(holder: SearchHolder, member: TeamMember): boolean {
     const { run } = holder;
     const search = this.findMemberSearch(run, member.memberId, "live");
@@ -359,17 +376,18 @@ export class TeamSearchRuntime {
     return true;
   }
 
-  private buildRunView(run: TeamRun, current: SearchState, task: TeamTask | undefined): RunView {
+  private buildRunView(run: TeamRun, current: SearchState, task: TeamTask | undefined, profiles?: TeamModelProfile[]): RunView {
     const policy = this.policyFor(run);
     const championId = current.contestants[0]?.memberId;
     const champion = run.members.find(item => item.memberId === championId);
     const championFamily = champion?.modelProfile ? familyOf(champion.modelProfile) : undefined;
-    const candidates = () => task ? this.challengerProfiles(run, task).map(profile => ({
+    const candidates = () => task ? (profiles ?? this.challengerProfiles(run, task)).map(profile => ({
       profileId: profile.id, family: familyOf(profile), limited: false,
     })) : [];
     const activeWorkers = this.host.activeWorkerCount(run);
-    const spareWorkerSlots = Math.max(0, run.parallelism - activeWorkers);
-    const spareAttempts = Math.max(0, memberLimit(run) - run.members.length);
+    const ready = run.tasks.filter(item => item.status === "pending" &&
+      item.dependsOn.every(id => run.tasks.some(other => other.id === id && other.status === "integrated")));
+    const spareWorkerSlots = Math.max(0, run.parallelism - activeWorkers - ready.length);
 
     return {
       now: this.host.now(),
@@ -381,7 +399,7 @@ export class TeamSearchRuntime {
       get candidates() { return candidates(); },
       spareWorkerSlots,
       freeSessionSlots: Math.max(0, this.host.freeSessionSlots()),
-      spareAttempts,
+      spareAttempts: spareAttempts(run),
       widened: this.widenedHistory(run.projectId),
     };
   }

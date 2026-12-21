@@ -89,7 +89,7 @@ async function fixture(t: TestContext, mode: SearchState["mode"] = "live", integ
     config, memberWork: new SpriteMemberWork(), closed: false, nowMs, prefixFor: () => config.teams?.commandPrefix,
     get manager(): never { return unexpected(); },
     currentDate: () => new Date(), limited: () => new Set(), startCandidateIds: () => [],
-    stopped: unexpected, pauseRun: unexpected, newMember: unexpected,
+    stopped: unexpected, pauseRun: unexpected, prepareChallengers: unexpected,
     operation: (_holder, _kind, perform, complete) => {
       integrations.push(integrationState(workspace));
       void perform(new AbortController().signal).then(complete).catch(error => events.emit("error", error));
@@ -553,6 +553,7 @@ async function challengerFixture(t: TestContext, fault?: "failure" | "edit" | "w
   f.run.parallelism = f.run.parallelismCeiling = 2;
   f.run.lineup = structuredClone(limitLineup);
   f.run.lineup.implementers[1]!.model = "gpt-6-luna";
+  config.agents = { codex: { command: "codex", args: [] }, claude: { command: "claude", args: [] } };
   f.run.routing = pinRouting({ mode: "auto", maxExploreShare: 0 }, "autonomous", f.run.lineup, f.run.createdAt);
   if (fault === "prefix") {
     config.teams!.commandPrefix = sameAccountPrefix(root);

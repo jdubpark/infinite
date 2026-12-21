@@ -1,16 +1,17 @@
 import { randomUUID } from "node:crypto";
-import { rm } from "node:fs/promises";
 import { constants } from "node:os";
-import { basename, join } from "node:path";
+import { basename } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { GATE_SETUP_MINUTES, isOpen, type GateOutcome, type SearchState } from "./search-engine.js";
 import { commandDigest } from "./objective-input.js";
 import { readSearchPins, searchPinsHold, type SearchPins } from "./team-search-pins.js";
-import { commitId, teamRunDirectory } from "./team-kernel.js";
+import { activeTeamRun, commitId, teamRunDirectory } from "./team-kernel.js";
+import type { ChallengerLaunch } from "./team-launcher.js";
 import { newWitness, operationCensus, readProcessTable, recordCommand, type ProcessIdentity, type ProcessWitness } from "./process-census.js";
 import { ANCHOR_SETTLE_MS } from "./team-command-fence.js";
 import type { SearchHost, SearchHolder, TeamSearchRuntime } from "./team-search-runtime.js";
-import type { TeamCommand, TeamMember, TeamModelProfile, TeamReport, TeamRun, TeamTask } from "./team-types.js";
+import type { TeamCommand, TeamMember, TeamReport, TeamRun, TeamTask } from "./team-types.js";
 import type { Config, Provider } from "./types.js";
 import type { Manager } from "./manager.js";
 import type { SpriteMemberWork } from "./sprites/member-work.js";
@@ -25,7 +26,6 @@ import {
   TeamError,
   captureMemberResult,
   integrateMemberResult,
-  prepareMemberWorkspace,
   prepareVerificationWorkspace,
   teamCommand,
   teamGitArgs,
@@ -63,7 +63,7 @@ export interface TeamSearchServiceAdapter {
     sourceWorkspace?: "member" | "integration",
   ): void;
   pauseRun(holder: SearchHolder, reason: string): void;
-  newMember(run: TeamRun, role: TeamMember["role"], cwd: string, baseCommit: string, taskId?: string, promptInput?: unknown, pinnedProfile?: TeamModelProfile): TeamMember;
+  prepareChallengers(holder: SearchHolder, launch: ChallengerLaunch): void;
   recordIntegrated(
     holder: SearchHolder,
     member: TeamMember,
@@ -383,77 +383,58 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
     },
 
     startChallengers(holder, search, task, launch, profiles, baseCommit) {
-      const run = holder.run;
-      const prefix = adapter.prefixFor(run);
+      const { run } = holder;
+      const { revision, workspace } = run;
+      const { id, command, criterionId, decisionKey } = search;
+      const primary = search.contestants[0]?.memberId;
       const launchKey = `${searchKey(holder, search)}:${launch}`;
+      if (challengerControllers.has(launchKey)) return;
       const controller = new AbortController();
       const untrack = track(searchKey(holder, search), controller);
       challengerControllers.set(launchKey, controller);
-
-      void (async () => {
-        const prepared: { profile: TeamModelProfile; cwd: string }[] = [];
-        const cleanupPrepared = async (extraPath?: string) => {
-          if (run.replay) return;
-          for (const item of prepared) await rm(item.cwd, { recursive: true, force: true }).catch(() => {});
-          if (extraPath) await rm(extraPath, { recursive: true, force: true }).catch(() => {});
-        };
+      const release = () => {
+        untrack();
+        if (challengerControllers.get(launchKey) === controller) challengerControllers.delete(launchKey);
+      };
+      controller.signal.addEventListener("abort", release, { once: true });
+      const original = structuredClone(profiles);
+      const pending = () => run.searches?.find(item => item.id === id && item.launches === launch && item.pending &&
+        item.baseCommit === baseCommit && item.command === command && item.criterionId === criterionId &&
+        item.decisionKey === decisionKey && item.contestants[0]?.memberId === primary);
+      const eligible = () => {
+        const current = pending();
+        if (!current || adapter.closed || controller.signal.aborted || adapter.isHalted(holder) || !activeTeamRun(run.status) ||
+            holder.run !== run || run.revision !== revision || run.workspace !== workspace) return [];
+        return adapter.runtime().pendingChallengerProfiles(holder, current, task)
+          .filter(profile => original.some(requested => isDeepStrictEqual(requested, profile)));
+      };
+      const complete = (members: TeamMember[]) => {
+        release();
+        if (adapter.closed || !pending()) return;
+        const challengers = members.map(member => ({ memberId: member.memberId, profileId: member.modelProfile!.id }));
+        adapter.runtime().dispatchEvent(holder, id, { kind: "started", launch, challengers });
+      };
+      const prepare = () => {
+        if (adapter.closed || controller.signal.aborted || !pending()) return release();
+        if (adapter.isPending(holder)) return scheduleDeferred(holder, search, prepare);
         try {
-          for (const profile of profiles) {
-            if (controller.signal.aborted || adapter.closed) break;
-            const dirId = randomUUID();
-            const candidatePath = join(run.workspace, "..", "members", dirId);
-            try {
-              const cwd = run.replay
-                ? run.workspace
-                : await prepareMemberWorkspace(run.workspace, dirId, baseCommit, prefix, controller.signal);
-              if (controller.signal.aborted || adapter.closed) {
-                if (!run.replay) await rm(cwd, { recursive: true, force: true }).catch(() => {});
-                break;
-              }
-              prepared.push({ profile, cwd });
-            } catch {
-              if (!run.replay) await rm(candidatePath, { recursive: true, force: true }).catch(() => {});
-            }
-          }
-          if (controller.signal.aborted || adapter.closed) {
-            await cleanupPrepared();
-            return;
-          }
-          await adapter.enqueue(run.id, () => {
-            if (adapter.closed || controller.signal.aborted) {
-              void cleanupPrepared();
-              return;
-            }
-            const challengers: { memberId: string; profileId: string }[] = [];
-            const allowed = adapter.runtime().challengerProfiles(run, task);
-            for (const item of prepared) {
-              const profile = allowed.find(profile => profile.id === item.profile.id);
-              if (!profile) {
-                if (!run.replay) void rm(item.cwd, { recursive: true, force: true }).catch(() => {});
-                continue;
-              }
-              try {
-                if (!run.replay) adapter.assertRunPath(holder, item.cwd);
-                const member = adapter.newMember(run, "implementer", item.cwd, baseCommit, task.id, undefined, profile);
-                run.members.push(member);
-                challengers.push({ memberId: member.memberId, profileId: item.profile.id });
-              } catch {
-                if (!run.replay) void rm(item.cwd, { recursive: true, force: true }).catch(() => {});
-              }
-            }
-            adapter.runtime().dispatchEvent(holder, search.id, { kind: "started", launch, challengers });
-          });
-        } finally {
-          untrack();
-          if (challengerControllers.get(launchKey) === controller) challengerControllers.delete(launchKey);
+          adapter.prepareChallengers(holder, { task, baseCommit, signal: controller.signal, eligible, complete });
+        } catch (error) {
+          release();
+          adapter.block(holder, error);
         }
-      })().catch(() => {});
+      };
+      void adapter.enqueue(run.id, prepare).catch(release);
     },
 
     cancelChallengerLaunch(holder, search, launch) {
       const key = `${searchKey(holder, search)}:${launch}`;
       challengerControllers.get(key)?.abort();
-      challengerControllers.delete(key);
+      void adapter.enqueue(holder.run.id, () => {
+        const current = holder.run.searches?.find(item => item.id === search.id);
+        if (!adapter.closed && current?.pending && current.launches === launch)
+          adapter.runtime().dispatchEvent(holder, search.id, { kind: "started", launch, challengers: [] });
+      }).catch(() => {});
     },
 
     stopMember(holder, member, reason) {

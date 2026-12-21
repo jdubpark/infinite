@@ -659,14 +659,14 @@ export class TeamConsumer {
     const carriedFrom = member.role === "integrator" && !run.replay && recovery?.status === "replanning" && recovery.revision === run.revision && !recovery.integratedHeadCommit &&
       recovery.baseHeadCommit === member.baseCommit && member.baseCommit === run.baseCommit ? recovery.carriedFromHeadCommit : undefined;
     this.host.operation(stored, "result", async signal => {
-      const commit = await captureMemberResult(member.cwd, member.baseCommit, member.role === "implementer" ? task!.paths : run.goal?.allowedPaths, this.host.prefixFor(run), signal);
+      const measureSearch = Boolean(member.role === "implementer" && task && !run.replay && this.host.searchRuntime?.findOpenMemberSearch(run, member.memberId, "measure"));
+      const commit = await captureMemberResult(member.cwd, member.baseCommit, member.role === "implementer" ? task!.paths : run.goal?.allowedPaths, this.host.prefixFor(run), signal, { retainForSearch: measureSearch });
       let head = commit ? (run.replay ? commit : await integrateMemberResult(run.workspace, member.cwd, commit, this.host.prefixFor(run), signal)) : run.headCommit!;
       if (carriedFrom && commit) {
         const recorded = await recordCarriedMerge({ workspace: run.workspace, reviewedHead: carriedFrom, baseHead: run.baseCommit, integratedHead: head, branch: run.branch, prefix: this.host.prefixFor(run), signal });
         head = recorded.head;
         if (!recorded.merged) this.host.event(stored, "The integrated head could not be recorded as a merge of the new base into the reviewed head, so it publishes to a sibling branch and an open pull request cannot move to it by fast-forward.");
       }
-      const measureSearch = Boolean(member.role === "implementer" && task && !run.replay && this.host.searchRuntime?.findOpenMemberSearch(run, member.memberId, "measure"));
       return collectIntegrationData(run, member, commit, head, {
         hasTask: Boolean(task),
         needTree: measureSearch,

@@ -606,6 +606,7 @@ export class TeamRetention {
         for (const member of run.members) {
           const anotherMemberSharesWorkspace = run.members.some(candidate => candidate !== member && candidate.cwd === member.cwd);
           if (stored.pending?.source?.cwd === member.cwd || anotherMemberSharesWorkspace) continue;
+          if (run.searches?.some(search => isOpen(search) && search.contestants.some(item => item.memberId === member.memberId))) continue;
           if (!member.workspaceRemovedAt) {
             const integratedAt = this.memberIntegratedAt(stored, member);
             if (!integratedAt || now - Date.parse(integratedAt) < memberRetentionMs) continue;
@@ -645,6 +646,7 @@ export class TeamRetention {
       }
 
       if (this.host.needsPublication(stored)) this.host.startPublication(stored);
+      if (run.searches?.some(isOpen)) return;
       if (run.workspaceRemovedAt) {
         if (filesystemEntryExists(runDirectory)) {
           if (!this.removalBackoffActive(retention, "workspaces", now)) removeRunInBackground(run.workspaceRemovedAt);

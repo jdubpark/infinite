@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
-import type { GateOutcome } from "./search-engine.js";
+import { isOpen, type GateOutcome, type SearchState } from "./search-engine.js";
+import { commitId, teamRunDirectory } from "./team-kernel.js";
+import { newWitness, operationCensus, readProcessTable, type ProcessIdentity } from "./process-census.js";
 import type { SearchHost, SearchHolder, TeamSearchRuntime } from "./team-search-runtime.js";
 import type { TeamCommand, TeamMember, TeamModelProfile, TeamReport, TeamRun, TeamTask } from "./team-types.js";
 import type { Config, Provider } from "./types.js";
@@ -10,6 +12,11 @@ import type { SpriteMemberWork } from "./sprites/member-work.js";
 import { collectIntegrationData } from "./team-consumer.js";
 import {
   assertMemberReadOnly,
+  assertSearchMemberWorkspace,
+  checkoutVerificationCandidate,
+  CommandStopUnconfirmed,
+  removeVerificationWorkspace,
+  TeamError,
   captureMemberResult,
   integrateMemberResult,
   prepareMemberWorkspace,
@@ -69,54 +76,70 @@ export interface TeamSearchServiceAdapter {
   runtime(): TeamSearchRuntime;
 }
 
+function searchAssignment(run: TeamRun, search: SearchState, memberId: string) {
+  const searches = run.searches?.filter(item => item.id === search.id) ?? [];
+  const current = searches[0];
+  const members = run.members.filter(item => item.memberId === memberId);
+  const member = members[0];
+  const contestants = current?.contestants.filter(item => item.memberId === memberId) ?? [];
+  const contestant = contestants[0];
+  const tasks = run.tasks.filter(item => item.id === search.decisionKey && item.revision === run.revision);
+  const task = tasks[0];
+  if (searches.length !== 1 || !current || !isOpen(current) || current.baseCommit !== search.baseCommit || current.decisionKey !== search.decisionKey ||
+      tasks.length !== 1 || !task || members.length !== 1 || !member || member.runId !== run.id || member.revision !== run.revision ||
+      member.role !== "implementer" || member.taskId !== task.id || member.baseCommit !== current.baseCommit || member.workspaceRemovedAt ||
+      contestants.length !== 1 || !contestant || contestant.left || contestant.gate)
+    throw new TeamError(409, "invalid-search-member", "The search member no longer matches its assignment.");
+  return { member, contestant, task, current };
+}
+
+function gateCandidate(run: TeamRun, search: SearchState, memberId: string, commit: string) {
+  const { member, contestant, task, current } = searchAssignment(run, search, memberId);
+  const tree = contestant.tree;
+  if (!contestant.captured || contestant.commit !== commit || !tree || !commitId.test(tree) ||
+      current.mode === "measure" && (task.status !== "integrated" || task.memberId !== memberId || task.commit !== commit))
+    throw new TeamError(409, "invalid-search-result", "The gate needs the original captured member result.");
+  return { cwd: member.cwd, tree };
+}
+
+const searchKey = (holder: SearchHolder, search: SearchState) => JSON.stringify([holder.run.id, search.id]);
+
 export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchHost {
   const gateControllers = new Map<string, AbortController>();
   const challengerControllers = new Map<string, AbortController>();
-  const runControllers = new Map<string, Set<AbortController>>();
-  const deferredTimers = new Map<string, Set<NodeJS.Timeout>>();
+  const controllers = new Map<string, Set<AbortController>>();
 
-  const track = (runId: string, controller: AbortController): (() => void) => {
-    let set = runControllers.get(runId);
-    if (!set) {
-      set = new Set();
-      runControllers.set(runId, set);
-    }
+  const track = (key: string, controller: AbortController) => {
+    const set = controllers.get(key) ?? new Set<AbortController>();
+    controllers.set(key, set);
     set.add(controller);
     return () => {
-      set!.delete(controller);
-      if (set!.size === 0) runControllers.delete(runId);
+      set.delete(controller);
+      if (!set.size && controllers.get(key) === set) controllers.delete(key);
     };
   };
 
-  const scheduleDeferred = (runId: string, fn: () => void) => {
-    let timers = deferredTimers.get(runId);
-    if (!timers) {
-      timers = new Set();
-      deferredTimers.set(runId, timers);
-    }
+  const scheduleDeferred = (holder: SearchHolder, search: SearchState, fn: () => void) => {
+    const controller = new AbortController();
+    const untrack = track(searchKey(holder, search), controller);
     const timer = setTimeout(() => {
-      timers!.delete(timer);
-      if (timers!.size === 0) deferredTimers.delete(runId);
-      if (adapter.closed) return;
-      void adapter.enqueue(runId, () => {
-        if (!adapter.closed) fn();
-      }).catch(() => {});
+      void adapter.enqueue(holder.run.id, () => {
+        if (!adapter.closed && !controller.signal.aborted) fn();
+      }).catch(() => {}).finally(untrack);
     }, 50);
     timer.unref();
-    timers.add(timer);
+    controller.signal.addEventListener("abort", () => { clearTimeout(timer); untrack(); }, { once: true });
   };
 
-  const abortRun = (runId: string) => {
-    const controllers = runControllers.get(runId);
-    if (controllers) {
-      for (const controller of [...controllers]) controller.abort();
-      runControllers.delete(runId);
-    }
-    const timers = deferredTimers.get(runId);
-    if (timers) {
-      for (const timer of timers) clearTimeout(timer);
-      deferredTimers.delete(runId);
-    }
+  const abortSearch = (key: string) => {
+    const active = controllers.get(key);
+    controllers.delete(key);
+    if (active) for (const controller of active) controller.abort();
+  };
+
+  const abandonCandidate = (holder: SearchHolder, search: SearchState) => {
+    adapter.event(holder, "The host could not verify the captured member commit. It abandoned the search.");
+    adapter.runtime().dispatchEvent(holder, search.id, { kind: "halt", reason: "block" });
   };
 
   const setupCommandFor = (run: TeamRun): TeamCommand | undefined => {
@@ -137,17 +160,15 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
     isExploratoryStart: adapter.isExploratoryStart ? (run, task) => adapter.isExploratoryStart!(run, task) : undefined,
 
     close() {
-      for (const controller of gateControllers.values()) controller.abort();
+      for (const key of controllers.keys()) abortSearch(key);
       gateControllers.clear();
-      for (const controller of challengerControllers.values()) controller.abort();
       challengerControllers.clear();
-      for (const runId of [...runControllers.keys(), ...deferredTimers.keys()]) abortRun(runId);
     },
 
     runCheckCommand(holder, search, command, commit, memberId) {
       const controller = new AbortController();
-      const untrack = track(holder.run.id, controller);
-      const key = `${search.id}:${memberId ?? "base"}`;
+      const untrack = track(searchKey(holder, search), controller);
+      const key = `${searchKey(holder, search)}:${memberId ?? "base"}`;
       gateControllers.get(key)?.abort();
       gateControllers.set(key, controller);
       const run = holder.run;
@@ -157,96 +178,121 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
       const setup = setupCommandFor(run);
 
       void (async () => {
+        const { workspace } = run, { baseCommit } = search;
+        const root = teamRunDirectory(workspace);
+        let earlier: ProcessIdentity[] | undefined;
+        let destination: string | undefined;
         let outcome: GateOutcome = "fail";
-        let stage: "setup" | "command" = "setup";
+        let stage: "identity" | "setup" | "command" = "identity";
+        let blocked: unknown;
         try {
-          adapter.assertRunPath(holder, run.workspace);
-          const verification = await prepareVerificationWorkspace(run.workspace, randomUUID(), commit, prefix, controller.signal);
+          adapter.assertRunPath(holder, workspace);
+          const candidate = memberId === undefined ? undefined : gateCandidate(run, search, memberId, commit);
+          if (!candidate && commit !== baseCommit)
+            throw new TeamError(409, "invalid-search-base", "The gate needs the recorded search base.");
+          earlier = (await readProcessTable()).rows.map(({ pid, start }) => ({ pid, start }));
+          const verification = await prepareVerificationWorkspace(workspace, randomUUID(), baseCommit, prefix, controller.signal, path => {
+            adapter.assertRunPath(holder, path);
+            destination = path;
+          });
           adapter.assertRunPath(holder, verification.workspace);
+          if (candidate) {
+            adapter.assertRunPath(holder, candidate.cwd);
+            await assertSearchMemberWorkspace(root, candidate.cwd, prefix, controller.signal);
+            await checkoutVerificationCandidate(verification, candidate.cwd, commit, candidate.tree, prefix, controller.signal);
+          }
+          const execute = async (step: TeamCommand) => {
+            const result = await teamOperationCommand(step, verification.workspace, controller.signal, timeoutMs, prefix);
+            if (result.leftover) throw new CommandStopUnconfirmed(result.output, result.exitCode);
+            return result;
+          };
+          stage = "setup";
           if (setup) {
-            const setupResult = await teamOperationCommand(setup, verification.workspace, controller.signal, timeoutMs, prefix);
-            if (setupResult.interrupted) {
-              outcome = "timeout";
-            } else if (setupResult.exitCode !== 0) {
-              outcome = "setup-failed";
-            } else {
-              if (!controller.signal.aborted) await assertMemberReadOnly(verification.workspace, commit, prefix, controller.signal, "setup");
+            const result = await execute(setup);
+            if (result.interrupted) outcome = "timeout";
+            else if (result.exitCode !== 0) outcome = "setup-failed";
+            else {
+              await assertMemberReadOnly(verification.workspace, commit, prefix, controller.signal, "setup");
               stage = "command";
             }
-          } else {
-            stage = "command";
-          }
+          } else stage = "command";
           if (stage === "command" && !controller.signal.aborted) {
-            const result = await teamOperationCommand(command, verification.workspace, controller.signal, timeoutMs, prefix);
+            const result = await execute(command);
             outcome = result.interrupted ? "timeout" : result.exitCode === 0 ? "pass" : "fail";
             if (!controller.signal.aborted) await assertMemberReadOnly(verification.workspace, commit, prefix, controller.signal, "verification");
           }
-        } catch {
-          outcome = controller.signal.aborted ? "timeout" : stage === "setup" ? "setup-failed" : "fail";
+        } catch (error) {
+          if (error instanceof CommandStopUnconfirmed) blocked = error;
+          outcome = controller.signal.aborted ? "timeout" : stage === "command" ? "fail" : "setup-failed";
         } finally {
-          untrack();
-          if (gateControllers.get(key) === controller) gateControllers.delete(key);
+          if (destination && !blocked) {
+            try {
+              adapter.assertRunPath(holder, destination);
+              const census = await operationCensus(newWitness(), destination, prefix, earlier);
+              if (!census.ok || census.findings.length) throw new CommandStopUnconfirmed("");
+              await removeVerificationWorkspace(root, destination, prefix);
+            } catch (error) { blocked = error; }
+          }
         }
-        if (controller.signal.aborted || adapter.closed) return;
+        if (adapter.closed || controller.signal.aborted && !blocked) return;
         const ms = Math.max(0, adapter.nowMs() - started);
         await adapter.enqueue(run.id, () => {
-          if (!adapter.closed && !controller.signal.aborted) {
-            adapter.runtime().onGateCompleted(holder, search.id, { outcome, ms, ...(memberId ? { memberId } : {}) });
-          }
+          if (adapter.closed) return;
+          if (blocked) return adapter.block(holder, blocked);
+          if (controller.signal.aborted) return;
+          if (stage === "identity" && memberId !== undefined) return abandonCandidate(holder, search);
+          adapter.runtime().onGateCompleted(holder, search.id, { outcome, ms, ...(memberId ? { memberId } : {}) });
         });
-      })().catch(() => {});
+      })().catch(() => {}).finally(() => {
+        untrack();
+        if (gateControllers.get(key) === controller) gateControllers.delete(key);
+      });
     },
 
     captureCandidate(holder, search, member, task) {
       const run = holder.run;
       const prefix = adapter.prefixFor(run);
       const controller = new AbortController();
-      const untrack = track(run.id, controller);
+      const untrack = track(searchKey(holder, search), controller);
       void (async () => {
-        let scope: "ok" | "violation" = "ok";
-        let commit = "";
-        let tree = "";
-        let empty = true;
+        const enqueue = (fn: () => void) => adapter.enqueue(run.id, () => {
+          if (!adapter.closed && !controller.signal.aborted) fn();
+        });
         try {
-          try { await adapter.memberWork.collect(holder, member, controller.signal); }
-          catch (error) {
-            if (!controller.signal.aborted && !adapter.closed) await adapter.enqueue(run.id, () => {
-              if (!controller.signal.aborted && !adapter.closed) adapter.block(holder, error, member);
-            });
-            return;
-          }
-          const captured = await captureMemberResult(member.cwd, member.baseCommit, task.paths, prefix, controller.signal);
+          const assignment = searchAssignment(run, search, member.memberId);
+          if (assignment.member !== member || assignment.task !== task) return enqueue(() => abandonCandidate(holder, search));
+          adapter.assertRunPath(holder, member.cwd);
+          await assertSearchMemberWorkspace(teamRunDirectory(run.workspace), member.cwd, prefix, controller.signal);
+        } catch {
+          return enqueue(() => abandonCandidate(holder, search));
+        }
+        try { await adapter.memberWork.collect(holder, member, controller.signal); }
+        catch (error) { return enqueue(() => adapter.block(holder, error, member)); }
+        let scope: "ok" | "violation" = "ok";
+        let commit = "", tree = "";
+        try {
+          const captured = await captureMemberResult(member.cwd, member.baseCommit, task.paths, prefix, controller.signal, { retainForSearch: true });
           if (captured && !controller.signal.aborted) {
             const rev = await teamCommand({ command: "git", args: teamGitArgs(member.cwd, ["rev-parse", "--verify", `${captured}^{tree}`]) }, member.cwd, controller.signal, 30000, prefix);
-            const resolvedTree = rev.exitCode === 0 && !rev.interrupted && !rev.truncated ? rev.stdout.trim() : "";
-            if (!resolvedTree) {
-              scope = "violation";
-            } else {
-              commit = captured;
-              tree = resolvedTree;
-              empty = false;
-            }
+            if (rev.exitCode !== 0 || rev.interrupted || rev.truncated || !commitId.test(rev.stdout.trim()))
+              return enqueue(() => abandonCandidate(holder, search));
+            commit = captured;
+            tree = rev.stdout.trim();
           }
-        } catch {
+        } catch (error) {
+          if (!(error instanceof TeamError && error.code === "task-scope-violation")) return enqueue(() => abandonCandidate(holder, search));
           scope = "violation";
-        } finally {
-          untrack();
         }
-        if (controller.signal.aborted || adapter.closed) return;
-        await adapter.enqueue(run.id, () => {
-          if (!adapter.closed && !controller.signal.aborted) {
-            adapter.runtime().onMemberCaptured(holder, search.id, { memberId: member.memberId, commit, tree, scope, empty });
-          }
-        });
-      })().catch(() => {});
+        return enqueue(() => adapter.runtime().onMemberCaptured(holder, search.id, { memberId: member.memberId, commit, tree, scope, empty: !commit }));
+      })().catch(() => {}).finally(untrack);
     },
 
     startChallengers(holder, search, task, launch, profiles, baseCommit) {
       const run = holder.run;
       const prefix = adapter.prefixFor(run);
-      const launchKey = `${search.id}:${launch}`;
+      const launchKey = `${searchKey(holder, search)}:${launch}`;
       const controller = new AbortController();
-      const untrack = track(run.id, controller);
+      const untrack = track(searchKey(holder, search), controller);
       challengerControllers.set(launchKey, controller);
 
       void (async () => {
@@ -309,8 +355,8 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
       })().catch(() => {});
     },
 
-    cancelChallengerLaunch(_holder, search, launch) {
-      const key = `${search.id}:${launch}`;
+    cancelChallengerLaunch(holder, search, launch) {
+      const key = `${searchKey(holder, search)}:${launch}`;
       challengerControllers.get(key)?.abort();
       challengerControllers.delete(key);
     },
@@ -336,19 +382,7 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
     },
 
     stopOperations(holder, search) {
-      for (const [key, controller] of gateControllers.entries()) {
-        if (key.startsWith(`${search.id}:`)) {
-          controller.abort();
-          gateControllers.delete(key);
-        }
-      }
-      for (const [key, controller] of challengerControllers.entries()) {
-        if (key.startsWith(`${search.id}:`)) {
-          controller.abort();
-          challengerControllers.delete(key);
-        }
-      }
-      abortRun(holder.run.id);
+      abortSearch(searchKey(holder, search));
     },
 
     integrateWinner(holder, search, member, task) {
@@ -358,7 +392,7 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
       if (!commit) return;
       const prefix = adapter.prefixFor(run);
       const controller = new AbortController();
-      const untrack = track(run.id, controller);
+      const untrack = track(searchKey(holder, search), controller);
 
       const runIntegration = () => {
         if (adapter.closed || controller.signal.aborted || adapter.isHalted(holder)) {
@@ -366,7 +400,7 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
           return;
         }
         if (adapter.isPending(holder)) {
-          scheduleDeferred(run.id, runIntegration);
+          scheduleDeferred(holder, search, runIntegration);
           return;
         }
         run.status = "integrating";
@@ -399,14 +433,14 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
       runIntegration();
     },
 
-    releaseChampion(holder, _search, member, task, state, reason) {
+    releaseChampion(holder, search, member, task, state, reason) {
       adapter.event(holder, `Search ${state} (${reason}); continuing with primary task path for ${member.title}.`);
       if (member.report?.kind === "result") {
         const releaseResult = () => {
           if (adapter.closed || adapter.isHalted(holder)) return;
           if (task.status === "integrated") return;
           if (adapter.isPending(holder)) {
-            scheduleDeferred(holder.run.id, releaseResult);
+            scheduleDeferred(holder, search, releaseResult);
             return;
           }
           adapter.onReleaseResult(holder, member);

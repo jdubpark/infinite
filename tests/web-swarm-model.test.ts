@@ -168,13 +168,16 @@ test("live and quiet", () => {
       team("api", { status: "merged", createdAt: iso(90 * HOUR), members: [member("old", { status: "stopped", lastActivityAt: iso(80 * HOUR) })] }),
     ],
   }));
-  assert.equal(model.live.length, 0);
-  assert.deepEqual(model.quiet.map(swarm => swarm.id), ["checkout-v2"]);
-  assert.equal(findUnit(model, "checkout-v2")?.agents.length, 0);
+  assert.deepEqual(model.live.map(swarm => swarm.id), ["checkout-v2"]);
+  assert.deepEqual(model.quiet, []);
+  const open = findUnit(model, "checkout-v2");
+  assert.equal(open?.live, true);
+  assert.equal(open?.agents.length, 1);
+  assert.equal(open?.agents[0].state, "stopped");
   assert.equal(model.quietOlder, 1);
 
   const many = buildSwarm(input({
-    teams: Array.from({ length: 14 }, (_, index) => team(`run-${index}`, { status: "blocked", createdAt: iso(HOUR + index * 60_000) })),
+    teams: Array.from({ length: 14 }, (_, index) => team(`run-${index}`, { status: "cancelled", createdAt: iso(HOUR + index * 60_000) })),
   }));
   assert.equal(many.quiet.length, 12);
   assert.equal(many.quietOlder, 2);
@@ -256,6 +259,97 @@ test("missions", () => {
   assert.deepEqual(swarm?.ghosts.map(ghost => [ghost.title, ghost.after]), [["Web", ["API"]], ["Mobile", ["Schema"]]]);
   assert.equal(model.live.find(item => item.id === "T-orphan")?.kind, "team");
   assert.equal(findAgent(model, "s-coord")?.role, "MC");
+});
+
+test("a blocked run stays live after every member stopped and keeps its owner decision", () => {
+  const model = buildSwarm(input({
+    teams: [team("stuck", {
+      status: "blocked", reason: "R1", createdAt: iso(120 * HOUR), lastActivityAt: iso(100 * HOUR),
+      members: [member("m1", { status: "stopped" })],
+      decisions: [{ id: "d1", revision: 1 }, { id: "d-old", revision: 0 }, { id: "d-done", revision: 1, answer: "yes" }],
+    })],
+  }));
+  const swarm = model.live.find(item => item.id === "stuck");
+  const unit = findUnit(model, "stuck");
+  assert.equal(swarm?.kind, "team");
+  assert.equal(unit?.live, true);
+  assert.equal(unit?.hold, "blocked");
+  assert.equal(unit?.terminal, undefined);
+  assert.equal(unit?.waiting, 1);
+  assert.equal(swarm?.waiting, 1);
+  assert.equal(model.totals.waitingOnPerson, 1);
+  assert.equal(unit?.reason, "R1");
+  assert.deepEqual(unit?.agents.map(agent => [agent.id, agent.state]), [["m1", "stopped"]]);
+  assert.ok(!model.quiet.some(item => item.id === "stuck"));
+});
+
+test("a blocked run without an owner decision stays live and held", () => {
+  const model = buildSwarm(input({
+    teams: [team("checks", {
+      status: "blocked", reason: "R1", lastActivityAt: iso(100 * HOUR), members: [member("m1", { status: "stopped" })],
+    })],
+  }));
+  const unit = findUnit(model, "checks");
+  assert.equal(unit?.live, true);
+  assert.equal(unit?.hold, "blocked");
+  assert.equal(unit?.waiting, 0);
+  assert.equal(model.totals.waitingOnPerson, 0);
+  assert.equal(unit?.reason, "R1");
+});
+
+test("a paused run with every member stopped stays live with the host reason", () => {
+  const model = buildSwarm(input({
+    teams: [team("on-hold", { status: "paused", reason: "R4", members: [member("m1", { status: "stopped" })] })],
+  }));
+  const unit = findUnit(model, "on-hold");
+  assert.equal(unit?.live, true);
+  assert.equal(unit?.hold, "paused");
+  assert.equal(unit?.reason, "R4");
+});
+
+test("a run without a host reason has no reason field", () => {
+  const model = buildSwarm(input({ teams: [team("plain", { status: "blocked" })] }));
+  assert.equal("reason" in (findUnit(model, "plain") ?? {}), false);
+});
+
+for (const [status, terminal] of [
+  ["cancelled", "cancelled"], ["ready-for-review", "review-ready"], ["merged", "merge-reported"], ["no-change", "no-change"],
+] as const) {
+  test(`a ${status} run with stopped members is quiet`, () => {
+    const model = buildSwarm(input({
+      teams: [team("closed", {
+        status, reason: "R2", members: [member("m1", { status: "stopped" })],
+        decisions: [{ id: "d1", revision: 1 }],
+      })],
+    }));
+    const unit = findUnit(model, "closed");
+    assert.ok(!model.live.some(item => item.id === "closed"));
+    assert.equal(unit?.live, false);
+    assert.equal(unit?.terminal, terminal);
+    assert.ok(model.quiet.some(item => item.id === "closed"));
+    assert.deepEqual(unit?.agents, []);
+    assert.equal(model.totals.waitingOnPerson, 0);
+  });
+}
+
+test("a held mission with an open blocked team is live and still listed as held", () => {
+  const model = buildSwarm(input({
+    teams: [
+      team("child-blocked", { missionId: "M-1", status: "blocked", reason: "R3", members: [member("m1", { status: "stopped" })] }),
+      team("child-merged", { missionId: "M-1", status: "merged", members: [member("m2", { status: "stopped" })] }),
+    ],
+    missions: [mission("M-1", { status: "blocked", coordinator: { memberId: "c", sessionId: "s-coord", status: "stopped" } })],
+  }));
+  assert.ok(model.live.some(item => item.id === "M-1"));
+  const blocked = findUnit(model, "child-blocked");
+  assert.equal(blocked?.live, true);
+  assert.equal(blocked?.hold, "blocked");
+  assert.equal(blocked?.reason, "R3");
+  assert.equal(blocked?.waiting, 0);
+  assert.equal(findUnit(model, "child-merged")?.live, false);
+  assert.deepEqual(model.held, [{ id: "M-1", title: "M-1 title", status: "blocked" }]);
+  assert.ok(!model.quiet.some(item => item.id === "child-blocked"));
+  assert.equal(model.totals.waitingOnPerson, 0);
 });
 
 test("held missions stay reachable while live missions keep their lane", () => {

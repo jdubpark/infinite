@@ -201,8 +201,7 @@ function buildUnit(args: {
   agents.sort(byStage);
 
   const terminal = TERMINAL_BY_STATUS[team.status];
-  const working = STAGE_BY_STATUS[team.status] !== undefined || team.status === "needs-input" || team.status === "paused";
-  const live = !terminal && (working || [...agents, ...side].some(agent => LIVE_AGENT_STATES.includes(agent.state)));
+  const live = terminal === undefined;
   const active = STAGE_BY_STATUS[team.status];
   const openDecisions = team.decisions.filter(decision => decision.revision === team.revision && decision.answer === undefined).length;
   const waiting = managed ? 0 : openDecisions;
@@ -215,6 +214,7 @@ function buildUnit(args: {
     title: team.title,
     projectId: team.projectId,
     status: team.status,
+    ...(team.reason ? { reason: team.reason } : {}),
     revision: team.revision,
     reached: reachedStage(team, team.members, active),
     checks: {
@@ -238,13 +238,8 @@ function buildUnit(args: {
     waitReasons: orderWaitReasons(team.waitReasons ?? []),
   };
 
-  if (live) {
-    return { ...base, live: true, active, hold };
-  }
-  if (terminal !== undefined) {
-    return { ...base, live: false, terminal };
-  }
-  return { ...base, live: false, hold: hold ?? "blocked" };
+  if (terminal === undefined) return { ...base, live: true, active, hold };
+  return { ...base, live: false, terminal };
 }
 
 function unitWaiting(units: Unit[]): number {
@@ -352,7 +347,13 @@ export function buildSwarm(input: SwarmInput): SwarmModel {
     .sort((a, b) => rank(a) - rank(b) || timeOf(b.createdAt) - timeOf(a.createdAt) || a.id.localeCompare(b.id));
   const missionSwarms = new Map(built.filter(swarm => swarm.kind === "mission").map(swarm => [swarm.id, swarm]));
   const held = input.missions
-    .filter(mission => HELD_MISSION_STATUSES.includes(mission.status) && missionSwarms.get(mission.id)?.live === false)
+    .filter(mission => {
+      if (!HELD_MISSION_STATUSES.includes(mission.status)) return false;
+      const swarm = missionSwarms.get(mission.id);
+      if (swarm?.kind !== "mission") return false;
+      if (swarm.coordinator !== undefined && mission.coordinator?.status !== "stopped") return false;
+      return !swarm.units.some(unit => unit.live && (unit.status !== "blocked" || [...unit.agents, ...unit.side].some(agent => LIVE_AGENT_STATES.includes(agent.state))));
+    })
     .sort((a, b) => timeOf(b.createdAt) - timeOf(a.createdAt) || a.id.localeCompare(b.id))
     .map(({ id, title, status, stopReason }) => ({ id, title, status, ...(stopReason ? { stopReason } : {}) }));
 

@@ -43,6 +43,7 @@ export type SwarmTeam = {
   discovery?: { revision: number }; review?: { revision: number }; pullRequest?: unknown; deliveryReceipt?: unknown;
   permissions?: { maxDecisions: number }; permissionsRevokedAt?: string;
   permissionDecisions?: { targetSessionId: string; promptId: number; status: string }[];
+  reason?: string;
   usage?: { total: SwarmUsage; unmeasuredMembers?: number };
   workers?: { limit: number; max: number; running: number; ready: number };
   waitReasons?: SwarmWaitReason[];
@@ -115,6 +116,7 @@ type UnitBase = {
   title: string;
   projectId: string;
   status: TeamStatus;
+  reason?: string;
   revision: number;
   reached: Stage;
   checks: { passed: number; failed: number; running: number };

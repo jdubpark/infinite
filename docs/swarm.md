@@ -36,15 +36,19 @@ for wallboard use. Escape clears the selection.
 - A **unit** is one team run.
 - An **agent** is a team member, a mission coordinator, or a solo session.
 
-A unit is **live** while it works, waits for input, is paused, or still has an
-agent that is queued, working, waiting, or holding a prompt. Other runs are
-**quiet** and collapse to one row. A quiet run inside a live mission keeps its
-place in that mission. Runs of swarms with nothing live move to a quiet group,
-where each stays for 72 hours after its host-recorded `lastActivityAt`
-timestamp (falling back on legacy hosts to the latest time its agents started,
-acted, or reported, or its creation when none did), and at most 12 are shown.
-Routine no-op saves on settled runs leave both `updatedAt` and `lastActivityAt`
-unchanged. Vitals count agents of live swarms only.
+A unit is **live** until its run is cancelled, ready for review, merged, or
+has no change, even when every agent has stopped. Only those closed runs are
+**quiet** and collapse to one row. A blocked or paused run whose agents have
+all stopped stays live, so it stays on the swarm home until someone resolves
+it. A unit carries the host's run reason when the host reports one. A quiet run inside a live
+mission keeps its place in that mission. A held mission whose team is still
+open is drawn as a live mission and also stays in the held list. Runs of
+swarms with nothing live move to a quiet group, where each stays for 72 hours
+after its host-recorded `lastActivityAt` timestamp (falling back on legacy
+hosts to the latest time its agents started, acted, or reported, or its
+creation when none did), and at most 12 are shown. Routine no-op saves on
+settled runs leave both `updatedAt` and `lastActivityAt` unchanged. Vitals
+count agents of live swarms only.
 
 Rows keep their order between polls. Live swarms are ordered by creation time,
 newest first, with the solo group last. A swarm that starts waiting on a

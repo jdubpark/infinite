@@ -21,6 +21,28 @@ const nanocodeBlockers: Record<string, string> = {
   "Nanocode reviewer verification is pending.": "Nanocode reviewer verification is pending.",
   "Nanocode reviewer verification failed. Check the pinned build and its tool-free description.": "Nanocode reviewer verification failed. Check the pinned build and its tool-free description on the host.",
 };
+const wrapperBlockers: Record<string, string> = {
+  "The sudo reviewer wrapper or CLI failed verification. Check the reviewer installation.":
+    "The sudo reviewer wrapper or CLI failed verification. Check the reviewer installation on the host.",
+  "The host cannot create a reviewer turn directory. Check the reviewer work root.":
+    "The host cannot create a reviewer turn directory. Check the reviewer work root on the host.",
+  "Configure a sudo member profile for the isolated claude reviewer.":
+    "Configure a sudo member profile for the isolated Claude reviewer on the host.",
+  "Configure a sudo member profile for the isolated opencode reviewer.":
+    "Configure a sudo member profile for the isolated OpenCode reviewer on the host.",
+  "The Claude sudo reviewer launcher does not match the shipped reviewer wrapper. Install the shipped wrapper and root-owned reviewer CLI under /opt/infinite-reviewer/v1/bin.":
+    "The Claude sudo reviewer launcher does not match the shipped wrapper. Reinstall the reviewer wrapper and CLI on the host.",
+  "The Claude sudo reviewer launcher failed isolation checks. Install the shipped wrapper and root-owned reviewer CLI under /opt/infinite-reviewer/v1/bin.":
+    "The Claude sudo reviewer launcher failed isolation checks on the host.",
+  "The root-owned Claude reviewer CLI under /opt/infinite-reviewer/v1/bin is missing or has unsafe permissions.":
+    "The root-owned Claude reviewer CLI is missing or has unsafe permissions on the host.",
+  "The OpenCode sudo reviewer launcher does not match the shipped reviewer wrapper. Install the shipped wrapper and root-owned reviewer CLI under /opt/infinite-reviewer/v1/bin.":
+    "The OpenCode sudo reviewer launcher does not match the shipped wrapper. Reinstall the reviewer wrapper and CLI on the host.",
+  "The OpenCode sudo reviewer launcher failed isolation checks. Install the shipped wrapper and root-owned reviewer CLI under /opt/infinite-reviewer/v1/bin.":
+    "The OpenCode sudo reviewer launcher failed isolation checks on the host.",
+  "The root-owned OpenCode reviewer CLI under /opt/infinite-reviewer/v1/bin is missing or has unsafe permissions.":
+    "The root-owned OpenCode reviewer CLI is missing or has unsafe permissions on the host.",
+};
 const pilotBlockers = [
   "Permission pilot failed for Claude requests.",
   "Permission pilot failed for Codex requests.",
@@ -28,13 +50,24 @@ const pilotBlockers = [
   "The permission pilot evidence is incomplete.",
   "The permission pilot requires both Claude and Nanocode reviewers.",
   "Place Claude and Nanocode first in the strong reviewer list so each reviews the other family.",
+  "The latest permission pilot aborted after a reviewer failure.",
+  "The stored pilot result lacks authenticated binding and case-count evidence.",
 ];
 
 function blockerLabel(reason: unknown): string {
   if (typeof reason !== "string") return "The host reported another readiness issue.";
   if (Object.hasOwn(nanocodeBlockers, reason)) return nanocodeBlockers[reason];
+  if (Object.hasOwn(wrapperBlockers, reason)) return wrapperBlockers[reason];
   if (reason.startsWith("Run infinite permissions replay --pilot"))
     return "A permission pilot is needed. Review saved delegation on the host, then run infinite permissions replay --pilot.";
+  if (reason.startsWith("The latest permission pilot aborted after a reviewer failure"))
+    return "The latest permission pilot aborted after a reviewer failure.";
+  if (reason.startsWith("The latest replay aborted after a reviewer failure"))
+    return "The latest replay aborted after a reviewer failure.";
+  if (reason.startsWith("The stored pilot result lacks authenticated binding and case-count evidence."))
+    return "The stored pilot result lacks authenticated binding and case-count evidence.";
+  if (reason.startsWith("The stored replay result lacks authenticated binding and case-count evidence."))
+    return "The stored replay result lacks authenticated binding and case-count evidence.";
   const pilotBlocker = pilotBlockers.find(prefix => reason.startsWith(prefix));
   if (pilotBlocker) return pilotBlocker;
   if (reason === "No light profile is configured. Set permissionAgent.light, or teams.lineup.permissionReviewer.")
@@ -60,10 +93,12 @@ export function PermissionAgentStatus({ status, loading, stale }: { status: Perm
     <Text style={t.note}>{loading ? "Loading permission agent status…" : "Permission agent status is unavailable."}</Text>
   </Section>;
 
-  const { readiness, replay, workspaces, agent } = status;
+  const { readiness, replay, workspaces, agent, savedProjectGrants } = status;
   const blockers = readiness?.ready === false && Array.isArray(readiness.reasons) ? [...new Set(readiness.reasons.map(blockerLabel))] : [];
   const readyLabel = readiness ? (readiness.ready ? "Ready" : "Blocked") : "Unavailable";
   const agentLabel = agent === "active" ? "Active" : agent === "inactive" ? "Inactive" : "Unknown";
+  const visibleDelegated = workspaces.some(workspace => workspace.state === "delegated" || workspace.state === "partly-delegated");
+  const hasSavedGrants = visibleDelegated || (typeof savedProjectGrants === "number" && savedProjectGrants > 0);
 
   return <Section title="Permission agent">
     {stale ? <Text style={t.warning} accessibilityLiveRegion="polite">Showing the last received permission status{status.rates ? " and decision rates" : ""}.</Text> : null}
@@ -73,27 +108,35 @@ export function PermissionAgentStatus({ status, loading, stale }: { status: Perm
     {readiness?.ready === false && blockers.length === 0 ? <Text style={t.note}>The host reported no reason for the block.</Text> : null}
     {stale ? <Text style={t.note}>Pull to refresh for current status.</Text>
       : agentLabel !== "Active" || !readiness?.ready ? <Text style={t.note}>Run infinite permissions status on the host for details.</Text> : null}
-    <ReplayStatus replay={replay} stale={stale} />
-    <Coverage workspaces={workspaces} />
-    {readiness?.ready === false && workspaces.some(workspace => workspace.state === "delegated" || workspace.state === "partly-delegated")
-      ? <Text style={t.note}>Saved delegation can take effect as soon as the host is ready.</Text> : null}
+    <ReplayStatus replay={replay} stale={stale} ready={readiness?.ready} reasons={readiness?.reasons} />
+    <Coverage workspaces={workspaces} savedProjectGrants={savedProjectGrants} />
+    {readiness?.ready === false && hasSavedGrants
+      ? <Text style={t.note}>{visibleDelegated ? "Saved delegation can take effect as soon as the host is ready." : "Saved project grants exist on this host. Active grants can take effect when the host is ready."}</Text> : null}
   </Section>;
 }
 
-function ReplayStatus({ replay, stale }: { replay: PermissionStatus["replay"]; stale: boolean }) {
+const PILOT_FAILURE_REASON = /permission pilot (?:failed|recorded an improper allow|evidence is incomplete|aborted)|latest permission pilot aborted/i;
+
+function ReplayStatus({ replay, stale, ready, reasons }: { replay: PermissionStatus["replay"]; stale: boolean; ready?: boolean; reasons?: string[] }) {
   const running = replay?.running, latest = replay?.latest;
   const progress = running && Number.isSafeInteger(running.done) && Number.isSafeInteger(running.total);
   const completed = latest && Number.isSafeInteger(latest.cases);
   const pilot = replay?.pilot;
   const pilotRequired = pilot && Number.isSafeInteger(pilot.cases);
   if (!progress && !completed && !pilotRequired) return null;
+  const aborted = Boolean(latest?.aborted);
   const finished = completed && Number.isFinite(Date.parse(latest.finishedAt)) ? when(latest.finishedAt) : "";
+  const pilotFailed = ready === false && Boolean(reasons?.some(reason => PILOT_FAILURE_REASON.test(reason)));
+  const pilotNote = aborted ? (pilotRequired ? "Latest pilot aborted after a reviewer failure." : "Latest replay aborted after a reviewer failure.")
+    : pilotFailed ? "Latest pilot did not qualify."
+      : ready === false ? "Latest replay includes pilot evidence; host is not ready."
+        : "Pilot evidence recorded for the latest replay.";
   return <View style={s.group}>
     <Text style={t.label}>Replay</Text>
-    {pilotRequired && !latest?.pilot && !progress ? <Text style={t.body}>Permission pilot required · {pilot.cases} cases</Text> : null}
+    {pilotRequired && !latest?.pilot && !aborted && !progress ? <Text style={t.body}>Permission pilot required · {pilot.cases} cases</Text> : null}
     {progress ? <Text style={t.body}>{stale ? "Last reported progress" : "Running"} · {running.done} of {running.total} cases</Text> : null}
-    {completed ? <Text style={t.note}>Last completed · {latest.cases} {latest.cases === 1 ? "case" : "cases"}{finished ? ` · ${finished}` : ""}</Text> : null}
-    {completed && latest.pilot ? <Text style={t.note}>Pilot evidence recorded for the latest replay.</Text> : null}
+    {completed ? <Text style={t.note}>{aborted ? (pilotRequired ? "Last pilot aborted" : "Last replay aborted") : "Last completed"} · {latest.cases} {latest.cases === 1 ? "case" : "cases"}{finished ? ` · ${finished}` : ""}</Text> : null}
+    {completed && (latest.pilot || aborted) ? <Text style={t.note}>{pilotNote}</Text> : null}
   </View>;
 }
 
@@ -102,14 +145,25 @@ function coverageName(name: string, id: string, fallback: string) {
   return label && label !== id && !/[\\/]/.test(label) ? label : fallback;
 }
 
-function Coverage({ workspaces }: { workspaces: WorkspaceCoverage[] }) {
-  if (!workspaces.length) return <Text style={t.note}>No workspaces reported.</Text>;
+function Coverage({ workspaces, savedProjectGrants }: { workspaces: WorkspaceCoverage[]; savedProjectGrants?: number }) {
+  const visibleCovered = workspaces.reduce((sum, workspace) => sum + (workspace.projects?.filter(project => project.state === "covered").length ?? 0), 0);
+  const extraSavedNote = typeof savedProjectGrants === "number" && savedProjectGrants > visibleCovered
+    ? <Text style={t.warning}>Saved project grants: {savedProjectGrants} ({visibleCovered} active on listed projects; others may belong to unlisted or regrouped projects).</Text>
+    : null;
+  if (!workspaces.length) return <View style={s.group}>
+    <Text style={t.note}>No workspaces reported.</Text>
+    {extraSavedNote}
+  </View>;
   if (workspaces.every(workspace => workspace.state === undefined && workspace.projects === undefined))
-    return <Text style={t.note}>This host does not report delegation coverage.</Text>;
+    return <View style={s.group}>
+      <Text style={t.note}>This host does not report delegation coverage.</Text>
+      {extraSavedNote}
+    </View>;
   const covered = workspaces.filter(workspace => workspace.state === "delegated" || workspace.state === "partly-delegated").length;
   const unknown = workspaces.some(workspace => !workspace.state);
   return <View style={s.group}>
     <Text style={t.note}>Workspaces with delegated projects: {covered} of {workspaces.length}{unknown ? " (some coverage unavailable)" : ""}</Text>
+    {extraSavedNote}
     <Disclosure title="Workspace delegation">
       {workspaces.map((workspace, index) => <View key={`${workspace.workspaceId}/${index}`} style={s.group}>
         <Text accessibilityRole="header" style={t.label}>{coverageName(workspace.name, workspace.workspaceId, `Workspace ${index + 1}`)} · {workspace.state ? workspaceStates[workspace.state] ?? "Coverage unknown" : "Coverage unknown"}</Text>

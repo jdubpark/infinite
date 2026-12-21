@@ -13,12 +13,13 @@ export type WorkspaceCoverage = Workspace & {
 export type PermissionStatus = {
   agent: string;
   workspaces: WorkspaceCoverage[];
+  savedProjectGrants?: number;
   rates: { lastHour: Rates; lastDay: Rates } | null;
   rateFlags: RateFlag[] | null;
   readiness?: { ready: boolean; reasons: string[] };
   replay?: {
     pilot?: { cases: number };
-    latest: { cases: number; finishedAt: string; pilot?: object } | null;
+    latest: { cases: number; finishedAt: string; pilot?: object; aborted?: string } | null;
     running: { done: number; total: number } | null;
   };
 };

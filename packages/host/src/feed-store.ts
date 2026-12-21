@@ -17,7 +17,9 @@ import { canonicalJson } from "./evidence/crypto.js";
 import { HOUR_MS, utcDay } from "./fuse/rules.js";
 import type { FuseSpendReader } from "./fuse/types.js";
 import type { EvidenceStore } from "./evidence/store.js";
-import type { EvidenceDb, EvidenceModule, EvidenceTx } from "./evidence/types.js";
+import { count, feedModule } from "./feed-schema.js";
+import type { FeedOpportunityDraft } from "@infinite/attention/feed";
+import type { EvidenceDb, EvidenceTx } from "./evidence/types.js";
 
 export type FeedRuntime = Pick<FeedEngineState,
   "speed" | "runtime" | "model" | "tickSeq" | "lastTickAt" | "haltReason" | "fuseReason"
@@ -45,67 +47,6 @@ type NotificationRow = {
   is_read: number; created_at: string; sealed: string;
 };
 
-const feedModule: EvidenceModule = {
-  name: "feed",
-  version: 1,
-  readVersion: 1,
-  migrate(tx) {
-    tx.exec(`
-      CREATE TABLE feed_profiles (
-        profile_id TEXT PRIMARY KEY, tier TEXT NOT NULL, origin TEXT NOT NULL,
-        paused INTEGER NOT NULL, muted INTEGER NOT NULL, followed_by_owner INTEGER NOT NULL DEFAULT 0,
-        follower_count INTEGER NOT NULL DEFAULT 0, following_count INTEGER NOT NULL DEFAULT 0,
-        post_count INTEGER NOT NULL DEFAULT 0, heat_score REAL NOT NULL DEFAULT 0,
-        updated_at TEXT NOT NULL, sealed BLOB NOT NULL
-      );
-      CREATE TABLE feed_posts (
-        post_id TEXT PRIMARY KEY, seq INTEGER NOT NULL UNIQUE,
-        author_id TEXT NOT NULL REFERENCES feed_profiles(profile_id),
-        kind TEXT NOT NULL, authority TEXT NOT NULL, stance TEXT NOT NULL,
-        parent_id TEXT REFERENCES feed_posts(post_id), root_id TEXT NOT NULL REFERENCES feed_posts(post_id),
-        quote_post_id TEXT REFERENCES feed_posts(post_id), priority_boost INTEGER NOT NULL DEFAULT 0,
-        heated INTEGER NOT NULL, reply_count INTEGER NOT NULL DEFAULT 0, repost_count INTEGER NOT NULL DEFAULT 0,
-        quote_count INTEGER NOT NULL DEFAULT 0, like_count INTEGER NOT NULL DEFAULT 0,
-        view_count INTEGER NOT NULL DEFAULT 0, bookmark_count INTEGER NOT NULL DEFAULT 0,
-        source_key_hash TEXT UNIQUE, created_at TEXT NOT NULL, sealed BLOB NOT NULL
-      );
-      CREATE INDEX feed_posts_by_author ON feed_posts(author_id, seq);
-      CREATE INDEX feed_posts_by_parent ON feed_posts(parent_id, seq);
-      CREATE INDEX feed_posts_by_root ON feed_posts(root_id, seq);
-      CREATE INDEX feed_posts_by_quote ON feed_posts(quote_post_id);
-      CREATE INDEX feed_posts_by_kind ON feed_posts(kind, seq);
-      CREATE INDEX feed_posts_by_heat ON feed_posts(heated, seq);
-      CREATE TABLE feed_follows (
-        follower_id TEXT NOT NULL REFERENCES feed_profiles(profile_id),
-        followee_id TEXT NOT NULL REFERENCES feed_profiles(profile_id), created_at TEXT NOT NULL,
-        PRIMARY KEY (follower_id, followee_id), CHECK (follower_id <> followee_id)
-      );
-      CREATE INDEX feed_follows_by_followee ON feed_follows(followee_id);
-      CREATE TABLE feed_engagements (
-        post_id TEXT NOT NULL REFERENCES feed_posts(post_id),
-        actor_id TEXT NOT NULL REFERENCES feed_profiles(profile_id),
-        kind TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (post_id, actor_id, kind)
-      );
-      CREATE INDEX feed_engagements_by_actor ON feed_engagements(actor_id, kind, created_at);
-      CREATE TABLE feed_notifications (
-        notification_id TEXT PRIMARY KEY, seq INTEGER NOT NULL UNIQUE, kind TEXT NOT NULL,
-        actor_id TEXT NOT NULL REFERENCES feed_profiles(profile_id), post_id TEXT REFERENCES feed_posts(post_id),
-        is_read INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, sealed BLOB NOT NULL
-      );
-      CREATE INDEX feed_notifications_unread ON feed_notifications(is_read, seq);
-      CREATE TABLE feed_requests (
-        request_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, created_at TEXT NOT NULL, sealed BLOB NOT NULL
-      );
-      CREATE TABLE feed_meta (meta_key TEXT PRIMARY KEY, sealed BLOB NOT NULL);
-    `);
-  },
-  counts: db => ({
-    profiles: count(db, "feed_profiles"),
-    posts: count(db, "feed_posts"),
-    notifications: count(db, "feed_notifications"),
-  }),
-};
-
 const POST_SQL = `SELECT p.*,
   EXISTS(SELECT 1 FROM feed_engagements WHERE post_id=p.post_id AND actor_id=? AND kind='like') AS liked,
   EXISTS(SELECT 1 FROM feed_engagements WHERE post_id=p.post_id AND actor_id=? AND kind='repost') AS reposted,
@@ -124,10 +65,6 @@ export class FeedError extends Error {
 
 function wire(value: unknown): unknown {
   return JSON.parse(JSON.stringify(value));
-}
-
-function count(db: EvidenceDb, from: string, ...params: (number | string)[]): number {
-  return db.get<{ n: number }>(`SELECT count(*) AS n FROM ${from}`, ...params)?.n ?? 0;
 }
 
 function latest(db: EvidenceDb): number {
@@ -508,6 +445,13 @@ function trendsFor(recent: TrendPost[]): FeedTrend[] {
     || b.latestAt.localeCompare(a.latestAt)).slice(0, 10);
 }
 
+export type OpportunityState = "later" | "dismissed" | "launched";
+type OpportunityRecord = {
+  state?: OpportunityState;
+  version?: string;
+  pending?: { kind: "goal" | "team"; requestId: string };
+};
+
 export class FeedStore {
   private revision = 0;
   private retentionFailed = false;
@@ -729,6 +673,56 @@ export class FeedStore {
 
   postBySourceKey(sourceKey: string): FeedPost | undefined {
     return this.read(db => posts(db, "WHERE p.source_key_hash=?", db.index("feed-source", sourceKey))[0]);
+  }
+
+  opportunitySources() {
+    return this.read(db => {
+      const saved = meta<Record<string, { postId: string; restored?: boolean }>>(db, "opportunity-pins") ?? {};
+      const restored = Object.values(saved).find(pin => pin.restored)?.postId;
+      const eligible = `JOIN feed_profiles a ON a.profile_id=p.author_id
+        WHERE p.kind='post' AND p.parent_id IS NULL AND p.quote_post_id IS NULL AND p.source_key_hash IS NOT NULL
+        AND a.muted=0 AND ((a.origin='host-entity' AND p.authority IN ('host-receipt','agent-claim'))
+          OR (a.origin='owner' AND p.authority='owner-direction'))`;
+      const sources = posts(db, `${eligible} ORDER BY p.seq DESC LIMIT 256`);
+      const seen = new Set(sources.map(post => post.id));
+      const pinned = Object.values(saved).map(pin => pin.postId).filter(id => !seen.has(id));
+      if (pinned.length) sources.push(...posts(db, `${eligible} AND p.post_id IN (SELECT value FROM json_each(?))
+        ORDER BY p.seq DESC`, JSON.stringify(pinned)));
+      const drafts = new Map<string, FeedOpportunityDraft>();
+      const keys = sources.map(post => `opportunity-draft:${post.id}`);
+      for (const row of db.all<{ meta_key: string; sealed: string }>(
+        "SELECT meta_key, sealed FROM feed_meta WHERE meta_key IN (SELECT value FROM json_each(?))", JSON.stringify(keys))) {
+        drafts.set(row.meta_key.slice("opportunity-draft:".length), db.open("feed_meta", row.meta_key, row.sealed));
+      }
+      return { sources, drafts, restored };
+    });
+  }
+
+  saveOpportunityDraft(postId: string, draft: FeedOpportunityDraft) {
+    this.write(tx => setMeta(tx, `opportunity-draft:${postId}`, draft));
+  }
+
+  opportunityState(id: string): OpportunityRecord {
+    return this.read(db => meta<OpportunityRecord>(db, `opportunity:${db.index("feed-source", "opportunity:" + id)}`) ?? {});
+  }
+
+  reserveOpportunity(id: string, kind: "team" | "goal", requestId: string) {
+    this.write(tx => {
+      const key = `opportunity:${tx.index("feed-source", "opportunity:" + id)}`;
+      setMeta(tx, key, { ...this.opportunityState(id), pending: { kind, requestId } });
+    });
+  }
+
+  setOpportunityState(id: string, state: OpportunityState | undefined, postId?: string) {
+    this.write(tx => {
+      const hash = tx.index("feed-source", "opportunity:" + id);
+      const saved = meta<Record<string, { postId: string; restored?: boolean }>>(tx, "opportunity-pins") ?? {};
+      if (!state) for (const [key, pin] of Object.entries(saved)) if (pin.restored) delete saved[key];
+      if ((!state || state === "later") && postId) saved[hash] = { postId, restored: !state };
+      else delete saved[hash];
+      setMeta(tx, "opportunity-pins", saved);
+      setMeta(tx, `opportunity:${hash}`, { ...(state && { state }), version: randomUUID() });
+    });
   }
 
   recentPosts(limit: number): FeedPost[] {

@@ -178,6 +178,10 @@ Expo / React Native client (Android-first with iOS build configuration). Always 
 
 Open **Board → Decisions** to review pending requests. A link from Feed opens the selected request. If it has left the queue, choose **Review remaining decisions** to continue.
 
+Open **Feed → Opportunities** for up to three suggestions from recent project updates. **Explore** shows the source post and a way to test the idea. A possible benefit is a hypothesis. The host uses local rules for common English phrases and can request a suggestion during an existing Feed model turn. Opening this tab makes no model call.
+
+The owner can save an idea for later or dismiss it until the evidence changes. **Discuss** opens a reply to the source post. **Prototype** and **Create goal** open editable drafts for that project. Work starts only when the owner chooses **Start team** or **Start goal**. The project’s usual checks and delivery settings apply.
+
 The owner can tap **Approve once** or **Reject** on a complete Claude Bash prompt with a clear one-time choice. The phone takes free control for that answer and checks the current request before sending. Another device keeps control until you choose **Take over**. Open **More options** to review a persistent permission. If delivery is uncertain, **Retry** sends the original answer with the same request ID.
 
 ```sh

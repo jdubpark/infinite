@@ -141,6 +141,29 @@ for (const [fault, command, reason] of [
   });
 }
 
+for (const [kind, command, expected] of [
+  ["missing command", { command: "infinite-missing-base-command", args: [] }, "setup-failed"],
+  ["non-executable file", { command: "./gate", args: [] }, "setup-failed"],
+  ["signalled command", { command: process.execPath, args: ["-e", "process.kill(process.pid)"] }, "setup-failed"],
+  ["failed check", { command: process.execPath, args: ["-e", "process.exit(1)"] }, "fail"],
+] satisfies [string, TeamCommand, string][]) {
+  test(`a prefixed base gate distinguishes a ${kind}`, async t => {
+    const { f, root, baseCommit, gate, copies, search } = await fixture(t, "live", false, false, () => command);
+    f.config.teams!.commandPrefix = sameAccountPrefix(root);
+    assert.equal(await gate(baseCommit), expected);
+    assert.equal(search().state, expected === "fail" ? "armed" : "abandoned");
+    assert.deepEqual(copies(), []);
+  });
+}
+
+test("resuming a search with a removed check returns its final disposition", async t => {
+  const { f, search, runtime } = await fixture(t, "live", false, false);
+  f.config.projects[0]!.team!.checks = [];
+  const result = runtime.dispatchEvent(f, search().id, { kind: "resume" });
+  assert.equal(result?.state, "abandoned");
+  assert.equal(result, search());
+});
+
 test("a shorter search limit stops a slow base command before it can arm challengers", async t => {
   const { f, baseCommit, search, gate, copies } = await fixture(t, "live", false, false, () => ({
     command: process.execPath, args: ["-e", "setTimeout(() => process.exit(1), 4000)"],

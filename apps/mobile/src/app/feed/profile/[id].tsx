@@ -1,9 +1,10 @@
 import { StyleSheet, Text, View } from "react-native";
 import { FeedGate } from "../../../features/feed/FeedGate";
 import { FeedProfileScreen } from "../../../features/feed/FeedProfileScreen";
-import { feedTheme } from "../../../features/feed/theme";
+import { feedStyles, useFeedTheme } from "../../../features/feed/theme";
 
 export default function FeedProfileRoute() {
+  const s = styles(useFeedTheme());
   return (
     <FeedGate
       render={({ connection, id, machine }) =>
@@ -19,7 +20,7 @@ export default function FeedProfileRoute() {
   );
 }
 
-const s = StyleSheet.create({
+const styles = feedStyles((feedTheme) => StyleSheet.create({
   center: { flex: 1, alignItems: "center", justifyContent: "center", backgroundColor: feedTheme.colors.canvas },
   text: { fontSize: 15, color: feedTheme.colors.secondary },
-});
+}));

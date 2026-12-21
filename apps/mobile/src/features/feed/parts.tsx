@@ -1,16 +1,19 @@
-import type { ReactNode } from "react";
-import { Alert, Modal, Pressable, StyleSheet, Text, View } from "react-native";
+import { createContext, useContext, useMemo, type ReactNode } from "react";
+import { Alert, Modal, Pressable, ScrollView, StyleSheet, Text, View, type StyleProp, type TextStyle } from "react-native";
 import type { router as ExpoRouter } from "expo-router";
-import type {
-  FeedAgentStatus,
-  FeedControlTarget,
-  FeedLinkedEntity,
-  FeedPostView,
-  FeedProfile,
+import {
+  tokenizePostBody,
+  type FeedAgentStatus,
+  type FeedControlTarget,
+  type FeedLinkedEntity,
+  type FeedPostView,
+  type FeedProfile,
 } from "@infinite/attention/feed";
 import { ApiError, type Me } from "../../api/client";
+import { AgentFace } from "./AgentFace";
 import { CloseIcon } from "./icons";
-import { feedTheme } from "./theme";
+import { mentionLabel, profileControlName, type FeedHandleIndex } from "./names";
+import { feedStyles, useFeedTheme, type FeedColors } from "./theme";
 
 export type FeedSheetAction = {
   key: string;
@@ -22,28 +25,33 @@ export type FeedSheetAction = {
   onPress: () => void;
 };
 
-export function statusDotColor(status: FeedAgentStatus): string | null {
-  if (status === "working") return feedTheme.colors.repost;
-  if (status === "needs-you") return feedTheme.colors.gold;
+export function statusDotColor(status: FeedAgentStatus, colors: FeedColors): string | null {
+  if (status === "working") return colors.repost;
+  if (status === "needs-you") return colors.gold;
   return null;
 }
 
 export function FeedAvatar({
   profile,
-  size = feedTheme.avatarSize,
+  size: sizeProp,
   borderWidth = 0,
-  borderColor = feedTheme.colors.canvas,
+  borderColor: borderColorProp,
   showStatus = false,
 }: {
-  profile: Pick<FeedProfile, "accentColor" | "avatarInitials" | "status">;
+  profile: Pick<FeedProfile, "accentColor" | "avatarInitials" | "status"> & Partial<Pick<FeedProfile, "id" | "origin">>;
   size?: number;
   borderWidth?: number;
   borderColor?: string;
   showStatus?: boolean;
 }) {
-  const dot = showStatus ? statusDotColor(profile.status) : null;
+  const feedTheme = useFeedTheme();
+  const s = styles(feedTheme);
+  const size = sizeProp ?? feedTheme.avatarSize;
+  const borderColor = borderColorProp ?? feedTheme.colors.canvas;
+  const dot = showStatus ? statusDotColor(profile.status, feedTheme.colors) : null;
   const dotSize = Math.max(10, Math.round(size * 0.27));
   const fontSize = Math.max(10, Math.round(size * 0.36));
+  const faceSeed = profile.origin === "owner" ? undefined : profile.id;
   return (
     <View style={{ width: size, height: size }}>
       <View
@@ -53,13 +61,17 @@ export function FeedAvatar({
             width: size,
             height: size,
             borderRadius: size / 2,
-            backgroundColor: profile.accentColor || feedTheme.colors.blue,
+            backgroundColor: profile.accentColor || feedTheme.colors.blueFill,
             borderWidth,
             borderColor,
           },
         ]}
       >
-        <Text style={[s.avatarText, { fontSize }]}>{profile.avatarInitials.slice(0, 2)}</Text>
+        {faceSeed ? (
+          <AgentFace seed={faceSeed} size={size - 2 * borderWidth} />
+        ) : (
+          <Text style={[s.avatarText, { fontSize }]}>{profile.avatarInitials.slice(0, 2)}</Text>
+        )}
       </View>
       {dot ? (
         <View
@@ -132,6 +144,7 @@ const STALE_ACTION_CODES = new Set([
   "stale-mission-revision",
   "stale-target",
   "stale-decision",
+  "stale-opportunity",
 ]);
 
 export function isStaleFeedAction(error: unknown): boolean {
@@ -176,11 +189,11 @@ export function confirmProfilePauseResume(
   const verb = action === "pause" ? "Pause" : "Resume";
   const target = profile.controlTarget;
   const message = target
-    ? `${verb} @${profile.handle} and its linked ${target.kind}${target.label ? ` (${target.label})` : ""}?`
+    ? `${verb} the linked ${target.kind}${target.label ? ` (${target.label})` : ""}?`
     : profile.linkedEntity?.kind === "session"
       ? `This ${action === "pause" ? "pauses" : "resumes"} Feed activity only. The underlying session keeps running.`
       : `This ${action === "pause" ? "pauses" : "resumes"} Feed activity only.`;
-  Alert.alert(`${verb} @${profile.handle}?`, message, [
+  Alert.alert(`${verb} ${profileControlName(profile)}?`, message, [
     { text: "Cancel", style: "cancel" },
     {
       text: verb,
@@ -191,6 +204,7 @@ export function confirmProfilePauseResume(
 }
 
 export function ReceiptBanner({ text, onDismiss }: { text: string; onDismiss: () => void }) {
+  const s = styles(useFeedTheme());
   if (!text) return null;
   return (
     <Pressable
@@ -255,13 +269,8 @@ export function collectProfilesFromPosts(
   });
 }
 
-export function buildHandleIndex(profiles: readonly FeedProfile[]): Map<string, string> {
-  const index = new Map<string, string>();
-  for (const profile of profiles) index.set(profile.handle.toLowerCase(), profile.id);
-  return index;
-}
-
 export function UnsupportedFeedView({ onRetry }: { onRetry?: () => void }) {
+  const s = styles(useFeedTheme());
   return (
     <View style={s.unsupported}>
       <Text style={s.unsupportedTitle}>Feed is not supported on this host yet.</Text>
@@ -293,11 +302,13 @@ export function ActionSheetModal({
   actions: FeedSheetAction[];
   onClose: () => void;
 }) {
+  const feedTheme = useFeedTheme();
+  const s = styles(feedTheme);
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
       <View style={s.sheetBackdrop}>
-        <Pressable style={s.sheetDismiss} accessibilityLabel="Close menu" onPress={onClose} />
-        <View style={s.sheetCard}>
+        <Pressable style={s.sheetDismiss} accessible={false} onPress={onClose} />
+        <ScrollView style={s.sheetCard} contentContainerStyle={s.sheetContent} bounces={false}>
           <View style={s.sheetHandle} />
           {title ? (
             <View style={s.sheetTitleRow}>
@@ -346,20 +357,58 @@ export function ActionSheetModal({
           >
             <Text style={s.cancelText}>Cancel</Text>
           </Pressable>
-        </View>
+        </ScrollView>
       </View>
     </Modal>
   );
 }
 
-const s = StyleSheet.create({
+const NO_HANDLES: FeedHandleIndex = new Map();
+
+export const FeedHandles = createContext<FeedHandleIndex>(NO_HANDLES);
+
+export function useFeedHandles(): FeedHandleIndex {
+  return useContext(FeedHandles);
+}
+
+export function MentionText({
+  body,
+  style,
+  numberOfLines,
+}: {
+  body: string;
+  style?: StyleProp<TextStyle>;
+  numberOfLines?: number;
+}) {
+  const s = styles(useFeedTheme());
+  const handles = useFeedHandles();
+  const tokens = useMemo(() => tokenizePostBody(body), [body]);
+  return (
+    <Text style={style} numberOfLines={numberOfLines}>
+      {tokens.map((token, index) =>
+        token.kind === "mention" ? (
+          <Text key={index} style={s.mention}>
+            {mentionLabel(handles, token.text.slice(1))}
+          </Text>
+        ) : (
+          token.text
+        ),
+      )}
+    </Text>
+  );
+}
+
+const styles = feedStyles((feedTheme) => StyleSheet.create({
+  mention: {
+    color: feedTheme.colors.blue,
+  },
   avatar: {
     alignItems: "center",
     justifyContent: "center",
     overflow: "hidden",
   },
   avatarText: {
-    color: feedTheme.colors.white,
+    color: feedTheme.colors.onAccent,
     fontWeight: "700",
     letterSpacing: 0.2,
   },
@@ -414,11 +463,15 @@ const s = StyleSheet.create({
     flex: 1,
   },
   sheetCard: {
+    flexGrow: 0,
+    maxHeight: "90%",
     backgroundColor: feedTheme.colors.surface,
     borderTopLeftRadius: feedTheme.radius.sheet,
     borderTopRightRadius: feedTheme.radius.sheet,
     borderTopWidth: feedTheme.hairline,
     borderColor: feedTheme.colors.hairline,
+  },
+  sheetContent: {
     paddingHorizontal: 16,
     paddingTop: 10,
     paddingBottom: 28,
@@ -492,7 +545,7 @@ const s = StyleSheet.create({
   },
   cancelButton: {
     marginTop: 8,
-    minHeight: 46,
+    minHeight: 48,
     borderRadius: feedTheme.radius.pill,
     borderWidth: 1,
     borderColor: feedTheme.colors.buttonOutline,
@@ -518,4 +571,15 @@ const s = StyleSheet.create({
     color: feedTheme.colors.repost,
     textAlign: "center",
   },
-});
+}));
+
+export {
+  profileControlName,
+  buildHandleIndex,
+  mentionLabel,
+  plainMentions,
+  profileByline,
+  profileTag,
+  type FeedHandleEntry,
+  type FeedHandleIndex,
+} from "./names";

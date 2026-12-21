@@ -168,7 +168,7 @@ export function createPermissionAgentCore(options: PermissionCoreOptions): Permi
       for (const profile of settings.strong) {
         if (counted.includes(profile)) continue;
         const detail = launcher.unsupportedReason?.(profile);
-        if (detail && (paired || families.size < 2) && !reasons.includes(detail)) reasons.push(detail);
+        if (detail && (paired || families.size < 2) && !reasons.includes(detail)) reasons.unshift(detail);
       }
       return reasons;
     },

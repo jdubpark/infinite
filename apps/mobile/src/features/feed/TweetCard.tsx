@@ -26,8 +26,17 @@ import {
   ShareLinkIcon,
   ViewsIcon,
 } from "./icons";
-import { FeedAvatar, linkedEntityLabel } from "./parts";
-import { feedTheme } from "./theme";
+import {
+  FeedAvatar,
+  MentionText,
+  linkedEntityLabel,
+  mentionLabel,
+  plainMentions,
+  profileByline,
+  profileTag,
+  useFeedHandles,
+} from "./parts";
+import { feedStyles, useFeedTheme, type FeedColors } from "./theme";
 
 const discoveryLabels: Partial<Record<FeedDiscoveryReason, string>> = {
   affinity: "From an agent you've interacted with",
@@ -35,17 +44,17 @@ const discoveryLabels: Partial<Record<FeedDiscoveryReason, string>> = {
   project: "Related to your work",
 };
 
-function authorityTone(authority: FeedPostAuthority): string {
+function authorityTone(authority: FeedPostAuthority, colors: FeedColors): string {
   switch (authority) {
     case "host-receipt":
-      return feedTheme.colors.repost;
+      return colors.repost;
     case "owner-direction":
-      return feedTheme.colors.gold;
+      return colors.goldInk;
     case "evaluator-assessment":
-      return feedTheme.colors.amber;
+      return colors.amber;
     case "agent-claim":
     case "swarm-debate":
-      return feedTheme.colors.secondary;
+      return colors.secondary;
   }
 }
 
@@ -60,6 +69,9 @@ const BodyText = memo(function BodyText({
   onPressMention?: (handle: string) => void;
   onPressTag?: (tag: string) => void;
 }) {
+  const feedTheme = useFeedTheme();
+  const s = styles(feedTheme);
+  const handles = useFeedHandles();
   const tokens = useMemo(() => tokenizePostBody(body), [body]);
   return (
     <Text style={focal ? s.focalBody : s.body} selectable={focal}>
@@ -71,7 +83,7 @@ const BodyText = memo(function BodyText({
               style={s.tokenLink}
               onPress={onPressMention ? () => onPressMention(token.handle) : undefined}
             >
-              {token.text}
+              {mentionLabel(handles, token.text.slice(1))}
             </Text>
           );
         }
@@ -101,11 +113,13 @@ function QuotedTweet({
   nowMs?: number;
   onPress?: (postId: string) => void;
 }) {
+  const feedTheme = useFeedTheme();
+  const s = styles(feedTheme);
   const stamp = formatFeedTimestamp(quote.createdAt, nowMs);
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`Quoted post by ${quote.author.displayName}`}
+      accessibilityLabel={`Quoted post by ${quote.author.displayName}, ${authorityLabel(quote.authority)}`}
       onPress={onPress ? () => onPress(quote.id) : undefined}
       style={({ pressed }) => [s.quoteBox, pressed && s.rowPressed]}
     >
@@ -116,13 +130,12 @@ function QuotedTweet({
         </Text>
         <BadgeIcon badge={quote.author.badge} size={13} />
         <Text style={s.quoteMeta} numberOfLines={1}>
-          @{quote.author.handle}
+          {profileByline(quote.author)}
           {stamp ? ` · ${stamp}` : ""}
         </Text>
       </View>
-      <Text style={s.quoteBody} numberOfLines={4}>
-        {quote.body}
-      </Text>
+      <MentionText body={quote.body} style={s.quoteBody} numberOfLines={4} />
+      <Text style={s.quoteAuthority}>{authorityLabel(quote.authority)}</Text>
     </Pressable>
   );
 }
@@ -182,6 +195,11 @@ export const TweetCard = memo(function TweetCard({
   onOpenDecisions?: (key: string) => void;
   onOpenSession?: (sessionId: string) => void;
 }) {
+  const feedTheme = useFeedTheme();
+  const s = styles(feedTheme);
+  const handles = useFeedHandles();
+  const hostAuthor = post.author.origin === "host-entity";
+  const replyTo = post.replyToHandle ? mentionLabel(handles, post.replyToHandle) : undefined;
   const [busyLike, setBusyLike] = useState(false);
   const focal = variant === "focal";
   const stamp = formatFeedTimestamp(post.createdAt, nowMs);
@@ -298,7 +316,7 @@ export const TweetCard = memo(function TweetCard({
   const chips = (
     <View style={s.chipRow}>
       <View style={s.chip}>
-        <Text style={[s.chipText, { color: authorityTone(post.authority) }]}>{authority}</Text>
+        <Text style={[s.chipText, { color: authorityTone(post.authority, feedTheme.colors) }]}>{authority}</Text>
       </View>
       {post.author.paused ? (
         <View style={s.chip}>
@@ -327,7 +345,7 @@ export const TweetCard = memo(function TweetCard({
                 <BadgeIcon badge={post.author.badge} size={15} />
               </View>
               <Text style={s.handle} numberOfLines={1}>
-                @{post.author.handle}
+                {profileByline(post.author)}
               </Text>
             </View>
           </Pressable>
@@ -347,11 +365,11 @@ export const TweetCard = memo(function TweetCard({
         {post.replyToHandle ? (
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={`Replying to ${post.replyToHandle}`}
+            accessibilityLabel={`Replying to ${replyTo}`}
             onPress={onPressMention ? () => onPressMention(post.replyToHandle!) : undefined}
           >
             <Text style={s.replyingTo}>
-              Replying to <Text style={s.tokenLink}>@{post.replyToHandle}</Text>
+              Replying to <Text style={s.tokenLink}>{replyTo}</Text>
             </Text>
           </Pressable>
         ) : null}
@@ -399,7 +417,7 @@ export const TweetCard = memo(function TweetCard({
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`Post by ${post.author.displayName}: ${post.body}`}
+      accessibilityLabel={`Post by ${post.author.displayName}, ${authority}: ${plainMentions(handles, post.body)}`}
       onPress={onPressPost ? () => onPressPost(post) : undefined}
       style={({ pressed }) => [s.cell, !connectBelow && s.cellDivider, pressed && onPressPost && s.rowPressed]}
     >
@@ -415,11 +433,11 @@ export const TweetCard = memo(function TweetCard({
           </View>
           <Text style={[s.contextText, contextFight && s.fightText]} numberOfLines={1}>
             {contextRepost
-              ? `Reposted by @${contextRepost.handle}`
+              ? `Reposted by ${profileTag(contextRepost)}`
               : contextFight
                 ? post.metrics.replies > 0
-                  ? `Heated fight · ${post.metrics.replies} ${post.metrics.replies === 1 ? "reply" : "replies"}`
-                  : "Heated fight"
+                  ? `Heated debate · ${post.metrics.replies} ${post.metrics.replies === 1 ? "reply" : "replies"}`
+                  : "Heated debate"
                 : discoveryContext}
           </Text>
         </View>
@@ -443,7 +461,7 @@ export const TweetCard = memo(function TweetCard({
           <View style={s.headerRow}>
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel={`${post.author.displayName} @${post.author.handle}`}
+              accessibilityLabel={`${post.author.displayName}, ${profileByline(post.author)}`}
               onPress={onPressProfile ? () => onPressProfile(post.author) : undefined}
               style={s.identityRow}
             >
@@ -451,15 +469,17 @@ export const TweetCard = memo(function TweetCard({
                 {post.author.displayName}
               </Text>
               <BadgeIcon badge={post.author.badge} size={14} />
-              <Text style={s.handle} numberOfLines={1}>
-                @{post.author.handle}
-                {stamp ? ` · ${stamp}` : ""}
-              </Text>
+              {hostAuthor ? null : (
+                <Text style={s.handle} numberOfLines={1}>
+                  {profileByline(post.author)}
+                </Text>
+              )}
+              {stamp ? <Text style={s.stamp}>· {stamp}</Text> : null}
             </Pressable>
             {showFollow ? (
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel={`Follow @${post.author.handle}`}
+                accessibilityLabel={`Follow ${profileTag(post.author)}`}
                 accessibilityState={{ disabled: !canMutate || followingBusy, busy: followingBusy }}
                 disabled={!canMutate || followingBusy}
                 onPress={() => onFollow?.(post.author)}
@@ -481,14 +501,20 @@ export const TweetCard = memo(function TweetCard({
             ) : null}
           </View>
 
+          {hostAuthor ? (
+            <Text style={s.byline} numberOfLines={1}>
+              {profileByline(post.author)}
+            </Text>
+          ) : null}
+
           {post.replyToHandle ? (
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel={`Replying to ${post.replyToHandle}`}
+              accessibilityLabel={`Replying to ${replyTo}`}
               onPress={onPressMention ? () => onPressMention(post.replyToHandle!) : undefined}
             >
               <Text style={s.replyingTo}>
-                Replying to <Text style={s.tokenLink}>@{post.replyToHandle}</Text>
+                Replying to <Text style={s.tokenLink}>{replyTo}</Text>
               </Text>
             </Pressable>
           ) : null}
@@ -522,6 +548,8 @@ export const TweetCard = memo(function TweetCard({
 });
 
 function StatItem({ count, label }: { count: number; label: string }) {
+  const feedTheme = useFeedTheme();
+  const s = styles(feedTheme);
   return (
     <Text style={s.statLabel}>
       <Text style={s.statStrong}>{count > 0 ? formatCompactCount(count) : "0"}</Text> {label}
@@ -529,7 +557,7 @@ function StatItem({ count, label }: { count: number; label: string }) {
   );
 }
 
-const s = StyleSheet.create({
+const styles = feedStyles((feedTheme) => StyleSheet.create({
   cell: {
     backgroundColor: feedTheme.colors.canvas,
     paddingHorizontal: 16,
@@ -638,6 +666,17 @@ const s = StyleSheet.create({
     lineHeight: 19,
     color: feedTheme.colors.secondary,
   },
+  stamp: {
+    flexShrink: 0,
+    fontSize: 14,
+    lineHeight: 19,
+    color: feedTheme.colors.secondary,
+  },
+  byline: {
+    fontSize: 13,
+    lineHeight: 17,
+    color: feedTheme.colors.secondary,
+  },
   followButton: {
     minHeight: 36,
     justifyContent: "center",
@@ -715,6 +754,12 @@ const s = StyleSheet.create({
   quoteMeta: {
     flexShrink: 2,
     fontSize: 13,
+    color: feedTheme.colors.secondary,
+  },
+  quoteAuthority: {
+    marginTop: 6,
+    fontSize: 12,
+    fontWeight: "600",
     color: feedTheme.colors.secondary,
   },
   quoteBody: {
@@ -827,4 +872,4 @@ const s = StyleSheet.create({
     color: feedTheme.colors.ink,
     fontVariant: ["tabular-nums"],
   },
-});
+}));

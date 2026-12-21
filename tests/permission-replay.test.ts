@@ -1,17 +1,52 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { demoProfile, startHost, type Host } from "./helpers.js";
+import { demoProfile, hostEntryArgs, startHost, type Host } from "./helpers.js";
 
 const exec = promisify(execFile);
 const INACTIVE = "The permission agent is not ready on this host, so it serves no request. Run infinite permissions status to see why. Requests are handled as before; this record takes effect when the host is ready.";
 const SET_FILE = resolve("tests/fixtures/permission-replay-set.json");
 const FIXTURE = resolve("tests/fixtures/permission-reviewer.mjs");
+
+test("the owner CLI explains a blocked pilot without launching a reviewer or exposing private paths", { timeout: 60_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "permission-pilot-"));
+  const binaryPath = join(root, "reviewer");
+  const authFile = join(root, "private", "reviewer.json");
+  const marker = join(root, "unexpected-launch");
+  const inert = `#!/bin/sh\n: > "${marker}"\nexit 92\n`;
+  let host: Host | undefined;
+  try {
+    mkdirSync(join(root, "private"), { mode: 0o700 });
+    writeFileSync(binaryPath, inert, { mode: 0o700 });
+    host = await startHost({
+      agents: { demo: demoProfile(), claude: { command: binaryPath, args: [] } },
+      config: { permissionAgent: {
+        light: { id: "light", label: "Light", provider: "claude", model: "haiku", effort: "low" },
+        strong: [
+          { id: "strong", label: "Strong", provider: "claude", model: "opus", effort: "high" },
+          { id: "other", label: "Other", provider: "nanocode", model: "gpt-5.5", effort: "high" },
+        ],
+        nanocode: { binaryPath, authFile, sha256: createHash("sha256").update(inert).digest("hex") },
+      } },
+    });
+    const config = join(host.root, "client.json");
+    writeFileSync(config, JSON.stringify({ origin: host.origin, token: host.tokens.owner }), { mode: 0o600 });
+    const args = [...hostEntryArgs("client-entry"), "--client-config", config, "permissions", "replay", "--pilot", "--request-id", randomUUID()];
+    for (const flags of [[], ["--json"]]) {
+      await assert.rejects(exec(process.execPath, [...args, ...flags]), (error: { code: number; stderr: string }) =>
+        error.code === 1 && /dedicated Nanocode reviewer sign-in is missing/.test(error.stderr) && !error.stderr.includes(root));
+    }
+    assert.equal(existsSync(marker), false);
+  } finally {
+    await host?.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("an owner replay measures the tiers, makes the host ready, delivers nothing and writes no decision", { timeout: 180_000 }, async () => {
   const bin = mkdtempSync(join(tmpdir(), "permission-replay-"));

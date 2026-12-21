@@ -1,13 +1,16 @@
+import { createHash } from "node:crypto";
 import {
   FEED_MAX_POST_LENGTH, FEED_OWNER_PROFILE_ID as ownerId, feedSpeedIntervalMs, scoreArenaTarget,
   type FeedActionReceipt, type FeedAnswerDecisionRequest, type FeedAnswerDecisionResponse,
   type FeedArenaConfigRequest, type FeedArenaConfigResponse, type FeedArenaSpeed,
   type FeedCreatePostRequest, type FeedCreatePostResponse, type FeedDecisionAttachment, type FeedEngageRequest,
   type FeedEngageResponse, type FeedLinkedEntity, type FeedPost, type FeedPostView,
+  type FeedOpportunitiesResponse, type FeedOpportunity, type FeedOpportunityActionRequest, type FeedOpportunityActionResponse,
   type FeedProfile, type FeedProfileActionRequest, type FeedProfileActionResponse,
   type FeedReadNotificationsRequest, type FeedReadNotificationsResponse, type FeedStance,
 } from "@infinite/attention/feed";
 import { DEFAULT_FEED_TURNS_PER_HOUR } from "./config.js";
+import { deriveOpportunities, unsafeOpportunityText } from "./feed-opportunities.js";
 import { readDecisionQueue } from "./decision-queue-read.js";
 import { feedDecision, feedWorkLive, teamControlTarget, type FeedHost, type FeedProjector } from "./feed-projector.js";
 import { refuseSensitiveContext, sensitiveFeedText, type FeedAgentTurnRunner } from "./feed-runner.js";
@@ -32,7 +35,7 @@ export interface FeedControls extends FeedHost {
 
 interface FeedDependencies {
   store: FeedStore;
-  projector: Pick<FeedProjector, "sync">;
+  projector: Pick<FeedProjector, "sync"> & Partial<Pick<FeedProjector, "currentOpportunitySource" | "hasLaunch">>;
   runner: FeedAgentTurnRunner;
   halt: Pick<HaltService, "check">;
   fuse: Pick<FuseService, "check">;
@@ -88,6 +91,7 @@ export class FeedEngine {
   private lastProjectIds: readonly string[] = [];
   private active?: Promise<FeedPostView[]>;
   private pendingPost?: string;
+  private readonly launchingOpportunities = new Set<string>();
   private tickSeq = 0;
   private lastTickAt: string | null = null;
   private speed: FeedArenaSpeed;
@@ -294,7 +298,7 @@ export class FeedEngine {
     const updateKey = material && !burst ? `update:${material.id}` : undefined;
     if (lead && !postId && (burst || (updateKey && !this.store.postBySourceKey(updateKey)))) {
       const context = topic ? undefined : material ?? target;
-      const top = await this.turn(lead, context ? [this.store.getPost(context.id)] : [], undefined, "support", topic, slot(0) ?? updateKey)
+      const top = await this.turn(lead, context ? [this.store.getPost(context.id)] : [], undefined, "support", topic, slot(0) ?? updateKey, updateKey ? material : undefined)
         .catch(() => undefined);
       if (!top || revision !== this.store.retentionRevision) return [];
       generated.push(top);
@@ -323,13 +327,17 @@ export class FeedEngine {
     return generated.map(p => this.store.getPost(p.id));
   }
 
-  private async turn(actor: FeedProfile, thread: FeedPostView[], target: FeedPostView | undefined, stance: FeedStance, topic?: string, sourceKey?: string) {
+  private async turn(actor: FeedProfile, thread: FeedPostView[], target: FeedPostView | undefined, stance: FeedStance, topic?: string, sourceKey?: string, source?: FeedPost) {
     if (this.stopped) return;
     const prior = sourceKey && this.store.postBySourceKey(sourceKey);
     if (prior) return this.store.getPost(prior.id);
     if (!this.sourcesPresent(thread)) return;
     refuseSensitiveContext(thread, topic);
-    const input = { actor, thread, stance, topic, signal: this.shutdown.signal };
+    const author = thread[0]?.author;
+    const suggest = Boolean(source && source.id === thread[0]?.id && source.kind === "post" &&
+      author?.origin === "host-entity" && !author.mutedByOwner && !unsafeOpportunityText(source.body) &&
+      this.deps.projector.currentOpportunitySource?.(source));
+    const input = { actor, thread, stance, topic, signal: this.shutdown.signal, suggest };
     this.deps.runner.validateInput?.(input);
     const projectIds = this.projectIds(thread.at(-1)?.linkedEntity);
     if (!projectIds || projectIds.some(id => !this.deps.config.projects.some(project => project.id === id))) return;
@@ -351,6 +359,10 @@ export class FeedEngine {
         if (result.likes.includes(post.id)) this.store.setEngagement(post.id, actor.id, "like", true);
         if (result.follows.includes(post.authorId)) this.store.setFollow(actor.id, post.authorId, true);
       }
+      if (suggest && source && result.opportunity && this.deps.projector.currentOpportunitySource?.(source)
+          && !Object.values(result.opportunity).some(unsafeOpportunityText)) {
+        this.store.saveOpportunityDraft(source.id, result.opportunity);
+      }
       const quote = target && thread.find(p => p.id === result.quotePostId);
       const fight = target && (opposing(result.stance) || opposing(target.stance));
       return this.store.createPost({
@@ -358,6 +370,60 @@ export class FeedEngine {
         body, authority: "swarm-debate", stance: result.stance, heated: Boolean(fight),
         sourceKey, parentId: target?.id, quotePostId: quote?.id, linkedEntity: thread.at(-1)?.linkedEntity,
       });
+    });
+  }
+
+  private proposals() {
+    const { sources, drafts, restored } = this.store.opportunitySources();
+    const entries = new Map<string, Set<string>>();
+    const current = sources.filter(post => !post.decision && this.deps.projector.currentOpportunitySource?.(post, entries));
+    return deriveOpportunities(current, this.deps.config.projects, drafts).map(proposal => {
+      const key = proposal.id;
+      const { state, version, pending } = this.store.opportunityState(key);
+      const id = createHash("sha256").update(JSON.stringify([proposal, version])).digest("hex");
+      const launched = pending && this.deps.projector.hasLaunch?.(pending.kind, pending.requestId);
+      return { key, item: { ...proposal, id }, state, pending: launched ? pending : undefined,
+        restored: proposal.source.postId === restored };
+    });
+  }
+
+  opportunities(): FeedOpportunitiesResponse {
+    const suggested: FeedOpportunity[] = [];
+    const later: FeedOpportunity[] = [];
+    for (const { item, state, pending, restored } of this.proposals()) {
+      if (pending) continue;
+      if (state === "later") later.push(item);
+      else if (!state && restored) suggested.unshift(item);
+      else if (!state) suggested.push(item);
+    }
+    if (suggested.length > 3) {
+      const day = Math.floor(Date.now() / 86_400_000);
+      const third = suggested[2 + day % (suggested.length - 2)]!;
+      suggested.splice(2, suggested.length - 2, third);
+    }
+    return { suggested, later };
+  }
+
+  private requireOpportunity(id: string) {
+    const row = this.proposals().find(proposal => proposal.item.id === id);
+    if (this.stopped || !row || row.state === "dismissed" || row.state === "launched" ||
+        row.pending || this.launchingOpportunities.has(row.key))
+      throw new FeedError("stale-opportunity", "This suggestion changed. Refresh Opportunities.", 409);
+    return row;
+  }
+
+  async actOnOpportunity(role: Role, id: string, input: FeedOpportunityActionRequest): Promise<FeedOpportunityActionResponse> {
+    authorize(role, true);
+    await this.sync();
+    return this.store.runIdempotentAtomic(input.requestId, { action: "opportunity", role, id, input }, () => {
+      const { item, state, key } = this.requireOpportunity(id);
+      const { action } = input;
+      if ((action === "restore" && state !== "later") || (action === "later" && state === "later"))
+        throw new FeedError("stale-opportunity", "This suggestion moved. Refresh Opportunities.", 409);
+      const next = action === "restore" ? undefined : action === "later" ? "later" : "dismissed";
+      this.store.setOpportunityState(key, next, item.source.postId);
+      const detail = { restore: "Suggestion restored.", later: "Saved for later.", dismiss: "Suggestion dismissed." };
+      return { receipt: { kind: "recorded", detail: detail[action] } };
     });
   }
 
@@ -375,7 +441,13 @@ export class FeedEngine {
           ...fields, provider, useConfiguredLineup: Boolean(lineup),
         })))
       : await host.startInProject(projectId, () => host.goals.create(parseCreateGoal({ ...fields, successCriteria: body })));
-    const linkedEntity: FeedLinkedEntity = { kind, projectId, id: created.id, revision: created.revision, label: created.title };
+    return this.launchReceipt(kind, created);
+  }
+
+  private launchReceipt(kind: "team" | "goal", created: { projectId: string; id: string; revision: number; title: string }) {
+    const linkedEntity: FeedLinkedEntity = {
+      kind, projectId: created.projectId, id: created.id, revision: created.revision, label: created.title,
+    };
     const receipt: FeedActionReceipt = { kind: "launched", targetKind: kind, targetId: created.id, detail: created.title };
     return { linkedEntity, receipt };
   }
@@ -431,10 +503,11 @@ export class FeedEngine {
   async createOwnerPost(role: Role, input: FeedCreatePostRequest): Promise<FeedCreatePostResponse> {
     const mode = input.dispatchMode;
     const launching = mode === "goal" || mode === "team";
-    authorize(role, launching);
+    authorize(role, launching || Boolean(input.opportunityId));
     if (sensitiveFeedText(input.body)) throw new FeedError("sensitive-post", "Remove credentials before posting.", 400);
     const payload = { action: "compose", role, input };
     let created: string | undefined;
+    let evidenceKey: string | undefined;
     const save = (receipt: FeedActionReceipt, linkedEntity?: FeedLinkedEntity) => this.store.completeRequest(input.requestId, payload, () => {
       const post = this.store.createPost({
         authorId: ownerId, body: input.body, authority: "owner-direction", stance: "neutral",
@@ -443,6 +516,7 @@ export class FeedEngine {
         sourceKey: `compose:${input.requestId}`,
       });
       if (receipt.kind === "launched" && linkedEntity) {
+        if (evidenceKey) this.store.setOpportunityState(evidenceKey, "launched");
         const target = this.controlTarget(linkedEntity);
         if (target?.live) post.steerTarget = { kind: target.kind, id: target.id, label: linkedEntity.label };
       }
@@ -450,10 +524,41 @@ export class FeedEngine {
       return { post, receipt, engine: this.state() };
     });
     const result = await this.store.runIdempotent(input.requestId, payload, async () => {
+      const { opportunityId } = input;
+      if (opportunityId) {
+        await this.sync();
+        if (launching && this.deps.projector.hasLaunch?.(mode, input.requestId)) {
+          const conflict = () => new FeedError("request-id-conflict", "This request ID already belongs to other work.", 409);
+          const prior = this.store.prepareRequest<{ key: string }>(input.requestId, payload, () => { throw conflict(); });
+          const run = mode === "team" ? this.host.teams.get(input.requestId) : this.host.goals.get(input.requestId);
+          if (run.projectId !== input.projectId || run.objective !== input.body) throw conflict();
+          evidenceKey = prior.key;
+          const { receipt, linkedEntity } = this.launchReceipt(mode, run);
+          return save(receipt, linkedEntity);
+        }
+        const { item, key } = this.requireOpportunity(opportunityId);
+        evidenceKey = key;
+        const linked = launching ? input.projectId === item.projectId && !input.replyToId
+          : mode === "broadcast" && input.replyToId === item.source.postId && !input.projectId;
+        if (!linked || input.quotePostId || input.expectedTarget)
+          throw new FeedError("stale-opportunity", "Review the current project and source before sending.", 409);
+      }
       if (launching) {
         if (input.replyToId || input.quotePostId) throw new FeedError("invalid-dispatch", "Launch work from a new post.", 400);
-        const { receipt, linkedEntity } = await this.launch(mode, input);
-        return save(receipt, linkedEntity);
+        if (evidenceKey) {
+          const key = evidenceKey;
+          this.store.runAtomic(() => {
+            this.store.prepareRequest(input.requestId, payload, () => ({ key, projectId: input.projectId }));
+            this.store.reserveOpportunity(key, mode, input.requestId);
+          });
+          this.launchingOpportunities.add(key);
+        }
+        try {
+          const { receipt, linkedEntity } = await this.launch(mode, input);
+          return save(receipt, linkedEntity);
+        } finally {
+          if (evidenceKey) this.launchingOpportunities.delete(evidenceKey);
+        }
       }
       if (mode === "steer" && !input.replyToId) throw new FeedError("missing-parent", "Choose a post to steer.", 400);
       const quote = input.quotePostId ? this.store.getPost(input.quotePostId) : undefined;

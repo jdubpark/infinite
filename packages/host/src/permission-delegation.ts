@@ -369,4 +369,9 @@ export class PermissionDelegationService {
     this.settle();
     return (this.groups.list().groups as PermissionDelegationGroup[]).map(group => this.view(group, this.state));
   }
+
+  statusFor(role: string) {
+    const workspaces = this.status();
+    return role === "owner" ? { workspaces, savedProjectGrants: Object.keys(this.state.entries).length } : { workspaces };
+  }
 }

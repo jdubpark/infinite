@@ -1146,7 +1146,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
       agent: permissionAgentState(),
       policyVersion: PERMISSION_POLICY_VERSION,
       interruptClasses: [...INTERRUPT_CLASSES],
-      workspaces: permissionDelegation.status(),
+      ...permissionDelegation.statusFor(res.locals.role),
       rates,
       rateFlags: permissionRateFlags(journal, now),
       ...permissionAgentStatus(permissionCore, permissionMeasurements, permissionReplays),

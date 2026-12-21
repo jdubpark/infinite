@@ -33,14 +33,18 @@ import {
 import {
   ActionSheetModal,
   FeedAvatar,
+  FeedHandles,
   ReceiptBanner,
   UnsupportedFeedView,
   confirmProfilePauseResume,
   linkedEntityLabel,
   openLinkedEntity,
+  profileByline,
+  profileControlName,
+  profileTag,
   type FeedSheetAction,
 } from "./parts";
-import { feedTheme } from "./theme";
+import { feedStyles, useFeedTheme } from "./theme";
 import { TweetCard } from "./TweetCard";
 import { useFeedProfile } from "./useFeed";
 import { useReceiptNotice } from "./useFeedShared";
@@ -67,6 +71,8 @@ function statusText(status: FeedAgentStatus): string {
 }
 
 export function FeedProfileScreen({ connection, profileId }: { connection: Connection; profileId: string }) {
+  const feedTheme = useFeedTheme();
+  const s = styles(feedTheme);
   const router = useRouter();
   const machine = connectionKey(connection);
   const focused = useIsFocused();
@@ -99,7 +105,7 @@ export function FeedProfileScreen({ connection, profileId }: { connection: Conne
   };
 
   const openMention = (handle: string) => {
-    const id = data.profileByHandle.get(handle.toLowerCase());
+    const id = data.profileByHandle.get(handle.toLowerCase())?.id;
     if (id && id !== profileId) router.push({ pathname: "/feed/profile/[id]", params: { id, machine } });
     else if (!id) router.push({ pathname: "/feed/search", params: { machine, q: `@${handle}` } });
   };
@@ -141,7 +147,7 @@ export function FeedProfileScreen({ connection, profileId }: { connection: Conne
     if (profile.tier !== "owner") {
       profileMenuActions.push({
         key: "follow",
-        label: profile.followedByOwner ? `Unfollow @${profile.handle}` : `Follow @${profile.handle}`,
+        label: profile.followedByOwner ? `Unfollow ${profileTag(profile)}` : `Follow ${profileTag(profile)}`,
         disabled: !canMutate,
         onPress: () => {
           void data
@@ -152,7 +158,7 @@ export function FeedProfileScreen({ connection, profileId }: { connection: Conne
       });
       profileMenuActions.push({
         key: "mute",
-        label: profile.mutedByOwner ? `Unmute @${profile.handle}` : `Mute @${profile.handle}`,
+        label: profile.mutedByOwner ? `Unmute ${profileTag(profile)}` : `Mute ${profileTag(profile)}`,
         disabled: !canMutate,
         onPress: () => {
           void data
@@ -164,7 +170,7 @@ export function FeedProfileScreen({ connection, profileId }: { connection: Conne
       if (data.role === "owner") {
         profileMenuActions.push({
           key: "pause",
-          label: profile.paused ? `Resume @${profile.handle}` : `Pause @${profile.handle}`,
+          label: profile.paused ? `Resume ${profileControlName(profile)}` : `Pause ${profileControlName(profile)}`,
           destructive: !profile.paused,
           disabled: !canMutate,
           icon: profile.paused ? (
@@ -296,7 +302,10 @@ export function FeedProfileScreen({ connection, profileId }: { connection: Conne
   }
 
   const listItems = listModal === "followers" ? data.followers : data.following;
-  const metaParts = [profile.origin === "swarm-persona" && "Debate persona", profile.role, profile.model, profile.provider].filter(Boolean);
+  const hostProfile = profile.origin === "host-entity";
+  const metaParts = hostProfile
+    ? [profile.model, `@${profile.handle}`].filter(Boolean)
+    : [profile.origin === "swarm-persona" && "Debate persona", profile.role, profile.model, profile.provider].filter(Boolean);
 
   const header = (
     <View>
@@ -308,7 +317,7 @@ export function FeedProfileScreen({ connection, profileId }: { connection: Conne
           onPress={back}
           style={({ pressed }) => [s.bannerIconBtn, pressed && s.dim]}
         >
-          <BackIcon size={19} color={feedTheme.colors.white} />
+          <BackIcon size={19} color={feedTheme.colors.onAccent} />
         </Pressable>
         {profileMenuActions.length > 0 ? (
           <Pressable
@@ -318,7 +327,7 @@ export function FeedProfileScreen({ connection, profileId }: { connection: Conne
             onPress={() => setMoreOpen(true)}
             style={({ pressed }) => [s.bannerIconBtn, pressed && s.dim]}
           >
-            <MoreIcon size={19} color={feedTheme.colors.white} />
+            <MoreIcon size={19} color={feedTheme.colors.onAccent} />
           </Pressable>
         ) : null}
       </View>
@@ -386,7 +395,7 @@ export function FeedProfileScreen({ connection, profileId }: { connection: Conne
           <Text style={s.displayName}>{profile.displayName}</Text>
           <BadgeIcon badge={profile.badge} size={18} />
         </View>
-        <Text style={s.handle}>@{profile.handle}</Text>
+        <Text style={s.handle}>{profileByline(profile)}</Text>
 
         {profile.bio ? <Text style={s.bio}>{profile.bio}</Text> : null}
 
@@ -486,7 +495,7 @@ export function FeedProfileScreen({ connection, profileId }: { connection: Conne
     </View>
   );
 
-  return (
+  const screen = (
     <View style={s.screen}>
       <FlatList<FeedPostView>
         data={items}
@@ -577,7 +586,7 @@ export function FeedProfileScreen({ connection, profileId }: { connection: Conne
                       <BadgeIcon badge={item.badge} size={14} />
                     </View>
                     <Text style={s.modalHandle} numberOfLines={1}>
-                      @{item.handle}
+                      {profileByline(item)}
                     </Text>
                   </View>
                 </Pressable>
@@ -587,14 +596,15 @@ export function FeedProfileScreen({ connection, profileId }: { connection: Conne
         </View>
       </Modal>
 
-      <ActionSheetModal visible={moreOpen} title={`@${profile.handle}`} actions={profileMenuActions} onClose={() => setMoreOpen(false)} />
-      <ActionSheetModal visible={Boolean(repostSheetPost)} title={repostSheetPost ? `@${repostSheetPost.author.handle}` : undefined} actions={repostActions} onClose={() => setRepostSheetPost(null)} />
-      <ActionSheetModal visible={Boolean(postMoreSheet)} title={postMoreSheet ? `@${postMoreSheet.author.handle}` : undefined} actions={postMenuActions} onClose={() => setPostMoreSheet(null)} />
+      <ActionSheetModal visible={moreOpen} title={profileTag(profile)} actions={profileMenuActions} onClose={() => setMoreOpen(false)} />
+      <ActionSheetModal visible={Boolean(repostSheetPost)} title={repostSheetPost ? profileTag(repostSheetPost.author) : undefined} actions={repostActions} onClose={() => setRepostSheetPost(null)} />
+      <ActionSheetModal visible={Boolean(postMoreSheet)} title={postMoreSheet ? profileTag(postMoreSheet.author) : undefined} actions={postMenuActions} onClose={() => setPostMoreSheet(null)} />
     </View>
   );
+  return <FeedHandles.Provider value={data.profileByHandle}>{screen}</FeedHandles.Provider>;
 }
 
-const s = StyleSheet.create({
+const styles = feedStyles((feedTheme) => StyleSheet.create({
   screen: {
     flex: 1,
     backgroundColor: feedTheme.colors.canvas,
@@ -694,7 +704,7 @@ const s = StyleSheet.create({
   followText: {
     fontSize: 14,
     fontWeight: "700",
-    color: feedTheme.colors.black,
+    color: feedTheme.colors.onInk,
   },
   followingPill: {
     minHeight: 34,
@@ -779,7 +789,7 @@ const s = StyleSheet.create({
     color: feedTheme.colors.repost,
   },
   needsText: {
-    color: feedTheme.colors.gold,
+    color: feedTheme.colors.goldInk,
   },
   faultText: {
     color: feedTheme.colors.fight,
@@ -924,4 +934,4 @@ const s = StyleSheet.create({
   dim: {
     opacity: 0.72,
   },
-});
+}));

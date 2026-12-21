@@ -301,6 +301,13 @@ export class Blackboard {
     }
   }
 
+  activeEntryIds(runId: string, revision: number): string[] {
+    this.requireReady();
+    return this.store.read(db => db.all<{ entry_id: string }>(
+      "SELECT entry_id FROM entries WHERE run_id=? AND revision=? AND state='active' AND scope='run'", runId, revision,
+    ).map(row => row.entry_id));
+  }
+
   withdraw(runId: string, entryId: string): "withdrawn" | "unchanged" | undefined {
     this.requireReady();
     const outcome: { value: "withdrawn" | "unchanged" | undefined } = { value: undefined };

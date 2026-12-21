@@ -38,7 +38,7 @@ function integrationState(cwd: string) {
   };
 }
 
-async function fixture(t: TestContext, mode: SearchState["mode"] = "live", integrate = false, arm = mode === "live", configured?: (root: string) => TeamCommand) {
+async function fixture(t: TestContext, mode: SearchState["mode"] = "live", integrate = false, arm = mode === "live", configured?: (root: string) => TeamCommand, nowMs = Date.now) {
   const f = schedulerFixture();
   const { run, config } = f;
   const { workspace } = run;
@@ -76,7 +76,7 @@ async function fixture(t: TestContext, mode: SearchState["mode"] = "live", integ
   const integrations: ReturnType<typeof integrationState>[] = [];
   const notices: string[] = [];
   const host = createTeamSearchHost({
-    config, memberWork: new SpriteMemberWork(), closed: false, nowMs: Date.now, prefixFor: () => config.teams?.commandPrefix,
+    config, memberWork: new SpriteMemberWork(), closed: false, nowMs, prefixFor: () => config.teams?.commandPrefix,
     get manager(): never { return unexpected(); },
     currentDate: () => new Date(), limited: () => new Set(), startCandidateIds: () => [],
     stopped: unexpected, pauseRun: unexpected, newMember: unexpected,
@@ -140,6 +140,36 @@ for (const [fault, command, reason] of [
     assert.deepEqual(copies(), []);
   });
 }
+
+test("a shorter search limit stops a slow base command before it can arm challengers", async t => {
+  const { f, baseCommit, search, gate, copies } = await fixture(t, "live", false, false, () => ({
+    command: process.execPath, args: ["-e", "setTimeout(() => process.exit(1), 4000)"],
+  }));
+  f.config.projects[0]!.team!.search = { mode: "live", gateMinutes: 1 / 60 };
+  f.config.teams!.checkMinutes = 1;
+  assert.equal(await gate(baseCommit), "timeout");
+  assert.equal(search().endReason, "base-timeout");
+  assert.deepEqual(copies(), []);
+});
+
+test("a base gate skips setup and the command when checkout consumes the preparation window", async t => {
+  let started = false;
+  const start = Date.now();
+  const clock = () => {
+    if (started) return start + 20 * 60_000;
+    started = true;
+    return start;
+  };
+  const { f, root, baseCommit, gate, copies, search, executions } = await fixture(t, "live", false, false, undefined, clock);
+  const marker = join(root, "prepared");
+  f.config.projects[0]!.team!.setup = { command: process.execPath, args: ["-e",
+    'require("node:fs").writeFileSync(process.argv[1], "ran")', marker] };
+  assert.equal(await gate(baseCommit), "timeout");
+  assert.equal(search().endReason, "base-timeout");
+  assert.equal(existsSync(marker), false);
+  assert.deepEqual(executions(), []);
+  assert.deepEqual(copies(), []);
+});
 
 test("a failed challenger leaves integration untouched until the engine selects the passing result", async t => {
   const { workspace, search, good, bad, capture, copies, receive, integrations } = await fixture(t, "live", true);

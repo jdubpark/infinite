@@ -6,6 +6,8 @@ import { createInterface } from "node:readline";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { ENTRY_PARAGRAPH_LIMIT_BYTES, codexMemberToolInstructions, codexSandboxInstructions, contextAccessInstructions, entryCommand, entryInstructions, ownerDirectionLines, refreshReportingInstructions, reportCommand, reportingInstructions, retargetPrompt, teamContext, teamPrompt } from "../packages/host/src/team-prompts.js";
+import { hostEntryRun } from "./fixtures/host-entry-run.js";
+import { addLiveSearch, SEARCH_MARKERS } from "./fixtures/search-visibility-run.js";
 import { hostEntry } from "../packages/host/src/evidence/host-entries.js";
 import { buildCapsule } from "../packages/host/src/eval-rules.js";
 import { buildLaunch } from "../packages/host/src/launch.js";
@@ -963,4 +965,37 @@ test("a continued delivery prompt allows one set of earlier heads, and no other 
   assert.deepEqual(prompt.match(/[^.]*fast-forward[^.]*\./g)?.map(sentence => sentence.trim()), [rule, push], "every push rule names the same set");
   assert.ok(!/neither|nor the reviewed commit/.test(prompt), "no sentence blocks a head the rule allows");
   assert.equal(prompt.split(delivered).length - 1, 2, "the delivered head appears in the rule and in the sentence that names the pull request");
+});
+
+
+test("search assignment history reveals only the integrated author's result", () => {
+  const run = hostEntryRun();
+  const { primary, challenger, task } = addLiveSearch(run);
+  const search = run.searches![0];
+  run.recovery = { attempts: 1, status: "planning", source: { code: "agent-blocked", memberId: primary.memberId, revision: primary.revision, reason: SEARCH_MARKERS.primary, at: run.createdAt } };
+  const check = (winnerVisible: boolean) => {
+    const context = JSON.stringify(teamContext(run, undefined, undefined, "implementer"));
+    const reviewer = teamPrompt(run, "reviewer");
+    const planner = teamPrompt(run, "project-manager");
+    const assignment = teamPrompt(run, "implementer", task);
+    for (const result of [context, reviewer, planner, assignment]) {
+      for (const secret of [SEARCH_MARKERS.search, SEARCH_MARKERS.primary, primary.memberId]) assert.equal(result.includes(secret), false, secret);
+      if (!winnerVisible) for (const secret of [SEARCH_MARKERS.challenger, challenger.memberId]) assert.equal(result.includes(secret), false, secret);
+    }
+    assert.equal(context.includes(SEARCH_MARKERS.challenger), winnerVisible);
+    assert.ok(context.includes("Keep the API stable"));
+    assert.ok(assignment.includes(task.instructions));
+  };
+  check(false);
+  search.state = "resolved";
+  search.winner = challenger.memberId;
+  task.memberId = challenger.memberId;
+  check(false);
+  task.status = "integrated";
+  task.summary = SEARCH_MARKERS.challenger;
+  task.commit = "e".repeat(40);
+  run.continuations = [{ revision: task.revision, requestId: "continued", at: run.createdAt, reason: "Continue", headCommit: task.commit, tasks: [structuredClone(task)] }];
+  run.revision += 1;
+  run.tasks = [{ ...task, revision: run.revision, status: "pending", memberId: undefined, summary: undefined, commit: undefined }];
+  check(true);
 });

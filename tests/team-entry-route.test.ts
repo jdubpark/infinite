@@ -15,6 +15,7 @@ import { mintGithubGrant } from "../packages/host/src/github-grants.js";
 import { HookPayloadError, type HookReply } from "../packages/host/src/hooks.js";
 import { ENTRY_REFUSALS, MAX_ATTEMPT_POSTS, createEntryRoute } from "../packages/host/src/team-entry-route.js";
 import type { TeamAssignment, TeamMember, TeamRun, TeamTask } from "../packages/host/src/team-types.js";
+import { addLiveSearch, SEARCH_MARKERS } from "./fixtures/search-visibility-run.js";
 import { hostEntryIds, hostEntryRun } from "./fixtures/host-entry-run.js";
 
 const MARKER = "entry-marker-7f3a";
@@ -136,6 +137,7 @@ function world(options: { checkOutput?: string } = {}): World {
       team: assignment,
       own: () => ({ token: TOKEN, url: URL_OWN, credentials: [ISSUED] }),
       reader: () => reader,
+      readRun: () => run,
       running: () => flags.running,
       reported: () => flags.reported,
       append: (type, data) => { appended.push({ type, data }); },
@@ -371,4 +373,53 @@ test("a forged or replaced binding is refused", () => {
   } finally {
     w.close();
   }
+});
+
+
+test("entry reads and launch digests exclude both search contestants before integration and retain only the winner afterward", () => {
+  const w = world();
+  try {
+    const { primary, challenger, task } = addLiveSearch(w.run);
+    const observer = memberOf(w.run, hostEntryIds.implB);
+    const mark = w.board.launchMark(w.run.id)!;
+    for (const member of [primary, challenger, observer]) assert.equal(w.board.recordLaunch(w.run, member, { ...SIZES, launchSeq: mark }), true);
+    const first = ingestPost(w.board, w.run, primary, finding(SEARCH_MARKERS.primary));
+    const second = ingestPost(w.board, w.run, challenger, finding(SEARCH_MARKERS.challenger));
+    const primaryHandoff = ingestPost(w.board, w.run, primary, handoff(SEARCH_MARKERS.primary));
+    const challengerHandoff = ingestPost(w.board, w.run, challenger, handoff(SEARCH_MARKERS.challenger));
+    const ordinary = ingestPost(w.board, w.run, observer, finding("ordinary evidence"));
+    const h = w.harness(observer);
+    const p = w.harness(primary);
+    assert.equal(w.board.mirror(w.run), true);
+    const page = () => h.handle(listRequest(observer, { kinds: ["finding"], since: mark, limit: 1 }));
+    const hidden = (id: string) => assert.equal(refused(h, getRequest(observer, id)).status, 404);
+    const expectPublic = (winner: boolean) => {
+      for (const answer of [h.handle(listRequest(observer)), h.handle(listRequest(observer, { taskId: task.id })), w.board.memberDigest(w.run, observer, mark)]) {
+        const body = JSON.stringify(answer);
+        assert.equal(body.includes(SEARCH_MARKERS.primary), false);
+        assert.equal(body.includes(SEARCH_MARKERS.challenger), winner);
+      }
+    };
+    expectPublic(false);
+    for (const id of [first, second, primaryHandoff, challengerHandoff]) hidden(id);
+    assert.match(JSON.stringify(page()), new RegExp(ordinary));
+    assert.match(JSON.stringify(p.handle(getRequest(primary, first))), new RegExp(SEARCH_MARKERS.primary));
+    assert.equal(refused(p, getRequest(primary, second)).status, 404);
+    w.run.searches![0].state = "resolved";
+    w.run.searches![0].winner = challenger.memberId;
+    task.memberId = challenger.memberId;
+    expectPublic(false);
+    task.status = "integrated";
+    task.commit = "e".repeat(40);
+    task.summary = SEARCH_MARKERS.challenger;
+    assert.equal(w.board.mirror(w.run), true);
+    expectPublic(true);
+    hidden(first);
+    hidden(primaryHandoff);
+    assert.match(JSON.stringify(h.handle(getRequest(observer, second))), new RegExp(SEARCH_MARKERS.challenger));
+    assert.match(JSON.stringify(h.handle(getRequest(observer, challengerHandoff))), new RegExp(SEARCH_MARKERS.challenger));
+    const reports = JSON.stringify(h.handle(listRequest(observer, { kinds: ["report"] })));
+    assert.ok(reports.includes(SEARCH_MARKERS.challenger));
+    assert.ok(!reports.includes(SEARCH_MARKERS.primary));
+  } finally { w.close(); }
 });

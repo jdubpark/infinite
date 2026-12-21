@@ -376,9 +376,13 @@ export function resolveEnvCommand(command: string, args: readonly string[] = [],
   }
   return { command, args };
 }
+export function splitIdentityLauncher(command: string): string | undefined {
+  const name = commandBasename(command);
+  return SPLIT_IDENTITY_LAUNCHERS.has(name) ? name : undefined;
+}
 function isSplitIdentityCommand(command: string, args?: readonly string[]): boolean {
   const launch = resolveEnvCommand(command, args);
-  return !launch || SPLIT_IDENTITY_LAUNCHERS.has(commandBasename(launch.command));
+  return !launch || splitIdentityLauncher(launch.command) !== undefined;
 }
 export function profileUsesSplitIdentity(
   profile: Pick<AgentProfile, "command" | "args" | "appServerCommand" | "appServerArgs" | "splitIdentity"> | undefined,

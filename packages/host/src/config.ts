@@ -1,11 +1,11 @@
 import { readFileSync, realpathSync, statSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, userInfo } from "node:os";
 import { realHostPath } from "./permission-shell.js";
 import { dirname, resolve, relative, isAbsolute } from "node:path";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { FEED_SPEEDS } from "@infinite/attention/feed";
-import { agentProfileSchema, hostUsesSplitIdentity, missingTeamExecutionIdentity, profileUsesSplitIdentity, resolveEnvCommand, type Config } from "./types.js";
+import { agentProfileSchema, hostUsesSplitIdentity, missingTeamExecutionIdentity, profileUsesSplitIdentity, resolveEnvCommand, splitIdentityLauncher, type AgentProfile, type Config } from "./types.js";
 import { assertRunnerDeployment, parseDeployment, runtimeSecurity } from "./deployment.js";
 import { machineIdentity } from "./machine.js";
 import { autonomyModeSchema } from "./autonomy.js";
@@ -14,7 +14,6 @@ import { intakeConfigSchema } from "./intake-types.js";
 import { missionLineupSchema } from "./mission-types.js";
 import { evalHostSchema } from "./eval-config.js";
 import { permissionAgentConfigSchema } from "./permission-agent-config.js";
-import { isSudoLaunch } from "./reviewer-isolation.js";
 import { mcpConfigSchema } from "./mcp-types.js";
 import { egressConfigSchema } from "./egress.js";
 import { MirroredProjects } from "./mirrored-projects.js";
@@ -223,26 +222,57 @@ const configSchema = z
   .superRefine((config, context) => {
     const user = config.permissionAgent?.isolation?.user;
     if (!user) return;
-    const prefix = config.teams?.commandPrefix;
-    const conflict = Object.values(config.agents).some(profile =>
-      sudoTargetsUser(user, profile?.command, profile?.args) || sudoTargetsUser(user, profile?.appServerCommand, profile?.appServerArgs))
-      || sudoTargetsUser(user, prefix?.command, prefix?.args);
-    if (conflict) context.addIssue({
-      code: "custom", path: ["permissionAgent", "isolation", "user"],
-      message: "The permission reviewer must use a different account from every agent and team sudo target",
-    });
+    const reject = (message: string) => context.addIssue({ code: "custom", path: ["permissionAgent", "isolation", "user"], message });
+    let host: string | undefined;
+    try { host = userInfo().username; } catch {}
+    if ([host, process.env.USER, process.env.LOGNAME].includes(user))
+      return reject("The permission reviewer must use a different account from the host");
+
+    const launches: (AgentProfile | undefined)[] = [
+      ...Object.values(config.agents), config.teams?.commandPrefix,
+      ...Object.values(config.eval?.member?.agents ?? {}), config.eval?.member?.prefix, config.eval?.grader?.prefix,
+      config.repositoryBriefings, config.repositoryGraphs,
+      ...Object.values(config.sprites?.members?.setup ?? {}),
+      ...config.projects.flatMap(({ team }) => [
+        team?.setup, ...(team?.checks ?? []), team?.eval?.focusedTest, ...(team?.eval?.guardChecks ?? []),
+      ]),
+    ];
+    for (const argv of [config.sprites?.agyTokenCommand, config.sprites?.golden?.agy?.installer]) {
+      if (argv?.length) launches.push({ command: argv[0], args: argv.slice(1) });
+    }
+    for (const profile of launches) {
+      if (!profile) continue;
+      const problem = reviewerAccountConflict(user, profile.command, profile.args)
+        ?? (profile.appServerCommand && reviewerAccountConflict(user, profile.appServerCommand, profile.appServerArgs));
+      if (problem) return reject(problem);
+    }
   });
 
-function sudoTargetsUser(user: string, command?: string, args?: readonly string[]): boolean {
-  const launch = command && resolveEnvCommand(command, args);
-  if (!launch || !isSudoLaunch(launch.command)) return false;
+function reviewerAccountConflict(user: string, command: string, args?: readonly string[]): string | undefined {
+  const launch = resolveEnvCommand(command, args);
+  if (!launch) return "Cannot resolve an env launch to verify the permission reviewer account";
+  const name = splitIdentityLauncher(launch.command);
+  if (!name) return;
+  const conflict = `The permission reviewer must use a different account from every ${name} target`;
+  if (name === "su") {
+    for (let i = 0; i < launch.args.length; i++) {
+      const arg = launch.args[i];
+      if (arg === "--") return launch.args[i + 1] === user ? conflict : undefined;
+      if (!arg.startsWith("-")) return arg === user ? conflict : undefined;
+      if (["-c", "--command", "--session-command", "-s", "--shell", "-g", "--group", "-G", "--supp-group", "-w", "--whitelist-environment"].includes(arg)) i++;
+    }
+    return;
+  }
   for (const [index, arg] of launch.args.entries()) {
     if (arg === "--") break;
-    if (arg === `--user=${user}`) return true;
+    const long = (name === "sudo" ? /^--(?:u|us|use|user)(?:=(.*))?$/ : /^--user(?:=(.*))?$/).exec(arg);
     const short = /^-[AbBEHikNnPSs]*u(.*)$/.exec(arg);
-    if ((arg === "--user" || short) && (short?.[1] || launch.args[index + 1]) === user) return true;
+    if (!long && !short) continue;
+    const target = long?.[1] ?? (short?.[1] || launch.args[index + 1]);
+    if (target === user) return conflict;
+    if (name === "sudo" && target && /^#\d+$/.test(target))
+      return "Use named sudo targets instead of numeric UIDs with permissionAgent.isolation";
   }
-  return false;
 }
 
 export const hashToken = (token: string) =>

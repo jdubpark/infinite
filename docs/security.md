@@ -837,8 +837,8 @@ fingerprint and checks ownership and permissions along both
 paths, including symlink hops. The executables and directories must be root-owned
 and free of group or other write permissions. A failed check returns
 `unsupported` before spawning even a version probe, and the host logs the
-deployment step. The host discards a Claude Code verdict if the process exits
-unsuccessfully, except when the parser stops it after a complete result.
+deployment step. The host accepts a Claude Code verdict only after a successful
+result and exit status zero. The parser stops the process early only on failure.
 
 The host marks every reviewer subprocess with `INFINITE_REVIEWER=1` and
 requests that assignment explicitly through sudo. With the installed
@@ -849,9 +849,10 @@ The member CLI tree under `/opt/infinite-agents/v1` can still be updated by the
 agent account. [Reviewer installation](../deploy/ubuntu/README.md#permission-reviewer-clis)
 
 With `permissionAgent.isolation`, the host runs Claude Code and OpenCode as
-the configured `user` through sudo. It rejects `root` and configured agent
-or team sudo targets at config load. A direct provider profile returns
-`unsupported`. The dedicated account needs a distinct UID, no login shell,
+the configured `user` through sudo. At config load it rejects `root`, the host
+account and accounts targeted by other configured launches. It also rejects
+numeric sudo targets and `env` commands it cannot resolve. A direct provider
+profile returns `unsupported`. The dedicated account needs a distinct UID, no login shell,
 no agent or workspace group membership and its own `0700` home for provider
 logins. This prevents team members from writing to the reviewer's process
 streams or changing its credentials through a shared Unix account.

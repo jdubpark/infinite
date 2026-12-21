@@ -2,10 +2,11 @@ import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import fs, { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync, type PathLike } from "node:fs";
+import fs, { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmdirSync, rmSync, symlinkSync, writeFileSync, type PathLike } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { checkOpenCodeWrapper } from "../packages/host/src/opencode-isolation.js";
+import { createPermissionAgentCore } from "../packages/host/src/permission-core.js";
 import { SHIPPED_REVIEWER_WRAPPER_SHA256 } from "../packages/host/src/reviewer-isolation.js";
 import { createCliTurnLauncher, reportJsonSchema, reviewerEnvironment, turnSystemText, type PermissionTurn, type ReportOptions } from "../packages/host/src/permission-reviewer.js";
 import { mkdtempSecure } from "./helpers.js";
@@ -280,17 +281,22 @@ exec /bin/sh '${privateWrapper}' "$@"
   } finally { rmSync(base, { recursive: true, force: true }); }
 });
 
-test("isolated turns use the reviewer sudo account and recheck the wrapper and work root before spawning", { timeout: 60_000 }, async t => {
+const openCode: TeamModelProfile = { id: "review", label: "Review", provider: "opencode", model: "deepseek/deepseek-pro" };
+const refused = { ok: false, failure: "unsupported" };
+
+function isolatedReviewers(t: TestContext, workOwner: (path: string) => number = () => uid) {
   const base = mkdtempSecure("reviewer-account-");
   t.after(() => rmSync(base, { recursive: true, force: true }));
   const launcherDir = join(base, "launchers");
   const bin = join(base, "opt/infinite-reviewer/v1/bin");
   const workRoot = join(base, "work", "turns");
+  const home = join(base, "home");
+  const runtime = join(base, "sudo-run");
   const isolation = { user: "infinite-reviewer", launcherDir, workRoot };
-  for (const dir of [launcherDir, bin, workRoot]) mkdirSync(dir, { recursive: true });
+  for (const dir of [launcherDir, bin, workRoot, home, runtime]) mkdirSync(dir, { recursive: true });
+  chmodSync(dirname(workRoot), 0o750);
   chmodSync(workRoot, 0o711);
-  let workOwner = uid;
-  mockReviewerInstallation(t, base, path => path === workRoot ? workOwner : 0);
+  mockReviewerInstallation(t, base, path => path === workRoot ? workOwner(workRoot) : 0);
   const source = readFileSync("deploy/ubuntu/reviewer-wrapper.sh");
   for (const provider of ["claude", "opencode"]) {
     writeFileSync(join(launcherDir, provider), source);
@@ -305,14 +311,28 @@ test("isolated turns use the reviewer sudo account and recheck the wrapper and w
 set -eu
 printf '%s\\n' "$1 $2 $3 $4 $5 $6 $7 $8" >> '${log}'
 provider=$(basename "$7")
+unset INFINITE_REVIEWER
+[ "$5" = INFINITE_REVIEWER=1 ] || exit 64
+export INFINITE_REVIEWER=1 HOME='${home}' PERMISSION_FIXTURE_LOG='${launches}' OPENAI_API_KEY=override
+wrapper='${runtime}/'"$provider"
+sed 's|/opt/infinite-reviewer/v1/bin|${bin}|g' "$7" > "$wrapper"
 shift 7
-PERMISSION_FIXTURE_LOG='${launches}' exec '${bin}/'"$provider" "$@"
+exec /bin/sh -c 'id() { echo 1000; }; . "$0"' "$wrapper" "$@"
 `, { mode: 0o755 });
   const member = (name: string) => ({ command: sudo, args: ["--user", "member", "-g", "members", "--", join(base, name)] });
-  const launcher = createCliTurnLauncher({ agents: { claude: member("claude"), opencode: member("opencode") }, isolation, workRoot: base });
-  const openCode: TeamModelProfile = { id: "review", label: "Review", provider: "opencode", model: "example/review" };
+  const env = reviewerEnvironment();
+  const agents = { claude: member("claude"), opencode: member("opencode") };
+  const launcher = createCliTurnLauncher({ agents, env, isolation, workRoot: base });
   const lines: string[] = [];
   t.mock.method(process.stderr, "write", (chunk: string | Uint8Array) => { lines.push(String(chunk)); return true; });
+  return { base, isolation, bin, home, source, agents, env, launcher, log, launches, lines };
+}
+
+test("isolated turns use the reviewer sudo account and recheck the wrapper and work root before spawning", { timeout: 60_000 }, async t => {
+  let workOwner = uid;
+  const { base, isolation, bin, home, source, agents, launcher, log, launches, lines } = isolatedReviewers(t, () => workOwner);
+  const { launcherDir, workRoot } = isolation;
+  assert.equal(lstatSync(dirname(workRoot)).mode & 0o777, 0o750);
   for (const profile of [strongClaude, openCode]) {
     const result = await launcher.run({ ...turn, profile });
     assert.ok(result.ok, JSON.stringify(result));
@@ -322,13 +342,15 @@ PERMISSION_FIXTURE_LOG='${launches}' exec '${bin}/'"$provider" "$@"
   assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), [
     `${prefix}/claude --print`, `${prefix}/opencode --version`, `${prefix}/opencode --pure`, `${prefix}/opencode --pure`,
   ]);
+  assert.equal(lstatSync(join(home, "tmp")).mode & 0o777, 0o700);
   for (const entry of readFileSync(launches, "utf8").trim().split("\n")) {
-    const { cwd } = JSON.parse(entry);
+    const { cwd, env } = JSON.parse(entry);
+    assert.ok(env.includes("INFINITE_REVIEWER"));
+    assert.equal(env.includes("OPENAI_API_KEY"), false);
     assert.equal(dirname(cwd), workRoot);
     assert.equal(existsSync(cwd), false);
   }
   rmSync(log);
-  const refused = { ok: false, failure: "unsupported" };
   const wrapper = join(launcherDir, "claude");
   writeFileSync(wrapper, Buffer.concat([source, Buffer.from("\n")]));
   for (let i = 0; i < 2; i++) assert.deepEqual(await launcher.run(turn), refused);
@@ -347,12 +369,100 @@ PERMISSION_FIXTURE_LOG='${launches}' exec '${bin}/'"$provider" "$@"
   chmodSync(dirname(workRoot), 0o711);
   const link = join(base, "linked-work");
   symlinkSync(workRoot, link);
-  const linked = createCliTurnLauncher({ agents: { claude: member("claude") }, isolation: { ...isolation, workRoot: link } });
+  const linked = createCliTurnLauncher({ agents, isolation: { ...isolation, workRoot: link } });
   assert.deepEqual(await linked.run(turn), refused);
   assert.ok(lines.some(line => line.includes(`${link} is not a directory`)));
   const direct = createCliTurnLauncher({ agents: { claude: { command: join(bin, "claude"), args: [] } }, isolation });
   assert.equal(direct.supports(strongClaude), false);
   assert.deepEqual(await direct.run(turn), refused);
   assert.equal(lines.filter(line => line.includes("requires a sudo launch for claude")).length, 1);
+  const missing = createCliTurnLauncher({ agents: {}, isolation });
+  assert.deepEqual(await missing.run(turn), refused);
+  assert.equal(lines.filter(line => line.includes("claude has no profile in agents")).length, 1);
   assert.equal(existsSync(log), false);
+});
+
+function reviewerCore(launcher: ReturnType<typeof createCliTurnLauncher>) {
+  return createPermissionAgentCore({
+    settings: {
+      light: strongClaude, strong: [openCode, { ...openCode, id: "second", model: "google/gemini-pro" }],
+      minCases: 100, maxMissRate: 0.05,
+    },
+    launcher,
+    results: { latest: binding => ({
+      id: "run-1", binding, finishedAt: "2026-11-14T10:00:00.000Z", cases: 150,
+      missRate: { count: 0, relevant: 150, rate: 0, lower: 0, upper: 0.03 },
+    }) },
+  });
+}
+
+test("readiness reports isolated wrapper, CLI and work root failures and warns again after repair", async t => {
+  const { isolation, bin, launcher, lines, log } = isolatedReviewers(t);
+  const core = reviewerCore(launcher);
+  assert.deepEqual(core.readiness(), { ready: true, reasons: [] });
+  for (const [file, profile, expected] of [
+    [join(isolation.launcherDir, "claude"), strongClaude, "launchers/claude is not an executable"],
+    [join(bin, "opencode"), openCode, "/opt/infinite-reviewer/v1/bin/opencode is not an executable"],
+    [isolation.workRoot, strongClaude, "needs other execute permission"],
+  ] as const) {
+    const mode = lstatSync(file).mode & 0o777;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      chmodSync(file, 0o700);
+      assert.deepEqual(await launcher.run({ ...turn, profile }), refused);
+      const reason = launcher.unsupportedReason(profile);
+      assert.ok(reason && reason.includes(expected), reason);
+      const status = core.readiness();
+      assert.equal(status.ready, false);
+      assert.ok(status.reasons.includes(reason));
+      assert.deepEqual(core.readiness(), status);
+      assert.equal(lines.filter(line => line.includes(reason)).length, attempt);
+      chmodSync(file, mode);
+      assert.deepEqual(core.readiness(), { ready: true, reasons: [] });
+      assert.equal(launcher.unsupportedReason(profile), undefined);
+    }
+  }
+  assert.equal(existsSync(log), false);
+});
+
+test("an isolated mkdtemp failure refuses the turn and reports the errno before any spawn", async t => {
+  let removeRoot = true;
+  const { isolation, launcher, lines, log } = isolatedReviewers(t, path => {
+    if (removeRoot) rmdirSync(path);
+    return uid;
+  });
+  assert.deepEqual(await launcher.run(turn), refused);
+  assert.equal(existsSync(log), false);
+  assert.match(lines.join(""), /cannot create a turn directory under .* \(ENOENT\)/);
+  assert.ok(launcher.unsupportedReason(strongClaude)?.includes("ENOENT"));
+  assert.equal(existsSync(isolation.workRoot), false);
+  removeRoot = false;
+  mkdirSync(isolation.workRoot);
+  chmodSync(isolation.workRoot, 0o711);
+  assert.equal(launcher.supports(strongClaude), true);
+  assert.equal(launcher.unsupportedReason(strongClaude), undefined);
+  assert.deepEqual(fs.readdirSync(isolation.workRoot), []);
+});
+
+test("isolated OpenCode 2 refusals name the reviewer wrapper and config directory once until recovery", { timeout: 60_000 }, async t => {
+  const { launcher, env, bin, lines } = isolatedReviewers(t);
+  const core = reviewerCore(launcher);
+  env.PERMISSION_FIXTURE_VERSION = "2.0.0";
+  env.PERMISSION_FIXTURE_SOURCES = "[]";
+  const review = { ...turn, profile: openCode };
+  for (let i = 0; i < 2; i++) assert.deepEqual(await launcher.run(review), refused);
+  const reason = launcher.unsupportedReason(openCode);
+  assert.ok(reason && reason.includes("reviewer-wrapper.sh"), reason);
+  assert.ok(reason.includes("/opt/infinite-reviewer/v1/opencode-config"));
+  assert.equal(reason.includes("agent-wrapper.sh"), false);
+  assert.equal(lines.filter(line => line.includes(reason)).length, 1);
+  assert.equal(launcher.unsupportedReason(strongClaude), undefined);
+  assert.deepEqual(core.readiness(), { ready: false, reasons: [reason] });
+  chmodSync(join(bin, "opencode"), 0o700);
+  assert.ok(core.readiness().reasons.some(detail => detail.includes("not an executable")));
+  chmodSync(join(bin, "opencode"), 0o755);
+  assert.deepEqual(core.readiness(), { ready: false, reasons: [reason] });
+  env.PERMISSION_FIXTURE_VERSION = "1.19.6";
+  assert.ok((await launcher.run(review)).ok);
+  assert.equal(launcher.unsupportedReason(openCode), undefined);
+  assert.deepEqual(core.readiness(), { ready: true, reasons: [] });
 });

@@ -165,10 +165,10 @@ export function createPermissionAgentCore(options: PermissionCoreOptions): Permi
           || counted.find(profile => familyOf(profile) !== "gpt")?.provider !== "claude")
           reasons.push("Place Claude and Nanocode first in the strong reviewer list so each reviews the other family.");
       }
-      for (const profile of settings.strong) {
-        if (counted.includes(profile)) continue;
+      for (const profile of settings.light ? [settings.light, ...settings.strong] : settings.strong) {
+        if (profile.provider === "nanocode" && (counted.includes(profile) || (!paired && families.size >= 2))) continue;
         const detail = launcher.unsupportedReason?.(profile);
-        if (detail && (paired || families.size < 2) && !reasons.includes(detail)) reasons.unshift(detail);
+        if (detail && !reasons.includes(detail)) reasons.unshift(detail);
       }
       return reasons;
     },

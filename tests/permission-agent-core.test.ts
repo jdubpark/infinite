@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { dirname, join, resolve, normalize } from "node:path";
 import { readConfig } from "../packages/host/src/config.js";
 import { classify, classRulesDigest, EMBEDDED_COMMAND_LIMITS, raise } from "../packages/host/src/permission-classes.js";
@@ -446,22 +446,70 @@ test("reviewer isolation requires a distinct non-root sudo account and normalize
   const keyFile = join(dir, "key");
   writeFileSync(keyFile, Buffer.alloc(32), { mode: 0o600 });
   const isolation = { user: "infinite-reviewer", launcherDir: "/srv/review/launchers", workRoot: "/srv/review/turns" };
-  const read = (user: string) => {
+  const sudo = (user: string, ...args: string[]) => ({ command: "/usr/bin/sudo", args: ["-u", user, "--", "/bin/check", ...args] });
+  const read = (user: string, overrides: Record<string, unknown> = {}) => {
     writeFileSync(file, JSON.stringify({
       port: 0, origin: "http://127.0.0.1", environment: "local", keyFile, stateDir: join(dir, "state"), runDir: join(dir, "run"),
       tokens: [{ id: "device", label: "Device", role: "owner", hash: "a".repeat(64) }],
-      projects: [{ id: "p", name: "Project", path: join(dir, "project") }],
+      projects: [{ id: "p", name: "Project", path: join(dir, "project"), team: {
+        setup: sudo("project-setup"), checks: [sudo("project-check")],
+        eval: { focusedTest: sudo("focused", "{files}", "{report}"), guardChecks: [sudo("guard")] },
+      } }],
       agents: {
         claude: { command: "/usr/bin/sudo", args: ["-n", "-u", "member", "--", "/bin/claude", "--user", isolation.user] },
         codex: { command: "sudo", args: ["-nHuworker", "--", "/bin/codex"], appServerCommand: "sudo", appServerArgs: ["--user=server", "--", "/bin/server"] },
         opencode: { command: "/usr/bin/env", args: ["-u", isolation.user, "-S", "sudo -u wrapped -- opencode"] },
       },
       teams: { workspaceDir: join(dir, "teams"), commandPrefix: { command: "sudo", args: ["--user", "team", "--"] } },
+      eval: {
+        member: { root: join(dir, "member"), prefix: sudo("eval-prefix"), agents: {
+          codex: { ...sudo("eval-member"), appServerCommand: "sudo", appServerArgs: ["-u", "eval-server", "--"] },
+        } },
+        grader: { root: join(dir, "grader"), prefix: sudo("grader") },
+      },
+      repositoryBriefings: sudo("briefing"),
+      repositoryGraphs: { ...sudo("graph"), graphifyCommand: "graphify", cacheDir: join(dir, "graphs") },
+      sprites: {
+        tokenPath: join(dir, "sprites"), pricing: { cpuPerHour: 1, ramPerGibHour: 1, hotStoragePerGibHour: 1, coldStoragePerGibHour: 1 },
+        members: { projects: ["p"], setup: { p: sudo("sprite-setup") } },
+        connectors: { agyCloudCode: "cloud-code", agyUserInfo: "user-info" },
+        agyTokenCommand: ["/usr/bin/sudo", "-u", "sprite-token", "--", "/bin/token"],
+        golden: { claudeVersion: "1.0.0", agy: { version: "1.0.0", installer: ["sudo", "-u", "sprite-install", "--", "install", "{version}"] } },
+      },
       permissionAgent: { isolation: { ...isolation, user } },
+      ...overrides,
     }));
     return readConfig(file).config;
   };
-  for (const user of ["member", "worker", "server", "wrapped", "team"]) assert.throws(() => read(user), /different account.*sudo target/, user);
+  for (const user of ["member", "worker", "server", "wrapped", "team", "eval-prefix", "eval-member", "eval-server", "grader",
+    "briefing", "graph", "project-setup", "project-check", "focused", "guard", "sprite-setup", "sprite-token", "sprite-install"])
+    assert.throws(() => read(user), /different account.*sudo target/, user);
+  const withLaunch = (command: string, ...args: string[]) => read(isolation.user, {
+    repositoryBriefings: { command: `/usr/bin/${command}`, args },
+  });
+  for (const flag of ["--u", "--us", "--use", "--user"]) {
+    assert.throws(() => withLaunch("sudo", flag, isolation.user), /different account.*sudo target/, flag);
+    assert.throws(() => withLaunch("sudo", `${flag}=${isolation.user}`), /different account.*sudo target/, flag);
+  }
+  for (const [command, ...args] of [["doas", "-u"], ["run0", "--user"], ["pkexec", "--user"], ["su", "-"]])
+    assert.throws(() => withLaunch(command, ...args, isolation.user), /different account/, command);
+  for (const command of ["run0", "pkexec"])
+    assert.throws(() => withLaunch(command, `--user=${isolation.user}`), /different account/, command);
+  assert.throws(() => withLaunch("sudo", "-u", "#1000"), /numeric UID/);
+  assert.throws(() => withLaunch("env", "--", "sudo", "--us=#1000"), /numeric UID/);
+  assert.throws(() => withLaunch("env", "-S", "env -S '$WRAPPER -u member'"), /Cannot resolve an env launch/);
+  assert.doesNotThrow(() => read("member", { permissionAgent: {}, repositoryBriefings: sudo("#1000") }));
+  let host: string | undefined;
+  try { host = userInfo().username; } catch {}
+  if (host && host !== "root" && /^[a-z_][a-z0-9_-]{0,31}$/.test(host)) assert.throws(() => read(host), /different account from the host/);
+  const previous = process.env.USER;
+  try {
+    process.env.USER = "test-host";
+    assert.throws(() => read("test-host"), /different account from the host/);
+  } finally {
+    if (previous === undefined) delete process.env.USER;
+    else process.env.USER = previous;
+  }
   assert.throws(() => read("root"), /cannot run as root/);
   const config = read(isolation.user);
   assert.deepEqual(config.permissionAgent?.isolation, isolation);

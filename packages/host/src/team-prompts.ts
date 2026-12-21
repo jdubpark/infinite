@@ -15,6 +15,7 @@ import {
   type PromptRenderTarget,
   type TeamPromptSection,
 } from "./team-prompt-sections.js";
+import { privateSearchAuthors, searchAuthorVisible, visibleSearchDecisions, visibleSearchTask, type SearchAuthor } from "./team-search-visibility.js";
 import { TeamError } from "./team-workspace.js";
 import { redactCheckCommand } from "./sprites/guest-input.js";
 import type { BlockerEvidence, TeamMember, TeamModelProfile, TeamProject, TeamRun, TeamScout, TeamTask, TeamPermissionRecoveryStep, TeamPermissionRecoveryView, TeamView } from "./team-types.js";
@@ -223,7 +224,40 @@ function goalContextText(goal: NonNullable<TeamRun["goal"]>, role?: TeamMember["
   const criteria = record.criteria.map(item => item.id === "c0" ? { ...item, statement: successCriteria } : item);
   return `${JSON.stringify(rest)}\nSuccess criteria from the owner's objective record, version ${record.version}. Each names how it is checked; c0 is the owner's success text${record.criteria.some(item => item.derived) ? "; a criterion marked derived came from the intent check and the owner has not confirmed it" : ""}:\n${JSON.stringify(criteria)}${record.register ? `\n${registerText(record.register)}` : ""}${rows}`;
 }
+export const recoveryAuthorityGuidance = "Replan only within the existing objective, pinned verification, permissions, and parent scope. Do not bypass a provider denial or infer owner approval; ask the owner if a material decision is needed.";
+
+function visibleRecoveryFeedback(feedback: string | undefined, authors: readonly SearchAuthor[]): string | undefined {
+  if (!feedback?.includes("Automatic PM recovery ") || !authors.some(author => feedback.includes(author.memberId))) return feedback;
+  return `Diagnose and resolve the interrupted work using the available evidence. Preserve original workspaces, inspect permitted work read-only, and carry only approved work forward through a new assignment. ${recoveryAuthorityGuidance}`;
+}
+
+function visibleSearchRun(run: TeamRun): TeamRun {
+  const authors = privateSearchAuthors(run);
+  if (!authors.length) return run;
+  const visible = (memberId: string | undefined, revision?: number) => searchAuthorVisible(authors, memberId, revision);
+  const recovery = run.recovery;
+  const permissionRecovery = run.permissionRecovery;
+  const hiddenRequests = new Set((permissionRecovery?.requests ?? []).filter(item => !visible(item.targetMemberId, item.revision)).map(item => item.id));
+  return {
+    ...run,
+    tasks: (run.tasks ?? []).map(task => visibleSearchTask(task, authors)),
+    continuations: run.continuations?.map(item => ({ ...item, tasks: item.tasks.map(task => visibleSearchTask(task, authors)),
+      ...(item.reason.startsWith("Automatic PM recovery after ") && authors.some(author => author.revision === undefined || author.revision === item.revision) ? { reason: "Automatic recovery" } : {}) })),
+    members: (run.members ?? []).filter(member => visible(member.memberId, member.revision)),
+    decisions: visibleSearchDecisions(run, authors),
+    recovery: recovery && (visible(recovery.source.memberId, recovery.source.revision) ? recovery : { ...recovery, source: { ...recovery.source, memberId: "unattributed", reason: "Automatic recovery required", code: "recovery", reportKind: undefined } }),
+    permissionRecovery: permissionRecovery && {
+      requests: (permissionRecovery.requests ?? []).filter(item => !hiddenRequests.has(item.id)),
+      steps: (permissionRecovery.steps ?? []).filter(item => !hiddenRequests.has(item.requestId)),
+      outcomes: (permissionRecovery.outcomes ?? []).filter(item => !hiddenRequests.has(item.requestId)),
+    },
+    permissionAgentDecisions: run.permissionAgentDecisions?.filter(item => visible(item.memberId)),
+  };
+}
+
 export function teamContext(run: TeamRun, feedback?: string, configuredProject?: Pick<TeamProject, "setup" | "checks">, role?: TeamMember["role"], permissionRecoveryHistory: TeamPermissionRecoveryView[] = [], advisoryMemory?: string): TeamContextSnapshot {
+  feedback = visibleRecoveryFeedback(feedback, privateSearchAuthors(run));
+  run = visibleSearchRun(run);
   const continuations = (run as TeamRun & { continuations?: TeamContinuationSnapshot[] }).continuations ?? [];
   const snapshot: TeamContextSnapshot = {
     schemaVersion: 1,
@@ -386,6 +420,10 @@ function requestReadersInstructions(run: TeamRun, lead = false): string {
 const HOST_SCOUT_SENTENCE = "The host assigns each scout's profile; omit agentProfileId from scouts.";
 const textSections = (...texts: string[]): TeamPromptSection[] => texts.filter(Boolean).map(text => ({ kind: "text", text }));
 export function teamPromptSpec(run: TeamRun, role: TeamMember["role"], task?: TeamTask | TeamScout, feedback?: string, provider: Provider = run.provider, modelProfile?: TeamModelProfile, configuredProject?: Pick<TeamProject, "setup" | "checks">, permissionRecoveryHistory: TeamPermissionRecoveryView[] = [], publishHeads = true, advisoryMemory?: string): { prompt: string; promptSections: TeamPromptSection[] } {
+  const authors = privateSearchAuthors(run);
+  if (task && "dependsOn" in task) task = visibleSearchTask(task, authors);
+  feedback = visibleRecoveryFeedback(feedback, authors);
+  run = visibleSearchRun(run);
   const deliveryBranch = teamDeliveryBranch(run) ?? "";
   if (role === "delivery" && run.delivery && !deliveryBranch) throw new TeamError(409, "delivery-branch-unknown", UNKNOWN_DELIVERY_BRANCH);
   const visibleProject = configuredProject && withoutPrivateSettings(configuredProject);
@@ -579,7 +617,8 @@ export function teamPrompt(run: TeamRun, role: TeamMember["role"], task?: TeamTa
 }
 
 export function ownerDirectionLines(run: Pick<TeamRun, "steering" | "decisions">): string[] {
-  const ownerAnswers = (run.decisions ?? []).filter(decision => decision.answer && decision.answeredBy === "owner");
+  const decisions = "searches" in run ? visibleSearchDecisions(run as TeamRun) : run.decisions;
+  const ownerAnswers = (decisions ?? []).filter(decision => decision.answer && decision.answeredBy === "owner");
   return [
     ...(run.steering ?? []).filter(ownerSteering).map(item => item.text),
     ...ownerAnswers.map(item => `Owner answered "${decisionAuthorityQuestion(item)}": ${item.answer}`),

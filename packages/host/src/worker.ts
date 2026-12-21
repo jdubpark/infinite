@@ -39,6 +39,7 @@ import {
 import { Journal, writeSealed } from "./vault.js";
 import { ensureSocketDir, socketPath } from "./ipc.js";
 import { startHookServer, HookPayloadError, type HookAnswer, type HookReply, type HookRoute } from "./hooks.js";
+import { readEntryRun } from "./team-search-visibility.js";
 import { EvidenceReader } from "./evidence/reader.js";
 import { evidenceDatabasePath } from "./evidence/store.js";
 import { BLACKBOARD_READ_VERSION } from "./evidence/blackboard.js";
@@ -305,6 +306,7 @@ let evidenceReader: EvidenceReader | undefined;
 const entryRoute = session.team?.entryTools
   ? createEntryRoute({
       team: session.team,
+      readRun: () => readEntryRun(stateDir, key, session.team!, session.id),
       history: recovery?.entries,
       own: () => ({ token: hookToken, url: hookServer?.url ?? "", credentials: [...issuedCredentials] }),
       reader: () => {

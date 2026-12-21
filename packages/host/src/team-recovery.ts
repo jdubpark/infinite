@@ -3,7 +3,8 @@ import { inputSourceLabel, type TeamContinuation, type TeamContinue, teamContinu
 import { includeDeliveryReviewContributors, potentialRecoveryContributorFamilies } from "./delivery-review.js";
 import { randomUUID } from "node:crypto";
 import { dirname, relative } from "node:path";
-import { pullRequestBranch, teamDeliveryBranch, UNREPORTED_ROLES } from "./team-prompts.js";
+import { privateSearchAuthors, searchAuthorVisible } from "./team-search-visibility.js";
+import { pullRequestBranch, recoveryAuthorityGuidance, teamDeliveryBranch, UNREPORTED_ROLES } from "./team-prompts.js";
 import type { LinearService } from "./linear.js";
 import { assertMemberReadOnly, prepareRecoveredWorkspace, TeamError, teamHead } from "./team-workspace.js";
 import { activeMember, automaticRecoveryLimit, commitId, deliveredAtRevision, digest, recoveriesUsed, type TeamKernel, terminalPermissionCoordinator, timestamp } from "./team-kernel.js";
@@ -539,12 +540,14 @@ export class TeamRecovery {
       const preservedCopy = preservedWorkspace
         ? `The original integration workspace is preserved at ${preservedWorkspace}. Inspect its exact state and retained diff read-only against ${head}; its dirty or conflicted edits were not imported into the clean recovery workspace. Carry only approved work forward through a new assignment.`
         : "The integration workspace matched the recorded head and was clean.";
-      const retainedMemberWorkspaces = run.members.filter(member => member.revision === source.revision && !UNREPORTED_ROLES.has(member.role)).slice(0, 60)
+      const privateAuthors = privateSearchAuthors(run);
+      const sourceVisible = searchAuthorVisible(privateAuthors, source.memberId, source.revision);
+      const retainedMemberWorkspaces = run.members.filter(member => member.revision === source.revision && !UNREPORTED_ROLES.has(member.role) && searchAuthorVisible(privateAuthors, member.memberId, member.revision)).slice(0, 60)
         .map(member => `${member.memberId} (${member.role}${member.taskId ? `, task ${member.taskId}` : ""}; ${member.status}; base ${member.baseCommit}): ${member.cwd}`);
       const memberCopies = retainedMemberWorkspaces.length
         ? `Retained member workspaces for affected revision ${source.revision} are listed below. Inspect them read-only at their recorded base commits; preserve the original copies and use a new assignment to carry only approved work forward.\n${retainedMemberWorkspaces.join("\n")}`
         : "No non-permission member workspace was recorded for the affected revision.";
-      const feedback = `Automatic PM recovery ${recovery.attempts} of ${automaticRecoveryLimit}. Diagnose and resolve the reported ${source.code} from member ${source.memberId} at revision ${source.revision}. The original report and every sibling report remain in team history. ${preservedCopy} ${memberCopies} Replan only within the existing objective, pinned verification, permissions, and parent scope. Do not bypass a provider denial or infer owner approval; ask the owner if a material decision is needed. Source evidence: ${source.reason}`;
+      const feedback = `Automatic PM recovery ${recovery.attempts} of ${automaticRecoveryLimit}. ${sourceVisible ? `Diagnose and resolve the reported ${source.code} from member ${source.memberId} at revision ${source.revision}.` : "Diagnose and resolve the interrupted work using the available evidence."} ${privateAuthors.length ? "The team context contains the available reports." : "The original report and every sibling report remain in team history."} ${preservedCopy} ${memberCopies} ${recoveryAuthorityGuidance}${sourceVisible ? ` Source evidence: ${source.reason}` : ""}`;
       stored.deliveryReviewLineage = includeDeliveryReviewContributors(stored.deliveryReviewLineage, head,
         potentialRecoveryContributorFamilies(run, source.revision));
       const nextRevision = run.revision + 1;

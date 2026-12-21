@@ -29,7 +29,7 @@ import {
   type PermissionTurnLauncher,
   type ReportOptions,
 } from "../packages/host/src/permission-reviewer.js";
-import { hostProtectedPaths, permissionAgentConfigSchema, protectedInstallPath, type PermissionAgentSettings } from "../packages/host/src/permission-agent-config.js";
+import { hostProtectedPaths, permissionAgentConfigSchema, permissionAgentSettings, protectedInstallPath, type PermissionAgentSettings } from "../packages/host/src/permission-agent-config.js";
 import { PermissionReviewHeld } from "../packages/host/src/permission-agent-types.js";
 import type { PermissionRequest, PermissionReviewContext } from "../packages/host/src/permission-agent-types.js";
 import { agentAcceptOption, oneShotRejectOption, permissionRequestShape } from "../packages/host/src/team-permissions.js";
@@ -526,6 +526,9 @@ test("reviewer isolation requires a distinct non-root sudo account and normalize
   assert.throws(() => read("root"), /cannot run as root/);
   const config = read(isolation.user);
   assert.deepEqual(config.permissionAgent?.isolation, isolation);
+  const binding = permissionBinding(permissionAgentSettings(config));
+  assert.notEqual(binding, permissionBinding(permissionAgentSettings(read(account("other")))));
+  assert.notEqual(binding, permissionBinding(permissionAgentSettings({})));
   const protectedPaths = hostProtectedPaths(config, "/opt/host");
   for (const directory of [isolation.launcherDir, isolation.workRoot]) {
     const write = tool("Write", { file_path: join(directory, "claude"), content: "x" });

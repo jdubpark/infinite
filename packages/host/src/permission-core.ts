@@ -29,6 +29,7 @@ import {
 import type { TeamModelProfile } from "./team-types.js";
 import { replayIssues, requiresPilot, type PermissionPilotReport } from "./permission-pilot.js";
 import { pilotDigest } from "./permission-replay.js";
+import { SHIPPED_REVIEWER_WRAPPER_SHA256 } from "./reviewer-isolation.js";
 
 export const REVIEW_WINDOW_MS = 5 * 60 * 1000;
 const STRONG_ATTEMPTS = 2;
@@ -67,6 +68,7 @@ export interface PermissionAgentCoreService extends PermissionAgentCore {
 }
 
 export interface BindingParts {
+  isolation?: PermissionAgentSettings["isolation"];
   policy: string;
   tiers: readonly string[];
   classes: readonly string[];
@@ -84,13 +86,14 @@ export function bindingDigest(parts: BindingParts): string {
     classRules: parts.classRules,
     light: parts.light ? profileIdentity(parts.light) : null,
     strong: parts.strong.map(profileIdentity),
+    ...(parts.isolation ? { isolation: { ...parts.isolation, wrapper: SHIPPED_REVIEWER_WRAPPER_SHA256 } } : {}),
     ...(parts.pilot ? { pilot: parts.pilot } : {}),
   })).digest("hex");
 }
 
 export function permissionBinding(settings: PermissionAgentSettings, facts: HostRuleFacts = {}): string {
   return bindingDigest({ policy: PERMISSION_POLICY_TEXT, tiers: tierTexts(), classes: INTERRUPT_CLASSES, classRules: classRulesDigest(facts),
-    light: settings.light, strong: settings.strong, ...(requiresPilot(settings) ? { pilot: pilotDigest() } : {}) });
+    isolation: settings.isolation, light: settings.light, strong: settings.strong, ...(requiresPilot(settings) ? { pilot: pilotDigest() } : {}) });
 }
 
 export function createPermissionAgentCore(options: PermissionCoreOptions): PermissionAgentCoreService {

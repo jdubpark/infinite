@@ -50,6 +50,7 @@ export const permissionAgentConfigSchema = z.object({
 export type PermissionAgentConfig = z.infer<typeof permissionAgentConfigSchema>;
 
 export interface PermissionAgentSettings {
+  isolation?: ReviewerIsolationConfig;
   light?: TeamModelProfile;
   strong: PermissionProfile[];
   maxMissRate: number;
@@ -78,6 +79,7 @@ export function permissionAgentSettings(config: {
 }): PermissionAgentSettings {
   const block = config.permissionAgent;
   return {
+    ...(block?.isolation ? { isolation: block.isolation } : {}),
     light: block?.light ?? config.teams?.lineup?.permissionReviewer,
     strong: (block?.strong ?? []).map(profile => {
       if (profile.provider !== "nanocode") return profile;

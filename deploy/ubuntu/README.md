@@ -254,7 +254,7 @@ Grant the reviewer traversal through the instance root without adding it to the 
 sudo setfacl -m u:infinite-work-reviewer:--x /srv/infinite-data/instances/work
 ```
 
-Writes to either configured directory outside the session require the owner. After enabling isolation, run the [readiness replay](../../docs/cli.md#check-readiness-and-replay) for the new set of protected paths.
+Writes to either configured directory outside the session require the owner. A change to the reviewer account, either directory or the shipped reviewer wrapper requires a new [readiness replay](../../docs/cli.md#check-readiness-and-replay).
 
 The sudoers rule uses `NOSETENV` and keeps `INFINITE_REVIEWER` in `env_keep`. Install the reviewer wrapper unchanged for every instance. When updating it, update `SHIPPED_REVIEWER_WRAPPER_SHA256` in `packages/host/src/reviewer-isolation.ts`. The member wrapper has separate default and instance fingerprints. Before each sudo turn the host checks the wrapper and CLI paths, including intermediate symlinks. A failed check returns `unsupported` and the host logs the reason. [Permission reviewer security](../../docs/security.md)
 

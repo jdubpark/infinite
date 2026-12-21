@@ -11,6 +11,7 @@ export interface DetectedPrompt {
   acceptsText: boolean;
   multiSelect: boolean;
   pinned: boolean;
+  commandPanel?: "claude-bash";
   fingerprint: string;
   blockStart: number;
   blockEnd: number;
@@ -69,6 +70,40 @@ export function cleanLine(line: string): string {
   return line.slice(start, end);
 }
 
+function numberedHeader(clean: string[], start: number) {
+  const above: string[] = [];
+  for (let i = start - 1; i >= 0 && above.length < HEADER_LIMIT; i--) {
+    if (OPTION.test(clean[i]) || BOX_TOP.test(clean[i])) break;
+    if (clean[i] === "" || RULE.test(clean[i])) continue;
+    above.unshift(clean[i]);
+    if (HEADER_TITLE.test(clean[i])) break;
+  }
+  const headerTitle = above.findIndex((l) => HEADER_TITLE.test(l));
+  const permissionQuestion = findLastIndex(above, (l) => l.endsWith("?") && PERMISSION.test(l));
+  const titleIndex = headerTitle >= 0 ? headerTitle : permissionQuestion >= 0 ? permissionQuestion : findLastIndex(above, (l) => l.endsWith("?"));
+  const title = titleIndex >= 0 ? above[titleIndex] : above.at(-1) ?? "";
+  const detailLines = above.filter((_, i) => i !== titleIndex && above[i] !== title);
+  return { title, detailLines };
+}
+
+function claudeBashHeader(lines: string[], start: number) {
+  let top = start - 1;
+  while (top >= 0 && !/^─{3,}$/.test(lines[top].trim())) top--;
+  if (top < 0) return;
+  const [heading, description, opening, ...body] = lines.slice(top + 1, start);
+  while (body.length && !body.at(-1)?.trim()) body.pop();
+  const title = body.pop()?.trim();
+  while (body.length && !body.at(-1)?.trim()) body.pop();
+  const warning = body.pop()?.trim();
+  const closing = body.pop()?.trim();
+  if (heading?.trim() !== "Bash command" || !description?.trim() || title !== "Do you want to proceed?" || !warning ||
+      closing !== "╌".repeat(lines[top].trim().length) || opening.trim() !== closing ||
+      !body.every(line => /^ │(?: |$)/.test(line))) return;
+  const command = body.map(line => line.slice(3));
+  if (!command.some(line => line.trim())) return;
+  return { title, detailLines: [heading.trim(), description.trim(), "", ...command, "", warning] };
+}
+
 export function detectPrompt(lines: string[], provider: Provider): DetectedPrompt | null {
   const clean = lines.map(cleanLine);
   const codeMode = detectCodeModeConfirmation(clean);
@@ -76,29 +111,21 @@ export function detectPrompt(lines: string[], provider: Provider): DetectedPromp
   const block = lastOptionBlock(clean, lines);
   if (block) {
     const { start, end, options, highlighted } = block;
-    const above: string[] = [];
-    for (let i = start - 1; i >= 0 && above.length < HEADER_LIMIT; i--) {
-      if (OPTION.test(clean[i]) || BOX_TOP.test(clean[i])) break;
-      if (clean[i] === "" || RULE.test(clean[i])) continue;
-      above.unshift(clean[i]);
-      if (HEADER_TITLE.test(clean[i])) break;
-    }
-    const headerTitle = above.findIndex((l) => HEADER_TITLE.test(l));
-    const permissionQuestion = findLastIndex(above, (l) => l.endsWith("?") && PERMISSION.test(l));
-    const titleIndex = headerTitle >= 0 ? headerTitle : permissionQuestion >= 0 ? permissionQuestion : findLastIndex(above, (l) => l.endsWith("?"));
-    const title = titleIndex >= 0 ? above[titleIndex] : above.at(-1) ?? "";
-    const detailLines = above.filter((_, i) => i !== titleIndex && above[i] !== title);
+    const pinned = pinnedAfter(clean, end);
+    const panel = provider === "claude" && pinned && options[0].label === "Yes" && options.at(-1)?.label === "No"
+      ? claudeBashHeader(lines, start) : undefined;
+    const { title, detailLines } = panel ?? numberedHeader(clean, start);
     const detail = boundedDetail(detailLines);
     const footer = clean.slice(end + 1, end + 3).join(" ");
     const multiSelect = MULTI.test(footer);
-    const pinned = pinnedAfter(clean, end);
     let kind: PromptKind = "menu";
     if (PERMISSION.test(title)) kind = "permission";
     else if (options.some((o) => QUESTION_OPTION.test(o.label))) kind = "question";
     const acceptsText = options.some((o) => o.role === "reject-with-feedback");
     return {
       kind, title, detail, options, highlighted, acceptsText, multiSelect, pinned,
-      fingerprint: [title, ...normalisedLines(detail), ...options.map((o) => o.label)].join("\n"),
+      ...(panel ? { commandPanel: "claude-bash" as const } : {}),
+      fingerprint: [title, ...(panel?.detailLines ?? normalisedLines(detail)), ...options.map((o) => o.label)].join("\n"),
       blockStart: start, blockEnd: end,
     };
   }
@@ -116,7 +143,6 @@ export function detectPrompt(lines: string[], provider: Provider): DetectedPromp
       blockStart: lastIndex, blockEnd: lastIndex,
     };
   }
-  void provider;
   return null;
 }
 

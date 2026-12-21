@@ -354,7 +354,8 @@ export class TeamService {
   statuses() { return [...this.records.values()].filter(stored => !stored.run.replay).map(stored => ({ id: stored.run.id, title: stored.run.title, status: stored.run.status, reason: stored.run.reason, resumable: this.canResume(stored) && !stored.run.goal && !stored.run.missionId, goal: Boolean(stored.run.goal), mission: Boolean(stored.run.missionId), ...(stored.run.autonomy ? { autonomy: stored.run.autonomy } : {}) })); }
   decisionQueueCandidates() { return this.views.decisionQueueCandidates(); }
   decisionQueueSessionOrigin(runId: string, role: string) { const run = this.records.get(runId)?.run; return run && { id: run.id, title: run.title, role }; }
-  promptOwner(sessionId: string, prompt: Prompt): "coordinator" | "user" | "undecided" { return this.views.promptOwner(sessionId, prompt); }
+  promptAssignment(sessionId: string, prompt: Prompt) { return this.views.promptAssignment(sessionId, prompt); }
+  promptOwner(sessionId: string, prompt: Prompt): "coordinator" | "user" | "undecided" { return this.promptAssignment(sessionId, prompt).owner; }
   missionIdOf(id: string): string | undefined { return this.record(id).run.missionId; }
   goalIdOf(id: string): string | undefined { return this.records.get(id)?.run.goal?.id; }
   assessmentOf(id: string): Pick<TeamRun, "revision" | "assessment"> | undefined {

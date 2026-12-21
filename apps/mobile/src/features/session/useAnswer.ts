@@ -46,7 +46,7 @@ export function useAnswer(
   connection: Connection,
   id: string,
   prompt: Prompt | undefined,
-  refresh: () => void,
+  refresh: (() => void) | undefined,
   control: Pick<SessionControlHandle, "leaseId" | "refused">,
   requiresControl: boolean,
 ) {
@@ -103,6 +103,7 @@ export function useAnswer(
             promptId: body.promptId,
             status: {
               kind: "error",
+              option: body.option,
               message: `${error.message} This retry was refused. Earlier delivery remains unconfirmed; its request ID is kept.`,
               retry: true,
             },
@@ -139,6 +140,7 @@ export function useAnswer(
           promptId: body.promptId,
           status: {
             kind: "error",
+            option: body.option,
             message:
               error instanceof ApiError
                 ? error.message
@@ -149,13 +151,13 @@ export function useAnswer(
       }
     } finally {
       inFlight.current = false;
-      refresh();
+      refresh?.();
     }
   }
 
   function answer(option?: number, text?: string) {
     if (!prompt) return;
-    void deliver({
+    return deliver({
       requestId: Crypto.randomUUID(),
       promptId: prompt.id,
       ...(option !== undefined ? { option } : {}),
@@ -164,7 +166,7 @@ export function useAnswer(
   }
 
   function retry() {
-    if (pendingAnswer.current) void deliver(pendingAnswer.current, true);
+    if (pendingAnswer.current) return deliver(pendingAnswer.current, true);
   }
 
   return {

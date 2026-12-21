@@ -23,6 +23,7 @@ export interface Prompt {
   source: PromptSource;
   hash?: string;
   pinned?: boolean;
+  commandPanel?: "claude-bash";
   delegable?: boolean;
 }
 

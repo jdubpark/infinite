@@ -120,8 +120,8 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
     openLinkedEntity(router, entity, machine);
   }, [machine, router]);
 
-  const openDecisions = useCallback(() => {
-    router.push({ pathname: "/decisions", params: { machine } });
+  const openDecisions = useCallback((decision: string) => {
+    router.push({ pathname: "/decisions", params: { machine, decision } });
   }, [machine, router]);
 
   const openSession = useCallback((sessionId: string) => {

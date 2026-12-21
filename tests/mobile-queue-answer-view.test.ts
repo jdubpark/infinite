@@ -1,0 +1,376 @@
+import { after, before, describe, test } from "node:test";
+import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
+import { build, type Plugin } from "esbuild";
+import { chromium, type Browser, type Page } from "playwright";
+import type { Prompt } from "@infinite/attention";
+import type { ControlLease } from "../apps/mobile/src/api/client.ts";
+import { prompt, sessionId, since } from "./fixtures/mobile-queue-answer-data.ts";
+import { permissionChoices } from "../apps/mobile/src/features/queue/permissionChoices.ts";
+
+const executablePath = process.env.PLAYWRIGHT_CHROMIUM_PATH || chromium.executablePath();
+const harness = fileURLToPath(new URL("./fixtures/mobile-queue-answer-harness.tsx", import.meta.url));
+const nativePath = fileURLToPath(new URL("./fixtures/mobile-queue-answer-native.tsx", import.meta.url));
+const partsPath = fileURLToPath(new URL("./fixtures/mobile-permissions-native.tsx", import.meta.url));
+const origin = "http://127.0.0.1";
+const sessionPath = `/api/sessions/${sessionId}`;
+
+const standIns: Plugin = {
+  name: "mobile-queue-answer-native",
+  setup(builder) {
+    builder.onResolve({ filter: /^(react-native|expo-router|expo-crypto|expo-secure-store|@infinite\/remote)$/ }, () => ({ path: nativePath }));
+    builder.onResolve({ filter: /^(?:\.\.\/teams\/parts|\.\/parts|\.\.\/\.\.\/components\/Glass)$/ }, () => ({ path: partsPath }));
+  },
+};
+
+type Mutation = { path: string; body: Record<string, unknown>; lease?: string };
+function host() {
+  return {
+    prompt: prompt as Prompt | undefined,
+    role: "owner" as "owner" | "controller",
+    queueUnavailable: false,
+    holder: null as ControlLease | null,
+    writes: [] as Mutation[],
+    holdClaim: undefined as Promise<void> | undefined,
+    holdAnswer: undefined as Promise<void> | undefined,
+    loseAnswerReply: false,
+  };
+}
+type Host = ReturnType<typeof host>;
+function deferred() {
+  let release!: () => void;
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  return { wait, release };
+}
+async function waitForWrite(machine: Host, count: number) {
+  const deadline = Date.now() + 5000;
+  while (machine.writes.length < count && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(machine.writes.length, count);
+}
+function actions(machine: Host) {
+  return machine.writes.map(write => write.path === `${sessionPath}/control` ? write.body.action : "answer");
+}
+const action = (page: Page, label: string) => page.getByRole("button", { name: label, exact: true });
+const closed = (page: Page) => page.getByLabel("Closed decisions");
+
+
+test("quick actions require an unambiguous, current one-time choice and a plain rejection", () => {
+  const [yes, always, no] = prompt.options;
+  assert.deepEqual(permissionChoices({ ...prompt, options: [no, { ...always, role: "accept-always" }, yes] }), { approve: 0, reject: 2 });
+  for (const variant of [
+    { options: [always, no] }, { options: [yes, always, { ...no, index: yes.index }] },
+    { options: [yes, { ...always, label: "Yes, for this project" }, no] },
+    { options: [yes, { ...no, role: "reject-with-feedback" as const }] },
+    { kind: "question" as const }, { hash: undefined }, { pinned: false }, { multiSelect: true }, { commandPanel: undefined },
+    { detail: "… +11 lines" }, { options: [yes, { ...always, role: "accept" as const }, no] },
+    { detail: "x… [+12 chars]" }, { detail: "[truncated]" }, { detail: "git reset --hard" },
+    { destructive: { pattern: "git-reset-hard" } }, { title: "Trust this workspace?" },
+  ]) assert.equal(permissionChoices({ ...prompt, ...variant }), undefined);
+});
+
+describe("phone queue permission answers", () => {
+  let browser: Browser;
+  let script: string;
+  before(async () => {
+    script = (await build({ entryPoints: [harness], bundle: true, write: false, format: "iife", jsx: "automatic", logLevel: "silent", plugins: [standIns], define: { "process.env.NODE_ENV": '"production"' } })).outputFiles[0].text;
+    browser = await chromium.launch({ executablePath });
+  });
+  after(() => browser?.close());
+
+  async function open(machine: Host, queue = false) {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(5000);
+    const errors: string[] = [];
+    page.on("pageerror", error => errors.push(error.message));
+    await page.route(`${origin}/view`, route => route.fulfill({ contentType: "text/html", body: '<div id="root"></div>' }));
+    await page.route(`${origin}/api/**`, async route => {
+      const request = route.request(), path = new URL(request.url()).pathname;
+      const reply = (body: unknown, status = 200) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) }).catch(() => {});
+      if (request.method() === "GET" && path === "/api/me") return reply({ role: machine.role });
+      if (request.method() === "GET" && path === "/api/decision-queue") {
+        if (machine.queueUnavailable) return reply({ error: "Offline" }, 503);
+        const first = { key: "team:t:1", kind: "team", revision: 1, since, origin: { id: "t", title: "Older team" },
+          decision: { id: "1", question: "Ready?", options: ["Continue"], createdAt: since }, answerPath: "/api/teams/t/decisions/1/answer" };
+        const requested = { key: `session:${sessionId}:7`, kind: "session", since, origin: { id: sessionId, title: "Check the report" },
+          prompt: machine.prompt, reviewReason: "This team reached its limit of 25 permission reviews.", answerPath: `${sessionPath}/answer` };
+        return reply({ decisions: machine.prompt ? [first, requested] : [first] });
+      }
+      if (request.method() === "GET" && path === sessionPath) {
+        return reply({
+          id: sessionId, title: "Check the report", provider: "claude", backend: "infinite", status: "running", seq: 1, createdAt: since,
+          capabilities: { inputControl: 1, terminalSnapshot: 1 }, control: machine.holder,
+          attention: {
+            state: machine.prompt ? "needs-you" : "working", prompt: machine.prompt,
+            source: "screen", since, lastActivityAt: since, now: "Checking the report", hooks: "active", hookErrors: 0, sawTurnEnd: false,
+          },
+        });
+      }
+      if (request.method() === "POST") {
+        const body = request.postDataJSON() as Mutation["body"];
+        const lease = request.headers()["x-infinite-control"];
+        machine.writes.push({ path, body, lease });
+        if (path === `${sessionPath}/control`) {
+          if (body.action === "claim") {
+            await machine.holdClaim;
+            if (machine.holder && body.takeover !== true) return reply({ error: "Another device controls this session", code: "control-busy" }, 409);
+            machine.holder = { id: "phone-lease", label: "Phone", expiresAt: Date.now() + 60_000 };
+          } else if (body.leaseId === machine.holder?.id && body.action === "release") machine.holder = null;
+          return reply({ control: machine.holder });
+        }
+        if (path === `${sessionPath}/answer`) {
+          await machine.holdAnswer;
+          if (!lease || lease !== machine.holder?.id) return reply({ error: "Control lost", code: "control-lost" }, 409);
+          if (body.promptId !== machine.prompt?.id) return reply({ error: "Prompt changed", code: "prompt-changed" }, 409);
+          if (machine.loseAnswerReply) {
+            machine.loseAnswerReply = false;
+            return route.abort();
+          }
+          machine.prompt = undefined;
+          return reply({ requestId: body.requestId, state: "delivered", seq: 2, result: "closed" });
+        }
+      }
+      return reply({ error: "Not found" }, 404);
+    });
+    await page.goto(`${origin}/view${queue ? "#queue" : ""}`);
+    await page.addScriptTag({ content: script });
+    if (!queue) await page.getByText(prompt.title, { exact: true }).waitFor();
+    return { page, errors };
+  }
+
+  test("the linked queue shows the reason, answers the selected request and advances only on closure", async () => {
+    const machine = host();
+    const { page, errors } = await open(machine, true);
+    try {
+      await page.getByText("This team reached its limit of 25 permission reviews.").waitFor();
+      assert.equal(await page.getByText("Older team").count(), 0);
+      await action(page, "Reject").click();
+      await page.getByText("Older team").waitFor();
+      await action(page, "Continue").click({ trial: true });
+      assert.deepEqual(actions(machine), ["claim", "answer", "release"]);
+      assert.deepEqual(errors, []);
+    } finally { await page.close(); }
+  });
+
+  test("following the same Feed link with controller access provides no permission actions", async () => {
+    const machine = host();
+    machine.role = "controller";
+    const { page, errors } = await open(machine, true);
+    try {
+      await page.getByText("Only the owner can answer this request.").waitFor();
+      assert.equal(await action(page, "Approve once").count(), 0);
+      assert.equal(await action(page, "Take control").count(), 0);
+      assert.deepEqual(machine.writes, []);
+      assert.deepEqual(errors, []);
+    } finally { await page.close(); }
+  });
+
+  test("a controller's ordinary answer keeps its retry identity through a queue outage", async () => {
+    const machine = host();
+    machine.prompt = { ...prompt, kind: "question", commandPanel: undefined, title: "Keep this report?",
+      options: [prompt.options[0], { ...prompt.options[2], index: 1 }] };
+    machine.role = "controller";
+    machine.loseAnswerReply = true;
+    const { page, errors } = await open(machine, true);
+    try {
+      await action(page, "Take control").click();
+      await action(page, "Yes").click();
+      const retry = action(page, "Retry");
+      await retry.waitFor();
+      assert.equal(await action(page, "No").isDisabled(), true);
+      machine.queueUnavailable = true;
+      await page.getByText("Offline. Answers stay off until the queue refreshes.", { exact: true }).waitFor();
+      assert.equal(await retry.isDisabled(), true);
+      machine.queueUnavailable = false;
+      await retry.click();
+      await page.getByText("Older team").waitFor();
+      const answers = machine.writes.filter(write => write.path === `${sessionPath}/answer`);
+      assert.equal(answers.length, 2);
+      assert.deepEqual(answers[0].body, answers[1].body);
+      assert.deepEqual(errors, []);
+    } finally { await page.close(); }
+  });
+
+  for (const [label, option] of [["Approve once", 0], ["Reject", 2]] as const) {
+    test(`one tap on ${label} claims unheld control, submits the option, and releases after closure`, async () => {
+      const machine = host(), reply = deferred();
+      machine.holdAnswer = reply.wait;
+      const { page, errors } = await open(machine);
+      try {
+        assert.equal(await action(page, label).count(), 1, "the queue shows the direct decision action");
+        await action(page, label).click();
+        await waitForWrite(machine, 2);
+        assert.deepEqual(actions(machine), ["claim", "answer"]);
+        assert.deepEqual(machine.writes[0].body, { action: "claim" });
+        const { requestId, ...body } = machine.writes[1].body;
+        assert.match(String(requestId), /^[0-9a-f-]{36}$/i);
+        assert.deepEqual(body, { promptId: prompt.id, option });
+        assert.equal(machine.writes[1].lease, "phone-lease");
+        assert.equal(await closed(page).innerText(), "0");
+        assert.equal(await page.getByLabel("Queue navigation").innerText(), "Locked");
+        reply.release();
+        await waitForWrite(machine, 3);
+        await page.getByText("1", { exact: true }).waitFor();
+        assert.deepEqual(actions(machine), ["claim", "answer", "release"]);
+        assert.deepEqual(machine.writes[2].body, { action: "release", leaseId: "phone-lease" });
+        assert.equal(await closed(page).innerText(), "1");
+        assert.deepEqual(errors, []);
+      } finally {
+        reply.release();
+        await page.close();
+      }
+    });
+  }
+
+  test("a remote holder requires an explicit takeover before either quick action", async () => {
+    const machine = host();
+    machine.holder = { id: "other-lease", label: "Laptop", expiresAt: Date.now() + 60_000 };
+    const { page, errors } = await open(machine);
+    try {
+      await action(page, "Take over").waitFor();
+      assert.equal(await action(page, "Approve once").isDisabled(), true);
+      assert.equal(await action(page, "Reject").isDisabled(), true);
+      assert.deepEqual(machine.writes, []);
+      assert.deepEqual(errors, []);
+    } finally { await page.close(); }
+  });
+
+  test("revealing a persistent choice cannot claim control or send it", async () => {
+    const machine = host();
+    const { page } = await open(machine);
+    try {
+      const persistent = page.getByRole("button", { name: /don’t ask again/ });
+      assert.equal(await persistent.count(), 0);
+      await action(page, "More options").click();
+      assert.equal(await persistent.isDisabled(), true);
+      assert.deepEqual(machine.writes, []);
+      await action(page, "Take control for more options").click();
+      await persistent.click({ trial: true });
+      assert.deepEqual(actions(machine), ["claim"]);
+    } finally { await page.close(); }
+  });
+
+  test("a second tap or going offline while claiming cannot send an answer", async () => {
+    const machine = host(), claim = deferred();
+    machine.holdClaim = claim.wait;
+    const { page } = await open(machine);
+    try {
+      await action(page, "Approve once").click();
+      await waitForWrite(machine, 1);
+      assert.equal(await action(page, "Reject").isDisabled(), true);
+      await page.evaluate(() => {
+        (window as unknown as { setQueueGate: (gate: { online: boolean; permitted: boolean }) => void })
+          .setQueueGate({ online: false, permitted: false });
+      });
+      await page.getByText("This device key can view but not steer.").waitFor();
+      claim.release();
+      await waitForWrite(machine, 2);
+      assert.deepEqual(actions(machine), ["claim", "release"]);
+      assert.equal(await closed(page).innerText(), "0");
+    } finally {
+      claim.release();
+      await page.close();
+    }
+  });
+
+  test("a prompt changed during the claim is not answered even when its ID is unchanged", async () => {
+    const machine = host(), claim = deferred();
+    machine.holdClaim = claim.wait;
+    const { page, errors } = await open(machine);
+    try {
+      await action(page, "Approve once").click();
+      await waitForWrite(machine, 1);
+      machine.prompt = { ...prompt, hash: "prompt-b", detail: "python3 other.py" };
+      claim.release();
+      await waitForWrite(machine, 2);
+      assert.deepEqual(actions(machine), ["claim", "release"]);
+      assert.equal(await closed(page).innerText(), "0");
+      assert.deepEqual(errors, []);
+    } finally {
+      claim.release();
+      await page.close();
+    }
+  });
+
+  test("going offline or read-only disables previously available decisions", async () => {
+    const machine = host();
+    const { page, errors } = await open(machine);
+    const gate = (online: boolean, permitted: boolean) => page.evaluate(value => {
+      (window as unknown as { setQueueGate: (value: { online: boolean; permitted: boolean }) => void }).setQueueGate(value);
+    }, { online, permitted });
+    try {
+      const approve = action(page, "Approve once"), reject = action(page, "Reject");
+      await approve.click({ trial: true });
+      await gate(false, true);
+      await approve.and(page.locator(":disabled")).waitFor();
+      assert.equal(await reject.isDisabled(), true);
+      await gate(true, false);
+      await page.getByText("This device key can view but not steer.").waitFor();
+      assert.equal(await approve.isDisabled(), true);
+      assert.equal(await reject.isDisabled(), true);
+      assert.deepEqual(machine.writes, []);
+      assert.deepEqual(errors, []);
+    } finally { await page.close(); }
+  });
+
+  test("an unconfirmed answer keeps its request ID for Retry and disables fresh choices", async () => {
+    const machine = host();
+    machine.loseAnswerReply = true;
+    const { page, errors } = await open(machine);
+    try {
+      await action(page, "Approve once").click();
+      const retry = action(page, "Retry");
+      await retry.waitFor();
+      assert.equal(await closed(page).innerText(), "0");
+      assert.equal(await action(page, "Approve once").isDisabled(), true);
+      assert.equal(await action(page, "Reject").isDisabled(), true);
+      await retry.click();
+      await page.getByText("1", { exact: true }).waitFor();
+      const answers = machine.writes.filter(write => write.path === `${sessionPath}/answer`);
+      assert.equal(answers.length, 2);
+      assert.deepEqual(answers[0].body, answers[1].body);
+      assert.equal(await closed(page).innerText(), "1");
+      assert.deepEqual(errors, []);
+    } finally { await page.close(); }
+  });
+
+  test("role loss during claim cancels the answer and gives up control", async () => {
+    const machine = host(), claim = deferred();
+    machine.holdClaim = claim.wait;
+    const { page } = await open(machine);
+    try {
+      await action(page, "Approve once").click();
+      await waitForWrite(machine, 1);
+      machine.role = "controller";
+      claim.release();
+      await waitForWrite(machine, 2);
+      assert.deepEqual(actions(machine), ["claim", "release"]);
+    } finally {
+      claim.release();
+      await page.close();
+    }
+  });
+
+  test("a persistent retry after control expires needs a separate explicit claim", async () => {
+    const machine = host();
+    machine.loseAnswerReply = true;
+    const { page, errors } = await open(machine);
+    try {
+      await action(page, "More options").click();
+      await action(page, "Take control for more options").click();
+      await page.getByRole("button", { name: /don’t ask again/ }).click();
+      const retry = action(page, "Retry");
+      await retry.waitFor();
+      machine.holder = null;
+      await action(page, "Take control").waitFor();
+      assert.equal(await retry.isDisabled(), true);
+      assert.deepEqual(actions(machine), ["claim", "answer"]);
+      await action(page, "Take control").click();
+      await retry.click();
+      await waitForWrite(machine, 5);
+      assert.deepEqual(actions(machine), ["claim", "answer", "claim", "answer", "release"]);
+      assert.equal(machine.writes[1].body.option, 1);
+      assert.deepEqual(machine.writes[1].body, machine.writes[3].body);
+      assert.deepEqual(errors, []);
+    } finally { await page.close(); }
+  });
+});

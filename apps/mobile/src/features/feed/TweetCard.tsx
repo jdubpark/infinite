@@ -179,7 +179,7 @@ export const TweetCard = memo(function TweetCard({
   onPressMore?: (post: FeedPostView) => void;
   onPressLinkedEntity?: (entity: FeedLinkedEntity) => void;
   onAnswerDecision?: (post: FeedPostView, answer: FeedDecisionAnswerPayload) => void;
-  onOpenDecisions?: () => void;
+  onOpenDecisions?: (key: string) => void;
   onOpenSession?: (sessionId: string) => void;
 }) {
   const [busyLike, setBusyLike] = useState(false);

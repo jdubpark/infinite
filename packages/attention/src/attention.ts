@@ -187,6 +187,7 @@ export function screenDecision(att: Attention, detected: DetectedPrompt | null, 
         kind: detected.kind, title: detected.title, detail: detected.detail, options: detected.options,
         highlighted: detected.highlighted, acceptsText: detected.acceptsText, multiSelect: detected.multiSelect,
         pinned: detected.pinned, source: "screen", fingerprint: detected.fingerprint,
+        ...(detected.commandPanel ? { commandPanel: detected.commandPanel } : {}),
       },
     };
   }
@@ -207,6 +208,7 @@ export function mergeScreenIntoPrompt(prompt: Prompt, detected: DetectedPrompt, 
     acceptsText: detected.acceptsText,
     multiSelect: Boolean(prompt.multiSelect) || Boolean(detected.multiSelect),
     pinned: detected.pinned,
+    commandPanel: detected.commandPanel,
     destructive: prompt.destructive ?? blockDestructive(detected),
     hash,
   };

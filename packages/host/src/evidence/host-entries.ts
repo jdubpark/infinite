@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { TeamDecision, TeamMember, TeamRun, TeamTask } from "../team-types.js";
+import { privateSearchAuthors, searchAuthorVisible, visibleSearchDecisions } from "../team-search-visibility.js";
 import { decisionAuthorityQuestion } from "../team-types.js";
 import { canonicalJson } from "./crypto.js";
 import type { EntryAuthorRole, HostEntry, HostEntryKind } from "./entry-types.js";
@@ -58,11 +59,12 @@ function steeringIndexes(run: TeamRun): number[] {
 }
 
 function answeredDecisions(run: TeamRun): TeamDecision[] {
-  return list(run.decisions).filter(decision => decision.answer !== undefined && decision.answeredBy === "owner");
+  return visibleSearchDecisions(run).filter(decision => decision.answer !== undefined && decision.answeredBy === "owner");
 }
 
 function reportingMembers(run: TeamRun): (TeamMember & { role: EntryAuthorRole })[] {
-  return list(run.members).filter((member): member is TeamMember & { role: EntryAuthorRole } => member.report !== undefined && member.role !== "permission-coordinator" && member.role !== "evaluator" && member.role !== "judge");
+  const authors = privateSearchAuthors(run);
+  return list(run.members).filter((member): member is TeamMember & { role: EntryAuthorRole } => searchAuthorVisible(authors, member.memberId, member.revision) && member.report !== undefined && member.role !== "permission-coordinator" && member.role !== "evaluator" && member.role !== "judge");
 }
 
 function integratedTasks(run: TeamRun): { task: TeamTask; memberId: string }[] {

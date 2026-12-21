@@ -1,7 +1,8 @@
-import test from "node:test";
+import test, { type TestContext } from "node:test";
+import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdtempSync, mkdirSync, realpathSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EvidenceStore, evidenceDatabasePath } from "../packages/host/src/evidence/store.js";
@@ -12,7 +13,9 @@ import { routingModule } from "../packages/host/src/routing-store.js";
 import { wakeObjective } from "../packages/host/src/goal-standing.js";
 import { goalStandingSchema } from "../packages/host/src/goal-types.js";
 import { commandDigest } from "../packages/host/src/objective-input.js";
-import type { Criterion } from "../packages/host/src/objective-types.js";
+import { teamGitArgs, teamGitEnvironment } from "../packages/host/src/team-workspace.js";
+import { bindSearchGoal } from "./fixtures/search-goal.js";
+import { schedulerFixture } from "./fixtures/team-scheduler.js";
 import { SignalService } from "../packages/host/src/signals/service.js";
 import { addToPendingWake, signalKinds } from "../packages/host/src/signals/types.js";
 import { TeamReadPool, readStepToScout } from "../packages/host/src/team-read-pool.js";
@@ -183,22 +186,30 @@ test("team-warm-repair opts in for single-implementer round 1 check/review failu
   assert.equal(selectWarmRepairTarget(multiTask, "check", projectEnabled), undefined, "multi-task ambiguity falls back");
 });
 
-test("team-search-runtime validates project config, gates on mode, and drives live & measure search lifecycles", () => {
+function searchBase(t: TestContext, runtime: TeamSearchRuntime, run: TeamRun) {
+  const f = schedulerFixture();
+  t.after(() => f.close());
+  const cwd = run.workspace = f.run.workspace;
+  const git = (...args: string[]) => execFileSync("git", teamGitArgs(cwd, args), { cwd, env: teamGitEnvironment(), encoding: "utf8", input: "" }).trim();
+  const path = "tests/a.test.ts";
+  mkdirSync(join(cwd, "tests"));
+  writeFileSync(join(cwd, path), "test");
+  git("add", path);
+  git("commit", "-qm", "Pin check");
+  const member = run.members[0]!, task = run.tasks[0]!;
+  const base = member.baseCommit = run.baseCommit = run.headCommit = git("rev-parse", "HEAD");
+  member.runId = run.id;
+  task.revision = run.revision;
+  bindSearchGoal(run, runtime, TEST_CHECK, { path, blob: git("rev-parse", "HEAD:" + path), mode: "100644" });
+  const read = () => runtime.prepareSearchPins({ run }, member, task, undefined, new AbortController().signal);
+  return { git, read, base, path };
+}
+
+test("team-search-runtime validates project config, gates on mode, and drives live & measure search lifecycles", async t => {
   assert.equal(teamProjectSchema.safeParse({ checks: [TEST_CHECK], search: { mode: "live", attempts: 3 }, warmRepair: true }).success, true);
   assert.equal(teamProjectSchema.safeParse({ checks: [TEST_CHECK], search: { mode: "measure" } }).success, true);
 
-  const checkHash = commandDigest(TEST_CHECK);
-  const criterion: Criterion = {
-    id: "c1",
-    origin: "owner",
-    statement: "All tests pass",
-    check: { kind: "command", command: checkHash },
-    producer: "host",
-    threshold: { kind: "pass" },
-    pinned: [{ path: "tests/a.test.ts", blob: "e".repeat(40) }],
-    state: "active",
-  };
-
+  let explore = false;
   const events: string[] = [];
   const baseCalls: { commit: string; memberId?: string }[] = [];
   const captures: string[] = [];
@@ -214,6 +225,7 @@ test("team-search-runtime validates project config, gates on mode, and drives li
       now: () => NOW,
       limited: () => new Set(),
       startCandidateIds: () => ["imp-codex", "imp-claude", "imp-gemini"],
+      isExploratoryStart: () => explore,
       requiredChecks: () => [TEST_CHECK],
       freeSessionSlots: () => 4,
       activeWorkerCount: () => 1,
@@ -294,27 +306,56 @@ test("team-search-runtime validates project config, gates on mode, and drives li
 
   const offRuntime = createHarness("off");
   const offCase = makeRunAndTask();
-  assert.equal(offRuntime.admitTaskSearch({ run: offCase.run }, offCase.member, offCase.task, { criterion, pinnedAtBase: true }), undefined);
+  assert.equal(offRuntime.admitTaskSearch({ run: offCase.run }, offCase.member, offCase.task), undefined);
   assert.equal(offCase.run.searches, undefined);
   assert.equal(offRuntime.startHistory("alpha").length, 0);
 
   const liveRuntime = createHarness("live");
   const liveCase = makeRunAndTask();
   const holder = { run: liveCase.run };
-  const ownedPinTask = { ...liveCase.task, paths: ["tests/a.test.ts"] };
-  assert.deepEqual(liveRuntime.admitTaskSearch(holder, liveCase.member, ownedPinTask, { criterion, pinnedAtBase: true }), { admitted: false, condition: 4 });
-  assert.deepEqual(liveRuntime.admitTaskSearch(holder, liveCase.member, liveCase.task, { criterion, pinnedAtBase: true, explore: true }), { admitted: false, condition: 5 });
+  const { git, read, base, path } = searchBase(t, liveRuntime, liveCase.run);
+  const admit = (pins: Awaited<ReturnType<typeof read>>) => liveRuntime.admitTaskSearch(holder, liveCase.member, liveCase.task, { pins });
+  const pins = await read();
+  const blob = git("rev-parse", "HEAD:" + path);
+  for (const [fault, mode, object] of [
+    ["executable bit", "100755", blob],
+    ["symlink", "120000", blob],
+    ["content", "100644", git("hash-object", "-w", "--stdin")],
+    ["missing file", "", ""],
+  ]) {
+    if (mode) git("update-index", "--cacheinfo", [mode, object, path].join(","));
+    else git("update-index", "--force-remove", path);
+    git("commit", "-qm", "Change check " + fault);
+    liveCase.run.headCommit = liveCase.member.baseCommit = git("rev-parse", "HEAD");
+    assert.deepEqual(admit(await read()), { admitted: false, condition: 4 }, fault);
+    assert.deepEqual(admit(pins), { admitted: false, condition: 4 }, "evidence from a different base");
+  }
+  liveCase.member.baseCommit = base;
+  const original = await read();
+  assert.deepEqual(admit(undefined), { admitted: false, condition: 4 });
+  const paths = liveCase.task.paths;
+  for (const overlap of ["tests", path, path + "/child"]) {
+    liveCase.task.paths = [overlap];
+    assert.deepEqual(admit(pins), { admitted: false, condition: 4 });
+  }
+  liveCase.task.paths = paths;
+  liveCase.task.criterionRefs!.objectiveVersion++;
+  assert.deepEqual(admit(pins), { admitted: false, condition: 3 });
+  liveCase.task.criterionRefs!.objectiveVersion--;
+  explore = true;
+  assert.deepEqual(admit(pins), { admitted: false, condition: 5 });
+  explore = false;
   assert.equal(liveRuntime.startHistory("alpha").length, 0, "ineligible starts must not dilute share history");
 
   for (let i = 0; i < 3; i++) {
-    assert.deepEqual(liveRuntime.admitTaskSearch(holder, liveCase.member, liveCase.task, { criterion, pinnedAtBase: true }), { admitted: false, condition: 7 });
+    assert.deepEqual(admit(original), { admitted: false, condition: 7 });
   }
-  const admitted = liveRuntime.admitTaskSearch(holder, liveCase.member, liveCase.task, { criterion, pinnedAtBase: true });
+  const admitted = admit(original);
   assert.ok(admitted && admitted.admitted);
   assert.equal(liveCase.run.searches?.length, 1);
   assert.equal(searchStateSchema.safeParse(liveCase.run.searches![0]).success, true);
   assert.equal(baseCalls.length, 1);
-  assert.equal(baseCalls[0]!.commit, COMMIT_A);
+  assert.equal(baseCalls[0]!.commit, base);
 
   const searchId = liveCase.run.searches![0]!.id;
   liveRuntime.onGateCompleted(holder, searchId, { outcome: "fail", ms: 200, failures: 1 });
@@ -371,7 +412,8 @@ test("team-search-runtime validates project config, gates on mode, and drives li
   const measureRuntime = createHarness("measure");
   const measureCase = makeRunAndTask();
   const measureHolder = { run: measureCase.run };
-  const measureAdmit = measureRuntime.admitTaskSearch(measureHolder, measureCase.member, measureCase.task, { criterion, pinnedAtBase: true });
+  const measure = searchBase(t, measureRuntime, measureCase.run);
+  const measureAdmit = measureRuntime.admitTaskSearch(measureHolder, measureCase.member, measureCase.task, { pins: await measure.read() });
   assert.ok(measureAdmit && measureAdmit.admitted);
   assert.equal(measureRuntime.onMemberResult(measureHolder, measureCase.member), false, "measure mode does not block integration");
   assert.equal(measureRuntime.outcomeSourceForTask(measureCase.run, measureCase.task), "production");
@@ -700,7 +742,7 @@ test("ci-failure wake signals record safely, coalesce per (checkName, commit), a
   }
 });
 
-test("live and resumed searches keep the recorded start removals and recheck a queued challenger", t => {
+test("live and resumed searches keep the recorded start removals and recheck a queued challenger", async t => {
   const root = mkdtempSync(join(tmpdir(), "infinite-search-start-"));
   const store = new EvidenceStore({ databasePath: evidenceDatabasePath(root), vaultKey: randomBytes(32) });
   t.after(() => { store.close(); rmSync(root, { recursive: true, force: true }); });
@@ -712,10 +754,6 @@ test("live and resumed searches keep the recorded start removals and recheck a q
     ...LINEUP,
     implementers: [...LINEUP.implementers, { id: "contributor", label: "Contributor", provider: "opencode",
       model: "meta/muse-spark", variant: "high", tier: "light", dataUse: "contributor" }],
-  };
-  const criterion: Criterion = {
-    id: "c1", origin: "owner", statement: "All tests pass", check: { kind: "command", command: commandDigest(TEST_CHECK) },
-    producer: "host", threshold: { kind: "pass" }, pinned: [{ path: "tests/a.test.ts", blob: "e".repeat(40) }], state: "active",
   };
   const launches: string[][] = [], limited = new Set<"claude" | "antigravity">(["claude"]);
   const runtime = new TeamSearchRuntime({
@@ -745,11 +783,13 @@ test("live and resumed searches keep the recorded start removals and recheck a q
   });
   const holder = { run };
   const member = run.members[0]!, task = run.tasks[0]!;
+  const { read } = searchBase(t, runtime, run);
+  const pins = await read();
   const chosen = recorder.applyStart({ run, task, limited, featureMap: undefined, publishHeads: false, entryTools: false, objectiveDigest: false, codeMode: false });
   assert.equal(chosen?.id, member.modelProfile?.id);
   limited.clear();
-  for (let i = 0; i < 3; i++) runtime.admitTaskSearch(holder, member, task, { criterion, pinnedAtBase: true });
-  assert.equal(runtime.admitTaskSearch(holder, member, task, { criterion, pinnedAtBase: true })?.admitted, true);
+  for (let i = 0; i < 3; i++) runtime.admitTaskSearch(holder, member, task, { pins });
+  assert.equal(runtime.admitTaskSearch(holder, member, task, { pins })?.admitted, true);
   const searchId = run.searches![0]!.id;
   runtime.onGateCompleted(holder, searchId, { outcome: "fail", ms: 200, failures: 1 });
   runtime.onMemberResult(holder, member);

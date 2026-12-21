@@ -7,7 +7,8 @@ import { findSecret, type SecretClass } from "./evidence/secret-scan.js";
 import type { EvidenceDb } from "./evidence/types.js";
 import { ENTRY_ROLES } from "./entry-roles.js";
 import { HookPayloadError, type HookReply } from "./hooks.js";
-import type { TeamAssignment, TeamRole } from "./team-types.js";
+import { privateSearchAuthors, type SearchAuthor } from "./team-search-visibility.js";
+import type { TeamAssignment, TeamRole, TeamRun } from "./team-types.js";
 
 export type { PendingEntry } from "./evidence/entry-types.js";
 
@@ -52,6 +53,7 @@ export type EntryRouteOptions = {
   history?: { posts: ReadonlyMap<string, unknown>; readCalls: number; servedBytes: number };
   own: () => { token: string; url: string; credentials?: readonly string[] };
   reader: () => Pick<EvidenceReader, "read">;
+  readRun: () => TeamRun | undefined;
   running: () => boolean;
   reported: () => boolean;
   append: (type: "team-entry" | "team-entry-read", data: Record<string, unknown>) => void;
@@ -92,12 +94,14 @@ export function createEntryRoute(options: EntryRouteOptions): { handle(body: unk
   };
   for (const [requestId, body] of options.history?.posts ?? []) remember(requestId, bytesOf(body));
 
-  const read = <T>(fn: (db: EvidenceDb, scope: MemberScope) => T): T => {
+  const read = <T>(fn: (db: EvidenceDb, scope: MemberScope, authors: readonly SearchAuthor[]) => T): T => {
     try {
       return options.reader().read(db => {
         const scope = readMemberScope(db, team.memberId);
         if (scope === undefined || scope.runId !== team.runId) throw new Error("no scope for this member");
-        return fn(db, scope);
+        const run = options.readRun();
+        if (!run || run.id !== team.runId) throw new Error("no current run for this member");
+        return fn(db, scope, privateSearchAuthors(run));
       });
     } catch (error) {
       if (error instanceof HookPayloadError) throw error;
@@ -139,7 +143,7 @@ export function createEntryRoute(options: EntryRouteOptions): { handle(body: unk
         }
         const supersedes = "supersedes" in entry ? entry.supersedes : undefined;
         if (supersedes !== undefined) {
-          const target = read((db, scope) => supersedeTarget(db, scope, supersedes));
+          const target = read((db, scope, authors) => supersedeTarget(db, scope, supersedes, authors));
           if (target === undefined) throw refuse(404, ENTRY_REFUSALS["entry-not-found"]);
           if (!supersedeAllowed(target, entry, binding.memberId)) throw refuse(403, ENTRY_REFUSALS["entry-supersede-forbidden"]);
         }
@@ -150,9 +154,9 @@ export function createEntryRoute(options: EntryRouteOptions): { handle(body: unk
       if (readCalls >= MAX_ATTEMPT_READ_CALLS) throw refuse(429, ENTRY_REFUSALS["entry-read-limit"]);
       let value: MemberList | MemberEntry;
       if (envelope.op === "list") {
-        value = read((db, scope) => listForMember(db, scope, envelope.query));
+        value = read((db, scope, authors) => listForMember(db, scope, envelope.query, undefined, authors));
       } else {
-        const found = read((db, scope) => getForMember(db, scope, envelope.entryId));
+        const found = read((db, scope, authors) => getForMember(db, scope, envelope.entryId, authors));
         if (found === undefined) throw refuse(404, ENTRY_REFUSALS["entry-not-found"]);
         if (found === "too-large") throw refuse(413, SERVED_TOO_LARGE);
         value = found;

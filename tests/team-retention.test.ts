@@ -447,7 +447,7 @@ test("integrated stopped member copies are removed while a pending operation sou
   } finally { await close(f, teams); }
 });
 
-test("member retention removes an integrated clone at its recorded recovery path", async () => {
+test("member retention waits for measurement before removing an integrated clone at its recovery path", async () => {
   const f = schedulerFixture();
   const at = new Date(Date.now() - 1000).toISOString();
   const memberId = randomUUID();
@@ -465,12 +465,21 @@ test("member retention removes an integrated clone at its recorded recovery path
   f.run.tasks = [{ id: "integrated", title: "Integrated task", instructions: "Complete the task", paths: ["src"], dependsOn: [], revision: 1,
     status: "integrated", memberId, commit: f.run.baseCommit }];
   f.run.events.push({ at, text: `${member.title} reported a result; its validated changes were integrated.` });
+  f.run.searches = [{ id: randomUUID(), state: "admitting", mode: "measure", start: "after-fail",
+    baseCommit: f.run.baseCommit, decisionKey: "integrated", command: "check", criterionId: "test",
+    contestants: [{ memberId, profileId: "worker", resultAt: at, captured: 1, commit: f.run.baseCommit, tree: f.run.baseCommit }] }];
   retention(f, { memberMinutes: 0 });
   f.writeTeam();
   const teams = openTeam(f, { now: () => Date.parse(at) + 1000 });
   try {
-    const stored = (teams as unknown as { records: Map<string, unknown> }).records.get(f.run.id)!;
-    await (teams as unknown as { retire(record: unknown): Promise<void> }).retire(stored);
+    const service = teams as unknown as { records: Map<string, { run: TeamRun }>; retire(record: unknown): Promise<void> };
+    const stored = service.records.get(f.run.id)!;
+    await service.retire(stored);
+    await teams.idle();
+    assert.ok(existsSync(cwd));
+    assert.equal(stored.run.members[0]!.workspaceRemovedAt, undefined);
+    stored.run.searches![0]!.state = "measured";
+    await service.retire(stored);
     await teams.idle();
     assert.equal(existsSync(cwd), false);
     assert.ok(teams.get(f.run.id).members.find(item => item.memberId === memberId)?.workspaceRemovedAt);

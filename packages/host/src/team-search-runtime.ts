@@ -2,12 +2,16 @@ import { randomUUID } from "node:crypto";
 import { heldRecordState } from "./objective-holder.js";
 import type { GoalRecordPort } from "./objective-intent.js";
 import { commandDigest } from "./objective-input.js";
-import type { Criterion } from "./objective-types.js";
+import { checkLabel } from "./objective-digest.js";
+import { rebuildVersion } from "./objective-record.js";
+import { readSearchPins, searchPinsHold, type SearchCriterion, type SearchPins } from "./team-search-pins.js";
 import { familyOf } from "./permission-families.js";
+import { spareAttempts } from "./routing-rules.js";
 import {
   admit,
   isOpen,
   outcomeSource,
+  pendingChallengers,
   searchPolicy,
   step,
   type Admission,
@@ -22,7 +26,7 @@ import {
   type SearchState,
   type TeamSearch,
 } from "./search-engine.js";
-import { coversPoint, eligibleImplementers, memberLimit, profileSupportsTrack, type TeamCommand, type TeamMember, type TeamModelProfile, type TeamRun, type TeamTask } from "./team-types.js";
+import { coversPoint, eligibleImplementers, profileSupportsTrack, type TeamCommand, type TeamMember, type TeamModelProfile, type TeamRun, type TeamTask } from "./team-types.js";
 import { teamPathAllowed } from "./team-workspace.js";
 import type { Config, Provider } from "./types.js";
 
@@ -58,39 +62,8 @@ export interface SearchHost {
   close?(): void;
 }
 
-export interface SearchAdmissionOptions {
-  criterion?: Criterion;
-  pinnedAtBase?: boolean;
-  explore?: boolean;
-  now?: string;
-}
-
 export function projectSearchConfig(run: Pick<TeamRun, "projectId" | "handoff">, config: Pick<Config, "projects">): TeamSearch | undefined {
   return run.handoff?.project?.search ?? config.projects.find(item => item.id === run.projectId)?.team?.search;
-}
-
-export function resolveTaskCriterion(
-  holder: SearchHolder,
-  task: TeamTask,
-  goals?: GoalRecordPort,
-  override?: Criterion,
-): { criterion?: Criterion; shared: boolean } {
-  if (override) {
-    const shared = holder.run.tasks.some(other => other.id !== task.id && other.criterionRefs?.criteria.includes(override.id));
-    return { criterion: override, shared };
-  }
-  const refs = task.criterionRefs?.criteria ?? [];
-  if (refs.length !== 1) return { shared: false };
-  const criterionId = refs[0]!;
-  const state = heldRecordState(holder, goals);
-  if (state.kind !== "ready") return { shared: false };
-  const criterion = state.record.criteria.find(item => item.id === criterionId);
-  const shared = holder.run.tasks.some(other => other.id !== task.id && other.criterionRefs?.criteria.includes(criterionId));
-  return { criterion, shared };
-}
-
-export function searchCommandFor(_run: TeamRun, search: SearchState, required: readonly TeamCommand[] | undefined): TeamCommand | undefined {
-  return (required ?? []).find(command => commandDigest(command) === search.command);
 }
 
 export class TeamSearchRuntime {
@@ -155,25 +128,55 @@ export class TeamSearchRuntime {
     return this.projectStarts.get(projectId) ?? [];
   }
 
-  admitTaskSearch(holder: SearchHolder, member: TeamMember, task: TeamTask, options?: SearchAdmissionOptions): Admission | undefined {
+  resolveTaskCriterion(holder: SearchHolder, task: TeamTask): SearchCriterion | undefined {
+    const { run } = holder;
+    const goal = run.goal, digest = goal?.record, refs = task.criterionRefs;
+    if (!goal || !digest || !refs || refs.objectiveVersion !== digest.version || refs.criteria.length !== 1 || task.revision !== run.revision) return;
+    const state = heldRecordState(holder, this.goals);
+    if (state.kind !== "ready" || state.record.owner.kind !== "goal" || state.record.owner.goalId !== goal.id) return;
+    let record = state.record;
+    if (record.version !== digest.version) {
+      try { record = rebuildVersion(record, digest.version); }
+      catch { return; }
+    }
+    const criterion = record.criteria.find(item => item.id === refs.criteria[0]);
+    if (!criterion || criterion.origin !== "owner" || criterion.state !== "active" || criterion.producer !== "host" ||
+        criterion.check.kind !== "command" || !criterion.pinned?.length) return;
+    const { command } = criterion.check;
+    const required = this.host.requiredChecks(run) ?? [];
+    if (!required.some(check => commandDigest(check) === command)) return;
+    const selected = digest.criteria.filter(item => item.id === criterion.id);
+    const entry = selected[0];
+    if (selected.length !== 1 || !entry || entry.derived || entry.producer !== "host" || entry.check !== checkLabel(criterion.check, required) ||
+        entry.statement !== (criterion.id === "c0" ? "" : criterion.statement)) return;
+    const shared = run.tasks.some(other => other.id !== task.id && other.criterionRefs?.criteria.includes(criterion.id));
+    const owned = criterion.pinned.some(pin => teamPathAllowed(pin.path, task.paths) || task.paths.some(path => teamPathAllowed(path, [pin.path])));
+    return { criterion, recordDigest: record.digest, shared, owned };
+  }
+
+  async prepareSearchPins(holder: SearchHolder, member: TeamMember, task: TeamTask, prefix: TeamCommand | undefined, signal: AbortSignal) {
+    if (!this.isEnabled(holder.run) || holder.run.replay) return;
+    const target = this.resolveTaskCriterion(holder, task);
+    if (target) return readSearchPins(target, holder.run.workspace, member.baseCommit, prefix, signal);
+  }
+
+  admitTaskSearch(holder: SearchHolder, member: TeamMember, task: TeamTask, options?: { pins?: SearchPins }): Admission | undefined {
     const run = holder.run;
     const policy = this.policyFor(run);
     if (policy.mode === "off") return undefined;
 
-    const { criterion, shared } = resolveTaskCriterion(holder, task, this.goals, options?.criterion);
+    const target = this.resolveTaskCriterion(holder, task);
+    const criterion = target?.criterion;
     const required = (this.host.requiredChecks(run) ?? []).map(commandDigest);
     const existing = run.searches ?? [];
-    const owned = Boolean(
-      criterion?.pinned?.some(pin => teamPathAllowed(pin.path, task.paths) || task.paths.some(path => teamPathAllowed(path, [pin.path]))),
-    );
     const firstAttempt = !run.members.some(
       other => other.revision === run.revision && other.taskId === task.id && other.memberId !== member.memberId,
     );
-    const atBase = options?.pinnedAtBase ?? (Boolean(criterion?.pinned?.length) && Boolean(member.baseCommit) && run.headCommit === member.baseCommit);
+    const atBase = searchPinsHold(target, member.baseCommit, options?.pins);
 
     const facts: AdmissionFacts = {
       id: randomUUID(),
-      now: options?.now ?? this.host.now(),
+      now: this.host.now(),
       policy,
       routing: {
         mode: run.routing?.mode ?? "off",
@@ -193,9 +196,9 @@ export class TeamSearchRuntime {
         risk: task.risk ?? "normal",
         firstAttempt,
         ...(criterion ? { criterionId: criterion.id } : {}),
-        criterionShared: shared,
+        criterionShared: target?.shared ?? false,
         duel: Boolean(run.replay),
-        exploratoryStart: options?.explore ?? this.host.isExploratoryStart?.(run, task) ?? false,
+        exploratoryStart: this.host.isExploratoryStart?.(run, task) ?? false,
         baseCommit: member.baseCommit,
         decisionKey: task.id,
       },
@@ -204,7 +207,7 @@ export class TeamSearchRuntime {
         profileId: member.modelProfile?.id ?? "",
       },
       ...(criterion ? { criterion } : {}),
-      pins: { atBase, owned },
+      pins: { atBase, owned: target?.owned ?? false },
       project: {
         paused: this.pausedProjects.has(run.projectId),
         starts: this.startHistory(run.projectId),
@@ -308,13 +311,31 @@ export class TeamSearchRuntime {
     if (index < 0) return undefined;
 
     const current = searches[index]!;
-    const task = run.tasks.find(item => item.id === current.decisionKey);
+    const task = this.currentTask(run, current);
+    if (isOpen(current) && event.kind !== "halt") {
+      if (!task) {
+        const halted = this.dispatchEvent(holder, searchId, { kind: "halt", reason: "revision" });
+        return event.kind === "started" ? this.dispatchEvent(holder, searchId, event) : halted;
+      }
+      if (event.kind === "resume" && !this.requiredCommand(run, current))
+        return this.dispatchEvent(holder, searchId, { kind: "halt", reason: "block" });
+    }
     const view = this.buildRunView(run, current, task);
     const result = step(current, event, view);
     searches[index] = result.search;
-    if (task) this.applyDecisions(holder, result.search, task, result.decisions);
+    this.applyDecisions(holder, result.search, task, result.decisions);
     this.host.save(holder);
-    return result.search;
+    return searches[index];
+  }
+
+  private currentTask(run: TeamRun, search: SearchState) {
+    const champion = run.members.find(member => member.memberId === search.contestants[0]?.memberId);
+    if (!champion || champion.revision !== run.revision || champion.taskId !== search.decisionKey) return;
+    return run.tasks.find(task => task.id === search.decisionKey && task.revision === run.revision);
+  }
+
+  private requiredCommand(run: TeamRun, search: SearchState) {
+    return this.host.requiredChecks(run)?.find(check => commandDigest(check) === search.command);
   }
 
   challengerProfiles(run: TeamRun, task: TeamTask): TeamModelProfile[] {
@@ -324,12 +345,27 @@ export class TeamSearchRuntime {
     return this.host.startCandidateIds(run, task).flatMap(id => eligible.filter(profile => profile.id === id));
   }
 
+  pendingChallengerProfiles(holder: SearchHolder, search: SearchState, task: TeamTask): TeamModelProfile[] {
+    const { run } = holder;
+    const primary = run.members.find(member => member.memberId === task.memberId);
+    if (run.replay || run.stopReason || this.hasPausedBrake(run.projectId) || this.currentTask(run, search) !== task ||
+        task.status !== "running" || task.risk === "elevated" || !primary || primary.role !== "implementer" || primary.runId !== run.id ||
+        primary.memberId !== search.contestants[0]?.memberId || primary.modelProfile?.id !== search.contestants[0]?.profileId ||
+        primary.baseCommit !== search.baseCommit || search.contestants.length !== 1 || search.base?.result !== "fail-check") return [];
+    const target = this.resolveTaskCriterion(holder, task);
+    if (!target || target.shared || target.owned || target.criterion.id !== search.criterionId ||
+        target.criterion.check.kind !== "command" || target.criterion.check.command !== search.command) return [];
+    const profiles = this.challengerProfiles(run, task);
+    const selected = pendingChallengers(search, this.buildRunView(run, search, task, profiles));
+    return selected.map(id => profiles.find(profile => profile.id === id)!);
+  }
+
   refuseChallengerLaunch(holder: SearchHolder, member: TeamMember): boolean {
     const { run } = holder;
     const search = this.findMemberSearch(run, member.memberId, "live");
     const contestant = search?.contestants.slice(1).find(item => item.memberId === member.memberId);
     if (!search || !contestant) return false;
-    const task = run.tasks.find(item => item.id === search.decisionKey);
+    const task = this.currentTask(run, search);
     if (isOpen(search) && !contestant.left && !contestant.resultAt) {
       if (task && member.modelProfile?.id === contestant.profileId &&
           this.challengerProfiles(run, task).some(profile => profile.id === contestant.profileId)) return false;
@@ -340,17 +376,18 @@ export class TeamSearchRuntime {
     return true;
   }
 
-  private buildRunView(run: TeamRun, current: SearchState, task: TeamTask | undefined): RunView {
+  private buildRunView(run: TeamRun, current: SearchState, task: TeamTask | undefined, profiles?: TeamModelProfile[]): RunView {
     const policy = this.policyFor(run);
     const championId = current.contestants[0]?.memberId;
     const champion = run.members.find(item => item.memberId === championId);
     const championFamily = champion?.modelProfile ? familyOf(champion.modelProfile) : undefined;
-    const candidates = () => task ? this.challengerProfiles(run, task).map(profile => ({
+    const candidates = () => task ? (profiles ?? this.challengerProfiles(run, task)).map(profile => ({
       profileId: profile.id, family: familyOf(profile), limited: false,
     })) : [];
     const activeWorkers = this.host.activeWorkerCount(run);
-    const spareWorkerSlots = Math.max(0, run.parallelism - activeWorkers);
-    const spareAttempts = Math.max(0, memberLimit(run) - run.members.length);
+    const ready = run.tasks.filter(item => item.status === "pending" &&
+      item.dependsOn.every(id => run.tasks.some(other => other.id === id && other.status === "integrated")));
+    const spareWorkerSlots = Math.max(0, run.parallelism - activeWorkers - ready.length);
 
     return {
       now: this.host.now(),
@@ -362,24 +399,25 @@ export class TeamSearchRuntime {
       get candidates() { return candidates(); },
       spareWorkerSlots,
       freeSessionSlots: Math.max(0, this.host.freeSessionSlots()),
-      spareAttempts,
+      spareAttempts: spareAttempts(run),
       widened: this.widenedHistory(run.projectId),
     };
   }
 
-  private applyDecisions(holder: SearchHolder, search: SearchState, task: TeamTask, decisions: readonly Decision[]): void {
+  private applyDecisions(holder: SearchHolder, search: SearchState, task: TeamTask | undefined, decisions: readonly Decision[]): void {
     const run = holder.run;
     for (const decision of decisions) {
-      if (decision.kind === "base-run") {
-        const command = searchCommandFor(run, search, this.host.requiredChecks(run));
-        if (command) this.host.runCheckCommand(holder, search, command, decision.commit);
-      } else if (decision.kind === "capture") {
+      if (task && (decision.kind === "base-run" || decision.kind === "gate")) {
+        const command = this.requiredCommand(run, search);
+        if (!command) {
+          this.dispatchEvent(holder, search.id, { kind: "halt", reason: "block" });
+          return;
+        }
+        this.host.runCheckCommand(holder, search, command, decision.commit, decision.kind === "gate" ? decision.memberId : undefined);
+      } else if (task && decision.kind === "capture") {
         const member = run.members.find(item => item.memberId === decision.memberId);
         if (member) this.host.captureCandidate(holder, search, member, task);
-      } else if (decision.kind === "gate") {
-        const command = searchCommandFor(run, search, this.host.requiredChecks(run));
-        if (command) this.host.runCheckCommand(holder, search, command, decision.commit, decision.memberId);
-      } else if (decision.kind === "start-challengers") {
+      } else if (task && decision.kind === "start-challengers") {
         const profiles = this.challengerProfiles(run, task).filter(profile => decision.profileIds.includes(profile.id));
         this.host.startChallengers(holder, search, task, decision.launch, profiles, decision.baseCommit);
       } else if (decision.kind === "stop") {
@@ -389,10 +427,10 @@ export class TeamSearchRuntime {
         }
       } else if (decision.kind === "stop-operations") {
         this.host.stopOperations(holder, search);
-      } else if (decision.kind === "integrate") {
+      } else if (task && decision.kind === "integrate") {
         const member = run.members.find(item => item.memberId === decision.memberId);
         if (member) this.host.integrateWinner(holder, search, member, task);
-      } else if (decision.kind === "release") {
+      } else if (task && decision.kind === "release") {
         const member = run.members.find(item => item.memberId === decision.memberId);
         if (member) this.host.releaseChampion(holder, search, member, task, decision.state, decision.reason);
       } else if (decision.kind === "cancel-launch") {

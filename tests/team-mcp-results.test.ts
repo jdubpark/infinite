@@ -264,6 +264,7 @@ function entryWorld() {
     team: { runId: implA.runId, memberId: implA.memberId, revision: implA.revision, role: implA.role, taskId: "a", entryTools: true },
     own: () => ({ token: TOKEN, url }),
     reader: () => reader,
+    readRun: () => run,
     running: () => true,
     reported: () => false,
     append: () => {},

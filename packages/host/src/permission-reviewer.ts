@@ -328,6 +328,8 @@ export function createCliTurnLauncher(options: CliTurnLauncherOptions): Required
   const launchOf = (profile: PermissionProfile) => profile.provider === "nanocode"
     ? nanocode && { command: nanocode.binaryPath, prefix: ["--auth-file", nanocode.authFile] }
     : reviewerCommand(profile.provider, options.agents[profile.provider]);
+  const sudoWrapper = (launch: ReturnType<typeof reviewerCommand>) =>
+    launch && isSudoLaunch(launch.command) ? checkReviewerWrapper(launch.prefix.at(-1)) : undefined;
 
   const openCodeToolsOff = (launch: { command: string; prefix: string[] }, major: OpenCodeMajor, env: NodeJS.ProcessEnv, cwd: string): Promise<boolean> => {
     const key = JSON.stringify([launch, major]);
@@ -353,8 +355,16 @@ export function createCliTurnLauncher(options: CliTurnLauncherOptions): Required
 
   return {
     prepare: probe.prepare,
-    supports: profile => profile.provider === "nanocode" ? probe.supports(profile.sha256) : launchOf(profile) !== undefined,
-    unsupportedReason: profile => profile.provider === "nanocode" ? probe.unsupportedReason(profile.sha256) : undefined,
+    supports(profile) {
+      if (profile.provider === "nanocode") return probe.supports(profile.sha256);
+      const launch = launchOf(profile);
+      return !!launch && sudoWrapper(launch)?.ok !== false;
+    },
+    unsupportedReason(profile) {
+      if (profile.provider === "nanocode") return probe.unsupportedReason(profile.sha256);
+      if (sudoWrapper(launchOf(profile))?.ok === false) return "The sudo reviewer wrapper or CLI failed verification. Check the reviewer installation.";
+      return undefined;
+    },
     async run(turn) {
       const profile = turn.profile;
       const nano = profile.provider === "nanocode";
@@ -367,8 +377,8 @@ export function createCliTurnLauncher(options: CliTurnLauncherOptions): Required
       };
       if (await held()) return { ok: false, failure: "held" };
       if (turn.signal?.aborted) return { ok: false, failure: "aborted" };
-      if (!nano && isSudoLaunch(launch.command)) {
-        const wrapper = checkReviewerWrapper(launch.prefix.at(-1));
+      const wrapper = nano ? undefined : sudoWrapper(launch);
+      if (wrapper) {
         if (!wrapper.ok) {
           process.stderr.write(`[Infinite] Permission reviewer refused: ${wrapper.reason}\n`);
           return { ok: false, failure: "unsupported" };

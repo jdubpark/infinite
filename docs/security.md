@@ -879,6 +879,15 @@ to the login directory require the owner. The login marker rejects an
 unmodified copy of Codex credentials. Anyone who can edit that file can
 also forge the marker. Use the [separate login flow](cli.md#set-up-a-nanocode-reviewer).
 
+With both Claude and Nanocode strong profiles, readiness requires the
+[built-in pilot](cli.md#check-readiness-and-replay). The host chooses the cases
+and scores the model responses. Its policy binding includes the case digest.
+The host seals the scores with the binding and the digest in the evidence
+store. File-based replays use a separate binding for this pairing. A missing
+login or a failed probe blocks readiness even after a passing pilot.
+Replay never grants a workspace or answers a live prompt. Saved delegations
+can take effect as soon as the host meets all readiness checks.
+
 The requesting agent receives one option key and, for a reject, a notice that
 the host builds from the reason code. The model's note goes to the journal for
 the owner. The permission agent cannot start work, message another session,

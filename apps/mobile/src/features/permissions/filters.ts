@@ -5,7 +5,23 @@ export type LogFilters = { rejected: boolean; raised: boolean; workspace: string
 export const NO_FILTERS: LogFilters = { rejected: false, raised: false, workspace: "", since: "" };
 export type Rates = { decisions: number; byVerdict: Record<Verdict, number>; replays: number; medianDecisionMs: number | null };
 export type Workspace = { workspaceId: string; name: string };
-export type PermissionStatus = { agent: string; workspaces: Workspace[]; rates: { lastHour: Rates; lastDay: Rates } | null; rateFlags: RateFlag[] | null };
+export type ProjectCoverage = { projectId: string; name: string; state: "covered" | "opt-out" | "not-covered" };
+export type WorkspaceCoverage = Workspace & {
+  state?: "delegated" | "partly-delegated" | "not-delegated";
+  projects?: ProjectCoverage[];
+};
+export type PermissionStatus = {
+  agent: string;
+  workspaces: WorkspaceCoverage[];
+  rates: { lastHour: Rates; lastDay: Rates } | null;
+  rateFlags: RateFlag[] | null;
+  readiness?: { ready: boolean; reasons: string[] };
+  replay?: {
+    pilot?: { cases: number };
+    latest: { cases: number; finishedAt: string; pilot?: object } | null;
+    running: { done: number; total: number } | null;
+  };
+};
 export type StatusLoad = { kind: "status"; status: PermissionStatus } | { kind: "refused"; message: string };
 
 const spans: Record<Exclude<Since, "">, number> = { "1h": 3_600_000, "24h": 86_400_000, "7d": 604_800_000 };
@@ -68,7 +84,6 @@ export function refusedStatus(failure: unknown): StatusLoad | null {
 export function rateBreakdown(rates: Rates) {
   return `${rates.byVerdict.allow} allowed · ${rates.byVerdict.reject} rejected · ${rates.byVerdict.owner} sent to you${rates.replays ? ` · ${rates.replays} replayed` : ""}`;
 }
-export const AGENT_INACTIVE = "The permission agent is not ready on this host, so it serves no request. Requests are handled as before.";
 export const FLAG_RULE = "A flag means a session had more than 20 decisions in the last hour and more than three times the workspace median per session per hour over the previous seven days. A flag does not stop work.";
 
 export type FlagSnapshot = { sequence: number; flags: RateFlag[] | null };

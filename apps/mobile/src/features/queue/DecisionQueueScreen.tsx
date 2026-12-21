@@ -9,6 +9,7 @@ import { LiveStatus, TopBar } from "../../components/Glass";
 import { age } from "../../status";
 import { theme } from "../../theme";
 import { runRequests } from "../../store/requests";
+import { decisionLogAvailable } from "../permissions/model";
 import { useRunRequest } from "../teams/useRunRequest";
 import { t } from "../teams/parts";
 import { answerGate, answerSend, createQueueState, decisionForPath, kindLabel, moveQueue, ownerPrompt, queueRequestKey, QUEUE_ME_POLL_MS, reconcileQueue, removeAnswered, SWAP_GUARD_MS, toggleChoice, type QueueDecision } from "./model";
@@ -115,6 +116,10 @@ export function DecisionQueueScreen({ connection, requested }: { connection: Con
               </> : <QueueSessionAnswer key={activeKey} connection={connection} decision={active} permitted={permitted} online={canAnswer}
                 onClosed={() => settle(active.key)} onSending={setSessionSending} onOpenSession={() => openSession(active.origin.id)} />}
               <Button compact secondary title="Open session" onPress={() => openSession(active.origin.id)} />
+              {active.prompt.kind === "permission" && me.data && decisionLogAvailable(me.data)
+                ? <Button compact secondary title="Permission agent status" disabled={navigationLocked}
+                  onPress={() => router.push({ pathname: "/permissions", params: { machine } })} />
+                : null}
             </> : <>
               <QueueChoices key={active.key} record={active.decision} selected={state.selected} enabled={canAnswer && !run.busy && !run.pending}
                 onToggle={value => setState(previous => toggleChoice(previous, value))} onAnswer={text => sendText(active, text)} />

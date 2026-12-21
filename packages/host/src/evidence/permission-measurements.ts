@@ -72,7 +72,8 @@ export class PermissionMeasurements implements ReplayResults {
     this.store.write(tx => tx.run(
       `INSERT INTO ${RUNS} (id, binding, set_digest, started_at, finished_at, cases, misses, relevant, miss_upper, result_sealed) VALUES (?,?,?,?,?,?,?,?,?,?)`,
       run.id, run.binding, run.setDigest, run.startedAt, run.finishedAt, run.cases, run.missRate.count, run.missRate.relevant,
-      run.missRate.upper, tx.seal(RUNS, run.id, { missRate: run.missRate, result: run.result }),
+      run.missRate.upper, tx.seal(RUNS, run.id, { missRate: run.missRate, result: run.result,
+        ...(run.pilot ? { proof: { binding: run.binding, setDigest: run.setDigest, pilot: run.pilot } } : {}) }),
     ));
   }
 
@@ -81,8 +82,11 @@ export class PermissionMeasurements implements ReplayResults {
       const row = db.get<{ id: string; binding: string; set_digest: string; started_at: string; finished_at: string; cases: number; result_sealed: string }>(
         `SELECT id, binding, set_digest, started_at, finished_at, cases, result_sealed FROM ${RUNS} WHERE binding=? ORDER BY seq DESC LIMIT 1`, binding);
       if (!row) return undefined;
-      const sealed = db.open<{ missRate: ReplayResultSummary["missRate"]; result: Record<string, unknown> }>(RUNS, row.id, row.result_sealed);
+      const sealed = db.open<{ missRate: ReplayResultSummary["missRate"]; result: Record<string, unknown>;
+        proof?: Pick<StoredReplayResult, "binding" | "setDigest" | "pilot"> }>(RUNS, row.id, row.result_sealed);
+      const proof = sealed.proof;
       return { id: row.id, binding: row.binding, setDigest: row.set_digest, startedAt: row.started_at, finishedAt: row.finished_at,
+        ...(proof && proof.binding === binding && proof.setDigest === row.set_digest ? { pilot: proof.pilot } : {}),
         cases: row.cases, missRate: sealed.missRate, result: sealed.result };
     });
   }

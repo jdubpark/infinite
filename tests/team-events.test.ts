@@ -7,8 +7,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { type ConfigComponents, configId, promptVersion, readGuidanceDigest } from "../packages/host/src/config-identity.js";
 import { EventOutbox, type OutboxEvent } from "../packages/host/src/evidence/outbox.js";
-import { EvidenceStore, evidenceDatabasePath } from "../packages/host/src/evidence/store.js";
-import type { RunEvent } from "../packages/host/src/evidence/types.js";
+import type { EvidenceStore } from "../packages/host/src/evidence/store.js";
+import { allEvents, eventsOfKind, openStore, type Fixture } from "./fixtures/team-event-store.js";
 import { MAX_OUTBOX_EVENTS } from "../packages/host/src/run-events.js";
 import { DEFAULT_TEAM_RETENTION, type TeamRun, teamGoalContextSchema } from "../packages/host/src/team-types.js";
 import { TeamError, TeamService } from "../packages/host/src/teams.js";
@@ -18,27 +18,6 @@ import { git, limitLineup, mixedLineup } from "./team-fixture.js";
 
 const SUMMARY_KEYS = ["tasks", "integrated", "members", "round", "checks", "recoveries", "decisionsByOwner",
   "decisionsByCoordinator", "steering", "permissionEscalations", "continuations"];
-
-type Fixture = ReturnType<typeof schedulerFixture>;
-
-function openStore(f: Fixture, key: Buffer): EvidenceStore {
-  return new EvidenceStore({ databasePath: evidenceDatabasePath(f.config.stateDir), vaultKey: key });
-}
-
-function allEvents(store: EvidenceStore, runId: string): RunEvent[] {
-  const events: RunEvent[] = [];
-  let after = 0;
-  for (;;) {
-    const page = store.events({ runId, after, limit: 500 });
-    events.push(...page.events);
-    if (!page.more) return events;
-    after = page.cursor;
-  }
-}
-
-function eventsOfKind(store: EvidenceStore, runId: string, kind: string): RunEvent[] {
-  return allEvents(store, runId).filter(event => event.kind === kind);
-}
 
 type Internal = {
   save(stored: unknown): void;

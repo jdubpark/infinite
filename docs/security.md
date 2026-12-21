@@ -832,13 +832,13 @@ collector reads only inside the session's own directory and does not search
 upward for a repository root.
 
 For a sudo Claude Code or OpenCode review, the host verifies the wrapper and the provider
-executable under `/opt/infinite-reviewer/v1/bin`. It checks the shipped wrapper
-or its named-instance rendering and checks ownership and permissions along both
+executable under `/opt/infinite-reviewer/v1/bin`. It checks the expected wrapper
+fingerprint and checks ownership and permissions along both
 paths, including symlink hops. The executables and directories must be root-owned
 and free of group or other write permissions. A failed check returns
 `unsupported` before spawning even a version probe, and the host logs the
-deployment step. Direct launches run as the host account and rely on the
-operator's configured executable.
+deployment step. The host accepts a Claude Code verdict only after a successful
+result and exit status zero. The parser stops the process early only on failure.
 
 The host marks every reviewer subprocess with `INFINITE_REVIEWER=1` and
 requests that assignment explicitly through sudo. With the installed
@@ -848,12 +848,28 @@ files, and skips workspace trust registration. OpenCode's `--version`,
 The member CLI tree under `/opt/infinite-agents/v1` can still be updated by the
 agent account. [Reviewer installation](../deploy/ubuntu/README.md#permission-reviewer-clis)
 
-Under sudo, Claude Code and OpenCode use the agent account for its provider login. Claude Code's
-`~/.claude` and OpenCode's data directory remain writable by other sessions
-under that account. Changes to credentials, cached provider state or endpoints
-that a CLI reads there can affect the account or service that produces a
-verdict. Installing root-owned executables leaves this shared-home boundary in
-place.
+With `permissionAgent.isolation`, the host runs Claude Code and OpenCode as
+the configured `user` through sudo. At config load it rejects `root`, the host
+account and accounts targeted by other configured launches. It also rejects
+numeric targets for `sudo`, `doas` and `run0`, plus `env` launches it cannot resolve.
+Direct provider profiles return `unsupported`. The reviewer needs a distinct UID,
+no login shell, no agent or workspace group membership and its own `0700` home
+for provider logins. This prevents team members from writing to the reviewer's
+process streams or changing its credentials through a shared Unix account.
+
+The host checks the dedicated wrappers in `launcherDir` against one shipped
+fingerprint for all instances. The wrappers remove provider credential and
+endpoint overrides and keep temporary files under the reviewer's home.
+The host creates a fresh `0755` turn directory under the host-owned
+`workRoot` (install mode `0711`). The reviewer needs traversal access.
+The host rejects symbolic links and group or other write access throughout
+that directory chain. Only root or the host may own the ancestors.
+
+Without `isolation`, direct reviews run as the host account. Sudo reviews
+use the member wrapper and account. Other sessions under that account can
+write to the reviewer's process streams, Claude Code's `~/.claude` directory
+and OpenCode's data directory. Changes there can affect a verdict even when
+root owns the executables.
 
 Nanocode runs as the host account with a separate ChatGPT login. It does
 not use the sudo wrapper or the agent account's home. If any agent or team

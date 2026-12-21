@@ -125,23 +125,25 @@ export function openCodeMemberContent(cwd: string): unknown[] {
 
 const WRAPPER_EXPORT = /^\s*export OPENCODE_CONFIG_DIR=(\/\S+) OPENCODE_DISABLE_PROJECT_CONFIG=1 OPENCODE_DISABLE_CLAUDE_CODE=1$/m;
 const DEPLOY = "install deploy/ubuntu/agent-wrapper.sh as the opencode launcher and create its empty root-owned configuration directory (deploy/ubuntu/README.md)";
+const REVIEWER_DEPLOY = "install deploy/ubuntu/reviewer-wrapper.sh as the opencode launcher and create the empty root-owned /opt/infinite-reviewer/v1/opencode-config directory (deploy/ubuntu/README.md)";
 
-export function checkOpenCodeWrapper(launch: OpenCodeLaunchCommand, trustedUids: readonly number[] = [0]): IsolationVerdict {
+export function checkOpenCodeWrapper(launch: OpenCodeLaunchCommand, trustedUids: readonly number[] = [0], isolatedReviewer = false): IsolationVerdict {
+  const refuse = (reason: string): IsolationVerdict => ({ ok: false, reason: `${reason}; ${isolatedReviewer ? REVIEWER_DEPLOY : DEPLOY}` });
   const executable = launch.prefix.at(-1);
-  if (!executable) return { ok: false, reason: `the sudo launch names no executable; ${DEPLOY}` };
+  if (!executable) return refuse("the sudo launch names no executable");
   try {
     const real = realpathSync(executable);
     const chain = rootOwnedChain(real, trustedUids);
-    if (chain) return { ok: false, reason: `${executable}: ${chain}; ${DEPLOY}` };
+    if (chain) return refuse(`${executable}: ${chain}`);
     const match = WRAPPER_EXPORT.exec(readFileSync(real, "utf8"));
-    if (!match) return { ok: false, reason: `${executable} does not set the OpenCode isolation variables; ${DEPLOY}` };
+    if (!match) return refuse(`${executable} does not set the OpenCode isolation variables`);
     const directory = realpathSync(match[1]);
     const problem = rootOwnedChain(directory, trustedUids);
-    if (problem) return { ok: false, reason: `${match[1]}: ${problem}; ${DEPLOY}` };
-    if (!lstatSync(directory).isDirectory() || readdirSync(directory).length > 0) return { ok: false, reason: `${match[1]} is not an empty directory; ${DEPLOY}` };
+    if (problem) return refuse(`${match[1]}: ${problem}`);
+    if (!lstatSync(directory).isDirectory() || readdirSync(directory).length > 0) return refuse(`${match[1]} is not an empty directory`);
     return { ok: true };
   } catch {
-    return { ok: false, reason: `the OpenCode wrapper or its configuration directory cannot be inspected; ${DEPLOY}` };
+    return refuse("the OpenCode wrapper or its configuration directory cannot be inspected");
   }
 }
 
@@ -211,10 +213,22 @@ function runCheck(command: string, args: string[], options: { env: NodeJS.Proces
   });
 }
 
-export async function verifyOpenCodeIsolation(input: { launch: OpenCodeLaunchCommand; env: NodeJS.ProcessEnv; cwd: string; hostDir?: string; trustedUids?: readonly number[]; content?: readonly unknown[]; managedPolicyDir?: string; directMember?: boolean }): Promise<IsolationVerdict> {
+interface OpenCodeIsolationInput {
+  launch: OpenCodeLaunchCommand;
+  env: NodeJS.ProcessEnv;
+  cwd: string;
+  hostDir?: string;
+  trustedUids?: readonly number[];
+  content?: readonly unknown[];
+  managedPolicyDir?: string;
+  directMember?: boolean;
+  isolatedReviewer?: boolean;
+}
+
+export async function verifyOpenCodeIsolation(input: OpenCodeIsolationInput): Promise<IsolationVerdict> {
   const sudo = isSudoLaunch(input.launch.command);
   if (sudo) {
-    const wrapper = checkOpenCodeWrapper(input.launch, input.trustedUids);
+    const wrapper = checkOpenCodeWrapper(input.launch, input.trustedUids, input.isolatedReviewer);
     if (!wrapper.ok) return wrapper;
   }
   const policyDir = input.managedPolicyDir ?? (process.platform === "linux" ? MANAGED_POLICY_DIR : undefined);

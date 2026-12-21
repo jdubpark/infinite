@@ -9,6 +9,7 @@ const templates = [
   ["infinite.service", name => name ? `infinite-${name}.service` : "infinite.service"],
   ["infinite.sudoers", name => name ? `infinite-${name}.sudoers` : "infinite.sudoers"],
   ["agent-wrapper.sh", () => "agent-wrapper.sh"],
+  ["reviewer-wrapper.sh", () => "reviewer-wrapper.sh"],
   ["agent-env.sh", () => "agent-env.sh"],
   ["agent-anchor.sh", () => "agent-anchor.sh"],
   ["install-agent-env.sh", () => "install-agent-env.sh"],
@@ -53,6 +54,7 @@ if (instance !== undefined && (!/^[a-z][a-z0-9-]{0,15}$/.test(instance) || reser
 function instanceText(source, name) {
   if (!name) return source;
 
+  const reviewer = `infinite-${name}-reviewer`;
   const rules = [
     { pattern: /\/srv\/infinite-data\//, token: "/srv/infinite-data/", replacement: `/srv/infinite-data/instances/${name}/` },
     { pattern: /\/opt\/infinite-agents\/v1/, token: "/opt/infinite-agents/v1", replacement: `/srv/infinite-data/instances/${name}/agents/v1` },
@@ -71,6 +73,7 @@ function instanceText(source, name) {
     { pattern: /infinite-github-refresh\.timer/, token: "infinite-github-refresh.timer", replacement: `infinite-${name}-github-refresh.timer` },
     { pattern: /infinite-host/, token: "infinite-host", replacement: `infinite-${name}-host` },
     { pattern: /infinite-agent/, token: "infinite-agent", replacement: `infinite-${name}-agent` },
+    { pattern: /\(infinite-reviewer\)/, token: "(infinite-reviewer)", replacement: reviewer.length <= 32 ? `(${reviewer})` : `(inf-${name}-reviewer)` },
     { pattern: /infinite-workspace/, token: "infinite-workspace", replacement: `infinite-${name}-workspace` },
   ].sort((a, b) => b.token.length - a.token.length);
   const pattern = new RegExp(rules.map(rule => rule.pattern.source).join("|"), "g");
@@ -117,6 +120,6 @@ for (const [source, destinationFor] of templates) {
   } catch (error) {
     if (error?.code !== "ENOENT") throw error;
   }
-  if (!instance) copyFileSync(join(root, "deploy/ubuntu", source), target);
+  if (!instance || source === "reviewer-wrapper.sh") copyFileSync(join(root, "deploy/ubuntu", source), target);
   else writeFileSync(target, renderTemplate(source, instance));
 }

@@ -257,8 +257,9 @@ export async function removeMemberWorkspace(runDirectory: string, memberCwd: str
   if (!safe) return false;
   return removeWorkspaceCopy(safe, memberCwd, "members", prefix, signal);
 }
-export async function removeVerificationWorkspace(runDirectory: string, workspace: string, prefix?: TeamCommand) {
-  const safe = checkedRemovalDirectory(runDirectory, dirname(runDirectory));
+export async function removeVerificationWorkspace(runDirectory: string, workspace: string, prefix: TeamCommand | undefined, configuredRoot: string) {
+  if (!configuredRoot) throw new TeamError(409, "team-root-unsafe", "Verification workspace removal requires its configured team root.");
+  const safe = checkedRemovalDirectory(runDirectory, configuredRoot);
   if (safe) await removeWorkspaceCopy(safe, workspace, "verification", prefix);
 }
 function workspaceCopyParts(root: string, target: string, kind: "members" | "verification") {

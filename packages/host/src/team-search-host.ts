@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { isOpen, type GateOutcome, type SearchState } from "./search-engine.js";
 import { commitId, teamRunDirectory } from "./team-kernel.js";
-import { newWitness, operationCensus, readProcessTable, type ProcessIdentity } from "./process-census.js";
+import { newWitness, operationCensus, readProcessTable, recordCommand, type ProcessIdentity, type ProcessWitness } from "./process-census.js";
+import { ANCHOR_SETTLE_MS } from "./team-command-fence.js";
 import type { SearchHost, SearchHolder, TeamSearchRuntime } from "./team-search-runtime.js";
 import type { TeamCommand, TeamMember, TeamModelProfile, TeamReport, TeamRun, TeamTask } from "./team-types.js";
 import type { Config, Provider } from "./types.js";
@@ -14,6 +16,7 @@ import {
   assertMemberReadOnly,
   assertSearchMemberWorkspace,
   checkoutVerificationCandidate,
+  commandScope,
   CommandStopUnconfirmed,
   removeVerificationWorkspace,
   TeamError,
@@ -44,7 +47,7 @@ export interface TeamSearchServiceAdapter {
   event(holder: SearchHolder, text: string): void;
   block(holder: SearchHolder, error: unknown, sourceMember?: TeamMember): void;
   stopped(member: TeamMember): Promise<unknown>;
-  assertRunPath(holder: SearchHolder, path: string): void;
+  assertRunPath(holder: SearchHolder, path: string): string;
   isPending(holder: SearchHolder): boolean;
   isHalted(holder: SearchHolder): boolean;
   isExploratoryStart?(run: TeamRun, task: TeamTask): boolean;
@@ -100,6 +103,16 @@ function gateCandidate(run: TeamRun, search: SearchState, memberId: string, comm
       current.mode === "measure" && (task.status !== "integrated" || task.memberId !== memberId || task.commit !== commit))
     throw new TeamError(409, "invalid-search-result", "The gate needs the original captured member result.");
   return { cwd: member.cwd, tree };
+}
+
+async function assertGateSettled(witness: ProcessWitness, destination: string, prefix?: TeamCommand, earlier?: ProcessIdentity[]) {
+  for (const wait of [0, 250, 500, 1000]) {
+    if (wait) await delay(wait);
+    const census = await operationCensus(witness, destination, prefix, earlier);
+    if (!census.ok || census.findings.some(finding => finding.reason !== "unreadable")) break;
+    if (!census.findings.length) return;
+  }
+  throw new CommandStopUnconfirmed("");
 }
 
 const searchKey = (holder: SearchHolder, search: SearchState) => JSON.stringify([holder.run.id, search.id]);
@@ -180,11 +193,14 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
       void (async () => {
         const { workspace } = run, { baseCommit } = search;
         const root = teamRunDirectory(workspace);
+        const witness = newWitness();
         let earlier: ProcessIdentity[] | undefined;
         let destination: string | undefined;
         let outcome: GateOutcome = "fail";
         let stage: "identity" | "setup" | "command" = "identity";
         let blocked: unknown;
+        let interrupted = false;
+        let ms: number;
         try {
           adapter.assertRunPath(holder, workspace);
           const candidate = memberId === undefined ? undefined : gateCandidate(run, search, memberId, commit);
@@ -201,9 +217,19 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
             await assertSearchMemberWorkspace(root, candidate.cwd, prefix, controller.signal);
             await checkoutVerificationCandidate(verification, candidate.cwd, commit, candidate.tree, prefix, controller.signal);
           }
+          const parent = commandScope.getStore();
           const execute = async (step: TeamCommand) => {
-            const result = await teamOperationCommand(step, verification.workspace, controller.signal, timeoutMs, prefix);
-            if (result.leftover) throw new CommandStopUnconfirmed(result.output, result.exitCode);
+            const result = await commandScope.run({
+              starting: () => parent?.starting(),
+              started: pid => {
+                if (pid !== undefined) recordCommand(witness, pid);
+                parent?.started(pid);
+              },
+            }, () => teamOperationCommand(step, verification.workspace, controller.signal, timeoutMs, prefix));
+            if (result.leftover) {
+              blocked = new CommandStopUnconfirmed(result.output, result.exitCode);
+              throw blocked;
+            }
             return result;
           };
           stage = "setup";
@@ -222,20 +248,20 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
             if (!controller.signal.aborted) await assertMemberReadOnly(verification.workspace, commit, prefix, controller.signal, "verification");
           }
         } catch (error) {
-          if (error instanceof CommandStopUnconfirmed) blocked = error;
-          outcome = controller.signal.aborted ? "timeout" : stage === "command" ? "fail" : "setup-failed";
+          interrupted = error instanceof CommandStopUnconfirmed && !blocked;
+          outcome = interrupted || controller.signal.aborted ? "timeout" : stage === "command" ? "fail" : "setup-failed";
         } finally {
-          if (destination && !blocked) {
+          ms = Math.max(0, adapter.nowMs() - started);
+          if (destination) {
             try {
-              adapter.assertRunPath(holder, destination);
-              const census = await operationCensus(newWitness(), destination, prefix, earlier);
-              if (!census.ok || census.findings.length) throw new CommandStopUnconfirmed("");
-              await removeVerificationWorkspace(root, destination, prefix);
-            } catch (error) { blocked = error; }
+              if (prefix && interrupted) await delay(ANCHOR_SETTLE_MS);
+              const configuredRoot = adapter.assertRunPath(holder, destination);
+              await assertGateSettled(witness, destination, prefix, earlier);
+              if (!blocked) await removeVerificationWorkspace(root, destination, prefix, configuredRoot);
+            } catch (error) { blocked ??= error; }
           }
         }
         if (adapter.closed || controller.signal.aborted && !blocked) return;
-        const ms = Math.max(0, adapter.nowMs() - started);
         await adapter.enqueue(run.id, () => {
           if (adapter.closed) return;
           if (blocked) return adapter.block(holder, blocked);

@@ -278,7 +278,7 @@ export class TeamService {
     if (!stored.anchor && root !== this.config.teams?.workspaceDir && !(stored.run.replay && root === this.replays.root()))
       throw new TeamError(409, "team-root-unsafe", "A team root outside the configured workspace directory requires a trusted anchor.");
     const canonical = stored.anchor ? ensureHostDirectory(stored.anchor, root, 0o750, create) : stored.run.replay ? this.replays.canonicalRoot() : ensureDefaultTeamRoot(root, create);
-    assertTeamPath(canonical, path);
+    assertTeamPath(canonical, path); return canonical;
   }
   private viewsHost(): ViewsHost {
     const service = this;

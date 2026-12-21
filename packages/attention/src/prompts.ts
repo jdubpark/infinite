@@ -70,9 +70,9 @@ export function cleanLine(line: string): string {
   return line.slice(start, end);
 }
 
-function numberedHeader(clean: string[], start: number) {
+function numberedHeader(clean: string[], start: number, top = -1) {
   const above: string[] = [];
-  for (let i = start - 1; i >= 0 && above.length < HEADER_LIMIT; i--) {
+  for (let i = start - 1; i > top && above.length < HEADER_LIMIT; i--) {
     if (OPTION.test(clean[i]) || BOX_TOP.test(clean[i])) break;
     if (clean[i] === "" || RULE.test(clean[i])) continue;
     above.unshift(clean[i]);
@@ -86,22 +86,30 @@ function numberedHeader(clean: string[], start: number) {
   return { title, detailLines };
 }
 
-function claudeBashHeader(lines: string[], start: number) {
-  let top = start - 1;
-  while (top >= 0 && !/^─{3,}$/.test(lines[top].trim())) top--;
+function claudeDialogTop(lines: string[], clean: string[], start: number) {
+  let headed = false;
+  for (let top = start - 1; top >= 0; top--) {
+    if (!RULE.test(clean[top])) headed = true;
+    else if (headed && /^─{3,}$/.test(lines[top].trim())) return top;
+  }
+  return -1;
+}
+
+function claudeBashHeader(lines: string[], start: number, top: number) {
   if (top < 0) return;
   const [heading, description, opening, ...body] = lines.slice(top + 1, start);
   while (body.length && !body.at(-1)?.trim()) body.pop();
   const title = body.pop()?.trim();
   while (body.length && !body.at(-1)?.trim()) body.pop();
-  const warning = body.pop()?.trim();
+  const rule = "╌".repeat(lines[top].trim().length);
+  const warning = body.at(-1)?.trim() === rule ? undefined : body.pop()?.trim();
   const closing = body.pop()?.trim();
-  if (heading?.trim() !== "Bash command" || !description?.trim() || title !== "Do you want to proceed?" || !warning ||
-      closing !== "╌".repeat(lines[top].trim().length) || opening.trim() !== closing ||
+  if (heading?.trim() !== "Bash command" || !description?.trim() || title !== "Do you want to proceed?" ||
+      closing !== rule || opening.trim() !== closing ||
       !body.every(line => /^ │(?: |$)/.test(line))) return;
   const command = body.map(line => line.slice(3));
   if (!command.some(line => line.trim())) return;
-  return { title, detailLines: [heading.trim(), description.trim(), "", ...command, "", warning] };
+  return { title, detailLines: [heading.trim(), description.trim(), "", ...command, ...(warning ? ["", warning] : [])] };
 }
 
 export function detectPrompt(lines: string[], provider: Provider): DetectedPrompt | null {
@@ -112,9 +120,10 @@ export function detectPrompt(lines: string[], provider: Provider): DetectedPromp
   if (block) {
     const { start, end, options, highlighted } = block;
     const pinned = pinnedAfter(clean, end);
-    const panel = provider === "claude" && pinned && options[0].label === "Yes" && options.at(-1)?.label === "No"
-      ? claudeBashHeader(lines, start) : undefined;
-    const { title, detailLines } = panel ?? numberedHeader(clean, start);
+    const top = provider === "claude" ? claudeDialogTop(lines, clean, start) : -1;
+    const panel = pinned && options[0].label === "Yes" && options.at(-1)?.label === "No"
+      ? claudeBashHeader(lines, start, top) : undefined;
+    const { title, detailLines } = panel ?? numberedHeader(clean, start, top);
     const detail = boundedDetail(detailLines);
     const footer = clean.slice(end + 1, end + 3).join(" ");
     const multiSelect = MULTI.test(footer);

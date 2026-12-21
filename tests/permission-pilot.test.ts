@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -10,7 +10,7 @@ import { evidenceDatabasePath, EvidenceStore } from "../packages/host/src/eviden
 import { permissionAgentStatus } from "../packages/host/src/permission-agent-routes.js";
 import { createPermissionAgentCore, permissionBinding, type ReplayResultSummary } from "../packages/host/src/permission-core.js";
 import type { PermissionAgentSettings } from "../packages/host/src/permission-agent-config.js";
-import type { PermissionTurnLauncher } from "../packages/host/src/permission-reviewer.js";
+import { createCliTurnLauncher, type PermissionTurnLauncher } from "../packages/host/src/permission-reviewer.js";
 import { permissionPilotSet } from "../packages/host/src/permission-pilot-set.js";
 import { PermissionReplayJobs, pilotDigest, runReplay, setDigest, wilson } from "../packages/host/src/permission-replay.js";
 import { handlePermissionsClientCommand } from "../packages/host/src/permissions-cli.js";
@@ -147,6 +147,30 @@ test("the pilot preflight refuses missing reviewers, an incompatible order and i
     if (config.launcher === unavailable) assert.match(started.reasons.join(" "), /Sign-in missing/);
     assert.equal(jobs.current(), undefined);
   }
+});
+
+test("a member-only Claude launcher blocks the whole pilot before either provider spends a turn", async t => {
+  const root = mkdtempSync(join(tmpdir(), "pilot-member-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const member = join(root, "claude");
+  writeFileSync(member, "#!/bin/sh\nexit 64\n", { mode: 0o755 });
+  const cli = createCliTurnLauncher({
+    agents: { claude: { command: "sudo", args: ["-n", "-H", "-u", "infinite-agent", "--", member] } },
+  });
+  let turns = 0;
+  const launcher: PermissionTurnLauncher = {
+    ...cli,
+    supports: profile => profile.provider === "nanocode" || cli.supports(profile),
+    async run() { turns++; return { ok: false, failure: "unsupported" }; },
+  };
+  const core = createPermissionAgentCore({ settings, launcher, purpose: "replay" });
+  const jobs = new PermissionReplayJobs({ core: () => core });
+  const started = await jobs.start(randomUUID(), "pilot");
+  assert.ok("error" in started && started.error === "blocked");
+  assert.match(started.reasons.join(" "), /sudo reviewer wrapper/i);
+  assert.equal(started.reasons.join(" ").includes(root), false);
+  assert.equal(jobs.current(), undefined);
+  assert.equal(turns, 0);
 });
 
 test("class conflicts stop a doomed pilot before the first model turn without blocking a reachable score", async () => {

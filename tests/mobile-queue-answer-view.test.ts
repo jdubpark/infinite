@@ -352,25 +352,31 @@ describe("phone queue permission answers", () => {
     } finally { await page.close(); }
   });
 
-  test("an unconfirmed answer whose request changed offers no retry and frees the queue", async () => {
-    const machine = host();
-    machine.loseAnswerReply = true;
-    const { page, errors } = await open(machine, true);
-    try {
-      await action(page, "Reject").click();
-      await action(page, "Retry").waitFor();
-      await waitForWrite(machine, 3);
-      assert.equal(await action(page, "Previous").isDisabled(), true);
-      machine.prompt = { ...prompt, destructive: { pattern: "git-reset-hard" } };
-      await page.getByText("The request changed after your answer. Open the session to check whether it arrived.").waitFor();
-      assert.equal(await action(page, "Retry").count(), 0);
-      assert.equal(await page.getByText(/Retry sends the original answer/).count(), 0);
-      assert.equal(await action(page, "Approve once").isDisabled(), true);
-      await action(page, "Previous").click({ trial: true });
-      assert.deepEqual(actions(machine), ["claim", "answer", "release"]);
-      assert.deepEqual(errors, []);
-    } finally { await page.close(); }
-  });
+  for (const [change, tap, changed, queueOffline] of [
+    ["its options in the queue", "Reject", reordered, false],
+    ["only its destructive flag, seen by the session read alone", "Approve once", { ...prompt, destructive: { pattern: "git-reset-hard" } }, true],
+  ] as [string, string, Prompt, boolean][]) {
+    test(`an unconfirmed answer whose request changed ${change} offers no retry and frees the queue`, async () => {
+      const machine = host();
+      machine.loseAnswerReply = true;
+      const { page, errors } = await open(machine, true);
+      try {
+        await action(page, tap).click();
+        await action(page, "Retry").waitFor();
+        await waitForWrite(machine, 3);
+        assert.equal(await action(page, "Previous").isDisabled(), true);
+        machine.queueUnavailable = queueOffline;
+        machine.prompt = changed;
+        await page.getByText("The request changed after your answer. Open the session to check whether it arrived.").waitFor();
+        assert.equal(await action(page, "Retry").count(), 0);
+        assert.equal(await page.getByText(/Retry sends the original answer/).count(), 0);
+        assert.equal(await action(page, "Approve once").isDisabled(), true);
+        await action(page, "Previous").click({ trial: true });
+        assert.deepEqual(actions(machine), ["claim", "answer", "release"]);
+        assert.deepEqual(errors, []);
+      } finally { await page.close(); }
+    });
+  }
 
   test("a request taller than the terminal shows three lines and is answered with one tap", async () => {
     const machine = host();

@@ -164,6 +164,10 @@ test("a queue card names what is asked and never hides text without a way to sho
   { headline: "Check the report", body: "python3 check.py\n\nThis command requires approval", long: false });
   assert.deepEqual(promptSummary({ title, commandPanel: "claude-bash", detail: "Bash command\nWrite the report\n\ncat > report <<EOF\nfirst\n\nEOF" }),
     { headline: "Write the report", body: "cat > report <<EOF\nfirst", long: true });
+  const panel = (command: string) => promptSummary({ title, commandPanel: "claude-bash", detail: `Bash command\nWrite the report\n\n${command}` });
+  assert.deepEqual(panel("cat <<EOF\n  \nEOF"), { headline: "Write the report", body: "cat <<EOF\n\nEOF", long: true });
+  assert.deepEqual(panel("echo ok\n"), { headline: "Write the report", body: "echo ok\n", long: false });
+  assert.deepEqual(panel("\n"), { headline: title, body: "Bash command\nWrite the report", long: false });
 
   const rule = "╌".repeat(40);
   const tall = ["elif isinstance(o,list):", "  for i,v in enumerate(o[:30]):", "if isinstance(v,dict):", "print(k)", rule, "", "This command requires approval"].join("\n");

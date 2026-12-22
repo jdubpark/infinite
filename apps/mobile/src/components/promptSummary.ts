@@ -8,10 +8,12 @@ export type PromptSummary = { headline: string; body: string; long: boolean };
 
 export function promptSummary(prompt: Pick<Prompt, "title" | "detail" | "commandPanel">): PromptSummary {
   const raw = (prompt.detail ?? "").split("\n");
-  const panel = prompt.commandPanel === "claude-bash" && raw[0] === "Bash command" && raw[2] === "" && raw.length > 3 && raw[1].trim() !== "";
+  const panel = prompt.commandPanel === "claude-bash" && raw[0] === "Bash command" && raw[2] === "" && raw[1].trim() !== "" &&
+    raw.slice(3).some(line => line.trim() !== "");
   const lines = panel ? raw.slice(3) : raw.filter(line => line.trim() !== "");
-  const kept = lines.filter(line => line === "" || !rule.test(line)).map(line => line.trimEnd());
-  const first = kept.slice(0, SUMMARY_LINES).join("\n").trimEnd();
+  const kept = (panel ? lines : lines.filter(line => !rule.test(line))).map(line => line.trimEnd());
+  const head = kept.slice(0, SUMMARY_LINES).join("\n");
+  const first = kept.length > SUMMARY_LINES ? head.trimEnd() : head;
   const clipped = first.length > SUMMARY_CHARS;
   return {
     headline: panel ? raw[1].trim() : prompt.title,

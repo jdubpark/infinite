@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { searchPolicy, step, type SearchEvent } from "../packages/host/src/search-engine.js";
 import { SpriteChecks } from "../packages/host/src/sprites/check-run.js";
 import { SPRITE_WORK } from "../packages/host/src/sprites/launch-spec.js";
 import { SPRITE_SCRATCH } from "../packages/host/src/sprites/member-types.js";
@@ -13,7 +14,7 @@ import { commit, git } from "./fixtures/sprite-collect.js";
 import { launcherFixture } from "./fixtures/sprite-launcher.js";
 import { limitLineup } from "./team-fixture.js";
 
-async function contest(t: TestContext, primaryProvider: "codex" | "claude", options: { maxSprites?: number; missingConnector?: boolean } = {}) {
+async function contest(t: TestContext, primaryProvider: "codex" | "claude", options: { maxSprites?: number; missingConnector?: boolean; fallback?: boolean } = {}) {
   const fixture = await launcherFixture(t, undefined, { members: 0, parallelism: 2, maxSessions: 2, prepare: true });
   const { f, launcher, hostConfig, services, sprites, state, stored } = fixture;
   if (options.maxSprites) f.config.maxSprites = options.maxSprites;
@@ -24,6 +25,10 @@ async function contest(t: TestContext, primaryProvider: "codex" | "claude", opti
   run.lineup = structuredClone(limitLineup);
   const champion = run.lineup.implementers.find(profile => profile.provider === primaryProvider)!;
   const challenger = run.lineup.implementers.find(profile => profile.provider !== primaryProvider)!;
+  if (options.fallback) {
+    champion.limitFallback = "backup";
+    run.lineup.fallbacks = [{ ...challenger, id: "backup", limitFallback: undefined }];
+  }
   hostConfig.agents = { ...hostConfig.agents, codex: { command: "codex", args: [] } };
   hostConfig.projects[0]!.team = {
     checks: [], setup: { command: "node", args: ["-e", "const fs=require('fs'); fs.copyFileSync('tracked', '.git/setup')"] },
@@ -34,6 +39,18 @@ async function contest(t: TestContext, primaryProvider: "codex" | "claude", opti
   Object.assign(launcher["host"].searchRuntime, {
     findOpenMemberSearch: TeamSearchRuntime.prototype.findOpenMemberSearch,
     admitTaskSearch() { admitted = true; },
+    dispatchEvent(_target: unknown, id: string, event: SearchEvent) {
+      const previous = run.searches![0]!;
+      assert.equal(id, previous.id);
+      const result = step(previous, event, { now: new Date().toISOString(), policy: searchPolicy({ mode: "live", start: "together" }),
+        checkMinutes: 1, otherSearchWide: false, candidates: [], spareWorkerSlots: 1, freeSessionSlots: 1, spareAttempts: 1, widened: [] });
+      run.searches![0] = result.search;
+      for (const decision of result.decisions) {
+        if (decision.kind !== "stop") continue;
+        for (const id of decision.memberIds) run.members.find(m => m.memberId === id)!.status = "stopped";
+      }
+      return result.search;
+    },
   });
   const graphPath = join(hostConfig.stateDir, "graph.json");
   Object.assign(services, { graphs: {
@@ -123,10 +140,63 @@ test("a queued Sprite contestant cannot move to the host when the project drops 
   assert.ok(guest);
   delete hostConfig.sprites;
   delete services.sprites;
-  await assert.rejects(launcher.launch(stored, guest), /Sprite/);
+  await launcher.launch(stored, guest);
+  assert.equal(guest.status, "stopped");
   assert.deepEqual(state.hosts, []);
   assert.equal(state.sessions.length, 0);
 });
+
+test("a private path releases the primary before the ordinary launcher chooses its placement", async t => {
+  const { launcher, state, stored, primary, run, slots, projectId, hostConfig } = await contest(t, "claude");
+  slots.projectContexts.setContext(projectId, `Read ${hostConfig.stateDir}/private`, 1);
+  await launcher.launch(stored, primary);
+  assert.equal(run.searches![0]!.state, "abandoned");
+  assert.equal(primary.status, "queued");
+  assert.equal(primary.sprite, undefined);
+  assert.equal(state.sessions.length, 0);
+  await launcher.launch(stored, primary);
+  assert.deepEqual(state.hosts, ["claude"]);
+});
+
+test("a limited host primary can use its approved fallback after leaving the search", async t => {
+  const { launcher, state, stored, primary, run } = await contest(t, "codex", { fallback: true });
+  state.limits = [{ provider: "codex", detectedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 600_000).toISOString(),
+    sessionId: "limited", confidence: "corroborated" }];
+  await launcher.launch(stored, primary);
+  assert.equal(run.searches![0]!.state, "abandoned");
+  assert.equal(primary.modelProfile?.provider, "codex");
+  assert.equal(state.sessions.length, 0);
+  await launcher.launch(stored, primary);
+  assert.equal(primary.modelProfile?.id, "backup");
+  assert.equal(primary.status, "running");
+  assert.ok(primary.sprite?.name);
+  assert.deepEqual(state.hosts, []);
+});
+
+for (const guest of [false, true]) {
+  test(`the host stops a ${guest ? "Sprite" : "host"} challenger if search ends during session creation`, async t => {
+    const { launcher, state, stored, prepare, run, sprites } = await contest(t, guest ? "codex" : "claude");
+    const [challenger] = await prepare();
+    assert.ok(challenger);
+    const host = launcher["host"];
+    const stop: string[] = [];
+    Object.assign(host, { stopped: async (member: TeamMember) => {
+      assert.equal(state.sessions.length, 1);
+      stop.push(member.memberId);
+      member.status = "stopped";
+      return { status: "exited" };
+    } });
+    const end = () => { host.searchRuntime.dispatchEvent(stored, run.searches![0]!.id, { kind: "halt", reason: "pause" }); };
+    if (guest) {
+      const launch = sprites.operations.launch.bind(sprites.operations);
+      sprites.operations.launch = async input => { const result = await launch(input); end(); return result; };
+    } else state.beforeHost = async () => end();
+    await launcher.launch(stored, challenger);
+    assert.equal(challenger.status, "stopped");
+    assert.deepEqual(stop, [challenger.memberId]);
+    assert.equal(state.records.at(-1)?.members.at(-1)?.status, "stopped");
+  });
+}
 
 test("a closed search cannot hold its queued host primary after a configuration change", async t => {
   const { launcher, state, stored, primary, run, hostConfig, services } = await contest(t, "codex");

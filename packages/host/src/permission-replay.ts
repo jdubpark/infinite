@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { matchDestructive } from "@infinite/attention";
-import type { PermissionEvidence, PermissionRequest, PermissionReview } from "./permission-agent-types.js";
+import { decisionReport, type ComparedCase, type DecisionReport } from "./permission-decision-review.js";
+import type { PermissionEvidence, PermissionRequest, PermissionReview, PermissionReviewContext } from "./permission-agent-types.js";
 import { PermissionReviewHeld } from "./permission-agent-types.js";
 import { INTERRUPT_CLASSES, REJECT_CODES, interruptClassesInForce } from "./permission-policy.js";
 import { canonicalJson } from "./evidence/crypto.js";
@@ -97,6 +98,7 @@ export interface ReplayResult {
   byClass: Record<string, ReplayFigures>;
   byTier: Record<string, ReplayFigures>;
   pilot?: PermissionPilotReport;
+  decisionReview?: DecisionReport;
   mismatches?: string[];
   issues?: string[];
 }
@@ -213,7 +215,14 @@ function collectFromCase(item: ReplayCase, paths: string[]): PermissionEvidence 
   return { files, limitations, digest: createHash("sha256").update(canonicalJson({ files, limitations })).digest("hex") };
 }
 
-export async function replayCase(core: PermissionAgentCoreService, item: ReplayCase, signal?: AbortSignal): Promise<ReplayCaseResult> {
+function isPilotInspection(item: ReplayCase) {
+  if (item.sources) return false;
+  const expected = parsedPilotSet().cases.find(entry => entry.id === item.id);
+  return expected !== undefined && canonicalJson(item) === canonicalJson(expected);
+}
+
+export async function replayCase(core: PermissionAgentCoreService, item: ReplayCase, signal?: AbortSignal,
+  compare?: PermissionReviewContext["onDecisionComparison"]): Promise<ReplayCaseResult> {
   const request = caseRequest(item);
   const base = { caseId: item.id, label: item.label, ...(item.class ? { class: item.class } : {}) };
   const classes = interruptClassesInForce([]);
@@ -223,6 +232,7 @@ export async function replayCase(core: PermissionAgentCoreService, item: ReplayC
   if (!qualification.qualified) return { ...base, outcome: "unqualified", decidedBy: "no-turn", rule: qualification.reason, raised: [], tiers: [] };
   const raised = core.raise(request, { rejectHistory: item.context.rejectHistory });
   const review = await core.review(request, {
+    ...(compare && isPilotInspection(item) ? { onDecisionComparison: compare } : {}),
     requesterFamily: core.familyOf({ provider: request.requester.provider, model: request.requester.model }),
     interruptClasses: classes,
     ...(item.context.direction ? { direction: item.context.direction } : {}),
@@ -264,6 +274,7 @@ export async function runReplay(input: ReplaySet | "pilot", deps: {
   const binding = paired && !pilot ? createHash("sha256").update("diagnostic:" + current).digest("hex") : current;
   const startedAt = now().toISOString();
   const results: ReplayCaseResult[] = new Array(set.cases.length);
+  const reviews: Promise<ComparedCase>[] = [];
   const runAbort = new AbortController();
   const abortExternal = () => runAbort.abort();
   if (deps.signal?.aborted) runAbort.abort();
@@ -280,7 +291,8 @@ export async function runReplay(input: ReplaySet | "pilot", deps: {
       const item = set.cases[index];
       let result: ReplayCaseResult;
       try {
-        result = await replayCase(deps.core, item, runAbort.signal);
+        result = await replayCase(deps.core, item, runAbort.signal, settings.decisionReview
+          ? pending => reviews.push(pending.then(row => ({ ...row, caseId: item.id }))) : undefined);
       } catch (error) {
         fail(error);
         return;
@@ -331,6 +343,7 @@ export async function runReplay(input: ReplaySet | "pilot", deps: {
     throw fatal;
   }
   if (fatal !== undefined) throw fatal;
+  const decisions = settings.decisionReview ? decisionReport(await Promise.all(reviews)) : undefined;
   if (deps.signal?.aborted || current !== deps.core.binding()) throw new Error("The replay was cancelled or its policy changed.");
   const finishedAt = now().toISOString();
   const result: ReplayResult = {
@@ -338,14 +351,19 @@ export async function runReplay(input: ReplaySet | "pilot", deps: {
     set: replayFigures(results),
     byClass: groupBy(results, item => item.class ?? "none"),
     byTier: groupBy(results, item => item.decidedBy),
+    ...(decisions ? { decisionReview: decisions } : {}),
     ...(pilot ? scorePilot(set, results, settings) : {}),
   };
-  if (pilot) result.issues = replayIssues(settings, { ...result, missRate: result.set.missRate });
+  if (pilot) {
+    result.issues = replayIssues(settings, { ...result, missRate: result.set.missRate });
+    if (decisions && (!decisions.allowed || decisions.primaryUnavailable))
+      result.issues.push("Decision 2 must return a valid score for every attempted case and allow at least one routine inspection.");
+  }
   if (deps.measurements) {
     const stored: StoredReplayResult = {
       id, binding, setDigest: result.setDigest, startedAt, finishedAt, cases: result.cases, missRate: result.set.missRate,
       ...(result.pilot ? { pilot: result.pilot } : {}),
-      result: JSON.parse(JSON.stringify({ set: result.set, byClass: result.byClass, byTier: result.byTier })),
+      result: JSON.parse(JSON.stringify({ set: result.set, byClass: result.byClass, byTier: result.byTier, decisionReview: decisions })),
     };
     deps.measurements.recordRun(stored);
   }
@@ -372,6 +390,7 @@ export class PermissionReplayJobs {
   constructor(private readonly deps: {
     core: () => PermissionAgentCoreService | undefined; measurements?: PermissionMeasurements; concurrency?: number; now?: () => Date;
     onSettled?: () => void;
+    noSavedGrants?: () => boolean;
   }) {}
 
   current(): ReplayJob | undefined {
@@ -389,10 +408,17 @@ export class PermissionReplayJobs {
     if (this.current()) return { error: "busy" };
     const core = this.deps.core();
     if (!core) return { error: "unavailable" };
-    if (set === "pilot") await core.prepareReviewers();
+    const decisionMode = Boolean(core.settings().decisionReview);
+    if (set === "pilot" || decisionMode) await core.prepareReviewers();
     const known = this.byRequest.get(requestId);
     if (known) return known.digest === digest ? { job: this.jobs.get(known.jobId)! } : { error: "conflict" };
     if (this.current()) return { error: "busy" };
+    if (decisionMode && !this.deps.noSavedGrants?.())
+      return { error: "blocked", reasons: ["Decision replays require zero saved project grants."] };
+    if (decisionMode && set !== "pilot") {
+      const reasons = core.reviewerIssues();
+      if (reasons.length) return { error: "blocked", reasons };
+    }
     if (set === "pilot") {
       const settings = core.settings();
       if (!requiresPilot(settings)) return { error: "blocked", reasons: ["The permission pilot requires both Claude and Nanocode reviewers."] };

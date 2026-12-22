@@ -39,10 +39,6 @@ export function isTargetLocked(state: ActionStoreState, targetKey: string): bool
   return Object.hasOwn(state.entries, targetKey);
 }
 
-export function getMutationEntry(state: ActionStoreState, targetKey: string): MutationEntry | undefined {
-  return state.entries[targetKey];
-}
-
 export function getUncertainMutations(state: ActionStoreState): MutationEntry[] {
   return Object.values(state.entries).filter(entry => entry.state === "uncertain");
 }

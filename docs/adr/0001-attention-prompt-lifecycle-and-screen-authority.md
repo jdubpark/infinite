@@ -5,7 +5,7 @@
 
 ## Context
 
-`@infinite/attention` reduces provider hooks, OSC sequences, terminal screen snapshots, and lifecycle transitions into a single `Attention` state shown across web, phone, and macOS clients. Provider hooks and screen captures arrive asynchronously, in either order, and terminal transcripts can contain arbitrary output written by the agent or commands it runs.
+`@infinite/attention` reduces provider hooks, OSC sequences, terminal screen snapshots, and lifecycle transitions into a single `Attention` state shown in the phone, macOS and terminal clients. Provider hooks and screen captures arrive asynchronously, in either order, and terminal transcripts can contain arbitrary output written by the agent or commands it runs.
 
 ## Decisions
 
@@ -30,8 +30,8 @@
 - Dialog detail text (command, path, or question body) is included in the dialog fingerprint so a different prompt with the same title does not alias an earlier prompt.
 
 ### 4. Answerability and delegated one-shot evidence
-- `needsTerminalAnswer` returns `true` when the host answer route cannot safely deliver a selection: no verified screen block (`hash` absent on a hook-only prompt), zero options, or `multiSelect`. Protocol prompts (cmux) that accept text are answered via text instead.
-- `delegableOption` returns a one-shot option only when evidence is complete and unambiguous:
+- `terminalOnlyPrompt` returns `true` when the host answer route cannot safely deliver a selection: no verified screen block (`hash` absent on a hook-only prompt), zero options, or `multiSelect`. Protocol prompts (cmux) that accept text are answered via text instead.
+- `oneShotPermissionOption` returns a one-shot option only when evidence is complete and unambiguous:
   - Hook tool input was not truncated in storage (`inputComplete` true, no truncation markers), OR
   - A Codex command dialog is `pinned` to the bottom of the screen (ruling out scrolled agent output), shows exactly one `$` command line (a second `$` could come from transcript or agent-written reason prose), preserves internal spacing inside quoted arguments (trimming only line ends), and has no screen or detail-cap cut (`"… [+N chars]"`).
 - Detail truncation in `prompts.ts` always appends a visible `"… [+N chars]"` suffix so truncated commands can never satisfy the complete-evidence check.

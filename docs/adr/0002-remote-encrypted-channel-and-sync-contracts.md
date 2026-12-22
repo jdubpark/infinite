@@ -5,7 +5,7 @@
 
 ## Context
 
-`@infinite/remote` is shared by the web app, React Native phone app, and Node host clients. It implements the end-to-end encrypted WebSocket channel, incremental session-list sync, data-only Markdown/Mermaid parsing and deterministic graph layout, memory wire contracts, and Workspace Understanding schemas.
+`@infinite/remote` is shared by the React Native phone app and the Node host clients. It implements the end-to-end encrypted WebSocket channel, incremental session-list sync, data-only Markdown/Mermaid parsing and deterministic graph layout, memory wire contracts, and Workspace Understanding schemas.
 
 ## Decisions
 
@@ -28,7 +28,7 @@
 - Cost and quota microunits cross the wire as canonical nonnegative decimal integer strings; host accounting performs exact `BigInt` arithmetic.
 
 ### 4. Data-only Markdown, Mermaid, and deterministic diagram layout
-- Rich text (`WorkBlock`) and diagrams (`Diagram`, `KnowledgeDiagram`) are transported and rendered strictly as typed data structures, never as executable HTML, JS, or Mermaid eval.
+- Rich text (`WorkBlock`) and diagrams (`Diagram`) are transported and rendered strictly as typed data structures, never as executable HTML, JS, or Mermaid eval.
 - Markdown links accept `https:` URLs only; all other schemes degrade to plain text.
 - Mermaid parsing rejects trailing statements on the direction header line so nothing is silently discarded, and blocks unsafe `link`/`links` directives while still allowing `link`/`links` as ordinary node or participant identifiers. Original Mermaid text is preserved separately so clients can display raw source when parsing fails.
 - Deterministic layout (`diagram-layout.ts`) uses no DOM or Node APIs:
@@ -44,5 +44,5 @@
 
 ## Consequences
 
-- `createRemoteClient` and `sessionListReader` encode their internal lifecycle states as discriminated unions (`ClientConnection` and `HeldState`), preventing leaked handshake timers, half-open cipher channels, and version/row mismatches at compile time.
+- `createRemoteClient` and `sessionListReader` encode their internal lifecycle states as discriminated unions (`ClientConnection` and `Held`), preventing leaked handshake timers, half-open cipher channels, and version/row mismatches at compile time.
 - `packages/remote/src/` carries zero prose comments under `scripts/check-comments.mjs`.

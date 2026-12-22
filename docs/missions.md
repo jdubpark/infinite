@@ -724,7 +724,7 @@ their repository and status. Each subtask opens the existing team detail.
 | Method and endpoint | Purpose | Role |
 | --- | --- | --- |
 | `GET /api/missions`, `GET /api/missions/:id` | List or inspect missions, coordinator attempts, decisions, and subtasks | Any paired device |
-| `GET /api/missions/:id/progress[?after=CURSOR]` | Resumable cursor-based progress feed across the mission and its subteams (bounded 8-slot fair child worker probing) | Any paired device |
+| `GET /api/missions/:id/progress[?cursor=CURSOR]` | Resumable cursor-based progress feed across the mission and its subteams (bounded 8-slot fair child worker probing) | Any paired device |
 | `POST /api/missions` | Create a mission (`requestId`, `groupId`, `objective`, optional `mode`, `checkouts`, `maxSubtasks`, `maxMinutes`) | Owner |
 | `POST /api/missions/:id/answer/:decisionId` | Answer an open `MissionDecision` (`requestId`, `revision`, `text`) | Owner |
 | `POST /api/missions/:id/steer` | Add owner steering (`requestId`, `revision`, `text`) | Owner |

@@ -209,10 +209,6 @@ export function brakeEngaged(widened: readonly SearchClass[]): boolean {
   return widened.length >= BRAKE_WINDOW && widened.slice(-BRAKE_WINDOW).filter(item => item === "rescued").length < BRAKE_RESCUES;
 }
 
-export function outcomeSource(search: SearchState | undefined): "search" | "production" {
-  return search?.mode === "live" && search.armedAt !== undefined ? "search" : "production";
-}
-
 type Ctx = { s: SearchState; view: RunView; out: Decision[] };
 type Receipt = Extract<SearchEvent, { kind: "started" }>;
 

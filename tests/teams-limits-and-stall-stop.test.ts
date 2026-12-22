@@ -9,7 +9,7 @@ import { join, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { claimControl, waitFor, type Host } from "./helpers.js";
 import { lineupProfiles, teamLineupSchema, type TeamLineup, type TeamModelProfile, type TeamRun } from "../packages/host/src/team-types.js";
-import { permissionFollowUpPrompt, teamPrompt } from "../packages/host/src/team-prompts.js";
+import { permissionFollowUpPromptSpec, teamPrompt } from "../packages/host/src/team-prompts.js";
 import { permissionAuthorityHash, permissionEvidenceHash, permissionReuseKey } from "../packages/host/src/team-permissions.js";
 import { collectPermissionEvidence } from "../packages/host/src/team-permission-evidence.js";
 import { reportErrorMessage, submitTeamReport } from "../packages/host/src/team-report-client.js";
@@ -675,9 +675,9 @@ test("permission reuse keys ignore prompt identity but bind the selected option 
 });
 
 test("a reviewer follow-up prompt repeats the owner's current steering and answers", () => {
-  const bare = permissionFollowUpPrompt("{\"decisionId\":\"d\"}");
+  const { prompt: bare } = permissionFollowUpPromptSpec("{\"decisionId\":\"d\"}");
   assert.doesNotMatch(bare, /User steering and answers/);
-  const directed = permissionFollowUpPrompt("{\"decisionId\":\"d\"}", ["Keep to the API package.", "Owner answered \"Run the check again?\": No. Do not run that command again."]);
+  const { prompt: directed } = permissionFollowUpPromptSpec("{\"decisionId\":\"d\"}", ["Keep to the API package.", "Owner answered \"Run the check again?\": No. Do not run that command again."]);
   assert.match(directed, /User steering and answers \(current; they bind this request\):\nKeep to the API package\.\n\nOwner answered "Run the check again\?": No\. Do not run that command again\./);
   assert.ok(directed.indexOf("User steering and answers") < directed.indexOf("Recorded permission request"), "direction precedes the untrusted evidence");
   assert.match(directed, /^You are the team's permission-coordinator\./m);

@@ -16,11 +16,12 @@ Use **Teams** for one feature request or pasted PRD. A team plans and implements
 that request without selecting a sequence of follow-up improvements. Both flows
 show member sessions, questions, steering, file ownership, and verification
 records. The
-native phone app has **Teams** and **Goals** tabs beside its sessions. It
-starts, answers, steers, pauses, resumes, continues eligible blocked runs, and
+native phone app shows **Teams** and **Goals** inside its **Sessions** tab, and
+**Goals** only when the host serves goals. It starts, answers, steers, pauses, resumes, continues eligible blocked runs, and
 cancels runs with the same roles and request rules as the host API, and
 records goal outcomes. It opens member sessions, and a member session links
-back to its team. The Mac app shows Teams only.
+back to its team. The Mac app opens team runs. Its
+board lists goals, which open from the CLI or the phone app.
 
 A team opens on its **Overview** tab in the phone app. Overview shows open
 decisions above the Jevcode summary. The summary gives the outcome, ranked
@@ -120,7 +121,8 @@ The repository policy bounds that authority; see
 
 `--source` picks where the host gets the repository. `infinite repo init` records
 `github` when `origin` is an HTTPS or SSH `github.com` URL without embedded
-credentials, and `laptop` otherwise. `--source laptop` keeps workspace sync for
+credentials and the base branch is known from `--base-branch`, `origin/HEAD` or a
+checked-out `main` or `master`. Otherwise it records `laptop`. `--source laptop` keeps workspace sync for
 the checkout, and `--source github` switches an enrolled project to GitHub mode.
 Enrolling a `github` project still uploads a one-time snapshot so the project
 directory exists at once. The first refresh then fast-forwards it to the base
@@ -223,7 +225,7 @@ Missed schedule ticks are coalesced, so downtime does not produce a burst of
 catch-up goals.
 
 A routine can also wake on [project signals](#project-signals). Add `wakeOn`
-to the file with up to four signal kinds, for example
+to the file with one to five different signal kinds, for example
 `"wakeOn": ["revert", "owner"]`. When a matching signal arrives, the routine
 starts its next occurrence early instead of waiting for its next due time:
 
@@ -320,7 +322,9 @@ time. It does these steps in order:
    fixed message. The stored message never contains Git output, a URL, or a token.
    After a failure the timer waits twice as long before each further attempt,
    from the refresh interval up to one hour, until a fetch succeeds. An explicit
-   refresh and the refresh before a team run always attempt the fetch.
+   refresh always attempts the fetch. The refresh before a team run skips it when
+   the last fetch succeeded in the past 60 seconds, or while the wait after a
+   failure lasts. That wait starts at 60 seconds and also doubles up to one hour.
 2. If the mirror head moved and no cloud session is running or starting in the
    project directory, fast-forward the working tree to the new head and record
    `appliedAt`. Team runs, goals, and handoffs do not count as sessions here,
@@ -1019,7 +1023,7 @@ Validation outcomes:
 | Retired | `owner-retired` | The owner retired the task with `infinite eval retire`. |
 | Rejected | `unvalidated` | Three attempts ended undecided. |
 | Undecided | `report-missing`, `report-invalid`, `setup-failed` | One attempt is counted on the task. The job moves on to its next task. |
-| Environment | `anchor-unknown`, `grader-failed`, `grader-processes-alive`, `halted`, `bundle-missing`, `state-changed` | No attempt is counted. The cursor stays, so the job visits the task again. |
+| Environment | `anchor-unknown`, `grader-failed`, `grader-processes-alive`, `halted`, `bundle-missing`, `state-changed`, `storage` | No attempt is counted. The cursor stays, so the job visits the task again. |
 
 An exit code never validates a task. A focused test that exits 0 and writes no report is undecided. A round that has no report is never read as a pass or as a failure.
 
@@ -1403,7 +1407,7 @@ The priors read returns the project's newest 500 rows as the spec's `ReplayPrior
 - `area` is the area name from the project's feature map, `mixed`, or `root`, and `other` for an area that the map no longer names. `kind` stays null when unknown.
 - `role` is `implementer` and `source` is `replay`.
 
-Runs started with the version 3 trial module available pin routing algorithm 4. Older pins keep their original routing behavior. The implementer router on version 4 reads unexpired holdout priors for the same project, provider, model, and effort. It requires the current profile epoch and replay prompt version. Trials up to 180 days old contribute success and failure counts with a 30-day half-life. Counts for a matching area and task kind enter the cell prior. Other counts enter the project prior. The two levels share a cap of six pseudo-observations. Production and duel outcomes still supply all first-pass rescue evidence.
+Runs started while the `eval-trials` module is ready pin routing algorithm 4. Older pins keep their original routing behavior. The implementer router on version 4 reads unexpired holdout priors for the same project, provider, model, and effort. It requires the current profile epoch and replay prompt version. Trials up to 180 days old contribute success and failure counts with a 30-day half-life. Counts for a matching area and task kind enter the cell prior. Other counts enter the project prior. The two levels share a cap of six pseudo-observations. Production and duel outcomes still supply all first-pass rescue evidence.
 
 #### Commands and routes
 
@@ -1460,7 +1464,7 @@ A comparison job waits for the same gates as a baseline job, in creation order w
 
 #### Rollback
 
-The trial store migrates to version 3 on open. Existing version 2 prior rows become `dev`. A rollback to a host supporting trial schema version 2 marks `eval-trials` unavailable until a compatible host reopens it. The corpus schema stays at version 3. A host predating that corpus version also pauses capture, mining, and validation.
+The trial store migrates to version 4 on open. Version 3 marks existing version 2 prior rows as `dev`, and version 4 adds a `track` column to `eval_priors`. A rollback to a host supporting trial schema version 2 marks `eval-trials` unavailable until a compatible host reopens it. The corpus schema stays at version 3. A host predating that corpus version also pauses capture, mining, and validation.
 
 ### Judge calibration
 
@@ -2430,7 +2434,7 @@ to block at its next cycle on an older host.
 
 ### Owner criteria
 
-An owner can give a goal criteria and correct them. Both need the project's objective switch. Without it, creation `criteria` and every correction answer `409` with `objective-prompts-off`. No prompt, context file, run fingerprint, or routine digest changes.
+An owner can give a goal criteria and correct them. Both need the project's objective switch. Without it, creation `criteria` and every correction answer `409` with `objective-prompts-off`, except a correction that holds only `assumption.set` or `rating.record` operations. The [assumption register](#assumption-register) switch controls those. No prompt, context file, run fingerprint, or routine digest changes.
 
 Turn the switch on in the project's team block:
 
@@ -2845,7 +2849,7 @@ windows. Each cycle receives the 16 newest reviewed cycles as previous work.
 
 #### Wake on signals
 
-`wakeOn` lists one to four host signal kinds: `revert`, `external-commit`,
+`wakeOn` lists one to five signal kinds: `ci-failure`, `revert`, `external-commit`,
 `delivery-landed`, or `owner`. The host records a signal when it sees one of
 these events in the project; no signal starts an agent by itself.
 
@@ -2999,7 +3003,7 @@ into tracked configuration examples, screenshots, or repository reports.
 
 ## Usage and budgets
 
-The sealed host ledger records measured OpenCode token usage. Configure a `usage` block to expose the Cost view, account mapping, and budgets. The dated built-in catalog prices DeepSeek and Meta models; custom prices can override it. The ledger records Claude Code and Codex tokens for sessions whose hooks stream a transcript. Each figure states its coverage. Those records are not priced yet, so they count as unpriced steps. The API and CLI read the same ledger. `infinite usage repairs [--project ID] [--days N] [--json]` (`GET /api/usage/repair-loops`) summarizes baseline repair-loop latency, priced token/USD medians (excluding unmeasured loops rather than zeroing them), and cold-replacement/failed-resume denominators. `infinite usage interrupted [--project ID] [--days N] [--json]` (`GET /api/usage/interrupted-tasks`) mounts ahead of the `/api/usage` ledger availability gate via `registerInterruptedTaskMetricsRoute`, reads a lightweight `teams.interruptedTaskRuns(filter)` projection instead of cloning full `understandingRecords()`, and depends only on `EvidenceStore` availability (`503 evidence-unavailable`).
+The sealed host ledger records measured OpenCode token usage. Configure a `usage` block to expose the Cost view, account mapping, and budgets. The dated built-in catalog prices DeepSeek, Meta and Antigravity Gemini 4 Hydrogen models; custom prices can override it. The ledger records Claude Code and Codex tokens for sessions whose hooks stream a transcript. Each figure states its coverage. Those records are not priced yet, so they count as unpriced steps. The API and CLI read the same ledger. `infinite usage repairs [--project ID] [--days N] [--json]` (`GET /api/usage/repair-loops`) summarizes baseline repair-loop latency, priced token/USD medians (excluding unmeasured loops rather than zeroing them), and cold-replacement/failed-resume denominators. `infinite usage interrupted [--project ID] [--days N] [--json]` (`GET /api/usage/interrupted-tasks`) mounts ahead of the `/api/usage` ledger availability gate via `registerInterruptedTaskMetricsRoute`, reads a lightweight `teams.interruptedTaskRuns(filter)` projection instead of cloning full `understandingRecords()`, and depends only on `EvidenceStore` availability (`503 evidence-unavailable`).
 
 ```json
 {
@@ -3021,7 +3025,7 @@ The sealed host ledger records measured OpenCode token usage. Configure a `usage
 ```
 
 - **Prices** are USD per million tokens, keyed `provider/model`. `cacheRead` and `cacheWrite` default to the `input` price. Reasoning tokens bill at the `output` price.
-- **Catalog** prices are dated 2026-10-19 and include DeepSeek Flash/V4 Pro and Meta Muse Spark/Contributor/Wonder. DeepSeek weekday UTC peak windows are priced at twice the off-peak rate; Chinese public holidays are not modelled. Configured prices take precedence over the catalog, then OpenCode-reported cost is used. Each catalog entry records its source URL and date.
+- **Catalog** prices cover DeepSeek Flash/V4 Pro and Meta Muse Spark/Contributor/Wonder, dated 2026-10-19, and Gemini 4 Hydrogen through Antigravity, estimated on 2026-12-02. DeepSeek weekday UTC peak windows are priced at twice the off-peak rate; Chinese public holidays are not modelled. Configured prices take precedence over the catalog, then OpenCode-reported cost is used. Each catalog entry records its source URL and date.
 - **Accounts** map provider/model globs to a metered or subscription account. `planUsd` is the configured fixed monthly fee. An owner can override a subscription account's fee; the override is stored in sealed host state and takes precedence over the config default. Account views include `planSource: "owner"` for an active override or `"config"` for a configured fee; the marker is omitted when neither supplies a fee. Resetting an override restores the config default. The DeepSeek balance key is read once from an absolute `apiKeyFile`; it is never logged or returned to clients. The host refreshes at most every 15 minutes and preserves the last good balance as stale after a failure. Meta has no balance in this view; other balances show `—` unless supplied by an official provider API.
 - **Budgets** are per provider, in USD, with a `day`, `week`, or `month` period. Periods are UTC, weeks start on Monday, and the period defaults to `month`.
 
@@ -3122,7 +3126,7 @@ Before relying on the detectors unattended, confirm on the target host:
 | Integrator (`integrator`) | Repair an integrated result after failed checks or review feedback | Repair result within the approved scope |
 | Reviewer (`reviewer`) | Inspect the integrated change and its evidence without editing it | Approval or changes requested; acceptance and UI evidence when applicable |
 | Delivery (`delivery`) | Publish and merge or open a PR for the exact reviewed integration commit under repository delivery policy | `delivery`, `delivery-repair`, `delivery-reconciliation`, or `pull-request` report |
-| Permission coordinator (`permission-coordinator`) | Legacy per-run coordinator handling bounded one-shot permission prompts when the host `PermissionAgent` does not serve the run | `permission-decision` (`approve-once`, `escalate`, or `request-evidence`) |
+| Permission coordinator (`permission-coordinator`) | Legacy per-run coordinator handling bounded one-shot permission prompts when the host permission agent does not serve the run | `permission-decision` (`approve-once`, `escalate`, or `request-evidence`) |
 | Intent checker (`intent-checker`) | Cross-family read-only check of the coordinator's plan against the sealed `ObjectiveRecord` before dispatch | `intent-check` report (derived criteria, assumptions, questions, or correction) |
 | Evaluator (`evaluator`) | Cross-family read-only assessment of reviewed or no-change work against the `ObjectiveRecord` and host receipts | Provisional `verdict` report (never marks a product goal achieved) |
 | Judge (`judge`) | Compare two patches of one task in a read-only copy, blind to who wrote them | A `judgement` report, a question, or a blocker |
@@ -3970,7 +3974,7 @@ run prevents its old pending decisions from being applied.
 
 Each project has an autonomy mode. The mode is `supervised` or `autonomous`.
 
-Standing objectives read the mode: only an autonomous project can run one, and a standing goal pauses at a cycle boundary when its project becomes supervised. Nothing else reads the mode yet.
+Standing objectives read the mode: only an autonomous project can run one, and a standing goal pauses at a cycle boundary when its project becomes supervised. The mode also sets the default for [shadow routing](#shadow-routing) and the intent check, decides whether an evaluator gives verdicts, and lets work continue on a member's proposed answer unless the question asks for an approval or is one of the owner's interrupts.
 
 Each new run and each new goal records the project's mode when it starts. A goal's cycles keep the goal's mode. A change applies to the next run and the next goal. A run or a goal already in progress keeps its mode. An autonomous project whose lineup has no eligible evaluator starts new runs and goals `supervised`, and the intent check follows the pinned mode; see [Intent check](#intent-check).
 
@@ -4214,7 +4218,7 @@ The host limits how often it starts team sessions: 30 per project and 80 across 
 ## Project signals
 
 A project signal is a fact the host recorded about a project, or an item the
-owner added. Each project has an inbox of signals, oldest first. There are four
+owner added. Each project has an inbox of signals, oldest first. There are five
 kinds:
 
 - `delivery-landed`: the base branch scan saw a team run's delivered change on
@@ -4231,6 +4235,9 @@ kinds:
   landing by a merge commit whose second parent is the run's reviewed head: the
   run's commits sit behind that parent, so a commit before it counts.
 - `owner`: direction the owner added with `infinite signal add`.
+- `ci-failure`: a failed CI check, with its workflow, check name and branch, and
+  the commit or run when known. The inbox accepts and stores this kind, but
+  nothing in the host records one yet.
 
 Only the owner can add a signal, and only owner signals carry text. The host
 never copies text from a commit, a pull request, an issue, or an agent into a
@@ -4276,7 +4283,7 @@ The setting acts only on a project that follows GitHub and has configured checks
 
 For a command that did not pass, the record keeps the failure lines that the output scanner recognises (Jest, Vitest, TAP and node test markers), with their detail. When it recognises none, the record keeps one entry with the last 20 non-empty lines of the output, each cut to its end, at most 2,000 characters; a command that wrote nothing keeps the fixed text "The command wrote no output." This text is untrusted output of the project's own command: the owner's read shows it, and no push notice or agent prompt carries it.
 
-One main check runs at a time on the whole host. The host looks for work when the mirror reports a head and every 30 seconds. It checks only the newest head: a head that main has already left is never started. Before a check starts, the host asks the gates below in this order, and the owner's read shows the first one that holds as `waiting`:
+One main check runs at a time on the whole host. The host looks for work when the mirror reports a head and every 30 seconds. It checks only the newest head: a head that main has already left is never started. Before a check starts, the host asks the gates below, and the owner's read shows the first one that holds as `waiting`. It asks `attempts` first, then the others in this order:
 
 - `execution-identity`: `teams.splitIdentity` is true or a configured provider profile uses a separate Unix identity (`splitIdentity: true` or a `sudo`, `doas`, `su`, `pkexec`, or `run0` launcher), and the host has no `teams.commandPrefix`. Team start, handoff, resume, continue, steer, answer, restart stepping, and repository enrollment are refused in the same configuration.
 - `census-unavailable`: the host cannot list the processes of a run under this command prefix.
@@ -4766,7 +4773,7 @@ it does not select worker capacity.
 Optional `standing` makes the goal a standing objective (see
 [Standing objectives](#standing-objectives)):
 `{ shape: "objective", cadenceMinutes, wakeOn }`, with `cadenceMinutes`
-30–10,080 (default 1,440) and `wakeOn` holding one to four distinct signal
+30–10,080 (default 1,440) and `wakeOn` holding one to five distinct signal
 kinds. A standing request must omit `maxRuns`. In a supervised project it
 returns `409` with `code: "standing-requires-autonomy"`; an objective over
 24,000 bytes returns `400` with `code: "standing-objective-too-large"`. A standing goal record
@@ -4821,7 +4828,7 @@ cycle's PM selects capacity for its work. The refusal uses `409` with
 | `POST /api/teams/:id/tasks/:taskId/rating` | `requestId`, `score` (1–5), optional `note` (≤1,000 characters) | Owner |
 | `GET /api/teams/:id/entries`, `GET /api/teams/:id/entries/:entryId`, `POST /api/teams/:id/entries/:entryId/withdraw` | List/read blackboard entries (`?kind=`, `?task=`, `?since=`); withdraw hides an entry from members | Reads: any paired device; `withdraw`: Owner |
 | `GET /api/teams/:id/context-usage` | None; returns recorded launch and blackboard read sizes per member (`member_scopes`) | Any paired device |
-| `GET /api/teams/:id/routing/:taskId` | None; explains the shadow or auto routing decision for a task | Any paired device |
+| `GET /api/teams/:id/routing/:taskId` | None; explains the shadow or auto routing decision for a task | Any paired device, not over the relay |
 | `POST /api/teams/:id/reconcile-delivery`, `/reconcile-verification` | `requestId`, `revision`, reconciliation attestation fields (standalone runs) | Owner |
 | `POST /api/teams/:id/processes-ended` | `requestId` (UUID); states that a stopped command's or leftover processes have ended when the census reports `unknown` (not on the remote relay allowlist) | Owner |
 | `GET /api/teams/:id/members/:memberId/runtime`, `POST /api/teams/:id/members/:memberId/retire` | Inspect live process census or retire a member runtime tree (`SIGSTOP` -> `SIGKILL`) | Owner |
@@ -4884,7 +4891,7 @@ and must contain 1–8,000 characters.
 
 | Method and endpoint | Body | Role |
 | --- | --- | --- |
-| `GET /api/projects/:id/signals?after=SEQ&limit=N` | None; returns `{signals, head}`, oldest first. `after` defaults to 0; `limit` is 1–200, default 50 | Any paired device |
+| `GET /api/projects/:id/signals?after=SEQ&limit=N` | None; returns `{signals, head}`, oldest first. `after` defaults to 0; `limit` is 1–200, default 50 | Any paired device, not over the relay |
 | `POST /api/projects/:id/signals` | `requestId` (UUID), `text` (trimmed, 1–2,000 characters); returns `{recorded, signal}` | Owner |
 
 `head` is the highest signal number on the host, across all projects. A repeated
@@ -4947,9 +4954,9 @@ left out of every cost figure and is never counted as zero. A rate with no count
 `rate unknown`, never as 0%.
 
 `GET /api/outcomes?project=&role=&by=&sources=&days=` returns display cells to
-every paired device. `by` names up to five dimensions (`project`, `profile`,
+every paired device with a direct connection; the relay refuses it. `by` names up to five dimensions (`project`, `profile`,
 `area`, `kind`, `risk`; default `profile`), `sources` names any of `production`,
-`duel`, `replay`, and `legacy` (default `production`), and `days` is an integer
+`duel`, `replay`, `legacy`, `search`, and `relay` (default `production`), and `days` is an integer
 from 1 to 3650. Each cell shows its key, attempts, open and excluded counts, and
 the four levels with their intervals. `infinite usage outcomes` prints one line
 per cell, and `--json` prints the response. Rows whose payload cannot be read
@@ -5094,8 +5101,8 @@ subject, or the GitHub API.
 
 `GET /api/outcomes/rollup?goal=ID` and `GET /api/outcomes/rollup?mission=ID`
 return one roll-up for a goal or a mission. Pass exactly one of them, and the
-value must be a UUID. Every paired device can read it, as it reads
-`GET /api/outcomes`. `infinite usage outcomes --goal ID` or `--mission ID`
+value must be a UUID. Every paired device with a direct connection can read it,
+as it reads `GET /api/outcomes`. `infinite usage outcomes --goal ID` or `--mission ID`
 prints the roll-up, and `--json` prints the response.
 
 A run belongs to a roll-up when its run summary or one of its rows carries the

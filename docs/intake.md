@@ -299,7 +299,7 @@ The `intake` block is validated by `intakeConfigSchema` in
 | `linear.teamIds` | UUIDs, 1 to 20, required | Linear teams whose issues qualify. |
 | `linear.creatorId` | UUID, required | The owner's Linear user ID. Issues from any other creator are skipped. |
 | `linear.label` | text, 1 to 80 characters, required | The label that marks an issue for intake. |
-| `linear.admitIssues` | boolean, default `true` | When `false`, labelled issues in Linear start nothing and only direct requests start work. Needs `slack.directRequests`. |
+| `linear.admitIssues` | boolean, default `true` | When `false`, labelled issues in Linear start nothing and only direct requests start work. Needs `slack.directRequests` or an `mcp` block. |
 | `linear.commentsMirrorToSlack` | boolean, default `false` | When `true` and a thread is bound, the two Linear comments are not posted; the Slack thread carries the same messages. Refused without `slack`. |
 | `slack` | object, optional | The Slack surface. Without it, the bot posts nothing, receives no replies, and no thread is read or bound. |
 | `slack.appTokenFile` | absolute path, required with `slack` | The Socket Mode app token. A nonempty regular `0600` file outside `stateDir`, `runDir`, `teams.workspaceDir`, and every project path. |

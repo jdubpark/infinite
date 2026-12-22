@@ -3,7 +3,7 @@ import { Pressable, StyleSheet, Text, TextInput, View } from "react-native";
 import { terminalOnlyPrompt, type Prompt } from "@infinite/attention";
 import { theme } from "../theme";
 import { Button } from "./Button";
-import { Glyph } from "./Icon";
+import { RequestSummary } from "./RequestSummary";
 
 export type DecisionStatus =
   | { kind: "idle" }
@@ -23,8 +23,6 @@ export function DecisionCard({
   gate,
   queue = false,
   choices,
-  canAnswerAlternatives = true,
-  onClaimAlternatives,
   onAnswer,
   onRetry,
   onOpenTerminal,
@@ -37,23 +35,18 @@ export function DecisionCard({
   gate?: string;
   queue?: boolean;
   choices?: { approve: number; reject: number };
-  canAnswerAlternatives?: boolean;
-  onClaimAlternatives?: () => void;
   onAnswer: (option?: number, text?: string) => void;
   onRetry: () => void;
   onOpenTerminal: () => void;
 }) {
   const [reply, setReply] = useState("");
-  const [expanded, setExpanded] = useState(false);
   const busy = status.kind === "sending" || status.kind === "sent";
   const needsTerminal = terminalOnlyPrompt(prompt, backend);
   const quickPermission = Boolean(choices);
   const canRetry = canAnswer && (!queue || (!readOnly && !needsTerminal));
   const unresolved = (quickPermission && status.kind === "still-open") || (queue && status.kind === "error" && status.retry);
   const enabled = canRetry && !busy && !unresolved;
-  const alternatives = choices ? prompt.options.filter(option => option.index !== choices.approve && option.index !== choices.reject) : [];
-  const visibleOptions = choices ? (expanded ? alternatives : []) : prompt.options;
-  const optionsEnabled = enabled && (!choices || canAnswerAlternatives);
+  const visibleOptions = choices ? prompt.options.filter(option => option.index !== choices.approve && option.index !== choices.reject) : prompt.options;
   const textReply = prompt.acceptsText && prompt.kind !== "yes-no" && (backend !== "cmux" || prompt.source === "protocol");
   const statusLine = (
     <View style={queue ? s.queueStatusSlot : s.statusSlot}>
@@ -88,12 +81,14 @@ export function DecisionCard({
             : "Approval needed"}
         {prompt.source === "screen" ? " · detected from screen" : ""}
       </Text>
-      <Text style={s.title}>{prompt.title}</Text>
-      {prompt.detail ? (
-        <Text selectable style={s.detail}>
-          {prompt.detail}
-        </Text>
-      ) : null}
+      {queue ? <RequestSummary prompt={prompt} titleStyle={s.title} detailStyle={s.detail} /> : <>
+        <Text style={s.title}>{prompt.title}</Text>
+        {prompt.detail ? (
+          <Text selectable style={s.detail}>
+            {prompt.detail}
+          </Text>
+        ) : null}
+      </>}
       {prompt.destructive ? (
         <Text style={s.destructive}>
           {`Destructive command · ${prompt.destructive.pattern.replace(/-/g, " ")}`}
@@ -137,15 +132,6 @@ export function DecisionCard({
               ))}
             </View>
           ) : null}
-          {alternatives.length > 0 ? (
-            <>
-              <Pressable accessibilityRole="button" accessibilityState={{ expanded }} onPress={() => setExpanded(value => !value)} style={({ pressed }) => [s.moreOptions, pressed && s.dim]}>
-                <Glyph name={expanded ? "down" : "forward"} size={12} color={theme.colors.mutedInk} />
-                <Text style={s.moreText}>More options</Text>
-              </Pressable>
-              {expanded ? <Text style={s.hint}>Changes future permissions</Text> : null}
-            </>
-          ) : null}
           {visibleOptions.map((o) => {
             const accept = !choices && o.role.startsWith("accept");
             const highlighted = !choices && o.index === prompt.highlighted;
@@ -157,14 +143,14 @@ export function DecisionCard({
                 accessibilityHint={
                   highlighted ? "current terminal cursor" : undefined
                 }
-                accessibilityState={{ disabled: !optionsEnabled }}
-                disabled={!optionsEnabled}
+                accessibilityState={{ disabled: !enabled }}
+                disabled={!enabled}
                 onPress={() => onAnswer(o.index)}
                 style={({ pressed }) => [
                   s.option,
                   accept && s.optionAccept,
                   highlighted && s.optionHighlighted,
-                  (pressed || !optionsEnabled) && s.dim,
+                  (pressed || !enabled) && s.dim,
                 ]}
               >
                 <Text style={[s.optionText, accept && s.optionAcceptText]}>
@@ -174,12 +160,6 @@ export function DecisionCard({
               </Pressable>
             );
           })}
-          {choices && expanded && alternatives.length > 0 && !canAnswerAlternatives && onClaimAlternatives ? (
-            <Pressable accessibilityRole="button" accessibilityState={{ disabled: !enabled }} disabled={!enabled} onPress={onClaimAlternatives}
-              style={({ pressed }) => [s.moreOptions, (pressed || !enabled) && s.dim]}>
-              <Text style={s.claimText}>Take control for more options</Text>
-            </Pressable>
-          ) : null}
           {statusLine}
           {textReply && !readOnly ? (
             <View style={s.reply}>
@@ -252,9 +232,6 @@ const s = StyleSheet.create({
   quickOptions: { flexDirection: "row", gap: 8 },
   quickOption: { flex: 1, alignItems: "center" },
   quickText: { textAlign: "center", fontWeight: "600" },
-  moreOptions: { minHeight: 44, minWidth: 44, flexDirection: "row", alignItems: "center", gap: 6 },
-  moreText: { fontSize: 13, fontWeight: "600", color: theme.colors.mutedInk },
-  claimText: { fontSize: 13, fontWeight: "600", color: theme.colors.forest },
   dim: { opacity: 0.5 },
   reply: { gap: 8, marginTop: 6 },
   replyInput: {

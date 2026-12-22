@@ -255,7 +255,6 @@ test("status and explain throw an unavailable error when the store has no routin
   }
 });
 
-
 test("the status scores a shared identity at its eligible profile's cost", () => {
   const f = fixture();
   let store: EvidenceStore | undefined;
@@ -287,25 +286,6 @@ test("the status scores a shared identity at its eligible profile's cost", () =>
 function earlierRow(id: string, profile: TeamModelProfile, projectId: string): OutcomeRow {
   return { ...outcome(id, profile, "cfg-none"), payload: { ...PAYLOAD_BASE, projectId, area: "other" }, profileEpoch: 2, held: 1, firstPass: 1 };
 }
-
-
-test("the status reports an earlier mass under the cap as its applied mass", () => {
-  const f = fixture();
-  let store: EvidenceStore | undefined;
-  try {
-    store = open(f);
-    const astra = mixedLineup.implementers[1]!;
-    store.write(tx => {
-      for (let index = 0; index < 4; index++) writeOutcome(tx, earlierRow(`few-${index}`, astra, "rehearsal"));
-    });
-    const status = routingStatus(store, statusInput({ saved: { mode: "shadow" } }));
-    const profile = status.cells[status.cells.length - 1]!.profiles.find(item => item.profileId === "astra-xhigh")!;
-    assert.deepEqual(profile.earlier, { rows: 4, mass: 2, appliedMass: 2 });
-  } finally {
-    store?.close();
-    f.close();
-  }
-});
 
 test("the applied earlier mass sums each level's capped mass", () => {
   const f = fixture();

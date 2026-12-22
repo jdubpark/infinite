@@ -40,7 +40,7 @@ function runningService(pid: unknown): pid is number {
   try { return execFileSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"] }).includes("--sync-service"); }
   catch { return false; }
 }
-function canonical(path: string): string {
+export function canonical(path: string): string {
   const missing: string[] = [];
   for (let current = resolve(path); ; current = dirname(current)) {
     try { return join(realpathSync(current), ...missing); } catch (error) {

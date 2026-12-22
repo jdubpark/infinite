@@ -20,7 +20,7 @@ export function drainLaunch(profile: AgentProfile, relayPath: string): { command
   return { command: profile.command, args: [...options, "--", wrapper] };
 }
 
-export function runFinalDrain(launch: { command: string; args: string[] }, env: Record<string, string>, limitMs = FINAL_DRAIN_MS): Promise<void> {
+export function runFinalDrain(launch: { command: string; args: string[] }, env: Record<string, string>): Promise<void> {
   return new Promise(resolve => {
     let child: ReturnType<typeof spawn>;
     try {
@@ -36,7 +36,7 @@ export function runFinalDrain(launch: { command: string; args: string[] }, env: 
     const timer = setTimeout(() => {
       try { child.kill("SIGTERM"); } catch {}
       finish();
-    }, limitMs);
+    }, FINAL_DRAIN_MS);
     child.once("error", finish);
     child.once("exit", finish);
   });

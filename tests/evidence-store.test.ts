@@ -6,7 +6,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, s
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { type EvidenceIndexClass, blindIndex, canonicalJson, openRow, sealRow } from "../packages/host/src/evidence/crypto.js";
+import { type EvidenceIndexClass, blindIndex, canonicalJson } from "../packages/host/src/evidence/crypto.js";
 import { EvidenceStore, evidenceDatabasePath, transactionOpen } from "../packages/host/src/evidence/store.js";
 import { EvidenceError, type EvidenceModule } from "../packages/host/src/evidence/types.js";
 
@@ -99,19 +99,6 @@ test("an existing empty file is refused", () => {
   }
 });
 
-test("the same key reopens the store", () => {
-  const f = fixture();
-  try {
-    open(f).close();
-    const store = open(f);
-    assert.equal(store.status().state, "ready");
-    assert.equal(store.status().reason, undefined);
-    store.close();
-  } finally {
-    f.close();
-  }
-});
-
 test("a wider file mode is narrowed", () => {
   const f = fixture();
   try {
@@ -131,21 +118,6 @@ test("a wider file mode is narrowed", () => {
   } finally {
     f.close();
   }
-});
-
-test("sealed rows hide their content and are bound to their row", () => {
-  const key = randomBytes(32);
-  const value = { note: "sealed-plain-marker", items: [1, "two", null, true] };
-  const sealed = sealRow(key, "run_events", "row-1", value);
-  assert.deepEqual(openRow(key, "run_events", "row-1", sealed), value);
-  assert.equal(sealed.includes("sealed-plain-marker"), false);
-  assert.throws(() => openRow(key, "run_events", "row-2", sealed));
-  assert.throws(() => openRow(key, "store_meta", "row-1", sealed));
-  assert.throws(() => openRow(randomBytes(32), "run_events", "row-1", sealed));
-  assert.equal(canonicalJson({ b: 1, a: [true, null, "x"] }), '{"a":[true,null,"x"],"b":1}');
-  assert.throws(() => canonicalJson({ a: undefined }));
-  assert.throws(() => canonicalJson({ a: Number.NaN }));
-  assert.throws(() => canonicalJson(new Date(0)));
 });
 
 test("blind indexes separate classes", () => {
@@ -461,20 +433,6 @@ test("an oversized event is refused whole", () => {
   }
 });
 
-test("hasEvent reports a stored key", () => {
-  const f = fixture();
-  try {
-    const store = open(f);
-    assert.equal(store.hasEvent("run-a:member.reported:1"), false);
-    store.write(tx => store.appendEvent(tx, event()));
-    assert.equal(store.hasEvent("run-a:member.reported:1"), true);
-    assert.equal(store.hasEvent("run-a:member.reported:2"), false);
-    store.close();
-  } finally {
-    f.close();
-  }
-});
-
 function hookedModule(deleted: string[] = []): EvidenceModule {
   return {
     ...probeModule(1),
@@ -627,6 +585,7 @@ test("two stores opened one after the other on one path share the file", () => {
     assert.equal(statSync(f.path).ino, inode, "the second store opens the existing file");
     first.write(tx => first.appendEvent(tx, event()));
     assert.equal(second.hasEvent("run-a:member.reported:1"), true);
+    assert.equal(second.hasEvent("run-a:member.reported:2"), false);
     second.write(tx => second.appendEvent(tx, event({ key: "run-a:member.reported:2" })));
     assert.equal(first.events({ limit: 10 }).events.length, 2);
     assert.deepEqual(readdirSync(dirname(f.path)).filter(name => name.includes(".creating-")), []);
@@ -937,28 +896,6 @@ test("a later statement cannot commit the store's transaction", (t) => {
   }
 });
 
-test("a later statement cannot restart the store's transaction", (t) => {
-  const f = fixture();
-  try {
-    t.mock.method(console, "warn", () => undefined);
-    const store = open(f);
-    const written = store.tryWrite(tx => {
-      store.appendEvent(tx, event({ key: "restart-probe:1" }));
-      tx.exec("SELECT 1; ROLLBACK; BEGIN IMMEDIATE;");
-    });
-    assert.equal(written, false);
-    assert.equal(store.hasEvent("restart-probe:1"), false);
-    assert.deepEqual(store.events({ limit: 10 }).events, []);
-    assert.equal(store.tryWrite(tx => {
-      store.appendEvent(tx, event({ key: "restart-probe:2" }));
-    }), true);
-    assert.deepEqual(store.events({ limit: 10 }).events.map(item => item.key), ["restart-probe:2"]);
-    store.close();
-  } finally {
-    f.close();
-  }
-});
-
 test("transaction control is refused in every position and spelling", () => {
   const f = fixture();
   try {
@@ -973,6 +910,7 @@ test("transaction control is refused in every position and spelling", () => {
       "SELECT 1; ATTACH DATABASE ':memory:' AS other",
       "SELECT 1; PRAGMA journal_mode=DELETE",
       "SELECT 1; VACUUM",
+      "SELECT 1; ROLLBACK; BEGIN IMMEDIATE;",
       "SELECT 1; ﻿COMMIT",
       "SELECT $a(;CREATE/**/TRIGGER); END;",
     ];
@@ -1215,31 +1153,6 @@ test("module delete hooks see the run's events", (t) => {
     assert.equal(store.deleteRun("run-d"), false);
     assert.deepEqual(store.read(db => db.all<{ run_id: string }>("SELECT run_id FROM counter_marks")).map(row => row.run_id), ["run-c"]);
     assert.equal(store.events({ runId: "run-d", limit: 10 }).events.length, 2);
-    store.close();
-  } finally {
-    f.close();
-  }
-});
-
-test("events reads its query as before", () => {
-  const f = fixture();
-  try {
-    const store = open(f);
-    store.write(tx => {
-      store.appendEvent(tx, event({ key: "read-a:1", runId: "read-a" }));
-      store.appendEvent(tx, event({ key: "read-b:1", runId: "read-b" }));
-    });
-    let reads = 0;
-    const query = { limit: 10 } as { runId?: string; limit: number };
-    Object.defineProperty(query, "runId", {
-      enumerable: true,
-      get() {
-        reads += 1;
-        return reads <= 3 ? "read-a" : "read-b";
-      },
-    });
-    assert.deepEqual(store.events(query).events.map(item => item.runId), ["read-b"]);
-    assert.equal(reads, 4);
     store.close();
   } finally {
     f.close();

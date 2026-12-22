@@ -50,4 +50,3 @@ export type SpriteLaunchSpec = z.infer<typeof spriteLaunchSpecSchema>;
 
 export const spriteStartedSchema = startedSchema;
 export type SpriteStarted = z.infer<typeof spriteStartedSchema>;
-export type SpriteWorkerToken = (spriteName: string) => Promise<string>;

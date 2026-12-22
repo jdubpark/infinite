@@ -34,7 +34,7 @@ export interface NanocodeGateDenial {
   reason: string;
 }
 
-export interface NanocodeScoutParsed {
+interface NanocodeScoutParsed {
   text: string;
   usage: NanocodeScoutUsage | null;
   modelCalls: number;
@@ -42,7 +42,6 @@ export interface NanocodeScoutParsed {
   gateAllowed: number;
   gateDenied: readonly NanocodeGateDenial[];
   failureMessage?: string;
-  malformedLines: number;
   oversizedLines: number;
 }
 
@@ -162,7 +161,6 @@ class NanocodeScoutAccumulator {
   private gateAllowed = 0;
   private readonly gateDenied: NanocodeGateDenial[] = [];
   private failureMessage: string | undefined;
-  private malformedLines = 0;
   private oversizedLines = 0;
   private pendingChunks: Buffer[] = [];
   private pendingBytes = 0;
@@ -192,7 +190,6 @@ class NanocodeScoutAccumulator {
       gateAllowed: this.gateAllowed,
       gateDenied: this.gateDenied,
       ...(this.failureMessage ? { failureMessage: this.failureMessage } : {}),
-      malformedLines: this.malformedLines,
       oversizedLines: this.oversizedLines,
     };
   }
@@ -229,15 +226,11 @@ class NanocodeScoutAccumulator {
     try {
       parsed = JSON.parse(line);
     } catch {
-      this.malformedLines += 1;
       return;
     }
     const record = asRecord(parsed);
     const eventType = typeof record?.type === "string" ? record.type : undefined;
-    if (!record || !eventType) {
-      this.malformedLines += 1;
-      return;
-    }
+    if (!record || !eventType) return;
     const inner = unwrapPayload(record.payload);
     if (!inner) return;
 
@@ -311,14 +304,6 @@ class NanocodeScoutAccumulator {
         break;
     }
   }
-}
-
-export function parseNanocodeScoutOutput(jsonl: string): NanocodeScoutParsed {
-  const accumulator = new NanocodeScoutAccumulator();
-  for (const rawLine of jsonl.split("\n")) {
-    accumulator.processLine(rawLine);
-  }
-  return accumulator.finish();
 }
 
 function buildScoutEnvironment(apiKey: string, egress?: Record<string, string>): NodeJS.ProcessEnv {

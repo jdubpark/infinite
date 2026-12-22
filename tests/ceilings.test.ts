@@ -88,16 +88,6 @@ test("a file owned by a non-root user reports writable", () => {
   assert.equal(byCheck(lines, "writable").status, "writable");
 });
 
-test("a world-writable parent directory reports writable even when the file is safe", () => {
-  const lines = run({
-    fs: healthy({ "/etc/claude-code": { mode: 0o777 } }),
-  });
-  const writable = byCheck(lines, "writable");
-  assert.equal(writable.status, "writable");
-  assert.match(writable.detail, /\/etc\/claude-code is group- or world-writable/);
-  assert.equal(byCheck(lines, "hash").status, "writable");
-});
-
 test("a ceiling that is a symbolic link reports writable, even when its target matches the template", () => {
   const lines = run({ fs: healthy({ [SYSTEM]: { kind: "symlink", mode: 0o777, bytes: TEMPLATE_BYTES } }) });
   const writable = byCheck(lines, "writable");
@@ -121,6 +111,9 @@ test("the ceiling is not read while any placement check fails, even when the fil
   const fs: CeilingFs = { stat: base.stat, read: (path) => { reads.push(path); return base.read(path); } };
   const lines = run({ fs });
   assert.equal(reads.includes(SYSTEM), false, "the ceiling path was read");
+  const writable = byCheck(lines, "writable");
+  assert.equal(writable.status, "writable");
+  assert.match(writable.detail, /\/etc\/claude-code is group- or world-writable/);
   assert.equal(byCheck(lines, "hash").status, "writable");
   assert.match(byCheck(lines, "hash").detail, /not read/);
 });

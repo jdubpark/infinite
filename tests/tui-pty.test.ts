@@ -560,7 +560,9 @@ test("bundled bare infinite opens native workbench in real PTY with Shift+Enter,
         && proc.vt.text().includes("Confirmed ("),
       "first mission POST confirmed",
     );
+    assert.equal(mockHost.posts[0]!.body.groupId, "proj-1");
     assert.equal(mockHost.posts[0]!.body.objective, "First line\nSecond line");
+    assert.equal(typeof mockHost.posts[0]!.body.requestId, "string");
 
     const pastedLines = ["L1", "L2", "L3", "L4", "L5", "L6", "L7", "L8"].join("\n");
     proc.pty.write(`\x1b[200~${pastedLines}\x1b[201~`);
@@ -643,6 +645,8 @@ test("bundled infinite tui supports inline and destructive decision confirmation
 
     proc.pty.write("A");
     await proc.waitFor(() => proc.vt.text().includes("Confirm destructive"), "destructive confirm prompt");
+    await new Promise(resolveWait => setTimeout(resolveWait, 80));
+    assert.equal(mockHost.posts.filter(p => p.path === "/api/sessions/sess-live-1/prompts/answer").length, 0);
     proc.pty.write("allow\r");
     await proc.waitFor(
       () => mockHost.posts.some(p => p.path === "/api/sessions/sess-live-1/prompts/answer")
@@ -652,6 +656,7 @@ test("bundled infinite tui supports inline and destructive decision confirmation
     const promptAnswer = mockHost.posts.find(p => p.path === "/api/sessions/sess-live-1/prompts/answer")!;
     assert.equal(promptAnswer.body.promptId, 7);
     assert.equal(promptAnswer.body.option, 0);
+    assert.equal(typeof promptAnswer.body.requestId, "string");
 
     proc.pty.write("4");
     await proc.waitFor(() => proc.vt.text().includes("Live worker shell"), "Sessions workspace loaded");
@@ -684,6 +689,7 @@ test("bundled infinite tui supports inline and destructive decision confirmation
     assertTerminalModesRestored(sigintTail);
     const afterAltExit = sigintTail.slice(sigintTail.lastIndexOf(TERMINAL_SEQUENCES.leaveAltScreen) + TERMINAL_SEQUENCES.leaveAltScreen.length);
     assert.equal(afterAltExit.replace(/\r/g, "").trim(), "Closed Infinite sessions. Reopen: infinite open sessions");
+    assert.equal(mockHost.posts.filter(p => p.path === "/api/sessions/sess-live-1/prompts/answer").length, 1, "one confirmation sends one answer");
   } finally {
     proc.kill();
   }

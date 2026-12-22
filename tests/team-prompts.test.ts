@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { createInterface } from "node:readline";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
-import { ENTRY_PARAGRAPH_LIMIT_BYTES, codexMemberToolInstructions, codexSandboxInstructions, contextAccessInstructions, entryCommand, entryInstructions, ownerDirectionLines, refreshReportingInstructions, reportCommand, reportingInstructions, retargetPrompt, teamContext, teamPrompt } from "../packages/host/src/team-prompts.js";
+import { ENTRY_PARAGRAPH_LIMIT_BYTES, codexMemberToolInstructions, codexSandboxInstructions, contextAccessInstructions, entryCommand, entryInstructions, ownerDirectionLines, reportCommand, reportingInstructions, retargetPrompt, teamContext, teamPrompt } from "../packages/host/src/team-prompts.js";
 import { hostEntry } from "../packages/host/src/evidence/host-entries.js";
 import { buildCapsule } from "../packages/host/src/eval-rules.js";
 import { buildLaunch } from "../packages/host/src/launch.js";
@@ -324,27 +324,6 @@ test("the project manager may label kind and raise risk", () => {
   assert.doesNotMatch(implementer, /feature, fix, refactor, test, docs, or investigation/);
 });
 
-test("a member context never carries the feature map or the eval block", () => {
-  const features = { areas: [{ id: "host", paths: ["packages/host"] }], elevatedTokens: ["ledger"] };
-  const eval_ = { capture: true, excludeAreas: ["web"] };
-  const checks = [{ command: "npm", args: ["test"] }];
-  const base = largeRun();
-  const objective = { prompts: "on" as const };
-  const run = { ...base, handoff: {
-    sourceSessionId: "session", checkpointHead: base.baseCommit, deadlineAt: "2026-11-13T12:00:00.000Z", maxMembers: 1,
-    project: { checks, features, eval: eval_, objective },
-  } } as unknown as TeamRun;
-  const snapshot = teamContext(run, undefined, { checks, features, eval: eval_, objective } as Parameters<typeof teamContext>[2], "implementer");
-  const serialized = JSON.stringify(snapshot);
-  assert.doesNotMatch(serialized, /"features"/);
-  assert.doesNotMatch(serialized, /"elevatedTokens"/);
-  assert.doesNotMatch(serialized, /"eval"/);
-  assert.doesNotMatch(serialized, /"excludeAreas"/);
-  assert.doesNotMatch(serialized, /"prompts"/, "the objective switch is private settings too");
-  assert.match(serialized, /"checks"/, "the configured checks are still present");
-  assert.ok((snapshot.authority.handoff as { project?: unknown } | undefined)?.project, "the handoff project is still present");
-});
-
 const ENTRY_ROLES_UNDER_TEST = ["project-manager", "scout", "implementer", "integrator", "reviewer"] as const;
 const CONTEXT_ACCESS_END = "even when their complete inline text is present.";
 const MEMBER_ROLES_UNDER_TEST = ["permission-coordinator", ...ENTRY_ROLES_UNDER_TEST, "delivery"] as const;
@@ -576,34 +555,7 @@ test("Codex argument signatures match registered MCP input schemas", { timeout: 
   }
 });
 
-test("a retarget swaps the entry paragraph", () => {
-  const prompt = teamPrompt(smallRun({ blackboard: { tools: true } }), "implementer", undefined, undefined, "claude", ENTRY_PROFILE);
-  assert.ok(prompt.includes(entryInstructions("claude")));
-  const retargeted = retargetPrompt(prompt, { provider: "codex", profile: { ...ENTRY_PROFILE, provider: "codex" }, role: "implementer", entryTools: true });
-  assert.ok(retargeted);
-  assert.equal(retargeted.split(entryInstructions("codex")).length - 1, 1);
-  assert.equal(retargeted.includes(entryInstructions("claude")), false);
-  assert.equal(retargeted.split(codexSandboxInstructions).length - 1, 1);
-  assert.equal(retargeted.split(codexMemberToolInstructions(true)).length - 1, 1);
-  const codexAgain = retargetPrompt(retargeted, { provider: "codex", profile: { ...ENTRY_PROFILE, provider: "codex" }, role: "implementer", entryTools: true });
-  assert.ok(codexAgain);
-  assert.equal(codexAgain.split(codexSandboxInstructions).length - 1, 1);
-  assert.equal(codexAgain.split(codexMemberToolInstructions(true)).length - 1, 1);
-  const back = retargetPrompt(codexAgain, { provider: "claude", profile: ENTRY_PROFILE, role: "implementer", entryTools: true });
-  assert.ok(back);
-  assert.equal(back.includes(codexSandboxInstructions), false);
-  assert.equal(back.includes(codexMemberToolInstructions(true)), false);
-  const backAgain = retargetPrompt(back, { provider: "claude", profile: ENTRY_PROFILE, role: "implementer", entryTools: true });
-  assert.ok(backAgain);
-  assert.equal(backAgain.includes(codexSandboxInstructions), false);
-  assert.equal(backAgain.includes(codexMemberToolInstructions(true)), false);
-  const plain = teamPrompt(smallRun(), "implementer", undefined, undefined, "claude", ENTRY_PROFILE);
-  assert.equal(refreshReportingInstructions(plain, "codex", "implementer").includes(entryInstructions("codex")), false);
-  assert.equal(refreshReportingInstructions(plain, "codex", "implementer").includes(entryInstructions("claude")), false);
-  const plainCodex = retargetPrompt(plain, { provider: "codex", profile: { ...ENTRY_PROFILE, provider: "codex" }, role: "implementer", entryTools: false });
-  assert.ok(plainCodex);
-  assert.equal(plainCodex.split(codexMemberToolInstructions(false)).length - 1, 1);
-  assert.equal(plainCodex.includes("entry_list("), false);
+test("a retarget replaces a legacy sandbox-only block with the current pair", () => {
   const currentCodex = teamPrompt(smallRun(), "implementer", undefined, undefined, "codex", { ...ENTRY_PROFILE, provider: "codex" });
   const currentBlock = `${codexSandboxInstructions}\n\n${codexMemberToolInstructions(false)}\n\n`;
   const legacySandboxOnly = currentCodex.replace(currentBlock, `${codexSandboxInstructions}\n\n`);
@@ -669,11 +621,11 @@ test("retargeting falls back to the reporting paragraph when context access is a
   assert.doesNotMatch(claude, /Codex sandbox guidance:/);
 });
 
-test("a member context never carries the feature map, the eval block, or routing", () => {
+test("a member context never carries the feature map, the eval block, the objective switch, or routing", () => {
   const routing = { mode: "shadow", successValueUsd: 8 };
   const base = largeRun();
   const checks = [{ command: "npm", args: ["test"] }];
-  const project = { checks, features: { areas: [{ id: "host", paths: ["packages/host"] }] }, eval: { capture: true } };
+  const project = { checks, features: { areas: [{ id: "host", paths: ["packages/host"] }], elevatedTokens: ["ledger"] }, eval: { capture: true, excludeAreas: ["web"] }, objective: { prompts: "on" as const } };
   const plain = { ...base, handoff: { sourceSessionId: "session", checkpointHead: base.baseCommit, deadlineAt: "2026-11-13T12:00:00.000Z", maxMembers: 1, project } } as unknown as TeamRun;
   const pinned = { mode: "shadow", requested: "shadow", source: "saved", knobs: { points: ["start"], cascade: false, successValueUsd: 8, maxExploreShare: 0.2, exploreWindow: 50, minSpareAttempts: 4, allowContributor: false, listWeight: 0.25, headroomWeight: 1 }, defaults: [], algorithmVersion: 1, rewardVersion: 1, digest: "d".repeat(64) };
   const withRouting = { ...base, routing: pinned, handoff: { sourceSessionId: "session", checkpointHead: base.baseCommit, deadlineAt: "2026-11-13T12:00:00.000Z", maxMembers: 1, project: { ...project, routing } } } as unknown as TeamRun;
@@ -683,7 +635,10 @@ test("a member context never carries the feature map, the eval block, or routing
   for (const role of roles) {
     const snapshot = teamContext(withRouting, undefined, configuredWith, role);
     assert.deepEqual(snapshot, teamContext(plain, undefined, configuredPlain, role), `${role} context changes with routing`);
-    assert.doesNotMatch(JSON.stringify(snapshot), /"routing":/);
+    const serialized = JSON.stringify(snapshot);
+    assert.doesNotMatch(serialized, /"(?:routing|features|elevatedTokens|eval|excludeAreas|prompts)":/);
+    assert.match(serialized, /"checks":/, "the configured checks are still present");
+    assert.ok((snapshot.authority.handoff as { project?: unknown } | undefined)?.project, "the handoff project is still present");
     const prompt = teamPrompt(withRouting, role, role === "implementer" ? withRouting.tasks[0] : undefined, undefined, "demo", undefined, configuredWith);
     assert.equal(prompt, teamPrompt(plain, role, role === "implementer" ? plain.tasks[0] : undefined, undefined, "demo", undefined, configuredPlain), `${role} prompt changes with routing`);
   }

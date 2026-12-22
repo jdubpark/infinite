@@ -69,18 +69,7 @@ export {
   type TeamInspectorData,
 } from "./views/inspector-helpers.js";
 
-import {
-  runWorkbenchLoop,
-  type WorkbenchRunResult,
-  type WorkbenchRunnerOptions,
+export {
+  runWorkbenchLoop as runWorkbench,
+  type WorkbenchRunnerOptions as RunWorkbenchOptions,
 } from "./runtime/runner.js";
-import { createWorkbenchScreenRenderer } from "./views/workbench-screen.js";
-
-export type RunWorkbenchOptions = WorkbenchRunnerOptions;
-
-export async function runWorkbench(options: RunWorkbenchOptions): Promise<WorkbenchRunResult> {
-  return runWorkbenchLoop({
-    ...options,
-    renderer: options.renderer ?? createWorkbenchScreenRenderer(),
-  });
-}

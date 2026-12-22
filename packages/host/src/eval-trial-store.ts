@@ -4,7 +4,7 @@ import { configRef, TRIAL_HARNESS_VERSION, trialPromptVersion, type SlotRow } fr
 import { VOID_ENDINGS, type TrialConfiguration, type TrialEnding, type TrialGrade, type TrialState } from "./eval-types.js";
 
 export const EVAL_TRIALS_MODULE = "eval-trials", TRIAL_KEEP_DAYS_DEFAULT = 365, TRIAL_PATCH_KEEP_DAYS = 90,
-  TRIAL_PATCH_MAX_BYTES = 1_048_576, TRIAL_PATCHES_HOST_MAX_BYTES = 268_435_456, TRIAL_SWEEP_BATCH = 100, LIVE_TRIALS_MAX = 8;
+  TRIAL_PATCH_MAX_BYTES = 1_048_576, TRIAL_PATCHES_HOST_MAX_BYTES = 268_435_456, TRIAL_SWEEP_BATCH = 100;
 
 export const REUSE_DAYS = 30, REPORT_KEEP_DAYS = 365, JOB_ROWS_MAX = 5_000;
 export const EVAL_TRIALS_VERSION = 4;

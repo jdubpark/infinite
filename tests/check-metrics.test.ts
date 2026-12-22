@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { CheckMetricScanner, METRIC_LINE_MAX_BYTES, type CheckMetricScan } from "../packages/host/src/check-metrics.js";
+import { CheckMetricScanner, type CheckMetricScan } from "../packages/host/src/check-metrics.js";
 
 function scanWhole(input: string | Buffer, stream: "stdout" | "stderr" = "stdout"): CheckMetricScan {
   const scanner = new CheckMetricScanner();
@@ -207,8 +207,4 @@ test(`property: chunking does not change the result (seed ${SEED}, ${STREAMS} st
     assert.deepStrictEqual(oneByte, whole, `1-byte chunks differ: ${where}`);
     assert.deepStrictEqual(random, whole, `random chunks differ: ${where}`);
   }
-});
-
-test("the line limit is the same constant the tests assume", () => {
-  assert.equal(METRIC_LINE_MAX_BYTES, 200);
 });

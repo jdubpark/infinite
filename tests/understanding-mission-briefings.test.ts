@@ -1,67 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createHash, randomUUID } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { readGitResultAsync } from "../packages/host/src/checkout-identity.js";
 import { RepositoryBriefings } from "../packages/host/src/repository-briefings.js";
 import { UnderstandingService } from "../packages/host/src/understanding.js";
-import { captureMissionPinnedRepositories, captureMissionPinnedRepositoriesAsync } from "../packages/host/src/understanding-binding.js";
-import type { Mission } from "../packages/host/src/mission-types.js";
-import type { ProjectGroup, ProjectGroupRepo } from "../packages/host/src/project-group-types.js";
+import { captureMissionPinnedRepositoriesAsync } from "../packages/host/src/understanding-binding.js";
+import type { ProjectGroupRepo } from "../packages/host/src/project-group-types.js";
 import type { Project, Session } from "../packages/host/src/types.js";
-
-const sha256 = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-
-function git(cwd: string, ...args: string[]): string {
-  return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
-}
-
-function initRepo(path: string, file: string, content: string) {
-  mkdirSync(path, { recursive: true });
-  execFileSync("git", ["init", "-q"], { cwd: path });
-  git(path, "config", "user.email", "fixture@example.invalid");
-  git(path, "config", "user.name", "Fixture");
-  writeFileSync(join(path, file), content);
-  git(path, "add", file);
-  git(path, "commit", "-qm", "initial");
-  const head = git(path, "rev-parse", "HEAD");
-  const rootCommit = git(path, "rev-list", "--max-parents=0", "HEAD").split(/\s+/).sort()[0]!;
-  const key = `root:${rootCommit}`;
-  return { head, key, identity: sha256(key) };
-}
-
-function commitFile(path: string, file: string, content: string, message: string): string {
-  writeFileSync(join(path, file), content);
-  git(path, "add", file);
-  git(path, "commit", "-qm", message);
-  return git(path, "rev-parse", "HEAD");
-}
-
-function repoEntry(id: string, name: string, path: string, key: string): ProjectGroupRepo {
-  const real = realpathSync(path);
-  return { projectId: id, name, path: real, key, checkouts: [{ projectId: id, name, path: real, primary: true, teamReady: true }] };
-}
-
-function makeGroup(id: string, repos: ProjectGroupRepo[]): ProjectGroup {
-  return {
-    id, name: `Workspace ${id}`, kind: "owner", hidden: false, implicit: false, revision: 1,
-    createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z", repos,
-  };
-}
-
-function makeMission(id: string, groupId: string, repoProjectIds: string[]): Mission {
-  const at = "2026-10-21T00:00:00.000Z";
-  const strong = { id: "coord", label: "Coordinator", provider: "claude" as const, model: "claude-opus-5-5", tier: "strong" as const };
-  return {
-    id, groupId, groupName: `Workspace ${groupId}`, repoProjectIds, title: "Multi-repo mission",
-    objective: "Coordinate api and web", maxSubtasks: 8, maxMinutes: 60, deadlineAt: "2026-10-21T01:00:00.000Z",
-    revision: 1, status: "working", createdAt: at, updatedAt: at,
-    lineup: { coordinator: strong, integrator: strong, reviewer: strong, implementers: [] },
-    subtasks: [], decisions: [], steering: [], events: [],
-  };
-}
+import { commitFile, git, initRepo, makeGroup, makeMission, repoEntry } from "./fixtures/understanding-mission.js";
 
 function writeModeBriefScript(file: string) {
   writeFileSync(file, [
@@ -594,12 +542,14 @@ test("status reads status and source key atomically across concurrent refresh an
 
     const manyProjects: Project[] = [];
     const manyRepos: ProjectGroupRepo[] = [];
+    const manyHeads: string[] = [];
     for (let i = 0; i < 8; i++) {
       const id = `repo-${i}`;
       const dir = join(temp, id);
       const info = initRepo(dir, `f${i}.txt`, `v${i}\n`);
       manyProjects.push({ id, name: id, path: dir });
       manyRepos.push(repoEntry(id, id, dir, info.key));
+      manyHeads.push(info.head);
     }
     const ids = manyProjects.map(p => p.id);
     const manyGroup = makeGroup("many", manyRepos);
@@ -614,10 +564,11 @@ test("status reads status and source key atomically across concurrent refresh an
         finally { active--; }
       },
     });
-    const syncPinned = captureMissionPinnedRepositories(ids, manyProjects, manyGroup);
+    const serialPinned = await captureMissionPinnedRepositoriesAsync(ids, manyProjects, manyGroup, undefined, { concurrency: 1 });
     assert.ok(peakActive > 1 && peakActive <= 4, `expected bounded async concurrency in [2, 4], got ${peakActive}`);
-    assert.deepEqual(asyncPinned, syncPinned);
-    assert.deepEqual(Object.keys(asyncPinned), Object.keys(syncPinned));
+    assert.deepEqual(asyncPinned, serialPinned);
+    assert.deepEqual(Object.keys(asyncPinned), ids);
+    assert.deepEqual(ids.map(id => asyncPinned[id]!.head), manyHeads);
     assert.equal(api.head.length, 40);
     assert.equal(web.head.length, 40);
   } finally {

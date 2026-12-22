@@ -1,7 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { Blackboard } from "../packages/host/src/evidence/blackboard.js";
@@ -164,6 +163,13 @@ test("acceptance 5 end to end", async () => {
     assert.equal(lines.length, 1, `commands: ${JSON.stringify(lines)}`);
     assert.ok(lines[0]!.args.includes("cat-file"));
     assert.equal(lines[0]!.args.at(-1), `${head}:${ENTRIES}`);
+
+    const view = teams.get(f.run.id) as unknown as Record<string, unknown>;
+    assert.equal(view.register, "on");
+    const text = JSON.stringify(view);
+    assert.equal(text.includes("receipt:"), false, "the view has no receipt handle");
+    assert.equal(text.includes("qualifying"), false, "the view has no receipt detail");
+    assert.equal(text.includes("Only 31 entries cite two sources"), false, "the view has no proposal summary");
   } finally { store.close(); f.close(); }
 });
 
@@ -256,26 +262,6 @@ test("a restart while a pass reads runs it once", async () => {
     const after = recordOf(second, f.run.id);
     assert.equal(after.log.filter(entry => entry.op === "test.recorded").length, 1, "one test version");
     assert.equal(after.version, record.version + 1);
-  } finally { store.close(); f.close(); }
-});
-
-test("the view shows the pin and nothing else", async () => {
-  const { f } = registerFixture(), store = openStore(f);
-  try {
-    const head = commitEntries(f, entriesDocument(31));
-    seedRun(f, head, recordFor(f));
-    const teams = f.openTeam({ entries: new Blackboard(store) });
-    postFinding(f, teams, finding("Only 31 entries cite two sources", "a2", "contradicts"));
-    const tests = registerOf(teams);
-    tests.drain();
-    await tests.idle();
-
-    const view = teams.get(f.run.id) as unknown as Record<string, unknown>;
-    assert.equal(view.register, "on");
-    const text = JSON.stringify(view) as string;
-    assert.equal(text.includes("receipt:"), false, "no receipt handle");
-    assert.equal(text.includes("qualifying"), false, "no receipt detail");
-    assert.equal(text.includes("Only 31 entries cite two sources"), false, "no proposal summary");
   } finally { store.close(); f.close(); }
 });
 

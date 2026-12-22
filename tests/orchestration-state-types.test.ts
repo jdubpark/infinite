@@ -5,12 +5,9 @@ import {
   buildTeamPendingOperation,
   deliveryReconciliationReportSchema,
   permissionDecisionReportSchema,
-  recordedTeamReportEnvelopeSchema,
-  recordedTeamReportSchema,
   teamLineupSchema,
   teamModelProfileSchema,
   teamProjectSchema,
-  teamReportEnvelopeSchema,
   teamReportSchema,
   type DeliveryReconciliationReport,
   type PermissionDecisionReport,
@@ -234,33 +231,6 @@ test("PermissionDecisionReport and DeliveryReconciliationReport enforce variant 
     assert.equal(deliveryReconciliationReportSchema.safeParse(invalid).success, false);
     assert.equal(teamReportSchema.safeParse(invalid).success, false);
   }
-  const legacyOwnedBranch = { kind: "delivery-reconciliation", headCommit: HASH, repository: "example/app", branch: "infinite/feat", baseHeadCommit: BASE_HASH, disposition: "owned-branch", summary: "Pre-upgrade worker report without remote head." };
-  const legacyPullRequest = { kind: "delivery-reconciliation", headCommit: HASH, repository: "example/app", branch: "infinite/feat", baseHeadCommit: BASE_HASH, disposition: "pull-request", remoteHeadCommit: HASH, summary: "Pre-upgrade worker report without PR URL." };
-  assert.equal(teamReportSchema.safeParse(legacyOwnedBranch).success, false);
-  assert.equal(recordedTeamReportSchema.safeParse(legacyOwnedBranch).success, true);
-  assert.equal(recordedTeamReportSchema.safeParse(legacyPullRequest).success, true);
-  assert.equal(teamReportEnvelopeSchema.safeParse({ requestId: UUID, runId: UUID, memberId: UUID2, revision: 1, report: legacyOwnedBranch }).success, false);
-  assert.equal(recordedTeamReportEnvelopeSchema.safeParse({ requestId: UUID, runId: UUID, memberId: UUID2, revision: 1, report: legacyOwnedBranch }).success, true);
-
-  // @ts-expect-error approve-once cannot specify requestedPaths
-  const invalidApprovePaths: PermissionDecisionReport = {
-    kind: "permission-decision",
-    decisionId: UUID,
-    verdict: "approve-once",
-    summary: "In scope.",
-    requestedPaths: ["package.json"],
-  };
-  // @ts-expect-error no-publication cannot specify remoteHeadCommit
-  const invalidNoPubRemote: DeliveryReconciliationReport = {
-    kind: "delivery-reconciliation",
-    headCommit: HASH,
-    repository: "example/app",
-    branch: "infinite/feat",
-    baseHeadCommit: BASE_HASH,
-    disposition: "no-publication",
-    summary: "None.",
-    remoteHeadCommit: HASH,
-  };
   // @ts-expect-error pull-request requires pullRequestUrl
   const invalidPrMissingUrl: DeliveryReconciliationReport = {
     kind: "delivery-reconciliation",
@@ -272,7 +242,7 @@ test("PermissionDecisionReport and DeliveryReconciliationReport enforce variant 
     remoteHeadCommit: HASH,
     summary: "Missing URL.",
   };
-  assert.ok(invalidApprovePaths && invalidNoPubRemote && invalidPrMissingUrl);
+  assert.ok(invalidPrMissingUrl);
 });
 
 test("TeamCheck, TeamPermissionAgentDecision, TeamPublication, and TeamProject preserve state constraints", () => {

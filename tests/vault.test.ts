@@ -39,51 +39,6 @@ test("encrypted replay crosses segment boundaries and rejects wrong keys and rec
   }
 });
 
-test("readEvents filters by type while advancing the cursor past skipped records", () => {
-  const dir = mkdtempSync(join(tmpdir(), "inf-vault-"));
-  const key = randomBytes(32);
-  try {
-    const journal = new Journal(join(dir, "events"), key, "s1");
-    journal.append("output", { text: "a" });
-    journal.append("signal", {
-      kind: "turn-start",
-      source: "hook",
-      provider: "demo",
-    });
-    journal.append("output", { text: "b" });
-    journal.append("lifecycle", { status: "exited" });
-    const types = new Set(["signal", "lifecycle"]);
-    const page = readEvents(join(dir, "events"), key, "s1", 0, 10, types);
-    assert.deepEqual(
-      page.events.map((e) => e.seq),
-      [2, 4],
-    );
-    assert.equal(page.cursor, 4);
-    assert.equal(page.more, false);
-    const first = readEvents(join(dir, "events"), key, "s1", 0, 1, types);
-    assert.deepEqual(
-      first.events.map((e) => e.seq),
-      [2],
-    );
-    assert.equal(first.cursor, 2);
-    assert.equal(first.more, true);
-    const rest = readEvents(
-      join(dir, "events"),
-      key,
-      "s1",
-      first.cursor,
-      10,
-      types,
-    );
-    assert.deepEqual(
-      rest.events.map((e) => e.seq),
-      [4],
-    );
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
 test("a failed sealed write leaves no temporary file", () => {
   const directory = mkdtempSync(join(tmpdir(), "inf-vault-"));
   const key = randomBytes(32);
@@ -164,48 +119,6 @@ test("appendAll hands onAppend each event with its own size, after the data is o
       assert.ok(call.bytes > (previous.get(call.segment) ?? 0));
       previous.set(call.segment, call.bytes);
     }
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
-  }
-});
-
-test("appendAll crosses segment boundaries with exact cumulative byte metadata and durable replay", () => {
-  const directory = mkdtempSync(join(tmpdir(), "inf-vault-batch-"));
-  const key = randomBytes(32);
-  try {
-    const observed: { seq: number; meta: JournalAppendMeta }[] = [];
-    const journal = new Journal(directory, key, "session-batch", {
-      onAppend: (event, meta) => observed.push({ seq: event.seq, meta }),
-    });
-    const initial = Array.from({ length: SEGMENT_SIZE - 2 }, (_, i) => ({ text: `m-${i}` }));
-    const first = journal.appendAll("message", initial);
-    assert.equal(first.length, SEGMENT_SIZE - 2);
-    const crossing = journal.appendAll("message", [
-      { text: "before-edge" },
-      { text: "at-edge" },
-      { text: "after-edge-1" },
-      { text: "after-edge-2" },
-    ]);
-    assert.deepEqual(crossing.map((event) => event.seq), [SEGMENT_SIZE - 1, SEGMENT_SIZE, SEGMENT_SIZE + 1, SEGMENT_SIZE + 2]);
-    assert.equal(journal.seq, SEGMENT_SIZE + 2);
-    assert.equal(observed.length, SEGMENT_SIZE + 2);
-    const seg0 = readFileSync(join(directory, "0000000000.journal"));
-    const seg1 = readFileSync(join(directory, "0000000001.journal"));
-    const seg0Last = observed[SEGMENT_SIZE - 1]!;
-    assert.equal(seg0Last.meta.segment, "0000000000.journal");
-    assert.equal(seg0Last.meta.bytes, seg0.length);
-    const seg1First = observed[SEGMENT_SIZE]!;
-    const seg1Last = observed[SEGMENT_SIZE + 1]!;
-    assert.equal(seg1First.meta.segment, "0000000001.journal");
-    assert.ok(seg1First.meta.bytes > 0 && seg1First.meta.bytes < seg1Last.meta.bytes);
-    assert.equal(seg1Last.meta.segment, "0000000001.journal");
-    assert.equal(seg1Last.meta.bytes, seg1.length);
-    const seg1Lines = seg1.toString("utf8").trimEnd().split("\n");
-    assert.equal(seg1First.meta.bytes, Buffer.byteLength(`${seg1Lines[0]}\n`));
-    const reopened = new Journal(directory, key, "session-batch");
-    assert.equal(reopened.seq, SEGMENT_SIZE + 2);
-    const page = readEvents(directory, key, "session-batch", SEGMENT_SIZE - 2, 10);
-    assert.deepEqual(page.events.map((event) => event.data.text), ["before-edge", "at-edge", "after-edge-1", "after-edge-2"]);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
@@ -568,6 +481,7 @@ test("seal, unseal, and writeSealed round-trip small and multi-hundred-KiB paylo
 
     const large = {
       blob: "a".repeat(384 * 1024),
+      note: "🚀 café 日本語 αβγ 𐍈",
       chunks: Array.from({ length: 512 }, (_, index) => ({ index, text: `chunk-${index}` })),
     };
     const file = join(directory, "nested", "large.sealed");

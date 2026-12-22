@@ -713,22 +713,3 @@ export function commitProviderLimitSwitch(
     return true;
   };
 }
-
-export function applyProviderLimitGate(
-  run: TeamRun,
-  member: TeamMember,
-  activeLimits: readonly ProviderLimit[],
-  limitedProviders: Set<Provider>,
-  sessionSlotReason: string,
-  appendEvent: (text: string) => void,
-  options: { planMemberId?: string; lineage?: DeliveryReviewLineage; workerCapacityFull?: boolean; hostLoadReason?: string; sessionSlotFull?: boolean; promptSections?: readonly TeamPromptSection[]; promptStore?: MemberPromptSectionStore } = {},
-): { proceed: boolean; changed: boolean } {
-  const promptSections = options.promptSections ?? getMemberPromptSections(options.promptStore, member);
-  const result = evaluateLaunchAdmission(run, member, activeLimits, limitedProviders, sessionSlotReason, appendEvent, { ...options, ...(promptSections ? { promptSections } : {}) });
-  if (!result.proceed) return result;
-  if (result.pendingSwitch) {
-    commitProviderLimitSwitch(run, member, result.pendingSwitch, appendEvent, options.promptStore);
-    return { proceed: true, changed: true };
-  }
-  return { proceed: true, changed: result.changed };
-}

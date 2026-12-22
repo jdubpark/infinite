@@ -413,10 +413,11 @@ test("a session's cost is recorded before its removal", async () => {
   const lookups: Record<string, { usd: number; tokens: number; complete: boolean } | undefined> = {
     "session-complete": { usd: 1.25, tokens: 900, complete: true },
     "session-partial": { usd: 0.5, tokens: 100, complete: false },
+    "session-partial-recent": { usd: 0.4, tokens: 80, complete: false },
     "session-unmeasured": undefined,
   };
   const removed: string[] = [];
-  const r = rig({ sessionsRemoved: removed, cost: sessionId => { order.push(`cost:${sessionId}`); return lookups[sessionId]; } });
+  const r = rig({ sessionsRemoved: removed, cost: sessionId => { assert.equal(removed.includes(sessionId), false, "the lookup precedes the removal"); order.push(`cost:${sessionId}`); return lookups[sessionId]; } });
   try {
     const long = new Date(Date.now() - 2 * 3_600_000).toISOString();
     const dayPast = new Date(Date.now() - 25 * 3_600_000).toISOString();
@@ -430,7 +431,7 @@ test("a session's cost is recorded before its removal", async () => {
       r.store.write(tx => finishTrial(tx, trialId, { grade: VOID_GRADE, configId: null, profileEpoch: null, sessionId, patchKeepDays: 90 }, endedAt));
     }
     await r.pump.sweep();
-    assert.equal(removed.length, 3, "every session is removed");
+    assert.deepEqual([...removed].sort(), ["session-complete", "session-partial", "session-unmeasured"], "a recent partial cost keeps its session");
     for (const sessionId of removed) {
       assert.ok(order.indexOf(`cost:${sessionId}`) >= 0, "the lookup ran for " + sessionId);
     }
@@ -444,6 +445,8 @@ test("a session's cost is recorded before its removal", async () => {
     assert.equal(partial?.cost, "partial");
     assert.equal(partial?.tokens, 100);
     assert.equal(partial?.spent_usd, 0.5);
+    const recent = read("session-partial-recent");
+    assert.deepEqual([recent?.cost, recent?.session_id], [null, "session-partial-recent"], "a partial cost waits a day");
     const none = read("session-unmeasured");
     assert.equal(none?.cost, "none");
     assert.equal(none?.tokens, null, "unknown stays unknown, never zero");
@@ -454,15 +457,18 @@ test("a session's cost is recorded before its removal", async () => {
   }
 });
 
-test("a cost is read before the session is removed", async () => {
-  const events: string[] = [];
+test("a partial cost is looked up again on the next sweep", async () => {
   const removed: string[] = [];
-  const r = rig({ sessionsRemoved: removed, cost: sessionId => { events.push(`cost:${sessionId}:removed=${removed.length}`); return { usd: 1, tokens: 1, complete: true }; } });
+  let complete = false;
+  const r = rig({ sessionsRemoved: removed, cost: () => complete ? { usd: 0.6, tokens: 120, complete } : { usd: 0.4, tokens: 80, complete } });
   try {
-    endedTrial(r, "session-order", new Date(Date.now() - 2 * 3_600_000).toISOString());
+    const trialId = endedTrial(r, "session-late", new Date(Date.now() - 2 * 3_600_000).toISOString());
     await r.pump.sweep();
-    assert.deepEqual(events, ["cost:session-order:removed=0"], "the lookup saw no removal yet");
-    assert.deepEqual(removed, ["session-order"]);
+    assert.deepEqual(removed, [], "the partial cost keeps its session");
+    complete = true;
+    await r.pump.sweep();
+    assert.deepEqual(removed, ["session-late"]);
+    assert.deepEqual({ ...r.store.read(db => db.get<CostRow>(COST_SQL, trialId)) }, { session_id: null, tokens: 120, spent_usd: 0.6, cost: "complete" });
   } finally {
     r.cleanup();
   }
@@ -608,6 +614,9 @@ test("a source that cannot be built leaves no row for nine tries; the tenth ends
     assert.equal(skippedOf(r, jobId), 1, "the job skips the task");
     await stepsUntil(r, () => s.builds.length, 11);
     assert.deepEqual({ ...s.builds[10]! }, { taskId: T02, slot: 0, attempt: 0, waiting: null }, "the next build is the next task, as attempt 0");
+    await stepsUntil(r, () => s.builds.length, 12);
+    assert.equal(s.builds[11]!.taskId, "captured:run-1:t03", "the later tasks build");
+    assert.deepEqual([jobOf(r, jobId).status, jobOf(r, jobId).reason, trialRows(r).length], ["running", null, 1]);
   } finally {
     r.cleanup();
   }
@@ -630,22 +639,6 @@ test("a cause that no task clears ends three trials on three tasks and pauses th
     assert.ok(!("code" in owner.control(jobId, "resume")), "the owner resumes the job");
     await stepsUntil(r, () => s.builds.length, 31);
     assert.deepEqual({ ...s.builds[30]! }, { taskId: "captured:run-1:t04", slot: 0, attempt: 0, waiting: null }, "the resumed job builds the fourth task, as attempt 0");
-  } finally {
-    r.cleanup();
-  }
-});
-
-test("one task that never builds is skipped and the job goes on with the next task", async () => {
-  const s = scripted(task => task === TASK ? BROKEN : SKIPPED);
-  const r = rig({ baseBranch: "main", mirrorHead: "head", prepareSource: s.prepareSource });
-  try {
-    const jobId = r.addJob(4);
-    s.setJob(jobId);
-    await stepsUntil(r, () => s.builds.length, 12);
-    assert.deepEqual(s.builds.slice(10).map(build => build.taskId), [T02, "captured:run-1:t03"], "the later tasks build");
-    assert.equal(jobOf(r, jobId).status, "running");
-    assert.equal(jobOf(r, jobId).reason, null);
-    assert.equal(trialRows(r).length, 1, "one void row, for the bad task");
   } finally {
     r.cleanup();
   }

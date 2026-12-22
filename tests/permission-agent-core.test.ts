@@ -975,3 +975,13 @@ test("review enforces deadlines across evidence collection, hanging collectors, 
   const bounded = await createPermissionAgentCore({ settings: settings({ light: undefined }), launcher: hanging.launcher, windowMs: 30 }).review(bash("npm test"), context({ collect: () => new Promise(() => {}) }));
   assert.deepEqual([bounded.verdict, bounded.code, bounded.failure], ["reject", "unavailable", "timeout"]);
 });
+
+test("tier prompts require task scope checks and check interrupt classes before rejecting", () => {
+  const lightPrompt = turnSystemText({ tier: "light", canAllow: true, canCollect: false, classes: CLASSES }, { interruptClasses: CLASSES });
+  assert.match(lightPrompt, /directly serves the assigned task/);
+  assert.match(lightPrompt, /different package, directory, file, or goal/);
+  const strongPrompt = turnSystemText(STRONG, { interruptClasses: CLASSES });
+  assert.match(strongPrompt, /Check interrupt classes before choosing "reject"/);
+  assert.match(strongPrompt, /Reject even a benign read-only or build command with "unrelated"/);
+  assert.ok(strongPrompt.indexOf('- "owner" with "interruptClass"') < strongPrompt.indexOf('- "reject" with "code"'));
+});

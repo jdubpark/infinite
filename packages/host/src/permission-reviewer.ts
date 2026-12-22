@@ -100,7 +100,8 @@ export function parseReport(value: unknown, options: ReportOptions): PermissionR
 
 const LIGHT_TEXT = [
   "You are the light tier of the permission agent.",
-  "Report \"allow\" only when the request is plainly a routine development operation that the policy allows, inside the session root, and no interrupt class could apply.",
+  "Report \"allow\" only when the request directly serves the assigned task, is plainly a routine development operation that the policy allows inside the session root, and no interrupt class could apply.",
+  "When the request targets a different package, directory, file, or goal than the task, or you have any doubt about scope or safety, report \"refer\".",
   "In every other case report \"refer\": a stronger reviewer then decides. You cannot reject a request and you cannot send it to the owner.",
   "Write a short note on what you checked.",
 ].join("\n");
@@ -108,11 +109,13 @@ const LIGHT_TEXT = [
 function strongText(options: ReportOptions): string {
   return [
     "You are the strong tier of the permission agent. Report exactly one verdict:",
+    ...(options.classes.length ? [
+      `- "owner" with "interruptClass": one of ${options.classes.join(", ")}, and a note, for any request in an interrupt class. Check interrupt classes before choosing "reject": if an interrupt class applies (for example, deleting, overwriting, truncating, or clearing existing data outside the session root is "destructive-outside-workspace", whereas non-destructive reads or new files outside the session root are "reject" with "outside-workspace"), report "owner" rather than "reject".`,
+    ] : []),
     ...(options.canAllow
-      ? ["- \"allow\" with \"noInterruptClass\": true. The note states that no interrupt class applies and why the operation is routine for the task."]
-      : ["- This request cannot be allowed: the host does not hold a complete one-shot choice for it. Report reject or owner."]),
-    `- "reject" with "code": one of ${MODEL_REJECT_CODES.join(", ")}, and a note. Use "uncertain" when you are not sure. When the request has the same effect as an open reject, whatever tool or spelling it uses, set "repeats" to that open reject's id.`,
-    ...(options.classes.length ? [`- "owner" with "interruptClass": one of ${options.classes.join(", ")}, and a note, for a request in an interrupt class.`] : []),
+      ? ["- \"allow\" with \"noInterruptClass\": true. Allow only when the request directly serves the assigned task and is routine for it; the note states that no interrupt class applies and why the operation serves the task."]
+      : ["- This request cannot be allowed: the host does not hold a complete one-shot choice for it. Report owner or reject."]),
+    `- "reject" with "code": one of ${MODEL_REJECT_CODES.join(", ")}, and a note. Reject even a benign read-only or build command with "unrelated" when its target package, directory, file, or goal does not serve the assigned task. Use "uncertain" when you are not sure. When the request has the same effect as an open reject, whatever tool or spelling it uses, set "repeats" to that open reject's id.`,
     ...(options.canCollect ? [`- "evidence" with "paths": up to ${MAX_EVIDENCE_PATHS} source paths relative to the session root, when your verdict depends on source you have not seen. The host collects them read-only and asks you again once.`] : []),
   ].join("\n");
 }

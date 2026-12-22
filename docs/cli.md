@@ -390,6 +390,8 @@ The owner can save `team.optimizationRelay.profile` through the existing single-
 
 Only new goals pin the updated policy. The host checks the original receipts again. Changes to the evaluator, inputs, bound or runner environment require fresh evidence.
 
+Before upgrading a host that already runs clean cycles, let those cycles finish. Older runs lack the saved isolation settings that the new launcher verifies on restart. The host blocks a clean run if it cannot verify those settings.
+
 ## Team CLI
 
 Initialize a project from a clean Git checkout, then start and control teams from that directory:

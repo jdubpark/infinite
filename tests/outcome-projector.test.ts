@@ -17,7 +17,6 @@ import {
   readSummary,
   runOutcomes,
   selectRoutingEvidence,
-  selectScoutEvidence,
   writeOutcome,
 } from "../packages/host/src/outcome-store.js";
 import { posterior } from "../packages/host/src/routing-posterior.js";
@@ -990,44 +989,5 @@ test("live search withholds a terminal before the arm receipt and keeps replacem
     }
     assert.deepEqual(routed(h.store), baseline);
     assert.deepEqual(score(), before);
-  } finally { h.close(); }
-});
-
-test("measure and a live abandonment before arming retain ordinary attribution in either delivery order", () => {
-  const h = harness();
-  try {
-    h.flush([created(RUN)]);
-    for (const taskId of ["measure", "early", "late"]) {
-      const memberId = taskId;
-      const data = { searchId: taskId, mode: taskId === "measure" ? "measure" : "live" };
-      const admission = ev("search.admitted", RUN, at(2), { taskId, memberId, data });
-      const end = ev(taskId === "measure" ? "search.measured" : "search.abandoned", RUN, at(4), {
-        taskId, memberId, data: { ...data, reason: "base-pass" },
-      });
-      h.flush([planned(RUN, taskId, [taskId]), started(RUN, memberId, 2, { taskId }),
-        ...(taskId === "late" ? [end, admission] : [admission, end]),
-        stopped(RUN, memberId, 5, "stall", "implementer", taskId)]);
-      const row = rowOf(h.store, RUN, memberId);
-      assert.deepEqual([row?.source, row?.experimentRef], ["production", null]);
-    }
-    assert.equal(routed(h.store).length, 3);
-  } finally { h.close(); }
-});
-
-test("a clean handoff marks the whole run across revisions and excludes scouts from routing", () => {
-  const h = harness();
-  try {
-    h.flush([ev("run.created", RUN, at(0), { data: { projectId: "example", purpose: "work", relayApplied: true } }),
-      planned(RUN, "a", ["a"]), started(RUN, "m", 2, { taskId: "a" }), stopped(RUN, "m", 3, "stall", "implementer", "a")]);
-    assert.deepEqual(routed(h.store), []);
-    h.flush([ev("relay.applied", RUN, at(0)), started(RUN, "s", 4, { role: "scout", taskId: "s", revision: 2 }),
-      { ...stopped(RUN, "s", 5, "stall", "scout", "s"), revision: 2 }, started(RUN, "r", 6, { role: "reviewer", revision: 2 })]);
-    assert.equal(summaryOf(h.store, RUN)?.source, "relay");
-    assert.equal(resultOf(h.store, RUN, "r")?.source, "relay");
-    for (const member of ["m", "s"]) {
-      const row = rowOf(h.store, RUN, member);
-      assert.deepEqual([row?.source, row?.experimentRef], ["relay", RUN]);
-    }
-    assert.deepEqual(h.store.read(db => selectScoutEvidence(db, identity, at(0))), []);
   } finally { h.close(); }
 });

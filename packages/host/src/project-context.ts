@@ -24,7 +24,7 @@ type WorkspaceBindings = ReadonlyMap<string, WorkspaceRepositoryBinding>;
 type ProjectBinding = z.infer<typeof savedBinding>;
 type CurrentProject = { root: string; binding?: ProjectBinding };
 type Epoch = z.infer<typeof epochSchema>;
-type Operation = { companyIdentity: string; companyEpoch?: Epoch; workspaceBindings?: WorkspaceBindings; bindingsLoaded: boolean; projects: Map<string, CurrentProject>; readOnly: boolean; generationPending: boolean };
+type Operation = { companyIdentity: string; companyEpoch?: Epoch; workspaceBindings?: WorkspaceBindings; bindingsLoaded: boolean; projects: Map<string, CurrentProject>; readOnly: boolean; needsWrite: boolean };
 type LinkRead = { version: number; root: string; binding?: "review-required"; links: z.infer<typeof storedLinks>["links"] };
 
 export class ProjectContexts {
@@ -36,7 +36,7 @@ export class ProjectContexts {
   constructor(
     private readonly config: Pick<Config, "stateDir" | "projects" | "intake">,
     private readonly key: Buffer,
-    private readonly readWorkspaceBindings?: () => WorkspaceBindings | undefined,
+    private readonly readWorkspaceBindings?: (readOnly: boolean) => WorkspaceBindings | undefined,
   ) {
     this.currentCompanyEpoch(this.companyIdentity());
     for (const project of config.projects) this.currentProjectEpoch(project.id);
@@ -111,14 +111,15 @@ export class ProjectContexts {
   private operation(readOnly = false): Operation {
     const companyIdentity = this.companyIdentity();
     const companyEpoch = this.currentCompanyEpoch(companyIdentity, readOnly);
-    return { companyIdentity, companyEpoch, bindingsLoaded: false, projects: new Map(), readOnly, generationPending: readOnly && !companyEpoch };
+    return { companyIdentity, companyEpoch, bindingsLoaded: false, projects: new Map(), readOnly, needsWrite: readOnly && !companyEpoch };
   }
 
   private workspaceBindings(operation: Operation): WorkspaceBindings | undefined {
     if (!operation.bindingsLoaded) {
       operation.bindingsLoaded = true;
-      if (operation.companyIdentity.startsWith("slack:")) {
-        try { operation.workspaceBindings = this.readWorkspaceBindings?.(); } catch { operation.workspaceBindings = undefined; }
+      if (operation.companyIdentity.startsWith("slack:") && this.readWorkspaceBindings) {
+        try { operation.workspaceBindings = this.readWorkspaceBindings(operation.readOnly); } catch { operation.workspaceBindings = new Map(); }
+        if (operation.readOnly && !operation.workspaceBindings) operation.needsWrite = true;
       }
     }
     return operation.workspaceBindings;
@@ -132,7 +133,7 @@ export class ProjectContexts {
     const pin = slack?.organizationScope?.workspaces?.find(value => value.projectId === id);
     const epoch = operation.companyEpoch;
     const projectEpoch = this.currentProjectEpoch(id, operation.readOnly);
-    if (operation.readOnly && !projectEpoch) operation.generationPending = true;
+    if (operation.readOnly && !projectEpoch) operation.needsWrite = true;
     let binding: ProjectBinding | undefined;
     if (!slack || !pin) {
       const project = this.config.projects.find(value => value.id === id)!;
@@ -145,7 +146,7 @@ export class ProjectContexts {
           ...(sourceRepositoryId ? { sourceRepositoryId } : {}), ...(deliveryRepositoryId ? { deliveryRepositoryId } : {}),
         };
       }
-    } else if (operation.companyIdentity.startsWith("slack:")) {
+    } else if (operation.companyIdentity.startsWith("slack:") && !operation.needsWrite) {
       const verified = this.workspaceBindings(operation)?.get(id);
       if (verified && epoch && projectEpoch) binding = { kind: "workspace", ...verified, companyGeneration: epoch.generation, projectGeneration: projectEpoch.generation };
     }
@@ -196,7 +197,7 @@ export class ProjectContexts {
     const operation = this.operation(true);
     const current = this.project(id, operation);
     const changed = () => new ContentError("The repository binding changed since this editor opened. Reload before saving.", 409);
-    if (operation.generationPending) throw changed();
+    if (operation.needsWrite) throw changed();
     if (!current.binding) throw new ContentError("Workspace enrollment could not be verified. Retry after the repository binding is repaired.", 403);
     if (this.bindingId(id, current) !== expectedBindingId) throw changed();
     const previous = this.readSavedContext(id) ?? { version: 0 };

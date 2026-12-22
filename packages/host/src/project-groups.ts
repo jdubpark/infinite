@@ -213,8 +213,7 @@ export class ProjectGroupService {
     return group.members.filter(id => own(identities, id)?.key === key).length;
   }
 
-  private reconcile() {
-    this.reconcilePending();
+  private capturedIdentities(recordAttempts: boolean): Record<string, CheckoutIdentity> | undefined {
     let identityChanged = false;
     const identities = { ...this.identities };
     const time = this.clock();
@@ -226,14 +225,16 @@ export class ProjectGroupService {
       const captured = source ?? captureIdentity(project, this.git, this.timestamp());
       if (captured) {
         identities[project.id] = captured;
-        this.failedCaptureAt.delete(project.id);
+        if (recordAttempts) this.failedCaptureAt.delete(project.id);
         identityChanged = true;
-      } else {
+      } else if (recordAttempts) {
         this.failedCaptureAt.set(project.id, time);
       }
     }
-    if (identityChanged) this.persistIdentities(identities);
+    return identityChanged ? identities : undefined;
+  }
 
+  private membershipStale() {
     const assigned = new Set<string>();
     for (const group of Object.values(this.state.groups)) {
       for (const memberId of group.members) assigned.add(memberId);
@@ -242,7 +243,14 @@ export class ProjectGroupService {
     const reserved = new Set(assigned);
     for (const project of this.config.projects) reserved.add(project.id);
     const hasCollision = Object.values(this.state.groups).some(group => this.groupCollides(group, reserved));
-    if (!this.needsMigration && !hasUnassignedWithIdentity && !hasCollision) return;
+    return this.needsMigration || hasUnassignedWithIdentity || hasCollision;
+  }
+
+  private reconcile() {
+    this.reconcilePending();
+    const identities = this.capturedIdentities(true);
+    if (identities) this.persistIdentities(identities);
+    if (!this.membershipStale()) return;
 
     const candidate = structuredClone(this.state);
     let changed = this.needsMigration;
@@ -528,6 +536,15 @@ export class ProjectGroupService {
 
   get(idOrProjectId: string): ProjectGroup {
     this.reconcile();
+    return this.read(idOrProjectId);
+  }
+
+  peek(idOrProjectId: string): ProjectGroup | undefined {
+    if (this.pending || this.pendingIdentities || this.capturedIdentities(false) || this.membershipStale()) return undefined;
+    return this.read(idOrProjectId);
+  }
+
+  private read(idOrProjectId: string): ProjectGroup {
     projectGroupIdSchema.parse(idOrProjectId);
     const group = own(this.state.groups, idOrProjectId);
     if (group) return this.storedGroup(group);

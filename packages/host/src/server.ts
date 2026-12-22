@@ -226,7 +226,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   validateSpritesTokenPath(config);
   const sprites = config.sprites ? new SpritesService(config.sprites, config.stateDir, key) : undefined;
   let intakeAudience: ReturnType<typeof createIntakeAudienceGuard> | undefined;
-  const manager = new Manager(config, key, undefined, { sprites, projectContexts: new ProjectContexts(config, key, () => intakeAudience?.workspaceBindings()) });
+  const manager = new Manager(config, key, undefined, { sprites, projectContexts: new ProjectContexts(config, key, readOnly => intakeAudience?.workspaceBindings(readOnly)) });
   const projectSync = new ProjectSync(config, key, { inspectHybridSessions: () => inspectHybridSessions(config.stateDir, listSessions) });
   const desktopFiles = new DesktopFiles(config);
   const startsInFlight = new Map<string, number>();

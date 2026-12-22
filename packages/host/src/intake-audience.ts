@@ -9,7 +9,7 @@ import type { SlackOrganizationScope } from "./intake-types.js";
 import type { MissionService } from "./missions.js";
 import type { Config } from "./types.js";
 
-type GroupReader = { get(id: string): ProjectGroup };
+type GroupReader = { get(id: string): ProjectGroup; peek?(id: string): ProjectGroup | undefined };
 type AudienceConfig = Pick<Config, "intake" | "projects">;
 type AudienceDependencies = { config: AudienceConfig; groups: GroupReader; git?: GitReader; realpath?: (path: string) => string; sourceAppliedHead?: (projectId: string) => string | undefined };
 
@@ -111,7 +111,7 @@ export function createIntakeAudienceGuard({ config, groups, git = readGit, realp
     return { companyId: expectedCompanyId, repositoryId: repo.key.toLowerCase() };
   };
 
-  const verifyWorkspaces = (): { bindings: Map<string, WorkspaceRepositoryBinding>; allowed: boolean } => {
+  const verifyWorkspaces = (readOnly = false): { bindings: Map<string, WorkspaceRepositoryBinding>; allowed: boolean; needsWrite?: true } => {
     const bindings = new Map<string, WorkspaceRepositoryBinding>();
     const slack = config.intake?.slack;
     if (!slack) return { bindings, allowed: true };
@@ -120,8 +120,9 @@ export function createIntakeAudienceGuard({ config, groups, git = readGit, realp
     const pins = scope.workspaces;
     const groupId = configuredGroupId();
     if (!pins?.length || !groupId) return { bindings, allowed: false };
-    let group: ProjectGroup;
-    try { group = groups.get(groupId); } catch { return { bindings, allowed: false }; }
+    let group: ProjectGroup | undefined;
+    try { group = readOnly ? groups.peek?.(groupId) : groups.get(groupId); } catch { return { bindings, allowed: false }; }
+    if (!group) return { bindings, allowed: false, needsWrite: true };
     if (group.id !== groupId || group.hidden || group.repos.length === 0) return { bindings, allowed: false };
 
     const checkoutRows = group.repos.flatMap(repo => repo.checkouts.map(checkout => ({ repo, checkout })));
@@ -148,7 +149,10 @@ export function createIntakeAudienceGuard({ config, groups, git = readGit, realp
     if (answerProjectId && !pinsByProject.has(answerProjectId)) allowed = false;
     return { bindings, allowed };
   };
-  const workspaceBindings = (): Map<string, WorkspaceRepositoryBinding> => verifyWorkspaces().bindings;
+  const workspaceBindings = (readOnly = false): Map<string, WorkspaceRepositoryBinding> | undefined => {
+    const verified = verifyWorkspaces(readOnly);
+    return verified.needsWrite ? undefined : verified.bindings;
+  };
   const workspacesAllowed = (): boolean => !slackConfigured() || verifyWorkspaces().allowed;
 
   const recordAllowedWith = (record: IntakeRecord, mission: Mission | undefined, allowed: () => boolean): boolean => {

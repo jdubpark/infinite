@@ -11,9 +11,14 @@ import { ProjectContexts } from "../packages/host/src/project-context.js";
 import { intakeConfigSchema } from "../packages/host/src/intake-types.js";
 import { createIntakeAudienceGuard } from "../packages/host/src/intake-audience.js";
 import type { ProjectGroup } from "../packages/host/src/project-group-types.js";
+import { ProjectGroupService } from "../packages/host/src/project-groups.js";
+import type { GitReader } from "../packages/host/src/checkout-identity.js";
+import { ContentError } from "../packages/host/src/session-content.js";
 import { writeSealed } from "../packages/host/src/vault.js";
-import type { Project } from "../packages/host/src/types.js";
+import type { Config, Project } from "../packages/host/src/types.js";
 import { startHost } from "./helpers.js";
+
+const bindingChanged = (error: unknown) => error instanceof ContentError && error.status === 409 && /binding changed/.test(error.message);
 
 test("project context and links bind to the verified company and repository once per operation", async t => {
   const root = mkdtempSync(join(tmpdir(), "project-context-identity-"));
@@ -47,7 +52,7 @@ test("project context and links bind to the verified company and repository once
   const calls = new Map<string, number>();
   const guard = createIntakeAudienceGuard({
     config,
-    groups: { get: () => group },
+    groups: { get: () => group, peek: () => group },
     realpath: path => path,
     git: (cwd, args) => {
       calls.set(cwd, (calls.get(cwd) ?? 0) + 1);
@@ -58,7 +63,7 @@ test("project context and links bind to the verified company and repository once
       return undefined;
     },
   });
-  const contexts = new ProjectContexts(config, key, () => guard.workspaceBindings());
+  const contexts = new ProjectContexts(config, key, readOnly => guard.workspaceBindings(readOnly));
 
   contexts.setContext("alpha", "alpha private marker", 0, contexts.context("alpha").bindingId!);
   contexts.setContext("beta", "beta private marker", 0, contexts.context("beta").bindingId!);
@@ -109,7 +114,7 @@ test("project context and links bind to the verified company and repository once
   repoRows[0]!.key = repoKey(alpha.source!.repository);
   intake.slack!.organizationScope!.workspaces!.find(pin => pin.projectId === "alpha")!.repository = alpha.source!.repository;
   const alphaBytes = alphaFiles.map(file => readFileSync(file));
-  assert.throws(() => contexts.setContext("alpha", "stale draft", alphaBefore.version, alphaBefore.bindingId!), /binding changed/);
+  assert.throws(() => contexts.setContext("alpha", "stale draft", alphaBefore.version, alphaBefore.bindingId!), bindingChanged);
   assert.deepEqual(alphaFiles.map(file => readFileSync(file)), alphaBytes, "a refused save writes neither the epoch nor the context");
   const staleContext = contexts.context("alpha");
   assert.notEqual(staleContext.bindingId, alphaBefore.bindingId);
@@ -124,7 +129,7 @@ test("project context and links bind to the verified company and repository once
   const outsideFiles = [join(config.stateDir, "project-context-company.sealed"), join(config.stateDir, "contexts", "outside.sealed")];
   const outsideBytes = outsideFiles.map(file => readFileSync(file));
   intake.slack!.teamId = "T999";
-  assert.throws(() => contexts.setContext("outside", "stale team draft", outsideBefore.version, outsideBefore.bindingId!), /binding changed/);
+  assert.throws(() => contexts.setContext("outside", "stale team draft", outsideBefore.version, outsideBefore.bindingId!), bindingChanged);
   assert.deepEqual(outsideFiles.map(file => readFileSync(file)), outsideBytes, "a company change refuses the save without rotating the company epoch");
   assert.equal(contexts.context("alpha").text, "", "a different company cannot read the prior binding");
   assert.equal(contexts.context("outside").text, "", "a different Slack company cannot read even an unpinned project's prior context");
@@ -406,4 +411,85 @@ test("workspace enrollment bounds saved context links on reads and writes in bot
   assert.equal(scoped.snapshot("alpha").text, "alpha context", "a revoked target relationship does not block the source launch");
   scoped.setLinks("alpha", { expectedVersion: 2, links: [] });
   assert.equal(scoped.snapshot("alpha").text, "alpha context");
+});
+
+test("a workspace context save that would need a project group write is refused before anything is written", t => {
+  const root = mkdtempSync(join(tmpdir(), "project-context-groups-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const alphaPath = join(root, "alpha"), latePath = join(root, "late");
+  for (const path of [alphaPath, latePath]) mkdirSync(path);
+  const key = randomBytes(32);
+  const projects: Project[] = [
+    { id: "alpha", name: "Alpha", path: alphaPath, source: { mode: "github" as const, repository: "example/alpha", baseBranch: "main" } },
+    { id: "late", name: "Late", path: latePath },
+  ];
+  const intake = intakeConfigSchema.parse({
+    linear: { teamIds: [randomUUID()], creatorId: randomUUID(), label: "work" },
+    mission: { groupId: "workspace" },
+    slack: {
+      teamId: "T000", ownerUserId: "U000", appTokenFile: join(root, "app"), botTokenFile: join(root, "bot"),
+      organizationScope: { workspaces: [{ projectId: "alpha", path: alphaPath, repository: "example/alpha" }] },
+    },
+  });
+  const config = { stateDir: join(root, "state"), projects, intake } as Config;
+  let lateRemote: string | undefined;
+  let gitCalls = 0;
+  const git: GitReader = (cwd, args) => {
+    gitCalls++;
+    const command = args.join(" ");
+    if (cwd === latePath) return command === "config --get remote.origin.url" ? lateRemote : undefined;
+    if (command === "rev-parse --show-toplevel") return cwd;
+    if (command === "rev-parse --verify HEAD") return "a".repeat(40);
+    if (command === "remote -v") return "origin https://github.com/example/alpha.git (fetch)";
+    return undefined;
+  };
+  let now = Date.parse("2026-12-01T00:00:00.000Z");
+  let failGroupWrites = false;
+  const groupWrites: string[] = [];
+  const groups = new ProjectGroupService(config, key, (file, sealKey, scope, value) => {
+    if (failGroupWrites) throw new Error("Persistence unavailable.");
+    groupWrites.push(scope);
+    writeSealed(file, sealKey, scope, value);
+  }, { git, now: () => now });
+  assert.equal(groups.create({ requestId: randomUUID(), name: "Workspace", repos: ["alpha"] }).id, "workspace");
+  const guard = createIntakeAudienceGuard({ config, groups, git, realpath: path => path });
+  const contexts = new ProjectContexts(config, key, readOnly => guard.workspaceBindings(readOnly));
+  const stateFiles = ["project-groups/state.sealed", "project-groups/identities.sealed", "project-context-company.sealed", "project-context-projects/alpha.sealed", "contexts/alpha.sealed"]
+    .map(file => join(config.stateDir, file));
+  const refusedWithoutWrites = (version: number, bindingId: string) => {
+    const bytes = stateFiles.map(file => readFileSync(file)), writes = groupWrites.length;
+    assert.throws(() => contexts.setContext("alpha", "draft that must not be stored", version, bindingId), bindingChanged);
+    assert.deepEqual(stateFiles.map(file => readFileSync(file)), bytes, "a refused save leaves group, generation and context files unchanged");
+    assert.equal(groupWrites.length, writes, "a refused save attempts no project group write");
+  };
+
+  const opened = contexts.context("alpha");
+  assert.equal(typeof opened.bindingId, "string", "the workspace binding is verified through the real project group");
+  const saved = contexts.setContext("alpha", "alpha workspace note", 0, opened.bindingId!);
+  assert.equal(saved.version, 1);
+  assert.equal(saved.bindingId, opened.bindingId);
+
+  lateRemote = "https://github.com/example/late.git";
+  now += 61_000;
+  intake.slack!.teamId = "T999";
+  const callsBefore = gitCalls;
+  refusedWithoutWrites(1, saved.bindingId);
+  assert.equal(gitCalls, callsBefore, "a pending generation skips the workspace lookup");
+  intake.slack!.teamId = "T000";
+
+  refusedWithoutWrites(1, saved.bindingId);
+  const reloaded = contexts.context("alpha");
+  assert.deepEqual(groupWrites.slice(-2), ["checkout-identities", "project-groups"], "the reload captures the delayed identity");
+  assert.equal(reloaded.bindingId, saved.bindingId, "reconciling an unrelated checkout keeps the alpha binding");
+  assert.equal(contexts.setContext("alpha", "alpha note after reload", 1, reloaded.bindingId!).version, 2);
+
+  failGroupWrites = true;
+  assert.throws(() => groups.create({ requestId: randomUUID(), name: "Later", repos: ["late"] }), /Persistence unavailable/);
+  failGroupWrites = false;
+  refusedWithoutWrites(2, saved.bindingId);
+  const recovered = contexts.context("alpha");
+  assert.equal(groupWrites.at(-1), "project-groups", "the reload retries the pending group write");
+  assert.equal(recovered.bindingId, saved.bindingId);
+  assert.equal(contexts.setContext("alpha", "alpha note after retry", 2, recovered.bindingId!).version, 3);
+  assert.equal(contexts.context("alpha").text, "alpha note after retry");
 });

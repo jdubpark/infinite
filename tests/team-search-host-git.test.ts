@@ -158,8 +158,8 @@ test("a live capture waits behind an ordinary operation and seals the original m
   const teams = f.openTeam(), stored = teams["record"](run.id);
   teams.searchRuntime.goals = runtime.goals;
   const member = stored.run.members[0]!;
-  const release = Promise.withResolvers<void>();
-  teams["operation"](stored, "member", () => release.promise, () => {});
+  let release!: () => void;
+  teams["operation"](stored, "member", () => new Promise<void>(resolve => { release = resolve; }), () => {});
   const first = stored.pending!.id;
   teams.searchRuntime.onMemberResult(stored, member);
   await delay(200);
@@ -167,7 +167,7 @@ test("a live capture waits behind an ordinary operation and seals the original m
   assert.equal(stored.run.searches![0]!.contestants[0]!.captured, undefined);
   assert.equal(git(good.cwd, "rev-parse", "HEAD"), run.baseCommit);
   assert.ok(git(good.cwd, "status", "--porcelain"));
-  release.resolve();
+  release();
   await waitFor(() => stored.pending?.id !== first && Boolean(stored.pending));
   const capture = f.readRecord<Stored>("team", run.id).pending;
   assert.equal(capture?.kind, "result");
@@ -219,13 +219,41 @@ test("a measure gate survives restart as one owner-reconcilable intent before fi
   mkdirSync(copy);
   const sibling = randomUUID();
   mkdirSync(join(root, "verification", sibling));
+  const body = { requestId: randomUUID(), revision: run.revision, pendingId: pending.id, headCommit: baseCommit,
+    attestation: { boundary: "check-only" as const, processesStopped: true as const, text: "The interrupted command exited." } };
+  const seed = 51721;
+  t.diagnostic(`gate restart seed=${seed}`);
+  let state = seed;
+  const faults = [{ id: randomUUID() }, { taskId: "other" }, { baseCommit: "1".repeat(40) }, { memberId: randomUUID() },
+    { commit: "2".repeat(40) }, { command: "stale" }, { verificationId: sibling }, { mode: "live" }];
+  const invariant = (snapshot: Stored, retained: string[]) => {
+    assert.equal(snapshot.pending?.id, pending.id, "operation retained");
+    assert.equal(snapshot.run.status, "blocked", "no automatic restart");
+    assert.deepEqual(retained.sort(), [sibling, pending.search!.verificationId!].sort(), "only the owner can release a checkout");
+  };
+  while (faults.length) {
+    state = (Math.imul(1664525, state) + 1013904223) >>> 0;
+    const corrupt = structuredClone(interrupted);
+    Object.assign(corrupt.pending!.search!, faults.splice(state % faults.length, 1)[0]);
+    f.writeRecord("team", run.id, corrupt);
+    const host = f.openTeam(), record = host["record"](run.id);
+    const observe = () => invariant(f.readRecord<Stored>("team", run.id), copies());
+    observe();
+    await host["step"](record);
+    observe();
+    await assert.rejects(host.reconcileVerification(run.id, body), { code: "verification-reconciliation-unavailable" });
+    observe();
+    await host.close();
+  }
+  const blocked = f.readRecord<Stored>("team", run.id);
+  assert.throws(() => invariant({ ...blocked, pending: undefined }, copies()), /operation retained/);
+  assert.throws(() => invariant({ ...blocked, run: { ...blocked.run, status: "verifying" } }, copies()), /no automatic restart/);
+  assert.throws(() => invariant(blocked, [sibling]), /only the owner can release a checkout/);
   f.writeRecord("team", run.id, interrupted);
   const restarted = f.openTeam(), restored = restarted["record"](run.id);
   await restarted["step"](restored);
   assert.equal(restored.run.status, "blocked");
   assert.equal(restored.pending?.id, pending.id);
-  const body = { requestId: randomUUID(), revision: run.revision, pendingId: pending.id, headCommit: baseCommit,
-    attestation: { boundary: "check-only" as const, processesStopped: true as const, text: "The interrupted command exited." } };
   await assert.rejects(restarted.reconcileVerification(run.id, { ...body, pendingId: randomUUID() }), { code: "verification-reconciliation-operation-changed" });
   const checks = f.config.projects[0]!.team!.checks;
   f.config.projects[0]!.team!.checks = [];

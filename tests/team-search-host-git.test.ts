@@ -23,6 +23,7 @@ import { TeamConsumer } from "../packages/host/src/team-consumer.js";
 import { teamRetentionState } from "../packages/host/src/team-retention.js";
 import { createTeamSearchHost } from "../packages/host/src/team-search-host.js";
 import { TeamSearchRuntime } from "../packages/host/src/team-search-runtime.js";
+import type { Stored } from "../packages/host/src/teams.js";
 import type { TeamCommand, TeamMember } from "../packages/host/src/team-types.js";
 import { assertTeamPath, CommandStopUnconfirmed, prepareMemberWorkspace, removeVerificationWorkspace, teamGitArgs, teamGitEnvironment } from "../packages/host/src/team-workspace.js";
 import { bindSearchGoal } from "./fixtures/search-goal.js";
@@ -87,12 +88,17 @@ async function fixture(t: TestContext, mode: SearchState["mode"] = "live", integ
   const notices: string[] = [];
   const host = createTeamSearchHost({
     config, memberWork: new SpriteMemberWork(), closed: false, nowMs, prefixFor: () => config.teams?.commandPrefix,
-    get manager(): never { return unexpected(); },
+    manager: f.manager,
     currentDate: () => new Date(), limited: () => new Set(), startCandidateIds: () => [],
     stopped: unexpected, pauseRun: unexpected, prepareChallengers: unexpected,
-    operation: (_holder, _kind, perform, complete) => {
-      integrations.push(integrationState(workspace));
-      void perform(new AbortController().signal).then(complete).catch(error => events.emit("error", error));
+    operation: (_holder, _kind, perform, complete, _member, _workspace, intent) => {
+      assert.equal(operation.pending, false);
+      operation.pending = true;
+      if (!intent) integrations.push(integrationState(workspace));
+      void perform(new AbortController().signal).then(value => {
+        operation.pending = false;
+        complete(value);
+      }).catch(error => events.emit("error", error));
     },
     recordIntegrated: (_holder, member, _task, data) => events.emit("integrated", member.memberId, data),
     activeWorkerCount: () => 0, freeSessionSlots: () => 0, requiredChecks: () => config.projects[0]!.team?.checks,
@@ -134,6 +140,106 @@ async function fixture(t: TestContext, mode: SearchState["mode"] = "live", integ
   if (arm) assert.equal(await gate(baseCommit), "fail");
   return { f, run, host, runtime, goal, check, root, workspace, baseCommit, search, good, bad, capture, gate, copies, executions, receive, integrations, notices, operation };
 }
+
+test("a Sprite gate cannot fall back to the host when the backend is unavailable", async t => {
+  const { f, run, gate, baseCommit, executions, search } = await fixture(t, "live", false, false);
+  f.config.sprites = spritesConfigSchema.parse({ tokenPath: join(f.config.stateDir, "token"), members: { projects: [run.projectId] },
+    golden: { claudeVersion: "1.0.0" }, pricing: { cpuPerHour: 1, ramPerGibHour: 1, hotStoragePerGibHour: 1, coldStoragePerGibHour: 1 } });
+  assert.equal(await gate(baseCommit), "abandoned");
+  assert.deepEqual(executions(), []);
+  assert.equal(search().base, undefined);
+});
+
+test("a live capture waits behind an ordinary operation and seals the original member before Git runs", async t => {
+  const { f, run, runtime, good, search } = await fixture(t);
+  search().contestants.pop();
+  f.config.projects[0]!.team!.search = { mode: "live" };
+  f.writeTeam();
+  const teams = f.openTeam(), stored = teams["record"](run.id);
+  teams.searchRuntime.goals = runtime.goals;
+  const member = stored.run.members[0]!;
+  const release = Promise.withResolvers<void>();
+  teams["operation"](stored, "member", () => release.promise, () => {});
+  const first = stored.pending!.id;
+  teams.searchRuntime.onMemberResult(stored, member);
+  await delay(200);
+  assert.equal(stored.pending?.id, first);
+  assert.equal(stored.run.searches![0]!.contestants[0]!.captured, undefined);
+  assert.equal(git(good.cwd, "rev-parse", "HEAD"), run.baseCommit);
+  assert.ok(git(good.cwd, "status", "--porcelain"));
+  release.resolve();
+  await waitFor(() => stored.pending?.id !== first && Boolean(stored.pending));
+  const capture = f.readRecord<Stored>("team", run.id).pending;
+  assert.equal(capture?.kind, "result");
+  assert.equal(capture?.search?.effect, "capture");
+  assert.equal(capture?.source?.memberId, good.memberId);
+  await waitFor(() => !stored.pending && stored.run.searches![0]!.state === "resolved");
+  assert.equal(stored.run.searches![0]!.winner, good.memberId);
+});
+
+test("a measure gate survives restart as one owner-reconcilable intent before final checks", async t => {
+  const { f, run, root, runtime, search, baseCommit, copies } = await fixture(t, "measure", false, false, dir => ({
+    command: process.execPath, args: ["-e", `
+      const fs = require("node:fs");
+      fs.appendFileSync(process.argv[1], process.cwd() + "\\n");
+      setInterval(() => { if (fs.existsSync(process.argv[2])) process.exit(0); }, 20);
+      setTimeout(() => process.exit(1), 15000);
+    `, join(dir, "started"), join(dir, "release")],
+  }));
+  f.config.projects[0]!.team!.search = { mode: "measure" };
+  run.members.pop();
+  search().contestants.pop();
+  search().holdUntil = new Date(Date.now() + 60_000).toISOString();
+  Object.assign(run.tasks[0]!, { status: "integrated", commit: baseCommit });
+  Object.assign(search().contestants[0]!, { captured: 1, commit: baseCommit, tree: git(run.workspace, "rev-parse", "HEAD^{tree}") });
+  f.writeTeam();
+  const service = f.openTeam(), stored = service["record"](run.id);
+  service.searchRuntime.goals = runtime.goals;
+  const marker = join(root, "started");
+  let held = true;
+  Object.assign(f.manager.hostLoad, { held: () => held ? "Under load" : undefined });
+  service.searchRuntime.onTick(stored);
+  await delay(200);
+  assert.equal(stored.pending, undefined);
+  assert.equal(existsSync(marker), false);
+  held = false;
+  await waitFor(() => existsSync(marker));
+  const interrupted = f.readRecord<Stored>("team", run.id);
+  writeFileSync(join(root, "release"), "");
+  await waitFor(() => !stored.pending && stored.run.searches![0]!.state === "abandoned");
+  await service.close();
+  const pending = interrupted.pending;
+  assert.equal(pending?.kind, "gate");
+  assert.equal(pending.search?.commit, baseCommit);
+  assert.equal(pending.search.id, search().id);
+  assert.ok(pending.search.verificationId);
+  const copy = join(root, "verification", pending.search.verificationId);
+  assert.equal(readFileSync(marker, "utf8").trim(), copy);
+  assert.deepEqual(copies(), []);
+  mkdirSync(copy);
+  const sibling = randomUUID();
+  mkdirSync(join(root, "verification", sibling));
+  f.writeRecord("team", run.id, interrupted);
+  const restarted = f.openTeam(), restored = restarted["record"](run.id);
+  await restarted["step"](restored);
+  assert.equal(restored.run.status, "blocked");
+  assert.equal(restored.pending?.id, pending.id);
+  const body = { requestId: randomUUID(), revision: run.revision, pendingId: pending.id, headCommit: baseCommit,
+    attestation: { boundary: "check-only" as const, processesStopped: true as const, text: "The interrupted command exited." } };
+  await assert.rejects(restarted.reconcileVerification(run.id, { ...body, pendingId: randomUUID() }), { code: "verification-reconciliation-operation-changed" });
+  const checks = f.config.projects[0]!.team!.checks;
+  f.config.projects[0]!.team!.checks = [];
+  await assert.rejects(restarted.reconcileVerification(run.id, body), { code: "verification-policy-changed" });
+  assert.ok(existsSync(copy));
+  f.config.projects[0]!.team!.checks = checks;
+  await restarted.reconcileVerification(run.id, body);
+  assert.equal(restored.pending, undefined);
+  assert.equal(restored.run.status, "verifying");
+  assert.equal(restored.run.searches![0]!.state, "abandoned");
+  assert.deepEqual(restored.run.checks, []);
+  assert.deepEqual(copies(), [sibling]);
+  assert.equal(readFileSync(marker, "utf8").trim(), copy);
+});
 
 for (const [fault, command, reason] of [
   ["missing command", { command: "infinite-missing-base-command", args: [] }, "base-setup"],
@@ -377,6 +483,8 @@ test("measurement checks the original member tree even when integration cherry-p
   assert.equal(search().contestants[0]!.tree, git(good.cwd, "rev-parse", commit + "^{tree}"));
   assert.notEqual(search().contestants[0]!.tree, git(workspace, "rev-parse", "HEAD^{tree}"));
   moveResult(good);
+  assert.equal(search().holdUntil, undefined);
+  assert.equal(runtime.beforeFinalChecks(f), true);
   const before = integrationState(workspace);
   assert.equal(await gate(baseCommit), "fail");
   assert.equal(await gate(search().contestants[0]!.commit!, good), "pass");
@@ -741,7 +849,7 @@ for (const reason of ["reserve", "sprite"] as const) {
     const { f, run, start, settle, marker } = await challengerFixture(t);
     if (reason === "reserve") run.goal!.maxMembers = run.members.length + 7;
     else f.config.sprites = spritesConfigSchema.parse({ tokenPath: join(f.config.stateDir, "token"), members: { projects: [run.projectId] },
-      golden: { claudeVersion: "1.0.0" }, pricing: { cpuPerHour: 1, ramPerGibHour: 1, hotStoragePerGibHour: 1, coldStoragePerGibHour: 1 } });
+      pricing: { cpuPerHour: 1, ramPerGibHour: 1, hotStoragePerGibHour: 1, coldStoragePerGibHour: 1 } });
     start();
     await settle();
     assert.equal(existsSync(marker), false);

@@ -965,7 +965,7 @@ export class TeamService {
       block: (stored, error, sourceMember) => service.block(stored, error, sourceMember),
       get options() { return service.options; }, get diag() { return service.diag; }, get router() { return service.router; },
       get replays() { return service.replays; }, get intentChecks() { return service.intentChecks; }, get verdicts() { return service.verdicts; }, get readPool() { return service.readPool; },
-      get startInProject() { return service.startInProject; },
+      get startInProject() { return service.startInProject; }, get searchRuntime() { return service.searchRuntime; },
       consumePermissionCoordinator: (stored, member) => service.consumePermissionCoordinator(stored, member),
       prefixFor: run => service.prefixFor(run),
       applyProjectManagerCapacity: (stored, requested) => service.applyProjectManagerCapacity(stored, requested),

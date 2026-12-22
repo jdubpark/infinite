@@ -1,0 +1,119 @@
+"""Order the checks that wait on this machine for one runner."""
+
+from __future__ import annotations
+
+import fcntl
+import os
+import re
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+
+CAPACITY_WAIT_SECONDS = 3600
+CAPACITY_POLL_SECONDS = 2
+CONNECT_ATTEMPTS = 5
+FULL_SUITE = re.compile(
+    r"\bnpm\s+(?:-\S+\s+)*(?:(?:run|run-script)\s+)?(?:-\S+\s+)*(?:check|test|t)(?![\w:./-])"
+    r"|\brun-tests\.mjs(?!\s+--(?:team|main)-)"
+    r"|\btests/\*"
+)
+
+
+def slot_kind(mode: str, argv: list[str]) -> str:
+    return "full" if mode != "npm" or FULL_SUITE.search(" ".join(argv)) else "focused"
+
+
+def is_waiting(path: Path) -> bool:
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return False
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    else:
+        path.unlink(missing_ok=True)
+        return False
+    finally:
+        os.close(descriptor)
+
+
+class Place:
+    """One caller's place in a line. The kernel frees it when the caller ends."""
+
+    def __init__(self, directory: Path) -> None:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.directory = directory
+        self.descriptor, unlisted = tempfile.mkstemp(prefix=".", dir=directory)
+        fcntl.flock(self.descriptor, fcntl.LOCK_EX)
+        self.path = directory / f"{time.time_ns():020d}-{os.getpid()}"
+        os.rename(unlisted, self.path)
+
+    def ahead(self) -> int:
+        names = sorted(name for name in os.listdir(self.directory) if not name.startswith("."))
+        return sum(is_waiting(self.directory / name) for name in names if name < self.path.name)
+
+    def leave(self) -> None:
+        if self.descriptor >= 0:
+            self.path.unlink(missing_ok=True)
+            os.close(self.descriptor)
+            self.descriptor = -1
+
+
+def dispatch_in_order(candidates: list[tuple[str, list[str]]], places: dict[str, Place], digest: str,
+                      attempt) -> tuple[str, int, dict]:
+    """Dispatch once to the first guest that has a free slot, in arrival order.
+
+    Another attempt is permitted only when no archive byte was sent: after the
+    guest's exact BUSY line, or when SSH failed before the guest answered. Every
+    other transport outcome is final because command start may be ambiguous.
+    """
+    if not candidates:
+        raise RuntimeError("no eligible runner remains for this dispatch")
+
+    def leave() -> None:
+        for place in places.values():
+            place.leave()
+
+    deadline = time.monotonic() + CAPACITY_WAIT_SECONDS
+    failures = dict.fromkeys(places, 0)
+    announced = None
+    try:
+        while True:
+            ahead = {alias: places[alias].ahead() for alias, _ in candidates}
+            if all(ahead.values()) and ahead != announced:
+                announced = ahead
+                print("Waiting in line: " + ", ".join(f"{count} ahead for {alias}" for alias, count in ahead.items()),
+                      file=sys.stderr, flush=True)
+            for alias, transport in list(candidates):
+                if ahead[alias]:
+                    continue
+                print(f"Dispatch to {alias} (archive SHA-256 {digest})", file=sys.stderr, flush=True)
+                receipt = {}
+                try:
+                    code = attempt(transport, receipt, leave)
+                except ConnectionRefusedError:
+                    failures[alias] += 1
+                    print(f"Runner {alias} was not reached (attempt {failures[alias]} of {CONNECT_ATTEMPTS}); checkout not sent",
+                          file=sys.stderr, flush=True)
+                    if failures[alias] < CONNECT_ATTEMPTS:
+                        time.sleep(2 ** (failures[alias] - 1))
+                    elif len(candidates) == 1:
+                        return alias, 255, {}
+                    else:
+                        places[alias].leave()
+                        candidates = [candidate for candidate in candidates if candidate[0] != alias]
+                    continue
+                if code is not None:
+                    return alias, code, receipt
+                failures[alias] = 0
+                print(f"Runner {alias} is busy; checkout not sent", file=sys.stderr, flush=True)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("workspace runner pool remained busy until the capacity wait expired")
+            time.sleep(min(CAPACITY_POLL_SECONDS, remaining))
+    finally:
+        leave()

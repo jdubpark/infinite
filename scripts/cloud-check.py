@@ -466,7 +466,6 @@ def outer_archive(payload: dict[str, bytes]) -> bytes:
 READY_LINE = b"INFINITE-CHECK-READY-v3\n"
 BUSY_LINE = b"INFINITE-CHECK-BUSY-v1\n"
 HANDSHAKE_TIMEOUT_SECONDS = 120
-CAPACITY_WAIT_SECONDS = 600
 
 
 def stop_process_group(process: subprocess.Popen[bytes]) -> None:
@@ -490,7 +489,8 @@ def stop_process_group(process: subprocess.Popen[bytes]) -> None:
         process.wait()
 
 
-def dispatch(transport_argv: list[str], archive: bytes, envelope: str, receipt: dict) -> int | None:
+def dispatch(transport_argv: list[str], archive: bytes, envelope: str, receipt: dict,
+             admitted=lambda: None) -> int | None:
     process = subprocess.Popen(
         transport_argv,
         stdin=subprocess.PIPE,
@@ -519,6 +519,8 @@ def dispatch(transport_argv: list[str], archive: bytes, envelope: str, receipt: 
                 process.stdin.close()
                 stop_process_group(process)
                 code = process.wait()
+                if code == 255 and not prefix:
+                    raise ConnectionRefusedError("runner was not reached")
                 if code == 0:
                     print("cloud-check: runner closed before readiness handshake", file=sys.stderr, flush=True)
                     return 2
@@ -548,6 +550,7 @@ def dispatch(transport_argv: list[str], archive: bytes, envelope: str, receipt: 
             stop_process_group(process)
             return 2
 
+        admitted()
         try:
             process.stdin.write(len(archive).to_bytes(8, "big"))
             process.stdin.write(archive)
@@ -595,31 +598,6 @@ def dispatch(transport_argv: list[str], archive: bytes, envelope: str, receipt: 
         raise
 
 
-def dispatch_with_capacity(candidates: list[tuple[str, list[str]]], archive: bytes,
-                           envelope: str, *, wait_seconds: int = CAPACITY_WAIT_SECONDS) -> tuple[str, int, dict]:
-    """Dispatch once to the first guest that tagged itself as holding capacity.
-
-    Retries are permitted only after the guest's exact BUSY line, which is
-    emitted before it accepts any archive bytes. Every other transport outcome
-    is final because command start may be ambiguous.
-    """
-    if not candidates:
-        raise RuntimeError("no eligible runner remains for this dispatch")
-    deadline = time.monotonic() + wait_seconds
-    while True:
-        for alias, transport in candidates:
-            print(f"Dispatch to {alias} (archive SHA-256 {hashlib.sha256(archive).hexdigest()})", file=sys.stderr, flush=True)
-            receipt = {}
-            code = dispatch(transport, archive, envelope, receipt)
-            if code is not None:
-                return alias, code, receipt
-            print(f"Runner {alias} is busy; checkout not sent", file=sys.stderr, flush=True)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("workspace runner pool remained busy until the capacity wait expired")
-        time.sleep(min(1.0, remaining))
-
-
 def config_values(root: Path, *scope: str, key: str) -> list[str]:
     result = subprocess.run(
         ["git", "-C", str(root), "config", *scope, "--get-all", key],
@@ -658,15 +636,14 @@ def common_dir_key(common_hash: str) -> str:
     return "infiniteWorkspace." + common_hash + ".verifyHost"
 
 
-def runtime_policy(runtime: Path):
-    path = runtime / "workspace_policy.py"
-    spec = importlib.util.spec_from_file_location("infinite_cloud_check_workspace_policy", path)
+def runtime_module(runtime: Path, name: str):
+    spec = importlib.util.spec_from_file_location("infinite_cloud_check_" + name, runtime / f"{name}.py")
     if spec is None or spec.loader is None:
-        raise RuntimeError("trusted workspace policy module is unavailable")
+        raise RuntimeError(f"trusted {name} module is unavailable")
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
-    return module.WorkspacePolicy.load()
+    return module
 
 
 def saved_aliases(root: Path, origin: bytes | None, common_hash: str) -> dict[str, str]:
@@ -801,6 +778,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run a command on an enrolled Infinite host")
     parser.add_argument("--runner", help="enrolled SSH alias")
     parser.add_argument("--also-on", help="also run the same snapshot on a second enrolled SSH alias")
+    parser.add_argument("--slot", choices=("full", "focused"), help="runner slot; the complete suite and Docker projects default to full, other commands to focused")
     parser.add_argument("--enroll", action="append", default=[], metavar="ALIAS", help="remember an SSH alias for this repository")
     parser.add_argument("--require-tip", nargs=2, metavar=("REMOTE", "BRANCH"), help="require the captured HEAD to match an advertised remote branch")
     parser.add_argument("--project-command", action="store_true", help="run raw host command arguments without npm")
@@ -819,7 +797,8 @@ def main() -> int:
         cwd.relative_to(root)
         host_scope = workspace_marker()
         runtime = Path(__file__).resolve().parent / "cloud-check"
-        policy = runtime_policy(runtime)
+        policy = runtime_module(runtime, "workspace_policy").WorkspacePolicy.load()
+        line = runtime_module(runtime, "line")
         origin = origin_url(root)
         origin_hash = hashlib.sha256(origin).hexdigest() if origin is not None else None
         common_hash = common_dir_hash(root)
@@ -863,7 +842,8 @@ def main() -> int:
                 run_standing_build(root, args.npm_script, event, argv)
             argv = ["npm", "run", event, "--", *argv]
 
-        remote_command = "python3 -c " + shlex.quote(bootstrap) + " " + shlex.quote(expected_workspace)
+        slot = args.slot or line.slot_kind(mode, argv)
+        remote_command = "python3 -c " + shlex.quote(bootstrap) + " " + shlex.quote(expected_workspace) + " " + slot
         options = ["BatchMode=yes", "ConnectTimeout=90", "ServerAliveInterval=30", "ServerAliveCountMax=3",
                    "StrictHostKeyChecking=yes", "ForwardAgent=no", "ForwardX11=no", "ClearAllForwardings=yes",
                    "PermitLocalCommand=no", "RequestTTY=no", "RemoteCommand=none", "ControlPath=none"]
@@ -872,7 +852,7 @@ def main() -> int:
         if on_runner:
             candidates = None if scope is not None else list(dict.fromkeys([*trusted_saved, *legacy_aliases(root)]))
             eligible = policy.allowed_aliases(scope, candidates)
-            candidate_groups = [[("standing", [sys.executable, "-c", bootstrap, expected_workspace]),
+            candidate_groups = [[("standing", [sys.executable, "-c", bootstrap, expected_workspace, slot]),
                                  *(transport_for(alias) for alias in eligible)]]
         else:
             candidates = None if scope is not None else list(dict.fromkeys([*trusted_saved, *legacy_aliases(root)]))
@@ -900,9 +880,12 @@ def main() -> int:
         archive = outer_archive(payload)
         envelope = hashlib.sha256(payload["snapshot.json"]).hexdigest()
         digest = hashlib.sha256(archive).hexdigest()
+        state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
         results = []
         for candidates in candidate_groups:
-            alias, code, receipt = dispatch_with_capacity(candidates, archive, envelope)
+            places = {alias: line.Place(state / "infinite-check/line" / f"{alias}-{slot}") for alias, _ in candidates}
+            attempt = lambda transport, receipt, admitted: dispatch(transport, archive, envelope, receipt, admitted)
+            alias, code, receipt = line.dispatch_in_order(candidates, places, digest, attempt)
             results.append({"runner": alias, "exit": code, "receipt": receipt})
             print(f"RUNNER {alias} exit={code}", flush=True)
 
@@ -933,7 +916,6 @@ def main() -> int:
             verdict = "PASS" if code == 0 else "FAIL"
             print(f"{comparison} {verdict} runners={results[0]['runner']},{results[1]['runner']}", flush=True)
 
-        state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
         project_key = origin_hash or common_hash
         owner_dir = state / scope if scope else state / "infinite-check" / "projects" / project_key
         directory = owner_dir / "cloud-check/receipts"

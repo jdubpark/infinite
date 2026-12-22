@@ -52,6 +52,8 @@ def launcher_digest(launcher: Path) -> str:
     runtime = launcher.parent / "cloud-check"
     inputs.extend(runtime / name for name in ("bootstrap.py", "worker.py", "project.py", "workspace_policy.py",
                                                "npm-shell.sh", "linux-runner.json"))
+    if (runtime / "line.py").is_file():
+        inputs.append(runtime / "line.py")
     hashes = [hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None for path in inputs]
     return canonical_digest(hashes)
 

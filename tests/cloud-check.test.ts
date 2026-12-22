@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { startHost } from "./helpers.js";
@@ -33,14 +34,26 @@ if os.environ.get("FIXTURE_ANDROID_HOME"):
 if os.environ.get("MUTATE_SOURCE"):
     from pathlib import Path
     Path(os.environ["MUTATE_SOURCE"]).write_text("changed\n")
+drops = os.environ.get("FIXTURE_DROPPED_CONNECTIONS")
+if drops and os.path.getsize(drops):
+    os.truncate(drops, os.path.getsize(drops) - 1)
+    raise SystemExit(255)
 parts = shlex.split(command)
 if len(parts) >= 4 and parts[0] == "python3" and parts[1] == "-c":
     # Aliases are distinct test-owned guest namespaces on this single host.
     needle = 'name = "\\0infinite-check-capacity-" + hashlib.sha256(expected.encode("ascii")).hexdigest()'
-    replacement = f'name = "\\0infinite-check-capacity-" + hashlib.sha256((expected + ":" + {alias!r}).encode("ascii")).hexdigest()'
+    namespace = alias + ":" + os.path.dirname(os.path.realpath(__file__))
+    replacement = f'name = "\\0infinite-check-capacity-" + hashlib.sha256((expected + ":" + {namespace!r}).encode("ascii")).hexdigest()'
     if parts[2].count(needle) != 1:
         raise SystemExit("test transport could not isolate the embedded guest reservation")
     parts[2] = parts[2].replace(needle, replacement)
+    settings = {"FOCUSED_FREE_KIB = 2 * 1024 * 1024": "FOCUSED_FREE_KIB = 0"}
+    if os.environ.get("FIXTURE_FOCUSED_SECONDS"):
+        settings['"focused": 30 * 60'] = '"focused": ' + os.environ["FIXTURE_FOCUSED_SECONDS"]
+    for setting, fixture in settings.items():
+        if parts[2].count(setting) != 1:
+            raise SystemExit("test transport could not set " + fixture)
+        parts[2] = parts[2].replace(setting, fixture)
 os.execvpe(parts[0], parts, os.environ)
 `;
 
@@ -372,24 +385,29 @@ test("nested npm cannot reuse a cloud job from a different repository", (t) => {
   assert.equal(existsSync(proof), false);
 });
 
-test("implicit dispatch rotates on a real busy reservation, waits cancelably, and releases after disconnect", { timeout: 60000 }, async (t) => {
+async function eventually(predicate: () => boolean, message: string) {
+  const deadline = Date.now() + 20000;
+  while (!predicate() && Date.now() < deadline) await delay(50);
+  assert.ok(predicate(), message);
+}
+
+function capacityFixture(t: TestContext, runners: string[]) {
   const dir = mkdtempSync(join(tmpdir(), "cloud-capacity-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const repo = join(dir, "repo");
   const bin = join(dir, "bin");
   const config = join(dir, "config", "infinite", "cloud-check", "workspaces.d");
-  const guestBusy = join(dir, "guest-busy");
-  const guestFree = join(dir, "guest-free");
-  const started = join(dir, "started");
-  const disconnectedPid = join(dir, "detached-pid");
-  mkdirSync(repo, { recursive: true }); mkdirSync(bin); mkdirSync(config, { recursive: true });
-  for (const home of [guestBusy, guestFree]) mkdirSync(home, { recursive: true, mode: 0o700 });
-  const env = {
-    ...process.env, HOME: dir, XDG_CONFIG_HOME: join(dir, "config"),
+  for (const path of [repo, bin, config]) mkdirSync(path, { recursive: true });
+  const env: NodeJS.ProcessEnv = {
+    ...process.env, HOME: dir, XDG_CONFIG_HOME: join(dir, "config"), XDG_STATE_HOME: join(dir, "state"),
     GIT_CONFIG_GLOBAL: join(dir, "gitconfig"), GIT_CONFIG_NOSYSTEM: "1",
-    PATH: `${bin}:${process.env.PATH}`, GUEST_HOME_runner_busy: guestBusy,
-    GUEST_HOME_runner_free: guestFree,
+    PATH: `${bin}:${process.env.PATH}`,
   };
+  for (const runner of runners) {
+    const home = join(dir, `guest-${runner}`);
+    mkdirSync(home, { mode: 0o700 });
+    env[`GUEST_HOME_${runner.replaceAll("-", "_")}`] = home;
+  }
   const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, env, encoding: "utf8" });
   git("init", "-q", "--template=");
   git("config", "user.name", "Fixture");
@@ -402,14 +420,107 @@ test("implicit dispatch rotates on a real busy reservation, waits cancelably, an
   if (existsSync(marker)) {
     const scope = readFileSync(marker, "utf8").trim();
     writeFileSync(join(config, scope + ".json"), JSON.stringify({
-      roots: [repo], originHashes: [createHash("sha256").update(origin).digest("hex")],
-      runners: ["runner-busy", "runner-free"],
+      roots: [repo], originHashes: [createHash("sha256").update(origin).digest("hex")], runners,
     }), { mode: 0o600 });
   } else {
-    execFileSync("python3", [client, "--enroll", "runner-busy", "--enroll", "runner-free"], { cwd: repo, env });
+    execFileSync("python3", [client, ...runners.flatMap(runner => ["--enroll", runner])], { cwd: repo, env });
   }
   installFixtureSsh(bin);
+  return { dir, repo, env };
+}
 
+async function holdStandingFullSlot() {
+  const marker = "/etc/infinite-check-workspace";
+  const scope = existsSync(marker) ? readFileSync(marker, "utf8").trim() : "-";
+  const slot = createServer();
+  await new Promise<void>((resolve, reject) => {
+    slot.once("listening", resolve);
+    slot.once("error", (error: NodeJS.ErrnoException) => error.code === "EADDRINUSE" ? resolve() : reject(error));
+    slot.listen("\0infinite-check-capacity-" + createHash("sha256").update(scope).digest("hex"));
+  });
+  return slot;
+}
+
+test("focused checks run beside a full check, wait in arrival order, and pass a caller that died", { timeout: 90000 }, async t => {
+  const { dir, repo, env } = capacityFixture(t, ["runner-shared"]);
+  const ran = join(dir, "ran");
+  writeFileSync(ran, "");
+  const started = () => readFileSync(ran, "utf8").trim().split("\n").filter(Boolean);
+  const check = (name: string, slot: "full" | "focused") => {
+    const release = join(dir, `release-${name}`);
+    const child = spawn("python3", [client, "--runner", "runner-shared", "--slot", slot, "--project-command", "--", "node", "-e",
+      `const fs=require('node:fs'); fs.appendFileSync(process.argv[1], process.argv[2]+'\\n'); setInterval(() => { if (fs.existsSync(process.argv[3])) process.exit(0); }, 50)`,
+      ran, name, release], { cwd: repo, env, stdio: ["ignore", "pipe", "pipe"] });
+    t.after(() => { if (child.exitCode === null) child.kill("SIGTERM"); });
+    const job = {
+      child, output: "",
+      closed: new Promise<number | null>(resolve => child.once("close", resolve)),
+      finish: () => { writeFileSync(release, ""); return job.closed; },
+    };
+    for (const stream of [child.stdout, child.stderr]) stream.setEncoding("utf8").on("data", chunk => { job.output += chunk; });
+    return job;
+  };
+
+  const full = check("full", "full"), first = check("first", "focused"), second = check("second", "focused");
+  await eventually(() => started().length === 3, "a full check and two focused checks did not run together");
+
+  const third = check("third", "focused");
+  await eventually(() => third.output.includes("Runner runner-shared is busy; checkout not sent"), "a third focused check was not held");
+  const dead = check("dead", "focused");
+  await eventually(() => dead.output.includes("Waiting in line: 1 ahead for runner-shared"), "the next caller did not wait its turn");
+  const last = check("last", "focused");
+  await eventually(() => last.output.includes("Waiting in line: 2 ahead for runner-shared"), "the last caller did not wait its turn");
+  assert.doesNotMatch(last.output, /Dispatch to/);
+  dead.child.kill("SIGKILL");
+  await dead.closed;
+
+  assert.equal(await first.finish(), 0, first.output);
+  await eventually(() => started().includes("third"), "the first caller in line did not get the free slot");
+  assert.equal(started().includes("last"), false);
+  assert.equal(await second.finish(), 0, second.output);
+  await eventually(() => started().includes("last"), "a dead caller kept its place in line");
+  for (const job of [third, last, full]) assert.equal(await job.finish(), 0, job.output);
+});
+
+test("a dropped connection is retried before any checkout is sent, and a job past its limit frees the slot", { timeout: 60000 }, t => {
+  const { dir, repo, env } = capacityFixture(t, ["runner-shared"]);
+  const drops = join(dir, "drops");
+  writeFileSync(drops, "xx");
+  const run = (extra: NodeJS.ProcessEnv, ...command: string[]) => spawnSync("python3", [client, "--runner", "runner-shared", "--slot", "focused", "--project-command", "--", ...command],
+    { cwd: repo, env: { ...env, ...extra }, encoding: "utf8", timeout: 30000 });
+  const reached = run({ FIXTURE_DROPPED_CONNECTIONS: drops }, "node", "-e", "process.exit(19)");
+  assert.equal(reached.status, 19, reached.stderr);
+  assert.match(reached.stderr, /was not reached \(attempt 2 of 5\); checkout not sent/);
+
+  const late = run({ FIXTURE_FOCUSED_SECONDS: "3" }, "sleep", "60");
+  assert.equal(late.status, 124, late.stdout + late.stderr);
+  assert.match(late.stderr, /the focused job passed its 3 second limit/);
+  assert.equal(run({}, "true").status, 0);
+});
+
+test("only commands that run the complete suite take the full slot", () => {
+  const cases: Array<[string, "full" | "focused"]> = [
+    ["npm run check", "full"], ["npm test", "full"], ["npm run -s check -- --flag", "full"], ["npm --silent test", "full"],
+    ["sh -c set -e\nnpm run check > log 2>&1; tail log", "full"], ["sh -c npm run typecheck && npm test", "full"],
+    ["node scripts/run-tests.mjs --concurrency=4", "full"], ["npx tsx --test tests/*.test.ts", "full"],
+    ["npm run check:size", "focused"], ["npm run typecheck", "focused"], ["npm run build", "focused"],
+    ["node scripts/run-tests.mjs --team-check-stop", "focused"], ["node --import tsx --test tests/check.test.ts", "focused"],
+    ["npx tsx --test tests/teams-*.test.ts", "focused"],
+  ];
+  const module = fileURLToPath(new URL("../scripts/cloud-check/line.py", import.meta.url));
+  const kinds = JSON.parse(execFileSync("python3", ["-c", `import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("line", sys.argv[1])
+line = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(line)
+print(json.dumps([line.slot_kind("npm", [command]) for command in json.loads(sys.argv[2])] + [line.slot_kind("compose", [])]))`,
+    module, JSON.stringify(cases.map(([command]) => command))], { encoding: "utf8" }));
+  assert.deepEqual(kinds, [...cases.map(([, kind]) => kind), "full"]);
+});
+
+test("implicit dispatch rotates on a real busy reservation, waits cancelably, and releases after disconnect", { timeout: 60000 }, async (t) => {
+  const { dir, repo, env } = capacityFixture(t, ["runner-busy", "runner-free"]);
+  const started = join(dir, "started");
+  const disconnectedPid = join(dir, "detached-pid");
   const hold = spawn("python3", [client, "--runner", "runner-busy", "--project-command", "--", "node", "-e",
     `require('node:fs').writeFileSync(process.argv[1], 'started'); setTimeout(() => console.log('held guest released'), 60000)`, started],
   { cwd: repo, env, stdio: ["ignore", "pipe", "pipe"] });
@@ -418,12 +529,7 @@ test("implicit dispatch rotates on a real busy reservation, waits cancelably, an
   let holdOutput = "";
   hold.stdout.setEncoding("utf8").on("data", chunk => { holdOutput += chunk; });
   hold.stderr.setEncoding("utf8").on("data", chunk => { holdOutput += chunk; });
-  const waitFor = async (predicate: () => boolean, message: string) => {
-    const deadline = Date.now() + 10000;
-    while (!predicate() && Date.now() < deadline) await delay(50);
-    assert.ok(predicate(), message);
-  };
-  await waitFor(() => existsSync(started), "first command did not start on runner-busy");
+  await eventually(() => existsSync(started), "first command did not start on runner-busy");
 
   const waiting = spawn("python3", [client, "--runner", "runner-busy", "--project-command", "--", "true"], { cwd: repo, env, stdio: ["ignore", "pipe", "pipe"] });
   t.after(() => { if (waiting.exitCode === null) waiting.kill("SIGTERM"); });
@@ -431,15 +537,17 @@ test("implicit dispatch rotates on a real busy reservation, waits cancelably, an
   let waitOutput = "";
   waiting.stdout.setEncoding("utf8").on("data", chunk => { waitOutput += chunk; });
   waiting.stderr.setEncoding("utf8").on("data", chunk => { waitOutput += chunk; });
-  await waitFor(() => waitOutput.includes("Runner runner-busy is busy; checkout not sent"), "explicit busy runner did not enter capacity wait");
+  await eventually(() => waitOutput.includes("Runner runner-busy is busy; checkout not sent"), "explicit busy runner did not enter capacity wait");
   waiting.kill("SIGINT");
   const waitingExit = await waitingClosed;
   assert.equal(waitingExit, 130, waitOutput);
 
-  const rotated = spawnSync("python3", [client, "--project-command", "--", "node", "-e", "console.log('free guest ran'); process.exit(19)"], { cwd: repo, env, encoding: "utf8", timeout: 25000 });
-  assert.equal(rotated.status, 19, rotated.stdout + rotated.stderr);
   const hasStandingRunner = existsSync("/etc/infinite-cloud-runner") ||
     (process.platform === "linux" && existsSync("/etc/infinite") && existsSync("/etc/systemd/system/infinite.service"));
+  const standing = hasStandingRunner ? await holdStandingFullSlot() : undefined;
+  const rotated = spawnSync("python3", [client, "--project-command", "--", "node", "-e", "console.log('free guest ran'); process.exit(19)"], { cwd: repo, env, encoding: "utf8", timeout: 25000 });
+  standing?.close();
+  assert.equal(rotated.status, 19, rotated.stdout + rotated.stderr);
   if (hasStandingRunner) assert.match(rotated.stderr, /Runner standing is busy; checkout not sent/);
   assert.match(rotated.stderr, /Runner runner-busy is busy; checkout not sent/);
   assert.match(rotated.stdout, /RUNNER runner-free exit=19/);
@@ -453,11 +561,11 @@ test("implicit dispatch rotates on a real busy reservation, waits cancelably, an
   { cwd: repo, env, stdio: ["ignore", "pipe", "pipe"] });
   t.after(() => { if (disconnect.exitCode === null) disconnect.kill("SIGTERM"); });
   const disconnectClosed = new Promise<number | null>(resolve => disconnect.once("close", code => resolve(code)));
-  await waitFor(() => existsSync(disconnectedPid), "disconnect command did not start its child");
+  await eventually(() => existsSync(disconnectedPid), "disconnect command did not start its child");
   const pid = Number(readFileSync(disconnectedPid, "utf8"));
   disconnect.kill("SIGTERM");
   await disconnectClosed;
-  await waitFor(() => {
+  await eventually(() => {
     try { return readFileSync(`/proc/${pid}/stat`, "utf8").split(" ")[2] === "Z"; }
     catch { return true; }
   }, "contained child survived controller disconnect");

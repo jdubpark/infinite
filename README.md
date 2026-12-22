@@ -220,6 +220,10 @@ Run `python3 scripts/install-cloud-check.py` once to install `infinite-check` fo
 
 The first eligible alias is the default. Enroll additional owned boxes with the same launcher command. Use `--runner` to select a box by capability or run independent checks on different boxes. Docker jobs use a Linux runner with Docker installed. The launcher contains test services using a Linux user systemd service or a child subreaper. Xcode and iOS simulator checks require a separately provisioned owner-operated Mac environment.
 
+Each runner has one full slot and two focused slots per workspace. `npm run check`, `npm test`, a direct `scripts/run-tests.mjs` run, a `tests/*` glob and Docker project jobs take the full slot. Every other command takes a focused slot, so a typecheck or a few test files run beside a full check. A focused slot opens only while the runner has 2 GiB of available memory. A job stops with exit 124 after 30 minutes in a focused slot or two hours in the full slot. Pass `--slot full` for a long custom job.
+
+Callers on one machine wait in arrival order for each runner and slot, for up to an hour. Only the first caller in line contacts the runner. If SSH fails before the runner answers, the launcher tries again up to five times, because no checkout was sent. Any later transport failure is final.
+
 Each job gets a unique `COMPOSE_PROJECT_NAME`. Use `docker run --rm` for disposable containers and label any other job-owned Docker resources with `io.infinite.check="$INFINITE_CHECK_RUN_ID"`. The runner cleans resources bearing that label or the job's Compose project label on its local Docker socket.
 
 ```sh

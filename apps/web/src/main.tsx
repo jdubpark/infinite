@@ -50,6 +50,7 @@ import { HaltBanner, type HaltReleaseScope } from "./halt-banner";
 import { FuseBanner, isRemoteDenied, useFuse, type FuseCloseScope } from "./fuse-banner";
 import { useDecisionQueueFeed } from "./decision-queue-feed";
 import { clearDecisionQueueRequests, DecisionQueueView } from "./decision-queue";
+import { contextSaveBody, type ProjectContextRead } from "./project-context-save";
 import "./style.css";
 
 const time = (value: string) =>
@@ -1034,30 +1035,27 @@ function Context({
   connected: boolean;
 }) {
   const api = useApi();
-  const [context, setContext] = useState<{ version: number; text: string; binding?: "review-required" }>({ version: 0, text: "" });
+  const [context, setContext] = useState<ProjectContextRead | undefined>();
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   useEffect(() => {
-    api<typeof context>(
-      `/projects/${session.projectId}/context`,
-    )
-      .then(setContext)
-      .catch(() => setMessage("Could not load project context."));
+    let active = true;
+    setContext(undefined);
+    setMessage("");
+    api<ProjectContextRead>(`/projects/${session.projectId}/context`)
+      .then((read) => { if (active) setContext(read); })
+      .catch(() => { if (active) setMessage("Could not load project context."); });
+    return () => { active = false; };
   }, [session.projectId]);
   async function save(e: React.FormEvent) {
     e.preventDefault();
+    const body = contextSaveBody(context, context?.text ?? "");
+    if (!body) return;
     setBusy(true);
     setMessage("");
     try {
-      const next = await api<typeof context>(
-        `/projects/${session.projectId}/context`,
-        { text: context.text, expectedVersion: context.version },
-        "PUT",
-      );
-      setContext(next);
-      setMessage(
-        "Saved for new sessions. Send changes explicitly to an existing session.",
-      );
+      setContext(await api<ProjectContextRead>(`/projects/${session.projectId}/context`, body, "PUT"));
+      setMessage("Saved for new sessions. Send changes explicitly to an existing session.");
     } catch (e) {
       setMessage((e as Error).message);
     } finally {
@@ -1081,23 +1079,24 @@ function Context({
       <form onSubmit={save}>
         <label htmlFor="shared-context">
           Shared project context{" "}
-          <span className="quiet">v{context.version}</span>
+          {context && <span className="quiet">v{context.version}</span>}
         </label>
         <p className="quiet">
           Context stays in this project unless the owner explicitly links another project.
           Saving does not rewrite running conversations.
         </p>
-        {context.binding === "review-required" && <p role="status">The saved context belongs to an unverified or changed codebase. Enter context for this project and save it before starting a session.</p>}
+        {context && !context.bindingId && <p role="status">The host could not verify this project's repository binding, so saving is paused.</p>}
+        {context?.bindingId && context.binding === "review-required" && <p role="status">The saved context belongs to an unverified or changed codebase. Enter context for this project and save it before starting a session.</p>}
         <textarea
           id="shared-context"
           rows={8}
-          value={context.text}
-          disabled={me.role !== "owner" || busy}
-          onChange={(e) => setContext({ ...context, text: e.target.value })}
+          value={context?.text ?? ""}
+          disabled={me.role !== "owner" || busy || !context}
+          onChange={(e) => context && setContext({ ...context, text: e.target.value })}
           maxLength={24000}
         />
         {me.role === "owner" && (
-          <button className="primary" disabled={!connected || busy}>
+          <button className="primary" disabled={!connected || busy || !contextSaveBody(context, context?.text ?? "")}>
             Save context
             <Check size={16} />
           </button>

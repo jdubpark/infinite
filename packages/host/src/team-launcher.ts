@@ -49,7 +49,7 @@ import { automaticMergeReviewReason } from "./delivery-review.js";
 import type { TeamVerdicts } from "./team-verdicts.js";
 import { READ_POOL_LIMITS, type TeamReadPool } from "./team-read-pool.js";
 import type { SearchPins } from "./team-search-pins.js";
-import { challengerSlots, eligibleChallenger, primaryPlacementReady, searchPlacement } from "./team-search-placement.js";
+import { cancelledSearchLaunch, challengerSlots, eligibleChallenger, primaryPlacementReady, searchPlacement, withdrawSearchLaunch } from "./team-search-placement.js";
 import type { TeamSearchRuntime } from "./team-search-runtime.js";
 import { assertTeamExecutionIdentity } from "./team-creator.js";
 import type { StartInProject, Stored, TeamServiceOptions } from "./teams.js";
@@ -92,7 +92,7 @@ export type LauncherHost = Pick<TeamKernel, "records" | "manager" | "config" | "
   readonly intentChecks: Pick<TeamIntent, "screen" | "failed" | "context">;
   readonly verdicts: Pick<TeamVerdicts, "screen" | "failed" | "context">;
   readonly readPool: TeamReadPool;
-  readonly searchRuntime: Pick<TeamSearchRuntime, "prepareSearchPins" | "admitTaskSearch" | "refuseChallengerLaunch" | "findOpenMemberSearch">;
+  readonly searchRuntime: Pick<TeamSearchRuntime, "prepareSearchPins" | "admitTaskSearch" | "refuseChallengerLaunch" | "findOpenMemberSearch" | "dispatchEvent">;
   readonly reviewFeedback: Pick<TeamReviewFeedback, "ensureLegacyPullRequestBranch">;
   readonly entryQueue: Pick<EntryIngestQueue, "add">;
   readonly startInProject: StartInProject;
@@ -824,7 +824,8 @@ export class TeamLauncher {
       const gate = await evaluateLaunchAdmissionAsync(run, member, activeLimits, limited, SESSION_SLOT_REASON, text => this.host.event(stored, text), { ...limitOptions, workerCapacityFull, hostLoadReason, checkSessionSlotFull });
       if (gate.changed) this.host.save(stored);
       if (!gate.proceed) return;
-      if (gate.pendingSwitch && (member.sprite || searchPlacement(this.host, run, member))) {
+      if (gate.pendingSwitch && withdrawSearchLaunch(this.host, stored, member)) return;
+      if (gate.pendingSwitch && member.sprite) {
         const reason = resolveLaunchHoldReason(run, activeLimits, SESSION_SLOT_REASON, { extraLimit: gate.pendingSwitch.limit });
         if (applyLaunchHoldReason(run, reason, member.spriteHold ?? SESSION_SLOT_REASON)) this.host.save(stored);
         return;
@@ -898,6 +899,7 @@ export class TeamLauncher {
         if (original) { delete member.scratchDirectory; setStoredMemberPrompt(stored, member, original); }
         if (undoSwitch()) this.host.save(stored);
         if (error instanceof LaunchHeldError) return this.spriteHold(stored, member, error.reason);
+        if (error instanceof TeamError && error.code === "sprite-launch-failed" && firstLaunch && withdrawSearchLaunch(this.host, stored, member)) return;
         spriteLaunchFailure(error);
       }
       if (original || member.sprite !== previous) this.host.save(stored);
@@ -929,11 +931,13 @@ export class TeamLauncher {
       ...(delivery && teamDeliveryBranch(stored.run) ? { delivery: { mode: delivery.mode, repository: delivery.repository, headBranch: teamDeliveryBranch(stored.run)! } } : {}) });
     try {
       const start = async () => {
+        if (!operation && cancelledSearchLaunch(run, member) && !this.host.hasLaunch(member)) return;
         const header = member.sprite ? await this.spriteLaunch(stored, member, prepared).catch(spriteLaunchFailure) : this.host.replays.header(run);
         return this.host.manager.createTeamSession(request, assignment(member), member.cwd, member.modelProfile, stored.root, this.host.replays.trusted(run), { ...header, ...(contextPath ? { teamContextPath: contextPath } : {}) }, github);
       };
       result = await this.host.startInProject(run.projectId, () => member.sprite && !this.host.hasLaunch(member)
         ? this.host.manager.withSpriteSlot(member.sessionId, start, spriteOwner(member)) : start());
+      if (!result) { this.host.fuse?.release(member.sessionId); return; }
     } catch (error) {
       this.host.fuse?.release(member.sessionId);
       if (error instanceof LaunchHeldError) {
@@ -947,7 +951,8 @@ export class TeamLauncher {
       throw error;
     }
     delete member.spriteHold;
-    member.status = result.status === "unavailable" ? "unavailable" : "running";
+    const cancelled = cancelledSearchLaunch(run, member);
+    member.status = cancelled || result.status === "unavailable" ? "unavailable" : "running";
     member.startedAt ??= timestamp();
     const turn = member.turns?.at(-1);
     if (turn?.sessionId === member.sessionId) turn.startedAt = member.startedAt;
@@ -975,6 +980,11 @@ export class TeamLauncher {
     }
     this.host.save(stored);
     if (member.sprite) sprites?.plans.remove(spriteOwner(member));
+    if (cancelled) {
+      try { if (!await this.host.stopped(member)) run.reason = STOP_REFUSED_REASON; }
+      catch { run.reason = STOP_REFUSED_REASON; }
+      this.host.save(stored);
+    }
   }
   holdForHostLoad(stored: Stored, reason: string) {
     if (applyLaunchHoldReason(stored.run, reason, SESSION_SLOT_REASON)) this.host.save(stored);

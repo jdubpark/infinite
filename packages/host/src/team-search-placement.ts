@@ -1,5 +1,6 @@
 import { teamModelLaunch } from "./launch.js";
 import type { Manager } from "./manager.js";
+import { isOpen } from "./search-engine.js";
 import { admissionSessions, sessionSlotCount } from "./sprites/member-liveness.js";
 import { spritePlacement, spriteProfile } from "./sprites/member-spec.js";
 import { SPRITE_MEMBER_PROVIDERS } from "./sprites/member-types.js";
@@ -7,6 +8,7 @@ import type { LauncherHost } from "./team-launcher.js";
 import { searchBackend, searchBackendMatches } from "./team-search-backend.js";
 import type { TeamMember, TeamModelProfile, TeamRun } from "./team-types.js";
 import { TeamError } from "./team-workspace.js";
+import type { Stored } from "./teams.js";
 import type { Provider } from "./types.js";
 
 function placement(host: LauncherHost, run: TeamRun, provider: Provider) {
@@ -59,4 +61,23 @@ export function searchPlacement(host: LauncherHost, run: TeamRun, member: TeamMe
   if (target === "unavailable" || member.sprite && target !== "sprite" && target !== "waiting" || member.baseCommit !== search.baseCommit)
     throw new TeamError(409, "sprite-launch-failed", "The search member's Sprite configuration or base commit is unavailable.");
   return target;
+}
+
+export function withdrawSearchLaunch(host: LauncherHost, stored: Stored, member: TeamMember) {
+  if (member.role !== "implementer" || member.status !== "queued" || member.sprite || !stored.run.searches?.length) return false;
+  const search = host.searchRuntime.findOpenMemberSearch(stored.run, member.memberId, "live");
+  if (!search?.spriteBackend) return false;
+  host.searchRuntime.dispatchEvent(stored, search.id, search.contestants[0]?.memberId === member.memberId
+    ? { kind: "halt", reason: "block" }
+    : { kind: "left", memberId: member.memberId, reason: "blocked" });
+  return true;
+}
+
+export function cancelledSearchLaunch(run: TeamRun, member: TeamMember) {
+  if (member.role !== "implementer") return false;
+  const search = run.searches?.find(item => item.mode === "live" && item.contestants.some(c => c.memberId === member.memberId));
+  if (!search) return false;
+  const index = search.contestants.findIndex(c => c.memberId === member.memberId);
+  return Boolean(search.contestants[index]?.left || !isOpen(search) &&
+    (index > 0 || search.state === "resolved" && search.winner !== member.memberId));
 }

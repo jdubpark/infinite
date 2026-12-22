@@ -144,8 +144,7 @@ in the underlying team record.
 `infinite mission watch ID [--json]` keeps that live progress feed full screen
 alongside linked subteam blackboard entries (`j`/`k` or `↑`/`↓` select subtask,
 `e` toggle entries, `Enter` toggle detail, `f` toggle follow, `q` or Ctrl+C
-detach). The web client (`apps/web/src/mission-inspector/`) and phone app
-(`MissionProgressSection`) render the same `GET /api/missions/:id/progress`
+detach). The phone app (`MissionProgressSection`) renders the same `GET /api/missions/:id/progress`
 snapshot and cursor stream.
 
 `POST /api/missions` (owner) creates a mission for a group. A retry with the

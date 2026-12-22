@@ -170,6 +170,8 @@ components:
 
 ## Overview
 
+The web client was removed on 2026-12-22 (see `PRODUCT.md`). Rules and tokens labelled "web" in this document describe that removed client. They stay as the reference that the native clients adapted, and they bind no current code. The native rules are the ones in force.
+
 **Creative North Star: "Working journal"**
 
 Infinite presents persistent agent work as a readable record: a warm sheet, dark ink, ruled session rows, and forest-green controls. The visual density leaves room around titles while keeping process state, recorded output, and steering controls close together. The same restrained materials carry pairing, an empty workspace, a busy session list, and a long recording.

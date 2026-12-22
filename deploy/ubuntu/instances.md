@@ -320,8 +320,7 @@ and [Infinite CLI pairing](../../packages/host/src/client.ts)
 
 If a legacy service must remain on a shared hostname, set
 `"browserSessions": false` in its private config and restart it. Browser login
-then stops before body parsing, existing cookies are ignored, and the web
-entry returns a static unavailable page. Paired bearer APIs, event streams,
+then stops before body parsing, and existing cookies are ignored. Paired bearer APIs, event streams,
 native sockets, and machine access remain enabled. The in-memory cookie
 sessions end when the service restarts. Keep browser sessions disabled until
 the service has its own private HTTPS hostname.
@@ -373,7 +372,7 @@ The relay reads its registrations when it starts, so restart it after
 not come back can be restored. Machines already connected, the first instance
 included, reconnect on their own. Confirm afterward that both instances hold a
 relay connection.
-Add the new machine in the phone, Mac, and web clients. The laptop CLI can
+Add the new machine in the phone and Mac clients. The laptop CLI can
 select it with `INFINITE_CLIENT_CONFIG` or `--client-config`; no CLI change is
 needed.
 

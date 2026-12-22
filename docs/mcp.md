@@ -23,14 +23,14 @@ npm run check
 ```
 
 In a separate release staging checkout on the target platform, install the host
-and web dependencies and build. Mobile dependencies are unnecessary there:
+dependencies and build. Mobile dependencies are unnecessary there:
 
 ```sh
-npm ci --workspace @infinite/host --workspace @infinite/web --include-workspace-root
+npm ci --workspace @infinite/host --include-workspace-root
 npm run build
 ```
 
-Install the built host, web and shared packages together with their runtime
+Install the built host and shared packages together with their runtime
 dependencies and lockfile. The host build uses TypeScript without bundling: copying `dist` alone
 omits the required `@modelcontextprotocol/server`, `@modelcontextprotocol/node`,
 Express and their dependencies. Build on the target platform for `node-pty`.

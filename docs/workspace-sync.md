@@ -14,7 +14,7 @@ While a project is in `github` mode, every laptop sync route for it answers `409
 
 A native CLI launch without `--project` selects the invoking checkout, starts or reuses its detached sync service, and waits for the first applied generation before creating the session. The Git root defines the sync scope; outside Git, the current directory defines it. The session retains the launch directory within that root.
 
-Paths below the local home are preserved below the server home: `LOCAL_HOME/Projects/sample/apps/web` becomes `SERVER_HOME/Projects/sample/apps/web`, with spelling and case unchanged. The full home-relative root determines project identity, so `Projects/sample` and `Work/sample` remain separate. Mappings are sealed in private host state and restored after API restarts. Web and phone clients can select these projects from the ordinary project list.
+Paths below the local home are preserved below the server home: `LOCAL_HOME/Projects/sample/apps/web` becomes `SERVER_HOME/Projects/sample/apps/web`, with spelling and case unchanged. The full home-relative root determines project identity, so `Projects/sample` and `Work/sample` remain separate. Mappings are sealed in private host state and restored after API restarts. Phone clients can select these projects from the ordinary project list.
 
 The server home defaults to the API account's home directory. Operators can set the absolute `sync.homeDir` in private host configuration to the intended server workspace home. When agents use a separate Unix account, provision that directory on encrypted storage with shared group traversal and default ACLs as described below; keep private provider and control homes separate. `sync.sharedGroup: true` makes applied trees group-writable. Changing `sync.homeDir` relocates the mapping root and requires an explicit workspace migration before reusing existing sessions.
 
@@ -62,10 +62,10 @@ A manifest that cannot be applied stays **pending** with a reason. The pending m
 
 | Reason | Meaning | What clears it |
 | --- | --- | --- |
-| `session-running` | A cloud session is running or starting in this project | After it exits: `infinite sync --apply`, **Apply now** on web or phone, or the next laptop change |
-| `awaiting-apply` | Reported in place of `session-running` once no session holds the project; never stored | `infinite sync --apply`, **Apply now** on web or phone, or the next laptop change |
-| `cloud-changed` | The cloud tree differs from the scan taken after the last apply, or the directory was not empty before the first apply | `infinite pull` to save the cloud copy, then `infinite sync --apply --force` or **Replace cloud files** on web or phone |
-| `apply-failed` | The drift scan or the swap failed; `category` and `message` say why | Fix the cause, then `infinite sync --apply`, **Apply now** on web or phone, or the next laptop change |
+| `session-running` | A cloud session is running or starting in this project | After it exits: `infinite sync --apply`, **Apply now** on the phone, or the next laptop change |
+| `awaiting-apply` | Reported in place of `session-running` once no session holds the project; never stored | `infinite sync --apply`, **Apply now** on the phone, or the next laptop change |
+| `cloud-changed` | The cloud tree differs from the scan taken after the last apply, or the directory was not empty before the first apply | `infinite pull` to save the cloud copy, then `infinite sync --apply --force` or **Replace cloud files** on the phone |
+| `apply-failed` | The drift scan or the swap failed; `category` and `message` say why | Fix the cause, then `infinite sync --apply`, **Apply now** on the phone, or the next laptop change |
 
 An `apply-failed` marker carries a `category` and a fixed `message` that never names a host path:
 
@@ -84,7 +84,7 @@ An `apply-failed` marker carries a `category` and a fixed `message` that never n
 
 ## Clients
 
-On a cloud host, the web and phone Create screens show the selected project's sync age, apply age, and pending reason. Owners get **Apply now** for `session-running` and `apply-failed`, and **Replace cloud files** for `cloud-changed`; the second asks for confirmation first. An `apply-failed` line shows its category and message. On the web, the sync line is not a live region, since its ages change on every poll; screen readers hear only a new pending reason or an applied generation. Laptop hosts hide sync state. The session view shows "Tools run on" the machine, or "your laptop" for `--laptop` execution, using the live executor location when the session reports one.
+On a cloud host, the phone Create screen shows the selected project's sync age, apply age, and pending reason. Owners get **Apply now** for `session-running` and `apply-failed`, and **Replace cloud files** for `cloud-changed`; the second asks for confirmation first. An `apply-failed` line shows its category and message. Laptop hosts hide sync state. The session view shows "Tools run on" the machine, or "your laptop" for `--laptop` execution, using the live executor location when the session reports one.
 
 ## Pull
 

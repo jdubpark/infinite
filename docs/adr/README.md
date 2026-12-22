@@ -2,6 +2,8 @@
 
 Non-obvious architectural, protocol, security, concurrency, and compatibility decisions migrated out of inline code comments live here. New and cleaned source files carry zero prose comments under `npm run check:comments` (`scripts/check-comments.mjs`).
 
+The web client (`apps/web/`) was removed on 2026-12-22. ADR 0012 and the `apps/web/` sections of ADRs 0005, 0008 and 0022 describe code that now exists only in Git history, at commit `16d9f31a` and earlier.
+
 | ADR | Title | Scope | Status |
 | --- | --- | --- | --- |
 | [0001](0001-attention-prompt-lifecycle-and-screen-authority.md) | Attention Prompt Lifecycle, Screen Authority, and Delegation Evidence | `packages/attention/` | Accepted |
@@ -15,7 +17,7 @@ Non-obvious architectural, protocol, security, concurrency, and compatibility de
 | [0009](0009-wave2-lockfree-services-and-swift-actors.md) | Wave 2 Lock-Free Services, Partitioned Queues, Bounded Execution, and Swift Actors | `packages/host/`, `apps/macos/` | Accepted |
 | [0010](0010-egress-and-github-proxy-security.md) | Egress Proxy Isolation and GitHub Credential Proxy Security | `scripts/` | Accepted |
 | [0011](0011-build-watch-graph-and-test-tooling.md) | Build, Native Workspace Watch, Code Graph, and Verification Tooling | `scripts/`, `.agents/skills/` | Accepted |
-| [0012](0012-web-client-ui-and-transport-invariants.md) | Web Client UI, Transport, Freshness, and Cost Accounting Invariants | `apps/web/` | Accepted |
+| [0012](0012-web-client-ui-and-transport-invariants.md) | Web Client UI, Transport, Freshness, and Cost Accounting Invariants | `apps/web/` | Retired 2026-12-22 |
 | [0013](0013-ubuntu-deployment-and-isolation.md) | Ubuntu Host Deployment, Service Isolation, and Encrypted Backups | `deploy/ubuntu/` | Accepted |
 | [0014](0014-mobile-client-invariants.md) | Mobile Client Invariants, Lifecycle, and Honesty Boundaries | `apps/mobile/` | Accepted |
 | [0015](0015-macos-state-machines-and-invariants.md) | macOS Typed State Machines and Client Invariants | `apps/macos/` | Accepted |

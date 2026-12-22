@@ -121,7 +121,7 @@ Add `INFINITE_PROJECT_ID` to sudoers `env_keep`, validate the policy with `visud
 
 ## Configure Infinite
 
-Build a release from this checkout using `npm ci --workspace @infinite/host --workspace @infinite/web --include-workspace-root` and `npm run build`. Build as an unprivileged build user, then install the resulting tree under `/opt/infinite` with root-owned files. Keep the pinned lockfile. Mobile dependencies are unnecessary on the execution server.
+Build a release from this checkout using `npm ci --workspace @infinite/host --include-workspace-root` and `npm run build`. Build as an unprivileged build user, then install the resulting tree under `/opt/infinite` with root-owned files. Keep the pinned lockfile. Mobile dependencies are unnecessary on the execution server.
 
 For an immutable, versioned install placed directly below a directory that
 holds releases, mark each release directory after copying the build and before

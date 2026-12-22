@@ -1,6 +1,6 @@
 # Agent instructions for Infinite
 
-Infinite is a persistent agent host with a web client and a React Native phone app. This file applies to every AI coding agent and assistant working in this repository. `apps/mobile/AGENTS.md` adds Expo-specific rules for that directory.
+Infinite is a persistent agent host with a React Native phone app, a native Mac app, and a laptop CLI. This file applies to every AI coding agent and assistant working in this repository. `apps/mobile/AGENTS.md` adds Expo-specific rules for that directory.
 
 ## Never commit private, personal, or machine-specific information
 

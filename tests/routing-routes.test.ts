@@ -342,3 +342,30 @@ test("a pause leaves the saved configuration unchanged", { timeout: 60000 }, asy
     await host.stop();
   }
 });
+
+test("search status distinguishes the configured pilot from routing readiness and reserves controls for the owner", { timeout: 60000 }, async () => {
+  const host = await startHost({ config: { projects: [{ id: "parser", name: "Parser", path: process.cwd(), team: {
+    checks: [{ command: "node", args: ["check.js"] }], routing: { mode: "shadow" }, objective: { prompts: "on" },
+    search: { mode: "live", start: "after-fail", attempts: 2 },
+  } }] } });
+  const path = "/search/projects/parser";
+  try {
+    for (const role of ["owner", "controller", "viewer"] as const) {
+      const status = await host.fetchApi(path, role);
+      assert.equal(status.status, 200);
+      assert.equal(status.body.policy.mode, "live");
+      assert.equal(status.body.policy.attempts, 2);
+      assert.equal(status.body.routing, "shadow");
+      assert.equal(status.body.ready, false);
+      assert.equal(status.body.paused, false);
+    }
+    for (const role of ["controller", "viewer"] as const)
+      for (const action of ["pause", "resume"]) assert.equal((await host.fetchApi(path + "/" + action, role, undefined, {}, "POST")).status, 403);
+    assert.equal((await host.fetchApi(path + "/pause", "owner", undefined, {}, "POST")).body.paused, true);
+    assert.equal((await host.fetchApi(path, "viewer")).body.reason, "owner");
+    assert.equal((await host.fetchApi(path + "/resume", "owner", undefined, {}, "POST")).body.paused, false);
+    assert.equal((await host.fetchApi("/search/projects/missing", "owner")).status, 404);
+  } finally {
+    await host.stop();
+  }
+});

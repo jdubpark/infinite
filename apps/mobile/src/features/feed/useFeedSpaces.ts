@@ -29,7 +29,6 @@ export function useFeedSpaces(connection: Connection, active: boolean) {
   const refreshRef = useRef<() => void>(() => {});
   const submitRef = useRef<(body: FeedSpaceRequest) => Promise<FeedSpacesResponse | null>>(async () => null);
 
-  // A returning screen must receive a fresh reply before it can play audio or send actions.
   if (snapshot.connection !== connection || snapshot.active !== active) {
     const response = snapshot.connection === connection ? snapshot.response : null;
     setSnapshot({ connection, active, response, status: response ? "offline" : "loading" });

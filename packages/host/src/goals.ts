@@ -162,11 +162,11 @@ export class GoalService {
     const stored = this.record(id), goal = withValidGoalDigest(stored.goal, stored.digestOrigin);
     const tracking = this.linear?.updateGoal(goal, goal.linearTracking === true);
     goal.linear = this.linear?.getGoal(id) ?? tracking ?? goal.linear;
-    const tasks: { teamId: string; taskId: string; title: string; usage?: import("./usage-api.js").TaskUsage }[] = [];
+    const tasks: { teamId: string; taskId: string; title: string; revision?: number; usage?: import("./usage-api.js").TaskUsage }[] = [];
     const rollups = goal.cycles.map(cycle => {
       try {
         const team = this.teams.get(cycle.teamId), { usage } = team;
-        for (const task of team.tasks) tasks.push({ teamId: cycle.teamId, taskId: task.id, title: task.title, ...((task as typeof task & { usage?: import("./usage-api.js").TaskUsage }).usage ? { usage: (task as typeof task & { usage?: import("./usage-api.js").TaskUsage }).usage } : {}) });
+        for (const task of team.tasks) tasks.push({ teamId: cycle.teamId, taskId: task.id, title: task.title, revision: task.revision, ...((task as typeof task & { usage?: import("./usage-api.js").TaskUsage }).usage ? { usage: (task as typeof task & { usage?: import("./usage-api.js").TaskUsage }).usage } : {}) });
         if (needsUsageSnapshot(team, cycle)) cycle.usage = cycleUsageSnapshot(usage);
         else delete cycle.usage;
         return usage;

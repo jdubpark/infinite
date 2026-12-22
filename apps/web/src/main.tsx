@@ -1034,15 +1034,16 @@ function Context({
   connected: boolean;
 }) {
   const api = useApi();
-  const [context, setContext] = useState<{ version: number; text: string; binding?: "review-required" }>({ version: 0, text: "" });
+  const [context, setContext] = useState<{ version: number; text: string; binding?: "review-required"; bindingId?: string }>({ version: 0, text: "" });
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   useEffect(() => {
-    api<typeof context>(
-      `/projects/${session.projectId}/context`,
-    )
-      .then(setContext)
-      .catch(() => setMessage("Could not load project context."));
+    let active = true;
+    setContext({ version: 0, text: "" });
+    api<typeof context>(`/projects/${session.projectId}/context`)
+      .then((next) => active && setContext(next))
+      .catch(() => active && setMessage("Could not load project context."));
+    return () => { active = false; };
   }, [session.projectId]);
   async function save(e: React.FormEvent) {
     e.preventDefault();
@@ -1051,7 +1052,7 @@ function Context({
     try {
       const next = await api<typeof context>(
         `/projects/${session.projectId}/context`,
-        { text: context.text, expectedVersion: context.version },
+        { text: context.text, expectedVersion: context.version, expectedBindingId: context.bindingId },
         "PUT",
       );
       setContext(next);
@@ -1097,7 +1098,7 @@ function Context({
           maxLength={24000}
         />
         {me.role === "owner" && (
-          <button className="primary" disabled={!connected || busy}>
+          <button className="primary" disabled={!connected || busy || !context.bindingId}>
             Save context
             <Check size={16} />
           </button>

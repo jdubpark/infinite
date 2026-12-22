@@ -13,10 +13,11 @@ import { commit, git } from "./fixtures/sprite-collect.js";
 import { launcherFixture } from "./fixtures/sprite-launcher.js";
 import { limitLineup } from "./team-fixture.js";
 
-async function contest(t: TestContext, primaryProvider: "codex" | "claude", maxSprites?: number) {
+async function contest(t: TestContext, primaryProvider: "codex" | "claude", options: { maxSprites?: number; missingConnector?: boolean } = {}) {
   const fixture = await launcherFixture(t, undefined, { members: 0, parallelism: 2, maxSessions: 2, prepare: true });
   const { f, launcher, hostConfig, services, sprites, state, stored } = fixture;
-  if (maxSprites) f.config.maxSprites = maxSprites;
+  if (options.maxSprites) f.config.maxSprites = options.maxSprites;
+  if (options.missingConnector) delete f.config.connectors.claude;
   const { run } = stored;
   const { baseCommit } = run;
   const { projectId } = run;
@@ -29,7 +30,11 @@ async function contest(t: TestContext, primaryProvider: "codex" | "claude", maxS
   };
   Object.assign(sprites, { golden: f.golden, checks: new SpriteChecks({ ...f.host, config: f.config, golden: f.golden }) });
   launcher["host"].replays.setupFor = TeamReplay.prototype.setupFor;
-  Object.assign(launcher["host"].searchRuntime, { findMemberSearch: TeamSearchRuntime.prototype.findMemberSearch });
+  let admitted = false;
+  Object.assign(launcher["host"].searchRuntime, {
+    findOpenMemberSearch: TeamSearchRuntime.prototype.findOpenMemberSearch,
+    admitTaskSearch() { admitted = true; },
+  });
   const graphPath = join(hostConfig.stateDir, "graph.json");
   Object.assign(services, { graphs: {
     async refresh(_id: string, cwd: string, requestedHead: string) {
@@ -46,8 +51,8 @@ async function contest(t: TestContext, primaryProvider: "codex" | "claude", maxS
   const primary = run.members[0]!;
   writeFileSync(join(run.workspace, "tracked"), "newer");
   run.headCommit = commit(run.workspace);
-  run.searches = [{ id: "contest", mode: "live", start: "together", state: "armed", decisionKey: task.id,
-    spriteBackend: searchBackendKey(hostConfig, sprites, run),
+  if (admitted) run.searches = [{ id: "contest", mode: "live", start: "together", state: "armed", decisionKey: task.id,
+    spriteBackend: searchBackendKey(hostConfig, launcher["host"].options?.sprites, run),
     criterionId: "edit-check", command: "check-digest", baseCommit, contestants: [{ memberId: primary.memberId, profileId: champion.id }] }];
   const prepare = async () => {
     let prepared: TeamMember[] | undefined;
@@ -96,7 +101,7 @@ for (const provider of ["codex", "claude"] as const) {
 }
 
 test("a Sprite limit holds a challenger without a host launch or an extra reservation", async t => {
-  const { f, launcher, state, stored, prepare } = await contest(t, "codex", 2);
+  const { f, launcher, state, stored, prepare } = await contest(t, "codex", { maxSprites: 2 });
   const [guest] = await prepare();
   assert.ok(guest);
   const other = f.host.ledger.begin({ kind: "check", checkId: "other" });
@@ -120,6 +125,36 @@ test("a queued Sprite contestant cannot move to the host when the project drops 
   delete services.sprites;
   await assert.rejects(launcher.launch(stored, guest), /Sprite/);
   assert.deepEqual(state.hosts, []);
+  assert.equal(state.sessions.length, 0);
+});
+
+test("a closed search cannot hold its queued host primary after a configuration change", async t => {
+  const { launcher, state, stored, primary, run, hostConfig, services } = await contest(t, "codex");
+  run.searches![0]!.state = "abandoned";
+  delete hostConfig.sprites;
+  delete services.sprites;
+  await launcher.launch(stored, primary);
+  assert.equal(primary.status, "running");
+  assert.deepEqual(state.hosts, ["codex"]);
+});
+
+test("a missing primary connector skips search admission and preserves ordinary placement", async t => {
+  const { launcher, state, stored, primary, run } = await contest(t, "claude", { missingConnector: true });
+  assert.equal(run.searches, undefined);
+  await launcher.launch(stored, primary);
+  assert.equal(primary.status, "running");
+  assert.deepEqual(state.hosts, ["claude"]);
+});
+
+test("an admitted guest waits for its Antigravity connector without creating a host session", async t => {
+  const { launcher, state, stored, primary, run, f, sprites, hostConfig } = await contest(t, "claude");
+  f.config.golden!.agy = { version: "1.0.0", installer: ["install", "{version}"] };
+  Object.assign(sprites, { agy: { ready: () => false } });
+  primary.provider = "antigravity";
+  run.searches![0]!.spriteBackend = searchBackendKey(hostConfig, launcher["host"].options?.sprites, run);
+  await launcher.launch(stored, primary);
+  assert.equal(primary.status, "queued");
+  assert.match(run.reason ?? "", /Antigravity connector/);
   assert.equal(state.sessions.length, 0);
 });
 

@@ -294,7 +294,9 @@ export class TeamPermissionAgent {
     const issue = member.sprite?.scratchIssue;
     const scratch = permissionScratch(member);
     const reviewer = this.host.config.permissionAgent?.nanocode;
+    const decisions = this.host.config.permissionAgent?.decisionReview;
     const evidence = collectPermissionEvidence({ prompt, cwd, changedPaths, requestedPaths,
+      decisionKeyDir: decisions && dirname(decisions.googleKeyFile),
       reviewerAuthDir: reviewer && dirname(reviewer.authFile),
       approvedScratchRoots: scratch ? [scratch] : [] });
     if (issue) {

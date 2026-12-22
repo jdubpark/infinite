@@ -8,6 +8,7 @@ import { dirname, join } from "node:path";
 import { type ConfigComponents, configId, promptVersion, readGuidanceDigest } from "../packages/host/src/config-identity.js";
 import { EventOutbox, type OutboxEvent } from "../packages/host/src/evidence/outbox.js";
 import type { EvidenceStore } from "../packages/host/src/evidence/store.js";
+import { holdEventRead } from "./fixtures/team-event-read-gate.js";
 import { allEvents, eventsOfKind, openStore, type Fixture } from "./fixtures/team-event-store.js";
 import { MAX_OUTBOX_EVENTS } from "../packages/host/src/run-events.js";
 import { DEFAULT_TEAM_RETENTION, type TeamRun, teamGoalContextSchema } from "../packages/host/src/team-types.js";
@@ -1585,13 +1586,8 @@ test("a stalled tree read does not delay the review", async () => {
   const f = schedulerFixture();
   const store = openStore(f, f.key);
   try {
-    const stall = `const [command, ...args] = process.argv.slice(2);
-if (command === "git" && args.some(arg => arg.endsWith("^{tree}"))) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3000);
-const { spawnSync } = require("node:child_process");
-const result = spawnSync(command, args, { cwd: process.cwd(), stdio: "inherit" });
-process.exit(result.status ?? 1);`;
     const reviewer = await reviewScene(f, { kind: "review", verdict: "approved", summary: "Looks right" });
-    f.config.teams!.commandPrefix = { command: process.execPath, args: ["-e", stall, "unused"] };
+    const tree = holdEventRead(f, "review.tree");
     f.writeTeam({ checkHead: f.run.baseCommit });
     const teams = f.openTeam({ events: new EventOutbox(store) });
     const scheduler = internal(teams);
@@ -1600,7 +1596,9 @@ process.exit(result.status ?? 1);`;
     scheduler.consume(stored, reviewer);
     await waitFor(() => stored.pending === undefined && stored.run.review?.verdict === "approved", "the review applies");
     assert.ok(Date.now() - started < 2500, "the review applied before the stalled read finished");
+    await waitFor(tree.held, "the tree read starts");
     assert.equal(eventsOfKind(store, f.run.id, "review.tree").length, 0, "the tree read is still running");
+    tree.release();
     await waitFor(() => eventsOfKind(store, f.run.id, "review.tree").length > 0, "the late tree arrives");
     await teams.idle();
   } finally { store.close(); f.close(); }
@@ -1682,12 +1680,6 @@ test("a path read that ends after the next round starts keeps its own round", as
   const f = schedulerFixture();
   const store = openStore(f, f.key);
   try {
-    const delay = `const { spawnSync } = require("node:child_process");
-const [command, ...args] = process.argv.slice(2);
-const isCommit = value => value !== undefined && spawnSync("git", ["cat-file", "-t", value], { cwd: process.cwd(), encoding: "utf8" }).stdout.trim() === "commit";
-if (command === "git" && args.includes("--name-only") && args.length >= 4 && isCommit(args[args.length - 3]) && isCommit(args[args.length - 2])) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1200);
-const result = spawnSync(command, args, { cwd: process.cwd(), stdio: "inherit" });
-process.exit(result.status ?? 1);`;
     const memberId = randomUUID(), cwd = await memberClone(f, memberId);
     writeFileSync(join(cwd, "fix.txt"), "fixed\n");
     f.run.headCommit = f.run.baseCommit;
@@ -1696,15 +1688,17 @@ process.exit(result.status ?? 1);`;
     const member = { ...f.run.members[0]!, memberId, role: "integrator" as const, cwd, status: "reported" as const,
       report: { kind: "result" as const, summary: "Fixed the file" } };
     f.run.members = [member];
-    f.config.teams!.commandPrefix = { command: process.execPath, args: ["-e", delay, "unused"] };
+    const diff = holdEventRead(f, "repair.paths");
     f.writeTeam();
     const teams = f.openTeam({ events: new EventOutbox(store) });
     const scheduler = internal(teams);
     const stored = scheduler.record(f.run.id) as { run: TeamRun; pending?: unknown };
     scheduler.consume(stored, member);
     await waitFor(() => eventsOfKind(store, f.run.id, "repair.integrated").length > 0 && !stored.pending, "the integration completes first");
+    await waitFor(diff.held, "the changed-path read starts");
     assert.equal(eventsOfKind(store, f.run.id, "repair.paths").length, 0, "the path read is still running");
     stored.run.round = 2;
+    diff.release();
     await waitFor(() => eventsOfKind(store, f.run.id, "repair.paths").length > 0, "the paths are recorded");
     const [integrated] = eventsOfKind(store, f.run.id, "repair.integrated");
     const [paths] = eventsOfKind(store, f.run.id, "repair.paths");

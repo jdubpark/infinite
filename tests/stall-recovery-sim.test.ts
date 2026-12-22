@@ -930,3 +930,28 @@ test("evaluateStallRecovery guards reject non-active run statuses, non-running m
   assert.equal(describeTeamWaitReasons(reconnectRun, [], T0 + 5000).some((r) => r.kind === "provider-prompt"), false);
   assert.equal(evaluateStallRecovery({ ...baseArgs(reconnectRun, reloadedMember, "detect"), activePrompt: null }).action, "initiate-stop");
 });
+
+test("stall detection treats concurrent contestants as current until the host replaces the assignment", t => {
+  for (const seed of SEEDS) {
+    const r = rand(seed);
+    const sim = createSim(r, {}), { run } = sim, task = run.tasks[0]!, primary = run.members[0]!;
+    const width = r.int(2, 4);
+    while (run.members.length < width) run.members.push(spawnMember(sim, task.id, "active"));
+    const contestants = run.members.map(member => ({ memberId: member.memberId, profileId: member.provider! }));
+    run.searches = [{ id: "search", mode: "live", start: "together", state: "wide", command: "check", decisionKey: task.id,
+      criterionId: "c1", baseCommit: primary.baseCommit, contestants }];
+    const detect = (member: TeamMember) => evaluateStallRecovery({ run, member, phase: "detect", attentionState: "working",
+      journalDrained: true, hasDeliveryAttempt: false, quietForMs: STALL_WINDOW_MS + 1, stallWindowMs: STALL_WINDOW_MS, nowMs: sim.nowMs });
+    for (const member of run.members) assert.equal(detect(member).action, "initiate-stop", `seed ${seed}: ${member.memberId}`);
+    const stale = r.pick(run.members.slice(1));
+    run.searches[0]!.contestants.find(item => item.memberId === stale.memberId)!.left = "permission";
+    assert.equal(detect(stale).action, "none", `seed ${seed}: departed challenger`);
+    assert.equal(detect(primary).action, "initiate-stop", `seed ${seed}: primary after permission`);
+    const replacement = spawnMember(sim, task.id, "active");
+    task.memberId = replacement.memberId;
+    run.members.push(replacement);
+    for (const member of run.members.slice(0, -1)) assert.equal(detect(member).action, "none", `seed ${seed}: superseded`);
+    assert.equal(detect(replacement).action, "initiate-stop", `seed ${seed}: replacement`);
+  }
+  t.diagnostic(`Contestant stall seeds ${SEEDS.join(",")}`);
+});

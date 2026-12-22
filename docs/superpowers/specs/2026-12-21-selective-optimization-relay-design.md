@@ -99,6 +99,10 @@ The goal service owns an optional, versioned decision on the existing pending cy
 
 Revalidate the parent, revocation, pins and launch authority just before use. If only relay eligibility changed, use the ordinary handoff and record why. If the authorized base changed, let the goal service resolve it before launch. A crash after team creation must reconnect to that team by request ID. Never charge a second attempt or rebuild a different prompt for an existing team. Consume the one-use marker once the corresponding team creation is confirmed. A cancelled launch consumes no use. Keep the marker even after older cycle history is compacted.
 
+If a clean cycle requires an intent check, hold its plan until an independent evaluator completes the check. This also applies to supervised goals. A temporary provider limit can defer the checker or select another approved independent evaluator. If no independent evaluator exists, block the plan. Check the proposed assignment before saving a provider switch.
+
+Require live connectors before granting a clean handoff. After team creation, a connector refresh delays only starts that need it. Keep the reserved guest and its saved launch plan through recovery. Recheck the assignment before starting the provider.
+
 Alongside existing goal metrics, show the owner whether the host proposed or applied a clean start, the reason, parent and evidence references. Separate proposed decisions from actual starts. Show missing observations as unknown. Exclude these records from worker APIs, routing training and automatic completion. Keep outcomes from an applied experimental handoff out of production learning. An ordinary shadow run retains its original outcome source.
 
 ### What crosses the boundary

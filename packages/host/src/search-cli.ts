@@ -9,6 +9,7 @@ type Me = { teams?: { search?: number; optimizationRelay?: number } };
 interface SearchStatus {
   projectId: string;
   policy: SearchPolicy;
+  backend?: "local" | "sprite" | "unavailable";
   routing: "auto" | "off" | "shadow";
   routingPeriod?: { endsAt: string | null; endedAt: string | null };
   requiredMinutes?: number | null;
@@ -80,6 +81,9 @@ export function enrollmentTeamSummary(team: (PilotSettings & Record<string, unkn
 function statusLines(status: SearchStatus): string[] {
   const { policy } = status;
   const lines = [`${clean(status.projectId)} · Search Mode ${policy.mode} · routing ${status.routing}`];
+  if (status.backend === "sprite") lines.push("Each search check uses a fresh Sprite.");
+  else if (status.backend === "local") lines.push("Search checks run in disposable host checkouts.");
+  else if (status.backend === "unavailable") lines.push("The configured Sprite service is unavailable for search.");
   if (status.paused) lines.push(`Paused${status.reason ? ` (${clean(status.reason)})` : ""}.`);
   if (policy.mode === "off") lines.push("Search is disabled by project policy.");
   else if (status.ready && !status.paused) lines.push("Ready for eligible tasks under the saved policy.");

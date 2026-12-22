@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import type { EvidenceStore } from "./evidence/store.js";
 import { searchModule, SearchProjects } from "./search-projects.js";
 import { searchAssignment, searchEvents, type SearchEvidenceEvent } from "./search-events.js";
-import { spriteChecksEnabled } from "./sprites/check-run.js";
+import type { SpritesService } from "./sprites/service.js";
+import { searchBackend, searchBackendKey, searchBackendMatches } from "./team-search-backend.js";
 import { heldRecordState } from "./objective-holder.js";
 import type { GoalRecordPort } from "./objective-intent.js";
 import { commandDigest } from "./objective-input.js";
@@ -46,7 +47,7 @@ export type SearchHolder = {
 
 export interface SearchHost {
   readonly config: Config;
-  spriteChecks?(run: TeamRun): boolean;
+  readonly sprites?: SpritesService;
   now(): string;
   limited(): ReadonlySet<Provider>;
   startCandidateIds(run: TeamRun, task: TeamTask): readonly string[];
@@ -110,8 +111,12 @@ export class TeamSearchRuntime {
     if (assignment && this.emit) for (const event of searchEvents(search, assignment, receipt)) this.emit(holder, event);
   }
 
-  private unsupported(run: TeamRun) {
-    return run.relayApplied || this.host.spriteChecks?.(run) || spriteChecksEnabled(this.host.config.sprites, run);
+  backendFor(run: Pick<TeamRun, "projectId" | "replay">) {
+    return searchBackend(this.host.config, this.host.sprites, run);
+  }
+
+  private backendChanged(run: TeamRun, search: SearchState) {
+    return run.relayApplied || !searchBackendMatches(this.host.config, this.host.sprites, run, search);
   }
 
   policyFor(run: Pick<TeamRun, "projectId" | "handoff">): SearchPolicy {
@@ -197,7 +202,7 @@ export class TeamSearchRuntime {
   }
 
   async prepareSearchPins(holder: SearchHolder, member: TeamMember, task: TeamTask, prefix: TeamCommand | undefined, signal: AbortSignal) {
-    if (!this.isEnabled(holder.run) || holder.run.replay || this.unsupported(holder.run)) return;
+    if (!this.isEnabled(holder.run) || holder.run.relayApplied || this.backendFor(holder.run) === "unavailable") return;
     const target = this.resolveTaskCriterion(holder, task);
     if (target) return readSearchPins(target, holder.run.workspace, member.baseCommit, prefix, signal);
   }
@@ -205,7 +210,9 @@ export class TeamSearchRuntime {
   admitTaskSearch(holder: SearchHolder, member: TeamMember, task: TeamTask, options?: { pins?: SearchPins }): Admission | undefined {
     const run = holder.run;
     const policy = this.policyFor(run);
-    if (policy.mode === "off" || this.unsupported(run)) return undefined;
+    if (policy.mode === "off" || run.relayApplied) return;
+    const backend = searchBackendKey(this.host.config, this.host.sprites, run);
+    if (!backend) return;
 
     const target = this.resolveTaskCriterion(holder, task);
     const criterion = target?.criterion;
@@ -274,6 +281,7 @@ export class TeamSearchRuntime {
     if (!result.admitted) return result;
 
     result.search.revision = task.revision;
+    if (backend !== "local") result.search.spriteBackend = backend;
     (run.searches ??= []).push(result.search);
     this.recordSearch(holder, result.search);
     this.resumedSearches.add(result.search.id);
@@ -349,11 +357,12 @@ export class TeamSearchRuntime {
     this.dispatchEvent(holder, searchId, { kind: "captured", ...input });
   }
 
-  onGateCompleted(holder: SearchHolder, searchId: string, input: { outcome: GateOutcome; ms: number; failures?: number; memberId?: string }): void {
-    if (input.memberId === undefined) {
-      this.dispatchEvent(holder, searchId, { kind: "base", outcome: input.outcome, ms: input.ms, ...(input.failures !== undefined ? { failures: input.failures } : {}) });
+  onGateCompleted(holder: SearchHolder, searchId: string, input: { outcome: GateOutcome; ms: number; failures?: number; memberId?: string; receiptId?: string }): void {
+    const { memberId, ...gate } = input;
+    if (memberId === undefined) {
+      this.dispatchEvent(holder, searchId, { kind: "base", ...gate });
     } else {
-      this.dispatchEvent(holder, searchId, { kind: "gated", memberId: input.memberId, outcome: input.outcome, ms: input.ms, ...(input.failures !== undefined ? { failures: input.failures } : {}) });
+      this.dispatchEvent(holder, searchId, { kind: "gated", memberId, ...gate });
     }
   }
 
@@ -434,7 +443,7 @@ export class TeamSearchRuntime {
     const current = searches[index]!;
     if (this.projects && isOpen(current) && event.kind !== "halt") {
       const reason = run.routingRevokedAt ? "routing-revoked"
-        : this.policyFor(run).mode !== current.mode || this.unsupported(run) || this.hasPausedBrake(run.projectId) ? "pause" : undefined;
+        : this.policyFor(run).mode !== current.mode || this.backendChanged(run, current) || this.hasPausedBrake(run.projectId) ? "pause" : undefined;
       if (reason) {
         const halted = this.dispatchEvent(holder, searchId, { kind: "halt", reason });
         return event.kind === "started" ? this.dispatchEvent(holder, searchId, event) : halted;
@@ -479,7 +488,7 @@ export class TeamSearchRuntime {
   pendingChallengerProfiles(holder: SearchHolder, search: SearchState, task: TeamTask): TeamModelProfile[] {
     const { run } = holder;
     const primary = run.members.find(member => member.memberId === task.memberId);
-    if (run.replay || run.stopReason || this.hasPausedBrake(run.projectId) || this.currentTask(run, search) !== task ||
+    if (this.backendChanged(run, search) || run.stopReason || this.hasPausedBrake(run.projectId) || this.currentTask(run, search) !== task ||
         task.status !== "running" || this.risk(run, task) !== "normal" || !primary || primary.role !== "implementer" || primary.runId !== run.id ||
         primary.memberId !== search.contestants[0]?.memberId || primary.modelProfile?.id !== search.contestants[0]?.profileId ||
         primary.baseCommit !== search.baseCommit || search.contestants.length !== 1 || search.base?.result !== "fail-check") return [];

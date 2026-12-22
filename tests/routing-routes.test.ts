@@ -16,6 +16,7 @@ import { RoutingRecorder } from "../packages/host/src/routing-recorder.js";
 import { routingRoutes } from "../packages/host/src/routing-routes.js";
 import { decisionKey, insertDecision, routingModule } from "../packages/host/src/routing-store.js";
 import type { DecisionRow, RoutingPayload, RoutingStatus } from "../packages/host/src/routing-types.js";
+import { searchModule } from "../packages/host/src/search-projects.js";
 import type { TeamLineup, TeamRun, TeamTask } from "../packages/host/src/team-types.js";
 import type { Config } from "../packages/host/src/types.js";
 import { mixedLineup } from "./team-fixture.js";
@@ -355,6 +356,7 @@ test("search status distinguishes the configured pilot from routing readiness an
       const status = await host.fetchApi(path, role);
       assert.equal(status.status, 200);
       assert.equal(status.body.policy.mode, "live");
+      assert.equal(status.body.backend, "local");
       assert.equal(status.body.policy.attempts, 2);
       assert.equal(status.body.requiredMinutes, 165);
       assert.equal(status.body.routing, "shadow");
@@ -369,5 +371,29 @@ test("search status distinguishes the configured pilot from routing readiness an
     assert.equal((await host.fetchApi("/search/projects/missing", "owner")).status, 404);
   } finally {
     await host.stop();
+  }
+});
+
+test("search status reports an unavailable Sprite service even when the route cannot reach the runtime", async t => {
+  const root = mkdtempSync(join(tmpdir(), "infinite-search-status-"));
+  const store = new EvidenceStore({ databasePath: evidenceDatabasePath(join(root, "state")), vaultKey: Buffer.alloc(32, 6) });
+  t.after(() => { store.close(); rmSync(root, { recursive: true, force: true }); });
+  store.register(configurationModule());
+  store.register(outcomeModule());
+  store.register(routingModule());
+  store.register(searchModule());
+  const api = await serve(store, {
+    projects: [{ id: "parser", autonomy: "autonomous", team: { checks: [], search: { mode: "live" } } }],
+    teams: { lineup: mixedLineup }, sprites: { members: { projects: ["parser"] }, golden: {} },
+  } as unknown as Config);
+  try {
+    const res = await api.get("/api/search/projects/parser");
+    assert.equal(res.status, 200);
+    const status = await res.json() as { backend: string; ready: boolean; blockedBy: string[] };
+    assert.equal(status.backend, "unavailable");
+    assert.equal(status.ready, false);
+    assert.ok(status.blockedBy.includes("sprite-checks"));
+  } finally {
+    await api.close();
   }
 });

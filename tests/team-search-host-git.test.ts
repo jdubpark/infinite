@@ -22,12 +22,14 @@ import { spritesConfigSchema } from "../packages/host/src/sprites/config.js";
 import { SpriteMemberWork } from "../packages/host/src/sprites/member-work.js";
 import { TeamConsumer } from "../packages/host/src/team-consumer.js";
 import { teamRetentionState } from "../packages/host/src/team-retention.js";
+import { searchBackendKey } from "../packages/host/src/team-search-backend.js";
 import { createTeamSearchHost } from "../packages/host/src/team-search-host.js";
 import { TeamSearchRuntime } from "../packages/host/src/team-search-runtime.js";
 import type { Stored } from "../packages/host/src/teams.js";
 import type { TeamCommand, TeamMember } from "../packages/host/src/team-types.js";
 import { assertTeamPath, CommandStopUnconfirmed, prepareMemberWorkspace, removeVerificationWorkspace, teamGitArgs, teamGitEnvironment } from "../packages/host/src/team-workspace.js";
 import { bindSearchGoal } from "./fixtures/search-goal.js";
+import { searchSprites } from "./fixtures/search-sprites.js";
 import { schedulerFixture } from "./fixtures/team-scheduler.js";
 import { limitLineup } from "./team-fixture.js";
 
@@ -178,7 +180,10 @@ test("a live capture waits behind an ordinary operation and seals the original m
   assert.equal(stored.run.searches![0]!.winner, good.memberId);
 });
 
-test("a measure gate survives restart as one owner-reconcilable intent before final checks", async t => {
+test("a measure gate survives restart as one owner-reconcilable intent before final checks", t => restartGate(t, "local"));
+test("a restored search with an unconfirmed Sprite deletion retains its checkout until the ledger confirms retirement", t => restartGate(t, "sprite"));
+
+async function restartGate(t: TestContext, backend: "local" | "sprite") {
   const { f, run, root, runtime, search, baseCommit, copies } = await fixture(t, "measure", false, false, dir => ({
     command: process.execPath, args: ["-e", `
       const fs = require("node:fs");
@@ -252,8 +257,15 @@ test("a measure gate survives restart as one owner-reconcilable intent before fi
   assert.throws(() => invariant({ ...blocked, pending: undefined }, copies()), /operation retained/);
   assert.throws(() => invariant({ ...blocked, run: { ...blocked.run, status: "verifying" } }, copies()), /no automatic restart/);
   assert.throws(() => invariant(blocked, [sibling]), /only the owner can release a checkout/);
+  const remote = backend === "sprite" ? await searchSprites(t, f) : undefined;
+  if (remote) {
+    const key = searchBackendKey(f.config, remote.sprites, interrupted.run);
+    assert.match(key!, /^[a-f0-9]{64}$/);
+    gate.spriteBackend = interrupted.run.searches![0]!.spriteBackend = key;
+    pending.failure = { code: "search-fork-retirement", reason: "Deletion unresolved", at: new Date().toISOString() };
+  }
   f.writeRecord("team", run.id, interrupted);
-  const restarted = f.openTeam(), restored = restarted["record"](run.id);
+  const restarted = f.openTeam(remote && { sprites: remote.sprites }), restored = restarted["record"](run.id);
   await restarted["step"](restored);
   assert.equal(restored.run.status, "blocked");
   assert.equal(restored.pending?.id, pending.id);
@@ -263,6 +275,18 @@ test("a measure gate survives restart as one owner-reconcilable intent before fi
   restored.receipts[conflict] = "a".repeat(64);
   await assert.rejects(restarted.reconcileVerification(run.id, { ...body, requestId: conflict }), { code: "request-conflict" });
   invariant(restored, copies());
+  if (remote) {
+    const ledger = remote.sprites.ledger;
+    const denied = async () => {
+      await assert.rejects(restarted.reconcileVerification(run.id, body), { code: "verification-reconciliation-unavailable", message: /check Sprite/ });
+      invariant(restored, copies());
+    };
+    await denied();
+    const { name } = ledger.begin({ kind: "check", runId: run.id, checkId: pending.id });
+    ledger.retire(name, new Date().toISOString());
+    await denied();
+    ledger.markDeleted(name);
+  }
   const checks = f.config.projects[0]!.team!.checks;
   f.config.projects[0]!.team!.checks = [];
   await assert.rejects(restarted.reconcileVerification(run.id, body), { code: "verification-policy-changed" });
@@ -275,7 +299,7 @@ test("a measure gate survives restart as one owner-reconcilable intent before fi
   assert.deepEqual(restored.run.checks, []);
   assert.deepEqual(copies(), [sibling]);
   assert.equal(readFileSync(marker, "utf8").trim(), copy);
-});
+}
 
 for (const [fault, command, reason] of [
   ["missing command", { command: "infinite-missing-base-command", args: [] }, "base-setup"],
@@ -788,7 +812,7 @@ async function challengerFixture(t: TestContext, fault?: "failure" | "edit" | "w
     assert.equal(of + pending, 4);
     assert.equal(live + pending, 1);
   };
-  return { f, teams, runtime, stored, run, task, primary, base, start, search, settle, marker, release };
+  return { f, teams, runtime, stored, run, task, primary, base, start, admit, search, settle, marker, release };
 }
 
 test("a challenger uses the primary base, configured prefix, setup and exact graph before launch", async t => {
@@ -899,12 +923,17 @@ for (const change of ["revision", "cancel", "reserve", "worker", "session", "loa
 
 for (const reason of ["reserve", "sprite"] as const) {
   test(`a ${reason} restriction prevents challenger setup`, async t => {
-    const { f, run, start, settle, marker } = await challengerFixture(t);
-    if (reason === "reserve") run.goal!.maxMembers = run.members.length + 7;
-    else f.config.sprites = spritesConfigSchema.parse({ tokenPath: join(f.config.stateDir, "token"), members: { projects: [run.projectId] },
-      pricing: { cpuPerHour: 1, ramPerGibHour: 1, hotStoragePerGibHour: 1, coldStoragePerGibHour: 1 } });
-    start();
-    await settle();
+    const { f, run, start, admit, settle, marker } = await challengerFixture(t);
+    if (reason === "reserve") {
+      run.goal!.maxMembers = run.members.length + 7;
+      start();
+      await settle();
+    } else {
+      f.config.sprites = spritesConfigSchema.parse({ tokenPath: join(f.config.stateDir, "token"), members: { projects: [run.projectId] },
+        pricing: { cpuPerHour: 1, ramPerGibHour: 1, hotStoragePerGibHour: 1, coldStoragePerGibHour: 1 } });
+      assert.equal(admit(), undefined);
+      assert.equal(run.searches, undefined);
+    }
     assert.equal(existsSync(marker), false);
     assert.equal(run.members.length, 1);
   });

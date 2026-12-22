@@ -13,7 +13,7 @@ import { fixedRuleFailure, teamActionSchema } from "./team-types.js";
 import { familyOf } from "./permission-families.js";
 import { allowanceMinutes, searchPolicy } from "./search-engine.js";
 import { SearchProjects } from "./search-projects.js";
-import { spriteChecksEnabled } from "./sprites/check-run.js";
+import { searchBackend, type SearchBackend } from "./team-search-backend.js";
 import type { Config } from "./types.js";
 
 const uuid = z.uuid();
@@ -24,7 +24,7 @@ export type RoutingRouteDeps = {
   config: () => Config;
   teams: {
     revokeRouting(id: string, input: unknown): Promise<unknown>;
-    searchRuntime?: { readonly searchProjects?: SearchProjects };
+    searchRuntime?: { readonly searchProjects?: SearchProjects; backendFor?(run: { projectId: string }): SearchBackend };
     providerLimits?: () => ProviderLimit[];
     providerLimitHistory?: () => ProviderLimitEvent[];
   };
@@ -97,6 +97,8 @@ export function routingRoutes(app: express.Express, deps: RoutingRouteDeps, guar
         { allowContributor: routing.knobs?.allowContributor ?? false }, profile)).map(familyOf).filter(Boolean));
       if (pause !== undefined) policies.control(project.id, pause);
       const state = policies.status(project.id, policy.share);
+      const selected = { projectId: project.id };
+      const backend = deps.teams.searchRuntime?.backendFor?.(selected) ?? searchBackend(config, undefined, selected);
       const blockedBy = [
         policy.mode === "off" && "disabled",
         state.paused && (state.reason === "records-unavailable" ? state.reason : "paused"),
@@ -104,12 +106,12 @@ export function routingRoutes(app: express.Express, deps: RoutingRouteDeps, guar
         !routing.covers.start && "start-unavailable",
         !objectivePromptsOn(project) && "objective-record",
         !project.team?.checks.length && "checks-unavailable",
-        spriteChecksEnabled(config.sprites, { projectId: project.id }) && "sprite-checks",
+        backend === "unavailable" && "sprite-checks",
         policy.mode === "live" && families.size < 2 && "family-unavailable",
         policy.mode === "live" && !state.shareAvailable && "share",
       ].filter(Boolean);
       const relay = project.team?.optimizationRelay;
-      res.json({ projectId: project.id, policy, ...state, routing: routing.mode, routingPeriod: routing.period,
+      res.json({ projectId: project.id, policy, ...state, backend, routing: routing.mode, routingPeriod: routing.period,
         requiredMinutes: policy.mode === "live" ? allowanceMinutes(policy, true) : null,
         ready: blockedBy.length === 0, blockedBy, relay: { mode: relay?.mode ?? "off", profile: Boolean(relay?.profile) } });
     } catch (error) { unavailable(error, res); }

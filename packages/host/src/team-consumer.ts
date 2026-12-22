@@ -808,6 +808,7 @@ export class TeamConsumer {
     run.status = "verifying";
     const sprites = this.host.options?.sprites;
     const onSprite = sprites && spriteChecksEnabled(sprites.config, run) ? sprites : undefined;
+    if (run.relayApplied && !onSprite) throw new TeamError(409, "relay-isolation-required", "This run requires isolated Sprite checks.");
     this.host.operation(stored, "check", async (signal): Promise<CheckBatch> => {
       if (onSprite) {
         const configured = run.handoff?.project ?? this.host.config.projects.find(project => project.id === run.projectId)?.team;
@@ -862,7 +863,7 @@ export class TeamConsumer {
           prior.headCommit === head && (prior.phase ?? "verification") === (result.phase ?? "verification") &&
           prior.command.command === result.command.command && JSON.stringify(prior.command.args) === JSON.stringify(result.command.args)));
         if (repeated) this.host.block(stored, new TeamError(409, "repeated-check-failure", repeatedCheckFailureReason));
-        else this.repair(stored, checkFeedback(results), "check");
+        else this.repair(stored, run.relayApplied ? "Required verification failed. Inspect the command statuses and fix the implementation within the assigned scope. Preserve all required checks." : checkFeedback(results), "check");
       }
     });
   }

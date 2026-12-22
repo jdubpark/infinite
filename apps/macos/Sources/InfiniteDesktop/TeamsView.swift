@@ -307,8 +307,9 @@ struct TeamDetailView: View {
             if team.tasks.isEmpty { Text("The coordinator has not reported a work plan yet.").font(.callout).foregroundStyle(.secondary) }
             ForEach(Array(team.tasks.enumerated()), id: \.offset) { _, task in
                 let id = task["id"].string
+                let revision = task["revision"].number.flatMap { Int(exactly: $0) }
                 TaskCard(task: task, team: team, expanded: Binding(get: { expandedTasks.contains(id) }, set: { if $0 { expandedTasks.insert(id) } else { expandedTasks.remove(id) } }),
-                         rate: model.role == "owner" ? { score in Task { await model.rate(task: id, score: score) } } : nil, canRate: model.canOwn).id(id)
+                         rate: model.role == "owner" ? { score in if let revision { Task { await model.rate(task: id, revision: revision, score: score) } } } : nil, canRate: model.canOwn && revision != nil).id(id)
             }
         }
     }

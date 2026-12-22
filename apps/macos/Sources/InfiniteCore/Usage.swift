@@ -438,8 +438,9 @@ extension RemoteClient {
         let body: JSON = .object(["planUsd": planUsd.map { .number($0) } ?? .null])
         return try await request(Self.accountPlanPath(account), body: body, method: "PUT").decoded(Reply.self).accounts
     }
-    public func rateTask(team: String, task: String, score: Int, note: String? = nil, requestID: String) async throws -> JSON {
+    public func rateTask(team: String, task: String, score: Int, expectedRevision: Int, note: String? = nil, requestID: String) async throws -> JSON {
         var body: [String: JSON] = ["requestId": .string(requestID), "score": .number(Double(score))]
+        body["expectedRevision"] = .number(Double(expectedRevision))
         if let note, !note.isEmpty { body["note"] = .string(note) }
         return try await request("/teams/\(team)/tasks/\(task)/rating", body: .object(body))
     }

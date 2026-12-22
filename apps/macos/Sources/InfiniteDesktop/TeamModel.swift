@@ -465,12 +465,12 @@ enum TeamLoadState: Equatable, Sendable {
         await send(pending, retrying: true)
     }
 
-    func rate(task: String, score: Int) async {
+    func rate(task: String, revision: Int, score: Int) async {
         guard canOwn, (1...5).contains(score) else { return }
         mutationState = .sending(pending: nil)
         defer { mutationState = .idle }
         do {
-            _ = try await client.rateTask(team: id, task: task, score: score, requestID: UUID().uuidString.lowercased())
+            _ = try await client.rateTask(team: id, task: task, score: score, expectedRevision: revision, requestID: UUID().uuidString.lowercased())
             notice = "Rating recorded."
             noticeIsError = false
         } catch {

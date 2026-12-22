@@ -37,7 +37,10 @@ for wallboard use. Escape clears the selection.
 - An **agent** is a team member, a mission coordinator, or a solo session.
 
 A unit is **live** while it works, waits for input, is paused, or still has an
-agent that is queued, working, waiting, or holding a prompt. Other runs are
+agent that is queued, working, waiting, or holding a prompt. A team run that is
+blocked outside a mission or goal is live and waits on its owner, even when no
+agent runs. It shows the block reason the host recorded. A blocked mission
+subteam or goal cycle is shown through its mission or goal. Other runs are
 **quiet** and collapse to one row. A quiet run inside a live mission keeps its
 place in that mission. Runs of swarms with nothing live move to a quiet group,
 where each stays for 72 hours after its host-recorded `lastActivityAt`
@@ -67,7 +70,9 @@ Shape and colour carry the state together. The legend is always visible.
 
 "Needs you" follows the same ownership rule as the phone. The count of work
 waiting on a person adds open team decisions outside missions and open mission
-decisions, so a run can wait on its owner while no agent holds a prompt.
+decisions, so a run can wait on its owner while no agent holds a prompt. A
+blocked run outside a mission or goal adds one more wait. It adds nothing when
+an open decision or a held prompt already counts the same owner action.
 
 No mark records completion, approval, or a merge. "Merge reported" is the
 delivery agent's report.

@@ -123,7 +123,7 @@ export function swarmFixture(now = Date.parse("2026-11-13T14:00:00.000Z")): Swar
     files: { indexer: [["src/search/indexer/build.ts", 4, 3], ["src/search/indexer/tokens.ts", 2, 1], ["src/lib/http.ts", 1, 0]], "query-api": [["src/routes/search/index.ts", 3, 2], ["src/search/indexer/build.ts", 2, 0]] } });
   team({ title: "rate-limits", projectId: "shop-api", status: "merged", created: 30000, updated: 18000, members: [{ role: "project-manager", status: "stopped" }, { role: "implementer", status: "stopped" }] });
   team({ title: "docs-refresh", projectId: "shop-web", status: "cancelled", created: 120000, updated: 108000, members: [{ role: "project-manager", status: "stopped" }] });
-  team({ title: "legacy-cleanup", projectId: "shop-web", status: "blocked", created: 400000, updated: 300000, members: [{ role: "project-manager", status: "stopped" }] });
+  team({ title: "legacy-cleanup", projectId: "shop-web", status: "cancelled", created: 400000, updated: 300000, members: [{ role: "project-manager", status: "stopped" }] });
 
   const soloA = session("explore flaky test", "claude", "shop-api", "working", { tool: "Bash" });
   const soloB = session("review notes", "codex", "shop-web", "turn-finished", { quiet: 600 });

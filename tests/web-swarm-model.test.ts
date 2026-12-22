@@ -162,19 +162,31 @@ test("stages", () => {
 });
 
 test("live and quiet", () => {
-  const model = buildSwarm(input({
-    teams: [
-      team("checkout-v2", { status: "blocked", members: [member("stopped-a", { status: "stopped" })] }),
-      team("api", { status: "merged", createdAt: iso(90 * HOUR), members: [member("old", { status: "stopped", lastActivityAt: iso(80 * HOUR) })] }),
-    ],
-  }));
-  assert.equal(model.live.length, 0);
-  assert.deepEqual(model.quiet.map(swarm => swarm.id), ["checkout-v2"]);
-  assert.equal(findUnit(model, "checkout-v2")?.agents.length, 0);
+  const reason = "Waiting on a provider permission that only the owner can answer.";
+  const blocked = (status: string) => team("checkout-v2", { status, reason: `  ${reason}  `, members: [member("stopped-a", { status: "stopped" })] });
+  const merged = team("api", { status: "merged", createdAt: iso(90 * HOUR), members: [member("old", { status: "stopped", lastActivityAt: iso(80 * HOUR) })] });
+  const model = buildSwarm(input({ teams: [blocked("blocked"), merged] }));
+  assert.deepEqual(model.live.map(swarm => [swarm.id, swarm.kind, swarm.waiting]), [["checkout-v2", "team", 1]]);
+  assert.ok(!model.quiet.some(unit => unit.id === "checkout-v2"));
+  const unit = findUnit(model, "checkout-v2");
+  assert.equal(unit?.live, true);
+  assert.equal(unit?.hold, "blocked");
+  assert.equal(unit?.active, undefined);
+  assert.equal(unit?.waiting, 1);
+  assert.equal(unit?.blockReason, reason);
+  assert.deepEqual(unit?.agents.map(agent => agent.state), ["stopped"]);
+  assert.equal(model.totals.waitingOnPerson, 1);
   assert.equal(model.quietOlder, 1);
 
+  for (const status of ["cancelled", "merged", "ready-for-review", "no-change"]) {
+    const quiet = buildSwarm(input({ teams: [blocked(status), merged] }));
+    assert.equal(quiet.live.length, 0, status);
+    assert.equal(quiet.totals.waitingOnPerson, 0, status);
+    assert.equal(findUnit(quiet, "checkout-v2")?.blockReason, undefined, status);
+  }
+
   const many = buildSwarm(input({
-    teams: Array.from({ length: 14 }, (_, index) => team(`run-${index}`, { status: "blocked", createdAt: iso(HOUR + index * 60_000) })),
+    teams: Array.from({ length: 14 }, (_, index) => team(`run-${index}`, { status: "cancelled", createdAt: iso(HOUR + index * 60_000) })),
   }));
   assert.equal(many.quiet.length, 12);
   assert.equal(many.quietOlder, 2);
@@ -204,6 +216,72 @@ test("live and quiet", () => {
   assert.equal(churned.quietOlder, 1);
   assert.equal(findUnit(churned, "yesterday")?.lastActivityAt, iso(26 * HOUR), "the latest activity of any member counts, whatever its revision");
   assert.equal(findUnit(churned, "no-members")?.lastActivityAt, iso(10 * HOUR), "a run without members ages from its creation");
+});
+
+test("a blocked run waits on the owner only outside a mission or goal, and counts each owner action once", () => {
+  const reason = "Waiting on a provider permission.";
+  const stopped = (id: string) => member(id, { status: "stopped", sessionId: `s-${id}` });
+  const blocked = (id: string, over: Record<string, unknown> = {}) =>
+    team(id, { status: "blocked", reason, members: [stopped(`${id}-m`)], ...over });
+
+  const decisions = (...items: { id: string; revision: number; answer?: string }[]) => ({ decisions: items });
+  const one = buildSwarm(input({ teams: [blocked("run", decisions({ id: "d1", revision: 1 }))] }));
+  assert.equal(findUnit(one, "run")?.waiting, 1);
+  assert.equal(one.totals.waitingOnPerson, 1);
+  const two = buildSwarm(input({ teams: [blocked("run", decisions({ id: "d1", revision: 1 }, { id: "d2", revision: 1 }))] }));
+  assert.equal(findUnit(two, "run")?.waiting, 2);
+  assert.equal(two.totals.waitingOnPerson, 2);
+  const settled = buildSwarm(input({ teams: [blocked("run", { revision: 2, ...decisions(
+    { id: "d1", revision: 1 }, { id: "d2", revision: 2, answer: "yes" }, { id: "d3", revision: 2 },
+  ) })] }));
+  assert.equal(findUnit(settled, "run")?.waiting, 1);
+  assert.equal(settled.totals.waitingOnPerson, 1);
+
+  const held = buildSwarm(input({
+    sessions: [session("s-held", { attention: attention("needs-you", { prompt: prompt(1) }) })],
+    teams: [blocked("run", { members: [member("held", { sessionId: "s-held", status: "running" })] })],
+  }));
+  assert.equal(findAgent(held, "held")?.state, "needs-you");
+  assert.equal(findUnit(held, "run")?.waiting, 0);
+  assert.equal(held.live[0].waiting, 1);
+  assert.equal(held.totals.waitingOnPerson, 1);
+
+  const goal = buildSwarm(input({ teams: [blocked("run", { goal: { id: "g1", cycle: 2 } })] }));
+  assert.equal(goal.live.length, 0);
+  assert.equal(goal.totals.waitingOnPerson, 0);
+  const goalUnit = findUnit(goal, "run");
+  assert.equal(goalUnit?.live, false);
+  assert.equal(goalUnit?.blockReason, reason);
+
+  const heldMission = buildSwarm(input({
+    teams: [blocked("sub", { missionId: "M-held" })],
+    missions: [mission("M-held", { status: "blocked", coordinator: { memberId: "c", sessionId: "s-coord", status: "stopped" } })],
+  }));
+  assert.ok(!heldMission.live.some(swarm => swarm.id === "M-held"));
+  assert.deepEqual(heldMission.held.map(item => item.id), ["M-held"]);
+  const heldSub = heldMission.quiet.find(unit => unit.id === "sub");
+  assert.equal(heldSub?.waiting, 0);
+  assert.equal(heldSub?.blockReason, reason);
+  assert.equal(heldMission.totals.waitingOnPerson, 0);
+
+  const liveMission = buildSwarm(input({
+    sessions: [session("s-coord", { attention: attention("working") })],
+    teams: [blocked("sub", { missionId: "M-live" })],
+    missions: [mission("M-live", { status: "working", coordinator: { memberId: "c", sessionId: "s-coord", status: "running" } })],
+  }));
+  const liveSwarm = liveMission.live.find(swarm => swarm.id === "M-live");
+  assert.equal(liveSwarm?.kind, "mission");
+  assert.equal(liveSwarm?.waiting, 0);
+  const liveSub = findUnit(liveMission, "sub");
+  assert.equal(liveSub?.live, false);
+  assert.equal(liveSub?.blockReason, reason);
+
+  const gone = buildSwarm(input({ teams: [blocked("run", { missionId: "M-gone" })] }));
+  assert.deepEqual(gone.live.map(swarm => [swarm.id, swarm.kind, swarm.waiting]), [["run", "team", 1]]);
+
+  const blank = buildSwarm(input({ teams: [blocked("run", { reason: "   " })] }));
+  assert.equal(findUnit(blank, "run")?.blockReason, undefined);
+  assert.ok(!Object.hasOwn(findUnit(blank, "run") ?? {}, "blockReason"));
 });
 
 test("stable order", () => {

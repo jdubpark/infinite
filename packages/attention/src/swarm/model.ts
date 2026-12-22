@@ -202,10 +202,13 @@ function buildUnit(args: {
 
   const terminal = TERMINAL_BY_STATUS[team.status];
   const working = STAGE_BY_STATUS[team.status] !== undefined || team.status === "needs-input" || team.status === "paused";
-  const live = !terminal && (working || [...agents, ...side].some(agent => LIVE_AGENT_STATES.includes(agent.state)));
+  const ownerWait = !managed && team.goal === undefined && team.status === "blocked";
+  const live = !terminal && (working || ownerWait || [...agents, ...side].some(agent => LIVE_AGENT_STATES.includes(agent.state)));
   const active = STAGE_BY_STATUS[team.status];
   const openDecisions = team.decisions.filter(decision => decision.revision === team.revision && decision.answer === undefined).length;
-  const waiting = managed ? 0 : openDecisions;
+  const heldPrompt = [...agents, ...side].some(agent => agent.state === "needs-you");
+  const waiting = managed ? 0 : openDecisions + (ownerWait && openDecisions === 0 && !heldPrompt ? 1 : 0);
+  const reason = team.status === "blocked" ? team.reason?.trim() : undefined;
   const hold = HOLD_BY_STATUS[team.status] ?? (waiting > 0 ? "input" : undefined);
   const currentChecks = team.checks.filter(check => check.revision === team.revision);
 
@@ -236,6 +239,7 @@ function buildUnit(args: {
     headCommit: team.headCommit,
     tasks: team.tasks,
     waitReasons: orderWaitReasons(team.waitReasons ?? []),
+    ...(reason ? { blockReason: reason } : {}),
   };
 
   if (live) {

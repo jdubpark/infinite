@@ -403,11 +403,11 @@ export function reportRefusal(team: TeamAssignment, report: TeamReport): string 
   if (team.hostProfiles !== true && missingProfile) return PROFILE_REQUIRED_REFUSAL;
   return undefined;
 }
-export function readMemberAttempts(run: Pick<TeamRun, "reads">): number {
-  return run.reads?.requests.reduce((sum, req) =>
-    sum + req.phases.reduce((count, phase) => count + phase.steps.reduce((n, step) => n + step.memberIds.length, 0), 0), 0) ?? 0;
+export function readMemberAttempts(run: Pick<TeamRun, "reads" | "setAsideReadAttempts">): number {
+  return (run.setAsideReadAttempts ?? 0) + (run.reads?.requests.reduce((sum, req) =>
+    sum + req.phases.reduce((count, phase) => count + phase.steps.reduce((n, step) => n + step.memberIds.length, 0), 0), 0) ?? 0);
 }
-export function memberLimit(run: Pick<TeamRun, "goal" | "handoff" | "reads">): number {
+export function memberLimit(run: Pick<TeamRun, "goal" | "handoff" | "reads" | "setAsideReadAttempts">): number {
   return ((run.goal ?? run.handoff)?.maxMembers ?? 60) + readMemberAttempts(run);
 }
 export type LimitFallbackEligibility = (profile: TeamModelProfile) => boolean | "last-resort";
@@ -734,6 +734,7 @@ export interface TeamRun {
   searches?: SearchState[];
   relayApplied?: true;
   reads?: ReadsState;
+  setAsideReadAttempts?: number;
   assessment?: RunAssessment;
   permissions?: TeamPermissions;
   permissionsRevokedAt?: string;

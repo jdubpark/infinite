@@ -786,10 +786,10 @@ export class UnderstandingRuntime {
 
   private attemptMs() { return Math.min(MAX_ATTEMPT_MS, Math.max(1000, this.options.config.repositoryBriefings?.timeoutMs ?? 30_000)); }
 
-  private async invoke<T>(callback: (options: UnderstandingAdapterOptions) => Promise<T>, maxBytes = MAX_OUTPUT_BYTES, window: { reserveMs?: number; share?: number } = {}): Promise<T> {
+  private async invoke<T>(callback: (options: UnderstandingAdapterOptions) => Promise<T>, maxBytes = MAX_OUTPUT_BYTES, window: { reserveMs?: number } = {}): Promise<T> {
     const configured = this.attemptMs();
     const remaining = this.activeDeadline ? this.activeDeadline - Date.now() : configured;
-    const available = Math.floor((remaining - (window.reserveMs ?? 0)) * (window.share ?? 1));
+    const available = Math.floor(remaining - (window.reserveMs ?? 0));
     if (available <= 0) throw new Error("understanding-attempt-deadline");
     const controller = new AbortController(); this.controllers.add(controller);
     const timeoutMs = Math.min(configured, available);

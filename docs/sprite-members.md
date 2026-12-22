@@ -6,7 +6,7 @@ Infinite can launch a Claude Code or Antigravity team member in its own Fly Spri
 
 ## Scope
 
-Phase 1 runs Claude Code and Antigravity members entirely inside a Sprite. It covers scouts, project managers, implementers, reviewers and integrators. Three kinds of session stay on the host:
+Phase 1 runs Claude Code and Antigravity members entirely inside a Sprite. It covers scouts, project managers, implementers, reviewers, integrators and optional intent checkers. Three kinds of session stay on the host:
 
 - delivery, because it publishes through the host's GitHub proxy;
 - permission coordinators and mission coordinators, because they decide for other sessions;
@@ -17,6 +17,8 @@ Phase 2 moves Codex members. Codex keeps its conversation and ChatGPT login in a
 ## Placement
 
 The team launcher chooses placement at the first launch. Omit `sprites.members` to keep every member on the host. Set `sprites.members.projects` to a list of project IDs. The optional `roles` list defaults to `project-manager`, `scout`, `implementer`, `integrator` and `reviewer`.
+
+Add `intent-checker` to the explicit roles list to isolate read-only plan checks. The checker skips member setup. A clean optimization relay requires an isolated checker whenever the project requires a plan check. If the check cannot finish, the host holds the plan. A clean relay never falls back to a host worker.
 
 The member's provider overrides the run's provider. Claude Code requires `connectors.claude`. Antigravity requires `connectors.agyCloudCode`, `connectors.agyUserInfo` and a ready host token refresher. Replays and Codex members stay on the host.
 

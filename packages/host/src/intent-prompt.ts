@@ -1,4 +1,5 @@
 import { INTENT_REPORT_LIMITS } from "./intent-report.js";
+import { relayAssumptions } from "./objective-digest.js";
 import { OBJECTIVE_LIMITS, type Assumption, type Criterion, type ObjectiveRecord } from "./objective-types.js";
 import { buildPrompt, readOnlyWorkspaceInstructions, type TeamPromptSection } from "./team-prompt-sections.js";
 import { decisionAnswerLabel } from "./team-types.js";
@@ -51,7 +52,7 @@ export function intentContext(input: { run: TeamRun; record: ObjectiveRecord; pl
   const { run, record, planMember, mode, criteriaDue, checks } = input;
   const report = planMember.report;
   if (report?.kind !== "plan") return undefined;
-  const { log: _log, criteria, assumptions, ...rest } = record;
+  const { log: _log, criteria, assumptions, questions, ...rest } = record;
   const discovery = run.discovery?.revision === run.revision ? run.discovery : undefined;
   const findings = (discovery?.tasks ?? []).flatMap(scout => {
     const scoutReport = run.members.find(item => item.memberId === scout.memberId)?.report;
@@ -61,8 +62,10 @@ export function intentContext(input: { run: TeamRun; record: ObjectiveRecord; pl
     kind: "intent-check", runId: run.id, revision: run.revision, goal: run.goal !== undefined, mode, criteriaDue,
     record: {
       ...rest,
-      criteria: criteria.map(({ latest: _latest, ...item }) => item),
-      assumptions: assumptions.filter(item => item.origin !== "member").map(({ proposals: _proposals, ...item }) => item),
+      questions: run.relayApplied ? questions.filter(question => question.state === "open") : questions,
+      criteria: criteria.filter(item => !run.relayApplied || item.state === "active").map(({ latest: _latest, ...item }) => item),
+      assumptions: (run.relayApplied ? relayAssumptions(record) : assumptions.filter(item => item.origin !== "member"))
+        .map(({ proposals: _proposals, ...item }) => run.relayApplied ? { ...item, evidence: [] } : item),
     },
     plan: {
       memberId: planMember.memberId,

@@ -86,6 +86,13 @@ test("owner CLI saves search and relay modes, preserves owner settings, and repo
     assert.equal(status.paused, false);
     assert.ok(status.blockedBy.length > 0);
     assert.deepEqual(status.relay, { mode: "auto", profile: true });
+    assert.equal(status.appliedStartsNeeded, 6);
+    assert.equal(status.relayReadiness.staticEligible, false);
+    assert.equal(status.relayReadiness.goalEvidence, "required");
+    assert.ok(status.relayReadiness.blockedBy.includes("approval-unavailable"));
+    assert.ok(status.relayReadiness.blockedBy.includes("metric-check-unavailable"));
+    assert.ok(!JSON.stringify(status).includes(profile.environmentDigest));
+    assert.ok(!JSON.stringify(status).includes(profile.calibration.teamIds[0]));
     const summary = (await invoke("search", "status", "sample")).stdout;
     assert.match(summary, /live/i);
     assert.match(summary, /routing.*shadow/i);
@@ -93,6 +100,12 @@ test("owner CLI saves search and relay modes, preserves owner settings, and repo
     assert.match(summary, /relay.*auto/i);
     assert.match(summary, /215 minutes remaining/);
     assert.match(summary, /disposable host checkouts/);
+    assert.match(summary, /0 shadow decisions \(target 50, 50 remaining\)/);
+    assert.match(summary, /Applied starts \(last 100\) 0/);
+    assert.match(summary, /needs 6 more ordinary applied starts/);
+    assert.match(summary, /host will keep the ordinary handoff/);
+    assert.match(summary, /owner has not approved the held-out results/);
+    assert.match(summary, /metric must match exactly one configured check/);
 
     await invoke("search", "pause", "sample");
     assert.equal(JSON.parse((await invoke("search", "status", "sample", "--json")).stdout).paused, true);

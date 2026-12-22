@@ -139,6 +139,30 @@ test("the checker's context holds the record, the plan, and this revision's find
   assert.equal(screened?.limits.assumptionsLeft, 30);
 });
 
+test("a clean intent check keeps binding instructions and open questions without old evaluation material", () => {
+  const record = structuredClone(RECORD);
+  record.criteria.push({ ...record.criteria[0]!, id: "c2", state: "retired", statement: SENTINEL });
+  record.questions.push({ id: "q1", text: "Which fields are private?", state: "open", assumptions: ["a1"], waits: true },
+    { id: "q2", text: SENTINEL, state: "dismissed", assumptions: ["a2"], waits: false },
+    { id: "q3", text: SENTINEL, state: "answered", assumptions: ["a6"], waits: false });
+  const assumption = record.assumptions[0]!;
+  record.assumptions.push({ ...assumption, id: "a2", statement: SENTINEL },
+    { ...assumption, id: "a3", origin: "owner" }, { ...assumption, id: "a4", ownerPinned: true },
+    { ...assumption, id: "a5", criticality: "outcome" }, { ...assumption, id: "a6" },
+    { ...assumption, id: "a7", evidence: ["rating:" + SENTINEL] });
+  record.assumptions[0]!.evidence.push(SENTINEL);
+  const inputs = { run: runFixture(), record, planMember, mode: "autonomous" as const, criteriaDue: false, checks: CHECKS };
+  const current = intentContext({ ...inputs, run: { ...inputs.run, relayApplied: true } });
+  assert.ok(current);
+  assert.deepEqual(current.record.statement.directions, record.statement.directions);
+  assert.deepEqual(current.record.questions, [record.questions[0]]);
+  assert.deepEqual(current.record.criteria.map(item => item.id), ["c0", "c1"]);
+  assert.deepEqual(current.record.assumptions.map(item => item.id), ["a1", "a3", "a4", "a5", "a6", "a7"]);
+  assert.equal(current.record.assumptions[0]?.statement, record.assumptions[0]?.statement);
+  assert.equal(JSON.stringify(current).includes(SENTINEL), false);
+  assert.ok(JSON.stringify(intentContext(inputs)).includes(SENTINEL), "the original record remains intact");
+});
+
 test("a checker context over 1 MiB is not built", () => {
   const huge = { ...planMember, report: { ...PLAN_REPORT, summary: "x".repeat(INTENT_CONTEXT_BYTES + 1) } } as unknown as TeamMember;
   assert.equal(intentContext({ run: runFixture(), record: RECORD, planMember: huge, mode: "autonomous", criteriaDue: false, checks: CHECKS }), undefined);

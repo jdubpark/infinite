@@ -10,7 +10,8 @@ import { COMMAND_STOP_UNCONFIRMED_REASON, LEGACY_READ_ONLY_ROLE_CHANGED_FILES_RE
 import { processesCleared, RestoredCommandStops, stopFenced } from "./team-command-fence.js";
 import { censusCounts } from "./team-leftover.js";
 import { hostProcesses, sameOrUnverifiedBoot, type CensusResult } from "./process-census.js";
-import { TeamReadPool } from "./team-read-pool.js";
+import { isReadPoolMember, TeamReadPool } from "./team-read-pool.js";
+import { parseReadsState } from "./read-phases.js";
 import { sharedReadBasePath, sharedReadStagingPath } from "./scout-workspace.js";
 import { activeTeamRun, automaticRecoveryLimit, commitId, deliveredAtRevision, livePermissionRecoveryStatuses, teamRunDirectory, terminalPermissionCoordinator, timestamp, type TeamKernel } from "./team-kernel.js";
 import type { TeamDiagnostics } from "./team-diagnostics.js";
@@ -169,7 +170,7 @@ const storedFields = {
   deliveryAttempt: true, continuationHead: true, checkHead: true, checkObservations: true, source: true,
   handoffPolicy: true, goalExtensions: true, ratings: true, ledgerReplaces: true, objectiveRecord: true,
   objectiveNotice: true, intentCheck: true, register: true, verdict: true, reviewIntake: true, memberPromptSections: true,
-  readFindings: true, readSpecs: true, relayProfileDigest: true,
+  readFindings: true, readSpecs: true, relayProfileDigest: true, damagedReads: true,
 } satisfies Record<Exclude<keyof Stored, "run">, true>;
 
 function parseStoredTeam(expectedId: string): (raw: unknown) => Stored {
@@ -231,6 +232,17 @@ export class TeamRestore {
     delete stored.census;
     this.host.event(stored, "A retained permission-review result was dispositioned because its one-shot decision is already terminal. Its report and unavailable session record remain in history; no permission answer or report was replayed.");
     this.host.save(stored);
+  }
+  private setAsideDamagedReads(stored: Stored) {
+    const { run } = stored, value: unknown = run.reads;
+    if (value === undefined) return;
+    const parsed = parseReadsState(value);
+    if (parsed.ok) return;
+    const planNeedsReads = !run.tasks.length && run.members.some(member => member.revision === run.revision && Object.hasOwn(stored.readSpecs ?? {}, member.memberId));
+    stored.damagedReads = { ...(planNeedsReads ? { planRevision: run.revision } : {}), error: parsed.error, value };
+    run.setAsideReadAttempts = run.members.filter(isReadPoolMember).length;
+    delete run.reads;
+    this.host.event(stored, "The saved record of this team's read requests is damaged. The host set it aside and kept a copy with the team.");
   }
   async resumeReadWorkspace(stored: Stored, prefix: TeamCommand | undefined) {
     if (stored.pending?.witness && this.restoredReads.has(stored.pending) && !readWorkspaceRecovery(stored, stored.pending)) {
@@ -307,6 +319,7 @@ export class TeamRestore {
       const id = file.slice(0, -7);
       const stored = unsealWith(this.host.key, `team:${id}`, readFileSync(join(this.host.directory, file), "utf8"), parseStoredTeam(id));
       pruneMemberPromptSections(stored, stored.run.members); this.host.records.set(id, stored); this.host.activity.seed(stored);
+      this.setAsideDamagedReads(stored);
       if (stored.run.blackboard?.tools === true) for (const member of stored.run.members) if (member.entryTools === true) this.host.entryQueue.add(stored.run.id, member.memberId);
       if (this.host.options?.events && stored.ledgerStatus === undefined) stored.ledgerStatus = stored.run.status;
       for (const request of stored.run.permissionRecovery?.requests ?? []) if (request.status === "expanding" &&

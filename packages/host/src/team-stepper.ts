@@ -14,7 +14,7 @@ import { TeamError, assertMemberReadOnly } from "./team-workspace.js";
 import { commandStopReasons, stopFenced } from "./team-command-fence.js";
 import { HOST_LOAD_REASON_PREFIX } from "./host-load.js";
 import { permissionEvidenceHash } from "./team-permissions.js";
-import { activeMember, answerFeedback, assignment, canReuseMemberPrompt, livePermissionRecoveryStatuses, permissionCoordinatorDecision, terminalPermissionCoordinator, timestamp, type TeamKernel } from "./team-kernel.js";
+import { activeMember, answerFeedback, assignment, canReuseMemberPrompt, damagedReadStateReason, livePermissionRecoveryStatuses, permissionCoordinatorDecision, terminalPermissionCoordinator, timestamp, type TeamKernel } from "./team-kernel.js";
 import { expireQueuedPermissionReview, isBenignFenceError, isBenignStopError, type TeamDiagnostics } from "./team-diagnostics.js";
 import type { TeamReviewFeedback } from "./team-review-feedback.js";
 import { recoverableOperationFailure, recoverableUnattributedResult } from "./team-recovery.js";
@@ -271,6 +271,7 @@ export class TeamStepper {
         }
       }
       if (stored.pending && (!run.searches?.length || stored.pending.failure)) return;
+      if (stored.damagedReads?.planRevision === run.revision) return this.host.block(stored, new TeamError(409, "damaged-read-state", damagedReadStateReason));
       this.host.assertRunPath(stored, run.workspace);
       const stepMembers = run.members.filter(item => item.revision === run.revision && activeMember(item)), launched = new Set<TeamMember>();
       for (const member of stepMembers) {

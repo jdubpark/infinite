@@ -1012,7 +1012,8 @@ that the host restart interrupts is lost: run it again.
 #### Run Decision 2 with a Jev shadow
 
 An owner can add `permissionAgent.decisionReview` to a host with Claude and
-Nanocode strong reviewers. Set `mode` to `pilot`, the only accepted value.
+Nanocode strong reviewers. Set `mode` to `pilot` to qualify the policy or
+`live` to use it on requests covered by an existing owner delegation.
 Set `googleKeyFile` and `jevKeyFile` to distinct absolute paths in one
 dedicated directory. The host account must own the directory (0700) and
 both regular files (0600). Keep them outside home, projects, reviewer
@@ -1021,8 +1022,12 @@ read either key safely, it keeps serving status and blocks replays.
 
 Check `infinite permissions status --json` before starting. Both
 `infinite permissions replay --pilot --json` and diagnostic sets require
-zero saved grants in this mode. Even a passing pilot leaves the agent
-inactive. Closing the CLI leaves the job running.
+zero saved grants in either mode. Closing the CLI leaves the job running.
+In pilot mode the agent stays inactive after a pass. In live mode the host
+requires a passing built-in pilot sealed for the same policy, models,
+reviewer isolation and protected paths. Switching modes keeps the binding.
+Changing those inputs or the decision policy requires a fresh qualification.
+Removing the block restores the previous reviewer and its own readiness checks.
 
 The host calls Google and Jev in parallel for eligible read operations
 from the built-in set. A diagnostic set can exercise the same path with
@@ -1046,6 +1051,22 @@ difference records whether just one provider cleared the stricter
 approval thresholds. A missing score produces
 `differences: null`. A pilot needs valid Google responses on every attempt
 and at least one direct approval as well as the existing pilot checks.
+
+In live mode the host sends the bounded task title and text, tool and exact
+action to **both** providers for qualifying local inspections. This can
+include relative file names. The request must offer a one-shot choice and
+pass the existing class, path, family and evidence checks. The recorded
+launch directory must match the session root. The host cannot see a later
+directory change inside a shell. Attached evidence, a prior rejection or
+an owner direction excludes the request. The strong reviewer handles
+qualified requests outside the filter. Jev never blocks a live answer.
+
+The owner can run `infinite permissions status --json` to inspect
+`decisionReview.monitor`. Counters start with the host process. The monitor
+reports pending comparisons, direct approvals, provider failures, latency
+and disagreements. It keeps the latest 20 discrepancies and failures
+with decision IDs. Use `infinite permissions log` to check the actual
+verdict and delivery. The monitor never stores task text or actions.
 
 #### Compare Gemini Decision 2 on synthetic requests
 

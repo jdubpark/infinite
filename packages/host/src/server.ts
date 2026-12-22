@@ -115,6 +115,7 @@ import type { PermissionTurnGate } from "./permission-reviewer.js";
 import { PermissionReplayJobs } from "./permission-replay.js";
 import { permissionWriteFence, type PermissionFence } from "./permission-write-fence.js";
 import { PERMISSION_REPLAY_PATH, permissionAgentStatus, registerPermissionAgentRoutes } from "./permission-agent-routes.js";
+import { DecisionMonitor } from "./permission-decision-monitor.js";
 import { LinearService } from "./linear.js";
 import { goalActionSchema, goalExtendSchema, goalSteerSchema, goalOutcomeSchema, goalParallelismSchema } from "./goal-types.js";
 import { createProjectGroupSchema, projectGroupIdSchema, updateProjectGroupSchema } from "./project-group-types.js";
@@ -336,6 +337,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     permissionMeasurements = new PermissionMeasurements(evidence);
   } catch { permissionMeasurements = undefined; }
   const permissionTurnGate: { hold?: PermissionTurnGate } = {};
+  const decisionMonitor = config.permissionAgent?.decisionReview?.mode === "live" ? new DecisionMonitor() : undefined;
   const noSavedGrants = () => permissionDelegation?.statusFor("owner").savedProjectGrants === 0;
   const permissionCoreOptions = {
     ...hostReviewers(config, options.configFile, turn => {
@@ -355,7 +357,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   const permissionControls = permissionJournal && permissionState ? new PermissionOwnerControls(permissionJournal, permissionState) : undefined;
   if (permissionAgent.core && permissionJournal && permissionDelegation && permissionState)
     permissionAgent.pipeline = new HostPermissionPipeline({
-      core: permissionAgent.core, journal: permissionJournal, delegation: permissionDelegation, state: permissionState,
+      core: permissionAgent.core, journal: permissionJournal, delegation: permissionDelegation, state: permissionState, monitor: decisionMonitor,
       halted: projectId => halt.check({ projectId }).state === "halted",
       haltEpoch: projectId => halt.epoch(projectId),
     });
@@ -1139,7 +1141,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     const rateWindow = (windowMs: number) => journal!.rates({ scope: "host", since: new Date(now - windowMs).toISOString(), until: new Date(now).toISOString() });
     let rates: { lastHour: ReturnType<PermissionJournal["rates"]>; lastDay: ReturnType<PermissionJournal["rates"]> } | null = null;
     if (journal) { try { rates = { lastHour: rateWindow(HOUR_MS), lastDay: rateWindow(DAY_MS) }; } catch { rates = null; } }
-    const agentStatus = permissionAgentStatus(permissionCore, permissionMeasurements, permissionReplays);
+    const agentStatus = permissionAgentStatus(permissionCore, permissionMeasurements, permissionReplays, res.locals.role === "owner" ? decisionMonitor : undefined);
     const agent = permissionAgent.pipeline && permissionDelivery.active() && agentStatus.readiness.ready ? "active" : "inactive";
     res.json({ agent, policyVersion: PERMISSION_POLICY_VERSION, interruptClasses: [...INTERRUPT_CLASSES],
       ...permissionDelegation.statusFor(res.locals.role), rates, rateFlags: permissionRateFlags(journal, now),

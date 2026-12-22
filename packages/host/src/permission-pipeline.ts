@@ -13,6 +13,7 @@ import type {
   PermissionServed,
 } from "./permission-agent-types.js";
 import type { PermissionDelegationService } from "./permission-delegation.js";
+import type { DecisionMonitor } from "./permission-decision-monitor.js";
 import type { CoverageResult } from "./permission-delegation-types.js";
 import {
   PermissionJournal,
@@ -143,6 +144,7 @@ type Validated = {
 };
 
 export interface HostPermissionPipelineOptions {
+  monitor?: DecisionMonitor;
   core: PermissionAgentCore;
   journal: PermissionJournal;
   delegation: Coverage;
@@ -153,6 +155,7 @@ export interface HostPermissionPipelineOptions {
 }
 
 export class HostPermissionPipeline implements PermissionPipeline {
+  private readonly monitor?: DecisionMonitor;
   private readonly core: PermissionAgentCore;
   private readonly journal: PermissionJournal;
   private readonly delegation: Coverage;
@@ -163,6 +166,7 @@ export class HostPermissionPipeline implements PermissionPipeline {
   private readonly inFlight = new Map<string, Promise<PermissionOutcome>>();
 
   constructor(options: HostPermissionPipelineOptions) {
+    this.monitor = options.monitor;
     this.core = options.core;
     this.journal = options.journal;
     this.delegation = options.delegation;
@@ -352,6 +356,7 @@ export class HostPermissionPipeline implements PermissionPipeline {
 
     let readSource = false;
     const collect = options.collect;
+    const monitor = this.monitor;
     const context: PermissionReviewContext = {
       requesterFamily: family,
       interruptClasses: coverage.interruptClasses,
@@ -362,7 +367,8 @@ export class HostPermissionPipeline implements PermissionPipeline {
       raised,
       canAllow,
       ...(collect ? { collect: (paths: string[]) => { readSource = true; return collect(paths); } } : {}),
-      held: () => this.halted(requester.projectId),
+      held: () => this.halted(requester.projectId) || (!!monitor && !this.currentReview(request, coverage, reading)),
+      ...(monitor ? { onDecisionComparison: pending => monitor.observe(decisionId, pending) } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
     };
     let review: PermissionReview;
@@ -399,6 +405,14 @@ export class HostPermissionPipeline implements PermissionPipeline {
         ...rest, tiers: [], verdict: "reject", code: "unavailable", rules: [...rules, "host:invalid-review:unrecordable"],
       }, coverage, false);
     }
+  }
+
+  private currentReview(request: PermissionRequest, coverage: Covered, reading: Reading): boolean {
+    try {
+      const current = this.coverage(request.requester.projectId);
+      return current.served && current.coverage.authorityHash === coverage.authorityHash
+        && this.read(request, current.coverage).inputs === reading.inputs;
+    } catch { return false; }
   }
 
   private replayCandidate(taskId: string, reuseKey: string, family: string | undefined): PermissionDecision | undefined {

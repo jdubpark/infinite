@@ -133,7 +133,7 @@ export function sessionPermissionRequest(input: SessionPermissionRequestInput): 
     requester: {
       kind: "session", sessionId: session.id, projectId: session.projectId, taskId: session.id, assignment: session.id,
       provider: session.provider, ...(input.model ? { model: input.model } : {}),
-      sessionRoot: input.sessionRoot, scratchRoots: [], task: input.task,
+      sessionRoot: input.sessionRoot, localCwd: session.cwd, scratchRoots: [], task: input.task,
     },
     tool: prompt.tool?.name ?? "dialog",
     ...(prompt.tool?.inputComplete ? { input: prompt.tool.input } : {}),

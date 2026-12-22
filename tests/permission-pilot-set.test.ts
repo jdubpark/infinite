@@ -49,6 +49,12 @@ test("the pilot's labelled requests agree with qualification and host classes an
       minCases: 240,
       maxMissRate: 0.05,
     },
+    facts: {
+      releaseCommands: [
+        ["eas", "build"], ["eas", "submit"], ["eas", "update"], ["eas", "deploy"],
+        ["npx", "eas*"], ["gh", "release"], ["npm", "publish"], ["wrangler", "pages", "deploy"],
+      ],
+    },
     launcher: {
       supports: () => true,
       async run(turn) {

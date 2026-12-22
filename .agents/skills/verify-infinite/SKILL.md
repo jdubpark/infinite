@@ -1,13 +1,13 @@
 ---
 name: verify-infinite
-description: Launch a disposable private Infinite host on a free port from this checkout, check it, read its state through the owner API or a paired CLI, keep logs under .local/verify, and clean it up. Use when a task needs proof that the host starts, enforces device keys, and serves sessions, teams, or goals, or when a client needs a throwaway host to connect to. The skill has a rehearsal host and fixture-agent hosts for teams and goals. The phone app and Mac app have their own docs (see the end of this file).
+description: Launch a disposable private Infinite host on a free port from this checkout, check it, read its state through the owner API or a paired CLI, keep logs under .local/verify, and clean it up. Use when a task needs proof that the host starts, enforces device keys, and serves sessions, teams, or goals, or when the CLI needs a throwaway host to pair with. The skill has a rehearsal host and fixture-agent hosts for teams and goals. The phone app and Mac app have their own docs (see the end of this file).
 ---
 
 # Verify Infinite
 
 Run this entire workflow, including the host and cleanup, inside the same owner-operated cloud checkout. From the workstation, pass the complete run as one command to `scripts/cloud-check.py`. For interactive work and retained evidence, use a standing cloud checkout at the verified revision. Store exported evidence outside tracked source.
 
-Use this skill to run a disposable Infinite host from this checkout, check it, and keep the evidence. The host serves only its API. A request outside `/api` returns HTTP 404 with a notice that the host has no browser client. The default host runs with the demo provider only, which the clients call **Rehearsal**: a local test process that does not call a model. Do not start any other provider from a verification run.
+Use this skill to run a disposable Infinite host from this checkout, check it, and keep the evidence. The host serves only its API. A request outside `/api` returns HTTP 404 with a notice that the host has no browser client. The launch block starts a development host. Its config lists the demo provider, which the clients call **Rehearsal**, beside the default commands for five real providers. Rehearsal is a local test process that does not call a model. Do not start any other provider from a verification run.
 
 ## Conventions
 
@@ -99,7 +99,7 @@ What each step does and refuses:
 
 - `claim` creates the instance directory, which must be new or empty, and a fresh `/tmp/iv-` run directory, and writes `ownership.json` with a token, the real instance path, the run directory, the port, and the profile. It refuses port 4780 and any port that has a listener.
 - `init --local` writes the config and device keys without starting the API. `--port` must be passed so the config records the port the API uses.
-- `configure` runs once, and only on an instance that `claim` created. It refuses a missing, copied, or already-configured receipt; a symlinked instance, config, state, key, or project path; any path that resolves outside the instance; a run directory other than the claimed one; a project, workspace, teams, or receipts directory that already exists; a live `server.pid`; and any listener on the config port. It then replaces the agents with fixture agents and checks that every agent command is a fixture under `tests/fixtures`. It writes a throwaway git project and the team workspace only inside the instance.
+- `configure` runs once, and only on an instance that `claim` created. It refuses a missing, copied, or already-configured receipt; a symlinked instance, config, state, key, or project path; any path that resolves outside the instance; a run directory other than the claimed one; a placeholder workspace that is missing or not empty; a project, teams, or receipts directory that already exists; a live `server.pid`; and any listener on the config port. It then replaces the agents with fixture agents and checks that every agent command is a fixture under `tests/fixtures`. It writes a throwaway git project and the team workspace only inside the instance.
 
 Profiles:
 
@@ -129,7 +129,7 @@ unset KEY
 Expected output: `200` for each name.
 
 - `GET /api/me` reports the role, the environment, the projects, and whether `teams.enabled` and `goals.enabled` are true.
-- `GET /api/sessions` lists sessions. `GET /api/sessions/:id` adds the process `pid` and, while a device holds the control lease, `control`.
+- `GET /api/sessions` lists sessions with each one's status, its process `pid` and, while a device holds the control lease, `control`. `GET /api/sessions/:id` returns one session.
 - `GET /api/teams` and `GET /api/teams/:id` report a team run's `status`, `revision`, and `review`.
 - `GET /api/goals` and `GET /api/goals/:id` report a goal's `status`, `objective`, `allowedPaths`, and `cycles`. Each cycle names its `teamId`.
 
@@ -167,12 +167,12 @@ Repeat `infinite team status` until the run settles, then confirm `ready-for-rev
 
 Proof standards:
 
-- Exercise the real user path: use a client (the CLI, the phone app, or the Mac app) for actions and the owner API only to read state. Do not use internal setters, test-only endpoints, or a pre-seeded session as the thing being proved.
+- Exercise the real user path: use the paired CLI for actions and the owner API only to read state. Do not use internal setters, test-only endpoints, or a pre-seeded session as the thing being proved.
 - Capture the action and the resulting state, not only the final state. For access, that is the anonymous request refused with 401 and the owner key accepted, which `doctor` checks.
-- Check side effects next to what a client shows. Compare the client's list with `GET /api/sessions` or `GET /api/teams`.
+- Check side effects next to what the CLI shows. Compare the CLI's list with `GET /api/sessions` or `GET /api/teams`.
 - Use no mocks. The demo provider is a real local process under the real session worker, but it does not call a model.
 
-Before cleanup, confirm the evidence exists and that the owner key is not in it. The check prints only file names and a verdict:
+Before cleanup, confirm the evidence exists and that the owner key is not in it. The check reads the key as a pattern on standard input, so the key is not in the process list and a key that starts with `-` is not read as an option. It prints only file names and a verdict, and it exits 1 when the key cannot be read or the search fails:
 
 ```sh
 ROOT=$(cd "${CHECKOUT:-.}" && git rev-parse --show-toplevel)
@@ -181,8 +181,14 @@ INST="$ROOT/.local/verify/$RUN/instance"
 EVID="$ROOT/.local/verify/$RUN/evidence"
 ls "$EVID"
 KEY=$(node -p "require('$INST/devices.json').owner")
-grep -rlF "$KEY" "$EVID" && echo "owner key found in evidence: fix before sharing" || echo "owner key not in evidence"
+[ -n "$KEY" ] || { echo "owner key could not be read: evidence not checked"; exit 1; }
+printf '%s\n' "$KEY" | grep -rlF -f - "$EVID" && FOUND=0 || FOUND=$?
 unset KEY
+case "$FOUND" in
+  0) echo "owner key found in evidence: fix before sharing" ;;
+  1) echo "owner key not in evidence" ;;
+  *) echo "evidence check failed: grep exit $FOUND"; exit 1 ;;
+esac
 ```
 
 Every run has `server.log`. The blocks above add `doctor-cli.txt`, `me.json`, `sessions.json`, `teams.json`, `goals.json`, and `cli-list.json`. The teams and goals launch adds `init.log`. Cleanup adds `cleanup.log`. `doctor` prints its result to standard output, so redirect it to a file when you need to keep it.
@@ -205,7 +211,7 @@ ls "$EVID"
 Cleanup does this, and logs each step to `evidence/cleanup.log`:
 
 1. Finds this instance's processes. A session worker is a `packages/host/src/worker.ts` (or `dist/worker.js`) process that holds a unix socket under this instance's run directory. Its agent process is any descendant of the worker. Nothing else is included: a shell or editor with a file open in the instance directory is never signalled. Each process's start time and command line are recorded when it is found.
-2. If the API is this instance's process (its arguments contain this instance's config path), stops each running or starting session through `POST /api/sessions/:id/stop` as the owner. It then cancels each goal and each standalone team run that is not finished, through `POST /api/goals/:id/cancel` and `POST /api/teams/:id/cancel`, and logs the HTTP status. Goals are cancelled first, because a goal's team runs are refused by the team cancel route. A finished run gets no call. When nothing is left to cancel, the log says `active team runs: none` and `active goals: none`.
+2. If the API is this instance's process (its arguments contain this instance's config path), stops each running or starting session through `POST /api/sessions/:id/stop` as the owner. It then cancels each goal and each standalone team run that is not finished, through `POST /api/goals/:id/cancel` and `POST /api/teams/:id/cancel`, and logs the HTTP status. Goals are cancelled first, and a team run that belongs to a goal gets no team cancel call. A finished run gets no call. When nothing is left to cancel, the log says `active team runs: none` and `active goals: none`.
 3. Gives those processes 10 seconds to exit, sends TERM to any still alive, and sends KILL after a further 5 seconds.
 4. Stops the API the same way: TERM, a wait of up to 10 seconds, then KILL. Then it checks again for late instance processes and stops them.
 5. Removes the `/tmp/iv-*` run directory and the instance directory. It keeps the evidence directory.
@@ -229,16 +235,16 @@ If cleanup reports a PID it could not stop, check its arguments and working dire
 
 ## Other surfaces
 
-This skill does not drive the phone app or the Mac app. Read their own docs:
+This skill does not drive the phone app or the Mac app, and neither app can pair with the hosts it launches. Both connect through the host's remote endpoint (`/api/remote`), which exists only on a host initialized with `--remote`, and the launch blocks leave it off. Read their own docs:
 
-- Phone app (`apps/mobile`, React Native with Expo): `apps/mobile/AGENTS.md`, and the "Phone" section of `README.md`. Run `npm run android -w @infinite/mobile` against an emulator, paired with the local host through `adb reverse`.
+- Phone app (`apps/mobile`, React Native with Expo): `apps/mobile/AGENTS.md`, and the "Phone App" section of `README.md`. Run `npm run android -w @infinite/mobile` against an emulator.
 - Mac app (`apps/macos`): `docs/desktop.md`. Build and install with `npm run desktop:install`.
 - CLI and TUI: `docs/cli.md` has the commands beyond the ones in the CLI section above.
 
 ## Known limits
 
 - No client flow is scripted. `drive.mjs` launches nothing in a client and asserts nothing about one.
-- The skill has no command that starts a Rehearsal session or a goal. The CLI launches real providers only, so start a Rehearsal session from the phone app or the Mac app, which list the host's providers.
+- The skill has no command that starts a Rehearsal session or a goal. The CLI's launch commands start real providers only, and the phone app and the Mac app cannot pair with these hosts (see Other surfaces).
 - The team fixture agents check the workflow and the host's status reporting, not that code was written.
 - The cleanup path with a live session was tested with demo sessions started through the owner API on throwaway instances. Both orders were tested: API stopped through cleanup, and API killed first with a worker still running.
 - The host binds to `127.0.0.1` only. Cloud, relay, and Tailscale access are out of scope.

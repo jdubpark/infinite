@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import {
   compactAssignments, finalEvidenceOf, isAwaitingExitMember, recordedLabel, resolveMissionChild, subtaskMetaLine, unlinkedChildText, workerTone,
 } from "../apps/mobile/src/features/board/mission-subtask-model.ts";
@@ -7,6 +8,8 @@ import { linearCheckedLine, linearIssueDescription, linearIssueLink } from "../a
 import { readUsageRollup, usageFigure, usageProvenance, usageRollupLines, type UsageTotalsView } from "../apps/mobile/src/features/teams/usage-model.ts";
 import type { MissionProgressMember, MissionProgressSnapshot, MissionSubtask } from "../apps/mobile/src/api/client.ts";
 import type { LinearTracking } from "../apps/mobile/src/features/teams/model.ts";
+import { MissionProgressService, projectMissionChild } from "../packages/host/src/mission-progress.js";
+import type { TeamRun } from "../packages/host/src/team-types.js";
 
 const totals = (cost: number, messages: number, pricing: Partial<UsageTotalsView["pricing"]> = {}): UsageTotalsView => ({
   cost, messages, pricing: { configured: 0, provider: 0, unknown: 0, ...pricing },
@@ -166,7 +169,7 @@ test("the phone assignment grouping lists every assignment once and links prior 
       const revisions = group.priorAttempts.map(item => item.revision);
       assert.deepEqual(revisions, [...revisions].sort((a, b) => a - b), where);
       if (!group.priorAttempts.length) continue;
-      for (const other of heads.filter(item => slotOf(item) === slotOf(group.member))) {
+      for (const other of heads.filter(item => item !== group.member && slotOf(item) === slotOf(group.member))) {
         assert.equal(isAwaitingExitMember(group.member) && !isAwaitingExitMember(other), false, `prior attempts attach to a worker that is not awaiting exit when one exists, ${where}`);
         if (isAwaitingExitMember(other) === isAwaitingExitMember(group.member)) assert.ok(other.revision <= group.member.revision, `prior attempts attach to the latest revision, ${where}`);
       }
@@ -214,6 +217,73 @@ test("a reported worker stays in the active list until the host confirms its exi
   assert.deepEqual(compactAssignments([confirmed, awaiting, replacement]).active.map(group => [group.member.memberId, group.priorAttempts.map(item => item.memberId)]), [
     ["m-reported-live", []], ["m-next", ["m-reported-confirmed"]],
   ]);
+});
+
+test("a replaced implementer in the host's projection reaches the phone as one live assignment with its prior attempt", async () => {
+  const missionId = "11111111-1111-4111-8111-111111111111";
+  const childRunId = randomUUID();
+  const replacedId = randomUUID();
+  const replacementId = randomUUID();
+  const replacementSession = randomUUID();
+  const run = {
+    id: childRunId,
+    projectId: "repo-api",
+    missionId,
+    revision: 2,
+    status: "implementing",
+    updatedAt: "2026-11-26T02:00:00.000Z",
+    tasks: [{ id: "task-api", revision: 2, memberId: replacementId }],
+    members: [
+      { runId: childRunId, memberId: replacedId, sessionId: randomUUID(), revision: 2, role: "implementer", taskId: "task-api", status: "stopped", exitConfirmedAt: "2026-11-26T01:55:00.000Z" },
+      { runId: childRunId, memberId: replacementId, sessionId: replacementSession, revision: 2, role: "implementer", taskId: "task-api", status: "running" },
+    ],
+    checks: [],
+  } as unknown as TeamRun;
+  const service = new MissionProgressService({
+    missions: {
+      progressSource: () => ({
+        id: missionId,
+        title: "Mission with replacement",
+        status: "working",
+        revision: 2,
+        updatedAt: "2026-11-26T02:00:00.000Z",
+        subtasks: [{ id: "api", title: "API", repoProjectId: "repo-api", status: "running", teamId: childRunId }],
+      }),
+    },
+    teams: { missionProgressChild: () => projectMissionChild(run, missionId, "repo-api") },
+    manager: {
+      meta: (sessionId: string) => ({
+        session: {
+          team: sessionId === replacementSession
+            ? { runId: childRunId, memberId: replacementId, revision: 2, role: "implementer", taskId: "task-api" }
+            : undefined,
+        },
+      }),
+      state: async () => ({ status: "running" }),
+    },
+  } as unknown as ConstructorParameters<typeof MissionProgressService>[0]);
+
+  const page = await service.read(missionId);
+  const snapshot = page.snapshot as unknown as MissionProgressSnapshot;
+  const resolved = resolveMissionChild(missionId, { id: "api", repoProjectId: "repo-api", teamId: childRunId }, snapshot);
+  assert.equal(resolved.kind, "linked");
+  if (resolved.kind !== "linked") return;
+  assert.equal(resolved.verifiedTeamId, childRunId);
+  const assignments = resolved.child.assignments;
+  assert.deepEqual(assignments.map(item => item.memberId).sort(), [replacedId, replacementId].sort());
+  const grouped = compactAssignments(assignments);
+  assert.deepEqual(grouped.active.map(group => [group.member.memberId, group.priorAttempts.map(item => item.memberId)]), [[replacementId, [replacedId]]]);
+  assert.deepEqual(grouped.finished, []);
+
+  const reviewer = member({ runId: childRunId, memberId: randomUUID(), sessionId: randomUUID(), revision: 2, role: "reviewer" });
+  const withReviewer = compactAssignments([...assignments, reviewer]);
+  assert.deepEqual(withReviewer.active.map(group => [group.member.memberId, group.priorAttempts.map(item => item.memberId)]), [
+    [replacementId, [replacedId]], [reviewer.memberId, []],
+  ]);
+  assert.deepEqual(withReviewer.finished, []);
+
+  assert.equal(resolveMissionChild(missionId, { id: "api", repoProjectId: "repo-api", teamId: randomUUID() }, snapshot).kind, "mismatched");
+  assert.equal(resolveMissionChild(missionId, { id: "api", repoProjectId: "repo-web", teamId: childRunId }, snapshot).kind, "mismatched");
 });
 
 test("the phone child resolution requires the mission, the repository and the recorded team to match", () => {

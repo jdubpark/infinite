@@ -22,16 +22,13 @@ cancels runs with the same roles and request rules as the host API, and
 records goal outcomes. It opens member sessions, and a member session links
 back to its team. The Mac app shows Teams only.
 
-A team opens on its summary in the phone app and in
-`infinite team watch`. Open decisions come first. The Jevcode summary follows,
-in the briefing order: the outcome, system shape, ranked **Review first** items
-with their priority and question, what changed, check evidence, guidance for
-agents, and gaps. System shape and guidance start collapsed on the
-phone. The phone puts the decisions and the summary on **Overview**, the plan
+A team opens on its **Overview** tab in the phone app. Open decisions come
+first. The Jevcode summary follows: the outcome, ranked **Review first** items
+with their priority and question, what changed, check evidence, and gaps.
+System shape and guidance for agents come last and start collapsed. The plan is
 on **Tasks**, the members on **Agents**, and blackboard entries and checks on
-**Activity**. In `infinite team watch`, `l` shows one agent's terminal screen
-and recent control events, the arrow keys or `n` and `p` step through the
-agents, and `s` returns to the summary. The summary is the
+**Activity**. `infinite team watch` opens the same team in the terminal (see
+[Start from a terminal](#start-from-a-terminal)). The summary is the
 briefing agent's reading of recorded activity. It is not completion or approval.
 
 A Team marked **ready for your review** has explicit reports for its current revision,
@@ -77,9 +74,14 @@ questions. `infinite team status TEAM_ID` prints that team's decisions and
 Jevcode summary, wrapped to the terminal width. Each open decision shows the
 `infinite team answer` command that answers it.
 
-`infinite team watch TEAM_ID [--logs | --board]` keeps that summary, blackboard
-entry inspector, or review log full screen and refreshes it every two seconds.
-The bottom line lists the keys for the current view:
+In an interactive terminal, `infinite team watch TEAM_ID` opens the team in the
+[native CLI workbench](cli.md#native-cli-workbench), on its board or, with
+`--logs`, on its live agents. The workbench has its own keys, which
+[cli.md](cli.md#native-cli-workbench) lists. With `INFINITE_LEGACY_TUI=1`,
+`infinite team watch TEAM_ID [--logs | --board]` uses the plain renderer
+instead. It keeps that summary, blackboard entry inspector, or review log full
+screen and refreshes it every two seconds. The bottom line lists the plain
+renderer's keys for the current view:
 
 | Key | Action |
 | --- | --- |
@@ -2127,8 +2129,9 @@ gets one direction for each steering message, in steering order. Each change
 is logged. The owner reads the record, or any past version of it, with
 `infinite goal record ID [--version N] [--json]` or `GET /api/goals/:id/record`.
 A standalone run gets its record at its first accepted plan. Goal cycle runs,
-mission subteams, and handoff runs have no record of their own. The relay does not
-carry the record or its corrections. Its assumptions, open questions, and derived
+mission subteams, and handoff runs have no record of their own. The relay carries a
+goal's record read and an owner's corrections (`GET` and `POST /api/goals/:id/record`),
+which the phone app uses. The `infinite goal record` command needs a direct pairing. Its assumptions, open questions, and derived
 criteria come from the intent check; see [Intent check](#intent-check).
 
 A record has one of two schema versions.
@@ -2208,8 +2211,8 @@ check and pin files to any criterion.
   with the ops in the file.
 - Relay: the create route is owner-only and already carries `criteria`, so a
   goal created over the relay can carry a metric criterion, its bound, `pins`
-  and `promote`. They are request fields. The record, its log and the
-  `pins.resolved` entry stay off the relay, and no view gains a field.
+  and `promote`. They are request fields. The relay carries the record only
+  through `GET` and `POST /api/goals/:id/record`, and no other view gains a field.
 
 With `extendMinutes` above 0, the host moves the deadline forward when it arrives,
 if the active team has a member with attention activity within the stall window
@@ -2456,7 +2459,7 @@ The sealed eval capsule of a run copies the goal context. Once a cycle pins the 
 
 Owner text lives in the sealed goal record, the pinned digest, the prompts and context files of later cycles, and the team views of a goal cycle, which show its pinned digest beside its success text. The reviewer's notes are sealed, and only the owner reads them in the permission decision log. The host never writes owner text to a log line, an event, or an error body. A statement that looks like a secret is refused with `400` and `objective-secret`, and the refusal does not repeat it.
 
-Creation criteria go in `criteria` on `POST /api/goals`: one to seven criteria, each with a statement, a check, and a threshold. Routine goals never take criteria. A create that carries criteria is refused with `409` and `objective-source-invalid` when its goal fields cannot build a record, and nothing is stored. A create without criteria still works without a record, as before. A goal created over the relay can carry criteria, as it already carries the success text and steering, because the create route is owner-only. The relay also carries team views, so a relay client can read a cycle's pinned digest there, as it already reads the success text. The record reads and corrections stay off the relay.
+Creation criteria go in `criteria` on `POST /api/goals`: one to seven criteria, each with a statement, a check, and a threshold. Routine goals never take criteria. A create that carries criteria is refused with `409` and `objective-source-invalid` when its goal fields cannot build a record, and nothing is stored. A create without criteria still works without a record, as before. A goal created over the relay can carry criteria, as it already carries the success text and steering, because the create route is owner-only. The relay also carries team views, so a relay client can read a cycle's pinned digest there, as it already reads the success text. The relay also carries the record read and an owner's corrections on `/api/goals/:id/record`.
 
 `POST /api/goals/:id/record` takes `{ requestId, version, ops }` from an owner device. A controller or viewer gets `403`. Four criterion ops are available; the two register ops are in [Assumption register](#assumption-register):
 
@@ -2532,7 +2535,7 @@ The launcher must end B1 by itself after 35 seconds, as it ends the capture read
 - Limits: 4 new assumptions per member attempt, 8 stances per assumption, 16 member assumptions, and 32 assumptions in the record, so one intent check's 16 items still fit. Proposals and stances stop at 300 log entries or 160 KiB of log, and at 24 KiB of capped record text, so intent checks and owner ops keep room.
 - A member assumption never enters the register digest, a prompt, the intent checker's context, or a receipt, and no owner op acts on it. Nobody adopts one yet, so it stays `unchecked` until a later slice adds adoption.
 
-**Owner results.** Two ops on `POST /api/goals/:id/record` record owner results. Only an owner device can send them, and the relay refuses the path. Both need `objective.register: "on"`, and otherwise answer `409` with `objective-register-off`.
+**Owner results.** Two ops on `POST /api/goals/:id/record` record owner results. Only an owner device can send them, over a direct connection or the relay. Both need `objective.register: "on"`, and otherwise answer `409` with `objective-register-off`.
 
 - `assumption.set` takes an `id` and a status, `verified` or `refuted`. The assumption must have an `owner` test and come from the intent check or the owner, or the op answers `409` with `objective-assumption-target`. The status is pinned, so no later receipt changes it.
 - `rating.record` takes a `subject` and a `score` from 1 to 5 in halves. It needs a reviewed cycle on the goal, or the op answers `409` with `objective-rating-no-head`. A subject that no active criterion or owner test of the intent check or the owner names answers `409` with `objective-rating-subject`. Each unpinned owner test on the subject from the intent check or the owner becomes `refuted` when the score is below its `below`, and `verified` otherwise. A member's assumption keeps its status. The entry stores the score, commit, and cycle even when no assumption changes.

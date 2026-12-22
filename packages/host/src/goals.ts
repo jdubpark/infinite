@@ -489,6 +489,7 @@ export class GoalService {
   }
   objectiveRecord(id: string, version?: number) { return goalObjectiveView(this.record(id), version); }
   relayStatus(id: string) { return relayStatus(this.record(id)); }
+  relayCalibration(id: string, evaluator: string) { return this.teams.relayCalibration({ owner: this.record(id), evaluator }); }
   metrics(id: string) {
     const { goal, metrics } = this.record(id);
     return goalMetricsRead(metrics, goal.cycles, this.config.projects.find(value => value.id === goal.projectId)?.team?.checks ?? []);

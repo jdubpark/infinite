@@ -7,11 +7,15 @@ import { OBJECTIVE_ERRORS } from "./objective-record.js";
 import type { ObjectiveErrorCode, ObjectiveRecordView } from "./objective-record.js";
 import { PINS_RESOLVED_OP } from "./objective-types.js";
 import type { GoalVerdictView } from "./verdict-view.js";
+import type { relayCalibration, relayStatus } from "./goal-relay-launch.js";
+import { relayProfileFields } from "./goal-relay-policy.js";
+import { ownedPathSchema } from "./schema-primitives.js";
 
 type GoalApi = { json<T = unknown>(path: string, body?: unknown, signal?: AbortSignal, headers?: Record<string, string>, method?: string): Promise<T> };
 type Options = Record<string, string | boolean>;
 
 export const GOAL_VERDICTS_USAGE = "Usage: infinite goal verdicts ID [--json]";
+export const GOAL_RELAY_USAGE = "Usage: infinite goal relay ID [--evaluator PATH] [--json]";
 
 export const GOAL_RECORD_USAGE = [
   "Usage: infinite goal record ID [--version N] [--json]",
@@ -241,7 +245,114 @@ async function handleVerdicts(positional: string[], options: Options, api: GoalA
   return true;
 }
 
+const relayReasons = new Map([
+  ["eligible", "Meets the relay conditions"],
+  ["already-used", "Relay already used in this goal revision"],
+  ["revoked", "Relay disabled or revoked"],
+  ["eligibility-changed", "Eligibility changed before start"],
+  ["profile-unavailable", "Owner-pinned metric profile unavailable"],
+  ["approval-unavailable", "Held-out approval unavailable"],
+  ["uncalibrated", "Calibration evidence insufficient"],
+  ["objective-unsupported", "Objective lacks a supported metric criterion"],
+  ["objective-changed", "Objective record changed"],
+  ["pins-unproven", "Protected evaluator or input pins unproven"],
+  ["evaluator-in-scope", "Protected evaluator or inputs within work scope"],
+  ["scope-changed", "Work scope changed"],
+  ["risk", "Task risk exceeds the relay limit or is unknown"],
+  ["experiment", "Search or experiment activity present"],
+  ["permission", "Permission activity present"],
+  ["repair", "Repair or recovery activity present"],
+  ["cycle-gap", "Consecutive reviewed cycles unavailable"],
+  ["revision-changed", "Goal revision changed"],
+  ["parent-changed", "Reviewed parent or base changed"],
+  ["baseline-changed", "Baseline changed between measurements"],
+  ["unreviewed", "Required review evidence unavailable"],
+  ["checks-unproven", "Required check receipts unproven"],
+  ["measurement-changed", "Measurement environment or profile changed"],
+  ["missing-observation", "Required metric observation missing"],
+  ["ambiguous-observation", "Metric observation ambiguous"],
+  ["stale-observation", "Metric observation stale"],
+  ["invalid-observation", "Metric observation invalid"],
+  ["target-met", "Metric target met"],
+  ["within-tolerance", "At least one cycle met the target or fell within tolerance"],
+  ["progress", "Metric has made progress beyond tolerance"],
+  ["isolation", "Required checkout or provider isolation unavailable"],
+  ["history", "Required history unavailable"],
+  ["review", "Independent review unavailable"],
+  ["authority", "Required authority could not be confirmed"],
+  ["context", "Required objective or separable context unavailable"],
+  ["evidence-unavailable", "Relay evidence unavailable"],
+  ["schedule-unknown", "Schedule eligibility unknown"],
+  ["owner-paused", "Owner paused the goal"],
+  ["repeated-failures", "Repeated failures"],
+  ["wait", "Goal waiting"],
+  ["stop", "Goal stopped"],
+]);
+const relayReason = (reason: string) => relayReasons.get(reason) ?? "Unrecognized relay reason";
+
+function relayStatusLines(view: ReturnType<typeof relayStatus>): string[] {
+  if (view.mode === "off") return ["Optimization relay is off for this goal."];
+  const lines = [
+    `Recorded optimization relay mode ${view.mode === "auto" ? "auto" : "shadow"}`,
+    `Eligible boundaries ${view.eligibleBoundaries} · applied ${view.applied} · simulated ${view.simulatedUses}`,
+  ];
+  for (const receipt of view.recent) {
+    const result = receipt.use === "applied" ? "clean handoff applied" : receipt.use === "simulated" ? "ordinary handoff (clean handoff simulated)" : "ordinary handoff";
+    lines.push(`Cycle ${receipt.cycle} · ${result} · ${relayReason(receipt.reason)}`);
+  }
+  if (view.pending) {
+    const { cycle, proposed, effective, reason, mode } = view.pending;
+    lines.push(`Pending cycle ${cycle} · ${mode === "shadow" ? "shadow" : "auto"} · proposed ${proposed === "clean" ? "clean" : "ordinary"} · planned ${effective === "clean" ? "clean" : "ordinary"} handoff · ${relayReason(reason)}`);
+  }
+  return lines;
+}
+
+function relayCalibrationLines(view: ReturnType<typeof relayCalibration>): string[] {
+  if (view.reason !== "observed") return [`Calibration unavailable. ${relayReason(view.reason)}.`];
+  if (!("measurements" in view) || view.measurements?.length !== 2 ||
+      !view.measurements.every(sample => Number.isFinite(sample.value)) || !Number.isFinite(view.observedDifference)) {
+    return ["Calibration unavailable. Observed measurements are invalid."];
+  }
+  const unit = relayProfileFields.shape.unit.safeParse(view.fields?.unit);
+  if (!unit.success) return ["Calibration unavailable. Observed metric unit is invalid."];
+  return [
+    "The host observed two measurements. The owner sets the tolerance, confirms determinism and approves held-out results separately.",
+    `Baseline measurements ${view.measurements.map(sample => `${sample.value} ${unit.data}`).join(", ")} · observed difference ${view.observedDifference} ${unit.data}`,
+  ];
+}
+
+async function handleRelay(positional: string[], options: Options, api: GoalApi): Promise<boolean> {
+  const [, goalId, ...rest] = positional;
+  const evaluator = options["--evaluator"];
+  if (!goalId || !UUID.safeParse(goalId.toLowerCase()).success || rest.length > 0 ||
+      Object.keys(options).some(name => !["--json", "--evaluator", "--client-config"].includes(name))) throw new Error(GOAL_RELAY_USAGE);
+  if (evaluator !== undefined && (typeof evaluator !== "string" || evaluator.startsWith("--") || clean(evaluator) !== evaluator || !ownedPathSchema.safeParse(evaluator).success)) {
+    throw new Error("Give --evaluator as a repository-relative path without glob syntax.");
+  }
+  const path = `/goals/${encodeURIComponent(goalId)}/relay`;
+  try {
+    if (evaluator !== undefined) {
+      const view = await api.json<ReturnType<typeof relayCalibration>>(`${path}/calibration?evaluator=${encodeURIComponent(evaluator)}`);
+      if (options["--json"] === true) console.log(JSON.stringify(view, null, 2));
+      else for (const line of relayCalibrationLines(view)) console.log(line);
+    } else {
+      const view = await api.json<ReturnType<typeof relayStatus>>(path);
+      if (options["--json"] === true) console.log(JSON.stringify(view, null, 2));
+      else for (const line of relayStatusLines(view)) console.log(line);
+    }
+  } catch (error) {
+    const { status, code } = faultOf(error);
+    if (status === 401 || status === 403) throw new Error("Relay inspection requires an owner device key.");
+    if (status === 404 && code === "goal-not-found") throw new Error("No goal has this ID.");
+    if (status === 404) throw new Error("This host has no goal relay inspection. Upgrade the host.");
+    if (status === 400) throw new Error("The host refused the relay query.");
+    throw new Error("The relay inspection could not be read from the host.");
+  }
+  return true;
+}
+
 export async function handleGoalClientCommand(positional: string[], options: Options, api: GoalApi): Promise<boolean> {
+  if (positional[0] === "relay") return handleRelay(positional, options, api);
   if (positional[0] === "verdicts") return handleVerdicts(positional, options, api);
   const form = formOf(positional);
   const goalId = positional[1];

@@ -98,6 +98,13 @@ test("a goal's checks report numbers that reach only the curve route", { timeout
     assert.equal(relay.body.applied, 0);
     assert.deepEqual(relay.body.recent.map((decision: { reason: string }) => decision.reason), ["profile-unavailable", "profile-unavailable"]);
     assert.ok(!JSON.stringify(goal).includes("profile-unavailable"));
+    const preview = `/goals/${goal.id}/relay/calibration?evaluator=check.mjs`;
+    const reply = await api.fetchApi(preview, "owner");
+    assert.equal(reply.status, 200);
+    assert.deepEqual(Object.keys(reply.body), ["reason"]);
+    assert.notEqual(reply.body.reason, "observed");
+    assert.equal((await api.fetchApi(preview + "&tolerance=0", "owner")).status, 400);
+    assert.equal((await api.fetchApi(`/goals/${goal.id}/relay/calibration?evaluator=../check.mjs`, "owner")).status, 400);
     const curve = await api.fetchApi(`/goals/${goal.id}/metrics`);
     assert.equal(curve.status, 200, JSON.stringify(curve.body));
     const view = curve.body as GoalMetricsView;
@@ -109,6 +116,7 @@ test("a goal's checks report numbers that reach only the curve route", { timeout
     assert.deepEqual([view.omittedSeries, view.omittedValues, view.dropped], [0, 0, 0]);
     for (const role of ["controller", "viewer"] as const) {
       assert.equal((await api.fetchApi(`/goals/${goal.id}/relay`, role)).status, 403);
+      assert.equal((await api.fetchApi(preview, role)).status, 403);
       const read = await api.fetchApi(`/goals/${goal.id}/metrics`, role);
       assert.equal(read.status, 200, `${role} reads the curve`);
       assert.deepEqual(read.body, view);

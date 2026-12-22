@@ -12,6 +12,8 @@ import { HttpError, type ClientApi as Api, type ClientConfig } from "./client-ap
 import { beginSourceUploadAttempt, writePrivateJsonFile, type SourceUploadAttempt } from "./source-upload-receipt.js";
 import { assertRoutingSupport, requestedRouting, ROUTING_AUTO_NOTE } from "./routing-cli.js";
 import { autonomyModeSchema } from "./autonomy.js";
+import { inferredProjectConfig, projectConfigSchema } from "./repo-init-config.js";
+import { assertPilotSupport, notePilotEnrollment, pilotPolicyPatch, PILOT_INIT_USAGE, PILOT_OPTIONS, enrollmentTeamSummary, requestedPilotSettings } from "./search-cli.js";
 import type { EntryPage } from "./evidence/blackboard.js";
 import type { EntryHead } from "./evidence/entry-types.js";
 import type { ProjectSourceStatus } from "./project-source.js";
@@ -25,8 +27,6 @@ import { tryLaunchTeamWatchTui } from "./tui-bridge.js";
 export { askForBrief };
 
 type Options = Record<string, string | boolean>;
-const commandSchema = z.object({ command: z.string().min(1).max(4096).refine(value => !value.includes("\0")), args: z.array(z.string().max(4096).refine(value => !value.includes("\0"))).max(64).default([]) }).strict();
-const projectConfigSchema = z.object({ setup: commandSchema.optional(), checks: z.array(commandSchema).max(8), establishChecks: z.literal(true).optional() }).strict();
 const REPO_INIT_TEAM_KEYS: ReadonlySet<string> = new Set(["setup", "checks", "establishChecks", "handoff", "delivery", "permissions"]);
 function carriedTeamSettings(team: unknown): Record<string, unknown> {
   if (typeof team !== "object" || team === null || Array.isArray(team)) return {};
@@ -122,12 +122,13 @@ export function inferProjectSource(root: string, option: string | undefined, bas
   }
 }
 
-export function requestedDelivery(root: string, options: Options, current: { revision: number; team?: { delivery?: TeamDelivery } }): TeamDelivery | undefined {
+export function requestedDelivery(root: string, options: Options, current: { revision: number; team?: { delivery?: TeamDelivery } }, preserveExisting = false): TeamDelivery | undefined {
   const mode = options["--delivery"] === undefined ? undefined : String(options["--delivery"]);
+  const retained = current.revision > 0 || preserveExisting ? current.team?.delivery : undefined;
   if (mode === undefined) {
     if (options["--merge-method"] !== undefined) throw new Error("--merge-method requires --delivery merge.");
     if (options["--repository"] !== undefined) throw new Error("--repository requires --delivery merge or pr.");
-    return current.revision > 0 ? current.team?.delivery : undefined;
+    return retained;
   }
   if (mode !== "merge" && mode !== "pr" && mode !== "review") throw new Error("--delivery must be merge, pr, or review.");
   if (mode === "review") {
@@ -137,7 +138,6 @@ export function requestedDelivery(root: string, options: Options, current: { rev
   }
   if (mode === "pr" && options["--merge-method"] !== undefined)
     throw new Error("--merge-method applies only to --delivery merge.");
-  const retained = current.revision > 0 ? current.team?.delivery : undefined;
   const repository = options["--repository"] === undefined ? retained?.repository ?? inferGitHubRepository(root) : String(options["--repository"]);
   const baseBranch = options["--base-branch"] === undefined ? retained?.baseBranch ?? inferBaseBranch(root) : String(options["--base-branch"]);
   if (mode === "pr") return teamDeliverySchema.parse({ mode, repository, baseBranch });
@@ -303,33 +303,6 @@ export function forgetBoundTeamProject(config: ClientConfig, configPath: string,
     if (bound === projectId) { delete mappings[key]; changed = true; }
   }
   if (changed) privateJson(file, mappings);
-}
-function commandArray(text: string, flag: string) {
-  let value: unknown;
-  try { value = JSON.parse(text); } catch { throw new Error(`${flag} must contain a JSON command array.`); }
-  if (!Array.isArray(value)) throw new Error(`${flag} must contain a JSON command array.`);
-  return value.map(item => commandSchema.parse(item));
-}
-function detectPackageManager(root: string, pkg: { packageManager?: unknown } | undefined): "pnpm" | "npm" | undefined {
-  const isFile = (name: string) => { try { return statSync(join(root, name)).isFile(); } catch { return false; } };
-  if (typeof pkg?.packageManager === "string" && pkg.packageManager.startsWith("pnpm@")) return "pnpm";
-  if (isFile("pnpm-lock.yaml")) return "pnpm";
-  if (isFile("package-lock.json") || isFile("npm-shrinkwrap.json")) return "npm";
-  return undefined;
-}
-function inferredProjectConfig(root: string, options: Options, allowUnconfiguredChecks = false) {
-  const pkgFile = join(root, "package.json");
-  let pkg: { packageManager?: unknown; scripts?: Record<string, unknown> } | undefined;
-  try { pkg = JSON.parse(readFileSync(pkgFile, "utf8")); } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error("package.json is unreadable; supply explicit setup and check JSON.");
-  }
-  const manager = detectPackageManager(root, pkg);
-  const inferredSetup = manager === "pnpm" ? [{ command: "pnpm", args: ["install", "--frozen-lockfile"] }] : manager === "npm" ? [{ command: "npm", args: ["ci"] }] : [];
-  const setup = options["--setup-json"] !== undefined ? commandArray(String(options["--setup-json"]), "--setup-json") : inferredSetup;
-  const checks = options["--check-json"] !== undefined ? commandArray(String(options["--check-json"]), "--check-json") : pkg?.scripts?.check ? [{ command: manager === "pnpm" ? "pnpm" : "npm", args: ["run", "check"] }] : [];
-  if (!checks.length && !allowUnconfiguredChecks) throw new Error("No package check script was found. Supply --check-json with a JSON array of command objects.");
-  if (setup.length > 1) throw new Error("--setup-json contains one setup command at most.");
-  return projectConfigSchema.parse({ ...(setup[0] ? { setup: setup[0] } : {}), checks, ...(!checks.length ? { establishChecks: true } : {}) });
 }
 function entryLine(head: EntryHead) {
   const parts = [String(head.seq), head.kind, `${head.author}/${head.authority}`, ...(head.taskId ? [`task ${head.taskId}`] : []), head.summary];
@@ -550,7 +523,8 @@ export async function handleTeamClientCommand(command: "repo" | "team", position
       console.log(JSON.stringify(result, null, 2));
       return true;
     }
-    if (positional[0] !== "init" || positional.length > 2) throw new Error("Usage: infinite repo init [DIRECTORY] [--project ID] [--source github|laptop] [--teamwork PATH|none] [--setup-json JSON] [--check-json JSON] [--delivery merge|pr|review] [--repository OWNER/REPO] [--base-branch BRANCH] [--merge-method squash|merge|rebase] [--linear-team UUID] [--linear-project UUID] [--autonomy supervised|autonomous]");
+    if (positional[0] !== "init" || positional.length > 2) throw new Error(`Usage: infinite repo init [DIRECTORY] [--project ID] [--source github|laptop] [--teamwork PATH|none] [--setup-json JSON] [--check-json JSON] [--delivery merge|pr|review] [--repository OWNER/REPO] [--base-branch BRANCH] [--merge-method squash|merge|rebase] [--linear-team UUID] [--linear-project UUID] [--autonomy supervised|autonomous] ${PILOT_INIT_USAGE}`);
+    const pilotChoice = requestedPilotSettings(options);
     const requestedDirectory = canonicalDirectory(positional[1] ?? process.cwd());
     const gitResult = gitRootOrNonGit(requestedDirectory);
     const defaultsPath = join(stateDir, "directory-defaults.json");
@@ -558,7 +532,7 @@ export async function handleTeamClientCommand(command: "repo" | "team", position
     const explicitLinearTeam = options["--linear-team"] === undefined ? undefined : z.uuid().parse(String(options["--linear-team"]));
     const explicitLinearProject = options["--linear-project"] === undefined ? undefined : z.uuid().parse(String(options["--linear-project"]));
     if ("nonGit" in gitResult) {
-      const unsupported = ["--project", "--source", "--teamwork", "--setup-json", "--check-json", "--handoff", "--request-id", "--delivery", "--repository", "--base-branch", "--merge-method", "--permissions", "--permission-scope", "--permission-limit", "--autonomy", "--routing", "--routing-value", "--routing-contributor", "--routing-points"].filter(flag => options[flag] !== undefined);
+      const unsupported = ["--project", "--source", "--teamwork", "--setup-json", "--check-json", "--handoff", "--request-id", "--delivery", "--repository", "--base-branch", "--merge-method", "--permissions", "--permission-scope", "--permission-limit", "--autonomy", "--routing", "--routing-value", "--routing-contributor", "--routing-points", ...PILOT_OPTIONS].filter(flag => options[flag] !== undefined);
       if (unsupported.length) throw new Error(`This directory is not a Git repository, so ${unsupported.join(", ")} cannot be used here. Run repo init in a Git repository for enrollment, or use only --linear-team and --linear-project to save directory defaults.`);
       if (!explicitLinearTeam && explicitLinearProject && !inheritedDefault?.teamId)
         throw new Error("--linear-project requires --linear-team or an inherited directory Linear team.");
@@ -581,20 +555,21 @@ export async function handleTeamClientCommand(command: "repo" | "team", position
     if (status) throw new Error("Repository must be clean before onboarding. Commit or remove tracked and untracked changes first.");
     const head = inspectSourceHead(root);
     const sourceRevision = head.commit || "unborn";
-    const repoConfig = inferredProjectConfig(root, options, !head.commit && options["--check-json"] === undefined);
+    const allowUnconfiguredChecks = !head.commit && options["--check-json"] === undefined;
+    const initialRepoConfig = pilotChoice ? undefined : inferredProjectConfig(root, options, allowUnconfiguredChecks);
     let requestId = z.uuid().parse(String(options["--request-id"] ?? randomUUID()));
     const linearTeam = explicitLinearTeam;
     const linearProject = explicitLinearProject;
-    const handoff = String(options["--handoff"] ?? "auto");
-    if (handoff !== "auto" && handoff !== "off") throw new Error("--handoff must be auto or off.");
+    const handoffOption = options["--handoff"];
+    if (handoffOption !== undefined && handoffOption !== "auto" && handoffOption !== "off") throw new Error("--handoff must be auto or off.");
     const autonomyOption = options["--autonomy"] === undefined ? undefined : autonomyModeSchema.safeParse(String(options["--autonomy"]));
     if (autonomyOption && !autonomyOption.success) throw new Error("--autonomy must be supervised or autonomous.");
-    const autonomy = autonomyOption?.data;
     const routingChoice = requestedRouting(options);
     const me = await api.json<any>("/me");
     if (me.teams?.repoEnrollment !== 1) throw new Error("This host does not support repository enrollment. Upgrade the host before running repo init.");
-    if (autonomy && me.teams?.autonomyMode !== 1) throw new Error("This host does not support autonomy modes. Upgrade the host before using --autonomy.");
+    if (autonomyOption && me.teams?.autonomyMode !== 1) throw new Error("This host does not support autonomy modes. Upgrade the host before using --autonomy.");
     assertRoutingSupport(routingChoice, me);
+    assertPilotSupport(pilotChoice, me);
     const mappings = readPrivateJson(mappingsPath, {}) as Record<string, unknown>;
     const key = `${config.origin}\n${root}`;
     const stored = mappings[key];
@@ -607,16 +582,20 @@ export async function handleTeamClientCommand(command: "repo" | "team", position
     const target = await api.json<any>(`/projects/${selected}/team`);
     if (!target.hostSetup?.ready) throw new Error(`Host team configuration is incomplete: ${clean((target.hostSetup?.missing ?? ["teams.workspaceDir"]).join(", "))}. Configure the host before enrolling a repository.`);
     const detail = await api.json<any>(`/projects/${selected}`);
+    const preserve = Boolean(pilotChoice && target.team);
+    const handoff = handoffOption ?? (preserve ? target.team.handoff : "auto");
+    const autonomy = autonomyOption?.data ?? (preserve && target.revision === 0 && me.teams?.autonomyMode === 1 ? target.autonomy : undefined);
+    const repoConfig = initialRepoConfig ?? inferredProjectConfig(root, options, allowUnconfiguredChecks, preserve ? target.team : undefined);
     const sourceKind = explicitProject ? "project" : localSource ? "local" : (stored as { source?: string } | undefined)?.source ?? "project";
     const preserveTargetChecks = Boolean(repoConfig.establishChecks && target.team?.checks?.length);
     const projectConfig = projectConfigSchema.parse(preserveTargetChecks
       ? { ...(options["--setup-json"] !== undefined ? (repoConfig.setup ? { setup: repoConfig.setup } : {}) : target.team.setup ? { setup: target.team.setup } : {}), checks: target.team.checks }
       : repoConfig);
-    const delivery = requestedDelivery(root, options, target);
+    const delivery = requestedDelivery(root, options, target, preserve);
     const permissionMode = options["--permissions"];
     if (permissionMode !== undefined && permissionMode !== "coordinator" && permissionMode !== "off")
       throw new Error("--permissions must be coordinator or off.");
-    const defaultCoordinatorPermissions = permissionMode === undefined && target.revision === 0 && target.team?.permissions === undefined;
+    const defaultCoordinatorPermissions = !pilotChoice && permissionMode === undefined && target.revision === 0 && target.team?.permissions === undefined;
     const configureCoordinatorPermissions = permissionMode === "coordinator" || defaultCoordinatorPermissions;
     if (permissionMode !== "coordinator" && (options["--permission-scope"] !== undefined || options["--permission-limit"] !== undefined))
       throw new Error("Permission scope and limit require --permissions coordinator.");
@@ -649,14 +628,15 @@ export async function handleTeamClientCommand(command: "repo" | "team", position
         throw new Error(`The source snapshot is not applied (${reason}). No team configuration was written. After the project is safe to apply, run infinite sync --apply --project ${selected}, then rerun the same repo init command. Do not force apply over cloud changes.`);
       }
     }
-    const uploadSource = sourceKind === "local" && !detail.sync?.appliedManifest && sourceReceipt?.state !== "confirmed";
+    const updateSource = !preserve || options["--source"] !== undefined || options["--base-branch"] !== undefined;
+    const uploadSource = updateSource && sourceKind === "local" && !detail.sync?.appliedManifest && sourceReceipt?.state !== "confirmed";
     if (uploadSource && detail.sync?.pendingGeneration) throw new Error("The cloud project has a pending sync generation. Resolve it before capturing local source.");
     if (uploadSource) {
       const state = readSyncState(join(dirname(configPath), "sync", `${selected}.json`));
       if (state && syncServiceRunning(state) && state.origin === config.origin && state.root === root)
         throw new Error("Continuous sync is active for this checkout. Stop it before one-time team source capture.");
     }
-    const rootDefault = nearestDirectoryDefault(defaultsPath, root);
+    const rootDefault = preserve && !linearTeam && !linearProject ? undefined : nearestDirectoryDefault(defaultsPath, root);
     const targetLinear = target.linear?.teamId ? { teamId: target.linear.teamId, ...(target.linear.projectId ? { projectId: target.linear.projectId } : {}) } : undefined;
     let effectiveLinear = targetLinear;
     let linearDefaultsFrom: string | undefined;
@@ -675,10 +655,10 @@ export async function handleTeamClientCommand(command: "repo" | "team", position
     }
     const sendLinear = Boolean(linearTeam || linearProject || (!targetLinear && rootDefault));
     const sourceSupported = me.teams?.projectSource === 1;
-    const enrolledSource: ProjectSource = sourceSupported ? projectSource : { mode: "laptop" };
+    const enrolledSource: ProjectSource | undefined = updateSource ? (sourceSupported ? projectSource : { mode: "laptop" }) : target.source;
     const routing = routingChoice ? { ...(target.team?.routing ?? {}), ...routingChoice } : undefined;
     const permissionOptOut = permissionMode === "off" && me.permissions?.onboardingCoverage === 1;
-    const body: Record<string, any> = { requestId, revision: target.revision, team: { ...carriedTeamSettings(target.team), ...projectConfig, handoff, ...(delivery ? { delivery } : {}), ...(permissions ? { permissions } : {}), ...(routing ? { routing } : {}) }, ...(sourceSupported ? { source: projectSource } : {}), ...(sendLinear && effectiveLinear ? { linear: effectiveLinear } : {}), ...(teamwork !== undefined ? { teamwork } : {}), ...(autonomy ? { autonomy } : {}), ...(permissionOptOut ? { permissionOptOut: true } : {}) };
+    const body: Record<string, any> = { requestId, revision: target.revision, team: { ...carriedTeamSettings(target.team), ...projectConfig, ...(handoff !== undefined ? { handoff } : {}), ...(delivery ? { delivery } : {}), ...(permissions ? { permissions } : {}), ...(routing ? { routing } : {}), ...pilotPolicyPatch(target.team, pilotChoice) }, ...(sourceSupported && enrolledSource ? { source: enrolledSource } : {}), ...(sendLinear && effectiveLinear ? { linear: effectiveLinear } : {}), ...(teamwork !== undefined ? { teamwork } : {}), ...(autonomy ? { autonomy } : {}), ...(permissionOptOut ? { permissionOptOut: true } : {}) };
     const linearIntent = (request: Record<string, any>) => request.linear === undefined ? targetLinear ?? null : request.linear;
     const teamworkIntent = (request: Record<string, any>) => request.teamwork === undefined ? target.teamwork ?? null : request.teamwork;
     requestId = body.requestId = resumePendingIntent(receiptsPath, `${key}:repo-init:`, `/projects/${selected}/team`, prior => JSON.stringify(prior.team) === JSON.stringify(body.team) && JSON.stringify(prior.source) === JSON.stringify(body.source) && JSON.stringify(linearIntent(prior)) === JSON.stringify(linearIntent(body)) && JSON.stringify(teamworkIntent(prior)) === JSON.stringify(teamworkIntent(body)) && prior.autonomy === body.autonomy && prior.permissionOptOut === body.permissionOptOut, requestId, options["--request-id"] !== undefined, rawArgs);
@@ -725,7 +705,7 @@ export async function handleTeamClientCommand(command: "repo" | "team", position
     const saved = await postMutation(api, receiptsPath, `${key}:repo-init:${requestId}`, `/projects/${selected}/team`, body, "PUT", !uploadSource);
     const agentLine = onboardingPermissionLine(saved?.permissionAgent);
     if (agentLine) process.stderr.write(`[Infinite] ${agentLine}\n`);
-    if (sourceSupported && projectSource.mode === "github") {
+    if (sourceSupported && updateSource && projectSource.mode === "github") {
       const syncStateFile = join(dirname(configPath), "sync", `${selected}.json`);
       try {
         const syncState = readSyncState(syncStateFile);
@@ -750,9 +730,10 @@ export async function handleTeamClientCommand(command: "repo" | "team", position
     }
     if (explicitProject || uploadSource) { config.projectId = selected; privateJson(configPath, config); }
     const sourceSnapshot = uploadSource && !head.commit ? "empty cloud baseline" : uploadSource ? `local commit ${head.commit}` : detail.sync?.appliedManifest ? "existing cloud checkout retained" : "configured project checkout";
-    console.log(JSON.stringify({ kind: "repository", id: selected, name: clean(output.name), path: clean(output.path), team: output.team, linear: output.linear, teamwork: output.teamwork, revision: output.revision, execution: output.execution, autonomy: output.autonomy, autonomySource: output.autonomySource, autonomyReady: output.autonomyReady, autonomyReason: output.autonomyReason, evaluatorOverlaps: output.evaluatorOverlaps, projectSource: enrolledSource, ...(linearDefaultsFrom ? { linearDefaultsFrom } : {}), source: sourceSnapshot }, null, 2));
+    console.log(JSON.stringify({ kind: "repository", id: selected, name: clean(output.name), path: clean(output.path), team: enrollmentTeamSummary(output.team), linear: output.linear, teamwork: output.teamwork, revision: output.revision, execution: output.execution, autonomy: output.autonomy, autonomySource: output.autonomySource, autonomyReady: output.autonomyReady, autonomyReason: output.autonomyReason, evaluatorOverlaps: output.evaluatorOverlaps, projectSource: enrolledSource, ...(linearDefaultsFrom ? { linearDefaultsFrom } : {}), source: sourceSnapshot }, null, 2));
     if (output.evaluatorOverlaps?.length) console.error(`Warning: an evaluator profile whose model an implementer or an escalation also uses never assesses a cycle with that model's work: ${clean(output.evaluatorOverlaps.join(", "))}.`);
     if (routingChoice?.mode === "auto") console.error(ROUTING_AUTO_NOTE);
+    await notePilotEnrollment(pilotChoice, selected, api);
     return true;
   }
   const [subcommand, id, ...rest] = positional;

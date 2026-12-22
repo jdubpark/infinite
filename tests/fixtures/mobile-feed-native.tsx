@@ -4,6 +4,15 @@ export { View as KeyboardAvoidingView } from "./mobile-permissions-native";
 
 export const useSafeAreaInsets = () => ({ top: 0, bottom: 0, left: 0, right: 0 });
 export const Alert = { alert() {} };
+export const maxSpeechInputLength = 4000;
+export const getAvailableVoicesAsync = async () => [];
+export function speak(text: string, options: { onStart(): void }) {
+  document.body.dataset.speech = text;
+  options.onStart();
+}
+export async function stop() {
+  delete document.body.dataset.speech;
+}
 export default "svg";
 export const Path = "path";
 export const Circle = "circle";

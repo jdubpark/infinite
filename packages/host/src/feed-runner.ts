@@ -16,13 +16,18 @@ import type { FeedVoice } from "./feed-voice.js";
 import { responseText } from "./summary.js";
 import type { Config } from "./types.js";
 
+export type FeedTurnMessage = Pick<FeedPostView, "id" | "authorId" | "authority" | "stance" | "body" | "decision">
+  & Partial<Pick<FeedPostView, "sourceKey" | "linkedEntity">> & {
+  author: Pick<FeedProfile, "handle">;
+};
+
 export interface FeedAgentTurnInput {
   actor: FeedProfile;
-  thread: FeedPostView[];
+  thread: FeedTurnMessage[];
   topic?: string;
   stance: FeedStance;
   signal: AbortSignal;
-  suggest?: boolean;
+  purpose: "debate" | "suggestion" | "space";
 }
 
 export interface FeedAgentTurn {
@@ -45,7 +50,7 @@ export interface FeedPostWriteInput {
 export interface FeedAgentTurnRunner {
   readonly runtime: "llm" | "reactor";
   readonly model?: string;
-  validateInput?(input: FeedAgentTurnInput): void;
+  validateInput?(input: FeedAgentTurnInput | string): void;
   run(input: FeedAgentTurnInput): Promise<FeedAgentTurn>;
   validatePost?(input: FeedPostWriteInput): void;
   writePost?(input: FeedPostWriteInput, signal: AbortSignal): Promise<number[]>;
@@ -208,6 +213,16 @@ const SECRET_ASSIGNMENT = new RegExp(
   `(?:[A-Za-z0-9_]*(?:password|passwd|secret|token|credential|api[_-]?key)[A-Za-z0-9_]*|${CREDENTIAL_VARIABLES.join("|")})["']?\\s*=(?![=>])\\s*\\S`, "i");
 const TOKEN_COUNT = /\b(?:max|min|num|total|input|output|prompt|completion|context|thinking)(?:_[a-z]+)*_tokens["']?\s*=\s*\d+(?![\w-]|\.\w)/gi;
 
+export function discussionTerms(topic: string) {
+  const words = topic.toLowerCase().match(/[a-z]{4,}/g) ?? [];
+  const ignored = new Set(["when", "what", "that", "with", "this", "about", "from", "should", "would", "have"]);
+  const terms = new Set(words.filter(word => !ignored.has(word)).map(word => word.replace(/ies$/, "y").replace(/s$/, "")));
+  return (text: string) => {
+    const lower = text.toLowerCase().replace(/ies\b/g, "y");
+    return [...terms].filter(term => lower.includes(term)).length;
+  };
+}
+
 export function sensitiveFeedText(text: string): boolean {
   return /\bbearer\s+\S+|\b(?:api[_-]?key|password|access[_-]?token)["']?\s*[:=]\s*\S+/i.test(text)
     || SECRET_ASSIGNMENT.test(text.replace(TOKEN_COUNT, " ")) || /\bfile:\S/i.test(text)
@@ -224,7 +239,7 @@ export function unsafeOpportunityText(text: string): boolean {
 export const FEED_QUESTION_KEY = "question:";
 export const FEED_ANSWER_KEY = "answer:";
 
-export function refuseSensitiveContext(thread: FeedPostView[], topic?: string): void {
+export function refuseSensitiveContext(thread: FeedTurnMessage[], topic?: string): void {
   if (thread.some(post => post.decision || post.sourceKey?.startsWith(FEED_QUESTION_KEY))) throw new Error("Owner decisions are excluded from debate");
   if (sensitiveFeedText(topic ?? "") || thread.some(post => sensitiveFeedText(post.body)))
     throw new Error("Sensitive feed input");
@@ -242,12 +257,25 @@ export const feedReactorLines = {
 export class TelemetryReactorRunner implements FeedAgentTurnRunner {
   readonly runtime = "reactor";
 
-  async run({ actor, thread, topic, stance, signal }: FeedAgentTurnInput): Promise<FeedAgentTurn> {
+  async run({ actor, thread, topic, stance, signal, purpose }: FeedAgentTurnInput): Promise<FeedAgentTurn> {
     signal.throwIfAborted();
     refuseSensitiveContext(thread, topic);
     const target = thread.at(-1);
     const seed = createHash("sha256").update(JSON.stringify([actor.id, target?.id, topic, stance, thread.length])).digest();
     const takes = feedPersonas.find(persona => persona.handle === actor.handle)?.takes ?? feedReactorLines.takes;
+    if (purpose === "space") {
+      const prompt = target?.authority === "owner-direction" ? target.body : !target ? topic : undefined;
+      const previous = feedPersonas.find(persona => persona.handle === target?.author.handle);
+      const lead = prompt ? `"${excerpt(prompt, 96)}" ` : previous ? `${previous.displayName}, ` : "";
+      const lines = takes.map(line => line.replace(/ #\w+$/, ""));
+      const unused = lines.filter(line => !thread.some(message => message.body.includes(line)));
+      const choices = unused.length ? unused : lines;
+      const score = discussionTerms([topic, target?.body].join(" "));
+      const relevant = Math.max(...choices.map(score));
+      const best = choices.filter(line => score(line) === relevant);
+      const body = lead + best[seed[0] % best.length];
+      return { body, stance, likes: [], follows: [] };
+    }
     const other = target && target.authorId !== actor.id ? target : undefined;
     const challenge = stance === "challenge" || stance === "escalate";
     const quote = other && challenge && seed[1] % 2 === 0 ? other.id : undefined;
@@ -361,6 +389,16 @@ export function feedPostInstructions(voice: FeedVoice): string {
   ].join(" ");
 }
 
+const spaceInstructions = [
+  instructions,
+  "Speak aloud in a live discussion. Give just your public contribution, one or two conversational sentences under 210 characters.",
+  "Answer the latest question or build on a specific point another speaker made. If you open, take a position on the topic.",
+  "Do not repeat the question, narrate actions, include private reasoning, use markup, hashtags or handles.",
+  "Return null for quotePostId and empty arrays for likes and follows.",
+].join(" ");
+
+const prompts = { debate: instructions, suggestion: suggestionInstructions, space: spaceInstructions };
+
 type HttpFeedConfig = { apiKeyFile: string; model: string; baseUrl: string };
 
 export class HttpFeedRunner implements FeedAgentTurnRunner {
@@ -376,8 +414,10 @@ export class HttpFeedRunner implements FeedAgentTurnRunner {
     if (!this.#key || /\s/.test(this.#key)) throw new Error("Invalid feed key");
   }
 
-  validateInput({ actor, thread, topic, stance }: FeedAgentTurnInput) {
-    if (findSecret({ actor, thread, topic, stance }, { token: this.#key, url: "" })) throw new Error("Sensitive feed input");
+  validateInput(input: FeedAgentTurnInput | string) {
+    const content = typeof input === "string" ? input :
+      { actor: input.actor, thread: input.thread, topic: input.topic, stance: input.stance };
+    if (findSecret(content, { token: this.#key, url: "" })) throw new Error("Sensitive feed input");
   }
 
   async run(turnInput: FeedAgentTurnInput): Promise<FeedAgentTurn> {
@@ -394,9 +434,9 @@ export class HttpFeedRunner implements FeedAgentTurnRunner {
       actor: { handle: actor.handle, role: actor.role, bio: actor.origin === "swarm-persona" ? actor.bio : undefined },
       thread: posts, topic: topic?.slice(0, FEED_MAX_POST_LENGTH), stance,
     };
-    const value = await this.respond(turnInput.suggest ? suggestionInstructions : instructions, input,
-      turnInput.suggest ? suggestionFormat : format, 600, signal);
-    const proposal = turnInput.suggest ? suggestedTurn.safeParse(value).data : undefined;
+    const suggest = turnInput.purpose === "suggestion";
+    const value = await this.respond(prompts[turnInput.purpose], input, suggest ? suggestionFormat : format, 600, signal);
+    const proposal = suggest ? suggestedTurn.safeParse(value).data : undefined;
     const turn = proposal ?? responseSchema.parse(value);
     const others = posts.filter(post => post.authorId !== actor.id);
     const ids = new Set(others.map(post => post.id));
@@ -404,7 +444,8 @@ export class HttpFeedRunner implements FeedAgentTurnRunner {
     const body = plainPunctuation(turn.body).trim();
     if (turn.quotePostId && !ids.has(turn.quotePostId) || turn.likes.some(id => !ids.has(id)) ||
         turn.follows.some(id => !authors.has(id)) || sensitiveFeedText(turn.body) || findSecret(turn, { token: this.#key, url: "" }) ||
-        !body || body.length > FEED_MAX_POST_LENGTH || sensitiveFeedText(body) || findSecret(body, { token: this.#key, url: "" }) || stockProse(body))
+        !body || body.length > FEED_MAX_POST_LENGTH || sensitiveFeedText(body) || findSecret(body, { token: this.#key, url: "" }) ||
+        turnInput.purpose !== "space" && stockProse(body))
       throw new Error("Invalid feed response");
     return {
       body, stance: turn.stance,

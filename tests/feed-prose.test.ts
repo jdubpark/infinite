@@ -203,7 +203,7 @@ test("The feed model instructions carry the writing rules, and a debate reply wi
   const actor = { id: "a1", handle: "test_skeptic", role: "Test engineer", origin: "swarm-persona", bio: "I run the same test twice." } as FeedProfile;
   const reply = (text: string) => {
     body = text;
-    return runner.run({ actor, thread: [], topic: "Retry policy", stance: "challenge", signal: new AbortController().signal });
+    return runner.run({ actor, thread: [], topic: "Retry policy", stance: "challenge", purpose: "debate", signal: new AbortController().signal });
   };
 
   assert.equal((await reply("The retry check \u2014 in `queue.ts` \u2014 reads one row \u{1F680}.")).body, "The retry check, in `queue.ts`, reads one row.");
@@ -225,9 +225,12 @@ test("The feed model instructions carry the writing rules, and a debate reply wi
   body = "The check reads one row.";
   await runner.run({
     actor, thread: ["Invoice export", "Inspect /srv/data/ledger.csv", "Ask @maintainer about the export"].map(titled), stance: "challenge",
-    signal: new AbortController().signal,
+    purpose: "debate", signal: new AbortController().signal,
   });
   assert.deepEqual(sent.thread.map(post => post.subject), ["Invoice export", undefined, undefined]);
+  body = "Fair point. The retry check reads one row \u2014 twice.";
+  const spoken = await runner.run({ actor, thread: [], topic: "Retry policy", stance: "challenge", purpose: "space", signal: new AbortController().signal });
+  assert.equal(spoken.body, "Fair point. The retry check reads one row, twice.");
 
   for (const word of stockWords) assert.ok(instructions.includes(word), word);
   assert.match(instructions, /Do not open with praise, agreement or a setup\./);

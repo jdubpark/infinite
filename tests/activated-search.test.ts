@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { cpSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { configurationModule, configurationProjector } from "../packages/host/src/configuration-store.js";
@@ -11,68 +10,22 @@ import { outcomeModule, readOutcome } from "../packages/host/src/outcome-store.j
 import { RoutingRecorder } from "../packages/host/src/routing-recorder.js";
 import { markPeriodEnded, registerRouting, taskDecisions } from "../packages/host/src/routing-store.js";
 import { SearchProjects } from "../packages/host/src/search-projects.js";
-import { SpriteChecks } from "../packages/host/src/sprites/check-run.js";
-import type { SpritesService } from "../packages/host/src/sprites/service.js";
 import type { TeamMember, TeamReport } from "../packages/host/src/team-types.js";
 import { bindSearchGoal } from "./fixtures/search-goal.js";
+import { searchSprites } from "./fixtures/search-sprites.js";
 import { allEvents, openStore } from "./fixtures/team-event-store.js";
 import { schedulerFixture } from "./fixtures/team-scheduler.js";
 import { waitFor } from "./helpers.js";
-import { fixture as spriteFixture } from "./sprite-launch-fake.js";
 import { git, independentDeliveryLineup as lineup } from "./team-fixture.js";
 
-async function spriteGates(t: TestContext, projectId: string) {
-  const fake = await spriteFixture(t);
-  await fake.host.gate.refresh();
-  const host = { ...fake.host, golden: fake.golden, config: { ...fake.config, members: { projects: [projectId], roles: [] } } };
-  const sprites = { ...host, checks: new SpriteChecks(host), bindMembers() {} } as unknown as SpritesService;
-  const image = join(fake.dir, "image"), bundle = join(fake.dir, "source.bundle");
-  const output = randomUUID();
-  const forks: string[] = [];
-  let cwd = image;
-  git(fake.dir, "init", "-q", image);
-  fake.state.onFork = name => {
-    forks.push(name);
-    cwd = join(fake.dir, name);
-    cpSync(image, cwd, { recursive: true });
-  };
-  fake.state.streamExit = ({ argv }, bytes) => {
-    if (argv.at(-2) === "seed") {
-      writeFileSync(bundle, bytes);
-      git(cwd, "fetch", "--no-tags", "--", bundle, argv.at(-1)!);
-      git(cwd, "checkout", "--force", "--detach", "FETCH_HEAD");
-    } else if (argv[1] === "gate.cjs") {
-      assert.deepEqual(argv, ["node", "gate.cjs"]);
-      const env = { ...process.env, GATE_LOG: join(cwd, ".git", "executions") };
-      const result = spawnSync(process.execPath, ["gate.cjs"], { cwd, env });
-      assert.ok(result.status === 0 || result.status === 1, result.stderr.toString());
-      return result.status;
-    }
-    return 0;
-  };
-  fake.state.execStdout = ({ argv }) => argv.includes("rev-parse") ? git(cwd, "rev-parse", "HEAD")
-    : argv.includes("status") ? git(cwd, "status", "--porcelain") : "";
-  fake.state.streamOutput = ({ argv }) => argv[1] === "gate.cjs" ? { stderr: output } : {};
-  return { sprites, output, verify(commits: unknown[]) {
-    assert.equal(new Set(forks).size, 3);
-    assert.deepEqual(forks.map(name => readFileSync(join(fake.dir, name, ".git", "executions"), "utf8").trim()), commits);
-    for (const name of forks) {
-      const record = host.ledger.get(name)!;
-      assert.deepEqual([record.owner.kind, record.state, fake.sprites.has(name)], ["check", "deleted", false]);
-    }
-  } };
-}
-
 test("Live search reserves the fourth routed start and integrates a challenger after the champion fails", t => replay(t, "host"));
-test("Live search checks the base and each candidate in a fresh Sprite and integrates the passing challenger", t => replay(t, "sprite"));
+test("Live search checks mixed host and Sprite candidates in fresh Sprites and integrates the passing challenger", t => replay(t, "sprite"));
 
 async function replay(t: TestContext, backend: "host" | "sprite") {
   const f = schedulerFixture();
   const { config } = f, project = config.projects[0]!, source = project.path;
-  const remote = backend === "sprite" ? await spriteGates(t, project.id) : undefined;
-  if (remote) config.sprites = remote.sprites.config;
   const executions = join(dirname(source), "executions");
-  const check = { command: remote ? "node" : process.execPath, args: ["gate.cjs"] };
+  const check = { command: backend === "sprite" ? "node" : process.execPath, args: ["gate.cjs"] };
   writeFileSync(join(source, "value"), "base");
   writeFileSync(join(source, "gate.cjs"), `
     const fs = require("node:fs");
@@ -90,6 +43,7 @@ async function replay(t: TestContext, backend: "host" | "sprite") {
   project.team = { checks: [check], routing: { mode: "auto", maxExploreShare: 0 }, objective: { intentCheck: "off" },
     search: { mode: "live", start: "after-fail", attempts: 2, share: 0.25 } };
 
+  const remote = backend === "sprite" ? await searchSprites(t, f) : undefined;
   const store = openStore(f, f.key), events = new EventOutbox(store);
   store.register(configurationModule());
   events.registerProjector(configurationProjector());
@@ -126,7 +80,9 @@ async function replay(t: TestContext, backend: "host" | "sprite") {
   }
   function submit(member: TeamMember, value: string) {
     assert.ok(f.launches.some(launch => launch.requestId === member.sessionId && launch.provider === member.provider));
-    writeFileSync(join(member.cwd, member.taskId!), value);
+    const cwd = remote?.workspace(member) ?? member.cwd;
+    assert.equal(git(cwd, "rev-parse", "HEAD"), member.baseCommit);
+    writeFileSync(join(cwd, member.taskId!), value);
     report(member, { kind: "result", summary: `Set ${member.taskId} to ${value}.` });
   }
 
@@ -188,6 +144,9 @@ async function replay(t: TestContext, backend: "host" | "sprite") {
   assert.ok(markers.every(event => event.taskId === task.id && event.data.searchId === searchId && event.data.mode === "live"));
   const captured = markers.filter(event => event.kind === "search.captured").map(event => event.data.commit);
   if (remote) {
+    assert.deepEqual([champion.provider, challenger.provider].sort(), ["claude", "codex"]);
+    const guest = champion.provider === "claude" ? champion : challenger;
+    assert.ok(guest.sprite?.collected, "The host must collect the Sprite worker's Git tree before gating its candidate.");
     assert.equal(existsSync(executions), false, "The host must never execute a Sprite gate.");
     remote.verify([base, ...captured]);
     assert.ok(!JSON.stringify([history, f.readRecord("team", id), f.launches]).includes(remote.output));

@@ -75,7 +75,7 @@ function withBrokenStore(fn: (store: EvidenceStore) => void): void {
 }
 
 const runOf = (lineup: TeamLineup, routing: TeamRunRouting | undefined, id = "run-1", projectId = "rehearsal") =>
-  ({ id, revision: 1, projectId, lineup, routing, tasks: [], members: [], events: [] }) as unknown as TeamRun;
+  ({ id, createdAt: NOW, revision: 1, projectId, lineup, routing, tasks: [], members: [], events: [] }) as unknown as TeamRun;
 const taskOf = (id: string, extra: Record<string, unknown> = {}) =>
   ({ id, title: id, instructions: "do it", paths: PATHS, dependsOn: [], revision: 1, status: "pending", ...extra }) as unknown as TeamTask;
 const startOf = (run: TeamRun, task: TeamTask, extra: Partial<RouterStart> = {}): RouterStart =>

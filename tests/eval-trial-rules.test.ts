@@ -2,8 +2,6 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   configRef,
-  endingOfBlock,
-  endingOfReport,
   gradeOf,
   isolationLabel,
   nextSlot,
@@ -83,14 +81,6 @@ test("every ending grades as the design says", () => {
 
   const empty = gradeOf({ ...base, ending: "graded", expected: [], report: parsed({}), guard: "passed" });
   assert.equal(empty.resolved, false, "a task with no expected cases never resolves");
-
-  assert.equal(endingOfBlock("missing-agent-report"), "no-result", "a member that exits without a report is no-result");
-  assert.equal(endingOfBlock("unknown-code"), "void-host", "an unknown block code is a host void");
-  assert.equal(endingOfBlock("task-scope-violation"), "scope-violation");
-  assert.equal(endingOfBlock("halted"), "void-owner");
-  assert.equal(endingOfReport("escalate"), "escalated");
-  assert.equal(endingOfReport("question"), "question");
-  assert.equal(endingOfReport("blocked"), "blocked");
 });
 
 test("the restore set takes tests and grading paths from the reference", () => {

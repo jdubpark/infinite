@@ -154,16 +154,4 @@ test("wire schemas omit optional fields cleanly and reject explicit undefined va
   const entryId = randomUUID();
   assert.equal(exactOptionalSchema.safeParse({ entryId, state: "pending" }).success, true);
   assert.equal(exactOptionalSchema.safeParse({ entryId, state: "pending", at: undefined }).success, false);
-  assert.equal(looseOptionalSchema.safeParse({ entryId, state: "pending", at: undefined }).success, true);
-  assert.equal(partialPendingSchema.safeParse({ entryId: undefined }).success, true);
-  assert.equal(nestedLooseOptionalSchema.safeParse({ entryId, state: "pending", nested: { entryId, state: "pending", at: undefined } }).success, true);
-  assert.equal(arrayLooseOptionalSchema.safeParse({ entryId, state: "pending", items: [{ entryId, state: "pending", at: undefined }] }).success, true);
-  assert.equal(nullableLooseOptionalSchema.safeParse({ entryId, state: "pending", at: undefined }).success, true);
-  assert.equal(readonlyLooseOptionalSchema.safeParse({ entryId, state: "pending", at: undefined }).success, true);
-  assert.equal(transformedSchema.safeParse(entryId).success, true);
-  assert.equal(defaultedSchema.safeParse(undefined).success, true);
-  assert.equal(looseObjectSchema.safeParse({ entryId, state: "pending", extra: undefined }).success, true);
-  assert.equal(catchallOptionalSchema.safeParse({ entryId, state: "pending", extra: { entryId, state: "pending", at: undefined } }).success, true);
-  assert.equal(cleanPipeSchema.safeParse(entryId).success, true);
-  assert.equal(optionalInputPipeSchema.safeParse(entryId).success, true);
 });

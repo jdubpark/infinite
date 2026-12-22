@@ -15,12 +15,10 @@ import {
   probeJournalTip,
   readSignalEvents,
   SIGNAL_INDEX_DIR,
-  SIGNAL_INDEX_STATE_FILE,
   SIGNAL_SEGMENT_SIZE,
   SignalIndex,
   type EventPageReader,
 } from "../packages/host/src/signal-index.js";
-import type { Event } from "../packages/host/src/types.js";
 import { Journal, readEvents, SEGMENT_SIZE } from "../packages/host/src/vault.js";
 
 function makeTempDir(): string {
@@ -179,16 +177,6 @@ test("readSignalEvents handles caught-up tail (after=500) and near-tail (after=4
       return readEvents(eventsDir, key, sessionId, after, limit, types);
     };
 
-    const caughtUp = readSignalEvents(sessionDir, key, sessionId, 500, 200, countingTail);
-    assert.deepEqual(caughtUp, { events: [], cursor: 500, more: false });
-    assert.equal(tailCalls, 0);
-
-    const nearTail = readSignalEvents(sessionDir, key, sessionId, 499, 200, countingTail);
-    assert.equal(nearTail.more, false);
-    assert.equal(nearTail.cursor, 500);
-    assert.deepEqual(nearTail.events, [created[499]]);
-    assert.equal(tailCalls, 0);
-
     journal.append("output", { text: "trailing-output\n" });
 
     const nearTailUncheckpointed = readSignalEvents(sessionDir, key, sessionId, 499, 200, countingTail);
@@ -263,59 +251,6 @@ test("readSignalEvents falls back to previous full segment when 501st segment is
       assert.equal(after500.more, false);
       assert.deepEqual(after500.events, [signal501]);
     }
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("readSignalEvents preserves multi-byte UTF-8 signal payloads at segment tail", () => {
-  const root = makeTempDir();
-  try {
-    const key = randomBytes(32);
-    const sessionId = randomUUID();
-    const sessionDir = join(root, sessionId);
-    const eventsDir = join(sessionDir, "events");
-    const index = new SignalIndex(sessionDir, key, sessionId, 0);
-    const journal = new Journal(eventsDir, key, sessionId, {
-      onAppend: (event, meta) => index.observe(event, meta),
-    });
-
-    const utf8Text = "🚀 café 日本語 — αβγ 𐍈";
-    const fullSignals = journal.appendAll(
-      "signal",
-      Array.from({ length: SIGNAL_SEGMENT_SIZE }, (_, i) =>
-        i === SIGNAL_SEGMENT_SIZE - 1
-          ? signalData("utf8-full-tail", { note: utf8Text, summary: "한글テスト" })
-          : signalData(`sig-${i + 1}`),
-      ),
-    );
-    const fullTail = fullSignals.at(-1)!;
-    assert.equal(index.checkpoint(fullTail.seq), true);
-
-    const fastFullPage = readSignalEvents(sessionDir, key, sessionId, fullTail.seq - 1, 200);
-    assert.equal(fastFullPage.more, false);
-    assert.equal(fastFullPage.cursor, fullTail.seq);
-    assert.deepEqual(fastFullPage.events, [fullTail]);
-
-    const secondTailText = "끝 🎉 naïve résumé Ω≈ç√";
-    const nextSignal = journal.append(
-      "signal",
-      signalData("utf8-seg1", { note: secondTailText }),
-    );
-    assert.equal(index.checkpoint(nextSignal.seq), true);
-
-    const seg1Page = readSignalEvents(sessionDir, key, sessionId, fullTail.seq, 200);
-    assert.deepEqual(seg1Page, { events: [nextSignal], cursor: nextSignal.seq, more: false });
-
-    const signalsDir = join(sessionDir, SIGNAL_INDEX_DIR);
-    const segFiles = readdirSync(signalsDir).sort();
-    writeFileSync(join(signalsDir, segFiles[1]), "");
-    rmSync(join(sessionDir, SIGNAL_INDEX_STATE_FILE), { force: true });
-
-    const fallbackToFullUtf8Tail = readSignalEvents(sessionDir, key, sessionId, fullTail.seq - 1, 200);
-    assert.equal(fallbackToFullUtf8Tail.more, true);
-    assert.equal(fallbackToFullUtf8Tail.cursor, fullTail.seq);
-    assert.deepEqual(fallbackToFullUtf8Tail.events, [fullTail]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

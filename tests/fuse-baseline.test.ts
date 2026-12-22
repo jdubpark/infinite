@@ -181,28 +181,14 @@ test("an oversized baseline is unreadable", () => {
   });
 });
 
-test("the intent checker is a counted launch role", () => {
-  withDirectory((directory) => {
+test("the intent checker and the evaluator are counted launch roles", () => {
+  for (const role of ["intent-checker", "evaluator"] as const) withDirectory((directory) => {
     const key = randomBytes(32);
     const file = join(directory, BASELINE_FILE);
-    const value = baseline({ seq: 2, launches: [{ ...launch("L2", "a", now - minute), role: "intent-checker" }] });
+    const value = baseline({ seq: 2, launches: [{ ...launch("L2", "a", now - minute), role }] });
 
     assert.equal(writeBaseline(file, key, value), true);
     assert.deepEqual(readBaseline(file, key), value);
-    assert.equal(EXEMPT_ROLES.has("intent-checker"), false);
-  });
-});
-
-test("the evaluator launches under the fuse", () => {
-  withDirectory((directory) => {
-    const key = randomBytes(32);
-    const file = join(directory, BASELINE_FILE);
-    const evaluator: FuseLaunchRecord = { ...launch("E1", "a", now - minute), role: "evaluator" };
-    const value = baseline({ seq: 2, launches: [evaluator] });
-    assert.equal(writeBaseline(file, key, value), true);
-    const read = readBaseline(file, key);
-    assert.equal(read?.launches.length, 1);
-    assert.equal(read?.launches[0]?.role, "evaluator");
-    assert.equal(read?.launches[0]?.state, "admitted");
+    assert.equal(EXEMPT_ROLES.has(role), false);
   });
 });

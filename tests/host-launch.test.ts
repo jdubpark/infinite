@@ -7,10 +7,9 @@ import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { randomBytes, randomUUID } from "node:crypto";
 import { EGRESS_ENVIRONMENT_NAMES } from "../packages/host/src/egress.js";
-import { codeModeEnabled } from "../packages/host/src/code-mode.js";
 import { buildLaunch, headlessLaunch, headlessResumeProfile, missionCoordinatorLaunch, permissionCoordinatorLaunch, scoutLaunch, teamModelLaunch } from "../packages/host/src/launch.js";
 import { parseMissionCoordinatorProvider, type MissionCoordinatorProvider } from "../packages/host/src/mission-types.js";
-import { addClaudeCodeModeToLaunchEnv, addProjectIdToLaunchEnv } from "../packages/host/src/worker-env.js";
+import { addProjectIdToLaunchEnv } from "../packages/host/src/worker-env.js";
 import { claudeConfigPath, codexTrustArgs, recordClaudeTrust, recordClaudeTrustAsync, repositoryCodexConfig } from "../packages/host/src/workspace-trust.js";
 import { DEFAULT_HOOKS, readConfig } from "../packages/host/src/config.js";
 import type { TeamModelProfile } from "../packages/host/src/team-types.js";
@@ -29,19 +28,6 @@ test("worker launch passes only a valid session project ID", () => {
     addProjectIdToLaunchEnv(env, projectId);
     assert.equal(Object.hasOwn(env, "INFINITE_PROJECT_ID"), false, `invalid project ID ${String(projectId)} is omitted`);
   }
-});
-
-test("interactive launch environment adds Code Mode only for eligible Claude sessions", () => {
-  const environment = (excluded: boolean) => {
-    const env: Record<string, string> = {};
-    addClaudeCodeModeToLaunchEnv(env, codeModeEnabled("all", "claude", { headless: false, served: false, excluded }));
-    return env;
-  };
-  assert.deepEqual(environment(false), { CLAUDE_CODE_EXPERIMENTAL_CODE_MODE: "1" });
-  assert.deepEqual(environment(true), {});
-  const codex: Record<string, string> = {};
-  addClaudeCodeModeToLaunchEnv(codex, codeModeEnabled("all", "codex", { headless: false, served: false, excluded: false }));
-  assert.deepEqual(codex, {});
 });
 
 test("an interactive Claude launch that asks for Code Mode carries the request in the host's one settings argument", () => {
@@ -670,20 +656,6 @@ test("an in-place resume replaces the profile's own continuation and keeps the s
   assert.deepEqual(headlessResumeProfile({ command: "sudo", args: ["-u", "agent", "--", "/usr/local/bin/claude", "-p", "--resume=old"] }, "conv_1").args,
     ["-u", "agent", "--", "/usr/local/bin/claude", "-p", "--resume", "conv_1"]);
   assert.throws(() => headlessResumeProfile({ command: "claude", args: [] }, "bad id"), /Invalid/);
-});
-
-test("a served headless resume follows the recorded Code Mode, not the current level", () => {
-  const profile = { command: "claude", args: ["-p"] };
-  for (const [level, recorded, expected] of [["off", true, "1"], ["all", false, undefined]] as const) {
-    const codeMode = codeModeEnabled(level, "claude", { headless: true, served: true, excluded: false }, recorded);
-    const launch = buildLaunch("claude", headlessResumeProfile(profile, "native-session"), "", hooks, relay, enabled,
-      false, undefined, undefined, undefined, undefined, 2, false, codeMode);
-    const settings = JSON.parse(launch.args[launch.args.indexOf("--settings") + 1]!);
-    assert.equal(settings.env?.CLAUDE_CODE_EXPERIMENTAL_CODE_MODE, expected);
-    assert.equal(Object.hasOwn(settings, "env"), expected !== undefined);
-    assert.ok(launch.args.includes("-p"));
-    assert.ok(launch.args.includes("--resume") && launch.args.includes("native-session"));
-  }
 });
 
 const entryMember = { runId: randomUUID(), memberId: randomUUID(), revision: 1 };

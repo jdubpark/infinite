@@ -127,14 +127,6 @@ export class TeamSearchRuntime {
     return this.policyFor(run).mode !== "off";
   }
 
-  hasOpenSearch(run: TeamRun, memberId?: string): boolean {
-    return Boolean(run.searches?.some(item => isOpen(item) && (memberId === undefined || item.contestants.some(c => c.memberId === memberId))));
-  }
-
-  isOpenMember(run: TeamRun, memberId: string): boolean {
-    return this.findOpenMemberSearch(run, memberId) !== undefined;
-  }
-
   findMemberSearch(run: TeamRun, memberId: string, mode?: SearchState["mode"]): SearchState | undefined {
     return run.searches?.find(
       item => (mode === undefined || item.mode === mode) && item.contestants.some(c => c.memberId === memberId),

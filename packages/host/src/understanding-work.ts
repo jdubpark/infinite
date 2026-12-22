@@ -972,7 +972,7 @@ function mapSnapshot(components: KnowledgeComponent[]): string | null {
 
 function sourceFingerprint(value: unknown): string { return createHash("sha256").update(JSON.stringify(value)).digest("hex"); }
 
-function narrativeKey(workId: string, baseCommit: string | null, headCommit: string | null): string {
+export function narrativeKey(workId: string, baseCommit: string | null, headCommit: string | null): string {
   return createHash("sha256").update(JSON.stringify([workId, baseCommit, headCommit])).digest("hex");
 }
 

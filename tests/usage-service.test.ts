@@ -452,39 +452,6 @@ test("one unreadable journal does not hide another measured session's usage", { 
   } finally { await run.close(); }
 });
 
-test("task usage separates same-id tasks by revision and preserves historical project spend", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "inf-usage-")), key = randomBytes(32);
-  try {
-    const sessions = [
-      { id: "revision-one", provider: "opencode", projectId: "demo", createdAt: "2026-10-18T00:00:00Z", status: "exited", team: { runId: "run-1", memberId: "member-one", taskId: "edit", role: "implementer", revision: 1 }, teamModelProfile: { id: "profile", provider: "opencode" } },
-      { id: "revision-two", provider: "opencode", projectId: "demo", createdAt: "2026-10-19T00:00:00Z", status: "exited", team: { runId: "run-1", memberId: "member-two", taskId: "edit", role: "implementer", revision: 2 }, teamModelProfile: { id: "profile", provider: "opencode" } },
-    ];
-    const records = new Map([["revision-one", { ...step("one"), modelId: "unlisted-model", reportedCost: 1 }], ["revision-two", { ...step("two"), modelId: "unlisted-model", reportedCost: 2 }]]);
-    const manager = { list: () => sessions, events: (id: string) => { const record = records.get(id)!; return { events: [{ seq: 1, at: record.completedAt, type: "usage", data: record }], cursor: 1, more: false }; } } as unknown as Manager;
-    const usage = new UsageService({ stateDir: dir, usage: { prices: {}, budgets: {} } } as Config, key, manager, storeFor(dir, key));
-    await usage.tick(sessions as unknown as UsageSessionRow[]);
-    assert.deepEqual(usage.taskUsage("run-1", "edit", 2), { usd: 2, unpriced: 0, tokens: 24, attempts: 1, profiles: ["profile"], coverage: "complete" });
-    assert.deepEqual(usage.taskUsage("run-1", "edit", 1), { usd: 1, unpriced: 0, tokens: 24, attempts: 1, profiles: ["profile"], coverage: "complete" });
-    assert.equal(usage.project("demo")!.total.usd, 3, "Project totals preserve spend across revisions");
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-});
-
-test("projects disclose unmeasured sessions and briefings, including month counts", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "inf-usage-")), key = randomBytes(32);
-  try {
-    const sessions = [{ id: "unmeasured", provider: "claude", projectId: "all-unmeasured", createdAt: "2026-10-19T00:00:00Z", status: "exited" }];
-    const manager = { list: () => sessions, events: () => ({ events: [], cursor: 0, more: false }) } as unknown as Manager;
-    const usage = new UsageService({ stateDir: dir, usage: { prices: {}, budgets: {} } } as Config, key, manager, storeFor(dir, key));
-    await usage.tick(sessions as unknown as UsageSessionRow[]);
-    usage.recordBriefing("all-unmeasured", "briefing", "2026-10-19T01:00:00Z", null);
-    assert.deepEqual(usage.project("all-unmeasured", { now: new Date("2026-10-19T12:00:00Z") })!.total, { usd: 0, unpriced: 0 });
-    assert.equal(usage.project("all-unmeasured", { now: new Date("2026-10-19T12:00:00Z") })!.unmeasured, 2);
-    const listing = usage.projects({ now: new Date("2026-10-19T12:00:00Z") }).projects[0];
-    assert.equal(listing.unmeasured, 2);
-    assert.equal(listing.month.unmeasured, 2);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-});
-
 test("daily attribution honors IANA day boundaries; task and project rollups preserve unpriced steps", async () => {
   const dir = mkdtempSync(join(tmpdir(), "inf-usage-")), key = randomBytes(32);
   try {

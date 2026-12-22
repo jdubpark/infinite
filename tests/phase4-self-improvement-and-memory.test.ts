@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { generateKeyPairSync, randomBytes, randomUUID, sign } from "node:crypto";
+import { generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,13 +9,9 @@ import { profileIdentityKey, promptVersion } from "../packages/host/src/config-i
 import { configurationModule } from "../packages/host/src/configuration-store.js";
 import { priorCells, writePriors } from "../packages/host/src/eval-priors.js";
 import { evalCorpusModule } from "../packages/host/src/eval-store.js";
-import { TrialJobs } from "../packages/host/src/eval-trial-jobs.js";
-import { TrialPump, type TrialTeams } from "../packages/host/src/eval-trial-pump.js";
-import { configRef, TRIAL_HARNESS_VERSION } from "../packages/host/src/eval-trial-rules.js";
-import { evalTrialsModule, finishTrial, insertTrial, startTrial, type JobTrialRow } from "../packages/host/src/eval-trial-store.js";
-import type { EvalIdentity } from "../packages/host/src/eval-identity.js";
-import type { Grader } from "../packages/host/src/eval-grader.js";
-import type { ReplayPrior, TrialConfiguration, TrialGrade } from "../packages/host/src/eval-types.js";
+import { configRef } from "../packages/host/src/eval-trial-rules.js";
+import { evalTrialsModule, type JobTrialRow } from "../packages/host/src/eval-trial-store.js";
+import type { ReplayPrior, TrialConfiguration } from "../packages/host/src/eval-types.js";
 import { EvidenceStore, evidenceDatabasePath } from "../packages/host/src/evidence/store.js";
 import type { EvidenceTx } from "../packages/host/src/evidence/types.js";
 import { recordHindsight, recordHindsightFromScan, recordHindsightSignals } from "../packages/host/src/hindsight-signal.js";
@@ -48,7 +44,7 @@ import { decideAutoStart, evaluateStart, startFrame, type RouterStart } from "..
 import { pinRouting } from "../packages/host/src/routing-policy.js";
 import { posterior, REPLAY_PRIOR_MASS, type CurrentConfig, type RoutingTarget } from "../packages/host/src/routing-posterior.js";
 import { insertDecision, routingModule, taskDecisions } from "../packages/host/src/routing-store.js";
-import type { RoutingEvidenceRow, TeamRunRouting } from "../packages/host/src/routing-types.js";
+import type { RoutingEvidenceRow } from "../packages/host/src/routing-types.js";
 import { teamContext, teamPrompt } from "../packages/host/src/team-prompts.js";
 import type { TeamLineup, TeamModelProfile, TeamRun, TeamTask } from "../packages/host/src/team-types.js";
 import type { Config } from "../packages/host/src/types.js";
@@ -444,131 +440,6 @@ test("UsageService.providerSpend ignores out-of-window drain-incomplete sessions
     assert.equal(day5Spend.tokens.input + day5Spend.tokens.output, 300);
     assert.ok(day5Spend.usd > 0);
   }
-});
-
-test("TrialPump.sweep waits when cost lookup reports complete: false before TRIAL_COST_WAIT_MS and finalizes after complete or timeout", async t => {
-  const dir = withTempDir(t, "infinite-phase4-pump-");
-  let clockMs = Date.parse("2026-11-15T12:00:00.000Z");
-  const now = () => new Date(clockMs).toISOString();
-  const store = new EvidenceStore({ databasePath: evidenceDatabasePath(join(dir, "state")), vaultKey: randomBytes(32) });
-  store.register(evalCorpusModule(store, now));
-  store.register(evalTrialsModule(store, now));
-  t.after(() => store.close());
-
-  const profile: TeamModelProfile = { id: "claude-strong", label: "Claude", provider: "claude", model: "claude-opus-5-5", effort: "high", tier: "strong" };
-  const lineup: TeamLineup = { coordinator: profile, integrator: profile, reviewer: profile, implementers: [profile], escalations: [], fallbacks: [] };
-  const config = {
-    projects: [{ id: "proj-pump", name: "proj-pump", path: "/srv/unused", source: { mode: "github", repository: "example/app" }, team: { eval: { mine: true, focusedTest: { command: "node", args: ["--test"] }, reportFormat: "junit", trialsPerDay: 10 } } }],
-    stateDir: join(dir, "state"), runDir: join(dir, "runs"), keyFile: join(dir, "vault.key"), maxSessions: 8,
-    eval: {
-      grader: { prefix: { command: "/usr/bin/sudo", args: ["-n"] }, root: "/var/lib/infinite-grader/root" },
-      member: { prefix: { command: "/usr/bin/sudo", args: ["-n"] }, root: "/var/lib/infinite-eval", agents: { claude: { command: "claude", args: [] } } },
-    },
-    teams: { workspaceDir: join(dir, "workspaces"), lineup },
-  } as unknown as Config;
-
-  const removed: string[] = [];
-  let incompleteCompleteFlag = false;
-  const lookups: Record<string, { usd: number; tokens: number; complete: boolean } | undefined> = {
-    "sess-incomplete": { usd: 0.4, tokens: 80, complete: false },
-    "sess-timeout": { usd: 0.3, tokens: 60, complete: false },
-    "sess-none": undefined,
-  };
-
-  const teams: TrialTeams = {
-    createForReplay: async () => { throw new Error("unused"); },
-    replayState: async () => undefined,
-    endReplay: async () => undefined,
-    forgetReplay: async () => true,
-    replayIds: () => [],
-    providerLimits: () => [],
-  } as unknown as TrialTeams;
-
-  const jobs = new TrialJobs({ store, config, now });
-  const pump = new TrialPump({
-    config,
-    store,
-    jobs,
-    grader: { clean: async () => true } as unknown as Grader,
-    identity: { probe: async () => ({ state: "ready", uid: 1, storage: true, fetch: "refused" }), receive: async () => "failed", prepare: async () => "failed", check: async () => "failed", teamPrefix: () => undefined, setupPrefix: () => undefined, stop: async () => true, clean: async () => true, scrub: async () => true } as unknown as EvalIdentity,
-    teams: () => teams,
-    sessions: { list: async () => [], remove: async (id: string) => { removed.push(id); } } as never,
-    cost: sessionId => {
-      if (sessionId === "sess-incomplete") return { usd: 0.4, tokens: 80, complete: incompleteCompleteFlag };
-      return lookups[sessionId];
-    },
-    source: { mirrorPath: () => join(dir, "mirror.git"), status: () => ({ mode: "github", repository: "example/app", baseBranch: "main" }) as never },
-    hostLoad: { held: () => undefined },
-    halt: () => ({ check: () => ({ state: "clear" as const }) }),
-    graderProbe: async () => ({ state: "ready", storage: true, version: 2, uid: 5002 }),
-    now,
-  });
-
-  const endedTwoHoursAgo = new Date(clockMs - 2 * 3_600_000).toISOString();
-  store.write(tx => {
-    tx.run(
-      "INSERT INTO eval_tasks (task_id, origin, run_id, member_id, project_ref, state, material, base, material_bytes, "
-      + "captured_at, checked_at, payload, group_id, area_ref, validated_at) "
-      + "VALUES (?, 'captured', 'run-1', ?, ?, 'valid', 'stored', 'proven', 0, ?, ?, ?, 'run:run-1', 'host', ?)",
-      "t1", "member-1", tx.index("project", "proj-pump"), endedTwoHoursAgo, endedTwoHoursAgo, tx.seal("eval_tasks", "t1", { projectId: "proj-pump" }), endedTwoHoursAgo,
-    );
-  });
-  const configuration: TrialConfiguration = { profile, guidance: "as-of-base", knowledge: "none" };
-  const createdJob = jobs.create("proj-pump", {
-    kind: "baseline",
-    configurations: [configuration],
-    limits: { maxTrials: 10, maxWallMinutes: 600 },
-  }, randomUUID());
-  assert.ok("job" in createdJob, "the baseline job is created");
-  const jobId = createdJob.job.jobId;
-  const voidGrade: TrialGrade = { ending: "void-host", expectedPassed: null, expectedTotal: 0, guardPassed: null, resolved: false, overwritten: 0, diff: null, isolation: "none" };
-  let trialIncomplete = "";
-  let trialTimeout = "";
-  let trialNone = "";
-  store.write(tx => {
-    const insertAndFinish = (slot: number, sessionId: string) => {
-      const trialId = randomUUID();
-      insertTrial(tx, {
-        trialId,
-        jobId,
-        taskId: "t1",
-        configRef: configRef(configuration),
-        harness: TRIAL_HARNESS_VERSION,
-        slot,
-        attempt: 0,
-        projectId: "proj-pump",
-        configuration,
-        keepDays: 365,
-      }, endedTwoHoursAgo);
-      startTrial(tx, trialId, endedTwoHoursAgo);
-      finishTrial(tx, trialId, { grade: voidGrade, configId: null, profileEpoch: null, sessionId, patchKeepDays: 90 }, endedTwoHoursAgo);
-      return trialId;
-    };
-    trialIncomplete = insertAndFinish(0, "sess-incomplete");
-    trialTimeout = insertAndFinish(1, "sess-timeout");
-    trialNone = insertAndFinish(2, "sess-none");
-  });
-
-  await pump.sweep();
-  assert.deepEqual(removed, ["sess-none"], "only unmeasured undefined session is removed at 2h");
-  const readCost = (trialId: string) => store.read(db => db.get<{ session_id: string | null; cost: string | null; spent_usd: number | null; tokens: number | null }>("SELECT session_id, cost, spent_usd, tokens FROM eval_trials WHERE trial_id = ?", trialId));
-  assert.equal(readCost(trialIncomplete)?.session_id, "sess-incomplete");
-  assert.equal(readCost(trialTimeout)?.session_id, "sess-timeout");
-  assert.equal(readCost(trialNone)?.cost, "none");
-
-  incompleteCompleteFlag = true;
-  await pump.sweep();
-  assert.ok(removed.includes("sess-incomplete"), "session with complete: true sweeps immediately");
-  assert.equal(readCost(trialIncomplete)?.cost, "complete");
-  assert.equal(readCost(trialIncomplete)?.spent_usd, 0.4);
-  assert.equal(readCost(trialTimeout)?.session_id, "sess-timeout", "still-incomplete session continues waiting");
-
-  clockMs += 23 * 3_600_000;
-  await pump.sweep();
-  assert.ok(removed.includes("sess-timeout"), "session still partial after TRIAL_COST_WAIT_MS sweeps as partial");
-  assert.equal(readCost(trialTimeout)?.cost, "partial");
-  assert.equal(readCost(trialTimeout)?.spent_usd, 0.3);
-  assert.equal(readCost(trialTimeout)?.tokens, 60);
 });
 
 const { privateKey: memPrivateKey, publicKey: memPublicKey } = generateKeyPairSync("ed25519");

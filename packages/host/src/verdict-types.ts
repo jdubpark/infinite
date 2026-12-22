@@ -1,11 +1,9 @@
 import { z } from "zod";
 import {
   ASSESSED_STATES,
-  COMPOSED_STATES,
   CRITERIA_LABEL_BYTES,
   CRITERIA_ROWS_MAX,
   ID_RE,
-  criteriaRowSchema,
   criteriaRowsSchema,
   criteriaRowsText,
   type AssessedState,
@@ -14,7 +12,6 @@ import {
 } from "./schema-primitives.js";
 
 export {
-  criteriaRowSchema,
   criteriaRowsSchema,
   criteriaRowsText,
   type AssessedState,
@@ -57,17 +54,3 @@ export type RunAssessment = {
   result: AssessedState; evaluatorResult?: AssessedState; reason?: VerdictReason;
   counts: VerdictCounts; criteria: { id: string; state: ComposedState }[]; at: string;
 };
-
-const countSchema = z.number().int().min(0).max(L.criteria);
-export const runAssessmentSchema: z.ZodType<RunAssessment> = z.object({
-  verdictId: z.uuid(),
-  revision: z.number().int().min(1),
-  head: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i),
-  kind: z.enum(["reviewed", "no-change"]),
-  result: z.enum(ASSESSED_STATES),
-  evaluatorResult: z.enum(ASSESSED_STATES).optional(),
-  reason: z.enum(["no-independent-evaluator", "evaluator-unavailable", "record-unavailable", "context-too-large"]).optional(),
-  counts: z.object({ met: countSchema, notMet: countSchema, inconclusive: countSchema, pendingOwner: countSchema }).strict(),
-  criteria: z.array(z.object({ id: z.string().regex(ID_RE), state: z.enum(COMPOSED_STATES) }).strict()).max(L.criteria),
-  at: z.iso.datetime(),
-}).strict();

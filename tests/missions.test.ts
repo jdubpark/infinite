@@ -521,29 +521,30 @@ test("a forwarded child decision retains its selection mode in messages, prompt 
   } finally { h.close(); }
 });
 
+const nearLimitBlocker = {
+  cause: { status: "observed", detail: "The required API route is absent." },
+  issueRefs: ["TASK-123"],
+  sourceRefs: ["packages/host/src/server.ts@abc123"],
+  attemptedFixes: [{ fix: "Inspected route registration.", outcome: "No matching route exists." }],
+  proposedRecovery: "Implement the route, then recheck its caller.",
+  prevention: "Confirm the upstream interface before dispatching dependent work.",
+  validationEvidence: [
+    { sourceRef: "packages/host/src/server.ts", observation: "界".repeat(1000) },
+    { sourceRef: "packages/host/src/server.ts", observation: "界".repeat(1000) },
+    { sourceRef: "packages/host/src/server.ts", observation: "界".repeat(1000) },
+  ],
+};
+
 test("a later mission coordinator attempt receives and durably records blocked subteam evidence", { timeout: 60000 }, async () => {
-  const h = scripted();
+  const h = scripted(), blocker = nearLimitBlocker;
   try {
+    const bytes = Buffer.byteLength(JSON.stringify(blocker), "utf8");
+    assert.ok(bytes > 9 * 1024 && bytes < 12 * 1024, "the fixture is a near-limit blocker that the schema accepts");
+    assert.equal(teamReportSchema.safeParse({ kind: "blocked", summary: "The API route is absent.", blocker }).success, true);
     const mission = await h.create("Repair the API, then update its client.");
     await h.report(1, { kind: "dispatch", summary: "Start the API work first.", subtasks: [plan("api", "api")] });
     const started = await until(() => h.get(mission.id), value => Boolean(teamOf(value, "api")));
     const teamId = teamOf(started, "api")!;
-    const blocker = {
-      cause: { status: "observed", detail: "The required API route is absent." },
-      issueRefs: ["TASK-123"],
-      sourceRefs: ["packages/host/src/server.ts@abc123"],
-      attemptedFixes: [{ fix: "Inspected route registration.", outcome: "No matching route exists." }],
-      proposedRecovery: "Implement the route, then recheck its caller.",
-      prevention: "Confirm the upstream interface before dispatching dependent work.",
-      validationEvidence: [
-        { sourceRef: "packages/host/src/server.ts", observation: "界".repeat(1000) },
-        { sourceRef: "packages/host/src/server.ts", observation: "界".repeat(1000) },
-        { sourceRef: "packages/host/src/server.ts", observation: "界".repeat(1000) },
-      ],
-    };
-    const bytes = Buffer.byteLength(JSON.stringify(blocker), "utf8");
-    assert.ok(bytes > 9 * 1024 && bytes < 12 * 1024, "the fixture is a near-limit blocker that the schema accepts");
-    assert.equal(teamReportSchema.safeParse({ kind: "blocked", summary: "The API route is absent.", blocker }).success, true);
     h.set(teamId, { status: "blocked", blockCode: "agent-blocked", reason: "The API route is absent.",
       members: [{ memberId: "blocked-member", revision: 1, role: "implementer", status: "stopped", report: { kind: "blocked", summary: "The API route is absent.", blocker } }] as unknown as TeamView["members"] });
     const messages = await h.messages(2);
@@ -557,28 +558,12 @@ test("a later mission coordinator attempt receives and durably records blocked s
 });
 
 test("a large mission consumes a shortened blocked subteam message exactly once", { timeout: 60000 }, async () => {
-  const h = scripted();
+  const h = scripted(), blocker = nearLimitBlocker;
   try {
     const mission = await h.create("界".repeat(23000));
     await h.report(1, { kind: "dispatch", summary: "Start the API work first.", subtasks: [plan("api", "api")] });
     const started = await until(() => h.get(mission.id), value => Boolean(teamOf(value, "api")));
     const teamId = teamOf(started, "api")!;
-    const blocker = {
-      cause: { status: "observed", detail: "The required API route is absent." },
-      issueRefs: ["TASK-123"],
-      sourceRefs: ["packages/host/src/server.ts@abc123"],
-      attemptedFixes: [{ fix: "Inspected route registration.", outcome: "No matching route exists." }],
-      proposedRecovery: "Implement the route, then recheck its caller.",
-      prevention: "Confirm the upstream interface before dispatching dependent work.",
-      validationEvidence: [
-        { sourceRef: "packages/host/src/server.ts", observation: "界".repeat(1000) },
-        { sourceRef: "packages/host/src/server.ts", observation: "界".repeat(1000) },
-        { sourceRef: "packages/host/src/server.ts", observation: "界".repeat(1000) },
-      ],
-    };
-    const bytes = Buffer.byteLength(JSON.stringify(blocker), "utf8");
-    assert.ok(bytes > 9 * 1024 && bytes < 12 * 1024, "the fixture is a near-limit blocker that the schema accepts");
-    assert.equal(teamReportSchema.safeParse({ kind: "blocked", summary: "The API route is absent.", blocker }).success, true);
     h.set(teamId, { status: "blocked", blockCode: "agent-blocked", reason: "The API route is absent.",
       members: [{ memberId: "blocked-member", revision: 1, role: "implementer", status: "stopped", report: { kind: "blocked", summary: "The API route is absent.", blocker } }] as unknown as TeamView["members"] });
     const messages = await h.messages(2);

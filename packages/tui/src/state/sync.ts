@@ -393,10 +393,6 @@ export type MissionProgressSyncState = {
   snapshot: MissionProgressSnapshot | null;
 };
 
-export function createMissionProgressSyncState(): MissionProgressSyncState {
-  return { cursor: null, lastSequence: 0, lastResyncReason: null, resyncCount: 0, observations: [], snapshot: null };
-}
-
 export function applyMissionProgressPage(previous: MissionProgressSyncState, page: MissionProgressPage): MissionProgressSyncState {
   const parsedSeq = parseMissionProgressCursor(page.cursor)?.sequence ?? 0;
   if (page.resync.required) {

@@ -25,7 +25,10 @@ test("an anchor is sealed per copy beside the records, which an earlier release'
   try {
     assert.deepEqual(ports.anchors.list(), []);
     ports.anchors.write("alpha", COPY, ANCHOR);
-    ports.records.write("alpha", emptyRecord());
+    assert.equal(ports.records.read("alpha"), undefined);
+    const record = { ...emptyRecord(), observed: { head: "a".repeat(40), at: "2026-12-03T00:00:00.000Z" }, notice: 1 };
+    ports.records.write("alpha", record);
+    assert.deepEqual(ports.records.read("alpha"), record);
     assert.deepEqual(ports.anchors.list(), [COPY]);
     assert.deepEqual(ports.records.list(), ["alpha"], "the record listing reads only its own directory");
     assert.deepEqual(readdirSync(recordDirectory(config)), ["alpha.sealed"]);

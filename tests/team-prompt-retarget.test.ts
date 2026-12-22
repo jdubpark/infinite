@@ -83,6 +83,16 @@ test("retargeting round trips no-context member and intent prompts", () => {
   assert.equal(roundTrip(legacy, "intent-checker", false), checker);
 });
 
+test("retargeting adds the current Codex guidance to an older Codex prompt and refuses an unrecognised prompt", () => {
+  const profile = { ...ENTRY_PROFILE, provider: "codex" as const };
+  const target = { provider: "codex", profile, role: "implementer", entryTools: false } as const;
+  const current = teamPrompt(smallRun(), "implementer", undefined, undefined, "codex", profile);
+  const older = current.replace(`${codexSandboxInstructions}\n\n${codexMemberToolInstructions(false)}\n\n`, "");
+  assert.notEqual(older, current);
+  assert.equal(retargetPrompt(older, target), current);
+  assert.equal(retargetPrompt("Do the work and say when you are done.", target), undefined);
+});
+
 test("retargeting preserves quoted owner answers and provider paragraphs in feedback", () => {
   const ownerQuote = `${reportingInstructions("codex")}\n\n${entryInstructions("codex")}`;
   const run = smallRun({

@@ -120,56 +120,6 @@ export function captureProjectBinding(project: Project, expectedKey: string | un
   } catch { return undefined; }
 }
 
-export function captureMissionPinnedRepositories(
-  repoProjectIds: readonly string[],
-  projects: readonly Project[],
-  group: ProjectGroup,
-  recordedPaths?: Record<string, string>,
-): Record<string, PinnedRepositoryBinding> {
-  const ids = [...new Set(repoProjectIds)].sort((a, b) => a.localeCompare(b));
-  if (!ids.length || ids.length > 64 || ids.some(id => !projectIdSchema.safeParse(id).success)) {
-    throw new Error("mission-brief-source-unavailable");
-  }
-  if (recordedPaths !== undefined) {
-    const recordedIds = Object.keys(recordedPaths).sort((a, b) => a.localeCompare(b));
-    if (!sameSortedIds(recordedIds, ids)) throw new Error("mission-brief-source-unavailable");
-  }
-  const projectById = new Map(projects.map(project => [project.id, project] as const));
-  const groupRepoByCheckout = new Map<string, ProjectGroupRepo>();
-  for (const repo of group.repos) {
-    for (const checkout of repo.checkouts) groupRepoByCheckout.set(checkout.projectId, repo);
-  }
-  const pinned: Record<string, PinnedRepositoryBinding> = {};
-  for (const projectId of ids) {
-    const project = projectById.get(projectId);
-    const groupRepo = groupRepoByCheckout.get(projectId);
-    if (!project || !groupRepo) throw new Error("mission-brief-source-unavailable");
-    let enrolledPath: string, info: Stats;
-    try {
-      enrolledPath = realpathSync(resolve(project.path));
-      info = statSync(enrolledPath);
-    } catch { throw new Error("mission-brief-source-unavailable"); }
-    if (recordedPaths !== undefined) {
-      let recordedPath: string;
-      try { recordedPath = realpathSync(resolve(recordedPaths[projectId]!)); }
-      catch { throw new Error("mission-brief-source-unavailable"); }
-      if (recordedPath !== enrolledPath) throw new Error("mission-brief-source-unavailable");
-    }
-    const identity = expectedIdentity({ ...project, path: enrolledPath }, readGit);
-    if (!identity || (groupRepo.key && identity.key !== groupRepo.key)) throw new Error("source-identity-changed");
-    const head = readGitHead(enrolledPath);
-    if (head === undefined) throw new Error("mission-brief-source-unavailable");
-    pinned[projectId] = {
-      enrolledPath,
-      projectDevice: String(info.dev),
-      projectInode: String(info.ino),
-      repoIdentity: digest(identity.key),
-      head,
-    };
-  }
-  return pinned;
-}
-
 export async function captureMissionPinnedRepositoriesAsync(
   repoProjectIds: readonly string[],
   projects: readonly Project[],

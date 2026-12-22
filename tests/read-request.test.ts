@@ -1,12 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { Buffer } from "node:buffer";
 import {
   expandedTotal,
   readGrantSchema,
   readRequestSchema,
   readResultSchema,
-  refusalText,
   stepKey,
   validateReadRequest,
   type ReadGrant,
@@ -135,21 +133,6 @@ test("over-ceiling fires for concurrency with and without list fan-out", () => {
   assert.equal(fanOutOk.ok, true);
 });
 
-test("over-ceiling fires for the request limit, the allowance and a scout lead's reservation", () => {
-  const five = Array.from({ length: 5 }, (_, index) => step({ id: `s${index}`, instructions: `Brief ${index}.` }));
-  const requestLimit = validateReadRequest(request([five], {}), grant({ limits: { concurrency: 3, listConcurrency: 8, requestAttempts: 4, outside: true } }));
-  assert.equal(requestLimit.ok, false);
-  if (!requestLimit.ok) assert.equal(requestLimit.errors[0].limit, "request");
-
-  const allowance = validateReadRequest(request([five]), grant({ allowanceLeft: 4 }));
-  assert.equal(allowance.ok, false);
-  if (!allowance.ok) assert.equal(allowance.errors[0].limit, "allowance");
-
-  const reservation = validateReadRequest(request([five]), grant({ requester: "scout-lead", reservation: 2 }));
-  assert.equal(reservation.ok, false);
-  if (!reservation.ok) assert.equal(reservation.errors.at(-1)?.limit, "reservation");
-});
-
 test("outside-off fires when outside is off, the profile is not outside-capable, or no lineage is left", () => {
   const sourced = step({ id: "web", source: { refs: ["https://example.com/spec"] }, agentProfileId: "outside-reader" });
   const off = validateReadRequest(request([[sourced]]), grant({ limits: { concurrency: 3, listConcurrency: 8, requestAttempts: 24, outside: false } }));
@@ -165,6 +148,7 @@ test("not-granted covers the pool, requester kind, scout and project manager rou
   assert.deepEqual(codes(validateReadRequest(plain, grant({ requester: "reader" }))), ["not-granted"]);
   assert.deepEqual(codes(validateReadRequest(plain, grant({ requester: "quarantined-reader" }))), ["not-granted"]);
   assert.deepEqual(codes(validateReadRequest(plain, grant({ requester: "scout-lead", requestsSent: 1, reservation: 2 }))), ["not-granted"]);
+  assert.equal(validateReadRequest(plain, grant({ requestsSent: 2 })).ok, true);
   assert.deepEqual(codes(validateReadRequest(plain, grant({ requestsSent: 3 }))), ["not-granted"]);
   const leadStep = validateReadRequest(request([[step({ id: "scan", lead: { maxAttempts: 2 } })]]), grant({ requester: "scout-lead", reservation: 10 }));
   assert.equal(leadStep.ok, false);
@@ -210,23 +194,6 @@ test("expandedTotal counts forEach as maxItems, lead as 1 plus maxAttempts, and 
   assert.deepEqual(expandedTotal(parsed), { total: 1 + 5 + 8 + 1, phases: [6, 9] });
 });
 
-test("schema bounds reject five phases, seven steps, maxItems 17, maxAttempts 13, nine source refs and a non-https ref", () => {
-  const minimal = request([[step({ id: "scan" })]]);
-  assert.equal(readRequestSchema.safeParse(minimal).success, true);
-  const fivePhases = request(Array.from({ length: 5 }, (_, index) => [step({ id: `s${index}` })]));
-  assert.equal(readRequestSchema.safeParse(fivePhases).success, false);
-  const sevenSteps = request([Array.from({ length: 7 }, (_, index) => step({ id: `s${index}`, instructions: `Brief ${index}.` }))]);
-  assert.equal(readRequestSchema.safeParse(sevenSteps).success, false);
-  const bigFan = request([[listStep("items")], [step({ id: "fan", forEach: { step: "items", maxItems: 17 } })]]);
-  assert.equal(readRequestSchema.safeParse(bigFan).success, false);
-  const longLead = request([[step({ id: "scan", lead: { maxAttempts: 13 } })]]);
-  assert.equal(readRequestSchema.safeParse(longLead).success, false);
-  const nineRefs = request([[step({ id: "web", source: { refs: Array.from({ length: 9 }, (_, index) => `evidence:${index + 1}`) } })]]);
-  assert.equal(readRequestSchema.safeParse(nineRefs).success, false);
-  const plainHttp = request([[step({ id: "web", source: { refs: ["http://example.com/spec"] } })]]);
-  assert.equal(readRequestSchema.safeParse(plainHttp).success, false);
-});
-
 test("each output accepts its minimal result and rejects fields that belong to another output", () => {
   const findings = { kind: "read-result", output: "findings", partial: false, summary: "Found it.", evidence };
   const list = { kind: "read-result", output: "list", partial: false, summary: "Listed.", items: [{ key: "a", title: "A", source: "x.ts" }] };
@@ -239,28 +206,6 @@ test("each output accepts its minimal result and rejects fields that belong to a
   assert.equal(readResultSchema.safeParse({ ...list, evidence }).success, false);
   assert.equal(readResultSchema.safeParse({ ...verdict, summary: "Extra." }).success, false);
   assert.equal(readResultSchema.safeParse({ ...locations, verdict: "met" }).success, false);
-});
-
-test("notes enforce their list caps and the 240-byte text limit", () => {
-  const base = { kind: "read-result", output: "findings", partial: true, summary: "Partial.", evidence };
-  assert.equal(readResultSchema.safeParse({ ...base, notes: { decisions: [{ what: "Use the validator.", why: "It returns every error." }], open: ["Who owns the pool?"] } }).success, true);
-  assert.equal(readResultSchema.safeParse({ ...base, notes: { open: ["x".repeat(241)] } }).success, false);
-  assert.equal(readResultSchema.safeParse({ ...base, notes: { open: ["a", "b", "c", "d", "e"] } }).success, false);
-});
-
-test("the read grant schema accepts a project manager grant", () => {
-  assert.equal(readGrantSchema.safeParse(grant({ reservation: 5, lineage: { state: "extends", uncleared: [{ runId: RUN_ID, head: HEAD }] } })).success, true);
-});
-
-test("refusalText names every error with its path, message and fix, and says the refusal is not a denial", () => {
-  const text = refusalText([
-    { code: "unknown-profile", path: "phases[0].steps[0].agentProfileId", message: "Profile nobody is not in this run's pool.", fix: "Name a listed profile." },
-    { code: "repeated-step", path: "phases[0].steps[1].id", message: "Step id scan is already used.", fix: "Give each step its own id." },
-  ]);
-  assert.match(text, /phases\[0\]\.steps\[0\]\.agentProfileId: Profile nobody is not in this run's pool\. Fix: Name a listed profile\./);
-  assert.match(text, /phases\[0\]\.steps\[1\]\.id: Step id scan is already used\. Fix: Give each step its own id\./);
-  assert.match(text, /not recorded/);
-  assert.match(text, /This is not a denial/);
 });
 
 test("a forEach step with a lead costs maxItems times its attempts, in the total and the phase totals", () => {
@@ -398,20 +343,12 @@ test("a scout lead may reach requestAttempts when its reservation covers it, and
   assert.deepEqual(limits(validateReadRequest(request([steps(5)]), lead)), ["over-ceiling:request:phases"]);
 });
 
-test("a project manager's third request in a revision passes and its fourth is refused", () => {
-  const plain = request([[step({ id: "scan" })]]);
-  assert.equal(validateReadRequest(plain, grant({ requestsSent: 2 })).ok, true);
-  assert.deepEqual(codes(validateReadRequest(plain, grant({ requestsSent: 3 }))), ["not-granted"]);
-});
-
 test("a run with the pool off points the member to an explore report", () => {
   const result = validateReadRequest(request([[step({ id: "scan" })]]), grant({ poolOn: false }));
   assert.deepEqual(codes(result), ["not-granted"]);
   if (result.ok) return;
   assert.equal(result.errors[0].message, "The read pool is not available for this run.");
   assert.equal(result.errors[0].fix, "Send an explore report instead; it runs as before.");
-  assert.match(refusalText(result.errors), /explore/);
-  assert.doesNotMatch(refusalText(result.errors), /owner/);
 });
 
 function parseIssues(value: unknown, readGrant: unknown = grant()): string[] {
@@ -471,8 +408,6 @@ test("the worst malformed request inside the schema's list limits is refused in 
   assert.doesNotThrow(() => { result = validateReadRequest(worst, grant()); });
   assert.ok(result && !result.ok);
   assert.ok(result.errors.length >= 1600 && result.errors.length <= 1800, `${result.errors.length} errors`);
-  const bytes = Buffer.byteLength(refusalText(result.errors), "utf8");
-  assert.ok(bytes <= 240_000, `${bytes} bytes`);
 });
 
 test("a source reference may hold 2,048 characters; a longer one is one malformed error at its own path that names the bound", () => {
@@ -484,7 +419,7 @@ test("a source reference may hold 2,048 characters; a longer one is one malforme
     const result = validateReadRequest(sourced(ref), grant());
     assert.deepEqual(result.ok ? [] : result.errors.map(item => `${item.code}:${item.path}`), ["malformed:phases[0].steps[0].source.refs[0]"]);
     if (result.ok) continue;
-    const text = refusalText(result.errors);
+    const text = JSON.stringify(result.errors);
     assert.match(result.errors[0].fix, /2048/);
     assert.equal(text.includes(ref.slice(0, 19)) || text.includes(ref.slice(-16)), false);
   }
@@ -522,7 +457,7 @@ test("parse errors never echo a value taken from the request", () => {
   assert.equal(issues.success, false);
   if (!issues.success) assert.equal(result.errors.length, issues.error.issues.length);
   assert.ok(result.errors.length >= 10);
-  const text = `${JSON.stringify(result.errors)}\n${refusalText(result.errors)}`.toLowerCase();
+  const text = JSON.stringify(result.errors).toLowerCase();
   assert.equal(text.includes(marker.toLowerCase()), false);
 });
 
@@ -594,6 +529,7 @@ test("schema lower bounds and caps: phases, maxItems, maxAttempts, refs and resu
   assert.equal(parse(request([[listStep("items")], [step({ id: "fan", forEach: { step: "items", maxItems: 16 } })]])), true);
   assert.equal(parse(request([[step({ id: "scan", lead: { maxAttempts: 0 } })]])), false);
   assert.equal(parse(request([[step({ id: "scan", lead: { maxAttempts: 12 } })]])), true);
+  assert.equal(parse(request([[step({ id: "web", source: { refs: ["http://example.com/spec"] } })]])), false);
   assert.equal(parse(request([[step({ id: "web", source: { refs: Array.from({ length: 8 }, (_, index) => `evidence:${index + 1}`) } })]])), true);
 
   const items = (count: number) => Array.from({ length: count }, (_, index) => ({ key: `k${index}`, title: "T", source: "s.ts" }));
@@ -607,6 +543,6 @@ test("schema lower bounds and caps: phases, maxItems, maxAttempts, refs and resu
   assert.equal(readResultSchema.safeParse(locationResult(25)).success, false);
 
   const base = { kind: "read-result", output: "findings", partial: false, summary: "S", evidence };
-  assert.equal(readResultSchema.safeParse({ ...base, notes: { open: ["a", "b", "c", "d"] } }).success, true);
+  assert.equal(readResultSchema.safeParse({ ...base, notes: { decisions: [{ what: "W", why: "Y" }], open: ["a", "b", "c", "d"] } }).success, true);
   assert.equal(readResultSchema.safeParse({ ...base, notes: { open: ["a", "b", "c", "d", "e"] } }).success, false);
 });

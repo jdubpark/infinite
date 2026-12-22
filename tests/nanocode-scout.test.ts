@@ -3,121 +3,8 @@ import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parseNanocodeScoutOutput, runNanocodeScout } from "../packages/host/src/nanocode-scout.js";
+import { runNanocodeScout } from "../packages/host/src/nanocode-scout.js";
 import { handleNanocodeScoutCommand } from "../packages/host/src/nanocode-scout-cli.js";
-
-test("parseNanocodeScoutOutput extracts final answer, usage, cost, and gate decisions", () => {
-  const jsonl = [
-    JSON.stringify({
-      protocol_version: 1,
-      seq: 1,
-      type: "gate.allowed",
-      payload: { call_id: "c1", tool: "exec_command", cmd: "rg -n egress packages/host/src" },
-    }),
-    JSON.stringify({
-      protocol_version: 1,
-      seq: 2,
-      type: "gate.denied",
-      payload: { call_id: "c2", tool: "exec_command", reason: "command 'touch' is not in the read-only allowlist" },
-    }),
-    JSON.stringify({
-      protocol_version: 1,
-      seq: 3,
-      type: "assistant.message",
-      payload: {
-        type: "assistant.message",
-        payload: { phase: "commentary", text: "checking files" },
-      },
-    }),
-    JSON.stringify({
-      protocol_version: 1,
-      seq: 4,
-      type: "assistant.message",
-      payload: {
-        type: "assistant.message",
-        payload: { phase: "final_answer", text: "{\"totalFilesMatched\":34}" },
-      },
-    }),
-    "not-valid-json",
-    JSON.stringify({
-      protocol_version: 1,
-      seq: 5,
-      type: "run.completed",
-      payload: {
-        type: "run.completed",
-        payload: {
-          cost_usd: 0.1368392,
-          model_calls: 5,
-          tool_calls: 9,
-          usage: {
-            input_tokens: 44973,
-            cached_input_tokens: 35323,
-            cache_write_input_tokens: 9635,
-            output_tokens: 656,
-            reasoning_output_tokens: 0,
-            total_tokens: 45629,
-          },
-        },
-      },
-    }),
-  ].join("\n");
-
-  const parsed = parseNanocodeScoutOutput(jsonl);
-  assert.equal(parsed.text, "{\"totalFilesMatched\":34}");
-  assert.equal(parsed.modelCalls, 5);
-  assert.equal(parsed.toolCalls, 9);
-  assert.equal(parsed.gateAllowed, 1);
-  assert.deepEqual(parsed.gateDenied, [
-    { callId: "c2", reason: "command 'touch' is not in the read-only allowlist" },
-  ]);
-  assert.equal(parsed.malformedLines, 1);
-  assert.deepEqual(parsed.usage, {
-    inputTokens: 44973,
-    cachedInputTokens: 35323,
-    cacheWriteInputTokens: 9635,
-    outputTokens: 656,
-    reasoningOutputTokens: 0,
-    totalTokens: 45629,
-    estimatedCostUsd: 0.1368392,
-  });
-});
-
-test("parseNanocodeScoutOutput retains failed-run usage and error diagnostics", () => {
-  const jsonl = [
-    JSON.stringify({ type: "assistant.delta", payload: { payload: { delta: "part1-" } } }),
-    JSON.stringify({ type: "assistant.delta", payload: { payload: { delta: "part2" } } }),
-    JSON.stringify({
-      type: "run.error",
-      payload: { payload: { error: "stream dropped" } },
-    }),
-    JSON.stringify({
-      type: "run.failed",
-      payload: {
-        payload: {
-          cost_usd: 0.041,
-          model_calls: 2,
-          tool_calls: 1,
-          usage: {
-            input_tokens: 2000,
-            cached_input_tokens: 1000,
-            cache_write_input_tokens: 200,
-            output_tokens: 80,
-            reasoning_output_tokens: 0,
-            total_tokens: 2080,
-          },
-        },
-      },
-    }),
-  ].join("\n");
-
-  const parsed = parseNanocodeScoutOutput(jsonl);
-  assert.equal(parsed.text, "part1-part2");
-  assert.equal(parsed.failureMessage, "stream dropped");
-  assert.equal(parsed.modelCalls, 2);
-  assert.equal(parsed.toolCalls, 1);
-  assert.equal(parsed.usage?.totalTokens, 2080);
-  assert.equal(parsed.usage?.estimatedCostUsd, 0.041);
-});
 
 test("runNanocodeScout enforces env allowlist, streaming parse, worker timeout, and cancellation cleanup", async () => {
   const dir = mkdtempSync(join(tmpdir(), "infinite-nc-scout-"));
@@ -144,8 +31,10 @@ test("runNanocodeScout enforces env allowlist, streaming parse, worker timeout, 
         "  console.error('infinite-nanocode-worker: worker timed out after 5s');",
         "  process.exit(124);",
         "} else if (prompt === 'fail') {",
+        "  console.log(JSON.stringify({ type: 'assistant.delta', payload: { payload: { delta: 'part1-' } } }));",
+        "  console.log(JSON.stringify({ type: 'assistant.delta', payload: { payload: { delta: 'part2' } } }));",
         "  console.log(JSON.stringify({ type: 'run.error', payload: { payload: { error: '403 Forbidden' } } }));",
-        "  console.log(JSON.stringify({ type: 'run.failed', payload: { payload: { model_calls: 1, tool_calls: 0, cost_usd: 0.01, usage: { input_tokens: 500, output_tokens: 10, total_tokens: 510 } } } }));",
+        "  console.log(JSON.stringify({ type: 'run.failed', payload: { payload: { model_calls: 4, tool_calls: 2, cost_usd: 0.01, usage: { input_tokens: 500, output_tokens: 10, total_tokens: 510 } } } }));",
         "  process.exit(1);",
         "} else if (prompt === 'large-stream') {",
         "  const filler = 'x'.repeat(32768);",
@@ -163,7 +52,10 @@ test("runNanocodeScout enforces env allowlist, streaming parse, worker timeout, 
         "    injectedIgnored: 'INJECTED_NON_EGRESS' in process.env,",
         "  };",
         "  console.log(JSON.stringify({ type: 'gate.allowed', payload: { call_id: 'c1', cmd: 'ls' } }));",
+        "  console.log(JSON.stringify({ type: 'gate.denied', payload: { call_id: 'c2', reason: 'touch is not in the read-only allowlist' } }));",
+        "  console.log('not-valid-json');",
         "  console.log(JSON.stringify({ type: 'assistant.message', payload: { payload: { phase: 'final_answer', text: JSON.stringify(envCheck) } } }));",
+        "  console.log(JSON.stringify({ type: 'assistant.message', payload: { payload: { phase: 'commentary', text: 'checking files' } } }));",
         "  console.log(JSON.stringify({ type: 'run.completed', payload: { payload: { model_calls: 2, tool_calls: 1, cost_usd: 0.02, usage: { input_tokens: 1000, cached_input_tokens: 500, cache_write_input_tokens: 100, output_tokens: 50, reasoning_output_tokens: 0, total_tokens: 1050 } } } }));",
         "}",
       ].join("\n"),
@@ -196,7 +88,16 @@ test("runNanocodeScout enforces env allowlist, streaming parse, worker timeout, 
     assert.equal(result.gateAllowed, 1);
     assert.equal(result.modelCalls, 2);
     assert.equal(result.toolCalls, 1);
-    assert.equal(result.usage?.totalTokens, 1050);
+    assert.deepEqual(result.gateDenied, [{ callId: "c2", reason: "touch is not in the read-only allowlist" }]);
+    assert.deepEqual(result.usage, {
+      inputTokens: 1000,
+      cachedInputTokens: 500,
+      cacheWriteInputTokens: 100,
+      outputTokens: 50,
+      reasoningOutputTokens: 0,
+      totalTokens: 1050,
+      estimatedCostUsd: 0.02,
+    });
     assert.deepEqual(JSON.parse(result.text), {
       hasOpenAi: true,
       hasAnthropic: false,
@@ -225,6 +126,9 @@ test("runNanocodeScout enforces env allowlist, streaming parse, worker timeout, 
     assert.equal(failed.ok, false);
     assert.equal(failed.exitCode, 1);
     assert.equal(failed.error, "403 Forbidden");
+    assert.equal(failed.text, "part1-part2");
+    assert.equal(failed.modelCalls, 4);
+    assert.equal(failed.toolCalls, 2);
     assert.equal(failed.usage?.totalTokens, 510);
     assert.equal(failed.usage?.estimatedCostUsd, 0.01);
 

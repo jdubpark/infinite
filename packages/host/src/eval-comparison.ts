@@ -10,7 +10,7 @@ import {
 import { capabilityTrackSchema, type CapabilityTrack } from "./task-features.js";
 import type { Config } from "./types.js";
 
-export const REPORT_CANDIDATES = 20, REPORT_SESSION_WAIT_MS = 86_400_000;
+export const REPORT_SESSION_WAIT_MS = 86_400_000;
 export const REPORT_DUE_SQL = "SELECT job_id, project_ref, kind, status, reason, finished_at, payload FROM eval_jobs WHERE reported_at IS NULL "
   + "AND kind != 'validate' AND finished_at IS NOT NULL ORDER BY finished_at, job_id LIMIT 20";
 export const SESSIONS_HELD_SQL = "SELECT 1 AS held FROM eval_trials WHERE job_id = ? AND session_id IS NOT NULL LIMIT 1";

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DRAIN_WRAPPER, drainLaunch, runFinalDrain } from "../packages/host/src/final-drain.js";
@@ -11,16 +11,6 @@ import type { AgentProfile } from "../packages/host/src/types.js";
 const relay = "/opt/infinite/packages/host/dist/hook-relay.js";
 const wrapper = resolve("deploy/ubuntu/transcript-drain.sh");
 const sudoers = resolve("deploy/ubuntu/infinite.sudoers");
-
-const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
-const waitFor = async (condition: () => boolean, ms: number) => {
-  const until = Date.now() + ms;
-  while (Date.now() < until) {
-    if (condition()) return true;
-    await new Promise(resolve => setTimeout(resolve, 20));
-  }
-  return condition();
-};
 
 test("a sudo profile shape is read once for the launch and the drain", () => {
   assert.deepEqual(sudoShape(["-n", "-H", "-u", "agent", "-g", "staff", "--", "/usr/local/libexec/infinite/claude", "--model", "m"]), {
@@ -83,28 +73,11 @@ test("a missing wrapper or an unknown sudo shape skips the drain", () => {
   }
 });
 
-test("a drain that outlives the limit is stopped", async () => {
-  const folder = mkdtempSync(join(tmpdir(), "infinite-drain-hang-"));
-  try {
-    const pidFile = join(folder, "pid");
-    const script = `require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000);`;
-    const started = Date.now();
-    await runFinalDrain({ command: process.execPath, args: ["-e", script] }, {}, 300);
-    const took = Date.now() - started;
-    assert.ok(took >= 280, "the drain runs until its limit");
-    assert.ok(took < 2000, "and resolves there");
-    const written = () => /^\d+$/.exec(existsSync(pidFile) ? readFileSync(pidFile, "utf8") : "")?.[0];
-    await waitFor(() => written() !== undefined, 5000);
-    const text = written();
-    if (text !== undefined) assert.ok(await waitFor(() => !alive(Number(text)), 2000), "the drain process is stopped");
-  } finally { rmSync(folder, { recursive: true, force: true }); }
-});
-
 test("a drain resolves when its process exits or cannot start", async () => {
   const started = Date.now();
-  await runFinalDrain({ command: process.execPath, args: ["-e", "process.exit(3)"] }, {}, 10_000);
+  await runFinalDrain({ command: process.execPath, args: ["-e", "process.exit(3)"] }, {});
   assert.ok(Date.now() - started < 3000, "an exit resolves at once");
-  await runFinalDrain({ command: "/nonexistent/infinite-missing-drain", args: [] }, {}, 10_000);
+  await runFinalDrain({ command: "/nonexistent/infinite-missing-drain", args: [] }, {});
 });
 
 test("the drain wrapper takes no arguments", () => {

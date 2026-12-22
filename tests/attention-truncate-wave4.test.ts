@@ -3,142 +3,6 @@ import assert from "node:assert/strict";
 import { truncateInput } from "../packages/attention/src/truncate.js";
 
 const CAP_BYTES = 16 * 1024;
-const MIN_CHARS = 200;
-const MAX_ARRAY_ITEMS = 50;
-const SHORT_FIELDS = new Set(["content", "old_string", "new_string"]);
-
-interface RefSlot {
-  container: Record<string, unknown> | unknown[];
-  key: string | number;
-  raw: string;
-  limit: number;
-}
-
-function refCut(text: string, max: number): string {
-  return text.length <= max ? text : `${text.slice(0, max)} … [+${text.length - max} chars]`;
-}
-
-function isPlainObject(v: unknown): v is Record<string, unknown> {
-  return !!v && typeof v === "object" && !Array.isArray(v);
-}
-
-function referenceTruncateInput(input: Record<string, unknown>): Record<string, unknown> {
-  const slots: RefSlot[] = [];
-
-  const copyValue = (
-    container: Record<string, unknown> | unknown[],
-    key: string | number,
-    value: unknown,
-    depth: number,
-    limit: number,
-  ): unknown => {
-    if (typeof value === "string") {
-      slots.push({ container, key, raw: value, limit });
-      return refCut(value, limit);
-    }
-    if (Array.isArray(value)) {
-      const arr: unknown[] = [];
-      const kept = Math.min(value.length, MAX_ARRAY_ITEMS);
-      for (let i = 0; i < kept; i++) arr[i] = copyValue(arr, i, value[i], depth + 1, 4000);
-      if (value.length > MAX_ARRAY_ITEMS) {
-        arr.push({ "[truncated]": true, omitted: value.length - MAX_ARRAY_ITEMS });
-      }
-      return arr;
-    }
-    if (isPlainObject(value) && depth < 3) return copyObject(value, depth + 1);
-    return value;
-  };
-
-  const copyObject = (src: Record<string, unknown>, depth: number): Record<string, unknown> => {
-    const out: Record<string, unknown> = {};
-    for (const [key, value] of Object.entries(src)) {
-      out[key] = copyValue(out, key, value, depth, SHORT_FIELDS.has(key) ? 2000 : 4000);
-    }
-    return out;
-  };
-
-  const out = copyObject(input, 0);
-  const size = () => Buffer.byteLength(JSON.stringify(out), "utf8");
-  if (size() <= CAP_BYTES) return out;
-
-  while (size() > CAP_BYTES) {
-    let best: RefSlot | undefined;
-    let bestLen = MIN_CHARS;
-    for (const slot of slots) {
-      const len = Math.min(slot.raw.length, slot.limit);
-      if (len > bestLen) {
-        best = slot;
-        bestLen = len;
-      }
-    }
-    if (!best) break;
-    best.limit = Math.max(MIN_CHARS, Math.floor(bestLen / 2));
-    (best.container as Record<string | number, unknown>)[best.key] = refCut(best.raw, best.limit);
-  }
-  if (size() <= CAP_BYTES) return out;
-
-  const collapse = (node: Record<string, unknown> | unknown[], depth: number) => {
-    for (const key of Object.keys(node)) {
-      const child = (node as Record<string, unknown>)[key];
-      if (child && typeof child === "object") {
-        if (depth + 1 >= 2) (node as Record<string, unknown>)[key] = "[truncated]";
-        else collapse(child as Record<string, unknown>, depth + 1);
-      }
-    }
-  };
-  collapse(out, 0);
-  if (size() <= CAP_BYTES) return out;
-
-  const markerBytes = Buffer.byteLength(JSON.stringify("[truncated]"), "utf8");
-  const serializedBytes = (value: unknown): number | undefined => {
-    const serialized = JSON.stringify(value);
-    return serialized === undefined ? undefined : Buffer.byteLength(serialized, "utf8");
-  };
-
-  const topObjects = Object.keys(out)
-    .flatMap((key) => {
-      const value = out[key];
-      if (!value || typeof value !== "object") return [];
-      const bytes = serializedBytes(value);
-      return bytes !== undefined && bytes > markerBytes ? [{ key, bytes }] : [];
-    })
-    .sort((a, b) => b.bytes - a.bytes);
-  let current = size();
-  for (const entry of topObjects) {
-    if (current <= CAP_BYTES) break;
-    out[entry.key] = "[truncated]";
-    current -= entry.bytes - markerBytes;
-  }
-  if (size() <= CAP_BYTES) return out;
-
-  const topValues = Object.keys(out)
-    .flatMap((key) => {
-      const bytes = serializedBytes(out[key]);
-      return bytes !== undefined && bytes > markerBytes ? [{ key, bytes }] : [];
-    })
-    .sort((a, b) => b.bytes - a.bytes);
-  current = size();
-  for (const entry of topValues) {
-    if (current <= CAP_BYTES) break;
-    out[entry.key] = "[truncated]";
-    current -= entry.bytes - markerBytes;
-  }
-  if (size() <= CAP_BYTES) return out;
-
-  const keys = Object.keys(out);
-  out["[truncated]"] = "[truncated]";
-  current = size();
-  for (let i = keys.length - 1; i >= 0 && current > CAP_BYTES; i--) {
-    const key = keys[i]!;
-    if (key === "[truncated]") continue;
-    const valueBytes = serializedBytes(out[key]);
-    delete out[key];
-    if (valueBytes === undefined) continue;
-    current -= Buffer.byteLength(JSON.stringify(key), "utf8") + 1 + valueBytes + 1;
-  }
-  if (size() > CAP_BYTES) return { "[truncated]": "[truncated]" };
-  return out;
-}
 
 function createRng(seed: number): () => number {
   let state = seed >>> 0;
@@ -296,20 +160,68 @@ test("lone high surrogates and split surrogate pairs stay within 16 KiB UTF-8 ca
     const out = truncateInput(input);
     const bytes = Buffer.byteLength(JSON.stringify(out), "utf8");
     assert.ok(bytes <= CAP_BYTES, `expected <= ${CAP_BYTES} bytes, got ${bytes}`);
-    assert.deepEqual(out, referenceTruncateInput(input));
   }
 });
 
-test("100-case deterministic differential test against naive reference", () => {
+test("100 seeded inputs stay within the cap, and one inside every limit is returned unchanged", () => {
   const rng = createRng(0x5eed2026);
+  let unchanged = 0;
   for (let i = 0; i < 100; i++) {
     const input = generateCase(i, rng);
     const got = truncateInput(input);
-    const expected = referenceTruncateInput(input);
-    assert.deepEqual(got, expected, `mismatch on case ${i}`);
     const bytes = Buffer.byteLength(JSON.stringify(got), "utf8");
     assert.ok(bytes <= CAP_BYTES, `case ${i} exceeded cap: ${bytes} bytes`);
+    if (i < 15 && Buffer.byteLength(JSON.stringify(input), "utf8") <= CAP_BYTES) {
+      assert.deepEqual(got, input, `case ${i} changed`);
+      unchanged++;
+    }
   }
+  assert.ok(unchanged > 0, "some generated inputs fit every limit");
+});
+
+test("an input over the cap halves its longest strings first and leaves the rest whole", () => {
+  const whole = "a".repeat(4000), halved = `${"a".repeat(2000)} … [+2000 chars]`;
+  assert.deepEqual(truncateInput({ k1: whole, k2: whole, k3: whole, k4: whole, k5: whole }), { k1: halved, k2: halved, k3: whole, k4: whole, k5: whole });
+});
+
+test("file contents and edit strings keep 2,000 characters, and other strings keep 4,000", () => {
+  const cutAt = (kept: number) => `${"a".repeat(kept)} … [+1 chars]`, short = "a".repeat(2001);
+  assert.deepEqual(truncateInput({ content: short, old_string: short, new_string: short, command: "a".repeat(4001) }),
+    { content: cutAt(2000), old_string: cutAt(2000), new_string: cutAt(2000), command: cutAt(4000) });
+});
+
+test("multibyte strings shorten by their encoded size, and stop as soon as the input fits", () => {
+  const rockets = "🚀".repeat(5000);
+  assert.deepEqual(truncateInput({ a: rockets, b: rockets, c: rockets }), {
+    a: `${"🚀".repeat(1000)} … [+8000 chars]`, b: `${"🚀".repeat(1000)} … [+8000 chars]`, c: `${"🚀".repeat(2000)} … [+6000 chars]`,
+  });
+  const offset = "a" + "🚀".repeat(4000);
+  const once = `a${"🚀".repeat(999)}\ud83d … [+6001 chars]`, twice = `a${"🚀".repeat(499)}\ud83d … [+7001 chars]`;
+  assert.deepEqual(truncateInput({ a: offset, b: offset, c: offset, d: offset, e: offset }), { a: twice, b: twice, c: once, d: once, e: once });
+});
+
+test("strings at their floor collapse nested values, then the largest top-level values", () => {
+  const nested = Object.fromEntries(Array.from({ length: 80 }, (_, i) => [`n${i}`, "b".repeat(300)]));
+  assert.deepEqual(truncateInput({ keep: "small", deep: { inner: nested } }), { keep: "small", deep: { inner: "[truncated]" } });
+  assert.deepEqual(truncateInput({ keep: "small", wide: nested }), { keep: "small", wide: "[truncated]" });
+});
+
+test("objects inside a top-level array collapse in place and its strings stay", () => {
+  const items = Array.from({ length: 49 }, () => ({ a: "b".repeat(300), b: "b".repeat(300) }));
+  assert.deepEqual(truncateInput({ keep: "small", list: ["first", ...items] }), { keep: "small", list: ["first", ...items.map(() => "[truncated]")] });
+});
+
+test("the largest top-level object goes first, then the largest strings, then the last keys", () => {
+  const strings = (count: number, value: string) => Object.fromEntries(Array.from({ length: count }, (_, i) => [`n${i}`, value]));
+  const floor = `${"b".repeat(200)} … [+100 chars]`;
+  assert.deepEqual(truncateInput({ small: strings(20, "b".repeat(300)), big: strings(80, "b".repeat(300)) }), { small: strings(20, floor), big: "[truncated]" });
+
+  const narrow = Object.fromEntries(Array.from({ length: 77 }, (_, i) => [`s${String(i).padStart(2, "0")}`, "s".repeat(200)]));
+  const wide = (value: string) => ({ w0: value, w1: value, w2: value, w3: value });
+  assert.deepEqual(truncateInput({ ...narrow, ...wide("漢".repeat(200)) }), { ...narrow, ...wide("[truncated]") });
+
+  const longKeys = (count: number) => Object.fromEntries(Array.from({ length: count }, (_, i) => [`k${i}${"x".repeat(3000)}`, 1]));
+  assert.deepEqual(truncateInput(longKeys(10)), { ...longKeys(5), "[truncated]": "[truncated]" });
 });
 
 test("own __proto__ string and object keys stay within 16 KiB UTF-8 cap without prototype mutation", () => {

@@ -575,14 +575,6 @@ export class CellGrid {
     }
     return out;
   }
-
-  toPlainLines(): string[] {
-    const lines: string[] = [];
-    for (let y = 0; y < this.height; y += 1) {
-      lines.push(this.rowText(y));
-    }
-    return lines;
-  }
 }
 
 export function drawText(

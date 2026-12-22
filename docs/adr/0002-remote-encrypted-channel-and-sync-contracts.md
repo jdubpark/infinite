@@ -31,7 +31,7 @@
 - Rich text (`WorkBlock`) and diagrams (`Diagram`, `KnowledgeDiagram`) are transported and rendered strictly as typed data structures, never as executable HTML, JS, or Mermaid eval.
 - Markdown links accept `https:` URLs only; all other schemes degrade to plain text.
 - Mermaid parsing rejects trailing statements on the direction header line so nothing is silently discarded, and blocks unsafe `link`/`links` directives while still allowing `link`/`links` as ordinary node or participant identifiers. Original Mermaid text is preserved separately so clients can display raw source when parsing fails.
-- Deterministic layout (`diagram-layout.ts`, `work-diagram-layout.ts`) uses no DOM or Node APIs:
+- Deterministic layout (`diagram-layout.ts`) uses no DOM or Node APIs:
   - Cycle handling reverses only DFS back-edges in the layering graph while keeping rendered edge direction intact.
   - Grouped graphs reserve top header clearance and row spacing for group boxes, run four barycenter sweeps (down, up, down, up; tie-breaking by group ID then input order), and keep same-group members contiguous per layer. Groups whose bounding box across multiple layers would enclose a non-member node omit the box rather than misstating membership.
 

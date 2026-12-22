@@ -91,20 +91,3 @@ export function configRef(configuration: TrialConfiguration): string {
   const identity = canonicalJson({ profile: profileIdentityKey(key), guidance: configuration.guidance, knowledge: configuration.knowledge });
   return createHash("sha256").update(identity, "utf8").digest("hex");
 }
-
-export function endingOfBlock(code: string | undefined): TrialEnding {
-  switch (code) {
-    case "task-scope-violation": return "scope-violation";
-    case "missing-agent-report": return "no-result";
-    case "halted": return "void-owner";
-    default: return "void-host";
-  }
-}
-
-export function endingOfReport(kind: "question" | "blocked" | "escalate"): TrialEnding {
-  switch (kind) {
-    case "question": return "question";
-    case "blocked": return "blocked";
-    case "escalate": return "escalated";
-  }
-}

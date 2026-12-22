@@ -14,7 +14,6 @@ import type { XtermPane } from "../render/xterm-pane.js";
 import type { ComposerState } from "../state/composer.js";
 import type { WorkbenchState } from "../state/types.js";
 import {
-  formatAgentState,
   type AgentState,
   type Theme,
 } from "../theme/tokens.js";
@@ -140,7 +139,6 @@ export interface ViewRenderContext {
   state: WorkbenchState;
   theme: ThemeTokens;
   composer: ComposerState;
-  composerDisplayColumn: number;
   nowMs: number;
   xtermPanes?: ReadonlyMap<string, XtermPane>;
   host?: HostStatusSummary;
@@ -230,20 +228,6 @@ export function dimStyleIfStale(style: Style, theme: ThemeTokens, stale: boolean
   });
 }
 
-export function formatStatusPill(
-  state: AgentState,
-  theme: ThemeTokens,
-  stale = false,
-): { readonly text: string; readonly style: Style; readonly glyph: string; readonly label: string } {
-  const formatted = formatAgentState(state, theme);
-  return {
-    text: formatted.text,
-    style: dimStyleIfStale(formatted.style, theme, stale),
-    glyph: formatted.mark.glyph,
-    label: formatted.mark.label,
-  };
-}
-
 export function inferStageFromStatus(status: string): SwarmStageId | undefined {
   const normalized = status.toLowerCase();
   if (normalized === "planning" || normalized === "plan") return "plan";
@@ -290,36 +274,10 @@ export function resolveActiveProjectName(state: WorkbenchState): string {
   return sanitizeInlineText(match?.name ?? state.activeProjectId);
 }
 
-export function computeComposerScreenColumn(
-  composer: ComposerState,
-  fallbackDisplayColumn = 0,
-): number {
+export function computeComposerScreenColumn(composer: ComposerState): number {
   const line = composer.displayLines[composer.cursor.line] ?? "";
-  if (line.length === 0) return 0;
-  if (composer.cursor.displayColumn > 0) {
-    const graphemes = segmentGraphemes(line);
-    const prefix = graphemes.slice(0, composer.cursor.displayColumn).join("");
-    return stringWidth(prefix);
-  }
-  if (fallbackDisplayColumn > 0) {
-    return Math.min(stringWidth(line), Math.max(0, Math.trunc(fallbackDisplayColumn)));
-  }
-  return 0;
-}
-
-export function drawPaddedLine(
-  grid: CellGrid,
-  x: number,
-  y: number,
-  width: number,
-  text: string,
-  style: Style,
-): void {
-  if (width <= 0 || y < 0 || y >= grid.height) return;
-  fillRect(grid, { x, y, width, height: 1 }, style);
-  const clean = sanitizeInlineText(text);
-  if (clean.length === 0) return;
-  drawText(grid, x, y, truncateWidth(clean, width), style, width);
+  if (composer.cursor.displayColumn <= 0) return 0;
+  return stringWidth(segmentGraphemes(line).slice(0, composer.cursor.displayColumn).join(""));
 }
 
 export function drawSplitRow(

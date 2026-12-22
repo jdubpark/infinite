@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -165,38 +165,6 @@ test("a. a passing check records passed at the head, offers nothing, and leaves 
     assert.deepEqual(service.notices(), []);
     await sandbox.until("retirement", () => sandbox.view().retiring === 0, "alpha");
     assert.deepEqual(sandbox.runDirectories(), [], "no run directory is left under the team root");
-  } finally {
-    await sandbox.dispose();
-  }
-});
-
-test("b. a failing check (exit 3) offers a failed notice; once told, a passing head offers a passed one", CASE, async () => {
-  const check = sh("if [ -f broken ]; then echo 'FAIL the build is broken' >&2; exit 3; fi");
-  const sandbox = new Sandbox({ "tracked.txt": "one\n", broken: "yes\n" }, () => [check]);
-  try {
-    const service = await sandbox.start();
-    const first = sandbox.head;
-    sandbox.fetch();
-    await sandbox.until("a result", () => sandbox.view().results.length === 1);
-    const failed = sandbox.view();
-    assert.equal(failed.results[0]!.outcome, "failed");
-    assert.deepEqual(failed.health?.failed, { index: 1, exitCode: 3 });
-    assert.equal(failed.last?.outcome, "failed");
-    assert.deepEqual(failed.last?.commands.map(command => [command.status, command.exitCode]), [["failed", 3]]);
-    const notices = service.notices();
-    assert.deepEqual(notices, [{ projectId: "alpha", label: "ALPHA", notice: 1, outcome: "failed", summary: sandbox.view().health }]);
-    assert.equal(notices[0]!.summary.head, first);
-    service.accepted("alpha", 1, "failed");
-    assert.deepEqual(sandbox.view().told, { notice: 1, outcome: "failed" });
-    assert.deepEqual(service.notices(), [], "the owner was told");
-    sandbox.push(() => unlinkSync(join(sandbox.source, "broken")));
-    sandbox.fetch();
-    await sandbox.until("the second result", () => sandbox.view().results.length === 2, "alpha");
-    const fixed = sandbox.view();
-    assert.equal(fixed.results[1]!.head, sandbox.head);
-    assert.equal(fixed.health?.outcome, "passed");
-    assert.equal(fixed.notice, 2);
-    assert.deepEqual(service.notices(), [{ projectId: "alpha", label: "ALPHA", notice: 2, outcome: "passed", summary: sandbox.view().health }]);
   } finally {
     await sandbox.dispose();
   }

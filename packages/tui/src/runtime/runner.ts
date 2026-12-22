@@ -26,8 +26,9 @@ import {
 import { resolveTheme, type Theme, type ThemePreference } from "../theme/tokens.js";
 import type { InspectorDataBundle, TeamInspectorData } from "../views/inspector-helpers.js";
 import type { BoardItemMeta, HostStatusSummary, SwarmRenderData, ViewRenderContext } from "../views/view-types.js";
+import { createWorkbenchScreenRenderer } from "../views/workbench-screen.js";
 import {
-  adaptInputEvent, computeComposerDisplayColumn, selectedBoardItem, type AdaptedRuntimeEffect,
+  adaptInputEvent, selectedBoardItem, type AdaptedRuntimeEffect,
 } from "./key-adapter.js";
 import {
   activeComposerScopeKey,
@@ -40,7 +41,6 @@ import {
   parseThemeEnv,
   readErrorText,
   readHttpErrorStatus,
-  renderFallbackWorkbenchScreen,
   resolvePaletteSelectionOutcome,
   resolvePickerCompletionText,
   resolveTeamMemberSessionId,
@@ -49,7 +49,7 @@ import {
   planComposerMutation, planSlashExecution, resolveMissingRevision,
 } from "./slash.js";
 
-export { formatExitReceipt, renderFallbackWorkbenchScreen, resolveTeamMemberSessionId } from "./runner-helpers.js";
+export { formatExitReceipt, resolveTeamMemberSessionId } from "./runner-helpers.js";
 
 export interface WorkbenchInputStream extends TerminalInputStream, ProbeInputStream {
   setEncoding?(encoding: BufferEncoding): void;
@@ -66,7 +66,6 @@ export interface WorkbenchRenderContext {
   state: WorkbenchState;
   theme: Theme;
   composer: ComposerState;
-  composerDisplayColumn: number;
   nowMs: number;
   xtermPanes?: ReadonlyMap<string, XtermPane>;
   host?: HostStatusSummary;
@@ -177,7 +176,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
   const env = options.env ?? process.env;
   const now = options.now ?? (() => Date.now());
   const generateId = options.generateId ?? randomUUID;
-  const renderer = options.renderer ?? renderFallbackWorkbenchScreen;
+  const renderer = options.renderer ?? createWorkbenchScreenRenderer();
   const escapeFlushMs = options.escapeFlushMs ?? DEFAULT_ESCAPE_FLUSH_MS;
   const frameIntervalMs = options.frameIntervalMs ?? DEFAULT_FRAME_INTERVAL_MS;
 
@@ -259,7 +258,6 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
       state,
       theme,
       composer: composerState,
-      composerDisplayColumn: computeComposerDisplayColumn(composerState),
       nowMs: now(),
       xtermPanes,
       ...(options.hostLabel ? { host: { hostName: options.hostLabel } } : {}),

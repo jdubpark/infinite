@@ -89,7 +89,6 @@ export interface WorkspaceKnowledge {
   briefs?: KnowledgeRepositoryBrief[]; diagrams?: Diagram[];
 }
 
-export interface KnowledgeMutation { requestId: string; revision: number }
 export type KnowledgeProjectInput = Pick<KnowledgeProject, "name" | "description" | "repositoryIds">;
 export type KnowledgeFeatureInput = Pick<KnowledgeFeature, "projectId" | "title" | "description" | "repositoryIds" | "workIds" | "componentIds" | "status" | "sourceUrl">;
 export type KnowledgePlanInput = Pick<KnowledgePlan, "componentId" | "repositoryIds" | "title" | "text" | "status" | "sourceUrl" | "workId">;

@@ -186,11 +186,6 @@ export class CheckOutputScanner {
     kept.lines++; kept.bytes += cost;
   }
 }
-export function scanCheckOutput(text: string): CheckScan {
-  const scanner = new CheckOutputScanner();
-  scanner.push(Buffer.from(text, "utf8"), "stdout");
-  return scanner.finish();
-}
 export function unrecognisedTail(output: string): string {
   const rows = output.split("\n").map(endRow).filter(row => row.trim() !== "").slice(-TAIL_LINES);
   if (rows.length === 0) return NO_OUTPUT;

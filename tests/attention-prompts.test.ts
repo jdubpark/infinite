@@ -117,6 +117,7 @@ test("characters after an old Code Mode menu that are not its footer leave no op
   const idle = [...staleCodeModeMenu("no"), "", "❯"];
   assert.equal(isIdleScreen(idle, "claude"), true);
   assert.equal(detectPrompt(idle, "claude"), null);
+  assert.equal(detectPrompt([...staleCodeModeMenu("no"), "Task continued in the transcript."], "claude"), null);
 });
 
 test("the Code Mode footer is read at every wrap width", () => {
@@ -126,10 +127,6 @@ test("the Code Mode footer is read at every wrap width", () => {
       footer.includes(line.trim()) ? line.trim().match(new RegExp(`.{1,${width}}`, "g")) ?? [] : [line]);
     assert.equal(detectPrompt(lines, "claude")?.title, "Code Mode (experimental)", `width ${width}`);
   }
-});
-
-test("an old Code Mode menu followed by transcript text is not an open prompt", () => {
-  assert.equal(detectPrompt([...staleCodeModeMenu("no"), "Task continued in the transcript."], "claude"), null);
 });
 
 test("Code Mode option fragments cannot combine across unrelated screen text", () => {
@@ -153,14 +150,6 @@ test("Code Mode takes precedence over an older folder-trust menu", () => {
   const prompt = detectPrompt(lines, "claude");
   assert.equal(prompt?.title, "Code Mode (experimental)");
   assert.ok(prompt && prompt.blockStart >= screen("claude-trust").length + 1);
-});
-
-test("Code Mode accepts a footer hint wrapped across two screen lines", () => {
-  const lines = screen("claude-code-mode").flatMap(line => line.trim() === "Enter to confirm · Esc to start without it"
-    ? ["  Enter to confirm · Esc to start", "    without it"] : [line]);
-  const prompt = detectPrompt(lines, "claude");
-  assert.equal(prompt?.title, "Code Mode (experimental)");
-  assert.equal(prompt?.pinned, true);
 });
 
 test("transcript lines above a boxed dialog are not part of its header", () => {

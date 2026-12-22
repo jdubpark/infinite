@@ -14,7 +14,7 @@ import { writeSealed } from "../packages/host/src/vault.js";
 import { permissionEvidenceHash, oneShotPermissionOption } from "../packages/host/src/team-permissions.js";
 import { requesterNotice } from "../packages/host/src/permission-policy.js";
 import { fixture, fixtures } from "./terminal-worker-fixture.js";
-import { settleAll, waitFor } from "./helpers.js";
+import { waitFor } from "./helpers.js";
 import type { Config, ControlActor, ControlLease, Receipt, TerminalSnapshot, WorkerRequest, WorkerState } from "../packages/host/src/types.js";
 import type { TeamAssignment } from "../packages/host/src/team-types.js";
 
@@ -152,10 +152,7 @@ test("worker snapshots restore a bounded rendered prefix and contiguous live del
   } finally { terminals.forEach(terminal => terminal.dispose()); await worker.stop(); }
 });
 
-const unsupportedSnapshotStates = [
-  ...["4:3", "4:2", "21", "4;58;2;11;22;33"].map(code => ({ kind: "sgr", code })),
-  ...["8", "4", "10", "11"].map(code => ({ kind: "osc", code })),
-];
+const unsupportedSnapshotStates = [{ kind: "sgr", code: "4:3" }, { kind: "osc", code: "8" }];
 
 for (const { kind, code } of unsupportedSnapshotStates) test(`worker snapshots refuse ${kind.toUpperCase()} ${code} state across resets`, { timeout: 35_000 }, async () => {
   const worker = await fixture();

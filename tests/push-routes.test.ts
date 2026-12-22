@@ -16,6 +16,7 @@ test("device push routes validate input, accept any paired role, and delete", { 
     const ok = await host.fetchApi("/devices/push", "controller", { token: TOKEN, platform: "android" });
     assert.equal(ok.status, 200);
     assert.deepEqual(ok.body, { ok: true, push: false });
+    assert.equal((await host.fetchApi("/devices/push", "controller", { token: TOKEN, platform: "android" })).status, 200);
     assert.deepEqual(store().list().map((d) => [d.deviceId, d.token]), [["controller", TOKEN]]);
     assert.equal((await host.fetchApi("/devices/push", "controller", { token: "nope", platform: "android" })).status, 400);
     assert.equal((await host.fetchApi("/devices/push", "controller", { token: TOKEN, platform: "android", extra: 1 })).status, 400);

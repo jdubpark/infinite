@@ -3,8 +3,6 @@ import { activeQueueDecision, decisionTargetKey } from "../state/decision-queue.
 import { canPerformMutation, currentDeepView, topOverlay } from "../state/store.js";
 import type {
   BeginMutationInput,
-  DeviceRole,
-  FreshnessState,
   MutationKind,
   OverlayState,
   PtyHandoffRequest,
@@ -23,11 +21,6 @@ export interface SlashCommandSpec {
   readonly description: string;
   readonly requiredRole?: "owner" | "controller";
   readonly requiresFresh?: boolean;
-}
-
-export interface SlashCommandMenuItem extends SlashCommandSpec {
-  readonly eligible: boolean;
-  readonly disabledReason?: string;
 }
 
 export interface ParsedSlashCommand {
@@ -104,7 +97,6 @@ export const SLASH_COMMAND_SPECS: readonly SlashCommandSpec[] = Object.freeze([
 ]);
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const PROVIDER_COMMANDS = new Set(["claude", "codex", "opencode", "grok", "antigravity"]);
 const THEME_PREFERENCES = new Set<ThemePreference>(["auto", "paper", "dark", "ansi", "no-color"]);
 const SWARM_VIEWS = new Set<SwarmSubView>(["lanes", "wall", "areas"]);
 const MENTION_BOUNDARY_RE = /[\s(\[{]/;
@@ -221,41 +213,6 @@ export function parseSlashCommand(input: string): ParsedSlashCommand | null {
     args: rawArgs ? tokenizeArgs(rawArgs) : [],
     rawArgs,
   };
-}
-
-function roleSatisfies(role: DeviceRole, required?: "owner" | "controller"): boolean {
-  if (!required) return true;
-  if (required === "owner") return role === "owner";
-  return role === "owner" || role === "controller";
-}
-
-export function filterSlashCommands(
-  query: string,
-  role: DeviceRole,
-  freshness: FreshnessState,
-): SlashCommandMenuItem[] {
-  const normalized = query.trim().toLowerCase().replace(/^\//, "");
-  return SLASH_COMMAND_SPECS
-    .filter(spec => !normalized || spec.name.includes(normalized) || spec.description.toLowerCase().includes(normalized))
-    .map(spec => {
-      if (!roleSatisfies(role, spec.requiredRole)) {
-        return {
-          ...spec,
-          eligible: false,
-          disabledReason: spec.requiredRole === "owner"
-            ? "Owner role is required."
-            : "Viewer role cannot run this command.",
-        };
-      }
-      if (spec.requiresFresh && !freshness.mutationsAllowed) {
-        return {
-          ...spec,
-          eligible: false,
-          disabledReason: "Live feed is degraded or stale.",
-        };
-      }
-      return { ...spec, eligible: true };
-    });
 }
 
 function checkMutationGate(
@@ -788,10 +745,6 @@ export async function resolveMissingRevision(
     throw new Error(`Could not read current revision for ${targetKind} ${id}.`);
   }
   return record.revision;
-}
-
-export function isKnownProviderSlashCommand(name: string): boolean {
-  return PROVIDER_COMMANDS.has(name);
 }
 
 export type ComposerMutationPlan =

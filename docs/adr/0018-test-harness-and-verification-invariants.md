@@ -35,7 +35,7 @@ The test suite under `tests/` exercises real child processes, UNIX domain socket
 ### 5. Contract validators, byte pins, and Node-hosted UI stand-ins
 - **Fail-closed schema subset (`tests/wire-schema.ts`)**: Validates team-tool `outputSchema`s against a strict draft-7 subset, pre-scanning the schema and throwing on any unimplemented keyword, `type`, or `format` rather than silently skipping validation (avoiding a cross-workspace JSON Schema dependency).
 - **Prompt byte pins (`register-prompt.test.ts`, `config-identity.test.ts`, `team-prompts.test.ts`)**: Strip installation-specific command paths (`<report-command>`, `<entry-command>`) and assert exact SHA-256 prompt hashes so unintended prompt or schema drift fails immediately.
-- **Floating-point tolerance (`routing-choice.test.ts`)**: Compares golden draws within `1e-12` to absorb last-bit `Math.log`/`Math.cos`/`**` differences across CPUs and Node builds while catching structural generator changes (gated by `ROUTING_ALGORITHM_VERSION`).
+- **Floating-point tolerance (`routing-choice.test.ts`)**: Compares golden draws within `1e-12` to absorb last-bit `Math.log`/`Math.cos`/`**` differences across CPUs and Node builds while catching structural generator changes.
 - **CSS warning gate (`web-stylesheet.test.ts`)**: Runs `esbuild.transform` over `apps/web/src/style.css` and fails on any warning, because esbuild CSS minification only warns on syntax errors (such as a dropped brace) and silently shifts subsequent rules into enclosing blocks.
 - **Node hook/native stand-ins (`tests/fixtures/react-hooks.ts`, `tests/fixtures/mobile-native.ts`)**: Provide minimal synchronous React hook and Expo module doubles so client state hooks run directly under `node --test`.
 

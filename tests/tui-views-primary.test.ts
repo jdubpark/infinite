@@ -34,7 +34,6 @@ import {
   resolveWorkbenchFrameLayout,
 } from "../packages/tui/src/views/frame.js";
 import {
-  SLASH_COMMANDS,
   buildCommandPaletteEntries,
   buildMentionPaletteEntries,
   buildSlashPaletteEntries,
@@ -44,7 +43,6 @@ import {
 import { renderSparkline, renderSwarmView } from "../packages/tui/src/views/swarm.js";
 import { createWorkbenchScreenRenderer } from "../packages/tui/src/views/workbench-screen.js";
 import {
-  computeComposerScreenColumn,
   formatClockHHMM,
   formatClockHHMMSS,
   type BoardItemMeta,
@@ -427,7 +425,6 @@ function makeContext(
     state,
     theme,
     composer,
-    composerDisplayColumn: computeComposerScreenColumn(composer),
     nowMs: BASE_NOW_MS,
     host: {
       hostName: "prod-box",
@@ -552,9 +549,7 @@ test("frame preserves zero layout jump on stale/receipt transitions and aligns C
   assert.equal(staleRun.vt.line(0).includes("Decisions(4)"), false);
 
   composerCtrl.insertText("한글🚀a");
-  const cjkState = makeContext(state, FOREST_DARK_THEME, composerCtrl, {
-    composerDisplayColumn: composerCtrl.getState().cursor.displayColumn,
-  });
+  const cjkState = makeContext(state, FOREST_DARK_THEME, composerCtrl);
   const cjkRun = renderToVirtualTerminal(110, 32, cjkState, renderBoardView);
   assert.ok(cjkRun.cursor, "composer cursor must be emitted while focused");
   const expectedCursorX = liveLayout.composer.x + 1 + 2 + stringWidth("한글🚀a");
@@ -583,7 +578,6 @@ test("frame preserves zero layout jump on stale/receipt transitions and aligns C
 });
 
 test("palette, slash, mention, decision-inline, confirm, and help overlays enforce role gating and anchoring", () => {
-  assert.ok(SLASH_COMMANDS.length >= 30);
   const viewerState = reduceWorkbench(makeRichState("board"), { type: "set-role", role: "viewer" });
   const viewerCtx = makeContext(viewerState, WARM_PAPER_THEME);
 
@@ -921,7 +915,6 @@ test("workbench-screen composes all views and deduplicates the Session Detail re
     state,
     theme: WARM_PAPER_THEME,
     composer: composerCtrl.getState(),
-    composerDisplayColumn: 0,
     nowMs: BASE_NOW_MS,
     host: { hostName: "prod-box" },
     inspectorData: {

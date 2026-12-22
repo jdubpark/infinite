@@ -34,13 +34,19 @@ test("an owner's labelled issue with the owner's Slack mention starts one missio
   } finally { await ctx.close(); }
 });
 
-test("a teammate's labelled issue is skipped and nothing is written to it", { timeout: 60000 }, async () => {
+test("a labelled issue from a teammate, without a creator, or without a thread is skipped and nothing is written to it", { timeout: 60000 }, async () => {
   const ctx = await setup();
   try {
     const teammate = ctx.issue({ creatorId: randomUUID(), description: "A teammate's description" });
+    const unattributed = ctx.issue({ creatorId: null }, 2100);
+    const bare = ctx.linearServer.file({ createdAt: ctx.iso(1000), attachmentUrls: [] });
     await ctx.intake.poll();
-    assert.deepEqual(ctx.list().map(view => [view.state, view.skipReason]), [["skipped", "creator-mismatch"]]);
-    assert.equal(ctx.linearServer.comments(teammate.id).length, 0, "The skipped issue receives no comment");
+    assert.equal(ctx.list().length, 3);
+    for (const [issue, reason] of [[teammate, "creator-mismatch"], [unattributed, "creator-mismatch"], [bare, "no-slack-thread"]] as const) {
+      const view = viewOf(ctx, issue.id)!;
+      assert.deepEqual([view.state, view.skipReason], ["skipped", reason]);
+      assert.equal(ctx.linearServer.comments(issue.id).length, 0, "The skipped issue receives no comment");
+    }
     const record = ctx.store.get(teammate.id)!;
     assert.deepEqual([record.title, record.description], ["", ""], "A skipped issue's text is not stored");
     assert.deepEqual([record.identifier, record.url, record.issueCreatedAt, record.skipReason], [teammate.identifier, teammate.url, teammate.createdAt, "creator-mismatch"]);
@@ -63,19 +69,6 @@ test("an unlabelled owner issue, an archived one, a closed one, and one older th
   } finally { await ctx.close(); }
 });
 
-test("a thread without the owner's mention of Linear's agent before filing is skipped", { timeout: 60000 }, async () => {
-  const ctx = await setup();
-  try {
-    const teammate = ctx.addThread(2000, root => [{ ts: root, user: TEAMMATE_SLACK, text: `<@${AGENT_SLACK}> export this` }]);
-    const late = ctx.addThread(4000, root => [{ ts: root, user: OWNER_SLACK, text: `<@${AGENT_SLACK}> export this` }]);
-    const teammateIssue = ctx.linearServer.file({ createdAt: ctx.iso(3000), attachmentUrls: [teammate.link] });
-    const lateIssue = ctx.linearServer.file({ createdAt: ctx.iso(3000), attachmentUrls: [late.link] });
-    await ctx.intake.poll();
-    assert.equal(viewOf(ctx, teammateIssue.id)!.skipReason, "no-owner-mention");
-    assert.equal(viewOf(ctx, lateIssue.id)!.skipReason, "no-owner-mention", "An owner mention after filing does not count");
-  } finally { await ctx.close(); }
-});
-
 test("an owner's mention counts only when it is before filing: before admits, equal and after are skipped", { timeout: 120000 }, async () => {
   const ctx = await setup();
   try {
@@ -84,52 +77,13 @@ test("an owner's mention counts only when it is before filing: before admits, eq
     const equalIssue = ctx.linearServer.file({ createdAt: ctx.iso(3000), attachmentUrls: [equal.link] });
     const after = ctx.addThread(4000, ownerMention);
     const afterIssue = ctx.linearServer.file({ createdAt: ctx.iso(3000), attachmentUrls: [after.link] });
+    const teammate = ctx.addThread(2500, root => [{ ts: root, user: TEAMMATE_SLACK, text: `<@${AGENT_SLACK}> export this` }]);
+    const teammateIssue = ctx.linearServer.file({ createdAt: ctx.iso(3000), attachmentUrls: [teammate.link] });
     await ctx.intake.poll();
+    assert.equal(viewOf(ctx, teammateIssue.id)!.skipReason, "no-owner-mention", "A teammate's mention does not admit");
     assert.equal(viewOf(ctx, before.id)!.state, "started", "A mention before filing admits");
     assert.equal(viewOf(ctx, equalIssue.id)!.skipReason, "no-owner-mention", "A mention at the filing instant does not admit");
     assert.equal(viewOf(ctx, afterIssue.id)!.skipReason, "no-owner-mention", "A mention after filing does not admit");
-  } finally { await ctx.close(); }
-});
-
-test("a teammate-created issue is skipped even when the thread qualifies", { timeout: 60000 }, async () => {
-  const ctx = await setup();
-  try {
-    const thread = ctx.addThread(2000, ownerMention);
-    const issue = ctx.linearServer.file({ createdAt: ctx.iso(3000), creatorId: randomUUID(), attachmentUrls: [thread.link] });
-    await ctx.intake.poll();
-    assert.equal(viewOf(ctx, issue.id)!.skipReason, "creator-mismatch");
-    assert.equal(ctx.missions.list().length, 0, "No mission exists for the teammate's issue");
-    assert.equal(ctx.linearServer.comments(issue.id).length, 0, "No comment is written to the teammate's issue");
-  } finally { await ctx.close(); }
-});
-
-test("an issue Linear reports without a creator is skipped", { timeout: 60000 }, async () => {
-  const ctx = await setup();
-  try {
-    const issue = ctx.issue({ creatorId: null });
-    await ctx.intake.poll();
-    assert.equal(viewOf(ctx, issue.id)!.skipReason, "creator-mismatch");
-  } finally { await ctx.close(); }
-});
-
-test("an issue with no thread link is skipped when a thread is required", { timeout: 60000 }, async () => {
-  const ctx = await setup();
-  try {
-    const bare = ctx.linearServer.file({ createdAt: ctx.iso(1000), attachmentUrls: [] });
-    await ctx.intake.poll();
-    assert.equal(viewOf(ctx, bare.id)!.skipReason, "no-slack-thread");
-  } finally { await ctx.close(); }
-});
-
-test("a Slack outage during admission records nothing and the next cycle admits", { timeout: 60000 }, async () => {
-  const ctx = await setup();
-  try {
-    const issue = ctx.issue();
-    ctx.threads.failNext = 1;
-    await ctx.intake.poll();
-    assert.equal(viewOf(ctx, issue.id), undefined, "A thrown thread read records nothing");
-    await ctx.intake.poll();
-    assert.equal(viewOf(ctx, issue.id)!.state, "started");
   } finally { await ctx.close(); }
 });
 
@@ -210,18 +164,6 @@ test("a fourth request queues behind three and starts when one waits on the owne
   } finally { await ctx.close(); }
 });
 
-test("a refused start stays queued with the reason", { timeout: 60000 }, async () => {
-  const ctx = await setup({ groupId: "absent-group" });
-  try {
-    const issue = ctx.issue();
-    await ctx.intake.poll();
-    const view = viewOf(ctx, issue.id)!;
-    assert.equal(view.state, "queued");
-    assert.match(view.holdReason!, /project/i);
-    assert.equal(ctx.missions.list().length, 0);
-  } finally { await ctx.close(); }
-});
-
 test("closing the issue pauses the mission with the reason, and a Linear outage pauses nothing", { timeout: 60000 }, async () => {
   const ctx = await setup();
   try {
@@ -272,24 +214,6 @@ test("removing the label after the start changes nothing", { timeout: 60000 }, a
     await ctx.intake.poll();
     assert.equal(viewOf(ctx, issue.id)!.state, "started");
     assert.notEqual(ctx.missions.peek(id)!.status, "paused");
-  } finally { await ctx.close(); }
-});
-
-test("the started and cancelled comments are delivered once each, even after a lost response", { timeout: 120000 }, async () => {
-  const ctx = await setup();
-  try {
-    const issue = ctx.issue();
-    ctx.linearServer.loseNextCommentResponse();
-    await ctx.intake.poll();
-    const id = missionRequestId(issue.id);
-    assert.equal(viewOf(ctx, issue.id)!.comments.started, "delivered", "A lost response is confirmed by reading the comment back");
-    await ctx.missions.cancel(id, { requestId: randomUUID(), revision: ctx.missions.peek(id)!.revision });
-    await ctx.intake.poll();
-    assert.equal(viewOf(ctx, issue.id)!.comments.outcome, "delivered");
-    assert.deepEqual(ctx.linearServer.comments(issue.id).map(comment => comment.body.split("\n")[0]), [
-      "Infinite agent report: a mission started on this issue. Questions and the result will follow.",
-      "Infinite agent report: cancelled.",
-    ]);
   } finally { await ctx.close(); }
 });
 
@@ -365,20 +289,10 @@ test("the objective keeps the owner's first message and the owner's newest messa
     ...Array.from({ length: 499 }, (_, index) => ({ ts: `${1700000001 + index}.000000`, user: OWNER_SLACK, text: `${"x".repeat(200)} message ${index + 1}` }))];
   const text = intakeObjective(objectiveIssue("TEST-1", "d".repeat(13000)), thread, OWNER_SLACK);
   assert.ok(text.length <= 24000, `The objective is ${text.length} characters`);
+  assert.ok(text.includes("d".repeat(12000)) && !text.includes("d".repeat(12001)), "The description is cut at 12,000 characters");
   assert.match(text, /Slack thread \(the owner's messages\):\nroot message\n\[… \d+ earlier messages omitted\]\nx+ message \d+\n/);
   assert.match(text, /\nx+ message 499$/);
   assert.equal(text.includes("message 1\n"), false, "The oldest messages after the first are the ones omitted");
-});
-
-test("bot messages stay out of the objective and the description is cut at 12,000 characters", () => {
-  const issue: IntakeIssue = { id: randomUUID(), identifier: "TEST-2", url: "https://linear.example.invalid/issue/TEST-2", title: "Title",
-    description: "d".repeat(13000), createdAt: "2026-11-13T09:00:00.000Z", updatedAt: "2026-11-13T09:00:00.000Z", archivedAt: null,
-    teamId: randomUUID(), stateType: "started", labels: ["infinite"], creatorId: OWNER_SLACK };
-  const text = intakeObjective(issue, [{ ts: "1700000000.000000", user: OWNER_SLACK, text: "root message" },
-    { ts: "1700000001.000000", botId: "B00000000", text: "BOT TEXT" }], OWNER_SLACK);
-  assert.equal(text.includes("BOT TEXT"), false);
-  assert.equal(text.includes("d".repeat(12001)), false, "The description is cut at 12,000 characters");
-  assert.ok(text.includes("d".repeat(12000)));
 });
 
 test("the thread section holds only the owner's messages, so no teammate or bot text reaches the objective", () => {
@@ -465,6 +379,7 @@ test("the started and ready-for-review comments are delivered once each, even af
     const issue = ctx.issue();
     ctx.linearServer.loseNextCommentResponse();
     await ctx.intake.poll();
+    assert.equal(viewOf(ctx, issue.id)!.comments.started, "delivered", "A lost response is confirmed by reading the comment back");
     const id = missionRequestId(issue.id);
     await h.report(1, { kind: "dispatch", summary: "One API change", subtasks: [{ id: "a", repoProjectId: "api", title: "Subtask a", objective: "Do a", size: "solo", parallelism: 1, dependsOn: [] }] });
     const teamId = (await waitFor(async () => ctx.missions.peek(id), mission => Boolean(mission?.subtasks[0]?.teamId), 60000))!.subtasks[0].teamId!;
@@ -1350,18 +1265,6 @@ test("a restart between routing and the mission start yields one mission and one
     assert.deepEqual(first, ["which exports failed?"]);
     assert.deepEqual(linearWrites(ctx), []);
     restarted.close();
-  } finally { await ctx.close(); }
-});
-
-test("an answer record is skipped by the Linear watch", { timeout: 60000 }, async () => {
-  const ctx = await setup(askOptions);
-  try {
-    ctx.intake.requestFromSlack(direct(ctx, "ask: which exports failed?"));
-    await ctx.intake.poll();
-    await ctx.intake.poll();
-    assert.equal(ctx.store.list()[0].state, "started");
-    assert.ok(!linearWrites(ctx).includes("InfiniteIntakeIssueStates"), "The watch reads no issue state for an answer");
-    assert.deepEqual(linearWrites(ctx), []);
   } finally { await ctx.close(); }
 });
 

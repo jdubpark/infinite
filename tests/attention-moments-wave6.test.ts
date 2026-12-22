@@ -1,121 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { deriveMoments, type Moment } from "../packages/attention/src/moments.js";
-import type { PromptSource, SignalData, SignalEvent, SignalSource } from "../packages/attention/src/types.js";
-
-const refBasename = (p: string) => p.split("/").filter(Boolean).at(-1) ?? p;
-const refS = (v: unknown) => (typeof v === "string" ? v : "");
-
-function referenceEditExpansion(tool: string, input: Record<string, unknown>) {
-  if (tool === "Edit") return { label: "Edit", text: `- ${refS(input.old_string)}\n+ ${refS(input.new_string)}` };
-  if (tool === "Write") return { label: "Write", text: `wrote ${refS(input.content).length} chars` };
-  return { label: tool, text: JSON.stringify(input, null, 2) };
-}
-
-function referenceDeriveMoments(events: SignalEvent[]): Moment[] {
-  const out: Moment[] = [];
-  const openTools = new Map<string, Moment>();
-  const openByName = new Map<string, Moment>();
-  let quiet: { reads: number; searches: number; other: number; moment?: Moment } = { reads: 0, searches: 0, other: 0 };
-  let lastEdit: Moment | undefined;
-  const prompts = new Map<number, Moment>();
-
-  const flushQuiet = () => { quiet = { reads: 0, searches: 0, other: 0 }; };
-  const quietTitle = () => {
-    const parts: string[] = [];
-    if (quiet.reads) parts.push(`Read ${quiet.reads} file${quiet.reads === 1 ? "" : "s"}`);
-    if (quiet.searches) parts.push(`searched ${quiet.searches} time${quiet.searches === 1 ? "" : "s"}`);
-    if (quiet.other) parts.push(`${quiet.other} other tool call${quiet.other === 1 ? "" : "s"}`);
-    return parts.join(", ");
-  };
-
-  for (const e of events) {
-    const d = e.data;
-    const id = String(e.seq);
-    switch (d.kind) {
-      case "turn-start":
-        flushQuiet(); lastEdit = undefined;
-        out.push({ id, at: e.at, kind: "turn", title: d.automatic ? "Continued after the answer" : d.prompt ?? "New turn", source: d.source, expanded: d.prompt ? [{ label: d.automatic ? "Provider's own prompt" : "Request", text: d.prompt }] : [] });
-        break;
-      case "turn-end":
-        flushQuiet(); lastEdit = undefined;
-        out.push({ id, at: e.at, kind: "turn", title: d.failed ? "Turn failed" : d.message?.split("\n").find((l) => l.trim())?.trim() ?? "Finished a turn", source: d.source, status: d.failed ? "failed" : undefined, expanded: d.message ? [{ label: "Message", text: d.message }] : [] });
-        break;
-      case "tool-start": {
-        if (d.quiet) {
-          if (d.tool === "Read") quiet.reads++; else if (d.tool === "Grep" || d.tool === "Glob" || d.tool === "WebSearch") quiet.searches++; else quiet.other++;
-          if (!quiet.moment) { quiet.moment = { id, at: e.at, kind: "quiet", title: "", source: d.source, expanded: [] }; out.push(quiet.moment); }
-          quiet.moment.title = quietTitle();
-          break;
-        }
-        const path = refS(d.input.file_path) || refS(d.input.notebook_path);
-        const isEdit = /^(Edit|Write|MultiEdit|NotebookEdit)$/.test(d.tool) && path !== "";
-        if (!isEdit) lastEdit = undefined;
-        if (isEdit && lastEdit && lastEdit.detail === path) {
-          lastEdit.count = (lastEdit.count ?? 1) + 1;
-          lastEdit.expanded.push(referenceEditExpansion(d.tool, d.input));
-          openTools.set(d.toolUseId ?? id, lastEdit);
-          break;
-        }
-        const m: Moment = isEdit
-          ? { id, at: e.at, kind: "edit", title: refBasename(path) || d.tool, detail: path, status: "running", count: 1, source: d.source, expanded: [referenceEditExpansion(d.tool, d.input)] }
-          : { id, at: e.at, kind: "command", title: d.tool === "Bash" || d.tool === "PowerShell" ? refS(d.input.command).split("\n")[0].slice(0, 200) : d.tool === "AskUserQuestion" ? "Asked a question" : d.tool, destructive: d.destructive?.pattern, status: "running", source: d.source, expanded: [{ label: "Input", text: JSON.stringify(d.input, null, 2) }] };
-        if (isEdit) lastEdit = m;
-        out.push(m);
-        openTools.set(d.toolUseId ?? id, m);
-        openByName.set(d.tool, m);
-        break;
-      }
-      case "tool-end": {
-        const m = (d.toolUseId && openTools.get(d.toolUseId)) || openByName.get(d.tool);
-        if (!m) break;
-        m.status = d.ok ? "ok" : "failed";
-        const bits = [d.summary, d.durationMs !== undefined ? `${(d.durationMs / 1000).toFixed(1)}s` : undefined, d.error].filter(Boolean);
-        if (m.kind === "command" && bits.length) m.detail = bits.join(" · ");
-        if (d.files?.length) m.expanded.push({ label: "Changed files", text: d.files.join("\n") });
-        if (d.error) m.expanded.push({ label: "Error", text: d.error });
-        const at = out.lastIndexOf(m);
-        if (at !== -1 && at !== out.length - 1) { out.splice(at, 1); out.push(m); }
-        if (d.toolUseId) openTools.delete(d.toolUseId);
-        openByName.delete(d.tool);
-        break;
-      }
-      case "prompt-open": {
-        const m: Moment = { id, at: e.at, kind: "decision", title: d.prompt.title, detail: "Waiting", destructive: d.prompt.destructive?.pattern, source: d.source, expanded: d.prompt.detail ? [{ label: "Detail", text: d.prompt.detail }] : [] };
-        prompts.set(e.seq, m);
-        out.push(m);
-        break;
-      }
-      case "answer": {
-        const m = prompts.get(d.promptId);
-        if (m) m.detail = `${d.option?.label ?? (d.text ? "Replied with text" : "Answered")} · answered through Infinite${d.result === "closed" ? "" : ` (${d.result})`}`;
-        break;
-      }
-      case "prompt-closed": {
-        const m = prompts.get(d.promptId);
-        if (m && (m.detail === "Waiting" || !m.detail)) m.detail = d.reason === "vanished" ? `${d.label ?? "Answered"} elsewhere` : d.reason === "superseded" ? "Replaced by another prompt" : d.label ?? "Resolved";
-        break;
-      }
-      case "error":
-        out.push({ id, at: e.at, kind: "notice", title: d.message.split("\n")[0].slice(0, 200), status: "failed", source: d.source, expanded: [{ label: "Error", text: d.message }] });
-        break;
-      case "notice":
-        if (d.type === "prompt-merged" && d.promptId !== undefined) {
-          const m = prompts.get(d.promptId);
-          if (m) {
-            if (d.title) m.title = d.title;
-            m.expanded = d.detail ? [{ label: "Detail", text: d.detail }] : [];
-          }
-          break;
-        }
-        if (d.type === "session_end" || d.type === "auth_success" || d.type === "permission_denied")
-          out.push({ id, at: e.at, kind: "notice", title: d.title ?? d.type.replace(/_/g, " "), detail: d.message, source: d.source, expanded: [] });
-        break;
-      default: break;
-    }
-  }
-  return out.reverse();
-}
+import { deriveMoments } from "../packages/attention/src/moments.js";
+import type { SignalData, SignalEvent } from "../packages/attention/src/types.js";
 
 function makeEvent(seq: number, data: Partial<SignalData> & { kind: SignalData["kind"] }): SignalEvent {
   return {
@@ -124,18 +10,6 @@ function makeEvent(seq: number, data: Partial<SignalData> & { kind: SignalData["
     type: "signal",
     data: { source: "hook", provider: "claude", ...data } as SignalData,
   };
-}
-
-function createRng(seed: number) {
-  let state = seed >>> 0;
-  return () => {
-    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
-    return state / 0x100000000;
-  };
-}
-
-function pick<T>(rng: () => number, items: readonly T[]): T {
-  return items[Math.floor(rng() * items.length)]!;
 }
 
 test("basename edge cases on Edit and command fallback", () => {
@@ -148,8 +22,6 @@ test("basename edge cases on Edit and command fallback", () => {
     makeEvent(6, { kind: "tool-start", tool: "Edit", toolUseId: "e5", input: { file_path: "bare.ts" }, quiet: false }),
   ];
   const actual = deriveMoments(events);
-  const expected = referenceDeriveMoments(events);
-  assert.deepEqual(actual, expected);
   assert.deepEqual(
     actual.map((m) => `${m.kind}:${m.title}`),
     ["edit:bare.ts", "edit:b", "edit:c.ts", "edit:///", "edit:/", "command:Edit"],
@@ -164,13 +36,14 @@ test("multi-line turn-end messages with leading blank and CRLF lines", () => {
     makeEvent(4, { kind: "turn-end" }),
     makeEvent(5, { kind: "turn-end", message: "\n\nIgnored\n", failed: true }),
   ];
-  const actual = deriveMoments(events);
-  const expected = referenceDeriveMoments(events);
-  assert.deepEqual(actual, expected);
-  assert.deepEqual(
-    actual.map((m) => m.title),
-    ["Turn failed", "Finished a turn", "Finished a turn", "Finished a turn", "First line"],
-  );
+  const message = (text: string) => [{ label: "Message", text }];
+  assert.deepEqual(deriveMoments(events).map((m) => [m.title, m.status, m.expanded]), [
+    ["Turn failed", "failed", message("\n\nIgnored\n")],
+    ["Finished a turn", undefined, []],
+    ["Finished a turn", undefined, []],
+    ["Finished a turn", undefined, message("  \r\n \t \n  ")],
+    ["First line", undefined, message("\r\n   \r\n\t\n  First line  \r\nSecond line\n")],
+  ]);
 });
 
 test("multi-line Bash commands and error messages truncate on first line at 200 chars", () => {
@@ -184,14 +57,17 @@ test("multi-line Bash commands and error messages truncate on first line at 200 
     makeEvent(6, { kind: "error", where: "hooks", message: "" }),
   ];
   const actual = deriveMoments(events);
-  const expected = referenceDeriveMoments(events);
-  assert.deepEqual(actual, expected);
   assert.equal(actual[5]!.title, "echo one");
   assert.equal(actual[4]!.title, "x".repeat(200));
   assert.equal(actual[3]!.title, "Write-Host hi\r");
   assert.equal(actual[2]!.title, "first error line");
   assert.equal(actual[1]!.title, "x".repeat(200));
   assert.equal(actual[0]!.title, "");
+  assert.deepEqual(actual.slice(0, 3).map((m) => [m.status, m.expanded]), [
+    ["failed", [{ label: "Error", text: "" }]],
+    ["failed", [{ label: "Error", text: `${longFirst}\ntrailing` }]],
+    ["failed", [{ label: "Error", text: "first error line\nsecond error line" }]],
+  ]);
 });
 
 test("coalesced Edit moments with multiple interleaved tool-end events", () => {
@@ -205,171 +81,116 @@ test("coalesced Edit moments with multiple interleaved tool-end events", () => {
     makeEvent(7, { kind: "tool-end", tool: "Bash", toolUseId: "b1", ok: true, durationMs: 1200, summary: "ok" }),
   ];
   const actual = deriveMoments(events);
-  const expected = referenceDeriveMoments(events);
-  assert.deepEqual(actual, expected);
   assert.deepEqual(
     actual.map((m) => `${m.kind}:${m.id}:${m.status ?? "none"}`),
     ["command:3:ok", "edit:1:failed", "turn:5:none"],
   );
+  assert.equal(actual[0]!.detail, "ok · 1.2s");
   assert.equal(actual[1]!.count, 2);
+  assert.deepEqual(actual[1]!.expanded, [
+    { label: "Edit", text: "- a\n+ b" },
+    { label: "Edit", text: "- b\n+ c" },
+    { label: "Changed files", text: "/workspace/app.ts" },
+    { label: "Error", text: "conflict" },
+  ]);
 });
 
-test("100-case seeded differential test matches referenceDeriveMoments", () => {
-  const sources: SignalSource[] = ["hook", "osc", "screen", "host", "protocol"];
-  const promptSources: PromptSource[] = ["hook", "osc", "screen", "protocol"];
-  const paths = ["", "/", "///", "/a/b/c.ts", "/a/b///", "bare.ts", "/workspace/src/main.ts"];
-  const commands = ["ls -la", "echo a\necho b", "cmd\r\nnext", "z".repeat(240) + "\nrest", ""];
-  const messages = [undefined, "", "  \n\t\r\n ", "\r\n\n  Done!  \nMore details", "Single line"];
-  const editTools = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
-  const quietTools = ["Read", "Grep", "Glob", "WebSearch", "ListDir"];
-  const loudTools = ["Bash", "PowerShell", "AskUserQuestion", "CustomTool"];
-
-  for (let seed = 1; seed <= 100; seed++) {
-    const rng = createRng(seed * 7919 + 17);
-    const len = 10 + Math.floor(rng() * 50);
-    const events: SignalEvent[] = [];
-    const activeTools: { tool: string; toolUseId?: string }[] = [];
-    const promptIds: number[] = [];
-
-    for (let seq = 1; seq <= len; seq++) {
-      const source = pick(rng, sources);
-      const roll = rng();
-
-      if (roll < 0.08) {
-        events.push(makeEvent(seq, {
-          kind: "turn-start",
-          source,
-          automatic: rng() < 0.35 ? true : undefined,
-          prompt: rng() < 0.75 ? `prompt ${seq}` : undefined,
-        }));
-      } else if (roll < 0.16) {
-        events.push(makeEvent(seq, {
-          kind: "turn-end",
-          source,
-          failed: rng() < 0.25 ? true : undefined,
-          message: pick(rng, messages),
-        }));
-      } else if (roll < 0.28) {
-        events.push(makeEvent(seq, {
-          kind: "tool-start",
-          source,
-          tool: pick(rng, quietTools),
-          input: { file_path: "/workspace/q.ts" },
-          quiet: true,
-        }));
-      } else if (roll < 0.44) {
-        const tool = pick(rng, editTools);
-        const path = pick(rng, paths);
-        const toolUseId = rng() < 0.7 ? `tu-${seq}` : undefined;
-        const useNotebook = tool === "NotebookEdit" && rng() < 0.5;
-        const input: Record<string, unknown> = useNotebook
-          ? { notebook_path: path }
-          : { file_path: path, old_string: `o${seq}`, new_string: `n${seq}`, content: "abc" };
-        events.push(makeEvent(seq, { kind: "tool-start", source, tool, toolUseId, input, quiet: false }));
-        activeTools.push({ tool, toolUseId });
-      } else if (roll < 0.56) {
-        const tool = pick(rng, loudTools);
-        const toolUseId = rng() < 0.7 ? `tu-${seq}` : undefined;
-        const input = tool === "Bash" || tool === "PowerShell" ? { command: pick(rng, commands) } : { arg: seq };
-        events.push(makeEvent(seq, {
-          kind: "tool-start",
-          source,
-          tool,
-          toolUseId,
-          input,
-          quiet: false,
-          destructive: rng() < 0.2 ? { pattern: "danger" } : undefined,
-        }));
-        activeTools.push({ tool, toolUseId });
-      } else if (roll < 0.72) {
-        if (activeTools.length > 0 && rng() < 0.85) {
-          const idx = Math.floor(rng() * activeTools.length);
-          const picked = activeTools[idx]!;
-          if (rng() < 0.7) activeTools.splice(idx, 1);
-          events.push(makeEvent(seq, {
-            kind: "tool-end",
-            source,
-            tool: picked.tool,
-            toolUseId: rng() < 0.8 ? picked.toolUseId : undefined,
-            ok: rng() < 0.75,
-            durationMs: rng() < 0.5 ? Math.floor(rng() * 5000) : undefined,
-            summary: rng() < 0.5 ? `sum-${seq}` : undefined,
-            files: rng() < 0.3 ? ["/workspace/a.ts", "/workspace/b.ts"] : undefined,
-            error: rng() < 0.25 ? `err-${seq}` : undefined,
-          }));
-        } else {
-          events.push(makeEvent(seq, {
-            kind: "tool-end",
-            source,
-            tool: "UnknownTool",
-            toolUseId: `missing-${seq}`,
-            ok: false,
-            error: "stray",
-          }));
-        }
-      } else if (roll < 0.8) {
-        events.push(makeEvent(seq, {
-          kind: "prompt-open",
-          source,
-          prompt: {
-            id: seq,
-            kind: "permission",
-            title: `Prompt ${seq}`,
-            detail: rng() < 0.6 ? `Detail ${seq}` : undefined,
-            options: [{ index: 0, label: "Allow", role: "accept" }],
-            acceptsText: false,
-            source: pick(rng, promptSources),
-            destructive: rng() < 0.2 ? { pattern: "rm" } : undefined,
-          },
-        }));
-        promptIds.push(seq);
-      } else if (roll < 0.86 && promptIds.length > 0) {
-        const promptId = rng() < 0.85 ? pick(rng, promptIds) : seq + 999;
-        events.push(makeEvent(seq, {
-          kind: "answer",
-          source,
-          promptId,
-          requestId: `req-${seq}`,
-          option: rng() < 0.5 ? { index: 0, label: "Allow" } : undefined,
-          text: rng() < 0.5,
-          result: pick(rng, ["closed", "still-open", "changed", "refused"] as const),
-        }));
-      } else if (roll < 0.91 && promptIds.length > 0) {
-        const promptId = rng() < 0.85 ? pick(rng, promptIds) : seq + 999;
-        events.push(makeEvent(seq, {
-          kind: "prompt-closed",
-          source,
-          promptId,
-          reason: pick(rng, ["answered-here", "resolved", "vanished", "superseded"] as const),
-          label: rng() < 0.5 ? "Yes" : undefined,
-        }));
-      } else if (roll < 0.95) {
-        events.push(makeEvent(seq, {
-          kind: "error",
-          source,
-          where: pick(rng, ["provider", "hooks", "host"] as const),
-          message: pick(rng, [
-            "simple error",
-            "line 1\nline 2",
-            "e".repeat(250) + "\nmore",
-            "",
-          ]),
-        }));
-      } else {
-        const type = pick(rng, ["prompt-merged", "session_end", "auth_success", "permission_denied", "other_notice"]);
-        const promptId = promptIds.length > 0 && rng() < 0.8 ? pick(rng, promptIds) : seq + 500;
-        events.push(makeEvent(seq, {
-          kind: "notice",
-          source,
-          type,
-          promptId: type === "prompt-merged" ? promptId : undefined,
-          title: rng() < 0.6 ? `Notice ${seq}` : undefined,
-          detail: rng() < 0.5 ? `Merged detail ${seq}` : undefined,
-          message: rng() < 0.5 ? `Notice message ${seq}` : undefined,
-        }));
-      }
-    }
-
-    assert.deepEqual(deriveMoments(events), referenceDeriveMoments(events), `seed ${seed} mismatch`);
+test("a decision row says how its prompt ended", () => {
+  const closed = (reason: string, label?: string) => ({ kind: "prompt-closed", promptId: 1, reason, label }) as Parameters<typeof makeEvent>[1];
+  const answered = (result: string, text: boolean) => ({ kind: "answer", promptId: 1, requestId: "r", text, result }) as Parameters<typeof makeEvent>[1];
+  for (const [ending, detail] of [
+    [closed("vanished"), "Answered elsewhere"],
+    [closed("vanished", "Yes"), "Yes elsewhere"],
+    [closed("superseded"), "Replaced by another prompt"],
+    [closed("resolved"), "Resolved"],
+    [closed("resolved", "Yes"), "Yes"],
+    [answered("refused", true), "Replied with text · answered through Infinite (refused)"],
+    [answered("still-open", false), "Answered · answered through Infinite (still-open)"],
+    [{ ...closed("vanished"), promptId: 9 }, "Waiting"],
+  ] as const) {
+    const [moment] = deriveMoments([
+      makeEvent(1, { kind: "prompt-open", prompt: { id: 1, kind: "permission", title: "Proceed?", options: [], acceptsText: false, source: "hook", destructive: { pattern: "rm" } } }),
+      makeEvent(2, ending as Parameters<typeof makeEvent>[1]),
+    ]);
+    assert.deepEqual([moment!.title, moment!.detail, moment!.destructive, moment!.expanded], ["Proceed?", detail, "rm", []]);
   }
+});
+
+test("only the session end, sign-in and denied-permission notices get a row", () => {
+  const moments = deriveMoments([
+    makeEvent(1, { kind: "notice", type: "session_end" }),
+    makeEvent(2, { kind: "notice", type: "auth_success", title: "Signed in", message: "Account ready" }),
+    makeEvent(3, { kind: "notice", type: "permission_denied", message: "Bash was denied" }),
+    makeEvent(4, { kind: "notice", type: "other_notice", title: "Ignored" }),
+  ]);
+  assert.deepEqual(moments.map(m => [m.kind, m.title, m.detail]), [
+    ["notice", "permission denied", "Bash was denied"],
+    ["notice", "Signed in", "Account ready"],
+    ["notice", "session end", undefined],
+  ]);
+});
+
+test("tools are described by kind, and an end without an id closes the newest open tool of its name", () => {
+  const start = (seq: number, tool: string, input: Record<string, unknown>, quiet = false) => makeEvent(seq, { kind: "tool-start", tool, input, quiet });
+  const moments = deriveMoments([
+    makeEvent(1, { kind: "turn-start" }),
+    start(2, "Read", {}, true), start(3, "Read", {}, true), start(4, "WebSearch", {}, true), start(5, "Glob", {}, true), start(6, "ListDir", {}, true), start(7, "ListDir", {}, true),
+    start(8, "Write", { file_path: "/w/new.ts", content: "abc" }),
+    start(9, "NotebookEdit", { notebook_path: "/w/book.ipynb" }),
+    start(10, "MultiEdit", { file_path: "/w/multi.ts" }),
+    start(11, "AskUserQuestion", { arg: 1 }),
+    start(12, "Bash", { command: "first" }), start(13, "Bash", { command: "second" }),
+    makeEvent(14, { kind: "tool-end", tool: "Bash", ok: false, summary: "1 failed", durationMs: 1500, error: "exit 1" }),
+    makeEvent(15, { kind: "tool-end", tool: "UnknownTool", toolUseId: "missing", ok: false, error: "stray" }),
+  ]);
+  assert.deepEqual(moments.map(m => [m.kind, m.title, m.status, m.expanded.map(item => item.text)]), [
+    ["command", "second", "failed", ['{\n  "command": "second"\n}', "exit 1"]],
+    ["command", "first", "running", ['{\n  "command": "first"\n}']],
+    ["command", "Asked a question", "running", ['{\n  "arg": 1\n}']],
+    ["edit", "multi.ts", "running", ['{\n  "file_path": "/w/multi.ts"\n}']],
+    ["edit", "book.ipynb", "running", ['{\n  "notebook_path": "/w/book.ipynb"\n}']],
+    ["edit", "new.ts", "running", ["wrote 3 chars"]],
+    ["quiet", "Read 2 files, searched 2 times, 2 other tool calls", undefined, []],
+    ["turn", "New turn", undefined, []],
+  ]);
+  assert.equal(moments[0]!.detail, "1 failed · 1.5s · exit 1");
+});
+
+test("a turn boundary ends the open quiet group and the open edit group", () => {
+  const edit = (seq: number) => makeEvent(seq, { kind: "tool-start", tool: "Edit", toolUseId: `e${seq}`, input: { file_path: "/w/a.ts", old_string: "a", new_string: "b" }, quiet: false });
+  const list = (seq: number) => makeEvent(seq, { kind: "tool-start", tool: "ListDir", input: {}, quiet: true });
+  const moments = deriveMoments([edit(1), list(2), makeEvent(3, { kind: "turn-end" }), list(4), edit(5), makeEvent(6, { kind: "turn-start" }), edit(7), list(8)]);
+  assert.deepEqual(moments.map(m => [m.id, m.title, m.count]), [
+    ["8", "1 other tool call", undefined],
+    ["7", "a.ts", 1],
+    ["6", "New turn", undefined],
+    ["5", "a.ts", 1],
+    ["4", "1 other tool call", undefined],
+    ["3", "Finished a turn", undefined],
+    ["2", "1 other tool call", undefined],
+    ["1", "a.ts", 1],
+  ]);
+});
+
+test("a decision row shows the prompt's detail until a merge without a title or detail clears it", () => {
+  const open = makeEvent(1, { kind: "prompt-open", prompt: { id: 1, kind: "permission", title: "Proceed?", detail: "rm -rf build", options: [], acceptsText: false, source: "hook" } });
+  const row = (events: SignalEvent[]) => deriveMoments(events).map(m => [m.title, m.expanded]);
+  assert.deepEqual(row([open]), [["Proceed?", [{ label: "Detail", text: "rm -rf build" }]]]);
+  assert.deepEqual(row([open, makeEvent(2, { kind: "notice", type: "prompt-merged", promptId: 1 })]), [["Proceed?", []]]);
+});
+
+test("every kind of row keeps its event's source", () => {
+  const moments = deriveMoments([
+    makeEvent(1, { kind: "turn-start", source: "hook" }),
+    makeEvent(2, { kind: "tool-start", tool: "Read", input: {}, quiet: true, source: "screen" }),
+    makeEvent(3, { kind: "tool-start", tool: "Edit", input: { file_path: "/w/a.ts" }, quiet: false, source: "osc" }),
+    makeEvent(4, { kind: "tool-start", tool: "Bash", input: { command: "ls" }, quiet: false, source: "host" }),
+    makeEvent(5, { kind: "prompt-open", source: "screen", prompt: { id: 1, kind: "permission", title: "Proceed?", options: [], acceptsText: false, source: "screen" } }),
+    makeEvent(6, { kind: "error", where: "host", message: "down", source: "osc" }),
+    makeEvent(7, { kind: "notice", type: "session_end", source: "hook" }),
+    makeEvent(8, { kind: "turn-end", source: "host" }),
+  ]);
+  assert.deepEqual(moments.map(m => [m.kind, m.source]), [
+    ["turn", "host"], ["notice", "hook"], ["notice", "osc"], ["decision", "screen"], ["command", "host"], ["edit", "osc"], ["quiet", "screen"], ["turn", "hook"],
+  ]);
 });

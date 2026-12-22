@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { clientCommandCandidate, handleClientCommand, legacyImportLines, legacyRefusedLines, outcomeCellLines, outcomeRollupLines, parseClientArgs } from "../packages/host/src/client.js";
+import { clientCommandCandidate, handleClientCommand, legacyImportLines, outcomeCellLines, outcomeRollupLines, parseClientArgs } from "../packages/host/src/client.js";
 import type { OutcomeRollup } from "../packages/host/src/outcome-rollup.js";
 import type { LegacyLineOutcome } from "../packages/host/src/outcome-legacy.js";
 import type { CellsResult } from "../packages/host/src/outcome-reads.js";
@@ -160,15 +160,6 @@ const cellOf = (key: Record<string, string>, levels: Record<string, unknown> = {
   };
 };
 
-test("roll-up and import options parse", () => {
-  const parsed = parseClientArgs(["usage", "outcomes", "--goal", "G1", "--mission", "M1", "--file", "legacy.jsonl", "--dry-run"]);
-  assert.equal(parsed.options["--goal"], "G1");
-  assert.equal(parsed.options["--mission"], "M1");
-  assert.equal(parsed.options["--file"], "legacy.jsonl");
-  assert.equal(parsed.options["--dry-run"], true);
-  assert.equal(clientCommandCandidate(["--dry-run", "usage"]), "usage");
-});
-
 test("roll-up lines show unknown, never zero", () => {
   const unsettled = outcomeRollupLines(rollupOf({ runs: rollupRuns({ total: 1, withSummary: 1, status: { unsettled: 1 } }) }));
   assert.ok(unsettled.some(line => line.includes("No run has settled, so its counts are unknown.")), unsettled.join("\n"));
@@ -242,12 +233,6 @@ test("import lines name refused lines and count the rest", () => {
 
   const twoBatches = legacyImportLines({ dryRun: true, lines: [outcome(1, "imported")], removed: 0, batches: 2 });
   assert.ok(twoBatches.at(-1)!.endsWith("A dry run checks each batch of 50 lines on its own."), twoBatches.at(-1));
-});
-
-test("refused lines are named on their own", () => {
-  const outcome = (line: number, value: LegacyLineOutcome) => ({ line, outcome: value });
-  assert.deepEqual(legacyRefusedLines([outcome(1, "imported"), outcome(2, "changed"), outcome(3, "repeated"), outcome(5, "conflict")]), ["Line 2: changed", "Line 5: conflict"]);
-  assert.deepEqual(legacyRefusedLines([outcome(1, "imported"), outcome(2, "repeated")]), []);
 });
 
 const routingProfile = { profileId: "ops-light", rows: { production: 0, duel: 0 }, earlier: { mass: 0, rows: 0, appliedMass: 0 }, mean: 0.5, interval: [0.3, 0.7], rescue: 0.5, level: "none", costUsd: 0.4, greedy: true };
@@ -430,14 +415,6 @@ test("the routing command refuses bad usage before any request, and maps or pass
     { message: "The host refused the routing request as invalid." });
   const other = hostError(500);
   await assert.rejects(handleRoutingClientCommand(["status", "a/b"], {}, fake({ "/me": withFlag, "/routing/projects/a%2Fb": other })), error => error === other);
-});
-
-test("routing options parse", () => {
-  const parsed = parseClientArgs(["repo", "init", "--routing", "shadow", "--routing-value", "quality", "--routing-contributor", "deny"]);
-  assert.equal(parsed.options["--routing"], "shadow");
-  assert.equal(parsed.options["--routing-value"], "quality");
-  assert.equal(parsed.options["--routing-contributor"], "deny");
-  assert.equal(clientCommandCandidate(["--json", "routing"]), "routing");
 });
 
 test("the routing command checks the host flag and prints the fixed sentences for host errors", async () => {

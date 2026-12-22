@@ -9,6 +9,7 @@ import { applyOutcomeCost } from "./outcome-cost.js";
 import { applyScoutCompletedFinding, closeUnusedFindingWindows, reconcileRunFindingUses, taskUsesFor } from "./outcome-findings.js";
 import { modelName } from "./permission-families.js";
 import { integrationOf } from "./outcome-gauges.js";
+import { attemptsOf } from "./outcome-rollup.js";
 import { usageModule } from "./usage-store.js";
 import {
   BLOCK_DISPOSITIONS,
@@ -603,12 +604,6 @@ function runSettled(ctx: Ctx): void {
   if (counts && integrated !== counts.integrated) {
     ctx.log(`Outcome rows for revision ${event.revision} count ${integrated} integrated; the run summary counts ${counts.integrated}.`);
   }
-}
-
-function attemptsOf(rows: readonly OutcomeRow[]): Partial<Record<Disposition, number>> {
-  const attempts: Partial<Record<Disposition, number>> = {};
-  for (const row of rows) attempts[row.disposition] = (attempts[row.disposition] ?? 0) + 1;
-  return attempts;
 }
 
 function refreshAttempts(tx: EvidenceTx, runId: string): void {

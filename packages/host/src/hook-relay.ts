@@ -84,10 +84,6 @@ function scanSecondaries(primary: string): Scan | undefined {
   }
 }
 
-export function listSecondaries(primary: string): SecondaryListing {
-  return scanSecondaries(primary)?.listing ?? { files: [], total: 0 };
-}
-
 interface Source {
   file: string;
   secondary?: string;

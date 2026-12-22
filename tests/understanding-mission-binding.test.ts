@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -8,90 +8,14 @@ import { ProjectGroupService } from "../packages/host/src/project-groups.js";
 import { MissionService } from "../packages/host/src/missions.js";
 import { RepositoryBriefings } from "../packages/host/src/repository-briefings.js";
 import { UnderstandingService } from "../packages/host/src/understanding.js";
-import { captureMissionPinnedRepositories, readGitHead } from "../packages/host/src/understanding-binding.js";
+import { captureMissionPinnedRepositoriesAsync, readGitHead } from "../packages/host/src/understanding-binding.js";
 import { renderUnderstanding } from "../packages/host/src/understanding-cli.js";
 import { writeSealed } from "../packages/host/src/vault.js";
 import type { Config, Project, Session } from "../packages/host/src/types.js";
 import type { TeamLineup } from "../packages/host/src/team-types.js";
 import type { Mission } from "../packages/host/src/mission-types.js";
-import type { ProjectGroup, ProjectGroupRepo } from "../packages/host/src/project-group-types.js";
-
-const sha256 = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-
-function git(cwd: string, ...args: string[]): string {
-  return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
-}
-
-function initRepo(path: string, file = "README.md", content = "initial\n"): { head: string; key: string; identity: string } {
-  mkdirSync(path, { recursive: true });
-  execFileSync("git", ["init", "-q"], { cwd: path });
-  git(path, "config", "user.email", "fixture@example.invalid");
-  git(path, "config", "user.name", "Fixture");
-  writeFileSync(join(path, file), content);
-  git(path, "add", file);
-  git(path, "commit", "-qm", "initial");
-  const head = git(path, "rev-parse", "HEAD");
-  const rootCommit = git(path, "rev-list", "--max-parents=0", "HEAD").split(/\s+/).sort()[0]!;
-  const key = `root:${rootCommit}`;
-  return { head, key, identity: sha256(key) };
-}
-
-function commitFile(path: string, file: string, content: string, message: string): string {
-  writeFileSync(join(path, file), content);
-  git(path, "add", file);
-  git(path, "commit", "-qm", message);
-  return git(path, "rev-parse", "HEAD");
-}
-
-function repoEntry(id: string, name: string, path: string, key: string): ProjectGroupRepo {
-  const real = realpathSync(path);
-  return {
-    projectId: id,
-    name,
-    path: real,
-    key,
-    checkouts: [{ projectId: id, name, path: real, primary: true, teamReady: true }],
-  };
-}
-
-function makeGroup(id: string, repos: ProjectGroupRepo[]): ProjectGroup {
-  return {
-    id,
-    name: `Workspace ${id}`,
-    kind: "owner",
-    hidden: false,
-    implicit: false,
-    revision: 1,
-    createdAt: "2026-01-01T00:00:00.000Z",
-    updatedAt: "2026-01-01T00:00:00.000Z",
-    repos,
-  };
-}
-
-function makeMissionRecord(id: string, groupId: string, repoProjectIds: string[]): Mission {
-  const at = "2026-10-21T00:00:00.000Z";
-  const strong = { id: "coord", label: "Coordinator", provider: "claude" as const, model: "claude-opus-5-5", tier: "strong" as const };
-  return {
-    id,
-    groupId,
-    groupName: `Workspace ${groupId}`,
-    repoProjectIds,
-    title: "Multi-repo mission",
-    objective: "Coordinate changes across api and web",
-    maxSubtasks: 8,
-    maxMinutes: 60,
-    deadlineAt: "2026-10-21T01:00:00.000Z",
-    revision: 1,
-    status: "working",
-    createdAt: at,
-    updatedAt: at,
-    lineup: { coordinator: strong, integrator: strong, reviewer: strong, implementers: [] },
-    subtasks: [],
-    decisions: [],
-    steering: [],
-    events: [],
-  };
-}
+import type { ProjectGroupRepo } from "../packages/host/src/project-group-types.js";
+import { commitFile, git, initRepo, makeGroup, makeMission, repoEntry } from "./fixtures/understanding-mission.js";
 
 function makeMultiRepoFixture(temp: string, options: { briefScript?: string; briefArgs?: string[] } = {}) {
   const root = realpathSync(temp);
@@ -122,7 +46,7 @@ function makeMultiRepoFixture(temp: string, options: { briefScript?: string; bri
   ];
   const group = () => makeGroup("platform", groupRepos);
   const setGroupRepos = (next: ProjectGroupRepo[]) => { groupRepos = next; };
-  let missionRecords: Mission[] = [makeMissionRecord(missionId, "platform", ["api", "web"])];
+  let missionRecords: Mission[] = [makeMission(missionId, "platform", ["api", "web"])];
   const setMissionRecords = (next: Mission[]) => { missionRecords = next; };
   let ownsSession = true;
   let expectedCwd: string | undefined = missionFolder;
@@ -220,104 +144,6 @@ function makeMultiRepoFixture(temp: string, options: { briefScript?: string; bri
   };
 }
 
-test("multi-repo mission coordinator brief binds all participating repos, reuses on matching heads, and survives restart", async () => {
-  const temp = mkdtempSync("/tmp/inf-mission-brief-reuse-");
-  try {
-    const f = makeMultiRepoFixture(temp);
-    const service = f.createService();
-    try {
-      const summary = await f.briefings.summarize(f.getSession(), "0");
-      assert.equal(summary.engine, "jevcode");
-      assert.equal(f.callCount(), 1);
-
-      const view = service.get("platform");
-      const apiRepo = view.repositories.find(repo => repo.id === "api")!;
-      const webRepo = view.repositories.find(repo => repo.id === "web")!;
-      const docsRepo = view.repositories.find(repo => repo.id === "docs")!;
-
-      assert.equal(apiRepo.state, "ready");
-      assert.equal(webRepo.state, "ready");
-      assert.equal(docsRepo.state, "empty");
-      assert.equal(apiRepo.current.length, 1);
-      assert.equal(webRepo.current.length, 1);
-      assert.equal(docsRepo.current.length, 0);
-      assert.equal(apiRepo.current[0]!.id, webRepo.current[0]!.id);
-      assert.deepEqual(apiRepo.current[0]!.pinnedSources, {
-        api: { head: f.api.head, repoIdentity: f.api.identity },
-        web: { head: f.web.head, repoIdentity: f.web.identity },
-      });
-      assert.equal(service.briefsPage("platform", "api").items.length, 1);
-      assert.equal(service.briefsPage("platform", "web").items.length, 1);
-      assert.equal(service.briefsPage("platform", "docs").items.length, 0);
-
-      const rendered = renderUnderstanding(view).join("\n");
-      assert.match(rendered, new RegExp(`pinned api@${f.api.head}, web@${f.web.head}`));
-
-      const cached = await f.briefings.summarize(f.getSession(), "0");
-      assert.equal(cached.at, summary.at);
-      assert.equal(f.callCount(), 1, "unchanged pinned heads reuse the cached mission brief without re-running the engine");
-
-      const restarted = f.createService(false);
-      const afterRestart = restarted.get("platform");
-      assert.equal(afterRestart.repositories.find(repo => repo.id === "api")!.current[0]!.id, apiRepo.current[0]!.id);
-      assert.equal(afterRestart.repositories.find(repo => repo.id === "web")!.current[0]!.id, webRepo.current[0]!.id);
-    } finally {
-      await f.briefings.close();
-    }
-  } finally {
-    rmSync(temp, { recursive: true, force: true });
-  }
-});
-
-test("multi-repo mission brief detects staleness and regenerates when either secondary or primary bound repo advances", async () => {
-  const temp = mkdtempSync("/tmp/inf-mission-brief-stale-");
-  try {
-    const f = makeMultiRepoFixture(temp);
-    const service = f.createService();
-    try {
-      await f.briefings.summarize(f.getSession(), "0");
-      assert.equal(f.callCount(), 1);
-      const firstId = service.get("platform").repositories.find(repo => repo.id === "api")!.current[0]!.id;
-
-      const webHead2 = commitFile(f.webPath, "web.txt", "web v2\n", "advance web");
-      const staleAfterWeb = service.get("platform");
-      assert.deepEqual(staleAfterWeb.repositories.find(repo => repo.id === "api")!.current, [], "advancing secondary repo invalidates mission brief on primary repo view");
-      assert.deepEqual(staleAfterWeb.repositories.find(repo => repo.id === "web")!.current, [], "advancing secondary repo invalidates mission brief on secondary repo view");
-
-      await f.briefings.summarize(f.getSession(), "0");
-      assert.equal(f.callCount(), 2, "advancing secondary repo busts cached summary and generates a fresh brief");
-      const afterWebRefresh = service.get("platform");
-      const secondArtifact = afterWebRefresh.repositories.find(repo => repo.id === "api")!.current[0]!;
-      assert.equal(afterWebRefresh.repositories.find(repo => repo.id === "api")!.current.length, 1);
-      assert.notEqual(secondArtifact.id, firstId);
-      assert.deepEqual(secondArtifact.pinnedSources, {
-        api: { head: f.api.head, repoIdentity: f.api.identity },
-        web: { head: webHead2, repoIdentity: f.web.identity },
-      });
-
-      const apiHead2 = commitFile(f.apiPath, "api.txt", "api v2\n", "advance api");
-      const staleAfterApi = service.get("platform");
-      assert.deepEqual(staleAfterApi.repositories.find(repo => repo.id === "api")!.current, []);
-      assert.deepEqual(staleAfterApi.repositories.find(repo => repo.id === "web")!.current, []);
-
-      await f.briefings.summarize(f.getSession(), "0");
-      assert.equal(f.callCount(), 3, "advancing primary repo busts cached summary and generates a fresh brief");
-      const afterApiRefresh = service.get("platform");
-      const thirdArtifact = afterApiRefresh.repositories.find(repo => repo.id === "web")!.current[0]!;
-      assert.equal(afterApiRefresh.repositories.find(repo => repo.id === "web")!.current.length, 1);
-      assert.equal(thirdArtifact.head, apiHead2);
-      assert.deepEqual(thirdArtifact.pinnedSources, {
-        api: { head: apiHead2, repoIdentity: f.api.identity },
-        web: { head: webHead2, repoIdentity: f.web.identity },
-      });
-    } finally {
-      await f.briefings.close();
-    }
-  } finally {
-    rmSync(temp, { recursive: true, force: true });
-  }
-});
-
 test("in-flight commit on a secondary bound repo rejects mission brief publication", async () => {
   const temp = mkdtempSync("/tmp/inf-mission-brief-inflight-");
   const started = join(temp, "started.txt");
@@ -369,13 +195,13 @@ test("mission brief invalidates on identity change, membership drift, workspace 
       git(f.webPath, "config", "--unset", "remote.origin.url");
       assert.equal(service.get("platform").repositories.find(repo => repo.id === "api")!.current.length, 1);
 
-      f.setMissionRecords([makeMissionRecord(f.missionId, "platform", ["api", "web", "docs"])]);
+      f.setMissionRecords([makeMission(f.missionId, "platform", ["api", "web", "docs"])]);
       assert.deepEqual(service.get("platform").repositories.find(repo => repo.id === "api")!.current, [], "adding a repo to the mission invalidates the brief");
 
-      f.setMissionRecords([makeMissionRecord(f.missionId, "platform", ["api"])]);
+      f.setMissionRecords([makeMission(f.missionId, "platform", ["api"])]);
       assert.deepEqual(service.get("platform").repositories.find(repo => repo.id === "api")!.current, [], "removing a repo from the mission invalidates the brief");
 
-      f.setMissionRecords([makeMissionRecord(f.missionId, "platform", ["api", "web"])]);
+      f.setMissionRecords([makeMission(f.missionId, "platform", ["api", "web"])]);
       assert.equal(service.get("platform").repositories.find(repo => repo.id === "api")!.current.length, 1);
 
       f.setGroupRepos([repoEntry("api", "API", f.apiPath, f.api.key)]);
@@ -502,6 +328,37 @@ test("mission brief invalidates on identity change, membership drift, workspace 
   }
 });
 
+test("advancing the secondary and then the primary bound repo runs the engine once for each", async () => {
+  const temp = mkdtempSync("/tmp/inf-mission-brief-stale-");
+  try {
+    const f = makeMultiRepoFixture(temp);
+    const service = f.createService();
+    try {
+      const bound = () => service.get("platform").repositories.filter(repo => repo.id === "api" || repo.id === "web");
+      await f.briefings.summarize(f.getSession(), "0");
+      assert.equal(f.callCount(), 1);
+      const webHead = commitFile(f.webPath, "web.txt", "web v2\n", "advance web");
+      await f.briefings.summarize(f.getSession(), "0");
+      assert.equal(f.callCount(), 2);
+      const apiHead = commitFile(f.apiPath, "api.txt", "api v2\n", "advance api");
+      assert.deepEqual(bound().map(repo => repo.current.length), [0, 0]);
+      await f.briefings.summarize(f.getSession(), "0");
+      assert.equal(f.callCount(), 3);
+      assert.deepEqual(bound().map(repo => repo.current.length), [1, 1]);
+      for (const repo of bound()) {
+        assert.deepEqual(repo.current[0]!.pinnedSources, {
+          api: { head: apiHead, repoIdentity: f.api.identity },
+          web: { head: webHead, repoIdentity: f.web.identity },
+        });
+      }
+    } finally {
+      await f.briefings.close();
+    }
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+});
+
 test("legacy v1 single-repo artifacts coexist cleanly and never authorize mission coordinator records", async () => {
   const temp = mkdtempSync("/tmp/inf-mission-brief-v1-compat-");
   try {
@@ -579,14 +436,14 @@ test("multi-repo mission fails cleanly with mission-brief-source-unavailable whe
   const temp = mkdtempSync("/tmp/inf-mission-brief-unavailable-");
   try {
     const f = makeMultiRepoFixture(temp);
-    assert.throws(
-      () => captureMissionPinnedRepositories(["api", "missing-repo"], f.projects, makeGroup("platform", [
+    await assert.rejects(
+      captureMissionPinnedRepositoriesAsync(["api", "missing-repo"], f.projects, makeGroup("platform", [
         repoEntry("api", "API", f.apiPath, f.api.key),
         repoEntry("web", "Web", f.webPath, f.web.key),
       ])),
       /mission-brief-source-unavailable/,
     );
-    f.setMissionRecords([makeMissionRecord(f.missionId, "platform", ["api", "missing-repo"])]);
+    f.setMissionRecords([makeMission(f.missionId, "platform", ["api", "missing-repo"])]);
     const service = f.createService();
     try {
       await assert.rejects(f.briefings.summarize(f.getSession(), "0"));
@@ -655,7 +512,7 @@ test("integration with real ProjectGroupService and MissionService binds multi-r
       events: (_id: string, _after: number, _limit: number, types?: Set<string>) => {
         if (types && !types.has("message")) return { events: [], cursor: 1, more: false };
         return {
-          events: [{ seq: 1, type: "message", at: new Date().toISOString(), data: { id: "m1", role: "user", text: "Inspect api and web" } }],
+          events: [{ seq: 1, type: "message", at: "2026-10-21T00:00:00.000Z", data: { id: "m1", role: "user", text: "Inspect api and web" } }],
           cursor: 1,
           more: false,
         };
@@ -734,7 +591,11 @@ test("integration with real ProjectGroupService and MissionService binds multi-r
           api: { head: api.head, repoIdentity: api.identity },
           web: { head: web.head, repoIdentity: web.identity },
         });
+        assert.equal(understanding.briefsPage(createdGroup.id, repo.id).items.length, 1);
       }
+      assert.match(renderUnderstanding(view).join("\n"), new RegExp(`pinned api@${api.head}, web@${web.head}`));
+      await briefings.summarize(session, "0");
+      assert.equal(readFileSync(receipt, "utf8").trim().split("\n").length, 1, "unchanged pinned heads reuse the brief without another engine run");
 
       const webAltPath = join(temp, "web-alt");
       git(webPath, "worktree", "add", "--detach", webAltPath, "HEAD");
@@ -813,7 +674,7 @@ test("readGitHead rejects enclosing parent repositories and corrupt refs, and re
         get: id => (id === "api" ? collidingGroup : realWorkspace),
       },
       missions: {
-        understandingRecords: () => [makeMissionRecord(f.missionId, "platform", ["api", "web"])],
+        understandingRecords: () => [makeMission(f.missionId, "platform", ["api", "web"])],
         understandingOwnsSession: () => true,
       } as never,
       teams: { understandingRecords: () => [], understandingOwnsSession: () => false } as never,
@@ -907,7 +768,7 @@ test("queued mission brief keys its cached report by the captured heads rather t
       briefings,
       groups: { list: () => ({ groups: [workspace], suggestions: [] }), get: () => workspace },
       missions: {
-        understandingRecords: () => [makeMissionRecord(missionId, "platform", ["api", "web"])],
+        understandingRecords: () => [makeMission(missionId, "platform", ["api", "web"])],
         understandingOwnsSession: () => true,
       } as never,
       teams: { understandingRecords: () => [], understandingOwnsSession: () => false } as never,

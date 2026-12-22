@@ -313,7 +313,7 @@ npm run export:ios -w @infinite/mobile
 3. **`npm run typecheck`** runs alongside the `@infinite/host` build. It is a strict TypeScript check across all workspaces plus `tsconfig.mcp-exact.json` and `tsconfig.type-tests.json` (`@ts-expect-error` state-machine and wire-contract tests).
 4. **`npm test`** discovers every top-level `tests/*.test.ts` file in the captured checkout. `scripts/run-tests.mjs` runs the private namespace stop suites first. It schedules independent files and batches on `4` to `8` workers by default, shares `NODE_COMPILE_CACHE` and limits concurrent heavy suites. On Linux, the isolated process tests share this pool. CLI, Sprite resume, spend fuse caller and worker flush tests run one file at a time to keep other tests from delaying their deadlines. Set `INFINITE_TEST_CONCURRENCY=1` on small runners or pass `--concurrency=N` directly to the test runner. The suite covers 12-PTY live API-restart continuity, vault and SQLite encryption, eval and grader process isolation, Playwright browser smoke, and seeded crash and differential simulations.
 
-End-to-end browser verification against a disposable host uses `.agents/skills/verify-infinite/scripts/drive.mjs session --instance DIR`.
+To launch a disposable host, check it, read its state through the owner API or a paired CLI, and clean it up, follow `.agents/skills/verify-infinite/SKILL.md`.
 
 ---
 

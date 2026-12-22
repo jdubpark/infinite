@@ -202,7 +202,7 @@ test("repair-loop phone text keeps unmeasured work out of $0 and names every loo
   assert.deepEqual(sampleLines(samples[1]!, false), { title: "fedcba98 · r2", work: "Review · 2 rounds · 3 attempts · 14.5 min", place: "2026-12-01" });
 });
 
-test("permission filters build the same query as the web client", () => {
+test("permission filters build the permission log query", () => {
   const now = Date.parse("2026-12-18T12:00:00.000Z");
   assert.equal(logPath(NO_FILTERS, undefined, now), "/permissions/log");
   const both = toggleFilter(toggleFilter(NO_FILTERS, "rejected"), "raised");
@@ -235,7 +235,7 @@ test("the workspace picker keeps every workspace it has seen, prefers host names
   assert.deepEqual(workspaceChoices(undefined, [], ""), []);
 });
 
-test("permission status refusals and rate text match the web wording", () => {
+test("permission status refusals and rate text use the expected wording", () => {
   assert.deepEqual(refusedStatus(failure(403, "remote-endpoint-denied")), { kind: "refused", message: STATUS_UNAVAILABLE });
   assert.deepEqual(refusedStatus(failure(404)), { kind: "refused", message: STATUS_UNAVAILABLE });
   assert.deepEqual(refusedStatus(failure(503)), { kind: "refused", message: "Permission delegation is unavailable on this host." });

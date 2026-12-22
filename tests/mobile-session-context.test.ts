@@ -8,7 +8,7 @@ import { REFRESH_UNAVAILABLE, canRefresh, refreshErrorMessage, refreshLabel } fr
 
 const base = { version: 3, text: "Use pnpm." };
 
-test("the starting context falls back to the web's wording when the session had none", () => {
+test("the starting context falls back to the placeholder text when the session had none", () => {
   assert.equal(startingContext(""), NO_STARTING_CONTEXT);
   assert.equal(startingContext("  \n"), NO_STARTING_CONTEXT);
   assert.equal(startingContext("Use pnpm."), "Use pnpm.");
@@ -86,7 +86,7 @@ test("other refusals keep the edit and show the host's reason or the relay refus
   assert.equal(edit(denied, "Mine!").error, undefined);
 });
 
-test("source refresh is offered only for GitHub-sourced projects, with the web's labels", () => {
+test("source refresh is offered only for GitHub-sourced projects, with its two labels", () => {
   assert.equal(canRefresh({ mode: "github" }), true);
   assert.equal(canRefresh({ mode: "laptop" }), false);
   assert.equal(canRefresh(undefined), false);

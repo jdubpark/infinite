@@ -170,6 +170,8 @@ components:
 
 ## Overview
 
+The web client was removed on 2026-12-22 (see `PRODUCT.md`). Rules and tokens labelled "web" in this document describe that removed client. They stay as the reference that the native clients adapted, and they bind no current code. The native rules are the ones in force.
+
 **Creative North Star: "Working journal"**
 
 Infinite presents persistent agent work as a readable record: a warm sheet, dark ink, ruled session rows, and forest-green controls. The visual density leaves room around titles while keeping process state, recorded output, and steering controls close together. The same restrained materials carry pairing, an empty workspace, a busy session list, and a long recording.
@@ -333,9 +335,9 @@ Every region keeps its size. A blank slot keeps its space, rows keep their order
 
 The mark is an infinity loop left open at its upper right, with a live dot in the opening. The loop stands for a session that persists, and the dot for the process still running in it. The dot uses a green from the working family. Amber stays reserved for "needs you".
 
-App icons show a paper loop and a mint dot (`#8fe3b5`) on forest. The splash screen and the web header show the mark on the paper sheet. Android's themed icon and the notification icon are white silhouettes. Favicons, notifications, and Mac icons of 32 points or less use a heavier cut with a wider opening.
+App icons show a paper loop and a mint dot (`#8fe3b5`) on forest. The splash screen shows the mark on the paper sheet. Android's themed icon and the notification icon are white silhouettes. Favicons, notifications, and Mac icons of 32 points or less use a heavier cut with a wider opening.
 
-`scripts/brand-icons.swift` draws every size from one geometry. Change the mark there and run `swift scripts/brand-icons.swift` on a Mac. The web header keeps its own copy of the path in `apps/web/src/brand-mark.tsx`, which must be updated with it.
+`scripts/brand-icons.swift` draws every size from one geometry. Change the mark there and run `swift scripts/brand-icons.swift` on a Mac.
 
 ## Do's and Don'ts
 

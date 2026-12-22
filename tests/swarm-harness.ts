@@ -3,7 +3,7 @@ import { buildSwarm, type PixelGrid } from "@infinite/attention/swarm";
 import { swarmScreen, type SwarmHandoff, type SwarmRuntime } from "../packages/host/src/swarm-cli.js";
 import { boardFrame, homeFrame, type BoardFrameOptions, type SwarmFrameOptions } from "../packages/host/src/swarm-render.js";
 import { swarmBoard, swarmHome, type BoardEntry, type SwarmAnswerable, type SwarmSnapshot, type SwarmTeamRecord } from "../packages/host/src/swarm-view.js";
-import type { SwarmFixture } from "./fixtures/web-swarm-data";
+import type { SwarmFixture } from "./fixtures/swarm-data";
 
 export const NOW = Date.parse("2026-11-13T14:00:00.000Z");
 export const MISSION_KEYS = "↑↓ select · enter open · q quit";

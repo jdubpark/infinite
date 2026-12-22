@@ -14,7 +14,7 @@ import { terminalConnection } from "../packages/host/src/client-transport.js";
 import { hashToken } from "../packages/host/src/config.js";
 import { createRelayServer } from "../packages/host/src/relay.js";
 import { hostEntryArgs, inProcessHost, waitFor } from "./helpers.js";
-import { swarmFixture } from "./fixtures/web-swarm-data";
+import { swarmFixture } from "./fixtures/swarm-data";
 import { httpRunner, listen, wireProxy } from "./remote-fixture.js";
 import { BOARD_ANSWER_KEYS, SENT_WARNING, STALE, branched, entriesOf, hostReply, sleep, strip, teamOf, waitUntil, withScreen, withoutPrompt } from "./swarm-harness.js";
 

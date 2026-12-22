@@ -145,6 +145,7 @@ const STALE_ACTION_CODES = new Set([
   "stale-target",
   "stale-decision",
   "stale-opportunity",
+  "stale-space",
 ]);
 
 export function isStaleFeedAction(error: unknown): boolean {
@@ -162,6 +163,9 @@ const DEFINITIVE_409_CODES = new Set([
   "duplicate",
   "closed",
   "rejected",
+  "space-unavailable",
+  "space-questions-closed",
+  "request-id-conflict",
   "halted",
 ]);
 

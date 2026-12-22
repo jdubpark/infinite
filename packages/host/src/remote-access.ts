@@ -58,12 +58,12 @@ function allowedPath(method: RemoteMethod, path: string): boolean {
   const { rawPathname, raw, decoded } = parsed;
   if (raw[1] === "feed") {
     if (method === "GET") {
-      if (raw.length === 3) return ["timeline", "profiles", "notifications", "search", "status", "opportunities"].includes(raw[2]);
+      if (raw.length === 3) return ["timeline", "profiles", "notifications", "search", "status", "opportunities", "spaces"].includes(raw[2]);
       return raw.length === 4 && ((raw[2] === "posts" && UUID.test(decoded[3]))
         || (raw[2] === "profiles" && FEED_PROFILE.test(decoded[3])));
     }
     if (method !== "POST") return false;
-    if (["/api/feed/posts", "/api/feed/arena/config", "/api/feed/notifications/read"].includes(rawPathname)) return true;
+    if (["/api/feed/posts", "/api/feed/spaces", "/api/feed/arena/config", "/api/feed/notifications/read"].includes(rawPathname)) return true;
     return raw.length === 5 && (
       (raw[2] === "posts" && UUID.test(decoded[3]) && raw[4] === "engage")
       || (raw[2] === "opportunities" && /^[a-f0-9]{64}$/.test(raw[3]) && raw[4] === "action")

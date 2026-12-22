@@ -393,7 +393,6 @@ small,
   font-size: 10px;
 }
 .host-status .host-permissions { min-height: 36px; margin: 8px 0 -8px 18px; padding: 4px 8px; }
-.host-status .host-permissions[aria-current="page"] { font-weight: 600; }
 .logout {
   border: 0;
   background: transparent;
@@ -1775,40 +1774,96 @@ small,
   .cost-rating { margin-left: 0; }
 }
 
-.permission-verdict { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; }
-.permission-verdict .dot, .permission-dot { background: #8f968e; }
-.permission-verdict.allow .dot, .permission-dot.allow { background: #307d54; }
-.permission-verdict.reject { color: #9d382a; }
-.permission-verdict.reject .dot, .permission-dot.reject { background: #9d382a; }
-.permission-verdict.owner { color: #724314; }
-.permission-verdict.owner .dot, .permission-dot.owner { background: #9c761b; }
-.permission-action { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-.row-top strong.permission-action { font-size: 13px; }
-.permission-detail h1.permission-action { font-size: 22px; line-height: 1.4; letter-spacing: 0; font-weight: 500; overflow-wrap: anywhere; }
-.team-run-row .permission-action { font-size: 13px; font-weight: 500; overflow-wrap: anywhere; }
-.permission-filter-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; margin: 0 8px 10px; }
-.permission-filter-fields select { min-height: 40px; padding: 8px 10px; font-size: 12px; }
-.permission-older { margin: 0 6px 12px; }
-.permission-older-error { margin: 0 12px 12px; font-size: 12px; line-height: 1.5; }
-.permission-code { overflow-wrap: anywhere; white-space: pre-wrap; }
-.permission-control { display: contents; }
-.permission-rule { display: inline-block; margin: 0 8px 4px 0; background: #edf0e7; padding: 2px 6px; border-radius: 4px; }
-.permission-tiers, .permission-deliveries { margin: 0; padding-left: 18px; }
-.permission-tiers li, .permission-deliveries li { margin-bottom: 6px; }
-.permission-deliveries { font-size: 13px; }
-.permission-deliveries time { color: var(--muted); margin-right: 10px; font-variant-numeric: tabular-nums; }
-.permission-flags { list-style: none; margin: 0 0 12px; padding: 0; }
-.permission-flags li { display: flex; flex-wrap: wrap; gap: 6px 14px; padding: 12px 0; border-top: 1px solid var(--rule); font-size: 13px; }
-.permission-flags li span { color: var(--muted); }
-.text-button.permission-inline { min-height: 32px; padding: 2px 4px; margin: -6px -4px; }
-.permission-cli .form-note { margin-top: 16px; }
-.permission-command { margin: 10px 0 4px; padding: 14px 16px; border-radius: 12px; background: #eef1e9; color: #334431; font: 12px/1.7 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
-.permission-mark .error, .permission-mark [role="status"] { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 14px; }
+.permission-sidebar { overflow-y: auto; }
+.permission-sidebar .rail-heading { padding: 0 8px; min-height: 44px; }
+.permission-sidebar .rail-heading h2 { font-weight: 600; }
+.permission-sidebar .rail-heading .text-button { padding-inline: 4px; min-height: 44px; }
 .permission-overview-link { display: none; }
+.permission-filter-tabs button { font-size: 12px; }
+.permission-filter-fields { display: grid; grid-template-columns: minmax(0, 1fr) 88px; gap: 8px; margin: 0 8px 8px; }
+.permission-filter-fields label { min-width: 0; margin: 0; color: var(--muted); font-size: 12px; }
+.permission-filter-fields select { display: block; margin-top: 4px; min-height: 44px; padding: 6px; color: var(--ink); text-overflow: ellipsis; }
+.permission-picker { min-height: min(32dvh, 280px); }
+.permission-picker .session-row { display: block; padding: 10px 8px; margin: 0; }
+.permission-picker .session-row:hover:not(.selected) { background: #e6e9df; }
+.permission-picker .session-row:focus-visible { outline-offset: -3px; }
+.permission-picker .permission-action { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 14px; font-weight: 600; }
+.permission-picker .row-meta { padding: 0; margin-top: 4px; font-size: 12px; line-height: 1.3; overflow-wrap: anywhere; }
+.permission-picker time, .permission-picker code { flex-shrink: 0; font-variant-numeric: tabular-nums; }
+.permission-picker .permission-origin span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.permission-picker .permission-exceptions { flex-wrap: wrap; color: #724314; }
+.permission-older { min-height: 44px; }
+.permission-older-error { margin: 0 8px 12px; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.permission-verdict { font-weight: 600; }
+.permission-verdict.allow { color: var(--green); }
+.permission-verdict.reject { color: #9d382a; }
+.permission-verdict.owner { color: #724314; }
+
+.permission-page, .permission-detail { max-width: 880px; padding-block: 24px; overflow-wrap: anywhere; font-size: 14px; line-height: 1.5; }
+.permission-page h1 { margin-bottom: 20px; font-size: 28px; }
+:is(.permission-page, .permission-detail) .team-section { padding: 16px 0; border: 0; border-top: 1px solid var(--rule); }
+:is(.permission-page, .permission-detail) h2 { margin-bottom: 8px; font-size: 16px; }
+:is(.permission-page, .permission-detail) .team-notice { padding: 8px 12px; margin: 0 0 16px; }
+:is(.permission-page, .permission-detail) .quiet { margin-bottom: 0; }
+:is(.permission-page, .permission-detail) .form-note { margin: 4px 0 0; font-size: 13px; max-width: 68ch; }
+:is(.permission-page, .permission-detail) summary { cursor: pointer; min-height: 44px; padding: 12px 0; font-size: 13px; color: var(--green); font-weight: 500; }
+:is(.permission-page, .permission-detail) summary:focus-visible { outline: 3px solid #518d75; outline-offset: 2px; }
+.permission-rates { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; margin-bottom: 16px; }
+.permission-rates th, .permission-rates td { text-align: right; padding: 6px 0; font-weight: 400; }
+.permission-rates th:first-child { text-align: left; }
+.permission-rates thead th { font-size: 13px; font-weight: 500; color: var(--muted); border-bottom: 1px solid var(--rule); }
+.permission-rates tbody tr:first-child > * { font-weight: 600; }
+.permission-flags, .permission-tiers, .permission-deliveries { list-style: none; padding: 0; margin: 0; }
+.permission-flags li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; font-size: 13px; }
+.permission-flags li + li, .permission-case + .permission-case, .permission-mark-record + .permission-mark-record { border-top: 1px solid var(--rule); margin-top: 8px; padding-top: 12px; }
+.permission-flags strong { font-weight: 600; }
+.permission-flags code { color: var(--muted); font-size: 12px; }
+.permission-case { display: block; width: 100%; text-align: left; background: transparent; border: 0; padding: 4px 0; }
+.permission-case .permission-action { font-weight: 500; color: var(--green); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.permission-case:hover .permission-action { text-decoration: underline; }
+.permission-case-meta, .permission-detail-meta, .permission-detail .permission-origin, .permission-tiers li {
+  display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 16px; font-size: 13px; color: var(--muted);
+}
+.permission-case-meta { margin-top: 4px; }
+
+.permission-detail { padding-top: 16px; }
+.permission-detail-meta { align-items: center; padding-right: 44px; min-height: 44px; position: relative; }
+.permission-detail-meta .icon-button { position: absolute; right: 0; top: 0; }
+.permission-detail-meta .permission-verdict { font-size: 15px; }
+.permission-detail h1.permission-action { font: 500 20px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: normal; white-space: pre-wrap; text-wrap: wrap; margin: 4px 0; }
+.permission-detail .permission-origin { align-items: center; margin-bottom: 8px; min-height: 44px; }
+.permission-detail .team-prose { font-size: 14px; line-height: 1.55; }
+.permission-detail .team-output { margin: 0; gap: 8px 20px; font-size: 14px; grid-template-columns: 116px minmax(0, 1fr); }
+.permission-detail .team-output dt { align-items: baseline; font-size: 13px; }
+.permission-detail .team-output dd { min-width: 0; margin: 0; }
+.permission-detail code { font-size: 13px; overflow-wrap: anywhere; }
+.permission-control { display: contents; }
+.permission-rule { display: inline-block; margin-right: 12px; max-width: 100%; }
+.permission-tiers li { color: inherit; gap: 4px 12px; }
+.permission-tiers li + li, .permission-deliveries li + li { margin-top: 8px; }
+.permission-tiers li span:last-child, .permission-deliveries time { color: var(--muted); font-variant-numeric: tabular-nums; }
+.permission-deliveries li { display: grid; grid-template-columns: 156px minmax(0, 1fr); gap: 4px 16px; }
+.permission-deliveries time { font-size: 13px; }
+.permission-deliveries p { margin: 0; font-size: 13px; }
+.text-button.permission-inline { min-height: 44px; padding: 0; font-size: 13px; max-width: 100%; text-align: left; }
+.permission-inline:hover { text-decoration: underline; }
+.permission-mark { margin: 0; border-block: 1px solid var(--rule); }
+.permission-mark form { padding-bottom: 16px; }
+.permission-mark .primary { margin-top: 12px; }
+.permission-mark .text-button { min-height: 44px; }
+.permission-command { margin: 8px 0 4px; padding: 12px 16px; border-radius: 8px; background: #eef1e9; color: #334431; white-space: pre-wrap; overflow-wrap: anywhere; }
+.permission-mark .error, .permission-mark [role="status"] { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 12px; }
+.permission-mark .team-notice-dismiss { width: 44px; height: 44px; margin: 0; }
 @media (max-width: 700px) {
-  .permission-detail h1.permission-action { font-size: 18px; }
-  .permission-filter-fields select { min-height: 44px; }
-  .text-button.permission-overview-link { display: inline-flex; min-height: 44px; margin: 0 6px 4px; }
+  .permission-sidebar .rail-heading h2 { font-size: 16px; }
+  .text-button.permission-overview-link { display: inline-flex; font-size: 13px; }
+  .permission-filter-fields { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); }
+  .permission-picker .permission-action { font-size: 15px; }
+  .permission-picker .row-meta { font-size: 13px; }
+  .permission-page h1 { font-size: 24px; }
+  .permission-detail h1.permission-action { font-size: 17px; }
+  .permission-detail .team-output { grid-template-columns: 96px minmax(0, 1fr); gap: 8px 12px; }
+  .permission-deliveries li { grid-template-columns: minmax(0, 1fr); gap: 0; }
 }
 
 .halt-banner {

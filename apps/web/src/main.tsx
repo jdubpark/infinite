@@ -240,7 +240,7 @@ function App() {
     view={route.swarmView} setView={route.navigateSwarm} openSession={route.navigate} openTeam={route.navigateTeam} openMission={route.navigateMission} onCreate={me.role === "owner" ? route.create : undefined} focus={swarmFocus} setFocus={setSwarmFocus} />;
   return (
     <div className={`app ${selected || creating || route.teams || route.goals || route.missionId || route.decisions || route.cost || route.swarm || (permissionsShown && (route.decisionId || route.permissionOverview)) ? "has-detail" : ""}${swarmShown ? " swarm-shown" : ""}${swarmShown && swarmFocus ? " swarm-focus" : ""}`}>
-      <aside className="sidebar">
+      <aside className={permissionsShown ? "sidebar permission-sidebar" : "sidebar"}>
         <Mark />
         <MachinePicker />
         <div className="workspace-label">
@@ -256,11 +256,11 @@ function App() {
           {me.usage?.enabled && <button aria-current={route.cost ? "page" : undefined} onClick={() => route.navigateCost()}><Coins size={16} />Cost</button>}
         </nav>
         <HaltBanner className="halt-rail" compact notice={haltNotice(halt, "overview")} name={projectName} owner={me.role === "owner"} />
-        <div className="rail-heading">
+        {!permissionsShown && <div className="rail-heading">
           <h2>
-            {permissionsShown ? "Permission decisions" : route.cost ? "Projects by cost" : <>{route.goals ? "Goals" : route.teams ? "Teams" : "Sessions"} <span>{route.goals ? goals.length : route.teams ? teams.length : sessions.length}</span></>}
+            {route.cost ? "Projects by cost" : <>{route.goals ? "Goals" : route.teams ? "Teams" : "Sessions"} <span>{route.goals ? goals.length : route.teams ? teams.length : sessions.length}</span></>}
           </h2>
-          {me.role === "owner" && !route.cost && !permissionsShown && (
+          {me.role === "owner" && !route.cost && (
             <button
               className="icon-button"
               aria-label={route.goals ? "New goal" : route.teams ? "New team" : "New session"}
@@ -269,7 +269,7 @@ function App() {
               <Plus size={20} />
             </button>
           )}
-        </div>
+        </div>}
         {permissionsShown ? <PermissionPicker selected={route.decisionId} onSelect={route.navigatePermissions} onOverview={route.navigatePermissionOverview} /> : route.cost ? <CostPicker selected={route.costProjectId} onSelect={id => route.navigateCost("projects", id)} /> : route.goals ? <GoalPicker goals={goals} selected={route.goalId} loading={Boolean(me.goals) && !goalFeed.seen && !goalFeed.failed} onSelect={route.navigateGoal} /> : route.teams ? <TeamPicker teams={teams} selected={route.teamId} loading={Boolean(me.teams) && !teamFeed.seen && !teamFeed.failed} onSelect={route.navigateTeam} /> : <SessionPicker sessions={sessions} showUsage={me.usage?.enabled === true} selected={selected} loading={!host.seen && !host.failed} onSelect={route.navigate} />}
         <div className="host-status">
           <div>
@@ -295,8 +295,8 @@ function App() {
             )}
           </p>
           {lastSeen && <small>Last checked {time(lastSeen)}</small>}
-          {decisionLogAvailable(me) && (
-            <button className="text-button host-permissions" aria-current={permissionsShown ? "page" : undefined} onClick={() => route.navigatePermissions(null)}>
+          {decisionLogAvailable(me) && !permissionsShown && (
+            <button className="text-button host-permissions" onClick={() => route.navigatePermissions(null)}>
               <Scale size={14} />Permission decisions
             </button>
           )}

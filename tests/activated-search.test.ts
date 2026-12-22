@@ -15,7 +15,7 @@ import { bindSearchGoal } from "./fixtures/search-goal.js";
 import { allEvents, openStore } from "./fixtures/team-event-store.js";
 import { schedulerFixture } from "./fixtures/team-scheduler.js";
 import { waitFor } from "./helpers.js";
-import { git, limitLineup } from "./team-fixture.js";
+import { git, independentDeliveryLineup as lineup } from "./team-fixture.js";
 
 test("Live search reserves the fourth routed start and integrates a challenger after the champion fails", async t => {
   const f = schedulerFixture();
@@ -33,8 +33,6 @@ test("Live search reserves the fourth routed start and integrates a challenger a
   git(source, "-c", "user.name=Example Developer", "-c", "user.email=dev@example.invalid", "commit", "-qm", "Pin the value check");
   f.run.baseCommit = git(source, "rev-parse", "HEAD");
   f.run.objective = "Prepare the inputs and set the value to ready.";
-  const lineup = structuredClone(limitLineup);
-  lineup.implementers[1]!.model = "gpt-6-luna";
   config.agents = { codex: { command: "codex", args: [] }, claude: { command: "claude", args: [] }, opencode: { command: "opencode", args: [] } };
   config.teams!.stallMinutes = 60;
   config.teams!.workspaceDir = join(dirname(config.stateDir), "runs");
@@ -85,6 +83,8 @@ test("Live search reserves the fourth routed start and integrates a challenger a
   assert.equal(run.routing?.mode, "auto");
   const planner = run.members[0]!;
   assert.equal(planner.role, "project-manager");
+  assert.equal(planner.modelProfile?.id, lineup.coordinator.id);
+  assert.deepEqual(run.goal?.record?.criteria.map(item => [item.id, item.producer]), [["c0", "evaluator"], ["c1", "host"]]);
   const objectiveVersion = planner.goalCriteriaPlan!.objectiveVersion;
   report(planner, {
     kind: "plan", summary: "Prepare inputs before changing the value.", parallelism: 2,

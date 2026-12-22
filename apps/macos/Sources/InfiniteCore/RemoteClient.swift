@@ -64,11 +64,6 @@ public actor RemoteClient {
         self.token = token
     }
 
-    public var authenticatedMachineID: String? {
-        if case .open(let channel) = state { return channel.cipher.machineID }
-        return nil
-    }
-
     public func connect() async throws {
         switch state {
         case .open:

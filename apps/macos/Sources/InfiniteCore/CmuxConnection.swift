@@ -40,14 +40,6 @@ public struct CmuxCreatedTerminal: Sendable {
 }
 
 public actor CmuxConnection {
-    public nonisolated static var sdkAvailable: Bool {
-        #if canImport(CmuxTerminalClientFFI)
-        true
-        #else
-        false
-        #endif
-    }
-
     #if canImport(CmuxTerminalClientFFI)
     private enum ConnectionState {
         case disconnected
@@ -107,14 +99,6 @@ public actor CmuxConnection {
     public func terminals() throws -> Data {
         #if canImport(CmuxTerminalClientFFI)
         try readJSON { cmux_terminal_client_list_terminals($0, $1, $2, 10_000) }
-        #else
-        throw CmuxTransportError.sdkUnavailable
-        #endif
-    }
-
-    public func sessionSnapshot() throws -> Data {
-        #if canImport(CmuxTerminalClientFFI)
-        try readJSON { cmux_terminal_client_session_snapshot($0, $1, $2, 10_000) }
         #else
         throw CmuxTransportError.sdkUnavailable
         #endif

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { ASSESSMENT_LABEL, awaitsProvisionalAnswer, countsText, criterionState, cycleVerdictDetail, goalReader, newestVerdictId, ownerOutcomeLabel, resultText, type AssessedGoal } from "../apps/mobile/src/features/teams/goal-verdicts.ts";
+import { ASSESSMENT_LABEL, awaitsProvisionalAnswer, countsText, cycleVerdictDetail, goalReader, newestVerdictId, ownerOutcomeLabel, resultText, type AssessedGoal } from "../apps/mobile/src/features/teams/goal-verdicts.ts";
 import type { GoalAssessment, GoalVerdictView } from "../apps/mobile/src/api/client.ts";
 
 const assessment = (overrides: Partial<GoalAssessment> = {}): GoalAssessment => ({
@@ -15,8 +15,7 @@ test("the phone labels every agent result as provisional and never as achieved",
   assert.equal(resultText(assessment()), "Result: Met");
   assert.equal(resultText(assessment({ evaluatorResult: "not-met" })), "Result: Met · The evaluator’s own result: Not met");
   assert.equal(countsText(assessment().counts), "3 met · 0 not met · 1 inconclusive · 1 waiting for you");
-  assert.equal(criterionState("pending-owner"), "Waiting for you");
-  assert.ok(!/achieved|done|passed|verified/i.test([resultText(assessment()), countsText(assessment().counts), criterionState("met")].join(" ")));
+  assert.ok(!/achieved|done|passed|verified/i.test([resultText(assessment()), countsText(assessment().counts)].join(" ")));
 });
 
 test("only an owner outcome that answers an assessment reads as your assessment", () => {

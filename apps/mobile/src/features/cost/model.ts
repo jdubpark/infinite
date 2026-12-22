@@ -99,7 +99,7 @@ export function rubricMean(r: ModelRow["rubric"]): number | null {
   return r ? (r.correctness + r.cleanliness + r.extensibility + r.docs) / 4 : null;
 }
 
-export type RatingRequest = { requestId: string; score: OwnerRating["score"] };
+export type RatingRequest = { requestId: string; score: OwnerRating["score"]; expectedRevision: number };
 
 export type RatingTask = { id: string; revision?: unknown; ownerRating?: OwnerRating };
 export type RatingTarget = { key: string; id: string; revision: number; baseline: string };
@@ -111,9 +111,9 @@ export function ratingTarget(machine: string, teamId: string, task: RatingTask):
   return { key: JSON.stringify([machine, teamId, id, revision]), id, revision, baseline };
 }
 
-export function ratingRequest(previous: { request: RatingRequest; baseline: string | null } | undefined, baseline: string, score: OwnerRating["score"], createId: () => string): RatingRequest {
-  if (previous?.baseline === baseline && previous.request.score === score) return previous.request;
-  return { requestId: createId(), score };
+export function ratingRequest(previous: { request: RatingRequest; baseline: string | null } | undefined, baseline: string, revision: number, score: OwnerRating["score"], createId: () => string): RatingRequest {
+  if (previous?.baseline === baseline && previous.request.score === score && previous.request.expectedRevision === revision) return previous.request;
+  return { requestId: createId(), score, expectedRevision: revision };
 }
 
 export function ratingConfirmed(target: RatingTarget, request: RatingRequest, receipt: unknown): boolean {

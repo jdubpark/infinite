@@ -57,10 +57,10 @@ export function observeRating(key: string, baseline: string) {
   publish(key, current.busy ? { ...current, baseline: null } : undefined);
 }
 
-function beginRating({ key, baseline }: RatingTarget, score: RatingRequest["score"]) {
+function beginRating({ key, baseline, revision }: RatingTarget, score: RatingRequest["score"]) {
   const current = ratings.get(key);
   if (current?.busy) return;
-  const request = ratingRequest(current, baseline, score, Crypto.randomUUID);
+  const request = ratingRequest(current, baseline, revision, score, Crypto.randomUUID);
   publish(key, { request, baseline, busy: true });
   return request;
 }

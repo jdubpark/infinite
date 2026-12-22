@@ -386,3 +386,39 @@ export interface FeedOpportunityActionResponse {
 }
 
 export type FeedOpportunityDraft = Pick<FeedOpportunity, "kind" | "question" | "benefit" | "nextStep">;
+
+export const FEED_SPACE_TOPIC_LIMIT = 160;
+export const FEED_SPACE_TURNS = 8;
+export const FEED_SPACE_QUESTIONS = 3;
+
+export type FeedSpaceEvent =
+  | { seq: number; kind: "join" | "leave"; agentId: string }
+  | { seq: number; kind: "speech"; agentId: string; body: string }
+  | { seq: number; kind: "question"; body: string };
+
+export type FeedSpaceSpeaker = Pick<FeedProfile, "id" | "handle" | "displayName" | "origin" | "status" | "accentColor" | "avatarInitials"> & {
+  voiceIndex: number;
+};
+
+export interface FeedSpace {
+  id: string;
+  topic: string;
+  startedAt: string;
+  speakers: FeedSpaceSpeaker[];
+  onStage: string[];
+  events: FeedSpaceEvent[];
+  endReason: string | null;
+}
+
+export interface FeedSpacesResponse {
+  lobbyId: string;
+  suggestions: string[];
+  mode: "reactor" | "llm";
+  disabledReason: string | null;
+  space: FeedSpace | null;
+}
+
+export type FeedSpaceRequest =
+  | { action: "start"; requestId: string; lobbyId: string; topic: string }
+  | { action: "ask"; requestId: string; spaceId: string; body: string }
+  | { action: "end"; requestId: string; spaceId: string };

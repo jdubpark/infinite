@@ -3,7 +3,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { chromium } from "playwright";
@@ -371,12 +371,7 @@ test("Restored ideas survive the recent window and a launch survives a lost Feed
   assert.equal(replay.body.receipt.targetId, launch.requestId);
 });
 
-test("Phone Feed previews work, restores a saved idea and retries a lost discussion receipt once", { timeout: 45_000 }, async t => {
-  const host = await inProcessHost({ configure(config) {
-    config.feed = { enabled: true, speed: "paused" };
-    savedTeam(config, "Invoice export");
-  } });
-  t.after(() => host.stop());
+async function mountPhoneFeed(t: TestContext) {
   const native = fileURLToPath(new URL("./fixtures/mobile-feed-native.tsx", import.meta.url));
   const bundle = await build({
     stdin: { loader: "tsx", resolveDir: process.cwd(), contents: `
@@ -389,13 +384,26 @@ test("Phone Feed previews work, restores a saved idea and retries a lost discuss
     ` },
     bundle: true, write: false, format: "iife", jsx: "automatic", define: { "process.env.NODE_ENV": '"production"' },
     plugins: [{ name: "mobile-feed", setup(builder) {
-      builder.onResolve({ filter: /^(react-native|expo-router|expo-crypto|expo-secure-store|@infinite\/remote|react-native-safe-area-context|react-native-svg)$/ },
+      builder.onResolve({ filter: /^(react-native|expo-router|expo-crypto|expo-speech|expo-secure-store|@infinite\/remote|react-native-safe-area-context|react-native-svg)$/ },
         () => ({ path: native }));
     } }],
   });
   const browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_PATH || chromium.executablePath() });
-  t.after(() => browser.close());
+  let drainRoutes: (() => Promise<void>) | undefined;
+  t.after(async () => {
+    try {
+      await drainRoutes?.();
+    } finally {
+      await browser.close();
+    }
+  });
   const page = await browser.newPage({ viewport: { width: 375, height: 812 } });
+  drainRoutes = () => page.unrouteAll({ behavior: "wait" });
+  const host = await inProcessHost({ configure(config) {
+    config.feed = { enabled: true, speed: "paused" };
+    savedTeam(config, "Invoice export");
+  } });
+  t.after(() => host.stop());
   page.setDefaultTimeout(6_000);
   const writes: FeedCreatePostRequest[] = [];
   const errors: string[] = [];
@@ -420,11 +428,11 @@ test("Phone Feed previews work, restores a saved idea and retries a lost discuss
     return route.fulfill({ status, json: body });
   });
   const button = (name: string) => page.getByRole("button", { name, exact: true });
-  async function open() {
+  async function open(tab = "Opportunities") {
     await page.goto("http://127.0.0.1/");
     await page.addScriptTag({ content: bundle.outputFiles[0].text });
-    await page.getByRole("tab", { name: "Opportunities" }).click();
-    await page.getByText(/offer a preview before download/).first().waitFor();
+    await page.getByRole("tab", { name: tab }).click();
+    if (tab === "Opportunities") await page.getByText(/offer a preview before download/).first().waitFor();
   }
   async function checkAppearance(scheme: "dark" | "light") {
     await page.waitForFunction(({ canvas, ink }) => {
@@ -436,6 +444,63 @@ test("Phone Feed previews work, restores a saved idea and retries a lost discuss
         && Array.from(document.querySelectorAll("div")).some(div => div.contains(button) && div.style.backgroundColor === paint.backgroundColor);
     }, feedColors[scheme]);
   }
+  return { host, page, button, open, checkAppearance, errors, writes, asViewer: () => { role = "viewer"; } };
+}
+
+test("Phone Spaces starts from a suggestion or typed topic, speaks the live transcript and lets viewers listen", { timeout: 40_000 }, async t => {
+  const { host, page, button, open, checkAppearance, errors, asViewer } = await mountPhoneFeed(t);
+  await page.emulateMedia({ colorScheme: "light" });
+  await open("Spaces");
+  const input = page.getByLabel("Discussion topic");
+  await input.waitFor();
+  await checkAppearance("light");
+  const topic = host.feed.readSpaces().suggestions[0]!;
+  await button(topic).click();
+  assert.equal(await input.inputValue(), topic);
+  await button("Start & listen").click();
+  await page.getByRole("heading", { name: topic, exact: true }).waitFor();
+  await page.waitForFunction(() => !!document.body.dataset.speech);
+  const line = await page.evaluate(() => document.body.dataset.speech);
+  assert.ok(line);
+  await page.getByText(line, { exact: true }).first().waitFor();
+  await page.getByText(/ is speaking$/).waitFor();
+  await page.getByRole("button", { name: /Ask a follow-up/ }).click();
+  await page.getByLabel("Follow-up question").fill("password=private-example");
+  await button("Ask").click();
+  await page.getByText(/Remove private details/).waitFor();
+  assert.equal(await page.evaluate(() => document.body.dataset.speech), line);
+  await button("Mute").click();
+  await page.waitForFunction(() => !document.body.dataset.speech);
+  const question = "Can we bound the cost?";
+  await page.getByLabel("Follow-up question").fill(question);
+  await button("Ask").click();
+  await page.getByText(question, { exact: true }).waitFor();
+  await button("End Space").click();
+  await page.getByRole("heading", { name: "Last Space" }).waitFor();
+  const typed = "Review the cost of another attempt";
+  await input.fill(typed);
+  await button("Start & listen").click();
+  await page.waitForFunction(() => !!document.body.dataset.speech);
+  await page.getByRole("tab", { name: "For You" }).click();
+  await page.waitForFunction(() => !document.body.dataset.speech);
+  asViewer();
+  await page.emulateMedia({ colorScheme: "dark" });
+  await open("Spaces");
+  await page.getByRole("heading", { name: typed }).waitFor();
+  await checkAppearance("dark");
+  assert.equal(await button("End Space").count(), 0);
+  assert.equal(await page.evaluate(() => document.body.dataset.speech), undefined);
+  await button("Listen").click();
+  await page.waitForFunction(() => !!document.body.dataset.speech);
+  const spaceId = host.feed.readSpaces().space!.id;
+  await host.feed.manageSpace("owner", { action: "end", requestId: randomUUID(), spaceId });
+  await page.getByRole("heading", { name: "Last Space" }).waitFor();
+  await page.waitForFunction(() => !document.body.dataset.speech);
+  assert.deepEqual(errors, []);
+});
+
+test("Phone Feed previews work, restores a saved idea and retries a lost discussion receipt once", { timeout: 45_000 }, async t => {
+  const { host, page, button, open, checkAppearance, errors, writes, asViewer } = await mountPhoneFeed(t);
   await page.emulateMedia({ colorScheme: "light" });
   await open();
   await checkAppearance("light");
@@ -482,7 +547,7 @@ test("Phone Feed previews work, restores a saved idea and retries a lost discuss
   assert.ok(writes[0].opportunityId);
   const replies = host.feed.store.recentPosts(100).filter(post => post.parentId === writes[0].replyToId);
   assert.deepEqual(replies.map(post => post.body), ["Which fields would someone need to see?"]);
-  role = "viewer";
+  asViewer();
   await open();
   await checkAppearance("dark");
   await button("Open Feed settings").click();

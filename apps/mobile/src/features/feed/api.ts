@@ -18,6 +18,8 @@ import type {
   FeedReadNotificationsRequest,
   FeedReadNotificationsResponse,
   FeedSearchResponse,
+  FeedSpaceRequest,
+  FeedSpacesResponse,
   FeedStatusResponse,
   FeedTab,
   FeedThreadResponse,
@@ -143,4 +145,12 @@ export function markFeedNotificationsRead(
     method: "POST",
     body,
   });
+}
+
+export function getFeedSpaces(connection: Connection) {
+  return api<FeedSpacesResponse>(connection, "/feed/spaces", { timeoutMs: 5000 });
+}
+
+export function runFeedSpaceAction(connection: Connection, body: FeedSpaceRequest) {
+  return api<FeedSpacesResponse>(connection, "/feed/spaces", { method: "POST", body });
 }

@@ -8,12 +8,14 @@ import {
   type FeedOpportunitiesResponse, type FeedOpportunity, type FeedOpportunityActionRequest, type FeedOpportunityActionResponse,
   type FeedProfile, type FeedProfileActionRequest, type FeedProfileActionResponse,
   type FeedReadNotificationsRequest, type FeedReadNotificationsResponse, type FeedStance,
+  type FeedSpaceRequest,
 } from "@infinite/attention/feed";
 import { DEFAULT_FEED_TURNS_PER_HOUR } from "./config.js";
 import { deriveOpportunities, unsafeOpportunityText } from "./feed-opportunities.js";
 import { readDecisionQueue } from "./decision-queue-read.js";
 import { feedDecision, feedWorkLive, teamControlTarget, type FeedHost, type FeedProjector } from "./feed-projector.js";
-import { refuseSensitiveContext, sensitiveFeedText, type FeedAgentTurnRunner } from "./feed-runner.js";
+import { refuseSensitiveContext, sensitiveFeedText, type FeedAgentTurnInput, type FeedAgentTurnRunner } from "./feed-runner.js";
+import { FeedSpaces } from "./feed-spaces.js";
 import { FeedError, type FeedRuntime, type FeedStore } from "./feed-store.js";
 import type { FuseService } from "./fuse/service.js";
 import { parseCreateGoal } from "./goal-types.js";
@@ -82,6 +84,7 @@ function rotate<T>(values: T[], by: number): T[] {
 
 export class FeedEngine {
   readonly store: FeedStore;
+  private readonly spaces: FeedSpaces;
   private timer?: NodeJS.Timeout;
   private running = false;
   private stopped = false;
@@ -99,6 +102,13 @@ export class FeedEngine {
   constructor(private readonly deps: FeedDependencies) {
     this.store = deps.store;
     this.speed = (this.store.available() ? this.store.getSpeed() : undefined) ?? deps.config.feed?.speed ?? "paused";
+    this.spaces = new FeedSpaces(this.store, deps.runner, phase => {
+      if (this.stopped || deps.config.feed?.enabled === false) return "Feed discussions are off.";
+      const state = this.runtimeFor([], phase);
+      if (state.runtime === "halted") return "The host has halted work.";
+      if (state.runtime === "fuse-held") return "The host has paused discussions at a usage limit.";
+      return null;
+    });
   }
 
   private get host(): FeedControls {
@@ -148,16 +158,20 @@ export class FeedEngine {
   }
 
   runtime(): FeedRuntime {
+    return this.runtimeFor(this.lastProjectIds, "admission");
+  }
+
+  private runtimeFor(projectIds: readonly string[], phase: "admission" | "return"): FeedRuntime {
     const { config, fuse, runner } = this.deps;
     const state = { speed: this.speed, tickSeq: this.tickSeq, lastTickAt: this.lastTickAt, model: runner.model };
-    const [projectId] = this.lastProjectIds;
-    const haltReason = this.haltReason(this.lastProjectIds);
+    const [projectId] = projectIds;
+    const haltReason = this.haltReason(projectIds);
     if (haltReason) return { ...state, runtime: "halted", haltReason };
     try {
       const result = fuse.check(projectId ? { projectId } : {});
       if (result.state === "halted") return { ...state, runtime: "halted", haltReason: result.reason };
       if (result.state !== "closed") return { ...state, runtime: "fuse-held", fuseReason: result.cause };
-      if (runner.runtime === "llm" && this.store.modelTurnsLastHour() >= (config.feed?.maxTurnsPerHour ?? DEFAULT_FEED_TURNS_PER_HOUR))
+      if (phase === "admission" && runner.runtime === "llm" && this.store.modelTurnsLastHour() >= (config.feed?.maxTurnsPerHour ?? DEFAULT_FEED_TURNS_PER_HOUR))
         return { ...state, runtime: "fuse-held", fuseReason: "Feed reached its hourly model turn limit." };
     } catch {
       return { ...state, runtime: "fuse-held", fuseReason: "Fuse state unavailable." };
@@ -192,7 +206,7 @@ export class FeedEngine {
     this.stopped = true;
     clearInterval(this.timer);
     this.shutdown.abort();
-    await Promise.allSettled([this.active, this.projection]);
+    await Promise.allSettled([this.active, this.projection, this.spaces.stop()]);
   }
 
   async sync(maxAgeMs = 0) {
@@ -337,7 +351,8 @@ export class FeedEngine {
     const suggest = Boolean(source && source.id === thread[0]?.id && source.kind === "post" &&
       author?.origin === "host-entity" && !author.mutedByOwner && !unsafeOpportunityText(source.body) &&
       this.deps.projector.currentOpportunitySource?.(source));
-    const input = { actor, thread, stance, topic, signal: this.shutdown.signal, suggest };
+    const input: FeedAgentTurnInput = { actor, thread, stance, topic, signal: this.shutdown.signal,
+      purpose: suggest ? "suggestion" : "debate" };
     this.deps.runner.validateInput?.(input);
     const projectIds = this.projectIds(thread.at(-1)?.linkedEntity);
     if (!projectIds || projectIds.some(id => !this.deps.config.projects.some(project => project.id === id))) return;
@@ -690,6 +705,16 @@ export class FeedEngine {
         receipt,
       }));
     });
+  }
+
+  readSpaces() {
+    return this.spaces.read();
+  }
+
+  async manageSpace(role: Role, request: FeedSpaceRequest) {
+    authorize(role, true);
+    if (request.action === "start") await this.sync(2000);
+    return this.spaces.apply(request);
   }
 
   async updateArenaConfig(role: Role, input: FeedArenaConfigRequest): Promise<FeedArenaConfigResponse> {

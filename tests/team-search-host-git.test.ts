@@ -210,10 +210,12 @@ test("a measure gate survives restart as one owner-reconcilable intent before fi
   await service.close();
   const pending = interrupted.pending;
   assert.equal(pending?.kind, "gate");
-  assert.equal(pending.search?.commit, baseCommit);
-  assert.equal(pending.search.id, search().id);
-  assert.ok(pending.search.verificationId);
-  const copy = join(root, "verification", pending.search.verificationId);
+  const gate = pending.search;
+  assert.equal(gate?.effect, "gate");
+  assert.equal(gate.commit, baseCommit);
+  assert.equal(gate.id, search().id);
+  assert.ok(gate.verificationId);
+  const copy = join(root, "verification", gate.verificationId);
   assert.equal(readFileSync(marker, "utf8").trim(), copy);
   assert.deepEqual(copies(), []);
   mkdirSync(copy);
@@ -229,7 +231,7 @@ test("a measure gate survives restart as one owner-reconcilable intent before fi
   const invariant = (snapshot: Stored, retained: string[]) => {
     assert.equal(snapshot.pending?.id, pending.id, "operation retained");
     assert.equal(snapshot.run.status, "blocked", "no automatic restart");
-    assert.deepEqual(retained.sort(), [sibling, pending.search!.verificationId!].sort(), "only the owner can release a checkout");
+    assert.deepEqual(retained.sort(), [sibling, gate.verificationId].sort(), "only the owner can release a checkout");
   };
   while (faults.length) {
     state = (Math.imul(1664525, state) + 1013904223) >>> 0;

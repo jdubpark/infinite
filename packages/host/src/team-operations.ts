@@ -61,15 +61,16 @@ export class TeamOperations {
     this.saveWitnessSoon(stored, recorder);
     return {
       starting: () => {
-        if (this.intent(stored, id)?.failure) return Promise.reject(failed());
+        const active = this.intent(stored, id);
+        if (!active || active.failure || this.host.closed) return Promise.reject(failed());
         recorder.inFlight++;
         recorder.spawning++;
         if (this.intent(stored, id)?.recording) return undefined;
         return this.host.enqueue(stored.run.id, () => {
           if (this.host.closed) throw new TeamError(409, "command-unavailable", "The host is stopping; the command was not started.");
           const pending = this.intent(stored, id);
-          if (pending?.failure) throw failed();
-          if (!pending || pending.recording) return;
+          if (!pending || pending.failure) throw failed();
+          if (pending.recording) return;
           pending.recording = true;
           try { this.host.save(stored); } catch (error) { delete pending.recording; throw error; }
         }).catch(error => { recorder.inFlight--; recorder.spawning--; throw error; });
@@ -140,30 +141,49 @@ export class TeamOperations {
     });
   }
   operation<T>(stored: Stored, kind: NonNullable<Stored["pending"]>["kind"], perform: (signal: AbortSignal) => Promise<T>, complete: (value: T) => void,
-    sourceMember?: TeamMember, sourceWorkspace: "member" | "integration" = "member") {
+    sourceMember?: TeamMember, sourceWorkspace: "member" | "integration" = "member", search?: PendingOperation["search"]) {
     if (stored.pending) throw new TeamError(409, "team-operation-running", "A team workspace operation is already running.");
-    const pending: PendingOperation = { id: randomUUID(), kind, revision: stored.run.revision, prefixed: Boolean(this.host.prefixFor(stored.run)), witness: newWitness(), recording: true,
+    if ((kind === "gate") !== (search?.effect === "gate") ||
+        (search?.effect === "capture" && (kind !== "result" || sourceMember?.memberId !== search.memberId)))
+      throw new TeamError(409, "invalid-search-operation", "A search operation needs its original assignment.");
+    const id = search?.effect === "gate" ? search.verificationId : randomUUID();
+    const pending: PendingOperation = { id, kind, ...(search ? { search } : {}), revision: stored.run.revision, prefixed: Boolean(this.host.prefixFor(stored.run)), witness: newWitness(), recording: true,
       ...(sourceMember ? { source: { memberId: sourceMember.memberId, role: sourceMember.role, cwd: sourceMember.cwd, baseCommit: sourceMember.baseCommit,
         headCommit: stored.run.headCommit ?? sourceMember.baseCommit, workspace: sourceWorkspace } } : {}) };
     const controller = new AbortController(); this.host.commands.set(stored.run.id, controller);
-    stored.pending = pending; this.host.save(stored);
+    stored.pending = pending;
+    try { this.host.save(stored); }
+    catch (error) {
+      this.host.commands.delete(stored.run.id);
+      stored.pending = undefined;
+      throw error;
+    }
     void commandScope.run(this.commandRecorder(stored, pending.id), () => perform(controller.signal)).then(async value => {
       const live = await this.stillRunning(pending);
       return this.host.enqueue(stored.run.id, () => {
-      if (this.host.closed || stored.pending?.id !== pending.id) return;
+      if (this.host.closed || stored.pending !== pending) return;
       this.host.commands.delete(stored.run.id);
       stored.leftover = settledLeftover(stored.leftover, pending);
       this.holdLive(stored, pending, live);
+      if (search && live) {
+        const error = new CommandStopUnconfirmed("");
+        pending.failure = { code: error.code, reason: error.message, at: timestamp() };
+        this.block(stored, error);
+        this.host.fence.watch(stored);
+        return;
+      }
       try { this.host.assertBudget(stored.run); } catch (error) { this.block(stored, error); return; }
       if (stored.run.stopReason) { this.block(stored, new TeamError(409, "goal-budget-exhausted", "The goal exhausted its execution budget.")); return; }
       const held = ["paused", "cancelled", "blocked"].includes(stored.run.status) ? stored.run.status : undefined;
       stored.pending = undefined;
-      try { complete(value); } catch (error) { this.block(stored, error); }
+      try {
+        if (!search || (!held && !stored.halt && !controller.signal.aborted && pending.revision === stored.run.revision)) complete(value);
+      } catch (error) { this.block(stored, error); }
       if (held) stored.run.status = held;
       this.host.save(stored);
     });
     }, error => this.host.enqueue(stored.run.id, async () => {
-      if (this.host.closed || stored.pending?.id !== pending.id) return;
+      if (this.host.closed || stored.pending !== pending) return;
       this.host.commands.get(stored.run.id)?.abort();
       this.host.commands.delete(stored.run.id);
       stored.leftover = settledLeftover(stored.leftover, pending);
@@ -173,7 +193,7 @@ export class TeamOperations {
         reason: error instanceof Error ? error.message : "A team workspace operation failed.", at: timestamp() };
       this.host.save(stored);
       const live = error instanceof CommandStopUnconfirmed ? undefined : await this.stillRunning(pending);
-      if (this.host.closed || stored.pending?.id !== pending.id) return;
+      if (this.host.closed || stored.pending !== pending) return;
       this.holdLive(stored, pending, live);
       this.block(stored, error);
       this.host.fence.watch(stored);

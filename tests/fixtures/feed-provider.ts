@@ -3,14 +3,14 @@ import { createServer } from "node:http";
 
 export async function feedProvider() {
   const calls: { path?: string; body: string }[] = [];
-  const reply = { oversized: false };
+  const reply: { oversized: boolean; picks: unknown } = { oversized: false, picks: [1] };
   const provider = createServer((req, res) => {
     let body = "";
     req.setEncoding("utf8");
     req.on("data", chunk => { body += chunk; });
     req.on("end", () => {
       calls.push({ path: req.url, body });
-      const text = JSON.stringify({
+      const text = JSON.stringify(body.includes('"name":"feed_post"') ? { sentences: reply.picks } : {
         body: `Inspect the page boundary at step ${calls.length}.`,
         stance: calls.length === 2 ? "challenge" : "support", quotePostId: null, likes: [], follows: [],
       });

@@ -2,7 +2,7 @@ import { Tabs } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Glyph } from "../../components/Icon";
 import { FeedTabIcon } from "../../features/feed/icons";
-import { feedTheme } from "../../features/feed/theme";
+import { useFeedTheme } from "../../features/feed/theme";
 import { MonkeyGlyph } from "../../features/swarm/Monkey";
 import { theme } from "../../theme";
 
@@ -10,6 +10,7 @@ const TAB_BAR_HEIGHT = 58;
 
 export default function TabsLayout() {
   const insets = useSafeAreaInsets();
+  const feedTheme = useFeedTheme();
   return <Tabs screenOptions={{
     headerShown: false,
     tabBarActiveTintColor: theme.colors.forest,

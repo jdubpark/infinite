@@ -46,6 +46,10 @@ export function useSyncExternalStore<T>(_subscribe: (listener: () => void) => ()
   return snapshot();
 }
 
+export const memo = <T>(component: T): T => component;
+export const createContext = <T>(value: T) => ({ value, Provider: ({ children }: { children?: unknown }) => children });
+export const useContext = <T>(context: { value: T }): T => context.value;
+
 export const useFocusEffect = (effect: () => void | (() => void)) => useEffect(effect, [effect]);
 export const useIsFocused = () => true;
 

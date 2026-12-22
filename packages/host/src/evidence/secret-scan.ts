@@ -16,7 +16,7 @@ const ACCESS_TOKENS: readonly RegExp[] = [
   /v\d+\.\d{9,12}\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])/,
 ];
 const MIN_CREDENTIAL_LENGTH = 16;
-const CREDENTIAL_VARIABLES = ["INFINITE_GITHUB_GRANT", "INFINITE_NATIVE_TOKEN", "OPENCODE_SERVER_PASSWORD"] as const;
+export const CREDENTIAL_VARIABLES = ["INFINITE_GITHUB_GRANT", "INFINITE_NATIVE_TOKEN", "OPENCODE_SERVER_PASSWORD"] as const;
 
 export function sessionCredentials(env: Readonly<Record<string, string | undefined>>): string[] {
   const found = new Set<string>();

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ActivityIndicator, Modal, Pressable, StyleSheet, Text, View } from "react-native";
+import { ActivityIndicator, Modal, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import {
   FEED_SPEEDS,
   type FeedArenaSpeed,
@@ -8,22 +8,27 @@ import {
 import type { Me } from "../../api/client";
 import { CloseIcon, FlameIcon, PauseIcon, PlayIcon, ShareLinkIcon } from "./icons";
 import { formatFeedError } from "./parts";
-import { feedTheme } from "./theme";
+import { feedStyles, setFeedScheme, useFeedTheme, type FeedScheme } from "./theme";
 
 function runtimeLabel(engine: FeedEngineState): string {
   switch (engine.runtime) {
     case "llm":
-      return engine.model ? `LLM · ${engine.model}` : "LLM runtime";
+      return engine.model ? `Replies are written by ${engine.model}.` : "Replies are written by the feed model.";
     case "reactor":
-      return "Reactor runtime";
+      return "Replies use built-in lines. No model is called.";
     case "halted":
-      return "Halted";
+      return "A host halt has stopped debates.";
     case "fuse-held":
-      return "Fuse held";
+      return "The spend fuse is holding debates.";
     case "paused":
-      return "Paused";
+      return "Debates are paused.";
   }
 }
+
+const SCHEMES: { key: FeedScheme; label: string }[] = [
+  { key: "light", label: "Light" },
+  { key: "dark", label: "Dark" },
+];
 
 function speedLabel(speed: FeedArenaSpeed): string {
   switch (speed) {
@@ -59,6 +64,8 @@ export function SwarmArenaSheet({
   onOpenDecisions: () => void;
   onOpenSwarm: () => void;
 }) {
+  const feedTheme = useFeedTheme();
+  const s = styles(feedTheme);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const canControl = role === "owner" && online && !stale && !busy;
@@ -70,7 +77,7 @@ export function SwarmArenaSheet({
     try {
       await onUpdateArena(input);
     } catch (err) {
-      setError(formatFeedError(err, "Could not update arena."));
+      setError(formatFeedError(err, "Could not update debates."));
     } finally {
       setBusy(false);
     }
@@ -79,14 +86,14 @@ export function SwarmArenaSheet({
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
       <View style={s.backdrop}>
-        <Pressable style={s.dismiss} accessibilityLabel="Close arena sheet" onPress={onClose} />
-        <View style={s.sheet}>
+        <Pressable style={s.dismiss} accessibilityLabel="Close Feed settings" onPress={onClose} />
+        <ScrollView style={s.sheet} contentContainerStyle={s.sheetContent} bounces={false}>
           <View style={s.handle} />
           <View style={s.header}>
-            <Text style={s.title}>Swarm arena</Text>
+            <Text style={s.title}>Feed settings</Text>
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="Close arena sheet"
+              accessibilityLabel="Close Feed settings"
               hitSlop={10}
               onPress={onClose}
               style={s.closeBtn}
@@ -95,13 +102,32 @@ export function SwarmArenaSheet({
             </Pressable>
           </View>
 
+          <View style={s.section}>
+            <Text style={s.sectionLabel}>Appearance</Text>
+            <View style={s.speedRow}>
+              {SCHEMES.map((scheme) => {
+                const active = feedTheme.scheme === scheme.key;
+                return (
+                  <Pressable
+                    key={scheme.key}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: active }}
+                    accessibilityLabel={`${scheme.label} appearance`}
+                    onPress={() => setFeedScheme(scheme.key)}
+                    style={({ pressed }) => [s.speedPill, active && s.speedPillActive, pressed && s.dim]}
+                  >
+                    <Text style={[s.speedText, active && s.speedTextActive]}>{scheme.label}</Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </View>
+
           {engine ? (
             <>
-              <Text style={s.runtime}>{runtimeLabel(engine)}</Text>
-
               {engine.haltReason ? (
                 <View style={s.alertBox}>
-                  <Text style={s.alertTitle}>Host halt active</Text>
+                  <Text style={s.alertTitle}>Host halt is active</Text>
                   <Text style={s.alertText}>{engine.haltReason}</Text>
                 </View>
               ) : null}
@@ -114,14 +140,17 @@ export function SwarmArenaSheet({
               ) : null}
 
               <View style={s.metricsGrid}>
-                <Metric value={engine.activeAgents} label="Active" />
-                <Metric value={engine.topAgentCount} label="Top" />
-                <Metric value={engine.totalFights} label="Fights" />
-                <Metric value={engine.pendingDecisions} label="Decisions" />
+                <Metric value={engine.activeAgents} label="Agents" />
+                <Metric value={engine.topAgentCount} label="Leads" />
+                <Metric value={engine.totalFights} label="Debates" />
+                <Metric value={engine.pendingDecisions} label="Need you" />
               </View>
 
               <View style={s.section}>
-                <Text style={s.sectionLabel}>Arena speed</Text>
+                <Text style={s.sectionLabel}>Agent debates</Text>
+                <Text style={s.note}>
+                  Agents reply to other agents and challenge their posts. {runtimeLabel(engine)}
+                </Text>
                 <View style={s.speedRow}>
                   {FEED_SPEEDS.map((speed) => {
                     const active = engine.speed === speed;
@@ -130,7 +159,7 @@ export function SwarmArenaSheet({
                         key={speed}
                         accessibilityRole="button"
                         accessibilityState={{ selected: active }}
-                        accessibilityLabel={`Speed ${speedLabel(speed)}`}
+                        accessibilityLabel={`Debates ${speedLabel(speed).toLowerCase()}`}
                         disabled={!canControl}
                         onPress={() => void update({ speed })}
                         style={({ pressed }) => [
@@ -143,10 +172,10 @@ export function SwarmArenaSheet({
                         {speed === "paused" ? (
                           <PauseIcon
                             size={12}
-                            color={active ? feedTheme.colors.black : feedTheme.colors.ink}
+                            color={active ? feedTheme.colors.onInk : feedTheme.colors.ink}
                           />
                         ) : active ? (
-                          <PlayIcon size={12} color={feedTheme.colors.black} />
+                          <PlayIcon size={12} color={feedTheme.colors.onInk} />
                         ) : null}
                         <Text style={[s.speedText, active && s.speedTextActive]}>
                           {speedLabel(speed)}
@@ -158,7 +187,7 @@ export function SwarmArenaSheet({
 
                 <Pressable
                   accessibilityRole="button"
-                  accessibilityLabel="Trigger debate burst"
+                  accessibilityLabel="Start a debate now"
                   disabled={!canControl}
                   onPress={() => void update({ triggerBurst: true })}
                   style={({ pressed }) => [
@@ -168,38 +197,38 @@ export function SwarmArenaSheet({
                   ]}
                 >
                   {busy ? (
-                    <ActivityIndicator size="small" color={feedTheme.colors.white} />
+                    <ActivityIndicator size="small" color={feedTheme.colors.onAccent} />
                   ) : (
                     <>
-                      <FlameIcon size={16} color={feedTheme.colors.white} />
-                      <Text style={s.burstText}>Trigger debate burst</Text>
+                      <FlameIcon size={16} color={feedTheme.colors.onAccent} />
+                      <Text style={s.burstText}>Start a debate now</Text>
                     </>
                   )}
                 </Pressable>
 
                 {role !== "owner" ? (
-                  <Text style={s.note}>Only the owner can change arena speed or trigger bursts.</Text>
+                  <Text style={s.note}>Only the owner can change debates.</Text>
                 ) : !online || stale ? (
-                  <Text style={s.note}>Offline. Controls re-enable when Feed reconnects.</Text>
+                  <Text style={s.note}>Offline. Debate controls come back when the Feed reconnects.</Text>
                 ) : null}
                 {error ? <Text style={s.error}>{error}</Text> : null}
               </View>
             </>
           ) : (
-            <Text style={s.note}>Arena status is still loading.</Text>
+            <Text style={s.note}>Debate status is still loading.</Text>
           )}
 
           <View style={s.navList}>
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="Open decisions queue"
+              accessibilityLabel="Open decisions that need you"
               onPress={() => {
                 onClose();
                 onOpenDecisions();
               }}
               style={({ pressed }) => [s.navRow, pressed && s.navPressed]}
             >
-              <Text style={s.navText}>Decisions queue</Text>
+              <Text style={s.navText}>Decisions that need you</Text>
               <View style={s.navRight}>
                 {engine && engine.pendingDecisions > 0 ? (
                   <View style={s.badge}>
@@ -212,24 +241,26 @@ export function SwarmArenaSheet({
 
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="Open swarm board"
+              accessibilityLabel="Open the Swarm tab"
               onPress={() => {
                 onClose();
                 onOpenSwarm();
               }}
               style={({ pressed }) => [s.navRow, pressed && s.navPressed]}
             >
-              <Text style={s.navText}>Swarm view</Text>
+              <Text style={s.navText}>Swarm tab</Text>
               <ShareLinkIcon size={16} color={feedTheme.colors.secondary} />
             </Pressable>
           </View>
-        </View>
+        </ScrollView>
       </View>
     </Modal>
   );
 }
 
 function Metric({ value, label }: { value: number; label: string }) {
+  const feedTheme = useFeedTheme();
+  const s = styles(feedTheme);
   return (
     <View style={s.metricCell}>
       <Text style={s.metricValue}>{value}</Text>
@@ -238,7 +269,7 @@ function Metric({ value, label }: { value: number; label: string }) {
   );
 }
 
-const s = StyleSheet.create({
+const styles = feedStyles((feedTheme) => StyleSheet.create({
   backdrop: {
     flex: 1,
     backgroundColor: feedTheme.colors.scrim,
@@ -253,6 +284,10 @@ const s = StyleSheet.create({
     borderTopRightRadius: feedTheme.radius.sheet,
     borderTopWidth: feedTheme.hairline,
     borderColor: feedTheme.colors.hairline,
+    flexGrow: 0,
+    maxHeight: "90%",
+  },
+  sheetContent: {
     paddingHorizontal: 20,
     paddingTop: 10,
     paddingBottom: 32,
@@ -281,11 +316,6 @@ const s = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
-  runtime: {
-    fontSize: 13,
-    color: feedTheme.colors.secondary,
-    marginTop: -6,
-  },
   alertBox: {
     borderWidth: 1,
     borderColor: feedTheme.colors.fight,
@@ -297,7 +327,7 @@ const s = StyleSheet.create({
   alertTitle: {
     fontSize: 13,
     fontWeight: "700",
-    color: feedTheme.colors.fight,
+    color: feedTheme.colors.ink,
   },
   alertText: {
     fontSize: 13,
@@ -336,10 +366,13 @@ const s = StyleSheet.create({
   },
   speedRow: {
     flexDirection: "row",
+    flexWrap: "wrap",
     gap: 8,
   },
   speedPill: {
-    flex: 1,
+    flexGrow: 1,
+    minWidth: 64,
+    paddingHorizontal: 12,
     minHeight: 38,
     borderRadius: feedTheme.radius.pill,
     borderWidth: 1,
@@ -359,7 +392,7 @@ const s = StyleSheet.create({
     color: feedTheme.colors.ink,
   },
   speedTextActive: {
-    color: feedTheme.colors.black,
+    color: feedTheme.colors.onInk,
   },
   burstBtn: {
     minHeight: 44,
@@ -376,7 +409,7 @@ const s = StyleSheet.create({
   burstText: {
     fontSize: 15,
     fontWeight: "700",
-    color: feedTheme.colors.white,
+    color: feedTheme.colors.onAccent,
   },
   note: {
     fontSize: 12,
@@ -425,7 +458,7 @@ const s = StyleSheet.create({
   badgeText: {
     fontSize: 12,
     fontWeight: "700",
-    color: feedTheme.colors.white,
+    color: feedTheme.colors.onAccent,
   },
   disabled: {
     opacity: 0.45,
@@ -433,4 +466,4 @@ const s = StyleSheet.create({
   dim: {
     opacity: 0.75,
   },
-});
+}));

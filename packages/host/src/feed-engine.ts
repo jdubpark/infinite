@@ -9,9 +9,15 @@ import {
 } from "@infinite/attention/feed";
 import { DEFAULT_FEED_TURNS_PER_HOUR } from "./config.js";
 import { readDecisionQueue } from "./decision-queue-read.js";
-import { feedDecision, feedWorkLive, teamControlTarget, type FeedHost, type FeedProjector } from "./feed-projector.js";
-import { refuseSensitiveContext, sensitiveFeedText, type FeedAgentTurnRunner } from "./feed-runner.js";
+import {
+  feedDecision, feedPostFrom, feedWorkLive, teamControlTarget,
+  type FeedHost, type FeedPostOffer, type FeedProjector, type FeedPublisher,
+} from "./feed-projector.js";
+import {
+  FEED_QUESTION_KEY, refuseSensitiveContext, sensitiveFeedText, type FeedAgentTurnRunner, type FeedPostWriteInput,
+} from "./feed-runner.js";
 import { FeedError, type FeedRuntime, type FeedStore } from "./feed-store.js";
+import { feedPostSource, feedVoice } from "./feed-voice.js";
 import type { FuseService } from "./fuse/service.js";
 import { parseCreateGoal } from "./goal-types.js";
 import type { GoalService } from "./goals.js";
@@ -47,6 +53,16 @@ type ControlTarget = {
   paused: boolean;
   live: boolean;
 };
+
+type PostWrite = {
+  offer: FeedPostOffer;
+  input: FeedPostWriteInput;
+  projectIds: readonly string[];
+  revision: number;
+  started: boolean;
+};
+
+const POST_WRITE_CONCURRENCY = 2;
 
 type SessionAnswer = (sessionId: string, body: {
   requestId: string; promptId: number; option?: number; text?: string;
@@ -91,6 +107,9 @@ export class FeedEngine {
   private tickSeq = 0;
   private lastTickAt: string | null = null;
   private speed: FeedArenaSpeed;
+  private readonly writes = new Map<string, PostWrite>();
+  private readonly writing = new Set<Promise<void>>();
+  private staged?: Map<string, PostWrite>;
 
   constructor(private readonly deps: FeedDependencies) {
     this.store = deps.store;
@@ -112,22 +131,33 @@ export class FeedEngine {
     return id ? [id] : undefined;
   }
 
-  private sourcesPresent(thread: FeedPostView[]): boolean {
+  private sourcePresent(link?: FeedLinkedEntity): boolean {
     const { host } = this.deps;
-    if (!host) return true;
+    if (!host || !link || link.kind === "project") return true;
     try {
-      return thread.every(({ linkedEntity: link }) => {
-        if (!link || link.kind === "project") return true;
-        switch (link.kind) {
-          case "team": return host.teams.hasRecordFile(link.id);
-          case "mission": return host.missions.hasRecordFile(link.id);
-          case "goal": return !!host.goals.get(link.id);
-          case "session": return !!host.manager.meta(link.id);
-        }
-      });
+      switch (link.kind) {
+        case "team": return host.teams.hasRecordFile(link.id);
+        case "mission": return host.missions.hasRecordFile(link.id);
+        case "goal": return !!host.goals.get(link.id);
+        case "session": return !!host.manager.meta(link.id);
+      }
     } catch {
       return false;
     }
+  }
+
+  private entryActive({ entry }: FeedPostOffer): boolean {
+    const { host } = this.deps;
+    if (!host || !entry) return true;
+    try {
+      return host.blackboard.get(entry.runId, entry.id)?.head.state === "active";
+    } catch {
+      return false;
+    }
+  }
+
+  private sourcesPresent(thread: FeedPostView[]): boolean {
+    return thread.every(post => this.sourcePresent(post.linkedEntity));
   }
 
   private haltReason(projectIds: readonly string[] = []) {
@@ -144,16 +174,22 @@ export class FeedEngine {
   }
 
   runtime(): FeedRuntime {
+    return this.gate(this.lastProjectIds);
+  }
+
+  private gate(projectIds: readonly string[], reservedTurns = 0): FeedRuntime {
     const { config, fuse, runner } = this.deps;
     const state = { speed: this.speed, tickSeq: this.tickSeq, lastTickAt: this.lastTickAt, model: runner.model };
-    const [projectId] = this.lastProjectIds;
-    const haltReason = this.haltReason(this.lastProjectIds);
+    const haltReason = this.haltReason(projectIds);
     if (haltReason) return { ...state, runtime: "halted", haltReason };
     try {
-      const result = fuse.check(projectId ? { projectId } : {});
-      if (result.state === "halted") return { ...state, runtime: "halted", haltReason: result.reason };
-      if (result.state !== "closed") return { ...state, runtime: "fuse-held", fuseReason: result.cause };
-      if (runner.runtime === "llm" && this.store.modelTurnsLastHour() >= (config.feed?.maxTurnsPerHour ?? DEFAULT_FEED_TURNS_PER_HOUR))
+      for (const scope of projectIds.length ? projectIds.map(projectId => ({ projectId })) : [{}]) {
+        const result = fuse.check(scope);
+        if (result.state === "halted") return { ...state, runtime: "halted", haltReason: result.reason };
+        if (result.state !== "closed") return { ...state, runtime: "fuse-held", fuseReason: result.cause };
+      }
+      const limit = config.feed?.maxTurnsPerHour ?? DEFAULT_FEED_TURNS_PER_HOUR;
+      if (runner.runtime === "llm" && this.store.modelTurnsLastHour() + reservedTurns >= limit)
         return { ...state, runtime: "fuse-held", fuseReason: "Feed reached its hourly model turn limit." };
     } catch {
       return { ...state, runtime: "fuse-held", fuseReason: "Fuse state unavailable." };
@@ -188,15 +224,123 @@ export class FeedEngine {
     this.stopped = true;
     clearInterval(this.timer);
     this.shutdown.abort();
-    await Promise.allSettled([this.active, this.projection]);
+    await Promise.allSettled([this.active, this.projection, ...this.writing]);
+  }
+
+  private fence({ offer, projectIds }: PostWrite, reservedTurns = 0): string | undefined {
+    if (this.stopped || this.deps.config.feed?.enabled === false) return "off";
+    if (this.store.getProfile(offer.authorId).paused || this.targetPaused(offer.linkedEntity)) return "author-paused";
+    const { runtime } = this.gate(projectIds, reservedTurns);
+    return runtime === "llm" || runtime === "paused" ? undefined : runtime;
+  }
+
+  private targetPaused(link: FeedLinkedEntity): boolean {
+    if (!this.deps.host) return false;
+    try {
+      return this.controlTarget(link)?.paused === true;
+    } catch {
+      return true;
+    }
+  }
+
+  private admit(offer: FeedPostOffer): PostWrite | undefined {
+    const { runner, config } = this.deps;
+    const voice = feedVoice(offer.authorId);
+    const source = feedPostSource(voice, offer.draft);
+    if (!runner.writePost || offer.authority !== "agent-claim" || offer.withhold || !source || sensitiveFeedText(source.said)) return;
+    if (offer.draft.kind === "entry" && offer.draft.report === "question") return;
+    const projectIds = this.projectIds(offer.linkedEntity);
+    if (source.sentences.length < 2 || !projectIds?.length || projectIds.some(id => !config.projects.some(project => project.id === id))) return;
+    const input = { voice, role: offer.role, state: source.state, sentences: source.sentences, budget: source.budget };
+    try {
+      runner.validatePost?.(input);
+    } catch {
+      return;
+    }
+    const write = { offer, input, projectIds, revision: this.store.retentionRevision, started: false };
+    const reserved = [...this.writes.values()].filter(queued => !queued.started).length + (this.staged?.size ?? 0);
+    return this.fence(write, reserved) ? undefined : write;
+  }
+
+  private queue(sourceKey: string, write: PostWrite) {
+    if (this.staged) this.staged.set(sourceKey, write);
+    else this.release([[sourceKey, write]]);
+  }
+
+  private release(writes: Iterable<[string, PostWrite]>) {
+    if (this.stopped) return;
+    for (const [sourceKey, write] of writes) this.writes.set(sourceKey, write);
+    queueMicrotask(() => this.startWrites());
+  }
+
+  readonly publish: FeedPublisher = offer => {
+    if (this.staged?.has(offer.sourceKey) || this.writes.has(offer.sourceKey)) return "queued";
+    const write = this.admit(offer);
+    if (!write) {
+      this.store.createPost(feedPostFrom(offer));
+      return "created";
+    }
+    this.queue(offer.sourceKey, write);
+    return "queued";
+  };
+
+  private startWrites() {
+    if (this.stopped) this.writes.clear();
+    for (const [sourceKey, write] of this.writes) {
+      if (this.writing.size >= POST_WRITE_CONCURRENCY) return;
+      if (write.started) continue;
+      write.started = true;
+      const task = this.write(write).catch(() => {}).finally(() => {
+        this.writes.delete(sourceKey);
+        this.writing.delete(task);
+        this.startWrites();
+      });
+      this.writing.add(task);
+    }
+  }
+
+  private async write(write: PostWrite) {
+    const { offer, input, projectIds, revision } = write;
+    const { runner } = this.deps;
+    let picks: number[] | undefined;
+    const current = () => {
+      if (this.stopped || revision !== this.store.retentionRevision) return false;
+      if (!this.sourcePresent(offer.linkedEntity) || !this.entryActive(offer)) return false;
+      const author = this.store.getProfile(offer.authorId);
+      return !author.paused || Boolean(author.controlTarget);
+    };
+    if (!current()) return;
+    if (runner.writePost && !this.fence(write)) {
+      this.store.recordModelTurn(projectIds[0]);
+      try {
+        picks = await runner.writePost(input, this.shutdown.signal);
+      } catch {
+        picks = undefined;
+      }
+    }
+    if (!current()) return;
+    if (picks && this.fence(write, -1)) picks = undefined;
+    this.store.runAtomic(() => {
+      if (!this.store.postBySourceKey(offer.sourceKey)) this.store.createPost(feedPostFrom(offer, picks));
+    });
+  }
+
+  private async project() {
+    const staged = new Map<string, PostWrite>();
+    this.staged = staged;
+    try {
+      await this.deps.projector.sync(this.shutdown.signal, this.publish);
+    } finally {
+      this.staged = undefined;
+    }
+    this.release(staged);
+    this.lastSyncAt = performance.now();
   }
 
   async sync(maxAgeMs = 0) {
     if (this.stopped) return;
     if (!this.projection && performance.now() - this.lastSyncAt < maxAgeMs) return;
-    this.projection ??= this.deps.projector.sync(this.shutdown.signal)
-      .then(() => { this.lastSyncAt = performance.now(); })
-      .finally(() => { this.projection = undefined; });
+    this.projection ??= this.project().finally(() => { this.projection = undefined; });
     await this.projection;
   }
 
@@ -282,7 +426,7 @@ export class FeedEngine {
     const leads = rotate(roster.filter(p => p.tier === "top"), this.tickSeq);
     const posts = this.store.recentPosts(96).filter(post => {
       const author = profiles.get(post.authorId);
-      return !author?.paused || Boolean(author.controlTarget);
+      return !post.sourceKey?.startsWith(FEED_QUESTION_KEY) && (!author?.paused || Boolean(author.controlTarget));
     });
     const generated: FeedPostView[] = [];
     let target = postId ? this.store.getPost(postId) : burst && topic ? undefined : this.chooseTarget(posts, profiles);

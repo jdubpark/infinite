@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { matchDestructive } from "@infinite/attention";
+import { PROVIDER_NAMES, matchDestructive } from "@infinite/attention";
 import {
   FEED_MAX_POST_LENGTH, FEED_OWNER_PROFILE_ID, avatarInitials, sanitizeHandle,
   type FeedAgentStatus, type FeedControlTarget, type FeedDecisionAttachment, type FeedLinkedEntity,
@@ -11,8 +11,9 @@ import type { QueueDecision } from "./decision-queue.js";
 import type { Blackboard } from "./evidence/blackboard.js";
 import type { EntryHead } from "./evidence/entry-types.js";
 import { EvidenceError } from "./evidence/types.js";
-import { feedPersonas, sensitiveFeedText } from "./feed-runner.js";
+import { FEED_QUESTION_KEY, feedPersonas, sensitiveFeedText, type FeedKeyCheck } from "./feed-runner.js";
 import type { FeedStore } from "./feed-store.js";
+import { composeFeedPost, feedPostSource, feedVoice, writeFeedPost, type FeedPostDraft } from "./feed-voice.js";
 import type { ProductGoal } from "./goal-types.js";
 import type { GoalService } from "./goals.js";
 import type { Manager } from "./manager.js";
@@ -20,19 +21,40 @@ import type { Mission } from "./mission-types.js";
 import type { MissionService } from "./missions.js";
 import { ownerSteering, type TeamView } from "./team-types.js";
 import type { TeamService } from "./teams.js";
-import { isEvalSession } from "./types.js";
+import { TURN_INTERRUPTED_MESSAGE, isEvalSession } from "./types.js";
 
 export type FeedHost = Parameters<typeof readDecisionQueue>[0] & {
   manager: Pick<Manager, "meta" | "metaRevision">;
   teams: Pick<TeamService, "list">;
   missions: Pick<MissionService, "list">;
   goals: Pick<GoalService, "list">;
-  blackboard: Pick<Blackboard, "list">;
+  blackboard: Pick<Blackboard, "list" | "get">;
   missionManagedSession(id: string): boolean;
 };
 
 type SessionRow = Awaited<ReturnType<FeedHost["manager"]["list"]>>[number];
 type Entity = Exclude<FeedLinkedEntity, { kind: "project" }>;
+
+export interface FeedPostOffer {
+  authorId: string;
+  role: string;
+  linkedEntity: Entity;
+  sourceKey: string;
+  createdAt: string;
+  authority: FeedPostAuthority;
+  draft: FeedPostDraft;
+  withhold?: boolean;
+  entry?: { runId: string; id: string };
+}
+
+export type FeedPublisher = (offer: FeedPostOffer) => "created" | "queued";
+
+export function feedPostFrom(offer: FeedPostOffer, picks?: readonly number[]) {
+  const { authorId, linkedEntity, sourceKey, createdAt, draft, withhold } = offer;
+  const { body, fromSaid } = writeFeedPost(feedVoice(authorId), sourceKey, draft, { picks, withhold });
+  const authority = fromSaid ? offer.authority : "host-receipt";
+  return { authorId, linkedEntity, sourceKey, createdAt, body, authority, kind: "post", stance: "neutral" } as const;
+}
 type ProfileControl = { target: FeedControlTarget; paused: boolean };
 type HostProfile = Pick<FeedProfile, "role" | "badge" | "status" | "joinedAt" | "lastActiveAt" | "provider" | "model"> & {
   entity: Entity;
@@ -43,6 +65,8 @@ type HostProfile = Pick<FeedProfile, "role" | "badge" | "status" | "joinedAt" | 
 const owner = FEED_OWNER_PROFILE_ID;
 const absent = "No longer in host decision queue";
 const completed = new Set(["ready-for-review", "merged", "no-change", "achieved", "no-opportunity", "limit-reached", "cancelled", "exited"]);
+const REPORT_PREFIX = /^([a-z]+(?:-[a-z]+)*):\s*/;
+const DIRECTION_PREFIX = /^owner (?:steering|answer):\s*/;
 
 function digest(...parts: unknown[]): string {
   return createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 32);
@@ -66,6 +90,13 @@ function initialFields(at: string, name: string) {
   };
 }
 
+function profileBio(role: string, provider: string | undefined, label: string): string {
+  const name = provider && Object.hasOwn(PROVIDER_NAMES, provider) ? PROVIDER_NAMES[provider as keyof typeof PROVIDER_NAMES] : provider;
+  if (role === "session") return `Solo ${name ? `${name} ` : ""}session on ${label}`;
+  const words = role === "goal" || role === "team" || role === "mission" ? `${role} coordinator` : role.replaceAll("-", " ");
+  return `${words.charAt(0).toUpperCase()}${words.slice(1)} on ${label}`;
+}
+
 function hostProfile({ entity, memberId, title, role, badge, status, joinedAt, lastActiveAt, provider, model }: HostProfile): FeedProfile {
   const id = feedEntityId(entity, memberId);
   const handle = sanitizeHandle(role).slice(0, 13) + "_" + id.slice(0, 10);
@@ -75,7 +106,7 @@ function hostProfile({ entity, memberId, title, role, badge, status, joinedAt, l
     ...initialFields(joinedAt, displayName),
     id, handle, displayName, role, badge, status, paused: status === "paused", lastActiveAt, provider, model,
     tier: badge === "lead" ? "top" : "swarm", origin: "host-entity",
-    bio: `${role.replaceAll("-", " ")} · ${entity.label || entity.kind}`,
+    bio: displayText(profileBio(role, provider, entity.label || `this ${entity.kind}`), 160),
     accentColor: palette.accentColor, bannerColor: palette.bannerColor, linkedEntity: entity,
   };
 }
@@ -150,7 +181,7 @@ export class FeedProjector {
   private models = new Map<string, { revision: string; model?: string }>();
   private seeded = false;
 
-  constructor(private readonly store: FeedStore, private readonly deps: FeedHost) {
+  constructor(private readonly store: FeedStore, private readonly deps: FeedHost, private readonly holdsKey?: FeedKeyCheck) {
     this.seed();
   }
 
@@ -179,7 +210,7 @@ export class FeedProjector {
     this.seeded = true;
   }
 
-  async sync(signal?: AbortSignal): Promise<void> {
+  async sync(signal?: AbortSignal, publish?: FeedPublisher): Promise<void> {
     if (signal?.aborted || !this.store.available()) return;
     this.seed();
     const revision = this.store.retentionRevision;
@@ -236,14 +267,19 @@ export class FeedProjector {
         cursors.set(team.id, since);
       }
     }
-    this.store.runAtomic(() => {
-      const projection = new HostProjection(this.store, decisions, controls);
+    const held = this.store.runAtomic(() => {
+      const projection = new HostProjection(this.store, decisions, controls, publish ?? (offer => {
+        this.store.createPost(feedPostFrom(offer));
+        return "created";
+      }), this.holdsKey);
       for (const team of teams) projection.projectTeam(team, entries.get(team.id) ?? []);
       for (const goal of recent(goals, row => row.updatedAt)) projection.projectPlan("goal", goal);
       for (const mission of recent(missions, row => row.updatedAt)) projection.projectPlan("mission", mission);
       for (const session of solo) projection.projectSession(session, models.get(session.id)?.model);
       projection.reconcile(sessionControls);
+      return projection.queuedEntries;
     });
+    for (const [teamId, seq] of held) cursors.set(teamId, Math.min(cursors.get(teamId) ?? 0, seq - 1));
     this.cursors = cursors;
   }
 }
@@ -252,10 +288,13 @@ class HostProjection {
   private readonly feedPaused = new Set<string>();
   private readonly previous = new Map<string, FeedProfile>();
   private readonly actors = new Map<string, string>();
+  private readonly roles = new Map<string, string>();
   private readonly pending = new Set<string>();
+  readonly queuedEntries = new Map<string, number>();
 
   constructor(private readonly store: FeedStore, private readonly decisions: QueueDecision[],
-    private readonly controls: ReadonlyMap<string, ProfileControl>) {
+    private readonly controls: ReadonlyMap<string, ProfileControl>, private readonly publish: FeedPublisher,
+    private readonly holdsKey?: FeedKeyCheck) {
     for (const profile of store.listProfiles()) {
       if (profile.origin === "host-entity") this.previous.set(profile.id, profile);
     }
@@ -275,21 +314,27 @@ class HostProjection {
     if (!control && old?.paused && !old.controlTarget) this.feedPaused.add(profile.id);
     if (!old || (control && old.paused !== profile.paused) ||
         (!old.paused && old.status !== profile.status) || old.lastActiveAt < profile.lastActiveAt ||
-        old.displayName !== profile.displayName || old.model !== profile.model || old.provider !== profile.provider ||
+        old.displayName !== profile.displayName || old.bio !== profile.bio || old.model !== profile.model || old.provider !== profile.provider ||
         old.role !== profile.role || !isDeepStrictEqual(old.linkedEntity, profile.linkedEntity) ||
         !isDeepStrictEqual(old.controlTarget, profile.controlTarget)) {
       this.store.upsertProfile(profile);
     }
     if (!fields.memberId) this.actors.set(`${fields.entity.kind}:${fields.entity.id}`, profile.id);
+    this.roles.set(profile.id, fields.role);
     return profile.id;
   }
 
-  private post(authorId: string, entity: Entity, sourceKey: string, at: string, body: string, authority: FeedPostAuthority = "host-receipt"): void {
-    if (this.feedPaused.has(authorId) || this.store.postBySourceKey(sourceKey)) return;
-    this.store.createPost({
-      authorId, linkedEntity: entity, sourceKey, createdAt: at, body: displayText(body),
-      kind: "post", authority, stance: "neutral",
-    });
+  private post(authorId: string, entity: Entity, sourceKey: string, at: string, draft: FeedPostDraft,
+    authority: FeedPostAuthority = "host-receipt", entry?: FeedPostOffer["entry"]): boolean {
+    if (this.feedPaused.has(authorId) || this.store.postBySourceKey(sourceKey)) return false;
+    const role = this.roles.get(authorId) ?? "agent";
+    const withhold = this.withheld(draft);
+    return this.publish({ authorId, role, linkedEntity: entity, sourceKey, createdAt: at, draft, authority, withhold, entry }) === "queued";
+  }
+
+  private withheld(draft: FeedPostDraft): boolean {
+    const holds = this.holdsKey;
+    return holds !== undefined && (holds(draft) || holds(feedPostSource("plain", draft)?.sentences));
   }
 
   projectPlan(kind: "mission" | "goal", plan: Mission | ProductGoal): void {
@@ -303,11 +348,10 @@ class HostProjection {
       status: statusOf(plan.status, this.pending.has(`${kind}:${plan.id}`)),
     });
     if ("coordinator" in plan && plan.coordinator) this.actors.set(`session:${plan.coordinator.sessionId}`, id);
-    this.post(id, entity, digest(kind, plan.id, plan.revision, plan.status), plan.updatedAt,
-      `${label} is ${plan.status.replaceAll("-", " ")} at revision ${plan.revision}. #${kind}`);
+    this.post(id, entity, digest(kind, plan.id, plan.revision, plan.status), plan.updatedAt, { kind: "plan", status: plan.status });
     if ("result" in plan && plan.result?.revision === plan.revision) {
       this.post(id, entity, digest("mission-result", plan.id, plan.revision, plan.result.at), plan.result.at,
-        `${label}. ${plan.result.summary}`, "agent-claim");
+        { kind: "plan-result", said: plan.result.summary }, "agent-claim");
     }
   }
 
@@ -325,8 +369,17 @@ class HostProjection {
     });
     const since = waiting ? attention.limit?.since ?? attention.spinnerOnlySince ?? attention.since : attention.since;
     const observed = waiting || (state === "needs-you" && !pending ? "waiting" : state);
-    this.post(author, entity, digest("session", id, observed, since), since,
-      `${label} · ${observed.replaceAll("-", " ")}. #session`);
+    const receipt = { kind: "session", state: observed, tool: attention.lastTool, resetsAt: attention.limit?.resetsAt } as const;
+    const finished = observed === "turn-finished";
+    const claimKey = digest("session-message", id, since);
+    if (finished && this.store.postBySourceKey(claimKey)) return;
+    const signalled = finished && attention.source !== "screen" && attention.lastMessage !== TURN_INTERRUPTED_MESSAGE;
+    const claim = signalled && attention.lastMessage ? { ...receipt, said: attention.lastMessage } : undefined;
+    if (claim && !this.withheld(claim) && writeFeedPost(feedVoice(author), claimKey, claim).fromSaid) {
+      this.post(author, entity, claimKey, since, claim, "agent-claim");
+    } else {
+      this.post(author, entity, digest("session", id, observed, since), since, receipt);
+    }
   }
 
   projectTeam(team: TeamView, entries: EntryHead[]): void {
@@ -338,7 +391,7 @@ class HostProjection {
       joinedAt: team.createdAt, lastActiveAt: team.lastActivityAt,
     });
     this.post(lead, entity, digest("team", team.id, team.revision, team.status, team.round), team.updatedAt,
-      `${label} · ${team.status.replaceAll("-", " ")} at revision ${team.revision}. #team`);
+      { kind: "team", status: team.status, round: team.round });
     const members = new Map<string, string>();
     for (const member of team.members) {
       const { role, memberId, sessionId } = member;
@@ -361,7 +414,7 @@ class HostProjection {
       if (reason.kind !== "stalled" && reason.kind !== "spinner-only" && reason.kind !== "provider-limit") continue;
       const id = reason.memberId && members.get(reason.memberId) || lead;
       this.post(id, entity, digest("wait", team.id, team.revision, reason.kind, reason.memberId, reason.taskId, reason.since, reason.resetsAt),
-        reason.since ?? team.updatedAt, `${label} · ${reason.summary} #${reason.kind}`);
+        reason.since ?? team.updatedAt, { kind: "wait", reason: reason.kind, resetsAt: reason.resetsAt });
     }
     for (const entry of entries) {
       if (entry.runId !== team.id || entry.state !== "active" || entry.scope !== "run") continue;
@@ -370,8 +423,14 @@ class HostProjection {
       const receipt = entry.author === "host" && entry.authority === "receipt" && (entry.kind === "check" || entry.kind === "integration");
       const authority = direction ? "owner-direction" : receipt ? "host-receipt" : "agent-claim";
       const author = direction ? owner : entry.authorMemberId && members.get(entry.authorMemberId) || lead;
-      this.post(author, { ...entity, revision: entry.revision }, digest("entry", team.id, entry.entryId), entry.at,
-        `${label} · ${entry.summary} #${entry.kind}`, authority);
+      const report = entry.kind === "report" ? REPORT_PREFIX.exec(entry.summary) : null;
+      const said = report ? entry.summary.slice(report[0].length) : direction ? entry.summary.replace(DIRECTION_PREFIX, "") : entry.summary;
+      const key = digest("entry", team.id, entry.entryId);
+      const question = report?.[1] === "question";
+      if (question && this.store.postBySourceKey(key)) continue;
+      const queued = this.post(author, { ...entity, revision: entry.revision }, question ? FEED_QUESTION_KEY + key : key, entry.at,
+        { kind: "entry", entry: entry.kind, report: report?.[1], said, receipt }, authority, { runId: team.id, id: entry.entryId });
+      if (queued && !this.queuedEntries.has(team.id)) this.queuedEntries.set(team.id, entry.seq);
     }
   }
 
@@ -380,7 +439,7 @@ class HostProjection {
     for (const item of this.decisions) {
       const decision = feedDecision(item, sessionControls.get(item.origin.id) ?? true);
       const sourceKey = digest("decision", item.key, decision.revision, decision.question, decision.options, decision.promptKind, decision.answerMode);
-      if (sensitiveFeedText(decision.question) || decision.options.some(option => sensitiveFeedText(option.label))) {
+      if (sensitiveFeedText(decision.question) || decision.options.some(option => sensitiveFeedText(option.label)) || this.holdsKey?.(decision)) {
         decision.question = "Sensitive text withheld. Answer in the original workspace.";
         decision.options = [];
         decision.requiresOwner = true;
@@ -404,7 +463,7 @@ class HostProjection {
       });
       this.store.createPost({
         authorId, kind: "decision", authority: "host-receipt", stance: "neutral", sourceKey,
-        linkedEntity, decision, body: `${label} needs your decision. #decision`, createdAt: item.since,
+        linkedEntity, decision, body: composeFeedPost(feedVoice(authorId), sourceKey, { kind: "decision" }), createdAt: item.since,
       });
     }
     for (const post of this.store.openDecisions()) {

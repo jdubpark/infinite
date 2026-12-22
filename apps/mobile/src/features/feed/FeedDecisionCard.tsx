@@ -3,7 +3,7 @@ import { Alert, Pressable, StyleSheet, Text, TextInput, View } from "react-nativ
 import type { FeedDecisionAttachment, FeedDecisionOption } from "@infinite/attention/feed";
 import type { Me } from "../../api/client";
 import { formatAnswer } from "../queue/model";
-import { feedTheme } from "./theme";
+import { feedStyles, useFeedTheme } from "./theme";
 
 export type FeedDecisionAnswerPayload = {
   optionId?: string;
@@ -27,6 +27,8 @@ export function FeedDecisionCard({
   onOpenDecisions?: (key: string) => void;
   onOpenSession?: (sessionId: string) => void;
 }) {
+  const feedTheme = useFeedTheme();
+  const s = styles(feedTheme);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [textAnswer, setTextAnswer] = useState("");
 
@@ -182,7 +184,7 @@ export function FeedDecisionCard({
             placeholder="Write your answer"
             placeholderTextColor={feedTheme.colors.secondary}
             selectionColor={feedTheme.colors.blue}
-            keyboardAppearance="dark"
+            keyboardAppearance={feedTheme.scheme}
             multiline
             maxLength={4000}
             editable={interactive}
@@ -238,7 +240,7 @@ export function FeedDecisionCard({
   );
 }
 
-const s = StyleSheet.create({
+const styles = feedStyles((feedTheme) => StyleSheet.create({
   card: {
     marginTop: 6,
     borderRadius: feedTheme.radius.card,
@@ -257,7 +259,7 @@ const s = StyleSheet.create({
   kind: {
     fontSize: 12,
     fontWeight: "700",
-    color: feedTheme.colors.gold,
+    color: feedTheme.colors.goldInk,
   },
   ownerTag: {
     fontSize: 12,
@@ -350,7 +352,7 @@ const s = StyleSheet.create({
   primaryBtnText: {
     fontSize: 14,
     fontWeight: "700",
-    color: feedTheme.colors.white,
+    color: feedTheme.colors.onAccent,
   },
   secondaryBtn: {
     minHeight: 38,
@@ -378,4 +380,4 @@ const s = StyleSheet.create({
     lineHeight: 16,
     color: feedTheme.colors.secondary,
   },
-});
+}));

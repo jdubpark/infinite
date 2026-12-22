@@ -1,35 +1,11 @@
-import { StyleSheet } from "react-native";
+import { useSyncExternalStore } from "react";
+import { StyleSheet, useColorScheme } from "react-native";
+import * as SecureStore from "expo-secure-store";
+import { feedColors, type FeedColors, type FeedScheme } from "./look";
 
-export const feedTheme = {
-  colors: {
-    canvas: "#000000",
-    surface: "#16181C",
-    surfaceElevated: "#1D1F23",
-    input: "#202327",
-    hairline: "#2F3336",
-    threadLine: "#333639",
-    buttonOutline: "#536471",
-    ink: "#E7E9EA",
-    secondary: "#71767B",
-    blue: "#1D9BF0",
-    bluePressed: "#1A8CD8",
-    blueTint: "rgba(29,155,240,0.14)",
-    repost: "#00BA7C",
-    repostTint: "rgba(0,186,124,0.14)",
-    like: "#F91880",
-    likeTint: "rgba(249,24,128,0.14)",
-    fight: "#F4212E",
-    fightTint: "rgba(244,33,46,0.14)",
-    gold: "#FFD400",
-    goldTint: "rgba(255,212,0,0.14)",
-    amber: "#FFAD1F",
-    white: "#FFFFFF",
-    black: "#000000",
-    scrim: "rgba(91,112,131,0.40)",
-    overlayDark: "rgba(0,0,0,0.58)",
-    rowPressed: "rgba(231,233,234,0.06)",
-    pillPressed: "rgba(231,233,234,0.14)",
-  },
+export type { FeedColors, FeedScheme } from "./look";
+
+const shared = {
   hairline: StyleSheet.hairlineWidth,
   radius: {
     card: 12,
@@ -49,3 +25,61 @@ export const feedTheme = {
   gutterWidth: 48,
   avatarSize: 40,
 } as const;
+
+export type FeedTheme = typeof shared & { readonly scheme: FeedScheme; readonly colors: FeedColors };
+
+export const feedThemes: Record<FeedScheme, FeedTheme> = {
+  light: { ...shared, scheme: "light", colors: feedColors.light },
+  dark: { ...shared, scheme: "dark", colors: feedColors.dark },
+};
+
+const SCHEME_KEY = "feed.appearance";
+const listeners = new Set<() => void>();
+let chosen: FeedScheme | null = null;
+let restored = false;
+
+function chosenScheme(): FeedScheme | null {
+  if (!restored) {
+    restored = true;
+    try {
+      const saved = SecureStore.getItem(SCHEME_KEY);
+      if (saved === "light" || saved === "dark") chosen = saved;
+    } catch {
+      chosen = null;
+    }
+  }
+  return chosen;
+}
+
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+export function setFeedScheme(next: FeedScheme) {
+  restored = true;
+  if (next === chosen) return;
+  chosen = next;
+  for (const notify of listeners) notify();
+  void SecureStore.setItemAsync(SCHEME_KEY, next).catch(() => {});
+}
+
+export function useFeedTheme(): FeedTheme {
+  const saved = useSyncExternalStore(subscribe, chosenScheme, chosenScheme);
+  const app = useColorScheme();
+  return feedThemes[saved ?? (app === "dark" ? "dark" : "light")];
+}
+
+export function feedStyles<Styles>(build: (theme: FeedTheme) => Styles): (theme: FeedTheme) => Styles {
+  const sheets = new Map<FeedScheme, Styles>();
+  return (theme) => {
+    let sheet = sheets.get(theme.scheme);
+    if (!sheet) {
+      sheet = build(theme);
+      sheets.set(theme.scheme, sheet);
+    }
+    return sheet;
+  };
+}

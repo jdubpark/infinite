@@ -25,20 +25,24 @@ import type { FeedDecisionAnswerPayload } from "./FeedDecisionCard";
 import { BackIcon, ComposeIcon, PauseIcon, PlayIcon, RepostIcon, ShareLinkIcon } from "./icons";
 import {
   ActionSheetModal,
+  FeedHandles,
   ReceiptBanner,
   UnsupportedFeedView,
   confirmProfilePauseResume,
   formatFeedError,
   linkedEntityLabel,
   openLinkedEntity,
+  profileTag,
   type FeedSheetAction,
 } from "./parts";
-import { feedTheme } from "./theme";
+import { feedStyles, useFeedTheme } from "./theme";
 import { TweetCard } from "./TweetCard";
 import { useFeedThread } from "./useFeed";
 import { useFeedSteering, useReceiptNotice } from "./useFeedShared";
 
 export function FeedThreadScreen({ connection, postId }: { connection: Connection; postId: string }) {
+  const feedTheme = useFeedTheme();
+  const s = styles(feedTheme);
   const router = useRouter();
   const machine = connectionKey(connection);
   const focused = useIsFocused();
@@ -87,7 +91,7 @@ export function FeedThreadScreen({ connection, postId }: { connection: Connectio
   };
 
   const openMention = (handle: string) => {
-    const id = thread.profileByHandle.get(handle.toLowerCase());
+    const id = thread.profileByHandle.get(handle.toLowerCase())?.id;
     if (id) router.push({ pathname: "/feed/profile/[id]", params: { id, machine } });
     else router.push({ pathname: "/feed/search", params: { machine, q: `@${handle}` } });
   };
@@ -200,20 +204,20 @@ export function FeedThreadScreen({ connection, postId }: { connection: Connectio
     if (author.tier !== "owner") {
       moreActions.push({
         key: "follow",
-        label: author.followedByOwner ? `Unfollow @${author.handle}` : `Follow @${author.handle}`,
+        label: author.followedByOwner ? `Unfollow ${profileTag(author)}` : `Follow ${profileTag(author)}`,
         disabled: !canMutate,
         onPress: () => runAuthorAction(moreSheetPost, author.followedByOwner ? "unfollow" : "follow"),
       });
       moreActions.push({
         key: "mute",
-        label: author.mutedByOwner ? `Unmute @${author.handle}` : `Mute @${author.handle}`,
+        label: author.mutedByOwner ? `Unmute ${profileTag(author)}` : `Mute ${profileTag(author)}`,
         disabled: !canMutate,
         onPress: () => runAuthorAction(moreSheetPost, author.mutedByOwner ? "unmute" : "mute"),
       });
       if (thread.role === "owner") {
         moreActions.push({
           key: "pause",
-          label: author.paused ? `Resume @${author.handle}` : `Pause @${author.handle}`,
+          label: author.paused ? `Resume ${profileTag(author)}` : `Pause ${profileTag(author)}`,
           destructive: !author.paused,
           disabled: !canMutate,
           icon: author.paused ? (
@@ -236,12 +240,12 @@ export function FeedThreadScreen({ connection, postId }: { connection: Connectio
     }
     moreActions.push({
       key: "open-profile",
-      label: `View @${author.handle}`,
+      label: `View ${profileTag(author)}`,
       onPress: () => openProfile(author),
     });
   }
 
-  return (
+  const screen = (
     <KeyboardAvoidingView style={s.screen} behavior={Platform.OS === "ios" ? "padding" : "height"}>
       <View style={s.header}>
         <Pressable
@@ -415,7 +419,7 @@ export function FeedThreadScreen({ connection, postId }: { connection: Connectio
               ) : targetPost ? (
                 <View style={s.targetRow}>
                   <Text style={s.targetLabel} numberOfLines={1}>
-                    Replying to <Text style={s.blueText}>@{targetPost.author.handle}</Text>
+                    Replying to <Text style={s.blueText}>{profileTag(targetPost.author)}</Text>
                   </Text>
                   <View style={s.targetControls}>
                     {steerTarget && !steering.changed ? (
@@ -457,7 +461,7 @@ export function FeedThreadScreen({ connection, postId }: { connection: Connectio
                   placeholder={effectiveSteer && steerTarget ? `Steer ${steerTarget.kind}` : "Post your reply"}
                   placeholderTextColor={feedTheme.colors.secondary}
                   selectionColor={feedTheme.colors.blue}
-                  keyboardAppearance="dark"
+                  keyboardAppearance={feedTheme.scheme}
                   multiline
                   maxLength={FEED_MAX_POST_LENGTH + 40}
                   editable={canMutate && !sending && !targetMissing}
@@ -475,7 +479,7 @@ export function FeedThreadScreen({ connection, postId }: { connection: Connectio
                   ]}
                 >
                   {sending ? (
-                    <ActivityIndicator size="small" color={feedTheme.colors.white} />
+                    <ActivityIndicator size="small" color={feedTheme.colors.onAccent} />
                   ) : (
                     <Text style={s.replyBtnText}>Reply</Text>
                   )}
@@ -517,22 +521,23 @@ export function FeedThreadScreen({ connection, postId }: { connection: Connectio
 
       <ActionSheetModal
         visible={Boolean(repostSheetPost)}
-        title={repostSheetPost ? `@${repostSheetPost.author.handle}` : undefined}
+        title={repostSheetPost ? profileTag(repostSheetPost.author) : undefined}
         actions={repostActions}
         onClose={() => setRepostSheetPost(null)}
       />
 
       <ActionSheetModal
         visible={Boolean(moreSheetPost)}
-        title={moreSheetPost ? `@${moreSheetPost.author.handle}` : undefined}
+        title={moreSheetPost ? profileTag(moreSheetPost.author) : undefined}
         actions={moreActions}
         onClose={() => setMoreSheetPost(null)}
       />
     </KeyboardAvoidingView>
   );
+  return <FeedHandles.Provider value={thread.profileByHandle}>{screen}</FeedHandles.Provider>;
 }
 
-const s = StyleSheet.create({
+const styles = feedStyles((feedTheme) => StyleSheet.create({
   screen: {
     flex: 1,
     backgroundColor: feedTheme.colors.canvas,
@@ -699,7 +704,7 @@ const s = StyleSheet.create({
   replyBtnText: {
     fontSize: 14,
     fontWeight: "700",
-    color: feedTheme.colors.white,
+    color: feedTheme.colors.onAccent,
   },
   counterText: {
     fontSize: 12,
@@ -723,4 +728,4 @@ const s = StyleSheet.create({
   dim: {
     opacity: 0.7,
   },
-});
+}));

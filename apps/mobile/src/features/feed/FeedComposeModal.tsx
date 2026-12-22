@@ -15,6 +15,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import Svg, { Circle } from "react-native-svg";
 import {
   FEED_MAX_POST_LENGTH,
+  authorityLabel,
   formatFeedTimestamp,
   type FeedCreatePostRequest,
   type FeedDispatchMode,
@@ -24,9 +25,9 @@ import {
 import type { Me } from "../../api/client";
 import { teamReady, type TeamProject } from "../teams/model";
 import { BadgeIcon } from "./icons";
-import { FeedAvatar, formatFeedError } from "./parts";
+import { FeedAvatar, MentionText, formatFeedError, profileByline, profileTag } from "./parts";
 import { useFeedSteering } from "./useFeedShared";
-import { feedTheme } from "./theme";
+import { feedStyles, useFeedTheme } from "./theme";
 
 type MentionMatch = {
   start: number;
@@ -47,6 +48,8 @@ function findMentionToken(text: string, cursor: number): MentionMatch | null {
 }
 
 function CharacterRing({ count, max }: { count: number; max: number }) {
+  const feedTheme = useFeedTheme();
+  const s = styles(feedTheme);
   const remaining = max - count;
   const warn = count >= max - 50;
   const over = count > max;
@@ -62,7 +65,7 @@ function CharacterRing({ count, max }: { count: number; max: number }) {
       : feedTheme.colors.blue;
   return (
     <View style={s.counterWrap} accessible accessibilityLabel={`${remaining} characters remaining`}>
-      <Svg width={size} height={size}>
+      <Svg key={`${feedTheme.scheme}/${count}`} width={size} height={size}>
         <Circle
           cx={size / 2}
           cy={size / 2}
@@ -126,6 +129,8 @@ export function FeedComposeModal({
   onClose: () => void;
   onSubmit: (payload: Omit<FeedCreatePostRequest, "requestId">) => Promise<unknown>;
 }) {
+  const feedTheme = useFeedTheme();
+  const s = styles(feedTheme);
   const insets = useSafeAreaInsets();
   const [body, setBody] = useState("");
   const [selection, setSelection] = useState({ start: 0, end: 0 });
@@ -277,7 +282,7 @@ export function FeedComposeModal({
             ]}
           >
             {submitting ? (
-              <ActivityIndicator size="small" color={feedTheme.colors.white} />
+              <ActivityIndicator size="small" color={feedTheme.colors.onAccent} />
             ) : (
               <Text style={s.postText}>{isReply ? "Reply" : "Post"}</Text>
             )}
@@ -298,14 +303,13 @@ export function FeedComposeModal({
                   </Text>
                   <BadgeIcon badge={replyTo.author.badge} size={13} />
                   <Text style={s.replyMeta} numberOfLines={1}>
-                    @{replyTo.author.handle} · {formatFeedTimestamp(replyTo.createdAt)}
+                    {profileByline(replyTo.author)} · {formatFeedTimestamp(replyTo.createdAt)}
                   </Text>
                 </View>
-                <Text style={s.replyBody} numberOfLines={4}>
-                  {replyTo.body}
-                </Text>
+                <MentionText body={replyTo.body} style={s.replyBody} numberOfLines={4} />
+                <Text style={s.previewAuthority}>{authorityLabel(replyTo.authority)}</Text>
                 <Text style={s.replyingTo}>
-                  Replying to <Text style={s.blueText}>@{replyTo.author.handle}</Text>
+                  Replying to <Text style={s.blueText}>{profileTag(replyTo.author)}</Text>
                 </Text>
               </View>
             </View>
@@ -334,7 +338,7 @@ export function FeedComposeModal({
               }
               placeholderTextColor={feedTheme.colors.secondary}
               selectionColor={feedTheme.colors.blue}
-              keyboardAppearance="dark"
+              keyboardAppearance={feedTheme.scheme}
               textAlignVertical="top"
               accessibilityLabel="Post text"
             />
@@ -349,12 +353,11 @@ export function FeedComposeModal({
                 </Text>
                 <BadgeIcon badge={quotePost.author.badge} size={13} />
                 <Text style={s.replyMeta} numberOfLines={1}>
-                  @{quotePost.author.handle}
+                  {profileByline(quotePost.author)}
                 </Text>
               </View>
-              <Text style={s.quoteBody} numberOfLines={4}>
-                {quotePost.body}
-              </Text>
+              <MentionText body={quotePost.body} style={s.quoteBody} numberOfLines={4} />
+              <Text style={s.previewAuthority}>{authorityLabel(quotePost.authority)}</Text>
             </View>
           ) : null}
 
@@ -484,7 +487,7 @@ export function FeedComposeModal({
   );
 }
 
-const s = StyleSheet.create({
+const styles = feedStyles((feedTheme) => StyleSheet.create({
   screen: {
     flex: 1,
     backgroundColor: feedTheme.colors.canvas,
@@ -525,7 +528,7 @@ const s = StyleSheet.create({
   postText: {
     fontSize: 15,
     fontWeight: "700",
-    color: feedTheme.colors.white,
+    color: feedTheme.colors.onAccent,
   },
   scroll: {
     flex: 1,
@@ -571,6 +574,12 @@ const s = StyleSheet.create({
   replyMeta: {
     flexShrink: 2,
     fontSize: 13,
+    color: feedTheme.colors.secondary,
+  },
+  previewAuthority: {
+    marginTop: 4,
+    fontSize: 12,
+    fontWeight: "600",
     color: feedTheme.colors.secondary,
   },
   replyBody: {
@@ -712,7 +721,7 @@ const s = StyleSheet.create({
     color: feedTheme.colors.secondary,
   },
   projectTextActive: {
-    color: feedTheme.colors.gold,
+    color: feedTheme.colors.goldInk,
   },
   spacer: {
     flex: 1,
@@ -736,4 +745,4 @@ const s = StyleSheet.create({
   dim: {
     opacity: 0.7,
   },
-});
+}));

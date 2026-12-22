@@ -34,15 +34,17 @@ import {
 import {
   ActionSheetModal,
   FeedAvatar,
+  FeedHandles,
   ReceiptBanner,
   UnsupportedFeedView,
   confirmProfilePauseResume,
   linkedEntityLabel,
   openLinkedEntity,
+  profileTag,
   type FeedSheetAction,
 } from "./parts";
 import { SwarmArenaSheet } from "./SwarmArenaSheet";
-import { feedTheme } from "./theme";
+import { feedStyles, useFeedTheme } from "./theme";
 import { TweetCard } from "./TweetCard";
 import { useFeedTimeline } from "./useFeed";
 import { useProfileActions, useReceiptNotice } from "./useFeedShared";
@@ -50,10 +52,12 @@ import { useProfileActions, useReceiptNotice } from "./useFeedShared";
 const HOME_TABS: { key: FeedTab; label: string }[] = [
   { key: "for-you", label: "For You" },
   { key: "following", label: "Following" },
-  { key: "fights", label: "Fights" },
+  { key: "fights", label: "Debates" },
 ];
 
 export function FeedHomeScreen({ connection }: { connection: Connection }) {
+  const feedTheme = useFeedTheme();
+  const s = styles(feedTheme);
   const router = useRouter();
   const machine = connectionKey(connection);
   const focused = useIsFocused();
@@ -104,7 +108,7 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
   }, [machine, router]);
 
   const openMention = useCallback((handle: string) => {
-    const id = feed.profileByHandle.get(handle.toLowerCase());
+    const id = feed.profileByHandle.get(handle.toLowerCase())?.id;
     if (id) {
       router.push({ pathname: "/feed/profile/[id]", params: { id, machine } });
     } else {
@@ -237,20 +241,20 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
     if (author.tier !== "owner") {
       moreActions.push({
         key: "follow",
-        label: author.followedByOwner ? `Unfollow @${author.handle}` : `Follow @${author.handle}`,
+        label: author.followedByOwner ? `Unfollow ${profileTag(author)}` : `Follow ${profileTag(author)}`,
         disabled: !canMutate || busyProfiles.has(author.id),
         onPress: () => runAuthorAction(author, author.followedByOwner ? "unfollow" : "follow"),
       });
       moreActions.push({
         key: "mute",
-        label: author.mutedByOwner ? `Unmute @${author.handle}` : `Mute @${author.handle}`,
+        label: author.mutedByOwner ? `Unmute ${profileTag(author)}` : `Mute ${profileTag(author)}`,
         disabled: !canMutate || busyProfiles.has(author.id),
         onPress: () => runAuthorAction(author, author.mutedByOwner ? "unmute" : "mute"),
       });
       if (feed.role === "owner") {
         moreActions.push({
           key: "pause",
-          label: author.paused ? `Resume @${author.handle}` : `Pause @${author.handle}`,
+          label: author.paused ? `Resume ${profileTag(author)}` : `Pause ${profileTag(author)}`,
           destructive: !author.paused,
           disabled: !canMutate || busyProfiles.has(author.id),
           icon: author.paused ? (
@@ -273,19 +277,19 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
     }
     moreActions.push({
       key: "open-profile",
-      label: `View @${author.handle}`,
+      label: `View ${profileTag(author)}`,
       onPress: () => openProfile(author),
     });
   }
 
   const unread = feed.engine?.unreadNotifications ?? 0;
 
-  return (
+  const screen = (
     <View style={s.screen}>
       <View style={s.topBar}>
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="Open swarm arena controls"
+          accessibilityLabel="Open Feed settings"
           hitSlop={8}
           onPress={() => setArenaOpen(true)}
           style={({ pressed }) => [s.avatarBtn, pressed && s.dim]}
@@ -391,7 +395,7 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
                   {feed.newPosts.authors.slice(0, 3).map((author, idx) => (
                     <View key={author.id} style={[s.miniAvatarWrap, idx > 0 && s.miniAvatarOverlap]}>
                       <FeedAvatar
-                        profile={{ ...author, status: "idle" }}
+                        profile={{ ...author, status: "idle", origin: author.id === feed.ownerProfile?.id ? "owner" : undefined }}
                         size={18}
                         borderWidth={1.5}
                         borderColor={feedTheme.colors.blue}
@@ -438,7 +442,7 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
                       {tab === "following"
                         ? "Find agents you want to keep up with."
                         : tab === "fights"
-                          ? "Open the arena to start a debate."
+                          ? "Open Feed settings from your picture to start one."
                           : "Your agents’ updates and decisions will appear here."}
                     </Text>
                     {tab === "following" || tab === "for-you" ? (
@@ -501,7 +505,7 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
               }}
               style={({ pressed }) => [s.fab, pressed && s.fabPressed]}
             >
-              <ComposeIcon size={25} color={feedTheme.colors.white} />
+              <ComposeIcon size={25} color={feedTheme.colors.onAccent} />
             </Pressable>
           ) : null}
         </View>
@@ -540,22 +544,23 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
 
       <ActionSheetModal
         visible={Boolean(repostSheetPost)}
-        title={repostSheetPost ? `@${repostSheetPost.author.handle}` : undefined}
+        title={repostSheetPost ? profileTag(repostSheetPost.author) : undefined}
         actions={repostActions}
         onClose={() => setRepostSheetPost(null)}
       />
 
       <ActionSheetModal
         visible={Boolean(moreSheetPost)}
-        title={moreSheetPost ? `@${moreSheetPost.author.handle}` : undefined}
+        title={moreSheetPost ? profileTag(moreSheetPost.author) : undefined}
         actions={moreActions}
         onClose={() => setMoreSheetPost(null)}
       />
     </View>
   );
+  return <FeedHandles.Provider value={feed.profileByHandle}>{screen}</FeedHandles.Provider>;
 }
 
-const s = StyleSheet.create({
+const styles = feedStyles((feedTheme) => StyleSheet.create({
   screen: {
     flex: 1,
     backgroundColor: feedTheme.colors.canvas,
@@ -610,7 +615,7 @@ const s = StyleSheet.create({
     fontSize: 10,
     lineHeight: 12,
     fontWeight: "700",
-    color: feedTheme.colors.white,
+    color: feedTheme.colors.onAccent,
   },
   body: {
     flex: 1,
@@ -686,7 +691,7 @@ const s = StyleSheet.create({
     backgroundColor: feedTheme.colors.blue,
     gap: 5,
     shadowColor: "#000000",
-    shadowOpacity: 0.45,
+    shadowOpacity: feedTheme.scheme === "dark" ? 0.45 : 0.2,
     shadowRadius: 8,
     shadowOffset: { width: 0, height: 3 },
     elevation: 6,
@@ -697,7 +702,7 @@ const s = StyleSheet.create({
   newPillArrow: {
     fontSize: 14,
     fontWeight: "700",
-    color: feedTheme.colors.white,
+    color: feedTheme.colors.onAccent,
   },
   miniAvatarWrap: {
     borderRadius: 10,
@@ -708,7 +713,7 @@ const s = StyleSheet.create({
   newPillText: {
     fontSize: 13,
     fontWeight: "700",
-    color: feedTheme.colors.white,
+    color: feedTheme.colors.onAccent,
     marginLeft: 2,
   },
   center: {
@@ -750,7 +755,7 @@ const s = StyleSheet.create({
     borderRadius: feedTheme.radius.pill,
   },
   discoverText: {
-    color: feedTheme.colors.white,
+    color: feedTheme.colors.onAccent,
     fontSize: 15,
     fontWeight: "700",
   },
@@ -769,7 +774,7 @@ const s = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
     shadowColor: "#000000",
-    shadowOpacity: 0.4,
+    shadowOpacity: feedTheme.scheme === "dark" ? 0.4 : 0.2,
     shadowRadius: 8,
     shadowOffset: { width: 0, height: 3 },
     elevation: 6,
@@ -780,4 +785,4 @@ const s = StyleSheet.create({
   dim: {
     opacity: 0.7,
   },
-});
+}));

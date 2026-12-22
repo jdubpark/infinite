@@ -602,7 +602,7 @@ export function useFeedSearch(connection: Connection, query: string) {
 
   const visibleResult = result?.query === trimmedQuery ? result : null;
   const profileByHandle = useMemo(() => {
-    if (!visibleResult) return new Map<string, string>();
+    if (!visibleResult) return buildHandleIndex([]);
     return buildHandleIndex(collectProfilesFromPosts(visibleResult.posts, [...visibleResult.topAgents, ...visibleResult.profiles]));
   }, [visibleResult]);
 

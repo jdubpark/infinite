@@ -148,6 +148,7 @@ export function isEvalSession(
 ): boolean {
   return sessionExecutionIdentity(session) === "eval";
 }
+export const TURN_INTERRUPTED_MESSAGE = "Turn interrupted";
 export function resolveLaunchExecutionIdentity(
   header: { purpose?: SessionPurpose; executionIdentity?: ExecutionIdentity },
 ): { ok: true; identity: ExecutionIdentity } | { ok: false; message: string } {

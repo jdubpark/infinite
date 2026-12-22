@@ -33,6 +33,7 @@ import type { TeamRun } from "../packages/host/src/team-types.js";
 import type { Config } from "../packages/host/src/types.js";
 import { writeSealed } from "../packages/host/src/vault.js";
 import { feedProvider } from "./fixtures/feed-provider.js";
+import { openCodeAgent, openCodeSession } from "./fixtures/feed-session.js";
 import { inProcessHost, waitFor, type Host } from "./helpers.js";
 import { lineup } from "./mission-harness.js";
 import { httpRunner } from "./remote-fixture.js";
@@ -974,4 +975,23 @@ test("Discovery respects unfollows and mutes across full ranking windows and new
     cursor = next.nextCursor;
   }
   assert.equal([...expected].filter(id => !seen.has(id)).length, 0);
+});
+
+test("A solo session's post is its own last message as an agent claim, without the title, a home path or a credential", { timeout: 60_000 }, async t => {
+  const host = await inProcessHost({ configure(config) { config.agents.opencode = openCodeAgent; } });
+  t.after(() => host.stop());
+  const session = await openCodeSession(host, "Fix login redirect");
+  const posts = async () => {
+    await feedApi(host).timeline("for-you");
+    return host.feed.store.recentPosts(100).filter(post => post.linkedEntity?.id === session.id);
+  };
+  for (const [text, body] of [
+    ["the **redirect** check in `auth.ts`. The file is /home/dev/projects/infinite/auth.ts now.", "Reply to the redirect check in auth.ts."],
+    ["the retry. I set api_key=example-test-value for it.", "Reply to the retry."],
+  ]) {
+    await session.say(text);
+    const found = await waitFor(posts, rows => rows.some(row => row.body === body), 20_000);
+    assert.equal(found.find(row => row.body === body)?.authority, "agent-claim");
+  }
+  assert.doesNotMatch(JSON.stringify((await posts()).map(post => post.body)), /\/home\/dev|example-test-value|Fix login redirect/);
 });

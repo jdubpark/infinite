@@ -23,6 +23,7 @@ reading_frame = False
 capacity_socket = None
 slot = sys.argv[2] if len(sys.argv) > 2 else "full"
 job_deadline = None
+timed_out = False
 BUSY_LINE = "INFINITE-CHECK-BUSY-v1"
 READY_LINE = "INFINITE-CHECK-READY-v3"
 DEFAULT_FRAME_READ_TIMEOUT = 120.0
@@ -76,7 +77,9 @@ def reserve_capacity(expected):
     return None
 
 def out_of_time():
-    return job_deadline is not None and time.monotonic() > job_deadline
+    global timed_out
+    timed_out = job_deadline is not None and time.monotonic() > job_deadline
+    return timed_out
 
 def on_signal(number, _frame):
     global interrupted
@@ -236,7 +239,8 @@ def launch_systemd(base, env, token, systemd):
     unit = "iv-" + token + ".service"
     command = [systemd_run, "--user", "--quiet", "--wait", "--collect", "--pipe",
                "--unit=" + unit, "--property=KillMode=control-group",
-               "--property=TimeoutStopSec=5s", "--working-directory=" + str(base)]
+               "--property=TimeoutStopSec=5s", f"--property=RuntimeMaxSec={JOB_SECONDS[slot] + 60}",
+               "--working-directory=" + str(base)]
     command.extend("--setenv=" + key + "=" + value for key, value in env.items())
     command.extend(["--", sys.executable, "worker.py"])
     child = subprocess.Popen(command, cwd=base, stdin=subprocess.DEVNULL)
@@ -313,7 +317,7 @@ try:
                 cancelled = bool(interrupted)
         finally:
             cleanup_docker(run_id, base)
-        if out_of_time() and (cancelled or code):
+        if timed_out:
             sys.stderr.write(f"remote bootstrap: the {slot} job passed its {JOB_SECONDS[slot]} second limit\n")
             code = TIMED_OUT
         elif cancelled and not code:

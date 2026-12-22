@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -47,9 +46,10 @@ if len(parts) >= 4 and parts[0] == "python3" and parts[1] == "-c":
     if parts[2].count(needle) != 1:
         raise SystemExit("test transport could not isolate the embedded guest reservation")
     parts[2] = parts[2].replace(needle, replacement)
-    settings = {"FOCUSED_FREE_KIB = 2 * 1024 * 1024": "FOCUSED_FREE_KIB = 0"}
+    settings = {"FOCUSED_FREE_KIB = 2 * 1024 * 1024": "FOCUSED_FREE_KIB = " + os.environ.get("FIXTURE_FREE_KIB", "0")}
     if os.environ.get("FIXTURE_FOCUSED_SECONDS"):
         settings['"focused": 30 * 60'] = '"focused": ' + os.environ["FIXTURE_FOCUSED_SECONDS"]
+        settings["FOCUSED_SLOTS = 2"] = "FOCUSED_SLOTS = 1"
     for setting, fixture in settings.items():
         if parts[2].count(setting) != 1:
             raise SystemExit("test transport could not set " + fixture)
@@ -429,16 +429,29 @@ function capacityFixture(t: TestContext, runners: string[]) {
   return { dir, repo, env };
 }
 
-async function holdStandingFullSlot() {
+async function holdStandingFullSlot(t: TestContext, dir: string, env: NodeJS.ProcessEnv) {
+  const site = join(dir, "site");
+  mkdirSync(site);
+  writeFileSync(join(site, "sitecustomize.py"), `import socket
+bind = socket.socket.bind
+def isolated(self, address):
+    if isinstance(address, str) and address.startswith("\\0infinite-check-capacity-"):
+        address += ":${createHash("sha256").update(dir).digest("hex").slice(0, 6)}"
+    return bind(self, address)
+socket.socket.bind = isolated
+`);
+  env.PYTHONPATH = site;
   const marker = "/etc/infinite-check-workspace";
   const scope = existsSync(marker) ? readFileSync(marker, "utf8").trim() : "-";
-  const slot = createServer();
-  await new Promise<void>((resolve, reject) => {
-    slot.once("listening", resolve);
-    slot.once("error", (error: NodeJS.ErrnoException) => error.code === "EADDRINUSE" ? resolve() : reject(error));
-    slot.listen("\0infinite-check-capacity-" + createHash("sha256").update(scope).digest("hex"));
-  });
-  return slot;
+  const holder = spawn("python3", ["-c", `import hashlib, socket, sys
+slot = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+slot.bind("\\0infinite-check-capacity-" + hashlib.sha256(sys.argv[1].encode("ascii")).hexdigest())
+print("held", flush=True)
+sys.stdin.read()`, scope], { env, stdio: ["pipe", "pipe", "inherit"] });
+  t.after(() => { holder.kill("SIGKILL"); });
+  let output = "";
+  holder.stdout.setEncoding("utf8").on("data", chunk => { output += chunk; });
+  await eventually(() => output.includes("held"), "the test did not hold its own standing reservation");
 }
 
 test("focused checks run beside a full check, wait in arrival order, and pass a caller that died", { timeout: 90000 }, async t => {
@@ -482,7 +495,7 @@ test("focused checks run beside a full check, wait in arrival order, and pass a 
   for (const job of [third, last, full]) assert.equal(await job.finish(), 0, job.output);
 });
 
-test("a dropped connection is retried before any checkout is sent, and a job past its limit frees the slot", { timeout: 60000 }, t => {
+test("a dropped connection is retried before any checkout is sent, and a job past its limit frees the slot", { timeout: 120000 }, t => {
   const { dir, repo, env } = capacityFixture(t, ["runner-shared"]);
   const drops = join(dir, "drops");
   writeFileSync(drops, "xx");
@@ -492,10 +505,23 @@ test("a dropped connection is retried before any checkout is sent, and a job pas
   assert.equal(reached.status, 19, reached.stderr);
   assert.match(reached.stderr, /was not reached \(attempt 2 of 5\); checkout not sent/);
 
-  const late = run({ FIXTURE_FOCUSED_SECONDS: "3" }, "sleep", "60");
+  const ran = join(dir, "ran");
+  const lost = run({}, "node", "-e", "require('node:fs').appendFileSync(process.argv[1], 'x'); process.exit(255)", ran);
+  assert.notEqual(lost.status, 0);
+  assert.equal(readFileSync(ran, "utf8"), "x", lost.stderr);
+  assert.doesNotMatch(lost.stderr, /was not reached/);
+
+  const crowded = spawnSync("python3", [client, "--runner", "runner-shared", "--slot", "focused", "--project-command", "--", "true"],
+    { cwd: repo, env: { ...env, FIXTURE_FREE_KIB: String(2 ** 40) }, encoding: "utf8", timeout: 4000 });
+  assert.match(crowded.stderr, /Runner runner-shared is busy; checkout not sent/);
+
+  const limit = { FIXTURE_FOCUSED_SECONDS: "10" };
+  const latePid = join(dir, "late-pid");
+  const late = run(limit, "node", "-e", "require('node:fs').writeFileSync(process.argv[1], String(process.pid)); setInterval(() => {}, 1000)", latePid);
   assert.equal(late.status, 124, late.stdout + late.stderr);
-  assert.match(late.stderr, /the focused job passed its 3 second limit/);
-  assert.equal(run({}, "true").status, 0);
+  assert.match(late.stderr, /the focused job passed its 10 second limit/);
+  assert.throws(() => process.kill(Number(readFileSync(latePid, "utf8")), 0), { code: "ESRCH" });
+  assert.equal(run(limit, "true").status, 0, "the stopped job kept the only focused slot");
 });
 
 test("only commands that run the complete suite take the full slot", () => {
@@ -503,6 +529,8 @@ test("only commands that run the complete suite take the full slot", () => {
     ["npm run check", "full"], ["npm test", "full"], ["npm run -s check -- --flag", "full"], ["npm --silent test", "full"],
     ["sh -c set -e\nnpm run check > log 2>&1; tail log", "full"], ["sh -c npm run typecheck && npm test", "full"],
     ["node scripts/run-tests.mjs --concurrency=4", "full"], ["npx tsx --test tests/*.test.ts", "full"],
+    ["npm --prefix . run check", "full"], ["node --test " + Array.from({ length: 21 }, (_, index) => `tests/case-${index}.test.ts`).join(" "), "full"],
+    ["npm -w packages/host run typecheck", "focused"],
     ["npm run check:size", "focused"], ["npm run typecheck", "focused"], ["npm run build", "focused"],
     ["node scripts/run-tests.mjs --team-check-stop", "focused"], ["node --import tsx --test tests/check.test.ts", "focused"],
     ["npx tsx --test tests/teams-*.test.ts", "focused"],
@@ -517,8 +545,73 @@ print(json.dumps([line.slot_kind("npm", [command]) for command in json.loads(sys
   assert.deepEqual(kinds, [...cases.map(([, kind]) => kind), "full"]);
 });
 
+test("a stalled caller is passed, and the controller reads the launcher's own capacity wait", t => {
+  const dir = mkdtempSync(join(tmpdir(), "cloud-line-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const scripts = fileURLToPath(new URL("../scripts/", import.meta.url));
+  const observed = JSON.parse(execFileSync("python3", ["-c", `import contextlib, hashlib, importlib.util, io, json, os, sys
+from pathlib import Path
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+scripts, state = Path(sys.argv[1]), Path(sys.argv[2])
+os.environ["XDG_STATE_HOME"] = str(state)
+line = load("line", scripts / "cloud-check" / "line.py")
+controller = load("controller", scripts / "cloud-revision.py")
+first, second = line.Place(state / "line"), line.Place(state / "line")
+counts = [second.ahead()]
+os.utime(first.path, (0, 0))
+counts.append(second.ahead())
+first.refresh()
+counts.append(second.ahead())
+line.CAPACITY_WAIT_SECONDS, line.CAPACITY_POLL_SECONDS = 1.5, 0.2
+answers = iter([None, ConnectionRefusedError()])
+def attempt(transport, receipt, admitted):
+    answer = next(answers, None)
+    if answer:
+        raise answer
+output = io.StringIO()
+with contextlib.redirect_stderr(output):
+    try:
+        os.utime(first.path, (0, 0))
+        line.dispatch_in_order([("runner-a", [])], {"runner-a": second}, "a" * 64, attempt)
+    except TimeoutError as error:
+        print("cloud-check: " + str(error), file=sys.stderr)
+    third = line.Place(state / "line")
+    first.refresh()
+    try:
+        line.dispatch_in_order([("runner-a", [])], {"runner-a": third}, "a" * 64, attempt)
+    except TimeoutError as error:
+        print("cloud-check: " + str(error), file=sys.stderr)
+text = output.getvalue()
+end = text.index("expired\\n") + len("expired\\n")
+def confirmed(value, runner):
+    path = state / "launcher.log"
+    path.write_text(value)
+    path.chmod(0o600)
+    data = value.encode()
+    job = {"launcherExit": 2, "runner": runner, "profileSha256": "profile", "sha": "a" * 40, "outputBytes": len(data),
+        "commandSha256": hashlib.sha256(json.dumps(["true"], separators=(",", ":")).encode()).hexdigest(), "outputSha256": hashlib.sha256(data).hexdigest()}
+    config = {"runners": ["runner-a", "runner-b"], "profileSha256": "profile", "workspace": "fixture", "command": ["true"], "mode": "npm"}
+    return controller.confirmed_capacity_wait(state / "launcher.json", job, config)
+print(json.dumps({"counts": counts, "headOfLine": text[:end], "behind": text[end:],
+    "confirmed": [confirmed(text[:end], "runner-a"), confirmed(text[end:], "runner-a"),
+                  confirmed(text[:end], "runner-b"), confirmed("Task output\\n" + text[:end], "runner-a")]}))`,
+    scripts, dir], { encoding: "utf8" }));
+  assert.deepEqual(observed.counts, [1, 0, 1]);
+  assert.match(observed.headOfLine, /is busy; checkout not sent\n[^]*was not reached \(attempt 1 of 5\); checkout not sent\n/);
+  assert.match(observed.behind, /^Waiting in line: 1 ahead for runner-a\n/);
+  assert.deepEqual(observed.confirmed, [true, true, false, false]);
+});
+
 test("implicit dispatch rotates on a real busy reservation, waits cancelably, and releases after disconnect", { timeout: 60000 }, async (t) => {
   const { dir, repo, env } = capacityFixture(t, ["runner-busy", "runner-free"]);
+  const hasStandingRunner = existsSync("/etc/infinite-cloud-runner") ||
+    (process.platform === "linux" && existsSync("/etc/infinite") && existsSync("/etc/systemd/system/infinite.service"));
+  if (hasStandingRunner) await holdStandingFullSlot(t, dir, env);
   const started = join(dir, "started");
   const disconnectedPid = join(dir, "detached-pid");
   const hold = spawn("python3", [client, "--runner", "runner-busy", "--project-command", "--", "node", "-e",
@@ -542,11 +635,7 @@ test("implicit dispatch rotates on a real busy reservation, waits cancelably, an
   const waitingExit = await waitingClosed;
   assert.equal(waitingExit, 130, waitOutput);
 
-  const hasStandingRunner = existsSync("/etc/infinite-cloud-runner") ||
-    (process.platform === "linux" && existsSync("/etc/infinite") && existsSync("/etc/systemd/system/infinite.service"));
-  const standing = hasStandingRunner ? await holdStandingFullSlot() : undefined;
   const rotated = spawnSync("python3", [client, "--project-command", "--", "node", "-e", "console.log('free guest ran'); process.exit(19)"], { cwd: repo, env, encoding: "utf8", timeout: 25000 });
-  standing?.close();
   assert.equal(rotated.status, 19, rotated.stdout + rotated.stderr);
   if (hasStandingRunner) assert.match(rotated.stderr, /Runner standing is busy; checkout not sent/);
   assert.match(rotated.stderr, /Runner runner-busy is busy; checkout not sent/);

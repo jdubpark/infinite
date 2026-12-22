@@ -449,11 +449,18 @@ def confirmed_capacity_wait(job_path: Path, job: dict, config: dict,
         lines = output.decode("ascii", "strict").splitlines(keepends=True)
     except UnicodeDecodeError:
         return False
-    if len(lines) < 3 or (len(lines) - 1) % 2 or len(lines) > 8193:
+    if len(lines) < 2 or len(lines) > 8193:
+        return False
+    waiting = re.compile(r"Waiting in line: [0-9]{1,6} ahead for ([A-Za-z0-9][A-Za-z0-9_.-]{0,99})\n\Z", re.ASCII)
+    waits = [waiting.fullmatch(line) for line in lines[:-1]]
+    if any(match and match.group(1) != runner for match in waits):
+        return False
+    lines = [line for line, match in zip(lines, [*waits, None]) if match is None]
+    if (len(lines) - 1) % 2:
         return False
     archive_digest = None
     dispatch = re.compile(r"Dispatch to ([A-Za-z0-9][A-Za-z0-9_.-]{0,99}) \(archive SHA-256 ([0-9a-f]{64})\)\n\Z", re.ASCII)
-    busy = re.compile(r"Runner ([A-Za-z0-9][A-Za-z0-9_.-]{0,99}) is busy; checkout not sent\n\Z", re.ASCII)
+    busy = re.compile(r"Runner ([A-Za-z0-9][A-Za-z0-9_.-]{0,99}) (?:is busy|was not reached \(attempt [1-4] of 5\)); checkout not sent\n\Z", re.ASCII)
     for index in range(0, len(lines) - 1, 2):
         dispatch_match = dispatch.fullmatch(lines[index])
         busy_match = busy.fullmatch(lines[index + 1])

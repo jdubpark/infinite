@@ -12,17 +12,22 @@ from pathlib import Path
 
 
 CAPACITY_WAIT_SECONDS = 3600
-CAPACITY_POLL_SECONDS = 2
+CAPACITY_POLL_SECONDS = 1
+STALLED_SECONDS = 600
 CONNECT_ATTEMPTS = 5
 FULL_SUITE = re.compile(
-    r"\bnpm\s+(?:-\S+\s+)*(?:(?:run|run-script)\s+)?(?:-\S+\s+)*(?:check|test|t)(?![\w:./-])"
+    r"\bnpm\s+(?:-\S+\s+(?:[^-\s]\S*\s+)?)*(?:(?:run|run-script)\s+)?(?:-\S+\s+)*(?:check|test|t)(?![\w:./-])"
     r"|\brun-tests\.mjs(?!\s+--(?:team|main)-)"
     r"|\btests/\*"
 )
+TEST_FILE = re.compile(r"\btests/\S+\.test\.\w+")
+FOCUSED_TEST_FILES = 20
 
 
 def slot_kind(mode: str, argv: list[str]) -> str:
-    return "full" if mode != "npm" or FULL_SUITE.search(" ".join(argv)) else "focused"
+    command = " ".join(argv)
+    broad = FULL_SUITE.search(command) or len(TEST_FILE.findall(command)) > FOCUSED_TEST_FILES
+    return "full" if mode != "npm" or broad else "focused"
 
 
 def is_waiting(path: Path) -> bool:
@@ -33,7 +38,7 @@ def is_waiting(path: Path) -> bool:
     try:
         fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        return True
+        return time.time() - os.fstat(descriptor).st_mtime < STALLED_SECONDS
     else:
         path.unlink(missing_ok=True)
         return False
@@ -42,7 +47,11 @@ def is_waiting(path: Path) -> bool:
 
 
 class Place:
-    """One caller's place in a line. The kernel frees it when the caller ends."""
+    """One caller's place in a line.
+
+    The kernel frees it when the caller ends. A caller that stops refreshing it
+    is passed until it runs again.
+    """
 
     def __init__(self, directory: Path) -> None:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -55,6 +64,10 @@ class Place:
     def ahead(self) -> int:
         names = sorted(name for name in os.listdir(self.directory) if not name.startswith("."))
         return sum(is_waiting(self.directory / name) for name in names if name < self.path.name)
+
+    def refresh(self) -> None:
+        if self.descriptor >= 0:
+            os.utime(self.descriptor)
 
     def leave(self) -> None:
         if self.descriptor >= 0:
@@ -83,6 +96,8 @@ def dispatch_in_order(candidates: list[tuple[str, list[str]]], places: dict[str,
     announced = None
     try:
         while True:
+            for place in places.values():
+                place.refresh()
             ahead = {alias: places[alias].ahead() for alias, _ in candidates}
             if all(ahead.values()) and ahead != announced:
                 announced = ahead
@@ -96,6 +111,8 @@ def dispatch_in_order(candidates: list[tuple[str, list[str]]], places: dict[str,
                 try:
                     code = attempt(transport, receipt, leave)
                 except ConnectionRefusedError:
+                    if places[alias].descriptor < 0:
+                        raise
                     failures[alias] += 1
                     print(f"Runner {alias} was not reached (attempt {failures[alias]} of {CONNECT_ATTEMPTS}); checkout not sent",
                           file=sys.stderr, flush=True)

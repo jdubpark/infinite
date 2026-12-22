@@ -22,7 +22,7 @@ function facts(n: number): AdmissionFacts {
       duel: false, exploratoryStart: false, baseCommit: "b".repeat(40), decisionKey: "parse" },
     champion: { memberId: "primary-" + n, profileId },
     criterion: { id: target, origin: "owner", statement: "Check the parser", check: { kind: "command", command },
-      producer: "host", threshold: { kind: "pass" }, pinned: [{ path: "test.ts", blob: "a".repeat(40) }], state: "active" },
+      producer: "host", threshold: { kind: "pass" }, pinned: [{ path: "test.ts", mode: "100644", blob: "a".repeat(40) }], state: "active" },
     pins: { atBase: true, owned: false }, project: { paused: false, starts: [] },
   };
 }
@@ -120,7 +120,7 @@ function simulate(seed: number, mutate?: Fault) {
       routed(db.store, i);
       const attempt = i < 65 || next() % 3 !== 0;
       const recent = applied.slice(-99);
-      const fits = !paused && attempt && (recent.filter(Boolean).length + 1) * 4 <= recent.length + 1;
+      const fits: boolean = !paused && attempt && (recent.filter(Boolean).length + 1) * 4 <= recent.length + 1;
       const request = facts(i);
       if (mutate === "share" && i === 3) request.policy.share = 0;
       const decision = attempt ? db.policy.admit(run(i), request) : undefined;

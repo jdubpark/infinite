@@ -421,6 +421,7 @@ export interface Config {
     splitIdentity?: boolean;
     lineup?: import("./team-types.js").TeamLineup;
     trustWorkspaces?: boolean;
+    publishHeads?: boolean;
     stallMinutes?: number;
     checkMinutes?: number;
     retention?: import("./team-types.js").TeamRetention;

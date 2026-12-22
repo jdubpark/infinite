@@ -493,7 +493,8 @@ test("An owner can launch, steer, pause and resume real team work through Feed a
     assert.equal((await api.compose({ ...direction, requestId: randomUUID(), dispatchMode: "broadcast" })).receipt.kind, "recorded");
     assert.equal((await fixture.get(id)).status, "cancelled");
     const opportunities = await api.request<FeedOpportunitiesResponse>("/opportunities");
-    const opportunity = opportunities.suggested.find(item => item.source.body.startsWith("Invoice export"));
+    const sources = await Promise.all(opportunities.suggested.map(item => api.thread(item.source.postId)));
+    const opportunity = opportunities.suggested.find((_, index) => sources[index]?.focal.linkedEntity?.id === id);
     assert.ok(opportunity);
     const goal: FeedCreatePostRequest = {
       requestId: randomUUID(), opportunityId: opportunity.id, projectId: "rehearsal", dispatchMode: "goal", body: "Improve navigation through the results.",
@@ -603,7 +604,7 @@ test("Halt and Fuse each stop arena bursts and ticks until the owner clears the 
   }
 });
 
-test("The remote channel forwards the 15 Feed routes and rejects other methods and segments before they reach HTTP", { timeout: 30_000 }, async () => {
+test("The remote channel forwards Feed routes and rejects other methods and segments before they reach HTTP", { timeout: 30_000 }, async () => {
   const runner = await httpRunner();
   const client = createRemoteClient({ url: runner.url, token: runner.token });
   const id = randomUUID();
@@ -618,6 +619,8 @@ test("The remote channel forwards the 15 Feed routes and rejects other methods a
     ["GET", "/search?q=page%20size"],
     ["GET", "/status?tab=following&sinceSeq=3"],
     ["GET", "/opportunities"],
+    ["GET", "/spaces"],
+    ["POST", "/spaces"],
     ["POST", `/opportunities/${opportunity}/action`],
     ["POST", "/posts"],
     ["POST", `/posts/${id}/engage`],
@@ -657,7 +660,8 @@ test("The remote channel forwards the 15 Feed routes and rejects other methods a
     for (const [index, [method, path]] of routes.entries()) {
       assert.deepEqual(await call(method, path), { count: index + 1, method, path: `/api/feed${path}` });
       for (const other of ["GET", "POST", "PUT", "DELETE"] as const) {
-        if (method !== other) await assert.rejects(call(other, path), refused, `${other} ${path}`);
+        if (!routes.some(([verb, route]) => verb === other && route === path))
+          await assert.rejects(call(other, path), refused, `${other} ${path}`);
       }
       const extra = `${path.split("?")[0]}/extra/segment`;
       await assert.rejects(call(method, extra), refused, `${method} ${extra}`);

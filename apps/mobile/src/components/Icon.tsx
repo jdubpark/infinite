@@ -2,7 +2,6 @@ import Svg, { Circle, Path } from "react-native-svg";
 import type { StatusKind } from "../status";
 import { theme } from "../theme";
 
-// Selected tabs use the same silhouette, with cutouts for the fine strokes.
 type Drawing = { line?: string; solid?: string; active?: string };
 
 const drawings = {

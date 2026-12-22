@@ -419,10 +419,10 @@ test("disabled browser sessions reject login, ignore existing cookies, and keep 
     assert.equal((await fetch(`${host.origin}/api/me`, { headers: { Authorization: `Bearer ${host.tokens.owner}` } })).status, 200);
 
     const page = await fetch(host.origin);
-    assert.equal(page.status, 503);
+    assert.equal(page.status, 404);
     assert.match(page.headers.get("content-type")!, /text\/html/);
     const html = await page.text();
-    assert.match(html, /Browser sign-in is disabled/);
+    assert.match(html, /This host has no browser client/);
     assert.match(html, /Do not enter a device key here/);
     assert.doesNotMatch(html, /<script|<form|type=\"password\"/i);
 

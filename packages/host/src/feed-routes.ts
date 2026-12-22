@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { Router, type Express, type RequestHandler, type Response, type ErrorRequestHandler } from "express";
 import { z } from "zod";
 import {
-  FEED_MAX_POST_LENGTH, FEED_OWNER_PROFILE_ID, FEED_SPEEDS, FEED_TABS, type FeedProfilesResponse,
+  FEED_MAX_POST_LENGTH, FEED_OWNER_PROFILE_ID, FEED_SPACE_TOPIC_LIMIT, FEED_SPEEDS, FEED_TABS, type FeedProfilesResponse,
 } from "@infinite/attention/feed";
 import type { AnswerResult } from "@infinite/attention";
 import type { CmuxSessions } from "./cmux/index.js";
@@ -65,6 +65,12 @@ const arena = z.strictObject({
   topic: safeText(FEED_MAX_POST_LENGTH).optional(),
 });
 const read = z.strictObject({ requestId, upToSeq: z.number().int().nonnegative() });
+const spaceText = safeText(FEED_SPACE_TOPIC_LIMIT);
+const spaceAction = z.discriminatedUnion("action", [
+  z.strictObject({ action: z.literal("start"), requestId, lobbyId: z.uuid(), topic: spaceText }),
+  z.strictObject({ action: z.literal("ask"), requestId, spaceId: z.uuid(), body: spaceText }),
+  z.strictObject({ action: z.literal("end"), requestId, spaceId: z.uuid() }),
+]);
 const role = (res: Response) => z.enum(["owner", "controller", "viewer"]).parse(res.locals.role);
 
 function sessionAnswer(deps: Dependencies, res: Response) {
@@ -119,6 +125,7 @@ export function createFeedSubsystem(deps: Dependencies) {
     if (closing || !store.available()) throw new FeedError("feed-unavailable", "Feed storage is unavailable.", 503);
     if (req.method === "GET") {
       if (!["/timeline", "/notifications", "/status", "/search"].includes(req.path)) z.strictObject({}).parse(req.query);
+      if (req.path === "/spaces") return next();
       const reuseProjection = req.path === "/status" || req.path === "/search" || req.path === "/timeline" && req.query.cursor !== undefined;
       await feed.sync(reuseProjection ? 2000 : 0);
       if (closing) throw new FeedError("feed-unavailable", "Feed is shutting down.", 503);
@@ -128,6 +135,9 @@ export function createFeedSubsystem(deps: Dependencies) {
   router.get("/timeline", (req, res) =>
     res.json(store.getTimeline({ ...timeline.parse(req.query), nowMs: Date.now() }, feed.runtime())));
   router.get("/opportunities", (_req, res) => res.json(feed.opportunities()));
+  router.get("/spaces", (_req, res) => res.json(feed.readSpaces()));
+  router.post("/spaces", deps.requireRole(["owner"]), async (req, res) =>
+    res.json(await feed.manageSpace(role(res), spaceAction.parse(req.body))));
   router.post("/opportunities/:id/action", deps.requireRole(["owner"]), async (req, res) =>
     res.json(await feed.actOnOpportunity(role(res), opportunityId.parse(req.params.id), opportunityAction.parse(req.body))));
   router.get("/posts/:id", (req, res) => res.json(store.getThread(z.uuid().parse(req.params.id), feed.runtime())));

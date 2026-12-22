@@ -79,12 +79,7 @@ await cp(join(root, "apps/macos/Sources/InfiniteDesktop/Resources"), join(bundle
 await copyFile(join(root, "apps/macos/THIRD-PARTY.md"), join(bundle, "Contents/Resources/THIRD-PARTY.md"));
 const iconset = join(output, "Infinite.iconset");
 await mkdir(iconset, { recursive: true });
-const iconSource = join(output, "icon-source.png");
-await run("swift", ["scripts/macos-icon.swift", iconSource]);
-for (const size of [16, 32, 128, 256, 512]) {
-  await run("sips", ["-z", String(size), String(size), iconSource, "--out", join(iconset, `icon_${size}x${size}.png`)], { stdio: "ignore" });
-  await run("sips", ["-z", String(size * 2), String(size * 2), iconSource, "--out", join(iconset, `icon_${size}x${size}@2x.png`)], { stdio: "ignore" });
-}
+await run("swift", ["scripts/brand-icons.swift", "--iconset", iconset]);
 await run("iconutil", ["-c", "icns", iconset, "-o", join(bundle, "Contents/Resources/Infinite.icns")]);
 await writeFile(join(bundle, "Contents/Info.plist"), `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

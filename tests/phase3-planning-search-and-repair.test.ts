@@ -314,6 +314,10 @@ test("team-search-runtime validates project config, gates on mode, and drives li
   const { git, read, base, path } = searchBase(t, liveRuntime, liveCase.run);
   const admit = (pins: Awaited<ReturnType<typeof read>>) => liveRuntime.admitTaskSearch(holder, liveCase.member, liveCase.task, { pins });
   const pins = await read();
+  const originalPaths = liveCase.task.paths;
+  liveCase.task.paths = ["src/auth/claims.ts"];
+  assert.deepEqual(admit(pins), { admitted: false, condition: 2 }, "the host detects elevated paths without a planner label");
+  liveCase.task.paths = originalPaths;
   const blob = git("rev-parse", "HEAD:" + path);
   for (const [fault, mode, object] of [
     ["executable bit", "100755", blob],

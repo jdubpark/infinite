@@ -28,14 +28,14 @@ function facts(n: number): AdmissionFacts {
 }
 const run = (n: number) => ({ id: "run-" + n, projectId, revision });
 
-function routed(store: EvidenceStore, n: number, pending = false, explore = false) {
+function routed(store: EvidenceStore, n: number, pending = false, explore = false, risk: "normal" | "elevated" = "normal") {
   const id = run(n).id, taskId = "parse";
   store.write(tx => {
     const taskKey = tx.index("task", taskId);
     const key = decisionKey(id, revision, taskKey, "start", 1);
     assert.equal(insertDecision(tx, {
       key, runId: id, projectRef: tx.index("project", projectId), revision, taskKey, point: "start", ordinal: 1,
-      role: "implementer", areaRef: null, kind: null, risk: "normal", featureVersion: 1, featureMapRef: tx.index("feature-map", "default"),
+      role: "implementer", areaRef: null, kind: null, risk, featureVersion: 1, featureMapRef: tx.index("feature-map", "default"),
       mode: "auto", algorithmVersion: 1, rewardVersion: 1, policyDigest: "d".repeat(64), seed: "seed",
       basis: "greedy-risk", chosenProfileId: profileId, chosenIdentity: "identity", greedyProfileId: profileId,
       coordinatorProfileId: null, explore, state: "pending", memberId: null, decidedAt: time(n),
@@ -82,6 +82,8 @@ test("one pending search reserves the last share slot across competing runs and 
   for (let i = 5; i < 20; i++) routed(db.store, i);
   routed(db.store, 20, false, true);
   assert.equal(db.policy.admit(run(20), facts(20)).admitted, false);
+  routed(db.store, 21, false, false, "elevated");
+  assert.deepEqual(db.policy.admit(run(21), facts(21)), { admitted: false, condition: 2 });
   assert.equal(db.policy.admit(run(99), facts(99)).admitted, false);
   assert.equal(db.policy.admit({ ...run(19), projectId: "another" }, facts(19)).admitted, false);
 });

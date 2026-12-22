@@ -12,7 +12,7 @@ import { useAnswer } from "../session/useAnswer";
 import { useControlSync, useSessionControl } from "../session/useSessionControl";
 import { t } from "../teams/parts";
 import { controlStep, ownerPrompt, QUEUE_SESSION_POLL_MS, type QueueDecision } from "./model";
-import { answerConfirmation, permissionChoices, samePrompt } from "./permissionChoices";
+import { answerConfirmation, permissionChoices, sameChoices, samePrompt } from "./permissionChoices";
 
 type SessionQueueDecision = Extract<QueueDecision, { kind: "session" }>;
 
@@ -41,11 +41,12 @@ export function QueueSessionAnswer({ connection, decision, permitted, online, on
   const sent = answering.status.kind === "sent";
   const { lease, forget } = control;
   const closed = useRef(false);
-  const sentFor = useRef<Prompt | undefined>(undefined);
+  const [sentFor, setSentFor] = useState<Prompt>();
   const handlers = useRef({ onClosed, onSending });
   useEffect(() => { handlers.current = { onClosed, onSending }; });
   const unconfirmed = answering.status.kind === "error" && answering.status.retry;
-  useEffect(() => { handlers.current.onSending(sending || unconfirmed); }, [sending, unconfirmed]);
+  const stale = unconfirmed && sentFor !== undefined && !sameChoices(sentFor, decision.prompt);
+  useEffect(() => { handlers.current.onSending(sending || (unconfirmed && !stale)); }, [sending, unconfirmed, stale]);
   useEffect(() => () => handlers.current.onSending(false), []);
   useEffect(() => {
     if (!sent || closed.current) return;
@@ -60,7 +61,7 @@ export function QueueSessionAnswer({ connection, decision, permitted, online, on
   const current = samePrompt(decision.prompt, live);
   const available = permitted && online && focused && poll.online && running && current && !answering.forbidden;
   const canClaim = step.kind === "take" && !step.takeover;
-  const enabled = available && !control.busy && !sending && !sent && (step.kind !== "take" || canClaim);
+  const enabled = available && !control.busy && !sending && !sent && !stale && (step.kind !== "take" || canClaim);
 
   useLayoutEffect(() => {
     const invalidate = () => { generation.current++; };
@@ -70,10 +71,6 @@ export function QueueSessionAnswer({ connection, decision, permitted, online, on
 
   async function submit(option?: number, text?: string, retry = false) {
     if (!enabled || !inForeground() || inFlight.current || (unconfirmed && !retry)) return;
-    if (retry && !samePrompt(decision.prompt, sentFor.current)) {
-      setWarning("The request changed after your answer. Open the session to answer it.");
-      return;
-    }
     const attempt = generation.current;
     inFlight.current = true;
     setWarning("");
@@ -105,7 +102,7 @@ export function QueueSessionAnswer({ connection, decision, permitted, online, on
       setChecking(false);
       if (retry) await answering.retry();
       else {
-        sentFor.current = decision.prompt;
+        setSentFor(decision.prompt);
         await answering.answer(option, text);
       }
     } catch {
@@ -152,7 +149,8 @@ export function QueueSessionAnswer({ connection, decision, permitted, online, on
       <Text style={t.note}>{control.holder?.label} has control of this session.</Text>
       <Button compact title="Take over" disabled={!available || control.busy || sending} onPress={() => void control.claim(true)} />
     </View> : null}
-    <DecisionCard key={decision.prompt.id} prompt={decision.prompt} backend={session?.backend} status={answering.status}
+    <DecisionCard key={decision.prompt.id} prompt={decision.prompt} backend={session?.backend}
+      status={stale ? { kind: "error", message: "The request changed after your answer. Open the session to check whether it arrived.", retry: false } : answering.status}
       queue choices={choices} canAnswer={enabled} readOnly={!permitted || answering.forbidden}
       gate={gate} onAnswer={choose} onRetry={() => void submit(undefined, undefined, true)} onOpenTerminal={onOpenSession} />
     <FloatingNotice position="bottom" offset={0} message={answering.notice} accessibilityRole="alert" onDismiss={answering.dismissNotice} />

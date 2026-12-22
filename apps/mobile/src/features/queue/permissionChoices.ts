@@ -1,8 +1,7 @@
 import { terminalOnlyPrompt, type Prompt } from "@infinite/attention";
 import { destructivePattern } from "./model";
 
-type Option = Prompt["options"][number];
-const standingWords = /\balways\b|don['’]?t ask again|\b(for|during) (this|the) session\b/i;
+const oneTimeLabel = /^Yes(, proceed)?( \(\w\))?$/i;
 
 export function permissionChoices(prompt: Prompt): { approve: number; reject: number } | undefined {
   if (prompt.kind !== "permission" || terminalOnlyPrompt(prompt)) return undefined;
@@ -18,30 +17,33 @@ export function permissionChoices(prompt: Prompt): { approve: number; reject: nu
   return { approve: approve[0].index, reject: reject[0].index };
 }
 
-export function samePrompt(expected: Prompt, live: Prompt | undefined) {
-  return live !== undefined && live.id === expected.id && live.hash === expected.hash && live.kind === expected.kind &&
-    live.title === expected.title && live.detail === expected.detail && live.source === expected.source &&
+export function sameChoices(expected: Prompt, live: Prompt | undefined) {
+  return live !== undefined && live.id === expected.id && live.hash === expected.hash &&
     live.options.length === expected.options.length &&
     live.options.every(({ index, role, label }, i) => expected.options[i].index === index &&
       expected.options[i].role === role && expected.options[i].label === label);
 }
 
-export type AnswerConfirmation = { title: string; message: string; action: string };
-
-function approvesMore(prompt: Prompt, option: Option) {
-  return option.role === "accept" && option.label !== "Yes" && prompt.options.some(other => other !== option && other.role === "accept");
+export function samePrompt(expected: Prompt, live: Prompt | undefined) {
+  return live !== undefined && sameChoices(expected, live) && live.kind === expected.kind && live.title === expected.title &&
+    live.detail === expected.detail && live.source === expected.source &&
+    live.destructive?.pattern === expected.destructive?.pattern;
 }
+
+export type AnswerConfirmation = { title: string; message: string; action: string };
 
 export function answerConfirmation(prompt: Prompt, index: number | undefined, text?: string): AnswerConfirmation | undefined {
   const option = prompt.options.find(item => item.index === index);
   const destructive = destructivePattern(prompt)?.replace(/-/g, " ");
   const risk = destructive ? `\nDestructive: ${destructive}` : "";
-  if (!option) return text !== undefined && destructive
-    ? { title: "Send this reply to a destructive request?", message: `${text}${risk}`, action: "Send" } : undefined;
+  if (!option) {
+    const answers = text !== undefined && !prompt.options.some(item => item.role === "reject-with-feedback");
+    return answers && destructive ? { title: "Send this reply to a destructive request?", message: `${text}${risk}`, action: "Send" } : undefined;
+  }
   if (option.role.startsWith("reject")) return undefined;
-  if (option.role === "accept-always" || standingWords.test(option.label))
-    return { title: "Allow without asking again?", message: `${option.label}${risk}`, action: "Allow" };
-  if (approvesMore(prompt, option)) return { title: "Approve with this option?", message: `${option.label}${risk}`, action: "Approve" };
+  if (option.role === "accept-always") return { title: "Allow without asking again?", message: `${option.label}${risk}`, action: "Allow" };
+  if (option.role === "accept" && !oneTimeLabel.test(option.label.trim()))
+    return { title: "Send this approval?", message: `${option.label}${risk}`, action: "Approve" };
   if (!destructive) return undefined;
   return option.role === "accept" ? { title: "Approve a destructive command?", message: destructive, action: "Approve" }
     : { title: "Send this answer to a destructive request?", message: `${option.label}${risk}`, action: "Send" };

@@ -15,7 +15,7 @@ export function RequestSummary({ prompt, titleStyle, detailStyle }: {
   const detail = showAll ? prompt.detail : summary.body;
   return <>
     <Text selectable style={titleStyle}>{summary.headline}</Text>
-    {detail ? <Text selectable numberOfLines={showAll ? undefined : SUMMARY_LINES} style={detailStyle}>{detail}</Text> : null}
+    {detail ? <Text selectable numberOfLines={summary.long && !showAll ? SUMMARY_LINES : undefined} style={detailStyle}>{detail}</Text> : null}
     {summary.long ? (
       <Pressable accessibilityRole="button" accessibilityState={{ expanded: showAll }} onPress={() => setShowAll(value => !value)}
         style={({ pressed }) => [s.toggle, pressed && s.dim]}>

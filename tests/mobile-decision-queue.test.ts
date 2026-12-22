@@ -173,7 +173,8 @@ test("a queue card names what is asked and never hides text without a way to sho
   assert.deepEqual(promptSummary({ title }), { headline: title, body: "", long: false });
   const oneLine = promptSummary({ title, detail: "x".repeat(400) });
   assert.deepEqual([oneLine.body, oneLine.long], [`${"x".repeat(140)}…`, true]);
-  assert.equal(promptSummary({ title, detail: "x".repeat(91) }).long, true);
-  assert.equal(promptSummary({ title, detail: "x".repeat(90) }).long, false);
+  assert.equal(promptSummary({ title, detail: "x".repeat(140) }).long, false);
+  assert.deepEqual(promptSummary({ title, detail: "a\nb\nc\nd" }), { headline: title, body: "a\nb\nc", long: true });
+  assert.deepEqual(promptSummary({ title, detail: "cat <<EOF\nvalue  \nEOF" }), { headline: title, body: "cat <<EOF\nvalue\nEOF", long: true });
   assert.equal(promptSummary({ title, detail: "Bash command\nCheck the report", commandPanel: "claude-bash" }).headline, title);
 });

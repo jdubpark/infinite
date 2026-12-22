@@ -273,8 +273,7 @@ takes free control for that one answer, checks the current request, sends the
 answer and releases control. When another device holds control, the phone
 offers an explicit "Take over" button and never takes over silently. A session
 card shows at most three lines of the request, and "Show all" expands the full
-text in place. A choice that approves more than the one request, and any
-answer to a destructive request other than a rejection, ask for confirmation
-first.
+text in place. An approval other than a plain one-time "Yes", and any answer
+to a destructive request other than a rejection, asks for confirmation first.
 Answers use the existing allowlisted session, team, and mission routes, so the
 remote relay gains no new route.

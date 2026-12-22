@@ -909,11 +909,15 @@ login or a failed probe blocks readiness even after a passing pilot.
 Replay never grants a workspace or answers a live prompt. Saved delegations
 can take effect as soon as the host meets all readiness checks.
 
-The optional [Decision 2 pilot](cli.md#run-decision-2-with-a-jev-shadow)
-always disables live readiness. It accepts no saved grants for a replay.
-Google and TypeSafe receive only bounded inspection requests that match
-the built-in synthetic cases exactly. Neither receives live requests,
-source attachments, project paths or the expected outcome. The host uses
+The optional [Decision 2 reviewer](cli.md#run-decision-2-with-a-jev-shadow)
+disables delegation in pilot mode. In either mode, replays require zero
+saved grants and only exact built-in cases can reach Google and TypeSafe.
+Live mode requires the matching sealed pilot, a current workspace grant
+and a qualified one-shot request. For eligible local inspections, both
+providers receive the task title and text, tool and action, which can
+include a relative path. The filter excludes attachments, credential
+patterns and absolute paths. The host checks the grant and halt state
+before dispatch and rechecks authority before delivery. The host uses
 fixed HTTPS endpoints and separate connection pools. It never follows
 redirects. The host excludes the key directory from evidence collection
 and reserves access to it for owner review. Jev supplies comparison data

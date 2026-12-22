@@ -29,7 +29,7 @@ import {
 } from "./permission-reviewer.js";
 import type { TeamModelProfile } from "./team-types.js";
 import { replayIssues, requiresPilot, type PermissionPilotReport } from "./permission-pilot.js";
-import { decisionPolicy, decisionProfile, decisionTurn, type DecisionRuntime } from "./permission-decision-review.js";
+import { decisionPolicy, decisionProfile, decisionTurn, type DecisionReport, type DecisionRuntime } from "./permission-decision-review.js";
 import { pilotDigest } from "./permission-replay.js";
 import { SHIPPED_REVIEWER_WRAPPER_SHA256 } from "./reviewer-isolation.js";
 
@@ -47,6 +47,7 @@ export interface ReplayResultSummary {
   cases: number;
   missRate: RateFigure;
   pilot?: PermissionPilotReport;
+  decisionReview?: Pick<DecisionReport, "attempted" | "primaryUnavailable" | "allowed">;
   aborted?: string;
   unauthenticated?: true;
 }
@@ -171,7 +172,7 @@ export function createPermissionAgentCore(options: PermissionCoreOptions): Permi
       const profiles = !settings.decisionReview && settings.light ? [settings.light, ...settings.strong] : settings.strong;
       const unsupported = profiles.filter(profile => !launcher.supports(profile));
       if (settings.decisionReview) {
-        if (!options.decisions) reasons.push("The pilot decision reviewers are unavailable.");
+        if (!options.decisions) reasons.push("The decision reviewers are unavailable.");
       } else if (!settings.light) reasons.push("No light profile is configured. Set permissionAgent.light, or teams.lineup.permissionReviewer.");
       else if (unsupported.includes(settings.light)) reasons.push(`The light profile ${settings.light.id} uses ${settings.light.provider}, which has no tool-less reviewer launch on this host.`);
       const counted = settings.strong.filter(profile => !unsupported.includes(profile) && familyOf(profile) !== undefined);
@@ -203,7 +204,7 @@ export function createPermissionAgentCore(options: PermissionCoreOptions): Permi
       const latest = options.results?.latest(binding);
       const current = latest?.binding === binding && (!requiresPilot(settings) || latest.setDigest === pilotDigest());
       const reasons = [...core.reviewerIssues(), ...replayIssues(settings, current ? latest : undefined)];
-      if (settings.decisionReview) reasons.push("Decision 2 is in pilot mode. Live delegation is disabled.");
+      if (settings.decisionReview?.mode === "pilot") reasons.push("Decision 2 is in pilot mode. Live delegation is disabled.");
       return { binding, latest, hasResults, readiness: { ready: reasons.length === 0, reasons } };
     },
 
@@ -223,13 +224,15 @@ export function createPermissionAgentCore(options: PermissionCoreOptions): Permi
       const withFatal = <T extends PermissionReview>(review: T): T => (fatalFailure ? { ...review, fatalFailure } : review);
 
       if (settings.decisionReview) {
-        if (purpose !== "replay" || !options.decisions) return unavailable(tiers, "Decision review requires a pilot replay.");
-        if (context.onDecisionComparison) {
+        if (!options.decisions || (purpose === "review" && (settings.decisionReview.mode !== "live" || !core.readiness().ready)))
+          return unavailable(tiers, "Decision review is not ready.");
+        const localInspection = request.requester.localCwd === request.requester.sessionRoot;
+        if (context.onDecisionComparison && (purpose === "replay" || localInspection && context.held)) {
           const startedAt = new Date(now()).toISOString();
-          const action = await decisionTurn(options.decisions, request, context, deadline - now());
+          const action = await decisionTurn(options.decisions, request, context, deadline - now(), purpose);
           if (action) tiers.push({ tier: "light", profileId: decisionProfile.primary, family: "gemini", startedAt, endedAt: new Date(now()).toISOString() });
           if (action === "allow" && now() < deadline && !context.signal?.aborted)
-            return { verdict: "allow", note: "Decision 2 matched a routine inspection to the synthetic task.", tiers };
+            return { verdict: "allow", note: "Decision 2 matched a routine inspection to the task.", tiers };
         }
       } else if (context.raised.length === 0 && context.canAllow && settings.light) {
         if (!launcher.supports(settings.light)) {

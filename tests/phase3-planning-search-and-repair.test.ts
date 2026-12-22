@@ -418,7 +418,14 @@ test("team-search-runtime validates project config, gates on mode, and drives li
   assert.equal(measureRuntime.onMemberResult(measureHolder, measureCase.member), false, "measure mode does not block integration");
   assert.equal(measureRuntime.outcomeSourceForTask(measureCase.run, measureCase.task), "production");
   measureRuntime.onTaskIntegrated(measureHolder, measureCase.member, measureCase.task, COMMIT_B, TREE_B, false);
-  assert.ok(measureCase.run.searches![0]!.holdUntil !== undefined);
+  assert.equal(measureCase.run.searches![0]!.holdUntil, undefined);
+  const before = baseCalls.length;
+  Object.assign(measureCase.task, { status: "integrated", commit: COMMIT_B });
+  measureCase.member.status = "stopped";
+  assert.equal(measureRuntime.beforeFinalChecks(measureHolder), true);
+  assert.equal(measureCase.run.searches![0]!.holdUntil, "2026-11-28T11:10:00.000Z");
+  assert.equal(measureRuntime.beforeFinalChecks(measureHolder), true);
+  assert.equal(baseCalls.length, before + 1);
 });
 
 function readPoolRun(parallelism: number) {

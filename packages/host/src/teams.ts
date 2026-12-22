@@ -50,7 +50,7 @@ import { TeamReviewFeedback, type ReviewFeedbackHost } from "./team-review-feedb
 import type { ReviewIntake } from "./review-feedback.js";
 import { TeamRecovery, reconciledLiveGateReason, type RecoveryHost } from "./team-recovery.js";
 import { TeamConsumer, checkSpriteFailedReason, checkTimeoutReason, type ConsumerHost } from "./team-consumer.js";
-import { assessRelay } from "./goal-relay-launch.js";
+import { assessRelay, relayCalibration, relayReadiness, type CalibrationRequest } from "./goal-relay-launch.js";
 import { TeamCreator, assertTeamExecutionIdentity, missingRunExecutionIdentity, teamExecutionIdentityRequiredReason, type CreatorHost } from "./team-creator.js";
 import { TeamMutations, runtimeUnavailableReason, type MutationsHost } from "./team-mutations.js";
 import { TeamLauncher, clock, holdsWorkerSlot, type LauncherHost } from "./team-launcher.js";
@@ -108,8 +108,7 @@ const REVIEW_QUIET_WINDOW_MS = 5 * 60_000;
 export type { PendingOperation } from "./team-state-schemas.js";
 export type Stored = {
   run: TeamRun; fingerprint: string; receipts: Record<string, string>; prepared: boolean; root?: string; anchor?: string;
-  goalPlanCorrectionRevision?: number;
-  relayProfileDigest?: string;
+  goalPlanCorrectionRevision?: number; relayProfileDigest?: string; relayIsolationDigest?: string;
   deliveryReviewLineage?: DeliveryReviewLineage;
   deliveryReviewApproval?: DeliveryReviewApproval;
   retention?: RetentionState;
@@ -520,6 +519,8 @@ export class TeamService {
     };
   }
   create(request: CreateTeam): Promise<TeamView> { return this.creator.create(request); }
+  relayCalibration(input: CalibrationRequest) { return relayCalibration(input, this.config, this.records, this.searchRuntime); }
+  relayReadiness(projectId: string) { return relayReadiness({ config: this.config, projectId, sprites: this.options?.sprites, entries: this.options?.entries, projectContexts: this.manager.projectContexts }); }
   assessRelay(input: Parameters<typeof assessRelay>[0]) {
     return assessRelay(input, { config: this.config, records: this.records, sprites: this.options?.sprites, projectContexts: this.manager.projectContexts, exploratory: (run, task) => this.searchRuntime.exploratory(run, task) });
   }

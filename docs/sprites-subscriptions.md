@@ -1,9 +1,6 @@
 # Sprite subscriptions
 
-Team members that run in Fly Sprites use the owner's provider subscriptions. The owner pays for subscriptions only, so no member falls back to a paid API key. No subscription login is stored in a Sprite. A member reaches its model through one of two paths:
-
-- a Sprites gateway connector, which holds a credential that the host stored in it;
-- a provider process on the host, which keeps the login there.
+Team members that run in Fly Sprites use the owner's provider subscriptions through Sprites gateway connectors. The host supplies each connector's credential. No member falls back to a paid API key. No Sprite stores a subscription login.
 
 A custom API connector forwards the path, query and headers to its target and replaces `Authorization` with the credential it holds. Its access policy admits only Sprites whose names carry the host's prefix (`sprites.namePrefix`). The host sets a connector's credential with `PUT /v1/oauth/connections/custom_api/ID`.
 
@@ -35,7 +32,7 @@ Without the last setting, Claude Code also opens direct connections to `api.anth
 
 ## Codex
 
-Codex keeps its conversation and the owner's ChatGPT login on the host. The host runs `codex app-server` with that login, and the Sprite runs only `codex exec-server --listen stdio` over a Sprites exec session. The app-server sends model requests from the host and runs the member's commands in the Sprite. The Sprite's Codex version must match the host's.
+Codex team members run on the host. A project with a Codex reviewer keeps the ordinary handoff even when the owner enables automatic optimization relays. The [Sprite member design](sprite-members.md#scope) describes a future executor for Codex. The current launcher supports Claude Code and Antigravity in Sprites.
 
 ## Antigravity
 

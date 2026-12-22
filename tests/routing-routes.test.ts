@@ -19,7 +19,7 @@ import type { DecisionRow, RoutingPayload, RoutingStatus } from "../packages/hos
 import { searchModule } from "../packages/host/src/search-projects.js";
 import type { TeamLineup, TeamRun, TeamTask } from "../packages/host/src/team-types.js";
 import type { Config } from "../packages/host/src/types.js";
-import { mixedLineup } from "./team-fixture.js";
+import { independentDeliveryLineup, mixedLineup } from "./team-fixture.js";
 import { startHost, type Host } from "./helpers.js";
 import { fixture as teamFixture } from "./team-fixture.js";
 
@@ -27,14 +27,19 @@ const NOW = new Date().toISOString();
 const ASTRA = mixedLineup.implementers[1]!;
 const READY_LINEUP: TeamLineup = { ...mixedLineup, evaluators: [{ id: "evaluator", label: "Evaluator", provider: "codex", model: "gpt-6-astra", effort: "xhigh", tier: "strong" }] };
 
-async function serve(store: EvidenceStore, config: Config): Promise<{ get: (path: string) => Promise<Response>; close: () => Promise<void> }> {
+async function serve(store: EvidenceStore, config: Config, relayReadiness?: () => { ready: boolean; reasons: string[] }) {
   const app = express();
   const pass: express.RequestHandler = (_req, _res, next) => next();
-  routingRoutes(app, { evidence: store, config: () => ({ ...config, agents: config.agents ?? {} }), teams: { revokeRouting: async () => ({}) } }, pass, pass);
+  routingRoutes(app, { evidence: store, config: () => ({ ...config, agents: config.agents ?? {} }), teams: { revokeRouting: async () => ({}), relayReadiness } }, pass, pass);
   const server = app.listen(0, "127.0.0.1");
   await new Promise<void>(resolve => server.once("listening", () => resolve()));
   const { port } = server.address() as AddressInfo;
-  return { get: path => fetch(`http://127.0.0.1:${port}${path}`), close: () => new Promise<void>(resolve => server.close(() => resolve())) };
+  const url = (path: string) => `http://127.0.0.1:${port}${path}`;
+  return {
+    get: (path: string) => fetch(url(path)),
+    post: (path: string) => fetch(url(path), { method: "POST" }),
+    close: () => new Promise<void>(resolve => server.close(() => resolve())),
+  };
 }
 
 function countedRow(id: string, configId: string): OutcomeRow {
@@ -45,29 +50,34 @@ function countedRow(id: string, configId: string): OutcomeRow {
     payload: { projectId: "rehearsal", taskId: "task-x", area: "other/", featureMap: "default", rounds: { run: 1, attributed: 1, unknown: 0 }, limitEvents: 0, costCoverage: "none" } };
 }
 
+function seedRoutingDecision(store: EvidenceStore, runId: string, taskId: string, projectId: string,
+  state: "recorded" | "applied" = "recorded", at = NOW): void {
+  const payload: RoutingPayload = {
+    projectId, taskId, area: "host", featureMap: "default", coordinatorProfileId: "astra-xhigh", knobs: ROUTING_DEFAULTS,
+    costs: { lightUsd: 0.4, strongUsd: 2.2, rescueUsd: 1.5, basis: "tier-default" }, headroom: "not-modelled", chosenWeight: 0.5,
+    current: [], candidates: [], elapsedMs: 1,
+  };
+  store.write(tx => {
+    const row: DecisionRow = {
+      key: decisionKey(runId, 1, tx.index("task", taskId), "start", 1), runId, revision: 1, taskKey: tx.index("task", taskId),
+      point: "start", ordinal: 1, projectRef: tx.index("project", projectId), role: "implementer", areaRef: tx.index("area", "host"),
+      kind: "feature", risk: "normal", featureVersion: 1, featureMapRef: tx.index("feature-map", "default"), mode: state === "recorded" ? "shadow" : "auto",
+      algorithmVersion: 1, rewardVersion: 1, policyDigest: "d".repeat(64), seed: "s".repeat(64), basis: "single-candidate",
+      chosenProfileId: "astra-xhigh", chosenIdentity: "i".repeat(64), greedyProfileId: "astra-xhigh",
+      coordinatorProfileId: "astra-xhigh", explore: false, state, memberId: state === "applied" ? "m1" : null,
+      decidedAt: at,
+    };
+    assert.equal(insertDecision(tx, row, payload), true);
+  });
+}
+
 function seedDecision(host: Host, runId: string, taskId: string, projectId = "rehearsal"): void {
   const store = new EvidenceStore({ databasePath: evidenceDatabasePath(host.config.stateDir), vaultKey: readFileSync(host.config.keyFile) });
   try {
     store.register(configurationModule());
     store.register(outcomeModule());
     store.register(routingModule());
-    const payload: RoutingPayload = {
-      projectId, taskId, area: "host", featureMap: "default", coordinatorProfileId: "astra-xhigh", knobs: ROUTING_DEFAULTS,
-      costs: { lightUsd: 0.4, strongUsd: 2.2, rescueUsd: 1.5, basis: "tier-default" }, headroom: "not-modelled", chosenWeight: 0.5,
-      current: [], candidates: [], elapsedMs: 1,
-    };
-    store.write(tx => {
-      const row: DecisionRow = {
-        key: decisionKey(runId, 1, tx.index("task", taskId), "start", 1), runId, revision: 1, taskKey: tx.index("task", taskId),
-        point: "start", ordinal: 1, projectRef: tx.index("project", projectId), role: "implementer", areaRef: tx.index("area", "host"),
-        kind: "feature", risk: "normal", featureVersion: 1, featureMapRef: tx.index("feature-map", "default"), mode: "shadow",
-        algorithmVersion: 1, rewardVersion: 1, policyDigest: "d".repeat(64), seed: "s".repeat(64), basis: "single-candidate",
-        chosenProfileId: "astra-xhigh", chosenIdentity: "i".repeat(64), greedyProfileId: "astra-xhigh",
-        coordinatorProfileId: "astra-xhigh", explore: false, state: "recorded", memberId: null,
-        decidedAt: new Date().toISOString(),
-      };
-      insertDecision(tx, row, payload);
-    });
+    seedRoutingDecision(store, runId, taskId, projectId);
   } finally {
     store.close();
   }
@@ -359,6 +369,9 @@ test("search status distinguishes the configured pilot from routing readiness an
       assert.equal(status.body.backend, "local");
       assert.equal(status.body.policy.attempts, 2);
       assert.equal(status.body.requiredMinutes, 165);
+      assert.equal(status.body.appliedStartsNeeded, 9);
+      assert.equal(status.body.relayReadiness.staticEligible, false);
+      assert.ok(status.body.relayReadiness.blockedBy.includes("profile-unavailable"));
       assert.equal(status.body.routing, "shadow");
       assert.equal(status.body.ready, false);
       assert.equal(status.body.paused, false);
@@ -366,7 +379,10 @@ test("search status distinguishes the configured pilot from routing readiness an
     for (const role of ["controller", "viewer"] as const)
       for (const action of ["pause", "resume"]) assert.equal((await host.fetchApi(path + "/" + action, role, undefined, {}, "POST")).status, 403);
     assert.equal((await host.fetchApi(path + "/pause", "owner", undefined, {}, "POST")).body.paused, true);
-    assert.equal((await host.fetchApi(path, "viewer")).body.reason, "owner");
+    const paused = (await host.fetchApi(path, "viewer")).body;
+    assert.equal(paused.reason, "owner");
+    assert.equal(paused.appliedStartsNeeded, 9);
+    assert.ok(paused.blockedBy.includes("paused"));
     assert.equal((await host.fetchApi(path + "/resume", "owner", undefined, {}, "POST")).body.paused, false);
     assert.equal((await host.fetchApi("/search/projects/missing", "owner")).status, 404);
   } finally {
@@ -374,7 +390,7 @@ test("search status distinguishes the configured pilot from routing readiness an
   }
 });
 
-test("search status reports an unavailable Sprite service even when the route cannot reach the runtime", async t => {
+test("search controls keep working when the Sprite service and relay diagnostics are unavailable", async t => {
   const root = mkdtempSync(join(tmpdir(), "infinite-search-status-"));
   const store = new EvidenceStore({ databasePath: evidenceDatabasePath(join(root, "state")), vaultKey: Buffer.alloc(32, 6) });
   t.after(() => { store.close(); rmSync(root, { recursive: true, force: true }); });
@@ -383,9 +399,9 @@ test("search status reports an unavailable Sprite service even when the route ca
   store.register(routingModule());
   store.register(searchModule());
   const api = await serve(store, {
-    projects: [{ id: "parser", autonomy: "autonomous", team: { checks: [], search: { mode: "live" } } }],
+    projects: [{ id: "parser", autonomy: "autonomous", team: { checks: [], search: { mode: "live" }, optimizationRelay: { mode: "auto" } } }],
     teams: { lineup: mixedLineup }, sprites: { members: { projects: ["parser"] }, golden: {} },
-  } as unknown as Config);
+  } as unknown as Config, () => { throw new Error("unavailable"); });
   try {
     const res = await api.get("/api/search/projects/parser");
     assert.equal(res.status, 200);
@@ -393,7 +409,61 @@ test("search status reports an unavailable Sprite service even when the route ca
     assert.equal(status.backend, "unavailable");
     assert.equal(status.ready, false);
     assert.ok(status.blockedBy.includes("sprite-checks"));
+    const paused = await api.post("/api/search/projects/parser/pause");
+    assert.equal(paused.status, 200);
+    const body = await paused.json() as { paused: boolean; relayReadiness: { staticEligible: boolean; blockedBy: string[] } };
+    assert.equal(body.paused, true);
+    assert.equal(body.relayReadiness.staticEligible, false);
+    assert.ok(body.relayReadiness.blockedBy.includes("isolation-unavailable"));
   } finally {
     await api.close();
   }
+});
+
+
+test("search status counts applied starts independently of the completed or ongoing shadow observation period", async t => {
+  const root = mkdtempSync(join(tmpdir(), "infinite-search-share-status-"));
+  const store = new EvidenceStore({ databasePath: evidenceDatabasePath(join(root, "state")), vaultKey: Buffer.alloc(32, 6) });
+  t.after(() => { store.close(); rmSync(root, { recursive: true, force: true }); });
+  store.register(configurationModule());
+  store.register(outcomeModule());
+  store.register(routingModule());
+  store.register(searchModule());
+  const old = new Date(Date.parse(NOW) - 15 * 86_400_000).toISOString();
+  for (const [projectId, at] of [["waiting", NOW], ["qualified", old]]) {
+    for (let i = 0; i < 50; i++) seedRoutingDecision(store, randomUUID(), "task-one", projectId, "recorded", at);
+  }
+  const team = { checks: [{ command: "node", args: ["check.js"] }], routing: { mode: "auto" },
+    objective: { prompts: "on" }, search: { mode: "live", attempts: 2 } };
+  const api = await serve(store, {
+    projects: [{ id: "waiting", team }, { id: "qualified", team }], teams: { lineup: independentDeliveryLineup },
+  } as unknown as Config);
+  t.after(() => api.close());
+  const read = async (projectId: string) => {
+    const response = await api.get(`/api/search/projects/${projectId}`);
+    assert.equal(response.status, 200);
+    return await response.json() as { routingPeriod: RoutingStatus["period"]; routing: string; ready: boolean;
+      of: number; live: number; pending: number; appliedStartsNeeded: number | null; blockedBy: string[] };
+  };
+  const waiting = await read("waiting");
+  assert.equal(waiting.routingPeriod.decisions, 50);
+  assert.equal(waiting.routingPeriod.endedAt, null);
+  assert.ok(waiting.routingPeriod.endsAt);
+  assert.equal(waiting.routing, "shadow");
+  assert.deepEqual([waiting.of, waiting.live, waiting.pending, waiting.appliedStartsNeeded], [0, 0, 0, 9]);
+  assert.ok(waiting.blockedBy.includes("routing-shadow"));
+  assert.equal(waiting.ready, false);
+
+  const qualified = await read("qualified");
+  assert.equal(qualified.routing, "auto");
+  assert.ok(qualified.routingPeriod.endedAt);
+  assert.deepEqual([qualified.of, qualified.appliedStartsNeeded, qualified.ready], [0, 9, false]);
+  assert.deepEqual(qualified.blockedBy, ["share"]);
+  for (let i = 0; i < 9; i++) seedRoutingDecision(store, randomUUID(), "task-one", "qualified", "applied");
+  const ready = await read("qualified");
+  assert.equal(ready.routingPeriod.decisions, 50);
+  assert.deepEqual([ready.of, ready.live, ready.pending, ready.appliedStartsNeeded, ready.ready], [9, 0, 0, 0, true]);
+  assert.deepEqual(ready.blockedBy, []);
+  assert.deepEqual(await read("qualified"), ready);
+  assert.deepEqual(await read("waiting"), waiting);
 });

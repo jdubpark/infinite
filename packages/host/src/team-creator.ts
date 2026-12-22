@@ -5,6 +5,7 @@ import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { autonomyOf, type AutonomyMode } from "./autonomy.js";
+import { relayPlacement, relayWorkspaceSetup } from "./goal-relay-placement.js";
 import type { RelayGate } from "./goal-relay-launch.js";
 import { createTeamSchema, currentPermissions, DEFAULT_STORAGE_FLOOR, lineupProfiles, teamGoalContextSchema, teamLineupSchema, type CreateTeam, type TeamGoalContext, type TeamLineup, type TeamRun, type TeamView } from "./team-types.js";
 import { teamModelLaunch } from "./launch.js";
@@ -188,13 +189,19 @@ export class TeamCreator {
           throw new TeamError(409, "team-parallelism-limit", "The initial worker limit exceeds this run's capacity ceiling.");
         const run: TeamRun = { linearTracking: internal ? linearTracking : Boolean(project.linear), id: parsed.requestId, projectId: parsed.projectId, provider: parsed.provider, ...(lineup ? { lineup } : {}), ...(project.team.permissions ? { permissions: currentPermissions(structuredClone(project.team.permissions)), permissionDecisions: [] } : {}), ...(goal ? { goal } : {}), ...(internal?.missionId ? { missionId: internal.missionId } : {}), ...(internal?.requestSource ? { requestSource: internal.requestSource } : {}), ...(internal?.handoff ? { handoff: structuredClone(internal.handoff) } : {}), ...(titleSource ? { titleSource } : {}), title: parsed.title, objective: parsed.objective, parallelismCeiling: ceiling, parallelism: initialParallelism, revision: 1, status: "planning", createdAt: at, updatedAt: at, lastActivityAt: at, workspace: teamWorkspacePath(root, directoryName), branch, baseCommit: "", tasks: [], members: [], decisions: [], checks: [], steering: [], events: [], round: 0 };
         const relay = goal && gate?.(source.head);
-        if (goal && relay?.clean) {
-          run.relayApplied = true;
-          goal.previousWork = [];
-          delete goal.criteria;
+        if (goal?.record && relay?.clean && relay.register) {
+          const placement = lineup && relayPlacement({ config: this.host.config, sprites: this.host.options?.sprites,
+            projectId: run.projectId, lineup, autonomy: autonomyOf(internal) });
+          if (placement?.isolationDigest && placement.isolationDigest === relay.isolationDigest) {
+            run.lineup = placement.lineup;
+            run.relayApplied = true;
+            goal.record.register = relay.register;
+            goal.previousWork = [];
+            delete goal.criteria;
+          }
         }
         const start = startMode(project, lineup); run.autonomy = goal ? autonomyOf(internal) : start.mode;
-        const routing = this.host.router?.pin(project.team.routing, run.autonomy, lineup, run.projectId);
+        const routing = this.host.router?.pin(project.team.routing, run.autonomy, run.lineup, run.projectId);
         if (routing) run.routing = routing;
         run.intentCheck = intentCheckPin({ autonomy: run.autonomy, setting: project.team.objective?.intentCheck, mission: Boolean(internal?.missionId), handoff: Boolean(internal?.handoff) });
         if (!run.relayApplied && this.host.config.teams?.blackboard?.tools === true && this.host.options?.entries?.available()) run.blackboard = { tools: true };
@@ -217,6 +224,7 @@ export class TeamCreator {
         } else ensureDefaultTeamRoot(root, true);
         const stored: Stored = { run, fingerprint, receipts: {}, prepared: false, root, retention: { status: run.status, statusAt: at, integratedAt: {}, removalErrors: {} }, ...(anchor ? { anchor } : {}), source, ...(internal?.handoffPolicy ? { handoffPolicy: structuredClone(internal.handoffPolicy) } : {}) };
         if (relay?.profileDigest) stored.relayProfileDigest = relay.profileDigest;
+        if (run.relayApplied) stored.relayIsolationDigest = relay?.isolationDigest;
         this.host.records.set(run.id, stored); this.host.event(stored, "Team created; preparing an isolated copy of the configured project.");
         if (!goal && start.reason) this.host.event(stored, autonomyStartEvent("run", start.reason));
         this.host.emit(stored, "run.created", [], { revision: 1 }, { projectId: run.projectId, purpose: "work", goalId: goal?.id, goalCycle: goal?.cycle,
@@ -269,7 +277,9 @@ export class TeamCreator {
               ? await prepareTeamWorkspaceFromMirror(workspaceSource.path, workspaceSource.head!, root, directoryName, branch, this.host.config.teams?.commandPrefix, signal, anchor)
               : await prepareTeamWorkspace(workspaceSource.path, root, directoryName, branch, this.host.config.teams?.commandPrefix, signal, workspaceSource.head, anchor, workspaceSource.startCommit);
             assertParent();
-            if (project.team?.setup) {
+            if (run.relayApplied && project.team?.setup) {
+              await relayWorkspaceSetup(this.host, stored, workspace.workspace, workspace.baseCommit, project.team.setup, signal);
+            } else if (project.team?.setup) {
               const setup = await teamOperationCommand(project.team.setup, workspace.workspace, signal, 600000, this.host.config.teams?.commandPrefix);
               await this.host.noteLeftover(stored, setup);
               if (setup.exitCode !== 0 || setup.interrupted) throw new TeamError(409, "team-setup-failed", "The configured setup command failed. Inspect the isolated workspace before restarting.");

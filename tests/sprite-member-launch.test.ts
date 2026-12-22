@@ -35,6 +35,16 @@ test("Sprite placement requires opt-in, a matching role, project, provider and r
   };
   const settings = spritesConfigSchema.parse(raw);
   assert.deepEqual(settings.members?.roles, SPRITE_MEMBER_ROLES);
+  const checker = { ...team, role: "intent-checker" } as const;
+  assert.equal(spritePlacement(settings, true, run, checker), false);
+  const explicit = spritesConfigSchema.parse({ ...raw, members: { ...raw.members, roles: ["intent-checker"],
+    setup: { [projectId]: { command: "npm", args: ["ci"] } } } });
+  assert.ok(spritePlacement(explicit, true, run, checker));
+  const plan = spritePlan({ ...config, sprites: explicit }, run, { cwd, prompt: "Compare the held plan.", scratchDirectory },
+    checker, context, { kind: "intent-check" });
+  assert.ok(plan);
+  assert.equal(plan.setup, undefined, "the read-only intent checker inherits no member setup");
+  assert.deepEqual(JSON.parse(memberSpec(plan, account, connectors).spec.env.INFINITE_TEAM_ASSIGNMENT!), checker);
   assert.ok(!spritesConfigSchema.safeParse({ ...raw, members: { ...raw.members, roles: ["delivery"] } }).success);
   for (const role of SPRITE_MEMBER_ROLES) assert.ok(spritePlacement(settings, false, run, { role }));
   assert.ok(!spritePlacement(undefined, true, run, team));

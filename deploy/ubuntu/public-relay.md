@@ -23,7 +23,8 @@ The server opens no inbound port for this. cloudflared makes outbound connection
 - A build whose `relay-init` accepts `--proxy-socket`, installed root-owned at `/opt/infinite-relay` the same way as `/opt/infinite`. A separate install lets the public relay and the host upgrade independently; the host itself needs no change beyond `connect-relay`.
 - A phone app build that has the **Access client ID** pairing fields.
 
-The laptop CLI keeps using the private Tailscale address; it does not use the relay.
+The laptop CLI can use this relay or the private Tailscale address. See [Pair through the relay](../../docs/cli.md#pair-through-the-relay).
+
 ## 1. Run the relay on loopback
 
 Create a dedicated, login-less account and a private config directory:

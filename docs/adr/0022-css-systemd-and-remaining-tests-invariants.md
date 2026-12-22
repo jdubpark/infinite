@@ -1,6 +1,6 @@
 # ADR-0022: CSS, Systemd Unit, and Remaining Test Harness Invariants
 
-- **Status**: Accepted
+- **Status**: Accepted. The `apps/web/` parts describe the web client, which was removed on 2026-12-22.
 - **Scope**: `apps/web/src/*.css`, `apps/web/src/swarm/*.css`, `apps/macos/Sources/InfiniteDesktop/Resources/terminal.css`, `deploy/ubuntu/**/*.service`, `deploy/ubuntu/**/*.timer`, `deploy/ubuntu/**/*.socket`, `scripts/check-comments.mjs`, and the final 26 commented files in `tests/`
 
 ## Context

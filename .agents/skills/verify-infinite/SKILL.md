@@ -137,7 +137,7 @@ A goal with status `limit-reached` stopped on its budget and can lack a reviewed
 
 ## CLI
 
-The paired CLI can read the disposable host and start a team on it. [docs/cli.md](../../../docs/cli.md) documents every command used here. This block needs the `infinite` command on `PATH`. "Install and pair another laptop" in that document installs it from a built checkout with `node scripts/install-client.mjs`, which points `~/.local/bin/infinite` at this checkout's version.
+The paired CLI can read the disposable host and start a team on it. [docs/cli.md](../../../docs/cli.md) documents every command used here. This block needs the `infinite` command on `PATH`. "Install and pair another laptop" in that document installs it from a built checkout with `node scripts/install-client.mjs`, which copies the built client into the user's application data and points `~/.local/bin/infinite` at that copy. Run it again after each build.
 
 Always pass `--client-config` with a file inside the instance directory. Without it, `pair` replaces the machine's own pairing in `~/.config/infinite/client.json`. Cleanup deletes the instance's file with the instance.
 

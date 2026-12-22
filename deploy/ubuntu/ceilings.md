@@ -111,7 +111,7 @@ What the install script does:
 - Prints the SHA-256 of each installed file.
 - Changes no file when the installed file already matches the template and has the right owner and mode.
 
-`--check` changes nothing and runs as root. It checks the directories before it reads the file. A directory above `/etc/claude-code` or `/etc/codex` that is not root-owned or is writable by others stops the check. So does the ceiling's own directory: if it is a symbolic link, not a directory, owned by another account, or group- or world-writable, the check reports `differs` and does not hash the file. Otherwise it reports `differs` when the file is missing, is not a regular file, has a different hash, or has the wrong owner or mode. It exits non-zero on any difference.
+`--check` changes nothing and runs as root. It checks the directories before it reads the file. A directory above `/etc/claude-code` or `/etc/codex` that is not root-owned or is writable by others stops the check. So does the ceiling's own directory: if it is a symbolic link, not a directory, owned by another account, or group- or world-writable, the check reports `differs` and does not hash the file. It reports `missing` when the file or its directory does not exist. Otherwise it reports `differs` when the file is not a regular file, has a different hash, or has the wrong owner or mode. It exits non-zero on any difference.
 
 `infinite doctor` adds one line per check for each configured provider with a ceiling. The lines are:
 

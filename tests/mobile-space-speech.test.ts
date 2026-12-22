@@ -52,6 +52,7 @@ test("listening tunes in to the current speech and serializes new speech with st
   const next = [...initial, speech(5, "alpha", "Next"), { seq: 6, kind: "leave", agentId: "beta" } as const,
     speech(7, "beta", "Last")];
   playback.update(room(next), true);
+  playback.update(room(initial), true);
   playback.update(room(next), true);
   await tick();
   assert.equal(spoken.length, 1);
@@ -115,6 +116,53 @@ test("mute and room changes cancel pending speech and wait for stop before allow
   assert.equal(state().stopping, false);
 });
 
+test("listening prepares voices before the first reply and discards audio if the listener leaves during preparation", async () => {
+  let loads = 0;
+  let inventories = 0;
+  let releaseVoices!: (voices: Awaited<ReturnType<Engine["getAvailableVoicesAsync"]>>) => void;
+  const voiceInventory = new Promise<Awaited<ReturnType<Engine["getAvailableVoicesAsync"]>>>(resolve => {
+    releaseVoices = resolve;
+  });
+  const spoken: { text: string; options: Options }[] = [];
+  const engine: Engine = {
+    maxSpeechInputLength: 4000,
+    getAvailableVoicesAsync: () => { inventories++; return voiceInventory; },
+    speak: (text, options) => spoken.push({ text, options }),
+    stop: async () => {},
+  };
+  const playback = new SpaceSpeechPlayback(async () => { loads++; return engine; }, () => {});
+  const waiting = room([{ seq: 1, kind: "join", agentId: "alpha" }, { seq: 2, kind: "join", agentId: "beta" }]);
+  playback.update(waiting, false);
+  playback.update({ ...waiting, endReason: "Ended" }, true);
+  await tick();
+  assert.deepEqual({ loads, inventories, spoken: spoken.length }, { loads: 0, inventories: 0, spoken: 0 });
+
+  playback.update(waiting, true);
+  playback.update(waiting, true);
+  await tick();
+  assert.deepEqual({ loads, inventories, spoken: spoken.length }, { loads: 1, inventories: 1, spoken: 0 });
+  const firstReply = room([...waiting.events, speech(3, "alpha", "First reply")]);
+  playback.update(firstReply, true);
+  playback.suspend();
+  releaseVoices([{ identifier: "voice-a", language: "en-US" }]);
+  await tick();
+  assert.deepEqual(spoken, []);
+
+  playback.update(firstReply, true);
+  await tick();
+  assert.deepEqual(spoken, []);
+  const rejoined = {
+    ...room([...firstReply.events, { seq: 4, kind: "join", agentId: "gamma" }, speech(5, "gamma", "Live reply")]),
+    speakers: [...waiting.speakers, profile("gamma", 2)],
+  };
+  playback.update(rejoined, true);
+  await tick();
+  assert.deepEqual(spoken.map(call => call.text), ["Live reply"]);
+  assert.equal(spoken[0]!.options.voice, "voice-a");
+  assert.deepEqual({ loads, inventories }, { loads: 1, inventories: 1 });
+  spoken[0]!.options.onDone();
+});
+
 test("leaving while speech initializes prevents delayed audio, and missing speech keeps the transcript usable", async () => {
   const activeRoom = room([speech(1, "alpha", "Current")]);
   let release!: (engine: Engine) => void;
@@ -130,14 +178,16 @@ test("leaving while speech initializes prevents delayed audio, and missing speec
   });
   await tick();
   assert.deepEqual(spoken, []);
-  const states: SpeechState[] = [];
-  const unavailable = new SpaceSpeechPlayback(async () => { throw new Error("Missing native module"); }, state => states.push(state));
-  unavailable.update(activeRoom, true);
-  await tick();
-  assert.deepEqual(states.at(-1), { speaking: null, error: "Speech is unavailable on this device.", stopping: false });
-  unavailable.update(room([...activeRoom.events, speech(2, "beta", "Next")]), true);
-  await tick();
-  assert.equal(states.length, 1);
+  for (const initial of [room([]), activeRoom]) {
+    const states: SpeechState[] = [];
+    const unavailable = new SpaceSpeechPlayback(async () => { throw new Error("Missing native module"); }, state => states.push(state));
+    unavailable.update(initial, true);
+    await tick();
+    assert.deepEqual(states.at(-1), { speaking: null, error: "Speech is unavailable on this device.", stopping: false });
+    unavailable.update(room([...activeRoom.events, speech(2, "beta", "Next")]), true);
+    await tick();
+    assert.equal(states.length, 1);
+  }
 });
 
 test("Mute retries a failed stop without waiting for another utterance and reports persistent failures", async () => {

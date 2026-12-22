@@ -35,7 +35,7 @@ async function stopSpeech(engine: SpeechEngine): Promise<boolean> {
 
 export class SpaceSpeechPlayback {
   private roomId: string | null = null;
-  private cursor = -1;
+  private seenEvents = 0;
   private listening = false;
   private failed = false;
   private queue: Turn[] = [];
@@ -57,25 +57,36 @@ export class SpaceSpeechPlayback {
     if (this.roomId !== (space?.id ?? null)) {
       this.suspend();
       this.roomId = space?.id ?? null;
-      this.cursor = -1;
+      this.seenEvents = 0;
       this.roster.clear();
     }
     if (!listening || !space || space.endReason !== null) {
       this.suspend();
       return;
     }
-    this.roster = new Map(space.speakers.map(speaker => [speaker.id, speaker.voiceIndex]));
-    const turns = space.events
-      .filter((event): event is Turn => event.kind === "speech" && event.seq > this.cursor)
-      .sort((a, b) => a.seq - b.seq);
-    if (!this.listening) {
+    const tuningIn = !this.listening;
+    if (tuningIn) {
       this.listening = true;
-      const latest = turns.at(-1);
-      if (latest) this.queue.push(latest);
-    } else if (!this.failed) {
-      this.queue.push(...turns);
+      void this.initialize().catch(() => {
+        if (!this.listening || this.current || this.failed) return;
+        this.failed = true;
+        this.report(null, "Speech is unavailable on this device.");
+      });
     }
-    if (turns.length) this.cursor = turns.at(-1)!.seq;
+    for (const speaker of space.speakers.slice(this.roster.size)) {
+      this.roster.set(speaker.id, speaker.voiceIndex);
+    }
+    const turns = space.events.slice(this.seenEvents)
+      .filter((event): event is Turn => event.kind === "speech");
+    this.seenEvents = Math.max(this.seenEvents, space.events.length);
+    if (!this.failed) {
+      if (tuningIn) {
+        const latest = turns.at(-1);
+        if (latest) this.queue.push(latest);
+      } else {
+        this.queue.push(...turns);
+      }
+    }
     void this.playNext();
   }
 

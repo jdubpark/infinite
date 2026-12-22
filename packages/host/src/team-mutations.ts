@@ -257,7 +257,7 @@ export class TeamMutations {
     const left = (stored.unfencedAnswers ?? []).filter(id => id !== decisionId);
     if (left.length) stored.unfencedAnswers = left; else delete stored.unfencedAnswers;
   }
-  rateTask(id: string, taskId: string, input: { requestId: string; score: number; note?: string }): TeamTask | (TeamScout & { ownerRating: NonNullable<TeamTask["ownerRating"]> }) | ReadStepFinding | {
+  rateTask(id: string, taskId: string, input: { requestId: string; score: number; note?: string; expectedRevision?: number }): TeamTask | (TeamScout & { ownerRating: NonNullable<TeamTask["ownerRating"]> }) | ReadStepFinding | {
     id: string;
     revision?: number;
     memberId?: string;
@@ -315,6 +315,13 @@ export class TeamMutations {
     const readFinding = readStep ? stored.readFindings?.[readStep.findingKey] : undefined;
     if (readStep && (!readStep.memberId || (readStep.status !== "complete" && readStep.status !== "partial") || !readFinding)) {
       throw new TeamError(409, "finding-not-settled", "The read finding must settle before it can be rated.");
+    }
+    if (input.expectedRevision === undefined) {
+      throw new TeamError(400, "task-revision-required", "This app did not send the task revision you saw. Update the app, refresh the team, and rate the task again.");
+    }
+    const displayedRevision = task ? (task.revision ?? run.revision) : scout ? run.revision : readStep!.revision;
+    if (displayedRevision !== input.expectedRevision) {
+      throw new TeamError(409, "stale-task-revision", "The task changed. Refresh the team before rating it.");
     }
     const rating = { score: input.score as 1 | 2 | 3 | 4 | 5, ...(input.note ? { note: input.note } : {}), at: timestamp() };
     const target = task ? { kind: "task" as const, revision: task.revision, taskId: task.id, memberId: task.memberId }

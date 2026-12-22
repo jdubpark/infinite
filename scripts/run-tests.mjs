@@ -23,6 +23,7 @@ const serialFiles = new Set([
   "client-cli.test.ts",
   "fuse-callers.test.ts",
   "sprite-worker-resume.test.ts",
+  "sync-service.test.ts",
   "worker-output-flush.test.ts",
 ]);
 const slowFileOrder = [

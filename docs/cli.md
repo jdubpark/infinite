@@ -1095,7 +1095,7 @@ a controller or a viewer is refused, and `status` never carries a note.
 
 `mark` records that the owner judges a decision `wrong`, with a note. It needs
 a paired owner device, such as the CLI or the phone app; a browser signed in
-with the host's cookie is refused and shows the command to run instead. The phone app reads the same log under Permission decisions. A mark is a record
+with the host's cookie is refused. The phone app reads the same log under Permission decisions. A mark is a record
 only: it changes no decision, no replay and no
 lock, and a later mark is added beside the earlier ones. To change later
 decisions, reopen the reject or change the workspace's direction. A retried

@@ -73,7 +73,7 @@ export class EventOutbox {
       name,
       module,
       kinds: copied,
-      definition: definitionOf(module, copied),
+      definition: projectorDefinition(module, copied),
       project: project.bind(projector),
     });
   }
@@ -267,7 +267,7 @@ function snapshotEvent(raw: unknown): OutboxEvent | undefined {
   }
 }
 
-function definitionOf(module: string, kinds: readonly string[]): string {
+export function projectorDefinition(module: string, kinds: readonly string[]): string {
   return createHash("sha256").update(canonicalJson({ module, kinds: [...kinds].sort() }), "utf8").digest("hex");
 }
 

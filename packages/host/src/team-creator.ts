@@ -5,6 +5,7 @@ import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { autonomyOf, type AutonomyMode } from "./autonomy.js";
+import type { RelayGate } from "./goal-relay-launch.js";
 import { createTeamSchema, currentPermissions, DEFAULT_STORAGE_FLOOR, lineupProfiles, teamGoalContextSchema, teamLineupSchema, type CreateTeam, type TeamGoalContext, type TeamLineup, type TeamRun, type TeamView } from "./team-types.js";
 import { teamModelLaunch } from "./launch.js";
 import type { KeyedQueue, PendingCreates } from "./keyed-queue.js";
@@ -77,8 +78,8 @@ export class TeamCreator {
     const parsed = createTeamSchema.parse(request);
     return this.createRun(parsed);
   }
-  createForGoal(request: CreateTeam, goal: TeamGoalContext, lineup: TeamLineup, linearTracking = false, autonomy: AutonomyMode = "supervised"): Promise<TeamView> {
-    return this.createRun(createTeamSchema.parse(request), { goal: teamGoalContextSchema.parse(goal), lineup: teamLineupSchema.parse(lineup), autonomy }, linearTracking);
+  createForGoal(request: CreateTeam, goal: TeamGoalContext, lineup: TeamLineup, linearTracking = false, autonomy: AutonomyMode = "supervised", gate?: RelayGate): Promise<TeamView> {
+    return this.createRun(createTeamSchema.parse(request), { goal: teamGoalContextSchema.parse(goal), lineup: teamLineupSchema.parse(lineup), autonomy }, linearTracking, gate);
   }
   createForMission(request: CreateTeam, missionId: string, lineup: TeamLineup, options: { baseRunId?: string; parallelismCeiling?: number; linearTracking?: boolean; requestSource?: ConnectorSource } = {}): Promise<TeamView> {
     const parsed = createTeamSchema.parse(request);
@@ -106,7 +107,7 @@ export class TeamCreator {
     this.assertHandoffPolicy(policy);
     return this.createRun(parsed, { handoff, handoffPolicy: policy, lineup: policy.lineup }, Boolean(policy.linear));
   }
-  createRun(parsed: CreateTeam, internal?: { goal?: TeamGoalContext; missionId?: string; requestSource?: ConnectorSource; parallelismCeiling?: number; baseRunId?: string; handoff?: TeamHandoffContext; handoffPolicy?: HandoffPolicy; lineup: TeamLineup; autonomy?: AutonomyMode }, linearTracking = false): Promise<TeamView> {
+  createRun(parsed: CreateTeam, internal?: { goal?: TeamGoalContext; missionId?: string; requestSource?: ConnectorSource; parallelismCeiling?: number; baseRunId?: string; handoff?: TeamHandoffContext; handoffPolicy?: HandoffPolicy; lineup: TeamLineup; autonomy?: AutonomyMode }, linearTracking = false, gate?: RelayGate): Promise<TeamView> {
     return this.host.pendingCreates.track(parsed.requestId, [parsed.projectId], this.host.enqueue(parsed.requestId, () => {
       const { useConfiguredLineup, ...singleProviderRequest } = parsed;
       const { parallelismCeiling: _ceiling, autonomy: _autonomy, ...creationContext } = internal ?? {};
@@ -186,11 +187,17 @@ export class TeamCreator {
         if (initialParallelism > ceiling)
           throw new TeamError(409, "team-parallelism-limit", "The initial worker limit exceeds this run's capacity ceiling.");
         const run: TeamRun = { linearTracking: internal ? linearTracking : Boolean(project.linear), id: parsed.requestId, projectId: parsed.projectId, provider: parsed.provider, ...(lineup ? { lineup } : {}), ...(project.team.permissions ? { permissions: currentPermissions(structuredClone(project.team.permissions)), permissionDecisions: [] } : {}), ...(goal ? { goal } : {}), ...(internal?.missionId ? { missionId: internal.missionId } : {}), ...(internal?.requestSource ? { requestSource: internal.requestSource } : {}), ...(internal?.handoff ? { handoff: structuredClone(internal.handoff) } : {}), ...(titleSource ? { titleSource } : {}), title: parsed.title, objective: parsed.objective, parallelismCeiling: ceiling, parallelism: initialParallelism, revision: 1, status: "planning", createdAt: at, updatedAt: at, lastActivityAt: at, workspace: teamWorkspacePath(root, directoryName), branch, baseCommit: "", tasks: [], members: [], decisions: [], checks: [], steering: [], events: [], round: 0 };
+        const relay = goal && gate?.(source.head);
+        if (goal && relay?.clean) {
+          run.relayApplied = true;
+          goal.previousWork = [];
+          delete goal.criteria;
+        }
         const start = startMode(project, lineup); run.autonomy = goal ? autonomyOf(internal) : start.mode;
         const routing = this.host.router?.pin(project.team.routing, run.autonomy, lineup, run.projectId);
         if (routing) run.routing = routing;
         run.intentCheck = intentCheckPin({ autonomy: run.autonomy, setting: project.team.objective?.intentCheck, mission: Boolean(internal?.missionId), handoff: Boolean(internal?.handoff) });
-        if (this.host.config.teams?.blackboard?.tools === true && this.host.options?.entries?.available()) run.blackboard = { tools: true };
+        if (!run.relayApplied && this.host.config.teams?.blackboard?.tools === true && this.host.options?.entries?.available()) run.blackboard = { tools: true };
         if (registerPin({ setting: project.team.objective?.register, mission: Boolean(internal?.missionId), handoff: Boolean(internal?.handoff) })) run.register = "on";
         if (verdictPin({ evaluator: project.team.objective?.evaluator, register: project.team.objective?.register, mission: Boolean(internal?.missionId), handoff: Boolean(internal?.handoff) })) run.verdicts = "on";
         if (project.team.delivery) {
@@ -209,10 +216,12 @@ export class TeamCreator {
           ensureHostDirectory(anchor, root, 0o750);
         } else ensureDefaultTeamRoot(root, true);
         const stored: Stored = { run, fingerprint, receipts: {}, prepared: false, root, retention: { status: run.status, statusAt: at, integratedAt: {}, removalErrors: {} }, ...(anchor ? { anchor } : {}), source, ...(internal?.handoffPolicy ? { handoffPolicy: structuredClone(internal.handoffPolicy) } : {}) };
+        if (relay?.profileDigest) stored.relayProfileDigest = relay.profileDigest;
         this.host.records.set(run.id, stored); this.host.event(stored, "Team created; preparing an isolated copy of the configured project.");
         if (!goal && start.reason) this.host.event(stored, autonomyStartEvent("run", start.reason));
         this.host.emit(stored, "run.created", [], { revision: 1 }, { projectId: run.projectId, purpose: "work", goalId: goal?.id, goalCycle: goal?.cycle,
-          missionId: internal?.missionId, handoff: Boolean(internal?.handoff), parentRunId: internal?.baseRunId, lineup: Boolean(lineup), deliveryMode: run.delivery?.mode });
+          missionId: internal?.missionId, handoff: Boolean(internal?.handoff), parentRunId: internal?.baseRunId, lineup: Boolean(lineup), deliveryMode: run.delivery?.mode, ...(run.relayApplied && { relayApplied: true }) });
+        if (run.relayApplied) this.host.emit(stored, "relay.applied", [], { revision: 1 }, { v: 1 });
         this.host.save(stored);
         if (run.titleSource === "request" && this.host.titler) void this.nameRequest(run.id, parsed.objective).catch(error => console.warn("Best-effort team naming failed.", error));
         this.host.operation(stored, "prepare", async signal => {

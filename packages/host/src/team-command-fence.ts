@@ -202,7 +202,7 @@ export class CommandFence {
     const attempt = pending && restoredAttempts.get(pending);
     if (attempt && this.now() < attempt.settleAt) {
       if (!force) return previous?.state;
-      if (withLeftover) return undefined;
+      if (withLeftover || pending?.kind === "gate") return undefined;
     }
     if (!force && !leftover && stopFenced(stored) && (pending?.prefixed ?? Boolean(this.host.config.teams?.commandPrefix)) && pending?.failure?.at && this.now() - Date.parse(pending.failure.at) < ANCHOR_SETTLE_MS) return previous?.state;
     if (!force && !leftover && previous && this.now() - Date.parse(previous.at) < CENSUS_TTL_MS) return previous.state;

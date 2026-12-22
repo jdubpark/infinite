@@ -216,7 +216,6 @@ test("team-search-runtime validates project config, gates on mode, and drives li
   const challengerLaunches: { launch: number; profiles: string[]; baseCommit: string }[] = [];
   const integrations: string[] = [];
   const stops: string[] = [];
-  const pauses: string[] = [];
 
   const createHarness = (mode: "off" | "measure" | "live") => {
     const config = baseConfig({ search: { mode, start: "after-fail", share: 0.25, attempts: 3 } });
@@ -241,7 +240,6 @@ test("team-search-runtime validates project config, gates on mode, and drives li
       stopOperations: () => {},
       integrateWinner: (_h, _s, member) => { integrations.push(member.memberId); },
       releaseChampion: () => {},
-      pauseForBrake: (_h, reason) => { pauses.push(reason); },
     };
     return new TeamSearchRuntime(host);
   };
@@ -316,6 +314,10 @@ test("team-search-runtime validates project config, gates on mode, and drives li
   const { git, read, base, path } = searchBase(t, liveRuntime, liveCase.run);
   const admit = (pins: Awaited<ReturnType<typeof read>>) => liveRuntime.admitTaskSearch(holder, liveCase.member, liveCase.task, { pins });
   const pins = await read();
+  const originalPaths = liveCase.task.paths;
+  liveCase.task.paths = ["src/auth/claims.ts"];
+  assert.deepEqual(admit(pins), { admitted: false, condition: 2 }, "the host detects elevated paths without a planner label");
+  liveCase.task.paths = originalPaths;
   const blob = git("rev-parse", "HEAD:" + path);
   for (const [fault, mode, object] of [
     ["executable bit", "100755", blob],
@@ -407,7 +409,7 @@ test("team-search-runtime validates project config, gates on mode, and drives li
   assert.equal(liveRuntime.widenedHistory("alpha").at(-1), "rescued");
   assert.ok(events.some(line => line.includes("Admitted live search")));
   assert.deepEqual(stops, [chal2Id], "losing running contestant stops when challenger rescues");
-  assert.equal(pauses.length, 0);
+  assert.equal(liveRuntime.hasPausedBrake("alpha"), false);
 
   const measureRuntime = createHarness("measure");
   const measureCase = makeRunAndTask();
@@ -418,7 +420,14 @@ test("team-search-runtime validates project config, gates on mode, and drives li
   assert.equal(measureRuntime.onMemberResult(measureHolder, measureCase.member), false, "measure mode does not block integration");
   assert.equal(measureRuntime.outcomeSourceForTask(measureCase.run, measureCase.task), "production");
   measureRuntime.onTaskIntegrated(measureHolder, measureCase.member, measureCase.task, COMMIT_B, TREE_B, false);
-  assert.ok(measureCase.run.searches![0]!.holdUntil !== undefined);
+  assert.equal(measureCase.run.searches![0]!.holdUntil, undefined);
+  const before = baseCalls.length;
+  Object.assign(measureCase.task, { status: "integrated", commit: COMMIT_B });
+  measureCase.member.status = "stopped";
+  assert.equal(measureRuntime.beforeFinalChecks(measureHolder), true);
+  assert.equal(measureCase.run.searches![0]!.holdUntil, "2026-11-28T11:10:00.000Z");
+  assert.equal(measureRuntime.beforeFinalChecks(measureHolder), true);
+  assert.equal(baseCalls.length, before + 1);
 });
 
 function readPoolRun(parallelism: number) {
@@ -623,7 +632,6 @@ test("TeamConsumer ignores losing search contestant late results and handles rea
     stopOperations: () => {},
     integrateWinner: () => {},
     releaseChampion: () => {},
-    pauseForBrake: () => {},
   });
   const consumer = new TeamConsumer(host);
 
@@ -762,7 +770,7 @@ test("live and resumed searches keep the recorded start removals and recheck a q
     requiredChecks: () => [TEST_CHECK], freeSessionSlots: () => 4, activeWorkerCount: () => 1,
     save: () => {}, event: () => {}, runCheckCommand: () => {}, captureCandidate: () => {},
     startChallengers: (_h, _s, _t, _launch, profiles) => { launches.push(profiles.map(profile => profile.id)); },
-    cancelChallengerLaunch: () => {}, stopMember: () => {}, stopOperations: () => {}, integrateWinner: () => {}, releaseChampion: () => {}, pauseForBrake: () => {},
+    cancelChallengerLaunch: () => {}, stopMember: () => {}, stopOperations: () => {}, integrateWinner: () => {}, releaseChampion: () => {},
   });
   const champId = randomUUID();
   const run = baseRun({

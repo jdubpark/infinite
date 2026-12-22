@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import type { Criterion } from "../packages/host/src/objective-types.js";
 import {
   admit, type AdmissionFacts, type Decision, outcomeSource, type RunView, type SearchClass, type SearchEvent, searchPolicy,
-  type SearchState, step, type TeamSearch,
+  type SearchState, searchStateSchema, step, type TeamSearch,
 } from "../packages/host/src/search-engine.js";
 
 const T0 = Date.parse("2026-11-20T10:00:00.000Z");
@@ -601,4 +601,27 @@ test("PROPOSED: each cutoff counts from the now of the event that sets it, and a
   left.at(60, { kind: "base", outcome: "fail", ms: 60_000 });
   left.at(25, { kind: "left", memberId: CHAMPION, reason: "stall" });
   assert.deepEqual([left.search.holdUntil, left.search.waitUntil], [at(25 + 165), at(25 + 60)]);
+});
+
+test("an empty result has no invented Git identity in the persisted live and measurement state", () => {
+  const live = armed({}, { spareWorkerSlots: 0 });
+  live.at(6, { kind: "result", memberId: CHAMPION });
+  live.at(7, { kind: "captured", memberId: CHAMPION, empty: true, scope: "ok", commit: "", tree: "" });
+  const measured = admitted({}, { mode: "measure" });
+  measured.at(8, { kind: "integrated", memberId: CHAMPION, empty: true, commit: "", tree: "" });
+  for (const state of [live.search, measured.search]) {
+    const c = searchStateSchema.parse(state).contestants[0]!;
+    assert.equal(c.gate?.result, "fail-empty");
+    assert.equal(c.commit, undefined);
+    assert.equal(c.tree, undefined);
+  }
+});
+
+test("all measurements share the boundary time even if dispatch waits for the operation slot", () => {
+  const measured = admitted({}, { mode: "measure" });
+  measured.at(8, { kind: "integrated", memberId: CHAMPION, empty: false, commit: "head", tree: "tree" });
+  measured.at(11, { kind: "boundary", searches: 2, at: at(9) });
+  assert.equal(measured.search.holdUntil, at(149));
+  measured.at(149, { kind: "tick" });
+  assert.equal(measured.search.endReason, "window");
 });

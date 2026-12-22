@@ -4,6 +4,7 @@ import { CONFIGURATIONS_MODULE, epochAt } from "./configuration-store.js";
 import type { EventProjector } from "./evidence/outbox.js";
 import type { EvidenceStore } from "./evidence/store.js";
 import type { EvidenceDb, EvidenceTx, RunEvent } from "./evidence/types.js";
+import { attribution, recordSearch } from "./outcome-attribution.js";
 import { applyOutcomeCost } from "./outcome-cost.js";
 import { applyScoutCompletedFinding, closeUnusedFindingWindows, reconcileRunFindingUses, taskUsesFor } from "./outcome-findings.js";
 import { modelName } from "./permission-families.js";
@@ -49,7 +50,7 @@ const UNKNOWN_FEATURE_MAP = "unknown";
 const EVENT_PAGE = 500;
 const ATTEMPT_KINDS: ReadonlySet<string> = new Set([
   "member.started", "member.reported", "member.stopped", "task.integrated", "scout.completed", "task.escalated",
-  "run.blocked", "run.revision-advanced",
+  "run.blocked", "run.revision-advanced", "search.resolved", "search.abandoned",
 ]);
 const REPLACEMENT_CAUSES: readonly string[] = ["stall", "limit", "escalation", "answer"];
 const STOP_REASONS: readonly string[] = MEMBER_STOP_REASONS;
@@ -60,7 +61,7 @@ const COUNT_KEYS = [
 
 type RowRole = RowState["role"];
 type Data = Record<string, unknown>;
-type Facts = { projectId: string; goal?: OutcomePayload["goal"]; missionId?: string; gap: boolean; source: "production" | "replay"; experimentRef: string | null };
+type Facts = { projectId: string; goal?: OutcomePayload["goal"]; missionId?: string; gap: boolean; source: string; experimentRef: string | null; searchIndex?: number };
 type Features = { area: string; kind: string | null; track?: CapabilityTrack | null; risk: string; featureVersion: number; featureMap: string };
 type Ctx = { tx: EvidenceTx; store: EvidenceStore; event: RunEvent; log: (line: string) => void; prices?: UsageConfig["prices"]; usageReady: boolean };
 
@@ -103,6 +104,12 @@ function apply(ctx: Ctx): void {
   if (!DUEL_SUMMARY_KINDS.has(ctx.event.kind) && duelRun(ctx.tx, ctx.event.runId)) return;
   switch (ctx.event.kind) {
     case "run.created": return runCreated(ctx);
+    case "relay.applied": return markRelay(ctx.tx, ensureSummary(ctx.tx, ctx.event));
+    case "search.admitted":
+    case "search.started":
+    case "search.widened":
+    case "search.resolved":
+    case "search.abandoned": return markSearch(ctx);
     case "run.prepared": return runPrepared(ctx);
     case "member.started": return memberStarted(ctx);
     case "member.configured": return memberConfigured(ctx);
@@ -144,7 +151,43 @@ function runCreated({ tx, event }: Ctx): void {
   }
   summary.revision = event.revision;
   summary.createdAt = event.at;
+  if (data.relayApplied === true && summary.source === "production") return markRelay(tx, summary);
   writeSummary(tx, summary);
+}
+
+function markRelay(tx: EvidenceTx, summary: RunSummaryRow): void {
+  if (summary.source !== "production") return;
+  summary.source = "relay";
+  writeSummary(tx, summary);
+  tx.run("UPDATE outcomes SET source='relay', experiment_ref=? WHERE run_id=? AND source IN ('production','search','search-pending')",
+    summary.runId, summary.runId);
+  tx.run("UPDATE member_results SET source='relay' WHERE run_id=? AND source='production'", summary.runId);
+}
+
+function markSearch(ctx: Ctx): void {
+  const { tx, event } = ctx;
+  const summary = ensureSummary(tx, event);
+  if (summary.source !== "production") return;
+  const assignment = recordSearch(summary.payload, event);
+  if (!assignment) return;
+  writeSummary(tx, summary);
+  const facts = attribution(summary, assignment.revision, assignment.taskId);
+  const rows = runOutcomes(tx, event.runId).filter(row => row.revision === event.revision && row.payload.taskId === event.taskId
+    && row.role === "implementer" && ["production", "search", "search-pending"].includes(row.source));
+  for (const member of assignment.contestants) {
+    if (!member.disposition || rows.some(row => row.memberId === member.memberId)) continue;
+    if (!readOutcome(tx, outcomeId(event.runId, member.memberId))) rows.push(sentinelRow(ctx, member.memberId, "implementer"));
+  }
+  for (const row of rows) {
+    Object.assign(row, facts);
+    const member = assignment.contestants.find(item => item.memberId === row.memberId);
+    if (member && row.attemptIndex > 0) row.attemptIndex = member.attemptIndex;
+    if (member?.disposition && replaces(row.disposition, member.disposition)) {
+      row.disposition = member.disposition;
+      row.endedAt = event.at;
+      saveWithCost(ctx, row);
+    } else saveOutcomeRow(tx, row);
+  }
 }
 
 function runPrepared({ tx, event }: Ctx): void {
@@ -177,8 +220,13 @@ function memberStarted(ctx: Ctx): void {
     const row = readOutcome(tx, outcomeId(runId, memberId)) ?? blankOutcome(ctx, memberId, role, facts, facts.gap ? ["gap"] : []);
     const predecessor = replacement ? readOutcome(tx, outcomeId(runId, replacement.memberId)) : undefined;
     row.revision = event.revision;
+    if (event.taskId !== undefined) row.payload.taskId = event.taskId;
+    if (facts.source !== "production" && row.source === "production") {
+      row.source = facts.source;
+      row.experimentRef = facts.experimentRef;
+    }
     row.sessionId = sessionId;
-    row.attemptIndex = replacement ? (predecessor ? Math.max(predecessor.attemptIndex, 1) + 1 : 2) : 1;
+    row.attemptIndex = replacement ? (predecessor ? Math.max(predecessor.attemptIndex, 1) + 1 : 2) : facts.searchIndex ?? 1;
     row.inherited = replacement !== undefined;
     row.profileId = profileId;
     row.provider = provider ?? UNKNOWN;
@@ -623,13 +671,15 @@ function ensureSummary(tx: EvidenceTx, event: RunEvent, created = false): RunSum
 function factsOf(tx: EvidenceDb, event: RunEvent): Facts {
   const summary = readSummary(tx, event.runId);
   if (!summary) return { projectId: UNKNOWN, gap: true, source: "production", experimentRef: null };
+  const taskId = event.data.role && event.data.role !== "implementer" ? undefined : event.taskId;
+  const assignment = summary.payload.searchAssignments?.find(item => item.revision === event.revision && item.taskId === taskId);
   return {
     projectId: summary.payload.projectId,
     ...(summary.payload.goal ? { goal: summary.payload.goal } : {}),
     ...(summary.payload.missionId ? { missionId: summary.payload.missionId } : {}),
     gap: summary.flags.includes("gap"),
-    source: summary.source === "replay" ? "replay" : "production",
-    experimentRef: summary.payload.trialId ?? null,
+    ...attribution(summary, event.revision, taskId),
+    searchIndex: assignment?.contestants.find(item => item.memberId === event.memberId)?.attemptIndex,
   };
 }
 

@@ -2,12 +2,13 @@ import type { ConnectorSource } from "./mcp-types.js";
 import { inputSourceLabel, type TeamContinuation, type TeamContinue, teamContinueSchema, type TeamDeliveryReconcile, teamDeliveryReconcileSchema, type TeamMember, type TeamReport, type TeamRun, type TeamScout, type TeamTask, teamVerificationReconcileSchema, type TeamView } from "./team-types.js";
 import { includeDeliveryReviewContributors, potentialRecoveryContributorFamilies } from "./delivery-review.js";
 import { randomUUID } from "node:crypto";
-import { dirname, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
+import { commandDigest } from "./objective-input.js";
 import { privateSearchAuthors, searchAuthorVisible } from "./team-search-visibility.js";
 import { pullRequestBranch, recoveryAuthorityGuidance, teamDeliveryBranch, UNREPORTED_ROLES } from "./team-prompts.js";
 import type { LinearService } from "./linear.js";
-import { assertMemberReadOnly, prepareRecoveredWorkspace, TeamError, teamHead } from "./team-workspace.js";
-import { activeMember, automaticRecoveryLimit, commitId, deliveredAtRevision, digest, recoveriesUsed, type TeamKernel, terminalPermissionCoordinator, timestamp } from "./team-kernel.js";
+import { assertMemberReadOnly, prepareRecoveredWorkspace, removeVerificationWorkspace, TeamError, teamHead } from "./team-workspace.js";
+import { activeMember, automaticRecoveryLimit, commitId, deliveredAtRevision, digest, recoveriesUsed, type TeamKernel, teamRunDirectory, terminalPermissionCoordinator, timestamp } from "./team-kernel.js";
 import { runObjectiveNote, steerRunObjective } from "./objective-runs.js";
 import type { SpriteMemberWork } from "./sprites/member-work.js";
 import type { Action, PendingOperation, Stored, VerificationMutation } from "./teams.js";
@@ -79,6 +80,37 @@ function workspaceRemovedError() {
   return new TeamError(409, "team-workspace-removed", "This run's workspaces were removed under the retention policy; start a new run.");
 }
 export const automaticOperationRecoveryCodes = new Set(["workspace-operation-failed", "read-only-role-changed-files", "task-scope-violation", "integration-conflict", "integration-changed-files"]);
+export const reconciledLiveGateReason = "The owner reconciled an interrupted live search. Resume to start a new plan.";
+
+function interruptedGate(run: TeamRun, pending: PendingOperation) {
+  const gate = pending.search;
+  if (gate?.effect !== "gate" || !pending.witness || gate.verificationId !== pending.id || run.replay ||
+      !commitId.test(gate.commit) || !commitId.test(gate.baseCommit) || !gate.pinDigest || !gate.recordDigest ||
+      gate.objectiveVersion !== run.goal?.record?.version || run.checks.some(check => check.status === "running")) return;
+  const matches = run.searches?.filter(search => search.id === gate.id) ?? [];
+  const search = matches[0];
+  const tasks = run.tasks.filter(task => task.revision === run.revision && task.id === gate.taskId);
+  const task = tasks[0];
+  if (matches.length !== 1 || !search || (search.state !== "abandoned" && !(search.state === "exhausted" && ["hold", "wait"].includes(search.endReason ?? ""))) || search.mode !== gate.mode ||
+      search.decisionKey !== gate.taskId || search.criterionId !== gate.criterionId || search.command !== gate.command ||
+      search.baseCommit !== gate.baseCommit || tasks.length !== 1 || !task || task.criterionRefs?.objectiveVersion !== gate.objectiveVersion ||
+      task.criterionRefs.criteria.length !== 1 || task.criterionRefs.criteria[0] !== gate.criterionId ||
+      gate.mode === "measure" && run.tasks.some(item => item.revision === run.revision && item.status !== "integrated")) return;
+  if (gate.memberId === undefined) {
+    if (search.base || gate.tree !== undefined || gate.commit !== gate.baseCommit) return;
+  } else {
+    const candidates = search.contestants.filter(contestant => contestant.memberId === gate.memberId);
+    const candidate = candidates[0];
+    const members = run.members.filter(member => member.memberId === gate.memberId);
+    const member = members[0];
+    if (candidates.length !== 1 || !candidate?.captured || candidate.gate || candidate.left || candidate.commit !== gate.commit ||
+        !gate.tree || !commitId.test(gate.tree) || candidate.tree !== gate.tree || members.length !== 1 || !member ||
+        member.revision !== run.revision || member.runId !== run.id || member.taskId !== task.id || member.baseCommit !== gate.baseCommit ||
+        member.role !== "implementer" || gate.mode === "measure" && (task.memberId !== gate.memberId || task.commit !== gate.commit)) return;
+  }
+  return gate;
+}
+
 export const interruptedOperationReason = "The host restarted during a workspace or verification operation. Inspect the isolated workspace before starting a new team; the operation will not be replayed.";
 export const genericOperationFailureReason = "A team operation failed. Its workspaces and recorded evidence were preserved for inspection.";
 export function recoverableOperationFailure(stored: Stored, pending: PendingOperation) {
@@ -258,27 +290,33 @@ export class TeamRecovery {
       const pending = stored.pending;
       if (run.status !== "blocked" || stored.halt || !stored.prepared || run.reason !== interruptedOperationReason)
         throw unavailable("Verification reconciliation requires a prepared blocked team with restart-interruption evidence and no active halt.");
-      if (!pending || pending.kind !== "check" || pending.failure || pending.revision !== run.revision)
-        throw unavailable("Only an unresolved restart-interrupted check can be reconciled; other uncertain operations remain fenced.");
+      if (!pending || pending.kind !== "check" && pending.kind !== "gate" || pending.failure || pending.revision !== run.revision)
+        throw unavailable("Only a check or gate interrupted by a host restart can be reconciled.");
       if (pending.id !== body.pendingId) throw new TeamError(409, "verification-reconciliation-operation-changed", "The pending check changed. Refresh the team and inspect its evidence.");
       if (this.host.commands.has(id) || stored.deliveryAttempt || run.deliveryReceipt || deliveredAtRevision(run) || run.stopReason || run.permissionsRevokedAt ||
           run.members.some(member => member.status !== "stopped") ||
           (run.permissionDecisions ?? []).some(decision => ["pending", "reviewing", "approved", "answering", "uncertain"].includes(decision.status)))
         throw unavailable("Members, permission decisions, delivery state, or the operation are not fully quiescent for verification reconciliation.");
+      const gate = pending.kind === "gate" ? interruptedGate(run, pending) : undefined;
+      const prefix = this.host.config.teams?.commandPrefix;
+      if (pending.kind === "gate" && (!gate || pending.prefixed !== Boolean(prefix) || gate.prefixDigest !== (prefix && commandDigest(prefix))))
+        throw unavailable("The recorded search gate no longer matches this run or its command prefix.");
       if (pending.witness) {
         const seen = await this.host.refreshOperationCensus(stored, true);
+        if (gate && !seen) throw unavailable("The host has not finished checking the interrupted gate's processes.");
         if (seen === "running") throw new TeamError(409, "team-operation-running", `The host still sees ${stored.census?.recorded} process(es) that match its record of the interrupted check. Reconcile verification after they have exited.`);
         if (seen === "in-use") throw new TeamError(409, "team-directory-in-use", `The host sees ${stored.census?.using} process(es) using this run's directory. Reconcile verification after they have exited or left it.`);
       }
       const head = run.headCommit;
-      if (!head || !commitId.test(head) || body.headCommit !== head || stored.checkHead === head)
+      if (!head || !commitId.test(head) || body.headCommit !== head || (!gate && stored.checkHead === head))
         throw new TeamError(409, "verification-reconciliation-head-changed", "The requested head is not the current unchecked integration commit.");
       const attempt = run.checks.filter(check => check.revision === run.revision && check.round === run.round && check.headCommit === head);
-      if (!attempt.length || attempt.at(-1)?.status !== "interrupted" || attempt.slice(0, -1).some(check => check.status !== "passed") ||
-          run.checks.some(check => check.status === "running"))
+      if (!gate && (!attempt.length || attempt.at(-1)?.status !== "interrupted" || attempt.slice(0, -1).some(check => check.status !== "passed") ||
+          run.checks.some(check => check.status === "running")))
         throw unavailable("The retained check records do not prove a single interrupted final check attempt.");
       const expected = this.host.verificationCommands(run);
-      if (attempt.length > expected.length || attempt.some((check, index) => check.command.command !== expected[index]?.command.command ||
+      if (gate ? !expected.some(entry => !entry.phase && commandDigest(entry.command) === gate.command)
+        : attempt.length > expected.length || attempt.some((check, index) => check.command.command !== expected[index]?.command.command ||
           JSON.stringify(check.command.args ?? []) !== JSON.stringify(expected[index]?.command.args ?? []) || (check.phase ?? "verification") !== (expected[index]?.phase ?? "verification")))
         throw new TeamError(409, "verification-policy-changed", "The retained check commands do not match the current verification policy.");
       this.host.assertBudget(run);
@@ -286,14 +324,25 @@ export class TeamRecovery {
       if (await teamHead(run.workspace, this.host.config.teams?.commandPrefix) !== head)
         throw new TeamError(409, "verification-reconciliation-head-changed", "The integration workspace no longer matches the recorded commit.");
       await assertMemberReadOnly(run.workspace, head, this.host.config.teams?.commandPrefix, undefined, "integration");
+      if (gate) {
+        const root = teamRunDirectory(run.workspace);
+        const destination = join(root, "verification", gate.verificationId);
+        this.host.assertRunPath(stored, destination);
+        const configuredRoot = stored.root ?? this.host.config.teams?.workspaceDir;
+        if (!configuredRoot) throw unavailable("The gate checkout has no configured team root.");
+        await removeVerificationWorkspace(root, destination, prefix, configuredRoot);
+      }
       if (!this.host.mutation(stored, "reconcile-verification", body)) return this.host.view(stored);
       run.verificationReconciliations ??= [];
       run.verificationReconciliations.push({ requestId: body.requestId, pendingId: pending.id, revision: run.revision, round: run.round, headCommit: head,
         interruptedChecks: attempt.filter(check => check.status === "interrupted").length, attestation: body.attestation.text, at: timestamp() });
       stored.pending = undefined;
       delete stored.verificationRecovery;
-      run.status = "verifying"; run.reason = undefined; run.blockCode = undefined;
-      this.host.event(stored, `An operator attested that processes for the interrupted check had stopped. The ${head} integration and earlier evidence are retained; fresh verification will use a new disposable workspace. Operator claim, not host-verified: ${JSON.stringify(body.attestation.text.slice(0, 500))}`);
+      run.status = gate?.mode === "live" ? "blocked" : "verifying";
+      run.reason = gate?.mode === "live" ? reconciledLiveGateReason : undefined;
+      run.blockCode = undefined;
+      if (gate) this.host.event(stored, `The owner attested that the interrupted search gate had stopped. The host released its checkout. ${run.reason ?? "Final verification can begin."}`);
+      else this.host.event(stored, `An operator attested that processes for the interrupted check had stopped. The ${head} integration and earlier evidence are retained; fresh verification will use a new disposable workspace. Operator claim, not host-verified: ${JSON.stringify(body.attestation.text.slice(0, 500))}`);
       this.host.save(stored);
       return this.host.view(stored);
     }));

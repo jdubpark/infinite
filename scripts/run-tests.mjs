@@ -13,7 +13,7 @@ const privateSuites = new Map([
   ["--team-operation-failure", [teamOperationFailureFile]],
   ["--team-check-stop", teamCheckStopFiles],
   ["--team-leftovers", ["team-witness-hold.test.ts", "team-leftover-hold.test.ts"]],
-  ["--team-search-host", ["team-search-host-git.test.ts"]],
+  ["--team-search-host", ["team-search-host-git.test.ts", "team-search-order.test.ts"]],
   ["--main-check-real", [mainCheckRealFile]],
 ]);
 const privateFiles = new Set([...privateSuites.values()].flat());

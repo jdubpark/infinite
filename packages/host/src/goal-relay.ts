@@ -59,11 +59,11 @@ const traceSchema = z.strictObject({
 });
 
 type Profile = z.infer<typeof profileSchema>;
-type Cycle = z.infer<typeof cycleSchema>;
+export type RelayCycle = z.infer<typeof cycleSchema>;
 type Request = z.infer<typeof requestSchema>;
-type Metric = z.infer<typeof metric>;
+export type RelayMetric = z.infer<typeof metric>;
 
-function reviewedValue(cycle: Cycle, request: Request, target: Metric, pinPaths: string[]) {
+function reviewedValue(cycle: RelayCycle, request: Request, target: RelayMetric, pinPaths: string[]) {
   const { review, headCommit, revision, finalRound, pins } = cycle;
   if (!isReviewed({ status: cycle.status ?? "" }) || !headCommit || !review?.approved || review.head !== headCommit ||
     !revision || review.revision !== revision) return "unreviewed";
@@ -73,6 +73,13 @@ function reviewedValue(cycle: Cycle, request: Request, target: Metric, pinPaths:
   if (pins?.head !== headCommit || pins.criterion !== target.id || pins.pinDigest !== request.versions?.pinDigest ||
     pins.entries?.length !== pinPaths.length || !pinPaths.every(path =>
       pins.entries?.some(entry => entry.path === path && entry.state === "holds"))) return "pins-unproven";
+  const observation = relayObservation(cycle, target);
+  return typeof observation === "string" ? observation : observation.value;
+}
+
+export function relayObservation(cycle: Pick<RelayCycle, "headCommit" | "revision" | "finalRound" | "observations">,
+  target: Pick<RelayMetric, "command" | "name">) {
+  const { headCommit, revision, finalRound } = cycle;
   const rows = storedObservations(cycle.observations);
   if (!rows || rows.length > OBSERVATIONS_MAX) return "invalid-observation";
   const matching = rows.filter(row => row.command === target.command && row.name === target.name);
@@ -81,10 +88,10 @@ function reviewedValue(cycle: Cycle, request: Request, target: Metric, pinPaths:
   if (matching.length !== 1 || row.state === "ambiguous") return "ambiguous-observation";
   if (row.head !== headCommit || row.revision !== revision || row.round !== finalRound) return "stale-observation";
   if (row.state !== "value" || row.value === undefined || !Number.isFinite(row.value)) return "invalid-observation";
-  return row.value;
+  return { ...row, value: row.value };
 }
 
-export function goalRelayDecision(profile: Profile | undefined, request: Request, older: Cycle | undefined, current: Cycle | undefined, used: boolean) {
+export function goalRelayDecision(profile: Profile | undefined, request: Request, older: RelayCycle | undefined, current: RelayCycle | undefined, used: boolean) {
   if (request.schedule !== "allowed") return request.schedule ?? "schedule-unknown";
   if (!profile?.approved || !versions.safeParse(profile.versions).success ||
     !isDeepStrictEqual(profile.versions, request.versions)) return "profile-unavailable";

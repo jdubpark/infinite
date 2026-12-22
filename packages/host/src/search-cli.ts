@@ -1,0 +1,123 @@
+import type { ClientApi } from "./client-api.js";
+import { teamSearchSchema, type SearchPolicy, type TeamSearch } from "./search-engine.js";
+
+type Options = Record<string, string | boolean>;
+type RelayMode = "off" | "shadow" | "auto";
+type PilotChoice = { search?: TeamSearch; relayMode?: RelayMode };
+type PilotSettings = { search?: TeamSearch; optimizationRelay?: { mode: RelayMode; profile?: unknown } };
+type Me = { teams?: { search?: number; optimizationRelay?: number } };
+interface SearchStatus {
+  projectId: string;
+  policy: SearchPolicy;
+  routing: "auto" | "off" | "shadow";
+  routingPeriod?: { endsAt: string | null; endedAt: string | null };
+  requiredMinutes?: number | null;
+  ready: boolean;
+  blockedBy: string[];
+  paused: boolean;
+  reason: string | null;
+  widened: string[];
+  of: number;
+  live: number;
+  pending: number;
+  results: unknown[];
+  relay: { mode: RelayMode; profile: boolean };
+}
+
+export const PILOT_OPTIONS = ["--search", "--search-start", "--search-share", "--optimization-relay"];
+export const PILOT_INIT_USAGE = "[--search off|measure|live] [--search-start after-fail|together] [--search-share N] [--optimization-relay off|shadow|auto]";
+const USAGE = "Usage: infinite search status PROJECT [--json] | infinite search pause PROJECT | infinite search resume PROJECT";
+const clean = (value: string) => value.replace(/[\x00-\x1f\x7f-\x9f]/g, " ");
+
+export function assertPilotOptionScope(command: string, subcommand: string | undefined, options: Options): void {
+  if (command === "repo" && subcommand === "init") return;
+  const flag = PILOT_OPTIONS.find(name => options[name] !== undefined);
+  if (flag) throw new Error(`${flag} applies to infinite repo init.`);
+}
+
+export function requestedPilotSettings(options: Options): PilotChoice | undefined {
+  if (!PILOT_OPTIONS.some(name => options[name] !== undefined)) return undefined;
+  const search: TeamSearch = {};
+  if (options["--search"] !== undefined) {
+    const mode = teamSearchSchema.shape.mode.safeParse(options["--search"]);
+    if (!mode.success) throw new Error("--search must be off, measure, or live.");
+    search.mode = mode.data;
+  }
+  if (options["--search-start"] !== undefined) {
+    const start = teamSearchSchema.shape.start.safeParse(options["--search-start"]);
+    if (!start.success) throw new Error("--search-start must be after-fail or together.");
+    search.start = start.data;
+  }
+  if (options["--search-share"] !== undefined) {
+    const share = String(options["--search-share"]);
+    const parsed = teamSearchSchema.shape.share.safeParse(/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(share) ? Number(share) : NaN);
+    if (!parsed.success) throw new Error("--search-share must be a number from 0 to 0.25.");
+    search.share = parsed.data;
+  }
+  const relayMode = options["--optimization-relay"];
+  if (relayMode !== undefined && relayMode !== "off" && relayMode !== "shadow" && relayMode !== "auto")
+    throw new Error("--optimization-relay must be off, shadow, or auto.");
+  return { ...(Object.keys(search).length ? { search } : {}), ...(relayMode ? { relayMode } : {}) };
+}
+
+export function assertPilotSupport(choice: PilotChoice | undefined, me: Me): void {
+  if (choice?.search && me.teams?.search !== 1) throw new Error("This host does not support Search Mode. Upgrade the host before using --search.");
+  if (choice?.relayMode && me.teams?.optimizationRelay !== 1) throw new Error("This host does not support optimization relay settings. Upgrade the host before using --optimization-relay.");
+}
+
+export function pilotPolicyPatch(saved: PilotSettings | undefined, choice: PilotChoice | undefined): PilotSettings {
+  return {
+    ...(choice?.search ? { search: { ...saved?.search, ...choice.search } } : {}),
+    ...(choice?.relayMode ? { optimizationRelay: { ...saved?.optimizationRelay, mode: choice.relayMode } } : {}),
+  };
+}
+
+export function enrollmentTeamSummary(team: (PilotSettings & Record<string, unknown>) | undefined): Record<string, unknown> | undefined {
+  if (!team?.optimizationRelay) return team;
+  return { ...team, optimizationRelay: { mode: team.optimizationRelay.mode } };
+}
+
+function statusLines(status: SearchStatus): string[] {
+  const { policy } = status;
+  const lines = [`${clean(status.projectId)} · Search Mode ${policy.mode} · routing ${status.routing}`];
+  if (status.paused) lines.push(`Paused${status.reason ? ` (${clean(status.reason)})` : ""}.`);
+  if (policy.mode === "off") lines.push("Search is disabled by project policy.");
+  else if (status.ready && !status.paused) lines.push("Ready for eligible tasks under the saved policy.");
+  else if (status.blockedBy.length) lines.push(`Blocked by ${status.blockedBy.map(clean).join(", ")}.`);
+  else if (!status.ready) lines.push("Search is waiting for prerequisites.");
+  lines.push(`Start ${policy.start} · max share ${policy.share * 100}% · attempts ${policy.attempts} · gate ${policy.gateMinutes} min · wait ${policy.waitMinutes} min`);
+  if (status.routing === "shadow" && status.routingPeriod?.endsAt && !status.routingPeriod.endedAt)
+    lines.push(`Routing observation ends at ${clean(status.routingPeriod.endsAt)}.`);
+  if (status.requiredMinutes != null)
+    lines.push(`A goal with a deadline needs at least ${status.requiredMinutes} minutes remaining for live search.`);
+  lines.push(`Recorded starts ${status.of} · live ${status.live} · pending ${status.pending}`);
+  lines.push(`Widened ${status.widened.length} · rescued ${status.widened.filter(result => result === "rescued").length} · results ${status.results.length}`);
+  lines.push(`Optimization relay ${status.relay.mode} · profile ${status.relay.profile ? "configured" : "missing"}`);
+  if (status.relay.mode === "shadow") lines.push("Shadow records decisions without changing goal handoffs.");
+  if (status.relay.mode === "auto") lines.push("Auto relay requires an eligible new goal, a calibrated profile, and held-out approval.");
+  return lines;
+}
+
+export async function notePilotEnrollment(choice: PilotChoice | undefined, projectId: string, api: ClientApi): Promise<void> {
+  if (!choice) return;
+  try {
+    const status = await api.json<SearchStatus>(`/search/projects/${projectId}`);
+    for (const line of statusLines(status)) console.error(line);
+  } catch {
+    console.error(`Policy saved. Check effective readiness with infinite search status ${projectId}.`);
+  }
+}
+
+export async function handleSearchClientCommand(positional: string[], options: Options, api: ClientApi): Promise<boolean> {
+  const [verb, projectId] = positional;
+  if (positional.length !== 2 || !["status", "pause", "resume"].includes(verb) || !/^[a-z0-9-]{1,80}$/.test(projectId)) throw new Error(USAGE);
+  const unsupported = Object.keys(options).filter(flag => flag !== "--client-config" && flag !== "--json");
+  if (unsupported.length) throw new Error(`${unsupported.join(", ")} cannot be used with infinite search.`);
+  const me = await api.json<Me>("/me");
+  if (me.teams?.search !== 1) throw new Error("This host does not support Search Mode controls. Upgrade the host first.");
+  const endpoint = `/search/projects/${projectId}`;
+  const status = verb === "status" ? await api.json<SearchStatus>(endpoint) : await api.json<SearchStatus>(`${endpoint}/${verb}`, {});
+  if (options["--json"]) console.log(JSON.stringify(status, null, 2));
+  else for (const line of statusLines(status)) console.log(line);
+  return true;
+}

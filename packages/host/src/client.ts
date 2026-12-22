@@ -28,6 +28,7 @@ import { handleUnderstandingCommand } from "./understanding-cli.js";
 import { handleRoutineClientCommand } from "./routine-cli.js";
 import { handleAutonomyClientCommand } from "./autonomy-cli.js";
 import { handleRoutingClientCommand } from "./routing-cli.js";
+import { assertPilotOptionScope, handleSearchClientCommand, PILOT_OPTIONS } from "./search-cli.js";
 import { handleSignalClientCommand } from "./signal-cli.js";
 import { handleHaltClientCommand } from "./halt-cli.js";
 import { handleEgressClientCommand } from "./egress.js";
@@ -491,12 +492,10 @@ async function attach(api: ReturnType<typeof createClientApi>, config: ClientCon
     if (process.stdout.isTTY) process.stdout.write("\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1049l\x1b[?25h\x1b[0m\r\n");
   }
 }
-
-const CLIENT_COMMANDS = new Set(["pair", "resume", "monitor", "recover", "projects", "start", "mission", "board", "tui", "decisions", "swarm", "open", "understand", "list", "usage", "cost", "evidence", "fuse", "resources", "close", "sync", "pull", "team", "repo", "routine", "autonomy", "routing", "signal", "halt", "egress", "permissions", "goal", "eval", "duels"]);
+const CLIENT_COMMANDS = new Set(["pair", "resume", "monitor", "recover", "projects", "start", "mission", "board", "tui", "decisions", "swarm", "open", "understand", "list", "usage", "cost", "evidence", "fuse", "resources", "close", "sync", "pull", "team", "repo", "routine", "autonomy", "routing", "signal", "halt", "egress", "permissions", "goal", "eval", "duels", "search"]);
 export interface ParsedClientArgs { command: string; args: string[]; options: Record<string, string | boolean>; includes: string[] }
-const CLIENT_STRING_OPTIONS = new Set(["--client-config", "--project", "--workspace", "--title", "--token-file", "--machine", "--access-id", "--access-secret-file", "--output", "--prd", "--provider", "--setup-json", "--check-json", "--linear-team", "--linear-project", "--handoff", "--request-id", "--pending", "--head", "--processes-stopped", "--identity", "--revision", "--file", "--relationship", "--delivery", "--source", "--repository", "--base-branch", "--merge-method", "--teamwork", "--permissions", "--permission-scope", "--permission-limit", "--role", "--autonomy", "--profile", "--run", "--by", "--sources", "--days", "--judge", "--pairs", "--judge-minutes", "--member", "--issue", "--commit", "--at", "--reason", "--withdraw", "--goal", "--mission", "--kind", "--task", "--since", "--direction", "--note", "--set", "--limit", "--before", "--after", "--version", "--routing", "--routing-value", "--routing-contributor", "--routing-points"]);
+const CLIENT_STRING_OPTIONS = new Set(["--client-config", "--project", "--workspace", "--title", "--token-file", "--machine", "--access-id", "--access-secret-file", "--output", "--prd", "--provider", "--setup-json", "--check-json", "--linear-team", "--linear-project", "--handoff", "--request-id", "--pending", "--head", "--processes-stopped", "--identity", "--revision", "--file", "--relationship", "--delivery", "--source", "--repository", "--base-branch", "--merge-method", "--teamwork", "--permissions", "--permission-scope", "--permission-limit", "--role", "--autonomy", "--profile", "--run", "--by", "--sources", "--days", "--judge", "--pairs", "--judge-minutes", "--member", "--issue", "--commit", "--at", "--reason", "--withdraw", "--goal", "--mission", "--kind", "--task", "--since", "--direction", "--note", "--set", "--limit", "--before", "--after", "--version", "--routing", "--routing-value", "--routing-contributor", "--routing-points", ...PILOT_OPTIONS]);
 const CLIENT_BOOLEAN_OPTIONS = new Set(["--pilot", "--detach", "--host", "--json", "--local-ui", "--takeover", "--laptop", "--cloud", "--stop", "--status", "--apply", "--force", "--watch", "--yes", "--logs", "--board", "--dry-run", "--all", "--clear-direction", "--wrong", "--rejected", "--raised", "--keep-paused", "--no-mouse"]);
-
 export function clientCommandCandidate(args: readonly string[]): string | undefined {
   for (let index = 0; index < args.length; index++) {
     const token = args[index];
@@ -505,7 +504,6 @@ export function clientCommandCandidate(args: readonly string[]): string | undefi
   }
   return undefined;
 }
-
 export function parseClientArgs(argv: string[]): ParsedClientArgs {
   const args = [...argv];
   const options: Record<string, string | boolean> = {};
@@ -539,6 +537,7 @@ export function parseClientArgs(argv: string[]): ParsedClientArgs {
   if (options["--logs"] && options["--json"]) throw new Error("Use either --logs or --json"); if (options["--board"] && (command !== "team" || options["--logs"] || options["--json"])) throw new Error(command !== "team" ? "--board applies to infinite team watch" : options["--logs"] ? "Use either --board or --logs" : "Use either --board or --json");
   if (command === "resources" && positional.length) throw new Error("infinite resources takes no arguments");
   if (command === "close" && positional.length !== 1) throw new Error("Usage: infinite close SESSION_ID [--yes] [--takeover]");
+  assertPilotOptionScope(command, positional[0], options);
   return { command, args: providers.has(command) ? args : positional, options, includes };
 }
 
@@ -852,6 +851,7 @@ export async function handleClientCommand(argv: string[]): Promise<boolean> {
     if (command === "routine") return await handleRoutineClientCommand(positional, options, api);
     if (command === "autonomy") return await handleAutonomyClientCommand(positional, options, api);
     if (command === "routing") { await handleRoutingClientCommand(positional, options, api); return true; }
+    if (command === "search") return await handleSearchClientCommand(positional, options, api);
     if (command === "signal") return await handleSignalClientCommand(positional, options, api);
     if (command === "halt") return await handleHaltClientCommand(positional, options, api);
     if (command === "egress") return await handleEgressClientCommand(positional, options, api);

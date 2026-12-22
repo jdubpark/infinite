@@ -90,7 +90,7 @@ export type Evaluated = { row: DecisionRow; payload: RoutingPayload };
 function guardsAt(db: EvidenceDb, run: TeamRun, knobs: RoutingKnobs, now: string): ExploreGuards {
   const state = readProjectState(db, run.projectId);
   return {
-    pausedAt: state.explorePausedAt,
+    pausedAt: run.relayApplied ? run.createdAt : state.explorePausedAt,
     spareAttempts: spareAttempts(run),
     share: shareWindow(db, run.projectId, knobs.exploreWindow, now),
   };
@@ -279,7 +279,7 @@ export function decideAutoStart(store: EvidenceStore, input: RouterStart, now: (
       if (row.explore && run.routing !== undefined) {
         const currentGuards: ExploreGuards = {
           ...(payload.guards ?? guardsAt(tx, run, run.routing.knobs, at)),
-          pausedAt: readProjectState(tx, run.projectId).explorePausedAt,
+          pausedAt: run.relayApplied ? run.createdAt : readProjectState(tx, run.projectId).explorePausedAt,
           share: shareWindow(tx, run.projectId, run.routing.knobs.exploreWindow, at),
         };
         const guarded = guardExploration(

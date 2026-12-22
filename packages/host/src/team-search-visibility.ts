@@ -3,6 +3,11 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { unseal } from "./vault.js";
 
+export function isSearchChallenger(run: Pick<TeamRun, "searches">, memberId: string): boolean {
+  return run.searches?.some(search => search.mode === "live" &&
+    search.contestants.some((contestant, index) => index > 0 && contestant.memberId === memberId)) ?? false;
+}
+
 export type SearchAuthor = { memberId: string; revision?: number };
 
 export function privateSearchAuthors(run: TeamRun): SearchAuthor[] {

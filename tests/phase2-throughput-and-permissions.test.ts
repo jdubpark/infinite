@@ -169,14 +169,14 @@ test("ProjectGroupService skips structuredClone on steady-state reads and reconc
   }
 });
 
-test("outcomeModule v6 creates outcomes_pending_list_usd index and UsageService aggregates accurately", async t => {
+test("outcomeModule v8 retains the outcomes_pending_list_usd index and UsageService aggregates accurately", async t => {
   const root = mkdtempSync(join(tmpdir(), "inf-phase2-usage-"));
   const key = randomBytes(32);
   const store = new EvidenceStore({ databasePath: evidenceDatabasePath(root), vaultKey: key });
   try {
     store.register(outcomeModule());
     const version = store.read(db => db.get<{ version: number }>("SELECT version FROM schema_modules WHERE name='outcomes'"));
-    assert.equal(version?.version, 7);
+    assert.equal(version?.version, 8);
     const plan = store.read(db => db.all<{ detail: string }>(
       "EXPLAIN QUERY PLAN SELECT outcome_id FROM outcomes WHERE outcome_id > ? AND source <> 'legacy' AND disposition <> 'open' AND list_usd IS NULL "
       + "AND (session_id IS NOT NULL OR run_id IS NOT NULL) ORDER BY outcome_id ASC LIMIT ?",

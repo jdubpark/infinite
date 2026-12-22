@@ -64,6 +64,7 @@ export interface PermissionRejectRef {
 }
 
 export interface PermissionReviewContext {
+  onDecisionComparison?: (result: Promise<import("./permission-decision-review.js").DecisionComparison>) => void;
   requesterFamily: string | undefined;
   interruptClasses: readonly string[];
   direction?: string;

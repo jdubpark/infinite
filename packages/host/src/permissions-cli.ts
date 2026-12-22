@@ -5,6 +5,7 @@ import { z } from "zod";
 import type { WorkspaceDelegationView } from "./permission-delegation-types.js";
 import { REPLAY_SET_BYTES, replaySetSchema } from "./permission-replay.js";
 import type { HeadlessChannelStatus } from "./permission-agent-types.js";
+import type { DecisionReport } from "./permission-decision-review.js";
 import type { PermissionPilotReport } from "./permission-pilot.js";
 
 type PermissionsApi = { json<T = unknown>(path: string, body?: unknown, signal?: AbortSignal, headers?: Record<string, string>, method?: string): Promise<T> };
@@ -25,6 +26,7 @@ type ReplaySummary = { id: string; finishedAt: string; cases: number; missRate: 
 type PermissionStatus = {
   agent: string; policyVersion: number; interruptClasses: string[]; workspaces: WorkspaceDelegationView[];
   savedProjectGrants?: number;
+  decisionReview?: Pick<DecisionReport, "mode" | "primary" | "shadow">;
   rates: { lastHour: { decisions: number }; lastDay: { decisions: number } } | null;
   rateFlags?: RateFlag[] | null;
   readiness?: { ready: boolean; reasons: string[] };
@@ -35,7 +37,7 @@ type ReplayFigures = { cases: number; outcomes: Record<string, number>; missRate
 type ReplayJob = {
   id: string; state: "running" | "finished" | "failed"; done: number; total: number; error?: string;
   result?: { id: string; cases: number; finishedAt: string; set: ReplayFigures; byClass: Record<string, ReplayFigures>; byTier: Record<string, ReplayFigures>;
-    pilot?: PermissionPilotReport; mismatches?: string[]; issues?: string[] };
+    decisionReview?: DecisionReport; pilot?: PermissionPilotReport; mismatches?: string[]; issues?: string[] };
 };
 type DelegationResult = { agent: string; views: WorkspaceDelegationView[]; replacedOptOuts: string[]; deliveryFence?: "uncertain" };
 type RevocationResult = { agent: string; view: WorkspaceDelegationView; deliveryFence?: "uncertain" };
@@ -179,6 +181,13 @@ function printReplay(job: ReplayJob) {
   console.log(`  Miss rate: ${rateLine(result.set.missRate)}`);
   console.log(`  Wrongful reject rate: ${rateLine(result.set.wrongfulRejectRate)}`);
   if (result.pilot) printPilot(result.pilot);
+  const report = result.decisionReview;
+  if (report) {
+    console.log(`  Decision 2 allowed ${report.allowed} of ${report.attempted} inspections. Jev disagreed on ${report.disagreements}.`);
+    console.log(`  Missing scores from Decision 2 on ${report.primaryUnavailable} cases and Jev on ${report.shadowUnavailable}.`);
+    for (const row of report.cases) if (row.differences?.length)
+      console.log(`  ${clean(row.caseId, 120)} differed on ${row.differences.map(value => clean(value)).join(", ")}.`);
+  }
   if (result.mismatches?.length) console.log(`  Mismatched cases: ${result.mismatches.map(id => clean(id, 120)).join(", ")}`);
   for (const [title, groups] of [["Class", result.byClass], ["Tier", result.byTier]] as const) {
     for (const [name, figures] of Object.entries(groups))
@@ -344,7 +353,8 @@ export async function handlePermissionsClientCommand(positional: string[], optio
     const status = await api.json<PermissionStatus>("/permissions/status");
     if (!status.readiness) throw new Error("This host does not support permission replays. Upgrade the host.");
     if (pilot && !status.replay?.pilot) throw new Error("The host must support the built-in pilot and have both Claude and Nanocode strong profiles.");
-    if (!pilot && status.replay?.pilot) console.error("[Infinite] Custom sets are diagnostic on this host. Only --pilot affects readiness.");
+    if (status.decisionReview) console.error("[Infinite] Decision review is in pilot mode. Live delegation stays off. Closing the CLI leaves the replay running.");
+    else if (!pilot && status.replay?.pilot) console.error("[Infinite] Custom sets are diagnostic on this host. Only --pilot affects readiness.");
     else console.error("[Infinite] A pass can activate existing workspace delegations. Closing the CLI leaves the replay running.");
     console.error(`[Infinite] Replaying ${Number(count ?? status.replay?.pilot?.cases)} cases · request ${requestId}`);
     let answered = Date.now();
@@ -376,7 +386,12 @@ export async function handlePermissionsClientCommand(positional: string[], optio
     if (pilot && job.result.issues?.length) throw new Error(clean(job.result.issues.join(" "), 2000));
     if (pilot) {
       const current = await ask<PermissionStatus>("/permissions/status");
-      if (!current.readiness?.ready || current.replay?.latest?.id !== job.result.id)
+      if (status.decisionReview || job.result.decisionReview || current.decisionReview) {
+        if (status.decisionReview?.mode !== "pilot" || current.decisionReview?.mode !== "pilot" || job.result.decisionReview?.mode !== "pilot"
+          || current.agent !== "inactive" || current.savedProjectGrants !== 0 || current.readiness?.ready !== false
+          || current.replay?.latest?.id !== job.result.id) throw new Error("Could not confirm the pilot result with live delegation off.");
+        console.error("[Infinite] The decision pilot passed. Live delegation remains off.");
+      } else if (!current.readiness?.ready || current.replay?.latest?.id !== job.result.id)
         throw new Error("This pilot does not establish current readiness. Check infinite permissions status.");
     }
     return true;

@@ -1009,6 +1009,67 @@ drops is asked again in the same way. If the CLI gives up, run the
 command again with the request ID it printed to follow the same job. A replay
 that the host restart interrupts is lost: run it again.
 
+#### Run Decision 2 with a Jev shadow
+
+An owner can add `permissionAgent.decisionReview` to a host with Claude and
+Nanocode strong reviewers. Set `mode` to `pilot`, the only accepted value.
+Set `googleKeyFile` and `jevKeyFile` to distinct absolute paths in one
+dedicated directory. The host account must own the directory (0700) and
+both regular files (0600). Keep them outside home, projects, reviewer
+logins and runtime state. Each file holds one API key. If the host cannot
+read either key safely, it keeps serving status and blocks replays.
+
+Check `infinite permissions status --json` before starting. Both
+`infinite permissions replay --pilot --json` and diagnostic sets require
+zero saved grants in this mode. Even a passing pilot leaves the agent
+inactive. Closing the CLI leaves the job running.
+
+The host calls Google and Jev in parallel for eligible read operations
+from the built-in set. A diagnostic set can exercise the same path with
+unchanged copies of those cases. The host sends the synthetic task, tool
+and action to both providers. It keeps labels and case IDs local.
+Decision 2 can allow an inspection when relevance is at least 0.95,
+the owner score is at most 0.05 and both confidence values reach 0.95.
+The host checks [Google's confidence formula](https://aistudio.google.com/docs/decisions-api#confidence)
+against both probabilities. Missing, inconsistent or uncertain answers
+send the inspection to the strong reviewer. Existing class
+rules run first. The strong reviewer also handles other qualified cases.
+
+Jev cannot change the outcome. The host waits for outstanding comparisons
+only when it finishes the report. Each API call has a 15 second deadline.
+The `decisionReview` report lists the scores, elapsed milliseconds, socket
+reuse and differences for each attempted case. The host records a full
+local connection pool as `busy` and a missed deadline as `timeout`.
+The diagnostic cutoffs
+below apply to route and question comparisons. The separate `allow`
+difference records whether just one provider cleared the stricter
+approval thresholds. A missing score produces
+`differences: null`. A pilot needs valid Google responses on every attempt
+and at least one direct approval as well as the existing pilot checks.
+
+#### Compare Gemini Decision 2 on synthetic requests
+
+The offline evaluator pairs five past errors with the same actions under
+different assignments. Two routine controls bring the total to 12 cases.
+It makes no network calls and cannot grant permission or satisfy readiness.
+Set `RESULTS_DIR` to a directory outside the checkout.
+
+```sh
+node --import tsx scripts/eval-permission-decisions.ts generate > "$RESULTS_DIR/requests.json"
+node --import tsx scripts/eval-permission-decisions.ts grade < "$RESULTS_DIR/responses.json"
+```
+
+Each generated row has a local `id` and a `request` for the
+[Decisions API](https://aistudio.google.com/docs/decisions-api).
+Only the `request` belongs in an authorized provider call. To grade the results,
+pair each local `id` with the corresponding API `response` in a JSON array, one
+row per case. The grader accepts up to 256 KiB in any order.
+
+The diagnostic counts a yes probability (`noul`) above 0.5 as relevant and one
+of at least 0.5 on the owner question as an owner referral. Owner referrals
+take precedence. The report shows confidence separately. These cutoffs serve
+only to compare the cases. Use independent examples to calibrate any live rule.
+
 ### Permission decision log
 
 ```sh

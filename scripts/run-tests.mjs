@@ -1,9 +1,10 @@
 import { spawn, spawnSync } from "node:child_process";
 import { lstatSync, readFileSync, realpathSync, readdirSync, statSync } from "node:fs";
-import { availableParallelism } from "node:os";
+import { availableParallelism, constants } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { memoryTemp, removeTemp } from "./memory-temp.mjs";
 
 const teamOperationFailureFile = "team-operation-failure.test.ts";
 const teamCheckStopFiles = ["team-check-stop.test.ts", "team-host-death-survivor.test.ts"];
@@ -106,6 +107,13 @@ if (!/^iv-[0-9a-f]{32}$/.test(runId ?? "") || basename(checkout) !== "t" ||
     !lstatSync(join(jobDirectory, "..", "snapshot.json"), { throwIfNoEntry: false })?.isFile()) {
   throw new Error("Tests require the verified cloud checkout. Dispatch with infinite-check -- npm test.");
 }
+const testTemp = process.platform === "linux" ? memoryTemp() : undefined;
+if (testTemp) {
+  process.env.TMPDIR = testTemp;
+  process.once("exit", () => removeTemp(testTemp));
+  for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"]) process.once(signal, () => process.exit(128 + constants.signals[signal]));
+}
+process.stdout.write(`TEST TEMP ${testTemp ? "memory" : "disk"}\n`);
 process.env.NODE_COMPILE_CACHE ??= join(jobDirectory, "compile-cache");
 process.env.INFINITE_PRECOMPILED_HOST ??=
   lstatSync(join(checkout, "packages/host/dist/cli.js"), { throwIfNoEntry: false })?.isFile() ? "1" : "0";

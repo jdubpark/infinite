@@ -11,6 +11,7 @@ import type { TeamMember, TeamTask } from "../packages/host/src/team-types.js";
 import { prepareMemberWorkspace, teamGitArgs, teamGitEnvironment } from "../packages/host/src/team-workspace.js";
 import { bindSearchGoal } from "./fixtures/search-goal.js";
 import { schedulerFixture } from "./fixtures/team-scheduler.js";
+import { rand } from "./outcome-sim-script.js";
 
 type Scenario = "winner" | "release" | "empty" | "scope" | "measure";
 
@@ -18,7 +19,23 @@ function git(cwd: string, ...args: string[]) {
   return execFileSync("git", teamGitArgs(cwd, args), { cwd, encoding: "utf8", env: teamGitEnvironment() }).trim();
 }
 
-async function scenario(t: TestContext, kind: Scenario) {
+type Observation = {
+  order: string[];
+  selected?: string;
+  applied?: string;
+  open: boolean;
+  checking: boolean;
+};
+
+function invariants(state: Observation) {
+  assert.deepEqual(state.order, ["first", "second"].slice(0, state.order.length), "plan order");
+  if (state.order.includes("second")) assert.equal(state.applied, state.selected, "original capture");
+  assert.ok(!state.checking || (!state.open && state.order.length === 2), "final check boundary");
+}
+
+async function scenario(t: TestContext, kind: Scenario, seed: number) {
+  const r = rand(seed);
+  t.diagnostic(`Search schedule seed ${seed}`);
   const f = schedulerFixture();
   const { workspace, revision } = f.run, mode = kind === "measure" ? "measure" : "live";
   const log = join(dirname(workspace), "executions");
@@ -63,11 +80,20 @@ async function scenario(t: TestContext, kind: Scenario) {
   const executions = () => existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
   const report = (member: TeamMember) => f.report(member.sessionId, { requestId: randomUUID(), runId: run.id,
     memberId: member.memberId, revision, report: { kind: "result", summary: member.title } });
-  const tick = () => teams["step"](stored);
+  function observe() {
+    const state = {
+      order: stored.run.tasks.filter(task => task.status === "integrated").map(task => task.id),
+      selected: search().contestants[0]!.commit, applied: stored.run.tasks[1]!.commit, open: isOpen(search()),
+      checking: stored.pending?.kind === "check" || stored.run.checks.length > 0,
+    };
+    invariants(state);
+    return state;
+  }
+  const tick = async () => { await teams["step"](stored); observe(); };
   async function settled(ready: () => boolean) {
     for (let i = 0; i < 1000; i++) {
       assert.equal(stored.halt, undefined, stored.run.reason);
-      if (!stored.pending && ready()) return;
+      if (!stored.pending && ready()) { observe(); return; }
       await delay(20);
     }
     assert.fail(JSON.stringify({ status: stored.run.status, reason: stored.run.reason, search: search(), pending: stored.pending?.kind }));
@@ -78,6 +104,7 @@ async function scenario(t: TestContext, kind: Scenario) {
     teams = f.openTeam();
     teams.searchRuntime.goals = goals;
     stored = teams["record"](f.run.id);
+    observe();
   }
   await tick();
   if (mode === "live") {
@@ -100,7 +127,16 @@ async function scenario(t: TestContext, kind: Scenario) {
     assert.equal(search().holdUntil, undefined);
     assert.deepEqual(executions(), []);
   }
-  assert.equal(git(workspace, "rev-parse", "HEAD"), base);
+  const extra = r.int(2, 5);
+  for (let i = 0; i < extra; i++) {
+    switch (r.pick(["restart", "tick", "duplicate"])) {
+      case "restart": await restart(); break;
+      case "tick": await tick(); break;
+      case "duplicate": report(second.member); await tick(); break;
+    }
+    assert.equal(stored.pending, undefined);
+    assert.equal(git(workspace, "rev-parse", "HEAD"), base);
+  }
   assert.deepEqual(stored.run.tasks.map(task => task.status), ["running", "running"]);
   writeFileSync(join(first.member.cwd, "first"), "first");
   report(first.member);
@@ -108,6 +144,7 @@ async function scenario(t: TestContext, kind: Scenario) {
   await settled(() => stored.run.tasks[0]!.status === "integrated");
   assert.equal(stored.run.tasks[1]!.status, "running");
   assert.equal(existsSync(join(workspace, "second")), false);
+  if (r.chance(0.5)) await restart();
   await tick();
   if (kind === "scope") {
     for (let i = 0; i < 1000 && !stored.pending?.failure; i++) await delay(20);
@@ -135,8 +172,53 @@ async function scenario(t: TestContext, kind: Scenario) {
   assert.deepEqual(stored.run.checks.map(check => check.status), ["passed"]);
   assert.deepEqual(executions(), [base, ...(commit ? [commit] : []), stored.run.headCommit]);
   assert.equal(stored.run.members.length, 2);
+  if (kind === "winner") {
+    const final = observe();
+    assert.throws(() => invariants({ ...final, order: ["second", "first"] }), /plan order/);
+    assert.throws(() => invariants({ ...final, applied: base }), /original capture/);
+    assert.throws(() => invariants({ ...final, open: true }), /final check boundary/);
+  }
 }
 
-for (const kind of ["winner", "release", "empty", "scope", "measure"] as const) {
-  test(`Search integrates task two once in order and checks the final head (${kind})`, t => scenario(t, kind));
+const scenarios: Scenario[] = ["winner", "release", "empty", "scope", "measure"];
+for (const [index, kind] of scenarios.entries()) {
+  const seed = Number(process.env.SEARCH_ORDER_SEED ?? index + 1);
+  test(`Search preserves plan order after the second task reports first (${kind})`, t => scenario(t, kind, seed));
 }
+
+test("a challenger permission prompt releases a missing primary report without a decision or replacement", async t => {
+  const f = schedulerFixture(), { run } = f;
+  const check = { command: process.execPath, args: ["test.cjs"] };
+  f.config.projects[0]!.team = { checks: [check], search: { mode: "live" } };
+  run.status = "implementing";
+  run.permissions = { mode: "coordinator", scope: "Approve configured checks.", maxDecisions: 3 };
+  const challenger = run.members[0]!;
+  challenger.role = "implementer";
+  challenger.taskId = "edit";
+  const primary = { ...challenger, memberId: randomUUID(), sessionId: randomUUID() };
+  run.members.unshift(primary);
+  run.tasks = [{ id: "edit", memberId: primary.memberId, revision: run.revision, title: "Edit", instructions: "Edit",
+    paths: ["second"], dependsOn: [], status: "running" }];
+  run.searches = [{ id: randomUUID(), state: "wide", mode: "live", start: "together", decisionKey: "edit",
+    baseCommit: primary.baseCommit, command: commandDigest(check), criterionId: "c1", armedAt: run.createdAt,
+    base: { result: "fail-check", at: run.createdAt, ms: 1 }, widened: true,
+    contestants: [{ memberId: primary.memberId, profileId: "primary" }, { memberId: challenger.memberId, profileId: "challenger" }] }];
+  await f.manager.createTeamSession({ requestId: primary.sessionId, provider: "demo", title: "Edit", prompt: "Edit" }, primary, primary.cwd);
+  f.exitWithoutNativeSession(primary.sessionId);
+  f.state.attention.state = "needs-you";
+  f.state.attention.prompt = { id: 1, kind: "permission", source: "screen", hash: "a".repeat(64), pinned: true,
+    acceptsText: false, title: "Run the test?", detail: "node test.cjs",
+    options: [{ index: 0, label: "Yes", role: "accept" }, { index: 1, label: "No", role: "reject" }] };
+  f.writeTeam();
+  const teams = f.openTeam(), stored = teams["record"](run.id);
+  t.after(async () => { await teams.close(); f.close(); });
+  await teams["step"](stored);
+  assert.deepEqual(stored.run.searches![0]!.contestants.map(member => member.left), ["no-report", "permission"]);
+  assert.equal(stored.run.searches![0]!.state, "exhausted");
+  assert.equal(f.state.status, "exited");
+  await teams["step"](stored);
+  assert.equal(stored.run.blockCode, "missing-agent-report");
+  assert.equal(stored.run.members.length, 2);
+  assert.deepEqual(stored.run.permissionDecisions ?? [], []);
+  assert.equal(f.permissionAnswers(), 0);
+});

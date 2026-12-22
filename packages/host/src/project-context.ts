@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { Config } from "./types.js";
 import { normalizeRemote, type WorkspaceRepositoryBinding } from "./checkout-identity.js";
@@ -18,12 +18,13 @@ const epochSchema = z.object({ identity: z.string().min(1), generation: z.string
 const storedLink = linkSchema.extend({ root: z.string(), binding: savedBinding.optional() });
 const storedLinks = z.object({ version: z.number().int().min(0), root: z.string(), binding: savedBinding.optional(), links: z.array(storedLink).max(16) }).strict();
 const storedContext = z.object({ version: z.number().int().min(0), text: z.string().max(24000), updatedAt: z.string().optional(), root: z.string().optional(), binding: savedBinding.optional() }).strict();
+const BINDING_CHANGED = "The repository binding changed since editing began. Reload and review the context before saving.";
 export interface ContextSource { projectId: string; version: number; relationship?: string }
 type WorkspaceBindings = ReadonlyMap<string, WorkspaceRepositoryBinding>;
 type ProjectBinding = z.infer<typeof savedBinding>;
 type CurrentProject = { root: string; binding?: ProjectBinding };
 type Epoch = z.infer<typeof epochSchema>;
-type Operation = { companyIdentity: string; companyEpoch?: Epoch; workspaceBindings?: WorkspaceBindings; bindingsLoaded: boolean; projects: Map<string, CurrentProject> };
+type Operation = { mint: boolean; stale: boolean; companyIdentity: string; companyEpoch?: Epoch; workspaceBindings?: WorkspaceBindings; bindingsLoaded: boolean; projects: Map<string, CurrentProject> };
 type LinkRead = { version: number; root: string; binding?: "review-required"; links: z.infer<typeof storedLinks>["links"] };
 
 export class ProjectContexts {
@@ -58,7 +59,7 @@ export class ProjectContexts {
     return `slack:${JSON.stringify({ teamId: slack.teamId, ownerUserId: slack.ownerUserId, groupId: intake.mission.groupId })}`;
   }
 
-  private currentCompanyEpoch(identity: string): Epoch | undefined {
+  private currentCompanyEpoch(identity: string, operation?: Operation): Epoch | undefined {
     if (!this.companyEpochLoaded) {
       this.companyEpochLoaded = true;
       try {
@@ -67,6 +68,10 @@ export class ProjectContexts {
       } catch { this.companyEpoch = undefined; }
     }
     if (this.companyEpoch?.identity === identity) return this.companyEpoch;
+    if (operation && !operation.mint) {
+      operation.stale = true;
+      return undefined;
+    }
     try {
       const file = join(this.config.stateDir, "project-context-company.sealed");
       const next = { identity, generation: randomUUID() };
@@ -81,7 +86,7 @@ export class ProjectContexts {
     return pin ? `pinned:${JSON.stringify({ path: pin.path, repository: pin.repository?.toLowerCase() ?? null, rootCommit: pin.rootCommit?.toLowerCase() ?? null })}` : "unpinned";
   }
 
-  private currentProjectEpoch(id: string): Epoch | undefined {
+  private currentProjectEpoch(id: string, operation?: Operation): Epoch | undefined {
     const identity = this.projectIdentity(id);
     const cached = this.projectEpochs.get(id);
     if (cached?.identity === identity) return cached;
@@ -97,6 +102,10 @@ export class ProjectContexts {
       this.projectEpochs.set(id, previous);
       return previous;
     }
+    if (operation && !operation.mint) {
+      operation.stale = true;
+      return undefined;
+    }
     try {
       const next = { identity, generation: randomUUID() };
       writeSealed(join(this.config.stateDir, "project-context-projects", `${id}.sealed`), this.key, `project-context-project:${id}`, next);
@@ -105,9 +114,10 @@ export class ProjectContexts {
     } catch { return undefined; }
   }
 
-  private operation(): Operation {
-    const companyIdentity = this.companyIdentity();
-    return { companyIdentity, companyEpoch: this.currentCompanyEpoch(companyIdentity), bindingsLoaded: false, projects: new Map() };
+  private operation(mint = true): Operation {
+    const operation: Operation = { mint, stale: false, companyIdentity: this.companyIdentity(), bindingsLoaded: false, projects: new Map() };
+    operation.companyEpoch = this.currentCompanyEpoch(operation.companyIdentity, operation);
+    return operation;
   }
 
   private workspaceBindings(operation: Operation): WorkspaceBindings | undefined {
@@ -127,7 +137,7 @@ export class ProjectContexts {
     const slack = this.config.intake?.slack;
     const pin = slack?.organizationScope?.workspaces?.find(value => value.projectId === id);
     const epoch = operation.companyEpoch;
-    const projectEpoch = this.currentProjectEpoch(id);
+    const projectEpoch = this.currentProjectEpoch(id, operation);
     let binding: ProjectBinding | undefined;
     if (!slack || !pin) {
       const project = this.config.projects.find(value => value.id === id)!;
@@ -175,18 +185,34 @@ export class ProjectContexts {
     return context;
   }
 
-  context(id: string) { return this.contextFor(id, this.operation()); }
+  private bindingId(current: CurrentProject): string | undefined {
+    const binding = current.binding;
+    if (!binding) return undefined;
+    const fields = binding.kind === "local"
+      ? [binding.projectId, binding.companyId, binding.companyGeneration, binding.projectGeneration, binding.sourceRepositoryId ?? null, binding.deliveryRepositoryId ?? null]
+      : [binding.companyId, binding.repositoryId, binding.companyGeneration, binding.projectGeneration];
+    return createHmac("sha256", this.key).update(JSON.stringify(["infinite-project-context-binding:v1", current.root, binding.kind, ...fields])).digest("base64url");
+  }
 
-  setContext(id: string, text: string, expectedVersion: number) {
+  context(id: string): { version: number; text: string; updatedAt?: string; binding?: "review-required"; bindingId?: string } {
     const operation = this.operation();
+    const context = this.contextFor(id, operation);
+    const bindingId = this.bindingId(this.project(id, operation));
+    return bindingId ? { ...context, bindingId } : context;
+  }
+
+  setContext(id: string, text: string, expectedVersion: number, expectedBindingId: string) {
+    const operation = this.operation(false);
     const current = this.project(id, operation);
-    if (!current.binding) throw new ContentError("Workspace enrollment could not be verified. Retry after the repository binding is repaired.", 403);
+    const bindingId = this.bindingId(current);
+    if (!bindingId) throw operation.stale ? new ContentError(BINDING_CHANGED, 409) : new ContentError("Workspace enrollment could not be verified. Retry after the repository binding is repaired.", 403);
+    if (expectedBindingId !== bindingId) throw new ContentError(BINDING_CHANGED, 409);
     const previous = this.readSavedContext(id) ?? { version: 0 };
     if (previous.version !== expectedVersion) throw new ContentError("Context changed on another device. Reload before saving.", 409);
     const next = storedContext.parse({ version: previous.version + 1, text, root: current.root, binding: current.binding, updatedAt: new Date().toISOString() });
     writeSealed(this.contextFile(id), this.key, `context:${id}`, next);
     const { root: _root, binding: _binding, ...context } = next;
-    return context;
+    return { ...context, bindingId };
   }
 
   private linkAllowed(source: string, target: string, operation: Operation): boolean {

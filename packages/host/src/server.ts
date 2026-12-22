@@ -2023,6 +2023,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
       .object({
         text: z.string().max(24000),
         expectedVersion: z.number().int().min(0),
+        expectedBindingId: z.string().min(1).max(200),
       })
       .strict()
       .parse(req.body);
@@ -2031,6 +2032,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
         String(req.params.id),
         body.text,
         body.expectedVersion,
+        body.expectedBindingId,
       ),
     );
   });

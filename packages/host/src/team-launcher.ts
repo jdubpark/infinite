@@ -49,7 +49,7 @@ import { automaticMergeReviewReason } from "./delivery-review.js";
 import type { TeamVerdicts } from "./team-verdicts.js";
 import { READ_POOL_LIMITS, type TeamReadPool } from "./team-read-pool.js";
 import type { SearchPins } from "./team-search-pins.js";
-import { challengerSlots, eligibleChallenger, searchPlacement } from "./team-search-placement.js";
+import { challengerSlots, eligibleChallenger, primaryPlacementReady, searchPlacement } from "./team-search-placement.js";
 import type { TeamSearchRuntime } from "./team-search-runtime.js";
 import { assertTeamExecutionIdentity } from "./team-creator.js";
 import type { StartInProject, Stored, TeamServiceOptions } from "./teams.js";
@@ -92,7 +92,7 @@ export type LauncherHost = Pick<TeamKernel, "records" | "manager" | "config" | "
   readonly intentChecks: Pick<TeamIntent, "screen" | "failed" | "context">;
   readonly verdicts: Pick<TeamVerdicts, "screen" | "failed" | "context">;
   readonly readPool: TeamReadPool;
-  readonly searchRuntime: Pick<TeamSearchRuntime, "prepareSearchPins" | "admitTaskSearch" | "refuseChallengerLaunch" | "findMemberSearch">;
+  readonly searchRuntime: Pick<TeamSearchRuntime, "prepareSearchPins" | "admitTaskSearch" | "refuseChallengerLaunch" | "findOpenMemberSearch">;
   readonly reviewFeedback: Pick<TeamReviewFeedback, "ensureLegacyPullRequestBranch">;
   readonly entryQueue: Pick<EntryIngestQueue, "add">;
   readonly startInProject: StartInProject;
@@ -510,7 +510,8 @@ export class TeamLauncher {
     this.queuePreparedMember(stored, member, promptDraft, cwd);
     if (task) { task.status = "running"; task.memberId = member.memberId; }
     onPrepared?.(member);
-    if (member.role === "implementer" && task) this.host.searchRuntime.admitTaskSearch(stored, member, task as TeamTask, { pins });
+    if (member.role === "implementer" && task && primaryPlacementReady(this.host, stored.run, member))
+      this.host.searchRuntime.admitTaskSearch(stored, member, task as TeamTask, { pins });
     this.host.event(stored, isSharedReadWorkspace(stored.run.workspace, cwd) ? `${member.title} queued in a shared read-only checkout.` : `${member.title} queued in an isolated working copy.`);
   }
   private async finishMemberWorkspace(stored: Stored, member: TeamMember, role: TeamMember["role"], cwd: string, signal: AbortSignal, promptDraft: MemberPromptSectionStore, task?: TeamTask | TeamScout, challengerOperation?: AbortSignal): Promise<PreparedWorkspace> {
@@ -721,7 +722,9 @@ export class TeamLauncher {
   private planSprite(stored: Stored, member: TeamMember, context: object, firstLaunch: boolean, note: (text: string) => void) {
     const { run } = stored, { manager, config } = this.host;
     const sprites = this.host.options?.sprites;
-    const required = searchPlacement(this.host, run, member) === "sprite";
+    const placement = searchPlacement(this.host, run, member);
+    if (placement === "waiting") throw new LaunchHeldError("Waiting for the Sprite Antigravity connector.");
+    const required = placement === "sprite";
     if (required && !firstLaunch && !member.sprite)
       throw new TeamError(409, "sprite-launch-failed", "The search member lost its Sprite placement.");
     if (!firstLaunch && (!member.sprite || member.sprite.name)) return;
@@ -894,6 +897,7 @@ export class TeamLauncher {
       } catch (error) {
         if (original) { delete member.scratchDirectory; setStoredMemberPrompt(stored, member, original); }
         if (undoSwitch()) this.host.save(stored);
+        if (error instanceof LaunchHeldError) return this.spriteHold(stored, member, error.reason);
         spriteLaunchFailure(error);
       }
       if (original || member.sprite !== previous) this.host.save(stored);

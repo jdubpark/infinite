@@ -41,7 +41,6 @@ export function searchForkRetired(
   if (!sprites) return false;
   try {
     const matches = sprites.ledger.records().filter(({ owner }) => owner.kind === "check" && owner.checkId === checkId);
-    // The host can restart before reservation. An observed fork must have its own deletion record.
     if (!matches.length) return !expected;
     const [record] = matches;
     return matches.length === 1 && record?.owner.kind === "check" && record.owner.runId === runId &&

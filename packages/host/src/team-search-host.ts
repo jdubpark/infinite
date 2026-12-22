@@ -378,7 +378,6 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
           pins = await readSearchPins(resolved, verification.workspace, commit, prefix, preparing);
           if (!stillPinned()) throw new TeamError(409, "invalid-search-pins", "The gate could not verify its pinned criterion.");
           if (sprites) {
-            // The launcher reads bundles from the original Git repository. The fork checks out the verified object ID.
             stage = "setup";
             const source = candidate?.cwd ?? workspace;
             const result = await runSpriteSearchGate({

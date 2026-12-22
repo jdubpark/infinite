@@ -19,7 +19,13 @@ function placement(host: LauncherHost, run: TeamRun, provider: Provider) {
   if (!sprites.images?.image || !sprites.plans?.save || !sprites.operations?.store?.get || !sprites.operations.launch ||
       !host.manager.withSpriteSlot || !host.manager.projectContexts?.snapshot ||
       provider === "antigravity" && !sprites.config.golden?.agy) return "unavailable";
-  return spritePlacement(sprites.config, sprites.agy?.ready() === true, run, { role: "implementer", provider }) ? "sprite" : "unavailable";
+  if (!spritePlacement(sprites.config, true, run, { role: "implementer", provider })) return "unavailable";
+  return provider === "antigravity" && !sprites.agy?.ready() ? "waiting" : "sprite";
+}
+
+export function primaryPlacementReady(host: LauncherHost, run: TeamRun, member: TeamMember) {
+  const target = placement(host, run, member.provider ?? run.provider);
+  return target !== "unavailable" && target !== "waiting";
 }
 
 export function eligibleChallenger(host: LauncherHost, run: TeamRun, profile: TeamModelProfile) {
@@ -27,7 +33,7 @@ export function eligibleChallenger(host: LauncherHost, run: TeamRun, profile: Te
   if (!agent) return false;
   try {
     const target = placement(host, run, profile.provider);
-    if (target === "unavailable") return false;
+    if (target === "unavailable" || target === "waiting") return false;
     if (target === "sprite") spriteProfile(host.config, profile.provider, profile);
     else teamModelLaunch(agent, profile);
     return true;
@@ -44,13 +50,13 @@ export function challengerSlots(host: LauncherHost, run: TeamRun, rows: Awaited<
 
 export function searchPlacement(host: LauncherHost, run: TeamRun, member: TeamMember) {
   if (member.role !== "implementer" || !run.searches?.length) return;
-  const search = host.searchRuntime.findMemberSearch(run, member.memberId, "live");
+  const search = host.searchRuntime.findOpenMemberSearch(run, member.memberId, "live");
   if (!search) return;
   if (!searchBackendMatches(host.config, host.options?.sprites, run, search))
     throw new TeamError(409, "sprite-launch-failed", "The search member's Sprite configuration changed before launch.");
   const target = placement(host, run, member.provider ?? run.provider);
   if (target === "local" && !member.sprite) return;
-  if (target === "unavailable" || member.sprite && target !== "sprite" || member.baseCommit !== search.baseCommit)
+  if (target === "unavailable" || member.sprite && target !== "sprite" && target !== "waiting" || member.baseCommit !== search.baseCommit)
     throw new TeamError(409, "sprite-launch-failed", "The search member's Sprite configuration or base commit is unavailable.");
   return target;
 }

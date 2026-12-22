@@ -43,7 +43,6 @@ export async function searchSprites(t: TestContext, f: ReturnType<typeof schedul
     if (record.owner.kind === "check") forks.push(name);
   };
 
-  // Run the production seed and collection commands against each simulated guest's repository.
   const exec = fake.api.exec.bind(fake.api), openExec = fake.api.openExec.bind(fake.api);
   fake.api.exec = async (name, request) => {
     const { argv, stdin } = request;

@@ -351,7 +351,6 @@ export class SpriteChecks {
       for (;;) {
         signal.throwIfAborted();
         step = "image";
-        // Only the disposable fork may receive an unreviewed search candidate.
         const baseCommit = input.searchBase ?? commit;
         const result = await withinHold(goldenImage(host, projectId, { cwd, baseCommit }, assertPath, prefix, imageSetup, signal));
         signal.throwIfAborted();

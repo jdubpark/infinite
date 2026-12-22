@@ -29,7 +29,7 @@ const READY_LINEUP: TeamLineup = { ...mixedLineup, evaluators: [{ id: "evaluator
 async function serve(store: EvidenceStore, config: Config): Promise<{ get: (path: string) => Promise<Response>; close: () => Promise<void> }> {
   const app = express();
   const pass: express.RequestHandler = (_req, _res, next) => next();
-  routingRoutes(app, { evidence: store, config: () => ({ agents: {}, ...config }), teams: { revokeRouting: async () => ({}) } }, pass, pass);
+  routingRoutes(app, { evidence: store, config: () => ({ ...config, agents: config.agents ?? {} }), teams: { revokeRouting: async () => ({}) } }, pass, pass);
   const server = app.listen(0, "127.0.0.1");
   await new Promise<void>(resolve => server.once("listening", () => resolve()));
   const { port } = server.address() as AddressInfo;
@@ -224,7 +224,8 @@ test("the routes pass the saved policy, the lineup, and the flags a new run pins
     const runId = randomUUID();
     const run = { id: runId, revision: 1, projectId: "rehearsal", lineup: mixedLineup, routing: pinRouting(undefined, "autonomous", mixedLineup) } as unknown as TeamRun;
     const task = { id: "task-one", title: "t", instructions: "do it", paths: ["packages/host/src/a.ts"], dependsOn: [], revision: 1, status: "pending" } as unknown as TeamTask;
-    new RoutingRecorder({ store, log: () => {} }).recordStart({ run, task, publishHeads: true, entryTools: false, featureMap: undefined, limited: new Set() });
+    new RoutingRecorder({ store, log: () => {} }).recordStart({ run, task, publishHeads: true, entryTools: false,
+      objectiveDigest: false, codeMode: false, featureMap: undefined, limited: new Set() });
     store.write(tx => {
       for (const [id, entryTools] of [["plain", false], ["tools", true]] as const) {
         tx.run("INSERT INTO configurations (config_id, provider, model, effort, prompt_version, guidance, knowledge, routing, shape, first_seen_at) VALUES (?, 'codex', ?, 'xhigh', ?, 'g', 'k', 'off', 's', ?)",

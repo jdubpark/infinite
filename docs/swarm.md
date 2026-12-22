@@ -147,7 +147,7 @@ The phone app shows the queue at `/decisions`
 "Decisions" row with a live count on the Board (hidden when the host returns
 `404` for `/api/decision-queue`). It takes answers only while its copy of the
 queue is the host's current answer. It sends team and mission answers once with
-their `requestId` and `revision`, and reuses both on retry. On the phone only
+their `requestId` and `revision`, and reuses both on retry. On this page only
 the owner answers a session permission or a destructive request. For a session
 prompt that requires input control, a tap on an answer takes free control for
 that one answer, checks the current request, sends the answer and releases

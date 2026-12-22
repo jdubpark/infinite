@@ -161,7 +161,9 @@ test("a queue card names what is asked and never hides text without a way to sho
   const title = "Do you want to proceed?";
   assert.deepEqual(promptSummary({ title, commandPanel: "claude-bash",
     detail: "Bash command\nCheck the report\n\npython3 check.py\n\nThis command requires approval" }),
-  { headline: "Check the report", body: "python3 check.py\nThis command requires approval", long: false });
+  { headline: "Check the report", body: "python3 check.py\n\nThis command requires approval", long: false });
+  assert.deepEqual(promptSummary({ title, commandPanel: "claude-bash", detail: "Bash command\nWrite the report\n\ncat > report <<EOF\nfirst\n\nEOF" }),
+    { headline: "Write the report", body: "cat > report <<EOF\nfirst", long: true });
 
   const rule = "╌".repeat(40);
   const tall = ["elif isinstance(o,list):", "  for i,v in enumerate(o[:30]):", "if isinstance(v,dict):", "print(k)", rule, "", "This command requires approval"].join("\n");

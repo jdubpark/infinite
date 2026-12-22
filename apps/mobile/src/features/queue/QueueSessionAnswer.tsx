@@ -12,7 +12,7 @@ import { useAnswer } from "../session/useAnswer";
 import { useControlSync, useSessionControl } from "../session/useSessionControl";
 import { t } from "../teams/parts";
 import { controlStep, ownerPrompt, QUEUE_SESSION_POLL_MS, type QueueDecision } from "./model";
-import { answerConfirmation, permissionChoices, sameChoices, samePrompt } from "./permissionChoices";
+import { answerConfirmation, permissionChoices, samePrompt } from "./permissionChoices";
 
 type SessionQueueDecision = Extract<QueueDecision, { kind: "session" }>;
 
@@ -45,7 +45,7 @@ export function QueueSessionAnswer({ connection, decision, permitted, online, on
   const handlers = useRef({ onClosed, onSending });
   useEffect(() => { handlers.current = { onClosed, onSending }; });
   const unconfirmed = answering.status.kind === "error" && answering.status.retry;
-  const stale = unconfirmed && sentFor !== undefined && !sameChoices(sentFor, decision.prompt);
+  const stale = unconfirmed && sentFor !== undefined && !samePrompt(sentFor, decision.prompt);
   useEffect(() => { handlers.current.onSending(sending || (unconfirmed && !stale)); }, [sending, unconfirmed, stale]);
   useEffect(() => () => handlers.current.onSending(false), []);
   useEffect(() => {

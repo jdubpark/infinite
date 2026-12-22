@@ -2,7 +2,6 @@ import { useEffect, useState } from "react";
 import { Pressable, RefreshControl, ScrollView, Text, useWindowDimensions, View } from "react-native";
 import { useRouter } from "expo-router";
 import { connectionKey, getTeamEntry, type Connection } from "../../api/client";
-import { FloatingNotice } from "../../components/FloatingNotice";
 import { GlassButton } from "../../components/Glass";
 import { Glyph } from "../../components/Icon";
 import { theme } from "../../theme";
@@ -75,7 +74,7 @@ export function TeamBoardScreen({ connection, id }: { connection: Connection; id
     </View>
     <ScrollView style={s.fill} contentContainerStyle={s.content}
       refreshControl={<RefreshControl refreshing={board.refreshing} onRefresh={board.refresh} tintColor={theme.colors.forest} colors={[theme.colors.forest]} />}>
-      {!team ? <Text style={s.empty}>{board.stale ? "Can't reach this machine." : "Reading the team…"}</Text> : <>
+      {!team ? <Text style={s.empty}>{board.stale ? "Can't reach this machine." : "Loading team…"}</Text> : <>
         <View style={s.summary}>
           <View style={s.toolbar}>
             <View style={s.taskMain}>
@@ -118,7 +117,8 @@ export function TeamBoardScreen({ connection, id }: { connection: Connection; id
         {tasks.map(task => <View key={task.key} accessible accessibilityLabel={[task.title, task.status, task.owner?.name].filter(Boolean).join(", ")} style={s.task}>
           <SwarmIcon name={TASK_ICON[task.tone]} color={toneColor(task.tone)} />
           <View style={s.taskMain}>
-            <Text style={s.taskTitle} numberOfLines={2}>{task.tone === "blocked" ? <Text style={s.hotText}>{task.status} · </Text> : null}{task.title}</Text>
+            <Text style={s.taskTitle} numberOfLines={2}>{task.title}</Text>
+            <Text style={[s.rowDetail, task.tone === "blocked" && s.hotText]}>{task.status}</Text>
           </View>
           {task.owner ? <Text style={s.taskOwner} numberOfLines={1}>{task.owner.name}</Text> : null}
         </View>)}
@@ -130,7 +130,7 @@ export function TeamBoardScreen({ connection, id }: { connection: Connection; id
         <FeedNote text={board.notes.agents} />
         {monkeys.length ? <Roster monkeys={monkeys} width={Math.max(120, width - 32)} onPress={pressMonkey} />
           : board.notes.agents || board.stale ? null
-            : <Text style={s.aside}>{board.loaded ? "This team has no live agents." : "Reading agent states…"}</Text>}
+            : <Text style={s.aside}>{board.loaded ? "No live agents." : "Reading agent states…"}</Text>}
 
         <View style={s.postsHeader}>
           <Text style={s.headingTitle} accessibilityRole="header">Posts</Text>
@@ -141,9 +141,9 @@ export function TeamBoardScreen({ connection, id }: { connection: Connection; id
           </Pressable> : null}
         </View>
         <FeedNote text={board.notes.posts} />
-        {board.entries === null ? <Text style={s.aside}>This host does not share team posts with the phone.</Text> : null}
+        {board.entries === null ? <Text style={s.aside}>This host does not share team posts.</Text> : null}
         {board.entries === undefined && !board.notes.posts ? <Text style={s.aside}>Reading posts…</Text> : null}
-        {board.entries && !posts.length && !board.notes.posts && !board.stale ? <Text style={s.aside}>No posts recorded for this team.</Text> : null}
+        {board.entries && !posts.length && !board.notes.posts && !board.stale ? <Text style={s.aside}>No posts recorded.</Text> : null}
         {shown.map(item => {
           const message = item.key === activeKey ? boardMessage(item, loadedDetail?.body) : undefined;
           return <View key={item.key}>
@@ -175,7 +175,6 @@ export function TeamBoardScreen({ connection, id }: { connection: Connection; id
         })}
       </>}
     </ScrollView>
-    <FloatingNotice position="top" offset={54} message={board.stale && team ? "Offline · showing the last received team." : null} />
     <MonkeySheet monkey={selected} onClose={() => setSelectedKey("")} onOpenSession={openSession} />
   </View>;
 }

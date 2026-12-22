@@ -45,7 +45,7 @@ function RepositorySections({ connection, workspaceId, repo, brief, componentMap
   return <View style={s.repo}>
     {showName ? <Text style={s.repoName}>{repo.name}</Text> : null}
 
-    <Section title="What this workspace is" evidence={briefEvidence ?? (fallback ? evidenceLabel(fallback.head, fallback.generatedAt) : NOT_OBSERVED)}>
+    <Section title="Overview" evidence={briefEvidence ?? (fallback ? evidenceLabel(fallback.head, fallback.generatedAt) : NOT_OBSERVED)}>
       <Text selectable style={s.body}>{summary ?? "No explanation yet. The first observation runs within a few minutes of enrollment."}</Text>
     </Section>
     {brief?.state === "stale" ? <Text style={s.note}>Explanation is from an earlier commit; a refresh will update it.</Text> : null}
@@ -93,7 +93,7 @@ function Changes({ base, connection, repo, brief, artifacts, offline, evidence }
     {claims.map((claim, index) => <Claim key={`change-${index}`} text={claim.text} citations={claim.citations} meta={brief ? `Generated ${date(brief.generatedAt)}` : undefined} />)}
     {[...artifacts, ...earlier].map(artifact => <ArtifactRow key={artifact.id} artifact={artifact} />)}
     {empty && next === undefined ? <Text style={s.note}>Nothing recorded since the first observation.</Text> : null}
-    {next !== null ? <Pressable accessibilityRole="button" disabled={busy || offline} onPress={() => void loadEarlier()} style={[s.button, (busy || offline) && s.disabled]}>
+    {next !== null ? <Pressable accessibilityRole="button" accessibilityState={{ disabled: busy || offline }} disabled={busy || offline} onPress={() => void loadEarlier()} style={[s.button, (busy || offline) && s.disabled]}>
       <Text style={s.buttonText}>{busy ? "Loading…" : "Show earlier briefs"}</Text>
     </Pressable> : <Text style={s.note}>No earlier briefs.</Text>}
     {error ? <Text accessibilityRole="alert" style={s.error}>{error}</Text> : null}
@@ -162,7 +162,7 @@ function Planned({ base, connection, repo, offline, evidence }: { base: string; 
         <Text style={s.rowTitle}>{plan.title}</Text>
         <Text style={s.meta}>{plan.status} · recorded {date(plan.updatedAt)}</Text>
         <Text selectable style={s.body}>{text}</Text>
-        {plan.excerpt && full[plan.workId] === undefined ? <Pressable accessibilityRole="button" disabled={busy === plan.workId || offline} onPress={() => void readFull(plan)} style={[s.button, (busy === plan.workId || offline) && s.disabled]}>
+        {plan.excerpt && full[plan.workId] === undefined ? <Pressable accessibilityRole="button" accessibilityState={{ disabled: busy === plan.workId || offline }} disabled={busy === plan.workId || offline} onPress={() => void readFull(plan)} style={[s.button, (busy === plan.workId || offline) && s.disabled]}>
           <Text style={s.buttonText}>{busy === plan.workId ? "Loading…" : "Read the full request"}</Text>
         </Pressable> : null}
       </View>;
@@ -216,21 +216,21 @@ function relative(value: string) {
 const s = StyleSheet.create({
   stack: { gap: 16 },
   repo: { gap: 14 },
-  repoName: { fontSize: 17, fontWeight: "700", color: theme.colors.ink },
-  section: { gap: 8, paddingBottom: 12, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
-  sectionTitle: { fontSize: 14, lineHeight: 20, fontWeight: "700", color: theme.colors.ink },
-  body: { fontSize: 13, lineHeight: 19, color: theme.colors.ink, flexShrink: 1 },
-  meta: { fontSize: 11, lineHeight: 16, color: theme.colors.mutedInk },
-  note: { fontSize: 12, lineHeight: 18, color: theme.colors.mutedInk },
-  evidence: { fontSize: 11, lineHeight: 16, color: theme.colors.secondaryInk, paddingLeft: 8 },
+  repoName: { fontSize: 18, fontWeight: "700", color: theme.colors.ink },
+  section: { gap: 8, paddingBottom: 16, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
+  sectionTitle: { fontSize: 17, lineHeight: 24, fontWeight: "700", color: theme.colors.ink },
+  body: { fontSize: 15, lineHeight: 22, color: theme.colors.ink, flexShrink: 1 },
+  meta: { fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk },
+  note: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk },
+  evidence: { fontSize: 13, lineHeight: 18, color: theme.colors.secondaryInk, paddingLeft: 8 },
   claim: { gap: 3 },
-  label: { fontSize: 11, lineHeight: 16, fontWeight: "700", color: theme.colors.secondaryInk },
+  label: { fontSize: 13, lineHeight: 18, fontWeight: "700", color: theme.colors.secondaryInk },
   review: { gap: 5, paddingVertical: 7, borderTopWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
   row: { gap: 5, paddingVertical: 8, borderTopWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
-  rowTitle: { fontSize: 14, lineHeight: 19, fontWeight: "600", color: theme.colors.ink },
-  notice: { fontSize: 12, lineHeight: 18, color: theme.colors.warningInk, backgroundColor: theme.colors.warningSurface, padding: 9, borderRadius: theme.radius.card },
-  button: { alignSelf: "flex-start", minHeight: 34, justifyContent: "center", paddingHorizontal: 12, borderRadius: theme.radius.capsule, backgroundColor: theme.colors.secondarySurface },
+  rowTitle: { fontSize: 15, lineHeight: 21, fontWeight: "600", color: theme.colors.ink },
+  notice: { fontSize: 13, lineHeight: 19, color: theme.colors.warningInk, backgroundColor: theme.colors.warningSurface, padding: 9, borderRadius: theme.radius.card },
+  button: { alignSelf: "flex-start", minHeight: 48, justifyContent: "center", paddingHorizontal: 12, borderRadius: theme.radius.capsule, backgroundColor: theme.colors.secondarySurface },
   buttonText: { fontSize: 12, fontWeight: "600", color: theme.colors.forest },
   disabled: { opacity: 0.5 },
-  error: { fontSize: 12, lineHeight: 18, color: theme.colors.error },
+  error: { fontSize: 13, lineHeight: 19, color: theme.colors.error },
 });

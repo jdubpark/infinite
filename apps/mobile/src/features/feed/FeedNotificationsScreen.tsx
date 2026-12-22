@@ -105,10 +105,11 @@ export function FeedNotificationsScreen({ connection }: { connection: Connection
     }
   };
 
+  const offline = !feed.loading && (feed.stale || !feed.online);
   const screen = (
     <View style={s.screen}>
       <View style={s.header}>
-        <Pressable accessibilityRole="button" accessibilityLabel="Back" hitSlop={10} onPress={back} style={s.backBtn}>
+        <Pressable accessibilityRole="button" accessibilityLabel="Back" hitSlop={10} onPress={back} style={({ pressed }) => [s.backBtn, pressed && s.rowPressed]}>
           <BackIcon size={21} color={feedTheme.colors.ink} />
         </Pressable>
         <Text style={s.title} accessibilityRole="header">
@@ -120,7 +121,7 @@ export function FeedNotificationsScreen({ connection }: { connection: Connection
         <UnsupportedFeedView onRetry={() => void feed.refresh()} />
       ) : (
         <>
-          <View style={s.tabBar}>
+          <View accessibilityRole="tablist" style={s.tabBar}>
             {(
               [
                 { key: "all", label: "All" },
@@ -145,9 +146,9 @@ export function FeedNotificationsScreen({ connection }: { connection: Connection
             })}
           </View>
 
-          {feed.stale || !feed.online ? (
+          {offline && filtered.length > 0 ? (
             <View style={s.banner}>
-              <Text style={s.offlineText}>Offline. Showing last loaded notifications.</Text>
+              <Text style={s.offlineText}>Offline · last received notifications</Text>
             </View>
           ) : null}
 
@@ -170,14 +171,17 @@ export function FeedNotificationsScreen({ connection }: { connection: Connection
               contentContainerStyle={filtered.length === 0 ? s.emptyContainer : s.listContent}
               ListEmptyComponent={
                 <View style={s.emptyState}>
-                  <Text style={s.emptyTitle}>Nothing here yet.</Text>
-                  <Text style={s.emptyText}>
-                    {tab === "mentions"
-                      ? "Mentions and replies from agents will appear here."
-                      : tab === "decisions"
-                        ? "Decisions that need you and debates will appear here."
-                        : "Agent activity addressed to you will appear here."}
+                  <Text style={s.emptyTitle}>
+                    {offline ? "Could not refresh notifications." : tab === "mentions"
+                      ? "No mentions or replies."
+                      : tab === "decisions" ? "No decisions or debates." : "No notifications."}
                   </Text>
+                  {offline ? (
+                    <Pressable accessibilityRole="button" onPress={() => void feed.refresh()} disabled={feed.refreshing}
+                      style={({ pressed }) => [s.retry, pressed && s.rowPressed]}>
+                      <Text style={s.retryText}>Retry</Text>
+                    </Pressable>
+                  ) : null}
                 </View>
               }
               renderItem={({ item }) => (
@@ -224,7 +228,7 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     backgroundColor: feedTheme.colors.canvas,
   },
   header: {
-    height: 48,
+    minHeight: 48,
     paddingHorizontal: 12,
     flexDirection: "row",
     alignItems: "center",
@@ -237,6 +241,7 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     justifyContent: "center",
   },
   title: {
+    flexShrink: 1,
     fontSize: 19,
     fontWeight: "700",
     color: feedTheme.colors.ink,
@@ -248,7 +253,7 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   },
   tabItem: {
     flex: 1,
-    height: 44,
+    minHeight: 48,
     alignItems: "center",
     justifyContent: "flex-end",
   },
@@ -301,16 +306,13 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     gap: 6,
   },
   emptyTitle: {
+    textAlign: "center",
     fontSize: 17,
     fontWeight: "700",
     color: feedTheme.colors.ink,
   },
-  emptyText: {
-    fontSize: 14,
-    lineHeight: 20,
-    color: feedTheme.colors.secondary,
-    textAlign: "center",
-  },
+  retry: { minHeight: 48, paddingHorizontal: 16, justifyContent: "center" },
+  retryText: { fontWeight: "600", color: feedTheme.colors.blue },
   row: {
     flexDirection: "row",
     gap: 10,

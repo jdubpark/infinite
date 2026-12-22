@@ -79,8 +79,8 @@ export function DecisionCard({
     </View>
   );
   return (
-    <View style={choices ? s.quickCard : s.card}>
-      <Text style={s.kicker}>
+    <View style={queue || choices ? s.quickCard : s.card}>
+      <Text style={s.promptType}>
         {prompt.kind === "question"
           ? "Question"
           : prompt.kind === "elicitation"
@@ -103,9 +103,8 @@ export function DecisionCard({
         <>
           <Text style={s.hint}>
             {backend === "cmux" ? "Answer this prompt in native cmux on the machine." : prompt.multiSelect
-              ? "This question allows several answers."
-              : "The dialog has not been read from the screen yet."}
-            {backend !== "cmux" ? " Open the terminal to answer." : ""}
+              ? "Select multiple answers in the terminal."
+              : !prompt.hash ? "Waiting for the prompt on screen." : "Answer in the terminal."}
           </Text>
           {backend !== "cmux" ? <Button compact glyph="terminal" title="Open terminal" secondary onPress={onOpenTerminal} /> : null}
           {statusLine}
@@ -218,7 +217,7 @@ const s = StyleSheet.create({
     gap: 8,
   },
   quickCard: { gap: 8 },
-  kicker: { fontSize: 12, color: theme.colors.warningInk, fontWeight: "700" },
+  promptType: { fontSize: 12, color: theme.colors.warningInk, fontWeight: "700" },
   title: { fontSize: 15, lineHeight: 21, fontWeight: "600", color: theme.colors.ink },
   detail: {
     fontFamily: theme.mono,
@@ -233,7 +232,7 @@ const s = StyleSheet.create({
   hint: { fontSize: 13, color: theme.colors.mutedInk, lineHeight: 20 },
   options: { gap: 6, marginTop: 2 },
   option: {
-    minHeight: 46,
+    minHeight: 48,
     justifyContent: "center",
     paddingHorizontal: 16,
     paddingVertical: 9,
@@ -252,7 +251,7 @@ const s = StyleSheet.create({
   quickOptions: { flexDirection: "row", gap: 8 },
   quickOption: { flex: 1, alignItems: "center" },
   quickText: { textAlign: "center", fontWeight: "600" },
-  moreOptions: { minHeight: 44, minWidth: 44, flexDirection: "row", alignItems: "center", gap: 6 },
+  moreOptions: { minHeight: 48, minWidth: 48, flexDirection: "row", alignItems: "center", gap: 6 },
   moreText: { fontSize: 13, fontWeight: "600", color: theme.colors.mutedInk },
   claimText: { fontSize: 13, fontWeight: "600", color: theme.colors.forest },
   dim: { opacity: 0.5 },
@@ -269,12 +268,12 @@ const s = StyleSheet.create({
     backgroundColor: theme.colors.white,
   },
   status: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk },
-  statusSlot: { height: 30, justifyContent: "center" },
+  statusSlot: { minHeight: 30, justifyContent: "center" },
   queueStatusSlot: { minHeight: 30, justifyContent: "center", gap: 4 },
   statusActions: { flexDirection: "row", alignItems: "center", gap: 6 },
   statusText: { flex: 1 },
   statusWarn: { fontSize: 13, lineHeight: 19, color: theme.colors.warningInk },
-  retry: { height: 26, minWidth: 52, alignItems: "center", justifyContent: "center", borderRadius: 13, backgroundColor: theme.colors.secondarySurface },
-  queueRetry: { height: 44, minWidth: 64, borderRadius: 22 },
+  retry: { minHeight: 26, minWidth: 52, alignItems: "center", justifyContent: "center", borderRadius: 13, backgroundColor: theme.colors.secondarySurface },
+  queueRetry: { minHeight: 48, minWidth: 64, borderRadius: 22 },
   retryText: { fontSize: 12, fontWeight: "600", color: theme.colors.forest },
 });

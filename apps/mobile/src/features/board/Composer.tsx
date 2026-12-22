@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ActivityIndicator, Keyboard, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import { Keyboard, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import * as Crypto from "expo-crypto";
 import * as SecureStore from "expo-secure-store";
@@ -88,7 +88,7 @@ export function Composer({ connection, groups, items, suggestions, owner, onCrea
 
   return <>
     <View style={s.floating}>
-      <GlassButton glyph="plus" label={pending ? "New work, request pending" : state.message ? "New work, review request" : "New work"}
+      <GlassButton glyph="plus" label={pending ? "New mission, request pending" : state.message ? "New mission, review request" : "New mission"}
         primary size={56} onPress={() => setOpen(true)} />
       {pending || state.message ? <View pointerEvents="none" style={s.requestDot} /> : null}
     </View>
@@ -98,48 +98,43 @@ export function Composer({ connection, groups, items, suggestions, owner, onCrea
         <Pressable accessible={false} style={s.scrim} onPress={close} />
         <KeyboardAvoidingView pointerEvents="box-none" behavior={Platform.OS === "ios" ? "padding" : "height"} style={s.overlay}>
           <View pointerEvents="box-none" style={[s.center, { paddingTop: insets.top + 16, paddingBottom: insets.bottom + 16,
-            paddingLeft: insets.left + 20, paddingRight: insets.right + 20 }]}>
+            paddingLeft: insets.left + 16, paddingRight: insets.right + 16 }]}>
             <View accessibilityViewIsModal onAccessibilityEscape={close} style={s.dialog}>
               <View style={s.heading}>
-                {pickerOpen ? <GlassButton glyph="back" label="Back to new work" onPress={() => setPickerOpen(false)} /> : null}
-                <Text accessibilityRole="header" style={s.title}>{pickerOpen ? "Choose workspace" : "New work"}</Text>
-                <GlassButton glyph="close" label="Close new work" onPress={close} />
+                {pickerOpen ? <GlassButton glyph="back" label="Back to new mission" onPress={() => setPickerOpen(false)} /> : null}
+                <Text accessibilityRole="header" style={s.title}>{pickerOpen ? "Choose project" : "New mission"}</Text>
+                <GlassButton glyph="close" label="Close new mission" onPress={close} />
               </View>
               {pickerOpen ? <ScrollView style={s.scroll} keyboardShouldPersistTaps="handled">
-                {visible.map(group => <SheetRow key={group.id} selected={group.id === selected?.id} glyph="target" label={group.name}
+                {!visible.length ? <Text style={s.pickerNote}>No visible projects.</Text> : null}
+                {visible.map(group => <SheetRow key={group.id} selected={group.id === selected?.id} glyph="folder" label={group.name}
                   detail={groupActivity(items, group.id)} onPress={() => choose(group)} />)}
                 {owner ? suggestions.map(suggestion => <CombineRow key={suggestion.groupIds.join("+")} connection={connection}
                   suggestion={suggestion} groups={groups} onCombined={() => { setPickerMessage(null); onChanged(); }}
                   onError={setPickerMessage} />) : null}
                 {pickerMessage ? <Text accessibilityLiveRegion="polite" style={s.pickerMessage}>{pickerMessage}</Text> : null}
-                <SheetRow glyph="forward" label="Manage workspaces" onPress={() => { close(); onManage(); }} />
+                <SheetRow glyph="settings" label="Manage projects" onPress={() => { close(); onManage(); }} />
               </ScrollView> : <ScrollView style={s.scroll} contentContainerStyle={s.form} keyboardShouldPersistTaps="handled">
                 <View style={s.field}>
-                  <Text style={s.label}>Workspace</Text>
-                  <Pressable accessibilityRole="button" accessibilityLabel={`Choose workspace, ${selected?.name ?? "none selected"}`}
+                  <Text style={s.label}>Project</Text>
+                  <Pressable accessibilityRole="button" accessibilityLabel={`Choose project, ${selected?.name ?? "none selected"}`}
                     accessibilityState={{ disabled: busy || Boolean(pending) }} disabled={busy || Boolean(pending)}
                     onPress={() => { Keyboard.dismiss(); setPickerOpen(true); }}
                     style={({ pressed }) => [s.workspace, (pressed || busy || pending) && s.dim]}>
-                    <Glyph name="target" size={20} color={theme.colors.secondaryInk} />
-                    <Text style={s.workspaceName}>{selected?.name ?? (groups.length ? "No visible workspaces" : "Choose a workspace")}</Text>
+                    <Glyph name="folder" size={20} color={theme.colors.secondaryInk} />
+                    <Text style={s.workspaceName}>{selected?.name ?? (pending ? "Project unavailable" : groups.length ? "No visible projects" : "Choose a project")}</Text>
                     <Glyph name="down" size={14} color={theme.colors.mutedInk} />
                   </Pressable>
                 </View>
                 <View style={s.field}>
-                  <Text style={s.label}>Prompt</Text>
+                  <Text style={s.label}>Objective</Text>
                   <TextInput accessibilityLabel="Mission objective" value={pending?.objective ?? objective} onChangeText={setObjective}
                     placeholder="What should we work on?" placeholderTextColor={theme.colors.placeholder}
                     multiline maxLength={24000} editable={!busy && !pending} style={s.input} textAlignVertical="top" />
                 </View>
-                <View style={s.actions}>
-                  {state.message ? <Text accessibilityLiveRegion="polite" style={s.message}>{state.message}</Text> : null}
-                  {pending && !busy ? <Button compact secondary title="Retry" onPress={() => void transmit(pending)} /> :
-                    <Pressable accessibilityRole="button" accessibilityLabel={busy ? "Sending mission" : "Send mission"}
-                      accessibilityState={{ disabled: sendDisabled, busy }} disabled={sendDisabled} onPress={submit}
-                      style={({ pressed }) => [s.send, (pressed || sendDisabled) && s.dim]}>
-                      {busy ? <ActivityIndicator size="small" color={theme.colors.white} /> : <Glyph name="send" size={20} color={theme.colors.white} />}
-                    </Pressable>}
-                </View>
+                {state.message ? <Text accessibilityLiveRegion="polite" style={s.message}>{state.message}</Text> : null}
+                {pending && !busy ? <Button title="Retry" onPress={() => void transmit(pending)} /> :
+                  <Button glyph="send" title={busy ? "Sending…" : "Start mission"} busy={busy} disabled={sendDisabled} onPress={submit} />}
               </ScrollView>}
             </View>
           </View>
@@ -150,7 +145,7 @@ export function Composer({ connection, groups, items, suggestions, owner, onCrea
 }
 
 const s = StyleSheet.create({
-  floating: { position: "absolute", right: 20, bottom: 16 },
+  floating: { position: "absolute", right: 16, bottom: 16 },
   requestDot: { position: "absolute", top: 0, right: 0, width: 12, height: 12, borderRadius: 6, backgroundColor: theme.colors.warningInk, borderWidth: 2, borderColor: theme.colors.paper },
   overlay: { flex: 1 },
   scrim: { position: "absolute", top: 0, right: 0, bottom: 0, left: 0, backgroundColor: theme.colors.scrim },
@@ -161,14 +156,13 @@ const s = StyleSheet.create({
   scroll: { flexShrink: 1 },
   form: { gap: 16 },
   field: { gap: 8 },
-  label: { fontSize: 13, fontWeight: "600", color: theme.colors.mutedInk },
+  label: { fontSize: 13, fontWeight: "600", color: theme.colors.ink },
   workspace: { flexDirection: "row", alignItems: "center", gap: 10, minHeight: 52, padding: 12, borderRadius: theme.radius.panel, backgroundColor: theme.colors.secondarySurface },
   workspaceName: { flex: 1, fontSize: 15, fontWeight: "500", color: theme.colors.ink },
   input: { minHeight: 112, maxHeight: 176, padding: 12, borderRadius: theme.radius.panel, borderWidth: 1, borderColor: theme.colors.fieldRule,
     backgroundColor: theme.colors.white, fontSize: 15, lineHeight: 21, color: theme.colors.ink },
-  send: { width: 48, height: 48, borderRadius: 24, alignItems: "center", justifyContent: "center", backgroundColor: theme.colors.forest },
   dim: { opacity: 0.45 },
-  actions: { flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 8, paddingHorizontal: 6 },
-  message: { flex: 1, color: theme.colors.mutedInk, fontSize: 12, lineHeight: 17 },
+  message: { color: theme.colors.warningInk, fontSize: 13, lineHeight: 18 },
   pickerMessage: { marginVertical: 8, paddingHorizontal: 10, fontSize: 12, lineHeight: 17, color: theme.colors.error },
+  pickerNote: { marginVertical: 8, fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk },
 });

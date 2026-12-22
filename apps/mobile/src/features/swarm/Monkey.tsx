@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Pressable, ScrollView, Text, View } from "react-native";
 import type { AgentState } from "@infinite/attention/swarm";
 import { Glyph } from "../../components/Icon";
 import { Sheet, SheetRow } from "../../components/Glass";
@@ -52,12 +52,12 @@ export function Roster({ monkeys, width, onPress }: { monkeys: readonly Monkey[]
 export function MonkeySheet({ monkey, onClose, onOpenSession }: { monkey: Monkey | undefined; onClose: () => void; onOpenSession: (sessionId: string) => void }) {
   const sessionId = monkey?.agent.sessionId;
   return <Sheet visible={Boolean(monkey)} onClose={onClose} title={monkey ? monkey.name : ""}>
-    {monkey ? <>
+    {monkey ? <ScrollView style={sheetStyles.scroll}>
       {monkeyFacts(monkey).map(fact => <View key={fact.label} accessible style={sheetStyles.fact}>
         <Text style={sheetStyles.factLabel}>{fact.label}</Text>
         <Text style={sheetStyles.factValue}>{fact.value}</Text>
       </View>)}
       {sessionId ? <SheetRow icon={<SwarmIcon name="solo" color={theme.colors.ink} />} label="Open session" onPress={() => onOpenSession(sessionId)} /> : null}
-    </> : null}
+    </ScrollView> : null}
   </Sheet>;
 }

@@ -5,6 +5,7 @@ import type { BehaviorCheckResult, BehaviorModel, BehaviorPropertyResult, Behavi
 import { ApiError, api, type Connection } from "../../api/client";
 import { Button } from "../../components/Button";
 import { Segmented, type SegmentOption } from "../../components/Glass";
+import { Glyph } from "../../components/Icon";
 import { theme } from "../../theme";
 
 type ModelSide = "current" | "planned";
@@ -269,7 +270,7 @@ function ModelDiagram({ model, check, activeState, activeTransition, focusedStat
       <Pressable accessibilityRole="button" accessibilityLabel={`${edge.from} to ${edge.to}, ${edge.label}`} accessibilityState={{ selected: edge.id === activeTransition }} onPress={() => focusedTransition(edge.id)}>
         <View style={b.edgeGraph}>
           <Text numberOfLines={2} style={b.edgeNode}>{model.states.find(state => state.id === edge.from)?.label ?? edge.from}</Text>
-          <View style={b.arrowArea}><Text numberOfLines={1} style={b.edgeLabel}>{edge.label || edge.event}</Text><Text style={b.arrow}>→</Text></View>
+          <View style={b.arrowArea}><Text numberOfLines={1} style={b.edgeLabel}>{edge.label || edge.event}</Text><Glyph name="forward" size={15} color={theme.colors.forest} /></View>
           <Text numberOfLines={2} style={b.edgeNode}>{model.states.find(state => state.id === edge.to)?.label ?? edge.to}</Text>
         </View>
         <Text style={b.meta}>{edge.id} · {edge.actor} · {edge.event} · guard {JSON.stringify(edge.guard)}</Text>
@@ -287,7 +288,8 @@ function EvidenceDisclosure({ label, sources }: { label: string; sources: string
   const [expanded, setExpanded] = useState(false);
   if (!sources.length) return null;
   return <View>
-    <Pressable accessibilityRole="button" accessibilityState={{ expanded }} onPress={() => setExpanded(value => !value)}>
+    <Pressable accessibilityRole="button" accessibilityState={{ expanded }} onPress={() => setExpanded(value => !value)} style={b.evidenceToggle}>
+      <Glyph name={expanded ? "down" : "forward"} size={13} color={theme.colors.mutedInk} />
       <Text style={b.meta}>{expanded ? "Hide" : "Show"} {label.toLowerCase()} · {sources.length}</Text>
     </Pressable>
     {expanded ? sources.map((source, index) => <Text selectable key={index} style={b.evidence}>{source}</Text>) : null}
@@ -324,10 +326,10 @@ function statusLabel(status: KnowledgeBehavior["status"]): string {
 }
 
 const b = StyleSheet.create({
-  section: { gap: 10, paddingTop: 8 }, headingRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" }, heading: { fontSize: 15, lineHeight: 21, fontWeight: "700", color: theme.colors.secondaryInk },
-  choices: { alignItems: "center", gap: 6, paddingVertical: 2 }, choice: { minHeight: 36, justifyContent: "center", paddingHorizontal: 10, borderRadius: theme.radius.card, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.fieldRule, backgroundColor: theme.colors.white }, choiceSelected: { borderColor: theme.colors.forest, backgroundColor: theme.colors.secondarySurface }, choiceText: { fontSize: 11, color: theme.colors.ink }, choiceTextSelected: { color: theme.colors.forest, fontWeight: "700" },
-  card: { gap: 7, padding: 12, borderRadius: theme.radius.card, backgroundColor: theme.colors.white, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule }, label: { fontSize: 11, lineHeight: 16, fontWeight: "700", color: theme.colors.secondaryInk }, title: { fontSize: 13, lineHeight: 18, fontWeight: "700", color: theme.colors.ink }, body: { fontSize: 12, lineHeight: 18, color: theme.colors.ink }, note: { fontSize: 11, lineHeight: 16, color: theme.colors.mutedInk }, meta: { fontSize: 10, lineHeight: 15, color: theme.colors.mutedInk }, evidence: { fontSize: 10, lineHeight: 15, color: theme.colors.secondaryInk },
+  section: { gap: 10, paddingTop: 8 }, headingRow: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between" }, heading: { fontSize: 15, lineHeight: 21, fontWeight: "700", color: theme.colors.secondaryInk },
+  choices: { alignItems: "center", gap: 6, paddingVertical: 2 }, choice: { minHeight: 48, justifyContent: "center", paddingHorizontal: 10, borderRadius: theme.radius.card, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.fieldRule, backgroundColor: theme.colors.white }, choiceSelected: { borderColor: theme.colors.forest, backgroundColor: theme.colors.secondarySurface }, choiceText: { fontSize: 13, color: theme.colors.ink }, choiceTextSelected: { color: theme.colors.forest, fontWeight: "700" },
+  card: { gap: 8, paddingVertical: 12, borderTopWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule }, label: { fontSize: 13, lineHeight: 19, fontWeight: "700", color: theme.colors.secondaryInk }, title: { fontSize: 15, lineHeight: 21, fontWeight: "700", color: theme.colors.ink }, body: { fontSize: 15, lineHeight: 22, color: theme.colors.ink }, note: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk }, meta: { flexShrink: 1, fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk }, evidence: { fontSize: 12, lineHeight: 18, color: theme.colors.secondaryInk },
   sides: { alignSelf: "flex-start" }, actions: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }, warning: { gap: 4, padding: 9, borderRadius: theme.radius.card, backgroundColor: theme.colors.warningSurface }, notice: { padding: 9, borderRadius: theme.radius.card, backgroundColor: theme.colors.secondarySurface },
-  nodes: { flexDirection: "row", flexWrap: "wrap", gap: 7 }, node: { minWidth: 110, maxWidth: "100%", flexGrow: 1, gap: 3, alignItems: "center", paddingHorizontal: 9, paddingVertical: 8, borderRadius: theme.radius.card, borderWidth: 1, borderColor: theme.colors.fieldRule, backgroundColor: theme.colors.secondarySurface }, initialNode: { borderColor: theme.colors.forest }, activeNode: { borderColor: theme.colors.forest, backgroundColor: theme.colors.warningSurface }, nodeText: { fontSize: 11, lineHeight: 15, fontWeight: "700", color: theme.colors.ink, textAlign: "center" },
-  edge: { gap: 5, padding: 8, borderRadius: theme.radius.card, backgroundColor: theme.colors.secondarySurface, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule }, activeEdge: { borderColor: theme.colors.forest, backgroundColor: theme.colors.warningSurface }, edgeGraph: { flexDirection: "row", alignItems: "center", gap: 4 }, edgeNode: { flex: 1, minHeight: 34, textAlignVertical: "center", textAlign: "center", paddingHorizontal: 5, paddingVertical: 4, borderWidth: 1, borderColor: theme.colors.fieldRule, borderRadius: theme.radius.card, color: theme.colors.ink, fontSize: 10, fontWeight: "600" }, arrowArea: { minWidth: 48, alignItems: "center", justifyContent: "center" }, edgeLabel: { maxWidth: 88, fontSize: 8, color: theme.colors.secondaryInk }, arrow: { color: theme.colors.forest, fontSize: 17, lineHeight: 18, fontWeight: "700" },
+  nodes: { flexDirection: "row", flexWrap: "wrap", gap: 7 }, node: { minHeight: 48, minWidth: 110, maxWidth: "100%", flexGrow: 1, gap: 3, alignItems: "center", paddingHorizontal: 9, paddingVertical: 8, borderRadius: theme.radius.card, borderWidth: 1, borderColor: theme.colors.fieldRule, backgroundColor: theme.colors.secondarySurface }, initialNode: { borderColor: theme.colors.forest }, activeNode: { borderColor: theme.colors.forest, backgroundColor: theme.colors.warningSurface }, nodeText: { fontSize: 13, lineHeight: 18, fontWeight: "700", color: theme.colors.ink, textAlign: "center" },
+  edge: { gap: 5, padding: 8, borderRadius: theme.radius.card, backgroundColor: theme.colors.secondarySurface, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule }, activeEdge: { borderColor: theme.colors.forest, backgroundColor: theme.colors.warningSurface }, edgeGraph: { flexDirection: "row", alignItems: "center", gap: 4 }, edgeNode: { flex: 1, minHeight: 48, textAlignVertical: "center", textAlign: "center", paddingHorizontal: 5, paddingVertical: 4, borderWidth: 1, borderColor: theme.colors.fieldRule, borderRadius: theme.radius.card, color: theme.colors.ink, fontSize: 12, fontWeight: "600" }, arrowArea: { minWidth: 48, alignItems: "center", justifyContent: "center" }, edgeLabel: { maxWidth: 88, fontSize: 11, color: theme.colors.secondaryInk }, evidenceToggle: { flexDirection: "row", gap: 8, minHeight: 48, alignItems: "center" },
 });

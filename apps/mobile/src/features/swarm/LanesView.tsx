@@ -19,7 +19,7 @@ export function ViewSwitch({ value, onChange }: { value: SwarmViewName; onChange
     {VIEWS.map(view => {
       const selected = view.value === value;
       return <Pressable key={view.value} accessibilityRole="tab" accessibilityState={{ selected }} accessibilityLabel={`${view.label} view`}
-        onPress={() => onChange(view.value)} style={[s.switchItem, selected && s.switchOn]}>
+        onPress={() => onChange(view.value)} style={({ pressed }) => [s.switchItem, selected && s.switchOn, pressed && s.pressed]}>
         <SwarmIcon name={view.value} size={22} color={selected ? palette.ink : palette.mutedInk} />
       </Pressable>;
     })}

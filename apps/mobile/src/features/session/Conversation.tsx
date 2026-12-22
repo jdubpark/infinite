@@ -37,7 +37,7 @@ export function Conversation({ connection, id, onStaleChange }: { connection: Co
   });
   useEffect(() => { onStaleChange?.(stale); }, [onStaleChange, stale]);
   return <View style={s.list}>
-    <Text style={s.note}>{data?.source === "recording" ? "From the recording · full output in Terminal" : "Provider conversation"}</Text>
+    {data ? <Text style={s.note}>{data.source === "recording" ? "From the recording · full output in Terminal" : "Provider conversation"}</Text> : null}
     {data?.messages.map(message => {
       const mine = message.role === "user";
       const who = message.toolName || (message.role === "assistant" ? "Agent" : mine ? "You" : message.role);
@@ -50,10 +50,10 @@ export function Conversation({ connection, id, onStaleChange }: { connection: Co
   </View>;
 }
 const s = StyleSheet.create({
-  list: { gap: 6, paddingVertical: 6 }, note: { fontSize: 12, lineHeight: 18, color: theme.colors.mutedInk, marginBottom: 2 },
-  message: { paddingHorizontal: 12, paddingVertical: 8, borderRadius: 16, gap: 2, maxWidth: "92%" },
-  theirs: { alignSelf: "flex-start", backgroundColor: theme.colors.secondarySurface, borderBottomLeftRadius: 5 },
-  mine: { alignSelf: "flex-end", backgroundColor: theme.colors.selectedRow, borderBottomRightRadius: 5 },
-  role: { fontSize: 11, lineHeight: 14, color: theme.colors.mutedInk, fontWeight: "600" },
-  text: { fontSize: 14, lineHeight: 21, color: theme.colors.ink },
+  list: { gap: 10, paddingVertical: 6 }, note: { fontSize: 12, lineHeight: 18, color: theme.colors.mutedInk, marginBottom: 2 },
+  message: { paddingVertical: 10, gap: 4 },
+  theirs: { alignSelf: "stretch", borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
+  mine: { alignSelf: "flex-end", paddingHorizontal: 12, maxWidth: "92%", backgroundColor: theme.colors.selectedRow, borderRadius: theme.radius.message },
+  role: { fontSize: 12, lineHeight: 17, color: theme.colors.mutedInk, fontWeight: "600" },
+  text: { fontSize: 15, lineHeight: 23, color: theme.colors.ink },
 });

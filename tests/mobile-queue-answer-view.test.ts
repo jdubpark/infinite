@@ -11,6 +11,7 @@ import { permissionChoices } from "../apps/mobile/src/features/queue/permissionC
 const executablePath = process.env.PLAYWRIGHT_CHROMIUM_PATH || chromium.executablePath();
 const harness = fileURLToPath(new URL("./fixtures/mobile-queue-answer-harness.tsx", import.meta.url));
 const nativePath = fileURLToPath(new URL("./fixtures/mobile-queue-answer-native.tsx", import.meta.url));
+const svgPath = fileURLToPath(new URL("./fixtures/mobile-feed-native.tsx", import.meta.url));
 const partsPath = fileURLToPath(new URL("./fixtures/mobile-permissions-native.tsx", import.meta.url));
 const origin = "http://127.0.0.1";
 const sessionPath = `/api/sessions/${sessionId}`;
@@ -18,6 +19,7 @@ const sessionPath = `/api/sessions/${sessionId}`;
 const standIns: Plugin = {
   name: "mobile-queue-answer-native",
   setup(builder) {
+    builder.onResolve({ filter: /^react-native-svg$/ }, () => ({ path: svgPath }));
     builder.onResolve({ filter: /^(react-native|expo-router|expo-crypto|expo-secure-store|@infinite\/remote)$/ }, () => ({ path: nativePath }));
     builder.onResolve({ filter: /^(?:\.\.\/teams\/parts|\.\/parts|\.\.\/\.\.\/components\/Glass)$/ }, () => ({ path: partsPath }));
   },

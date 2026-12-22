@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Alert, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import { ActivityIndicator, Alert, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { useIsFocused, useRouter } from "expo-router";
 import { PROVIDER_NAMES, groupSessions, type InboxGroup } from "@infinite/attention";
 import {
@@ -17,7 +17,6 @@ import { Avatar } from "../../components/Avatar";
 import { Button } from "../../components/Button";
 import { GlassButton, GroupHeader, LiveStatus, Segmented, Sheet, SheetRow } from "../../components/Glass";
 import { Glyph, StatusIcon } from "../../components/Icon";
-import { FloatingNotice } from "../../components/FloatingNotice";
 import { HaltBanner } from "../halt/HaltBanner";
 import { FuseBanner } from "../halt/FuseBanner";
 import { age, SESSION_KIND, SESSION_LABELS, type StatusKind } from "../../status";
@@ -93,6 +92,9 @@ export function Inbox({
   const shown = hasTeams ? view : "sessions";
   const refreshAll = () => { refresh(); teamsPoll.refresh(); goalsPoll.refresh(); };
   const runs = shown === "goals" ? goalsPoll : teamsPoll;
+  const showingRuns = shown !== "sessions";
+  const needsList = !data || (showingRuns && !runs.data);
+  const listStale = stale || (showingRuns && runs.stale);
   const all = data?.sessions ?? [];
   const sessions = all.filter(session => !session.team);
   const teamAgents = all.length - sessions.length;
@@ -111,31 +113,35 @@ export function Inbox({
   return (
     <View style={s.fill}>
       <View style={s.header}>
-        <Pressable accessibilityRole="button" accessibilityLabel={`Machine: ${machineName(connection)}. Switch or add machines`} onPress={() => setMachineSheet(true)} style={s.machine} hitSlop={6}>
+        <Pressable accessibilityRole="button" accessibilityLabel={`Machine: ${machineName(connection)}. Switch or add machines`} accessibilityState={{ expanded: machineSheet }} onPress={() => setMachineSheet(true)} style={({ pressed }) => [s.machine, pressed && s.pressed]}>
+          <Glyph name="machine" size={18} color={theme.colors.secondaryInk} />
           <Text style={s.machineName} numberOfLines={1}>{machineName(connection)}</Text>
           <View style={s.toggle}><Glyph name={machineSheet ? "up" : "down"} size={11} color={theme.colors.secondaryInk} /></View>
         </Pressable>
-        <View style={s.headerRight}>
-          {data && decisionLogAvailable(data.me) ? <GlassButton glyph="check" label="Permission decisions" size={36} onPress={() => router.push({ pathname: "/permissions", params: { machine: connectionKey(connection) } })} /> : null}
-          {data?.me.usage?.enabled ? <GlassButton glyph="chart" label="Cost" size={36} onPress={() => router.push({ pathname: "/cost", params: { machine: connectionKey(connection) } })} /> : null}
-          <LiveStatus online={online} loading={loading} seen={seen} stale={stale} />
-        </View>
+        <LiveStatus online={online && (!showingRuns || runs.online)} loading={loading || (showingRuns && runs.loading)}
+          seen={showingRuns && online ? runs.seen : seen} stale={listStale} />
       </View>
-      <FloatingNotice position="top" offset={54}
-        message={stale && !data ? "Can't reach this machine." : shown !== "sessions" && runs.stale ? runs.data ? "Teams offline · last received state." : "Can't load teams." : stale ? "Offline · showing the last received view. Agents may still be running." : null}
-        actions={stale && !data ? <Button compact title="Refresh" secondary onPress={refreshAll} /> : null} />
       <ScrollView contentContainerStyle={s.list} keyboardShouldPersistTaps="handled"
-        refreshControl={<RefreshControl refreshing={refreshing || runs.refreshing} onRefresh={refreshAll} tintColor={theme.colors.forest} colors={[theme.colors.forest]} />}>
-        <Text style={s.title} accessibilityRole="header">{shown === "teams" ? "Teams" : shown === "goals" ? "Goals" : "Sessions"}</Text>
+        refreshControl={<RefreshControl refreshing={refreshing || (showingRuns && runs.refreshing)} onRefresh={refreshAll} tintColor={theme.colors.forest} colors={[theme.colors.forest]} />}>
+        <View style={s.titleRow}>
+          <Text style={s.title} accessibilityRole="header">{shown === "teams" ? "Teams" : shown === "goals" ? "Goals" : "Sessions"}</Text>
+          {data && decisionLogAvailable(data.me) ? <GlassButton glyph="shield" label="Permission decisions" size={40} onPress={() => router.push({ pathname: "/permissions", params: { machine: connectionKey(connection) } })} /> : null}
+          {data?.me.usage?.enabled ? <GlassButton glyph="chart" label="Cost" size={40} onPress={() => router.push({ pathname: "/cost", params: { machine: connectionKey(connection) } })} /> : null}
+        </View>
         <HaltBanner connection={connection} place="screen" role={data?.me.role} online={online} names={id => data?.me.projects?.find(project => project.id === id)?.name} style={s.halt} />
         <FuseBanner connection={connection} role={data?.me.role} online={online} names={id => data?.me.projects?.find(project => project.id === id)?.name} style={s.halt} />
-        {shown === "teams" && data ? <TeamList connection={connection} me={data.me} teams={teams} sessions={all} now={now} />
+        {needsList ? <View style={listStyles.empty}>
+          {listStale ? <>
+            <Text style={listStyles.emptyTitle} accessibilityRole="alert">{data ? `Could not load ${shown}.` : "Can't reach this machine."}</Text>
+            <Button compact secondary title="Retry" onPress={refreshAll} />
+          </> : <ActivityIndicator color={theme.colors.forest} />}
+        </View> : shown === "teams" && data ? <TeamList connection={connection} me={data.me} teams={teams} sessions={all} now={now} />
           : shown === "goals" && data ? <GoalList connection={connection} me={data.me} goals={goals} now={now} /> : <>
             {all.length > 4 || query ? <View style={s.search}>
               <Glyph name="search" size={15} color={theme.colors.placeholder} />
               <TextInput accessibilityLabel="Find a session" placeholder="Find a session" value={query} onChangeText={setQuery}
                 autoCorrect={false} autoCapitalize="none" placeholderTextColor={theme.colors.placeholder} style={s.searchInput} />
-              {query ? <Pressable accessibilityRole="button" accessibilityLabel="Clear search" onPress={() => setQuery("")} hitSlop={12}>
+              {query ? <Pressable accessibilityRole="button" accessibilityLabel="Clear search" onPress={() => setQuery("")} style={s.clearSearch}>
                 <Glyph name="close" size={13} color={theme.colors.mutedInk} />
               </Pressable> : null}
             </View> : null}
@@ -149,7 +155,7 @@ export function Inbox({
                 {folded ? null : group.rows.map((row) => (
                   <Pressable
                     accessibilityRole="button"
-                    accessibilityLabel={`Open ${row.reading?.title?.text ?? row.title}, ${SESSION_LABELS[row.attention.state]}`}
+                    accessibilityLabel={`Open ${row.reading?.title?.text ?? row.title}, ${PROVIDER_NAMES[row.provider]}, ${SESSION_LABELS[row.attention.state]}${row.attention.prompt?.destructive ? ", destructive prompt" : ""}${row.attention.state === "turn-finished" && row.reading?.waitingOnYou ? ", asks you" : ""}`}
                     key={row.id}
                     onPress={() => router.push({ pathname: "/session/[id]", params: { id: row.id, machine: connectionKey(connection) } })}
                     style={({ pressed }) => [listStyles.row, pressed && listStyles.pressed]}
@@ -167,21 +173,20 @@ export function Inbox({
                           {row.team ? <Text style={s.role}>{ROLE_NAMES[row.team.role]}{teamTitles.has(row.team.runId) && !row.title.includes(teamTitles.get(row.team.runId)!) ? ` · ${teamTitles.get(row.team.runId)}` : ""} · </Text> : null}
                           {row.attention.state === "turn-finished" ? (row.reading?.now?.text ?? row.attention.now) || SESSION_LABELS[row.attention.state] : row.attention.now || SESSION_LABELS[row.attention.state]}
                         </Text>
-                        {row.attention.state === "turn-finished" && row.reading?.waitingOnYou ? <Text style={listStyles.meta}>Asks you</Text> : null}
+                        {row.attention.state === "turn-finished" && row.reading?.waitingOnYou ? <Text style={[listStyles.meta, listStyles.attentionText]}>Asks you</Text> : null}
                       </View>
                     </View>
                   </Pressable>
                 ))}
               </View>;
             })}
-            {teamAgents && !query ? <Pressable accessibilityRole="button" onPress={() => setView("teams")} style={s.agents} hitSlop={6}>
+            {teamAgents && !query ? <Pressable accessibilityRole="button" onPress={() => setView("teams")} style={({ pressed }) => [s.agents, pressed && s.pressed]}>
               <Glyph name="people" size={14} color={theme.colors.mutedInk} />
               <Text style={[listStyles.meta, s.fill]}>{teamAgents} team {teamAgents === 1 ? "agent" : "agents"} · in Teams</Text>
               <Glyph name="forward" size={11} color={theme.colors.mutedInk} />
             </Pressable> : null}
             {!all.length && online ? <View style={listStyles.empty}>
               <Text style={listStyles.emptyTitle}>No sessions</Text>
-              <Text style={listStyles.meta}>{owner ? "Start one with +." : "None yet."}</Text>
             </View> : null}
           </>}
       </ScrollView>
@@ -195,19 +200,21 @@ export function Inbox({
           label={shown === "sessions" ? "New session" : shown === "teams" ? "New team" : "New goal"} onPress={create} /> : null}
       </View>
       <Sheet visible={machineSheet} onClose={() => setMachineSheet(false)} title="Machines">
-        {machines.map(machine => {
-          const key = connectionKey(machine);
-          const current = key === connectionKey(connection);
-          return <SheetRow key={key} selected={current} label={machineName(machine)} detail={current ? (online ? "Connected" : stale ? "Offline" : "Connecting") : undefined}
-            icon={<Avatar label={machineName(machine)} size={26} />} onPress={() => { setMachineSheet(false); if (!current) onSelectMachine(key); }} />;
-        })}
-        <SheetRow glyph="plus" label="Add machine" onPress={() => { setMachineSheet(false); onAddMachine(); }} />
-        {pushNote ? <Text style={s.push}>{pushNote}</Text> : null}
-        <SheetRow glyph="close" destructive label={`Remove ${machineName(connection)}…`}
-          onPress={() => Alert.alert(`Remove ${machineName(connection)}?`, "Forgets it on this phone. Its agents keep running.", [
-            { text: "Keep", style: "cancel" },
-            { text: "Remove", style: "destructive", onPress: () => { setMachineSheet(false); onDisconnect(); } },
-          ])} />
+        <ScrollView keyboardShouldPersistTaps="handled">
+          {machines.map(machine => {
+            const key = connectionKey(machine);
+            const current = key === connectionKey(connection);
+            return <SheetRow key={key} selected={current} label={machineName(machine)} detail={current ? (online ? "Connected" : stale ? "Offline" : "Connecting") : undefined}
+              icon={<Avatar label={machineName(machine)} size={26} />} onPress={() => { setMachineSheet(false); if (!current) onSelectMachine(key); }} />;
+          })}
+          <SheetRow glyph="plus" label="Add machine" onPress={() => { setMachineSheet(false); onAddMachine(); }} />
+          {pushNote ? <Text style={s.push}>{pushNote}</Text> : null}
+          <SheetRow glyph="bin" destructive label={`Remove ${machineName(connection)}…`}
+            onPress={() => Alert.alert(`Remove ${machineName(connection)}?`, "Forgets it on this phone. Its agents keep running.", [
+              { text: "Keep", style: "cancel" },
+              { text: "Remove", style: "destructive", onPress: () => { setMachineSheet(false); onDisconnect(); } },
+            ])} />
+        </ScrollView>
       </Sheet>
     </View>
   );
@@ -216,21 +223,23 @@ export function Inbox({
 const s = StyleSheet.create({
   fill: { flex: 1, position: "relative" },
   header: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12, paddingHorizontal: 16, paddingTop: 6, paddingBottom: 4, minHeight: 48 },
-  headerRight: { flexDirection: "row", alignItems: "center", gap: 8 },
-  machine: { flexDirection: "row", alignItems: "center", gap: 7, flexShrink: 1, minHeight: 40 },
+  titleRow: { flexDirection: "row", alignItems: "center", gap: 10, minHeight: 48 },
+  machine: { flexDirection: "row", alignItems: "center", gap: 7, flexShrink: 1, minHeight: 48 },
+  pressed: { backgroundColor: theme.colors.secondarySurface },
   machineName: { fontSize: 15, fontWeight: "600", color: theme.colors.ink, flexShrink: 1 },
   toggle: { width: 24, height: 24, borderRadius: 12, alignItems: "center", justifyContent: "center", backgroundColor: theme.colors.secondarySurface },
   list: { paddingHorizontal: 16, paddingBottom: 120 },
-  title: { fontSize: 28, lineHeight: 34, fontWeight: "700", color: theme.colors.ink, letterSpacing: -0.6, marginTop: 4 },
+  title: { flex: 1, fontSize: 28, lineHeight: 34, fontWeight: "700", color: theme.colors.ink, letterSpacing: -0.6 },
   summary: { fontSize: 13, color: theme.colors.mutedInk, marginTop: 2, marginBottom: 4 },
   halt: { marginTop: 10 },
-  search: { flexDirection: "row", alignItems: "center", gap: 8, height: 40, marginTop: 10, paddingHorizontal: 12, borderRadius: theme.radius.capsule, backgroundColor: theme.colors.secondarySurface },
-  searchInput: { flex: 1, fontSize: 15, color: theme.colors.ink, paddingVertical: 0 },
+  search: { flexDirection: "row", alignItems: "center", gap: 8, minHeight: 48, marginTop: 10, paddingLeft: 12, paddingRight: 4, borderRadius: theme.radius.capsule, backgroundColor: theme.colors.secondarySurface },
+  searchInput: { flex: 1, minHeight: 48, fontSize: 15, color: theme.colors.ink, paddingVertical: 8 },
+  clearSearch: { width: 48, minHeight: 48, alignItems: "center", justifyContent: "center" },
   now: { flex: 1, fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk },
   role: { color: theme.colors.secondaryInk, fontWeight: "600" },
   destructive: { color: theme.colors.error, fontWeight: "700" },
-  dock: { position: "absolute", left: 12, right: 12, bottom: 10, flexDirection: "row", alignItems: "center", gap: 10 },
+  dock: { position: "absolute", left: 16, right: 16, bottom: 10, flexDirection: "row", alignItems: "center", gap: 10 },
   tabs: { flex: 1, backgroundColor: theme.colors.glass, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.glassRim, padding: 4, ...theme.lift },
   push: { fontSize: 12, color: theme.colors.mutedInk, paddingHorizontal: 50, paddingBottom: 6 },
-  agents: { flexDirection: "row", alignItems: "center", gap: 8, minHeight: 44, marginTop: 8 },
+  agents: { flexDirection: "row", alignItems: "center", gap: 8, minHeight: 48, marginTop: 8 },
 });

@@ -2,7 +2,6 @@ import { useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { buildRepairMetricsViewModel, DEFAULT_REPAIR_WINDOW_DAYS, type RepairLoopSampleView, type RepairMetricsViewModel } from "@infinite/attention/repair-metrics";
 import { Button } from "../../components/Button";
-import { Card } from "../../components/Glass";
 import { Glyph } from "../../components/Icon";
 import { theme } from "../../theme";
 import { Section, t } from "../teams/parts";
@@ -50,13 +49,13 @@ export function RepairLoops({ load, projectId }: { load: ReturnType<typeof useRe
 }
 
 function Figure({ label, value, sub, muted, small }: { label: string; value: string; sub: string; muted?: boolean; small?: boolean }) {
-  return <Card style={s.figure}>
+  return <View style={s.figure}>
     <View accessible accessibilityLabel={`${label}: ${value}. ${sub}`} style={s.figureBody}>
       <Text style={s.figureLabel}>{label}</Text>
       <Text style={[small || muted ? s.figureSmall : s.figureValue, muted && s.figureMuted]}>{value}</Text>
       <Text style={t.note}>{sub}</Text>
     </View>
-  </Card>;
+  </View>;
 }
 
 function Details({ vm, showProject }: { vm: RepairMetricsViewModel; showProject: boolean }) {
@@ -91,21 +90,21 @@ const s = StyleSheet.create({
   retry: { gap: 8, alignItems: "flex-start" },
   gate: { gap: 4, alignItems: "flex-start" },
   badge: { fontSize: 11, lineHeight: 15, fontWeight: "600", paddingHorizontal: 8, paddingVertical: 2, borderRadius: theme.radius.capsule, overflow: "hidden" },
-  grid: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
-  figure: { flexBasis: "48%", flexGrow: 1, padding: 12, gap: 0 },
+  grid: { flexDirection: "row", flexWrap: "wrap", gap: 12 },
+  figure: { flexBasis: 136, flexGrow: 1, minWidth: 0, paddingVertical: 12, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
   figureBody: { gap: 2 },
-  figureLabel: { fontSize: 12, fontWeight: "600", color: theme.colors.secondaryInk },
+  figureLabel: { fontSize: 13, fontWeight: "600", color: theme.colors.secondaryInk },
   figureValue: { fontSize: 22, lineHeight: 28, fontWeight: "600", letterSpacing: -0.4, color: theme.colors.ink, fontVariant: ["tabular-nums"] },
   figureSmall: { fontSize: 15, lineHeight: 21, fontWeight: "600", color: theme.colors.ink, fontVariant: ["tabular-nums"] },
   figureMuted: { color: theme.colors.placeholder, fontWeight: "400" },
   warning: { fontSize: 12, lineHeight: 17, color: theme.colors.warningInk, backgroundColor: theme.colors.warningSurface, borderRadius: theme.radius.control, padding: 8, overflow: "hidden" },
-  toggle: { flexDirection: "row", alignItems: "center", gap: 6, minHeight: 44 },
+  toggle: { flexDirection: "row", alignItems: "center", gap: 6, minHeight: 48 },
   toggleText: { flexShrink: 1, fontSize: 13, fontWeight: "600", color: theme.colors.secondaryInk },
   pressed: { opacity: 0.55 },
   details: { gap: 8 },
   sample: { gap: 3, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
-  sampleHead: { flexDirection: "row", alignItems: "center", gap: 8 },
-  sampleTitle: { flex: 1 },
+  sampleHead: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 },
+  sampleTitle: { flex: 1, minWidth: 0 },
   cost: { fontSize: 12, fontWeight: "600", color: theme.colors.ink, fontVariant: ["tabular-nums"] },
-  foot: { fontSize: 11, lineHeight: 16, color: theme.colors.mutedInk },
+  foot: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk },
 });

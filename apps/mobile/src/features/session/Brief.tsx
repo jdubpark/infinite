@@ -203,7 +203,7 @@ export function Brief({
       ) : (
         <>
           <View style={s.head}>
-            <Text style={s.title} numberOfLines={2}>
+            <Text style={s.title} accessibilityRole="header" numberOfLines={2}>
               {session.reading?.title?.text ?? session.title}
             </Text>
             <View style={s.chips}>
@@ -213,14 +213,12 @@ export function Brief({
               {session.team ? <Chip icon={<Glyph name="people" size={13} color={theme.colors.mutedInk} />} label={`${ROLE_NAMES[session.team.role]} · rev ${session.team.revision}`}
                 accessibilityLabel={`${ROLE_NAMES[session.team.role]} in a team. Open team`}
                 onPress={() => router.push({ pathname: "/team/[id]", params: { id: session.team!.runId, machine: connectionKey(connection) } })} /> : null}
-              <Chip label={sourceLabel(session.attention.hooks, session.attention.source)} accessibilityLabel={`Status source: ${sourceLabel(session.attention.hooks, session.attention.source)}`} />
               {session.archivedAt ? <Chip kind="backlog" label="Archived" /> : null}
               {me?.role === "viewer" ? <Chip label="View only" /> : null}
             </View>
-            <Text style={s.small} numberOfLines={1}>
-              {toolsOn} · {online ? seen : seen ? `cached ${seen}` : "waiting…"}
+            <Text style={s.small} numberOfLines={2}>
+              {new URL(connection.url).host} · {online ? seen : seen ? `cached ${seen}` : "waiting…"}
             </Text>
-            {tools ? <Text style={s.small} numberOfLines={1}>{tools}</Text> : null}
             <HaltBanner connection={connection} place={{ projectIds: session.projectId ? [session.projectId] : [] }} style={s.halt} />
           </View>
           <ScrollView
@@ -229,6 +227,11 @@ export function Brief({
             keyboardShouldPersistTaps="handled"
             refreshControl={<RefreshControl refreshing={false} onRefresh={refresh} tintColor={theme.colors.forest} colors={[theme.colors.forest]} />}
           >
+            <View style={s.source}>
+              <Text style={s.small}>Status · {sourceLabel(session.attention.hooks, session.attention.source)}</Text>
+              <Text style={s.small}>Runs on {toolsOn}{session.pid ? ` · PID ${session.pid}` : ""}</Text>
+              {tools ? <Text style={s.small}>{tools}</Text> : null}
+            </View>
             {prompt && session.team && !missionId ? (
               <View style={s.pointer}>
                 <View style={s.pointerHead}>
@@ -277,7 +280,7 @@ export function Brief({
             ) : (
               <View style={s.emptyTimeline}>
                 <Text style={s.placeholder}>
-                  Nothing recorded yet. Signals appear here as the agent works.
+                  No activity recorded yet.
                 </Text>
                 {session.attention.hooks === "none" && session.attention.source !== "protocol" ? (
                   <Text style={s.placeholder}>
@@ -350,10 +353,11 @@ const s = StyleSheet.create({
   empty: { padding: 30, gap: 15, alignItems: "center" },
   head: { paddingHorizontal: 16, paddingBottom: 6, gap: 5 },
   halt: { marginTop: 3 },
-  title: { fontSize: 21, lineHeight: 26, fontWeight: "600", color: theme.colors.ink, letterSpacing: -0.4 },
+  source: { gap: 3, paddingBottom: 6 },
+  title: { fontSize: 22, lineHeight: 27, fontWeight: "600", color: theme.colors.ink, letterSpacing: -0.4 },
   chips: { flexDirection: "row", flexWrap: "wrap", gap: 5 },
   scrollBody: { paddingHorizontal: 16, paddingTop: 4, paddingBottom: 16, gap: 8 },
-  tabs: { marginTop: 2 },
+  tabs: { marginVertical: 4 },
   notice: { fontSize: 12, lineHeight: 18, color: theme.colors.warningInk },
   emptyTimeline: { gap: 4, paddingVertical: 8 },
   placeholder: { fontSize: 13, lineHeight: 20, color: theme.colors.mutedInk },

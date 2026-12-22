@@ -28,12 +28,12 @@ export function CombineRow({ connection, suggestion, groups, onCombined, onError
   }
 
   return <View style={s.row}>
-    <Text style={s.label} numberOfLines={2}>{combineLabel(suggestion, groups)}</Text>
-    <Button compact secondary title="Combine" busy={busy} disabled={busy} onPress={() => void combine()} />
+    <Text style={s.label}>{combineLabel(suggestion, groups).replace(/^Combine /, "")}</Text>
+    <Button secondary title="Combine" accessibilityLabel={combineLabel(suggestion, groups)} busy={busy} disabled={busy} onPress={() => void combine()} />
   </View>;
 }
 
 const s = StyleSheet.create({
   row: { minHeight: 56, flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
-  label: { flex: 1, fontSize: 14, lineHeight: 19, color: theme.colors.ink },
+  label: { flex: 1, fontSize: 15, lineHeight: 20, color: theme.colors.ink },
 });

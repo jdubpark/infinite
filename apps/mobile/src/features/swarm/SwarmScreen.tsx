@@ -4,7 +4,6 @@ import { useIsFocused, useRouter } from "expo-router";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { connectionKey, type Connection } from "../../api/client";
 import { useClock } from "../../api/useClock";
-import { FloatingNotice } from "../../components/FloatingNotice";
 import { Glyph } from "../../components/Icon";
 import { theme } from "../../theme";
 import { FuseBanner } from "../halt/FuseBanner";
@@ -149,7 +148,7 @@ export function SwarmScreen({ connection }: { connection: Connection }) {
           </View>
           <View style={s.toolbar}>
             <Text style={[s.subtitle, { flex: 1 }]}>
-              {totalsLine}
+              {totalsLine}{feed.stale && feed.loaded ? " · agents may still be running" : ""}
               {faults ? <Text style={s.hotText}>{` · ${faults} ${faults === 1 ? "fault" : "faults"}`}</Text> : null}
               {waiting ? <Text style={s.hotText}>{` · ${waiting} ${waiting === 1 ? "needs" : "need"} you`}</Text> : null}
             </Text>
@@ -179,13 +178,13 @@ export function SwarmScreen({ connection }: { connection: Connection }) {
           <FeedNote text={feed.notes.goals} />
           <RowGroup title="Routines" rows={routineRows(feed.routines ?? [])} collapsible onOpen={open} />
           <FeedNote text={feed.notes.routines} />
-          {feed.routines === null ? <Text style={s.aside}>This host does not share its routines with the phone yet.</Text> : null}
+          {feed.routines === null ? <Text style={s.aside}>This host does not share routines.</Text> : null}
         </> : null}
         {view !== "graph" ? <RowGroup title="Quiet" rows={quietRows(model, now)} collapsible footer={model.quietOlder ? `${model.quietOlder} older not shown` : undefined} onOpen={open} /> : null}
         {counts.length || machineResources ? <View style={s.banner}>
           <Pressable accessibilityRole="button" accessibilityState={{ expanded: detailsOpen }} onPress={() => setDetailsOpen(value => !value)}
             style={({ pressed }) => [s.disclosure, pressed && s.pressed]}>
-            <Text style={s.headingTitle}>Swarm details</Text>
+            <Text style={s.headingTitle}>{counts.length && machineResources ? "Agent states and resources" : counts.length ? "Agent states" : "Machine resources"}</Text>
             <View style={s.sectionEnd}><Glyph name={detailsOpen ? "up" : "down"} size={12} color={palette.mutedInk} /></View>
           </Pressable>
           {detailsOpen ? <>
@@ -199,8 +198,6 @@ export function SwarmScreen({ connection }: { connection: Connection }) {
           </> : null}
         </View> : null}
       </ScrollView>
-      <FloatingNotice position="top" offset={54}
-        message={!feed.stale ? null : feed.loaded ? "Offline · showing the last received swarm. Agents may still be running." : "Can't reach this machine."} />
     </View>
     <MonkeySheet monkey={selected} onClose={() => setSelectedKey("")} onOpenSession={openSession} />
   </SafeAreaView>;

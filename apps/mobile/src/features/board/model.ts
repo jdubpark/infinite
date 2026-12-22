@@ -3,11 +3,11 @@ import type { StatusKind } from "../../status";
 import { shortDate } from "../teams/model";
 
 export type BoardSection = "needs-input" | "working" | "review" | "ended";
-export const BOARD_SECTIONS: { id: BoardSection; title: string; subtitle: string; column: BoardColumn }[] = [
-  { id: "needs-input", title: "Needs input", subtitle: "Questions and blockers waiting on you.", column: "needs-input" },
-  { id: "working", title: "Working", subtitle: "Missions and runs still in progress.", column: "working" },
-  { id: "review", title: "Ready for review", subtitle: "Work reported ready for your review.", column: "review" },
-  { id: "ended", title: "Ended", subtitle: "Stopped or completed runs.", column: "ended" },
+export const BOARD_SECTIONS: { id: BoardSection; title: string; column: BoardColumn }[] = [
+  { id: "needs-input", title: "Needs input", column: "needs-input" },
+  { id: "working", title: "Working", column: "working" },
+  { id: "review", title: "Ready for review", column: "review" },
+  { id: "ended", title: "Ended", column: "ended" },
 ];
 
 export function filterBoard(items: BoardItem[], groupId?: string) {

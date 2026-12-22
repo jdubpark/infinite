@@ -47,7 +47,7 @@ function MachineCost({ connection }: { connection: Connection }) {
     overview.refresh();
   }
   const owner = me.data?.role === "owner";
-  const top = <TopBar backLabel="Home" onBack={back} right={<LiveStatus online={overview.online} loading={overview.loading} seen={overview.seen} />} />;
+  const top = <TopBar backLabel="Home" onBack={back} right={<LiveStatus online={overview.online} loading={overview.loading} seen={overview.seen} stale={overview.stale} />} />;
   if (!overview.data) return <View style={s.fill}>{top}<View style={s.empty}>
     {overview.loading ? <ActivityIndicator color={theme.colors.forest} /> : <Text style={t.note}>{overview.online ? "This host reports no usage." : "Could not load usage."}</Text>}
   </View></View>;
@@ -59,23 +59,23 @@ function MachineCost({ connection }: { connection: Connection }) {
     <ScrollView style={s.fill} contentContainerStyle={s.body} stickyHeaderIndices={[1]}
       refreshControl={<RefreshControl refreshing={overview.refreshing || daily.refreshing || projects.refreshing || repairs.refreshing} onRefresh={refresh} tintColor={theme.colors.forest} colors={[theme.colors.forest]} />}>
       <Text style={s.title} accessibilityRole="header">Cost</Text>
-      <View style={s.sticky}><Segmented value={tab} onChange={setTab} options={[{ value: "spend", label: "Spend" }, { value: "models", label: "Models", count: models.data?.suggestions.length }]} /></View>
+      <View style={s.sticky}><Segmented value={tab} onChange={setTab} options={[{ value: "spend", label: "Spend", glyph: "chart" }, { value: "models", label: "Models", count: models.data?.suggestions.length }]} /></View>
 
       {tab === "spend" ? <View style={s.stack}>
         <Hero month={month} delta={delta(month.spent, month.previous)} />
         <View style={s.chart}>
-          <DayCaption day={selectedDay} days={days} accounts={shown} colors={colors} />
+          <DayCaption day={selectedDay} days={days} accounts={shown} colors={colors} onSelect={setSelected} />
           <StackedBars days={days} accounts={shown} colors={colors} selected={selected} onSelect={setSelected} />
           <Legend entries={shown.map(id => ({ id, label: accountName(id), color: colors[id]! }))}
             atLeast={month.spent.unpriced > 0 || accounts.some(account => (account.month?.unpriced ?? 0) > 0)} unmeasured={month.unmeasuredSessions} />
         </View>
-        {accounts.length ? <View style={s.accounts}>
+        {accounts.length ? <Section title="Accounts" count={accounts.length}>
           {accounts.map(account => <AccountCard key={account.id} account={account} color={colors[account.id]}
             spark={account.kind === "metered" ? days.map(day => day.byAccount[account.id] ?? 0) : undefined}
             plan={owner && account.kind === "subscription" ? { onSave: planUsd => savePlan(account.id, planUsd) } : undefined} />)}
-        </View> : null}
+        </Section> : null}
         {owner && accounts.some(account => account.kind === "metered") ? <View style={s.actions}>
-          <Button compact secondary title={balances === "busy" ? "Refreshing…" : "Refresh balances"} disabled={balances === "busy" || !overview.online} onPress={() => void refreshBalances()} />
+          <Button compact secondary title={balances === "busy" ? "Refreshing…" : "Refresh balances"} glyph="refresh" disabled={balances === "busy" || !overview.online} onPress={() => void refreshBalances()} />
           {balances === "failed" ? <Text accessibilityRole="alert" style={t.error}>Refresh failed</Text> : null}
         </View> : null}
         <Section title="Projects" count={projects.data?.projects.length}>
@@ -107,8 +107,7 @@ const s = StyleSheet.create({
   sticky: { backgroundColor: theme.colors.paper, paddingVertical: 8 },
   stack: { gap: 14, paddingTop: 6 },
   chart: { gap: 8 },
-  accounts: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
-  actions: { flexDirection: "row", alignItems: "center", gap: 10 },
-  qualifier: { fontSize: 11, lineHeight: 16, color: theme.colors.mutedInk, marginTop: 6 },
+  actions: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 10 },
+  qualifier: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk, marginTop: 6 },
   spinner: { marginTop: 20 },
 });

@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Alert, Pressable, StyleSheet, Text, TextInput, View } from "react-native";
+import { Glyph } from "../../components/Icon";
 import type { FeedDecisionAttachment, FeedDecisionOption } from "@infinite/attention/feed";
 import type { Me } from "../../api/client";
 import { formatAnswer } from "../queue/model";
@@ -37,11 +38,11 @@ export function FeedDecisionCard({
   const blockedReason = decision.resolved
     ? null
     : role === "viewer"
-      ? "View-only access cannot answer decisions."
+      ? "View only. You cannot answer."
       : role === undefined
-        ? "Checking permissions..."
+        ? "Checking permissions…"
         : role === "controller" && requiresOwner
-          ? "Owner approval required for this decision."
+          ? "Requires owner approval."
           : needsControl
             ? "Review the current prompt before answering."
             : disabled
@@ -153,8 +154,10 @@ export function FeedDecisionCard({
                   pressed && interactive && s.pressed,
                 ]}
               >
+                <View style={[s.box, checked && s.checked]}>
+                  {checked ? <Glyph name="check" size={14} color={feedTheme.colors.onAccent} /> : null}
+                </View>
                 <Text style={[s.optionLabel, isDanger && s.optionLabelDanger]}>
-                  {checked ? "✓ " : ""}
                   {option.label}
                 </Text>
                 {option.recommended ? <Text style={s.recommendedTag}>Recommended</Text> : null}
@@ -301,6 +304,9 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     gap: 8,
     backgroundColor: feedTheme.colors.canvas,
   },
+  box: { width: 19, height: 19, borderWidth: 1.5, borderRadius: 5, borderColor: feedTheme.colors.buttonOutline,
+    alignItems: "center", justifyContent: "center" },
+  checked: { backgroundColor: feedTheme.colors.blueFill, borderColor: feedTheme.colors.blueFill },
   optionChecked: {
     borderColor: feedTheme.colors.blue,
     backgroundColor: feedTheme.colors.blueTint,

@@ -1,0 +1,140 @@
+import assert from "node:assert/strict";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import test, { type TestContext } from "node:test";
+import { SpriteChecks } from "../packages/host/src/sprites/check-run.js";
+import { SPRITE_WORK } from "../packages/host/src/sprites/launch-spec.js";
+import { SPRITE_SCRATCH } from "../packages/host/src/sprites/member-types.js";
+import { TeamReplay } from "../packages/host/src/team-replay.js";
+import { TeamSearchRuntime } from "../packages/host/src/team-search-runtime.js";
+import type { TeamMember, TeamTask } from "../packages/host/src/team-types.js";
+import { commit, git } from "./fixtures/sprite-collect.js";
+import { launcherFixture } from "./fixtures/sprite-launcher.js";
+import { limitLineup } from "./team-fixture.js";
+
+async function contest(t: TestContext, primaryProvider: "codex" | "claude") {
+  const fixture = await launcherFixture(t, undefined, { members: 0, parallelism: 2, maxSessions: 2, prepare: true });
+  const { f, launcher, hostConfig, services, sprites, state, stored } = fixture;
+  const { run } = stored;
+  const { baseCommit } = run;
+  const { projectId } = run;
+  run.lineup = structuredClone(limitLineup);
+  const champion = run.lineup.implementers.find(profile => profile.provider === primaryProvider)!;
+  const challenger = run.lineup.implementers.find(profile => profile.provider !== primaryProvider)!;
+  hostConfig.agents = { ...hostConfig.agents, codex: { command: "codex", args: [] } };
+  hostConfig.projects[0]!.team = {
+    checks: [], setup: { command: "node", args: ["-e", "const fs=require('fs'); fs.copyFileSync('tracked', '.git/setup')"] },
+  };
+  Object.assign(sprites, { golden: f.golden, checks: new SpriteChecks({ ...f.host, config: f.config, golden: f.golden }) });
+  launcher["host"].replays.setupFor = TeamReplay.prototype.setupFor;
+  Object.assign(launcher["host"].searchRuntime, { findMemberSearch: TeamSearchRuntime.prototype.findMemberSearch });
+  const graphPath = join(hostConfig.stateDir, "graph.json");
+  Object.assign(services, { graphs: {
+    async refresh(_id: string, cwd: string, requestedHead: string) {
+      const head = git(cwd, "rev-parse", "HEAD");
+      writeFileSync(graphPath, JSON.stringify([head, readFileSync(join(cwd, ".git/setup"), "utf8")]));
+      return { status: "ready", requestedHead, head, graphPath };
+    },
+  } });
+  const task: TeamTask = { id: "edit", title: "Edit", instructions: "Edit tracked", paths: ["tracked"],
+    dependsOn: [], revision: run.revision, status: "pending", agentProfileId: champion.id };
+  run.tasks.push(task);
+  launcher.prepareMember(stored, "implementer", task);
+  await state.operation;
+  const primary = run.members[0]!;
+  writeFileSync(join(run.workspace, "tracked"), "newer");
+  run.headCommit = commit(run.workspace);
+  run.searches = [{ id: "contest", mode: "live", start: "together", state: "armed", decisionKey: task.id,
+    criterionId: "edit-check", command: "check-digest", baseCommit, contestants: [{ memberId: primary.memberId, profileId: champion.id }] }];
+  const prepare = async () => {
+    let prepared: TeamMember[] | undefined;
+    launcher.prepareChallengers(stored, {
+      task, baseCommit, signal: new AbortController().signal, eligible: () => [challenger],
+      complete(members) { prepared = members; },
+    });
+    await state.operation;
+    assert.ok(prepared);
+    for (const member of prepared) run.searches![0]!.contestants.push({ memberId: member.memberId, profileId: challenger.id });
+    return prepared;
+  };
+  return { ...fixture, run, task, primary, prepare, graphPath, projectId };
+}
+
+for (const provider of ["codex", "claude"] as const) {
+  test(`a ${provider} primary and its challenger use the same base with separate host and Sprite contexts`, async t => {
+    const { f, launcher, state, stored, run, primary, task, prepare, graphPath } = await contest(t, provider);
+    const [challenger] = await prepare();
+    assert.ok(challenger);
+    assert.equal(task.memberId, primary.memberId);
+    assert.notEqual(primary.cwd, challenger.cwd);
+    assert.notEqual(run.headCommit, primary.baseCommit);
+    assert.equal(git(challenger.cwd, "rev-parse", "HEAD"), primary.baseCommit);
+    assert.deepEqual(JSON.parse(readFileSync(graphPath, "utf8")), [primary.baseCommit, "original"]);
+    const [guest, host] = provider === "claude" ? [primary, challenger] : [challenger, primary];
+    assert.ok(guest.prompt.includes(graphPath));
+    await launcher.launch(stored, primary);
+    await launcher.launch(stored, challenger);
+    assert.deepEqual(state.hosts, ["codex"]);
+    assert.ok(guest.sprite?.name);
+    assert.equal(host.sprite, undefined);
+    assert.equal(f.calls.filter(call => call.url.endsWith("/fork")).length, 1);
+    const contextPath = ".git/infinite-team-context.json";
+    const context = f.streams.find(item => item.command.argv.at(-1) === contextPath)!.bytes.toString();
+    const launch = f.streams.find(item => item.command.argv.at(-1)?.endsWith("/launch.json"))!.bytes.toString();
+    assert.equal(JSON.parse(context).memberBaseCommit, primary.baseCommit);
+    assert.equal(JSON.parse(context).cwd, SPRITE_WORK);
+    assert.equal(JSON.parse(context).scratchDirectory, SPRITE_SCRATCH);
+    assert.equal(JSON.parse(context).assignment.memberId, guest.memberId);
+    for (const privateValue of [host.memberId, graphPath, guest.cwd, run.workspace, "Repository graph checkpoint:"])
+      assert.equal((context + launch).includes(privateValue), false, privateValue);
+    assert.equal(existsSync(join(guest.cwd, contextPath)), false);
+    assert.equal(readFileSync(join(host.cwd, contextPath), "utf8").includes(guest.memberId), false);
+  });
+}
+
+test("a Sprite limit holds a challenger without a host launch or an extra reservation", async t => {
+  const { f, launcher, state, stored, prepare } = await contest(t, "codex");
+  const [guest] = await prepare();
+  assert.ok(guest);
+  const max = f.config.maxSprites;
+  f.config.maxSprites = 1;
+  await launcher.launch(stored, guest);
+  assert.equal(guest.status, "queued");
+  assert.equal(guest.sprite?.name, undefined);
+  assert.equal(state.sessions.length, 0);
+  assert.equal(f.host.ledger.records().length, 1);
+  f.config.maxSprites = max;
+  await launcher.launch(stored, guest);
+  assert.equal(guest.status, "running");
+  assert.ok(guest.sprite?.name);
+  assert.deepEqual(state.hosts, []);
+});
+
+test("a search cannot prepare a Sprite challenger without its connector or a matching runtime", async t => {
+  const { services, hostConfig, prepare, run, sprites } = await contest(t, "codex");
+  const connectors = sprites.config.connectors;
+  sprites.config.connectors = {};
+  assert.deepEqual(await prepare(), []);
+  sprites.config.connectors = connectors;
+  hostConfig.sprites = { ...sprites.config, maxSprites: sprites.config.maxSprites + 1 };
+  assert.deepEqual(await prepare(), []);
+  hostConfig.sprites = sprites.config;
+  delete services.sprites;
+  assert.deepEqual(await prepare(), []);
+  assert.equal(run.members.length, 1);
+});
+
+test("a private host path after a golden hold cannot redirect a search challenger to the host", async t => {
+  const { launcher, state, stored, prepare, slots, hostConfig, projectId } = await contest(t, "codex");
+  const [guest] = await prepare();
+  assert.ok(guest);
+  state.ready = false;
+  await launcher.launch(stored, guest);
+  assert.equal(guest.status, "queued");
+  assert.ok(guest.sprite);
+  slots.projectContexts.setContext(projectId, `Read ${hostConfig.stateDir}/private`, 1);
+  state.ready = true;
+  await assert.rejects(launcher.launch(stored, guest), /Sprite/);
+  assert.equal(state.sessions.length, 0);
+  assert.ok(guest.sprite);
+});

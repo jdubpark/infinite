@@ -1,7 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { allAgents, buildSwarm, STAGES, STAGE_LABEL, type Agent, type SwarmModel } from "@infinite/attention/swarm";
-import { buildGraph } from "../apps/web/src/swarm/graph-model.ts";
 import {
   areaFocus, areaId, areaOf, areaOfOwned, areasLine, areaStatus, codeAreas, contextPlan, nextBatch, rowDetail, rowKinds, teamTouches, touchWords,
   type CodeAreas, type CodeMap, type SessionTouches,
@@ -10,7 +9,7 @@ import { buildLanes, checksWords, laneAgents, laneStage, sectionLine, stopLabel 
 import { createContextFeed, NOT_SHARED } from "../apps/mobile/src/features/swarm/context-feed.ts";
 import type { SwarmTeamRow } from "../apps/mobile/src/features/swarm/model.ts";
 import { memoryPercent, RESOURCE_HIGH, resourceLine } from "../apps/mobile/src/features/swarm/resources.ts";
-import { swarmFixture } from "./fixtures/web-swarm-data.ts";
+import { swarmFixture } from "./fixtures/swarm-data.ts";
 
 const fixture = swarmFixture();
 const model = buildSwarm({ sessions: fixture.sessions, teams: fixture.teams, missions: fixture.missions, now: fixture.now });
@@ -74,18 +73,24 @@ test("lane words count teams, agents and checks, and an empty stage cannot be ju
   });
 });
 
-test("code areas match the touched areas of the web graph and count the same agents without a signal", () => {
-  for (const maps of [fixture.maps, {}]) {
-    const touches = allTouches();
-    const phone = codeAreas({ model, teams, maps, touches, projectName: id => id, now: fixture.now, limit: 1000 });
-    const web = buildGraph({ model, maps, touches, projectNames: {} });
-    const webAreas = web.nodes.filter(node => node.kind === "area" && node.touched).map(node => areaId(node.projectId!, node.path!)).sort();
-    assert.deepEqual(phone.projects.flatMap(project => project.rows.map(row => row.id)).sort(), webAreas, Object.keys(maps).length ? "with code maps" : "without code maps");
-    for (const node of web.nodes.filter(item => item.kind === "area" && item.touched)) {
-      const row = phone.projects.flatMap(project => project.rows).find(item => item.id === areaId(node.projectId!, node.path!))!;
-      assert.equal(row.agents.length, node.heat, row.path);
-    }
-    assert.equal(phone.unobserved, web.unobserved);
+const MAPPED_AREAS = {
+  "shop-api:src/search/indexer": 2, "shop-api:src/routes/search": 1, "shop-api:src/search/ranking": 1, "shop-api:src/domain/cart": 5,
+  "shop-api:src/payments": 3, "shop-api:tests": 3, "shop-api:src/lib": 3, "shop-api:src/routes/orders": 2, "shop-api:src/payments/refunds": 1,
+  "shop-api:src/domain/tax": 1, "shop-api:db/migrations": 1, "shop-api:scripts": 1, "shop-web:app/checkout": 3, "shop-web:lib/api": 2,
+  "shop-web:components/cart": 2, "shop-web:lib/auth": 1, "shop-web:app/login": 1,
+};
+const UNMAPPED_AREAS = {
+  "shop-api:src/routes": 3, "shop-api:src/search": 3, "shop-api:src/domain": 5, "shop-api:src/payments": 3, "shop-api:tests": 3,
+  "shop-api:src/lib": 3, "shop-api:db/migrations": 1, "shop-api:scripts": 1, "shop-web:app/checkout": 3, "shop-web:lib/api": 2,
+  "shop-web:components/cart": 2, "shop-web:lib/auth": 1, "shop-web:app/login": 1,
+};
+
+test("code areas list every touched area with its agent count, and count the agents without a signal", () => {
+  for (const [maps, expected] of [[fixture.maps, MAPPED_AREAS], [{}, UNMAPPED_AREAS]] as const) {
+    const phone = areas({ maps, limit: 1000 });
+    const counts = Object.fromEntries(phone.projects.flatMap(project => project.rows.map(row => [row.id, row.agents.length])));
+    assert.deepEqual(counts, expected, Object.keys(maps).length ? "with code maps" : "without code maps");
+    assert.equal(phone.unobserved, 2);
   }
 });
 

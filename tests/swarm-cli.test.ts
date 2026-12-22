@@ -5,7 +5,7 @@ import { cells, colorDepth } from "../packages/host/src/swarm-canvas.js";
 import { handleSwarmClientCommand, swarmScreen } from "../packages/host/src/swarm-cli.js";
 import { boardFrame, homeFrame, noticeFrame, type SwarmAnswerPanel, type SwarmFrameOptions } from "../packages/host/src/swarm-render.js";
 import { swarmBoard, swarmHome } from "../packages/host/src/swarm-view.js";
-import { swarmFixture } from "./fixtures/web-swarm-data";
+import { swarmFixture } from "./fixtures/swarm-data";
 import {
   BOARD_ANSWER_KEYS, BOARD_KEYS, HOME_ANSWER_KEYS, HOME_KEYS, LEAVE_SCREEN, MISSION_ANSWER_KEYS, MISSION_KEYS, NOW, QUESTION, SENT_WARNING, STALE,
   assertSprite, at, blockOf, boardOf, entriesOf, homeOf, hostApi, override, pixelsOf, sleep, snapshotOf, strip, teamOf, waitUntil, withScreen, withTerminal, withoutPrompt,

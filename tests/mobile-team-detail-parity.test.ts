@@ -3,9 +3,6 @@ import assert from "node:assert/strict";
 import {
   compactAssignments, finalEvidenceOf, isAwaitingExitMember, recordedLabel, resolveMissionChild, subtaskMetaLine, unlinkedChildText, workerTone,
 } from "../apps/mobile/src/features/board/mission-subtask-model.ts";
-import {
-  compactAssignments as webCompactAssignments, resolveMissionChild as webResolveMissionChild,
-} from "../apps/web/src/mission-inspector/progress-store.ts";
 import { linearCheckedLine, linearIssueDescription, linearIssueLink } from "../apps/mobile/src/features/teams/linear-model.ts";
 import { readUsageRollup, usageFigure, usageProvenance, usageRollupLines, type UsageTotalsView } from "../apps/mobile/src/features/teams/usage-model.ts";
 import type { MissionProgressMember, MissionProgressSnapshot, MissionSubtask } from "../apps/mobile/src/api/client.ts";
@@ -140,41 +137,73 @@ function generatedMembers(random: () => number): MissionProgressMember[] {
   }));
 }
 
-test("the phone assignment grouping matches the web inspector on generated rosters", () => {
+function assignmentGroups(members: MissionProgressMember[]): string {
+  const { active, finished } = compactAssignments(members);
+  const groups = active.map(group => [group.member, ...group.priorAttempts].map(item => item.memberId).join("<"));
+  return `${groups.join(" ")} | ${finished.map(item => item.memberId).join(" ")}`;
+}
+
+test("the phone assignment grouping lists every assignment once and links prior attempts to their replacement", () => {
   const seed = Number(process.env.SEED ?? 608);
   const random = prng(seed);
   for (let round = 0; round < 400; round += 1) {
     const members = generatedMembers(random);
     const phone = compactAssignments(members);
-    const web = webCompactAssignments(members as Parameters<typeof webCompactAssignments>[0]);
-    assert.deepEqual(phone, web, `seed ${seed} round ${round}`);
     const listed = [...phone.active.flatMap(group => [group.member, ...group.priorAttempts]), ...phone.finished];
     assert.equal(listed.length, members.length, `every assignment appears once, seed ${seed} round ${round}`);
     for (const group of phone.active) assert.equal(group.member.recordedStatus === "stopped" || (group.member.recordedStatus === "reported" && !isAwaitingExitMember(group.member)), false);
   }
+  const pinned = prng(608);
+  const linked = Array.from({ length: 400 }, () => assignmentGroups(generatedMembers(pinned))).filter(groups => groups.includes("<"));
+  assert.equal(linked.length, 67);
+  assert.deepEqual(linked.slice(0, 24), [
+    "m0 m1 m3<m2 m4 | ", "m1<m2 m3 m4 m5 m6 | m0", "m0 m1<m2 m3 m4 m5 m6 | ", "m0 m1 m2 m3<m6 m4<m5 | ", "m1<m0 m3 m4 m5 | m2",
+    "m0<m5 m1 m2 m3 m6 | m4", "m1<m0 m2 m3 m4 m6 | m5", "m0 m1<m5 m2 m3<m6 m4 m7 | ", "m0<m4 m1 m3 | m2 m5 m6", "m1 m2<m0 m3 m4 | ",
+    "m1 m2 m5<m0<m4 | m3", "m0<m1 | ", "m0<m2 m3 m4<m1 m5 m6 | ", "m1<m6 m2 m3 m7 | m0 m4 m5", "m1 m2<m0 m3 | ",
+    "m2 m3 m4 m5<m0 m6 m7 | m1", "m0 m2 m3 m4<m1 | m5", "m0 m1 m4 m5 m6<m3 | m2 m7", "m1 m2 m3 m4<m5 m6 | m0", "m1<m0 m2 m3 | ",
+    "m0<m4 m1 m2 m3 | ", "m0 m1<m2 m3 m4 m5 m6 | ", "m0 m3<m1 m4<m2<m7 m5 m6 | ", "m2 m3 m4 m5 m6<m0 | m1",
+  ]);
 });
 
-test("the phone child resolution matches the web inspector on generated snapshots", () => {
+function generatedChild(random: () => number) {
+  const subtask = { id: "sub", repoProjectId: "repo", ...(random() < 0.7 ? { teamId: pick(random, ["run-a", "run-b"]) } : {}) };
+  const childKind = pick(random, ["not-created", "missing", "mismatched", "linked", "absent"] as const);
+  const snapshot: MissionProgressSnapshot | undefined = random() < 0.15 ? undefined : {
+    mission: { id: random() < 0.9 ? "mission" : "other", title: "M", status: "working", revision: 1 },
+    subtasks: childKind === "absent" ? [] : [{
+      id: "sub", title: "Sub", repoProjectId: "repo", status: "running",
+      child: childKind === "linked"
+        ? { kind: "linked", runId: pick(random, ["run-a", "run-b", ""]), missionId: random() < 0.9 ? "mission" : "other", projectId: random() < 0.9 ? "repo" : "elsewhere", revision: 1, status: "implementing", assignments: [], checks: [] }
+        : { kind: childKind },
+    }],
+    ...(random() < 0.3 ? { subtasksTruncated: true as const } : {}),
+  };
+  const options = { ...(random() < 0.3 ? { progressError: "offline" } : {}), progressLoading: random() < 0.5 };
+  const observed = !snapshot ? "no snapshot" : snapshot.mission.id === "mission" ? childKind : "other mission";
+  return { subtask, snapshot, options, observed };
+}
+
+test("the phone child resolution links only the recorded team and keeps its outcome for each generated snapshot", () => {
   const seed = Number(process.env.SEED ?? 1608);
   const random = prng(seed);
   for (let round = 0; round < 400; round += 1) {
-    const subtask = { id: "sub", repoProjectId: "repo", ...(random() < 0.7 ? { teamId: pick(random, ["run-a", "run-b"]) } : {}) };
-    const childKind = pick(random, ["not-created", "missing", "mismatched", "linked", "absent"] as const);
-    const snapshot: MissionProgressSnapshot | undefined = random() < 0.15 ? undefined : {
-      mission: { id: random() < 0.9 ? "mission" : "other", title: "M", status: "working", revision: 1 },
-      subtasks: childKind === "absent" ? [] : [{
-        id: "sub", title: "Sub", repoProjectId: "repo", status: "running",
-        child: childKind === "linked"
-          ? { kind: "linked", runId: pick(random, ["run-a", "run-b", ""]), missionId: random() < 0.9 ? "mission" : "other", projectId: random() < 0.9 ? "repo" : "elsewhere", revision: 1, status: "implementing", assignments: [], checks: [] }
-          : { kind: childKind },
-      }],
-      ...(random() < 0.3 ? { subtasksTruncated: true as const } : {}),
-    };
-    const options = { ...(random() < 0.3 ? { progressError: "offline" } : {}), progressLoading: random() < 0.5 };
+    const { subtask, snapshot, options } = generatedChild(random);
     const phone = resolveMissionChild("mission", subtask, snapshot, options);
-    const web = webResolveMissionChild({ id: "mission" }, subtask, (snapshot ?? null) as Parameters<typeof webResolveMissionChild>[2], options);
-    assert.equal(phone.kind, web.kind, `seed ${seed} round ${round}`);
-    if (phone.kind === "linked" && web.kind === "linked") assert.equal(phone.verifiedTeamId, web.verifiedTeamId);
     if (phone.kind === "linked") assert.equal(phone.verifiedTeamId, subtask.teamId, "entries only load for the subtask's recorded team");
   }
+  const pinned = prng(1608);
+  const outcomes: Record<string, number> = {};
+  for (let round = 0; round < 400; round += 1) {
+    const { subtask, snapshot, options, observed } = generatedChild(pinned);
+    const outcome = `${observed}, ${subtask.teamId ? "team recorded" : "no team"}: ${resolveMissionChild("mission", subtask, snapshot, options).kind}`;
+    outcomes[outcome] = (outcomes[outcome] ?? 0) + 1;
+  }
+  assert.deepEqual(outcomes, {
+    "absent, no team: unavailable": 21, "absent, team recorded: unavailable": 52, "linked, no team: mismatched": 18,
+    "linked, team recorded: linked": 12, "linked, team recorded: mismatched": 32, "mismatched, no team: mismatched": 23,
+    "mismatched, team recorded: mismatched": 38, "missing, no team: missing": 13, "missing, team recorded: missing": 42,
+    "no snapshot, no team: loading": 5, "no snapshot, no team: unavailable": 13, "no snapshot, team recorded: loading": 14,
+    "no snapshot, team recorded: unavailable": 26, "not-created, no team: not-created": 17, "not-created, team recorded: unavailable": 40,
+    "other mission, no team: unavailable": 11, "other mission, team recorded: unavailable": 23,
+  });
 });

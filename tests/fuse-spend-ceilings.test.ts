@@ -4,9 +4,6 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import * as React from "react";
-import { createElement } from "react";
-import { renderToStaticMarkup } from "react-dom/server";
 import { readConfig } from "../packages/host/src/config.js";
 import { EvidenceStore, evidenceDatabasePath } from "../packages/host/src/evidence/store.js";
 import { evaluateFuse } from "../packages/host/src/eval-budget.js";
@@ -18,11 +15,6 @@ import { fuseLines } from "../packages/host/src/client.js";
 import type { Manager } from "../packages/host/src/manager.js";
 import { UsageService, type UsageSessionRow } from "../packages/host/src/usage-service.js";
 import { writeRecord, writeSession } from "../packages/host/src/usage-store.js";
-import { FuseBanner } from "../apps/web/src/fuse-banner";
-import { HaltBanner } from "../apps/web/src/halt-banner";
-import type { HaltNotice } from "../apps/web/src/halt";
-
-(globalThis as { React?: unknown }).React = React;
 
 const START = Date.parse("2026-11-13T10:00:00.000Z");
 const DAY = 86_400_000;
@@ -267,32 +259,6 @@ test("fuseReason and fuseLines format spend causes cleanly", () => {
   const lines = fuseLines(view);
   assert.match(lines[0]!, /Host: open \(week metered spend limit, the owner must close it\); week: \$10\.00\/\$10\.00 spent/);
   assert.match(lines[1]!, /Project p: closed, 1 of 30 launches in the last hour; day: 500\/1000 tokens, 1 unmeasured/);
-});
-
-test("web HaltBanner and FuseBanner render owner controls and hide them for viewer", () => {
-  const halt: HaltNotice = { kind: "host", halt: { haltId: "h1", at: "2026-11-13T10:00:00.000Z", by: "Owner" }, projects: [] };
-  const ownerHaltHtml = renderToStaticMarkup(createElement(HaltBanner, { notice: halt, name: id => id, owner: true, onRelease: () => {} }));
-  const viewerHaltHtml = renderToStaticMarkup(createElement(HaltBanner, { notice: halt, name: id => id, owner: false, onRelease: () => {} }));
-  assert.ok(ownerHaltHtml.includes("Release halt"));
-  assert.ok(!viewerHaltHtml.includes("Release halt"));
-
-  const fuseView: FuseView = {
-    authoritative: true,
-    host: {
-      state: "open",
-      trip: { tripId: "t1", cause: "tokens", window: "day", ownerClose: true },
-      hour: { launches: 1, limit: 80 },
-      day: { tokens: 100_000, tokensLimit: 100_000, listUsd: 1, spentUsd: 0.5, unmeasuredSessions: 0, available: true },
-    },
-    projects: [],
-  };
-  const ownerFuseHtml = renderToStaticMarkup(createElement(FuseBanner, { view: fuseView, name: id => id, owner: true, onClose: () => {} }));
-  const viewerFuseHtml = renderToStaticMarkup(createElement(FuseBanner, { view: fuseView, name: id => id, owner: false, onClose: () => {} }));
-  const remoteFuseHtml = renderToStaticMarkup(createElement(FuseBanner, { view: fuseView, name: id => id, owner: true, remoteDenied: true, onClose: () => {} }));
-  assert.ok(ownerFuseHtml.includes("Close fuse"));
-  assert.ok(ownerFuseHtml.includes("daily token ceiling reached"));
-  assert.ok(!viewerFuseHtml.includes("Close fuse"));
-  assert.ok(!remoteFuseHtml.includes("Close fuse"));
 });
 
 test("tick persists spend trip across UTC midnight and emits interrupt without admit", () => {

@@ -4,7 +4,6 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import vm from "node:vm";
 import headless from "@xterm/headless";
-import { eventTerminalDimensions, readTerminalDimensions } from "../apps/web/src/terminal-dimensions.js";
 
 const TERMINAL_JS_PATH = resolve("apps/macos/Sources/InfiniteDesktop/Resources/terminal.js");
 const TERMINAL_JS_SOURCE = readFileSync(TERMINAL_JS_PATH, "utf8");
@@ -308,25 +307,4 @@ test("macOS TerminalPipe buffered history replay and subsequent non-reset resize
   } finally {
     h.dispose();
   }
-});
-
-test("web TerminalView extracts authoritative server dimensions from lifecycle and output events", () => {
-  assert.deepEqual(
-    eventTerminalDimensions({ seq: 2, at: "2026-11-26T00:00:00.000Z", type: "lifecycle", data: { status: "running", pid: 42, cols: 120, rows: 32 } }),
-    { cols: 120, rows: 32 },
-  );
-  assert.deepEqual(
-    eventTerminalDimensions({ seq: 4, at: "2026-11-26T00:00:00.000Z", type: "lifecycle", data: { event: "resize", cols: 88, rows: 26 } }),
-    { cols: 88, rows: 26 },
-  );
-  assert.deepEqual(
-    eventTerminalDimensions({ seq: 5, at: "2026-11-26T00:00:00.000Z", type: "output", data: { text: "snap", snapshot: true, cols: 140, rows: 45 } }),
-    { cols: 140, rows: 45 },
-  );
-  assert.equal(
-    eventTerminalDimensions({ seq: 6, at: "2026-11-26T00:00:00.000Z", type: "output", data: { text: "plain" } }),
-    undefined,
-  );
-  assert.equal(readTerminalDimensions({ cols: 0, rows: 24 }), undefined);
-  assert.equal(readTerminalDimensions({ cols: 80.5, rows: 24 }), undefined);
 });

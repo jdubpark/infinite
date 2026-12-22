@@ -196,6 +196,15 @@ export function shareFits(starts: readonly boolean[], share: number, reserved = 
   return tail.filter(Boolean).length + reserved + 1 <= share * (tail.length + 1) + SHARE_EPSILON;
 }
 
+export function appliedStartsNeeded(starts: readonly boolean[], share: number, reserved = 0): number | null {
+  const prospective = starts.slice(-(SHARE_WINDOW - 1));
+  for (let count = 0; count < SHARE_WINDOW; count++) {
+    if (shareFits(prospective, share, reserved)) return count;
+    prospective.push(false);
+  }
+  return null;
+}
+
 export function brakeEngaged(widened: readonly SearchClass[]): boolean {
   return widened.length >= BRAKE_WINDOW && widened.slice(-BRAKE_WINDOW).filter(item => item === "rescued").length < BRAKE_RESCUES;
 }

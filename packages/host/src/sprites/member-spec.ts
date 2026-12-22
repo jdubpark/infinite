@@ -154,7 +154,7 @@ export function spritePlan(
   }
   const guestPrompt = guestText(prompt);
   const hostContext = { ...teamContext, cwd: SPRITE_WORK, scratchDirectory: SPRITE_SCRATCH };
-  const overrides = config.sprites?.members?.setup;
+  const overrides = team.role === "intent-checker" ? undefined : config.sprites?.members?.setup;
   const override = overrides && Object.hasOwn(overrides, run.projectId) ? overrides[run.projectId] : undefined;
   const commandFields: string[] = [];
   const visible = [guestPrompt];

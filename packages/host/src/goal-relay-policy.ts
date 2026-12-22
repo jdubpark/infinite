@@ -13,7 +13,7 @@ const calibration = z.strictObject({
   deterministic: z.boolean(),
 }).refine(value => value.tolerance > 0 || value.deterministic, "Only a deterministic metric can use zero tolerance.");
 
-const profile = z.strictObject({
+export const relayProfileFields = z.strictObject({
   command: digest,
   name: z.string().regex(METRIC_NAME_RE),
   unit: z.string().regex(/^[A-Za-z0-9%/_.-]{1,16}$/),
@@ -21,6 +21,9 @@ const profile = z.strictObject({
   inputs: z.array(ownedPathSchema).min(1).max(OBJECTIVE_LIMITS.pinnedPaths - 1),
   pinDigest: digest,
   environmentDigest: digest,
+});
+
+const profile = relayProfileFields.extend({
   calibration,
   heldOutApproval: digest.optional(),
 }).refine(value => new Set([value.evaluator, ...value.inputs]).size === value.inputs.length + 1,

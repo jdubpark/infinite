@@ -19,6 +19,8 @@ export function answerFeedback(run: TeamRun, member: TeamMember, decision: TeamD
   return [previous, `${decisionAnswerLabel(decision)} answered: ${decision.answer}`].filter(Boolean).join("\n\n");
 }
 
+export const damagedReadStateReason = "The saved record of this team's read requests is damaged, so their results cannot be matched to its agents. The host kept a copy with the team.";
+
 export function hasQueuedAnswer(stored: Stored) {
   const { run } = stored;
   return run.members.some(member => {

@@ -4146,6 +4146,8 @@ Each reader reports `read-result` with its assigned output and a `partial` flag.
 
 A small brief allows 12 turns or 8 minutes, a standard brief 25 turns or 15 minutes, and a large brief 50 turns or 30 minutes. The host counts reported turn boundaries and allows a two-minute grace period on wall time. When it stops a reader at the cap, it returns any recorded findings as partial output. A reader with no findings at the cap leaves a failed step.
 
+The host checks the saved read requests of every team when it starts. If a team's record is damaged, the host sets it aside, keeps a copy with the team and counts the attempts already used. A team that asked for reads in its current revision and has no accepted plan yet is then blocked with that reason. Resume starts a new plan for a team that the owner runs directly. A goal is blocked with the same reason as its team. Every other team continues.
+
 ### Escalations and scouts
 
 Two more points can route under `auto`: `escalation`, the profile of an implementer that escalates, and `scout`, the profile of each scout. The owner lists them with `--routing-points`:

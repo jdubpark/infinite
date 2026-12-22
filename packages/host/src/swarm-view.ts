@@ -199,7 +199,7 @@ function settle({ agents, ask, decision, waiting, reasons, blocked, quiet }: Con
     return { urgency: 0, decision: mine, note: decision?.question || ask || "A decision is waiting for an answer." };
   }
   if (waiting > 0 || asking) {
-    const fallback = asking ? `${agentName(asking)} is waiting for you in its session.` : quiet ?? "Waiting for your input.";
+    const fallback = asking ? `${agentName(asking)} is waiting for you in its session.` : quiet ?? (blocked ? "Blocked." : "Waiting for your input.");
     return { urgency: 0, note: reason("owner-decision", "provider-prompt") ?? fallback };
   }
   if (faults.length) return { urgency: 1, note: `Fault: ${agentName(faults[0]!)}${faults.length > 1 ? ` and ${faults.length - 1} more` : ""}` };
@@ -214,7 +214,7 @@ function branchOf(unit: Unit, team: SwarmTeamRecord | undefined, order: Readonly
   return {
     key: `team:${unit.id}`, kind: "team", id: unit.id, title: clean(unit.title), open: { kind: "team", id: unit.id },
     ...settle({
-      agents, ask: open && clean(open.question), decision: asks("team", unit.id), waiting: unit.waiting, reasons: unit.waitReasons, blocked: unit.hold === "blocked",
+      agents, ask: open && clean(open.question), decision: asks("team", unit.id), waiting: unit.waiting, reasons: unit.waitReasons, blocked: unit.hold === "blocked", quiet: clean(unit.blockReason) || undefined,
     }, role),
     unit, branch: clean(team?.branch) || undefined, monkeys: agents.map((agent, index) => toMonkey(agent, order.get(agent.id) ?? index, now)),
     facts: [clean(team?.linear?.issue?.identifier), unit.goalCycle ? `cycle ${unit.goalCycle}` : ""].filter(Boolean), rest,

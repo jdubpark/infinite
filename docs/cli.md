@@ -218,7 +218,9 @@ live tree, with a blank line between blocks. A mission block shows its
 coordinator, then each of its teams, then the teams still queued. A standalone
 team has its own block, and solo sessions share one. Standing goals (`◎`) and
 routines (`↻`) follow as text rows. Blocks that need you sort first, followed
-by blocks that have a fault or are blocked.
+by blocks that have a fault or are blocked. A team that is blocked outside a
+mission or goal needs you, so its block sorts first and its note shows the
+host's block reason.
 
 A team block starts with one title row. The row holds a trunk mark (`┃`) that
 is red when the team needs you, the title, and the stage track with the current

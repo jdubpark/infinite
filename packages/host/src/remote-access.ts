@@ -277,6 +277,9 @@ export function connectRemoteAccess(server: Server, config: Config): () => void 
         opened = true;
         reply({ type: "response", id: command.id, status: 200, body: { streamId: command.id } });
         const reader = response.body.getReader(), decoder = new TextDecoder();
+        const cancelBody = () => { void reader.cancel().catch(() => {}); };
+        controller.signal.addEventListener("abort", cancelBody, { once: true });
+        if (controller.signal.aborted) cancelBody();
         let pendingText = "";
         for (;;) {
           const chunk = await reader.read();

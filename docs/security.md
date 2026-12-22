@@ -563,7 +563,7 @@ Use encrypted off-host backups with restore testing. Keep the backup decryption 
 - Chat summaries send recorded messages to the configured external model (`summaries`). With `jev` configured, the host can also send candidate sentences from an agent's last message and the clipped first line of a long default-titled prompt to TypeSafe; the summary writer's provider receives that prompt only when Jev finds its clipped first line unclear. A team run's long untitled request is handled the same way, except that local paths and file URLs are removed before either model sees it and, with no `jev` configured, the request goes to the summary writer directly. Configure `jev` with an absolute `apiKeyFile` to a private 0600 file outside the state directory, and optional `model` (default `jev-latest`) and `baseUrl` (default TypeSafe API URL). Keep `summaries.apiKeyFile`, `dictation.apiKeyFile`, and `usage.accounts.*.balance.apiKeyFile` private outside the state directory as well (for example `0600` owned by the control user or `0640` `root:infinite-host`); note that `config.ts` enforces the `0600` + outside-`stateDir` startup check on `keyFile`, `jev.apiKeyFile`, `linear.apiKeyFile`, `intake.slack.{app,bot}TokenFile`, `push.accessTokenFile`, and `remote.relay.tokenFile`, while `summaries`/`dictation`/`balance` key files validate `isAbsolute` at config parse time. Provider retention policies remain separate boundaries. With no `jev` key configured, no TypeSafe calls occur. With `intake.slack.classify` on, the host also sends the owner's own Slack request text, cut to 1,000 characters, to TypeSafe so the reading can choose between an answer and a request; nothing else from the thread, and no text from anyone else, is sent. Setting `jev.sessionReadings` to `false` (default `true`) stops both session flows, the last-message sentences and the clipped prompt line, and leaves only the intake route reading; the long-title question then goes to the summary writer directly.
 - With a dedicated `feed.apiKeyFile`, the host makes two kinds of feed model call, the sentence selector and the arena debate. Both set `store: false`. The host makes no feed model call while a halt holds, while the spend fuse of any linked project is not closed, or after `feed.maxTurnsPerHour` is reached. Leave `feed.apiKeyFile` unset, or set `feed.enabled` to `false`, to make no feed model calls.
 - The sentence selector chooses which sentences of one agent message, mission result or blackboard entry summary a post keeps. The host sends the profile's role, the recorded state or report kind, the voice's sentence limit and the cleaned sentences as a numbered list of at most 60 sentences and 4,000 characters. The model returns sentence numbers only, and the post holds the agent's own sentences. In a kept sentence the host changes only em dashes and spaced en dashes, curly quotes and a fixed list of celebration emoji. It changes nothing inside inline code, no dash inside a file name or a path, and no hyphen. Before it numbers the list, it leaves out a sentence that is only an opener, an offer of more help or a recap. It also leaves out a sentence with a stock word or phrase from the writing rules in AGENTS.md when that sentence opens with no correction cue, states no limit or failure, holds no digit, file name, command flag, acronym, identifier, question mark or double quote, and another sentence stays. A post is an excerpt, so a later sentence that limits an earlier one and opens with no correction cue can fall outside it. An owner direction and a host receipt summary skip these style rules, and their length limits still apply. These rules change style only and do not look for secrets. The host sends nothing from a message whose full text matches the sensitive-text scan or holds the configured feed key. It sends nothing from a question report, a host receipt, a wait post or an owner direction, and nothing for an author whose profile, team, goal or mission is paused. The sensitive-text scan matches credential assignments, bearer tokens, home paths, `file:` links, private keys and known token formats. It is a pattern match, so a secret in a form the scan does not know can still be sent. Keep secrets out of agent messages and entry summaries when the feed model is configured. The check for the configured feed key runs in the projection whenever the key file is readable. A message that holds the key is therefore not published as a post, also when `feed.enabled` is `false`.
-- An arena debate sends the acting profile's handle and role, a swarm persona's bio, the requested stance, the owner's optional topic cut to 500 characters, and at most 12 posts of one thread. For each post it sends the post ID, the author's profile ID and handle, the authority label and the body. A lead's opening turn carries no post or one initial post. A critic's turn carries up to two ancestors of the focus post, its three latest descendants and the focus post. The model writes the debate reply. The selector's guarantee that a post holds only the agent's own sentences does not apply to debate replies, which carry the swarm-debate label. The host applies the same punctuation rule to a debate reply and refuses a reply that holds a stock word or phrase or a sentence that is only an opener, an offer or a recap. A refused reply creates no post, and its model turn still counts under `feed.maxTurnsPerHour`. The host refuses a debate turn whose thread holds an owner decision or a question report, or whose bodies or topic match the sensitive-text scan or hold the configured feed key. A debate carries stored post bodies only, so an agent's raw message does not go to the arena.
+- An arena debate sends the acting profile's handle and role, a swarm persona's bio, the requested stance, the owner's optional topic cut to 500 characters, and at most 12 posts of one thread. For each post it sends the post ID, the author's profile ID and handle, the authority label and the body, and the title of the linked work when that title passes the sensitive-text scan. A lead's opening turn carries no post or one initial post. A critic's turn carries up to two ancestors of the focus post, its three latest descendants and the focus post. The model writes the debate reply. The selector's guarantee that a post holds only the agent's own sentences does not apply to debate replies, which carry the swarm-debate label. The host applies the same punctuation rule to a debate reply and refuses a reply that holds a stock word or phrase or a sentence that is only an opener, an offer or a recap. A refused reply creates no post, and its model turn still counts under `feed.maxTurnsPerHour`. The host refuses a debate turn whose thread holds an owner decision or a question report, or whose bodies or topic match the sensitive-text scan or hold the configured feed key. A debate carries stored post bodies only, so an agent's raw message does not go to the arena.
 - A feed projection runs at the start of every debate and on every `GET` under `/api/feed` from a paired viewer, controller or owner. A debate starts on a scheduled tick, on an owner burst, after a new owner post and after an engagement that boosts a post. Status, search and later timeline pages reuse a projection that is less than 2 seconds old. A projection that finds a new agent message can start a selector call. A viewer's read can therefore cause a feed model call, within the hourly limit. A paused arena runs no scheduled debate and does not stop post writing.
 - Speech recognition runs in the platform's recognizer (Apple, Google, or the browser vendor), which may process audio on its own servers. With `dictation` configured, the transcript text goes to that model with `store: false`. Leave the block unset to send no transcripts to a model; clients then insert raw transcripts.
 - Confidential VMs can narrow provider/hypervisor threats, but they do not protect against compromised software inside the trusted guest. Attestation and external key release would be a separate security project, not a box to check on this service. [Confidential VM model](https://docs.cloud.google.com/confidential-computing/confidential-vm/docs/about-cvm).
@@ -836,13 +836,13 @@ collector reads only inside the session's own directory and does not search
 upward for a repository root.
 
 For a sudo Claude Code or OpenCode review, the host verifies the wrapper and the provider
-executable under `/opt/infinite-reviewer/v1/bin`. It checks the shipped wrapper
-or its named-instance rendering and checks ownership and permissions along both
+executable under `/opt/infinite-reviewer/v1/bin`. It checks the expected wrapper
+fingerprint and checks ownership and permissions along both
 paths, including symlink hops. The executables and directories must be root-owned
 and free of group or other write permissions. A failed check returns
 `unsupported` before spawning even a version probe, and the host logs the
-deployment step. Direct launches run as the host account and rely on the
-operator's configured executable.
+deployment step. The host accepts a Claude Code verdict only after a successful
+result and exit status zero. The parser stops the process early only on failure.
 
 The host marks every reviewer subprocess with `INFINITE_REVIEWER=1` and
 requests that assignment explicitly through sudo. With the installed
@@ -852,12 +852,29 @@ files, and skips workspace trust registration. OpenCode's `--version`,
 The member CLI tree under `/opt/infinite-agents/v1` can still be updated by the
 agent account. [Reviewer installation](../deploy/ubuntu/README.md#permission-reviewer-clis)
 
-Under sudo, Claude Code and OpenCode use the agent account for its provider login. Claude Code's
-`~/.claude` and OpenCode's data directory remain writable by other sessions
-under that account. Changes to credentials, cached provider state or endpoints
-that a CLI reads there can affect the account or service that produces a
-verdict. Installing root-owned executables leaves this shared-home boundary in
-place.
+With `permissionAgent.isolation`, the host runs Claude Code and OpenCode as
+the configured `user` through sudo. At config load it rejects `root`, the host
+account and accounts targeted by other configured launches. It also rejects
+numeric targets for `sudo`, `doas` and `run0`, plus `env` launches it cannot resolve.
+Direct provider profiles return `unsupported`. The reviewer needs a distinct UID,
+no login shell, no agent or workspace group membership and its own `0700` home
+for provider logins. This prevents team members from writing to the reviewer's
+process streams or changing its credentials through a shared Unix account.
+
+The host checks the dedicated wrappers in `launcherDir` against one shipped
+fingerprint for all instances. The wrappers remove provider credential and
+endpoint overrides and keep temporary files under the reviewer's home.
+The host creates a fresh `0755` turn directory under the host-owned
+`workRoot` (mode `0710`). Assign it to the reviewer's private group so only
+the host and reviewer can traverse it.
+The host rejects symbolic links and group or other write access throughout
+that directory chain. Only root or the host may own the ancestors.
+
+Without `isolation`, direct reviews run as the host account. Sudo reviews
+use the member wrapper and account. Other sessions under that account can
+write to the reviewer's process streams, Claude Code's `~/.claude` directory
+and OpenCode's data directory. Changes there can affect a verdict even when
+root owns the executables.
 
 Nanocode runs as the host account with a separate ChatGPT login. It does
 not use the sudo wrapper or the agent account's home. If any agent or team

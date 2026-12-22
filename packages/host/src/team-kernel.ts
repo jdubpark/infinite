@@ -8,9 +8,15 @@ import { accountSettingPrompt, type Prompt } from "@infinite/attention";
 import { isCollapsedPermissionPrompt, oneShotPermissionOption } from "./team-permissions.js";
 import type { Stored } from "./teams.js";
 import { activeStageForRole } from "./stall-recovery.js";
+import { privateSearchAuthors, searchAuthorVisible } from "./team-search-visibility.js";
 
-export function answerFeedback(member: TeamMember, decision: TeamDecision) {
-  return [member.contextFeedback ?? member.prompt, `${decisionAnswerLabel(decision)} answered: ${decision.answer}`].filter(Boolean).join("\n\n");
+export function canReuseMemberPrompt(run: TeamRun, member: TeamMember) {
+  return member.role !== "implementer" || searchAuthorVisible(privateSearchAuthors(run), member.memberId, member.revision);
+}
+
+export function answerFeedback(run: TeamRun, member: TeamMember, decision: TeamDecision) {
+  const previous = canReuseMemberPrompt(run, member) ? member.contextFeedback ?? member.prompt : undefined;
+  return [previous, `${decisionAnswerLabel(decision)} answered: ${decision.answer}`].filter(Boolean).join("\n\n");
 }
 
 export function hasQueuedAnswer(stored: Stored) {
@@ -23,7 +29,7 @@ export function hasQueuedAnswer(stored: Stored) {
       if (decision.revision !== run.revision || !decision.answer) return false;
       const prior = run.members.find(candidate => candidate.memberId === decision.memberId);
       return prior?.status === "stopped" && prior.role === member.role && prior.taskId === member.taskId &&
-        prior.cwd === member.cwd && prior.baseCommit === member.baseCommit && member.contextFeedback === answerFeedback(prior, decision);
+        prior.cwd === member.cwd && prior.baseCommit === member.baseCommit && member.contextFeedback === answerFeedback(run, prior, decision);
     });
   });
 }

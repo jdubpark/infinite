@@ -7,6 +7,7 @@ import { TeamError } from "./team-workspace.js";
 import { isCollapsedPermissionPrompt, permissionEvidenceHash } from "./team-permissions.js";
 import { activeMember, automaticRecoveryLimit, boundedRecoveryText, coordinatorPermissionPrompt, deliveredAtRevision, digest, livePermissionRecoveryStatuses, permissionPromptKey, timestamp } from "./team-kernel.js";
 import { coordinatorRetiredReason, TeamPermissionAgent } from "./team-permission-agent.js";
+import { isSearchChallenger } from "./team-search-visibility.js";
 import type { Stored } from "./teams.js";
 
 const permissionRecoveryStepLimit = 100;
@@ -21,6 +22,13 @@ export class TeamPermissionRecovery extends TeamPermissionAgent {
     if (!request || !livePermissionRecoveryStatuses.has(request.status)) return;
     this.recordPermissionRecoveryStep(stored, request, { decisionId: decision.id, cause, action, decision: outcome, consequence });
     this.finishPermissionRecovery(stored, request, "interrupted", cause, action, outcome, consequence, decision.id);
+  }
+  interruptOpenPermissionRecoveries(stored: Stored, cause: string, action: string, outcome: string, consequence: string) {
+    for (const request of stored.run.permissionRecovery?.requests ?? []) {
+      if (!livePermissionRecoveryStatuses.has(request.status)) continue;
+      this.recordPermissionRecoveryStep(stored, request, { cause, action, decision: outcome, consequence });
+      this.finishPermissionRecovery(stored, request, "interrupted", cause, action, outcome, consequence);
+    }
   }
   advanceExpandedPermissionPrompt(stored: Stored, request: TeamPermissionRecoveryRequest, target: TeamMember, prompt: Prompt) {
     const expansion = request.expansion;
@@ -116,7 +124,7 @@ export class TeamPermissionRecovery extends TeamPermissionAgent {
     if (!run.permissions || run.permissionsRevokedAt || stored.halt || ["paused", "cancelled", "blocked"].includes(run.status))
       return "The run is paused, stopped, blocked, or its permission policy was revoked.";
     if (this.agentEligible(stored)) return coordinatorRetiredReason;
-    if (request.revision !== run.revision || request.targetMemberId !== target.memberId || request.targetSessionId !== target.sessionId ||
+    if (isSearchChallenger(run, target.memberId) || request.revision !== run.revision || request.targetMemberId !== target.memberId || request.targetSessionId !== target.sessionId ||
         target.revision !== run.revision || target.role === "permission-coordinator" || !activeMember(target))
       return "The target member assignment is no longer current.";
     if (request.policyHash !== digest(run.permissions) || Date.now() >= Date.parse(request.expiresAt))

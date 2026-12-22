@@ -152,6 +152,7 @@ infinite team answer TEAM_ID QUESTION_ID "Choice"
 infinite team processes-ended TEAM_ID
 infinite routine list
 infinite routing status PROJECT_ID
+infinite search status PROJECT_ID --json
 infinite permissions status
 infinite halt
 infinite fuse
@@ -163,6 +164,16 @@ infinite understand check --file def.json
 ```
 
 Additional CLI command families cover goals (`infinite goal`), autonomy (`infinite autonomy`), replay eval (`infinite eval`), judge calibration (`infinite duels`), and project signals (`infinite signal`). Press `Enter` to claim steering, `Ctrl+G` to monitor read-only, `Ctrl+E` for the AES-GCM encrypted local draft editor, or `Ctrl+]` to detach. See [CLI contract](docs/cli.md), [workspace sync](docs/workspace-sync.md), and [hybrid execution](docs/hybrid-execution.md).
+
+#### Search and optimization relays
+
+Both modes default to off. The owner can update an enrolled project with `infinite repo init --search live --search-start after-fail --search-share 0.1 --optimization-relay auto`. Check `infinite search status PROJECT_ID --json` for the saved policy, effective routing period, start counts and reasons the host is waiting.
+
+Search requires automatic start routing and a new goal task with one owner-pinned command that fails on its base. The host verifies the files outside the task's write scope. A challenger must come from a different model family. At a 10% share, the first live reservation needs nine prior applied starts. Check `requiredMinutes` for the time the goal must have left. With two attempts and the default time limits, live search requires 165 minutes remaining. The host leaves shorter deadlines unchanged. The host pauses new searches after fewer than two rescues in the last ten widened searches. The owner can pause or resume with `infinite search pause PROJECT_ID` or `infinite search resume PROJECT_ID`. Resume clears the rescue window.
+
+The status command shows where the checks run. Projects configured for Sprite checks use a separate fork for the base and each candidate. The host verifies the candidate's commit, tree, parent and pinned files before sending it to the fork. Only the base can supply a new reusable image. If the selected service becomes unavailable, the host stops the search. It never moves those checks to the host. The final integration checks still run independently.
+
+A relay changes the context of an already scheduled goal cycle. It adds no workers. New goals pin the project policy. In `shadow` mode the host records a proposal and keeps the previous work. In `auto` mode it can omit prior strategy notes once per goal revision. This requires a calibrated owner metric, recorded approval of held-out results, two comparable reviewed misses, isolated Sprite workers and independent review. A missing profile or shared provider home keeps the ordinary handoff. The owner can read the decision and references at `GET /api/goals/:id/relay`. See the [decision rule](docs/superpowers/specs/2026-12-21-selective-optimization-relay-design.md#decision-at-the-cycle-boundary).
 
 ### Browser (`apps/web`)
 
@@ -177,6 +188,10 @@ SwiftUI + CryptoKit desktop client (`npm run desktop:install`, requires macOS 14
 Expo / React Native client (Android-first with iOS build configuration). Always connects over `@infinite/remote` encrypted WebSockets (direct Tailscale Serve HTTPS or blind relay behind Cloudflare Access), storing keys in Android Keystore or iOS Keychain via `expo-secure-store`. Features Board, Decision Queue (`/decisions`, oldest-first session prompts, team decisions, and mission decisions with explicit control takeover and idempotent retries), Sessions (Attention Brief, Conversation, Activity, Read-only Files, Screen plus steering), Understand (Current vs Planned vs Difference, Work Briefs, native SVG diagrams, offline metadata cache), Teams (with blackboard evidence sheet, outcome groups, wait reasons, and spinner-only indicators), Goals (with Reported numbers curves over the relay), Missions (with live progress inspector), Cost, Permissions, native speech dictation (`ExpoSpeechRecognition`), and optional minimal-body Expo push notifications.
 
 Open **Board → Decisions** to review pending requests. A link from Feed opens the selected request. If it has left the queue, choose **Review remaining decisions** to continue.
+
+Open **Feed → Opportunities** for up to three suggestions from recent project updates. **Explore** shows the source post and a way to test the idea. A possible benefit is a hypothesis. The host uses local rules for common English phrases and can request a suggestion during an existing Feed model turn. Opening this tab makes no model call.
+
+The owner can save an idea for later or dismiss it until the evidence changes. **Discuss** opens a reply to the source post. **Prototype** and **Create goal** open editable drafts for that project. Work starts only when the owner chooses **Start team** or **Start goal**. The project’s usual checks and delivery settings apply.
 
 The owner can tap **Approve once** or **Reject** on a complete Claude Bash prompt with a clear one-time choice. The phone takes free control for that answer and checks the current request before sending. Another device keeps control until you choose **Take over**. Open **More options** to review a persistent permission. If delivery is uncertain, **Retry** sends the original answer with the same request ID.
 

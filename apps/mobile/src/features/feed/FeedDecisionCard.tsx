@@ -153,7 +153,7 @@ export function FeedDecisionCard({
                   pressed && interactive && s.pressed,
                 ]}
               >
-                <Text style={[s.optionLabel, isDanger && s.optionLabelDanger]} numberOfLines={2}>
+                <Text style={[s.optionLabel, isDanger && s.optionLabelDanger]}>
                   {checked ? "✓ " : ""}
                   {option.label}
                 </Text>
@@ -225,7 +225,7 @@ export function FeedDecisionCard({
                   pressed && interactive && s.pressed,
                 ]}
               >
-                <Text style={[s.optionLabel, isDanger && s.optionLabelDanger]} numberOfLines={2}>
+                <Text style={[s.optionLabel, isDanger && s.optionLabelDanger]}>
                   {option.label}
                 </Text>
                 {option.recommended ? <Text style={s.recommendedTag}>Recommended</Text> : null}
@@ -252,6 +252,7 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   },
   top: {
     flexDirection: "row",
+    flexWrap: "wrap",
     alignItems: "center",
     justifyContent: "space-between",
     gap: 8,
@@ -287,8 +288,9 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     gap: 8,
   },
   optionPill: {
-    minHeight: 40,
-    borderRadius: feedTheme.radius.pill,
+    minHeight: 48,
+    flexWrap: "wrap",
+    borderRadius: feedTheme.radius.card,
     borderWidth: 1,
     borderColor: feedTheme.colors.buttonOutline,
     paddingHorizontal: 14,
@@ -310,7 +312,9 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     borderColor: feedTheme.colors.fight,
   },
   optionLabel: {
-    flex: 1,
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: 110,
     fontSize: 14,
     lineHeight: 18,
     fontWeight: "700",
@@ -320,7 +324,7 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     color: feedTheme.colors.fight,
   },
   recommendedTag: {
-    fontSize: 11,
+    fontSize: 12,
     fontWeight: "700",
     color: feedTheme.colors.blue,
   },
@@ -339,10 +343,10 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     textAlignVertical: "top",
   },
   primaryBtn: {
-    minHeight: 38,
+    minHeight: 48,
     paddingHorizontal: 16,
     borderRadius: feedTheme.radius.pill,
-    backgroundColor: feedTheme.colors.blue,
+    backgroundColor: feedTheme.colors.blueFill,
     alignItems: "center",
     justifyContent: "center",
   },
@@ -355,7 +359,7 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     color: feedTheme.colors.onAccent,
   },
   secondaryBtn: {
-    minHeight: 38,
+    minHeight: 48,
     paddingHorizontal: 16,
     borderRadius: feedTheme.radius.pill,
     borderWidth: 1,

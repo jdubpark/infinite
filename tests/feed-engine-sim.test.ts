@@ -29,10 +29,11 @@ const OPS = [
   "unrepost", "bookmark", "unbookmark", "view", "follow", "unfollow", "agent-follow", "agent-unfollow",
   "self", "mute", "unmute", "pause",
   "resume", "request", "retry", "conflict", "speed", "halt", "fuse", "release", "restart", "rollback",
+  "later-opportunity", "dismiss-opportunity", "restore-opportunity", "launch-opportunity", "reserve-opportunity", "rollback-opportunity",
 ] as const;
 type Operation = typeof OPS[number];
 type Invariant = "seq-monotonic" | "counter-parity" | "projection-idempotency" | "request-idempotency"
-  | "follow-self-forbid" | "honesty-provenance" | "halt-and-fuse-fence";
+  | "follow-self-forbid" | "honesty-provenance" | "halt-and-fuse-fence" | "opportunity-state-parity";
 type Draft = Parameters<FeedStore["createPost"]>[0];
 type Expected = {
   draft: Draft;
@@ -42,6 +43,8 @@ type Expected = {
 };
 type Request = { requestId: string; body: string; postId: string };
 type Gate = "halt" | "fuse" | "clear";
+type OpportunityState = "later" | "dismissed" | "launched" | undefined;
+const OPPORTUNITY_IDS = ["a", "b", "c"].map(character => character.repeat(64));
 type Mutant = {
   name: string;
   invariant: Invariant;
@@ -120,6 +123,9 @@ async function simulate(seed: number, counts: Counts, mutant?: Mutant) {
   const options = { databasePath: evidenceDatabasePath(directory), vaultKey: randomBytes(32) };
   const posts: Expected[] = [];
   const requests: Request[] = [];
+  const opportunities = new Map<string, OpportunityState>(OPPORTUNITY_IDS.map(id => [id, undefined]));
+  const reservations = new Map<string, { kind: "team" | "goal"; requestId: string }>();
+  const versions = new Map<string, string>();
   const sequence: { id: string; seq: number }[] = [];
   const following = new Map(ACTORS.map(id => [id, new Set<string>()]));
   const muted = new Set<string>();
@@ -308,6 +314,14 @@ async function simulate(seed: number, counts: Counts, mutant?: Mutant) {
           assert.deepEqual(rows.filter(row => row.body === request.body).map(row => row.id), [request.postId]);
         }
       });
+      check("opportunity-state-parity", () => {
+        for (const [id, expected] of opportunities) {
+          const saved = store.opportunityState(id);
+          assert.equal(saved.state, expected, id);
+          assert.deepEqual(saved.pending, reservations.get(id));
+          assert.equal(saved.version, versions.get(id));
+        }
+      });
       assert.equal(store.getSpeed(), speed);
       assert.equal(engine.runtime().speed, speed);
       assert.equal(Boolean(halt.view().host), gate === "halt");
@@ -449,6 +463,34 @@ async function simulate(seed: number, counts: Counts, mutant?: Mutant) {
           requests.push({ requestId, body, postId });
           break;
         }
+        case "reserve-opportunity": {
+          const id = random.pick(OPPORTUNITY_IDS);
+          const pending = { kind: random.pick(["team", "goal"] as const), requestId: requestAt(step) };
+          store.reserveOpportunity(id, pending.kind, pending.requestId);
+          reservations.set(id, pending);
+          break;
+        }
+        case "later-opportunity": case "dismiss-opportunity": case "restore-opportunity": case "launch-opportunity": {
+          const id = random.pick(OPPORTUNITY_IDS);
+          const state = { "later-opportunity": "later", "dismiss-opportunity": "dismissed",
+            "restore-opportunity": undefined, "launch-opportunity": "launched" } as const;
+          store.setOpportunityState(id, state[op], posts[0]?.id);
+          reservations.delete(id);
+          const saved = store.opportunityState(id);
+          if (saved.version) versions.set(id, saved.version);
+          opportunities.set(id, state[op]);
+          break;
+        }
+        case "rollback-opportunity": {
+          const id = random.pick(OPPORTUNITY_IDS);
+          const interrupted = opportunities.get(id) === "later" ? "dismissed" : "later";
+          assert.throws(() => store.runAtomic(() => {
+            store.setOpportunityState(id, interrupted);
+            throw new Error("interrupted opportunity write");
+          }), /interrupted opportunity write/);
+          await restart();
+          break;
+        }
         case "restart":
           await restart();
           break;
@@ -464,6 +506,8 @@ async function simulate(seed: number, counts: Counts, mutant?: Mutant) {
     await apply("release");
     await apply("fight");
     await apply("request");
+    await apply("later-opportunity");
+    await apply("restart");
     for (let cycle = 0; cycle < 2; cycle++) {
       const choices = [...OPS];
       while (choices.length) await apply(choices.splice(random.int(0, choices.length - 1), 1)[0]!);
@@ -727,7 +771,7 @@ test("Host credentials stay out of projected posts and control labels", async ()
 });
 
 const SEEDS = 40;
-test("Feed keeps seven invariants after every operation and SQLite restart", { timeout: 120_000 }, async t => {
+test("Feed keeps eight invariants after every operation and SQLite restart", { timeout: 120_000 }, async t => {
   const counts: Counts = {};
   const only = process.env.FEED_SIM_SEED;
   const seeds = only === undefined ? Array.from({ length: SEEDS }, (_, index) => index + 1) : [Number(only)];
@@ -811,6 +855,14 @@ const MUTANTS: Mutant[] = [
     mutate(store) {
       const write = store.createPost.bind(store);
       store.createPost = draft => write(draft.authority === "agent-claim" ? { ...draft, authority: "host-receipt" } : draft);
+    },
+  },
+  {
+    invariant: "opportunity-state-parity", name: "opportunity state exists only in memory",
+    mutate(store) {
+      const volatile = new Map<string, OpportunityState>();
+      store.opportunityState = id => ({ state: volatile.get(id) });
+      store.setOpportunityState = (id, state) => { volatile.set(id, state); };
     },
   },
   { invariant: "halt-and-fuse-fence", name: "the arena ignores a host halt", bypass: "halt" },

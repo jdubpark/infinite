@@ -9,7 +9,7 @@ import type { Bootstrap } from "./types.js";
 
 export interface OpenCodeLaunchCommand { command: string; prefix: readonly string[] }
 
-export type IsolationVerdict = { ok: true } | { ok: false; reason: string };
+export type IsolationVerdict = { ok: true } | { ok: false; reason: string; stopped?: "aborted" | "timeout" };
 
 export function openCodeSecondArgs(command: readonly string[], rest: readonly string[] = []): string[] {
   return [...command, "--standalone", ...rest.filter(arg => arg !== "--standalone")];
@@ -125,23 +125,25 @@ export function openCodeMemberContent(cwd: string): unknown[] {
 
 const WRAPPER_EXPORT = /^\s*export OPENCODE_CONFIG_DIR=(\/\S+) OPENCODE_DISABLE_PROJECT_CONFIG=1 OPENCODE_DISABLE_CLAUDE_CODE=1$/m;
 const DEPLOY = "install deploy/ubuntu/agent-wrapper.sh as the opencode launcher and create its empty root-owned configuration directory (deploy/ubuntu/README.md)";
+const REVIEWER_DEPLOY = "install deploy/ubuntu/reviewer-wrapper.sh as the opencode launcher and create the empty root-owned /opt/infinite-reviewer/v1/opencode-config directory (deploy/ubuntu/README.md)";
 
-export function checkOpenCodeWrapper(launch: OpenCodeLaunchCommand, trustedUids: readonly number[] = [0]): IsolationVerdict {
+export function checkOpenCodeWrapper(launch: OpenCodeLaunchCommand, trustedUids: readonly number[] = [0], isolatedReviewer = false): IsolationVerdict {
+  const refuse = (reason: string): IsolationVerdict => ({ ok: false, reason: `${reason}; ${isolatedReviewer ? REVIEWER_DEPLOY : DEPLOY}` });
   const executable = launch.prefix.at(-1);
-  if (!executable) return { ok: false, reason: `the sudo launch names no executable; ${DEPLOY}` };
+  if (!executable) return refuse("the sudo launch names no executable");
   try {
     const real = realpathSync(executable);
     const chain = rootOwnedChain(real, trustedUids);
-    if (chain) return { ok: false, reason: `${executable}: ${chain}; ${DEPLOY}` };
+    if (chain) return refuse(`${executable}: ${chain}`);
     const match = WRAPPER_EXPORT.exec(readFileSync(real, "utf8"));
-    if (!match) return { ok: false, reason: `${executable} does not set the OpenCode isolation variables; ${DEPLOY}` };
+    if (!match) return refuse(`${executable} does not set the OpenCode isolation variables`);
     const directory = realpathSync(match[1]);
     const problem = rootOwnedChain(directory, trustedUids);
-    if (problem) return { ok: false, reason: `${match[1]}: ${problem}; ${DEPLOY}` };
-    if (!lstatSync(directory).isDirectory() || readdirSync(directory).length > 0) return { ok: false, reason: `${match[1]} is not an empty directory; ${DEPLOY}` };
+    if (problem) return refuse(`${match[1]}: ${problem}`);
+    if (!lstatSync(directory).isDirectory() || readdirSync(directory).length > 0) return refuse(`${match[1]} is not an empty directory`);
     return { ok: true };
   } catch {
-    return { ok: false, reason: `the OpenCode wrapper or its configuration directory cannot be inspected; ${DEPLOY}` };
+    return refuse("the OpenCode wrapper or its configuration directory cannot be inspected");
   }
 }
 
@@ -166,12 +168,13 @@ function hasManagedDenials(source: string): boolean {
   );
 }
 
-async function checkOpenCodeManagedPolicy(directory: string, trustedUids: readonly number[], sudo: boolean): Promise<IsolationVerdict> {
+async function checkOpenCodeManagedPolicy(directory: string, trustedUids: readonly number[], sudo: boolean, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<IsolationVerdict> {
   const dir = resolve(directory);
   const file = join(dir, "opencode.json");
-  const refuse = (reason: string): IsolationVerdict => ({
+  const refuse = (reason: string, stopped?: "aborted" | "timeout"): IsolationVerdict => ({
     ok: false,
     reason: `${reason}. Install deploy/ubuntu/opencode.json in ${MANAGED_POLICY_DIR} as described in deploy/ubuntu/README.md`,
+    ...(stopped ? { stopped } : {}),
   });
   try {
     const chain = rootOwnedChain(dir, trustedUids, { publicDirectories: true });
@@ -184,12 +187,15 @@ async function checkOpenCodeManagedPolicy(directory: string, trustedUids: readon
     if ((stat.mode & 0o066) !== 0o044) return refuse(`${file} must be readable by the OpenCode account and writable only by its owner`);
     if (!hasManagedDenials(readFileSync(file, "utf8"))) return refuse(`${file} must contain static wildcard denials for integration.use and plugin.use`);
     if (sudo && process.platform === "linux") {
+      if (options?.signal?.aborted) return refuse("the ACL check was aborted", "aborted");
+      if (options?.timeoutMs !== undefined && options.timeoutMs <= 0) return refuse("the ACL check timed out", "timeout");
       const acl = await runCheck("/usr/bin/python3", ["-I", "-S", "-c", [
         "import os, sys",
         "from pathlib import Path",
         "policy = Path(sys.argv[1])",
         "sys.exit(any('system.posix_acl_access' in os.listxattr(path) for path in (policy, *policy.parents)))",
-      ].join("\n"), file], { cwd: "/", env: {} });
+      ].join("\n"), file], { cwd: "/", env: {}, timeoutMs: options?.timeoutMs, signal: options?.signal });
+      if (acl.stopped) return refuse(`cannot verify ACL-free access to ${file} for the sudo account`, acl.stopped);
       if (acl.code !== 0) return refuse(`cannot verify ACL-free access to ${file} for the sudo account`);
     }
     return { ok: true };
@@ -198,29 +204,70 @@ async function checkOpenCodeManagedPolicy(directory: string, trustedUids: readon
   }
 }
 
-function runCheck(command: string, args: string[], options: { env: NodeJS.ProcessEnv; cwd: string }): Promise<{ code: number; stdout: string }> {
+function runCheck(command: string, args: string[], options: { env: NodeJS.ProcessEnv; cwd: string; timeoutMs?: number; signal?: AbortSignal }): Promise<{ code: number; stdout: string; stopped?: "aborted" | "timeout" }> {
   return new Promise(resolve => {
+    if (options.signal?.aborted) { resolve({ code: 1, stdout: "", stopped: "aborted" }); return; }
+    const limit = Math.min(60_000, Math.max(1, options.timeoutMs ?? 60_000));
+    if (options.timeoutMs !== undefined && options.timeoutMs <= 0) { resolve({ code: 1, stdout: "", stopped: "timeout" }); return; }
+    let settled = false;
+    let child: ReturnType<typeof execFile> | undefined;
+    const finish = (outcome: { code: number; stdout: string; stopped?: "aborted" | "timeout" }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onAbort);
+      resolve(outcome);
+    };
+    const kill = () => { try { child?.kill("SIGKILL"); } catch {} };
+    const onAbort = () => { kill(); finish({ code: 1, stdout: "", stopped: "aborted" }); };
+    const timer = setTimeout(() => { kill(); finish({ code: 1, stdout: "", stopped: "timeout" }); }, limit);
+    timer.unref?.();
+    options.signal?.addEventListener("abort", onAbort, { once: true });
     try {
-      execFile(command, args, { env: options.env, cwd: options.cwd, timeout: 60_000, maxBuffer: 1024 * 1024, encoding: "utf8", windowsHide: true }, (error, stdout) => {
-        const code = error ? (typeof (error as NodeJS.ErrnoException).code === "number" ? (error as NodeJS.ErrnoException).code as unknown as number : 1) : 0;
-        resolve({ code, stdout: String(stdout) });
+      child = execFile(command, args, {
+        env: options.env, cwd: options.cwd, maxBuffer: 1024 * 1024, encoding: "utf8", windowsHide: true,
+      }, (error, stdout) => {
+        if (!error) { finish({ code: 0, stdout: String(stdout) }); return; }
+        const err = error as NodeJS.ErrnoException;
+        const code = typeof err.code === "number" ? err.code as unknown as number : 1;
+        finish({ code, stdout: String(stdout) });
       });
     } catch {
-      resolve({ code: 1, stdout: "" });
+      finish({ code: 1, stdout: "" });
     }
   });
 }
 
-export async function verifyOpenCodeIsolation(input: { launch: OpenCodeLaunchCommand; env: NodeJS.ProcessEnv; cwd: string; hostDir?: string; trustedUids?: readonly number[]; content?: readonly unknown[]; managedPolicyDir?: string; directMember?: boolean }): Promise<IsolationVerdict> {
+interface OpenCodeIsolationInput {
+  launch: OpenCodeLaunchCommand;
+  env: NodeJS.ProcessEnv;
+  cwd: string;
+  hostDir?: string;
+  trustedUids?: readonly number[];
+  content?: readonly unknown[];
+  managedPolicyDir?: string;
+  directMember?: boolean;
+  isolatedReviewer?: boolean;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export async function verifyOpenCodeIsolation(input: OpenCodeIsolationInput): Promise<IsolationVerdict> {
+  const deadline = input.timeoutMs !== undefined ? Date.now() + Math.max(1, input.timeoutMs) : undefined;
+  const remaining = () => deadline === undefined ? undefined : deadline - Date.now();
+  if (input.signal?.aborted) return { ok: false, reason: "the configuration check was aborted", stopped: "aborted" };
+  if (deadline !== undefined && remaining()! <= 0) return { ok: false, reason: "the configuration check timed out", stopped: "timeout" };
   const sudo = isSudoLaunch(input.launch.command);
   if (sudo) {
-    const wrapper = checkOpenCodeWrapper(input.launch, input.trustedUids);
+    const wrapper = checkOpenCodeWrapper(input.launch, input.trustedUids, input.isolatedReviewer);
     if (!wrapper.ok) return wrapper;
   }
   const policyDir = input.managedPolicyDir ?? (process.platform === "linux" ? MANAGED_POLICY_DIR : undefined);
   if (policyDir === undefined) return { ok: false, reason: "OpenCode 2 requires the Linux /etc/opencode managed policy" };
-  const policy = await checkOpenCodeManagedPolicy(policyDir, input.trustedUids ?? [0], sudo);
+  const policy = await checkOpenCodeManagedPolicy(policyDir, input.trustedUids ?? [0], sudo, { timeoutMs: remaining(), signal: input.signal });
   if (!policy.ok) return policy;
+  if (input.signal?.aborted) return { ok: false, reason: "the configuration check was aborted", stopped: "aborted" };
+  if (deadline !== undefined && remaining()! <= 0) return { ok: false, reason: "the configuration check timed out", stopped: "timeout" };
   let content = input.content ?? [];
   if (input.env.OPENCODE_CONFIG_CONTENT) {
     try { content = [JSON.parse(input.env.OPENCODE_CONFIG_CONTENT)]; } catch { return { ok: false, reason: "the host's configuration content is not JSON" }; }
@@ -231,7 +278,10 @@ export async function verifyOpenCodeIsolation(input: { launch: OpenCodeLaunchCom
     const problem = privateDirectoryProblem(direct, process.getuid?.(), trustedUids);
     if (problem) return { ok: false, reason: problem };
   }
-  const result = await runCheck(input.launch.command, [...input.launch.prefix, ...openCodeSecondArgs(["debug", "config"])], { env: input.env, cwd: input.cwd });
+  const result = await runCheck(input.launch.command, [...input.launch.prefix, ...openCodeSecondArgs(["debug", "config"])], {
+    env: input.env, cwd: input.cwd, timeoutMs: remaining(), signal: input.signal,
+  });
+  if (result.stopped) return { ok: false, reason: "the configuration check did not run", stopped: result.stopped };
   if (result.code !== 0) return { ok: false, reason: "the configuration check did not run" };
   return openCodeConfigIsolation(result.stdout, {
     hostDir: input.hostDir, trustedUids, content,

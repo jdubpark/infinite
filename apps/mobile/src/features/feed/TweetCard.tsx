@@ -29,7 +29,6 @@ import {
 import {
   FeedAvatar,
   MentionText,
-  bodyAfterReplyMention,
   linkedEntityLabel,
   mentionLabel,
   plainMentions,
@@ -200,7 +199,6 @@ export const TweetCard = memo(function TweetCard({
   const s = styles(feedTheme);
   const handles = useFeedHandles();
   const hostAuthor = post.author.origin === "host-entity";
-  const shownBody = bodyAfterReplyMention(post.body, post.replyToHandle);
   const replyTo = post.replyToHandle ? mentionLabel(handles, post.replyToHandle) : undefined;
   const [busyLike, setBusyLike] = useState(false);
   const focal = variant === "focal";
@@ -376,7 +374,7 @@ export const TweetCard = memo(function TweetCard({
           </Pressable>
         ) : null}
 
-        <BodyText body={shownBody} focal onPressMention={onPressMention} onPressTag={onPressTag} />
+        <BodyText body={post.body} focal onPressMention={onPressMention} onPressTag={onPressTag} />
         {chips}
         {post.quotedPost ? (
           <QuotedTweet quote={post.quotedPost} nowMs={nowMs} onPress={onPressQuote} />
@@ -419,7 +417,7 @@ export const TweetCard = memo(function TweetCard({
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`Post by ${post.author.displayName}, ${authority}: ${plainMentions(handles, shownBody)}`}
+      accessibilityLabel={`Post by ${post.author.displayName}, ${authority}: ${plainMentions(handles, post.body)}`}
       onPress={onPressPost ? () => onPressPost(post) : undefined}
       style={({ pressed }) => [s.cell, !connectBelow && s.cellDivider, pressed && onPressPost && s.rowPressed]}
     >
@@ -521,7 +519,7 @@ export const TweetCard = memo(function TweetCard({
             </Pressable>
           ) : null}
 
-          <BodyText body={shownBody} focal={false} onPressMention={onPressMention} onPressTag={onPressTag} />
+          <BodyText body={post.body} focal={false} onPressMention={onPressMention} onPressTag={onPressTag} />
           {chips}
           {post.quotedPost ? (
             <QuotedTweet

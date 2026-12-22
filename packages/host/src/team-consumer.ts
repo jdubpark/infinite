@@ -13,7 +13,7 @@ import { pathField, planDigest, profileIdentity, type ReplacementCause } from ".
 import { taskFeatures } from "./task-features.js";
 import { recordedTaskLimitations } from "./team-task-limitations.js";
 import { TeamError, assertMemberReadOnly, assertMemberScope, captureDeliveryBaseline, captureMemberResult, integrateMemberResult, prepareRecoveryWorkspaceFromSource, prepareVerificationWorkspace, teamCommand, teamGitArgs, teamHead, teamOperationCommand, validateTeamPlan, type CommandResult } from "./team-workspace.js";
-import { automaticRecoveryLimit, digest, recoveriesUsed, timestamp, type TeamKernel } from "./team-kernel.js";
+import { automaticRecoveryLimit, canReuseMemberPrompt, digest, recoveriesUsed, timestamp, type TeamKernel } from "./team-kernel.js";
 import { ENRICH_LIMIT, isBenignEnrichError, type TeamDiagnostics } from "./team-diagnostics.js";
 import { deliveryBranchMatches, deliveryInspectionHash, type DeliveryReconciliationReport } from "./team-recovery.js";
 import { planRunObjective, runObjectiveNote } from "./objective-runs.js";
@@ -55,7 +55,7 @@ export type ConsumerHost = Pick<TeamKernel, "records" | "config" | "closed" | "s
   readonly intentChecks: Pick<TeamIntent, "consume" | "hold">;
   readonly verdicts: Pick<TeamVerdicts, "consume" | "holdNoChange">;
   readonly readPool?: TeamReadPool;
-  readonly searchRuntime?: TeamSearchRuntime;
+  readonly searchRuntime: TeamSearchRuntime;
   readonly startInProject: <T>(projectId: string, start: () => Promise<T>) => Promise<T>;
   consumePermissionCoordinator(stored: Stored, member: TeamMember): void;
   prefixFor(run: TeamRun): TeamCommand | undefined;
@@ -206,7 +206,7 @@ export class TeamConsumer {
     if (member.role === "intent-checker") { this.host.intentChecks.consume(stored, member); return; }
     if (member.role === "evaluator") { this.host.verdicts.consume(stored, member); return; }
     if (report.kind === "blocked") {
-      if (member.role === "implementer" && this.host.searchRuntime?.onMemberLeft(stored, member, "blocked")) {
+      if (member.role === "implementer" && this.host.searchRuntime.onMemberLeft(stored, member, "blocked")) {
         member.status = "stopped"; this.host.save(stored); return;
       }
       if (member.role === "scout" && this.host.readPool?.failMemberStep(stored, member.memberId, report.summary)) {
@@ -217,7 +217,7 @@ export class TeamConsumer {
       this.host.block(stored, new TeamError(409, "agent-blocked", report.summary), member); return;
     }
     if (report.kind === "question" && ["implementer", "scout", "integrator", "reviewer"].includes(member.role)) {
-      if (member.role === "implementer" && this.host.searchRuntime?.onMemberLeft(stored, member, "question")) {
+      if (member.role === "implementer" && this.host.searchRuntime.onMemberLeft(stored, member, "question")) {
         member.status = "stopped"; this.host.save(stored); return;
       }
       if (member.role === "scout" && this.host.readPool?.failMemberStep(stored, member.memberId, report.question)) {
@@ -317,7 +317,7 @@ export class TeamConsumer {
       }, member); return;
     }
     if (report.kind === "escalate") {
-      if (this.host.searchRuntime?.onMemberLeft(stored, member, "escalate")) {
+      if (this.host.searchRuntime.onMemberLeft(stored, member, "escalate")) {
         member.status = "stopped"; this.host.save(stored); return;
       }
       const task = run.tasks.find(item => item.id === member.taskId && item.memberId === member.memberId);
@@ -331,8 +331,12 @@ export class TeamConsumer {
         this.host.emitWith(stored, "task.escalated", [member.revision, task.id], { memberId: member.memberId, taskId: task.id, revision: member.revision }, () => ({
           fromProfileId: task.escalation?.fromProfileId, toProfileId: task.escalation?.toProfileId,
         }));
-        const next = this.host.newMember(run, "implementer", member.cwd, member.baseCommit, task.id, undefined, profile), escalationNote = `The previous implementer requested escalation: ${report.reason}. Its partial edits are present in this working copy and have passed the host's path-scope check. Inspect them before continuing.`;
-        next.contextFeedback = [member.contextFeedback ?? member.prompt, escalationNote].filter(Boolean).join("\n\n");
+        const next = this.host.newMember(run, "implementer", member.cwd, member.baseCommit, task.id, undefined, profile);
+        const reuse = canReuseMemberPrompt(run, member);
+        const escalationNote = reuse
+          ? `The previous implementer requested escalation: ${report.reason}. Its partial edits are present in this working copy and have passed the host's path-scope check. Inspect them before continuing.`
+          : "Inspect any existing changes in the working copy before continuing.";
+        next.contextFeedback = reuse ? [member.contextFeedback ?? member.prompt, escalationNote].filter(Boolean).join("\n\n") : escalationNote;
         setStoredMemberPrompt(stored, next, teamPromptSpec(run, "implementer", task, escalationNote, next.provider ?? run.provider, next.modelProfile));
         run.members.push(next); this.host.linkReplacement(stored, next, member, "escalation"); task.memberId = next.memberId; task.status = "running";
         run.status = "implementing";
@@ -653,20 +657,27 @@ export class TeamConsumer {
     if (report.kind !== "result") throw new TeamError(409, "wrong-agent-report", "The member did not submit an implementation result.");
     const task = run.tasks.find(item => item.id === member.taskId);
     if (member.role === "implementer" && !task) throw new TeamError(409, "invalid-task", "The implementer has no current task assignment.");
-    if (member.role === "implementer" && this.host.searchRuntime?.onMemberResult(stored, member)) return;
+    if (member.role === "implementer" && this.host.searchRuntime.onMemberResult(stored, member)) return;
+    const released = member.role === "implementer" && !run.replay ? this.host.searchRuntime.findMemberSearch(run, member.memberId, "live") : undefined;
+    const capture = released && this.host.searchRuntime.selectedResult(run, released)?.contestant;
     run.status = "integrating";
     const recovery = run.deliveryRecovery;
     const carriedFrom = member.role === "integrator" && !run.replay && recovery?.status === "replanning" && recovery.revision === run.revision && !recovery.integratedHeadCommit &&
       recovery.baseHeadCommit === member.baseCommit && member.baseCommit === run.baseCommit ? recovery.carriedFromHeadCommit : undefined;
     this.host.operation(stored, "result", async signal => {
-      const commit = await captureMemberResult(member.cwd, member.baseCommit, member.role === "implementer" ? task!.paths : run.goal?.allowedPaths, this.host.prefixFor(run), signal);
+      const measureSearch = Boolean(member.role === "implementer" && task && !run.replay && this.host.searchRuntime.findOpenMemberSearch(run, member.memberId, "measure"));
+      if (capture?.gate?.result === "fail-scope")
+        throw new TeamError(409, "task-scope-violation", "The primary result changed files outside its assigned paths. Its isolated workspace was preserved.");
+      if (capture?.captured && !capture.commit && capture.gate?.result !== "fail-empty")
+        throw new TeamError(409, "invalid-search-result", "The captured primary result is missing its commit.");
+      const commit = capture?.captured ? capture.commit : await captureMemberResult(member.cwd, member.baseCommit,
+        member.role === "implementer" ? task!.paths : run.goal?.allowedPaths, this.host.prefixFor(run), signal, { retainForSearch: measureSearch });
       let head = commit ? (run.replay ? commit : await integrateMemberResult(run.workspace, member.cwd, commit, this.host.prefixFor(run), signal)) : run.headCommit!;
       if (carriedFrom && commit) {
         const recorded = await recordCarriedMerge({ workspace: run.workspace, reviewedHead: carriedFrom, baseHead: run.baseCommit, integratedHead: head, branch: run.branch, prefix: this.host.prefixFor(run), signal });
         head = recorded.head;
         if (!recorded.merged) this.host.event(stored, "The integrated head could not be recorded as a merge of the new base into the reviewed head, so it publishes to a sibling branch and an open pull request cannot move to it by fast-forward.");
       }
-      const measureSearch = Boolean(member.role === "implementer" && task && !run.replay && this.host.searchRuntime?.findOpenMemberSearch(run, member.memberId, "measure"));
       return collectIntegrationData(run, member, commit, head, {
         hasTask: Boolean(task),
         needTree: measureSearch,
@@ -714,7 +725,7 @@ export class TeamConsumer {
         integration: integrationGauge({ tasks: run.tasks, taskId: task.id, memberBase: member.baseCommit, headBefore, changedPaths: task.changedPaths ?? (commit ? undefined : { paths: [], truncated: false }) }),
       }));
       if (commit && member.role === "implementer" && !run.replay) this.host.captureIntegrated(stored, member, task, commit, head);
-      if (member.role === "implementer" && !run.replay) this.host.searchRuntime?.onTaskIntegrated(stored, member, task, commit ?? "", tree ?? "", !commit);
+      if (member.role === "implementer" && !run.replay) this.host.searchRuntime.onTaskIntegrated(stored, member, task, commit ?? "", tree ?? "", !commit);
     }
     if (member.role === "integrator" && run.round > 0) {
       this.host.emitWith(stored, "repair.integrated", [member.revision, run.round], { memberId: member.memberId, revision: member.revision }, () => ({
@@ -797,6 +808,7 @@ export class TeamConsumer {
     run.status = "verifying";
     const sprites = this.host.options?.sprites;
     const onSprite = sprites && spriteChecksEnabled(sprites.config, run) ? sprites : undefined;
+    if (run.relayApplied && !onSprite) throw new TeamError(409, "relay-isolation-required", "This run requires isolated Sprite checks.");
     this.host.operation(stored, "check", async (signal): Promise<CheckBatch> => {
       if (onSprite) {
         const configured = run.handoff?.project ?? this.host.config.projects.find(project => project.id === run.projectId)?.team;
@@ -851,7 +863,7 @@ export class TeamConsumer {
           prior.headCommit === head && (prior.phase ?? "verification") === (result.phase ?? "verification") &&
           prior.command.command === result.command.command && JSON.stringify(prior.command.args) === JSON.stringify(result.command.args)));
         if (repeated) this.host.block(stored, new TeamError(409, "repeated-check-failure", repeatedCheckFailureReason));
-        else this.repair(stored, checkFeedback(results), "check");
+        else this.repair(stored, run.relayApplied ? "Required verification failed. Inspect the command statuses and fix the implementation within the assigned scope. Preserve all required checks." : checkFeedback(results), "check");
       }
     });
   }

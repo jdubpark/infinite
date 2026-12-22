@@ -1,4 +1,5 @@
 import type { TeamCommand, TeamMember, TeamModelProfile, TeamPermissionAgentDecision, TeamPermissionRecoveryView, TeamRun } from "./team-types.js";
+import { isSearchChallenger } from "./team-search-visibility.js";
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -11,7 +12,7 @@ import { collectPermissionEvidence, permissionEvidenceDigest } from "./team-perm
 import type { PermissionAgentServices, PermissionHandled, PermissionRequest } from "./permission-agent-types.js";
 import type { PermissionDeliverySource } from "./permission-delivery.js";
 import { memberTaskOf, permissionScratch, teamPermissionRequest, teamPermissionTarget, teamPermissionTask } from "./team-permission-adapter.js";
-import { activeMember, activeTeamRun, assignment, livePermissionRecoveryStatuses, permissionPromptKey, type TeamKernel, timestamp } from "./team-kernel.js";
+import { activeMember, activeTeamRun, assignment, livePermissionRecoveryStatuses, permissionPromptKey, terminalPermissionCoordinator, type TeamKernel, timestamp } from "./team-kernel.js";
 import type { SpriteMemberWork } from "./sprites/member-work.js";
 import type { Stored } from "./teams.js";
 
@@ -36,7 +37,8 @@ const underReview = (run: TeamRun, sessionId: string, promptId?: number) => prom
 const unreadPermissionPrompt = (prompt: Prompt) => !accountSettingPrompt(prompt) && !prompt.hash && prompt.kind === "permission";
 const agentPermissionPrompt = (prompt: Prompt) => !accountSettingPrompt(prompt) && Boolean(prompt.hash) && (prompt.kind === "permission" || isCollapsedPermissionPrompt(prompt));
 const coordinatorReviewLive = (run: TeamRun) =>
-  run.members.some(member => member.revision === run.revision && member.role === "permission-coordinator" && activeMember(member)) ||
+  run.members.some(member => member.revision === run.revision && member.role === "permission-coordinator" && activeMember(member) &&
+    !(member.status === "unavailable" && terminalPermissionCoordinator(run, member))) ||
   (run.permissionDecisions ?? []).some(decision => ["pending", "reviewing", "approved", "answering"].includes(decision.status)) ||
   (run.permissionRecovery?.requests ?? []).some(request => livePermissionRecoveryStatuses.has(request.status));
 const coordinatorRetiredEvent = "The permission agent now decides this run's provider requests; its coordinator reviews were retired.";
@@ -86,7 +88,7 @@ export class TeamPermissionAgent {
   }
   agentEligible(stored: Stored): boolean {
     const services = this.permissionAgent, run = stored.run;
-    if (!services?.delivery || !services.pipeline || run.permissionsRevokedAt) return false;
+    if (!services?.delivery || services.delivery.active?.() === false || !services.pipeline || run.permissionsRevokedAt) return false;
     try { return services.pipeline.serves(run.projectId).served; } catch { return false; }
   }
   async retireCoordinatorReviews(stored: Stored) {
@@ -102,7 +104,8 @@ export class TeamPermissionAgent {
     return this.agentSwitched.has(stored.run.id);
   }
   private coordinatorReviewsLive(stored: Stored) {
-    return (stored.run.permissionDecisions ?? []).some(decision => ["pending", "reviewing", "approved", "answering"].includes(decision.status));
+    return (stored.run.permissionDecisions ?? []).some(decision => ["pending", "reviewing", "approved", "answering"].includes(decision.status))
+      || (stored.run.permissionRecovery?.requests ?? []).some(request => livePermissionRecoveryStatuses.has(request.status));
   }
   permissionAuthorityChanged(): Promise<void> {
     const affected = () => [...this.host.records.values()].filter(stored => this.agentEligible(stored) &&
@@ -140,8 +143,8 @@ export class TeamPermissionAgent {
       const run = stored.run;
       const member = run.members.find(item => item.sessionId === sessionId && item.revision === run.revision);
       if (!member) continue;
-      if (!activeMember(member) || member.role === "permission-coordinator" || stored.halt ||
-          ["paused", "cancelled", "blocked"].includes(run.status) || !this.agentEligible(stored)) return false;
+      if (isSearchChallenger(run, member.memberId) || !activeMember(member) || member.role === "permission-coordinator" || stored.halt ||
+          ["paused", "cancelled", "blocked"].includes(run.status) || !this.agentServes(stored)) return false;
       if (this.agentHolds(sessionId, promptId)) return true;
       const prefix = `${sessionId}:${promptId}:`;
       const observed = this.agentObserved.get(sessionId);
@@ -194,7 +197,7 @@ export class TeamPermissionAgent {
     if (stored.halt || ["paused", "cancelled", "blocked"].includes(run.status) || !activeTeamRun(run.status) || !this.agentServes(stored))
       return { stale: false, reason: "The run is paused or stopped, or the permission agent no longer serves it." };
     const member = run.members.find(item => item.memberId === memberId && item.sessionId === sessionId);
-    if (!member || member.revision !== run.revision || member.status !== "running" || member.role === "permission-coordinator")
+    if (!member || isSearchChallenger(run, memberId) || member.revision !== run.revision || member.status !== "running" || member.role === "permission-coordinator")
       return { stale: true, reason: "The member assignment is no longer active." };
     return undefined;
   }
@@ -204,12 +207,12 @@ export class TeamPermissionAgent {
   }
   permissionAgentTask(session: Pick<Session, "team">): { title: string; text: string } | undefined {
     const team = session.team, run = team ? this.host.records.get(team.runId)?.run : undefined;
-    return run ? teamPermissionTask(run, memberTaskOf(run, team?.taskId)) : undefined;
+    return run && team && !isSearchChallenger(run, team.memberId) ? teamPermissionTask(run, memberTaskOf(run, team.taskId)) : undefined;
   }
   handOffPermission(stored: Stored, member: TeamMember, state: Awaited<ReturnType<Manager["state"]>>) {
     const run = stored.run, prompt = state.attention.prompt;
     const open = state.status === "running" && state.attention.state === "needs-you" && prompt !== undefined;
-    const served = open && !(state.control && state.control.expiresAt > Date.now()) &&
+    const served = open && !isSearchChallenger(run, member.memberId) && !(state.control && state.control.expiresAt > Date.now()) &&
       member.status === "running" && member.role !== "permission-coordinator" && member.revision === run.revision &&
       !stored.halt && !["paused", "cancelled", "blocked"].includes(run.status) && !coordinatorReviewLive(run);
     const eligible = served && agentPermissionPrompt(prompt!);

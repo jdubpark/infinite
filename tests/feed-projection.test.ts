@@ -8,7 +8,7 @@ import { FEED_OWNER_PROFILE_ID as OWNER } from "@infinite/attention/feed";
 import type { EntryHead } from "../packages/host/src/evidence/entry-types.js";
 import { EvidenceStore, evidenceDatabasePath } from "../packages/host/src/evidence/store.js";
 import { FeedProjector, type FeedHost } from "../packages/host/src/feed-projector.js";
-import { FEED_QUESTION_KEY, feedKeyCheck } from "../packages/host/src/feed-runner.js";
+import { FEED_ANSWER_KEY, FEED_QUESTION_KEY, feedKeyCheck } from "../packages/host/src/feed-runner.js";
 import { FeedStore } from "../packages/host/src/feed-store.js";
 import type { TeamView } from "../packages/host/src/team-types.js";
 
@@ -134,6 +134,7 @@ test("A mirrored report loses its kind prefix, a question report is marked, and 
   entry("report", "question: Which store should hold the index?");
   entry("report", "blocked: api_key=example-test-value");
   entry("direction", "owner steering: Use the smaller index.", { author: "owner", authority: "direction", authorMemberId: undefined });
+  entry("direction", "owner answer: Keep the old index.", { author: "owner", authority: "direction", authorMemberId: undefined });
   entry("finding", "result: this prefix is the agent's own.");
   const found = await rows("t1");
   const by = (body: string) => found.find(row => row.body.startsWith(body));
@@ -144,8 +145,11 @@ test("A mirrored report loses its kind prefix, a question report is marked, and 
   assert.equal(by("Recorded a report.")?.authority, "host-receipt");
   assert.equal(by("Use the smaller index.")?.authority, "owner-direction");
   assert.equal(by("Use the smaller index.")?.authorId, OWNER);
+  assert.equal(by("Use the smaller index.")?.sourceKey?.startsWith(FEED_ANSWER_KEY), false);
+  assert.equal(by("Keep the old index.")?.authority, "owner-direction");
+  assert.equal(by("Keep the old index.")?.sourceKey?.startsWith(FEED_ANSWER_KEY), true);
   assert.equal(by("result: this prefix is the agent's own.")?.authority, "agent-claim");
-  assert.doesNotMatch(JSON.stringify(found.map(row => row.body)), /question:|blocked:|owner steering|example-test-value/);
+  assert.doesNotMatch(JSON.stringify(found.map(row => row.body)), /question:|blocked:|owner steering|owner answer|example-test-value/);
 });
 
 test("A wait reason is a receipt built from its kind and reset time, without the member's title", async t => {

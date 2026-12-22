@@ -1,4 +1,5 @@
 import type { Attention, AttentionState } from "@infinite/attention";
+import { isOpen } from "./search-engine.js";
 import { ACTIVE_MEMBER_STATUSES, memberLimit, type TeamMember, type TeamPermissionDecision, type TeamRun, type TeamStatus } from "./team-types.js";
 
 export const MEMBER_STALL_REASON = "An agent showed no activity twice on the same assignment. Its workspace was preserved.";
@@ -147,6 +148,7 @@ export interface StallRecoveryInput {
     | "status"
     | "members"
     | "tasks"
+    | "searches"
     | "discovery"
     | "reads"
     | "decisions"
@@ -199,9 +201,13 @@ export function evaluateStallRecovery(input: StallRecoveryInput): StallRecoveryD
   if (memberIndex === -1) {
     return { action: "none", guard: "current-assignment", reason: "not-in-run-members" };
   }
+  const task = member.role === "implementer" ? run.tasks.find(item => item.id === member.taskId) : undefined;
+  const search = task && run.searches?.find(item => item.mode === "live" && item.decisionKey === task.id &&
+    item.contestants[0]?.memberId === task.memberId && item.baseCommit === member.baseCommit);
   if (member.role === "implementer") {
-    const task = run.tasks.find(item => item.id === member.taskId && item.memberId === member.memberId);
-    if (!task || (task.revision ?? run.revision) !== run.revision || task.status === "integrated") {
+    const challenger = phase === "detect" && search && isOpen(search) &&
+      search.contestants.some(item => item.memberId === member.memberId && !item.left && !item.resultAt);
+    if (!task || (task.memberId !== member.memberId && !challenger) || (task.revision ?? run.revision) !== run.revision || task.status === "integrated") {
       return { action: "none", guard: "current-assignment", reason: "not-current-task-member" };
     }
   }
@@ -230,7 +236,8 @@ export function evaluateStallRecovery(input: StallRecoveryInput): StallRecoveryD
     item =>
       item.revision === member.revision &&
       item.role === member.role &&
-      item.taskId === member.taskId,
+      item.taskId === member.taskId &&
+      !search?.contestants.some(contestant => contestant.memberId === item.memberId),
   );
   if (superseded) {
     return { action: "none", guard: "current-assignment", reason: "already-superseded" };

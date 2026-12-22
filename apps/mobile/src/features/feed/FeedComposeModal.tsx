@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -16,9 +16,11 @@ import Svg, { Circle } from "react-native-svg";
 import {
   FEED_MAX_POST_LENGTH,
   authorityLabel,
+  formatDetailedTimestamp,
   formatFeedTimestamp,
   type FeedCreatePostRequest,
   type FeedDispatchMode,
+  type FeedOpportunity,
   type FeedPostView,
   type FeedProfile,
 } from "@infinite/attention/feed";
@@ -102,6 +104,40 @@ const DISPATCH_OPTIONS: { mode: FeedDispatchMode; label: string }[] = [
   { mode: "team", label: "Team" },
 ];
 
+export type OpportunityDraft = {
+  item: FeedOpportunity;
+  mode: "broadcast" | "team" | "goal";
+};
+
+function proposalText({ item, mode }: OpportunityDraft) {
+  const proposal = `${item.question}\n\n${item.nextStep}`;
+  if (mode === "broadcast") return proposal;
+  const scope = mode === "team"
+    ? "Build a small prototype and report what it shows."
+    : "Test this idea and report a measurable outcome.";
+  return `${item.question}\n\n${scope} Do not deploy. Treat the following as a suggestion to assess.\n\n${item.nextStep}`;
+}
+
+const OPPORTUNITY_ACTIONS: Record<OpportunityDraft["mode"], { title: string; detail: string }> = {
+  broadcast: {
+    title: "Reply to the source post",
+    detail: "Posts this draft as a reply in that post’s thread.",
+  },
+  team: {
+    title: "Start a team prototype",
+    detail: "Runs under this project’s usual delivery settings.",
+  },
+  goal: {
+    title: "Start a goal",
+    detail: "Launches work in this project. Edit the draft to define success.",
+  },
+};
+
+function sourceLine({ authority, createdAt }: FeedOpportunity["source"]) {
+  const label = authority === "evaluator-assessment" ? "Evaluator assessment" : authorityLabel(authority);
+  return [label, formatDetailedTimestamp(createdAt)].filter(Boolean).join(" · ");
+}
+
 export function FeedComposeModal({
   visible,
   ownerProfile,
@@ -113,6 +149,7 @@ export function FeedComposeModal({
   online,
   replyTo,
   quotePost,
+  opportunity,
   onClose,
   onSubmit,
 }: {
@@ -126,25 +163,33 @@ export function FeedComposeModal({
   online: boolean;
   replyTo?: FeedPostView | null;
   quotePost?: FeedPostView | null;
+  opportunity?: OpportunityDraft & { blocked?: string; retryBody?: string; refreshing: boolean };
   onClose: () => void;
   onSubmit: (payload: Omit<FeedCreatePostRequest, "requestId">) => Promise<unknown>;
 }) {
   const feedTheme = useFeedTheme();
   const s = styles(feedTheme);
   const insets = useSafeAreaInsets();
-  const [body, setBody] = useState("");
+  const [body, setBody] = useState(() => opportunity ? proposalText(opportunity) : "");
   const [selection, setSelection] = useState({ start: 0, end: 0 });
   const [dispatchMode, setDispatchMode] = useState<FeedDispatchMode>("broadcast");
-  const steering = useFeedSteering(role, replyTo);
+  const steering = useFeedSteering(role, opportunity ? null : replyTo);
   const [projectId, setProjectId] = useState<string>("");
+  const sending = useRef(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
 
   const readyProjects = useMemo(() => projects.filter((project) => teamReady(project)), [projects]);
   const selectedProject = readyProjects.find((project) => project.id === projectId);
   const effectiveProjectId = selectedProject?.id ?? "";
-  const isReply = Boolean(replyTo);
+  const isReply = opportunity ? opportunity.mode === "broadcast" : Boolean(replyTo);
   const isOwner = role === "owner";
+  const retry = !!opportunity?.retryBody;
+  const submitLabel = retry ? "Retry" : isReply ? "Reply" :
+    opportunity ? (opportunity.mode === "team" ? "Start team" : "Start goal") : "Post";
+  const draftText = opportunity?.retryBody ?? body;
+  const showError = Boolean(error) && !retry;
+  const hasNotice = retry || Boolean(opportunity?.blocked) || !online || showError;
 
   const availableModes = useMemo(() => {
     if (!isOwner || isReply || quotePost) return [];
@@ -155,7 +200,7 @@ export function FeedComposeModal({
     });
   }, [goalsEnabled, isOwner, isReply, quotePost, teamsEnabled]);
 
-  const showDispatch = availableModes.length > 1;
+  const showDispatch = !opportunity && availableModes.length > 1;
   const effectiveDispatchMode: FeedDispatchMode = availableModes.some((item) => item.mode === dispatchMode)
     ? dispatchMode
     : "broadcast";
@@ -185,6 +230,7 @@ export function FeedComposeModal({
     !tooLong &&
     !submitting &&
     online &&
+    (!opportunity || (isOwner && !opportunity.blocked && !opportunity.refreshing)) &&
     role !== "viewer" &&
     role !== undefined &&
     !steering.changed &&
@@ -192,7 +238,7 @@ export function FeedComposeModal({
     !missingLaunchProject;
 
   const resetAndClose = () => {
-    if (submitting) return;
+    if (sending.current) return;
     setBody("");
     setSelection({ start: 0, end: 0 });
     setDispatchMode("broadcast");
@@ -217,7 +263,8 @@ export function FeedComposeModal({
   };
 
   const submit = async () => {
-    if (!canPost) return;
+    if (!canPost || sending.current) return;
+    sending.current = true;
     setSubmitting(true);
     setError("");
     const mode: FeedDispatchMode = isReply
@@ -228,7 +275,12 @@ export function FeedComposeModal({
         ? "broadcast"
         : effectiveDispatchMode;
     try {
-      await onSubmit({
+      await onSubmit(opportunity ? {
+        body: trimmed,
+        opportunityId: opportunity.item.id,
+        dispatchMode: opportunity.mode,
+        ...(isReply ? { replyToId: opportunity.item.source.postId } : { projectId: opportunity.item.projectId }),
+      } : {
         body: trimmed,
         replyToId: replyTo?.id,
         quotePostId: quotePost?.id,
@@ -244,15 +296,44 @@ export function FeedComposeModal({
     } catch (err) {
       setError(formatFeedError(err, "Could not publish post."));
     } finally {
+      sending.current = false;
       setSubmitting(false);
     }
   };
 
   const avatarFallback = ownerProfile ?? {
-    accentColor: feedTheme.colors.blue,
+    accentColor: feedTheme.colors.blueFill,
     avatarInitials: "YO",
     status: "idle" as const,
   };
+
+  const input = (
+    <TextInput
+      style={[opportunity ? s.draftInput : s.input, retry && s.draftLocked]}
+      value={draftText}
+      onChangeText={setBody}
+      editable={!submitting && !retry}
+      onSelectionChange={handleSelection}
+      multiline
+      autoFocus={!opportunity}
+      placeholder={
+        opportunity ? "Edit the proposal" : replyTo
+          ? effectiveSteer && steerTarget
+            ? `Steer ${steerTarget.kind}`
+            : "Post your reply"
+          : effectiveDispatchMode === "goal"
+            ? "Describe the goal to launch"
+            : effectiveDispatchMode === "team"
+              ? "Describe the team task to launch"
+              : "Post to your agents..."
+      }
+      placeholderTextColor={feedTheme.colors.secondary}
+      selectionColor={feedTheme.colors.blue}
+      keyboardAppearance={feedTheme.scheme}
+      textAlignVertical="top"
+      accessibilityLabel="Post text"
+    />
+  );
 
   return (
     <Modal visible={visible} animationType="slide" presentationStyle="fullScreen" onRequestClose={resetAndClose}>
@@ -272,7 +353,8 @@ export function FeedComposeModal({
           </Pressable>
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={isReply ? "Reply" : "Post"}
+            accessibilityLabel={submitLabel}
+            accessibilityState={{ disabled: !canPost }}
             disabled={!canPost}
             onPress={() => void submit()}
             style={({ pressed }) => [
@@ -284,12 +366,42 @@ export function FeedComposeModal({
             {submitting ? (
               <ActivityIndicator size="small" color={feedTheme.colors.onAccent} />
             ) : (
-              <Text style={s.postText}>{isReply ? "Reply" : "Post"}</Text>
+              <Text style={s.postText}>{submitLabel}</Text>
             )}
           </Pressable>
         </View>
 
         <ScrollView style={s.scroll} keyboardShouldPersistTaps="handled" contentContainerStyle={s.scrollBody}>
+          {opportunity && hasNotice ? (
+            <View style={s.notices}>
+              {retry ? (
+                <Text style={s.notice} accessibilityRole="alert">
+                  The host may have accepted this request. Retry sends the same draft with the same request ID.
+                </Text>
+              ) : null}
+              {opportunity.blocked ? <Text style={s.notice} accessibilityRole="alert">{opportunity.blocked}</Text> : null}
+              {!online ? <Text style={s.notice}>Offline. Connect before posting.</Text> : null}
+              {showError ? <Text style={s.noticeError} accessibilityRole="alert">{error}</Text> : null}
+            </View>
+          ) : null}
+          {opportunity ? (
+            <View style={s.brief}>
+              <View style={s.briefRow}>
+                <Text style={s.briefLabel}>Action</Text>
+                <Text style={s.briefTitle}>{OPPORTUNITY_ACTIONS[opportunity.mode].title}</Text>
+                <Text style={s.briefMeta}>{OPPORTUNITY_ACTIONS[opportunity.mode].detail}</Text>
+              </View>
+              <View style={s.briefRow}>
+                <Text style={s.briefLabel}>Project</Text>
+                <Text style={s.briefValue}>{opportunity.item.projectName}</Text>
+              </View>
+              <View style={s.briefRow}>
+                <Text style={s.briefLabel}>Evidence</Text>
+                <Text style={s.briefMeta}>{sourceLine(opportunity.item.source)}</Text>
+                <Text style={s.briefValue} numberOfLines={6}>{opportunity.item.source.body}</Text>
+              </View>
+            </View>
+          ) : null}
           {replyTo ? (
             <View style={s.replyContext}>
               <View style={s.replyGutter}>
@@ -315,34 +427,17 @@ export function FeedComposeModal({
             </View>
           ) : null}
 
-          <View style={s.composeRow}>
-            <FeedAvatar profile={avatarFallback} size={40} />
-            <TextInput
-              style={s.input}
-              value={body}
-              onChangeText={setBody}
-              editable={!submitting}
-              onSelectionChange={handleSelection}
-              multiline
-              autoFocus
-              placeholder={
-                replyTo
-                  ? effectiveSteer && steerTarget
-                    ? `Steer ${steerTarget.kind}`
-                    : "Post your reply"
-                  : effectiveDispatchMode === "goal"
-                    ? "Describe the goal to launch"
-                    : effectiveDispatchMode === "team"
-                      ? "Describe the team task to launch"
-                      : "Post to your agents..."
-              }
-              placeholderTextColor={feedTheme.colors.secondary}
-              selectionColor={feedTheme.colors.blue}
-              keyboardAppearance={feedTheme.scheme}
-              textAlignVertical="top"
-              accessibilityLabel="Post text"
-            />
-          </View>
+          {opportunity ? (
+            <View style={s.draft}>
+              <Text style={s.briefLabel}>{retry ? "Draft · locked for retry" : "Draft · edit before you send"}</Text>
+              {input}
+            </View>
+          ) : (
+            <View style={s.composeRow}>
+              <FeedAvatar profile={avatarFallback} size={40} />
+              {input}
+            </View>
+          )}
 
           {quotePost ? (
             <View style={s.quotePreview}>
@@ -366,11 +461,11 @@ export function FeedComposeModal({
               {readyProjects.length ? "Select a project to launch this work." : "No project has required team checks yet."}
             </Text>
           ) : null}
-          {!online ? <Text style={s.error}>Offline. Connect before posting.</Text> : null}
-          {error ? <Text style={s.error}>{error}</Text> : null}
+          {!opportunity && !online ? <Text style={s.error}>Offline. Connect before posting.</Text> : null}
+          {!opportunity && error ? <Text style={s.error} accessibilityRole="alert">{error}</Text> : null}
         </ScrollView>
 
-        {!submitting && suggestions.length > 0 ? (
+        {!submitting && !retry && suggestions.length > 0 ? (
           <View style={s.mentionBar}>
             <ScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="always" contentContainerStyle={s.mentionList}>
               {suggestions.map((profile) => (
@@ -393,19 +488,21 @@ export function FeedComposeModal({
           </View>
         ) : null}
 
-        <View style={[s.toolbar, { paddingBottom: Math.max(insets.bottom, 10) }]}>
+        <View style={[s.toolbar, { paddingBottom: Math.max(insets.bottom, 4) }]}>
           {steering.changed || launchUnavailable ? (
-            <Pressable
-              accessibilityRole="button"
-              disabled={submitting}
-              onPress={() => {
-                steering.reset();
-                setDispatchMode("broadcast");
-              }}
-              style={s.modePill}
-            >
-              <Text style={s.modeText}>{steering.changed ? "Target changed. Clear steering" : "Launch unavailable. Switch to broadcast"}</Text>
-            </Pressable>
+            <View style={s.dispatchArea}>
+              <Pressable
+                accessibilityRole="button"
+                disabled={submitting}
+                onPress={() => {
+                  steering.reset();
+                  setDispatchMode("broadcast");
+                }}
+                style={({ pressed }) => [s.modePill, s.modePillFit, pressed && s.dim]}
+              >
+                <Text style={s.modeText}>{steering.changed ? "Target changed. Clear steering" : "Launch unavailable. Switch to broadcast"}</Text>
+              </Pressable>
+            </View>
           ) : steerTarget ? (
             <View style={s.dispatchArea}>
               <Pressable
@@ -416,6 +513,7 @@ export function FeedComposeModal({
                 onPress={steering.toggle}
                 style={({ pressed }) => [
                   s.modePill,
+                  s.modePillFit,
                   effectiveSteer && s.modePillActive,
                   pressed && s.dim,
                 ]}
@@ -480,7 +578,7 @@ export function FeedComposeModal({
           ) : (
             <View style={s.spacer} />
           )}
-          <CharacterRing count={body.length} max={FEED_MAX_POST_LENGTH} />
+          <CharacterRing count={draftText.length} max={FEED_MAX_POST_LENGTH} />
         </View>
       </KeyboardAvoidingView>
     </Modal>
@@ -494,6 +592,7 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   },
   header: {
     flexDirection: "row",
+    flexWrap: "wrap",
     alignItems: "center",
     justifyContent: "space-between",
     paddingHorizontal: 16,
@@ -502,7 +601,8 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     borderBottomColor: feedTheme.colors.hairline,
   },
   cancelBtn: {
-    minHeight: 36,
+    minHeight: 48,
+    minWidth: 48,
     justifyContent: "center",
     paddingHorizontal: 4,
   },
@@ -511,11 +611,12 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     color: feedTheme.colors.ink,
   },
   postBtn: {
-    minHeight: 34,
+    minHeight: 48,
     minWidth: 72,
+    maxWidth: "100%",
     paddingHorizontal: 18,
     borderRadius: feedTheme.radius.pill,
-    backgroundColor: feedTheme.colors.blue,
+    backgroundColor: feedTheme.colors.blueFill,
     alignItems: "center",
     justifyContent: "center",
   },
@@ -529,6 +630,60 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     fontSize: 15,
     fontWeight: "700",
     color: feedTheme.colors.onAccent,
+  },
+  notices: {
+    gap: 4,
+  },
+  notice: {
+    ...feedTheme.type.meta,
+    color: feedTheme.colors.amber,
+  },
+  noticeError: {
+    ...feedTheme.type.meta,
+    color: feedTheme.colors.fight,
+  },
+  brief: {
+    gap: 14,
+    paddingBottom: 14,
+    borderBottomWidth: feedTheme.hairline,
+    borderBottomColor: feedTheme.colors.hairline,
+  },
+  briefRow: {
+    gap: 2,
+  },
+  briefLabel: {
+    ...feedTheme.type.chip,
+    color: feedTheme.colors.secondary,
+  },
+  briefTitle: {
+    ...feedTheme.type.focalBody,
+    fontWeight: "700",
+    color: feedTheme.colors.ink,
+  },
+  briefValue: {
+    ...feedTheme.type.body,
+    color: feedTheme.colors.ink,
+  },
+  briefMeta: {
+    ...feedTheme.type.small,
+    color: feedTheme.colors.secondary,
+  },
+  draft: {
+    gap: 6,
+  },
+  draftInput: {
+    minHeight: 140,
+    fontSize: 16,
+    lineHeight: 23,
+    color: feedTheme.colors.ink,
+    paddingHorizontal: 12,
+    paddingTop: 12,
+    paddingBottom: 12,
+    borderRadius: feedTheme.radius.card,
+    backgroundColor: feedTheme.colors.input,
+  },
+  draftLocked: {
+    color: feedTheme.colors.secondary,
   },
   scroll: {
     flex: 1,
@@ -640,14 +795,16 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     backgroundColor: feedTheme.colors.surface,
   },
   mentionList: {
+    alignItems: "center",
     paddingHorizontal: 12,
-    paddingVertical: 8,
+    paddingVertical: 6,
     gap: 8,
   },
   mentionChip: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
+    minHeight: 48,
     paddingHorizontal: 10,
     paddingVertical: 6,
     borderRadius: feedTheme.radius.pill,
@@ -668,7 +825,7 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     justifyContent: "space-between",
     gap: 10,
     paddingHorizontal: 14,
-    paddingTop: 10,
+    paddingTop: 4,
     borderTopWidth: feedTheme.hairline,
     borderTopColor: feedTheme.colors.hairline,
     backgroundColor: feedTheme.colors.canvas,
@@ -676,20 +833,29 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   dispatchArea: {
     flex: 1,
     minWidth: 0,
+    minHeight: 48,
+    justifyContent: "center",
   },
   modeRow: {
     flexDirection: "row",
     alignItems: "center",
+    minHeight: 48,
     gap: 6,
     paddingRight: 8,
   },
   modePill: {
+    minHeight: 48,
+    justifyContent: "center",
     paddingHorizontal: 12,
     paddingVertical: 6,
     borderRadius: feedTheme.radius.pill,
     borderWidth: 1,
     borderColor: feedTheme.colors.hairline,
     backgroundColor: feedTheme.colors.canvas,
+  },
+  modePillFit: {
+    alignSelf: "flex-start",
+    maxWidth: "100%",
   },
   modePillActive: {
     borderColor: feedTheme.colors.blue,
@@ -704,6 +870,9 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     color: feedTheme.colors.blue,
   },
   projectPill: {
+    minWidth: 48,
+    minHeight: 48,
+    justifyContent: "center",
     paddingHorizontal: 10,
     paddingVertical: 6,
     borderRadius: feedTheme.radius.pill,
@@ -729,6 +898,7 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   counterWrap: {
     flexDirection: "row",
     alignItems: "center",
+    minHeight: 48,
     gap: 6,
   },
   counterNum: {

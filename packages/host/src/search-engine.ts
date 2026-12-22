@@ -21,7 +21,7 @@ export function searchPolicy(saved: TeamSearch = {}): SearchPolicy {
     gateMinutes: saved.gateMinutes ?? d.gateMinutes, waitMinutes: saved.waitMinutes ?? d.waitMinutes };
 }
 
-const GATE_SETUP_MINUTES = 20;
+export const GATE_SETUP_MINUTES = 20;
 const SEARCHES_PER_RUN = 2;
 const SHARE_WINDOW = 100;
 const RESERVE = 3;
@@ -30,6 +30,7 @@ const BRAKE_RESCUES = 2;
 
 const isoTime = z.iso.datetime();
 const gateRunSchema = z.object({
+  receiptId: z.uuid().optional(),
   result: z.enum(["pass", "fail-scope", "fail-empty", "fail-check"]),
   ms: z.number().int().min(0),
   failures: z.number().int().min(0).optional(),
@@ -51,12 +52,14 @@ const SEARCH_CLASSES = ["champion-pass", "rescued", "challenger-first", "none"] 
 
 export const searchStateSchema = z.object({
   id: z.string().min(1),
+  spriteBackend: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   mode: z.enum(["measure", "live"]),
   start: z.enum(["after-fail", "together"]),
   state: z.enum(["admitting", "armed", "wide", "resolved", "exhausted", "abandoned", "measured"]),
   criterionId: z.string().min(1),
   command: z.string().min(1),
   decisionKey: z.string().min(1),
+  revision: z.int().positive().optional(),
   baseCommit: z.string().min(1),
   base: gateRunSchema.optional(),
   contestants: z.array(contestantSchema).min(1).max(4),
@@ -98,14 +101,14 @@ export type LeaveReason = "stall" | "no-report" | "limit" | "prep-failed" | "per
 export type HaltReason = "steer" | "pause" | "cancel" | "block" | "routing-revoked" | "revision" | "restart";
 
 export type SearchEvent =
-  | { kind: "base"; outcome: GateOutcome | "yielded"; ms: number; failures?: number }
+  | { kind: "base"; outcome: GateOutcome | "yielded"; ms: number; failures?: number; receiptId?: string }
   | { kind: "result"; memberId: string }
   | { kind: "captured"; memberId: string; commit: string; tree: string; scope: "ok" | "violation"; empty: boolean }
-  | { kind: "gated"; memberId: string; outcome: GateOutcome; ms: number; failures?: number }
+  | { kind: "gated"; memberId: string; outcome: GateOutcome; ms: number; failures?: number; receiptId?: string }
   | { kind: "left"; memberId: string; reason: LeaveReason }
   | { kind: "started"; launch: number; challengers: { memberId: string; profileId: string }[] }
   | { kind: "integrated"; memberId: string; commit: string; tree: string; empty: boolean }
-  | { kind: "boundary"; searches: number }
+  | { kind: "boundary"; searches: number; at?: string }
   | { kind: "halt"; reason: HaltReason }
   | { kind: "tick" }
   | { kind: "resume" };
@@ -130,7 +133,7 @@ const plus = (at: string, minutes: number) => new Date(Date.parse(at) + minutes 
 const reached = (now: string, at: string | undefined) => at !== undefined && Date.parse(now) >= Date.parse(at);
 const pastDeadline = (deadline: string | undefined, at: string) => deadline !== undefined && Date.parse(at) > Date.parse(deadline);
 
-function allowanceMinutes(policy: SearchPolicy, baseOpen: boolean): number {
+export function allowanceMinutes(policy: SearchPolicy, baseOpen: boolean): number {
   return (policy.attempts + (baseOpen ? 1 : 0)) * (GATE_SETUP_MINUTES + policy.gateMinutes) + policy.waitMinutes;
 }
 
@@ -188,9 +191,9 @@ export function admit(f: AdmissionFacts): Admission {
   return { admitted: true, search, decisions: live ? [{ kind: "base-run", commit: task.baseCommit }] : [] };
 }
 
-function shareFits(starts: readonly boolean[], share: number): boolean {
+export function shareFits(starts: readonly boolean[], share: number, reserved = 0): boolean {
   const tail = starts.slice(-(SHARE_WINDOW - 1));
-  return tail.filter(Boolean).length + 1 <= share * (tail.length + 1) + SHARE_EPSILON;
+  return tail.filter(Boolean).length + reserved + 1 <= share * (tail.length + 1) + SHARE_EPSILON;
 }
 
 export function brakeEngaged(widened: readonly SearchClass[]): boolean {
@@ -258,10 +261,14 @@ function settle(ctx: Ctx): void {
   if (allDone || waitOver) end(ctx, "exhausted", !allDone || s.contestants.some(c => c.left === "wait") ? "wait" : "all-failed");
 }
 
+function wideningFits(s: SearchState, view: RunView): boolean {
+  const rest = s.holdUntil ?? plus(view.now, allowanceMinutes(view.policy, false));
+  return !pastDeadline(view.deadline, rest);
+}
+
 function widen(ctx: Ctx, arming: boolean): void {
   const { s, view } = ctx;
-  const rest = s.holdUntil ?? plus(view.now, allowanceMinutes(view.policy, false));
-  if (pastDeadline(view.deadline, rest)) {
+  if (!wideningFits(s, view)) {
     if (!arming) end(ctx, "abandoned", "deadline");
     return;
   }
@@ -274,6 +281,12 @@ function widen(ctx: Ctx, arming: boolean): void {
   } else if (!arming) end(ctx, "exhausted", "no-challenger");
 }
 
+export function pendingChallengers(s: SearchState, view: RunView): string[] {
+  if (s.mode !== "live" || view.policy.mode !== "live" || s.state !== "armed" || !s.pending ||
+      reached(view.now, s.waitUntil) || reached(view.now, s.holdUntil) || !wideningFits(s, view)) return [];
+  return pickChallengers(s, view);
+}
+
 function pickChallengers(s: SearchState, view: RunView): string[] {
   if (view.otherSearchWide || view.championFamily === undefined) return [];
   const room = Math.min(view.policy.attempts - s.contestants.length, view.spareWorkerSlots, view.freeSessionSlots, view.spareAttempts - RESERVE);
@@ -281,6 +294,7 @@ function pickChallengers(s: SearchState, view: RunView): string[] {
   const picked: string[] = [];
   for (const candidate of view.candidates) {
     if (picked.length >= room) break;
+    if (s.pending && !s.pending.includes(candidate.profileId)) continue;
     if (candidate.family === undefined || candidate.limited || families.has(candidate.family)) continue;
     families.add(candidate.family);
     picked.push(candidate.profileId);
@@ -323,8 +337,8 @@ function failed(ctx: Ctx, c: Contestant): void {
   else settle(ctx);
 }
 
-function record(c: Contestant, result: GateRun["result"], at: string, ms = 0, failures?: number): void {
-  c.gate = { result, ms, ...(failures === undefined ? {} : { failures }), at };
+function record(c: Contestant, result: GateRun["result"], at: string, ms = 0, failures?: number, receiptId?: string): void {
+  c.gate = { result, ms, ...(failures === undefined ? {} : { failures }), ...(receiptId && { receiptId }), at };
 }
 
 function classify(s: SearchState): SearchClass {
@@ -367,7 +381,8 @@ const HANDLERS: Handlers = {
     const { s, view, out } = ctx;
     if (s.base !== undefined || (s.mode === "live" ? s.state !== "admitting" : s.holdUntil === undefined)) return;
     if (e.outcome === "yielded") return end(ctx, "abandoned", "base-yielded");
-    s.base = { result: e.outcome === "pass" ? "pass" : "fail-check", ms: e.ms, ...(e.failures === undefined ? {} : { failures: e.failures }), at: view.now };
+    s.base = { result: e.outcome === "pass" ? "pass" : "fail-check", ms: e.ms, ...(e.failures === undefined ? {} : { failures: e.failures }),
+      ...(e.receiptId && { receiptId: e.receiptId }), at: view.now };
     if (e.outcome !== "fail") return end(ctx, "abandoned", BASE_REASONS[e.outcome]);
     if (s.mode === "measure") {
       if (champion(s).gate !== undefined) end(ctx, "measured");
@@ -397,7 +412,8 @@ const HANDLERS: Handlers = {
     const c = find(s, e.memberId);
     if (s.state === "admitting" || c === undefined || c.resultAt === undefined || c.captured !== undefined || c.left !== undefined) return;
     if (reached(view.now, s.waitUntil)) return;
-    Object.assign(c, { captured: 1 + Math.max(0, ...s.contestants.map(other => other.captured ?? 0)), commit: e.commit, tree: e.tree });
+    c.captured = 1 + Math.max(0, ...s.contestants.map(other => other.captured ?? 0));
+    if (e.scope === "ok" && !e.empty) Object.assign(c, { commit: e.commit, tree: e.tree });
     if (e.scope === "violation" || e.empty) {
       record(c, e.scope === "violation" ? "fail-scope" : "fail-empty", view.now);
       failed(ctx, c);
@@ -408,7 +424,7 @@ const HANDLERS: Handlers = {
     const { s, view } = ctx;
     const head = nextGate(s);
     if (head === undefined || head.memberId !== e.memberId) return;
-    record(head, e.outcome === "pass" ? "pass" : "fail-check", view.now, e.ms, e.failures);
+    record(head, e.outcome === "pass" ? "pass" : "fail-check", view.now, e.ms, e.failures, e.receiptId);
     if (s.mode === "measure") return end(ctx, "measured");
     if (e.outcome !== "pass") return failed(ctx, head);
     s.winner = head.memberId;
@@ -439,7 +455,9 @@ const HANDLERS: Handlers = {
     const { s, view } = ctx;
     const c = champion(s);
     if (s.mode !== "measure" || c.memberId !== e.memberId || !isWorking(c)) return;
-    Object.assign(c, { resultAt: view.now, captured: 1, commit: e.commit, tree: e.tree });
+    c.resultAt = view.now;
+    c.captured = 1;
+    if (!e.empty) Object.assign(c, { commit: e.commit, tree: e.tree });
     if (e.empty) record(c, "fail-empty", view.now);
   },
 
@@ -447,8 +465,10 @@ const HANDLERS: Handlers = {
     const { s, view, out } = ctx;
     if (s.mode !== "measure" || s.holdUntil !== undefined || champion(s).captured === undefined) return;
     const window = measureWindowMinutes(view.policy, e.searches);
-    if (pastDeadline(view.deadline, plus(view.now, window + view.checkMinutes))) return end(ctx, "abandoned", "deadline");
-    s.holdUntil = plus(view.now, window);
+    const start = e.at ?? view.now;
+    if (pastDeadline(view.deadline, plus(start, window + view.checkMinutes))) return end(ctx, "abandoned", "deadline");
+    s.holdUntil = plus(start, window);
+    if (reached(view.now, s.holdUntil)) return end(ctx, "abandoned", "window");
     out.push({ kind: "base-run", commit: s.baseCommit });
   },
 

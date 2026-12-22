@@ -210,7 +210,7 @@ test("a member back from an outage into a delegable prompt runs again and gets a
       options: [{ index: 0, label: "Yes, proceed (y)", role: "accept" }, { index: 1, label: "No, and tell Codex what to do differently (esc)", role: "reject-with-feedback" }] };
     f.writeTeam();
     const teams = f.openTeam(); teams.start();
-    const result = await waitFor(async () => teams.get(f.run.id), run => (run.permissionDecisions?.length ?? 0) > 0);
+    const result = await waitFor(async () => teams.get(f.run.id), run => run.permissionDecisions?.[0]?.status === "escalated");
     assert.equal(result.members[0].status, "running");
     assert.equal(result.permissionDecisions?.[0].status, "escalated");
     assert.match(result.permissionDecisions?.[0].reason ?? "", /permission reviewer provider is not configured/);
@@ -275,6 +275,56 @@ function configurePermissionReviewFixture(f: ReturnType<typeof schedulerFixture>
   f.state.attention.prompt = prompt(1, "npm test");
   f.writeTeam();
   return prompt;
+}
+
+for (const outcome of ["redraw", "human control", "no change"] as const) {
+  test(`collapsed Codex recovery waits for the worker screen scan: ${outcome}`, async t => {
+    const f = schedulerFixture();
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    try {
+      const prompt = configurePermissionReviewFixture(f);
+      f.state.attention.prompt = { ...prompt(1, "npm test"), kind: "menu", title: "[… 4 lines] ^a view all", acceptsText: true,
+        options: [{ index: 0, label: "Yes, proceed (y)", role: "accept" },
+          { index: 1, label: "No, and tell Codex what to do differently (esc)", role: "reject-with-feedback" }] };
+      let expansions = 0;
+      Object.assign(f.manager, { expandTeamPermission: async (_sessionId: string, requestId: string) => {
+        expansions++;
+        return { requestId, state: "delivered", seq: 1 };
+      } });
+      const teams = f.openTeam();
+      const scheduler = teams as unknown as { step(stored: unknown): Promise<void>; record(id: string): unknown };
+      const tick = async (ms: number) => {
+        t.mock.timers.tick(ms);
+        await scheduler.step(scheduler.record(f.run.id));
+      };
+      await tick(0);
+      await tick(500);
+      await tick(500);
+      const waiting = teams.get(f.run.id);
+      assert.equal(waiting.recovery, undefined, "the worker can still show the original menu at the one-second tick");
+      assert.equal(waiting.permissionDecisions?.length ?? 0, 0);
+      if (outcome === "redraw") f.state.attention.prompt = prompt(2, "npm test");
+      if (outcome === "human control") f.state.control = { id: randomUUID(), label: "Owner", expiresAt: Date.now() + 10_000 };
+      await tick(500);
+      if (outcome === "no change") {
+        await tick(500);
+        const run = f.readRecord<{ run: TeamRun }>("team", f.run.id).run;
+        assert.equal(run.permissionRecovery?.requests[0].expansion?.rereads, 3);
+        assert.equal(run.recovery?.source.code, "permission-recovery");
+      } else if (outcome === "human control") {
+        const run = teams.get(f.run.id);
+        assert.equal(run.permissionRecovery?.outcomes[0]?.decision, "owner-control-took-over");
+        assert.equal(run.recovery, undefined);
+      } else {
+        t.mock.timers.reset();
+        const run = await waitFor(async () => teams.get(f.run.id), run => run.permissionDecisions?.[0]?.status === "reviewing");
+        assert.deepEqual(run.permissionDecisions?.map(item => item.promptId), [2]);
+        assert.equal(run.recovery, undefined);
+      }
+      assert.equal(expansions, 1);
+      assert.equal(f.permissionAnswers(), 0);
+    } finally { f.close(); }
+  });
 }
 
 test("sequential permission prompts reuse one reviewer and resume its observed native session", { timeout: 30000 }, async () => {

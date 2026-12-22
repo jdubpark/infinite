@@ -56,7 +56,7 @@ test("a goal's checks report numbers that reach only the curve route", { timeout
       codex: { command: process.execPath, args: [resolve("tests/fixtures/goal-agent.mjs"), "cycles", receipts, "codex"] },
     }, config: {
       teams: { workspaceDir: join(root, "teams"), lineup, publishHeads: false },
-      projects: [{ id: "rehearsal", name: "Rehearsal", path: source, team: { setup, checks: [check, check], objective: { intentCheck: "off" as const } } }],
+      projects: [{ id: "rehearsal", name: "Rehearsal", path: source, team: { setup, checks: [check, check], optimizationRelay: { mode: "auto" as const }, objective: { intentCheck: "off" as const } } }],
     } });
     const api = host;
     const request: CreateGoal = { requestId: randomUUID(), projectId: "rehearsal", title: "Improve the progress flow",
@@ -92,6 +92,12 @@ test("a goal's checks report numbers that reach only the curve route", { timeout
     assert.deepEqual(goalHolder.metrics?.entries.map(entry => entry.run), goal.cycles.map(cycle => cycle.teamId));
     assert.equal(JSON.stringify(goalHolder.goal).includes(QUOTED), false, "no number inside `goal`");
 
+    const relay = await api.fetchApi(`/goals/${goal.id}/relay`, "owner");
+    assert.equal(relay.status, 200);
+    assert.equal(relay.body.mode, "auto");
+    assert.equal(relay.body.applied, 0);
+    assert.deepEqual(relay.body.recent.map((decision: { reason: string }) => decision.reason), ["profile-unavailable", "profile-unavailable"]);
+    assert.ok(!JSON.stringify(goal).includes("profile-unavailable"));
     const curve = await api.fetchApi(`/goals/${goal.id}/metrics`);
     assert.equal(curve.status, 200, JSON.stringify(curve.body));
     const view = curve.body as GoalMetricsView;
@@ -102,6 +108,7 @@ test("a goal's checks report numbers that reach only the curve route", { timeout
     assert.deepEqual([byName.pid!.configured, byName.pid!.label], [true, `${process.execPath} check.mjs`]);
     assert.deepEqual([view.omittedSeries, view.omittedValues, view.dropped], [0, 0, 0]);
     for (const role of ["controller", "viewer"] as const) {
+      assert.equal((await api.fetchApi(`/goals/${goal.id}/relay`, role)).status, 403);
       const read = await api.fetchApi(`/goals/${goal.id}/metrics`, role);
       assert.equal(read.status, 200, `${role} reads the curve`);
       assert.deepEqual(read.body, view);
@@ -147,6 +154,7 @@ test("a goal's checks report numbers that reach only the curve route", { timeout
     } finally { store.close(); }
 
     await api.start();
+    assert.deepEqual((await api.fetchApi(`/goals/${goal.id}/relay`, "owner")).body, relay.body);
     assert.deepEqual((await api.fetchApi(`/goals/${goal.id}/metrics`, "viewer")).body, view, "the curve is the same after a restart");
   } finally {
     await host?.stop();

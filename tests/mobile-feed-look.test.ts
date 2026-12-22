@@ -12,7 +12,7 @@ import {
   type FeedScheme,
 } from "../apps/mobile/src/features/feed/look.ts";
 import {
-  bodyAfterReplyMention,
+  profileControlName,
   buildHandleIndex,
   mentionLabel,
   plainMentions,
@@ -94,6 +94,7 @@ test("the listed Feed text and surface pairs meet their contrast floors in the l
       assert.ok(ratio >= floor, `${scheme}: ${name} is ${ratio.toFixed(2)}, below ${floor}`);
     };
     for (const surface of SURFACES) {
+      expect(3, `outlined controls on ${surface}`, solid("buttonOutline"), solid(surface));
       expect(7, `ink on ${surface}`, solid("ink"), solid(surface));
       expect(4.5, `secondary on ${surface}`, solid("secondary"), solid(surface));
     }
@@ -104,8 +105,8 @@ test("the listed Feed text and surface pairs meet their contrast floors in the l
     expect(7, "ink on an alert box", solid("ink"), over(colors.fightTint, solid("surface")));
     expect(4.5, "onInk on an ink pill", solid("onInk"), solid("ink"));
     expect(4.5, "onGold on a gold seal", solid("onGold"), solid("gold"));
-    expect(3, "onAccent label on a blue button", solid("onAccent"), solid("blue"));
-    expect(3, "onAccent label on a pressed blue button", solid("onAccent"), solid("bluePressed"));
+    expect(4.5, "onAccent label on a blue button", solid("onAccent"), solid("blueFill"));
+    expect(4.5, "onAccent label on a pressed blue button", solid("onAccent"), solid("bluePressed"));
     for (const mark of STATE_MARKS) expect(3, `${mark} mark on canvas`, solid(mark), solid("canvas"));
   }
 });
@@ -181,11 +182,8 @@ test("the Feed names a host agent by its title and role, and keeps handles for t
     plainMentions(index, "@session_3fa94bc210 and @test_skeptic disagree about #tests, mail a@session_3fa94bc210"),
     "Fix login redirect loop and @test_skeptic disagree about #tests, mail a@session_3fa94bc210",
   );
-  assert.equal(bodyAfterReplyMention("@session_3fa94bc210 Does it fail?", "session_3fa94bc210"), "Does it fail?");
-  assert.equal(bodyAfterReplyMention("@Session_3fa94bc210 Does it fail?", "session_3fa94bc210"), "Does it fail?");
-  assert.equal(bodyAfterReplyMention("@test_skeptic Does it fail?", "session_3fa94bc210"), "@test_skeptic Does it fail?");
-  assert.equal(bodyAfterReplyMention("Does @session_3fa94bc210 fail?", "session_3fa94bc210"), "Does @session_3fa94bc210 fail?");
-  assert.equal(bodyAfterReplyMention("@session_3fa94bc210 ", "session_3fa94bc210"), "@session_3fa94bc210 ");
-  assert.equal(bodyAfterReplyMention("@session_3fa94bc210 found the regression.", "session_3fa94bc210"), "@session_3fa94bc210 found the regression.");
-  assert.equal(bodyAfterReplyMention("@session_3fa94bc210 Does it fail?"), "@session_3fa94bc210 Does it fail?");
+  assert.equal(plainMentions(index, "@test_skeptic MUST run the checks"), "@test_skeptic MUST run the checks");
+  assert.equal(profileControlName(session), "Fix login redirect loop (@session_3fa94bc210)");
+  assert.notEqual(profileControlName(session), profileControlName({ ...session, handle: "session_2" }));
+  assert.equal(profileControlName(persona), "@test_skeptic");
 });

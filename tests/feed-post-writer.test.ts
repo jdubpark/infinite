@@ -108,3 +108,22 @@ test("A message that holds the configured feed key gets a state receipt while th
   assert.ok(!stored.includes(key), "the configured feed key reached a post");
   assert.doesNotMatch(stored, /ran twice/);
 });
+
+test("A solo session's post is its own last message as an agent claim, without the title, a home path or a credential", { timeout: 60_000 }, async t => {
+  const host = await inProcessHost({ configure(config) { config.agents.opencode = openCodeAgent; } });
+  t.after(() => host.stop());
+  const session = await openCodeSession(host, "Fix login redirect");
+  const posts = async () => {
+    assert.equal((await host.fetchApi("/feed/timeline?tab=for-you", "viewer")).status, 200);
+    return host.feed.store.recentPosts(100).filter(post => post.linkedEntity?.id === session.id);
+  };
+  for (const [text, body] of [
+    ["the **redirect** check in `auth.ts`. The file is /home/dev/projects/infinite/auth.ts now.", "Reply to the redirect check in auth.ts."],
+    ["the retry. I set api_key=example-test-value for it.", "Reply to the retry."],
+  ]) {
+    await session.say(text);
+    const found = await waitFor(posts, rows => rows.some(row => row.body === body), 20_000);
+    assert.equal(found.find(row => row.body === body)?.authority, "agent-claim");
+  }
+  assert.doesNotMatch(JSON.stringify((await posts()).map(post => post.body)), /\/home\/dev|example-test-value|Fix login redirect/);
+});

@@ -41,7 +41,7 @@ function modelRowOf(group: Group, role: string, minAttempts: number, cost: CostL
   const attempts: Array<{ row: OutcomeRow; success: boolean }> = [];
   for (const row of group.rows) {
     const use = rowUse(row, "display");
-    if (use.kind === "excluded") excluded[use.exclusion]++;
+    if (use.kind === "excluded") excluded[use.exclusion] = (excluded[use.exclusion] ?? 0) + 1;
     else if (use.kind === "counted") attempts.push({ row, success: row.role === "scout" ? use.completed : use.levels.integrated === 1 });
   }
   if (attempts.length === 0) return null;

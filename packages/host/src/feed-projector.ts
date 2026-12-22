@@ -4,14 +4,14 @@ import { PROVIDER_NAMES, matchDestructive } from "@infinite/attention";
 import {
   FEED_MAX_POST_LENGTH, FEED_OWNER_PROFILE_ID, avatarInitials, sanitizeHandle,
   type FeedAgentStatus, type FeedControlTarget, type FeedDecisionAttachment, type FeedLinkedEntity,
-  type FeedPostAuthority, type FeedProfile,
+  type FeedPost, type FeedPostAuthority, type FeedProfile,
 } from "@infinite/attention/feed";
 import { readDecisionQueue } from "./decision-queue-read.js";
 import type { QueueDecision } from "./decision-queue.js";
 import type { Blackboard } from "./evidence/blackboard.js";
 import type { EntryHead } from "./evidence/entry-types.js";
 import { EvidenceError } from "./evidence/types.js";
-import { FEED_QUESTION_KEY, feedPersonas, sensitiveFeedText, type FeedKeyCheck } from "./feed-runner.js";
+import { FEED_ANSWER_KEY, FEED_QUESTION_KEY, feedPersonas, sensitiveFeedText, type FeedKeyCheck } from "./feed-runner.js";
 import type { FeedStore } from "./feed-store.js";
 import { composeFeedPost, feedPostSource, feedVoice, writeFeedPost, type FeedPostDraft } from "./feed-voice.js";
 import type { ProductGoal } from "./goal-types.js";
@@ -28,7 +28,7 @@ export type FeedHost = Parameters<typeof readDecisionQueue>[0] & {
   teams: Pick<TeamService, "list">;
   missions: Pick<MissionService, "list">;
   goals: Pick<GoalService, "list">;
-  blackboard: Pick<Blackboard, "list" | "get">;
+  blackboard: Pick<Blackboard, "list" | "get"> & Partial<Pick<Blackboard, "activeEntryIds">>;
   missionManagedSession(id: string): boolean;
 };
 
@@ -180,6 +180,33 @@ export class FeedProjector {
   private cursors = new Map<string, number>();
   private models = new Map<string, { revision: string; model?: string }>();
   private seeded = false;
+  private readonly currentSources = new Map<string, { projectId: string; revision?: number; label: string; statusKey: string; claimKey?: string }>();
+
+  hasLaunch(kind: "team" | "goal", requestId: string) {
+    return this.currentSources.has(`${kind}:${requestId}`);
+  }
+
+  private activeEntries(teamId: string, revision: number): Set<string> {
+    try {
+      const ids = this.deps.blackboard.activeEntryIds?.(teamId, revision) ?? [];
+      return new Set(ids.map(id => digest("entry", teamId, id)));
+    } catch (error) {
+      if (error instanceof EvidenceError && error.code === "unavailable") return new Set();
+      throw error;
+    }
+  }
+
+  currentOpportunitySource(post: FeedPost, entries = new Map<string, Set<string>>()): boolean {
+    const link = post.linkedEntity;
+    if (!post.sourceKey || !link || link.kind === "project" || link.kind === "mission" || !link.projectId) return false;
+    const current = this.currentSources.get(`${link.kind}:${link.id}`);
+    if (!current || current.projectId !== link.projectId || current.label !== link.label) return false;
+    if (link.kind !== "session" && current.revision !== link.revision) return false;
+    if (current.statusKey === post.sourceKey || current.claimKey === post.sourceKey) return true;
+    if (link.kind !== "team" || current.revision === undefined) return false;
+    if (!entries.has(link.id)) entries.set(link.id, this.activeEntries(link.id, current.revision));
+    return entries.get(link.id)!.has(post.sourceKey);
+  }
 
   constructor(private readonly store: FeedStore, private readonly deps: FeedHost, private readonly holdsKey?: FeedKeyCheck) {
     this.seed();
@@ -218,7 +245,8 @@ export class FeedProjector {
     if (signal?.aborted) return;
     const { decisions } = await readDecisionQueue({ ...this.deps, manager: { list: async () => sessions } });
     if (signal?.aborted || !this.store.available() || revision !== this.store.retentionRevision) return;
-    const teams = recent(this.deps.teams.list(), row => row.updatedAt);
+    const allTeams = this.deps.teams.list();
+    const teams = recent(allTeams, row => row.updatedAt);
     const goals = this.deps.goals.list();
     const missions = this.deps.missions.list();
     const controls = new Map<string, ProfileControl>();
@@ -240,8 +268,8 @@ export class FeedProjector {
       const requiresControl = session.capabilities?.inputControl === 1 || "requiresControl" in session && session.requiresControl === true;
       sessionControls.set(session.id, session.backend === "cmux" || !managed && requiresControl);
     }
-    const solo = recent(sessions.filter(row => !row.archivedAt && !row.team && !row.managedBy && !isEvalSession(row)),
-      row => row.attention.lastActivityAt);
+    const independent = sessions.filter(row => !row.archivedAt && !row.team && !row.managedBy && !isEvalSession(row));
+    const solo = recent(independent, row => row.attention.lastActivityAt);
     const models = new Map<string, { revision: string; model?: string }>();
     for (const session of solo) {
       const revision = this.deps.manager.metaRevision(session.id);
@@ -281,7 +309,35 @@ export class FeedProjector {
     });
     for (const [teamId, seq] of held) cursors.set(teamId, Math.min(cursors.get(teamId) ?? 0, seq - 1));
     this.cursors = cursors;
+    this.currentSources.clear();
+    for (const [kind, plans] of [["team", allTeams], ["goal", goals]] as const) {
+      for (const plan of plans) this.currentSources.set(`${kind}:${plan.id}`, {
+        projectId: plan.projectId, revision: plan.revision, label: displayText(plan.title, 100),
+        statusKey: "round" in plan ? digest("team", plan.id, plan.revision, plan.status, plan.round)
+          : digest("goal", plan.id, plan.revision, plan.status),
+      });
+    }
+    for (const session of independent) {
+      if (!session.projectId) continue;
+      const post = sessionPost(session, decisions.some(item => item.kind === "session" && item.origin.id === session.id));
+      this.currentSources.set(`session:${session.id}`, {
+        projectId: session.projectId, label: displayText(session.title || session.provider, 100),
+        statusKey: post.key, claimKey: post.claimKey,
+      });
+    }
   }
+}
+
+function sessionPost(session: SessionRow, pending = false) {
+  const { attention, id } = session;
+  const state = session.status === "running" ? attention.state : session.status;
+  const waiting = session.status === "running" && (attention.limit ? "provider-limit" : attention.spinnerOnlySince ? "spinner-only" : undefined);
+  const since = waiting ? attention.limit?.since ?? attention.spinnerOnlySince ?? attention.since : attention.since;
+  const observed = waiting || (state === "needs-you" && !pending ? "waiting" : state);
+  return {
+    state, waiting, since, observed, key: digest("session", id, observed, since),
+    claimKey: observed === "turn-finished" ? digest("session-message", id, since) : undefined,
+  };
 }
 
 class HostProjection {
@@ -359,26 +415,21 @@ class HostProjection {
     const { attention, id, projectId, provider } = session;
     const label = displayText(session.title || provider, 100);
     const entity: Entity = { kind: "session", id, projectId, label };
-    const state = session.status === "running" ? attention.state : session.status;
-    const waiting = session.status === "running" && (attention.limit ? "provider-limit" : attention.spinnerOnlySince ? "spinner-only" : undefined);
     const pending = this.pending.has(`session:${id}`);
+    const { state, waiting, since, observed, key, claimKey } = sessionPost(session, pending);
     const author = this.actor({
       entity, role: "session", badge: "worker", provider, model: model ?? session.teamModelProfile?.model,
       status: waiting && !pending ? "waiting" : statusOf(state, pending),
       joinedAt: session.createdAt, lastActiveAt: attention.lastActivityAt,
     });
-    const since = waiting ? attention.limit?.since ?? attention.spinnerOnlySince ?? attention.since : attention.since;
-    const observed = waiting || (state === "needs-you" && !pending ? "waiting" : state);
     const receipt = { kind: "session", state: observed, tool: attention.lastTool, resetsAt: attention.limit?.resetsAt } as const;
-    const finished = observed === "turn-finished";
-    const claimKey = digest("session-message", id, since);
-    if (finished && this.store.postBySourceKey(claimKey)) return;
-    const signalled = finished && attention.source !== "screen" && attention.lastMessage !== TURN_INTERRUPTED_MESSAGE;
+    if (claimKey && this.store.postBySourceKey(claimKey)) return;
+    const signalled = claimKey !== undefined && attention.source !== "screen" && attention.lastMessage !== TURN_INTERRUPTED_MESSAGE;
     const claim = signalled && attention.lastMessage ? { ...receipt, said: attention.lastMessage } : undefined;
-    if (claim && !this.withheld(claim) && writeFeedPost(feedVoice(author), claimKey, claim).fromSaid) {
+    if (claimKey && claim && !this.withheld(claim) && writeFeedPost(feedVoice(author), claimKey, claim).fromSaid) {
       this.post(author, entity, claimKey, since, claim, "agent-claim");
     } else {
-      this.post(author, entity, digest("session", id, observed, since), since, receipt);
+      this.post(author, entity, key, since, receipt);
     }
   }
 
@@ -427,8 +478,9 @@ class HostProjection {
       const said = report ? entry.summary.slice(report[0].length) : direction ? entry.summary.replace(DIRECTION_PREFIX, "") : entry.summary;
       const key = digest("entry", team.id, entry.entryId);
       const question = report?.[1] === "question";
-      if (question && this.store.postBySourceKey(key)) continue;
-      const queued = this.post(author, { ...entity, revision: entry.revision }, question ? FEED_QUESTION_KEY + key : key, entry.at,
+      const aside = question ? FEED_QUESTION_KEY : direction && entry.summary.startsWith("owner answer:") ? FEED_ANSWER_KEY : "";
+      if (aside && this.store.postBySourceKey(key)) continue;
+      const queued = this.post(author, { ...entity, revision: entry.revision }, aside + key, entry.at,
         { kind: "entry", entry: entry.kind, report: report?.[1], said, receipt }, authority, { runId: team.id, id: entry.entryId });
       if (queued && !this.queuedEntries.has(team.id)) this.queuedEntries.set(team.id, entry.seq);
     }

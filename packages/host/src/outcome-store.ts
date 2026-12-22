@@ -1,3 +1,5 @@
+import { OUTCOME_KINDS, upgradeOutcomeProjector } from "./outcome-events.js";
+import type { AssignmentTreatment } from "./outcome-attribution.js";
 import type { EvidenceStore } from "./evidence/store.js";
 import { EvidenceError, type EvidenceDb, type EvidenceModule, type EvidenceTx } from "./evidence/types.js";
 import type {
@@ -16,6 +18,7 @@ import type { TeamTask } from "./team-types.js";
 import type { Identity, RoutingEvidenceRow } from "./routing-types.js";
 import type { CapabilityTrack } from "./task-features.js";
 
+export { OUTCOME_KINDS };
 export const OUTCOMES_MODULE = "outcomes";
 export const OUTCOME_RETENTION_DAYS = 730;
 
@@ -37,13 +40,6 @@ const LAST_SEQ = "last_seq";
 const RUN_TABLES = [OUTCOMES, OUTCOME_ROUNDS, RUN_SUMMARIES, MEMBER_RESULTS] as const;
 const POINT_CHAIN_LIMIT = 64;
 export const ROUTING_ROWS_PER_SOURCE = 1000;
-
-export const OUTCOME_KINDS: readonly string[] = [
-  "run.created", "run.prepared", "member.started", "member.configured", "member.reported", "member.stopped",
-  "task.integrated", "scout.completed", "task.escalated", "review.recorded", "review.tree", "repair.started",
-  "repair.integrated", "repair.paths", "delivery.recorded", "rating.recorded", "run.blocked",
-  "run.revision-advanced", "run.settled", "run.deleted", "ledger.gap",
-];
 
 export type MemberResultDisposition = "open" | "reported" | "stalled" | "no-report" | "limit" | "owner-stop" | "host-stop";
 
@@ -73,6 +69,7 @@ export type OutcomePayload = import("./outcome-gauges.js").GaugePayload & import
 };
 
 export type RunSummaryPayload = {
+  searchAssignments?: AssignmentTreatment[];
   projectId: string;
   goal?: { id: string; cycle: number };
   missionId?: string; trialId?: string;
@@ -351,7 +348,7 @@ export function outcomeModule(options?: { now?: () => string }): EvidenceModule 
   const now = options?.now ?? (() => new Date().toISOString());
   return {
     name: OUTCOMES_MODULE,
-    version: 7,
+    version: 8,
     readVersion: 2,
     migrate(tx, from) {
       if (from < 1) migrateVersion1(tx);
@@ -361,6 +358,7 @@ export function outcomeModule(options?: { now?: () => string }): EvidenceModule 
       if (from < 5) migrateVersion5(tx);
       if (from < 6) migrateVersion6(tx);
       if (from < 7) tx.exec("ALTER TABLE outcomes ADD COLUMN track TEXT");
+      if (from < 8) upgradeOutcomeProjector(tx);
     },
     deleteRun(tx, runId) {
       const stamp = now();

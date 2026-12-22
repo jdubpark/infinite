@@ -41,6 +41,7 @@ export type ViewsHost = Pick<TeamKernel, "records" | "commands" | "config" | "as
   currentDate(): Date;
   visible(id: string): Stored;
   agentEligible(stored: Stored): boolean;
+  agentServes?(stored: Stored): boolean;
 };
 
 export class TeamViews {
@@ -103,7 +104,7 @@ export class TeamViews {
     const workers = { limit: run.parallelism, max, running: members.filter(member => holdsWorkerSlot(member, run.revision)).length, ready };
     const providerLimits = this.host.limits.active(this.host.currentDate());
     const waitReasons = describeTeamWaitReasons({ ...safeRun, members: withUsage.members }, providerLimits, this.host.currentDate().getTime());
-    return { ...safeRun, ...(this.host.publisher.isPublicationPending(stored) ? { publishing: true } : {}), ...(stored.pending ? { pendingOperation: buildTeamPendingOperation({ id: stored.pending.id, kind: stored.pending.kind, revision: stored.pending.revision, failure: stored.pending.failure, source: stored.pending.source, census: stored.census?.pendingId === stored.pending.id ? stored.census : undefined }) } : {}), ...(stored.leftover ? { leftoverProcesses: leftoverView(stored.leftover) } : {}), tasks: safeRun.tasks.map(task => {
+    return { ...safeRun, ...(this.host.publisher.isPublicationPending(stored) ? { publishing: true } : {}), ...(stored.pending ? { pendingOperation: buildTeamPendingOperation({ id: stored.pending.id, kind: stored.pending.kind, revision: stored.pending.revision, failure: stored.pending.failure, source: stored.pending.search ? undefined : stored.pending.source, census: stored.census?.pendingId === stored.pending.id ? stored.census : undefined }) } : {}), ...(stored.leftover ? { leftoverProcesses: leftoverView(stored.leftover) } : {}), tasks: safeRun.tasks.map(task => {
       const revision = task.revision ?? safeRun.revision;
       const attempts = withUsage.members.filter(member => member.taskId === task.id && member.revision === revision);
       const usage = attempts.flatMap(member => member.usage?.messages ? [member.usage] : []);
@@ -126,7 +127,7 @@ export class TeamViews {
       const member = run.members.find(item => item.sessionId === sessionId && item.revision === run.revision);
       if (!member) continue;
       const teamReview = (reason: string) => {
-        if (!run.permissions || run.permissionsRevokedAt || !Number.isSafeInteger(run.permissions.maxDecisions)
+        if (!run.permissions || run.permissionsRevokedAt || this.host.agentEligible(stored) || !Number.isSafeInteger(run.permissions.maxDecisions)
           || stored.halt || ["paused", "cancelled", "blocked"].includes(run.status) || !activeMember(member)) return user(reason);
         const limit = run.permissions.maxDecisions;
         const remaining = Math.max(0, limit - permissionRequestCount(run));
@@ -150,13 +151,21 @@ export class TeamViews {
       if (!activeMember(member)) return user("This team member is no longer active.");
       if (member.role === "permission-coordinator") return user("A permission reviewer cannot approve its own requests.");
       if (run.permissionsRevokedAt) return user("The owner revoked permission review for this team.");
-      if (this.host.agentEligible(stored)) return user("The workspace permission agent left this request for you.");
+      if (this.host.agentEligible(stored)) {
+        return user(this.host.agentServes?.(stored) === false
+          ? "The workspace permission agent has not finished taking over this run yet."
+          : "The workspace permission agent left this request for you.");
+      }
       if (!run.permissions) return user("This team has no permission to review requests for you.");
       if (!run.lineup || !run.lineup.permissionReviewer && run.lineup.coordinator.tier !== "strong") return user("This team has no eligible permission reviewer configured.");
       if (permissionRequestCount(run) >= run.permissions.maxDecisions) {
         const limit = run.permissions.maxDecisions;
         return user(Number.isSafeInteger(limit) ? `This team reached its limit of ${limit} permission ${limit === 1 ? "review" : "reviews"}.` : "This team reached its permission review limit.");
       }
+      const finishedRecovery = (run.permissionRecovery?.requests ?? []).filter(item => item.targetSessionId === sessionId &&
+        item.revision === run.revision && (item.promptId === prompt.id || item.expansion?.observedPromptId === prompt.id) &&
+        ["complete", "exhausted", "interrupted"].includes(item.status)).at(-1);
+      if (finishedRecovery) return teamReview("The team's previous permission review is no longer current.");
       if (!coordinatorPermissionPrompt(prompt)) return teamReview("The coordinator could not identify a one-time choice it can review.");
       return { owner: "undecided" };
     }

@@ -255,14 +255,25 @@ export async function removeMemberWorkspace(runDirectory: string, memberCwd: str
   if (!configuredRoot) throw new TeamError(409, "team-root-unsafe", "Member workspace removal requires its configured team root.");
   const safe = checkedRemovalDirectory(runDirectory, configuredRoot);
   if (!safe) return false;
-  const target = resolve(memberCwd), rel = relative(safe.target, target), parts = rel.split(sep);
-  if (!strictlyInside(safe.target, target) || !parts.every(part => safeRemovalName(part))) throw unsafeTeamRoot();
-  const allowedLayout = (parts.length === 2 && parts[0] === "members") ||
-    (parts.length === 3 && parts[0] === "recovery" && parts[1] === "members") ||
-    (parts.length === 4 && parts[0] === "recovery" && parts[2] === "members");
+  return removeWorkspaceCopy(safe, memberCwd, "members", prefix, signal);
+}
+export async function removeVerificationWorkspace(runDirectory: string, workspace: string, prefix: TeamCommand | undefined, configuredRoot: string) {
+  if (!configuredRoot) throw new TeamError(409, "team-root-unsafe", "Verification workspace removal requires its configured team root.");
+  const safe = checkedRemovalDirectory(runDirectory, configuredRoot);
+  if (safe) await removeWorkspaceCopy(safe, workspace, "verification", prefix);
+}
+function workspaceCopyParts(root: string, target: string, kind: "members" | "verification") {
+  const parts = relative(root, target).split(sep);
+  if (!strictlyInside(root, target) || !parts.every(part => safeRemovalName(part))) throw unsafeTeamRoot();
+  const allowedLayout = (parts.length === 2 && parts[0] === kind) ||
+    (kind === "members" && parts[0] === "recovery" && (parts.length === 3 || parts.length === 4) && parts.at(-2) === kind);
   if (!allowedLayout) throw unsafeTeamRoot();
   if (parts[0] === "recovery" && parts.length === 4) safeWorkspaceId(parts[1]!);
   safeWorkspaceId(parts.at(-1)!);
+  return parts;
+}
+async function removeWorkspaceCopy(safe: { root: string; target: string }, cwd: string, kind: "members" | "verification", prefix?: TeamCommand, signal?: AbortSignal) {
+  const target = resolve(cwd), parts = workspaceCopyParts(safe.target, target, kind);
   const parent = dirname(target);
   let current = safe.target;
   for (const part of parts.slice(0, -1)) {
@@ -657,13 +668,14 @@ function ensureSiblingWorkspaceParent(workspace: string, kind: SiblingWorkspaceK
   }
   return { source: canonicalWorkspace, destination };
 }
-async function preparePinnedWorkspaceClone(workspace: string, kind: SiblingWorkspaceKind, id: string, baseCommit: string, prefix?: TeamCommand, signal?: AbortSignal, branch?: string) {
+async function preparePinnedWorkspaceClone(workspace: string, kind: SiblingWorkspaceKind, id: string, baseCommit: string, prefix?: TeamCommand, signal?: AbortSignal, branch?: string, allocated?: (path: string) => void) {
   if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(baseCommit)) throw new TeamError(409, "invalid-workspace-baseline", "The copied workspace baseline is invalid.");
   const { source, destination } = ensureSiblingWorkspaceParent(workspace, kind, id);
   const top = await git(source, ["rev-parse", "--show-toplevel"], prefix, 30000, signal);
   if (realpathSync(top) !== source) throw new TeamError(409, "project-not-git-root", "The copied workspace source must be a Git repository root.");
   if (await git(source, ["cat-file", "-t", baseCommit], prefix, 30000, signal) !== "commit")
     throw new TeamError(409, "invalid-workspace-baseline", "The copied workspace baseline must identify a commit.");
+  allocated?.(destination);
   await git(dirname(destination), ["clone", "--no-local", "--no-hardlinks", "--no-checkout", "--", source, destination], prefix, 120000, signal);
   await git(destination, ["remote", "remove", "origin"], prefix, 30000, signal);
   if (branch) {
@@ -674,9 +686,26 @@ async function preparePinnedWorkspaceClone(workspace: string, kind: SiblingWorks
     throw new TeamError(409, "workspace-copy-changed", `The ${kind} workspace did not match its requested clean baseline. The copy was preserved for inspection.`);
   return { workspace: realpathSync(destination), ...(branch ? { branch } : {}), baseCommit };
 }
-export async function prepareVerificationWorkspace(workspace: string, id: string, baseCommit: string, prefix?: TeamCommand, signal?: AbortSignal) {
-  const prepared = await preparePinnedWorkspaceClone(workspace, "verification", id, baseCommit, prefix, signal);
+export async function prepareVerificationWorkspace(workspace: string, id: string, baseCommit: string, prefix?: TeamCommand, signal?: AbortSignal, allocated?: (path: string) => void) {
+  const prepared = await preparePinnedWorkspaceClone(workspace, "verification", id, baseCommit, prefix, signal, undefined, allocated);
   return { workspace: prepared.workspace, baseCommit: prepared.baseCommit };
+}
+export async function assertSearchMemberWorkspace(runDirectory: string, cwd: string, prefix?: TeamCommand, signal?: AbortSignal) {
+  workspaceCopyParts(runDirectory, cwd, "members");
+  assertTeamPath(runDirectory, join(cwd, ".git"));
+  if (!lstatSync(join(cwd, ".git")).isDirectory() || await git(cwd, ["rev-parse", "--show-toplevel"], prefix, 30000, signal) !== cwd)
+    throw new TeamError(409, "invalid-workspace", "The captured result must come from a member checkout.");
+}
+export async function checkoutVerificationCandidate(verification: { workspace: string; baseCommit: string }, memberCwd: string, commit: string, tree: string, prefix?: TeamCommand, signal?: AbortSignal) {
+  const { workspace, baseCommit } = verification;
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit) || await git(memberCwd, ["cat-file", "-t", commit], prefix, 30000, signal) !== "commit")
+    throw new TeamError(409, "invalid-commit", "The captured member commit is unavailable.");
+  await git(workspace, ["fetch", "--no-tags", "--no-write-fetch-head", "--", memberCwd, commit], prefix, 30000, signal);
+  const identity = await git(workspace, ["show", "-s", "--format=%H %T %P", commit, "--"], prefix, 30000, signal);
+  if (identity !== `${commit} ${tree} ${baseCommit}`)
+    throw new TeamError(409, "invalid-commit", "The captured member commit does not match its recorded tree and sole parent.");
+  await git(workspace, ["checkout", "--detach", commit], prefix, 30000, signal);
+  await assertMemberReadOnly(workspace, commit, prefix, signal, "verification");
 }
 export async function prepareRecoveredWorkspace(workspace: string, id: string, baseCommit: string, prefix?: TeamCommand, signal?: AbortSignal, branch?: string) {
   const prepared = await preparePinnedWorkspaceClone(workspace, "recovery", id, baseCommit, prefix, signal, branch);
@@ -861,7 +890,7 @@ export async function assertMemberScope(cwd: string, base: string, paths?: strin
   if (paths && changed.some(path => !teamPathAllowed(path, paths)))
     throw new TeamError(409, "task-scope-violation", "An agent changed files outside its assigned paths. Its changes were retained in its isolated workspace.");
 }
-export async function captureMemberResult(cwd: string, base: string, paths?: string[], prefix?: TeamCommand, signal?: AbortSignal) {
+export async function captureMemberResult(cwd: string, base: string, paths?: string[], prefix?: TeamCommand, signal?: AbortSignal, options?: { retainForSearch: boolean }) {
   await assertMemberScope(cwd, base, paths, prefix, signal);
   await git(cwd, ["add", "-A", "--", "."], prefix, 30000, signal);
   const tree = await git(cwd, ["write-tree"], prefix, 30000, signal);
@@ -870,6 +899,7 @@ export async function captureMemberResult(cwd: string, base: string, paths?: str
   const baseTree = await git(cwd, ["rev-parse", `${base}^{tree}`], prefix, 30000, signal);
   if (tree === baseTree) return undefined;
   const commit = await git(cwd, ["commit-tree", tree, "-p", base, "-m", "Implement assigned team work"], prefix, 30000, signal);
+  if (options?.retainForSearch) await git(cwd, ["update-ref", `refs/infinite/results/${commit}`, commit], prefix, 30000, signal);
   await git(cwd, ["update-ref", "refs/heads/infinite-result", commit], prefix, 30000, signal);
   return commit;
 }

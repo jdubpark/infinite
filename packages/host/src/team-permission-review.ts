@@ -12,10 +12,12 @@ import { activeMember, assignment, boundedRecoveryText, coordinatorPermissionPro
 import { coordinatorRetiredReason } from "./team-permission-agent.js";
 import { permissionScratch } from "./team-permission-adapter.js";
 import { TeamPermissionRecovery } from "./team-permission-recovery.js";
+import { isSearchChallenger } from "./team-search-visibility.js";
 import type { Stored } from "./teams.js";
 
 const ownerAuthorityHash = (run: TeamRun) => permissionAuthorityHash(run.permissions, ownerDirectionLines(run));
 const permissionRecoveryRoundLimit = 2;
+const workerScreenScanMs = 1_000;
 function sameRecoveryRequest(request: TeamPermissionRecoveryRequest, target: TeamMember, prompt: Prompt, revision: number) {
   return request.revision === revision && request.targetMemberId === target.memberId && request.targetSessionId === target.sessionId &&
     request.promptId === prompt.id && request.promptHash === prompt.hash && request.evidenceHash === permissionEvidenceHash(prompt);
@@ -24,7 +26,7 @@ function sameRecoveryRequest(request: TeamPermissionRecoveryRequest, target: Tea
 export class TeamPermissionReview extends TeamPermissionRecovery {
   async maybeStartPermissionReview(stored: Stored, target: TeamMember, observedState?: Awaited<ReturnType<Manager["state"]>>) {
     const run = stored.run;
-    if (!run.permissions || run.permissionsRevokedAt || target.status !== "running" || stored.halt ||
+    if (isSearchChallenger(run, target.memberId) || !run.permissions || run.permissionsRevokedAt || target.status !== "running" || stored.halt ||
         ["paused", "cancelled", "blocked"].includes(run.status) || target.revision !== run.revision || this.agentEligible(stored)) return false;
     if (run.members.some(member => {
       if (member.memberId === target.memberId || member.revision !== run.revision || member.role !== "permission-coordinator" || !activeMember(member)) return false;
@@ -58,6 +60,13 @@ export class TeamPermissionReview extends TeamPermissionRecovery {
         currentRecovery.status === "expanding" && currentRecovery.expansion !== undefined)) {
       if (["complete", "exhausted", "interrupted"].includes(currentRecovery.status)) return false;
       if (currentRecovery.status === "expanding" && currentRecovery.expansion && ["expanded", "uncertain"].includes(currentRecovery.expansion.status)) {
+        if (this.sameCollapsedExpansionPrompt(currentRecovery, prompt)) {
+          const lastRead = run.permissionRecovery?.steps
+            .filter(step => step.requestId === currentRecovery.id && step.decision === "wait-for-screen-settle").at(-1);
+          const elapsed = lastRead && Date.now() - Date.parse(lastRead.at);
+          if (elapsed !== undefined && elapsed >= 0 && elapsed < workerScreenScanMs &&
+              !this.permissionRecoveryPromptInvalidReason(stored, currentRecovery, target)) return true;
+        }
         const fresh = await this.inspectPermissionRecoveryPrompt(stored, currentRecovery, target, true);
         if (!("state" in fresh)) {
           const reason = fresh.reason ?? "The current target state could not be confirmed after expansion.";
@@ -582,7 +591,7 @@ export class TeamPermissionReview extends TeamPermissionRecovery {
     try {
       this.host.assertBudget(run);
       const target = run.members.find(member => member.memberId === decision.targetMemberId && member.sessionId === decision.targetSessionId);
-      if (!target || target.revision !== run.revision || target.status === "stopped" || !activeMember(target) || target.role === "permission-coordinator")
+      if (!target || isSearchChallenger(run, target.memberId) || target.revision !== run.revision || target.status === "stopped" || !activeMember(target) || target.role === "permission-coordinator")
         return "The target member assignment is no longer active.";
       const canonicalCwd = realpathSync(target.cwd);
       if (canonicalCwd !== decision.targetCwd) return "The target working directory changed.";
@@ -698,7 +707,7 @@ export class TeamPermissionReview extends TeamPermissionRecovery {
       this.host.save(stored);
       try {
         const target = run.members.find(member => member.memberId === decision.targetMemberId && member.sessionId === decision.targetSessionId);
-        if (!target) return { status: "escalated" as const, reason: "The target assignment disappeared before the answer." };
+        if (!target || isSearchChallenger(run, target.memberId)) return { status: "escalated" as const, reason: "The target assignment is unavailable for permission review." };
         const sourceCoordinatorMemberId = decision.coordinatorMemberId
           ? undefined
           : decision.reusedFromDecisionId

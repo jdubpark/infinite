@@ -1,7 +1,8 @@
+import { privateSearchAuthors, searchAuthorVisible } from "../team-search-visibility.js";
 import type { TeamMember, TeamRole, TeamRun } from "../team-types.js";
 import { canonicalJson } from "./crypto.js";
 import { ADDRESSED_KIND_SQL, ENTRY_KINDS, MEMBER_ENTRY_KINDS, type EntryAuthorRole, type EntryHead, type EntryKind, type HostEntry, type HostEntryKind } from "./entry-types.js";
-import { ENTRY_NOTICE, addressedHeads, entryDigest, type EntryDigest } from "./entry-reads.js";
+import { ENTRY_NOTICE, addressedHeads, entryDigest, privateEntryFilter, type EntryDigest } from "./entry-reads.js";
 import { hostEntry, hostEntryId, hostEntrySources } from "./host-entries.js";
 import { memberEntryId, memberScopeOf, postAllowed, type MemberEntryEnvelope, type MemberEntryPost } from "./member-entry.js";
 import type { EvidenceStore } from "./store.js";
@@ -301,6 +302,13 @@ export class Blackboard {
     }
   }
 
+  activeEntryIds(runId: string, revision: number): string[] {
+    this.requireReady();
+    return this.store.read(db => db.all<{ entry_id: string }>(
+      "SELECT entry_id FROM entries WHERE run_id=? AND revision=? AND state='active' AND scope='run'", runId, revision,
+    ).map(row => row.entry_id));
+  }
+
   withdraw(runId: string, entryId: string): "withdrawn" | "unchanged" | undefined {
     this.requireReady();
     const outcome: { value: "withdrawn" | "unchanged" | undefined } = { value: undefined };
@@ -344,7 +352,7 @@ export class Blackboard {
       tx.seal("entries", `${id}:head`, head),
       tx.seal("entries", `${id}:body`, entry.body),
     );
-    if (inserted.changes === 1) settleSupersedes(tx, run.id, id);
+    if (inserted.changes === 1) settleSupersedes(tx, run, member, id);
   }
 
   list(runId: string, query: EntryQuery = {}): EntryPage {
@@ -420,7 +428,7 @@ export class Blackboard {
       if (member.entryTools !== true) return undefined;
       if (launchSeq === undefined || !this.ready()) return { notice: ENTRY_NOTICE, state: "unavailable" };
       const scope = memberScopeOf(run, member, launchSeq);
-      return this.store.read(db => entryDigest(addressedHeads(db, scope), launchSeq));
+      return this.store.read(db => entryDigest(addressedHeads(db, scope, privateSearchAuthors(run)), launchSeq));
     } catch {
       return { notice: ENTRY_NOTICE, state: "unavailable" };
     }
@@ -622,7 +630,16 @@ function checkedPost(run: TeamRun, member: TeamMember, record: MemberPostRecord)
   }
 }
 
-function settleSupersedes(tx: EvidenceTx, runId: string, id: string): void {
+function settleSupersedes(tx: EvidenceTx, run: TeamRun, member: TeamMember, id: string): void {
+  const runId = run.id;
+  const authors = privateSearchAuthors(run);
+  const isPrivate = !searchAuthorVisible(authors, member.memberId, member.revision);
+  const filterFor = (prefix = "") => isPrivate
+    ? { sql: ` AND ${prefix}author_member_id=? AND ${prefix}revision=?`, params: [member.memberId, member.revision] }
+    : privateEntryFilter(authors, undefined, prefix);
+  const filter = filterFor();
+  const reverse = filterFor("X.");
+  const newer = filterFor("L.");
   const row = tx.get<{ kind: string; author_member_id: string | null; task_key: string | null; supersedes: string | null; at: string }>(
     "SELECT kind, author_member_id, task_key, supersedes, at FROM entries WHERE entry_id=?",
     id,
@@ -631,39 +648,43 @@ function settleSupersedes(tx: EvidenceTx, runId: string, id: string): void {
   if (row.supersedes !== null) {
     tx.run(
       "UPDATE entries SET state='superseded' WHERE run_id=? AND entry_id=? AND state='active' AND author='member' AND kind=? "
-      + "AND (author_member_id=? OR (task_key IS NOT NULL AND task_key=?))",
+      + "AND (author_member_id=? OR (task_key IS NOT NULL AND task_key=?))" + filter.sql,
       runId,
       row.supersedes,
       row.kind,
       row.author_member_id,
       row.task_key,
+      ...filter.params,
     );
   }
   tx.run(
     "UPDATE entries SET state='superseded' WHERE run_id=? AND entry_id=? AND state='active' AND author='member' "
     + "AND EXISTS (SELECT 1 FROM entries AS X WHERE X.run_id=? AND X.supersedes=entries.entry_id AND X.kind=entries.kind "
-    + "AND (X.author_member_id=entries.author_member_id OR (entries.task_key IS NOT NULL AND X.task_key=entries.task_key)))",
+    + "AND (X.author_member_id=entries.author_member_id OR (entries.task_key IS NOT NULL AND X.task_key=entries.task_key))" + reverse.sql + ")",
     runId,
     id,
     runId,
+    ...reverse.params,
   );
   if (row.kind === "handoff" && row.task_key !== null) {
     tx.run(
       "UPDATE entries SET state='superseded' WHERE run_id=? AND kind='handoff' AND task_key=? AND state='active' "
-      + "AND (at < ? OR (at = ? AND entry_id < ?))",
+      + "AND (at < ? OR (at = ? AND entry_id < ?))" + filter.sql,
       runId,
       row.task_key,
       row.at,
       row.at,
       id,
+      ...filter.params,
     );
     tx.run(
       "UPDATE entries SET state='superseded' WHERE run_id=? AND entry_id=? AND state='active' "
       + "AND EXISTS (SELECT 1 FROM entries AS L WHERE L.run_id=? AND L.kind='handoff' AND L.task_key=entries.task_key "
-      + "AND (L.at > entries.at OR (L.at = entries.at AND L.entry_id > entries.entry_id)))",
+      + "AND (L.at > entries.at OR (L.at = entries.at AND L.entry_id > entries.entry_id))" + newer.sql + ")",
       runId,
       id,
       runId,
+      ...newer.params,
     );
   }
 }

@@ -1,11 +1,11 @@
 import { readFileSync, realpathSync, statSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, userInfo } from "node:os";
 import { realHostPath } from "./permission-shell.js";
 import { dirname, resolve, relative, isAbsolute } from "node:path";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { FEED_SPEEDS } from "@infinite/attention/feed";
-import { agentProfileSchema, hostUsesSplitIdentity, missingTeamExecutionIdentity, profileUsesSplitIdentity, type Config } from "./types.js";
+import { agentProfileSchema, hostUsesSplitIdentity, missingTeamExecutionIdentity, profileUsesSplitIdentity, resolveEnvCommand, splitIdentityLauncher, type AgentProfile, type Config } from "./types.js";
 import { assertRunnerDeployment, parseDeployment, runtimeSecurity } from "./deployment.js";
 import { machineIdentity } from "./machine.js";
 import { autonomyModeSchema } from "./autonomy.js";
@@ -218,7 +218,76 @@ const configSchema = z
       .strict()
       .optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((config, context) => {
+    const user = config.permissionAgent?.isolation?.user;
+    if (!user) return;
+    const reject = (message: string) => context.addIssue({ code: "custom", path: ["permissionAgent", "isolation", "user"], message });
+    let host: string | undefined;
+    try { host = userInfo().username; } catch {}
+    if ([host, process.env.USER, process.env.LOGNAME].includes(user))
+      return reject("The permission reviewer must use a different account from the host");
+
+    const launches: Record<string, AgentProfile | undefined> = {
+      "teams.commandPrefix": config.teams?.commandPrefix,
+      "eval.member.prefix": config.eval?.member?.prefix,
+      "eval.grader.prefix": config.eval?.grader?.prefix,
+      repositoryBriefings: config.repositoryBriefings,
+      repositoryGraphs: config.repositoryGraphs,
+    };
+    for (const [name, profile] of Object.entries(config.agents)) launches[`agents.${name}`] = profile;
+    for (const [name, profile] of Object.entries(config.eval?.member?.agents ?? {})) launches[`eval.member.agents.${name}`] = profile;
+    for (const [id, setup] of Object.entries(config.sprites?.members?.setup ?? {})) launches[`sprites.members.setup.${id}`] = setup;
+    for (const [index, { team }] of config.projects.entries()) {
+      if (!team) continue;
+      const path = `projects[${index}].team`;
+      launches[`${path}.setup`] = team.setup;
+      launches[`${path}.eval.focusedTest`] = team.eval?.focusedTest;
+      team.checks.forEach((check, i) => { launches[`${path}.checks[${i}]`] = check; });
+      team.eval?.guardChecks?.forEach((check, i) => { launches[`${path}.eval.guardChecks[${i}]`] = check; });
+    }
+    for (const [path, argv] of [
+      ["sprites.agyTokenCommand", config.sprites?.agyTokenCommand],
+      ["sprites.golden.agy.installer", config.sprites?.golden?.agy?.installer],
+    ] as const) {
+      if (argv?.length) launches[path] = { command: argv[0], args: argv.slice(1) };
+    }
+    for (const [path, profile] of Object.entries(launches)) {
+      if (!profile) continue;
+      const problem = reviewerAccountConflict(user, path, profile.command, profile.args)
+        ?? (profile.appServerCommand && reviewerAccountConflict(user, `${path}.appServerCommand`, profile.appServerCommand, profile.appServerArgs));
+      if (problem) return reject(problem);
+    }
+  });
+
+function reviewerAccountConflict(user: string, path: string, command: string, args?: readonly string[]): string | undefined {
+  const launch = resolveEnvCommand(command, args);
+  if (!launch) return `Cannot resolve an env launch in ${path} to verify the permission reviewer account`;
+  const name = splitIdentityLauncher(launch.command);
+  if (!name) return;
+  const conflict = `The permission reviewer must use a different account from every ${name} target`;
+  if (name === "su") {
+    for (let i = 0; i < launch.args.length; i++) {
+      const arg = launch.args[i];
+      if (arg === "--") return launch.args[i + 1] === user ? conflict : undefined;
+      if (!arg.startsWith("-")) return arg === user ? conflict : undefined;
+      if (["-c", "--command", "--session-command", "-s", "--shell", "-g", "--group", "-G", "--supp-group", "-w", "--whitelist-environment"].includes(arg)) i++;
+    }
+    return;
+  }
+  for (const [index, arg] of launch.args.entries()) {
+    if (arg === "--") break;
+    const long = (name === "sudo" ? /^--(?:u|us|use|user)(?:=(.*))?$/ : /^--user(?:=(.*))?$/).exec(arg);
+    const short = /^-[AbBEHikNnPSs]*u(.*)$/.exec(arg);
+    if (!long && !short) continue;
+    const target = long?.[1] ?? (short?.[1] || launch.args[index + 1]);
+    if (target === user) return conflict;
+    if (!target) continue;
+    const numeric = name === "sudo" ? /^#\d+$/.test(target) : (name === "doas" || name === "run0") && /^#?\d+$/.test(target);
+    if (numeric) return `Use named ${name} targets instead of numeric UIDs in ${path} with permissionAgent.isolation`;
+  }
+}
+
 export const hashToken = (token: string) =>
   createHash("sha256").update(token).digest("hex");
 function realOrResolved(path: string) {

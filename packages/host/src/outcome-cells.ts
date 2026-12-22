@@ -1,8 +1,8 @@
 import type { OutcomeRow } from "./outcome-store.js";
 import { exclusionOf, type Exclusion, type Level, type Levels } from "./outcome-rules.js";
 
-export type Source = "production" | "duel" | "replay" | "legacy";
-export const SOURCES: readonly Source[] = ["production", "duel", "replay", "legacy"];
+export type Source = "production" | "duel" | "replay" | "legacy" | "search" | "search-pending" | "relay";
+export const SOURCES: readonly Source[] = ["production", "duel", "replay", "legacy", "search", "search-pending", "relay"];
 export type CellUse = "display" | "decision";
 export type CellDimension = "project" | "profile" | "area" | "kind" | "risk";
 export type CellQuery = {
@@ -16,11 +16,11 @@ export type CellQuery = {
 export type LevelCount = { yes: number; no: number; unknown: number; rate: number | null; interval: [number, number] | null };
 export type ScoutFindingsCell = { cited: LevelCount; used: LevelCount; rating: { mean: number; n: number } | null };
 export type Spread = { n: number; median: number; iqr: [number, number] };
-export type ExclusionCounts = { limit: number; owner: number; host: number; duel: number };
+export type ExclusionCounts = { limit: number; owner: number; host: number; duel: number; search?: number };
 export type Cell = {
   key: Record<string, string>; sources: Source[]; from: string | null; to: string | null;
   attempts: number; open: number; excluded: ExclusionCounts;
-  withheld: { backfilled: number; gap: number; unfrozen: number };
+  withheld: { backfilled: number; gap: number; unfrozen: number; treatment?: number };
   flagged: { backfilled: number; gap: number; "empty-result": number; "same-model-review": number; "scan-gap": number };
   levels: { integrated: LevelCount; accepted: LevelCount; firstPass: LevelCount; held: LevelCount };
   completed?: LevelCount;
@@ -31,7 +31,7 @@ export type Cell = {
 export type SessionCost = { usd: number; tokens: number; complete: boolean; listUsd?: number };
 export type CostLookup = (sessionId: string) => SessionCost | undefined;
 export type RowUse = { kind: "open" } | { kind: "excluded"; exclusion: Exclusion }
-  | { kind: "withheld"; reason: "backfilled" | "gap" | "unfrozen" } | { kind: "counted"; levels: Levels; completed: boolean };
+  | { kind: "withheld"; reason: "backfilled" | "gap" | "unfrozen" | "treatment" } | { kind: "counted"; levels: Levels; completed: boolean };
 export type CellRefusal = "no-sources" | "legacy-in-decision" | "decision-without-profile";
 export class CellQueryRefused extends Error {
   constructor(readonly code: CellRefusal) {
@@ -48,10 +48,11 @@ export function checkCellQuery(query: CellQuery): void {
 }
 
 export function rowUse(
-  row: Pick<OutcomeRow, "flags" | "disposition" | "exclusion" | "frozenAt" | "integrated" | "accepted" | "firstPass" | "held">,
+  row: Pick<OutcomeRow, "source" | "flags" | "disposition" | "exclusion" | "frozenAt" | "integrated" | "accepted" | "firstPass" | "held">,
   use: CellUse,
 ): RowUse {
   const decision = use === "decision";
+  if (decision && (row.source === "search" || row.source === "search-pending" || row.source === "relay")) return { kind: "withheld", reason: "treatment" };
   if (decision && row.flags.includes("backfilled")) return { kind: "withheld", reason: "backfilled" };
   if (decision && row.flags.includes("gap")) return { kind: "withheld", reason: "gap" };
   if (row.disposition === "open") return { kind: "open" };
@@ -151,13 +152,13 @@ function summarize(key: Record<string, string>, rows: readonly OutcomeRow[], que
   const counted: CountedRow[] = [];
   let open = 0;
   const excluded: ExclusionCounts = { limit: 0, owner: 0, host: 0, duel: 0 };
-  const withheld = { backfilled: 0, gap: 0, unfrozen: 0 };
+  const withheld: Cell["withheld"] = { backfilled: 0, gap: 0, unfrozen: 0 };
   const flagged = { backfilled: 0, gap: 0, "empty-result": 0, "same-model-review": 0, "scan-gap": 0 };
   for (const row of rows) {
     const use = rowUse(row, query.use);
     if (use.kind === "open") open++;
-    else if (use.kind === "excluded") excluded[use.exclusion]++;
-    else if (use.kind === "withheld") withheld[use.reason]++;
+    else if (use.kind === "excluded") excluded[use.exclusion] = (excluded[use.exclusion] ?? 0) + 1;
+    else if (use.kind === "withheld") withheld[use.reason] = (withheld[use.reason] ?? 0) + 1;
     else {
       counted.push({ row, levels: use.levels, completed: use.completed });
       for (const flag of row.flags) if (Object.hasOwn(flagged, flag)) flagged[flag]++;

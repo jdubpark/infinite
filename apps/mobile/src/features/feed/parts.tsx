@@ -1,5 +1,5 @@
 import { createContext, useContext, useMemo, type ReactNode } from "react";
-import { Alert, Modal, Pressable, StyleSheet, Text, View, type StyleProp, type TextStyle } from "react-native";
+import { Alert, Modal, Pressable, ScrollView, StyleSheet, Text, View, type StyleProp, type TextStyle } from "react-native";
 import type { router as ExpoRouter } from "expo-router";
 import {
   tokenizePostBody,
@@ -12,7 +12,7 @@ import {
 import { ApiError, type Me } from "../../api/client";
 import { AgentFace } from "./AgentFace";
 import { CloseIcon } from "./icons";
-import { mentionLabel, profileTag, type FeedHandleIndex } from "./names";
+import { mentionLabel, profileControlName, type FeedHandleIndex } from "./names";
 import { feedStyles, useFeedTheme, type FeedColors } from "./theme";
 
 export type FeedSheetAction = {
@@ -61,7 +61,7 @@ export function FeedAvatar({
             width: size,
             height: size,
             borderRadius: size / 2,
-            backgroundColor: profile.accentColor || feedTheme.colors.blue,
+            backgroundColor: profile.accentColor || feedTheme.colors.blueFill,
             borderWidth,
             borderColor,
           },
@@ -144,6 +144,7 @@ const STALE_ACTION_CODES = new Set([
   "stale-mission-revision",
   "stale-target",
   "stale-decision",
+  "stale-opportunity",
 ]);
 
 export function isStaleFeedAction(error: unknown): boolean {
@@ -188,11 +189,11 @@ export function confirmProfilePauseResume(
   const verb = action === "pause" ? "Pause" : "Resume";
   const target = profile.controlTarget;
   const message = target
-    ? `${verb} ${profileTag(profile)} and its linked ${target.kind}${target.label ? ` (${target.label})` : ""}?`
+    ? `${verb} the linked ${target.kind}${target.label ? ` (${target.label})` : ""}?`
     : profile.linkedEntity?.kind === "session"
       ? `This ${action === "pause" ? "pauses" : "resumes"} Feed activity only. The underlying session keeps running.`
       : `This ${action === "pause" ? "pauses" : "resumes"} Feed activity only.`;
-  Alert.alert(`${verb} ${profileTag(profile)}?`, message, [
+  Alert.alert(`${verb} ${profileControlName(profile)}?`, message, [
     { text: "Cancel", style: "cancel" },
     {
       text: verb,
@@ -306,8 +307,8 @@ export function ActionSheetModal({
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
       <View style={s.sheetBackdrop}>
-        <Pressable style={s.sheetDismiss} accessibilityLabel="Close menu" onPress={onClose} />
-        <View style={s.sheetCard}>
+        <Pressable style={s.sheetDismiss} accessible={false} onPress={onClose} />
+        <ScrollView style={s.sheetCard} contentContainerStyle={s.sheetContent} bounces={false}>
           <View style={s.sheetHandle} />
           {title ? (
             <View style={s.sheetTitleRow}>
@@ -356,7 +357,7 @@ export function ActionSheetModal({
           >
             <Text style={s.cancelText}>Cancel</Text>
           </Pressable>
-        </View>
+        </ScrollView>
       </View>
     </Modal>
   );
@@ -462,11 +463,15 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     flex: 1,
   },
   sheetCard: {
+    flexGrow: 0,
+    maxHeight: "90%",
     backgroundColor: feedTheme.colors.surface,
     borderTopLeftRadius: feedTheme.radius.sheet,
     borderTopRightRadius: feedTheme.radius.sheet,
     borderTopWidth: feedTheme.hairline,
     borderColor: feedTheme.colors.hairline,
+  },
+  sheetContent: {
     paddingHorizontal: 16,
     paddingTop: 10,
     paddingBottom: 28,
@@ -540,7 +545,7 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   },
   cancelButton: {
     marginTop: 8,
-    minHeight: 46,
+    minHeight: 48,
     borderRadius: feedTheme.radius.pill,
     borderWidth: 1,
     borderColor: feedTheme.colors.buttonOutline,
@@ -569,7 +574,7 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
 }));
 
 export {
-  bodyAfterReplyMention,
+  profileControlName,
   buildHandleIndex,
   mentionLabel,
   plainMentions,

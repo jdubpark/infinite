@@ -5,7 +5,6 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmdirSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { initialAttention } from "@infinite/attention";
-import type { z } from "zod";
 import type { Blackboard } from "../../packages/host/src/evidence/blackboard.js";
 import type { EventOutbox } from "../../packages/host/src/evidence/outbox.js";
 import type { LinearService } from "../../packages/host/src/linear.js";
@@ -37,8 +36,8 @@ export function schedulerFixture() {
     projects: [{ id: "fixture", name: "Fixture", path: workspace }], agents: {}, teams: { workspaceDir, stallMinutes: 5 } };
   const journal = new Journal(join(config.stateDir, "events"), key, sessionId);
   const state: WorkerState = { status: "running", seq: 0, screen: "", attention: initialAttention(quietAt, true) };
-  const journals = new Map([[sessionId, journal]]);
-  const states = new Map([[sessionId, state]]);
+  const journals = new Map<string, Journal>([[sessionId, journal]]);
+  const states = new Map<string, WorkerState>([[sessionId, state]]);
   const sessions = new Map<string, { assignment: TeamAssignment; cwd: string; provider: string; title: string }>();
   const launches: { requestId: string; provider: string; prompt: string; continuation?: { mode: "start" | "resume"; nativeSessionId: string }; profile?: TeamModelProfile }[] = [];
   let permissionAnswers = 0;
@@ -55,7 +54,7 @@ export function schedulerFixture() {
       if (session) return { session: { team: session.assignment, cwd: session.cwd, provider: session.provider, title: session.title } };
       throw Object.assign(new Error("Session metadata is unavailable."), { code: "ENOENT" });
     },
-    state: async (requestedId = sessionId) => {
+    state: async (requestedId: string = sessionId) => {
       const current = states.get(requestedId), currentJournal = journals.get(requestedId);
       if (!current || !currentJournal) throw Object.assign(new Error("Session state is unavailable."), { code: "ENOENT" });
       return structuredClone({ ...current, seq: currentJournal.seq });
@@ -66,7 +65,7 @@ export function schedulerFixture() {
       reads++;
       return readEvents(currentJournal.directory, key, requestedId, after, limit, types);
     },
-    stopTeamSession: async (requestedId = sessionId) => {
+    stopTeamSession: async (requestedId: string = sessionId) => {
       const current = states.get(requestedId);
       if (current) current.status = "exited";
       return manager.state(requestedId);
@@ -105,12 +104,12 @@ export function schedulerFixture() {
       current.status = "exited";
       delete current.nativeSession;
     },
-    report: (session: string, envelope: z.infer<typeof recordedTeamReportEnvelopeSchema>) => {
+    report: (session: string, envelope: ReturnType<typeof recordedTeamReportEnvelopeSchema.parse>) => {
       const currentJournal = journals.get(session);
       assert.ok(currentJournal, "The report session was not launched by this fixture");
       return currentJournal.append("team-report", envelope);
     },
-    post: (session: string, type: "team-entry" | "team-entry-read" | "signal", data: object) => {
+    post: (session: string, type: "team-entry" | "team-entry-read" | "signal", data: Record<string, unknown>) => {
       const currentJournal = journals.get(session);
       assert.ok(currentJournal, "The post session was not launched by this fixture");
       return currentJournal.append(type, data);

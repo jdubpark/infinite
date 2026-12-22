@@ -500,6 +500,22 @@ test("a regrouping made while this service could not write or was not running st
   } finally { f.cleanup(); }
 });
 
+test("the owner's preflight counts saved grants even when the covered project has left the host", () => {
+  const f = fixture(["alpha", "beta"]);
+  try {
+    const service = f.service();
+    service.coverProject("alpha", request(), actor);
+    service.optOut("beta", request(), actor);
+    f.config.projects = f.config.projects.filter(project => project.id === "beta");
+    f.groups.set([makeGroup("workspace-one", "Workspace One", ["beta"])]);
+    const restarted = f.service();
+    assert.equal(restarted.status()[0].state, "not-delegated");
+    assert.equal(restarted.statusFor("owner").savedProjectGrants, 1);
+    restarted.revoke("alpha", request(), actor);
+    assert.equal(restarted.statusFor("owner").savedProjectGrants, 0);
+  } finally { f.cleanup(); }
+});
+
 test("an opt-out, a revocation and the onboarding history survive a project that leaves the host and returns", () => {
   const f = fixture(["alpha", "beta", "gamma"]);
   try {

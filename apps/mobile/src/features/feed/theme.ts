@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from "react";
 import { StyleSheet, useColorScheme } from "react-native";
 import * as SecureStore from "expo-secure-store";
+import { createFeedAppearance } from "./appearance";
 import { feedColors, type FeedColors, type FeedScheme } from "./look";
 
 export type { FeedColors, FeedScheme } from "./look";
@@ -33,43 +34,18 @@ export const feedThemes: Record<FeedScheme, FeedTheme> = {
   dark: { ...shared, scheme: "dark", colors: feedColors.dark },
 };
 
-const SCHEME_KEY = "feed.appearance";
-const listeners = new Set<() => void>();
-let chosen: FeedScheme | null = null;
-let restored = false;
+const preference = createFeedAppearance(SecureStore);
 
-function chosenScheme(): FeedScheme | null {
-  if (!restored) {
-    restored = true;
-    try {
-      const saved = SecureStore.getItem(SCHEME_KEY);
-      if (saved === "light" || saved === "dark") chosen = saved;
-    } catch {
-      chosen = null;
-    }
-  }
-  return chosen;
-}
+export const setFeedAppearance = preference.select;
 
-function subscribe(listener: () => void) {
-  listeners.add(listener);
-  return () => {
-    listeners.delete(listener);
-  };
-}
-
-export function setFeedScheme(next: FeedScheme) {
-  restored = true;
-  if (next === chosen) return;
-  chosen = next;
-  for (const notify of listeners) notify();
-  void SecureStore.setItemAsync(SCHEME_KEY, next).catch(() => {});
+export function useFeedAppearance() {
+  return useSyncExternalStore(preference.subscribe, preference.snapshot, preference.snapshot);
 }
 
 export function useFeedTheme(): FeedTheme {
-  const saved = useSyncExternalStore(subscribe, chosenScheme, chosenScheme);
+  const { choice } = useFeedAppearance();
   const app = useColorScheme();
-  return feedThemes[saved ?? (app === "dark" ? "dark" : "light")];
+  return feedThemes[choice === "auto" ? (app === "dark" ? "dark" : "light") : choice];
 }
 
 export function feedStyles<Styles>(build: (theme: FeedTheme) => Styles): (theme: FeedTheme) => Styles {

@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { FEED_MAX_POST_LENGTH, type FeedPostView } from "@infinite/attention/feed";
+import { FEED_MAX_POST_LENGTH, type FeedPost, type FeedPostView } from "@infinite/attention/feed";
+import { deriveOpportunities } from "../packages/host/src/feed-opportunities.js";
 import { FEED_QUESTION_KEY, refuseSensitiveContext, sensitiveFeedText } from "../packages/host/src/feed-runner.js";
 import {
-  composeFeedPost, distill, feedPostSource, feedVoice, writeFeedPost, type FeedPostDraft, type FeedVoice,
+  composeFeedPost, distill, feedPostSource, feedVoice, feedWorkStatus, writeFeedPost, type FeedPostDraft, type FeedVoice,
 } from "../packages/host/src/feed-voice.js";
 
 const VOICES: FeedVoice[] = ["plain", "technical", "casual", "terse"];
@@ -241,4 +242,31 @@ test("A post without usable text states the recorded state and nothing more", ()
       }
     }
   }
+});
+
+test("Suggestions read a status receipt by its state sentence and an agent's entry by its own text", () => {
+  for (const voice of VOICES) {
+    for (const [status, round] of [["ready-for-review", 0], ["implementing", 2], ["merged", 0], ["achieved", 0], ["blocked", 0], ["unknown-state", 0]] as const) {
+      const body = composeFeedPost(voice, "key", { kind: "team", status, round });
+      assert.equal(feedWorkStatus(body), status === "unknown-state" ? "unknown state" : status, body);
+    }
+  }
+  for (const body of ["The host recorded a check result.", "Recorded a finding.", "Stalled.", "Finished this turn.", "Search results take 4 seconds to load."]) {
+    assert.equal(feedWorkStatus(body), undefined, body);
+  }
+  const projects = [{ id: "p1", name: "Rehearsal" }];
+  const post = (label: string, body: string, authority: FeedPost["authority"], kind: "team" | "goal" = "team") => ({
+    id: `${label}/${body}`, body, authority, createdAt: "2026-01-01T00:00:00.000Z",
+    linkedEntity: { kind, id: label, projectId: "p1", label, revision: 1 },
+  }) as FeedPost;
+  const ideas = (...sources: FeedPost[]) => deriveOpportunities(sources, projects).map(item => [item.kind, item.source.body]);
+  assert.deepEqual(ideas(post("Tidy the parser", "Ready for your review.", "host-receipt")), [["question", "Ready for your review."]]);
+  assert.deepEqual(ideas(post("Tidy the parser", "Recorded as achieved.", "host-receipt", "goal")), [["question", "Recorded as achieved."]]);
+  assert.deepEqual(ideas(post("Tidy the parser", "Workers are implementing.", "host-receipt")), []);
+  assert.deepEqual(ideas(post("Invoice export", "The host recorded a check result.", "host-receipt"), post("Invoice export", "Stalled.", "host-receipt")), []);
+  assert.deepEqual(ideas(post("Invoice export", "Tidy the parser · check passed. #check", "host-receipt")), []);
+  assert.deepEqual(ideas(post("Catalog search", "In review.", "host-receipt"), post("Catalog search", "Search results take 4 seconds to load. #finding", "agent-claim")),
+    [["improvement", "Search results take 4 seconds to load. #finding"]]);
+  assert.deepEqual(ideas(post("Invoice export", "Invoice export · ready for review at revision 1. #team", "host-receipt")),
+    [["feature", "Invoice export · ready for review at revision 1. #team"]]);
 });

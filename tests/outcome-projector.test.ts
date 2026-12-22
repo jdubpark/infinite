@@ -19,6 +19,7 @@ import {
   selectRoutingEvidence,
   writeOutcome,
 } from "../packages/host/src/outcome-store.js";
+import { posterior } from "../packages/host/src/routing-posterior.js";
 import { runEventKey } from "../packages/host/src/run-events.js";
 
 const RUN = "run-1";
@@ -943,4 +944,50 @@ test("the goal and the mission of a run reach its rows and its roll-up", () => {
   } finally {
     h.close();
   }
+});
+
+const identity = { provider: "claude", model: "m-1", effort: null };
+const routed = (store: EvidenceStore) => store.read(db => selectRoutingEvidence(db, identity, "start", at(0)));
+
+test("live search withholds a terminal before the arm receipt and keeps replacements out of routing", () => {
+  const h = harness();
+  try {
+    const taskId = "a";
+    const assignment = { taskId, memberId: "primary" };
+    const marker = { searchId: "search-1", mode: "live" };
+    const arm = ev("search.started", RUN, at(3), { ...assignment, data: { ...marker, armedAt: at(3) } });
+    h.flush([
+      created(RUN), planned(RUN, taskId, ["a"]), planned(RUN, "other", ["b"]),
+      started(RUN, "control", 2, { taskId: "other" }), stopped(RUN, "control", 3, "stall", "implementer", "other"),
+      planned(RUN, taskId, ["a"], 4, 2), started(RUN, "reused", 5, { taskId, revision: 2 }),
+      { ...stopped(RUN, "reused", 6, "stall", "implementer", taskId), revision: 2 },
+      created("other-run"), planned("other-run", taskId, ["a"]),
+      started("other-run", "primary", 2, { taskId }), stopped("other-run", "primary", 3, "stall", "implementer", taskId),
+    ]);
+    const baseline = routed(h.store);
+    assert.equal(baseline.length, 3);
+    const score = () => posterior(routed(h.store),
+      { projectRef: "project", areaRef: "area", kind: null, featureMapRef: "map", featureVersion: 1, point: "start" },
+      { epoch: 0, promptVersion: "prompt" }, at(10));
+    const before = score();
+    h.flush([
+      started(RUN, "primary", 2, { taskId }), ev("search.admitted", RUN, at(2), { ...assignment, data: marker }),
+      stopped(RUN, "primary", 4, "stall", "implementer", taskId),
+    ]);
+    assert.deepEqual(routed(h.store), baseline, "an admitted live assignment cannot train while the arm receipt is delayed");
+    h.flush([arm, arm, started(RUN, "challenger", 5, { taskId }),
+      ev("search.abandoned", RUN, at(6), { ...assignment, data: { ...marker, armedAt: at(3), reason: "pause" } }),
+      stopped(RUN, "challenger", 6, "host", "implementer", taskId),
+      started(RUN, "replacement", 7, { taskId, replaces: { memberId: "primary", cause: "stall" } }),
+      integrated(RUN, "replacement", taskId, 8),
+      review(RUN, 9, "approved", { profileId: "review", model: "independent" }),
+      settled(RUN, 10, "ready-for-review", { ...SUMMARY_COUNTS, integrated: 1 }),
+    ]);
+    for (const id of ["primary", "challenger", "replacement"]) {
+      const row = rowOf(h.store, RUN, id);
+      assert.deepEqual([row?.source, row?.experimentRef], ["search", marker.searchId]);
+    }
+    assert.deepEqual(routed(h.store), baseline);
+    assert.deepEqual(score(), before);
+  } finally { h.close(); }
 });

@@ -170,8 +170,19 @@ export function createClientApi(config: ClientConfig, clientId = randomUUID()): 
       const retryAfterSeconds = positiveSeconds(response.headers.get("retry-after")) ?? positiveSeconds(detail.retryAfterSeconds);
       const detailMessage = cleanDetail(detail.message) ?? cleanDetail(detail.error);
       let guidance: string;
+      const replayCollection = method === "POST" && path === "/permissions/replays";
+      const replayItem = method === "GET" && /^\/permissions\/replays\/[^/?]+$/.test(path);
       if (code === "remote-endpoint-denied") {
         guidance = DIRECT_REQUIRED;
+      } else if (
+        (code === "permission-pilot-blocked" || code === "permission-replay-conflict" || code === "permission-replay-busy")
+        && response.status === 409 && replayCollection
+      ) {
+        guidance = detailMessage ?? "Run infinite permissions status to check the reviewers.";
+      } else if (code === "permission-replay-unavailable" && response.status === 503 && (replayCollection || replayItem)) {
+        guidance = detailMessage ?? "Permission replays are unavailable on this host.";
+      } else if (code === "permission-replay-not-found" && response.status === 404 && replayItem) {
+        guidance = detailMessage ?? "Check infinite permissions status for the latest replay result.";
       } else if (code === "sync-failed" || code === "apply-failed") {
         guidance = detailMessage ?? "Inspect the cloud project sync status before retrying.";
       } else if (code === "sync-in-progress") {

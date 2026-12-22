@@ -41,10 +41,6 @@ export function plainMentions(index: FeedHandleIndex, body: string): string {
     .join("");
 }
 
-export function bodyAfterReplyMention(body: string, replyToHandle?: string): string {
-  if (!replyToHandle) return body;
-  const lead = `@${replyToHandle} `;
-  if (body.slice(0, lead.length).toLowerCase() !== lead.toLowerCase()) return body;
-  const rest = body.slice(lead.length);
-  return /^\p{Lu}/u.test(rest) ? rest : body;
+export function profileControlName(profile: Pick<FeedProfile, "origin" | "handle" | "displayName">): string {
+  return profile.origin === "host-entity" ? `${profile.displayName} (@${profile.handle})` : `@${profile.handle}`;
 }

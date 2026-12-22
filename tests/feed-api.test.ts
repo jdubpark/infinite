@@ -16,6 +16,7 @@ import {
   type FeedEngageRequest,
   type FeedEngageResponse,
   type FeedNotificationsResponse,
+  type FeedOpportunitiesResponse,
   type FeedProfileActionRequest,
   type FeedProfileActionResponse,
   type FeedProfileResponse,
@@ -33,7 +34,6 @@ import type { TeamRun } from "../packages/host/src/team-types.js";
 import type { Config } from "../packages/host/src/types.js";
 import { writeSealed } from "../packages/host/src/vault.js";
 import { feedProvider } from "./fixtures/feed-provider.js";
-import { openCodeAgent, openCodeSession } from "./fixtures/feed-session.js";
 import { inProcessHost, waitFor, type Host } from "./helpers.js";
 import { lineup } from "./mission-harness.js";
 import { httpRunner } from "./remote-fixture.js";
@@ -433,7 +433,7 @@ test("An owner can launch, steer, pause and resume real team work through Feed a
   const api = feedApi(fixture.host);
   try {
     const team: FeedCreatePostRequest = {
-      requestId: randomUUID(), projectId: "rehearsal", dispatchMode: "team", body: "Create two independent files.",
+      requestId: randomUUID(), projectId: "rehearsal", dispatchMode: "team", body: "Invoice export\nCreate two independent files.",
     };
     const launch = await api.compose(team);
     assert.equal(launch.receipt.kind, "launched");
@@ -492,14 +492,22 @@ test("An owner can launch, steer, pause and resume real team work through Feed a
     assert.equal(settled.body.code, "stale-target");
     assert.equal((await api.compose({ ...direction, requestId: randomUUID(), dispatchMode: "broadcast" })).receipt.kind, "recorded");
     assert.equal((await fixture.get(id)).status, "cancelled");
+    const opportunities = await api.request<FeedOpportunitiesResponse>("/opportunities");
+    const opportunity = opportunities.suggested.find(item => item.source.body.startsWith("Invoice export"));
+    assert.ok(opportunity);
     const goal: FeedCreatePostRequest = {
-      requestId: randomUUID(), projectId: "rehearsal", dispatchMode: "goal", body: "Improve navigation through the results.",
+      requestId: randomUUID(), opportunityId: opportunity.id, projectId: "rehearsal", dispatchMode: "goal", body: "Improve navigation through the results.",
     };
     const dispatched = await api.compose(goal);
     assert.equal(dispatched.receipt.kind, "launched");
     assert.equal(dispatched.receipt.targetKind, "goal");
     const goalId = dispatched.receipt.targetId;
     assert.equal(dispatched.post.linkedEntity?.id, goalId);
+    assert.deepEqual(await api.compose(goal), dispatched);
+    const repeat = await fixture.host.fetchApi("/feed/posts", "owner", { ...goal, requestId: randomUUID() });
+    assert.equal(repeat.status, 409);
+    const remaining = await api.request<FeedOpportunitiesResponse>("/opportunities");
+    assert.ok(![...remaining.suggested, ...remaining.later].some(item => item.id === opportunity.id));
     const loaded = await waitFor(() => fixture.host.fetchApi(`/goals/${goalId}`), response => Boolean(response.body.activeTeamId), 30_000);
     assert.equal(loaded.status, 200);
     assert.equal(loaded.body.objective, goal.body);
@@ -595,11 +603,12 @@ test("Halt and Fuse each stop arena bursts and ticks until the owner clears the 
   }
 });
 
-test("The remote channel forwards the 13 Feed routes and rejects other methods and segments before they reach HTTP", { timeout: 30_000 }, async () => {
+test("The remote channel forwards the 15 Feed routes and rejects other methods and segments before they reach HTTP", { timeout: 30_000 }, async () => {
   const runner = await httpRunner();
   const client = createRemoteClient({ url: runner.url, token: runner.token });
   const id = randomUUID();
   const profile = encodeURIComponent("agent:lead");
+  const opportunity = "a".repeat(64);
   const routes = [
     ["GET", "/timeline?tab=for-you&limit=12&sinceSeq=5"],
     ["GET", `/posts/${id}`],
@@ -608,6 +617,8 @@ test("The remote channel forwards the 13 Feed routes and rejects other methods a
     ["GET", "/notifications?limit=10"],
     ["GET", "/search?q=page%20size"],
     ["GET", "/status?tab=following&sinceSeq=3"],
+    ["GET", "/opportunities"],
+    ["POST", `/opportunities/${opportunity}/action`],
     ["POST", "/posts"],
     ["POST", `/posts/${id}/engage`],
     ["POST", `/decisions/${id}/answer`],
@@ -620,6 +631,11 @@ test("The remote channel forwards the 13 Feed routes and rejects other methods a
     ["POST", "/posts/bad-id/engage"],
     ["POST", "/decisions/invalid/answer"],
     ["POST", `/decisions/${id}/resolve`],
+    ["POST", `/opportunities/${id}/action`],
+    ["POST", `/opportunities/${opportunity.slice(1)}/action`],
+    ["POST", `/opportunities/${"a".repeat(65)}/action`],
+    ["POST", `/opportunities/${opportunity.toUpperCase()}/action`],
+    ["POST", `/opportunities/${opportunity}/%61ction`],
     ["GET", "/profiles/%2e%2e"],
     ["GET", "/profiles/a%2Fb"],
     ["GET", "/profiles/a%252Fb"],
@@ -975,23 +991,4 @@ test("Discovery respects unfollows and mutes across full ranking windows and new
     cursor = next.nextCursor;
   }
   assert.equal([...expected].filter(id => !seen.has(id)).length, 0);
-});
-
-test("A solo session's post is its own last message as an agent claim, without the title, a home path or a credential", { timeout: 60_000 }, async t => {
-  const host = await inProcessHost({ configure(config) { config.agents.opencode = openCodeAgent; } });
-  t.after(() => host.stop());
-  const session = await openCodeSession(host, "Fix login redirect");
-  const posts = async () => {
-    await feedApi(host).timeline("for-you");
-    return host.feed.store.recentPosts(100).filter(post => post.linkedEntity?.id === session.id);
-  };
-  for (const [text, body] of [
-    ["the **redirect** check in `auth.ts`. The file is /home/dev/projects/infinite/auth.ts now.", "Reply to the redirect check in auth.ts."],
-    ["the retry. I set api_key=example-test-value for it.", "Reply to the retry."],
-  ]) {
-    await session.say(text);
-    const found = await waitFor(posts, rows => rows.some(row => row.body === body), 20_000);
-    assert.equal(found.find(row => row.body === body)?.authority, "agent-claim");
-  }
-  assert.doesNotMatch(JSON.stringify((await posts()).map(post => post.body)), /\/home\/dev|example-test-value|Fix login redirect/);
 });

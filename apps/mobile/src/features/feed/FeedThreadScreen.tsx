@@ -32,6 +32,7 @@ import {
   formatFeedError,
   linkedEntityLabel,
   openLinkedEntity,
+  profileControlName,
   profileTag,
   type FeedSheetAction,
 } from "./parts";
@@ -217,7 +218,7 @@ export function FeedThreadScreen({ connection, postId }: { connection: Connectio
       if (thread.role === "owner") {
         moreActions.push({
           key: "pause",
-          label: author.paused ? `Resume ${profileTag(author)}` : `Pause ${profileTag(author)}`,
+          label: author.paused ? `Resume ${profileControlName(author)}` : `Pause ${profileControlName(author)}`,
           destructive: !author.paused,
           disabled: !canMutate,
           icon: author.paused ? (
@@ -412,7 +413,7 @@ export function FeedThreadScreen({ connection, postId }: { connection: Connectio
               {targetMissing ? (
                 <View style={s.targetRow}>
                   <Text style={s.errorText}>Selected reply target is no longer in this thread.</Text>
-                  <Pressable hitSlop={8} onPress={() => selectReplyTarget(null)}>
+                  <Pressable accessibilityRole="button" style={s.resetButton} onPress={() => selectReplyTarget(null)}>
                     <Text style={s.resetTarget}>Reply to main post</Text>
                   </Pressable>
                 </View>
@@ -437,7 +438,7 @@ export function FeedThreadScreen({ connection, postId }: { connection: Connectio
                       </Pressable>
                     ) : null}
                     {replyTargetId && replyTargetId !== thread.focal.id ? (
-                      <Pressable hitSlop={8} onPress={() => selectReplyTarget(null)}>
+                      <Pressable accessibilityRole="button" style={s.resetButton} onPress={() => selectReplyTarget(null)}>
                         <Text style={s.resetTarget}>Reset</Text>
                       </Pressable>
                     ) : null}
@@ -447,7 +448,7 @@ export function FeedThreadScreen({ connection, postId }: { connection: Connectio
               {steering.changed && !targetMissing ? (
                 <View style={s.targetRow}>
                   <Text style={s.errorText}>Steering target changed.</Text>
-                  <Pressable accessibilityRole="button" onPress={steering.reset}>
+                  <Pressable accessibilityRole="button" style={s.resetButton} onPress={steering.reset}>
                     <Text style={s.resetTarget}>Clear steering</Text>
                   </Pressable>
                 </View>
@@ -630,16 +631,22 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   },
   targetRow: {
     flexDirection: "row",
+    flexWrap: "wrap",
     alignItems: "center",
     justifyContent: "space-between",
     gap: 8,
   },
   targetControls: {
     flexDirection: "row",
+    flexWrap: "wrap",
+    maxWidth: "100%",
     alignItems: "center",
     gap: 8,
   },
   steerChip: {
+    minHeight: 48,
+    maxWidth: "100%",
+    justifyContent: "center",
     paddingHorizontal: 10,
     paddingVertical: 4,
     borderRadius: feedTheme.radius.pill,
@@ -660,8 +667,17 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     color: feedTheme.colors.blue,
   },
   targetLabel: {
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: 116,
+    minWidth: 0,
     fontSize: 13,
     color: feedTheme.colors.secondary,
+  },
+  resetButton: {
+    minHeight: 48,
+    minWidth: 48,
+    justifyContent: "center",
   },
   resetTarget: {
     fontSize: 13,
@@ -690,11 +706,11 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     paddingBottom: 9,
   },
   replyBtn: {
-    minHeight: 36,
+    minHeight: 48,
     minWidth: 68,
     paddingHorizontal: 16,
     borderRadius: feedTheme.radius.pill,
-    backgroundColor: feedTheme.colors.blue,
+    backgroundColor: feedTheme.colors.blueFill,
     alignItems: "center",
     justifyContent: "center",
   },

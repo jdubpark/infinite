@@ -124,7 +124,7 @@ export function BadgeIcon({ badge, size = 15 }: { badge: FeedProfileBadge; size?
       </Svg>
     );
   }
-  const seal = badge === "owner" ? colors.gold : colors.blue;
+  const seal = badge === "owner" ? colors.gold : colors.blueFill;
   const check = badge === "owner" ? colors.onGold : colors.onAccent;
   return (
     <Svg key={`${scheme}/${badge}`} width={size} height={size} viewBox="0 0 24 24" fill="none">

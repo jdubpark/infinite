@@ -2,8 +2,8 @@ import type { MemberStopReason } from "./run-events.js";
 import { teamPathAllowed } from "./team-workspace.js";
 
 export type Disposition = "open" | "integrated" | "completed" | "escalated" | "stalled" | "no-report" | "question"
-  | "blocked" | "wrong-report" | "out-of-scope" | "limit" | "owner-stop" | "host-stop";
-export type Exclusion = "limit" | "owner" | "host";
+  | "blocked" | "wrong-report" | "out-of-scope" | "gate-failed" | "not-chosen" | "limit" | "owner-stop" | "host-stop";
+export type Exclusion = "limit" | "owner" | "host" | "search";
 export type Level = 0 | 1 | null;
 export type Flag = "backfilled" | "gap" | "empty-result" | "same-model-review" | "scan-gap";
 export type LinkState = "pending" | "attributed" | "clear" | "unknown";
@@ -38,6 +38,7 @@ const EXCLUSIONS: Readonly<Partial<Record<Disposition, Exclusion>>> = {
   limit: "limit",
   "owner-stop": "owner",
   "host-stop": "host",
+  "not-chosen": "search",
 };
 
 export function stopDisposition(reason: MemberStopReason): Disposition {
@@ -56,7 +57,7 @@ export function exclusionOf(disposition: Disposition): Exclusion | undefined {
 export function replaces(current: Disposition, next: Disposition): boolean {
   if (next === "integrated") return current !== "completed";
   if (next === "completed") return current !== "integrated";
-  if (next === "wrong-report" || next === "out-of-scope") return current === "open" || current === "host-stop";
+  if (next === "wrong-report" || next === "out-of-scope" || next === "gate-failed" || next === "not-chosen") return current === "open" || current === "host-stop";
   if (next === "question" || next === "blocked") return current === "open" || current === "host-stop" || current === "owner-stop";
   return current === "open";
 }

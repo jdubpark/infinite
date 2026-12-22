@@ -8,7 +8,8 @@ import {
 import type { Me } from "../../api/client";
 import { CloseIcon, FlameIcon, PauseIcon, PlayIcon, ShareLinkIcon } from "./icons";
 import { formatFeedError } from "./parts";
-import { feedStyles, setFeedScheme, useFeedTheme, type FeedScheme } from "./theme";
+import type { FeedAppearance } from "./appearance";
+import { feedStyles, setFeedAppearance, useFeedAppearance, useFeedTheme } from "./theme";
 
 function runtimeLabel(engine: FeedEngineState): string {
   switch (engine.runtime) {
@@ -25,7 +26,8 @@ function runtimeLabel(engine: FeedEngineState): string {
   }
 }
 
-const SCHEMES: { key: FeedScheme; label: string }[] = [
+const SCHEMES: { key: FeedAppearance; label: string }[] = [
+  { key: "auto", label: "Auto" },
   { key: "light", label: "Light" },
   { key: "dark", label: "Dark" },
 ];
@@ -66,6 +68,7 @@ export function SwarmArenaSheet({
 }) {
   const feedTheme = useFeedTheme();
   const s = styles(feedTheme);
+  const { choice, saved } = useFeedAppearance();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const canControl = role === "owner" && online && !stale && !busy;
@@ -86,7 +89,7 @@ export function SwarmArenaSheet({
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
       <View style={s.backdrop}>
-        <Pressable style={s.dismiss} accessibilityLabel="Close Feed settings" onPress={onClose} />
+        <Pressable style={s.dismiss} accessible={false} onPress={onClose} />
         <ScrollView style={s.sheet} contentContainerStyle={s.sheetContent} bounces={false}>
           <View style={s.handle} />
           <View style={s.header}>
@@ -104,23 +107,31 @@ export function SwarmArenaSheet({
 
           <View style={s.section}>
             <Text style={s.sectionLabel}>Appearance</Text>
-            <View style={s.speedRow}>
+            <View style={s.appearanceRow}>
               {SCHEMES.map((scheme) => {
-                const active = feedTheme.scheme === scheme.key;
+                const active = choice === scheme.key;
                 return (
                   <Pressable
                     key={scheme.key}
                     accessibilityRole="button"
                     accessibilityState={{ selected: active }}
                     accessibilityLabel={`${scheme.label} appearance`}
-                    onPress={() => setFeedScheme(scheme.key)}
-                    style={({ pressed }) => [s.speedPill, active && s.speedPillActive, pressed && s.dim]}
+                    onPress={() => setFeedAppearance(scheme.key)}
+                    style={({ pressed }) => [s.appearanceChoice, active && s.appearanceSelected, pressed && s.dim]}
                   >
-                    <Text style={[s.speedText, active && s.speedTextActive]}>{scheme.label}</Text>
+                    <Text style={[s.appearanceText, active && s.speedTextActive]}>{scheme.label}</Text>
                   </Pressable>
                 );
               })}
             </View>
+            {choice === "auto" ? (
+              <Text style={s.note}>Auto follows the app, currently {feedTheme.scheme}.</Text>
+            ) : null}
+            {!saved ? (
+              <Text accessibilityRole="alert" style={s.error}>
+                Could not save this appearance. Tap a choice to try again.
+              </Text>
+            ) : null}
           </View>
 
           {engine ? (
@@ -311,8 +322,8 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     color: feedTheme.colors.ink,
   },
   closeBtn: {
-    width: 36,
-    height: 36,
+    width: 48,
+    height: 48,
     alignItems: "center",
     justifyContent: "center",
   },
@@ -364,6 +375,33 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     fontWeight: "700",
     color: feedTheme.colors.secondary,
   },
+  appearanceRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    padding: 3,
+    borderRadius: feedTheme.radius.card,
+    backgroundColor: feedTheme.colors.canvas,
+  },
+  appearanceChoice: {
+    flexGrow: 1,
+    flexBasis: "auto",
+    minWidth: "33.33%",
+    maxWidth: "100%",
+    minHeight: 48,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+    alignItems: "center",
+    justifyContent: "center",
+    borderRadius: feedTheme.radius.card - 3,
+  },
+  appearanceSelected: {
+    backgroundColor: feedTheme.colors.ink,
+  },
+  appearanceText: {
+    ...feedTheme.type.body,
+    fontWeight: "600",
+    color: feedTheme.colors.ink,
+  },
   speedRow: {
     flexDirection: "row",
     flexWrap: "wrap",
@@ -373,7 +411,7 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     flexGrow: 1,
     minWidth: 64,
     paddingHorizontal: 12,
-    minHeight: 38,
+    minHeight: 48,
     borderRadius: feedTheme.radius.pill,
     borderWidth: 1,
     borderColor: feedTheme.colors.buttonOutline,
@@ -395,9 +433,9 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     color: feedTheme.colors.onInk,
   },
   burstBtn: {
-    minHeight: 44,
+    minHeight: 48,
     borderRadius: feedTheme.radius.pill,
-    backgroundColor: feedTheme.colors.blue,
+    backgroundColor: feedTheme.colors.blueFill,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
@@ -437,6 +475,7 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     backgroundColor: feedTheme.colors.rowPressed,
   },
   navText: {
+    flexShrink: 1,
     fontSize: 16,
     fontWeight: "600",
     color: feedTheme.colors.ink,
@@ -451,7 +490,7 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     height: 22,
     borderRadius: 11,
     paddingHorizontal: 6,
-    backgroundColor: feedTheme.colors.blue,
+    backgroundColor: feedTheme.colors.blueFill,
     alignItems: "center",
     justifyContent: "center",
   },

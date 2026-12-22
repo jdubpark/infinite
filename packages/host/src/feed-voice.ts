@@ -338,6 +338,11 @@ const RESULT = "Reported a result.";
 const entryLine = (noun: string, receipt: boolean) => receipt ? `The host recorded ${noun}.` : `Recorded ${noun}.`;
 const repairLine = (round: number) => `Repair round ${round}.`;
 
+export function feedWorkStatus(body: string): string | undefined {
+  const base = body.replace(/ Repair round \d+\.$/, "");
+  return Object.entries(WORK).find(([, lines]) => lines.includes(base))?.[0] ?? /^Now: ([a-z0-9 ]+)\.$/.exec(base)?.[1];
+}
+
 export function feedStateLines(): string[] {
   return [
     ...[SESSION, WORK, WAIT].flatMap(table => Object.values(table).flat()), ...DECISION, RESULT, neutral(""), repairLine(1),

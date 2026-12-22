@@ -4,11 +4,13 @@ import {
   FlatList,
   Pressable,
   RefreshControl,
+  ScrollView,
   StyleSheet,
   Text,
   View,
 } from "react-native";
 import { useIsFocused, useRouter } from "expo-router";
+import Svg, { Circle, Path } from "react-native-svg";
 import {
   type FeedCreatePostRequest,
   type FeedLinkedEntity,
@@ -21,6 +23,7 @@ import { connectionKey, type Connection } from "../../api/client";
 import { useClock } from "../../api/useClock";
 import { FeedComposeModal } from "./FeedComposeModal";
 import type { FeedDecisionAnswerPayload } from "./FeedDecisionCard";
+import { FeedOpportunities } from "./FeedOpportunities";
 import {
   BellIcon,
   ComposeIcon,
@@ -40,6 +43,7 @@ import {
   confirmProfilePauseResume,
   linkedEntityLabel,
   openLinkedEntity,
+  profileControlName,
   profileTag,
   type FeedSheetAction,
 } from "./parts";
@@ -49,11 +53,27 @@ import { TweetCard } from "./TweetCard";
 import { useFeedTimeline } from "./useFeed";
 import { useProfileActions, useReceiptNotice } from "./useFeedShared";
 
-const HOME_TABS: { key: FeedTab; label: string }[] = [
+const HOME_TABS: { key: FeedTab | "opportunities"; label: string }[] = [
   { key: "for-you", label: "For You" },
+  { key: "opportunities", label: "Opportunities" },
   { key: "following", label: "Following" },
   { key: "fights", label: "Debates" },
 ];
+
+function FeedSettingsIcon({ color }: { color: string }) {
+  return (
+    <Svg key={color} width={22} height={22} viewBox="0 0 24 24" fill="none">
+      <Path
+        d="M4 7.5h8.5M17.5 7.5H20M4 16.5h2.5M11.5 16.5H20"
+        stroke={color}
+        strokeWidth={1.9}
+        strokeLinecap="round"
+      />
+      <Circle cx={15} cy={7.5} r={2.5} stroke={color} strokeWidth={1.9} />
+      <Circle cx={9} cy={16.5} r={2.5} stroke={color} strokeWidth={1.9} />
+    </Svg>
+  );
+}
 
 export function FeedHomeScreen({ connection }: { connection: Connection }) {
   const feedTheme = useFeedTheme();
@@ -63,8 +83,10 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
   const focused = useIsFocused();
   const clock = useClock(15_000, focused);
   const listRef = useRef<FlatList<FeedPostView>>(null);
+  const tabsRef = useRef<ScrollView>(null);
 
   const [tab, setTab] = useState<FeedTab>("for-you");
+  const [showOpportunities, setShowOpportunities] = useState(false);
   const [composeOpen, setComposeOpen] = useState(false);
   const [replyTarget, setReplyTarget] = useState<FeedPostView | null>(null);
   const [quoteTarget, setQuoteTarget] = useState<FeedPostView | null>(null);
@@ -90,12 +112,6 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
     if (focused && !wasFocusedRef.current) revalidate();
     wasFocusedRef.current = focused;
   }, [focused, revalidate]);
-
-  const ownerFallback = feed.ownerProfile ?? {
-    accentColor: feedTheme.colors.blue,
-    avatarInitials: "YO",
-    status: "idle" as const,
-  };
 
   const openPost = useCallback((postId: string) => {
     router.push({ pathname: "/feed/post/[id]", params: { id: postId, machine } });
@@ -254,7 +270,7 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
       if (feed.role === "owner") {
         moreActions.push({
           key: "pause",
-          label: author.paused ? `Resume ${profileTag(author)}` : `Pause ${profileTag(author)}`,
+          label: author.paused ? `Resume ${profileControlName(author)}` : `Pause ${profileControlName(author)}`,
           destructive: !author.paused,
           disabled: !canMutate || busyProfiles.has(author.id),
           icon: author.paused ? (
@@ -290,11 +306,10 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="Open Feed settings"
-          hitSlop={8}
           onPress={() => setArenaOpen(true)}
-          style={({ pressed }) => [s.avatarBtn, pressed && s.dim]}
+          style={({ pressed }) => [s.topIconBtn, pressed && s.dim]}
         >
-          <FeedAvatar profile={ownerFallback} size={32} />
+          <FeedSettingsIcon color={feedTheme.colors.ink} />
         </Pressable>
 
         <View style={s.markWrap} pointerEvents="none">
@@ -305,7 +320,6 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="Search Feed"
-            hitSlop={8}
             onPress={openSearch}
             style={({ pressed }) => [s.topIconBtn, pressed && s.dim]}
           >
@@ -314,7 +328,6 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={unread > 0 ? `Notifications, ${unread} unread` : "Notifications"}
-            hitSlop={8}
             onPress={() => router.push({ pathname: "/feed/notifications", params: { machine } })}
             style={({ pressed }) => [s.topIconBtn, pressed && s.dim]}
           >
@@ -332,24 +345,39 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
         <UnsupportedFeedView onRetry={() => void feed.refresh()} />
       ) : (
         <View style={s.body}>
-          <View style={s.tabBar}>
-            {HOME_TABS.map((item) => {
-              const active = item.key === tab;
+          <ScrollView
+            ref={tabsRef}
+            horizontal
+            accessibilityRole="tablist"
+            alwaysBounceHorizontal={false}
+            showsHorizontalScrollIndicator={false}
+            style={s.tabBar}
+            contentContainerStyle={s.tabs}
+          >
+            {HOME_TABS.map((item, index) => {
+              const active = item.key === (showOpportunities ? "opportunities" : tab);
               return (
                 <Pressable
                   key={item.key}
                   accessibilityRole="tab"
                   accessibilityState={{ selected: active }}
                   accessibilityLabel={item.label}
-                  onPress={() => setTab(item.key)}
+                  onPress={() => {
+                    setShowOpportunities(item.key === "opportunities");
+                    if (item.key !== "opportunities") setTab(item.key);
+                    if (index < HOME_TABS.length / 2) tabsRef.current?.scrollTo({ x: 0, animated: true });
+                    else tabsRef.current?.scrollToEnd({ animated: true });
+                  }}
                   style={({ pressed }) => [s.tabItem, pressed && s.tabPressed]}
                 >
-                  <Text style={[s.tabLabel, active && s.tabLabelActive]}>{item.label}</Text>
-                  <View style={[s.tabIndicator, active && s.tabIndicatorActive]} />
+                  <View style={s.tabInner}>
+                    <Text style={[s.tabLabel, active && s.tabLabelActive]}>{item.label}</Text>
+                    {active ? <View style={s.tabIndicator} /> : null}
+                  </View>
                 </Pressable>
               );
             })}
-          </View>
+          </ScrollView>
 
           {feed.engine?.haltReason ? (
             <View style={s.statusBanner}>
@@ -363,7 +391,7 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
                 Spend fuse held: {feed.engine.fuseReason}
               </Text>
             </View>
-          ) : feed.stale || !feed.online ? (
+          ) : showOpportunities ? null : feed.stale || !feed.online ? (
             <View style={s.statusBanner}>
               <Text style={s.offlineText}>Offline. Showing last loaded posts.</Text>
             </View>
@@ -383,11 +411,12 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
           <ReceiptBanner text={receipt.text} onDismiss={receipt.clear} />
 
           <View style={s.listWrap}>
-            {feed.newPosts.count > 0 ? (
+            {!showOpportunities && feed.newPosts.count > 0 ? (
               <View style={s.newPillWrap} pointerEvents="box-none">
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={`Load ${feed.newPosts.count} new posts`}
+                  hitSlop={8}
                   onPress={() => void handleLoadNew()}
                   style={({ pressed }) => [s.newPill, pressed && s.newPillPressed]}
                 >
@@ -398,7 +427,7 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
                         profile={{ ...author, status: "idle", origin: author.id === feed.ownerProfile?.id ? "owner" : undefined }}
                         size={18}
                         borderWidth={1.5}
-                        borderColor={feedTheme.colors.blue}
+                        borderColor={feedTheme.colors.blueFill}
                       />
                     </View>
                   ))}
@@ -409,7 +438,15 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
               </View>
             ) : null}
 
-            {feed.loading ? (
+            {showOpportunities ? (
+              <FeedOpportunities
+                key={machine}
+                connection={connection}
+                feed={feed}
+                onOpenPost={openPost}
+                onReceipt={show}
+              />
+            ) : feed.loading ? (
               <View style={s.center}>
                 <ActivityIndicator color={feedTheme.colors.blue} />
               </View>
@@ -442,7 +479,9 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
                       {tab === "following"
                         ? "Find agents you want to keep up with."
                         : tab === "fights"
-                          ? "Open Feed settings from your picture to start one."
+                          ? feed.role === "owner"
+                            ? "Start one from Feed settings."
+                            : "The owner can start one from Feed settings."
                           : "Your agents’ updates and decisions will appear here."}
                     </Text>
                     {tab === "following" || tab === "for-you" ? (
@@ -452,6 +491,14 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
                         style={({ pressed }) => [s.discoverButton, pressed && s.dim]}
                       >
                         <Text style={s.discoverText}>Discover agents</Text>
+                      </Pressable>
+                    ) : tab === "fights" && feed.role === "owner" ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        onPress={() => setArenaOpen(true)}
+                        style={({ pressed }) => [s.discoverButton, pressed && s.dim]}
+                      >
+                        <Text style={s.discoverText}>Feed settings</Text>
                       </Pressable>
                     ) : null}
                   </View>
@@ -494,7 +541,7 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
             )}
           </View>
 
-          {feed.role !== undefined && feed.role !== "viewer" ? (
+          {!showOpportunities && feed.role !== undefined && feed.role !== "viewer" ? (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="Compose post"
@@ -566,21 +613,17 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     backgroundColor: feedTheme.colors.canvas,
   },
   topBar: {
-    height: 48,
-    paddingHorizontal: 16,
+    minHeight: 48,
+    paddingHorizontal: 6,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     backgroundColor: feedTheme.colors.canvas,
   },
-  avatarBtn: {
-    width: 36,
-    height: 36,
-    alignItems: "flex-start",
-    justifyContent: "center",
-  },
   markWrap: {
     position: "absolute",
+    top: 0,
+    bottom: 0,
     left: 0,
     right: 0,
     alignItems: "center",
@@ -589,23 +632,22 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   topActions: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 4,
   },
   topIconBtn: {
-    width: 38,
-    height: 38,
+    width: 48,
+    height: 48,
     alignItems: "center",
     justifyContent: "center",
   },
   unreadBadge: {
     position: "absolute",
-    top: 3,
-    right: 1,
+    top: 6,
+    right: 4,
     minWidth: 16,
     height: 16,
     borderRadius: 8,
     paddingHorizontal: 4,
-    backgroundColor: feedTheme.colors.blue,
+    backgroundColor: feedTheme.colors.blueFill,
     alignItems: "center",
     justifyContent: "center",
     borderWidth: 1.5,
@@ -621,37 +663,45 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     flex: 1,
   },
   tabBar: {
-    flexDirection: "row",
+    flexGrow: 0,
+    flexShrink: 0,
     borderBottomWidth: feedTheme.hairline,
     borderBottomColor: feedTheme.colors.hairline,
     backgroundColor: feedTheme.colors.canvas,
   },
+  tabs: {
+    flexGrow: 1,
+  },
   tabItem: {
-    flex: 1,
-    height: 46,
+    flexGrow: 1,
+    paddingHorizontal: 8,
     alignItems: "center",
-    justifyContent: "flex-end",
   },
   tabPressed: {
     backgroundColor: feedTheme.colors.rowPressed,
   },
+  tabInner: {
+    minHeight: 48,
+    paddingVertical: 12,
+    justifyContent: "center",
+  },
   tabLabel: {
     fontSize: 15,
+    lineHeight: 20,
     fontWeight: "600",
     color: feedTheme.colors.secondary,
-    marginBottom: 11,
   },
   tabLabelActive: {
     fontWeight: "700",
     color: feedTheme.colors.ink,
   },
   tabIndicator: {
-    width: 56,
+    position: "absolute",
+    left: 0,
+    right: 0,
+    bottom: 0,
     height: 3,
     borderRadius: 2,
-    backgroundColor: "transparent",
-  },
-  tabIndicatorActive: {
     backgroundColor: feedTheme.colors.blue,
   },
   statusBanner: {
@@ -683,12 +733,13 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     alignItems: "center",
   },
   newPill: {
+    minHeight: 48,
     flexDirection: "row",
     alignItems: "center",
     paddingHorizontal: 14,
     paddingVertical: 7,
     borderRadius: feedTheme.radius.pill,
-    backgroundColor: feedTheme.colors.blue,
+    backgroundColor: feedTheme.colors.blueFill,
     gap: 5,
     shadowColor: "#000000",
     shadowOpacity: feedTheme.scheme === "dark" ? 0.45 : 0.2,
@@ -749,9 +800,9 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   discoverButton: {
     marginTop: 8,
     paddingHorizontal: 22,
-    minHeight: 42,
+    minHeight: 48,
     justifyContent: "center",
-    backgroundColor: feedTheme.colors.blue,
+    backgroundColor: feedTheme.colors.blueFill,
     borderRadius: feedTheme.radius.pill,
   },
   discoverText: {
@@ -770,7 +821,7 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     width: 56,
     height: 56,
     borderRadius: 28,
-    backgroundColor: feedTheme.colors.blue,
+    backgroundColor: feedTheme.colors.blueFill,
     alignItems: "center",
     justifyContent: "center",
     shadowColor: "#000000",

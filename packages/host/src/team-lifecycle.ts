@@ -33,7 +33,7 @@ export type LifecycleHost = Pick<TeamKernel, "records" | "commands" | "config" |
   readonly fence: Pick<CommandFence, "apply" | "busy" | "check" | "forHalt" | "lift" | "recent" | "refusal" | "state" | "take">;
   readonly linear: Pick<LinearService, "getTeam"> | undefined;
   readonly intentChecks: Pick<TeamIntent, "release">;
-  readonly searchRuntime: Pick<TeamSearchRuntime, "clearPausedBrake" | "onHalt">;
+  readonly searchRuntime: Pick<TeamSearchRuntime, "onHalt">;
   readonly pendingCreates: PendingCreates;
   readonly activeTicks: Set<Promise<unknown>>;
   confirmed(id: string): Promise<void>;
@@ -108,7 +108,7 @@ export class TeamLifecycle {
       if (action === "resume") this.host.fence.check(stored, taken);
       const verificationRecovery = action === "resume" && validVerificationRecovery(stored) ? stored.verificationRecovery : undefined;
       if (action === "resume") { const refusal = this.resumeRefusal(stored, verificationRecovery); if (refusal) throw refusal; }
-      if (action === "resume" && verificationRecovery) { this.host.searchRuntime.clearPausedBrake(run.projectId); return this.host.resumeVerificationRecovery(stored, body, verificationRecovery); }
+      if (action === "resume" && verificationRecovery) return this.host.resumeVerificationRecovery(stored, body, verificationRecovery);
       const inPlace = heldStage(stored, member => this.unlaunchedMember(member)), inPlaceWaited = inPlace === "needs-input";
       const receipt = this.host.admit(stored, action, body);
       if (!receipt) return this.host.view(stored);
@@ -144,7 +144,6 @@ export class TeamLifecycle {
   }
   async resumeRun(stored: Stored, inPlace?: TeamRun["status"], record?: () => void) {
     const run = stored.run;
-    this.host.searchRuntime.clearPausedBrake(run.projectId);
     if (!inPlace) await this.host.invalidatePermissionDecisions(stored, "A resume started before the permission request could be answered.");
     record?.();
     if (inPlace) { run.status = inPlace; run.reason = undefined; return; }

@@ -40,6 +40,7 @@ import {
   linkedEntityLabel,
   openLinkedEntity,
   profileByline,
+  profileControlName,
   profileTag,
   type FeedSheetAction,
 } from "./parts";
@@ -169,7 +170,7 @@ export function FeedProfileScreen({ connection, profileId }: { connection: Conne
       if (data.role === "owner") {
         profileMenuActions.push({
           key: "pause",
-          label: profile.paused ? `Resume ${profileTag(profile)}` : `Pause ${profileTag(profile)}`,
+          label: profile.paused ? `Resume ${profileControlName(profile)}` : `Pause ${profileControlName(profile)}`,
           destructive: !profile.paused,
           disabled: !canMutate,
           icon: profile.paused ? (

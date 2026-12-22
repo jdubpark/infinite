@@ -463,6 +463,46 @@ test("Markdown renderer styles headings, lists, inline code, links, fenced block
   }
 });
 
+test("a terminal link opens only a web or mail address of at most 2,048 bytes", () => {
+  const longest = `https://example.com/${"a".repeat(2_028)}`;
+  assert.equal(Buffer.byteLength(longest), 2_048);
+  const cases: readonly (readonly [string, string])[] = [
+    ["https://example.com/a", "https://example.com/a"],
+    ["http://127.0.0.1:3000/", "http://127.0.0.1:3000/"],
+    ["HTTPS://example.com/a", "HTTPS://example.com/a"],
+    ["mailto:dev@example.com", "mailto:dev@example.com"],
+    ["https://example.com/a\x1b]52;c;YWJj\x07\n", "https://example.com/a]52;c;YWJj"],
+    [longest, longest],
+    [`${longest}a`, ""],
+    [`https://example.com/${"é".repeat(1_015)}`, ""],
+    ["javascript:alert", ""],
+    ["java\x00script:alert", ""],
+    [" javascript:alert", ""],
+    ["file:///etc/hosts", ""],
+    ["vscode://file/a", ""],
+    ["data:text/html,a", ""],
+    ["httpsx://example.com", ""],
+    ["src/client.ts:12", ""],
+    ["client.ts:12", ""],
+    ["", ""],
+  ];
+  const grid = new CellGrid(20, 2);
+  for (const [url, expected] of cases) {
+    const linkId = grid.registerLink(url);
+    assert.equal(grid.getLink(linkId) ?? "", expected, JSON.stringify(url.slice(0, 40)));
+    assert.equal(linkId > 0, expected !== "");
+  }
+
+  const lines = renderMarkdown("[good](https://example.com/a) [bad](javascript:alert)", 20, WARM_PAPER_THEME);
+  const drawn = new CellGrid(20, 2);
+  drawStyledLines(drawn, { x: 0, y: 0, width: 20, height: 2 }, lines);
+  const vt = new VirtualTerminal(20, 2);
+  vt.feed(diffFrames(null, drawn));
+  assert.equal(vt.line(0).trimEnd(), "good bad");
+  assert.equal(vt.getCell(0, 0)!.linkUrl, "https://example.com/a");
+  assert.equal(vt.getCell(5, 0)!.linkUrl, "");
+});
+
 test("XtermPane blits truecolor, 256-color, 16-color, attributes, and wide glyphs from @xterm/headless onto CellGrid", async () => {
   const pane = new XtermPane({ cols: 36, rows: 6, scrollback: 50 });
   try {

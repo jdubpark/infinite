@@ -9,7 +9,6 @@ import {
   Cloud,
   Coins,
   Download,
-  Infinity as InfinityIcon,
   KeyRound,
   Laptop,
   ListChecks,
@@ -50,6 +49,7 @@ import { HaltBanner, type HaltReleaseScope } from "./halt-banner";
 import { FuseBanner, isRemoteDenied, useFuse, type FuseCloseScope } from "./fuse-banner";
 import { useDecisionQueueFeed } from "./decision-queue-feed";
 import { clearDecisionQueueRequests, DecisionQueueView } from "./decision-queue";
+import { BrandMark } from "./brand-mark";
 import "./style.css";
 
 const time = (value: string) =>
@@ -62,7 +62,7 @@ const sessionViews = new Map<string, { session: Session; events: LogEvent[]; cur
 function Mark() {
   return (
     <div className="brand">
-      <InfinityIcon size={29} strokeWidth={1.6} />
+      <BrandMark />
       <span>infinite</span>
     </div>
   );

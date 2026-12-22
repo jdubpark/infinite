@@ -138,6 +138,7 @@ test("decision controls commit only on valid submit and denial keeps the questio
   const run = async (mode: "approval" | "single" | "single-alt" | "multiple") => {
     const services = await makeDecisionServices(mode);
     const slack = await startSlackServer();
+    slack.seedThread(BINDING, [{ user: OWNER, text: "Export fails on empty rows" }]);
     const config = { stateDir: join(h.root, `state-${mode}`), runDir: join(h.root, `run-${mode}`), projects: TEST_PROJECTS, intake: {
       linear: { teamIds: [randomUUID()], creatorId: randomUUID(), label: "infinite", commentsMirrorToSlack: false },
       slack: { appTokenFile: slack.appTokenFile, botTokenFile: slack.botTokenFile, teamId: "T00000000", ownerUserId: OWNER, endpoint: slack.endpoint, organizationScope: TEST_SCOPE },

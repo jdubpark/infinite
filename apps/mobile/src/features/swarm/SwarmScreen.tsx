@@ -5,7 +5,6 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { STATE_MARK } from "@infinite/attention/swarm";
 import { connectionKey, type Connection } from "../../api/client";
 import { useClock } from "../../api/useClock";
-import { FloatingNotice } from "../../components/FloatingNotice";
 import { Glyph } from "../../components/Icon";
 import { theme } from "../../theme";
 import { FuseBanner } from "../halt/FuseBanner";
@@ -129,7 +128,7 @@ export function SwarmScreen({ connection }: { connection: Connection }) {
             </View>
             <View style={s.heroText}>
               <Text style={s.title} accessibilityRole="header">Swarm</Text>
-              <Text style={s.subtitle}>{heroLine(feed.view, model)}</Text>
+              <Text style={s.subtitle}>{heroLine(feed.view, model)}{feed.stale && feed.loaded ? " · agents may still be running" : ""}</Text>
             </View>
           </View>
           {resources && resources !== NOT_SHARED ? <MachineLine resources={resources} /> : null}
@@ -162,13 +161,11 @@ export function SwarmScreen({ connection }: { connection: Connection }) {
             <FeedNote text={feed.notes.goals} />
             <RowGroup title="Routines" rows={routineRows(feed.routines ?? [])} onOpen={open} />
             <FeedNote text={feed.notes.routines} />
-            {feed.routines === null ? <Text style={s.aside}>This host does not share its routines with the phone yet.</Text> : null}
+            {feed.routines === null ? <Text style={s.aside}>This host does not share routines.</Text> : null}
           </> : null}
           {view !== "graph" ? <RowGroup title="Quiet" rows={quietRows(model, now)} footer={model.quietOlder ? `${model.quietOlder} older not shown` : undefined} onOpen={open} /> : null}
         </ScrollView>
       </FrameClock>
-      <FloatingNotice position="top" offset={54}
-        message={!feed.stale ? null : feed.loaded ? "Offline · showing the last received swarm. Agents may still be running." : "Can't reach this machine."} />
     </View>
     <MonkeySheet monkey={selected} onClose={() => setSelectedKey("")} onOpenSession={openSession} />
   </SafeAreaView>;

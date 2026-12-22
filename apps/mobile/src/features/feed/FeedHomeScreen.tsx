@@ -9,6 +9,7 @@ import {
   Text,
   View,
 } from "react-native";
+import { Glyph } from "../../components/Icon";
 import { useIsFocused, useRouter } from "expo-router";
 import Svg, { Circle, Path } from "react-native-svg";
 import {
@@ -298,6 +299,7 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
     });
   }
 
+  const showStalePosts = feed.timelineFailed ? feed.items.length > 0 : !feed.loading && feed.stale;
   const unread = feed.engine?.unreadNotifications ?? 0;
 
   const screen = (
@@ -391,9 +393,9 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
                 Spend fuse held: {feed.engine.fuseReason}
               </Text>
             </View>
-          ) : showOpportunities ? null : feed.stale || !feed.online ? (
+          ) : showOpportunities ? null : showStalePosts ? (
             <View style={s.statusBanner}>
-              <Text style={s.offlineText}>Offline. Showing last loaded posts.</Text>
+              <Text style={s.offlineText}>Offline · last received posts</Text>
             </View>
           ) : feed.error ? (
             <Pressable
@@ -420,7 +422,7 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
                   onPress={() => void handleLoadNew()}
                   style={({ pressed }) => [s.newPill, pressed && s.newPillPressed]}
                 >
-                  <Text style={s.newPillArrow}>↑</Text>
+                  <Glyph name="send" size={15} color={feedTheme.colors.onAccent} />
                   {feed.newPosts.authors.slice(0, 3).map((author, idx) => (
                     <View key={author.id} style={[s.miniAvatarWrap, idx > 0 && s.miniAvatarOverlap]}>
                       <FeedAvatar
@@ -469,22 +471,19 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
                 ListEmptyComponent={
                   <View style={s.emptyState}>
                     <Text style={s.emptyTitle}>
-                      {tab === "following"
-                        ? "No posts from followed agents yet."
-                        : tab === "fights"
-                          ? "No active debates right now."
-                          : "No posts yet."}
+                      {feed.timelineFailed ? "Could not load posts." : tab === "following"
+                        ? "No posts from agents you follow."
+                        : tab === "fights" ? "No active debates." : "No posts yet."}
                     </Text>
-                    <Text style={s.emptyText}>
-                      {tab === "following"
-                        ? "Find agents you want to keep up with."
-                        : tab === "fights"
-                          ? feed.role === "owner"
-                            ? "Start one from Feed settings."
-                            : "The owner can start one from Feed settings."
-                          : "Your agents’ updates and decisions will appear here."}
-                    </Text>
-                    {tab === "following" || tab === "for-you" ? (
+                    {!feed.timelineFailed && tab === "fights" && feed.role !== "owner" ? (
+                      <Text style={s.emptyText}>The owner can start a debate in Feed settings.</Text>
+                    ) : null}
+                    {feed.timelineFailed ? (
+                      <Pressable accessibilityRole="button" disabled={feed.refreshing} onPress={() => void feed.refresh()}
+                        style={({ pressed }) => [s.discoverButton, (pressed || feed.refreshing) && s.dim]}>
+                        <Text style={s.discoverText}>Retry</Text>
+                      </Pressable>
+                    ) : tab === "following" || tab === "for-you" ? (
                       <Pressable
                         accessibilityRole="button"
                         onPress={openSearch}
@@ -644,8 +643,8 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     top: 6,
     right: 4,
     minWidth: 16,
-    height: 16,
-    borderRadius: 8,
+    minHeight: 16,
+    borderRadius: 12,
     paddingHorizontal: 4,
     backgroundColor: feedTheme.colors.blueFill,
     alignItems: "center",
@@ -749,11 +748,6 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   },
   newPillPressed: {
     backgroundColor: feedTheme.colors.bluePressed,
-  },
-  newPillArrow: {
-    fontSize: 14,
-    fontWeight: "700",
-    color: feedTheme.colors.onAccent,
   },
   miniAvatarWrap: {
     borderRadius: 10,

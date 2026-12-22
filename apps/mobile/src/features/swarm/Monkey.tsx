@@ -1,18 +1,18 @@
-import { memo, useContext, useMemo, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { memo, useContext, useState } from "react";
+import { Pressable, ScrollView, Text, View } from "react-native";
 import Svg, { Path, Rect } from "react-native-svg";
-import { MONKEY_COLORS, STATE_MARK, type AgentState, type MonkeyKind, type MonkeySize } from "@infinite/attention/swarm";
+import { STATE_MARK, type AgentState, type MonkeyKind, type MonkeySize } from "@infinite/attention/swarm";
 import { Sheet, SheetRow } from "../../components/Glass";
-import { PIXEL_INK, SEAT, furInk, markColor, monkeySprite, nameRoom, rgbHex, seatRows, seatSpan, spriteBlinks, type PixelRun } from "./look";
+import { SEAT, furInk, markColor, monkeySprite, nameRoom, seatRows, seatSpan, spriteBlinks, type PixelRun } from "./look";
 import { foldedLabel, foldedLine, monkeyFacts, monkeyLabel, monkeyTitle, seatName, seating, type Folded, type Monkey } from "./model";
 import { Frame } from "./motion";
 import { sheetStyles, useSwarmTheme } from "./styles";
 
 type SpriteProps = { kind: MonkeyKind; fur: number; state: AgentState; pixel: number; size?: MonkeySize };
 
-function Pixels({ runs, columns, rows, pixel, tint }: { runs: readonly PixelRun[]; columns: number; rows: number; pixel: number; tint?: string }) {
+function Pixels({ runs, columns, rows, pixel }: { runs: readonly PixelRun[]; columns: number; rows: number; pixel: number }) {
   return <Svg pointerEvents="none" width={columns * pixel} height={rows * pixel} viewBox={`0 0 ${columns} ${rows}`}>
-    {runs.map(run => <Rect key={`${run.x}/${run.y}`} x={run.x} y={run.y} width={run.width} height={run.height} fill={tint ?? run.fill} />)}
+    {runs.map(run => <Rect key={`${run.x}/${run.y}`} x={run.x} y={run.y} width={run.width} height={run.height} fill={run.fill} />)}
   </Svg>;
 }
 
@@ -28,14 +28,6 @@ function Blinking(props: SpriteProps) {
 
 export function MonkeySprite(props: SpriteProps) {
   return spriteBlinks(props.state) ? <Blinking {...props} /> : <Still {...props} phase={0} />;
-}
-
-const FACE_INK = new Set([PIXEL_INK, rgbHex(MONKEY_COLORS.highlight)]);
-
-export function MonkeyGlyph({ pixel = 2, color }: { pixel?: number; color: string }) {
-  const sprite = monkeySprite("member", 0, "working");
-  const runs = useMemo(() => sprite.runs.filter(run => !FACE_INK.has(run.fill)), [sprite]);
-  return <Pixels key={`${color}/${pixel}`} runs={runs} columns={sprite.columns} rows={sprite.rows} pixel={pixel} tint={color} />;
 }
 
 export function LoopGlyph({ size = 18, color }: { size?: number; color: string }) {
@@ -108,13 +100,13 @@ export function Roster({ monkeys, width, onPress }: { monkeys: readonly Monkey[]
 export function MonkeySheet({ monkey, onClose, onOpenSession }: { monkey: Monkey | undefined; onClose: () => void; onOpenSession: (sessionId: string) => void }) {
   const sessionId = monkey?.agent.sessionId;
   return <Sheet visible={Boolean(monkey)} onClose={onClose} title={monkey ? monkeyTitle(monkey) : ""}>
-    {monkey ? <>
+    {monkey ? <ScrollView style={sheetStyles.scroll}>
       <View style={sheetStyles.hero}><MonkeySprite kind={monkey.kind} fur={monkey.fur} state={monkey.agent.state} pixel={5} /></View>
       {monkeyFacts(monkey).map(fact => <View key={fact.label} accessible style={sheetStyles.fact}>
         <Text style={sheetStyles.factLabel}>{fact.label}</Text>
         <Text style={sheetStyles.factValue}>{fact.value}</Text>
       </View>)}
       {sessionId ? <SheetRow glyph="terminal" label="Open session" onPress={() => onOpenSession(sessionId)} /> : null}
-    </> : null}
+    </ScrollView> : null}
   </Sheet>;
 }

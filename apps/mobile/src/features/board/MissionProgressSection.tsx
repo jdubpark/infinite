@@ -8,7 +8,7 @@ import {
 import { inForeground, onForegroundChange } from "../../api/foreground";
 import { usePoll } from "../../api/usePoll";
 import { Button } from "../../components/Button";
-import { Card, Chip } from "../../components/Glass";
+import { Card } from "../../components/Glass";
 import { Glyph, StatusIcon } from "../../components/Icon";
 import { age, type StatusKind } from "../../status";
 import { theme } from "../../theme";
@@ -136,21 +136,21 @@ export function MissionProgressSection({
 
     {isStale && snapshot ? <Card attention style={s.banner}>
       <Text style={[t.warning, s.fill]}>
-        Live progress may be stale{state.lastUpdatedAt ? ` · last updated ${shortDate(state.lastUpdatedAt)}` : ""}.{activePollError ? ` ${activePollError}` : ""}
+        Progress may be stale{state.lastUpdatedAt ? ` · updated ${shortDate(state.lastUpdatedAt)}` : ""}.{activePollError ? ` ${activePollError}` : ""}
       </Text>
       <Button compact secondary title="Retry" onPress={poll.refresh} />
     </Card> : null}
 
     {poll.loading && !snapshot ? <ActivityIndicator style={s.loader} color={theme.colors.forest} /> : null}
-    {!poll.loading && isStale && !snapshot ? <Text style={t.warning}>
-      Could not load live mission progress.{activePollError ? ` ${activePollError}` : ""}
-    </Text> : null}
+    {!poll.loading && !snapshot && (isStale || !poll.online) ? <View style={s.banner}>
+      <Text style={[t.warning, s.fill]}>Could not load mission progress.{activePollError ? ` ${activePollError}` : ""}</Text>
+      <Button compact secondary title="Retry" onPress={poll.refresh} />
+    </View> : null}
+    {!poll.loading && !snapshot && poll.online && !isStale ? <Text style={t.note}>Waiting for progress.</Text> : null}
 
-    {snapshot?.mission.coordinator ? <Card style={s.coordinatorCard}>
-      <View style={s.rowHead}>
-        <Text style={t.strong}>Coordinator</Text>
-        <Chip label={`${snapshot.mission.coordinator.recordedStatus} · worker ${snapshot.mission.coordinator.workerStatus}`} />
-      </View>
+    {snapshot?.mission.coordinator ? <View style={s.coordinatorCard}>
+      <Text style={s.itemTitle}>Coordinator</Text>
+      <Text style={s.itemNote}>Recorded {snapshot.mission.coordinator.recordedStatus} · worker {snapshot.mission.coordinator.workerStatus}</Text>
       <Button
         compact
         secondary
@@ -158,9 +158,9 @@ export function MissionProgressSection({
         title="Open coordinator session"
         onPress={() => onOpenSession(snapshot.mission.coordinator!.sessionId)}
       />
-    </Card> : null}
+    </View> : null}
 
-    {active.length ? <Card style={s.listCard}>
+    {active.length ? <View>
       {active.map(({ subtask, replacedBySubtaskId }, index) => {
         const childSummary = summarizeMissionProgressChild(subtask.child);
         const replacement = replacedBySubtaskId ? subtaskById.get(replacedBySubtaskId) : undefined;
@@ -174,8 +174,8 @@ export function MissionProgressSection({
           >
             <StatusIcon kind={subtaskIconKind(subtask.status)} size={15} />
             <View style={s.fill}>
-              <Text style={s.itemTitle} numberOfLines={1}>{subtask.title}</Text>
-              <Text style={t.note} numberOfLines={2}>{repoName(subtask.repoProjectId)} · {childSummary}</Text>
+              <Text style={s.itemTitle} numberOfLines={2}>{subtask.title}</Text>
+              <Text style={s.itemNote}>{repoName(subtask.repoProjectId)} · {childSummary}</Text>
             </View>
             <Glyph name="forward" size={12} color={theme.colors.mutedInk} />
           </Pressable>
@@ -190,7 +190,7 @@ export function MissionProgressSection({
           </View> : null}
         </View>;
       })}
-    </Card> : snapshot ? <Text style={t.note}>No active subtasks in this snapshot.</Text> : null}
+    </View> : snapshot ? <Text style={t.note}>No active subtasks in snapshot.</Text> : null}
 
     {finished.length ? <Disclosure title={`Finished subtasks (${finished.length})`}>
       {finished.map(({ subtask, replacedBySubtaskId }) => {
@@ -206,8 +206,8 @@ export function MissionProgressSection({
           >
             <StatusIcon kind={subtaskIconKind(subtask.status)} size={14} />
             <View style={s.fill}>
-              <Text style={s.itemTitle} numberOfLines={1}>{subtask.title}</Text>
-              <Text style={t.note} numberOfLines={2}>{repoName(subtask.repoProjectId)} · {childSummary}</Text>
+              <Text style={s.itemTitle} numberOfLines={2}>{subtask.title}</Text>
+              <Text style={s.itemNote}>{repoName(subtask.repoProjectId)} · {childSummary}</Text>
             </View>
             <Glyph name="forward" size={12} color={theme.colors.mutedInk} />
           </Pressable>
@@ -238,17 +238,16 @@ const s = StyleSheet.create({
   fill: { flex: 1 },
   banner: { flexDirection: "row", alignItems: "center", gap: 10 },
   loader: { paddingVertical: 12 },
-  coordinatorCard: { gap: 8 },
-  rowHead: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 },
-  listCard: { padding: 0, gap: 0, overflow: "hidden" },
+  coordinatorCard: { gap: 8, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
   itemWrap: { gap: 4 },
   rowRule: { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.colors.rule },
-  itemRow: { flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 14, paddingVertical: 12 },
-  itemRowCompact: { flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 8 },
+  itemRow: { minHeight: 56, flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 10 },
+  itemRowCompact: { minHeight: 48, flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 8 },
   pressed: { backgroundColor: theme.colors.secondarySurface },
-  itemTitle: { fontSize: 14, fontWeight: "600", color: theme.colors.ink },
-  jumpWrap: { paddingHorizontal: 14, paddingBottom: 10 },
+  itemTitle: { fontSize: 15, fontWeight: "600", color: theme.colors.ink },
+  itemNote: { fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk },
+  jumpWrap: { paddingBottom: 10 },
   finishedRow: { gap: 6, paddingVertical: 4, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
   obsRow: { flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 4 },
-  seq: { fontFamily: theme.mono, fontSize: 12, fontWeight: "700", color: theme.colors.secondaryInk },
+  seq: { fontSize: 12, fontVariant: ["tabular-nums"], fontWeight: "600", color: theme.colors.secondaryInk },
 });

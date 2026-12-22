@@ -3,7 +3,7 @@ import { Pressable, StyleSheet, Text, TextInput, View, type StyleProp, type Text
 import { ago } from "../../api/client";
 import { Avatar } from "../../components/Avatar";
 import { Button } from "../../components/Button";
-import { Card, Chip } from "../../components/Glass";
+import { Chip, GlassButton } from "../../components/Glass";
 import { Glyph } from "../../components/Icon";
 import { theme } from "../../theme";
 import { shortDate } from "../teams/model";
@@ -25,11 +25,12 @@ export function MoneyText({ value, style, prefixStyle }: { value: Money & { unme
 export function Hero({ month, delta }: { month: { start: string; spent: Money; plansUsd: number; unmeasuredSessions: number }; delta: { text: string; direction: "up" | "down" | "flat" } | null }) {
   const withPlans = { usd: month.spent.usd + month.plansUsd, unpriced: month.spent.unpriced };
   return <View style={s.hero} accessible accessibilityLabel={`${monthName(month.start)}: ${money(month.spent).atLeast ? "at least " : ""}${usd(month.spent.usd)} metered${delta ? `, ${delta.text} vs last month` : ""}; ${usd(withPlans.usd)} with plans${month.unmeasuredSessions ? `; ${month.unmeasuredSessions} sessions unmeasured` : ""}`}>
+    <Text style={s.caption}>{monthName(month.start)} · metered spend</Text>
     <View style={s.heroLine}>
       <MoneyText value={month.spent} style={s.heroValue} prefixStyle={s.heroPrefix} />
       {delta ? <Chip icon={delta.direction === "flat" ? undefined : <Glyph name={delta.direction} size={11} color={theme.colors.mutedInk} />} label={delta.text} /> : null}
     </View>
-    <Text style={s.muted}>{monthName(month.start)} · with plans <MoneyText value={withPlans} />{month.unmeasuredSessions ? ` · ${month.unmeasuredSessions} unmeasured` : ""}</Text>
+    <Text style={s.muted}>With plans <MoneyText value={withPlans} />{month.unmeasuredSessions ? ` · ${month.unmeasuredSessions} unmeasured` : ""}</Text>
   </View>;
 }
 
@@ -41,13 +42,22 @@ export function Legend({ entries, atLeast = false, unmeasured = 0 }: { entries: 
   </View>;
 }
 
-export function DayCaption({ day, days, accounts, colors }: { day?: DailyPoint; days: DailyPoint[]; accounts: string[]; colors: Record<string, string> }) {
-  if (!day) return <Text style={s.caption}>Last 30 days · {usd(days.reduce((sum, item) => sum + item.usd, 0))}</Text>;
-  return <View style={s.captionRow}>
-    <Text style={s.caption}>{shortDay(day.date)} · {usd(day.usd)}</Text>
-    {accounts.filter(account => (day.byAccount[account] ?? 0) > 0).map(account => <View key={account} style={s.legendItem}>
-      <View style={[s.dot, { backgroundColor: colors[account] ?? theme.colors.placeholder }]} /><Text style={s.caption}>{usd(day.byAccount[account]!)}</Text>
-    </View>)}
+export function DayCaption({ day, days, accounts, colors, onSelect }: { day?: DailyPoint; days: DailyPoint[]; accounts: string[]; colors: Record<string, string>; onSelect: (date: string | undefined) => void }) {
+  const index = day ? days.findIndex(item => item.date === day.date) : days.length;
+  return <View style={s.dayCaption}>
+    <View style={s.captionRow}>
+      <Text style={s.captionMain} accessibilityLiveRegion="polite">{day ? `${shortDay(day.date)} · ${usd(day.usd)}` : `Last 30 days · ${usd(days.reduce((sum, item) => sum + item.usd, 0))}`}</Text>
+      {days.length ? <View style={s.dayControls}>
+        <GlassButton glyph="back" label={day ? "Previous day" : "Show most recent day"} disabled={index <= 0} onPress={() => onSelect(days[index - 1]?.date)} />
+        <GlassButton glyph="forward" label="Next day" disabled={!day || index >= days.length - 1} onPress={() => onSelect(days[index + 1]?.date)} />
+      </View> : null}
+    </View>
+    {day ? <View style={s.captionRow}>
+      {accounts.filter(account => (day.byAccount[account] ?? 0) > 0).map(account => <View key={account} style={s.legendItem}>
+        <View style={[s.dot, { backgroundColor: colors[account] ?? theme.colors.placeholder }]} /><Text style={s.caption}>{accountName(account)} {usd(day.byAccount[account]!)}</Text>
+      </View>)}
+      <Button compact secondary title="Show all days" onPress={() => onSelect(undefined)} />
+    </View> : null}
   </View>;
 }
 
@@ -77,39 +87,38 @@ export function AccountCard({ account, color, spark, plan }: { account: AccountV
     if (!parsed.ok) { setError(parsed.error); return; }
     void submit(parsed.value);
   }
-  return <Card style={s.account}>
-    <View accessible={!editing} accessibilityLabel={label} style={s.accountBody}>
-      <View style={s.accountHead}>{color ? <View style={[s.dot, { backgroundColor: color }]} /> : null}<Text style={s.accountName} numberOfLines={1}>{name}</Text>{balance?.stale ? <Chip label="stale" tone="attention" /> : null}</View>
+  return <View style={s.account}>
+    <View accessible={!editing && !editable} accessibilityLabel={label} style={s.accountBody}>
+      <View style={s.accountHead}>{color ? <View style={[s.dot, { backgroundColor: color }]} /> : null}<Text style={s.accountName}>{name}</Text>{balance?.stale ? <Chip label="stale" tone="attention" /> : null}</View>
       {editing ? <View style={s.planField}>
         <Text style={s.planPrefix}>$</Text>
         <TextInput accessibilityLabel={`${name} plan fee per month`} value={draft} onChangeText={setDraft} editable={!busy} autoFocus selectTextOnFocus
           keyboardType="decimal-pad" returnKeyType="done" maxLength={9} onSubmitEditing={save} placeholder="0" placeholderTextColor={theme.colors.placeholder} style={s.planInput} />
       </View> : <View style={s.accountLine}>
-        {editable ? <Pressable accessibilityRole="button" accessibilityLabel={`Edit ${name} plan fee, ${value} per month`} onPress={open} hitSlop={6} style={({ pressed }) => pressed && s.pressed}>
-          <Text style={[s.accountValue, s.editableValue]}>{value}</Text>
+        {editable ? <Pressable accessibilityRole="button" accessibilityLabel={`Edit ${name} plan fee, ${value} per month`} onPress={open} style={({ pressed }) => [s.editableValueTarget, pressed && s.pressed]}>
+          <Text style={[s.accountValue, s.editableValue]}>{value}</Text><Glyph name="edit" size={16} color={theme.colors.forest} />
         </Pressable> : <Text style={[s.accountValue, !balance && account.kind === "metered" && s.accountNone]}>{value}</Text>}
         {color && spark?.some(value => value > 0) ? <Sparkline values={spark} color={color} width={56} height={20} /> : null}
       </View>}
-      <Text style={s.muted} numberOfLines={1}>{meta}</Text>
+      <Text style={s.muted}>{meta}</Text>
       {editing ? <View style={s.planActions}>
         <Button compact title="Save" busy={busy} disabled={busy} onPress={save} />
         <Button compact secondary title="Cancel" disabled={busy} onPress={() => setEditing(false)} />
       </View> : null}
-      {editing && account.planSource === "owner" ? <Pressable accessibilityRole="button" disabled={busy} onPress={() => void submit(null)} hitSlop={6} style={({ pressed }) => pressed && s.pressed}>
+      {editing && account.planSource === "owner" ? <Pressable accessibilityRole="button" disabled={busy} onPress={() => void submit(null)} style={({ pressed }) => [s.planLinkTarget, pressed && s.pressed]}>
         <Text style={s.planLink}>Reset to default</Text>
       </Pressable> : null}
       {editing && error ? <Text accessibilityRole="alert" style={t.error}>{error}</Text> : null}
-      {account.month ? <Text style={s.accountMonth} numberOfLines={1}><MoneyText value={account.month} /> this month</Text> : null}
+      {account.month ? <Text style={s.accountMonth}><MoneyText value={account.month} /> this month</Text> : null}
     </View>
-  </Card>;
+  </View>;
 }
 
 export function ProjectRow({ project, onPress }: { project: ProjectCostRow; onPress: () => void }) {
   return <Pressable accessibilityRole="button" accessibilityLabel={`Open ${project.name}: ${usd(project.month.usd)} this month, ${usd(project.total.usd)} accrued`} onPress={onPress} hitSlop={6}
     style={({ pressed }) => [s.row, pressed && s.pressed]}>
-    <View style={s.rowMain}><Text style={s.rowTitle} numberOfLines={1}>{project.name}</Text><Text style={s.muted}><MoneyText value={{ ...project.total, unmeasured: project.unmeasured }} /> accrued{project.unmeasured ? ` · ${project.unmeasured} unmeasured` : ""}</Text></View>
-    <Sparkline values={project.spark} color={theme.colors.forest} />
-    <MoneyText value={project.month} style={s.rowFigure} /><Glyph name="forward" size={12} color={theme.colors.mutedInk} />
+    <View style={s.rowMain}><Text style={s.rowTitle}>{project.name}</Text><Text style={s.muted}><MoneyText value={{ ...project.total, unmeasured: project.unmeasured }} /> accrued{project.unmeasured ? ` · ${project.unmeasured} unmeasured` : ""}</Text></View>
+    <View style={s.monthFigure}><MoneyText value={project.month} style={s.rowFigure} /><Text style={s.muted}>this month</Text><Sparkline values={project.spark} color={theme.colors.forest} /></View><Glyph name="forward" size={12} color={theme.colors.mutedInk} />
   </Pressable>;
 }
 
@@ -160,62 +169,69 @@ export function ModelCard({ row, minAttempts }: { row: ModelRow; minAttempts: nu
     row.rubric && mean != null ? `rubric ${mean.toFixed(1)} (${row.rubric.n})` : null,
     row.owner ? `owner ${row.owner.mean.toFixed(1)} (${row.owner.n})` : null,
   ].filter(Boolean);
-  return <Card>
-    <View style={s.modelHead}><Avatar label={row.label} provider={row.provider} size={24} /><Text style={s.rowTitle} numberOfLines={1}>{row.label}</Text><Chip label={`n ${row.attempts}`} accessibilityLabel={`${row.attempts} attempts`} /></View>
+  return <View style={s.modelCard}>
+    <View style={s.modelHead}><Avatar label={row.label} provider={row.provider} size={24} /><Text style={s.rowTitle}>{row.label}</Text><Chip label={`n ${row.attempts}`} accessibilityLabel={`${row.attempts} attempts`} /></View>
     <View style={s.modelRate}>
       <IntervalBar rate={row.rate} interval={row.rateInterval} enough={row.enough} />
       {row.enough ? <Text style={s.rate}>{Math.round(row.rate * 100)}%</Text> : <Text style={s.muted}>not enough data · {row.attempts}/{minAttempts}</Text>}
     </View>
     {facts.length ? <Text style={s.muted}>{facts.join(" · ")}</Text> : null}
-  </Card>;
+  </View>;
 }
 
 export function SuggestionCard({ suggestion }: { suggestion: Suggestion }) {
-  return <Card><Text style={t.body}>{suggestion.text}</Text><Text style={s.muted}>n {suggestion.n[0]} · {suggestion.n[1]} · advisory</Text></Card>;
+  return <View style={s.modelCard}><Text style={t.body}>{suggestion.text}</Text><Text style={s.muted}>n {suggestion.n[0]} · {suggestion.n[1]} · advisory</Text></View>;
 }
 
 const s = StyleSheet.create({
-  muted: { fontSize: 12, lineHeight: 17, color: theme.colors.mutedInk },
+  muted: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk },
   mark: { fontWeight: "700", fontVariant: ["tabular-nums"] },
   prefix: { color: theme.colors.mutedInk },
   none: { color: theme.colors.placeholder, fontWeight: "400" },
   hero: { gap: 2 },
-  heroLine: { flexDirection: "row", alignItems: "center", gap: 10 },
-  heroValue: { fontSize: 44, lineHeight: 50, fontWeight: "600", letterSpacing: -1.2, color: theme.colors.ink },
+  heroLine: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 10 },
+  heroValue: { flexShrink: 1, fontSize: 36, lineHeight: 44, fontWeight: "600", letterSpacing: -0.8, color: theme.colors.ink, fontVariant: ["tabular-nums"] },
   heroPrefix: { fontSize: 26, fontWeight: "500", letterSpacing: 0 },
   legend: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 10, rowGap: 4 },
-  legendItem: { flexDirection: "row", alignItems: "center", gap: 5 },
-  caption: { fontSize: 12, lineHeight: 17, color: theme.colors.mutedInk, fontVariant: ["tabular-nums"] },
+  legendItem: { flexDirection: "row", flexShrink: 1, alignItems: "center", gap: 5 },
+  caption: { flexShrink: 1, fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk, fontVariant: ["tabular-nums"] },
+  dayCaption: { gap: 6 },
+  captionMain: { flex: 1, fontSize: 15, lineHeight: 21, fontWeight: "600", color: theme.colors.ink, fontVariant: ["tabular-nums"] },
+  dayControls: { flexDirection: "row", gap: 12 },
   captionRow: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 10 },
   dot: { width: 8, height: 8, borderRadius: 4 },
-  account: { flexBasis: "48%", flexGrow: 1, padding: 12, gap: 0 },
+  account: { paddingVertical: 12, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
   accountBody: { gap: 2 },
   accountHead: { flexDirection: "row", alignItems: "center", gap: 6, marginBottom: 4 },
-  accountName: { flexShrink: 1, fontSize: 13, fontWeight: "600", color: theme.colors.ink },
-  accountLine: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 },
-  accountValue: { flexShrink: 1, fontSize: 24, lineHeight: 30, fontWeight: "600", letterSpacing: -0.5, color: theme.colors.ink },
+  accountName: { flexShrink: 1, fontSize: 15, fontWeight: "600", color: theme.colors.ink },
+  accountLine: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 6 },
+  accountValue: { flexShrink: 1, fontVariant: ["tabular-nums"], fontSize: 24, lineHeight: 30, fontWeight: "600", letterSpacing: -0.5, color: theme.colors.ink },
   accountNone: { color: theme.colors.placeholder, fontWeight: "400" },
-  editableValue: { color: theme.colors.forest, textDecorationLine: "underline", textDecorationStyle: "dotted", textDecorationColor: theme.colors.focus },
+  editableValueTarget: { minHeight: 48, flexDirection: "row", flexShrink: 1, alignItems: "center", gap: 8 },
+  editableValue: { color: theme.colors.forest },
   planField: { flexDirection: "row", alignItems: "center", gap: 2, borderBottomWidth: 1, borderBottomColor: theme.colors.fieldRule, paddingBottom: 2 },
   planPrefix: { fontSize: 20, fontWeight: "600", color: theme.colors.mutedInk },
   planInput: { flex: 1, fontSize: 24, lineHeight: 30, fontWeight: "600", letterSpacing: -0.5, color: theme.colors.ink, paddingVertical: 0, fontVariant: ["tabular-nums"] },
-  planActions: { flexDirection: "row", alignItems: "center", gap: 6, marginTop: 6 },
-  planLink: { fontSize: 12, lineHeight: 17, fontWeight: "600", color: theme.colors.secondaryInk, marginTop: 4 },
-  accountMonth: { fontSize: 12, lineHeight: 17, color: theme.colors.ink, marginTop: 2 },
-  row: { flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
-  rowMain: { flex: 1, gap: 2 },
-  rowTitle: { flex: 1, fontSize: 14, lineHeight: 19, fontWeight: "600", color: theme.colors.ink },
-  rowFigure: { fontSize: 14, fontWeight: "600", color: theme.colors.ink, fontVariant: ["tabular-nums"] },
-  pressed: { opacity: 0.55 },
+  planActions: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6, marginTop: 6 },
+  planLinkTarget: { minHeight: 48, justifyContent: "center", alignSelf: "flex-start" },
+  planLink: { fontSize: 13, lineHeight: 17, fontWeight: "600", color: theme.colors.secondaryInk, marginTop: 4 },
+  accountMonth: { fontSize: 13, lineHeight: 19, color: theme.colors.ink, marginTop: 2 },
+  row: { minHeight: 56, flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
+  rowMain: { flex: 1, minWidth: 0, gap: 2 },
+  rowTitle: { flex: 1, fontSize: 15, lineHeight: 21, fontWeight: "600", color: theme.colors.ink },
+  monthFigure: { alignItems: "flex-end", maxWidth: "45%", gap: 2 },
+  rowFigure: { fontSize: 15, fontWeight: "600", color: theme.colors.ink, fontVariant: ["tabular-nums"] },
+  pressed: { backgroundColor: theme.colors.secondarySurface },
   rating: { gap: 4 },
   ratingRow: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 10 },
-  ratingButtons: { flexDirection: "row", gap: 6 },
-  ratingButton: { width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", backgroundColor: theme.colors.secondarySurface },
+  ratingButtons: { flexDirection: "row", maxWidth: "100%", flexWrap: "wrap", gap: 6 },
+  ratingButton: { width: 48, height: 48, borderRadius: 24, alignItems: "center", justifyContent: "center", backgroundColor: theme.colors.secondarySurface },
   ratingFilled: { backgroundColor: theme.colors.forest },
   ratingDigit: { fontSize: 13, fontWeight: "600", color: theme.colors.secondaryInk },
   ratingDigitFilled: { color: theme.colors.white },
   dim: { opacity: 0.45 },
+  modelCard: { gap: 8, paddingVertical: 12, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
   modelHead: { flexDirection: "row", alignItems: "center", gap: 8 },
-  modelRate: { flexDirection: "row", alignItems: "center", gap: 8 },
+  modelRate: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 },
   rate: { fontSize: 13, fontWeight: "600", color: theme.colors.ink, fontVariant: ["tabular-nums"] },
 });

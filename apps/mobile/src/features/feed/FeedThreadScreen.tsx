@@ -11,6 +11,7 @@ import {
   TextInput,
   View,
 } from "react-native";
+import { Glyph } from "../../components/Icon";
 import { useIsFocused, useRouter } from "expo-router";
 import {
   FEED_MAX_POST_LENGTH,
@@ -289,10 +290,10 @@ export function FeedThreadScreen({ connection, postId }: { connection: Connectio
         <>
           {thread.stale || !thread.online ? (
             <View style={s.banner}>
-              <Text style={s.offlineText}>Offline. Showing last loaded thread.</Text>
+              <Text style={s.offlineText}>Offline · last received thread</Text>
             </View>
           ) : thread.error ? (
-            <Pressable onPress={thread.clearError} style={s.banner}>
+            <Pressable accessibilityRole="button" accessibilityHint="Dismiss error" onPress={thread.clearError} style={s.banner}>
               <Text style={s.errorText}>{thread.error}</Text>
             </Pressable>
           ) : null}
@@ -406,15 +407,15 @@ export function FeedThreadScreen({ connection, postId }: { connection: Connectio
 
           {thread.role === "viewer" ? (
             <View style={s.readOnlyBar}>
-              <Text style={s.readOnlyText}>View-only access. Replies are disabled.</Text>
+              <Text style={s.readOnlyText}>View only · replies disabled</Text>
             </View>
           ) : (
             <View style={s.composerBar}>
               {targetMissing ? (
                 <View style={s.targetRow}>
-                  <Text style={s.errorText}>Selected reply target is no longer in this thread.</Text>
-                  <Pressable accessibilityRole="button" style={s.resetButton} onPress={() => selectReplyTarget(null)}>
-                    <Text style={s.resetTarget}>Reply to main post</Text>
+                  <Text style={s.errorText}>That post left the thread.</Text>
+                  <Pressable accessibilityRole="button" accessibilityLabel="Reply to main post" style={s.resetButton} onPress={() => selectReplyTarget(null)}>
+                    <Text style={s.resetTarget}>Main post</Text>
                   </Pressable>
                 </View>
               ) : targetPost ? (
@@ -430,16 +431,17 @@ export function FeedThreadScreen({ connection, postId }: { connection: Connectio
                         accessibilityLabel={`Steer ${steerTarget.kind}`}
                         disabled={sending}
                         onPress={steering.toggle}
-                        style={[s.steerChip, effectiveSteer && s.steerChipActive]}
+                        style={({ pressed }) => [s.steerChip, effectiveSteer && s.steerChipActive, pressed && s.dim]}
                       >
+                        {effectiveSteer ? <Glyph name="check" size={15} color={feedTheme.colors.blue} /> : null}
                         <Text style={[s.steerChipText, effectiveSteer && s.steerChipTextActive]}>
-                          {effectiveSteer ? "✓ " : ""}Steer {steerTarget.kind}
+                          Steer {steerTarget.kind}
                         </Text>
                       </Pressable>
                     ) : null}
                     {replyTargetId && replyTargetId !== thread.focal.id ? (
-                      <Pressable accessibilityRole="button" style={s.resetButton} onPress={() => selectReplyTarget(null)}>
-                        <Text style={s.resetTarget}>Reset</Text>
+                      <Pressable accessibilityRole="button" accessibilityLabel="Reply to main post" style={s.resetButton} onPress={() => selectReplyTarget(null)}>
+                        <Text style={s.resetTarget}>Main post</Text>
                       </Pressable>
                     ) : null}
                   </View>
@@ -459,7 +461,7 @@ export function FeedThreadScreen({ connection, postId }: { connection: Connectio
                   style={s.input}
                   value={replyText}
                   onChangeText={setReplyText}
-                  placeholder={effectiveSteer && steerTarget ? `Steer ${steerTarget.kind}` : "Post your reply"}
+                  placeholder={effectiveSteer && steerTarget ? `Steer ${steerTarget.kind}` : "Write a reply"}
                   placeholderTextColor={feedTheme.colors.secondary}
                   selectionColor={feedTheme.colors.blue}
                   keyboardAppearance={feedTheme.scheme}
@@ -544,7 +546,7 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     backgroundColor: feedTheme.colors.canvas,
   },
   header: {
-    height: 48,
+    minHeight: 48,
     paddingHorizontal: 12,
     flexDirection: "row",
     alignItems: "center",
@@ -644,6 +646,9 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     gap: 8,
   },
   steerChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
     minHeight: 48,
     maxWidth: "100%",
     justifyContent: "center",
@@ -659,6 +664,7 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     backgroundColor: feedTheme.colors.blueTint,
   },
   steerChipText: {
+    flexShrink: 1,
     fontSize: 12,
     fontWeight: "600",
     color: feedTheme.colors.secondary,

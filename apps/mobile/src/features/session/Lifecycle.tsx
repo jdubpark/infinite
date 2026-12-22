@@ -38,7 +38,7 @@ export function Lifecycle({ connection, session, role, online, control, refresh 
     try {
       const result = await api<SessionDetail & { state?: string }>(connection, `/sessions/${session.id}/${request.action}`, { body: { requestId: request.requestId }, control });
       if (result.state === "uncertain") throw new Error("The machine could not confirm the result.");
-      const settled = lifecycles.complete(key, request.requestId, request.action === "resume" && result.id ? { id: result.id } : undefined, request.action === "stop" ? "End requested. Refreshing the session state." : "");
+      const settled = lifecycles.complete(key, request.requestId, request.action === "resume" && result.id ? { id: result.id } : undefined, request.action === "stop" ? "End requested. Checking status…" : "");
       if (settled && mounted.current && request.action === "resume" && result.id) router.replace({ pathname: "/session/[id]", params: { id: result.id, machine: connectionKey(connection) } });
       if (mounted.current) refresh();
     } catch (error) {
@@ -88,12 +88,12 @@ export function Lifecycle({ connection, session, role, online, control, refresh 
     <View style={s.row}>
       {lifecycle.result ? <Button compact title="Open resumed session" onPress={() => router.replace({ pathname: "/session/[id]", params: { id: lifecycle.result!.id, machine: connectionKey(connection) } })} />
         : pending ? <Button compact title={busy ? "Waiting…" : `Retry ${pending.action === "stop" ? "end" : "resume"}`} secondary disabled={busy || !online || (pending.action === "stop" && !canStop)} onPress={() => void act(pending.action)} />
-          : running ? <Button compact title="End session…" secondary disabled={busy || !canStop} onPress={() => Alert.alert("End this session?", "This stops the agent process. Its recording is kept. Resume is available only when the provider has a saved conversation.", [{ text: "Keep running", style: "cancel" }, { text: "End session", style: "destructive", onPress: () => void act("stop") }])} />
+          : running ? <Button compact title="End session…" glyph="stop" destructive disabled={busy || !canStop} onPress={() => Alert.alert("End this session?", "This stops the agent process. Its recording is kept. Resume is available only when the provider has a saved conversation.", [{ text: "Keep running", style: "cancel" }, { text: "End session", style: "destructive", onPress: () => void act("stop") }])} />
             : <>
-              {session.resumable && !session.team ? <Button compact title="Resume session" disabled={busy || !online} onPress={() => void act("resume")} /> : null}
+              {session.resumable && !session.team ? <Button compact title="Resume session" glyph="play" disabled={busy || !online} onPress={() => void act("resume")} /> : null}
               {exited && !session.team ? <>
                 <Button compact secondary title={session.archivedAt ? "Unarchive" : "Archive"} busy={record.busy === "archive"} disabled={!online || record.busy !== null} onPress={() => void archive(!session.archivedAt)} />
-                <Button compact destructive title="Delete…" busy={record.busy === "delete"} disabled={!online || record.busy !== null}
+                <Button compact destructive glyph="bin" title="Delete…" busy={record.busy === "delete"} disabled={!online || record.busy !== null}
                   onPress={() => Alert.alert("Delete this session?", "Removes its recording and chat from this machine. This cannot be undone.", [
                     { text: "Keep", style: "cancel" },
                     { text: "Delete", style: "destructive", onPress: () => void remove() },

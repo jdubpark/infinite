@@ -2,7 +2,6 @@ import { useEffect, useState } from "react";
 import { Pressable, RefreshControl, ScrollView, Text, useWindowDimensions, View } from "react-native";
 import { useIsFocused, useRouter } from "expo-router";
 import { connectionKey, getTeamEntry, type Connection } from "../../api/client";
-import { FloatingNotice } from "../../components/FloatingNotice";
 import { GlassButton } from "../../components/Glass";
 import { Glyph } from "../../components/Icon";
 import { theme } from "../../theme";
@@ -75,7 +74,7 @@ export function TeamBoardScreen({ connection, id }: { connection: Connection; id
     <FrameClock active={focused && reduced === false && monkeys.length > 0}>
       <ScrollView style={s.fill} contentContainerStyle={s.content}
         refreshControl={<RefreshControl refreshing={board.refreshing} onRefresh={board.refresh} tintColor={theme.colors.forest} colors={[theme.colors.forest]} />}>
-        {!team ? <Text style={s.empty}>{board.stale ? "Can't reach this machine." : "Reading the team…"}</Text> : <>
+        {!team ? <Text style={s.empty}>{board.stale ? "Can't reach this machine." : "Loading team…"}</Text> : <>
           <View style={s.hero}>
             {boss ? <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
               <MonkeySprite kind="orchestrator" fur={boss.fur} state={boss.agent.state} pixel={5} />
@@ -101,7 +100,7 @@ export function TeamBoardScreen({ connection, id }: { connection: Connection; id
             <Text style={[s.mark, { color: toneColor(task.tone) }]}>{TASK_MARK[task.tone]}</Text>
             <View style={s.taskMain}>
               <Text style={s.taskTitle} numberOfLines={2}>{task.title}</Text>
-              <Text style={s.taskMeta} numberOfLines={1}>
+              <Text style={[s.taskMeta, task.tone === "blocked" && s.hotText]} numberOfLines={2}>
                 {task.status}
                 {task.owner ? <Text> · <Text style={[s.taskOwner, task.owner.fur === undefined ? null : { color: furInk(task.owner.fur, palette) }]}>{task.owner.name}</Text>{task.owner.status ? ` ${task.owner.status}` : ""}</Text> : null}
               </Text>
@@ -115,16 +114,16 @@ export function TeamBoardScreen({ connection, id }: { connection: Connection; id
           <FeedNote text={board.notes.agents} />
           {monkeys.length ? <Roster monkeys={monkeys} width={Math.max(120, width - 32)} onPress={pressMonkey} />
             : board.notes.agents || board.stale ? null
-              : <Text style={s.aside}>{board.loaded ? "This team has no live agents." : "Reading agent states…"}</Text>}
+              : <Text style={s.aside}>{board.loaded ? "No live agents." : "Reading agent states…"}</Text>}
 
           <View style={s.heading} accessibilityRole="header">
             <Text style={s.headingTitle}>Posts</Text>
             <Text style={s.headingCount}>{board.entries ? `${posts.length} total` : ""}</Text>
           </View>
           <FeedNote text={board.notes.posts} />
-          {board.entries === null ? <Text style={s.aside}>This host does not share team posts with the phone.</Text> : null}
+          {board.entries === null ? <Text style={s.aside}>This host does not share team posts.</Text> : null}
           {board.entries === undefined && !board.notes.posts ? <Text style={s.aside}>Reading posts…</Text> : null}
-          {board.entries && !posts.length && !board.notes.posts && !board.stale ? <Text style={s.aside}>No posts recorded for this team.</Text> : null}
+          {board.entries && !posts.length && !board.notes.posts && !board.stale ? <Text style={s.aside}>No posts recorded.</Text> : null}
           {earlier ? <Pressable accessibilityRole="button" onPress={() => setPostLimit(limit => limit + POSTS_STEP)} style={({ pressed }) => [s.link, pressed && s.pressed]}>
             <Text style={s.queueText}>{`Show earlier posts (${earlier})`}</Text>
           </Pressable> : null}
@@ -171,7 +170,6 @@ export function TeamBoardScreen({ connection, id }: { connection: Connection; id
         </>}
       </ScrollView>
     </FrameClock>
-    <FloatingNotice position="top" offset={54} message={board.stale && team ? "Offline · showing the last received team." : null} />
     <MonkeySheet monkey={selected} onClose={() => setSelectedKey("")} onOpenSession={openSession} />
   </View>;
 }

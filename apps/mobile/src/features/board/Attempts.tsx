@@ -1,7 +1,6 @@
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { useRouter } from "expo-router";
 import type { BoardItem } from "../../api/client";
-import { Card } from "../../components/Glass";
 import { StatusIcon } from "../../components/Icon";
 import { age } from "../../status";
 import { theme } from "../../theme";
@@ -16,7 +15,7 @@ export function Attempts({ attempts, current, machine, now }: { attempts: BoardI
     else router.replace({ pathname: "/goal/[id]", params: { id: attempt.id, machine } });
   };
   return <Section title="Attempts" count={attempts.length}>
-    <Card style={s.card}>
+    <View>
       {attempts.map(attempt => {
         const viewing = attempt.id === current;
         const number = attempt.attempt?.number ?? 0;
@@ -38,18 +37,17 @@ export function Attempts({ attempts, current, machine, now }: { attempts: BoardI
           </View>
         </Pressable>;
       })}
-    </Card>
+    </View>
   </Section>;
 }
 
 const s = StyleSheet.create({
-  card: { padding: 0, gap: 0, overflow: "hidden" },
-  row: { minHeight: 44, flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 12, paddingVertical: 10 },
+  row: { minHeight: 48, flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
   pressed: { backgroundColor: theme.colors.secondarySurface },
   icon: { width: 20, alignItems: "center" },
   main: { flex: 1, minWidth: 0, gap: 2 },
   line: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 },
-  number: { fontSize: 14, fontWeight: "600", color: theme.colors.ink },
+  number: { fontSize: 15, fontWeight: "600", color: theme.colors.ink },
   progress: { fontSize: 12, color: theme.colors.mutedInk, fontVariant: ["tabular-nums"] },
   viewing: { fontSize: 12, fontWeight: "600", color: theme.colors.forest },
 });

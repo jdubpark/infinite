@@ -216,18 +216,17 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
     <ScrollView style={s.fill} contentContainerStyle={s.body} keyboardShouldPersistTaps="handled" stickyHeaderIndices={[1]}
       refreshControl={<RefreshControl refreshing={poll.refreshing} onRefresh={poll.refresh} tintColor={theme.colors.forest} colors={[theme.colors.forest]} />}>
       <View style={s.head}>
-        <Text style={s.crumb} numberOfLines={1}>{project}{team.goal ? ` · goal cycle ${team.goal.cycle}` : ""} · {shortDate(team.createdAt)}</Text>
-        <Text style={t.title} numberOfLines={3}>{team.title}</Text>
+        <Text style={t.title} accessibilityRole="header" numberOfLines={3}>{team.title}</Text>
+        <Text style={s.crumb}>{project}{team.goal ? ` · goal cycle ${team.goal.cycle}` : ""} · {shortDate(team.createdAt)}</Text>
         <View style={s.chips}>
           <Chip kind={kind} fraction={fraction} label={TEAM_LABELS[team.status]} tone={kind === "attention" || kind === "paused" ? "attention" : kind === "blocked" ? "error" : undefined} accessibilityLabel={`State: ${TEAM_LABELS[team.status]}`} />
           {attemptChip ? <Chip label={attemptChip} /> : null}
-                    <Chip icon={<Avatar label={lead?.label ?? providerName(team.provider)} provider={lead?.provider ?? team.provider} size={16} />} label={lead?.label ?? providerName(team.provider)} accessibilityLabel={`Lead: ${lead?.label ?? providerName(team.provider)}`} />
+          <Chip icon={<Avatar label={lead?.label ?? providerName(team.provider)} provider={lead?.provider ?? team.provider} size={16} />} label={lead?.label ?? providerName(team.provider)} accessibilityLabel={`Lead: ${lead?.label ?? providerName(team.provider)}`} />
           <LinearChip tracking={team.linear} fresh={fresh} />
         </View>
         <HaltBanner connection={connection} place={{ projectIds: [team.projectId] }} role={me?.role} online={fresh} names={projectId => me?.projects?.find(value => value.id === projectId)?.name} />
         <FuseBanner connection={connection} projectId={team.projectId} role={me?.role} online={fresh} names={projectId => me?.projects?.find(value => value.id === projectId)?.name} />
-        <Text style={s.workerStatus} numberOfLines={2}>{workerStatus(team)}</Text>
-        <Text style={t.note}>The PM and coordinator adjust workers as work changes.</Text>
+        <Text style={s.workerStatus}>{workerStatus(team)}</Text>
         {team.linear?.reason ? <Text style={t.warning}>{team.linear.reason}</Text> : null}
         <LinearIssueDetail tracking={team.linear} fresh={fresh} />
       </View>
@@ -244,9 +243,9 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
         <Card style={s.console}>
           <PhaseTrack phases={teamPhases(team)} kind={kind} />
           <View style={s.stats}>
-            <Stat icon={<ProgressBar done={done} total={total} width={34} />} value={total ? `${done}/${total}` : "—"} label={`${done} of ${total} tasks integrated`} />
-            <Stat icon={<Glyph name="people" size={14} color={theme.colors.mutedInk} />} value={`${working.length}/${current.length}`} label={`${working.length} of ${current.length} agents working`} onPress={() => setTab("agents")} />
-            {checksNow.length ? <Stat icon={<StatusIcon kind={checksNow.some(check => check.status === "failed") ? "blocked" : "done"} size={13} />} value={`${checksNow.filter(check => check.status === "passed").length}/${checksNow.length}`} label="checks passed" onPress={() => setTab("activity")} /> : null}
+            <Stat icon={<ProgressBar done={done} total={total} width={34} />} value={total ? `${done}/${total}` : "—"} caption="Tasks" label={`${done} of ${total} tasks integrated`} />
+            <Stat icon={<Glyph name="people" size={14} color={theme.colors.mutedInk} />} value={`${working.length}/${current.length}`} caption="Agents" label={`${working.length} of ${current.length} agents working`} onPress={() => setTab("agents")} />
+            {checksNow.length ? <Stat icon={<StatusIcon kind={checksNow.some(check => check.status === "failed") ? "blocked" : "done"} size={13} />} value={`${checksNow.filter(check => check.status === "passed").length}/${checksNow.length}`} caption="Checks" label={`${checksNow.filter(check => check.status === "passed").length} of ${checksNow.length} checks passed`} onPress={() => setTab("activity")} /> : null}
             <Text style={s.rev}>rev {team.revision}</Text>
           </View>
           {latest ? <View style={s.lead}>
@@ -267,6 +266,13 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
               onPress={() => cancelAlert("Stops this blocked run. Work and evidence stay. A run still controlled by a live goal or mission cannot be cancelled here.")} /> : null}
           </View> : null}
         </Card>
+        {decisions.length || approvals.length ? <Section title="Needs you" count={decisions.length + approvals.length}>
+          {decisions.map(decision => <DecisionCard key={decision.id} decision={decision} member={team.members.find(member => member.memberId === decision.memberId)}
+            disabled={!controls.answer || locked} onAnswer={text => send(`/decisions/${decision.id}/answer`, "Answer", { text })} />)}
+          {team.status === "paused" && decisions.length ? <Text style={t.note}>Resume to answer.</Text> : null}
+          {approvals.map(approvalCard)}
+        </Section> : null}
+
         {attempts.length ? <View style={s.gapTop}><Attempts attempts={attempts} current={id} machine={machine} now={boardNow} /></View> : null}
         {canContinue ? <Card style={s.gapTop}>
           <Text style={t.strong}>Continue this blocked run</Text>
@@ -298,12 +304,6 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
           {/^https:\/\//.test(team.pullRequest.pullRequestUrl) ? <Button compact secondary title="Open pull request" onPress={() => void Linking.openURL(team.pullRequest!.pullRequestUrl)} /> : null}
         </Card> : null}
 
-        {decisions.length || approvals.length ? <Section title="Needs you" count={decisions.length + approvals.length}>
-          {decisions.map(decision => <DecisionCard key={decision.id} decision={decision} member={team.members.find(member => member.memberId === decision.memberId)}
-            disabled={!controls.answer || locked} onAnswer={text => send(`/decisions/${decision.id}/answer`, "Answer", { text })} />)}
-          {team.status === "paused" && decisions.length ? <Text style={t.note}>Resume to answer.</Text> : null}
-          {approvals.map(approvalCard)}
-        </Section> : null}
         {coordinatorHandling > 0 ? <Text style={[t.note, s.gapTop]}>Coordinator reviewing {coordinatorHandling === 1 ? "1 request" : `${coordinatorHandling} requests`}</Text> : null}
 
         {team.noChange ? <Section title="No change proposed">
@@ -312,7 +312,7 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
         </Section> : null}
 
         {working.length ? <Section title="Now" count={working.length} right={<Pressable accessibilityRole="button" onPress={() => setTab("agents")} hitSlop={10}><Text style={s.link}>All agents</Text></Pressable>}>
-          <Card style={s.nowCard}>
+          <View>
             {working.map((member, index) => <Pressable key={member.memberId} accessibilityRole="button" accessibilityLabel={`${ROLE_NAMES[member.role]}${work(member) ? `: ${work(member)}` : ""}. Show log`}
               onPress={() => showAgent(member)} style={({ pressed }) => [s.nowRow, index > 0 && s.nowRule, pressed && s.pressed]}>
               <Avatar label={agentLabel(member)} provider={member.modelProfile?.provider ?? member.provider ?? team.provider} size={24} state={agentState(member)} />
@@ -321,7 +321,7 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
                 <Text style={t.note} numberOfLines={1}>{listed.get(member.sessionId)?.attention.now || MEMBER_LABELS[member.status] || member.status}</Text>
               </View>
             </Pressable>)}
-          </Card>
+          </View>
         </Section> : null}
 
         <TeamOverviewGroups team={team} onSelectMember={showAgent} />
@@ -391,10 +391,10 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
           </> : <Text style={t.note}>None yet.</Text>}
         </Section>
         <Section title="Changes">
-          <Card style={s.keys}>
+          <View style={s.keys}>
             {([["Branch", team.branch], ["Head", team.headCommit], ["Base", team.baseCommit], ["Workspace", team.workspace]] as const).filter(([, value]) => value).map(([label, value]) =>
               <View key={label} style={s.key}><Text style={s.keyLabel}>{label}</Text><Text selectable style={[t.mono, s.fill]} numberOfLines={1} ellipsizeMode="middle">{value}</Text></View>)}
-          </Card>
+          </View>
         </Section>
         <Section title="Request">
           <Clamp text={team.objective} lines={4} />
@@ -451,10 +451,13 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
   </View>;
 }
 
-function Stat({ icon, value, label, onPress }: { icon: ReactNode; value: string; label: string; onPress?: () => void }) {
-  const body = <>{icon}<Text style={s.statValue}>{value}</Text></>;
+function Stat({ icon, value, caption, label, onPress }: { icon: ReactNode; value: string; caption: string; label: string; onPress?: () => void }) {
+  const body = <>
+    <View style={s.line}>{icon}<Text style={s.statValue}>{value}</Text></View>
+    <Text style={t.note}>{caption}</Text>
+  </>;
   return onPress
-    ? <Pressable accessibilityRole="button" accessibilityLabel={label} onPress={onPress} hitSlop={10} style={s.stat}>{body}</Pressable>
+    ? <Pressable accessibilityRole="button" accessibilityLabel={label} onPress={onPress} style={({ pressed }) => [s.stat, pressed && s.pressed]}>{body}</Pressable>
     : <View accessible accessibilityLabel={label} style={s.stat}>{body}</View>;
 }
 
@@ -472,7 +475,7 @@ function PhaseTrack({ phases, kind }: { phases: { label: string; state: PhaseSta
         </View>
         <View style={[s.rail, index === phases.length - 1 && s.railHidden, phase.state === "done" && s.railDone]} />
       </View>
-      <Text style={[s.stepLabel, phase.state === "current" && { color: tone, fontWeight: "700" }, phase.state === "done" && s.stepDone]} numberOfLines={1}>{phase.label}</Text>
+      <Text style={[s.stepLabel, phase.state === "current" && { color: tone, fontWeight: "700" }, phase.state === "done" && s.stepDone]}>{phase.label}</Text>
     </View>)}
   </View>;
 }
@@ -532,11 +535,11 @@ const s = StyleSheet.create({
   sticky: { backgroundColor: theme.colors.paper, paddingVertical: 6 },
   gapTop: { marginTop: 12 },
   line: { flexDirection: "row", alignItems: "center", gap: 7 },
-  row: { flexDirection: "row", alignItems: "center", gap: 12, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
+  row: { flexDirection: "row", alignItems: "center", gap: 10, minHeight: 54, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
   pressed: { backgroundColor: theme.colors.secondarySurface },
   icon: { width: 18, alignItems: "center" },
   main: { flex: 1, gap: 2 },
-  rowTitle: { fontSize: 14, lineHeight: 19, fontWeight: "600", color: theme.colors.ink, flexShrink: 1 },
+  rowTitle: { fontSize: 15, lineHeight: 21, fontWeight: "600", color: theme.colors.ink, flexShrink: 1 },
   state: { fontSize: 12, fontWeight: "600", color: theme.colors.secondaryInk },
   now: { fontSize: 13, lineHeight: 18, color: theme.colors.ink },
   attentionText: { color: theme.colors.warningInk },
@@ -546,12 +549,11 @@ const s = StyleSheet.create({
   unassigned: { width: 24, height: 24, borderRadius: 12, borderWidth: 1.5, borderStyle: "dashed", borderColor: theme.colors.fieldRule },
   detail: { gap: 6, paddingLeft: 30, paddingBottom: 12, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
   prompt: { flexDirection: "row", alignItems: "center", gap: 12, padding: 12, borderRadius: theme.radius.card, backgroundColor: theme.colors.warningSurface },
-  nowCard: { padding: 0, gap: 0, overflow: "hidden" },
-  nowRow: { flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 12, paddingVertical: 10 },
+  nowRow: { flexDirection: "row", alignItems: "center", gap: 10, minHeight: 54, paddingVertical: 10 },
   nowRule: { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.colors.rule },
   nowTitle: { fontSize: 13, lineHeight: 18, color: theme.colors.ink },
-  keys: { gap: 0, paddingVertical: 4 },
-  key: { flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 7 },
+  keys: { gap: 0 },
+  key: { flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
   keyLabel: { width: 76, fontSize: 12, color: theme.colors.mutedInk },
   record: { gap: 3, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
   history: { flexDirection: "row", gap: 10, paddingVertical: 3 },
@@ -565,10 +567,10 @@ const s = StyleSheet.create({
   answerInput: { flex: 1, minHeight: 38, maxHeight: 120, paddingHorizontal: 10, paddingVertical: 8, fontSize: 14, color: theme.colors.ink },
   dock: { gap: 6, paddingHorizontal: 12, paddingTop: 6, paddingBottom: 10 },
   console: { gap: 10, marginTop: 8 },
-  stats: { flexDirection: "row", alignItems: "center", gap: 16 },
-  stat: { flexDirection: "row", alignItems: "center", gap: 6, minHeight: 28 },
-  statValue: { fontSize: 13, fontWeight: "600", color: theme.colors.ink, fontVariant: ["tabular-nums"] },
-  rev: { marginLeft: "auto", fontSize: 12, color: theme.colors.mutedInk },
+  stats: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 12 },
+  stat: { justifyContent: "center", minHeight: 48, minWidth: 60, gap: 2 },
+  statValue: { fontSize: 15, fontWeight: "600", color: theme.colors.ink, fontVariant: ["tabular-nums"] },
+  rev: { fontSize: 12, color: theme.colors.mutedInk },
   lead: { flexDirection: "row", alignItems: "flex-start", gap: 8 },
   controls: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 },
   track: { flexDirection: "row" },
@@ -580,6 +582,6 @@ const s = StyleSheet.create({
   node: { width: 16, height: 16, borderRadius: 8, borderWidth: 2, borderColor: theme.colors.fieldRule, alignItems: "center", justifyContent: "center" },
   nodeDone: { backgroundColor: theme.colors.running, borderColor: theme.colors.running },
   nodeCore: { width: 6, height: 6, borderRadius: 3 },
-  stepLabel: { fontSize: 11, color: theme.colors.mutedInk },
+  stepLabel: { fontSize: 11, textAlign: "center", color: theme.colors.mutedInk },
   stepDone: { color: theme.colors.secondaryInk },
 });

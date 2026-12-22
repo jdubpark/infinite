@@ -113,7 +113,8 @@ export function UnderstandingWorkspace({ connection, workspaceId }: { connection
   const openRepo = (_id: string) => setView("system");
 
   return <View style={s.fill}>
-    <TopBar backLabel="Understand" onBack={back} title={groupName} right={<LiveStatus online={poll.online && result?.state === "ready" && !result.cachedAt} loading={poll.loading} seen={poll.seen} stale={poll.stale} />} />
+    <TopBar backLabel="Understand" onBack={back} right={<LiveStatus online={poll.online && result?.state === "ready" && !result.cachedAt} loading={poll.loading} seen={poll.seen} stale={poll.stale} />} />
+    <Text accessibilityRole="header" accessibilityLabel={groupName} numberOfLines={2} style={s.title}>{groupName}</Text>
     <Segmented options={views} value={view} onChange={setView} style={s.segment} />
     <HaltBanner connection={connection} place={{ projectIds: haltScope.projectIds }} names={haltScope.name} style={s.halt} />
     <ScrollView ref={scroll} contentContainerStyle={s.content} keyboardShouldPersistTaps="handled"
@@ -122,13 +123,13 @@ export function UnderstandingWorkspace({ connection, workspaceId }: { connection
       {!result && poll.loading ? <ActivityIndicator style={s.loading} color={theme.colors.forest} /> : null}
       {!result && !poll.loading ? <View style={s.empty}>
         <Text style={s.emptyTitle}>{poll.stale ? "Workspace unavailable" : "Loading workspace"}</Text>
-        <Text style={s.note}>{poll.stale ? "No earlier brief is available in this view. Check the connection and pull to retry." : "Connecting to the selected machine…"}</Text>
+        <Text style={s.note}>{poll.stale ? "No saved brief. Pull to retry." : "Connecting…"}</Text>
       </View> : null}
       {result?.state === "missing" || result?.state === "upgrade" || result?.state === "denied" ? <View style={s.empty}>
         <Text style={s.emptyTitle}>{result.state === "upgrade" ? "Update required" : result.state === "denied" ? "Access unavailable" : "Workspace unavailable"}</Text>
         <Text style={s.note}>{result.error}</Text>
       </View> : null}
-      {data && (result?.cachedAt || !poll.online) ? <Text style={s.notice}>{result?.cachedAt ? `Offline · cached overview from ${date(result.cachedAt)}. Only workspace and repository labels and state are available.` : `Offline · showing the last response received for this workspace at ${date(data.observedAt)}.`}</Text> : null}
+      {data && (result?.cachedAt || !poll.online) ? <Text style={s.notice}>{result?.cachedAt ? `Offline · cached overview from ${date(result.cachedAt)}. Only workspace and repository labels and state are available.` : `Offline · last updated ${date(data.observedAt)}.`}</Text> : null}
       {data ? view === "work"
         ? <WorkView data={data} repoById={repoById} onOpenRepo={openRepo} connection={connection} workspaceId={workspaceId} readGeneration={`${poll.seen}|${data.observedAt}/${data.workspace.revision}`} offline={!poll.online || Boolean(result?.cachedAt)} onComponentNavigate={revealKnowledge} />
         : <SystemView data={data} connection={connection} workspaceId={workspaceId} readGeneration={`${poll.seen}|${data.observedAt}/${data.workspace.revision}`} offline={!poll.online || Boolean(result?.cachedAt)} onComponentNavigate={revealKnowledge} initialComponent={params.component} />
@@ -152,11 +153,10 @@ function WorkView({ data, repoById, onOpenRepo, connection, workspaceId, readGen
   const router = useRouter();
   const openWork = (id: string) => router.push({ pathname: "/understanding/work", params: { workspace: workspaceId, work: id, machine: connectionKey(connection) } });
   return <View style={s.stack}>
-    <Text style={s.intro}>Work recorded for this workspace, with the repositories each item names.</Text>
-    <MembershipMap workspace={data.workspace.name} repositories={data.repositories} onPress={onOpenRepo} />
-    <Text style={s.heading}>Work <Text style={s.count}>{data.work.length}</Text></Text>
+    <Text accessibilityRole="header" style={s.heading}>Work <Text style={s.count}>{data.work.length}</Text></Text>
     {!data.work.length ? <Text style={s.note}>No work records are available for this workspace.</Text> : null}
     {data.work.map(item => <WorkCard key={item.id} item={item} repoById={repoById} onOpen={() => openWork(item.id)} onOpenRepo={onOpenRepo} />)}
+    <MembershipMap repositories={data.repositories} onPress={onOpenRepo} />
     <View ref={anchor}><KnowledgePanel onComponentNavigate={() => onComponentNavigate(anchor.current)} key={`${connectionKey(connection)}|${connection.url}|${connection.token}|${workspaceId}`} connection={connection} workspaceId={workspaceId} knowledge={data.knowledge} readGeneration={readGeneration} defaultArea="catalog" repositories={data.repositories} work={data.work} offline={offline} /></View>
     {data.coverage.map((line, index) => <Text key={`coverage-${index}`} style={s.note}>{line}</Text>)}
   </View>;
@@ -171,6 +171,7 @@ function WorkCard({ item, repoById, onOpen, onOpenRepo }: {
   const repoNames = item.repositoryIds.map(id => repoById.get(id)).filter((repo): repo is UnderstandingRepository => Boolean(repo));
   return <View style={s.card}>
     <Pressable accessibilityRole="button" accessibilityLabel={`Open work brief for ${item.title}`} onPress={onOpen} style={({ pressed }) => [s.workHead, pressed && s.pressed]}>
+      <Glyph name="file" size={20} color={theme.colors.forest} />
       <View style={s.workMain}>
         <Text style={s.workTitle}>{item.title}</Text>
         <Text style={s.meta}>{kindLabel(item.kind)} · {item.status} · updated {date(item.updatedAt)}</Text>
@@ -182,24 +183,18 @@ function WorkCard({ item, repoById, onOpen, onOpenRepo }: {
   </View>;
 }
 
-function MembershipMap({ workspace, repositories, onPress }: { workspace: string; repositories: UnderstandingRepository[]; onPress: (id: string) => void }) {
+function MembershipMap({ repositories, onPress }: { repositories: UnderstandingRepository[]; onPress: (id: string) => void }) {
   return <View style={s.map}>
-    <Text style={s.mapTitle}>Workspace membership</Text>
-    <View accessibilityRole="text" accessibilityLabel={`${workspace} includes ${repositories.length} repositories`} style={s.workspaceNode}>
-      <Glyph name="stack" size={16} color={theme.colors.forest} />
-      <Text style={s.nodeText} numberOfLines={1}>{workspace}</Text>
-      <Text style={s.nodeCount}>{repositories.length}</Text>
-    </View>
-    <View style={s.repoNodes}>
-      {repositories.map((repo, index) => <View key={repo.id} style={s.repoBranch}>
-        <View style={[s.branchLine, index === repositories.length - 1 && s.branchLast]} />
-        <Pressable accessibilityRole="button" accessibilityLabel={`Open repository ${repo.name}`} onPress={() => onPress(repo.id)} style={({ pressed }) => [s.repoNode, pressed && s.pressed]}>
-          <Text style={s.nodeText} numberOfLines={1}>{repo.name}</Text>
-          <Text style={s.nodeCount}>{repo.checkoutIds.length}</Text>
-        </Pressable>
-      </View>)}
-      {!repositories.length ? <Text style={s.note}>No repository membership is recorded.</Text> : null}
-    </View>
+    <Text accessibilityRole="header" style={s.heading}>Repositories <Text style={s.count}>{repositories.length}</Text></Text>
+    {repositories.map(repo => <Pressable key={repo.id} accessibilityRole="button" accessibilityLabel={`Open repository ${repo.name}`} onPress={() => onPress(repo.id)} style={({ pressed }) => [s.repoNode, pressed && s.pressed]}>
+      <Glyph name="folder" size={20} color={theme.colors.forest} />
+      <View style={s.workMain}>
+        <Text style={s.nodeText}>{repo.name}</Text>
+        <Text style={s.meta}>{repo.checkoutIds.length} {repo.checkoutIds.length === 1 ? "checkout" : "checkouts"}</Text>
+      </View>
+      <Glyph name="forward" size={13} color={theme.colors.mutedInk} />
+    </Pressable>)}
+    {!repositories.length ? <Text style={s.note}>No repository membership is recorded.</Text> : null}
   </View>;
 }
 
@@ -220,35 +215,28 @@ function date(value: string) { const parsed = new Date(value); return Number.isN
 
 const s = StyleSheet.create({
   fill: { flex: 1, backgroundColor: theme.colors.paper },
+  title: { marginHorizontal: 16, marginBottom: 12, fontSize: 22, lineHeight: 28, fontWeight: "600", color: theme.colors.ink },
   segment: { marginHorizontal: 16, marginBottom: 6 },
   halt: { marginHorizontal: 16, marginBottom: 4 },
   content: { paddingHorizontal: 16, paddingTop: 10, paddingBottom: 36 },
-  stack: { gap: 12 },
-  intro: { fontSize: 13, lineHeight: 19, color: theme.colors.secondaryInk },
+  stack: { gap: 8 },
   heading: { marginTop: 8, fontSize: 17, fontWeight: "700", color: theme.colors.ink },
   count: { fontSize: 13, fontWeight: "400", color: theme.colors.mutedInk },
-  map: { padding: 12, borderRadius: theme.radius.panel, backgroundColor: theme.colors.secondarySurface, gap: 8 },
-  mapTitle: { fontSize: 12, fontWeight: "700", color: theme.colors.secondaryInk },
-  workspaceNode: { minHeight: 42, flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 10, borderRadius: theme.radius.card, borderWidth: 1, borderColor: theme.colors.fieldRule, backgroundColor: theme.colors.paper },
-  repoNodes: { marginLeft: 18, gap: 5 },
-  repoBranch: { minHeight: 40, flexDirection: "row", alignItems: "center", gap: 8 },
-  branchLine: { width: 15, height: 21, borderLeftWidth: 1, borderBottomWidth: 1, borderColor: theme.colors.fieldRule, marginTop: -10 },
-  branchLast: { borderLeftColor: "transparent" },
-  repoNode: { minHeight: 38, flex: 1, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, paddingHorizontal: 10, borderRadius: theme.radius.card, borderWidth: 1, borderColor: theme.colors.fieldRule, backgroundColor: theme.colors.paper },
-  nodeText: { flex: 1, fontSize: 13, fontWeight: "600", color: theme.colors.ink },
-  nodeCount: { fontSize: 11, color: theme.colors.mutedInk },
-  card: { borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule, paddingVertical: 12 },
-  workHead: { minHeight: 42, flexDirection: "row", alignItems: "center", gap: 10 },
+  map: { gap: 6, marginTop: 10 },
+  repoNode: { minHeight: 52, flexDirection: "row", alignItems: "center", gap: 12, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
+  nodeText: { fontSize: 15, fontWeight: "600", color: theme.colors.ink },
+  card: { borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule, paddingVertical: 8, gap: 8 },
+  workHead: { minHeight: 48, flexDirection: "row", alignItems: "center", gap: 10 },
   workMain: { flex: 1, minWidth: 0, gap: 4 },
-  workTitle: { fontSize: 14, lineHeight: 19, fontWeight: "600", color: theme.colors.ink },
-  meta: { fontSize: 11, lineHeight: 16, color: theme.colors.mutedInk },
+  workTitle: { fontSize: 15, lineHeight: 21, fontWeight: "600", color: theme.colors.ink },
+  meta: { fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk },
   detail: { paddingTop: 10, gap: 10 },
   section: { gap: 5, paddingTop: 4 },
-  label: { fontSize: 11, lineHeight: 16, fontWeight: "700", color: theme.colors.secondaryInk },
+  label: { fontSize: 13, lineHeight: 18, fontWeight: "700", color: theme.colors.secondaryInk },
   body: { fontSize: 13, lineHeight: 19, color: theme.colors.ink, flexShrink: 1 },
   chips: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 7 },
-  notice: { fontSize: 12, lineHeight: 18, color: theme.colors.warningInk, backgroundColor: theme.colors.warningSurface, padding: 9, borderRadius: theme.radius.card },
-  note: { fontSize: 12, lineHeight: 18, color: theme.colors.mutedInk },
+  notice: { fontSize: 13, lineHeight: 19, color: theme.colors.warningInk, backgroundColor: theme.colors.warningSurface, padding: 9, borderRadius: theme.radius.card },
+  note: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk },
   empty: { paddingVertical: 42, gap: 8, alignItems: "center" },
   emptyTitle: { fontSize: 16, fontWeight: "700", color: theme.colors.ink },
   loading: { marginTop: 54 },

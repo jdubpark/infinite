@@ -905,6 +905,16 @@ login or a failed probe blocks readiness even after a passing pilot.
 Replay never grants a workspace or answers a live prompt. Saved delegations
 can take effect as soon as the host meets all readiness checks.
 
+The optional [Decision 2 pilot](cli.md#run-decision-2-with-a-jev-shadow)
+always disables live readiness. It accepts no saved grants for a replay.
+Google and TypeSafe receive only bounded inspection requests that match
+the built-in synthetic cases exactly. Neither receives live requests,
+source attachments, project paths or the expected outcome. The host uses
+fixed HTTPS endpoints and separate connection pools. It never follows
+redirects. The host excludes the key directory from evidence collection
+and reserves access to it for owner review. Jev supplies comparison data
+only. Its absence or disagreement cannot confer or withdraw authority.
+
 The requesting agent receives one option key and, for a reject, a notice that
 the host builds from the reason code. The model's note goes to the journal for
 the owner. The permission agent cannot start work, message another session,

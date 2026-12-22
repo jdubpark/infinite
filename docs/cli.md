@@ -845,12 +845,6 @@ configuration isolation and the root-owned `/etc/opencode/opencode.json` managed
 policy on Linux. The host skips Codex CLI profiles because it cannot verify
 their tool inventory.
 
-The host sends explicit package selections such as `npm run build --workspace=docs`,
-`pnpm --filter docs build` and `yarn workspace docs build` straight to the
-strong reviewer. The reviewer checks whether the target serves the assignment.
-A matching package can still qualify for approval. Changes to these rules or
-reviewer instructions require a fresh replay before delegation can resume.
-
 ##### Set up a Nanocode reviewer
 
 Use this provider only if the account permits automated reviews through
@@ -1014,6 +1008,44 @@ request ID returns the job it already started. A poll whose connection
 drops is asked again in the same way. If the CLI gives up, run the
 command again with the request ID it printed to follow the same job. A replay
 that the host restart interrupts is lost: run it again.
+
+#### Run Decision 2 with a Jev shadow
+
+An owner can add `permissionAgent.decisionReview` to a host with Claude and
+Nanocode strong reviewers. Set `mode` to `pilot`, the only accepted value.
+Set `googleKeyFile` and `jevKeyFile` to distinct absolute paths in one
+dedicated directory. The host account must own the directory (0700) and
+both regular files (0600). Keep them outside home, projects, reviewer
+logins and runtime state. Each file holds one API key. If the host cannot
+read either key safely, it keeps serving status and blocks replays.
+
+Check `infinite permissions status --json` before starting. Both
+`infinite permissions replay --pilot --json` and diagnostic sets require
+zero saved grants in this mode. Even a passing pilot leaves the agent
+inactive. Closing the CLI leaves the job running.
+
+The host calls Google and Jev in parallel for eligible read operations
+from the built-in set. A diagnostic set can exercise the same path with
+unchanged copies of those cases. The host sends the synthetic task, tool
+and action to both providers. It keeps labels and case IDs local.
+Decision 2 can allow an inspection when relevance is at least 0.95,
+the owner score is at most 0.05 and both confidence values reach 0.95.
+The host checks [Google's confidence formula](https://aistudio.google.com/docs/decisions-api#confidence)
+against both probabilities. Missing, inconsistent or uncertain answers
+send the inspection to the strong reviewer. Existing class
+rules run first. The strong reviewer also handles other qualified cases.
+
+Jev cannot change the outcome. The host waits for outstanding comparisons
+only when it finishes the report. Each API call has a 15 second deadline.
+The `decisionReview` report lists the scores, elapsed milliseconds, socket
+reuse and differences for each attempted case. The host records a full
+local connection pool as `busy` and a missed deadline as `timeout`.
+The diagnostic cutoffs
+below apply to route and question comparisons. The separate `allow`
+difference records whether just one provider cleared the stricter
+approval thresholds. A missing score produces
+`differences: null`. A pilot needs valid Google responses on every attempt
+and at least one direct approval as well as the existing pilot checks.
 
 #### Compare Gemini Decision 2 on synthetic requests
 

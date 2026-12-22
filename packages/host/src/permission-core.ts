@@ -29,6 +29,7 @@ import {
 } from "./permission-reviewer.js";
 import type { TeamModelProfile } from "./team-types.js";
 import { replayIssues, requiresPilot, type PermissionPilotReport } from "./permission-pilot.js";
+import { decisionPolicy, decisionProfile, decisionTurn, type DecisionRuntime } from "./permission-decision-review.js";
 import { pilotDigest } from "./permission-replay.js";
 import { SHIPPED_REVIEWER_WRAPPER_SHA256 } from "./reviewer-isolation.js";
 
@@ -58,6 +59,7 @@ export interface PermissionCoreOptions {
   settings: PermissionAgentSettings | (() => PermissionAgentSettings);
   launcher: PermissionTurnLauncher;
   results?: ReplayResults;
+  decisions?: DecisionRuntime;
   facts?: HostRuleFacts;
   resolvePath?: PathResolver;
   purpose?: "review" | "replay";
@@ -97,8 +99,9 @@ export function bindingDigest(parts: BindingParts): string {
 }
 
 export function permissionBinding(settings: PermissionAgentSettings, facts: HostRuleFacts = {}): string {
-  return bindingDigest({ policy: PERMISSION_POLICY_TEXT, tiers: tierTexts(), classes: INTERRUPT_CLASSES, classRules: classRulesDigest(facts),
-    isolation: settings.isolation, light: settings.light, strong: settings.strong, ...(requiresPilot(settings) ? { pilot: pilotDigest() } : {}) });
+  const tiers = settings.decisionReview ? [...tierTexts(), canonicalJson(decisionPolicy)] : tierTexts();
+  return bindingDigest({ policy: PERMISSION_POLICY_TEXT, tiers, classes: INTERRUPT_CLASSES, classRules: classRulesDigest(facts),
+    isolation: settings.isolation, light: settings.decisionReview ? undefined : settings.light, strong: settings.strong, ...(requiresPilot(settings) ? { pilot: pilotDigest() } : {}) });
 }
 
 export function createPermissionAgentCore(options: PermissionCoreOptions): PermissionAgentCoreService {
@@ -165,9 +168,11 @@ export function createPermissionAgentCore(options: PermissionCoreOptions): Permi
       void launcher.prepare?.();
       const settings = settingsOf();
       const reasons: string[] = [];
-      const profiles = settings.light ? [settings.light, ...settings.strong] : settings.strong;
+      const profiles = !settings.decisionReview && settings.light ? [settings.light, ...settings.strong] : settings.strong;
       const unsupported = profiles.filter(profile => !launcher.supports(profile));
-      if (!settings.light) reasons.push("No light profile is configured. Set permissionAgent.light, or teams.lineup.permissionReviewer.");
+      if (settings.decisionReview) {
+        if (!options.decisions) reasons.push("The pilot decision reviewers are unavailable.");
+      } else if (!settings.light) reasons.push("No light profile is configured. Set permissionAgent.light, or teams.lineup.permissionReviewer.");
       else if (unsupported.includes(settings.light)) reasons.push(`The light profile ${settings.light.id} uses ${settings.light.provider}, which has no tool-less reviewer launch on this host.`);
       const counted = settings.strong.filter(profile => !unsupported.includes(profile) && familyOf(profile) !== undefined);
       const families = new Set(counted.map(profile => familyOf(profile)!));
@@ -198,6 +203,7 @@ export function createPermissionAgentCore(options: PermissionCoreOptions): Permi
       const latest = options.results?.latest(binding);
       const current = latest?.binding === binding && (!requiresPilot(settings) || latest.setDigest === pilotDigest());
       const reasons = [...core.reviewerIssues(), ...replayIssues(settings, current ? latest : undefined)];
+      if (settings.decisionReview) reasons.push("Decision 2 is in pilot mode. Live delegation is disabled.");
       return { binding, latest, hasResults, readiness: { ready: reasons.length === 0, reasons } };
     },
 
@@ -216,7 +222,16 @@ export function createPermissionAgentCore(options: PermissionCoreOptions): Permi
       };
       const withFatal = <T extends PermissionReview>(review: T): T => (fatalFailure ? { ...review, fatalFailure } : review);
 
-      if (context.raised.length === 0 && context.canAllow && settings.light) {
+      if (settings.decisionReview) {
+        if (purpose !== "replay" || !options.decisions) return unavailable(tiers, "Decision review requires a pilot replay.");
+        if (context.onDecisionComparison) {
+          const startedAt = new Date(now()).toISOString();
+          const action = await decisionTurn(options.decisions, request, context, deadline - now());
+          if (action) tiers.push({ tier: "light", profileId: decisionProfile.primary, family: "gemini", startedAt, endedAt: new Date(now()).toISOString() });
+          if (action === "allow" && now() < deadline && !context.signal?.aborted)
+            return { verdict: "allow", note: "Decision 2 matched a routine inspection to the synthetic task.", tiers };
+        }
+      } else if (context.raised.length === 0 && context.canAllow && settings.light) {
         if (!launcher.supports(settings.light)) {
           if (purpose === "replay") return unavailable(tiers, "The light reviewer became unavailable during replay.", "unsupported", "unsupported");
         } else {

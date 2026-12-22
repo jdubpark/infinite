@@ -6,6 +6,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { INTENT_EVENTS, TeamIntent, intentCheckDue } from "../packages/host/src/team-intent.js";
+import { resolveProviderLimitLaunch } from "../packages/host/src/team-diagnostics.js";
 import { TeamReadPool } from "../packages/host/src/team-read-pool.js";
 import type { IntentHolder, IntentHost, IntentCheckState } from "../packages/host/src/team-intent.js";
 import { goalRecord, rebuildVersion, runRecord } from "../packages/host/src/objective-record.js";
@@ -409,14 +410,63 @@ test("failures are bounded", () => {
   assert.equal(stateOf(second.holder).status, "skipped");
 });
 
+function cleanGoalContext() {
+  const { id, successCriteria, allowedPaths, evidence, nonGoals } = goalFixture();
+  return { id, successCriteria, allowedPaths, evidence, nonGoals, revision: 1, cycle: 3,
+    previousWork: [], deadlineAt: AT, maxMembers: 5, parentRunId: randomUUID() };
+}
+
+for (const when of ["before the plan", "during recovery"]) {
+  test(`a supervised clean handoff waits for a limited checker ${when}`, () => {
+    const checker: TeamModelProfile = { id: "check", provider: "antigravity", label: "Checker", model: "gemini-pro", tier: "strong", effort: "high" };
+    const lineup = { coordinator: CLAUDE, integrator: CLAUDE, implementers: [SONNET], reviewer: checker };
+    const holder = holderOf(runOf({ autonomy: "supervised", relayApplied: true, lineup, goal: cleanGoalContext() }));
+    const { host, intent } = hostAndIntent();
+    intent.goals = goalPort(goalRecord(goalFixture(), AT, "created") as ObjectiveRecord);
+    if (when === "before the plan") host.limitedSet.add(checker.provider);
+    const plan = planOf(holder);
+    assert.ok(intent.hold(holder, plan));
+    assert.equal(stateOf(holder).status, "queued");
+    assert.deepEqual(host.blocks, []);
+    const restored = clone(holder), next = hostAndIntent();
+    next.intent.goals = intent.goals;
+    next.host.limitedSet.add(checker.provider);
+    assert.ok(next.intent.step(restored));
+    assert.equal(stateOf(restored).status, "checking");
+    const member = next.host.prepared[0]!.member;
+    assert.deepEqual(member.modelProfile, checker);
+    member.provider = checker.provider;
+    const limit = { provider: checker.provider, sessionId: "limited", detectedAt: AT, expiresAt: "2026-11-17T09:10:00.000Z", confidence: "corroborated" } as const;
+    assert.equal(resolveProviderLimitLaunch(restored.run, member, [limit], next.host.limitedSet, plan.memberId).kind, "defer");
+    assert.ok(next.intent.step(restored));
+    assert.equal(next.host.prepared.length, 1);
+    assert.deepEqual(next.host.consumed, []);
+    next.host.limitedSet.clear();
+    assert.equal(resolveProviderLimitLaunch(restored.run, member, [], next.host.limitedSet, plan.memberId).kind, "proceed");
+    reportChecker(next.intent, restored, member, checkReport([assumeItem("scope")]));
+    settle(next.host);
+    next.intent.step(restored);
+    assert.deepEqual(next.host.consumed, [plan.memberId]);
+    assert.equal(stateOf(restored).status, "done");
+    assert.deepEqual(next.host.blocks, []);
+  });
+}
+
+test("a supervised clean plan still blocks without an independent evaluator", () => {
+  const { host, intent } = hostAndIntent();
+  intent.goals = goalPort(goalRecord(goalFixture(), AT, "created") as ObjectiveRecord);
+  const holder = holderOf(runOf({ autonomy: "supervised", relayApplied: true, lineup: SAME_FAMILY_LINEUP, goal: cleanGoalContext() }));
+  assert.ok(intent.hold(holder, planOf(holder)));
+  assert.equal(stateOf(holder).reason, "no-eligible-profile");
+  assert.ok(host.blocks.some(error => error instanceof TeamError && error.code === "relay-intent-required"));
+  assert.equal(host.prepared.length, 0);
+  assert.deepEqual(host.consumed, []);
+});
+
 test("a clean handoff keeps the plan held when both isolated intent checks fail, including after recovery", () => {
   const { host, intent } = hostAndIntent();
   intent.goals = goalPort(goalRecord(goalFixture(), AT, "created") as ObjectiveRecord);
-  const { id, successCriteria, allowedPaths, evidence, nonGoals } = goalFixture();
-  const holder = holderOf(runOf({ relayApplied: true, goal: {
-    id, successCriteria, allowedPaths, evidence, nonGoals, revision: 1, cycle: 3,
-    previousWork: [], deadlineAt: AT, maxMembers: 5, parentRunId: randomUUID(),
-  } }));
+  const holder = holderOf(runOf({ relayApplied: true, goal: cleanGoalContext() }));
   const plan = planOf(holder);
   assert.ok(intent.hold(holder, plan));
   for (let attempt = 0; attempt < 2; attempt++) {

@@ -91,7 +91,7 @@ const parallelFiles = selectedFiles
   .filter(name => !privateFiles.has(name) && !serialFiles.has(name))
   .sort(compareParallelFiles);
 const serial = selectedFiles.filter((name) => serialFiles.has(name));
-const defaultConcurrency = Math.min(8, Math.max(4, availableParallelism()));
+const defaultConcurrency = Math.min(16, Math.max(4, availableParallelism() * 2));
 const requestedConcurrency = process.argv.find((arg) => arg.startsWith("--concurrency="))?.split("=", 2)[1]
   ?? process.env.INFINITE_TEST_CONCURRENCY;
 const concurrency = requestedConcurrency === undefined ? defaultConcurrency : Number(requestedConcurrency);

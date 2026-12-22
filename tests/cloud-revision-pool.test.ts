@@ -153,12 +153,14 @@ async function poolHarness(t: TestContext) {
   const { dir, config, configure, args, env, once } = enrollment(t);
   configure(runners);
   execFileSync("git", ["init", "--bare", "--quiet", "--template=", config.origin]);
-  const git = (...args: string[]) => execFileSync("git", ["-C", config.origin, "-c", "user.name=Fixture",
-    "-c", "user.email=fixture@example.invalid", ...args], { encoding: "utf8", input: "" }).trim();
-  const tree = git("mktree");
+  const gitWith = (input: string, ...args: string[]) => execFileSync("git", ["-C", config.origin, "-c", "user.name=Fixture",
+    "-c", "user.email=fixture@example.invalid", ...args], { encoding: "utf8", input }).trim();
+  const git = (...args: string[]) => gitWith("", ...args);
   let sequence = 0;
-  function revision(mode: "barrier" | "hold" | "pass" | "barrier-wrong" | "barrier-busy" | "busy") {
+  const treeOf = (sha: string) => git("rev-parse", `${sha}^{tree}`);
+  function revision(mode: "barrier" | "hold" | "pass" | "barrier-wrong" | "barrier-busy" | "busy", sameFilesAs?: string) {
     const label = `revision-${++sequence}`;
+    const tree = sameFilesAs ? treeOf(sameFilesAs) : gitWith(`100644 blob ${gitWith(label, "hash-object", "-w", "--stdin")}\tfile\n`, "mktree");
     const sha = git("commit-tree", tree, "-m", label);
     git("update-ref", `refs/heads/${label}`, sha);
     writeFileSync(join(dir, sha), mode);
@@ -248,7 +250,7 @@ async function poolHarness(t: TestContext) {
     assert.deepEqual(statuses(sha), ["pending", "success"]);
   };
   return {
-    dir, state: config.stateDirectory, revision, setMode, failPublishes, send, job, statuses,
+    dir, state: config.stateDirectory, revision, treeOf, setMode, failPublishes, send, job, statuses,
     calls, running, release, success, once: () => once(url), spawnOnce,
   };
 }
@@ -394,12 +396,14 @@ test("seeded two-guest pool simulation preserves head invariants across superses
     const superseded = new Set<string>();
     const busyShas = new Set<string>();
     const refs = ["pr-alpha", "pr-beta", "pr-gamma"];
+    let reused = 0;
 
     for (let step = 0; step < 10; step += 1) {
       const op = nextInt(5);
       if (op === 0 || (!mainTip && openPrs.size === 0)) {
         const mode = nextInt(3) === 0 ? "busy" : "pass";
-        const sha = h.revision(mode);
+        const merged = nextInt(2) === 0 ? [...openPrs.values()][nextInt(Math.max(1, openPrs.size))] : undefined;
+        const sha = h.revision(mode, merged);
         if (mode === "busy") busyShas.add(sha);
         if (mainTip) superseded.add(mainTip);
         mainTip = sha;
@@ -446,10 +450,38 @@ test("seeded two-guest pool simulation preserves head invariants across superses
       assert.equal(res.code, 0, `seed ${seed} drain ${drain}: ${res.stderr}`);
     }
 
+    const source = h.revision("pass");
+    const merge = h.revision("busy", source);
+    openPrs.set("pr-merge", source);
+    await h.send(source, "opened", "pr-merge");
+    assert.equal((await h.once()).code, 0);
+    if (mainTip) superseded.add(mainTip);
+    mainTip = merge;
+    await h.send(merge);
+    assert.equal((await h.once()).code, 0);
+    assert.equal(h.job(merge).reusedFrom, source, `seed ${seed} merge of verified files ran again`);
+
     const activeHeads = new Set<string>([
       ...(mainTip ? [mainTip] : []),
       ...openPrs.values(),
     ]);
+    const launched = new Set(h.calls().map(line => line.split(" ")[0]));
+    for (const sha of new Set([...activeHeads, ...superseded])) {
+      const record = h.job(sha);
+      if (record?.result !== "success") continue;
+      if (record.reusedFrom === undefined) {
+        assert.ok(launched.has(sha), `seed ${seed} ${sha} passed without a launcher run`);
+        continue;
+      }
+      reused += 1;
+      const origin = h.job(record.reusedFrom);
+      assert.equal(h.treeOf(sha), h.treeOf(origin.sha), `seed ${seed} ${sha} reused a pass of other files`);
+      assert.equal(origin.result, "success", `seed ${seed} ${sha} reused an unfinished job`);
+      assert.equal(origin.reusedFrom, undefined, `seed ${seed} ${sha} reused a reused pass`);
+      assert.equal(record.receiptSha256, origin.receiptSha256, `seed ${seed} ${sha} names another receipt`);
+      assert.ok(launched.has(origin.sha), `seed ${seed} source ${origin.sha} never ran`);
+    }
+    assert.ok(reused > 0, `seed ${seed} never reused a pass`);
     for (const sha of activeHeads) {
       const record = h.job(sha);
       assert.ok(record, `seed ${seed} missing job for active head ${sha}`);

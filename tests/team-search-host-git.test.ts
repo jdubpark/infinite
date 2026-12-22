@@ -257,6 +257,11 @@ test("a measure gate survives restart as one owner-reconcilable intent before fi
   assert.equal(restored.run.status, "blocked");
   assert.equal(restored.pending?.id, pending.id);
   await assert.rejects(restarted.reconcileVerification(run.id, { ...body, pendingId: randomUUID() }), { code: "verification-reconciliation-operation-changed" });
+  await assert.rejects(restarted.reconcileVerification(run.id, { ...body, revision: run.revision + 1 }), { code: "stale-team-revision" });
+  const conflict = randomUUID();
+  restored.receipts[conflict] = "a".repeat(64);
+  await assert.rejects(restarted.reconcileVerification(run.id, { ...body, requestId: conflict }), { code: "request-conflict" });
+  invariant(restored, copies());
   const checks = f.config.projects[0]!.team!.checks;
   f.config.projects[0]!.team!.checks = [];
   await assert.rejects(restarted.reconcileVerification(run.id, body), { code: "verification-policy-changed" });

@@ -355,6 +355,7 @@ test("search status distinguishes the configured pilot from routing readiness an
       assert.equal(status.status, 200);
       assert.equal(status.body.policy.mode, "live");
       assert.equal(status.body.policy.attempts, 2);
+      assert.equal(status.body.requiredMinutes, 165);
       assert.equal(status.body.routing, "shadow");
       assert.equal(status.body.ready, false);
       assert.equal(status.body.paused, false);

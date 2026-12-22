@@ -47,7 +47,7 @@ test("the version 7 cursor keeps its loss count and advances through the first l
   } finally { store.close(); f.close(); }
 });
 
-test("measure and a live abandonment before arming retain ordinary attribution in either delivery order", () => {
+test("measure and terminal searches before arming retain ordinary attribution in either delivery order", () => {
   const f = schedulerFixture();
   const store = openStore(f, f.key);
   try {
@@ -56,16 +56,18 @@ test("measure and a live abandonment before arming retain ordinary attribution i
     const events = new EventOutbox(store);
     events.registerProjector(outcomeProjector(store));
     events.flush([event("run.created", { projectId: "example" })]);
-    for (const id of ["measure", "early", "late"]) {
+    for (const id of ["measure", "early", "late", "hold", "late-hold"]) {
       const data = { searchId: id, mode: id === "measure" ? "measure" : "live" };
       const admission = event("search.admitted", data, id);
-      const end = event(id === "measure" ? "search.measured" : "search.abandoned", { ...data, reason: "base-pass" }, id);
-      assert.deepEqual(events.flush([started(id), ...(id === "late" ? [end, admission] : [admission, end]), stopped(id)]),
+      const end = id.endsWith("hold")
+        ? event("search.resolved", { ...data, state: "exhausted", reason: "hold" }, id)
+        : event(id === "measure" ? "search.measured" : "search.abandoned", { ...data, reason: "base-pass" }, id);
+      assert.deepEqual(events.flush([started(id), ...(id.startsWith("late") ? [end, admission] : [admission, end]), stopped(id)]),
         { stored: true, refused: 0 });
       const row = store.read(db => readOutcome(db, `run-1:${id}`));
       assert.deepEqual([row?.source, row?.experimentRef], ["production", null]);
     }
-    assert.equal(store.read(db => selectRoutingEvidence(db, identity, "start", at)).length, 3);
+    assert.equal(store.read(db => selectRoutingEvidence(db, identity, "start", at)).length, 5);
   } finally { store.close(); f.close(); }
 });
 

@@ -88,6 +88,30 @@ test("one pending search reserves the last share slot across competing runs and 
   assert.equal(db.policy.admit({ ...run(19), projectId: "another" }, facts(19)).admitted, false);
 });
 
+test("a failed outcome write blocks the project until all missing search records are stored exactly once", t => {
+  const db = database();
+  t.after(() => db.close());
+  for (let i = 0; i < 12; i++) routed(db.store, i);
+  const policy = db.policy;
+  const result = policy.admit(run(3), facts(3));
+  assert.ok(result.admitted);
+  const terminal: SearchState = { ...result.search, state: "exhausted", class: "none", widened: true, armedAt: time(3) };
+  const fault = t.mock.method(db.store, "write", () => { throw new Error("write interrupted"); });
+  assert.throws(() => policy.record(projectId, terminal));
+  assert.throws(() => policy.control(projectId, false));
+  assert.equal(policy.status(projectId).reason, "records-unavailable");
+  assert.equal(policy.status(projectId).paused, true);
+  assert.equal(policy.status("unrelated").paused, false);
+  fault.mock.restore();
+  assert.deepEqual(policy.admit(run(7), facts(7)), { admitted: false, condition: 6 });
+  policy.control(projectId, false);
+  assert.equal(policy.status(projectId).paused, false);
+  policy.record(projectId, terminal);
+  db.restart();
+  assert.deepEqual(db.policy.status(projectId).widened, ["none"]);
+  assert.equal(db.policy.admit(run(7), facts(7)).admitted, true);
+});
+
 test("readiness releases the oldest live start exactly when it falls out of the next share window", t => {
   const db = database();
   t.after(() => db.close());

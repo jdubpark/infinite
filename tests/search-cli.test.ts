@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -22,9 +22,12 @@ test("owner CLI saves search and relay modes, preserves owner settings, and repo
   writeFileSync(join(repoPath, "tracked.txt"), "committed\n");
   git("add", "tracked.txt");
   git("-c", "user.name=Example", "-c", "user.email=dev@example.invalid", "-c", "core.hooksPath=/dev/null", "commit", "-m", "Initial fixture");
+  const fresh = join(root, "fresh");
+  cpSync(repoPath, fresh, { recursive: true });
   const host = await startHost({ config: {
     projects: [
       { id: "sample", name: "Sample", path: repoPath, team: { checks, routing: { mode: "shadow" } } },
+      { id: "fresh", name: "Fresh", path: fresh },
       { id: "other", name: "Other", path: unrelatedPath, team: { checks, search: { mode: "off" } } },
     ],
     teams: { workspaceDir: join(root, "team-workspaces") },
@@ -40,6 +43,8 @@ test("owner CLI saves search and relay modes, preserves owner settings, and repo
   };
   try {
     const other = await getTeam("other");
+    await invoke("repo", "init", fresh, "--project", "fresh", "--check-json", JSON.stringify(checks), "--search", "measure", "--json");
+    assert.equal((await getTeam("fresh")).team.permissions?.mode, "coordinator");
     const first = JSON.parse((await enroll("--check-json", JSON.stringify(checks), "--permissions", "off", "--search", "measure", "--search-start", "together", "--search-share", "0.15", "--optimization-relay", "shadow")).stdout);
     assert.deepEqual(first.team.search, { mode: "measure", start: "together", share: 0.15 });
     assert.equal(first.team.optimizationRelay.mode, "shadow");
@@ -65,6 +70,7 @@ test("owner CLI saves search and relay modes, preserves owner settings, and repo
     assert.equal(configured.team.handoff, ownerSettings.handoff);
     assert.deepEqual(configured.team.objective, ownerSettings.objective);
     assert.deepEqual(configured.team.checks, checks);
+    assert.equal(configured.team.permissions, undefined);
     assert.deepEqual(configured.team.routing, { mode: "shadow" });
     assert.deepEqual(await getTeam("other"), other);
 
@@ -74,6 +80,7 @@ test("owner CLI saves search and relay modes, preserves owner settings, and repo
     assert.deepEqual(status, actual.body);
     assert.equal(status.policy.mode, "live");
     assert.equal(status.routing, "shadow");
+    assert.equal(status.requiredMinutes, 215);
     assert.equal(status.ready, false);
     assert.equal(status.paused, false);
     assert.ok(status.blockedBy.length > 0);
@@ -83,6 +90,7 @@ test("owner CLI saves search and relay modes, preserves owner settings, and repo
     assert.match(summary, /routing.*shadow/i);
     assert.match(summary, /blocked|not ready/i);
     assert.match(summary, /relay.*auto/i);
+    assert.match(summary, /215 minutes remaining/);
 
     await invoke("search", "pause", "sample");
     assert.equal(JSON.parse((await invoke("search", "status", "sample", "--json")).stdout).paused, true);

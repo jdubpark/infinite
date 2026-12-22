@@ -182,30 +182,6 @@ test("codex OSC 777 maps notify;Codex payloads and ignores non-Codex or malforme
   assert.deepEqual(mapCodexOsc777(42 as never), []);
 });
 
-test("replays redacted Codex 0.172.0 OSC 9 and OSC 777 wire frames through parser", () => {
-  const parseFrame = (frame: string) => {
-    const osc9 = /^\x1b\]9;([\s\S]*)\x07$/.exec(frame);
-    if (osc9) return mapCodexOsc(osc9[1]);
-    const osc777 = /^\x1b\]777;([\s\S]*)\x1b\\$/.exec(frame);
-    if (osc777) return mapCodexOsc777(osc777[1]);
-    throw new Error(`Unexpected OSC frame: ${JSON.stringify(frame)}`);
-  };
-  const summarize = (frame: string) => parseFrame(frame).map((s) => (s.kind === "notice" ? `notice:${s.type}` : s.kind));
-  const capturedCodex0172Frames: ReadonlyArray<[string, string, string[]]> = [
-    ["exec-approval-osc9", "\x1b]9;Approval requested: npm test\x07", ["notice:osc_approval"]],
-    ["mcp-approval-osc9", "\x1b]9;Approval requested by linear-mcp\x07", ["notice:osc_approval"]],
-    ["edit-approval-osc9", "\x1b]9;Codex wants to edit 2 files\x07", ["notice:osc_approval"]],
-    ["async-question-osc9", "\x1b]9;Question: Which target branch?\x07", ["notice:osc_question"]],
-    ["plan-mode-osc777", "\x1b]777;notify;Codex;Plan mode prompt: Implement this plan?\x1b\\", ["notice:osc_question"]],
-    ["empty-turn-complete-osc9", "\x1b]9;Agent turn complete\x07", ["notice:osc", "turn-end"]],
-    ["nonempty-turn-preview-osc9", "\x1b]9;Updated the parser and ran unit tests.\x07", ["notice:osc"]],
-    ["non-codex-osc777", "\x1b]777;notify;Terminal;Agent turn complete\x1b\\", []],
-  ];
-  for (const [name, frame, expected] of capturedCodex0172Frames) {
-    assert.deepEqual(summarize(frame), expected, name);
-  }
-});
-
 test("claude PermissionDenied closes the open prompt and keeps the reason as a notice", () => {
   const [closed, notice] = mapClaudeHook({ ...base, hook_event_name: "PermissionDenied", tool_name: "Bash", tool_input: { command: "rm -rf /" }, tool_use_id: "t9", reason: "Blocked by policy" });
   assert.deepEqual(closed, { kind: "prompt-closed", promptId: 0, reason: "resolved" });

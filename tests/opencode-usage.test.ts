@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { JsonLineAssembler, toolFromRunLine, usageFromRunLine, usageFromStepFinish } from "../packages/host/src/opencode-usage.js";
+import { toolFromRunLine, usageFromRunLine, usageFromStepFinish } from "../packages/host/src/opencode-usage.js";
 
 const context = { completedAt: "2026-10-17T12:00:00.000Z", providerId: "deepseek", modelId: "deepseek-flash", modelSource: "requested" as const };
 const step = { type: "step-finish", id: "prt_1", messageID: "msg_1", sessionID: "ses_1", reason: "stop", cost: 0.0123,
@@ -33,19 +33,6 @@ test("run output lines map to usage by the requested model, and text lines are i
   assert.equal(usageFromRunLine({ ...completed, type: "text", part: { type: "text", id: "p", messageID: "m" } }, "a/b"), undefined);
   assert.equal(usageFromRunLine({ ...completed, timestamp: "x" }, "a/b/c", new Date(5))?.completedAt, new Date(5).toISOString());
   assert.equal(usageFromRunLine({ ...completed, timestamp: "x" }, "a/b/c", new Date(5))?.modelId, "b/c");
-});
-
-test("the assembler reassembles a JSON line split across chunks and drops other output", () => {
-  const line = JSON.stringify(completed); const assembler = new JsonLineAssembler();
-  assert.deepEqual(assembler.push("spinner text\r\n" + line.slice(0, 40)), []);
-  assert.deepEqual(assembler.push(line.slice(40) + "\n{not json}\n[1]\n"), [completed]);
-});
-
-test("the assembler accepts CRLF endings and drops an oversize partial line", () => {
-  const assembler = new JsonLineAssembler();
-  assert.deepEqual(assembler.push('{"a":1}\r\n'), [{ a: 1 }]);
-  assert.deepEqual(assembler.push("x".repeat(1024 * 1024 + 1)), []);
-  assert.deepEqual(assembler.push('tail\n{"b":2}\n'), [{ b: 2 }]);
 });
 
 test("a finished OpenCode tool part is activity without its input", () => {

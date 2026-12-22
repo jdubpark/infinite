@@ -63,8 +63,7 @@ export interface RepairMetricsRouteDeps {
 
 export interface InterruptedTaskMetricsRouteDeps {
   runs: (filter?: InterruptedRunFilter) => readonly InterruptedTaskRun[];
-  evidence?: Pick<EvidenceStore, "events"> & { status?(): EvidenceStatus };
-  events?: (runId: string) => readonly InterruptedTaskEvent[];
+  evidence: Pick<EvidenceStore, "events"> & { status?(): EvidenceStatus };
   now?: () => number;
 }
 
@@ -112,20 +111,13 @@ export function registerInterruptedTaskMetricsRoute(
   app.get("/api/usage/interrupted-tasks", (req, res) => {
     const query = repairQuerySchema.parse(req.query);
     try {
-      let readEvents: (runId: string) => readonly InterruptedTaskEvent[];
-      if (deps.events) {
-        readEvents = deps.events;
-      } else {
-        assertEvidenceReady(deps.evidence);
-        const evidence = deps.evidence;
-        readEvents = runId => readInterruptedRunEvents(evidence, runId);
-      }
+      assertEvidenceReady(deps.evidence);
       const now = deps.now ? deps.now() : Date.now();
       const filter: InterruptedRunFilter = {
         ...(query.project === undefined ? {} : { projectId: query.project }),
         cutoffMs: now - query.days * DAY_MS,
       };
-      const report = computeInterruptedTaskMetrics(deps.runs(filter), readEvents, {
+      const report = computeInterruptedTaskMetrics(deps.runs(filter), runId => readInterruptedRunEvents(deps.evidence, runId), {
         ...(query.project === undefined ? {} : { projectId: query.project }),
         days: query.days,
         now,

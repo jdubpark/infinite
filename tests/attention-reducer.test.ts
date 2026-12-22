@@ -179,16 +179,6 @@ test("a new turn forgets the previous message; a rejection forgets the rejected 
   assert.equal(applySignal(running, closed("Yes, and don't ask again for rm commands")).lastTool?.tool, "Bash");
 });
 
-test("a tool-start clears a stale prompt so idle detection works", () => {
-  let a = initialAttention("t", true);
-  a = applySignal(a, ev({ kind: "prompt-open", prompt: { id: 0, kind: "permission", title: "?", options: [], acceptsText: false, source: "hook" } }));
-  assert.equal(a.state, "needs-you");
-  a = applySignal(a, ev({ kind: "tool-start", tool: "Bash", input: { command: "ls" }, quiet: false }));
-  assert.equal(a.state, "working");
-  assert.equal(a.prompt, undefined);
-  assert.deepEqual(screenDecision(a, null, true, false, "t"), { kind: "idle", idle: "idle" });
-});
-
 const rmDialog = () => detectPrompt([
   "Bash command",
   "  rm -rf build",

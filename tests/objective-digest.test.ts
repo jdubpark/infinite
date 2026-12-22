@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import type { ProductGoal } from "../packages/host/src/goal-types.js";
 import type { Project } from "../packages/host/src/types.js";
-import type { Assumption, Check, Criterion, ObjectiveRecord, Question } from "../packages/host/src/objective-types.js";
+import type { Assumption, Criterion, ObjectiveRecord, Question } from "../packages/host/src/objective-types.js";
 import { objectiveRecordSchema, recordDigest } from "../packages/host/src/objective-types.js";
 import { goalRecord } from "../packages/host/src/objective-record.js";
 import { checkLabel, objectivePromptFor, objectivePromptOf, objectivePromptsOn, objectiveRegisterOn, recordDigestFor, registerDigestFor } from "../packages/host/src/objective-digest.js";
@@ -110,6 +110,7 @@ test("the digest schema refuses what the rule refuses", () => {
   assert.ok(recordDigestSchema.safeParse(ok).success, "the baseline digest parses");
   assert.ok(!recordDigestSchema.safeParse({ version: 2, criteria: [entry("c1"), entry("c0", "")] }).success, "c0 not first fails");
   assert.ok(!recordDigestSchema.safeParse({ version: 2, criteria: [entry("c0", "text")] }).success, "c0 with text fails");
+  assert.ok(!recordDigestSchema.safeParse({ version: 2, criteria: [entry("c0", ""), entry("c0")] }).success, "a second c0 fails");
   const nine = [entry("c0", ""), ...Array.from({ length: 8 }, (_, index) => entry(`c${index + 1}`))];
   assert.ok(!recordDigestSchema.safeParse({ version: 2, criteria: nine }).success, "nine criteria fail");
   assert.ok(!recordDigestSchema.safeParse({ version: 2, criteria: [entry("c0", ""), { ...entry("c1"), check: "x".repeat(121) }] }).success, "a 121-byte label fails");

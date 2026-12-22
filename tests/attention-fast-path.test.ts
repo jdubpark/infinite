@@ -2,10 +2,6 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { cleanLine, detectPrompt } from "@infinite/attention";
 
-function referenceCompact(line: string): string {
-  return line.replace(/[^a-z0-9]/gi, "").toLowerCase();
-}
-
 function referenceCleanLine(line: string): string {
   return line.replace(/^[\s│┃]+|[\s│┃]+$/g, "");
 }
@@ -47,8 +43,6 @@ test("detectPrompt handles workspace trust with varied punctuation and casing", 
     "  ❯ Yes, I TRUST this folder!",
     "    No, exit...",
   ];
-  assert.equal(referenceCompact("Yes, I TRUST this folder!"), "yesitrustthisfolder");
-  assert.equal(referenceCompact("No, exit..."), "noexit");
   const prompt = detectPrompt(screen, "claude");
   assert.ok(prompt);
   assert.equal(prompt.kind, "permission");
@@ -84,7 +78,7 @@ test("detectPrompt handles workspace trust with varied punctuation and casing", 
   assert.equal(unpinnedPrompt.pinned, false);
 });
 
-test("detectPrompt handles numbered menus, questions, code mode confirmation, yes-no, and non-prompts", () => {
+test("detectPrompt pins a dialog only at the end of the screen, and rejects near misses", () => {
   const permission = detectPrompt([
     "│ Do you want to proceed? │",
     "│ ❯ 1. Yes │",
@@ -106,25 +100,6 @@ test("detectPrompt handles numbered menus, questions, code mode confirmation, ye
   assert.equal(question.kind, "question");
   assert.equal(question.highlighted, 1);
   assert.equal(question.pinned, false);
-
-  const codeMode = detectPrompt([
-    "Code Mode (experimental)",
-    "In Code Mode, Claude writes JS.",
-    "❯ No, start without it",
-    "  Yes, turn on Code Mode",
-    "Tell us how it goes with /feedback",
-    "Enter to confirm · Esc to start without it",
-  ], "claude");
-  assert.ok(codeMode);
-  assert.equal(codeMode.kind, "permission");
-  assert.equal(codeMode.title, "Code Mode (experimental)");
-  assert.equal(codeMode.highlighted, 0);
-  assert.equal(codeMode.pinned, true);
-
-  const yesNo = detectPrompt(["Proceed with deploy? [y/N]"], "opencode");
-  assert.ok(yesNo);
-  assert.equal(yesNo.kind, "yes-no");
-  assert.equal(yesNo.title, "Proceed with deploy? [y/N]");
 
   assert.equal(detectPrompt(["Normal terminal output", "1. Not highlighted", "2. Also plain"], "claude"), null);
   assert.equal(detectPrompt(["Code Mode (experimental)", "Transcript text without options"], "claude"), null);

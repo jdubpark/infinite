@@ -1,8 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
-import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
 import { waitFor } from "./helpers.js";
 import { scriptedMissionHarness as scripted } from "./mission-harness.js";
 import { HookPayloadError, startHookServer } from "../packages/host/src/hooks.js";
@@ -69,41 +67,6 @@ test("a question report with a recommendation succeeds on a single request and n
       }
     }
   } finally { hookServer.close(); }
-
-  const rawSeen: { requestId: string; report: Record<string, unknown> }[] = [];
-  let replySpec: { headers?: Record<string, string>; body: string } = { body: "" };
-  const rawServer = createServer((request, response) => {
-    let body = "";
-    request.on("data", chunk => { body += chunk; });
-    request.on("end", () => {
-      const parsed = JSON.parse(body) as { requestId: string; report: Record<string, unknown> };
-      rawSeen.push(parsed);
-      const status = "recommendation" in parsed.report ? 400 : 204;
-      response.writeHead(status, replySpec.headers).end(status === 400 ? replySpec.body : "");
-    });
-  });
-  await new Promise<void>(resolve => rawServer.listen(0, "127.0.0.1", resolve));
-  try {
-    const rawUrl = `http://127.0.0.1:${(rawServer.address() as AddressInfo).port}/hook`;
-    const cases: { label: string; headers?: Record<string, string>; body: string; expected: RegExp }[] = [
-      { label: "bare empty-body 400", body: "", expected: /Report refused(?: or unconfirmed)? \(400\)/ },
-      { label: "headered empty-body 400", headers: { "Content-Type": "text/plain; charset=utf-8" }, body: "", expected: /Report refused(?: or unconfirmed)? \(400\)/ },
-      { label: "plain-text validation body 400", headers: { "Content-Type": "text/plain; charset=utf-8" }, body: "Invalid question: duplicate options", expected: /^Invalid question: duplicate options$/ },
-    ];
-    for (const testCase of cases) {
-      replySpec = { headers: testCase.headers, body: testCase.body };
-      for (const submit of [submitTeamReport, submitMissionReport]) {
-        rawSeen.length = 0;
-        await assert.rejects(
-          () => submit(question, makeEnv(rawUrl)),
-          caught => caught instanceof ReportError && testCase.expected.test(caught.message),
-          testCase.label,
-        );
-        assert.equal(rawSeen.length, 1, `${testCase.label}: must send exactly one request`);
-        assert.deepEqual(rawSeen[0].report, question, `${testCase.label}: must preserve recommendation`);
-      }
-    }
-  } finally { rawServer.close(); }
 });
 
 test("a subteam's recommendation reaches the coordinator, whose forwarded question keeps its own, and the owner's answer records how it compared", { timeout: 60000 }, async () => {

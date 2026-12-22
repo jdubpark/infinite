@@ -108,7 +108,6 @@ function parseUploadLease(raw: unknown): UploadLease {
 
 export interface ProjectSyncOptions {
   inspectHybridSessions?: () => Promise<HybridSessionsInspection>;
-  hasLegacyHybridWriters?: () => Promise<boolean>;
 }
 
 export interface ProjectSyncGcOptions {
@@ -119,7 +118,6 @@ export interface ProjectSyncGcOptions {
   activeReadGraceMs?: number;
   sweepBatchSize?: number;
   inspectHybridSessions?: () => Promise<HybridSessionsInspection>;
-  hasLegacyHybridWriters?: () => Promise<boolean>;
   liveHybridSessionIds?: ReadonlySet<string>;
   signal?: AbortSignal;
 }
@@ -209,14 +207,12 @@ export class ProjectSync {
   private readonly pruningProjects = new Map<string, Promise<void>>();
   private readonly pendingLeaseClear = new Set<string>();
   private readonly inspectHybridSessions?: () => Promise<HybridSessionsInspection>;
-  private readonly hasLegacyHybridWriters?: () => Promise<boolean>;
   private gcTask: Promise<void> | undefined;
   private gcController: AbortController | undefined;
   private lastScheduledGcAt = 0;
   private closed = false;
   constructor(private readonly config: Config, private readonly key: Buffer, options: ProjectSyncOptions = {}) {
     this.inspectHybridSessions = options.inspectHybridSessions;
-    this.hasLegacyHybridWriters = options.hasLegacyHybridWriters;
     for (const project of config.projects) {
       const recovery = this.queue(project.id, async () => {
         let filesystemRecovered = false;
@@ -861,7 +857,6 @@ export class ProjectSync {
     await Promise.allSettled([...this.recoveries.values()]);
     options.signal?.throwIfAborted();
     const inspectHybrid = options.inspectHybridSessions ?? this.inspectHybridSessions;
-    const legacyCheck = options.hasLegacyHybridWriters ?? this.hasLegacyHybridWriters;
     let liveHybridSessionIds: ReadonlySet<string> | undefined = options.liveHybridSessionIds;
     if (inspectHybrid) {
       let inspection: HybridSessionsInspection;
@@ -871,12 +866,6 @@ export class ProjectSync {
         return { prunedProjects: 0, prunedSessions: 0, removedRefs: 0, pool: emptyCollectResult("deferred-legacy-writer") };
       }
       liveHybridSessionIds = inspection.liveSessionIds;
-    } else if (legacyCheck) {
-      let legacyActive = true;
-      try { legacyActive = await legacyCheck(); } catch { legacyActive = true; }
-      if (legacyActive) {
-        return { prunedProjects: 0, prunedSessions: 0, removedRefs: 0, pool: emptyCollectResult("deferred-legacy-writer") };
-      }
     }
     const projectsRoot = join(this.config.stateDir, "projects");
     const sharedPoolDirectory = join(this.config.stateDir, "workspace-pool");

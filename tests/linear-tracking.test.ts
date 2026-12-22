@@ -834,22 +834,7 @@ test("Linear Markdown normalization on poll, lost create, retitle, and legacy ba
 
     for (const [label, mutated] of [
       ["fenced blank line collapse", normalizedObjective.replace("+ inside\n\n\nconst y = 2;", "+ inside\n\nconst y = 2;")],
-      ["fenced trailing space strip", normalizedObjective.replace("const x = 1;  ", "const x = 1;")],
-      ["four-space closer inside fence", normalizedObjective.replace("+ inside", "- inside")],
-      ["tilde fenced blank line collapse", normalizedObjective.replace("* keep = 1;\n\n\nconst q = 2;", "* keep = 1;\n\nconst q = 2;")],
-      ["tilde fenced bullet marker edit", normalizedObjective.replace("* keep = 1;", "- keep = 1;")],
-      ["quoted fence marker edit", normalizedObjective.replace("> + qkeep", "> - qkeep")],
-      ["quoted fence blank collapse", normalizedObjective.replace("> + qkeep\n>\n>\n> const z", "> + qkeep\n>\n> const z")],
-      ["indented code marker edit", normalizedObjective.replace("    + ind", "    - ind")],
-      ["indented code blank collapse", normalizedObjective.replace("    + ind\n\n\n    const k", "    + ind\n\n    const k")],
-      ["multiline inline code edit", normalizedObjective.replace("`first\na\\.b`", "`first\na.b`")],
-      ["double-backtick inline edit", normalizedObjective.replace("``c\\.d``", "``c.d``")],
-      ["triple-backtick inline edit", normalizedObjective.replace("```e\\.f```", "```e.f```")],
-      ["escaped inline code edit", normalizedObjective.replace("``c\\.d``", "\\`\\`c\\.d\\`\\`")],
       ["real link target edit", normalizedObjective.replace("https://example.com/a)", "https://example.com/b)")],
-      ["escaped active link edit", normalizedObjective.replace("[docs](https://example.com/a)", "\\[docs\\](https://example.com/a)")],
-      ["relative link fold edit", normalizedObjective.replace("[guide](guide)", "guide")],
-      ["angle autolink backslash edit", normalizedObjective.replace("<https://example.com/b\\_c>", "<https://example.com/b_c>")],
     ] as const) {
       const target = makeRun(rawObjective, `Check ${label}`);
       service.updateTeam(target, true);

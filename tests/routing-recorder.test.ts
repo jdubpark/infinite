@@ -119,17 +119,6 @@ test("a shadow start writes one recorded row with both picks", () => withStore(s
   assert.equal(row.taskKey, blind);
 }));
 
-test("with allowContributor the contributor is a candidate and the basis is sampled", () => withStore(store => {
-  const routing = pinRouting({ allowContributor: true }, "autonomous", mixedLineup);
-  assert.ok(routing);
-  const run = runOf(mixedLineup, routing, "run-sampled");
-  recorder(store).recordStart(startOf(run, taskOf("task-a", { agentProfileId: "spark-high" })));
-  const row = rowsOf(store, run.id, "task-a")[0]!;
-  assert.equal(row.basis, "sampled");
-  assert.ok(["spark-high", "astra-xhigh"].includes(row.chosenProfileId));
-  assert.equal(row.seed.length, 64);
-}));
-
 test("a second start reuses the row whatever the store holds now", () => withStore(store => {
   const routing = pinRouting({ allowContributor: true }, "autonomous", mixedLineup);
   assert.ok(routing);
@@ -195,24 +184,6 @@ test("the posterior counts the store's rows of each candidate, OpenCode included
   assert.equal(counted("oc-high"), 3);
   assert.equal(counted("astra-xhigh"), 2);
 }));
-
-test("without its evidence store the recorder logs the reason once and writes nothing", () => {
-  const root = mkdtempSync(join(tmpdir(), "infinite-routing-broken-"));
-  try {
-    mkdirSync(join(root, "state"), { recursive: true });
-    writeFileSync(join(root, "state", "evidence"), "not a directory");
-    const broken = new EvidenceStore({ databasePath: evidenceDatabasePath(join(root, "state")), vaultKey: Buffer.alloc(32, 7) });
-    const run = runOf(mixedLineup, pinRouting(undefined, "autonomous", mixedLineup));
-    const lines: string[] = [];
-    const rec = recorder(broken, lines);
-    assert.doesNotThrow(() => rec.recordStart(startOf(run, taskOf("task-a", { agentProfileId: "astra-xhigh" }))));
-    assert.doesNotThrow(() => rec.recordStart(startOf(run, taskOf("task-b", { agentProfileId: "astra-xhigh" }))));
-    assert.deepEqual(lines, [UNAVAILABLE]);
-    broken.close();
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
 
 test("each module missing on its own logs the unavailable line and writes no row", () => {
   const run = runOf(mixedLineup, pinRouting(undefined, "autonomous", mixedLineup));

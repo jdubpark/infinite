@@ -61,7 +61,6 @@ export interface KnowledgeBehavior {
   coverage: string[]; runs: BehaviorRun[];
 }
 export interface BehaviorList { schemaVersion: 1; behaviors: KnowledgeBehavior[]; coverage: string[] }
-export interface BehaviorMutation { requestId: string; revision: number }
 export interface BehaviorSuite {
   schemaVersion: 1; files: { path: string; content: string }[]; coverage: string[];
 }

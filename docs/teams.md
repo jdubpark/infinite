@@ -1553,8 +1553,6 @@ The unit is the pair: both orderings of one resolved and one unresolved trial.
 
 The state is `ok` when `counted` is at least 30 and `lowerBound` is at least 0.60. Otherwise it is `not-ok`. A completed calibration is valid for 60 days from its completion. The calibration **in force** for a judge is the newest completed `ok` calibration with the same identity key, the current profile epoch, the current prompt version, and a validity that has not ended. A calibration that does not match is not in force, and a completed `not-ok` calibration never is.
 
-`judgeWeight(accuracy)` is `max(0, 2 x accuracy - 1)`. It is defined and tested, and nothing calls it in phase 1.
-
 #### Failures and retries
 
 Every non-void ending decides its ordering. A judge that cannot answer is a judge failure, so a `no-result`, `question`, `blocked`, `permission`, `stalled`, `changed`, `mismatch`, or `timeout` ending scores the pair incorrect, with no retry. A `judged` ending with `tie` is also incorrect.

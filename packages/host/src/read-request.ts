@@ -403,11 +403,3 @@ function issueText(issue: RequestIssue, subject: string): [string, string] {
       return [`${subject} is not valid.`, "Check it against the read request schema."];
   }
 }
-
-export function refusalText(errors: ReadRequestError[]): string {
-  const lines = errors.map(item => `- ${item.path}: ${item.message} Fix: ${item.fix}`);
-  return [
-    ...lines,
-    "The request was not recorded. This is not a denial: correct the request and report again in this same session.",
-  ].join("\n");
-}

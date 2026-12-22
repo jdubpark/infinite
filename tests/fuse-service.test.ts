@@ -386,16 +386,22 @@ test("a project added while the host runs is in the view", () => {
   } finally { r.close(); }
 });
 
-test("the host limit spans projects", () => {
-  const r = rig({ project: { launchesPerHour: 50 } });
+test("the host limit spans projects and wins over an open project", () => {
+  const r = rig({ project: { launchesPerHour: 27 } });
   try {
     const fuse = service(r);
-    for (const [projectId, count] of [["a", 27], ["b", 27], ["c", 26]] as const) {
+    for (const [projectId, count] of [["a", 27], ["b", 27], ["c", 25]] as const) {
       for (let i = 0; i < count; i++) assert.equal(fuse.admit(launch(`${projectId}${i}`, projectId)).ok, true);
     }
-    const host = fuse.check({ projectId: "d" });
-    assertOpen(host);
-    assert.equal(host.scope, "host");
+    const project = fuse.check({ projectId: "a" });
+    assertOpen(project);
+    assert.equal(project.scope, "project");
+    assert.equal(fuse.admit(launch("c25", "c")).ok, true);
+    for (const projectId of ["a", "d"]) {
+      const host = fuse.check({ projectId });
+      assertOpen(host);
+      assert.equal(host.scope, "host");
+    }
   } finally {
     r.close();
   }

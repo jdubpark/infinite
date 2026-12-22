@@ -81,6 +81,10 @@ test("RepoEnrollmentService rejects malformed sealed store payloads with exact e
       { version: 1, projects: {}, requests: { r1: null } },
       { version: 1, projects: {}, requests: { r1: { fingerprint: 1, projectId: "example", path: realProject, response: {} } } },
       { version: 1, projects: {}, requests: { r1: { fingerprint: "abc", projectId: "example", path: realProject, response: [] } } },
+      JSON.parse(`{"version":1,"projects":{"__proto__":{"path":${JSON.stringify(realProject)},"team":{},"revision":1}},"requests":{}}`),
+      JSON.parse(`{"version":1,"projects":{},"requests":{"constructor":{"fingerprint":"f","projectId":"example","path":${JSON.stringify(realProject)},"response":{}}}}`),
+      { version: 1, projects: { example: { path: realProject, team: {}, revision: 1, linear: "bad" } }, requests: {} },
+      { version: 1, projects: { example: { path: realProject, team: {}, revision: 1, source: 123 } }, requests: {} },
     ]) {
       writeSealed(file, key, "repo-enrollments", payload);
       assert.throws(() => new RepoEnrollmentService(makeConfig(), key), {
@@ -194,41 +198,6 @@ test("ProviderLimits drops malformed entries while keeping valid ones", () => {
     assert.deepEqual(sanitized.active(new Date("2026-10-18T10:05:00.000Z")), []);
     assert.equal(sanitized.history(new Date("2026-10-18T10:05:00.000Z")).length, 1);
     assert.equal(sanitized.history(new Date("2026-10-18T10:05:00.000Z"))[0]?.sessionId, "s-h");
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("RepoEnrollmentService rejects unsafe prototype keys and malformed optional linear or source fields", () => {
-  const dir = mkdtempSync(join(tmpdir(), "inf-vb-enroll-proto-"));
-  const repoDir = join(dir, "repo");
-  mkdirSync(repoDir, { recursive: true });
-  const key = randomBytes(32);
-  const file = join(dir, "repo-enrollments.sealed");
-  const config = {
-    stateDir: dir,
-    runDir: join(dir, "run"),
-    socketDir: join(dir, "sock"),
-    keyFile: join(dir, "key"),
-    projects: [{ id: "proj-1", name: "Repo", path: repoDir }],
-  } as unknown as Config;
-
-  try {
-    const protoProjects = JSON.parse(
-      `{"version":1,"projects":{"__proto__":{"path":"${repoDir}","team":{},"revision":1}},"requests":{}}`,
-    );
-    const protoRequests = JSON.parse(
-      `{"version":1,"projects":{},"requests":{"constructor":{"fingerprint":"f","projectId":"proj-1","path":"${repoDir}","response":{}}}}`,
-    );
-    const badLinear = { version: 1, projects: { "proj-1": { path: repoDir, team: {}, revision: 1, linear: "bad" } }, requests: {} };
-    const badSource = { version: 1, projects: { "proj-1": { path: repoDir, team: {}, revision: 1, source: 123 } }, requests: {} };
-
-    for (const bad of [protoProjects, protoRequests, badLinear, badSource]) {
-      writeSealed(file, key, "repo-enrollments", bad);
-      assert.throws(() => new RepoEnrollmentService(config, key), {
-        message: "Unsupported repository enrollment store",
-      });
-    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

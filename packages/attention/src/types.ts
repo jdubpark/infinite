@@ -42,7 +42,6 @@ export type Signal =
   | { kind: "notice"; type: string; message?: string; title?: string; promptId?: number; detail?: string }
   | { kind: "provider-limit"; limit: "usage" | "credits"; confidence: "single-source" | "corroborated"; resetsAt?: string; message: string }
   | { kind: "error"; message: string; where: "provider" | "hooks" | "host" };
-export type SignalKind = Signal["kind"];
 
 export type SignalData = Signal & {
   source: SignalSource;

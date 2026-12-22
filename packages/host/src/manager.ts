@@ -103,6 +103,18 @@ export function projectCwd(projectPath: string, cwd?: string): string {
   return directory;
 }
 export { publicAttention, withDefaultAttention };
+const validAssignment = (value: unknown): value is TeamMemberAssignment => {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const candidate = value as Partial<TeamAssignment>;
+  return typeof candidate.runId === "string" && typeof candidate.memberId === "string" &&
+    Number.isInteger(candidate.revision) &&
+    ["permission-coordinator", "project-manager", "scout", "implementer", "integrator", "reviewer", "delivery", "intent-checker", "evaluator", "judge"].includes(candidate.role ?? "") &&
+    (candidate.taskId === undefined || typeof candidate.taskId === "string");
+};
+const sameAssignment = (left: TeamAssignment | undefined, right: TeamAssignment) =>
+  Boolean(left && left.runId === right.runId && left.memberId === right.memberId &&
+    left.revision === right.revision && left.role === right.role && left.taskId === right.taskId);
+
 export class Manager {
   private contexts?: ProjectContexts;
   get projectContexts() { return this.contexts ??= new ProjectContexts(this.config, this.key); }
@@ -525,17 +537,6 @@ export class Manager {
   ): Promise<Receipt> {
     const session = this.meta(sessionId).session;
     const stored = session.team;
-    const validAssignment = (value: unknown): value is TeamAssignment => {
-      if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-      const candidate = value as Partial<TeamAssignment>;
-      return typeof candidate.runId === "string" && typeof candidate.memberId === "string" &&
-        Number.isInteger(candidate.revision) &&
-        ["permission-coordinator", "project-manager", "scout", "implementer", "integrator", "reviewer", "delivery", "intent-checker", "evaluator", "judge"].includes(candidate.role ?? "") &&
-        (candidate.taskId === undefined || typeof candidate.taskId === "string");
-    };
-    const sameAssignment = (left: TeamAssignment | undefined, right: TeamAssignment) =>
-      Boolean(left && left.runId === right.runId && left.memberId === right.memberId &&
-        left.revision === right.revision && left.role === right.role && left.taskId === right.taskId);
     if (!validAssignment(team) || !/^[a-f0-9-]{36}$/i.test(requestId) || !expected ||
         !Number.isInteger(expected.promptId) || expected.promptId < 1 ||
         !/^[a-f0-9]{64}$/i.test(expected.promptHash) || !/^[a-f0-9]{64}$/i.test(expected.evidenceHash) ||
@@ -654,17 +655,6 @@ export class Manager {
   ): Promise<Receipt & { result?: import("@infinite/attention").AnswerResult }> {
     const session = this.meta(sessionId).session;
     const stored = session.team;
-    const validAssignment = (value: unknown): value is TeamMemberAssignment => {
-      if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-      const candidate = value as Partial<TeamAssignment>;
-      return typeof candidate.runId === "string" && typeof candidate.memberId === "string" &&
-        Number.isInteger(candidate.revision) &&
-        ["permission-coordinator", "project-manager", "scout", "implementer", "integrator", "reviewer", "delivery", "intent-checker", "evaluator", "judge"].includes(candidate.role ?? "") &&
-        (candidate.taskId === undefined || typeof candidate.taskId === "string");
-    };
-    const sameAssignment = (left: TeamAssignment | undefined, right: TeamAssignment) =>
-      Boolean(left && left.runId === right.runId && left.memberId === right.memberId &&
-        left.revision === right.revision && left.role === right.role && left.taskId === right.taskId);
     if (!validAssignment(team) || !validAssignment(stored) || !sameAssignment(stored, team) || decision.revision !== stored.revision ||
         decision.targetMemberId !== stored.memberId || decision.targetSessionId !== sessionId ||
         requestId !== decision.answerRequestId)

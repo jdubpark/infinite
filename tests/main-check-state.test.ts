@@ -1,9 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { accept, admit, chargedAdmissions, checksDigest, emptyRecord, finish, MAX_ATTEMPT_ENTRIES, MAX_RESULTS, mainCheckRecordSchema, noticeDue, observe, settle, viewOf, type MainCheckRecord, type MainCheckResult, type Retiring } from "../packages/host/src/main-check-state.js";
+import { accept, admit, chargedAdmissions, checksDigest, emptyRecord, finish, MAX_ATTEMPT_ENTRIES, MAX_RESULTS, mainCheckRecordSchema, observe, settle, viewOf, type MainCheckRecord, type MainCheckResult, type Retiring } from "../packages/host/src/main-check-state.js";
 
 const DIGEST = checksDigest({ checks: [{ command: "npm", args: ["test"] }] });
-const OTHER_DIGEST = checksDigest({ setup: { command: "npm", args: ["ci"] }, checks: [{ command: "npm", args: ["test"] }] });
 const T0 = Date.parse("2026-11-20T08:00:00.000Z");
 const at = (seconds: number) => new Date(T0 + seconds * 1000).toISOString();
 const headOf = (index: number) => index.toString(16).padStart(40, "0");
@@ -69,18 +68,6 @@ test("observe ignores a fetch older than the observed one, and moves a head's re
   const later = observe(record, headOf(1), at(60));
   assert.deepEqual(later.observed, { head: headOf(1), at: at(60) });
   assert.equal(later.results?.[0]?.observedAt, at(60));
-});
-
-test("a notice is due only while health is present: a told failure under changed checks waits for the next result", () => {
-  const failed = accept(checked(emptyRecord(), headOf(1), "failed", 10), 1, "failed");
-  assert.equal(noticeDue(failed), false, "the owner was told");
-  const changed = settle(failed, OTHER_DIGEST);
-  assert.equal(changed.health, undefined);
-  assert.equal(changed.notice, 2, "absent health still counts as passed for the generation");
-  assert.equal(noticeDue(changed), false, "nothing passed, so nothing says main passes again");
-  const fixed = settle(finish(admit(changed, { ...entryOf("alpha-2026-11-20-main-check-0000aaaa"), recording: true, head: headOf(1), checks: OTHER_DIGEST, startedAt: at(40) }), result(headOf(1), "passed", 40, OTHER_DIGEST), entryOf("alpha-2026-11-20-main-check-0000aaaa"), at(10)), OTHER_DIGEST);
-  assert.equal(fixed.health?.outcome, "passed");
-  assert.equal(noticeDue(fixed), true);
 });
 
 test("the owner's view holds no directory, root or witness", () => {

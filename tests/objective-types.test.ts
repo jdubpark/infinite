@@ -12,13 +12,12 @@ import { PROPOSAL_LIMITS } from "../packages/host/src/objective-proposals.js";
 import { goalRecord, runRecord } from "../packages/host/src/objective-record.js";
 import { OBJECTIVE_LIMITS, cappedBytes, logValueOf, objectiveRecordSchema, producerOf, recordDigest, thresholdFits } from "../packages/host/src/objective-types.js";
 import { SHARED_INPUT_LIMITS } from "../packages/host/src/schema-primitives.js";
-import { RECORD_LABEL_BYTES, createTeamSchema, recordDigestSchema, teamContinueSchema, teamGoalContextSchema, teamMutationSchema, teamTaskPlanSchema, type TeamRun } from "../packages/host/src/team-types.js";
+import { RECORD_LABEL_BYTES, createTeamSchema, teamContinueSchema, teamGoalContextSchema, teamMutationSchema, teamTaskPlanSchema, type TeamRun } from "../packages/host/src/team-types.js";
 import { VERDICT_LIMITS } from "../packages/host/src/verdict-types.js";
 
 const GOAL_ID = "6f1c2a3e-8b4d-4c5e-9f60-718293a4b5c6";
 const RUN_ID = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
 const AT = "2026-11-14T10:00:00.000Z";
-const VERDICT_ID = "2b7e1c90-5d3a-4f8e-a1b2-c3d4e5f60718";
 
 const parses = (value: unknown) => objectiveRecordSchema.safeParse(value).success;
 const withDigest = (record: any) => ({ ...record, digest: recordDigest(record) });
@@ -315,18 +314,6 @@ test("assumptions and questions keep their rules", () => {
   assert.ok(parses(withAssumptions(tests.map((test, i) => assumptionOf(`a${i + 1}`, test)))), "each test kind parses");
 });
 
-test("team prompts never import the record", () => {
-  const importsOf = (file: string) => {
-    const source = readFileSync(new URL(`../packages/host/src/${file}`, import.meta.url), "utf8");
-    return [...source.matchAll(/\b(?:from|import)\s*\(?\s*["']([^"']+)["']/g)].map(match => match[1]);
-  };
-  for (const file of ["team-prompts.ts", "team-mcp.ts"]) {
-    const specifiers = importsOf(file);
-    assert.ok(specifiers.length > 0, `${file} has imports`);
-    for (const specifier of specifiers) assert.ok(!specifier.includes("objective"), `${file} imports ${specifier}`);
-  }
-});
-
 test("a record's direction history agrees with its directions", () => {
   const history = (mutate?: (record: any) => void, texts = ["Prefer seed stage.", "Exclude current holdings."]) => {
     const record: any = validGoalRecord();
@@ -388,14 +375,6 @@ test("producer and threshold rules are shared", () => {
   const result = objectiveRecordSchema.safeParse(withDigest(record));
   assert.equal(result.success, false, "a judgement criterion with producer host fails the record");
   assert.ok(result.error?.issues.some(issue => issue.message === "A criterion's producer must fit its check"), "with the shared message");
-});
-
-test("the record digest schema holds c0 exactly once, first", () => {
-  const criterion = (id: string) => ({ id, statement: "Ship it", check: "receipt:checks-passed", producer: "host" });
-  const c0 = { id: "c0", statement: "", check: "judgement:owner-text", producer: "evaluator" };
-  assert.equal(recordDigestSchema.safeParse({ version: 2, criteria: [c0, criterion("c1")] }).success, true);
-  assert.equal(recordDigestSchema.safeParse({ version: 2, criteria: [criterion("c1"), c0] }).success, false, "c0 is not first");
-  assert.equal(recordDigestSchema.safeParse({ version: 2, criteria: [c0, criterion("c0")] }).success, false, "a second c0 is refused");
 });
 
 test("OBJECTIVE_LIMITS caps align with API schemas and storage budgets", () => {

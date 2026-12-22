@@ -223,6 +223,7 @@ test("the list is newest first and capped at 20", async () => {
     const listed = await call(r, "GET", "/api/duels/judges", "owner");
     assert.equal(listed.body.calibrations.length, 20);
     assert.equal(listed.body.calibrations[0].createdAt, new Date(Date.parse(T0) + 21 * 60_000).toISOString());
+    assert.equal(listed.body.calibrations[19].createdAt, new Date(Date.parse(T0) + 2 * 60_000).toISOString());
   } finally {
     await r.close();
   }

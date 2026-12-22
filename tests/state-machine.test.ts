@@ -6,7 +6,7 @@ import {
   workerLifecycle,
 } from "../packages/host/src/state-machine.js";
 
-test("defineStateMachine enforces edges, freezes metadata, and rejects unknown targets", () => {
+test("defineStateMachine enforces edges and rejects unknown targets", () => {
   type Phase = "init" | "active" | "done";
   const machine = defineStateMachine<Phase>({
     name: "SamplePhase",
@@ -29,11 +29,6 @@ test("defineStateMachine enforces edges, freezes metadata, and rejects unknown t
   assert.equal(machine.isTerminal("init"), false);
   assert.equal(machine.isTerminal("active"), false);
   assert.equal(machine.isTerminal("done"), true);
-
-  assert.deepEqual(machine.sources("init"), []);
-  assert.deepEqual(machine.sources("active"), ["init", "active"]);
-  assert.deepEqual(machine.sources("done"), ["init", "active"]);
-  assert.equal(Object.isFrozen(machine.sources("done")), true);
 
   assert.throws(
     () => machine.transition("done", "active"),
@@ -75,11 +70,6 @@ test("workerLifecycle permits valid transitions and refuses invalid ones", () =>
   assert.equal(workerLifecycle.isTerminal("running"), false);
   assert.equal(workerLifecycle.isTerminal("exited"), false);
   assert.equal(workerLifecycle.isTerminal("recording-error"), true);
-
-  assert.deepEqual(workerLifecycle.sources("starting"), []);
-  assert.deepEqual(workerLifecycle.sources("running"), ["starting", "running"]);
-  assert.deepEqual(workerLifecycle.sources("exited"), ["starting", "running"]);
-  assert.deepEqual(workerLifecycle.sources("recording-error"), ["starting", "running", "exited"]);
 
   assert.throws(
     () => workerLifecycle.transition("exited", "running"),

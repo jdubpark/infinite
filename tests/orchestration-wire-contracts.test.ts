@@ -17,7 +17,6 @@ import {
 import { teamReportToolInputSchema } from "../packages/host/src/team-mcp.js";
 import { terminalConnection, type TerminalControlAction } from "../packages/host/src/client-transport.js";
 import type { TerminalInput } from "@infinite/remote/protocol";
-import { parseCreateGoal } from "../packages/host/src/goal-types.js";
 import { missionCoordinatorLaunch } from "../packages/host/src/launch.js";
 import { missionLineupSchema, type Mission, type MissionLineup } from "../packages/host/src/mission-types.js";
 import { MissionService } from "../packages/host/src/missions.js";
@@ -197,26 +196,7 @@ test("live teamReportEnvelopeSchema and MCP JSON schema enforce structural deliv
   assert.equal(byVerdict.get("request-evidence")?.required?.includes("requestedPaths"), true);
 });
 
-test("Goal inputs, cycle usage, project checks, and team run fields respect their contracts", () => {
-  const standing = parseCreateGoal({
-    requestId: UUID,
-    projectId: "core",
-    title: "Keep suite green",
-    objective: "Monitor checks",
-    successCriteria: "Checks stay green",
-    standing: { shape: "objective", cadenceMinutes: 60 },
-  });
-  const finite = parseCreateGoal({
-    requestId: UUID2,
-    projectId: "core",
-    title: "Fix bug",
-    objective: "Repair parser",
-    successCriteria: "Tests pass",
-  });
-  assert.equal(standing.maxRuns, undefined);
-  assert.equal(finite.maxRuns, 3);
-  assert.throws(() => parseCreateGoal({ ...standing, maxRuns: 2 }));
-
+test("Goal cycle usage, project checks, and team run fields respect their contracts", () => {
   const totals = {
     cost: 0.04,
     tokens: { input: 120, output: 60, reasoning: 0, cacheRead: 10, cacheWrite: 5 },

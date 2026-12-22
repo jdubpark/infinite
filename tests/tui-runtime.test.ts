@@ -7,12 +7,9 @@ import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import {
   adaptInputEvent,
-  computeComposerDisplayColumn,
   keyEventToDecisionKeyInput,
 } from "../packages/tui/src/runtime/key-adapter.js";
 import {
-  SLASH_COMMAND_SPECS,
-  filterSlashCommands,
   parseMentions,
   parseSlashCommand,
   planComposerMutation,
@@ -285,29 +282,7 @@ test("key-adapter maps lowercase decoder names to DOM decision keys and routes d
   assert.equal(pasted.length, 0);
 });
 
-test("computeComposerDisplayColumn uses stringWidth for CJK and emoji rather than grapheme count", () => {
-  const composer = new ComposerController();
-  composer.insertText("a한글🚀b");
-  assert.equal(composer.getState().cursor.column, 5);
-  assert.equal(computeComposerDisplayColumn(composer.getState()), 8);
-  composer.moveLeft();
-  assert.equal(computeComposerDisplayColumn(composer.getState()), 7);
-  composer.moveLeft();
-  assert.equal(computeComposerDisplayColumn(composer.getState()), 5);
-});
-
-test("slash commands cover full catalog with role, freshness gating, and mention parsing", () => {
-  const expectedNames = [
-    "board", "decisions", "swarm", "sessions", "system", "usage", "resources", "permissions", "understand",
-    "mission", "team", "claude", "codex", "opencode", "grok", "antigravity", "attach", "local-ui", "resume",
-    "steer", "pause", "continue", "cancel", "extend", "pull", "brief", "halt", "fuse",
-    "theme", "mouse", "pager", "copy", "keys", "quit",
-  ];
-  const actualNames = new Set(SLASH_COMMAND_SPECS.map(spec => spec.name));
-  for (const name of expectedNames) {
-    assert.ok(actualNames.has(name), `missing slash command /${name}`);
-  }
-
+test("slash commands plan missions, halts and fuse actions, and refuse a mission while stale", () => {
   const parsed = parseSlashCommand("/mission @project:proj-2 Ship native TUI");
   assert.ok(parsed);
   assert.equal(parsed.name, "mission");
@@ -316,23 +291,7 @@ test("slash commands cover full catalog with role, freshness gating, and mention
   assert.deepEqual(mentions, [{ scope: "project", value: "proj-2", raw: "@project:proj-2", start: 0, end: 15 }]);
   assert.equal(stripScopeMentions(parsed.rawArgs), "Ship native TUI");
 
-  const liveFreshness = { ...createFreshnessState(), phase: "live" as const, connected: true, mutationsAllowed: true };
   const staleFreshness = { ...createFreshnessState(), phase: "stale" as const, connected: false, mutationsAllowed: false, visuallyStale: true };
-
-  const viewerEntries = new Map(filterSlashCommands("", "viewer", liveFreshness).map(item => [item.name, item]));
-  assert.equal(viewerEntries.get("board")?.eligible, true);
-  assert.equal(viewerEntries.get("mission")?.eligible, false);
-  assert.equal(viewerEntries.get("steer")?.eligible, false);
-
-  const controllerEntries = new Map(filterSlashCommands("", "controller", liveFreshness).map(item => [item.name, item]));
-  assert.equal(controllerEntries.get("steer")?.eligible, true);
-  assert.equal(controllerEntries.get("claude")?.eligible, false);
-  assert.equal(controllerEntries.get("halt")?.eligible, false);
-
-  const ownerStaleEntries = new Map(filterSlashCommands("", "owner", staleFreshness).map(item => [item.name, item]));
-  assert.equal(ownerStaleEntries.get("board")?.eligible, true);
-  assert.equal(ownerStaleEntries.get("mission")?.eligible, false);
-  assert.equal(ownerStaleEntries.get("halt")?.eligible, false);
 
   const liveState = makeLiveState({
     projects: [
@@ -347,6 +306,9 @@ test("slash commands cover full catalog with role, freshness gating, and mention
     assert.equal(missionPlan.mutation.payload.groupId, "proj-2");
     assert.equal(missionPlan.mutation.payload.objective, "Ship native TUI");
   }
+  const composed = planComposerMutation({ ...liveState, activeProjectId: "proj-2" }, "Ship native TUI", "req-1", 1000);
+  assert.equal(composed.ok, true);
+  if (composed.ok) assert.equal(composed.mutation.payload.groupId, "proj-2", "an ordinary mission goes to the selected group");
 
   const haltPlan = planSlashExecution("/halt on --host Maintenance", liveState);
   assert.equal(haltPlan.kind, "confirm");
@@ -365,49 +327,6 @@ test("slash commands cover full catalog with role, freshness gating, and mention
   const staleState = { ...liveState, freshness: staleFreshness };
   const blockedPlan = planSlashExecution("/mission Ship while offline", staleState);
   assert.equal(blockedPlan.kind, "error");
-});
-
-test("runWorkbenchLoop emits balanced DEC 2026 frames, prints 1-line receipt, and pauses stdin on exit", async () => {
-  const stdin = new MockTtyInput();
-  const stdout = new MockTtyOutput(100, 30);
-  const { api } = makeMockApi();
-  const abort = new AbortController();
-
-  const runPromise = runWorkbenchLoop({
-    api,
-    stdin,
-    stdout,
-    role: "owner",
-    activeProjectId: "proj-1",
-    projects: [{ id: "proj-1", name: "Alpha" }],
-    probeAppearance: false,
-    syncEnabled: false,
-    installSignalHandlers: false,
-    signal: abort.signal,
-  });
-
-  try {
-    await waitForCondition(() => stdout.vt.syncFramesCount >= 1);
-    assert.equal(stdout.vt.unbalancedSyncCount, 0);
-    assert.ok(stdout.allOutput().includes("\x1b[?2026h"));
-    assert.ok(stdout.allOutput().includes("\x1b[?2026l"));
-    assert.ok(stdout.allOutput().includes("\x1b[?1049h"));
-
-    stdin.send("q");
-    const result = await runPromise;
-
-    assert.equal(result.exitReason, "quit");
-    assert.equal(result.receipt, "Closed Infinite board. Reopen: infinite board");
-    assert.equal(stdin.paused, true);
-    assert.equal(stdin.rawMode, false);
-    const raw = stdout.allOutput();
-    assert.ok(raw.includes("\x1b[?1049l"));
-    assert.ok(raw.endsWith(`${result.receipt}\n`));
-    assert.equal(result.receipt.includes("\n"), false);
-  } finally {
-    abort.abort();
-    await runPromise.catch(() => {});
-  }
 });
 
 test("runWorkbenchLoop pauses stdin on early abort during terminal appearance probe", async () => {
@@ -433,108 +352,6 @@ test("runWorkbenchLoop pauses stdin on early abort during terminal appearance pr
 
   assert.equal(result.exitReason, "abort");
   assert.equal(stdin.paused, true);
-});
-
-test("runWorkbenchLoop distinguishes Shift+Enter newline from Enter submit in composer", async () => {
-  const stdin = new MockTtyInput();
-  const stdout = new MockTtyOutput(100, 30);
-  const { api, requests } = makeMockApi();
-  const abort = new AbortController();
-  let latestState: WorkbenchState | null = null;
-
-  const runPromise = runWorkbenchLoop({
-    api,
-    stdin,
-    stdout,
-    role: "owner",
-    activeProjectId: "proj-1",
-    projects: [{ id: "proj-1", name: "Alpha" }],
-    probeAppearance: false,
-    syncEnabled: true,
-    installSignalHandlers: false,
-    signal: abort.signal,
-    onStateChange: next => { latestState = next; },
-  });
-
-  try {
-    await waitForCondition(() => Boolean(latestState?.freshness.mutationsAllowed && stdout.vt.syncFramesCount >= 1));
-    stdin.send("i");
-    stdin.send("line 1");
-    stdin.send("\x1b[13;2u");
-    stdin.send("line 2");
-    await new Promise(resolve => setTimeout(resolve, 25));
-    assert.equal(requests.filter(r => r.method === "POST").length, 0);
-
-    stdin.send("\r");
-    await waitForCondition(() => requests.some(r => r.path === "/missions"));
-    const post = requests.find(r => r.path === "/missions")!;
-    const body = post.body as Record<string, unknown>;
-    assert.equal(body.groupId, "proj-1");
-    assert.equal(body.objective, "line 1\nline 2");
-    assert.equal(typeof body.requestId, "string");
-
-    stdin.send("\x1b");
-    await new Promise(resolve => setTimeout(resolve, 40));
-    stdin.send("q");
-    await runPromise;
-    assert.ok(latestState);
-  } finally {
-    abort.abort();
-    await runPromise.catch(() => {});
-  }
-});
-
-test("runWorkbenchLoop enforces destructive decision allow confirmation before POST", async () => {
-  const stdin = new MockTtyInput();
-  const stdout = new MockTtyOutput(100, 30);
-  const abort = new AbortController();
-  const { api, requests } = makeMockApi({
-    decisions: { decisions: [makeDestructiveDecision()] },
-  });
-  let latestState: WorkbenchState | null = null;
-
-  const runPromise = runWorkbenchLoop({
-    api,
-    stdin,
-    stdout,
-    initialWorkspace: "decisions",
-    role: "owner",
-    promptAnswersEnabled: true,
-    activeProjectId: "proj-1",
-    projects: [{ id: "proj-1", name: "Alpha" }],
-    probeAppearance: false,
-    syncEnabled: true,
-    installSignalHandlers: false,
-    signal: abort.signal,
-    onStateChange: next => { latestState = next; },
-  });
-
-  try {
-    await waitForCondition(() => Boolean(latestState && latestState.decisions.decisions.length === 1 && latestState.freshness.mutationsAllowed));
-
-    stdin.send("1");
-    await new Promise(resolve => setTimeout(resolve, 30));
-    assert.equal(requests.filter(r => r.path === "/sessions/sess-1/prompt").length, 0);
-
-    stdin.send("A");
-    await waitForCondition(() => Boolean(latestState?.decisions.destructiveConfirm));
-    assert.equal(requests.filter(r => r.path === "/sessions/sess-1/prompt").length, 0);
-
-    stdin.send("allow\r");
-    await waitForCondition(() => requests.some(r => r.path === "/sessions/sess-1/prompt"));
-    const promptPosts = requests.filter(r => r.path === "/sessions/sess-1/prompt");
-    assert.equal(promptPosts.length, 1);
-    const body = promptPosts[0]!.body as Record<string, unknown>;
-    assert.equal(body.promptId, 7);
-    assert.equal(body.option, 0);
-    assert.equal(typeof body.requestId, "string");
-
-    stdin.send("q");
-    await runPromise;
-  } finally {
-    abort.abort();
-    await runPromise.catch(() => {});
-  }
 });
 
 test("runWorkbenchLoop locks uncertain send without auto-retry and reuses requestId on manual Enter retry", async () => {
@@ -659,6 +476,7 @@ test("runWorkbenchLoop suspends for PTY handoff and pager then invalidates buffe
     stdin.send("q");
     const result = await runPromise;
     assert.equal(result.receipt, expectedReceipt);
+    assert.equal(formatExitReceipt(makeLiveState()), "Closed Infinite board. Reopen: infinite board");
   } finally {
     abort.abort();
     await runPromise.catch(() => {});

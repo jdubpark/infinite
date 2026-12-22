@@ -43,7 +43,6 @@ export const evalProviderBudgetSchema = z.object({
   usd: z.number().finite().min(0).max(EVAL_BUDGET_USD_MAX),
   period: z.enum(EVAL_BUDGET_PERIODS).default("day"),
 }).strict();
-export type EvalProviderBudget = z.infer<typeof evalProviderBudgetSchema>;
 
 export const evalProviderBudgetsSchema = z.partialRecord(
   z.enum(EVAL_PROVIDERS),

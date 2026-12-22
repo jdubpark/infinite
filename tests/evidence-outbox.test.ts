@@ -734,35 +734,9 @@ test("deleting a run counts every matching event when the cursor is not trusted"
   }
 });
 
-test("a blocked projector is logged once", (t) => {
+test("a cursor beyond the event sequence blocks the projector and is logged once", (t) => {
   const f = fixture();
   const warn = t.mock.method(console, "warn", () => undefined);
-  let store: EvidenceStore | undefined;
-  try {
-    store = open(f);
-    store.register(probeModule());
-    const outbox = new EventOutbox(store);
-    outbox.registerProjector({ name: "p-once", module: "probe", kinds: ["task.integrated"], project: () => undefined });
-    assert.deepEqual(outbox.flush([ev("k-once", "task.integrated")]), { stored: true, refused: 0 });
-    store.write(tx => tx.run("UPDATE projector_cursors SET seq = 100 WHERE name = 'p-once'"));
-    warn.mock.resetCalls();
-    for (let i = 0; i < 3; i += 1) {
-      assert.deepEqual(outbox.advance(), {
-        projected: 0,
-        pending: true,
-        blocked: [{ name: "p-once", reason: "cursor-ahead" }],
-      });
-    }
-    assert.equal(warn.mock.callCount(), 1);
-    assert.equal(String(warn.mock.calls[0].arguments[0]).includes("p-once"), true);
-  } finally {
-    store?.close();
-    f.close();
-  }
-});
-
-test("a cursor beyond the event sequence blocks the projector", () => {
-  const f = fixture();
   let store: EvidenceStore | undefined;
   try {
     store = open(f);
@@ -781,11 +755,16 @@ test("a cursor beyond the event sequence blocks the projector", () => {
     assert.deepEqual(outbox.flush([ev("k-1", "task.integrated")]), { stored: true, refused: 0 });
     assert.equal(calls, 1);
     store.write(tx => tx.run("UPDATE projector_cursors SET seq = 100 WHERE name = 'p-ahead'"));
-    assert.deepEqual(outbox.advance(), {
-      projected: 0,
-      pending: true,
-      blocked: [{ name: "p-ahead", reason: "cursor-ahead" }],
-    });
+    warn.mock.resetCalls();
+    for (let i = 0; i < 3; i += 1) {
+      assert.deepEqual(outbox.advance(), {
+        projected: 0,
+        pending: true,
+        blocked: [{ name: "p-ahead", reason: "cursor-ahead" }],
+      });
+    }
+    assert.equal(warn.mock.callCount(), 1);
+    assert.equal(String(warn.mock.calls[0].arguments[0]).includes("p-ahead"), true);
     assert.equal(calls, 1);
     store.close();
     store = undefined;
@@ -986,30 +965,7 @@ test("the event check matches appendEvent", () => {
       );
     }
 
-    const valid = ev("k-valid", "run.created", { data: { note: "kept" }, memberId: "member-1", taskId: "task-1" });
-    assert.equal(eventProblem(valid), undefined);
-    store.write(tx => {
-      store?.appendEvent(tx, valid);
-    });
-    const readBack = storedEvents(store).find(e => e.key === "k-valid");
-    assert.equal(readBack?.kind, "run.created");
-    assert.deepEqual(readBack?.data, { note: "kept" });
-    assert.equal(readBack?.memberId, "member-1");
-    assert.equal(readBack?.taskId, "task-1");
-
-    let reads = 0;
-    const counted: Record<string, unknown> = {};
-    Object.defineProperty(counted, "value", {
-      enumerable: true,
-      get() {
-        reads += 1;
-        return reads;
-      },
-    });
-    store.write(tx => {
-      store?.appendEvent(tx, ev("k-count", "run.created", { data: counted }));
-    });
-    assert.equal(storedEvents(store).find(e => e.key === "k-count")?.data.value, 2);
+    assert.equal(eventProblem(ev("k-valid", "run.created", { data: { note: "kept" }, memberId: "member-1", taskId: "task-1" })), undefined);
   } finally {
     store?.close();
     f.close();

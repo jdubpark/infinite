@@ -7,12 +7,11 @@ import { join } from "node:path";
 import express from "express";
 import { EvidenceStore, evidenceDatabasePath } from "../packages/host/src/evidence/store.js";
 import { EventOutbox } from "../packages/host/src/evidence/outbox.js";
-import { EvidenceError, type RunEvent } from "../packages/host/src/evidence/types.js";
+import type { RunEvent } from "../packages/host/src/evidence/types.js";
 import { computeInterruptedTaskMetrics, type InterruptedTaskReport } from "../packages/host/src/interrupted-task-metrics.js";
 import { formatInterruptedTaskReport, handleUsageInterruptedCommand } from "../packages/host/src/repair-metrics-cli.js";
 import { registerInterruptedTaskMetricsRoute } from "../packages/host/src/repair-metrics-routes.js";
 import type { TeamContinuation, TeamMember, TeamRun, TeamTask } from "../packages/host/src/team-types.js";
-import { TeamService } from "../packages/host/src/teams.js";
 import { prepareMemberWorkspace } from "../packages/host/src/team-workspace.js";
 import { schedulerFixture } from "./fixtures/team-scheduler.js";
 import { mixedLineup } from "./team-fixture.js";
@@ -417,76 +416,6 @@ test("filters by windowDays and projectId and computes triggerMet at threshold 1
   assert.equal(report.blocksCounted, 1);
 });
 
-test("GET /api/usage/interrupted-tasks validates query and maps unavailable evidence store to 503", async () => {
-  const run = makeRun({
-    id: "run-route",
-    projectId: "proj-http",
-    status: "blocked",
-    blockCode: "agent-question",
-    tasks: [makeTask("t0", "running"), makeTask("t1", "pending")],
-    members: [makeMember({ runId: "run-route", memberId: "m0", role: "implementer", revision: 1, taskId: "t0" })],
-  });
-  const app = express();
-  let evidenceDown = false;
-  registerInterruptedTaskMetricsRoute(app, {
-    runs: () => [run],
-    events: () => {
-      if (evidenceDown) throw new EvidenceError("unavailable", "down");
-      return [
-        makeEvent({
-          runId: "run-route",
-          revision: 1,
-          at: "2026-11-25T10:00:00.000Z",
-          kind: "run.blocked",
-          data: { v: 1, code: "agent-question", sourceMemberId: "m0" },
-        }),
-      ];
-    },
-    now: () => NOW_MS,
-  });
-  app.use((_error: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
-    return void res.status(400).json({ error: "Invalid request" });
-  });
-
-  const server = app.listen(0, "127.0.0.1");
-  await new Promise<void>(resolve => server.once("listening", resolve));
-  const port = (server.address() as { port: number }).port;
-  try {
-    const ok = await fetch(`http://127.0.0.1:${port}/api/usage/interrupted-tasks?project=proj-http&days=7`);
-    assert.equal(ok.status, 200);
-    const body = await ok.json() as InterruptedTaskReport;
-    assert.equal(body.windowDays, 7);
-    assert.equal(body.projectId, "proj-http");
-    assert.equal(body.interruptedTasksTotal, 1);
-
-    assert.equal((await fetch(`http://127.0.0.1:${port}/api/usage/interrupted-tasks?project=INVALID`)).status, 400);
-    assert.equal((await fetch(`http://127.0.0.1:${port}/api/usage/interrupted-tasks?days=0`)).status, 400);
-    assert.equal((await fetch(`http://127.0.0.1:${port}/api/usage/interrupted-tasks?days=367`)).status, 400);
-    assert.equal((await fetch(`http://127.0.0.1:${port}/api/usage/interrupted-tasks?extra=1`)).status, 400);
-
-    evidenceDown = true;
-    const down = await fetch(`http://127.0.0.1:${port}/api/usage/interrupted-tasks`);
-    assert.equal(down.status, 503);
-    assert.deepEqual(await down.json(), { code: "evidence-unavailable", error: "The evidence store is unavailable." });
-  } finally {
-    await new Promise<void>(resolve => server.close(() => resolve()));
-  }
-
-  const missingEventsApp = express();
-  registerInterruptedTaskMetricsRoute(missingEventsApp, {
-    runs: () => [],
-  });
-  const missingServer = missingEventsApp.listen(0, "127.0.0.1");
-  await new Promise<void>(resolve => missingServer.once("listening", resolve));
-  const missingPort = (missingServer.address() as { port: number }).port;
-  try {
-    const down = await fetch(`http://127.0.0.1:${missingPort}/api/usage/interrupted-tasks`);
-    assert.equal(down.status, 503);
-  } finally {
-    await new Promise<void>(resolve => missingServer.close(() => resolve()));
-  }
-});
-
 test("CLI formatter and handleUsageInterruptedCommand format summary, unknowns, and JSON", async () => {
   const sampleReport: InterruptedTaskReport = {
     windowDays: 14,
@@ -768,70 +697,7 @@ test("counts unattributed blocked runs with empty tasks and rev > 1 missing cont
   assert.equal(report.samples.find(sample => sample.runId === "run-rev2-empty-continuations")?.unknownReason, "missing-continuation-snapshot");
 });
 
-test("counts earlier automatic-recovery and later run.blocked on the same run once each without double-counting", () => {
-  const run = makeRun({
-    id: "run-rec-then-blk",
-    revision: 2,
-    status: "blocked",
-    blockCode: "agent-blocked",
-    updatedAt: "2026-11-25T11:00:00.000Z",
-    continuations: [
-      {
-        revision: 1,
-        requestId: "req-1",
-        at: "2026-11-25T10:00:00.000Z",
-        reason: "Automatic PM recovery after agent-question: Pick API",
-        headCommit: COMMIT_A,
-        tasks: [
-          makeTask("t1", "running", [], 1),
-          makeTask("t2", "pending", [], 1),
-          makeTask("t3", "pending", ["t1"], 1),
-        ],
-      },
-    ],
-    tasks: [
-      makeTask("t1", "integrated", [], 2),
-      makeTask("t2", "running", [], 2),
-      makeTask("t4", "pending", [], 2),
-    ],
-    members: [
-      makeMember({ runId: "run-rec-then-blk", memberId: "m1", role: "implementer", revision: 1, taskId: "t1" }),
-      makeMember({ runId: "run-rec-then-blk", memberId: "m2", role: "implementer", revision: 2, taskId: "t2" }),
-    ],
-  });
-  const events: RunEvent[] = [
-    makeEvent({
-      seq: 1,
-      runId: "run-rec-then-blk",
-      revision: 2,
-      at: "2026-11-25T10:00:00.000Z",
-      kind: "run.revision-advanced",
-      data: { v: 1, cause: "automatic-recovery", fromRevision: 1, baseChanged: false, sourceCode: "agent-question", sourceMemberId: "m1" },
-    }),
-    makeEvent({
-      seq: 2,
-      runId: "run-rec-then-blk",
-      revision: 2,
-      at: "2026-11-25T11:00:00.000Z",
-      kind: "run.blocked",
-      data: { v: 1, code: "agent-blocked", sourceMemberId: "m2" },
-    }),
-  ];
-
-  const report = computeInterruptedTaskMetrics([run], () => events, { now: NOW_MS });
-  assert.equal(report.recoveriesCounted, 1);
-  assert.equal(report.blocksCounted, 1);
-  assert.equal(report.unknownRecoveries, 0);
-  assert.equal(report.unknownBlocks, 0);
-  assert.equal(report.interruptedTasksTotal, 2);
-  assert.deepEqual(report.bySourceCode, { "agent-question": 1, "agent-blocked": 1 });
-  assert.deepEqual(report.samples.map(sample => ({ kind: sample.kind, revision: sample.revision, interruptedCount: sample.interruptedCount })), [
-    { kind: "block", revision: 2, interruptedCount: 1 },
-    { kind: "recovery", revision: 1, interruptedCount: 1 },
-  ]);
-});
-
-test("GET /api/usage/interrupted-tasks paginates real EvidenceStore events independently of usage readable()", async () => {
+test("GET /api/usage/interrupted-tasks checks its query and paginates real EvidenceStore events independently of usage readable()", async () => {
   const dir = mkdtempSync(join(tmpdir(), "inf-interrupted-store-"));
   const store = new EvidenceStore({ databasePath: evidenceDatabasePath(dir), vaultKey: randomBytes(32) });
   try {
@@ -894,6 +760,7 @@ test("GET /api/usage/interrupted-tasks paginates real EvidenceStore events indep
       evidence: store,
       now: () => NOW_MS,
     });
+    app.use((_error: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => void res.status(400).json({ error: "Invalid request" }));
     const server = app.listen(0, "127.0.0.1");
     await new Promise<void>(resolve => server.once("listening", resolve));
     const port = (server.address() as { port: number }).port;
@@ -905,6 +772,15 @@ test("GET /api/usage/interrupted-tasks paginates real EvidenceStore events indep
       assert.equal(body.blocksCounted, 1);
       assert.equal(body.interruptedTasksTotal, 2);
       assert.deepEqual(body.bySourceCode, { "agent-question": 1, "agent-blocked": 1 });
+      assert.deepEqual([body.unknownRecoveries, body.unknownBlocks], [0, 0]);
+      assert.deepEqual(body.samples.map(sample => ({ kind: sample.kind, revision: sample.revision, interruptedCount: sample.interruptedCount })), [
+        { kind: "block", revision: 2, interruptedCount: 1 },
+        { kind: "recovery", revision: 1, interruptedCount: 1 },
+      ]);
+      const week = await (await fetch(`http://127.0.0.1:${port}/api/usage/interrupted-tasks?project=proj-store&days=7`)).json() as InterruptedTaskReport;
+      assert.deepEqual([week.projectId, week.windowDays], ["proj-store", 7]);
+      for (const query of ["project=INVALID", "days=0", "days=367", "extra=1"])
+        assert.equal((await fetch(`http://127.0.0.1:${port}/api/usage/interrupted-tasks?${query}`)).status, 400, query);
 
       store.close();
       const down = await fetch(`http://127.0.0.1:${port}/api/usage/interrupted-tasks`);

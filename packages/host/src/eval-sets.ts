@@ -2,7 +2,6 @@ import type { EvidenceDb, EvidenceTx } from "./evidence/types.js";
 import type { EvalOrigin, PromptOrigin } from "./eval-types.js";
 
 export const HOLDOUT_THRESHOLD = 1_288_490_189;
-export const HOLDOUT_CONFIRMS_MAX = 5;
 export const HOLDOUT_DAYS_MAX = 120;
 export const CONFIRM_TASKS_MIN = 15;
 export const ROTATION_BATCH = 100;

@@ -30,6 +30,11 @@ test("each session gets the grant its role allows", () => {
     { sub: "team:delivery", repo: repository, ops: ["fetch", "push", "pr", "merge"], refs: ["refs/heads/infinite/team-abc"] });
   assert.deepEqual(sessionGithubScope({ kind: "team", role: "delivery", repository, delivery: delivery("pr") }),
     { sub: "team:delivery", repo: repository, ops: ["fetch", "push", "pr"], refs: ["refs/heads/infinite/team-abc"] });
+  assert.deepEqual(sessionGithubScope({ kind: "team", role: "scout", repository }), { sub: "team:scout", repo: repository, ops: ["fetch"] });
+  for (const role of ["intent-checker", "evaluator"] as const) {
+    assert.equal(sessionGithubScope({ kind: "team", role, repository }), undefined);
+    assert.equal(sessionGithubScope({ kind: "team", role, repository, delivery: delivery("merge") }), undefined);
+  }
   assert.equal(sessionGithubScope({ kind: "team", role: "mission-coordinator", repository }), undefined);
   assert.equal(sessionGithubScope({ kind: "team", role: "permission-coordinator", repository, delivery: delivery("merge") }), undefined);
   assert.equal(sessionGithubScope({ kind: "team", role: "implementer" }), undefined);

@@ -198,32 +198,6 @@ test("a line becomes a legacy row", () => {
   }
 });
 
-test("the plan imports, repeats, and refuses by id", () => {
-  const A = line();
-  const empty = planLegacyBatch([A], { lines: new Map(), rows: new Map() }, ctx);
-  assert.deepEqual(empty.outcomes, ["imported"]);
-  assert.equal(empty.effects.length, 1);
-  assert.equal(empty.effects[0]?.kind, "insert");
-  assert.equal(empty.effects[0]?.ref, ref(LINE_ID));
-  assert.equal(empty.removed, 0);
-  assert.equal(empty.newLines, 1);
-
-  const same: LegacyLineState = { state: "imported", lineHash: legacyLineHash(A), recordedAt: RECORDED };
-  const repeated = planLegacyBatch([A], { lines: new Map([[ref(LINE_ID), same]]), rows: new Map() }, ctx);
-  assert.deepEqual(repeated.outcomes, ["repeated"]);
-  assert.deepEqual(repeated.effects, []);
-
-  const other: LegacyLineState = { ...same, lineHash: "0".repeat(64) };
-  const changed = planLegacyBatch([A], { lines: new Map([[ref(LINE_ID), other]]), rows: new Map() }, ctx);
-  assert.deepEqual(changed.outcomes, ["changed"]);
-  assert.deepEqual(changed.effects, []);
-
-  const collision = new Map([[legacyOutcomeId(ref(LINE_ID)), "production"]]);
-  const conflict = planLegacyBatch([A], { lines: new Map(), rows: collision }, ctx);
-  assert.deepEqual(conflict.outcomes, ["conflict"]);
-  assert.deepEqual(conflict.effects, []);
-});
-
 test("a superseded line is dropped in either order", () => {
   const A = line({ id: "op-2026-10-01-a" });
   const B = line({ id: "op-2026-10-01-b", supersedes: "op-2026-10-01-a", attempts: 2 });

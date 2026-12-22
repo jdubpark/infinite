@@ -67,6 +67,9 @@ test("catalog edits cross encrypted transport only for owners and preserve revis
     const path = "/project-groups/rehearsal/understanding";
     const before = await viewer.request<WorkspaceUnderstanding>(path);
     assert.equal(before.knowledge?.catalog.revision, 0);
+    assert.equal((await host.fetchApi(`${path}/diagrams/components:rehearsal`, "viewer")).status, 404);
+    assert.equal((await host.fetchApi(`${path}/brief?repository=rehearsal`, "viewer")).status, 404);
+    assert.equal((await host.fetchApi(`${path}/work`, "viewer")).status, 200);
     const request = { requestId: randomUUID(), revision: 0, action: "create", value: { name: "Service work", description: "Explicit project association", repositoryIds: ["rehearsal"] } };
     for (const role of ["viewer", "controller"] as const) {
       const denied = await host.fetchApi(`${path}/catalog/projects`, role, request);
@@ -256,16 +259,6 @@ test("planned requests are complete across the overview excerpt and the planned 
     assert.equal(all.length, 13);
     assert.ok(all.every(text => text.length === 12_000));
   } finally { viewer?.close(); await host.stop(); }
-});
-
-test("the diagram and brief routes answer with 404 before any observation", { timeout: 40000 }, async () => {
-  const host = await startHost();
-  try {
-    const path = await understandingPath(host);
-    assert.equal((await host.fetchApi(`${path}/diagrams/components:rehearsal`, "viewer")).status, 404);
-    assert.equal((await host.fetchApi(`${path}/brief?repository=rehearsal`, "viewer")).status, 404);
-    assert.equal((await host.fetchApi(`${path}/work`, "viewer")).status, 200);
-  } finally { await host.stop(); }
 });
 
 test("Understanding is a read-only scoped API and its source-bound brief survives API restart", { timeout: 60000 }, async () => {

@@ -154,19 +154,19 @@ test("round counts", () => {
   assert.deepEqual(roundCounts(links), { run: 4, attributed: 1, unknown: 2 });
 });
 
-test("team prompts never import the ledger", () => {
+test("team prompts never import the ledger or the objective record", () => {
   const importsOf = (file: string) => {
     const source = readFileSync(new URL(`../packages/host/src/${file}`, import.meta.url), "utf8");
     return [...source.matchAll(/\b(?:from|import)\s*\(?\s*["']([^"']+)["']/g)].map(match => match[1]);
   };
   const promptSpecifiers = importsOf("team-prompts.ts");
   assert.ok(promptSpecifiers.length > 0);
-  const promptForbidden = ["outcome-", "configuration-store", "config-identity", "evidence/", "scorecard", "eval-", "routing-", "verdict-store", "verdict-prompt"];
+  const promptForbidden = ["outcome-", "configuration-store", "config-identity", "evidence/", "scorecard", "eval-", "routing-", "verdict-store", "verdict-prompt", "objective"];
   for (const specifier of promptSpecifiers)
     for (const name of promptForbidden) assert.ok(!specifier.includes(name), `team-prompts imports ${specifier}`);
 
   const mcpSpecifiers = importsOf("team-mcp.ts");
   assert.ok(mcpSpecifiers.length > 0);
   for (const specifier of mcpSpecifiers)
-    for (const name of ["outcome-", "scorecard", "eval-", "routing-"]) assert.ok(!specifier.includes(name), `team-mcp imports ${specifier}`);
+    for (const name of ["outcome-", "scorecard", "eval-", "routing-", "objective"]) assert.ok(!specifier.includes(name), `team-mcp imports ${specifier}`);
 });

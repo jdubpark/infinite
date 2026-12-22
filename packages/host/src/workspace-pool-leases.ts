@@ -236,10 +236,6 @@ export async function inspectProcessIdentity(identity: PoolProcessIdentity): Pro
   return "alive";
 }
 
-export async function isProcessIdentityAlive(identity: PoolProcessIdentity): Promise<boolean> {
-  return (await inspectProcessIdentity(identity)) === "alive";
-}
-
 const execFileAsync = promisify(execFile);
 
 export async function listOwnClientServicePids(): Promise<{ pid: number; command: string }[]> {

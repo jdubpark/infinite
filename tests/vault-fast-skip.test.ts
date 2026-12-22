@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createCipheriv, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { appendFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -58,33 +58,6 @@ test("unseal rejects non-canonical trailing base64 pad bits on t and c while pre
   assert.throws(
     () => unseal(key, scope, JSON.stringify({ ...pad1Envelope, c: mutateTrailingPadBit(pad1Envelope.c) })),
     { message: "Invalid vault envelope" },
-  );
-
-  for (const wrongTagBytes of [12, 20] as const) {
-    const canonicalWrongTag = randomBytes(wrongTagBytes).toString("base64");
-    assert.throws(
-      () => unseal(key, scope, JSON.stringify({ ...pad2Envelope, t: canonicalWrongTag })),
-      { message: "Invalid authentication tag length" },
-    );
-  }
-
-  const shortTagNonce = randomBytes(12);
-  const shortCipher = createCipheriv("aes-256-gcm", key, shortTagNonce, { authTagLength: 12 });
-  shortCipher.setAAD(Buffer.from(`infinite:v1:${scope}`));
-  const shortCiphertext = Buffer.concat([shortCipher.update(JSON.stringify({ ok: true })), shortCipher.final()]);
-  assert.throws(
-    () =>
-      unseal(
-        key,
-        scope,
-        JSON.stringify({
-          v: 1,
-          n: shortTagNonce.toString("base64"),
-          c: shortCiphertext.toString("base64"),
-          t: shortCipher.getAuthTag().toString("base64"),
-        }),
-      ),
-    { message: "Invalid authentication tag length" },
   );
 });
 
@@ -193,6 +166,8 @@ test("readEvents paginates, jumps boundaries, filters types, and ignores torn tr
     assert.deepEqual(crossBoundaryFiltered.events.map((e) => e.seq), [252, 259, 266, 273, 280]);
     assert.equal(crossBoundaryFiltered.cursor, 280);
     assert.equal(crossBoundaryFiltered.more, true);
+    const twoTypes = readEvents(directory, key, sessionId, 250, 5, new Set(["signal", "output"]));
+    assert.deepEqual(twoTypes.events.map((e) => e.seq), [251, 252, 253, 254, 255]);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

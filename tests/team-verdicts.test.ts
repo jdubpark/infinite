@@ -459,11 +459,12 @@ test("a no-change verdict reads the parent's pin result", () => {
 
 test("a no-change verdict without the parent's list at its head has an empty complete list", () => {
   const other = { headCommit: HEAD, recordedAt: AT, files: [{ path: PINNED, status: "modified", added: 1, removed: 1 }], truncated: false };
-  for (const [name, parent] of [["another head", other], ["parent gone", "gone"], ["no list", undefined]] as const) {
-    const f = noChangeWithParent(parent);
-    drive(f, "releasing");
-    const row = f.verdicts.detail(RUN)!.criteria.find(item => item.id === "c6");
-    assert.equal(row?.state, "met", `${name}: nothing changed between the base and the head`);
+  for (const [name, parent] of [["another head", other], ["no list", undefined]] as const) {
+    const f = noChangeWithParent(parent, LINEUP);
+    drive(f, "evaluating");
+    const context = f.verdicts.context(f.holder, f.host.prepared[0]!.member);
+    assert.deepEqual(context?.changedPaths.paths, [], name);
+    assert.equal(context?.changedPaths.truncated, false, name);
   }
 });
 

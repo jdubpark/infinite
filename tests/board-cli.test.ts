@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   appendBoardComposer, answerPinnedMissionDecision, boardItemIdentity, boardLines, handleBoardClientCommand,
-  createBoardInputParser, MissionSubmitter, orderedBoardItems, parseBoardInputChunk, pinOpenMissionDecision,
+  createBoardInputParser, MissionSubmitter, orderedBoardItems, pinOpenMissionDecision,
   projectsLines, reconcileBoardCursor, resolveMissionProject, runBoard,
 } from "../packages/host/src/board-cli.js";
 import type { Board, Mission } from "../packages/host/src/mission-types.js";
@@ -320,14 +320,14 @@ test("selection follows its item across board reordering and uses rendered secti
 });
 
 test("pasted input chunks append printable text and turn embedded newlines into spaces", () => {
-  const tokens = parseBoardInputChunk("\u001b[200~first line\r\nsecond line\u001b[201~");
+  const tokens = createBoardInputParser()("\u001b[200~first line\r\nsecond line\u001b[201~");
   assert.deepEqual(tokens, [{ type: "text", text: "first line second line", pasted: true }]);
   const composer = tokens.reduce((value, token) => token.type === "text" ? appendBoardComposer(value, token.text) : value, "");
   assert.equal(composer, "first line second line");
-  assert.deepEqual(parseBoardInputChunk("\u001b[Axyz"), [
+  assert.deepEqual(createBoardInputParser()("\u001b[Axyz"), [
     { type: "key", key: "up" }, { type: "text", text: "xyz", pasted: false },
   ]);
-  assert.deepEqual(parseBoardInputChunk("\u001b[200~q\u001b[201~"), [{ type: "text", text: "q", pasted: true }]);
+  assert.deepEqual(createBoardInputParser()("\u001b[200~q\u001b[201~"), [{ type: "text", text: "q", pasted: true }]);
 
   const parse = createBoardInputParser();
   assert.deepEqual(parse("\u001b[200~first"), [{ type: "text", text: "first", pasted: true }]);

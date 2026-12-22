@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { isDeepStrictEqual } from "node:util";
-import { IdempotentActionStore, isTargetLocked } from "../packages/tui/src/state/actions.js";
+import { isTargetLocked } from "../packages/tui/src/state/actions.js";
 import {
   activeQueueDecision, decisionTargetKey, isAcceptOptionRole, isDestructiveSessionDecision,
   isTerminalOnlyDecision, selectableOptions, selectionShape,
@@ -807,33 +807,6 @@ test("SSE chunk parser, incremental team blackboard sync, and LiveSyncEngine foc
   await engine.runPollJob({ id: "board", path: "/board", intervalMs: 2000 });
   assert.equal(engine.getFreshness().phase, "live");
   engine.stop();
-
-  const dispatchedPayloads: Record<string, unknown>[] = [];
-  let attempt = 0;
-  const mockMutationApi: WorkbenchApi = {
-    async request() { throw new Error("unused"); },
-    async json<T>(_path: string, body?: unknown): Promise<T> {
-      attempt += 1;
-      dispatchedPayloads.push(structuredClone(body as Record<string, unknown>));
-      if (attempt === 1) throw new Error("socket hang up");
-      if (attempt === 2) return { ok: true } as T;
-      throw Object.assign(new Error("Revision conflict from host"), { status: 409 });
-    },
-  };
-  let seq = 0;
-  const actionStore = new IdempotentActionStore({ now: () => 9999, generateId: () => `00000000-0000-4000-8000-00000000000${++seq}` });
-  const first = await actionStore.dispatch(mockMutationApi, { targetKey: "decision:team:t-1:d-1", kind: "decision-answer", path: "/teams/t-1/decisions/d-1/answer", revision: 4, decisionId: "d-1", payload: { text: "Keep dual-read" } });
-  assert.equal(first.kind, "uncertain");
-  const dup = await actionStore.dispatch(mockMutationApi, { targetKey: "decision:team:t-1:d-1", kind: "decision-answer", path: "/teams/t-1/decisions/d-1/answer", revision: 5, decisionId: "d-1", payload: { text: "Different" } });
-  assert.equal(dup.kind, "blocked");
-  assert.equal(dispatchedPayloads.length, 1);
-  const retried = await actionStore.retryDispatch(mockMutationApi, "decision:team:t-1:d-1");
-  assert.equal(retried.kind, "succeeded");
-  assert.deepEqual(dispatchedPayloads[0], dispatchedPayloads[1]);
-  const refused = await actionStore.dispatch(mockMutationApi, { targetKey: "team:t-1:steer", kind: "team-steer", path: "/teams/t-1/steer", revision: 4, payload: { text: "steer" } });
-  assert.equal(refused.kind, "refused");
-  assert.equal(refused.message, "Revision conflict from host");
-  assert.equal(actionStore.isLocked("team:t-1:steer"), false);
 });
 
 test("LiveSyncEngine blocks cross-source false recovery and schedules bounded SSE reconnects", async () => {

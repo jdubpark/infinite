@@ -36,11 +36,6 @@ function gaugeInput(overrides: Partial<Parameters<typeof integrationGauge>[0]> =
   };
 }
 
-test("no other task in flight gives writers 0", () => {
-  assert.equal(integrationGauge(gaugeInput({ tasks: [{ id: "a", status: "running" }] })).writers, 0);
-  assert.equal(integrationGauge(gaugeInput({ tasks: [] })).writers, 0);
-});
-
 test("pending, integrated and blocked tasks are not counted", () => {
   const tasks = [
     { id: "p", status: "pending" }, { id: "i", status: "integrated" }, { id: "b", status: "blocked" },
@@ -182,42 +177,22 @@ function rowOf(h: Harness) {
   return h.store.read(db => readOutcome(db, `${RUN}:m-a`));
 }
 
-test("an integration event with a gauge stores it on the row", () => {
-  const h = harness();
-  try {
-    const gauge = { writers: 1, staleBase: true, changedPaths: 2, truncated: true };
-    h.flush([...prologue(), integratedEvent({ integration: gauge })]);
-    const row = rowOf(h);
-    assert.deepEqual(row?.payload.integration, gauge);
-    assert.equal(row?.disposition, "integrated");
-  } finally { h.close(); }
-});
-
-test("an integration event without the field leaves the row as before", () => {
-  const h = harness();
-  try {
-    h.flush([...prologue(), integratedEvent({})]);
-    const row = rowOf(h);
-    assert.equal("integration" in (row?.payload ?? {}), false);
-    assert.deepEqual(row?.payload.diff, DIFF);
-    assert.equal(row?.disposition, "integrated");
-    assert.equal(row?.flags.includes("empty-result"), false);
-  } finally { h.close(); }
-});
-
-test("a malformed gauge still integrates the row and stores no gauge", () => {
-  const h = harness();
-  try {
-    h.flush([...prologue(), integratedEvent({ integration: "x" })]);
-    const row = rowOf(h);
-    assert.equal("integration" in (row?.payload ?? {}), false);
-    assert.equal(row?.disposition, "integrated");
-    assert.deepEqual(row?.payload.diff, DIFF);
-  } finally { h.close(); }
+test("a missing or malformed gauge still integrates the row and stores no gauge", () => {
+  for (const data of [{}, { integration: "x" }]) {
+    const h = harness();
+    try {
+      h.flush([...prologue(), integratedEvent(data)]);
+      const row = rowOf(h);
+      assert.equal("integration" in (row?.payload ?? {}), false);
+      assert.equal(row?.disposition, "integrated");
+      assert.deepEqual(row?.payload.diff, DIFF);
+      assert.equal(row?.flags.includes("empty-result"), false);
+    } finally { h.close(); }
+  }
 });
 
 test("a later integration without a valid gauge removes the earlier one", () => {
-  const gauge = { writers: 1, staleBase: false, changedPaths: 1 };
+  const gauge = { writers: 1, staleBase: false, changedPaths: 1, truncated: true };
   for (const later of [{}, { integration: { writers: "x" } }]) {
     const h = harness();
     try {

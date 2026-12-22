@@ -15,6 +15,7 @@ const privateSuites = new Map([
   ["--team-leftovers", ["team-witness-hold.test.ts", "team-leftover-hold.test.ts"]],
   ["--team-search-host", ["team-search-host-git.test.ts", "team-search-order.test.ts", "activated-search.test.ts"]],
   ["--main-check-real", [mainCheckRealFile]],
+  ["--workspace-pool-gc", ["workspace-pool-gc.test.ts"]],
 ]);
 const privateFiles = new Set([...privateSuites.values()].flat());
 const requested = [...privateSuites.keys()].filter(flag => process.argv.includes(flag));
@@ -91,7 +92,7 @@ const parallelFiles = selectedFiles
   .filter(name => !privateFiles.has(name) && !serialFiles.has(name))
   .sort(compareParallelFiles);
 const serial = selectedFiles.filter((name) => serialFiles.has(name));
-const defaultConcurrency = Math.min(16, Math.max(4, availableParallelism() * 2));
+const defaultConcurrency = Math.min(8, Math.max(4, availableParallelism()));
 const requestedConcurrency = process.argv.find((arg) => arg.startsWith("--concurrency="))?.split("=", 2)[1]
   ?? process.env.INFINITE_TEST_CONCURRENCY;
 const concurrency = requestedConcurrency === undefined ? defaultConcurrency : Number(requestedConcurrency);

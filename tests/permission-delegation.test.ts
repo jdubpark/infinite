@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ProjectGroup, ProjectGroupList } from "../packages/host/src/project-group-types.js";
@@ -50,6 +50,10 @@ class FakeGroups {
     for (const id of ids) if (before.get(id) !== this.containing(id)?.id) this.moves.set(id, (this.moves.get(id) ?? 0) + 1);
   }
   ownerMoveMark(projectId: string): string { return `fake-moves:${this.moves.get(projectId) ?? 0}`; }
+  settledMembership(projectId: string) {
+    const holder = this.containing(projectId);
+    return holder && { moveMark: this.ownerMoveMark(projectId), holder };
+  }
   storedHolder(projectId: string): string | undefined {
     return this.groups.find(value => !value.implicit && value.repos.some(repo => repo.checkouts.some(checkout => checkout.projectId === projectId)))?.id;
   }
@@ -879,3 +883,47 @@ test("with the real group service, re-keying a namesake group keeps unique works
   } finally { fDirect.cleanup(); }
 });
 
+test("with the real group service, a coverage read writes no group state and fails closed while a group write is pending", () => {
+  const f = fixture(["alpha", "late"]);
+  try {
+    const config = { ...f.config, sync: { homeDir: join(f.root, "home") }, teams: { workspaceDir: join(f.root, "workspace") } } as Config;
+    const latePath = config.projects.find(project => project.id === "late")!.path;
+    let lateRemote: string | undefined;
+    let now = Date.UTC(2026, 10, 14, 12);
+    let failWrites = false;
+    const attempts: string[] = [];
+    const groups = new ProjectGroupService(config, f.key, (file, key, scope, value) => {
+      attempts.push(scope);
+      if (failWrites) throw new Error("Persistence unavailable.");
+      writeSealed(file, key, scope, value);
+    }, { git: (cwd, args) => cwd === latePath && args.join(" ") === "config --get remote.origin.url" ? lateRemote : undefined, now: () => now });
+    const service = new PermissionDelegationService(config, f.key, groups);
+    assert.equal(service.delegate("alpha", request(), actor).view.state, "delegated");
+    const files = ["state.sealed", "identities.sealed"].map(name => join(config.stateDir, "project-groups", name));
+    const unchangedBy = (read: () => void) => {
+      const bytes = files.map(file => existsSync(file) ? readFileSync(file) : undefined), tried = attempts.length;
+      read();
+      assert.deepEqual(files.map(file => existsSync(file) ? readFileSync(file) : undefined), bytes, "a coverage read leaves the group and identity files unchanged");
+      assert.equal(attempts.length, tried, "a coverage read attempts no group write");
+    };
+
+    lateRemote = "https://github.com/example/late.git";
+    now += 61_000;
+    unchangedBy(() => {
+      const coverage = service.coverage("alpha");
+      assert.equal(coverage.covered && coverage.workspaceId, "alpha", "a checkout that became identifiable elsewhere leaves coverage in force");
+    });
+    const captured = attempts.length;
+    groups.list();
+    assert.deepEqual(attempts.slice(captured), ["checkout-identities", "project-groups"], "the next group read captures the checkout");
+    assert.equal(service.coverage("alpha").covered, true);
+
+    failWrites = true;
+    assert.throws(() => groups.create({ requestId: randomUUID(), name: "Later", repos: ["late"] }), /Persistence unavailable/);
+    failWrites = false;
+    unchangedBy(() => assert.deepEqual(service.coverage("alpha"), { covered: false, projectId: "alpha", reason: "not-covered" }, "a pending group write fails coverage closed"));
+    groups.list();
+    assert.equal(attempts.at(-1), "project-groups", "the next group read retries the pending write");
+    assert.equal(service.coverage("alpha").covered, true);
+  } finally { f.cleanup(); }
+});

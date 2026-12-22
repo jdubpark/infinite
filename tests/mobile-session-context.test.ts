@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  CONTEXT_LIMIT, NO_STARTING_CONTEXT, beginSave, canSave, checkBeforeSave, conflictLoaded, conflictMessage, conflictUnavailable, edit, isDirty, keepMine,
+  CONTEXT_LIMIT, NO_STARTING_CONTEXT, SAVE_AGAIN, beginSave, canSave, checkBeforeSave, conflictLoaded, conflictMessage, conflictUnavailable, edit, isDirty, keepMine,
   openEditor, refusalMessage, remaining, saveRefused, startingContext, takeLatest,
 } from "../apps/mobile/src/features/session/contextModel.ts";
 import { REFRESH_UNAVAILABLE, canRefresh, refreshErrorMessage, refreshLabel } from "../apps/mobile/src/features/create/sourceRefresh.ts";
@@ -45,7 +45,7 @@ test("a version conflict keeps the owner's edit and offers the newer text instea
   assert.equal(refused.draft, "Mine");
   assert.equal(refused.conflict, "loading");
   assert.equal(canSave(refused, true), false);
-  assert.match(conflictMessage(refused.conflict)!, /Another device changed/);
+  assert.match(conflictMessage(refused.conflict)!, /Loading the current version/);
 
   const latest = { version: 4, text: "Theirs", bindingId: "binding-a" };
   const loaded = conflictLoaded(refused, latest);
@@ -71,7 +71,7 @@ test("resolving a conflict before the newer text arrives changes nothing", () =>
   const failed = conflictUnavailable(pending, "Machine request failed.");
   assert.equal(failed.conflict, undefined);
   assert.equal(failed.draft, "Mine");
-  assert.match(failed.error!, /newer version/);
+  assert.match(failed.error!, /current version could not be loaded/);
 });
 
 test("other refusals keep the edit and show the host's reason or the relay refusal", () => {
@@ -137,4 +137,19 @@ test("a changed binding ID invalidates the draft at the same version, and a cont
   assert.equal(reloaded.draft, "Only for A");
 
   assert.equal(canSave(edit(openEditor({ version: 3, text: "x" }), "y"), true), false);
+});
+
+test("a refused save whose reload shows the same version and binding ID keeps the draft and offers a retry", () => {
+  const saving = beginSave(edit(openEditor(base), "Mine")).state;
+  const refused = saveRefused(saving, { status: 409, message: "The repository binding changed since this editor opened. Reload before saving." });
+  const retry = conflictLoaded(refused, { ...base });
+  assert.equal(retry.conflict, undefined, "an unchanged version is not another device's save");
+  assert.equal(retry.draft, "Mine");
+  assert.equal(retry.error, SAVE_AGAIN);
+  assert.equal(canSave(retry, true), true);
+  assert.deepEqual(beginSave(retry).body, { text: "Mine", expectedVersion: 3, expectedBindingId: "binding-a" });
+
+  const moved = conflictLoaded(refused, { ...base, bindingId: "binding-b" });
+  assert.equal(moved.invalidated, true, "a changed binding ID still invalidates the draft");
+  assert.equal(canSave(moved, true), false);
 });

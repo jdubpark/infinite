@@ -55,6 +55,10 @@ class FakeGroups {
     for (const id of ids) if (before.get(id) !== this.containing(id)?.id) this.moves.set(id, (this.moves.get(id) ?? 0) + 1);
   }
   ownerMoveMark(projectId: string) { return `moves:${this.moves.get(projectId) ?? 0}`; }
+  settledMembership(projectId: string) {
+    const holder = this.containing(projectId);
+    return holder && { moveMark: this.ownerMoveMark(projectId), holder };
+  }
   storedHolder(projectId: string) { return this.containing(projectId)?.id; }
   list(): ProjectGroupList { return { groups: this.groups, suggestions: [] }; }
   containing(projectId: string) {

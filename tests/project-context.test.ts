@@ -315,6 +315,7 @@ test("a context save is refused after the project is re-enrolled for another rep
   const host = await startHost();
   const configFile = join(host.root, "config.json");
   const sealedContext = join(host.root, "state", "contexts", "rehearsal.sealed");
+  const stateFiles = [sealedContext, ...["project-context-company.sealed", "project-context-projects/rehearsal.sealed"].map(file => join(host.root, "state", file))];
   const setRepository = async (repository: string) => {
     await host.stopApi();
     const config = JSON.parse(readFileSync(configFile, "utf8"));
@@ -337,11 +338,11 @@ test("a context save is refused after the project is re-enrolled for another rep
     assert.equal(reread.body.bindingId, bindingA);
 
     await setRepository("example/replacement");
-    const before = readFileSync(sealedContext);
+    const before = stateFiles.map(file => readFileSync(file));
     const refused = await save({ text: "draft written for repository A", expectedVersion: 1, expectedBindingId: bindingA });
     assert.equal(refused.status, 409, JSON.stringify(refused.body));
     assert.match(refused.body.error, /binding changed/);
-    assert.deepEqual(readFileSync(sealedContext), before, "a refused save leaves the stored context unchanged");
+    assert.deepEqual(stateFiles.map(file => readFileSync(file)), before, "a refused save leaves the note and both generation files unchanged");
     const withheld = await host.fetchApi("/projects/rehearsal/context");
     assert.equal(withheld.body.version, 1);
     assert.equal(withheld.body.text, "");
@@ -350,7 +351,7 @@ test("a context save is refused after the project is re-enrolled for another rep
     assert.notEqual(withheld.body.bindingId, bindingA);
     const missing = await save({ text: "draft without a binding", expectedVersion: 1 });
     assert.equal(missing.status, 400);
-    assert.deepEqual(readFileSync(sealedContext), before);
+    assert.deepEqual(stateFiles.map(file => readFileSync(file)), before);
 
     await setRepository("example/original");
     const restored = await host.fetchApi("/projects/rehearsal/context");

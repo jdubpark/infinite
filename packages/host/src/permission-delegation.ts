@@ -28,7 +28,7 @@ type Stored = {
   receipts: Record<string, Receipt>;
 };
 type StateWriter = (file: string, key: Buffer, scope: string, value: unknown) => void;
-type Groups = Pick<ProjectGroupService, "list" | "containing" | "ownerMoveMark" | "storedHolder">;
+type Groups = Pick<ProjectGroupService, "list" | "containing" | "ownerMoveMark" | "settledMembership" | "storedHolder">;
 type Options = { now?: () => number; writeState?: StateWriter; policyVersion?: number };
 
 const SCOPE = "permission-delegations";
@@ -88,7 +88,7 @@ export class PermissionDelegationService {
   private validEntry(projectId: string, state: Stored): PermissionCoverageEntry | undefined {
     const project = this.enrolled(projectId), entry = own(state.entries, projectId);
     if (!project || !entry || own(state.optOuts, projectId)) return undefined;
-    if (entry.path !== resolve(project.path) || entry.moveMark !== this.groups.ownerMoveMark(projectId)) return undefined;
+    if (entry.path !== resolve(project.path) || entry.moveMark !== this.groups.settledMembership(projectId)?.moveMark) return undefined;
     return entry;
   }
 
@@ -228,7 +228,7 @@ export class PermissionDelegationService {
     if (!this.enrolled(projectId)) return { covered: false, projectId, reason: "unknown-project" };
     if (own(state.optOuts, projectId)) return { covered: false, projectId, reason: "opt-out" };
     const entry = this.validEntry(projectId, state);
-    const holder = entry && this.groups.containing(projectId);
+    const holder = entry && this.groups.settledMembership(projectId)?.holder;
     if (!entry || !holder) return { covered: false, projectId, reason: "not-covered" };
     const classes = interruptClassesInForce(entry.interruptClasses);
     return {
@@ -312,8 +312,8 @@ export class PermissionDelegationService {
     if (!project) throw new TeamError(404, "unknown-project", "The selected project is not configured on this host.");
 
     const candidate = structuredClone(this.state);
+    const holder = this.groups.containing(projectId);
     if (!candidate.knownProjectIds.includes(projectId)) {
-      const holder = this.groups.containing(projectId);
       if (!holder) throw new TeamError(409, "project-workspace-unavailable", "The selected project has no current workspace.");
       this.remember(candidate, [projectId]);
       candidate.entries[projectId] = this.newEntry(project, "onboarding", holder.id, actor, this.timestamp());

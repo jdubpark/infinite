@@ -14,6 +14,7 @@ export type ContextEditor = {
 };
 
 export const SAVED_MESSAGE = "Saved for new sessions. Send changes explicitly to an existing session.";
+export const SAVE_AGAIN = "The host was still checking this project's repository and saved nothing. Your edit is still here. Save it again.";
 export const LOAD_FAILED = "Could not load project context.";
 export const NO_STARTING_CONTEXT = "No shared project context was supplied.";
 
@@ -63,6 +64,7 @@ export function conflictLoaded(state: ContextEditor, latest: ProjectContext): Co
   if (bindingRequiresReview(state, latest)) {
     return { ...state, saving: false, invalidated: true, conflict: undefined, error: undefined };
   }
+  if (latest.version === state.base.version) return { ...state, saving: false, conflict: undefined, error: SAVE_AGAIN };
   return { ...state, saving: false, conflict: latest };
 }
 
@@ -74,7 +76,7 @@ export function checkBeforeSave(state: ContextEditor, latest: ProjectContext): C
 }
 
 export function conflictUnavailable(state: ContextEditor, message: string): ContextEditor {
-  return { ...state, conflict: undefined, error: `Another device saved a newer version, and it could not be loaded. ${message}` };
+  return { ...state, conflict: undefined, error: `The host refused this save, and the current version could not be loaded. ${message}` };
 }
 
 export function takeLatest(state: ContextEditor): ContextEditor {
@@ -89,7 +91,7 @@ export function keepMine(state: ContextEditor): ContextEditor {
 
 export function conflictMessage(conflict: ContextEditor["conflict"]) {
   if (!conflict) return undefined;
-  if (conflict === "loading") return "Another device changed this context before you saved. Loading the newer version…";
+  if (conflict === "loading") return "The host refused this save. Loading the current version…";
   return `Another device saved version ${conflict.version} before you saved. Your edit is still here. Load the newer text, or save yours in its place.`;
 }
 

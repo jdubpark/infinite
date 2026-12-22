@@ -50,7 +50,7 @@ import { HaltBanner, type HaltReleaseScope } from "./halt-banner";
 import { FuseBanner, isRemoteDenied, useFuse, type FuseCloseScope } from "./fuse-banner";
 import { useDecisionQueueFeed } from "./decision-queue-feed";
 import { clearDecisionQueueRequests, DecisionQueueView } from "./decision-queue";
-import { contextSaveBody, type ProjectContextRead } from "./project-context-save";
+import { contextSaveBody, refusedSaveMessage, type ProjectContextRead } from "./project-context-save";
 import "./style.css";
 
 const time = (value: string) =>
@@ -1057,7 +1057,7 @@ function Context({
       setContext(await api<ProjectContextRead>(`/projects/${session.projectId}/context`, body, "PUT"));
       setMessage("Saved for new sessions. Send changes explicitly to an existing session.");
     } catch (e) {
-      setMessage((e as Error).message);
+      setMessage(await refusedSaveMessage(e, body, () => api<ProjectContextRead>(`/projects/${session.projectId}/context`)));
     } finally {
       setBusy(false);
     }

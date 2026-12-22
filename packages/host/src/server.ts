@@ -321,7 +321,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   goals.usePinReader(pinReaderOf(projectSource, () => config.teams?.commandPrefix));
   lateReceipts = () => { void teams.settleReceipts().then(() => goals.syncReceipts()).catch(() => {}); };
   ownerServices.goals = goals;
-  const projectGroups = new ProjectGroupService(config, key, undefined, { appliedAt: id => projectSync.status(id).appliedAt });
+  const projectGroups = new ProjectGroupService(config, key, undefined, { appliedAt: id => projectSync.appliedAt(id) });
   let permissionJournal: PermissionJournal | undefined;
   try {
     evidence.register(permissionJournalModule);

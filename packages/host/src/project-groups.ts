@@ -484,6 +484,17 @@ export class ProjectGroupService {
     return `${this.state.ownerMoves.id}:${own(this.state.ownerMoves.counts, projectId) ?? 0}`;
   }
 
+  settledMembership(projectId: string): { moveMark: string; holder: { id: string; name: string } } | undefined {
+    const project = this.config.projects.find(value => value.id === projectId);
+    if (!project || this.pending || this.pendingIdentities || this.needsMigration || this.ownerMovesUnsaved) return undefined;
+    const group = this.containingGroup(projectId);
+    if (group ? this.groupCollides(group, this.reservedCheckoutIds(this.state)) : own(this.identities, projectId)) return undefined;
+    return {
+      moveMark: `${this.state.ownerMoves.id}:${own(this.state.ownerMoves.counts, projectId) ?? 0}`,
+      holder: group ? { id: group.id, name: group.name } : { id: project.id, name: project.name },
+    };
+  }
+
   storedHolder(projectId: string): string | undefined {
     this.reconcile();
     return this.findContaining(this.state, projectId)?.id;

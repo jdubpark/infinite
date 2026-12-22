@@ -259,9 +259,12 @@ export class ProjectSync {
     if (!project) throw new ProjectSyncError("Unknown project", "unknown-project", 404);
     return project;
   }
-  private dir(projectId: string) {
+  private syncDir(projectId: string) {
     this.project(projectId);
-    const dir = join(this.config.stateDir, "projects", projectId, "sync");
+    return join(this.config.stateDir, "projects", projectId, "sync");
+  }
+  private dir(projectId: string) {
+    const dir = this.syncDir(projectId);
     mkdirSync(join(dir, "blobs"), { recursive: true, mode: 0o700 });
     return dir;
   }
@@ -472,6 +475,9 @@ export class ProjectSync {
     }, signal);
   }
 
+  appliedAt(projectId: string): string | undefined {
+    return this.readAt(this.syncDir(projectId), projectId, "applied", parseApplied)?.appliedAt;
+  }
   status(projectId: string): ProjectSyncStatus {
     this.project(projectId);
     const received = this.read(projectId, "received", parseReceived);

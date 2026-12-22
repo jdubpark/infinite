@@ -33,6 +33,7 @@ function fixture() {
   };
   const groups = {
     ownerMoveMark: () => "moves:0", storedHolder: () => group.id, containing: () => ({ id: group.id, name: group.name }),
+    settledMembership: () => ({ moveMark: "moves:0", holder: { id: group.id, name: group.name } }),
     list: (): ProjectGroupList => ({ groups: [group], suggestions: [] }),
   };
   const store = new EvidenceStore({ databasePath: evidenceDatabasePath(config.stateDir), vaultKey: key });

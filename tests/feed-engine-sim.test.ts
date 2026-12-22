@@ -19,6 +19,8 @@ import { FeedError, FeedStore, withFeedSpend } from "../packages/host/src/feed-s
 import { FuseService } from "../packages/host/src/fuse/service.js";
 import { HaltService } from "../packages/host/src/halt/service.js";
 import type { Config } from "../packages/host/src/types.js";
+import { WRITER_MUTANTS } from "./feed-writer-sim-mutants.js";
+import { WRITER_EFFECTS, WRITER_OPS, WriterViolation, simulateWriter } from "./feed-writer-sim-script.js";
 import { lineup } from "./mission-harness.js";
 import { bump, rand, type Counts } from "./outcome-sim-script.js";
 
@@ -111,7 +113,7 @@ function projectedGoal(seed: number, title = "Review the changes"): FeedHost {
         lineup, cycles: [], memberCount: 0, steering: [], events: [], outcomes: [], tasks: [],
       }],
     },
-    blackboard: { list: () => ({ entries: [], cursor: 0, more: false }) },
+    blackboard: { list: () => ({ entries: [], cursor: 0, more: false }), get: () => undefined },
   };
 }
 
@@ -758,7 +760,8 @@ test("Host credentials stay out of projected posts and control labels", async ()
       await projector.sync();
       const post = store.recentPosts(1)[0];
       assert.equal(post.linkedEntity?.kind, "goal");
-      assert.match(post.body, /Sensitive text withheld/);
+      assert.equal(post.linkedEntity?.label, "Sensitive text withheld");
+      assert.match(post.body, /^(?:The goal is running|Working toward the goal)\.$/);
       assert.doesNotMatch(JSON.stringify([post, store.getPost(post.id)]), /example-value/);
     }
   } finally {
@@ -873,6 +876,39 @@ for (const mutant of MUTANTS) {
       assert.equal(cause.invariant, mutant.invariant, cause.message);
       assert.match(cause.message, /seed=1 /);
       if (mutant.bypass) assert.ok(cause.message.includes(`the ${mutant.bypass} gate admitted a turn`), cause.message);
+      return true;
+    });
+  });
+}
+
+const WRITER_SEEDS = 12;
+
+function writerClock(t: TestContext) {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-01-01T00:00:00Z") });
+  return { advance: (ms: number) => t.mock.timers.tick(ms) };
+}
+
+test("Feed post writing keeps thirteen invariants after every step, fault and restart", { timeout: 120_000 }, async t => {
+  const counts: Counts = {};
+  const clock = writerClock(t);
+  const only = process.env.FEED_SIM_SEED;
+  const seeds = only === undefined ? Array.from({ length: WRITER_SEEDS }, (_, index) => index + 1) : [Number(only)];
+  for (const seed of seeds) {
+    assert.ok(Number.isSafeInteger(seed));
+    await simulateWriter(seed, counts, clock);
+  }
+  t.diagnostic(`Feed writer simulator ran ${seeds.length} seeds from ${seeds[0]}. Coverage ${JSON.stringify(counts)}`);
+  for (const op of WRITER_OPS) assert.ok(counts[op] >= seeds.length * 2, `${op} coverage fell below two per seed`);
+  for (const effect of WRITER_EFFECTS) assert.ok(counts[effect] >= seeds.length, `${effect} happened less than once per seed`);
+});
+
+for (const mutant of WRITER_MUTANTS) {
+  test(`the Feed writer simulator catches ${mutant.invariant} when ${mutant.name}`, async t => {
+    await assert.rejects(simulateWriter(1, {}, writerClock(t), mutant), (cause: unknown) => {
+      assert.ok(cause instanceof WriterViolation, String(cause));
+      assert.equal(cause.invariant, mutant.invariant, cause.message);
+      assert.match(cause.message, /seed=1 /);
+      assert.match(cause.message, mutant.detail);
       return true;
     });
   });

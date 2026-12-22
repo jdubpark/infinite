@@ -406,6 +406,14 @@ test("disabled browser sessions reject login, ignore existing cookies, and keep 
     assert.equal(login.status, 200);
     const cookie = login.headers.get("set-cookie")!.split(";")[0];
 
+    const openPage = await fetch(host.origin);
+    assert.equal(openPage.status, 404);
+    assert.match(openPage.headers.get("content-type")!, /text\/html/);
+    const openHtml = await openPage.text();
+    assert.match(openHtml, /This host has no browser client/);
+    assert.match(openHtml, /Do not enter a device key here/);
+    assert.doesNotMatch(openHtml, /<script|<form|type=\"password\"/i);
+
     host.config.browserSessions = false;
     for (const path of ["/api/login", "/api/login/", "/API/LOGIN/"]) {
       const blockedLogin = await fetch(host.origin + path, { method: "POST", headers: { Origin: host.config.origin, "Content-Type": "application/json" }, body: "not-json" });
@@ -419,10 +427,10 @@ test("disabled browser sessions reject login, ignore existing cookies, and keep 
     assert.equal((await fetch(`${host.origin}/api/me`, { headers: { Authorization: `Bearer ${host.tokens.owner}` } })).status, 200);
 
     const page = await fetch(host.origin);
-    assert.equal(page.status, 404);
+    assert.equal(page.status, 503);
     assert.match(page.headers.get("content-type")!, /text\/html/);
     const html = await page.text();
-    assert.match(html, /This host has no browser client/);
+    assert.match(html, /Browser sign-in is disabled/);
     assert.match(html, /Do not enter a device key here/);
     assert.doesNotMatch(html, /<script|<form|type=\"password\"/i);
 

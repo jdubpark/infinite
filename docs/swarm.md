@@ -1,15 +1,16 @@
 # Swarm view
 
-> **Scope note:** This page documents the Swarm model that the host and `@infinite/attention/swarm` build, the host endpoints that Swarm views read, and the **Decision Queue**. The phone app, the Mac app and the CLI each render the model in their own view; see [CLI](cli.md) and [Infinite Desktop](desktop.md). The web Swarm visualization that this page first described was removed with the web client on 2026-12-22. For multi-agent orchestration lifecycles, mission-to-subteam scheduling, and the Blackboard, see [System Architecture](architecture.md#orchestration-stack-and-state-machines), [Teams](teams.md#team-runs), [Missions](missions.md), and [Blackboard and member entry tools](teams.md#blackboard-and-member-entry-tools).
+> **Scope note:** This page documents the Swarm model that `@infinite/attention/swarm` builds for the phone app and the CLI, the host endpoints behind it, and the **Decision Queue**. The Mac app's Swarm sidebar builds its own index from the same host team list. Each client orders and formats its rows in its own way, and this page does not specify that presentation; see [CLI](cli.md) and [Infinite Desktop](desktop.md). The web Swarm visualization that this page first described was removed with the web client on 2026-12-22. For multi-agent orchestration lifecycles, mission-to-subteam scheduling, and the Blackboard, see [System Architecture](architecture.md#orchestration-stack-and-state-machines), [Teams](teams.md#team-runs), [Missions](missions.md), and [Blackboard and member entry tools](teams.md#blackboard-and-member-entry-tools).
 
 A Swarm view shows the agents on the active machine: how they are organised
 into teams and missions, what each one is doing now, and which parts of the
 code they are working in. The Board shows the same host by project and
 workspace. A Swarm view shows it by agent.
 
-Cost counts measured usage only. A cost ends in `+` when some agents of that
-run, mission, or the solo group have no usage data, and a dash replaces it when
-no measured usage gives a figure.
+Cost counts measured usage only. The model reports how many agents of a run,
+a mission, or the solo group have no usage data, and a client marks such a
+cost as a lower bound. The phone writes `≥` before it. A swarm with no
+measured usage has no cost figure.
 
 ## Swarms, units, agents
 
@@ -20,17 +21,16 @@ no measured usage gives a figure.
 
 A unit is **live** while it works, waits for input, is paused, or still has an
 agent that is queued, working, waiting, or holding a prompt. Other runs are
-**quiet** and collapse to one row. A quiet run inside a live mission keeps its
+**quiet**. A quiet run inside a live mission keeps its
 place in that mission. Runs of swarms with nothing live move to a quiet group,
 where each stays for 72 hours after its host-recorded `lastActivityAt`
 timestamp (falling back on legacy hosts to the latest time its agents started,
-acted, or reported, or its creation when none did), and at most 12 are shown.
+acted, or reported, or its creation when none did), and the model keeps at most 12.
 Routine no-op saves on settled runs leave both `updatedAt` and `lastActivityAt`
-unchanged. Vitals count agents of live swarms only.
+unchanged. The model's totals count agents of live swarms only.
 
-Rows keep their order between polls. Live swarms are ordered by creation time,
-newest first, with the solo group last. A swarm that starts waiting on a
-person keeps its row; its marks and the vitals carry that.
+The model lists live swarms by creation time, newest first, with the solo
+group last. The phone and the CLI reorder that list for their own views.
 
 ## Agent states
 
@@ -102,8 +102,9 @@ what the host has seen, not what the agent did, and such an agent keeps its
 planned and integrated links.
 
 The code map comes from the repository graph checkpoints described in
-[repository graphs](repository-graphs.md). Swarm views read each project's
-shared graph lane.
+[repository graphs](repository-graphs.md). The phone's Swarm view reads each
+project's shared graph lane and the context endpoints below. The CLI and the
+Mac app read no code context.
 
 ## Host endpoints
 

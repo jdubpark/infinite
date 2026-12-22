@@ -22,15 +22,16 @@ cancels runs with the same roles and request rules as the host API, and
 records goal outcomes. It opens member sessions, and a member session links
 back to its team. The Mac app shows Teams only.
 
-A team opens on the same layout in the phone app and
+A team opens on its summary in the phone app and in
 `infinite team watch`. Open decisions come first. The Jevcode summary follows,
 in the briefing order: the outcome, system shape, ranked **Review first** items
 with their priority and question, what changed, check evidence, guidance for
 agents, and gaps. System shape and guidance start collapsed on the
-phone. **Review logs** shows one agent's terminal screen and recent control
-events. Each agent has a control, Previous and Next step through them, and
-**Back to summary** returns. On the phone, the plan, members,
-verification, and run history sit under **Run details**. The summary is the
+phone. The phone puts the decisions and the summary on **Overview**, the plan
+on **Tasks**, the members on **Agents**, and blackboard entries and checks on
+**Activity**. In `infinite team watch`, `l` shows one agent's terminal screen
+and recent control events, the arrow keys or `n` and `p` step through the
+agents, and `s` returns to the summary. The summary is the
 briefing agent's reading of recorded activity. It is not completion or approval.
 
 A Team marked **ready for your review** has explicit reports for its current revision,
@@ -2669,11 +2670,11 @@ What a late receipt does:
 
 **Reads.**
 
-- `GET /api/goals/:id/verdicts` returns each cycle's verdict: the label, the composed and the evaluator's result, the counts, `progress`, the owner's outcome with that `verdictId` and whether it agrees (`met` with `achieved`, or `not-met` with `not-achieved`), and each criterion's producer, label, state, reason, receipt, handles, and note. A cycle's `detail` is `available` while the run's record lasts. After that it is `expired`, and the cycle shows its summary with no criteria. The roles are owner, controller, and viewer. The relay refuses the path.
+- `GET /api/goals/:id/verdicts` returns each cycle's verdict: the label, the composed and the evaluator's result, the counts, `progress`, the owner's outcome with that `verdictId` and whether it agrees (`met` with `achieved`, or `not-met` with `not-achieved`), and each criterion's producer, label, state, reason, receipt, handles, and note. A cycle's `detail` is `available` while the run's record lasts. After that it is `expired`, and the cycle shows its summary with no criteria. The roles are owner, controller, and viewer. The relay admits the path.
 - A criterion's label follows one rule. A `pending-owner` criterion is `waiting for you`, whoever produces it. Otherwise a host criterion is `host receipt`, an owner criterion is `your rating`, and an evaluator criterion is `agent assessment`. The goal page shows them as "Host receipt", "Waiting for you", "Your rating", and "Agent assessment, provisional".
 - `infinite goal verdicts ID [--json]` prints one block per cycle. A block has the line `Cycle N · Agent assessment, provisional · RESULT`, with `(evaluator said RESULT)` when the results differ. It then has an optional `Reason:` line, a line of counts and progress (`Met 1 · not met 0 · inconclusive 1 · waiting for you 0 · progress 1`), and an optional `You answered RESULT` line, marked `(agrees)` when it agrees. A cycle whose detail expired has the line `Details expired: this run's record is gone.` Each criterion has one line: its id, state, label, and reason. The text form prints no note and no handle. `--json` prints the response, notes and handles included. A goal with no assessment prints `No cycle of this goal has an assessment.`
 - Through team and goal views, every device, relay devices included, sees `run.verdicts`, `run.assessment`, `GoalCycle.assessment`, `GoalCycle.supersededVerdictIds`, and an outcome's `verdictId`. All hold ids, enumerations, and counts. `supersededVerdictIds` holds verdict ids only, and it reaches relay devices.
-- The phone's goal screen shows each cycle's "Agent assessment, provisional", its counts, and, when they differ, the evaluator's own result. The owner reads a cycle's per-criterion details with `infinite goal verdicts`; the phone shows the provisional result and counts and a note that the host does not share per-criterion verdicts with it, because remote machine access refuses the verdicts path. The owner's outcome shows as "Your assessment". A goal stopped by `provisional-met` offers "Achieved" and "Not achieved, continue", keeps the ordinary outcome form below them, and says in one line that the other answers are recorded there. The owner can therefore always record not achieved without continue, or inconclusive, also when the host refuses continue. An answer from that form carries the assessment's `verdictId`. The Mac app does not show verdicts.
+- The phone's goal screen shows each cycle's "Agent assessment, provisional", its counts, and, when they differ, the evaluator's own result. The owner opens a cycle on the phone's goal screen, or runs `infinite goal verdicts`, to read its per-criterion details. When a host does not serve the verdicts path to the phone, the screen keeps the counts and says that the host does not share per-criterion verdicts yet. The owner's outcome shows as "Your assessment". A goal stopped by `provisional-met` offers "Achieved" and "Not achieved, continue", keeps the ordinary outcome form below them, and says in one line that the other answers are recorded there. The owner can therefore always record not achieved without continue, or inconclusive, also when the host refuses continue. An answer from that form carries the assessment's `verdictId`. The Mac app does not show verdicts.
 
 **What a restart does.** The host fences an operation that a restart interrupted. It never replays it, so nothing is written twice.
 
@@ -2701,7 +2702,7 @@ What a late receipt does:
 - A no-change cycle after a delivered parent starts from the merge commit. The parent's receipts and host facts are at its own head, so they do not apply: host criteria read `no-receipt`, and a record that holds one gets `inconclusive`.
 - The wait for the host's tests is 300,000 ms by the clock. After the host was down for longer, the verdict goes on without the receipts as soon as the host is back, and a host criterion without a receipt is `inconclusive` (`no-receipt`).
 - While a no-change cycle's verdict is held, the run shows `planning` during the host's tests and until the evaluator is prepared, and then `reviewing` until the no-change result is saved. The fixed event is the only sign of the hold.
-- Over the relay, the phone shows a cycle's assessment and counts but cannot open its criteria: the relay refuses the verdicts path, and the screen shows that refusal.
+- Over the relay, the phone shows a cycle's assessment and counts and opens its criteria through the verdicts path. A host that refuses that read leaves the counts on screen, and the screen shows the refusal.
 - The evaluator's own session holds its notes and handles, as any member's session holds its report. The owner can open that session, from a relay device too. Sealing keeps the text from other members and from every later prompt, not from the owner.
 - The evaluator's fixed prompt gets the same graph and scratch-directory paragraphs the host appends to every member's prompt.
 - A goal cycle whose evaluator is still running at the goal's deadline stops with `deadline` and does not settle. Without verdicts the same cycle settles at approval. An extension policy on the goal covers it, because the evaluator counts as active work.
@@ -4747,7 +4748,7 @@ mutation returns the current Goal or Team record.
 | `POST /api/goals/:id/steer` | `requestId`, `revision`, `text` | Owner/controller |
 | `POST /api/goals/:id/pause`, `/resume`, `/cancel` | `requestId`, `revision` | Owner |
 | `POST /api/goals/:id/extend` | `requestId`, `revision`, `minutes` (5–1,440) | Owner |
-| `GET /api/goals/:id/verdicts` | None; returns each cycle's provisional verdict with its criteria; the relay refuses it | Owner, controller, or viewer |
+| `GET /api/goals/:id/verdicts` | None; returns each cycle's provisional verdict with its criteria; the relay admits it | Owner, controller, or viewer |
 | `GET /api/goals/:id/metrics` | None; returns the curve of numbers the goal's checks reported (see [Reported numbers](#reported-numbers)); the relay allows it, and the read carries each point's metric-criterion bounds | Owner, controller, or viewer |
 | `POST /api/goals/:id/outcome` | `requestId`, `revision`, `result`, `summary`, `evidence`; optional `verdictId` and `continue` (see [Verdicts](#verdicts)) | Owner/controller |
 

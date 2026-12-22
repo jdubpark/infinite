@@ -16,7 +16,7 @@ separate acceptance checks. See [Infinite Desktop](docs/desktop.md).
 
 The phone Feed saves a choice of Auto, Light or Dark on the device. Auto follows the app, which currently requests light appearance in both OS modes. Phone layouts and enlarged Android text are in scope. App-wide dark mode, tablet layouts and iPhone native runtime verification remain future work.
 
-The phone app, the Mac app and the CLI each have a Swarm view, an agent-centric picture of the active machine: its team runs, their agents, and the code areas those agents touched. The Board remains the project and workspace view. See [Swarm view](docs/swarm.md).
+The phone app, the Mac app and the CLI each have a Swarm view, an agent-centric picture of the active machine's team runs and their agents. The phone's view also lists the code areas those agents touched. The Board remains the project and workspace view. See [Swarm view](docs/swarm.md).
 
 ## Stack
 React Native selected by the user for the phone. Implementation: TypeScript,

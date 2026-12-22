@@ -88,8 +88,9 @@ const UNMAPPED_AREAS = {
 test("code areas list every touched area with its agent count, and count the agents without a signal", () => {
   for (const [maps, expected] of [[fixture.maps, MAPPED_AREAS], [{}, UNMAPPED_AREAS]] as const) {
     const phone = areas({ maps, limit: 1000 });
-    const counts = Object.fromEntries(phone.projects.flatMap(project => project.rows.map(row => [row.id, row.agents.length])));
-    assert.deepEqual(counts, expected, Object.keys(maps).length ? "with code maps" : "without code maps");
+    const byId = (a: readonly [string, number], b: readonly [string, number]) => a[0].localeCompare(b[0]);
+    const counts = phone.projects.flatMap(project => project.rows.map(row => [row.id, row.agents.length] as const)).sort(byId);
+    assert.deepEqual(counts, Object.entries(expected).sort(byId), Object.keys(maps).length ? "with code maps" : "without code maps");
     assert.equal(phone.unobserved, 2);
   }
 });

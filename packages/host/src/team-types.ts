@@ -29,6 +29,7 @@ import type { UsageRollup } from "./team-usage.js";
 import type { ProviderLimit } from "./provider-limits.js";
 import type { AutonomyMode } from "./autonomy.js";
 import { teamSearchSchema, type SearchState } from "./search-engine.js";
+import { optimizationRelaySchema } from "./goal-relay-policy.js";
 import { teamEvidenceSchema } from "./team-mcp-results.js";
 import { readRequestSchema, readResultSchema, type ReadOutput } from "./read-request.js";
 import type { ReadsState } from "./read-phases.js";
@@ -213,6 +214,7 @@ export const teamProjectSchema = z.object({
   mainCheck: z.strictObject({ minutes: z.number().int().min(1).max(240).optional() }).optional(),
   warmRepair: z.boolean().optional(),
   search: teamSearchSchema.optional(),
+  optimizationRelay: optimizationRelaySchema.optional(),
 }).strict().superRefine((project, context) => {
   if (project.establishChecks ? project.checks.length > 0 : project.checks.length === 0)
     context.addIssue({ code: "custom", path: ["checks"], message: "Configure required checks, or explicitly authorize the team to establish them with an empty checks array." });

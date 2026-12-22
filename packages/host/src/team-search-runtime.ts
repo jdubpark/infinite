@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import type { EvidenceStore } from "./evidence/store.js";
+import { searchModule, SearchProjects } from "./search-projects.js";
 import { searchAssignment, searchEvents, type SearchEvidenceEvent } from "./search-events.js";
 import { spriteChecksEnabled } from "./sprites/check-run.js";
 import { heldRecordState } from "./objective-holder.js";
@@ -75,10 +77,34 @@ export class TeamSearchRuntime {
   private readonly projectWidened = new Map<string, SearchClass[]>();
   private readonly pausedProjects = new Set<string>();
   private readonly resumedSearches = new Set<string>();
+  private projects?: SearchProjects;
+
+  useEvidence(store: EvidenceStore, runs: Iterable<SearchHolder>) {
+    store.register(searchModule());
+    this.projects = new SearchProjects(store);
+    for (const holder of runs) {
+      for (const search of holder.run.searches ?? []) {
+        if (!isOpen(search)) this.recordOutcome(holder, search);
+      }
+    }
+  }
+
+  exploratory(run: TeamRun, task: TeamTask) {
+    return this.projects?.exploratory(run, task);
+  }
+
+  private recordOutcome(holder: SearchHolder, search: SearchState) {
+    try { this.projects?.record(holder.run.projectId, search); }
+    catch {
+      this.pausedProjects.add(holder.run.projectId);
+      this.host.event(holder, "Search records are unavailable. New searches are paused until the host recovers the records.");
+    }
+  }
 
   constructor(private readonly host: SearchHost, private readonly emit?: (holder: SearchHolder, event: SearchEvidenceEvent) => void) {}
 
   private recordSearch(holder: SearchHolder, search: SearchState, receipt?: Extract<SearchEvent, { kind: "started" }>) {
+    if (!isOpen(search)) this.recordOutcome(holder, search);
     const assignment = searchAssignment(holder.run, search);
     if (assignment && this.emit) for (const event of searchEvents(search, assignment, receipt)) this.emit(holder, event);
   }
@@ -120,11 +146,8 @@ export class TeamSearchRuntime {
   }
 
   hasPausedBrake(projectId: string): boolean {
-    return this.pausedProjects.has(projectId);
-  }
-
-  clearPausedBrake(projectId: string): void {
-    this.pausedProjects.delete(projectId);
+    try { return this.pausedProjects.has(projectId) || this.projects?.window(projectId).paused === true; }
+    catch { return true; }
   }
 
   outcomeSourceForTask(run: TeamRun, task: TeamTask): "search" | "production" {
@@ -133,7 +156,8 @@ export class TeamSearchRuntime {
   }
 
   widenedHistory(projectId: string): readonly SearchClass[] {
-    return this.projectWidened.get(projectId) ?? [];
+    try { return this.projects?.window(projectId).widened ?? this.projectWidened.get(projectId) ?? []; }
+    catch { return []; }
   }
 
   startHistory(projectId: string): readonly boolean[] {
@@ -226,8 +250,19 @@ export class TeamSearchRuntime {
       },
     };
 
-    const result = admit(facts);
-    if (policy.mode === "live" && (result.admitted || result.condition === 7)) {
+    let result: Admission;
+    if (this.projects) {
+      if (facts.project.paused || task.routing?.by !== "router") return { admitted: false, condition: 6 };
+      try { result = this.projects.admit(run, facts); }
+      catch {
+        this.host.event(holder, "The host skipped search because the project start history could not be confirmed.");
+        return { admitted: false, condition: 6 };
+      }
+    } else {
+      if (this.emit) return { admitted: false, condition: 6 };
+      result = admit(facts);
+    }
+    if (!this.projects && policy.mode === "live" && (result.admitted || result.condition === 7)) {
       this.recordStart(run.projectId, result.admitted);
     }
     if (!result.admitted) return result;
@@ -391,6 +426,14 @@ export class TeamSearchRuntime {
     if (index < 0) return undefined;
 
     const current = searches[index]!;
+    if (this.projects && isOpen(current) && event.kind !== "halt") {
+      const reason = run.routingRevokedAt ? "routing-revoked"
+        : this.policyFor(run).mode !== current.mode || this.unsupported(run) || this.hasPausedBrake(run.projectId) ? "pause" : undefined;
+      if (reason) {
+        const halted = this.dispatchEvent(holder, searchId, { kind: "halt", reason });
+        return event.kind === "started" ? this.dispatchEvent(holder, searchId, event) : halted;
+      }
+    }
     const task = this.currentTask(run, current);
     if (isOpen(current) && event.kind !== "halt") {
       if (!task) {
@@ -517,11 +560,11 @@ export class TeamSearchRuntime {
         if (member) this.host.releaseChampion(holder, search, member, task, decision.state, decision.reason);
       } else if (decision.kind === "cancel-launch") {
         this.host.cancelChallengerLaunch(holder, search, decision.launch);
-      } else if (decision.kind === "widened") {
+      } else if (decision.kind === "widened" && !this.projects) {
         this.recordWidened(run.projectId, decision.class);
       } else if (decision.kind === "pause") {
-        this.pausedProjects.add(run.projectId);
-        this.host.pauseForBrake(holder, "Widened search rescue rate fell below the project safety threshold; pausing search.");
+        if (!this.projects) this.pausedProjects.add(run.projectId);
+        this.host.event(holder, "The host paused new searches for this project after fewer than two rescues in ten widened searches.");
       }
     }
   }

@@ -172,9 +172,9 @@ export type TreeContext = { teams: readonly SwarmTeamRow[]; projectName: (id: st
 const HOLD_LABEL: Record<Hold, string> = { input: TEAM_LABELS["needs-input"], paused: TEAM_LABELS.paused, blocked: TEAM_LABELS.blocked };
 
 export function unitNote(unit: Unit): TreeNote | undefined {
-  const text = unit.waitReasons[0]?.summary ?? (unit.hold ? HOLD_LABEL[unit.hold] : undefined);
+  const text = unit.blockReason ?? unit.waitReasons[0]?.summary ?? (unit.hold ? HOLD_LABEL[unit.hold] : undefined);
   if (!text) return undefined;
-  return { text, hot: unit.hold === "input" || [...unit.agents, ...unit.side].some(agent => agent.state === "needs-you" || agent.state === "fault") };
+  return { text, hot: unit.hold === "input" || unit.waiting > 0 || [...unit.agents, ...unit.side].some(agent => agent.state === "needs-you" || agent.state === "fault") };
 }
 
 export function unitMonkeys(unit: Unit, order: FurOrder, now: number): Monkey[] {
@@ -187,7 +187,7 @@ export function buildTrees(model: SwarmModel, context: TreeContext): Tree[] {
   const unitBranch = (unit: Unit, titled: boolean): Branch => unit.live ? {
     key: unit.id, teamId: unit.id, title: titled ? unit.title : undefined, branch: branchOf.get(unit.id)?.trim() || undefined,
     track: stageTrack(unit), trackLabel: trackLabel(unit), monkeys: unitMonkeys(unit, order, context.now), note: unitNote(unit),
-  } : { key: unit.id, teamId: unit.id, title: unit.title, status: TEAM_LABELS[unit.status], monkeys: [] };
+  } : { key: unit.id, teamId: unit.id, title: unit.title, status: TEAM_LABELS[unit.status], monkeys: [], ...(unit.blockReason ? { note: { text: unit.blockReason, hot: false } } : {}) };
   const ghostBranch = (ghost: Ghost): Branch => {
     const state = ghost.status === "blocked" ? "Blocked" : "Queued";
     return { key: ghost.id, title: ghost.title, status: ghost.after.length ? `${state} after ${ghost.after.join(", ")}` : state, monkeys: [] };

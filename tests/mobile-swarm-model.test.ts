@@ -17,6 +17,7 @@ import {
   type SwarmRoutine, type SwarmTeamRow,
 } from "../apps/mobile/src/features/swarm/model.ts";
 import type { ProductGoal } from "../apps/mobile/src/features/teams/model.ts";
+import { buildLanes } from "../apps/mobile/src/features/swarm/lanes.ts";
 import { swarmFixture } from "./fixtures/web-swarm-data.ts";
 
 const fixture = swarmFixture();
@@ -616,4 +617,56 @@ test("a read from an earlier lifecycle neither marks nor clears a failed refetch
 
   track = readSucceeded(track, track);
   assert.deepEqual([track.failed, track.mark, state()], [false, blurred.mark + 1, "fresh"]);
+});
+
+const OWNER_WAIT = "Waiting on a provider permission that only the owner can answer.";
+
+function blockedFixture(patch: { status: string; reason?: string }, title = "legacy-cleanup", stopMembers = false) {
+  const local = swarmFixture();
+  const team = local.teams.find(item => item.title === title)!;
+  Object.assign(team, patch);
+  if (stopMembers) for (const member of team.members) member.status = "stopped";
+  const built = buildSwarm({ sessions: local.sessions, teams: local.teams, missions: local.missions, now: local.now });
+  const treeContext = { teams: local.teams, projectName: (id: string) => id, now: local.now };
+  return { team, built, treeContext, trees: buildTrees(built, treeContext) };
+}
+
+test("a blocked standalone team with stopped members is a needs-you card with its block reason", () => {
+  const { team, built, treeContext, trees } = blockedFixture({ status: "blocked", reason: OWNER_WAIT });
+  const tree = trees.find(item => item.id === team.id)!;
+  assert.deepEqual([tree.kind, tree.rank, tree.waiting], ["team", 0, 1]);
+  assert.ok(trees.slice(0, trees.indexOf(tree)).every(item => item.rank === 0));
+  assert.equal(tree.branches.length, 1);
+  assert.deepEqual(tree.branches[0]!.note, { text: OWNER_WAIT, hot: true });
+  assert.deepEqual(tree.branches[0]!.monkeys.map(monkey => monkey.agent.state), ["stopped"]);
+  assert.match(swarmSummary(built), new RegExp(`${model.totals.waitingOnPerson + 1} waiting on you`));
+
+  const section = buildLanes(built, treeContext).sections.find(item => item.units.some(unit => unit.teamId === team.id))!;
+  const unit = section.units.find(item => item.teamId === team.id)!;
+  assert.equal(unit.rank, 0);
+  assert.deepEqual(unit.note, { text: OWNER_WAIT, hot: true });
+});
+
+test("a blocked standalone team without a reason falls back to the Blocked label", () => {
+  const { team, trees } = blockedFixture({ status: "blocked" });
+  const tree = trees.find(item => item.id === team.id)!;
+  assert.deepEqual(tree.branches[0]!.note, { text: "Blocked", hot: true });
+});
+
+test("cancelled and merged teams stay off the cards", () => {
+  for (const status of ["cancelled", "merged"]) {
+    const { team, trees } = blockedFixture({ status, reason: OWNER_WAIT });
+    assert.equal(trees.some(item => item.id === team.id), false, status);
+  }
+});
+
+test("a blocked mission subteam shows its reason under the mission without raising the mission's waiting count", () => {
+  const reason = "Payments sandbox credentials expired.";
+  const { team, trees } = blockedFixture({ status: "blocked", reason }, "payments", true);
+  const tree = trees.find(item => item.kind === "mission" && item.branches.some(branch => branch.teamId === team.id))!;
+  const branch = tree.branches.find(item => item.teamId === team.id)!;
+  assert.equal(branch.status, "Blocked");
+  assert.deepEqual(branch.monkeys, []);
+  assert.deepEqual(branch.note, { text: reason, hot: false });
+  assert.equal(tree.waiting, buildTrees(model, context).find(item => item.id === tree.id)!.waiting);
 });

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { createRemoteClient, RemoteError, type RemoteConnection, type RemoteClient } from "@infinite/remote";
+import { createRemoteClient, RemoteError, type RemoteConnection, type RemoteClient, type RemoteEvents } from "@infinite/remote";
 import { MAX_PENDING_REQUESTS, UUID } from "@infinite/remote/protocol";
 import { nodeRemoteAead } from "./remote-crypto.js";
 
@@ -112,6 +112,38 @@ export function requestSlots(limit: number) {
   });
 }
 
+async function relayEvents(remote: RemoteClient, path: string, signal: AbortSignal): Promise<Response> {
+  const query = new URL(path, "http://relay.invalid").searchParams;
+  const encoder = new TextEncoder();
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  let stream: RemoteEvents | undefined, ended = false;
+  const release = () => {
+    if (ended) return false;
+    ended = true;
+    signal.removeEventListener("abort", abort);
+    stream?.close();
+    return true;
+  };
+  const fail = (error: unknown) => { if (release()) controller.error(error); };
+  const abort = () => fail(signal.reason);
+  const body = new ReadableStream<Uint8Array>({ start: value => { controller = value; }, cancel: () => { release(); } });
+  const write = (frame: string) => { if (!ended) controller.enqueue(encoder.encode(frame)); };
+  signal.throwIfAborted();
+  signal.addEventListener("abort", abort, { once: true });
+  write(": connected\n\n");
+  try {
+    stream = await remote.openEvents({
+      topics: (query.get("topics") ?? "").split(","),
+      after: Number(query.get("after") ?? 0),
+      onEvent: event => write(`event: update\ndata: ${JSON.stringify(event)}\n\n`),
+      onClose: ({ code, error }) => fail(error ?? new Error(`Live event stream closed (${code}).`)),
+    });
+  } catch (error) { release(); throw error; }
+  if (ended) stream.close();
+  signal.throwIfAborted();
+  return new Response(body, { headers: { "Content-Type": "text/event-stream; charset=utf-8" } });
+}
+
 export function createClientApi(config: ClientConfig, clientId = randomUUID()): ClientApi & { clientId: string; transport: ClientTransport } {
   const { relay, access } = config;
   if (relay !== undefined && (typeof relay?.machineId !== "string" || !UUID.test(relay.machineId))) throw new Error("Invalid machine UUID in client configuration");
@@ -133,6 +165,7 @@ export function createClientApi(config: ClientConfig, clientId = randomUUID()): 
       const caller = signal;
       let deadline: AbortSignal | undefined;
       try {
+        if (method === "GET" && path.startsWith("/events?")) return await relaySlots(() => relayEvents(transport.remote, path, caller), caller);
         const result = await relaySlots(() => {
           deadline = AbortSignal.timeout(RELAY_REQUEST_TIMEOUT_MS);
           return transport.remote.request(path, {

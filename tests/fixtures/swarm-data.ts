@@ -1,7 +1,5 @@
 import type { SwarmMember, SwarmMission, SwarmSession, SwarmTask, SwarmTeam, TeamStatus } from "@infinite/attention/swarm";
-import type { CodeMap, SessionTouches, TeamTouches } from "../../apps/web/src/swarm/types";
-
-export const LONG_TOOL = "mcp__repository_documentation__search_architecture_and_implementation_references";
+import type { CodeMap, SessionTouches, TeamTouches } from "../../apps/mobile/src/features/swarm/areas";
 
 type AttentionState = "working" | "needs-you" | "turn-finished" | "idle" | "exited" | "unavailable" | "recording-error";
 type MemberSpec = { role: string; status: string; attention?: AttentionState; profile?: "opus" | "sonnet" | "haiku" | "luna" | "flash"; tool?: string; task?: string; prompt?: "permission" | "question"; revision?: number; cost?: number };

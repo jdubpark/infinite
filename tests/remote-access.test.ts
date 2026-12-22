@@ -5,6 +5,9 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { WebSocket, WebSocketServer } from "ws";
 import { createRemoteClient, RemoteError, type RemoteClient } from "@infinite/remote";
 import { MAX_REQUEST_BYTES, MAX_EVENTS_BUFFERED_BYTES, MAX_EVENTS_EVENT_BYTES } from "@infinite/remote/protocol";
@@ -223,6 +226,36 @@ test("remote event streams replace oversized snapshots with refetch and keep del
   } finally {
     for (const stream of streams) stream.close();
     owner.close(); closeRemote(); await host.stop();
+  }
+});
+
+test("closed remote event streams free their slots after a garbage collection", { timeout: 30000 }, async () => {
+  setFlagsFromString("--expose-gc");
+  const collect = runInNewContext("gc") as () => void;
+  const host = await inProcessHost();
+  host.config.remote = { enabled: true };
+  const closeRemote = connectRemoteAccess(host.server, host.config);
+  const clients: RemoteClient[] = [];
+  const openEverySlot = async () => {
+    const client = createRemoteClient({ url: host.origin, token: host.tokens.owner });
+    clients.push(client);
+    try {
+      const streams = [];
+      for (let index = 0; index < 4; index++) streams.push(await client.openEvents({ topics: ["sessions"], onEvent: () => {}, onClose: () => {} }));
+      return { client, streams };
+    } catch { client.close(); return undefined; }
+  };
+  try {
+    let open = await openEverySlot();
+    for (const release of ["streams", "channel"] as const) {
+      assert.ok(open);
+      for (let round = 0; round < 5; round++) { collect(); await delay(20); }
+      if (release === "streams") open.streams.forEach(stream => stream.close()); else open.client.close();
+      open = await waitFor(openEverySlot, value => value !== undefined, 5000);
+    }
+  } finally {
+    for (const client of clients) client.close();
+    closeRemote(); await host.stop();
   }
 });
 

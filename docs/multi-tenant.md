@@ -40,7 +40,7 @@ flowchart TB
   K -->|Release only after verification| D
 ```
 
-This diagram is the confidential multi-tenant target, not the current trust boundary. Today, mobile and macOS clients exclusively use the single-tenant `@infinite/remote` pre-shared-key encrypted WebSocket channel (no forward secrecy; no hardware attestation), and the browser client uses same-origin HTTP/TLS against its local host and `@infinite/remote` for paired remote machines. Ordinary TLS termination must not be moved into an operator-controlled relay and described as attested end-to-end encryption.
+This diagram is the confidential multi-tenant target, not the current trust boundary. Today, mobile and macOS clients exclusively use the single-tenant `@infinite/remote` pre-shared-key encrypted WebSocket channel (no forward secrecy; no hardware attestation). Ordinary TLS termination must not be moved into an operator-controlled relay and described as attested end-to-end encryption.
 
 The operator plane can know account identifiers, tenant UUIDs, quota allocations, lifecycle status, billing, ciphertext sizes, network endpoints, and timing. It must never receive prompts, session titles, output, repository paths/content, provider keys, plaintext logs, backup keys, or recovery material. Avoid crash reports, analytics, push notification bodies, and support bundles containing these contents. Resource metadata itself is not anonymous.
 

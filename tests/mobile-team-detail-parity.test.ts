@@ -1,15 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import {
   compactAssignments, finalEvidenceOf, isAwaitingExitMember, recordedLabel, resolveMissionChild, subtaskMetaLine, unlinkedChildText, workerTone,
 } from "../apps/mobile/src/features/board/mission-subtask-model.ts";
-import {
-  compactAssignments as webCompactAssignments, resolveMissionChild as webResolveMissionChild,
-} from "../apps/web/src/mission-inspector/progress-store.ts";
 import { linearCheckedLine, linearIssueDescription, linearIssueLink } from "../apps/mobile/src/features/teams/linear-model.ts";
 import { readUsageRollup, usageFigure, usageProvenance, usageRollupLines, type UsageTotalsView } from "../apps/mobile/src/features/teams/usage-model.ts";
 import type { MissionProgressMember, MissionProgressSnapshot, MissionSubtask } from "../apps/mobile/src/api/client.ts";
 import type { LinearTracking } from "../apps/mobile/src/features/teams/model.ts";
+import { MissionProgressService, projectMissionChild } from "../packages/host/src/mission-progress.js";
+import type { TeamRun } from "../packages/host/src/team-types.js";
 
 const totals = (cost: number, messages: number, pricing: Partial<UsageTotalsView["pricing"]> = {}): UsageTotalsView => ({
   cost, messages, pricing: { configured: 0, provider: 0, unknown: 0, ...pricing },
@@ -140,41 +140,229 @@ function generatedMembers(random: () => number): MissionProgressMember[] {
   }));
 }
 
-test("the phone assignment grouping matches the web inspector on generated rosters", () => {
+const slotOf = (item: MissionProgressMember) => item.taskId === undefined ? undefined : `${item.role} ${item.taskId}`;
+const exitRecorded = (item: MissionProgressMember) => item.recordedStatus === "stopped" || (item.recordedStatus === "reported" && Boolean(item.exitConfirmedAt));
+
+function assignmentGroups(members: MissionProgressMember[]): string {
+  const { active, finished } = compactAssignments(members);
+  const groups = active.map(group => [group.member, ...group.priorAttempts].map(item => item.memberId).join("<"));
+  return `${groups.join(" ")} | ${finished.map(item => item.memberId).join(" ")}`;
+}
+
+test("the phone assignment grouping lists every assignment once and links prior attempts to their replacement", () => {
   const seed = Number(process.env.SEED ?? 608);
   const random = prng(seed);
   for (let round = 0; round < 400; round += 1) {
     const members = generatedMembers(random);
     const phone = compactAssignments(members);
-    const web = webCompactAssignments(members as Parameters<typeof webCompactAssignments>[0]);
-    assert.deepEqual(phone, web, `seed ${seed} round ${round}`);
+    const where = `seed ${seed} round ${round}`;
     const listed = [...phone.active.flatMap(group => [group.member, ...group.priorAttempts]), ...phone.finished];
-    assert.equal(listed.length, members.length, `every assignment appears once, seed ${seed} round ${round}`);
-    for (const group of phone.active) assert.equal(group.member.recordedStatus === "stopped" || (group.member.recordedStatus === "reported" && !isAwaitingExitMember(group.member)), false);
+    assert.deepEqual(listed.map(item => item.memberId).sort(), members.map(item => item.memberId).sort(), `every assignment appears once, ${where}`);
+    const heads = phone.active.map(group => group.member);
+    for (const group of phone.active) {
+      assert.equal(exitRecorded(group.member), false, where);
+      for (const prior of group.priorAttempts) {
+        assert.equal(exitRecorded(prior), true, where);
+        assert.notEqual(slotOf(prior), undefined, where);
+        assert.equal(slotOf(prior), slotOf(group.member), `a prior attempt shares the role and task of its replacement, ${where}`);
+      }
+      const revisions = group.priorAttempts.map(item => item.revision);
+      assert.deepEqual(revisions, [...revisions].sort((a, b) => a - b), where);
+      if (!group.priorAttempts.length) continue;
+      for (const other of heads.filter(item => item !== group.member && slotOf(item) === slotOf(group.member))) {
+        assert.equal(isAwaitingExitMember(group.member) && !isAwaitingExitMember(other), false, `prior attempts attach to a worker that is not awaiting exit when one exists, ${where}`);
+        if (isAwaitingExitMember(other) === isAwaitingExitMember(group.member)) assert.ok(other.revision <= group.member.revision, `prior attempts attach to the latest revision, ${where}`);
+      }
+    }
+    for (const item of phone.finished) {
+      assert.equal(exitRecorded(item), true, where);
+      assert.equal(heads.some(head => slotOf(head) !== undefined && slotOf(head) === slotOf(item)), false, `a finished assignment with a live replacement is listed under it, ${where}`);
+    }
   }
+  const pinned = prng(608);
+  const linked = Array.from({ length: 400 }, () => assignmentGroups(generatedMembers(pinned))).filter(groups => groups.includes("<"));
+  assert.equal(linked.length, 67);
+  assert.deepEqual(linked.slice(0, 24), [
+    "m0 m1 m3<m2 m4 | ", "m1<m2 m3 m4 m5 m6 | m0", "m0 m1<m2 m3 m4 m5 m6 | ", "m0 m1 m2 m3<m6 m4<m5 | ", "m1<m0 m3 m4 m5 | m2",
+    "m0<m5 m1 m2 m3 m6 | m4", "m1<m0 m2 m3 m4 m6 | m5", "m0 m1<m5 m2 m3<m6 m4 m7 | ", "m0<m4 m1 m3 | m2 m5 m6", "m1 m2<m0 m3 m4 | ",
+    "m1 m2 m5<m0<m4 | m3", "m0<m1 | ", "m0<m2 m3 m4<m1 m5 m6 | ", "m1<m6 m2 m3 m7 | m0 m4 m5", "m1 m2<m0 m3 | ",
+    "m2 m3 m4 m5<m0 m6 m7 | m1", "m0 m2 m3 m4<m1 | m5", "m0 m1 m4 m5 m6<m3 | m2 m7", "m1 m2 m3 m4<m5 m6 | m0", "m1<m0 m2 m3 | ",
+    "m0<m4 m1 m2 m3 | ", "m0 m1<m2 m3 m4 m5 m6 | ", "m0 m3<m1 m4<m2<m7 m5 m6 | ", "m2 m3 m4 m5 m6<m0 | m1",
+  ]);
 });
 
-test("the phone child resolution matches the web inspector on generated snapshots", () => {
+test("the phone assignment grouping links confirmed prior attempts to the live assignment of the same role and task", () => {
+  const stopped = member({ memberId: "m-old-1", taskId: "task-a", recordedStatus: "stopped", workerStatus: "exited", revision: 1 });
+  const reported = member({ memberId: "m-old-2", taskId: "task-a", recordedStatus: "reported", exitConfirmedAt: "2026-11-26T00:05:00.000Z", workerStatus: "exited", revision: 2 });
+  const live = member({ memberId: "m-active", taskId: "task-a", revision: 3 });
+  const reviewer = member({ memberId: "m-rev", role: "reviewer", recordedStatus: "unavailable", workerStatus: "unavailable", revision: 3 });
+  const manager = member({ memberId: "m-pm", role: "project-manager", recordedStatus: "queued", workerStatus: "not-sampled", revision: 3 });
+  const scout = member({ memberId: "m-scout-done", role: "scout", recordedStatus: "reported", exitConfirmedAt: "2026-11-26T00:04:00.000Z", workerStatus: "exited" });
+  const otherTask = member({ memberId: "m-task-b", taskId: "task-b", recordedStatus: "stopped", workerStatus: "exited" });
+  const result = compactAssignments([reported, stopped, live, reviewer, manager, scout, otherTask]);
+  assert.deepEqual(result.active.map(group => [group.member.memberId, group.priorAttempts.map(item => item.memberId)]), [
+    ["m-active", ["m-old-1", "m-old-2"]], ["m-rev", []], ["m-pm", []],
+  ]);
+  assert.deepEqual(result.finished.map(item => item.memberId), ["m-scout-done", "m-task-b"]);
+});
+
+test("a reported worker stays in the active list until the host confirms its exit", () => {
+  const awaiting = member({ memberId: "m-reported-live", taskId: "task-a", recordedStatus: "reported", revision: 2 });
+  const confirmed = member({ ...awaiting, memberId: "m-reported-confirmed", exitConfirmedAt: "2026-11-26T00:10:00.000Z", workerStatus: "exited" });
+  assert.equal(isAwaitingExitMember(awaiting), true);
+  assert.equal(isAwaitingExitMember(confirmed), false);
+  assert.deepEqual(compactAssignments([awaiting]), { active: [{ member: awaiting, priorAttempts: [] }], finished: [] });
+  assert.deepEqual(compactAssignments([confirmed]), { active: [], finished: [confirmed] });
+  const replacement = member({ memberId: "m-next", taskId: "task-a", revision: 1 });
+  assert.deepEqual(compactAssignments([confirmed, awaiting, replacement]).active.map(group => [group.member.memberId, group.priorAttempts.map(item => item.memberId)]), [
+    ["m-reported-live", []], ["m-next", ["m-reported-confirmed"]],
+  ]);
+});
+
+test("a replaced implementer in the host's projection reaches the phone as one live assignment with its prior attempt", async () => {
+  const missionId = "11111111-1111-4111-8111-111111111111";
+  const childRunId = randomUUID();
+  const replacedId = randomUUID();
+  const replacementId = randomUUID();
+  const replacementSession = randomUUID();
+  const run = {
+    id: childRunId,
+    projectId: "repo-api",
+    missionId,
+    revision: 2,
+    status: "implementing",
+    updatedAt: "2026-11-26T02:00:00.000Z",
+    tasks: [{ id: "task-api", revision: 2, memberId: replacementId }],
+    members: [
+      { runId: childRunId, memberId: replacedId, sessionId: randomUUID(), revision: 2, role: "implementer", taskId: "task-api", status: "stopped", exitConfirmedAt: "2026-11-26T01:55:00.000Z" },
+      { runId: childRunId, memberId: replacementId, sessionId: replacementSession, revision: 2, role: "implementer", taskId: "task-api", status: "running" },
+    ],
+    checks: [],
+  } as unknown as TeamRun;
+  const service = new MissionProgressService({
+    missions: {
+      progressSource: () => ({
+        id: missionId,
+        title: "Mission with replacement",
+        status: "working",
+        revision: 2,
+        updatedAt: "2026-11-26T02:00:00.000Z",
+        subtasks: [{ id: "api", title: "API", repoProjectId: "repo-api", status: "running", teamId: childRunId }],
+      }),
+    },
+    teams: { missionProgressChild: () => projectMissionChild(run, missionId, "repo-api") },
+    manager: {
+      meta: (sessionId: string) => ({
+        session: {
+          team: sessionId === replacementSession
+            ? { runId: childRunId, memberId: replacementId, revision: 2, role: "implementer", taskId: "task-api" }
+            : undefined,
+        },
+      }),
+      state: async () => ({ status: "running" }),
+    },
+  } as unknown as ConstructorParameters<typeof MissionProgressService>[0]);
+
+  const page = await service.read(missionId);
+  const snapshot = page.snapshot as unknown as MissionProgressSnapshot;
+  const resolved = resolveMissionChild(missionId, { id: "api", repoProjectId: "repo-api", teamId: childRunId }, snapshot);
+  assert.equal(resolved.kind, "linked");
+  if (resolved.kind !== "linked") return;
+  assert.equal(resolved.verifiedTeamId, childRunId);
+  const assignments = resolved.child.assignments;
+  assert.deepEqual(assignments.map(item => item.memberId).sort(), [replacedId, replacementId].sort());
+  const grouped = compactAssignments(assignments);
+  assert.deepEqual(grouped.active.map(group => [group.member.memberId, group.priorAttempts.map(item => item.memberId)]), [[replacementId, [replacedId]]]);
+  assert.deepEqual(grouped.finished, []);
+
+  const reviewer = member({ runId: childRunId, memberId: randomUUID(), sessionId: randomUUID(), revision: 2, role: "reviewer" });
+  const withReviewer = compactAssignments([...assignments, reviewer]);
+  assert.deepEqual(withReviewer.active.map(group => [group.member.memberId, group.priorAttempts.map(item => item.memberId)]), [
+    [replacementId, [replacedId]], [reviewer.memberId, []],
+  ]);
+  assert.deepEqual(withReviewer.finished, []);
+
+  assert.equal(resolveMissionChild(missionId, { id: "api", repoProjectId: "repo-api", teamId: randomUUID() }, snapshot).kind, "mismatched");
+  assert.equal(resolveMissionChild(missionId, { id: "api", repoProjectId: "repo-web", teamId: childRunId }, snapshot).kind, "mismatched");
+});
+
+test("the phone child resolution requires the mission, the repository and the recorded team to match", () => {
+  const linkedChild = { kind: "linked" as const, runId: "run-api", missionId: "mission", projectId: "repo-api", revision: 3, status: "implementing", assignments: [], checks: [] };
+  const withChild = (child: Record<string, unknown>, missionId = "mission"): MissionProgressSnapshot => ({
+    mission: { id: missionId, title: "M", status: "working", revision: 3 },
+    subtasks: [{ id: "api", title: "Update API", repoProjectId: "repo-api", status: "running", child }],
+  }) as MissionProgressSnapshot;
+  const recorded = { id: "api", repoProjectId: "repo-api", teamId: "run-api" };
+  const unrecorded = { id: "api", repoProjectId: "repo-api" };
+  const kind = (subtask: Pick<MissionSubtask, "id" | "repoProjectId" | "teamId">, snapshot?: MissionProgressSnapshot, options = {}) => resolveMissionChild("mission", subtask, snapshot, options).kind;
+
+  assert.equal(kind(recorded, undefined, { progressLoading: true }), "loading");
+  assert.equal(kind(unrecorded, undefined, { progressLoading: true }), "loading");
+  const failed = resolveMissionChild("mission", recorded, undefined, { progressError: "timeout", progressLoading: true });
+  assert.equal(failed.kind, "unavailable");
+  assert.match(failed.kind === "unavailable" ? failed.reason : "", /timeout/);
+  assert.equal(kind(recorded), "unavailable");
+
+  const verified = resolveMissionChild("mission", recorded, withChild(linkedChild));
+  assert.equal(verified.kind, "linked");
+  assert.equal(verified.kind === "linked" ? verified.verifiedTeamId : "", "run-api");
+
+  assert.equal(kind(recorded, withChild({ kind: "mismatched" })), "mismatched");
+  assert.equal(kind(recorded, withChild({ kind: "missing" })), "missing");
+  assert.equal(kind(recorded, withChild({ ...linkedChild, runId: "run-other-team" })), "mismatched");
+  assert.equal(kind(recorded, withChild({ ...linkedChild, runId: "" })), "mismatched");
+  assert.equal(kind(recorded, withChild({ ...linkedChild, projectId: "repo-other" })), "mismatched");
+  assert.equal(kind(recorded, withChild({ ...linkedChild, missionId: "other-mission" })), "mismatched");
+  assert.equal(kind(unrecorded, withChild(linkedChild)), "mismatched");
+  assert.equal(kind(recorded, withChild(linkedChild, "other-mission")), "unavailable");
+
+  assert.equal(kind(unrecorded, withChild({ kind: "not-created" })), "not-created");
+  assert.equal(kind(recorded, withChild({ kind: "not-created" })), "unavailable");
+  assert.equal(kind({ id: "unlisted", repoProjectId: "repo-api" }, withChild(linkedChild)), "unavailable");
+});
+
+function generatedChild(random: () => number) {
+  const subtask = { id: "sub", repoProjectId: "repo", ...(random() < 0.7 ? { teamId: pick(random, ["run-a", "run-b"]) } : {}) };
+  const childKind = pick(random, ["not-created", "missing", "mismatched", "linked", "absent"] as const);
+  const snapshot: MissionProgressSnapshot | undefined = random() < 0.15 ? undefined : {
+    mission: { id: random() < 0.9 ? "mission" : "other", title: "M", status: "working", revision: 1 },
+    subtasks: childKind === "absent" ? [] : [{
+      id: "sub", title: "Sub", repoProjectId: "repo", status: "running",
+      child: childKind === "linked"
+        ? { kind: "linked", runId: pick(random, ["run-a", "run-b", ""]), missionId: random() < 0.9 ? "mission" : "other", projectId: random() < 0.9 ? "repo" : "elsewhere", revision: 1, status: "implementing", assignments: [], checks: [] }
+        : { kind: childKind },
+    }],
+    ...(random() < 0.3 ? { subtasksTruncated: true as const } : {}),
+  };
+  const options = { ...(random() < 0.3 ? { progressError: "offline" } : {}), progressLoading: random() < 0.5 };
+  const observed = !snapshot ? "no snapshot" : snapshot.mission.id === "mission" ? childKind : "other mission";
+  return { subtask, snapshot, options, observed };
+}
+
+test("the phone child resolution links only the recorded team and keeps its outcome for each generated snapshot", () => {
   const seed = Number(process.env.SEED ?? 1608);
   const random = prng(seed);
   for (let round = 0; round < 400; round += 1) {
-    const subtask = { id: "sub", repoProjectId: "repo", ...(random() < 0.7 ? { teamId: pick(random, ["run-a", "run-b"]) } : {}) };
-    const childKind = pick(random, ["not-created", "missing", "mismatched", "linked", "absent"] as const);
-    const snapshot: MissionProgressSnapshot | undefined = random() < 0.15 ? undefined : {
-      mission: { id: random() < 0.9 ? "mission" : "other", title: "M", status: "working", revision: 1 },
-      subtasks: childKind === "absent" ? [] : [{
-        id: "sub", title: "Sub", repoProjectId: "repo", status: "running",
-        child: childKind === "linked"
-          ? { kind: "linked", runId: pick(random, ["run-a", "run-b", ""]), missionId: random() < 0.9 ? "mission" : "other", projectId: random() < 0.9 ? "repo" : "elsewhere", revision: 1, status: "implementing", assignments: [], checks: [] }
-          : { kind: childKind },
-      }],
-      ...(random() < 0.3 ? { subtasksTruncated: true as const } : {}),
-    };
-    const options = { ...(random() < 0.3 ? { progressError: "offline" } : {}), progressLoading: random() < 0.5 };
+    const { subtask, snapshot, options } = generatedChild(random);
     const phone = resolveMissionChild("mission", subtask, snapshot, options);
-    const web = webResolveMissionChild({ id: "mission" }, subtask, (snapshot ?? null) as Parameters<typeof webResolveMissionChild>[2], options);
-    assert.equal(phone.kind, web.kind, `seed ${seed} round ${round}`);
-    if (phone.kind === "linked" && web.kind === "linked") assert.equal(phone.verifiedTeamId, web.verifiedTeamId);
+    const child = snapshot?.subtasks[0]?.child;
+    const bound = snapshot?.mission.id === "mission" && child?.kind === "linked" && child.missionId === "mission" && child.projectId === "repo" && child.runId !== "" && child.runId === subtask.teamId;
+    assert.equal(phone.kind === "linked", Boolean(bound), `a child links only when the mission, repository and recorded team all match, seed ${seed} round ${round}`);
     if (phone.kind === "linked") assert.equal(phone.verifiedTeamId, subtask.teamId, "entries only load for the subtask's recorded team");
   }
+  const pinned = prng(1608);
+  const outcomes: Record<string, number> = {};
+  for (let round = 0; round < 400; round += 1) {
+    const { subtask, snapshot, options, observed } = generatedChild(pinned);
+    const outcome = `${observed}, ${subtask.teamId ? "team recorded" : "no team"}: ${resolveMissionChild("mission", subtask, snapshot, options).kind}`;
+    outcomes[outcome] = (outcomes[outcome] ?? 0) + 1;
+  }
+  assert.deepEqual(outcomes, {
+    "absent, no team: unavailable": 21, "absent, team recorded: unavailable": 52, "linked, no team: mismatched": 18,
+    "linked, team recorded: linked": 12, "linked, team recorded: mismatched": 32, "mismatched, no team: mismatched": 23,
+    "mismatched, team recorded: mismatched": 38, "missing, no team: missing": 13, "missing, team recorded: missing": 42,
+    "no snapshot, no team: loading": 5, "no snapshot, no team: unavailable": 13, "no snapshot, team recorded: loading": 14,
+    "no snapshot, team recorded: unavailable": 26, "not-created, no team: not-created": 17, "not-created, team recorded: unavailable": 40,
+    "other mission, no team: unavailable": 11, "other mission, team recorded: unavailable": 23,
+  });
 });

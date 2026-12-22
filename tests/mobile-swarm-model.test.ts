@@ -17,7 +17,7 @@ import {
   type SwarmRoutine, type SwarmTeamRow,
 } from "../apps/mobile/src/features/swarm/model.ts";
 import type { ProductGoal } from "../apps/mobile/src/features/teams/model.ts";
-import { swarmFixture } from "./fixtures/web-swarm-data.ts";
+import { swarmFixture } from "./fixtures/swarm-data.ts";
 
 const fixture = swarmFixture();
 const model = buildSwarm({ sessions: fixture.sessions, teams: fixture.teams, missions: fixture.missions, now: fixture.now });

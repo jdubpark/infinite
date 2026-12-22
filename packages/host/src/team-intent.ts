@@ -262,7 +262,8 @@ export class TeamIntent {
 
   private checker(holder: IntentHolder, author: TeamMember | undefined) {
     const autonomous = holder.run.autonomy === "autonomous";
-    const choice = chooseIntentChecker(holder.run.lineup, author?.modelProfile, this.host.limited(), autonomous);
+    const waitForLimited = autonomous || holder.run.relayApplied === true;
+    const choice = chooseIntentChecker(holder.run.lineup, author?.modelProfile, this.host.limited(), waitForLimited);
     if (autonomous && "skipped" in choice) {
       this.host.block(holder, new TeamError(409, "no-independent-evaluator", "The autonomous plan requires an evaluator independent of its coordinator and author."));
     }

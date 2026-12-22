@@ -1,6 +1,6 @@
 import express from "express";
 import { browserSessionCookie } from "./browser-session.js";
-import { ProjectContexts, contextLinksRequest } from "./project-context.js";
+import { ProjectContexts, contextLinksRequest, contextRequest } from "./project-context.js";
 import { createServer } from "node:http";
 import { connectTerminals, terminalPages } from "./terminal-stream.js";
 import { connectNativeFrontends } from "./native-bridge.js";
@@ -2019,18 +2019,13 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   app.put("/api/projects/:id/context", requireRole(["owner"]), (req, res) => {
     if (!config.projects.some((p) => p.id === req.params.id))
       return res.status(404).json({ error: "Unknown project" });
-    const body = z
-      .object({
-        text: z.string().max(24000),
-        expectedVersion: z.number().int().min(0),
-      })
-      .strict()
-      .parse(req.body);
+    const body = contextRequest.parse(req.body);
     return res.json(
       manager.projectContexts.setContext(
         String(req.params.id),
         body.text,
         body.expectedVersion,
+        body.expectedBindingId,
       ),
     );
   });

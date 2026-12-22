@@ -45,6 +45,8 @@ import {
 } from "../packages/host/src/outcome-store.js";
 import { EvidenceStore, evidenceDatabasePath } from "../packages/host/src/evidence/store.js";
 import { EvidenceError, type EvidenceDb, type EvidenceModule, type EvidenceTx } from "../packages/host/src/evidence/types.js";
+import { EventOutbox } from "../packages/host/src/evidence/outbox.js";
+import { outcomeProjector } from "../packages/host/src/outcome-projector.js";
 import { configurationModule } from "../packages/host/src/configuration-store.js";
 
 type Fixture = { root: string; path: string; key: Buffer; close: () => void };
@@ -590,7 +592,7 @@ test("a version 1 store migrates in place", () => {
       .map(table => table.name);
     for (const table of ["outcome_signals", "base_scans", "base_scan_state"]) assert.ok(tables.includes(table), table);
     const stored = store.read(db => db.get<{ version: number }>("SELECT version FROM schema_modules WHERE name='outcomes'"));
-    assert.equal(stored?.version, 7);
+    assert.equal(stored?.version, 8);
     assert.equal(Object.hasOwn(row!, "track"), false);
     const columns = store.read(db => db.all<{ name: string }>("SELECT name FROM pragma_table_info('outcomes')"))
       .map(column => column.name);
@@ -932,7 +934,7 @@ test("a version 2 store migrates to version 3 and indexes goals and missions", (
     const stored = store.read(db => db.get<{ version: number; read_version: number }>(
       "SELECT version, read_version FROM schema_modules WHERE name='outcomes'",
     ));
-    assert.deepEqual({ ...stored }, { version: 7, read_version: 2 });
+    assert.deepEqual({ ...stored }, { version: 8, read_version: 2 });
 
     const refs = store.read(db => ({
       goal: db.index("goal", GOAL),
@@ -1331,7 +1333,7 @@ test("a version 3 store migrates to version 4 and fills the routing columns", ()
     const stored = store.read(db => db.get<{ version: number; read_version: number }>(
       "SELECT version, read_version FROM schema_modules WHERE name='outcomes'",
     ));
-    assert.deepEqual({ ...stored }, { version: 7, read_version: 2 });
+    assert.deepEqual({ ...stored }, { version: 8, read_version: 2 });
 
     const migrated = store.read(db => ({
       featureMap: db.index("feature-map", "map-1"),
@@ -1609,4 +1611,36 @@ test("a route read maps every column, includes rows ended at since, and sorts by
     store?.close();
     f.close();
   }
+});
+
+test("the version 7 outcomes cursor advances through the first live search without replaying old outcomes", () => {
+  const f = fixture();
+  let store = open(f);
+  try {
+    store.register(configurationModule());
+    store.register({ ...outcomeModule(), version: 7 });
+    const old = new EventOutbox(store);
+    const original = outcomeProjector(store);
+    old.registerProjector({ ...original, kinds: original.kinds.filter(kind => !/^(search|relay)\./.test(kind)) });
+    const runId = "run-1";
+    const base = { runId, revision: 1, at: NOW };
+    assert.ok(old.flush([{ ...base, key: "create", kind: "run.created", data: { v: 1, projectId: "example" } }]).stored);
+    store.write(tx => {
+      writeOutcome(tx, outcomeRow());
+      tx.run("UPDATE projector_cursors SET lost=2 WHERE name='outcomes'");
+    });
+    store.close();
+    store = open(f);
+    const next = new EventOutbox(store);
+    store.register(configurationModule());
+    store.register(outcomeModule());
+    next.registerProjector(outcomeProjector(store));
+    const cursor = () => store.read(db => db.get("SELECT seq,lost FROM projector_cursors WHERE name='outcomes'"));
+    assert.deepEqual({ ...cursor() }, { seq: 1, lost: 2 });
+    assert.ok(next.flush([{ ...base, key: "arm", kind: "search.started", taskId: "task-a", memberId: "member-1",
+      data: { v: 1, searchId: "s", mode: "live", armedAt: NOW } }]).stored);
+    assert.deepEqual(next.advance().blocked, []);
+    assert.deepEqual({ ...cursor() }, { seq: 2, lost: 2 });
+    assert.equal(store.read(db => readOutcome(db, "run-1:member-1"))?.source, "search");
+  } finally { store.close(); f.close(); }
 });

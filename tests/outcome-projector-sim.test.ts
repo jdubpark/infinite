@@ -13,7 +13,7 @@ import { outcomeProjector } from "../packages/host/src/outcome-projector.js";
 import { computeOutcomeCost, refreshOutcomeCostsForSessions, syncOutcomeCosts } from "../packages/host/src/outcome-cost.js";
 import { levels, rowExclusion, roundCounts, type RowState, scanGap } from "../packages/host/src/outcome-rules.js";
 import { linksOf, rowSignals } from "../packages/host/src/outcome-signals.js";
-import { OUTCOME_KINDS, outcomeModule, readOutcome, readSummary, runOutcomes } from "../packages/host/src/outcome-store.js";
+import { OUTCOME_KINDS, outcomeModule, readOutcome, readSummary, runOutcomes, selectRoutingEvidence } from "../packages/host/src/outcome-store.js";
 import { runEventKey } from "../packages/host/src/run-events.js";
 import { usageModule, writeRecord, writeRecordWithOwner, writeSession } from "../packages/host/src/usage-store.js";
 import { bump, type Counts, type Rand, rand, RunScript } from "./outcome-sim-script.js";
@@ -739,5 +739,62 @@ test("outcome simulator P9 catches a stale list_usd left behind after a usage re
   } finally {
     live?.store.close();
     if (root !== undefined) rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("P10 keeps live assignments and clean handoffs out of routing under replay, rollback and restart", t => {
+  const seed = SEEDS[0]!;
+  t.diagnostic(`attribution seed ${seed}`);
+  const r = rand(seed);
+  const root = mkdtempSync(join(tmpdir(), "infinite-attribution-"));
+  const live = new Live(evidenceDatabasePath(root), createHash("sha256").update(`attribution:${seed}`).digest());
+  const expected = new Map<string, [string, string | null]>();
+  const check = () => live.store.read(db => {
+    for (const [id, pair] of expected) {
+      const row = readOutcome(db, id);
+      same(`seed ${seed}`, `P10 attribution ${id}`, [row?.source, row?.experimentRef], pair);
+    }
+    const eligible = selectRoutingEvidence(db, { provider: "claude", model: "m-1", effort: null }, "start", "");
+    assert.equal(eligible.length, 0, `P10 routing seed ${seed}`);
+  });
+  try {
+    for (let i = 0; i < 6; i++) {
+      const runId = `sim-${i}`, revision = r.int(1, 5), relay = i % 2 === 1;
+      const searchId = `s-${i}`, at = new Date(T0 + i * 1000).toISOString();
+      const event = (kind: string, data: Row, memberId?: string): OutboxEvent => ({
+        runId, revision, at, key: runEventKey(kind, runId, [memberId ?? ""]), kind, data: { v: 1, ...data },
+        ...(memberId ? { memberId, taskId: "a" } : {}),
+      });
+      const marker = relay ? event("relay.applied", {}) : event("search.started", { searchId, mode: "live", armedAt: at }, "first");
+      live.flush([event("run.created", { projectId: "example", purpose: "work" })]);
+      check();
+      live.arm(1);
+      live.flush([marker]);
+      check();
+      live.restart();
+      check();
+      live.flush([marker, marker]);
+      check();
+      const attempts = r.int(2, 4);
+      for (let n = 0; n < attempts; n++) {
+        const id = n ? `replacement-${n}` : "first";
+        const start = event("member.started", { role: "implementer", provider: "claude", model: "m-1",
+          ...(n ? { replaces: { cause: "limit", memberId: n === 1 ? "first" : `replacement-${n - 1}` } } : {}) }, id);
+        const end = event("member.stopped", { role: "implementer", reason: n === attempts - 1 ? "stall" : "limit" }, id);
+        const sequence = r.chance(0.5) ? [start, end] : [end, start];
+        for (const operation of [...sequence, r.pick(sequence), marker]) {
+          if (r.chance(0.25)) { live.restart(); check(); }
+          live.flush([operation]);
+          expected.set(`${runId}:${id}`, relay ? ["relay", runId] : ["search", searchId]);
+          check();
+        }
+      }
+    }
+    assert.equal(live.fired, 6);
+    live.store.write(tx => tx.run("UPDATE outcomes SET source='production' WHERE outcome_id='sim-0:first'"));
+    assert.throws(check, /P10 attribution/);
+  } finally {
+    live.store.close();
+    rmSync(root, { recursive: true, force: true });
   }
 });

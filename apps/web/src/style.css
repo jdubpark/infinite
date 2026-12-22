@@ -138,6 +138,11 @@ small,
   font-weight: 600;
   letter-spacing: -0.045em;
 }
+.brand-mark {
+  width: 37px;
+  height: 18px;
+  flex: none;
+}
 .icon-button {
   display: inline-flex;
   align-items: center;

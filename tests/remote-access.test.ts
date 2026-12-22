@@ -296,11 +296,11 @@ test("relay tampering and replay fail closed; a lost mutation receipt is never r
     await waitFor(() => client.request("/me").then(() => true).catch(() => false), value => value);
     const beforeTamper = runner.requests.length;
     proxy.corrupt();
-    await assert.rejects(client.request("/projects/project/context", { method: "PUT", body: { text: "must not arrive", expectedVersion: 0 } }), (error: RemoteError) => error.code === "delivery-unknown");
+    await assert.rejects(client.request("/projects/project/context", { method: "PUT", body: { text: "must not arrive", expectedVersion: 0, expectedBindingId: "binding-a" } }), (error: RemoteError) => error.code === "delivery-unknown");
     assert.equal(runner.requests.length, beforeTamper, "unauthenticated ciphertext never crosses the HTTP boundary");
     await client.request("/me");
     proxy.loseResponse();
-    const mutation = { text: "delivered but receipt lost", expectedVersion: 0 };
+    const mutation = { text: "delivered but receipt lost", expectedVersion: 0, expectedBindingId: "binding-a" };
     await assert.rejects(client.request("/projects/project/context", { method: "PUT", body: mutation }), (error: RemoteError) => error.code === "delivery-unknown");
     assert.deepEqual(runner.requests.at(-1)?.body, mutation, "the interruption happened after delivery");
     const delivered = runner.requests.length;

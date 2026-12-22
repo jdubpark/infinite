@@ -139,7 +139,7 @@ test("cmux launch uses the shared verified project context and rejects a revoked
   let current = new Map([["project", { companyId: "company-original", repositoryId: "remote:github.com/example/original" }]]);
   const contexts = new ProjectContexts(f.config, f.key, () => current);
   const marker = "cmux verified owner note";
-  contexts.setContext("project", marker, 0);
+  contexts.setContext("project", marker, 0, contexts.context("project").bindingId);
   await f.useProjectContexts(contexts);
 
   const request = { requestId: randomUUID(), provider: "claude", projectId: "project", title: "Context launch", prompt: "Inspect the code" } as const;

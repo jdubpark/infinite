@@ -59,7 +59,7 @@ export async function launcherFixture(t: TestContext, projectBase?: string, laun
     projects: [{ ...config.projects[0], path: join(root, "project"), ...(launcherOptions.prepare ? { team: { checks: [] } } : {}) }], sprites: f.config };
   mkdirSync(hostConfig.projects[0].path);
   const slots = new Manager({ ...hostConfig, maxSessions: launcherOptions.maxSessions ?? 1 }, f.key);
-  slots.projectContexts.setContext(projectId, context.text, 0);
+  slots.projectContexts.setContext(projectId, context.text, 0, slots.projectContexts.context(projectId).bindingId);
   const state = { ready: true, failCreate: false, events: [] as string[], saves: [] as TeamMember[],
     records: [] as TeamRun[], operations: 0, operation: undefined as Promise<void> | undefined,
     sessions: [] as TeamLaunchScope[], hosts: [] as Provider[], limits: [] as ProviderLimit[], beforeHost: async (_member: TeamMember) => {} };

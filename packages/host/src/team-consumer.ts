@@ -5,6 +5,7 @@ import { setStoredMemberPrompt, teamDeliveryBranch, teamPromptSpec, type BuiltPr
 import { reviewEvidenceProblems } from "./team-acceptance.js";
 import { checkFeedback } from "./team-check-output.js";
 import { runCheckCommands, type CheckBatch, type CheckIdentity } from "./team-check-batch.js";
+import { assertRelayPlacement } from "./goal-relay-placement.js";
 import { spriteChecksEnabled } from "./sprites/check-run.js";
 import { runSpriteChecks, spriteImageSetup } from "./team-sprite-checks.js";
 import type { RouterStart, RoutingRecorder } from "./routing-recorder.js";
@@ -808,7 +809,7 @@ export class TeamConsumer {
     run.status = "verifying";
     const sprites = this.host.options?.sprites;
     const onSprite = sprites && spriteChecksEnabled(sprites.config, run) ? sprites : undefined;
-    if (run.relayApplied && !onSprite) throw new TeamError(409, "relay-isolation-required", "This run requires isolated Sprite checks.");
+    assertRelayPlacement(stored, this.host.config, onSprite);
     this.host.operation(stored, "check", async (signal): Promise<CheckBatch> => {
       if (onSprite) {
         const configured = run.handoff?.project ?? this.host.config.projects.find(project => project.id === run.projectId)?.team;

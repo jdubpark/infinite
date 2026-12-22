@@ -3,15 +3,91 @@ import { createHash, randomUUID } from "node:crypto";
 import test from "node:test";
 import type { CheckObservation } from "../packages/host/src/check-observations.js";
 import { canonicalJson } from "../packages/host/src/evidence/crypto.js";
-import { relayEvidence, type RelayReason } from "../packages/host/src/goal-relay-evidence.js";
+import { calibrationPreview, relayEvidence, type RelayReason } from "../packages/host/src/goal-relay-evidence.js";
 import { goalRelayIsolation } from "../packages/host/src/goal-relay-isolation.js";
 import { optimizationRelaySchema } from "../packages/host/src/goal-relay-policy.js";
+import { applyOwnerOps } from "../packages/host/src/objective-ops.js";
 import { definitionDigest } from "../packages/host/src/objective-receipts.js";
 import type { Stored } from "../packages/host/src/teams.js";
 import { relayFixture } from "./helpers/relay-fixture.js";
 
 const now = () => new Date().toISOString();
 const digest = (value: unknown) => createHash("sha256").update(canonicalJson(value)).digest("hex");
+
+test("only an exact replay of both advisory intent checks proves the same objective", { timeout: 120_000 }, async t => {
+  const { calibrationOwner, profile, first, second, older, current, owner, input } = await relayFixture(t, { mixed: true });
+  const source = { ...input, goal: calibrationOwner.goal, objective: calibrationOwner.objectiveRecord };
+  const before = structuredClone([owner, calibrationOwner, older, current, first, second]);
+  for (const [start, end, goal] of [[older, current, owner], [first, second, calibrationOwner]] as const) {
+    assert.equal(end.run.goal!.record!.version, start.run.goal!.record!.version + 1);
+    assert.equal(goal.objectiveRecord.version, end.run.goal!.record!.version + 1);
+  }
+  assert.equal(calibrationPreview(source, profile.evaluator).reason, "observed");
+  assert.equal(relayEvidence(input).reason, "eligible");
+  const cases: ((item: Stored) => void)[] = [
+    item => delete item.intentCheck,
+    item => item.intentCheck!.status = "skipped",
+    item => item.intentCheck!.checkerMemberId = randomUUID(),
+    item => item.intentCheck!.revision++,
+    item => item.run.goal!.record!.version++,
+    item => item.run.goal!.record!.register!.omitted = 1,
+    item => item.run.goal!.record!.criteria[1]!.statement = "Other contract",
+    item => item.run.members.find(member => member.role === "intent-checker")!.status = "running",
+    item => item.run.members.find(member => member.role === "intent-checker")!.modelProfile = item.run.lineup!.coordinator,
+    item => {
+      const report = item.run.members.find(member => member.role === "intent-checker")!.report;
+      assert.ok(report?.kind === "intent-check");
+      report.items.push({ dimension: "approach", why: "new approach", disposition: "assume", criticality: "detail",
+        assumption: { statement: "Different advice", refutedBy: "Something else", test: { kind: "owner" } } });
+    },
+  ];
+  for (const change of cases) {
+    for (const original of [older, current, first, second]) {
+      const copy = structuredClone(original);
+      change(copy);
+      const lookup = (id: string) => id === copy.run.id ? copy : input.lookup(id);
+      const result = original.run.goal!.id === owner.goal.id ? relayEvidence({ ...input, lookup })
+        : calibrationPreview({ ...source, lookup }, profile.evaluator);
+      assert.equal(result.reason, "objective-changed", String(change));
+    }
+  }
+  const set = (record: typeof owner.objectiveRecord, status: "refuted" | "verified") =>
+    applyOwnerOps(record, { version: record.version, ops: [{ op: "assumption.set", id: "a1", status }] },
+      { configured: input.configured, requestId: randomUUID(), at: now() });
+  const changed = set(owner.objectiveRecord, "refuted");
+  assert.equal(relayEvidence({ ...input, objective: changed }).reason, "objective-changed");
+  assert.equal(relayEvidence({ ...input, objective: set(changed, "verified") }).reason, "objective-changed");
+  assert.deepEqual([owner, calibrationOwner, older, current, first, second], before);
+});
+
+test("the owner can inspect calibration evidence without creating or approving a profile", { timeout: 120_000 }, async t => {
+  const { calibrationOwner, profile, first, second, input, openTeam } = await relayFixture(t);
+  const source = { ...input, goal: calibrationOwner.goal, objective: calibrationOwner.objectiveRecord };
+  const snapshot = structuredClone([calibrationOwner, first, second]);
+  const { calibration, heldOutApproval: _approval, ...fields } = profile;
+  assert.equal(second.run.baseCommit, first.run.headCommit);
+  assert.equal(second.run.tasks[0]!.commit, undefined);
+  const expected = {
+    reason: "observed", fields, baseline: calibration.baseline, teamIds: calibration.teamIds,
+    measurements: [first, second].map(stored => ({
+      checkId: stored.run.checkReceipts![0]!.id, finishedAt: stored.register!.pass!.finishedAt, value: 120,
+    })), observedDifference: 0,
+  };
+  const teams = openTeam();
+  t.after(() => teams.close());
+  const request = { owner: calibrationOwner, evaluator: profile.evaluator };
+  assert.deepEqual(teams.relayCalibration(request), expected);
+  assert.deepEqual(teams.relayCalibration(request), expected);
+  assert.deepEqual(calibrationPreview(source, profile.evaluator), expected);
+  assert.deepEqual(calibrationPreview(source, "other.mjs"), { reason: "pins-unproven" });
+  assert.deepEqual(calibrationPreview(input, profile.evaluator), { reason: "baseline-changed" });
+  assert.deepEqual(calibrationPreview({ ...source, lookup: () => undefined }, profile.evaluator), { reason: "cycle-gap" });
+  const changed = structuredClone(second);
+  changed.run.checkReceipts![0]!.toolchain.nodeVersion = "different";
+  assert.deepEqual(calibrationPreview({ ...source, lookup: id => id === second.run.id ? changed : source.lookup(id) },
+    profile.evaluator), { reason: "measurement-changed" });
+  assert.deepEqual([calibrationOwner, first, second], snapshot);
+});
 
 test("the relay accepts only the final reviewed pair under the owner's frozen calibration", { timeout: 120_000 }, async t => {
   const { owner, input, first, older, current, profile, isolation } = await relayFixture(t);

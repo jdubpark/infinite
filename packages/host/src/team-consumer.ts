@@ -658,13 +658,20 @@ export class TeamConsumer {
     const task = run.tasks.find(item => item.id === member.taskId);
     if (member.role === "implementer" && !task) throw new TeamError(409, "invalid-task", "The implementer has no current task assignment.");
     if (member.role === "implementer" && this.host.searchRuntime?.onMemberResult(stored, member)) return;
+    const released = member.role === "implementer" && !run.replay ? this.host.searchRuntime?.findMemberSearch(run, member.memberId, "live") : undefined;
+    const capture = released && this.host.searchRuntime?.selectedResult(run, released)?.contestant;
     run.status = "integrating";
     const recovery = run.deliveryRecovery;
     const carriedFrom = member.role === "integrator" && !run.replay && recovery?.status === "replanning" && recovery.revision === run.revision && !recovery.integratedHeadCommit &&
       recovery.baseHeadCommit === member.baseCommit && member.baseCommit === run.baseCommit ? recovery.carriedFromHeadCommit : undefined;
     this.host.operation(stored, "result", async signal => {
       const measureSearch = Boolean(member.role === "implementer" && task && !run.replay && this.host.searchRuntime?.findOpenMemberSearch(run, member.memberId, "measure"));
-      const commit = await captureMemberResult(member.cwd, member.baseCommit, member.role === "implementer" ? task!.paths : run.goal?.allowedPaths, this.host.prefixFor(run), signal, { retainForSearch: measureSearch });
+      if (capture?.gate?.result === "fail-scope")
+        throw new TeamError(409, "task-scope-violation", "The primary result changed files outside its assigned paths. Its isolated workspace was preserved.");
+      if (capture?.captured && !capture.commit && capture.gate?.result !== "fail-empty")
+        throw new TeamError(409, "invalid-search-result", "The captured primary result is missing its commit.");
+      const commit = capture?.captured ? capture.commit : await captureMemberResult(member.cwd, member.baseCommit,
+        member.role === "implementer" ? task!.paths : run.goal?.allowedPaths, this.host.prefixFor(run), signal, { retainForSearch: measureSearch });
       let head = commit ? (run.replay ? commit : await integrateMemberResult(run.workspace, member.cwd, commit, this.host.prefixFor(run), signal)) : run.headCommit!;
       if (carriedFrom && commit) {
         const recorded = await recordCarriedMerge({ workspace: run.workspace, reviewedHead: carriedFrom, baseHead: run.baseCommit, integratedHead: head, branch: run.branch, prefix: this.host.prefixFor(run), signal });

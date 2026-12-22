@@ -229,19 +229,61 @@ export class TeamSearchRuntime {
   }
 
   private isReleasedChampion(search: SearchState, memberId: string): boolean {
-    return (search.state === "exhausted" || search.state === "abandoned")
-      && search.contestants[0]?.memberId === memberId
-      && search.contestants[0]?.left === undefined;
+    return (search.state === "exhausted" || search.state === "abandoned") && search.contestants[0]?.memberId === memberId;
+  }
+
+  selectedResult(run: TeamRun, search: SearchState) {
+    const current = run.searches?.find(item => item.id === search.id);
+    if (!current || current.mode !== "live" || current.state !== search.state || current.baseCommit !== search.baseCommit ||
+        current.decisionKey !== search.decisionKey || current.winner !== search.winner) return;
+    const task = this.currentTask(run, current);
+    if (!task || task.status !== "running") return;
+    const primary = current.contestants[0]!;
+    const contestant = current.state === "resolved" ? current.contestants.find(item => item.memberId === current.winner)
+      : this.isReleasedChampion(current, primary.memberId) ? primary : undefined;
+    if (!contestant?.resultAt || contestant.left || (task.memberId !== primary.memberId && task.memberId !== contestant.memberId)) return;
+    const member = run.members.find(item => item.memberId === contestant.memberId);
+    if (!member || member.runId !== run.id || member.revision !== run.revision || member.role !== "implementer" ||
+        member.baseCommit !== current.baseCommit || member.taskId !== task.id || member.status !== "stopped" ||
+        member.report?.kind !== "result" || member.workspaceRemovedAt) return;
+    if (current.state === "resolved" && (!contestant.commit || contestant.gate?.result !== "pass")) return;
+    return { task, member, contestant };
+  }
+
+  resumeSelection(holder: SearchHolder) {
+    const { run } = holder;
+    const next = run.tasks.find(task => task.status !== "integrated");
+    for (const search of run.searches ?? []) {
+      if (search.mode !== "live" || isOpen(search)) continue;
+      const task = this.currentTask(run, search);
+      if (!task || task.status !== "running") continue;
+      const primary = search.contestants[0]!;
+      if (task.memberId && this.isReleasedChampion(search, task.memberId) && (primary.left === "stall" || primary.left === "no-report")) {
+        const member = run.members.find(item => item.memberId === primary.memberId);
+        if (member?.status === "stopped" && !member.report) return { member, reason: primary.left };
+      }
+      if (task !== next) continue;
+      const selected = this.selectedResult(run, search);
+      if (!selected) continue;
+      if (search.state === "resolved") this.host.integrateWinner(holder, search, selected.member, task);
+      else if (search.state === "exhausted" || search.state === "abandoned")
+        this.host.releaseChampion(holder, search, selected.member, task, search.state, search.endReason ?? search.state);
+      return;
+    }
   }
 
   onMemberResult(holder: SearchHolder, member: TeamMember): boolean {
     const search = this.findMemberSearch(holder.run, member.memberId, "live");
     if (!search) return false;
     if (isOpen(search)) {
-      this.dispatchEvent(holder, search.id, { kind: "result", memberId: member.memberId });
-      return true;
+      if (search.contestants.some(item => item.memberId === member.memberId && (item.resultAt || item.left))) return true;
+      const updated = this.dispatchEvent(holder, search.id, { kind: "result", memberId: member.memberId });
+      return !updated || !this.isReleasedChampion(updated, member.memberId) || Boolean(updated.contestants[0]?.resultAt);
     }
-    if (this.isReleasedChampion(search, member.memberId) && member.status !== "stopped") return false;
+    if (this.isReleasedChampion(search, member.memberId) && !search.contestants[0]?.left) {
+      const task = this.currentTask(holder.run, search);
+      if (task && task.status === "running" && task.memberId === member.memberId) return false;
+    }
     member.status = "stopped";
     this.host.event(holder, `Ignored late result from search contestant ${member.title}; search ${search.id} is already ${search.state}.`);
     this.host.save(holder);
@@ -264,8 +306,32 @@ export class TeamSearchRuntime {
     const search = this.findOpenMemberSearch(holder.run, member.memberId, "measure");
     if (!search) return;
     this.dispatchEvent(holder, search.id, { kind: "integrated", memberId: member.memberId, commit, tree, empty });
-    const count = (holder.run.searches ?? []).length;
-    if (count > 0) this.dispatchEvent(holder, search.id, { kind: "boundary", searches: count });
+  }
+
+  beforeFinalChecks(holder: SearchHolder): boolean {
+    const { run } = holder;
+    const searches = run.searches ?? [];
+    const waiting = searches.flatMap((search, index) => {
+      if (search.mode !== "measure" || !isOpen(search)) return [];
+      const task = this.currentTask(run, search);
+      const primary = search.contestants[0]!;
+      if (task?.status === "integrated" && task.memberId === primary.memberId && primary.captured &&
+          task.commit === primary.commit && !run.checks.some(check => check.revision === run.revision))
+        return [{ task, search, index }];
+      this.dispatchEvent(holder, search.id, { kind: "halt", reason: "block" });
+      return [];
+    });
+    const opening = waiting.filter(({ search }) => !search.holdUntil);
+    if (!opening.length) return waiting.length > 0;
+    const at = this.host.now();
+    const batch = opening.map(({ task, search, index }) => ({
+      index, task, ...step(search, { kind: "boundary", searches: waiting.length, at }, this.buildRunView(run, search, task)),
+    }));
+    for (const { index, search } of batch) searches[index] = search;
+    for (const { search } of batch) this.recordSearch(holder, search);
+    this.host.save(holder);
+    for (const { task, search, decisions } of batch) this.applyDecisions(holder, search, task, decisions);
+    return searches.some(search => search.mode === "measure" && isOpen(search));
   }
 
   onMemberLeft(holder: SearchHolder, member: TeamMember, reason: LeaveReason): boolean {

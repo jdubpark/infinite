@@ -571,43 +571,21 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
     },
 
     integrateWinner(holder, search, member, task) {
-      const contestant = search.contestants.find(item => item.memberId === member.memberId);
-      const commit = contestant?.commit ?? "";
-      const run = holder.run;
-      if (!commit) return;
-      const prefix = adapter.prefixFor(run);
-      const controller = new AbortController();
-      const untrack = track(searchKey(holder, search), controller);
-
-      const runIntegration = () => {
-        if (adapter.closed || controller.signal.aborted || adapter.isHalted(holder) || !canApplyResult(holder, member, task)) {
-          untrack();
-          return;
-        }
-        if (adapter.isPending(holder)) {
-          scheduleDeferred(holder, search, runIntegration);
-          return;
-        }
+      const { run } = holder;
+      const integrate = () => {
+        if (adapter.closed || adapter.isHalted(holder) || !canApplyResult(holder, member, task)) return;
+        const selected = adapter.runtime().selectedResult(run, search);
+        if (!selected || selected.member !== member || selected.task !== task || !selected.contestant.commit) return;
+        task.memberId = member.memberId;
+        if (run.tasks.find(item => item.status !== "integrated") !== task) return;
+        if (adapter.isPending(holder)) return scheduleDeferred(holder, search, integrate);
+        const commit = selected.contestant.commit, prefix = adapter.prefixFor(run);
         run.status = "integrating";
-        adapter.operation(holder, "result", async opSignal => {
-          const combined = new AbortController();
-          const abortCombined = () => combined.abort();
-          opSignal.addEventListener("abort", abortCombined, { once: true });
-          controller.signal.addEventListener("abort", abortCombined, { once: true });
-          if (opSignal.aborted || controller.signal.aborted) combined.abort();
-          try {
-            const head = run.replay ? commit : await integrateMemberResult(run.workspace, member.cwd, commit, prefix, combined.signal);
-            return await collectIntegrationData(run, member, commit, head, {
-              hasTask: true,
-              prefix,
-              signal: combined.signal,
-              at: new Date(adapter.nowMs()).toISOString(),
-            });
-          } finally {
-            opSignal.removeEventListener("abort", abortCombined);
-            controller.signal.removeEventListener("abort", abortCombined);
-            untrack();
-          }
+        adapter.operation(holder, "result", async signal => {
+          const head = await integrateMemberResult(run.workspace, member.cwd, commit, prefix, signal);
+          return collectIntegrationData(run, member, commit, head, {
+            hasTask: true, prefix, signal, at: new Date(adapter.nowMs()).toISOString(),
+          });
         }, value => {
           adapter.recordIntegrated(holder, member, task, {
             ...value,
@@ -615,29 +593,19 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
           });
         }, member, "integration");
       };
-      runIntegration();
+      integrate();
     },
 
     releaseChampion(holder, search, member, task, state, reason) {
-      adapter.event(holder, `Search ${state} (${reason}); continuing with primary task path for ${member.title}.`);
-      if (member.report?.kind === "result") {
-        const releaseResult = () => {
-          if (adapter.closed || adapter.isHalted(holder) || !canApplyResult(holder, member, task)) return;
-          if (task.status === "integrated") return;
-          if (adapter.isPending(holder)) {
-            scheduleDeferred(holder, search, releaseResult);
-            return;
-          }
-          adapter.onReleaseResult(holder, member);
-        };
-        releaseResult();
-        return;
-      }
-      if (!member.report && member.status === "stopped" && task.status === "running" && task.memberId === member.memberId && !adapter.isHalted(holder) && !reason.startsWith("champion-")) {
-        task.status = "pending";
-        delete task.memberId;
-        adapter.save(holder);
-      }
+      const release = () => {
+        if (adapter.closed || adapter.isHalted(holder) || !canApplyResult(holder, member, task)) return;
+        const selected = adapter.runtime().selectedResult(holder.run, search);
+        if (selected?.member !== member || selected.task !== task || holder.run.tasks.find(item => item.status !== "integrated") !== task) return;
+        if (adapter.isPending(holder)) return scheduleDeferred(holder, search, release);
+        adapter.event(holder, `Search ${state} (${reason}). The host will integrate ${member.title} in plan order.`);
+        adapter.onReleaseResult(holder, member);
+      };
+      release();
     },
 
     pauseForBrake(holder, reason) {

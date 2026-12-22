@@ -129,7 +129,7 @@ unset KEY
 Expected output: `200` for each name.
 
 - `GET /api/me` reports the role, the environment, the projects, and whether `teams.enabled` and `goals.enabled` are true.
-- `GET /api/sessions` lists sessions with each one's status, its process `pid` and, while a device holds the control lease, `control`. `GET /api/sessions/:id` returns one session.
+- `GET /api/sessions` lists sessions with each one's status. A session also carries its process `pid` when the host can read it and, while a device holds the control lease, `control`. `GET /api/sessions/:id` returns one session.
 - `GET /api/teams` and `GET /api/teams/:id` report a team run's `status`, `revision`, and `review`.
 - `GET /api/goals` and `GET /api/goals/:id` report a goal's `status`, `objective`, `allowedPaths`, and `cycles`. Each cycle names its `teamId`.
 
@@ -172,7 +172,7 @@ Proof standards:
 - Check side effects next to what the CLI shows. Compare the CLI's list with `GET /api/sessions` or `GET /api/teams`.
 - Use no mocks. The demo provider is a real local process under the real session worker, but it does not call a model.
 
-Before cleanup, confirm the evidence exists and that the owner key is not in it. The check reads the key as a pattern on standard input, so the key is not in the process list and a key that starts with `-` is not read as an option. It prints only file names and a verdict, and it exits 1 when the key cannot be read or the search fails:
+Before cleanup, confirm the evidence exists and that the owner key is not in it. The check reads the key as a pattern on standard input, so the key is not in the process list and a key that starts with `-` is not read as an option. It prints only file names and a verdict. It exits 0 only when the key is absent, and 1 when the key is found, cannot be read, or the search fails:
 
 ```sh
 ROOT=$(cd "${CHECKOUT:-.}" && git rev-parse --show-toplevel)
@@ -180,12 +180,11 @@ RUN=$(cat "$ROOT/.local/verify/LAST-RUN")
 INST="$ROOT/.local/verify/$RUN/instance"
 EVID="$ROOT/.local/verify/$RUN/evidence"
 ls "$EVID"
-KEY=$(node -p "require('$INST/devices.json').owner")
-[ -n "$KEY" ] || { echo "owner key could not be read: evidence not checked"; exit 1; }
+KEY=$(node -e 'const key = require(process.argv[1]).owner; if (typeof key !== "string" || !key) process.exit(1); process.stdout.write(key)' "$INST/devices.json") || { echo "owner key could not be read: evidence not checked"; exit 1; }
 printf '%s\n' "$KEY" | grep -rlF -f - "$EVID" && FOUND=0 || FOUND=$?
 unset KEY
 case "$FOUND" in
-  0) echo "owner key found in evidence: fix before sharing" ;;
+  0) echo "owner key found in evidence: fix before sharing"; exit 1 ;;
   1) echo "owner key not in evidence" ;;
   *) echo "evidence check failed: grep exit $FOUND"; exit 1 ;;
 esac
@@ -235,7 +234,7 @@ If cleanup reports a PID it could not stop, check its arguments and working dire
 
 ## Other surfaces
 
-This skill does not drive the phone app or the Mac app, and neither app can pair with the hosts it launches. Both connect through the host's remote endpoint (`/api/remote`), which exists only on a host initialized with `--remote`, and the launch blocks leave it off. Read their own docs:
+This skill does not drive the phone app or the Mac app, and neither app can pair with the hosts it launches. Both connect through the host's remote endpoint (`/api/remote`), which exists only while the host's config has `remote.enabled`, and both launch blocks leave it off. Read their own docs:
 
 - Phone app (`apps/mobile`, React Native with Expo): `apps/mobile/AGENTS.md`, and the "Phone App" section of `README.md`. Run `npm run android -w @infinite/mobile` against an emulator.
 - Mac app (`apps/macos`): `docs/desktop.md`. Build and install with `npm run desktop:install`.

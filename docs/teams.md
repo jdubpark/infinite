@@ -22,9 +22,10 @@ cancels runs with the same roles and request rules as the host API, and
 records goal outcomes. It opens member sessions, and a member session links
 back to its team. The Mac app shows Teams only.
 
-A team opens on its **Overview** tab in the phone app. Open decisions come
-first. The Jevcode summary follows: the outcome, ranked **Review first** items
-with their priority and question, what changed, check evidence, and gaps.
+A team opens on its **Overview** tab in the phone app. Overview shows open
+decisions above the Jevcode summary. The summary gives the outcome, ranked
+**Review first** items with their priority and question, what changed, check
+evidence, and gaps.
 System shape and guidance for agents come last and start collapsed. The plan is
 on **Tasks**, the members on **Agents**, and blackboard entries and checks on
 **Activity**. `infinite team watch` opens the same team in the terminal (see

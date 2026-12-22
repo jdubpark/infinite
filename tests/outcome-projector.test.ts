@@ -17,8 +17,10 @@ import {
   readSummary,
   runOutcomes,
   selectRoutingEvidence,
+  selectScoutEvidence,
   writeOutcome,
 } from "../packages/host/src/outcome-store.js";
+import { posterior } from "../packages/host/src/routing-posterior.js";
 import { runEventKey } from "../packages/host/src/run-events.js";
 
 const RUN = "run-1";
@@ -943,4 +945,89 @@ test("the goal and the mission of a run reach its rows and its roll-up", () => {
   } finally {
     h.close();
   }
+});
+
+const identity = { provider: "claude", model: "m-1", effort: null };
+const routed = (store: EvidenceStore) => store.read(db => selectRoutingEvidence(db, identity, "start", at(0)));
+
+test("live search withholds a terminal before the arm receipt and keeps replacements out of routing", () => {
+  const h = harness();
+  try {
+    const taskId = "a";
+    const assignment = { taskId, memberId: "primary" };
+    const marker = { searchId: "search-1", mode: "live" };
+    const arm = ev("search.started", RUN, at(3), { ...assignment, data: { ...marker, armedAt: at(3) } });
+    h.flush([
+      created(RUN), planned(RUN, taskId, ["a"]), planned(RUN, "other", ["b"]),
+      started(RUN, "control", 2, { taskId: "other" }), stopped(RUN, "control", 3, "stall", "implementer", "other"),
+      planned(RUN, taskId, ["a"], 4, 2), started(RUN, "reused", 5, { taskId, revision: 2 }),
+      { ...stopped(RUN, "reused", 6, "stall", "implementer", taskId), revision: 2 },
+      created("other-run"), planned("other-run", taskId, ["a"]),
+      started("other-run", "primary", 2, { taskId }), stopped("other-run", "primary", 3, "stall", "implementer", taskId),
+    ]);
+    const baseline = routed(h.store);
+    assert.equal(baseline.length, 3);
+    const score = () => posterior(routed(h.store),
+      { projectRef: "project", areaRef: "area", kind: null, featureMapRef: "map", featureVersion: 1, point: "start" },
+      { epoch: 0, promptVersion: "prompt" }, at(10));
+    const before = score();
+    h.flush([
+      started(RUN, "primary", 2, { taskId }), ev("search.admitted", RUN, at(2), { ...assignment, data: marker }),
+      stopped(RUN, "primary", 4, "stall", "implementer", taskId),
+    ]);
+    assert.deepEqual(routed(h.store), baseline, "an admitted live assignment cannot train while the arm receipt is delayed");
+    h.flush([arm, arm, started(RUN, "challenger", 5, { taskId }),
+      ev("search.abandoned", RUN, at(6), { ...assignment, data: { ...marker, armedAt: at(3), reason: "pause" } }),
+      stopped(RUN, "challenger", 6, "host", "implementer", taskId),
+      started(RUN, "replacement", 7, { taskId, replaces: { memberId: "primary", cause: "stall" } }),
+      integrated(RUN, "replacement", taskId, 8),
+      review(RUN, 9, "approved", { profileId: "review", model: "independent" }),
+      settled(RUN, 10, "ready-for-review", { ...SUMMARY_COUNTS, integrated: 1 }),
+    ]);
+    for (const id of ["primary", "challenger", "replacement"]) {
+      const row = rowOf(h.store, RUN, id);
+      assert.deepEqual([row?.source, row?.experimentRef], ["search", marker.searchId]);
+    }
+    assert.deepEqual(routed(h.store), baseline);
+    assert.deepEqual(score(), before);
+  } finally { h.close(); }
+});
+
+test("measure and a live abandonment before arming retain ordinary attribution in either delivery order", () => {
+  const h = harness();
+  try {
+    h.flush([created(RUN)]);
+    for (const taskId of ["measure", "early", "late"]) {
+      const memberId = taskId;
+      const data = { searchId: taskId, mode: taskId === "measure" ? "measure" : "live" };
+      const admission = ev("search.admitted", RUN, at(2), { taskId, memberId, data });
+      const end = ev(taskId === "measure" ? "search.measured" : "search.abandoned", RUN, at(4), {
+        taskId, memberId, data: { ...data, reason: "base-pass" },
+      });
+      h.flush([planned(RUN, taskId, [taskId]), started(RUN, memberId, 2, { taskId }),
+        ...(taskId === "late" ? [end, admission] : [admission, end]),
+        stopped(RUN, memberId, 5, "stall", "implementer", taskId)]);
+      const row = rowOf(h.store, RUN, memberId);
+      assert.deepEqual([row?.source, row?.experimentRef], ["production", null]);
+    }
+    assert.equal(routed(h.store).length, 3);
+  } finally { h.close(); }
+});
+
+test("a clean handoff marks the whole run across revisions and excludes scouts from routing", () => {
+  const h = harness();
+  try {
+    h.flush([ev("run.created", RUN, at(0), { data: { projectId: "example", purpose: "work", relayApplied: true } }),
+      planned(RUN, "a", ["a"]), started(RUN, "m", 2, { taskId: "a" }), stopped(RUN, "m", 3, "stall", "implementer", "a")]);
+    assert.deepEqual(routed(h.store), []);
+    h.flush([ev("relay.applied", RUN, at(0)), started(RUN, "s", 4, { role: "scout", taskId: "s", revision: 2 }),
+      { ...stopped(RUN, "s", 5, "stall", "scout", "s"), revision: 2 }, started(RUN, "r", 6, { role: "reviewer", revision: 2 })]);
+    assert.equal(summaryOf(h.store, RUN)?.source, "relay");
+    assert.equal(resultOf(h.store, RUN, "r")?.source, "relay");
+    for (const member of ["m", "s"]) {
+      const row = rowOf(h.store, RUN, member);
+      assert.deepEqual([row?.source, row?.experimentRef], ["relay", RUN]);
+    }
+    assert.deepEqual(h.store.read(db => selectScoutEvidence(db, identity, at(0))), []);
+  } finally { h.close(); }
 });

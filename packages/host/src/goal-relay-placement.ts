@@ -122,7 +122,8 @@ function placementFor({ config, sprites, projectId, lineup, autonomy }: Placemen
     Boolean(lineup.reviewer.tracks) || reviewers.some(profile => profile.tier !== "strong" || !familyOf(profile));
   if (conflict) reasons.push("author-conflict");
   const evaluators = evaluatorProfiles(lineup).filter(profile => familyOf(profile) !== familyOf(lineup.coordinator));
-  const checkers = intent === "on" ? evaluators : [];
+  const checkers = intent === "on" ? fallbackPool(selected)(evaluators)
+    .filter(candidate => evaluators.some(profile => profile.id === candidate.id)) : [];
   if (intent === "on" && (!managers.every(author => checkers.some(profile => familyOf(profile) !== familyOf(author))) ||
       !checkers.every(profile => placed("intent-checker", profile)))) reasons.push("intent-check-isolation");
   const roles = new Map<Role, TeamModelProfile[]>([

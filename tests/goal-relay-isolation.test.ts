@@ -4,11 +4,14 @@ import test, { type TestContext } from "node:test";
 import {
   advanceDeliveryReviewLineage, deliveryReviewLineageAtBase, inheritDeliveryReviewLineage, workspaceContributorFamilies,
 } from "../packages/host/src/delivery-review.js";
+import { chooseIntentChecker } from "../packages/host/src/evaluator-profiles.js";
 import { relayPlacement, relayReadiness } from "../packages/host/src/goal-relay-placement.js";
 import { assertRelayLaunch, goalRelayIsolation } from "../packages/host/src/goal-relay-isolation.js";
+import { intentCheckerPromptSpec } from "../packages/host/src/intent-prompt.js";
 import { SpriteLaunches } from "../packages/host/src/sprites/launch-operation.js";
 import { SpriteLaunchStore } from "../packages/host/src/sprites/launch-store.js";
 import { SPRITE_MEMBER_ROLES } from "../packages/host/src/sprites/member-types.js";
+import { resolveProviderLimitLaunch } from "../packages/host/src/team-diagnostics.js";
 import { setStoredMemberPrompt, teamContext, teamPrompt, teamPromptSpec } from "../packages/host/src/team-prompts.js";
 import type { TeamGoalContext, TeamLineup, TeamMember, TeamModelProfile, TeamRun } from "../packages/host/src/team-types.js";
 import { launcherFixture, projectId } from "./fixtures/sprite-launcher.js";
@@ -348,4 +351,47 @@ test("a restored intent check still requires the current plan and an independent
   plan.modelProfile = author;
   plan.revision++;
   assert.throws(launch, /independent/);
+});
+
+test("a relay accepts the configured fallback label of an independent intent checker", async t => {
+  const { input, run, member, stored } = await setup(t);
+  const { config, sprites } = input;
+  sprites.config.members!.roles.push("intent-checker");
+  config.projects[0].team = { checks, objective: { intentCheck: "on" } };
+  const primary = { ...reviewer, id: "routed", label: "Routed Claude", model: "claude-opus-4-6-thinking", limitFallback: author.id };
+  const alternate = { ...author, label: "Plan checker" };
+  const other = { ...author, id: "other" };
+  input.lineup = { ...lineup, coordinator: reviewer, implementers: [author, other], evaluators: [primary, alternate, reviewer] };
+  const placement = relayPlacement(input);
+  assert.deepEqual(placement.reasons, []);
+  stored.relayIsolationDigest = placement.isolationDigest;
+  run.lineup = placement.lineup;
+  run.provider = reviewer.provider;
+  run.intentCheck = "on";
+  run.status = "planning";
+  run.tasks = [];
+  delete member.taskId;
+  const plan: TeamMember = { ...member, memberId: "manager", role: "project-manager", status: "stopped",
+    provider: reviewer.provider, modelProfile: reviewer, report: { kind: "plan", summary: "Tune the engine", tasks: [] } };
+  run.members.push(plan);
+  stored.intentCheck = { status: "checking", planMemberId: plan.memberId, checkerMemberId: member.memberId, revision: run.revision, failures: 0 };
+  const choice = chooseIntentChecker(run.lineup, plan.modelProfile, new Set());
+  assert.ok("profile" in choice);
+  member.role = "intent-checker";
+  member.provider = choice.profile.provider;
+  member.modelProfile = choice.profile;
+  const built = intentCheckerPromptSpec(member.provider, choice.profile);
+  member.prompt = built.prompt;
+  const decision = resolveProviderLimitLaunch(run, member, [{ provider: primary.provider, detectedAt: at,
+    expiresAt: new Date(Date.now() + 600_000).toISOString(), sessionId: "limited", confidence: "corroborated" }],
+    new Set([primary.provider]), plan.memberId, built.promptSections);
+  assert.equal(decision.kind, "switch");
+  assert.deepEqual(decision.fallback, author);
+  const launch = (profile: TeamModelProfile) => assertRelayLaunch(stored, { ...member, provider: profile.provider, modelProfile: profile }, config, sprites);
+  launch(decision.fallback);
+  launch(alternate);
+  assert.throws(() => launch({ ...author, model: "claude-haiku" }), /role assignment/);
+  assert.throws(() => launch({ ...author, label: "Unconfigured" }), /role assignment/);
+  assert.throws(() => launch(reviewer), /independent/);
+  assert.throws(() => launch(other), /independent/);
 });

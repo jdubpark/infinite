@@ -1,4 +1,5 @@
 import type { TeamCommand, TeamMember, TeamModelProfile, TeamPermissionAgentDecision, TeamPermissionRecoveryView, TeamRun } from "./team-types.js";
+import { isSearchChallenger } from "./team-search-visibility.js";
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -142,7 +143,7 @@ export class TeamPermissionAgent {
       const run = stored.run;
       const member = run.members.find(item => item.sessionId === sessionId && item.revision === run.revision);
       if (!member) continue;
-      if (!activeMember(member) || member.role === "permission-coordinator" || stored.halt ||
+      if (isSearchChallenger(run, member.memberId) || !activeMember(member) || member.role === "permission-coordinator" || stored.halt ||
           ["paused", "cancelled", "blocked"].includes(run.status) || !this.agentServes(stored)) return false;
       if (this.agentHolds(sessionId, promptId)) return true;
       const prefix = `${sessionId}:${promptId}:`;
@@ -196,7 +197,7 @@ export class TeamPermissionAgent {
     if (stored.halt || ["paused", "cancelled", "blocked"].includes(run.status) || !activeTeamRun(run.status) || !this.agentServes(stored))
       return { stale: false, reason: "The run is paused or stopped, or the permission agent no longer serves it." };
     const member = run.members.find(item => item.memberId === memberId && item.sessionId === sessionId);
-    if (!member || member.revision !== run.revision || member.status !== "running" || member.role === "permission-coordinator")
+    if (!member || isSearchChallenger(run, memberId) || member.revision !== run.revision || member.status !== "running" || member.role === "permission-coordinator")
       return { stale: true, reason: "The member assignment is no longer active." };
     return undefined;
   }
@@ -206,12 +207,12 @@ export class TeamPermissionAgent {
   }
   permissionAgentTask(session: Pick<Session, "team">): { title: string; text: string } | undefined {
     const team = session.team, run = team ? this.host.records.get(team.runId)?.run : undefined;
-    return run ? teamPermissionTask(run, memberTaskOf(run, team?.taskId)) : undefined;
+    return run && team && !isSearchChallenger(run, team.memberId) ? teamPermissionTask(run, memberTaskOf(run, team.taskId)) : undefined;
   }
   handOffPermission(stored: Stored, member: TeamMember, state: Awaited<ReturnType<Manager["state"]>>) {
     const run = stored.run, prompt = state.attention.prompt;
     const open = state.status === "running" && state.attention.state === "needs-you" && prompt !== undefined;
-    const served = open && !(state.control && state.control.expiresAt > Date.now()) &&
+    const served = open && !isSearchChallenger(run, member.memberId) && !(state.control && state.control.expiresAt > Date.now()) &&
       member.status === "running" && member.role !== "permission-coordinator" && member.revision === run.revision &&
       !stored.halt && !["paused", "cancelled", "blocked"].includes(run.status) && !coordinatorReviewLive(run);
     const eligible = served && agentPermissionPrompt(prompt!);

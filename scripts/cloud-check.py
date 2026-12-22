@@ -859,7 +859,7 @@ def main() -> int:
             event = os.environ.get("npm_lifecycle_event")
             if not event or args.runner:
                 raise RuntimeError("npm dispatch requires a lifecycle event")
-            if on_runner and event in {"build", "desktop:build", "dev", "web", "start", "android", "ios", "export:android", "export:ios"}:
+            if on_runner and event in {"build", "desktop:build", "dev", "start", "android", "ios", "export:android", "export:ios"}:
                 run_standing_build(root, args.npm_script, event, argv)
             argv = ["npm", "run", event, "--", *argv]
 

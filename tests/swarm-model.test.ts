@@ -1,16 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import type { Session } from "../apps/web/src/api";
 import type { Attention, AttentionState } from "../packages/attention/src/types";
 import { type SwarmInput, type SwarmMember, type SwarmMission, type SwarmSession, type SwarmTeam, allAgents, buildSwarm, findAgent, findUnit, approvalOwner } from "@infinite/attention/swarm";
-import { ACTIVITY_BUCKETS, ACTIVITY_BUCKET_MS, createActivity } from "../apps/web/src/swarm/activity";
 
 const NOW = Date.parse("2026-11-13T12:00:00.000Z");
 const HOUR = 3_600_000;
 const iso = (msAgo: number) => new Date(NOW - msAgo).toISOString();
 
 function session(id: string, over: Record<string, unknown> = {}): SwarmSession {
-  return { id, title: `${id} title`, provider: "claude", projectId: "api", status: "running", createdAt: iso(2 * HOUR), seq: 0, contextVersion: 1, ...over } as Session;
+  return { id, title: `${id} title`, provider: "claude", projectId: "api", status: "running", createdAt: iso(2 * HOUR), seq: 0, contextVersion: 1, ...over } as SwarmSession;
 }
 
 function attention(state: AttentionState, over: Partial<Attention> = {}): Attention {
@@ -331,25 +329,6 @@ test("earlier revision", () => {
   assert.equal(findAgent(model, "m-new")?.earlier, false);
   assert.equal(unit?.agents.length, 2);
   assert.equal(findAgent(model, "m-stopped"), undefined);
-});
-
-test("activity", () => {
-  const activity = createActivity();
-  const bucketStart = Math.floor(NOW / ACTIVITY_BUCKET_MS) * ACTIVITY_BUCKET_MS;
-
-  activity.record([{ id: "a", lastActivityAt: "t0" }], bucketStart);
-  assert.deepEqual(activity.buckets("a", bucketStart), new Array(ACTIVITY_BUCKETS).fill(0));
-
-  activity.record([{ id: "a", lastActivityAt: "t1" }], bucketStart + 1_000);
-  assert.equal(activity.buckets("a", bucketStart + 1_000).at(-1), 0.2);
-
-  for (let index = 2; index <= 5; index++) {
-    activity.record([{ id: "a", lastActivityAt: `t${index}` }], bucketStart + index * 1_000);
-  }
-  assert.equal(activity.buckets("a", bucketStart + 5_000).at(-1), 1);
-
-  const later = bucketStart + 31 * ACTIVITY_BUCKET_MS;
-  assert.deepEqual(activity.buckets("a", later), new Array(ACTIVITY_BUCKETS).fill(0));
 });
 
 test("unmeasured agent counts reach every cost, and costs stay as measured", () => {

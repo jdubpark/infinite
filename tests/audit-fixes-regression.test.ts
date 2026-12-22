@@ -4,9 +4,6 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import * as React from "react";
-import { createElement } from "react";
-import { renderToStaticMarkup } from "react-dom/server";
 import { TerminalBarrier } from "../packages/host/src/terminal-size.js";
 import { ANCHOR_SETTLE_MS, CommandFence } from "../packages/host/src/team-command-fence.js";
 import { MissionReview, type ReviewForwardOp } from "../packages/host/src/mission-review.js";
@@ -18,12 +15,9 @@ import { FuseService } from "../packages/host/src/fuse/service.js";
 import { IntakeService } from "../packages/host/src/intake.js";
 import { IntakeStore } from "../packages/host/src/intake-store.js";
 import { slackAudienceIdentity } from "../packages/host/src/intake-audience.js";
-import { GoalMetricsPanel } from "../apps/web/src/goal-metrics";
 import { goalControls, type ProductGoal } from "../apps/mobile/src/features/teams/model.ts";
 import type { Config } from "../packages/host/src/types.js";
 import type { Stored } from "../packages/host/src/teams.js";
-
-(globalThis as { React?: unknown }).React = React;
 
 test("TerminalBarrier.run defers its timeout one turn so a callback finishing right after a stall succeeds", async () => {
   const barrier = new TerminalBarrier();
@@ -304,11 +298,7 @@ test("IntakeService uses snapshotRecordAllowed for synchronous scans and re-chec
   }
 });
 
-test("GoalMetricsPanel renders remote-unavailable notice cleanly and mobile goalControls allows resuming paused standing goals past deadlineAt", () => {
-  const html = renderToStaticMarkup(createElement(GoalMetricsPanel, { metrics: null, error: "", remoteUnavailable: true, cycles: [1, 2] }));
-  assert.ok(html.includes("unavailable over remote access"));
-  assert.ok(!html.includes("goal-metric-error"));
-
+test("mobile goalControls allows resuming paused standing goals past deadlineAt", () => {
   const standingGoal = {
     id: randomUUID(),
     projectId: "p1",

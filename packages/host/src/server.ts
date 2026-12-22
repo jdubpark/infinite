@@ -6,7 +6,6 @@ import { connectTerminals, terminalPages } from "./terminal-stream.js";
 import { connectNativeFrontends } from "./native-bridge.js";
 import { proxyNativeHttp } from "./native-http.js";
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { existsSync, realpathSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
@@ -2035,13 +2034,13 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   app.use("/api", (_req, res) =>
     res.status(404).json({ code: "route-not-found", error: "Endpoint not found" }),
   );
-  const serveWeb = express.static(fileURLToPath(new URL("../../../apps/web/dist/", import.meta.url)));
-  app.use((req, res, next) => {
-    if (config.browserSessions === false) return res.status(503).type("html").send(
+  app.use((_req, res) => config.browserSessions === false
+    ? res.status(503).type("html").send(
       "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Browser sign-in disabled</title><main><h1>Browser sign-in is disabled</h1><p>Do not enter a device key here. Connect with a paired CLI or native app.</p></main></html>",
-    );
-    serveWeb(req, res, next);
-  });
+    )
+    : res.status(404).type("html").send(
+      "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>No browser client</title><main><h1>This host has no browser client</h1><p>Do not enter a device key here. Connect with a paired CLI, the phone app, or the Mac app.</p></main></html>",
+    ));
   app.use((error: unknown, req: express.Request, res: express.Response, _next: express.NextFunction) => {
       if (error instanceof TeamError) return res.status(error.status).json({ code: error.code, error: error.message });
       if (error instanceof CatalogError) return res.status(error.statusCode).json({ code: "understanding-catalog", error: error.message });

@@ -240,7 +240,7 @@ Undo: remove the two keys from `projects`, and reload the proxy with `sudo syste
 
 ## When the proxy is down
 
-Sessions with proxy variables cannot reach the network: model calls, package installs, and Git over HTTPS fail with connection refused. The firewall rule is separate and stays in force. The host API, web client, and phone keep working, because the host's own requests do not use the proxy and the firewall rule matches only the agent account. Systemd restarts the proxy after two seconds; with the socket unit, new connections wait instead of failing. `infinite doctor` shows `proxy UNREACHABLE`.
+Sessions with proxy variables cannot reach the network: model calls, package installs, and Git over HTTPS fail with connection refused. The firewall rule is separate and stays in force. The host API and phone keep working, because the host's own requests do not use the proxy and the firewall rule matches only the agent account. Systemd restarts the proxy after two seconds; with the socket unit, new connections wait instead of failing. `infinite doctor` shows `proxy UNREACHABLE`.
 
 ## Rotating the key
 

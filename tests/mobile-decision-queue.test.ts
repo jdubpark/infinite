@@ -32,7 +32,7 @@ test("a feed link opens its own prompt and never substitutes another pending dec
   assert.equal(moveQueue(found, -1).activeKey, first.key);
 });
 
-test("the screen polls no faster than the web queue page, and the hook uses that interval", () => {
+test("the screen polls no faster than every 1.8 seconds, and the hook uses that interval", () => {
   assert.ok(QUEUE_SCREEN_POLL_MS >= 1800);
   const hook = readFileSync(new URL("../apps/mobile/src/features/queue/useDecisionQueue.ts", import.meta.url), "utf8");
   assert.match(hook, /usePoll\(async \(\): Promise<Read> => \{[\s\S]*?\}, QUEUE_SCREEN_POLL_MS, \[connection\]\)/);

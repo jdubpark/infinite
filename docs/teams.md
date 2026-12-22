@@ -6,7 +6,7 @@
 >
 > **Jump to section:** [Start from a terminal](#start-from-a-terminal) · [Scheduled routines](#scheduled-routines) · [GitHub-tracked sources](#github-tracked-sources) · [Blackboard & entry tools](#blackboard-and-member-entry-tools) · [Workspace retention](#workspace-retention) · [Member traces](#member-traces) · [Eval capture](#eval-capture) · [Eval mining & validation](#eval-mining-and-validation) · [Head publication](#head-publication) · [Provider-side delivery](#optional-provider-side-delivery) · [Project context](#project-context-and-explicit-relationships) · [Session handoff](#let-an-ordinary-session-request-a-team) · [Goals & Objective Record](#start-and-steer-a-goal) · [Linear tracking](#linear-tracking) · [Usage & budgets](#usage-and-budgets) · [Provider limits](#provider-usage-limits-and-fallbacks) · [Roles & execution](#roles-and-execution) · [Model routing](#model-routing) · [Permission delegation](#delegating-permission-decisions) · [Autonomy mode](#autonomy-mode) · [Shadow routing](#shadow-routing) · [Auto routing](#auto-routing) · [Launch-rate fuse](#launch-rate-fuse) · [Project signals](#project-signals) · [Halt](#halt) · [Main check](#main-check) · [Configuration](#configuration) · [Questions & steering](#team-questions-and-steering) · [Blocked runs](#blocked-runs) · [Reports & recovery](#reports-and-recovery) · [API](#api) · [Model scorecard](#model-scorecard)
 
-Open **Goals** in the web client to give the agents a product outcome, evidence,
+Start a **Goal** to give the agents a product outcome, evidence,
 and limits. The coordinator investigates the project, selects a useful change,
 and sends bounded tasks to parallel workers. A successful cycle produces an
 isolated branch with check results and an independent agent review. The next cycle starts
@@ -15,22 +15,21 @@ from that reviewed commit, or its recorded merge commit when delivery is enabled
 Use **Teams** for one feature request or pasted PRD. A team plans and implements
 that request without selecting a sequence of follow-up improvements. Both flows
 show member sessions, questions, steering, file ownership, and verification
-records. The web interface supports desktop and narrow phone browsers. The
+records. The
 native phone app has **Teams** and **Goals** tabs beside its sessions. It
 starts, answers, steers, pauses, resumes, continues eligible blocked runs, and
-cancels runs with the same roles and request rules as the web client, and
+cancels runs with the same roles and request rules as the host API, and
 records goal outcomes. It opens member sessions, and a member session links
 back to its team. The Mac app shows Teams only.
 
-A team opens on the same layout in the web client, the phone app, and
-`infinite team watch`. Open decisions come first. The Jevcode summary follows,
-in the briefing order: the outcome, system shape, ranked **Review first** items
-with their priority and question, what changed, check evidence, guidance for
-agents, and gaps. System shape and guidance start collapsed on the web and
-phone. **Review logs** shows one agent's terminal screen and recent control
-events. Each agent has a control, Previous and Next step through them, and
-**Back to summary** returns. On the web and phone, the plan, members,
-verification, and run history sit under **Run details**. The summary is the
+A team opens on its **Overview** tab in the phone app. Overview shows open
+decisions above the Jevcode summary. The summary gives the outcome, ranked
+**Review first** items with their priority and question, what changed, check
+evidence, and gaps.
+System shape and guidance for agents come last and start collapsed. The plan is
+on **Tasks**, the members on **Agents**, and blackboard entries and checks on
+**Activity**. `infinite team watch` opens the same team in the terminal (see
+[Start from a terminal](#start-from-a-terminal)). The summary is the
 briefing agent's reading of recorded activity. It is not completion or approval.
 
 A Team marked **ready for your review** has explicit reports for its current revision,
@@ -55,7 +54,7 @@ treated as the late rename and renamed back to the run's newest title.
 ## Start from a terminal
 
 The paired laptop CLI can enroll a repository and control the same Teams shown
-in the web client. See [CLI repository setup](cli.md) for command options.
+in the phone and Mac apps. See [CLI repository setup](cli.md) for command options.
 
 ```sh
 cd /path/to/project
@@ -76,9 +75,14 @@ questions. `infinite team status TEAM_ID` prints that team's decisions and
 Jevcode summary, wrapped to the terminal width. Each open decision shows the
 `infinite team answer` command that answers it.
 
-`infinite team watch TEAM_ID [--logs | --board]` keeps that summary, blackboard
-entry inspector, or review log full screen and refreshes it every two seconds.
-The bottom line lists the keys for the current view:
+In an interactive terminal, `infinite team watch TEAM_ID` opens the team in the
+[native CLI workbench](cli.md#native-cli-workbench), on its board or, with
+`--logs`, on its live agents. The workbench has its own keys, which
+[cli.md](cli.md#native-cli-workbench) lists. With `INFINITE_LEGACY_TUI=1`,
+`infinite team watch TEAM_ID [--logs | --board]` uses the plain renderer
+instead. It keeps that summary, blackboard entry inspector, or review log full
+screen and refreshes it every two seconds. The bottom line lists the plain
+renderer's keys for the current view:
 
 | Key | Action |
 | --- | --- |
@@ -97,9 +101,8 @@ top. A failed refresh keeps the last card on screen under a notice. A
 non-interactive watch prints again only when the visible text changes.
 `--logs` starts in the review log and `--board` starts in the blackboard entry
 view. `infinite team status TEAM_ID --logs` prints the current revision's review
-logs once. `--json` still prints the team record. The web client
-(`apps/web/src/team-inspector/`) and phone app (`TeamEvidenceSection`,
-`TeamOverviewGroups`) show the same blackboard entries and outcome groups.
+logs once. `--json` still prints the team record. The phone app (`TeamEvidenceSection`,
+`TeamOverviewGroups`) shows the same blackboard entries and outcome groups.
 Set `NO_COLOR` to drop bold headings and the highlighted key bar.
 
 Repository setup records a private binding between the local Git root and the
@@ -348,7 +351,7 @@ A refresh runs:
 - after the host records a `--delivery merge` merge report for the project;
 - at the end of `infinite repo init` for a `github` project;
 - on demand, through `infinite repo refresh`, the **Refresh from GitHub** button
-  in the web and phone apps, or `POST /api/projects/:id/source/refresh`.
+  in the phone app, or `POST /api/projects/:id/source/refresh`.
 
 ### Status
 
@@ -1654,7 +1657,7 @@ Also not in this slice:
 
 - reinstating a mined task, and undoing a lineage merge that a later landing proves wrong;
 - skipping a commit whose reads keep failing. Mining stays `failing` and retries hourly, so the owner sees it;
-- the summary in the web client, the phone, and the Mac app;
+- the summary in the phone and the Mac app;
 - MCP tools. None, by design. An eval result never reaches a member's prompt, workspace, or tool result.
 
 ## Head publication
@@ -2125,8 +2128,9 @@ gets one direction for each steering message, in steering order. Each change
 is logged. The owner reads the record, or any past version of it, with
 `infinite goal record ID [--version N] [--json]` or `GET /api/goals/:id/record`.
 A standalone run gets its record at its first accepted plan. Goal cycle runs,
-mission subteams, and handoff runs have no record of their own. The relay does not
-carry the record or its corrections. Its assumptions, open questions, and derived
+mission subteams, and handoff runs have no record of their own. The relay carries a
+goal's record read and an owner's corrections (`GET` and `POST /api/goals/:id/record`),
+which the phone app uses. The `infinite goal record` command needs a direct pairing. Its assumptions, open questions, and derived
 criteria come from the intent check; see [Intent check](#intent-check).
 
 A record has one of two schema versions.
@@ -2206,8 +2210,8 @@ check and pin files to any criterion.
   with the ops in the file.
 - Relay: the create route is owner-only and already carries `criteria`, so a
   goal created over the relay can carry a metric criterion, its bound, `pins`
-  and `promote`. They are request fields. The record, its log and the
-  `pins.resolved` entry stay off the relay, and no view gains a field.
+  and `promote`. They are request fields. The relay carries the record only
+  through `GET` and `POST /api/goals/:id/record`, and no other view gains a field.
 
 With `extendMinutes` above 0, the host moves the deadline forward when it arrives,
 if the active team has a member with attention activity within the stall window
@@ -2454,7 +2458,7 @@ The sealed eval capsule of a run copies the goal context. Once a cycle pins the 
 
 Owner text lives in the sealed goal record, the pinned digest, the prompts and context files of later cycles, and the team views of a goal cycle, which show its pinned digest beside its success text. The reviewer's notes are sealed, and only the owner reads them in the permission decision log. The host never writes owner text to a log line, an event, or an error body. A statement that looks like a secret is refused with `400` and `objective-secret`, and the refusal does not repeat it.
 
-Creation criteria go in `criteria` on `POST /api/goals`: one to seven criteria, each with a statement, a check, and a threshold. Routine goals never take criteria. A create that carries criteria is refused with `409` and `objective-source-invalid` when its goal fields cannot build a record, and nothing is stored. A create without criteria still works without a record, as before. A goal created over the relay can carry criteria, as it already carries the success text and steering, because the create route is owner-only. The relay also carries team views, so a relay client can read a cycle's pinned digest there, as it already reads the success text. The record reads and corrections stay off the relay.
+Creation criteria go in `criteria` on `POST /api/goals`: one to seven criteria, each with a statement, a check, and a threshold. Routine goals never take criteria. A create that carries criteria is refused with `409` and `objective-source-invalid` when its goal fields cannot build a record, and nothing is stored. A create without criteria still works without a record, as before. A goal created over the relay can carry criteria, as it already carries the success text and steering, because the create route is owner-only. The relay also carries team views, so a relay client can read a cycle's pinned digest there, as it already reads the success text. The relay also carries the record read and an owner's corrections on `/api/goals/:id/record`.
 
 `POST /api/goals/:id/record` takes `{ requestId, version, ops }` from an owner device. A controller or viewer gets `403`. Four criterion ops are available; the two register ops are in [Assumption register](#assumption-register):
 
@@ -2530,7 +2534,7 @@ The launcher must end B1 by itself after 35 seconds, as it ends the capture read
 - Limits: 4 new assumptions per member attempt, 8 stances per assumption, 16 member assumptions, and 32 assumptions in the record, so one intent check's 16 items still fit. Proposals and stances stop at 300 log entries or 160 KiB of log, and at 24 KiB of capped record text, so intent checks and owner ops keep room.
 - A member assumption never enters the register digest, a prompt, the intent checker's context, or a receipt, and no owner op acts on it. Nobody adopts one yet, so it stays `unchecked` until a later slice adds adoption.
 
-**Owner results.** Two ops on `POST /api/goals/:id/record` record owner results. Only an owner device can send them, and the relay refuses the path. Both need `objective.register: "on"`, and otherwise answer `409` with `objective-register-off`.
+**Owner results.** Two ops on `POST /api/goals/:id/record` record owner results. Only an owner device can send them, over a direct connection or the relay. Both need `objective.register: "on"`, and otherwise answer `409` with `objective-register-off`.
 
 - `assumption.set` takes an `id` and a status, `verified` or `refuted`. The assumption must have an `owner` test and come from the intent check or the owner, or the op answers `409` with `objective-assumption-target`. The status is pinned, so no later receipt changes it.
 - `rating.record` takes a `subject` and a `score` from 1 to 5 in halves. It needs a reviewed cycle on the goal, or the op answers `409` with `objective-rating-no-head`. A subject that no active criterion or owner test of the intent check or the owner names answers `409` with `objective-rating-subject`. Each unpinned owner test on the subject from the intent check or the owner becomes `refuted` when the score is below its `below`, and `verified` otherwise. A member's assumption keeps its status. The entry stores the score, commit, and cycle even when no assumption changes.
@@ -2668,11 +2672,11 @@ What a late receipt does:
 
 **Reads.**
 
-- `GET /api/goals/:id/verdicts` returns each cycle's verdict: the label, the composed and the evaluator's result, the counts, `progress`, the owner's outcome with that `verdictId` and whether it agrees (`met` with `achieved`, or `not-met` with `not-achieved`), and each criterion's producer, label, state, reason, receipt, handles, and note. A cycle's `detail` is `available` while the run's record lasts. After that it is `expired`, and the cycle shows its summary with no criteria. The roles are owner, controller, and viewer. The relay refuses the path.
+- `GET /api/goals/:id/verdicts` returns each cycle's verdict: the label, the composed and the evaluator's result, the counts, `progress`, the owner's outcome with that `verdictId` and whether it agrees (`met` with `achieved`, or `not-met` with `not-achieved`), and each criterion's producer, label, state, reason, receipt, handles, and note. A cycle's `detail` is `available` while the run's record lasts. After that it is `expired`, and the cycle shows its summary with no criteria. The roles are owner, controller, and viewer. The relay admits the path.
 - A criterion's label follows one rule. A `pending-owner` criterion is `waiting for you`, whoever produces it. Otherwise a host criterion is `host receipt`, an owner criterion is `your rating`, and an evaluator criterion is `agent assessment`. The goal page shows them as "Host receipt", "Waiting for you", "Your rating", and "Agent assessment, provisional".
 - `infinite goal verdicts ID [--json]` prints one block per cycle. A block has the line `Cycle N · Agent assessment, provisional · RESULT`, with `(evaluator said RESULT)` when the results differ. It then has an optional `Reason:` line, a line of counts and progress (`Met 1 · not met 0 · inconclusive 1 · waiting for you 0 · progress 1`), and an optional `You answered RESULT` line, marked `(agrees)` when it agrees. A cycle whose detail expired has the line `Details expired: this run's record is gone.` Each criterion has one line: its id, state, label, and reason. The text form prints no note and no handle. `--json` prints the response, notes and handles included. A goal with no assessment prints `No cycle of this goal has an assessment.`
 - Through team and goal views, every device, relay devices included, sees `run.verdicts`, `run.assessment`, `GoalCycle.assessment`, `GoalCycle.supersededVerdictIds`, and an outcome's `verdictId`. All hold ids, enumerations, and counts. `supersededVerdictIds` holds verdict ids only, and it reaches relay devices.
-- The goal page and the phone's goal screen show each cycle's "Agent assessment, provisional", its counts, and, when they differ, the evaluator's own result. The owner opens a cycle on the web goal page to read its per-criterion details; the phone shows the provisional result and counts and points to the web client or `infinite goal verdicts` for per-criterion details, because remote machine access refuses the verdicts path. The owner's outcome shows as "Your assessment". A goal stopped by `provisional-met` offers "Achieved" and "Not achieved, continue", keeps the ordinary outcome form below them, and says in one line that the other answers are recorded there. The owner can therefore always record not achieved without continue, or inconclusive, also when the host refuses continue. An answer from that form carries the assessment's `verdictId`. The Mac app does not show verdicts.
+- The phone's goal screen shows each cycle's "Agent assessment, provisional", its counts, and, when they differ, the evaluator's own result. The owner opens a cycle on the phone's goal screen, or runs `infinite goal verdicts`, to read its per-criterion details. When a host does not serve the verdicts path to the phone, the screen keeps the counts and says that the host does not share per-criterion verdicts yet. The owner's outcome shows as "Your assessment". A goal stopped by `provisional-met` offers "Achieved" and "Not achieved, continue", keeps the ordinary outcome form below them, and says in one line that the other answers are recorded there. The owner can therefore always record not achieved without continue, or inconclusive, also when the host refuses continue. An answer from that form carries the assessment's `verdictId`. The Mac app does not show verdicts.
 
 **What a restart does.** The host fences an operation that a restart interrupted. It never replays it, so nothing is written twice.
 
@@ -2693,14 +2697,14 @@ What a late receipt does:
 - The ledger undercounts: a `record-unavailable` verdict writes no row, because a row needs a record version.
 - After a crash between the goal record's write and the run's save, the record holds one `verdict.recorded` entry for a verdict that has no assessment on the run and no ledger row. The run is fenced, and nothing is written twice.
 - For a no-change verdict, the run can be saved as released one step before the service saves the no-change result.
-- The lineup warning (`evaluatorOverlaps`, the ids of evaluator profiles whose model an implementer or an escalation also uses) reaches the enrollment view, `infinite repo init`, which prints one warning line on the error stream, and `GET /api/me` as `teams.evaluatorOverlaps` next to `teams.lineup`, so relay devices receive it too. The web new team and new goal forms and the phone's new team and new goal screens show it above the configured lineup. Such a profile never assesses a cycle with that model's work. The Mac app does not render the warning yet.
+- The lineup warning (`evaluatorOverlaps`, the ids of evaluator profiles whose model an implementer or an escalation also uses) reaches the enrollment view, `infinite repo init`, which prints one warning line on the error stream, and `GET /api/me` as `teams.evaluatorOverlaps` next to `teams.lineup`, so relay devices receive it too. The phone's new team and new goal screens show it above the configured lineup. Such a profile never assesses a cycle with that model's work. The Mac app does not render the warning yet.
 - Agreement statistics wait. The verdicts read shows whether the owner agreed, but the ledger row has no agreement column and there is no per-profile agreement cell.
 - Not built: `until-met` standing goals, the goal digest's other fields, citation handles, and a goal roll-up of the latest assessment in the outcome ledger.
 - A verdict delays delivery by one read-only member.
 - A no-change cycle after a delivered parent starts from the merge commit. The parent's receipts and host facts are at its own head, so they do not apply: host criteria read `no-receipt`, and a record that holds one gets `inconclusive`.
 - The wait for the host's tests is 300,000 ms by the clock. After the host was down for longer, the verdict goes on without the receipts as soon as the host is back, and a host criterion without a receipt is `inconclusive` (`no-receipt`).
 - While a no-change cycle's verdict is held, the run shows `planning` during the host's tests and until the evaluator is prepared, and then `reviewing` until the no-change result is saved. The fixed event is the only sign of the hold.
-- Over the relay, the phone shows a cycle's assessment and counts but cannot open its criteria: the relay refuses the verdicts path, and the screen shows that refusal.
+- Over the relay, the phone shows a cycle's assessment and counts and opens its criteria through the verdicts path. A host that refuses that read leaves the counts on screen, and the screen shows the refusal.
 - The evaluator's own session holds its notes and handles, as any member's session holds its report. The owner can open that session, from a relay device too. Sealing keeps the text from other members and from every later prompt, not from the owner.
 - The evaluator's fixed prompt gets the same graph and scratch-directory paragraphs the host appends to every member's prompt.
 - A goal cycle whose evaluator is still running at the goal's deadline stops with `deadline` and does not settle. Without verdicts the same cycle settles at approval. An extension policy on the goal covers it, because the evaluator counts as active work.
@@ -2708,7 +2712,7 @@ What a late receipt does:
 **Rollback.** Before a rollback to a host without this change:
 
 1. Remove `objective.evaluator` from every project. The older host refuses the project schema with that key.
-2. Finish or cancel each run with a live `evaluator` member. The older host refuses the role. A finished run that holds an evaluator member stays stored, and the older web client cannot open its team page, because it has no name for the role.
+2. Finish or cancel each run with a live `evaluator` member. The older host refuses the role. A finished run that holds an evaluator member stays stored.
 3. Finish or cancel a goal whose pending launch holds criteria rows. The older host refuses that context, so the goal blocks.
 4. Record the owner's outcome on every goal stopped with `stopReason: "provisional-met"`. The older host does not know that value.
 5. A record with verdict entries still parses, but a version before one answers `409` with `objective-version-unavailable`. The latest version still reads.
@@ -2746,7 +2750,7 @@ The host keeps those numbers per run and per goal cycle, and the owner reads the
 - `configured` and `label` come from the project's checks at the time of the read. `label` is the command and its arguments joined by spaces, cut at 200 characters (code points, so no character is split). A series whose command is no longer configured has `configured: false` and no `label`; a client can show its name and a short prefix of its digest. The read compares only with the project's configured checks. When the team established a run's checks, or the run verifies with its own check list from a handoff, a series reads as configured, with a label, only when its command is also among the project's checks; for a project that configures none, never.
 - `omittedSeries` counts the series past 8. `omittedValues` sums the entries' `more`. `dropped` is the goal's count of entries retention removed.
 
-The roles are owner, controller, and viewer, as for the objective record and verdicts reads. An unknown goal is `404`. `GET /api/goals/:id/metrics` is admitted on the remote relay allowlist (`packages/host/src/remote-access.ts`), so a relay device reads the curve and the bounds below. Both the web goal view (`apps/web/src/goal-metrics.tsx`, "Reported numbers") and the phone goal screen (`apps/mobile/src/features/teams/GoalDetail.tsx` polling every 10 s and refreshing with the goal, rendering curves with `GoalCurves.tsx`) draw one curve per series across the goal's cycles, leaving gaps for cycles without a report, showing the latest value and cycle, marking commands no longer configured, and listing non-zero omitted/dropped counts; neither client reads `bounds` yet, and the CLI has no curve view yet.
+The roles are owner, controller, and viewer, as for the objective record and verdicts reads. An unknown goal is `404`. `GET /api/goals/:id/metrics` is admitted on the remote relay allowlist (`packages/host/src/remote-access.ts`), so a relay device reads the curve and the bounds below. The phone goal screen (`apps/mobile/src/features/teams/GoalDetail.tsx` polling every 10 s and refreshing with the goal, rendering curves with `GoalCurves.tsx`) draws one curve per series across the goal's cycles, leaving gaps for cycles without a report, showing the latest value and cycle, marking commands no longer configured, and listing non-zero omitted/dropped counts; the phone screen does not read `bounds` yet, and the CLI has no curve view yet.
 
 **Metric criteria and the bound overlay.** A `metric` criterion (see Owner pins and metric criteria under the Objective Record) names a configured team command and a metric name, and carries a `bound` and pins. At a reviewed head, the register pass reads the reviewed observations for that `(command, name)`, the same numbers this section stores, and writes one receipt of kind `metric`.
 
@@ -2988,14 +2992,14 @@ directory, team workspace root, and every project root. The host uses Linear's
 official HTTPS API. Custom `linear.endpoint` values are restricted to HTTP
 loopback `/graphql` endpoints when the host environment is `local`, for rehearsal. The credential is not passed into agent environments.
 
-The browser receives tracking records and a project capability flag, never the
+A client receives tracking records and a project capability flag, never the
 Linear API credential. Keep credentials, workspace mappings, and concrete issue
 bindings in private configuration or encrypted runtime state. Do not copy them
 into tracked configuration examples, screenshots, or repository reports.
 
 ## Usage and budgets
 
-The sealed host ledger records measured OpenCode token usage. Configure a `usage` block to expose the Cost view, account mapping, and budgets. The dated built-in catalog prices DeepSeek and Meta models; custom prices can override it. The ledger records Claude Code and Codex tokens for sessions whose hooks stream a transcript. Each figure states its coverage. Those records are not priced yet, so they count as unpriced steps. The web client, API, and CLI read the same ledger. `infinite usage repairs [--project ID] [--days N] [--json]` (`GET /api/usage/repair-loops`) summarizes baseline repair-loop latency, priced token/USD medians (excluding unmeasured loops rather than zeroing them), and cold-replacement/failed-resume denominators. `infinite usage interrupted [--project ID] [--days N] [--json]` (`GET /api/usage/interrupted-tasks`) mounts ahead of the `/api/usage` ledger availability gate via `registerInterruptedTaskMetricsRoute`, reads a lightweight `teams.interruptedTaskRuns(filter)` projection instead of cloning full `understandingRecords()`, and depends only on `EvidenceStore` availability (`503 evidence-unavailable`).
+The sealed host ledger records measured OpenCode token usage. Configure a `usage` block to expose the Cost view, account mapping, and budgets. The dated built-in catalog prices DeepSeek and Meta models; custom prices can override it. The ledger records Claude Code and Codex tokens for sessions whose hooks stream a transcript. Each figure states its coverage. Those records are not priced yet, so they count as unpriced steps. The API and CLI read the same ledger. `infinite usage repairs [--project ID] [--days N] [--json]` (`GET /api/usage/repair-loops`) summarizes baseline repair-loop latency, priced token/USD medians (excluding unmeasured loops rather than zeroing them), and cold-replacement/failed-resume denominators. `infinite usage interrupted [--project ID] [--days N] [--json]` (`GET /api/usage/interrupted-tasks`) mounts ahead of the `/api/usage` ledger availability gate via `registerInterruptedTaskMetricsRoute`, reads a lightweight `teams.interruptedTaskRuns(filter)` projection instead of cloning full `understandingRecords()`, and depends only on `EvidenceStore` availability (`503 evidence-unavailable`).
 
 ```json
 {
@@ -3214,7 +3218,7 @@ The limit counts concurrent workers, not member attempts. It does not change
 teams allow 1–2.
 
 Owners monitor workers and steer objectives; worker capacity has no owner
-control in the web, phone, or Mac clients.
+control in the phone or Mac clients.
 
 Team and goal views show "{running} of {limit} workers running", plus a note when
 ready tasks are waiting for a worker.
@@ -3568,7 +3572,7 @@ profiles for Meta Muse Spark Contributor and DeepSeek Flash:
 
 `tier` is an optional routing label (`light` or `strong`), not a measured price
 or capability guarantee. `dataUse` is an optional disclosure (`standard` or
-`contributor`); the web client displays contributor settings. It does not change
+`contributor`). It does not change
 a provider's terms or retention policy. Review those terms before routing
 project context to a contributor profile. A reused profile ID must identify the
 same provider, model, effort or variant, tier, and data-use setting throughout
@@ -4657,7 +4661,7 @@ remains blocked and visible to the owner:
   primed silently, and runs owned by a goal use goal notifications instead.
 * **Linear.** The tracked issue gets the reason, the next step and a `Blocked`
   label (see [Linear tracking](#linear-tracking)).
-* **App lists.** Web, phone and Mac list blocked runs first, with the reason.
+* **App lists.** Phone and Mac list blocked runs first, with the reason.
   Team detail offers Continue development when the owner can continue safely;
   Resume remains for the existing supported resume cases.
 
@@ -4673,7 +4677,7 @@ No cancellation is needed. Continuation keeps the original team and tracked
 issue, integrated work, repository policies, and prior evidence, then starts a
 fresh plan. Required checks still apply to the new revision. Add optional
 direction with `infinite team continue TEAM_ID [TEXT]`; the direction is trimmed
-and limited to 8,000 characters. Use the web or phone form to continue from the
+and limited to 8,000 characters. Use the phone form to continue from the
 team detail when the host reports this option.
 
 An unconfirmed continuation is never replayed automatically. Inspect the current
@@ -4684,7 +4688,7 @@ same request ID and the original direction, for example:
 infinite team continue TEAM_ID "Preserve the current checkout design" --request-id REQUEST_UUID
 ```
 
-The web, phone, and Mac clients keep an unconfirmed request available as
+The phone and Mac clients keep an unconfirmed request available as
 **Retry same request**. Do not cancel the run or create a new continuation to
 resolve an uncertain result.
 
@@ -4730,7 +4734,7 @@ artifact retention are explicit operator responsibilities.
 
 ## API
 
-The web client and automation share these authenticated APIs. The encrypted
+Clients and automation share these authenticated APIs. The encrypted
 remote transport permits them, with device roles enforced by the host. Every
 mutation returns the current Goal or Team record.
 
@@ -4746,7 +4750,7 @@ mutation returns the current Goal or Team record.
 | `POST /api/goals/:id/steer` | `requestId`, `revision`, `text` | Owner/controller |
 | `POST /api/goals/:id/pause`, `/resume`, `/cancel` | `requestId`, `revision` | Owner |
 | `POST /api/goals/:id/extend` | `requestId`, `revision`, `minutes` (5–1,440) | Owner |
-| `GET /api/goals/:id/verdicts` | None; returns each cycle's provisional verdict with its criteria; the relay refuses it | Owner, controller, or viewer |
+| `GET /api/goals/:id/verdicts` | None; returns each cycle's provisional verdict with its criteria; the relay admits it | Owner, controller, or viewer |
 | `GET /api/goals/:id/metrics` | None; returns the curve of numbers the goal's checks reported (see [Reported numbers](#reported-numbers)); the relay allows it, and the read carries each point's metric-criterion bounds | Owner, controller, or viewer |
 | `POST /api/goals/:id/outcome` | `requestId`, `revision`, `result`, `summary`, `evidence`; optional `verdictId` and `continue` (see [Verdicts](#verdicts)) | Owner/controller |
 
@@ -5273,8 +5277,7 @@ Callers cannot supply arbitrary profiles, model names, or executable arguments.
 Mutations use a UUID request identity and expected revision. An identical retry
 recovers the recorded result; changed content under the same identity and
 obsolete revisions are refused. After uncertain delivery, retry the original
-request. Browser pending requests survive navigation and connection loss in tab
-memory, but not a reload or closed tab.
+request.
 
 The workflow combines deterministic execution steps with agent decisions, as
 described in [Stripe's Minions, Part 2](https://stripe.dev/blog/minions-stripes-one-shot-end-to-end-coding-agents-part-2).

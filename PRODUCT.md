@@ -5,8 +5,10 @@
 ## Platform
 adaptive
 
-Web client, React Native phone client (Android first, iPhone build support), and
-a personal native macOS client in `apps/macos`. The Mac implementation includes
+React Native phone client (Android first, iPhone build support) and a personal
+native macOS client in `apps/macos`. The laptop CLI is the third client. The web
+client was removed on 2026-12-22 so that work goes to the phone and Mac clients;
+its source stays in Git history. The Mac implementation includes
 streamed provider terminals, a local prompt composer, resource/agent monitoring,
 file browsing, reviewed folder synchronization, and encrypted server connections.
 Its native build, provider UI parity, and physical-device commissioning remain
@@ -14,11 +16,11 @@ separate acceptance checks. See [Infinite Desktop](docs/desktop.md).
 
 The phone Feed saves a choice of Auto, Light or Dark on the device. Auto follows the app, which currently requests light appearance in both OS modes. Phone layouts and enlarged Android text are in scope. App-wide dark mode, tablet layouts and iPhone native runtime verification remain future work.
 
-The web client opens on the Swarm view, a read-only, agent-centric picture of the active machine: every team run on its stage lanes, every agent as a tile, and the swarm linked to the code areas its agents touched. The phone remains the project and workspace view. See [Swarm view](docs/swarm.md).
+The phone app, the Mac app and the CLI each have a Swarm view, an agent-centric picture of the active machine's team runs and their agents. The phone's view also lists the code areas those agents touched. The Board remains the project and workspace view. See [Swarm view](docs/swarm.md).
 
 ## Stack
 React Native selected by the user for the phone. Implementation: TypeScript,
-Node.js worker host, React web client, Expo phone client, and SwiftUI/CryptoKit Mac
+Node.js worker host, Expo phone client, and SwiftUI/CryptoKit Mac
 client with an embedded terminal renderer and optional native cmux SDK/helper.
 Ubuntu is the deployment target. AWS was the initial preference; the user
 subsequently requested a comparison with Hetzner and other providers for 10 or
@@ -28,7 +30,7 @@ more agents, high bandwidth, and low egress charges.
 An individual running a single-tenant host, or multiple users on the managed service with independent private contexts and execution environments, including the service owner as an ordinary tenant. Each user works from a laptop and checks or steers from a phone or another computer. Flights, sleep, lost Wi-Fi, and laptop shutdown must not terminate cloud work.
 
 ## Product Purpose
-Create, monitor, and steer Claude Code, Codex, Grok Build, and OpenCode sessions on a selected persistent cloud host or an online laptop from web and phone clients. Devices attach to the same processes and recover their recorded output after a connection outage. Infinite also discovers existing Claude Code and Codex sessions in cmux; CmuxControl remains a separate cmux controller.
+Create, monitor, and steer Claude Code, Codex, Grok Build, and OpenCode sessions on a selected persistent cloud host or an online laptop from the phone app, the Mac app and the laptop CLI. Devices attach to the same processes and recover their recorded output after a connection outage. Infinite also discovers existing Claude Code and Codex sessions in cmux; CmuxControl remains a separate cmux controller.
 
 ## Operating Context
 Conversations and tools run on the selected cloud machine. The Mac and the phone are connectors: they attach to cloud sessions, edit prompts locally, and move context into the cloud. A native CLI launch maps the checkout's path below the laptop home to the same path below the server home and keeps its launch subdirectory. An explicit `--project` selects an existing cloud project. A detached laptop service keeps the mapped cloud project current with the owner's checkout, one way; a received generation is applied when no session runs in that project and the cloud tree is unchanged, otherwise it stays pending until the owner applies it or a later laptop change arrives when it can apply. Laptop execution with background cloud handoff remains available for Codex as the explicit `--laptop` mode; see [laptop execution mode and recovery](docs/hybrid-execution.md). Nothing in this direction changes `claude`, `codex`, `grok`, or `opencode` run directly on the Mac. See [workspace sync](docs/workspace-sync.md).
@@ -57,7 +59,7 @@ policy allows it; onboarding a GitHub repository sets that policy by default, an
 `--delivery review` keeps the repository review-only. Deployment stays with the
 owner until the repository has a health check and a rollback that the host can
 run, and it requires its own authorization. See [Goals and agent teams](docs/teams.md)
-for the web flow, model routing, scope, limits, API, and recovery.
+for model routing, scope, limits, API, and recovery.
 
 Projects can map Goals and feature cycles to Linear issues. The host checks
 issue scope and workflow state before starting more work; unavailable or changed

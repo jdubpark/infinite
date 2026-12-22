@@ -5,7 +5,6 @@ import {
   ansi16,
   ansi256,
   colorEquals,
-  sanitizeHyperlinkUrl,
   type Color,
   type RgbColor,
 } from "./cell.js";
@@ -206,9 +205,7 @@ function emitSgrDelta(
 }
 
 function resolvedLink(grid: CellGrid, linkId: number): string {
-  if (linkId === 0) return "";
-  const raw = grid.getLink(linkId);
-  return raw ? sanitizeHyperlinkUrl(raw) : "";
+  return grid.getLink(linkId) ?? "";
 }
 
 export function diffFramesDetailed(

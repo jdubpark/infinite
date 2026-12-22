@@ -4,7 +4,7 @@ import type { FeedOpportunityDraft } from "@infinite/attention/feed";
 
 export async function feedProvider() {
   const calls: { path?: string; body: string }[] = [];
-  const reply: { oversized: boolean; opportunity?: FeedOpportunityDraft; hold?: Promise<void> } = { oversized: false };
+  const reply: { oversized: boolean; picks: unknown; opportunity?: FeedOpportunityDraft; hold?: Promise<void> } = { oversized: false, picks: [1] };
   const provider = createServer((req, res) => {
     let body = "";
     req.setEncoding("utf8");
@@ -13,7 +13,7 @@ export async function feedProvider() {
       calls.push({ path: req.url, body });
       if (reply.hold) await reply.hold;
       if (res.destroyed) return;
-      const text = JSON.stringify({
+      const text = JSON.stringify(body.includes('"name":"feed_post"') ? { sentences: reply.picks } : {
         ...(reply.opportunity && JSON.parse(body).text.format.name === "feed_suggestion" ? { opportunity: reply.opportunity } : {}),
         body: `Inspect the page boundary at step ${calls.length}.`,
         stance: calls.length === 2 ? "challenge" : "support", quotePostId: null, likes: [], follows: [],

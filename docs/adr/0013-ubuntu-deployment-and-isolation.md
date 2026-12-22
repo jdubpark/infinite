@@ -46,4 +46,4 @@ The Ubuntu host isolates provider execution, eval trials, grading, ceilings, env
 ## Consequences
 
 - Security, shell-portability, cgroup-freeze, and privilege-boundary invariants for Ubuntu deployment scripts are preserved in one place.
-- All 15 scripts in `deploy/ubuntu/` carry zero prose comments (retaining only line-1 shebangs and `# shellcheck disable=...` directives) under `scripts/check-comments.mjs`.
+- The scripts in `deploy/ubuntu/` carry zero prose comments (retaining only line-1 shebangs and `# shellcheck disable=...` directives) under `scripts/check-comments.mjs`.

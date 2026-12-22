@@ -403,11 +403,6 @@ export function allAgents(swarm: Swarm): Agent[] {
   }
 }
 
-export function findAgent(model: SwarmModel, id: string): Agent | undefined {
-  for (const swarm of model.live) for (const agent of allAgents(swarm)) if (agent.id === id) return agent;
-  return undefined;
-}
-
 export function findUnit(model: SwarmModel, id: string): Unit | undefined {
   for (const swarm of model.live) if (swarm.kind !== "solo") for (const unit of swarm.units) if (unit.id === id) return unit;
   return model.quiet.find(unit => unit.id === id);

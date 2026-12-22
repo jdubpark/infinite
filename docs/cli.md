@@ -351,6 +351,35 @@ time, kind, run, commit, and text. `--after SEQ` starts after that number. Any
 paired device can read the list. Signal text is data: the output escapes
 control characters. See [Project signals](teams.md#project-signals).
 
+## Command search
+
+```sh
+infinite repo init --search off|measure|live [--search-start after-fail|together] [--search-share N]
+infinite search status PROJECT_ID [--json]
+infinite search pause PROJECT_ID
+infinite search resume PROJECT_ID
+```
+
+Search is off until the owner sets it with `repo init`. The share is a number from
+0 to 0.25. `search status` prints the saved policy, where the checks run and what
+the host is waiting for. `pause` stops new searches and `resume` allows them again.
+See [Search and optimization relays](../README.md#search-and-optimization-relays)
+for the start conditions and `--optimization-relay`.
+
+## Nanocode scout
+
+```sh
+npm run host -- nanocode-scout [--cd DIR] [--model MODEL] [--thinking LEVEL] [--timeout-secs N] [--json] -- "Prompt"
+```
+
+The host CLI in a built checkout has this command. The installed laptop client does
+not. It runs one read-only scout through the `infinite-nanocode-worker` binary. Name
+the binary with `--binary` or `INFINITE_NANOCODE_WORKER`, or build it at
+`packages/nanocode-worker/target/release/`. The scout
+needs `OPENAI_API_KEY` and bills that key; it does not use a subscription. The
+defaults are the current directory, `gpt-6.3-astra`, `low` thinking and 120 seconds.
+`--json` adds token usage and the counts of allowed and denied tool calls.
+
 ## Halt
 
 ```sh
@@ -419,6 +448,9 @@ infinite team continue TEAM_ID ["direction"]
 infinite team revoke-routing TEAM_ID
 infinite team cancel TEAM_ID
 infinite team processes-ended TEAM_ID
+infinite team retire-member TEAM_ID MEMBER_ID TEXT... --identity HASH
+infinite team reconcile-delivery TEAM_ID TEXT... [--pending ID --head COMMIT --processes-stopped TEXT]
+infinite team reconcile-verification TEAM_ID --pending PENDING_ID --head COMMIT --processes-stopped TEXT...
 infinite team delete TEAM_ID [--json]
 infinite team entries TEAM_ID [--kind KIND] [--task TASK_ID] [--since SEQ] [--json]
 infinite team entry TEAM_ID ENTRY_ID [--json]
@@ -446,7 +478,9 @@ review log, `--board` starts in the blackboard entry view, and
 `team processes-ended` states, as the owner, that the processes of a stopped
 setup or check command, or the processes an earlier command left behind, have
 ended, for a run whose process census cannot tell; see
-[Goals and agent teams](teams.md). `team delete` removes a settled cancelled,
+[Goals and agent teams](teams.md). That page also covers the owner statements that
+`team retire-member`, `team reconcile-delivery` and `team reconcile-verification`
+record. `team delete` removes a settled cancelled,
 merged, or no-change run and its workspace. Repeating the command after removal
 prints `already removed` and exits successfully. `--json` prints the final team
 record. See [Goals and agent teams](teams.md) for the
@@ -456,13 +490,13 @@ full key list.
 
 | Option | Default | Effect |
 | --- | --- | --- |
-| `--source github` | Chosen when `origin` is a `github.com` URL | The host follows the base branch and refuses laptop sync for the project. The followed branch comes from `origin/HEAD`, else local `main` or `master`. |
+| `--source github` | Chosen when `origin` is a `github.com` URL and the base branch can be inferred | The host follows the base branch and refuses laptop sync for the project. The followed branch comes from `origin/HEAD`, else the checked-out branch when it is `main` or `master`. If neither applies, pass `--base-branch`. |
 | `--source laptop` | Chosen otherwise | Workspace sync from this checkout. |
 | `--delivery review` | Default for new enrollments | Reviewed work stays on the host, with no provider delivery. |
 | `--delivery merge` | None | The delivery member merges the reviewed commit on GitHub. The host refreshes after the merge report. |
 | `--delivery pr` | None | The delivery member pushes the reviewed branch and opens a pull request. The owner merges on GitHub. |
 | `--repository OWNER/REPO` | Read from `origin` | Delivery target for `merge` and `pr`. |
-| `--base-branch BRANCH` | `origin/HEAD`, else local `main` or `master` | The branch a GitHub source follows, and the delivery base for `merge` and `pr`. |
+| `--base-branch BRANCH` | `origin/HEAD`, else the checked-out branch when it is `main` or `master` | The branch a GitHub source follows, and the delivery base for `merge` and `pr`. |
 | `--merge-method` | None | Squash, merge, or rebase, for `--delivery merge` only. |
 
 `--repository` requires `--delivery merge` or `pr`; `--base-branch` also works alone to name the followed branch. When
@@ -513,7 +547,7 @@ Ordinary provider launches from an enrolled directory also use its saved project
 
 Team mutations save a private request receipt before sending and do not retry an uncertain request. Supply `--request-id UUID` only when deliberately resuming the same request. `status` and `watch` show the host's workspace, branch, Linear URL, and pending questions. Ctrl+C detaches from `watch`; it does not stop the team.
 
-For terminal sessions, `resume` attaches to the existing OS process. It does not invoke the provider's resume command, fork a conversation, or submit the initial request again. An exited process remains available as a recording through `monitor`; continuing a confirmed exited session uses explicit host resumption (`POST /api/sessions/:id/resume` or Resume in the mobile/Mac clients), which creates a new runtime and recording without resending the initial prompt. Fresh CLI launches refuse provider-native resume flags (`codex resume`, Claude `-c`/`-r`/`--resume`/`--fork-session`, Grok `-c`/`-r`, OpenCode `-c`/`-s`) with HTTP 400 (`assertFreshNativeContext`) so a new recording never splices into an unrecorded conversation. Use `infinite resume INFINITE_ID` while the existing process is alive.
+For terminal sessions, `resume` attaches to the existing OS process. It does not invoke the provider's resume command, fork a conversation, or submit the initial request again. An exited process remains available as a recording through `monitor`; continuing a confirmed exited session uses explicit host resumption (`POST /api/sessions/:id/resume` or Resume in the mobile/Mac clients), which creates a new runtime and recording without resending the initial prompt. Fresh CLI launches refuse provider-native resume flags (such as `codex resume`, Claude `-c`/`-r`/`--resume`/`--fork-session`, Grok `-c`/`-r`, Antigravity `-c`/`-r`/`--conversation`, OpenCode `-c`/`-s`) with HTTP 400 (`assertFreshNativeContext`) so a new recording never splices into an unrecorded conversation. Use `infinite resume INFINITE_ID` while the existing process is alive.
 
 ## The app's cmux workspaces from a terminal
 

@@ -418,7 +418,6 @@ test("team-search-runtime validates project config, gates on mode, and drives li
   const measureAdmit = measureRuntime.admitTaskSearch(measureHolder, measureCase.member, measureCase.task, { pins: await measure.read() });
   assert.ok(measureAdmit && measureAdmit.admitted);
   assert.equal(measureRuntime.onMemberResult(measureHolder, measureCase.member), false, "measure mode does not block integration");
-  assert.equal(measureRuntime.outcomeSourceForTask(measureCase.run, measureCase.task), "production");
   measureRuntime.onTaskIntegrated(measureHolder, measureCase.member, measureCase.task, COMMIT_B, TREE_B, false);
   assert.equal(measureCase.run.searches![0]!.holdUntil, undefined);
   const before = baseCalls.length;

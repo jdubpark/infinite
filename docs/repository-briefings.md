@@ -118,7 +118,8 @@ maps without a model call. Source fingerprints suppress synthesis for unchanged
 inputs. The queue coalesces workspace refreshes, admits at most two component
 briefs per workspace job, rotates pending components, applies daily admission
 limits and backs off failed attempts. A workspace attempt has an overall time
-limit capped at ten minutes. Each selected component gets a separate bounded
+limit, `repositoryBriefings.timeoutMs` plus the same again for each repository
+brief that is due, capped at 30 minutes. Each selected component gets a separate bounded
 synthesis invocation; every invocation shares the remaining workspace deadline.
 Engine steps leave a reserve for the final source re-check: twice the capture
 time, and at least five seconds or a fifth of the attempt, whichever is
@@ -129,8 +130,8 @@ observations with failure and freshness metadata.
 
 A job runs the repository-level `brief --repo` at the tracked head only when
 synthesis is enabled and the repository's source fingerprint changed since its
-last stored brief. A brief gets at most half of the time left after the
-re-check reserve. Its comparison base is the head of the last successful brief,
+last stored brief. A brief gets the configured timeout, or the time left
+after the re-check reserve when that is shorter. Its comparison base is the head of the last successful brief,
 so the first brief has no changes section. The host parses up to two Mermaid
 flowchart diagrams into graph data, a strict subset of the syntax. A diagram
 outside that subset keeps its source text and a `parseError`. A deterministic
@@ -374,8 +375,9 @@ sudo visudo -cf /etc/sudoers.d/infinite
 ```
 
 Jevcode briefs every repository; there is no per-repository opt-in. A
-session reports the briefing as unavailable only when Jevcode's automatic
-briefs are turned off globally.
+session reports the briefing as unavailable when Jevcode's automatic briefs are
+turned off globally, or when the host cannot map the session to a checkout, as
+for hybrid laptop and cmux sessions.
 
 To count briefing spend in the cost view, add `--report-usage` to
 `repositoryBriefings.args` after the wrapper path. Jevcode then reports the

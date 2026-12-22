@@ -1,13 +1,7 @@
 import { createHash } from "node:crypto";
-import { matchDestructive } from "@infinite/attention";
 import { FEED_MAX_POST_LENGTH, type FeedOpportunity, type FeedOpportunityDraft, type FeedPost } from "@infinite/attention/feed";
-import { sensitiveFeedText } from "./feed-runner.js";
-
-export function unsafeOpportunityText(text: string): boolean {
-  return sensitiveFeedText(text) || Boolean(matchDestructive(text))
-    || /[\\/@`]|\p{Cf}|\b(?:sensitive text withheld|redacted)\b/iu.test(text)
-    || /(?:secret|token|credential|password|passwd|pwd|authorization|api[ _-]?key)["']?\s*[:=]\s*\S|\b(?:\d{1,3}\.){3}\d{1,3}\b/i.test(text);
-}
+import { unsafeOpportunityText } from "./feed-runner.js";
+import { feedWorkStatus } from "./feed-voice.js";
 
 function normalize(text: string): string {
   return text.normalize("NFKC").toLowerCase()
@@ -17,7 +11,7 @@ function normalize(text: string): string {
 }
 
 function summary(post: FeedPost, title: string): string {
-  if (post.linkedEntity?.kind !== "team" || /#team$/.test(post.body)) return "";
+  if (post.linkedEntity?.kind !== "team" || post.authority === "host-receipt" || /#team$/.test(post.body)) return "";
   const prefix = title + " · ";
   const body = post.body.startsWith(prefix) ? post.body.slice(prefix.length) : post.body;
   const entry = body.replace(/\s+#[\w-]+$/, "").trim();
@@ -25,7 +19,7 @@ function summary(post: FeedPost, title: string): string {
   return entry.replace(/^owner steering: /, "");
 }
 
-function propose(title: string, detail: string, post: FeedPost): FeedOpportunityDraft | undefined {
+function propose(title: string, detail: string, post: FeedPost, done: boolean): FeedOpportunityDraft | undefined {
   const topic = `"${title}"`;
   const context = `${title} ${detail}`;
   const followUp = detail.match(/\b(?:next(?: steps?)?|follow[- ]?up|feature(?: idea| request)?|idea|proposal):\s*([^.!?…]{5,120})(?:[.!?]|$)/i)?.[1];
@@ -98,7 +92,7 @@ function propose(title: string, detail: string, post: FeedPost): FeedOpportunity
     benefit: "A test based on the original behavior could catch a regression even if the implementation changes.",
     nextStep: "Pick one outcome from the report. Run the same input before and after the change and compare the observed outputs.",
   };
-  if (/^(?:add|build|enable|implement|improve|introduce|redesign|simplify|support) \S+ /i.test(title)
+  if (/^(?:add|build|enable|implement|improve|introduce|redesign|simplify|support) \S+ /i.test(title) || done
       || /(?: · | is )(?:ready for review|merged|achieved) at revision \d+\. #(?:team|goal)$/.test(post.body)) return {
     kind: "question",
     question: `Which step could someone skip with ${topic}?`,
@@ -129,6 +123,8 @@ export function deriveOpportunities(
     const title = link.label.trim();
     if (!projectName || [projectName, title, post.body].some(unsafeOpportunityText)) continue;
     if (/#(?:integration|check|provider-limit|spinner-only|stalled)$/.test(post.body) || / · owner answer:/i.test(post.body)) continue;
+    const status = post.authority === "host-receipt" ? feedWorkStatus(post.body) : undefined;
+    if (link.kind === "team" && post.authority === "host-receipt" && !status && !/#team$/.test(post.body)) continue;
     const topic = normalize(title).replace(/^(?:improve|implement|add|fix|review|audit) /, "");
     if (!/\p{L}{2}/u.test(topic) || /^(?:new )?(?:team|goal|session|task|work|demo|codex|claude|opencode|gemini)$/.test(topic)) continue;
     if (topic === normalize(projectId) || topic === normalize(projectName)
@@ -142,7 +138,7 @@ export function deriveOpportunities(
     if (previous && previous.score >= priority) continue;
     const draft = drafts.get(post.id);
     const useDraft = draft && usableDraft(draft);
-    const idea = useDraft ? draft : propose(title, detail, post);
+    const idea = useDraft ? draft : propose(title, detail, post, status === "ready-for-review" || status === "merged" || status === "achieved");
     if (!idea || (!useDraft && !usableDraft(idea))) continue;
     const id = createHash("sha256").update(JSON.stringify([projectId, topic, evidence])).digest("hex");
     const { kind, question, benefit, nextStep } = idea;

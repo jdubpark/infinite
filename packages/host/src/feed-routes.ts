@@ -9,7 +9,7 @@ import type { AnswerResult } from "@infinite/attention";
 import type { CmuxSessions } from "./cmux/index.js";
 import { FeedEngine, type FeedControls } from "./feed-engine.js";
 import { FeedProjector } from "./feed-projector.js";
-import { createFeedRunner } from "./feed-runner.js";
+import { createFeedRunner, feedKeyCheck } from "./feed-runner.js";
 import { FeedError, type FeedStore } from "./feed-store.js";
 import type { FuseService } from "./fuse/service.js";
 import type { HaltService } from "./halt/service.js";
@@ -114,7 +114,7 @@ function sessionAnswer(deps: Dependencies, res: Response) {
 
 export function createFeedSubsystem(deps: Dependencies) {
   const { store } = deps;
-  const projector = new FeedProjector(store, deps);
+  const projector = new FeedProjector(store, deps, feedKeyCheck(deps.config.feed));
   const runner = createFeedRunner(deps.config);
   const feed = new FeedEngine({ ...deps, host: deps, projector, runner });
   let closing: Promise<void> | undefined;

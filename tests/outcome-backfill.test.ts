@@ -527,3 +527,20 @@ test("a backfilled run takes the signals it already has", () => {
     close();
   }
 });
+
+test("backfill uses the search champion's assignment for every replacement and preserves the clean handoff marker", () => {
+  const source = approvedRun("run-1");
+  source.members.unshift(member("first", "a", { status: "stopped", reportedAt: undefined, stalledAt: AT }));
+  source.searches = [{
+    id: "search-1", decisionKey: "a", criterionId: "check", command: "check", baseCommit: "base",
+    contestants: [{ memberId: "first", profileId: "profile" }], mode: "live", state: "abandoned", start: "after-fail", armedAt: AT,
+  }];
+  const rows = backfillRun(source, context).rows;
+  assert.deepEqual(rows.map(row => [row.memberId, row.source, row.experimentRef]), [
+    ["first", "search", "search-1"], ["m1", "search", "search-1"], ["m2", "production", null],
+  ]);
+  const relay = { ...approvedRun("run-2"), relayApplied: true as const };
+  const result = backfillRun(relay, context);
+  assert.equal(result.summary.source, "relay");
+  assert.deepEqual(result.rows.map(row => row.source), ["relay", "relay"]);
+});

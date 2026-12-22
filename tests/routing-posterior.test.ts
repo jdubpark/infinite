@@ -76,6 +76,8 @@ test("the reward table", () => {
 
 test("withheld and excluded rows give nothing", () => {
   const withheld = [
+    row({ source: "search" }),
+    row({ source: "relay" }),
     row({ flags: ["backfilled"] }),
     row({ flags: ["gap"] }),
     row({ frozenAt: null }),

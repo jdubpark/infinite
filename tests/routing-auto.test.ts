@@ -75,7 +75,7 @@ function withBrokenStore(fn: (store: EvidenceStore) => void): void {
 }
 
 const runOf = (lineup: TeamLineup, routing: TeamRunRouting | undefined, id = "run-1", projectId = "rehearsal") =>
-  ({ id, revision: 1, projectId, lineup, routing, tasks: [], members: [], events: [] }) as unknown as TeamRun;
+  ({ id, createdAt: NOW, revision: 1, projectId, lineup, routing, tasks: [], members: [], events: [] }) as unknown as TeamRun;
 const taskOf = (id: string, extra: Record<string, unknown> = {}) =>
   ({ id, title: id, instructions: "do it", paths: PATHS, dependsOn: [], revision: 1, status: "pending", ...extra }) as unknown as TeamTask;
 const startOf = (run: TeamRun, task: TeamTask, extra: Partial<RouterStart> = {}): RouterStart =>
@@ -367,8 +367,9 @@ test("the guards make exploratory picks greedy in a real store, and the payload 
 
   const rec = recorder(store);
   const starts: { run: TeamRun; row: ReturnType<typeof rowsOf>[number] }[] = [];
-  const start = (index: number) => {
+  const start = (index: number, relay = false) => {
     const run = runOf(mixedLineup, routing, `run-${index}`);
+    if (relay) run.relayApplied = true;
     const task = taskOf("task-a", { agentProfileId: "spark-high" });
     run.tasks.push(task);
     const before = store.read(db => shareWindow(db, "rehearsal", routing.knobs.exploreWindow, NOW));
@@ -386,6 +387,9 @@ test("the guards make exploratory picks greedy in a real store, and the payload 
     assert.ok(shareAllows(before, routing.knobs.maxExploreShare), "the share held at that start");
   }
   for (const { row } of unpaused) assert.equal(row.payload?.guards?.pausedAt, null);
+  const relays = Array.from({ length: 50 }, (_, index) => start(200 + index, true));
+  assert.ok(relays.every(({ row }) => !row.explore && row.chosenProfileId === row.greedyProfileId));
+  assert.ok(relays.some(({ row }) => row.basis === "greedy-paused"));
 
   store.write(tx => { setExplorePause(tx, "rehearsal", NOW, NOW); });
   const paused = Array.from({ length: 50 }, (_, index) => start(100 + index));

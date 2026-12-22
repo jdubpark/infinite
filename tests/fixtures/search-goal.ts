@@ -22,6 +22,6 @@ export function bindSearchGoal(run: TeamRun, runtime: TeamSearchRuntime, check: 
   const holder = { goal, objectiveRecord };
   runtime.goals = goalRecordPort(id => id === goal.id ? holder : undefined, () => assert.fail("Search cannot write goal records."));
   run.goal.record = recordDigestFor(objectiveRecord, [check]);
-  run.tasks[0]!.criterionRefs = { objectiveVersion: objectiveRecord.version, criteria: ["c1"] };
+  if (run.tasks[0]) run.tasks[0].criterionRefs = { objectiveVersion: objectiveRecord.version, criteria: ["c1"] };
   return holder;
 }

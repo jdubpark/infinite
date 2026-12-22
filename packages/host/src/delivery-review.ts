@@ -49,10 +49,10 @@ export function advanceDeliveryReviewLineage(
   };
 }
 
-export function workspaceContributorFamilies(run: Pick<TeamRun, "members">, member: TeamMember): (string | undefined)[] {
+export function workspaceContributorFamilies(run: Pick<TeamRun, "members" | "relayApplied">, member: TeamMember): (string | undefined)[] {
   if ((member.role !== "implementer" && member.role !== "integrator") || !member.cwd || member.role === "implementer" && !member.taskId) return [undefined];
   const attempts = run.members.filter(candidate => candidate.role === member.role && candidate.revision === member.revision &&
-    candidate.cwd === member.cwd && (member.role !== "implementer" || Boolean(member.taskId) && candidate.taskId === member.taskId) &&
+    (run.relayApplied || candidate.cwd === member.cwd) && (member.role !== "implementer" || Boolean(member.taskId) && candidate.taskId === member.taskId) &&
     (candidate.memberId === member.memberId || candidate.status !== "queued" || candidate.startedAt));
   if (!attempts.some(candidate => candidate.memberId === member.memberId)) return [undefined];
   return attempts.map(candidate => candidate.modelProfile ? familyOf(candidate.modelProfile) : undefined);

@@ -29,7 +29,7 @@ const READY_LINEUP: TeamLineup = { ...mixedLineup, evaluators: [{ id: "evaluator
 async function serve(store: EvidenceStore, config: Config): Promise<{ get: (path: string) => Promise<Response>; close: () => Promise<void> }> {
   const app = express();
   const pass: express.RequestHandler = (_req, _res, next) => next();
-  routingRoutes(app, { evidence: store, config: () => ({ agents: {}, ...config }), teams: { revokeRouting: async () => ({}) } }, pass, pass);
+  routingRoutes(app, { evidence: store, config: () => ({ ...config, agents: config.agents ?? {} }), teams: { revokeRouting: async () => ({}) } }, pass, pass);
   const server = app.listen(0, "127.0.0.1");
   await new Promise<void>(resolve => server.once("listening", () => resolve()));
   const { port } = server.address() as AddressInfo;
@@ -224,7 +224,8 @@ test("the routes pass the saved policy, the lineup, and the flags a new run pins
     const runId = randomUUID();
     const run = { id: runId, revision: 1, projectId: "rehearsal", lineup: mixedLineup, routing: pinRouting(undefined, "autonomous", mixedLineup) } as unknown as TeamRun;
     const task = { id: "task-one", title: "t", instructions: "do it", paths: ["packages/host/src/a.ts"], dependsOn: [], revision: 1, status: "pending" } as unknown as TeamTask;
-    new RoutingRecorder({ store, log: () => {} }).recordStart({ run, task, publishHeads: true, entryTools: false, featureMap: undefined, limited: new Set() });
+    new RoutingRecorder({ store, log: () => {} }).recordStart({ run, task, publishHeads: true, entryTools: false,
+      objectiveDigest: false, codeMode: false, featureMap: undefined, limited: new Set() });
     store.write(tx => {
       for (const [id, entryTools] of [["plain", false], ["tools", true]] as const) {
         tx.run("INSERT INTO configurations (config_id, provider, model, effort, prompt_version, guidance, knowledge, routing, shape, first_seen_at) VALUES (?, 'codex', ?, 'xhigh', ?, 'g', 'k', 'off', 's', ?)",
@@ -338,6 +339,34 @@ test("a pause leaves the saved configuration unchanged", { timeout: 60000 }, asy
     const paused = readFileSync(file);
     assert.equal((await host.fetchApi("/routing/projects/rehearsal/explore/resume", "owner", undefined, {}, "POST")).status, 200);
     assert.deepEqual([paused.equals(before), readFileSync(file).equals(before)], [true, true]);
+  } finally {
+    await host.stop();
+  }
+});
+
+test("search status distinguishes the configured pilot from routing readiness and reserves controls for the owner", { timeout: 60000 }, async () => {
+  const host = await startHost({ config: { projects: [{ id: "parser", name: "Parser", path: process.cwd(), team: {
+    checks: [{ command: "node", args: ["check.js"] }], routing: { mode: "shadow" }, objective: { prompts: "on" },
+    search: { mode: "live", start: "after-fail", attempts: 2 },
+  } }] } });
+  const path = "/search/projects/parser";
+  try {
+    for (const role of ["owner", "controller", "viewer"] as const) {
+      const status = await host.fetchApi(path, role);
+      assert.equal(status.status, 200);
+      assert.equal(status.body.policy.mode, "live");
+      assert.equal(status.body.policy.attempts, 2);
+      assert.equal(status.body.requiredMinutes, 165);
+      assert.equal(status.body.routing, "shadow");
+      assert.equal(status.body.ready, false);
+      assert.equal(status.body.paused, false);
+    }
+    for (const role of ["controller", "viewer"] as const)
+      for (const action of ["pause", "resume"]) assert.equal((await host.fetchApi(path + "/" + action, role, undefined, {}, "POST")).status, 403);
+    assert.equal((await host.fetchApi(path + "/pause", "owner", undefined, {}, "POST")).body.paused, true);
+    assert.equal((await host.fetchApi(path, "viewer")).body.reason, "owner");
+    assert.equal((await host.fetchApi(path + "/resume", "owner", undefined, {}, "POST")).body.paused, false);
+    assert.equal((await host.fetchApi("/search/projects/missing", "owner")).status, 404);
   } finally {
     await host.stop();
   }

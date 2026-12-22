@@ -783,7 +783,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
         (p) => p !== "demo" || config.enableDemo,
       ),
       providerCapabilities: hostProviderCapabilities(config.enableDemo),
-      teams: { enabled: Boolean(config.teams), repoEnrollment: 1, permissionDelegation: 1, establishChecks: 1, sessionHandoff: 1, projectSource: 1, autonomyMode: 1, routing: 1, routingAuto: 1, routingPoints: 1, maxParallelism: 4, ...(config.teams?.lineup ? { lineup: config.teams.lineup, evaluatorOverlaps: evaluatorOverlaps(config.teams.lineup) } : {}) },
+      teams: { enabled: Boolean(config.teams), repoEnrollment: 1, permissionDelegation: 1, establishChecks: 1, sessionHandoff: 1, projectSource: 1, autonomyMode: 1, routing: 1, routingAuto: 1, routingPoints: 1, search: 1, optimizationRelay: 1, maxParallelism: 4, ...(config.teams?.lineup ? { lineup: config.teams.lineup, evaluatorOverlaps: evaluatorOverlaps(config.teams.lineup) } : {}) },
       permissions: { workspaceDelegation: 1, decisionLog: 1, onboardingCoverage: 1 },
       goals: { enabled: goals.enabled() },
       missions: { enabled: missions.enabled() },
@@ -912,7 +912,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
       .pipe(z.array(z.enum(["project", "profile", "area", "kind", "risk"])).refine(list => new Set(list).size === list.length, { message: "A dimension may appear once." })),
     sources: z.string().max(200).optional()
       .transform(value => (value ?? "production").split(","))
-      .pipe(z.array(z.enum(["production", "duel", "replay", "legacy"])).min(1)),
+      .pipe(z.array(z.enum(["production", "duel", "replay", "legacy", "search", "relay"])).min(1)),
     days: z.coerce.number().int().min(1).max(3650).optional(),
   }).strict();
   app.get("/api/outcomes", (req, res) => {

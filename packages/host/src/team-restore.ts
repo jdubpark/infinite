@@ -18,6 +18,7 @@ import { automaticOperationRecoveryCodes, interruptedOperationReason, recoverabl
 import { agentQuestionReason, invalidNoChangeReason } from "./team-consumer.js";
 import { automaticRecoveryCodes, completedChecks } from "./team-operations.js";
 import { validVerificationRecovery } from "./team-lifecycle.js";
+import type { TeamSearchRuntime } from "./team-search-runtime.js";
 import type { TeamRegister } from "./team-register.js";
 import type { TeamVerdicts } from "./team-verdicts.js";
 import type { PendingOperation, Stored, TeamServiceOptions } from "./teams.js";
@@ -89,6 +90,7 @@ function obsoletePermissionResult(stored: Stored, pending: PendingOperation) {
 }
 
 export type RestoreHost = Pick<TeamKernel, "records" | "save" | "event"> & {
+  readonly searchRuntime: Pick<TeamSearchRuntime, "onHalt">;
   readonly directory: string;
   readonly key: Buffer;
   readonly retiredRunIds: Set<string>;
@@ -146,7 +148,7 @@ function isValidTask(value: unknown): boolean {
 function isValidRevision(value: unknown): boolean {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
-const pendingKinds = { prepare: true, member: true, result: true, check: true } satisfies Record<PendingOperation["kind"], true>;
+const pendingKinds = { prepare: true, member: true, result: true, check: true, gate: true } satisfies Record<PendingOperation["kind"], true>;
 function isValidPending(value: unknown): boolean {
   return isRecord(value)
     && typeof value.id === "string" && value.id.length > 0
@@ -167,7 +169,7 @@ const storedFields = {
   deliveryAttempt: true, continuationHead: true, checkHead: true, checkObservations: true, source: true,
   handoffPolicy: true, goalExtensions: true, ratings: true, ledgerReplaces: true, objectiveRecord: true,
   objectiveNotice: true, intentCheck: true, register: true, verdict: true, reviewIntake: true, memberPromptSections: true,
-  readFindings: true, readSpecs: true,
+  readFindings: true, readSpecs: true, relayProfileDigest: true,
 } satisfies Record<Exclude<keyof Stored, "run">, true>;
 
 function parseStoredTeam(expectedId: string): (raw: unknown) => Stored {
@@ -408,6 +410,7 @@ export class TeamRestore {
           delete stored.verificationRecovery;
           this.host.event(stored, stored.run.reason);
         }
+        if (stored.halt && run.searches?.length) this.host.searchRuntime.onHalt(stored, stored.halt);
         if (stored.pending === pending && pending.witness) {
           if (interruptedInFlight) {
             if (resumingRead) this.restoredReads.add(pending);
@@ -457,7 +460,7 @@ export class TeamRestore {
       this.recoverLegacyBlocked(stored);
       this.host.admitBlockedDeliveryRecovery(stored);
     }
-    if (this.host.options?.events) for (const stored of this.host.records.values()) if (stored.outbox?.length) this.host.flushOutbox(stored);
+    if (this.host.options?.events) for (const stored of this.host.records.values()) if (stored.outbox?.length || stored.run.relayApplied || stored.run.searches?.length) this.host.flushOutbox(stored);
     if (this.host.options?.entries) {
       for (const stored of this.host.records.values()) if (activeTeamRun(stored.run.status)) this.host.entryBacklog.add(stored.run.id);
       for (const stored of this.host.records.values()) this.host.entryBacklog.add(stored.run.id);

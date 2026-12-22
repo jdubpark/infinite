@@ -4,6 +4,7 @@ import { CONFIGURATIONS_MODULE, epochAt } from "./configuration-store.js";
 import { type EvidenceIndexClass, canonicalJson } from "./evidence/crypto.js";
 import type { EvidenceStore } from "./evidence/store.js";
 import type { EvidenceTx } from "./evidence/types.js";
+import { attribution, recordedAssignments } from "./outcome-attribution.js";
 import { applyOutcomeCost } from "./outcome-cost.js";
 import { type Disposition, type Flag, type LinkState, exclusionOf, levels, replaces, reportDisposition, roundCounts } from "./outcome-rules.js";
 import { ratingSignalId, recomputeRun, saveOutcomeRow } from "./outcome-signals.js";
@@ -49,6 +50,15 @@ export function backfillRun(run: TeamRun, context: BackfillContext): { rows: Out
   const rounds = runRounds(run, snapshots);
   const goal = run.goal ? { id: run.goal.id, cycle: run.goal.cycle } : undefined;
   const rows: OutcomeRow[] = [];
+  const searchAssignments = recordedAssignments(run);
+  const source = "relayApplied" in run && run.relayApplied === true ? "relay" : "production";
+  const payload: RunSummaryPayload = {
+    projectId: run.projectId, ...(searchAssignments && { searchAssignments }), ...(goal ? { goal } : {}),
+    ...(run.missionId ? { missionId: run.missionId } : {}), counts: runSummaryCounts(run), attempts: {},
+    rounds: { total: rounds, attributed: 0, unattributed: 0, unknown: rounds },
+    ...(run.baseCommit ? { currentBase: run.baseCommit } : {}),
+  };
+  const summary = { runId: run.id, source, payload };
   let skipped = 0;
 
   for (const [position, member] of run.members.entries()) {
@@ -63,7 +73,9 @@ export function backfillRun(run: TeamRun, context: BackfillContext): { rows: Out
     const scoutRating = member.role === "scout"
       ? scoutRatingForMember(context.ratings, member.memberId, findingRating)
       : undefined;
-    const disposition = endingOf(run, member, task);
+    const assignment = searchAssignments?.find(item => item.revision === member.revision && item.taskId === member.taskId);
+    const contestant = assignment?.contestants.find(item => item.memberId === member.memberId);
+    const disposition = endingOf(run, member, task) ?? contestant?.disposition;
     if (disposition === undefined) {
       skipped++;
       continue;
@@ -71,7 +83,7 @@ export function backfillRun(run: TeamRun, context: BackfillContext): { rows: Out
 
     const group = run.members.slice(0, position).filter(earlier => earlier.revision === member.revision
       && earlier.role === member.role && earlier.taskId === member.taskId);
-    const inherited = member.role === "implementer" && group.some(earlier => earlier.cwd === member.cwd);
+    const inherited = !contestant && member.role === "implementer" && group.some(earlier => earlier.cwd === member.cwd);
     const features = member.role === "scout"
       ? taskFeatures({ role: "scout", paths: [] }, context.map)
       : task
@@ -114,7 +126,7 @@ export function backfillRun(run: TeamRun, context: BackfillContext): { rows: Out
     const lv = levels({ role: member.role, disposition, accepted, links });
     rows.push({
       outcomeId: `${run.id}:${member.memberId}`,
-      source: "production",
+      ...attribution(summary, member.revision, member.taskId),
       projectRef: context.index("project", run.projectId),
       taskRef: context.index("task", payload.taskId),
       areaRef: context.index("area", area),
@@ -122,7 +134,7 @@ export function backfillRun(run: TeamRun, context: BackfillContext): { rows: Out
       revision: member.revision,
       memberId: member.memberId,
       sessionId: member.sessionId,
-      attemptIndex: group.length + 1,
+      attemptIndex: contestant?.attemptIndex ?? group.length + 1,
       inherited,
       role: member.role,
       profileId: identity.profileId ?? "default",
@@ -131,7 +143,6 @@ export function backfillRun(run: TeamRun, context: BackfillContext): { rows: Out
       effort,
       profileEpoch: epoch,
       configId: null,
-      experimentRef: null,
       kind: features?.kind ?? null,
       ...(features?.track === undefined ? {} : { track: features.track }),
       risk: features?.risk ?? "unknown",
@@ -152,20 +163,9 @@ export function backfillRun(run: TeamRun, context: BackfillContext): { rows: Out
     });
   }
 
-  const attempts: Partial<Record<Disposition, number>> = {};
-  for (const row of rows) attempts[row.disposition] = (attempts[row.disposition] ?? 0) + 1;
-  const payload: RunSummaryPayload = {
-    projectId: run.projectId,
-    ...(goal ? { goal } : {}),
-    ...(run.missionId ? { missionId: run.missionId } : {}),
-    counts: runSummaryCounts(run),
-    attempts,
-    rounds: { total: rounds, attributed: 0, unattributed: 0, unknown: rounds },
-    ...(run.baseCommit ? { currentBase: run.baseCommit } : {}),
-  };
-  const summary: RunSummaryRow = {
-    runId: run.id,
-    source: "production",
+  for (const row of rows) payload.attempts[row.disposition] = (payload.attempts[row.disposition] ?? 0) + 1;
+  const result: RunSummaryRow = {
+    ...summary,
     projectRef: context.index("project", run.projectId),
     revision: run.revision,
     status: run.status,
@@ -175,9 +175,8 @@ export function backfillRun(run: TeamRun, context: BackfillContext): { rows: Out
     settledAt: null,
     approvedAt: null,
     runDeletedAt: null,
-    payload,
   };
-  return { rows, summary, skipped, rounds };
+  return { rows, summary: result, skipped, rounds };
 }
 
 type StoredBackfillExtras = Pick<BackfillContext, "readFindings" | "ratings">;

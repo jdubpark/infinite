@@ -7,6 +7,9 @@ import type { QuestionInterruptKind } from "./autonomous-questions.js";
 import type { DecisionRecommendation } from "./question-recommendation.js";
 import type { InterruptClass, RejectCode } from "./permission-policy.js";
 import type { TeamRole } from "./team-role.js";
+import type { OwnerStatement } from "./team-command-fence.js";
+import type { ProcessWitness } from "./process-census.js";
+import type { SearchOperation } from "./team-search-host.js";
 import { teamCommandSchema, type TeamCommand } from "./schema-primitives.js";
 
 export type { TeamRole } from "./team-role.js";
@@ -168,9 +171,19 @@ type TeamPendingOperationSource =
 type TeamPendingOperationCensus =
   | { processes?: never; processesCheckedAt?: never }
   | { processes: "running" | "in-use" | "ended" | "unknown"; processesCheckedAt: string };
+export type PendingOperation = { id: string; kind: TeamPendingOperation["kind"]; revision: number; prefixed?: boolean;
+  search?: SearchOperation;
+  readClone?: { memberId: string; taskId: string; directory?: string };
+  source?: { memberId: string; role: TeamRole; cwd: string; baseCommit: string; headCommit: string; workspace: "member" | "integration" };
+  failure?: { code?: string; reason: string; at: string };
+  witness?: ProcessWitness;
+  recording?: true;
+  processesEnded?: OwnerStatement;
+};
+export type OperationCensus = { pendingId: string; at: string; state: "running" | "in-use" | "ended" | "unknown"; recorded?: number; using?: number; detail?: string };
 export type TeamPendingOperation = {
   id: string;
-  kind: "prepare" | "member" | "result" | "check";
+  kind: "prepare" | "member" | "result" | "check" | "gate";
   revision: number;
 } & TeamPendingOperationFailure & TeamPendingOperationSource & TeamPendingOperationCensus;
 export type TeamLeftoverProcesses =

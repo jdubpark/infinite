@@ -4,12 +4,16 @@ import { startMode } from "./evaluator-profiles.js";
 import type { EvidenceStore } from "./evidence/store.js";
 import { EvidenceError } from "./evidence/types.js";
 import { memberCodeModeExpected } from "./launch.js";
-import { objectivePromptFor } from "./objective-digest.js";
+import { objectivePromptFor, objectivePromptsOn } from "./objective-digest.js";
 import type { ProviderLimit, ProviderLimitEvent } from "./provider-limits.js";
 import type { ProviderHeadroomCache } from "./routing-headroom.js";
 import { routingExplain, routingStatus } from "./routing-reads.js";
 import { ROUTING_MODULE, setExplorePause } from "./routing-store.js";
-import { teamActionSchema } from "./team-types.js";
+import { fixedRuleFailure, teamActionSchema } from "./team-types.js";
+import { familyOf } from "./permission-families.js";
+import { allowanceMinutes, searchPolicy } from "./search-engine.js";
+import { SearchProjects } from "./search-projects.js";
+import { spriteChecksEnabled } from "./sprites/check-run.js";
 import type { Config } from "./types.js";
 
 const uuid = z.uuid();
@@ -20,6 +24,7 @@ export type RoutingRouteDeps = {
   config: () => Config;
   teams: {
     revokeRouting(id: string, input: unknown): Promise<unknown>;
+    searchRuntime?: { readonly searchProjects?: SearchProjects };
     providerLimits?: () => ProviderLimit[];
     providerLimitHistory?: () => ProviderLimitEvent[];
   };
@@ -56,30 +61,62 @@ export function routingRoutes(app: express.Express, deps: RoutingRouteDeps, guar
     res.json(await deps.teams.revokeRouting(run.data, teamActionSchema.parse(req.body)));
   });
 
+  const readRouting = (config: Config, project: Config["projects"][number]) => routingStatus(deps.evidence, {
+    projectId: project.id,
+    saved: project.team?.routing,
+    autonomy: startMode(project, config.teams?.lineup).mode,
+    lineup: config.teams?.lineup,
+    publishHeads: (config.teams as { publishHeads?: boolean } | undefined)?.publishHeads !== false,
+    entryTools: config.teams?.blackboard?.tools === true,
+    objectiveDigest: objectivePromptFor(project, startMode(project, config.teams?.lineup).mode),
+    codeMode: memberCodeModeExpected(config),
+    now: new Date().toISOString(),
+    limited: new Set((deps.teams.providerLimits?.() ?? []).map(item => item.provider)),
+    limitHistory: deps.teams.providerLimitHistory?.() ?? [],
+    prices: config.usage?.prices,
+    ...(deps.headroomCache ? { headroomCache: deps.headroomCache } : {}),
+  });
   app.get("/api/routing/projects/:id", guard, (req, res) => {
     const config = deps.config();
     const project = config.projects.find(item => item.id === req.params.id);
     if (!project) return void unknownProject(res);
-    try {
-      res.json(routingStatus(deps.evidence, {
-        projectId: project.id,
-        saved: project.team?.routing,
-        autonomy: startMode(project, config.teams?.lineup).mode,
-        lineup: config.teams?.lineup,
-        publishHeads: (config.teams as { publishHeads?: boolean } | undefined)?.publishHeads !== false,
-        entryTools: config.teams?.blackboard?.tools === true,
-        objectiveDigest: objectivePromptFor(project, startMode(project, config.teams?.lineup).mode),
-        codeMode: memberCodeModeExpected(config),
-        now: new Date().toISOString(),
-        limited: new Set((deps.teams.providerLimits?.() ?? []).map(item => item.provider)),
-        limitHistory: deps.teams.providerLimitHistory?.() ?? [],
-        prices: config.usage?.prices,
-        ...(deps.headroomCache ? { headroomCache: deps.headroomCache } : {}),
-      }));
-    } catch (error) {
-      unavailable(error, res);
-    }
+    try { res.json(readRouting(config, project)); }
+    catch (error) { unavailable(error, res); }
   });
+
+  const search = (pause?: boolean): express.RequestHandler => (req, res) => {
+    const config = deps.config();
+    const project = config.projects.find(item => item.id === req.params.id);
+    if (!project) return void unknownProject(res);
+    try {
+      const routing = readRouting(config, project);
+      const policies = deps.teams.searchRuntime?.searchProjects ?? new SearchProjects(deps.evidence);
+      const policy = searchPolicy(project.team?.search);
+      const lineup = config.teams?.lineup;
+      const families = new Set(lineup?.implementers.filter(profile => !fixedRuleFailure(lineup,
+        { allowContributor: routing.knobs?.allowContributor ?? false }, profile)).map(familyOf).filter(Boolean));
+      if (pause !== undefined) policies.control(project.id, pause);
+      const state = policies.status(project.id, policy.share);
+      const blockedBy = [
+        policy.mode === "off" && "disabled",
+        state.paused && (state.reason === "records-unavailable" ? state.reason : "paused"),
+        routing.mode !== "auto" && "routing-" + routing.mode,
+        !routing.covers.start && "start-unavailable",
+        !objectivePromptsOn(project) && "objective-record",
+        !project.team?.checks.length && "checks-unavailable",
+        spriteChecksEnabled(config.sprites, { projectId: project.id }) && "sprite-checks",
+        policy.mode === "live" && families.size < 2 && "family-unavailable",
+        policy.mode === "live" && !state.shareAvailable && "share",
+      ].filter(Boolean);
+      const relay = project.team?.optimizationRelay;
+      res.json({ projectId: project.id, policy, ...state, routing: routing.mode, routingPeriod: routing.period,
+        requiredMinutes: policy.mode === "live" ? allowanceMinutes(policy, true) : null,
+        ready: blockedBy.length === 0, blockedBy, relay: { mode: relay?.mode ?? "off", profile: Boolean(relay?.profile) } });
+    } catch (error) { unavailable(error, res); }
+  };
+  app.get("/api/search/projects/:id", guard, search());
+  app.post("/api/search/projects/:id/pause", ownerGuard, search(true));
+  app.post("/api/search/projects/:id/resume", ownerGuard, search(false));
 
   app.get("/api/teams/:id/routing/:taskId", guard, (req, res) => {
     const run = uuid.safeParse(String(req.params.id).toLowerCase());

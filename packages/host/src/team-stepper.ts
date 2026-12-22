@@ -25,6 +25,7 @@ import type { TeamReplay } from "./team-replay.js";
 import type { TeamVerdicts } from "./team-verdicts.js";
 import { READ_POOL_LIMITS, readStepToScout, type TeamReadPool } from "./team-read-pool.js";
 import type { SpriteMemberWork } from "./sprites/member-work.js";
+import { isOpen } from "./search-engine.js";
 import type { TeamSearchRuntime } from "./team-search-runtime.js";
 import { assertTeamExecutionIdentity, missingRunExecutionIdentity } from "./team-creator.js";
 import { memberStateReasons, type Stored } from "./teams.js";
@@ -38,7 +39,7 @@ export type StepperHost = Pick<TeamKernel, "records" | "manager" | "config" | "c
   readonly verdicts: Pick<TeamVerdicts, "recover" | "failed" | "step" | "reviewed">;
   readonly memberWork: Pick<SpriteMemberWork, "collect">;
   readonly readPool: TeamReadPool;
-  readonly searchRuntime: Pick<TeamSearchRuntime, "onTick">;
+  readonly searchRuntime: Pick<TeamSearchRuntime, "onTick" | "onMemberLeft" | "findMemberSearch" | "dispatchEvent" | "onMemberResult" | "resumeSelection" | "beforeFinalChecks">;
   readonly reviewFeedback: Pick<TeamReviewFeedback, "ensureLegacyPullRequestBranch">;
   readonly stopBackoff: Pick<StopRefusalBackoff, "clear" | "isActive">;
   readonly agentSwitched: Set<string>;
@@ -77,6 +78,15 @@ export type StepperHost = Pick<TeamKernel, "records" | "manager" | "config" | "c
   holdAutomaticMerge(stored: Stored, queued?: TeamMember): boolean;
   stopObsoletePermissionCoordinators(stored: Stored): Promise<void>;
 };
+
+const readyForWork = (run: TeamRun, task: TeamTask) => task.status === "pending" &&
+  task.dependsOn.every(id => run.tasks.find(item => item.id === id)?.status === "integrated");
+
+function liveBase(stored: Stored) {
+  const pending = stored.pending, search = pending?.search;
+  return pending?.kind === "gate" && search?.effect === "gate" && search.mode === "live" && !search.memberId
+    ? stored.run.searches?.find(item => item.id === search.id && item.state === "admitting") : undefined;
+}
 
 export class TeamStepper {
   constructor(private readonly host: StepperHost) {}
@@ -244,12 +254,42 @@ export class TeamStepper {
           : held.includes("user") ? providerInputReason : held.includes("agent") ? permissionAgentReason : held.length ? permissionReviewReason : undefined;
         if (run.reason !== reason) { run.reason = reason; this.host.save(stored); }
       }
-      if (stored.pending) return;
-      if (run.searches?.length) this.host.searchRuntime.onTick(stored);
+      if (run.searches?.length && !stored.pending?.failure) {
+        this.host.searchRuntime.onTick(stored);
+        if (stored.halt) return;
+        if (trackingReady && !stored.pending) {
+          const released = this.host.searchRuntime.resumeSelection(stored);
+          if (released) {
+            if (released.reason === "no-report") {
+              this.host.block(stored, new TeamError(409, "missing-agent-report", "An agent exited without a valid structured report. Its task is unresolved."), released.member);
+            } else {
+              released.member.status = "unavailable";
+              await this.host.detectStall(stored, released.member, "working", true, true, null);
+            }
+            return;
+          }
+        }
+      }
+      if (stored.pending && (!run.searches?.length || stored.pending.failure)) return;
       this.host.assertRunPath(stored, run.workspace);
       const stepMembers = run.members.filter(item => item.revision === run.revision && activeMember(item)), launched = new Set<TeamMember>();
       for (const member of stepMembers) {
         if (launched.has(member)) continue;
+        const search = run.searches?.length && member.role === "implementer"
+          ? this.host.searchRuntime.findMemberSearch(run, member.memberId, "live") : undefined;
+        const live = search && isOpen(search) ? search : undefined;
+        const challenger = search && search.contestants[0]?.memberId !== member.memberId;
+        if (search && (search.state === "resolved" && search.winner !== member.memberId ||
+            challenger && (!live || search.contestants.some(item => item.memberId === member.memberId && item.left)))) {
+          try {
+            if (member.status === "queued" && !this.host.hasLaunch(member)) member.status = "stopped";
+            else if (!await this.host.stopped(member)) continue;
+          } catch { member.status = "unavailable"; run.reason = STOP_REFUSED_REASON; }
+          this.host.save(stored);
+          continue;
+        }
+        const base = liveBase(stored);
+        if (stored.pending && (!live || member.status === "queued") && !(base && member.role === "implementer")) continue;
         if (member.status === "queued") {
           const decision = member.role === "permission-coordinator" && !this.host.hasLaunch(member) ? permissionCoordinatorDecision(run, member) : undefined;
           if (decision && this.host.currentDate().getTime() >= Date.parse(decision.expiresAt)) {
@@ -257,7 +297,8 @@ export class TeamStepper {
             this.host.event(stored, "The permission coordinator exceeded its review window; the request remains with the user."); this.host.save(stored); continue;
           }
           const batch = this.host.launchesOnSprite(stored, member)
-            ? stepMembers.filter(item => item.status === "queued" && !launched.has(item) && this.host.launchesOnSprite(stored, item)) : [member];
+            ? stepMembers.filter(item => item.status === "queued" && (!stored.pending || item.role === "implementer") &&
+                !launched.has(item) && this.host.launchesOnSprite(stored, item)) : [member];
           for (const item of batch) launched.add(item);
           if (batch.length > 1) await this.host.launchTogether(stored, batch);
           else await this.host.launch(stored, member);
@@ -286,7 +327,19 @@ export class TeamStepper {
             if (stored.pending) return;
             continue;
           }
+          if (!member.report && base && !live) {
+            if (limit) {
+              member.cursor = limit.seq - 1;
+              this.host.searchRuntime.dispatchEvent(stored, base.id, { kind: "base", outcome: "yielded", ms: 0 });
+            }
+            continue;
+          }
           if (!member.report && limit) {
+            if (stored.pending && !challenger) {
+              member.cursor = limit.seq - 1;
+              this.host.searchRuntime.onMemberLeft(stored, member, "limit");
+              continue;
+            }
             await this.host.switchLimitedMember(stored, member, limit);
             if (stored.pending || run.status === "blocked") return;
             continue;
@@ -327,7 +380,11 @@ export class TeamStepper {
               continue;
             }
             if (state.status === "exited") { this.host.stopBackoff.clear(member.memberId);
-              if (member.stalledAt && journalDrained) { if (await this.host.detectStall(stored, member, state.attention.state, journalDrained, true, null)) return; continue; }
+              if (member.stalledAt && journalDrained) {
+                if (stored.pending && !challenger) continue;
+                if (await this.host.detectStall(stored, member, state.attention.state, journalDrained, true, null)) return;
+                continue;
+              }
               if (member.role === "permission-coordinator") {
                 const decision = permissionCoordinatorDecision(run, member);
                 member.status = "waiting"; clearStopRefusedReason(run, member); member.report = undefined;
@@ -342,7 +399,7 @@ export class TeamStepper {
                 this.host.event(stored, "The permission coordinator exited without a decision; the provider request remains with the user."); this.host.save(stored); continue;
               }
               member.status = "stopped";
-              if (this.host.memberStopped(stored, member, "no-report")) { this.host.save(stored); continue; }
+              if (this.host.memberStopped(stored, member, "no-report") || stored.pending) { this.host.save(stored); continue; }
               const read = member.role === "scout" && this.host.readPool.findMemberStep(run, member.memberId);
               if (read) {
                 const task = member.taskId && this.host.readPool.findScoutTask(stored, member.taskId);
@@ -361,6 +418,15 @@ export class TeamStepper {
             }
             const nowMs = this.host.currentDate().getTime(), controlHeld = hasActiveControl(state, nowMs), stopBackoffActive = this.host.stopBackoff.isActive(member.memberId, nowMs);
             if (state.status === "running" && member.status === "unavailable" && member.role !== "permission-coordinator" && !stopBackoffActive) member.status = "running";
+            if (challenger && state.status === "running" && state.attention.state === "needs-you") {
+              this.host.searchRuntime.onMemberLeft(stored, member, "permission");
+              continue;
+            }
+            if (stored.pending) {
+              if (challenger && state.status === "running")
+                await this.host.detectStall(stored, member, state.attention.state, journalDrained, false, null, controlHeld, stopBackoffActive);
+              continue;
+            }
             if (this.host.agentEligible(stored)) {
               await this.host.retireCoordinatorReviews(stored);
               if (this.host.agentServes(stored)) this.host.handOffPermission(stored, member, state);
@@ -386,13 +452,35 @@ export class TeamStepper {
         try { if (!await this.host.stopped(member)) continue; this.host.stopBackoff.clear(member.memberId); clearStopRefusedReason(run, member); }
         catch { member.status = "unavailable"; run.reason = STOP_REFUSED_REASON; this.host.save(stored); continue; }
         if (!trackingReady) { member.status = "reported"; member.exitConfirmedAt ??= timestamp(); this.host.save(stored); continue; }
+        if (live && member.report?.kind === "result") {
+          member.exitConfirmedAt ??= timestamp();
+          if (this.host.searchRuntime.onMemberResult(stored, member)) continue;
+        }
+        if (stored.pending) {
+          member.status = "reported"; member.exitConfirmedAt ??= timestamp();
+          const reason = member.report?.kind;
+          if (base && !live && (reason !== "result" || run.tasks.find(task => task.status !== "integrated")?.memberId === member.memberId))
+            this.host.searchRuntime.dispatchEvent(stored, base.id, { kind: "base", outcome: "yielded", ms: 0 });
+          if (live && (reason === "question" || reason === "blocked" || reason === "escalate")) {
+            if (this.host.searchRuntime.onMemberLeft(stored, member, reason)) member.status = "stopped";
+          }
+          this.host.save(stored); continue;
+        }
         if (member.role === "implementer" && member.report?.kind === "result") {
           const position = run.tasks.findIndex(task => task.id === member.taskId);
           if (run.tasks.slice(0, position).some(task => task.status !== "integrated")) { member.status = "reported"; member.exitConfirmedAt ??= timestamp(); this.host.save(stored); continue; }
         }
         if (member.report?.kind === "question" || member.report?.kind === "blocked") await this.host.memberWork.collect(stored, member);
         this.host.consume(stored, member);
-        if (stored.pending || stored.halt || run.status === "blocked" || run.status === "no-change") return;
+        if (stored.halt || run.status === "blocked" || run.status === "no-change") return;
+      }
+      if (stored.halt) return;
+      if (stored.pending) {
+        const base = liveBase(stored);
+        if (base && trackingReady && run.members.filter(member => holdsWorkerSlot(member, run.revision)).length < run.parallelism &&
+            run.tasks.some(task => readyForWork(run, task)))
+          this.host.searchRuntime.dispatchEvent(stored, base.id, { kind: "base", outcome: "yielded", ms: 0 });
+        return;
       }
       await this.host.stopObsoletePermissionCoordinators(stored);
       if (!trackingReady) return;
@@ -451,10 +539,9 @@ export class TeamStepper {
         if (run.members.some(member => member.revision === run.revision && member.role === "project-manager" && member.status === "waiting")) { run.status = "needs-input"; this.host.save(stored); return; }
         this.host.prepareMember(stored, "project-manager", undefined, this.host.readPool.formatFindingsFeedback(stored)); return;
       }
-      const pendingTasks = run.tasks.filter(task => task.status === "pending");
       const activeCount = run.members.filter(member => member.revision === run.revision && activeMember(member) && member.role !== "permission-coordinator").length;
       const workerCount = run.members.filter(member => holdsWorkerSlot(member, run.revision)).length;
-      const ready = pendingTasks.filter(task => task.dependsOn.every(id => run.tasks.find(item => item.id === id)?.status === "integrated"));
+      const ready = run.tasks.filter(task => readyForWork(run, task));
       if (ready.length && workerCount < run.parallelism) { this.host.prepareImplementers(stored, ready, run.parallelism - workerCount); return; }
       if (run.tasks.some(task => task.status !== "integrated")) {
         run.status = run.decisions.some(decision => decision.revision === run.revision && !decision.answer) ? "needs-input" : "implementing";
@@ -465,6 +552,7 @@ export class TeamStepper {
       if (run.establishChecks && !run.verification?.checks.length)
         throw new TeamError(409, "verification-required", "Required verification commands have not been established; review cannot start.");
       if (stored.checkHead !== run.headCommit) {
+        if (run.searches?.length && (this.host.searchRuntime.beforeFinalChecks(stored) || stored.pending || stored.halt)) return;
         const hold = this.host.manager.hostLoad.held();
         if (hold) { this.host.holdForHostLoad(stored, hold); return; }
         if (run.reason?.startsWith(HOST_LOAD_REASON_PREFIX)) run.reason = undefined;

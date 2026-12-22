@@ -3,6 +3,7 @@ import type { OutboxEvent } from "./evidence/outbox.js";
 import { eventProblem } from "./evidence/store.js";
 import { mapConcurrent } from "./keyed-queue.js";
 import { MAX_OUTBOX_EVENTS, runEventKey, runSummaryCounts, type MemberStopDetail, type MemberStopReason, type ReplacementCause } from "./run-events.js";
+import { reconciledOutcomeEvents } from "./search-events.js";
 import { clearStopRefusedReason, type StopRefusalBackoff } from "./stall-recovery.js";
 import { isBenignOutboxError, type TeamDiagnostics } from "./team-diagnostics.js";
 import { ENTRY_DROP_TEXT, ENTRY_INGEST_MEMBERS, EntryIngestQueue, ingestRunMemberEntries } from "./team-entry-ingest.js";
@@ -29,6 +30,7 @@ export type OutboxHost = Pick<TeamKernel, "records" | "manager" | "closed" | "sa
 };
 
 export class TeamOutbox {
+  private readonly delivered = new WeakMap<TeamRun, Set<string>>();
   constructor(private readonly host: OutboxHost) {}
   mirrorEntries(run: TeamRun) {
     const entries = this.host.options?.entries;
@@ -139,12 +141,24 @@ export class TeamOutbox {
     const events = this.host.options?.events;
     if (!events) return true;
     try {
-      if (stored.outbox?.length) {
-        const result = events.flush(stored.outbox);
+      const { run } = stored;
+      const delivered = this.delivered.get(run);
+      const pending = reconciledOutcomeEvents(run, stored.outbox ?? [], delivered);
+      if (pending.length) {
+        if (pending.some(event => (event.kind === "search.started" || event.kind === "relay.applied") && eventProblem(event))) return false;
+        const result = events.flush(pending);
         if (!result.stored) return false;
-        stored.outbox = [];
         if (result.refused > 0) stored.ledgerGap = { dropped: (stored.ledgerGap?.dropped ?? 0) + result.refused, firstAt: stored.ledgerGap?.firstAt ?? timestamp() };
+        else {
+          for (const event of pending) {
+            if (!event.kind.startsWith("search.") && event.kind !== "relay.applied" && event.kind !== "ledger.gap") continue;
+            const sent = this.delivered.get(run) ?? new Set<string>();
+            sent.add(event.key);
+            this.delivered.set(run, sent);
+          }
+        }
       }
+      if (stored.outbox?.length) stored.outbox = [];
       const gap = stored.ledgerGap;
       if (!gap || afterGap) return !stored.outbox?.length;
       stored.ledgerGap = undefined;

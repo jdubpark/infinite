@@ -57,6 +57,7 @@ export const searchStateSchema = z.object({
   criterionId: z.string().min(1),
   command: z.string().min(1),
   decisionKey: z.string().min(1),
+  revision: z.int().positive().optional(),
   baseCommit: z.string().min(1),
   base: gateRunSchema.optional(),
   contestants: z.array(contestantSchema).min(1).max(4),
@@ -105,7 +106,7 @@ export type SearchEvent =
   | { kind: "left"; memberId: string; reason: LeaveReason }
   | { kind: "started"; launch: number; challengers: { memberId: string; profileId: string }[] }
   | { kind: "integrated"; memberId: string; commit: string; tree: string; empty: boolean }
-  | { kind: "boundary"; searches: number }
+  | { kind: "boundary"; searches: number; at?: string }
   | { kind: "halt"; reason: HaltReason }
   | { kind: "tick" }
   | { kind: "resume" };
@@ -130,7 +131,7 @@ const plus = (at: string, minutes: number) => new Date(Date.parse(at) + minutes 
 const reached = (now: string, at: string | undefined) => at !== undefined && Date.parse(now) >= Date.parse(at);
 const pastDeadline = (deadline: string | undefined, at: string) => deadline !== undefined && Date.parse(at) > Date.parse(deadline);
 
-function allowanceMinutes(policy: SearchPolicy, baseOpen: boolean): number {
+export function allowanceMinutes(policy: SearchPolicy, baseOpen: boolean): number {
   return (policy.attempts + (baseOpen ? 1 : 0)) * (GATE_SETUP_MINUTES + policy.gateMinutes) + policy.waitMinutes;
 }
 
@@ -188,9 +189,9 @@ export function admit(f: AdmissionFacts): Admission {
   return { admitted: true, search, decisions: live ? [{ kind: "base-run", commit: task.baseCommit }] : [] };
 }
 
-function shareFits(starts: readonly boolean[], share: number): boolean {
+export function shareFits(starts: readonly boolean[], share: number, reserved = 0): boolean {
   const tail = starts.slice(-(SHARE_WINDOW - 1));
-  return tail.filter(Boolean).length + 1 <= share * (tail.length + 1) + SHARE_EPSILON;
+  return tail.filter(Boolean).length + reserved + 1 <= share * (tail.length + 1) + SHARE_EPSILON;
 }
 
 export function brakeEngaged(widened: readonly SearchClass[]): boolean {
@@ -408,7 +409,8 @@ const HANDLERS: Handlers = {
     const c = find(s, e.memberId);
     if (s.state === "admitting" || c === undefined || c.resultAt === undefined || c.captured !== undefined || c.left !== undefined) return;
     if (reached(view.now, s.waitUntil)) return;
-    Object.assign(c, { captured: 1 + Math.max(0, ...s.contestants.map(other => other.captured ?? 0)), commit: e.commit, tree: e.tree });
+    c.captured = 1 + Math.max(0, ...s.contestants.map(other => other.captured ?? 0));
+    if (e.scope === "ok" && !e.empty) Object.assign(c, { commit: e.commit, tree: e.tree });
     if (e.scope === "violation" || e.empty) {
       record(c, e.scope === "violation" ? "fail-scope" : "fail-empty", view.now);
       failed(ctx, c);
@@ -450,7 +452,9 @@ const HANDLERS: Handlers = {
     const { s, view } = ctx;
     const c = champion(s);
     if (s.mode !== "measure" || c.memberId !== e.memberId || !isWorking(c)) return;
-    Object.assign(c, { resultAt: view.now, captured: 1, commit: e.commit, tree: e.tree });
+    c.resultAt = view.now;
+    c.captured = 1;
+    if (!e.empty) Object.assign(c, { commit: e.commit, tree: e.tree });
     if (e.empty) record(c, "fail-empty", view.now);
   },
 
@@ -458,8 +462,10 @@ const HANDLERS: Handlers = {
     const { s, view, out } = ctx;
     if (s.mode !== "measure" || s.holdUntil !== undefined || champion(s).captured === undefined) return;
     const window = measureWindowMinutes(view.policy, e.searches);
-    if (pastDeadline(view.deadline, plus(view.now, window + view.checkMinutes))) return end(ctx, "abandoned", "deadline");
-    s.holdUntil = plus(view.now, window);
+    const start = e.at ?? view.now;
+    if (pastDeadline(view.deadline, plus(start, window + view.checkMinutes))) return end(ctx, "abandoned", "deadline");
+    s.holdUntil = plus(start, window);
+    if (reached(view.now, s.holdUntil)) return end(ctx, "abandoned", "window");
     out.push({ kind: "base-run", commit: s.baseCommit });
   },
 

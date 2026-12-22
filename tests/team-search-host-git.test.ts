@@ -8,6 +8,7 @@ import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { configurationModule } from "../packages/host/src/configuration-store.js";
+import { EventOutbox } from "../packages/host/src/evidence/outbox.js";
 import { EvidenceStore, evidenceDatabasePath } from "../packages/host/src/evidence/store.js";
 import { applyOwnerOps } from "../packages/host/src/objective-ops.js";
 import { commandDigest } from "../packages/host/src/objective-input.js";
@@ -15,7 +16,7 @@ import { outcomeModule } from "../packages/host/src/outcome-store.js";
 import { RepositoryGraphs } from "../packages/host/src/repository-graphs.js";
 import { pinRouting } from "../packages/host/src/routing-policy.js";
 import { RoutingRecorder } from "../packages/host/src/routing-recorder.js";
-import { routingModule } from "../packages/host/src/routing-store.js";
+import { decisionKey, registerRouting, settleStart } from "../packages/host/src/routing-store.js";
 import type { SearchState } from "../packages/host/src/search-engine.js";
 import { spritesConfigSchema } from "../packages/host/src/sprites/config.js";
 import { SpriteMemberWork } from "../packages/host/src/sprites/member-work.js";
@@ -23,6 +24,7 @@ import { TeamConsumer } from "../packages/host/src/team-consumer.js";
 import { teamRetentionState } from "../packages/host/src/team-retention.js";
 import { createTeamSearchHost } from "../packages/host/src/team-search-host.js";
 import { TeamSearchRuntime } from "../packages/host/src/team-search-runtime.js";
+import type { Stored } from "../packages/host/src/teams.js";
 import type { TeamCommand, TeamMember } from "../packages/host/src/team-types.js";
 import { assertTeamPath, CommandStopUnconfirmed, prepareMemberWorkspace, removeVerificationWorkspace, teamGitArgs, teamGitEnvironment } from "../packages/host/src/team-workspace.js";
 import { bindSearchGoal } from "./fixtures/search-goal.js";
@@ -87,12 +89,17 @@ async function fixture(t: TestContext, mode: SearchState["mode"] = "live", integ
   const notices: string[] = [];
   const host = createTeamSearchHost({
     config, memberWork: new SpriteMemberWork(), closed: false, nowMs, prefixFor: () => config.teams?.commandPrefix,
-    get manager(): never { return unexpected(); },
+    manager: f.manager,
     currentDate: () => new Date(), limited: () => new Set(), startCandidateIds: () => [],
-    stopped: unexpected, pauseRun: unexpected, prepareChallengers: unexpected,
-    operation: (_holder, _kind, perform, complete) => {
-      integrations.push(integrationState(workspace));
-      void perform(new AbortController().signal).then(complete).catch(error => events.emit("error", error));
+    stopped: unexpected, prepareChallengers: unexpected,
+    operation: (_holder, _kind, perform, complete, _member, _workspace, intent) => {
+      assert.equal(operation.pending, false);
+      operation.pending = true;
+      if (!intent) integrations.push(integrationState(workspace));
+      void perform(new AbortController().signal).then(value => {
+        operation.pending = false;
+        complete(value);
+      }).catch(error => events.emit("error", error));
     },
     recordIntegrated: (_holder, member, _task, data) => events.emit("integrated", member.memberId, data),
     activeWorkerCount: () => 0, freeSessionSlots: () => 0, requiredChecks: () => config.projects[0]!.team?.checks,
@@ -134,6 +141,141 @@ async function fixture(t: TestContext, mode: SearchState["mode"] = "live", integ
   if (arm) assert.equal(await gate(baseCommit), "fail");
   return { f, run, host, runtime, goal, check, root, workspace, baseCommit, search, good, bad, capture, gate, copies, executions, receive, integrations, notices, operation };
 }
+
+test("a Sprite gate cannot fall back to the host when the backend is unavailable", async t => {
+  const { f, run, gate, baseCommit, executions, search } = await fixture(t, "live", false, false);
+  f.config.sprites = spritesConfigSchema.parse({ tokenPath: join(f.config.stateDir, "token"), members: { projects: [run.projectId] },
+    golden: { claudeVersion: "1.0.0" }, pricing: { cpuPerHour: 1, ramPerGibHour: 1, hotStoragePerGibHour: 1, coldStoragePerGibHour: 1 } });
+  assert.equal(await gate(baseCommit), "abandoned");
+  assert.deepEqual(executions(), []);
+  assert.equal(search().base, undefined);
+});
+
+test("a live capture waits behind an ordinary operation and seals the original member before Git runs", async t => {
+  const { f, run, runtime, good, search } = await fixture(t);
+  search().contestants.pop();
+  f.config.projects[0]!.team!.search = { mode: "live" };
+  f.writeTeam();
+  const teams = f.openTeam(), stored = teams["record"](run.id);
+  teams.searchRuntime.goals = runtime.goals;
+  const member = stored.run.members[0]!;
+  let release!: () => void;
+  teams["operation"](stored, "member", () => new Promise<void>(resolve => { release = resolve; }), () => {});
+  const first = stored.pending!.id;
+  teams.searchRuntime.onMemberResult(stored, member);
+  await delay(200);
+  assert.equal(stored.pending?.id, first);
+  assert.equal(stored.run.searches![0]!.contestants[0]!.captured, undefined);
+  assert.equal(git(good.cwd, "rev-parse", "HEAD"), run.baseCommit);
+  assert.ok(git(good.cwd, "status", "--porcelain"));
+  release();
+  await waitFor(() => stored.pending?.id !== first && Boolean(stored.pending));
+  const capture = f.readRecord<Stored>("team", run.id).pending;
+  assert.equal(capture?.kind, "result");
+  assert.equal(capture?.search?.effect, "capture");
+  assert.equal(capture?.source?.memberId, good.memberId);
+  await waitFor(() => !stored.pending && stored.run.searches![0]!.state === "resolved");
+  assert.equal(stored.run.searches![0]!.winner, good.memberId);
+});
+
+test("a measure gate survives restart as one owner-reconcilable intent before final checks", async t => {
+  const { f, run, root, runtime, search, baseCommit, copies } = await fixture(t, "measure", false, false, dir => ({
+    command: process.execPath, args: ["-e", `
+      const fs = require("node:fs");
+      fs.appendFileSync(process.argv[1], process.cwd() + "\\n");
+      setInterval(() => { if (fs.existsSync(process.argv[2])) process.exit(0); }, 20);
+      setTimeout(() => process.exit(1), 15000);
+    `, join(dir, "started"), join(dir, "release")],
+  }));
+  f.config.projects[0]!.team!.search = { mode: "measure" };
+  run.members.pop();
+  search().contestants.pop();
+  search().holdUntil = new Date(Date.now() + 60_000).toISOString();
+  Object.assign(run.tasks[0]!, { status: "integrated", commit: baseCommit });
+  Object.assign(search().contestants[0]!, { captured: 1, commit: baseCommit, tree: git(run.workspace, "rev-parse", "HEAD^{tree}") });
+  f.writeTeam();
+  const service = f.openTeam(), stored = service["record"](run.id);
+  service.searchRuntime.goals = runtime.goals;
+  const marker = join(root, "started");
+  let held = true;
+  Object.assign(f.manager.hostLoad, { held: () => held ? "Under load" : undefined });
+  service.searchRuntime.onTick(stored);
+  await delay(200);
+  assert.equal(stored.pending, undefined);
+  assert.equal(existsSync(marker), false);
+  held = false;
+  await waitFor(() => existsSync(marker));
+  const interrupted = f.readRecord<Stored>("team", run.id);
+  writeFileSync(join(root, "release"), "");
+  await waitFor(() => !stored.pending && stored.run.searches![0]!.state === "abandoned");
+  await service.close();
+  const pending = interrupted.pending;
+  assert.equal(pending?.kind, "gate");
+  const gate = pending.search;
+  assert.equal(gate?.effect, "gate");
+  assert.equal(gate.commit, baseCommit);
+  assert.equal(gate.id, search().id);
+  assert.ok(gate.verificationId);
+  const copy = join(root, "verification", gate.verificationId);
+  assert.equal(readFileSync(marker, "utf8").trim(), copy);
+  assert.deepEqual(copies(), []);
+  mkdirSync(copy);
+  const sibling = randomUUID();
+  mkdirSync(join(root, "verification", sibling));
+  const body = { requestId: randomUUID(), revision: run.revision, pendingId: pending.id, headCommit: baseCommit,
+    attestation: { boundary: "check-only" as const, processesStopped: true as const, text: "The interrupted command exited." } };
+  const seed = 51721;
+  t.diagnostic(`gate restart seed=${seed}`);
+  let state = seed;
+  const faults = [{ id: randomUUID() }, { taskId: "other" }, { baseCommit: "1".repeat(40) }, { memberId: randomUUID() },
+    { commit: "2".repeat(40) }, { command: "stale" }, { verificationId: sibling }, { mode: "live" }];
+  const invariant = (snapshot: Stored, retained: string[]) => {
+    assert.equal(snapshot.pending?.id, pending.id, "operation retained");
+    assert.equal(snapshot.run.status, "blocked", "no automatic restart");
+    assert.deepEqual(retained.sort(), [sibling, gate.verificationId].sort(), "only the owner can release a checkout");
+  };
+  while (faults.length) {
+    state = (Math.imul(1664525, state) + 1013904223) >>> 0;
+    const corrupt = structuredClone(interrupted);
+    Object.assign(corrupt.pending!.search!, faults.splice(state % faults.length, 1)[0]);
+    f.writeRecord("team", run.id, corrupt);
+    const host = f.openTeam(), record = host["record"](run.id);
+    const observe = () => invariant(f.readRecord<Stored>("team", run.id), copies());
+    observe();
+    await host["step"](record);
+    observe();
+    await assert.rejects(host.reconcileVerification(run.id, body), { code: "verification-reconciliation-unavailable" });
+    observe();
+    await host.close();
+  }
+  const blocked = f.readRecord<Stored>("team", run.id);
+  assert.throws(() => invariant({ ...blocked, pending: undefined }, copies()), /operation retained/);
+  assert.throws(() => invariant({ ...blocked, run: { ...blocked.run, status: "verifying" } }, copies()), /no automatic restart/);
+  assert.throws(() => invariant(blocked, [sibling]), /only the owner can release a checkout/);
+  f.writeRecord("team", run.id, interrupted);
+  const restarted = f.openTeam(), restored = restarted["record"](run.id);
+  await restarted["step"](restored);
+  assert.equal(restored.run.status, "blocked");
+  assert.equal(restored.pending?.id, pending.id);
+  await assert.rejects(restarted.reconcileVerification(run.id, { ...body, pendingId: randomUUID() }), { code: "verification-reconciliation-operation-changed" });
+  await assert.rejects(restarted.reconcileVerification(run.id, { ...body, revision: run.revision + 1 }), { code: "stale-team-revision" });
+  const conflict = randomUUID();
+  restored.receipts[conflict] = "a".repeat(64);
+  await assert.rejects(restarted.reconcileVerification(run.id, { ...body, requestId: conflict }), { code: "request-conflict" });
+  invariant(restored, copies());
+  const checks = f.config.projects[0]!.team!.checks;
+  f.config.projects[0]!.team!.checks = [];
+  await assert.rejects(restarted.reconcileVerification(run.id, body), { code: "verification-policy-changed" });
+  assert.ok(existsSync(copy));
+  f.config.projects[0]!.team!.checks = checks;
+  await restarted.reconcileVerification(run.id, body);
+  assert.equal(restored.pending, undefined);
+  assert.equal(restored.run.status, "verifying");
+  assert.equal(restored.run.searches![0]!.state, "abandoned");
+  assert.deepEqual(restored.run.checks, []);
+  assert.deepEqual(copies(), [sibling]);
+  assert.equal(readFileSync(marker, "utf8").trim(), copy);
+});
 
 for (const [fault, command, reason] of [
   ["missing command", { command: "infinite-missing-base-command", args: [] }, "base-setup"],
@@ -377,6 +519,8 @@ test("measurement checks the original member tree even when integration cherry-p
   assert.equal(search().contestants[0]!.tree, git(good.cwd, "rev-parse", commit + "^{tree}"));
   assert.notEqual(search().contestants[0]!.tree, git(workspace, "rev-parse", "HEAD^{tree}"));
   moveResult(good);
+  assert.equal(search().holdUntil, undefined);
+  assert.equal(runtime.beforeFinalChecks(f), true);
   const before = integrationState(workspace);
   assert.equal(await gate(baseCommit), "fail");
   assert.equal(await gate(search().contestants[0]!.commit!, good), "pass");
@@ -582,7 +726,8 @@ async function challengerFixture(t: TestContext, fault?: "failure" | "edit" | "w
   const store = new EvidenceStore({ databasePath: evidenceDatabasePath(config.stateDir), vaultKey: f.key });
   store.register(configurationModule());
   store.register(outcomeModule());
-  store.register(routingModule());
+  const events = new EventOutbox(store);
+  registerRouting(store, events);
   const graphs = new RepositoryGraphs({ command: process.execPath, args: ["-e", `
     const fs = require("node:fs"), path = require("node:path");
     const arg = key => process.argv[process.argv.indexOf(key) + 1];
@@ -594,10 +739,22 @@ async function challengerFixture(t: TestContext, fault?: "failure" | "edit" | "w
     console.log(JSON.stringify({ status: "ready", head, requestedHead, graphPath }));
   `, "--"], cacheDir: join(root, "graphs"), graphifyCommand: "graphify", timeoutMs: 10000, debounceMs: 0, intervalMs: 60000 },
   config.projects, config.teams!.workspaceDir);
-  const options = { graphs, events: undefined };
+  const options = { graphs, events };
   const teams = f.openTeam(options), runtime = teams.searchRuntime;
   t.after(async () => { writeFileSync(release, ""); await teams.close(); graphs.close(); store.close(); f.close(); });
-  teams.useRouter(new RoutingRecorder({ store, clock: () => 0 }));
+  const router = new RoutingRecorder({ store, clock: () => 0 });
+  teams.useRouter(router);
+  teams.useEvidence(store);
+  const projects = runtime.searchProjects!;
+  for (let i = 0; i < 3; i++) {
+    const task = structuredClone(f.run.tasks[0]!);
+    const run = { ...f.run, id: randomUUID(), tasks: [task] };
+    const profile = router.applyStart({ run, task, publishHeads: false, entryTools: false, objectiveDigest: false,
+      codeMode: false, featureMap: undefined, limited: new Set() });
+    assert.ok(profile && task.routing?.by === "router");
+    store.write(tx => settleStart(tx, decisionKey(run.id, run.revision, tx.index("task", task.id), "start", 1), randomUUID(), profile.id));
+  }
+  assert.equal(projects.status(f.run.projectId).of, 3);
   const stored = teams["record"](f.run.id), { run } = stored, task = run.tasks[0]!;
   await teams["step"](stored);
   await waitFor(() => !stored.pending);
@@ -615,8 +772,10 @@ async function challengerFixture(t: TestContext, fault?: "failure" | "edit" | "w
   bindSearchGoal(run, runtime, check, { path: "gate.js", mode: "100644", blob: git(cwd, "rev-parse", "HEAD:gate.js") });
   const pins = await runtime.prepareSearchPins(stored, primary, task, config.teams!.commandPrefix, new AbortController().signal);
   const admit = () => runtime.admitTaskSearch(stored, primary, task, { pins });
-  for (let i = 0; i < 3; i++) assert.deepEqual(admit(), { admitted: false, condition: 7 });
-  const start = () => assert.equal(admit()?.admitted, true);
+  const start = () => {
+    const result = admit();
+    assert.ok(result?.admitted, JSON.stringify(result));
+  };
   const search = () => run.searches![0]!;
   const settle = async () => {
     await waitFor(() => search().state !== "admitting" && !search().pending && !stored.pending);
@@ -625,7 +784,9 @@ async function challengerFixture(t: TestContext, fault?: "failure" | "edit" | "w
     assert.equal(run.stopReason, undefined);
     assert.equal(task.memberId, primary.memberId);
     assert.equal(task.status, "running");
-    assert.equal(runtime.startHistory(run.projectId).length, 4);
+    const { of, pending, live } = projects.status(run.projectId);
+    assert.equal(of + pending, 4);
+    assert.equal(live + pending, 1);
   };
   return { f, teams, runtime, stored, run, task, primary, base, start, search, settle, marker, release };
 }
@@ -741,7 +902,7 @@ for (const reason of ["reserve", "sprite"] as const) {
     const { f, run, start, settle, marker } = await challengerFixture(t);
     if (reason === "reserve") run.goal!.maxMembers = run.members.length + 7;
     else f.config.sprites = spritesConfigSchema.parse({ tokenPath: join(f.config.stateDir, "token"), members: { projects: [run.projectId] },
-      golden: { claudeVersion: "1.0.0" }, pricing: { cpuPerHour: 1, ramPerGibHour: 1, hotStoragePerGibHour: 1, coldStoragePerGibHour: 1 } });
+      pricing: { cpuPerHour: 1, ramPerGibHour: 1, hotStoragePerGibHour: 1, coldStoragePerGibHour: 1 } });
     start();
     await settle();
     assert.equal(existsSync(marker), false);

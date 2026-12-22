@@ -58,7 +58,7 @@ const WORK: Record<string, readonly string[]> = {
   reviewing: ["In review.", "Review is under way."],
   delivering: ["Delivering the change.", "Delivery is under way."],
   working: ["Work is under way.", "Working on this."],
-  running: ["Work is under way.", "Working toward the goal."],
+  running: ["The goal is running.", "Working toward the goal."],
   merged: ["Recorded as merged."],
   "needs-input": ["Waiting on your input.", "I need your input to continue."],
   paused: ["Paused."],

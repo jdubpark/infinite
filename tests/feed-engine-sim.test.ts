@@ -761,7 +761,7 @@ test("Host credentials stay out of projected posts and control labels", async ()
       const post = store.recentPosts(1)[0];
       assert.equal(post.linkedEntity?.kind, "goal");
       assert.equal(post.linkedEntity?.label, "Sensitive text withheld");
-      assert.match(post.body, /^(?:Work is under way|Working toward the goal)\.$/);
+      assert.match(post.body, /^(?:The goal is running|Working toward the goal)\.$/);
       assert.doesNotMatch(JSON.stringify([post, store.getPost(post.id)]), /example-value/);
     }
   } finally {

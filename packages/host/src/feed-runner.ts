@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { z } from "zod";
+import { matchDestructive } from "@infinite/attention";
 import {
   FEED_MAX_POST_LENGTH,
   type FeedOpportunityDraft,
@@ -214,6 +215,12 @@ export function sensitiveFeedText(text: string): boolean {
     || Boolean(findSecret(text, { token: "", url: "" }));
 }
 
+export function unsafeOpportunityText(text: string): boolean {
+  return sensitiveFeedText(text) || Boolean(matchDestructive(text))
+    || /[\\/@`]|\p{Cf}|\b(?:sensitive text withheld|redacted)\b/iu.test(text)
+    || /(?:secret|token|credential|password|passwd|pwd|authorization|api[ _-]?key)["']?\s*[:=]\s*\S|\b(?:\d{1,3}\.){3}\d{1,3}\b/i.test(text);
+}
+
 export const FEED_QUESTION_KEY = "question:";
 export const FEED_ANSWER_KEY = "answer:";
 
@@ -380,7 +387,7 @@ export class HttpFeedRunner implements FeedAgentTurnRunner {
     this.validateInput(turnInput);
     const posts = thread.slice(-12).map(post => ({
       id: post.id, authorId: post.authorId, handle: post.author.handle, authority: post.authority,
-      ...(post.linkedEntity?.label && !sensitiveFeedText(post.linkedEntity.label) ? { subject: post.linkedEntity.label } : {}),
+      ...(post.linkedEntity?.label && !unsafeOpportunityText(post.linkedEntity.label) ? { subject: post.linkedEntity.label } : {}),
       body: post.body,
     }));
     const input = {

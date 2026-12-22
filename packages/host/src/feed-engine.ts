@@ -10,14 +10,14 @@ import {
   type FeedReadNotificationsRequest, type FeedReadNotificationsResponse, type FeedStance,
 } from "@infinite/attention/feed";
 import { DEFAULT_FEED_TURNS_PER_HOUR } from "./config.js";
-import { deriveOpportunities, unsafeOpportunityText } from "./feed-opportunities.js";
+import { deriveOpportunities } from "./feed-opportunities.js";
 import { readDecisionQueue } from "./decision-queue-read.js";
 import {
   feedDecision, feedPostFrom, feedWorkLive, teamControlTarget,
   type FeedHost, type FeedPostOffer, type FeedProjector, type FeedPublisher,
 } from "./feed-projector.js";
 import {
-  FEED_QUESTION_KEY, refuseSensitiveContext, sensitiveFeedText, type FeedAgentTurnRunner, type FeedPostWriteInput,
+  FEED_QUESTION_KEY, refuseSensitiveContext, sensitiveFeedText, type FeedAgentTurnRunner, type FeedPostWriteInput, unsafeOpportunityText,
 } from "./feed-runner.js";
 import { FeedError, type FeedRuntime, type FeedStore } from "./feed-store.js";
 import { feedPostSource, feedVoice } from "./feed-voice.js";
@@ -480,6 +480,7 @@ export class FeedEngine {
     const author = thread[0]?.author;
     const suggest = Boolean(source && source.id === thread[0]?.id && source.kind === "post" &&
       author?.origin === "host-entity" && !author.mutedByOwner && !unsafeOpportunityText(source.body) &&
+      !unsafeOpportunityText(source.linkedEntity?.label ?? "") &&
       this.deps.projector.currentOpportunitySource?.(source));
     const input = { actor, thread, stance, topic, signal: this.shutdown.signal, suggest };
     this.deps.runner.validateInput?.(input);

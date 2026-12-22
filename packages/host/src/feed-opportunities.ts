@@ -1,14 +1,7 @@
 import { createHash } from "node:crypto";
-import { matchDestructive } from "@infinite/attention";
 import { FEED_MAX_POST_LENGTH, type FeedOpportunity, type FeedOpportunityDraft, type FeedPost } from "@infinite/attention/feed";
-import { sensitiveFeedText } from "./feed-runner.js";
+import { unsafeOpportunityText } from "./feed-runner.js";
 import { feedWorkStatus } from "./feed-voice.js";
-
-export function unsafeOpportunityText(text: string): boolean {
-  return sensitiveFeedText(text) || Boolean(matchDestructive(text))
-    || /[\\/@`]|\p{Cf}|\b(?:sensitive text withheld|redacted)\b/iu.test(text)
-    || /(?:secret|token|credential|password|passwd|pwd|authorization|api[ _-]?key)["']?\s*[:=]\s*\S|\b(?:\d{1,3}\.){3}\d{1,3}\b/i.test(text);
-}
 
 function normalize(text: string): string {
   return text.normalize("NFKC").toLowerCase()

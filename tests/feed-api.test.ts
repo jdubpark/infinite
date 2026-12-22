@@ -493,7 +493,8 @@ test("An owner can launch, steer, pause and resume real team work through Feed a
     assert.equal((await api.compose({ ...direction, requestId: randomUUID(), dispatchMode: "broadcast" })).receipt.kind, "recorded");
     assert.equal((await fixture.get(id)).status, "cancelled");
     const opportunities = await api.request<FeedOpportunitiesResponse>("/opportunities");
-    const opportunity = opportunities.suggested.find(item => item.source.body.startsWith("Invoice export"));
+    const sources = await Promise.all(opportunities.suggested.map(item => api.thread(item.source.postId)));
+    const opportunity = opportunities.suggested.find((_, index) => sources[index]?.focal.linkedEntity?.id === id);
     assert.ok(opportunity);
     const goal: FeedCreatePostRequest = {
       requestId: randomUUID(), opportunityId: opportunity.id, projectId: "rehearsal", dispatchMode: "goal", body: "Improve navigation through the results.",

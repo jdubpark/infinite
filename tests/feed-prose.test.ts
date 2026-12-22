@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import type { FeedProfile } from "@infinite/attention/feed";
+import type { FeedPostView, FeedProfile } from "@infinite/attention/feed";
 import { emptySentence, plainPunctuation, stockTells, stockWords } from "../packages/host/src/feed-prose.js";
 import { feedPersonas, feedPostInstructions, feedReactorLines, HttpFeedRunner } from "../packages/host/src/feed-runner.js";
 import { feedSentences, feedStateLines, writeFeedPost, type FeedPostDraft } from "../packages/host/src/feed-voice.js";
@@ -192,8 +192,10 @@ test("The feed model instructions carry the writing rules, and a debate reply wi
   writeFileSync(apiKeyFile, randomBytes(24).toString("hex"), { mode: 0o600 });
   let body = "";
   let instructions = "";
+  let sent: { thread: { subject?: string }[] } = { thread: [] };
   const fetcher = (async (_url: unknown, init?: { body?: unknown }) => {
     instructions = JSON.parse(String(init?.body)).instructions;
+    sent = JSON.parse(JSON.parse(String(init?.body)).input);
     const text = JSON.stringify({ body, stance: "challenge", quotePostId: null, likes: [], follows: [] });
     return new Response(JSON.stringify({ status: "completed", output: [{ type: "message", content: [{ type: "output_text", text }] }] }));
   }) as typeof fetch;
@@ -215,6 +217,17 @@ test("The feed model instructions carry the writing rules, and a debate reply wi
     "Studies show that one row is enough.", "\u{1F389}",
   ];
   for (const text of refused) await assert.rejects(reply(text), /Invalid feed response/, text);
+
+  const titled = (label: string) => ({
+    id: label, authorId: "h1", author: { handle: "lead" }, authority: "host-receipt", body: "Ready for your review.",
+    linkedEntity: { kind: "team", id: "t1", projectId: "p1", label },
+  }) as FeedPostView;
+  body = "The check reads one row.";
+  await runner.run({
+    actor, thread: ["Invoice export", "Inspect /srv/data/ledger.csv", "Ask @maintainer about the export"].map(titled), stance: "challenge",
+    signal: new AbortController().signal,
+  });
+  assert.deepEqual(sent.thread.map(post => post.subject), ["Invoice export", undefined, undefined]);
 
   for (const word of stockWords) assert.ok(instructions.includes(word), word);
   assert.match(instructions, /Do not open with praise, agreement or a setup\./);

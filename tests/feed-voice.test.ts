@@ -245,10 +245,18 @@ test("A post without usable text states the recorded state and nothing more", ()
 });
 
 test("Suggestions read a status receipt by its state sentence and an agent's entry by its own text", () => {
+  const statuses = [
+    "planning", "discovering", "implementing", "integrating", "verifying", "reviewing", "delivering", "working", "running", "merged",
+    "needs-input", "paused", "blocked", "ready-for-review", "no-change", "cancelled", "achieved", "unknown-state",
+  ];
   for (const voice of VOICES) {
-    for (const [status, round] of [["ready-for-review", 0], ["implementing", 2], ["merged", 0], ["achieved", 0], ["blocked", 0], ["unknown-state", 0]] as const) {
-      const body = composeFeedPost(voice, "key", { kind: "team", status, round });
-      assert.equal(feedWorkStatus(body), status === "unknown-state" ? "unknown state" : status, body);
+    for (const status of statuses) {
+      for (const key of ["a", "b", "c", "d", "e", "f"]) {
+        for (const round of [0, 2]) {
+          const body = composeFeedPost(voice, key, { kind: "team", status, round });
+          assert.equal(feedWorkStatus(body), status === "unknown-state" ? "unknown state" : status, body);
+        }
+      }
     }
   }
   for (const body of ["The host recorded a check result.", "Recorded a finding.", "Stalled.", "Finished this turn.", "Search results take 4 seconds to load."]) {

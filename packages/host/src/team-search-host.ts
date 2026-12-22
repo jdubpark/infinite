@@ -392,7 +392,8 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
             stage = result.stage;
             outcome = result.outcome;
             receiptId = result.receipt?.id;
-            if (result.cleanupUnconfirmed || !searchForkRetired(sprites, run.id, verificationId))
+            const expected = result.receipt?.sprite ? { name: result.receipt.sprite } : undefined;
+            if (result.cleanupUnconfirmed || !searchForkRetired(sprites, run.id, verificationId, expected))
               blocked = new TeamError(409, "search-fork-retirement", "The host could not confirm retirement of the search Sprite.");
           } else {
             const parent = commandScope.getStore();

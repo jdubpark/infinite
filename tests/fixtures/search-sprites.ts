@@ -95,9 +95,14 @@ export async function searchSprites(t: TestContext, f: ReturnType<typeof schedul
     assert.equal(member.sprite, undefined);
     return member.cwd;
   }
-  function verify(commits: unknown[]) {
+  function verify(commits: unknown[], receipts: (string | undefined)[]) {
     assert.equal(new Set(forks).size, 3);
     assert.deepEqual(forks.map(name => readFileSync(join(checkout(name), ".git", "executions"), "utf8").trim()), commits);
+    assert.deepEqual(forks.map(name => {
+      const { owner } = host.ledger.get(name)!;
+      assert.equal(owner.kind, "check");
+      return owner.checkId;
+    }), receipts);
     for (const name of forks) {
       assert.deepEqual([host.ledger.get(name)?.state, fake.sprites.has(name)], ["deleted", false]);
     }

@@ -35,11 +35,17 @@ export function searchBackendMatches(
   return searchBackendKey(config, sprites, run) === (search.spriteBackend ?? "local");
 }
 
-export function searchForkRetired(sprites: SpritesService | undefined, runId: string, checkId: string) {
+export function searchForkRetired(
+  sprites: SpritesService | undefined, runId: string, checkId: string, expected?: { name?: string },
+) {
   if (!sprites) return false;
   try {
-    return sprites.ledger.records().every(({ owner, state }) =>
-      owner.kind !== "check" || owner.checkId !== checkId || owner.runId === runId && state === "deleted");
+    const matches = sprites.ledger.records().filter(({ owner }) => owner.kind === "check" && owner.checkId === checkId);
+    // The host can restart before reservation. An observed fork must have its own deletion record.
+    if (!matches.length) return !expected;
+    const [record] = matches;
+    return matches.length === 1 && record?.owner.kind === "check" && record.owner.runId === runId &&
+      record.state === "deleted" && (!expected?.name || record.name === expected.name);
   } catch {
     return false;
   }

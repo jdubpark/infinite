@@ -293,7 +293,7 @@ export class TeamRecovery {
       const unavailable = (message: string) => new TeamError(409, "verification-reconciliation-unavailable", message);
       const pending = stored.pending;
       const retirement = pending?.kind === "gate" && pending.search?.spriteBackend && pending.failure?.code === "search-fork-retirement" &&
-        run.blockCode === "search-fork-retirement";
+        (run.blockCode === "search-fork-retirement" || run.reason === interruptedOperationReason);
       if (run.status !== "blocked" || stored.halt || !stored.prepared || (!retirement && run.reason !== interruptedOperationReason))
         throw unavailable("Verification reconciliation requires a prepared blocked team with restart-interruption evidence and no active halt.");
       if (!pending || pending.kind !== "check" && pending.kind !== "gate" || (!retirement && pending.failure) || pending.revision !== run.revision)
@@ -306,7 +306,7 @@ export class TeamRecovery {
       const gate = pending.kind === "gate" ? interruptedGate(run, pending) : undefined;
       const prefix = this.host.config.teams?.commandPrefix;
       if (gate && (!searchBackendMatches(this.host.config, this.host.sprites, run, gate) ||
-          gate.spriteBackend && !searchForkRetired(this.host.sprites, run.id, gate.verificationId)))
+          gate.spriteBackend && !searchForkRetired(this.host.sprites, run.id, gate.verificationId, retirement ? {} : undefined)))
         throw unavailable("Restore the original search backend and confirm that its check Sprite has retired before reconciling.");
       if (pending.kind === "gate" && (!gate || pending.prefixed !== Boolean(prefix) || gate.prefixDigest !== (prefix && commandDigest(prefix))))
         throw unavailable("The recorded search gate no longer matches this run or its command prefix.");

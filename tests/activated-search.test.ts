@@ -53,6 +53,7 @@ async function replay(t: TestContext, backend: "host" | "sprite") {
   store.write(tx => markPeriodEnded(tx, project.id, f.run.createdAt, f.run.createdAt));
   const teams = f.openTeam({ events, sprites: remote?.sprites });
   t.after(async () => { await teams.close(); store.close(); f.close(); });
+  assert.equal(teams.searchRuntime.backendFor(f.run), remote ? "sprite" : "local");
   teams.useRouter(new RoutingRecorder({ store, clock: () => 0 }));
   teams.useEvidence(store);
   bindSearchGoal(f.run, teams.searchRuntime, check, { path: "gate.cjs", mode: "100644", blob: git(source, "rev-parse", "HEAD:gate.cjs") });
@@ -148,7 +149,8 @@ async function replay(t: TestContext, backend: "host" | "sprite") {
     const guest = champion.provider === "claude" ? champion : challenger;
     assert.ok(guest.sprite?.collected, "The host must collect the Sprite worker's Git tree before gating its candidate.");
     assert.equal(existsSync(executions), false, "The host must never execute a Sprite gate.");
-    remote.verify([base, ...captured]);
+    const checked = search()!;
+    remote.verify([base, ...captured], [checked.base?.receiptId, ...checked.contestants.map(item => item.gate?.receiptId)]);
     assert.ok(!JSON.stringify([history, f.readRecord("team", id), f.launches]).includes(remote.output));
   } else {
     assert.deepEqual(readFileSync(executions, "utf8").trim().split("\n"), [base, ...captured]);

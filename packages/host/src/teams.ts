@@ -15,7 +15,6 @@ import { writeSealed } from "./vault.js";
 import type { AttentionState, Prompt } from "@infinite/attention";
 import { clearStopRefusedReason, evaluateStallRecovery, MEMBER_STALL_REASON, StopRefusalBackoff, type LivePromptRef } from "./stall-recovery.js";
 import { PERMISSION_AGENT_REASON, PERMISSION_REVIEW_REASON, PROVIDER_INPUT_REASON } from "./team-wait-reasons.js";
-import type { AutonomyMode } from "./autonomy.js";
 import { teamContinueSchema, teamDeliveryReconcileSchema, teamVerificationReconcileSchema, type CreateTeam, type TeamContinue, type TeamGoalContext, type TeamLineup, type TeamMember, type TeamMemberRetire, type TeamParallelism, type TeamProcessesEnded, type TeamRun, type TeamTask, type TeamView, type TeamVerificationReconcile, type TeamDeliveryReconcile, memberLimit, type SteeringSource } from "./team-types.js";
 import { storedWithPrunedPromptSections, type StoredMemberPromptSections } from "./team-prompts.js";
 import { reviewedObservationsOf } from "./check-observations.js";
@@ -52,6 +51,7 @@ import { TeamReviewFeedback, type ReviewFeedbackHost } from "./team-review-feedb
 import type { ReviewIntake } from "./review-feedback.js";
 import { TeamRecovery, reconciledLiveGateReason, type RecoveryHost } from "./team-recovery.js";
 import { TeamConsumer, checkSpriteFailedReason, checkTimeoutReason, type ConsumerHost } from "./team-consumer.js";
+import { assessRelay } from "./goal-relay-launch.js";
 import { TeamCreator, assertTeamExecutionIdentity, missingRunExecutionIdentity, teamExecutionIdentityRequiredReason, type CreatorHost } from "./team-creator.js";
 import { TeamMutations, runtimeUnavailableReason, type MutationsHost } from "./team-mutations.js";
 import { TeamLauncher, clock, holdsWorkerSlot, type LauncherHost } from "./team-launcher.js";
@@ -520,7 +520,10 @@ export class TeamService {
     };
   }
   create(request: CreateTeam): Promise<TeamView> { return this.creator.create(request); }
-  createForGoal(request: CreateTeam, goal: TeamGoalContext, lineup: TeamLineup, linearTracking = false, autonomy: AutonomyMode = "supervised"): Promise<TeamView> { return this.creator.createForGoal(request, goal, lineup, linearTracking, autonomy); }
+  assessRelay(input: Parameters<typeof assessRelay>[0]) {
+    return assessRelay(input, { config: this.config, records: this.records, sprites: this.options?.sprites, projectContexts: this.manager.projectContexts, exploratory: (run, task) => this.searchRuntime.exploratory(run, task) });
+  }
+  createForGoal(...args: Parameters<TeamCreator["createForGoal"]>) { return this.creator.createForGoal(...args); }
   createForMission(request: CreateTeam, missionId: string, lineup: TeamLineup, options: { baseRunId?: string; parallelismCeiling?: number; linearTracking?: boolean; requestSource?: ConnectorSource } = {}): Promise<TeamView> { return this.creator.createForMission(request, missionId, lineup, options); }
   assertHandoffPolicy(policy: HandoffPolicy, sourceProvider?: Provider) { return this.creator ? this.creator.assertHandoffPolicy(policy, sourceProvider) : TeamCreator.prototype.assertHandoffPolicy.call({ host: this } as never, policy, sourceProvider); }
   createForHandoff(request: CreateTeam, handoff: TeamHandoffContext, policy: HandoffPolicy): Promise<TeamView> { return this.creator.createForHandoff(request, handoff, policy); }

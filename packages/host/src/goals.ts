@@ -9,7 +9,7 @@ import { deliverControl, holdForStoppedCommand, supersedeWaiting } from "./goal-
 import { goalActionSchema, goalExtendSchema, goalOutcomeSchema, goalParallelismSchema, goalSteerSchema, parseCreateGoal, type CreateGoal, type CycleClass, type GoalCycle, type GoalOutcomeInput, type GoalReasonCode, type ProductGoal } from "./goal-types.js";
 import { SHARED_INPUT_LIMITS } from "./schema-primitives.js";
 import type { Config } from "./types.js";
-import { DEFAULT_TEAM_RETENTION, hostClosedBlockedReason, readMemberAttempts, type CreateTeam, type TeamGoalContext, type TeamView } from "./team-types.js";
+import { DEFAULT_TEAM_RETENTION, hostClosedBlockedReason, readMemberAttempts, type TeamView } from "./team-types.js";
 import { addRollups, type StoredRollup } from "./team-usage.js";
 import { ceilingOf, cycleUsageSnapshot, snapshotRollup } from "./goal-cycle-usage.js";
 import { formatPreviousWork, normalizeStoredGoalDigest, recordGoalDigest, withValidGoalDigest, type GoalDigestOrigin } from "./goal-cycle-digest.js";
@@ -19,12 +19,13 @@ import { applyFuseReason } from "./fuse/rules.js";
 import type { FuseGate } from "./fuse/types.js";
 import { KeyedQueue, PendingCreates, mapConcurrent, pauseWithPendingCreates } from "./keyed-queue.js";
 import { readSignals } from "./signals/consume.js";
-import { addToPendingWake, type PendingWake, type SignalReader } from "./signals/types.js";
-import { cadenceDue, classifyCycle, cycleWakeOf, defaultWakeMinGapMinutes, foldedCycles, keptCycles, latestReviewed, maxFailedCycles, restoreWake, runObjectiveLimitBytes, unresolvedOperation, wakeObjective, retryableCreationFailure } from "./goal-standing.js";
+import { addToPendingWake, type SignalReader } from "./signals/types.js";
+import { cadenceDue, classifyCycle, cycleWakeOf, defaultWakeMinGapMinutes, foldedCycles, keptCycles, latestReviewed, maxFailedCycles, restoreWake, runObjectiveLimitBytes, unresolvedOperation, retryableCreationFailure } from "./goal-standing.js";
 import { KEPT_PAUSED, LEFT_AS_IS, LEFT_PAUSED, STILL_HALTED, isHaltReason, pauseFailure, releaseRefusal, type HaltCovers, type HaltHeldBy, type HaltMark, type HaltOutcome } from "./halt/rules.js";
-import { correctionGate, correctionPins, creationGate, creationPins, digestEvent, correctGoalObjective, createGoalObjective, goalObjectiveNote, goalObjectiveView, goalRecordDigest, goalRecordPort, loadGoalObjective, ratingStamp, steerGoalObjective, type ObjectiveUnavailable } from "./objective-goals.js";
-import { objectivePromptsOn, objectiveRegisterOn } from "./objective-digest.js";
-import { answerProvisional, applyLateVerdict, assertVerdictAnswer, continueGoal, criteriaRowsFor, deliveryHold, holdReasonChange, markProvisional, owedStop, provisionalStop, refreshCycleVerdict, verdictFailed, CONTINUE_EVENT, DELIVERY_HOLD_REASON, LATE_RECEIPT_EVENT, PROVISIONAL_EVENT } from "./goal-verdicts.js";
+import { correctionGate, correctionPins, creationGate, creationPins, correctGoalObjective, createGoalObjective, goalObjectiveNote, goalObjectiveView, goalRecordPort, loadGoalObjective, ratingStamp, steerGoalObjective, type ObjectiveUnavailable } from "./objective-goals.js";
+import { cycleLaunch, type PendingLaunch } from "./goal-cycle-launch.js";
+import { beginRelay, confirmRelay, prepareRelay, relayStatus, type RelayJournal } from "./goal-relay-launch.js";
+import { answerProvisional, applyLateVerdict, assertVerdictAnswer, continueGoal, deliveryHold, holdReasonChange, markProvisional, owedStop, provisionalStop, refreshCycleVerdict, verdictFailed, CONTINUE_EVENT, DELIVERY_HOLD_REASON, LATE_RECEIPT_EVENT, PROVISIONAL_EVENT } from "./goal-verdicts.js";
 import { correctionPinPaths, correctionSchema, inputPinPaths, type CriterionInput } from "./objective-input.js";
 import type { PinResolution } from "./objective-ops.js";
 import type { PinReader } from "./pin-reader.js";
@@ -36,13 +37,14 @@ type Action = { requestId: string; revision: number };
 type PendingControl = { action: "pause" | "resume" | "cancel" | "steer" | "parallelism"; requestId: string; teamId: string; revision: number; text?: string; parallelism?: number; halt?: HaltRunMark; waiting?: true };
 type HaltRunMark = { token: string; reason: string };
 type GoalExtensionIntent = Action & { minutes: number; fingerprint: string; teamId?: string; targetDeadlineAt?: string; targetCeilingAt?: string; failures?: number };
-type PendingLaunch = { request: CreateTeam; context: TeamGoalContext; autonomy?: AutonomyMode; wake?: PendingWake };
+
 type InboxState = "current" | "behind" | "unknown";
 type Stored = {
   goal: ProductGoal;
   fingerprint: string;
   receipts: Record<string, string>;
   launch?: PendingLaunch;
+  relay?: RelayJournal;
   control?: PendingControl;
   extensionIntent?: GoalExtensionIntent;
   launchRetryAt?: string;
@@ -239,6 +241,8 @@ export class GoalService {
         lineup: structuredClone(this.config.teams!.lineup!), autonomy: start.mode, cycles: [], memberCount: 0, steering: [], events: [], outcomes: [],
         ...(cursor !== undefined ? { signalCursor: cursor } : {}),
       } };
+      const relay = beginRelay(project.team.optimizationRelay);
+      if (relay) stored.relay = relay;
       { const note = goalObjectiveNote(stored, createGoalObjective(stored, createdAt, criteria && { inputs: criteria, ...(promote ? { promote } : {}), context: { configured: project.team!.checks, requestId, at: createdAt, ...(pins ? { pins } : {}) } })); if (note) this.event(stored, note); }
       if (start.reason) this.event(stored, autonomyStartEvent("goal", start.reason));
       this.event(stored, request.standing
@@ -484,6 +488,7 @@ export class GoalService {
     });
   }
   objectiveRecord(id: string, version?: number) { return goalObjectiveView(this.record(id), version); }
+  relayStatus(id: string) { return relayStatus(this.record(id)); }
   metrics(id: string) {
     const { goal, metrics } = this.record(id);
     return goalMetricsRead(metrics, goal.cycles, this.config.projects.find(value => value.id === goal.projectId)?.team?.checks ?? []);
@@ -634,9 +639,11 @@ export class GoalService {
   }
   private async launch(stored: Stored) {
     const pending = stored.launch!;
-    if (!this.runCreated(pending.request.requestId)) { pending.context.previousWork = formatPreviousWork(stored.goal, stored.digestOrigin); this.save(stored); }
+    const existing = this.runCreated(pending.request.requestId);
+    if (!existing) { pending.context.previousWork = formatPreviousWork(stored.goal, stored.digestOrigin); this.save(stored); }
+    const gate = existing ? undefined : prepareRelay(stored, pending, this.config, this.teams, () => this.save(stored));
     let team: TeamView;
-    try { team = await this.teams.createForGoal(pending.request, pending.context, stored.goal.lineup, stored.goal.linearTracking === true, autonomyOf(pending)); }
+    try { team = await this.teams.createForGoal(pending.request, pending.context, stored.goal.lineup, stored.goal.linearTracking === true, autonomyOf(pending), gate); }
     catch (error) {
       if (this.closed || !stored.goal.standing || !retryableCreationFailure(error) || this.runCreated(pending.request.requestId)) throw error;
       const reason = `The next cycle's run could not be created: ${(error as Error).message} The goal retries in a minute.`;
@@ -648,6 +655,7 @@ export class GoalService {
     }
     if (this.closed) return;
     if (stored.launchRetryAt) { stored.launchRetryAt = undefined; stored.goal.reason = undefined; }
+    if (stored.relay && pending.relay) confirmRelay(stored.relay, pending.relay, team);
     if (!stored.goal.cycles.some(cycle => cycle.teamId === team.id)) {
       stored.goal.cycles.push(this.cycleEntry(stored.goal, team, pending));
       if (stored.goal.standing) this.fold(stored.goal);
@@ -820,24 +828,7 @@ export class GoalService {
     await this.prepare(stored, goal.cycles.length + 1, Math.min(60, goal.maxMembers - goal.memberCount));
   }
   private async prepare(stored: Stored, cycle: number, maxMembers: number, useWake = true) {
-    const goal = stored.goal;
-    const project = this.config.projects.find(value => value.id === goal.projectId);
-    const pinned = objectivePromptsOn(project) ? goalRecordDigest(stored, project?.team?.checks ?? [], objectiveRegisterOn(project)) : undefined;
-    const note = digestEvent(goal.events, pinned);
-    if (note) this.event(stored, note);
-    const parent = latestReviewed(goal.cycles);
-    const sourceIssue = goal.linear?.issue;
-    const context: TeamGoalContext = { id: goal.id, revision: goal.revision, cycle, successCriteria: goal.successCriteria, nonGoals: goal.nonGoals, allowedPaths: goal.allowedPaths, evidence: goal.evidence,
-      ...(sourceIssue ? { sourceIssue: { id: sourceIssue.id, identifier: sourceIssue.identifier, url: sourceIssue.url, title: sourceIssue.title, description: sourceIssue.description } } : {}),
-      previousWork: formatPreviousWork(goal, stored.digestOrigin),
-      deadlineAt: goal.deadlineAt, maxMembers, ...(parent ? { parentRunId: parent.teamId } : {}),
-      extendMinutes: goal.extendMinutes ?? 0, ceilingAt: ceilingOf(goal), ...(pinned && "digest" in pinned ? { record: pinned.digest } : {}), ...criteriaRowsFor(stored, project) };
-    const wake = goal.standing && useWake ? goal.pendingWake : undefined;
-    const objective = wakeObjective([goal.objective, ...goal.steering.map(value => `User direction: ${value.text}`)].join("\n\n"), wake);
-    const autonomy = autonomyOf(goal);
-    stored.launch = { context, autonomy, request: { requestId: randomUUID(), projectId: goal.projectId, provider: goal.lineup.coordinator.provider, useConfiguredLineup: true, title: `${goal.title} · ${cycle}`.slice(0, 100), objective, parallelism: goal.parallelism },
-      ...(wake ? { wake } : {}) };
-    if (wake) goal.pendingWake = undefined;
+    stored.launch = cycleLaunch(stored, this.config, cycle, maxMembers, useWake, text => this.event(stored, text));
     this.save(stored); await this.launch(stored);
   }
   private async startStandingCycle(stored: Stored, trackingReady: boolean, inbox: InboxState) {

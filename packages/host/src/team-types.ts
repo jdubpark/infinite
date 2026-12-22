@@ -730,6 +730,7 @@ export interface TeamRun {
   register?: "on";
   verdicts?: "on";
   searches?: SearchState[];
+  relayApplied?: true;
   reads?: ReadsState;
   assessment?: RunAssessment;
   permissions?: TeamPermissions;

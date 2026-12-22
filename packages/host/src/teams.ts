@@ -7,7 +7,9 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { type Config, type Provider, type Session, isEvalSession } from "./types.js";
 import type { Manager } from "./manager.js";
-import type { HostProcesses, ProcessWitness } from "./process-census.js";
+import type { HostProcesses } from "./process-census.js";
+import type { PendingOperation, OperationCensus } from "./team-state-schemas.js";
+import { spriteChecksEnabled } from "./sprites/check-run.js";
 import type { StoredLeftover } from "./team-leftover.js";
 import { writeSealed } from "./vault.js";
 import type { AttentionState, Prompt } from "@infinite/attention";
@@ -37,7 +39,7 @@ import type { Readings } from "./readings.js";
 import type { ProjectSourceService } from "./project-source.js";
 import type { RepositoryGraphs } from "./repository-graphs.js";
 import { TeamError, assertTeamPath, ensureDefaultTeamRoot, ensureHostDirectory } from "./team-workspace.js";
-import { CommandFence, commandStopReasons, type OwnerStatement } from "./team-command-fence.js";
+import { CommandFence, commandStopReasons } from "./team-command-fence.js";
 import type { VolumeUsage } from "./storage.js";
 import type { PermissionAgentServices } from "./permission-agent-types.js";
 import { activeMember, activeTeamRun, assignment, digest, timestamp } from "./team-kernel.js";
@@ -48,7 +50,7 @@ import { TeamPublisher, type PublisherHost } from "./team-publisher.js";
 import { TeamDiagnostics, TrackedTaskSet, type TeamDiagnosticsSnapshot } from "./team-diagnostics.js";
 import { TeamReviewFeedback, type ReviewFeedbackHost } from "./team-review-feedback.js";
 import type { ReviewIntake } from "./review-feedback.js";
-import { TeamRecovery, type RecoveryHost } from "./team-recovery.js";
+import { TeamRecovery, reconciledLiveGateReason, type RecoveryHost } from "./team-recovery.js";
 import { TeamConsumer, checkSpriteFailedReason, checkTimeoutReason, type ConsumerHost } from "./team-consumer.js";
 import { TeamCreator, assertTeamExecutionIdentity, missingRunExecutionIdentity, teamExecutionIdentityRequiredReason, type CreatorHost } from "./team-creator.js";
 import { TeamMutations, runtimeUnavailableReason, type MutationsHost } from "./team-mutations.js";
@@ -104,15 +106,7 @@ export type TeamServiceOptions = {
 export type RetentionState = { status: TeamRun["status"]; statusAt: string; integratedAt: Record<string, string>; removalErrors: Record<string, string[]>; retryAt?: Record<string, string>;
   evidenceHeldAt?: string };
 const REVIEW_QUIET_WINDOW_MS = 5 * 60_000;
-export type PendingOperation = { id: string; kind: "prepare" | "member" | "result" | "check"; revision: number; prefixed?: boolean;
-  readClone?: { memberId: string; taskId: string; directory?: string };
-  source?: { memberId: string; role: TeamMember["role"]; cwd: string; baseCommit: string; headCommit: string; workspace: "member" | "integration" };
-  failure?: { code?: string; reason: string; at: string };
-  witness?: ProcessWitness;
-  recording?: true;
-  processesEnded?: OwnerStatement;
-};
-type OperationCensus = { pendingId: string; at: string; state: "running" | "in-use" | "ended" | "unknown"; recorded?: number; using?: number; detail?: string };
+export type { PendingOperation } from "./team-state-schemas.js";
 export type Stored = {
   run: TeamRun; fingerprint: string; receipts: Record<string, string>; prepared: boolean; root?: string; anchor?: string;
   goalPlanCorrectionRevision?: number;
@@ -164,7 +158,7 @@ export function blockedTeamCanResume(input: {
   verificationRecovery?: boolean;
 }): boolean {
   return input.status === "blocked"
-    && (input.verificationRecovery === true || input.reason === memberStallReason || input.reason === memberTimeLimitReason || input.reason === checkTimeoutReason || input.reason === checkSpriteFailedReason || input.reason === teamExecutionIdentityRequiredReason || commandStopReasons.has(input.reason ?? ""))
+    && (input.verificationRecovery === true || input.reason === memberStallReason || input.reason === memberTimeLimitReason || input.reason === checkTimeoutReason || input.reason === checkSpriteFailedReason || input.reason === reconciledLiveGateReason || input.reason === teamExecutionIdentityRequiredReason || commandStopReasons.has(input.reason ?? ""))
     && input.prepared
     && !input.pending
     && !input.deliveryAttempt
@@ -228,9 +222,11 @@ export class TeamService {
   readonly searchRuntime: TeamSearchRuntime = ((service: TeamService): TeamSearchRuntime => new TeamSearchRuntime(createTeamSearchHost({ get memberWork() { return service.memberWork; }, get config() { return service.config; }, get manager() { return service.manager; }, get closed() { return service.closed; }, nowMs: () => service.options?.now?.() ?? Date.now(), currentDate: () => service.currentDate(), limited: () => service.limits.limited(service.currentDate()), requiredChecks: run => service.requiredChecks(run), prefixFor: run => service.prefixFor(run),
     freeSessionSlots: () => { const max = service.config.maxSessions ?? 4, live = service.reconciledAt > 0 ? service.activeSessionCount : [...service.records.values()].reduce((n, r) => n + r.run.members.filter(m => m.revision === r.run.revision && (m.status === "running" || m.status === "queued")).length, 0); return Number.isFinite(max) ? Math.max(0, max - live) : 0; },
     activeWorkerCount: run => run.members.filter(m => holdsWorkerSlot(m, run.revision)).length, enqueue: (id, fn) => service.enqueue(id, fn), save: h => service.save(h as Stored), event: (h, t) => service.event(h as Stored, t), block: (h, e, m) => service.block(h as Stored, e, m), stopped: m => service.stopped(m), assertRunPath: (h, p) => service.assertRunPath(h as Stored, p), isPending: h => Boolean((h as Stored).pending), isHalted: h => Boolean((h as Stored).halt || ["paused", "cancelled", "blocked"].includes(h.run.status)),
-    isExploratoryStart: (r, t) => Boolean(service.router?.isExploratoryStart(r, t)), startCandidateIds: (r, t) => service.router?.startCandidateIds(r, t) ?? [], operation: (h, k, p, c, m, w) => service.operation(h as Stored, k, p, c, m, w),
+    isExploratoryStart: (r, t) => Boolean(service.router?.isExploratoryStart(r, t)), startCandidateIds: (r, t) => service.router?.startCandidateIds(r, t) ?? [], spriteChecks: r => spriteChecksEnabled(service.options?.sprites?.config, r),
+    operation: (h, k, p, c, m, w, s) => s ? service.operations.operation(h as Stored, k, p, c, m, w, s) : service.operation(h as Stored, k, p, c, m, w),
     pauseRun: (h, reason) => { const s = h as Stored; s.run.status = "paused"; s.halt = "pause"; s.run.reason = reason; service.event(s, `${reason} (${timestamp()})`); service.commands.get(s.run.id)?.abort(); void service.invalidatePermissionDecisions(s, "The team was paused by the search safety brake.").catch(() => {}); service.save(s); },
-    prepareChallengers: (h, launch) => service.launcher.prepareChallengers(h as Stored, launch), recordIntegrated: (h, m, task, data) => service.consumer.applyTaskIntegration(h as Stored, m, task, data), onReleaseResult: (h, m) => service.consume(h as Stored, m), runtime: () => service.searchRuntime })))(this);
+    prepareChallengers: (h, launch) => service.launcher.prepareChallengers(h as Stored, launch), recordIntegrated: (h, m, task, data) => service.consumer.applyTaskIntegration(h as Stored, m, task, data), onReleaseResult: (h, m) => service.consume(h as Stored, m), runtime: () => service.searchRuntime }),
+    (holder, e) => service.emit(holder as Stored, e.kind, e.keyParts, e.ids, e.data)))(this);
   private readonly stopBackoff = new StopRefusalBackoff(); private reconciledAt = 0; private activeSessionCount = 0;
   constructor(private readonly config: Config, private readonly key: Buffer, private readonly manager: Manager, private readonly startInProject: StartInProject, private readonly linear?: LinearService, private readonly titler?: Pick<Readings, "requestTitle">, private readonly options?: TeamServiceOptions) {
     this.memberWork = new SpriteMemberWork(options?.sprites, run => this.prefixFor(run), config.teams?.retention?.memberMinutes, options?.now, this.retentionHost());
@@ -478,7 +474,7 @@ export class TeamService {
       event: (stored, text) => service.event(stored, text),
       get directory() { return service.directory; },
       get key() { return service.key; },
-      get retiredRunIds() { return service.retiredRunIds; },
+      get retiredRunIds() { return service.retiredRunIds; }, get searchRuntime() { return service.searchRuntime; },
       get activity() { return service.activity; },
       get entryQueue() { return service.entryQueue; },
       get entryBacklog() { return service.entryBacklog; },

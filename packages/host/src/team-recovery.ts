@@ -91,7 +91,7 @@ function interruptedGate(run: TeamRun, pending: PendingOperation) {
   const search = matches[0];
   const tasks = run.tasks.filter(task => task.revision === run.revision && task.id === gate.taskId);
   const task = tasks[0];
-  if (matches.length !== 1 || !search || search.state !== "abandoned" || search.mode !== gate.mode ||
+  if (matches.length !== 1 || !search || (search.state !== "abandoned" && !(search.state === "exhausted" && ["hold", "wait"].includes(search.endReason ?? ""))) || search.mode !== gate.mode ||
       search.decisionKey !== gate.taskId || search.criterionId !== gate.criterionId || search.command !== gate.command ||
       search.baseCommit !== gate.baseCommit || tasks.length !== 1 || !task || task.criterionRefs?.objectiveVersion !== gate.objectiveVersion ||
       task.criterionRefs.criteria.length !== 1 || task.criterionRefs.criteria[0] !== gate.criterionId ||

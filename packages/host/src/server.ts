@@ -912,7 +912,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
       .pipe(z.array(z.enum(["project", "profile", "area", "kind", "risk"])).refine(list => new Set(list).size === list.length, { message: "A dimension may appear once." })),
     sources: z.string().max(200).optional()
       .transform(value => (value ?? "production").split(","))
-      .pipe(z.array(z.enum(["production", "duel", "replay", "legacy"])).min(1)),
+      .pipe(z.array(z.enum(["production", "duel", "replay", "legacy", "search", "relay"])).min(1)),
     days: z.coerce.number().int().min(1).max(3650).optional(),
   }).strict();
   app.get("/api/outcomes", (req, res) => {

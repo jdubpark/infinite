@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { searchAssignment, searchEvents, type SearchEvidenceEvent } from "./search-events.js";
+import { spriteChecksEnabled } from "./sprites/check-run.js";
 import { heldRecordState } from "./objective-holder.js";
 import type { GoalRecordPort } from "./objective-intent.js";
 import { commandDigest } from "./objective-input.js";
@@ -41,6 +43,7 @@ export type SearchHolder = {
 
 export interface SearchHost {
   readonly config: Config;
+  spriteChecks?(run: TeamRun): boolean;
   now(): string;
   limited(): ReadonlySet<Provider>;
   startCandidateIds(run: TeamRun, task: TeamTask): readonly string[];
@@ -73,7 +76,16 @@ export class TeamSearchRuntime {
   private readonly pausedProjects = new Set<string>();
   private readonly resumedSearches = new Set<string>();
 
-  constructor(private readonly host: SearchHost) {}
+  constructor(private readonly host: SearchHost, private readonly emit?: (holder: SearchHolder, event: SearchEvidenceEvent) => void) {}
+
+  private recordSearch(holder: SearchHolder, search: SearchState, receipt?: Extract<SearchEvent, { kind: "started" }>) {
+    const assignment = searchAssignment(holder.run, search);
+    if (assignment && this.emit) for (const event of searchEvents(search, assignment, receipt)) this.emit(holder, event);
+  }
+
+  private unsupported(run: TeamRun) {
+    return run.relayApplied || this.host.spriteChecks?.(run) || spriteChecksEnabled(this.host.config.sprites, run);
+  }
 
   policyFor(run: Pick<TeamRun, "projectId" | "handoff">): SearchPolicy {
     return searchPolicy(projectSearchConfig(run, this.host.config));
@@ -116,7 +128,7 @@ export class TeamSearchRuntime {
   }
 
   outcomeSourceForTask(run: TeamRun, task: TeamTask): "search" | "production" {
-    const search = run.searches?.find(item => item.decisionKey === task.id);
+    const search = run.searches?.find(item => item.decisionKey === task.id && searchAssignment(run, item)?.revision === task.revision);
     return outcomeSource(search);
   }
 
@@ -155,7 +167,7 @@ export class TeamSearchRuntime {
   }
 
   async prepareSearchPins(holder: SearchHolder, member: TeamMember, task: TeamTask, prefix: TeamCommand | undefined, signal: AbortSignal) {
-    if (!this.isEnabled(holder.run) || holder.run.replay) return;
+    if (!this.isEnabled(holder.run) || holder.run.replay || this.unsupported(holder.run)) return;
     const target = this.resolveTaskCriterion(holder, task);
     if (target) return readSearchPins(target, holder.run.workspace, member.baseCommit, prefix, signal);
   }
@@ -163,7 +175,7 @@ export class TeamSearchRuntime {
   admitTaskSearch(holder: SearchHolder, member: TeamMember, task: TeamTask, options?: { pins?: SearchPins }): Admission | undefined {
     const run = holder.run;
     const policy = this.policyFor(run);
-    if (policy.mode === "off") return undefined;
+    if (policy.mode === "off" || this.unsupported(run)) return undefined;
 
     const target = this.resolveTaskCriterion(holder, task);
     const criterion = target?.criterion;
@@ -220,7 +232,9 @@ export class TeamSearchRuntime {
     }
     if (!result.admitted) return result;
 
+    result.search.revision = task.revision;
     (run.searches ??= []).push(result.search);
+    this.recordSearch(holder, result.search);
     this.resumedSearches.add(result.search.id);
     this.host.event(holder, `Admitted ${result.search.mode} search ${result.search.id} for task ${task.title}.`);
     this.applyDecisions(holder, result.search, task, result.decisions);
@@ -389,6 +403,8 @@ export class TeamSearchRuntime {
     const view = this.buildRunView(run, current, task);
     const result = step(current, event, view);
     searches[index] = result.search;
+    if (event.kind !== "tick" || result.decisions.length)
+      this.recordSearch(holder, result.search, event.kind === "started" && !current.widened && result.search.widened ? event : undefined);
     this.applyDecisions(holder, result.search, task, result.decisions);
     this.host.save(holder);
     return searches[index];

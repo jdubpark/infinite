@@ -8,6 +8,7 @@ import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { configurationModule } from "../packages/host/src/configuration-store.js";
+import { EventOutbox } from "../packages/host/src/evidence/outbox.js";
 import { EvidenceStore, evidenceDatabasePath } from "../packages/host/src/evidence/store.js";
 import { applyOwnerOps } from "../packages/host/src/objective-ops.js";
 import { commandDigest } from "../packages/host/src/objective-input.js";
@@ -15,7 +16,7 @@ import { outcomeModule } from "../packages/host/src/outcome-store.js";
 import { RepositoryGraphs } from "../packages/host/src/repository-graphs.js";
 import { pinRouting } from "../packages/host/src/routing-policy.js";
 import { RoutingRecorder } from "../packages/host/src/routing-recorder.js";
-import { routingModule } from "../packages/host/src/routing-store.js";
+import { decisionKey, registerRouting, settleStart } from "../packages/host/src/routing-store.js";
 import type { SearchState } from "../packages/host/src/search-engine.js";
 import { spritesConfigSchema } from "../packages/host/src/sprites/config.js";
 import { SpriteMemberWork } from "../packages/host/src/sprites/member-work.js";
@@ -725,7 +726,8 @@ async function challengerFixture(t: TestContext, fault?: "failure" | "edit" | "w
   const store = new EvidenceStore({ databasePath: evidenceDatabasePath(config.stateDir), vaultKey: f.key });
   store.register(configurationModule());
   store.register(outcomeModule());
-  store.register(routingModule());
+  const events = new EventOutbox(store);
+  registerRouting(store, events);
   const graphs = new RepositoryGraphs({ command: process.execPath, args: ["-e", `
     const fs = require("node:fs"), path = require("node:path");
     const arg = key => process.argv[process.argv.indexOf(key) + 1];
@@ -737,10 +739,22 @@ async function challengerFixture(t: TestContext, fault?: "failure" | "edit" | "w
     console.log(JSON.stringify({ status: "ready", head, requestedHead, graphPath }));
   `, "--"], cacheDir: join(root, "graphs"), graphifyCommand: "graphify", timeoutMs: 10000, debounceMs: 0, intervalMs: 60000 },
   config.projects, config.teams!.workspaceDir);
-  const options = { graphs, events: undefined };
+  const options = { graphs, events };
   const teams = f.openTeam(options), runtime = teams.searchRuntime;
   t.after(async () => { writeFileSync(release, ""); await teams.close(); graphs.close(); store.close(); f.close(); });
-  teams.useRouter(new RoutingRecorder({ store, clock: () => 0 }));
+  const router = new RoutingRecorder({ store, clock: () => 0 });
+  teams.useRouter(router);
+  teams.useEvidence(store);
+  const projects = runtime.searchProjects!;
+  for (let i = 0; i < 3; i++) {
+    const task = structuredClone(f.run.tasks[0]!);
+    const run = { ...f.run, id: randomUUID(), tasks: [task] };
+    const profile = router.applyStart({ run, task, publishHeads: false, entryTools: false, objectiveDigest: false,
+      codeMode: false, featureMap: undefined, limited: new Set() });
+    assert.ok(profile && task.routing?.by === "router");
+    store.write(tx => settleStart(tx, decisionKey(run.id, run.revision, tx.index("task", task.id), "start", 1), randomUUID(), profile.id));
+  }
+  assert.equal(projects.status(f.run.projectId).of, 3);
   const stored = teams["record"](f.run.id), { run } = stored, task = run.tasks[0]!;
   await teams["step"](stored);
   await waitFor(() => !stored.pending);
@@ -758,8 +772,10 @@ async function challengerFixture(t: TestContext, fault?: "failure" | "edit" | "w
   bindSearchGoal(run, runtime, check, { path: "gate.js", mode: "100644", blob: git(cwd, "rev-parse", "HEAD:gate.js") });
   const pins = await runtime.prepareSearchPins(stored, primary, task, config.teams!.commandPrefix, new AbortController().signal);
   const admit = () => runtime.admitTaskSearch(stored, primary, task, { pins });
-  for (let i = 0; i < 3; i++) assert.deepEqual(admit(), { admitted: false, condition: 7 });
-  const start = () => assert.equal(admit()?.admitted, true);
+  const start = () => {
+    const result = admit();
+    assert.ok(result?.admitted, JSON.stringify(result));
+  };
   const search = () => run.searches![0]!;
   const settle = async () => {
     await waitFor(() => search().state !== "admitting" && !search().pending && !stored.pending);
@@ -768,7 +784,9 @@ async function challengerFixture(t: TestContext, fault?: "failure" | "edit" | "w
     assert.equal(run.stopReason, undefined);
     assert.equal(task.memberId, primary.memberId);
     assert.equal(task.status, "running");
-    assert.equal(runtime.startHistory(run.projectId).length, 4);
+    const { of, pending, live } = projects.status(run.projectId);
+    assert.equal(of + pending, 4);
+    assert.equal(live + pending, 1);
   };
   return { f, teams, runtime, stored, run, task, primary, base, start, search, settle, marker, release };
 }

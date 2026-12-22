@@ -6,6 +6,7 @@ import { usePoll } from "../../api/usePoll";
 import { useClock } from "../../api/useClock";
 import { Button } from "../../components/Button";
 import { LiveStatus, TopBar } from "../../components/Glass";
+import { RequestSummary } from "../../components/RequestSummary";
 import { age } from "../../status";
 import { theme } from "../../theme";
 import { runRequests } from "../../store/requests";
@@ -110,10 +111,9 @@ export function DecisionQueueScreen({ connection, requested }: { connection: Con
             {gate?.kind === "blocked" ? <Text style={t.warning} accessibilityRole="alert">{gate.note}</Text> : null}
             {active.kind === "session" ? <>
               {active.reviewReason ? <Text style={t.note}>{active.reviewReason}</Text> : null}
-              {active.terminalOnly || (role === "controller" && ownerPrompt(active.prompt)) ? <>
-                <Text style={s.question} selectable>{active.prompt.title}</Text>
-                {active.prompt.detail ? <Text style={t.mono} selectable>{active.prompt.detail}</Text> : null}
-              </> : <QueueSessionAnswer key={activeKey} connection={connection} decision={active} permitted={permitted} online={canAnswer}
+              {active.terminalOnly || (role === "controller" && ownerPrompt(active.prompt))
+                ? <RequestSummary key={activeKey} prompt={active.prompt} titleStyle={s.question} detailStyle={t.mono} />
+                : <QueueSessionAnswer key={activeKey} connection={connection} decision={active} permitted={permitted} online={canAnswer}
                 onClosed={() => settle(active.key)} onSending={setSessionSending} onOpenSession={() => openSession(active.origin.id)} />}
               <Button compact secondary title="Open session" onPress={() => openSession(active.origin.id)} />
               {active.prompt.kind === "permission" && me.data && decisionLogAvailable(me.data)

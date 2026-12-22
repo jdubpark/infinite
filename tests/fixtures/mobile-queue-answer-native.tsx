@@ -12,6 +12,19 @@ export const getItemAsync = async (key: string) => stored.get(key) ?? null;
 export const setItemAsync = async (key: string, value: string) => void stored.set(key, value);
 export const deleteItemAsync = async (key: string) => void stored.delete(key);
 
+type AlertButton = { text?: string; style?: string; onPress?: () => void };
+export const Alert = {
+  alert(title: string, message?: string, buttons: AlertButton[] = []) {
+    Object.assign(window, { openAlert: {
+      text: [title, message].filter(Boolean).join("\n"),
+      press(accept: boolean) {
+        Object.assign(window, { openAlert: undefined });
+        buttons.find(button => (button.style === "cancel") !== accept)?.onPress?.();
+      },
+    } });
+  },
+};
+
 export function TextInput({ value, onChangeText, editable, accessibilityLabel }: {
   value: string; onChangeText: (value: string) => void; editable?: boolean; accessibilityLabel?: string;
 }) {

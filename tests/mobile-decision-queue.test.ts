@@ -5,6 +5,7 @@ import {
   answerGate, answerSend, apiPath, controlStep, createQueueState, decisionForPath, hideCompleted, formatAnswer, kindLabel, moveQueue, orderedChoices, queueEntryLabel, reconcileQueue,
   removeAnswered, settleAnsweredKeys, toggleChoice, visibleDecisions, QUEUE_SCREEN_POLL_MS, type QueueDecision,
 } from "../apps/mobile/src/features/queue/model.ts";
+import { promptSummary } from "../apps/mobile/src/components/promptSummary.ts";
 
 const origin = { id: "o1", title: "Origin" };
 const team = (id: string, since: string, extra: Partial<Extract<QueueDecision, { kind: "team" }>["decision"]> = {}): QueueDecision => ({
@@ -154,4 +155,26 @@ test("the entry shows the count only when it is known", () => {
   assert.equal(kindLabel(session()), "Session prompt");
   assert.equal(kindLabel(session(undefined, { id: "t", title: "T", role: "builder" })), "Member approval");
   assert.equal(kindLabel(mission("1")), "Mission decision");
+});
+
+test("a queue card names what is asked and never hides text without a way to show it", () => {
+  const title = "Do you want to proceed?";
+  assert.deepEqual(promptSummary({ title, commandPanel: "claude-bash",
+    detail: "Bash command\nCheck the report\n\npython3 check.py\n\nThis command requires approval" }),
+  { headline: "Check the report", body: "python3 check.py\nThis command requires approval", long: false });
+
+  const rule = "╌".repeat(40);
+  const tall = ["elif isinstance(o,list):", "  for i,v in enumerate(o[:30]):", "if isinstance(v,dict):", "print(k)", rule, "", "This command requires approval"].join("\n");
+  assert.deepEqual(promptSummary({ title, detail: tall }),
+    { headline: title, body: "elif isinstance(o,list):\n  for i,v in enumerate(o[:30]):\nif isinstance(v,dict):", long: true });
+
+  assert.deepEqual(promptSummary({ title, detail: "cat <<EOF\n---\nEOF" }), { headline: title, body: "cat <<EOF\n---\nEOF", long: false });
+  assert.deepEqual(promptSummary({ title, detail: `python3 check.py\n${rule}` }), { headline: title, body: "python3 check.py", long: true });
+  assert.deepEqual(promptSummary({ title }), { headline: title, body: "", long: false });
+  const oneLine = promptSummary({ title, detail: "x".repeat(400) });
+  assert.deepEqual([oneLine.body, oneLine.long], [`${"x".repeat(140)}…`, true]);
+  assert.equal(promptSummary({ title, detail: "x".repeat(140) }).long, false);
+  assert.deepEqual(promptSummary({ title, detail: "a\nb\nc\nd" }), { headline: title, body: "a\nb\nc", long: true });
+  assert.deepEqual(promptSummary({ title, detail: "cat <<EOF\nvalue  \nEOF" }), { headline: title, body: "cat <<EOF\nvalue\nEOF", long: true });
+  assert.equal(promptSummary({ title, detail: "Bash command\nCheck the report", commandPanel: "claude-bash" }).headline, title);
 });

@@ -147,8 +147,14 @@ The phone app shows the queue at `/decisions`
 "Decisions" row with a live count on the Board (hidden when the host returns
 `404` for `/api/decision-queue`). It takes answers only while its copy of the
 queue is the host's current answer. It sends team and mission answers once with
-their `requestId` and `revision`, and reuses both on retry. For session prompts
-that require input control it offers explicit "Take control" or "Take over"
-buttons and never claims control silently. A decision answered there leaves the
-queue at once. If the fifth read after the answer still lists it, it shows
-again.
+their `requestId` and `revision`, and reuses both on retry. On the phone only
+the owner answers a session permission or a destructive request. For a session
+prompt that requires input control, a tap on an answer takes free control for
+that one answer, checks the current request, sends the answer and releases
+control. When another device holds control, the phone offers an explicit
+"Take over" button and never takes over silently. A session card shows at most
+three lines of the request, and "Show all" expands the full text in place. An
+approval other than a plain one-time "Yes", and any answer to a destructive
+request other than a rejection, asks for confirmation first. A decision
+answered there leaves the queue at once. If the fifth read after the answer
+still lists it, it shows again.

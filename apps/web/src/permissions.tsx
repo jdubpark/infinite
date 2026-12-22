@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { ArrowUpRight, ChevronRight, Copy, RefreshCw, X } from "lucide-react";
+import { Copy, RefreshCw, X } from "lucide-react";
 import { ApiError, ago, useApi, type Me } from "./api";
+import { isRemoteDenied } from "./fuse-banner";
 import { useLiveRefresh } from "./live-refresh";
 import { useMachines } from "./machines";
 import { requestStore } from "./requests";
@@ -48,11 +49,11 @@ const shellWord = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 
 export function verdictWords(entry: Pick<DecisionEntry, "verdict" | "code" | "interruptClass">) {
   if (entry.verdict === "allow") return "Allowed";
-  if (entry.verdict === "owner") return `Sent to you · ${classLabels[entry.interruptClass ?? ""] ?? entry.interruptClass ?? "owner"}`;
-  return `Rejected · ${codeLabels[entry.code ?? ""] ?? entry.code ?? "no code"}`;
+  if (entry.verdict === "owner") return entry.interruptClass ? `Sent to you (${classLabels[entry.interruptClass] ?? entry.interruptClass})` : "Sent to you";
+  return `Rejected (${codeLabels[entry.code ?? ""] ?? entry.code ?? "reason unavailable"})`;
 }
 function VerdictState({ entry }: { entry: Pick<DecisionEntry, "verdict" | "code" | "interruptClass"> }) {
-  return <span className={`permission-verdict ${entry.verdict}`}><span className="dot" />{verdictWords(entry)}</span>;
+  return <span className={`permission-verdict ${entry.verdict}`}>{verdictWords(entry)}</span>;
 }
 
 function logPath(filters: Filters, before?: string) {
@@ -126,73 +127,118 @@ export function PermissionPicker({ selected, onSelect, onOverview }: { selected:
   const rows = [...(entries ?? []), ...older].filter(entry => !seen.has(entry.id) && Boolean(seen.add(entry.id)));
   const toggle = (key: "rejected" | "raised") => setFilters(previous => ({ ...previous, [key]: !previous[key] }));
   return <>
-    <button className="text-button permission-overview-link" onClick={onOverview}><ArrowUpRight size={14} />Rates, flags and replay cases</button>
-    <div className="session-filters" role="group" aria-label="Filter decisions">
+    <div className="rail-heading">
+      <h2>Permission decisions</h2>
+      <button className={selected ? "text-button" : "text-button permission-overview-link"} onClick={onOverview}>Overview</button>
+    </div>
+    <div className="session-filters permission-filter-tabs" role="group" aria-label="Filter decisions">
       <button aria-pressed={!filters.rejected && !filters.raised} onClick={() => setFilters(previous => ({ ...previous, rejected: false, raised: false }))}>All</button>
       <button aria-pressed={filters.rejected} onClick={() => toggle("rejected")}>Rejected</button>
-      <button aria-pressed={filters.raised} onClick={() => toggle("raised")}>Raised</button>
+      <button aria-pressed={filters.raised} title="Requests a rule sent to a strong reviewer" onClick={() => toggle("raised")}>Raised</button>
     </div>
     <div className="permission-filter-fields">
-      <label className="sr-only" htmlFor="permission-workspace">Workspace</label>
-      <select id="permission-workspace" value={filters.workspace} onChange={event => setFilters(previous => ({ ...previous, workspace: event.target.value }))}>
-        <option value="">All workspaces</option>
-        {workspaces.map(workspace => <option key={workspace.workspaceId} value={workspace.workspaceId}>{workspace.name}</option>)}
-      </select>
-      <label className="sr-only" htmlFor="permission-since">Time</label>
-      <select id="permission-since" value={filters.since} onChange={event => setFilters(previous => ({ ...previous, since: event.target.value as Filters["since"] }))}>
-        <option value="">Any time</option><option value="1h">Last hour</option><option value="24h">Last 24 hours</option><option value="7d">Last 7 days</option>
-      </select>
+      <label htmlFor="permission-workspace">Workspace
+        <select id="permission-workspace" value={filters.workspace} onChange={event => setFilters(previous => ({ ...previous, workspace: event.target.value }))}>
+          <option value="">All</option>
+          {workspaces.map(workspace => <option key={workspace.workspaceId} value={workspace.workspaceId}>{workspace.name}</option>)}
+        </select>
+      </label>
+      <label htmlFor="permission-since">Time
+        <select id="permission-since" value={filters.since} onChange={event => setFilters(previous => ({ ...previous, since: event.target.value as Filters["since"] }))}>
+          <option value="">Any time</option><option value="1h">Last hour</option><option value="24h">Last 24h</option><option value="7d">Last 7 days</option>
+        </select>
+      </label>
     </div>
     <nav className="session-list permission-picker" aria-label="Permission decisions">
+      {entries && view.stale && <p className="rail-empty" role="status">This list may be out of date.</p>}
       {rows.map(entry => <button key={entry.id} className={"session-row " + (selected === entry.id ? "selected" : "")} aria-current={selected === entry.id ? "page" : undefined} onClick={() => onSelect(entry.id)}>
-        <div className="row-top"><span className={`dot permission-dot ${entry.verdict}`} /><strong className="permission-action">{entry.action.summary || entry.action.tool}</strong><ChevronRight size={16} /></div>
-        <div className="row-meta"><span>{verdictWords(entry)}</span><span>{ago(entry.at)}</span></div>
-        <div className="row-meta"><span>{entry.workspaceName ?? entry.workspaceId}</span><span>{[entry.marks.length ? "marked wrong" : "", entry.rateFlagged ? "above usual rate" : ""].filter(Boolean).join(" · ")}</span></div>
-        <div className="row-meta session-id">{entry.id.slice(0, 8)}</div>
+        <strong className="permission-action">{entry.action.summary || entry.action.tool}</strong>
+        <div className="row-meta"><VerdictState entry={entry} /><time dateTime={entry.at} title={when(entry.at)}>{ago(entry.at)}</time></div>
+        <div className="row-meta permission-origin"><span>{entry.workspaceName ?? entry.workspaceId}</span><code title={entry.id}>{entry.id.slice(0, 8)}</code></div>
+        {(entry.marks.length > 0 || entry.rateFlagged) && <div className="row-meta permission-exceptions">
+          {entry.marks.length > 0 && <span>Marked wrong</span>}{entry.rateFlagged && <span>Above usual rate</span>}
+        </div>}
       </button>)}
       {next && entries && <button className="text-button permission-older" disabled={loadingOlder} aria-busy={loadingOlder} onClick={() => void showOlder()}>{loadingOlder && <RefreshCw className="is-refreshing" size={14} />}Show older decisions</button>}
       {next && entries && olderError && <p className="error permission-older-error" role="alert">{olderError}</p>}
-      {!rows.length && <p className="rail-empty" role="status">{entries ? (filters.rejected || filters.raised || filters.workspace || filters.since ? "No decision matches these filters." : "The permission agent has recorded no decision yet.") : view.failed ? "The decision log is unavailable." : "Loading decisions…"}</p>}
+      {!rows.length && <p className="rail-empty" role="status">{entries ? (filters.rejected || filters.raised || filters.workspace || filters.since ? "No decisions match these filters." : "No decisions yet.") : view.failed ? "The decision log is unavailable." : "Loading decisions…"}</p>}
     </nav>
   </>;
 }
 
 export function PermissionOverview({ onSelect }: { onSelect: (id: string) => void }) {
   const api = useApi();
-  const [status, setStatus] = useState<Status | null>(null);
+  const [status, setStatus] = useState<Status | "denied" | null>(null);
   const [candidates, setCandidates] = useState<Candidate[] | null>(null);
-  const view = useLiveRefresh(async current => {
-    const [statusResult, candidatesResult] = await Promise.allSettled([
-      api<Status>("/permissions/status"),
-      api<{ candidates: Candidate[] }>("/permissions/candidates?limit=20"),
-    ]);
-    if (statusResult.status === "fulfilled" && current()) setStatus(statusResult.value);
-    if (candidatesResult.status === "fulfilled" && current()) setCandidates(candidatesResult.value.candidates);
-    if (candidatesResult.status === "rejected") throw candidatesResult.reason;
-    if (statusResult.status === "rejected" && !(statusResult.reason instanceof ApiError && statusResult.reason.status === 403 && statusResult.reason.code === "remote-endpoint-denied"))
-      throw statusResult.reason;
-    return 30000;
-  }, 30000, "permission-overview");
-  const figure = (label: string, rates: Rates | undefined) => <div><dt>{label}</dt><dd>{rates ? rates.decisions : "—"}</dd>
-    {rates && <small>{rates.byVerdict.allow} allowed · {rates.byVerdict.reject} rejected · {rates.byVerdict.owner} sent to you{rates.replays ? ` · ${rates.replays} replayed` : ""}</small>}</div>;
+  const statusView = useLiveRefresh(async current => {
+    try {
+      const result = await api<Status>("/permissions/status");
+      if (current()) setStatus(result);
+    } catch (error) {
+      if (isRemoteDenied(error)) {
+        if (current()) setStatus("denied");
+        return;
+      }
+      if (current() && error instanceof ApiError && error.status === 403) setStatus(null);
+      throw error;
+    }
+  }, 30000, "permission-overview-status");
+  const candidatesView = useLiveRefresh(async current => {
+    const result = await api<{ candidates: Candidate[] }>("/permissions/candidates?limit=20");
+    if (current()) setCandidates(result.candidates);
+  }, 30000, "permission-overview-candidates");
+
   return <div className="team-page permission-page">
-    <div className="team-page-heading"><div><p className="team-eyebrow">Permission decisions</p><h1>What the permission agent decided.</h1>
-      <p className="quiet">Every request it decides is recorded with its evidence, its reviewers and its delivery. Select a decision to read its record. Marking a decision wrong records your judgment; it changes no decision.</p></div></div>
-    {status?.agent === "inactive" && <p className="team-notice" role="status">The permission agent is not ready on this host, so it serves no request. Requests are handled as before.</p>}
-    <section className="team-section"><div className="team-section-heading"><h2>Decision rate</h2><span className="quiet" role="status">{view.stale ? "Showing last received figures" : view.fresh ? "Up to date" : view.failed ? "Figures unavailable" : "Loading…"}</span></div>
-      <dl className="goal-budget">{figure("Last hour", status?.rates?.lastHour)}{figure("Last 24 hours", status?.rates?.lastDay)}</dl></section>
-    <section className="team-section"><h2>Above the usual rate</h2>
-      {status?.rateFlags?.length ? <ul className="permission-flags">{status.rateFlags.map(flag => <li key={flag.workspaceId + "/" + flag.sessionId}>
-        <code>{flag.sessionId}</code><span>{flag.lastHour} decisions in the last hour · flagged above {flag.threshold}</span></li>)}</ul>
-        : <p className="quiet">{status && status.rateFlags === null ? "The rate check is unavailable." : "No session is above its workspace’s usual rate."}</p>}
-      <p className="form-note">A session is flagged when its decisions in the last hour exceed three times its workspace’s median session-hour over the previous seven days, and twenty. Nothing stops on the flag.</p></section>
-    <section className="team-section"><div className="team-section-heading"><h2>Offered as replay cases</h2><span className="quiet">{candidates?.length ?? ""}</span></div>
-      {candidates?.length ? candidates.map(candidate => <button key={candidate.decisionId} className="team-run-row" onClick={() => onSelect(candidate.decisionId)}>
-        <div><strong className="permission-action">{candidate.decision.action.summary || candidate.decision.action.tool}</strong>
-          <p>{verdictWords(candidate.decision)} · {candidate.sources.map(source => source === "reopened" ? "reopened" : "marked wrong").join(" and ")} · labelled {candidate.label}</p></div>
-        <ArrowUpRight size={18} /></button>)
-        : <p className="quiet">Decisions you mark wrong and rejects you reopen appear here. You accept or drop each one in the replay set; nothing is added without you.</p>}</section>
+    <h1>Permission decisions</h1>
+    {status === "denied" ? <p className="quiet" role="status">This remote connection does not provide rates or flags.</p> : status ? <>
+      {status.agent === "inactive" && <p className="team-notice" role="status">The permission agent is inactive on this host.</p>}
+      {statusView.stale && <p className="quiet" role="status">Rates and flags may be out of date.</p>}
+      <DecisionRates status={status} />
+    </> : <p className="quiet" role="status">{statusView.failed ? "Decision rates and flags are unavailable." : "Loading decision rates…"}</p>}
+    <section className="team-section">
+      <h2>Replay suggestions</h2>
+      {candidates && candidatesView.stale && <p className="quiet" role="status">Replay suggestions may be out of date.</p>}
+      {candidates?.length ? candidates.map(({ decisionId, decision, sources, label }) =>
+        <button key={decisionId} className="permission-case" onClick={() => onSelect(decisionId)}>
+          <strong className="permission-action">{decision.action.summary || decision.action.tool}</strong>
+          <span className="permission-case-meta">
+            <VerdictState entry={decision} />
+            <span>{sources.map(source => source === "reopened" ? "Reopened" : "Marked wrong").join(", ")}</span>
+            <span>{label === "should-allow" ? "Should allow" : label === "should-reject" ? "Should reject" : label}</span>
+          </span>
+        </button>
+      ) : <p className="quiet" role="status">{candidates ? "No replay suggestions." : candidatesView.failed ? "Replay suggestions are unavailable." : "Loading replay suggestions…"}</p>}
+    </section>
   </div>;
+}
+
+function DecisionRates({ status }: { status: Status }) {
+  const { rates, rateFlags, workspaces } = status;
+  return <>
+    {rates ? <table className="permission-rates" aria-label="Decision rates">
+      <thead><tr><th scope="col">Outcome</th><th scope="col">Last hour</th><th scope="col">Last 24 hours</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">Total</th><td>{rates.lastHour.decisions}</td><td>{rates.lastDay.decisions}</td></tr>
+        <tr><th scope="row">Allowed</th><td>{rates.lastHour.byVerdict.allow}</td><td>{rates.lastDay.byVerdict.allow}</td></tr>
+        <tr><th scope="row">Rejected</th><td>{rates.lastHour.byVerdict.reject}</td><td>{rates.lastDay.byVerdict.reject}</td></tr>
+        <tr><th scope="row">Sent to you</th><td>{rates.lastHour.byVerdict.owner}</td><td>{rates.lastDay.byVerdict.owner}</td></tr>
+        {(rates.lastHour.replays > 0 || rates.lastDay.replays > 0) && <tr><th scope="row">Replayed <small>(of total)</small></th><td>{rates.lastHour.replays}</td><td>{rates.lastDay.replays}</td></tr>}
+      </tbody>
+    </table> : <p className="quiet" role="status">Decision rates are unavailable.</p>}
+    <section className="team-section">
+      <h2>Flagged sessions</h2>
+      {rateFlags?.length ? <ul className="permission-flags">{rateFlags.map(flag =>
+        <li key={flag.workspaceId + "/" + flag.sessionId}>
+          <div><strong>{workspaces.find(workspace => workspace.workspaceId === flag.workspaceId)?.name ?? flag.workspaceId}</strong> <code>{flag.sessionId}</code></div>
+          <span>{flag.lastHour} decisions in the last hour</span>
+          <span className="quiet">Threshold {flag.threshold}</span>
+        </li>
+      )}</ul> : <p className="quiet" role="status">{rateFlags ? "No sessions flagged in the last hour." : "Rate flags are unavailable."}</p>}
+      <details className="permission-explanation"><summary>How flags work</summary>
+        <p className="form-note">The hourly count must exceed both 20 decisions and three times the usual rate. The usual rate is the workspace's median hourly count per session over the previous seven days. Flags do not pause work.</p>
+      </details>
+    </section>
+  </>;
 }
 
 export function PermissionDetail({ id, me, openSession, onSelect }: { id: string; me: Me; openSession: (id: string) => void; onSelect: (id: string) => void }) {
@@ -205,39 +251,84 @@ export function PermissionDetail({ id, me, openSession, onSelect }: { id: string
     return 15000;
   }, 15000, id);
   if (!entry) return <div className="team-page"><h1>Permission decision</h1><p role="status">{error || "Loading decision…"}</p>{error && <button className="text-button" onClick={view.refresh}><RefreshCw size={15} />Try again</button>}</div>;
-  const workspace = entry.workspaceName ?? entry.workspaceId, project = entry.projectName ?? entry.projectId;
-  const place = project === workspace ? workspace : `${workspace} · ${project}`;
-  const requester = [entry.role, entry.provider, entry.family && `${entry.family} family`].filter(Boolean).join(" · ");
-  return <div className="team-detail permission-detail">
-    <header className="team-detail-heading"><div><p className="team-eyebrow">{place}</p><h1 className="permission-action">{entry.action.summary || entry.action.tool}</h1>
-      <div className="team-detail-meta"><VerdictState entry={entry} /><span>{when(entry.at)}</span>{entry.rejectState && <span>{rejectStates[entry.rejectState]}</span>}<span className="team-freshness" role="status">{view.stale ? "Showing last received record." : ""}</span></div></div>
-      <button className="text-button" disabled={view.refreshing} onClick={view.refresh} aria-busy={view.refreshing}><RefreshCw className={view.refreshing ? "is-refreshing" : ""} size={14} />Refresh decision</button></header>
-    <div className="team-detail-body">
-      {entry.rateFlagged && <p className="team-notice" role="status">This session is above its workspace’s usual decision rate. Nothing stops on it.</p>}
-      <section className="team-section"><h2>Request</h2><dl className="team-output">
-        <dt>Tool</dt><dd><code>{entry.action.tool}</code></dd>
-        <dt>Action</dt><dd><code className="permission-code">{entry.action.summary}</code></dd>
-        <dt>Session</dt><dd>{sessionLink.test(entry.sessionId) ? <button className="text-button permission-inline" onClick={() => openSession(entry.sessionId)}><code>{entry.sessionId.slice(0, 8)}</code><ArrowUpRight size={14} /></button> : <code>{entry.sessionId}</code>}{requester && <> · {requester}</>}</dd>
-        <dt>Task</dt><dd><code>{entry.taskId}</code></dd>
-        <dt>Assignment</dt><dd><code>{entry.assignment}</code></dd>
-        <dt>Evidence</dt><dd><code>{entry.evidenceHash}</code></dd>
-        <dt>Decision id</dt><dd><code>{entry.id}</code></dd>
-      </dl></section>
-      <section className="team-section"><h2>Decision</h2><dl className="team-output">
-        <dt>Verdict</dt><dd>{verdictWords(entry)}</dd>
+  const workspace = entry.workspaceName ?? entry.workspaceId;
+  const project = entry.projectName ?? entry.projectId;
+  const linkedSession = sessionLink.test(entry.sessionId);
+  const { tool, summary } = entry.action;
+  return <div className="team-page permission-detail">
+    <header>
+      <div className="permission-detail-meta">
+        <VerdictState entry={entry} />
+        {entry.rejectState && <span>{rejectStates[entry.rejectState]}</span>}
+        <time dateTime={entry.at}>{when(entry.at)}</time>
+        <button className="icon-button" aria-label="Refresh decision" title="Refresh decision" disabled={view.refreshing} onClick={view.refresh} aria-busy={view.refreshing}>
+          <RefreshCw className={view.refreshing ? "is-refreshing" : ""} size={16} />
+        </button>
+      </div>
+      <h1 className="permission-action">{summary || tool}</h1>
+      <div className="permission-origin">
+        <span>{workspace}{project !== workspace && ` / ${project}`}</span>
+        {summary && summary !== tool && <code>{tool}</code>}
+        {linkedSession
+          ? <button className="text-button permission-inline" onClick={() => openSession(entry.sessionId)}>Open session <code>{entry.sessionId.slice(0, 8)}</code></button>
+          : <span>Session <code>{entry.sessionId}</code></span>}
+      </div>
+    </header>
+    {view.stale && <p className="team-notice" role="status">This decision may be out of date.</p>}
+    {entry.rateFlagged && <p className="team-notice" role="status">This session exceeds the usual decision rate for its workspace.</p>}
+    {entry.note && <section className="team-section">
+      <h2>Reviewer note</h2>
+      <p className="team-prose">{entry.note}</p>
+      <p className="form-note">Only you see this note. No agent receives it.</p>
+    </section>}
+    <section className="team-section">
+      <h2>Delivery</h2>
+      {entry.deliveries.length ? <ol className="permission-deliveries">{entry.deliveries.map(event =>
+        <li key={event.seq}>
+          <time dateTime={event.at}>{when(event.at)}</time>
+          <div>{deliveryLabels[event.kind] ?? event.kind}{event.detail && <p className="quiet">{event.detail}</p>}</div>
+        </li>
+      )}</ol> : <p className="quiet">No delivery recorded.</p>}
+    </section>
+    <section className="team-section">
+      <h2>Review</h2>
+      <dl className="team-output">
+        <dt>Requested by</dt><dd>{entry.provider}{entry.family && entry.family !== entry.provider && ` (${entry.family})`}{entry.role && `, ${entry.role}`}</dd>
         <dt>Host rules</dt><dd>{entry.rules.length ? entry.rules.map(rule => <code key={rule} className="permission-rule">{rule}</code>) : "None matched"}</dd>
-        <dt>Reviewers</dt><dd>{entry.tiers.length ? <ol className="permission-tiers">{entry.tiers.map((tier, index) => <li key={index}>{tier.tier === "strong" ? "Strong" : "Light"} · <code>{tier.profileId}</code> · {tier.family} · {seconds(Date.parse(tier.endedAt) - Date.parse(tier.startedAt))}</li>)}</ol> : entry.replayOf ? "No model turn: a recorded verdict was replayed" : "No model turn"}</dd>
-        {entry.durationMs !== null && <><dt>Time to decide</dt><dd>{seconds(entry.durationMs)}</dd></>}
-        {entry.replayOf && <><dt>Replays</dt><dd><button className="text-button permission-inline" onClick={() => onSelect(entry.replayOf!)}><code>{entry.replayOf}</code><ArrowUpRight size={14} /></button></dd></>}
-        {entry.repeats && <><dt>Repeats</dt><dd><button className="text-button permission-inline" onClick={() => onSelect(entry.repeats!)}><code>{entry.repeats}</code><ArrowUpRight size={14} /></button></dd></>}
-        {entry.controls.map((control, index) => <div key={index} className="permission-control"><dt>{control.kind === "reopen" ? "Reopened" : "Closed"}</dt><dd>{when(control.at)}{control.reason && ` · ${control.reason.replaceAll("-", " ")}`}</dd></div>)}
-      </dl></section>
-      <section className="team-section"><h2>Delivery</h2>{entry.deliveries.length ? <ol className="permission-deliveries">{entry.deliveries.map(event => <li key={event.seq}><time>{when(event.at)}</time><span>{deliveryLabels[event.kind] ?? event.kind}{event.detail && ` · ${event.detail}`}</span></li>)}</ol> : <p className="quiet">No delivery event is recorded.</p>}</section>
-      {entry.note && <section className="team-section"><h2>Reviewer note</h2><p className="form-note">Only you see this note. No agent receives it.</p><p className="team-prose">{entry.note}</p></section>}
-      <section className="team-section"><div className="team-section-heading"><h2>Your marks</h2><span className="quiet">{entry.marks.length || ""}</span></div>
-        {entry.marks.map(mark => <div className="team-record" key={mark.requestId}><small>Marked {mark.label} · {when(mark.at)}</small><p className="team-prose">{mark.note}</p></div>)}
-        {me.role === "owner" && <MarkForm key={entry.id} entry={entry} marked={view.refresh} />}</section>
-    </div>
+        <dt>Reviewers</dt><dd>{entry.tiers.length ? <ol className="permission-tiers">{entry.tiers.map((tier, index) =>
+          <li key={index}>
+            <span>{tier.tier === "strong" ? "Strong" : "Light"} ({tier.family})</span>
+            <code>{tier.profileId}</code>
+            <span>{seconds(Date.parse(tier.endedAt) - Date.parse(tier.startedAt))}</span>
+          </li>
+        )}</ol> : entry.replayOf ? "Replayed a previous decision" : "No model review"}</dd>
+        {entry.durationMs !== null && <><dt>Review time</dt><dd>{seconds(entry.durationMs)}</dd></>}
+        {entry.replayOf && <><dt>Replayed from</dt><dd><button className="text-button permission-inline" onClick={() => onSelect(entry.replayOf!)}><code>{entry.replayOf}</code></button></dd></>}
+        {entry.repeats && <><dt>Repeats</dt><dd><button className="text-button permission-inline" onClick={() => onSelect(entry.repeats!)}><code>{entry.repeats}</code></button></dd></>}
+        {entry.controls.map((control, index) => <div key={index} className="permission-control">
+          <dt>{control.kind === "reopen" ? "Reopened" : "Closed"}</dt>
+          <dd><time dateTime={control.at}>{when(control.at)}</time>{control.reason && ` (${control.reason.replaceAll("-", " ")})`}</dd>
+        </div>)}
+      </dl>
+    </section>
+    {entry.marks.length > 0 && <section className="team-section">
+      <h2>Your marks</h2>
+      {entry.marks.map(mark => <div className="permission-mark-record" key={mark.requestId}>
+        <small>Marked {mark.label} <time dateTime={mark.at}>{when(mark.at)}</time></small>
+        <p className="team-prose">{mark.note}</p>
+      </div>)}
+    </section>}
+    {me.role === "owner" && <MarkForm key={entry.id} entry={entry} marked={view.refresh} />}
+    <details className="permission-record">
+      <summary>Record details</summary>
+      <dl className="team-output">
+        <dt>Decision ID</dt><dd><code>{entry.id}</code></dd>
+        {linkedSession && <><dt>Session ID</dt><dd><code>{entry.sessionId}</code></dd></>}
+        <dt>Task ID</dt><dd><code>{entry.taskId}</code></dd>
+        <dt>Assignment</dt><dd><code>{entry.assignment}</code></dd>
+        <dt>Evidence hash</dt><dd><code>{entry.evidenceHash}</code></dd>
+      </dl>
+    </details>
   </div>;
 }
 
@@ -258,7 +349,7 @@ function MarkForm({ entry, marked }: { entry: DecisionEntry; marked: () => void 
     inFlight.add(body.requestId); setBusy(true);
     try {
       const result = await api<{ mark: Mark }>("/permissions/marks", body);
-      if (markRequests.complete(key, body.requestId, { at: result.mark.at }, "Mark recorded. It changes no decision.") && mounted.current) { setNote(""); marked(); }
+      if (markRequests.complete(key, body.requestId, { at: result.mark.at }, "Mark saved. The decision is unchanged.") && mounted.current) { setNote(""); marked(); }
     } catch (failure) {
       const status = failure instanceof ApiError ? failure.status : 0;
       if (status === 403) { markRequests.fail(key, body.requestId, "", true); cliOnlyMachines.add(machines.active.id); if (mounted.current) setCliOnly(true); }
@@ -272,13 +363,13 @@ function MarkForm({ entry, marked }: { entry: DecisionEntry; marked: () => void 
   return <details className="goal-outcome-form permission-mark" open={open} onToggle={event => setOpen(event.currentTarget.open)}><summary>Mark this decision wrong</summary>
     <form onSubmit={submit}><fieldset disabled={busy || Boolean(pending)}>
       <label htmlFor="permission-mark-note">Why was it wrong?</label>
-      <textarea id="permission-mark-note" rows={3} maxLength={2000} required value={pending?.note ?? note} onChange={event => setNote(event.target.value)} placeholder="What the decision should have been, and why…" />
+      <textarea id="permission-mark-note" rows={3} maxLength={2000} required value={pending?.note ?? note} onChange={event => setNote(event.target.value)} />
     </fieldset>
-      <p className="form-note">A mark is a record only. It changes no decision, no replay and no lock. To change later decisions, reopen the reject or change the workspace’s direction. The decision is offered as a replay case that you accept or drop.</p>
-      {cliOnly ? <div className="permission-cli"><p className="form-note">The host records marks only from a paired owner device, such as the CLI or the phone app, and this browser sign-in is not one. Run this command on a paired machine:</p>
+      <p className="form-note">Marking a decision adds it to your replay suggestions. It leaves the decision, replays and locks unchanged.</p>
+      {cliOnly ? <div className="permission-cli"><p className="form-note">Marking requires a paired owner device. Use the phone app or run this command on a paired machine.</p>
         <pre className="permission-command"><code>{command}</code></pre>
         <button type="button" className="text-button" onClick={() => void copy()}><Copy size={14} />{copied ? "Copied" : "Copy command"}</button></div>
-        : <button className="primary stable-action" aria-busy={busy} disabled={busy || (!pending && !note.trim())}>{busy && <RefreshCw className="is-refreshing" size={16} />}{pending ? "Retry same request" : "Mark wrong"}<ArrowUpRight size={18} /></button>}
+        : <button className="primary stable-action" aria-busy={busy} disabled={busy || (!pending && !note.trim())}>{busy && <RefreshCw className="is-refreshing" size={16} />}{pending ? "Retry same request" : "Mark wrong"}</button>}
       {!busy && request.message && <p className={request.result ? "form-note" : "error"} role={request.result ? "status" : "alert"}>{request.message}{request.result && <button type="button" className="team-notice-dismiss" aria-label="Dismiss notice" onClick={() => markRequests.clear(key)}><X size={15} /></button>}</p>}
     </form></details>;
 }

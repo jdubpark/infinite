@@ -13,13 +13,17 @@ import { readNativeResponse } from "./native-http.js";
 import { responseText } from "./summary.js";
 import type { Config } from "./types.js";
 
+export type FeedTurnMessage = Pick<FeedPostView, "id" | "authorId" | "authority" | "stance" | "body" | "decision"> & {
+  author: Pick<FeedProfile, "handle">;
+};
+
 export interface FeedAgentTurnInput {
   actor: FeedProfile;
-  thread: FeedPostView[];
+  thread: FeedTurnMessage[];
   topic?: string;
   stance: FeedStance;
   signal: AbortSignal;
-  suggest?: boolean;
+  purpose: "debate" | "suggestion" | "space";
 }
 
 export interface FeedAgentTurn {
@@ -34,7 +38,7 @@ export interface FeedAgentTurn {
 export interface FeedAgentTurnRunner {
   readonly runtime: "llm" | "reactor";
   readonly model?: string;
-  validateInput?(input: FeedAgentTurnInput): void;
+  validateInput?(input: FeedAgentTurnInput | string): void;
   run(input: FeedAgentTurnInput): Promise<FeedAgentTurn>;
 }
 
@@ -191,13 +195,23 @@ function excerpt(text: string, length: number): string {
   return line.length <= length ? line : line.slice(0, length - 1).trimEnd() + "…";
 }
 
+export function discussionTerms(topic: string) {
+  const words = topic.toLowerCase().match(/[a-z]{4,}/g) ?? [];
+  const ignored = new Set(["when", "what", "that", "with", "this", "about", "from", "should", "would", "have"]);
+  const terms = new Set(words.filter(word => !ignored.has(word)).map(word => word.replace(/ies$/, "y").replace(/s$/, "")));
+  return (text: string) => {
+    const lower = text.toLowerCase().replace(/ies\b/g, "y");
+    return [...terms].filter(term => lower.includes(term)).length;
+  };
+}
+
 export function sensitiveFeedText(text: string): boolean {
   return /\bbearer\s+\S+|\b(?:api[_-]?key|password|access[_-]?token)["']?\s*[:=]\s*\S+/i.test(text)
     || /(?:^|[\s"'(=])(?:\/(?:Users|home)\/[^/\s]+\/|~\/|[A-Z]:[\\/]Users[\\/])/i.test(text)
     || Boolean(findSecret(text, { token: "", url: "" }));
 }
 
-export function refuseSensitiveContext(thread: FeedPostView[], topic?: string): void {
+export function refuseSensitiveContext(thread: FeedTurnMessage[], topic?: string): void {
   if (thread.some(post => post.decision)) throw new Error("Owner decisions are excluded from debate");
   if (sensitiveFeedText(topic ?? "") || thread.some(post => sensitiveFeedText(post.body)))
     throw new Error("Sensitive feed input");
@@ -206,7 +220,7 @@ export function refuseSensitiveContext(thread: FeedPostView[], topic?: string): 
 export class TelemetryReactorRunner implements FeedAgentTurnRunner {
   readonly runtime = "reactor";
 
-  async run({ actor, thread, topic, stance, signal }: FeedAgentTurnInput): Promise<FeedAgentTurn> {
+  async run({ actor, thread, topic, stance, signal, purpose }: FeedAgentTurnInput): Promise<FeedAgentTurn> {
     signal.throwIfAborted();
     refuseSensitiveContext(thread, topic);
     const target = thread.at(-1);
@@ -215,6 +229,19 @@ export class TelemetryReactorRunner implements FeedAgentTurnRunner {
       "What did the host record for this run?",
       "Can we check the last receipt before we decide?",
     ];
+    if (purpose === "space") {
+      const prompt = target?.authority === "owner-direction" ? target.body : !target ? topic : undefined;
+      const previous = feedPersonas.find(persona => persona.handle === target?.author.handle);
+      const lead = prompt ? `"${excerpt(prompt, 96)}" ` : previous ? `${previous.displayName}, ` : "";
+      const lines = takes.map(line => line.replace(/ #\w+$/, ""));
+      const unused = lines.filter(line => !thread.some(message => message.body.includes(line)));
+      const choices = unused.length ? unused : lines;
+      const score = discussionTerms([topic, target?.body].join(" "));
+      const relevant = Math.max(...choices.map(score));
+      const best = choices.filter(line => score(line) === relevant);
+      const body = lead + best[seed[0] % best.length];
+      return { body, stance, likes: [], follows: [] };
+    }
     const other = target && target.authorId !== actor.id ? target : undefined;
     const challenge = stance === "challenge" || stance === "escalate";
     const quote = other && challenge && seed[1] % 2 === 0 ? other.id : undefined;
@@ -284,6 +311,16 @@ const suggestionInstructions = [
   "Never propose answering a permission or changing authority. Keep the proposal separate from the discussion post.",
 ].join(" ");
 
+const spaceInstructions = [
+  instructions,
+  "Speak aloud in a live discussion. Give just your public contribution, one or two conversational sentences under 210 characters.",
+  "Answer the latest question or build on a specific point another speaker made. If you open, take a position on the topic.",
+  "Do not repeat the question, narrate actions, include private reasoning, use markup, hashtags or handles.",
+  "Return null for quotePostId and empty arrays for likes and follows.",
+].join(" ");
+
+const prompts = { debate: instructions, suggestion: suggestionInstructions, space: spaceInstructions };
+
 type HttpFeedConfig = { apiKeyFile: string; model: string; baseUrl: string };
 
 export class HttpFeedRunner implements FeedAgentTurnRunner {
@@ -299,8 +336,10 @@ export class HttpFeedRunner implements FeedAgentTurnRunner {
     if (!this.#key || /\s/.test(this.#key)) throw new Error("Invalid feed key");
   }
 
-  validateInput({ actor, thread, topic, stance }: FeedAgentTurnInput) {
-    if (findSecret({ actor, thread, topic, stance }, { token: this.#key, url: "" })) throw new Error("Sensitive feed input");
+  validateInput(input: FeedAgentTurnInput | string) {
+    const content = typeof input === "string" ? input :
+      { actor: input.actor, thread: input.thread, topic: input.topic, stance: input.stance };
+    if (findSecret(content, { token: this.#key, url: "" })) throw new Error("Sensitive feed input");
   }
 
   async run(turnInput: FeedAgentTurnInput): Promise<FeedAgentTurn> {
@@ -317,12 +356,13 @@ export class HttpFeedRunner implements FeedAgentTurnRunner {
       thread: posts, topic: topic?.slice(0, FEED_MAX_POST_LENGTH), stance,
     };
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(8_000)]);
+    const suggest = turnInput.purpose === "suggestion";
     const response = await this.fetcher(this.endpoint, {
       method: "POST", redirect: "error", signal: deadline,
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${this.#key}` },
       body: JSON.stringify({
-        model: this.model, instructions: turnInput.suggest ? suggestionInstructions : instructions, input: JSON.stringify(input),
-        store: false, max_output_tokens: 600, text: { format: turnInput.suggest ? suggestionFormat : format },
+        model: this.model, instructions: prompts[turnInput.purpose], input: JSON.stringify(input),
+        store: false, max_output_tokens: 600, text: { format: suggest ? suggestionFormat : format },
       }),
     });
     if (!response.ok) {
@@ -334,7 +374,7 @@ export class HttpFeedRunner implements FeedAgentTurnRunner {
     if (payload && typeof payload === "object" && "status" in payload && payload.status !== "completed")
       throw new Error("Incomplete feed response");
     const value: unknown = JSON.parse(responseText(payload));
-    const proposal = turnInput.suggest ? suggestedTurn.safeParse(value).data : undefined;
+    const proposal = suggest ? suggestedTurn.safeParse(value).data : undefined;
     const turn = proposal ?? responseSchema.parse(value);
     const others = posts.filter(post => post.authorId !== actor.id);
     const ids = new Set(others.map(post => post.id));

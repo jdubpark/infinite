@@ -1,0 +1,250 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { TestContext } from "node:test";
+import { metricObserver } from "../../packages/host/src/check-observations.js";
+import {
+  advanceDeliveryReviewLineage, deliveryReviewLineageAtBase, inheritDeliveryReviewLineage, workspaceContributorFamilies,
+} from "../../packages/host/src/delivery-review.js";
+import { intentCheckPin, startMode } from "../../packages/host/src/evaluator-profiles.js";
+import { canonicalJson } from "../../packages/host/src/evidence/crypto.js";
+import { formatPreviousWork } from "../../packages/host/src/goal-cycle-digest.js";
+import type { RelayEvidenceInput } from "../../packages/host/src/goal-relay-evidence.js";
+import { goalRelayIsolation } from "../../packages/host/src/goal-relay-isolation.js";
+import { optimizationRelaySchema, relayProfileDigest, type RelayProfile } from "../../packages/host/src/goal-relay-policy.js";
+import type { ProductGoal } from "../../packages/host/src/goal-types.js";
+import { Manager } from "../../packages/host/src/manager.js";
+import { createGoalObjective, creationGate, goalRecordDigest, goalRecordPort, type GoalHolder } from "../../packages/host/src/objective-goals.js";
+import { commandDigest, inputPinPaths, parseGoalCreateBody } from "../../packages/host/src/objective-input.js";
+import { readStoredRecord } from "../../packages/host/src/objective-record.js";
+import { pinReaderOf } from "../../packages/host/src/pin-reader.js";
+import { pinDigest } from "../../packages/host/src/pin-result.js";
+import { ProjectSourceService } from "../../packages/host/src/project-source.js";
+import { SpriteChecks } from "../../packages/host/src/sprites/check-run.js";
+import { spritesConfigSchema } from "../../packages/host/src/sprites/config.js";
+import { SpriteLaunches, type LaunchOptions } from "../../packages/host/src/sprites/launch-operation.js";
+import { SpriteLaunchStore } from "../../packages/host/src/sprites/launch-store.js";
+import { goldenImage, MemberImages, MemberPlans } from "../../packages/host/src/sprites/member-source.js";
+import { AgyTokenRefresher } from "../../packages/host/src/sprites/provider-tokens.js";
+import type { SpritesService } from "../../packages/host/src/sprites/service.js";
+import { collectIntegrationData } from "../../packages/host/src/team-consumer.js";
+import { validateGoalTaskCriterionRefs } from "../../packages/host/src/team-goal-criteria.js";
+import { registerPin, TeamRegister } from "../../packages/host/src/team-register.js";
+import {
+  teamGoalContextSchema, teamLineupSchema, teamProjectSchema, teamTaskPlanSchema, type TeamMember, type TeamModelProfile, type TeamRun,
+} from "../../packages/host/src/team-types.js";
+import { prepareMemberWorkspace, prepareTeamWorkspace, prepareTeamWorkspaceFromMirror, teamGitArgs, teamGitEnvironment } from "../../packages/host/src/team-workspace.js";
+import type { Stored } from "../../packages/host/src/teams.js";
+import { connectors } from "../fixtures/sprite-launcher.js";
+import { schedulerFixture } from "../fixtures/team-scheduler.js";
+import { fixture } from "../sprite-launch-fake.js";
+
+const now = () => new Date().toISOString();
+const digest = (value: unknown) => createHash("sha256").update(canonicalJson(value)).digest("hex");
+const command = { command: "node", args: ["measure.mjs", "inputs.json"] };
+const coordinator = { id: "coordinator", label: "Coordinator", provider: "claude", model: "claude-opus", tier: "strong", effort: "high" };
+
+async function relaySprites(t: TestContext, projectId: string) {
+  const sprite = await fixture(t);
+  sprite.config.golden!.agy = { version: "1.0.0", installer: ["install-agy", "{version}"] };
+  const agyTokenCommand = [process.execPath, "-e",
+    "console.log(JSON.stringify({access_token: crypto.randomUUID(), expiry: new Date(Date.now() + 3600000).toISOString()}))"];
+  const config = spritesConfigSchema.parse({ ...sprite.config, members: { projects: [projectId] }, connectors, agyTokenCommand });
+  const agy = new AgyTokenRefresher({ command: agyTokenCommand, api: { setConnectorToken: async () => {} },
+    connectorIds: [connectors.agyCloudCode, connectors.agyUserInfo] });
+  t.after(() => agy.close());
+  await agy.refresh();
+  await sprite.host.gate.refresh();
+  const options: LaunchOptions = {};
+  const sprites = {
+    ...sprite.host, config, agy, golden: sprite.golden,
+    checks: new SpriteChecks({ ...sprite.host, config, golden: sprite.golden }),
+    operations: new SpriteLaunches(sprite.host, new SpriteLaunchStore(sprite.dir, sprite.key), options),
+    images: new MemberImages(), plans: new MemberPlans(sprite.dir, sprite.key),
+    bindMembers(sources: LaunchOptions) { Object.assign(options, sources); },
+  } as unknown as SpritesService;
+  t.after(() => sprites.operations.close());
+  return { sprites, state: sprite.state };
+}
+
+export async function relayFixture(t: TestContext) {
+  const f = schedulerFixture();
+  t.after(() => f.close());
+  const project = f.config.projects[0]!, root = f.config.teams!.workspaceDir;
+  const { sprites, state } = await relaySprites(t, project.id);
+  const lineup = teamLineupSchema.parse({
+    coordinator, integrator: coordinator,
+    implementers: [{ id: "worker", label: "Worker", provider: "claude", model: "claude-sonnet", tier: "light", effort: "high" }],
+    reviewer: { id: "reviewer", label: "Reviewer", provider: "antigravity", model: "gemini-pro", tier: "strong", effort: "high" },
+  });
+  f.config.agents = { claude: { command: "claude", args: ["--print"] }, antigravity: { command: "agy", args: [] } };
+  f.config.sprites = sprites.config;
+  f.config.teams = { ...f.config.teams!, lineup, storageFloor: { inodes: 0, bytes: 0 } };
+  project.source = { mode: "github", repository: "example/engine", baseBranch: "main" };
+  f.config.source = { remoteOverrides: { [project.id]: project.path } };
+  project.autonomy = "autonomous";
+  project.team = teamProjectSchema.parse({ checks: [command],
+    objective: { prompts: "on", register: "on", intentCheck: "off", evaluator: "off" } });
+  const { checks: configured, objective } = project.team;
+  const { mode: autonomy } = startMode(project, lineup);
+  assert.equal(autonomy, "autonomous");
+  const slots = new Manager(f.config, f.key);
+  const { projectContexts } = slots;
+  Object.assign(f.manager, { projectContexts, withSpriteSlot: slots.withSpriteSlot.bind(slots) });
+  const openTeam = () => f.openTeam({ sprites });
+  const source = new ProjectSourceService(f.config, { running: async () => true });
+  const readPins = pinReaderOf(source, () => undefined);
+  const date = now();
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", teamGitArgs(cwd, args), { cwd, encoding: "utf8",
+    env: teamGitEnvironment({ GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date }) }).trim();
+  const commit = (cwd: string, value: number) => {
+    writeFileSync(join(cwd, "engine.txt"), String(value));
+    git(cwd, "add", ".");
+    git(cwd, "commit", "-m", "Record the engine change");
+    return git(cwd, "rev-parse", "HEAD");
+  };
+  writeFileSync(join(project.path, "measure.mjs"), [
+    'import { readFileSync } from "node:fs";',
+    'const { weight } = JSON.parse(readFileSync(process.argv[2], "utf8"));',
+    'console.log("infinite-metric latency", Number(readFileSync("engine.txt", "utf8")) * weight);',
+  ].join("\n"));
+  writeFileSync(join(project.path, "inputs.json"), JSON.stringify({ weight: 1 }));
+  const initial = commit(project.path, 125);
+  assert.equal((await source.refresh(project.id)).mirrorHead, initial);
+  const image = await goldenImage(sprites, project.id, { baseCommit: initial, cwd: project.path }, () => {});
+  assert.equal(image.status, "ready");
+
+  async function makeGoal() {
+    const successCriteria = "At most 100 ms";
+    const { goal: { requestId, ...fields }, criteria, promote } = parseGoalCreateBody({
+      requestId: randomUUID(), projectId: project.id, title: "Improve the engine", objective: "Reduce latency",
+      successCriteria, allowedPaths: ["engine.txt"], maxRuns: 4, maxMembers: 20, parallelism: 4,
+      criteria: [{ statement: successCriteria, check: { kind: "metric", run: command, name: "latency" },
+        threshold: { kind: "bound", atMost: 100, unit: "ms" }, pins: command.args }], promote: true,
+    });
+    assert.ok(criteria);
+    creationGate(project, criteria, promote);
+    const pins = await readPins(project.id, inputPinPaths(criteria));
+    const createdAt = now(), deadlineAt = new Date(Date.parse(createdAt) + fields.maxMinutes * 60000).toISOString();
+    const goal: ProductGoal = { ...fields, id: requestId, revision: 1, createdAt, updatedAt: createdAt, deadlineAt, ceilingAt: deadlineAt,
+      maxTotalMinutes: fields.maxMinutes, autonomy, linearTracking: false, status: "running", cycles: [], memberCount: 0,
+      lineup: structuredClone(lineup), steering: [], events: [], outcomes: [] };
+    const holder: GoalHolder = { goal };
+    assert.equal(createGoalObjective(holder, createdAt, { inputs: criteria, promote, context: { configured, requestId, at: createdAt, pins } }), "built");
+    const record = readStoredRecord(holder.objectiveRecord, { kind: "goal", goalId: requestId });
+    assert.equal(record.kind, "ready");
+    return { goal, objectiveRecord: record.record };
+  }
+
+  async function reviewed(owner: Awaited<ReturnType<typeof makeGoal>>, value: number, profile?: RelayProfile, parent?: Stored) {
+    const { goal } = owner, cycle = goal.cycles.length + 1;
+    const id = randomUUID(), branch = "infinite/team-engine-" + id.slice(0, 8), createdAt = now();
+    const prepared = parent
+      ? await prepareTeamWorkspace(parent.run.workspace, root, id, branch, undefined, undefined, parent.run.headCommit)
+      : await prepareTeamWorkspaceFromMirror(source.mirrorPath(project.id), source.status(project.id).mirrorHead!, root, id, branch);
+    const { workspace: cwd, baseCommit } = prepared;
+    const flags = { mission: false, handoff: false };
+    const registered = registerPin({ ...flags, setting: objective?.register });
+    const pinned = goalRecordDigest(owner, configured, registered);
+    assert.ok("digest" in pinned);
+    const context = teamGoalContextSchema.parse({ id: goal.id, revision: goal.revision, cycle, successCriteria: goal.successCriteria,
+      nonGoals: goal.nonGoals, evidence: goal.evidence, allowedPaths: goal.allowedPaths, previousWork: formatPreviousWork(goal),
+      deadlineAt: goal.deadlineAt, maxMembers: goal.maxMembers - goal.memberCount, ...(parent && { parentRunId: parent.run.id }),
+      extendMinutes: 0, ceilingAt: goal.ceilingAt, record: pinned.digest });
+    const plan = teamTaskPlanSchema.parse({ id: "engine", title: "Engine", instructions: "Tune the engine", paths: goal.allowedPaths,
+      dependsOn: [], criterionRefs: { objectiveVersion: pinned.digest.version, criteria: ["c1"] } });
+    async function member(role: TeamMember["role"], modelProfile: TeamModelProfile, base: string): Promise<TeamMember> {
+      const memberId = randomUUID(), startedAt = now();
+      return { runId: id, memberId, role, modelProfile, provider: modelProfile.provider, revision: 1,
+        title: modelProfile.label, baseCommit: base, sessionId: randomUUID(), stopRequestId: randomUUID(), status: "stopped",
+        cwd: await prepareMemberWorkspace(cwd, memberId, base), prompt: goal.objective, startedAt, reportedAt: now(), cursor: 1 };
+    }
+    const manager = await member("project-manager", lineup.coordinator, baseCommit);
+    manager.goalCriteriaPlan = { objectiveVersion: pinned.digest.version };
+    validateGoalTaskCriterionRefs([plan], manager.goalCriteriaPlan, context.record);
+    manager.report = { kind: "plan", summary: "Tune the engine", tasks: [plan] };
+    const writer = await member("implementer", lineup.implementers[0]!, baseCommit);
+    writer.taskId = plan.id;
+    const change = commit(writer.cwd, value);
+    writer.report = { kind: "result", summary: "Updated the engine" };
+    git(cwd, "fetch", "--no-tags", "--", writer.cwd, change);
+    git(cwd, "cherry-pick", change);
+    const head = git(cwd, "rev-parse", "HEAD");
+    const { changes, changedPaths } = await collectIntegrationData(prepared, writer, change, head, { hasTask: true, at: now() });
+    assert.ok(changes && changedPaths);
+    const run: TeamRun = { ...prepared, id, projectId: project.id, provider: lineup.coordinator.provider, lineup, autonomy,
+      title: goal.title + " · " + cycle, objective: goal.objective, parallelism: goal.parallelism, parallelismCeiling: 4,
+      linearTracking: false, revision: 1, round: 0, status: "verifying", createdAt, updatedAt: now(), goal: context,
+      members: [manager, writer], decisions: [], steering: [], checks: [], events: [], headCommit: head,
+      intentCheck: intentCheckPin({ ...flags, autonomy, setting: objective?.intentCheck }), ...(registered && { register: "on" }),
+      tasks: [{ ...plan, revision: 1, memberId: writer.memberId, status: "integrated", commit: change,
+        summary: writer.report.summary, changedPaths }], changes };
+    const lineage = parent ? inheritDeliveryReviewLineage(parent.deliveryReviewLineage, baseCommit) : deliveryReviewLineageAtBase(baseCommit);
+    const stored: Stored = { run, root, fingerprint: digest({ id, goalId: goal.id, cycle }), receipts: {}, prepared: true,
+      source: parent ? { path: parent.run.workspace, head: baseCommit } : { path: project.path },
+      deliveryReviewLineage: advanceDeliveryReviewLineage(lineage, {
+        headBefore: baseCommit, headAfter: head, contributorFamilies: workspaceContributorFamilies(run, writer),
+      }), ...(profile && { relayProfileDigest: relayProfileDigest(profile) }) };
+    state.execStdout = ({ argv }) => argv.includes("rev-parse") ? head + "\n" : "";
+    state.streamOutput = ({ argv }) => argv.includes("measure.mjs")
+      ? { stdout: execFileSync(process.execPath, command.args, { cwd, encoding: "utf8" }) } : {};
+    const session = await sprites.checks.open({ checkId: randomUUID(), runId: run.id, projectId: run.projectId, commit: head,
+      cwd, commands: configured, assertPath: () => {}, signal: new AbortController().signal });
+    const scanner = metricObserver(), startedAt = now();
+    const result = await session.run({ command, context: "verification" }, 30000, scanner.push);
+    const finishedAt = now();
+    const receipt = await session.close();
+    assert.equal(receipt.outcome, "passed", receipt.reason);
+    assert.equal(result.status, "passed");
+    assert.equal(result.exitCode, 0);
+    run.checkReceipts = [{ ...receipt, revision: run.revision, round: run.round }];
+    run.checks.push({ command, startedAt, finishedAt, receiptId: receipt.id, revision: run.revision, round: run.round,
+      status: result.status, exitCode: result.exitCode, headCommit: head, output: result.output });
+    scanner.record(stored, run.checks[0]!);
+    stored.checkHead = head;
+    const reviewer = await member("reviewer", lineup.reviewer, head);
+    reviewer.report = { kind: "review", verdict: "approved", summary: "Reviewed" };
+    run.members.push(reviewer);
+    run.review = { verdict: reviewer.report.verdict, summary: reviewer.report.summary, revision: run.revision };
+    stored.deliveryReviewApproval = { reviewerMemberId: reviewer.memberId, headCommit: head, revision: run.revision, round: run.round };
+    run.status = "ready-for-review";
+    run.updatedAt = now();
+    const register = new TeamRegister({ holder: () => stored, configured: () => configured, workspace: () => cwd,
+      enqueue: async (_, work) => work(), save: () => f.writeRecord("team", run.id, stored), event: () => {}, prefix: () => undefined, now });
+    register.goals = goalRecordPort(() => owner, () => assert.fail("This goal has no assumptions to update"));
+    register.markReviewed(stored);
+    register.drain();
+    await register.idle();
+    goal.cycles.push({ teamId: run.id, cycle, goalRevision: context.revision, status: run.status, startedAt: run.createdAt, autonomy,
+      finishedAt: now(), baseCommit, headCommit: head, memberCount: run.members.length, workspace: cwd, branch, reason: run.reason });
+    goal.memberCount += run.members.length;
+    goal.updatedAt = now();
+    return f.readRecord<Stored>("team", run.id);
+  }
+
+  const first = await reviewed(await makeGoal(), 120);
+  const second = await reviewed(await makeGoal(), 120);
+  const baseline = first.run.headCommit!;
+  assert.equal(second.run.headCommit, baseline);
+  git(project.path, "fetch", "--no-tags", "--", first.run.workspace, baseline);
+  git(project.path, "merge", "--ff-only", baseline);
+  assert.equal((await source.refresh(project.id)).mirrorHead, baseline);
+  const pins = await readPins(project.id, command.args);
+  const { runner, golden, toolchain } = first.run.checkReceipts![0]!;
+  const profile: RelayProfile = { command: commandDigest(command), name: "latency", unit: "ms", evaluator: command.args[0]!, inputs: [command.args[1]!],
+    pinDigest: pinDigest([...pins.entries.values()]), environmentDigest: digest({ runner, golden, toolchain }), heldOutApproval: digest("owner approval"),
+    calibration: { baseline, teamIds: [first.run.id, second.run.id], frozenAt: now(), tolerance: 2, deterministic: false } };
+  const policy = optimizationRelaySchema.parse({ mode: "auto", profile });
+  project.team.optimizationRelay = policy;
+  const owner = await makeGoal();
+  const older = await reviewed(owner, 114, profile);
+  const current = await reviewed(owner, 113, profile, older);
+  const records = [first, second, older, current];
+  const isolation = { config: f.config, sprites, projectContexts, history: [older, current], projectId: project.id, lineup: owner.goal.lineup };
+  const input: RelayEvidenceInput = { goal: owner.goal, objective: owner.objectiveRecord, configured, cycle: 3, requestId: randomUUID(),
+    parentRunId: current.run.id, baseCommit: current.run.headCommit, policy, lookup: id => records.find(item => item.run.id === id), used: false,
+    capabilities: { ...goalRelayIsolation(isolation), pendingPermission: false, repair: false, experiment: false } };
+  return { f, openTeam, sprites, projectContexts, source, readPins, owner, profile, first, second, older, current, records, input, isolation };
+}

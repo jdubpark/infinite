@@ -102,7 +102,7 @@ The Workbench Store and View-Model layer stay strictly decoupled from the CellGr
 
    - Overrides are available via `/theme auto|paper|dark|ansi`, `INFINITE_THEME`, and `NO_COLOR`.
    - Every color state obeys `DESIGN.md`'s **State With Words** rule: every glyph pairs with a readable state label so `NO_COLOR` and colorblind users lose zero meaning.
-   - Uses OSC 8 hyperlinks for Linear URLs, PR links, and repository file paths, and OSC 52 for copy-to-clipboard (`y`) over both local terminals and SSH.
+   - Uses OSC 8 hyperlinks for Linear URLs and PR links, limited to `http`, `https`, and `mailto` addresses of at most 2,048 bytes, and OSC 52 for copy-to-clipboard (`y`) over both local terminals and SSH.
 5. **Embedded Color Terminal Preview (`@xterm/headless`)**:
    - Reuses `@xterm/headless` (already a dependency in [packages/host/package.json](../../../packages/host/package.json#L20)) to convert live PTY output and snapshots directly into `CellGrid` cells, so Team member logs and Session terminal previews preserve full ANSI colors, cursor placement, and box drawing.
 
@@ -354,7 +354,7 @@ packages/tui/
     terminal/
       guard.ts                    # TerminalSessionGuard (raw, alt-screen, Kitty, mouse, focus, suspend)
       probe.ts                    # OSC 11 background luminance + color depth detection
-      clipboard.ts                # OSC 52 copy + OSC 8 hyperlink builder
+      clipboard.ts                # OSC 52 copy
     render/
       cell.ts                     # CellGrid, grapheme width (Intl.Segmenter + wcwidth)
       diff.ts                     # Differential ANSI emitter + DEC 2026 sync output

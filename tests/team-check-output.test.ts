@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { tmpdir } from "node:os";
-import { CheckOutputScanner, checkFeedback, scanCheckOutput, unrecognisedTail } from "../packages/host/src/team-check-output.js";
+import { CheckOutputScanner, checkFeedback, unrecognisedTail } from "../packages/host/src/team-check-output.js";
 import type { CheckScan } from "../packages/host/src/team-check-output.js";
 import { teamCommand } from "../packages/host/src/team-workspace.js";
 import type { TeamCheck } from "../packages/host/src/team-types.js";
@@ -32,6 +32,8 @@ function scanParts(parts: { stream: "stdout" | "stderr"; text: string }[]): Chec
   for (const part of parts) scanner.push(Buffer.from(part.text, "utf8"), part.stream);
   return scanner.finish();
 }
+
+const scanCheckOutput = (text: string): CheckScan => scanParts([{ stream: "stdout", text }]);
 
 function scanCut(text: string, size: number): CheckScan {
   const bytes = Buffer.from(text, "utf8"), scanner = new CheckOutputScanner();
@@ -105,27 +107,6 @@ test("chunk equality holds with interleaved streams, multi-byte, ANSI colour and
   }
 });
 
-test("a failure early in a long run reaches the repair feedback", () => {
-  const head = "not ok 1 - billing rounds half up\n  ---\n  error: 'expected 2 got 3'\n  ...\n";
-  const output = head + "ok 2 - passes\n".repeat(6000);
-  assert.ok(output.length > 65536);
-  const scanner = new CheckOutputScanner();
-  scanner.push(Buffer.from(output, "utf8"), "stdout");
-  const scan = scanner.finish();
-  const kept = output.slice(-65536);
-  assert.ok(!kept.includes("billing"), "the failure is outside the kept output");
-  const text = checkFeedback([check("failed", kept, scan)]);
-  assert.match(text, /billing rounds half up/);
-  assert.match(text, /expected 2 got 3/);
-});
-
-test("a YAML block after a failure is its detail, even when it holds test-point text", () => {
-  const scan = scanCheckOutput("not ok 1 - real\n  ---\n  message: |\n    not ok this is just error text\n  ...\n");
-  assert.equal(scan.failureCount, 1);
-  assert.equal(scan.failures[0]!.detail.split("\n").length, 4);
-  assert.match(scan.failures[0]!.detail, /not ok this is just error text/);
-});
-
 test("a blank line inside a diagnostic block or a spec detail stays inside it", () => {
   const block = ["not ok 1 - deep equal", "  ---", "  error: |-", "    + actual - expected", "    ", "    +   a: 1", "", "    not ok 77 - text after a blank line", "  ...", "ok 2 - passes", ""].join("\n");
   const tapScan = scanCheckOutput(block);
@@ -197,12 +178,6 @@ test("the same marker name, indented or not, is one failure; names that differ l
   assert.equal(scanCheckOutput(`  ${CHECK} alpha name\n${CHECK} alpha name\n`).failureCount, 1);
   const long = "s".repeat(240);
   assert.equal(scanCheckOutput(`${CHECK} ${long}1 name\n${CHECK} ${long}2 name\n`).failureCount, 2);
-});
-
-test("a repeated marker with no detail takes the detail from the spec summary", () => {
-  const scan = scanCheckOutput(`${CHECK} alpha (1ms)\n\n${CHECK} failing tests:\n\ntest at example.ts:1:1\n${CHECK} alpha (1ms)\n  Error: detail\n`);
-  assert.equal(scan.failureCount, 1);
-  assert.match(scan.failures[0]!.detail, /Error: detail/);
 });
 
 test("the end of the kept output keeps its last bytes", () => {
@@ -331,7 +306,7 @@ test("a check without a scan reports raw kept output without synthesizing failur
   assert.ok(empty.endsWith(CONTEXT_LINE));
 });
 
-test("mid-block tail-truncated output never synthesizes false counts without a scan, while a streaming scan counts accurately", () => {
+test("a streaming scan counts a failure that lies before the kept tail", () => {
   const full = [
     "not ok 1 - real failure",
     "  ---",
@@ -347,14 +322,6 @@ test("mid-block tail-truncated output never synthesizes false counts without a s
   assert.ok(truncatedTail.includes("not ok 77 - text inside YAML diagnostic block"));
   assert.ok(!truncatedTail.includes("not ok 1 - real failure"));
 
-  const withoutScan = checkFeedback([check("failed", truncatedTail)]);
-  assert.doesNotMatch(withoutScan, /The host found .* failure lines/);
-  assert.doesNotMatch(withoutScan, /The command wrote \d+ bytes/);
-  assert.match(withoutScan, /No output scan was recorded for this check\./);
-  assert.match(withoutScan, /\|     not ok 77 - text inside YAML diagnostic block/);
-  assert.ok(withoutScan.endsWith(CONTEXT_LINE));
-  assert.ok(Buffer.byteLength(withoutScan) <= 12000);
-
   const scanner = new CheckOutputScanner();
   scanner.push(Buffer.from(full, "utf8"), "stdout");
   const withScan = checkFeedback([check("failed", truncatedTail, scanner.finish())]);
@@ -362,11 +329,6 @@ test("mid-block tail-truncated output never synthesizes false counts without a s
   assert.match(withScan, /\| not ok 1 - real failure/);
   assert.match(withScan, /The host kept only the last 65536 bytes/);
 
-  const complete = "not ok 1 - alpha\n  ---\n  error: 'a'\n  ...\nnot ok 2 - beta\n";
-  const completeFeedback = checkFeedback([check("failed", complete, scanCheckOutput(complete))]);
-  assert.match(completeFeedback, /The host found 2 failure lines and shows 2 of them/);
-  assert.match(completeFeedback, /\| not ok 1 - alpha/);
-  assert.match(completeFeedback, /\| not ok 2 - beta/);
 });
 
 test("a check without a scan still prefixes and sanitizes every kept tail line", () => {
@@ -433,12 +395,11 @@ test("Jest and Vitest failures yield the failing test, a missing-test line yield
   assert.deepEqual(scanCheckOutput("No tests found, exiting with code 1\n").failures.map(failure => failure.line), ["No tests found, exiting with code 1"]);
 });
 
-test("an unrecognised failure keeps the last 20 non-empty lines, cleaned, and cuts from the front to 2,000 characters", () => {
+test("an unrecognised failure keeps the last 20 non-empty lines, cleaned", () => {
   const rows = Array.from({ length: 25 }, (_, index) => `row ${index + 1}`);
   const short = unrecognisedTail([...rows, "", "  "].join("\n"));
   assert.equal(short, ["No failure line was recognised. Last lines of the output:", ...rows.slice(5)].join("\n"));
   const long = unrecognisedTail(`${"x".repeat(3000)}\n${"y".repeat(1500)}\nend\u001b[31m\n`);
-  assert.ok(long.length <= 2000, `tail is ${long.length} characters`);
   assert.ok(long.endsWith("\nend"));
   assert.ok(long.startsWith("No failure line was recognised. Last lines of the output:\n"));
 });

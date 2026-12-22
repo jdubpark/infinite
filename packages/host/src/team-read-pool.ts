@@ -432,11 +432,6 @@ export class TeamReadPool {
     return !!match && this.settleStep(stored, match.request.id, match.step.id, "failed", undefined, undefined, { reason }).ok;
   }
 
-  findingsFor(stored: ReadHolder, revision = stored.run.revision): ReadStepFinding[] {
-    const ids = new Set(stored.run.reads?.requests.filter(request => request.revision === revision).map(request => request.id));
-    return Object.values(stored.readFindings ?? {}).filter(item => ids.has(item.requestId));
-  }
-
   private feedback(stored: ReadHolder, requests: ReadRequestState[], heading: string): string {
     const lines = [heading];
     for (const request of requests) {

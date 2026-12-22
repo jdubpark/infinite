@@ -39,14 +39,14 @@ async function judgeFixture() {
   const outbox = { flush(items: unknown[]) { events.push(...items); return { stored: true }; }, advance() { return { pending: false, blocked: [] }; } } as unknown as EventOutbox;
   let manager: Manager | undefined;
   const service = await f.openTeamService({ events: outbox, manager: m => { manager = m; } });
-  const start = async (mode: string, options: { judgeMinutes?: number; resolvedMarker?: boolean } = {}) => {
+  const start = async (mode: string, options: { judgeMinutes?: number } = {}) => {
     const duelId = randomUUID(), work = join(evalRoot, "trials", duelId, "work");
     mkdirSync(join(evalRoot, "trials", duelId), { recursive: true, mode: 0o700 });
     git(evalRoot, "clone", "--quiet", f.source, work);
     writeFileSync(join(f.receipts, `${duelId}.mode`), JSON.stringify({ mode }), { mode: 0o600 });
     const gate = { scope: "pass", checks: "skipped" } as const;
     const files = judgePackage({
-      a: { patch: patch(options.resolvedMarker ? "SOMETHING-ELSE" : "AAA"), gate }, b: { patch: patch(options.resolvedMarker ? "RESOLVED-MARKER" : "BBB"), gate },
+      a: { patch: patch("AAA"), gate }, b: { patch: patch("BBB"), gate },
       task: { title: "Write a.txt", instructions: "Write a.txt with the reviewed content.", paths: ["a.txt"], acceptance: ["a.txt exists"] },
     })!;
     await writeJudgePackage(realpathSync(work), files, undefined);
@@ -59,12 +59,17 @@ async function judgeFixture() {
   return { f, service, start, ended, events, record, evalRoot, getManager: () => manager! };
 }
 
-test("a judge run starts one judge with the judge prompt", { timeout: 120000 }, async () => {
+test("a judge run starts one judge with the judge prompt and ends judged", { timeout: 120000 }, async () => {
   const context = await judgeFixture();
   try {
     const { duelId, created } = await context.start("prefer-a");
     assert.equal(created.runId, duelId);
-    await context.ended(duelId);
+    const state = await context.ended(duelId);
+    assert.equal(state?.ending, "judged");
+    const scores = { correctness: 4, cleanliness: 3, extensibility: 3, docs: 2 };
+    assert.deepEqual(state?.judgement, { preferred: "A", rubric: { a: scores, b: { ...scores, correctness: 2 } } });
+    assert.equal(JSON.stringify(state).includes("fixture"), false, "the judge's summary is not kept in the state");
+    assert.equal((await context.service.replayState(duelId))?.ending, "judged", "the first ending stands");
     const run = runOf(context.service, duelId);
     assert.equal(run.members.length, 1);
     assert.equal(run.members[0]!.role, "judge");
@@ -107,32 +112,6 @@ test("the judge's context file and package carry no identity", { timeout: 120000
     assert.deepEqual(Object.keys(task).sort(), ["acceptance", "instructions", "paths", "title"]);
     assert.equal(member.prompt.includes(profile.label), false);
     assert.equal(member.prompt.includes(profile.id), false);
-  } finally {
-    await context.f.close();
-  }
-});
-
-test("an accepted judgement ends the run judged", { timeout: 120000 }, async () => {
-  const context = await judgeFixture();
-  try {
-    const { duelId } = await context.start("prefer-a");
-    const state = await context.ended(duelId);
-    assert.equal(state?.ending, "judged");
-    const scores = { correctness: 4, cleanliness: 3, extensibility: 3, docs: 2 };
-    assert.deepEqual(state?.judgement, { preferred: "A", rubric: { a: scores, b: { ...scores, correctness: 2 } } });
-    assert.equal(JSON.stringify(state).includes("fixture"), false, "the judge's summary is not kept in the state");
-    assert.equal((await context.service.replayState(duelId))?.ending, "judged", "the first ending stands");
-  } finally {
-    await context.f.close();
-  }
-});
-
-test("a judge that picks the resolved patch is read as that label", { timeout: 120000 }, async () => {
-  const context = await judgeFixture();
-  try {
-    const { duelId } = await context.start("prefer-resolved", { resolvedMarker: true });
-    const state = await context.ended(duelId);
-    assert.equal(state?.judgement?.preferred, "B");
   } finally {
     await context.f.close();
   }

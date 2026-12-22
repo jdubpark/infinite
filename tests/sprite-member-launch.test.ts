@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -224,14 +224,6 @@ test("headless requests scope permission reuse and evidence to the member Sprite
   assert.equal(first.requester.sessionRoot, SPRITE_WORK);
   assert.deepEqual(first.requester.scratchRoots, [SPRITE_SCRATCH]);
   assert.notEqual(first.reuseKey, request("other").reuseKey);
-});
-
-test("a Sprite member's scratch directory is a host path under the run, mapped to the guest scratch", async t => {
-  const { member, stored, launch } = await launcherFixture(t);
-  await launch();
-  assert.ok(member.sprite?.name);
-  assert.equal(dirname(member.scratchDirectory!), join(dirname(realpathSync(stored.run.workspace)), "scratch"));
-  assert.notEqual(member.scratchDirectory, SPRITE_SCRATCH);
 });
 
 test("the launcher translates the owner's project context and preserves routes, redirects and links in the prompt and team context", async t => {
@@ -623,11 +615,6 @@ function assertPreparedTogether({ state, members, stored }: LaunchFixture) {
   assert.deepEqual(stored.run.tasks.map(task => task.status), stored.run.tasks.map(() => "running"));
   assert.deepEqual(stored.run.tasks.map(task => task.memberId), members.map(member => member.memberId));
 }
-
-test("two queued Sprite members fork before either launch finishes", async t => {
-  const fixture = await launcherFixture(t, undefined, { members: 2, parallelism: 2, maxSessions: 2 });
-  await forkTogether(fixture, fixture.members);
-});
 
 test("a starting implementer holds the only worker slot", async t => {
   const { f, members, stored, launcher } = await launcherFixture(t, undefined, { members: 2, parallelism: 1, maxSessions: 2 });

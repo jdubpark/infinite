@@ -247,75 +247,6 @@ test("GET /api/usage/interrupted-tasks succeeds through createApp when usage led
   });
 });
 
-test("missing fromRevision on run.revision-advanced does not double-count matching continuation while malformed revision 1 stays distinct", () => {
-  const recoveryContinuation: TeamContinuation = {
-    revision: 1,
-    requestId: "req-missing-from",
-    at: "2026-11-25T10:00:00.000Z",
-    reason: "Automatic PM recovery after agent-question: Which schema?",
-    headCommit: COMMIT_A,
-    tasks: [
-      makeTask("t-src", "running", [], 1),
-      makeTask("t-other", "pending", [], 1),
-    ],
-  };
-
-  const matchedRun = makeRun({
-    id: "run-missing-from-matched",
-    revision: 2,
-    continuations: [recoveryContinuation],
-    members: [
-      makeMember({ runId: "run-missing-from-matched", memberId: "m-src", role: "implementer", revision: 1, taskId: "t-src" }),
-    ],
-  });
-  const matchedEvents: RunEvent[] = [
-    makeEvent({
-      seq: 1,
-      runId: matchedRun.id,
-      revision: 2,
-      at: "2026-11-25T10:00:00.000Z",
-      kind: "run.revision-advanced",
-      data: { v: 1, cause: "automatic-recovery", baseChanged: false, sourceCode: "agent-question" },
-    }),
-  ];
-
-  const matchedReport = computeInterruptedTaskMetrics([matchedRun], () => matchedEvents, { now: NOW_MS });
-  assert.equal(matchedReport.unknownRecoveries, 1);
-  assert.equal(matchedReport.recoveriesCounted, 0);
-  const matchedUnknownSamples = matchedReport.samples.filter(sample => sample.kind === "recovery" && sample.unknown === true);
-  assert.equal(matchedUnknownSamples.length, 1);
-  assert.equal(matchedUnknownSamples[0]?.unknownReason, "missing-from-revision");
-  assert.equal(matchedUnknownSamples[0]?.revision, 1);
-
-  const malformedRun = makeRun({
-    id: "run-missing-from-rev1",
-    revision: 2,
-    continuations: [recoveryContinuation],
-    members: [
-      makeMember({ runId: "run-missing-from-rev1", memberId: "m-src", role: "implementer", revision: 1, taskId: "t-src" }),
-    ],
-  });
-  const malformedEvents: RunEvent[] = [
-    makeEvent({
-      seq: 1,
-      runId: malformedRun.id,
-      revision: 1,
-      at: "2026-11-25T10:00:00.000Z",
-      kind: "run.revision-advanced",
-      data: { v: 1, cause: "automatic-recovery", baseChanged: false, sourceCode: "agent-question" },
-    }),
-  ];
-
-  const malformedReport = computeInterruptedTaskMetrics([malformedRun], () => malformedEvents, { now: NOW_MS });
-  assert.equal(malformedReport.unknownRecoveries, 2);
-  assert.equal(malformedReport.recoveriesCounted, 0);
-  const malformedReasons = malformedReport.samples
-    .filter(sample => sample.kind === "recovery" && sample.unknown === true)
-    .map(sample => sample.unknownReason)
-    .sort();
-  assert.deepEqual(malformedReasons, ["missing-from-revision", "missing-revision-advanced-event"]);
-});
-
 test("GET /api/usage/interrupted-tasks does not call teams.understandingRecords and excludes replay and other-project runs", { timeout: 15000 }, async t => {
   await withHost(t, async ({ host, config, token }) => {
     const recentAt = new Date(Date.now() - 60_000).toISOString();
@@ -447,10 +378,10 @@ test("recovery event deduplication is order-independent, rejects non-positive fr
     kind: "run.revision-advanced",
     data: { v: 1, cause: "automatic-recovery", fromRevision: 1, baseChanged: false, sourceCode: "agent-question", sourceMemberId: "m-src" },
   });
-  const malformedEvent = (runId: string, options: { seq?: number; at?: string; fromRevision?: number } = {}) => makeEvent({
+  const malformedEvent = (runId: string, options: { seq?: number; at?: string; fromRevision?: number; revision?: number } = {}) => makeEvent({
     seq: options.seq ?? 2,
     runId,
-    revision: 2,
+    revision: options.revision ?? 2,
     at: options.at ?? "2026-11-25T10:00:00.000Z",
     kind: "run.revision-advanced",
     data: {
@@ -483,11 +414,20 @@ test("recovery event deduplication is order-independent, rejects non-positive fr
     assert.equal(report.interruptedTasksTotal, 1);
   }
 
-  for (const invalidFrom of [0, -1]) {
+  const firstRevision = computeInterruptedTaskMetrics(
+    [makeRev2Run("run-event-rev1")],
+    () => [malformedEvent("run-event-rev1", { revision: 1 })],
+    { now: NOW_MS },
+  );
+  assert.equal(firstRevision.recoveriesCounted, 0);
+  assert.equal(firstRevision.unknownRecoveries, 2);
+  assert.deepEqual(firstRevision.samples.map(sample => sample.unknownReason).sort(), ["missing-from-revision", "missing-revision-advanced-event"]);
+
+  for (const invalidFrom of [undefined, 0, -1]) {
     const id = `run-from-${invalidFrom}`;
     const report = computeInterruptedTaskMetrics(
       [makeRev2Run(id)],
-      () => [malformedEvent(id, { fromRevision: invalidFrom })],
+      () => [malformedEvent(id, invalidFrom === undefined ? {} : { fromRevision: invalidFrom })],
       { now: NOW_MS },
     );
     assert.equal(report.recoveriesCounted, 0);

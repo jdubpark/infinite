@@ -34,10 +34,6 @@ export function parseReport(format: "junit" | "tap", bytes: Buffer): ParsedRepor
   return wellFormed ? { state: "parsed", cases: collector.cases } : INVALID;
 }
 
-export function caseRef(key: string): string {
-  return sha256(key);
-}
-
 function sha256(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }

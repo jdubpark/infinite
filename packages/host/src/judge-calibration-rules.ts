@@ -53,7 +53,3 @@ export function calibrationSummary(pairs: readonly { first: OrderingResult; seco
   const ok = counted >= CALIBRATION_MIN_PAIRS && lowerBound >= CALIBRATION_LOWER_BOUND_MIN;
   return { counted, correct, agree, accuracy: correct / counted, lowerBound, swapAgreement: agree / counted, state: ok ? "ok" : "not-ok" };
 }
-
-export function judgeWeight(accuracy: number): number {
-  return Math.max(0, 2 * accuracy - 1);
-}

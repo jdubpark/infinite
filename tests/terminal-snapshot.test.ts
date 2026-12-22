@@ -118,10 +118,12 @@ test("TerminalSnapshots distinguishes standard 24-bit/256-color SGR from extende
   await validHarness.push("\x1b[38;2;255;0;21m\x1b[48;5;196m\x1b[4:0m\x1b[4:1mok\x1b[0m");
   assert.equal(validHarness.snapshots.capture().includes("ok"), true);
 
-  for (const seq of ["\x1b[4:3m", "\x1b[58;5;1m", "\x1b[38;2;1m", "\x1b[21m", "\x1b[38;2;255;1:2;0m"]) {
+  for (const seq of ["\x1b[4:3m", "\x1b[4:2m", "\x1b[4;58;2;11;22;33m", "\x1b[58;5;1m", "\x1b[38;2;1m", "\x1b[21m", "\x1b[38;2;255;1:2;0m"]) {
     const { snapshots, push } = createHarness();
     await push(`${seq}x`);
     assert.throws(() => snapshots.capture(), /Terminal state requires full replay/);
+    await push("\x1bcreset");
+    assert.throws(() => snapshots.capture(), /Terminal state requires full replay/, "a reset keeps full replay");
   }
 });
 
@@ -133,6 +135,8 @@ test("TerminalSnapshots tolerates stateless OSC queries and refuses stateful OSC
   for (const seq of [
     "\x1b]4;1;rgb:ff/00/00\x07",
     "\x1b]10;#ffffff\x07",
+    "\x1b]11;#000000\x07",
+    "\x1b]8;;https://example.org\x07",
     "\x1b]9;4;1;50\x07",
     "\x1b]52;c;YQ==\x07",
     `\x1b]0;${"a".repeat(4097)}\x07`,
@@ -141,6 +145,8 @@ test("TerminalSnapshots tolerates stateless OSC queries and refuses stateful OSC
     const { snapshots, push } = createHarness();
     await push(seq);
     assert.throws(() => snapshots.capture(), /Terminal state requires full replay/);
+    await push("\x1bcreset");
+    assert.throws(() => snapshots.capture(), /Terminal state requires full replay/, "a reset keeps full replay");
   }
 });
 

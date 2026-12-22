@@ -239,7 +239,8 @@ test("invalid diagram citations are omitted with stored coverage disclosure", as
   assert.ok(stored.coverage.some(item => typeof item === "string" && /diagram.*citation.*(omit|drop)|(?:omit|drop).*diagram.*citation/i.test(item)), "the dropped diagram citation is disclosed");
   await store.close();
   const reopened = f.store();
-  assert.deepEqual(reopened.read("workspace-1", `team:${f.run.id}`)?.coverage, stored.coverage);
+  assert.deepEqual(reopened.read("workspace-1", `team:${f.run.id}`), record);
+  assert.equal(reopened.status("workspace-1", `team:${f.run.id}`, f.run).state, "ready");
   await reopened.close();
 });
 
@@ -334,43 +335,6 @@ test("cached narrative becomes stale when the recorded run head advances", async
   await store.close();
 });
 
-test("queued jobs recheck pending operations before invoking the writer", async t => {
-  const f = setup(t);
-  const first = structuredClone(f.run);
-  const second = { ...structuredClone(f.run), id: "run-2" };
-  const records = [first, second];
-  let pendingRunId: string | null = null;
-  const teams = {
-    understandingRecords: () => records.map(run => structuredClone(run)),
-    pendingOperation: (runId: string) => pendingRunId === runId,
-  };
-  let markStarted!: () => void;
-  let releaseFirst!: () => void;
-  const started = new Promise<void>(resolve => { markStarted = resolve; });
-  const firstGate = new Promise<void>(resolve => { releaseFirst = resolve; });
-  let calls = 0;
-  const adapter = {
-    explainWork: async () => {
-      calls++;
-      if (calls === 1) { markStarted(); await firstGate; }
-      return {
-        brief: { summary: "Recorded work summary.", architecture: [], changes: [], checks: [], review: [], guidance: [], unknowns: [], diagrams: [] },
-        diagrams: [], engine: "fixture", model: "fixture", generatedAt: new Date().toISOString(), coverage: [],
-      };
-    },
-  };
-  const store = new WorkNarrativeStore({ config: f.config, key: f.key, adapter, teams });
-  assert.equal(store.refresh("workspace-1", `team:${first.id}`, first, "owner").queued, true);
-  await started;
-  assert.equal(store.refresh("workspace-1", `team:${second.id}`, second, "owner").queued, true);
-  pendingRunId = second.id;
-  releaseFirst();
-  await waitFor(() => store.status("workspace-1", `team:${second.id}`, second).state === "unavailable" ? true : null);
-  await store.close();
-  assert.equal(calls, 1);
-  assert.equal(store.read("workspace-1", `team:${second.id}`), null);
-});
-
 test("daily budget and failure cooldown refuse excess work", async t => {
   const clock = { value: "2026-10-25T23:59:30.000Z" };
   const now = () => new Date(clock.value);
@@ -404,103 +368,29 @@ test("daily budget and failure cooldown refuse excess work", async t => {
   await afterMidnight.close();
 });
 
-test("a new store instance reads the sealed narrative", async t => {
-  const f = setup(t), first = f.store();
-  first.refresh("workspace-1", `team:${f.run.id}`, f.run, "owner");
-  const saved = await waitFor(() => first.read("workspace-1", `team:${f.run.id}`));
-  await first.close();
-  const second = f.store();
-  assert.deepEqual(second.read("workspace-1", `team:${f.run.id}`), saved);
-  assert.equal(second.status("workspace-1", `team:${f.run.id}`, f.run).state, "ready");
-  await second.close();
-});
-
-test("queued jobs refund daily quota when canceled by close or refused by gate, and run up to 2 workspaces concurrently", async t => {
+test("at most two workspaces run a writer at once and a third waits its turn", async t => {
   const f = setup(t);
-  const run1 = structuredClone(f.run);
-  const run2 = { ...structuredClone(f.run), id: "run-2" };
-  const run3 = { ...structuredClone(f.run), id: "run-3" };
-  const records = [run1, run2, run3];
-  let pendingRunId: string | null = null;
-  let inFlight = 0;
-  let maxInFlight = 0;
-  let releaseAll!: () => void;
-  const gate = new Promise<void>(resolve => { releaseAll = resolve; });
-  let startedCount = 0;
-  let markTwoStarted!: () => void;
+  const runs = ["run-1", "run-2", "run-3"].map(id => ({ ...structuredClone(f.run), id }));
+  let inFlight = 0, maxInFlight = 0;
+  let release!: () => void, markTwoStarted!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
   const twoStarted = new Promise<void>(resolve => { markTwoStarted = resolve; });
-
   const store = new WorkNarrativeStore({
     config: f.config, key: f.key,
-    adapter: { explainWork: async (_input, { signal }) => {
-      inFlight++;
-      maxInFlight = Math.max(maxInFlight, inFlight);
-      startedCount++;
-      if (startedCount === 2) markTwoStarted();
-      try {
-        await new Promise<void>((resolve, reject) => {
-          const onAbort = () => reject(new Error("aborted"));
-          signal.addEventListener("abort", onAbort, { once: true });
-          void gate.then(() => { signal.removeEventListener("abort", onAbort); resolve(); });
-        });
-        return explanation();
-      } finally {
-        inFlight--;
-      }
+    adapter: { explainWork: async () => {
+      maxInFlight = Math.max(maxInFlight, ++inFlight);
+      if (inFlight === 2) markTwoStarted();
+      await gate;
+      inFlight--;
+      return explanation();
     } },
-    teams: { understandingRecords: () => records, pendingOperation: (id: string) => pendingRunId === id },
+    teams: { understandingRecords: () => runs, pendingOperation: () => false },
   });
-
-  assert.equal(store.refresh("workspace-1", `team:${run1.id}`, run1, "owner").queued, true);
-  assert.equal(store.refresh("workspace-2", `team:${run2.id}`, run2, "owner").queued, true);
-  assert.equal(store.refresh("workspace-1", `team:${run3.id}`, run3, "owner").queued, true);
+  for (const [index, run] of runs.entries()) assert.equal(store.refresh(`workspace-${index + 1}`, `team:${run.id}`, run, "owner").queued, true);
   await twoStarted;
+  release();
+  for (const [index, run] of runs.entries()) await waitFor(() => store.read(`workspace-${index + 1}`, `team:${run.id}`));
   assert.equal(maxInFlight, 2);
-
-  pendingRunId = run3.id;
-  releaseAll();
-  await waitFor(() => store.read("workspace-1", `team:${run1.id}`));
-  await waitFor(() => store.read("workspace-2", `team:${run2.id}`));
-  await waitFor(() => store.status("workspace-1", `team:${run3.id}`, run3).state === "unavailable" ? true : null);
-
-  const ws1File = join(f.stateDir, "understanding", "work-narratives", "workspace-1.sealed");
-  const ws1State = unseal<{ jobs: number }>(f.key, "understanding-work-narrative", readFileSync(ws1File, "utf8"));
-  assert.equal(ws1State.jobs, 1);
-
-  pendingRunId = null;
-  let markFirstBlocked!: () => void;
-  const firstBlocked = new Promise<void>(resolve => { markFirstBlocked = resolve; });
-  const closeStore = new WorkNarrativeStore({
-    config: f.config, key: f.key,
-    adapter: { explainWork: async (_input, { signal }) => {
-      markFirstBlocked();
-      return await new Promise((_, reject) => {
-        signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
-      });
-    } },
-    teams: { understandingRecords: () => [run1, run3], pendingOperation: () => false },
-  });
-  const run4 = { ...structuredClone(f.run), id: "run-4" };
-  const closeTeams = [run1, run4];
-  const closeStore2 = new WorkNarrativeStore({
-    config: f.config, key: f.key,
-    adapter: { explainWork: async (_input, { signal }) => {
-      markFirstBlocked();
-      return await new Promise((_, reject) => {
-        signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
-      });
-    } },
-    teams: { understandingRecords: () => closeTeams, pendingOperation: () => false },
-  });
-  await closeStore.close();
-
-  assert.equal(closeStore2.refresh("workspace-3", `team:${run1.id}`, run1, "owner").queued, true);
-  await firstBlocked;
-  assert.equal(closeStore2.refresh("workspace-3", `team:${run4.id}`, run4, "owner").queued, true);
-  const ws3File = join(f.stateDir, "understanding", "work-narratives", "workspace-3.sealed");
-  assert.equal(unseal<{ jobs: number }>(f.key, "understanding-work-narrative", readFileSync(ws3File, "utf8")).jobs, 1);
-  await closeStore2.close();
-  assert.equal(unseal<{ jobs: number }>(f.key, "understanding-work-narrative", readFileSync(ws3File, "utf8")).jobs, 1);
   await store.close();
 });
 

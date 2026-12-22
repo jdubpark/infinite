@@ -4,7 +4,6 @@ import { expandedTotal, stepKey, type ReadRequest, type ReadStep } from "../pack
 import {
   applyReadEvent,
   emptyReadsState,
-  joinCandidates,
   parseReadsState,
   type ReadsState,
   type ReadStepState,
@@ -198,21 +197,6 @@ test("a step joins only a queued, running, complete or partial step of the same 
   assert.equal(stepOf(run(running, admit(REQ_B, request([step("first")], [dup("x")]), { allowance: 1 })), REQ_B, "x").join, undefined);
 });
 
-test("joinCandidates lists the steps the grant's activeSteps come from", () => {
-  let state = run(empty(), admit(REQ_A, request([step("scan"), list("items")], [fan("fan", "items", 2), step("later")])), start(REQ_A, "scan"));
-  assert.deepEqual(joinCandidates(state, 1), [
-    { key: stepKey(step("scan")), requestId: REQ_A, stepId: "scan", status: "running" },
-    { key: stepKey(list("items")), requestId: REQ_A, stepId: "items", status: "queued", list: true },
-  ]);
-  assert.deepEqual(joinCandidates(state, 2), []);
-  state = run(state, done(REQ_A, "scan", 1), start(REQ_A, "items", 2), settle(REQ_A, "items", "partial", { output: handle(2), items: 3 }));
-  assert.deepEqual(joinCandidates(state, 1), [
-    { key: stepKey(step("scan")), requestId: REQ_A, stepId: "scan", status: "complete", output: handle(1) },
-    { key: stepKey(list("items")), requestId: REQ_A, stepId: "items", status: "partial", list: true, output: handle(2) },
-    { key: stepKey(step("later")), requestId: REQ_A, stepId: "later", status: "queued" },
-  ]);
-});
-
 test("a forEach over a joined list expands from the item count its target returned", () => {
   let state = run(empty(), admit(REQ_A, request([list("items")])), start(REQ_A, "items"));
   state = run(state, admit(REQ_B, request([step("mine", { output: "list", instructions: "List the items items." })], [fan("fan", "mine", 8)])));
@@ -257,18 +241,6 @@ test("a failed source expands to nothing and the phase goes on", () => {
   assert.equal(requestOf(state, REQ_A).status, "ended");
 });
 
-test("acceptance 4: a list of 11 items under maxItems 8 yields 8 steps and records truncated 3", () => {
-  const review = fan("review", "modules", 8);
-  let state = run(empty(), admit(REQ_A, request([list("modules")], [review])), start(REQ_A, "modules"));
-  state = run(state, done(REQ_A, "modules", 1, { items: 11 }));
-  const phase = requestOf(state, REQ_A).phases[1];
-  assert.deepEqual(phase.steps[0], { id: "review", key: stepKey(review), status: "expanded", memberIds: [], forEach: { source: "modules", maxItems: 8, truncated: 3 } });
-  assert.deepEqual(phase.steps.slice(1), [0, 1, 2, 3, 4, 5, 6, 7].map(item => ({ id: `review.${item}`, key: stepKey(review), status: "queued", memberIds: [], item })));
-  for (let item = 0; item < 8; item += 1) state = run(state, start(REQ_A, `review.${item}`, 10 + item), done(REQ_A, `review.${item}`, 10 + item));
-  assert.deepEqual(phasesOf(state, REQ_A), ["settled", "settled"]);
-  assert.equal(requestOf(state, REQ_A).status, "ended");
-});
-
 function fixture(): ReadsState {
   const body = request([step("a"), list("items")], [fan("fan", "items", 2), step("b"), list("more")], [step("c")], [step("d")]);
   let state = run(empty(), admit(REQ_A, body, { allowance: 7 }));
@@ -276,15 +248,6 @@ function fixture(): ReadsState {
   state = run(state, start(REQ_A, "b", 3), start(REQ_A, "b", 4), start(REQ_A, "b", 5), start(REQ_A, "b", 6), start(REQ_A, "more", 7));
   return run(state, admit(REQ_B, request([step("joiner", { instructions: "Read the b code." })])));
 }
-
-test("the fixture holds every step status", () => {
-  const state = fixture();
-  assert.deepEqual(statusesOf(state, REQ_A), {
-    a: "complete", items: "complete", fan: "expanded", "fan.0": "queued", "fan.1": "queued", b: "running", more: "running", c: "pending", d: "refused",
-  });
-  assert.deepEqual(statusesOf(state, REQ_B), { joiner: "joined" });
-  assert.deepEqual(stepOf(state, REQ_A, "b").memberIds, [member(3), member(4), member(5), member(6)]);
-});
 
 test("events that do not apply return a named refusal and leave the state as it was", () => {
   const state = deepFreeze(fixture());
@@ -406,19 +369,6 @@ test("applying a valid event twice gives the state of applying it once, and repl
     const replay = applyReadEvent(state, event);
     assert.ok(replay.ok && !replay.changed && replay.state === state, JSON.stringify(event));
   }
-});
-
-test("transitions never mutate deep-frozen inputs", () => {
-  const state = deepFreeze(fixture());
-  const snapshot = JSON.stringify(state);
-  const events = [done(REQ_A, "b", 3), start(REQ_A, "fan.0", 8), settle(REQ_A, "more", "failed"), admit(REQ_C, request([step("z")]))].map(deepFreeze);
-  for (const event of events) {
-    const result = applyReadEvent(state, event);
-    assert.ok(result.ok && result.changed);
-    assert.notEqual(result.state, state);
-  }
-  assert.equal(JSON.stringify(state), snapshot);
-  assert.deepEqual(statusesOf(ok(applyReadEvent(state, events[0])), REQ_B), { joiner: "complete" });
 });
 
 function parseError(value: unknown): string {

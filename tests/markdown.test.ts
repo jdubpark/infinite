@@ -142,19 +142,11 @@ test("fenced code preserves CRLF line endings", () => {
   assert.deepEqual(nodes, [{ type: "code", language: "text", text: "line one\r\nline two" }]);
 });
 
-test("indented code is emitted as a code node", () => {
-  const { nodes } = parseMarkdown("    const answer = 42;\n    return answer;");
-  assert.deepEqual(nodes, [{ type: "code", language: null, text: "const answer = 42;\nreturn answer;" }]);
-});
-
-test("indented code keeps blank lines within one block", () => {
-  const { nodes } = parseMarkdown("    first\n\n\n    second");
-  assert.deepEqual(nodes, [{ type: "code", language: null, text: "first\n\n\nsecond" }]);
-});
-
-test("tab-indented code is emitted as a code node", () => {
-  const { nodes } = parseMarkdown("\tconst answer = 42;");
-  assert.deepEqual(nodes, [{ type: "code", language: null, text: "const answer = 42;" }]);
+test("space and tab indented code keeps blank lines within one block", () => {
+  for (const indent of ["    ", "\t"]) {
+    const { nodes } = parseMarkdown(`${indent}first\n\n\n${indent}second`);
+    assert.deepEqual(nodes, [{ type: "code", language: null, text: "first\n\n\nsecond" }]);
+  }
 });
 
 test("byte cap truncates UTF-8 input and reports truncation", () => {

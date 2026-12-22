@@ -118,9 +118,9 @@ export type ReadTransition =
 const SETTLED: ReadonlySet<string> = new Set(["complete", "partial", "failed"]);
 const JOINABLE: ReadonlySet<string> = new Set(["queued", "running", "complete", "partial"]);
 
-export type ReadJoinCandidate = { key: string; requestId: string; stepId: string; status: ReadStepStatus; list?: true; output?: string };
+type ReadJoinCandidate = { key: string; requestId: string; stepId: string; status: ReadStepStatus; list?: true; output?: string };
 
-export function joinCandidates(state: ReadsState, revision: number): ReadJoinCandidate[] {
+function joinCandidates(state: ReadsState, revision: number): ReadJoinCandidate[] {
   return state.requests.filter(request => request.revision === revision).flatMap(request => request.phases.flatMap(phase => phase.steps
     .filter(step => step.join === undefined && step.forEach === undefined && step.item === undefined && JOINABLE.has(step.status))
     .map(step => ({ key: step.key, requestId: request.id, stepId: step.id, status: step.status, ...(step.list ? { list: true as const } : {}),

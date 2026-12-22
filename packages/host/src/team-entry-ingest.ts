@@ -128,18 +128,3 @@ export function ingestRunMemberEntries(
     return undefined;
   }
 }
-
-export function ingestPass(
-  queue: EntryIngestQueue,
-  run: (runId: string) => TeamRun | undefined,
-  deps: Pick<IngestDeps, "events" | "entries" | "kept">,
-): { run: TeamRun; advanced: boolean; dropped: number }[] {
-  const groups = new Map<string, string[]>();
-  for (const { runId, memberId } of queue.take(ENTRY_INGEST_MEMBERS)) groups.set(runId, [...(groups.get(runId) ?? []), memberId]);
-  const results: { run: TeamRun; advanced: boolean; dropped: number }[] = [];
-  for (const [runId, memberIds] of groups) {
-    const result = ingestRunMemberEntries(queue, run(runId), memberIds, deps);
-    if (result) results.push(result);
-  }
-  return results;
-}

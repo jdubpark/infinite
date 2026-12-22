@@ -60,7 +60,7 @@ export interface PaletteEntry {
   readonly insertText?: string;
 }
 
-export const SLASH_COMMANDS: readonly SlashCommandSpec[] = Object.freeze([
+const SLASH_COMMANDS: readonly SlashCommandSpec[] = Object.freeze([
   { name: "/board", syntax: "/board", category: "navigation", description: "Switch to Board workspace", minRole: "viewer" },
   { name: "/decisions", syntax: "/decisions", category: "navigation", description: "Switch to Unified Decision Queue", minRole: "viewer" },
   { name: "/swarm", syntax: "/swarm [lanes|wall|areas]", category: "navigation", description: "Switch to Swarm live view", minRole: "viewer" },

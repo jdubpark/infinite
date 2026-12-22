@@ -3,7 +3,7 @@ export interface CheckMetric { name: string; state: CheckMetricState; value?: nu
 export interface CheckMetricScan { metrics: CheckMetric[]; more: number }
 
 export const METRIC_MARKER = "infinite-metric ";
-export const METRIC_LINE_MAX_BYTES = 200;
+const METRIC_LINE_MAX_BYTES = 200;
 export const METRIC_NAMES_MAX = 8;
 
 const LF = 0x0a;

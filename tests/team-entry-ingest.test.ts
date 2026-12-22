@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import type { Blackboard, IngestOutcome, MemberPostRecord } from "../packages/host/src/evidence/blackboard.js";
 import { memberEntryId, memberEntryPostSchema, type MemberEntryPost } from "../packages/host/src/evidence/member-entry.js";
-import { EntryIngestQueue, ingestPass, ingestRunEntries, type IngestDeps } from "../packages/host/src/team-entry-ingest.js";
+import { ENTRY_INGEST_MEMBERS, EntryIngestQueue, ingestRunEntries, ingestRunMemberEntries, type IngestDeps } from "../packages/host/src/team-entry-ingest.js";
 import type { TeamMember, TeamRun } from "../packages/host/src/team-types.js";
 import type { Event } from "../packages/host/src/types.js";
 import { hostEntryIds, hostEntryRun } from "./fixtures/host-entry-run.js";
@@ -108,6 +108,12 @@ function queueRun(runId: string, memberIds: string[], status: TeamMember["status
     startedAt: started ? at : undefined, entryCursor: 0, report: undefined,
   }));
   return run;
+}
+
+function ingestPass(queue: EntryIngestQueue, run: (runId: string) => TeamRun | undefined, deps: Pick<IngestDeps, "events" | "entries" | "kept">): void {
+  const groups = new Map<string, string[]>();
+  for (const { runId, memberId } of queue.take(ENTRY_INGEST_MEMBERS)) groups.set(runId, [...(groups.get(runId) ?? []), memberId]);
+  for (const [runId, memberIds] of groups) ingestRunMemberEntries(queue, run(runId), memberIds, deps);
 }
 
 const silentJournal = (_id: string, after: number) => ({ events: [] as Event[], cursor: after, more: false });

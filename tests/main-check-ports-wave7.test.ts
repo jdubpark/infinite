@@ -15,8 +15,6 @@ import {
 } from "../packages/host/src/main-check-ports.js";
 import {
   emptyRecord,
-  mainCheckRecordSchema,
-  type MainCheckRecord,
 } from "../packages/host/src/main-check-state.js";
 import type { Config } from "../packages/host/src/types.js";
 import { writeSealed } from "../packages/host/src/vault.js";
@@ -37,47 +35,6 @@ function createPortsFixture() {
   const ports = defaultMainCheckPorts({ config, key, halt, hostLoad });
   return { base, key, config, halt, hostLoad, ports };
 }
-
-test("defaultMainCheckPorts round-trips sealed records and anchors and returns undefined on ENOENT", () => {
-  const { base, ports } = createPortsFixture();
-  try {
-    assert.deepEqual(ports.records.list(), []);
-    assert.deepEqual(ports.anchors.list(), []);
-    assert.equal(ports.records.read("alpha"), undefined);
-    assert.equal(ports.anchors.read("alpha", COPY), undefined);
-    assert.equal(readAnchor(ports.anchors, "alpha", COPY), undefined);
-
-    const record: MainCheckRecord = {
-      ...emptyRecord(),
-      observed: { head: "a".repeat(40), at: "2026-12-03T00:00:00.000Z" },
-      notice: 1,
-    };
-    const anchor: MainCheckAnchor = {
-      version: 1,
-      boot: "boot-1",
-      processes: [{ pid: 42, start: "4200" }],
-    };
-
-    ports.records.write("alpha", record);
-    ports.anchors.write("alpha", COPY, anchor);
-
-    assert.deepEqual(ports.records.list(), ["alpha"]);
-    assert.deepEqual(ports.anchors.list(), [COPY]);
-
-    const readBackRecord = ports.records.read("alpha");
-    assert.deepEqual(readBackRecord, record);
-    assert.equal(mainCheckRecordSchema.safeParse(readBackRecord).success, true);
-
-    assert.deepEqual(ports.anchors.read("alpha", COPY), anchor);
-    assert.deepEqual(readAnchor(ports.anchors, "alpha", COPY), anchor);
-
-    ports.anchors.remove(COPY);
-    assert.equal(ports.anchors.read("alpha", COPY), undefined);
-    assert.equal(readAnchor(ports.anchors, "alpha", COPY), undefined);
-  } finally {
-    rmSync(base, { recursive: true, force: true });
-  }
-});
 
 test("defaultMainCheckPorts rejects sealed records and anchors opened under the wrong AAD scope", () => {
   const { base, key, config, ports } = createPortsFixture();

@@ -9,7 +9,6 @@ import { join } from "node:path";
 import express from "express";
 import { configurationModule } from "../packages/host/src/configuration-store.js";
 import { evalBudgetSource, evaluateProviderBudget, summarizeProjectBudgets } from "../packages/host/src/eval-budget.js";
-import { ComparisonPass } from "../packages/host/src/eval-comparison.js";
 import type { Grader, GraderProbe } from "../packages/host/src/eval-grader.js";
 import { EvalHost } from "../packages/host/src/eval-host.js";
 import type { EvalIdentity, EvalProbe } from "../packages/host/src/eval-identity.js";
@@ -20,7 +19,7 @@ import { TrialPump, type TrialTeams } from "../packages/host/src/eval-trial-pump
 import { configRef, TRIAL_HARNESS_VERSION } from "../packages/host/src/eval-trial-rules.js";
 import { evalTrialsModule, finishTrial, insertTrial, startTrial } from "../packages/host/src/eval-trial-store.js";
 import type { SourceResult } from "../packages/host/src/eval-trial.js";
-import type { BaselineJobRequest, Capsule, ComparisonJobRequest, EvalRefusal, EvalSummary, TrialConfiguration, TrialGrade } from "../packages/host/src/eval-types.js";
+import type { BaselineJobRequest, Capsule, EvalRefusal, EvalSummary, TrialConfiguration, TrialGrade } from "../packages/host/src/eval-types.js";
 import { EvidenceStore, evidenceDatabasePath } from "../packages/host/src/evidence/store.js";
 import { FuseService } from "../packages/host/src/fuse/service.js";
 import { HaltService } from "../packages/host/src/halt/service.js";
@@ -78,14 +77,6 @@ const baselineReq = (profiles: TeamModelProfile[], extra: Partial<BaselineJobReq
   limits: { maxTrials: 20, maxWallMinutes: 10_000 },
   ...extra,
 });
-const compareReq = (profiles: TeamModelProfile[], extra: Partial<ComparisonJobRequest> = {}): ComparisonJobRequest => ({
-  kind: "compare",
-  configurations: profiles.map(cfg),
-  trialsPerTask: 1,
-  limits: { maxTrials: 20, maxWallMinutes: 10_000 },
-  ...extra,
-});
-
 function defaultGates(overrides: Partial<TrialGates> = {}): TrialGates {
   return {
     identity: READY_PROBE,
@@ -810,7 +801,7 @@ test("TrialPump rechecks judge calibration budget and spend fuse before createFo
   }
 });
 
-test("completed compare and baseline jobs finish immediately before spend gates when final slot exhausts budget or trips fuse", async () => {
+test("a completed comparison finishes while its providers are limited and over budget", async () => {
   const r = multiProjectRig({
     projectAEval: { focusedTest: FOCUSED, reportFormat: "junit", providerBudgets: { opencode: { usd: 5, period: "day" } }, trialsPerDay: 50 },
     projectBEval: { focusedTest: FOCUSED, reportFormat: "junit", providerBudgets: { opencode: { usd: 5, period: "day" } } },
@@ -818,10 +809,9 @@ test("completed compare and baseline jobs finish immediately before spend gates 
   try {
     seedTask(r.store, PROJECT_A, "captured:done:a01", r.now());
     seedTask(r.store, PROJECT_A, "captured:done:a02", r.now());
-    seedTask(r.store, PROJECT_B, "captured:done:b01", r.now());
     await r.usage.tick();
 
-    const cmp = r.trialJobs.create(PROJECT_A, compareReq([OPENCODE, CODEX], { limits: { maxTrials: 20, maxWallMinutes: 10_000 } }), randomUUID());
+    const cmp = r.trialJobs.create(PROJECT_A, { ...baselineReq([OPENCODE, CODEX], { limits: { maxTrials: 20, maxWallMinutes: 10_000 } }), kind: "compare" }, randomUUID());
     assert.ok("job" in cmp, `expected compare job, got ${JSON.stringify(cmp)}`);
     const cmpId = cmp.job.jobId;
 
@@ -840,29 +830,6 @@ test("completed compare and baseline jobs finish immediately before spend gates 
     assert.equal(cmpView?.status, "completed");
     assert.equal(cmpView?.reason, "done");
     assert.equal(cmpView?.waiting, null);
-
-    const pass = new ComparisonPass({ store: r.store, config: r.config, now: r.now });
-    pass.step();
-    const report = r.host.report(cmpId);
-    assert.ok("jobId" in report && report.jobId === cmpId, "comparison report is generated immediately without waiting for rollover");
-
-    const base = r.trialJobs.create(PROJECT_B, baselineReq([OPENCODE], { limits: { maxTrials: 20, maxWallMinutes: 10_000 } }), randomUUID());
-    assert.ok("job" in base);
-    const baseId = base.job.jobId;
-    const baseSlot = await r.trialJobs.next(defaultGates());
-    assert.equal(baseSlot.kind, "trial");
-    if (baseSlot.kind === "trial") completeTrial(r.store, PROJECT_B, baseId, baseSlot.taskId, baseSlot.configuration, baseSlot.slot, r.now(), true);
-
-    r.addSessionEvents(PROJECT_B, "oc-final-b", [openCodeRecord(r.now(), "pb1", 6_000_000)]);
-    await r.usage.tick();
-    r.reopen();
-
-    const finishBase = await r.trialJobs.next(defaultGates());
-    assert.deepEqual(finishBase, { kind: "none" }, "completed baseline job finishes immediately after reopen even with budget exhausted");
-    const baseView = r.evalJobs.view(baseId);
-    assert.equal(baseView?.status, "completed");
-    assert.equal(baseView?.reason, "done");
-    assert.equal(baseView?.waiting, null);
   } finally {
     r.cleanup();
   }

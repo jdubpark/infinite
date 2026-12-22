@@ -1,26 +1,19 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { clientCommandCandidate, fuseLines, parseClientArgs, parseFuseCommand } from "../packages/host/src/client.js";
-import { inProcessHost, startHost } from "./helpers.js";
+import { inProcessHost } from "./helpers.js";
 
 const PROJECT = "rehearsal";
 
-test("GET /api/fuse returns the view", { timeout: 60000 }, async () => {
-  const host = await startHost();
-  try {
-    const response = await host.fetchApi("/fuse", "viewer");
-    assert.equal(response.status, 200);
-    assert.equal(response.body.host.hour.limit, 80);
-    assert.deepEqual(response.body.projects.map((project: { projectId: string }) => project.projectId), [PROJECT]);
-    assert.equal(response.body.host.state, "closed");
-    assert.equal(response.body.projects[0].state, "closed");
-    assert.deepEqual(Object.keys(response.body).sort(), ["authoritative", "host", "projects"]);
-  } finally { await host.stop(); }
-});
-
-test("closing a fuse is owner only", { timeout: 60000 }, async () => {
+test("any role reads the fuse, and closing it is owner only", { timeout: 60000 }, async () => {
   const host = await inProcessHost();
   try {
+    const view = await host.fetchApi("/fuse", "viewer");
+    assert.equal(view.status, 200);
+    assert.deepEqual(Object.keys(view.body).sort(), ["authoritative", "host", "projects"]);
+    assert.deepEqual([view.body.host.hour.limit, view.body.host.state], [80, "closed"]);
+    assert.deepEqual(view.body.projects.map((project: { projectId: string; state: string }) => [project.projectId, project.state]), [[PROJECT, "closed"]]);
+
     const hostClose = { scope: "host" };
     assert.equal((await host.fetchApi("/fuse/close", "viewer", hostClose)).status, 403);
     const idle = await host.fetchApi("/fuse/close", "owner", hostClose);

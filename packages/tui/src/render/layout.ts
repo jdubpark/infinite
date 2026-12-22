@@ -155,10 +155,8 @@ export function splitVertical(
 export interface WorkbenchLayoutOptions {
   readonly railOpen?: boolean;
   readonly isDetailView?: boolean;
-  readonly splitDetail?: boolean;
   readonly composerHeight?: number;
   readonly showReceiptSlot?: boolean;
-  readonly primaryRatio?: number;
 }
 
 export interface WorkbenchFrameLayout {
@@ -168,9 +166,6 @@ export interface WorkbenchFrameLayout {
   readonly rail: Rect | null;
   readonly railOverlay: Rect | null;
   readonly body: Rect;
-  readonly primaryPane: Rect;
-  readonly secondaryPane: Rect | null;
-  readonly paneSplitDirection: "none" | "vertical" | "horizontal";
   readonly receiptSlot: Rect | null;
   readonly composer: Rect;
   readonly footer: Rect;
@@ -243,43 +238,6 @@ export function workbenchFrameLayout(
     }
   }
 
-  const splitDetail = options?.splitDetail ?? true;
-  let primaryPane: Rect = body;
-  let secondaryPane: Rect | null = null;
-  let paneSplitDirection: "none" | "vertical" | "horizontal" = "none";
-
-  if (splitDetail && body.width > 0 && body.height > 0) {
-    if (breakpoint === "wide" && body.width >= 20) {
-      const leftRatio = options?.primaryRatio ?? 0.45;
-      const rightRatio = Math.max(0.1, 1 - leftRatio);
-      const [left, right] = splitHorizontal(
-        body,
-        [
-          { kind: "ratio", value: leftRatio, min: 10 },
-          { kind: "ratio", value: rightRatio, min: 10 },
-        ],
-        1,
-      );
-      primaryPane = left;
-      secondaryPane = right;
-      paneSplitDirection = "horizontal";
-    } else if (breakpoint === "standard" && body.height >= 10) {
-      const topRatio = options?.primaryRatio ?? 0.58;
-      const bottomRatio = Math.max(0.1, 1 - topRatio);
-      const [top, bottom] = splitVertical(
-        body,
-        [
-          { kind: "ratio", value: topRatio, min: 4 },
-          { kind: "ratio", value: bottomRatio, min: 4 },
-        ],
-        1,
-      );
-      primaryPane = top;
-      secondaryPane = bottom;
-      paneSplitDirection = "vertical";
-    }
-  }
-
   return {
     breakpoint,
     viewport,
@@ -287,9 +245,6 @@ export function workbenchFrameLayout(
     rail,
     railOverlay,
     body,
-    primaryPane,
-    secondaryPane,
-    paneSplitDirection,
     receiptSlot,
     composer,
     footer,

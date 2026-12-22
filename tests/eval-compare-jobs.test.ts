@@ -36,7 +36,6 @@ const DAY_MS = 86_400_000;
 const NOW = "2026-11-14T12:00:00.000Z";
 const AGO = (days: number) => new Date(Date.parse(NOW) - days * DAY_MS).toISOString();
 const PROJECT = "project-compare-1";
-const OTHER_PROJECT = "project-compare-2";
 
 const profile = (id: string, model: string) => ({ id, label: id, provider: "claude", model, effort: "high", tier: "strong" }) as TeamModelProfile;
 const PROFILE_A = profile("profile-a", "model-a");
@@ -328,26 +327,6 @@ test("reuse fills slots with matching recent trials", () => {
     assert.equal(confirm.copies.length, 0, "a confirm job never reuses");
     const capped = planned(f, request("compare", [CONFIG_A, CONFIG_B], { trialsPerTask: 3, limits: { maxTrials: 5, maxWallMinutes: 600 } }));
     assert.equal(capped.planned.trials, 5, "the planned count stops at maxTrials");
-  } finally {
-    f.close();
-  }
-});
-
-test("a compare job whose every slot is reused is complete", () => {
-  const f = ready();
-  try {
-    seedTask(f, { id: taskId(0), group: "d-0", holdout: false });
-    seedTask(f, { id: taskId(1), group: "d-1", holdout: false });
-    for (const task of [taskId(0), taskId(1)]) {
-      seedTrial(f, `a-${task}`, task, CONFIG_A);
-      seedTrial(f, `b-${task}`, task, CONFIG_B);
-    }
-    const req = request("compare", [CONFIG_A, CONFIG_B], { trialsPerTask: 1 });
-    const made = planned(f, req);
-    assert.equal(made.slots, 4);
-    assert.equal(made.copies.length, 4);
-    assert.equal(made.planned.trials, 0);
-    assert.equal(apply(f, "job-1", req, made), "complete");
   } finally {
     f.close();
   }

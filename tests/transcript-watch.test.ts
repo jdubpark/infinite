@@ -291,19 +291,22 @@ test("a Claude hook asks for secondaries and a Codex hook does not", () => {
 });
 
 test("a listed secondary is read and counted", () => {
-  const usage: UsageRecord[] = [];
-  const watch = watchFor("claude", usage);
-  const started = watch.hook(turnFor())!;
-  const primary = claudeRow("msg_1");
-  const sub = claudeRow("msg_s1");
-  watch.post({ path: PATH, offset: 0, text: primary, drain: started.drain });
-  const end = watch.post({ path: PATH, offset: bytes(primary), end: true, drain: started.drain, secondaries: listing(SUB, bytes(sub)) });
-  assert.deepEqual(end?.secondaries, [{ name: SUB, after: 0 }]);
-  assert.deepEqual(watch.post({ path: PATH, secondary: SUB, offset: 0, text: sub, drain: started.drain }), { messages: [], after: bytes(sub) });
-  assert.deepEqual(watch.post({ path: PATH, secondary: SUB, offset: bytes(sub), end: true, drain: started.drain }), { messages: [], after: bytes(sub) });
-  assert.deepEqual(watch.finish(true), { coverage: "complete", records: 2, provider: "claude" });
-  assert.equal("secondary" in usage[0], false);
-  assert.equal(usage[1].secondary, true);
+  for (const subagentHook of [false, true]) {
+    const usage: UsageRecord[] = [];
+    const watch = watchFor("claude", usage);
+    if (subagentHook) watch.hook({ subagent: true, turnEnd: false });
+    const started = watch.hook(turnFor())!;
+    const primary = claudeRow("msg_1");
+    const sub = claudeRow("msg_s1");
+    watch.post({ path: PATH, offset: 0, text: primary, drain: started.drain });
+    const end = watch.post({ path: PATH, offset: bytes(primary), end: true, drain: started.drain, secondaries: listing(SUB, bytes(sub)) });
+    assert.deepEqual(end?.secondaries, [{ name: SUB, after: 0 }]);
+    assert.deepEqual(watch.post({ path: PATH, secondary: SUB, offset: 0, text: sub, drain: started.drain }), { messages: [], after: bytes(sub) });
+    assert.deepEqual(watch.post({ path: PATH, secondary: SUB, offset: bytes(sub), end: true, drain: started.drain }), { messages: [], after: bytes(sub) });
+    assert.deepEqual(watch.finish(true), { coverage: "complete", records: 2, provider: "claude" });
+    assert.equal("secondary" in usage[0], false);
+    assert.equal(usage[1].secondary, true);
+  }
 });
 
 test("an unchanged secondary needs no stream", () => {
@@ -351,28 +354,6 @@ test("a subagent hook with no secondary transcript is partial", () => {
   withoutKey.post({ path: PATH, offset: 0, text, drain: startedKey.drain });
   withoutKey.post({ path: PATH, offset: bytes(text), end: true, drain: startedKey.drain });
   assert.deepEqual(withoutKey.finish(true), { coverage: "partial", reason: "secondary-missing", records: 1, provider: "claude" });
-});
-
-test("a subagent hook whose secondary is read is complete", () => {
-  const watch = watchFor("claude");
-  watch.hook({ subagent: true, turnEnd: false });
-  const started = watch.hook(turnFor())!;
-  const primary = claudeRow("msg_1");
-  const sub = claudeRow("msg_s1");
-  watch.post({ path: PATH, offset: 0, text: primary, drain: started.drain });
-  watch.post({ path: PATH, offset: bytes(primary), end: true, drain: started.drain, secondaries: listing(SUB, bytes(sub)) });
-  watch.post({ path: PATH, secondary: SUB, offset: 0, text: sub, drain: started.drain });
-  watch.post({ path: PATH, secondary: SUB, offset: bytes(sub), end: true, drain: started.drain });
-  assert.deepEqual(watch.finish(true), { coverage: "complete", records: 2, provider: "claude" });
-});
-
-test("a session without subagents is complete with an empty listing", () => {
-  const watch = watchFor("claude");
-  const started = watch.hook(turnFor())!;
-  const text = claudeRow("msg_1");
-  watch.post({ path: PATH, offset: 0, text, drain: started.drain });
-  watch.post({ path: PATH, offset: bytes(text), end: true, drain: started.drain, secondaries: EMPTY });
-  assert.deepEqual(watch.finish(true), { coverage: "complete", records: 1, provider: "claude" });
 });
 
 test("a cut listing is partial", () => {

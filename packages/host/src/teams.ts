@@ -54,7 +54,7 @@ import { assessRelay } from "./goal-relay-launch.js";
 import { TeamCreator, assertTeamExecutionIdentity, missingRunExecutionIdentity, teamExecutionIdentityRequiredReason, type CreatorHost } from "./team-creator.js";
 import { TeamMutations, runtimeUnavailableReason, type MutationsHost } from "./team-mutations.js";
 import { TeamLauncher, clock, holdsWorkerSlot, type LauncherHost } from "./team-launcher.js";
-import { TeamReadPool, type ReadPoolAdmitInput, type ReadStepFinding, type ReadStepSpec } from "./team-read-pool.js";
+import { TeamReadPool, type ReadStepFinding, type ReadStepSpec } from "./team-read-pool.js";
 import { TeamSearchRuntime } from "./team-search-runtime.js";
 import { createTeamSearchHost } from "./team-search-host.js";
 import { TeamOperations, type OperationRecorder, type OperationsHost } from "./team-operations.js";
@@ -955,7 +955,6 @@ export class TeamService {
   private launch(...args: Parameters<TeamLauncher["launch"]>) { return this.launcher.launch(...args); }
   private holdForHostLoad(...args: Parameters<TeamLauncher["holdForHostLoad"]>) { return this.launcher.holdForHostLoad(...args); }
   private applyProjectManagerCapacity(...args: Parameters<TeamLauncher["applyProjectManagerCapacity"]>) { return this.launcher.applyProjectManagerCapacity(...args); }
-  admitReadRequest(id: string, input: Omit<ReadPoolAdmitInput, "requestId"> & { requestId?: string }) { return this.enqueue(id, () => { const stored = this.record(id); const res = this.readPool.admit(stored, { ...input, requestId: input.requestId ?? randomUUID() }); if (res.ok) this.save(stored); return res; }); }
   private consumerHost(): ConsumerHost {
     const service = this;
     return {

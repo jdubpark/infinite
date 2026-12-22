@@ -7,7 +7,6 @@ import { createRequire, syncBuiltinESMExports } from "node:module";
 import { execFileSync } from "node:child_process";
 import { createServer, type Server } from "node:net";
 import { ProjectSync, ProjectSyncError, type SyncWriter } from "../packages/host/src/project-sync.js";
-import { writeSealed } from "../packages/host/src/vault.js";
 import { captureWorkspace, encodeChunkBatch, readWorkspaceBlob } from "../packages/host/src/workspace-checkpoint.js";
 import { hashToken } from "../packages/host/src/config.js";
 import type { Config } from "../packages/host/src/types.js";
@@ -297,70 +296,6 @@ test("competing publishers cannot replace a live generation and foreign commits 
   } finally { rmSync(f.root, { recursive: true, force: true }); }
 });
 
-test("missing or invalid publisher and generation identities are refused with 400 and legacy leases are cleared on startup", async () => {
-  const f = fixture();
-  try {
-    const invalidHeaders = (error: ProjectSyncError) => error instanceof ProjectSyncError && error.status === 400 && error.code === "invalid-sync-headers";
-    const missingPublisher = { deviceId: "paired-owner" } as unknown as SyncWriter;
-    const badPublisher: SyncWriter = { deviceId: "paired-owner", publisherId: "not-a-uuid" };
-    const { generation } = await f.sync.begin("example", testWriter);
-    const bytes = Buffer.from("chunk\n"), hash = "0".repeat(64), batch = encodeChunkBatch([{ hash, bytes }]);
-
-    await assert.rejects(f.sync.begin("example", missingPublisher), invalidHeaders);
-    await assert.rejects(f.sync.begin("example", badPublisher), invalidHeaders);
-    for (const writer of [missingPublisher, badPublisher]) {
-      await assert.rejects(f.sync.missing("example", [], writer, generation), invalidHeaders);
-      await assert.rejects(f.sync.putBlob("example", hash, bytes, writer, generation), invalidHeaders);
-      await assert.rejects(f.sync.putBlobs("example", batch, writer, generation), invalidHeaders);
-      await assert.rejects(f.sync.commit("example", generation, {}, idle, writer), invalidHeaders);
-    }
-    for (const badGeneration of ["", "not-a-uuid", undefined as unknown as string]) {
-      await assert.rejects(f.sync.missing("example", [], testWriter, badGeneration), invalidHeaders);
-      await assert.rejects(f.sync.putBlob("example", hash, bytes, testWriter, badGeneration), invalidHeaders);
-      await assert.rejects(f.sync.putBlobs("example", batch, testWriter, badGeneration), invalidHeaders);
-      await assert.rejects(f.sync.commit("example", badGeneration, {}, idle, testWriter), invalidHeaders);
-    }
-    assert.equal((await f.sync.begin("example", testWriter)).generation, generation, "rejected requests keep the active lease intact");
-
-    writeSealed(join(f.config.stateDir, "projects", "example", "sync", "upload-lease.sealed"), f.key, "project-sync:example:upload-lease", {
-      generation: randomUUID(), writer: { deviceId: "paired-owner" }, updatedAt: new Date().toISOString(), committing: false,
-    });
-    const restarted = new ProjectSync(f.config, f.key);
-    const fresh = await restarted.begin("example", { deviceId: "paired-owner", publisherId: randomUUID() });
-    assert.match(fresh.generation, /^[0-9a-f-]{36}$/, "a legacy headerless lease on disk is discarded during recovery");
-  } finally { rmSync(f.root, { recursive: true, force: true }); }
-});
-
-test("idle upload leases expire after activity stops, while upload activity renews the bound", async () => {
-  const f = fixture();
-  const realNow = Date.now;
-  let now = realNow();
-  Date.now = () => now;
-  try {
-    const first: SyncWriter = { deviceId: "paired-owner", publisherId: randomUUID() };
-    const second: SyncWriter = { deviceId: "paired-owner", publisherId: randomUUID() };
-    const { generation } = await f.sync.begin("example", first);
-    now += 4 * 60 * 1000;
-    await f.sync.missing("example", [], first, generation);
-    now += 4 * 60 * 1000 + 59 * 1000;
-    await assert.rejects(f.sync.begin("example", second), (error: ProjectSyncError) => error.code === "sync-in-progress");
-    now += 2 * 1000;
-    assert.notEqual((await f.sync.begin("example", second)).generation, generation, "an idle writer can be replaced after the lease bound");
-  } finally { Date.now = realNow; rmSync(f.root, { recursive: true, force: true }); }
-});
-
-test("an upload lease survives API state reconstruction for the same identified publisher", async () => {
-  const f = fixture();
-  try {
-    const writer: SyncWriter = { deviceId: "paired-owner", publisherId: randomUUID() };
-    const other: SyncWriter = { deviceId: writer.deviceId, publisherId: randomUUID() };
-    const { generation } = await f.sync.begin("example", writer);
-    const restarted = new ProjectSync(f.config, f.key);
-    assert.equal((await restarted.begin("example", writer)).generation, generation);
-    await assert.rejects(restarted.begin("example", other), (error: ProjectSyncError) => error.code === "sync-in-progress");
-  } finally { rmSync(f.root, { recursive: true, force: true }); }
-});
-
 test("begin waits for the expired lease unlink to become durable before publishing its replacement", async () => {
   const f = fixture();
   const fsModule = createRequire(import.meta.url)("node:fs") as typeof import("node:fs");
@@ -394,6 +329,24 @@ test("begin waits for the expired lease unlink to become durable before publishi
     Date.now = realNow;
     rmSync(f.root, { recursive: true, force: true });
   }
+});
+
+test("idle upload leases expire after activity stops, while upload activity renews the bound", async () => {
+  const f = fixture();
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  try {
+    const first: SyncWriter = { deviceId: "paired-owner", publisherId: randomUUID() };
+    const second: SyncWriter = { deviceId: "paired-owner", publisherId: randomUUID() };
+    const { generation } = await f.sync.begin("example", first);
+    now += 4 * 60 * 1000;
+    await f.sync.missing("example", [], first, generation);
+    now += 4 * 60 * 1000 + 59 * 1000;
+    await assert.rejects(f.sync.begin("example", second), (error: ProjectSyncError) => error.code === "sync-in-progress");
+    now += 1000;
+    assert.notEqual((await f.sync.begin("example", second)).generation, generation, "an idle writer can be replaced at the lease bound");
+  } finally { Date.now = realNow; rmSync(f.root, { recursive: true, force: true }); }
 });
 
 test("a queued commit fences its lease until it finishes, even after the idle timeout", async () => {

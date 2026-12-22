@@ -131,13 +131,6 @@ export async function inspectHybridSessions(
   return { legacyActive, liveSessionIds };
 }
 
-export async function hasLegacyHybridWriters(
-  stateDir: string,
-  listSessions: () => Promise<readonly HybridSessionLike[]>,
-): Promise<boolean> {
-  return (await inspectHybridSessions(stateDir, listSessions)).legacyActive;
-}
-
 async function listMatchingFiles(dir: string, match: (name: string) => boolean): Promise<string[]> {
   let entries: string[];
   try {

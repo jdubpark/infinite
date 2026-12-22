@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { waitFor } from "./helpers.js";
 import { TeamError } from "../packages/host/src/teams.js";
 import { missionBoard } from "../packages/host/src/missions.js";
-import { missionFollowUpPromptWithMessageCount, missionPromptWithMessageCount, subteamReport, type MissionMessage } from "../packages/host/src/team-prompts.js";
+import { missionFollowUpPromptWithMessageCount, missionPromptWithMessageCount, subteamReport } from "../packages/host/src/team-prompts.js";
 import { lineup, missionHarness as harness, scriptedMissionHarness as scripted } from "./mission-harness.js";
 import type { TeamView } from "../packages/host/src/team-types.js";
 import type { CreateMission, Mission, MissionOrigin, MissionReport } from "../packages/host/src/mission-types.js";
@@ -83,6 +83,7 @@ test("an intake pause carries its reason", { timeout: 60000 }, async () => {
     assert.equal(paused.events.at(-1)!.text, "Mission paused: The Linear issue was closed.");
     const resumed = await h.missions.resume(created.id, { requestId: randomUUID(), revision: paused.revision });
     assert.equal(resumed.reason, undefined, "Resuming clears the pause reason");
+    assert.equal(resumed.status, "planning", "A mission with no subtask resumes to planning");
   } finally { h.close(); }
 });
 
@@ -101,19 +102,6 @@ test("an intake mission waiting on the owner past its original deadline still re
     assert.ok(["planning", "working"].includes(answered.status), `The answered mission resumes work, not ${answered.status}`);
     assert.equal(answered.clockStoppedAt, undefined, "The clock runs again once the owner answers");
     assert.ok(Date.parse(h.missions.peek(id)!.deadlineAt) - Date.now() > 4 * 60000, "The owner's wait is added back to the deadline");
-  } finally { h.close(); mock.timers.reset(); }
-});
-
-test("a paused intake mission with no subtask resumes to planning after its original deadline", { timeout: 60000 }, async () => {
-  const h = scripted();
-  mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-11-13T09:00:00Z") });
-  try {
-    const created = await h.missions.create(missionRequest(5), undefined, intakeOrigin);
-    await h.attempt(1);
-    const paused = await h.missions.pause(created.id, { requestId: randomUUID(), revision: created.revision }, "Waiting for the owner.");
-    mock.timers.tick(10 * 60000);
-    const resumed = await h.missions.resume(created.id, { requestId: randomUUID(), revision: paused.revision });
-    assert.equal(resumed.status, "planning");
   } finally { h.close(); mock.timers.reset(); }
 });
 
@@ -147,19 +135,13 @@ test("a pause reason is part of the request fingerprint, and an identical retry 
     assert.equal(pauseEvents(h.missions.peek(created.id)!), 1, "An identical retry records no second event");
     await assert.rejects(h.missions.pause(created.id, { requestId, revision: created.revision }, "The Linear issue was closed."), (error: TeamError) => error.code === "request-conflict");
     assert.equal(h.missions.peek(created.id)!.reason, "Waiting for the owner.", "A conflicting retry changes nothing");
-  } finally { h.close(); }
-});
 
-test("a pause without a reason keeps its fingerprint and replays as before", { timeout: 60000 }, async () => {
-  const h = scripted();
-  try {
-    const created = await h.missions.create(missionRequest(30));
-    const requestId = randomUUID();
-    const first = await h.missions.pause(created.id, { requestId, revision: created.revision });
-    const replayed = await h.missions.pause(created.id, { requestId, revision: created.revision });
-    assert.equal(replayed.revision, first.revision);
-    assert.equal(replayed.status, "paused");
-    assert.equal(replayed.events.filter(event => event.text === "Mission paused.").length, 1, "An identical retry records no second event");
+    const plain = await h.missions.create(missionRequest(30));
+    const plainId = randomUUID();
+    const paused = await h.missions.pause(plain.id, { requestId: plainId, revision: plain.revision });
+    const again = await h.missions.pause(plain.id, { requestId: plainId, revision: plain.revision });
+    assert.deepEqual([again.revision, again.status], [paused.revision, "paused"]);
+    assert.equal(again.events.filter(event => event.text === "Mission paused.").length, 1, "A retry of a pause without a reason records no second event");
   } finally { h.close(); }
 });
 
@@ -464,17 +446,6 @@ test("answer-only guidance names only a mission repository and reaches resumed a
     }
     assert.doesNotMatch(initial(plain, "api"), /Decide first whether the request changes code\./, "An app mission has no answer-only guidance");
     assert.doesNotMatch(resumed(plain, "api"), /Decide first whether the request changes code\./, "An app mission has no answer-only guidance on resume");
-  } finally { h.close(); }
-});
-
-test("the report survives the recent-message window", { timeout: 30000 }, async () => {
-  const h = scripted();
-  try {
-    const created = await h.create("Answer which exports failed");
-    const report = { kind: "no-change", text: "Three exports failed last week.\n- export log: Rows 14, 90 and 212 were empty." };
-    const message: MissionMessage = { type: "subtask-finished", subtaskId: "answer", teamId: "team-1", status: "done", teamStatus: "no-change", report };
-    const prompt = missionPromptWithMessageCount(created, [], [message], 1, "claude", lineup.coordinator, { openChildDecisions: [], waiting: 0 }).prompt;
-    assert.match(prompt, /"report":\{"kind":"no-change","text":"Three exports failed last week\.\\n- export log: Rows 14, 90 and 212 were empty\."\}/);
   } finally { h.close(); }
 });
 
@@ -830,16 +801,23 @@ const answerForbiddenReports: MissionReport[] = [
   { kind: "steer-subtask", subtaskId: "a", text: "Change it" },
   { kind: "answer-child", subtaskId: "a", decisionId: randomUUID(), text: "Yes" },
 ];
-for (const forbidden of answerForbiddenReports) {
-  test(`an answer mission refuses a ${forbidden.kind} report with the answer-mode reason`, { timeout: 60000 }, async () => {
+const answerRefusals: [MissionReport, string][] = [
+  ...answerForbiddenReports.map((report): [MissionReport, string] => [report, answerDispatchRefusal]),
+  [followUp(30), "This mission answers a question and cannot set a follow-up. Report the answer as a result, ask the owner a question, or report blocked."],
+];
+for (let at = 0; at < answerRefusals.length; at += 2) {
+  const pair = answerRefusals.slice(at, at + 2);
+  test(`an answer mission refuses ${pair.map(([report]) => report.kind).join(" and ")} reports with the reason`, { timeout: 60000 }, async () => {
     const h = scripted();
     try {
       const { id } = await h.missions.create(answerRequest());
-      await h.report(1, forbidden);
-      const refusal = (await h.messages(2)).find((message: { type: string }) => message.type === "refused");
-      assert.equal(refusal.kind, forbidden.kind);
-      assert.equal(refusal.reason, answerDispatchRefusal);
+      for (const [index, [report, reason]] of pair.entries()) {
+        await h.report(index + 1, report);
+        const refusal = (await h.messages(index + 2)).find((message: { type: string; kind?: string }) => message.type === "refused" && message.kind === report.kind);
+        assert.equal(refusal?.reason, reason);
+      }
       assert.equal(h.get(id).subtasks.length, 0);
+      assert.equal(openFollowUpCount(h.get(id)), 0);
       assert.equal(h.created.length, 0, "No team run was created");
     } finally { h.close(); }
   });
@@ -884,17 +862,5 @@ test("the answer-mode coordinator prompt says it can only read and cannot dispat
     const initial = missionPromptWithMessageCount(plain, repos, [], 1, "claude", lineup.coordinator, context).prompt;
     assert.match(initial, /Choose the initial team limit/);
     assert.doesNotMatch(initial, /cannot start subtasks/);
-  } finally { h.close(); }
-});
-
-test("an answer mission refuses a follow-up report", { timeout: 60000 }, async () => {
-  const h = scripted();
-  try {
-    const { id } = await h.missions.create(answerRequest());
-    await h.report(1, followUp(30));
-    const refusal = (await h.messages(2)).find((message: { type: string }) => message.type === "refused");
-    assert.equal(refusal.kind, "follow-up");
-    assert.equal(refusal.reason, "This mission answers a question and cannot set a follow-up. Report the answer as a result, ask the owner a question, or report blocked.");
-    assert.equal(openFollowUpCount(h.get(id)), 0);
   } finally { h.close(); }
 });

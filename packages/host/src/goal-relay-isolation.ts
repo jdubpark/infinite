@@ -1,49 +1,29 @@
+import { isDeepStrictEqual } from "node:util";
+import type { AutonomyMode } from "./autonomy.js";
 import { automaticMergeReviewReason } from "./delivery-review.js";
-import { verdictPin } from "./evaluator-profiles.js";
+import { assertRelayPlacement, relayContextReady, relayPlacement, type RelaySprites } from "./goal-relay-placement.js";
 import { keptCycles } from "./goal-standing.js";
 import { familyOf } from "./permission-families.js";
 import type { ProjectContexts } from "./project-context.js";
-import { spriteChecksEnabled } from "./sprites/check-run.js";
-import { assertGuestPaths, checkCredentials } from "./sprites/guest-input.js";
-import { spritePlacement, spriteProfile } from "./sprites/member-spec.js";
-import { SPRITE_MEMBER_ROLES } from "./sprites/member-types.js";
-import type { SpritesService } from "./sprites/service.js";
-import { lineupProfiles, type TeamLineup, type TeamMember, type TeamModelProfile, type TeamRun } from "./team-types.js";
+import { SpriteConnectorHeld, SpriteSetupError, type BeforeStart } from "./sprites/launch-guest.js";
+import { assertTeamExecutionIdentity } from "./team-creator.js";
+import { limitFallbackEligibility } from "./team-diagnostics.js";
+import type { LauncherHost } from "./team-launcher.js";
+import type { TeamLineup, TeamMember, TeamRun } from "./team-types.js";
 import { TeamError } from "./team-workspace.js";
 import type { Stored } from "./teams.js";
 import type { Config } from "./types.js";
 
 type History = Pick<Stored, "run" | "deliveryReviewLineage" | "deliveryReviewApproval" | "checkHead">;
-type Sprites = Pick<SpritesService, "config"> & { agy?: { ready(): boolean } };
 type Input = {
   config: Config;
-  sprites?: Sprites;
+  sprites?: RelaySprites;
   projectContexts: Pick<ProjectContexts, "snapshot">;
   history: readonly History[];
   projectId: string;
   lineup: TeamLineup;
+  autonomy?: AutonomyMode;
 };
-
-function providersIsolated({ config, sprites, projectId, lineup }: Input) {
-  const team = config.projects.find(project => project.id === projectId)?.team;
-  if (!sprites?.config.golden || !team || team.permissions || team.delivery || team.objective?.intentCheck !== "off" ||
-      verdictPin({ ...team.objective, mission: false, handoff: false })) return false;
-  if (team.setup || team.establishChecks || sprites.config.members?.setup?.[projectId]) return false;
-  try {
-    checkCredentials(team.checks);
-    for (const command of team.checks) for (const field of [command.command, ...command.args]) assertGuestPaths(field);
-    const ready = sprites.agy?.ready() === true;
-    for (const profile of lineupProfiles(lineup)) {
-      const { provider } = spriteProfile(config, profile.provider, profile);
-      if (provider === "antigravity" && !sprites.config.golden.agy) return false;
-      if (!SPRITE_MEMBER_ROLES.every(role => spritePlacement(sprites.config, ready, { projectId, provider }, { role, provider })))
-        return false;
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 function knownContributors({ history, projectId }: Input): Set<string> | undefined {
   if (history.length < 2 || history.length > keptCycles) return;
@@ -77,65 +57,67 @@ function independentlyReviewed({ run, deliveryReviewApproval: approval, delivery
     !automaticMergeReviewReason({ run: { ...run, checkHead }, approval, lineage, members: run.members });
 }
 
-function independentLineup(lineup: TeamLineup, contributors: ReadonlySet<string>) {
-  const profiles = new Map(lineupProfiles(lineup).map(profile => [profile.id, profile]));
-  function withFallbacks(selected: TeamModelProfile[]) {
-    const pool = new Set(selected);
-    for (const profile of pool) {
-      const next = profile.limitFallback && profiles.get(profile.limitFallback);
-      if (next) pool.add(next);
-    }
-    return [...pool];
-  }
-  const writers = withFallbacks([...lineup.implementers, ...(lineup.escalations ?? []), lineup.integrator]);
-  const authors = new Set([...contributors, ...writers.map(familyOf)]);
-  const reviewers = withFallbacks([lineup.reviewer, ...(lineup.reviewers ?? [])]);
-  return !authors.has(undefined) && !lineup.reviewer.tracks && reviewers.every(profile => {
-    const family = familyOf(profile);
-    return profile.tier === "strong" && family !== undefined && !authors.has(family);
-  });
-}
-
 function intact(run: TeamRun) {
-  return run.revision === 1 && run.steering?.length === 0 && run.decisions?.length === 0 &&
+  return !run.delivery && !run.permissions && run.revision === 1 && run.steering?.length === 0 && run.decisions?.length === 0 &&
     !run.permissionsRevokedAt && !run.permissionRecovery && !run.permissionDecisions?.length && !run.permissionAgentDecisions?.length &&
     !run.recovery && !run.continuations?.length && !run.deliveryRecovery && !run.blackboard && !run.blockCode && !run.establishChecks &&
     !run.goal?.record?.register?.omitted && !run.tasks.some(task => task.limitations?.length) &&
     !run.members.some(member => member.permissionBlocked || member.report?.kind === "blocked" || member.report?.kind === "question");
 }
 
-export function separableProjectContext(snapshot: ReturnType<ProjectContexts["snapshot"]>, projectId: string) {
-  return snapshot.text === "" && snapshot.sources.length === 1 && snapshot.sources[0].projectId === projectId;
-}
-
-export function goalRelayIsolation(input: Input) {
-  const { config, projectId, projectContexts, history, lineup, sprites } = input;
-  const project = config.projects.find(item => item.id === projectId);
-  const isolatedCheckout = spriteChecksEnabled(sprites?.config, { projectId });
-  const isolatedProvider = isolatedCheckout && providersIsolated(input);
+export function goalRelayIsolation(input: Input, placement = relayPlacement(input)) {
+  const { history } = input;
+  const { isolatedCheckout, reasons, conflict, reviewerFamilies } = placement;
+  const isolatedProvider = !reasons.some(reason => reason !== "author-conflict");
   const contributors = knownContributors(input);
-  const independentReview = Boolean(contributors && history.every(independentlyReviewed) && independentLineup(lineup, contributors));
-  const authorityIntact = Boolean(project?.team?.checks.length && history.every(item => intact(item.run)));
-  let separableContext = false;
-  try {
-    separableContext = !project?.linear && history.every(({ run }) => !run.linear && !run.goal?.sourceIssue) &&
-      separableProjectContext(projectContexts.snapshot(projectId), projectId);
-  } catch {}
+  const independentReview = Boolean(contributors && history.every(independentlyReviewed) &&
+    !conflict && ![...contributors].some(family => reviewerFamilies.has(family)));
+  const authorityIntact = Boolean(input.config.projects.find(project => project.id === input.projectId)?.team?.checks.length &&
+    history.every(item => intact(item.run)));
+  const separableContext = history.every(({ run }) => !run.linear && !run.goal?.sourceIssue) && relayContextReady(input);
   return { isolatedCheckout, isolatedProvider, completeHistory: Boolean(contributors), independentReview, authorityIntact, separableContext };
 }
 
-export function assertRelayLaunch({ run, deliveryReviewLineage: lineage, checkHead }: History, member: TeamMember, sprites?: Sprites) {
+export function assertRelayLaunch(stored: Stored, member: TeamMember, config: Config, sprites?: RelaySprites) {
+  const { run, deliveryReviewLineage: lineage, checkHead } = stored;
   if (!run.relayApplied) return;
+  assertTeamExecutionIdentity(config, run, member.provider);
+  const placement = assertRelayPlacement(stored, config, sprites);
   const profile = member.modelProfile;
   if (!run.goal?.parentRunId || run.replay || run.blackboard || run.linear || run.goal.sourceIssue || run.goal.record?.register?.omitted ||
-      member.runId !== run.id || member.entryTools || member.continuation ||
-      !sprites?.config.golden || !profile || profile.provider !== (member.provider ?? run.provider) ||
-      profile.provider === "antigravity" && !sprites.config.golden.agy ||
-      !spritePlacement(sprites.config, sprites.agy?.ready() === true, run, member))
+      member.runId !== run.id || member.revision !== run.revision || member.entryTools || member.continuation || !profile ||
+      profile.provider !== (member.provider ?? run.provider))
     throw new TeamError(409, "relay-isolation-required", "The assigned worker requires an isolated Sprite.");
   const family = familyOf(profile);
   if (!family || !lineage || lineage.unknown !== false || !lineage.families?.length || lineage.headCommit !== run.headCommit ||
       member.role === "reviewer" && (profile.tier !== "strong" || lineage.families.includes(family) ||
         member.baseCommit !== checkHead || checkHead !== run.headCommit))
     throw new TeamError(409, "relay-review-required", "An independent review requires known contributors and a verified head.");
+  if (member.role === "intent-checker") {
+    const check = stored.intentCheck;
+    const plan = run.members.find(candidate => candidate.memberId === check?.planMemberId);
+    if (check?.status !== "checking" || check.revision !== run.revision || check.checkerMemberId !== member.memberId ||
+        plan?.role !== "project-manager" || plan.report?.kind !== "plan" || plan.runId !== run.id || plan.revision !== run.revision ||
+        !plan.modelProfile || plan.modelProfile.provider !== (plan.provider ?? run.provider) ||
+        limitFallbackEligibility(run, member.role, check.planMemberId)?.(profile) !== true)
+      throw new TeamError(409, "relay-review-required", "The intent checker must be independent of the coordinator and plan author.");
+  }
+  if (!placement?.roles.get(member.role)?.some(candidate => isDeepStrictEqual(profile, candidate)))
+    throw new TeamError(409, "relay-isolation-required", "The selected profile is outside the isolated role assignment.");
+}
+
+export function relayStartGuard(host: Pick<LauncherHost, "records" | "config" | "options" | "manager">): BeforeStart {
+  return (owner, name, provider) => {
+    const stored = host.records.get(owner.runId);
+    if (!stored) throw new SpriteSetupError("Missing team assignment before provider start.");
+    if (!stored.run.relayApplied) return;
+    const member = stored.run.members.find(candidate => candidate.memberId === owner.memberId);
+    if (!member || member.sprite?.name !== name || member.status !== "queued" || stored.halt ||
+        provider !== (member.provider ?? stored.run.provider) ||
+        !relayContextReady({ config: host.config, projectId: stored.run.projectId, projectContexts: host.manager.projectContexts }))
+      throw new SpriteSetupError("The isolated assignment changed before provider start.");
+    try { assertRelayLaunch(stored, member, host.config, host.options?.sprites); }
+    catch { throw new SpriteSetupError("The isolated assignment changed before provider start."); }
+    if (provider === "antigravity" && !host.options?.sprites?.agy?.ready()) throw new SpriteConnectorHeld();
+  };
 }

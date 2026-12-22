@@ -134,6 +134,7 @@ export class TeamIntent {
       this.host.save(holder);
       return false;
     }
+    if (this.blockSkippedRelay(holder, state)) return true;
     switch (state.status) {
       case "queued": return this.launch(holder, state);
       case "checking": return this.checkingStep(holder, state);
@@ -241,6 +242,7 @@ export class TeamIntent {
   }
 
   private holdCurrent(holder: IntentHolder, state: IntentCheckState, member: TeamMember): boolean {
+    if (this.blockSkippedRelay(holder, state)) return true;
     switch (state.status) {
       case "queued":
       case "checking":
@@ -260,7 +262,8 @@ export class TeamIntent {
 
   private checker(holder: IntentHolder, author: TeamMember | undefined) {
     const autonomous = holder.run.autonomy === "autonomous";
-    const choice = chooseIntentChecker(holder.run.lineup, author?.modelProfile, this.host.limited(), autonomous);
+    const waitForLimited = autonomous || holder.run.relayApplied === true;
+    const choice = chooseIntentChecker(holder.run.lineup, author?.modelProfile, this.host.limited(), waitForLimited);
     if (autonomous && "skipped" in choice) {
       this.host.block(holder, new TeamError(409, "no-independent-evaluator", "The autonomous plan requires an evaluator independent of its coordinator and author."));
     }
@@ -286,25 +289,33 @@ export class TeamIntent {
     return true;
   }
 
+  private blockSkippedRelay(holder: IntentHolder, state: IntentCheckState): boolean {
+    if (!holder.run.relayApplied || (!state.reason && state.status !== "skipped")) return false;
+    this.host.block(holder, new TeamError(409, "relay-intent-required", "The isolated handoff requires a completed intent check."));
+    return true;
+  }
+
   private skipAtHold(holder: IntentHolder, member: TeamMember, reason: IntentSkipReason): boolean {
     holder.intentCheck = { revision: holder.run.revision, planMemberId: member.memberId, status: "skipped", failures: 0, reason };
     this.writeSkipLog(holder, reason);
+    if (this.blockSkippedRelay(holder, holder.intentCheck)) return true;
     this.host.event(holder, INTENT_EVENTS.skipped[reason]);
     this.host.save(holder);
     return false;
   }
 
   private lateSkip(holder: IntentHolder, state: IntentCheckState, reason: IntentSkipReason): void {
-    state.status = "accepting";
+    state.status = holder.run.relayApplied ? "skipped" : "accepting";
     state.reason = reason;
     this.writeSkipLog(holder, reason);
+    if (this.blockSkippedRelay(holder, state)) return;
     this.host.event(holder, INTENT_EVENTS.skipped[reason]);
     this.host.save(holder);
   }
 
   private stopChecker(holder: IntentHolder, state: IntentCheckState, member: TeamMember, reason: IntentSkipReason): void {
     member.status = "stopped";
-    member.stoppedReason = INTENT_EVENTS.skipped[reason];
+    member.stoppedReason = holder.run.relayApplied ? "The isolated intent check could not start." : INTENT_EVENTS.skipped[reason];
     this.lateSkip(holder, state, reason);
   }
 
@@ -413,6 +424,7 @@ export class TeamIntent {
     const plan = holder.run.members.find(member => member.memberId === state.planMemberId);
     if (plan?.report?.kind !== "plan") {
       state.status = "skipped";
+      if (this.blockSkippedRelay(holder, state)) return true;
       this.host.save(holder);
       return false;
     }

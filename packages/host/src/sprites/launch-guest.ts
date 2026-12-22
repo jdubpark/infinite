@@ -1,4 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { LaunchHeldError } from "../host-load.js";
 import { retrySprite, SpritesHttpError } from "./api.js";
 import { SPRITE_SCRIPT_SHELL, SPRITE_TMP, SPRITE_WORK, type SpriteStarted } from "./launch-spec.js";
 import { SPRITE_SCRATCH } from "./member-types.js";
@@ -13,6 +14,12 @@ export const MEMBER_SERVICE = "member-runner";
 export const RUNNER = "/opt/infinite/packages/host/dist/sprites/runner.js";
 
 export class SpriteSetupError extends Error {}
+
+export class SpriteConnectorHeld extends LaunchHeldError {
+  constructor() { super("Waiting for the Sprite Antigravity connector."); }
+}
+
+export type BeforeStart = (owner: PendingLaunch["owner"], name: string, provider: PendingLaunch["spec"]["provider"]) => void;
 
 export function runnerDirectory(memberId: string): string {
   return "/var/lib/infinite-runner/" + memberId;
@@ -94,10 +101,12 @@ function readStarted(text: string): StartResult | undefined {
   return undefined;
 }
 
-export async function startMember(api: SpritesApi, op: PendingLaunch, timeoutMs: number): Promise<StartResult | undefined> {
+export async function startMember(api: SpritesApi, op: PendingLaunch, timeoutMs: number,
+  beforeStart?: BeforeStart): Promise<StartResult | undefined> {
   const dir = runnerDirectory(op.owner.memberId);
   await retrySprite(async () => {
     if (await api.getService(op.name, MEMBER_SERVICE)) return;
+    beforeStart?.(op.owner, op.name, op.spec.provider);
     try {
       await api.putService(op.name, MEMBER_SERVICE, {
         process: { argv: ["/usr/bin/sudo", "-n", "/usr/local/bin/node", RUNNER, "serve", "--dir", dir] },

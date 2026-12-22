@@ -44,7 +44,7 @@ test("before use, a changed decision may downgrade to ordinary but it can never 
   assert.equal(planRelay(journal, identity(1, 4), auto, eligible).effective, "clean");
 });
 
-type Mutation = "authority" | "once" | "counts" | "history";
+type Mutation = "authority" | "once" | "counts" | "history" | "placement";
 function simulate(seed: number, policy: OptimizationRelay, mutation?: Mutation) {
   let n = seed;
   const next = () => (n = (Math.imul(n, 1664525) + 1013904223) >>> 0);
@@ -56,17 +56,23 @@ function simulate(seed: number, policy: OptimizationRelay, mutation?: Mutation) 
     const qualifies = fault % 5 !== 0;
     const revoked = fault % 13 === 0;
     const cancelled = fault % 11 === 0;
-    const proposal = planRelay(journal, identity(revision, cycle), policy, () => ({ reason: qualifies ? "eligible" : "progress" }));
-    const fresh = revoked ? planRelay(journal, identity(revision, cycle), undefined, eligible) : proposal;
+    const changed = used !== revision && (cycle === 3 || fault % 17 === 0);
+    const proposal = planRelay(journal, identity(revision, cycle), policy, () => ({
+      reason: qualifies ? "eligible" : "progress", ...(qualifies && { isolationDigest: "a".repeat(64) }),
+    }));
+    const fresh = revoked ? planRelay(journal, identity(revision, cycle), undefined, eligible)
+      : changed && qualifies ? { ...proposal, isolationDigest: "b".repeat(64) } : proposal;
     const pending = recheckRelay(proposal, fresh);
     const resumed = unseal<RelayDecision>(key, "launch", seal(key, "launch", pending));
+    const authorized = mutation === "placement" && changed ? proposal : resumed;
+    assert.ok(!changed || authorized.effective === "ordinary", "placement");
     const live = mutation === "authority" && revoked ? true : resumed.effective === "clean";
-    const wouldUse = qualifies && !revoked && used !== revision;
+    const wouldUse = qualifies && !revoked && !changed && used !== revision;
     assert.equal(live, policy.mode === "auto" && wouldUse, "authority");
     const team = { id: resumed.requestId, ...(live ? { relayApplied: true as const } : {}) };
     if (!cancelled) {
       confirmed++;
-      if (qualifies && !revoked) boundaries++;
+      if (qualifies && !revoked && !changed) boundaries++;
       if (wouldUse) {
         used = revision;
         if (policy.mode === "auto") applied++; else simulated++;
@@ -88,7 +94,7 @@ test("goal launch receipts survive restart, duplicate confirmation, cancellation
   t.diagnostic("seed 1 through 12, auto and shadow");
   for (let seed = 1; seed <= 12; seed++) for (const policy of [auto, shadow]) simulate(seed, policy);
 });
-for (const mutation of ["authority", "once", "counts", "history"] as const) {
+for (const mutation of ["authority", "once", "counts", "history", "placement"] as const) {
   test(`launch simulator catches a broken ${mutation} invariant`, () => {
     assert.throws(() => simulate(1, auto, mutation), new RegExp(mutation));
   });

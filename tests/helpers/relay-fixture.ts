@@ -18,6 +18,7 @@ import type { ProductGoal } from "../../packages/host/src/goal-types.js";
 import { Manager } from "../../packages/host/src/manager.js";
 import { createGoalObjective, creationGate, goalRecordDigest, goalRecordPort, type GoalHolder } from "../../packages/host/src/objective-goals.js";
 import { commandDigest, inputPinPaths, parseGoalCreateBody } from "../../packages/host/src/objective-input.js";
+import { applyIntentReport } from "../../packages/host/src/objective-intent.js";
 import { readStoredRecord } from "../../packages/host/src/objective-record.js";
 import { pinReaderOf } from "../../packages/host/src/pin-reader.js";
 import { pinDigest } from "../../packages/host/src/pin-result.js";
@@ -66,27 +67,35 @@ async function relaySprites(t: TestContext, projectId: string) {
     bindMembers(sources: LaunchOptions) { Object.assign(options, sources); },
   } as unknown as SpritesService;
   t.after(() => sprites.operations.close());
-  return { sprites, state: sprite.state };
+  return { sprites, state: sprite.state, streams: sprite.streams, commands: sprite.commands };
 }
 
-export async function relayFixture(t: TestContext) {
+export async function relayFixture(t: TestContext, options: { setup?: true; mixed?: true } = {}) {
   const f = schedulerFixture();
   t.after(() => f.close());
   const project = f.config.projects[0]!, root = f.config.teams!.workspaceDir;
-  const { sprites, state } = await relaySprites(t, project.id);
+  const { sprites, state, streams, commands } = await relaySprites(t, project.id);
   const lineup = teamLineupSchema.parse({
     coordinator, integrator: coordinator,
     implementers: [{ id: "worker", label: "Worker", provider: "claude", model: "claude-sonnet", tier: "light", effort: "high" }],
     reviewer: { id: "reviewer", label: "Reviewer", provider: "antigravity", model: "gemini-pro", tier: "strong", effort: "high" },
   });
   f.config.agents = { claude: { command: "claude", args: ["--print"] }, antigravity: { command: "agy", args: [] } };
+  if (options.mixed) {
+    sprites.config.members!.roles.push("intent-checker");
+    lineup.implementers.push({ id: "sol", label: "Sol", provider: "codex", model: "gpt-6.2-sol", tier: "light", effort: "high" });
+    f.config.agents.codex = { command: "codex", args: [] };
+  }
+  const setup = options.setup ? { command: "npm", args: ["ci", "--ignore-scripts"] } : undefined;
+  const imageSetup = options.setup ? { command: "sh", args: ["-ec", "npm ci --ignore-scripts && npm rebuild node-pty --nodedir=/usr/local"] } : undefined;
+  if (imageSetup) sprites.config.members!.setup = { [project.id]: imageSetup };
   f.config.sprites = sprites.config;
   f.config.teams = { ...f.config.teams!, lineup, storageFloor: { inodes: 0, bytes: 0 } };
   project.source = { mode: "github", repository: "example/engine", baseBranch: "main" };
   f.config.source = { remoteOverrides: { [project.id]: project.path } };
   project.autonomy = "autonomous";
-  project.team = teamProjectSchema.parse({ checks: [command],
-    objective: { prompts: "on", register: "on", intentCheck: "off", evaluator: "off" } });
+  project.team = teamProjectSchema.parse({ checks: [command], setup,
+    objective: { prompts: "on", register: "on", ...(!options.mixed && { intentCheck: "off" }), evaluator: "off" } });
   const { checks: configured, objective } = project.team;
   const { mode: autonomy } = startMode(project, lineup);
   assert.equal(autonomy, "autonomous");
@@ -96,9 +105,8 @@ export async function relayFixture(t: TestContext) {
   const openTeam = () => f.openTeam({ sprites });
   const source = new ProjectSourceService(f.config, { running: async () => true });
   const readPins = pinReaderOf(source, () => undefined);
-  const date = now();
   const git = (cwd: string, ...args: string[]) => execFileSync("git", teamGitArgs(cwd, args), { cwd, encoding: "utf8",
-    env: teamGitEnvironment({ GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date }) }).trim();
+    env: teamGitEnvironment() }).trim();
   const commit = (cwd: string, value: number) => {
     writeFileSync(join(cwd, "engine.txt"), String(value));
     git(cwd, "add", ".");
@@ -113,7 +121,7 @@ export async function relayFixture(t: TestContext) {
   writeFileSync(join(project.path, "inputs.json"), JSON.stringify({ weight: 1 }));
   const initial = commit(project.path, 125);
   assert.equal((await source.refresh(project.id)).mirrorHead, initial);
-  const image = await goldenImage(sprites, project.id, { baseCommit: initial, cwd: project.path }, () => {});
+  const image = await goldenImage(sprites, project.id, { baseCommit: initial, cwd: project.path }, () => {}, undefined, imageSetup);
   assert.equal(image.status, "ready");
 
   async function makeGoal() {
@@ -138,7 +146,7 @@ export async function relayFixture(t: TestContext) {
     return { goal, objectiveRecord: record.record };
   }
 
-  async function reviewed(owner: Awaited<ReturnType<typeof makeGoal>>, value: number, profile?: RelayProfile, parent?: Stored) {
+  async function reviewed(owner: Awaited<ReturnType<typeof makeGoal>>, value: number | undefined, profile?: RelayProfile, parent?: Stored) {
     const { goal } = owner, cycle = goal.cycles.length + 1;
     const id = randomUUID(), branch = "infinite/team-engine-" + id.slice(0, 8), createdAt = now();
     const prepared = parent
@@ -165,15 +173,29 @@ export async function relayFixture(t: TestContext) {
     manager.goalCriteriaPlan = { objectiveVersion: pinned.digest.version };
     validateGoalTaskCriterionRefs([plan], manager.goalCriteriaPlan, context.record);
     manager.report = { kind: "plan", summary: "Tune the engine", tasks: [plan] };
+    const checker = options.mixed ? await member("intent-checker", lineup.reviewer, baseCommit) : undefined;
+    if (checker) {
+      checker.report = { kind: "intent-check", summary: "Check the plan.", items: cycle === 1 ? [{
+        dimension: "strategy", disposition: "assume", criticality: "plan", why: "Advisory only.",
+        assumption: { statement: "Private prior strategy", refutedBy: "Another plan works", test: { kind: "owner" } },
+      }] : [] };
+      const applied = applyIntentReport(owner.objectiveRecord, checker.report, { runId: id, revision: 1,
+        checkerMemberId: checker.memberId, decisionId: randomUUID(), mode: autonomy, goal: true, configured, at: now() });
+      assert.equal(applied.added.assumptions.length, cycle === 1 ? 1 : 0);
+      owner.objectiveRecord = applied.record;
+    }
     const writer = await member("implementer", lineup.implementers[0]!, baseCommit);
     writer.taskId = plan.id;
-    const change = commit(writer.cwd, value);
-    writer.report = { kind: "result", summary: "Updated the engine" };
-    git(cwd, "fetch", "--no-tags", "--", writer.cwd, change);
-    git(cwd, "cherry-pick", change);
+    const change = value === undefined ? undefined : commit(writer.cwd, value);
+    writer.report = { kind: "result", summary: change ? "Updated the engine" : "Checked the engine without edits" };
+    if (change) {
+      git(cwd, "fetch", "--no-tags", "--", writer.cwd, change);
+      git(cwd, "cherry-pick", change);
+    }
     const head = git(cwd, "rev-parse", "HEAD");
     const { changes, changedPaths } = await collectIntegrationData(prepared, writer, change, head, { hasTask: true, at: now() });
-    assert.ok(changes && changedPaths);
+    if (change) assert.ok(changes && changedPaths);
+    else assert.equal(head, baseCommit);
     const run: TeamRun = { ...prepared, id, projectId: project.id, provider: lineup.coordinator.provider, lineup, autonomy,
       title: goal.title + " · " + cycle, objective: goal.objective, parallelism: goal.parallelism, parallelismCeiling: 4,
       linearTracking: false, revision: 1, round: 0, status: "verifying", createdAt, updatedAt: now(), goal: context,
@@ -187,11 +209,22 @@ export async function relayFixture(t: TestContext) {
       deliveryReviewLineage: advanceDeliveryReviewLineage(lineage, {
         headBefore: baseCommit, headAfter: head, contributorFamilies: workspaceContributorFamilies(run, writer),
       }), ...(profile && { relayProfileDigest: relayProfileDigest(profile) }) };
+    if (checker) {
+      run.members.splice(1, 0, checker);
+      stored.intentCheck = { planMemberId: manager.memberId, checkerMemberId: checker.memberId, revision: 1, status: "done", failures: 0 };
+    }
     state.execStdout = ({ argv }) => argv.includes("rev-parse") ? head + "\n" : "";
     state.streamOutput = ({ argv }) => argv.includes("measure.mjs")
       ? { stdout: execFileSync(process.execPath, command.args, { cwd, encoding: "utf8" }) } : {};
     const session = await sprites.checks.open({ checkId: randomUUID(), runId: run.id, projectId: run.projectId, commit: head,
-      cwd, commands: configured, assertPath: () => {}, signal: new AbortController().signal });
+      cwd, commands: setup ? [setup, ...configured] : configured, imageSetup, assertPath: () => {}, signal: new AbortController().signal });
+    if (setup) {
+      const startedAt = now();
+      const result = await session.run({ command: setup, phase: "setup", context: "setup" }, 30000);
+      assert.equal(result.status, "passed");
+      run.checks.push({ command: setup, phase: "setup", startedAt, finishedAt: now(), receiptId: session.receipt.id,
+        revision: run.revision, round: run.round, status: result.status, exitCode: result.exitCode, headCommit: head, output: result.output });
+    }
     const scanner = metricObserver(), startedAt = now();
     const result = await session.run({ command, context: "verification" }, 30000, scanner.push);
     const finishedAt = now();
@@ -202,7 +235,7 @@ export async function relayFixture(t: TestContext) {
     run.checkReceipts = [{ ...receipt, revision: run.revision, round: run.round }];
     run.checks.push({ command, startedAt, finishedAt, receiptId: receipt.id, revision: run.revision, round: run.round,
       status: result.status, exitCode: result.exitCode, headCommit: head, output: result.output });
-    scanner.record(stored, run.checks[0]!);
+    scanner.record(stored, run.checks.at(-1)!);
     stored.checkHead = head;
     const reviewer = await member("reviewer", lineup.reviewer, head);
     reviewer.report = { kind: "review", verdict: "approved", summary: "Reviewed" };
@@ -213,7 +246,7 @@ export async function relayFixture(t: TestContext) {
     run.updatedAt = now();
     const register = new TeamRegister({ holder: () => stored, configured: () => configured, workspace: () => cwd,
       enqueue: async (_, work) => work(), save: () => f.writeRecord("team", run.id, stored), event: () => {}, prefix: () => undefined, now });
-    register.goals = goalRecordPort(() => owner, () => assert.fail("This goal has no assumptions to update"));
+    register.goals = goalRecordPort(() => owner, () => assert.fail("This goal has no host-tested assumptions to update"));
     register.markReviewed(stored);
     register.drain();
     await register.idle();
@@ -224,8 +257,9 @@ export async function relayFixture(t: TestContext) {
     return f.readRecord<Stored>("team", run.id);
   }
 
-  const first = await reviewed(await makeGoal(), 120);
-  const second = await reviewed(await makeGoal(), 120);
+  const calibrationOwner = await makeGoal();
+  const first = await reviewed(calibrationOwner, 120);
+  const second = await reviewed(calibrationOwner, undefined, undefined, first);
   const baseline = first.run.headCommit!;
   assert.equal(second.run.headCommit, baseline);
   git(project.path, "fetch", "--no-tags", "--", first.run.workspace, baseline);
@@ -244,7 +278,7 @@ export async function relayFixture(t: TestContext) {
   const records = [first, second, older, current];
   const isolation = { config: f.config, sprites, projectContexts, history: [older, current], projectId: project.id, lineup: owner.goal.lineup };
   const input: RelayEvidenceInput = { goal: owner.goal, objective: owner.objectiveRecord, configured, cycle: 3, requestId: randomUUID(),
-    parentRunId: current.run.id, baseCommit: current.run.headCommit, policy, lookup: id => records.find(item => item.run.id === id), used: false,
+    parentRunId: current.run.id, baseCommit: current.run.headCommit, policy, setup, lookup: id => records.find(item => item.run.id === id), used: false,
     capabilities: { ...goalRelayIsolation(isolation), pendingPermission: false, repair: false, experiment: false } };
-  return { f, openTeam, sprites, projectContexts, source, readPins, owner, profile, first, second, older, current, records, input, isolation };
+  return { f, openTeam, sprites, streams, commands, state, projectContexts, source, readPins, owner, profile, calibrationOwner, first, second, older, current, records, input, isolation };
 }

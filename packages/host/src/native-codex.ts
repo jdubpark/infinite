@@ -7,7 +7,7 @@ import { normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocket, WebSocketServer } from "ws";
 import type { Signal } from "@infinite/attention";
-import type { AgentProfile, InputControl } from "./types.js";
+import { TURN_INTERRUPTED_MESSAGE, type AgentProfile, type InputControl } from "./types.js";
 import { NATIVE_MAX_BUFFERED, NATIVE_MAX_MESSAGE } from "./native-transport.js";
 import {
   CODEX_ENVIRONMENT_STATE_FILE,
@@ -702,7 +702,7 @@ export async function startNativeCodex(options: {
               if (message.method === "item/completed") { const item = nativeItemMessage(message.params?.item); if (item) options.onMessage?.(item); }
               if (message.method === "turn/completed" && message.params?.turn?.status === "failed" && message.params.turn.error?.codexErrorInfo === "usageLimitExceeded")
                 options.onSignal({ kind: "provider-limit", limit: "usage", confidence: "corroborated", message: "Codex reported usageLimitExceeded" });
-              if (message.method === "turn/completed") options.onSignal({ kind: "turn-end", message: message.params?.turn?.status === "interrupted" ? "Turn interrupted" : lastMessage, failed: message.params?.turn?.status === "failed" });
+              if (message.method === "turn/completed") options.onSignal({ kind: "turn-end", message: message.params?.turn?.status === "interrupted" ? TURN_INTERRUPTED_MESSAGE : lastMessage, failed: message.params?.turn?.status === "failed" });
             }
             const req = message.id === undefined ? undefined : pending.get(message.id);
             if (message.id !== undefined && !message.method) pending.delete(message.id);

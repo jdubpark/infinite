@@ -331,6 +331,14 @@ Agent state is carried by shape and colour together: filled disc for working, ha
 
 Every region keeps its size. A blank slot keeps its space, rows keep their order between polls, and graph nodes keep their position when only state changes. A stale feed dims the canvas and fills a status slot that is always present.
 
+## App icon and mark
+
+The mark is an infinity loop left open at its upper right, with a live dot in the opening. The loop stands for a session that persists, and the dot for the process still running in it. The dot uses a green from the working family. Amber stays reserved for "needs you".
+
+App icons show a paper loop and a mint dot (`#8fe3b5`) on forest. The splash screen shows the mark on the paper sheet. Android's themed icon and the notification icon are white silhouettes. Favicons, notifications, and Mac icons of 32 points or less use a heavier cut with a wider opening.
+
+`scripts/brand-icons.swift` draws every size from one geometry. Change the mark there and run `swift scripts/brand-icons.swift` on a Mac.
+
 ## Do's and Don'ts
 
 ### Do:

@@ -24,6 +24,7 @@ import { useClock } from "../../api/useClock";
 import { FeedComposeModal } from "./FeedComposeModal";
 import type { FeedDecisionAnswerPayload } from "./FeedDecisionCard";
 import { FeedOpportunities } from "./FeedOpportunities";
+import { FeedSpaces } from "./FeedSpaces";
 import {
   BellIcon,
   ComposeIcon,
@@ -53,8 +54,9 @@ import { TweetCard } from "./TweetCard";
 import { useFeedTimeline } from "./useFeed";
 import { useProfileActions, useReceiptNotice } from "./useFeedShared";
 
-const HOME_TABS: { key: FeedTab | "opportunities"; label: string }[] = [
+const HOME_TABS: { key: FeedTab | "opportunities" | "spaces"; label: string }[] = [
   { key: "for-you", label: "For You" },
+  { key: "spaces", label: "Spaces" },
   { key: "opportunities", label: "Opportunities" },
   { key: "following", label: "Following" },
   { key: "fights", label: "Debates" },
@@ -86,7 +88,7 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
   const tabsRef = useRef<ScrollView>(null);
 
   const [tab, setTab] = useState<FeedTab>("for-you");
-  const [showOpportunities, setShowOpportunities] = useState(false);
+  const [specialTab, setSpecialTab] = useState<"opportunities" | "spaces" | null>(null);
   const [composeOpen, setComposeOpen] = useState(false);
   const [replyTarget, setReplyTarget] = useState<FeedPostView | null>(null);
   const [quoteTarget, setQuoteTarget] = useState<FeedPostView | null>(null);
@@ -355,7 +357,7 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
             contentContainerStyle={s.tabs}
           >
             {HOME_TABS.map((item, index) => {
-              const active = item.key === (showOpportunities ? "opportunities" : tab);
+              const active = item.key === (specialTab ?? tab);
               return (
                 <Pressable
                   key={item.key}
@@ -363,8 +365,11 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
                   accessibilityState={{ selected: active }}
                   accessibilityLabel={item.label}
                   onPress={() => {
-                    setShowOpportunities(item.key === "opportunities");
-                    if (item.key !== "opportunities") setTab(item.key);
+                    if (item.key === "opportunities" || item.key === "spaces") setSpecialTab(item.key);
+                    else {
+                      setSpecialTab(null);
+                      setTab(item.key);
+                    }
                     if (index < HOME_TABS.length / 2) tabsRef.current?.scrollTo({ x: 0, animated: true });
                     else tabsRef.current?.scrollToEnd({ animated: true });
                   }}
@@ -391,7 +396,7 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
                 Spend fuse held: {feed.engine.fuseReason}
               </Text>
             </View>
-          ) : showOpportunities ? null : feed.stale || !feed.online ? (
+          ) : specialTab ? null : feed.stale || !feed.online ? (
             <View style={s.statusBanner}>
               <Text style={s.offlineText}>Offline. Showing last loaded posts.</Text>
             </View>
@@ -411,7 +416,7 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
           <ReceiptBanner text={receipt.text} onDismiss={receipt.clear} />
 
           <View style={s.listWrap}>
-            {!showOpportunities && feed.newPosts.count > 0 ? (
+            {!specialTab && feed.newPosts.count > 0 ? (
               <View style={s.newPillWrap} pointerEvents="box-none">
                 <Pressable
                   accessibilityRole="button"
@@ -438,7 +443,14 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
               </View>
             ) : null}
 
-            {showOpportunities ? (
+            {specialTab === "spaces" ? (
+              <FeedSpaces
+                key={JSON.stringify([machine, connection.url, connection.relay?.machineId])}
+                connection={connection}
+                feed={feed}
+                focused={focused && !arenaOpen && !composeOpen}
+              />
+            ) : specialTab === "opportunities" ? (
               <FeedOpportunities
                 key={machine}
                 connection={connection}
@@ -541,7 +553,7 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
             )}
           </View>
 
-          {!showOpportunities && feed.role !== undefined && feed.role !== "viewer" ? (
+          {!specialTab && feed.role !== undefined && feed.role !== "viewer" ? (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="Compose post"

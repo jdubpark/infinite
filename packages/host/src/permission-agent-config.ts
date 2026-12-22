@@ -15,7 +15,7 @@ const reviewerIsolation = z.strictObject({
 export type ReviewerIsolationConfig = z.infer<typeof reviewerIsolation>;
 
 const decisionReview = z.strictObject({
-  mode: z.literal("pilot"),
+  mode: z.enum(["pilot", "live"]),
   googleKeyFile: absolutePath,
   jevKeyFile: absolutePath,
 }).refine(value => value.googleKeyFile !== value.jevKeyFile && dirname(value.googleKeyFile) === dirname(value.jevKeyFile),
@@ -51,7 +51,7 @@ export const permissionAgentConfigSchema = z.object({
     context.addIssue({ code: "custom", path: ["nanocode"], message: "A strong Nanocode profile requires permissionAgent.nanocode" });
   }
   if (block.decisionReview && (!block.strong?.some(profile => profile.provider === "claude") || !block.strong.some(profile => profile.provider === "nanocode"))) {
-    context.addIssue({ code: "custom", path: ["decisionReview"], message: "The decision pilot requires strong Claude and Nanocode reviewers" });
+    context.addIssue({ code: "custom", path: ["decisionReview"], message: "Decision review requires strong Claude and Nanocode reviewers" });
   }
   const ids = new Set<string>();
   for (const [index, profile] of (block.strong ?? []).entries()) {

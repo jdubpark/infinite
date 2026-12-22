@@ -620,6 +620,11 @@ export class FeedStore {
       .map(row => readProfile(db, row)));
   }
 
+  discussionProfiles(): FeedProfile[] {
+    return this.read(db => db.all<ProfileRow>("SELECT * FROM feed_profiles WHERE origin='swarm-persona' AND muted=0 AND paused=0")
+      .map(row => readProfile(db, row)).filter(profile => !["paused", "stopped", "fault"].includes(profile.status)));
+  }
+
   setProfileFlags(id: string, flags: ProfileFlags): FeedProfile {
     return this.write(tx => {
       const current = byId(tx, id);

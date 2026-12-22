@@ -27,9 +27,17 @@ export function QueueSessionAnswer({ connection, decision, permitted, online, on
   const inFlight = useRef(false);
   const generation = useRef(0);
   const control = useSessionControl(connection, id);
+  const seen = useRef<Prompt | undefined>(undefined);
+  const answered = useRef<Prompt | undefined>(undefined);
+  const [seenChange, setSeenChange] = useState(false);
+  const observe = (read: SessionDetail) => {
+    seen.current = read.attention.state === "needs-you" ? read.attention.prompt : undefined;
+    if (answered.current && !samePrompt(answered.current, seen.current)) setSeenChange(true);
+    return read;
+  };
   const poll = usePoll(async () => {
     const revision = control.generation();
-    const session = await api<SessionDetail>(connection, `/sessions/${id}`);
+    const session = observe(await api<SessionDetail>(connection, `/sessions/${id}`));
     return { session, revision };
   }, QUEUE_SESSION_POLL_MS, [connection, id]);
   useControlSync(control, poll.data, poll.stale);
@@ -45,10 +53,8 @@ export function QueueSessionAnswer({ connection, decision, permitted, online, on
   const handlers = useRef({ onClosed, onSending });
   useEffect(() => { handlers.current = { onClosed, onSending }; });
   const unconfirmed = answering.status.kind === "error" && answering.status.retry;
-  const live = session?.attention.state === "needs-you" ? session.attention.prompt : undefined;
-  const stale = unconfirmed && sentFor !== undefined &&
-    (!samePrompt(sentFor, decision.prompt) || (live !== undefined && !samePrompt(sentFor, live)));
-  useEffect(() => { handlers.current.onSending(sending || (unconfirmed && !stale)); }, [sending, unconfirmed, stale]);
+  const stale = unconfirmed && sentFor !== undefined && (seenChange || !samePrompt(sentFor, decision.prompt));
+  useEffect(() => { handlers.current.onSending(!stale && (sending || unconfirmed)); }, [sending, unconfirmed, stale]);
   useEffect(() => () => handlers.current.onSending(false), []);
   useEffect(() => {
     if (!sent || closed.current) return;
@@ -59,6 +65,7 @@ export function QueueSessionAnswer({ connection, decision, permitted, online, on
 
   const step = controlStep({ requiresControl, hasLease: Boolean(control.lease), holderLabel: control.holder?.label });
   const choices = permissionChoices(decision.prompt);
+  const live = session?.attention.state === "needs-you" ? session.attention.prompt : undefined;
   const current = samePrompt(decision.prompt, live);
   const available = permitted && online && focused && poll.online && running && current && !answering.forbidden;
   const canClaim = step.kind === "take" && !step.takeover;
@@ -71,8 +78,9 @@ export function QueueSessionAnswer({ connection, decision, permitted, online, on
     return () => { invalidate(); unsubscribe(); };
   }, [connection, decision.key, shown, available, stale]);
 
-  async function submit(option?: number, text?: string, retry = false) {
-    if (!enabled || !inForeground() || inFlight.current || (unconfirmed && !retry)) return;
+  async function submit(option?: number, text?: string, retry = false): Promise<void> {
+    const asked = retry ? sentFor : decision.prompt;
+    if (!asked || !enabled || !inForeground() || inFlight.current || (unconfirmed && !retry)) return;
     const attempt = generation.current;
     inFlight.current = true;
     setWarning("");
@@ -84,27 +92,29 @@ export function QueueSessionAnswer({ connection, decision, permitted, online, on
         if (!acquired || generation.current !== attempt) return;
       }
       const [fresh, me] = await Promise.all([
-        api<SessionDetail>(connection, `/sessions/${id}`),
+        api<SessionDetail>(connection, `/sessions/${id}`).then(observe),
         api<Me>(connection, "/me"),
       ]);
       if (generation.current !== attempt || !inForeground()) return;
       const held = acquired ?? control.leaseId();
-      if (me.capabilities?.answer === false || (me.role !== "owner" && (me.role !== "controller" || ownerPrompt(decision.prompt)))) {
+      if (me.capabilities?.answer === false || (me.role !== "owner" && (me.role !== "controller" || ownerPrompt(asked)))) {
         setWarning("Your access changed. No answer was sent.");
         return;
       }
       if (fresh.status !== "running" || fresh.id !== id ||
           (requiresControl && (!held || fresh.control?.id !== held || control.leaseId() !== held)) ||
           (fresh.capabilities?.inputControl === 1 && !fresh.managedBy) !== requiresControl ||
-          fresh.attention.state !== "needs-you" ||
-          !samePrompt(decision.prompt, fresh.attention.prompt)) {
+          fresh.attention.state !== "needs-you" || !samePrompt(asked, fresh.attention.prompt) ||
+          !samePrompt(asked, seen.current) || !samePrompt(asked, confirmed.current?.prompt)) {
         setWarning("The request or control changed. No answer was sent.");
         return;
       }
       setChecking(false);
       if (retry) await answering.retry();
       else {
-        setSentFor(decision.prompt);
+        answered.current = asked;
+        setSentFor(asked);
+        setSeenChange(false);
         await answering.answer(option, text);
       }
     } catch {

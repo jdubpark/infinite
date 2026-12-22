@@ -27,6 +27,7 @@ type Mutation = { path: string; body: Record<string, unknown>; lease?: string };
 function host() {
   return {
     prompt: prompt as Prompt | undefined,
+    queuePrompt: undefined as Prompt | undefined,
     role: "owner" as "owner" | "controller",
     queueUnavailable: false,
     holder: null as ControlLease | null,
@@ -122,7 +123,7 @@ test("a request is the same only when its identity, text, destructive flag and e
     { options: [yes, { ...always, label: "Yes, and don’t ask again for: rm *" }, no] },
     { options: [yes, { ...always, role: "accept" as const }, no] },
     { kind: "menu" as const }, { title: "Proceed?" }, { detail: "python3 other.py" },
-    { source: "hook" as const }, { destructive: { pattern: "git-reset-hard" } },
+    { source: "hook" as const }, { destructive: { pattern: "git-reset-hard" } }, { options: [yes, { ...always, index: 5 }, no] },
   ]) assert.equal(samePrompt(prompt, { ...prompt, ...change } as Prompt), false, JSON.stringify(change));
 });
 
@@ -150,7 +151,7 @@ describe("phone queue permission answers", () => {
         const first = { key: "team:t:1", kind: "team", revision: 1, since, origin: { id: "t", title: "Older team" },
           decision: { id: "1", question: "Ready?", options: ["Continue"], createdAt: since }, answerPath: "/api/teams/t/decisions/1/answer" };
         const requested = { key: `session:${sessionId}:7`, kind: "session", since, origin: { id: sessionId, title: "Check the report" },
-          prompt: machine.prompt, reviewReason: "This team reached its limit of 25 permission reviews.", answerPath: `${sessionPath}/answer` };
+          prompt: machine.queuePrompt ?? machine.prompt, reviewReason: "This team reached its limit of 25 permission reviews.", answerPath: `${sessionPath}/answer` };
         return reply({ decisions: machine.prompt ? [first, requested] : [first] });
       }
       if (request.method() === "GET" && path === sessionPath) {
@@ -352,31 +353,48 @@ describe("phone queue permission answers", () => {
     } finally { await page.close(); }
   });
 
-  for (const [change, tap, changed, queueOffline] of [
-    ["its options in the queue", "Reject", reordered, false],
-    ["only its destructive flag, seen by the session read alone", "Approve once", { ...prompt, destructive: { pattern: "git-reset-hard" } }, true],
-  ] as [string, string, Prompt, boolean][]) {
-    test(`an unconfirmed answer whose request changed ${change} offers no retry and frees the queue`, async () => {
-      const machine = host();
-      machine.loseAnswerReply = true;
-      const { page, errors } = await open(machine, true);
-      try {
-        await action(page, tap).click();
-        await action(page, "Retry").waitFor();
-        await waitForWrite(machine, 3);
-        assert.equal(await action(page, "Previous").isDisabled(), true);
-        machine.queueUnavailable = queueOffline;
-        machine.prompt = changed;
-        await page.getByText("The request changed after your answer. Open the session to check whether it arrived.").waitFor();
-        assert.equal(await action(page, "Retry").count(), 0);
-        assert.equal(await page.getByText(/Retry sends the original answer/).count(), 0);
-        assert.equal(await action(page, "Approve once").isDisabled(), true);
-        await action(page, "Previous").click({ trial: true });
-        assert.deepEqual(actions(machine), ["claim", "answer", "release"]);
-        assert.deepEqual(errors, []);
-      } finally { await page.close(); }
-    });
-  }
+  test("an unconfirmed answer whose options changed in the queue offers no retry and frees the queue", async () => {
+    const machine = host();
+    machine.loseAnswerReply = true;
+    const { page, errors } = await open(machine, true);
+    try {
+      await action(page, "Reject").click();
+      await action(page, "Retry").waitFor();
+      await waitForWrite(machine, 3);
+      assert.equal(await action(page, "Previous").isDisabled(), true);
+      machine.queuePrompt = { ...prompt, options: reordered.options };
+      await page.getByText("The request changed after your answer. Open the session to check whether it arrived.").waitFor();
+      assert.equal(await action(page, "Retry").count(), 0);
+      assert.equal(await page.getByText(/Retry sends the original answer/).count(), 0);
+      assert.equal(await action(page, "Approve once").isDisabled(), true);
+      await action(page, "Previous").click({ trial: true });
+      assert.deepEqual(actions(machine), ["claim", "answer", "release"]);
+      assert.deepEqual(errors, []);
+    } finally { await page.close(); }
+  });
+
+  test("a retry in flight is dropped and the queue freed when a session read shows the request turned destructive", async () => {
+    const machine = host(), claim = deferred();
+    machine.loseAnswerReply = true;
+    const { page, errors } = await open(machine, true);
+    try {
+      await action(page, "Approve once").click();
+      await action(page, "Retry").waitFor();
+      await waitForWrite(machine, 3);
+      machine.holdClaim = claim.wait;
+      await action(page, "Retry").click();
+      await waitForWrite(machine, 4);
+      machine.queueUnavailable = true;
+      machine.prompt = { ...prompt, destructive: { pattern: "git-reset-hard" } };
+      await page.getByText("The request changed after your answer. Open the session to check whether it arrived.").waitFor();
+      assert.equal(await action(page, "Retry").count(), 0);
+      await action(page, "Previous").click({ trial: true });
+      claim.release();
+      await waitForWrite(machine, 5);
+      assert.deepEqual(actions(machine), ["claim", "answer", "release", "claim", "release"]);
+      assert.deepEqual(errors, []);
+    } finally { await page.close(); }
+  });
 
   test("a request taller than the terminal shows three lines and is answered with one tap", async () => {
     const machine = host();

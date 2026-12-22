@@ -4,7 +4,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { autonomyOf, enrollmentAutonomy } from "../packages/host/src/autonomy.js";
+import { autonomyOf } from "../packages/host/src/autonomy.js";
 import { readConfig } from "../packages/host/src/config.js";
 import { RoutineService } from "../packages/host/src/routines.js";
 import type { CreateRoutine } from "../packages/host/src/routine-types.js";
@@ -26,13 +26,6 @@ test("a missing or unknown pin reads as supervised", () => {
   assert.equal(autonomyOf({ autonomy: "auto" }), "supervised");
   assert.equal(autonomyOf({ autonomy: "Autonomous" }), "supervised");
   assert.equal(autonomyOf({ autonomy: "autonomous" }), "autonomous");
-});
-
-test("an enrollment reads its saved mode, then the host default, then autonomous", () => {
-  assert.deepEqual(enrollmentAutonomy({}, {}), { mode: "autonomous", source: "host-default" });
-  assert.deepEqual(enrollmentAutonomy({}, { autonomy: { defaultMode: "supervised" } }), { mode: "supervised", source: "host-default" });
-  assert.deepEqual(enrollmentAutonomy({ autonomy: "supervised" }, { autonomy: { defaultMode: "autonomous" } }), { mode: "supervised", source: "saved" });
-  assert.deepEqual(enrollmentAutonomy({ autonomy: "auto" }, {}), { mode: "supervised", source: "saved" });
 });
 
 function frozenAuthority(config: Config, project: Project) {

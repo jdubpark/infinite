@@ -625,10 +625,6 @@ export class SignalIndex {
     return this.lastObservedSeq;
   }
 
-  get persistedSeq(): number {
-    return this.persistedCoveredSeq;
-  }
-
   invalidate(): void {
     this.disabled = true;
   }

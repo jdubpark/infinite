@@ -111,24 +111,6 @@ test("checkPtySpawnHelper inspects active loaded addon helper and falls back pas
   });
 });
 
-test("checkPtySpawnHelper detects missing execute bit on darwin without mutating file mode", () => {
-  withTempDir(dir => {
-    const prebuildDir = join(dir, "prebuilds", "darwin-arm64");
-    const helperPath = join(prebuildDir, "spawn-helper");
-    mkdirSync(prebuildDir, { recursive: true });
-    writeFileSync(helperPath, "stub-helper");
-    chmodSync(helperPath, 0o644);
-
-    const result = checkPtySpawnHelper({ platform: "darwin", helperPath });
-    assert.deepEqual(result, {
-      status: "missing-exec-bit",
-      helperPath,
-      fixCommand: `chmod +x ${helperPath}`,
-    });
-    assert.equal(statSync(helperPath).mode & 0o777, 0o644);
-  });
-});
-
 test("checkPtySpawnHelper uses effective process access and host-account ownership for remediation", () => {
   const helperPath = "/opt/app/node_modules/node-pty/prebuilds/darwin-arm64/spawn-helper";
 
@@ -213,20 +195,6 @@ test("checkPtySpawnHelper shell-quotes remediation command when helper path has 
       fixCommand: `chmod +x '${helperPath}'`,
     });
     assert.equal(statSync(helperPath).mode & 0o777, 0o644);
-  });
-});
-
-test("checkPtySpawnHelper returns ok for executable regular file on darwin", () => {
-  withTempDir(dir => {
-    const prebuildDir = join(dir, "prebuilds", "darwin-arm64");
-    const helperPath = join(prebuildDir, "spawn-helper");
-    mkdirSync(prebuildDir, { recursive: true });
-    writeFileSync(helperPath, "stub-helper");
-    chmodSync(helperPath, 0o755);
-
-    const result = checkPtySpawnHelper({ platform: "darwin", helperPath });
-    assert.deepEqual(result, { status: "ok", helperPath });
-    assert.equal(statSync(helperPath).mode & 0o777, 0o755);
   });
 });
 

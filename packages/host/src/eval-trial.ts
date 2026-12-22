@@ -14,7 +14,7 @@ import type { GraderDir } from "./eval-grader.js";
 import { COMMIT_ID } from "./outcome-hold.js";
 import { isTestPath } from "./task-features.js";
 
-export const TRIAL_BUNDLE_MAX_BYTES = 1_073_741_824, GRADE_ROUNDS = 2, DIFF_OUTPUT_MAX = 65_536;
+export const TRIAL_BUNDLE_MAX_BYTES = 1_073_741_824, GRADE_ROUNDS = 2;
 
 export type TrialContext = ValidateContext & {
   trialId: string; identity: EvalIdentity; evalUid: number; probe: EvalProbe;

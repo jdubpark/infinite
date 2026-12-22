@@ -2,18 +2,13 @@ import type { Diagram, DiagramDirection, DiagramEdge, DiagramEdgeStyle, DiagramG
 
 export const NODE_W = 132, NODE_H = 44, LAYER_GAP = 56, NODE_GAP = 18, GROUP_PAD = 14;
 export const COLLAPSED_GROUP_PREFIX = "collapsed:";
-export const defaultLayoutOptions: LayoutOptions = { nodeWidth: 150, nodeHeight: 44, gapX: 48, gapY: 28, groupPadding: 12 };
 export const groupLabelHeadroom = 16;
 
 const MARGIN = 16;
 const LABEL_CHARS = 18;
 const SELF_LOOP_SIZE = 24;
 
-export interface LayoutOptions { nodeWidth: number; nodeHeight: number; gapX: number; gapY: number; groupPadding: number }
-export interface LayoutNode { id: string; x: number; y: number; width: number; height: number; layer: number }
-export interface LayoutEdge { from: string; to: string; label: string | null; points: { x: number; y: number }[]; back: boolean }
-export interface LayoutGroup { id: string; label: string; x: number; y: number; width: number; height: number }
-export interface GraphLayout { width: number; height: number; nodes: LayoutNode[]; edges: LayoutEdge[]; groups: LayoutGroup[] }
+interface LayoutOptions { nodeWidth: number; nodeHeight: number; gapX: number; gapY: number; groupPadding: number }
 
 export interface DiagramLayout {
   width: number; height: number;
@@ -522,18 +517,17 @@ function layoutSequence(sequence: NonNullable<Diagram["sequence"]>): DiagramLayo
 
 export function layoutDiagram(
   diagram: Pick<Diagram, "direction" | "nodes" | "edges" | "groups" | "sequence">,
-  options: Partial<LayoutOptions> = {},
 ): DiagramLayout {
   const normalized = normalizeDiagram(diagram);
   if (normalized.sequence) return layoutSequence(normalized.sequence);
 
   const lr = normalized.direction === "LR";
   const resolved: LayoutOptions = {
-    nodeWidth: options.nodeWidth ?? NODE_W,
-    nodeHeight: options.nodeHeight ?? NODE_H,
-    gapX: options.gapX ?? (lr ? LAYER_GAP : NODE_GAP),
-    gapY: options.gapY ?? (lr ? NODE_GAP : LAYER_GAP),
-    groupPadding: options.groupPadding ?? GROUP_PAD,
+    nodeWidth: NODE_W,
+    nodeHeight: NODE_H,
+    gapX: lr ? LAYER_GAP : NODE_GAP,
+    gapY: lr ? NODE_GAP : LAYER_GAP,
+    groupPadding: GROUP_PAD,
   };
   const core = computeLayeredCore(normalized, resolved);
 
@@ -574,29 +568,5 @@ export function layoutDiagram(
     nodes: core.nodes,
     edges: layoutEdges,
     groups: core.groups,
-  };
-}
-
-export function layoutGraph(graph: LayoutGraphInput, options: Partial<LayoutOptions> = {}): GraphLayout {
-  const core = computeLayeredCore(graph, { ...defaultLayoutOptions, ...options });
-  return {
-    width: core.width,
-    height: core.height,
-    nodes: core.nodes.map(node => ({ id: node.id, x: node.x, y: node.y, width: node.w, height: node.h, layer: node.layer })),
-    groups: core.groups.map(group => ({ id: group.id, label: group.label, x: group.x, y: group.y, width: group.w, height: group.h })),
-    edges: core.edges.flatMap(edge => {
-      const source = core.byId.get(edge.from);
-      const target = core.byId.get(edge.to);
-      if (!source || !target) return [];
-      const start = edge.back ? nearPoint(source, core.lr) : farPoint(source, core.lr);
-      const end = edge.back ? farPoint(target, core.lr) : nearPoint(target, core.lr);
-      return [{
-        from: edge.from,
-        to: edge.to,
-        label: edge.label,
-        points: [{ x: start[0], y: start[1] }, { x: end[0], y: end[1] }],
-        back: edge.back,
-      }];
-    }),
   };
 }

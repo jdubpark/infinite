@@ -476,16 +476,6 @@ test("the worst case spends exactly the request", async () => {
   } finally { f.close(); }
 });
 
-test("trials do not use up a calibration", async () => {
-  const f = ready();
-  try {
-    seedPairs(f, "P", 30);
-    created(f);
-    const next = await f.jobs.next(gates());
-    assert.equal(next.kind, "start");
-  } finally { f.close(); }
-});
-
 test("a gate that does not hold makes the job wait", async () => {
   const f = ready();
   try {

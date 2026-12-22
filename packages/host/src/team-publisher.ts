@@ -21,9 +21,6 @@ export class TeamPublisher {
   constructor(private readonly host: PublisherHost) {
     this.publicationTasks = new TrackedTaskSet<Promise<void>>(() => this.host.onBackgroundTask?.());
   }
-  isPublishing(runId: string): boolean {
-    return this.publishingRuns.has(runId);
-  }
   isPublicationPending(stored: Stored): boolean {
     if (this.publishingRuns.has(stored.run.id)) return true;
     const { run } = stored, target = this.publicationTarget(stored);

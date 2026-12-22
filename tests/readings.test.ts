@@ -62,6 +62,7 @@ test("turn reading picks an agent sentence verbatim and applies the noul thresho
   try {
     const immediate = f.readings.merge([f.row]);
     assert.equal(immediate[0].attention.now, "Done.");
+    assert.equal(immediate[0].reading, undefined);
     await eventually(() => Boolean(f.readings.merge([f.row])[0].reading?.now));
     const reading = f.readings.merge([f.row])[0].reading!;
     assert.equal(reading.now?.text, candidateSentences(longMessage)[1]);
@@ -388,19 +389,6 @@ test("failures are held briefly, list merging stays synchronous, stale hashes dr
     assert.equal(restarted.merge([saved.row])[0].reading, undefined, "a different lastMessage hash drops the reading");
     saved.dispose();
   } finally { f.dispose(); }
-});
-
-test("a list row merge returns while Jev is still pending", async () => {
-  let calls = 0;
-  const pending = { systemOne: async () => { calls++; return new Promise<never>(() => {}); } } as unknown as JevTransport;
-  const f = setup({ transport: pending });
-  try {
-    await f.readings.tick();
-    await eventually(() => calls === 1);
-    const result = f.readings.merge([f.row]);
-    assert.equal(result[0].attention.now, "Done.");
-    assert.equal(result[0].reading, undefined);
-  } finally { f.readings.stop(); f.dispose(); }
 });
 
 test("an older poll result cannot replace a newer ineligible row", async () => {

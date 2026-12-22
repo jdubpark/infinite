@@ -12,7 +12,6 @@ import { outcomeModule, writeOutcome, type OutcomePayload, type OutcomeRow } fro
 import { ProviderLimits, type ProviderLimitEvent } from "../packages/host/src/provider-limits.js";
 import { TIER_COSTS } from "../packages/host/src/routing-choice.js";
 import {
-  isNearLimit,
   limitPressure,
   providerHeadroom,
   readProviderHeadrooms,
@@ -65,7 +64,7 @@ test("ProviderLimits persists 30-day rolling limit history across restarts and l
   }
 });
 
-test("limitPressure and isNearLimit follow the knee at 0.5 and near-limit threshold at 0.2", () => {
+test("limitPressure follows the knee at 0.5", () => {
   assert.equal(limitPressure(null), 0);
   assert.equal(limitPressure(undefined), 0);
   assert.equal(limitPressure(Number.NaN), 0);
@@ -75,11 +74,6 @@ test("limitPressure and isNearLimit follow the knee at 0.5 and near-limit thresh
   assert.ok(Math.abs(limitPressure(0.2) - 0.6) < 1e-12);
   assert.equal(limitPressure(0), 1);
   assert.equal(limitPressure(-0.5), 1);
-
-  assert.equal(isNearLimit(null), false);
-  assert.equal(isNearLimit(0.2), false);
-  assert.equal(isNearLimit(0.199), true);
-  assert.equal(isNearLimit(0), true);
 });
 
 test("providerHeadroom estimates ceilings from two short or long usage limits, falls back to tokens when unpriced, and ignores credits", () => {

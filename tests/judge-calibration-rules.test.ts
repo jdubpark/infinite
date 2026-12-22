@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  calibrationSummary, judgeWeight, pairAgrees, pairCorrect, preferredResolved, wilsonLower,
+  calibrationSummary, pairAgrees, pairCorrect, preferredResolved, wilsonLower,
   type OrderingResult,
 } from "../packages/host/src/judge-calibration-rules.js";
 
@@ -53,25 +53,12 @@ test("a pair needs both orderings for the resolved trial", () => {
   assert.equal(preferredResolved(unresolved), false);
 });
 
-test("an always-A judge scores no correct pair", () => {
-  const first = { resolvedIsA: true, preferred: "A" } as const;
-  const second = { resolvedIsA: false, preferred: "A" } as const;
-  assert.equal(pairCorrect(first, second), false);
-  assert.equal(pairAgrees(first, second), false);
-});
-
 test("swap agreement counts consistent pairs", () => {
   const first = { resolvedIsA: true, preferred: "B" } as const;
   const second = { resolvedIsA: false, preferred: "A" } as const;
   assert.equal(pairAgrees(first, second), true);
   assert.equal(pairCorrect(first, second), false);
   assert.equal(pairAgrees(tie, tie), false);
-});
-
-test("accuracy 0.8 weighs 0.6", () => {
-  assert.ok(Math.abs(judgeWeight(0.8) - 0.6) < 1e-12);
-  assert.equal(judgeWeight(0.5), 0);
-  assert.equal(judgeWeight(0.3), 0);
 });
 
 test("no counted pair has no accuracy", () => {

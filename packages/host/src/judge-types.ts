@@ -62,7 +62,6 @@ export const judgementReportSchema = z.object({
   summary: z.string().trim().min(1).max(2000),
 }).strict();
 export type JudgeScores = z.infer<typeof judgeScoresSchema>;
-export type JudgementReport = z.infer<typeof judgementReportSchema>;
 export type Judgement = { preferred: "A" | "B" | "tie"; rubric: { a: JudgeScores; b: JudgeScores } };
 export const JUDGE_ENDINGS = ["judged", "no-result", "question", "blocked", "permission", "stalled", "changed", "mismatch", "timeout", "void-limit", "void-host", "void-owner"] as const;
 export type JudgeEnding = typeof JUDGE_ENDINGS[number];

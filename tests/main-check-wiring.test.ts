@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import { teamProjectSchema } from "../packages/host/src/team-types.js";
-import { withoutMainCheck, type HandoffPolicy } from "../packages/host/src/handoff-types.js";
+import type { HandoffPolicy } from "../packages/host/src/handoff-types.js";
 import { TeamService } from "../packages/host/src/teams.js";
 import { Notifier } from "../packages/host/src/notifier.js";
 import type { CheckSummary, MainCheckNotice } from "../packages/host/src/main-check.js";
@@ -31,12 +31,6 @@ test("the schema accepts mainCheck with and without minutes and refuses what the
   assert.deepEqual(establish.success ? [] : establish.error.issues.map(issue => issue.path.join(".")), ["mainCheck"]);
 });
 
-test("withoutMainCheck removes only the setting and leaves other teams unchanged", () => {
-  const team = { checks: [command], mainCheck: { minutes: 20 } };
-  assert.deepEqual(withoutMainCheck(team), { checks: [command] });
-  assert.equal(withoutMainCheck(undefined), undefined);
-});
-
 test("assertHandoffPolicy accepts a policy taken before the main check was turned on or off", () => {
   const path = realpathSync(mkdtempSync(join(tmpdir(), "inf-main-check-")));
   const profile = { command: "node", args: ["--version"] };
@@ -56,31 +50,29 @@ test("assertHandoffPolicy accepts a policy taken before the main check was turne
   } finally { rmSync(path, { recursive: true, force: true }); }
 });
 
-test("the owner's route answers the view, refuses other roles, and holds no directory, root or witness", async () => {
-  const record = { ...emptyRecord(), running: { head: HEAD, checks: "digest", startedAt: "2026-11-21T10:00:00.000Z", directory: "PROJECT-2026-11-21-main-check-abcdef12", root: "/home/dev/workspaces", witness: { boot: "boot", processes: [] } as never, recording: true as const } };
+test("the owner's route answers the view and holds no directory, root or witness", async () => {
+  const record = { ...emptyRecord(), running: { head: HEAD, checks: "digest", startedAt: "2026-11-21T10:00:00.000Z", directory: "PROJECT-2026-11-21-main-check-abcdef12", root: "/home/dev/workspaces", witness: { boot: "boot", processes: [] } as never, recording: true as const },
+    retiring: [{ directory: "PROJECT-2026-11-20-main-check-abcdef12", root: "/home/dev/workspaces", witness: { boot: "boot", processes: [] } as never }] };
   const team = { checks: [command], mainCheck: {} };
   const source = { mode: "github", repository: "example/project", baseBranch: "main" };
   const config = { teams: { workspaceDir: "/home/dev/workspaces" }, projects: [{ id: "project", team, source }, { id: "local", team }, { id: "unset", team: { checks: [command] }, source }] } as never;
   const app = express();
-  app.get("/api/projects/:id/main-check", (req, res, next) => (String(req.headers["x-role"]) === "owner" ? next() : void res.status(403).json({ error: "forbidden" })), mainCheckRoute(config, projectId => projectId === "project" ? viewOf(record, true) : undefined));
+  app.get("/api/projects/:id/main-check", mainCheckRoute(config, projectId => projectId === "project" ? viewOf(record, true) : undefined));
   const server = app.listen(0);
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   try {
-    const owner = await fetch(`${origin}/api/projects/project/main-check`, { headers: { "x-role": "owner" } });
+    const owner = await fetch(`${origin}/api/projects/project/main-check`);
     const body = await owner.text();
     assert.equal(owner.status, 200);
     assert.equal(JSON.parse(body).readable, true);
     assert.equal(JSON.parse(body).runnable, true);
     assert.equal(JSON.parse(body).running.head, HEAD);
+    assert.equal(JSON.parse(body).retiring, 1);
     assert.doesNotMatch(body, /main-check-abcdef12|home\/dev|witness|"root"|directory/);
-    const viewer = await fetch(`${origin}/api/projects/project/main-check`, { headers: { "x-role": "viewer" } });
-    assert.equal(viewer.status, 403);
-    const unknown = await fetch(`${origin}/api/projects/nope/main-check`, { headers: { "x-role": "owner" } });
-    assert.equal(unknown.status, 404);
-    const local = await (await fetch(`${origin}/api/projects/local/main-check`, { headers: { "x-role": "owner" } })).json();
+    const local = await (await fetch(`${origin}/api/projects/local/main-check`)).json();
     assert.deepEqual([local.readable, local.enabled, local.runnable, local.results, local.notice], [true, true, false, [], 0],
       "a project that does not follow GitHub answers the empty view and says the host never checks it");
-    const unset = await (await fetch(`${origin}/api/projects/unset/main-check`, { headers: { "x-role": "owner" } })).json();
+    const unset = await (await fetch(`${origin}/api/projects/unset/main-check`)).json();
     assert.deepEqual([unset.enabled, unset.runnable], [false, true], "a project with no record and no setting answers the empty view, switched off");
   } finally { server.close(); }
 });

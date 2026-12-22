@@ -9,8 +9,7 @@ const CREDENTIAL_CONTEXT = "infinite-egress/v1";
 export const SESSION_CREDENTIAL_SECONDS = 30 * 24 * 60 * 60;
 export const HOST_CREDENTIAL_SECONDS = 24 * 60 * 60;
 export const HOST_IDENTITY = { project: "_host", session: "host" } as const;
-export const EVAL_EGRESS_PROJECT = "_eval", EVAL_SETUP_EGRESS_PROJECT = "_eval-setup",
-  EVAL_SETUP_CREDENTIAL_SECONDS = 900, EVAL_PROBE_CREDENTIAL_SECONDS = 60;
+export const EVAL_EGRESS_PROJECT = "_eval";
 export const EGRESS_NO_PROXY = "localhost,127.0.0.1,::1";
 const EGRESS_ENVIRONMENT = {
   HTTPS_PROXY: "HTTPS_PROXY",

@@ -292,23 +292,14 @@ test("a finish that fails once does not stall the calibration", async () => {
   }
 });
 
-test("a pump with no calibration runs trials as before", async () => {
-  const r = makeRig({ judgements: false });
-  try {
-    const sequence = await trialSequence(r);
-    assert.deepEqual(sequence, ["stop", "clean", "scrub", "prepare", "create:replay", "stop", "clean", "scrub"]);
-  } finally {
-    r.close();
-  }
-});
-
 test("a pump with a judge configured but no calibration runs trials the same way", async () => {
   const off = makeRig({ judgements: false }), on = makeRig();
   let asked = 0;
   const next = on.judgements.next.bind(on.judgements);
   on.judgements.next = async gates => { asked += 1; return next(gates); };
   try {
-    assert.deepEqual(await trialSequence(on), await trialSequence(off));
+    for (const r of [on, off])
+      assert.deepEqual(await trialSequence(r), ["stop", "clean", "scrub", "prepare", "create:replay", "stop", "clean", "scrub"]);
     assert.equal(on.store.read(db => db.get<{ n: number }>("SELECT count(*) AS n FROM judge_judgements")?.n), 0, "no row is written");
     for (let step = 0; step < 3; step++) await on.pump.step();
     assert.equal(asked, 0, "with no calibration running the pump never asks for a judgement");
@@ -345,17 +336,6 @@ test("trials and judgements alternate", async () => {
     calibrate(r);
     await until(r, () => { exitReplays(r); return r.judge.creates.length >= 4; }, 100);
     assert.deepEqual(r.judge.creates.slice(0, 4).map(item => item.purpose), ["replay", "duel", "replay", "duel"]);
-  } finally {
-    r.close();
-  }
-});
-
-test("one kind with work runs every turn", async () => {
-  const r = makeRig();
-  try {
-    calibrate(r);
-    await until(r, () => r.judge.creates.length >= 3, 60);
-    assert.deepEqual(r.judge.creates.slice(0, 3).map(item => item.purpose), ["duel", "duel", "duel"]);
   } finally {
     r.close();
   }

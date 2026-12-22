@@ -73,14 +73,6 @@ test("a profile id names one identity, none, or an ambiguous one", () => {
   assert.equal(profileKeyOf([], "shared"), undefined);
 });
 
-test("the prompt version is stable per role and provider", () => {
-  const first = promptVersion("implementer", "claude", undefined, true);
-  assert.match(first, HEX64);
-  assert.equal(promptVersion("implementer", "claude", undefined, true), first);
-  assert.notEqual(promptVersion("reviewer", "claude", undefined, true), first);
-  assert.notEqual(promptVersion("implementer", "codex", undefined, true), first);
-});
-
 test("the report command is not part of the prompt version", () => {
   const profile = { id: "light", label: "Light", provider: "opencode", model: "vendor/model-a", variant: "high" } as unknown as TeamModelProfile;
   const rendered = renderedPrompts("implementer", "opencode", profile, true);

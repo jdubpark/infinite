@@ -89,82 +89,58 @@ test("changed project authority blocks launch and resume does not renew the appr
   } finally { service.close(); rmSync(f.root, { recursive: true, force: true }); }
 });
 
-test("outcome settings stay out of the routine approval digest", async () => {
-  const f = setup(); const service = f.createService();
-  try {
-    await service.create(f.create()); advance(30); await service.tick();
-    f.config.teams!.outcomes = { holdDays: 14, retentionDays: 365 };
-    await service.tick();
-    const active = service.list()[0]!;
-    assert.equal(active.status, "running");
-    f.config.teams!.stallMinutes = 30;
-    await service.tick();
-    assert.equal(service.list()[0]!.status, "blocked");
-  } finally { service.close(); rmSync(f.root, { recursive: true, force: true }); }
-});
-
-test("blackboard switches change the routine approval digest", async () => {
-  const f = setup(); const service = f.createService();
-  try {
-    await service.create(f.create()); advance(30); await service.tick();
-    f.config.teams!.blackboard = { tools: true };
-    await service.tick();
-    assert.equal(service.list()[0]!.status, "blocked");
-  } finally { service.close(); rmSync(f.root, { recursive: true, force: true }); }
-});
-
-test("eval settings stay out of the routine approval digest", async () => {
-  const f = setup(); const service = f.createService();
-  try {
-    await service.create(f.create()); advance(30); await service.tick();
-    f.config.projects[0]!.team!.eval = { capture: true, retentionDays: 90, mine: true, focusedTest: { command: "node", args: ["{files}", "--test-reporter-destination={report}"] }, reportFormat: "junit", gradingPaths: ["package.json"] };
-    f.config.eval = { grader: { prefix: { command: "sudo", args: ["-n", "-u", "infinite-grader", "--", "/usr/local/libexec/infinite/grader-command"] }, root: "/var/lib/infinite-grader" } };
-    await service.tick();
-    assert.equal(service.list()[0]!.status, "running");
-    f.config.projects[0]!.team!.features = { areas: [{ id: "host", paths: ["src"] }] };
-    await service.tick();
-    assert.equal(service.list()[0]!.status, "blocked");
-  } finally { service.close(); rmSync(f.root, { recursive: true, force: true }); }
-});
-
-test("the main check setting stays out of the routine approval digest", async () => {
-  const f = setup(); const service = f.createService();
-  try {
-    await service.create(f.create()); advance(30); await service.tick();
-    f.config.projects[0]!.team!.mainCheck = { minutes: 20 };
-    await service.tick();
-    assert.equal(service.list()[0]!.status, "running", "turning the main check on does not block the routine");
-  } finally { service.close(); rmSync(f.root, { recursive: true, force: true }); }
-});
-
-test("trial settings leave the routine digest alone", async () => {
-  const f = setup(); const service = f.createService();
-  try {
-    await service.create(f.create()); advance(30); await service.tick();
-    const profile = { id: "trial-a", label: "Trial A", provider: "claude" as const, model: "model", effort: "high" as const, tier: "strong" as const };
-    f.config.projects[0]!.team!.eval = { trialsPerDay: 4, trialMinutes: 60, candidateProfiles: [profile], capture: true, reportFormat: "junit", focusedTest: { command: "node", args: ["{files}", "--test-reporter-destination={report}"] } };
-    f.config.eval = { member: { prefix: { command: "sudo", args: ["-n", "-u", "infinite-eval", "--", "/usr/local/libexec/infinite/eval-command"] }, root: "/var/lib/infinite-eval", agents: { claude: { command: "claude", args: [] } } } };
-    await service.tick();
-    assert.equal(service.list()[0]!.status, "running");
-    f.config.projects[0]!.team!.features = { areas: [{ id: "host", paths: ["src"] }] };
-    await service.tick();
-    assert.equal(service.list()[0]!.status, "blocked", "the feature map still moves the digest");
-  } finally { service.close(); rmSync(f.root, { recursive: true, force: true }); }
-});
-
-test("routing settings change the approval digest, and their absence keeps it", async () => {
-  const f = setup(); const service = f.createService();
-  try {
-    await service.create(f.create()); advance(30); await service.tick();
-    assert.equal(service.list()[0]!.status, "running");
-    f.config.projects[0]!.team!.routing = undefined;
-    await service.tick();
-    assert.equal(service.list()[0]!.status, "running");
-    f.config.projects[0]!.team!.routing = { mode: "shadow" };
-    await service.tick();
-    assert.equal(service.list()[0]!.status, "blocked");
-  } finally { service.close(); rmSync(f.root, { recursive: true, force: true }); }
-});
+type DigestChange = (config: Config, team: NonNullable<Config["projects"][number]["team"]>, teams: NonNullable<Config["teams"]>) => void;
+const digestSettings: [setting: string, effect: "keeps" | "revokes", change: DigestChange, approvedUnder?: DigestChange][] = [
+  ["outcome settings", "keeps", (_config, _team, teams) => { teams.outcomes = { holdDays: 14, retentionDays: 365 }; }],
+  ["eval capture with its host grader", "keeps", (config, team) => {
+    team.eval = { capture: true, retentionDays: 90, mine: true, focusedTest: { command: "node", args: ["{files}", "--test-reporter-destination={report}"] }, reportFormat: "junit", gradingPaths: ["package.json"] };
+    config.eval = { grader: { prefix: { command: "sudo", args: ["-n", "-u", "infinite-grader", "--", "/usr/local/libexec/infinite/grader-command"] }, root: "/var/lib/infinite-grader" } };
+  }],
+  ["eval trials with their host member", "keeps", (config, team) => {
+    team.eval = { trialsPerDay: 4, trialMinutes: 60, candidateProfiles: [{ id: "trial-a", label: "Trial A", provider: "claude", model: "model", effort: "high", tier: "strong" }], capture: true, reportFormat: "junit", focusedTest: { command: "node", args: ["{files}", "--test-reporter-destination={report}"] } };
+    config.eval = { member: { prefix: { command: "sudo", args: ["-n", "-u", "infinite-eval", "--", "/usr/local/libexec/infinite/eval-command"] }, root: "/var/lib/infinite-eval", agents: { claude: { command: "claude", args: [] } } } };
+  }],
+  ["the main check", "keeps", (_config, team) => { team.mainCheck = { minutes: 20 }; }],
+  ["member traces", "keeps", (_config, _team, teams) => { teams.memberTraces = { enabled: true, memberBytes: 1000, runBytes: 5000 }; }],
+  ["an undefined routing key", "keeps", (_config, team) => { team.routing = undefined; }],
+  ["shadow routing", "revokes", (_config, team) => { team.routing = { mode: "shadow" }; }],
+  ["the stall limit", "revokes", (_config, _team, teams) => { teams.stallMinutes = 30; }],
+  ["workspace trust", "revokes", (_config, _team, teams) => { teams.trustWorkspaces = false; }],
+  ["blackboard tools", "revokes", (_config, _team, teams) => { teams.blackboard = { tools: true }; }],
+  ["the feature map", "revokes", (_config, team) => { team.features = { areas: [{ id: "host", paths: ["src"] }] }; }],
+  ["objective prompts", "revokes", (_config, team) => { team.objective = { prompts: "off" }; }],
+  ["the intent check", "revokes", (_config, team) => { team.objective = { intentCheck: "off" }; }],
+  ["the assumption register", "revokes", (_config, team) => { team.objective = { register: "on" }; }],
+  ["the evaluator", "revokes", (_config, team) => { team.objective = { evaluator: "on" }; }],
+  ["lineup evaluators", "revokes", (_config, _team, teams) => {
+    teams.lineup = { ...teams.lineup!, evaluators: [{ id: "astra", label: "Astra", provider: "codex", model: "astra", effort: "high", tier: "strong" }] };
+  }],
+  ["lineup evaluators under a disabled intent check", "revokes", (_config, _team, teams) => {
+    teams.lineup = { ...teams.lineup!, evaluators: [{ id: "astra", label: "Astra", provider: "codex", model: "astra", effort: "high", tier: "strong" }] };
+  }, (_config, team) => { team.objective = { intentCheck: "off" }; }],
+];
+for (const [setting, effect, change, approvedUnder] of digestSettings) {
+  test(`a routine approval: changing ${setting} ${effect} it`, async () => {
+    const f = setup(); let service = f.createService();
+    try {
+      const team = teamProjectSchema.parse(f.config.projects[0]!.team);
+      assert.equal(Object.hasOwn(team, "objective"), false, "the schema adds no objective key by default");
+      f.config.projects[0]!.team = team;
+      approvedUnder?.(f.config, team, f.config.teams!);
+      await service.create(f.create()); advance(30); await service.tick();
+      service.close(); service = f.createService(); await service.tick();
+      assert.equal(service.list()[0]!.status, "running", "a reload keeps the stored authority");
+      change(f.config, team, f.config.teams!);
+      await service.tick();
+      assert.equal(service.list()[0]!.status, effect === "keeps" ? "running" : "blocked");
+      if (effect === "revokes") return;
+      if (f.config.teams!.outcomes || f.config.teams!.memberTraces) f.config.teams!.stallMinutes = 30;
+      else team.features = { areas: [{ id: "host", paths: ["src"] }] };
+      await service.tick();
+      assert.equal(service.list()[0]!.status, "blocked", "a setting inside the digest still revokes it beside this one");
+    } finally { service.close(); rmSync(f.root, { recursive: true, force: true }); }
+  });
+}
 
 test("lineup pools and track assignments change a routine's approved authority", async () => {
   const f = setup(); const service = f.createService();
@@ -188,80 +164,6 @@ test("lineup pools and track assignments change a routine's approved authority",
     advance(30); await service.tick();
     assert.equal(service.get(second.id).status, "blocked");
     assert.equal(f.launched.length, 1);
-  } finally { service.close(); rmSync(f.root, { recursive: true, force: true }); }
-});
-
-test("the objective switch is inside the routine approval digest", async () => {
-  const f = setup(); let service = f.createService();
-  try {
-    const team = teamProjectSchema.parse(f.config.projects[0]!.team);
-    assert.equal(Object.hasOwn(team, "objective"), false, "the schema adds no objective key by default");
-    f.config.projects[0]!.team = team;
-    await service.create(f.create()); advance(30); await service.tick();
-    assert.equal(service.list()[0]!.status, "running");
-    service.close(); service = f.createService(); await service.tick();
-    assert.equal(service.list()[0]!.status, "running");
-    f.config.projects[0]!.team = teamProjectSchema.parse({ ...team, objective: { prompts: "off" } });
-    await service.tick();
-    assert.equal(service.list()[0]!.status, "blocked");
-  } finally { service.close(); rmSync(f.root, { recursive: true, force: true }); }
-});
-
-test("the intent check settings are inside the routine approval digest", async () => {
-  const f = setup(); let service = f.createService();
-  try {
-    await service.create(f.create()); advance(30); await service.tick();
-    assert.equal(service.list()[0]!.status, "running");
-    service.close(); service = f.createService(); await service.tick();
-    assert.equal(service.list()[0]!.status, "running", "a reload keeps the stored authority with both keys absent");
-    f.config.projects[0]!.team = { ...f.config.projects[0]!.team!, objective: { intentCheck: "off" } };
-    await service.tick();
-    assert.equal(service.list()[0]!.status, "blocked");
-    const second = await service.create(f.create()); advance(30); await service.tick();
-    assert.equal(service.get(second.id).status, "running", "a second routine starts under the current authority");
-    f.config.teams!.lineup = { ...f.config.teams!.lineup!, evaluators: [{ id: "astra", label: "Astra", provider: "codex", model: "astra", effort: "high", tier: "strong" }] } as never;
-    await service.tick();
-    assert.equal(service.get(second.id).status, "blocked", "the lineup's evaluators change the authority digest");
-  } finally { service.close(); rmSync(f.root, { recursive: true, force: true }); }
-});
-
-test("member trace settings are outside the routine approval digest", async () => {
-  const f = setup(); const service = f.createService();
-  try {
-    await service.create(f.create()); advance(30); await service.tick();
-    assert.equal(service.list()[0]!.status, "running");
-    f.config.teams!.memberTraces = { enabled: true, memberBytes: 1000, runBytes: 5000 };
-    await service.tick();
-    assert.equal(service.list()[0]!.status, "running", "turning member traces on keeps the approval");
-    f.config.teams!.trustWorkspaces = false;
-    await service.tick();
-    assert.equal(service.list()[0]!.status, "blocked", "a teams setting that changes the work still blocks it");
-  } finally { service.close(); rmSync(f.root, { recursive: true, force: true }); }
-});
-
-test("the register setting is inside the routine approval digest", async () => {
-  const f = setup(); let service = f.createService();
-  try {
-    await service.create(f.create()); advance(30); await service.tick();
-    assert.equal(service.list()[0]!.status, "running");
-    service.close(); service = f.createService(); await service.tick();
-    assert.equal(service.list()[0]!.status, "running", "a reload keeps the stored authority with the key absent");
-    f.config.projects[0]!.team = { ...f.config.projects[0]!.team!, objective: { register: "on" } };
-    await service.tick();
-    assert.equal(service.list()[0]!.status, "blocked", "writing the register key blocks the active routine");
-  } finally { service.close(); rmSync(f.root, { recursive: true, force: true }); }
-});
-
-test("the evaluator setting is inside the routine approval digest", async () => {
-  const f = setup(); let service = f.createService();
-  try {
-    await service.create(f.create()); advance(30); await service.tick();
-    assert.equal(service.list()[0]!.status, "running");
-    service.close(); service = f.createService(); await service.tick();
-    assert.equal(service.list()[0]!.status, "running", "a reload keeps the stored authority with the key absent");
-    f.config.projects[0]!.team = { ...f.config.projects[0]!.team!, objective: { evaluator: "on" } };
-    await service.tick();
-    assert.equal(service.list()[0]!.status, "blocked", "writing the evaluator key blocks the active routine");
   } finally { service.close(); rmSync(f.root, { recursive: true, force: true }); }
 });
 

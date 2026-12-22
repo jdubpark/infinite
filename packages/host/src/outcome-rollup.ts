@@ -78,7 +78,7 @@ function sumRounds(all: readonly RunSummaryPayload["rounds"][]): RunSummaryPaylo
   return total;
 }
 
-function attemptsOf(rows: readonly OutcomeRow[]): Partial<Record<Disposition, number>> {
+export function attemptsOf(rows: readonly OutcomeRow[]): Partial<Record<Disposition, number>> {
   const attempts: Partial<Record<Disposition, number>> = {};
   for (const row of rows) attempts[row.disposition] = (attempts[row.disposition] ?? 0) + 1;
   return attempts;

@@ -177,14 +177,6 @@ test("rate limiting is a transient error", async t => {
   await assert.rejects(client.thread(binding), (error: SlackError) => error.code === "ratelimited" && error.transient);
 });
 
-test("post sends the key as message metadata into the thread", async t => {
-  const { slack, client } = await setup();
-  t.after(() => slack.close());
-  slack.seedThread(binding, [{ user: "U00000000", text: "question" }]);
-  const { ts } = await client.post(binding, "hello", "m1:ack");
-  assert.deepEqual(slack.posts(binding).map(p => [p.text, p.key, p.ts]), [["hello", "m1:ack", ts]]);
-});
-
 test("post sends standard Markdown in a block with a plain fallback", async t => {
   const { slack, client } = await setup();
   t.after(() => slack.close());

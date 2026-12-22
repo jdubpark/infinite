@@ -5,7 +5,6 @@ import { canonicalJson } from "./evidence/crypto.js";
 import type { RoutingKnobs, RoutingPoint, TeamRunRouting } from "./routing-types.js";
 import type { TeamLineup } from "./team-types.js";
 
-export const ROUTING_ALGORITHM_VERSION = 1;
 export const POINTS_ALGORITHM_VERSION = 2;
 export const COST_HEADROOM_ALGORITHM_VERSION = 3;
 export const EVAL_PRIOR_ALGORITHM_VERSION = 4;

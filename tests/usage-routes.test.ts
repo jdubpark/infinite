@@ -137,10 +137,11 @@ test("the status route and command report the store", { timeout: 60000 }, async 
   }
 });
 
-test("usage routes answer 503 and change nothing while the ledger is unavailable", { timeout: 90000 }, async () => {
+test("with an unusable evidence location the ledger routes answer 503 and write nothing while the host still serves", { timeout: 90000 }, async () => {
   const host = await startHost({ config: { usage: { prices: {}, budgets: {}, accounts: {
     claude: { kind: "subscription", match: ["anthropic/*"], planUsd: 20 },
   } } } });
+  const root = mkdtempSync(join(tmpdir(), "infinite-evidence-cli-"));
   try {
     await host.stopApi();
     const location = join(host.config.stateDir, "evidence");
@@ -149,30 +150,19 @@ test("usage routes answer 503 and change nothing while the ledger is unavailable
     const plan = join(host.config.stateDir, "usage-plans.sealed");
     const before = existsSync(plan) ? readFileSync(plan) : undefined;
     await host.start();
-    assert.equal((await host.fetchApi("/usage/models")).status, 503);
-    const put = await host.fetchApi("/usage/accounts/claude/plan", "owner", { planUsd: 12 }, {}, "PUT");
-    assert.equal(put.status, 503);
-    assert.deepEqual(put.body, { error: "The usage ledger is unavailable" });
+    const unavailable = { error: "The usage ledger is unavailable" };
+    for (const answer of [
+      await host.fetchApi("/usage"),
+      await host.fetchApi("/usage/models"),
+      await host.fetchApi("/usage/accounts/claude/plan", "owner", { planUsd: 12 }, {}, "PUT"),
+      await host.fetchApi("/usage/balances/refresh", "owner", {}),
+    ]) assert.deepEqual([answer.status, answer.body], [503, unavailable]);
+    assert.equal((await host.fetchApi("/usage/models?role=reviewer")).status, 503);
     assert.deepEqual(existsSync(plan) ? readFileSync(plan) : undefined, before, "a refused plan override writes nothing");
-    const refresh = await host.fetchApi("/usage/balances/refresh", "owner", {});
-    assert.equal(refresh.status, 503);
-    assert.deepEqual(refresh.body, { error: "The usage ledger is unavailable" });
-  } finally { await host.stop(); }
-});
-
-test("a host with an unusable evidence location still serves and reports the store unavailable", { timeout: 90000 }, async () => {
-  const host = await startHost();
-  const root = mkdtempSync(join(tmpdir(), "infinite-evidence-cli-"));
-  try {
-    await host.stopApi();
-    const location = join(host.config.stateDir, "evidence");
-    rmSync(location, { recursive: true, force: true });
-    writeFileSync(location, "not a directory");
-    await host.start();
-    const usage = await host.fetchApi("/usage");
-    assert.equal(usage.status, 503);
-    assert.deepEqual(usage.body, { error: "The usage ledger is unavailable" });
+    const cells = await host.fetchApi("/outcomes");
+    assert.deepEqual([cells.status, cells.body.code], [503, "evidence-unavailable"]);
     assert.equal((await host.fetchApi("/sessions")).status, 200);
+    assert.equal((await host.fetchApi("/teams")).status, 200);
     const status = await host.fetchApi("/evidence/status");
     assert.equal(status.status, 200);
     assert.equal(status.body.state, "unavailable");
@@ -186,27 +176,4 @@ test("a host with an unusable evidence location still serves and reports the sto
     rmSync(root, { recursive: true, force: true });
     await host.stop();
   }
-});
-
-test("the ledger reads answer 503 when the store is unavailable", { timeout: 90000 }, async () => {
-  const host = await startHost();
-  try {
-    await host.stopApi();
-    const location = join(host.config.stateDir, "evidence");
-    rmSync(location, { recursive: true, force: true });
-    writeFileSync(location, "not a directory");
-    await host.start();
-
-    const models = await host.fetchApi("/usage/models");
-    assert.equal(models.status, 503, JSON.stringify(models.body));
-    assert.deepEqual(models.body, { error: "The usage ledger is unavailable" });
-    assert.equal((await host.fetchApi("/usage/models?role=reviewer")).status, 503);
-    assert.equal((await host.fetchApi("/usage")).status, 503);
-
-    const cells = await host.fetchApi("/outcomes");
-    assert.equal(cells.status, 503, JSON.stringify(cells.body));
-    assert.equal(cells.body.code, "evidence-unavailable");
-
-    assert.equal((await host.fetchApi("/teams")).status, 200, "the rest of the host still serves");
-  } finally { await host.stop(); }
 });

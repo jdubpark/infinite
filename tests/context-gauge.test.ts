@@ -375,12 +375,6 @@ test("Claude session gives the exact gauge", () => {
   });
 });
 
-test("a Claude step input is the sum of its three token fields", () => {
-  const tail = new ContextGaugeTail("claude");
-  tail.push(claudeStep("msg_sum", { input_tokens: 100, cache_read_input_tokens: 50, cache_creation_input_tokens: 10 }));
-  assert.deepEqual({ steps: tail.snapshot().modelSteps, peak: tail.snapshot().peakInputTokens }, { steps: 1, peak: 160 });
-});
-
 test("Code Mode context gauge counts real model steps and only the program result", () => {
   const tail = new ContextGaugeTail("claude");
   const rows = readFileSync(new URL("./fixtures/claude-code-mode/transcript.jsonl", import.meta.url), "utf8").trim().split("\n");

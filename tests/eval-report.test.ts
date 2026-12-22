@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { REPORT_MAX_BYTES, caseRef, parseReport, type ParsedReport } from "../packages/host/src/eval-report.js";
+import { createHash } from "node:crypto";
+import { REPORT_MAX_BYTES, parseReport, type ParsedReport } from "../packages/host/src/eval-report.js";
 
 const JUNIT_OUT = `<?xml version="1.0" encoding="utf-8"?>
 <testsuites>
@@ -116,7 +117,7 @@ not ok 1 - outer
 # duration_ms 46.396167
 `;
 
-const keyOf = (...parts: string[]): string => caseRef(parts.join("\0"));
+const keyOf = (...parts: string[]): string => createHash("sha256").update(parts.join("\0"), "utf8").digest("hex");
 
 const junitSuite = (cases: string): string => `<?xml version="1.0" encoding="utf-8"?>\n<testsuites>\n<testsuite name="s">${cases}</testsuite>\n</testsuites>\n`;
 const junitCase = (name: string, body = ""): string => (body ? `<testcase name="${name}" classname="c">${body}</testcase>` : `<testcase name="${name}" classname="c"/>`);
@@ -143,14 +144,6 @@ test("node's two reporters parse to the same statuses", () => {
       [keyOf("outer", "fails"), "failed"],
       [keyOf("outer", "is skipped"), "skipped"],
     ]),
-  );
-  assert.deepEqual(
-    [...tap.cases.keys()].sort(),
-    [caseRef("outer\0passes"), caseRef("outer\0fails"), caseRef("outer\0is skipped")].sort(),
-  );
-  assert.deepEqual(
-    [...junit.cases.keys()].sort(),
-    [caseRef("outer\0test\0passes"), caseRef("outer\0test\0fails"), caseRef("outer\0test\0is skipped")].sort(),
   );
 });
 

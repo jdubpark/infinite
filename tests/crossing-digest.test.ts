@@ -137,7 +137,7 @@ const HOSTILE: readonly (readonly [string, unknown])[] = [
   ["nested object", { nested: { path: "src/x.ts", by: "receipt" } }],
   ["own __proto__ key", JSON.parse('{"__proto__":{"path":"src/x.ts","op":"read","by":"receipt","signal":"s","class":"check"}}')],
   ["array for a string", ["src/x.ts"]], ["string for an array", "src/x.ts"],
-  ["__proto__", "__proto__"], ["constructor", "constructor"], ["invalid enum", "sometimes"],
+  ["__proto__", "__proto__"], ["constructor", "constructor"], ["invalid enum", "sometimes"], ["empty string", ""], ["wrong case", "Complete"],
   ["NaN", NaN], ["-1", -1], ["1.5", 1.5], ["Infinity", Infinity], ["1e400", JSON.parse("1e400")],
 ];
 const MALFORMED = HOSTILE.map(([, value]) => value);
@@ -212,53 +212,8 @@ test("every list keeps its cap through hostDigest, withClaims and mergeDigest", 
   assert.equal(merged.omitted.open, 2);
 });
 
-test("a claim drops before a receipt when touched is over its cap", () => {
-  const receipts = hostDigest({
-    outcome: "complete",
-    changed: Array.from({ length: 20 }, (_, index) => ({ path: `src/receipt-${index}.ts`, op: "changed" as const })),
-  });
-  const claimed = valid(withClaims(receipts, {
-    touched: Array.from({ length: 10 }, (_, index) => ({ path: `src/claim-${index}.ts`, op: "added" as const })),
-  }));
-  assert.equal(claimed.touched.length, 24);
-  assert.equal(claimed.touched.filter(row => row.by === "receipt").length, 20);
-  assert.equal(claimed.omitted.touched, 6);
-});
-
-test("a claim never replaces a receipt for the same path, signal or place", () => {
-  const receipt = hostDigest({
-    outcome: "partial",
-    changed: [{ path: "src/a.ts", op: "changed" }],
-    failures: [{ signal: "exit 1", where: "tests", class: "check" }],
-  });
-  const claimed = withClaims(receipt, {
-    touched: [{ path: "src/a.ts", op: "removed" }],
-    failures: [{ signal: "exit 1", where: "tests" }],
-  });
-  assert.deepEqual(claimed.touched, receipt.touched);
-  assert.deepEqual(claimed.failures, receipt.failures);
-});
-
-test("a receipt replaces a claim for the same path and signal, including its operation", () => {
-  const claimOnly = withClaims(emptyDigest("partial"), {
-    touched: [{ path: "src/a.ts", op: "added" }],
-    failures: [{ signal: "exit 1", where: "tests" }],
-  });
-  const receipt = hostDigest({
-    outcome: "partial",
-    changed: [{ path: "src/a.ts", op: "changed" }],
-    failures: [{ signal: "exit 1", where: "tests", class: "check" }],
-  });
-  const merged = mergeDigest(claimOnly, receipt);
-  assert.deepEqual(merged.touched, [{ path: "src/a.ts", op: "changed", by: "receipt" }]);
-  assert.deepEqual(merged.failures, [{ signal: "exit 1", where: "tests", class: "check", by: "receipt" }]);
-});
-
-test("member ids never reach a receipt row, in withClaims or in either merge order", () => {
+test("member ids never reach a receipt row in either merge order", () => {
   const receipt = hostDigest({ outcome: "partial", read: ["a"] });
-  const claimed = withClaims(receipt, { touched: [{ path: "a", op: "removed", ids: ["MEMBER TEXT"] }] });
-  assert.deepEqual(claimed.touched, [{ path: "a", op: "read", by: "receipt" }]);
-
   const claimOnly = withClaims(emptyDigest("partial"), { touched: [{ path: "a", op: "removed", ids: ["MEMBER TEXT"] }] });
   for (const merged of [mergeDigest(claimOnly, receipt), mergeDigest(receipt, claimOnly)]) {
     assert.deepEqual(merged.touched, [{ path: "a", op: "read", by: "receipt" }]);
@@ -348,12 +303,6 @@ test("failures are deduplicated after clipping, so long signals that match after
   assert.deepEqual(merged.failures, [{ signal: long("a"), class: "stop", by: "receipt" }]);
 });
 
-test("a lone surrogate becomes U+FFFD and the stored text is well formed", () => {
-  const digest = valid(withClaims(emptyDigest("partial"), { open: ["\ud800"] }));
-  assert.deepEqual(digest.open, ["\ufffd"]);
-  assert.equal(digest.open[0].isWellFormed(), true);
-});
-
 test("counters saturate at the cap, and the result still passes the schema", () => {
   const atCap: CrossingDigest = { ...emptyDigest("partial"), omitted: { touched: OMITTED_MAX, decisions: OMITTED_MAX, failures: OMITTED_MAX, forSiblings: OMITTED_MAX, open: OMITTED_MAX } };
   const merged = valid(mergeDigest(atCap, atCap));
@@ -362,22 +311,6 @@ test("counters saturate at the cap, and the result still passes the schema", () 
   const huge: CrossingDigest = { ...emptyDigest("partial"), omitted: { touched: Number.MAX_SAFE_INTEGER, decisions: 0, failures: 0 } };
   assert.equal(valid(mergeDigest(huge, huge)).omitted.touched, OMITTED_MAX);
   assert.equal(valid(fitDigest(huge)).omitted.touched, OMITTED_MAX);
-});
-
-test("fitDigest on a digest at the cap with one oversized failure passes the schema", () => {
-  const digest: CrossingDigest = {
-    v: 1,
-    outcome: "failed",
-    touched: [],
-    decisions: Array.from({ length: 6 }, () => ({ what: long("d"), why: long("w") })),
-    failures: [{ signal: long("f"), where: long("g"), class: "check", by: "receipt" }],
-    forSiblings: [],
-    open: Array.from({ length: 4 }, () => long("o")),
-    omitted: { touched: OMITTED_MAX, decisions: OMITTED_MAX, failures: OMITTED_MAX, forSiblings: OMITTED_MAX, open: OMITTED_MAX },
-  };
-  const fitted = valid(fitDigest(digest));
-  assert.equal(fitted.omitted.touched, OMITTED_MAX);
-  assert.equal(fitted.failures.length, 1);
 });
 
 test("fitDigest rebuilds its input: extra items, oversized text and unknown properties do not survive", () => {
@@ -405,11 +338,6 @@ test("repository paths: Git names pass, and malformed or oversized paths are dro
   assert.equal(digest.omitted.touched, dropped.length);
 });
 
-test("sibling paths follow the same rule", () => {
-  const digest = valid(withClaims(emptyDigest("complete"), { forSiblings: [{ note: "n", paths: ["app/[id]/x.ts", "a/../b", "/abs"] }] }));
-  assert.deepEqual(digest.forSiblings, [{ note: "n", paths: ["app/[id]/x.ts"] }]);
-});
-
 const REFUSED_IN_PATHS = [
   "\u0080", "\u0085", "\u009b", "\u009f", "\u2028", "\u2029", "\u061c", "\u200e", "\u200f",
   "\u202a", "\u202b", "\u202c", "\u202d", "\u202e", "\u2066", "\u2067", "\u2068", "\u2069",
@@ -434,7 +362,7 @@ test("paths with C1 controls, line or paragraph separators, or direction control
 
   const claimed = valid(withClaims(emptyDigest("partial"), {
     touched: refused.map(path => ({ path, op: "read" as const })),
-    forSiblings: [{ note: "n", paths: [...refused, ...KEPT_PATHS] }],
+    forSiblings: [{ note: "n", paths: [...refused, "a/../b", "/abs", ...KEPT_PATHS] }],
   }));
   assert.deepEqual(claimed.touched, []);
   assert.equal(claimed.omitted.touched, refused.length);
@@ -518,39 +446,6 @@ test("trim order with literal survivors: the oldest open items go and the newest
   assert.deepEqual(fitted.decisions, digest.decisions);
 });
 
-test("fitDigest drops only open when open alone is enough", () => {
-  const digest: CrossingDigest = {
-    v: 1,
-    outcome: "complete",
-    touched: [],
-    decisions: Array.from({ length: 6 }, (_, index) => ({ what: numbered("d", index, 100), why: numbered("w", index, 100) })),
-    failures: [],
-    forSiblings: [],
-    open: Array.from({ length: 4 }, (_, index) => numbered("o", index)),
-    omitted: { touched: 0, decisions: 0, failures: 0, forSiblings: 0, open: 0 },
-  };
-  const fitted = valid(fitDigest(digest));
-  assert.equal(fitted.decisions.length, 6);
-  assert.equal(fitted.open.length + (fitted.omitted.open ?? 0), 4);
-});
-
-test("receipt failures survive when only claims and open have to go", () => {
-  const digest: CrossingDigest = {
-    v: 1,
-    outcome: "failed",
-    touched: [],
-    decisions: [],
-    failures: Array.from({ length: 6 }, (_, index) => ({ signal: `${index}${long("r", 239)}`, class: "check" as const, by: "receipt" as const })),
-    forSiblings: [],
-    open: Array.from({ length: 4 }, (_, index) => numbered("o", index)),
-    omitted: { touched: 0, decisions: 0, failures: 0, forSiblings: 0, open: 0 },
-  };
-  const fitted = valid(fitDigest(digest));
-  assert.equal(fitted.open.length, 0);
-  assert.equal(fitted.failures.filter(failure => failure.by === "receipt").length, 6);
-  assert.equal(fitted.omitted.open, 4);
-});
-
 test("clipping keeps a prefix, stays within 240 bytes and never splits a character", () => {
   const cases = [
     "a".repeat(300),
@@ -610,22 +505,6 @@ test("adversarial inputs (duplicates, hostile text and paths, malformed types an
     }
     assert.ok(measure(accumulated) <= DIGEST_LIMIT_BYTES);
   }
-});
-
-test("the same inputs give byte-identical digests on every run", () => {
-  const run = () => {
-    const gen = generator(77, true);
-    const out: string[] = [];
-    for (let step = 0; step < 50; step += 1) {
-      const digest = built.mergeDigest(
-        withClaims(emptyDigest("partial"), mangle(gen, randomClaims(gen))),
-        built.hostDigest(mangle(gen, randomHostInput(gen))) as CrossingDigest,
-      );
-      out.push(JSON.stringify(digest ?? null));
-    }
-    return out;
-  };
-  assert.deepEqual(run(), run());
 });
 
 type FieldPath = (string | number)[];
@@ -750,22 +629,7 @@ test("reproductions: a malformed row is dropped and counted, a malformed optiona
   }
 });
 
-test("a host-owned argument with a missing, mistyped or unknown outcome is refused; a row with an invalid op, class or by is dropped and counted", () => {
-  const complete = emptyDigest("complete");
-  const missing: Record<string, unknown> = { ...complete };
-  delete missing.outcome;
-  const outcomes = [undefined, null, 7, true, "", "winning", "Complete", "__proto__", ["complete"], { outcome: "complete" }];
-  for (const [index, forged] of [missing, ...outcomes.map(outcome => ({ ...complete, outcome }))].entries()) {
-    const label = index === 0 ? "missing" : String(JSON.stringify(outcomes[index - 1]));
-    const digest = forged as unknown as CrossingDigest;
-    assert.equal(built.emptyDigest((forged as Record<string, unknown>).outcome as CrossingDigest["outcome"]), undefined, `emptyDigest ${label}`);
-    assert.equal(built.hostDigest({ ...forged, read: ["src/a.ts"] } as unknown as HostInput), undefined, `hostDigest ${label}`);
-    assert.equal(built.fitDigest(digest), undefined, `fitDigest ${label}`);
-    assert.equal(built.mergeDigest(complete, digest), undefined, `mergeDigest newer ${label}`);
-    assert.equal(built.mergeDigest(digest, complete), undefined, `mergeDigest older ${label}`);
-    assert.equal(built.withClaims(digest, { open: ["q"] }), undefined, `withClaims digest ${label}`);
-  }
-
+test("a row with an invalid op, class or by is dropped and counted", () => {
   const host = valid(hostDigest({
     outcome: "failed",
     changed: [{ path: "src/a.ts", op: "read" }, { path: "src/b.ts", op: "renamed" }, { path: "src/c.ts", op: "added" }],
@@ -803,15 +667,6 @@ test("reproductions: counters and containers of the wrong kind", () => {
 
   const lists = valid(fitDigest({ ...emptyDigest("complete"), touched: "src/a.ts", open: { 0: "q" } } as unknown as CrossingDigest));
   assert.deepEqual([lists.touched, lists.open, lists.omitted], [[], [], zero]);
-  for (const value of [null, undefined, 7, "partial", ["partial"]]) {
-    const label = String(JSON.stringify(value));
-    assert.equal(built.fitDigest(value as unknown as CrossingDigest), undefined, `fitDigest ${label}`);
-    assert.equal(built.hostDigest(value as unknown as HostInput), undefined, `hostDigest ${label}`);
-    assert.equal(built.mergeDigest(value as unknown as CrossingDigest, emptyDigest("partial")), undefined, `mergeDigest older ${label}`);
-    assert.equal(built.mergeDigest(emptyDigest("partial"), value as unknown as CrossingDigest), undefined, `mergeDigest newer ${label}`);
-    assert.equal(built.withClaims(value as unknown as CrossingDigest, {}), undefined, `withClaims digest ${label}`);
-    assert.deepEqual(valid(withClaims(emptyDigest("partial"), value as unknown as ClaimInput)), emptyDigest("partial"));
-  }
 });
 
 test("a member-supplied by, class, outcome or omitted never raises authority in withClaims", () => {

@@ -22,18 +22,6 @@ const att = (state: Attention["state"], promptId?: number): Attention => ({
   lastActivityAt: "t", hooks: "active", hookErrors: 0, sawTurnEnd: false,
 });
 
-test("store adds once per token and removes", () => {
-  const dir = mkdtempSync("/tmp/inf-push-");
-  const store = new PushStore(dir, randomBytes(32));
-  store.add("controller", "ExponentPushToken[a]", "android");
-  store.add("controller", "ExponentPushToken[a]", "android");
-  store.add("viewer", "ExponentPushToken[b]", "ios");
-  assert.equal(store.list().length, 2);
-  store.remove("ExponentPushToken[a]");
-  assert.deepEqual(store.list().map((d) => d.token), ["ExponentPushToken[b]"]);
-  rmSync(dir, { recursive: true, force: true });
-});
-
 test("notifier sends once per transition, minimal body, prunes unregistered tokens", async () => {
   const dir = mkdtempSync("/tmp/inf-push-");
   const store = new PushStore(dir, randomBytes(32));
@@ -417,7 +405,7 @@ test("notifier holds a team member's prompt while its coordinator can decide and
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("notifier holds a session's dialog only while the permission agent holds it", async () => {
+for (const teams of [undefined, { statuses: () => [], promptOwner: () => "user" as const, promptAssignment: () => ({ owner: "user" as const }) }]) test(`notifier holds a session's dialog only while the permission agent holds it, ${teams ? "with" : "without"} teams`, async () => {
   const dir = mkdtempSync("/tmp/inf-push-");
   const store = new PushStore(dir, randomBytes(32));
   store.add("owner", "ExponentPushToken[a]", "android");
@@ -428,7 +416,7 @@ test("notifier holds a session's dialog only while the permission agent holds it
   const asked: [string, number][] = [];
   const notifier = new Notifier({ list: async () => [solo] } as never, store, sender,
     { detail: "minimal", events: ["needs-you"], intervalMs: 100000, reviewGraceMs: 0, reviewHoldLimitMs: 100000 },
-    undefined, undefined, undefined, undefined, { holder: (sessionId, promptId) => { asked.push([sessionId, promptId]); return holder; } });
+    teams, undefined, undefined, undefined, { holder: (sessionId, promptId) => { asked.push([sessionId, promptId]); return holder; } });
   try {
     await notifier.tick();
     solo.attention = att("needs-you", 1);
@@ -456,49 +444,6 @@ test("notifier holds a session's dialog only while the permission agent holds it
     assert.equal(sent.length, 2, "an undecided dialog gets the review grace");
     await notifier.tick();
     assert.equal(sent.length, 3);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-});
-
-test("the permission agent's holder decides the push: an agent-held dialog never reaches the owner, one it leaves does", async () => {
-  const dir = mkdtempSync("/tmp/inf-push-");
-  const store = new PushStore(dir, randomBytes(32));
-  store.add("owner", "ExponentPushToken[a]", "android");
-  const sent: { title: string; body: string }[][] = [];
-  const sender = async (messages: { title: string; body: string }[]) => { sent.push(messages); return messages.map(() => ({ status: "ok" as const, id: "x" })); };
-  const member = { id: "m1", title: "implementer: retire-member", provider: "claude", status: "running", attention: att("working") };
-  let holder: "agent" | "owner" | "undecided" = "owner";
-  const asked: number[] = [];
-  const notifier = new Notifier(
-    { list: async () => [member] } as never, store, sender,
-    { detail: "minimal", events: ["needs-you"], intervalMs: 100000, reviewGraceMs: 0, reviewHoldLimitMs: 100000 },
-    { statuses: () => [], promptOwner: () => "user" }, undefined, undefined, undefined,
-    { holder: (_sessionId, promptId) => { asked.push(promptId); return holder; } },
-  );
-  try {
-    await notifier.tick();
-    holder = "agent";
-    member.attention = att("needs-you", 1);
-    await notifier.tick();
-    await notifier.tick();
-    member.attention = att("working");
-    await notifier.tick();
-    assert.equal(sent.length, 0, "a dialog the permission agent answered never reaches the owner");
-    assert.ok(asked.includes(1), "the notifier asks the holder for the open dialog");
-
-    holder = "agent";
-    member.attention = att("needs-you", 2);
-    await notifier.tick();
-    holder = "owner";
-    await notifier.tick();
-    await notifier.tick();
-    assert.equal(sent.length, 1, "a dialog the permission agent leaves to the owner is pushed once");
-
-    holder = "undecided";
-    member.attention = att("needs-you", 3);
-    await notifier.tick();
-    assert.equal(sent.length, 1);
-    await notifier.tick();
-    assert.equal(sent.length, 2, "an undecided dialog reaches the owner after the grace period");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

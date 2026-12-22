@@ -122,21 +122,6 @@ test("rename, hide, primary, detach, move, and delete persist across a restart",
   } finally { rmSync(f.root, { recursive: true, force: true }); }
 });
 
-test("a checkout in an owner group cannot be pulled into another group", () => {
-  const f = fixture();
-  try {
-    const service = f.service();
-    const first = service.create({ requestId: randomUUID(), name: "Applications", repos: ["rehearsal"] });
-    const target = service.create({ requestId: randomUUID(), name: "Workspace", repos: ["home-one", "home-two"] });
-    const before = service.list();
-    assert.throws(() => service.update(target.id, {
-      requestId: randomUUID(), revision: target.revision, repos: ["home-one", "rehearsal"],
-    }), failWith(409, "project-group-repo-conflict"));
-    assert.deepEqual(service.list(), before);
-    assert.equal(service.get("rehearsal").id, first.id);
-  } finally { rmSync(f.root, { recursive: true, force: true }); }
-});
-
 test("primary must name a member and at most one checkout per repository", () => {
   const f = fixture();
   try {
@@ -260,34 +245,6 @@ test("membership snapshots hold one board view and a fresh snapshot observes gro
 
     const renamed = service.update(created.id, { requestId: randomUUID(), revision: created.revision, name: "Home group" });
     assert.deepEqual(service.membershipSnapshot().get("home-one"), { id: renamed.id, name: renamed.name });
-  } finally { rmSync(f.root, { recursive: true, force: true }); }
-});
-
-test("suggestions span repository and implicit groups and list all checkouts, never owner groups", () => {
-  const f = fixture();
-  try {
-    const service = f.service();
-    const result = service.list();
-    const shop = result.suggestions.find(suggestion => suggestion.name === "shop" && suggestion.reason === "shared-parent");
-    assert.ok(shop);
-    assert.deepEqual(shop.groupIds, ["shop-api", "shop-web"]);
-    assert.deepEqual(shop.repos, ["shop-api", "shop-web"]);
-    assert.ok(result.suggestions.some(suggestion => suggestion.reason === "shared-parent" && suggestion.repos.includes("rehearsal") && suggestion.repos.includes("alpha-codex") && suggestion.repos.includes("beta")));
-    assert.ok(result.suggestions.some(suggestion => suggestion.reason === "shared-linear-project" && suggestion.name === "Linear One" && suggestion.repos.includes("linear-one") && suggestion.repos.includes("linear-two")));
-    const owner = service.create({ requestId: randomUUID(), name: "Shop project", repos: ["shop-web", "shop-api"] });
-    assert.equal(owner.kind, "owner");
-    assert.ok(service.list().suggestions.every(suggestion => !suggestion.groupIds.includes(owner.id)));
-  } finally { rmSync(f.root, { recursive: true, force: true }); }
-});
-
-test("project group requests replay their stored result and reject request ID reuse with different bodies", () => {
-  const f = fixture();
-  try {
-    const service = f.service();
-    const request = { requestId: randomUUID(), name: "Applications", repos: ["rehearsal", "beta"] };
-    const created = service.create(request);
-    assert.deepEqual(service.create(request), created);
-    assert.throws(() => service.create({ ...request, name: "Different" }), failWith(409, "request-conflict"));
   } finally { rmSync(f.root, { recursive: true, force: true }); }
 });
 
@@ -471,7 +428,9 @@ test("project group updates enforce revisions and prevent a repository from join
     assert.equal(updated.name, "Product Apps");
     assert.deepEqual(updated.repos.map(repo => repo.projectId), ["rehearsal", "beta"]);
     assert.throws(() => service.update(first.id, { requestId: randomUUID(), revision: first.revision, name: "Stale" }), failWith(409, "stale-project-group-revision"));
+    const before = service.list();
     assert.throws(() => service.update(first.id, { requestId: randomUUID(), revision: updated.revision, repos: ["beta", "linear-one"] }), failWith(409, "project-group-repo-conflict"));
+    assert.deepEqual(service.list(), before, "a refused update moves no checkout");
     const removed = service.remove(first.id, { requestId: randomUUID(), revision: updated.revision });
     assert.equal(removed.id, first.id);
     assert.equal(service.get("rehearsal").kind, "repository");
@@ -482,13 +441,17 @@ test("project group updates enforce revisions and prevent a repository from join
 test("group suggestions retain parent exclusions and the team-ready primary rule", () => {
   const f = fixture();
   try {
-    const result = f.service().list();
-    assert.ok(result.suggestions.some(suggestion => suggestion.reason === "shared-parent" && suggestion.name === "apps" && suggestion.repos.includes("rehearsal") && suggestion.repos.includes("beta")));
+    const service = f.service();
+    const result = service.list();
+    assert.ok(result.suggestions.some(suggestion => suggestion.reason === "shared-parent" && suggestion.name === "apps" && ["rehearsal", "alpha-codex", "beta"].every(id => suggestion.repos.includes(id))));
     assert.ok(!result.suggestions.some(suggestion => suggestion.reason === "shared-parent" && suggestion.repos.some(id => id.startsWith("home-"))));
     assert.ok(!result.suggestions.some(suggestion => suggestion.reason === "shared-parent" && suggestion.repos.some(id => id.startsWith("workspace-"))));
     assert.ok(!result.suggestions.some(suggestion => suggestion.repos.some(id => id.startsWith("broad-"))));
-    assert.ok(result.suggestions.some(suggestion => suggestion.reason === "shared-parent" && suggestion.name === "shop" && suggestion.repos.includes("shop-web") && suggestion.repos.includes("shop-api")));
+    const shop = result.suggestions.find(suggestion => suggestion.reason === "shared-parent" && suggestion.name === "shop");
+    assert.deepEqual([shop?.groupIds, shop?.repos], [["shop-api", "shop-web"], ["shop-api", "shop-web"]]);
     assert.ok(result.suggestions.some(suggestion => suggestion.reason === "shared-linear-project" && suggestion.name === "Linear One" && suggestion.repos.includes("linear-one") && suggestion.repos.includes("linear-two")), JSON.stringify(result.suggestions));
+    const owner = service.create({ requestId: randomUUID(), name: "Shop project", repos: ["shop-web"] });
+    assert.ok(service.list().suggestions.every(suggestion => !suggestion.groupIds.includes(owner.id)), "an owner group is never suggested");
 
     const readyFixture = fixture();
     try {

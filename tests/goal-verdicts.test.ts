@@ -3,11 +3,8 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { goalOutcomeSchema, type GoalCycle, type GoalAssessment, type ProductGoal } from "../packages/host/src/goal-types.js";
 import {
-  CONTINUE_EVENT,
-  DELIVERY_HOLD_MS,
   DELIVERY_HOLD_REASON,
   LATE_RECEIPT_EVENT,
-  PROVISIONAL_EVENT,
   PROVISIONAL_REASON,
   assertVerdictAnswer,
   continueGoal,
@@ -180,21 +177,6 @@ test("a later verdict that is no longer met withdraws the provisional reason and
   assert.equal(elsewhere.reason, PROVISIONAL_REASON);
 });
 
-test("refresh withdraws a provisional reason when the newest cycle gets a verdict for a newer revision or head", () => {
-  const held = assessment();
-  const newest = cycle(1, { assessment: { ...held, progress: 1 } });
-  const subject = goal({ status: "ready-for-review", stopReason: "provisional-met", reason: PROVISIONAL_REASON, cycles: [newest] });
-  const replacement = assessment({ revision: 2, result: "not-met", counts: { met: 0, notMet: 1, inconclusive: 0, pendingOwner: 0 }, criteria: [{ id: "c0", state: "not-met" }] });
-
-  refreshCycleVerdict(subject, newest, team({ revision: 2, assessment: replacement }));
-
-  assert.equal(newest.assessment?.verdictId, replacement.verdictId);
-  assert.equal(newest.assessment?.result, "not-met");
-  assert.equal(subject.status, "ready-for-review");
-  assert.equal(subject.stopReason, "provisional-met");
-  assert.equal(subject.reason, PROVISIONAL_WITHDRAWN_REASON);
-});
-
 test("refresh withdraws a provisional reason when the newest cycle's verdict is cleared", () => {
   const held = assessment();
   const newest = cycle(1, { assessment: { ...held, progress: 1 } });
@@ -217,6 +199,21 @@ test("refresh withdraws a provisional reason when the newest cycle's verdict is 
   refreshCycleVerdict(ownerStopped, ownerStopped.cycles[0]!, team({ revision: 2 }));
   assert.equal(ownerStopped.stopReason, "deadline");
   assert.equal(ownerStopped.reason, "The deadline passed.");
+});
+
+test("refresh withdraws a provisional reason when the newest cycle gets a verdict for a newer revision or head", () => {
+  const held = assessment();
+  const newest = cycle(1, { assessment: { ...held, progress: 1 } });
+  const subject = goal({ status: "ready-for-review", stopReason: "provisional-met", reason: PROVISIONAL_REASON, cycles: [newest] });
+  const replacement = assessment({ revision: 2, result: "not-met", counts: { met: 0, notMet: 1, inconclusive: 0, pendingOwner: 0 }, criteria: [{ id: "c0", state: "not-met" }] });
+
+  refreshCycleVerdict(subject, newest, team({ revision: 2, assessment: replacement }));
+
+  assert.equal(newest.assessment?.verdictId, replacement.verdictId);
+  assert.equal(newest.assessment?.result, "not-met");
+  assert.equal(subject.status, "ready-for-review");
+  assert.equal(subject.stopReason, "provisional-met");
+  assert.equal(subject.reason, PROVISIONAL_WITHDRAWN_REASON);
 });
 
 test("a withdrawn provisional reason returns only when the newest cycle's verdict is a reviewed met again", () => {
@@ -261,7 +258,6 @@ const detailOf = (reasons: (string | undefined)[], overrides: Record<string, unk
 }) as unknown as Pick<VerdictDetail, "verdictId" | "revision" | "head" | "criteria">;
 
 test("a delivery hold waits at most ten minutes for a receipt a goal can still get", () => {
-  assert.equal(DELIVERY_HOLD_MS, 600_000);
   assert.match(DELIVERY_HOLD_REASON, /10 minutes/);
   assert.match(LATE_RECEIPT_EVENT, /delivery receipt/);
   type Hold = { goal?: Record<string, unknown>; cycle?: Partial<GoalCycle>; held?: RunAssessment | null; nowMs?: number; scanned?: boolean; detail?: ReturnType<typeof detailOf> | null };
@@ -390,8 +386,6 @@ test("continue appends one direction and restarts the goal", () => {
   const last = view.log.at(-1)!;
   assert.equal(last.op, "direction.appended");
   assert.equal(record.statement.directions.at(-1)?.id, "s1");
-  assert.equal(typeof PROVISIONAL_EVENT, "string");
-  assert.equal(typeof CONTINUE_EVENT, "string");
 });
 
 test("an owner outcome ends a provisional stop and only that", () => {

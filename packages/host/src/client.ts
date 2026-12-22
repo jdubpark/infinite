@@ -3,7 +3,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import type { ControlLease, Receipt, Session, Status, WorkerState } from "./types.js";
@@ -18,7 +18,7 @@ import { validateNativeCodexArgs } from "./native-codex.js";
 import { checkLaptopExecutor, startLaptopService } from "./laptop-service.js";
 import { hasWorkspaceBlobs, materializeWorkspace, putWorkspaceBlob, validateWorkspaceManifest } from "./workspace-checkpoint.js";
 import { transferWorkspaceBlobs } from "./workspace-transfer.js";
-import { readSyncState, startSyncService, stopSyncService, syncServiceRunning } from "./sync-service.js";
+import { canonical, readSyncState, startSyncService, stopSyncService, syncServiceRunning } from "./sync-service.js";
 import { localProjectPath } from "./mirrored-projects.js";
 import type { ProjectSourceStatus } from "./project-source.js";
 import { boundTeamProject, forgetBoundTeamProject, handleTeamClientCommand } from "./team-cli.js";
@@ -541,15 +541,6 @@ export function parseClientArgs(argv: string[]): ParsedClientArgs {
   return { command, args: providers.has(command) ? args : positional, options, includes };
 }
 
-function realPath(path: string): string {
-  const missing: string[] = [];
-  for (let current = resolve(path); ; current = dirname(current)) {
-    try { return join(realpathSync(current), ...missing); } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT" || dirname(current) === current) throw error;
-      missing.unshift(basename(current));
-    }
-  }
-}
 function syncRoots(syncDir: string) {
   if (!existsSync(syncDir)) return [];
   return readdirSync(syncDir).flatMap(name => {
@@ -681,29 +672,6 @@ async function showProjects(me: Me, api: { json<T>(path: string): Promise<T> }, 
   await listProjects(groups, api, json);
 }
 
-export function usageLines(summary: import("./usage-service.js").UsageSummary): string[] {
-  const width = Math.max(...Object.keys(summary.providers).map(name => name.length));
-  return Object.entries(summary.providers).map(([name, entry]) => {
-    const label = name.padEnd(width);
-    const days = Math.round((Date.parse(entry.period.end) - Date.parse(entry.period.start)) / 86_400_000);
-    const word = entry.budget?.period ?? (days <= 1 ? "day" : days <= 7 ? "week" : "month");
-    if (!entry.measured || !entry.spent) {
-      if (entry.recorded && entry.recorded.messages > 0) {
-        const tokens = Object.values(entry.recorded.tokens).reduce((sum, value) => sum + value, 0);
-        const partial = entry.partialSessions ? `, ${entry.partialSessions} partial` : "";
-        return `${label}  ${tokens} tokens for ${word} from ${entry.period.start.slice(0, 10)} (${entry.recorded.messages} steps${partial}, ${entry.unmeasuredSessions} unmeasured sessions)`;
-      }
-      return `${label}  unmeasured (${entry.unmeasuredSessions} session${entry.unmeasuredSessions === 1 ? "" : "s"}, no usage is recorded for this provider)`;
-    }
-    const unpriced = entry.spent.pricing.unknown;
-    const detail = [`${entry.spent.messages} steps`, ...(unpriced ? [`${unpriced} unpriced`] : []), `${entry.unmeasuredSessions} unmeasured sessions`].join(", ");
-    const { messages, pricing } = entry.spent, noPrice = messages > 0 && pricing.unknown === messages;
-    const figure = noPrice ? "— (no price available)" : `${pricing.unknown > 0 ? "at least " : ""}$${formatUsd(entry.spent.cost)}`;
-    const spent = `spent ${figure}${entry.budget ? ` of $${formatUsd(entry.budget.usd)}` : ""}`;
-    return `${label}  ${spent} for ${word} from ${entry.period.start.slice(0, 10)} (${detail})${entry.budget && entry.spent.cost > entry.budget.usd ? " OVER BUDGET" : ""}`;
-  });
-}
-
 export function evidenceStatusLines(status: import("./evidence/types.js").EvidenceDescription): string[] {
   return [
     `Evidence store: ${clean(String(status.state))}`,
@@ -772,7 +740,7 @@ export function outcomeRollupLines(rollup: OutcomeRollup): string[] {
   return lines;
 }
 
-export function legacyRefusedLines(lines: readonly { line: number; outcome: LegacyLineOutcome }[]): string[] {
+function legacyRefusedLines(lines: readonly { line: number; outcome: LegacyLineOutcome }[]): string[] {
   return lines.filter(line => line.outcome === "changed" || line.outcome === "conflict").map(line => `Line ${line.line}: ${line.outcome}`);
 }
 
@@ -789,8 +757,8 @@ export function usageBars(values: number[]): string {
   const levels = "▁▂▃▄▅▆▇█", max = Math.max(0, ...values);
   return values.map(value => levels[max > 0 ? Math.max(0, Math.min(7, Math.floor(value / max * 7))) : 0]).join("");
 }
+const money = (value: { usd: number; unpriced: number }) => `${value.unpriced ? "≥ " : ""}$${formatUsd(value.usd)}`;
 function usageOverview(summary: import("./usage-service.js").UsageSummary, daily: { days: { date: string; usd: number }[] }) {
-  const money = (value: { usd: number; unpriced: number }) => `${value.unpriced ? "≥ " : ""}$${formatUsd(value.usd)}`;
   const lines = [`Month ${money(summary.month.spent)} · previous ${money(summary.month.previous)} · plans $${formatUsd(summary.month.plansUsd)}`,
     `Unmeasured sessions ${summary.month.unmeasuredSessions}`,
     ...summary.accounts.map(usageAccountLine),
@@ -799,7 +767,6 @@ function usageOverview(summary: import("./usage-service.js").UsageSummary, daily
   return lines;
 }
 function usageAccountLine(account: import("./usage-api.js").AccountView) {
-  const money = (value: { usd: number; unpriced: number }) => `${value.unpriced ? "≥ " : ""}$${formatUsd(value.usd)}`;
   return `${account.id}  ${account.kind === "subscription" ? `plan $${formatUsd(account.planUsd ?? 0)}` : money(account.month ?? { usd: 0, unpriced: 0 })} · balance ${account.balance ? `${account.balance.currency} ${account.balance.amount.toFixed(2)}${account.balance.stale ? " stale" : ""} as of ${account.balance.asOf}` : "—"}`;
 }
 
@@ -1227,7 +1194,7 @@ export async function handleClientCommand(argv: string[]): Promise<boolean> {
       const directory = join(dirname(path), "pulls", projectId);
       const storeDir = { directory: join(directory, "objects"), sharedPoolDirectory: join(dirname(path), "workspace-pool") };
       const output = options["--output"] === undefined ? undefined : resolve(String(options["--output"]));
-      const target = realPath(output ?? directory);
+      const target = canonical(output ?? directory);
       if (syncRoots(join(dirname(path), "sync")).some(root => target === root || target.startsWith(root.endsWith(sep) ? root : root + sep)))
         throw new Error("Choose an --output directory outside every synced checkout; the sync service would upload the pulled copy");
       progress.start("Downloading the cloud project tree");

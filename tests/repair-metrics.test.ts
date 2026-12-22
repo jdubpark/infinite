@@ -744,6 +744,11 @@ test("keeps unfinished loops and active or non-exited sessions out of final repa
       assert.equal(sample.tokens, undefined);
       assert.equal(sample.usd, undefined);
     }
+    const text = formatRepairLoopReport(body).join("\n");
+    assert.match(text, /1 measured loops, 0 unmeasured loops, 3 unfinished loops, 0 unmeasured members/);
+    assert.match(text, /Note: 3 of 4 loops are still unfinished \(in-progress or active members\) and are excluded from final token\/USD medians\./);
+    assert.doesNotMatch(text, /have unmeasured member usage/);
+    assert.match(text, /run-live.*in-progress\s*$/m);
   });
 
   const dir = mkdtempSync(join(tmpdir(), "inf-repair-usage-"));
@@ -780,18 +785,6 @@ test("keeps unfinished loops and active or non-exited sessions out of final repa
     store.close();
     rmSync(dir, { recursive: true, force: true });
   }
-});
-
-test("counts failed resume and fallback start turns as distinct launch attempts", () => {
-  const { run, events } = makeStandardReviewRun("run-resume-fallback");
-  run.members[1]!.turns = [
-    { sessionId: "sess-res", decisionId: "d1", startedAt: "2026-11-25T10:01:00.000Z", mode: "resume" },
-    { sessionId: "sess-fb", decisionId: "d1", startedAt: "2026-11-25T10:01:30.000Z", mode: "start" },
-  ];
-  const report = computeRepairLoopMetrics([run], () => makeUsage(0.1, 300), { now: NOW, runEvents: eventsByRun({ "run-resume-fallback": events }) });
-  assert.equal(report.loops[0]!.outcome, "resolved");
-  assert.equal(report.loops[0]!.failedResumes, 1);
-  assert.equal(report.loops[0]!.attempts, 4);
 });
 
 test("filters out-of-window and other-project runs before cloning, reading events, or pricing usage", async () => {

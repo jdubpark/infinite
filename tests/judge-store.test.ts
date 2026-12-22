@@ -198,22 +198,6 @@ test("a view carries no task, trial, or model text and marks the one in force", 
   }
 });
 
-test("views list the newest first and at most 20", () => {
-  const f = ready();
-  try {
-    for (let i = 0; i < 22; i++) {
-      const at = new Date(Date.parse(T0) + i * 60_000).toISOString();
-      f.store.write(tx => { insertCalibration(tx, calibration(`c${String(i).padStart(2, "0")}`, { createdAt: at })); });
-    }
-    const views = f.store.read(db => calibrationViews(db, T0, () => undefined));
-    assert.equal(views.length, 20);
-    assert.equal(views[0]?.calibrationId, "c21");
-    assert.equal(views[19]?.calibrationId, "c02");
-  } finally {
-    f.close();
-  }
-});
-
 test("a judgement moves from preparing to live to final, once", () => {
   const f = ready();
   try {

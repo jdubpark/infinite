@@ -169,12 +169,14 @@ test("codeMap falls back to the shared lane", { timeout: 15000 }, async () => {
   } finally { f.service.close(); rmSync(f.root, { recursive: true, force: true }); }
 });
 
-test("the host enforces the map's byte budget and area cap itself", { timeout: 15000 }, async () => {
-  for (const [mode, expected] of [["huge-map", { state: "unavailable", reason: "too-large" }], ["many-areas", { state: "unavailable", reason: "none-built" }]] as const) {
+test("the host drops an oversized, over-cap or malformed map and keeps the graph receipt", { timeout: 15000 }, async () => {
+  for (const [mode, expected] of [["huge-map", { state: "unavailable", reason: "too-large" }], ["many-areas", { state: "unavailable", reason: "none-built" }],
+    ["bad-map", { state: "unavailable", reason: "none-built" }]] as const) {
     const f = fixture(mode);
     try {
       const receipt = await f.service.refresh("sample-project", f.project, headB, "shared");
       assert.equal(receipt.status, "ready", "the graph receipt itself stays usable");
+      assert.ok(receipt.graphPath, "the graph receipt is kept");
       assert.equal(receipt.map, undefined);
       assert.deepEqual(f.service.codeMap("sample-project"), expected);
       assert.equal(f.service.areas("sample-project"), undefined);
@@ -211,17 +213,6 @@ test("codeMap reports disabled and none-built", { timeout: 15000 }, async () => 
     await large.service.refresh("sample-project", large.project, headB, "shared");
     assert.deepEqual(large.service.codeMap("sample-project"), { state: "unavailable", reason: "too-large" });
   } finally { large.service.close(); rmSync(large.root, { recursive: true, force: true }); }
-});
-
-test("malformed map is dropped", { timeout: 15000 }, async () => {
-  const f = fixture("bad-map");
-  try {
-    const result = await f.service.refresh("sample-project", f.project, headB, "shared");
-    assert.equal(result.status, "ready");
-    assert.ok(result.graphPath, "the graph receipt is kept");
-    assert.equal(result.map, undefined);
-    assert.equal(f.service.codeMap("sample-project").state, "unavailable");
-  } finally { f.service.close(); rmSync(f.root, { recursive: true, force: true }); }
 });
 
 test("status omits the map", { timeout: 15000 }, async () => {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { COLLAPSED_GROUP_PREFIX, LAYER_GAP, NODE_H, NODE_W, collapseDiagram, describeDiagram, groupLabelHeadroom, layoutDiagram, normalizeDiagram, relatedDiagramGroups } from "../packages/remote/src/work-diagram-layout.js";
+import { COLLAPSED_GROUP_PREFIX, LAYER_GAP, NODE_H, NODE_W, collapseDiagram, describeDiagram, groupLabelHeadroom, layoutDiagram, normalizeDiagram, relatedDiagramGroups } from "../packages/remote/src/diagram-layout.js";
 import type { Diagram } from "../packages/remote/src/understanding-work.js";
 
 function flow(direction: Diagram["direction"], ids: string[], pairs: [string, string][]): Pick<Diagram, "direction" | "nodes" | "edges" | "groups" | "sequence"> {

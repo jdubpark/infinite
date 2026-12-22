@@ -9,7 +9,6 @@ import { type Config, type Provider, type Session, isEvalSession } from "./types
 import type { Manager } from "./manager.js";
 import type { HostProcesses } from "./process-census.js";
 import type { PendingOperation, OperationCensus } from "./team-state-schemas.js";
-import { spriteChecksEnabled } from "./sprites/check-run.js";
 import type { StoredLeftover } from "./team-leftover.js";
 import { writeSealed } from "./vault.js";
 import type { AttentionState, Prompt } from "@infinite/attention";
@@ -223,7 +222,8 @@ export class TeamService {
   readonly searchRuntime: TeamSearchRuntime = ((service: TeamService): TeamSearchRuntime => new TeamSearchRuntime(createTeamSearchHost({ get memberWork() { return service.memberWork; }, get config() { return service.config; }, get manager() { return service.manager; }, get closed() { return service.closed; }, nowMs: () => service.options?.now?.() ?? Date.now(), currentDate: () => service.currentDate(), limited: () => service.limits.limited(service.currentDate()), requiredChecks: run => service.requiredChecks(run), prefixFor: run => service.prefixFor(run),
     freeSessionSlots: () => { const max = service.config.maxSessions ?? 4, live = service.reconciledAt > 0 ? service.activeSessionCount : [...service.records.values()].reduce((n, r) => n + r.run.members.filter(m => m.revision === r.run.revision && (m.status === "running" || m.status === "queued")).length, 0); return Number.isFinite(max) ? Math.max(0, max - live) : 0; },
     activeWorkerCount: run => run.members.filter(m => holdsWorkerSlot(m, run.revision)).length, enqueue: (id, fn) => service.enqueue(id, fn), save: h => service.save(h as Stored), event: (h, t) => service.event(h as Stored, t), block: (h, e, m) => service.block(h as Stored, e, m), stopped: m => service.stopped(m), assertRunPath: (h, p) => service.assertRunPath(h as Stored, p), isPending: h => Boolean((h as Stored).pending), isHalted: h => Boolean((h as Stored).halt || ["paused", "cancelled", "blocked"].includes(h.run.status)),
-    isExploratoryStart: (r, t) => Boolean(service.router?.isExploratoryStart(r, t)), startCandidateIds: (r, t) => service.router?.startCandidateIds(r, t) ?? [], spriteChecks: r => spriteChecksEnabled(service.options?.sprites?.config, r),
+    isExploratoryStart: (r, t) => Boolean(service.router?.isExploratoryStart(r, t)), startCandidateIds: (r, t) => service.router?.startCandidateIds(r, t) ?? [],
+    get sprites() { return service.options?.sprites; }, hasLaunch: member => service.hasLaunch(member),
     operation: (h, k, p, c, m, w, s) => s ? service.operations.operation(h as Stored, k, p, c, m, w, s) : service.operation(h as Stored, k, p, c, m, w),
     prepareChallengers: (h, launch) => service.launcher.prepareChallengers(h as Stored, launch), recordIntegrated: (h, m, task, data) => service.consumer.applyTaskIntegration(h as Stored, m, task, data), onReleaseResult: (h, m) => service.consume(h as Stored, m), runtime: () => service.searchRuntime }),
     (holder, e) => service.emit(holder as Stored, e.kind, e.keyParts, e.ids, e.data)))(this);
@@ -564,7 +564,7 @@ export class TeamService {
       assertRunPath: (stored, path, create) => service.assertRunPath(stored, path, create),
       assertBudget: (run, addingMember) => service.assertBudget(run, addingMember),
       block: (stored, error, sourceMember) => service.block(stored, error, sourceMember),
-      get linear() { return service.linear; }, get removingRuns() { return service.removingRuns; },
+      get linear() { return service.linear; }, get removingRuns() { return service.removingRuns; }, get sprites() { return service.options?.sprites; },
       confirmed: id => service.confirmed(id), replay: (stored, operation, body) => service.replay(stored, operation, body),
       mutation: (stored, operation, body) => service.mutation(stored, operation, body), view: stored => service.view(stored),
       emit: (stored, kind, keyParts, ids, data) => service.emit(stored, kind, keyParts, ids, data),

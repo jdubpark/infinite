@@ -210,7 +210,7 @@ test("a member back from an outage into a delegable prompt runs again and gets a
       options: [{ index: 0, label: "Yes, proceed (y)", role: "accept" }, { index: 1, label: "No, and tell Codex what to do differently (esc)", role: "reject-with-feedback" }] };
     f.writeTeam();
     const teams = f.openTeam(); teams.start();
-    const result = await waitFor(async () => teams.get(f.run.id), run => (run.permissionDecisions?.length ?? 0) > 0);
+    const result = await waitFor(async () => teams.get(f.run.id), run => run.permissionDecisions?.[0]?.status === "escalated");
     assert.equal(result.members[0].status, "running");
     assert.equal(result.permissionDecisions?.[0].status, "escalated");
     assert.match(result.permissionDecisions?.[0].reason ?? "", /permission reviewer provider is not configured/);

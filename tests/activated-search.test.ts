@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { configurationModule, configurationProjector } from "../packages/host/src/configuration-store.js";
 import { EventOutbox } from "../packages/host/src/evidence/outbox.js";
 import { outcomeProjector } from "../packages/host/src/outcome-projector.js";
@@ -12,21 +12,25 @@ import { markPeriodEnded, registerRouting, taskDecisions } from "../packages/hos
 import { SearchProjects } from "../packages/host/src/search-projects.js";
 import type { TeamMember, TeamReport } from "../packages/host/src/team-types.js";
 import { bindSearchGoal } from "./fixtures/search-goal.js";
+import { searchSprites } from "./fixtures/search-sprites.js";
 import { allEvents, openStore } from "./fixtures/team-event-store.js";
 import { schedulerFixture } from "./fixtures/team-scheduler.js";
 import { waitFor } from "./helpers.js";
 import { git, independentDeliveryLineup as lineup } from "./team-fixture.js";
 
-test("Live search reserves the fourth routed start and integrates a challenger after the champion fails", async t => {
+test("Live search reserves the fourth routed start and integrates a challenger after the champion fails", t => replay(t, "host"));
+test("Live search checks mixed host and Sprite candidates in fresh Sprites and integrates the passing challenger", t => replay(t, "sprite"));
+
+async function replay(t: TestContext, backend: "host" | "sprite") {
   const f = schedulerFixture();
   const { config } = f, project = config.projects[0]!, source = project.path;
   const executions = join(dirname(source), "executions");
-  const check = { command: process.execPath, args: ["gate.cjs", executions] };
+  const check = { command: backend === "sprite" ? "node" : process.execPath, args: ["gate.cjs"] };
   writeFileSync(join(source, "value"), "base");
   writeFileSync(join(source, "gate.cjs"), `
     const fs = require("node:fs");
     const head = require("node:child_process").execFileSync("git", ["rev-parse", "HEAD"]);
-    fs.appendFileSync(process.argv[2], head);
+    fs.appendFileSync(process.env.GATE_LOG ?? ${JSON.stringify(executions)}, head);
     if (fs.readFileSync("value", "utf8") !== "ready") process.exit(1);
   `);
   git(source, "add", "gate.cjs", "value");
@@ -39,6 +43,7 @@ test("Live search reserves the fourth routed start and integrates a challenger a
   project.team = { checks: [check], routing: { mode: "auto", maxExploreShare: 0 }, objective: { intentCheck: "off" },
     search: { mode: "live", start: "after-fail", attempts: 2, share: 0.25 } };
 
+  const remote = backend === "sprite" ? await searchSprites(t, f) : undefined;
   const store = openStore(f, f.key), events = new EventOutbox(store);
   store.register(configurationModule());
   events.registerProjector(configurationProjector());
@@ -46,8 +51,9 @@ test("Live search reserves the fourth routed start and integrates a challenger a
   registerRouting(store, events);
   events.registerProjector(outcomeProjector(store));
   store.write(tx => markPeriodEnded(tx, project.id, f.run.createdAt, f.run.createdAt));
-  const teams = f.openTeam({ events });
+  const teams = f.openTeam({ events, sprites: remote?.sprites });
   t.after(async () => { await teams.close(); store.close(); f.close(); });
+  assert.equal(teams.searchRuntime.backendFor(f.run), remote ? "sprite" : "local");
   teams.useRouter(new RoutingRecorder({ store, clock: () => 0 }));
   teams.useEvidence(store);
   bindSearchGoal(f.run, teams.searchRuntime, check, { path: "gate.cjs", mode: "100644", blob: git(source, "rev-parse", "HEAD:gate.cjs") });
@@ -75,7 +81,9 @@ test("Live search reserves the fourth routed start and integrates a challenger a
   }
   function submit(member: TeamMember, value: string) {
     assert.ok(f.launches.some(launch => launch.requestId === member.sessionId && launch.provider === member.provider));
-    writeFileSync(join(member.cwd, member.taskId!), value);
+    const cwd = remote?.workspace(member) ?? member.cwd;
+    assert.equal(git(cwd, "rev-parse", "HEAD"), member.baseCommit);
+    writeFileSync(join(cwd, member.taskId!), value);
     report(member, { kind: "result", summary: `Set ${member.taskId} to ${value}.` });
   }
 
@@ -136,7 +144,17 @@ test("Live search reserves the fourth routed start and integrates a challenger a
   const searchId = search()!.id;
   assert.ok(markers.every(event => event.taskId === task.id && event.data.searchId === searchId && event.data.mode === "live"));
   const captured = markers.filter(event => event.kind === "search.captured").map(event => event.data.commit);
-  assert.deepEqual(readFileSync(executions, "utf8").trim().split("\n"), [base, ...captured]);
+  if (remote) {
+    assert.deepEqual([champion.provider, challenger.provider].sort(), ["claude", "codex"]);
+    const guest = champion.provider === "claude" ? champion : challenger;
+    assert.ok(guest.sprite?.collected, "The host must collect the Sprite worker's Git tree before gating its candidate.");
+    assert.equal(existsSync(executions), false, "The host must never execute a Sprite gate.");
+    const checked = search()!;
+    remote.verify([base, ...captured], [checked.base?.receiptId, ...checked.contestants.map(item => item.gate?.receiptId)]);
+    assert.ok(!JSON.stringify([history, f.readRecord("team", id), f.launches]).includes(remote.output));
+  } else {
+    assert.deepEqual(readFileSync(executions, "utf8").trim().split("\n"), [base, ...captured]);
+  }
   assert.equal(task.commit, captured[1]);
   assert.equal(markers.at(-1)!.data.class, "rescued");
   const gates = markers.filter(event => event.kind === "search.gated").map(event => event.data.gate as { result: string; ms: number });
@@ -155,4 +173,4 @@ test("Live search reserves the fourth routed start and integrates a challenger a
       ["search", searchId, "gate-failed"], ["search", searchId, "integrated"],
     ]);
   });
-});
+}

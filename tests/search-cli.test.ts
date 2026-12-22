@@ -79,6 +79,7 @@ test("owner CLI saves search and relay modes, preserves owner settings, and repo
     assert.equal(actual.status, 200);
     assert.deepEqual(status, actual.body);
     assert.equal(status.policy.mode, "live");
+    assert.equal(status.backend, "local");
     assert.equal(status.routing, "shadow");
     assert.equal(status.requiredMinutes, 215);
     assert.equal(status.ready, false);
@@ -91,6 +92,7 @@ test("owner CLI saves search and relay modes, preserves owner settings, and repo
     assert.match(summary, /blocked|not ready/i);
     assert.match(summary, /relay.*auto/i);
     assert.match(summary, /215 minutes remaining/);
+    assert.match(summary, /disposable host checkouts/);
 
     await invoke("search", "pause", "sample");
     assert.equal(JSON.parse((await invoke("search", "status", "sample", "--json")).stdout).paused, true);

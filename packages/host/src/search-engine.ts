@@ -30,6 +30,7 @@ const BRAKE_RESCUES = 2;
 
 const isoTime = z.iso.datetime();
 const gateRunSchema = z.object({
+  receiptId: z.uuid().optional(),
   result: z.enum(["pass", "fail-scope", "fail-empty", "fail-check"]),
   ms: z.number().int().min(0),
   failures: z.number().int().min(0).optional(),
@@ -51,6 +52,7 @@ const SEARCH_CLASSES = ["champion-pass", "rescued", "challenger-first", "none"] 
 
 export const searchStateSchema = z.object({
   id: z.string().min(1),
+  spriteBackend: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   mode: z.enum(["measure", "live"]),
   start: z.enum(["after-fail", "together"]),
   state: z.enum(["admitting", "armed", "wide", "resolved", "exhausted", "abandoned", "measured"]),
@@ -99,10 +101,10 @@ export type LeaveReason = "stall" | "no-report" | "limit" | "prep-failed" | "per
 export type HaltReason = "steer" | "pause" | "cancel" | "block" | "routing-revoked" | "revision" | "restart";
 
 export type SearchEvent =
-  | { kind: "base"; outcome: GateOutcome | "yielded"; ms: number; failures?: number }
+  | { kind: "base"; outcome: GateOutcome | "yielded"; ms: number; failures?: number; receiptId?: string }
   | { kind: "result"; memberId: string }
   | { kind: "captured"; memberId: string; commit: string; tree: string; scope: "ok" | "violation"; empty: boolean }
-  | { kind: "gated"; memberId: string; outcome: GateOutcome; ms: number; failures?: number }
+  | { kind: "gated"; memberId: string; outcome: GateOutcome; ms: number; failures?: number; receiptId?: string }
   | { kind: "left"; memberId: string; reason: LeaveReason }
   | { kind: "started"; launch: number; challengers: { memberId: string; profileId: string }[] }
   | { kind: "integrated"; memberId: string; commit: string; tree: string; empty: boolean }
@@ -335,8 +337,8 @@ function failed(ctx: Ctx, c: Contestant): void {
   else settle(ctx);
 }
 
-function record(c: Contestant, result: GateRun["result"], at: string, ms = 0, failures?: number): void {
-  c.gate = { result, ms, ...(failures === undefined ? {} : { failures }), at };
+function record(c: Contestant, result: GateRun["result"], at: string, ms = 0, failures?: number, receiptId?: string): void {
+  c.gate = { result, ms, ...(failures === undefined ? {} : { failures }), ...(receiptId && { receiptId }), at };
 }
 
 function classify(s: SearchState): SearchClass {
@@ -379,7 +381,8 @@ const HANDLERS: Handlers = {
     const { s, view, out } = ctx;
     if (s.base !== undefined || (s.mode === "live" ? s.state !== "admitting" : s.holdUntil === undefined)) return;
     if (e.outcome === "yielded") return end(ctx, "abandoned", "base-yielded");
-    s.base = { result: e.outcome === "pass" ? "pass" : "fail-check", ms: e.ms, ...(e.failures === undefined ? {} : { failures: e.failures }), at: view.now };
+    s.base = { result: e.outcome === "pass" ? "pass" : "fail-check", ms: e.ms, ...(e.failures === undefined ? {} : { failures: e.failures }),
+      ...(e.receiptId && { receiptId: e.receiptId }), at: view.now };
     if (e.outcome !== "fail") return end(ctx, "abandoned", BASE_REASONS[e.outcome]);
     if (s.mode === "measure") {
       if (champion(s).gate !== undefined) end(ctx, "measured");
@@ -421,7 +424,7 @@ const HANDLERS: Handlers = {
     const { s, view } = ctx;
     const head = nextGate(s);
     if (head === undefined || head.memberId !== e.memberId) return;
-    record(head, e.outcome === "pass" ? "pass" : "fail-check", view.now, e.ms, e.failures);
+    record(head, e.outcome === "pass" ? "pass" : "fail-check", view.now, e.ms, e.failures, e.receiptId);
     if (s.mode === "measure") return end(ctx, "measured");
     if (e.outcome !== "pass") return failed(ctx, head);
     s.winner = head.memberId;

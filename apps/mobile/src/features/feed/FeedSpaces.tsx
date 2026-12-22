@@ -1,4 +1,4 @@
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useState, useSyncExternalStore } from "react";
 import {
   ActivityIndicator,
   AppState,
@@ -52,8 +52,7 @@ export function FeedSpaces({ connection, feed, focused }: {
   const rooms = useFeedSpaces(connection, active);
   const requests = useFeedRequestIds(connection);
   const [topic, setTopic] = useState("");
-  const [question, setQuestion] = useState("");
-  const [questionOpen, setQuestionOpen] = useState(false);
+  const [draft, setDraft] = useState<{ spaceId: string; body: string; open: boolean } | null>(null);
   const [listeningId, setListeningId] = useState<string | null>(null);
   const [error, setError] = useState("");
 
@@ -66,14 +65,9 @@ export function FeedSpaces({ connection, feed, focused }: {
   const listening = connected && live && listeningId === space.id;
   const speech = useSpaceSpeech(connected ? space : null, listening);
 
-  useEffect(() => {
-    if (!connected || !live || listeningId !== space?.id) setListeningId(null);
-  }, [connected, live, listeningId, space?.id]);
-
-  useEffect(() => {
-    setQuestion("");
-    setQuestionOpen(false);
-  }, [space?.id]);
+  if (listeningId !== null && !listening) setListeningId(null);
+  const question = draft && draft.spaceId === space?.id ? draft.body : "";
+  const questionOpen = draft?.spaceId === space?.id && draft?.open;
 
   const refresh = () => {
     setError("");
@@ -95,8 +89,7 @@ export function FeedSpaces({ connection, feed, focused }: {
         setTopic("");
         if (result.space?.endReason === null) setListeningId(result.space.id);
       } else if (action.action === "ask") {
-        setQuestion("");
-        setQuestionOpen(false);
+        setDraft(null);
       }
     } catch (err) {
       requests.settleError(key, requestId, err);
@@ -160,7 +153,7 @@ export function FeedSpaces({ connection, feed, focused }: {
                     label={questionOpen ? "Close question" : `Ask a follow-up (${questionsRemaining} left)`}
                     disabled={!canAct}
                     tone="quiet"
-                    onPress={() => setQuestionOpen(!questionOpen)}
+                    onPress={() => setDraft({ spaceId: space.id, body: question, open: !questionOpen })}
                   />
                   {questionOpen ? (
                     <>
@@ -170,7 +163,7 @@ export function FeedSpaces({ connection, feed, focused }: {
                         placeholder="What should they discuss next?"
                         placeholderTextColor={theme.colors.secondary}
                         value={question}
-                        onChangeText={setQuestion}
+                        onChangeText={body => setDraft({ spaceId: space.id, body, open: true })}
                         maxLength={FEED_SPACE_TOPIC_LIMIT}
                         editable={canAct}
                         multiline

@@ -9,6 +9,7 @@ type Status = "loading" | "ready" | "offline" | "unsupported";
 
 type Snapshot = {
   connection: Connection;
+  active: boolean;
   response: FeedSpacesResponse | null;
   status: Status;
 };
@@ -22,18 +23,21 @@ function supported(response: FeedSpacesResponse): boolean {
 }
 
 export function useFeedSpaces(connection: Connection, active: boolean) {
-  const [snapshot, setSnapshot] = useState<Snapshot>({ connection, response: null, status: "loading" });
+  const [snapshot, setSnapshot] = useState<Snapshot>({ connection, active, response: null, status: "loading" });
   const [busy, setBusy] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const refreshRef = useRef<() => void>(() => {});
   const submitRef = useRef<(body: FeedSpaceRequest) => Promise<FeedSpacesResponse | null>>(async () => null);
 
-  useLayoutEffect(() => {
-    setSnapshot(previous => previous.connection === connection
-      ? { ...previous, status: previous.response ? "offline" : "loading" }
-      : { connection, response: null, status: "loading" });
+  // A returning screen must receive a fresh reply before it can play audio or send actions.
+  if (snapshot.connection !== connection || snapshot.active !== active) {
+    const response = snapshot.connection === connection ? snapshot.response : null;
+    setSnapshot({ connection, active, response, status: response ? "offline" : "loading" });
     setBusy(false);
     setRefreshing(false);
+  }
+
+  useLayoutEffect(() => {
     if (!active) return;
 
     let alive = true;
@@ -55,13 +59,13 @@ export function useFeedSpaces(connection: Connection, active: boolean) {
       fresh = false;
       available = false;
       clearTimeout(expiry);
-      setSnapshot({ connection, response: null, status: "unsupported" });
+      setSnapshot({ connection, active, response: null, status: "unsupported" });
     };
     const accept = (response: FeedSpacesResponse) => {
       fresh = true;
       available = true;
       freshUntil = Date.now() + FRESH_MS;
-      setSnapshot({ connection, response, status: "ready" });
+      setSnapshot({ connection, active, response, status: "ready" });
       clearTimeout(expiry);
       expiry = setTimeout(offline, FRESH_MS);
     };

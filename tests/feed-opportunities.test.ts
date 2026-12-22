@@ -372,11 +372,6 @@ test("Restored ideas survive the recent window and a launch survives a lost Feed
 });
 
 async function mountPhoneFeed(t: TestContext) {
-  const host = await inProcessHost({ configure(config) {
-    config.feed = { enabled: true, speed: "paused" };
-    savedTeam(config, "Invoice export");
-  } });
-  t.after(() => host.stop());
   const native = fileURLToPath(new URL("./fixtures/mobile-feed-native.tsx", import.meta.url));
   const bundle = await build({
     stdin: { loader: "tsx", resolveDir: process.cwd(), contents: `
@@ -394,8 +389,21 @@ async function mountPhoneFeed(t: TestContext) {
     } }],
   });
   const browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_PATH || chromium.executablePath() });
-  t.after(() => browser.close());
+  let drainRoutes: (() => Promise<void>) | undefined;
+  t.after(async () => {
+    try {
+      await drainRoutes?.();
+    } finally {
+      await browser.close();
+    }
+  });
   const page = await browser.newPage({ viewport: { width: 375, height: 812 } });
+  drainRoutes = () => page.unrouteAll({ behavior: "wait" });
+  const host = await inProcessHost({ configure(config) {
+    config.feed = { enabled: true, speed: "paused" };
+    savedTeam(config, "Invoice export");
+  } });
+  t.after(() => host.stop());
   page.setDefaultTimeout(6_000);
   const writes: FeedCreatePostRequest[] = [];
   const errors: string[] = [];

@@ -1,5 +1,4 @@
 import { runnerDirectory } from "./sprites/launch-guest.js";
-import { spriteChecksEnabled } from "./sprites/check-run.js";
 import { SPRITE_WORK } from "./sprites/launch-spec.js";
 import { SPRITE_MEMBER_PROVIDERS, SPRITE_SCRATCH } from "./sprites/member-types.js";
 import { memberSeed, memberSources, type SpriteWorkerPlan } from "./sprites/member-source.js";
@@ -21,7 +20,7 @@ import { SESSION_SLOT_REASON } from "./team-wait-reasons.js";
 import { autoPinned, decisionAnswerLabel, memberLimit, hostProfilesFor, recordedTeamReportEnvelopeSchema, resolveLimitFallback, selectLineupRoleProfile, switchFallback, type TeamCommand, type TeamMember, type TeamModelProfile, type TeamPermissionRecoveryView, type TeamRun, type TeamScout, type TeamTask } from "./team-types.js";
 import { memberConfiguration, type MemberConfiguration } from "./config-identity.js";
 import { appendBuiltPrompt, appendStoredMemberPrompt, assertPromptWithinLimit, attachMemberScratchPrompt, builtPromptForMember, commitMemberPromptStore, deliveryPromptStale, getMemberPromptSections, pullRequestBranch, refreshBuiltPrompt, refreshMemberPromptForLaunch, setMemberPromptSections, setStoredMemberPrompt, takeMemberPromptStore, TEAM_CONTEXT_PATH, TEAM_PROMPT_LIMIT_BYTES, teamContext, teamDeliveryBranch, teamPromptSpec, type BuiltPrompt, type MemberPromptSectionStore, type TeamPromptSection } from "./team-prompts.js";
-import { memberCodeModeExpected, teamModelLaunch } from "./launch.js";
+import { memberCodeModeExpected } from "./launch.js";
 import { workLaunch } from "./fuse/rules.js";
 import type { FuseAdmission, FuseCheck, FuseGate } from "./fuse/types.js";
 import { canonicalJson } from "./evidence/crypto.js";
@@ -50,6 +49,7 @@ import { automaticMergeReviewReason } from "./delivery-review.js";
 import type { TeamVerdicts } from "./team-verdicts.js";
 import { READ_POOL_LIMITS, type TeamReadPool } from "./team-read-pool.js";
 import type { SearchPins } from "./team-search-pins.js";
+import { challengerSlots, eligibleChallenger, searchPlacement } from "./team-search-placement.js";
 import type { TeamSearchRuntime } from "./team-search-runtime.js";
 import { assertTeamExecutionIdentity } from "./team-creator.js";
 import type { StartInProject, Stored, TeamServiceOptions } from "./teams.js";
@@ -92,7 +92,7 @@ export type LauncherHost = Pick<TeamKernel, "records" | "manager" | "config" | "
   readonly intentChecks: Pick<TeamIntent, "screen" | "failed" | "context">;
   readonly verdicts: Pick<TeamVerdicts, "screen" | "failed" | "context">;
   readonly readPool: TeamReadPool;
-  readonly searchRuntime: Pick<TeamSearchRuntime, "prepareSearchPins" | "admitTaskSearch" | "refuseChallengerLaunch">;
+  readonly searchRuntime: Pick<TeamSearchRuntime, "prepareSearchPins" | "admitTaskSearch" | "refuseChallengerLaunch" | "findMemberSearch">;
   readonly reviewFeedback: Pick<TeamReviewFeedback, "ensureLegacyPullRequestBranch">;
   readonly entryQueue: Pick<EntryIngestQueue, "add">;
   readonly startInProject: StartInProject;
@@ -582,14 +582,7 @@ export class TeamLauncher {
       if (launch.signal.aborted || this.host.records.get(run.id) !== stored || stored.halt || stored.leftover || run.replay || this.host.manager.hostLoad.held() ||
           this.host.publicationGate(stored, "implementer") ||
           this.host.fuse && this.host.fuse.check({ projectId: run.projectId, role: "implementer" }).state !== "closed") return [];
-      for (const config of [this.host.config.sprites, this.host.options?.sprites?.config]) {
-        if (spriteChecksEnabled(config, run) || config?.members?.projects.includes(run.projectId) && config.members.roles?.includes("implementer") !== false) return [];
-      }
-      return launch.eligible().filter(profile => {
-        const agent = this.host.config.agents[profile.provider];
-        if (!agent) return false;
-        try { teamModelLaunch(agent, profile); return true; } catch { return false; }
-      });
+      return launch.eligible().filter(profile => eligibleChallenger(this.host, run, profile));
     };
     const profiles = eligible();
     if (!profiles.length) return launch.complete([]);
@@ -615,7 +608,7 @@ export class TeamLauncher {
         }
       }
       const rows = signal.aborted || !prepared.length ? undefined : await this.host.manager.list({ admission: true }).catch(() => undefined);
-      const slots = rows ? Math.max(0, this.host.config.maxSessions - admissionSessions(rows, this.host.options?.sprites, false).length) : 0;
+      const slots = rows ? challengerSlots(this.host, run, rows) : 0;
       return { prepared, slots, operationSignal, witness: stored.pending?.witness, earlier };
     }, ({ prepared, slots, operationSignal, witness, earlier }) => {
       if (failed) this.host.event(stored, "The host could not prepare an additional working copy.");
@@ -728,9 +721,13 @@ export class TeamLauncher {
   private planSprite(stored: Stored, member: TeamMember, context: object, firstLaunch: boolean, note: (text: string) => void) {
     const { run } = stored, { manager, config } = this.host;
     const sprites = this.host.options?.sprites;
+    const required = searchPlacement(this.host, run, member) === "sprite";
+    if (required && !firstLaunch && !member.sprite)
+      throw new TeamError(409, "sprite-launch-failed", "The search member lost its Sprite placement.");
     if (!firstLaunch && (!member.sprite || member.sprite.name)) return;
     const inherited = Boolean(predecessor(run, member)?.sprite);
     if ((firstLaunch || inherited) && !spritePlacement(sprites?.config, sprites?.agy?.ready() === true, run, member, inherited)) {
+      if (required) throw new TeamError(409, "sprite-launch-failed", "The search member's Sprite connector is unavailable.");
       if (inherited) {
         delete member.sprite;
         note(`The replacement ${member.role} runs on the host because Sprites are unavailable for ${member.provider ?? run.provider}.`);
@@ -746,6 +743,7 @@ export class TeamLauncher {
     if (run.relayApplied && (!plan || plan.setup))
       throw new TeamError(409, "relay-isolation-required", "The assignment cannot run in an isolated Sprite.");
     if (!plan) {
+      if (required) throw new TeamError(409, "sprite-launch-failed", "The search member's Sprite cannot use a private host path.");
       delete member.sprite;
       note(`The ${member.role} runs on the host because its instructions or team context refer to a private host path.`);
       return;
@@ -823,7 +821,7 @@ export class TeamLauncher {
       const gate = await evaluateLaunchAdmissionAsync(run, member, activeLimits, limited, SESSION_SLOT_REASON, text => this.host.event(stored, text), { ...limitOptions, workerCapacityFull, hostLoadReason, checkSessionSlotFull });
       if (gate.changed) this.host.save(stored);
       if (!gate.proceed) return;
-      if (gate.pendingSwitch && member.sprite) {
+      if (gate.pendingSwitch && (member.sprite || searchPlacement(this.host, run, member))) {
         const reason = resolveLaunchHoldReason(run, activeLimits, SESSION_SLOT_REASON, { extraLimit: gate.pendingSwitch.limit });
         if (applyLaunchHoldReason(run, reason, member.spriteHold ?? SESSION_SLOT_REASON)) this.host.save(stored);
         return;

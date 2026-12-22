@@ -845,6 +845,12 @@ configuration isolation and the root-owned `/etc/opencode/opencode.json` managed
 policy on Linux. The host skips Codex CLI profiles because it cannot verify
 their tool inventory.
 
+The host sends explicit package selections such as `npm run build --workspace=docs`,
+`pnpm --filter docs build` and `yarn workspace docs build` straight to the
+strong reviewer. The reviewer checks whether the target serves the assignment.
+A matching package can still qualify for approval. Changes to these rules or
+reviewer instructions require a fresh replay before delegation can resume.
+
 ##### Set up a Nanocode reviewer
 
 Use this provider only if the account permits automated reviews through
@@ -1008,6 +1014,29 @@ request ID returns the job it already started. A poll whose connection
 drops is asked again in the same way. If the CLI gives up, run the
 command again with the request ID it printed to follow the same job. A replay
 that the host restart interrupts is lost: run it again.
+
+#### Compare Gemini Decision 2 on synthetic requests
+
+The offline evaluator pairs five past errors with the same actions under
+different assignments. Two routine controls bring the total to 12 cases.
+It makes no network calls and cannot grant permission or satisfy readiness.
+Set `RESULTS_DIR` to a directory outside the checkout.
+
+```sh
+node --import tsx scripts/eval-permission-decisions.ts generate > "$RESULTS_DIR/requests.json"
+node --import tsx scripts/eval-permission-decisions.ts grade < "$RESULTS_DIR/responses.json"
+```
+
+Each generated row has a local `id` and a `request` for the
+[Decisions API](https://aistudio.google.com/docs/decisions-api).
+Only the `request` belongs in an authorized provider call. To grade the results,
+pair each local `id` with the corresponding API `response` in a JSON array, one
+row per case. The grader accepts up to 256 KiB in any order.
+
+The diagnostic counts a yes probability (`noul`) above 0.5 as relevant and one
+of at least 0.5 on the owner question as an owner referral. Owner referrals
+take precedence. The report shows confidence separately. These cutoffs serve
+only to compare the cases. Use independent examples to calibrate any live rule.
 
 ### Permission decision log
 

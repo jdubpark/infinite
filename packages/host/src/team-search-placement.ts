@@ -4,7 +4,7 @@ import { admissionSessions, sessionSlotCount } from "./sprites/member-liveness.j
 import { spritePlacement, spriteProfile } from "./sprites/member-spec.js";
 import { SPRITE_MEMBER_PROVIDERS } from "./sprites/member-types.js";
 import type { LauncherHost } from "./team-launcher.js";
-import { searchBackend } from "./team-search-backend.js";
+import { searchBackend, searchBackendMatches } from "./team-search-backend.js";
 import type { TeamMember, TeamModelProfile, TeamRun } from "./team-types.js";
 import { TeamError } from "./team-workspace.js";
 import type { Provider } from "./types.js";
@@ -46,6 +46,8 @@ export function searchPlacement(host: LauncherHost, run: TeamRun, member: TeamMe
   if (member.role !== "implementer" || !run.searches?.length) return;
   const search = host.searchRuntime.findMemberSearch(run, member.memberId, "live");
   if (!search) return;
+  if (!searchBackendMatches(host.config, host.options?.sprites, run, search))
+    throw new TeamError(409, "sprite-launch-failed", "The search member's Sprite configuration changed before launch.");
   const target = placement(host, run, member.provider ?? run.provider);
   if (target === "local" && !member.sprite) return;
   if (target === "unavailable" || member.sprite && target !== "sprite" || member.baseCommit !== search.baseCommit)

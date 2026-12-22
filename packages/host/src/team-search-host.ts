@@ -5,7 +5,10 @@ import { isDeepStrictEqual } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { GATE_SETUP_MINUTES, isOpen, type GateOutcome, type SearchState } from "./search-engine.js";
 import { pinDigest } from "./pin-result.js";
-import { spriteChecksEnabled } from "./sprites/check-run.js";
+import type { SpritesService } from "./sprites/service.js";
+import { runSpriteSearchGate } from "./search-sprite-gate.js";
+import { spriteImageSetup } from "./team-sprite-checks.js";
+import { searchBackendMatches, searchForkRetired } from "./team-search-backend.js";
 import { commandDigest } from "./objective-input.js";
 import { readSearchPins, searchPinsHold, type SearchPins } from "./team-search-pins.js";
 import { activeTeamRun, commitId, teamRunDirectory } from "./team-kernel.js";
@@ -41,6 +44,7 @@ export type SearchOperation = {
   baseCommit: string;
   command: string;
   criterionId: string;
+  spriteBackend?: string;
   prefixDigest?: string;
 } & (
   | { effect: "capture"; memberId: string }
@@ -52,7 +56,8 @@ export interface TeamSearchServiceAdapter {
   readonly memberWork: Pick<SpriteMemberWork, "collect">;
   readonly config: Config;
   readonly manager: { hostLoad: Pick<Manager["hostLoad"], "held"> };
-  spriteChecks?(run: TeamRun): boolean;
+  readonly sprites?: SpritesService;
+  hasLaunch?(member: TeamMember): boolean;
   readonly closed: boolean;
   nowMs(): number;
   currentDate(): Date;
@@ -192,12 +197,9 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
     adapter.runtime().dispatchEvent(holder, search.id, { kind: "halt", reason: "block" });
   };
 
-  const setupCommandFor = (run: TeamRun): TeamCommand | undefined => {
-    const configured = run.handoff?.project ?? adapter.config.projects.find(project => project.id === run.projectId)?.team;
-    return run.establishChecks ? run.verification?.setup : configured?.setup;
-  };
-
-  const spriteChecks = (run: TeamRun) => spriteChecksEnabled(adapter.config.sprites, run) || Boolean(adapter.spriteChecks?.(run));
+  const configuredFor = (run: TeamRun) =>
+    run.handoff?.project ?? adapter.config.projects.find(project => project.id === run.projectId)?.team;
+  const setupCommandFor = (run: TeamRun) => run.establishChecks ? run.verification?.setup : configuredFor(run)?.setup;
 
   const operate = <T>(
     holder: SearchHolder, search: SearchState, intent: SearchOperation, perform: (signal: AbortSignal) => Promise<T>,
@@ -237,7 +239,8 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
           scheduled.base && [...operations.values()].some(other => other.run === run && !other.base))
         return scheduleDeferred(holder, latest, start);
       const prefix = adapter.prefixFor(run);
-      if (spriteChecks(run) || (prefix && commandDigest(prefix)) !== intent.prefixDigest) {
+      if (latest.spriteBackend !== intent.spriteBackend || !searchBackendMatches(adapter.config, adapter.sprites, run, latest) ||
+          (prefix && commandDigest(prefix)) !== intent.prefixDigest) {
         release();
         adapter.event(holder, "The selected verification backend is unavailable for search.");
         adapter.runtime().dispatchEvent(holder, intent.id, { kind: "halt", reason: "block" });
@@ -265,7 +268,7 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
   };
 
   return {
-    spriteChecks,
+    get sprites() { return adapter.sprites; },
     get config() { return adapter.config; },
     now: () => new Date(adapter.nowMs()).toISOString(),
     limited: () => adapter.limited(),
@@ -290,6 +293,8 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
       const prepareMs = GATE_SETUP_MINUTES * 60_000;
       const prefix = structuredClone(adapter.prefixFor(run));
       const setup = structuredClone(setupCommandFor(run));
+      const sprites = search.spriteBackend ? adapter.sprites : undefined;
+      const imageSetup = sprites && structuredClone(spriteImageSetup(sprites, run, configuredFor(run)));
       const check = structuredClone(command);
       const digest = commandDigest(check);
       const revision = run.revision;
@@ -303,7 +308,9 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
         const current = run.searches?.find(item => item.id === id);
         const tasks = run.tasks.filter(task => task.id === decisionKey && task.revision === revision);
         const task = tasks[0];
-        if (spriteChecks(run) || !isDeepStrictEqual(prefix, adapter.prefixFor(run)) || !isDeepStrictEqual(setup, setupCommandFor(run)) ||
+        if (!searchBackendMatches(adapter.config, adapter.sprites, run, search) || current?.spriteBackend !== search.spriteBackend ||
+            (sprites && (sprites !== adapter.sprites || !isDeepStrictEqual(imageSetup, spriteImageSetup(sprites, run, configuredFor(run))))) ||
+            !isDeepStrictEqual(prefix, adapter.prefixFor(run)) || !isDeepStrictEqual(setup, setupCommandFor(run)) ||
             !current || !isOpen(current) || run.revision !== revision || current.decisionKey !== decisionKey ||
             current.baseCommit !== baseCommit || current.criterionId !== criterionId || current.command !== digest ||
             current.mode !== mode || tasks.length !== 1 || !task) return;
@@ -327,6 +334,7 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
       }
       const verificationId = randomUUID();
       const intent: SearchOperation = { id, taskId: decisionKey, baseCommit, mode, command: digest, criterionId,
+        ...(search.spriteBackend && { spriteBackend: search.spriteBackend }),
         prefixDigest: prefix && commandDigest(prefix), effect: "gate", verificationId, commit, memberId, tree: candidate?.tree,
         objectiveVersion, recordDigest: resolved.recordDigest, pinDigest: pinDigest(resolved.criterion.pinned) };
       operate(holder, search, intent, async signal => {
@@ -347,6 +355,7 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
         let blocked: unknown;
         let holdReason: string | undefined;
         let interrupted = false;
+        let receiptId: string | undefined;
         let ms: number;
         try {
           adapter.assertRunPath(holder, workspace);
@@ -368,41 +377,60 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
           stage = "pins";
           pins = await readSearchPins(resolved, verification.workspace, commit, prefix, preparing);
           if (!stillPinned()) throw new TeamError(409, "invalid-search-pins", "The gate could not verify its pinned criterion.");
-          const parent = commandScope.getStore();
-          const execute = async (step: TeamCommand, signal: AbortSignal, limit: number) => {
-            const result = await commandScope.run({
-              starting: () => parent?.starting(),
-              started: pid => {
-                if (pid !== undefined) recordCommand(witness, pid);
-                parent?.started(pid);
+          if (sprites) {
+            // The launcher reads bundles from the original Git repository. The fork checks out the verified object ID.
+            stage = "setup";
+            const source = candidate?.cwd ?? workspace;
+            const result = await runSpriteSearchGate({
+              sprites, run, cwd: source, commit, baseCommit, verificationId, prefix, setup, imageSetup, check,
+              assertPath: path => {
+                if (path !== source || !stillPinned()) throw new TeamError(409, "invalid-search-pins", "The gate source changed.");
+                adapter.assertRunPath(holder, path);
               },
-            }, () => teamOperationCommand(step, verification.workspace, signal, limit, prefix));
-            if (result.leftover) {
-              blocked = new CommandStopUnconfirmed(result.output, result.exitCode);
-              throw blocked;
-            }
-            return result;
-          };
-          stage = "setup";
-          if (expired()) outcome = "timeout";
-          else if (setup) {
-            const result = await execute(setup, preparing, checkMinutes * 60_000);
-            if (result.interrupted) outcome = "timeout";
-            else if (result.exitCode !== 0) outcome = "setup-failed";
-            else {
-              await assertMemberReadOnly(verification.workspace, commit, prefix, preparing, "setup");
-              stage = "command";
-            }
-          } else stage = "command";
-          if (stage === "command" && setup && !stillPinned()) stage = "pins";
-          clearTimeout(timer);
-          if (stage === "command" && expired()) outcome = "timeout";
-          else if (stage === "command" && !signal.aborted) {
-            const result = await execute(check, signal, gateMs);
-            if (result.interrupted) outcome = "timeout";
-            else if (!signal.aborted && result.exitCode !== null) {
-              await assertMemberReadOnly(verification.workspace, commit, prefix, signal, "verification");
-              outcome = gateExit(result.exitCode, Boolean(prefix));
+              signal, preparing, expired, endPreparation: () => clearTimeout(timer), gateMs, setupMs: checkMinutes * 60_000, stillPinned,
+            });
+            stage = result.stage;
+            outcome = result.outcome;
+            receiptId = result.receipt?.id;
+            if (result.cleanupUnconfirmed || !searchForkRetired(sprites, run.id, verificationId))
+              blocked = new TeamError(409, "search-fork-retirement", "The host could not confirm retirement of the search Sprite.");
+          } else {
+            const parent = commandScope.getStore();
+            const execute = async (step: TeamCommand, signal: AbortSignal, limit: number) => {
+              const result = await commandScope.run({
+                starting: () => parent?.starting(),
+                started: pid => {
+                  if (pid !== undefined) recordCommand(witness, pid);
+                  parent?.started(pid);
+                },
+              }, () => teamOperationCommand(step, verification.workspace, signal, limit, prefix));
+              if (result.leftover) {
+                blocked = new CommandStopUnconfirmed(result.output, result.exitCode);
+                throw blocked;
+              }
+              return result;
+            };
+            stage = "setup";
+            if (expired()) outcome = "timeout";
+            else if (setup) {
+              const result = await execute(setup, preparing, checkMinutes * 60_000);
+              if (result.interrupted) outcome = "timeout";
+              else if (result.exitCode !== 0) outcome = "setup-failed";
+              else {
+                await assertMemberReadOnly(verification.workspace, commit, prefix, preparing, "setup");
+                stage = "command";
+              }
+            } else stage = "command";
+            if (stage === "command" && setup && !stillPinned()) stage = "pins";
+            clearTimeout(timer);
+            if (stage === "command" && expired()) outcome = "timeout";
+            else if (stage === "command" && !signal.aborted) {
+              const result = await execute(check, signal, gateMs);
+              if (result.interrupted) outcome = "timeout";
+              else if (!signal.aborted && result.exitCode !== null) {
+                await assertMemberReadOnly(verification.workspace, commit, prefix, signal, "verification");
+                outcome = gateExit(result.exitCode, Boolean(prefix));
+              }
             }
           }
         } catch (error) {
@@ -428,15 +456,20 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
           }
           throw blocked;
         }
-        return { stage, outcome, ms, stillPinned };
-      }, ({ stage, outcome, ms, stillPinned }) => {
+        return { stage, outcome, ms, stillPinned, receiptId };
+      }, ({ stage, outcome, ms, stillPinned, receiptId }) => {
         if (stage === "identity" && memberId !== undefined) return abandonCandidate(holder, search);
+        if (sprites && (receiptId !== verificationId || stage !== "command" || (outcome !== "pass" && outcome !== "fail"))) {
+          adapter.event(holder, "The Sprite did not return a verified result. The host stopped this search.");
+          adapter.runtime().dispatchEvent(holder, id, { kind: "halt", reason: "block" });
+          return;
+        }
         if (stage === "pins" || (stage !== "identity" && !stillPinned())) {
           adapter.event(holder, "The host could not verify the pinned search check. It abandoned the search.");
           adapter.runtime().dispatchEvent(holder, id, { kind: "halt", reason: "block" });
           return;
         }
-        adapter.runtime().onGateCompleted(holder, id, { outcome, ms, ...(memberId ? { memberId } : {}) });
+        adapter.runtime().onGateCompleted(holder, id, { outcome, ms, ...(memberId ? { memberId } : {}), ...(receiptId && { receiptId }) });
       });
     },
 
@@ -454,6 +487,7 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
         } catch { return false; }
       };
       const intent: SearchOperation = { id: search.id, taskId: task.id, mode: search.mode, baseCommit, command: search.command,
+        ...(search.spriteBackend && { spriteBackend: search.spriteBackend }),
         criterionId: search.criterionId, prefixDigest: prefix && commandDigest(prefix), effect: "capture", memberId };
       operate<Parameters<TeamSearchRuntime["onMemberCaptured"]>[2] | undefined>(holder, search, intent, async signal => {
         if (!assigned()) return;
@@ -464,8 +498,9 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
           if (error instanceof CommandStopUnconfirmed) throw error;
           return;
         }
+        if (member.sprite && (member.status !== "stopped" || !member.sprite.name)) return;
         await adapter.memberWork.collect(holder, member, signal);
-        if (signal.aborted || !assigned()) return;
+        if (signal.aborted || !assigned() || member.sprite && !member.sprite.collected) return;
         let scope: "ok" | "violation" = "ok";
         let commit = "", tree = "";
         try {
@@ -547,7 +582,7 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
 
     stopMember(holder, member, reason) {
       member.stoppedReason = reason;
-      if (member.status === "queued") {
+      if (member.status === "queued" && !adapter.hasLaunch?.(member)) {
         member.status = "stopped";
         adapter.save(holder);
         return;

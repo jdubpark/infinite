@@ -6,15 +6,17 @@ import { SpriteChecks } from "../packages/host/src/sprites/check-run.js";
 import { SPRITE_WORK } from "../packages/host/src/sprites/launch-spec.js";
 import { SPRITE_SCRATCH } from "../packages/host/src/sprites/member-types.js";
 import { TeamReplay } from "../packages/host/src/team-replay.js";
+import { searchBackendKey } from "../packages/host/src/team-search-backend.js";
 import { TeamSearchRuntime } from "../packages/host/src/team-search-runtime.js";
 import type { TeamMember, TeamTask } from "../packages/host/src/team-types.js";
 import { commit, git } from "./fixtures/sprite-collect.js";
 import { launcherFixture } from "./fixtures/sprite-launcher.js";
 import { limitLineup } from "./team-fixture.js";
 
-async function contest(t: TestContext, primaryProvider: "codex" | "claude") {
+async function contest(t: TestContext, primaryProvider: "codex" | "claude", maxSprites?: number) {
   const fixture = await launcherFixture(t, undefined, { members: 0, parallelism: 2, maxSessions: 2, prepare: true });
   const { f, launcher, hostConfig, services, sprites, state, stored } = fixture;
+  if (maxSprites) f.config.maxSprites = maxSprites;
   const { run } = stored;
   const { baseCommit } = run;
   const { projectId } = run;
@@ -45,6 +47,7 @@ async function contest(t: TestContext, primaryProvider: "codex" | "claude") {
   writeFileSync(join(run.workspace, "tracked"), "newer");
   run.headCommit = commit(run.workspace);
   run.searches = [{ id: "contest", mode: "live", start: "together", state: "armed", decisionKey: task.id,
+    spriteBackend: searchBackendKey(hostConfig, sprites, run),
     criterionId: "edit-check", command: "check-digest", baseCommit, contestants: [{ memberId: primary.memberId, profileId: champion.id }] }];
   const prepare = async () => {
     let prepared: TeamMember[] | undefined;
@@ -93,21 +96,31 @@ for (const provider of ["codex", "claude"] as const) {
 }
 
 test("a Sprite limit holds a challenger without a host launch or an extra reservation", async t => {
-  const { f, launcher, state, stored, prepare } = await contest(t, "codex");
+  const { f, launcher, state, stored, prepare } = await contest(t, "codex", 2);
   const [guest] = await prepare();
   assert.ok(guest);
-  const max = f.config.maxSprites;
-  f.config.maxSprites = 1;
+  const other = f.host.ledger.begin({ kind: "check", checkId: "other" });
   await launcher.launch(stored, guest);
   assert.equal(guest.status, "queued");
   assert.equal(guest.sprite?.name, undefined);
   assert.equal(state.sessions.length, 0);
-  assert.equal(f.host.ledger.records().length, 1);
-  f.config.maxSprites = max;
+  assert.equal(f.host.ledger.records().length, 2);
+  f.host.ledger.markDeleted(other.name);
   await launcher.launch(stored, guest);
   assert.equal(guest.status, "running");
   assert.ok(guest.sprite?.name);
   assert.deepEqual(state.hosts, []);
+});
+
+test("a queued Sprite contestant cannot move to the host when the project drops Sprite checks", async t => {
+  const { launcher, state, stored, prepare, hostConfig, services } = await contest(t, "codex");
+  const [guest] = await prepare();
+  assert.ok(guest);
+  delete hostConfig.sprites;
+  delete services.sprites;
+  await assert.rejects(launcher.launch(stored, guest), /Sprite/);
+  assert.deepEqual(state.hosts, []);
+  assert.equal(state.sessions.length, 0);
 });
 
 test("a search cannot prepare a Sprite challenger without its connector or a matching runtime", async t => {

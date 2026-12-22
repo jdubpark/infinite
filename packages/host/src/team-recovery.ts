@@ -11,10 +11,13 @@ import { assertMemberReadOnly, prepareRecoveredWorkspace, removeVerificationWork
 import { activeMember, automaticRecoveryLimit, commitId, deliveredAtRevision, digest, recoveriesUsed, type TeamKernel, teamRunDirectory, terminalPermissionCoordinator, timestamp } from "./team-kernel.js";
 import { runObjectiveNote, steerRunObjective } from "./objective-runs.js";
 import type { SpriteMemberWork } from "./sprites/member-work.js";
+import type { SpritesService } from "./sprites/service.js";
+import { searchBackendMatches, searchForkRetired } from "./team-search-backend.js";
 import type { Action, PendingOperation, Stored, VerificationMutation } from "./teams.js";
 
 export type RecoveryHost = Pick<TeamKernel, "commands" | "config" | "save" | "event" | "record" | "enqueue" | "assertRunPath" | "assertBudget" | "block"> & {
   readonly memberWork: Pick<SpriteMemberWork, "collect">;
+  readonly sprites?: SpritesService;
   readonly linear: LinearService | undefined;
   readonly removingRuns: ReadonlySet<string>;
   confirmed(id: string): Promise<void>;
@@ -93,6 +96,7 @@ function interruptedGate(run: TeamRun, pending: PendingOperation) {
   const task = tasks[0];
   if (matches.length !== 1 || !search || (search.state !== "abandoned" && !(search.state === "exhausted" && ["hold", "wait"].includes(search.endReason ?? ""))) || search.mode !== gate.mode ||
       search.decisionKey !== gate.taskId || search.criterionId !== gate.criterionId || search.command !== gate.command ||
+      search.spriteBackend !== gate.spriteBackend ||
       search.baseCommit !== gate.baseCommit || tasks.length !== 1 || !task || task.criterionRefs?.objectiveVersion !== gate.objectiveVersion ||
       task.criterionRefs.criteria.length !== 1 || task.criterionRefs.criteria[0] !== gate.criterionId ||
       gate.mode === "measure" && run.tasks.some(item => item.revision === run.revision && item.status !== "integrated")) return;
@@ -288,9 +292,11 @@ export class TeamRecovery {
       }
       const unavailable = (message: string) => new TeamError(409, "verification-reconciliation-unavailable", message);
       const pending = stored.pending;
-      if (run.status !== "blocked" || stored.halt || !stored.prepared || run.reason !== interruptedOperationReason)
+      const retirement = pending?.kind === "gate" && pending.search?.spriteBackend && pending.failure?.code === "search-fork-retirement" &&
+        run.blockCode === "search-fork-retirement";
+      if (run.status !== "blocked" || stored.halt || !stored.prepared || (!retirement && run.reason !== interruptedOperationReason))
         throw unavailable("Verification reconciliation requires a prepared blocked team with restart-interruption evidence and no active halt.");
-      if (!pending || pending.kind !== "check" && pending.kind !== "gate" || pending.failure || pending.revision !== run.revision)
+      if (!pending || pending.kind !== "check" && pending.kind !== "gate" || (!retirement && pending.failure) || pending.revision !== run.revision)
         throw unavailable("Only a check or gate interrupted by a host restart can be reconciled.");
       if (pending.id !== body.pendingId) throw new TeamError(409, "verification-reconciliation-operation-changed", "The pending check changed. Refresh the team and inspect its evidence.");
       if (this.host.commands.has(id) || stored.deliveryAttempt || run.deliveryReceipt || deliveredAtRevision(run) || run.stopReason || run.permissionsRevokedAt ||
@@ -299,6 +305,9 @@ export class TeamRecovery {
         throw unavailable("Members, permission decisions, delivery state, or the operation are not fully quiescent for verification reconciliation.");
       const gate = pending.kind === "gate" ? interruptedGate(run, pending) : undefined;
       const prefix = this.host.config.teams?.commandPrefix;
+      if (gate && (!searchBackendMatches(this.host.config, this.host.sprites, run, gate) ||
+          gate.spriteBackend && !searchForkRetired(this.host.sprites, run.id, gate.verificationId)))
+        throw unavailable("Restore the original search backend and confirm that its check Sprite has retired before reconciling.");
       if (pending.kind === "gate" && (!gate || pending.prefixed !== Boolean(prefix) || gate.prefixDigest !== (prefix && commandDigest(prefix))))
         throw unavailable("The recorded search gate no longer matches this run or its command prefix.");
       if (pending.witness) {

@@ -71,6 +71,7 @@ export interface SpriteCheckOpen {
   projectId: string;
   cwd: string;
   commit: string;
+  searchBase?: string;
   commands: TeamCommand[];
   imageSetup?: TeamCommand;
   prefix?: TeamCommand;
@@ -350,7 +351,9 @@ export class SpriteChecks {
       for (;;) {
         signal.throwIfAborted();
         step = "image";
-        const result = await withinHold(goldenImage(host, projectId, { cwd, baseCommit: commit }, assertPath, prefix, imageSetup, signal));
+        // Only the disposable fork may receive an unreviewed search candidate.
+        const baseCommit = input.searchBase ?? commit;
+        const result = await withinHold(goldenImage(host, projectId, { cwd, baseCommit }, assertPath, prefix, imageSetup, signal));
         signal.throwIfAborted();
         if (result.status === "held") {
           await hold(result.reason);

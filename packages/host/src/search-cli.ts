@@ -10,6 +10,8 @@ interface SearchStatus {
   projectId: string;
   policy: SearchPolicy;
   routing: "auto" | "off" | "shadow";
+  routingPeriod?: { endsAt: string | null; endedAt: string | null };
+  requiredMinutes?: number | null;
   ready: boolean;
   blockedBy: string[];
   paused: boolean;
@@ -84,6 +86,10 @@ function statusLines(status: SearchStatus): string[] {
   else if (status.blockedBy.length) lines.push(`Blocked by ${status.blockedBy.map(clean).join(", ")}.`);
   else if (!status.ready) lines.push("Search is waiting for prerequisites.");
   lines.push(`Start ${policy.start} · max share ${policy.share * 100}% · attempts ${policy.attempts} · gate ${policy.gateMinutes} min · wait ${policy.waitMinutes} min`);
+  if (status.routing === "shadow" && status.routingPeriod?.endsAt && !status.routingPeriod.endedAt)
+    lines.push(`Routing observation ends at ${clean(status.routingPeriod.endsAt)}.`);
+  if (status.requiredMinutes != null)
+    lines.push(`A goal with a deadline needs at least ${status.requiredMinutes} minutes remaining for live search.`);
   lines.push(`Recorded starts ${status.of} · live ${status.live} · pending ${status.pending}`);
   lines.push(`Widened ${status.widened.length} · rescued ${status.widened.filter(result => result === "rescued").length} · results ${status.results.length}`);
   lines.push(`Optimization relay ${status.relay.mode} · profile ${status.relay.profile ? "configured" : "missing"}`);

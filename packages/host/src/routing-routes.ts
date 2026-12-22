@@ -11,7 +11,7 @@ import { routingExplain, routingStatus } from "./routing-reads.js";
 import { ROUTING_MODULE, setExplorePause } from "./routing-store.js";
 import { fixedRuleFailure, teamActionSchema } from "./team-types.js";
 import { familyOf } from "./permission-families.js";
-import { searchPolicy } from "./search-engine.js";
+import { allowanceMinutes, searchPolicy } from "./search-engine.js";
 import { SearchProjects } from "./search-projects.js";
 import { spriteChecksEnabled } from "./sprites/check-run.js";
 import type { Config } from "./types.js";
@@ -24,6 +24,7 @@ export type RoutingRouteDeps = {
   config: () => Config;
   teams: {
     revokeRouting(id: string, input: unknown): Promise<unknown>;
+    searchRuntime?: { readonly searchProjects?: SearchProjects };
     providerLimits?: () => ProviderLimit[];
     providerLimitHistory?: () => ProviderLimitEvent[];
   };
@@ -89,7 +90,7 @@ export function routingRoutes(app: express.Express, deps: RoutingRouteDeps, guar
     if (!project) return void unknownProject(res);
     try {
       const routing = readRouting(config, project);
-      const policies = new SearchProjects(deps.evidence);
+      const policies = deps.teams.searchRuntime?.searchProjects ?? new SearchProjects(deps.evidence);
       const policy = searchPolicy(project.team?.search);
       const lineup = config.teams?.lineup;
       const families = new Set(lineup?.implementers.filter(profile => !fixedRuleFailure(lineup,
@@ -98,7 +99,7 @@ export function routingRoutes(app: express.Express, deps: RoutingRouteDeps, guar
       const state = policies.status(project.id, policy.share);
       const blockedBy = [
         policy.mode === "off" && "disabled",
-        state.paused && "paused",
+        state.paused && (state.reason === "records-unavailable" ? state.reason : "paused"),
         routing.mode !== "auto" && "routing-" + routing.mode,
         !routing.covers.start && "start-unavailable",
         !objectivePromptsOn(project) && "objective-record",
@@ -109,6 +110,7 @@ export function routingRoutes(app: express.Express, deps: RoutingRouteDeps, guar
       ].filter(Boolean);
       const relay = project.team?.optimizationRelay;
       res.json({ projectId: project.id, policy, ...state, routing: routing.mode, routingPeriod: routing.period,
+        requiredMinutes: policy.mode === "live" ? allowanceMinutes(policy, true) : null,
         ready: blockedBy.length === 0, blockedBy, relay: { mode: relay?.mode ?? "off", profile: Boolean(relay?.profile) } });
     } catch (error) { unavailable(error, res); }
   };

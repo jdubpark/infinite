@@ -78,6 +78,7 @@ export class TeamSearchRuntime {
   private readonly pausedProjects = new Set<string>();
   private readonly resumedSearches = new Set<string>();
   private projects?: SearchProjects;
+  get searchProjects() { return this.projects; }
 
   useEvidence(store: EvidenceStore, runs: Iterable<SearchHolder>) {
     const module = searchModule();
@@ -97,8 +98,7 @@ export class TeamSearchRuntime {
   private recordOutcome(holder: SearchHolder, search: SearchState) {
     try { this.projects?.record(holder.run.projectId, search); }
     catch {
-      this.pausedProjects.add(holder.run.projectId);
-      this.host.event(holder, "Search records are unavailable. New searches are paused until the host recovers the records.");
+      this.host.event(holder, "The host paused new searches. Resume search to retry the missing records.");
     }
   }
 

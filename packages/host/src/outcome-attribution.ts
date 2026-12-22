@@ -27,7 +27,8 @@ export function recordSearch(payload: Pick<RunSummaryPayload, "searchAssignments
   const { searchId } = data;
   if (!taskId || data.mode !== "live" || typeof searchId !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(searchId)) return;
   const armed = kind === "search.started" || typeof data.armedAt === "string";
-  const stage = armed ? "armed" : kind === "search.abandoned" ? "released" : "pending";
+  const released = kind === "search.abandoned" || (kind === "search.resolved" && data.state === "exhausted");
+  const stage = armed ? "armed" : released ? "released" : "pending";
   const assignments: AssignmentTreatment[] = payload.searchAssignments ??= [];
   let assignment = assignments.find(item => item.taskId === taskId && item.revision === revision);
   if (!assignment) {

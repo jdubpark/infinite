@@ -43,6 +43,8 @@ function starts(db: EvidenceDb, ref: string, except = "") {
 }
 
 export class SearchProjects {
+  private readonly unsaved = new Map<string, Map<string, SearchState>>();
+
   constructor(private readonly store: EvidenceStore) {}
 
   private ready() {
@@ -64,6 +66,7 @@ export class SearchProjects {
 
   admit(run: Run, facts: AdmissionFacts): Admission {
     this.ready();
+    if (this.unsaved.has(run.projectId)) return { admitted: false, condition: 6 };
     return this.store.write((tx): Admission => {
       const ref = tx.index("project", run.projectId);
       const key = decisionKey(run.id, run.revision, tx.index("task", facts.task.decisionKey), "start", 1);
@@ -87,7 +90,24 @@ export class SearchProjects {
 
   record(projectId: string, search: SearchState) {
     if (isOpen(search)) return;
+    const pending = this.unsaved.get(projectId) ?? new Map<string, SearchState>();
+    pending.set(search.id, search);
+    this.unsaved.set(projectId, pending);
+    this.flush(projectId);
+  }
+
+  private flush(projectId: string) {
+    const pending = this.unsaved.get(projectId);
+    if (!pending) return;
     this.ready();
+    for (const [id, search] of pending) {
+      this.persist(projectId, search);
+      pending.delete(id);
+    }
+    this.unsaved.delete(projectId);
+  }
+
+  private persist(projectId: string, search: SearchState) {
     this.store.write(tx => {
       const ref = tx.index("project", projectId);
       const primary = search.contestants[0]?.gate;
@@ -107,6 +127,7 @@ export class SearchProjects {
 
   control(projectId: string, pause: boolean) {
     this.ready();
+    if (!pause) this.flush(projectId);
     this.store.write(tx => {
       const ref = tx.index("project", projectId), { paused, watermark } = controlOf(tx, ref);
       if ((paused !== null) === pause) return;
@@ -121,7 +142,8 @@ export class SearchProjects {
     return this.store.read(db => {
       const ref = db.index("project", projectId);
       const { paused, watermark } = controlOf(db, ref);
-      return { paused: paused !== null, reason: paused, widened: widened(db, ref, watermark) };
+      const reason = this.unsaved.has(projectId) ? "records-unavailable" : paused;
+      return { paused: reason !== null, reason, widened: widened(db, ref, watermark) };
     });
   }
 

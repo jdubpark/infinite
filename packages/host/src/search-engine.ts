@@ -131,7 +131,7 @@ const plus = (at: string, minutes: number) => new Date(Date.parse(at) + minutes 
 const reached = (now: string, at: string | undefined) => at !== undefined && Date.parse(now) >= Date.parse(at);
 const pastDeadline = (deadline: string | undefined, at: string) => deadline !== undefined && Date.parse(at) > Date.parse(deadline);
 
-function allowanceMinutes(policy: SearchPolicy, baseOpen: boolean): number {
+export function allowanceMinutes(policy: SearchPolicy, baseOpen: boolean): number {
   return (policy.attempts + (baseOpen ? 1 : 0)) * (GATE_SETUP_MINUTES + policy.gateMinutes) + policy.waitMinutes;
 }
 

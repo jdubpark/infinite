@@ -595,7 +595,7 @@ export async function handleTeamClientCommand(command: "repo" | "team", position
     const permissionMode = options["--permissions"];
     if (permissionMode !== undefined && permissionMode !== "coordinator" && permissionMode !== "off")
       throw new Error("--permissions must be coordinator or off.");
-    const defaultCoordinatorPermissions = !pilotChoice && permissionMode === undefined && target.revision === 0 && target.team?.permissions === undefined;
+    const defaultCoordinatorPermissions = !preserve && permissionMode === undefined && target.revision === 0 && target.team?.permissions === undefined;
     const configureCoordinatorPermissions = permissionMode === "coordinator" || defaultCoordinatorPermissions;
     if (permissionMode !== "coordinator" && (options["--permission-scope"] !== undefined || options["--permission-limit"] !== undefined))
       throw new Error("Permission scope and limit require --permissions coordinator.");

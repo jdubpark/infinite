@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { MAX_RESPONSE_BYTES } from "@infinite/remote/protocol";
+import { LiveSyncEngine, type FreshnessState } from "@infinite/tui";
 import { createClientApi, HttpError, NoAnswerError, requireDirect } from "../packages/host/src/client-api.js";
 import { terminalConnection } from "../packages/host/src/client-transport.js";
 import { hashToken } from "../packages/host/src/config.js";
@@ -195,6 +196,53 @@ async function pairedCli(t: TestContext, answer: Parameters<typeof httpRunner>[0
   const cli = (...args: string[]) => promisify(execFile)(process.execPath, [...hostEntryArgs("client-entry"), "--client-config", file, ...args], { timeout: 15000 });
   return { cli, requests: runner.requests };
 }
+
+test("the terminal workbench goes live over the relay, so decisions unlock, and recovers after a dropped channel", { timeout: 60000 }, async t => {
+  const { machineId, origin, relay, ready, upgrades } = await testRelay(t);
+  const host = await inProcessHost({ configure(config) {
+    config.machine = { id: machineId, label: "Test machine" };
+    config.remote = { enabled: true, relay };
+  } });
+  t.after(() => host.stop());
+  await ready();
+  const api = createClientApi({ origin, token: host.tokens.owner, relay: { machineId } });
+  const { transport } = api;
+  assert.equal(transport.kind, "relay");
+  t.after(() => transport.remote.close());
+
+  const seen: FreshnessState[] = [], topics: string[] = [];
+  const engine = new LiveSyncEngine({
+    api,
+    context: { decisionsVisible: true, boardVisible: false, resourcesVisible: false },
+    callbacks: { onFreshness: state => { seen.push(state); }, onSseUpdate: update => { topics.push(update.topic); } },
+  });
+  t.after(() => engine.stop());
+  engine.start();
+  await waitFor(async () => topics, list => list.includes("sessions"));
+  await waitFor(async () => engine.getFreshness(), state => state.mutationsAllowed);
+  assert.deepEqual(seen.filter(state => state.lastError).map(state => state.lastError), []);
+
+  topics.length = 0;
+  await api.json("/sessions", { requestId: randomUUID(), projectId: "rehearsal", provider: "demo", title: "Live over relay", prompt: "Relay rehearsal" });
+  await waitFor(async () => topics, list => list.includes("sessions"));
+
+  upgrades.at(-1)!.socket.destroy();
+  await waitFor(async () => engine.getFreshness(), state => !state.mutationsAllowed);
+  topics.length = 0;
+  await waitFor(async () => topics, list => list.includes("sessions"));
+  await waitFor(async () => engine.getFreshness(), state => state.mutationsAllowed);
+  engine.stop();
+
+  for (let index = 0; index < 6; index++) {
+    const abort = new AbortController();
+    const response = await api.request("/events?topics=sessions", undefined, abort.signal, { Accept: "text/event-stream" }, "GET");
+    const reader = response.body!.getReader();
+    assert.equal((await reader.read()).done, false);
+    abort.abort();
+    await assert.rejects(async () => { while (!(await reader.read()).done); });
+    await api.request("/me");
+  }
+});
 
 test("native UI resume requires a direct connection before asking for an owner key", { timeout: 30000 }, async t => {
   const id = randomUUID();
